@@ -80,19 +80,31 @@ def test_allowed_workspaces_env_var(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize("listed", ["", "ws-alpha"])
-def test_selling_is_off_until_switched_on_whoever_may_buy(listed: str) -> None:
+def test_only_a_listed_provider_sells_whoever_may_buy(listed: str) -> None:
     off = Settings(_env_file=None, environment="test", auction_allowed_workspaces=listed)
     assert workspace_allowed(off, "ws-alpha") is True
-    assert selling_allowed(off, "ws-alpha") is False
+    assert selling_allowed(off, "prov-a", "ws-alpha") is False
 
     on = Settings(
         _env_file=None,
         environment="test",
         auction_allowed_workspaces=listed,
-        auction_selling_enabled=True,
+        auction_selling_providers=" prov-a , , prov-b,",
     )
-    assert selling_allowed(on, "ws-alpha") is True
-    assert selling_allowed(on, "ws-beta") is (listed == "")
+    assert on.auction_selling_provider_slugs == frozenset({"prov-a", "prov-b"})
+    for provider in ("prov-a", "prov-b"):
+        assert selling_allowed(on, provider, "ws-alpha") is True
+        assert selling_allowed(on, provider, "ws-beta") is (listed == "")
+    for provider in ("prov", "prov-c", "", "prov-a,prov-b", "PROV-A"):
+        assert selling_allowed(on, provider, "ws-alpha") is False
+
+
+@pytest.mark.parametrize("raw", ["", " ", ",", " , "])
+def test_an_empty_selling_list_lets_nobody_sell(raw: str) -> None:
+    cfg = Settings(_env_file=None, environment="test", auction_selling_providers=raw)
+    assert cfg.auction_selling_provider_slugs == frozenset()
+    assert selling_allowed(cfg, "", "ws-alpha") is False
+    assert selling_allowed(cfg, "prov-a", "ws-alpha") is False
 
 
 def test_overload_statuses_default_exact_set() -> None:

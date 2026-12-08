@@ -2601,12 +2601,21 @@ Going live lets orders in. Two things come first:
    what is already in the book: cancels, order status and the settling of
    granted work do not read it.
 
-   Posting an offer or turning one on needs the list, access to that
-   provider's portal, and a switch of its own, `TR_AUCTION_SELLING_ENABLED`,
-   which a release sets to `true` while Pool is live. How Pool work is billed
-   is agreed with a provider before it sells. Switching it off (the literal in
-   `scripts/deploy/rollout.sh`) stops new offers; an offer that is already on
-   stays on. To stop all trading at once, see "Stopping".
+   Posting an offer or turning one on needs that list, access to the
+   provider's portal, and the provider's slug in a list of its own, the
+   secret `TR_AUCTION_SELLING_PROVIDERS` (slugs separated by commas, with no
+   spaces; unset means no provider sells). List a provider once we pay it
+   after the work is done, with Pool work left off that bill. Removing one
+   stops its new offers; an offer that is already on stays on until it is
+   paused. To stop all trading at once, see "Stopping".
+
+   ```bash
+   gh secret set TR_AUCTION_SELLING_PROVIDERS --repo Lore-Hex/quill-router \
+     --body '<provider slug>,<provider slug>'
+   ```
+
+   Proof: the next release's warm step logs `Pool deploy: selling on for` and
+   the number of listed providers.
 
    The public pages, `/docs/pool` for buyers and `/docs/pool/providers` for
    providers, are up while the service runs Pool, whoever the list names.

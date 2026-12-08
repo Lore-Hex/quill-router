@@ -75,6 +75,7 @@ fi
 if [ "$POOL_DEPLOY_MODE" != "off" ]; then
   pool_disable_gcloud_http_logging
   pool_resolve_allow_list "$POOL_DEPLOY_MODE" || exit 1
+  pool_resolve_selling_list || exit 1
   pool_resolve_database || exit 1
 fi
 
@@ -1094,10 +1095,8 @@ if [ "$POOL_DEPLOY_MODE" != "off" ]; then
     "TR_AUCTION_DATABASE_AUTH=gcp-iam"
     "TR_AUCTION_DATABASE_CA_PEM=${POOL_DATABASE_CA_PEM}"
   )
-  # Providers may post Pool offers and turn them on while Pool is live. A
-  # literal, so no revision inherits it.
-  if [ "$POOL_DEPLOY_MODE" = "live" ]; then
-    ENV_VARS+=("TR_AUCTION_SELLING_ENABLED=true")
+  if [ -n "$POOL_SELLING_PROVIDERS" ]; then
+    ENV_VARS+=("TR_AUCTION_SELLING_PROVIDERS=${POOL_SELLING_PROVIDERS}")
   fi
   if [ -n "$POOL_ALLOWED_WORKSPACES" ]; then
     ENV_VARS+=("TR_AUCTION_ALLOWED_WORKSPACES=${POOL_ALLOWED_WORKSPACES}")
@@ -1109,6 +1108,7 @@ if [ "$POOL_DEPLOY_MODE" != "off" ]; then
   else
     log "Pool deploy: live for EVERY workspace"
   fi
+  log "Pool deploy: selling on for ${POOL_SELLING_SUMMARY}"
 fi
 SET_ENV_VARS="$(IFS='|'; echo "^|^${ENV_VARS[*]}")"
 

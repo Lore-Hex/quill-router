@@ -358,7 +358,7 @@ def _offer_view(
                 "This model can no longer be offered in this grade, "
                 "so the offer cannot be turned on. Withdraw it."
             )
-        elif not pool_portal.selling_allowed(settings, offer.owner):
+        elif not pool_portal.selling_allowed(settings, offer.provider, offer.owner):
             turn_on_blocked_reason = "Pool is not open to this account yet."
         else:
             can_turn_on = True
@@ -541,7 +541,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
         allowed_managed_workspaces = [
             ws
             for ws in managed_workspaces
-            if pool_portal.selling_allowed(settings, ws.id)
+            if pool_portal.selling_allowed(settings, context.provider, ws.id)
         ]
 
         if not choices:
@@ -626,7 +626,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
             return _offers_redirect(context.provider, error="capacity")
         if workspace_id not in context.management_workspace_ids:
             return _offers_redirect(context.provider, error="workspace")
-        if not pool_portal.selling_allowed(settings, workspace_id):
+        if not pool_portal.selling_allowed(settings, context.provider, workspace_id):
             return _offers_redirect(context.provider, error="workspace_not_allowed")
 
         offer_id = f"offer_{uuid.uuid4().hex}"
@@ -675,7 +675,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
             return _offers_redirect(context.provider, error="offer_suspended")
         if not pool_portal.can_be_offered(settings, offer.grade, offer.provider, offer.model):
             return _offers_redirect(context.provider, error="not_offerable")
-        if not pool_portal.selling_allowed(settings, offer.owner):
+        if not pool_portal.selling_allowed(settings, offer.provider, offer.owner):
             return _offers_redirect(context.provider, error="workspace_not_allowed")
         try:
             pool_portal.call_exchange(lambda: exchange.book.resume_offer(offer.offer_id))

@@ -1882,7 +1882,6 @@ def test_t13_rollout_dark_adds_only_auction_env_and_validates(
     for region, call in dark_deploys.items():
         env = _parse_set_env_vars(call)
         assert env["TR_AUCTION_ENABLED"] == "false"
-        assert "TR_AUCTION_SELLING_ENABLED" not in env
         assert env["TR_AUCTION_DATABASE_URL"] == SYNTHETIC_DSN
         assert env["TR_AUCTION_DATABASE_AUTH"] == "gcp-iam"
         assert env["TR_AUCTION_DATABASE_CA_PEM"] == SYNTHETIC_CA_PEM
@@ -1932,6 +1931,47 @@ def test_t13_rollout_dark_adds_only_auction_env_and_validates(
         assert "TR_AUCTION_ALLOWED_WORKSPACES" not in _parse_set_env_vars(call)
 
 
+def test_rollout_passes_only_the_listed_selling_providers(
+    rollout_harness: DeployScriptHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _with_rollout_sql_fixture(monkeypatch)
+    base_env = {
+        "TR_DEPLOY_TARGET_REGIONS": "us-central1,us-east4",
+        "TR_POOL_DEPLOY": "1",
+        "TR_AUCTION_ALLOWED_WORKSPACES": "*",
+    }
+
+    for unset in ({}, {"TR_AUCTION_SELLING_PROVIDERS": ""}):
+        none_run = rollout_harness.run(ROLLOUT_SCRIPT, extra_env={**base_env, **unset})
+        assert none_run.returncode == 0, summarise(none_run)
+        for call in _deploys_by_region(none_run).values():
+            assert "TR_AUCTION_SELLING_PROVIDERS" not in _parse_set_env_vars(call)
+        assert "Pool deploy: selling on for no provider" in none_run.stderr
+
+    # The slugs reach every region and no log: the workflow's logs are public.
+    for raw, summary in (("prov-a", "1 listed provider"), ("prov-a,prov.b", "2 listed providers")):
+        run = rollout_harness.run(
+            ROLLOUT_SCRIPT, extra_env={**base_env, "TR_AUCTION_SELLING_PROVIDERS": raw}
+        )
+        assert run.returncode == 0, summarise(run)
+        deploys = _deploys_by_region(run)
+        assert set(deploys) == {"us-central1", "us-east4"}
+        for call in deploys.values():
+            assert _parse_set_env_vars(call)["TR_AUCTION_SELLING_PROVIDERS"] == raw
+        assert f"Pool deploy: selling on for {summary}" in run.stderr
+        assert "prov-a" not in run.stdout + run.stderr
+
+    for script in (ROLLOUT_SCRIPT, POOL_PREFLIGHT_SCRIPT):
+        for bad in ("*", "prov a", "Prov", ",prov", "prov,", "prov,,b", "prov|X=1", "prov\nb"):
+            run = rollout_harness.run(
+                script, extra_env={**base_env, "TR_AUCTION_SELLING_PROVIDERS": bad}
+            )
+            assert run.returncode == 1, (script, bad, summarise(run))
+            assert "invalid TR_AUCTION_SELLING_PROVIDERS value" in run.stderr
+            assert not _gcloud_calls(run, "run", "deploy")
+
+
 def test_t14_rollout_live_allow_list_enforcement(
     rollout_harness: DeployScriptHarness,
     monkeypatch: pytest.MonkeyPatch,
@@ -1948,7 +1988,6 @@ def test_t14_rollout_live_allow_list_enforcement(
     for call in _deploys_by_region(list_run).values():
         env = _parse_set_env_vars(call)
         assert env["TR_AUCTION_ENABLED"] == "true"
-        assert env["TR_AUCTION_SELLING_ENABLED"] == "true"
         assert env["TR_AUCTION_ALLOWED_WORKSPACES"] == "ws-alpha,ws-beta"
     combined = list_run.stdout + list_run.stderr
     assert "ws-alpha" not in combined and "ws-beta" not in combined
@@ -1963,7 +2002,6 @@ def test_t14_rollout_live_allow_list_enforcement(
     for call in _deploys_by_region(star_run).values():
         env = _parse_set_env_vars(call)
         assert env["TR_AUCTION_ENABLED"] == "true"
-        assert env["TR_AUCTION_SELLING_ENABLED"] == "true"
         assert "TR_AUCTION_ALLOWED_WORKSPACES" not in env
     assert "EVERY workspace" in star_run.stderr
 
@@ -2268,6 +2306,10 @@ def test_t17_workflow_and_orchestrator_wire_pool_opt_in_and_jobs() -> None:
             "\n          TR_AUCTION_ALLOWED_WORKSPACES: "
             "${{ secrets.TR_AUCTION_ALLOWED_WORKSPACES || '' }}"
         ) in metadata
+        assert (
+            "\n          TR_AUCTION_SELLING_PROVIDERS: "
+            "${{ secrets.TR_AUCTION_SELLING_PROVIDERS || '' }}"
+        ) in metadata
     assert invocations == ["name: Warm all four regions in parallel (no traffic)"]
 
     pool_step_header = "- name: Deploy the Pool jobs (opt-in)"
@@ -2286,6 +2328,7 @@ def test_t17_workflow_and_orchestrator_wire_pool_opt_in_and_jobs() -> None:
     pool_step_block = workflow[pool_step_pos:worker_step_pos]
     assert "TR_POOL_DEPLOY: ${{ vars.TR_POOL_DEPLOY || '0' }}" in pool_step_block
     assert "TR_AUCTION_ALLOWED_WORKSPACES" not in pool_step_block
+    assert "TR_AUCTION_SELLING_PROVIDERS" not in pool_step_block
     assert "run: bash scripts/deploy/pool_jobs.sh" in pool_step_block
 
     parsed_workflow = yaml.safe_load(workflow)
@@ -2601,6 +2644,7 @@ record = {
     "TR_DEPLOY_RECONCILE_LB": os.environ.get("TR_DEPLOY_RECONCILE_LB"),
     "TR_POOL_DEPLOY": os.environ.get("TR_POOL_DEPLOY"),
     "TR_AUCTION_ALLOWED_WORKSPACES": os.environ.get("TR_AUCTION_ALLOWED_WORKSPACES"),
+    "TR_AUCTION_SELLING_PROVIDERS": os.environ.get("TR_AUCTION_SELLING_PROVIDERS"),
     "IMAGE_TAG": os.environ.get("IMAGE_TAG"),
 }
 with open(sys.argv[1], "a", encoding="utf-8") as handle:
@@ -2651,6 +2695,10 @@ def test_r4_workflow_warm_all_step_executes_rollout_with_pool_env(
         step_env["TR_AUCTION_ALLOWED_WORKSPACES"]
         == "${{ secrets.TR_AUCTION_ALLOWED_WORKSPACES || '' }}"
     )
+    assert (
+        step_env["TR_AUCTION_SELLING_PROVIDERS"]
+        == "${{ secrets.TR_AUCTION_SELLING_PROVIDERS || '' }}"
+    )
     assert "IMAGE_TAG" in step_env
 
     step_run = step["run"]
@@ -2677,6 +2725,7 @@ def test_r4_workflow_warm_all_step_executes_rollout_with_pool_env(
         "TR_TRUST_STRIPE_ACCOUNT_ID": "",
         "TR_POOL_DEPLOY": "dark",
         "TR_AUCTION_ALLOWED_WORKSPACES": test_allow_list,
+        "TR_AUCTION_SELLING_PROVIDERS": "prov-a,prov-b",
     }
     service = str(job["env"]["SERVICE"])
     project_id = str(job["env"]["PROJECT_ID"])
@@ -2719,6 +2768,7 @@ def test_r4_workflow_warm_all_step_executes_rollout_with_pool_env(
         rec = by_region[region]
         assert rec["TR_POOL_DEPLOY"] == "dark"
         assert rec["TR_AUCTION_ALLOWED_WORKSPACES"] == test_allow_list
+        assert rec["TR_AUCTION_SELLING_PROVIDERS"] == "prov-a,prov-b"
         assert rec["TR_DEPLOY_NO_TRAFFIC"] == "1"
         assert rec["TR_DEPLOY_RECONCILE_LB"] == ("1" if region == primary_region else "0")
         assert rec["IMAGE_TAG"] == "abc1234"
@@ -3102,6 +3152,7 @@ def test_t18_workflow_wires_pool_preflight_in_admit_cloud_before_mutex() -> None
         "env:",
         "TR_POOL_DEPLOY: ${{ vars.TR_POOL_DEPLOY || '0' }}",
         "TR_AUCTION_ALLOWED_WORKSPACES: ${{ secrets.TR_AUCTION_ALLOWED_WORKSPACES || '' }}",
+        "TR_AUCTION_SELLING_PROVIDERS: ${{ secrets.TR_AUCTION_SELLING_PROVIDERS || '' }}",
         "run: bash scripts/deploy/pool_preflight.sh",
     ]
 
@@ -3295,10 +3346,12 @@ def test_t19_runbook_pool_section_matches_code_and_deploy_scripts() -> None:
     quoted_release_lines = [token for token in inline_tokens if token.startswith("Pool deploy:")]
     assert "Pool deploy: dark (settings passed, Pool closed)" in quoted_release_lines
     assert "Pool deploy: live for" in quoted_release_lines
+    assert "Pool deploy: selling on for" in quoted_release_lines
+    release_line_prefixes = {"Pool deploy: live for", "Pool deploy: selling on for"}
     for quoted_line in quoted_release_lines:
-        # A whole line ends where the script's string ends; the one prefix the
-        # section quotes is followed by what the release deployed.
-        ending = " " if quoted_line == "Pool deploy: live for" else '"'
+        # A whole line ends where the script's string ends; the two prefixes the
+        # section quotes are followed by what the release deployed.
+        ending = " " if quoted_line in release_line_prefixes else '"'
         assert f'log "{quoted_line}{ending}' in rollout_text, quoted_line
     settings_text = (ROOT / POOL_SETTINGS_SCRIPT).read_text(encoding="utf-8")
     named_secrets = sorted({token for token in inline_tokens if token.startswith("trustedrouter-aws-")})
