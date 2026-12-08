@@ -982,20 +982,34 @@ def test_registered_middleware_rejects_declared_body_before_mcp_parsing() -> Non
 
 
 def test_anonymous_mcp_rejects_before_the_application_reads_a_chunked_body() -> None:
-    client = TestClient(
-        create_app(
-            Settings(environment="test", max_request_body_bytes=8),
-            init_observability=False,
-        )
+    app = create_app(
+        Settings(environment="test", max_request_body_bytes=8),
+        init_observability=False,
     )
+    # Watch what the application reads, inside the wrapper that discards.
+    layer: Any = app.build_middleware_stack()
+    app.middleware_stack = layer
+    while not isinstance(layer, UnreadRequestBodyCloseMiddleware):
+        layer = layer.app
+    application = layer.app
+    reads = 0
 
-    response = client.post("/mcp", content=iter([b"1234", b"5678", b"9"]))
+    async def watched(scope: Scope, receive: Receive, send: Send) -> None:
+        async def counted_receive() -> Message:
+            nonlocal reads
+            reads += 1
+            return await receive()
 
-    # The body is past the limit, so an application that read it would have
-    # answered 413. It is only thrown away, outside the limit, after the 401.
+        await application(scope, counted_receive, send)
+
+    layer.app = watched
+
+    response = TestClient(app).post("/mcp", content=iter([b"1234", b"5678", b"9"]))
+
     assert response.status_code == 401
     assert response.json()["error"]["type"] == "unauthorized"
     assert response.headers["connection"] == "close"
+    assert reads == 0
 
 
 def test_authenticated_mcp_streamed_body_still_enforces_body_limit() -> None:
@@ -1105,7 +1119,10 @@ def test_an_early_refusal_survives_a_body_still_being_sent(
     the write or drops the answer.
     """
     app = UnreadRequestBodyCloseMiddleware(
-        RequestBodyLimitMiddleware(_refuse, max_bytes=4 * 1024 * 1024)
+        RequestBodyLimitMiddleware(_refuse, max_bytes=4 * 1024 * 1024),
+        # Room for a loaded machine: the bounds have tests of their own.
+        discard_idle_seconds=30,
+        max_discard_seconds=30,
     )
     with _serve(app, http) as port:
         for _ in range(5):
@@ -1309,6 +1326,71 @@ def test_discard_leaves_a_body_its_application_is_reading() -> None:
         return sent
 
     _assert_refused_and_closed(asyncio.run(scenario()))
+
+
+def test_a_read_that_starts_during_a_discard_waits_for_its_end() -> None:
+    """uvicorn would wake both readers with one message, and the body end twice."""
+
+    async def scenario() -> tuple[list[Message], list[Message]]:
+        discard_started, arrived = asyncio.Event(), asyncio.Event()
+        reading = 0
+        heard: list[Message] = []
+
+        async def receive() -> Message:
+            nonlocal reading
+            reading += 1
+            assert reading == 1, "two readers of one body"
+            discard_started.set()
+            await arrived.wait()
+            reading -= 1
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def app(scope: Scope, app_receive: Receive, send: Send) -> None:
+            async def listen() -> None:
+                await discard_started.wait()
+                heard.append(await app_receive())
+
+            listener = asyncio.create_task(listen())
+            answer = asyncio.create_task(_refuse(scope, app_receive, send))
+            await discard_started.wait()
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert heard == []
+            arrived.set()
+            await asyncio.gather(listener, answer)
+
+        _middleware, sent = await _discard(receive, app, discard_idle_seconds=30)
+        return sent, heard
+
+    sent, heard = asyncio.run(scenario())
+    _assert_refused_and_closed(sent)
+    assert heard == [{"type": "http.request", "body": b"", "more_body": False}]
+
+
+def test_a_read_waiting_on_a_discard_goes_on_after_it_gives_up() -> None:
+    async def scenario() -> tuple[list[Message], list[Message]]:
+        discard_started = asyncio.Event()
+        heard: list[Message] = []
+        messages: list[Message] = [{"type": "http.request", "body": b"late", "more_body": True}]
+
+        async def receive() -> Message:
+            if not discard_started.is_set():
+                discard_started.set()
+                await asyncio.Event().wait()
+            return messages.pop(0)
+
+        async def app(scope: Scope, app_receive: Receive, send: Send) -> None:
+            answer = asyncio.create_task(_refuse(scope, app_receive, send))
+            await discard_started.wait()
+            heard.append(await app_receive())
+            await answer
+
+        _middleware, sent = await _discard(receive, app, discard_idle_seconds=0.01)
+        return sent, heard
+
+    sent, heard = asyncio.run(scenario())
+    _assert_refused_and_closed(sent)
+    assert heard == [{"type": "http.request", "body": b"late", "more_body": True}]
 
 
 def test_concurrent_discards_are_bounded_and_give_their_slots_back() -> None:

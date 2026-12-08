@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from asyncio import Event
 from dataclasses import dataclass
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -27,8 +28,8 @@ _DEFER_BODY_RESERVATION_METHODS = frozenset(
 )
 
 # What a response sent before its request's body was read may read and discard
-# first. Cloud Run passes on no HTTP/1 request above 32 MiB, so a body that keeps
-# arriving is read whole. A sender that pauses for the idle time has left nothing
+# first. Cloud Run passes on no HTTP/1 request above 32 MiB, so any body that
+# arrives within the time is read whole. A sender that pauses for the idle time has left nothing
 # unread for a close to reset, so its response need wait no longer: an upload
 # that stops holds its request for a second, and one that trickles for five.
 _DISCARD_MAX_BYTES = 33 * 1024 * 1024
@@ -313,6 +314,9 @@ class UnreadRequestBodyCloseMiddleware:
         # for the client's disconnect while it sends, which reads the body too;
         # a second reader would race it for the body's end.
         reads_waiting = 0
+        # Set while a body is being discarded, when the application's reads wait
+        # for the same reason.
+        discarding: Event | None = None
         # The end of a body discarded here, owed to the application's next
         # read: a disconnect listener that never sees it waits out the upload
         # deadline inside the limiter and cuts its own stream off.
@@ -320,6 +324,8 @@ class UnreadRequestBodyCloseMiddleware:
 
         async def observed_receive() -> Message:
             nonlocal body_complete, client_gone, reads_waiting, end_owed
+            if discarding is not None:
+                await discarding.wait()
             if end_owed:
                 end_owed = False
                 return {"type": "http.request", "body": b"", "more_body": False}
@@ -356,15 +362,18 @@ class UnreadRequestBodyCloseMiddleware:
                 discarded += len(message.get("body", b""))
 
         async def close_unread_send(message: Message) -> None:
+            nonlocal discarding
             if message["type"] == "http.response.start" and not body_complete:
                 if (
                     not client_gone
                     and not reads_waiting
                     and self._discard_slots.acquire(blocking=False)
                 ):
+                    discarding = Event()
                     try:
                         await discard_body()
                     finally:
+                        discarding.set()
                         self._discard_slots.release()
                 headers = [
                     (name, value)
