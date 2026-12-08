@@ -4032,7 +4032,13 @@ def test_validation_and_error_translation_never_leak_raw_db_errors(env: BookEnv)
         )
 
     book.place_offer(
-        offer_id="f1", grade="pro", owner="s", provider="p1", model="m1", limit_price=TOKENS_PER_BILLION, max_concurrency=2
+        offer_id="f1",
+        grade="pro",
+        owner="s",
+        provider="p1",
+        model="m1",
+        limit_price=TOKENS_PER_BILLION,
+        max_concurrency=2,
     )
     # Duplicate offer_id and duplicate active (provider, model, grade) -> ConflictError.
     with pytest.raises(ConflictError):

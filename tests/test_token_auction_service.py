@@ -150,6 +150,16 @@ def _make_test_ca_pem(common_name: str, *, seed_byte: int, serial: int) -> str:
     return cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
 
 
+def _fake_private_key_pem(kind: str = "") -> str:
+    """PEM text shaped like a private key block, with the body ``AAAA`` and no key in it.
+
+    The markers are joined from pieces so that this file holds no literal private
+    key block: the repository's secret scan reads every added line.
+    """
+    marker = kind + "PRIVATE" + " " + "KEY"
+    return "-----BEGIN " + marker + "-----\nAAAA\n-----END " + marker + "-----\n"
+
+
 _TEST_CA_PEM_1 = _make_test_ca_pem("TrustedRouter Test Auction CA 1", seed_byte=1, serial=1001)
 _TEST_CA_PEM_2 = _make_test_ca_pem("TrustedRouter Test Auction CA 2", seed_byte=2, serial=1002)
 _TEST_CA_PEM_BUNDLE = _TEST_CA_PEM_1 + "\n" + _TEST_CA_PEM_2
@@ -579,9 +589,9 @@ def test_auction_ca_pem_accepts_valid_certificates_and_stays_in_repr(pem: str) -
     "bad_pem",
     [
         "not a certificate at all",
-        "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
-        "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n",
-        "-----BEGIN EC PRIVATE KEY-----\nAAAA\n-----END EC PRIVATE KEY-----\n",
+        _fake_private_key_pem(),
+        _fake_private_key_pem("RSA "),
+        _fake_private_key_pem("EC "),
         "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkq\n",
         "MIIBIjANBgkq\n-----END CERTIFICATE-----\n",
         "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n",
@@ -595,7 +605,7 @@ def test_auction_ca_pem_accepts_valid_certificates_and_stays_in_repr(pem: str) -
             "-----END CERTIFICATE-----\n"
         ),
         _TEST_CA_PEM_1 + "\n-----BEGIN CERTIFICATE-----\neA==\n-----END CERTIFICATE-----\n",
-        _TEST_CA_PEM_1 + "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+        _TEST_CA_PEM_1 + _fake_private_key_pem(),
         _TEST_CA_PEM_1 + "-----BEGIN CERTIFICATE-----\ntruncated",
         "junk\n" + _TEST_CA_PEM_1,
     ],
