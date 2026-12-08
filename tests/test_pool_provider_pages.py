@@ -30,11 +30,11 @@ def _make_client(*, auction_enabled: bool = True, **overrides: object) -> TestCl
     extra: dict[str, object] = {}
     if auction_enabled and "auction_database_url" not in overrides:
         extra["auction_database_url"] = "postgresql://auction:pw@127.0.0.1:1/auction"
+    overrides.setdefault("auction_selling_providers", "chutes,tinfoil,privatemode")
     settings = Settings(
         _env_file=None,
         environment="test",
         auction_enabled=auction_enabled,
-        auction_selling_providers="chutes,tinfoil,privatemode",
         rate_limit_enabled=False,
         **extra,
         **overrides,
@@ -655,14 +655,21 @@ def test_offers_page_intro_five_sentences_and_fee_from_settings(
         "and you are paid the round's price for what you deliver. "
         f"Pool keeps a fee of {expected_fee} of each fill, taken from the provider's side; "
         "the rest is added to the credit balance of the account the offer is paid to. "
-        "Every Pool request runs in confidential compute, so only this provider's confidential routes can be offered. "
+        "Open grades accept any provider on a grade's list; "
+        "the other grades are for confidential routes only. "
         "One price covers every token: an output token is paid four times an input token, "
         "and a cached input token one tenth of one."
     )
     assert intro_p.get_text(" ", strip=True) == expected_intro
 
-    # Fee tile matches settings.
+    # Index tiles appear once per plain grade (not duplicated for open grades), followed by Pool fee.
     tiles = first_panel.select(".metric")
+    assert [t.select_one(".label").get_text(strip=True) for t in tiles] == [  # type: ignore[union-attr]
+        "Advanced index today",
+        "Professional index today",
+        "Efficient index today",
+        "Pool fee",
+    ]
     fee_tile = tiles[-1]
     assert fee_tile.select_one(".label").get_text(strip=True) == "Pool fee"  # type: ignore[union-attr]
     assert fee_tile.select_one(".value").get_text(strip=True) == expected_fee  # type: ignore[union-attr]
@@ -673,7 +680,7 @@ def test_offers_page_intro_five_sentences_and_fee_from_settings(
     assert subtitle is not None
     assert (
         subtitle.get_text(" ", strip=True)
-        == "Offer spare capacity on confidential routes to Pool, the auction that runs once a minute."
+        == "Offer spare capacity to Pool, the auction that runs once a minute."
     )
 
 
@@ -828,10 +835,17 @@ def test_offers_page_create_form_checkbox_button_and_no_form_states(
     nm_text = soup_nm.get_text(" ", strip=True)
     assert (
         "neurometric has no model that can be offered in Pool today. "
-        "A model can be offered only in the grade whose list at the router it is on, "
-        "and only by a provider that serves it on a confidential route."
+        "A model can be offered only if it is on a grade's list at the router "
+        "and this provider serves it for TrustedRouter credits. "
+        "Open grades accept any provider; the others require a confidential route."
     ) in nm_text
     assert "Models that qualify today:" in nm_text
+    qualifying_items = soup_nm.select("ul.plain-list li")
+    assert [li.find("strong").get_text(strip=True) for li in qualifying_items] == [  # type: ignore[union-attr]
+        "Advanced:",
+        "Professional:",
+        "Efficient:",
+    ]
 
     # 3. Not-allowed state.
     monkeypatch.setattr(
@@ -1348,3 +1362,100 @@ def test_statement_grade_cell_never_breaks_mid_word(
     assert "pool-wrap" not in (fill_tds[grade_idx].get("class") or [])
     for idx in (model_idx, requests_idx, price_idx):
         assert "pool-wrap" in (fill_tds[idx].get("class") or []), headers[idx]
+
+
+def test_open_grades_form_choices_index_tiles_offers_statement_and_csv(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client(auction_selling_providers="chutes,deepinfra")
+    user, _session, ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="admin")
+    STORE.grant_provider_access(user.id, "deepinfra", role="admin")
+
+    # Place an open-grade offer for chutes to check card pill and index wording.
+    fake.book.place_offer(
+        offer_id="off-pro-open",
+        grade="professional-open",
+        owner=ws.id,
+        provider="chutes",
+        model="z-ai/glm-5.2",
+        limit_bps=8_500,
+        max_concurrency=10,
+    )
+
+    resp = client.get("/provider/chutes/offers")
+    assert resp.status_code == 200
+    soup = _assert_no_inline_script_style_or_handlers(resp.text)
+
+    # Index tiles show each plain grade's index once (never duplicated for open grades).
+    top_tiles = soup.select("main section.panel")[0].select(".metric .label")
+    assert [el.get_text(strip=True) for el in top_tiles] == [
+        "Advanced index today",
+        "Professional index today",
+        "Efficient index today",
+        "Pool fee",
+    ]
+
+    # Open-grade offer card shows "Professional (open) grade" pill and "Professional index" limit.
+    offer_card = soup.select_one("main article.panel")
+    assert offer_card is not None
+    card_text = offer_card.get_text(" ", strip=True)
+    assert "Professional (open) grade" in card_text
+    assert "85% of the Professional index" in card_text
+    assert "Professional (open) index" not in card_text
+
+    # Confidential provider sees both plain and open grades with their titles and the open-grade help sentence.
+    create_form = soup.find("form", attrs={"action": "/provider/chutes/offers"})
+    assert create_form is not None
+    assert (
+        "Open grades are for buyers who accept any provider. "
+        "The others are for confidential providers only."
+    ) in create_form.get_text(" ", strip=True)
+    choice_select = create_form.find("select", attrs={"name": "choice"})
+    assert choice_select is not None
+    option_pairs = [
+        (str(opt.get("value")), opt.get_text(" ", strip=True))
+        for opt in choice_select.find_all("option")
+    ]
+    option_map = dict(option_pairs)
+    assert "advanced|moonshotai/kimi-k3" in option_map
+    assert "advanced-open|moonshotai/kimi-k3" in option_map
+    assert option_map["advanced|moonshotai/kimi-k3"].endswith(", Advanced grade")
+    assert option_map["advanced-open|moonshotai/kimi-k3"].endswith(", Advanced (open) grade")
+    assert "professional|z-ai/glm-5.2" in option_map
+    assert "professional-open|z-ai/glm-5.2" in option_map
+    assert option_map["professional-open|z-ai/glm-5.2"].endswith(", Professional (open) grade")
+    assert "efficient|deepseek/deepseek-v4-flash-0731" in option_map
+    assert "efficient-open|deepseek/deepseek-v4-flash-0731" in option_map
+    assert option_map["efficient-open|deepseek/deepseek-v4-flash-0731"].endswith(", Efficient (open) grade")
+
+    # Non-confidential provider (deepinfra) sees only open-grade options, never plain confidential grades.
+    resp_open_only = client.get("/provider/deepinfra/offers")
+    assert resp_open_only.status_code == 200
+    soup_open_only = _assert_no_inline_script_style_or_handlers(resp_open_only.text)
+    open_form = soup_open_only.find("form", attrs={"action": "/provider/deepinfra/offers"})
+    assert open_form is not None
+    open_select = open_form.find("select", attrs={"name": "choice"})
+    assert open_select is not None
+    open_values = [str(opt.get("value")) for opt in open_select.find_all("option")]
+    assert open_values
+    assert all(val.split("|", 1)[0].endswith("-open") for val in open_values)
+    assert "advanced-open|moonshotai/kimi-k3" in open_values
+
+    # Statement shows "Professional (open)" while CSV carries raw "professional-open".
+    fake.views.fills[(ws.id, "chutes")] = [
+        make_seller_fill(grant_id="grant-open-1", grade="professional-open")
+    ]
+    stmt_resp = client.get(f"/provider/chutes/pool?account={ws.id}&days=30")
+    assert stmt_resp.status_code == 200
+    stmt_soup = _assert_no_inline_script_style_or_handlers(stmt_resp.text)
+    fills_table = stmt_soup.select("main table.leaderboard-table")[1]
+    assert "Professional (open)" in fills_table.select("tbody tr")[0].get_text(" ", strip=True)
+
+    csv_resp = client.get(f"/provider/chutes/pool.csv?account={ws.id}&days=30")
+    assert csv_resp.status_code == 200
+    csv_rows = list(csv.DictReader(io.StringIO(csv_resp.text)))
+    assert len(csv_rows) == 1
+    assert csv_rows[0]["grade"] == "professional-open"

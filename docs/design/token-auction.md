@@ -20,8 +20,9 @@ backfills, classification, document processing, an agent's background steps.
 Today the only way to connect them is the ordinary price list. This design
 lets a provider offer capacity through its dashboard at a price tied to the
 grade index, and lets a buyer post work with a price limit and a deadline. The
-buyer names a capability grade, not a model or a provider, and the work always
-runs in confidential compute.
+buyer names a capability grade, not a model or a provider. Work runs in
+confidential compute by default, or in a separate open book when the buyer
+chooses `"open"`.
 
 The same auction prices a shortage. A bid may be above the index, and when
 there is less capacity than work the bids that pay most are served first, so
@@ -46,13 +47,13 @@ What is new is the part that decides who runs where, when, and at what price.
 
 | Term | Rule |
 | --- | --- |
-| Instrument | Work on one capability grade, run in confidential compute. Advanced, Professional and Efficient first: every grade with a member that a provider can serve in confidential compute. Frontier joins when one of its members can be. |
+| Instrument | Work on one capability grade. Plain grades (`advanced`, `professional`, `efficient`) run in confidential compute only. Open grades (`advanced-open`, `professional-open`, `efficient-open`) share the same index and model list, and accept any provider of a listed model. Frontier joins when one of its members can be served. |
 | Deliverable | Any model on the grade's published, dated list. The grade is a floor (quality, context length, output length, features), not a model. An order that needs more than the floor is refused at entry, so every offer in a grade can serve every order in it. |
 | Quantity | Requests. One request occupies one slot of a provider's capacity until it finishes. |
 | Unit of charge | The weighted token: a cached input token counts 1, an uncached input token 10, an output token 40. |
 | Price | Microdollars per billion weighted tokens. Quoted to people as a percentage of the grade index. |
 | Order type | Limit only, and the limit may be above the index. A bid is good until its deadline, from the next round (one minute) to 31 days out. |
-| At the deadline | Work still open runs at the spot price, in confidential compute, unless the buyer chose to cancel it instead. |
+| At the deadline | Work still open runs at the spot price, in confidential compute unless the buyer chose `"open"`, or is canceled if the buyer chose `"cancel"`. |
 | Naming | Nobody is named before a fill. The result names the model that ran, and the provider only if that provider opted in. |
 
 One number prices everything: at price `p` the input rate is `10p`, the output
@@ -929,9 +930,15 @@ The gateway turns `max_price` into whole basis points of the index
 (`limit_bps`) and `finish_within` into whole seconds (`lifetime_seconds`).
 It refuses more than 28 days itself while its batch bucket deletes objects
 after 30. A pool batch is text only and has at most 50,000 requests.
-`min_privacy` stays in the gateway: it is not sent to the control plane, and
-every order rests in the one book of confidential offers whatever its value.
-It changes only the run at the spot price (the last part of this section).
+With `"confidential"` (the default), the gateway registers the order under the
+plain grade (`advanced`, `professional`, or `efficient`), where only
+confidential providers may offer, and runs any post-deadline work on
+confidential providers only. With `"open"`, the gateway registers the order
+under `<grade>-open` (`advanced-open`, `professional-open`, or
+`efficient-open`), where any provider of a listed model may compete in a
+separate book with its own price, and post-deadline work may use any provider
+of the alias with no confidentiality promise. Thinking and reasoning settings
+are refused on `"open"` batches.
 
 Every request has a bound, which the gateway works out before it registers
 the order and without knowing which model will run the request:
@@ -1219,9 +1226,13 @@ UTF-8 bytes, 400 beyond), `limit` (1 to 100, 400 beyond), `lease_seconds` (1 to
 
 `quantity` is a number of requests. `provider` and `model` are the offer's
 own strings, unchanged: the route's provider id and the public catalog model
-id, which the gateway looks up as a pair in its compiled list of
-confidential routes. A grant whose pair the gateway does not have is settled
-at once with `delivered_quantity` 0.
+id. For a plain grade, the gateway looks up that pair in its compiled list of
+confidential routes. For an open grade (`<grade>-open`), the response entry
+also carries `upstream_model`: the provider's own upstream model id from the
+catalog's prepaid Credits endpoint (`upstream_id or model_id`), omitted if the
+catalog no longer has that endpoint. Plain-grade grants do not carry
+`upstream_model`. A grant whose pair the gateway does not have is settled at
+once with `delivered_quantity` 0.
 
 One holder per order and replay: single-holder admission and claiming run in
 one transaction step per order, so concurrent calls cannot split an order
@@ -1491,9 +1502,10 @@ in the control plane needs no gateway release.
   batch said `min_privacy` "open", `provider.min_privacy` is set to
   `"confidential"`.
 - **Which models an offer may name.** A provider and model may be offered
-  in a grade only if the model is in the alias pool of that grade and that
-  provider serves it on a confidential route, so that what a grade delivers
-  and what its spot run falls back to are one list. Where offers are
+  in a grade only if the model is in the alias pool of that grade's plain
+  grade and that provider serves it on a current, non-retired Credits route
+  (and on a confidential route for a plain grade), so that what a grade
+  delivers and what its spot run falls back to are one list. Where offers are
   accepted is where this is checked.
 
 ## Market data and integrity (planned)

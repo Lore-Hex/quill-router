@@ -738,7 +738,10 @@ class Settings(BaseSettings):
     auction_database_schema: str = "auction"
     auction_database_ca_pem: str | None = None
     auction_fee_bps: int = Field(default=550, ge=0, le=10_000)
-    auction_grades: str = "advanced,professional,efficient"
+    auction_grades: str = (
+        "advanced,professional,efficient,"
+        "advanced-open,professional-open,efficient-open"
+    )
     auction_index_max_age_days: int = Field(default=7, ge=1, le=365)
     auction_offered_grant_max_age_seconds: int = Field(
         default=180,

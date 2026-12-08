@@ -2466,9 +2466,11 @@ role is lent only for the minutes between them.
    ```
 
    Proof: one line, `auction_schema.applied`, whose JSON says
-   `"schema":"auction"`, `"schema_created":true` and lists the three grades
+   `"schema":"auction"`, `"schema_created":true` and lists the six grades
    under `added_grades`. It also carries the book's identity as `book_id`,
-   twelve hexadecimal characters: write it down for step 6.
+   twelve hexadecimal characters: write it down for step 6. (If new grades are
+   later added to `TR_AUCTION_GRADES` before the schema job is rerun, the round
+   tick adds each missing configured grade before running its round.)
 
    ```bash
    gcloud logging read \

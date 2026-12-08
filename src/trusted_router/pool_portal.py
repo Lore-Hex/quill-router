@@ -22,7 +22,7 @@ from fastapi import HTTPException
 from trusted_router.catalog_registry import MODELS
 from trusted_router.config import Settings
 from trusted_router.storage_models import AuthSession
-from trusted_router.token_auction import lifecycle, offerable, pricing
+from trusted_router.token_auction import lifecycle, offerable, plain_grade, pricing
 from trusted_router.token_auction.access import selling_allowed as selling_allowed
 from trusted_router.token_auction.book import BookStopped
 from trusted_router.token_auction.service import AuctionUnavailable
@@ -58,6 +58,9 @@ _GRADE_TITLES: dict[str, str] = {
     "advanced": "Advanced",
     "professional": "Professional",
     "efficient": "Efficient",
+    "advanced-open": "Advanced (open)",
+    "professional-open": "Professional (open)",
+    "efficient-open": "Efficient (open)",
 }
 
 
@@ -149,18 +152,36 @@ def offer_choices(provider: str, grades: Sequence[str]) -> tuple[OfferChoice, ..
 def qualifying_models_by_grade(
     grades: Sequence[str],
 ) -> tuple[tuple[str, str, tuple[str, ...]], ...]:
-    """Return ``(grade, title, model_ids)`` for every configured grade with qualifying models."""
+    """Return ``(grade, title, model_ids)`` for configured grades with qualifying models.
+
+    Plain and open grades share one model list, so when both are configured
+    they are shown once under the plain grade instead of repeating the list.
+    """
     pairs = offerable.offerable_pairs()
-    result: list[tuple[str, str, tuple[str, ...]]] = []
+    grade_set = set(grades)
+    grouped: list[tuple[str, list[str]]] = []
+    group_index: dict[str, int] = {}
     for grade in grades:
+        base = plain_grade(grade)
+        key = base if base in grade_set else grade
+        idx = group_index.get(key)
+        if idx is None:
+            group_index[key] = len(grouped)
+            grouped.append((key, [grade]))
+        else:
+            grouped[idx][1].append(grade)
+
+    result: list[tuple[str, str, tuple[str, ...]]] = []
+    for display_grade, member_grades in grouped:
         seen: set[str] = set()
         models: list[str] = []
-        for pair in pairs:
-            if pair.grade == grade and pair.model not in seen:
-                seen.add(pair.model)
-                models.append(pair.model)
+        for member in member_grades:
+            for pair in pairs:
+                if pair.grade == member and pair.model not in seen:
+                    seen.add(pair.model)
+                    models.append(pair.model)
         if models:
-            result.append((grade, grade_title(grade), tuple(models)))
+            result.append((display_grade, grade_title(display_grade), tuple(models)))
     return tuple(result)
 
 

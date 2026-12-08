@@ -19,6 +19,7 @@ from trusted_router.auth import SettingsDep
 from trusted_router.catalog_registry import MODELS
 from trusted_router.config import Settings
 from trusted_router.routes.console._shared import ConsoleContext, ConsoleDep, render
+from trusted_router.token_auction import plain_grade
 from trusted_router.token_auction.book import NotFoundError, Order, RuleError
 from trusted_router.token_auction.lifecycle import GrantStatus, OnDeadline, OrderStatus
 from trusted_router.token_auction.views import BuyerFill
@@ -110,10 +111,11 @@ class _FillView:
 
 def _order_view(order: Order) -> _OrderView:
     grade_label = pool_portal.grade_title(order.grade)
+    index_grade_label = pool_portal.grade_title(plain_grade(order.grade))
     inp, out = pool_portal.format_price_rates(order.limit_price)
     if order.limit_bps is not None:
         pct = pool_portal.format_percent_bps(order.limit_bps)
-        limit_primary = f"{pct} of the {grade_label} index"
+        limit_primary = f"{pct} of the {index_grade_label} index"
         limit_secondary: str | None = (
             f"at most {inp} per million input tokens and {out} per million output tokens"
         )
