@@ -654,8 +654,10 @@ whether more are waiting.
   token ceilings when it runs them (reasoning output included), and reports
   only what was delivered. Otherwise delivered work cannot be charged, the
   grant lapses, and the work is run again unpaid.
-- *One order's ledger instructions are applied in order, and each ledger
-  call is made once for its event id.* Reading the pending instructions
+- *One order's ledger instructions are applied in order, and each event
+  id moves money at most once.* A ledger call can be made more than once
+  for one event id (two workers that read the same row both call), and the
+  later call is a replay. Reading the pending instructions
   claims nothing, so two workers can read the same row. The book refuses
   to mark one applied ahead of an earlier one, and answering a hold or
   marking a row a second time with the same result is a replay. What
@@ -746,8 +748,20 @@ provider enclave ◀──requests── batch worker ◀──claim── grant
   the tick failed, and 0 with a heartbeat otherwise; any failure is logged
   at ERROR with the report. Its report line and the schema job's line carry
   the book's identity, so that a log shows which database a job acted on.
-  No log line or report carries exception text, a connection string, a
-  password or a token.
+  A heartbeat that cannot be written is logged and does not change the
+  exit code: the missing heartbeat is the signal.
+- **What the logs can carry.** The exchange's own code never logs or
+  reports exception text. Its lines carry fixed event names, fixed reason
+  codes, an exception's type name and a code location. A failed connection
+  attempt and a failed check of a connection at checkout are replaced by
+  a fixed error (fixed text and the original type name) before the
+  connection pool logs them, and the round job logs a heartbeat it could
+  not write as a fixed event. One thing is not sanitized: what the
+  database driver itself logs while it discards a connection that is
+  already broken, a rollback that fails on a dead connection for example.
+  That is the driver's text. It can contain the driver's and the server's
+  error text for an established connection. It does not contain a
+  password, a token or a connection string.
 - **Run.** The batch worker inside the gateway enclave claims grants, the way
   it claims video jobs today, runs the requests against the provider's
   attested endpoint, and reports delivered counts and token totals per grant.
@@ -927,7 +941,11 @@ concerns.
   is rejected in the same step if it is still pending; an order canceled
   in the meantime stays canceled. A failure that is not final, such as a
   timeout, leaves the row unmarked, and the next pass tries it again:
-  every pass starts from the first unapplied row. Nothing is stored
+  every pass starts from the first unapplied row. A pass counts as failed
+  every instruction it could not confirm, which is not the same as every
+  row still pending: when the write that marks a row commits and only its
+  acknowledgment is lost, or another worker completes the row first, the
+  pass reports a failure and the row is applied. Nothing is stored
   about attempts; a row that keeps failing is counted and logged on
   every pass. Keeping a count of attempts and the time of the next one
   beside the row is future work. A cancel can arrive while the hold of a `pending_new` order is
@@ -961,6 +979,9 @@ concerns.
 - **Which grant runs first.** Nothing orders a claim unless the claim asks,
   so the claim says `ORDER BY created_at, grant_id` with `FOR UPDATE
   SKIP LOCKED`, and the index on unclaimed grants serves that order. A
+  claim for one grade, or for one order, reads its own index of unclaimed
+  grants in the same order, so that it does not read another grade's or
+  another order's grants on the way. A
   round's grants share one creation time, so within a round they then go
   in id order, apart from any that another gateway has locked. If
   gateways, and not capacity, are what work waits for, a grant should

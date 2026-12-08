@@ -332,6 +332,12 @@ CREATE INDEX IF NOT EXISTS auction_grants_to_claim
     ON auction_grants (created_at, grant_id)
     WHERE status = 'offered';
 
+-- Offered grants by grade for grade-filtered claims, so a claim in one grade
+-- never walks another grade's grants or claimed, settled, or lapsed history.
+CREATE INDEX IF NOT EXISTS auction_grants_to_claim_by_grade
+    ON auction_grants (grade, created_at, grant_id)
+    WHERE status = 'offered';
+
 -- Offered grants by order for per-order claims and ready-order discovery,
 -- so neither walks claimed, settled, or lapsed grant history.
 CREATE INDEX IF NOT EXISTS auction_grants_offered_by_order

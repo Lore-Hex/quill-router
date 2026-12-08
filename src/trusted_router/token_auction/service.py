@@ -6,6 +6,23 @@ process-wide lazy singleton via ``get_auction_service``.
 
 Schema application is never automatic: only ``AuctionService.apply_schema``
 calls ``AuctionBook.apply_schema``, invoked explicitly by ``schema_cli``.
+
+Log rule: what this package guarantees about log lines and reports, and where
+the guarantee ends.
+
+1. The exchange's own code never logs or reports exception text. Its lines
+   carry fixed event names, fixed reason codes, an exception's type name and
+   a code location.
+2. A failed connection attempt and a failed checkout check are replaced by
+   ``AuctionPoolConnectionError`` (fixed text and the original type name, no
+   cause, no context) before the connection pool logs them.
+3. The round job logs a heartbeat that could not be written as a fixed event
+   with the type name and a code location.
+4. What the database driver itself logs while it discards a connection that
+   is already broken (a rollback or a close that fails on a dead connection,
+   for example) is the driver's text and is not sanitized. It can contain
+   the driver's and the server's error text for an established connection. It
+   does not contain a password, a token or a connection string.
 """
 
 from __future__ import annotations
@@ -136,15 +153,15 @@ class _UnavailableDrainWorker:
 
 
 class AuctionUnavailable(Exception):
-    """Raised when the token auction feature is disabled or not configured."""
+    """Raised when the token auction feature is disabled, not configured, or closed."""
 
 
 class AuctionPoolConnectionError(Exception):
-    """Sanitized exchange-database connection failure.
+    """Sanitized exchange-database connection or checkout-check failure.
 
     Carries only fixed text and the original exception's type name, with
-    neither ``__cause__`` nor ``__context__``, so ``psycopg_pool``'s logger
-    never records raw driver, server, or IAM token provider exception text.
+    neither ``__cause__`` nor ``__context__``, so failed connection attempts
+    and failed checkout checks are sanitized before ``psycopg_pool`` logs them.
     """
 
     def __init__(self, error_type: str) -> None:
@@ -496,7 +513,11 @@ class _SanitizedIamTokenConnectionPool(_IamTokenConnectionPool):
 
 
 def _check_pool_connection(conn: psycopg.Connection[Any]) -> None:
-    """Verify an idle pooled connection is alive without leaking raw error text."""
+    """Verify an idle pooled connection is alive.
+
+    Replaces any check failure with ``AuctionPoolConnectionError`` before the
+    connection pool logs it.
+    """
     error_type: str | None = None
     try:
         ConnectionPool.check_connection(conn)
@@ -831,10 +852,10 @@ class AuctionService:
         Raises ``ValueError`` if ``budget_seconds`` is not a finite number
         greater than zero (booleans are refused), or ``AuctionUnavailable`` if
         the service has been closed. Otherwise never raises an ``Exception`` to
-        its caller: failures (including pool startup failures) are logged with
-        fixed event names, exception type names, and code locations (never raw
-        exception text), counted in the returned ``TickReport``, and do not
-        prevent later parts from running.
+        its caller: failures (including pool startup failures) are logged by
+        this service with fixed event names, exception type names, and code
+        locations (never raw exception text), counted in the returned
+        ``TickReport``, and do not prevent later parts from running.
         """
         validated_budget = _validate_budget_seconds(budget_seconds)
         tick_start = clock()
@@ -935,6 +956,13 @@ class AuctionService:
         )
 
     def _read_book_id(self) -> str | None:
+        """Read the book identity once per tick for the report line.
+
+        The ledger worker reads ``book_id()`` again itself at the start of
+        every ``apply`` and every ``drain`` call (one read per drain page) so
+        it builds event ids from the value the database gives it at that
+        moment, not from a value handed to it.
+        """
         try:
             return self._book.book_id()
         except Exception as exc:

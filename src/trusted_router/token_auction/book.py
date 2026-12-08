@@ -1923,16 +1923,23 @@ class AuctionBook:
                     [limit],
                 ).fetchall()
             elif grade is not None:
+                # `grade >= x AND grade <= x` selects exactly the rows that
+                # `grade = x` selects. It is written this way, with grade kept
+                # in ORDER BY, so that the planner reads
+                # auction_grants_to_claim_by_grade. Given `grade = x` it drops
+                # grade from the sort order and can choose
+                # auction_grants_to_claim instead, which reads the other
+                # grades' offered grants on the way.
                 picked = conn.execute(
                     """
                     SELECT grant_id
                     FROM auction_grants
-                    WHERE status = 'offered' AND grade = %s
-                    ORDER BY created_at, grant_id
+                    WHERE status = 'offered' AND grade >= %s AND grade <= %s
+                    ORDER BY grade, created_at, grant_id
                     FOR UPDATE SKIP LOCKED
                     LIMIT %s
                     """,
-                    [grade, limit],
+                    [grade, grade, limit],
                 ).fetchall()
             else:
                 assert order_id is not None

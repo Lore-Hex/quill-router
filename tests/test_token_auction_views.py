@@ -34,6 +34,7 @@ from trusted_router.token_auction.book import (
     NotFoundError,
     Offer,
     Order,
+    OutboxKind,
     RuleError,
 )
 from trusted_router.token_auction.lifecycle import (
@@ -1421,7 +1422,7 @@ def test_seller_fills_visibility_money_offer_filter_and_paging_with_ties(env: Vi
     assert r1.round is not None
     assert len(r1.grants) >= 3
 
-    # Round 2 on 'pro' after settling/freeing capacity later; first let's claim and act on r1 grants.
+    # Partition the round's grants by seller, then claim and act on them.
     s1_r1_grants = [g for g in r1.grants if g.seller == "seller-1"]
     s2_r1_grants = [g for g in r1.grants if g.seller == "seller-2"]
     assert len(s1_r1_grants) >= 2
@@ -1687,6 +1688,63 @@ def test_seller_fills_visibility_money_offer_filter_and_paging_with_ties(env: Vi
     )
     assert lp1 + lp2 + lp3 == low_all
     assert lp4 == ()
+
+
+def test_seller_earnings_stay_after_the_charge_is_applied_to_the_ledger(env: ViewsEnv) -> None:
+    """A fill's earnings and fee, and the daily totals, come from the charge
+    instruction whether or not the ledger worker has applied it yet."""
+    env.book.add_grade("pro")
+    env.book.place_offer(
+        offer_id="ap-offer",
+        grade="pro",
+        owner="seller-ap",
+        provider="prov-ap",
+        model="m/ap",
+        limit_price=10_000_000,
+        max_concurrency=5,
+    )
+    env.book.resume_offer("ap-offer")
+    _place_funded_order(
+        env.book,
+        order_id="ap-ord",
+        grade="pro",
+        owner="buyer-ap",
+        limit_price=10_000_000,
+        quantity=2,
+    )
+    result = env.book.run_round("pro")
+    assert result.grants
+    grant_id = result.grants[0].grant_id
+    assert len(env.book.claim_grants("gw-ap", limit=1, lease_seconds=60)) == 1
+    settled = env.book.settle_grant(
+        grant_id, "gw-ap", delivered_quantity=2, input_tokens=2_000, output_tokens=500, fee_bps=1200
+    )
+    assert settled.charged_microdollars > 0
+
+    fills_before = env.views.seller_fills("seller-ap")
+    # Two days, so that a run across UTC midnight still finds the fill.
+    daily_before = env.views.seller_daily("seller-ap", days=2)
+    assert len(fills_before) == 1
+    assert len(daily_before) == 1
+    fill = fills_before[0]
+    assert fill.earned_microdollars > 0
+    assert fill.fee_microdollars > 0
+    assert fill.earned_microdollars + fill.fee_microdollars == settled.charged_microdollars
+    assert daily_before[0].earned_microdollars == fill.earned_microdollars
+    assert daily_before[0].fee_microdollars == fill.fee_microdollars
+
+    charges = [
+        instruction
+        for instruction in env.book.pending_ledger_instructions(limit=100)
+        if instruction.kind is OutboxKind.CHARGE
+    ]
+    assert [instruction.grant_id for instruction in charges] == [grant_id]
+    applied = env.book.mark_ledger_instruction_applied(charges[0].outbox_id)
+    assert applied.applied_at is not None
+
+    assert env.views.seller_fills("seller-ap") == fills_before
+    assert env.views.seller_fills("seller-ap", offer_id="ap-offer") == fills_before
+    assert env.views.seller_daily("seller-ap", days=2) == daily_before
 
 
 def test_seller_daily_totals_boundaries_non_settled_exclusion_and_session_timezone(
@@ -2121,6 +2179,57 @@ def test_list_orders_visibility_status_filter_and_paging_with_ties(env: ViewsEnv
     assert np3 == ()
 
 
+def test_list_orders_status_and_cursor_branch_returns_at_most_limit(env: ViewsEnv) -> None:
+    """With a status filter and a cursor, a page holds at most ``limit`` orders
+    even when more of them remain."""
+    env.book.add_grade("pro")
+    placed = [f"lim-ord-{n}" for n in range(4)]
+    for order_id in placed:
+        _place_funded_order(
+            env.book, order_id=order_id, grade="pro", owner="buyer-lim", limit_price=10_000_000, quantity=1
+        )
+    # Distinct, increasing creation times, so that the newest-first order is known.
+    base = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    for minute, order_id in enumerate(placed):
+        env.set_timestamps(
+            table="auction_orders", row_id=order_id, created_at=base + timedelta(minutes=minute)
+        )
+    newest_first = list(reversed(placed))
+
+    everything = env.views.list_orders("buyer-lim", status=OrderStatus.NEW)
+    assert [o.order_id for o in everything] == newest_first
+
+    page_1 = env.views.list_orders("buyer-lim", status=OrderStatus.NEW, limit=1)
+    assert [o.order_id for o in page_1] == newest_first[:1]
+    # Three orders remain after the cursor; a page of one returns one.
+    page_2 = env.views.list_orders(
+        "buyer-lim",
+        status=OrderStatus.NEW,
+        limit=1,
+        before=(page_1[-1].created_at, page_1[-1].order_id),
+    )
+    assert [o.order_id for o in page_2] == newest_first[1:2]
+    page_3 = env.views.list_orders(
+        "buyer-lim",
+        status=OrderStatus.NEW,
+        limit=2,
+        before=(page_2[-1].created_at, page_2[-1].order_id),
+    )
+    assert [o.order_id for o in page_3] == newest_first[2:4]
+    page_4 = env.views.list_orders(
+        "buyer-lim",
+        status=OrderStatus.NEW,
+        limit=2,
+        before=(page_3[-1].created_at, page_3[-1].order_id),
+    )
+    assert page_4 == ()
+    # The same cursor without the status filter (the other cursor branch).
+    plain_2 = env.views.list_orders(
+        "buyer-lim", limit=1, before=(page_1[-1].created_at, page_1[-1].order_id)
+    )
+    assert [o.order_id for o in plain_2] == newest_first[1:2]
+
+
 def test_get_order_for_and_get_order_for_batch_indistinguishable_for_foreign_ids(
     env: ViewsEnv,
 ) -> None:
@@ -2443,6 +2552,14 @@ def test_list_grades_and_latest_rounds_and_list_rounds(env: ViewsEnv) -> None:
     assert grades[0].last_cleared_at.tzinfo == UTC
     assert grades[1] == TapeGrade(grade="efficient", halted=True, last_cleared_at=None)
     assert grades[2].halted is False and grades[2].last_cleared_at is not None
+    assert grades[2].last_cleared_at.tzinfo == UTC
+    # The value is the grade row's own (the round rows above were re-dated by
+    # hand; the grade rows were not).
+    for tape_grade in (grades[0], grades[2]):
+        book_grade = env.book.get_grade(tape_grade.grade)
+        assert book_grade is not None and book_grade.last_cleared_at is not None
+        assert tape_grade.last_cleared_at == book_grade.last_cleared_at
+    assert grades[0].last_cleared_at != grades[2].last_cleared_at
     assert "operator-secret-incident-123" not in repr(grades)
 
     # latest_rounds: only grades that have cleared ('advanced', 'pro'), ordered by grade ASC.
@@ -3122,7 +3239,7 @@ def test_explain_plans_use_indexes_for_every_public_method(env: ViewsEnv) -> Non
         env.book.add_grade(g)
 
     # Load 750 background offers, 750 background orders, 750 background grants
-    # (mix of settled across dates and offered/unsettled), and 750+ background rounds
+    # (600 settled and 150 offered, all created at the time of the run), and 750+ background rounds
     # across other grades BEFORE adding the target account so statistics mirror real history.
     bg_grades = ("advanced", "efficient", "frontier")
     for i in range(250):
@@ -3328,6 +3445,47 @@ def test_explain_plans_use_indexes_for_every_public_method(env: ViewsEnv) -> Non
                 if "created_at" in filter_cond or "order_id" in filter_cond:
                     failures.append(
                         f"{case.label} kept created_at/order_id in Filter "
+                        f"(Filter={filter_cond!r}):\n{full_plan}"
+                    )
+        if case.method == "seller_fills":
+            # No page of a provider's fills may sort: the index gives the order.
+            for node in nodes:
+                if node.get("Node Type") in ("Sort", "Incremental Sort"):
+                    failures.append(
+                        f"{case.label} sorted ({node.get('Node Type')}):\n{full_plan}"
+                    )
+        if case.method in ("seller_daily", "daily_summary"):
+            # The day window is a range on the index, not a filter over all history.
+            column = "updated_at" if case.method == "seller_daily" else "cleared_at"
+            range_nodes = [n for n in nodes if n.get("Index Name") in case.expected_indexes]
+            if not range_nodes:
+                failures.append(f"{case.label} has no scan of {case.expected_indexes}:\n{full_plan}")
+            for node in range_nodes:
+                index_cond = str(node.get("Index Cond") or "")
+                if f"{column} >= " not in index_cond or f"{column} < " not in index_cond:
+                    failures.append(
+                        f"{case.label} did not push the day window into Index Cond "
+                        f"(Index Cond={index_cond!r}):\n{full_plan}"
+                    )
+        if case.method == "seller_fills" and case.has_cursor:
+            # A later page seeks to the cursor: the whole row comparison belongs
+            # in the Index Cond. In a Filter, every earlier fill is read first.
+            grant_nodes = [n for n in nodes if n.get("Relation Name") == "auction_grants"]
+            if not grant_nodes:
+                failures.append(f"{case.label} did not scan auction_grants:\n{full_plan}")
+            for node in grant_nodes:
+                index_cond = str(node.get("Index Cond") or "")
+                filter_cond = str(node.get("Filter") or "")
+                if not re.search(
+                    r"ROW\(\s*created_at\s*,\s*grant_id\s*\)\s*<", index_cond
+                ):
+                    failures.append(
+                        f"{case.label} did not push full row comparison into Index Cond "
+                        f"(Index Cond={index_cond!r}):\n{full_plan}"
+                    )
+                if "created_at" in filter_cond or "grant_id" in filter_cond:
+                    failures.append(
+                        f"{case.label} kept created_at/grant_id in Filter "
                         f"(Filter={filter_cond!r}):\n{full_plan}"
                     )
 

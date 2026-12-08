@@ -118,9 +118,9 @@ def test_ledger_event_id_prefix_and_validation() -> None:
         with pytest.raises(RuleError):
             ledger_event_id(bad_book, "release:ord-1")  # type: ignore[arg-type]
     for bad in ("", None, 123):
-        with pytest.raises(RuleError, match="order_id"):
+        with pytest.raises(RuleError, match=r"\Aorder_id must be a non-empty string\Z"):
             hold_event_id(TEST_BOOK_ID, bad)  # type: ignore[arg-type]
-        with pytest.raises(RuleError, match="idempotency_key"):
+        with pytest.raises(RuleError, match=r"\Aidempotency_key must be a non-empty string\Z"):
             ledger_event_id(TEST_BOOK_ID, bad)  # type: ignore[arg-type]
 
 
@@ -220,43 +220,49 @@ def test_store_adapter_zero_amounts_make_no_store_calls() -> None:
 
     # Non-integer / negative amounts and empty ids are refused with RuleError naming the argument.
     for bad in (-1, True, 1.0):
-        with pytest.raises(RuleError, match="amount_microdollars"):
+        with pytest.raises(
+            RuleError, match=r"\Aamount_microdollars must be a non-negative whole number\Z"
+        ):
             adapter.hold(
                 workspace_id="ws-1",
                 amount_microdollars=bad,  # type: ignore[arg-type]
                 event_id=hold_event_id(TEST_BOOK_ID, "bad"),
             )
-        with pytest.raises(RuleError, match="amount_microdollars"):
+        with pytest.raises(
+            RuleError, match=r"\Aamount_microdollars must be a non-negative whole number\Z"
+        ):
             adapter.pay_provider(
                 workspace_id="ws-seller",
                 amount_microdollars=bad,  # type: ignore[arg-type]
                 event_id=ledger_event_id(TEST_BOOK_ID, "charge:bad"),
             )
-        with pytest.raises(RuleError, match="amount_microdollars"):
+        with pytest.raises(
+            RuleError, match=r"\Aamount_microdollars must be a non-negative whole number\Z"
+        ):
             adapter.release(
                 workspace_id="ws-1",
                 amount_microdollars=bad,  # type: ignore[arg-type]
                 event_id=ledger_event_id(TEST_BOOK_ID, "release:bad"),
             )
-    with pytest.raises(RuleError, match="workspace_id"):
+    with pytest.raises(RuleError, match=r"\Aworkspace_id must be a non-empty string\Z"):
         adapter.hold(workspace_id="", amount_microdollars=10, event_id=hold_event_id(TEST_BOOK_ID, "e"))
-    with pytest.raises(RuleError, match="event_id"):
+    with pytest.raises(RuleError, match=r"\Aevent_id must be a non-empty string\Z"):
         adapter.hold(workspace_id="ws-1", amount_microdollars=10, event_id="")
-    with pytest.raises(RuleError, match="workspace_id"):
+    with pytest.raises(RuleError, match=r"\Aworkspace_id must be a non-empty string\Z"):
         adapter.pay_provider(
             workspace_id="",
             amount_microdollars=10,
             event_id=ledger_event_id(TEST_BOOK_ID, "charge:e"),
         )
-    with pytest.raises(RuleError, match="event_id"):
+    with pytest.raises(RuleError, match=r"\Aevent_id must be a non-empty string\Z"):
         adapter.pay_provider(workspace_id="ws-seller", amount_microdollars=10, event_id="")
-    with pytest.raises(RuleError, match="workspace_id"):
+    with pytest.raises(RuleError, match=r"\Aworkspace_id must be a non-empty string\Z"):
         adapter.release(
             workspace_id="",
             amount_microdollars=10,
             event_id=ledger_event_id(TEST_BOOK_ID, "release:e"),
         )
-    with pytest.raises(RuleError, match="event_id"):
+    with pytest.raises(RuleError, match=r"\Aevent_id must be a non-empty string\Z"):
         adapter.release(workspace_id="ws-1", amount_microdollars=10, event_id="")
 
 
@@ -4355,16 +4361,21 @@ def test_k4_oversized_event_id_refused_without_ledger_call(
         ).apply(long_hold_oid)
     assert rep_long_hold == DrainReport(hold=KindReport(failed=1))
     assert fake.calls == []
-    assert any("event_id_too_long" in r.getMessage() for r in caplog.records)
+    assert any(
+        r.getMessage().endswith(" reason=event_id_too_long") for r in caplog.records
+    )
 
-    # 2. Charge: 161-char event_id fails with event_id_too_long and no ledger call.
+    # 2. Charge: 160-char event_id is accepted; 161-char fails with event_id_too_long and no ledger call.
     caplog.clear()
+    fake.calls.clear()
     charge_prefix_len = len(f"{EVENT_ID_PREFIX}{TEST_BOOK_ID}:charge:")  # 28
+    ok_gid = "g" * (MAX_LEDGER_EVENT_ID_CHARS - charge_prefix_len)
     long_gid = "g" * (MAX_LEDGER_EVENT_ID_CHARS - charge_prefix_len + 1)
+    assert len(ledger_event_id(TEST_BOOK_ID, f"charge:{ok_gid}")) == MAX_LEDGER_EVENT_ID_CHARS
     assert len(ledger_event_id(TEST_BOOK_ID, f"charge:{long_gid}")) == MAX_LEDGER_EVENT_ID_CHARS + 1
     charge_order = make_order("ord-long-ch", OrderState(OrderStatus.FILLED, 1, 0, 0, 1), charged=300)
-    charge_grant = Grant(
-        grant_id=long_gid,
+    ok_charge_grant = Grant(
+        grant_id=ok_gid,
         clear_id=1,
         grade="pro",
         order_id="ord-long-ch",
@@ -4382,6 +4393,21 @@ def test_k4_oversized_event_id_refused_without_ledger_call(
         created_at=now,
         updated_at=now,
     )
+    ok_charge_row = LedgerInstruction(
+        2, OutboxKind.CHARGE, "ord-long-ch", ok_gid, 300, 270, 30, f"charge:{ok_gid}", now, None, False
+    )
+    assert AuctionLedgerWorker(
+        SingleInstructionStubBook(
+            order_obj=charge_order,
+            outbox_rows=(ok_charge_row,),
+            grant_obj=ok_charge_grant,
+        ),
+        fake,
+    ).apply("ord-long-ch") == DrainReport(charge=KindReport(applied=1))
+    assert len(fake.calls) == 1
+
+    fake.calls.clear()
+    charge_grant = replace(ok_charge_grant, grant_id=long_gid)
     long_charge_row = LedgerInstruction(
         2, OutboxKind.CHARGE, "ord-long-ch", long_gid, 300, 270, 30, f"charge:{long_gid}", now, None, False
     )
@@ -4396,13 +4422,30 @@ def test_k4_oversized_event_id_refused_without_ledger_call(
         ).apply("ord-long-ch")
     assert rep_long_ch == DrainReport(charge=KindReport(failed=1))
     assert fake.calls == []
-    assert any("event_id_too_long" in r.getMessage() for r in caplog.records)
+    assert any(
+        r.getMessage().endswith(" reason=event_id_too_long") for r in caplog.records
+    )
 
-    # 3. Release: 161-char event_id fails with event_id_too_long and no ledger call.
+    # 3. Release: 160-char event_id is accepted; 161-char fails with event_id_too_long and no ledger call.
     caplog.clear()
+    fake.calls.clear()
     rel_prefix_len = len(f"{EVENT_ID_PREFIX}{TEST_BOOK_ID}:release:")  # 29
+    ok_rel_oid = "r" * (MAX_LEDGER_EVENT_ID_CHARS - rel_prefix_len)
     long_rel_oid = "r" * (MAX_LEDGER_EVENT_ID_CHARS - rel_prefix_len + 1)
+    assert len(ledger_event_id(TEST_BOOK_ID, f"release:{ok_rel_oid}")) == MAX_LEDGER_EVENT_ID_CHARS
     assert len(ledger_event_id(TEST_BOOK_ID, f"release:{long_rel_oid}")) == MAX_LEDGER_EVENT_ID_CHARS + 1
+    ok_rel_order = make_order(ok_rel_oid, OrderState(OrderStatus.CANCELED, 1, 0, 0, 0), charged=0)
+    ok_rel_outbox = (
+        LedgerInstruction(1, OutboxKind.HOLD, ok_rel_oid, None, 1_000, 0, 0, f"hold:{ok_rel_oid}", now, now, False),
+        LedgerInstruction(2, OutboxKind.RELEASE, ok_rel_oid, None, 1_000, 0, 0, f"release:{ok_rel_oid}", now, None, False),
+    )
+    assert AuctionLedgerWorker(
+        SingleInstructionStubBook(order_obj=ok_rel_order, outbox_rows=ok_rel_outbox),
+        fake,
+    ).apply(ok_rel_oid) == DrainReport(release=KindReport(applied=1))
+    assert len(fake.calls) == 1
+
+    fake.calls.clear()
     rel_order = make_order(long_rel_oid, OrderState(OrderStatus.CANCELED, 1, 0, 0, 0), charged=0)
     rel_outbox = (
         LedgerInstruction(1, OutboxKind.HOLD, long_rel_oid, None, 1_000, 0, 0, f"hold:{long_rel_oid}", now, now, False),
@@ -4415,7 +4458,9 @@ def test_k4_oversized_event_id_refused_without_ledger_call(
         ).apply(long_rel_oid)
     assert rep_long_rel == DrainReport(release=KindReport(failed=1))
     assert fake.calls == []
-    assert any("event_id_too_long" in r.getMessage() for r in caplog.records)
+    assert any(
+        r.getMessage().endswith(" reason=event_id_too_long") for r in caplog.records
+    )
 
 
 # --- (o) K5: Validators table-driven pure tests, hold race, & new checks -----
@@ -4543,6 +4588,25 @@ def test_k5_validators_accept_valid_inputs() -> None:
     )
     assert ledger_mod._validate_charge("ord-v", ch_row, (ch_row,), ch_order) is None
     assert ledger_mod._validate_charge_grant(ch_row, _pure_grant(), ch_order) is None
+    # Minimum positive charge (1 microdollar) and an earlier already-applied row in pending.
+    ch_one = _pure_instr(
+        2,
+        OutboxKind.CHARGE,
+        grant_id="g-v1",
+        amount_microdollars=1,
+        provider_microdollars=1,
+        fee_microdollars=0,
+    )
+    ch_one_order = _pure_order(
+        state=OrderState(OrderStatus.PARTIALLY_FILLED, 2, 1, 0, 1),
+        charged_microdollars=1,
+    )
+    assert ledger_mod._validate_charge("ord-v", ch_one, (ch_one,), ch_one_order) is None
+    h_earlier_applied = _pure_instr(1, OutboxKind.HOLD, amount_microdollars=1_000, applied_at=now)
+    assert (
+        ledger_mod._validate_charge("ord-v", ch_row, (ch_row, h_earlier_applied), ch_order)
+        is None
+    )
 
     # Valid release (accepted hold with applied charge).
     h_applied = _pure_instr(1, OutboxKind.HOLD, amount_microdollars=1_000, applied_at=now)
@@ -4564,6 +4628,26 @@ def test_k5_validators_accept_valid_inputs() -> None:
         "ord-v", rel_700, (h_applied, ch_applied, rel_700), final_order
     )
     assert hold_out == h_applied and reason is None
+
+    # Valid release with a 1-microdollar applied charge (minimum positive charge amount).
+    ch_one_applied = _pure_instr(
+        2,
+        OutboxKind.CHARGE,
+        grant_id="g-v1",
+        amount_microdollars=1,
+        provider_microdollars=1,
+        fee_microdollars=0,
+        applied_at=now,
+    )
+    rel_999 = _pure_instr(3, OutboxKind.RELEASE, amount_microdollars=999)
+    final_one_order = _pure_order(
+        state=OrderState(OrderStatus.CANCELED, 2, 0, 0, 1),
+        charged_microdollars=1,
+    )
+    hold_out_one, reason_one = ledger_mod._validate_release(
+        "ord-v", rel_999, (h_applied, ch_one_applied, rel_999), final_one_order
+    )
+    assert hold_out_one == h_applied and reason_one is None
 
     # Valid release (refused hold, no charges).
     h_ref = _pure_instr(1, OutboxKind.HOLD, amount_microdollars=1_000, applied_at=now, refused=True)
@@ -4765,12 +4849,32 @@ def test_k5_validate_hold_every_refusal_reason(
             "order_id_mismatch",
         ),
         (
+            "order_id_mismatch_on_order",
+            lambda _now: (
+                "ord-v",
+                _pure_instr(2, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=300, provider_microdollars=284, fee_microdollars=16),
+                (_pure_instr(2, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=300, provider_microdollars=284, fee_microdollars=16),),
+                _pure_order(order_id="ord-other", state=OrderState(OrderStatus.PARTIALLY_FILLED, 2, 1, 0, 1), charged_microdollars=300),
+            ),
+            "order_id_mismatch",
+        ),
+        (
             "order_missing_owner",
             lambda _now: (
                 "ord-v",
                 _pure_instr(2, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=300, provider_microdollars=284, fee_microdollars=16),
                 (_pure_instr(2, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=300, provider_microdollars=284, fee_microdollars=16),),
                 _pure_order(owner="", state=OrderState(OrderStatus.PARTIALLY_FILLED, 2, 1, 0, 1), charged_microdollars=300),
+            ),
+            "order_missing_owner",
+        ),
+        (
+            "order_missing_owner_non_string",
+            lambda _now: (
+                "ord-v",
+                _pure_instr(2, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=300, provider_microdollars=284, fee_microdollars=16),
+                (_pure_instr(2, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=300, provider_microdollars=284, fee_microdollars=16),),
+                _pure_order(owner=123, state=OrderState(OrderStatus.PARTIALLY_FILLED, 2, 1, 0, 1), charged_microdollars=300),
             ),
             "order_missing_owner",
         ),
@@ -4783,6 +4887,26 @@ def test_k5_validate_hold_every_refusal_reason(
                     _pure_instr(2, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=300, provider_microdollars=284, fee_microdollars=16),
                     _pure_instr(1, OutboxKind.HOLD),
                 ),
+                _pure_order(state=OrderState(OrderStatus.PARTIALLY_FILLED, 2, 1, 0, 1), charged_microdollars=300),
+            ),
+            "charge_not_first_pending",
+        ),
+        (
+            "charge_not_first_pending_empty",
+            lambda _now: (
+                "ord-v",
+                _pure_instr(2, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=300, provider_microdollars=284, fee_microdollars=16),
+                (),
+                _pure_order(state=OrderState(OrderStatus.PARTIALLY_FILLED, 2, 1, 0, 1), charged_microdollars=300),
+            ),
+            "charge_not_first_pending",
+        ),
+        (
+            "charge_not_first_pending_head_mismatch",
+            lambda _now: (
+                "ord-v",
+                _pure_instr(2, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=300, provider_microdollars=284, fee_microdollars=16),
+                (_pure_instr(3, OutboxKind.RELEASE),),
                 _pure_order(state=OrderState(OrderStatus.PARTIALLY_FILLED, 2, 1, 0, 1), charged_microdollars=300),
             ),
             "charge_not_first_pending",
@@ -4803,6 +4927,26 @@ def test_k5_validate_hold_every_refusal_reason(
                 "ord-v",
                 _pure_instr(2, OutboxKind.CHARGE, grant_id=None, amount_microdollars=300, provider_microdollars=284, fee_microdollars=16, idempotency_key="charge:g-v1"),
                 (_pure_instr(2, OutboxKind.CHARGE, grant_id=None, amount_microdollars=300, provider_microdollars=284, fee_microdollars=16, idempotency_key="charge:g-v1"),),
+                _pure_order(state=OrderState(OrderStatus.PARTIALLY_FILLED, 2, 1, 0, 1), charged_microdollars=300),
+            ),
+            "charge_missing_grant_id",
+        ),
+        (
+            "charge_missing_grant_id_empty",
+            lambda _now: (
+                "ord-v",
+                _pure_instr(2, OutboxKind.CHARGE, grant_id="", amount_microdollars=300, provider_microdollars=284, fee_microdollars=16, idempotency_key="charge:"),
+                (_pure_instr(2, OutboxKind.CHARGE, grant_id="", amount_microdollars=300, provider_microdollars=284, fee_microdollars=16, idempotency_key="charge:"),),
+                _pure_order(state=OrderState(OrderStatus.PARTIALLY_FILLED, 2, 1, 0, 1), charged_microdollars=300),
+            ),
+            "charge_missing_grant_id",
+        ),
+        (
+            "charge_missing_grant_id_non_string",
+            lambda _now: (
+                "ord-v",
+                _pure_instr(2, OutboxKind.CHARGE, grant_id=123, amount_microdollars=300, provider_microdollars=284, fee_microdollars=16, idempotency_key="charge:123"),
+                (_pure_instr(2, OutboxKind.CHARGE, grant_id=123, amount_microdollars=300, provider_microdollars=284, fee_microdollars=16, idempotency_key="charge:123"),),
                 _pure_order(state=OrderState(OrderStatus.PARTIALLY_FILLED, 2, 1, 0, 1), charged_microdollars=300),
             ),
             "charge_missing_grant_id",
@@ -4858,11 +5002,31 @@ def test_k5_validate_hold_every_refusal_reason(
             "invalid_charge_split",
         ),
         (
+            "invalid_charge_split_negative_provider_minus_one",
+            lambda _now: (
+                "ord-v",
+                _pure_instr(2, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=300, provider_microdollars=-1, fee_microdollars=301),
+                (_pure_instr(2, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=300, provider_microdollars=-1, fee_microdollars=301),),
+                _pure_order(state=OrderState(OrderStatus.PARTIALLY_FILLED, 2, 1, 0, 1), charged_microdollars=300),
+            ),
+            "invalid_charge_split",
+        ),
+        (
             "invalid_charge_split_negative_fee",
             lambda _now: (
                 "ord-v",
                 _pure_instr(2, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=300, provider_microdollars=400, fee_microdollars=-100),
                 (_pure_instr(2, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=300, provider_microdollars=400, fee_microdollars=-100),),
+                _pure_order(state=OrderState(OrderStatus.PARTIALLY_FILLED, 2, 1, 0, 1), charged_microdollars=300),
+            ),
+            "invalid_charge_split",
+        ),
+        (
+            "invalid_charge_split_negative_fee_minus_one",
+            lambda _now: (
+                "ord-v",
+                _pure_instr(2, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=300, provider_microdollars=301, fee_microdollars=-1),
+                (_pure_instr(2, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=300, provider_microdollars=301, fee_microdollars=-1),),
                 _pure_order(state=OrderState(OrderStatus.PARTIALLY_FILLED, 2, 1, 0, 1), charged_microdollars=300),
             ),
             "invalid_charge_split",
@@ -4899,7 +5063,14 @@ def test_k5_validate_charge_every_refusal_reason(
         ("grant_not_settled", _pure_grant(status=GrantStatus.CLAIMED), "grant_not_settled:status=claimed"),
         ("grant_buyer_mismatch", _pure_grant(buyer="ws-other-buyer"), "grant_buyer_mismatch"),
         ("grant_charge_mismatch", _pure_grant(charged_microdollars=301), "grant_charge_mismatch:grant=301:outbox=300"),
+        # Equal in value to the instruction's amount but not a whole number.
+        (
+            "grant_charge_not_whole",
+            _pure_grant(charged_microdollars=300.0),
+            "grant_charge_mismatch:grant=300.0:outbox=300",
+        ),
         ("grant_missing_seller", _pure_grant(seller=""), "grant_missing_seller"),
+        ("grant_missing_seller_non_string", _pure_grant(seller=123), "grant_missing_seller"),
     ],
     ids=lambda x: x if isinstance(x, str) else "",
 )
@@ -4950,12 +5121,32 @@ def test_k5_validate_charge_grant_every_refusal_reason(
             "order_id_mismatch",
         ),
         (
+            "order_id_mismatch_on_order",
+            lambda now: (
+                "ord-v",
+                _pure_instr(2, OutboxKind.RELEASE),
+                (_pure_instr(1, OutboxKind.HOLD, applied_at=now), _pure_instr(2, OutboxKind.RELEASE)),
+                _pure_order(order_id="ord-other", state=OrderState(OrderStatus.CANCELED, 2, 0, 0, 0)),
+            ),
+            "order_id_mismatch",
+        ),
+        (
             "order_missing_owner",
             lambda now: (
                 "ord-v",
                 _pure_instr(2, OutboxKind.RELEASE),
                 (_pure_instr(1, OutboxKind.HOLD, applied_at=now), _pure_instr(2, OutboxKind.RELEASE)),
                 _pure_order(owner="", state=OrderState(OrderStatus.CANCELED, 2, 0, 0, 0)),
+            ),
+            "order_missing_owner",
+        ),
+        (
+            "order_missing_owner_non_string",
+            lambda now: (
+                "ord-v",
+                _pure_instr(2, OutboxKind.RELEASE),
+                (_pure_instr(1, OutboxKind.HOLD, applied_at=now), _pure_instr(2, OutboxKind.RELEASE)),
+                _pure_order(owner=123, state=OrderState(OrderStatus.CANCELED, 2, 0, 0, 0)),
             ),
             "order_missing_owner",
         ),
@@ -5000,6 +5191,16 @@ def test_k5_validate_charge_grant_every_refusal_reason(
             "hold_not_applied",
         ),
         (
+            "hold_not_applied_same_outbox_id",
+            lambda now: (
+                "ord-v",
+                _pure_instr(1, OutboxKind.RELEASE),
+                (_pure_instr(1, OutboxKind.HOLD, applied_at=now), _pure_instr(1, OutboxKind.RELEASE)),
+                _pure_order(state=OrderState(OrderStatus.CANCELED, 2, 0, 0, 0)),
+            ),
+            "hold_not_applied",
+        ),
+        (
             "unexpected_release_row_count",
             lambda now: (
                 "ord-v",
@@ -5007,6 +5208,19 @@ def test_k5_validate_charge_grant_every_refusal_reason(
                 (
                     _pure_instr(1, OutboxKind.HOLD, applied_at=now),
                     _pure_instr(2, OutboxKind.RELEASE),
+                    _pure_instr(3, OutboxKind.RELEASE),
+                ),
+                _pure_order(state=OrderState(OrderStatus.CANCELED, 2, 0, 0, 0)),
+            ),
+            "unexpected_release_row_count",
+        ),
+        (
+            "unexpected_release_row_id_mismatch",
+            lambda now: (
+                "ord-v",
+                _pure_instr(2, OutboxKind.RELEASE),
+                (
+                    _pure_instr(1, OutboxKind.HOLD, applied_at=now),
                     _pure_instr(3, OutboxKind.RELEASE),
                 ),
                 _pure_order(state=OrderState(OrderStatus.CANCELED, 2, 0, 0, 0)),
@@ -5022,6 +5236,38 @@ def test_k5_validate_charge_grant_every_refusal_reason(
                     _pure_instr(1, OutboxKind.HOLD, applied_at=now),
                     _pure_instr(2, OutboxKind.RELEASE, amount_microdollars=700),
                     _pure_instr(3, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=300, provider_microdollars=284, fee_microdollars=16, applied_at=now),
+                ),
+                _pure_order(state=OrderState(OrderStatus.CANCELED, 2, 0, 0, 1), charged_microdollars=300),
+            ),
+            "charge_after_or_unapplied_before_release",
+        ),
+        (
+            "charge_unapplied_same_outbox_id_as_release",
+            lambda now: (
+                "ord-v",
+                _pure_instr(2, OutboxKind.RELEASE, amount_microdollars=700),
+                (
+                    _pure_instr(1, OutboxKind.HOLD, applied_at=now),
+                    _pure_instr(2, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=300, provider_microdollars=284, fee_microdollars=16, applied_at=None),
+                    _pure_instr(2, OutboxKind.RELEASE, amount_microdollars=700),
+                ),
+                _pure_order(state=OrderState(OrderStatus.CANCELED, 2, 0, 0, 1), charged_microdollars=300),
+            ),
+            "charge_after_or_unapplied_before_release",
+        ),
+        (
+            # Outbox ids are unique, so the book cannot produce this. The validator
+            # still requires every charge to be strictly earlier than the release,
+            # as it does for the hold, so an applied charge with the release's own
+            # id is refused.
+            "charge_applied_same_outbox_id_as_release",
+            lambda now: (
+                "ord-v",
+                _pure_instr(2, OutboxKind.RELEASE, amount_microdollars=700),
+                (
+                    _pure_instr(1, OutboxKind.HOLD, applied_at=now),
+                    _pure_instr(2, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=300, provider_microdollars=284, fee_microdollars=16, applied_at=now),
+                    _pure_instr(2, OutboxKind.RELEASE, amount_microdollars=700),
                 ),
                 _pure_order(state=OrderState(OrderStatus.CANCELED, 2, 0, 0, 1), charged_microdollars=300),
             ),
@@ -5066,12 +5312,36 @@ def test_k5_validate_charge_grant_every_refusal_reason(
             "invalid_charge_amount",
         ),
         (
+            "invalid_charge_amount_non_integer",
+            lambda now: (
+                "ord-v",
+                _pure_instr(3, OutboxKind.RELEASE, amount_microdollars=700),
+                (
+                    _pure_instr(1, OutboxKind.HOLD, applied_at=now),
+                    _pure_instr(2, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=300.0, provider_microdollars=284, fee_microdollars=16, applied_at=now),
+                    _pure_instr(3, OutboxKind.RELEASE, amount_microdollars=700),
+                ),
+                _pure_order(state=OrderState(OrderStatus.CANCELED, 2, 0, 0, 1), charged_microdollars=300),
+            ),
+            "invalid_charge_amount",
+        ),
+        (
             "negative_amount",
             lambda now: (
                 "ord-v",
                 _pure_instr(2, OutboxKind.RELEASE, amount_microdollars=-1),
                 (_pure_instr(1, OutboxKind.HOLD, applied_at=now), _pure_instr(2, OutboxKind.RELEASE, amount_microdollars=-1)),
                 _pure_order(state=OrderState(OrderStatus.CANCELED, 2, 0, 0, 0)),
+            ),
+            "negative_amount",
+        ),
+        (
+            "negative_amount_on_hold",
+            lambda now: (
+                "ord-v",
+                _pure_instr(2, OutboxKind.RELEASE, amount_microdollars=0),
+                (_pure_instr(1, OutboxKind.HOLD, amount_microdollars=-1, applied_at=now), _pure_instr(2, OutboxKind.RELEASE, amount_microdollars=0)),
+                _pure_order(state=OrderState(OrderStatus.CANCELED, 2, 0, 0, 0), hold_microdollars=-1),
             ),
             "negative_amount",
         ),
@@ -7226,7 +7496,7 @@ def test_the_longest_event_id_of_every_kind_fits_every_backends_column(env: Ledg
         hold_microdollars=50_000,
     )
     # A grant id has a fixed width: the round number and the fill number are zero
-    # padded and the random part is eight hexadecimal characters.
+    # padded and the random part is thirty-two hexadecimal characters.
     assert re.fullmatch(r"grant-\d{19}-\d{7}-[0-9a-f]{32}", grant.grant_id)
     settled = book.settle_grant(
         grant.grant_id,
@@ -7480,6 +7750,850 @@ def test_apply_order_stops_if_book_repeats_same_outbox_id() -> None:
     assert stub.pending_reads == 2
     assert stub.record_calls == 1
     assert fake.balance("ws-buyer") == 500
+
+
+@pytest.mark.parametrize("bad_order_id", ["", None, 123], ids=["empty", "none", "int"])
+def test_worker_apply_rejects_invalid_order_id_before_reading_book(bad_order_id: Any) -> None:
+    class NeverCalledBook:
+        def book_id(self) -> str:
+            raise AssertionError("book_id must not be called for invalid order_id")
+
+        def pending_ledger_instructions(
+            self, *, limit: int = 100, order_id: str | None = None, after_outbox_id: int = 0
+        ) -> tuple[LedgerInstruction, ...]:
+            raise AssertionError("pending_ledger_instructions must not be called")
+
+        def get_order(self, order_id: str) -> Order | None:
+            raise AssertionError("get_order must not be called")
+
+        def get_grant(self, grant_id: str) -> Grant | None:
+            raise AssertionError("get_grant must not be called")
+
+        def list_order_outbox(self, order_id: str) -> tuple[LedgerInstruction, ...]:
+            raise AssertionError("list_order_outbox must not be called")
+
+        def record_hold_result(self, order_id: str, *, refused: bool = False) -> Order:
+            raise AssertionError("record_hold_result must not be called")
+
+        def mark_ledger_instruction_applied(self, outbox_id: int) -> LedgerInstruction:
+            raise AssertionError("mark_ledger_instruction_applied must not be called")
+
+    fake = FakeLedger()
+    worker = AuctionLedgerWorker(NeverCalledBook(), fake)
+    with pytest.raises(RuleError, match=r"\Aorder_id must be a non-empty string\Z"):
+        worker.apply(bad_order_id)
+    assert fake.calls == []
+
+
+def test_worker_drain_default_limit_is_100() -> None:
+    now = datetime(2026, 12, 5, 12, 0, tzinfo=UTC)
+    rows = {
+        i: _pure_instr(i, OutboxKind.HOLD, order_id=f"ord-def-{i}", amount_microdollars=10)
+        for i in range(1, 102)
+    }
+    orders = {
+        f"ord-def-{i}": _pure_order(order_id=f"ord-def-{i}", hold_microdollars=10)
+        for i in range(1, 102)
+    }
+
+    class DefaultLimitStubBook:
+        def __init__(self) -> None:
+            self.rows = dict(rows)
+            self.top_level_reads: list[tuple[int, int]] = []
+
+        def book_id(self) -> str:
+            return TEST_BOOK_ID
+
+        def pending_ledger_instructions(
+            self, *, limit: int = 100, order_id: str | None = None, after_outbox_id: int = 0
+        ) -> tuple[LedgerInstruction, ...]:
+            if order_id is None:
+                self.top_level_reads.append((limit, after_outbox_id))
+            items = [
+                r
+                for r in sorted(self.rows.values(), key=lambda x: x.outbox_id)
+                if r.applied_at is None
+                and r.outbox_id > after_outbox_id
+                and (order_id is None or r.order_id == order_id)
+            ]
+            return tuple(items[:limit])
+
+        def get_order(self, order_id: str) -> Order | None:
+            return orders.get(order_id)
+
+        def get_grant(self, grant_id: str) -> Grant | None:
+            return None
+
+        def list_order_outbox(self, order_id: str) -> tuple[LedgerInstruction, ...]:
+            return tuple(r for r in self.rows.values() if r.order_id == order_id)
+
+        def record_hold_result(self, order_id: str, *, refused: bool = False) -> Order:
+            for oid, r in list(self.rows.items()):
+                if r.order_id == order_id and r.kind is OutboxKind.HOLD:
+                    self.rows[oid] = replace(r, applied_at=now, refused=refused)
+            return orders[order_id]
+
+        def mark_ledger_instruction_applied(self, outbox_id: int) -> LedgerInstruction:
+            raise AssertionError("not expected")
+
+    stub = DefaultLimitStubBook()
+    fake = FakeLedger(balances={"ws-buyer": 10_000})
+    rep = AuctionLedgerWorker(stub, fake).drain()
+    assert stub.top_level_reads == [(100, 0)]
+    assert rep == DrainReport(hold=KindReport(applied=100), next_after_outbox_id=100)
+    assert rep.more_remain is True
+    assert stub.rows[101].applied_at is None
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_pattern"),
+    [
+        ({"limit": 0}, r"\Alimit must be a positive whole number\Z"),
+        ({"limit": -1}, r"\Alimit must be a positive whole number\Z"),
+        ({"limit": True}, r"\Alimit must be a positive whole number\Z"),
+        ({"limit": 1.0}, r"\Alimit must be a positive whole number\Z"),
+        ({"after_outbox_id": -1}, r"\Aafter_outbox_id must be a non-negative whole number\Z"),
+        ({"after_outbox_id": True}, r"\Aafter_outbox_id must be a non-negative whole number\Z"),
+        ({"after_outbox_id": 1.0}, r"\Aafter_outbox_id must be a non-negative whole number\Z"),
+    ],
+    ids=[
+        "limit-zero",
+        "limit-neg",
+        "limit-bool",
+        "limit-float",
+        "cursor-neg",
+        "cursor-bool",
+        "cursor-float",
+    ],
+)
+def test_worker_drain_rejects_invalid_limit_and_cursor_before_reading_book(
+    kwargs: dict[str, Any],
+    expected_pattern: str,
+) -> None:
+    class NeverCalledBook:
+        def book_id(self) -> str:
+            raise AssertionError("book_id must not be called for invalid drain arguments")
+
+        def pending_ledger_instructions(
+            self, *, limit: int = 100, order_id: str | None = None, after_outbox_id: int = 0
+        ) -> tuple[LedgerInstruction, ...]:
+            raise AssertionError("pending_ledger_instructions must not be called")
+
+        def get_order(self, order_id: str) -> Order | None:
+            raise AssertionError("get_order must not be called")
+
+        def get_grant(self, grant_id: str) -> Grant | None:
+            raise AssertionError("get_grant must not be called")
+
+        def list_order_outbox(self, order_id: str) -> tuple[LedgerInstruction, ...]:
+            raise AssertionError("list_order_outbox must not be called")
+
+        def record_hold_result(self, order_id: str, *, refused: bool = False) -> Order:
+            raise AssertionError("record_hold_result must not be called")
+
+        def mark_ledger_instruction_applied(self, outbox_id: int) -> LedgerInstruction:
+            raise AssertionError("mark_ledger_instruction_applied must not be called")
+
+    fake = FakeLedger()
+    worker = AuctionLedgerWorker(NeverCalledBook(), fake)
+    with pytest.raises(RuleError, match=expected_pattern):
+        worker.drain(**kwargs)
+    assert fake.calls == []
+
+
+def test_apply_order_rejects_unsupported_instruction_kind_as_order_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    now = datetime(2026, 12, 5, 12, 0, tzinfo=UTC)
+    bogus_row = LedgerInstruction(
+        outbox_id=1,
+        kind="bogus",  # type: ignore[arg-type]
+        order_id="ord-bogus",
+        grant_id=None,
+        amount_microdollars=100,
+        provider_microdollars=0,
+        fee_microdollars=0,
+        idempotency_key="bogus:ord-bogus",
+        created_at=now,
+        applied_at=None,
+        refused=False,
+    )
+
+    class BogusKindBook:
+        def __init__(self) -> None:
+            self.pending_reads = 0
+
+        def book_id(self) -> str:
+            return TEST_BOOK_ID
+
+        def pending_ledger_instructions(
+            self, *, limit: int = 100, order_id: str | None = None, after_outbox_id: int = 0
+        ) -> tuple[LedgerInstruction, ...]:
+            self.pending_reads += 1
+            return (bogus_row,)
+
+        def get_order(self, order_id: str) -> Order | None:
+            raise AssertionError("get_order must not be called for unsupported kind")
+
+        def get_grant(self, grant_id: str) -> Grant | None:
+            raise AssertionError("get_grant must not be called for unsupported kind")
+
+        def list_order_outbox(self, order_id: str) -> tuple[LedgerInstruction, ...]:
+            raise AssertionError("list_order_outbox must not be called for unsupported kind")
+
+        def record_hold_result(self, order_id: str, *, refused: bool = False) -> Order:
+            raise AssertionError("record_hold_result must not be called for unsupported kind")
+
+        def mark_ledger_instruction_applied(self, outbox_id: int) -> LedgerInstruction:
+            raise AssertionError("mark_ledger_instruction_applied must not be called")
+
+    stub = BogusKindBook()
+    fake = FakeLedger(balances={"ws-buyer": 1_000})
+    with caplog.at_level(logging.ERROR, logger=ledger_mod.__name__):
+        rep = AuctionLedgerWorker(stub, fake).apply("ord-bogus")
+    assert rep == DrainReport(order_errors=1)
+    assert stub.pending_reads == 1
+    assert fake.calls == []
+    err_recs = [
+        r for r in caplog.records if r.levelno == logging.ERROR and "auction_ledger.order_error" in r.getMessage()
+    ]
+    assert len(err_recs) == 1
+    msg = err_recs[0].getMessage()
+    assert "order_id=ord-bogus" in msg
+    assert "error_type=RuntimeError" in msg
+    assert "kind=" not in msg
+    assert "where=" in msg
+
+
+def test_apply_order_stops_without_rereading_on_failed_instruction(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    hold_row = _pure_instr(1, OutboxKind.HOLD, order_id="ord-stop", amount_microdollars=500)
+
+    class MissingOrderBook:
+        def __init__(self) -> None:
+            self.pending_reads = 0
+
+        def book_id(self) -> str:
+            return TEST_BOOK_ID
+
+        def pending_ledger_instructions(
+            self, *, limit: int = 100, order_id: str | None = None, after_outbox_id: int = 0
+        ) -> tuple[LedgerInstruction, ...]:
+            self.pending_reads += 1
+            return (hold_row,)
+
+        def get_order(self, order_id: str) -> Order | None:
+            return None
+
+        def get_grant(self, grant_id: str) -> Grant | None:
+            return None
+
+        def list_order_outbox(self, order_id: str) -> tuple[LedgerInstruction, ...]:
+            return (hold_row,)
+
+        def record_hold_result(self, order_id: str, *, refused: bool = False) -> Order:
+            raise AssertionError("not expected")
+
+        def mark_ledger_instruction_applied(self, outbox_id: int) -> LedgerInstruction:
+            raise AssertionError("not expected")
+
+    stub = MissingOrderBook()
+    fake = FakeLedger(balances={"ws-buyer": 1_000})
+    with caplog.at_level(logging.ERROR, logger=ledger_mod.__name__):
+        rep = AuctionLedgerWorker(stub, fake).apply("ord-stop")
+    assert rep == DrainReport(hold=KindReport(failed=1))
+    assert stub.pending_reads == 1
+    assert fake.calls == []
+    inv_msgs = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.ERROR and "auction_ledger.invariant_failed" in r.getMessage()
+    ]
+    assert len(inv_msgs) == 1
+    assert inv_msgs[0].endswith(" reason=order_not_found")
+
+
+def test_record_ledger_failure_hold_missing_account_warns_and_stops_order(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    hold_row = _pure_instr(1, OutboxKind.HOLD, order_id="ord-hlf", amount_microdollars=500)
+    order = _pure_order(order_id="ord-hlf", hold_microdollars=500)
+    ev = hold_event_id(TEST_BOOK_ID, "ord-hlf")
+
+    class SingleHoldBook:
+        def __init__(self) -> None:
+            self.pending_reads = 0
+
+        def book_id(self) -> str:
+            return TEST_BOOK_ID
+
+        def pending_ledger_instructions(
+            self, *, limit: int = 100, order_id: str | None = None, after_outbox_id: int = 0
+        ) -> tuple[LedgerInstruction, ...]:
+            self.pending_reads += 1
+            return (hold_row,)
+
+        def get_order(self, order_id: str) -> Order | None:
+            return order
+
+        def get_grant(self, grant_id: str) -> Grant | None:
+            return None
+
+        def list_order_outbox(self, order_id: str) -> tuple[LedgerInstruction, ...]:
+            return (hold_row,)
+
+        def record_hold_result(self, order_id: str, *, refused: bool = False) -> Order:
+            raise AssertionError("must not record hold result on ledger failure")
+
+        def mark_ledger_instruction_applied(self, outbox_id: int) -> LedgerInstruction:
+            raise AssertionError("not expected")
+
+    stub = SingleHoldBook()
+    fake = FakeLedger(
+        balances={"ws-buyer": 1_000},
+        fail_hold_events={ev: LedgerError("missing_credit_account", cause_type="UpstreamStore")},
+    )
+    with caplog.at_level(logging.WARNING, logger=ledger_mod.__name__):
+        rep = AuctionLedgerWorker(stub, fake).apply("ord-hlf")
+    assert rep == DrainReport(hold=KindReport(failed=1))
+    assert stub.pending_reads == 1
+    assert len(fake.calls) == 1
+    recs = [r for r in caplog.records if "auction_ledger.failed" in r.getMessage()]
+    assert len(recs) == 1
+    assert recs[0].levelno == logging.WARNING
+    msg = recs[0].getMessage()
+    assert "kind=hold" in msg
+    assert "order_id=ord-hlf" in msg
+    assert f"event_id={ev}" in msg
+    assert "error_type=UpstreamStore" in msg
+    assert msg.endswith(" reason=missing_credit_account")
+
+
+def test_record_charge_ledger_failure_stops_without_rereading_order(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    charge_row = _pure_instr(
+        2,
+        OutboxKind.CHARGE,
+        order_id="ord-clf",
+        grant_id="g-clf",
+        amount_microdollars=300,
+        provider_microdollars=284,
+        fee_microdollars=16,
+    )
+    order = _pure_order(
+        order_id="ord-clf",
+        state=OrderState(OrderStatus.PARTIALLY_FILLED, 2, 1, 0, 1),
+        charged_microdollars=300,
+    )
+    grant = _pure_grant(grant_id="g-clf", order_id="ord-clf", charged_microdollars=300)
+    ev = ledger_event_id(TEST_BOOK_ID, "charge:g-clf")
+
+    class SingleChargeBook:
+        def __init__(self) -> None:
+            self.pending_reads = 0
+
+        def book_id(self) -> str:
+            return TEST_BOOK_ID
+
+        def pending_ledger_instructions(
+            self, *, limit: int = 100, order_id: str | None = None, after_outbox_id: int = 0
+        ) -> tuple[LedgerInstruction, ...]:
+            self.pending_reads += 1
+            return (charge_row,)
+
+        def get_order(self, order_id: str) -> Order | None:
+            return order
+
+        def get_grant(self, grant_id: str) -> Grant | None:
+            return grant
+
+        def list_order_outbox(self, order_id: str) -> tuple[LedgerInstruction, ...]:
+            raise AssertionError("list_order_outbox not expected for charge")
+
+        def record_hold_result(self, order_id: str, *, refused: bool = False) -> Order:
+            raise AssertionError("not expected")
+
+        def mark_ledger_instruction_applied(self, outbox_id: int) -> LedgerInstruction:
+            raise AssertionError("must not mark failed charge applied")
+
+    stub = SingleChargeBook()
+    fake = FakeLedger(
+        balances={"ws-buyer": 1_000, "ws-seller": 0},
+        fail_charge_events={ev: TimeoutError("charge timeout")},
+    )
+    with caplog.at_level(logging.ERROR, logger=ledger_mod.__name__):
+        rep = AuctionLedgerWorker(stub, fake).apply("ord-clf")
+    assert rep == DrainReport(charge=KindReport(failed=1))
+    assert stub.pending_reads == 1
+    assert len(fake.calls) == 1
+    recs = [r for r in caplog.records if "auction_ledger.failed" in r.getMessage()]
+    assert len(recs) == 1 and recs[0].levelno == logging.ERROR
+    msg = recs[0].getMessage()
+    assert "kind=charge" in msg
+    assert "grant_id=g-clf" in msg
+    assert "provider_workspace_id=ws-seller" in msg
+    assert "error_type=TimeoutError" in msg
+    assert msg.endswith(" reason=store_error")
+
+
+@pytest.mark.parametrize(
+    ("case_id", "make_outbox"),
+    [
+        (
+            "duplicate_hold_first_applied",
+            lambda now: (
+                _pure_instr(1, OutboxKind.HOLD, order_id="ord-hfp", amount_microdollars=500, applied_at=now),
+                _pure_instr(2, OutboxKind.HOLD, order_id="ord-hfp", amount_microdollars=500, applied_at=None),
+            ),
+        ),
+        (
+            "single_applied_hold_different_outbox_id",
+            lambda now: (
+                _pure_instr(2, OutboxKind.HOLD, order_id="ord-hfp", amount_microdollars=500, applied_at=now),
+            ),
+        ),
+    ],
+    ids=lambda x: x if isinstance(x, str) else "",
+)
+def test_apply_hold_already_applied_fast_path_requires_exact_single_matching_hold(
+    case_id: str,
+    make_outbox: Callable[[datetime], tuple[LedgerInstruction, ...]],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _ = case_id
+    now = datetime(2026, 12, 5, 12, 0, tzinfo=UTC)
+    pending_hold = _pure_instr(1, OutboxKind.HOLD, order_id="ord-hfp", amount_microdollars=500)
+    outbox = make_outbox(now)
+    order = _pure_order(order_id="ord-hfp", hold_microdollars=500)
+
+    class CorruptedHoldOutboxBook:
+        def __init__(self) -> None:
+            self.pending_reads = 0
+
+        def book_id(self) -> str:
+            return TEST_BOOK_ID
+
+        def pending_ledger_instructions(
+            self, *, limit: int = 100, order_id: str | None = None, after_outbox_id: int = 0
+        ) -> tuple[LedgerInstruction, ...]:
+            self.pending_reads += 1
+            return (pending_hold,)
+
+        def get_order(self, order_id: str) -> Order | None:
+            return order
+
+        def get_grant(self, grant_id: str) -> Grant | None:
+            return None
+
+        def list_order_outbox(self, order_id: str) -> tuple[LedgerInstruction, ...]:
+            return outbox
+
+        def record_hold_result(self, order_id: str, *, refused: bool = False) -> Order:
+            raise AssertionError("must not record hold result on corrupted outbox")
+
+        def mark_ledger_instruction_applied(self, outbox_id: int) -> LedgerInstruction:
+            raise AssertionError("not expected")
+
+    stub = CorruptedHoldOutboxBook()
+    fake = FakeLedger(balances={"ws-buyer": 1_000})
+    with caplog.at_level(logging.ERROR, logger=ledger_mod.__name__):
+        rep = AuctionLedgerWorker(stub, fake).apply("ord-hfp")
+    assert rep == DrainReport(hold=KindReport(failed=1))
+    assert stub.pending_reads == 1
+    assert fake.calls == []
+    inv_msgs = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.ERROR and "auction_ledger.invariant_failed" in r.getMessage()
+    ]
+    assert len(inv_msgs) == 1
+    assert inv_msgs[0].endswith(" reason=unexpected_hold_row_count")
+
+
+def test_apply_hold_logs_ledger_called_true_for_nonzero_hold(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    now = datetime(2026, 12, 5, 12, 0, tzinfo=UTC)
+    hold_row = _pure_instr(1, OutboxKind.HOLD, order_id="ord-hlc", amount_microdollars=500)
+    order = _pure_order(order_id="ord-hlc", hold_microdollars=500)
+
+    class SingleApplyHoldBook:
+        def __init__(self) -> None:
+            self.applied = False
+
+        def book_id(self) -> str:
+            return TEST_BOOK_ID
+
+        def pending_ledger_instructions(
+            self, *, limit: int = 100, order_id: str | None = None, after_outbox_id: int = 0
+        ) -> tuple[LedgerInstruction, ...]:
+            return () if self.applied else (hold_row,)
+
+        def get_order(self, order_id: str) -> Order | None:
+            return order
+
+        def get_grant(self, grant_id: str) -> Grant | None:
+            return None
+
+        def list_order_outbox(self, order_id: str) -> tuple[LedgerInstruction, ...]:
+            return (replace(hold_row, applied_at=now),) if self.applied else (hold_row,)
+
+        def record_hold_result(self, order_id: str, *, refused: bool = False) -> Order:
+            self.applied = True
+            return order
+
+        def mark_ledger_instruction_applied(self, outbox_id: int) -> LedgerInstruction:
+            raise AssertionError("not expected")
+
+    fake = FakeLedger(balances={"ws-buyer": 1_000})
+    with caplog.at_level(logging.INFO, logger=ledger_mod.__name__):
+        rep = AuctionLedgerWorker(SingleApplyHoldBook(), fake).apply("ord-hlc")
+    assert rep == DrainReport(hold=KindReport(applied=1))
+    assert fake.calls == [
+        LedgerCall("hold", "ws-buyer", 500, hold_event_id(TEST_BOOK_ID, "ord-hlc"))
+    ]
+    applied_msgs = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.INFO and "auction_ledger.applied" in r.getMessage()
+    ]
+    assert len(applied_msgs) == 1
+    assert "kind=hold" in applied_msgs[0]
+    assert "outcome=accepted" in applied_msgs[0]
+    assert "ledger_called=True" in applied_msgs[0]
+
+
+def test_apply_hold_unexpected_outcome_fails_as_order_error_without_recording(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    hold_row = _pure_instr(1, OutboxKind.HOLD, order_id="ord-hodd", amount_microdollars=500)
+    order = _pure_order(order_id="ord-hodd", hold_microdollars=500)
+
+    class SingleHoldNoRecordBook:
+        def __init__(self) -> None:
+            self.pending_reads = 0
+
+        def book_id(self) -> str:
+            return TEST_BOOK_ID
+
+        def pending_ledger_instructions(
+            self, *, limit: int = 100, order_id: str | None = None, after_outbox_id: int = 0
+        ) -> tuple[LedgerInstruction, ...]:
+            self.pending_reads += 1
+            return (hold_row,)
+
+        def get_order(self, order_id: str) -> Order | None:
+            return order
+
+        def get_grant(self, grant_id: str) -> Grant | None:
+            return None
+
+        def list_order_outbox(self, order_id: str) -> tuple[LedgerInstruction, ...]:
+            return (hold_row,)
+
+        def record_hold_result(self, order_id: str, *, refused: bool = False) -> Order:
+            raise AssertionError("must not record unexpected hold outcome")
+
+        def mark_ledger_instruction_applied(self, outbox_id: int) -> LedgerInstruction:
+            raise AssertionError("not expected")
+
+    class WeirdOutcomeLedger:
+        def hold(
+            self, *, workspace_id: str, amount_microdollars: int, event_id: str
+        ) -> HoldOutcome:
+            return "mystery"  # type: ignore[return-value]
+
+        def pay_provider(
+            self, *, workspace_id: str, amount_microdollars: int, event_id: str
+        ) -> None:
+            raise AssertionError("not expected")
+
+        def release(
+            self, *, workspace_id: str, amount_microdollars: int, event_id: str
+        ) -> None:
+            raise AssertionError("not expected")
+
+    stub = SingleHoldNoRecordBook()
+    with caplog.at_level(logging.ERROR, logger=ledger_mod.__name__):
+        rep = AuctionLedgerWorker(stub, WeirdOutcomeLedger()).apply("ord-hodd")
+    assert rep == DrainReport(hold=KindReport(failed=1))
+    assert stub.pending_reads == 1
+    err_msgs = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.ERROR and "auction_ledger.order_error" in r.getMessage()
+    ]
+    assert len(err_msgs) == 1
+    assert "order_id=ord-hodd" in err_msgs[0]
+    assert "kind=hold" in err_msgs[0]
+    assert "error_type=RuntimeError" in err_msgs[0]
+    assert "where=" in err_msgs[0]
+
+
+@pytest.mark.parametrize("case_id", ["unanswered", "conflict"])
+def test_apply_hold_unanswered_and_conflict_stop_without_rereading_order(
+    case_id: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    hold_row = _pure_instr(1, OutboxKind.HOLD, order_id="ord-hstop", amount_microdollars=500)
+    order = _pure_order(order_id="ord-hstop", hold_microdollars=500)
+
+    class HoldStopBook:
+        def __init__(self) -> None:
+            self.pending_reads = 0
+
+        def book_id(self) -> str:
+            return TEST_BOOK_ID
+
+        def pending_ledger_instructions(
+            self, *, limit: int = 100, order_id: str | None = None, after_outbox_id: int = 0
+        ) -> tuple[LedgerInstruction, ...]:
+            self.pending_reads += 1
+            return (hold_row,)
+
+        def get_order(self, order_id: str) -> Order | None:
+            return order
+
+        def get_grant(self, grant_id: str) -> Grant | None:
+            return None
+
+        def list_order_outbox(self, order_id: str) -> tuple[LedgerInstruction, ...]:
+            return (hold_row,)
+
+        def record_hold_result(self, order_id: str, *, refused: bool = False) -> Order:
+            if case_id == "conflict":
+                raise ConflictError("hold already recorded differently")
+            raise AssertionError("must not call record_hold_result for unanswered hold")
+
+        def mark_ledger_instruction_applied(self, outbox_id: int) -> LedgerInstruction:
+            raise AssertionError("not expected")
+
+    fake = FakeLedger(
+        balances={"ws-buyer": 1_000},
+        on_hold=(
+            (lambda _ws, _amt, _ev: HoldOutcome.UNANSWERED) if case_id == "unanswered" else None
+        ),
+    )
+    stub = HoldStopBook()
+    with caplog.at_level(logging.WARNING, logger=ledger_mod.__name__):
+        rep = AuctionLedgerWorker(stub, fake).apply("ord-hstop")
+    assert rep == DrainReport(hold=KindReport(failed=1))
+    assert stub.pending_reads == 1
+    assert len(fake.calls) == 1
+    if case_id == "unanswered":
+        assert any(
+            r.levelno == logging.WARNING and "auction_ledger.hold_unanswered" in r.getMessage()
+            for r in caplog.records
+        )
+    else:
+        assert any(
+            r.levelno == logging.ERROR and "auction_ledger.hold_answer_conflict" in r.getMessage()
+            for r in caplog.records
+        )
+
+
+def test_apply_charge_logs_ledger_called_true_for_nonzero_provider_share(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    charge_row = _pure_instr(
+        2,
+        OutboxKind.CHARGE,
+        order_id="ord-chlc",
+        grant_id="g-chlc",
+        amount_microdollars=300,
+        provider_microdollars=284,
+        fee_microdollars=16,
+    )
+    order = _pure_order(
+        order_id="ord-chlc",
+        state=OrderState(OrderStatus.PARTIALLY_FILLED, 2, 1, 0, 1),
+        charged_microdollars=300,
+    )
+    grant = _pure_grant(grant_id="g-chlc", order_id="ord-chlc", charged_microdollars=300)
+    ev = ledger_event_id(TEST_BOOK_ID, "charge:g-chlc")
+
+    class SingleApplyChargeBook:
+        def __init__(self) -> None:
+            self.applied = False
+
+        def book_id(self) -> str:
+            return TEST_BOOK_ID
+
+        def pending_ledger_instructions(
+            self, *, limit: int = 100, order_id: str | None = None, after_outbox_id: int = 0
+        ) -> tuple[LedgerInstruction, ...]:
+            return () if self.applied else (charge_row,)
+
+        def get_order(self, order_id: str) -> Order | None:
+            return order
+
+        def get_grant(self, grant_id: str) -> Grant | None:
+            return grant
+
+        def list_order_outbox(self, order_id: str) -> tuple[LedgerInstruction, ...]:
+            raise AssertionError("not expected for charge")
+
+        def record_hold_result(self, order_id: str, *, refused: bool = False) -> Order:
+            raise AssertionError("not expected")
+
+        def mark_ledger_instruction_applied(self, outbox_id: int) -> LedgerInstruction:
+            self.applied = True
+            return charge_row
+
+    fake = FakeLedger(balances={"ws-buyer": 1_000, "ws-seller": 0})
+    with caplog.at_level(logging.INFO, logger=ledger_mod.__name__):
+        rep = AuctionLedgerWorker(SingleApplyChargeBook(), fake).apply("ord-chlc")
+    assert rep == DrainReport(charge=KindReport(applied=1))
+    assert fake.calls == [LedgerCall("charge", "ws-seller", 284, ev)]
+    applied_msgs = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.INFO and "auction_ledger.applied" in r.getMessage()
+    ]
+    assert len(applied_msgs) == 1
+    assert "kind=charge" in applied_msgs[0]
+    assert "grant_id=g-chlc" in applied_msgs[0]
+    assert "provider_workspace_id=ws-seller" in applied_msgs[0]
+    assert "ledger_called=True" in applied_msgs[0]
+
+
+def test_apply_charge_unforeseen_error_logs_order_error_without_marking_applied(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    charge_row = _pure_instr(
+        2,
+        OutboxKind.CHARGE,
+        order_id="ord-chu",
+        grant_id="g-chu",
+        amount_microdollars=300,
+        provider_microdollars=284,
+        fee_microdollars=16,
+    )
+    order = _pure_order(
+        order_id="ord-chu",
+        state=OrderState(OrderStatus.PARTIALLY_FILLED, 2, 1, 0, 1),
+        charged_microdollars=300,
+    )
+    grant = _pure_grant(grant_id="g-chu", order_id="ord-chu", charged_microdollars=300)
+    ev = ledger_event_id(TEST_BOOK_ID, "charge:g-chu")
+
+    class ChargeNoMarkBook:
+        def __init__(self) -> None:
+            self.pending_reads = 0
+
+        def book_id(self) -> str:
+            return TEST_BOOK_ID
+
+        def pending_ledger_instructions(
+            self, *, limit: int = 100, order_id: str | None = None, after_outbox_id: int = 0
+        ) -> tuple[LedgerInstruction, ...]:
+            self.pending_reads += 1
+            return (charge_row,)
+
+        def get_order(self, order_id: str) -> Order | None:
+            return order
+
+        def get_grant(self, grant_id: str) -> Grant | None:
+            return grant
+
+        def list_order_outbox(self, order_id: str) -> tuple[LedgerInstruction, ...]:
+            raise AssertionError("not expected for charge")
+
+        def record_hold_result(self, order_id: str, *, refused: bool = False) -> Order:
+            raise AssertionError("not expected")
+
+        def mark_ledger_instruction_applied(self, outbox_id: int) -> LedgerInstruction:
+            raise AssertionError("must not mark charge applied after unforeseen error")
+
+    stub = ChargeNoMarkBook()
+    fake = FakeLedger(
+        balances={"ws-buyer": 1_000, "ws-seller": 0},
+        fail_charge_events={ev: RuntimeError("unexpected charge bug")},
+    )
+    with caplog.at_level(logging.INFO, logger=ledger_mod.__name__):
+        rep = AuctionLedgerWorker(stub, fake).apply("ord-chu")
+    assert rep == DrainReport(charge=KindReport(failed=1))
+    assert stub.pending_reads == 1
+    assert len(fake.calls) == 1
+    assert not any("auction_ledger.failed" in r.getMessage() for r in caplog.records)
+    assert not any("auction_ledger.applied" in r.getMessage() for r in caplog.records)
+    err_msgs = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.ERROR and "auction_ledger.order_error" in r.getMessage()
+    ]
+    assert len(err_msgs) == 1
+    assert "order_id=ord-chu" in err_msgs[0]
+    assert "kind=charge" in err_msgs[0]
+    assert "error_type=RuntimeError" in err_msgs[0]
+    assert "where=" in err_msgs[0]
+
+
+def test_apply_release_logs_ledger_called_true_and_rechecks_pending_queue(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    now = datetime(2026, 12, 5, 12, 0, tzinfo=UTC)
+    hold_row = _pure_instr(
+        1, OutboxKind.HOLD, order_id="ord-rllc", amount_microdollars=1_000, applied_at=now
+    )
+    rel_row = _pure_instr(2, OutboxKind.RELEASE, order_id="ord-rllc", amount_microdollars=1_000)
+    order = _pure_order(
+        order_id="ord-rllc",
+        state=OrderState(OrderStatus.CANCELED, 1, 0, 0, 0),
+        hold_microdollars=1_000,
+        charged_microdollars=0,
+    )
+    ev = ledger_event_id(TEST_BOOK_ID, "release:ord-rllc")
+
+    class SingleApplyReleaseBook:
+        def __init__(self) -> None:
+            self.applied = False
+            self.pending_reads = 0
+
+        def book_id(self) -> str:
+            return TEST_BOOK_ID
+
+        def pending_ledger_instructions(
+            self, *, limit: int = 100, order_id: str | None = None, after_outbox_id: int = 0
+        ) -> tuple[LedgerInstruction, ...]:
+            self.pending_reads += 1
+            return () if self.applied else (rel_row,)
+
+        def get_order(self, order_id: str) -> Order | None:
+            return order
+
+        def get_grant(self, grant_id: str) -> Grant | None:
+            return None
+
+        def list_order_outbox(self, order_id: str) -> tuple[LedgerInstruction, ...]:
+            return (hold_row, replace(rel_row, applied_at=now) if self.applied else rel_row)
+
+        def record_hold_result(self, order_id: str, *, refused: bool = False) -> Order:
+            raise AssertionError("not expected")
+
+        def mark_ledger_instruction_applied(self, outbox_id: int) -> LedgerInstruction:
+            self.applied = True
+            return rel_row
+
+    stub = SingleApplyReleaseBook()
+    fake = FakeLedger(balances={"ws-buyer": 1_000})
+    with caplog.at_level(logging.INFO, logger=ledger_mod.__name__):
+        rep = AuctionLedgerWorker(stub, fake).apply("ord-rllc")
+    assert rep == DrainReport(release=KindReport(applied=1))
+    assert stub.pending_reads == 2
+    assert fake.calls == [LedgerCall("release", "ws-buyer", 1_000, ev)]
+    applied_msgs = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.INFO and "auction_ledger.applied" in r.getMessage()
+    ]
+    assert len(applied_msgs) == 1
+    assert "kind=release" in applied_msgs[0]
+    assert "order_id=ord-rllc" in applied_msgs[0]
+    assert "hold_refused=False" in applied_msgs[0]
+    assert "ledger_called=True" in applied_msgs[0]
 
 
 @pytest.mark.parametrize("starting_balance", [5_000, 100], ids=["accepted", "refused"])

@@ -206,11 +206,14 @@ class KindReport:
     * ``applied``: instructions this pass applied (an accepted hold recorded,
       a charge marked applied, or a release marked applied).
     * ``refused``: holds the ledger refused and the book recorded as refused.
-    * ``failed``: instructions this pass could not apply (a foreseen ledger
-      error, an unanswered hold, an invariant failure, an answer that
-      conflicts with the one already recorded for a hold, or an unforeseen
-      exception while that instruction was in hand). All but the conflict
-      leave the row pending.
+    * ``failed``: instructions this pass could not confirm as applied (a
+      foreseen ledger error, an unanswered hold, an invariant failure, an
+      answer that conflicts with the one already recorded for a hold, or an
+      unforeseen exception while that instruction was in hand). A failed row
+      is usually still pending, but not always: the row is already applied
+      when the write that marked it committed and only its acknowledgment was
+      lost, or when another worker completed it in the meantime; and a
+      conflicting answer leaves the answer that was recorded first.
 
     When two workers apply the same row at the same moment, both workers may
     count it.
@@ -666,8 +669,9 @@ def _validate_release(
         return None, "unexpected_release_row_count"
     # Once the release is written the order is final (open=0, granted=0), so no new charge can appear after it;
     # every earlier charge was already applied before pending returned release first and applied_at only moves one way.
+    # Outbox ids are unique, so a charge can never share the release's id; like the hold above, it must be strictly earlier.
     charges = [row for row in outbox if row.kind is OutboxKind.CHARGE]
-    if any(c.outbox_id > instr.outbox_id or c.applied_at is None for c in charges):
+    if any(c.outbox_id >= instr.outbox_id or c.applied_at is None for c in charges):
         return None, "charge_after_or_unapplied_before_release"
     # hold.refused is immutable once hold.applied_at is set, and a refused order never gets charges.
     if hold.refused and charges:
