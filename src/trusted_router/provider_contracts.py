@@ -298,6 +298,11 @@ BASETEN_SYSTEMONE_MODEL_IDS: frozenset[str] = frozenset({
 # /evaluate, which Baseten does not serve.
 BASETEN_SYSTEMONE_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
 COHERE_COMMAND_NATIVE = frozenset({"command-r7b-12-2024", "command-r-08-2024", "command-r-plus-08-2024"})
+# Do not publish these batch-only adapters on older non-GCP gateways.
+QCP_1066_ASR_ROUTES = frozenset({
+    ("elevenlabs", "elevenlabs/scribe-v2"), ("elevenlabs", "elevenlabs/scribe-v2-medical"),
+    ("together", "nvidia/parakeet-tdt-0.6b-v3"),
+})
 # QCP #1044 runs these exact new or repaired native routes on GCP only.
 QCP_1044_GCP_ROUTES = frozenset({
     *(("cohere", "cohere/" + native) for native in COHERE_COMMAND_NATIVE),
@@ -332,7 +337,7 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     **{route: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
-       for route in QCP_1044_GCP_ROUTES},
+       for route in QCP_1044_GCP_ROUTES | QCP_1066_ASR_ROUTES},
     **{("mistral", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in MISTRAL_TYPED_MODELS},
     # QCP #1025 admits this managed identity. A control-plane rollout
