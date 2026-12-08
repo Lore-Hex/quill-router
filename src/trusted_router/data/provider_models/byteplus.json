@@ -163,8 +163,10 @@
         "tools",
         "prompt_caching"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-price"
+      "routable": true,
+      "input_token_price_per_m": 500000,
+      "output_token_price_per_m": 2500000,
+      "cached_input_token_price_per_m": 100000
     },
     {
       "display_name": "dola-seedream-5-0-flash",

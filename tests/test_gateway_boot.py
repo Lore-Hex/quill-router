@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
+from collections.abc import Callable
 from typing import Any
 
+import cbor2
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 
+from trusted_router import receipt_keys
 from trusted_router.config import Settings
 from trusted_router.gateway_boot import (
     BootAuthHeader,
@@ -19,7 +23,12 @@ from trusted_router.gateway_boot import (
     parse_boot_auth_header,
     verify_boot_auth,
 )
-from trusted_router.receipt_keys import b64url_encode, receipt_kid
+from trusted_router.receipt_keys import (
+    RECEIPT_KEY_GCP_NONCE_LABEL,
+    b64url_encode,
+    receipt_key_commitment,
+    receipt_kid,
+)
 from trusted_router.routes.internal import gateway
 from trusted_router.schemas import GatewayAuthorizeRequest, GatewayBootRegistrationRequest
 from trusted_router.storage import STORE
@@ -257,6 +266,270 @@ def test_boot_registration_rejects_evidence_that_does_not_commit_to_the_key(
             _registration_settings("sha256:" + "11" * 32),
         )
     assert STORE.get_gateway_boot(receipt_kid(jwk)) is None
+
+
+def test_boot_registration_requires_labelled_gcp_commitment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    STORE.reset()
+    digest = "sha256:" + "11" * 32
+    jwk = _jwk(Ed25519PrivateKey.generate())
+    kid = receipt_kid(jwk)
+    commitment_hex = receipt_key_commitment(jwk).hex()
+    header = b64url_encode(json.dumps({"alg": "RS256", "kid": "issuer-key"}).encode())
+
+    def gcp_token(nonces: list[str]) -> str:
+        payload = b64url_encode(json.dumps({"eat_nonce": nonces}).encode())
+        return f"{header}.{payload}.c2ln"
+
+    monkeypatch.setattr(gateway, "verify_gcp_attestation_chain", lambda _att: None)
+    monkeypatch.setattr(gateway, "gcp_attestation_image_digest", lambda _att: digest)
+
+    old_shape = gcp_token(["11" * 32, "22" * 32, commitment_hex])
+    with pytest.raises(HTTPException) as exc_info:
+        gateway._register_gateway_boot_sync(  # noqa: SLF001
+            _request(),
+            GatewayBootRegistrationRequest(
+                kid=kid,
+                receipt_public_key=jwk,
+                attestation_evidence=old_shape,
+                attestation_kind="gcp",
+            ),
+            _registration_settings(digest),
+        )
+    assert exc_info.value.status_code == 400
+    assert STORE.get_gateway_boot(kid) is None
+
+    new_shape = gcp_token(
+        [
+            "11" * 32,
+            "22" * 32,
+            commitment_hex,
+            f"{RECEIPT_KEY_GCP_NONCE_LABEL}{commitment_hex}",
+        ]
+    )
+    response = gateway._register_gateway_boot_sync(  # noqa: SLF001
+        _request(),
+        GatewayBootRegistrationRequest(
+            kid=kid,
+            receipt_public_key=jwk,
+            attestation_evidence=new_shape,
+            attestation_kind="gcp",
+        ),
+        _registration_settings(digest),
+    )
+    assert response == {"data": {"verified": True}}
+    stored = STORE.get_gateway_boot(kid)
+    assert stored is not None and stored.verified is True and stored.approved is True
+    assert stored.image_digest == digest
+
+
+def test_boot_registration_rejects_deeply_nested_gcp_token_with_400(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    STORE.reset()
+    digest = "sha256:" + "11" * 32
+    jwk = _jwk(Ed25519PrivateKey.generate())
+    kid = receipt_kid(jwk)
+    header = b64url_encode(json.dumps({"alg": "RS256", "kid": "issuer-key"}).encode())
+    payload = b64url_encode(b'{"eat_nonce":' + b"[" * 100_000 + b"]" * 100_000 + b"}")
+    deep_token = f"{header}.{payload}.c2ln"
+
+    def _fail_network(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("network fetch must not happen for a deeply nested token")
+
+    monkeypatch.setattr(receipt_keys, "_fetch_gcp_jwks", _fail_network)
+    monkeypatch.setattr(receipt_keys.httpx, "Client", _fail_network)
+
+    with pytest.raises(HTTPException) as exc_info:
+        gateway._register_gateway_boot_sync(  # noqa: SLF001
+            _request(),
+            GatewayBootRegistrationRequest(
+                kid=kid,
+                receipt_public_key=jwk,
+                attestation_evidence=deep_token,
+                attestation_kind="gcp",
+            ),
+            _registration_settings(digest),
+        )
+    assert exc_info.value.status_code == 400
+    assert STORE.get_gateway_boot(kid) is None
+
+
+def _raw_token(payload: bytes, header: bytes = b'{"alg":"RS256","kid":"issuer-key"}') -> str:
+    return f"{b64url_encode(header)}.{b64url_encode(payload)}.c2ln"
+
+
+def _nested_json(value: bytes, depth: int) -> bytes:
+    return b"[" * depth + value + b"]" * depth
+
+
+def _without_recursing(call: Callable[[], Any]) -> Any:
+    """The call's result, with a RecursionError turned into a one-line failure.
+
+    Left to propagate, it makes pytest compare the locals of a thousand
+    frames, each holding a deeply nested list, to find where the recursion
+    repeats: about ten seconds for every failing case.
+    """
+    try:
+        return call()
+    except RecursionError:
+        pass
+    # Outside the handler, so the failure does not carry the RecursionError
+    # as its context (pytest would render that too).
+    pytest.fail("RecursionError: a deeply nested value was walked by recursion", pytrace=False)
+
+
+def _unreadable_boot_evidence(jwk: dict[str, str]) -> dict[str, tuple[str, str]]:
+    """Evidence no caller may crash on, by name: (wire attestation kind, evidence)."""
+    commitment_hex = receipt_key_commitment(jwk).hex()
+    labelled = json.dumps(f"{RECEIPT_KEY_GCP_NONCE_LABEL}{commitment_hex}").encode()
+    deep_runtime = b'{"receipt_key_fp":' + _nested_json(b'"x"', 1_500) + b"}"
+    big_int_runtime = b'{"x":' + b"1" * 5_000 + b"}"
+    aws_claims = {"user_data": bytes(96) + receipt_key_commitment(jwk)}
+
+    def azure_with_runtime(runtime: bytes) -> str:
+        return _raw_token(
+            json.dumps({"x-ms-runtime": base64.b64encode(runtime).decode("ascii")}).encode()
+        )
+
+    return {
+        "gcp-eat-nonce-1500-deep-holding-the-entry": (
+            "gcp",
+            _raw_token(b'{"eat_nonce":' + _nested_json(labelled, 1_500) + b"}"),
+        ),
+        "gcp-payload-is-a-list": ("gcp", _raw_token(b"[" + labelled + b"]")),
+        "gcp-header-is-a-list": (
+            "gcp",
+            _raw_token(b'{"eat_nonce":[' + labelled + b"]}", header=b"[]"),
+        ),
+        "azure-receipt-key-fp-1500-deep-inline": (
+            "azure",
+            _raw_token(b'{"x-ms-runtime":' + deep_runtime + b"}"),
+        ),
+        "azure-receipt-key-fp-1500-deep-base64": ("azure", azure_with_runtime(deep_runtime)),
+        "azure-receipt-key-fp-100000-deep-base64": (
+            "azure",
+            azure_with_runtime(
+                b'{"receipt_key_fp":' + _nested_json(b'"x"', 100_000) + b"}"
+            ),
+        ),
+        "azure-runtime-with-a-5000-digit-integer": ("azure", azure_with_runtime(big_int_runtime)),
+        "azure-payload-is-a-list": ("azure", _raw_token(b'["x"]')),
+        "aws-payload-is-a-list-holding-the-claims": (
+            "aws",
+            b64url_encode(cbor2.dumps([b"protected", {}, cbor2.dumps([aws_claims]), b"signature"])),
+        ),
+        "aws-third-part-is-the-claims-not-bytes": (
+            "aws",
+            b64url_encode(cbor2.dumps([b"protected", {}, aws_claims, b"signature"])),
+        ),
+        "aws-three-parts": (
+            "aws",
+            b64url_encode(cbor2.dumps([b"protected", {}, cbor2.dumps(aws_claims)])),
+        ),
+        "aws-document-cut-short": (
+            "aws",
+            b64url_encode(
+                cbor2.dumps([b"protected", {}, cbor2.dumps(aws_claims), b"signature"])[:-1]
+            ),
+        ),
+        "aws-arrays-100000-deep": ("aws", b64url_encode(b"\x81" * 100_000 + b"\x00")),
+    }
+
+
+@pytest.mark.parametrize(
+    "name",
+    sorted(
+        _unreadable_boot_evidence(
+            {"kty": "OKP", "crv": "Ed25519", "x": b64url_encode(bytes(32))}
+        )
+    ),
+)
+def test_boot_registration_answers_400_for_unreadable_evidence(
+    name: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    STORE.reset()
+    digest = "sha256:" + "11" * 32
+    jwk = _jwk(Ed25519PrivateKey.generate())
+    kid = receipt_kid(jwk)
+    wire_kind, evidence = _unreadable_boot_evidence(jwk)[name]
+
+    def _fail_network(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("no network fetch for evidence that names no key")
+
+    monkeypatch.setattr(receipt_keys, "_fetch_gcp_jwks", _fail_network)
+    monkeypatch.setattr(receipt_keys.httpx, "Client", _fail_network)
+
+    def register() -> dict[str, Any]:
+        return gateway._register_gateway_boot_sync(  # noqa: SLF001
+            _request(),
+            GatewayBootRegistrationRequest(
+                kid=kid,
+                receipt_public_key=jwk,
+                attestation_evidence=evidence,
+                attestation_kind=wire_kind,
+            ),
+            _registration_settings(digest),
+        )
+
+    with pytest.raises(HTTPException) as exc_info:
+        _without_recursing(register)
+    assert exc_info.value.status_code == 400
+    assert STORE.get_gateway_boot(kid) is None
+
+
+@pytest.mark.parametrize("depth", [3, 1_100, 1_500, 5_000])
+@pytest.mark.parametrize("place", ["top-level", "container"])
+def test_boot_registration_reads_a_deeply_nested_image_digest_like_a_shallow_one(
+    depth: int,
+    place: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The token carries the labelled entry, so the commitment check passes and
+    # the image digest is read next. A digest claim nested this deep parses in
+    # the JSON decoder; reading it must give the shallow list's answer (the
+    # digest, or 400 for a malformed one), never an unhandled RecursionError.
+    digest = "sha256:" + "11" * 32
+    jwk = _jwk(Ed25519PrivateKey.generate())
+    kid = receipt_kid(jwk)
+    labelled = json.dumps(
+        f"{RECEIPT_KEY_GCP_NONCE_LABEL}{receipt_key_commitment(jwk).hex()}"
+    ).encode()
+    monkeypatch.setattr(gateway, "verify_gcp_attestation_chain", lambda _att: None)
+
+    def evidence(digest_value: str) -> str:
+        nested = _nested_json(json.dumps(digest_value).encode(), depth)
+        if place == "top-level":
+            claims = b'"image_digest":' + nested
+        else:
+            claims = b'"submods":{"container":{"image_digest":' + nested + b"}}"
+        return _raw_token(b'{"eat_nonce":[' + labelled + b"]," + claims + b"}")
+
+    def register(token: str) -> dict[str, Any]:
+        return gateway._register_gateway_boot_sync(  # noqa: SLF001
+            _request(),
+            GatewayBootRegistrationRequest(
+                kid=kid,
+                receipt_public_key=jwk,
+                attestation_evidence=token,
+                attestation_kind="gcp",
+            ),
+            _registration_settings(digest),
+        )
+
+    STORE.reset()
+    with pytest.raises(HTTPException) as exc_info:
+        _without_recursing(lambda: register(evidence("sha256:short")))
+    assert exc_info.value.status_code == 400
+    assert "image digest is malformed" in str(exc_info.value.detail)
+    assert STORE.get_gateway_boot(kid) is None
+
+    assert _without_recursing(lambda: register(evidence(digest))) == {"data": {"verified": True}}
+    stored = STORE.get_gateway_boot(kid)
+    assert stored is not None and stored.verified is True and stored.approved is True
+    assert stored.image_digest == digest
 
 
 def test_boot_registration_records_wrong_gcp_image_digest_as_unapproved(

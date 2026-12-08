@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +12,7 @@ import pytest
 
 from scripts.pricing.base import ModelPrice, PriceTier
 from scripts.pricing.providers import _direct_openai, tencent, tencent_cloud_api
+from trusted_router import provider_lifecycle
 from trusted_router.pricing import _provider_manifest_price_tiers, select_price_tier
 
 FIXTURES = Path(__file__).parent / "fixtures/pricing"
@@ -231,7 +232,8 @@ def test_pre_offline_hy3_is_eligible_only_before_announced_cutoff(
 ) -> None:
     rows = api_mode["Response"]["ModelSet"]
     model("hy3", rows).update(Status="pre-offline", ExtraModelIds=["hy3-extra"])
-    model("kimi-k2.7-code", rows)["Status"] = "pre-offline"
+    # No retirement notice covers this one, so pre-offline keeps it out.
+    model("glm-5.2", rows)["Status"] = "pre-offline"
     model("glm-5.3", rows)["Status"] = "discontinued"
     monkeypatch.setattr(tencent, "_now", lambda: now)
     feed = [{"id": row["ModelId"], "status": row["Status"]} for row in rows]
@@ -239,8 +241,27 @@ def test_pre_offline_hy3_is_eligible_only_before_announced_cutoff(
     monkeypatch.setattr(_direct_openai, "fetch_json", lambda *a, **kw: {"data": feed})
     result = tencent.fetch()
     assert ("tencent/hy3" in result.prices) is expected
-    assert {"tencent/hy3-extra", "moonshotai/kimi-k2.7-code", "z-ai/glm-5.3"}.isdisjoint(result.prices)
+    assert {"tencent/hy3-extra", "z-ai/glm-5.2", "z-ai/glm-5.3"}.isdisjoint(result.prices)
     assert "z-ai/glm-5.3-flash" in result.prices
+
+
+@pytest.mark.parametrize(("native", "model_id", "cutoff"), [
+    ("step-5-preview", "stepfun/step-5-preview", datetime(2027, 1, 2, 16, tzinfo=UTC)),
+    ("kimi-k2.7-code", "moonshotai/kimi-k2.7-code", datetime(2027, 1, 6, 16, tzinfo=UTC)),
+    ("kimi-k2.7-code-highspeed", "moonshotai/kimi-k2.7-code-highspeed", datetime(2027, 1, 6, 16, tzinfo=UTC)),
+])
+def test_pre_offline_notice_models_are_served_until_their_own_cutoff(
+    monkeypatch: pytest.MonkeyPatch, api_mode: dict[str, Any], native: str, model_id: str, cutoff: datetime,
+) -> None:
+    rows = api_mode["Response"]["ModelSet"]
+    model(native, rows)["Status"] = "pre-offline"
+    feed = [{"id": row["ModelId"], "status": row["Status"]} for row in rows]
+    monkeypatch.setattr(_direct_openai, "fetch_json", lambda *a, **kw: {"data": feed})
+    for now, expected in ((cutoff - timedelta(seconds=1), True), (cutoff, False)):
+        monkeypatch.setattr(tencent, "_now", lambda now=now: now)
+        # The shared writer also drops retired routes by the lifecycle clock.
+        monkeypatch.setattr(provider_lifecycle, "_utc_now", lambda now=now: now)
+        assert (model_id in tencent.fetch().prices) is expected
 
 
 def test_hy4_promotion_price_stores_the_list_tariff_inside_its_window(

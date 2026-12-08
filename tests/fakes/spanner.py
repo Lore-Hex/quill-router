@@ -1585,6 +1585,26 @@ class _FakeTransaction:
             if self._typed_current("tr_credit_movement", pk) is not None:
                 if sql.startswith("INSERT OR IGNORE"):
                     return 0
+                # A concurrent writer can commit the marker and movement after
+                # our absent marker read. Real Spanner aborts that stale
+                # read-write transaction. Keep genuine duplicate inserts as
+                # AlreadyExists on a fresh read (or within the same txn).
+                in_pending = any(
+                    op[0] == "insert_typed_dml"
+                    and op[1] == "tr_credit_movement"
+                    and op[2] == pk
+                    for op in self.pending_writes
+                )
+                marker = ("stripe_event", p["movement_id"])
+                current = self.db.rows.get(marker)
+                if (
+                    not in_pending
+                    and pk in self.db.typed.get("tr_credit_movement", {})
+                    and marker in self.read_versions
+                    and current is not None
+                    and self.read_versions[marker] != current.version
+                ):
+                    raise FakeAborted()
                 raise FakeAlreadyExists(f"tr_credit_movement/{pk}")
             # Strict on purpose: created_at is NOT a commit-timestamp column,
             # so real Spanner requires a client TIMESTAMP param here. A writer
