@@ -3363,3 +3363,302 @@ def test_pg_desk_for_refuses_unverified_book_until_service_tick(
         assert claimed[0].grant.status is GrantStatus.CLAIMED
     finally:
         service.close()
+
+
+# --- Pool Instant (GatewayDesk) ----------------------------------------------
+
+
+def test_pg_desk_register_order_instant_fill_partial_zero_and_replay(
+    pg_dsn: str,
+    scratch_schema: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """(h) instant=True fills/expires immediately, instant=False keeps resting, replay never double-trades."""
+    index_level = 133_000_000
+    monkeypatch.setattr(service_mod.AuctionService, "index_level", lambda _self, _g: index_level)
+
+    store = InMemoryStore()
+    buyer_user = store.ensure_user("u-inst-buyer", "inst-buyer@example.com")
+    buyer_ws = store.create_workspace(
+        str(buyer_user.id), "inst-buyer-ws", trial_credit_microdollars=0
+    )
+    buyer_id = str(buyer_ws.id)
+    initial_credits = 50_000_000
+    assert store.credit_workspace_once(buyer_id, initial_credits, "seed-inst-buyer") is True
+
+    seller_user = store.ensure_user("u-inst-seller", "inst-seller@example.com")
+    seller_ws = store.create_workspace(
+        str(seller_user.id), "inst-seller-ws", trial_credit_microdollars=0
+    )
+    seller_id = str(seller_ws.id)
+
+    cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_url=pg_dsn,
+        auction_database_schema=scratch_schema,
+        auction_grades="advanced",
+        auction_fee_bps=550,
+    )
+    service = build_auction_service(cfg, store=store)
+    try:
+        service.apply_schema()
+        assert service.tick(budget_seconds=40.0).error_count == 0
+
+        offer_price = pricing.price_at(index_level, 5_000)
+        buyer_limit = ceiling_price(index_level, 10_000)
+        assert buyer_limit > offer_price
+
+        service.book.place_offer(
+            offer_id="off-inst-1",
+            grade="advanced",
+            owner=seller_id,
+            provider="tinfoil",
+            model="m/inst",
+            limit_price=offer_price,
+            max_concurrency=3,
+        )
+        service.book.resume_offer("off-inst-1")
+
+        desk = desk_for(service)
+
+        # 1. instant=False (default): order stays NEW, no solo round runs.
+        reg_normal = desk.register_order(
+            order_id="ord-normal",
+            batch_id="batch-normal",
+            owner=buyer_id,
+            api_key_hash="k-inst",
+            grade="advanced",
+            limit_bps=10_000,
+            lifetime_seconds=60,
+            on_deadline=OnDeadline.SPOT,
+            requests=[(1_000, 100)],
+            instant=False,
+        )
+        assert reg_normal.created is True
+        assert reg_normal.order.state == OrderState(OrderStatus.NEW, 1, 1, 0, 0)
+        assert service.book.list_order_grants("ord-normal") == ()
+        off_after_normal = service.book.get_offer("off-inst-1")
+        assert off_after_normal is not None and off_after_normal.in_flight == 0
+
+        # 2. instant=True: fills 2 of 3 slots at buyer's limit (not offer_price), resting order untouched.
+        reg_full = desk.register_order(
+            order_id="ord-inst-full",
+            batch_id="batch-inst-full",
+            owner=buyer_id,
+            api_key_hash="k-inst",
+            grade="advanced",
+            limit_bps=10_000,
+            lifetime_seconds=60,
+            on_deadline=OnDeadline.SPOT,
+            requests=[(1_000, 100), (1_000, 100)],
+            instant=True,
+        )
+        assert reg_full.created is True
+        assert reg_full.order.state == OrderState(OrderStatus.FILLED, 2, 0, 2, 0)
+        full_grants = service.book.list_order_grants("ord-inst-full")
+        assert len(full_grants) == 1
+        assert full_grants[0].quantity == 2
+        assert full_grants[0].price == buyer_limit
+        off_after_full = service.book.get_offer("off-inst-1")
+        assert off_after_full is not None and off_after_full.in_flight == 2
+
+        # 3. Replay of the same instant=True registration does NOT trade twice.
+        reg_replay = desk.register_order(
+            order_id="ord-inst-full",
+            batch_id="batch-inst-full",
+            owner=buyer_id,
+            api_key_hash="k-inst",
+            grade="advanced",
+            limit_bps=10_000,
+            lifetime_seconds=60,
+            on_deadline=OnDeadline.SPOT,
+            requests=[(1_000, 100), (1_000, 100)],
+            instant=True,
+        )
+        assert reg_replay.created is False
+        assert reg_replay.order == reg_full.order
+        assert service.book.list_order_grants("ord-inst-full") == full_grants
+        off_after_replay = service.book.get_offer("off-inst-1")
+        assert off_after_replay is not None and off_after_replay.in_flight == 2
+
+        # 4. Partial fill (1 slot left, order asks for 2): 1 granted at buyer_limit, 1 expired.
+        reg_partial = desk.register_order(
+            order_id="ord-inst-part",
+            batch_id="batch-inst-part",
+            owner=buyer_id,
+            api_key_hash="k-inst",
+            grade="advanced",
+            limit_bps=10_000,
+            lifetime_seconds=60,
+            on_deadline=OnDeadline.SPOT,
+            requests=[(1_000, 100), (1_000, 100)],
+            instant=True,
+        )
+        assert reg_partial.created is True
+        assert reg_partial.order.state == OrderState(OrderStatus.EXPIRED, 2, 0, 1, 0)
+        part_grants = service.book.list_order_grants("ord-inst-part")
+        assert len(part_grants) == 1
+        assert part_grants[0].quantity == 1
+        assert part_grants[0].price == buyer_limit
+
+        # 5. Zero slots left: expires immediately and releases hold back to buyer balance at once.
+        bal_before = live_credit_summary(buyer_id, store=store)
+        assert bal_before is not None
+        reg_zero = desk.register_order(
+            order_id="ord-inst-zero",
+            batch_id="batch-inst-zero",
+            owner=buyer_id,
+            api_key_hash="k-inst",
+            grade="advanced",
+            limit_bps=10_000,
+            lifetime_seconds=60,
+            on_deadline=OnDeadline.SPOT,
+            requests=[(1_000, 100)],
+            instant=True,
+        )
+        assert reg_zero.created is True
+        assert reg_zero.order.state == OrderState(OrderStatus.EXPIRED, 1, 0, 0, 0)
+        assert service.book.list_order_grants("ord-inst-zero") == ()
+        bal_after = live_credit_summary(buyer_id, store=store)
+        assert bal_after is not None and bal_after["available"] == bal_before["available"]
+
+        # The non-instant resting order from step 1 was never touched.
+        still_normal = service.book.get_order("ord-normal")
+        assert still_normal is not None and still_normal.state == OrderState(OrderStatus.NEW, 1, 1, 0, 0)
+    finally:
+        service.close()
+
+
+def test_pg_desk_register_order_instant_failure_logged_and_pending_new_skips(
+    pg_dsn: str,
+    scratch_schema: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """(h) Solo failure logs one sanitized line and returns the open order; pending_new skips solo."""
+    index_level = 133_000_000
+    monkeypatch.setattr(service_mod.AuctionService, "index_level", lambda _self, _g: index_level)
+
+    store = InMemoryStore()
+    buyer_user = store.ensure_user("u-inst-f", "inst-f@example.com")
+    buyer_ws = store.create_workspace(
+        str(buyer_user.id), "inst-f-ws", trial_credit_microdollars=0
+    )
+    buyer_id = str(buyer_ws.id)
+    assert store.credit_workspace_once(buyer_id, 50_000_000, "seed-inst-f") is True
+
+    cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_url=pg_dsn,
+        auction_database_schema=scratch_schema,
+        auction_grades="advanced",
+        auction_fee_bps=550,
+    )
+    service = build_auction_service(cfg, store=store)
+    try:
+        service.apply_schema()
+        assert service.tick(budget_seconds=40.0).error_count == 0
+        pool = service.book_pool
+        assert pool is not None
+
+        # 1. Solo failure is caught, logged without error text, and order remains NEW.
+        sentinel_msg = "solo-db-message-never-log"
+
+        class _ExplodingInstantBook:
+            def __getattr__(self, name: str) -> Any:
+                return getattr(service.book, name)
+
+            def fill_instant(self, order_id: str, *, index_level: int | None = None) -> Any:
+                _ = (order_id, index_level)
+                raise RuntimeError(sentinel_msg)
+
+        desk_fail = GatewayDesk(
+            book=_ExplodingInstantBook(),  # type: ignore[arg-type]
+            pool=pool,
+            apply_ledger=service.worker.apply,  # type: ignore[attr-defined]
+            index_level=service.index_level,
+            grades=service.grades,
+            fee_bps=service.fee_bps,
+            require_verified=service.fence.require_verified,
+        )
+        with caplog.at_level(logging.ERROR, logger="trusted_router.token_auction.gateway_desk"):
+            reg_fail = desk_fail.register_order(
+                order_id="ord-inst-fail",
+                batch_id="batch-inst-fail",
+                owner=buyer_id,
+                api_key_hash="k-fail",
+                grade="advanced",
+                limit_bps=10_000,
+                lifetime_seconds=60,
+                on_deadline=OnDeadline.SPOT,
+                requests=[(1_000, 100)],
+                instant=True,
+            )
+        assert reg_fail.created is True
+        assert reg_fail.order.state == OrderState(OrderStatus.NEW, 1, 1, 0, 0)
+        instant_logs = [
+            rec.getMessage()
+            for rec in caplog.records
+            if "auction_desk.instant_failed" in rec.getMessage()
+        ]
+        assert instant_logs == [
+            "auction_desk.instant_failed order_id=ord-inst-fail error_type=RuntimeError"
+        ]
+        assert all(sentinel_msg not in rec.getMessage() for rec in caplog.records)
+
+        # 2. Order still pending_new (hold did not land yet): fill_instant is not called at all.
+        instant_calls: list[str] = []
+
+        class _SpyInstantBook:
+            def __getattr__(self, name: str) -> Any:
+                return getattr(service.book, name)
+
+            def fill_instant(self, order_id: str, *, index_level: int | None = None) -> Any:
+                instant_calls.append(order_id)
+                return service.book.fill_instant(order_id, index_level=index_level)
+
+        desk_pending = GatewayDesk(
+            book=_SpyInstantBook(),  # type: ignore[arg-type]
+            pool=pool,
+            apply_ledger=lambda _oid: None,
+            index_level=service.index_level,
+            grades=service.grades,
+            fee_bps=service.fee_bps,
+            require_verified=service.fence.require_verified,
+        )
+        reg_pending = desk_pending.register_order(
+            order_id="ord-inst-pending",
+            batch_id="batch-inst-pending",
+            owner=buyer_id,
+            api_key_hash="k-pending",
+            grade="advanced",
+            limit_bps=10_000,
+            lifetime_seconds=60,
+            on_deadline=OnDeadline.SPOT,
+            requests=[(1_000, 100)],
+            instant=True,
+        )
+        assert reg_pending.created is True
+        assert reg_pending.order.state.status is OrderStatus.PENDING_NEW
+        assert instant_calls == []
+
+        # 3. Non-bool instant argument is rejected.
+        with pytest.raises(RuleError, match="boolean"):
+            desk_pending.register_order(
+                order_id="ord-inst-bad",
+                batch_id="batch-inst-bad",
+                owner=buyer_id,
+                api_key_hash="k-bad",
+                grade="advanced",
+                limit_bps=10_000,
+                lifetime_seconds=60,
+                on_deadline=OnDeadline.SPOT,
+                requests=[(1_000, 100)],
+                instant=1,  # type: ignore[arg-type]
+            )
+    finally:
+        service.close()

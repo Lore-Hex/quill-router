@@ -283,6 +283,59 @@ listed under Integrity.
 | Self-match prevention is mostly specified for continuous trading; some venues also apply it at auction order entry. | Written for the auction: the bid sits out, the offer stays. | A provider buying its own capacity would print volume and a price with no transfer behind them. |
 | Index-linked trades are kept out of the index they reference. | Auction prices are a separate published series and never an input to the grade index. | Pegged orders reference the index; an index fed by them would chase itself. |
 
+## Pool Instant
+
+A buyer who does not want to wait for the minute's round can ask for an instant
+match. The gateway sends `"instant": true` in `orders/register` with
+`lifetime_seconds` 60. After the order is placed and funded, the control plane
+runs a solo round (`book.fill_instant`, `clearing.clear_solo`) in the same call.
+If the order is still `pending_new`, nothing special runs. If the solo step
+fails, the desk logs one sanitized error line (`auction_desk.instant_failed`)
+and returns the open order as it is, so it lives out its 60 seconds like any
+order.
+
+Rules:
+
+- **Solo.** Only this order takes part, against the live offers of its grade
+  that have free capacity. No other buyer's order is read or changed. Offers
+  are eligible and ranked as in a scheduled round: status `live`, free capacity
+  above zero, pegged limits resolved against the grade index the same way,
+  cheapest first then earlier arrival. The self-match rule and report are the
+  same as in `clear`: if the buyer's account also has a live offer with free
+  capacity in the grade, the bid sits out and is reported in
+  `self_match_blocked`.
+- **Price.** Every fill of a solo round trades at the buyer's own limit price
+  (for a pegged order, its limit computed the same way as in a scheduled
+  round), not at the dearest offer used. An offer is used only if its limit is
+  at or below the buyer's limit. The buyer does not wait with the others, so it
+  pays its own limit. A buyer who waits pays the round's one price. The price
+  choice lives in `clearing.solo_clearing_price` so it can be changed in one
+  place.
+- **Nothing rests.** Any open quantity left unfilled ends in the same
+  transaction as `expired`, with the same end state, hold release, and
+  `order_expired` event as a deadline expiry in a scheduled round. When the
+  grade is halted, or no offer is usable, nothing trades and the whole order
+  expires the same way.
+- **Minute auction untouched.** A solo round does not read or update
+  `auction_grades.last_cleared_at`, is not refused by `once_per_minute`, and
+  writes a row in `auction_clears` only when volume trades. It uses the
+  existing tables with no schema change.
+
+**Locks.** A scheduled round locks its grade row `FOR NO KEY UPDATE NOWAIT`. A
+solo round reads `auction_grades.halted` without locking the row, and inserting
+into `auction_clears` takes only the foreign-key `FOR KEY SHARE` lock, which
+does not conflict with `FOR NO KEY UPDATE`. The solo round then locks its
+single row in `auction_orders` (`FOR NO KEY UPDATE`) and the grade's live rows
+in `auction_offers` in `offer_id` ascending order (`FOR NO KEY UPDATE`). That
+matches a scheduled round's lock order, so a solo round and a scheduled round
+wait briefly on shared rows, cannot deadlock, and cannot grant an offer's
+capacity twice.
+
+**Limits.** A solo round that trades appears among the rounds in
+`auction_clears`, so tape views (`latest_rounds`, `list_rounds`,
+`daily_summary`) list and aggregate it alongside scheduled rounds. Only one
+solo round runs at a time per grade because each locks the grade's live offers.
+
 ## An order's life
 
 Statuses carry the names an exchange uses (FIX `OrdStatus`):
@@ -1029,6 +1082,7 @@ Request:
     lifetime_seconds      60 to 2,678,400 (400 beyond)
     on_deadline           "spot" or "cancel" (400 otherwise)
     requests              1 to 50,000 pairs [input_tokens, max_output_tokens], each number 0 to 10^15 (400 beyond)
+    instant               optional boolean, default false (400 if not a boolean); when true, runs one solo round immediately after funding (see Pool Instant)
 
 The control plane checks the key, in this order, and stops at the first
 refusal:
@@ -1062,7 +1116,8 @@ Response `data`:
     order_id, workspace_id, status, ceiling_price, hold_microdollars,
     expires_at, created
 
-`status` is `new` when the hold was taken, `rejected` when the balance did
+`status` is `new` when the hold was taken (or `filled` or `expired` after a
+solo round when `instant` is true), `rejected` when the balance did
 not cover it, and `pending_new` only when the hold could not be decided
 before the answer or the order could not be read again afterwards; the
 gateway then asks orders/status, and the minute job decides any pending hold.

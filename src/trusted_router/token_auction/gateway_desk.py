@@ -26,6 +26,7 @@ from trusted_router.token_auction.book import (
     BookStopped,
     ConflictError,
     Grant,
+    InstantResult,
     NotFoundError,
     Offer,
     Order,
@@ -33,6 +34,7 @@ from trusted_router.token_auction.book import (
     RuleError,
 )
 from trusted_router.token_auction.lifecycle import (
+    BOOK_STATUSES,
     GrantStatus,
     OnDeadline,
     OrderStatus,
@@ -127,6 +129,13 @@ class DeskBook(Protocol):
     ) -> Order: ...
 
     def cancel_order(self, order_id: str) -> Order: ...
+
+    def fill_instant(
+        self,
+        order_id: str,
+        *,
+        index_level: int | None = None,
+    ) -> InstantResult: ...
 
     def ready_orders(
         self,
@@ -337,6 +346,7 @@ class GatewayDesk:
         lifetime_seconds: int,
         on_deadline: OnDeadline | str,
         requests: Iterable[tuple[int, int]],
+        instant: bool = False,
     ) -> RegisteredOrder:
         """Place an order (or replay an existing one) and attempt its hold at once.
 
@@ -346,7 +356,14 @@ class GatewayDesk:
         count and total hold rather than individual requests, two request lists
         with the same length and the same hold are indistinguishable to replay
         comparison and are treated as the same order.
+
+        When ``instant`` is true and the order is open after the hold step,
+        runs a solo round via ``book.fill_instant`` with the grade's current
+        index level. Any failure in the solo step is logged without error text
+        and swallowed so registration still returns the open order as it is.
         """
+        if not isinstance(instant, bool):
+            raise RuleError("instant must be a boolean")
         deadline_rule = _coerce_on_deadline(on_deadline)
         request_pairs = tuple(requests)
 
@@ -445,6 +462,23 @@ class GatewayDesk:
             else:
                 if refreshed is not None:
                     order = refreshed
+
+        if instant and order.state.status in BOOK_STATUSES and order.state.open > 0:
+            try:
+                instant_result = self._book.fill_instant(
+                    order.order_id,
+                    index_level=self._index_level(order.grade),
+                )
+            except Exception as exc:
+                logger.error(
+                    "auction_desk.instant_failed order_id=%s error_type=%s",
+                    order.order_id,
+                    type(exc).__name__,
+                )
+            else:
+                order = instant_result.order
+                if instant_result.ran and order.state.is_final:
+                    self._apply_ledger_now(order.order_id)
 
         return RegisteredOrder(order=order, created=created)
 
