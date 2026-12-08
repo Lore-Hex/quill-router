@@ -96,6 +96,7 @@ from trusted_router.dashboard import (
     public_model_compare_html,
     public_model_compare_index_html,
     public_model_detail_html,
+    public_model_history_html,
     public_model_not_found_html,
     public_model_region_html,
     public_model_section_html,
@@ -167,6 +168,7 @@ from trusted_router.public_catalog_aliases import (
     canonical_public_model_id,
     canonical_public_provider_slug,
 )
+from trusted_router.public_model_history import model_history
 from trusted_router.receipt_keys import (
     is_canonical_receipt_kid,
     with_receipt_attestation_sha256,
@@ -1361,6 +1363,18 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
                 legacy_api_reference
             )
 
+    if settings.service_surface == "observer":
+        @app.api_route("/openapi.json", methods=["GET", "HEAD"], include_in_schema=False)
+        @app.api_route("/bedrock-group-buy", methods=["GET", "HEAD"], include_in_schema=False)
+        def observer_public_document(request: Request) -> RedirectResponse:
+            # Regional marketing hosts link to the public schema and signup
+            # site. Keep private observer origins and other surfaces closed.
+            if request_hostname(request) not in {
+                f"aws.{settings.trusted_domain}", f"azure.{settings.trusted_domain}",
+            }:
+                raise HTTPException(status_code=404)
+            return RedirectResponse(url=f"https://{settings.trusted_domain}{request.url.path}", status_code=301)
+
     def legacy_openapi_spec() -> RedirectResponse:
         return RedirectResponse(url="/openapi.json", status_code=301)
 
@@ -2065,6 +2079,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
 
     @public_html_route("/blog/{slug}")
     def blog_post(slug: str) -> Any:
+        if slug == "models-we-have-not-verified":
+            return RedirectResponse(url="/blog/you-are-a-model-provider", status_code=301)
+        if slug == "sign-in-with-trustedrouter-slopnazi":
+            return RedirectResponse(url="/blog/sign-in-with-trustedrouter", status_code=301)
         if slug in {"zeus-terminal-bench-hard-72", "socrates-pro-plus-terminal-bench-hard-72"}:
             return RedirectResponse(
                 url="/blog/socrates-1.1-terminal-bench-hard-72", status_code=301
@@ -2645,6 +2663,14 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             requested_path = f"/compare/models/{requested_left_id}/vs/{requested_right_id}"
             if requested_path != canonical_path:
                 return RedirectResponse(url=canonical_path, status_code=301)
+        if canonical_path is None:
+            ordered = tuple(sorted((left_id, right_id), key=str.casefold))
+            archive = public_model_history_html(settings, ordered)
+            if archive:
+                path = "/compare/models/" + "/vs/".join(ordered)
+                if path != f"/compare/models/{requested_left_id}/vs/{requested_right_id}":
+                    return RedirectResponse(url=path, status_code=301)
+                return HTMLResponse(archive)
         body = public_model_compare_html(settings, left_id, right_id)
         if body is None:
             return HTMLResponse(
@@ -2699,6 +2725,12 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         section_redirect = LEGACY_MODEL_SECTION_REDIRECTS.get((canonical_model_id, maybe_section))
         if section_redirect and canonical_model_id in MODELS:
             return RedirectResponse(url=section_redirect, status_code=301)
+        if model_history(canonical_model_id):
+            if cleaned != canonical_model_id:
+                return RedirectResponse(url=f"/models/{canonical_model_id}", status_code=301)
+            archive = public_model_history_html(settings, (canonical_model_id,))
+            if archive:
+                return HTMLResponse(archive)
         if canonical_model_id != legacy_model_id:
             section_suffix = (
                 f"/{maybe_section}" if separator and maybe_section in MODEL_SEO_SECTIONS else ""

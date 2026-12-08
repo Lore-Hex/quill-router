@@ -74,6 +74,14 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
     routes = sorted([path, sorted(getattr(route, "methods", []) or []),
                      getattr(getattr(route, "endpoint", None), "__qualname__", "")]
                     for path, route in effective_routes(app))
+    # Pin these two public-document redirects to the observer only; all
+    # remaining routes must still match the complete frozen inventory.
+    for path in ("/openapi.json", "/bedrock-group-buy"):
+        redirect = [path, ["GET", "HEAD"], "register_public_routes.<locals>.observer_public_document"]
+        expected = evidence_surface == "observer"
+        assert routes.count(redirect) == int(expected)
+        if expected:
+            routes.remove(redirect)
     if evidence_surface:
         evidence = ["/trust/control-plane.json", ["GET"], "register_control_plane_evidence.<locals>.trust_control_plane"]
         exists = evidence_surface in {"control", "public", "observer", "combined"}

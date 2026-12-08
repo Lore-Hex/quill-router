@@ -1,0 +1,31 @@
+{% extends "public/_base.html" %}
+{% block hero_free_note %}{% endblock %}
+{% block body %}
+{% for model_id, history in histories.items() %}
+<section class="panel">
+  <div class="panel-head"><h2>{% if histories|length > 1 %}<a href="/models/{{ model_id }}">{{ model_id }}</a>{% else %}{{ model_id }}{% endif %}</h2></div>
+  <div class="panel-body">
+    {% if history %}
+    <p>TrustedRouter has no current public listing for this model ID. The catalog recorded a route removal on <time datetime="{{ history.removed }}">{{ history.removed }}</time> UTC.</p>
+    <p>Providers in the historical record: {{ history.providers|join(", ") }}.</p>
+    {% if history.has_change_record %}<p><a href="/v1/models/changes?model={{ model_id|urlencode }}">View dated route changes for {{ model_id }}</a></p>{% endif %}
+    {% if history.replacements %}
+    <h3>Migration options</h3>
+    <p>Provider retirement notices identify these currently listed alternatives. Review their current rates and supported features before switching.</p>
+    <ul>{% for successor in history.replacements %}<li><a href="/models/{{ successor }}">{{ successor }}</a></li>{% endfor %}</ul>
+    {% else %}
+    <p><a href="/models">Browse models currently available on TrustedRouter</a>.</p>
+    {% endif %}
+    {% else %}
+    <p>This model has a current catalog listing. <a href="/models/{{ model_id }}">See providers, pricing and API details for {{ model_id }}</a>.</p>
+    {% endif %}
+  </div>
+</section>
+{% endfor %}
+{% if comparison_links %}
+<section class="panel">
+  <div class="panel-head"><h2>Compare currently listed models</h2></div>
+  <div class="panel-body"><ul>{% for link in comparison_links %}<li><a href="{{ link }}">{{ link.removeprefix('/compare/models/').replace('/vs/', ' vs ') }}</a></li>{% endfor %}</ul></div>
+</section>
+{% endif %}
+{% endblock %}
