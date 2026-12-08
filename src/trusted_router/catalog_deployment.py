@@ -8,6 +8,7 @@ from dataclasses import replace
 from trusted_router.catalog_data import Model, ModelEndpoint
 from trusted_router.provider_contracts import (
     BEDROCK_RUNTIME_PROFILES,
+    COHERE_COMMAND_NATIVE,
     MISTRAL_TYPED_MODELS,
     QCP_1044_GCP_ROUTES,
     TINFOIL_INKLING_SMALL,
@@ -50,6 +51,9 @@ def unavailable_gateway_routes() -> frozenset[tuple[str, str]]:
 
 
 def _runtime_catalog_available(endpoint: ModelEndpoint, control_plane_region: str) -> bool:
+    if endpoint.provider == "cohere" and endpoint.model_id.removeprefix("cohere/") in COHERE_COMMAND_NATIVE:
+        if endpoint.usage_type != "Credits" or endpoint.model_id.removeprefix("cohere/") != endpoint.upstream_id:
+            return False
     if (endpoint.provider == "tinfoil" and endpoint.model_id == TINFOIL_INKLING_SMALL
             and (endpoint.usage_type != "Credits" or endpoint.upstream_id != "inkling-2-small")):
         return False
