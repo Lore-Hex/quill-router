@@ -13,11 +13,13 @@ from fastapi.testclient import TestClient
 
 from tests.pool_fakes import FakeExchange, make_seller_day, make_seller_fill
 from trusted_router import pool_portal
+from trusted_router.catalog_data import Provider
+from trusted_router.catalog_registry import PROVIDERS
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.routes import provider_portal as provider_portal_routes
-from trusted_router.storage import STORE
-from trusted_router.storage_models import AuthSession, User, Workspace
+from trusted_router.storage import STORE, InMemoryStore
+from trusted_router.storage_models import AuthSession, ProviderAccessGrant, User, Workspace
 from trusted_router.token_auction import offerable
 from trusted_router.token_auction.lifecycle import OFFER_PAUSED_FOR_ERRORS
 from trusted_router.token_auction.offerable import OfferablePair
@@ -181,6 +183,102 @@ def test_c15_multi_provider_switcher_stays_on_same_page_kind(
         "/provider/chutes/pool?days=7",
         "/provider/tinfoil/pool?days=7",
     ]
+
+
+def test_provider_switcher_omits_non_catalog_grants_and_percent_encodes_hrefs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    user, _session, _ws = _login(client)
+    invented = "invented-not-in-catalog"
+    assert invented not in PROVIDERS
+    STORE.grant_provider_access(user.id, "chutes", role="viewer")
+    STORE.grant_provider_access(user.id, invented, role="admin")
+
+    # With one real catalog provider and one invented slug, only one catalog grant
+    # remains so the switcher nav is omitted; both pages still link to the real
+    # provider and contain no link and no text for the invented slug.
+    for path, expected_real_href in (
+        ("/provider/chutes/offers", "/provider/chutes/offers"),
+        ("/provider/chutes/pool?days=7", "/provider/chutes/pool"),
+    ):
+        resp = client.get(path)
+        assert resp.status_code == 200, path
+        soup = _assert_no_inline_script_style_or_handlers(resp.text)
+        assert soup.find("nav", attrs={"aria-label": "Switch provider"}) is None, path
+        all_hrefs = [str(a.get("href") or "") for a in soup.find_all("a")]
+        assert expected_real_href in all_hrefs, path
+        assert all(invented not in href for href in all_hrefs), path
+        assert invented not in resp.text, path
+
+    # With a second real catalog provider alongside the invented slug, the switcher
+    # lists only the real catalog providers and still omits the invented slug completely.
+    STORE.grant_provider_access(user.id, "tinfoil", role="viewer")
+
+    r_offers = client.get("/provider/chutes/offers")
+    assert r_offers.status_code == 200
+    soup_offers = _assert_no_inline_script_style_or_handlers(r_offers.text)
+    switcher_offers = soup_offers.find("nav", attrs={"aria-label": "Switch provider"})
+    assert switcher_offers is not None
+    assert [(str(a["href"]), a.get_text(strip=True)) for a in switcher_offers.find_all("a")] == [
+        ("/provider/chutes/offers", "chutes"),
+        ("/provider/tinfoil/offers", "tinfoil"),
+    ]
+    assert invented not in r_offers.text
+
+    r_stmt = client.get("/provider/chutes/pool?days=7")
+    assert r_stmt.status_code == 200
+    soup_stmt = _assert_no_inline_script_style_or_handlers(r_stmt.text)
+    switcher_stmt = soup_stmt.find("nav", attrs={"aria-label": "Switch provider"})
+    assert switcher_stmt is not None
+    assert [(str(a["href"]), a.get_text(strip=True)) for a in switcher_stmt.find_all("a")] == [
+        ("/provider/chutes/pool?days=7", "chutes"),
+        ("/provider/tinfoil/pool?days=7", "tinfoil"),
+    ]
+    assert invented not in r_stmt.text
+
+    # Catalog provider slugs with reserved URL characters are percent-encoded as one
+    # path segment in href while the label prints the provider text unencoded.
+    special_slug = "weird/prov?a=1#b c"
+    encoded_slug = "weird%2Fprov%3Fa%3D1%23b%20c"
+    monkeypatch.setitem(PROVIDERS, special_slug, Provider(slug=special_slug, name="Special"))
+    monkeypatch.setattr(
+        InMemoryStore,
+        "list_provider_access_for_user",
+        lambda _self, uid: (
+            [
+                ProviderAccessGrant(user_id=uid, provider="chutes", role="viewer"),
+                ProviderAccessGrant(user_id=uid, provider=invented, role="admin"),
+                ProviderAccessGrant(user_id=uid, provider=special_slug, role="viewer"),
+            ]
+            if uid == user.id
+            else []
+        ),
+    )
+
+    r_offers_enc = client.get("/provider/chutes/offers")
+    assert r_offers_enc.status_code == 200
+    soup_offers_enc = _assert_no_inline_script_style_or_handlers(r_offers_enc.text)
+    sw_offers_enc = soup_offers_enc.find("nav", attrs={"aria-label": "Switch provider"})
+    assert sw_offers_enc is not None
+    assert [(str(a["href"]), a.get_text(strip=True)) for a in sw_offers_enc.find_all("a")] == [
+        ("/provider/chutes/offers", "chutes"),
+        (f"/provider/{encoded_slug}/offers", special_slug),
+    ]
+    assert invented not in r_offers_enc.text
+
+    r_stmt_enc = client.get("/provider/chutes/pool?days=7")
+    assert r_stmt_enc.status_code == 200
+    soup_stmt_enc = _assert_no_inline_script_style_or_handlers(r_stmt_enc.text)
+    sw_stmt_enc = soup_stmt_enc.find("nav", attrs={"aria-label": "Switch provider"})
+    assert sw_stmt_enc is not None
+    assert [(str(a["href"]), a.get_text(strip=True)) for a in sw_stmt_enc.find_all("a")] == [
+        ("/provider/chutes/pool?days=7", "chutes"),
+        (f"/provider/{encoded_slug}/pool?days=7", special_slug),
+    ]
+    assert invented not in r_stmt_enc.text
 
 
 def test_c8_offers_page_forms_csrf_ordering_statuses_paid_to_and_xss(

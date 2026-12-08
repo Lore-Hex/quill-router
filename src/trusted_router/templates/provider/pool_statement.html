@@ -12,7 +12,7 @@
     {% if grants|length > 1 %}
     <nav class="button-row" aria-label="Switch provider">
       {% for grant in grants %}
-      <a class="btn{{ ' primary' if grant.provider == selected_provider else '' }}" href="/provider/{{ grant.provider }}/pool?days={{ days }}">{{ grant.provider }}</a>
+      <a class="btn{{ ' primary' if grant.provider == selected_provider else '' }}" href="{{ grant.href }}">{{ grant.provider }}</a>
       {% endfor %}
     </nav>
     {% endif %}

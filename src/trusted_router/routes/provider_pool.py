@@ -117,6 +117,29 @@ _CSV_HEADER = (
 )
 
 
+@dataclass(frozen=True, slots=True)
+class _ProviderSwitchGrant:
+    """One catalog-backed provider switcher link with a pre-encoded href."""
+
+    provider: str
+    href: str
+
+
+def _provider_switcher_grants(
+    grants: list[ProviderAccessGrant],
+    *,
+    suffix: str,
+) -> list[_ProviderSwitchGrant]:
+    return [
+        _ProviderSwitchGrant(
+            provider=grant.provider,
+            href=f"/provider/{quote(grant.provider, safe='')}{suffix}",
+        )
+        for grant in grants
+        if grant.provider in PROVIDERS
+    ]
+
+
 @dataclass(frozen=True)
 class ProviderPoolContext:
     """Authenticated provider-portal session scoped to one granted provider."""
@@ -164,10 +187,11 @@ def require_provider_pool_context(
     selected_grant = next((grant for grant in grants if grant.provider == provider), None)
     if selected_grant is None or provider not in PROVIDERS:
         raise HTTPException(status_code=404, detail="Not Found")
+    catalog_grants = [grant for grant in grants if grant.provider in PROVIDERS]
     return ProviderPoolContext(
         user=auth_ctx.user,
         session=auth_ctx.session,
-        grants=grants,
+        grants=catalog_grants,
         selected_grant=selected_grant,
         workspaces=auth_ctx.workspaces,
         management_workspace_ids=auth_ctx.management_workspace_ids,
@@ -549,7 +573,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
             provider_mode=True,
             pool_enabled=True,
             active="pool-offers",
-            grants=context.grants,
+            grants=_provider_switcher_grants(context.grants, suffix="/offers"),
             selected_provider=context.provider,
             selected_provider_url=quote(context.provider, safe=""),
             selected_role=context.selected_grant.role,
@@ -929,7 +953,10 @@ def register_provider_pool_routes(app: FastAPI) -> None:
             provider_mode=True,
             pool_enabled=True,
             active="pool-statement",
-            grants=context.grants,
+            grants=_provider_switcher_grants(
+                context.grants,
+                suffix=f"/pool?{urlencode({'days': str(days)})}",
+            ),
             selected_provider=context.provider,
             selected_provider_url=provider_url,
             selected_role=context.selected_grant.role,

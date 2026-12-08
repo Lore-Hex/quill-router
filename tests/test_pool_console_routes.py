@@ -306,6 +306,58 @@ def test_plain_member_sees_both_pages(monkeypatch: pytest.MonkeyPatch) -> None:
     assert fake.views.order_fills_calls[-1] == (team_ws.id, "ord-member-1")
 
 
+def test_auction_allowed_workspaces_does_not_gate_buyer_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    _user, _sess, ws = _login(client, "allowlist-buyer@example.com")
+
+    allowed_other_ws = "other-allowed-ws"
+    assert allowed_other_ws != ws.id
+    monkeypatch.setattr(Settings, "auction_allowed_workspaces", allowed_other_ws, raising=False)
+    assert not pool_portal.workspace_allowed(
+        Settings(_env_file=None, environment="test"),
+        ws.id,
+    )
+
+    fake.views.orders = [
+        make_order(
+            order_id="ord-allowlist-1",
+            owner=ws.id,
+            batch_id="batch-allowlist-1",
+            status=OrderStatus.FILLED,
+            quantity=2,
+            open_quantity=0,
+            granted_quantity=0,
+            done_quantity=2,
+        )
+    ]
+    fake.views.buyer_fills["ord-allowlist-1"] = [
+        make_buyer_fill(
+            grant_id="g-allowlist-1",
+            model="moonshotai/kimi-k3",
+            provider="chutes",
+            quantity=2,
+            delivered_quantity=2,
+        )
+    ]
+
+    r_list = client.get("/console/pool")
+    assert r_list.status_code == 200
+    assert "batch-allowlist-1" in r_list.text
+    assert "/console/pool/orders/ord-allowlist-1" in r_list.text
+    assert fake.views.list_orders_calls[-1] == (ws.id, 20, None, None)
+
+    r_detail = client.get("/console/pool/orders/ord-allowlist-1")
+    assert r_detail.status_code == 200
+    assert "batch-allowlist-1" in r_detail.text
+    assert "MoonshotAI: Kimi K3" in r_detail.text
+    assert fake.views.get_order_for_calls[-1] == (ws.id, "ord-allowlist-1")
+    assert fake.views.order_fills_calls[-1] == (ws.id, "ord-allowlist-1")
+
+
 # --- B3: Empty state, all statuses, limits, deadlines, requests, money -------
 
 

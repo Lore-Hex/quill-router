@@ -10,6 +10,7 @@ import pytest
 from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 
+from trusted_router import pool_portal
 from trusted_router.config import Settings
 from trusted_router.content import token_index
 from trusted_router.dashboard import (
@@ -19,6 +20,7 @@ from trusted_router.dashboard import (
 )
 from trusted_router.main import create_app
 from trusted_router.seo_meta import SEO_DESCRIPTION_MAX_LENGTH, SEO_DESCRIPTION_MIN_LENGTH
+from trusted_router.token_auction import service as auction_service
 
 
 def _settings(**overrides: Any) -> Settings:
@@ -210,7 +212,16 @@ def test_pool_docs_visible_with_docs_flag_metadata_and_headers(
     assert set(pool_resp.headers.keys()) == set(batch_resp.headers.keys())
 
 
-def test_pool_docs_visible_with_auction_enabled_without_db_connection() -> None:
+def test_pool_docs_visible_with_auction_enabled_without_db_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _must_not_build_service(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("public Pool docs must not build or use the auction service")
+
+    monkeypatch.setattr(auction_service, "get_auction_service", _must_not_build_service)
+    monkeypatch.setattr(auction_service, "build_auction_service", _must_not_build_service)
+    monkeypatch.setattr(pool_portal, "pool_exchange", _must_not_build_service)
+
     auction_client = _client(
         auction_enabled=True,
         auction_database_url="postgresql://unused@127.0.0.1:9/unused",
@@ -220,13 +231,21 @@ def test_pool_docs_visible_with_auction_enabled_without_db_connection() -> None:
     resp = auction_client.get("/docs/pool")
     assert resp.status_code == 200
     assert "Pool: Batch Inference at Auction Prices" in resp.text
-    assert "/docs/pool" in auction_client.get("/llms.txt").text
-    assert "/docs/pool" in auction_client.get("/docs/llms.txt").text
-    assert "/docs/pool" in auction_client.get("/docs/llms-full.txt").text
-    assert (
-        "<loc>https://trustedrouter.com/docs/pool</loc>"
-        in auction_client.get("/sitemap-core.xml").text
-    )
+
+    for path in (
+        "/llms.txt",
+        "/.well-known/llms.txt",
+        "/docs/llms.txt",
+        "/docs/llms-full.txt",
+        "/llms-full.txt",
+    ):
+        llms_resp = auction_client.get(path)
+        assert llms_resp.status_code == 200, path
+        assert "/docs/pool" in llms_resp.text, path
+
+    sitemap_resp = auction_client.get("/sitemap-core.xml")
+    assert sitemap_resp.status_code == 200
+    assert "<loc>https://trustedrouter.com/docs/pool</loc>" in sitemap_resp.text
 
 
 def test_pool_docs_content_examples_wording_and_hygiene(
