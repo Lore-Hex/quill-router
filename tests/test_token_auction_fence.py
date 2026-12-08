@@ -723,6 +723,35 @@ class _SteppedRun:
                 raise self.error
 
 
+def test_runs_in_real_threads_each_raise_the_mark_by_one(
+    pg_dsn: str,
+    admin_conn: psycopg.Connection[Any],
+) -> None:
+    """Overlapping runs queue on the fence row: every one opens, and no two get the same mark."""
+    runs_each, threads = 30, 4
+    with _scratch_book(pg_dsn, admin_conn, max_size=threads + 1) as (pool, book, _schema):
+        fence = BookFence(pool, InMemoryStore(), book_id=book.book_id)
+        reports: list[FenceReport] = []
+        start = threading.Barrier(threads)
+
+        def run() -> None:
+            start.wait(timeout=10)
+            for _ in range(runs_each):
+                reports.append(fence.check())
+
+        workers = [threading.Thread(target=run, daemon=True) for _ in range(threads)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=60)
+            assert not worker.is_alive()
+
+        assert {report.outcome for report in reports} == {FenceOutcome.OPEN}
+        total = runs_each * threads
+        assert sorted(report.book_mark or 0 for report in reports) == list(range(1, total + 1))
+        assert fence.state().mark == total
+
+
 def test_seeded_random_interleaving_never_stops_until_restore(
     pg_dsn: str,
     admin_conn: psycopg.Connection[Any],
