@@ -392,11 +392,17 @@ def main() -> int:
                 print("ERROR: missing --schedule", file=sys.stderr)
                 return 1
             create_fail = os.environ.get("POOL_FAKE_CREATE_FAIL", "")
+            create_failure_text = (
+                "ERROR: (gcloud.scheduler.jobs.create.http) DEADLINE_EXCEEDED: "
+                "FAKE-CREATE-STDERR-SENTINEL"
+            )
             if create_fail == "before-apply":
+                print(create_failure_text, file=sys.stderr)
                 return 1
             state_file.write_text("ENABLED\n", encoding="utf-8")
             sched_file.write_text(cadence + "\n", encoding="utf-8")
             if create_fail == "after-apply":
+                print(create_failure_text, file=sys.stderr)
                 return 1
             return 0
         if action == "pause":
@@ -1043,6 +1049,22 @@ def test_t7_first_pause_failure_stops_before_update_leaving_placeholder(
     assert not _gcloud_calls(run, "scheduler", "jobs", "update")
     assert _read_fake_scheduler(state_dir) == ("ENABLED", PLACEHOLDER_CADENCE)
     assert "next release will finish the creation" in run.stderr
+    (pause_error,) = [
+        line
+        for line in run.stderr.splitlines()
+        if line.startswith("ERROR: failed to pause Cloud Scheduler job ")
+    ]
+    assert (
+        f"it is, or may be, ENABLED at the placeholder cadence ({PLACEHOLDER_CADENCE})" in pause_error
+    )
+    assert (
+        f"Read it with: gcloud --project {SYNTHETIC_PROJECT} scheduler jobs describe "
+        f"{ROUND_SCHEDULE} --location=us-central1"
+    ) in pause_error
+    assert (
+        f"pause it with: gcloud --project {SYNTHETIC_PROJECT} scheduler jobs pause "
+        f"{ROUND_SCHEDULE} --location=us-central1"
+    ) in pause_error
     _assert_no_forbidden_scheduler_actions(run)
 
 
@@ -1421,9 +1443,17 @@ def test_r1b_repair_placeholder_readbacks_fail_after_enabling_pauses_and_exits(
     assert len(error_lines) == 1, run.stderr
     assert "UPDATE_FAILED" in error_lines[0]
     assert expected_delete in error_lines[0]
+    assert (
+        f"The schedule may be ENABLED, at the placeholder cadence ({PLACEHOLDER_CADENCE})"
+        in error_lines[0]
+    )
     assert "A pause was attempted and not confirmed" in error_lines[0]
     assert (
         f"gcloud --project {SYNTHETIC_PROJECT} scheduler jobs describe "
+        f"{ROUND_SCHEDULE} --location=us-central1"
+    ) in error_lines[0]
+    assert (
+        f"pause it with: gcloud --project {SYNTHETIC_PROJECT} scheduler jobs pause "
         f"{ROUND_SCHEDULE} --location=us-central1"
     ) in error_lines[0]
     assert "next release will finish" not in run.stdout + run.stderr
@@ -1458,9 +1488,17 @@ def test_r1b_repair_placeholder_update_fails_after_apply_leaving_enabled_pauses_
     assert len(error_lines) == 1, run.stderr
     assert "UPDATE_FAILED" in error_lines[0]
     assert expected_delete in error_lines[0]
+    assert (
+        f"The schedule may be ENABLED, at the placeholder cadence ({PLACEHOLDER_CADENCE})"
+        in error_lines[0]
+    )
     assert "A pause was attempted and not confirmed" in error_lines[0]
     assert (
         f"gcloud --project {SYNTHETIC_PROJECT} scheduler jobs describe "
+        f"{ROUND_SCHEDULE} --location=us-central1"
+    ) in error_lines[0]
+    assert (
+        f"pause it with: gcloud --project {SYNTHETIC_PROJECT} scheduler jobs pause "
         f"{ROUND_SCHEDULE} --location=us-central1"
     ) in error_lines[0]
     assert "next release will finish" not in run.stdout + run.stderr
@@ -3996,6 +4034,22 @@ GCLOUD_SCHEDULER_DESCRIBE_PERMISSION_DENIED_STDERR = (
 )
 
 
+# What the fake prints for a failed create. The script shows it, as it shows gcloud's
+# text for a failed pause or update: it is the reason for the failure.
+FAKE_CREATE_FAILURE_STDERR = (
+    "ERROR: (gcloud.scheduler.jobs.create.http) DEADLINE_EXCEEDED: FAKE-CREATE-STDERR-SENTINEL"
+)
+
+
+def _script_error_lines_after_failed_create(run: HarnessRun) -> list[str]:
+    """gcloud's line for the failed create comes first; the script adds exactly one."""
+    error_lines = [line for line in run.stderr.splitlines() if line.startswith("ERROR:")]
+    assert error_lines[:1] == [FAKE_CREATE_FAILURE_STDERR], run.stderr
+    assert len(error_lines) == 2, run.stderr
+    assert error_lines[1].startswith("ERROR: the creation of Cloud Scheduler job "), run.stderr
+    return error_lines[1:]
+
+
 def test_c1_create_failing_after_apply_pauses_and_reports_paused(
     pool_jobs_harness: DeployScriptHarness,
     tmp_path: Path,
@@ -4014,8 +4068,7 @@ def test_c1_create_failing_after_apply_pauses_and_reports_paused(
     sched_calls = _gcloud_calls(run, "scheduler", "jobs")
     assert [call[5] for call in sched_calls] == ["describe", "create", "pause", "describe"]
     assert _read_fake_scheduler(state_dir) == ("PAUSED", PLACEHOLDER_CADENCE)
-    error_lines = [line for line in run.stderr.splitlines() if line.startswith("ERROR:")]
-    assert len(error_lines) == 1, run.stderr
+    error_lines = _script_error_lines_after_failed_create(run)
     assert "was not confirmed" in error_lines[0]
     assert (
         f"It may have been ENABLED at the placeholder cadence ({PLACEHOLDER_CADENCE})"
@@ -4060,8 +4113,7 @@ def test_c2_create_failing_after_apply_and_pause_failing_reports_unconfirmed(
         "describe",
     ]
     assert _read_fake_scheduler(state_dir) == ("ENABLED", PLACEHOLDER_CADENCE)
-    error_lines = [line for line in run.stderr.splitlines() if line.startswith("ERROR:")]
-    assert len(error_lines) == 1, run.stderr
+    error_lines = _script_error_lines_after_failed_create(run)
     assert "was not confirmed" in error_lines[0]
     assert (
         f"The schedule may exist ENABLED at the placeholder cadence ({PLACEHOLDER_CADENCE})"
@@ -4105,8 +4157,7 @@ def test_c3_create_failing_before_apply_attempts_pause_and_reports_unconfirmed(
         "describe",
     ]
     assert _read_fake_scheduler(state_dir) == (None, None)
-    error_lines = [line for line in run.stderr.splitlines() if line.startswith("ERROR:")]
-    assert len(error_lines) == 1, run.stderr
+    error_lines = _script_error_lines_after_failed_create(run)
     assert "was not confirmed" in error_lines[0]
     assert (
         f"The schedule may exist ENABLED at the placeholder cadence ({PLACEHOLDER_CADENCE})"
@@ -4315,66 +4366,114 @@ def _pool_runbook_section() -> str:
     return "\n".join(lines[start:end])
 
 
-def test_t21_round_without_the_outbox_logs_heartbeat_failed_and_succeeds(
+def test_t21_round_job_as_deployed_without_the_outbox_logs_heartbeat_failed_and_succeeds(
+    pool_jobs_harness: DeployScriptHarness,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Hold the runbook's sentence about the first-run round check to the code.
 
     That check executes the round job once with
-    TR_OPERATIONAL_ANALYTICS_OUTBOX_ENABLED=false. The production store is then
-    built without an outbox, its heartbeat write raises, and the round job logs
-    `auction_tick.heartbeat_failed` and keeps exit status 0.
+    TR_OPERATIONAL_ANALYTICS_OUTBOX_ENABLED=false. This test takes the environment the
+    release gives the round job, applies that override, loads the settings from it, and
+    runs the job's entry function with its own store factory. Only the cloud clients are
+    stubbed (the way tests/test_storage_gcp.py stubs them) and the exchange. The
+    production store is then built without an outbox, its heartbeat write raises, and
+    the job logs `auction_tick.heartbeat_failed` at ERROR and keeps exit status 0.
     """
-    from trusted_router.storage import _STORE_PROXY, InMemoryStore, configure_store
+    from google.cloud import spanner, spanner_v1
+    from google.cloud.spanner_v1 import database as spanner_database
+
+    from trusted_router.storage import _STORE_PROXY, configure_store
     from trusted_router.storage_gcp import SpannerStore
     from trusted_router.synthetic import fleet
     from trusted_router.token_auction import tick_cli
 
-    class _StoreWithoutOutbox(InMemoryStore):
-        # The production store's own write, on a store without the outbox:
-        # SpannerStore leaves this attribute None when the outbox setting is
-        # false and the sink is the default one.
-        _operational_analytics_outbox = None
-        record_synthetic_probe_sample = SpannerStore.record_synthetic_probe_sample  # type: ignore[assignment]
+    run, _ = _run_pool_jobs(pool_jobs_harness, tmp_path, mode="1")
+    assert run.returncode == 0, summarise(run)
+    (round_create,) = _gcloud_calls(run, "run", "jobs", "create", ROUND_JOB)
+    env = _parse_set_env_vars(round_create)
+    assert env["TR_STORAGE_BACKEND"] == "spanner-clickhouse"
+    assert env["TR_OPERATIONAL_ANALYTICS_OUTBOX_ENABLED"] == "true"
+    # The runbook's command: --update-env-vars replaces this one value for one execution.
+    env["TR_OPERATIONAL_ANALYTICS_OUTBOX_ENABLED"] = "false"
+
+    class _FakeSpannerClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def instance(self, _instance_id: str) -> _FakeSpannerClient:
+            return self
+
+    class _FakePool:
+        def __init__(self, *, size: int) -> None:
+            self.size = size
+
+        def bind(self, _database: object) -> None:
+            pass
+
+    built: list[Any] = []
+
+    def service_factory(_settings: Settings, *, store: Any) -> _RoundServiceStub:
+        built.append(store)
+        return _RoundServiceStub()
 
     original_store = _STORE_PROXY.target
     fleet.reset_for_tests()
-    store = _StoreWithoutOutbox()
-    assert store._operational_analytics_outbox is None
     try:
-        settings = Settings(
-            _env_file=None,  # type: ignore[call-arg]
-            environment="test",
-            auction_enabled=True,
-            auction_database_url="postgresql://auction@db.example/auction",
-            operational_analytics_outbox_enabled=False,
-        )
-        with caplog.at_level(logging.INFO):
-            rc = tick_cli.main(
-                ["--no-align"],
-                settings=settings,
-                store_factory=lambda _settings, **_kwargs: store,
-                service_factory=lambda _settings, *, store: _RoundServiceStub(),
+        with monkeypatch.context() as isolated:
+            for key in list(os.environ):
+                if key.startswith("TR_"):
+                    isolated.delenv(key)
+            for key, value in env.items():
+                isolated.setenv(key, value)
+            isolated.setenv("TR_SENTRY_DSN", "https://key@example.invalid/1")
+            isolated.delenv("GCP_SERVICE_ACCOUNT_KEY_JSON", raising=False)
+            isolated.setattr(tick_cli, "init_sentry", lambda _settings: None)
+            isolated.setattr(
+                "trusted_router.storage_gcp.configure_spanner_rpc_deadlines",
+                lambda _database: None,
             )
+            isolated.setattr(spanner, "Client", _FakeSpannerClient)
+            isolated.setattr(spanner_v1, "FixedSizePool", _FakePool)
+            isolated.setattr(spanner_database, "Database", lambda *_args, **_kwargs: object())
+            settings = Settings(_env_file=None)  # type: ignore[call-arg]
+            assert settings.operational_analytics_outbox_enabled is False
+            assert settings.operational_analytics_sink == "outbox"
+            with caplog.at_level(logging.INFO):
+                rc = tick_cli.main(
+                    ["--no-align"], settings=settings, service_factory=service_factory
+                )
     finally:
         fleet.reset_for_tests()
         configure_store(original_store)
 
+    # The store the job built for itself is the production one, without an outbox.
+    (store,) = built
+    assert isinstance(store, SpannerStore)
+    assert store._operational_analytics_outbox is None
+
     messages = [record.getMessage() for record in caplog.records]
     assert rc == 0, messages
     assert any(message.startswith("auction_tick.report ") for message in messages), messages
-    failed = [m for m in messages if m.startswith("auction_tick.heartbeat_failed ")]
+    failed = [
+        record
+        for record in caplog.records
+        if record.getMessage().startswith("auction_tick.heartbeat_failed ")
+    ]
     assert len(failed) == 1, messages
+    assert failed[0].levelno == logging.ERROR
     assert re.fullmatch(
         r"auction_tick\.heartbeat_failed error_type=RuntimeError "
         r"where=storage_gcp\.py:record_synthetic_probe_sample:\d+",
-        failed[0],
-    ), failed
+        failed[0].getMessage(),
+    ), messages
     assert not any("heartbeat record failed" in message for message in messages), messages
 
     section = _pool_runbook_section()
     assert "--update-env-vars=TR_OPERATIONAL_ANALYTICS_OUTBOX_ENABLED=false" in section
-    assert "`auction_tick.heartbeat_failed error_type=RuntimeError`" in section
+    assert "`auction_tick.heartbeat_failed error_type=RuntimeError` at ERROR" in section
     assert "the execution still succeeds" in section
     assert "heartbeat record failed" not in section
 
