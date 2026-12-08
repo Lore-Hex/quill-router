@@ -2841,13 +2841,14 @@ nothing, and none of this applies.
 
 ### What to watch
 
-- **The heartbeat.** A round that was not a total failure records
-  `job:auction-tick`. A run that could not write it logs
-  `auction_tick.heartbeat_failed` at ERROR, with the error's type and where
-  it was raised, and keeps its exit status: the missing heartbeat is the
-  signal. The remediator pages `heartbeat-stale` for it when the
-  newest one is older than 11 minutes: the schedule is not running the job,
-  or every run is failing. A heartbeat is stamped with the start of its
+- **The heartbeat.** A run that was not a total failure records
+  `job:auction-tick`. With the credit store down the run does not try to.
+  A run that did not try, or could not write it, logs
+  `auction_tick.heartbeat_failed` at ERROR and keeps its exit status: the
+  missing heartbeat is the signal. The remediator pages `heartbeat-stale`
+  for it when the newest one is older than 11 minutes: the schedule is not
+  running the job, every run is failing, or the credit store is down. A
+  heartbeat is stamped with the start of its
   five-minute window, so the page comes some 6 to 11 minutes after the last
   good run. That includes a schedule paused on purpose: after the first
   recorded heartbeat, a pause longer than that pages until the schedule is
@@ -2866,8 +2867,8 @@ nothing, and none of this applies.
   the parts that failed: each grade whose round raised an error, the
   sweep, and the drain, which counts when it raised an error or left any
   instruction failed. The line is logged at ERROR when the count is above
-  zero. A partly failed run still records its heartbeat, so this line, not
-  the heartbeat, is where a failing grade or a failing drain shows.
+  zero. A partly failed run still records its heartbeat, unless the credit
+  store is what is down, so this line, not the heartbeat, is where a failing grade or a failing drain shows.
 - **Rounds that were refused.** A round's `refused_reason` is one of four
   words, and none of them raises `error_count`. `too_soon` is normal: the
   grade already cleared in this calendar minute, which is what a second
@@ -2880,7 +2881,8 @@ nothing, and none of this applies.
 - **Instructions that did not apply.** A single instruction that fails
   raises `error_count` by one, through the drain, so the report is logged
   at ERROR. The heartbeat is still recorded as long as some part of the
-  run worked (a grade's round, the sweep or the drain). The failure shows
+  run worked (a grade's round, the sweep or the drain) and the credit store
+  is up. The failure shows
   as `"failed"` above zero in the report's `ledger`
   part (beside `"applied"` and `"refused"`), with one line naming the
   order: `auction_ledger.failed`, `auction_ledger.hold_unanswered`,
