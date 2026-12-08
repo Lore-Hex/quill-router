@@ -381,6 +381,25 @@ fail_after_placeholder_repair() {
   exit 1
 }
 
+# `scheduler jobs create http` can take effect and still report a failure (for
+# example a timeout after Cloud Scheduler accepted the request), leaving the
+# schedule ENABLED at the placeholder cadence. Attempt a blind pause (ignoring
+# refusal if no schedule exists) and confirm PAUSED via read-back before
+# exiting so the release never leaves an ENABLED schedule without saying so.
+fail_after_unconfirmed_scheduler_create() {
+  gc scheduler jobs pause "$POOL_ROUND_SCHEDULER_NAME" \
+    --location="$TR_POOL_REGION" \
+    --quiet >/dev/null 2>&1 || true
+
+  if wait_scheduler_paused; then
+    echo "ERROR: the creation of Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} in ${TR_POOL_REGION} was not confirmed: gcloud reported a failure, but the schedule exists. It may have been ENABLED at the placeholder cadence (${POOL_PLACEHOLDER_SCHEDULE}); a pause was attempted and confirmed, and it now reads PAUSED. The next release finishes the creation. Read it with: ${describe_scheduler_cmd}" >&2
+    exit 1
+  fi
+
+  echo "ERROR: the creation of Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} in ${TR_POOL_REGION} was not confirmed: gcloud reported a failure. The schedule may exist ENABLED at the placeholder cadence (${POOL_PLACEHOLDER_SCHEDULE}), which fires once a year; a pause was attempted and NOT confirmed. Read it with: ${describe_scheduler_cmd}; if it is ENABLED, pause it with: ${pause_scheduler_cmd}; if no schedule exists, the next release creates it." >&2
+  exit 1
+}
+
 # A schedule at the placeholder cadence in a state other than ENABLED or PAUSED
 # (for example UPDATE_FAILED or DISABLED) cannot be paused directly: Cloud
 # Scheduler refuses `pause` with FAILED_PRECONDITION for any state except
@@ -428,9 +447,22 @@ repair_placeholder_schedule() {
 # a placeholder cadence, paused, confirmed PAUSED, and only then updated to
 # every minute; once at the real cadence, releases leave the schedule untouched.
 scheduler_describe=""
+scheduler_describe_err=""
+scheduler_describe_ok=0
+scheduler_describe_err_file="$(mktemp "${TMPDIR:-/tmp}/pool-scheduler-describe.XXXXXX")"
+trap '[ -z "${scheduler_describe_err_file-}" ] || rm -f "$scheduler_describe_err_file"' EXIT
 if scheduler_describe="$(gc scheduler jobs describe "$POOL_ROUND_SCHEDULER_NAME" \
     --location="$TR_POOL_REGION" \
-    --format='value(state,schedule)' 2>/dev/null)"; then
+    --format='value(state,schedule)' 2>"$scheduler_describe_err_file")"; then
+  scheduler_describe_ok=1
+else
+  scheduler_describe_err="$(cat "$scheduler_describe_err_file" 2>/dev/null || true)"
+fi
+rm -f "$scheduler_describe_err_file"
+scheduler_describe_err_file=""
+trap - EXIT
+
+if [ "$scheduler_describe_ok" -eq 1 ]; then
   if ! parse_scheduler_describe "$scheduler_describe"; then
     echo "ERROR: could not parse state and cadence for Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} in ${TR_POOL_REGION}; the release cannot tell the schedule's state. Inspect it with: ${describe_scheduler_cmd}" >&2
     exit 1
@@ -461,11 +493,18 @@ if scheduler_describe="$(gc scheduler jobs describe "$POOL_ROUND_SCHEDULER_NAME"
     echo "WARNING: Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} has cadence '${SCHEDULER_SCHEDULE}', not every minute; the release left it as it is. Deleting it and releasing again recreates it paused." >&2
   fi
 else
+  case "$scheduler_describe_err" in
+    *NOT_FOUND*)
+      ;;
+    *)
+      echo "ERROR: could not read Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} in ${TR_POOL_REGION}: the read failed for a reason other than \"not found\". Nothing about the schedule was changed. Read it with: ${describe_scheduler_cmd}" >&2
+      exit 1
+      ;;
+  esac
   if ! gc scheduler jobs create http "$POOL_ROUND_SCHEDULER_NAME" \
       --schedule="$POOL_PLACEHOLDER_SCHEDULE" \
       "${scheduler_common[@]}" >/dev/null; then
-    echo "ERROR: failed to create Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} in ${TR_POOL_REGION}; the next release will finish the creation." >&2
-    exit 1
+    fail_after_unconfirmed_scheduler_create
   fi
   finish_scheduler_creation 1
 fi

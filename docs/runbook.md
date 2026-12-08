@@ -2285,6 +2285,27 @@ command:
   "Stopping" below, which has its proof, and if the pause is refused,
   delete it as above.
 
+Two more messages are about the creation itself. Both end the release
+with an error:
+
+- `could not read Cloud Scheduler job`: the release could not tell whether
+  the schedule exists. It takes the schedule to be absent only when gcloud
+  answers `NOT_FOUND`; a read that fails any other way, a refused
+  permission included, stops the release at that point. Nothing about the
+  schedule was changed and none was created. Read it with the `describe`
+  in step 2 of "First run", and release again once it can be read.
+- `was not confirmed`: gcloud reported the creation as failed. A creation
+  can take effect and still be reported as failed, which would leave the
+  schedule `ENABLED` at the once-a-year cadence, so the release tries to
+  pause it and reads the state back. The message says which it found:
+  - `a pause was attempted and confirmed`: the schedule exists and reads
+    `PAUSED`. The next release finishes the creation.
+  - `a pause was attempted and NOT confirmed`: the schedule may exist
+    `ENABLED` at the once-a-year cadence, or may not exist. Read it with
+    the `describe` in step 2 of "First run". If it prints `ENABLED`, pause
+    it with the command under "Stopping", which has its proof. If there is
+    no schedule, the next release creates it.
+
 A run that starts in a minute's last 5 seconds waits for the next minute,
 and a slow one can run into the next, so two executions can be alive at
 once. Nothing prevents

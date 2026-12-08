@@ -349,6 +349,18 @@ def main() -> int:
             name = args[3]
             state_file = state_dir / f"scheduler.{name}.state"
             sched_file = state_dir / f"scheduler.{name}.schedule"
+            describe_counter_file = state_dir / f"scheduler.{name}.describe_attempts"
+            describe_attempts = (
+                int(describe_counter_file.read_text(encoding="utf-8").strip())
+                if describe_counter_file.is_file()
+                else 0
+            )
+            describe_attempts += 1
+            describe_counter_file.write_text(f"{describe_attempts}\n", encoding="utf-8")
+            first_describe_error = os.environ.get("POOL_FAKE_FIRST_DESCRIBE_ERROR")
+            if first_describe_error is not None and describe_attempts == 1:
+                print(first_describe_error, file=sys.stderr)
+                return 1
             if (
                 os.environ.get("POOL_FAKE_DESCRIBE_FAIL_AFTER_UPDATE") == "1"
                 and (state_dir / f"scheduler.{name}.updated").is_file()
@@ -359,7 +371,10 @@ def main() -> int:
                 print(os.environ["POOL_FAKE_SCHEDULER_DESCRIBE_RAW"])
                 return 0
             if not state_file.is_file() or not sched_file.is_file():
-                print(f"ERROR: NOT_FOUND: scheduler job {name}", file=sys.stderr)
+                print(
+                    "ERROR: (gcloud.scheduler.jobs.describe) NOT_FOUND: Job not found.",
+                    file=sys.stderr,
+                )
                 return 1
             state = state_file.read_text(encoding="utf-8").strip()
             schedule = sched_file.read_text(encoding="utf-8").strip()
@@ -376,8 +391,13 @@ def main() -> int:
             if not cadence:
                 print("ERROR: missing --schedule", file=sys.stderr)
                 return 1
+            create_fail = os.environ.get("POOL_FAKE_CREATE_FAIL", "")
+            if create_fail == "before-apply":
+                return 1
             state_file.write_text("ENABLED\n", encoding="utf-8")
             sched_file.write_text(cadence + "\n", encoding="utf-8")
+            if create_fail == "after-apply":
+                return 1
             return 0
         if action == "pause":
             name = args[3]
@@ -564,6 +584,8 @@ def _run_pool_jobs(
     update_fail: str = "",
     update_keeps_update_failed: bool = False,
     describe_fail_after_update: bool = False,
+    first_describe_error: str | None = None,
+    create_fail: str = "",
     scheduler_describe_raw: str | None = None,
     fail_job: str = "",
     fail_job_escaped: bool = False,
@@ -576,6 +598,7 @@ def _run_pool_jobs(
     seeded_job_env: str | None = None,
     secrets_list: tuple[str, ...] | None = None,
     secrets_list_fail: bool = False,
+    tmpdir: Path | None = None,
 ) -> tuple[HarnessRun, Path]:
     if state_dir is None:
         state_dir = tmp_path / "state"
@@ -610,6 +633,10 @@ def _run_pool_jobs(
         extra_env["POOL_FAKE_UPDATE_KEEPS_UPDATE_FAILED"] = "1"
     if describe_fail_after_update:
         extra_env["POOL_FAKE_DESCRIBE_FAIL_AFTER_UPDATE"] = "1"
+    if first_describe_error is not None:
+        extra_env["POOL_FAKE_FIRST_DESCRIBE_ERROR"] = first_describe_error
+    if create_fail:
+        extra_env["POOL_FAKE_CREATE_FAIL"] = create_fail
     if scheduler_describe_raw is not None:
         extra_env["POOL_FAKE_SCHEDULER_DESCRIBE_RAW"] = scheduler_describe_raw
     if fail_job:
@@ -626,6 +653,8 @@ def _run_pool_jobs(
         extra_env["POOL_FAKE_SECRETS_LIST"] = "\n".join(secrets_list)
     if secrets_list_fail:
         extra_env["POOL_FAKE_SECRETS_LIST_FAIL"] = "1"
+    if tmpdir is not None:
+        extra_env["TMPDIR"] = str(tmpdir)
     return harness.run(POOL_JOBS_SCRIPT, extra_env=extra_env), state_dir
 
 
@@ -3939,3 +3968,265 @@ def test_e_off_modes_issue_no_secrets_list_call(
     assert run.calls == [], run.calls
     assert not _gcloud_calls(run, "secrets", "list")
     assert run.stdout == ""
+
+
+# -- C1-C6: scheduler describe error classification and unconfirmed create ---------
+
+# What a failed first describe can print. The PERMISSION_DENIED text is what
+# gcloud 591.0.0 printed for a principal without cloudscheduler.jobs.get: it
+# contains "may not exist" and does not contain NOT_FOUND, so it must be read
+# as "could not read", never as "absent". The UNAVAILABLE text stands for any
+# other failure. The text for a schedule that does not exist, also as gcloud
+# 591.0.0 printed it, is what the fake prints for a missing job. Each text
+# here has a sentinel appended, so that c4 proves gcloud's stderr is never
+# printed.
+GCLOUD_SCHEDULER_DESCRIBE_UNAVAILABLE_STDERR = (
+    "ERROR: (gcloud.scheduler.jobs.describe) UNAVAILABLE: "
+    "The service is currently unavailable. FAKE-DESCRIBE-STDERR-SENTINEL"
+)
+GCLOUD_SCHEDULER_DESCRIBE_PERMISSION_DENIED_STDERR = (
+    "ERROR: (gcloud.scheduler.jobs.describe) PERMISSION_DENIED: "
+    'The principal (user or service account) lacks IAM permission "cloudscheduler.jobs.get" '
+    f'for the resource "projects/{SYNTHETIC_PROJECT}/locations/us-central1/jobs/{ROUND_SCHEDULE}" '
+    "(or the resource may not exist). FAKE-DESCRIBE-STDERR-SENTINEL"
+)
+
+
+def test_c1_create_failing_after_apply_pauses_and_reports_paused(
+    pool_jobs_harness: DeployScriptHarness,
+    tmp_path: Path,
+) -> None:
+    expected_describe = (
+        f"gcloud --project {SYNTHETIC_PROJECT} scheduler jobs describe "
+        f"{ROUND_SCHEDULE} --location=us-central1 --format='value(state,schedule)'"
+    )
+    run, state_dir = _run_pool_jobs(
+        pool_jobs_harness,
+        tmp_path,
+        mode="dark",
+        create_fail="after-apply",
+    )
+    assert run.returncode == 1
+    sched_calls = _gcloud_calls(run, "scheduler", "jobs")
+    assert [call[5] for call in sched_calls] == ["describe", "create", "pause", "describe"]
+    assert _read_fake_scheduler(state_dir) == ("PAUSED", PLACEHOLDER_CADENCE)
+    error_lines = [line for line in run.stderr.splitlines() if line.startswith("ERROR:")]
+    assert len(error_lines) == 1, run.stderr
+    assert "was not confirmed" in error_lines[0]
+    assert (
+        f"It may have been ENABLED at the placeholder cadence ({PLACEHOLDER_CADENCE})"
+        in error_lines[0]
+    )
+    assert "a pause was attempted and confirmed" in error_lines[0]
+    assert "PAUSED" in error_lines[0]
+    assert "The next release finishes the creation" in error_lines[0]
+    assert expected_describe in error_lines[0]
+    assert not any(REAL_CADENCE in arg for call in run.calls for arg in call)
+    assert not _gcloud_calls(run, "scheduler", "jobs", "update")
+    _assert_no_forbidden_scheduler_actions(run)
+
+
+def test_c2_create_failing_after_apply_and_pause_failing_reports_unconfirmed(
+    pool_jobs_harness: DeployScriptHarness,
+    tmp_path: Path,
+) -> None:
+    expected_describe = (
+        f"gcloud --project {SYNTHETIC_PROJECT} scheduler jobs describe "
+        f"{ROUND_SCHEDULE} --location=us-central1 --format='value(state,schedule)'"
+    )
+    expected_pause = (
+        f"gcloud --project {SYNTHETIC_PROJECT} scheduler jobs pause "
+        f"{ROUND_SCHEDULE} --location=us-central1"
+    )
+    run, state_dir = _run_pool_jobs(
+        pool_jobs_harness,
+        tmp_path,
+        mode="dark",
+        create_fail="after-apply",
+        pause_fail_on="all",
+    )
+    assert run.returncode == 1
+    sched_calls = _gcloud_calls(run, "scheduler", "jobs")
+    assert [call[5] for call in sched_calls] == [
+        "describe",
+        "create",
+        "pause",
+        "describe",
+        "describe",
+        "describe",
+    ]
+    assert _read_fake_scheduler(state_dir) == ("ENABLED", PLACEHOLDER_CADENCE)
+    error_lines = [line for line in run.stderr.splitlines() if line.startswith("ERROR:")]
+    assert len(error_lines) == 1, run.stderr
+    assert "was not confirmed" in error_lines[0]
+    assert (
+        f"The schedule may exist ENABLED at the placeholder cadence ({PLACEHOLDER_CADENCE})"
+        in error_lines[0]
+    )
+    assert "a pause was attempted and NOT confirmed" in error_lines[0]
+    assert expected_describe in error_lines[0]
+    assert expected_pause in error_lines[0]
+    assert "The next release finishes the creation" not in error_lines[0]
+    assert not any(REAL_CADENCE in arg for call in run.calls for arg in call)
+    assert not _gcloud_calls(run, "scheduler", "jobs", "update")
+    _assert_no_forbidden_scheduler_actions(run)
+
+
+def test_c3_create_failing_before_apply_attempts_pause_and_reports_unconfirmed(
+    pool_jobs_harness: DeployScriptHarness,
+    tmp_path: Path,
+) -> None:
+    expected_describe = (
+        f"gcloud --project {SYNTHETIC_PROJECT} scheduler jobs describe "
+        f"{ROUND_SCHEDULE} --location=us-central1 --format='value(state,schedule)'"
+    )
+    expected_pause = (
+        f"gcloud --project {SYNTHETIC_PROJECT} scheduler jobs pause "
+        f"{ROUND_SCHEDULE} --location=us-central1"
+    )
+    run, state_dir = _run_pool_jobs(
+        pool_jobs_harness,
+        tmp_path,
+        mode="dark",
+        create_fail="before-apply",
+    )
+    assert run.returncode == 1
+    sched_calls = _gcloud_calls(run, "scheduler", "jobs")
+    assert [call[5] for call in sched_calls] == [
+        "describe",
+        "create",
+        "pause",
+        "describe",
+        "describe",
+        "describe",
+    ]
+    assert _read_fake_scheduler(state_dir) == (None, None)
+    error_lines = [line for line in run.stderr.splitlines() if line.startswith("ERROR:")]
+    assert len(error_lines) == 1, run.stderr
+    assert "was not confirmed" in error_lines[0]
+    assert (
+        f"The schedule may exist ENABLED at the placeholder cadence ({PLACEHOLDER_CADENCE})"
+        in error_lines[0]
+    )
+    assert "a pause was attempted and NOT confirmed" in error_lines[0]
+    assert "if no schedule exists, the next release creates it" in error_lines[0]
+    assert expected_describe in error_lines[0]
+    assert expected_pause in error_lines[0]
+    assert "The next release finishes the creation" not in error_lines[0]
+    assert not any(REAL_CADENCE in arg for call in run.calls for arg in call)
+    assert not _gcloud_calls(run, "scheduler", "jobs", "update")
+    _assert_no_forbidden_scheduler_actions(run)
+
+
+@pytest.mark.parametrize(
+    "describe_error",
+    [
+        GCLOUD_SCHEDULER_DESCRIBE_UNAVAILABLE_STDERR,
+        GCLOUD_SCHEDULER_DESCRIBE_PERMISSION_DENIED_STDERR,
+    ],
+    ids=["unavailable", "permission-denied"],
+)
+@pytest.mark.parametrize(
+    ("initial_state", "initial_cadence"),
+    [
+        (None, None),
+        ("ENABLED", REAL_CADENCE),
+        ("PAUSED", PLACEHOLDER_CADENCE),
+    ],
+    ids=["absent", "enabled-real", "paused-placeholder"],
+)
+def test_c4_first_describe_non_not_found_failure_exits_without_changing_schedule(
+    pool_jobs_harness: DeployScriptHarness,
+    tmp_path: Path,
+    describe_error: str,
+    initial_state: str | None,
+    initial_cadence: str | None,
+) -> None:
+    expected_describe = (
+        f"gcloud --project {SYNTHETIC_PROJECT} scheduler jobs describe "
+        f"{ROUND_SCHEDULE} --location=us-central1 --format='value(state,schedule)'"
+    )
+    run, state_dir = _run_pool_jobs(
+        pool_jobs_harness,
+        tmp_path,
+        mode="dark",
+        existing_jobs=(SCHEMA_JOB, ROUND_JOB) if initial_state is not None else (),
+        scheduler_state=initial_state,
+        scheduler_cadence=initial_cadence,
+        first_describe_error=describe_error,
+    )
+    assert run.returncode == 1
+    sched_calls = _gcloud_calls(run, "scheduler", "jobs")
+    assert [call[5] for call in sched_calls] == ["describe"]
+    assert not _gcloud_calls(run, "scheduler", "jobs", "create")
+    assert not _gcloud_calls(run, "scheduler", "jobs", "pause")
+    assert not _gcloud_calls(run, "scheduler", "jobs", "update")
+    _assert_no_forbidden_scheduler_actions(run)
+    assert _read_fake_scheduler(state_dir) == (initial_state, initial_cadence)
+    error_lines = [line for line in run.stderr.splitlines() if line.startswith("ERROR:")]
+    assert len(error_lines) == 1, run.stderr
+    assert "Nothing about the schedule was changed" in error_lines[0]
+    assert expected_describe in error_lines[0]
+    combined = run.stdout + run.stderr
+    assert "FAKE-DESCRIBE-STDERR-SENTINEL" not in combined
+    assert "UNAVAILABLE" not in combined
+    assert "PERMISSION_DENIED" not in combined
+
+
+def test_c5_not_found_path_unchanged_and_does_not_print_not_found(
+    pool_jobs_harness: DeployScriptHarness,
+    tmp_path: Path,
+) -> None:
+    run, state_dir = _run_pool_jobs(
+        pool_jobs_harness,
+        tmp_path,
+        mode="dark",
+    )
+    assert run.returncode == 0, summarise(run)
+    sched_calls = _gcloud_calls(run, "scheduler", "jobs")
+    assert [call[5] for call in sched_calls] == [
+        "describe",
+        "create",
+        "pause",
+        "describe",
+        "update",
+        "describe",
+    ]
+    assert _read_fake_scheduler(state_dir) == ("PAUSED", REAL_CADENCE)
+    assert "NOT_FOUND" not in run.stdout + run.stderr
+    _assert_no_forbidden_scheduler_actions(run)
+
+
+@pytest.mark.parametrize(
+    ("initial_state", "initial_cadence", "describe_error", "expected_rc"),
+    [
+        (None, None, None, 0),
+        (None, None, GCLOUD_SCHEDULER_DESCRIBE_UNAVAILABLE_STDERR, 1),
+        ("ENABLED", REAL_CADENCE, GCLOUD_SCHEDULER_DESCRIBE_PERMISSION_DENIED_STDERR, 1),
+        ("PAUSED", REAL_CADENCE, None, 0),
+    ],
+    ids=["not-found", "c4-unavailable", "c4-permission-denied", "existing-paused"],
+)
+def test_c6_describe_stderr_temp_file_is_removed_on_every_path(
+    pool_jobs_harness: DeployScriptHarness,
+    tmp_path: Path,
+    initial_state: str | None,
+    initial_cadence: str | None,
+    describe_error: str | None,
+    expected_rc: int,
+) -> None:
+    custom_tmpdir = tmp_path / "tmpdir"
+    custom_tmpdir.mkdir()
+    assert list(custom_tmpdir.iterdir()) == []
+    run, _ = _run_pool_jobs(
+        pool_jobs_harness,
+        tmp_path,
+        mode="dark",
+        existing_jobs=(SCHEMA_JOB, ROUND_JOB) if initial_state is not None else (),
+        scheduler_state=initial_state,
+        scheduler_cadence=initial_cadence,
+        first_describe_error=describe_error,
+        tmpdir=custom_tmpdir,
+    )
+    assert run.returncode == expected_rc, summarise(run)
+    assert list(custom_tmpdir.iterdir()) == []
