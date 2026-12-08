@@ -315,6 +315,17 @@ def test_worker_release_preserves_main_ci_gate_and_existing_configuration():
     assert '--memory 2Gi' in run
     assert '.resources.limits.memory' in run and '--memory "$old_memory"' in run
     assert 'test -n "$old_memory"' in run and 'test "$old_memory" != null' in run
+    # Last, so a release that rolls back leaves the shadow on the worker's old image.
+    assert steps[-1]['run'].count('gcloud run jobs') == 1 == steps[-1]['run'].count('--image')
+    assert 'gcloud run jobs update "$SHADOW_JOB"' in steps[-1]['run'] and '--image "$GROWTH_IMAGE"' in steps[-1]['run']
+    assert job['env']['SHADOW_JOB'] == 'trusted-router-growth-partition-shadow'
+    assert 'continue-on-error' not in steps[-1] and 'if' not in steps[-1]
+    assert steps[-1]['run'].startswith('set -euo pipefail\n')  # A failed update fails the run.
+    shadow = Path('ops/growth-partition-shadow/main.tf').read_text()
+    assert 'image   = local.image' in shadow and f'name     = "{job["env"]["JOB"]}"' in shadow
+    assert 'data.google_cloud_run_v2_job.sync.template[0].template[0].containers[0].image' in shadow
+    assert 'ignore_changes = [client, client_version]' in shadow  # What a gcloud update leaves behind.
+    assert 'growth-sync@sha256:[0-9a-f]{64}$", local.image' in shadow
 
 
 @pytest.mark.parametrize('cell,label', [('run_request', 'Run my first API request'),

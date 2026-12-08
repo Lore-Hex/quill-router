@@ -1948,14 +1948,13 @@ PROVIDERS: dict[str, Provider] = {
     ),
     "perceptron": Provider(
         slug="perceptron",
-        name="Perceptron",
+        name="Perceptron Cloud (perceptron.cloud)",
         supports_prepaid=False,
         supports_byok=False,
         provider_policy=(
-            "No contractual zero-retention, confidential-compute, or E2EE claim "
-            "is tracked for TrustedRouter's Perceptron account. Its public catalog "
-            "is priced, but the configured inference credential did not authenticate "
-            "during the live canary, so routes remain dark."
+            "This is the perceptron.cloud catalog, not the Perceptron Inc platform "
+            "that serves Mk1.5. No prepaid or BYOK route is enabled here. "
+            "No contractual zero retention, confidential compute or E2EE is verified."
         ),
         provider_policy_url="https://perceptron.cloud/docs/inference",
     ),
@@ -2483,13 +2482,15 @@ PROVIDERS: dict[str, Provider] = {
         slug="cohere",
         name="Cohere",
         supports_embeddings=True,
+        supports_rerank=True,
         supports_prepaid=True,
-        stores_content=False,
-        provider_zero_data_retention=True,
+        stores_content=True,
+        provider_zero_data_retention=False,
+        prepaid_zero_data_retention=True,
         provider_policy=(
-            "Marked ZDR — Cohere does not retain prompt/response content for "
-            "TrustedRouter's configured account and does not train on customer "
-            "API data. (Not a confidential-compute/TEE provider.)"
+            "Cohere's ZDR agreement covers reviewed routes on TrustedRouter's "
+            "managed account. Customer-supplied keys do not inherit this agreement. "
+            "This is not confidential compute or end-to-end encryption."
         ),
         provider_policy_url="https://cohere.com/security",
         # Cohere Inc., 171 John Street, Suite 200, Toronto, ON Canada M5T 1X3,
