@@ -2285,8 +2285,9 @@ command:
   "Stopping" below, which has its proof, and if the pause is refused,
   delete it as above.
 
-A run that starts late waits for the next minute, and a slow one can run
-into the next, so two executions can be alive at once. Nothing prevents
+A run that starts in a minute's last 5 seconds waits for the next minute,
+and a slow one can run into the next, so two executions can be alive at
+once. Nothing prevents
 that, and it is harmless: a second matcher on a grade is refused by the
 grade's row lock and, once the first has cleared, by the rule of one round
 per calendar minute; the sweep skips rows another run holds; and the
@@ -2535,7 +2536,8 @@ step 1, check that the image has a setting for the list in
    ```
 
    Proof: the release's warm step logs which it deployed, on a line that
-   starts `Pool deploy: live for`: the number of listed workspaces, or
+   carries `Pool deploy: live for` after the log's time of day: the number
+   of listed workspaces, or
    every workspace.
 
 3. Start the rounds:
@@ -2565,7 +2567,16 @@ step 1, check that the image has a setting for the list in
    cancel (see "Stopping"). This needs the order routes in the deployed
    image.
 
-   Proof: each of those orders has the status `canceled` before the stop.
+   A cancel ends the order; it does not return the hold. The return is
+   written once none of the order's granted work is outstanding, and the
+   round job applies it. So before a pause of the schedule, let the rounds
+   run until every cancelled order's hold is back. Before `dark` with the
+   schedule left running the cancel is enough: the rounds go on and apply
+   the returns.
+
+   Proof: each of those orders has the status `canceled`, and, before a
+   pause, the round job has logged `auction_ledger.applied` with
+   `kind=release` and the order's `order_id` for each of them.
 
 ### The pause email
 
@@ -2626,12 +2637,15 @@ whatever can run it:
 
 ```sql
 SELECT grade, status, count(*) AS orders,
-       sum(hold_microdollars) AS holds_placed_microdollars
+       sum(hold_microdollars) AS hold_amounts_microdollars
 FROM auction.auction_orders
 WHERE status IN ('pending_new', 'new', 'partially_filled')
 GROUP BY grade, status
 ORDER BY grade, status;
 ```
+
+The last column adds up the hold amounts of those orders. It is not the
+money held now: the hold of a `pending_new` order has not been taken yet.
 
 Until the report carries the count, plan a long stop as if orders rest.
 
@@ -2642,8 +2656,9 @@ gcloud scheduler jobs pause trusted-router-pool-round-every-minute \
   --project=quill-cloud-proxy --location=us-central1
 ```
 
-Proof: the `describe` in step 2 of "First run" prints `PAUSED` and
-`* * * * *`.
+Proof: the `describe` in step 2 of "First run" prints `PAUSED`, beside
+the cadence the schedule had: `* * * * *` when running rounds were
+stopped, `0 0 1 1 *` when an unfinished creation was paused.
 
 No release undoes this. An execution already started finishes its round
 (at most 150 seconds). While the schedule is paused nothing does a round's
@@ -2677,9 +2692,11 @@ What each off state means for orders that already rest in the book:
   So while the job does not run no order expires and no hold goes back: a
   long stop leaves buyers' money held until the job runs again. The first
   round of each grade after a resume expires every one of its orders that
-  is past its deadline, in that one round. The returns of their holds are
-  applied by the same run's drain, or by the next runs' when the queue is
-  longer than one run's 40 second budget.
+  is past its deadline, in that one round. What is left of each one's
+  hold goes back once none of its granted work is outstanding: at once if
+  it has none, otherwise when its last grant finishes or lapses. The
+  return is then applied by that run's drain, or by later runs' when the
+  queue is longer than one run's 40 second budget.
 - **`dark` with the schedule running.** The jobs are given the market
   setting as on in `dark` too, so the rounds go on: orders expire at their
   deadlines and their holds go back. This is the state that runs the book

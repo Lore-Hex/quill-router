@@ -2922,11 +2922,15 @@ def _logged_markers() -> set[str]:
                 continue
             if node.func.attr not in levels:
                 continue
-            for argument in node.args[:2]:
-                if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
-                    if argument.value.split():
-                        markers.add(argument.value.split()[0])
-                    break
+            # The message is the first argument, or the second of `log(level,
+            # message)`. A string further along is a value the message formats,
+            # not what the line starts with.
+            message_index = 1 if node.func.attr == "log" else 0
+            if len(node.args) <= message_index:
+                continue
+            message = node.args[message_index]
+            if isinstance(message, ast.Constant) and isinstance(message.value, str) and message.value.split():
+                markers.add(message.value.split()[0])
     return markers
 
 
@@ -3023,8 +3027,12 @@ def test_t19_runbook_pool_section_matches_code_and_deploy_scripts() -> None:
     rollout_text = (ROOT / ROLLOUT_SCRIPT).read_text(encoding="utf-8")
     quoted_release_lines = [token for token in inline_tokens if token.startswith("Pool deploy:")]
     assert "Pool deploy: dark (settings passed, Pool closed)" in quoted_release_lines
+    assert "Pool deploy: live for" in quoted_release_lines
     for quoted_line in quoted_release_lines:
-        assert f'log "{quoted_line}' in rollout_text, quoted_line
+        # A whole line ends where the script's string ends; the one prefix the
+        # section quotes is followed by what the release deployed.
+        ending = " " if quoted_line == "Pool deploy: live for" else '"'
+        assert f'log "{quoted_line}{ending}' in rollout_text, quoted_line
     jobs_text = (ROOT / POOL_JOBS_SCRIPT).read_text(encoding="utf-8")
     named_secrets = sorted({token for token in inline_tokens if token.startswith("trustedrouter-aws-")})
     assert named_secrets == sorted([AWS_ACCESS_KEY_SECRET, AWS_SECRET_KEY_SECRET])
@@ -3032,19 +3040,37 @@ def test_t19_runbook_pool_section_matches_code_and_deploy_scripts() -> None:
         (AWS_ACCESS_KEY_SECRET, "TR_AWS_ACCESS_KEY_ID"),
         (AWS_SECRET_KEY_SECRET, "TR_AWS_SECRET_ACCESS_KEY"),
     ):
-        assert f"`{setting_name}`" in section
+        assert f"`{setting_name}` from `{secret_name}`" in section
         assert f'"{setting_name}={secret_name}:latest"' in jobs_text
 
     # The count of resting orders is a query the section prints: its table,
     # its columns and its statuses are the schema's.
     schema_sql = (TOKEN_AUCTION_DIR / "schema.sql").read_text(encoding="utf-8")
-    assert "FROM auction.auction_orders\n" in section
+    count_queries = [
+        block
+        for block in re.findall(r"```sql\n(.*?)```", section, flags=re.S)
+        if "FROM auction.auction_orders\n" in block
+    ]
+    assert len(count_queries) == 1, count_queries
+    count_query = count_queries[0]
     orders_table = schema_sql.split("CREATE TABLE IF NOT EXISTS auction_orders (", 1)[1].split("\n);", 1)[0]
-    for column in ("grade", "status", "hold_microdollars"):
-        assert re.search(rf"^    {column} +\S", orders_table, flags=re.M), column
-    for status in ("pending_new", "new", "partially_filled"):
-        assert f"'{status}'" in section
-        assert f"'{status}'" in orders_table
+    table_columns = set(re.findall(r"^    ([a-z_]+) +\S", orders_table, flags=re.M))
+    allowed_statuses = set(
+        re.findall(
+            r"'([a-z_]+)'",
+            orders_table.split("CONSTRAINT auction_orders_status CHECK", 1)[1].split("))", 1)[0],
+        )
+    )
+    query_statuses = set(re.findall(r"'([a-z_]+)'", count_query))
+    assert query_statuses == {"pending_new", "new", "partially_filled"}
+    assert query_statuses <= allowed_statuses, sorted(query_statuses - allowed_statuses)
+    # Keywords are upper case in the query; what is left in lower case, once
+    # the literals and the aliases are gone, is a function, the table or a column.
+    bare_query = re.sub(r"\bAS\s+[a-z_]+", "", re.sub(r"'[^']*'", "", count_query))
+    query_names = set(re.findall(r"\b[a-z_]+\b", bare_query))
+    unknown_columns = sorted(query_names - {"count", "sum", "auction", "auction_orders"} - table_columns)
+    assert unknown_columns == [], f"the count query names columns the orders table lacks: {unknown_columns}"
+    assert {"grade", "status", "hold_microdollars"} <= query_names
 
     settings_text = (ROOT / POOL_SETTINGS_SCRIPT).read_text(encoding="utf-8")
     defined_pool_names = set(
