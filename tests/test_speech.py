@@ -40,6 +40,10 @@ ELEVENLABS_VOICES = {
     "pFZP5JQG7iQjIQuC4Bku": "Lily",
 }
 ELEVENLABS_MODELS = (
+    "elevenlabs/eleven-v4",
+    "elevenlabs/eleven-v4-turbo",
+    "elevenlabs/eleven-v3-conversational",
+    "elevenlabs/eleven-flash-v2",
     "elevenlabs/eleven-v3",
     "elevenlabs/eleven-multilingual-v2",
     "elevenlabs/eleven-flash-v2.5",
@@ -306,10 +310,14 @@ def test_elevenlabs_and_microsoft_price_parsers() -> None:
 
     html = "".join(
         f"<section><h3>{name}</h3><p>Text to Speech</p><p>${price}</p><p>Price per 1K characters</p></section>"
-        for name, price in (("v3", "0.08"), ("v2 Multilingual", "0.08"), ("Flash / Turbo", "0.04"))
+        for name, price in (("v3", "0.08"), ("v4", "0.08"), ("v4 Turbo", "0.04"),
+                            ("v3 Conversational", "0.04"), ("v2 Multilingual", "0.08"), ("Flash / Turbo", "0.04"))
     )
     rates = parse_elevenlabs_prices(html)
     assert rates["elevenlabs/eleven-v3"] == 80_000_000
+    assert rates["elevenlabs/eleven-v4"] == 80_000_000
+    assert rates["elevenlabs/eleven-v4-turbo"] == rates["elevenlabs/eleven-v3-conversational"] == 40_000_000
+    assert rates["elevenlabs/eleven-flash-v2"] == 40_000_000
     assert rates["elevenlabs/eleven-flash-v2.5"] == 40_000_000
     for broken in (
         html.replace("1K characters", "1M tokens"),

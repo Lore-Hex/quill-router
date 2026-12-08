@@ -174,6 +174,10 @@ for _model in ("gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"):
 
 for _slug, _native, _limit in (
     ("eleven-v3", "eleven_v3", 5000),
+    ("eleven-v4", "eleven_v4", 10000),
+    ("eleven-v4-turbo", "eleven_v4_turbo", 5000),
+    ("eleven-v3-conversational", "eleven_v3_conversational", 5000),
+    ("eleven-flash-v2", "eleven_flash_v2", 30000),
     ("eleven-multilingual-v2", "eleven_multilingual_v2", 10000),
     ("eleven-flash-v2.5", "eleven_flash_v2_5", 40000),
     ("eleven-turbo-v2.5", "eleven_turbo_v2_5", 40000),

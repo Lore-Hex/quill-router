@@ -82,6 +82,10 @@ def refresh_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pa
             "mistralai/voxtral-mini-tts-2603": 16_000_000,
             "mistralai/voxtral-mini-tts-3": 13_000_000,
             "elevenlabs/eleven-v3": 80_000_000,
+            "elevenlabs/eleven-v4": 80_000_000,
+            "elevenlabs/eleven-v4-turbo": 40_000_000,
+            "elevenlabs/eleven-v3-conversational": 40_000_000,
+            "elevenlabs/eleven-flash-v2": 40_000_000,
             "elevenlabs/eleven-multilingual-v2": 80_000_000,
             "elevenlabs/eleven-flash-v2.5": 40_000_000,
             "elevenlabs/eleven-turbo-v2.5": 40_000_000,
@@ -109,7 +113,8 @@ def refresh_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pa
         speech.SOURCES["mistralai/voxtral-mini-tts-2603"]: mistral_audio_pricing_html(),
         speech.ELEVENLABS_URL: "".join(
             f"<section><h3>{name}</h3><p>Text to Speech</p><p>${price}</p><p>Price per 1K characters</p></section>"
-            for name, price in (("v3", "0.08"), ("v2 Multilingual", "0.08"), ("Flash / Turbo", "0.04"))
+            for name, price in (("v3", "0.08"), ("v4", "0.08"), ("v4 Turbo", "0.04"),
+                                ("v3 Conversational", "0.04"), ("v2 Multilingual", "0.08"), ("Flash / Turbo", "0.04"))
         ),
         speech.MICROSOFT_URL: MICROSOFT_ARTICLE.read_text(),
         speech.GEMINI_URL: "".join(

@@ -104,8 +104,11 @@ def parse_elevenlabs_prices(html: str) -> dict[str, int]:
     prices = {}
     for name, models in (
         ("v3", ("eleven-v3",)),
+        ("v4", ("eleven-v4",)),
+        ("v4 Turbo", ("eleven-v4-turbo",)),
+        ("v3 Conversational", ("eleven-v3-conversational",)),
         ("v2 Multilingual", ("eleven-multilingual-v2",)),
-        ("Flash / Turbo", ("eleven-flash-v2.5", "eleven-turbo-v2.5")),
+        ("Flash / Turbo", ("eleven-flash-v2", "eleven-flash-v2.5", "eleven-turbo-v2.5")),
     ):
         rates = set()
         for heading in soup.find_all("h3", string=name):
