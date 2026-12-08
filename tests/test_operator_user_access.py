@@ -1,4 +1,4 @@
-"""The operator's block on a person, and what a paused workspace's keys may do."""
+"""The operator's block on a person: the route, and everywhere it ends access."""
 
 from __future__ import annotations
 
@@ -9,10 +9,12 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.fakes.spanner import make_fake_store
+from tests.test_oauth_increment_d import APP_ID, CHALLENGE, REDIRECT, VERIFIER
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.routes.internal._shared import internal_service_credential
 from trusted_router.storage import STORE
+from trusted_router.storage_models import OAuthApp
 from trusted_router.storage_user_access import USER_ACCESS_EVENT
 
 _OPERATOR = {
@@ -158,28 +160,100 @@ def test_spanner_block_writes_the_user_and_its_audit_record_together() -> None:
     assert stored is not None and stored.disabled
 
 
-def test_an_abuse_pause_stops_management_keys_but_not_the_console(client: TestClient) -> None:
-    user = STORE.ensure_user("paused@example.com")
-    workspace = STORE.list_workspaces_for_user(user.id)[0]
-    raw, _ = STORE.create_api_key(
-        workspace_id=workspace.id, name="mgmt", creator_user_id=user.id, management=True
+def _block(user_id: str, blocked: bool = True) -> None:
+    assert STORE.set_user_blocked(
+        user_id, blocked=blocked, operator_identity="ops@example.com", reason="confirmed abuse"
     )
-    key = {"authorization": f"Bearer {raw}"}
-    assert client.get("/v1/keys", headers=key).status_code == 200
 
-    # Any other pause leaves the key alone.
-    STORE.update_workspace(workspace.id, billing_paused=True)
-    assert client.get("/v1/keys", headers=key).status_code == 200
 
-    assert STORE.record_workspace_abuse_and_demote(
-        workspace.id, abuse_ref="case", operator_identity="ops@example.com", reason="abuse"
+def test_block_stops_that_persons_management_keys_alone(client: TestClient) -> None:
+    owner = STORE.ensure_user("owner@example.com")
+    prober = STORE.ensure_user("prober@example.com")
+    workspace = STORE.list_workspaces_for_user(owner.id)[0]
+
+    def key(creator_user_id: str | None) -> dict[str, str]:
+        raw, _ = STORE.create_api_key(
+            workspace_id=workspace.id,
+            name="mgmt",
+            creator_user_id=creator_user_id,
+            management=True,
+        )
+        return {"authorization": f"Bearer {raw}"}
+
+    theirs, others, ownerless = key(prober.id), key(owner.id), key(None)
+    # A key their key makes is theirs as well.
+    made = client.post("/v1/keys", headers=theirs, json={"name": "made", "management": True})
+    assert made.status_code in {200, 201}, made.text
+    made_by_theirs = {"authorization": f"Bearer {made.json()['key']}"}
+    for headers in (theirs, made_by_theirs, others, ownerless):
+        assert client.get("/v1/keys", headers=headers).status_code == 200
+
+    _block(prober.id)
+    for headers in (theirs, made_by_theirs):
+        for path in ("/v1/keys", "/v1/oauth/authorized-apps", "/v1/auth/session"):
+            assert client.get(path, headers=headers).status_code == 401
+        # This one answers with its sign-in page, so no consent was made.
+        assert client.get(
+            "/v1/auth", headers=headers, params={"callback_url": "https://app.example.com/cb"}
+        ).status_code in {400, 401}
+    for headers in (others, ownerless):
+        assert client.get("/v1/keys", headers=headers).status_code == 200
+    # A teammate can still revoke what the blocked person left behind.
+    for stored in STORE.list_keys(workspace.id):
+        if stored.creator_user_id == prober.id:
+            assert client.delete(f"/v1/keys/{stored.hash}", headers=others).status_code == 200
+
+    _block(prober.id, blocked=False)
+    assert client.get("/v1/keys", headers=key(prober.id)).status_code == 200
+
+
+def test_block_stops_an_app_sign_in_approved_before_it(client: TestClient) -> None:
+    developer = STORE.ensure_user("developer@example.com")
+    prober = STORE.ensure_user("prober@example.com")
+    STORE.create_oauth_app(
+        OAuthApp(id=APP_ID, owner_user_id=developer.id, name="App", redirect_uris=[REDIRECT])
     )
-    refused = client.get("/v1/keys", headers=key)
-    assert refused.status_code == 403
-    assert "account review" in refused.json()["error"]["message"]
-    assert client.get("/v1/keys", headers=_session(user.id)).status_code == 200
+    workspace = STORE.list_workspaces_for_user(prober.id)[0]
 
-    assert STORE.clear_workspace_abuse_pause(
-        workspace.id, abuse_ref="clear", operator_identity="ops@example.com", reason="cleared"
-    )
-    assert client.get("/v1/keys", headers=key).status_code == 200
+    def code(client_app_id: str) -> str:
+        raw, _ = STORE.create_oauth_authorization_code(
+            workspace_id=workspace.id,
+            user_id=prober.id,
+            callback_url=REDIRECT,
+            key_label="App",
+            ttl_seconds=600,
+            app_id=1,
+            code_challenge=CHALLENGE,
+            code_challenge_method="S256",
+            client_app_id=client_app_id,
+            scopes=["inference", "profile"],
+        )
+        return raw
+
+    def exchange() -> tuple[Any, Any]:
+        return (
+            client.post("/v1/auth/keys", json={"code": code(""), "code_verifier": VERIFIER}),
+            client.post(
+                "/v1/oauth/token",
+                data={
+                    "grant_type": "authorization_code",
+                    "code": code(APP_ID),
+                    "code_verifier": VERIFIER,
+                    "client_id": APP_ID,
+                    "redirect_uri": REDIRECT,
+                },
+            ),
+        )
+
+    legacy, token = exchange()
+    assert (legacy.status_code, token.status_code) == (200, 200), (legacy.text, token.text)
+    delegated = {"authorization": f"Bearer {token.json()['access_token']}"}
+    assert client.get("/v1/auth/userinfo", headers=delegated).json()["data"]["sub"] == prober.id
+
+    _block(prober.id)
+    keys = len(STORE.list_keys(workspace.id))
+    legacy, token = exchange()
+    assert legacy.status_code == 403
+    assert token.status_code == 400 and token.json()["error"] == "invalid_grant"
+    assert len(STORE.list_keys(workspace.id)) == keys
+    assert client.get("/v1/auth/userinfo", headers=delegated).status_code == 401

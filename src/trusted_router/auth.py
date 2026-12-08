@@ -11,7 +11,6 @@ from trusted_router.config import Settings
 from trusted_router.errors import api_error
 from trusted_router.request_limits import enforce_authenticated_rate_limit
 from trusted_router.scopes import SCOPE_INFERENCE
-from trusted_router.services.paused_topup import abuse_paused
 from trusted_router.storage import (
     STORE,
     ApiKey,
@@ -246,6 +245,12 @@ def _principal_for_api_key(context: ApiKeyAuthContext) -> Principal:
         raise api_error(401, "Invalid API key", "unauthorized")
     if is_api_key_expired(api_key.expires_at):
         raise api_error(401, "API key expired", "unauthorized")
+    # A blocked person's management keys would let them carry on without signing
+    # in. A key made with one of those names them as its creator too.
+    if api_key.management and api_key.creator_user_id:
+        creator = STORE.get_user(api_key.creator_user_id)
+        if creator is not None and creator.disabled:
+            raise api_error(401, "Invalid API key", "unauthorized")
     workspace = context.workspace
     if workspace is None:
         raise api_error(403, "Workspace is unavailable", "forbidden")
@@ -326,14 +331,6 @@ def require_management(
             403,
             "No delegated scope grants management access",
             ErrorType.INSUFFICIENT_SCOPE,
-        )
-    # A person an operator blocked may still hold management keys. Signed-in
-    # members of a workspace under review keep the console.
-    if principal.api_key is not None and abuse_paused(principal.workspace):
-        raise api_error(
-            403,
-            "This workspace is paused pending an account review. Contact support.",
-            ErrorType.FORBIDDEN,
         )
     return principal
 

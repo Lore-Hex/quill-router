@@ -285,6 +285,10 @@ def register_oauth_key_routes(router: APIRouter) -> None:
                 app = STORE.get_oauth_app(code.client_app_id)
                 if not _oauth_app_is_available(app):
                     raise api_error(403, "OAuth app is unavailable", ErrorType.FORBIDDEN)
+            # An operator may have blocked the person since they approved the app.
+            user = STORE.get_user(code.user_id) if code.user_id else None
+            if user is not None and user.disabled:
+                raise api_error(403, "Invalid or expired authorization code", ErrorType.FORBIDDEN)
             # Quiesce: a pre-pause OAuth code must not mint a key during pause.
             assert_workspace_billing_active(STORE.get_workspace(code.workspace_id))
             raw_key, key = STORE.create_api_key(
@@ -301,7 +305,6 @@ def register_oauth_key_routes(router: APIRouter) -> None:
             # Return the signed-in user's identity alongside the key so the app
             # knows WHO signed in without a second /auth/userinfo round-trip
             # ("Sign in with TrustedRouter" = key + identity).
-            user = STORE.get_user(code.user_id) if code.user_id else None
             return code, raw_key, key, user
 
         code, raw_key, key, user = await run_in_threadpool(mint)
@@ -344,6 +347,9 @@ def register_oauth_key_routes(router: APIRouter) -> None:
             app = STORE.get_oauth_app(code.client_app_id)
             if not _oauth_app_is_available(app):
                 return _oauth_error("invalid_grant", "OAuth app is unavailable")
+            user = STORE.get_user(code.user_id) if code.user_id else None
+            if user is not None and user.disabled:
+                return _oauth_error("invalid_grant", "Authorization code is invalid, expired, or already used")
             assert_workspace_billing_active(STORE.get_workspace(code.workspace_id))
             raw_key, _key = STORE.create_api_key(
                 workspace_id=code.workspace_id, name=code.key_label,
@@ -351,7 +357,6 @@ def register_oauth_key_routes(router: APIRouter) -> None:
                 limit_microdollars=code.limit_microdollars, limit_reset=code.limit_reset,
                 expires_at=code.expires_at, scopes=code.scopes, app_id=code.client_app_id,
             )
-            user = STORE.get_user(code.user_id) if code.user_id else None
             return code, raw_key, user
 
         minted = await run_in_threadpool(mint)
