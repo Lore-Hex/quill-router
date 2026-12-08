@@ -748,8 +748,20 @@ provider enclave ◀──requests── batch worker ◀──claim── grant
   the tick failed, and 0 with a heartbeat otherwise; any failure is logged
   at ERROR with the report. Its report line and the schema job's line carry
   the book's identity, so that a log shows which database a job acted on.
-  No log line or report carries exception text, a connection string, a
-  password or a token.
+  A heartbeat that cannot be written is logged and does not change the
+  exit code: the missing heartbeat is the signal.
+- **What the logs can carry.** The exchange's own code never logs or
+  reports exception text. Its lines carry fixed event names, fixed reason
+  codes, an exception's type name and a code location. A failed connection
+  attempt and a failed check of a connection at checkout are replaced by
+  a fixed error (fixed text and the original type name) before the
+  connection pool logs them, and the round job logs a heartbeat it could
+  not write as a fixed event. One thing is not sanitized: what the
+  database driver itself logs while it discards a connection that is
+  already broken, a rollback that fails on a dead connection for example.
+  That is the driver's text. It can contain the driver's and the server's
+  error text for an established connection. It does not contain a
+  password, a token or a connection string.
 - **Run.** The batch worker inside the gateway enclave claims grants, the way
   it claims video jobs today, runs the requests against the provider's
   attested endpoint, and reports delivered counts and token totals per grant.
@@ -964,6 +976,9 @@ concerns.
 - **Which grant runs first.** Nothing orders a claim unless the claim asks,
   so the claim says `ORDER BY created_at, grant_id` with `FOR UPDATE
   SKIP LOCKED`, and the index on unclaimed grants serves that order. A
+  claim for one grade, or for one order, reads its own index of unclaimed
+  grants in the same order, so that it does not read another grade's or
+  another order's grants on the way. A
   round's grants share one creation time, so within a round they then go
   in id order, apart from any that another gateway has locked. If
   gateways, and not capacity, are what work waits for, a grant should

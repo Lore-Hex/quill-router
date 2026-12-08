@@ -5,12 +5,18 @@ Exit and heartbeat behaviour:
 
 * When ``TR_AUCTION_ENABLED`` is false, log once and exit 0 without opening
   connections or recording a heartbeat.
-* When the tick succeeds or only some parts fail, log the JSON report, record
-  the ``job:auction-tick`` heartbeat, and exit 0.
-* When every part of the tick fails (``report.all_failed``), exit 1 and
-  intentionally do NOT record the heartbeat so the staleness alert fires;
-  recording a heartbeat on total failure would silence the alert when the
-  exchange database or ledger worker is down.
+* When the tick succeeds or only some parts fail, log the JSON report
+  (at INFO when error-free, at ERROR when any part failed), record the
+  ``job:auction-tick`` heartbeat, and exit 0. When only the ledger part fails
+  (the credit store or the worker), the rounds and the sweep still ran, so
+  the job exits 0 with a heartbeat and logs the report at ERROR.
+* The heartbeat is withheld only when every part of the tick failed
+  (``report.all_failed``), which is what happens when the exchange database
+  is down: the job exits 1 without recording a heartbeat so the staleness
+  alert fires.
+* If writing the heartbeat itself fails, the job logs
+  ``auction_tick.heartbeat_failed`` with the exception's type name and a code
+  location (no exception text) and keeps exit code 0.
 """
 
 from __future__ import annotations
@@ -27,8 +33,7 @@ from typing import Any
 from trusted_router.config import Settings
 from trusted_router.job_exit import run_job
 from trusted_router.sentry_config import init_sentry
-from trusted_router.storage import configure_store, create_store
-from trusted_router.synthetic.fleet import record_heartbeat
+from trusted_router.synthetic.fleet import write_heartbeat
 from trusted_router.token_auction.ledger import CreditStore
 from trusted_router.token_auction.service import (
     TickReport,
@@ -85,7 +90,10 @@ def _parser() -> argparse.ArgumentParser:
         "--budget-seconds",
         type=_parse_budget_seconds,
         default=DEFAULT_BUDGET_SECONDS,
-        help="Soft budget in seconds for the grant sweep and ledger drain.",
+        help=(
+            "Soft tick budget in seconds: it caps the grant sweep and the ledger drain; "
+            "rounds always run, and their time counts against it."
+        ),
     )
     return parser
 
@@ -99,10 +107,10 @@ def main(
     now: Callable[[], datetime] | None = None,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
-    heartbeat: Callable[..., None] = record_heartbeat,
+    heartbeat: Callable[..., None] = write_heartbeat,
     settings_factory: Callable[[], Settings] = Settings,
     service_factory: Callable[..., Any] = build_auction_service,
-    store_factory: Callable[..., Any] = create_store,
+    store_factory: Callable[..., Any] | None = None,
 ) -> int:
     logging.basicConfig(level=logging.INFO)
     args = _parser().parse_args(argv)
@@ -136,8 +144,11 @@ def main(
     if service is None:
         if store is None:
             try:
-                built_store = store_factory(active_settings, initialize_schema=False)
-                # record_heartbeat writes to trusted_router.storage.STORE; bind it to
+                from trusted_router.storage import configure_store, create_store
+
+                resolved_store_factory = create_store if store_factory is None else store_factory
+                built_store = resolved_store_factory(active_settings, initialize_schema=False)
+                # write_heartbeat writes to trusted_router.storage.STORE; bind it to
                 # the built store so heartbeats land in the real backing store.
                 configure_store(built_store)
                 active_store: Any = built_store
@@ -193,7 +204,14 @@ def main(
         if report.all_failed:
             exit_code = 1
         else:
-            heartbeat(HEARTBEAT_TARGET, settings=active_settings)
+            try:
+                heartbeat(HEARTBEAT_TARGET, settings=active_settings)
+            except Exception as exc:
+                logger.error(
+                    "auction_tick.heartbeat_failed error_type=%s where=%s",
+                    type(exc).__name__,
+                    _innermost_frame_location(exc),
+                )
     except Exception as exc:
         logger.error(
             "auction_tick.failed error_type=%s where=%s",

@@ -283,6 +283,7 @@ def validate_auction_ca_pem(raw: str) -> str:
         )
     # Lazy import so importing trusted_router.config does not pull in cryptography.
     from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
 
     blocks: list[str] = []
     pos = 0
@@ -303,16 +304,16 @@ def validate_auction_ca_pem(raw: str) -> str:
             ) from exc
         if not decoded:
             raise ValueError("TR_AUCTION_DATABASE_CA_PEM contains an empty certificate block")
-        cert_invalid = False
+        cert: x509.Certificate | None = None
         try:
-            x509.load_der_x509_certificate(decoded)
+            cert = x509.load_der_x509_certificate(decoded)
         except ValueError:
-            cert_invalid = True
-        if cert_invalid:
+            cert = None
+        if cert is None:
             raise ValueError(
                 "TR_AUCTION_DATABASE_CA_PEM contains a block that is not a valid X.509 certificate"
             )
-        blocks.append(match.group(0))
+        blocks.append(cert.public_bytes(serialization.Encoding.PEM).decode("ascii").rstrip("\n"))
         pos = match.end()
     if normalized[pos:].strip():
         raise ValueError(
@@ -2400,7 +2401,7 @@ class Settings(BaseSettings):
             params: dict[str, Any] = {}
             try:
                 params = conninfo_to_dict(dsn)
-            except psycopg.ProgrammingError:
+            except (psycopg.ProgrammingError, UnicodeEncodeError):
                 parse_failed = True
             if parse_failed:
                 raise ValueError(
