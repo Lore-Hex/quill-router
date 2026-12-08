@@ -742,6 +742,16 @@
       ],
       "default_effort": "minimal"
     },
+    "google/gemini-3.1-flash-lite-image:batch": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "high",
+        "minimal",
+        "none"
+      ],
+      "default_effort": "minimal"
+    },
     "google/gemini-3.1-flash-lite-preview": {
       "mandatory": false,
       "default_enabled": true,
@@ -987,6 +997,16 @@
       "default_effort": "medium"
     },
     "google/gemini-nano-banana-2.1": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "high",
+        "minimal",
+        "none"
+      ],
+      "default_effort": "minimal"
+    },
+    "google/gemini-nano-banana-2.1:batch": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [
