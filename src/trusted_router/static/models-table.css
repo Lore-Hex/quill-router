@@ -94,6 +94,8 @@
 .models-routes-link{font:400 14px/1 var(--mt-mono)}
 .models-routes-panel>td{padding:0;background:var(--mt-hover);border-bottom:1px solid var(--mt-rule)}
 .models-table-row[hidden],.models-routes-panel[hidden]{display:none}
+/* Card-only pieces (phones and tablets); the table shows these in their own columns. */
+.models-card-facts,.models-card-badge{display:none}
 
 @media (min-width:901px){
   .models-table td.models-cell-model{min-width:380px}
@@ -117,22 +119,34 @@
   .models-table{border-top:0}
   .models-table thead{display:none}
   .models-table,.models-table tbody{display:block}
-  .models-table-row{margin-bottom:12px}
-  .models-table-row>tr:first-child{display:grid;grid-template-columns:minmax(0,1fr) 100px minmax(0,1fr);gap:14px 12px;padding:14px 15px;background:var(--mt-box);border:1px solid var(--mt-ink)}
+  .models-table-row{margin-bottom:10px}
+  .models-table-row>tr:first-child{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0;padding:14px 16px;background:var(--mt-box);border:1px solid var(--mt-ink)}
   .models-table-row>tr:first-child:hover{background:var(--mt-box)}
   .models-table td{display:block;padding:0;border:0;white-space:normal}
   .models-table td.models-cell-toggle{grid-column:3;grid-row:1;justify-self:end;align-self:start;width:auto}
-  /* Image and video cards: prices like "$0.0033/image" need wider cells, so two columns. */
-  :is([data-active-kind="image"],[data-active-kind="video"]) .models-table-row>tr:first-child{grid-template-columns:repeat(2,minmax(0,1fr))}
-  :is([data-active-kind="image"],[data-active-kind="video"]) .models-table td.models-cell-toggle{grid-column:2}
+  /* Image cards show two numbers (price, accepts), so two columns; video cards show three. */
+  [data-active-kind="image"] .models-table-row>tr:first-child{grid-template-columns:repeat(2,minmax(0,1fr))}
+  [data-active-kind="image"] .models-table td.models-cell-toggle{grid-column:2}
   .models-table td.models-cell-model{grid-column:1/-1;grid-row:1;padding-right:36px}
-  /* Phones: smaller type so each card stays three columns and short. */
-  .models-table .models-name-meta{font-size:13px}
-  .models-table .models-num,.models-table .models-cell-origin{font-size:14px}
+  /* Card: maker, name and privacy tag; the ID; one grey line of facts; then the prices with small labels. */
+  .models-name-row{display:flex;align-items:center;justify-content:space-between;gap:12px}
+  .models-table .models-name-title{min-width:0}
+  .models-table .models-name-title a{font:600 19px/1.2 var(--mt-sans)}
+  .models-table .models-maker{display:block;font-size:14px;line-height:1.2}
+  .models-table .models-card-badge{display:inline-block;flex:none}
+  .models-table .models-name-meta{margin-top:4px;font-size:13px}
+  .models-table .models-name-meta .models-ow-tag{display:none}
+  .models-card-facts{display:block;margin:6px 0 0;font:400 15px/1.4 var(--mt-sans);color:var(--mt-ink-2)}
+  .models-card-facts span{white-space:nowrap}
+  .models-table td.models-cell-origin,.models-table td.models-cell-privacy,.models-table td[data-col="providers"]{display:none}
+  .models-table td.models-num{margin-top:10px;padding:10px 8px 0 0;border-top:1px solid var(--mt-rule);text-align:left;font:400 16px/1.3 var(--mt-sans)}
+  .models-table td.models-num[data-card-label] .models-unit{display:none}
+  .models-table td.models-num{overflow-wrap:anywhere}
+  .models-table td.models-num small{font:inherit;letter-spacing:0;text-transform:none;color:var(--mt-ink-2)}
   .models-table .models-unit{font-size:12px;letter-spacing:0}
-  .models-table .models-badge{font-size:11px;letter-spacing:.04em;padding:4px 5px}
-  .models-table td.models-num{text-align:left}
-  .models-table .models-num::before,.models-table .models-cell-origin::before,.models-table .models-cell-privacy::before{content:attr(data-label);display:block;margin-bottom:4px;font:600 11px/1.4 var(--mt-mono);letter-spacing:.12em;text-transform:uppercase;color:var(--mt-ink-2)}
+  .models-table .models-badge{font-size:11px;letter-spacing:.08em;padding:4px 6px}
+  .models-table .models-num::before{content:attr(data-label);display:block;margin-bottom:3px;font:600 11px/1.4 var(--mt-mono);letter-spacing:.1em;text-transform:uppercase;color:var(--mt-ink-2)}
+  .models-table .models-num[data-card-label]::before{content:attr(data-card-label)}
   .models-table [data-col="price"],.models-table [data-col="accepts"],.models-table [data-col="length"],.models-table [data-col="res"]{display:none}
   [data-active-kind="image"] .models-table [data-col="price"],[data-active-kind="image"] .models-table [data-col="accepts"],
   [data-active-kind="video"] .models-table [data-col="price"],[data-active-kind="video"] .models-table [data-col="length"],[data-active-kind="video"] .models-table [data-col="res"]{display:block}
@@ -160,29 +174,15 @@
   .models-kind-tabs.has-more-left.has-more-right{-webkit-mask-image:linear-gradient(to right,transparent,#000 48px,#000 calc(100% - 48px),transparent);mask-image:linear-gradient(to right,transparent,#000 48px,#000 calc(100% - 48px),transparent)}
   .models-kind-n{display:none}
 }
+/* The narrowest phones: tighter number labels so "Output /1M" stays on one line. */
+@media (max-width:359px){
+  .models-table .models-num::before{letter-spacing:.02em}
+}
 /* Cards (900px and below): the model name block overlapped the row arrow and swallowed taps. */
 @media (max-width:900px){
   .models-table td.models-cell-toggle{position:relative;z-index:1}
 }
 
-/* Tablets: equal card columns; wide tablets fit all six facts on one line. */
-@media (min-width:601px) and (max-width:900px){
-  .models-table-row>tr:first-child{grid-template-columns:repeat(3,minmax(0,1fr))}
-}
-@media (min-width:740px) and (max-width:900px){
-  .models-table-row>tr:first-child{grid-template-columns:repeat(6,minmax(0,1fr))}
-  .models-table td.models-cell-toggle{grid-column:6}
-}
-
-/* The narrowest phones: keep the type tabs on one line. */
-@media (max-width:359px){
-  /* Three columns don't fit under 360px, so cards use two, like image and video cards. */
-  .models-table-row>tr:first-child{grid-template-columns:repeat(2,minmax(0,1fr))}
-  .models-table td.models-cell-toggle{grid-column:2}
-  /* Pairs: Origin | Privacy, Input | Output, Providers | Context. */
-  .models-table [data-col="in"],.models-table [data-col="out"]{order:1}
-  .models-table [data-col="providers"],.models-table [data-col="ctx"]{order:2}
-}
 
 /* Provider routes panel (opened by the caret), to the catalog design's expanded row. */
 .models-routes-box{padding:18px 20px 20px 44px}
