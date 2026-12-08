@@ -20,15 +20,22 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, overload
 
+from trusted_router.prepaid_usage import checked_prepaid_generation
+from trusted_router.storage_errors import is_duplicate_key_error
 from trusted_router.storage_gcp_analytics_outbox import SpannerAnalyticsOutbox
 from trusted_router.storage_gcp_codec import (
     generation_workspace_id as _generation_workspace_id,
 )
+from trusted_router.storage_gcp_codec import (
+    json_body,
+)
+from trusted_router.storage_gcp_counter_dml import insert_entity_dml_at
 from trusted_router.storage_gcp_generation_records import (
+    insert_generation_record,
     read_generation_record,
     upsert_generation_record,
 )
-from trusted_router.storage_gcp_io import SpannerIO
+from trusted_router.storage_gcp_io import SpannerIO, run_in_transaction_with_retry
 from trusted_router.storage_models import (
     Generation,
     ProviderBenchmarkSample,
@@ -97,6 +104,80 @@ class SpannerGenerations:
 
         self._io.database.run_in_transaction(txn)
         self.index_after_commit(generation)
+
+    def record_prepaid(self, generation: Generation) -> bool:
+        """``Store.record_prepaid_generation`` on Spanner.
+
+        One read-write transaction: check by primary key, insert, and queue
+        the Activity row, touching no balance, reservation, or key counter
+        (which is why it shares nothing with ``add``). With typed generation
+        records enabled, it reads ``tr_generation`` and, on a miss, the legacy
+        ``generation`` entity in ``tr_entities``. That matches ``get`` so any
+        id ``get_generation`` returns is treated as already recorded.
+        """
+        # From here on generation is the fresh record; the caller's object is out of reach.
+        generation = checked_prepaid_generation(generation)
+        if self._param_types is None:
+            raise RuntimeError("Spanner param types are not configured")
+        param_types = self._param_types
+        outbox = self._operational_analytics_outbox
+        now = dt.datetime.now(dt.UTC)
+
+        def txn(transaction: Any) -> bool:
+            if self._generation_records_enabled:
+                if read_generation_record(transaction, param_types, generation.id) is not None:
+                    return False
+                if (
+                    self._io.read_entity_tx(transaction, "generation", generation.id, Generation)
+                    is not None
+                ):
+                    return False
+                insert_generation_record(
+                    transaction,
+                    param_types,
+                    generation,
+                    terminal_at=now,
+                )
+            else:
+                if (
+                    self._io.read_entity_tx(transaction, "generation", generation.id, Generation)
+                    is not None
+                ):
+                    return False
+                insert_entity_dml_at(
+                    transaction,
+                    param_types,
+                    "generation",
+                    generation.id,
+                    json_body(generation),
+                    now,
+                )
+                insert_entity_dml_at(
+                    transaction,
+                    param_types,
+                    "generation_by_workspace",
+                    _generation_workspace_id(generation),
+                    json_body({"generation_id": generation.id}),
+                    now,
+                )
+            if outbox is not None:
+                outbox.enqueue_activity_tx(transaction, generation)
+            return True
+
+        try:
+            return bool(run_in_transaction_with_retry(self._io.database, txn))
+        except Exception as exc:
+            # Another first call can commit between this transaction's read
+            # and its insert; the insert then answers ALREADY_EXISTS and the
+            # transaction is rolled back before the error reaches here. The
+            # record exists, so the answer is False. That holds whichever of
+            # the two legacy entities raised: they are only ever written
+            # together and never deleted, and the characters a validated id
+            # may hold leave out the "#" that joins the parts of the index
+            # key, so two different generations never share one.
+            if is_duplicate_key_error(exc):
+                return False
+            raise
 
     def index_after_commit(self, generation: Generation) -> bool:
         """Repair durable delivery, then record the loss-tolerant benchmark.

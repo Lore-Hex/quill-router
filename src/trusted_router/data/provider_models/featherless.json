@@ -874,7 +874,8 @@
       ],
       "routable": true,
       "input_token_price_per_m": 200000,
-      "output_token_price_per_m": 1150000
+      "output_token_price_per_m": 1150000,
+      "missing_since": "2026-12-08"
     },
     {
       "display_name": "stepfun-ai/Step-5-Preview",
@@ -897,7 +898,8 @@
       "supported_features": [],
       "routable": true,
       "input_token_price_per_m": 1000000,
-      "output_token_price_per_m": 2700000
+      "output_token_price_per_m": 2700000,
+      "missing_since": "2026-12-08"
     },
     {
       "display_name": "MiniMaxAI/MiniMax-M3.1-Flash",
@@ -3960,7 +3962,8 @@
       "routable": false,
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 400000,
-      "output_token_price_per_m": 800000
+      "output_token_price_per_m": 800000,
+      "missing_since": "2026-12-08"
     },
     {
       "display_name": "Qwen/Qwen3Guard-Gen-4B",
@@ -5250,7 +5253,7 @@
   ],
   "source": "https://api.featherless.ai/v1/models",
   "pricing_source": "https://featherless.ai/docs/request-pricing-and-credits",
-  "generated_at": "2026-12-08T00:08:04Z",
+  "generated_at": "2026-12-08T03:14:46Z",
   "price_scale": "microdollars_per_million",
   "model_count": 214
 }

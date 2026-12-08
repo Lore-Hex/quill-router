@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime as dt
 
 from trusted_router.storage import Generation, InMemoryStore
+from trusted_router.typed_balance import live_credit_summary
 
 
 def test_delete_key_removes_raw_lookup_path() -> None:
@@ -203,6 +204,56 @@ def test_rate_limit_buckets_reset_and_stale_entries_are_cleaned() -> None:
     assert third.remaining == 0
     assert later.allowed is True
     assert len(store.rate_limit_store.buckets) == 1
+
+
+def test_in_memory_record_prepaid_generation_copies_and_skips_counters_and_benchmarks() -> None:
+    store = InMemoryStore()
+    user = store.ensure_user("prepaid-mem@example.com")
+    workspace = store.list_workspaces_for_user(user.id)[0]
+    _raw, key = store.create_api_key(
+        workspace_id=workspace.id,
+        name="prepaid-key",
+        creator_user_id=user.id,
+    )
+    # An outstanding hold: a call that released or dropped reservations would show.
+    assert store.credit_workspace_once(workspace.id, 100_000, "evt-prepaid-mem-fund")
+    funded = live_credit_summary(workspace.id, store=store)
+    reservation = store.reserve(workspace.id, key.hash, 10_000)
+    held = live_credit_summary(workspace.id, store=store)
+    assert held != funded
+    usage_calls: list[tuple[str, int, bool]] = []
+    store.generation_store._add_usage_to_key = (  # type: ignore[assignment]
+        lambda key_hash, cost, *, is_byok: usage_calls.append((key_hash, cost, is_byok))
+    )
+
+    gen = _generation("gen-prepaid-mem", workspace.id, key.hash, "Credits", 4_200)
+    gen.tags = {"origin": "pool"}
+    gen.app_categories = ["coding"]
+    assert store.record_prepaid_generation(gen) is True
+
+    stored = store.get_generation(gen.id)
+    assert stored is not None
+    assert stored is not gen
+    gen.model = "mutated/model"
+    gen.total_cost_microdollars = 999_999
+    gen.tags["origin"] = "mutated"
+    gen.app_categories.append("mutated")
+
+    refetched = store.get_generation(gen.id)
+    assert refetched is not None
+    assert refetched.model == "openai/gpt-5.4-nano"
+    assert refetched.total_cost_microdollars == 4_200
+    assert refetched.tags == {"origin": "pool"}
+    assert refetched.app_categories == ["coding"]
+    assert usage_calls == []
+    assert store.generation_store.provider_benchmarks == []
+    assert key.usage_microdollars == 0
+    assert key.byok_usage_microdollars == 0
+    assert key.reserved_microdollars == 0
+    # the hold taken before the call is untouched, and can still be settled
+    assert live_credit_summary(workspace.id, store=store) == held
+    store.settle(reservation.id, 4_000)
+    assert live_credit_summary(workspace.id, store=store) not in (held, funded)
 
 
 def _generation(
