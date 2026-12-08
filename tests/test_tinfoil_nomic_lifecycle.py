@@ -5,7 +5,9 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from scripts.pricing.providers import tinfoil
+from tests.fixture_routes import drop_routes
 from trusted_router import catalog, provider_lifecycle
+from trusted_router.catalog_data import ModelEndpoint
 from trusted_router.model_aliases import canonical_router_model_id
 
 # Tinfoil's 2026-12-08 notice deprecates nomic-embed-text on 2026-12-15 (date
@@ -41,9 +43,19 @@ def test_only_tinfoils_route_retires_at_the_cutoff() -> None:
     assert not retired("maple", "maple/nomic-embed-text", _NATIVE, at=_CUTOFF)
 
 
-def test_no_route_or_alias_stands_in_after_the_cutoff(monkeypatch: pytest.MonkeyPatch) -> None:
-    _pin(monkeypatch, _CUTOFF)
-    assert catalog.endpoints_for_model(_MODEL) == []
+@pytest.mark.parametrize(("at", "served"), [(_BEFORE, {"Credits", "BYOK"}), (_CUTOFF, set())])
+def test_both_routes_stop_at_the_cutoff_and_nothing_stands_in(
+    at: datetime, served: set[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Pinned: the committed routes go once the cutoff passes or the refresh delists them.
+    drop_routes(monkeypatch, _MODEL)
+    for usage_type, suffix in (("Credits", "prepaid"), ("BYOK", "byok")):
+        endpoint_id = f"{_MODEL}@tinfoil/{suffix}"
+        monkeypatch.setitem(catalog.MODEL_ENDPOINTS, endpoint_id, ModelEndpoint(
+            id=endpoint_id, model_id=_MODEL, provider="tinfoil", usage_type=usage_type, upstream_id=_NATIVE,
+        ))
+    _pin(monkeypatch, at)
+    assert {endpoint.usage_type for endpoint in catalog.endpoints_for_model(_MODEL)} == served
     assert canonical_router_model_id(_MODEL) == _MODEL
 
 
