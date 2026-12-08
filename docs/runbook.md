@@ -2610,8 +2610,8 @@ Proof, after the first test pause:
 - The provider's email arrived.
 - The round job logged `auction_tick.announced` with `pauses=` above zero,
   at INFO (read it as in step 4 of the first run, with the job name
-  `trusted-router-pool-round` and the text `"auction_tick.announce"`). A
-  run with nothing to send logs no such line.
+  `trusted-router-pool-round` and the text `".announce"`). A run with
+  nothing to send logs no such line.
 
 The names of the step's log lines are provisional: they are the ones the
 change that adds the step uses before it has landed, to be checked against
@@ -2620,7 +2620,8 @@ its code when it does. It has two more, both at ERROR.
 failed; it changes neither the job's exit status nor the heartbeat.
 `auction_tick.announce_unsent` (with `pending=` and
 `reason=sender_disabled` or `reason=credit_store_unavailable`) comes once
-a run when notices are waiting and the job cannot send them.
+a run when notices are waiting and the job cannot send them. Each
+delivery has lines of its own; "What to watch" lists them all.
 
 ### Stopping
 
@@ -2846,11 +2847,19 @@ nothing, and none of this applies.
     names its type and where it was raised. The drain counts the ones
     raised with no instruction in hand as `order_errors`, which is part of
     `"failed"`. One such line is worth a look, and has an alert (below).
-- **Pause emails that were not sent.** `auction_tick.announce_unsent` or
-  `auction_tick.announce_failed` in the round job's log means providers
-  are not being told about pauses (the names are provisional, see "The
-  pause email"). The pauses themselves stand, and the provider portal
-  shows them.
+- **Pause emails that were not sent.** One search of the round job's log
+  for the text `".announce"` (read as in step 4 of "First run") shows
+  every line of the step that sends them. `auction_tick.announced` is the
+  one that says emails went out. Any other means providers are not being
+  told about pauses. For a whole run: `auction_tick.announce_failed` and
+  `auction_tick.announce_unsent`. For one delivery:
+  `auction_overload.announce_out_of_time`,
+  `auction_overload.announce_not_sent`,
+  `auction_overload.announce_not_attempted`,
+  `auction_overload.announce_no_recipients` and
+  `auction_overload.announce_send_failed`. The names are provisional (see
+  "The pause email"). The pauses themselves stand, and the provider
+  portal shows them.
 - **The oldest unapplied ledger instruction.** Nothing reports its age yet.
   Until something does: `"reached_end":false` minute after minute means the
   drain is not getting through the queue inside its budget.
@@ -2873,7 +2882,7 @@ the file landed (its `confirmation` input must be `APPLY`; it then runs
 execution of the
 round job; `auction_tick.report` at ERROR; `"failed"` above zero in the
 report's `ledger` part minute after minute; the other lines that need a
-person; the two lines that say a pause email was not sent (an alert on
+person; the lines that say a pause email was not sent (an alert on
 them belongs with the change that adds them); and, once the exchange
 reports it, the age of the oldest unapplied
 ledger instruction. Until then only the heartbeat and that one alert page.

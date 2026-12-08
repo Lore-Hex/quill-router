@@ -2904,6 +2904,11 @@ PROVISIONAL_LOG_NAMES = frozenset(
         "auction_tick.announced",
         "auction_tick.announce_failed",
         "auction_tick.announce_unsent",
+        "auction_overload.announce_out_of_time",
+        "auction_overload.announce_not_sent",
+        "auction_overload.announce_not_attempted",
+        "auction_overload.announce_no_recipients",
+        "auction_overload.announce_send_failed",
     }
 )
 
