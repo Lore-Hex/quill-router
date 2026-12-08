@@ -5903,7 +5903,8 @@ def public_model_history_html(settings: Settings, model_ids: tuple[str, ...]) ->
     return _env().get_template("public/model_history.html").render(
         site_url=f"https://{settings.trusted_domain}{path}",
         heading=heading, title=f"{heading} | Model availability history | TrustedRouter",
-        description="Historical provider availability and migration information for " + " and ".join(model_ids) + ".",
+        description=(f"Historical provider availability for {heading}. See when routes left the catalog, "
+                     "which providers served these requests, and where to check current API availability."),
         histories=histories, comparison_links=comparison_links, api_base_url=settings.api_base_url,
         google_enabled=settings.google_oauth_enabled, github_enabled=settings.github_oauth_enabled,
         wallet_signin_href=settings.wallet_signin_href, static_version=_static_version(settings),
