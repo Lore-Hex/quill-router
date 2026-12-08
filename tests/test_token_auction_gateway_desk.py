@@ -23,6 +23,7 @@ from trusted_router.config import Settings
 from trusted_router.storage import InMemoryStore
 from trusted_router.token_auction import pricing
 from trusted_router.token_auction.book import (
+    BookStopped,
     ConflictError,
     Grant,
     NotFoundError,
@@ -1588,6 +1589,8 @@ def _seed_store_and_service(
     )
     service = build_auction_service(cfg, store=store)
     service.apply_schema()
+    with service.book_pool.connection() as conn, conn.transaction():
+        conn.execute("UPDATE auction_fence SET verified_at = clock_timestamp()")
     desk = desk_for(service)
     return service, desk, store, buyer_id, seller_id
 
@@ -3241,5 +3244,122 @@ def test_pg_order_status_and_cancel_order_propagate_book_read_errors(
 
         after = desk.order_status(order_id="ord-book-err", owner=buyer_id)
         assert after.state.status is OrderStatus.NEW
+    finally:
+        service.close()
+
+
+def test_pg_desk_for_refuses_unverified_book_until_service_tick(
+    pg_dsn: str,
+    scratch_schema: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A desk built with desk_for refuses registration and claims until a tick verifies the book."""
+    _patch_index(monkeypatch, {"A": {"value": 500}})
+    store = InMemoryStore()
+    buyer_user = store.ensure_user("u-unv-buyer", "unv-buyer@example.com")
+    buyer_ws = store.create_workspace(
+        str(buyer_user.id), "unv-buyer-ws", trial_credit_microdollars=0
+    )
+    buyer_id = str(buyer_ws.id)
+    assert store.credit_workspace_once(buyer_id, 50_000_000, "seed-unv-buyer") is True
+
+    seller_user = store.ensure_user("u-unv-seller", "unv-seller@example.com")
+    seller_ws = store.create_workspace(
+        str(seller_user.id), "unv-seller-ws", trial_credit_microdollars=0
+    )
+    seller_id = str(seller_ws.id)
+
+    cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_url=pg_dsn,
+        auction_database_schema=scratch_schema,
+        auction_grades="advanced",
+        auction_fee_bps=550,
+    )
+    service = build_auction_service(cfg, store=store)
+    try:
+        service.apply_schema()
+        service.book.place_offer(
+            offer_id="off-unv",
+            grade="advanced",
+            owner=seller_id,
+            provider="tinfoil",
+            model="m/unv",
+            limit_price=40_000_000,
+            max_concurrency=5,
+        )
+        service.book.resume_offer("off-unv")
+        service.book.place_order(
+            order_id="ord-unv-seeded",
+            grade="advanced",
+            owner=buyer_id,
+            batch_id="batch-unv-seeded",
+            limit_price=50_000_000,
+            quantity=1,
+            hold_microdollars=1_000_000,
+            lifetime_seconds=3600,
+        )
+        service.book.record_hold_result("ord-unv-seeded", refused=False)
+        seeded_round = service.book.run_round("advanced")
+        assert len(seeded_round.grants) == 1
+        seeded_grant = seeded_round.grants[0]
+
+        desk = desk_for(service)
+        with pytest.raises(BookStopped) as reg_exc:
+            desk.register_order(
+                order_id="ord-unv-new",
+                batch_id="batch-unv-new",
+                owner=buyer_id,
+                api_key_hash="k-unv",
+                grade="advanced",
+                limit_bps=10_000,
+                lifetime_seconds=3600,
+                on_deadline=OnDeadline.SPOT,
+                requests=[(1_000, 100)],
+            )
+        assert reg_exc.value.reason == "unverified"
+        assert service.book.get_order("ord-unv-new") is None
+
+        with pytest.raises(BookStopped) as claim_exc:
+            desk.claim_grants(
+                order_id="ord-unv-seeded",
+                gateway_id="gw-unv",
+                limit=1,
+                lease_seconds=300,
+            )
+        assert claim_exc.value.reason == "unverified"
+        grant_still_offered = service.book.get_grant(seeded_grant.grant_id)
+        assert grant_still_offered is not None
+        assert grant_still_offered.status is GrantStatus.OFFERED
+
+        report = service.tick(budget_seconds=40.0)
+        assert report.error_count == 0
+        assert report.fence is not None and report.fence.outcome is FenceOutcome.OPEN
+
+        registered = desk.register_order(
+            order_id="ord-unv-new",
+            batch_id="batch-unv-new",
+            owner=buyer_id,
+            api_key_hash="k-unv",
+            grade="advanced",
+            limit_bps=10_000,
+            lifetime_seconds=3600,
+            on_deadline=OnDeadline.SPOT,
+            requests=[(1_000, 100)],
+        )
+        assert registered.created is True
+        assert registered.order.state.status is OrderStatus.NEW
+
+        claimed = desk.claim_grants(
+            order_id="ord-unv-seeded",
+            gateway_id="gw-unv",
+            limit=1,
+            lease_seconds=300,
+        )
+        assert len(claimed) == 1
+        assert claimed[0].grant.grant_id == seeded_grant.grant_id
+        assert claimed[0].grant.status is GrantStatus.CLAIMED
     finally:
         service.close()

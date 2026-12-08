@@ -31,6 +31,7 @@ from trusted_router.token_auction.book import (
     Order,
     OutboxKind,
 )
+from trusted_router.token_auction.fence import FenceOutcome, FenceReport
 from trusted_router.token_auction.ledger import (
     AuctionLedgerWorker,
     HoldOutcome,
@@ -703,9 +704,17 @@ def test_ledger_worker_passes_book_id_to_on_charge_hook() -> None:
 
 
 def test_service_book_pool_property_raises_when_missing_or_closed() -> None:
+    class _OpenFence:
+        def check(self) -> FenceReport:
+            return FenceReport(outcome=FenceOutcome.OPEN)
+
+        def require_verified(self) -> None:
+            return None
+
     no_pool_service = AuctionService(
         book=None,  # type: ignore[arg-type]
         worker=None,  # type: ignore[arg-type]
+        fence=_OpenFence(),
         fee_bps=550,
         grades=("advanced",),
     )

@@ -2944,8 +2944,15 @@ def _string_keys(node: ast.Dict) -> dict[str, ast.expr]:
     }
 
 
-def _minute_report_keys() -> tuple[set[str], set[str]]:
-    """Every key of the minute's report, and the keys of its `ledger` part, from the serializer."""
+def _nested_dict_keys(node: ast.AST, label: str) -> set[str]:
+    """Extract the string keys of the single dict literal inside an AST subtree."""
+    found = [_string_keys(inner) for inner in ast.walk(node) if isinstance(inner, ast.Dict)]
+    assert len(found) == 1, f"{label} serializer dict was not found"
+    return set(found[0])
+
+
+def _minute_report_keys() -> tuple[set[str], set[str], set[str], set[str]]:
+    """Every key of the minute's report, plus its `ledger`, `fence`, and `resting` parts."""
     tree = ast.parse((TOKEN_AUCTION_DIR / "service.py").read_text(encoding="utf-8"))
     found = [
         keys
@@ -2963,7 +2970,9 @@ def _minute_report_keys() -> tuple[set[str], set[str]]:
                 every |= set(_string_keys(inner))
     ledger = top["ledger"]
     assert isinstance(ledger, ast.Dict)
-    return every, set(_string_keys(ledger))
+    fence_keys = _nested_dict_keys(top["fence"], "fence report")
+    resting_keys = _nested_dict_keys(top["resting"], "minute report resting")
+    return every, set(_string_keys(ledger)), fence_keys, resting_keys
 
 
 def _logged_markers() -> set[str]:
@@ -3007,6 +3016,20 @@ def _schema_line_keys() -> set[str]:
     ]
     assert len(found) == 1, "the schema job's JSON line was not found in schema_cli.py"
     return set(found[0])
+
+
+def _fence_status_line_keys() -> tuple[set[str], set[str]]:
+    """The top-level and `resting` entry keys of `auction_fence.status`, from fence_cli.py."""
+    tree = ast.parse((TOKEN_AUCTION_DIR / "fence_cli.py").read_text(encoding="utf-8"))
+    found = [
+        keys
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Dict) and "stop_ledger_mark" in (keys := _string_keys(node))
+    ]
+    assert len(found) == 1, "the fence status JSON serializer was not found in fence_cli.py"
+    top = found[0]
+    resting_keys = _nested_dict_keys(top["resting"], "fence status resting")
+    return set(top), resting_keys
 
 
 def test_t19_runbook_pool_section_matches_code_and_deploy_scripts() -> None:
@@ -3071,15 +3094,18 @@ def test_t19_runbook_pool_section_matches_code_and_deploy_scripts() -> None:
     # A quoted name is a field of a JSON line a job logs, so it is held to
     # the serializers themselves: a word that merely occurs somewhere in the
     # source (an enum value, a column) does not make it a field.
-    report_keys, ledger_keys = _minute_report_keys()
+    report_keys, ledger_keys, fence_keys, report_resting_keys = _minute_report_keys()
     schema_keys = _schema_line_keys()
+    fence_status_keys, fence_resting_keys = _fence_status_line_keys()
     # The first run's last proof compares the book's identity across two runs
     # of the schema job, and the round's report repeats it.
     assert "`book_id`" in section
     assert "book_id" in schema_keys, sorted(schema_keys)
     assert "book_id" in report_keys, sorted(report_keys)
+    assert "fence" in report_keys, sorted(report_keys)
+    assert "outcome" in fence_keys, sorted(fence_keys)
     unknown_quoted_names = [
-        name for name in quoted_names if name not in report_keys | schema_keys
+        name for name in quoted_names if name not in report_keys | schema_keys | fence_status_keys
     ]
     assert unknown_quoted_names == [], (
         f"runbook quoted names that no job's JSON line carries: {unknown_quoted_names}"
@@ -3111,34 +3137,33 @@ def test_t19_runbook_pool_section_matches_code_and_deploy_scripts() -> None:
         assert f"`{setting_name}` from `{secret_name}`" in section
         assert f'"{setting_name}={secret_name}:latest"' in jobs_text
 
-    # The count of resting orders is a query the section prints: its table,
-    # its columns and its statuses are the schema's.
-    schema_sql = (TOKEN_AUCTION_DIR / "schema.sql").read_text(encoding="utf-8")
-    count_queries = [
-        block
-        for block in re.findall(r"```sql\n(.*?)```", section, flags=re.S)
-        if "FROM auction.auction_orders\n" in block
-    ]
-    assert len(count_queries) == 1, count_queries
-    count_query = count_queries[0]
-    orders_table = schema_sql.split("CREATE TABLE IF NOT EXISTS auction_orders (", 1)[1].split("\n);", 1)[0]
-    table_columns = set(re.findall(r"^    ([a-z_]+) +\S", orders_table, flags=re.M))
-    allowed_statuses = set(
-        re.findall(
-            r"'([a-z_]+)'",
-            orders_table.split("CONSTRAINT auction_orders_status CHECK", 1)[1].split("))", 1)[0],
-        )
+    # Resting counts come from the minute report's `resting` part and the fence
+    # command's `auction_fence.status` line, held to the real serializers.
+    resting_after_code = section.split("in its `resting` part:", 1)[1].split("```\n\n", 1)[1]
+    resting_bullets_block = resting_after_code.split("\n\n", 1)[0]
+    explained_resting_fields = set(
+        re.findall(r"^- `([a-z_]+)`:", resting_bullets_block, flags=re.M)
     )
-    query_statuses = set(re.findall(r"'([a-z_]+)'", count_query))
-    assert query_statuses == {"pending_new", "new", "partially_filled"}
-    assert query_statuses <= allowed_statuses, sorted(query_statuses - allowed_statuses)
-    # Keywords are upper case in the query; what is left in lower case, once
-    # the literals and the aliases are gone, is a function, the table or a column.
-    bare_query = re.sub(r"\bAS\s+[a-z_]+", "", re.sub(r"'[^']*'", "", count_query))
-    query_names = set(re.findall(r"\b[a-z_]+\b", bare_query))
-    unknown_columns = sorted(query_names - {"count", "sum", "auction", "auction_orders"} - table_columns)
-    assert unknown_columns == [], f"the count query names columns the orders table lacks: {unknown_columns}"
-    assert {"grade", "status", "hold_microdollars"} <= query_names
+    assert explained_resting_fields
+    assert {"grade"} | explained_resting_fields == report_resting_keys, (
+        f"runbook resting fields do not match service.py serializer: "
+        f"{sorted(explained_resting_fields)} vs {sorted(report_resting_keys)}"
+    )
+    assert fence_resting_keys == report_resting_keys, (
+        f"fence_cli.py resting fields do not match service.py: "
+        f"{sorted(fence_resting_keys)} vs {sorted(report_resting_keys)}"
+    )
+
+    status_sentence = section.split("The line is `auction_fence.status` with ", 1)[1].split(
+        ".", 1
+    )[0]
+    status_sentence_without_notes = re.sub(r"\([^)]*\)", "", status_sentence)
+    listed_status_fields = set(re.findall(r"`([a-z_]+)`", status_sentence_without_notes))
+    assert listed_status_fields
+    assert listed_status_fields == fence_status_keys, (
+        f"runbook auction_fence.status fields do not match fence_cli.py serializer: "
+        f"{sorted(listed_status_fields)} vs {sorted(fence_status_keys)}"
+    )
 
     settings_text = (ROOT / POOL_SETTINGS_SCRIPT).read_text(encoding="utf-8")
     defined_pool_names = set(

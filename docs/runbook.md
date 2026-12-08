@@ -2741,7 +2741,7 @@ work:
   round starts: the return of an expired order's hold, or of one whose last
   granted work lapsed.
 - After ten minutes, no new order and no new claim: both answer 503
-  `pool_unavailable` until a round has run again ("The fence", below). Work
+  `pool_unavailable` until the round job has run again ("The fence", below). Work
   already claimed can still be renewed and settled, and orders cancelled,
   but every ledger instruction waits for the round job (the service logs
   `auction_desk.ledger_waits`).
@@ -2813,8 +2813,8 @@ raises by one, and the credit store keeps a copy under the book's identity.
 A run that finds the copy ahead of the book stops the book: no round, no
 order, no cancel, no claim, no settlement and no ledger instruction until an
 operator clears the stop. Registering an order and claiming work also need a
-round in the last ten minutes, so a book that has just been put back takes
-neither before a run has looked at it.
+run of the round job in the last ten minutes, so a book put back by more than
+that takes neither before a run has looked at it.
 
 Three commands act on it. Each runs in an execution of the round job, which
 holds the only login on the exchange and which does that instead of a round:

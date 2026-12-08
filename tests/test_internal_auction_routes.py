@@ -2809,7 +2809,10 @@ def _pg_app_client(
         auction_fee_bps=fee_bps,
     )
     client = TestClient(create_app(settings, init_observability=False))
-    get_auction_service(settings).apply_schema()
+    service = get_auction_service(settings)
+    service.apply_schema()
+    with service.book_pool.connection() as conn, conn.transaction():
+        conn.execute("UPDATE auction_fence SET verified_at = clock_timestamp()")
     return client, settings
 
 

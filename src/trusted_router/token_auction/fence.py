@@ -28,9 +28,9 @@ one write for each run.
 
 What a stop does: ``AuctionBook`` refuses every change that could move work or
 money (``BookStopped``). What a missing verification does: a new order is not
-registered and no grant is claimed unless a run verified the book within
-``VERIFIED_MAX_AGE_SECONDS``, so that a book which has just been put back takes
-neither before a run has looked at it.
+registered, no grant is claimed and the gateway's calls move no money unless a
+run verified the book within ``VERIFIED_MAX_AGE_SECONDS``, so that a book put
+back by longer than that takes neither before a run has looked at it.
 
 What it cannot see: a restore to a moment after the last mark, which can be a
 minute or, while the schedule is paused, much longer ago. ``BookFence.stop`` is

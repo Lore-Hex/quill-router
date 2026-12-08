@@ -636,4 +636,5 @@ def desk_for(service: AuctionService) -> GatewayDesk:
         index_level=service.index_level,
         grades=service.grades,
         fee_bps=service.fee_bps,
+        require_verified=service.fence.require_verified,
     )

@@ -1587,7 +1587,10 @@ def _pg_route_app(
     )
     app = create_app(settings, configure_store_arg=False, init_observability=False)
     client = TestClient(app, raise_server_exceptions=False)
-    get_auction_service(settings).apply_schema()
+    service = get_auction_service(settings)
+    service.apply_schema()
+    with service.book_pool.connection() as conn, conn.transaction():
+        conn.execute("UPDATE auction_fence SET verified_at = clock_timestamp()")
     return client, settings
 
 
