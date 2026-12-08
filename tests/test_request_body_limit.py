@@ -3,11 +3,15 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import json
+import socket
 import threading
-from collections.abc import Iterable
-from typing import Any
+import time
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from typing import Any, Literal
 
 import pytest
+import uvicorn
 from fastapi.testclient import TestClient
 from starlette.responses import StreamingResponse
 from starlette.types import Message, Receive, Scope, Send
@@ -226,7 +230,8 @@ def test_outer_wrapper_closes_a_response_when_possible_body_was_not_consumed() -
     assert _status(messages) == 200
     assert _response_header(messages, b"connection") == b"close"
     assert delivered == []
-    assert receive_calls == 0
+    # The wrapper read the body to throw it away; the application saw none.
+    assert receive_calls == 1
 
 
 def test_outer_wrapper_closes_unread_unknown_length_post_response() -> None:
@@ -241,7 +246,8 @@ def test_outer_wrapper_closes_unread_unknown_length_post_response() -> None:
     assert _status(messages) == 200
     assert _response_header(messages, b"connection") == b"close"
     assert delivered == []
-    assert receive_calls == 0
+    # The wrapper read the body to throw it away; the application saw none.
+    assert receive_calls == 1
 
 
 def test_total_body_read_deadline_rejects_a_drip_before_route_response() -> None:
@@ -975,26 +981,21 @@ def test_registered_middleware_rejects_declared_body_before_mcp_parsing() -> Non
     assert response.headers["connection"] == "close"
 
 
-def test_anonymous_mcp_rejects_before_consuming_chunked_body() -> None:
+def test_anonymous_mcp_rejects_before_the_application_reads_a_chunked_body() -> None:
     client = TestClient(
         create_app(
             Settings(environment="test", max_request_body_bytes=8),
             init_observability=False,
         )
     )
-    consumed: list[bytes] = []
 
-    def chunks() -> Iterable[bytes]:
-        for chunk in (b"1234", b"5678", b"9"):
-            consumed.append(chunk)
-            yield chunk
+    response = client.post("/mcp", content=iter([b"1234", b"5678", b"9"]))
 
-    response = client.post("/mcp", content=chunks())
-
+    # The body is past the limit, so an application that read it would have
+    # answered 413. It is only thrown away, outside the limit, after the 401.
     assert response.status_code == 401
     assert response.json()["error"]["type"] == "unauthorized"
     assert response.headers["connection"] == "close"
-    assert consumed == []
 
 
 def test_authenticated_mcp_streamed_body_still_enforces_body_limit() -> None:
@@ -1049,3 +1050,366 @@ def test_malformed_framing_is_still_counted_by_source_admission(
     assert second.status_code == 429
     assert second.json()["error"]["type"] == "rate_limited"
     assert second.headers["connection"] == "close"
+
+
+async def _refuse(_scope: Scope, _receive: Receive, send: Send) -> None:
+    """Answer as an auth check does: without reading the body."""
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 401,
+            "headers": [(b"content-length", b"2")],
+        }
+    )
+    await send({"type": "http.response.body", "body": b"no"})
+
+
+@contextmanager
+def _serve(app: Any, http: Literal["h11", "httptools"]) -> Iterator[int]:
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        server = uvicorn.Server(
+            uvicorn.Config(app, http=http, lifespan="off", log_level="critical")
+        )
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]})
+        thread.start()
+        try:
+            for _ in range(1000):
+                if server.started:
+                    break
+                time.sleep(0.01)
+            assert server.started
+            yield listener.getsockname()[1]
+        finally:
+            server.should_exit = True
+            thread.join(timeout=30)
+            assert not thread.is_alive()
+
+
+@pytest.mark.parametrize("http", ["h11", "httptools"])
+@pytest.mark.parametrize(
+    ("body_bytes", "status_line"),
+    [
+        (2_000_000, b"HTTP/1.1 401 Unauthorized"),
+        (20_000_000, b"HTTP/1.1 413 Request Entity Too Large"),
+    ],
+)
+def test_an_early_refusal_survives_a_body_still_being_sent(
+    http: Literal["h11", "httptools"], body_bytes: int, status_line: bytes
+) -> None:
+    """Over a real socket: the sender has all of its answer, never a reset.
+
+    The peer writes its whole body before it reads, as Cloud Run's front end
+    may. Closing over the unread rest would reset the connection, which fails
+    the write or drops the answer.
+    """
+    app = UnreadRequestBodyCloseMiddleware(
+        RequestBodyLimitMiddleware(_refuse, max_bytes=4 * 1024 * 1024)
+    )
+    with _serve(app, http) as port:
+        for _ in range(5):
+            with socket.create_connection(("127.0.0.1", port), timeout=30) as peer:
+                peer.sendall(
+                    b"POST /upload HTTP/1.1\r\nHost: test\r\n"
+                    b"Content-Length: %d\r\n\r\n" % body_bytes
+                )
+                peer.sendall(b"x" * body_bytes)
+                answer = b""
+                while chunk := peer.recv(65536):
+                    answer += chunk
+            head, _, content = answer.partition(b"\r\n\r\n")
+            assert head.startswith(status_line)
+            assert b"connection: close" in head.lower()
+            assert content
+
+
+async def _discard(
+    receive: Receive, app: Any = _refuse, **bounds: Any
+) -> tuple[UnreadRequestBodyCloseMiddleware, list[Message]]:
+    sent: list[Message] = []
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    middleware = UnreadRequestBodyCloseMiddleware(app, **bounds)
+    await asyncio.wait_for(
+        middleware(_scope([(b"transfer-encoding", b"chunked")]), receive, send),
+        timeout=30,
+    )
+    return middleware, sent
+
+
+def _assert_refused_and_closed(sent: list[Message]) -> None:
+    assert _status(sent) == 401
+    assert _response_header(sent, b"connection") == b"close"
+    assert sent[-1] == {"type": "http.response.body", "body": b"no"}
+
+
+def test_discard_reads_the_body_to_its_end_and_no_further() -> None:
+    chunks = [b"a" * 10, b"", b"b" * 10, b"c"]
+
+    async def receive() -> Message:
+        # A read past the end would wait for the client's disconnect.
+        assert chunks, "read past the end of the body"
+        body = chunks.pop(0)
+        return {"type": "http.request", "body": body, "more_body": bool(chunks)}
+
+    _middleware, sent = asyncio.run(_discard(receive))
+
+    assert chunks == []
+    _assert_refused_and_closed(sent)
+
+
+def test_discard_stops_at_its_byte_bound() -> None:
+    reads = 0
+
+    async def receive() -> Message:
+        nonlocal reads
+        reads += 1
+        return {"type": "http.request", "body": b"x" * 10, "more_body": True}
+
+    _middleware, sent = asyncio.run(_discard(receive, max_discard_bytes=100))
+
+    assert reads == 11
+    _assert_refused_and_closed(sent)
+
+
+def test_discard_does_not_wait_for_a_sender_that_stopped() -> None:
+    cancelled = 0
+
+    async def receive() -> Message:
+        nonlocal cancelled
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled += 1
+            raise
+        raise AssertionError("unreachable")
+
+    _middleware, sent = asyncio.run(
+        _discard(receive, discard_idle_seconds=0.01, max_discard_seconds=1000)
+    )
+
+    assert cancelled == 1
+    _assert_refused_and_closed(sent)
+
+
+def test_discard_has_a_total_deadline_for_a_sender_that_trickles() -> None:
+    async def receive() -> Message:
+        await asyncio.sleep(0.001)
+        return {"type": "http.request", "body": b"x", "more_body": True}
+
+    _middleware, sent = asyncio.run(
+        _discard(receive, discard_idle_seconds=1000, max_discard_seconds=0.05)
+    )
+
+    _assert_refused_and_closed(sent)
+
+
+def test_discard_ends_with_the_client() -> None:
+    reads = 0
+    seen: list[Message] = []
+
+    async def receive() -> Message:
+        nonlocal reads
+        reads += 1
+        return {"type": "http.disconnect"}
+
+    async def app(scope: Scope, app_receive: Receive, send: Send) -> None:
+        await _refuse(scope, app_receive, send)
+        seen.append(await app_receive())
+
+    _middleware, sent = asyncio.run(_discard(receive, app))
+
+    # One read discarding, then the application's own: it learns of the
+    # disconnect, and is not told that the body ended.
+    assert reads == 2
+    assert seen == [{"type": "http.disconnect"}]
+    _assert_refused_and_closed(sent)
+
+
+def test_a_body_its_application_read_is_not_waited_for_or_closed_over() -> None:
+    reads = 0
+
+    async def receive() -> Message:
+        nonlocal reads
+        reads += 1
+        return {"type": "http.request", "body": b"x", "more_body": False}
+
+    async def app(scope: Scope, app_receive: Receive, send: Send) -> None:
+        await app_receive()
+        await _refuse(scope, app_receive, send)
+
+    _middleware, sent = asyncio.run(_discard(receive, app))
+
+    assert reads == 1
+    assert _status(sent) == 401
+    assert _response_header(sent, b"connection") is None
+
+
+def test_discard_takes_up_a_body_its_application_stopped_reading() -> None:
+    chunks = [b"read", b"left", b"left", b"left"]
+
+    async def receive() -> Message:
+        assert chunks, "read past the end of the body"
+        body = chunks.pop(0)
+        return {"type": "http.request", "body": body, "more_body": bool(chunks)}
+
+    async def app(scope: Scope, app_receive: Receive, send: Send) -> None:
+        assert (await app_receive())["body"] == b"read"
+        await _refuse(scope, app_receive, send)
+
+    _middleware, sent = asyncio.run(_discard(receive, app))
+
+    assert chunks == []
+    _assert_refused_and_closed(sent)
+
+
+def test_a_client_already_gone_is_not_read_from_again() -> None:
+    reads = 0
+
+    async def receive() -> Message:
+        nonlocal reads
+        reads += 1
+        return {"type": "http.disconnect"}
+
+    async def app(scope: Scope, app_receive: Receive, send: Send) -> None:
+        await app_receive()
+        await _refuse(scope, app_receive, send)
+
+    _middleware, sent = asyncio.run(_discard(receive, app))
+
+    assert reads == 1
+    _assert_refused_and_closed(sent)
+
+
+def test_discard_leaves_a_body_its_application_is_reading() -> None:
+    reading = 0
+
+    async def scenario() -> list[Message]:
+        arrived = asyncio.Event()
+
+        async def receive() -> Message:
+            nonlocal reading
+            reading += 1
+            assert reading == 1, "two readers of one body"
+            await arrived.wait()
+            reading -= 1
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def app(scope: Scope, app_receive: Receive, send: Send) -> None:
+            listener = asyncio.create_task(app_receive())
+            await asyncio.sleep(0)
+            await _refuse(scope, app_receive, send)
+            arrived.set()
+            await listener
+
+        _middleware, sent = await _discard(receive, app)
+        return sent
+
+    _assert_refused_and_closed(asyncio.run(scenario()))
+
+
+def test_concurrent_discards_are_bounded_and_give_their_slots_back() -> None:
+    async def scenario() -> None:
+        arrived = asyncio.Event()
+        reads = 0
+
+        async def receive() -> Message:
+            nonlocal reads
+            reads += 1
+            await arrived.wait()
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        middleware = UnreadRequestBodyCloseMiddleware(
+            _refuse, discard_idle_seconds=30, max_concurrent_discards=2
+        )
+        answers: list[list[Message]] = [[] for _ in range(4)]
+
+        async def request(sent: list[Message]) -> None:
+            async def send(message: Message) -> None:
+                sent.append(message)
+
+            await middleware(_scope([(b"content-length", b"1")]), receive, send)
+
+        waiting = [asyncio.create_task(request(sent)) for sent in answers[:2]]
+        for _ in range(100):
+            if reads == 2:
+                break
+            await asyncio.sleep(0)
+        assert reads == 2
+        # No slot: answered at once, and closed over whatever is unread.
+        await request(answers[2])
+        assert reads == 2
+        _assert_refused_and_closed(answers[2])
+        assert answers[0] == answers[1] == []
+
+        arrived.set()
+        await asyncio.gather(*waiting)
+        await request(answers[3])
+        assert reads == 3
+        for sent in answers:
+            _assert_refused_and_closed(sent)
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=30))
+
+
+def test_discard_does_not_cut_off_a_stream_that_ignored_its_body() -> None:
+    """A stream that goes on to listen for a disconnect must see the body end, once.
+
+    ASGI 2.3 listens by reading. Were the end lost to the discard, the listener
+    would wait out the limiter's upload deadline, which drops the stream's rest;
+    were it given again and again, the listener would never wait at all.
+    """
+
+    async def scenario() -> tuple[list[Message], list[Message]]:
+        sent: list[Message] = []
+        heard: list[Message] = []
+        body_read = False
+
+        async def receive() -> Message:
+            nonlocal body_read
+            if not body_read:
+                body_read = True
+                return {"type": "http.request", "body": b"ignored", "more_body": False}
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+        async def send(message: Message) -> None:
+            sent.append(message)
+
+        async def app(_scope: Scope, app_receive: Receive, app_send: Send) -> None:
+            async def listen() -> None:
+                while len(heard) < 10:
+                    heard.append(await app_receive())
+
+            await app_send({"type": "http.response.start", "status": 200, "headers": []})
+            await app_send({"type": "http.response.body", "body": b"one ", "more_body": True})
+            listener = asyncio.create_task(listen())
+            await asyncio.sleep(0.1)  # Five times the limiter's upload deadline.
+            await app_send({"type": "http.response.body", "body": b"two", "more_body": False})
+            listener.cancel()
+
+        middleware = UnreadRequestBodyCloseMiddleware(
+            RequestBodyLimitMiddleware(app, max_bytes=8, read_timeout_seconds=0.02)
+        )
+        await asyncio.wait_for(
+            middleware(_scope([(b"content-length", b"7")]), receive, send), timeout=30
+        )
+        return sent, heard
+
+    sent, heard = asyncio.run(scenario())
+    assert _status(sent) == 200
+    assert [m["body"] for m in sent if m["type"] == "http.response.body"] == [b"one ", b"two"]
+    assert heard == [{"type": "http.request", "body": b"", "more_body": False}]
+
+
+def test_discard_bounds_fit_cloud_run() -> None:
+    """32 MiB is the most Cloud Run passes on, and 16 requests an instance's share."""
+    middleware = UnreadRequestBodyCloseMiddleware(_refuse)
+
+    assert middleware.max_discard_bytes > 32 * 1024 * 1024
+    assert middleware.discard_idle_seconds <= 1
+    assert middleware.max_discard_seconds <= 5
+    assert middleware._discard_slots._value == 4  # type: ignore[attr-defined]

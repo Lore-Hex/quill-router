@@ -137,6 +137,23 @@ def test_product_email_checks_local_blocks_without_ses_lookup() -> None:
         assert client_factory.return_value.mock_calls == []
 
 
+def test_ses_client_waits_seconds_not_minutes() -> None:
+    """botocore's defaults, 60 s twice over and five attempts, hold a thread for minutes."""
+    service = EmailService(Settings(
+        environment="test",
+        aws_access_key_id="AKIA_TEST",
+        aws_secret_access_key="test",  # noqa: S106 - test fixture secret.
+        ses_from_email="noreply@example.com",
+    ))
+    assert service._client is not None
+    config = service._client.meta.config
+
+    assert config.connect_timeout == 5
+    assert config.read_timeout == 10
+    assert config.retries["mode"] == "standard"
+    assert config.retries["total_max_attempts"] == 2
+
+
 def test_replayed_message_id_is_idempotent(
     verified_client: TestClient,
     caplog: pytest.LogCaptureFixture,
