@@ -279,7 +279,7 @@ footer{background:var(--tr-color-surface-bg-deep);border-top:1px solid var(--tr-
  .trs .q blockquote{padding-left:16px}
  .trft{padding-top:24px;padding-bottom:16px}
  .trft .cols{gap:0;padding-block:0 12px}
- .trft .cols > .brand{align-items:flex-start;margin-bottom:16px}
+ .trft .cols > .brand{margin-bottom:16px}
  .trft .footer-disclosure>summary{min-height:48px;padding:10px 0}
  .trft .base{gap:6px;padding-top:12px}
  .trft .base .r{gap:18px;flex-wrap:wrap}

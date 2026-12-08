@@ -575,18 +575,12 @@ html {
   padding: 32px 0 28px;
 }
 
-.trft .cols > .brand {
-  grid-column: 1 / -1;
-  display: flex;
-  align-items: center;
-  gap: 36px;
-}
-
-/* The parent-company line under the footer name: text only, so no second
-   logo sits beside the router mark. Opens the exchange in a new tab. The
-   extra .site-footer keeps it stacked on pages whose own sheets lay the
-   footer brand out in a row (homepage-landscape.css). */
+/* Footer name with the parent-company line under it at every size. The
+   .site-footer prefix outranks the homepage sheets' footer rules. The line is
+   text only, so no second logo sits beside the router mark, and it opens the
+   exchange in a new tab. */
 .site-footer .trft .cols > .brand {
+  grid-column: 1 / -1;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -742,13 +736,12 @@ html {
 
 @media (max-width: 880px) {
   .trft .cols { grid-template-columns: repeat(3, 1fr); }
-  .trft .cols > .brand { flex-wrap: wrap; gap: 24px; }
 }
 
 @media (max-width: 700px) {
   .trft { padding-top: 24px; padding-bottom: 16px; }
   .trft .cols { gap: 0; padding: 0 0 12px; }
-  .trft .cols > .brand { align-items: flex-start; margin-bottom: 16px; }
+  .trft .cols > .brand { margin-bottom: 16px; }
   .trft .col h3 { font-size: 13px; }
   .trft .footer-links { gap: 0; }
   .trft .footer-links a { min-height: 44px; line-height: 1.5; }
@@ -761,7 +754,6 @@ html {
 @media (max-width: 600px) {
   .trft { padding-inline: 20px; }
   .trft .cols { grid-template-columns: 1fr; }
-  .trft .cols > .brand { display: block; }
   .trft .footer-disclosure { border-top: 1px solid var(--tr-color-line-rule); }
   .trft .footer-disclosure:last-child { border-bottom: 1px solid var(--tr-color-line-rule); }
   .trft .footer-disclosure h3 { margin: 0; color: var(--tr-color-text-primary); font-size: 12px; }
