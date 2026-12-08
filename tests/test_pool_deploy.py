@@ -2096,8 +2096,12 @@ def test_t16_parser_accepts_valid_certificates_and_matches_app_validator() -> No
         doc = _make_instance_doc(ca_pem=raw)
         parsed = pool_database.resolve_ca_pem(doc)
         assert parsed == expected
-        # Every accepted certificate must also pass the application's validator.
-        assert validate_auction_ca_pem(parsed) == expected + "\n"
+        # Every accepted certificate must also pass the application's validator,
+        # and what the validator returns must validate to itself: the release
+        # passes `parsed` as a setting and the application keeps the validated value.
+        validated = validate_auction_ca_pem(parsed)
+        assert validated == expected + "\n"
+        assert validate_auction_ca_pem(validated) == validated
 
         proc = _run_parser(["ca"], json.dumps(doc))
         assert proc.returncode == 0
@@ -4230,3 +4234,146 @@ def test_c6_describe_stderr_temp_file_is_removed_on_every_path(
     )
     assert run.returncode == expected_rc, summarise(run)
     assert list(custom_tmpdir.iterdir()) == []
+
+
+# -- T16b: the certificate value through the application's validator ---------------
+
+
+def _rewrap_pem(pem: str, width: int) -> str:
+    lines = pem.strip().splitlines()
+    body = "".join(lines[1:-1])
+    wrapped = "\n".join(body[i : i + width] for i in range(0, len(body), width))
+    return f"{lines[0]}\n{wrapped}\n{lines[-1]}"
+
+
+def _pem_ders(pem: str) -> list[bytes]:
+    return [
+        base64.b64decode("".join(body.split()))
+        for body in re.findall(
+            r"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", pem, flags=re.DOTALL
+        )
+    ]
+
+
+@pytest.mark.parametrize("width", [64, 48, 76], ids=["canonical", "wrapped-at-48", "wrapped-at-76"])
+def test_t16_release_ca_value_round_trips_through_the_app_validator(width: int) -> None:
+    """The release passes pool_database.py's output as TR_AUCTION_DATABASE_CA_PEM.
+
+    The application's validator returns the canonical PEM of what it accepted, which
+    need not be the text it was given. Whatever wrapping the instance reports, the value
+    the release passes must be accepted, must come back as the same certificates in the
+    same order, and what comes back must validate to itself.
+    """
+    raw = f"{_rewrap_pem(TEST_CA_PEM_1, width)}\n{_rewrap_pem(TEST_CA_PEM_2, width)}"
+    parsed = pool_database.resolve_ca_pem(_make_instance_doc(ca_pem=raw))
+    validated = validate_auction_ca_pem(parsed)
+    expected_ders = _pem_ders(f"{TEST_CA_PEM_1}\n{TEST_CA_PEM_2}")
+    assert len(expected_ders) == 2
+    assert _pem_ders(parsed) == expected_ders
+    assert _pem_ders(validated) == expected_ders
+    assert validate_auction_ca_pem(validated) == validated
+
+    settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        environment="worker",
+        service_surface="control",
+        auction_enabled=False,
+        auction_database_url=f"postgresql://{SYNTHETIC_CONTROL_LOGIN}@10.0.0.9:5432/exchange?sslmode=verify-ca",
+        auction_database_auth="gcp-iam",
+        auction_database_ca_pem=parsed,
+    )
+    assert settings.auction_database_ca_pem == validated
+
+
+# -- T21: the first-run round under the outbox override ----------------------------
+
+
+class _RoundReportStub:
+    has_errors = False
+    all_failed = False
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"book_id": "0123456789ab", "error_count": 0}
+
+
+class _RoundServiceStub:
+    def tick(self, *, budget_seconds: float, clock: Any) -> _RoundReportStub:
+        _ = (budget_seconds, clock)
+        return _RoundReportStub()
+
+    def close(self) -> None:
+        return None
+
+
+def _pool_runbook_section() -> str:
+    lines = RUNBOOK_PATH.read_text(encoding="utf-8").splitlines()
+    start = next(i for i, line in enumerate(lines) if '<a id="pool"></a>' in line)
+    end = next(
+        (i for i, line in enumerate(lines) if i > start and line.startswith("## ")),
+        len(lines),
+    )
+    return "\n".join(lines[start:end])
+
+
+def test_t21_round_without_the_outbox_logs_heartbeat_failed_and_succeeds(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Hold the runbook's sentence about the first-run round check to the code.
+
+    That check executes the round job once with
+    TR_OPERATIONAL_ANALYTICS_OUTBOX_ENABLED=false. The production store is then
+    built without an outbox, its heartbeat write raises, and the round job logs
+    `auction_tick.heartbeat_failed` and keeps exit status 0.
+    """
+    from trusted_router.storage import _STORE_PROXY, InMemoryStore, configure_store
+    from trusted_router.storage_gcp import SpannerStore
+    from trusted_router.synthetic import fleet
+    from trusted_router.token_auction import tick_cli
+
+    class _StoreWithoutOutbox(InMemoryStore):
+        # The production store's own write, on a store without the outbox:
+        # SpannerStore leaves this attribute None when the outbox setting is
+        # false and the sink is the default one.
+        _operational_analytics_outbox = None
+        record_synthetic_probe_sample = SpannerStore.record_synthetic_probe_sample  # type: ignore[assignment]
+
+    original_store = _STORE_PROXY.target
+    fleet.reset_for_tests()
+    store = _StoreWithoutOutbox()
+    assert store._operational_analytics_outbox is None
+    try:
+        settings = Settings(
+            _env_file=None,  # type: ignore[call-arg]
+            environment="test",
+            auction_enabled=True,
+            auction_database_url="postgresql://auction@db.example/auction",
+            operational_analytics_outbox_enabled=False,
+        )
+        with caplog.at_level(logging.INFO):
+            rc = tick_cli.main(
+                ["--no-align"],
+                settings=settings,
+                store_factory=lambda _settings, **_kwargs: store,
+                service_factory=lambda _settings, *, store: _RoundServiceStub(),
+            )
+    finally:
+        fleet.reset_for_tests()
+        configure_store(original_store)
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert rc == 0, messages
+    assert any(message.startswith("auction_tick.report ") for message in messages), messages
+    failed = [m for m in messages if m.startswith("auction_tick.heartbeat_failed ")]
+    assert len(failed) == 1, messages
+    assert re.fullmatch(
+        r"auction_tick\.heartbeat_failed error_type=RuntimeError "
+        r"where=storage_gcp\.py:record_synthetic_probe_sample:\d+",
+        failed[0],
+    ), failed
+    assert not any("heartbeat record failed" in message for message in messages), messages
+
+    section = _pool_runbook_section()
+    assert "--update-env-vars=TR_OPERATIONAL_ANALYTICS_OUTBOX_ENABLED=false" in section
+    assert "`auction_tick.heartbeat_failed error_type=RuntimeError`" in section
+    assert "the execution still succeeds" in section
+    assert "heartbeat record failed" not in section

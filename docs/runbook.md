@@ -2502,10 +2502,13 @@ role is lent only for the minutes between them.
      `book_id` that the schema job printed (read it as in step 4, with the
      job name `trusted-router-pool-round` and the text `"auction_tick."`).
      The
-     override keeps this one execution from recording the heartbeat (it logs
-     `heartbeat record failed` instead, which is the point): a recorded
-     heartbeat starts the staleness clock under "What to watch", and the
-     schedule is still paused.
+     override keeps this one execution from recording the heartbeat, which
+     is the point: a recorded heartbeat starts the staleness clock under
+     "What to watch", and the schedule is still paused. With the override
+     the job has nowhere to write the heartbeat, so after the report it
+     logs `auction_tick.heartbeat_failed error_type=RuntimeError` at ERROR
+     (the same search shows it), and the execution still succeeds: a
+     heartbeat that cannot be written does not change the exit status.
 
      The execution should end well inside its 150 second limit (the list
      under "What to watch" shows how long it ran): starting up, the wait
@@ -2800,7 +2803,10 @@ nothing, and none of this applies.
 ### What to watch
 
 - **The heartbeat.** A round that was not a total failure records
-  `job:auction-tick`. The remediator pages `heartbeat-stale` for it when the
+  `job:auction-tick`. A run that could not write it logs
+  `auction_tick.heartbeat_failed` at ERROR, with the error's type and where
+  it was raised, and keeps its exit status: the missing heartbeat is the
+  signal. The remediator pages `heartbeat-stale` for it when the
   newest one is older than 11 minutes: the schedule is not running the job,
   or every run is failing. A heartbeat is stamped with the start of its
   five-minute window, so the page comes some 6 to 11 minutes after the last
@@ -2840,10 +2846,13 @@ nothing, and none of this applies.
   part (beside `"applied"` and `"refused"`), with one line naming the
   order: `auction_ledger.failed`, `auction_ledger.hold_unanswered`,
   `auction_ledger.hold_answer_conflict`, `auction_ledger.invariant_failed`
-  or `auction_ledger.order_error`. A failed instruction stays pending
-  (all but the answer conflict below), keeps the later instructions of its
-  own order waiting (and of no other order), and is tried again by the
-  next run. Trying again moves no money
+  or `auction_ledger.order_error`. A failed instruction is one the run
+  could not confirm as applied. It usually stays pending, keeps the later
+  instructions of its own order waiting (and of no other order), and is
+  tried again by the next run. Not always: the answer conflict below is
+  not tried again, and an instruction is already applied when its mark was
+  written and only the acknowledgment was lost, or when another run
+  completed it in the meantime. Trying again moves no money
   twice, because the credit ledger answers each event id once. So a
   `"failed"` that clears by itself was a passing error:
   `auction_ledger.failed` with `reason=store_error`, a hold the ledger had
