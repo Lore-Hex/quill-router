@@ -442,6 +442,14 @@ _MISTRAL_EXPLICIT_ORIGIN = {
 
 _QCP_1044_NEW_EXPLICIT_ORIGIN = {
     ("bfl", "black-forest-labs/flux-3-image-klein"),
+    ("deepinfra", "qwen/qwen3-reranker-0.6b"),
+    ("deepinfra", "qwen/qwen3-reranker-8b"),
+    ("deepinfra", "qwen/qwen3-asr-0.6b"),
+    ("deepinfra", "qwen/qwen3-asr-1.7b"),
+    ("deepinfra", "nvidia/nemotron-3.5-transcribe"),
+    ("cohere", "cohere/command-r7b-12-2024"),
+    ("cohere", "cohere/command-r-08-2024"),
+    ("cohere", "cohere/command-r-plus-08-2024"),
     ("perceptron-inc", "perceptron/perceptron-mk1.5"),
     ("baseten", "decision-models/baseten-bison-latest"),
     ("baseten", "decision-models/baseten-groundhog-latest"),
