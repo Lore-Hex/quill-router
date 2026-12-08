@@ -4504,6 +4504,7 @@ def test_t16_release_ca_value_round_trips_through_the_app_validator(width: int) 
 class _RoundReportStub:
     has_errors = False
     all_failed = False
+    fence = None
 
     def as_dict(self) -> dict[str, Any]:
         return {"book_id": "0123456789ab", "error_count": 0}

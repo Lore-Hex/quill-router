@@ -45,8 +45,8 @@ EXIT_JOIN_SECONDS = 1.0
 EXIT_HANDLER_SECONDS = 2.0
 
 
-def _log_error(event: str, exc: Exception) -> None:
-    logger.error("%s error_type=%s where=%s", event, type(exc).__name__, _innermost_frame_location(exc))
+def _error_fields(exc: Exception) -> tuple[str, str]:
+    return type(exc).__name__, _innermost_frame_location(exc)
 
 
 def health_port_from_env(environ: Mapping[str, str] | None = None) -> int:
@@ -166,7 +166,7 @@ def main(
     try:
         active_health = health_server_factory() if health_server is None else health_server
     except Exception as exc:
-        _log_error("auction_rounds.failed", exc)
+        logger.error("auction_rounds.failed error_type=%s where=%s", *_error_fields(exc))
         return 1
 
     active_watchdog: Any = _FaultHandlerWatchdog() if watchdog is None else watchdog
@@ -211,7 +211,7 @@ def main(
                 return 1
             init_sentry(active_settings)
         except Exception as exc:
-            _log_error("auction_rounds.failed", exc)
+            logger.error("auction_rounds.failed error_type=%s where=%s", *_error_fields(exc))
             return 1
 
         logger.info("auction_rounds.started")
@@ -235,7 +235,7 @@ def main(
                         service_factory=service_factory, store_factory=store_factory,
                     )
                 except Exception as exc:
-                    _log_error("auction_rounds.run_failed", exc)
+                    logger.error("auction_rounds.run_failed error_type=%s where=%s", *_error_fields(exc))
                 if runner is None:
                     last_minute, run_failed = current_minute, True
                 else:
@@ -257,7 +257,7 @@ def main(
                         FenceOutcome.STOPPED, FenceOutcome.PAUSED,
                     )
                 except Exception as exc:
-                    _log_error("auction_rounds.run_failed", exc)
+                    logger.error("auction_rounds.run_failed error_type=%s where=%s", *_error_fields(exc))
                     run_failed = True
                 finally:
                     if runner.store_failure is not None:
@@ -285,8 +285,8 @@ def main(
         try:
             active_health.close()
         except Exception as exc:
-            _log_error("auction_rounds.failed", exc)
-        (getattr(active_watchdog, "close", None) or active_watchdog.cancel)()
+            logger.error("auction_rounds.failed error_type=%s where=%s", *_error_fields(exc))
+        active_watchdog.close()
 
 
 if __name__ == "__main__":  # pragma: no cover - module entry point

@@ -62,22 +62,17 @@ class _NullHealthServer:
 
 
 class _RecordingWatchdog:
-    """In-process watchdog double recording arm durations and cancel/close calls."""
+    """In-process watchdog double recording arm durations and close calls."""
 
     def __init__(self) -> None:
         self.armed: list[float] = []
-        self.cancel_calls = 0
         self.close_calls = 0
 
     def arm(self, seconds: float) -> None:
         self.armed.append(seconds)
 
-    def cancel(self) -> None:
-        self.cancel_calls += 1
-
     def close(self) -> None:
         self.close_calls += 1
-        self.cancel_calls += 1
 
 
 class _FakeStopEvent:
@@ -812,8 +807,8 @@ def test_signal_handler_arms_watchdog_before_setting_stop_event(
         def arm(self, seconds: float) -> None:
             events.append(f"arm:{seconds}")
 
-        def cancel(self) -> None:
-            events.append("cancel")
+        def close(self) -> None:
+            events.append("close")
 
     class _OrderStopEvent:
         def __init__(self) -> None:
@@ -855,7 +850,7 @@ def test_signal_handler_arms_watchdog_before_setting_stop_event(
     )
     assert rc == 0
     after_wait = events[events.index("wait") + 1 :]
-    assert after_wait == [f"arm:{round_worker.STOP_LIMIT_SECONDS}", "set", "set", "cancel"]
+    assert after_wait == [f"arm:{round_worker.STOP_LIMIT_SECONDS}", "set", "set", "close"]
 
 
 def test_slow_build_runs_once_in_minute_build_ended_then_next_minute(
