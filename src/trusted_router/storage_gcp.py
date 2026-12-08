@@ -413,7 +413,7 @@ _SESSION_AUTH_CONTEXT_SQL = """
 
 _API_KEY_AUTH_CONTEXT_SQL = """
     /* api_key_auth_context */
-    SELECT key_record.body, workspace_record.body
+    SELECT key_record.body, workspace_record.body, creator_record.body
     FROM tr_entities AS lookup_record
     JOIN tr_entities AS key_record
       ON key_record.kind='api_key'
@@ -421,6 +421,9 @@ _API_KEY_AUTH_CONTEXT_SQL = """
     LEFT JOIN tr_entities AS workspace_record
       ON workspace_record.kind='workspace'
      AND workspace_record.id=JSON_VALUE(key_record.body, '$.workspace_id')
+    LEFT JOIN tr_entities AS creator_record
+      ON creator_record.kind='user'
+     AND creator_record.id=JSON_VALUE(key_record.body, '$.creator_user_id')
     WHERE lookup_record.kind='api_key_lookup'
       AND lookup_record.id=@lookup_hash
 """
@@ -3012,7 +3015,7 @@ class SpannerStore(OperationalAnalyticsReads):
         )
 
     def api_key_auth_context(self, raw_key: str) -> ApiKeyAuthContext | None:
-        """Resolve and verify an API key with its workspace in one strong RPC."""
+        """Resolve and verify an API key with its workspace and creator in one strong RPC."""
         lookup_hash = lookup_hash_api_key(raw_key)
         with self._database.snapshot() as snapshot:
             rows = list(
@@ -3030,7 +3033,12 @@ class SpannerStore(OperationalAnalyticsReads):
         workspace = _auth_record(str(rows[0][1]), Workspace) if rows[0][1] is not None else None
         if workspace is not None and workspace.deleted:
             workspace = None
-        return ApiKeyAuthContext(api_key=api_key, workspace=workspace)
+        creator = _auth_record(str(rows[0][2]), User) if rows[0][2] is not None else None
+        return ApiKeyAuthContext(
+            api_key=api_key,
+            workspace=workspace,
+            creator_disabled=creator is not None and creator.disabled,
+        )
 
     def list_keys(self, workspace_id: str) -> list[ApiKey]:
         return self.api_keys.list_for_workspace(workspace_id)

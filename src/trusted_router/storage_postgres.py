@@ -540,7 +540,7 @@ _SESSION_AUTH_CONTEXT_SQL = """
 
 _API_KEY_AUTH_CONTEXT_SQL = """
     /* api_key_auth_context */
-    SELECT key_record.body, workspace_record.body
+    SELECT key_record.body, workspace_record.body, creator_record.body
     FROM tr_entities AS lookup_record
     JOIN tr_entities AS key_record
       ON key_record.kind = 'api_key'
@@ -548,6 +548,9 @@ _API_KEY_AUTH_CONTEXT_SQL = """
     LEFT JOIN tr_entities AS workspace_record
       ON workspace_record.kind = 'workspace'
      AND workspace_record.id = key_record.body ->> 'workspace_id'
+    LEFT JOIN tr_entities AS creator_record
+      ON creator_record.kind = 'user'
+     AND creator_record.id = key_record.body ->> 'creator_user_id'
     WHERE lookup_record.kind = 'api_key_lookup'
       AND lookup_record.id = %s
 """
@@ -3770,7 +3773,7 @@ class PostgresStore(OperationalAnalyticsReads):
         return None
 
     def api_key_auth_context(self, raw_key: str) -> ApiKeyAuthContext | None:
-        """Resolve and verify an API key with its workspace in one query."""
+        """Resolve and verify an API key with its workspace and creator in one query."""
         lookup_hash = lookup_hash_api_key(raw_key)
 
         def resolve(conn: Any) -> ApiKeyAuthContext | None:
@@ -3786,7 +3789,12 @@ class PostgresStore(OperationalAnalyticsReads):
             workspace = _dataclass_from_json(row[1], Workspace) if row[1] is not None else None
             if workspace is not None and workspace.deleted:
                 workspace = None
-            return ApiKeyAuthContext(api_key=api_key, workspace=workspace)
+            creator = _dataclass_from_json(row[2], User) if row[2] is not None else None
+            return ApiKeyAuthContext(
+                api_key=api_key,
+                workspace=workspace,
+                creator_disabled=creator is not None and creator.disabled,
+            )
 
         return self._run_transaction(resolve)
 

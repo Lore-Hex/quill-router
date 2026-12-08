@@ -398,7 +398,7 @@ def test_postgres_session_context_excludes_noncanonical_member_row(
             f"{fallback_workspace.id}#{user.id}",
             "rogue-noncanonical-member-row",
         ],
-        api_key_row=(json_body(api_key), json_body(fallback_workspace)),
+        api_key_row=(json_body(api_key), json_body(fallback_workspace), None),
         session_lookup_hash=session.lookup_hash,
         api_key_lookup_hash=api_key.lookup_hash,
     )
@@ -496,7 +496,7 @@ def test_postgres_auth_contexts_each_issue_one_statement(
             )
         ],
         session_member_ids=[f"{workspace.id}#{user.id}"],
-        api_key_row=(json_body(api_key), json_body(workspace)),
+        api_key_row=(json_body(api_key), json_body(workspace), json_body(user)),
         session_lookup_hash=session.lookup_hash,
         api_key_lookup_hash=api_key.lookup_hash,
     )
@@ -570,7 +570,7 @@ def _collision_store(
             )
         ],
         session_member_ids=[f"{workspace.id}#{user.id}"],
-        api_key_row=(json_body(api_key), json_body(workspace)),
+        api_key_row=(json_body(api_key), json_body(workspace), None),
         session_lookup_hash=session.lookup_hash,
         api_key_lookup_hash=api_key.lookup_hash,
     )
@@ -692,6 +692,7 @@ class _FakePostgresConnection:
             assert "lookup_record.id = %s" in sql
             assert "key_record.id = lookup_record.body ->> 'key_id'" in sql
             assert "workspace_record.id = key_record.body ->> 'workspace_id'" in sql
+            assert "creator_record.id = key_record.body ->> 'creator_user_id'" in sql
             rows = [self._api_key_row]
         return _FakePostgresCursor(rows)
 

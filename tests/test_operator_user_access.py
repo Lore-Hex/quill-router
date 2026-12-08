@@ -182,6 +182,10 @@ def test_block_stops_that_persons_management_keys_alone(client: TestClient) -> N
         return {"authorization": f"Bearer {raw}"}
 
     theirs, others, ownerless = key(prober.id), key(owner.id), key(None)
+    raw_inference, _ = STORE.create_api_key(
+        workspace_id=workspace.id, name="inference", creator_user_id=prober.id
+    )
+    inference = {"authorization": f"Bearer {raw_inference}"}
     # A key their key makes is theirs as well.
     made = client.post("/v1/keys", headers=theirs, json={"name": "made", "management": True})
     assert made.status_code in {200, 201}, made.text
@@ -199,6 +203,8 @@ def test_block_stops_that_persons_management_keys_alone(client: TestClient) -> N
         ).status_code in {400, 401}
     for headers in (others, ownerless):
         assert client.get("/v1/keys", headers=headers).status_code == 200
+    # Their inference keys are for the workspace's own pause to stop.
+    assert client.get("/v1/key", headers=inference).status_code == 200
     # A teammate can still revoke what the blocked person left behind.
     for stored in STORE.list_keys(workspace.id):
         if stored.creator_user_id == prober.id:
@@ -231,14 +237,18 @@ def test_block_stops_an_app_sign_in_approved_before_it(client: TestClient) -> No
         )
         return raw
 
-    def exchange() -> tuple[Any, Any]:
+    def codes() -> tuple[str, str]:
+        return code(""), code(APP_ID)
+
+    def exchange(approved: tuple[str, str]) -> tuple[Any, Any]:
+        legacy_code, token_code = approved
         return (
-            client.post("/v1/auth/keys", json={"code": code(""), "code_verifier": VERIFIER}),
+            client.post("/v1/auth/keys", json={"code": legacy_code, "code_verifier": VERIFIER}),
             client.post(
                 "/v1/oauth/token",
                 data={
                     "grant_type": "authorization_code",
-                    "code": code(APP_ID),
+                    "code": token_code,
                     "code_verifier": VERIFIER,
                     "client_id": APP_ID,
                     "redirect_uri": REDIRECT,
@@ -246,14 +256,15 @@ def test_block_stops_an_app_sign_in_approved_before_it(client: TestClient) -> No
             ),
         )
 
-    legacy, token = exchange()
+    legacy, token = exchange(codes())
     assert (legacy.status_code, token.status_code) == (200, 200), (legacy.text, token.text)
     delegated = {"authorization": f"Bearer {token.json()['access_token']}"}
     assert client.get("/v1/auth/userinfo", headers=delegated).json()["data"]["sub"] == prober.id
 
-    _block(prober.id)
+    approved = codes()
     keys = len(STORE.list_keys(workspace.id))
-    legacy, token = exchange()
+    _block(prober.id)
+    legacy, token = exchange(approved)
     assert legacy.status_code == 403
     assert token.status_code == 400 and token.json()["error"] == "invalid_grant"
     assert len(STORE.list_keys(workspace.id)) == keys
@@ -261,8 +272,9 @@ def test_block_stops_an_app_sign_in_approved_before_it(client: TestClient) -> No
 
     # A blocked developer's app takes no sign-ins, whoever is signing in.
     _block(prober.id, blocked=False)
+    approved = codes()
     _block(developer.id)
-    _, token = exchange()
+    _, token = exchange(approved)
     assert token.status_code == 400 and token.json()["error"] == "invalid_grant"
     assert client.get("/v1/auth/userinfo", headers=delegated).status_code == 200
 

@@ -3750,6 +3750,15 @@ def _execute_sql(
             _require_pred(sql, "boot_record.id=@boot_kid", "bounded boot primary key")
             boot = db.rows.get(("spend_lease_boot", params["boot_kid"]))
             result.append(boot.body if boot is not None else None)
+        else:
+            _require_pred(sql, "creator_record.kind='user'", "API-key-auth-context creator kind")
+            _require_pred(
+                sql,
+                "creator_record.id=JSON_VALUE(key_record.body, '$.creator_user_id')",
+                "API-key-auth-context creator join",
+            )
+            creator = db.rows.get(("user", str(json.loads(api_key.body)["creator_user_id"])))
+            result.append(creator.body if creator is not None else None)
         return [result]
 
     if (

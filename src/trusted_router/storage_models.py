@@ -2082,6 +2082,8 @@ class ApiKeyAuthContext:
     boot_record_body: str | None = None
     # Distinguish a completed missing-row lookup from an unfetched boot.
     boot_record_loaded: bool = False
+    # An operator blocked, or they closed, the account of the key's creator.
+    creator_disabled: bool = False
 
 
 @dataclass
