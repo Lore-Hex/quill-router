@@ -630,13 +630,6 @@ class AuctionService:
         self._ensure_pool_open()
         return self._worker
 
-    @property
-    def book_pool(self) -> ConnectionPool[Any]:
-        self._require_not_closed()
-        if self._book_pool is None:
-            raise AuctionUnavailable("token auction service has no exchange connection pool")
-        return self._book_pool
-
     def open(self) -> None:
         """Open the exchange connection pool. Idempotent; raises if closed."""
         self._ensure_pool_open()
