@@ -20,7 +20,9 @@ from fastapi.testclient import TestClient
 from psycopg import sql
 from psycopg_pool import ConnectionPool
 
+import trusted_router.routes.internal.auction as auction_routes_mod
 import trusted_router.token_auction.book as book_mod
+import trusted_router.token_auction.overload as overload_mod
 import trusted_router.token_auction.service as service_mod
 from tests.test_token_auction_book import BookEnv, _create_env, _destroy_env
 from trusted_router import pool_portal
@@ -2027,6 +2029,56 @@ def test_internal_routes_unverified_book_refuses_register_and_claim_without_side
     )
     assert verified_claim.status_code == 200, verified_claim.text
     assert service.book.get_grant(grant_before.grant_id) != grant_before
+
+
+@pytest.mark.parametrize(
+    ("fence_sql", "sends"),
+    [
+        ("UPDATE auction_fence SET verified_at = clock_timestamp()", True),
+        ("UPDATE auction_fence SET verified_at = NULL", False),
+        ("UPDATE auction_fence SET verified_at = clock_timestamp() - interval '11 minutes'", False),
+        (
+            "UPDATE auction_fence SET verified_at = clock_timestamp(),"
+            " stopped_at = clock_timestamp(), stop_reason = 'operator', stop_ledger_mark = 1",
+            False,
+        ),
+        ("DROP TABLE auction_fence", False),
+    ],
+)
+def test_the_service_sends_pause_emails_only_for_a_verified_book(
+    pg_dsn: str,
+    scratch_schema: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    fence_sql: str,
+    sends: bool,
+) -> None:
+    """A book that was put back may have lost the record of an email it has sent."""
+    _client, settings = _pg_route_app(pg_dsn, scratch_schema, monkeypatch)
+    service = get_auction_service(settings)
+    announced: list[str] = []
+
+    class _Watch:
+        def announce_offer(self, offer_id: str, _announce: Any) -> bool:
+            announced.append(offer_id)
+            return True
+
+        def announce_unsent(self, _announce: Any) -> int:
+            announced.append("unsent")
+            return 1
+
+    monkeypatch.setattr(overload_mod, "email_delivery_available", lambda _settings: True)
+    monkeypatch.setattr(auction_routes_mod, "_overload_watch", lambda _settings, _service: _Watch())
+    with service.book_pool.connection() as conn, conn.transaction():
+        conn.execute(fence_sql)
+
+    auction_routes_mod._reset_announce_sweep_for_tests()
+    with caplog.at_level("INFO"):
+        auction_routes_mod._announce_pause(settings, service, "off-paused")
+        auction_routes_mod._announce_unsent_pauses(settings, service)
+    auction_routes_mod._reset_announce_sweep_for_tests()
+    assert announced == (["off-paused", "unsent"] if sends else [])
+    assert "auction.announce" not in caplog.text
 
 
 def test_internal_routes_replayed_register_on_stopped_book_answers_service_unavailable(

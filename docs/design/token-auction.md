@@ -1332,12 +1332,14 @@ unsent pause each minute (the one tried longest ago first, for up to a day);
 its budget for emails also ends a delivery between two recipients, leaving
 the rest for a later run without writing to anyone twice. When emails are
 owed and the minute job cannot send them, it logs
-`auction_tick.announce_unsent pending=<n> reason=<sender_disabled|credit_store_unavailable>`
+`auction_tick.announce_unsent pending=<n> reason=<sender_disabled|credit_store_unavailable|book_not_open>`
 at ERROR once per run, which costs one indexed count per run only in those
-two cases. A route tries only when its own process is able to send: right
-after the answer to the report that paused the offer, and with orders/ready
-at most once a minute. Where the routes cannot send, the email follows the
-pause by up to about a minute. If a person's message fails (the mail service
+three cases. `book_not_open` is a run that the fence did not let through: a
+book that was put back may have lost the record of an email it has sent, so
+no process sends one until a run has verified the book. A route tries only
+when its own process is able to send: right after the answer to the report
+that paused the offer, and with orders/ready at most once a minute. Where the
+routes cannot send, the email follows the pause by up to about a minute. If a person's message fails (the mail service
 fails, the attempt runs out of time, or the process stops), that person is
 tried again for up to a day, and the others are not written to twice. The
 offer is checked again before every recipient: once the provider turns it

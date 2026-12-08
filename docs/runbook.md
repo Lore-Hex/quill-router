@@ -2644,7 +2644,8 @@ credentials:
 - the round job, which each minute tries every pause whose email is still
   owed, until the pause is a day old.
 
-Whichever sends it, each person gets the email once.
+Whichever sends it, each person gets the email once. Neither sends while the book
+is stopped or unverified ("The fence", below).
 
 A paused offer shows as paused in the provider portal whether or not the
 email could be sent. The portal is the record, and the email is only a

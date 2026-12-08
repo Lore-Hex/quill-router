@@ -316,11 +316,22 @@ def _reset_announce_sweep_for_tests() -> None:
         _LAST_ANNOUNCE_SWEEP = float("-inf")
 
 
+def _book_is_verified(service: AuctionService) -> bool:
+    """Whether a pause email may be sent: a book put back may have lost the record of one it sent."""
+    from trusted_router.token_auction.book import BookStopped
+
+    try:
+        service.fence.require_verified()
+    except BookStopped:
+        return False
+    return True
+
+
 def _announce_pause(settings: Settings, service: AuctionService, offer_id: str) -> None:
     try:
         from trusted_router.token_auction.overload import email_delivery_available
 
-        if not email_delivery_available(settings):
+        if not email_delivery_available(settings) or not _book_is_verified(service):
             return
         watch = _overload_watch(settings, service)
         watch.announce_offer(offer_id, _overload_announce(settings))
@@ -350,6 +361,8 @@ def _announce_unsent_pauses(settings: Settings, service: AuctionService) -> None
             return
         _LAST_ANNOUNCE_SWEEP = now
     try:
+        if not _book_is_verified(service):
+            return
         watch = _overload_watch(settings, service)
         watch.announce_unsent(_overload_announce(settings))
     except Exception as exc:
