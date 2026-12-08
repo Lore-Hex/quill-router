@@ -2637,6 +2637,15 @@ _POOL_DOCS_PAGE = PublicPage(
     ),
 )
 
+_POOL_PROVIDERS_PAGE = PublicPage(
+    template="public/pool_providers.html",
+    title="Pool for Providers: Sell Your Capacity",
+    description=(
+        "Sell confidential inference capacity in Pool's minute auction. Set your "
+        "lowest price and how much you run at once, and get paid for what you finish."
+    ),
+)
+
 _POOL_RATE_CARD_GRADES: tuple[tuple[str, str], ...] = (
     ("advanced", "Advanced"),
     ("professional", "Professional"),
@@ -3871,22 +3880,46 @@ def public_page_html(
     )
 
 
-def pool_docs_html(settings: Settings) -> str:
+def _pool_index_context() -> dict[str, Any]:
     as_of = (
         _token_index.AS_OF
         if isinstance(_token_index.AS_OF, str) and _token_index.AS_OF.strip()
         else None
     )
     quotes = _token_index.QUOTES if isinstance(_token_index.QUOTES, Mapping) else {}
+    return {
+        "pool_index_as_of": as_of,
+        "pool_rate_card": pool_rate_card_rows(quotes),
+    }
+
+
+def pool_docs_html(settings: Settings) -> str:
     return _render_public_page(
         settings,
         _POOL_DOCS_PAGE,
         path="/docs/pool",
+        extra_context=_pool_index_context(),
+    )
+
+
+def pool_providers_html(settings: Settings) -> str:
+    fee_bps = settings.auction_fee_bps
+    return _render_public_page(
+        settings,
+        _POOL_PROVIDERS_PAGE,
+        path="/docs/pool/providers",
         extra_context={
-            "pool_index_as_of": as_of,
-            "pool_rate_card": pool_rate_card_rows(quotes),
+            **_pool_index_context(),
+            "pool_fee": _format_bps_percent(fee_bps),
+            "pool_provider_share": _format_bps_percent(10_000 - fee_bps),
         },
     )
+
+
+def _format_bps_percent(bps: int) -> str:
+    """Render basis points as a percentage without trailing zeros (``550`` is ``5.5%``)."""
+    whole, hundredths = divmod(bps, 100)
+    return f"{whole}.{hundredths:02d}".rstrip("0").rstrip(".") + "%"
 
 
 def _cents_per_million(microdollars_per_million: int) -> str:
@@ -5983,7 +6016,7 @@ def sitemap_core_xml(settings: Settings) -> str:
     # sitemap entries here so a new guide cannot be lost in a second manual list.
     doc_paths = [f"/{slug}" for slug in PUBLIC_PAGES if slug == "docs" or slug.startswith("docs/")]
     if settings.auction_docs_visible:
-        doc_paths.append("/docs/pool")
+        doc_paths.extend(("/docs/pool", "/docs/pool/providers"))
     for path in dict.fromkeys((*SEO_CORE_PATHS, *doc_paths)):
         paths.append((path, "daily" if path in {"/models", "/providers"} else "weekly", "0.9"))
     for post in published_posts():

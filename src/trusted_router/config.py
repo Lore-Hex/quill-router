@@ -750,6 +750,10 @@ class Settings(BaseSettings):
     auction_overload_window_seconds: int = Field(default=300, ge=1, le=86_400)
     auction_overload_statuses: str = "401,402,403,404,408,429,500-599"
     auction_allowed_workspaces: str = ""
+    # Whether providers may create a Pool offer or turn one on. Apart from the
+    # list above, so that Pool can be open to every buyer before it is open to
+    # sellers: how Pool work is billed is agreed with each provider first.
+    auction_selling_enabled: bool = False
     gcp_project_id: str = "quill-cloud-proxy"
     spanner_instance_id: str | None = None
     spanner_database_id: str | None = None

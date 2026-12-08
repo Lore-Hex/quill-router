@@ -2597,10 +2597,17 @@ Going live lets orders in. Two things come first:
    release refuses to deploy: to the service an absent list means everyone,
    so a list that failed to arrive must not pass for a decision.
 
-   The list decides which workspaces may place an order, and which may post
-   an offer or turn one on, so a test needs the buyer's workspace and the
-   provider's on it. It does not touch what is already in the book:
-   cancels, order status and the settling of granted work do not read it.
+   The list decides which workspaces may place an order. It does not touch
+   what is already in the book: cancels, order status and the settling of
+   granted work do not read it.
+
+   Posting an offer or turning one on needs the list and a switch of its own,
+   `TR_AUCTION_SELLING_ENABLED`, which no release sets: it is off. How Pool
+   work is billed is agreed with a provider before it sells. An offer that is
+   already on stays on.
+
+   The public pages, `/docs/pool` for buyers and `/docs/pool/providers` for
+   providers, are up while the service runs Pool, whoever the list names.
 
    Proof: the secret is listed with the time it was set (its value is never
    shown):

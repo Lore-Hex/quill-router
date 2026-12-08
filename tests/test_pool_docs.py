@@ -90,7 +90,7 @@ def test_auction_docs_switch_default_truth_table_and_read_only() -> None:
 def test_pool_docs_hidden_by_default(client: TestClient) -> None:
     assert "docs/pool" not in PUBLIC_PAGES
 
-    for path in ("/docs/pool", "/docs/pool/"):
+    for path in ("/docs/pool", "/docs/pool/", "/docs/pool/providers", "/docs/pool/providers/"):
         assert client.get(path).status_code == 404
         assert client.head(path).status_code == 404
 
@@ -631,3 +631,75 @@ def test_pool_docs_states_pre_provider_gateway_refusal_not_charged(
         "(HTTP 400, 413, 415, 422 or 501) gets that error as its result and is not charged."
     )
     assert expected in _collapsed_text(panel)
+
+
+def test_pool_providers_page_metadata_links_and_sitemap(pool_client: TestClient) -> None:
+    for path in ("/docs/pool/providers", "/docs/pool/providers/"):
+        assert pool_client.get(path).status_code == 200
+        assert pool_client.head(path).status_code == 200
+
+    soup = BeautifulSoup(pool_client.get("/docs/pool/providers").text, "html.parser")
+    canonical = soup.find("link", rel="canonical")
+    assert canonical is not None
+    assert canonical.get("href") == "https://trustedrouter.com/docs/pool/providers"
+    title_tag = soup.find("title")
+    assert title_tag is not None
+    assert title_tag.get_text() == "Pool for Providers: Sell Your Capacity | TrustedRouter"
+    assert len(title_tag.get_text()) <= 60
+    desc_tag = soup.find("meta", attrs={"name": "description"})
+    assert desc_tag is not None
+    desc = str(desc_tag.get("content") or "")
+    assert SEO_DESCRIPTION_MIN_LENGTH <= len(desc) <= SEO_DESCRIPTION_MAX_LENGTH
+    assert len(soup.find_all("h1")) == 1
+
+    main = soup.find("main")
+    assert main is not None
+    links = {str(a.get("href")) for a in main.find_all("a")}
+    assert {
+        "/docs/pool", "/providers/marketplace", "/support#support-inquiry", "/provider", "/index"
+    } <= links
+    for link in ("/docs/pool", "/providers/marketplace", "/support", "/index"):
+        assert pool_client.get(link).status_code == 200, link
+
+    buyers = BeautifulSoup(pool_client.get("/docs/pool").text, "html.parser").find("main")
+    assert buyers is not None
+    assert buyers.find("a", href="/docs/pool/providers") is not None
+    assert (
+        "<loc>https://trustedrouter.com/docs/pool/providers</loc>"
+        in pool_client.get("/sitemap-core.xml").text
+    )
+
+
+@pytest.mark.parametrize(
+    ("fee_bps", "fee", "share"), [(550, "5.5%", "94.5%"), (1000, "10%", "90%"), (25, "0.25%", "99.75%")]
+)
+def test_pool_providers_page_states_the_fee_and_the_rate_card(
+    fee_bps: int, fee: str, share: str
+) -> None:
+    client = _client(auction_docs_enabled=True, auction_fee_bps=fee_bps)
+    soup = BeautifulSoup(client.get("/docs/pool/providers").text, "html.parser")
+    main = soup.find("main")
+    assert main is not None
+    text = _collapsed_text(main)
+    assert f"You keep {share} of what the buyer pays." in text
+    assert f"Pool's fee of {fee} comes out of your side." in text
+
+    table = main.find("table", attrs={"data-reference-table": True})
+    assert table is not None
+    rows = [
+        [" ".join(td.get_text().split()) for td in tr.find_all("td")]
+        for tr in table.find("tbody").find_all("tr")  # type: ignore[union-attr]
+    ]
+    assert rows == [
+        [row["label"], row["input"], row["output"], row["cached_input"]]
+        if row["published"]
+        else [row["label"], "not published"]
+        for row in pool_rate_card_rows(token_index.QUOTES)
+    ]
+
+
+def test_pool_providers_page_service_surface_isolation() -> None:
+    control_client = _client(service_surface="control", auction_docs_enabled=True)
+    assert control_client.get("/docs/pool/providers").status_code == 404
+    public_client = _client(service_surface="public", auction_docs_enabled=True)
+    assert public_client.get("/docs/pool/providers").status_code == 200

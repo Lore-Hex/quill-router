@@ -36,6 +36,7 @@ BASE_ENV = {
     "TR_ENVIRONMENT": "production",
     "TR_SERVICE_SURFACE": "public",
     "TR_JUICE_DESIGNS_ENABLED": "0",
+    "TR_AUCTION_DOCS_ENABLED": "false",
     "TR_RELEASE": "cb16dcc",
     "TR_PUBLIC_SOURCE_COMMIT": "cb16dcc",
     "TR_TRUSTED_DOMAIN": "trustedrouter.com",
@@ -350,6 +351,39 @@ def test_refuses_a_legacy_revision_that_still_uses_bigtable(
     assert run.returncode != 0, summarise(run)
     assert message in run.stderr
     assert not _deploy_calls(run)
+
+
+@pytest.mark.parametrize("control_value", ["true", "false"])
+def test_pool_pages_are_up_exactly_while_the_control_plane_runs_pool(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    control_value: str,
+) -> None:
+    original = SCRIPT_FIXTURES[SCRIPT]
+    responses: list[tuple[str, str]] = []
+    for pattern, response in original.responses:
+        if "revisions describe trusted-router-active" in pattern:
+            revision = json.loads(response)
+            revision["spec"]["containers"][0]["env"] += [
+                {"name": "TR_AUCTION_ENABLED", "value": control_value},
+                {"name": "TR_AUCTION_DATABASE_URL", "value": "postgresql://not-for-this-service"},
+            ]
+            response = json.dumps(revision, separators=(",", ":"))
+        responses.append((pattern, response))
+    monkeypatch.setitem(
+        SCRIPT_FIXTURES, SCRIPT, replace(original, responses=tuple(responses))
+    )
+
+    run = DeployScriptHarness(tmp_path / "pool-pages").run(SCRIPT, args=("routed",))
+
+    assert run.returncode == 0, summarise(run)
+    deploys = _deploy_calls(run)
+    assert deploys
+    for call in deploys:
+        (env,) = [arg for arg in call if "TR_SERVICE_SURFACE=public" in arg]
+        pool = [item for item in env.split("|") if item.startswith("TR_AUCTION_")]
+        assert pool == [f"TR_AUCTION_DOCS_ENABLED={control_value}"]
+
 
 def _traffic_calls(run) -> list[list[str]]:
     return [

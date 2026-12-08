@@ -13,7 +13,7 @@ from trusted_router.config import (
     parse_auction_allowed_workspaces,
     parse_auction_overload_statuses,
 )
-from trusted_router.token_auction.access import workspace_allowed
+from trusted_router.token_auction.access import selling_allowed, workspace_allowed
 
 
 def test_access_import_stays_light() -> None:
@@ -77,6 +77,22 @@ def test_allowed_workspaces_env_var(monkeypatch: pytest.MonkeyPatch) -> None:
     assert cfg.auction_allowed_workspace_ids == frozenset({"ws-env-1", "ws-env-2"})
     assert workspace_allowed(cfg, "ws-env-1") is True
     assert workspace_allowed(cfg, "ws-env-3") is False
+
+
+@pytest.mark.parametrize("listed", ["", "ws-alpha"])
+def test_selling_is_off_until_switched_on_whoever_may_buy(listed: str) -> None:
+    off = Settings(_env_file=None, environment="test", auction_allowed_workspaces=listed)
+    assert workspace_allowed(off, "ws-alpha") is True
+    assert selling_allowed(off, "ws-alpha") is False
+
+    on = Settings(
+        _env_file=None,
+        environment="test",
+        auction_allowed_workspaces=listed,
+        auction_selling_enabled=True,
+    )
+    assert selling_allowed(on, "ws-alpha") is True
+    assert selling_allowed(on, "ws-beta") is (listed == "")
 
 
 def test_overload_statuses_default_exact_set() -> None:

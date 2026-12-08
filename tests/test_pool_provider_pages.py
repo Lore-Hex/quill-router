@@ -34,6 +34,7 @@ def _make_client(*, auction_enabled: bool = True, **overrides: object) -> TestCl
         _env_file=None,
         environment="test",
         auction_enabled=auction_enabled,
+        auction_selling_enabled=True,
         rate_limit_enabled=False,
         **extra,
         **overrides,
@@ -436,7 +437,7 @@ def test_c8_paused_offer_turn_on_replacement_and_index_unavailable(
         "offerable_pairs",
         lambda: (OfferablePair("professional", "chutes", "z-ai/glm-5.2"),),
     )
-    monkeypatch.setattr(pool_portal, "workspace_allowed", lambda _s, _wid: False)
+    monkeypatch.setattr(pool_portal, "selling_allowed", lambda _s, _wid: False)
 
     resp = client.get("/provider/chutes/offers")
     assert resp.status_code == 200

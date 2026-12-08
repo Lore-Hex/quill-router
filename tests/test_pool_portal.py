@@ -42,7 +42,7 @@ from trusted_router.pool_portal import (
     parse_offer_limit,
     pool_offers_csrf_token,
     qualifying_models_by_grade,
-    workspace_allowed,
+    selling_allowed,
 )
 from trusted_router.storage import InMemoryStore
 from trusted_router.storage_models import AuthSession
@@ -389,9 +389,9 @@ def test_csrf_token_is_bound_to_session_user_and_provider() -> None:
     assert tok != pool_offers_csrf_token(session_b, "user-1", "chutes")
 
 
-def test_workspace_allowed_is_the_shared_allow_list_check() -> None:
+def test_selling_allowed_is_the_shared_check() -> None:
     """The pages ask the same check as the gateway's routes (tests/test_token_auction_access.py)."""
-    assert workspace_allowed is access.workspace_allowed
+    assert selling_allowed is access.selling_allowed
 
 
 def test_can_be_offered_requires_configured_grade_and_offerable_pair(

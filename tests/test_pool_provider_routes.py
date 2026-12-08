@@ -47,6 +47,7 @@ def _make_client(
     extra: dict[str, object] = {}
     if auction_enabled and "auction_database_url" not in settings_overrides:
         extra["auction_database_url"] = "postgresql://auction:pw@127.0.0.1:1/auction"
+    settings_overrides.setdefault("auction_selling_enabled", True)
     settings = Settings(
         _env_file=None,
         environment="test",
@@ -648,7 +649,7 @@ def test_c5_create_offer_percent_and_fixed_price_and_errors(
     assert r_ws.headers["location"] == "/provider/chutes/offers?error=workspace"
 
     # 6. C7 workspace allowlist blocks disallowed account.
-    monkeypatch.setattr(pool_portal, "workspace_allowed", lambda _s, wid: wid != ws.id)
+    monkeypatch.setattr(pool_portal, "selling_allowed", lambda _s, wid: wid != ws.id)
     r_denied = client.post(
         "/provider/chutes/offers",
         data={
@@ -666,7 +667,7 @@ def test_c5_create_offer_percent_and_fixed_price_and_errors(
     assert "Pool is not open to this account yet." in client.get(r_denied.headers["location"]).text
 
     # 7. Grade not yet open in exchange DB -> ?error=grade_closed.
-    monkeypatch.setattr(pool_portal, "workspace_allowed", lambda _s, _wid: True)
+    monkeypatch.setattr(pool_portal, "selling_allowed", lambda _s, _wid: True)
     fake.book.grades.discard("efficient")
     r_closed = client.post(
         "/provider/chutes/offers",
@@ -892,7 +893,7 @@ def test_c6_turn_on_blocks_non_offerable_disallowed_and_suspended_while_allowing
         max_concurrency=5,
     )
     monkeypatch.setattr(offerable, "offerable_pairs", lambda: ())
-    monkeypatch.setattr(pool_portal, "workspace_allowed", lambda _s, _wid: False)
+    monkeypatch.setattr(pool_portal, "selling_allowed", lambda _s, _wid: False)
     r_stale = client.post(
         "/provider/chutes/offers/off-stale/turn-on",
         data={"csrf_token": tok},
@@ -918,7 +919,7 @@ def test_c6_turn_on_blocks_non_offerable_disallowed_and_suspended_while_allowing
     # 3. Paused offer that IS offerable but whose owner workspace is not allowed refuses turn-on.
     monkeypatch.undo()
     _install_fake_exchange(monkeypatch, fake)
-    monkeypatch.setattr(pool_portal, "workspace_allowed", lambda _s, _wid: False)
+    monkeypatch.setattr(pool_portal, "selling_allowed", lambda _s, _wid: False)
     fake.book.place_offer(
         offer_id="off-gated",
         grade="efficient",
@@ -1540,6 +1541,52 @@ def test_allowed_workspaces_listed(monkeypatch: pytest.MonkeyPatch) -> None:
     assert r_on.status_code == 303
     assert r_on.headers["location"] == "/provider/chutes/offers?saved=turned_on"
     assert fake.book.offers[offer_id].status is OfferStatus.LIVE
+
+
+def test_no_offer_is_created_or_turned_on_while_selling_is_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    selling = _make_client()
+    user, session, ws = _login(selling)
+    STORE.grant_provider_access(user.id, "chutes", role="admin")
+    tok = _csrf(session, user, "chutes")
+    form = {
+        "csrf_token": tok,
+        "choice": "advanced|moonshotai/kimi-k3",
+        "limit_kind": "percent",
+        "limit_percent": "85",
+        "max_concurrency": "10",
+        "workspace_id": ws.id,
+    }
+    made = selling.post(
+        "/provider/chutes/offers", data=form, headers=_ORIGIN, follow_redirects=False
+    )
+    assert made.headers["location"] == "/provider/chutes/offers?saved=created"
+    (offer_id,) = fake.book.offers
+
+    closed = _make_client(auction_selling_enabled=False)
+    closed.cookies = selling.cookies
+    refused = "/provider/chutes/offers?error=workspace_not_allowed"
+    again = closed.post(
+        "/provider/chutes/offers", data=form, headers=_ORIGIN, follow_redirects=False
+    )
+    assert (again.status_code, again.headers["location"]) == (303, refused)
+    assert list(fake.book.offers) == [offer_id]
+    on = closed.post(
+        f"/provider/chutes/offers/{offer_id}/turn-on",
+        data={"csrf_token": tok},
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert (on.status_code, on.headers["location"]) == (303, refused)
+    assert fake.book.offers[offer_id].status is OfferStatus.PAUSED
+
+    page = closed.get("/provider/chutes/offers")
+    assert page.status_code == 200
+    assert "Create offer" not in page.text
+    assert "/turn-on" not in page.text
 
 
 def test_allowed_workspaces_not_listed(monkeypatch: pytest.MonkeyPatch) -> None:
