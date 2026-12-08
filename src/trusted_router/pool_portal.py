@@ -329,6 +329,17 @@ def format_fixed_price_input(price: int) -> str:
     return f"{whole}.{frac_text}"
 
 
+def format_money(microdollars: int) -> str:
+    """Format an integer microdollar amount with at least two decimal places and exact sub-cent digits."""
+    amount = int(microdollars)
+    sign = "-" if amount < 0 else ""
+    whole, frac = divmod(abs(amount), 1_000_000)
+    frac_text = f"{frac:06d}".rstrip("0")
+    if len(frac_text) < 2:
+        frac_text = frac_text.ljust(2, "0")
+    return f"{sign}${whole}.{frac_text}"
+
+
 def format_count(value: int) -> str:
     """Format an integer count with thousands separators for HTML display."""
     return f"{int(value):,}"

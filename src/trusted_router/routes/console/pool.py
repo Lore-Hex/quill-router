@@ -18,7 +18,6 @@ from trusted_router import pool_portal
 from trusted_router.auth import SettingsDep
 from trusted_router.catalog_registry import MODELS
 from trusted_router.config import Settings
-from trusted_router.money import format_money_precise
 from trusted_router.routes.console._shared import ConsoleContext, ConsoleDep, render
 from trusted_router.token_auction.book import NotFoundError, Order, RuleError
 from trusted_router.token_auction.lifecycle import GrantStatus, OnDeadline, OrderStatus
@@ -157,13 +156,13 @@ def _order_view(order: Order) -> _OrderView:
         released_display: str | None = None
     else:
         show_money = True
-        held_display = format_money_precise(order.hold_microdollars)
-        charged_display = format_money_precise(order.charged_microdollars)
+        held_display = pool_portal.format_money(order.hold_microdollars)
+        charged_display = pool_portal.format_money(order.charged_microdollars)
         if (
             st.status in {OrderStatus.CANCELED, OrderStatus.EXPIRED, OrderStatus.FILLED}
             and st.granted == 0
         ):
-            released_display = format_money_precise(
+            released_display = pool_portal.format_money(
                 order.hold_microdollars - order.charged_microdollars
             )
         else:
@@ -209,10 +208,10 @@ def _fill_view(fill: BuyerFill) -> _FillView:
             f"{pool_portal.format_count(fill.delivered_quantity)} of "
             f"{pool_portal.format_count(fill.quantity)} requests delivered"
         ),
-        price_display=f"{inp} per million input tokens and {out} per million output tokens",
+        price_display=f"{inp} / 1M in · {out} / 1M out",
         status_label=_GRANT_STATUS_LABELS.get(fill.status, fill.status.value),
         status_tone=_GRANT_STATUS_TONES.get(fill.status, ""),
-        charged_display=format_money_precise(fill.charged_microdollars),
+        charged_display=pool_portal.format_money(fill.charged_microdollars),
     )
 
 

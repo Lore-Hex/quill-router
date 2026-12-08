@@ -79,11 +79,11 @@
       <tbody>
         {% for fill in fills %}
         <tr>
-          <td><time datetime="{{ fill.created_at_iso }}">{{ fill.created_at }}</time></td>
+          <td class="pool-wrap"><time datetime="{{ fill.created_at_iso }}">{{ fill.created_at }}</time></td>
           <td class="pool-wrap">{% if fill.model_name %}<strong>{{ fill.model_name }}</strong> {% endif %}<code class="mono">{{ fill.model_id }}</code></td>
           <td class="pool-wrap">{{ fill.provider_display }}</td>
-          <td>{{ fill.delivered_text }}</td>
-          <td>{{ fill.price_display }}</td>
+          <td class="pool-wrap">{{ fill.delivered_text }}</td>
+          <td class="pool-wrap">{{ fill.price_display }}</td>
           <td><span class="pill{{ ' ' ~ fill.status_tone if fill.status_tone else '' }}">{{ fill.status_label }}</span></td>
           <td class="earnings-money">{{ fill.charged_display }}</td>
         </tr>

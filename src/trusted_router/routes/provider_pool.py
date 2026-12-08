@@ -24,7 +24,6 @@ from trusted_router import pool_portal
 from trusted_router.auth import SESSION_COOKIE_NAME
 from trusted_router.catalog_registry import MODELS, PROVIDERS
 from trusted_router.config import Settings
-from trusted_router.money import format_money_precise
 from trusted_router.request_limits import enforce_authenticated_rate_limit
 from trusted_router.routes.console.social_rewards import _same_origin
 from trusted_router.storage import STORE
@@ -847,9 +846,9 @@ def register_provider_pool_routes(app: FastAPI) -> None:
             "weighted_tokens": pool_portal.format_count(
                 sum(day.weighted_tokens for day in daily_rows)
             ),
-            "gross": format_money_precise(sum(day.charged_microdollars for day in daily_rows)),
-            "fee": format_money_precise(sum(day.fee_microdollars for day in daily_rows)),
-            "net": format_money_precise(sum(day.earned_microdollars for day in daily_rows)),
+            "gross": pool_portal.format_money(sum(day.charged_microdollars for day in daily_rows)),
+            "fee": pool_portal.format_money(sum(day.fee_microdollars for day in daily_rows)),
+            "net": pool_portal.format_money(sum(day.earned_microdollars for day in daily_rows)),
         }
 
         daily_views = [
@@ -858,9 +857,9 @@ def register_provider_pool_routes(app: FastAPI) -> None:
                 "fills": pool_portal.format_count(day.fills),
                 "delivered_requests": pool_portal.format_count(day.delivered_requests),
                 "weighted_tokens": pool_portal.format_count(day.weighted_tokens),
-                "gross": format_money_precise(day.charged_microdollars),
-                "fee": format_money_precise(day.fee_microdollars),
-                "net": format_money_precise(day.earned_microdollars),
+                "gross": pool_portal.format_money(day.charged_microdollars),
+                "fee": pool_portal.format_money(day.fee_microdollars),
+                "net": pool_portal.format_money(day.earned_microdollars),
             }
             for day in daily_rows
         ]
@@ -879,9 +878,9 @@ def register_provider_pool_routes(app: FastAPI) -> None:
                     "delivered_quantity": pool_portal.format_count(fill.delivered_quantity),
                     "weighted_tokens": pool_portal.format_count(fill.weighted_tokens),
                     "price_display": f"{inp} / 1M in · {out} / 1M out",
-                    "gross": format_money_precise(fill.charged_microdollars),
-                    "fee": format_money_precise(fill.fee_microdollars),
-                    "net": format_money_precise(fill.earned_microdollars),
+                    "gross": pool_portal.format_money(fill.charged_microdollars),
+                    "fee": pool_portal.format_money(fill.fee_microdollars),
+                    "net": pool_portal.format_money(fill.earned_microdollars),
                     "status": fill.status.value,
                     "status_label": _GRANT_STATUS_LABELS.get(fill.status, fill.status.value),
                 }

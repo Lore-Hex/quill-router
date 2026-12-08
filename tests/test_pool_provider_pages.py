@@ -1145,8 +1145,65 @@ def test_a3_provider_pages_apply_wrapping_classes_and_console_css_rule(
     r_stmt = client.get(f"/provider/chutes/pool?account={ws.id}")
     assert r_stmt.status_code == 200
     soup_stmt = _assert_no_inline_script_style_or_handlers(r_stmt.text)
-    model_code = soup_stmt.select_one("main table tbody td code.mono")
-    assert model_code is not None
-    model_td = model_code.find_parent("td")
-    assert model_td is not None
-    assert "pool-wrap" in (model_td.get("class") or [])
+    fills_tables = soup_stmt.select("main table.leaderboard-table")
+    assert len(fills_tables) == 2
+    fill_tds = fills_tables[1].select("tbody tr")[0].select("td")
+    for idx in (0, 1, 2, 3, 5):
+        assert "pool-wrap" in (fill_tds[idx].get("class") or []), idx
+
+
+def test_statement_formats_twenty_cents_gross_with_two_decimals_and_keeps_csv_raw(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    user, _session, ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="viewer")
+
+    fake.views.daily[(ws.id, "chutes")] = [
+        make_seller_day(
+            day=date(2026, 12, 6),
+            fills=1,
+            delivered_requests=4,
+            weighted_tokens=100_000,
+            charged_microdollars=200_000,
+            fee_microdollars=11_000,
+            earned_microdollars=189_000,
+        )
+    ]
+    fake.views.fills[(ws.id, "chutes")] = [
+        make_seller_fill(
+            grant_id="grant-20c",
+            charged_microdollars=200_000,
+            fee_microdollars=11_000,
+            earned_microdollars=189_000,
+            created_at=datetime(2026, 12, 6, 12, 0, 0, tzinfo=UTC),
+            updated_at=datetime(2026, 12, 6, 12, 5, 0, tzinfo=UTC),
+        )
+    ]
+
+    resp = client.get(f"/provider/chutes/pool?account={ws.id}&days=30")
+    assert resp.status_code == 200
+    soup = _assert_no_inline_script_style_or_handlers(resp.text)
+
+    metrics = {
+        m.select_one(".label").get_text(" ", strip=True): m.select_one(".value").get_text(" ", strip=True)  # type: ignore[union-attr]
+        for m in soup.select("main .metric")
+    }
+    assert metrics["Gross"] == "$0.20"
+
+    tables = soup.select("main table.leaderboard-table")
+    assert len(tables) == 2
+    daily_cells = [td.get_text(" ", strip=True) for td in tables[0].select("tbody tr")[0].select("td")]
+    assert daily_cells[4] == "$0.20"
+    fill_cells = [td.get_text(" ", strip=True) for td in tables[1].select("tbody tr")[0].select("td")]
+    assert fill_cells[6] == "$0.20"
+
+    csv_resp = client.get(f"/provider/chutes/pool.csv?account={ws.id}&days=30")
+    assert csv_resp.status_code == 200
+    rows = list(csv.DictReader(io.StringIO(csv_resp.text)))
+    assert len(rows) == 1
+    assert rows[0]["gross_microdollars"] == "200000"
+    assert rows[0]["fee_microdollars"] == "11000"
+    assert rows[0]["net_microdollars"] == "189000"

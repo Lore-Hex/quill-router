@@ -29,6 +29,7 @@ from trusted_router.pool_portal import (
     format_fee_percent,
     format_fixed_price_input,
     format_iso_utc,
+    format_money,
     format_percent_bps,
     format_percent_bps_input,
     format_price_rates,
@@ -299,6 +300,33 @@ def test_price_rate_and_percent_formatting() -> None:
     assert format_count(999) == "999"
     assert format_count(1_000) == "1,000"
     assert format_count(1_250_000) == "1,250,000"
+
+
+@pytest.mark.parametrize(
+    ("microdollars", "expected"),
+    [
+        (0, "$0.00"),
+        (1, "$0.000001"),
+        (2_062, "$0.002062"),
+        (5_000, "$0.005"),
+        (37_500, "$0.0375"),
+        (45_000, "$0.045"),
+        (100_000, "$0.10"),
+        (200_000, "$0.20"),
+        (500_000, "$0.50"),
+        (12_000_000, "$12.00"),
+        (-200_000, "-$0.20"),
+        (-1, "-$0.000001"),
+    ],
+)
+def test_format_money_two_decimals_and_sub_cent_precision(
+    microdollars: int,
+    expected: str,
+) -> None:
+    rendered = format_money(microdollars)
+    assert rendered == expected
+    if microdollars != 0:
+        assert rendered != "$0.00"
 
 
 def test_offer_choices_and_qualifying_models_honor_configured_grades(

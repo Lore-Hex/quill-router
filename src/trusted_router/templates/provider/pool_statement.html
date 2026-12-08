@@ -149,12 +149,12 @@
       <tbody>
         {% for fill in fills %}
         <tr>
-          <td><time datetime="{{ fill.created_at_iso }}">{{ fill.created_at }}</time></td>
+          <td class="pool-wrap"><time datetime="{{ fill.created_at_iso }}">{{ fill.created_at }}</time></td>
           <td class="pool-wrap">{{ fill.grade_label }}</td>
           <td class="pool-wrap"><code class="mono">{{ fill.model }}</code></td>
-          <td>{{ fill.delivered_quantity }} of {{ fill.quantity }} delivered</td>
+          <td class="pool-wrap">{{ fill.delivered_quantity }} of {{ fill.quantity }} delivered</td>
           <td>{{ fill.weighted_tokens }}</td>
-          <td>{{ fill.price_display }}</td>
+          <td class="pool-wrap">{{ fill.price_display }}</td>
           <td class="earnings-money">{{ fill.gross }}</td>
           <td class="earnings-money">{{ fill.fee }}</td>
           <td class="earnings-money">{{ fill.net }}</td>

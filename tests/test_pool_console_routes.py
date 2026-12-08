@@ -750,7 +750,7 @@ def test_order_detail_fills_newest_first_states_models_providers_and_empty(
     assert "tinfoil" in row_texts[0]
     assert "0 of 3 requests delivered" in row_texts[0]
     assert "Waiting for the gateway" in row_texts[0]
-    assert "$0.10 per million input tokens and $0.40 per million output tokens" in row_texts[0]
+    assert "$0.10 / 1M in · $0.40 / 1M out" in row_texts[0]
 
     assert "vendor/unlisted-model-v1" in row_texts[1]
     assert "Not named" in row_texts[1]
@@ -762,7 +762,7 @@ def test_order_detail_fills_newest_first_states_models_providers_and_empty(
     assert "Not named" in row_texts[2]
     assert "0 of 2 requests delivered" in row_texts[2]
     assert "Handed back, not charged" in row_texts[2]
-    assert "$0.50 per million input tokens and $2.00 per million output tokens" in row_texts[2]
+    assert "$0.50 / 1M in · $2.00 / 1M out" in row_texts[2]
 
     assert "MoonshotAI: Kimi K3" in row_texts[3]
     assert "moonshotai/kimi-k3" in row_texts[3]
@@ -770,7 +770,7 @@ def test_order_detail_fills_newest_first_states_models_providers_and_empty(
     assert "4 of 4 requests delivered" in row_texts[3]
     assert "Settled" in row_texts[3]
     assert "$0.000007" in row_texts[3]
-    assert "$0.3595 per million input tokens and $1.438 per million output tokens" in row_texts[3]
+    assert "$0.3595 / 1M in · $1.438 / 1M out" in row_texts[3]
 
     # Link back to list exists.
     assert soup.find("a", href="/console/pool") is not None
@@ -1206,11 +1206,9 @@ def test_a3_buyer_pages_apply_wrapping_classes(
     detail_head = soup_detail.select_one("main article.panel > .panel-head")
     assert detail_head is not None
     assert "pool-wrap" in (detail_head.get("class") or [])
-    model_code = soup_detail.select_one("main table tbody td code.mono")
-    assert model_code is not None
-    model_td = model_code.find_parent("td")
-    assert model_td is not None
-    assert "pool-wrap" in (model_td.get("class") or [])
+    fill_tds = soup_detail.select("main table tbody tr")[0].select("td")
+    for idx in (0, 1, 2, 3, 4):
+        assert "pool-wrap" in (fill_tds[idx].get("class") or []), idx
 
 
 # --- B8 / B10: XSS escaping and no inline script or on... attributes ---------
@@ -1395,3 +1393,57 @@ def test_order_detail_page_formats_large_request_and_fill_counts_with_thousands_
     assert "1,250 of 2,500 requests delivered" in main_text
     for raw in ("12500", "10000", "1005", "2500", "1250"):
         assert raw not in main_text
+
+
+def test_buyer_pages_format_twenty_cents_held_with_two_decimals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    _user, _sess, ws = _login(client, "cents-buyer@example.com")
+
+    fake.views.orders = [
+        make_order(
+            order_id="ord-20c",
+            owner=ws.id,
+            batch_id="batch-20c",
+            status=OrderStatus.FILLED,
+            quantity=2,
+            open_quantity=0,
+            granted_quantity=0,
+            done_quantity=2,
+            hold_microdollars=200_000,
+            charged_microdollars=100_000,
+        )
+    ]
+    fake.views.buyer_fills["ord-20c"] = [
+        make_buyer_fill(
+            grant_id="g-20c",
+            model="moonshotai/kimi-k3",
+            provider="chutes",
+            quantity=2,
+            delivered_quantity=2,
+            price=18_000_000,
+            charged_microdollars=100_000,
+        )
+    ]
+
+    r_list = client.get("/console/pool")
+    assert r_list.status_code == 200
+    soup_list = _assert_clean_main(r_list.text)
+    list_money = [el.get_text(" ", strip=True) for el in soup_list.select("main .earnings-money")]
+    assert "Held: $0.20" in list_money
+    assert "Charged: $0.10" in list_money
+    assert "Released: $0.10" in list_money
+
+    r_detail = client.get("/console/pool/orders/ord-20c")
+    assert r_detail.status_code == 200
+    soup_detail = _assert_clean_main(r_detail.text)
+    detail_money = [el.get_text(" ", strip=True) for el in soup_detail.select("main .earnings-money")]
+    assert "Held: $0.20" in detail_money
+    assert "Charged: $0.10" in detail_money
+    assert "Released: $0.10" in detail_money
+    fill_cells = [td.get_text(" ", strip=True) for td in soup_detail.select("main table tbody tr")[0].select("td")]
+    assert fill_cells[4] == "$0.18 / 1M in · $0.72 / 1M out"
+    assert fill_cells[6] == "$0.10"

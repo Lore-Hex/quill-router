@@ -59,9 +59,9 @@ async function installRoutes(page) {
     }
     if (req.method() === "POST") {
       return route.fulfill({
-        status: 303,
-        headers: { location: `${ORIGIN}${fixture.paths.offers}` },
-        body: "",
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: fixture.pages.offers,
       });
     }
     if (req.method() === "GET" && Object.hasOwn(pageBodiesByPath, url.pathname)) {
@@ -91,6 +91,42 @@ async function expectNoHorizontalOverflow(page, label) {
     dims.scrollWidth,
     `${label}: scrollWidth=${dims.scrollWidth} > innerWidth=${dims.innerWidth}`,
   ).toBeLessThanOrEqual(dims.innerWidth);
+}
+
+async function expectFillsTableFits(page, lastHeaderText, label) {
+  await page.evaluate(() => document.fonts.ready);
+  const fillsSection = page.locator("main section.panel").filter({
+    has: page.locator("h2").getByText("Fills", { exact: true }),
+  });
+  const wrap = fillsSection.locator(".leaderboard-table-wrap");
+  await expect(wrap).toHaveCount(1);
+  const dims = await wrap.evaluate((el) => ({
+    scrollWidth: el.scrollWidth,
+    clientWidth: el.clientWidth,
+  }));
+  expect(
+    dims.scrollWidth,
+    `${label}: scrollWidth=${dims.scrollWidth} > clientWidth=${dims.clientWidth}`,
+  ).toBeLessThanOrEqual(dims.clientWidth);
+
+  const lastHeader = fillsSection.locator("thead th").last();
+  await expect(lastHeader).toHaveText(lastHeaderText);
+  await expect(lastHeader).toBeVisible();
+  const headerInWrap = await wrap.evaluate((el) => {
+    const th = el.querySelector("thead th:last-child");
+    if (!th) return null;
+    const wrapRect = el.getBoundingClientRect();
+    const thRect = th.getBoundingClientRect();
+    return {
+      thLeft: thRect.left,
+      thRight: thRect.right,
+      wrapLeft: wrapRect.left,
+      wrapRight: wrapRect.right,
+    };
+  });
+  expect(headerInWrap).not.toBeNull();
+  expect(headerInWrap.thLeft).toBeGreaterThanOrEqual(headerInWrap.wrapLeft - 1);
+  expect(headerInWrap.thRight).toBeLessThanOrEqual(headerInWrap.wrapRight + 1);
 }
 
 function offerCard(page, model) {
@@ -193,6 +229,8 @@ test("provider offers page shows all states, exact buttons, and submits create a
     page.waitForEvent("load"),
     createForm.getByRole("button", { name: "Create offer", exact: true }).click(),
   ]);
+  await expect(page.locator("main h1")).toBeVisible();
+  await expect(createForm).toBeVisible();
   const untickedBody = new URLSearchParams(untickedReq.postData() || "");
   expect(untickedBody.get("csrf_token")).toBe(fixture.csrf_token);
   expect(untickedBody.get("choice")).toBe(fixture.create_choice);
@@ -216,6 +254,8 @@ test("provider offers page shows all states, exact buttons, and submits create a
     page.waitForEvent("load"),
     createForm.getByRole("button", { name: "Create offer", exact: true }).click(),
   ]);
+  await expect(page.locator("main h1")).toBeVisible();
+  await expect(createForm).toBeVisible();
   const tickedBody = new URLSearchParams(tickedReq.postData() || "");
   expect(tickedBody.get("csrf_token")).toBe(fixture.csrf_token);
   expect(tickedBody.get("choice")).toBe(fixture.create_choice);
@@ -236,6 +276,7 @@ test("provider offers page shows all states, exact buttons, and submits create a
     page.waitForEvent("load"),
     offCard.getByRole("button", { name: "Turn on", exact: true }).click(),
   ]);
+  await expect(page.locator("main h1")).toBeVisible();
   const turnOnBody = new URLSearchParams(turnOnReq.postData() || "");
   expect(turnOnBody.get("csrf_token")).toBe(fixture.csrf_token);
 });
@@ -250,6 +291,7 @@ test("provider statement and buyer Pool pages show sidebar links, orders, and un
   await expect(sidebar.getByRole("link", { name: "Pool statement", exact: true })).toBeVisible();
   await expect(page.locator("main")).toContainText("Fills are listed under the day they settled (UTC).");
   await expect(page.locator("main")).toContainText("1,250,000");
+  await expectFillsTableFits(page, "State", "statement fills @ 1280px");
 
   // Buyer order list page.
   await openPoolPage(page, fixture.paths.orders, { width: 1280, height: 900 });
@@ -290,6 +332,7 @@ test("provider statement and buyer Pool pages show sidebar links, orders, and un
   await expect(namedRow).toBeVisible();
   await expect(namedRow.locator("td").nth(1)).toContainText(fixture.order.named_model);
   await expect(namedRow.locator("td").nth(2)).toHaveText(fixture.order.named_provider);
+  await expectFillsTableFits(page, "Charged", "order fills @ 1280px");
 
   // Buyer rejected order detail page with a 128-character unbroken id.
   await openPoolPage(page, fixture.paths.long_order, { width: 1280, height: 900 });
