@@ -2683,6 +2683,11 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         legacy_model_id = (
             maybe_base_model_id if separator and maybe_section in MODEL_SEO_SECTIONS else cleaned
         )
+        # Existing permanent page redirects can intentionally drop a retired
+        # facet, even when the base ID is also an accepted inference alias.
+        legacy_target = LEGACY_MODEL_PAGE_REDIRECTS.get(legacy_model_id)
+        if legacy_target:
+            return RedirectResponse(url=legacy_target, status_code=301)
         canonical_model_id = _canonical_public_model_id(legacy_model_id)
         section_redirect = LEGACY_MODEL_SECTION_REDIRECTS.get((canonical_model_id, maybe_section))
         if section_redirect and canonical_model_id in MODELS:
@@ -2695,9 +2700,6 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
                 url=f"/models/{canonical_model_id}{section_suffix}",
                 status_code=301,
             )
-        legacy_target = LEGACY_MODEL_PAGE_REDIRECTS.get(legacy_model_id)
-        if legacy_target:
-            return RedirectResponse(url=legacy_target, status_code=301)
         if separator and maybe_section in MODEL_SEO_SECTIONS:
             body = public_model_section_html(settings, maybe_base_model_id, maybe_section)
             if body is None:
