@@ -152,6 +152,8 @@ jobs:
     # Build and CI start independently. Once the image is ready, GitHub parks
     # the gate behind ci.yml's workflow-wide lock for this exact main SHA.
     # The lock schedules the check; only the actual CI conclusion authorizes it.
+    # The lock can be free a few seconds before the API says the run completed,
+    # so the step re-reads a run that is in_progress, for at most 90 seconds.
     needs: build-image
     concurrency:
       group: ${{ github.ref == 'refs/heads/main' && inputs.hotfix != true && format('ci-CI-refs/heads/main-{0}', github.sha) || format('deploy-check-{0}', github.run_id) }}
@@ -175,12 +177,22 @@ jobs:
             exit 0
           fi
           echo "checking CI (ci.yml) on ${GITHUB_SHA}"
-          run_json=$(gh run list \
-            --repo "${GITHUB_REPOSITORY}" \
-            --workflow ci.yml \
-            --commit "${GITHUB_SHA}" \
-            --json databaseId,status,conclusion,event \
-            --jq '[.[] | select(.event == "push" or .event == "workflow_dispatch")][0]')
+          # GitHub can free ci.yml's lock a few seconds before its API says the
+          # run completed. So a run that still reads in_progress is read again,
+          # every 5 seconds for up to 90. Every other answer is final.
+          for reread in {0..18}; do
+            run_json=$(gh run list \
+              --repo "${GITHUB_REPOSITORY}" \
+              --workflow ci.yml \
+              --commit "${GITHUB_SHA}" \
+              --json databaseId,status,conclusion,event \
+              --jq '[.[] | select(.event == "push" or .event == "workflow_dispatch")][0]')
+            if [ "$(jq -r .status <<<"${run_json}")" != in_progress ] || [ "${reread}" = 18 ]; then
+              break
+            fi
+            echo "CI still reads in_progress; reading it again in 5 seconds."
+            sleep 5
+          done
           if [ "$(jq -r '.status == "completed" and .conclusion == "success"' <<<"${run_json}")" = true ]; then
             echo "CI is green: run $(jq -r .databaseId <<<"${run_json}") for ${GITHUB_SHA}."
           else
