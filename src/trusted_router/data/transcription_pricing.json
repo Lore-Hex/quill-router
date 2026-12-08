@@ -1,6 +1,7 @@
 {
   "checked_on": "2026-12-08",
   "minute_prices": {
+    "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b": 200,
     "mistralai/voxtral-mini-2602": 3000,
     "mistralai/voxtral-mini-3b-2507": 4556,
     "mistralai/voxtral-mini-transcribe-3": 3500,

@@ -1,6 +1,9 @@
 {
   "checked_on": "2026-12-08",
   "prices": {
+    "canopylabs/orpheus-3b-0.1-ft": 7000000,
+    "hexgrad/kokoro-82m": 990000,
+    "sesame/csm-1b": 7000000,
     "elevenlabs/eleven-flash-v2.5": 40000000,
     "elevenlabs/eleven-multilingual-v2": 80000000,
     "elevenlabs/eleven-turbo-v2.5": 40000000,
