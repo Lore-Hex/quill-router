@@ -106,6 +106,28 @@ html {
   background: var(--tr-color-surface-bg);
 }
 
+/* "from NY Token Exchange" beside the header name: plain text after a thin
+   rule, wide screens only, so it never crowds the search box or Sign up. */
+.trnav .brand-parent { display: none; }
+
+@media (min-width: 1201px) {
+  .trnav .brand-parent {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    height: 24px;
+    margin-left: -14px;
+    padding-left: 14px;
+    border-left: 1px solid var(--tr-color-line-control);
+    color: var(--tr-color-text-secondary);
+    font: 400 14px/1 var(--tr-font-family-sans);
+    text-decoration: none;
+    white-space: nowrap;
+  }
+
+  .trnav .brand-parent:hover { color: var(--tr-color-text-primary); }
+}
+
 .trnav .search {
   display: flex;
   flex: none;
@@ -559,6 +581,29 @@ html {
   align-items: center;
   gap: 36px;
 }
+
+/* The parent-company line under the footer name: text only, so no second
+   logo sits beside the router mark. Opens the exchange in a new tab. The
+   extra .site-footer keeps it stacked on pages whose own sheets lay the
+   footer brand out in a row (homepage-landscape.css). */
+.site-footer .trft .cols > .brand {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.trft .brand-parent {
+  color: var(--tr-color-text-secondary);
+  font-size: 15px;
+  font-weight: 400;
+  letter-spacing: normal;
+  text-decoration: none;
+}
+
+.trft .brand-parent strong { font-weight: 600; }
+
+.trft .brand-parent:hover { color: var(--tr-color-text-primary); }
 
 .trft .brand-link {
   font-size: 18px;
