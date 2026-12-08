@@ -2085,6 +2085,15 @@ class ApiKeyAuthContext:
     # An operator blocked, or they closed, the account of the key's creator.
     creator_disabled: bool = False
 
+    @property
+    def barred(self) -> bool:
+        """Whether the key would let a blocked person carry on without signing in.
+
+        A management key made with another names the same creator. Inference
+        keys are for the workspace's own pause to stop.
+        """
+        return self.api_key.management and self.creator_disabled
+
 
 @dataclass
 class EmailSendBlock:

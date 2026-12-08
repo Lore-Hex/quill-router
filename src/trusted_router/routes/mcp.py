@@ -503,7 +503,12 @@ class TrustedRouterMCP:
             setattr(request.state, _MCP_AUTH_STATE_KEY, error)
             raise error
         api_key = context.api_key
-        if api_key.disabled or is_api_key_expired(api_key.expires_at) or context.workspace is None:
+        if (
+            api_key.disabled
+            or is_api_key_expired(api_key.expires_at)
+            or context.workspace is None
+            or context.barred
+        ):
             error = MCPToolError(
                 "Invalid TrustedRouter API key",
                 status_code=401,

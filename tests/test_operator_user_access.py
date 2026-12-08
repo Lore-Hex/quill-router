@@ -205,6 +205,18 @@ def test_block_stops_that_persons_management_keys_alone(client: TestClient) -> N
         assert client.get("/v1/keys", headers=headers).status_code == 200
     # Their inference keys are for the workspace's own pause to stop.
     assert client.get("/v1/key", headers=inference).status_code == 200
+    # MCP checks keys for itself.
+    for headers, refused in (
+        (theirs, True), (made_by_theirs, True), (others, False), (ownerless, False), (inference, False)
+    ):
+        call = {"name": "credits-get", "arguments": {}}
+        answer = client.post(
+            "/mcp",
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": call},
+        ).text
+        assert ("Invalid TrustedRouter API key" in answer) is refused, answer
+        assert ("total_credits" in answer) is not refused, answer
     # A teammate can still revoke what the blocked person left behind.
     for stored in STORE.list_keys(workspace.id):
         if stored.creator_user_id == prober.id:

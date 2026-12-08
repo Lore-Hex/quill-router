@@ -245,9 +245,7 @@ def _principal_for_api_key(context: ApiKeyAuthContext) -> Principal:
         raise api_error(401, "Invalid API key", "unauthorized")
     if is_api_key_expired(api_key.expires_at):
         raise api_error(401, "API key expired", "unauthorized")
-    # A blocked person's management keys would let them carry on without signing
-    # in. A key made with one of those names them as its creator too.
-    if api_key.management and context.creator_disabled:
+    if context.barred:
         raise api_error(401, "Invalid API key", "unauthorized")
     workspace = context.workspace
     if workspace is None:
