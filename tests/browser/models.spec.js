@@ -73,16 +73,16 @@ test("expanded provider privacy shows both dimensions and never combines differe
   }
 });
 
-test("model privacy is visible above provider details and filterable", async ({ page }) => {
+test("model privacy is visible in the row and old filter links still work", async ({ page }) => {
   await page.goto("/models?filter=e2e");
+  await expect(page.locator("[data-privacy-summary]")).toHaveText("Confidential");
   const cards = page.locator("[data-model-card]:visible");
   expect(await cards.count()).toBeGreaterThan(0);
   for (const card of await cards.all()) {
-    await expect(card.locator('.models-routes [data-privacy="confidential"]')).toBeVisible();
+    await expect(card.locator('[data-col="privacy"] [data-privacy]')).toHaveAttribute("data-privacy", /^(trusted|confidential)$/);
   }
-  await page.getByRole("link", { name: "ZDR", exact: true }).click();
-  await expect(page).toHaveURL(/filter=zdr/);
-  await expect(cards.first().locator('.models-routes [data-privacy="zdr"]')).toBeVisible();
+  await expect(page).toHaveURL(/privacy=confidential/);
+  await expect(page).not.toHaveURL(/filter=/);
 });
 
 for (const width of [1440, 390, 320]) {
@@ -100,7 +100,7 @@ for (const width of [1440, 390, 320]) {
       await expect(search).toBeFocused();
     }
     await search.fill("no-such-model-xyz");
-    await expect(page.locator("[data-model-result-count]")).toHaveText("0 models");
+    await expect(page.locator("[data-model-result-count]")).toHaveText("Showing 0 of 0 models");
     await expect(page.locator("[data-model-empty]")).toBeVisible();
     await expect(page.locator("[data-model-result-count]")).toBeInViewport();
     await page.locator("[data-model-clear]").first().click();
@@ -121,7 +121,7 @@ for (const width of [1440, 390, 320]) {
     expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
     await page.evaluate(() => window.scrollTo(0, 0));
     await page.screenshot({ path: testInfo.outputPath("catalog-sticky-search.png") });
-    await page.locator('[data-model-id="moonshotai/kimi-k3"] .models-name h2 a').first().click();
+    await page.locator('[data-model-id="moonshotai/kimi-k3"] .models-name-title a').first().click();
     await expect(page.locator(".trnav [data-open-search]")).toBeVisible();
     await page.locator(".trnav [data-open-search]").click();
     await expect(page.locator("#model-query")).toBeFocused();
@@ -150,7 +150,6 @@ for (const width of [1440, 390]) {
       const priced = cards.filter({has: page.locator(`[data-col="price"]`)}).first();
       await expect(priced.locator('[data-col="price"]')).toContainText(unit);
       await expect(priced.locator('h2 a')).toHaveAttribute('href', /\/models\//);
-      await expect(page.locator('[data-model-card] .models-publisher').first()).toHaveAttribute('href', /\/providers\//);
       await priced.locator('[data-route-toggle]').click();
       await expect(priced.locator('.model-route-row').first()).toBeVisible();
       await expect(priced.locator('.model-route-results')).toContainText(unit);
@@ -163,15 +162,34 @@ for (const width of [1440, 390]) {
 }
 
 for (const width of [1440, 390]) {
-  test(`route filters retain type, search and sort at ${width}px`, async ({ page }) => {
+  test(`privacy, origin and open-weights filters combine and live in the URL at ${width}px`, async ({ page }) => {
     await page.setViewportSize({width, height: 844});
     await page.goto('/models?makes=text&q=glm&sort=name');
-    if (width < 761) await page.locator('[data-route-select]').selectOption('/models?filter=zdr');
-    else await page.getByRole('link', {name:'ZDR', exact:true}).click();
-    await expect(page).toHaveURL(/filter=zdr/);
-    const params = new URL(page.url()).searchParams;
-    expect(Object.fromEntries(params)).toMatchObject({makes:'text',q:'glm',sort:'name',filter:'zdr'});
-    await expect(page.getByRole('searchbox', {name:'Search models'})).toHaveValue('glm');
-    await expect(page.locator('[data-model-card]:visible').first()).toHaveAttribute('data-kind','text');
+    await page.locator('[data-privacy-summary]').click();
+    await expect(page.getByText('For internal business content that isn\'t regulated.')).toBeVisible();
+    await page.locator('[data-privacy-option][value="zdr"]').check();
+    await expect(page.locator('[data-privacy-summary]')).toHaveText('Zero data retention');
+    await page.locator('[data-origin-summary]').click();
+    await expect(page.getByText('Not where your requests run.')).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
+    await page.locator('[data-origin-option][value="cn"]').check();
+    await page.keyboard.press('Escape');
+    await page.locator('[data-open-weights-filter]').check();
+    const expected = {makes:'text', q:'glm', sort:'name', privacy:'zdr', origin:'cn', open_weights:'1'};
+    expect(Object.fromEntries(new URL(page.url()).searchParams)).toMatchObject(expected);
+    const cards = page.locator('[data-model-card]:visible');
+    expect(await cards.count()).toBeGreaterThan(0);
+    for (const card of await cards.all()) {
+      await expect(card).toHaveAttribute('data-kind', 'text');
+      await expect(card).toHaveAttribute('data-origin', 'cn');
+      await expect(card).toHaveAttribute('data-open-weights', 'true');
+      await expect(card).toHaveAttribute('data-privacy', /^(trusted|confidential|zdr)$/);
+    }
+    await page.reload();
+    await expect(page.locator('[data-privacy-summary]')).toHaveText('Zero data retention');
+    await expect(page.locator('[data-origin-summary]')).toHaveText('China');
+    await expect(page.locator('[data-open-weights-filter]')).toBeChecked();
+    await page.locator('[data-model-clear]').first().click();
+    await expect(page).toHaveURL(/makes=text$/);
   });
 }

@@ -4,9 +4,11 @@
    dashboard.js turns "Sign in" into "Console" for signed-in visitors.
    Signed-in console pages render their own header in console/_layout.html. #}
 <a class="skip-link" href="#main">Skip to content</a>
-<div class="trnav"><header class="tbar{% if catalog_header_search %} tbar--catalog{% endif %}">
+<div class="trnav"><header class="tbar{% if catalog_header_search == true %} tbar--catalog{% endif %}{% if catalog_header_search == 'page' %} tbar--no-search{% endif %}">
   {% include "_brand.html" %}
-  {% if catalog_header_search %}
+  {% if catalog_header_search == 'page' %}
+  {# The page renders its own model search; the header carries none. #}
+  {% elif catalog_header_search %}
   <label class="search">
     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg>
     <input type="search" data-model-search aria-label="Search models" aria-controls="model-results" placeholder="Search models" autocomplete="off" spellcheck="false">

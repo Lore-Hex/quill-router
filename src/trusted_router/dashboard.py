@@ -80,7 +80,11 @@ from trusted_router.catalog import (
     serves_bare_chat,
 )
 from trusted_router.catalog_aliases import is_listing_alias
-from trusted_router.catalog_data import AUTHORS_NAMING_NO_MAKER, maker_provider_slug
+from trusted_router.catalog_data import (
+    AUTHORS_NAMING_NO_MAKER,
+    maker_provider_slug,
+    model_origin_for_model_id,
+)
 from trusted_router.catalog_usage_policy import provider_usage_estimation_policy
 from trusted_router.competitor_comparisons import (
     COMPETITOR_COMPARISONS,
@@ -123,7 +127,11 @@ from trusted_router.marketing_experiments import GoogleSearchExperimentCell
 from trusted_router.measured import measured_for_model, measured_for_provider
 from trusted_router.middleware import current_csp_nonce
 from trusted_router.model_kinds import MODEL_KINDS, media_price, model_kind, model_kind_view
-from trusted_router.model_regions import MODEL_REGION_SLUGS, model_region_evidence
+from trusted_router.model_regions import (
+    EU_MEMBER_COUNTRIES,
+    MODEL_REGION_SLUGS,
+    model_region_evidence,
+)
 from trusted_router.money import MICRODOLLARS_PER_DOLLAR, format_money_precise
 from trusted_router.page_headers import (
     page_header_icon,
@@ -4392,28 +4400,128 @@ def _popular_price_bars(*, test_mode: bool) -> list[dict[str, Any]]:
     )
 
 
+# Strongest level first. "open" is every model; each other level keeps the
+# models with at least one route at that level, matching the row badges.
+_CATALOG_PRIVACY_OPTIONS: tuple[dict[str, str], ...] = (
+    {
+        "id": "trusted",
+        "label": "Trusted",
+        "use": "For the most sensitive work.",
+        "detail": "Confidential routes only from operators selected for physical security and reliability history.",
+    },
+    {
+        "id": "confidential",
+        "label": "Confidential",
+        "use": "For client material, regulated records and source code.",
+        "detail": "Verified hardware, end-to-end encryption, zero retention.",
+    },
+    {
+        "id": "zdr",
+        "label": "Zero data retention",
+        "use": "For internal business content that isn't regulated.",
+        "detail": "Providers with a documented zero-retention commitment.",
+    },
+    {
+        "id": "open",
+        "label": "Open",
+        "use": "For public data, testing and evaluations.",
+        "detail": "Any provider. TrustedRouter doesn't log prompts or outputs; provider policies apply.",
+    },
+)
+
+_CATALOG_ORIGIN_OPTIONS: tuple[dict[str, str], ...] = (
+    {"id": "us", "label": "United States"},
+    {"id": "cn", "label": "China"},
+    {"id": "eu", "label": "Europe"},
+    {"id": "ca", "label": "Canada"},
+)
+
+_EUROPE_ORIGIN_COUNTRIES = EU_MEMBER_COUNTRIES | {"GB", "CH", "NO"}
+
+
+def _catalog_row_facts(model: Mapping[str, object]) -> dict[str, object]:
+    """Origin and strongest privacy level for one /models table row."""
+    origin = model_origin_for_model_id(str(model["id"]))
+    country = origin.country if origin is not None else None
+    if country in {"US", "CN", "CA"}:
+        origin_group = country.lower()
+    elif country in _EUROPE_ORIGIN_COUNTRIES:
+        origin_group = "eu"
+    else:
+        origin_group = "other" if country else ""
+    confidential = bool(model.get("e2e_available")) and bool(model.get("zdr_available"))
+    if confidential and model.get("trusted_available"):
+        privacy_level = "trusted"
+    elif confidential:
+        privacy_level = "confidential"
+    elif model.get("zdr_available"):
+        privacy_level = "zdr"
+    else:
+        privacy_level = "open"
+    maker = str(model.get("provider") or "")
+    name = str(model.get("name") or "")
+    # Lead with the maker for search: catalog names often read "Maker: Model"
+    # already; otherwise prefix the publisher unless the name starts with it.
+    model_id = str(model["id"])
+    prefix, separator, rest = name.partition(": ")
+    if separator and prefix and rest:
+        # "DeepSeek: DeepSeek V4" shows as "DeepSeek V4", not "DeepSeek DeepSeek V4".
+        maker_label = "" if rest.lower().startswith(prefix.lower()) else prefix
+        short_name = rest
+    elif name == model_id and "/" in name:
+        # No display name in the catalog: show the slug after the maker.
+        maker_label = origin.lab_name if origin is not None else maker
+        short_name = name.split("/", 1)[1]
+    elif maker and not name.lower().startswith(maker.lower()):
+        maker_label, short_name = maker, name
+    else:
+        maker_label, short_name = "", name
+    return {
+        "origin_country": country or "",
+        "origin_group": origin_group,
+        "origin_lab": origin.lab_name if origin is not None else "",
+        "privacy_level": privacy_level,
+        "maker_label": maker_label,
+        "short_name": short_name,
+        "input_price_short": _short_price(model.get("prompt_price_sort")),
+        "output_price_short": _short_price(model.get("completion_price_sort")),
+    }
+
+
+def _short_price(micro_dollars: object) -> str:
+    """$ per 1M tokens to three significant figures, as the catalog table shows it."""
+    if not isinstance(micro_dollars, int | float) or micro_dollars <= 0:
+        return ""
+    dollars = micro_dollars / 1_000_000
+    if dollars >= 1000:
+        return f"${dollars:,.0f}"
+    short = f"{dollars:.3g}"
+    if "e" in short:
+        short = f"{float(short):.8f}".rstrip("0").rstrip(".")
+    return f"${short}"
+
+
 def public_models_html(settings: Settings, *, model_filter: str = "all") -> str:
     test_mode = settings.environment == "test"
     all_models = [_model_view(model, test_mode=test_mode) for model in MODELS.values()
                   if is_publicly_listed(model) and not is_listing_alias(model.id, MODELS)]
     all_models.sort(key=_model_discovery_sort_key)
+    for model in all_models:
+        model.update(_catalog_row_facts(model))
     models = all_models
+    # Privacy and open weights are filtered in the browser so the controls can be
+    # combined; the old ?filter= links preselect those controls. US and EU route
+    # filters have no control on the page and stay server-side for old links.
     normalized_filter = model_filter.strip().lower()
     if normalized_filter in {"open", "open-weight"}:
         normalized_filter = "open"
-        models = [model for model in models if model.get("open_weights")]
     elif normalized_filter == "us":
         models = [model for model in models if model.get("us_provider_available")]
     elif normalized_filter == "eu":
         models = [model for model in models if model.get("eu_focused_provider_available")]
-    elif normalized_filter == "zdr":
-        models = [model for model in models if model.get("zdr_available")]
-    elif normalized_filter == "trusted":
-        models = [model for model in models if model.get("trusted_available")]
     elif normalized_filter in {"e2e", "confidential"}:
-        normalized_filter = "e2e"
-        models = [model for model in models if model.get("e2e_available")]
-    else:
+        normalized_filter = "confidential"
+    elif normalized_filter not in {"zdr", "trusted"}:
         normalized_filter = "all"
     item_list_rows: list[dict[str, object]] = []
     for model in models:
@@ -4447,15 +4555,8 @@ def public_models_html(settings: Settings, *, model_filter: str = "all") -> str:
             initial_page_size=MODEL_DISCOVERY_PAGE_SIZE,
             active_filter=normalized_filter,
             model_kinds=MODEL_KINDS,
-            model_filters=[
-                {"id": "all", "label": "All", "href": "/models"},
-                {"id": "trusted", "label": "Trusted", "href": "/models?filter=trusted"},
-                {"id": "e2e", "label": "Confidential", "href": "/models?filter=e2e"},
-                {"id": "zdr", "label": "ZDR", "href": "/models?filter=zdr"},
-                {"id": "open", "label": "Open weights", "href": "/models?filter=open"},
-                {"id": "us", "label": "US providers", "href": "/models?filter=us"},
-                {"id": "eu", "label": "EU-focused", "href": "/models?filter=eu"},
-            ],
+            privacy_options=_CATALOG_PRIVACY_OPTIONS,
+            origin_options=_CATALOG_ORIGIN_OPTIONS,
             json_ld_blob=_json_ld_graph(
                 settings,
                 _breadcrumb_node(settings, (("Home", "/"), ("Models", "/models"))),

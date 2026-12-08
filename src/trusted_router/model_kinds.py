@@ -1,7 +1,7 @@
 """What a catalog model makes, and the price facts the /models table shows for it.
 
 The public model list groups models by output (text, images, video, speech,
-embeddings). Image and video models are not billed per million tokens, so the
+transcription, embeddings, other). Image and video models are not billed per million tokens, so the
 list shows their per-image or per-second price instead.
 """
 
@@ -23,7 +23,9 @@ MODEL_KINDS: Final[tuple[tuple[str, str], ...]] = (
     ("image", "Images"),
     ("video", "Video"),
     ("speech", "Speech"),
+    ("transcription", "Transcription"),
     ("embeddings", "Embeddings"),
+    ("other", "Other"),
 )
 MODEL_KIND_IDS: Final[frozenset[str]] = frozenset(kind for kind, _ in MODEL_KINDS)
 
@@ -36,10 +38,16 @@ def model_kind(model: Model) -> str:
         return "video"
     if "image" in outputs:
         return "image"
-    if model.id in SPEECH_MODELS or model.id in TRANSCRIPTION_MODELS or outputs & {"speech", "audio", "transcription"}:
+    # Speech reads text aloud; transcription turns audio into text.
+    if model.id in TRANSCRIPTION_MODELS or "transcription" in outputs:
+        return "transcription"
+    if model.id in SPEECH_MODELS or outputs & {"speech", "audio"}:
         return "speech"
     if model.supports_embeddings or "embeddings" in outputs:
         return "embeddings"
+    # Rerank models return relevance scores; decision models return a verdict.
+    if outputs & {"scores", "decision"}:
+        return "other"
     return "text"
 
 

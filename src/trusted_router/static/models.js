@@ -6,21 +6,29 @@
   const search = document.querySelector("[data-model-search]");
   const sort = explorer.querySelector("[data-model-sort]");
   const count = explorer.querySelector("[data-model-result-count]");
-  const detail = explorer.querySelector("[data-model-result-detail]");
   const empty = explorer.querySelector("[data-model-empty]");
   const showMore = explorer.querySelector("[data-model-show-more]");
   const clearButtons = [...explorer.querySelectorAll("[data-model-clear]")];
   const requestLinks = [...document.querySelectorAll("[data-model-request]")];
   const cards = [...explorer.querySelectorAll("[data-model-card]")];
   const kindTabs = [...explorer.querySelectorAll("[data-model-kind-tab]")];
-  const kindMore = explorer.querySelector("[data-model-kind-more]");
+  const kindRow = explorer.querySelector("[data-model-kind-row]");
+  const kindCounts = [...explorer.querySelectorAll("[data-kind-count]")];
   const sortHeads = [...explorer.querySelectorAll("[data-sort-key]")];
-  const routeFilters = [...explorer.querySelectorAll("[data-route-filter]")];
+  const privacyOptions = [...explorer.querySelectorAll("[data-privacy-option]")];
+  const privacySummary = explorer.querySelector("[data-privacy-summary]");
+  const originOptions = [...explorer.querySelectorAll("[data-origin-option]")];
+  const originSummary = explorer.querySelector("[data-origin-summary]");
+  const openWeights = explorer.querySelector("[data-open-weights-filter]");
+  const dropdowns = [...explorer.querySelectorAll("[data-models-dd]")];
   const pageSize = Number.parseInt(explorer.dataset.pageSize || "24", 10);
   const params = new URLSearchParams(window.location.search);
   const kinds = new Set(kindTabs.map((tab) => tab.dataset.modelKindTab));
-  const kindNouns = { all: "", text: "text ", image: "image ", video: "video ", speech: "speech ", embeddings: "embedding " };
+  const kindNouns = { all: "", text: "text ", image: "image ", video: "video ", speech: "speech ", transcription: "transcription ", embeddings: "embedding ", other: "other " };
   const ascending = new Set(["price", "output", "name", "featured"]);
+  const privacyRank = { open: 0, zdr: 1, confidential: 2, trusted: 3 };
+  // The page renders these server-side; they keep working as filters but have no control.
+  const serverFilter = ["us", "eu"].includes(explorer.dataset.initialFilter) ? explorer.dataset.initialFilter : "";
   let visibleLimit = pageSize;
   let kind = kinds.has(params.get("makes")) ? params.get("makes") : "all";
 
@@ -33,11 +41,19 @@
   };
   const isMedia = (card) => card.dataset.kind === "image" || card.dataset.kind === "video";
 
+  // Read the link: new parameters first, then the old ?filter= values.
   search.value = params.get("q") || "";
   const requestedSort = params.get("sort") === "input" ? "price" : params.get("sort");
-  if ([...sort.options].some((option) => option.value === requestedSort)) {
-    sort.value = requestedSort;
-  }
+  if ([...sort.options].some((option) => option.value === requestedSort)) sort.value = requestedSort;
+  const legacyFilter = explorer.dataset.initialFilter;
+  const requestedPrivacy = params.get("privacy") || (legacyFilter in privacyRank ? legacyFilter : "open");
+  privacyOptions.forEach((option) => { option.checked = option.value === (requestedPrivacy in privacyRank ? requestedPrivacy : "open"); });
+  const requestedOrigins = new Set((params.get("origin") || "").split(",").filter(Boolean));
+  originOptions.forEach((option) => { option.checked = requestedOrigins.has(option.value); });
+  openWeights.checked = params.get("open_weights") === "1" || legacyFilter === "open";
+
+  const privacy = () => (privacyOptions.find((option) => option.checked) || {}).value || "open";
+  const origins = () => originOptions.filter((option) => option.checked).map((option) => option.value);
 
   function priceValue(card) {
     if (kind === "image" || kind === "video") return numberValue(card, "mediaPrice");
@@ -56,17 +72,53 @@
     });
   }
 
+  // Every filter except the type tab, so the tabs can show their own counts.
+  function passesFilters(card, query, minimum, originSet) {
+    if ((privacyRank[card.dataset.privacy] || 0) < minimum) return false;
+    if (originSet.size && !originSet.has(card.dataset.origin)) return false;
+    if (openWeights.checked && card.dataset.openWeights !== "true") return false;
+    return window.TRModelSearch.matches(card.dataset.searchText || "", query);
+  }
+
+  function filtersActive() {
+    return Boolean(search.value.trim()) || privacy() !== "open" || origins().length > 0
+      || openWeights.checked || sort.value !== "featured";
+  }
+
   function writeUrl() {
-    const next = new URLSearchParams(window.location.search);
+    const next = new URLSearchParams();
     const query = search.value.trim();
-    if (query) next.set("q", query);
-    else next.delete("q");
-    if (sort.value !== "featured") next.set("sort", sort.value);
-    else next.delete("sort");
     if (kind !== "all") next.set("makes", kind);
-    else next.delete("makes");
+    if (query) next.set("q", query);
+    if (privacy() !== "open") next.set("privacy", privacy());
+    if (origins().length) next.set("origin", origins().join(","));
+    if (openWeights.checked) next.set("open_weights", "1");
+    if (sort.value !== "featured") next.set("sort", sort.value);
+    if (serverFilter) next.set("filter", serverFilter);
     const queryString = next.toString();
     history.replaceState(null, "", `${window.location.pathname}${queryString ? `?${queryString}` : ""}`);
+  }
+
+  // Phones swipe the tab row sideways: keep the chosen tab on screen and fade the edge that has more tabs.
+  function markRowEnds() {
+    if (!kindRow) return;
+    const overflow = kindRow.scrollWidth - kindRow.clientWidth;
+    kindRow.classList.toggle("has-more-right", overflow > 2 && kindRow.scrollLeft < overflow - 2);
+    kindRow.classList.toggle("has-more-left", overflow > 2 && kindRow.scrollLeft > 2);
+  }
+
+  function keepActiveTabInView() {
+    const tab = kindRow && kindRow.querySelector('[aria-current="page"]');
+    if (!tab || kindRow.scrollWidth <= kindRow.clientWidth) { markRowEnds(); return; }
+    const left = tab.offsetLeft - kindRow.offsetLeft;
+    const right = left + tab.offsetWidth;
+    if (left < kindRow.scrollLeft) kindRow.scrollLeft = Math.max(0, left - 24);
+    else if (right > kindRow.scrollLeft + kindRow.clientWidth) kindRow.scrollLeft = right - kindRow.clientWidth + 24;
+    // Close to either end: go all the way, so no faded edge sits over a tab that is fully in view.
+    const max = kindRow.scrollWidth - kindRow.clientWidth;
+    if (kindRow.scrollLeft > max - 32) kindRow.scrollLeft = max;
+    else if (kindRow.scrollLeft < 32) kindRow.scrollLeft = 0;
+    markRowEnds();
   }
 
   function renderChrome() {
@@ -75,10 +127,7 @@
       if (tab.dataset.modelKindTab === kind) tab.setAttribute("aria-current", "page");
       else tab.removeAttribute("aria-current");
     });
-    if (kindMore) {
-      kindMore.value = kind === "speech" || kind === "embeddings" ? kind : "";
-      kindMore.closest("label").classList.toggle("is-active", Boolean(kindMore.value));
-    }
+    keepActiveTabInView();
     sortHeads.forEach((button) => {
       const th = button.closest("th");
       const active = button.dataset.sortKey === sort.value;
@@ -86,38 +135,38 @@
       if (active) th.setAttribute("aria-sort", ascending.has(sort.value) ? "ascending" : "descending");
       else th.removeAttribute("aria-sort");
     });
-    routeFilters.forEach((link) => {
-      const url = new URL(link.href, window.location.origin);
-      if (kind !== "all") url.searchParams.set("makes", kind);
-      else url.searchParams.delete("makes");
-      if (search.value.trim()) url.searchParams.set("q", search.value.trim());
-      else url.searchParams.delete("q");
-      if (sort.value !== "featured") url.searchParams.set("sort", sort.value);
-      else url.searchParams.delete("sort");
-      link.href = `${url.pathname}${url.search}`;
-    });
+    const chosenPrivacy = privacyOptions.find((option) => option.checked);
+    privacySummary.textContent = chosenPrivacy ? chosenPrivacy.closest("label").querySelector("[data-option-label]").textContent : "Open";
+    const chosenOrigins = originOptions.filter((option) => option.checked);
+    originSummary.textContent = chosenOrigins.length === 0 ? "Any"
+      : chosenOrigins.length === 1 ? chosenOrigins[0].closest("label").querySelector("[data-option-label]").textContent
+        : `${chosenOrigins.length} selected`;
   }
 
   function render() {
     const query = normalize(search.value);
-    const matches = sortCards(cards.filter((card) => (kind === "all" || card.dataset.kind === kind)
-      && window.TRModelSearch.matches(card.dataset.searchText || "", query)));
+    const minimum = privacyRank[privacy()] || 0;
+    const originSet = new Set(origins());
+    const filtered = cards.filter((card) => passesFilters(card, query, minimum, originSet));
+    const tally = { all: filtered.length };
+    filtered.forEach((card) => { tally[card.dataset.kind] = (tally[card.dataset.kind] || 0) + 1; });
+    kindCounts.forEach((node) => { node.textContent = String(tally[node.dataset.kindCount] || 0); });
 
+    const matches = sortCards(filtered.filter((card) => kind === "all" || card.dataset.kind === kind));
     matches.forEach((card) => results.append(card));
     const visible = matches.slice(0, visibleLimit);
     const visibleSet = new Set(visible);
     cards.forEach((card) => { card.hidden = !visibleSet.has(card); });
 
     const noun = kindNouns[kind] || "";
-    count.textContent = `${matches.length} ${noun}${matches.length === 1 ? "model" : "models"}`;
-    detail.textContent = matches.length > visible.length ? ` · showing ${visible.length}` : "";
+    count.textContent = `Showing ${visible.length} of ${matches.length} ${noun}${matches.length === 1 ? "model" : "models"}`;
     empty.hidden = matches.length !== 0;
     showMore.hidden = matches.length <= visible.length;
     if (!showMore.hidden) {
       const remaining = matches.length - visible.length;
       showMore.textContent = `Show ${Math.min(pageSize, remaining)} more models`;
     }
-    clearButtons.forEach((button) => { button.hidden = !query && sort.value === "featured"; });
+    clearButtons.forEach((button) => { button.hidden = !filtersActive(); });
     const requestParams = new URLSearchParams({ category: "model" });
     if (search.value.trim()) requestParams.set("model", search.value.trim().slice(0, 200));
     requestLinks.forEach((link) => {
@@ -127,40 +176,36 @@
     writeUrl();
   }
 
-  function setKind(next) {
-    kind = kinds.has(next) ? next : "all";
+  function refresh() {
     visibleLimit = pageSize;
     render();
+  }
+
+  function setKind(next) {
+    kind = kinds.has(next) ? next : "all";
+    refresh();
   }
 
   kindTabs.forEach((tab) => tab.addEventListener("click", (event) => {
     event.preventDefault();
     setKind(tab.dataset.modelKindTab);
   }));
-  if (kindMore) kindMore.addEventListener("change", () => setKind(kindMore.value || "all"));
-  const routeSelect = explorer.querySelector("[data-route-select]");
-  if (routeSelect) routeSelect.addEventListener("change", () => {
-    const url = new URL(routeSelect.value, window.location.origin);
-    if (kind !== "all") url.searchParams.set("makes", kind);
-    if (search.value.trim()) url.searchParams.set("q", search.value.trim());
-    if (sort.value !== "featured") url.searchParams.set("sort", sort.value);
-    window.location.href = `${url.pathname}${url.search}`;
-  });
+  if (kindRow) kindRow.addEventListener("scroll", markRowEnds, { passive: true });
+  window.addEventListener("resize", markRowEnds);
   sortHeads.forEach((button) => button.addEventListener("click", () => {
     sort.value = sort.value === button.dataset.sortKey ? "featured" : button.dataset.sortKey;
-    visibleLimit = pageSize;
-    render();
+    refresh();
   }));
-  search.addEventListener("input", () => {
-    visibleLimit = pageSize;
-    render();
-    // Keep the response to typing visible while the input stays in the sticky header.
-    count.scrollIntoView({ block: "start", behavior: "instant" });
-  });
-  sort.addEventListener("change", () => {
-    visibleLimit = pageSize;
-    render();
-  });
+  search.addEventListener("input", refresh);
+  sort.addEventListener("change", refresh);
+  openWeights.addEventListener("change", refresh);
+  originOptions.forEach((option) => option.addEventListener("change", refresh));
+  privacyOptions.forEach((option) => option.addEventListener("change", () => {
+    refresh();
+    const dropdown = option.closest("details");
+    dropdown.open = false;
+    dropdown.querySelector("summary").focus();
+  }));
   showMore.addEventListener("click", () => {
     visibleLimit += pageSize;
     render();
@@ -168,10 +213,28 @@
   clearButtons.forEach((button) => button.addEventListener("click", () => {
     search.value = "";
     sort.value = "featured";
-    visibleLimit = pageSize;
+    privacyOptions.forEach((option) => { option.checked = option.value === "open"; });
+    originOptions.forEach((option) => { option.checked = false; });
+    openWeights.checked = false;
     search.focus();
-    render();
+    refresh();
   }));
+
+  // One dropdown open at a time; outside clicks and Escape close it.
+  dropdowns.forEach((dropdown) => dropdown.addEventListener("toggle", () => {
+    if (dropdown.open) dropdowns.forEach((other) => { if (other !== dropdown) other.open = false; });
+  }));
+  document.addEventListener("click", (event) => {
+    dropdowns.forEach((dropdown) => { if (dropdown.open && !dropdown.contains(event.target)) dropdown.open = false; });
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    dropdowns.forEach((dropdown) => {
+      if (!dropdown.open) return;
+      dropdown.open = false;
+      dropdown.querySelector("summary").focus();
+    });
+  });
 
   function element(tag, className, text) {
     const node = document.createElement(tag);
@@ -186,46 +249,74 @@
     return value * 1_000_000;
   }
 
+  // Prices sit under "per 1M" headings, so cells show the dollar figure alone.
   function formatDollarValue(value) {
-    if (value >= 100) return `$${value.toLocaleString(undefined, { maximumFractionDigits: 0 })}/1M`;
-    if (value >= 1) return `$${value.toFixed(2).replace(/\.00$/, "")}/1M`;
-    if (value >= 0.01) return `$${value.toFixed(3).replace(/0+$/, "").replace(/\.$/, "")}/1M`;
-    return `$${value.toFixed(5).replace(/0+$/, "").replace(/\.$/, "")}/1M`;
+    if (value >= 100) return `$${value.toLocaleString(undefined, { maximumFractionDigits: 0 })}`;
+    if (value >= 1) return `$${value.toFixed(2).replace(/\.00$/, "")}`;
+    if (value >= 0.01) return `$${value.toFixed(3).replace(/0+$/, "").replace(/\.$/, "")}`;
+    return `$${value.toFixed(5).replace(/0+$/, "").replace(/\.$/, "")}`;
   }
 
-  function priceRange(routes, key) {
-    const values = routes
+  function priceValues(routes, key) {
+    return routes
       .map((route) => dollarsPerMillion(route.pricing && route.pricing[key]))
       .filter((value) => value !== null && value > 0)
       .sort((left, right) => left - right);
-    if (!values.length) return key === "input_cache_read" ? "Not published" : "—";
+  }
+
+  function priceRange(routes, key) {
+    const values = priceValues(routes, key);
+    if (!values.length) return "—";
     if (values[0] === values[values.length - 1]) return formatDollarValue(values[0]);
     return `${formatDollarValue(values[0])} – ${formatDollarValue(values[values.length - 1])}`;
   }
 
-  function privacyCell(routes) {
-    const postures = routes.map((route) => route.trustedrouter || {});
-    const cell = routeCell("Available privacy", undefined, "catalog-privacy-summary");
-    if (postures.some((posture) => posture.provider_confidential_compute === true && posture.provider_e2ee === true && posture.provider_zero_data_retention === true)) {
-      const badge = element("span", "privacy-badge privacy-confidential", "Confidential");
-      badge.dataset.privacy = "confidential";
-      badge.title = "Available route with verified provider confidential compute, end-to-end encryption (E2EE), and explicit zero data retention (ZDR).";
-      cell.append(badge);
-    }
-    if (postures.some((posture) => posture.provider_zero_data_retention === true)) {
-      const badge = element("span", "privacy-badge privacy-zdr", "ZDR");
-      badge.dataset.privacy = "zdr";
-      badge.title = "Zero data retention on an available Credits route; BYOK account terms may differ.";
-      cell.append(badge);
-    }
-    if (!cell.children.length) cell.textContent = "Not verified";
+  function formatContext(tokens) {
+    if (!tokens) return "—";
+    if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(2).replace(/\.?0+$/, "")}M`;
+    if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}K`;
+    return String(tokens);
+  }
+
+  // The strongest level any of a provider's routes meets, using the levels of the Privacy filter.
+  const routeLevels = {
+    trusted: { rank: 3, label: "Trusted", title: "Confidential route from an operator selected for physical security and reliability history." },
+    confidential: { rank: 2, label: "Confidential", title: "Verified hardware, end-to-end encryption and zero retention." },
+    zdr: { rank: 1, label: "ZDR", title: "Documented zero data retention." },
+  };
+
+  function routeLevel(routes) {
+    let best = null;
+    routes.forEach((route) => {
+      const posture = route.trustedrouter || {};
+      let level = null;
+      if (Number(posture.privacy_tier) >= 4) level = "trusted";
+      else if (posture.provider_confidential_compute === true && posture.provider_e2ee === true && posture.provider_zero_data_retention === true) level = "confidential";
+      else if (posture.provider_zero_data_retention === true) level = "zdr";
+      if (level && (!best || routeLevels[level].rank > routeLevels[best].rank)) best = level;
+    });
+    return best;
+  }
+
+  function routeCell(tag, label, content, className = "") {
+    const cell = document.createElement(tag);
+    if (className) cell.className = className;
+    if (label) cell.dataset.label = label;
+    if (content instanceof Node) cell.append(content);
+    else if (content !== undefined) cell.textContent = content;
     return cell;
   }
 
-  function routeCell(label, text, className = "") {
-    const cell = element("div", className, text);
-    cell.dataset.label = label;
-    return cell;
+  function privacyContent(level, providerName) {
+    if (level) {
+      const badge = element("span", `models-badge models-badge-${level}`, routeLevels[level].label);
+      badge.title = routeLevels[level].title;
+      return badge;
+    }
+    const policy = element("span", "models-route-policy", "Provider policy");
+    policy.tabIndex = 0;
+    policy.title = `Retention follows ${providerName}'s own policy.`;
+    return policy;
   }
 
   function renderRoutes(container, routes, mediaPrices) {
@@ -243,37 +334,88 @@
       grouped.get(key).push(route);
     });
 
-    const header = element("div", "model-route-head");
-    (mediaPrices ? ["Provider", "Price", "Available privacy"] : ["Provider", "Input", "Cached input", "Output", "Available privacy"]).forEach((label) => header.append(element("span", "", label)));
-    container.append(header);
+    const providers = [...grouped.entries()].map(([slug, providerRoutes]) => {
+      const level = routeLevel(providerRoutes);
+      return {
+        slug,
+        routes: providerRoutes,
+        name: providerRoutes[0].provider_name || providerRoutes[0].name || slug,
+        level,
+        rank: level ? routeLevels[level].rank : 0,
+        input: priceValues(providerRoutes, "prompt")[0] ?? Infinity,
+      };
+    });
+    // Strongest privacy first, then lowest input price, then name.
+    providers.sort((left, right) => right.rank - left.rank || left.input - right.input || left.name.localeCompare(right.name));
 
-    [...grouped.entries()]
-      .sort(([, left], [, right]) => String(left[0].provider_name || left[0].name).localeCompare(String(right[0].provider_name || right[0].name)))
-      .forEach(([slug, providerRoutes]) => {
-        const first = providerRoutes[0];
-        const row = element("div", "model-route-row");
-        const providerCell = element("div", "model-route-provider");
-        const providerLink = element("a", "", first.provider_name || first.name || slug);
-        providerLink.href = `/providers/${encodeURIComponent(slug)}`;
-        const logo = document.createElement("img");
-        logo.src = `/static/provider-logos/${encodeURIComponent(slug)}.png`;
-        logo.alt = "";
-        logo.width = 24;
-        logo.height = 24;
-        providerLink.prepend(logo);
-        providerCell.dataset.label = "Provider";
-        providerCell.append(providerLink);
-        row.append(providerCell);
-        if (mediaPrices) {
-          row.append(routeCell("Price", mediaPrices[slug] || "Not published", "model-route-price"));
-        } else {
-          row.append(routeCell("Input", priceRange(providerRoutes, "prompt"), "model-route-price"));
-          row.append(routeCell("Cached input", priceRange(providerRoutes, "input_cache_read"), "model-route-price"));
-          row.append(routeCell("Output", priceRange(providerRoutes, "completion"), "model-route-price"));
-        }
-        row.append(privacyCell(providerRoutes));
-        container.append(row);
+    // The first few providers show at once; the rest wait behind "Show all".
+    const firstShown = 5;
+    const total = providers.length;
+    const countText = (shown) => (shown < total ? `Showing ${shown} of ${total} providers` : `${total} provider${total === 1 ? "" : "s"}`);
+    const head = element("div", "models-routes-head");
+    const count = element("span", "models-routes-count", countText(Math.min(firstShown, total)));
+    head.append(element("span", "models-routes-title", "Provider routes"), count);
+
+    const table = document.createElement("table");
+    table.className = "models-routes-table";
+    const headRow = document.createElement("tr");
+    const columns = mediaPrices ? ["Provider", "Privacy", "Price"] : ["Provider", "Privacy", "Input · per 1M", "Cached input · per 1M", "Output · per 1M", "Context"];
+    columns.forEach((label, index) => {
+      const th = element("th", index > 1 ? "models-route-num" : "", label);
+      th.scope = "col";
+      headRow.append(th);
+    });
+    table.createTHead().append(headRow);
+    const body = table.createTBody();
+
+    providers.forEach((provider) => {
+      const row = document.createElement("tr");
+      const link = element("a", "", provider.name);
+      link.href = `/providers/${encodeURIComponent(provider.slug)}`;
+      const nameCell = routeCell("th", "", link, "models-route-provider");
+      nameCell.scope = "row";
+      row.append(nameCell);
+      row.append(routeCell("td", "Privacy", privacyContent(provider.level, provider.name), "models-route-privacy"));
+      if (mediaPrices) {
+        row.append(routeCell("td", "Price", mediaPrices[provider.slug] || "Not published", "models-route-num"));
+      } else {
+        const contexts = provider.routes.map((route) => Number(route.context_length) || 0);
+        row.append(routeCell("td", "Input", priceRange(provider.routes, "prompt"), "models-route-num"));
+        row.append(routeCell("td", "Cached input", priceRange(provider.routes, "input_cache_read"), "models-route-num"));
+        row.append(routeCell("td", "Output", priceRange(provider.routes, "completion"), "models-route-num"));
+        row.append(routeCell("td", "Context", formatContext(Math.max(0, ...contexts)), "models-route-num"));
+      }
+      if (body.children.length >= firstShown) row.hidden = true;
+      body.append(row);
+    });
+    container.append(head, table);
+    if (total > firstShown) {
+      const more = element("button", "models-routes-more", `Show all ${total} providers`);
+      more.type = "button";
+      more.addEventListener("click", () => {
+        body.querySelectorAll("tr[hidden]").forEach((row) => { row.hidden = false; });
+        count.textContent = countText(total);
+        more.remove();
+        body.rows[firstShown]?.querySelector("a")?.focus();
       });
+      container.append(more);
+    }
+  }
+
+  // The clipboard icon beside each model ID uses the site's shared copy button
+  // (window.TRCode in content-layout.js): the icon turns into a check for two seconds.
+  const copyStatus = explorer.querySelector("[data-copy-status]");
+  if (window.TRCode) {
+    explorer.querySelectorAll("[data-copy-model-id]").forEach((button) => {
+      button.hidden = false;
+      window.TRCode.wireCopy(button, {
+        text: () => button.dataset.copyModelId,
+        source: () => button.previousElementSibling,
+        status: copyStatus,
+        done: "Model ID copied.",
+        fallback: "Model ID selected. Use your device's copy command.",
+      });
+    });
   }
 
   explorer.querySelectorAll("[data-route-toggle]").forEach((toggle) => {
