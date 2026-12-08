@@ -55,14 +55,16 @@ from trusted_router.storage import _STORE_PROXY, STORE, InMemoryStore, configure
 from trusted_router.storage_postgres import _IamTokenConnectionPool
 from trusted_router.synthetic import fleet as fleet_mod
 from trusted_router.synthetic.fleet import BUILTIN_HEARTBEAT_TARGETS
-from trusted_router.token_auction import GRADE_INDEX_CODES
+from trusted_router.token_auction import GRADE_INDEX_CODES, is_open_grade, plain_grade
 from trusted_router.token_auction.book import (
     DEFAULT_LAPSE_LIMIT,
     MAX_OFFERED_AGE_SECONDS,
     AuctionBook,
     ConflictError,
     LapseResult,
+    NotFoundError,
     RestingOrders,
+    Round,
     RoundResult,
     RuleError,
 )
@@ -310,8 +312,18 @@ def test_auction_settings_defaults() -> None:
     assert cfg.auction_database_schema == "auction"
     assert cfg.auction_database_ca_pem is None
     assert cfg.auction_fee_bps == 550
-    assert cfg.auction_grades == "advanced,professional,efficient"
-    assert cfg.auction_grade_list == ("advanced", "professional", "efficient")
+    assert (
+        cfg.auction_grades
+        == "advanced,professional,efficient,advanced-open,professional-open,efficient-open"
+    )
+    assert cfg.auction_grade_list == (
+        "advanced",
+        "professional",
+        "efficient",
+        "advanced-open",
+        "professional-open",
+        "efficient-open",
+    )
     assert cfg.auction_index_max_age_days == 7
     assert cfg.auction_offered_grant_max_age_seconds == 180
     assert not hasattr(cfg, "auction_round_min_interval_seconds")
@@ -398,15 +410,41 @@ def test_auction_database_schema_rejects_invalid_and_forbidden_names(schema_name
 
 
 def test_parse_auction_grades_preserves_order_and_trims_whitespace() -> None:
-    assert parse_auction_grades("efficient, frontier, advanced , professional") == (
+    assert parse_auction_grades(
+        "efficient, frontier, advanced , professional, professional-open"
+    ) == (
         "efficient",
         "frontier",
         "advanced",
         "professional",
+        "professional-open",
     )
-    assert set(GRADE_INDEX_CODES) == {"frontier", "advanced", "professional", "efficient"}
-    cfg = Settings(_env_file=None, environment="test", auction_grades="frontier, efficient")
-    assert cfg.auction_grade_list == ("frontier", "efficient")
+    assert GRADE_INDEX_CODES == {
+        "frontier": "AAA",
+        "advanced": "A",
+        "professional": "B",
+        "efficient": "C",
+        "advanced-open": "A",
+        "professional-open": "B",
+        "efficient-open": "C",
+    }
+    cfg = Settings(_env_file=None, environment="test", auction_grades="frontier, efficient, advanced-open")
+    assert cfg.auction_grade_list == ("frontier", "efficient", "advanced-open")
+
+
+def test_open_grade_helpers() -> None:
+    for plain in ("frontier", "advanced", "professional", "efficient"):
+        assert is_open_grade(plain) is False
+        assert plain_grade(plain) == plain
+    for plain in ("advanced", "professional", "efficient"):
+        opened = f"{plain}-open"
+        assert is_open_grade(opened) is True
+        assert plain_grade(opened) == plain
+        assert GRADE_INDEX_CODES[opened] == GRADE_INDEX_CODES[plain]
+    assert is_open_grade("-open") is False
+    assert plain_grade("-open") == "-open"
+    assert is_open_grade("") is False
+    assert plain_grade("") == ""
 
 
 @pytest.mark.parametrize(
@@ -7593,3 +7631,301 @@ def test_tick_runner_runs_multiple_rounds_handles_raise_and_closes_in_order(
     finally:
         fleet_mod.reset_for_tests()
         configure_store(original_store)
+
+
+def test_tick_adds_missing_configured_grade_and_runs_round_in_same_tick(
+    book_env: tuple[AuctionBook, ConnectionPool[Any], str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    book, _, _ = book_env
+    # Seed only the plain grade (simulating a database before apply_schema adds the open grade).
+    book.apply_schema()
+    book.add_grade("advanced")
+    assert book.get_grade("advanced-open") is None
+
+    worker = _FakeDrainWorker([_FakeDrainPass(next_after_outbox_id=None)])
+    service = _make_tick_service(book, worker, grades=("advanced", "advanced-open"))
+
+    with caplog.at_level(logging.INFO, logger="trusted_router.token_auction.service"):
+        report = service.tick(budget_seconds=40.0, clock=_FakeClock(10.0))
+
+    assert report.error_count == 0
+    assert report.has_errors is False
+    assert [r.grade for r in report.rounds] == ["advanced", "advanced-open"]
+    assert [r.outcome for r in report.rounds] == [RoundOutcome.NO_TRADE, RoundOutcome.NO_TRADE]
+    assert book.get_grade("advanced-open") is not None
+
+    added_logs = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.INFO and r.getMessage().startswith("auction_tick.grade_added ")
+    ]
+    assert added_logs == ["auction_tick.grade_added grade=advanced-open"]
+
+
+def test_tick_missing_grade_concurrent_add_and_failing_second_try(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    now = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+
+    def _no_trade(grade: str) -> RoundResult:
+        return RoundResult(
+            round=Round(
+                clear_id=1,
+                grade=grade,
+                cleared_at=now,
+                index_level=100_000_000,
+                price=None,
+                volume=0,
+                demand_at_price=0,
+                supply_at_price=0,
+            ),
+            halted=False,
+            expired_order_ids=(),
+            grants=(),
+            self_match_blocked=(),
+        )
+
+    # Case 1: concurrent process adds the grade (add_grade raises ConflictError); retry succeeds.
+    class _ConcurrentAddBook:
+        def __init__(self) -> None:
+            self.run_calls = 0
+            self.add_calls = 0
+            self.minute_rule: list[bool] = []
+
+        def book_id(self) -> str:
+            return "0123456789ab"
+
+        def resting_orders(self) -> tuple[RestingOrders, ...]:
+            return ()
+
+        def add_grade(self, grade: str) -> None:
+            self.add_calls += 1
+            raise ConflictError(f"grade {grade!r} already exists")
+
+        def run_round(
+            self,
+            grade: str,
+            *,
+            index_level: int | None = None,
+            once_per_minute: bool = False,
+        ) -> RoundResult:
+            _ = index_level
+            self.run_calls += 1
+            self.minute_rule.append(once_per_minute)
+            if self.run_calls == 1:
+                raise NotFoundError(f"grade {grade!r} does not exist")
+            return _no_trade(grade)
+
+        def lapse_grants(self, **_kwargs: object) -> LapseResult:
+            return LapseResult(grants=(), has_more=False)
+
+    concurrent_book = _ConcurrentAddBook()
+    svc_concurrent = _make_tick_service(
+        concurrent_book,
+        _FakeDrainWorker([_FakeDrainPass(next_after_outbox_id=None)]),
+        grades=("professional-open",),
+    )
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="trusted_router.token_auction.service"):
+        rep = svc_concurrent.tick(budget_seconds=40.0, clock=_FakeClock(10.0))
+
+    assert rep.error_count == 0
+    assert rep.rounds[0].outcome is RoundOutcome.NO_TRADE
+    assert concurrent_book.add_calls == 1
+    assert concurrent_book.run_calls == 2
+    assert concurrent_book.minute_rule == [True, True]
+    assert not any(
+        r.getMessage().startswith("auction_tick.grade_added ") for r in caplog.records
+    )
+
+    # Case 2: second try fails (both NotFoundError and another error) -> reported as ERROR, no 3rd try.
+    for second_exc, expected_type in (
+        (NotFoundError("still missing"), "NotFoundError"),
+        (RuntimeError("db broke"), "RuntimeError"),
+    ):
+        class _SecondFailBook:
+            def __init__(self, exc: Exception) -> None:
+                self._exc = exc
+                self.run_calls = 0
+                self.add_calls = 0
+
+            def book_id(self) -> str:
+                return "0123456789ab"
+
+            def resting_orders(self) -> tuple[RestingOrders, ...]:
+                return ()
+
+            def add_grade(self, grade: str) -> None:
+                _ = grade
+                self.add_calls += 1
+
+            def run_round(
+                self,
+                grade: str,
+                *,
+                index_level: int | None = None,
+                once_per_minute: bool = False,
+            ) -> RoundResult:
+                _ = (grade, index_level, once_per_minute)
+                self.run_calls += 1
+                if self.run_calls == 1:
+                    raise NotFoundError("missing first try")
+                raise self._exc
+
+            def lapse_grants(self, **_kwargs: object) -> LapseResult:
+                return LapseResult(grants=(), has_more=False)
+
+        failing_book = _SecondFailBook(second_exc)
+        svc_fail = _make_tick_service(
+            failing_book,
+            _FakeDrainWorker([_FakeDrainPass(next_after_outbox_id=None)]),
+            grades=("professional-open",),
+        )
+        rep_fail = svc_fail.tick(budget_seconds=40.0, clock=_FakeClock(10.0))
+        assert rep_fail.error_count == 1
+        assert rep_fail.rounds[0].outcome is RoundOutcome.ERROR
+        assert rep_fail.rounds[0].error_type == expected_type
+        assert failing_book.add_calls == 1
+        assert failing_book.run_calls == 2
+
+
+def test_tick_missing_grade_second_try_keeps_the_minute_rule(
+    book_env: tuple[AuctionBook, ConnectionPool[Any], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Another worker adds the grade and holds its round before this tick's second try.
+
+    The second try must still be a once-a-minute round: it is refused as too
+    soon, and the grade has cleared once in that minute, not twice.
+    """
+    book, pool, _ = book_env
+    book.apply_schema()
+    assert book.get_grade("advanced-open") is None
+    db_now = [datetime(2030, 5, 1, 12, 0, 5, tzinfo=UTC)]
+    monkeypatch.setattr(book_mod, "_clock_timestamp", lambda _conn: db_now[0])
+
+    class _RacedBook:
+        def __init__(self) -> None:
+            self.minute_rule: list[bool] = []
+            self.add_refused = 0
+
+        def book_id(self) -> str:
+            return book.book_id()
+
+        def resting_orders(self) -> tuple[RestingOrders, ...]:
+            return book.resting_orders()
+
+        def add_grade(self, grade: str) -> Any:
+            try:
+                return book.add_grade(grade)
+            except ConflictError:
+                self.add_refused += 1
+                raise
+
+        def run_round(
+            self,
+            grade: str,
+            *,
+            index_level: int | None = None,
+            once_per_minute: bool = False,
+        ) -> RoundResult:
+            self.minute_rule.append(once_per_minute)
+            if len(self.minute_rule) == 1:
+                # The other worker: it adds the grade and holds this minute's round.
+                book.add_grade(grade)
+                other = book.run_round(grade, index_level=index_level, once_per_minute=True)
+                assert other.round is not None and other.too_soon is False
+                db_now[0] = datetime(2030, 5, 1, 12, 0, 6, tzinfo=UTC)
+                raise NotFoundError(f"grade {grade!r} does not exist")
+            return book.run_round(grade, index_level=index_level, once_per_minute=once_per_minute)
+
+        def lapse_grants(self, **kwargs: Any) -> LapseResult:
+            return book.lapse_grants(**kwargs)
+
+    raced = _RacedBook()
+    service = _make_tick_service(
+        raced,
+        _FakeDrainWorker([_FakeDrainPass(next_after_outbox_id=None)]),
+        grades=("advanced-open",),
+    )
+    report = service.tick(budget_seconds=40.0, clock=_FakeClock(10.0))
+
+    assert raced.minute_rule == [True, True]
+    assert raced.add_refused == 1
+    assert report.error_count == 0
+    assert [r.outcome for r in report.rounds] == [RoundOutcome.REFUSED]
+    assert report.rounds[0].refused_reason == "too_soon"
+    with pool.connection() as conn:
+        rounds = conn.execute(
+            "SELECT count(*) FROM auction_clears WHERE grade = %s", ["advanced-open"]
+        ).fetchone()
+    assert rounds is not None and rounds[0] == 1
+
+
+@pytest.mark.parametrize(
+    "fence_report",
+    [
+        FenceReport(outcome=FenceOutcome.PAUSED),
+        FenceReport(outcome=FenceOutcome.STOPPED, stop_reason="stopped"),
+        FenceReport(outcome=FenceOutcome.UNVERIFIED, error_type="RuntimeError"),
+    ],
+)
+def test_tick_does_not_add_missing_grade_when_fence_is_closed(
+    book_env: tuple[AuctionBook, ConnectionPool[Any], str],
+    fence_report: FenceReport,
+) -> None:
+    book, _, _ = book_env
+    book.apply_schema()
+    assert book.get_grade("advanced-open") is None
+
+    add_calls: list[str] = []
+    attempts: list[str] = []
+
+    class _TrackingBook:
+        def book_id(self) -> str:
+            return book.book_id()
+
+        def resting_orders(self) -> tuple[RestingOrders, ...]:
+            return book.resting_orders()
+
+        def add_grade(self, grade: str) -> None:
+            add_calls.append(grade)
+            raise AssertionError("add_grade must not be called while fence is closed")
+
+        def run_round(self, *_args: object, **_kwargs: object) -> RoundResult:
+            # The tick turns an exception into an error report, so the attempt
+            # itself is recorded: the assertion alone would not fail the test.
+            attempts.append("run_round")
+            raise AssertionError("run_round must not be called while fence is closed")
+
+        def lapse_grants(self, *_args: object, **_kwargs: object) -> LapseResult:
+            attempts.append("lapse_grants")
+            raise AssertionError("lapse_grants must not be called while fence is closed")
+
+    class _ClosedFence:
+        def check(self) -> FenceReport:
+            return fence_report
+
+        def require_verified(self) -> None:
+            return None
+
+    svc = AuctionService(
+        book=_TrackingBook(),  # type: ignore[arg-type]
+        worker=_FakeDrainWorker([]),
+        fence=_ClosedFence(),
+        fee_bps=550,
+        grades=("advanced-open",),
+    )
+    report = svc.tick(budget_seconds=40.0, clock=_FakeClock(10.0))
+    assert add_calls == []
+    assert attempts == []
+    # A paused book reports no round; a stopped or unverified one reports each
+    # grade as refused by the fence, never as an error the book itself raised.
+    expected_error = {
+        FenceOutcome.PAUSED: [],
+        FenceOutcome.STOPPED: ["BookStopped"],
+        FenceOutcome.UNVERIFIED: [fence_report.error_type],
+    }[fence_report.outcome]
+    assert [r.error_type for r in report.rounds] == expected_error
+    assert book.get_grade("advanced-open") is None

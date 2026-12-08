@@ -46,10 +46,10 @@
   },
   "amazon-bedrock": {
     "card_version": 2,
-    "model_count": 38,
+    "model_count": 39,
     "name": "Amazon Bedrock",
     "privacy": "Policy documented",
-    "route_count": 76,
+    "route_count": 78,
     "route_mode": "Prepaid + BYOK",
     "slug": "amazon-bedrock"
   },
@@ -307,10 +307,10 @@
   },
   "featherless": {
     "card_version": 2,
-    "model_count": 138,
+    "model_count": 142,
     "name": "Featherless AI",
     "privacy": "Zero retention",
-    "route_count": 138,
+    "route_count": 142,
     "route_mode": "Prepaid",
     "slug": "featherless"
   },
@@ -676,10 +676,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 7,
+    "model_count": 11,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 7,
+    "route_count": 11,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },

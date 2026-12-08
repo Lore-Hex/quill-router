@@ -27,9 +27,12 @@ fi
 
 pool_disable_gcloud_http_logging
 
-# Check TR_AUCTION_ALLOWED_WORKSPACES before sourcing _lib.sh so a missing or
-# malformed list in live mode is refused without any cloud call.
+# Check both lists before sourcing _lib.sh so a malformed one, or a missing
+# TR_AUCTION_ALLOWED_WORKSPACES in live mode, is refused without any cloud call.
 if ! pool_resolve_allow_list "$POOL_DEPLOY_MODE"; then
+  exit 1
+fi
+if ! pool_resolve_selling_list; then
   exit 1
 fi
 

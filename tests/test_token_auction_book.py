@@ -12155,3 +12155,100 @@ def test_resting_orders_takes_no_row_locks(env: BookEnv) -> None:
         reader_pool.close()
 
     env.assert_invariants()
+
+
+def test_plain_and_open_grades_never_cross_match_and_open_trades(env: BookEnv) -> None:
+    book = env.book
+    book.add_grade("professional")
+    book.add_grade("professional-open")
+
+    # 1. Plain order with only an open offer: never matches.
+    book.place_order(
+        order_id="ord-plain-1",
+        grade="professional",
+        owner="buyer-1",
+        batch_id="batch-plain-1",
+        limit_price=50_000_000,
+        quantity=3,
+        hold_microdollars=30_000,
+        lifetime_seconds=3600,
+    )
+    book.record_hold_result("ord-plain-1", refused=False)
+    book.place_offer(
+        offer_id="off-open-1",
+        grade="professional-open",
+        owner="seller-1",
+        provider="deepinfra",
+        model="deepseek/deepseek-v4.1-flash-1017",
+        limit_price=20_000_000,
+        max_concurrency=5,
+    )
+    book.resume_offer("off-open-1")
+
+    plain_r1 = book.run_round("professional")
+    open_r1 = book.run_round("professional-open")
+    assert plain_r1.round is not None and plain_r1.round.price is None
+    assert plain_r1.grants == ()
+    assert open_r1.round is not None and open_r1.round.price is None
+    assert open_r1.grants == ()
+
+    # Withdraw the open offer and cancel the plain order to test the reverse direction cleanly.
+    book.withdraw_offer("off-open-1")
+    book.cancel_order("ord-plain-1")
+
+    # 2. Open order with only a plain offer: never matches.
+    book.place_order(
+        order_id="ord-open-2",
+        grade="professional-open",
+        owner="buyer-2",
+        batch_id="batch-open-2",
+        limit_price=50_000_000,
+        quantity=4,
+        hold_microdollars=40_000,
+        lifetime_seconds=3600,
+    )
+    book.record_hold_result("ord-open-2", refused=False)
+    book.place_offer(
+        offer_id="off-plain-2",
+        grade="professional",
+        owner="seller-2",
+        provider="tinfoil",
+        model="deepseek/deepseek-v4.1-flash-1017",
+        limit_price=20_000_000,
+        max_concurrency=5,
+    )
+    book.resume_offer("off-plain-2")
+
+    plain_r2 = book.run_round("professional")
+    open_r2 = book.run_round("professional-open")
+    assert plain_r2.round is not None and plain_r2.round.price is None
+    assert plain_r2.grants == ()
+    assert open_r2.round is not None and open_r2.round.price is None
+    assert open_r2.grants == ()
+
+    # 3. Adding an open offer trades with the open order, leaving the plain offer untouched.
+    book.place_offer(
+        offer_id="off-open-2",
+        grade="professional-open",
+        owner="seller-3",
+        provider="deepinfra",
+        model="deepseek/deepseek-v4.1-flash-1017",
+        limit_price=25_000_000,
+        max_concurrency=5,
+    )
+    book.resume_offer("off-open-2")
+
+    open_r3 = book.run_round("professional-open")
+    assert open_r3.round is not None
+    assert open_r3.round.price is not None
+    assert open_r3.round.volume == 4
+    assert len(open_r3.grants) == 1
+    grant = open_r3.grants[0]
+    assert grant.grade == "professional-open"
+    assert grant.order_id == "ord-open-2"
+    assert grant.offer_id == "off-open-2"
+    assert grant.quantity == 4
+    plain_offer = book.get_offer("off-plain-2")
+    assert plain_offer is not None and plain_offer.in_flight == 0
+
+    env.assert_invariants()

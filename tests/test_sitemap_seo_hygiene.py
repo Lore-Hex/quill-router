@@ -112,9 +112,12 @@ def test_every_sitemap_page_has_clean_search_metadata(test_settings: Settings) -
         if path.startswith(comparison_prefix) and "/vs/" in path:
             left_id, right_id = path[len(comparison_prefix):].split("/vs/", 1)
             # Featured pairs keep each publisher in the heading and title.
-            left_name, right_name = dashboard._comparison_heading_names(
-                dashboard.MODELS[left_id], dashboard.MODELS[right_id],
-            )
+            if left_id in dashboard.MODELS and right_id in dashboard.MODELS:
+                left_name, right_name = dashboard._comparison_heading_names(
+                    dashboard.MODELS[left_id], dashboard.MODELS[right_id],
+                )
+            else:
+                left_name, right_name = (mid.split("/", 1)[1] for mid in (left_id, right_id))
             identity = " ".join(f"{left_name} vs {right_name}".split())
             if not parser.title.startswith(identity):
                 issues.append(f"{path}: comparison title lost model identity")

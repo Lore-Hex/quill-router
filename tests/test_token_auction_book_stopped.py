@@ -2126,7 +2126,7 @@ def test_provider_and_console_portal_handle_stopped_book(
     """Provider turning an offer on while stopped gets 503 unavailable, pausing works, and portal treats BookStopped as unavailable."""
     settings = _make_settings(
         auction_enabled=True,
-        auction_selling_enabled=True,
+        auction_selling_providers="chutes",
         auction_database_url=pg_dsn,
         auction_database_schema=scratch_schema,
         auction_grades="advanced,professional,efficient",

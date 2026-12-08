@@ -738,7 +738,10 @@ class Settings(BaseSettings):
     auction_database_schema: str = "auction"
     auction_database_ca_pem: str | None = None
     auction_fee_bps: int = Field(default=550, ge=0, le=10_000)
-    auction_grades: str = "advanced,professional,efficient"
+    auction_grades: str = (
+        "advanced,professional,efficient,"
+        "advanced-open,professional-open,efficient-open"
+    )
     auction_index_max_age_days: int = Field(default=7, ge=1, le=365)
     auction_offered_grant_max_age_seconds: int = Field(
         default=180,
@@ -750,10 +753,10 @@ class Settings(BaseSettings):
     auction_overload_window_seconds: int = Field(default=300, ge=1, le=86_400)
     auction_overload_statuses: str = "401,402,403,404,408,429,500-599"
     auction_allowed_workspaces: str = ""
-    # Whether providers may create a Pool offer or turn one on. Apart from the
-    # list above, so that Pool can be open to every buyer before it is open to
-    # sellers: how Pool work is billed is agreed with each provider first.
-    auction_selling_enabled: bool = False
+    # The providers that may create a Pool offer or turn one on: slugs,
+    # separated by commas. Empty means none. A provider is listed once we pay it
+    # after the work is done, with Pool work left off that bill.
+    auction_selling_providers: str = ""
     gcp_project_id: str = "quill-cloud-proxy"
     spanner_instance_id: str | None = None
     spanner_database_id: str | None = None
@@ -3396,6 +3399,11 @@ class Settings(BaseSettings):
     @property
     def auction_allowed_workspace_ids(self) -> frozenset[str]:
         return parse_auction_allowed_workspaces(self.auction_allowed_workspaces)
+
+    @property
+    def auction_selling_provider_slugs(self) -> frozenset[str]:
+        slugs = (slug.strip() for slug in self.auction_selling_providers.split(","))
+        return frozenset(slug for slug in slugs if slug)
 
     @property
     def auction_docs_visible(self) -> bool:

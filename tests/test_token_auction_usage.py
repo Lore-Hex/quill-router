@@ -438,6 +438,35 @@ def test_build_buyer_generation_revealed_catalog_and_unknown_providers_without_s
     assert gen_unknown.usage_estimated is False
 
 
+@pytest.mark.parametrize(
+    ("grade", "expected_requested_model"),
+    [
+        ("advanced", "trustedrouter/advanced"),
+        ("professional", "trustedrouter/professional"),
+        ("efficient", "trustedrouter/efficient"),
+        ("advanced-open", "trustedrouter/advanced"),
+        ("professional-open", "trustedrouter/professional"),
+        ("efficient-open", "trustedrouter/efficient"),
+    ],
+)
+def test_build_buyer_generation_requested_model_uses_plain_grade(
+    grade: str,
+    expected_requested_model: str,
+) -> None:
+    order = _sample_order(grade=grade)
+    offer = _sample_offer(provider="deepinfra", reveal_provider=False)
+    grant = _sample_grant()
+    gen = build_buyer_generation(
+        book_id="0123456789ab",
+        order=order,
+        grant=grant,
+        offer=offer,
+        split=TokenSplit(input_tokens=100, output_tokens=50, cached_tokens=0),
+        charged_microdollars=500,
+    )
+    assert gen.requested_model == expected_requested_model
+
+
 def test_buyer_usage_recorder_estimated_fallback_vs_stored_split() -> None:
     store = InMemoryStore()
     order = _sample_order()

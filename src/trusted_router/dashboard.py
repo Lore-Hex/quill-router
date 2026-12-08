@@ -157,7 +157,13 @@ from trusted_router.provider_locations import (
     provider_model_locations,
 )
 from trusted_router.provider_precision import endpoint_precision_metadata
-from trusted_router.public_model_history import HISTORY_PAGES, model_history
+from trusted_router.public_model_history import (
+    HISTORY_PAGES,
+    SEARCH_VISIBLE_PAIRS,
+    model_history,
+    reviewed_history_pair,
+    visible_history_pairs,
+)
 from trusted_router.public_price_tiers import public_token_price_tiers
 from trusted_router.routing_candidates import cheap_candidate_models
 from trusted_router.seo_catalog import seo_catalog_evidence
@@ -5626,6 +5632,7 @@ def public_model_detail_html(settings: Settings, model_id: str) -> str | None:
             route_evidence=route_evidence,
             related_comparisons=related_comparisons,
             compare_chips=compare_chips,
+            history_pairs=visible_history_pairs(model.id),
             # Service/Offer JSON-LD. The page sells API access to a hosted
             # routing service, not a retail product with customer ratings.
             # Avoid Product schema so Search Console doesn't expect review
@@ -5786,7 +5793,8 @@ def public_model_compare_html(settings: Settings, left_id: str, right_id: str) -
 
 def public_model_compare_index_html(settings: Settings, *, page: int = 1) -> str | None:
     pairs = _model_comparison_pairs()
-    page_count = max(1, (len(pairs) + MODEL_COMPARE_PAGE_SIZE - 1) // MODEL_COMPARE_PAGE_SIZE)
+    history_pairs = visible_history_pairs()
+    page_count = max(1, (len(pairs) + len(history_pairs) + MODEL_COMPARE_PAGE_SIZE - 1) // MODEL_COMPARE_PAGE_SIZE)
     if page < 1 or page > page_count:
         return None
     start = (page - 1) * MODEL_COMPARE_PAGE_SIZE
@@ -5802,6 +5810,16 @@ def public_model_compare_index_html(settings: Settings, *, page: int = 1) -> str
         }
         for left, right in selected
     ]
+    history_start = max(0, start - len(pairs))
+    history_stop = max(0, start + MODEL_COMPARE_PAGE_SIZE - len(pairs))
+    for left_id, right_id in history_pairs[history_start:history_stop]:
+        rows.append({
+            "href": f"/compare/models/{left_id}/vs/{right_id}",
+            "label": f"{left_id} vs {right_id} (availability history)",
+            "left_id": left_id, "right_id": right_id,
+            "left_routes": len(endpoints_for_model(left_id)) if left_id in MODELS else 0,
+            "right_routes": len(endpoints_for_model(right_id)) if right_id in MODELS else 0,
+        })
     site_path = "/compare/models" if page == 1 else f"/compare/models/page/{page}"
     return (
         _env()
@@ -5911,10 +5929,7 @@ def public_model_history_html(settings: Settings, model_ids: tuple[str, ...]) ->
         return None
     if len(model_ids) == 2:
         left, right = model_ids
-        if not any(
-            source in HISTORY_PAGES and peer in HISTORY_PAGES[source]["compare"]
-            for source, peer in ((left, right), (right, left))
-        ):
+        if not reviewed_history_pair(left, right):
             return None
     for mid, history in histories.items():
         if not history and (mid not in MODELS or not is_publicly_listed(MODELS[mid]) or mid in META_MODEL_IDS):
@@ -5933,9 +5948,18 @@ def public_model_history_html(settings: Settings, model_ids: tuple[str, ...]) ->
             link for left in alternatives[0] for right in alternatives[1]
             if (link := canonical_model_comparison_path(left, right))
         })
+    featured = len(model_ids) == 2 and (model_ids[0], model_ids[1]) in SEARCH_VISIBLE_PAIRS
+    shared_providers: list[str] = []
+    if featured and all(histories.values()):
+        providers = [set(history.providers) for history in histories.values() if history]
+        shared_providers = sorted(providers[0] & providers[1])
+    current_models = {mid: MODELS[mid] for mid, history in histories.items() if not history}
     return _env().get_template("public/model_history.html").render(
+        featured=featured, current_models=current_models, shared_providers=shared_providers,
+        history_pairs=visible_history_pairs(model_ids[0]) if len(model_ids) == 1 else (),
+        preserve_title=featured,
         site_url=f"https://{settings.trusted_domain}{path}",
-        heading=heading, title=f"{heading} | Model availability history | TrustedRouter",
+        heading=heading, title=heading if featured else f"{heading} | Model availability history | TrustedRouter",
         description=(f"Historical provider availability for {heading}. See when routes left the catalog, "
                      "which providers served these requests, and where to check current API availability."),
         histories=histories, comparison_links=comparison_links, api_base_url=settings.api_base_url,
@@ -6056,12 +6080,14 @@ def sitemap_models_xml(settings: Settings) -> str:
 def sitemap_comparisons_xml(settings: Settings) -> str:
     domain = settings.trusted_domain
     pairs = _model_comparison_pairs()
-    page_count = max(1, (len(pairs) + MODEL_COMPARE_PAGE_SIZE - 1) // MODEL_COMPARE_PAGE_SIZE)
+    history_pairs = visible_history_pairs()
+    page_count = max(1, (len(pairs) + len(history_pairs) + MODEL_COMPARE_PAGE_SIZE - 1) // MODEL_COMPARE_PAGE_SIZE)
     paths: list[tuple[str, str, str]] = [
         (f"/compare/models/page/{page}", "weekly", "0.4") for page in range(2, page_count + 1)
     ]
     for left, right in pairs:
         paths.append((f"/compare/models/{left.id}/vs/{right.id}", "weekly", "0.5"))
+    paths.extend((f"/compare/models/{left}/vs/{right}", "monthly", "0.4") for left, right in history_pairs)
     return _sitemap_urlset(domain, paths)
 
 

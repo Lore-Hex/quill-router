@@ -2466,9 +2466,11 @@ role is lent only for the minutes between them.
    ```
 
    Proof: one line, `auction_schema.applied`, whose JSON says
-   `"schema":"auction"`, `"schema_created":true` and lists the three grades
+   `"schema":"auction"`, `"schema_created":true` and lists the six grades
    under `added_grades`. It also carries the book's identity as `book_id`,
-   twelve hexadecimal characters: write it down for step 6.
+   twelve hexadecimal characters: write it down for step 6. (If new grades are
+   later added to `TR_AUCTION_GRADES` before the schema job is rerun, the round
+   tick adds each missing configured grade before running its round.)
 
    ```bash
    gcloud logging read \
@@ -2601,10 +2603,21 @@ Going live lets orders in. Two things come first:
    what is already in the book: cancels, order status and the settling of
    granted work do not read it.
 
-   Posting an offer or turning one on needs the list and a switch of its own,
-   `TR_AUCTION_SELLING_ENABLED`, which no release sets: it is off. How Pool
-   work is billed is agreed with a provider before it sells. An offer that is
-   already on stays on.
+   Posting an offer or turning one on needs that list, access to the
+   provider's portal, and the provider's slug in a list of its own, the
+   secret `TR_AUCTION_SELLING_PROVIDERS` (slugs separated by commas, with no
+   spaces; unset means no provider sells). List a provider once we pay it
+   after the work is done, with Pool work left off that bill. Removing one
+   stops its new offers; an offer that is already on stays on until it is
+   paused. To stop all trading at once, see "Stopping".
+
+   ```bash
+   gh secret set TR_AUCTION_SELLING_PROVIDERS --repo Lore-Hex/quill-router \
+     --body '<provider slug>,<provider slug>'
+   ```
+
+   Proof: the next release's warm step logs `Pool deploy: selling on for` and
+   the number of listed providers.
 
    The public pages, `/docs/pool` for buyers and `/docs/pool/providers` for
    providers, are up while the service runs Pool, whoever the list names.
