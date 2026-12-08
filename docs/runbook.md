@@ -2219,9 +2219,9 @@ Pool's exchange is its own PostgreSQL database: Cloud SQL instance
 `exchange-pg`, database `exchange`, private address only, IAM logins. Which
 service and which account reach it is in the
 [design](design/token-auction.md) ("How it runs", "Where it runs"). This
-section is the operator's side: what a release deploys, the one-time first
-run, going live, stopping, and what to watch. Every command below is the
-operator's to run: no release and no job runs any of them.
+section covers what a release deploys, the one-time first run, going live,
+stopping, and what to watch. Each step below is a command and the proof
+that it worked. No release and no job runs any of these commands.
 
 ### What a release does
 
@@ -2239,7 +2239,8 @@ The jobs are in `us-central1`, the database's region, and run as the control
 service's account, the only identity with a login on the exchange:
 
 - `trusted-router-pool-schema` applies the schema. Nothing schedules it and
-  no release runs it: you run it by hand (5 minute limit).
+  no release runs it: only the command in "First run" executes it (5
+  minute limit).
 - `trusted-router-pool-round` runs one minute's round: started up to about
   20 seconds into a minute it runs at once, and later than that it waits
   for the next minute. It clears each grade, then lapses grants and drains
@@ -2247,8 +2248,9 @@ service's account, the only identity with a login on the exchange:
   limit).
 - `trusted-router-pool-round-every-minute` is the Cloud Scheduler job that
   starts the round job every minute. A release creates it paused and after
-  that never changes it, whatever its state: whether rounds run is your
-  `resume` and `pause` below and nothing else. To change its definition,
+  that never changes it, whatever its state: whether rounds run is
+  decided by the `resume` and `pause` commands below and by nothing else.
+  To change its definition,
   delete it; the next release recreates it, paused. The cadence is one run
   a minute and one round per grade per calendar minute, and the database
   enforces the second: the book refuses another round for a grade inside
@@ -2260,7 +2262,10 @@ A release creates the schedule in steps, because Cloud Scheduler cannot
 create a job paused: at a once-a-year cadence first (`0 0 1 1 *`), then
 paused, and only then at every minute. A release that could not finish
 says what it left. Usually that is the schedule at the once-a-year cadence,
-and the next release finishes it. Two cases need you:
+and the next release finishes it. That cadence does fire, once: a schedule
+left `ENABLED` at it starts one round at 00:00 UTC on 1 January, so pause it
+(the command under "Stopping") rather than leave it. Two cases need a
+command:
 
 - The message says the schedule is in a state a release cannot finish
   (`UPDATE_FAILED`, which a failed update leaves and from which a pause is
@@ -2272,9 +2277,13 @@ and the next release finishes it. Two cases need you:
     --project=quill-cloud-proxy --location=us-central1
   ```
 
+  Proof: after the next release, the `describe` in step 2 of "First run"
+  prints `PAUSED` and `* * * * *`.
+
 - A line starts with `CRITICAL:`. The schedule may be running every minute
-  without you having resumed it. Pause it with the command under
-  "Stopping" below, and if the pause is refused, delete it as above.
+  without having been resumed. Pause it with the command under
+  "Stopping" below, which has its proof, and if the pause is refused,
+  delete it as above.
 
 A run that starts late waits for the next minute, and a slow one can run
 into the next, so two executions can be alive at once. Nothing prevents
@@ -2512,14 +2521,22 @@ step 1, check that the image has a setting for the list in
    release refuses to deploy: to the service an absent list means everyone,
    so a list that failed to arrive must not pass for a decision.
 
+   Proof: the secret is listed with the time it was set (its value is never
+   shown):
+
+   ```bash
+   gh secret list --repo Lore-Hex/quill-router
+   ```
+
 2. Switch the service on and let one release run:
 
    ```bash
    gh variable set TR_POOL_DEPLOY --repo Lore-Hex/quill-router --body 1
    ```
 
-   The warm step's log says which it deployed: live for the listed
-   workspaces, with their number, or live for every workspace.
+   Proof: the release's warm step logs which it deployed, on a line that
+   starts `Pool deploy: live for`: the number of listed workspaces, or
+   every workspace.
 
 3. Start the rounds:
 
@@ -2528,10 +2545,55 @@ step 1, check that the image has a setting for the list in
      --project=quill-cloud-proxy --location=us-central1
    ```
 
+   Proof: the `describe` in step 2 of "First run" prints `ENABLED` and
+   `* * * * *`, and within two minutes the round job logs an
+   `auction_tick.report` line (read it as in step 4 of "First run", with
+   the job name `trusted-router-pool-round` and the text
+   `"auction_tick."`).
+
    An order placed between steps 2 and 3 waits with no hold taken. The
    first run after the resume takes its hold (a run does its ledger work
    after its matching), so it can be matched from the next run, a minute
    later.
+
+4. After the first test pause of an offer, do the two proofs under "The
+   pause email" below.
+
+### The pause email
+
+When a provider's offer is paused, the provider is told by email. The
+service that answers the gateway does not send that email: it is not given
+the mail credentials. The round job sends it, in a step that sends the
+notices that are waiting. That step is not on this branch; it arrives with
+the order routes.
+
+A paused offer shows as paused in the provider portal whether or not the
+email could be sent. The portal is the record, and the email is only a
+notice: a provider who got no email has still been paused, and can see it.
+
+The round job is given what the control service's own sender needs, the
+way the service gets it:
+
+- the mail account's two keys, as Secret Manager bindings:
+  `TR_AWS_ACCESS_KEY_ID` from `trustedrouter-aws-access-key-id` and
+  `TR_AWS_SECRET_ACCESS_KEY` from `trustedrouter-aws-secret-access-key`,
+  each bound only if the secret exists;
+- `TR_AWS_REGION` and the `TR_SES_` settings, with the values
+  `scripts/deploy/rollout.sh` gives the service.
+
+The job runs as the control service's account, which reads those two
+secrets for the service today, so nothing new is granted. If either secret
+is absent, the release's "Deploy the Pool jobs (opt-in)" step says which,
+and the job sends no mail until a release finds both.
+
+Proof, after the first test pause:
+
+- The provider's email arrived.
+- The round job logged its line for a sent email. The name of that line
+  comes with the change that adds the step and is not known here yet:
+  write it into this list when that change lands, and until then read the
+  round job's log around the pause (as in step 4 of the first run, with
+  the job name `trusted-router-pool-round` and no search text).
 
 ### Stopping
 
@@ -2541,6 +2603,9 @@ To stop the rounds, now:
 gcloud scheduler jobs pause trusted-router-pool-round-every-minute \
   --project=quill-cloud-proxy --location=us-central1
 ```
+
+Proof: the `describe` in step 2 of "First run" prints `PAUSED` and
+`* * * * *`.
 
 No release undoes this. An execution already started finishes its round
 (at most 150 seconds). While the schedule is paused nothing does a round's
@@ -2569,14 +2634,16 @@ so the first run after `resume` carries on where the last one stopped.
 
 Pausing is the stop for when the rounds themselves are the problem. To close
 Pool to new orders and let it run down, set `TR_POOL_DEPLOY` back to `dark`,
-release, and leave the schedule running: rounds keep expiring orders at
+release (proof: the release's warm step logs
+`Pool deploy: dark (settings passed, Pool closed)`), and leave the schedule
+running: rounds keep expiring orders at
 their deadlines and, as their granted work finishes or lapses, returning
 what is left of their holds.
 
 To stop everything, do both: `dark`, a release, and once the book has run
 down, the pause. Setting the variable to `0` afterwards takes Pool's
 settings off the service at the next release; no release removes the jobs
-or the schedule, which stay as you left them (delete them by hand with
+or the schedule, which stay as they were left (delete them with
 `gcloud run jobs delete` and `gcloud scheduler jobs delete` if they are to
 go).
 
@@ -2592,11 +2659,16 @@ gcloud scheduler jobs pause trusted-router-pool-round-every-minute \
   --project=quill-cloud-proxy --location=us-central1
 ```
 
-and close the service to orders, then let one release run:
+Proof: the `describe` in step 2 of "First run" prints `PAUSED`.
+
+Then close the service to orders, and let one release run:
 
 ```bash
 gh variable set TR_POOL_DEPLOY --repo Lore-Hex/quill-router --body dark
 ```
+
+Proof: the release's warm step logs
+`Pool deploy: dark (settings passed, Pool closed)`.
 
 The service takes orders until that release has finished, so the restore
 waits for it. (`0` closes the service as well; `dark` keeps the jobs on
@@ -2625,8 +2697,9 @@ nothing, and none of this applies.
   newest one is older than 11 minutes: the schedule is not running the job,
   or every run is failing. A heartbeat is stamped with the start of its
   five-minute window, so the page comes some 6 to 11 minutes after the last
-  good run. That includes a schedule you paused yourself: after the first
-  recorded heartbeat, a pause longer than that pages until you resume. The
+  good run. That includes a schedule paused on purpose: after the first
+  recorded heartbeat, a pause longer than that pages until the schedule is
+  resumed. The
   heartbeat says the job ran; it does not say that every instruction was
   applied.
 - **Failed executions.**
@@ -2685,12 +2758,14 @@ nothing, and none of this applies.
 One alert is written, on the pattern of
 `scripts/deploy/gateway_reliability.sh` (one policy file each under
 `scripts/deploy/gateway-alerts/`, applied by the "Configure Gateway
-Reliability Alerts" workflow, which only you start):
+Reliability Alerts" workflow, which no release starts):
 `scripts/deploy/gateway-alerts/pool-ledger-order-error.yaml` fires on any
 `auction_ledger.order_error` line of the round job, that is on
 `order_errors` above zero and on the same exception raised with an
-instruction in hand. It pages only once that workflow has been run with
-`--apply` since the file landed. Still owed: a failed execution of the
+instruction in hand. It pages only once that workflow has been run since
+the file landed (its `confirmation` input must be `APPLY`; it then runs
+`scripts/deploy/gateway_reliability.sh --apply`). Still owed: a failed
+execution of the
 round job; `auction_tick.report` at ERROR; `"failed"` above zero in the
 report's `ledger` part minute after minute; the other lines that need a
 person; and, once the exchange reports it, the age of the oldest unapplied

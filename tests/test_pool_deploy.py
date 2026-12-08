@@ -17,6 +17,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -63,6 +64,30 @@ ROUND_JOB = "trusted-router-pool-round"
 ROUND_SCHEDULE = "trusted-router-pool-round-every-minute"
 PLACEHOLDER_CADENCE = "0 0 1 1 *"
 REAL_CADENCE = "* * * * *"
+
+SCHEMA_SECRETS = "TR_SENTRY_DSN=trustedrouter-sentry-dsn:latest"
+AWS_ACCESS_KEY_SECRET = "trustedrouter-aws-access-key-id"  # noqa: S105 - Secret Manager resource name
+AWS_SECRET_KEY_SECRET = "trustedrouter-aws-secret-access-key"  # noqa: S105 - Secret Manager resource name
+ROUND_ALL_SECRETS = (
+    f"{SCHEMA_SECRETS},"
+    f"TR_AWS_ACCESS_KEY_ID={AWS_ACCESS_KEY_SECRET}:latest,"
+    f"TR_AWS_SECRET_ACCESS_KEY={AWS_SECRET_KEY_SECRET}:latest"
+)
+EXPECTED_ROUND_EMAIL_ENV: dict[str, str] = {
+    "TR_AWS_REGION": "us-east-1",
+    "TR_SES_FROM_EMAIL": "hello@account.trustedrouter.com",
+    "TR_SES_FROM_NAME": "TrustedRouter",
+    "TR_SES_CONFIGURATION_SET": "trustedrouter-account",
+    "TR_SES_AUTH_FROM_EMAIL": "verify@auth.trustedrouter.com",
+    "TR_SES_AUTH_FROM_NAME": "TrustedRouter",
+    "TR_SES_AUTH_CONFIGURATION_SET": "trustedrouter-auth",
+    "TR_SES_ALERT_FROM_EMAIL": "alerts@alerts.trustedrouter.com",
+    "TR_SES_ALERT_FROM_NAME": "TrustedRouter Alerts",
+    "TR_SES_ALERT_CONFIGURATION_SET": "trustedrouter-alerts",
+    "TR_SES_NOTICES_FROM_EMAIL": "notices@notices.trustedrouter.com",
+    "TR_SES_NOTICES_FROM_NAME": "TrustedRouter",
+    "TR_SES_NOTICES_CONFIGURATION_SET": "trustedrouter-notices",
+}
 
 # The rollout fixture as the harness defines it. A test patches the table
 # more than once, and each patch must start from this one, not from the
@@ -237,6 +262,27 @@ def main() -> int:
             print("ERROR: fake SQL document missing", file=sys.stderr)
             return 1
         sys.stdout.write(doc_text)
+        return 0
+
+    if len(args) >= 2 and args[:2] == ["secrets", "list"]:
+        if os.environ.get("POOL_FAKE_SECRETS_LIST_FAIL") == "1":
+            print("FAKE-SECRETS-LIST-STDOUT-SENTINEL")
+            print(
+                "ERROR: PERMISSION_DENIED: secretmanager.secrets.list FAKE-SECRETS-LIST-STDERR-SENTINEL",
+                file=sys.stderr,
+            )
+            return 1
+        raw_secrets = os.environ.get("POOL_FAKE_SECRETS_LIST")
+        if raw_secrets is None:
+            names = [
+                "trustedrouter-sentry-dsn",
+                "trustedrouter-aws-access-key-id",
+                "trustedrouter-aws-secret-access-key",
+            ]
+        else:
+            names = [line for line in raw_secrets.splitlines() if line]
+        for secret_name in names:
+            print(secret_name)
         return 0
 
     if len(args) >= 4 and args[:3] == ["run", "services", "describe"]:
@@ -528,6 +574,8 @@ def _run_pool_jobs(
     log_http: str | None = None,
     env_log_file: Path | None = None,
     seeded_job_env: str | None = None,
+    secrets_list: tuple[str, ...] | None = None,
+    secrets_list_fail: bool = False,
 ) -> tuple[HarnessRun, Path]:
     if state_dir is None:
         state_dir = tmp_path / "state"
@@ -574,6 +622,10 @@ def _run_pool_jobs(
         extra_env["POOL_FAKE_ENV_LOG"] = str(env_log_file)
     if seeded_job_env is not None:
         extra_env["POOL_FAKE_JOB_ENV"] = seeded_job_env
+    if secrets_list is not None:
+        extra_env["POOL_FAKE_SECRETS_LIST"] = "\n".join(secrets_list)
+    if secrets_list_fail:
+        extra_env["POOL_FAKE_SECRETS_LIST_FAIL"] = "1"
     return harness.run(POOL_JOBS_SCRIPT, extra_env=extra_env), state_dir
 
 
@@ -714,6 +766,13 @@ def test_t3_pool_jobs_first_armed_release_creates_jobs_and_paused_schedule(
     (image_call,) = _gcloud_calls(run, "artifacts", "docker", "images", "describe")
     assert image_call[7:] == [SYNTHETIC_IMAGE]
 
+    # One Secret Manager inventory list happens after the Cloud SQL read and before any run jobs call.
+    (secrets_call,) = _gcloud_calls(run, "secrets", "list")
+    assert _flag_value(secrets_call, "--format") == "value(name)"
+    (sql_call,) = _gcloud_calls(run, "sql", "instances", "describe")
+    first_job_call = _gcloud_calls(run, "run", "jobs")[0]
+    assert run.calls.index(sql_call) < run.calls.index(secrets_call) < run.calls.index(first_job_call)
+
     # Both jobs created with exact flags and environments.
     (schema_create,) = _gcloud_calls(run, "run", "jobs", "create", SCHEMA_JOB)
     (round_create,) = _gcloud_calls(run, "run", "jobs", "create", ROUND_JOB)
@@ -739,13 +798,14 @@ def test_t3_pool_jobs_first_armed_release_creates_jobs_and_paused_schedule(
         "TR_AUCTION_DATABASE_CA_PEM",
     }
 
-    for call, expected_args, expected_timeout, extra_env in (
-        (schema_create, "-m,trusted_router.token_auction.schema_cli", "5m", {}),
+    for call, expected_args, expected_timeout, expected_secrets, extra_env in (
+        (schema_create, "-m,trusted_router.token_auction.schema_cli", "5m", SCHEMA_SECRETS, {}),
         (
             round_create,
             "-m,trusted_router.token_auction.tick_cli,--budget-seconds,40",
             "150s",
-            {"TR_OPERATIONAL_ANALYTICS_OUTBOX_ENABLED": "true"},
+            ROUND_ALL_SECRETS,
+            {"TR_OPERATIONAL_ANALYTICS_OUTBOX_ENABLED": "true", **EXPECTED_ROUND_EMAIL_ENV},
         ),
     ):
         assert _flag_value(call, "--region") == "us-central1"
@@ -757,7 +817,7 @@ def test_t3_pool_jobs_first_armed_release_creates_jobs_and_paused_schedule(
         assert _flag_value(call, "--network") == "default"
         assert _flag_value(call, "--subnet") == "default"
         assert _flag_value(call, "--vpc-egress") == "private-ranges-only"
-        assert _flag_value(call, "--set-secrets") == "TR_SENTRY_DSN=trustedrouter-sentry-dsn:latest"
+        assert _flag_value(call, "--set-secrets") == expected_secrets
         assert _flag_value(call, "--max-retries") == "0"
         assert _flag_value(call, "--task-timeout") == expected_timeout
         assert _flag_value(call, "--cpu") == "1"
@@ -787,9 +847,15 @@ def test_t3_pool_jobs_first_armed_release_creates_jobs_and_paused_schedule(
             for key, value in env.items():
                 isolated.setenv(key, value)
             isolated.setenv("TR_SENTRY_DSN", "https://key@example.invalid/1")
+            if call is round_create:
+                isolated.setenv("TR_AWS_ACCESS_KEY_ID", "test-access-key")
+                isolated.setenv("TR_AWS_SECRET_ACCESS_KEY", "test-secret-key")
             settings = Settings(_env_file=None)  # type: ignore[call-arg]
         assert settings.auction_enabled is True
         assert settings.auction_database_auth == "gcp-iam"
+        if call is round_create:
+            assert settings.ses_enabled is True
+            assert settings.ses_alert_from_name == "TrustedRouter Alerts"
 
     # Only the round job gets the scheduler invoker IAM binding.
     iam_calls = _gcloud_calls(run, "run", "jobs", "add-iam-policy-binding")
@@ -1249,6 +1315,7 @@ def test_a6b_placeholder_update_failed_repair_leaves_update_failed_exits_with_de
             "describe",
             "describe",
             "describe",
+            "pause",
         ]
         assert _flag_value(sched_calls[1], "--schedule") == PLACEHOLDER_CADENCE
         assert not any(REAL_CADENCE in arg for call in run.calls for arg in call)
@@ -1276,7 +1343,7 @@ def test_a6c_placeholder_update_failed_repair_update_call_fails_exits_with_delet
     )
     assert run.returncode == 1
     sched_calls = _gcloud_calls(run, "scheduler", "jobs")
-    assert [call[5] for call in sched_calls] == ["describe", "update"]
+    assert [call[5] for call in sched_calls] == ["describe", "update", "pause"]
     assert _flag_value(sched_calls[1], "--schedule") == PLACEHOLDER_CADENCE
     assert not any(REAL_CADENCE in arg for call in run.calls for arg in call)
     assert _read_fake_scheduler(state_dir) == ("UPDATE_FAILED", PLACEHOLDER_CADENCE)
@@ -1287,6 +1354,76 @@ def test_a6c_placeholder_update_failed_repair_update_call_fails_exits_with_delet
         f"gcloud --project {SYNTHETIC_PROJECT} scheduler jobs delete "
         f"{ROUND_SCHEDULE} --location=us-central1"
     ) in error_lines[0]
+    assert "next release will finish" not in run.stdout + run.stderr
+    _assert_no_forbidden_scheduler_actions(run)
+
+
+def test_r1b_repair_placeholder_readbacks_fail_after_enabling_pauses_and_exits(
+    pool_jobs_harness: DeployScriptHarness,
+    tmp_path: Path,
+) -> None:
+    expected_delete = (
+        f"gcloud --project {SYNTHETIC_PROJECT} scheduler jobs delete "
+        f"{ROUND_SCHEDULE} --location=us-central1"
+    )
+    run, state_dir = _run_pool_jobs(
+        pool_jobs_harness,
+        tmp_path,
+        mode="dark",
+        existing_jobs=(SCHEMA_JOB, ROUND_JOB),
+        scheduler_state="UPDATE_FAILED",
+        scheduler_cadence=PLACEHOLDER_CADENCE,
+        describe_fail_after_update=True,
+    )
+    assert run.returncode == 1
+    sched_calls = _gcloud_calls(run, "scheduler", "jobs")
+    assert [call[5] for call in sched_calls] == [
+        "describe",
+        "update",
+        "describe",
+        "describe",
+        "describe",
+        "pause",
+    ]
+    assert _flag_value(sched_calls[1], "--schedule") == PLACEHOLDER_CADENCE
+    assert not any(REAL_CADENCE in arg for call in run.calls for arg in call)
+    assert _read_fake_scheduler(state_dir) == ("PAUSED", PLACEHOLDER_CADENCE)
+    error_lines = [line for line in run.stderr.splitlines() if line.startswith("ERROR:")]
+    assert len(error_lines) == 1, run.stderr
+    assert "UPDATE_FAILED" in error_lines[0]
+    assert expected_delete in error_lines[0]
+    assert "next release will finish" not in run.stdout + run.stderr
+    _assert_no_forbidden_scheduler_actions(run)
+
+
+def test_r1b_repair_placeholder_update_fails_after_apply_leaving_enabled_pauses_and_exits(
+    pool_jobs_harness: DeployScriptHarness,
+    tmp_path: Path,
+) -> None:
+    expected_delete = (
+        f"gcloud --project {SYNTHETIC_PROJECT} scheduler jobs delete "
+        f"{ROUND_SCHEDULE} --location=us-central1"
+    )
+    run, state_dir = _run_pool_jobs(
+        pool_jobs_harness,
+        tmp_path,
+        mode="dark",
+        existing_jobs=(SCHEMA_JOB, ROUND_JOB),
+        scheduler_state="UPDATE_FAILED",
+        scheduler_cadence=PLACEHOLDER_CADENCE,
+        update_resumes=True,
+        update_fail="after-apply",
+    )
+    assert run.returncode == 1
+    sched_calls = _gcloud_calls(run, "scheduler", "jobs")
+    assert [call[5] for call in sched_calls] == ["describe", "update", "pause"]
+    assert _flag_value(sched_calls[1], "--schedule") == PLACEHOLDER_CADENCE
+    assert not any(REAL_CADENCE in arg for call in run.calls for arg in call)
+    assert _read_fake_scheduler(state_dir) == ("PAUSED", PLACEHOLDER_CADENCE)
+    error_lines = [line for line in run.stderr.splitlines() if line.startswith("ERROR:")]
+    assert len(error_lines) == 1, run.stderr
+    assert "UPDATE_FAILED" in error_lines[0]
+    assert expected_delete in error_lines[0]
     assert "next release will finish" not in run.stdout + run.stderr
     _assert_no_forbidden_scheduler_actions(run)
 
@@ -1551,13 +1688,15 @@ def _assert_only_reads_before_refusal(
     *,
     sql_reads: int,
     image_checks: int = 0,
+    secret_lists: int = 0,
 ) -> None:
     """A refused release ran nothing but the reads that precede the refusal.
 
     The only calls on record may be: one project lookup from sourcing _lib.sh,
     then the image lookup when the script got that far, then the Cloud SQL
-    instance reads (with sleep pauses ignored), in that exact order and
-    nothing else at all.
+    instance reads (with sleep pauses ignored), then the Secret Manager list
+    read when the script got that far, in that exact order and nothing else
+    at all.
     """
     kinds: list[tuple[str, ...]] = []
     for call in run.calls:
@@ -1570,11 +1709,14 @@ def _assert_only_reads_before_refusal(
             kinds.append(("artifacts", "docker", "images", "describe"))
         elif call[3:6] == ["sql", "instances", "describe"]:
             kinds.append(("sql", "instances", "describe"))
+        elif call[3:5] == ["secrets", "list"]:
+            kinds.append(("secrets", "list"))
         else:
             raise AssertionError(f"unexpected command before refusal: {call}")
     expected: list[tuple[str, ...]] = [("projects", "describe")]
     expected += [("artifacts", "docker", "images", "describe")] * image_checks
     expected += [("sql", "instances", "describe")] * sql_reads
+    expected += [("secrets", "list")] * secret_lists
     assert kinds == expected, run.calls
 
 
@@ -2157,6 +2299,211 @@ def test_t17_orchestrator_executes_pool_preflight_and_jobs_in_order(
     assert "synthetic.sh" not in jobs_fail_phases
 
 
+_WARM_STEP_GCLOUD_STUB = r"""#!/usr/bin/env python3
+import sys
+
+
+def option_value(argv: list[str], name: str) -> str | None:
+    prefix = f"{name}="
+    for idx, arg in enumerate(argv):
+        if arg.startswith(prefix):
+            return arg[len(prefix):]
+        if arg == name and idx + 1 < len(argv):
+            return argv[idx + 1]
+    return None
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if len(args) >= 4 and args[:3] == ["run", "services", "describe"]:
+        service = args[3]
+        region = option_value(args, "--region")
+        if not region:
+            print("ERROR: missing --region", file=sys.stderr)
+            return 1
+        print(f"{service}-rev-{region}")
+        return 0
+    print(f"ERROR: unexpected gcloud command: {' '.join(args)}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"""
+
+
+_WARM_STEP_ROLLOUT_STUB = r"""#!/usr/bin/env bash
+set -euo pipefail
+python3 - "$WARM_ROLLOUT_RECORD" <<'PY'
+import fcntl
+import json
+import os
+import sys
+
+record = {
+    "TR_DEPLOY_TARGET_REGIONS": os.environ.get("TR_DEPLOY_TARGET_REGIONS"),
+    "TR_DEPLOY_NO_TRAFFIC": os.environ.get("TR_DEPLOY_NO_TRAFFIC"),
+    "TR_DEPLOY_RECONCILE_LB": os.environ.get("TR_DEPLOY_RECONCILE_LB"),
+    "TR_POOL_DEPLOY": os.environ.get("TR_POOL_DEPLOY"),
+    "TR_AUCTION_ALLOWED_WORKSPACES": os.environ.get("TR_AUCTION_ALLOWED_WORKSPACES"),
+    "IMAGE_TAG": os.environ.get("IMAGE_TAG"),
+}
+with open(sys.argv[1], "a", encoding="utf-8") as handle:
+    fcntl.flock(handle, fcntl.LOCK_EX)
+    handle.write(json.dumps(record, sort_keys=True) + "\n")
+    handle.flush()
+PY
+exit "${WARM_ROLLOUT_RC:-0}"
+"""
+
+
+def _wait_for_warm_status_files(
+    runner_temp: Path,
+    regions: list[str],
+    *,
+    timeout: float = 30.0,
+) -> dict[str, str]:
+    status_paths = {region: runner_temp / f"warmup-status-{region}" for region in regions}
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if all(path.is_file() for path in status_paths.values()):
+            break
+        time.sleep(0.05)
+    missing = [region for region, path in status_paths.items() if not path.is_file()]
+    assert not missing, f"timed out waiting for warm status files: {missing}"
+    return {region: path.read_text(encoding="utf-8").strip() for region, path in status_paths.items()}
+
+
+def test_r4_workflow_warm_all_step_executes_rollout_with_pool_env(
+    tmp_path: Path,
+) -> None:
+    """Execute the workflow's parallel-warm run block to prove rollout.sh runs with Pool env."""
+    workflow = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
+    step_name = "Warm all four regions in parallel (no traffic)"
+    matches = [
+        (job_name, job, step)
+        for job_name, job in workflow["jobs"].items()
+        for step in job.get("steps", [])
+        if isinstance(step, dict) and step.get("name") == step_name
+    ]
+    assert len(matches) == 1, [job_name for job_name, _, _ in matches]
+    job_name, job, step = matches[0]
+    assert job_name == "deploy"
+
+    step_env = step["env"]
+    assert step_env["TR_POOL_DEPLOY"] == "${{ vars.TR_POOL_DEPLOY || '0' }}"
+    assert (
+        step_env["TR_AUCTION_ALLOWED_WORKSPACES"]
+        == "${{ secrets.TR_AUCTION_ALLOWED_WORKSPACES || '' }}"
+    )
+    assert "IMAGE_TAG" in step_env
+
+    step_run = step["run"]
+    regions_match = re.search(r"^\s*regions=\(([^)]+)\)\s*$", step_run, flags=re.M)
+    assert regions_match is not None, step_run
+    regions = regions_match.group(1).split()
+    assert len(regions) == 4, regions
+    primary_region = regions[0]
+    assert primary_region == "us-central1"
+
+    harness = DeployScriptHarness(tmp_path / "warm-step-harness")
+    harness.write_script("scripts/deploy/rollout.sh", _WARM_STEP_ROLLOUT_STUB)
+    fake_gcloud = harness.bin / "gcloud"
+    fake_gcloud.write_text(_WARM_STEP_GCLOUD_STUB, encoding="utf-8")
+    fake_gcloud.chmod(0o755)
+    step_script = harness.write_script(
+        "scripts/deploy/_test_warm_all_step.sh",
+        "#!/usr/bin/env bash\n" + step_run,
+    )
+
+    test_allow_list = "ws-alpha,ws-beta"
+    supplied_step_env = {
+        "IMAGE_TAG": "abc1234",
+        "TR_TRUST_STRIPE_ACCOUNT_ID": "",
+        "TR_POOL_DEPLOY": "dark",
+        "TR_AUCTION_ALLOWED_WORKSPACES": test_allow_list,
+    }
+    service = str(job["env"]["SERVICE"])
+    project_id = str(job["env"]["PROJECT_ID"])
+    base_env = {
+        **{key: supplied_step_env[key] for key in step_env if key in supplied_step_env},
+        "SERVICE": service,
+        "PROJECT_ID": project_id,
+    }
+
+    happy_dir = tmp_path / "happy"
+    happy_runner_temp = happy_dir / "runner-temp"
+    happy_runner_temp.mkdir(parents=True)
+    happy_github_output = happy_dir / "github-output"
+    happy_github_output.write_text("", encoding="utf-8")
+    happy_record = happy_dir / "rollout-record.jsonl"
+
+    happy_run = harness.run(
+        step_script,
+        extra_env={
+            **base_env,
+            "RUNNER_TEMP": str(happy_runner_temp),
+            "GITHUB_OUTPUT": str(happy_github_output),
+            "WARM_ROLLOUT_RECORD": str(happy_record),
+            "WARM_ROLLOUT_RC": "0",
+        },
+    )
+    assert happy_run.returncode == 0, summarise(happy_run)
+    happy_statuses = _wait_for_warm_status_files(happy_runner_temp, regions)
+    assert happy_statuses == {region: "0" for region in regions}
+
+    records = [
+        json.loads(line)
+        for line in happy_record.read_text(encoding="utf-8").splitlines()
+        if line
+    ]
+    assert len(records) == len(regions), records
+    by_region = {rec["TR_DEPLOY_TARGET_REGIONS"]: rec for rec in records}
+    assert set(by_region) == set(regions), records
+    for region in regions:
+        rec = by_region[region]
+        assert rec["TR_POOL_DEPLOY"] == "dark"
+        assert rec["TR_AUCTION_ALLOWED_WORKSPACES"] == test_allow_list
+        assert rec["TR_DEPLOY_NO_TRAFFIC"] == "1"
+        assert rec["TR_DEPLOY_RECONCILE_LB"] == ("1" if region == primary_region else "0")
+        assert rec["IMAGE_TAG"] == "abc1234"
+
+    outputs = dict(
+        line.split("=", 1)
+        for line in happy_github_output.read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    assert outputs["us_central1_revision"] == f"{service}-rev-{primary_region}"
+
+    fail_dir = tmp_path / "fail"
+    fail_runner_temp = fail_dir / "runner-temp"
+    fail_runner_temp.mkdir(parents=True)
+    fail_github_output = fail_dir / "github-output"
+    fail_github_output.write_text("", encoding="utf-8")
+    fail_record = fail_dir / "rollout-record.jsonl"
+
+    fail_run = harness.run(
+        step_script,
+        extra_env={
+            **base_env,
+            "RUNNER_TEMP": str(fail_runner_temp),
+            "GITHUB_OUTPUT": str(fail_github_output),
+            "WARM_ROLLOUT_RECORD": str(fail_record),
+            "WARM_ROLLOUT_RC": "1",
+        },
+    )
+    assert fail_run.returncode != 0
+    fail_statuses = _wait_for_warm_status_files(fail_runner_temp, regions)
+    assert fail_statuses == {region: "1" for region in regions}
+    assert "us_central1_revision=" not in fail_github_output.read_text(encoding="utf-8")
+    fail_records = [
+        json.loads(line)
+        for line in fail_record.read_text(encoding="utf-8").splitlines()
+        if line
+    ]
+    assert len(fail_records) == len(regions), fail_records
+
+
 def test_t9_parser_reason_repeats_only_the_single_refusal_line(
     rollout_harness: DeployScriptHarness,
 ) -> None:
@@ -2630,6 +2977,24 @@ def test_t19_runbook_pool_section_matches_code_and_deploy_scripts() -> None:
     assert said_to_be_ledger_fields <= set(quoted_names), sorted(said_to_be_ledger_fields - set(quoted_names))
     assert said_to_be_ledger_fields <= ledger_keys, sorted(said_to_be_ledger_fields - ledger_keys)
 
+    # A release's own log lines that the section quotes as proofs are lines
+    # the scripts write, and the secrets it names are the ones the round job
+    # is given.
+    rollout_text = (ROOT / ROLLOUT_SCRIPT).read_text(encoding="utf-8")
+    quoted_release_lines = [token for token in inline_tokens if token.startswith("Pool deploy:")]
+    assert "Pool deploy: dark (settings passed, Pool closed)" in quoted_release_lines
+    for quoted_line in quoted_release_lines:
+        assert f'log "{quoted_line}' in rollout_text, quoted_line
+    jobs_text = (ROOT / POOL_JOBS_SCRIPT).read_text(encoding="utf-8")
+    named_secrets = sorted({token for token in inline_tokens if token.startswith("trustedrouter-aws-")})
+    assert named_secrets == sorted([AWS_ACCESS_KEY_SECRET, AWS_SECRET_KEY_SECRET])
+    for secret_name, setting_name in (
+        (AWS_ACCESS_KEY_SECRET, "TR_AWS_ACCESS_KEY_ID"),
+        (AWS_SECRET_KEY_SECRET, "TR_AWS_SECRET_ACCESS_KEY"),
+    ):
+        assert f"`{setting_name}`" in section
+        assert f'"{setting_name}={secret_name}:latest"' in jobs_text
+
     settings_text = (ROOT / POOL_SETTINGS_SCRIPT).read_text(encoding="utf-8")
     defined_pool_names = set(
         re.findall(r'^POOL_[A-Z_]+="(trusted-router-pool-[a-z0-9-]+)"', settings_text, flags=re.M)
@@ -3010,6 +3375,7 @@ def test_b4a_preflight_and_jobs_armed_disable_gcloud_http_logging(
         _assert_no_pool_values_leaked(combined)
         entries = _read_env_log(env_log)
         assert entries, summarise(run)
+        assert sum(1 for _, cmd in entries if cmd[:3] == ["gcloud", "secrets", "list"]) == 1, entries
         assert all(value == "false" for value, _ in entries), entries
 
 
@@ -3237,3 +3603,257 @@ def test_b4c_sourcing_pool_settings_alone_does_not_change_http_logging(
     assert helper_run.calls == []
     assert helper_run.stderr == ""
     assert helper_run.stdout == "false\n"
+
+
+# -- E1-E5: round job e-mail sender settings and Secret Manager bindings -----------
+
+
+def _extract_literal_email_env_map(script_path: Path) -> dict[str, str]:
+    """Parse literal `"TR_AWS_REGION=..."` and `"TR_SES_...=..."` lines from a deploy script."""
+    result: dict[str, str] = {}
+    literal_pattern = re.compile(
+        r'^\s*"(TR_AWS_REGION|TR_SES_[A-Z0-9_]+)=([^"$`\\]*)"\s*(?:#.*)?$'
+    )
+    any_assign_pattern = re.compile(r"\b(?:TR_AWS_REGION|TR_SES_[A-Z0-9_]+)=")
+    for line in script_path.read_text(encoding="utf-8").splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("#"):
+            continue
+        match = literal_pattern.match(line)
+        if match is not None:
+            name, value = match.group(1), match.group(2)
+            assert name not in result, f"duplicate {name} in {script_path}"
+            result[name] = value
+            continue
+        code_part = stripped.split("#", 1)[0]
+        assert not any_assign_pattern.search(code_part), (
+            f"unparsed email env line in {script_path}: {line!r}"
+        )
+    return result
+
+
+@pytest.mark.parametrize("mode", ["dark", "1"])
+@pytest.mark.parametrize("existing", [False, True], ids=["create", "update"])
+def test_e_round_job_email_secrets_bound_for_round_only_across_modes_and_mutations(
+    pool_jobs_harness: DeployScriptHarness,
+    tmp_path: Path,
+    mode: str,
+    existing: bool,
+) -> None:
+    run, _ = _run_pool_jobs(
+        pool_jobs_harness,
+        tmp_path,
+        mode=mode,
+        existing_jobs=(SCHEMA_JOB, ROUND_JOB) if existing else (),
+        scheduler_state="PAUSED" if existing else None,
+        scheduler_cadence=REAL_CADENCE if existing else None,
+    )
+    assert run.returncode == 0, summarise(run)
+
+    (secrets_call,) = _gcloud_calls(run, "secrets", "list")
+    assert _flag_value(secrets_call, "--format") == "value(name)"
+    (sql_call,) = _gcloud_calls(run, "sql", "instances", "describe")
+    first_job_call = _gcloud_calls(run, "run", "jobs")[0]
+    assert run.calls.index(sql_call) < run.calls.index(secrets_call) < run.calls.index(first_job_call)
+
+    mutation = "update" if existing else "create"
+    other_mutation = "create" if existing else "update"
+    (schema_call,) = _gcloud_calls(run, "run", "jobs", mutation, SCHEMA_JOB)
+    (round_call,) = _gcloud_calls(run, "run", "jobs", mutation, ROUND_JOB)
+    assert not _gcloud_calls(run, "run", "jobs", other_mutation)
+
+    assert _flag_value(schema_call, "--set-secrets") == SCHEMA_SECRETS
+    assert _flag_value(round_call, "--set-secrets") == ROUND_ALL_SECRETS
+
+    schema_env = _parse_set_env_vars(schema_call)
+    assert not any(key.startswith(("TR_AWS_", "TR_SES_")) for key in schema_env), schema_env
+    assert "e-mail" not in run.stderr.lower()
+
+
+def test_e_round_job_email_env_matches_rollout_verbatim_and_preserves_spaces(
+    pool_jobs_harness: DeployScriptHarness,
+    tmp_path: Path,
+) -> None:
+    rollout_email_env = _extract_literal_email_env_map(ROOT / ROLLOUT_SCRIPT)
+    pool_jobs_email_env = _extract_literal_email_env_map(ROOT / POOL_JOBS_SCRIPT)
+
+    assert rollout_email_env, "expected non-empty email env map in rollout.sh"
+    assert pool_jobs_email_env == rollout_email_env
+    assert pool_jobs_email_env == EXPECTED_ROUND_EMAIL_ENV
+    assert pool_jobs_email_env["TR_SES_ALERT_FROM_NAME"] == "TrustedRouter Alerts"
+    assert " " in pool_jobs_email_env["TR_SES_ALERT_FROM_NAME"]
+
+    run, _ = _run_pool_jobs(pool_jobs_harness, tmp_path, mode="dark")
+    assert run.returncode == 0, summarise(run)
+
+    (schema_create,) = _gcloud_calls(run, "run", "jobs", "create", SCHEMA_JOB)
+    (round_create,) = _gcloud_calls(run, "run", "jobs", "create", ROUND_JOB)
+
+    raw_round_env = _unescape_harness_arg(_flag_value(round_create, "--set-env-vars"))
+    assert raw_round_env.startswith("^|^"), raw_round_env
+    round_entries = raw_round_env.removeprefix("^|^").split("|")
+    for name, value in rollout_email_env.items():
+        assert f"{name}={value}" in round_entries, (name, value, round_entries)
+    assert "TR_SES_ALERT_FROM_NAME=TrustedRouter Alerts" in round_entries
+
+    round_env = _parse_set_env_vars(round_create)
+    round_email_subset = {
+        key: value
+        for key, value in round_env.items()
+        if key == "TR_AWS_REGION" or key.startswith("TR_SES_")
+    }
+    assert round_email_subset == rollout_email_env
+
+    schema_env = _parse_set_env_vars(schema_create)
+    assert not any(key.startswith(("TR_AWS_", "TR_SES_")) for key in schema_env), schema_env
+
+
+@pytest.mark.parametrize(
+    ("secrets_inventory", "expected_round_secrets", "expected_absent", "expected_present", "existing"),
+    [
+        (
+            ("trustedrouter-sentry-dsn", AWS_SECRET_KEY_SECRET),
+            f"{SCHEMA_SECRETS},TR_AWS_SECRET_ACCESS_KEY={AWS_SECRET_KEY_SECRET}:latest",
+            (AWS_ACCESS_KEY_SECRET,),
+            (AWS_SECRET_KEY_SECRET,),
+            False,
+        ),
+        (
+            ("trustedrouter-sentry-dsn", AWS_ACCESS_KEY_SECRET),
+            f"{SCHEMA_SECRETS},TR_AWS_ACCESS_KEY_ID={AWS_ACCESS_KEY_SECRET}:latest",
+            (AWS_SECRET_KEY_SECRET,),
+            (AWS_ACCESS_KEY_SECRET,),
+            False,
+        ),
+        (
+            ("trustedrouter-sentry-dsn",),
+            SCHEMA_SECRETS,
+            (AWS_ACCESS_KEY_SECRET, AWS_SECRET_KEY_SECRET),
+            (),
+            False,
+        ),
+        (
+            (),
+            SCHEMA_SECRETS,
+            (AWS_ACCESS_KEY_SECRET, AWS_SECRET_KEY_SECRET),
+            (),
+            False,
+        ),
+        (
+            (
+                "trustedrouter-sentry-dsn",
+                f"{AWS_ACCESS_KEY_SECRET}-old",
+                f"prefix-{AWS_ACCESS_KEY_SECRET}",
+                f"{AWS_SECRET_KEY_SECRET}-old",
+                f"prefix-{AWS_SECRET_KEY_SECRET}",
+            ),
+            SCHEMA_SECRETS,
+            (AWS_ACCESS_KEY_SECRET, AWS_SECRET_KEY_SECRET),
+            (),
+            False,
+        ),
+        (
+            ("trustedrouter-sentry-dsn", AWS_ACCESS_KEY_SECRET),
+            f"{SCHEMA_SECRETS},TR_AWS_ACCESS_KEY_ID={AWS_ACCESS_KEY_SECRET}:latest",
+            (AWS_SECRET_KEY_SECRET,),
+            (AWS_ACCESS_KEY_SECRET,),
+            True,
+        ),
+    ],
+    ids=[
+        "missing-access-key",
+        "missing-secret-key",
+        "missing-both",
+        "empty-inventory",
+        "prefix-and-suffix-lookalikes",
+        "update-drops-removed-secret",
+    ],
+)
+def test_e_absent_or_lookalike_email_secrets_bind_only_exact_matches_and_log_once(
+    pool_jobs_harness: DeployScriptHarness,
+    tmp_path: Path,
+    secrets_inventory: tuple[str, ...],
+    expected_round_secrets: str,
+    expected_absent: tuple[str, ...],
+    expected_present: tuple[str, ...],
+    existing: bool,
+) -> None:
+    run, _ = _run_pool_jobs(
+        pool_jobs_harness,
+        tmp_path,
+        mode="dark",
+        existing_jobs=(SCHEMA_JOB, ROUND_JOB) if existing else (),
+        scheduler_state="PAUSED" if existing else None,
+        scheduler_cadence=REAL_CADENCE if existing else None,
+        secrets_list=secrets_inventory,
+    )
+    assert run.returncode == 0, summarise(run)
+
+    mutation = "update" if existing else "create"
+    (schema_call,) = _gcloud_calls(run, "run", "jobs", mutation, SCHEMA_JOB)
+    (round_call,) = _gcloud_calls(run, "run", "jobs", mutation, ROUND_JOB)
+    assert _flag_value(schema_call, "--set-secrets") == SCHEMA_SECRETS
+    assert _flag_value(round_call, "--set-secrets") == expected_round_secrets
+
+    assert not any(
+        line.startswith(("ERROR:", "WARNING:", "CRITICAL:"))
+        for line in run.stderr.splitlines()
+    ), run.stderr
+    email_log_lines = [
+        line for line in run.stderr.splitlines() if "e-mail" in line.lower()
+    ]
+    assert len(email_log_lines) == 1, run.stderr
+    log_line = email_log_lines[0]
+    assert re.match(r"^\[\d{2}:\d{2}:\d{2}\] ", log_line), log_line
+    assert "will not be able to send e-mail" in log_line
+    for secret_name in expected_absent:
+        assert secret_name in log_line
+    for secret_name in expected_present:
+        assert secret_name not in log_line
+
+
+@pytest.mark.parametrize("mode", ["dark", "1"])
+def test_e_secrets_list_failure_exits_before_any_mutation_without_leaking_output(
+    pool_jobs_harness: DeployScriptHarness,
+    tmp_path: Path,
+    mode: str,
+) -> None:
+    run, _ = _run_pool_jobs(
+        pool_jobs_harness,
+        tmp_path,
+        mode=mode,
+        secrets_list_fail=True,
+    )
+    assert run.returncode == 1
+    _assert_only_reads_before_refusal(run, image_checks=1, sql_reads=1, secret_lists=1)
+    assert not _gcloud_calls(run, "run", "jobs")
+    assert not _gcloud_calls(run, "scheduler", "jobs")
+
+    error_lines = [line for line in run.stderr.splitlines() if line.startswith("ERROR:")]
+    assert len(error_lines) == 1, run.stderr
+    assert "Nothing was changed" in error_lines[0]
+    assert "secret" in error_lines[0].lower() and "list" in error_lines[0].lower()
+
+    combined = run.stdout + run.stderr
+    assert "FAKE-SECRETS-LIST-STDOUT-SENTINEL" not in combined
+    assert "FAKE-SECRETS-LIST-STDERR-SENTINEL" not in combined
+    assert "PERMISSION_DENIED" not in combined
+    _assert_no_pool_values_leaked(combined)
+
+
+@pytest.mark.parametrize("mode", [None, "", "0"], ids=["unset", "empty", "zero"])
+def test_e_off_modes_issue_no_secrets_list_call(
+    pool_jobs_harness: DeployScriptHarness,
+    tmp_path: Path,
+    mode: str | None,
+) -> None:
+    run, _ = _run_pool_jobs(
+        pool_jobs_harness,
+        tmp_path,
+        mode=mode,
+        secrets_list_fail=True,
+    )
+    assert run.returncode == 0, summarise(run)
+    assert run.calls == [], run.calls
+    assert not _gcloud_calls(run, "secrets", "list")
+    assert run.stdout == ""

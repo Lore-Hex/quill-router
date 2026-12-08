@@ -34,9 +34,20 @@ if ! pool_resolve_database; then
   exit 1
 fi
 
+SECRET_NAMES=""
+if ! SECRET_NAMES="$(gc secrets list --format='value(name)' 2>/dev/null)"; then
+  echo "ERROR: could not list Secret Manager inventory in project ${PROJECT_ID}. Nothing was changed." >&2
+  exit 1
+fi
+
 join_env_vars() {
   local IFS='|'
   printf '^|^%s' "$*"
+}
+
+join_comma() {
+  local IFS=','
+  printf '%s' "$*"
 }
 
 deploy_pool_job() {
@@ -44,6 +55,7 @@ deploy_pool_job() {
   local args="$2"
   local timeout="$3"
   local set_env_vars="$4"
+  local set_secrets="$5"
   local mutation
 
   if gc run jobs describe "$job_name" --region "$TR_POOL_REGION" >/dev/null 2>&1; then
@@ -64,7 +76,7 @@ deploy_pool_job() {
       --subnet "${TR_CLOUD_RUN_SUBNET:-default}" \
       --vpc-egress private-ranges-only \
       --set-env-vars "$set_env_vars" \
-      --set-secrets="TR_SENTRY_DSN=trustedrouter-sentry-dsn:latest" \
+      --set-secrets="$set_secrets" \
       --max-retries=0 \
       --task-timeout="$timeout" \
       --cpu=1 \
@@ -103,11 +115,13 @@ common_env_vars=(
 # Schema job: never scheduled and never executed by releases; the operator runs
 # it manually when preparing or migrating the exchange database.
 schema_set_env_vars="$(join_env_vars "${common_env_vars[@]}")"
+schema_set_secrets="TR_SENTRY_DSN=trustedrouter-sentry-dsn:latest"
 deploy_pool_job \
   "$POOL_SCHEMA_JOB_NAME" \
   "-m,trusted_router.token_auction.schema_cli" \
   "5m" \
-  "$schema_set_env_vars"
+  "$schema_set_env_vars" \
+  "$schema_set_secrets"
 
 # Round job: overlapping executions are harmless and intentionally not
 # prevented. Cloud Run has no single-concurrency setting for jobs; an
@@ -121,16 +135,59 @@ deploy_pool_job \
 # Only the round job enables the operational analytics outbox: its heartbeat
 # (job:auction-tick) is recorded through the Store's operational outbox and
 # would be dropped without it.
+#
+# Plain e-mail sender settings for the round job: these literals must equal
+# rollout.sh's TR_AWS_REGION and TR_SES_* entries; a test in
+# tests/test_pool_deploy.py holds them to it.
+round_email_env_vars=(
+  "TR_AWS_REGION=us-east-1"
+  "TR_SES_FROM_EMAIL=hello@account.trustedrouter.com"
+  "TR_SES_FROM_NAME=TrustedRouter"
+  "TR_SES_CONFIGURATION_SET=trustedrouter-account"
+  "TR_SES_AUTH_FROM_EMAIL=verify@auth.trustedrouter.com"
+  "TR_SES_AUTH_FROM_NAME=TrustedRouter"
+  "TR_SES_AUTH_CONFIGURATION_SET=trustedrouter-auth"
+  "TR_SES_ALERT_FROM_EMAIL=alerts@alerts.trustedrouter.com"
+  "TR_SES_ALERT_FROM_NAME=TrustedRouter Alerts"
+  "TR_SES_ALERT_CONFIGURATION_SET=trustedrouter-alerts"
+  "TR_SES_NOTICES_FROM_EMAIL=notices@notices.trustedrouter.com"
+  "TR_SES_NOTICES_FROM_NAME=TrustedRouter"
+  "TR_SES_NOTICES_CONFIGURATION_SET=trustedrouter-notices"
+)
+
+round_secret_bindings=("$schema_set_secrets")
+missing_email_secrets=()
+if grep -Fxq -- "trustedrouter-aws-access-key-id" <<<"$SECRET_NAMES"; then
+  round_secret_bindings+=("TR_AWS_ACCESS_KEY_ID=trustedrouter-aws-access-key-id:latest")
+else
+  missing_email_secrets+=("trustedrouter-aws-access-key-id")
+fi
+if grep -Fxq -- "trustedrouter-aws-secret-access-key" <<<"$SECRET_NAMES"; then
+  round_secret_bindings+=("TR_AWS_SECRET_ACCESS_KEY=trustedrouter-aws-secret-access-key:latest")
+else
+  missing_email_secrets+=("trustedrouter-aws-secret-access-key")
+fi
+if [ "${#missing_email_secrets[@]}" -gt 0 ]; then
+  missing_email_secrets_list="${missing_email_secrets[0]}"
+  if [ "${#missing_email_secrets[@]}" -gt 1 ]; then
+    missing_email_secrets_list="${missing_email_secrets_list}, ${missing_email_secrets[1]}"
+  fi
+  log "Pool round job: e-mail secret(s) absent (${missing_email_secrets_list}); the round job will not be able to send e-mail."
+fi
+round_set_secrets="$(join_comma "${round_secret_bindings[@]}")"
+
 round_env_vars=(
   "${common_env_vars[@]}"
   "TR_OPERATIONAL_ANALYTICS_OUTBOX_ENABLED=true"
+  "${round_email_env_vars[@]}"
 )
 round_set_env_vars="$(join_env_vars "${round_env_vars[@]}")"
 deploy_pool_job \
   "$POOL_ROUND_JOB_NAME" \
   "-m,trusted_router.token_auction.tick_cli,--budget-seconds,40" \
   "150s" \
-  "$round_set_env_vars"
+  "$round_set_env_vars" \
+  "$round_set_secrets"
 
 gc run jobs add-iam-policy-binding "$POOL_ROUND_JOB_NAME" \
   --region="$TR_POOL_REGION" \
@@ -312,13 +369,27 @@ finish_scheduler_creation() {
   exit 1
 }
 
+fail_after_placeholder_repair() {
+  local message="$1"
+
+  gc scheduler jobs pause "$POOL_ROUND_SCHEDULER_NAME" \
+    --location="$TR_POOL_REGION" \
+    --quiet >/dev/null 2>&1 || true
+
+  # One line: what failed, then that the pause was tried and not read back.
+  echo "ERROR: ${message} A pause was attempted and not confirmed: check the state with: ${describe_scheduler_cmd}" >&2
+  exit 1
+}
+
 # A schedule at the placeholder cadence in a state other than ENABLED or PAUSED
 # (for example UPDATE_FAILED or DISABLED) cannot be paused directly: Cloud
 # Scheduler refuses `pause` with FAILED_PRECONDITION for any state except
 # ENABLED. Retry the update at the placeholder cadence (never the every-minute
 # cadence while the state is not known to be PAUSED) so UPDATE_FAILED can
-# recover to ENABLED; if that does not leave it ENABLED or PAUSED at the
-# placeholder cadence, fail with the delete recovery command.
+# recover to ENABLED; if that does not leave it confirmed ENABLED or PAUSED at
+# the placeholder cadence, attempt one pause (ignoring refusal) before failing
+# with the delete recovery command so a repair that enabled the schedule does
+# not leave it ENABLED without a pause attempt.
 repair_placeholder_schedule() {
   local initial_state="$1"
 
@@ -326,19 +397,17 @@ repair_placeholder_schedule() {
   if ! gc scheduler jobs update http "$POOL_ROUND_SCHEDULER_NAME" \
       --schedule="$POOL_PLACEHOLDER_SCHEDULE" \
       "${scheduler_common[@]}" >/dev/null 2>&1; then
-    echo "ERROR: Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} in ${TR_POOL_REGION} was ${initial_state} at placeholder cadence and the repair update failed. Delete it with: ${delete_scheduler_cmd}; after which the next release creates it again, paused." >&2
-    exit 1
+    fail_after_placeholder_repair "Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} in ${TR_POOL_REGION} was ${initial_state} at placeholder cadence and the repair update failed. Delete it with: ${delete_scheduler_cmd}; after which the next release creates it again, paused."
   fi
 
   if ! read_scheduler_after_repair; then
     if [ -z "$SCHEDULER_STATE" ]; then
-      echo "ERROR: could not read back Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} in ${TR_POOL_REGION} after attempting to repair state ${initial_state} at placeholder cadence. Delete it with: ${delete_scheduler_cmd}; after which the next release creates it again, paused." >&2
+      fail_after_placeholder_repair "could not read back Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} in ${TR_POOL_REGION} after attempting to repair state ${initial_state} at placeholder cadence. Delete it with: ${delete_scheduler_cmd}; after which the next release creates it again, paused."
     elif [ "$SCHEDULER_SCHEDULE" != "$POOL_PLACEHOLDER_SCHEDULE" ]; then
-      echo "ERROR: Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} in ${TR_POOL_REGION} is ${SCHEDULER_STATE} with cadence '${SCHEDULER_SCHEDULE}' instead of placeholder (${POOL_PLACEHOLDER_SCHEDULE}) after repair. Delete it with: ${delete_scheduler_cmd}; after which the next release creates it again, paused." >&2
+      fail_after_placeholder_repair "Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} in ${TR_POOL_REGION} is ${SCHEDULER_STATE} with cadence '${SCHEDULER_SCHEDULE}' instead of placeholder (${POOL_PLACEHOLDER_SCHEDULE}) after repair. Delete it with: ${delete_scheduler_cmd}; after which the next release creates it again, paused."
     else
-      echo "ERROR: Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} in ${TR_POOL_REGION} is still ${SCHEDULER_STATE} after repairing at placeholder cadence. Delete it with: ${delete_scheduler_cmd}; after which the next release creates it again, paused." >&2
+      fail_after_placeholder_repair "Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} in ${TR_POOL_REGION} is still ${SCHEDULER_STATE} after repairing at placeholder cadence. Delete it with: ${delete_scheduler_cmd}; after which the next release creates it again, paused."
     fi
-    exit 1
   fi
 
   case "$SCHEDULER_STATE" in
@@ -349,8 +418,7 @@ repair_placeholder_schedule() {
       finish_scheduler_creation 1
       ;;
     *)
-      echo "ERROR: Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} in ${TR_POOL_REGION} is still ${SCHEDULER_STATE} after repairing at placeholder cadence. Delete it with: ${delete_scheduler_cmd}; after which the next release creates it again, paused." >&2
-      exit 1
+      fail_after_placeholder_repair "Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} in ${TR_POOL_REGION} is still ${SCHEDULER_STATE} after repairing at placeholder cadence. Delete it with: ${delete_scheduler_cmd}; after which the next release creates it again, paused."
       ;;
   esac
 }
