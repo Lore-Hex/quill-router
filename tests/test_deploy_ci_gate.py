@@ -13,6 +13,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/deploy.yml"
+WORKFLOWS = (WORKFLOW, ROOT / ".github/workflows/deploy-production.yml")
 
 
 def test_ci_wait_belongs_to_the_scheduler_not_a_runner():
@@ -36,10 +37,52 @@ def _ci(event="push", status="completed", conclusion="success"):
     return {"event": event, "status": status, "conclusion": conclusion, "databaseId": 7}
 
 
+IN_PROGRESS = _ci("push", "in_progress", "")
+
+
+def _run_gate(
+    tmp_path: Path, workflow: Path, answers: list[object], *, fail_on_sleep: bool = False
+) -> tuple[subprocess.CompletedProcess[str], list[str], list[str]]:
+    gate = yaml.safe_load(workflow.read_text())["jobs"]["gate-on-ci"]
+    script = (
+        gate["steps"][0]["run"]
+        .replace("${{ inputs.hotfix }}", "false")
+        .replace("${{ inputs.track_main }}", "false")
+    )
+    gh = tmp_path / "gh"
+    gh.write_text("""#!/bin/bash
+set -eu
+echo call >> "$CALLS"
+[[ "$1 $2 $3 $4 $5 $6 $7 $8" == "run list --repo o/r --workflow ci.yml --commit abc123" ]]
+[[ "$9" == --json && "${10}" == databaseId,status,conclusion,event && "${11}" == --jq ]]
+n=$(wc -l < "$CALLS")
+row=$(jq -c --argjson i "$((n - 1))" '.[if $i < length then $i else length - 1 end]' <<<"$ANSWERS")
+case "$row" in '"API error"') exit 1 ;; '"malformed"') echo 'bad JSON'; exit 0 ;; esac
+jq -c "${12}" <<<"$row"
+""")
+    gh.chmod(0o700)
+    sleep = tmp_path / "sleep"
+    # An accidental return to polling fails immediately when fail_on_sleep is set.
+    sleep.write_text("#!/bin/sh\nexit 99\n" if fail_on_sleep else '#!/bin/sh\nprintf "%s\\n" "$*" >> "$SLEEPS"\n')
+    sleep.chmod(0o700)
+    calls = tmp_path / "calls"
+    sleeps = tmp_path / "sleeps"
+    result = subprocess.run(  # noqa: S603 - workflow shell with fake gh; no network
+        [shutil.which("bash") or "/bin/bash", "-c", script], check=False, capture_output=True, text=True, timeout=10,
+        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "GITHUB_SHA": "abc123",
+             "GITHUB_REPOSITORY": "o/r", "ANSWERS": json.dumps(answers),
+             "CALLS": str(calls), "SLEEPS": str(sleeps)},
+    )
+    return (
+        result,
+        calls.read_text().splitlines() if calls.exists() else [],
+        sleeps.read_text().splitlines() if sleeps.exists() else [],
+    )
+
+
 @pytest.mark.parametrize(("rows", "allowed"), [
     ([_ci()], True),
     ([_ci("workflow_dispatch")], True),
-    ([_ci("pull_request"), _ci("push", "in_progress", "")], False),
     ([_ci("pull_request", conclusion="failure"), _ci()], True),
     ([_ci("pull_request")], False),
     ([], False),
@@ -48,35 +91,52 @@ def _ci(event="push", status="completed", conclusion="success"):
     ([_ci(conclusion="failure")], False),
     ([_ci(conclusion="cancelled")], False),
     ([_ci(status="pending", conclusion=None)], False),
+    ([_ci(status="waiting", conclusion=None)], False),
+    ([_ci(status="requested", conclusion=None)], False),
     ("API error", False),
     ("malformed", False),
 ])
 def test_exact_commit_checked_once_and_fails_closed(tmp_path, rows, allowed):
-    gate = yaml.safe_load(WORKFLOW.read_text())["jobs"]["gate-on-ci"]
-    script = gate["steps"][0]["run"].replace("${{ inputs.hotfix }}", "false").replace("${{ inputs.track_main }}", "false")
-    gh = tmp_path / "gh"
-    gh.write_text("""#!/bin/bash
-set -eu
-echo call >> "$CALLS"
-[[ "$1 $2 $3 $4 $5 $6 $7 $8" == "run list --repo o/r --workflow ci.yml --commit abc123" ]]
-[[ "$9" == --json && "${10}" == databaseId,status,conclusion,event && "${11}" == --jq ]]
-case "$ROWS" in '"API error"') exit 1 ;; '"malformed"') echo 'bad JSON'; exit 0 ;; esac
-jq -c "${12}" <<<"$ROWS"
-""")
-    gh.chmod(0o700)
-    # An accidental return to polling fails immediately, including on an API outage.
-    sleep = tmp_path / "sleep"
-    sleep.write_text("#!/bin/sh\nexit 99\n")
-    sleep.chmod(0o700)
-    calls = tmp_path / "calls"
-    result = subprocess.run(  # noqa: S603 - workflow shell with fake gh; no network
-        [shutil.which("bash") or "/bin/bash", "-c", script], capture_output=True, text=True, timeout=10,
-        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "GITHUB_SHA": "abc123",
-             "GITHUB_REPOSITORY": "o/r", "ROWS": json.dumps(rows), "CALLS": str(calls)},
-    )
+    result, calls, _ = _run_gate(tmp_path, WORKFLOW, [rows], fail_on_sleep=True)
     assert (result.returncode == 0) is allowed, result.stdout + result.stderr
     assert result.returncode != 99
-    assert calls.read_text().splitlines() == ["call"]
+    assert calls == ["call"]
+
+
+@pytest.mark.parametrize("workflow", WORKFLOWS, ids=lambda path: path.name)
+@pytest.mark.parametrize(("answers", "allowed", "expected_calls"), [
+    ([[IN_PROGRESS], [_ci()]], True, 2),
+    ([[IN_PROGRESS]] * 3 + [[_ci(conclusion="failure")], [_ci()]], False, 4),
+    ([[IN_PROGRESS]] * 3 + [[_ci(conclusion="cancelled")], [_ci()]], False, 4),
+    ([[IN_PROGRESS], [_ci(status="queued", conclusion="success")], [_ci()]], False, 2),
+    ([[IN_PROGRESS], [], [_ci()]], False, 2),
+    ([[IN_PROGRESS], "API error", [_ci()]], False, 2),
+    ([[IN_PROGRESS], "malformed", [_ci()]], False, 2),
+    ([[IN_PROGRESS]], False, 19),
+    ([[_ci("pull_request"), IN_PROGRESS]], False, 19),
+    ([[IN_PROGRESS]] * 18 + [[_ci()]], True, 19),
+    ([[_ci("pull_request", "in_progress", ""), _ci()]], True, 1),
+], ids=[
+    "becomes-green",
+    "becomes-failure",
+    "becomes-cancelled",
+    "becomes-queued",
+    "becomes-empty",
+    "becomes-api-error",
+    "becomes-malformed",
+    "stays-in-progress",
+    "pr-green-push-in-progress",
+    "green-on-19th",
+    "pr-in-progress-push-green",
+])
+def test_in_progress_is_reread_until_done_or_bound(tmp_path, workflow, answers, allowed, expected_calls):
+    result, calls, sleeps = _run_gate(tmp_path, workflow, answers)
+    assert (result.returncode == 0) is allowed, result.stdout + result.stderr
+    assert len(calls) == expected_calls
+    assert sleeps == ["5"] * (expected_calls - 1)
+    if not allowed and expected_calls == 19:
+        assert "::error::No completed green CI for abc123:" in result.stdout
+        assert "If CI started late, rerun the deployment after it passes." in result.stdout
 
 
 def shell_ci_lookups(paths: list[Path]) -> list[tuple[str, str]]:
