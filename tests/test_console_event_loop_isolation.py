@@ -194,6 +194,11 @@ def test_anonymous_partner_inquiry_mail_is_sent_off_event_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A stalled SES connect held the loop for 30 s on 2026-12-07 and ended the instance."""
+    from trusted_router.routes import public as public_routes
+
+    with public_routes._INQUIRY_RATE_LOCK:
+        public_routes._INQUIRY_HITS.clear()
+        public_routes._INQUIRY_GLOBAL_HITS.clear()
     app = create_app(Settings(environment="test"), init_observability=False)
     threads: list[int] = []
 

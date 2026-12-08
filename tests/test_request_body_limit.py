@@ -1084,7 +1084,7 @@ def _serve(app: Any, http: Literal["h11", "httptools"]) -> Iterator[int]:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
         server = uvicorn.Server(
-            uvicorn.Config(app, http=http, lifespan="off", log_level="critical")
+            uvicorn.Config(app, http=http, lifespan="off", log_config=None, access_log=False)
         )
         thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]})
         thread.start()
@@ -1101,7 +1101,19 @@ def _serve(app: Any, http: Literal["h11", "httptools"]) -> Iterator[int]:
             assert not thread.is_alive()
 
 
+def _upload_head(body_bytes: int, *headers: bytes) -> bytes:
+    lines = [
+        b"POST /mcp HTTP/1.1",
+        b"Host: testserver",
+        b"Content-Type: application/json",
+        b"Content-Length: %d" % body_bytes,
+        *headers,
+    ]
+    return b"\r\n".join(lines) + b"\r\n\r\n"
+
+
 @pytest.mark.parametrize("http", ["h11", "httptools"])
+@pytest.mark.parametrize("whole_app", [False, True])
 @pytest.mark.parametrize(
     ("body_bytes", "status_line"),
     [
@@ -1110,7 +1122,11 @@ def _serve(app: Any, http: Literal["h11", "httptools"]) -> Iterator[int]:
     ],
 )
 def test_an_early_refusal_survives_a_body_still_being_sent(
-    http: Literal["h11", "httptools"], body_bytes: int, status_line: bytes
+    http: Literal["h11", "httptools"],
+    whole_app: bool,
+    body_bytes: int,
+    status_line: bytes,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Over a real socket: the sender has all of its answer, never a reset.
 
@@ -1118,19 +1134,23 @@ def test_an_early_refusal_survives_a_body_still_being_sent(
     may. Closing over the unread rest would reset the connection, which fails
     the write or drops the answer.
     """
-    app = UnreadRequestBodyCloseMiddleware(
-        RequestBodyLimitMiddleware(_refuse, max_bytes=4 * 1024 * 1024),
-        # Room for a loaded machine: the bounds have tests of their own.
-        discard_idle_seconds=30,
-        max_discard_seconds=30,
-    )
+    # Room for a loaded machine: the bounds have tests of their own.
+    patient = {"discard_idle_seconds": 30, "max_discard_seconds": 30}
+    if whole_app:
+        # Every other middleware stands between the refusal and the wrapper.
+        monkeypatch.setattr(
+            UnreadRequestBodyCloseMiddleware.__init__, "__kwdefaults__",
+            {**UnreadRequestBodyCloseMiddleware.__init__.__kwdefaults__, **patient},
+        )
+        app: Any = create_app(Settings(environment="test"), init_observability=False)
+    else:
+        app = UnreadRequestBodyCloseMiddleware(
+            RequestBodyLimitMiddleware(_refuse, max_bytes=4 * 1024 * 1024), **patient
+        )
     with _serve(app, http) as port:
-        for _ in range(5):
+        for headers in [(), (b"Expect: 100-continue",)] * 3:
             with socket.create_connection(("127.0.0.1", port), timeout=30) as peer:
-                peer.sendall(
-                    b"POST /upload HTTP/1.1\r\nHost: test\r\n"
-                    b"Content-Length: %d\r\n\r\n" % body_bytes
-                )
+                peer.sendall(_upload_head(body_bytes, *headers))
                 peer.sendall(b"x" * body_bytes)
                 answer = b""
                 while chunk := peer.recv(65536):
@@ -1139,6 +1159,26 @@ def test_an_early_refusal_survives_a_body_still_being_sent(
             assert head.startswith(status_line)
             assert b"connection: close" in head.lower()
             assert content
+
+
+@pytest.mark.parametrize("http", ["h11", "httptools"])
+def test_a_peer_that_waits_to_send_its_body_is_refused_without_it(
+    http: Literal["h11", "httptools"],
+) -> None:
+    app = UnreadRequestBodyCloseMiddleware(
+        _refuse, discard_idle_seconds=1000, max_discard_seconds=1000
+    )
+    with _serve(app, http) as port:
+        with socket.create_connection(("127.0.0.1", port), timeout=30) as peer:
+            peer.sendall(_upload_head(2_000_000, b"Expect: 100-continue"))
+            answer = b""
+            # All of it, long before the wait for a body would end.
+            while not answer.endswith(b"\r\n\r\nno"):
+                chunk = peer.recv(65536)
+                assert chunk, answer
+                answer += chunk
+    # Not "HTTP/1.1 100 Continue", which asks for the body.
+    assert answer.startswith(b"HTTP/1.1 401 Unauthorized\r\n")
 
 
 async def _discard(
@@ -1160,7 +1200,10 @@ async def _discard(
 def _assert_refused_and_closed(sent: list[Message]) -> None:
     assert _status(sent) == 401
     assert _response_header(sent, b"connection") == b"close"
-    assert sent[-1] == {"type": "http.response.body", "body": b"no"}
+    assert b"".join(message.get("body", b"") for message in sent[1:]) == b"no"
+    assert [message.get("more_body", False) for message in sent[1:]] == [True] * (
+        len(sent) - 2
+    ) + [False]
 
 
 def test_discard_reads_the_body_to_its_end_and_no_further() -> None:
@@ -1283,22 +1326,29 @@ def test_discard_takes_up_a_body_its_application_stopped_reading() -> None:
     _assert_refused_and_closed(sent)
 
 
-def test_a_client_already_gone_is_not_read_from_again() -> None:
+def test_a_stream_that_reads_its_body_late_is_not_discarded() -> None:
     reads = 0
 
     async def receive() -> Message:
         nonlocal reads
         reads += 1
-        return {"type": "http.disconnect"}
+        return {"type": "http.request", "body": b"x", "more_body": False}
 
-    async def app(scope: Scope, app_receive: Receive, send: Send) -> None:
+    async def app(_scope: Scope, app_receive: Receive, send: Send) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"one ", "more_body": True})
         await app_receive()
-        await _refuse(scope, app_receive, send)
+        await send({"type": "http.response.body", "body": b"two", "more_body": False})
 
     _middleware, sent = asyncio.run(_discard(receive, app))
 
     assert reads == 1
-    _assert_refused_and_closed(sent)
+    # It was unread when the response started, so the connection still closes.
+    assert _response_header(sent, b"connection") == b"close"
+    assert sent[1:] == [
+        {"type": "http.response.body", "body": b"one ", "more_body": True},
+        {"type": "http.response.body", "body": b"two", "more_body": False},
+    ]
 
 
 def test_discard_leaves_a_body_its_application_is_reading() -> None:
@@ -1329,12 +1379,14 @@ def test_discard_leaves_a_body_its_application_is_reading() -> None:
 
 
 def test_a_read_that_starts_during_a_discard_waits_for_its_end() -> None:
-    """uvicorn would wake both readers with one message, and the body end twice."""
-
     async def scenario() -> tuple[list[Message], list[Message]]:
         discard_started, arrived = asyncio.Event(), asyncio.Event()
         reading = 0
         heard: list[Message] = []
+        messages: list[Message] = [
+            {"type": "http.request", "body": b"", "more_body": False},
+            {"type": "http.disconnect"},
+        ]
 
         async def receive() -> Message:
             nonlocal reading
@@ -1343,7 +1395,7 @@ def test_a_read_that_starts_during_a_discard_waits_for_its_end() -> None:
             discard_started.set()
             await arrived.wait()
             reading -= 1
-            return {"type": "http.request", "body": b"", "more_body": False}
+            return messages.pop(0)
 
         async def app(scope: Scope, app_receive: Receive, send: Send) -> None:
             async def listen() -> None:
@@ -1359,12 +1411,14 @@ def test_a_read_that_starts_during_a_discard_waits_for_its_end() -> None:
             arrived.set()
             await asyncio.gather(listener, answer)
 
-        _middleware, sent = await _discard(receive, app, discard_idle_seconds=30)
+        _middleware, sent = await _discard(
+            receive, app, discard_idle_seconds=30, max_discard_seconds=30
+        )
         return sent, heard
 
     sent, heard = asyncio.run(scenario())
     _assert_refused_and_closed(sent)
-    assert heard == [{"type": "http.request", "body": b"", "more_body": False}]
+    assert heard == [{"type": "http.disconnect"}]
 
 
 def test_a_read_waiting_on_a_discard_goes_on_after_it_gives_up() -> None:
@@ -1405,7 +1459,10 @@ def test_concurrent_discards_are_bounded_and_give_their_slots_back() -> None:
             return {"type": "http.request", "body": b"", "more_body": False}
 
         middleware = UnreadRequestBodyCloseMiddleware(
-            _refuse, discard_idle_seconds=30, max_concurrent_discards=2
+            _refuse,
+            discard_idle_seconds=30,
+            max_discard_seconds=30,
+            max_concurrent_discards=2,
         )
         answers: list[list[Message]] = [[] for _ in range(4)]
 
@@ -1421,11 +1478,16 @@ def test_concurrent_discards_are_bounded_and_give_their_slots_back() -> None:
                 break
             await asyncio.sleep(0)
         assert reads == 2
-        # No slot: answered at once, and closed over whatever is unread.
+        # Already answered, though neither is over.
+        for sent in answers[:2]:
+            assert _status(sent) == 401
+            assert sent[1:] == [
+                {"type": "http.response.body", "body": b"no", "more_body": True}
+            ]
+        # No slot: closed at once, over whatever is unread.
         await request(answers[2])
         assert reads == 2
         _assert_refused_and_closed(answers[2])
-        assert answers[0] == answers[1] == []
 
         arrived.set()
         await asyncio.gather(*waiting)
@@ -1435,56 +1497,6 @@ def test_concurrent_discards_are_bounded_and_give_their_slots_back() -> None:
             _assert_refused_and_closed(sent)
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=30))
-
-
-def test_discard_does_not_cut_off_a_stream_that_ignored_its_body() -> None:
-    """A stream that goes on to listen for a disconnect must see the body end, once.
-
-    ASGI 2.3 listens by reading. Were the end lost to the discard, the listener
-    would wait out the limiter's upload deadline, which drops the stream's rest;
-    were it given again and again, the listener would never wait at all.
-    """
-
-    async def scenario() -> tuple[list[Message], list[Message]]:
-        sent: list[Message] = []
-        heard: list[Message] = []
-        body_read = False
-
-        async def receive() -> Message:
-            nonlocal body_read
-            if not body_read:
-                body_read = True
-                return {"type": "http.request", "body": b"ignored", "more_body": False}
-            await asyncio.Event().wait()
-            raise AssertionError("unreachable")
-
-        async def send(message: Message) -> None:
-            sent.append(message)
-
-        async def app(_scope: Scope, app_receive: Receive, app_send: Send) -> None:
-            async def listen() -> None:
-                while len(heard) < 10:
-                    heard.append(await app_receive())
-
-            await app_send({"type": "http.response.start", "status": 200, "headers": []})
-            await app_send({"type": "http.response.body", "body": b"one ", "more_body": True})
-            listener = asyncio.create_task(listen())
-            await asyncio.sleep(0.1)  # Five times the limiter's upload deadline.
-            await app_send({"type": "http.response.body", "body": b"two", "more_body": False})
-            listener.cancel()
-
-        middleware = UnreadRequestBodyCloseMiddleware(
-            RequestBodyLimitMiddleware(app, max_bytes=8, read_timeout_seconds=0.02)
-        )
-        await asyncio.wait_for(
-            middleware(_scope([(b"content-length", b"7")]), receive, send), timeout=30
-        )
-        return sent, heard
-
-    sent, heard = asyncio.run(scenario())
-    assert _status(sent) == 200
-    assert [m["body"] for m in sent if m["type"] == "http.response.body"] == [b"one ", b"two"]
-    assert heard == [{"type": "http.request", "body": b"", "more_body": False}]
 
 
 def test_discard_bounds_fit_cloud_run() -> None:
