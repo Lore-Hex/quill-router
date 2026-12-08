@@ -442,6 +442,12 @@ _MISTRAL_EXPLICIT_ORIGIN = {
 
 _QCP_1044_NEW_EXPLICIT_ORIGIN = {
     ("bfl", "black-forest-labs/flux-3-image-klein"),
+    ("krea", "krea/krea-2-large"),
+    ("krea", "krea/krea-2-medium-turbo"),
+    ("recraft", "recraft/recraft-v4.1-flash-v2"),
+    ("byteplus", "bytedance-seed/seedream-4.5"),
+    ("byteplus", "bytedance-seed/seedream-5-0-flash"),
+    ("byteplus", "bytedance-seed/seedream-5-0-pro"),
     ("deepinfra", "qwen/qwen3-reranker-0.6b"),
     ("deepinfra", "qwen/qwen3-reranker-8b"),
     ("deepinfra", "qwen/qwen3-asr-0.6b"),
