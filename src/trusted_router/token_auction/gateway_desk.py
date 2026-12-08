@@ -135,6 +135,7 @@ class DeskBook(Protocol):
         order_id: str,
         *,
         index_level: int | None = None,
+        expire_only: bool = False,
     ) -> InstantResult: ...
 
     def ready_orders(
@@ -243,6 +244,13 @@ def _coerce_on_deadline(value: OnDeadline | str) -> OnDeadline:
     raise RuleError("on_deadline must be an OnDeadline member")
 
 
+def _error_type_name(exc: BaseException) -> str:
+    error_type = getattr(exc, "error_type", None)
+    if isinstance(error_type, str) and error_type:
+        return error_type
+    return type(exc).__name__
+
+
 def _order_is_ended(order: Order) -> bool:
     return order.state.is_final or order.state.status in (
         OrderStatus.CANCELED,
@@ -265,6 +273,7 @@ class GatewayDesk:
         fee_bps: int,
         usage_log: GrantUsageWriter | None = None,
         require_verified: Callable[[], None] | None = None,
+        rounds_paused: Callable[[], bool] | None = None,
     ) -> None:
         self._book = book
         self._pool = pool
@@ -274,6 +283,7 @@ class GatewayDesk:
         self._apply_ledger = apply_ledger
         self._index_level = index_level
         self._require_verified = require_verified
+        self._rounds_paused = rounds_paused
         self.grades: tuple[str, ...] = tuple(grades)
         self.fee_bps = fee_bps
 
@@ -464,21 +474,63 @@ class GatewayDesk:
                     order = refreshed
 
         if instant and order.state.status in BOOK_STATUSES and order.state.open > 0:
-            try:
-                instant_result = self._book.fill_instant(
-                    order.order_id,
-                    index_level=self._index_level(order.grade),
-                )
-            except Exception as exc:
-                logger.error(
-                    "auction_desk.instant_failed order_id=%s error_type=%s",
-                    order.order_id,
-                    type(exc).__name__,
-                )
-            else:
-                order = instant_result.order
-                if instant_result.ran and order.state.is_final:
-                    self._apply_ledger_now(order.order_id)
+            skip_solo = False
+            expire_only = False
+            if self._require_verified is not None:
+                try:
+                    self._require_verified()
+                except BookStopped as exc:
+                    logger.warning(
+                        "auction_desk.instant_skipped order_id=%s reason=%s",
+                        order.order_id,
+                        exc.reason,
+                    )
+                    skip_solo = True
+                except Exception as exc:
+                    logger.error(
+                        "auction_desk.instant_failed order_id=%s error_type=%s",
+                        order.order_id,
+                        type(exc).__name__,
+                    )
+                    skip_solo = True
+
+            if not skip_solo and self._rounds_paused is not None:
+                try:
+                    paused = self._rounds_paused()
+                    if not isinstance(paused, bool):
+                        raise TypeError("rounds_paused must return a bool")
+                except Exception as exc:
+                    expire_only = True
+                    logger.error(
+                        "auction_desk.instant_skipped order_id=%s reason=pause_unreadable error_type=%s",
+                        order.order_id,
+                        _error_type_name(exc),
+                    )
+                else:
+                    if paused:
+                        expire_only = True
+                        logger.warning(
+                            "auction_desk.instant_skipped order_id=%s reason=paused",
+                            order.order_id,
+                        )
+
+            if not skip_solo:
+                try:
+                    instant_result = self._book.fill_instant(
+                        order.order_id,
+                        index_level=None if expire_only else self._index_level(order.grade),
+                        expire_only=expire_only,
+                    )
+                except Exception as exc:
+                    logger.error(
+                        "auction_desk.instant_failed order_id=%s error_type=%s",
+                        order.order_id,
+                        type(exc).__name__,
+                    )
+                else:
+                    order = instant_result.order
+                    if instant_result.ran and order.state.is_final:
+                        self._apply_ledger_now(order.order_id)
 
         return RegisteredOrder(order=order, created=created)
 
@@ -689,4 +741,5 @@ def desk_for(service: AuctionService) -> GatewayDesk:
         grades=service.grades,
         fee_bps=service.fee_bps,
         require_verified=service.fence.require_verified,
+        rounds_paused=service.fence.paused,
     )

@@ -2839,23 +2839,27 @@ set the variable to `dark` before it, or have the switch written by then.
 
 While the rounds are stopped nothing does a round's work:
 
-- No matching. Open orders and offers stay in the book as they are.
-- No expiry. Only a round expires an order, so an order past its deadline
-  stays open, and its hold stays held, until a round after you resume
-  expires it. What is left of its hold is released once none of its granted
-  work is outstanding: at once if it has none, otherwise when its last
-  grant finishes or lapses.
+- No matching. Open orders and offers stay in the book as they are. An
+  Instant order is not matched and is ended at once, unfilled, and its hold
+  goes back while the book is still verified.
+- No expiry of resting orders. Apart from Instant orders (above), only a
+  round expires an order, so a resting order past its deadline stays open,
+  and its hold stays held, until a round after you resume expires it. What
+  is left of its hold is released once none of its granted work is
+  outstanding: at once if it has none, otherwise when its last grant
+  finishes or lapses.
 - No lapse of grants that were offered and never claimed, or claimed and
   never finished.
 - No drain of the ledger outbox. Every money movement of the exchange is an
   instruction there (`hold`, `charge`, `release`). With Pool open the
-  service applies an order's own instructions as it takes the order, cancels
-  it or settles its work, so money still moves for the first ten minutes of
-  a pause. What waits for a run meanwhile is what the service could
-  not apply at that moment (it logs `auction_desk.apply_ledger_failed`, or
-  one of the `auction_ledger` lines under "What to watch"), and what only a
-  round starts: the return of an expired order's hold, or of one whose last
-  granted work lapsed.
+  service applies an order's own instructions as it takes the order, ends an
+  Instant order, cancels an order or settles its work, so money still moves
+  for the first ten minutes of a pause. What waits for a run meanwhile is
+  what the service could not apply at that moment (it logs
+  `auction_desk.apply_ledger_failed`, or one of the `auction_ledger` lines
+  under "What to watch"), and what only a round starts: the return of a
+  resting order whose deadline passed, or of one whose last granted work
+  lapsed.
 - After ten minutes, no new order and no new claim: both answer 503
   `pool_unavailable` until a run has found the book open again ("The fence",
   below). Work already claimed can still be renewed and settled, and orders
@@ -2868,10 +2872,11 @@ so the first run after `resume` carries on where the last one stopped.
 
 What each off state means for orders that already rest in the book:
 
-- **The rounds paused, whatever the variable says.** Only a run expires
-  orders and lapses grants. So while there is none, an order that
-  is not cancelled keeps its hold, past its deadline too: a long stop
-  leaves buyers' money held until the rounds run again. The first
+- **The rounds paused, whatever the variable says.** Apart from Instant
+  orders (which are not matched and are ended at once while paused), only a
+  run expires orders and lapses grants. So while there is none, a resting
+  order that is not cancelled keeps its hold, past its deadline too: a long
+  stop leaves buyers' money held until the rounds run again. The first
   round of each grade after a resume expires every one of its orders that
   is past its deadline, in that one round. What is left of each one's
   hold goes back once none of its granted work is outstanding: at once if

@@ -2,27 +2,31 @@
 
 The handler is a plain synchronous ``def`` because it reads from the blocking
 Store (via ``ManagementPrincipal``) and the PostgreSQL exchange driver
-(see ``tests/test_route_event_loop_isolation.py``).
+(see ``tests/test_route_event_loop_isolation.py``). Heavy exchange modules
+(``pool_portal``, ``psycopg_pool``, and ``token_auction.book`` / ``.service`` /
+``.views``) are imported lazily inside the handler after the ``auction_enabled``
+check so disabled deployments never load the exchange database driver.
 """
 
 from __future__ import annotations
 
 import base64
 import json
-from datetime import datetime
-from typing import Any, Literal
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any, Literal
 
 from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from trusted_router import pool_portal
 from trusted_router.auth import ManagementPrincipal, SettingsDep
-from trusted_router.errors import api_error
+from trusted_router.errors import api_error, expected_api_error
 from trusted_router.token_auction import is_open_grade, plain_grade
-from trusted_router.token_auction.book import Order
 from trusted_router.token_auction.lifecycle import OPEN_ORDER_STATUSES
 from trusted_router.types import ErrorType
+
+if TYPE_CHECKING:
+    from trusted_router.token_auction.book import Order
 
 _DEFAULT_LIMIT = 50
 _MAX_LIMIT = 100
@@ -64,15 +68,23 @@ class PoolOrdersResponse(BaseModel):
     next_before: str | None
 
 
+def _format_iso_utc(value: datetime) -> str:
+    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
 def _encode_cursor(created_at: datetime, order_id: str) -> str:
     raw = json.dumps(
-        [pool_portal.format_iso_utc(created_at), order_id],
+        [_format_iso_utc(created_at), order_id],
         separators=(",", ":"),
+        ensure_ascii=False,
     ).encode("utf-8")
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
 def _decode_cursor(value: str) -> tuple[datetime, str]:
+    # Called only after the handler has seen that Pool is on.
+    from trusted_router import pool_portal
+
     if (
         not value
         or len(value) > _MAX_CURSOR_CHARS
@@ -124,14 +136,14 @@ def _order_payload(order: Order) -> dict[str, Any]:
         "max_price_bps": order.limit_bps,
         "ceiling_price": order.limit_price,
         "on_deadline": order.on_deadline.value,
-        "deadline": pool_portal.format_iso_utc(order.deadline),
+        "deadline": _format_iso_utc(order.deadline),
         "requests": st.quantity,
         "requests_done": st.done,
         "requests_running": st.granted,
         "requests_open": st.open,
         "held_microdollars": order.hold_microdollars,
         "charged_microdollars": order.charged_microdollars,
-        "created_at": pool_portal.format_iso_utc(order.created_at),
+        "created_at": _format_iso_utc(order.created_at),
     }
 
 
@@ -156,6 +168,18 @@ def register_pool_orders_routes(router: APIRouter) -> None:
         ),
     ) -> JSONResponse:
         """List Pool batch orders for the caller's workspace, newest first."""
+        # Pool switched off is a designed state: answer before loading the
+        # exchange's modules, and before looking at the cursor.
+        if not settings.auction_enabled:
+            raise expected_api_error(
+                503,
+                "Pool is temporarily unavailable",
+                ErrorType.SERVICE_UNAVAILABLE,
+                headers=_UNAVAILABLE_HEADERS,
+            )
+
+        from trusted_router import pool_portal
+
         cursor = _decode_cursor(before) if before is not None else None
         owner_id = principal.workspace.id
         status_filter = OPEN_ORDER_STATUSES if status == "open" else None
@@ -172,7 +196,7 @@ def register_pool_orders_routes(router: APIRouter) -> None:
         try:
             rows = pool_portal.call_exchange(_load_orders)
         except pool_portal.PoolUnavailableError:
-            raise api_error(
+            raise expected_api_error(
                 503,
                 "Pool is temporarily unavailable",
                 ErrorType.SERVICE_UNAVAILABLE,

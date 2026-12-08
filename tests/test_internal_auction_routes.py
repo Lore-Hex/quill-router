@@ -303,7 +303,7 @@ class _FakeService:
     ) -> None:
         self.book = book if book is not None else _FakeBookWithIdentity()
         self.book_pool = book_pool if book_pool is not None else object()
-        self.fence = SimpleNamespace(require_verified=lambda: None)
+        self.fence = SimpleNamespace(require_verified=lambda: None, paused=lambda: False)
 
     def open(self) -> None:
         return None
@@ -1953,7 +1953,7 @@ def test_announce_unsent_pauses_rate_limit_and_swallows_errors(
         book=object(),
         book_pool=object(),
         open=lambda: None,
-        fence=SimpleNamespace(require_verified=lambda: None),
+        fence=SimpleNamespace(require_verified=lambda: None, paused=lambda: False),
     )
     clock = [10.0]
     sweep_calls: list[Any] = []
@@ -6144,7 +6144,7 @@ def test_pg_route_register_order_instant_and_e2e_claim_settle_at_buyers_limit(
     assert data_false["created"] is True
     assert service.book.list_order_grants("ord-rt-false") == ()
 
-    # 3. instant=true fills immediately, returns final status "filled", replay never double-trades.
+    # 3. instant=true fills immediately, returns status "expired" (matched whole), replay never double-trades.
     inst_body = {
         "order_id": "ord-rt-inst-1",
         "batch_id": "batch-rt-inst-1",
@@ -6166,7 +6166,7 @@ def test_pg_route_register_order_instant_and_e2e_claim_settle_at_buyers_limit(
     assert resp_inst.status_code == 200, resp_inst.text
     data_inst = resp_inst.json()["data"]
     assert set(data_inst) == expected_keys
-    assert data_inst["status"] == "filled"
+    assert data_inst["status"] == "expired"
     assert data_inst["ceiling_price"] == buyer_limit
     assert data_inst["created"] is True
 
@@ -6260,8 +6260,14 @@ def test_pg_route_register_order_instant_and_e2e_claim_settle_at_buyers_limit(
     # 6. Solo failure at the book layer is logged and route still returns 200 with status "new".
     sentinel_detail = "route-solo-error-text-never-log"
 
-    def _boom_fill_instant(self: AuctionBook, order_id: str, *, index_level: int | None = None) -> Any:
-        _ = (self, order_id, index_level)
+    def _boom_fill_instant(
+        self: AuctionBook,
+        order_id: str,
+        *,
+        index_level: int | None = None,
+        expire_only: bool = False,
+    ) -> Any:
+        _ = (self, order_id, index_level, expire_only)
         raise RuntimeError(sentinel_detail)
 
     monkeypatch.setattr(AuctionBook, "fill_instant", _boom_fill_instant)

@@ -641,9 +641,10 @@ def test_all_order_states_limits_deadlines_requests_and_money_rules(
     assert "The 4 requests not filled were not run and not charged." in c8
     assert "Released:" not in c8
 
-    # 9. expired + spot + left=0 -> no leftover sentence, NO Released (granted=2)
+    # 9. expired + spot + closed=0 (matched whole Instant order) -> labeled "Filled", no leftover sentence, NO Released (granted=2)
     c9 = cards_by_batch["batch-expired-zero-left"]
-    assert "Deadline passed" in c9
+    assert "Filled" in c9
+    assert "Deadline passed" not in c9
     assert "3 finished, 2 running, 0 not filled" in c9
     assert "requests not filled were" not in c9
     assert "Released:" not in c9
@@ -1935,3 +1936,102 @@ def test_console_pool_show_open_pagination_preserves_filter(
     _all_link, open_link = _filter_links(soup2)
     assert "primary" in open_link.get("class", [])  # type: ignore[attr-defined]
     assert open_link.get("aria-current") == "page"  # type: ignore[attr-defined]
+
+
+def test_expired_zero_closed_instant_order_labeled_filled_on_list_and_detail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An expired order with closed == 0 (matched whole Instant order) shows 'Filled' with
+    tone 'good' on both the list and detail pages; expired with closed > 0 stays 'Deadline passed'."""
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    _user, _sess, ws = _login(client, "instant-console-label@example.com")
+    base = datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
+
+    # 1. Matched whole Instant order while running (expired, granted=4, done=0, closed=0).
+    inst_running = make_order(
+        order_id="ord-inst-running",
+        owner=ws.id,
+        batch_id="batch-inst-running",
+        status=OrderStatus.EXPIRED,
+        quantity=4,
+        open_quantity=0,
+        granted_quantity=4,
+        done_quantity=0,
+        hold_microdollars=400_000,
+        charged_microdollars=0,
+        created_at=base,
+    )
+    # 2. Matched whole Instant order after full delivery (expired, granted=0, done=4, closed=0).
+    inst_done = make_order(
+        order_id="ord-inst-done",
+        owner=ws.id,
+        batch_id="batch-inst-done",
+        status=OrderStatus.EXPIRED,
+        quantity=4,
+        open_quantity=0,
+        granted_quantity=0,
+        done_quantity=4,
+        hold_microdollars=400_000,
+        charged_microdollars=150_000,
+        created_at=base - timedelta(seconds=1),
+    )
+    # 3. Expired with closed > 0 (not matched whole): stays 'Deadline passed' with tone 'warn'.
+    exp_partial = make_order(
+        order_id="ord-exp-closed",
+        owner=ws.id,
+        batch_id="batch-exp-closed",
+        status=OrderStatus.EXPIRED,
+        quantity=4,
+        open_quantity=0,
+        granted_quantity=0,
+        done_quantity=2,
+        hold_microdollars=400_000,
+        charged_microdollars=100_000,
+        created_at=base - timedelta(seconds=2),
+    )
+    fake.views.orders = [inst_running, inst_done, exp_partial]
+    fake.views.buyer_fills["ord-inst-running"] = []
+    fake.views.buyer_fills["ord-inst-done"] = []
+    fake.views.buyer_fills["ord-exp-closed"] = []
+
+    list_resp = client.get("/console/pool")
+    assert list_resp.status_code == 200
+    soup = _assert_clean_main(list_resp.text)
+    cards = {}
+    for card in soup.select("main article.panel"):
+        code_el = card.find("code")
+        assert code_el is not None
+        cards[code_el.get_text(strip=True)] = card
+
+    for batch_id in ("batch-inst-running", "batch-inst-done"):
+        card = cards[batch_id]
+        pill = card.select_one("div.panel-head > span.pill")
+        assert pill is not None
+        assert pill.get_text(strip=True) == "Filled"
+        assert "good" in pill.get("class", [])
+        assert "Deadline passed" not in card.get_text()
+    assert "Released:" not in cards["batch-inst-running"].get_text()
+    assert "Released: $0.25" in cards["batch-inst-done"].get_text()
+
+    closed_pill = cards["batch-exp-closed"].select_one("div.panel-head > span.pill")
+    assert closed_pill is not None
+    assert closed_pill.get_text(strip=True) == "Deadline passed"
+    assert "warn" in closed_pill.get("class", [])
+
+    # Detail page agrees for all three orders.
+    for oid, expected_label, expected_tone in (
+        ("ord-inst-running", "Filled", "good"),
+        ("ord-inst-done", "Filled", "good"),
+        ("ord-exp-closed", "Deadline passed", "warn"),
+    ):
+        detail = client.get(f"/console/pool/orders/{oid}")
+        assert detail.status_code == 200
+        d_soup = _assert_clean_main(detail.text)
+        pill = d_soup.select_one("main article.panel > div.panel-head > span.pill")
+        assert pill is not None
+        assert pill.get_text(strip=True) == expected_label
+        assert expected_tone in pill.get("class", [])
+        if expected_label == "Filled":
+            assert "Deadline passed" not in detail.text

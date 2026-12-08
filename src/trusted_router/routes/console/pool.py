@@ -175,6 +175,19 @@ def _order_view(order: Order) -> _OrderView:
         else:
             released_display = None
 
+    # Only an Instant order can be expired with nothing closed (st.closed == 0):
+    # a scheduled round expires an order only when it has open work, which is
+    # then closed (st.closed > 0), and later settlement or lapse never lowers
+    # closed. Such an order was matched whole and is not past any deadline, so
+    # label it "Filled" in the console while keeping the stored status and API
+    # "status" field "expired".
+    if st.status is OrderStatus.EXPIRED and st.closed == 0:
+        status_label = _ORDER_STATUS_LABELS[OrderStatus.FILLED]
+        status_tone = _ORDER_STATUS_TONES[OrderStatus.FILLED]
+    else:
+        status_label = _ORDER_STATUS_LABELS.get(st.status, st.status.value)
+        status_tone = _ORDER_STATUS_TONES.get(st.status, "")
+
     return _OrderView(
         detail_href=f"/console/pool/orders/{quote(order.order_id, safe='')}",
         placed_at=pool_portal.format_utc_datetime(order.created_at),
@@ -186,8 +199,8 @@ def _order_view(order: Order) -> _OrderView:
         deadline=pool_portal.format_utc_datetime(order.deadline),
         deadline_iso=pool_portal.format_iso_utc(order.deadline),
         on_deadline_text=_ON_DEADLINE_TEXT.get(order.on_deadline, order.on_deadline.value),
-        status_label=_ORDER_STATUS_LABELS.get(st.status, st.status.value),
-        status_tone=_ORDER_STATUS_TONES.get(st.status, ""),
+        status_label=status_label,
+        status_tone=status_tone,
         requests_summary=requests_summary,
         requests_note=requests_note,
         show_money=show_money,

@@ -861,6 +861,7 @@ def _write_clearing_fills(
     index_level: int | None,
     expired_orders: int,
     at: datetime,
+    solo: bool = False,
 ) -> tuple[list[Grant], dict[str, OrderState]]:
     """Persist grants, order states, offer in-flight counts, and events for a cleared round."""
     order_states: dict[str, OrderState] = {}
@@ -958,21 +959,24 @@ def _write_clearing_fills(
             [new_in_flight, at, offer_id],
         )
 
+    round_detail: dict[str, Any] = {
+        "index_level": index_level,
+        "price": clearing.price,
+        "volume": clearing.volume,
+        "demand_at_price": clearing.demand_at_price,
+        "supply_at_price": clearing.supply_at_price,
+        "grants": len(grants),
+        "expired_orders": expired_orders,
+        "self_match_blocked": list(clearing.self_match_blocked),
+    }
+    if solo:
+        round_detail["solo"] = True
     _append_event(
         conn,
         kind="round_cleared",
         grade=grade,
         clear_id=round_info.clear_id,
-        detail={
-            "index_level": index_level,
-            "price": clearing.price,
-            "volume": clearing.volume,
-            "demand_at_price": clearing.demand_at_price,
-            "supply_at_price": clearing.supply_at_price,
-            "grants": len(grants),
-            "expired_orders": expired_orders,
-            "self_match_blocked": list(clearing.self_match_blocked),
-        },
+        detail=round_detail,
         at=at,
     )
     return grants, order_states
@@ -2110,20 +2114,27 @@ class AuctionBook:
         order_id: str,
         *,
         index_level: int | None = None,
+        expire_only: bool = False,
     ) -> InstantResult:
-        """Match one open order in a solo round and expire any unfilled remainder.
+        """Match one open order in a solo round and end the order in the same transaction.
 
         Runs in one transaction without touching ``auction_grades.last_cleared_at``
         or taking a conflicting lock on ``auction_grades``. Locks the single
         order row ``FOR NO KEY UPDATE``, then the grade's live offers in
         ``offer_id`` ascending order ``FOR NO KEY UPDATE`` (the same lock order
-        as ``run_round``). If the order is not open (not ``new`` or
+        as ``run_round``). Ends the order as ``expired`` whenever it is not
+        already final after fills, whether or not anything remains open, so
+        nothing of an Instant order rests or reopens if a grant later fails or
+        lapses. When ``expire_only`` is true (for example while rounds are
+        paused), skips matching and ends the order unfilled exactly as for a
+        halted grade. If the order is not open (not ``new`` or
         ``partially_filled``, or has no open quantity), writes nothing and
         returns ``InstantResult(..., ran=False)``.
         """
         _require_identifier(order_id, "order_id")
         if index_level is not None:
             _validate_index_level(index_level)
+        _require_bool(expire_only, "expire_only")
 
         with self._pool.connection() as conn, conn.transaction():
             _require_running(conn)
@@ -2144,7 +2155,7 @@ class AuctionBook:
             assert grade_row is not None
             halted = bool(grade_row[0])
 
-            if halted:
+            if halted or expire_only:
                 solo_now = _clock_timestamp(conn)
                 expired = _expire_order(conn, order, at=solo_now)
                 return InstantResult(
@@ -2153,7 +2164,7 @@ class AuctionBook:
                     order=expired,
                     self_match_blocked=(),
                     ran=True,
-                    halted=True,
+                    halted=halted,
                 )
 
             bid = _order_to_bid(order, index_level=index_level)
@@ -2229,7 +2240,7 @@ class AuctionBook:
                 index_level=index_level,
                 clearing=clearing,
             )
-            will_expire = clearing.volume < order.state.open
+            will_expire = not order.state.filled(clearing.volume).is_final
             grants, order_states = _write_clearing_fills(
                 conn,
                 grade=order.grade,
@@ -2240,13 +2251,14 @@ class AuctionBook:
                 index_level=index_level,
                 expired_orders=1 if will_expire else 0,
                 at=clear_now,
+                solo=True,
             )
             updated_order = dataclasses.replace(
                 order,
                 state=order_states[order.order_id],
                 updated_at=_to_utc(clear_now),
             )
-            if updated_order.state.open > 0:
+            if not updated_order.state.is_final:
                 updated_order = _expire_order(conn, updated_order, at=clear_now)
 
             return InstantResult(

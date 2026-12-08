@@ -1640,20 +1640,28 @@ gateway repository's design.
   `usage.py`, the buyer's usage record, which the ledger worker writes
   when it applies a charge.
 - Buyer order listing (`routes/console/pool.py`, `routes/pool_orders.py`):
-  the console page `/console/pool` offers an "All" / "Open" filter
-  (`?show=open`, with anything else showing all orders) that keeps its
-  choice across pagination links and shows "No open orders." when the
-  open view is empty. "Open" means an order that can still be filled:
-  `pending_new`, `new`, or `partially_filled`. For programmatic callers,
-  `GET /v1/pool/orders` (authenticated with a management key or
-  management session, like `GET /v1/credits`) returns the caller's
-  workspace orders newest first with `status` (`open` by default, or
-  `all`), `limit` (1–100, default 50), and an opaque `before` cursor
-  returned in `next_before`. Each entry carries the plain grade name,
-  `min_privacy` (`open` or `confidential`), prices, counts, and credit
-  totals (never provider names, offer ids, or API key hashes), and the
-  route answers 503 with `Retry-After` when Pool is disabled or its
-  database cannot be reached.
+  the console page `/console/pool` offers an "All" and "Open" filter
+  (`?show=open`; any other value shows all orders). It keeps that choice
+  across pagination links and shows "No open orders." when the open view is
+  empty. "Open" means an order can still be filled: being placed
+  (`pending_new`), waiting for a round (`new`), or partly filled
+  (`partially_filled`). An order that was matched whole (`filled`) is not
+  listed as open even while its granted work is still running. An Instant
+  order is never listed as open, because it ends in the registering call.
+  For programmatic callers, `GET /v1/pool/orders` (authenticated with a
+  management key or management session, like `GET /v1/credits`) returns the
+  caller's workspace orders newest first. It accepts `status` (`open` by
+  default, or `all`), `limit` (1 to 100, default 50), and an opaque
+  `before` cursor returned in `next_before`. Each entry carries the plain
+  grade name, `min_privacy` (`open` or `confidential`), prices, counts, and
+  credit totals, never provider names, offer ids, or API key hashes. The
+  route answers 503 with `Retry-After` when Pool is off or its database
+  cannot be reached. Known limit: the open list reads through the index on
+  `(owner, created_at, order_id)` with `status` as a filter. For a
+  workspace with a long order history and few open orders, a call reads
+  that history until it has a page. The read is limited to 2 seconds and
+  answers 503 past that. A dedicated index for open orders by owner is a
+  later schema change.
 - Tests: worked examples, property tests against independent definitions,
   exact-fraction checks for every money function, and schema tests against a
   real PostgreSQL (they run where `TR_CONFORMANCE_POSTGRES_DSN` is set, as CI

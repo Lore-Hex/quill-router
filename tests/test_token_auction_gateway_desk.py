@@ -217,6 +217,9 @@ def test_desk_for_requires_apply_and_open_service_with_pool() -> None:
         def require_verified(self) -> None:
             return None
 
+        def paused(self) -> bool:
+            return False
+
     class _DrainOnlyWorker:
         def drain(self, *, limit: int = 100, after_outbox_id: int = 0) -> Any:
             _ = (limit, after_outbox_id)
@@ -285,6 +288,8 @@ def test_desk_for_requires_apply_and_open_service_with_pool() -> None:
         assert isinstance(desk, GatewayDesk)
         assert desk.fee_bps == 550
         assert desk.grades == ("advanced",)
+        assert desk._rounds_paused == svc_unopened.fence.paused
+        assert desk._require_verified == svc_unopened.fence.require_verified
         # Second call is idempotent on an already-open pool.
         desk_for(svc_unopened)
         assert lazy_pool.open_calls == 1
@@ -3456,7 +3461,8 @@ def test_pg_desk_register_order_instant_fill_partial_zero_and_replay(
             instant=True,
         )
         assert reg_full.created is True
-        assert reg_full.order.state == OrderState(OrderStatus.FILLED, 2, 0, 2, 0)
+        assert reg_full.order.state == OrderState(OrderStatus.EXPIRED, 2, 0, 2, 0)
+        assert reg_full.order.state.closed == 0
         full_grants = service.book.list_order_grants("ord-inst-full")
         assert len(full_grants) == 1
         assert full_grants[0].quantity == 2
@@ -3572,8 +3578,14 @@ def test_pg_desk_register_order_instant_failure_logged_and_pending_new_skips(
             def __getattr__(self, name: str) -> Any:
                 return getattr(service.book, name)
 
-            def fill_instant(self, order_id: str, *, index_level: int | None = None) -> Any:
-                _ = (order_id, index_level)
+            def fill_instant(
+                self,
+                order_id: str,
+                *,
+                index_level: int | None = None,
+                expire_only: bool = False,
+            ) -> Any:
+                _ = (order_id, index_level, expire_only)
                 raise RuntimeError(sentinel_msg)
 
         desk_fail = GatewayDesk(
@@ -3584,6 +3596,7 @@ def test_pg_desk_register_order_instant_failure_logged_and_pending_new_skips(
             grades=service.grades,
             fee_bps=service.fee_bps,
             require_verified=service.fence.require_verified,
+            rounds_paused=service.fence.paused,
         )
         with caplog.at_level(logging.ERROR, logger="trusted_router.token_auction.gateway_desk"):
             reg_fail = desk_fail.register_order(
@@ -3617,9 +3630,17 @@ def test_pg_desk_register_order_instant_failure_logged_and_pending_new_skips(
             def __getattr__(self, name: str) -> Any:
                 return getattr(service.book, name)
 
-            def fill_instant(self, order_id: str, *, index_level: int | None = None) -> Any:
+            def fill_instant(
+                self,
+                order_id: str,
+                *,
+                index_level: int | None = None,
+                expire_only: bool = False,
+            ) -> Any:
                 instant_calls.append(order_id)
-                return service.book.fill_instant(order_id, index_level=index_level)
+                return service.book.fill_instant(
+                    order_id, index_level=index_level, expire_only=expire_only
+                )
 
         desk_pending = GatewayDesk(
             book=_SpyInstantBook(),  # type: ignore[arg-type]
@@ -3629,6 +3650,7 @@ def test_pg_desk_register_order_instant_failure_logged_and_pending_new_skips(
             grades=service.grades,
             fee_bps=service.fee_bps,
             require_verified=service.fence.require_verified,
+            rounds_paused=service.fence.paused,
         )
         reg_pending = desk_pending.register_order(
             order_id="ord-inst-pending",
@@ -3660,5 +3682,260 @@ def test_pg_desk_register_order_instant_failure_logged_and_pending_new_skips(
                 requests=[(1_000, 100)],
                 instant=1,  # type: ignore[arg-type]
             )
+    finally:
+        service.close()
+
+
+def test_pg_desk_instant_respects_pause_switch_and_require_verified_on_replay(
+    pg_dsn: str,
+    scratch_schema: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """(A2) Paused rounds and unreadable pause switch end Instant orders unfilled with exact log
+    lines; replay with instant=True checks require_verified and skips when unverified/stopped/missing;
+    not paused runs the solo round as before."""
+    index_level = 133_000_000
+    monkeypatch.setattr(service_mod.AuctionService, "index_level", lambda _self, _g: index_level)
+
+    store = InMemoryStore()
+    buyer_user = store.ensure_user("u-a2-buyer", "a2-buyer@example.com")
+    buyer_ws = store.create_workspace(
+        str(buyer_user.id), "a2-buyer-ws", trial_credit_microdollars=0
+    )
+    buyer_id = str(buyer_ws.id)
+    assert store.credit_workspace_once(buyer_id, 50_000_000, "seed-a2-buyer") is True
+
+    seller_user = store.ensure_user("u-a2-seller", "a2-seller@example.com")
+    seller_ws = store.create_workspace(
+        str(seller_user.id), "a2-seller-ws", trial_credit_microdollars=0
+    )
+    seller_id = str(seller_ws.id)
+
+    cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_url=pg_dsn,
+        auction_database_schema=scratch_schema,
+        auction_grades="advanced",
+        auction_fee_bps=550,
+    )
+    service = build_auction_service(cfg, store=store)
+    try:
+        service.apply_schema()
+        assert service.tick(budget_seconds=40.0).error_count == 0
+
+        offer_price = pricing.price_at(index_level, 5_000)
+        buyer_limit = ceiling_price(index_level, 10_000)
+        assert buyer_limit > offer_price
+        service.book.place_offer(
+            offer_id="off-a2",
+            grade="advanced",
+            owner=seller_id,
+            provider="tinfoil",
+            model="m/a2",
+            limit_price=offer_price,
+            max_concurrency=5,
+        )
+        service.book.resume_offer("off-a2")
+
+        def _clear_count() -> int:
+            with service.book_pool.connection() as conn:
+                row = conn.execute("SELECT count(*) FROM auction_clears").fetchone()
+                assert row is not None
+                return int(row[0])
+
+        def _desk_logs() -> list[str]:
+            return [
+                rec.getMessage()
+                for rec in caplog.records
+                if rec.name == "trusted_router.token_auction.gateway_desk"
+            ]
+
+        # Record the clear count after the initial tick (1 scheduled clear).
+        clears_base = _clear_count()
+        desk = desk_for(service)
+
+        # 1. Paused, first call: no clear row, no grant, order "expired", release written and applied,
+        # exact log line `auction_desk.instant_skipped order_id=... reason=paused`.
+        store.put_pool_rounds_paused(True)
+        bal_before_paused = live_credit_summary(buyer_id, store=store)
+        assert bal_before_paused is not None
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="trusted_router.token_auction.gateway_desk"):
+            reg_paused = desk.register_order(
+                order_id="ord-a2-paused",
+                batch_id="batch-a2-paused",
+                owner=buyer_id,
+                api_key_hash="k-a2",
+                grade="advanced",
+                limit_bps=10_000,
+                lifetime_seconds=60,
+                on_deadline=OnDeadline.SPOT,
+                requests=[(1_000, 100)],
+                instant=True,
+            )
+        assert reg_paused.created is True
+        assert reg_paused.order.state == OrderState(OrderStatus.EXPIRED, 1, 0, 0, 0)
+        assert _clear_count() == clears_base
+        assert service.book.list_order_grants("ord-a2-paused") == ()
+        assert [r.kind for r in service.book.list_order_outbox("ord-a2-paused")] == [
+            OutboxKind.HOLD,
+            OutboxKind.RELEASE,
+        ]
+        bal_after_paused = live_credit_summary(buyer_id, store=store)
+        assert bal_after_paused is not None
+        assert bal_after_paused["available"] == bal_before_paused["available"]
+        assert _desk_logs() == [
+            "auction_desk.instant_skipped order_id=ord-a2-paused reason=paused"
+        ]
+        off_after_paused = service.book.get_offer("off-a2")
+        assert off_after_paused is not None and off_after_paused.in_flight == 0
+
+        # 2. Pause unreadable (credit store raises): no clear row, no grant, order "expired",
+        # release written and applied, exact log line with error_type and no secret text.
+        sentinel_err = "pause-store-detail-never-log"
+
+        def _fail_pause_read() -> bool:
+            raise ConnectionError(sentinel_err)
+
+        bal_before_unreadable = live_credit_summary(buyer_id, store=store)
+        assert bal_before_unreadable is not None
+        caplog.clear()
+        with monkeypatch.context() as mp:
+            mp.setattr(store, "get_pool_rounds_paused", _fail_pause_read)
+            with caplog.at_level(logging.WARNING, logger="trusted_router.token_auction.gateway_desk"):
+                reg_unreadable = desk.register_order(
+                    order_id="ord-a2-unreadable",
+                    batch_id="batch-a2-unreadable",
+                    owner=buyer_id,
+                    api_key_hash="k-a2",
+                    grade="advanced",
+                    limit_bps=10_000,
+                    lifetime_seconds=60,
+                    on_deadline=OnDeadline.SPOT,
+                    requests=[(1_000, 100)],
+                    instant=True,
+                )
+        assert reg_unreadable.created is True
+        assert reg_unreadable.order.state == OrderState(OrderStatus.EXPIRED, 1, 0, 0, 0)
+        assert _clear_count() == clears_base
+        assert service.book.list_order_grants("ord-a2-unreadable") == ()
+        assert [r.kind for r in service.book.list_order_outbox("ord-a2-unreadable")] == [
+            OutboxKind.HOLD,
+            OutboxKind.RELEASE,
+        ]
+        bal_after_unreadable = live_credit_summary(buyer_id, store=store)
+        assert bal_after_unreadable is not None
+        assert bal_after_unreadable["available"] == bal_before_unreadable["available"]
+        assert _desk_logs() == [
+            "auction_desk.instant_skipped order_id=ord-a2-unreadable "
+            "reason=pause_unreadable error_type=ConnectionError"
+        ]
+        assert all(sentinel_err not in rec.getMessage() for rec in caplog.records)
+
+        # 3. Replay with instant=True while require_verified raises BookStopped:
+        # no solo round runs, order stays untouched (NEW), exact log line for each reason.
+        store.put_pool_rounds_paused(False)
+        reg_open = desk.register_order(
+            order_id="ord-a2-replay",
+            batch_id="batch-a2-replay",
+            owner=buyer_id,
+            api_key_hash="k-a2",
+            grade="advanced",
+            limit_bps=10_000,
+            lifetime_seconds=60,
+            on_deadline=OnDeadline.SPOT,
+            requests=[(1_000, 100)],
+            instant=False,
+        )
+        assert reg_open.order.state == OrderState(OrderStatus.NEW, 1, 1, 0, 0)
+
+        # First test real unverified database state (verified_at expired > 10 minutes ago).
+        with service.book_pool.connection() as conn, conn.transaction():
+            conn.execute(
+                "UPDATE auction_fence SET verified_at = clock_timestamp() - interval '15 minutes'"
+            )
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="trusted_router.token_auction.gateway_desk"):
+            replay_unverified = desk.register_order(
+                order_id="ord-a2-replay",
+                batch_id="batch-a2-replay",
+                owner=buyer_id,
+                api_key_hash="k-a2",
+                grade="advanced",
+                limit_bps=10_000,
+                lifetime_seconds=60,
+                on_deadline=OnDeadline.SPOT,
+                requests=[(1_000, 100)],
+                instant=True,
+            )
+        assert replay_unverified.created is False
+        assert replay_unverified.order == reg_open.order
+        assert _clear_count() == clears_base
+        assert service.book.list_order_grants("ord-a2-replay") == ()
+        assert _desk_logs() == [
+            "auction_desk.instant_skipped order_id=ord-a2-replay reason=unverified"
+        ]
+
+        # Also test stopped and missing reasons carried by BookStopped from require_verified.
+        for reason in ("stopped", "missing"):
+            def _raise_reason(r: str = reason) -> None:
+                raise BookStopped(r)
+
+            desk_reason = GatewayDesk(
+                book=service.book,
+                pool=service.book_pool,
+                apply_ledger=service.worker.apply,  # type: ignore[attr-defined]
+                index_level=service.index_level,
+                grades=service.grades,
+                fee_bps=service.fee_bps,
+                require_verified=_raise_reason,
+                rounds_paused=service.fence.paused,
+            )
+            caplog.clear()
+            with caplog.at_level(logging.WARNING, logger="trusted_router.token_auction.gateway_desk"):
+                replay_res = desk_reason.register_order(
+                    order_id="ord-a2-replay",
+                    batch_id="batch-a2-replay",
+                    owner=buyer_id,
+                    api_key_hash="k-a2",
+                    grade="advanced",
+                    limit_bps=10_000,
+                    lifetime_seconds=60,
+                    on_deadline=OnDeadline.SPOT,
+                    requests=[(1_000, 100)],
+                    instant=True,
+                )
+            assert replay_res.order == reg_open.order
+            assert _desk_logs() == [
+                f"auction_desk.instant_skipped order_id=ord-a2-replay reason={reason}"
+            ]
+
+        # 4. Not paused and verified: solo round runs as before and matches.
+        with service.book_pool.connection() as conn, conn.transaction():
+            conn.execute("UPDATE auction_fence SET verified_at = clock_timestamp()")
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="trusted_router.token_auction.gateway_desk"):
+            reg_ok = desk.register_order(
+                order_id="ord-a2-ok",
+                batch_id="batch-a2-ok",
+                owner=buyer_id,
+                api_key_hash="k-a2",
+                grade="advanced",
+                limit_bps=10_000,
+                lifetime_seconds=60,
+                on_deadline=OnDeadline.SPOT,
+                requests=[(1_000, 100)],
+                instant=True,
+            )
+        assert reg_ok.created is True
+        assert reg_ok.order.state == OrderState(OrderStatus.EXPIRED, 1, 0, 1, 0)
+        assert reg_ok.order.state.closed == 0
+        assert _clear_count() == clears_base + 1
+        grants_ok = service.book.list_order_grants("ord-a2-ok")
+        assert len(grants_ok) == 1 and grants_ok[0].price == buyer_limit
+        assert _desk_logs() == []
     finally:
         service.close()

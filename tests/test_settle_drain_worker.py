@@ -124,8 +124,9 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
             routes.remove(gateway_route)
             routes.append([f"{prefix}/rerank", ["POST"], "register_compat_stub_routes.<locals>.rerank"])
     routes.sort()
-    # Only the two reviewed billing-lookup aliases may extend this inventory;
-    # keep the frozen lifecycle and all other route identities unchanged.
+    # Only the reviewed billing-lookup and Pool orders API aliases may extend
+    # this inventory; keep the frozen lifecycle and all other route identities
+    # unchanged.
     for prefix in ("", "/v1"):
         billing_route = [f"{prefix}/requests/{{gateway_request_id}}/billing", ["GET"],
                          "register_activity_routes.<locals>.request_billing"]

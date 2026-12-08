@@ -536,6 +536,7 @@ def test_every_bool_argument_of_every_public_method_is_validated_before_sql() ->
         ),
         ("record_hold_result", "refused"): lambda b, v: b.record_hold_result("o1", refused=v),
         ("run_round", "once_per_minute"): lambda b, v: b.run_round("pro", once_per_minute=v),
+        ("fill_instant", "expire_only"): lambda b, v: b.fill_instant("o1", expire_only=v),
     }
 
     discovered: set[tuple[str, str]] = set()
@@ -12336,8 +12337,16 @@ def test_fill_instant_two_offers_full_and_partial_fill_and_expiry_matches_run_ro
         ("off-cheap", 3, 50_000_000),
         ("off-dear", 2, 50_000_000),
     ]
-    assert res_full.order.state == OrderState(OrderStatus.FILLED, 5, 0, 5, 0)
+    assert res_full.order.state == OrderState(OrderStatus.EXPIRED, 5, 0, 5, 0)
+    assert res_full.order.state.closed == 0
     assert book.get_order("ord-full") == res_full.order
+    full_exp_events = [e for e in env.list_events(order_id="ord-full") if e[0] == "order_expired"]
+    assert len(full_exp_events) == 1
+    assert full_exp_events[0][6] == {
+        "on_deadline": "spot",
+        "closed_open": 0,
+        "granted_remaining": 5,
+    }
     off_cheap = book.get_offer("off-cheap")
     off_dear = book.get_offer("off-dear")
     off_above = book.get_offer("off-above")
@@ -12528,7 +12537,8 @@ def test_fill_instant_does_not_touch_other_buyers_resting_order(env: BookEnv) ->
     res = book.fill_instant("ord-instant")
     assert res.ran is True
     assert res.round is not None and res.round.price == 50_000_000 and res.round.volume == 3
-    assert res.order.state == OrderState(OrderStatus.FILLED, 3, 0, 3, 0)
+    assert res.order.state == OrderState(OrderStatus.EXPIRED, 3, 0, 3, 0)
+    assert res.order.state.closed == 0
 
     assert book.get_order("ord-resting") == resting_before
     assert book.list_order_grants("ord-resting") == ()
@@ -12690,6 +12700,38 @@ def test_fill_instant_halted_grade_and_stopped_fence(env: BookEnv) -> None:
     assert off is not None and off.in_flight == 0
 
     book.resume_grade("pro")
+    # expire_only=True on an unhalted grade shares the halted branch: ends unfilled, no clear row,
+    # same release and order_expired event, and refuses with BookStopped when the book is stopped.
+    book.place_order(
+        order_id="ord-expire-only",
+        grade="pro",
+        owner="buyer-exp-only",
+        batch_id="batch-expire-only",
+        limit_price=50_000_000,
+        quantity=3,
+        hold_microdollars=3_000,
+        lifetime_seconds=60,
+    )
+    book.record_hold_result("ord-expire-only", refused=False)
+    res_eo = book.fill_instant("ord-expire-only", expire_only=True)
+    assert res_eo.ran is True
+    assert res_eo.halted is False
+    assert res_eo.round is None
+    assert res_eo.grants == ()
+    assert res_eo.order.state == OrderState(OrderStatus.EXPIRED, 3, 0, 0, 0)
+    with env.pool.connection() as conn:
+        assert conn.execute("SELECT count(*) FROM auction_clears").fetchone() == (0,)
+    assert [row.kind for row in book.list_order_outbox("ord-expire-only")] == [
+        OutboxKind.HOLD,
+        OutboxKind.RELEASE,
+    ]
+    halted_ev = [e for e in env.list_events(order_id="ord-halted") if e[0] == "order_expired"]
+    eo_ev = [e for e in env.list_events(order_id="ord-expire-only") if e[0] == "order_expired"]
+    assert len(halted_ev) == 1 and len(eo_ev) == 1
+    assert eo_ev[0][6] == halted_ev[0][6]
+    off_after_eo = book.get_offer("off-1")
+    assert off_after_eo is not None and off_after_eo.in_flight == 0
+
     book.place_order(
         order_id="ord-fenced",
         grade="pro",
@@ -12709,6 +12751,9 @@ def test_fill_instant_halted_grade_and_stopped_fence(env: BookEnv) -> None:
     with pytest.raises(BookStopped) as exc_info:
         book.fill_instant("ord-fenced")
     assert exc_info.value.reason == "stopped"
+    with pytest.raises(BookStopped) as exc_info_eo:
+        book.fill_instant("ord-fenced", expire_only=True)
+    assert exc_info_eo.value.reason == "stopped"
     still_new = book.get_order("ord-fenced")
     assert still_new is not None and still_new.state.status is OrderStatus.NEW
 
@@ -12867,10 +12912,10 @@ def test_fill_instant_second_call_and_pending_new_do_nothing(env: BookEnv) -> No
     assert r_pending.order.state == OrderState(OrderStatus.PENDING_NEW, 2, 2, 0, 0)
     assert _table_row_counts(env.pool) == counts_before_pending
 
-    # 2. Fund, run once (fills), then second call does nothing.
+    # 2. Fund, run once (matches whole and ends expired), then second call does nothing.
     book.record_hold_result("ord-1", refused=False)
     r_first = book.fill_instant("ord-1")
-    assert r_first.ran is True and r_first.order.state.status is OrderStatus.FILLED
+    assert r_first.ran is True and r_first.order.state == OrderState(OrderStatus.EXPIRED, 2, 0, 2, 0)
     counts_after_first = _table_row_counts(env.pool)
     r_second = book.fill_instant("ord-1")
     assert r_second.ran is False
@@ -13114,8 +13159,14 @@ def test_fill_instant_concurrency_with_run_round_and_competing_solo_rounds(env: 
 
         total_solo_grants = sum(len(r.grants) for r in solo_results)
         assert total_solo_grants == 1
-        statuses = sorted(r.order.state.status.value for r in solo_results)
-        assert statuses == ["expired", "filled"]
+        assert [r.order.state.status for r in solo_results] == [
+            OrderStatus.EXPIRED,
+            OrderStatus.EXPIRED,
+        ]
+        assert sorted((len(r.grants), r.order.state.granted, r.order.state.closed) for r in solo_results) == [
+            (0, 0, 1),
+            (1, 1, 0),
+        ]
         off_one = book.get_offer("off-one-slot")
         assert off_one is not None and off_one.in_flight == 1
     finally:
@@ -13198,9 +13249,442 @@ def test_fill_instant_grants_claim_settle_and_charge_at_buyers_limit(env: BookEn
 
     final_order = book.get_order("ord-e2e")
     assert final_order is not None
-    assert final_order.state == OrderState(OrderStatus.FILLED, 2, 0, 0, 2)
+    assert final_order.state == OrderState(OrderStatus.EXPIRED, 2, 0, 0, 2)
+    assert final_order.state.closed == 0
     assert final_order.charged_microdollars == expected_charge
     final_offer = book.get_offer("off-1")
     assert final_offer is not None and final_offer.in_flight == 0
 
+    env.assert_invariants()
+
+
+def test_fill_instant_matched_whole_zero_delivery_lapse_full_partial_and_views(
+    env: BookEnv,
+) -> None:
+    """(A1) A solo-matched Instant order always ends expired; zero delivery and lease lapse
+    never reopen it or let a later scheduled round match it; full, partial, and multi-grant
+    outcomes write the release exactly once with the right amount; views and ledger worker agree;
+    and a scheduled round never produces expired with closed == 0."""
+    from trusted_router.storage import InMemoryStore
+    from trusted_router.token_auction.ledger import AuctionLedgerWorker, StoreAuctionLedger
+    from trusted_router.token_auction.lifecycle import OPEN_ORDER_STATUSES
+    from trusted_router.token_auction.views import AuctionViews
+
+    book = env.book
+    views = AuctionViews(env.pool)
+    book.add_grade("pro")
+
+    book.place_offer(
+        offer_id="off-a",
+        grade="pro",
+        owner="seller-a",
+        provider="p-a",
+        model="m-a",
+        limit_price=30_000_000,
+        max_concurrency=2,
+        reveal_provider=True,
+    )
+    book.place_offer(
+        offer_id="off-b",
+        grade="pro",
+        owner="seller-b",
+        provider="p-b",
+        model="m-b",
+        limit_price=35_000_000,
+        max_concurrency=3,
+    )
+    book.resume_offer("off-a")
+    book.resume_offer("off-b")
+
+    buyer_limit = 50_000_000
+
+    # 1. Solo-filled order whose provider delivers nothing (settle with zero):
+    # stays expired, nothing open, release written once returning whole hold,
+    # no later scheduled round sees it.
+    hold_zero = order_hold_microdollars(buyer_limit, [(1_000, 200)] * 2)
+    book.place_order(
+        order_id="ord-solo-zero",
+        grade="pro",
+        owner="buyer-1",
+        batch_id="batch-solo-zero",
+        limit_price=buyer_limit,
+        quantity=2,
+        hold_microdollars=hold_zero,
+        lifetime_seconds=3600,
+    )
+    book.record_hold_result("ord-solo-zero", refused=False)
+    res_zero = book.fill_instant("ord-solo-zero")
+    assert res_zero.ran is True
+    assert res_zero.order.state == OrderState(OrderStatus.EXPIRED, 2, 0, 2, 0)
+    assert res_zero.order.state.closed == 0
+    assert [row.kind for row in book.list_order_outbox("ord-solo-zero")] == [OutboxKind.HOLD]
+
+    # Ready orders, claim, and renew work on an expired Instant order with closed == 0.
+    ready = book.ready_orders(limit=10)
+    assert any(r.order_id == "ord-solo-zero" for r in ready)
+    claimed_zero = book.claim_grants("gw-1", limit=5, lease_seconds=300, order_id="ord-solo-zero")
+    assert len(claimed_zero) == 1
+    renewed_zero = book.renew_lease(claimed_zero[0].grant_id, "gw-1", lease_seconds=600)
+    assert renewed_zero.status is GrantStatus.CLAIMED
+
+    # Settle with zero delivery.
+    settled_zero = book.settle_grant(
+        claimed_zero[0].grant_id,
+        "gw-1",
+        delivered_quantity=0,
+        input_tokens=0,
+        output_tokens=0,
+        fee_bps=550,
+    )
+    assert settled_zero.status is GrantStatus.SETTLED
+    assert settled_zero.charged_microdollars == 0
+
+    ord_zero_after = book.get_order("ord-solo-zero")
+    assert ord_zero_after is not None
+    assert ord_zero_after.state == OrderState(OrderStatus.EXPIRED, 2, 0, 0, 0)
+    assert ord_zero_after.state.open == 0
+    assert ord_zero_after.state.closed == 2
+    outbox_zero = book.list_order_outbox("ord-solo-zero")
+    assert [row.kind for row in outbox_zero] == [OutboxKind.HOLD, OutboxKind.RELEASE]
+    assert outbox_zero[1].amount_microdollars == hold_zero
+
+    # Run a later scheduled round with live capacity available: must not match or alter ord-solo-zero.
+    events_zero_before = env.list_events(order_id="ord-solo-zero")
+    rnd_after_zero = book.run_round("pro")
+    assert rnd_after_zero.grants == ()
+    assert book.get_order("ord-solo-zero") == ord_zero_after
+    assert book.list_order_grants("ord-solo-zero") == (settled_zero,)
+    assert book.list_order_outbox("ord-solo-zero") == outbox_zero
+    assert env.list_events(order_id="ord-solo-zero") == events_zero_before
+
+    # 2. Solo-filled order whose lease lapses: stays expired, nothing open,
+    # release written once returning whole hold, no later scheduled round sees it.
+    hold_lapse = order_hold_microdollars(buyer_limit, [(1_000, 200)] * 2)
+    book.place_order(
+        order_id="ord-solo-lapse",
+        grade="pro",
+        owner="buyer-1",
+        batch_id="batch-solo-lapse",
+        limit_price=buyer_limit,
+        quantity=2,
+        hold_microdollars=hold_lapse,
+        lifetime_seconds=3600,
+    )
+    book.record_hold_result("ord-solo-lapse", refused=False)
+    res_lapse = book.fill_instant("ord-solo-lapse")
+    assert res_lapse.order.state == OrderState(OrderStatus.EXPIRED, 2, 0, 2, 0)
+    assert res_lapse.order.state.closed == 0
+    claimed_lapse = book.claim_grants("gw-1", limit=5, lease_seconds=300, order_id="ord-solo-lapse")
+    assert len(claimed_lapse) == 1
+    env.expire_grant_lease(claimed_lapse[0].grant_id)
+    lapsed_res = book.lapse_grants(offered_max_age_seconds=180, grade="pro")
+    assert [g.grant_id for g in lapsed_res.grants] == [claimed_lapse[0].grant_id]
+
+    ord_lapse_after = book.get_order("ord-solo-lapse")
+    assert ord_lapse_after is not None
+    assert ord_lapse_after.state == OrderState(OrderStatus.EXPIRED, 2, 0, 0, 0)
+    assert ord_lapse_after.state.open == 0
+    assert ord_lapse_after.state.closed == 2
+    outbox_lapse = book.list_order_outbox("ord-solo-lapse")
+    assert [row.kind for row in outbox_lapse] == [OutboxKind.HOLD, OutboxKind.RELEASE]
+    assert outbox_lapse[1].amount_microdollars == hold_lapse
+
+    events_lapse_before = env.list_events(order_id="ord-solo-lapse")
+    rnd_after_lapse = book.run_round("pro")
+    assert rnd_after_lapse.grants == ()
+    assert book.get_order("ord-solo-lapse") == ord_lapse_after
+    assert book.list_order_outbox("ord-solo-lapse") == outbox_lapse
+    assert env.list_events(order_id="ord-solo-lapse") == events_lapse_before
+
+    # 3. Solo-filled order delivered in full + views + ledger worker check.
+    store = InMemoryStore()
+    b_user = store.ensure_user("u-a1-buyer", "a1-buyer@example.com")
+    b_ws = store.create_workspace(str(b_user.id), "a1-buyer-ws", trial_credit_microdollars=0)
+    buyer_ws_id = str(b_ws.id)
+    assert store.credit_workspace_once(buyer_ws_id, 50_000_000, "seed-a1-buyer") is True
+    s_user = store.ensure_user("u-a1-seller", "a1-seller@example.com")
+    s_ws = store.create_workspace(str(s_user.id), "a1-seller-ws", trial_credit_microdollars=0)
+    seller_ws_id = str(s_ws.id)
+    book.place_offer(
+        offer_id="off-ledger",
+        grade="pro",
+        owner=seller_ws_id,
+        provider="p-ledger",
+        model="m-ledger",
+        limit_price=20_000_000,
+        max_concurrency=2,
+        reveal_provider=True,
+    )
+    book.resume_offer("off-ledger")
+    worker = AuctionLedgerWorker(book, StoreAuctionLedger(store))
+
+    hold_full = order_hold_microdollars(buyer_limit, [(10_000, 2_000)] * 2)
+    book.place_order(
+        order_id="ord-solo-full",
+        grade="pro",
+        owner=buyer_ws_id,
+        batch_id="batch-solo-full",
+        limit_price=buyer_limit,
+        quantity=2,
+        hold_microdollars=hold_full,
+        lifetime_seconds=3600,
+    )
+    assert worker.apply("ord-solo-full").hold.applied == 1
+    res_full = book.fill_instant("ord-solo-full")
+    assert res_full.order.state == OrderState(OrderStatus.EXPIRED, 2, 0, 2, 0)
+    assert res_full.order.state.closed == 0
+
+    # Views while granted: omitted from open list and resting_orders, visible in all/get_order_for/order_fills.
+    assert views.list_orders(buyer_ws_id, status=OPEN_ORDER_STATUSES) == ()
+    all_orders = views.list_orders(buyer_ws_id)
+    assert [o.order_id for o in all_orders] == ["ord-solo-full"]
+    assert views.get_order_for(buyer_ws_id, "ord-solo-full").state == res_full.order.state
+    fills_before = views.order_fills(buyer_ws_id, "ord-solo-full")
+    assert len(fills_before) == 1 and fills_before[0].status is GrantStatus.OFFERED
+    resting = {r.grade: r for r in book.resting_orders()}
+    assert resting["pro"].open_orders == 0 and resting["pro"].open_quantity == 0
+
+    claimed_full = book.claim_grants("gw-1", limit=5, lease_seconds=300, order_id="ord-solo-full")
+    assert len(claimed_full) == 1
+    settled_full = book.settle_grant(
+        claimed_full[0].grant_id,
+        "gw-1",
+        delivered_quantity=2,
+        input_tokens=5_000,
+        output_tokens=1_000,
+        cached_tokens=500,
+        fee_bps=550,
+    )
+    expected_charge = usage_cost_microdollars(
+        buyer_limit, input_tokens=5_000, output_tokens=1_000, cached_tokens=500
+    )
+    assert settled_full.charged_microdollars == expected_charge
+    ord_full_after = book.get_order("ord-solo-full")
+    assert ord_full_after is not None
+    assert ord_full_after.state == OrderState(OrderStatus.EXPIRED, 2, 0, 0, 2)
+    assert ord_full_after.state.done == ord_full_after.state.quantity
+    assert ord_full_after.state.closed == 0
+    outbox_full = book.list_order_outbox("ord-solo-full")
+    assert [row.kind for row in outbox_full] == [
+        OutboxKind.HOLD,
+        OutboxKind.CHARGE,
+        OutboxKind.RELEASE,
+    ]
+    assert outbox_full[1].amount_microdollars == expected_charge
+    assert outbox_full[2].amount_microdollars == hold_full - expected_charge
+    drain_full = worker.apply("ord-solo-full")
+    assert drain_full.charge.applied == 1
+    assert drain_full.release.applied == 1
+    assert drain_full.failed == 0
+    fills_after = views.order_fills(buyer_ws_id, "ord-solo-full")
+    assert len(fills_after) == 1 and fills_after[0].status is GrantStatus.SETTLED
+    assert fills_after[0].delivered_quantity == 2
+
+    # 4. Solo-filled order with partial delivery on a single grant: undelivered closes, never reopens.
+    hold_part_deliv = order_hold_microdollars(buyer_limit, [(10_000, 2_000)] * 2)
+    book.place_order(
+        order_id="ord-solo-partial-deliv",
+        grade="pro",
+        owner="buyer-1",
+        batch_id="batch-solo-partial-deliv",
+        limit_price=buyer_limit,
+        quantity=2,
+        hold_microdollars=hold_part_deliv,
+        lifetime_seconds=3600,
+    )
+    book.record_hold_result("ord-solo-partial-deliv", refused=False)
+    book.fill_instant("ord-solo-partial-deliv")
+    cl_pd = book.claim_grants("gw-1", limit=5, lease_seconds=300, order_id="ord-solo-partial-deliv")
+    assert len(cl_pd) == 1
+    s_pd = book.settle_grant(
+        cl_pd[0].grant_id,
+        "gw-1",
+        delivered_quantity=1,
+        input_tokens=2_000,
+        output_tokens=500,
+        fee_bps=550,
+    )
+    ord_pd = book.get_order("ord-solo-partial-deliv")
+    assert ord_pd is not None
+    assert ord_pd.state == OrderState(OrderStatus.EXPIRED, 2, 0, 0, 1)
+    assert ord_pd.state.open == 0 and ord_pd.state.closed == 1
+    ob_pd = book.list_order_outbox("ord-solo-partial-deliv")
+    assert [row.kind for row in ob_pd] == [OutboxKind.HOLD, OutboxKind.CHARGE, OutboxKind.RELEASE]
+    assert ob_pd[2].amount_microdollars == hold_part_deliv - s_pd.charged_microdollars
+    assert book.run_round("pro").grants == ()
+
+    # 5. Partly filled Instant order across two grants (2+2+3=7 capacity vs qty 9 -> 7 granted in 3 grants,
+    # 2 closed immediately; pause off-ledger so exactly 2 offers: off-a=2, off-b=3 -> qty 7 gets 5 in 2 grants,
+    # 2 closed): deliver first grant in full, hand back second grant -> release written ONCE on last grant.
+    book.pause_offer("off-ledger")
+    hold_mix = order_hold_microdollars(buyer_limit, [(10_000, 2_000)] * 7)
+    book.place_order(
+        order_id="ord-part-mix",
+        grade="pro",
+        owner="buyer-1",
+        batch_id="batch-part-mix",
+        limit_price=buyer_limit,
+        quantity=7,
+        hold_microdollars=hold_mix,
+        lifetime_seconds=3600,
+    )
+    book.record_hold_result("ord-part-mix", refused=False)
+    res_mix = book.fill_instant("ord-part-mix")
+    assert res_mix.order.state == OrderState(OrderStatus.EXPIRED, 7, 0, 5, 0)
+    assert len(res_mix.grants) == 2
+    assert [row.kind for row in book.list_order_outbox("ord-part-mix")] == [OutboxKind.HOLD]
+
+    cl_mix = book.claim_grants("gw-1", limit=10, lease_seconds=300, order_id="ord-part-mix")
+    assert len(cl_mix) == 2
+    g_first, g_second = cl_mix[0], cl_mix[1]
+    settled_first = book.settle_grant(
+        g_first.grant_id,
+        "gw-1",
+        delivered_quantity=g_first.quantity,
+        input_tokens=4_000,
+        output_tokens=800,
+        fee_bps=550,
+    )
+    # After first grant settles, second is still granted -> NO release yet.
+    mid_mix = book.get_order("ord-part-mix")
+    assert mid_mix is not None
+    assert mid_mix.state == OrderState(
+        OrderStatus.EXPIRED, 7, 0, g_second.quantity, g_first.quantity
+    )
+    assert [row.kind for row in book.list_order_outbox("ord-part-mix")] == [
+        OutboxKind.HOLD,
+        OutboxKind.CHARGE,
+    ]
+
+    # Hand back second grant via zero delivery (or lapse): now final -> release written ONCE.
+    book.settle_grant(
+        g_second.grant_id,
+        "gw-1",
+        delivered_quantity=0,
+        input_tokens=0,
+        output_tokens=0,
+        fee_bps=550,
+    )
+    end_mix = book.get_order("ord-part-mix")
+    assert end_mix is not None
+    assert end_mix.state == OrderState(OrderStatus.EXPIRED, 7, 0, 0, g_first.quantity)
+    assert end_mix.state.open == 0
+    assert end_mix.state.closed == 7 - g_first.quantity
+    ob_mix = book.list_order_outbox("ord-part-mix")
+    assert [row.kind for row in ob_mix] == [OutboxKind.HOLD, OutboxKind.CHARGE, OutboxKind.RELEASE]
+    assert ob_mix[2].amount_microdollars == hold_mix - settled_first.charged_microdollars
+    assert book.run_round("pro").grants == ()
+
+    # 6. Scheduled-round invariant: a scheduled round never produces EXPIRED with closed == 0.
+    # A whole-filled order past its deadline stays FILLED; only when a grant is handed back does it
+    # reopen (open > 0) and then a scheduled round expires it with closed > 0.
+    book.place_order(
+        order_id="ord-sched-filled",
+        grade="pro",
+        owner="buyer-1",
+        batch_id="batch-sched-filled",
+        limit_price=buyer_limit,
+        quantity=2,
+        hold_microdollars=hold_zero,
+        lifetime_seconds=60,
+    )
+    book.record_hold_result("ord-sched-filled", refused=False)
+    rnd_fill = book.run_round("pro")
+    assert len(rnd_fill.grants) == 1
+    sched_ord = book.get_order("ord-sched-filled")
+    assert sched_ord is not None and sched_ord.state == OrderState(OrderStatus.FILLED, 2, 0, 2, 0)
+
+    env.expire_order_deadline("ord-sched-filled")
+    rnd_past = book.run_round("pro")
+    assert "ord-sched-filled" not in rnd_past.expired_order_ids
+    still_filled = book.get_order("ord-sched-filled")
+    assert still_filled is not None and still_filled.state.status is OrderStatus.FILLED
+
+    # Hand back the grant -> reopens to NEW (open=2), then scheduled round expires it with closed=2 > 0.
+    cl_sched = book.claim_grants("gw-1", limit=5, lease_seconds=300, order_id="ord-sched-filled")
+    assert len(cl_sched) == 1
+    book.settle_grant(
+        cl_sched[0].grant_id,
+        "gw-1",
+        delivered_quantity=0,
+        input_tokens=0,
+        output_tokens=0,
+        fee_bps=550,
+    )
+    reopened = book.get_order("ord-sched-filled")
+    assert reopened is not None and reopened.state == OrderState(OrderStatus.NEW, 2, 2, 0, 0)
+    rnd_exp = book.run_round("pro")
+    assert "ord-sched-filled" in rnd_exp.expired_order_ids
+    exp_sched = book.get_order("ord-sched-filled")
+    assert exp_sched is not None and exp_sched.state == OrderState(OrderStatus.EXPIRED, 2, 0, 0, 0)
+    assert exp_sched.state.closed == 2 and exp_sched.state.closed > 0
+
+    env.assert_invariants()
+
+
+def test_round_cleared_event_marks_solo_only_and_leaves_scheduled_unchanged(env: BookEnv) -> None:
+    """(A3) Solo round's round_cleared detail includes 'solo': True; scheduled round's has no 'solo' key."""
+    book = env.book
+    book.add_grade("pro")
+    book.place_offer(
+        offer_id="off-1",
+        grade="pro",
+        owner="seller-1",
+        provider="p1",
+        model="m1",
+        limit_price=30_000_000,
+        max_concurrency=10,
+    )
+    book.resume_offer("off-1")
+
+    for oid in ("ord-solo", "ord-sched"):
+        book.place_order(
+            order_id=oid,
+            grade="pro",
+            owner=f"buyer-{oid}",
+            batch_id=f"batch-{oid}",
+            limit_price=50_000_000,
+            quantity=2,
+            hold_microdollars=10_000,
+            lifetime_seconds=3600,
+        )
+        book.record_hold_result(oid, refused=False)
+
+    solo_res = book.fill_instant("ord-solo")
+    assert solo_res.round is not None
+    sched_res = book.run_round("pro")
+    assert sched_res.round is not None
+
+    round_events = {
+        e[4]: e[6]
+        for e in env.list_events()
+        if e[0] == "round_cleared"
+    }
+    solo_detail = round_events[solo_res.round.clear_id]
+    sched_detail = round_events[sched_res.round.clear_id]
+
+    assert solo_detail == {
+        "index_level": None,
+        "price": 50_000_000,
+        "volume": 2,
+        "demand_at_price": 2,
+        "supply_at_price": 10,
+        "grants": 1,
+        "expired_orders": 1,
+        "self_match_blocked": [],
+        "solo": True,
+    }
+    assert solo_detail["solo"] is True
+
+    assert "solo" not in sched_detail
+    assert sched_detail == {
+        "index_level": None,
+        "price": 30_000_000,
+        "volume": 2,
+        "demand_at_price": 2,
+        "supply_at_price": 8,
+        "grants": 1,
+        "expired_orders": 0,
+        "self_match_blocked": [],
+    }
     env.assert_invariants()

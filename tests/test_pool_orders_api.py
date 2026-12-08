@@ -6,9 +6,13 @@ import base64
 import json
 import logging
 import os
+import subprocess
+import sys
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
 
 import psycopg
 import psycopg_pool
@@ -18,17 +22,24 @@ from fastapi.testclient import TestClient
 from tests.pool_fakes import FakeExchange, make_order
 from trusted_router import pool_portal
 from trusted_router.config import Settings
+from trusted_router.errors import ExpectedHTTPException
 from trusted_router.main import create_app
+from trusted_router.routes import pool_orders as pool_orders_routes
+from trusted_router.scopes import SCOPE_INFERENCE
+from trusted_router.sentry_config import before_send as sentry_before_send
 from trusted_router.storage import STORE
 from trusted_router.storage_models import User, Workspace
+from trusted_router.token_auction.access import workspace_allowed
 from trusted_router.token_auction.book import BookStopped
-from trusted_router.token_auction.lifecycle import OnDeadline, OrderStatus
+from trusted_router.token_auction.lifecycle import OPEN_ORDER_STATUSES, OnDeadline, OrderStatus
 from trusted_router.token_auction.service import (
     AuctionUnavailable,
     get_auction_service,
     reset_auction_service_for_tests,
 )
 from trusted_router.token_auction.views import ViewTimeout, ViewUnavailable
+
+_ROOT = Path(__file__).resolve().parents[1]
 
 EXPECTED_ORDER_FIELDS = frozenset(
     {
@@ -349,12 +360,39 @@ def test_limit_min_and_max_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
     _install_fake_exchange(monkeypatch, fake)
     client = _make_client()
     _user, ws, key = _create_workspace_and_key("pool-api-limit-ok@example.com")
-    fake.views.orders = [make_order(order_id="ord-1", owner=ws.id, batch_id="batch-1")]
+    base = datetime(2026, 12, 6, 20, 0, 0, tzinfo=UTC)
+    fake.views.orders = [
+        make_order(order_id="ord-2", owner=ws.id, batch_id="batch-2", created_at=base),
+        make_order(
+            order_id="ord-1",
+            owner=ws.id,
+            batch_id="batch-1",
+            created_at=base - timedelta(seconds=1),
+        ),
+    ]
 
-    for valid in (1, 100):
-        resp = client.get("/v1/pool/orders", params={"limit": valid}, headers=_auth(key))
-        assert resp.status_code == 200
-        assert len(resp.json()["data"]) == 1
+    r_min = client.get("/v1/pool/orders", params={"limit": 1}, headers=_auth(key))
+    assert r_min.status_code == 200
+    body_min = r_min.json()
+    assert [item["order_id"] for item in body_min["data"]] == ["ord-2"]
+    assert body_min["next_before"] is not None
+
+    r_max = client.get("/v1/pool/orders", params={"limit": 100}, headers=_auth(key))
+    assert r_max.status_code == 200
+    body_max = r_max.json()
+    assert [item["order_id"] for item in body_max["data"]] == ["ord-2", "ord-1"]
+    assert body_max["next_before"] is None
+
+    r_default = client.get("/v1/pool/orders", headers=_auth(key))
+    assert r_default.status_code == 200
+    assert [item["order_id"] for item in r_default.json()["data"]] == ["ord-2", "ord-1"]
+
+    # The route asks the view for limit + 1 to detect whether another page exists.
+    assert fake.views.list_orders_calls == [
+        (ws.id, 2, None, OPEN_ORDER_STATUSES),
+        (ws.id, 101, None, OPEN_ORDER_STATUSES),
+        (ws.id, 51, None, OPEN_ORDER_STATUSES),
+    ]
 
 
 def test_three_page_pagination_exact_and_remainder(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -365,6 +403,25 @@ def test_three_page_pagination_exact_and_remainder(monkeypatch: pytest.MonkeyPat
     t1 = datetime(2026, 12, 6, 20, 0, 10, tzinfo=UTC)
     t0 = datetime(2026, 12, 6, 20, 0, 0, tzinfo=UTC)
 
+    def _walk(limit: int) -> tuple[list[int], list[str]]:
+        page_sizes: list[int] = []
+        seen: list[str] = []
+        before: str | None = None
+        while True:
+            params: dict[str, object] = {"limit": limit}
+            if before is not None:
+                params["before"] = before
+            resp = client.get("/v1/pool/orders", params=params, headers=_auth(key))
+            assert resp.status_code == 200
+            body = resp.json()
+            page_sizes.append(len(body["data"]))
+            seen.extend(item["order_id"] for item in body["data"])
+            before = body["next_before"]
+            if before is None:
+                break
+            assert len(page_sizes) < 10
+        return page_sizes, seen
+
     # 6 open orders with created_at ties across pages -> exact 3 pages of 2.
     fake.views.orders = [
         make_order(order_id="ord-f", owner=ws.id, batch_id="b-f", created_at=t1),
@@ -374,26 +431,28 @@ def test_three_page_pagination_exact_and_remainder(monkeypatch: pytest.MonkeyPat
         make_order(order_id="ord-b", owner=ws.id, batch_id="b-b", created_at=t0),
         make_order(order_id="ord-a", owner=ws.id, batch_id="b-a", created_at=t0),
     ]
+    exact_sizes, exact_seen = _walk(limit=2)
+    assert exact_sizes == [2, 2, 2]
+    assert exact_seen == ["ord-f", "ord-e", "ord-d", "ord-c", "ord-b", "ord-a"]
 
-    seen: list[str] = []
-    pages = 0
-    before: str | None = None
-    while True:
-        params: dict[str, object] = {"limit": 2}
-        if before is not None:
-            params["before"] = before
-        resp = client.get("/v1/pool/orders", params=params, headers=_auth(key))
-        assert resp.status_code == 200
-        body = resp.json()
-        pages += 1
-        seen.extend(item["order_id"] for item in body["data"])
-        before = body["next_before"]
-        if before is None:
-            break
-        assert pages < 10
-
-    assert pages == 3
-    assert seen == ["ord-f", "ord-e", "ord-d", "ord-c", "ord-b", "ord-a"]
+    # 5 open orders (plus a closed one excluded by status=open) -> 3 pages with remainder [2, 2, 1].
+    fake.views.orders = [
+        make_order(order_id="ord-e", owner=ws.id, batch_id="b-e", created_at=t1),
+        make_order(order_id="ord-d", owner=ws.id, batch_id="b-d", created_at=t1),
+        make_order(order_id="ord-c", owner=ws.id, batch_id="b-c", created_at=t1),
+        make_order(order_id="ord-b", owner=ws.id, batch_id="b-b", created_at=t0),
+        make_order(order_id="ord-a", owner=ws.id, batch_id="b-a", created_at=t0),
+        make_order(
+            order_id="ord-closed",
+            owner=ws.id,
+            batch_id="b-closed",
+            status=OrderStatus.FILLED,
+            created_at=t1,
+        ),
+    ]
+    rem_sizes, rem_seen = _walk(limit=2)
+    assert rem_sizes == [2, 2, 1]
+    assert rem_seen == ["ord-e", "ord-d", "ord-c", "ord-b", "ord-a"]
 
 
 @pytest.mark.parametrize(
@@ -438,6 +497,140 @@ def test_bad_cursor_returns_400_standard_error(
     assert body["error"]["code"] == 400
     assert body["error"]["type"] == "bad_request"
     assert body["error"]["source"] == "router"
+    assert fake.views.list_orders_calls == []
+
+
+@pytest.mark.parametrize(
+    ("label", "order_id", "expected_utf8_bytes", "expected_cursor_len"),
+    [
+        ("ascii-255", "a" * 255, 255, 386),
+        ("two-byte-60", "é" * 60, 120, 206),
+        ("two-byte-255", "é" * 127 + "a", 255, 386),
+        ("three-byte-255", "あ" * 85, 255, 386),
+        ("four-byte-255", "😀" * 63 + "abc", 255, 386),
+    ],
+)
+def test_cursor_round_trip_longest_legal_ascii_and_non_ascii_ids(
+    monkeypatch: pytest.MonkeyPatch,
+    label: str,
+    order_id: str,
+    expected_utf8_bytes: int,
+    expected_cursor_len: int,
+) -> None:
+    assert len(order_id.encode("utf-8")) == expected_utf8_bytes
+    ts = datetime(2026, 12, 6, 19, 30, 15, 123456, tzinfo=UTC)
+
+    cursor = pool_orders_routes._encode_cursor(ts, order_id)
+    assert cursor.isascii()
+    assert len(cursor) == expected_cursor_len
+    assert len(cursor) <= pool_orders_routes._MAX_CURSOR_CHARS
+    assert pool_orders_routes._decode_cursor(cursor) == (ts, order_id)
+
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    _user, ws, key = _create_workspace_and_key(f"pool-api-cursor-{label}@example.com")
+    fake.views.orders = [
+        make_order(order_id=order_id, owner=ws.id, batch_id="b-newest", created_at=ts),
+        make_order(
+            order_id="ord-older",
+            owner=ws.id,
+            batch_id="b-older",
+            created_at=ts - timedelta(seconds=1),
+        ),
+    ]
+
+    page1 = client.get("/v1/pool/orders", params={"limit": 1}, headers=_auth(key))
+    assert page1.status_code == 200
+    body1 = page1.json()
+    assert [item["order_id"] for item in body1["data"]] == [order_id]
+    next_before = body1["next_before"]
+    assert isinstance(next_before, str)
+    assert next_before == cursor
+
+    page2 = client.get(
+        "/v1/pool/orders",
+        params={"limit": 1, "before": next_before},
+        headers=_auth(key),
+    )
+    assert page2.status_code == 200
+    body2 = page2.json()
+    assert [item["order_id"] for item in body2["data"]] == ["ord-older"]
+    assert body2["next_before"] is None
+    assert fake.views.list_orders_calls[-1][2] == (ts, order_id)
+
+
+def test_cursor_cap_and_whitespace_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    _user, ws, key = _create_workspace_and_key("pool-api-cursor-guards@example.com")
+    ts = datetime(2026, 12, 6, 19, 30, 15, 123456, tzinfo=UTC)
+    fake.views.orders = [
+        make_order(
+            order_id="ord-older",
+            owner=ws.id,
+            batch_id="b-older",
+            created_at=ts - timedelta(seconds=1),
+        ),
+    ]
+
+    # Well-formed JSON cursor padded with JSON whitespace inside the array:
+    # 384 bytes encodes to 512 base64 chars (exact cap -> accepted), while
+    # 385 bytes encodes to 514 base64 chars (just above cap -> rejected solely
+    # because of _MAX_CURSOR_CHARS).
+    tail = '"2026-12-06T19:30:15.123456Z","ord-1"]'
+    at_cap_json = "[" + " " * (384 - 1 - len(tail)) + tail
+    over_cap_json = "[" + " " * (385 - 1 - len(tail)) + tail
+    assert len(at_cap_json.encode("utf-8")) == 384
+    assert len(over_cap_json.encode("utf-8")) == 385
+    at_cap_cursor = _b64(at_cap_json)
+    over_cap_cursor = _b64(over_cap_json)
+    assert len(at_cap_cursor) == pool_orders_routes._MAX_CURSOR_CHARS == 512
+    assert len(over_cap_cursor) == 514
+
+    # Without the cap, over_cap_cursor decodes to the exact (ts, "ord-1") pair.
+    with monkeypatch.context() as raised_cap:
+        raised_cap.setattr(pool_orders_routes, "_MAX_CURSOR_CHARS", 1024)
+        assert pool_orders_routes._decode_cursor(over_cap_cursor) == (ts, "ord-1")
+
+    r_at_cap = client.get(
+        "/v1/pool/orders",
+        params={"before": at_cap_cursor},
+        headers=_auth(key),
+    )
+    assert r_at_cap.status_code == 200
+    assert [item["order_id"] for item in r_at_cap.json()["data"]] == ["ord-older"]
+    assert fake.views.list_orders_calls[-1][2] == (ts, "ord-1")
+
+    fake.views.list_orders_calls.clear()
+    r_over_cap = client.get(
+        "/v1/pool/orders",
+        params={"before": over_cap_cursor},
+        headers=_auth(key),
+    )
+    assert r_over_cap.status_code == 400
+    assert r_over_cap.headers.get("cache-control") == "private, no-store"
+    assert r_over_cap.json()["error"]["type"] == "bad_request"
+    assert fake.views.list_orders_calls == []
+
+    # A valid cursor with any whitespace character answers 400.
+    valid_cursor = pool_orders_routes._encode_cursor(ts, "ord-1")
+    for ws_cursor in (
+        f" {valid_cursor}",
+        f"{valid_cursor} ",
+        f"{valid_cursor}\n",
+        f"{valid_cursor[:8]} {valid_cursor[8:]}",
+        f"{valid_cursor[:8]}\t{valid_cursor[8:]}",
+    ):
+        resp = client.get(
+            "/v1/pool/orders",
+            params={"before": ws_cursor},
+            headers=_auth(key),
+        )
+        assert resp.status_code == 400, repr(ws_cursor)
+        assert resp.headers.get("cache-control") == "private, no-store"
+        assert resp.json()["error"]["type"] == "bad_request"
     assert fake.views.list_orders_calls == []
 
 
@@ -496,31 +689,296 @@ def test_auth_and_workspace_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
     assert [item["order_id"] for item in r_sess.json()["data"]] == ["ord-a-1"]
 
 
-def test_workspace_not_in_allowlist_gets_empty_list_like_console_page(
+def test_auth_refuses_scoped_expired_and_disabled_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+
+    user, ws, _valid_key = _create_workspace_and_key("pool-api-auth-refusals@example.com")
+    fake.views.orders = [make_order(order_id="ord-secret", owner=ws.id, batch_id="batch-secret")]
+
+    # Key with scopes and management=True -> 403 insufficient_scope (require_management guard).
+    raw_scoped_mgmt, scoped_mgmt = STORE.create_api_key(
+        workspace_id=ws.id,
+        name="scoped-mgmt",
+        creator_user_id=user.id,
+        management=True,
+    )
+    STORE.api_keys.keys[scoped_mgmt.hash].scopes = [SCOPE_INFERENCE]
+    r_scoped_mgmt = client.get("/v1/pool/orders", headers=_auth(raw_scoped_mgmt))
+    assert r_scoped_mgmt.status_code == 403
+    assert r_scoped_mgmt.json()["error"]["type"] == "insufficient_scope"
+
+    # Key with scopes and management=False -> 403 forbidden.
+    raw_scoped_inf, _ = STORE.create_api_key(
+        workspace_id=ws.id,
+        name="scoped-inf",
+        creator_user_id=user.id,
+        management=False,
+        scopes=[SCOPE_INFERENCE],
+    )
+    r_scoped_inf = client.get("/v1/pool/orders", headers=_auth(raw_scoped_inf))
+    assert r_scoped_inf.status_code == 403
+    assert r_scoped_inf.json()["error"]["type"] == "forbidden"
+
+    # Expired management key -> 401 unauthorized.
+    raw_expired, _ = STORE.create_api_key(
+        workspace_id=ws.id,
+        name="expired-mgmt",
+        creator_user_id=user.id,
+        management=True,
+        expires_at="2020-01-01T00:00:00Z",
+    )
+    r_expired = client.get("/v1/pool/orders", headers=_auth(raw_expired))
+    assert r_expired.status_code == 401
+    assert r_expired.json()["error"]["type"] == "unauthorized"
+    assert r_expired.json()["error"]["message"] == "API key expired"
+
+    # Disabled management key -> 401 unauthorized.
+    raw_disabled, disabled_key = STORE.create_api_key(
+        workspace_id=ws.id,
+        name="disabled-mgmt",
+        creator_user_id=user.id,
+        management=True,
+    )
+    STORE.update_key(disabled_key.hash, {"disabled": True})
+    r_disabled = client.get("/v1/pool/orders", headers=_auth(raw_disabled))
+    assert r_disabled.status_code == 401
+    assert r_disabled.json()["error"]["type"] == "unauthorized"
+    assert r_disabled.json()["error"]["message"] == "Invalid API key"
+
+    assert fake.views.list_orders_calls == []
+
+
+def test_workspace_not_in_allowlist_still_lists_its_orders(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fake = FakeExchange()
     _install_fake_exchange(monkeypatch, fake)
     client = _make_client(auction_allowed_workspaces="some-other-allowed-workspace")
-    _user, _ws, key = _create_workspace_and_key("pool-api-unlisted@example.com")
+    _user, ws, key = _create_workspace_and_key("pool-api-unlisted@example.com")
+    assert not workspace_allowed(client.app.state.settings, ws.id)  # type: ignore[attr-defined]
 
-    resp = client.get("/v1/pool/orders", headers=_auth(key))
-    assert resp.status_code == 200
-    assert resp.json() == {"data": [], "next_before": None}
+    base = datetime(2026, 12, 6, 20, 0, 0, tzinfo=UTC)
+    fake.views.orders = [
+        make_order(
+            order_id="ord-unlisted-open",
+            owner=ws.id,
+            batch_id="batch-unlisted-open",
+            status=OrderStatus.NEW,
+            created_at=base,
+        ),
+        make_order(
+            order_id="ord-unlisted-filled",
+            owner=ws.id,
+            batch_id="batch-unlisted-filled",
+            status=OrderStatus.FILLED,
+            created_at=base - timedelta(seconds=1),
+        ),
+        make_order(
+            order_id="ord-other-ws",
+            owner="some-other-allowed-workspace",
+            batch_id="batch-other-ws",
+            status=OrderStatus.NEW,
+            created_at=base,
+        ),
+    ]
+
+    r_open = client.get("/v1/pool/orders", headers=_auth(key))
+    assert r_open.status_code == 200
+    assert [item["order_id"] for item in r_open.json()["data"]] == ["ord-unlisted-open"]
+    assert r_open.json()["next_before"] is None
+
+    r_all = client.get("/v1/pool/orders?status=all", headers=_auth(key))
+    assert r_all.status_code == 200
+    assert [item["order_id"] for item in r_all.json()["data"]] == [
+        "ord-unlisted-open",
+        "ord-unlisted-filled",
+    ]
+    assert "ord-other-ws" not in r_all.text
 
 
-def test_pool_disabled_returns_503_with_retry_after() -> None:
+def test_pool_disabled_returns_503_with_retry_after(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def _must_not_touch_exchange(*_args: object, **_kwargs: object) -> Any:
+        raise AssertionError("Pool switched off must not touch the exchange")
+
+    monkeypatch.setattr(pool_portal, "pool_exchange", _must_not_touch_exchange)
+    monkeypatch.setattr(pool_portal, "call_exchange", _must_not_touch_exchange)
+
+    raised: list[ExpectedHTTPException] = []
+    real_expected = pool_orders_routes.expected_api_error
+
+    def _recording_expected(*args: Any, **kwargs: Any) -> ExpectedHTTPException:
+        exc = real_expected(*args, **kwargs)
+        raised.append(exc)
+        return exc
+
+    monkeypatch.setattr(pool_orders_routes, "expected_api_error", _recording_expected)
+
     client = _make_client(auction_enabled=False)
     _user, _ws, key = _create_workspace_and_key("pool-api-disabled@example.com")
 
-    resp = client.get("/v1/pool/orders", headers=_auth(key))
-    assert resp.status_code == 503
-    assert resp.headers.get("retry-after") == "30"
-    assert resp.headers.get("cache-control") == "private, no-store"
-    body = resp.json()
-    assert body["error"]["code"] == 503
-    assert body["error"]["type"] == "service_unavailable"
-    assert body["error"]["source"] == "router"
+    # Authentication still runs before the Pool off-switch check.
+    assert client.get("/v1/pool/orders").status_code == 401
+    assert raised == []
+    # The switch is checked before the cursor: with Pool off even a malformed
+    # cursor answers 503, and nothing of the exchange is loaded to parse it.
+    bad_cursor = client.get("/v1/pool/orders", params={"before": "not!base64"}, headers=_auth(key))
+    assert bad_cursor.status_code == 503
+    assert bad_cursor.headers["retry-after"] == "30"
+    assert len(raised) == 1
+    raised.clear()
+
+    valid_cursor = pool_orders_routes._encode_cursor(
+        datetime(2026, 12, 6, 19, 30, 15, 123456, tzinfo=UTC),
+        "ord-1",
+    )
+    with caplog.at_level(logging.WARNING):
+        resp = client.get("/v1/pool/orders", headers=_auth(key))
+        resp_with_cursor = client.get(
+            "/v1/pool/orders",
+            params={"before": valid_cursor},
+            headers=_auth(key),
+        )
+
+    for r in (resp, resp_with_cursor):
+        assert r.status_code == 503
+        assert r.headers.get("retry-after") == "30"
+        assert r.headers.get("cache-control") == "private, no-store"
+        body = r.json()
+        assert body["error"] == {
+            "code": 503,
+            "message": "Pool is temporarily unavailable",
+            "type": "service_unavailable",
+            "source": "router",
+        }
+
+    assert [rec for rec in caplog.records if rec.levelno >= logging.ERROR] == []
+    assert caplog.records == []
+    assert len(raised) == 2
+    for exc in raised:
+        assert isinstance(exc, ExpectedHTTPException)
+        event: dict[str, Any] = {
+            "exception": {"values": [{"type": type(exc).__name__, "value": str(exc.detail)}]},
+        }
+        assert sentry_before_send(event, {"exc_info": (type(exc), exc, None)}) is None
+
+
+def test_pool_orders_route_module_imports_nothing_heavy() -> None:
+    script = (
+        "import sys, trusted_router.routes.pool_orders; "
+        "forbidden = ("
+        "'psycopg', "
+        "'psycopg_pool', "
+        "'trusted_router.pool_portal', "
+        "'trusted_router.token_auction.book', "
+        "'trusted_router.token_auction.service', "
+        "'trusted_router.token_auction.views', "
+        "'trusted_router.token_auction.portal_views', "
+        "'trusted_router.storage_postgres'"
+        "); "
+        "loaded = [m for m in forbidden if m in sys.modules]; "
+        "assert not loaded, f'unexpectedly imported: {loaded}'"
+    )
+    env = {
+        **os.environ,
+        "TR_ENVIRONMENT": "test",
+        "TR_STORAGE_BACKEND": "memory",
+        "PYTHONPATH": str(_ROOT / "src"),
+    }
+    env.setdefault("PYTEST_CURRENT_TEST", "1")
+    proc = subprocess.run(  # noqa: S603 - fixed Python script, no shell or caller input
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        cwd=_ROOT,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_app_with_pool_off_loads_no_exchange_modules_on_any_surface() -> None:
+    # Plain `psycopg` is already imported by `trusted_router.main` on every
+    # surface because `services/settle_outbox_apply.py` (at import time) and
+    # `main.create_app` call `storage_errors.transient_store_error_types()` /
+    # `conflict_store_error_types()`, which probe `import psycopg` when the
+    # wheel is installed. `routes/pool_orders.py` itself does not even import
+    # `psycopg` (pinned above), and with Pool off the whole app across all
+    # service surfaces must never load `psycopg_pool`, `pool_portal`,
+    # `storage_postgres`, or the heavy `token_auction` modules.
+    script = "\n".join(
+        [
+            "import sys",
+            "from fastapi.testclient import TestClient",
+            "import trusted_router.main as main_mod",
+            "from trusted_router.config import Settings",
+            "from trusted_router.storage import STORE",
+            "surfaces = ('combined', 'control', 'public', 'actions', 'internal', 'observer', 'settle-drain')",
+            "control_app = None",
+            "for surface in surfaces:",
+            "    cfg = Settings(",
+            "        _env_file=None,",
+            "        environment='test',",
+            "        service_surface=surface,",
+            "        auction_enabled=False,",
+            "        auction_docs_enabled=False,",
+            "    )",
+            "    app = main_mod.create_app(cfg, configure_store_arg=False, init_observability=False)",
+            "    if surface == 'control':",
+            "        control_app = app",
+            "assert control_app is not None",
+            "user = STORE.ensure_user('pool-off-import@example.com', email='pool-off-import@example.com', trial_credit_microdollars=0)",
+            "ws = STORE.list_workspaces_for_user(user.id)[0]",
+            "raw_key, _ = STORE.create_api_key(workspace_id=ws.id, name='mgmt', creator_user_id=user.id, management=True)",
+            "client = TestClient(control_app, raise_server_exceptions=False)",
+            "r1 = client.get('/v1/pool/orders', headers={'Authorization': f'Bearer {raw_key}'})",
+            "assert r1.status_code == 503, r1.status_code",
+            "r2 = client.get('/v1/pool/orders', params={'before': 'not!base64'}, headers={'Authorization': f'Bearer {raw_key}'})",
+            "assert r2.status_code == 503, r2.status_code",
+            "forbidden = (",
+            "    'psycopg_pool',",
+            "    'trusted_router.pool_portal',",
+            "    'trusted_router.token_auction.book',",
+            "    'trusted_router.token_auction.service',",
+            "    'trusted_router.token_auction.views',",
+            "    'trusted_router.token_auction.portal_views',",
+            "    'trusted_router.token_auction.gateway_desk',",
+            "    'trusted_router.token_auction.ledger',",
+            "    'trusted_router.token_auction.overload',",
+            "    'trusted_router.storage_postgres',",
+            "    'trusted_router.routes.console.pool',",
+            "    'trusted_router.routes.provider_pool',",
+            ")",
+            "loaded = [m for m in forbidden if m in sys.modules]",
+            "assert not loaded, f'unexpectedly imported with Pool off: {loaded}'",
+        ]
+    )
+    env = {
+        **os.environ,
+        "TR_ENVIRONMENT": "test",
+        "TR_STORAGE_BACKEND": "memory",
+        "TR_AUCTION_ENABLED": "false",
+        "TR_AUCTION_DOCS_ENABLED": "false",
+        "PYTHONPATH": str(_ROOT / "src"),
+    }
+    env.setdefault("PYTEST_CURRENT_TEST", "1")
+    proc = subprocess.run(  # noqa: S603 - fixed Python script, no shell or caller input
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        cwd=_ROOT,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
 @pytest.mark.parametrize(
@@ -548,10 +1006,21 @@ def test_exchange_unavailable_errors_return_503_with_retry_after(
     fake = FakeExchange()
     fake.views.errors["list_orders"] = exc
     _install_fake_exchange(monkeypatch, fake)
-    client = _make_client()
-    _user, _ws, key = _create_workspace_and_key("pool-api-unavail@example.com")
 
-    with caplog.at_level(logging.ERROR):
+    raised: list[ExpectedHTTPException] = []
+    real_expected = pool_orders_routes.expected_api_error
+
+    def _recording_expected(*args: Any, **kwargs: Any) -> ExpectedHTTPException:
+        err = real_expected(*args, **kwargs)
+        raised.append(err)
+        return err
+
+    monkeypatch.setattr(pool_orders_routes, "expected_api_error", _recording_expected)
+
+    client = _make_client()
+    _user, ws, key = _create_workspace_and_key("pool-api-unavail@example.com")
+
+    with caplog.at_level(logging.WARNING):
         resp = client.get("/v1/pool/orders", headers=_auth(key))
 
     assert resp.status_code == 503
@@ -559,9 +1028,52 @@ def test_exchange_unavailable_errors_return_503_with_retry_after(
     assert resp.headers.get("cache-control") == "private, no-store"
     assert str(exc) not in resp.text
     body = resp.json()
-    assert body["error"]["code"] == 503
-    assert body["error"]["type"] == "service_unavailable"
-    assert body["error"]["source"] == "router"
+    assert body["error"] == {
+        "code": 503,
+        "message": "Pool is temporarily unavailable",
+        "type": "service_unavailable",
+        "source": "router",
+    }
+    assert len(raised) == 1
+    assert isinstance(raised[0], ExpectedHTTPException)
+    assert len(caplog.records) == 1
+    rec = caplog.records[0]
+    assert rec.name == "trusted_router.pool_portal"
+    assert rec.levelno == logging.ERROR
+    assert rec.getMessage() == "pool_portal.exchange_unavailable"
+    assert rec.exc_info is not None and rec.exc_info[1] is exc
+    assert ws.id not in rec.getMessage()
+
+
+def test_unexpected_exchange_error_is_not_swallowed_into_503(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    exc = RuntimeError("unexpected-internal-bug-secret")
+    assert type(exc) not in pool_portal.UNAVAILABLE_ERRORS
+    fake = FakeExchange()
+    fake.views.errors["list_orders"] = exc
+    _install_fake_exchange(monkeypatch, fake)
+
+    settings = Settings(
+        _env_file=None,
+        environment="test",
+        service_surface="combined",
+        auction_enabled=True,
+        auction_database_url="postgresql://unused@127.0.0.1:9/unused",
+        rate_limit_enabled=False,
+    )
+    app = create_app(settings, configure_store_arg=False, init_observability=False)
+    _user, _ws, key = _create_workspace_and_key("pool-api-unexpected-err@example.com")
+
+    # With server-error middleware (as in production), the caller gets 500, not 503.
+    resp = TestClient(app, raise_server_exceptions=False).get("/v1/pool/orders", headers=_auth(key))
+    assert resp.status_code == 500
+    assert "retry-after" not in resp.headers
+    assert "unexpected-internal-bug-secret" not in resp.text
+
+    # Without ServerErrorMiddleware catching it, the RuntimeError propagates unhandled.
+    with pytest.raises(RuntimeError, match="unexpected-internal-bug-secret"):
+        TestClient(app, raise_server_exceptions=True).get("/v1/pool/orders", headers=_auth(key))
 
 
 @pytest.fixture()
