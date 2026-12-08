@@ -855,6 +855,8 @@ def test_e2e_two_services_ticking_concurrently_from_two_threads_never_stop(
         assert int(row[0]) == 2 * ticks_per_thread
         assert row[1] is None
         assert row[2] is not None
+        copy = store.get_pool_book_mark(service_one.book.book_id())
+        assert copy is not None and 1 <= copy <= 2 * ticks_per_thread
     finally:
         service_one.close()
         service_two.close()

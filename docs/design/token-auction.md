@@ -648,9 +648,10 @@ already held, and nothing but lost history can put it ahead:
 A stopped book refuses every change that could move work or money: orders
 and cancels, offers placed, turned on or changed, rounds, claims, renewals,
 settlements, and every ledger instruction. It can still be read, its grades
-can be halted, and its offers can be paused and withdrawn. It stays stopped
-until an operator has reconciled it with the ledger and cleared the stop by
-command. The [runbook](../runbook.md#pool) has the steps.
+can be halted and resumed, and its offers can be paused, suspended and
+withdrawn. It stays stopped until an operator has reconciled it with the
+ledger and cleared the stop by command. The [runbook](../runbook.md#pool) has
+the steps.
 
 A stop only comes with a run of the round job, and whoever restores the
 database has usually paused the schedule. So two things also need a recent
@@ -664,18 +665,21 @@ verified it.
 
 What the fence cannot see is history lost since the last mark that reached
 the credit store: about a minute while the rounds run, and while the schedule
-is paused, everything since the pause. For that the operator has a command that stops the book and
-puts the copy ahead of the book's mark, so that whatever moment the book is
-put back to, the next run finds it behind. The runbook runs it before every
-restore.
+is paused, everything since the pause. For that the operator has a command
+that stops the book and puts the copy ahead of the book's mark, so that
+whatever moment the book is put back to, the next run finds it behind. The
+runbook runs it before and after every restore. A run looks only at its
+start, so a restore that finished while one was under way would be seen by
+the next one.
 
 ## The order book
 
-`book.py` is the only code that writes to the exchange database. Each of its
-public methods is one transaction. It decides nothing itself: who trades, at
-what price, what an order's state becomes and what a grant costs all come
-from `clearing.py`, `lifecycle.py` and `pricing.py`. The book reads rows,
-calls the rules, and writes what they say.
+`book.py` is the only code that writes the market's tables; the fence's row is
+written by `fence.py`. Each public method of `book.py` is one transaction. It
+decides nothing itself: who trades, at what price, what an order's state
+becomes and what a grant costs all come from `clearing.py`, `lifecycle.py`
+and `pricing.py`. The book reads rows, calls the rules, and writes what they
+say.
 
 - **Offers:** place (an offer starts paused), resume, pause, withdraw,
   change the limit or the capacity, and the exchange's own suspension.

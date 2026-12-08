@@ -2601,9 +2601,9 @@ Going live lets orders in. Two things come first:
    the job name `trusted-router-pool-round` and the text
    `"auction_tick."`).
 
-   Until that first round has run, an order is refused with 503
-   `pool_unavailable`: registering an order and claiming work both need a
-   round in the last ten minutes ("The fence", below).
+   Until then an order may be refused with 503 `pool_unavailable`:
+   registering an order and claiming work both need a run of the round job
+   in the last ten minutes ("The fence", below).
 
 4. After the first test pause of an offer, do the two proofs under "The
    pause email" below.
@@ -2828,7 +2828,7 @@ gcloud run jobs execute trusted-router-pool-round \
 `status` changes nothing. `stop` stops the book, and puts the copy in the
 credit store ahead of the book's mark, so that whatever moment the book is
 then put back to, the next run finds it behind. `clear` lifts a stop. Each
-prints the state it leaves, as one line:
+prints the state it leaves, as one line, if it can read the exchange:
 
 ```bash
 gcloud logging read \
@@ -2889,11 +2889,10 @@ paused; here that is expected.
 
 #### After a restore
 
-1. Run `status` (above). `ledger_mark` above `book_mark` means the next run
-   will stop the book, whatever it was put back to. If it is not, or if you
-   could not do step 3 before the restore, run `stop` now. Do not skip this
-   because the restore went back only a moment: that is the case the code
-   cannot see by itself.
+1. Stop the book (step 3 above), also if you stopped it before the restore:
+   the book that was put back does not know that. The proof is the same. Do
+   not skip this because the restore went back only a moment: that is the
+   case the code cannot see by itself.
 
 2. Reconcile the book with the credit ledger by hand: every order that was
    not final and every grant that was not settled at the restored moment,
@@ -2916,11 +2915,11 @@ paused; here that is expected.
    (`auction_fence.clear_refused reason=mark_moved`) if the copy has moved
    past that number since: another copy of this database still runs rounds
    under the same identity. Find it, switch it off, run `stop` again, which
-   records the new number, and reconcile what it did. A book that a run has
-   not stopped yet has no number: run `stop` first. Proof: the `auction_fence.status` line
-   has no `stopped_at`, and its `book_mark` is not below its `ledger_mark`. An
-   execution that failed may have cleared the stop all the same: the line
-   says which.
+   records the new number, and reconcile what it did.
+
+   Proof: the `auction_fence.status` line has no `stopped_at`, and its
+   `book_mark` is not below its `ledger_mark`. An execution that failed may
+   have cleared the stop all the same: the line says which.
 
 4. Switch the market on again as in "Going live", steps 2 and 3.
 
@@ -2957,8 +2956,8 @@ debited until someone returns them by hand.
   `auction_fence.stopped` at ERROR) or `unverified`: the run could not read
   or write the book's mark, so it did nothing else. `auction_fence.unverified`
   at ERROR names the step, and `auction_fence.missing` says that the exchange
-  database has no fence table, which the schema job creates. An `unverified`
-  run that is followed by an `open` one needs nothing.
+  database has no fence (its table or its row), which the schema job creates.
+  An `unverified` run that is followed by an `open` one needs nothing.
 - **Failed executions.**
 
   ```bash

@@ -730,7 +730,8 @@ def test_runs_in_real_threads_each_raise_the_mark_by_one(
     """Overlapping runs queue on the fence row: every one opens, and no two get the same mark."""
     runs_each, threads = 30, 4
     with _scratch_book(pg_dsn, admin_conn, max_size=threads + 1) as (pool, book, _schema):
-        fence = BookFence(pool, InMemoryStore(), book_id=book.book_id)
+        store = InMemoryStore()
+        fence = BookFence(pool, store, book_id=book.book_id)
         reports: list[FenceReport] = []
         start = threading.Barrier(threads)
 
@@ -750,6 +751,11 @@ def test_runs_in_real_threads_each_raise_the_mark_by_one(
         total = runs_each * threads
         assert sorted(report.book_mark or 0 for report in reports) == list(range(1, total + 1))
         assert fence.state().mark == total
+        # The copies are not written in order, so the last one may be an earlier run's.
+        copy = store.get_pool_book_mark(book.book_id())
+        assert copy is not None and 1 <= copy <= total
+        assert fence.check().outcome is FenceOutcome.OPEN
+        assert store.get_pool_book_mark(book.book_id()) == total + 1
 
 
 def test_seeded_random_interleaving_never_stops_until_restore(

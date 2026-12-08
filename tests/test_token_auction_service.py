@@ -4706,7 +4706,7 @@ def test_tick_cli_default_heartbeat_is_not_written_to_an_unconfigured_store(
         configure_store(original_store)
 
 
-def test_tick_cli_isolates_credit_store_failure_runs_rounds_and_sweep_against_real_db(
+def test_tick_cli_credit_store_failure_runs_no_part_against_real_db(
     pg_dsn: str,
     scratch_schema: str,
     monkeypatch: pytest.MonkeyPatch,

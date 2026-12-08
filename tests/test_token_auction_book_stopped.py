@@ -20,7 +20,6 @@ from fastapi.testclient import TestClient
 from psycopg import sql
 from psycopg_pool import ConnectionPool
 
-import trusted_router.routes.internal.auction as auction_routes_mod
 import trusted_router.token_auction.book as book_mod
 import trusted_router.token_auction.service as service_mod
 from tests.test_token_auction_book import BookEnv, _create_env, _destroy_env
@@ -1138,10 +1137,9 @@ def test_ledger_worker_does_not_call_credit_store_while_stopped_and_applies_once
 
     # While stopped, neither apply nor drain calls the credit store.
     for oid in ("ord-hold", "ord-charge-release", "ord-release"):
-        rep = worker.apply(oid)
-        assert rep.applied == 0
-        assert rep.refused == 0
-        assert rep.order_errors == 1
+        with pytest.raises(BookStopped) as exc_info:
+            worker.apply(oid)
+        assert exc_info.value.reason == "stopped"
     with pytest.raises(BookStopped) as exc_info:
         worker.drain()
     assert exc_info.value.reason == "stopped"
@@ -1180,6 +1178,74 @@ def test_ledger_worker_does_not_call_credit_store_while_stopped_and_applies_once
     assert live_credit_summary(seller_ws, store=store)["available"] == charge_row.provider_microdollars
     expected_buyer = 50_000_000 - 3_000_000 - settled.charged_microdollars
     assert live_credit_summary(buyer_ws, store=store)["available"] == expected_buyer
+    env.assert_invariants()
+
+
+class _StoppingCreditStore(_SpyCreditStore):
+    """Credit store that stops the book right after its first debit."""
+
+    def __init__(self, inner: InMemoryStore, pool: ConnectionPool[Any]) -> None:
+        super().__init__(inner)
+        self._pool = pool
+
+    def debit_workspace_guarded(
+        self,
+        workspace_id: str,
+        amount_microdollars: int,
+        event_id: str,
+        *,
+        kind: str,
+        remember_refusal: bool = False,
+    ) -> str:
+        answer = super().debit_workspace_guarded(
+            workspace_id,
+            amount_microdollars,
+            event_id,
+            kind=kind,
+            remember_refusal=remember_refusal,
+        )
+        if len(self.debits) == 1:
+            _stop_book(self._pool)
+        return answer
+
+
+def test_stop_during_a_drain_ends_it_at_once_and_debits_each_order_once_after_the_clear(
+    env: BookEnv,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A stop during a drain is not the order's error, reaches no other order, and repeats no debit."""
+    store = InMemoryStore()
+    buyer_user = store.ensure_user("u-buyer", "buyer@example.com", trial_credit_microdollars=0)
+    buyer_ws = str(store.create_workspace(str(buyer_user.id), "ws-buyer", trial_credit_microdollars=0).id)
+    assert store.credit_workspace_once(buyer_ws, 50_000_000, "seed-buyer") is True
+    spy = _StoppingCreditStore(store, env.pool)
+    worker = AuctionLedgerWorker(env.book, StoreAuctionLedger(spy))
+    env.book.add_grade("advanced")
+    order_ids = ("ord-first", "ord-second", "ord-third")
+    for order_id in order_ids:
+        env.book.place_order(
+            order_id=order_id,
+            grade="advanced",
+            owner=buyer_ws,
+            batch_id=f"batch-{order_id}",
+            limit_price=50_000_000,
+            quantity=1,
+            hold_microdollars=3_000_000,
+            lifetime_seconds=3600,
+        )
+
+    with caplog.at_level("INFO"), pytest.raises(BookStopped) as exc_info:
+        worker.drain()
+    assert exc_info.value.reason == "stopped"
+    assert spy.call_count == 1
+    assert "auction_ledger." not in caplog.text
+
+    _clear_stop(env.pool)
+    assert len(env.book.pending_ledger_instructions(limit=50)) == len(order_ids)
+    drained = worker.drain()
+    assert drained.hold.applied == len(order_ids)
+    assert drained.failed == 0
+    assert live_credit_summary(buyer_ws, store=store)["available"] == 50_000_000 - 3 * 3_000_000
     env.assert_invariants()
 
 
@@ -1873,12 +1939,12 @@ def test_internal_routes_all_eight_against_stopped_real_book(
         assert getattr(http_exc, "detail", None)["error"]["type"] == ERROR_TYPE_POOL_UNAVAILABLE
 
 
-def test_internal_routes_unverified_desk_refuses_register_and_claim_without_side_effects(
+def test_internal_routes_unverified_book_refuses_register_and_claim_without_side_effects(
     pg_dsn: str,
     scratch_schema: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An unverified desk refuses new registrations and claims with 503 pool_unavailable and zero side effects."""
+    """A book that no run has verified refuses new registrations and claims with 503 pool_unavailable and zero side effects."""
     client, settings = _pg_route_app(pg_dsn, scratch_schema, monkeypatch)
     service = get_auction_service(settings)
 
@@ -1910,19 +1976,8 @@ def test_internal_routes_unverified_desk_refuses_register_and_claim_without_side
     assert len(round_res.grants) == 1
     grant_before = round_res.grants[0]
 
-    def _raise_unverified() -> None:
-        raise BookStopped("unverified")
-
-    unverified_desk = GatewayDesk(
-        book=service.book,
-        pool=service.book_pool,
-        apply_ledger=service.worker.apply,  # type: ignore[attr-defined]
-        index_level=service.index_level,
-        grades=service.grades,
-        fee_bps=service.fee_bps,
-        require_verified=_raise_unverified,
-    )
-    monkeypatch.setattr(auction_routes_mod, "_auction_desk", lambda _settings: unverified_desk)
+    with service.book_pool.connection() as conn, conn.transaction():
+        conn.execute("UPDATE auction_fence SET verified_at = NULL")
 
     balance_before = live_credit_summary(buyer_ws, store=STORE)["available"]
     resp_reg = client.post(
@@ -1956,6 +2011,22 @@ def test_internal_routes_unverified_desk_refuses_register_and_claim_without_side
     )
     _assert_error(resp_claim, 503, ERROR_TYPE_POOL_UNAVAILABLE)
     assert service.book.get_grant(grant_before.grant_id) == grant_before
+
+    # The missing verification was the only reason: with one, the same claim is answered.
+    with service.book_pool.connection() as conn, conn.transaction():
+        conn.execute("UPDATE auction_fence SET verified_at = clock_timestamp()")
+    verified_claim = client.post(
+        "/internal/gateway/auction/grants/claim",
+        headers=_headers(),
+        json={
+            "order_id": "ord-has-grant",
+            "gateway_id": "pool:batch-has-grant",
+            "limit": 1,
+            "lease_seconds": 300,
+        },
+    )
+    assert verified_claim.status_code == 200, verified_claim.text
+    assert service.book.get_grant(grant_before.grant_id) != grant_before
 
 
 def test_internal_routes_replayed_register_on_stopped_book_answers_service_unavailable(
