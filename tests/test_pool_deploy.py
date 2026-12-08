@@ -2894,6 +2894,20 @@ def _minute_report_keys() -> tuple[set[str], set[str]]:
     return every, set(_string_keys(ledger))
 
 
+# Log lines of the step that sends the pause e-mail. The step comes with the
+# order routes and is not on this branch, so the runbook quotes these names as
+# provisional. None may be logged here: once the step lands, the runbook test
+# fails until the name leaves this list and the runbook stops calling it
+# provisional.
+PROVISIONAL_LOG_NAMES = frozenset(
+    {
+        "auction_tick.announced",
+        "auction_tick.announce_failed",
+        "auction_tick.announce_unsent",
+    }
+)
+
+
 def _logged_markers() -> set[str]:
     """The first word of every message a logging call under token_auction/ writes.
 
@@ -2960,7 +2974,18 @@ def test_t19_runbook_pool_section_matches_code_and_deploy_scripts() -> None:
     assert log_tokens
     logged_markers = _logged_markers()
     assert len(logged_markers) > len(log_tokens)
-    missing_log_tokens = [token for token in log_tokens if token not in logged_markers]
+    now_logged = sorted(PROVISIONAL_LOG_NAMES & logged_markers)
+    assert now_logged == [], (
+        "these lines are logged now: take them out of PROVISIONAL_LOG_NAMES and stop calling "
+        f"them provisional in the runbook's pause email part: {now_logged}"
+    )
+    assert PROVISIONAL_LOG_NAMES <= set(log_tokens), sorted(PROVISIONAL_LOG_NAMES - set(log_tokens))
+    assert "log lines are provisional" in section
+    missing_log_tokens = [
+        token
+        for token in log_tokens
+        if token not in logged_markers and token not in PROVISIONAL_LOG_NAMES
+    ]
     assert missing_log_tokens == [], f"runbook log lines that no call under token_auction/ logs: {missing_log_tokens}"
 
     quoted_names = sorted(
@@ -2976,6 +3001,11 @@ def test_t19_runbook_pool_section_matches_code_and_deploy_scripts() -> None:
     # source (an enum value, a column) does not make it a field.
     report_keys, ledger_keys = _minute_report_keys()
     schema_keys = _schema_line_keys()
+    # The first run's last proof compares the book's identity across two runs
+    # of the schema job, and the round's report repeats it.
+    assert "`book_id`" in section
+    assert "book_id" in schema_keys, sorted(schema_keys)
+    assert "book_id" in report_keys, sorted(report_keys)
     unknown_quoted_names = [
         name for name in quoted_names if name not in report_keys | schema_keys
     ]
@@ -3004,6 +3034,17 @@ def test_t19_runbook_pool_section_matches_code_and_deploy_scripts() -> None:
     ):
         assert f"`{setting_name}`" in section
         assert f'"{setting_name}={secret_name}:latest"' in jobs_text
+
+    # The count of resting orders is a query the section prints: its table,
+    # its columns and its statuses are the schema's.
+    schema_sql = (TOKEN_AUCTION_DIR / "schema.sql").read_text(encoding="utf-8")
+    assert "FROM auction.auction_orders\n" in section
+    orders_table = schema_sql.split("CREATE TABLE IF NOT EXISTS auction_orders (", 1)[1].split("\n);", 1)[0]
+    for column in ("grade", "status", "hold_microdollars"):
+        assert re.search(rf"^    {column} +\S", orders_table, flags=re.M), column
+    for status in ("pending_new", "new", "partially_filled"):
+        assert f"'{status}'" in section
+        assert f"'{status}'" in orders_table
 
     settings_text = (ROOT / POOL_SETTINGS_SCRIPT).read_text(encoding="utf-8")
     defined_pool_names = set(

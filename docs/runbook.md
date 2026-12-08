@@ -2559,6 +2559,14 @@ step 1, check that the image has a setting for the list in
 4. After the first test pause of an offer, do the two proofs under "The
    pause email" below.
 
+5. Before any planned stop of more than a few minutes (a pause of the
+   schedule, or `dark`), cancel the test orders that rest first: what
+   rests stays held through the stop, and with `dark` set there is no
+   cancel (see "Stopping"). This needs the order routes in the deployed
+   image.
+
+   Proof: each of those orders has the status `canceled` before the stop.
+
 ### The pause email
 
 When a provider's offer is paused, the provider is told by email. The
@@ -2589,13 +2597,43 @@ and the job sends no mail until a release finds both.
 Proof, after the first test pause:
 
 - The provider's email arrived.
-- The round job logged its line for a sent email. The name of that line
-  comes with the change that adds the step and is not known here yet:
-  write it into this list when that change lands, and until then read the
-  round job's log around the pause (as in step 4 of the first run, with
-  the job name `trusted-router-pool-round` and no search text).
+- The round job logged `auction_tick.announced` with `pauses=` above zero,
+  at INFO (read it as in step 4 of the first run, with the job name
+  `trusted-router-pool-round` and the text `"auction_tick.announce"`). A
+  run with nothing to send logs no such line.
+
+The names of the step's log lines are provisional: they are the ones the
+change that adds the step uses before it has landed, to be checked against
+its code when it does. It has two more, both at ERROR.
+`auction_tick.announce_failed` (with `error_type=`) says the step itself
+failed; it changes neither the job's exit status nor the heartbeat.
+`auction_tick.announce_unsent` (with `pending=` and
+`reason=sender_disabled` or `reason=credit_store_unavailable`) comes once
+a run when notices are waiting and the job cannot send them.
 
 ### Stopping
+
+Before a planned stop of more than a few minutes, know how many orders
+rest in the book, because their holds stay held until the round job runs
+again. Nothing shows that number yet: the minute's report does not carry
+it, no page lists the whole book, and the exchange admits only the control
+service's login. This is a limit of the first version. While Pool is open
+only to the test workspaces on the allow-list, whoever stops it knows what
+rests, having placed it. A count of open orders for each grade in the
+minute's report is required before Pool opens beyond those workspaces, the
+same gate as the fence for a restored book (below). The query, for
+whatever can run it:
+
+```sql
+SELECT grade, status, count(*) AS orders,
+       sum(hold_microdollars) AS holds_placed_microdollars
+FROM auction.auction_orders
+WHERE status IN ('pending_new', 'new', 'partially_filled')
+GROUP BY grade, status
+ORDER BY grade, status;
+```
+
+Until the report carries the count, plan a long stop as if orders rest.
 
 To stop the rounds, now:
 
@@ -2631,6 +2669,36 @@ work:
 A pause loses nothing and applies nothing twice. Instructions are applied
 in the order they were written for each order, each under its own event id,
 so the first run after `resume` carries on where the last one stopped.
+
+What each off state means for orders that already rest in the book:
+
+- **The schedule paused, whatever the variable says.** Only a round
+  expires an order, and only the round job applies the return of a hold.
+  So while the job does not run no order expires and no hold goes back: a
+  long stop leaves buyers' money held until the job runs again. The first
+  round of each grade after a resume expires every one of its orders that
+  is past its deadline, in that one round. The returns of their holds are
+  applied by the same run's drain, or by the next runs' when the queue is
+  longer than one run's 40 second budget.
+- **`dark` with the schedule running.** The jobs are given the market
+  setting as on in `dark` too, so the rounds go on: orders expire at their
+  deadlines and their holds go back. This is the state that runs the book
+  down.
+- **`dark` with the schedule paused** (between the first run and going
+  live, and after "stop everything"): nothing new comes in, and nothing
+  that rests expires or is returned.
+
+Cancelling a resting order, once the order routes are in the image: with
+the schedule paused and Pool open, the service records the cancel and the
+refund waits for the round job, like every ledger instruction. With the
+market setting off (`dark`) there is no cancel and no status: the service
+does not open the exchange while the setting is off, and the order routes
+answer 503 `pool_unavailable` without reading the book. So an order that
+should not rest through `dark` is cancelled before the variable is set;
+after that it can only be left to expire at its deadline, while the
+rounds run. An order placed with a key that has since been deleted cannot
+be looked up or cancelled either. (The order routes are not on this
+branch; these answers are their contract.)
 
 Pausing is the stop for when the rounds themselves are the problem. To close
 Pool to new orders and let it run down, set `TR_POOL_DEPLOY` back to `dark`,
@@ -2761,6 +2829,11 @@ nothing, and none of this applies.
     names its type and where it was raised. The drain counts the ones
     raised with no instruction in hand as `order_errors`, which is part of
     `"failed"`. One such line is worth a look, and has an alert (below).
+- **Pause emails that were not sent.** `auction_tick.announce_unsent` or
+  `auction_tick.announce_failed` in the round job's log means providers
+  are not being told about pauses (the names are provisional, see "The
+  pause email"). The pauses themselves stand, and the provider portal
+  shows them.
 - **The oldest unapplied ledger instruction.** Nothing reports its age yet.
   Until something does: `"reached_end":false` minute after minute means the
   drain is not getting through the queue inside its budget.
@@ -2783,5 +2856,7 @@ the file landed (its `confirmation` input must be `APPLY`; it then runs
 execution of the
 round job; `auction_tick.report` at ERROR; `"failed"` above zero in the
 report's `ledger` part minute after minute; the other lines that need a
-person; and, once the exchange reports it, the age of the oldest unapplied
+person; the two lines that say a pause email was not sent (an alert on
+them belongs with the change that adds them); and, once the exchange
+reports it, the age of the oldest unapplied
 ledger instruction. Until then only the heartbeat and that one alert page.
