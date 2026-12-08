@@ -31,6 +31,8 @@ from trusted_router.token_auction import tick_cli
 from trusted_router.token_auction.fence import FenceOutcome
 from trusted_router.token_auction.service import (
     RoundOutcome,
+    RoundRefusedReason,
+    TickReport,
     _innermost_frame_location,
     build_auction_service,
 )
@@ -48,6 +50,15 @@ STOP_LIMIT_SECONDS = 6.0
 # within the margin left after STOP_LIMIT_SECONDS.
 EXIT_JOIN_SECONDS = 1.0
 EXIT_HANDLER_SECONDS = 2.0
+
+
+def _held_a_round(report: TickReport | None) -> bool:
+    """Whether some grade's round was held in this minute, by this run or by another."""
+    return report is not None and any(
+        r.outcome in (RoundOutcome.CLEARED, RoundOutcome.NO_TRADE, RoundOutcome.HALTED)
+        or r.refused_reason is RoundRefusedReason.TOO_SOON
+        for r in report.rounds
+    )
 
 
 def _error_fields(exc: Exception) -> tuple[str, str]:
@@ -259,14 +270,9 @@ def main(
                         sender_available=sender_available,
                     )
                     outcome = report.fence.outcome if report and report.fence else None
-                    all_rounds_failed = (
-                        report is not None
-                        and bool(report.rounds)
-                        and all(r.outcome is RoundOutcome.ERROR for r in report.rounds)
-                    )
                     run_failed = outcome not in (
                         FenceOutcome.STOPPED, FenceOutcome.PAUSED,
-                    ) and (exit_code != 0 or all_rounds_failed)
+                    ) and (exit_code != 0 or not _held_a_round(report))
                 except Exception as exc:
                     logger.error("auction_rounds.run_failed error_type=%s where=%s", *_error_fields(exc))
                     run_failed = True

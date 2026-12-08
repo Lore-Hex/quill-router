@@ -38,6 +38,7 @@ from trusted_router.token_auction.service import (
     GradeRoundReport,
     LedgerDrainReport,
     RoundOutcome,
+    RoundRefusedReason,
     SweepReport,
     TickReport,
     build_auction_service,
@@ -677,130 +678,90 @@ def test_health_200_after_first_run_paused_or_stopped(
     ]
 
 
-def test_health_stays_503_and_worker_gives_up_when_all_rounds_error(
+_ROUND_ERROR = (RoundOutcome.ERROR, None)
+_ROUND_CONFLICT = (RoundOutcome.REFUSED, RoundRefusedReason.CONFLICT)
+_ROUND_BOOK_REFUSED = (RoundOutcome.REFUSED, RoundRefusedReason.BOOK_REFUSED)
+
+
+@pytest.mark.parametrize(
+    ("rounds", "held"),
+    [
+        ((_ROUND_ERROR, _ROUND_ERROR), False),
+        ((_ROUND_CONFLICT, _ROUND_CONFLICT), False),
+        ((_ROUND_BOOK_REFUSED, _ROUND_ERROR), False),
+        (((RoundOutcome.CLEARED, None), _ROUND_ERROR), True),
+        (((RoundOutcome.NO_TRADE, None), _ROUND_CONFLICT), True),
+        (((RoundOutcome.HALTED, RoundRefusedReason.HALTED), _ROUND_ERROR), True),
+        (((RoundOutcome.REFUSED, RoundRefusedReason.TOO_SOON), _ROUND_ERROR), True),
+    ],
+)
+def test_a_run_that_held_no_round_is_a_failed_run_for_the_worker(
+    rounds: tuple[tuple[RoundOutcome, RoundRefusedReason | None], ...],
+    held: bool,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """When every grade round errors, health stays 503 and five runs give up; one clear turns 200."""
+    """With the sweep and the drain fine, the rounds decide: health 200 at once, or 503 and giving up."""
     monkeypatch.setattr(round_worker, "init_sentry", lambda _s: None)
-    cfg = _make_cfg(grades="advanced,efficient")
-
-    def _round_report(grade: str, outcome: RoundOutcome) -> GradeRoundReport:
-        cleared = outcome is RoundOutcome.CLEARED
-        return GradeRoundReport(
-            grade=grade,
-            outcome=outcome,
-            index_level=500_000_000 if cleared else None,
-            price=40_000_000 if cleared else None,
-            volume=1 if cleared else 0,
-            grants=1 if cleared else 0,
-            expired_orders=0,
-            self_match_blocked=0,
-            refused_reason=None,
-            error_type=None if cleared else "OperationalError",
-            duration_ms=1,
-        )
-
-    def _report_with_rounds(*rounds: GradeRoundReport) -> TickReport:
-        errors = sum(1 for r in rounds if r.outcome is RoundOutcome.ERROR)
-        return TickReport(
-            rounds=rounds,
-            sweep=SweepReport(0, 1, False, False, None, 0),
-            ledger=LedgerDrainReport(0, 0, 0, 1, True, False, None, 0),
-            error_count=errors,
-            rounds_duration_ms=1,
-            duration_ms=2,
-            book_id="0123456789ab",
-            fence=FenceReport(outcome=FenceOutcome.OPEN, book_mark=1, ledger_mark=1),
-            resting=(),
-        )
-
-    # 1. All rounds ERROR with sweep and drain fine: /health stays 503 and five runs give up.
-    all_error = _report_with_rounds(
-        _round_report("advanced", RoundOutcome.ERROR),
-        _round_report("efficient", RoundOutcome.ERROR),
+    report = TickReport(
+        rounds=tuple(
+            GradeRoundReport(
+                grade, outcome, None, None, 0, 0, 0, 0, refused,
+                "OperationalError" if outcome is RoundOutcome.ERROR else None, 1,
+            )
+            for grade, (outcome, refused) in zip(("advanced", "efficient"), rounds, strict=True)
+        ),
+        sweep=SweepReport(0, 1, False, False, None, 0),
+        ledger=LedgerDrainReport(0, 0, 0, 1, True, False, None, 0),
+        error_count=sum(outcome is RoundOutcome.ERROR for outcome, _ in rounds),
+        rounds_duration_ms=1,
+        duration_ms=2,
+        book_id="0123456789ab",
+        fence=FenceReport(outcome=FenceOutcome.OPEN, book_mark=1, ledger_mark=1),
+        resting=(),
     )
-    assert all_error.all_failed is False
+    assert report.all_failed is False
 
     wall = [datetime(2026, 12, 8, 12, 0, 0, 500_000, tzinfo=UTC)]
-    server_err = round_worker.HealthServer(host="127.0.0.1", port=0)
-    observed_err: list[tuple[int, dict[str, Any]]] = []
-    heartbeats_err: list[str] = []
-    runs = [0]
+    server = round_worker.HealthServer(host="127.0.0.1", port=0)
+    observed: list[tuple[int, dict[str, Any]]] = []
+    heartbeats: list[str] = []
 
-    class _AllErrorService:
+    class _Service:
         def tick(self, *, budget_seconds: float = 40.0, clock: Any = None) -> TickReport:
-            _ = (budget_seconds, clock)
-            runs[0] += 1
             wall[0] = wall[0] + timedelta(seconds=0.1)
-            return all_error
+            return report
 
         def close(self) -> None:
             return None
 
-    def _on_wait_err(_timeout: float) -> float | None:
-        observed_err.append(_http_health(server_err.port))
-        if len(observed_err) >= round_worker.MAX_FAILED_RUNS:
-            stop_err.set()
+    def _on_wait(_timeout: float) -> float | None:
+        observed.append(_http_health(server.port))
+        if held or len(observed) > round_worker.MAX_FAILED_RUNS:
+            stop.set()
         return None
 
-    stop_err = _FakeStopEvent(wall, on_wait=_on_wait_err)
-    caplog.clear()
+    stop = _FakeStopEvent(wall, on_wait=_on_wait)
     with caplog.at_level(logging.ERROR):
-        rc_err = round_worker.main(
-            settings=cfg,
-            service=_AllErrorService(),
+        rc = round_worker.main(
+            settings=_make_cfg(grades="advanced,efficient"),
+            service=_Service(),
             now=lambda: wall[0],
-            stop_event=stop_err,
+            stop_event=stop,
             watchdog=_RecordingWatchdog(),
-            health_server=server_err,
-            heartbeat=lambda target, *, settings: heartbeats_err.append(target),
+            health_server=server,
+            heartbeat=lambda target, *, settings: heartbeats.append(target),
             pending_pauses=lambda *_a, **_k: 0,
             sender_available=lambda _s: False,
         )
-    assert rc_err == 1
-    assert runs[0] == round_worker.MAX_FAILED_RUNS
-    assert len(heartbeats_err) == round_worker.MAX_FAILED_RUNS
-    assert observed_err == [(503, {"status": "starting"})] * (round_worker.MAX_FAILED_RUNS - 1)
-    assert any(r.getMessage() == "auction_rounds.giving_up failed_runs=5" for r in caplog.records)
-
-    # 2. One grade cleared beside one grade that failed: /health answers 200.
-    partial_clear = _report_with_rounds(
-        _round_report("advanced", RoundOutcome.CLEARED),
-        _round_report("efficient", RoundOutcome.ERROR),
-    )
-    wall = [datetime(2026, 12, 8, 12, 0, 0, 500_000, tzinfo=UTC)]
-    server_ok = round_worker.HealthServer(host="127.0.0.1", port=0)
-    observed_ok: list[tuple[int, dict[str, Any]]] = []
-
-    class _PartialService:
-        def tick(self, *, budget_seconds: float = 40.0, clock: Any = None) -> TickReport:
-            _ = (budget_seconds, clock)
-            wall[0] = wall[0] + timedelta(seconds=0.1)
-            return partial_clear
-
-        def close(self) -> None:
-            return None
-
-    def _on_wait_ok(_timeout: float) -> float | None:
-        observed_ok.append(_http_health(server_ok.port))
-        stop_ok.set()
-        return None
-
-    stop_ok = _FakeStopEvent(wall, on_wait=_on_wait_ok)
-    rc_ok = round_worker.main(
-        settings=cfg,
-        service=_PartialService(),
-        now=lambda: wall[0],
-        stop_event=stop_ok,
-        watchdog=_RecordingWatchdog(),
-        health_server=server_ok,
-        heartbeat=lambda *_a, **_k: None,
-        pending_pauses=lambda *_a, **_k: 0,
-        sender_available=lambda _s: False,
-    )
-    assert rc_ok == 0
-    assert observed_ok == [(200, {"status": "ok"})]
+    if held:
+        assert (rc, observed) == (0, [(200, {"status": "ok"})])
+        return
+    runs = round_worker.MAX_FAILED_RUNS
+    assert (rc, observed) == (1, [(503, {"status": "starting"})] * (runs - 1))
+    # The heartbeat is the run's own and follows the job's rule: some part worked.
+    assert len(heartbeats) == runs
+    assert any(r.getMessage() == f"auction_rounds.giving_up failed_runs={runs}" for r in caplog.records)
 
 
 def test_health_503_when_settings_fail_never_200(
@@ -1251,8 +1212,10 @@ def test_round_worker_config_errors_and_module_wiring(
         and call.args[0].id == "main"
     ]
     assert len(run_job_calls) == 1
-    kw_names = {kw.arg for kw in run_job_calls[0].keywords}
-    assert {"join_seconds", "exit_handler_seconds"} <= kw_names
+    assert {kw.arg: ast.unparse(kw.value) for kw in run_job_calls[0].keywords} == {
+        "join_seconds": "EXIT_JOIN_SECONDS",
+        "exit_handler_seconds": "EXIT_HANDLER_SECONDS",
+    }
     assert (
         round_worker.STOP_LIMIT_SECONDS
         + round_worker.EXIT_JOIN_SECONDS

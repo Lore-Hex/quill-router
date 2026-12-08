@@ -1642,6 +1642,9 @@ def test_store_pool_rounds_pause_malformed_rows_raise_across_backends() -> None:
         {"paused": None, "updated_at": "2026-12-08T00:00:00Z"},
     ]
 
+    # A pause outlives releases, so the key it is stored under must not change.
+    assert (POOL_ROUNDS_PAUSE_KIND, POOL_ROUNDS_PAUSE_ID) == ("pool_rounds_pause", "pause")
+
     # 1. InMemoryStore: missing row is False, stored shape has paused and updated_at, malformed raises.
     mem = InMemoryStore()
     assert mem.get_pool_rounds_paused() is False
