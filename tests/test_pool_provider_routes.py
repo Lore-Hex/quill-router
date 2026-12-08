@@ -84,6 +84,7 @@ def _csrf(session: AuthSession, user: User, provider: str) -> str:
 
 def _install_fake_exchange(monkeypatch: pytest.MonkeyPatch, fake: FakeExchange) -> None:
     monkeypatch.setattr(pool_portal, "pool_exchange", lambda _settings: fake.as_exchange())
+    monkeypatch.setattr(pool_portal, "utc_today", lambda: date(2026, 12, 7))
 
 
 # --- C1: Feature switch, surfaces, OpenAPI exclusion, sync handlers ----------
@@ -989,8 +990,8 @@ def test_c9_statement_account_selection_status_labels_and_cursor_roundtrip(
     assert r1.status_code == 200
     assert r1.headers["cache-control"] == "private, no-store"
     assert r1.headers["referrer-policy"] == "same-origin"
-    assert fake.views.daily_calls[-1] == (ws2.id, "chutes", 30)
-    assert fake.views.fills_calls[-1] == (ws2.id, "chutes", 50, None, 30)
+    assert fake.views.daily_calls[-1] == (ws2.id, "chutes", 30, date(2026, 12, 7))
+    assert fake.views.fills_calls[-1] == (ws2.id, "chutes", 50, None, 30, date(2026, 12, 7))
 
     # Settled status label and precise sub-cent formatting appear.
     for label in ("Settled", "$0.000001"):
@@ -1009,7 +1010,14 @@ def test_c9_statement_account_selection_status_labels_and_cursor_roundtrip(
 
     r2 = client.get(older_href)
     assert r2.status_code == 200
-    assert fake.views.fills_calls[-1] == (ws2.id, "chutes", 50, (expected_last_ts, "grant-049"), 30)
+    assert fake.views.fills_calls[-1] == (
+        ws2.id,
+        "chutes",
+        50,
+        (expected_last_ts, "grant-049"),
+        30,
+        date(2026, 12, 7),
+    )
     soup2 = BeautifulSoup(r2.text, "html.parser")
     assert soup2.find("a", string="Newest fills") is not None
     assert soup2.find("a", string="Older fills") is None  # only 5 rows on page 2
@@ -1017,7 +1025,7 @@ def test_c9_statement_account_selection_status_labels_and_cursor_roundtrip(
     # Explicit ?account= for ws1 works; foreign workspace -> 404.
     r_ws1 = client.get(f"/provider/chutes/pool?account={ws1.id}&days=7")
     assert r_ws1.status_code == 200
-    assert fake.views.daily_calls[-1] == (ws1.id, "chutes", 7)
+    assert fake.views.daily_calls[-1] == (ws1.id, "chutes", 7, date(2026, 12, 7))
     assert client.get("/provider/chutes/pool?account=foreign-ws").status_code == 404
 
     # Invalid days or malformed/half cursor -> 400.
@@ -1041,7 +1049,7 @@ def test_c10_csv_download_headers_columns_cutoff_and_paging(
     STORE.grant_provider_access(user.id, "chutes", role="viewer")
 
     now = datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
-    fake.views.now = now
+    monkeypatch.setattr(pool_portal, "utc_today", lambda: now.date())
     # 205 recent settled fills (crosses the 200-row page boundary) + 3 fills older than 7 days.
     recent = [
         make_seller_fill(
@@ -1074,6 +1082,7 @@ def test_c10_csv_download_headers_columns_cutoff_and_paging(
     rows = list(csv.reader(io.StringIO(resp.text)))
     assert rows[0] == [
         "created_at",
+        "settled_at",
         "updated_at",
         "grant_id",
         "clear_id",
@@ -1090,9 +1099,11 @@ def test_c10_csv_download_headers_columns_cutoff_and_paging(
         "net_microdollars",
     ]
     assert len(rows) == 1 + 205
-    assert rows[1][2] == "recent-000"
-    assert rows[-1][2] == "recent-204"
-    assert all(not r[2].startswith("old-") for r in rows[1:])
+    assert rows[1][1] == pool_portal.format_iso_utc(recent[0].updated_at)
+    assert rows[1][2] == pool_portal.format_iso_utc(recent[0].updated_at)
+    assert rows[1][3] == "recent-000"
+    assert rows[-1][3] == "recent-204"
+    assert all(not r[3].startswith("old-") for r in rows[1:])
 
     # Invalid account or days.
     assert client.get("/provider/chutes/pool.csv?account=not-mine").status_code == 404
@@ -1117,6 +1128,7 @@ def test_c10_csv_enforces_100_page_cap(monkeypatch: pytest.MonkeyPatch) -> None:
         limit: int = 50,
         before: tuple[datetime, str] | None = None,
         days: int | None = None,
+        today: date | None = None,
     ) -> tuple[object, ...]:
         nonlocal calls
         calls += 1
@@ -1368,6 +1380,7 @@ def test_csv_failure_on_third_page_returns_503_with_no_csv_body(
         limit: int = 50,
         before: tuple[datetime, str] | None = None,
         days: int | None = None,
+        today: date | None = None,
     ) -> tuple[object, ...]:
         nonlocal calls
         calls += 1
@@ -1405,6 +1418,8 @@ def test_csv_100_full_pages_with_nothing_after_returns_200_with_20000_rows(
     now = datetime.now(UTC).replace(microsecond=0)
     calls = 0
 
+    seen_todays: list[date | None] = []
+
     def _exactly_20000(
         seller: str,
         provider: str,
@@ -1412,9 +1427,11 @@ def test_csv_100_full_pages_with_nothing_after_returns_200_with_20000_rows(
         limit: int = 50,
         before: tuple[datetime, str] | None = None,
         days: int | None = None,
+        today: date | None = None,
     ) -> tuple[object, ...]:
         nonlocal calls
         calls += 1
+        seen_todays.append(today)
         if calls > 100:
             return ()
         base = now - timedelta(seconds=calls * 300)
@@ -1434,6 +1451,7 @@ def test_csv_100_full_pages_with_nothing_after_returns_200_with_20000_rows(
     lines = resp.text.splitlines()
     assert len(lines) == 1 + 20_000
     assert calls == 101
+    assert seen_todays == [date(2026, 12, 7)] * 101
 
 
 def test_csv_100_full_pages_with_more_in_period_returns_400(
@@ -1455,6 +1473,7 @@ def test_csv_100_full_pages_with_more_in_period_returns_400(
         limit: int = 50,
         before: tuple[datetime, str] | None = None,
         days: int | None = None,
+        today: date | None = None,
     ) -> tuple[object, ...]:
         nonlocal calls
         calls += 1
@@ -2218,7 +2237,7 @@ def test_statement_daily_fills_and_csv_agree_on_utc_settled_period(
 
     # Under days=7 ending on 2026-12-07 UTC, the UTC window is
     # [2026-12-01 00:00:00Z, 2026-12-08 00:00:00Z) on settled updated_at.
-    fake.views.now = datetime(2026, 12, 7, 15, 30, 0, tzinfo=UTC)
+    monkeypatch.setattr(pool_portal, "utc_today", lambda: date(2026, 12, 7))
     period_start = datetime(2026, 12, 1, 0, 0, 0, tzinfo=UTC)
 
     fill_before = make_seller_fill(
@@ -2286,8 +2305,8 @@ def test_statement_daily_fills_and_csv_agree_on_utc_settled_period(
     page = client.get(f"/provider/chutes/pool?account={ws.id}&days=7")
     assert page.status_code == 200
     assert "Fills are listed under the day they settled (UTC)." in page.text
-    assert fake.views.daily_calls[-1] == (ws.id, "chutes", 7)
-    assert fake.views.fills_calls[-1] == (ws.id, "chutes", 50, None, 7)
+    assert fake.views.daily_calls[-1] == (ws.id, "chutes", 7, date(2026, 12, 7))
+    assert fake.views.fills_calls[-1] == (ws.id, "chutes", 50, None, 7, date(2026, 12, 7))
 
     soup = BeautifulSoup(page.text, "html.parser")
     tables = soup.select("table.leaderboard-table")
@@ -2315,7 +2334,10 @@ def test_statement_daily_fills_and_csv_agree_on_utc_settled_period(
     assert metrics["Pool fee"] == "$0.000385"
     assert metrics["Net"] == "$0.006615"
 
-    # 2. Fills table lists the exact same 2 settled fills, ordered by created_at DESC.
+    # 2. Fills table lists the exact same 2 settled fills, ordered by created_at DESC,
+    #    showing each fill's settlement time (updated_at) rather than its creation time.
+    fills_headers = [th.get_text(" ", strip=True) for th in tables[1].select("thead th")]
+    assert fills_headers[0] == "Settled (UTC)"
     fill_rows = tables[1].select("tbody tr")
     assert len(fill_rows) == 2
     fill_models = [tr.select_one("code.mono").get_text(" ", strip=True) for tr in fill_rows]  # type: ignore[union-attr]
@@ -2323,16 +2345,122 @@ def test_statement_daily_fills_and_csv_agree_on_utc_settled_period(
     assert "m/before" not in page.text
     assert "m/unsettled" not in page.text
 
-    # 3. CSV download contains the exact same 2 fills and identical sums.
+    inside_time = fill_rows[0].select_one("td time")
+    assert inside_time is not None
+    assert inside_time.get("datetime") == "2026-12-05T10:05:00Z"
+    assert inside_time.get_text(" ", strip=True) == "2026-12-05 10:05 UTC"
+
+    boundary_time = fill_rows[1].select_one("td time")
+    assert boundary_time is not None
+    assert boundary_time.get("datetime") == "2026-12-01T00:00:00Z"
+    assert boundary_time.get_text(" ", strip=True) == "2026-12-01 00:00 UTC"
+    assert "2026-11-30 23:50 UTC" not in page.text
+    assert "2026-11-30T23:50:00Z" not in page.text
+
+    # 3. CSV download contains the exact same 2 fills, identical sums, and both timestamps.
     csv_resp = client.get(f"/provider/chutes/pool.csv?account={ws.id}&days=7")
     assert csv_resp.status_code == 200
+    raw_csv_rows = list(csv.reader(io.StringIO(csv_resp.text)))
+    assert raw_csv_rows[0][:3] == ["created_at", "settled_at", "updated_at"]
     csv_rows = list(csv.DictReader(io.StringIO(csv_resp.text)))
     assert [row["grant_id"] for row in csv_rows] == ["grant-inside", "grant-at-start"]
+    assert csv_rows[1]["created_at"] == "2026-11-30T23:50:00Z"
+    assert csv_rows[1]["settled_at"] == "2026-12-01T00:00:00Z"
+    assert csv_rows[1]["updated_at"] == "2026-12-01T00:00:00Z"
     assert sum(int(row["requests_delivered"]) for row in csv_rows) == 10
     assert sum(int(row["weighted_tokens"]) for row in csv_rows) == 350_000
     assert sum(int(row["gross_microdollars"]) for row in csv_rows) == 7_000
     assert sum(int(row["fee_microdollars"]) for row in csv_rows) == 385
     assert sum(int(row["net_microdollars"]) for row in csv_rows) == 6_615
+
+
+def test_statement_and_csv_fix_one_utc_today_across_midnight_and_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    user, _session, ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="viewer")
+
+    day_d = date(2026, 12, 7)
+    day_next = date(2026, 12, 8)
+    base = datetime(2026, 12, 7, 23, 59, 0, tzinfo=UTC)
+    fake.views.fills[(ws.id, "chutes")] = [
+        make_seller_fill(
+            grant_id=f"mid-{i:03d}",
+            clear_id=5000 + i,
+            created_at=base - timedelta(seconds=i + 1),
+            updated_at=base - timedelta(seconds=i),
+            status=GrantStatus.SETTLED,
+        )
+        for i in range(201)
+    ]
+
+    # 1. CSV download spanning 2 pages with a clock that flips D -> D+1 after the first call.
+    csv_clock_calls = 0
+
+    def _flipping_csv_today() -> date:
+        nonlocal csv_clock_calls
+        csv_clock_calls += 1
+        return day_d if csv_clock_calls == 1 else day_next
+
+    monkeypatch.setattr(pool_portal, "utc_today", _flipping_csv_today)
+    fake.views.fills_calls.clear()
+
+    csv_resp = client.get(f"/provider/chutes/pool.csv?account={ws.id}&days=1")
+    assert csv_resp.status_code == 200
+    csv_rows = list(csv.DictReader(io.StringIO(csv_resp.text)))
+    assert len(csv_rows) == 201
+    assert csv_clock_calls == 1
+    assert len(fake.views.fills_calls) == 2
+    assert all(call[4] == 1 and call[5] == day_d for call in fake.views.fills_calls)
+
+    # 2. Cap probe also carries the same fixed today (with max pages = 1, probe sees row 201 -> 400).
+    probe_clock_calls = 0
+
+    def _flipping_probe_today() -> date:
+        nonlocal probe_clock_calls
+        probe_clock_calls += 1
+        return day_d if probe_clock_calls == 1 else day_next
+
+    monkeypatch.setattr(pool_portal, "utc_today", _flipping_probe_today)
+    monkeypatch.setattr(provider_pool, "_CSV_MAX_PAGES", 1)
+    fake.views.fills_calls.clear()
+
+    probe_resp = client.get(f"/provider/chutes/pool.csv?account={ws.id}&days=1")
+    assert probe_resp.status_code == 400
+    assert probe_clock_calls == 1
+    assert len(fake.views.fills_calls) == 2
+    assert fake.views.fills_calls[0][2] == 200
+    assert fake.views.fills_calls[1][2] == 1
+    assert all(call[4] == 1 and call[5] == day_d for call in fake.views.fills_calls)
+
+    # 3. Statement page: totals and fills list share the same single utc_today() call.
+    stmt_clock_calls = 0
+
+    def _flipping_stmt_today() -> date:
+        nonlocal stmt_clock_calls
+        stmt_clock_calls += 1
+        return day_d if stmt_clock_calls == 1 else day_next
+
+    monkeypatch.setattr(pool_portal, "utc_today", _flipping_stmt_today)
+    fake.views.daily_calls.clear()
+    fake.views.fills_calls.clear()
+
+    stmt_resp = client.get(f"/provider/chutes/pool?account={ws.id}&days=1")
+    assert stmt_resp.status_code == 200
+    assert stmt_clock_calls == 1
+    assert fake.views.daily_calls == [(ws.id, "chutes", 1, day_d)]
+    assert fake.views.fills_calls == [(ws.id, "chutes", 50, None, 1, day_d)]
+
+    soup = BeautifulSoup(stmt_resp.text, "html.parser")
+    tables = soup.select("table.leaderboard-table")
+    assert len(tables) == 2
+    assert len(tables[0].select("tbody tr")) == 1
+    assert tables[0].select("tbody tr td")[0].get_text(" ", strip=True) == "2026-12-07"
+    assert tables[0].select("tbody tr td")[1].get_text(" ", strip=True) == "201"
+    assert len(tables[1].select("tbody tr")) == 50
 
 
 # --- 5F: Statement & CSV refuse another user's workspace without reading -----

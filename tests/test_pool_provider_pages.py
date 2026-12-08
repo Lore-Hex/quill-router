@@ -54,6 +54,7 @@ def _login(client: TestClient, email: str = "provider@chutes.example") -> tuple[
 
 def _install_fake_exchange(monkeypatch: pytest.MonkeyPatch, fake: FakeExchange) -> None:
     monkeypatch.setattr(pool_portal, "pool_exchange", lambda _settings: fake.as_exchange())
+    monkeypatch.setattr(pool_portal, "utc_today", lambda: date(2026, 12, 7))
 
 
 def _assert_no_inline_script_style_or_handlers(html: str) -> BeautifulSoup:
@@ -919,7 +920,7 @@ def test_statement_page_tiles_sentences_columns_periods_empty_and_no_forbidden_w
         == "Newest first, 50 to a page. Fills are listed under the day they settled (UTC)."
     )
     assert [th.get_text(strip=True) for th in panels[2].select("thead th")] == [
-        "Time (UTC)",
+        "Settled (UTC)",
         "Grade",
         "Model",
         "Requests",
@@ -1148,7 +1149,8 @@ def test_a3_provider_pages_apply_wrapping_classes_and_console_css_rule(
     fills_tables = soup_stmt.select("main table.leaderboard-table")
     assert len(fills_tables) == 2
     fill_tds = fills_tables[1].select("tbody tr")[0].select("td")
-    for idx in (0, 1, 2, 3, 5):
+    assert "pool-wrap" not in (fill_tds[1].get("class") or [])
+    for idx in (0, 2, 3, 5):
         assert "pool-wrap" in (fill_tds[idx].get("class") or []), idx
 
 
@@ -1207,3 +1209,39 @@ def test_statement_formats_twenty_cents_gross_with_two_decimals_and_keeps_csv_ra
     assert rows[0]["gross_microdollars"] == "200000"
     assert rows[0]["fee_microdollars"] == "11000"
     assert rows[0]["net_microdollars"] == "189000"
+
+
+def test_statement_grade_cell_never_breaks_mid_word(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client(auction_enabled=True)
+    user, _session, ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="viewer")
+
+    fake.views.fills[(ws.id, "chutes")] = [
+        make_seller_fill(
+            grant_id="grant-grade-wrap",
+            grade="professional",
+            model="nw/northwind-enterprise-confidential-reasoning-v4-preview-2026",
+        )
+    ]
+
+    resp = client.get(f"/provider/chutes/pool?account={ws.id}")
+    assert resp.status_code == 200
+    soup = _assert_no_inline_script_style_or_handlers(resp.text)
+    tables = soup.select("main table.leaderboard-table")
+    assert len(tables) == 2
+
+    headers = [th.get_text(" ", strip=True) for th in tables[1].select("thead th")]
+    grade_idx = headers.index("Grade")
+    model_idx = headers.index("Model")
+    requests_idx = headers.index("Requests")
+    price_idx = headers.index("Price")
+
+    fill_tds = tables[1].select("tbody tr")[0].select("td")
+    assert fill_tds[grade_idx].get_text(" ", strip=True) == "Professional"
+    assert "pool-wrap" not in (fill_tds[grade_idx].get("class") or [])
+    for idx in (model_idx, requests_idx, price_idx):
+        assert "pool-wrap" in (fill_tds[idx].get("class") or []), headers[idx]

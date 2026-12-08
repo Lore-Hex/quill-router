@@ -1447,3 +1447,61 @@ def test_buyer_pages_format_twenty_cents_held_with_two_decimals(
     fill_cells = [td.get_text(" ", strip=True) for td in soup_detail.select("main table tbody tr")[0].select("td")]
     assert fill_cells[4] == "$0.18 / 1M in · $0.72 / 1M out"
     assert fill_cells[6] == "$0.10"
+
+
+def test_path_uncarriable_order_ids_render_in_list_and_newline_link_is_404(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    _user, _sess, ws = _login(client, "uncarriable-ids@example.com")
+    base = datetime(2026, 12, 6, 18, 0, 0, tzinfo=UTC)
+
+    fake.views.orders = [
+        make_order(
+            order_id=".",
+            batch_id="batch-dot",
+            owner=ws.id,
+            created_at=base - timedelta(minutes=1),
+        ),
+        make_order(
+            order_id="..",
+            batch_id="batch-dotdot",
+            owner=ws.id,
+            created_at=base - timedelta(minutes=2),
+        ),
+        make_order(
+            order_id="a\nb",
+            batch_id="batch-newline",
+            owner=ws.id,
+            created_at=base - timedelta(minutes=3),
+        ),
+        make_order(
+            order_id="ord-normal",
+            batch_id="batch-normal",
+            owner=ws.id,
+            created_at=base - timedelta(minutes=4),
+        ),
+    ]
+
+    r_list = client.get("/console/pool")
+    assert r_list.status_code == 200
+    soup_list = _assert_clean_main(r_list.text)
+
+    href_by_batch: dict[str, str] = {}
+    for article in soup_list.select("main article.panel"):
+        code = article.find("code")
+        assert code is not None
+        link = article.find("a", string="Show fills")
+        assert link is not None
+        href_by_batch[code.get_text(strip=True)] = str(link["href"])
+
+    assert {"batch-dot", "batch-dotdot", "batch-newline"} <= set(href_by_batch)
+    newline_href = href_by_batch["batch-newline"]
+    assert newline_href == "/console/pool/orders/a%0Ab"
+
+    r_newline = client.get(newline_href, follow_redirects=False)
+    assert r_newline.status_code == 404
+    for batch_id in ("batch-dot", "batch-dotdot", "batch-newline", "batch-normal"):
+        assert batch_id not in r_newline.text

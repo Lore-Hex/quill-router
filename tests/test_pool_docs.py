@@ -562,3 +562,34 @@ def test_b4_pool_docs_matches_batch_docs_document_scripts_styles_and_handlers(
     batch_on = _on_attrs(batch_soup)
     assert pool_on <= batch_on
     assert pool_on == set()
+
+
+def test_pool_docs_lists_unsupported_request_fields_refusal(
+    pool_client: TestClient,
+) -> None:
+    resp = pool_client.get("/docs/pool")
+    assert resp.status_code == 200
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    money_heading = soup.find("h2", string="Money, holds, and status codes")
+    assert money_heading is not None
+    panel = money_heading.find_parent("div", class_="panel")
+    assert panel is not None
+    items = panel.select("ul.check-list li")
+    texts = [" ".join(li.get_text().split()) for li in items]
+
+    expected = (
+        "A request in the batch carries safety_identifier, route, allow_fallbacks, "
+        "or store or background set to anything but false: Pool cannot run those, "
+        "so the batch is refused."
+    )
+    assert expected in texts
+    matching_li = items[texts.index(expected)]
+    assert [code.get_text(strip=True) for code in matching_li.find_all("code")] == [
+        "safety_identifier",
+        "route",
+        "allow_fallbacks",
+        "store",
+        "background",
+    ]
+    assert re.search(r"\b(?:HTTP\s*)?[45]\d\d\b", expected) is None

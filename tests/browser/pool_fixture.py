@@ -80,6 +80,7 @@ def render() -> dict[str, Any]:
 
     offerable.offerable_pairs = lambda: synthetic_pairs  # type: ignore[assignment]
     pool_portal.pool_exchange = lambda _settings: fake.as_exchange()  # type: ignore[assignment]
+    pool_portal.utc_today = lambda: now.date()  # type: ignore[assignment]
 
     settings = Settings(
         _env_file=None,

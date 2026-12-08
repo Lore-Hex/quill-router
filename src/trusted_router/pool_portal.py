@@ -11,7 +11,7 @@ import logging
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, TypeVar
 
@@ -343,6 +343,11 @@ def format_money(microdollars: int) -> str:
 def format_count(value: int) -> str:
     """Format an integer count with thousands separators for HTML display."""
     return f"{int(value):,}"
+
+
+def utc_today() -> date:
+    """Return today's UTC calendar date."""
+    return datetime.now(UTC).date()
 
 
 def format_utc_datetime(value: datetime) -> str:

@@ -148,6 +148,7 @@ print(batch["results"])</code></pre>
         <li><strong>HTTP 402</strong>: your credits do not cover the hold, so the batch is refused.</li>
         <li><strong>HTTP 403</strong>: API keys that carry a spend cap are refused for now.</li>
         <li><strong>HTTP 503</strong>: Pool or its index is not available right now. Try again later, or send the batch without the <code>pool</code> block.</li>
+        <li>A request in the batch carries <code>safety_identifier</code>, <code>route</code>, <code>allow_fallbacks</code>, or <code>store</code> or <code>background</code> set to anything but false: Pool cannot run those, so the batch is refused.</li>
       </ul>
     </div>
   </div>

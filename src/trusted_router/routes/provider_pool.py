@@ -99,6 +99,7 @@ _CSV_PAGE_SIZE = 200
 _CSV_MAX_PAGES = 100
 _CSV_HEADER = (
     "created_at",
+    "settled_at",
     "updated_at",
     "grant_id",
     "clear_id",
@@ -627,6 +628,9 @@ def register_provider_pool_routes(app: FastAPI) -> None:
             return _offers_redirect(context.provider, error="refused")
         return _offers_redirect(context.provider, saved="created")
 
+    # Offer ids are opaque text, but a URL path cannot carry ".", "..", or ids
+    # with line feeds or other control characters; those action links do not open.
+    # No code creates such ids (this page generates every offer id as offer_<hex>).
     @app.post(
         "/provider/{provider}/offers/{offer_id:path}/turn-on",
         response_class=RedirectResponse,
@@ -805,6 +809,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
         except pool_portal.PoolInputError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
 
+        today = pool_portal.utc_today()
         try:
             exchange = pool_portal.call_exchange(lambda: pool_portal.pool_exchange(settings))
             selected_workspace = _resolve_statement_workspace(context, exchange, account)
@@ -812,7 +817,12 @@ def register_provider_pool_routes(app: FastAPI) -> None:
             if selected_workspace is not None:
                 seller_id = selected_workspace.id
                 daily_rows = pool_portal.call_exchange(
-                    lambda: exchange.views.provider_daily(seller_id, context.provider, days=days)
+                    lambda: exchange.views.provider_daily(
+                        seller_id,
+                        context.provider,
+                        days=days,
+                        today=today,
+                    )
                 )
                 fill_rows = pool_portal.call_exchange(
                     lambda: exchange.views.provider_fills(
@@ -821,6 +831,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
                         limit=_FILLS_PAGE_SIZE,
                         before=cursor,
                         days=days,
+                        today=today,
                     )
                 )
             else:
@@ -870,8 +881,8 @@ def register_provider_pool_routes(app: FastAPI) -> None:
             fill_views.append(
                 {
                     "grant_id": fill.grant_id,
-                    "created_at": pool_portal.format_utc_datetime(fill.created_at),
-                    "created_at_iso": pool_portal.format_iso_utc(fill.created_at),
+                    "settled_at": pool_portal.format_utc_datetime(fill.updated_at),
+                    "settled_at_iso": pool_portal.format_iso_utc(fill.updated_at),
                     "grade_label": pool_portal.grade_title(fill.grade),
                     "model": fill.model,
                     "quantity": pool_portal.format_count(fill.quantity),
@@ -948,6 +959,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
         account: str | None = Query(default=None),
         days: int = Query(default=30, ge=1, le=92),
     ) -> StreamingResponse:
+        today = pool_portal.utc_today()
         exchange = pool_portal.call_exchange(lambda: pool_portal.pool_exchange(settings))
         selected_workspace = _resolve_statement_workspace(context, exchange, account)
 
@@ -966,6 +978,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
                         limit=limit,
                         before=before,
                         days=days,
+                        today=today,
                     )
                 )
 
@@ -991,10 +1004,12 @@ def register_provider_pool_routes(app: FastAPI) -> None:
         def _stream() -> Iterator[bytes]:
             yield _csv_row_bytes(_CSV_HEADER)
             for fill in fills:
+                settled_iso = pool_portal.format_iso_utc(fill.updated_at)
                 yield _csv_row_bytes(
                     (
                         pool_portal.format_iso_utc(fill.created_at),
-                        pool_portal.format_iso_utc(fill.updated_at),
+                        settled_iso,
+                        settled_iso,
                         fill.grant_id,
                         fill.clear_id,
                         fill.grade,

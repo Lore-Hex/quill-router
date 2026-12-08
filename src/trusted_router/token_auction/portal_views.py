@@ -10,11 +10,11 @@ ONLY`` with a transaction-local ``statement_timeout`` and no row locks).
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 
 from psycopg import sql
 
-from trusted_router.token_auction.book import Offer
+from trusted_router.token_auction.book import Offer, RuleError
 from trusted_router.token_auction.views import (
     MAX_DAILY_DAYS,
     MAX_FILLS_LIMIT,
@@ -32,14 +32,21 @@ from trusted_router.token_auction.views import (
 
 # Shared period restriction for provider statements: settled fills whose
 # settlement time (``updated_at``) falls within the last ``days`` UTC calendar
-# days ending today (inclusive), taking ``days - 1`` as its single parameter.
+# days ending on ``today`` (inclusive), taking ``(today, days - 1, today)`` as
+# its parameters.
 _SETTLED_PERIOD_SQL = sql.SQL(
     """
       AND g.status = 'settled'
-      AND g.updated_at >= (((now() AT TIME ZONE 'UTC')::date - %s)::timestamp AT TIME ZONE 'UTC')
-      AND g.updated_at < (((now() AT TIME ZONE 'UTC')::date + 1)::timestamp AT TIME ZONE 'UTC')
+      AND g.updated_at >= ((%s::date - %s)::timestamp AT TIME ZONE 'UTC')
+      AND g.updated_at < ((%s::date + 1)::timestamp AT TIME ZONE 'UTC')
     """
 )
+
+
+def _require_plain_date(value: object, name: str) -> date:
+    if not isinstance(value, date) or type(value) is not date:
+        raise RuleError(f"{name} must be a date")
+    return value
 
 
 class PortalViews(AuctionViews):
@@ -85,15 +92,17 @@ class PortalViews(AuctionViews):
         limit: int = 50,
         before: tuple[datetime, str] | None = None,
         days: int | None = None,
+        today: date | None = None,
     ) -> tuple[SellerFill, ...]:
         """Return up to ``limit`` fills for ``seller`` on ``provider``, newest first.
 
         Ordered by ``(created_at DESC, grant_id DESC)``; pass the last row's
         ``(created_at, grant_id)`` as ``before`` to paginate (limit 1..200).
-        When ``days`` (1..92) is given, restricts results with the same settled
-        UTC-day period filter as ``provider_daily`` (settled fills only, whose
-        ``updated_at`` falls within the last ``days`` whole UTC days ending
-        today). Earnings and fees come from the grant's ``charge`` row in
+        When ``days`` (1..92) and ``today`` (a plain ``date``) are given
+        together, restricts results with the same settled UTC-day period filter
+        as ``provider_daily`` (settled fills only, whose ``updated_at`` falls
+        within the last ``days`` whole UTC days ending on ``today``). Earnings
+        and fees come from the grant's ``charge`` row in
         ``auction_ledger_outbox`` and are zero when no charge row exists.
 
         Never returns grants belonging to another seller or another provider,
@@ -104,8 +113,11 @@ class PortalViews(AuctionViews):
         _require_identifier(provider, "provider")
         _require_bounded_int(limit, "limit", minimum=1, maximum=MAX_FILLS_LIMIT)
         cursor = _require_cursor(before, "before", "grant_id") if before is not None else None
+        if (days is None) != (today is None):
+            raise RuleError("days and today must be given together")
         if days is not None:
             _require_bounded_int(days, "days", minimum=1, maximum=MAX_DAILY_DAYS)
+            today = _require_plain_date(today, "today")
 
         period_filter = _SETTLED_PERIOD_SQL if days is not None else sql.SQL("")
         cursor_filter = (
@@ -115,7 +127,8 @@ class PortalViews(AuctionViews):
         )
         params: list[object] = [seller, provider]
         if days is not None:
-            params.append(days - 1)
+            assert today is not None
+            params.extend([today, days - 1, today])
         if cursor is not None:
             before_ts, before_grant_id = cursor
             params.extend([before_ts, before_grant_id])
@@ -159,18 +172,20 @@ class PortalViews(AuctionViews):
         provider: str,
         *,
         days: int = 30,
+        today: date,
     ) -> tuple[SellerDay, ...]:
         """Return one UTC-day rollup per day with settled fills for ``seller`` on ``provider``.
 
-        Covers the last ``days`` whole UTC days including today (1..92) by the
-        database clock, newest first, assigning each settled grant to the UTC
-        date of its ``updated_at``. Never includes other sellers' grants, other
-        providers' grants, non-settled grants (offered, claimed, or lapsed),
-        days with zero settled grants, or any buyer/order/gateway identity.
+        Covers the last ``days`` whole UTC days ending on ``today`` (1..92),
+        newest first, assigning each settled grant to the UTC date of its
+        ``updated_at``. Never includes other sellers' grants, other providers'
+        grants, non-settled grants (offered, claimed, or lapsed), days with
+        zero settled grants, or any buyer/order/gateway identity.
         """
         _require_identifier(seller, "seller")
         _require_identifier(provider, "provider")
         _require_bounded_int(days, "days", minimum=1, maximum=MAX_DAILY_DAYS)
+        today = _require_plain_date(today, "today")
 
         query = sql.SQL(
             """
@@ -194,5 +209,5 @@ class PortalViews(AuctionViews):
         ).format(period_filter=_SETTLED_PERIOD_SQL)
 
         with self._read_tx() as conn:
-            rows = conn.execute(query, [seller, provider, days - 1]).fetchall()
+            rows = conn.execute(query, [seller, provider, today, days - 1, today]).fetchall()
             return tuple(_seller_day_from_row(row) for row in rows)

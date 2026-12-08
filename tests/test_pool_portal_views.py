@@ -13,7 +13,7 @@ import re
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import psycopg
@@ -56,6 +56,7 @@ def test_portal_views_subclasses_auction_views_and_takes_no_row_locks() -> None:
     assert issubclass(PortalViews, AuctionViews)
     source = inspect.getsource(portal_views_mod)
     assert not re.search(r"\bFOR\s+(NO\s+KEY\s+)?(UPDATE|SHARE)\b", source, re.IGNORECASE)
+    assert "now()" not in source
     for method_name in ("offers_for_provider", "provider_fills", "provider_daily"):
         method_source = inspect.getsource(getattr(PortalViews, method_name))
         assert "self._read_tx(" in method_source
@@ -98,23 +99,72 @@ def test_provider_fills_validators() -> None:
         with pytest.raises(RuleError):
             views.provider_fills("seller-1", "chutes", before=bad_before)  # type: ignore[arg-type]
 
+    valid_today = date(2026, 12, 7)
+
     for bad_days in (0, -1, MAX_DAILY_DAYS + 1, True, 7.0, "30"):
         with pytest.raises(RuleError):
-            views.provider_fills("seller-1", "chutes", days=bad_days)  # type: ignore[arg-type]
+            views.provider_fills(
+                "seller-1",
+                "chutes",
+                days=bad_days,  # type: ignore[arg-type]
+                today=valid_today,
+            )
+
+    # days and today must be passed together (both or neither).
+    with pytest.raises(RuleError):
+        views.provider_fills("seller-1", "chutes", days=7)
+    with pytest.raises(RuleError):
+        views.provider_fills("seller-1", "chutes", today=valid_today)
+
+    class _DateSubclass(date):
+        pass
+
+    for bad_today in (
+        datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC),
+        datetime(2026, 12, 7, 12, 0, 0),
+        _DateSubclass(2026, 12, 7),
+        "2026-12-07",
+        123,
+    ):
+        with pytest.raises(RuleError):
+            views.provider_fills(
+                "seller-1",
+                "chutes",
+                days=7,
+                today=bad_today,  # type: ignore[arg-type]
+            )
 
 
 def test_provider_daily_validators() -> None:
     views = PortalViews(_UnusedPool())  # type: ignore[arg-type]
+    valid_today = date(2026, 12, 7)
 
     for bad_id in ("", "bad\x00id", "x" * (MAX_IDENTIFIER_BYTES + 1), 42, None):
         with pytest.raises(RuleError):
-            views.provider_daily(bad_id, "chutes")  # type: ignore[arg-type]
+            views.provider_daily(bad_id, "chutes", today=valid_today)  # type: ignore[arg-type]
         with pytest.raises(RuleError):
-            views.provider_daily("seller-1", bad_id)  # type: ignore[arg-type]
+            views.provider_daily("seller-1", bad_id, today=valid_today)  # type: ignore[arg-type]
 
     for bad_days in (0, -1, MAX_DAILY_DAYS + 1, True, 7.0, "30"):
         with pytest.raises(RuleError):
-            views.provider_daily("seller-1", "chutes", days=bad_days)  # type: ignore[arg-type]
+            views.provider_daily("seller-1", "chutes", days=bad_days, today=valid_today)  # type: ignore[arg-type]
+
+    with pytest.raises(TypeError):
+        views.provider_daily("seller-1", "chutes", days=7)  # type: ignore[call-arg]
+
+    class _DateSubclass(date):
+        pass
+
+    for bad_today in (
+        None,
+        datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC),
+        datetime(2026, 12, 7, 12, 0, 0),
+        _DateSubclass(2026, 12, 7),
+        "2026-12-07",
+        123,
+    ):
+        with pytest.raises(RuleError):
+            views.provider_daily("seller-1", "chutes", days=7, today=bad_today)  # type: ignore[arg-type]
 
 
 # --- PostgreSQL fixtures & live tests ----------------------------------------
@@ -518,7 +568,8 @@ def test_provider_daily_scopes_by_seller_provider_and_utc_window(
             fee_bps=550,
         )
 
-    daily_a = env.views.provider_daily("seller-1", "prov-a", days=7)
+    today = env.db_now().astimezone(UTC).date()
+    daily_a = env.views.provider_daily("seller-1", "prov-a", days=7, today=today)
     assert len(daily_a) == 1
     assert isinstance(daily_a[0], SellerDay)
     assert daily_a[0].fills == 1
@@ -527,15 +578,15 @@ def test_provider_daily_scopes_by_seller_provider_and_utc_window(
     # Move g_a outside a 2-day window -> disappears from days=2, still present in days=10.
     five_days_ago = env.db_now() - timedelta(days=5)
     env.set_grant_timestamps(g_a.grant_id, updated_at=five_days_ago)
-    assert env.views.provider_daily("seller-1", "prov-a", days=2) == ()
-    in_ten = env.views.provider_daily("seller-1", "prov-a", days=10)
+    assert env.views.provider_daily("seller-1", "prov-a", days=2, today=today) == ()
+    in_ten = env.views.provider_daily("seller-1", "prov-a", days=10, today=today)
     assert len(in_ten) == 1
     assert in_ten[0].day == five_days_ago.astimezone(UTC).date()
 
     # prov-b remained today and unaffected.
-    assert len(env.views.provider_daily("seller-1", "prov-b", days=1)) == 1
+    assert len(env.views.provider_daily("seller-1", "prov-b", days=1, today=today)) == 1
     # Unknown seller or provider returns empty.
-    assert env.views.provider_daily("other-seller", "prov-a", days=30) == ()
+    assert env.views.provider_daily("other-seller", "prov-a", days=30, today=today) == ()
 
 
 def test_portal_views_read_only_and_timeout(env: PortalViewsEnv) -> None:
@@ -631,8 +682,8 @@ def test_provider_fills_days_matches_provider_daily_utc_window(
         updated_at=unsettled_ts + timedelta(minutes=1),
     )
 
-    fills = env.views.provider_fills("seller-1", "prov-a", limit=50, days=days)
-    daily = env.views.provider_daily("seller-1", "prov-a", days=days)
+    fills = env.views.provider_fills("seller-1", "prov-a", limit=50, days=days, today=today)
+    daily = env.views.provider_daily("seller-1", "prov-a", days=days, today=today)
 
     assert [f.grant_id for f in fills] == [g_inside.grant_id, g_at_start.grant_id]
     assert all(f.status is GrantStatus.SETTLED for f in fills)
@@ -717,6 +768,8 @@ def test_provider_fills_second_page_interleaved_providers_keeps_provider_scope(
         ts = base + timedelta(minutes=step)
         env.set_grant_timestamps(gid, created_at=ts, updated_at=ts)
 
+    today = env.db_now().astimezone(UTC).date()
+
     def _walk_pages(provider: str, *, days: int | None) -> list[SellerFill]:
         collected: list[SellerFill] = []
         cursor: tuple[datetime, str] | None = None
@@ -727,6 +780,7 @@ def test_provider_fills_second_page_interleaved_providers_keeps_provider_scope(
                 limit=1,
                 before=cursor,
                 days=days,
+                today=today if days is not None else None,
             )
             if not page:
                 break
@@ -808,7 +862,7 @@ def test_provider_daily_ignores_unsettled_grants_on_same_day(
     all_fills = env.views.provider_fills("seller-1", "prov-a", limit=50)
     assert {f.status for f in all_fills} == set(GrantStatus)
 
-    daily = env.views.provider_daily("seller-1", "prov-a", days=7)
+    daily = env.views.provider_daily("seller-1", "prov-a", days=7, today=today)
     expected_wt = weighted_tokens(input_tokens=12_000, output_tokens=3_000)
     expected_charge = usage_cost_microdollars(
         g_settled.price,
@@ -827,3 +881,52 @@ def test_provider_daily_ignores_unsettled_grants_on_same_day(
             fee_microdollars=expected_fee,
         ),
     )
+
+
+def test_provider_period_uses_passed_today_not_db_clock(
+    env: PortalViewsEnv,
+) -> None:
+    env.book.add_grade("pro")
+    env.book.place_offer(
+        offer_id="s1-a",
+        grade="pro",
+        owner="seller-1",
+        provider="prov-a",
+        model="m/a",
+        limit_price=10_000_000,
+        max_concurrency=10,
+    )
+    env.book.resume_offer("s1-a")
+    _place_funded_order(
+        env.book,
+        order_id="ord-today",
+        grade="pro",
+        owner="buyer-1",
+        limit_price=20_000_000,
+        quantity=5,
+    )
+    res = env.book.run_round("pro")
+    assert len(res.grants) == 1
+    grant = res.grants[0]
+    claimed = env.book.claim_grants("gw-1", limit=1)
+    assert [g.grant_id for g in claimed] == [grant.grant_id]
+    settled = env.book.settle_grant(
+        grant.grant_id,
+        "gw-1",
+        delivered_quantity=5,
+        input_tokens=10_000,
+        output_tokens=2_500,
+        fee_bps=550,
+    )
+    settled_today = settled.updated_at.astimezone(UTC).date()
+    tomorrow = settled_today + timedelta(days=1)
+
+    assert env.views.provider_daily("seller-1", "prov-a", days=1, today=tomorrow) == ()
+    assert env.views.provider_fills("seller-1", "prov-a", limit=50, days=1, today=tomorrow) == ()
+
+    daily_today = env.views.provider_daily("seller-1", "prov-a", days=1, today=settled_today)
+    fills_today = env.views.provider_fills("seller-1", "prov-a", limit=50, days=1, today=settled_today)
+    assert len(daily_today) == 1
+    assert daily_today[0].day == settled_today
+    assert daily_today[0].fills == 1
+    assert [f.grant_id for f in fills_today] == [grant.grant_id]

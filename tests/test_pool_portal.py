@@ -6,7 +6,7 @@ import hashlib
 import hmac
 import subprocess
 import sys
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -551,3 +551,11 @@ def test_b1_parse_cursor_refuses_nul_and_control_characters_in_timestamp(bad_at:
     # Plain surrounding ASCII spaces still parse cleanly.
     ts = datetime(2026, 12, 6, 15, 30, 0, tzinfo=UTC)
     assert parse_cursor(" 2026-12-06T15:30:00Z ", "grant-42") == (ts, "grant-42")
+
+
+def test_utc_today_returns_plain_utc_date() -> None:
+    before = datetime.now(UTC).date()
+    got = pool_portal.utc_today()
+    after = datetime.now(UTC).date()
+    assert type(got) is date
+    assert before <= got <= after

@@ -134,7 +134,7 @@
     <table class="leaderboard-table">
       <thead>
         <tr>
-          <th>Time (UTC)</th>
+          <th>Settled (UTC)</th>
           <th>Grade</th>
           <th>Model</th>
           <th>Requests</th>
@@ -149,8 +149,8 @@
       <tbody>
         {% for fill in fills %}
         <tr>
-          <td class="pool-wrap"><time datetime="{{ fill.created_at_iso }}">{{ fill.created_at }}</time></td>
-          <td class="pool-wrap">{{ fill.grade_label }}</td>
+          <td class="pool-wrap"><time datetime="{{ fill.settled_at_iso }}">{{ fill.settled_at }}</time></td>
+          <td>{{ fill.grade_label }}</td>
           <td class="pool-wrap"><code class="mono">{{ fill.model }}</code></td>
           <td class="pool-wrap">{{ fill.delivered_quantity }} of {{ fill.quantity }} delivered</td>
           <td>{{ fill.weighted_tokens }}</td>

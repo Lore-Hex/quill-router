@@ -300,6 +300,9 @@ def register(app: FastAPI) -> None:
         )
         return HTMLResponse(html, headers=_HEADERS)
 
+    # Order ids are opaque text, but a URL path cannot carry ".", "..", or ids
+    # with line feeds or other control characters; those links do not open.
+    # No code creates such ids (the gateway derives order ids from batch ids).
     @app.get(
         "/console/pool/orders/{order_id:path}",
         response_class=HTMLResponse,

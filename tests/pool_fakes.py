@@ -87,8 +87,13 @@ def _check_concurrency(max_concurrency: int) -> None:
         raise RuleError("max_concurrency out of range")
 
 
-def _settled_period_bounds(now: datetime, days: int) -> tuple[datetime, datetime]:
-    today = now.astimezone(UTC).date()
+def _check_plain_date(value: object, name: str) -> date:
+    if not isinstance(value, date) or type(value) is not date:
+        raise RuleError(f"{name} must be a date")
+    return value
+
+
+def _settled_period_bounds(today: date, days: int) -> tuple[datetime, datetime]:
     today_start = datetime(today.year, today.month, today.day, tzinfo=UTC)
     return today_start - timedelta(days=days - 1), today_start + timedelta(days=1)
 
@@ -333,16 +338,15 @@ class FakeBook:
 class FakeViews:
     """In-memory portal views backed by a ``FakeBook`` and canned fill/day rows."""
 
-    def __init__(self, book: FakeBook, *, now: datetime | None = None) -> None:
+    def __init__(self, book: FakeBook) -> None:
         self.book = book
-        self.now: datetime = now or datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
         self.fills: dict[tuple[str, str], list[SellerFill]] = {}
         self.daily: dict[tuple[str, str], list[SellerDay]] = {}
         self.offers_calls: list[tuple[str, int]] = []
         self.fills_calls: list[
-            tuple[str, str, int, tuple[datetime, str] | None, int | None]
+            tuple[str, str, int, tuple[datetime, str] | None, int | None, date | None]
         ] = []
-        self.daily_calls: list[tuple[str, str, int]] = []
+        self.daily_calls: list[tuple[str, str, int, date]] = []
         self.orders: list[Order] = []
         self.buyer_fills: dict[str, list[BuyerFill]] = {}
         self.list_orders_calls: list[
@@ -379,19 +383,25 @@ class FakeViews:
         limit: int = 50,
         before: tuple[datetime, str] | None = None,
         days: int | None = None,
+        today: date | None = None,
     ) -> tuple[SellerFill, ...]:
         self._maybe_raise("provider_fills")
         _check_id(seller, "seller")
         _check_id(provider, "provider")
         if not is_whole(limit) or not 1 <= limit <= MAX_FILLS_LIMIT:
             raise RuleError("limit out of range")
-        if days is not None and (not is_whole(days) or not 1 <= days <= MAX_DAILY_DAYS):
-            raise RuleError("days out of range")
+        if (days is None) != (today is None):
+            raise RuleError("days and today must be given together")
+        if days is not None:
+            if not is_whole(days) or not 1 <= days <= MAX_DAILY_DAYS:
+                raise RuleError("days out of range")
+            today = _check_plain_date(today, "today")
         cursor = _check_cursor(before, "before", "grant_id") if before is not None else None
-        self.fills_calls.append((seller, provider, limit, before, days))
+        self.fills_calls.append((seller, provider, limit, before, days, today))
         rows = list(self.fills.get((seller, provider), ()))
         if days is not None:
-            start, end = _settled_period_bounds(self.now, days)
+            assert today is not None
+            start, end = _settled_period_bounds(today, days)
             rows = [
                 fill
                 for fill in rows
@@ -417,16 +427,17 @@ class FakeViews:
         provider: str,
         *,
         days: int = 30,
+        today: date,
     ) -> tuple[SellerDay, ...]:
         self._maybe_raise("provider_daily")
         _check_id(seller, "seller")
         _check_id(provider, "provider")
         if not is_whole(days) or not 1 <= days <= MAX_DAILY_DAYS:
             raise RuleError("days out of range")
-        self.daily_calls.append((seller, provider, days))
-        start, end = _settled_period_bounds(self.now, days)
+        today = _check_plain_date(today, "today")
+        self.daily_calls.append((seller, provider, days, today))
+        start, end = _settled_period_bounds(today, days)
         start_day = start.date()
-        today = self.now.astimezone(UTC).date()
         if (seller, provider) in self.daily:
             rows = [
                 item
@@ -524,7 +535,7 @@ class FakeExchange:
         now: datetime | None = None,
     ) -> None:
         self.book = FakeBook(grades=grades, now=now)
-        self.views = FakeViews(self.book, now=now)
+        self.views = FakeViews(self.book)
         self.index_levels: dict[str, int | None] = (
             dict(index_levels)
             if index_levels is not None

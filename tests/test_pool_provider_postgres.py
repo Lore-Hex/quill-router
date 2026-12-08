@@ -204,11 +204,13 @@ def test_provider_pool_end_to_end_against_postgres(
     assert r_csv.status_code == 200
     rows = list(csv.reader(io.StringIO(r_csv.text)))
     assert len(rows) == 2
-    assert rows[1][2] == grant.grant_id
-    assert rows[1][4] == "advanced"
-    assert rows[1][5] == "moonshotai/kimi-k3"
-    assert rows[1][6] == offer_id
-    assert rows[1][7] == "settled"
+    assert rows[0][:3] == ["created_at", "settled_at", "updated_at"]
+    assert rows[1][1] == rows[1][2]
+    assert rows[1][3] == grant.grant_id
+    assert rows[1][5] == "advanced"
+    assert rows[1][6] == "moonshotai/kimi-k3"
+    assert rows[1][7] == offer_id
+    assert rows[1][8] == "settled"
 
     # 7. Pause and withdraw via POST -> offer disappears from active offers list.
     assert (
