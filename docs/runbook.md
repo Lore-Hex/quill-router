@@ -2241,11 +2241,11 @@ service's account, the only identity with a login on the exchange:
 - `trusted-router-pool-schema` applies the schema. Nothing schedules it and
   no release runs it: only the command in "First run" executes it (5
   minute limit).
-- `trusted-router-pool-round` runs one minute's round: started up to about
-  20 seconds into a minute it runs at once, and later than that it waits
-  for the next minute. It clears each grade, then lapses grants and drains
-  the exchange's ledger outbox inside a 40 second budget (150 second
-  limit).
+- `trusted-router-pool-round` runs one minute's round. It runs at once,
+  for the minute it started in; only a start in the last 5 seconds of a
+  minute waits, for that minute's end. It clears each grade, then lapses
+  grants and drains the exchange's ledger outbox inside a 40 second budget
+  (150 second limit).
 - `trusted-router-pool-round-every-minute` is the Cloud Scheduler job that
   starts the round job every minute. A release creates it paused and after
   that never changes it, whatever its state: whether rounds run is
@@ -2476,10 +2476,10 @@ role is lent only for the minutes between them.
        --update-env-vars=TR_OPERATIONAL_ANALYTICS_OUTBOX_ENABLED=false
      ```
 
-     It logs one `auction_tick.report` line with a round per grade, after
-     waiting for the next minute if it started late in this one (read it
-     as in step 4, with the job name `trusted-router-pool-round` and the
-     text `"auction_tick."`). The
+     It logs one `auction_tick.report` line with a round per grade and the
+     `book_id` that the schema job printed (read it as in step 4, with the
+     job name `trusted-router-pool-round` and the text `"auction_tick."`).
+     The
      override keeps this one execution from recording the heartbeat (it logs
      `heartbeat record failed` instead, which is the point): a recorded
      heartbeat starts the staleness clock under "What to watch", and the
@@ -2487,8 +2487,8 @@ role is lent only for the minutes between them.
 
      The execution should end well inside its 150 second limit (the list
      under "What to watch" shows how long it ran): starting up, the wait
-     for the next minute when it starts too late for this one (about 40
-     seconds at most) and the round's 40 second budget all have to fit.
+     for the end of the minute when it starts in a minute's last 5 seconds,
+     and the round's 40 second budget all have to fit.
    - The identity row exists, and a second run of the schema job leaves it
      unchanged: the `book_id` on the second run's `auction_schema.applied`
      line (the second check above) is the one the first run printed in
@@ -2710,20 +2710,33 @@ nothing, and none of this applies.
   ```
 
 - **Each minute's report.** `auction_tick.report` is one JSON line per run
-  (rounds, sweep, ledger, `error_count`). `error_count` counts whole parts
-  that failed (a grade's round, the sweep, the drain), and the line is
-  logged at ERROR when it is above zero. A partly failed run still records
-  its heartbeat, so this line, not the heartbeat, is where a failing grade
-  or a failing drain shows.
-- **Instructions that did not apply.** A single instruction that fails does
-  not raise `error_count`: the report stays at INFO and the heartbeat is
-  recorded. It shows as `"failed"` above zero in the report's `ledger`
+  (`book_id`, rounds, sweep, ledger, `error_count`). `error_count` counts
+  the parts that failed: each grade whose round raised an error, the
+  sweep, and the drain, which counts when it raised an error or left any
+  instruction failed. The line is logged at ERROR when the count is above
+  zero. A partly failed run still records its heartbeat, so this line, not
+  the heartbeat, is where a failing grade or a failing drain shows.
+- **Rounds that were refused.** A round's `refused_reason` is one of four
+  words, and none of them raises `error_count`. `too_soon` is normal: the
+  grade already cleared in this calendar minute, which is what a second
+  run inside one minute gets (a retry, an overlap, a run by hand).
+  `halted`: the grade is halted, and the round only expired orders.
+  `conflict`: another run held the grade at that moment, or the database's
+  clock was not ahead of the grade's last round. `book_refused`: the book
+  refused the round for a reason of its own, such as a round total above
+  its limit; that one is worth a look when it repeats.
+- **Instructions that did not apply.** A single instruction that fails
+  raises `error_count` by one, through the drain, so the report is logged
+  at ERROR. The heartbeat is still recorded as long as some part of the
+  run worked (a grade's round, the sweep or the drain). The failure shows
+  as `"failed"` above zero in the report's `ledger`
   part (beside `"applied"` and `"refused"`), with one line naming the
   order: `auction_ledger.failed`, `auction_ledger.hold_unanswered`,
   `auction_ledger.hold_answer_conflict`, `auction_ledger.invariant_failed`
-  or `auction_ledger.order_error`. A failed instruction stays pending,
-  keeps the later instructions of its own order waiting (and of no other
-  order), and is tried again by the next run. Trying again moves no money
+  or `auction_ledger.order_error`. A failed instruction stays pending
+  (all but the answer conflict below), keeps the later instructions of its
+  own order waiting (and of no other order), and is tried again by the
+  next run. Trying again moves no money
   twice, because the credit ledger answers each event id once. So a
   `"failed"` that clears by itself was a passing error:
   `auction_ledger.failed` with `reason=store_error`, a hold the ledger had
@@ -2731,7 +2744,7 @@ nothing, and none of this applies.
   connection to the exchange database. What needs a person is the same
   instruction failing run after run: the lines carry `order_id`, and
   `outbox_id` when an instruction was in hand, so compare them across
-  runs. These keep failing until someone acts:
+  runs. These do not clear by themselves:
   - `auction_ledger.failed` with `reason=missing_credit_account`: the
     workspace on the line has no credit account, so a provider's earnings
     (`charge`) or a buyer's returned hold (`release`) cannot be paid. A
@@ -2740,7 +2753,9 @@ nothing, and none of this applies.
     because the order's own numbers do not add up. It fails again every run
     until someone looks.
   - `auction_ledger.hold_answer_conflict`: the ledger's answer about a hold
-    contradicts the one the exchange already recorded for that order.
+    contradicts the one the exchange already recorded for that order. The
+    recorded answer stands and the instruction is not tried again, so the
+    line comes once: it needs a person the first time.
   - `auction_ledger.order_error` for the same order run after run: an
     exception nobody foresaw while that order was being applied; the line
     names its type and where it was raised. The drain counts the ones
