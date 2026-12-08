@@ -10,7 +10,9 @@ from __future__ import annotations
 import collections
 import dataclasses
 import datetime as dt
+import decimal
 import itertools
+import json
 import math
 import string
 from types import MappingProxyType, SimpleNamespace
@@ -18,18 +20,38 @@ from typing import Any
 
 import pytest
 
+from tests.prepaid_records import (
+    CLIENT_LIMITS,
+    INT64_MAX,
+    LARGEST_SPEED,
+    MAX_NESTED_ITEMS,
+    MAX_TEXT_CHARACTERS,
+    SPEEDS,
+    WIDE,
+    assert_same_record,
+    narrowest_prepaid_generation,
+    text_held,
+    widest_prepaid_generation,
+)
+from trusted_router import prepaid_usage
 from trusted_router.prepaid_usage import validate_prepaid_generation
-from trusted_router.storage_gcp_generation_records import generation_insert_statement
+from trusted_router.storage_codec import json_body
+from trusted_router.storage_gcp_generation_records import (
+    generation_insert_statement,
+    generation_record_body,
+)
 from trusted_router.storage_models import Generation, iso_now
+from trusted_router.storage_operational_analytics import activity_payload
 from trusted_router.types import UsageType
 
-INT64_MAX = 2**63 - 1
-
+PLAIN_RECORD = "prepaid_generation_must_be_a_plain_record"
 NEEDS_ID = "prepaid_generation_needs_id_and_workspace"
 KEY_HASH = "prepaid_generation_key_hash_must_be_text"
 TOO_LONG = "prepaid_generation_field_too_long"
 ID_CHARACTERS = "prepaid_generation_id_characters_not_allowed"
 NESTED = "prepaid_generation_nested_values_not_allowed"
+VALUE_TYPE = "prepaid_generation_value_type_not_allowed"
+TOO_LARGE = "prepaid_generation_record_too_large"
 TEXT = "prepaid_generation_text_not_storable"
 COST = "prepaid_generation_cost_out_of_range"
 COUNTS = "prepaid_generation_counts_out_of_range"
@@ -38,8 +60,8 @@ MARKUP = "prepaid_generation_must_carry_no_markup"
 CREATED_AT = "prepaid_generation_created_at_invalid"
 #: The order the rules are checked in.
 ORDER = (
-    NEEDS_ID, KEY_HASH, TOO_LONG, ID_CHARACTERS, NESTED, TEXT, COST, COUNTS, CREDITS, MARKUP,
-    CREATED_AT,
+    PLAIN_RECORD, NEEDS_ID, KEY_HASH, TOO_LONG, ID_CHARACTERS, NESTED, VALUE_TYPE, TOO_LARGE,
+    TEXT, COST, COUNTS, CREDITS, MARKUP, CREATED_AT,
 )
 
 NUL = chr(0)
@@ -51,13 +73,52 @@ ID_ALLOWED = frozenset(string.ascii_letters + string.digits + "._:-")
 #: The fields the nested-value rule is about.
 NESTED_FIELDS = ("tool_calls", "app_categories", "tags")
 
+
+def _declared(*kinds: str) -> tuple[str, ...]:
+    """The fields of the record whose declared type is one of ``kinds``."""
+    return tuple(
+        field.name for field in dataclasses.fields(Generation) if str(field.type) in kinds
+    )
+
+
+#: The fields of the record by what they are declared to hold, read from
+#: the dataclass, not from the code under test.
+ALL_FIELDS = tuple(field.name for field in dataclasses.fields(Generation))
+TEXT_FIELDS = _declared("str")
+OPTIONAL_TEXT_FIELDS = _declared("str | None")
+FLAG_FIELDS = _declared("bool")
+OPTIONAL_FLAG_FIELDS = _declared("bool | None")
+
+
+class _Text(str):
+    """Text by inheritance only."""
+
+
+class _Whole(int):
+    """A whole number by inheritance only."""
+
+
+class _Fraction(float):
+    """A float by inheritance only."""
+
+
+class _List(list):  # type: ignore[type-arg]
+    """A list by inheritance only."""
+
+
+class _Mapping(dict):  # type: ignore[type-arg]
+    """A dict by inheritance only."""
+
 #: One change per rule that breaks that rule and no other.
 BREAKS: dict[str, dict[str, Any]] = {
+    PLAIN_RECORD: {"not_a_field": 1},
     NEEDS_ID: {"id": ""},
     KEY_HASH: {"key_hash": None},
     TOO_LONG: {"key_hash": "k" * 129},
     ID_CHARACTERS: {"workspace_id": "ws#1"},
     NESTED: {"tool_calls": []},
+    VALUE_TYPE: {"streamed": 1},
+    TOO_LARGE: {"model": "m" * (MAX_TEXT_CHARACTERS + 1)},
     TEXT: {"app": "a" + NUL + "b"},
     COST: {"total_cost_microdollars": -1},
     COUNTS: {"tokens_prompt": -1},
@@ -118,12 +179,12 @@ def test_the_earlier_rule_answers_when_two_are_broken(earlier: str, later: str) 
 
 
 @pytest.mark.parametrize("field", ["id", "workspace_id"])
-@pytest.mark.parametrize("value", ["", None, 7, b"gen-1", ["gen-1"]])
+@pytest.mark.parametrize("value", ["", None, 7, b"gen-1", ["gen-1"], _Text("gen-1")])
 def test_id_and_workspace_must_be_non_empty_text(field: str, value: Any) -> None:
     assert _refusal(**{field: value}) == NEEDS_ID
 
 
-@pytest.mark.parametrize("value", [None, 7, b"kh", ["kh"]])
+@pytest.mark.parametrize("value", [None, 7, b"kh", ["kh"], _Text("kh")])
 def test_key_hash_must_be_text(value: Any) -> None:
     assert _refusal(key_hash=value) == KEY_HASH
 
@@ -203,8 +264,16 @@ def test_the_character_rule_is_for_the_two_ids_only() -> None:
 )
 def test_text_no_store_can_hold_is_refused_in_any_field(field: str, bad: str) -> None:
     # In the two ids the character rule, which is checked first, answers;
-    # and text is not what the three nested fields may hold at all.
-    expected = ID_CHARACTERS if field in ID_FIELDS else NESTED if field in NESTED_FIELDS else TEXT
+    # and text is not what the three nested fields or a flag may hold at
+    # all. In a number field the text is still read, and refused as text.
+    if field in ID_FIELDS:
+        expected = ID_CHARACTERS
+    elif field in NESTED_FIELDS:
+        expected = NESTED
+    elif field in FLAG_FIELDS + OPTIONAL_FLAG_FIELDS:
+        expected = VALUE_TYPE
+    else:
+        expected = TEXT
     assert _refusal(**{field: "a" + bad + "b"}) == expected
 
 
@@ -345,13 +414,6 @@ COUNT_FIELDS = ("tokens_prompt", "tokens_completion", "cached_input_tokens", "re
 DURATION_FIELDS = ("elapsed_milliseconds", "first_token_milliseconds", "ttfb_milliseconds")
 #: Whole numbers that travel only in the stored record; they may be unknown.
 RECORD_ONLY_FIELDS = ("operator_cost_microdollars", "video_duration_seconds")
-#: Client-telemetry numbers and the largest value their analytics column holds.
-CLIENT_LIMITS = {
-    "client_timeout_ms": 2**32 - 1,
-    "client_attempt": 2**8 - 1,
-    "client_prev_elapsed_ms": 2**32 - 1,
-    "client_since_first_ms": 2**32 - 1,
-}
 
 
 @pytest.mark.parametrize("field", COUNT_FIELDS + DURATION_FIELDS + RECORD_ONLY_FIELDS)
@@ -408,16 +470,51 @@ def test_a_client_number_must_fit_its_analytics_column(field: str, limit: int) -
         assert _refusal(**{field: refused}) == COUNTS
 
 
-@pytest.mark.parametrize("value", [0, 0.0, 3, 12.5, 1e300, 1.7976931348623157e308, INT64_MAX])
-def test_a_finite_speed_of_at_least_zero_is_accepted(value: Any) -> None:
-    assert validate_prepaid_generation(_generation(speed_tokens_per_second=value)) is None
+@pytest.mark.parametrize("value", SPEEDS)
+def test_a_speed_every_store_answers_back_as_given_is_accepted(value: Any) -> None:
+    generation = _generation(speed_tokens_per_second=value, tokens_completion=0)
+    assert validate_prepaid_generation(generation) is None
+
+
+def test_a_speed_is_a_number_every_store_holds_exactly() -> None:
+    # Why a speed stops at 2**53. Up to there every whole number is exactly
+    # a float, the type of the analytics column. And a float below 1e16 is
+    # written with a decimal point, or with a negative exponent that a JSON
+    # column writes out as one; from 1e16 on it is written with an exponent
+    # and no decimal point, and a JSON column answers such a number back as
+    # a whole number.
+    assert LARGEST_SPEED == 9_007_199_254_740_992
+    assert float(LARGEST_SPEED) == LARGEST_SPEED < 1e16
+    assert float(LARGEST_SPEED + 1) != LARGEST_SPEED + 1
+    assert json.dumps(float(LARGEST_SPEED)) == "9007199254740992.0"
+    assert json.dumps(math.nextafter(1e16, 0.0)) == "9999999999999998.0"
+    assert json.dumps(1e16) == "1e+16"
+    for value in SPEEDS:
+        written = json.dumps(value)
+        if type(value) is float:
+            assert "e+" not in written and ("." in written or "e-" in written), value
+            assert type(json.loads(written)) is float
+        else:
+            assert written.isdigit(), value
+            assert float(value) == value
+        assert json.loads(written) == value
+    for accepted in (LARGEST_SPEED, float(LARGEST_SPEED)):
+        assert validate_prepaid_generation(
+            _generation(speed_tokens_per_second=accepted)
+        ) is None
+    for refused in (
+        LARGEST_SPEED + 1, LARGEST_SPEED + 2, math.nextafter(float(LARGEST_SPEED), math.inf),
+        math.nextafter(1e16, 0.0), 1e16, 1e17, 1e300, INT64_MAX, 10**16,
+    ):
+        assert _refusal(speed_tokens_per_second=refused) == COUNTS
 
 
 @pytest.mark.parametrize(
     "value",
     [
         -0.5, -1, math.nan, math.inf, -math.inf, True, False, "1.0", None, INT64_MAX + 1,
-        10**400, -(10**400), -5e-324,
+        10**400, -(10**400), -5e-324, 1e16, 1.7976931348623157e308, _Fraction(12.5),
+        _Whole(3), decimal.Decimal("12.5"), complex(12.5, 0),
     ],
 )
 def test_any_other_speed_is_refused(value: Any) -> None:
@@ -453,7 +550,10 @@ def test_a_speed_too_small_for_the_derived_generation_time_is_refused() -> None:
 
 @pytest.mark.parametrize(
     ("tokens", "speed"),
-    [(9223, 1e-12), (0, 5e-324), (340, 0.0), (340, 0), (INT64_MAX, 1e300), (1, 3)],
+    [
+        (9223, 1e-12), (0, 5e-324), (340, 0.0), (340, 0), (INT64_MAX, float(LARGEST_SPEED)),
+        (INT64_MAX, LARGEST_SPEED), (1, 3),
+    ],
 )
 def test_the_generation_time_derived_from_an_accepted_speed_is_in_range(
     tokens: int, speed: Any,
@@ -580,10 +680,12 @@ class _PrintsAsATime:
     [
         None, 1764583872, 1764583872.5, b"2026-12-01T10:11:12Z",
         dt.datetime(2026, 12, 1, tzinfo=dt.UTC), _PrintsAsATime(),
+        _Text("2026-12-01T10:11:12Z"),
     ],
 )
 def test_a_time_that_is_not_text_is_refused(value: Any) -> None:
-    assert _refusal(created_at=value) == CREATED_AT
+    # the rule that a text field holds text answers before the time is read
+    assert _refusal(created_at=value) == VALUE_TYPE
 
 
 def test_the_default_created_at_is_accepted() -> None:
@@ -604,3 +706,282 @@ def test_validation_reads_and_changes_nothing_else() -> None:
     before = dict(vars(generation))
     validate_prepaid_generation(generation)
     assert vars(generation) == before
+
+
+# --------------------------------------------------------------------------
+# A record holds plain values only, and every field is named by a rule
+# --------------------------------------------------------------------------
+
+
+def test_every_field_of_the_record_is_named_by_one_rule() -> None:
+    # A new field needs a rule before a prepaid record may carry it: this
+    # fails until the field is named in the code, under what it holds.
+    assert prepaid_usage._TEXT_FIELDS == set(TEXT_FIELDS)
+    assert prepaid_usage._OPTIONAL_TEXT_FIELDS == set(OPTIONAL_TEXT_FIELDS)
+    assert prepaid_usage._FLAG_FIELDS == set(FLAG_FIELDS)
+    assert prepaid_usage._OPTIONAL_FLAG_FIELDS == set(OPTIONAL_FLAG_FIELDS)
+    by_kind = TEXT_FIELDS + OPTIONAL_TEXT_FIELDS + FLAG_FIELDS + OPTIONAL_FLAG_FIELDS
+    ruled = set(ALL_FIELDS) - set(by_kind)
+    assert prepaid_usage._RULED_FIELDS == ruled
+    assert prepaid_usage._FIELDS == set(ALL_FIELDS)
+    assert len(by_kind) + len(ruled) == len(ALL_FIELDS) == 62
+    # and the fields with a rule of their own are the ones these tests name
+    assert ruled == {
+        *_fields_declared("int"), "speed_tokens_per_second", "usage_type", *NESTED_FIELDS,
+    }
+
+
+def _rule_of(field: str) -> str:
+    """The rule that answers when ``field`` holds what no field may hold."""
+    if field in ID_FIELDS:
+        return NEEDS_ID
+    if field == "key_hash":
+        return KEY_HASH
+    if field in NESTED_FIELDS:
+        return NESTED
+    if field in TEXT_FIELDS + OPTIONAL_TEXT_FIELDS + FLAG_FIELDS + OPTIONAL_FLAG_FIELDS:
+        return VALUE_TYPE
+    if field == "total_cost_microdollars":
+        return COST
+    if field == "usage_type":
+        return CREDITS
+    if field in (
+        "app_markup_microdollars", "custom_model_markup_microdollars",
+        "rampart_byok_reference_microdollars",
+    ):
+        return MARKUP
+    return COUNTS
+
+
+#: What no field of a record may hold, whatever it is declared to hold.
+NOT_PLAIN: dict[str, Any] = {
+    "an-object": object(),
+    "a-subclass-of-text": _Text("text"),
+    "a-subclass-of-int": _Whole(1),
+    "a-subclass-of-float": _Fraction(1.5),
+    "a-subclass-of-list": _List(["a"]),
+    "a-subclass-of-dict": _Mapping({"k": "v"}),
+    "bytes": b"bytes",
+    "a-bytearray": bytearray(b"bytes"),
+    "a-tuple": ("a",),
+    "a-set": {"a"},
+    "a-frozen-set": frozenset({"a"}),
+    "a-range": range(3),
+    "a-complex-number": complex(1, 2),
+    "a-decimal": decimal.Decimal("1.5"),
+}
+
+
+@pytest.mark.parametrize("field", ALL_FIELDS)
+@pytest.mark.parametrize("value", list(NOT_PLAIN.values()), ids=list(NOT_PLAIN))
+def test_no_field_holds_a_value_that_is_not_plain(field: str, value: Any) -> None:
+    assert _refusal(**{field: value}) == _rule_of(field)
+
+
+@pytest.mark.parametrize("field", TEXT_FIELDS + OPTIONAL_TEXT_FIELDS)
+def test_a_text_field_holds_text_only(field: str) -> None:
+    for refused in (7, 1.5, True, False, b"text", ["text"], {"text": "text"}, _Text("text")):
+        assert _refusal(**{field: refused}) == _rule_of(field)
+    if field in OPTIONAL_TEXT_FIELDS:
+        assert validate_prepaid_generation(_generation(**{field: None})) is None
+        assert validate_prepaid_generation(_generation(**{field: ""})) is None
+        assert validate_prepaid_generation(_generation(**{field: "text"})) is None
+    else:
+        assert _refusal(**{field: None}) == _rule_of(field)
+
+
+@pytest.mark.parametrize("field", FLAG_FIELDS + OPTIONAL_FLAG_FIELDS)
+def test_a_flag_field_holds_a_flag_only(field: str) -> None:
+    for refused in (0, 1, 0.0, 1.0, "", "true", "False", [], [True], _Whole(1)):
+        assert _refusal(**{field: refused}) == VALUE_TYPE
+    for accepted in (True, False):
+        assert validate_prepaid_generation(_generation(**{field: accepted})) is None
+    if field in OPTIONAL_FLAG_FIELDS:
+        assert validate_prepaid_generation(_generation(**{field: None})) is None
+    else:
+        assert _refusal(**{field: None}) == VALUE_TYPE
+
+
+def test_the_items_of_the_nested_fields_are_text_itself() -> None:
+    assert _refusal(app_categories=["a", _Text("b")]) == NESTED
+    assert _refusal(app_categories=[_Text("a")]) == NESTED
+    assert _refusal(tags={"k": _Text("v")}) == NESTED
+    assert _refusal(tags={_Text("k"): "v"}) == NESTED
+    assert _refusal(tags={"k": "v", "last": _Text("v")}) == NESTED
+    assert _refusal(tags={"k": "v", _Text("last"): "v"}) == NESTED
+
+
+class _GenerationSubclass(Generation):
+    """A record by inheritance only."""
+
+
+def _refused_as_a_record(value: Any) -> str:
+    with pytest.raises(ValueError) as caught:
+        validate_prepaid_generation(value)
+    return str(caught.value)
+
+
+def test_only_a_generation_itself_is_a_record() -> None:
+    plain = _generation()
+    look_alikes = [
+        _GenerationSubclass(**vars(plain)), SimpleNamespace(**vars(plain)), dict(vars(plain)),
+        None, "gen-prepaid-1", Generation,
+    ]
+    for value in look_alikes:
+        assert _refused_as_a_record(value) == PLAIN_RECORD
+    assert validate_prepaid_generation(dataclasses.replace(plain)) is None
+
+
+def test_a_record_holds_the_fields_of_a_generation_and_nothing_else() -> None:
+    assert _refusal(not_a_field=None) == PLAIN_RECORD
+    # an attribute that hides a method of the class
+    assert _refusal(to_openrouter_generation=None) == PLAIN_RECORD
+    for missing in ("region", "id", "tags", "synthetic", "speed_tokens_per_second"):
+        short = _generation()
+        delattr(short, missing)
+        assert _refused_as_a_record(short) == PLAIN_RECORD
+        # as many attributes as a record has, one of them not a field
+        short.not_a_field = None  # type: ignore[attr-defined]
+        assert _refused_as_a_record(short) == PLAIN_RECORD
+
+
+def test_the_plain_record_rule_answers_before_any_field_is_read() -> None:
+    # every other rule is broken as well, and the id cannot even be read
+    every_change = {key: value for change in BREAKS.values() for key, value in change.items()}
+    broken = _generation(**every_change)
+    delattr(broken, "id")
+    assert _refused_as_a_record(broken) == PLAIN_RECORD
+
+
+# --------------------------------------------------------------------------
+# Size
+# --------------------------------------------------------------------------
+
+
+def _filled(where: str, beyond: int) -> Generation:
+    """A record ``beyond`` characters past the most text a record may hold."""
+    generation = _generation()
+    room = MAX_TEXT_CHARACTERS - text_held(generation) + beyond
+    if where == "a-text-field":
+        generation.model += "x" * room
+    elif where == "a-text-field-that-may-be-unknown":
+        generation.user = "x" * room
+    elif where == "characters-outside-the-basic-plane":
+        generation.session_id = WIDE * room
+    elif where == "app-categories":
+        generation.app_categories = ["x" * (room - 1), "x"]
+    elif where == "the-keys-of-the-tags":
+        generation.tags = {"x" * (room - 1): "", "x": ""}
+    else:
+        generation.tags = {"": "x" * (room - 1), "k": ""}
+    return generation
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        "a-text-field", "a-text-field-that-may-be-unknown", "characters-outside-the-basic-plane",
+        "app-categories", "the-keys-of-the-tags", "the-values-of-the-tags",
+    ],
+)
+def test_a_record_holds_a_bounded_amount_of_text_in_all(where: str) -> None:
+    assert MAX_TEXT_CHARACTERS == 32_768
+    at_the_limit = _filled(where, 0)
+    assert text_held(at_the_limit) == MAX_TEXT_CHARACTERS
+    assert validate_prepaid_generation(at_the_limit) is None
+    beyond = _filled(where, 1)
+    assert text_held(beyond) == MAX_TEXT_CHARACTERS + 1
+    assert _refused_as_a_record(beyond) == TOO_LARGE
+
+
+def test_app_categories_and_tags_hold_a_bounded_number_of_entries() -> None:
+    assert MAX_NESTED_ITEMS == 1_000
+    most = [""] * MAX_NESTED_ITEMS
+    assert validate_prepaid_generation(_generation(app_categories=most)) is None
+    assert _refusal(app_categories=[*most, ""]) == TOO_LARGE
+    tags = {str(number): "" for number in range(MAX_NESTED_ITEMS)}
+    assert validate_prepaid_generation(_generation(tags=tags)) is None
+    assert _refusal(tags={**tags, "one-more": ""}) == TOO_LARGE
+
+
+def test_the_size_rule_answers_before_the_text_is_read() -> None:
+    too_much = "a" + NUL + "m" * MAX_TEXT_CHARACTERS
+    assert _refusal(model=too_much) == TOO_LARGE
+    assert _refusal(app_categories=[NUL] * (MAX_NESTED_ITEMS + 1)) == TOO_LARGE
+
+
+# --------------------------------------------------------------------------
+# The widest and the narrowest record, through the writers of the stores
+# --------------------------------------------------------------------------
+
+#: The smallest cell any store offers the written record: 1 MiB.
+SMALLEST_CELL = 1024 * 1024
+
+
+def _edges() -> list[Generation]:
+    return [
+        widest_prepaid_generation("g" * 128, "w" * 64),
+        narrowest_prepaid_generation("g", "w"),
+    ]
+
+
+def test_the_widest_and_the_narrowest_record_are_accepted() -> None:
+    widest, narrowest = _edges()
+    assert validate_prepaid_generation(widest) is None
+    assert validate_prepaid_generation(narrowest) is None
+    assert text_held(widest) == MAX_TEXT_CHARACTERS
+    assert len(widest.app_categories) == len(widest.tags) == MAX_NESTED_ITEMS
+    # one character more of text anywhere, or one more entry, is refused
+    widest.user += "x"
+    assert _refused_as_a_record(widest) == TOO_LARGE
+
+
+def test_the_stores_writers_answer_back_the_record_they_were_given() -> None:
+    # What Spanner and PostgreSQL write is this JSON; read back, it must be
+    # the record given, each value of the type given.
+    for given in _edges():
+        as_given = dataclasses.replace(given)
+        assert_same_record(Generation(**json.loads(json_body(given))), as_given)
+        record = json.loads(generation_record_body(given))
+        assert_same_record(Generation(**record), as_given)
+        payload = json.loads(json.dumps(activity_payload(given)))
+        assert payload == activity_payload(as_given)
+
+
+def test_what_is_written_for_the_widest_record_fits_the_smallest_cell_twice() -> None:
+    widest = _edges()[0]
+    for written in (
+        json_body(widest), generation_record_body(widest), json.dumps(activity_payload(widest)),
+    ):
+        # ASCII-only JSON with spaces: the longest form a writer may use
+        longest = json.dumps(json.loads(written))
+        assert len(written.encode()) <= len(longest) <= SMALLEST_CELL // 2
+        # and most of it is the text: twelve characters for each one
+        assert len(longest) >= 11 * MAX_TEXT_CHARACTERS
+
+
+def test_the_comparison_of_records_tells_a_whole_number_from_a_float() -> None:
+    # The check the store tests rely on must itself fail when a store
+    # answers back a value that is equal and of another type.
+    given = narrowest_prepaid_generation("g", "w")
+    assert_same_record(dataclasses.replace(given), given)
+    for name, other in (
+        ("speed_tokens_per_second", 0), ("streamed", 0), ("tokens_prompt", 0.0),
+        ("tokens_prompt", False), ("region", ""), ("key_hash", None),
+    ):
+        answered = dataclasses.replace(given)
+        setattr(answered, name, other)
+        with pytest.raises(AssertionError):
+            assert_same_record(answered, given)
+    with pytest.raises(AssertionError):
+        assert_same_record(None, given)
+    widest = widest_prepaid_generation("g" * 128, "w" * 64)
+    # the order of the tags is not part of the record; the tags are
+    in_another_order = dict(reversed(list(widest.tags.items())))
+    assert list(in_another_order) != list(widest.tags)
+    assert_same_record(dataclasses.replace(widest, tags=in_another_order), widest)
+    one_fewer = dict(list(widest.tags.items())[:-1])
+    with pytest.raises(AssertionError):
+        assert_same_record(dataclasses.replace(widest, tags=one_fewer), widest)
+    with pytest.raises(AssertionError):
+        assert_same_record(dataclasses.replace(widest, user=widest.user[:-1]), widest)

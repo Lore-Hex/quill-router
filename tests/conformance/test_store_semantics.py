@@ -38,6 +38,12 @@ import pytest
 from psycopg.types.numeric import Int8
 
 from tests.fakes.credit_hold import reserve_for_transfer
+from tests.prepaid_records import (
+    SPEEDS,
+    assert_same_record,
+    narrowest_prepaid_generation,
+    widest_prepaid_generation,
+)
 from trusted_router import money
 from trusted_router.routable_payouts import (
     payout_idempotency_entity_id,
@@ -4192,6 +4198,10 @@ def _prepaid_generation(
     )
 
 
+class _GenerationSubclass(Generation):
+    """A generation by inheritance only: no store records one."""
+
+
 def test_record_prepaid_generation_is_exactly_once_and_immutable(
     store: Store, workspace_id: str, unique: str
 ) -> None:
@@ -4313,6 +4323,23 @@ def test_record_prepaid_generation_validates_in_order_and_leaves_no_trace(
     refused_id = f"gen-prepaid-refused-{unique}"
     key_hash = f"key-{unique}"
 
+    # 0. Only a Generation itself, with its own fields and no other, is a
+    # record: that precedes every later error, a missing id included.
+    with_more = _prepaid_generation(
+        "", workspace_id, key_hash, cost=-1, usage_type=UsageType.BYOK,
+        created_at="not-a-timestamp",
+    )
+    with_more.not_a_field = 1  # type: ignore[attr-defined]
+    with_less = _prepaid_generation(refused_id, workspace_id, key_hash)
+    del with_less.region
+    subclass = _GenerationSubclass(
+        **vars(_prepaid_generation(refused_id, workspace_id, key_hash))
+    )
+    for not_a_record in (with_more, with_less, subclass):
+        with pytest.raises(ValueError, match="^prepaid_generation_must_be_a_plain_record$"):
+            store.record_prepaid_generation(not_a_record)
+    assert store.get_generation(refused_id) is None
+
     # 1. Missing id or workspace_id precedes all later errors.
     with pytest.raises(ValueError, match="^prepaid_generation_needs_id_and_workspace$"):
         store.record_prepaid_generation(
@@ -4380,8 +4407,9 @@ def test_record_prepaid_generation_validates_in_order_and_leaves_no_trace(
     assert store.get_generation(refused_id) is None
 
     # A character an id may not hold, in either id, then a nested value
-    # that is not plain text, then text no store can hold, precede the
-    # numbers.
+    # that is not plain text, then a text field or a flag that holds
+    # something else, then too much text, then text no store can hold,
+    # precede the numbers.
     accented = "caf" + chr(0xE9)
     for refused_ids in (
         (f"{refused_id}#x", workspace_id),
@@ -4418,6 +4446,33 @@ def test_record_prepaid_generation_validates_in_order_and_leaves_no_trace(
             ValueError, match="^prepaid_generation_nested_values_not_allowed$"
         ):
             store.record_prepaid_generation(nested)
+    for plain_field, not_plain in (
+        ("streamed", 1),
+        ("client_stream", "yes"),
+        ("model", b"model"),
+        ("user", 7),
+        ("created_at", dt.datetime(2026, 12, 1, tzinfo=dt.UTC)),
+    ):
+        wrong_type = _prepaid_generation(
+            refused_id, workspace_id, key_hash, cost=-1, created_at="not-a-timestamp",
+        )
+        setattr(wrong_type, plain_field, not_plain)
+        wrong_type.app = "a" + chr(0) + "b"
+        with pytest.raises(ValueError, match="^prepaid_generation_value_type_not_allowed$"):
+            store.record_prepaid_generation(wrong_type)
+    for too_much in (
+        {"user": "u" * 32_768},
+        {"app_categories": [""] * 1_001},
+        {"tags": {str(number): "" for number in range(1_001)}},
+    ):
+        too_large = _prepaid_generation(
+            refused_id, workspace_id, key_hash, cost=-1, created_at="not-a-timestamp",
+        )
+        for large_field, large_value in too_much.items():
+            setattr(too_large, large_field, large_value)
+        too_large.app = "a" + chr(0) + "b"
+        with pytest.raises(ValueError, match="^prepaid_generation_record_too_large$"):
+            store.record_prepaid_generation(too_large)
     for unstorable_text in ("a" + chr(0) + "b", "a" + chr(0xD800) + "b"):
         unstorable = _prepaid_generation(
             refused_id, workspace_id, key_hash, cost=-1, created_at="not-a-timestamp",
@@ -4483,6 +4538,20 @@ def test_record_prepaid_generation_validates_in_order_and_leaves_no_trace(
         store.record_prepaid_generation(too_slow)
     assert store.get_generation(refused_id) is None
 
+    # A speed above 2**53. A JSON column would answer a float of 1e16 or
+    # more back as a whole number, where the in-memory store keeps the
+    # float; and a larger whole number need not be exactly a float, which
+    # is what the analytics column holds.
+    for beyond in (9007199254740994.0, 1e16, 1e300, 2**53 + 1, 2**63 - 1):
+        too_fast = _prepaid_generation(
+            refused_id, workspace_id, key_hash, usage_type=UsageType.BYOK,
+            created_at="not-a-timestamp",
+        )
+        too_fast.speed_tokens_per_second = beyond
+        with pytest.raises(ValueError, match="^prepaid_generation_counts_out_of_range$"):
+            store.record_prepaid_generation(too_fast)
+    assert store.get_generation(refused_id) is None
+
     # 4. UsageType.CREDITS required, precedes markup and created_at.
     with pytest.raises(ValueError, match="^prepaid_generation_must_be_credits$"):
         store.record_prepaid_generation(
@@ -4538,6 +4607,46 @@ def test_record_prepaid_generation_validates_in_order_and_leaves_no_trace(
     with pytest.raises(ValueError, match="^prepaid_generation_text_not_storable$"):
         store.record_prepaid_generation(broken_replay)
     assert store.get_generation(refused_id) == loaded
+
+
+def test_record_prepaid_generation_answers_back_every_field_as_given(
+    store: Store, workspace_id: str, unique: str
+) -> None:
+    # The widest and the narrowest record the rules admit. Every store
+    # writes each one, and answers back each field with the value and the
+    # exact type it was given: what the rules accept, no store refuses or
+    # keeps as something else.
+    widest = widest_prepaid_generation(
+        (f"gen-widest-{unique}-" + "x" * 128)[:128], workspace_id,
+    )
+    narrowest = narrowest_prepaid_generation(f"gen-narrowest-{unique}", workspace_id)
+    assert len(widest.id) == 128
+    for given in (widest, narrowest):
+        as_given = copy.deepcopy(given)
+        assert store.record_prepaid_generation(given) is True
+        assert_same_record(store.get_generation(given.id), as_given)
+        # a replay writes the record again on some stores before it finds
+        # the first: it is answered False, and nothing is kept of it
+        assert store.record_prepaid_generation(given) is False
+        assert_same_record(store.get_generation(given.id), as_given)
+
+
+def test_record_prepaid_generation_answers_back_a_speed_as_given(
+    store: Store, workspace_id: str, unique: str
+) -> None:
+    # A float stays a float and a whole number a whole number, whichever
+    # way its JSON is written: with a fraction, with a negative exponent,
+    # as a whole float just below the limit, or in digits only.
+    for number, speed in enumerate(SPEEDS):
+        given = _prepaid_generation(
+            f"gen-speed-{unique}-{number}", workspace_id, f"key-{unique}", tokens_completion=0,
+        )
+        given.speed_tokens_per_second = speed
+        assert store.record_prepaid_generation(given) is True
+        answered = store.get_generation(given.id)
+        assert answered is not None
+        assert type(answered.speed_tokens_per_second) is type(speed), speed
+        assert answered.speed_tokens_per_second == speed
 
 
 def test_record_prepaid_generation_concurrent_first_calls_record_once(
