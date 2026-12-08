@@ -2357,7 +2357,11 @@ rounds. One cause is a new revision that cannot run them: it counts as
 started only once a run has held some grade's round without an error (or
 found the rounds paused or the book stopped; in `dark`, once it has read its
 settings), and after four minutes without that the earlier revision keeps
-its place. So while a database is down no release renews the worker. If the
+its place. So while a database is down no release renews the worker. Nor does
+a release whose revision is so much slower than the running one that each of
+those minutes' rounds is already held when it gets to them; if that happens
+twice, pause the rounds just before that step of the next release and resume
+them right after it. If the
 step failed after the deployment, when it read back what is there, the new
 revision may be running already; "What to watch" shows whether rounds run. A
 release that holds `us-central1` (`TR_DEPLOY_HOLD_REGIONS`) leaves the worker
