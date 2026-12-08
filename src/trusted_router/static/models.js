@@ -29,7 +29,6 @@
   const sheetDim = explorer.querySelector("[data-filter-sheet-dim]");
   const sheetTotal = explorer.querySelector("[data-filter-sheet-total]");
   const filterCount = explorer.querySelector("[data-filter-count]");
-  const devNotes = explorer.querySelector("[data-dev-notes]");
   // Phones and tablets (the card layout) use the Filters panel; wider screens use the filter row.
   const panelLayout = window.matchMedia("(max-width: 900px)");
   const panelIsOpen = () => Boolean(sheet && sheet.hasAttribute("data-open"));
@@ -505,7 +504,6 @@
     panelLayout.addEventListener("change", () => setPanel(false));
   }
   // Phones fold the developer notes away; wider screens keep them open.
-  if (devNotes && panelLayout.matches) devNotes.open = false;
 
   // Cards (phones and tablets): a tap anywhere on the card opens its providers, not just the small arrow.
   // The name link, the copy button and the model ID keep their own behaviour.

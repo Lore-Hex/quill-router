@@ -208,6 +208,9 @@
     <button class="btn" type="button" data-model-show-more>Show more models</button>
   </div>
 
+  {#- Label definitions and API notes, folded away on every screen size. #}
+  <details class="models-dev-notes" data-dev-notes>
+  <summary>For developers</summary>
   <div class="catalog-privacy-legend">
     <dl>
       <div><dt>Trusted</dt><dd>Confidential routes from operators selected for operator physical security and reliability history.</dd></div>
@@ -216,10 +219,6 @@
     </dl>
     <p>Labels describe available provider routes, not every route. <a href="/docs#trusted-tier">Privacy routing</a></p>
   </div>
-
-  {#- Phones fold these notes away (models.js closes the fold there); wider screens show them as before. #}
-  <details class="models-dev-notes" open data-dev-notes>
-  <summary>For developers</summary>
   <div class="model-catalog-note">
     <p><strong>API JSON remains</strong> at <code>{{ api_base_url }}/models</code> with an API key. Use <code>trustedrouter/auto</code> for general routing, <code>trustedrouter/eu</code> for EU-focused routes, or a privacy floor such as <code>trustedrouter/zdr</code> or <code>trustedrouter/e2e</code>.</p>
     <p>Prices are customer prices per one million tokens unless another billing unit is shown. Character-billed speech is labeled per million input characters; Gemini speech uses text-input and audio-output tokens. Cached input is shown only when a provider publishes a distinct cache-read rate. Filter open weights or browse <a href="/us-ai-models">US</a>, <a href="/eu-ai-models">European</a>, and <a href="/china-ai-models">Chinese</a> model guides.</p>
