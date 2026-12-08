@@ -5289,7 +5289,9 @@ def test_tick_cli_counts_unsent_pauses_without_claiming_when_credit_store_is_una
             sender_available=lambda _s: True,
         )
     assert rc == 0
-    assert heartbeats == ["job:auction-tick"]
+    # No heartbeat without the credit store, and the email step still runs.
+    assert heartbeats == []
+    assert any("auction_tick.heartbeat_failed" in r.getMessage() for r in caplog.records)
     assert announce_calls == []
     assert pending_reads == 1
     unsent = [r for r in caplog.records if "auction_tick.announce_unsent" in r.getMessage()]
@@ -5487,7 +5489,9 @@ def test_tick_cli_unsent_pauses_logging_cases(
             sender_available=lambda _s: True,
         )
     assert rc_iv == 0
-    assert heartbeats == [tick_cli.HEARTBEAT_TARGET]
+    # No heartbeat without the credit store, and the email step still runs.
+    assert heartbeats == []
+    assert any("auction_tick.heartbeat_failed" in r.getMessage() for r in caplog.records)
     assert announce_calls == []
     unsent_iv = [
         r for r in caplog.records if "auction_tick.announce_unsent" in r.getMessage()
