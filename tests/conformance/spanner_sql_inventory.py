@@ -194,12 +194,20 @@ def assert_exclusions_reviewed(src: Path = SRC) -> None:
         assert path.is_file(), f"stale dialect exclusion: {relative} does not exist"
         tree = ast.parse(path.read_text())
         for node in ast.walk(tree):
-            if isinstance(node, ast.Call):
-                name = getattr(node.func, "attr", getattr(node.func, "id", ""))
-                assert name not in SPANNER_SQL_METHODS, (
-                    f"dialect exclusion broken: {relative} calls {name} at line {node.lineno}; "
-                    "a file with a Spanner call must be inventoried"
-                )
+            # Any mention counts, not only a direct call: `run = handle.execute_sql`
+            # followed by `run(...)`, a bare name, or the method's name as a
+            # string handed to getattr would all reach Spanner unseen.
+            name = ""
+            if isinstance(node, ast.Attribute):
+                name = node.attr
+            elif isinstance(node, ast.Name):
+                name = node.id
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                name = node.value
+            assert name not in SPANNER_SQL_METHODS, (
+                f"dialect exclusion broken: {relative} names {name} at line {node.lineno}; "
+                "a file with a Spanner call must be inventoried"
+            )
             modules: list[str] = []
             if isinstance(node, ast.Import):
                 modules = [alias.name for alias in node.names]

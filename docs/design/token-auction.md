@@ -431,8 +431,10 @@ ledger already has, and no reservation:
   an escrowed transfer. Nothing is returned for a refused hold or for a
   release of zero.
 
-So the ledger writes the buyer's balance twice per order however many
-grants the order has, and the provider's once per grant; nothing has to
+So the ledger writes the buyer's balance at most twice per order however
+many grants the order has (not at all for a refused hold, once when the
+charges use the whole hold), and the provider's at most once per settled
+grant (not at all when the provider's share is zero); nothing has to
 outlive a request's reservation. What this choice costs:
 
 - The buyer's balance shows the hold as gone, not as reserved, until the
@@ -605,11 +607,13 @@ calls the rules, and writes what they say.
   after a given instruction, and mark one applied.
 
 **Locks.** Always taken in one order: the grade, then grants, orders, offers
-and outbox rows, and within a table by ascending id. Claims are the one
-exception: they take grants oldest first. That is safe because a claim, like
-a lapse sweep, skips any grant another transaction holds, so it never waits
-for one. A round takes its grade's row without waiting, so a second round for
-the same grade is refused, not queued.
+and outbox rows, and within a table by ascending id. There are two
+exceptions. Claims take grants oldest first. And a lapse sweep ends by
+looking for one more grant it could lapse, which takes a grant after it has
+taken orders and offers. Both are safe because a claim and a lapse sweep
+skip any grant another transaction holds, so neither ever waits for one. A
+round takes its grade's row without waiting, so a second round for the same
+grade is refused, not queued.
 
 **One clock.** Every stored time is the database's, and every decision that
 depends on the time reads the clock when it is made, not when its
@@ -745,11 +749,14 @@ provider enclave ◀──requests── batch worker ◀──claim── grant
   connects to anything. Enabled with no exchange database named is a
   configuration error, not "off": both jobs exit 1 and the settings refuse
   to load. The round job exits 1 without a heartbeat when every part of
-  the tick failed, and 0 with a heartbeat otherwise; any failure is logged
-  at ERROR with the report. Its report line and the schema job's line carry
-  the book's identity, so that a log shows which database a job acted on.
+  the tick failed, and 0 otherwise, with a heartbeat if one could be
+  written; any failure is logged at ERROR with the report. Its report line
+  and the schema job's line carry the book's identity, so that a log shows
+  which database a job acted on.
   A heartbeat that cannot be written is logged and does not change the
-  exit code: the missing heartbeat is the signal.
+  exit code: the missing heartbeat is the signal. The heartbeat is written
+  through the credit store, so when that store cannot be opened the rounds
+  and the sweep still run, the job exits 0, and no heartbeat is written.
 - **What the logs can carry.** The exchange's own code never logs or
   reports exception text. Its lines carry fixed event names, fixed reason
   codes, an exception's type name and a code location. A failed connection
@@ -941,11 +948,11 @@ concerns.
   every pass starts from the first unapplied row. A pass counts as failed
   every instruction it could not confirm, which is not the same as every
   row still pending: when the write that marks a row commits and only its
-  acknowledgment is lost, or another worker completes the row first, the
-  pass reports a failure and the row is applied. Nothing is stored
-  about attempts; a row that keeps failing is counted and logged on
-  every pass. Keeping a count of attempts and the time of the next one
-  beside the row is future work. A cancel can arrive while the hold of a `pending_new` order is
+  acknowledgment is lost, or this pass meets an error while another worker
+  completes the row, the pass reports a failure and the row is applied.
+  Nothing is stored about attempts; a row that keeps failing is counted and
+  logged on every pass. Keeping a count of attempts and the time of the next
+  one beside the row is future work. A cancel can arrive while the hold of a `pending_new` order is
   still on its way. The release written for every final order covers that,
   provided the worker applies one order's rows in the order they were
   written. The alternative is to take the hold in the request that places
