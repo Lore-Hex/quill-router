@@ -1810,6 +1810,40 @@ def test_gate_fails_at_once_on_any_other_gateway_5xx(tmp_path: Path) -> None:
     assert 'resource.labels.revision_name="trusted-router-02000-new"' in first
 
 
+def test_gate_does_not_read_a_503_of_pools_routes(tmp_path: Path) -> None:
+    """The query the gate sends, evaluated against request logs. A 503 under
+    /internal/gateway/auction/ is Pool switched off or its exchange database
+    unreachable. Anything else on those routes, and a 503 anywhere else,
+    still fails the release."""
+    result, _calls = _run_gate(tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    query = (tmp_path / "immediate_query.txt").read_text(encoding="utf-8")
+
+    pool = "/internal/gateway/auction/orders/ready"
+    for path in (pool, f"{pool}?x=1", f"/v1{pool}", "/internal/gateway/auction/grants/settle"):
+        assert not matches(query, request_log(503, path)), path
+        for status in (500, 501, 502, 504):
+            assert matches(query, request_log(status, path)), (status, path)
+    for path in (
+        "/internal/gateway/settle",
+        "/internal/gateway/refund",
+        f"/internal/gateway/settle?next={pool}",
+        f"/internal/gateway/settle/x{pool}",
+        "/internal/gateway/auction",
+        "/internal/gateway/auction-x/orders",
+    ):
+        assert matches(query, request_log(503, path)), path
+
+
+def test_pools_routes_are_the_ones_the_gate_leaves_out() -> None:
+    from trusted_router.routes.internal import auction
+
+    source = Path(auction.__file__).read_text(encoding="utf-8")
+    paths = re.findall(r'"(/internal/gateway/[^"]*)"', source)
+    assert paths, "no Pool route found"
+    assert all(path.startswith("/internal/gateway/auction/") for path in paths), paths
+
+
 def test_gate_passes_when_every_authorize_503_is_lease_headroom(tmp_path: Path) -> None:
     result, _calls = _run_gate(
         tmp_path,

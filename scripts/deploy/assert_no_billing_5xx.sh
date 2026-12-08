@@ -29,6 +29,13 @@
 # budget too short for the resend, a basis that failed, the kill switch)
 # are unmarked and count.
 #
+# A 503 from one of Pool's routes (/internal/gateway/auction/) is not read at
+# all. It is how Pool says it is switched off or its exchange database cannot
+# be reached, which is Pool's state and not the candidate's, and every gateway
+# asks one of those routes about once a minute. On 2026-12-08 the first
+# release that had the routes, with Pool off, was rolled back by one. Any
+# other 5xx from them (a 500, say) counts.
+#
 # Every other 5xx fails at once, and a designed-shape 503 with no line fails
 # after the line has had time to arrive.
 set -euo pipefail
@@ -78,7 +85,8 @@ query="${revision_scope}
 httpRequest.status>=500
 httpRequest.requestUrl:\"/internal/gateway/\"
 NOT (httpRequest.status=503 AND httpRequest.requestUrl=~\"/internal/gateway/authorize([?].*)?$\")
-NOT (httpRequest.status=503 AND httpRequest.requestUrl=~\"/internal/gateway/heartbeat([?].*)?$\")"
+NOT (httpRequest.status=503 AND httpRequest.requestUrl=~\"/internal/gateway/heartbeat([?].*)?$\")
+NOT (httpRequest.status=503 AND httpRequest.requestUrl=~\"^https?://[^/?]+(/v1)?/internal/gateway/auction/\")"
 
 failure="$(gcloud logging read "${query}" \
   --project="${PROJECT_ID}" \
