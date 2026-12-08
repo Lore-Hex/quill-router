@@ -259,6 +259,12 @@ from trusted_router.storage_operational_analytics_reads import (
     OperationalAnalyticsReads,
     create_operational_analytics_client,
 )
+from trusted_router.storage_pool_book_marks import (
+    POOL_BOOK_MARK_KIND,
+    check_pool_book_id,
+    parse_pool_book_mark,
+    pool_book_mark_body,
+)
 from trusted_router.trust_ownership import (
     TRUST_OWNER_MUTATION_BUDGET,
     TRUST_REPLICATED_COLUMN_COUNT,
@@ -7464,6 +7470,18 @@ class SpannerStore(OperationalAnalyticsReads):
         self, *, namespace: str, subject: str, now: dt.datetime | None = None,
     ) -> str | None:
         return self.rate_limit_store.get_marker(namespace=namespace, subject=subject, now=now)
+
+    def get_pool_book_mark(self, book_id: str) -> int | None:
+        validated_id = check_pool_book_id(book_id)
+        row = self._read_entity(POOL_BOOK_MARK_KIND, validated_id, dict)
+        if row is None:
+            return None
+        return parse_pool_book_mark(row)
+
+    def put_pool_book_mark(self, book_id: str, mark: int) -> None:
+        validated_id = check_pool_book_id(book_id)
+        body = pool_book_mark_body(mark)
+        self._write_entity(POOL_BOOK_MARK_KIND, validated_id, body)
 
     # Wallet/verification/email-block delegations. The actual logic lives in
     # storage_gcp_wallet_challenges / _verification_tokens / _email_blocks

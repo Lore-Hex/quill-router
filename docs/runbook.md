@@ -2912,8 +2912,12 @@ paused; here that is expected.
    ```
 
    With another number it refuses, which keeps a command written for one
-   stop from lifting a later one. A book that a run has not stopped yet has
-   no such number: run `stop` first. Proof: the `auction_fence.status` line
+   stop from lifting a later one. It also refuses
+   (`auction_fence.clear_refused reason=mark_moved`) if the copy has moved
+   past that number since: another copy of this database still runs rounds
+   under the same identity. Find it, switch it off, run `stop` again, which
+   records the new number, and reconcile what it did. A book that a run has
+   not stopped yet has no number: run `stop` first. Proof: the `auction_fence.status` line
    has no `stopped_at`, and its `book_mark` is not below its `ledger_mark`.
 
 4. Switch the market on again as in "Going live", steps 2 and 3.
