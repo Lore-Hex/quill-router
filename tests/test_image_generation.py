@@ -19,6 +19,9 @@ from trusted_router.storage import STORE
 # Image routes the tests below ride, priced as their hosts publish them today.
 # Fixed-price models bill per image from FIXED_IMAGE_PRICES_MICRODOLLARS.
 _IMAGE_ROUTES: dict[str, tuple[str, dict[str, Any]]] = {
+    "qwen/qwen-image-3": ("alibaba", {"upstream_id": "qwen-image-3.0"}),
+    "qwen/qwen-image-3-pro": ("alibaba", {"upstream_id": "qwen-image-3.0-pro"}),
+    "qwen/qwen-image-2.1-pro": ("alibaba", {"upstream_id": "qwen-image-2.1-pro"}),
     "google/gemini-3.1-flash-image": (
         "google-ai-studio",
         {
@@ -266,6 +269,9 @@ def test_gateway_authorizes_and_settles_only_image_models(
 
 
 @pytest.mark.parametrize("model_id,provider,quote", [
+    ("qwen/qwen-image-3", "alibaba", 26116),
+    ("qwen/qwen-image-3-pro", "alibaba", 36271),
+    ("qwen/qwen-image-2.1-pro", "alibaba", 37277),
     ("black-forest-labs/flux-2-klein-4b", "bfl", 14_770),
     ("black-forest-labs/flux-3-image-klein", "bfl", 9_495),
     ("krea/krea-2-medium", "krea", 31_650),
