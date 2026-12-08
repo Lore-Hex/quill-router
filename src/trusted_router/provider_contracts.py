@@ -299,6 +299,11 @@ BASETEN_SYSTEMONE_MODEL_IDS: frozenset[str] = frozenset({
 BASETEN_SYSTEMONE_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
 # QCP #1044 runs these exact new or repaired native routes on GCP only.
 QCP_1044_GCP_ROUTES = frozenset({
+    ("deepinfra", "qwen/qwen3-reranker-0.6b"),
+    ("deepinfra", "qwen/qwen3-reranker-8b"),
+    ("deepinfra", "qwen/qwen3-asr-0.6b"),
+    ("deepinfra", "qwen/qwen3-asr-1.7b"),
+    ("deepinfra", "nvidia/nemotron-3.5-transcribe"),
     ("perceptron-inc", "perceptron/perceptron-mk1.5"),
     ("bfl", "black-forest-labs/flux-3-image-klein"),
     ("baseten", "decision-models/baseten-bison-latest"),

@@ -15,8 +15,9 @@ from bs4 import BeautifulSoup
 from scripts.pricing.base import safe_exception_summary
 from scripts.pricing.catalog_pages import collect_text_pages
 from scripts.pricing.currency import ECB_FX_URL, eur_microdollars_per_million, usd_per_eur
+from scripts.pricing.deepinfra_native import tariff as deepinfra_tariff
 from scripts.pricing.mistral_media import audio_input_rate
-from trusted_router.transcription import TRANSCRIPTION_MODELS
+from trusted_router.transcription import DEEPINFRA_AUDIO, TRANSCRIPTION_MODELS
 
 SNAPSHOT = Path(__file__).resolve().parents[2] / "src/trusted_router/data/transcription_pricing.json"
 MISTRAL_MODELS_URL = "https://docs.mistral.ai/models"
@@ -55,6 +56,14 @@ def parse_token_prices(raw: str) -> dict[str, int]:
 
 
 def parse_price(model: str, raw: str, *, usd_eur_rate: Decimal | None = None) -> int:
+    if model in DEEPINFRA_AUDIO:
+        rows = json.loads(raw, parse_float=Decimal)
+        if not isinstance(rows, list):
+            raise ValueError("Invalid DeepInfra model list")
+        matches = [r for r in rows if isinstance(r, dict) and r.get("model_name") == DEEPINFRA_AUDIO[model]]
+        if len(matches) != 1:
+            raise MissingTranscriptionTariff("Missing or duplicate DeepInfra audio model")
+        return deepinfra_tariff(matches[0], audio=True)
     names = {"mistralai/voxtral-mini-transcribe-3": "Voxtral Mini Transcribe 3",
              "mistralai/voxtral-small-transcribe-3": "Voxtral Small Transcribe 3"}
     if model in names:

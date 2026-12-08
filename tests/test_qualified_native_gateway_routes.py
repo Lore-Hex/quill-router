@@ -6,6 +6,11 @@ from trusted_router.provider_contracts import provider_model_available_from_gate
 
 
 @pytest.mark.parametrize("provider,model", [
+    ("deepinfra", "qwen/qwen3-reranker-0.6b"),
+    ("deepinfra", "qwen/qwen3-reranker-8b"),
+    ("deepinfra", "qwen/qwen3-asr-0.6b"),
+    ("deepinfra", "qwen/qwen3-asr-1.7b"),
+    ("deepinfra", "nvidia/nemotron-3.5-transcribe"),
     ("bfl", "black-forest-labs/flux-3-image-klein"),
     ("perceptron-inc", "perceptron/perceptron-mk1.5"),
     ("baseten", "decision-models/baseten-bison-latest"),

@@ -1414,7 +1414,8 @@ for _transcription in TRANSCRIPTION_MODELS.values():
         completion_price_microdollars_per_million_tokens=customer_fixed_price_microdollars(_transcription.output_token_cost),
         published_prompt_price_microdollars_per_million_tokens=customer_fixed_price_microdollars(_transcription.input_token_cost),
         published_completion_price_microdollars_per_million_tokens=customer_fixed_price_microdollars(_transcription.output_token_cost),
-        supported_parameters=("language", "response_format") + (("timestamp_granularities",) if "verbose_json" in _transcription.response_formats else ()),
+        supported_parameters=(("response_format",) if _transcription.provider == "deepinfra" else ("language", "response_format"))
+        + (("timestamp_granularities",) if "verbose_json" in _transcription.response_formats else ()),
         documentation=ModelDocumentation(
             description="File transcription, billed from reported audio input and text output tokens." if _transcription.token_billed else "File transcription, billed per request or audio duration, not text tokens.",
             input_format="POST /v1/audio/transcriptions with multipart file or base64 input_audio, and model. PCM WAV or MP3, at most 7 MiB and ten minutes.",
@@ -2058,5 +2059,7 @@ if not provider_model_retired(
 # Rerank inference uses its dedicated authorization resolver.
 _RERANK_MODELS = {key: model for key, model in _rerank_models().items() if key not in MODELS}
 if _RERANK_MODELS:
+    _rerank_endpoints = _apply_provider_manifest_expiry(_build_endpoints(_RERANK_MODELS))
+    apply_gateway_admission_holds(_RERANK_MODELS, _rerank_endpoints)
     MODELS.update(_RERANK_MODELS)
-    MODEL_ENDPOINTS.update(_apply_provider_manifest_expiry(_build_endpoints(_RERANK_MODELS)))
+    MODEL_ENDPOINTS.update(_rerank_endpoints)
