@@ -23,7 +23,12 @@ from trusted_router.storage_models import AuthSession, User, Workspace
 from trusted_router.token_auction import service as auction_service
 from trusted_router.token_auction.access import workspace_allowed
 from trusted_router.token_auction.book import NotFoundError, RuleError
-from trusted_router.token_auction.lifecycle import GrantStatus, OnDeadline, OrderStatus
+from trusted_router.token_auction.lifecycle import (
+    OPEN_ORDER_STATUSES,
+    GrantStatus,
+    OnDeadline,
+    OrderStatus,
+)
 from trusted_router.token_auction.service import AuctionUnavailable
 from trusted_router.token_auction.views import ViewTimeout, ViewUnavailable
 
@@ -1669,3 +1674,264 @@ def test_open_grade_buyer_order_shows_open_title_and_plain_index_name(
         assert "Professional (open)" in main_text
         assert "85% of the Professional index" in main_text
         assert "Professional (open) index" not in main_text
+
+
+def _filter_links(soup: BeautifulSoup) -> tuple[object, object]:
+    nav = soup.select_one('main nav[aria-label="Filter orders"]')
+    assert nav is not None
+    all_link = nav.find("a", string="All")
+    open_link = nav.find("a", string="Open")
+    assert all_link is not None
+    assert open_link is not None
+    return all_link, open_link
+
+
+def test_console_pool_show_filter_open_all_and_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    _user, _sess, ws = _login(client, "filter-buyer@example.com")
+    base = datetime(2026, 12, 6, 20, 0, 0, tzinfo=UTC)
+
+    fake.views.orders = [
+        make_order(
+            order_id="ord-pending",
+            owner=ws.id,
+            batch_id="batch-pending",
+            status=OrderStatus.PENDING_NEW,
+            quantity=3,
+            open_quantity=3,
+            created_at=base - timedelta(seconds=1),
+        ),
+        make_order(
+            order_id="ord-new",
+            owner=ws.id,
+            batch_id="batch-new",
+            status=OrderStatus.NEW,
+            quantity=3,
+            open_quantity=3,
+            created_at=base - timedelta(seconds=2),
+        ),
+        make_order(
+            order_id="ord-partial",
+            owner=ws.id,
+            batch_id="batch-partial",
+            status=OrderStatus.PARTIALLY_FILLED,
+            quantity=3,
+            open_quantity=1,
+            granted_quantity=1,
+            done_quantity=1,
+            created_at=base - timedelta(seconds=3),
+        ),
+        make_order(
+            order_id="ord-filled",
+            owner=ws.id,
+            batch_id="batch-filled",
+            status=OrderStatus.FILLED,
+            quantity=3,
+            open_quantity=0,
+            done_quantity=3,
+            created_at=base - timedelta(seconds=4),
+        ),
+        make_order(
+            order_id="ord-canceled",
+            owner=ws.id,
+            batch_id="batch-canceled",
+            status=OrderStatus.CANCELED,
+            quantity=3,
+            open_quantity=0,
+            created_at=base - timedelta(seconds=5),
+        ),
+        make_order(
+            order_id="ord-expired",
+            owner=ws.id,
+            batch_id="batch-expired",
+            status=OrderStatus.EXPIRED,
+            quantity=3,
+            open_quantity=0,
+            created_at=base - timedelta(seconds=6),
+        ),
+        make_order(
+            order_id="ord-rejected",
+            owner=ws.id,
+            batch_id="batch-rejected",
+            status=OrderStatus.REJECTED,
+            quantity=3,
+            open_quantity=0,
+            hold_microdollars=0,
+            created_at=base - timedelta(seconds=7),
+        ),
+        make_order(
+            order_id="ord-other-open",
+            owner="other-ws-id",
+            batch_id="batch-other-open",
+            status=OrderStatus.NEW,
+            created_at=base,
+        ),
+    ]
+
+    # "All" (default) shows every status for this workspace and marks All.
+    r_all = client.get("/console/pool")
+    assert r_all.status_code == 200
+    assert fake.views.list_orders_calls[-1] == (ws.id, 20, None, None)
+    soup_all = _assert_clean_main(r_all.text)
+    assert len(soup_all.select("main article.panel")) == 7
+    for bid in (
+        "batch-pending",
+        "batch-new",
+        "batch-partial",
+        "batch-filled",
+        "batch-canceled",
+        "batch-expired",
+        "batch-rejected",
+    ):
+        assert bid in r_all.text
+    assert "batch-other-open" not in r_all.text
+    all_link, open_link = _filter_links(soup_all)
+    assert all_link["href"] == "/console/pool"  # type: ignore[index]
+    assert open_link["href"] == "/console/pool?show=open"  # type: ignore[index]
+    assert "primary" in all_link.get("class", [])  # type: ignore[attr-defined]
+    assert all_link.get("aria-current") == "page"  # type: ignore[attr-defined]
+    assert "primary" not in open_link.get("class", [])  # type: ignore[attr-defined]
+    assert open_link.get("aria-current") is None  # type: ignore[attr-defined]
+
+    # "Open" shows only pending_new, new, partially_filled and marks Open.
+    r_open = client.get("/console/pool?show=open")
+    assert r_open.status_code == 200
+    assert fake.views.list_orders_calls[-1] == (ws.id, 20, None, OPEN_ORDER_STATUSES)
+    soup_open = _assert_clean_main(r_open.text)
+    assert len(soup_open.select("main article.panel")) == 3
+    for bid in ("batch-pending", "batch-new", "batch-partial"):
+        assert bid in r_open.text
+    for bid in ("batch-filled", "batch-canceled", "batch-expired", "batch-rejected", "batch-other-open"):
+        assert bid not in r_open.text
+    all_link, open_link = _filter_links(soup_open)
+    assert "primary" not in all_link.get("class", [])  # type: ignore[attr-defined]
+    assert all_link.get("aria-current") is None  # type: ignore[attr-defined]
+    assert "primary" in open_link.get("class", [])  # type: ignore[attr-defined]
+    assert open_link.get("aria-current") == "page"  # type: ignore[attr-defined]
+
+    # Unknown show values fall back to "All" and never reflect raw input.
+    for unknown in ("all", "closed", "OPEN", "<script>alert(1)</script>"):
+        r_unk = client.get("/console/pool", params={"show": unknown})
+        assert r_unk.status_code == 200, unknown
+        assert fake.views.list_orders_calls[-1] == (ws.id, 20, None, None)
+        soup_unk = _assert_clean_main(r_unk.text)
+        assert len(soup_unk.select("main article.panel")) == 7
+        assert "<script>" not in r_unk.text
+        all_link, open_link = _filter_links(soup_unk)
+        assert "primary" in all_link.get("class", [])  # type: ignore[attr-defined]
+        assert all_link.get("aria-current") == "page"  # type: ignore[attr-defined]
+        assert "primary" not in open_link.get("class", [])  # type: ignore[attr-defined]
+
+
+def test_console_pool_show_open_empty_sentence(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    _user, _sess, ws = _login(client, "empty-open-buyer@example.com")
+
+    fake.views.orders = [
+        make_order(
+            order_id="ord-filled-only",
+            owner=ws.id,
+            batch_id="batch-filled-only",
+            status=OrderStatus.FILLED,
+            quantity=2,
+            open_quantity=0,
+            done_quantity=2,
+        ),
+        make_order(
+            order_id="ord-expired-only",
+            owner=ws.id,
+            batch_id="batch-expired-only",
+            status=OrderStatus.EXPIRED,
+            quantity=2,
+            open_quantity=0,
+        ),
+    ]
+
+    r_open = client.get("/console/pool?show=open")
+    assert r_open.status_code == 200
+    soup = _assert_clean_main(r_open.text)
+    empty = soup.select_one("main p.empty")
+    assert empty is not None
+    assert empty.get_text(" ", strip=True) == "No open orders."
+    assert "batch-filled-only" not in r_open.text
+    assert "batch-expired-only" not in r_open.text
+    _all_link, open_link = _filter_links(soup)
+    assert "primary" in open_link.get("class", [])  # type: ignore[attr-defined]
+    assert open_link.get("aria-current") == "page"  # type: ignore[attr-defined]
+
+
+def test_console_pool_show_open_pagination_preserves_filter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    _user, _sess, ws = _login(client, "open-pager-buyer@example.com")
+    base = datetime(2026, 12, 6, 20, 0, 0, tzinfo=UTC)
+
+    open_orders = [
+        make_order(
+            order_id=f"open-{i:03d}",
+            owner=ws.id,
+            batch_id=f"batch-open-{i:03d}",
+            status=OrderStatus.NEW if i % 2 == 0 else OrderStatus.PENDING_NEW,
+            created_at=base - timedelta(seconds=i * 2),
+        )
+        for i in range(25)
+    ]
+    closed_orders = [
+        make_order(
+            order_id=f"closed-{i:03d}",
+            owner=ws.id,
+            batch_id=f"batch-closed-{i:03d}",
+            status=OrderStatus.EXPIRED,
+            open_quantity=0,
+            created_at=base - timedelta(seconds=i * 2 + 1),
+        )
+        for i in range(10)
+    ]
+    fake.views.orders = open_orders + closed_orders
+
+    r1 = client.get("/console/pool?show=open")
+    assert r1.status_code == 200
+    assert fake.views.list_orders_calls[-1] == (ws.id, 20, None, OPEN_ORDER_STATUSES)
+    soup1 = _assert_clean_main(r1.text)
+    assert len(soup1.select("main article.panel")) == 20
+    assert "batch-closed-000" not in r1.text
+
+    older_link = soup1.find("a", string="Older orders")
+    assert older_link is not None
+    older_href = str(older_link["href"])
+    qs = parse_qs(urlsplit(older_href).query)
+    expected_ts = base - timedelta(seconds=19 * 2)
+    assert qs["show"] == ["open"]
+    assert qs["before_id"] == ["open-019"]
+    assert qs["before_at"] == [pool_portal.format_iso_utc(expected_ts)]
+
+    r2 = client.get(older_href)
+    assert r2.status_code == 200
+    assert fake.views.list_orders_calls[-1] == (
+        ws.id,
+        20,
+        (expected_ts, "open-019"),
+        OPEN_ORDER_STATUSES,
+    )
+    soup2 = _assert_clean_main(r2.text)
+    assert len(soup2.select("main article.panel")) == 5
+    assert "batch-open-020" in r2.text
+    assert "batch-open-024" in r2.text
+    assert "batch-open-019" not in r2.text
+    assert "batch-closed-000" not in r2.text
+    assert soup2.find("a", string="Older orders") is None
+    newest_link = soup2.find("a", string="Newest orders")
+    assert newest_link is not None
+    assert newest_link["href"] == "/console/pool?show=open"
+    _all_link, open_link = _filter_links(soup2)
+    assert "primary" in open_link.get("class", [])  # type: ignore[attr-defined]
+    assert open_link.get("aria-current") == "page"  # type: ignore[attr-defined]

@@ -270,6 +270,9 @@ def test_disabled_renderer_differential_against_base(
     assert "/earnings" not in expected_control["paths"]
     index = expected_control["paths"].index("/user-models/*") + 1
     expected_control["paths"][index:index] = ["/earnings", "/earnings/*"]
+    assert not {"/pool", "/pool/*"} & set(expected_control["paths"])
+    index = expected_control["paths"].index("/payouts/*") + 1
+    expected_control["paths"][index:index] = ["/pool", "/pool/*"]
     assert not {"/requests", "/requests/*"} & set(expected_control["paths"])
     index = expected_control["paths"].index("/activity") + 1
     expected_control["paths"][index:index] = ["/requests", "/requests/*"]
@@ -367,3 +370,19 @@ def test_rerank_catalog_routes_to_public_and_post_stays_control() -> None:
         assert _resolve_backend(rendered, "trustedrouter.com", path) == CONTROL
     assert any("/v1/rerank/models" in rule
                for rule in _terraform_rule_paths("trusted-router-public-backend"))
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_pool_orders_aliases_route_to_control_in_both_renderers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool,
+) -> None:
+    from tests.test_internal_surface_edge import _resolve_backend
+
+    module = _module()
+    _switch(module, tmp_path, monkeypatch, enabled)
+    rendered = _render(module, internal="internal-backend", gateway="gateway-backend")
+    for prefix in ("", "/v1"):
+        path = prefix + "/pool/orders"
+        assert _resolve_backend(rendered, "trustedrouter.com", path) == CONTROL
+    assert any({"/pool", "/pool/*", "/v1", "/v1/*"} <= rule
+               for rule in _terraform_rule_paths("trusted-router-control-backend"))

@@ -21,7 +21,12 @@ from trusted_router.config import Settings
 from trusted_router.routes.console._shared import ConsoleContext, ConsoleDep, render
 from trusted_router.token_auction import plain_grade
 from trusted_router.token_auction.book import NotFoundError, Order, RuleError
-from trusted_router.token_auction.lifecycle import GrantStatus, OnDeadline, OrderStatus
+from trusted_router.token_auction.lifecycle import (
+    OPEN_ORDER_STATUSES,
+    GrantStatus,
+    OnDeadline,
+    OrderStatus,
+)
 from trusted_router.token_auction.views import BuyerFill
 
 _ORDERS_PAGE_SIZE = 20
@@ -246,6 +251,7 @@ def register(app: FastAPI) -> None:
     def console_pool_orders(
         ctx: ConsoleDep,
         settings: SettingsDep,
+        show: str | None = Query(default=None),
         before_at: str | None = Query(default=None),
         before_id: str | None = Query(default=None),
     ) -> HTMLResponse:
@@ -254,6 +260,7 @@ def register(app: FastAPI) -> None:
         except pool_portal.PoolInputError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
 
+        show_open = show == "open"
         owner_id = ctx.workspace.id
 
         def _load_orders() -> tuple[Order, ...]:
@@ -262,6 +269,7 @@ def register(app: FastAPI) -> None:
                 owner_id,
                 limit=_ORDERS_PAGE_SIZE,
                 before=cursor,
+                status=OPEN_ORDER_STATUSES if show_open else None,
             )
 
         try:
@@ -277,14 +285,16 @@ def register(app: FastAPI) -> None:
             )
         order_views = [_order_view(order) for order in orders]
 
-        newest_href: str | None = "/console/pool" if cursor is not None else None
+        base_href = "/console/pool?show=open" if show_open else "/console/pool"
+        newest_href: str | None = base_href if cursor is not None else None
         older_href: str | None = None
         if len(orders) == _ORDERS_PAGE_SIZE:
             last_order = orders[-1]
-            older_params = {
-                "before_at": pool_portal.format_iso_utc(last_order.created_at),
-                "before_id": last_order.order_id,
-            }
+            older_params: dict[str, str] = {}
+            if show_open:
+                older_params["show"] = "open"
+            older_params["before_at"] = pool_portal.format_iso_utc(last_order.created_at)
+            older_params["before_id"] = last_order.order_id
             older_href = f"/console/pool?{urlencode(older_params)}"
 
         html = render(
@@ -297,6 +307,7 @@ def register(app: FastAPI) -> None:
                 "Batch inference orders placed in the once-a-minute Pool auction for this workspace."
             ),
             orders=order_views,
+            show_open=show_open,
             newest_href=newest_href,
             older_href=older_href,
         )

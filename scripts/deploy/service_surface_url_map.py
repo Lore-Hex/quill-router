@@ -100,6 +100,8 @@ CONTROL_PATH_PATTERNS = (
     "/broadcast/*",
     "/payouts",
     "/payouts/*",
+    "/pool",
+    "/pool/*",
     "/custom-models",
     "/custom-models/*",
     "/user-models",

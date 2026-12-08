@@ -68,7 +68,7 @@ def inventory_settings(surface, enabled):
 
 
 def inventory(app, retired_route_delta=None, *, abliterated_page=False, management_key=False, console_support=False,
-              wallet_email_verify=False, routing_evidence=False, request_billing=False,
+              wallet_email_verify=False, routing_evidence=False, request_billing=False, pool_orders=False,
               byok_docs=False, notes=False, activity_tags=False, rerank_catalog=False, rerank_gateway=False,
               evidence_surface=None):
     routes = sorted([path, sorted(getattr(route, "methods", []) or []),
@@ -132,6 +132,11 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
         assert routes.count(billing_route) == int(request_billing)
         if request_billing:
             routes.remove(billing_route)
+        pool_orders_route = [f"{prefix}/pool/orders", ["GET"],
+                             "register_pool_orders_routes.<locals>.list_pool_orders"]
+        assert routes.count(pool_orders_route) == int(pool_orders)
+        if pool_orders:
+            routes.remove(pool_orders_route)
     # The BYOK documentation page and its slash alias are public HTML only.
     # Pin their identities and absence on other surfaces; retain every frozen
     # API, lifecycle, and state assertion below.
@@ -290,6 +295,7 @@ def test_existing_surfaces_match_main_inventory(surface, enabled):
                      console_support=surface in {"combined", "control"},
                      activity_tags=surface in {"combined", "control"},
                      request_billing=surface in {"combined", "control"},
+                     pool_orders=surface in {"combined", "control"},
                      wallet_email_verify=surface in {"combined", "control"}) == frozen[f"{surface}/{enabled}"]
 
 

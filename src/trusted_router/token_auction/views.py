@@ -28,6 +28,7 @@ session's ``TimeZone`` setting.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from collections.abc import Set as AbstractSet
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -231,6 +232,17 @@ def _require_order_status(value: object, name: str) -> OrderStatus:
     if not isinstance(value, OrderStatus):
         raise RuleError(f"{name} must be an OrderStatus member")
     return value
+
+
+def _require_order_statuses(value: object, name: str) -> tuple[OrderStatus, ...]:
+    if isinstance(value, OrderStatus):
+        return (value,)
+    if isinstance(value, AbstractSet):
+        if not value:
+            raise RuleError(f"{name} must not be empty")
+        statuses = [_require_order_status(item, name) for item in value]
+        return tuple(sorted(statuses, key=lambda item: item.value))
+    raise RuleError(f"{name} must be an OrderStatus member or a set of OrderStatus members")
 
 
 # --- Row hydration -----------------------------------------------------------
@@ -672,23 +684,23 @@ class AuctionViews:
         *,
         limit: int = 50,
         before: tuple[datetime, str] | None = None,
-        status: OrderStatus | None = None,
+        status: OrderStatus | AbstractSet[OrderStatus] | None = None,
     ) -> tuple[Order, ...]:
         """Return up to ``limit`` orders belonging to ``owner``, newest first by ``(created_at, order_id)``.
 
         Pass the ``(created_at, order_id)`` of the last row from the previous
-        page as ``before`` to paginate (limit 1..200). When ``status`` is given,
-        returns only orders with that exact ``OrderStatus``. Never returns
-        orders belonging to any other owner.
+        page as ``before`` to paginate (limit 1..200). When ``status`` is given
+        as a single ``OrderStatus`` or a non-empty set of ``OrderStatus``
+        members, returns only orders in those statuses. Never returns orders
+        belonging to any other owner.
         """
         _require_identifier(owner, "owner")
         _require_bounded_int(limit, "limit", minimum=1, maximum=MAX_ORDERS_LIMIT)
         cursor = _require_cursor(before, "before", "order_id") if before is not None else None
-        if status is not None:
-            _require_order_status(status, "status")
+        statuses = _require_order_statuses(status, "status") if status is not None else None
 
         with self._read_tx() as conn:
-            if status is None and cursor is None:
+            if statuses is None and cursor is None:
                 rows = conn.execute(
                     """
                     SELECT order_id, grade, owner, batch_id, status, limit_price, limit_bps,
@@ -702,7 +714,7 @@ class AuctionViews:
                     """,
                     [owner, limit],
                 ).fetchall()
-            elif status is None:
+            elif statuses is None:
                 assert cursor is not None
                 before_ts, before_order_id = cursor
                 rows = conn.execute(
@@ -719,7 +731,7 @@ class AuctionViews:
                     """,
                     [owner, before_ts, before_order_id, limit],
                 ).fetchall()
-            elif cursor is None:
+            elif len(statuses) == 1 and cursor is None:
                 rows = conn.execute(
                     """
                     SELECT order_id, grade, owner, batch_id, status, limit_price, limit_bps,
@@ -732,9 +744,10 @@ class AuctionViews:
                     ORDER BY created_at DESC, order_id DESC
                     LIMIT %s
                     """,
-                    [owner, status.value, limit],
+                    [owner, statuses[0].value, limit],
                 ).fetchall()
-            else:
+            elif len(statuses) == 1:
+                assert cursor is not None
                 before_ts, before_order_id = cursor
                 rows = conn.execute(
                     """
@@ -749,7 +762,41 @@ class AuctionViews:
                     ORDER BY created_at DESC, order_id DESC
                     LIMIT %s
                     """,
-                    [owner, status.value, before_ts, before_order_id, limit],
+                    [owner, statuses[0].value, before_ts, before_order_id, limit],
+                ).fetchall()
+            elif cursor is None:
+                status_values = [item.value for item in statuses]
+                rows = conn.execute(
+                    """
+                    SELECT order_id, grade, owner, batch_id, status, limit_price, limit_bps,
+                           deadline, on_deadline, quantity, open_quantity, granted_quantity,
+                           done_quantity, hold_microdollars, charged_microdollars, sequence,
+                           created_at, updated_at, api_key_hash
+                    FROM auction_orders
+                    WHERE owner = %s
+                      AND status = ANY(%s)
+                    ORDER BY created_at DESC, order_id DESC
+                    LIMIT %s
+                    """,
+                    [owner, status_values, limit],
+                ).fetchall()
+            else:
+                before_ts, before_order_id = cursor
+                status_values = [item.value for item in statuses]
+                rows = conn.execute(
+                    """
+                    SELECT order_id, grade, owner, batch_id, status, limit_price, limit_bps,
+                           deadline, on_deadline, quantity, open_quantity, granted_quantity,
+                           done_quantity, hold_microdollars, charged_microdollars, sequence,
+                           created_at, updated_at, api_key_hash
+                    FROM auction_orders
+                    WHERE owner = %s
+                      AND status = ANY(%s)
+                      AND (created_at, order_id) < (%s, %s)
+                    ORDER BY created_at DESC, order_id DESC
+                    LIMIT %s
+                    """,
+                    [owner, status_values, before_ts, before_order_id, limit],
                 ).fetchall()
             return tuple(_order_from_row(row) for row in rows)
 

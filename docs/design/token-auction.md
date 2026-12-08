@@ -1639,6 +1639,21 @@ gateway repository's design.
   whose provider keeps failing and the email that goes with it;
   `usage.py`, the buyer's usage record, which the ledger worker writes
   when it applies a charge.
+- Buyer order listing (`routes/console/pool.py`, `routes/pool_orders.py`):
+  the console page `/console/pool` offers an "All" / "Open" filter
+  (`?show=open`, with anything else showing all orders) that keeps its
+  choice across pagination links and shows "No open orders." when the
+  open view is empty. "Open" means an order that can still be filled:
+  `pending_new`, `new`, or `partially_filled`. For programmatic callers,
+  `GET /v1/pool/orders` (authenticated with a management key or
+  management session, like `GET /v1/credits`) returns the caller's
+  workspace orders newest first with `status` (`open` by default, or
+  `all`), `limit` (1–100, default 50), and an opaque `before` cursor
+  returned in `next_before`. Each entry carries the plain grade name,
+  `min_privacy` (`open` or `confidential`), prices, counts, and credit
+  totals (never provider names, offer ids, or API key hashes), and the
+  route answers 503 with `Retry-After` when Pool is disabled or its
+  database cannot be reached.
 - Tests: worked examples, property tests against independent definitions,
   exact-fraction checks for every money function, and schema tests against a
   real PostgreSQL (they run where `TR_CONFORMANCE_POSTGRES_DSN` is set, as CI

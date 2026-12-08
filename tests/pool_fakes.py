@@ -5,6 +5,7 @@ Helper module shared by the provider Pool route and page tests. Not a test file.
 
 from __future__ import annotations
 
+from collections.abc import Set as AbstractSet
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -357,7 +358,12 @@ class FakeViews:
         self.orders: list[Order] = []
         self.buyer_fills: dict[str, list[BuyerFill]] = {}
         self.list_orders_calls: list[
-            tuple[str, int, tuple[datetime, str] | None, OrderStatus | None]
+            tuple[
+                str,
+                int,
+                tuple[datetime, str] | None,
+                OrderStatus | AbstractSet[OrderStatus] | None,
+            ]
         ] = []
         self.get_order_for_calls: list[tuple[str, str]] = []
         self.order_fills_calls: list[tuple[str, str]] = []
@@ -479,20 +485,33 @@ class FakeViews:
         *,
         limit: int = 50,
         before: tuple[datetime, str] | None = None,
-        status: OrderStatus | None = None,
+        status: OrderStatus | AbstractSet[OrderStatus] | None = None,
     ) -> tuple[Order, ...]:
         self._maybe_raise("list_orders")
         _check_id(owner, "owner")
         if not is_whole(limit) or not 1 <= limit <= MAX_ORDERS_LIMIT:
             raise RuleError(f"limit must be between 1 and {MAX_ORDERS_LIMIT}")
         cursor = _check_cursor(before, "before", "order_id") if before is not None else None
-        if status is not None and not isinstance(status, OrderStatus):
-            raise RuleError("status must be an OrderStatus member")
+        allowed_statuses: frozenset[OrderStatus] | None = None
+        if status is not None:
+            if isinstance(status, OrderStatus):
+                allowed_statuses = frozenset({status})
+            elif isinstance(status, AbstractSet):
+                if not status or not all(isinstance(item, OrderStatus) for item in status):
+                    raise RuleError(
+                        "status must be an OrderStatus member or a set of OrderStatus members"
+                    )
+                allowed_statuses = frozenset(status)
+            else:
+                raise RuleError(
+                    "status must be an OrderStatus member or a set of OrderStatus members"
+                )
         self.list_orders_calls.append((owner, limit, before, status))
         rows = [
             order
             for order in self.orders
-            if order.owner == owner and (status is None or order.state.status is status)
+            if order.owner == owner
+            and (allowed_statuses is None or order.state.status in allowed_statuses)
         ]
         rows.sort(
             key=lambda order: (order.created_at.astimezone(UTC), order.order_id),
