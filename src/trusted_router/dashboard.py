@@ -157,6 +157,7 @@ from trusted_router.provider_locations import (
     provider_model_locations,
 )
 from trusted_router.provider_precision import endpoint_precision_metadata
+from trusted_router.public_model_history import HISTORY_PAGES, model_history
 from trusted_router.public_price_tiers import public_token_price_tiers
 from trusted_router.routing_candidates import cheap_candidate_models
 from trusted_router.seo_catalog import seo_catalog_evidence
@@ -5871,6 +5872,44 @@ def public_model_section_html(settings: Settings, model_id: str, section: str) -
     )
 
 
+def public_model_history_html(settings: Settings, model_ids: tuple[str, ...]) -> str | None:
+    histories = {mid: model_history(mid) for mid in model_ids}
+    if not any(histories.values()):
+        return None
+    if len(model_ids) == 2:
+        left, right = model_ids
+        if not any(
+            source in HISTORY_PAGES and peer in HISTORY_PAGES[source]["compare"]
+            for source, peer in ((left, right), (right, left))
+        ):
+            return None
+    for mid, history in histories.items():
+        if not history and (mid not in MODELS or not is_publicly_listed(MODELS[mid]) or mid in META_MODEL_IDS):
+            return None
+    path = f"/models/{model_ids[0]}"
+    if len(model_ids) == 2:
+        path = "/compare/models/" + "/vs/".join(model_ids)
+    heading = " vs ".join(mid.split("/", 1)[1] for mid in model_ids)
+    comparison_links = []
+    if len(model_ids) == 2:
+        alternatives = [
+            history.replacements if history else (mid,)
+            for mid, history in histories.items()
+        ]
+        comparison_links = sorted({
+            link for left in alternatives[0] for right in alternatives[1]
+            if (link := canonical_model_comparison_path(left, right))
+        })
+    return _env().get_template("public/model_history.html").render(
+        site_url=f"https://{settings.trusted_domain}{path}",
+        heading=heading, title=f"{heading} | Model availability history | TrustedRouter",
+        description="Historical provider availability and migration information for " + " and ".join(model_ids) + ".",
+        histories=histories, comparison_links=comparison_links, api_base_url=settings.api_base_url,
+        google_enabled=settings.google_oauth_enabled, github_enabled=settings.github_oauth_enabled,
+        wallet_signin_href=settings.wallet_signin_href, static_version=_static_version(settings),
+    )
+
+
 def public_model_not_found_html(settings: Settings, model_id: str) -> str:
     """Styled HTML 404 for `/models/{nonexistent}` — keeps the visitor
     inside the marketing chrome instead of dumping FastAPI's default
@@ -5976,6 +6015,7 @@ def sitemap_models_xml(settings: Settings) -> str:
             measured = measured_for_model(model.id, test_mode=settings.environment == "test")
             if _model_section_indexable(model, section, measured):
                 paths.append((f"/models/{model.id}/{section}", "daily", "0.7"))
+    paths.extend((f"/models/{mid}", "monthly", "0.4") for mid in HISTORY_PAGES if model_history(mid))
     return _sitemap_urlset(domain, paths)
 
 
