@@ -33,7 +33,7 @@ class TranscriptionModel:
 
     @property
     def response_formats(self) -> tuple[str, ...]:
-        return ("json",) if self.provider == "deepinfra" or self.token_billed or self.id == "mistralai/voxtral-mini-3b-2507" else ("json", "verbose_json")
+        return ("json",) if self.provider in {"deepinfra", "elevenlabs", "together"} or self.token_billed or self.id == "mistralai/voxtral-mini-3b-2507" else ("json", "verbose_json")
 
     def quote(self, duration_ms: int) -> int:
         if type(duration_ms) is not int or not 1 <= duration_ms <= 600_000:
@@ -82,6 +82,12 @@ DEEPINFRA_AUDIO = {
 
 TRANSCRIPTION_MODELS = {
     spec.id: spec for spec in (
+        *(TranscriptionModel(mid, name, provider, native, minute_cost_microdollars=_PRICES["minute_prices"][mid], pricing_source=url)
+          for mid, name, provider, native, url in (
+              ("nvidia/parakeet-tdt-0.6b-v3", "NVIDIA Parakeet TDT 0.6B v3", "together", "nvidia/parakeet-tdt-0.6b-v3", "https://docs.together.ai/docs/serverless/models.md"),
+              ("elevenlabs/scribe-v2", "ElevenLabs Scribe v2", "elevenlabs", "scribe_v2", "https://elevenlabs.io/pricing/api"),
+              ("elevenlabs/scribe-v2-medical", "ElevenLabs Scribe v2 Medical", "elevenlabs", "scribe_v2_medical", "https://elevenlabs.io/pricing/api"),
+          )),
         *(TranscriptionModel(mid, native.split("/")[1], "deepinfra", native,
                              minute_cost_microdollars=_PRICES["minute_prices"][mid],
                              pricing_source="https://api.deepinfra.com/models/list")
