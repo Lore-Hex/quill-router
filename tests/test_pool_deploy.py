@@ -1882,6 +1882,7 @@ def test_t13_rollout_dark_adds_only_auction_env_and_validates(
     for region, call in dark_deploys.items():
         env = _parse_set_env_vars(call)
         assert env["TR_AUCTION_ENABLED"] == "false"
+        assert "TR_AUCTION_SELLING_ENABLED" not in env
         assert env["TR_AUCTION_DATABASE_URL"] == SYNTHETIC_DSN
         assert env["TR_AUCTION_DATABASE_AUTH"] == "gcp-iam"
         assert env["TR_AUCTION_DATABASE_CA_PEM"] == SYNTHETIC_CA_PEM
@@ -1947,6 +1948,7 @@ def test_t14_rollout_live_allow_list_enforcement(
     for call in _deploys_by_region(list_run).values():
         env = _parse_set_env_vars(call)
         assert env["TR_AUCTION_ENABLED"] == "true"
+        assert env["TR_AUCTION_SELLING_ENABLED"] == "true"
         assert env["TR_AUCTION_ALLOWED_WORKSPACES"] == "ws-alpha,ws-beta"
     combined = list_run.stdout + list_run.stderr
     assert "ws-alpha" not in combined and "ws-beta" not in combined
@@ -1961,6 +1963,7 @@ def test_t14_rollout_live_allow_list_enforcement(
     for call in _deploys_by_region(star_run).values():
         env = _parse_set_env_vars(call)
         assert env["TR_AUCTION_ENABLED"] == "true"
+        assert env["TR_AUCTION_SELLING_ENABLED"] == "true"
         assert "TR_AUCTION_ALLOWED_WORKSPACES" not in env
     assert "EVERY workspace" in star_run.stderr
 

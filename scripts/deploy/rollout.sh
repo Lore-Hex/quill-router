@@ -1094,6 +1094,11 @@ if [ "$POOL_DEPLOY_MODE" != "off" ]; then
     "TR_AUCTION_DATABASE_AUTH=gcp-iam"
     "TR_AUCTION_DATABASE_CA_PEM=${POOL_DATABASE_CA_PEM}"
   )
+  # Providers may post Pool offers and turn them on while Pool is live. A
+  # literal, so no revision inherits it.
+  if [ "$POOL_DEPLOY_MODE" = "live" ]; then
+    ENV_VARS+=("TR_AUCTION_SELLING_ENABLED=true")
+  fi
   if [ -n "$POOL_ALLOWED_WORKSPACES" ]; then
     ENV_VARS+=("TR_AUCTION_ALLOWED_WORKSPACES=${POOL_ALLOWED_WORKSPACES}")
   fi
