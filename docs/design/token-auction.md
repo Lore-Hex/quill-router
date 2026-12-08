@@ -621,7 +621,8 @@ only grows, and the credit store keeps a copy of it under the book's
 identity, for ever. Every run begins by comparing the two:
 
 1. It reads the copy. (Beside it the credit store keeps the operator's pause
-   of the rounds. If that is set, the run ends here and changes nothing.)
+   of the rounds, which it reads first. If that is set, the run ends here,
+   without a look at the book.)
 2. If the copy is above the book's mark, the book has lost history: the run
    records a stop in the book and does nothing else. Otherwise it raises the
    book's mark by one.
@@ -838,7 +839,8 @@ provider enclave ◀──requests── batch worker ◀──claim── grant
   took longer than its minute is followed at once by one for the minute it
   ended in; the minutes between have no round. A failed run is logged and
   the loop goes on. The process ends, for the platform to start another, when
-  five runs in a row have failed or one has not ended after 150 seconds.
+  five runs in a row have failed (with no grade's round held) or one has not
+  ended after 150 seconds.
 - **The round job** (`tick_cli.py`) makes one run and ends. It is the tool
   for a run by hand, and a schedule, normally paused, can start it every
   minute in the worker's place. A job that starts in the last five seconds

@@ -2350,16 +2350,18 @@ change the service and the round must agree on has to work across that
 window, or the rounds are paused across that release.
 
 The worker cannot fail a release. If its step fails, or takes more than
-eight minutes, the release goes on without it, with a warning: the worker
-stays on its earlier revision, which goes on running rounds, and the next
-release tries again. The step, "Deploy the Pool rounds worker (opt-in)", says
-what went wrong. One cause is a new revision that cannot do its work: it
-counts as started only once a run has not failed entirely (in `dark`, once
-it has read its settings), and after four minutes without that the earlier
-revision keeps its place. A paused run, and one that found the book stopped,
-have not failed in this sense. So while a database is down no release renews
-the worker. A release that holds `us-central1` (`TR_DEPLOY_HOLD_REGIONS`)
-leaves the worker as it is.
+eight minutes, the release goes on with a warning, and the next release
+tries again. The step, "Deploy the Pool rounds worker (opt-in)", says what
+went wrong. Usually the earlier revision is still the one that runs the
+rounds. One cause is a new revision that cannot run them: it counts as
+started only once a run has held some grade's round without an error (or
+found the rounds paused or the book stopped; in `dark`, once it has read its
+settings), and after four minutes without that the earlier revision keeps
+its place. So while a database is down no release renews the worker. If the
+step failed after the deployment, when it read back what is there, the new
+revision may be running already; "What to watch" shows whether rounds run. A
+release that holds `us-central1` (`TR_DEPLOY_HOLD_REGIONS`) leaves the worker
+as it is.
 
 A release reads the database's address and its server certificate authority
 from the instance itself (`gcloud sql instances describe exchange-pg`), each
@@ -2745,9 +2747,9 @@ gcloud logging read \
 
 It is counted at the end of the run, after that minute's round. It does not
 count an order whose work is all granted, and it does not say how much money
-is held. `"resting":null` means the count could not be read that minute. With
-nothing running rounds there is no report; the fence command's `status` ("The
-fence", below) prints the same counts.
+is held. `"resting":null` means that the count could not be read that minute,
+or that the rounds are paused. Then, and when nothing runs them, the fence
+command's `status` ("The fence", below) prints the same counts.
 
 To stop the rounds, whatever runs them:
 
@@ -2764,8 +2766,8 @@ Proof: the execution's `auction_fence.status` line says
 
 ```bash
 gcloud logging read \
-  '((resource.type="cloud_run_revision" AND resource.labels.service_name="trusted-router-pool-rounds") OR (resource.type="cloud_run_job" AND resource.labels.job_name="trusted-router-pool-round")) AND ("auction_fence.status" OR "auction_tick.report")' \
-  --project=quill-cloud-proxy --freshness=10m --limit=3 --format='value(timestamp,textPayload)'
+  '((resource.type="cloud_run_revision" AND resource.labels.service_name="trusted-router-pool-rounds") OR (resource.type="cloud_run_job" AND resource.labels.job_name="trusted-router-pool-round")) AND ("auction_fence.status" OR "auction_fence.rounds_" OR "auction_tick.report")' \
+  --project=quill-cloud-proxy --freshness=10m --limit=5 --format='value(timestamp,textPayload)'
 ```
 
 The command writes a switch into the credit store, which every run reads
@@ -2774,7 +2776,9 @@ is data, not a setting, so no release undoes it, and neither does a restart of
 the worker, a run of the schedule or a restore of the exchange database. It
 takes effect as soon as the execution has started and written it, a minute or
 two after the command; a run already under way finishes (at most 150
-seconds).
+seconds). It works with the exchange database down too: the execution cannot
+print the status then, and the proof is its line `auction_fence.rounds_paused`
+(or `auction_fence.rounds_resumed`).
 
 To start them again:
 
@@ -3037,8 +3041,9 @@ debited until someone returns them by hand.
 - **The heartbeat.** A run that was not a total failure records
   `job:auction-tick`. If it cannot write it, it logs
   `auction_tick.heartbeat_failed` at ERROR and keeps its exit status: the
-  missing heartbeat is the signal. A run that the fence kept from doing
-  anything is a total failure: it records none and exits 1. The remediator
+  missing heartbeat is the signal. A run that found the book stopped, or
+  could not verify it, is a total failure: it records none and exits 1. A
+  paused run records none either, but is no failure. The remediator
   pages `heartbeat-stale` when the newest one is older than 11 minutes:
   nothing runs the rounds, every run is failing, the credit store is
   down, or the book is stopped. A heartbeat is stamped with the start of its

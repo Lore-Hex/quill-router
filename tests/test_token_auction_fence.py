@@ -1700,7 +1700,7 @@ def test_check_when_rounds_paused_warns_and_writes_nothing(
     admin_conn: psycopg.Connection[Any],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A paused switch returns PAUSED with ledger_mark, logs WARNING, and touches neither store nor book."""
+    """A paused switch returns PAUSED, logs WARNING, and touches neither the mark nor the book."""
     store = InMemoryStore()
     wrapped = _WrappedMarks(store)
     with _scratch_book(pg_dsn, admin_conn) as (pool, book, _schema):
@@ -1715,8 +1715,8 @@ def test_check_when_rounds_paused_warns_and_writes_nothing(
         caplog.clear()
         caplog.set_level(logging.WARNING, logger="trusted_router.token_auction.fence")
         first_paused = fence.check()
-        assert first_paused == FenceReport(outcome=FenceOutcome.PAUSED, ledger_mark=None)
-        assert (wrapped.get_calls, wrapped.get_pause_calls) == (1, 1)
+        assert first_paused == FenceReport(outcome=FenceOutcome.PAUSED)
+        assert (wrapped.get_calls, wrapped.get_pause_calls) == (0, 1)
         assert (wrapped.put_calls, wrapped.put_pause_calls) == (0, 0)
         assert fence.state().mark == 0
         assert fence.state().verified_at is None
@@ -1725,7 +1725,7 @@ def test_check_when_rounds_paused_warns_and_writes_nothing(
         assert records[0].levelno == logging.WARNING
         assert records[0].getMessage() == "auction_fence.paused"
 
-        # Resume, open once, then pause again: ledger_mark is reported and book state does not move.
+        # Resume, open once, then pause again: mark is not read and book state does not move.
         fence.set_paused(False)
         assert fence.check() == FenceReport(outcome=FenceOutcome.OPEN, book_mark=1, ledger_mark=1)
         verified_before = fence.state().verified_at
@@ -1736,8 +1736,8 @@ def test_check_when_rounds_paused_warns_and_writes_nothing(
         wrapped.put_pause_calls = 0
         caplog.clear()
         paused_again = fence.check()
-        assert paused_again == FenceReport(outcome=FenceOutcome.PAUSED, ledger_mark=1)
-        assert (wrapped.get_calls, wrapped.get_pause_calls) == (1, 1)
+        assert paused_again == FenceReport(outcome=FenceOutcome.PAUSED)
+        assert (wrapped.get_calls, wrapped.get_pause_calls) == (0, 1)
         assert (wrapped.put_calls, wrapped.put_pause_calls) == (0, 0)
         assert fence.state().mark == 1
         assert fence.state().verified_at == verified_before
@@ -1748,12 +1748,44 @@ def test_check_when_rounds_paused_warns_and_writes_nothing(
         assert records[0].getMessage() == "auction_fence.paused"
 
 
-def test_check_pause_read_failure_or_invalid_value_is_unverified_in_read_mark(
+def test_check_when_paused_never_touches_exchange_or_mark(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """When paused, check() returns PAUSED even if pool, book_id, and mark reads raise."""
+
+    class _DeadPool:
+        def __getattr__(self, name: str) -> Any:
+            raise psycopg.OperationalError(f"exchange down on {name}")
+
+    def _dead_book_id() -> str:
+        raise psycopg.OperationalError("exchange down on book_id")
+
+    store = InMemoryStore()
+    store.put_pool_rounds_paused(True)
+    wrapped = _WrappedMarks(
+        store,
+        on_get=lambda _bid, _real: (_ for _ in ()).throw(RuntimeError("mark must not be read")),
+    )
+    fence = BookFence(_DeadPool(), wrapped, book_id=_dead_book_id)  # type: ignore[arg-type]
+
+    caplog.clear()
+    caplog.set_level(logging.WARNING, logger="trusted_router.token_auction.fence")
+    report = fence.check()
+    assert report == FenceReport(outcome=FenceOutcome.PAUSED)
+    assert (wrapped.get_calls, wrapped.get_pause_calls) == (0, 1)
+    assert (wrapped.put_calls, wrapped.put_pause_calls) == (0, 0)
+    records = _fence_log_records(caplog)
+    assert len(records) == 1
+    assert records[0].levelno == logging.WARNING
+    assert records[0].getMessage() == "auction_fence.paused"
+
+
+def test_check_pause_read_failure_or_invalid_value_is_unverified_in_read_pause(
     pg_dsn: str,
     admin_conn: psycopg.Connection[Any],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A failing or non-boolean pause read fails closed as UNVERIFIED at step=read_mark."""
+    """A failing or non-boolean pause read fails closed as UNVERIFIED at step=read_pause."""
     store = InMemoryStore()
     pause_behavior: dict[str, Any] = {"mode": "ok", "value": False}
 
@@ -1784,7 +1816,7 @@ def test_check_pause_read_failure_or_invalid_value_is_unverified_in_read_mark(
         records = _fence_log_records(caplog)
         assert len(records) == 1
         assert records[0].levelno == logging.ERROR
-        assert "auction_fence.unverified step=read_mark error_type=RuntimeError where=" in records[0].getMessage()
+        assert "auction_fence.unverified step=read_pause error_type=RuntimeError where=" in records[0].getMessage()
         assert "secret-pause-read-error" not in records[0].getMessage()
 
         pause_behavior["mode"] = "return"

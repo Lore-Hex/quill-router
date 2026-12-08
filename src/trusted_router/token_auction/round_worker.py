@@ -29,8 +29,13 @@ from trusted_router.stall_dump import stall_dump_fd
 from trusted_router.synthetic.fleet import write_heartbeat
 from trusted_router.token_auction import tick_cli
 from trusted_router.token_auction.fence import FenceOutcome
-from trusted_router.token_auction.service import _innermost_frame_location, build_auction_service
+from trusted_router.token_auction.service import (
+    RoundOutcome,
+    _innermost_frame_location,
+    build_auction_service,
+)
 
+# Name the logger literally so running this module with python -m does not log under __main__.
 logger = logging.getLogger("trusted_router.token_auction.round_worker")
 
 DEFAULT_PORT = 8080
@@ -177,6 +182,8 @@ def main(
     def _arm(seconds: float) -> None:
         if not stop.is_set():
             active_watchdog.arm(seconds)
+            if stop.is_set():
+                active_watchdog.arm(STOP_LIMIT_SECONDS)
 
     def _handle_stop_signal(_signum: int, _frame: FrameType | None) -> None:
         nonlocal shutdown_watchdog_armed
@@ -241,21 +248,25 @@ def main(
                 else:
                     _, current_minute = next_run_wait_seconds(wall_clock(), None)
 
-            if stop.is_set():
-                break
-
             if runner is not None:
-                last_minute = current_minute
                 _arm(RUN_LIMIT_SECONDS)
+                if stop.is_set():
+                    break
+                last_minute = current_minute
                 try:
                     exit_code, report = runner.run_once(
                         heartbeat=heartbeat, pending_pauses=pending_pauses,
                         sender_available=sender_available,
                     )
                     outcome = report.fence.outcome if report and report.fence else None
-                    run_failed = exit_code != 0 and outcome not in (
-                        FenceOutcome.STOPPED, FenceOutcome.PAUSED,
+                    all_rounds_failed = (
+                        report is not None
+                        and bool(report.rounds)
+                        and all(r.outcome is RoundOutcome.ERROR for r in report.rounds)
                     )
+                    run_failed = outcome not in (
+                        FenceOutcome.STOPPED, FenceOutcome.PAUSED,
+                    ) and (exit_code != 0 or all_rounds_failed)
                 except Exception as exc:
                     logger.error("auction_rounds.run_failed error_type=%s where=%s", *_error_fields(exc))
                     run_failed = True

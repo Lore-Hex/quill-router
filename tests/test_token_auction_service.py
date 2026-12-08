@@ -4827,7 +4827,7 @@ def test_tick_cli_credit_store_failure_runs_no_part_against_real_db(
     )
     assert any(
         r.levelno == logging.ERROR
-        and "auction_fence.unverified step=read_mark error_type=ConnectionError where="
+        and "auction_fence.unverified step=read_pause error_type=ConnectionError where="
         in r.getMessage()
         for r in caplog.records
     )
@@ -6731,7 +6731,7 @@ def test_tick_real_book_refused_maps_to_book_refused_reason(
     ],
     ids=["stopped", "unverified_with_type", "unverified_without_type"],
 )
-def test_tick_checks_fence_after_book_id_and_stops_all_parts_when_not_open(
+def test_tick_checks_fence_first_and_stops_all_parts_when_not_open(
     fence_report: FenceReport,
     expected_error_type: str,
     expected_stop_reason: str | None,
@@ -6787,7 +6787,7 @@ def test_tick_checks_fence_after_book_id_and_stops_all_parts_when_not_open(
     )
     report = svc.tick(budget_seconds=40.0, clock=_FakeClock())
 
-    assert trace == ["book.book_id", "fence.check", "book.resting_orders"]
+    assert trace == ["fence.check", "book.book_id", "book.resting_orders"]
     assert report.all_failed is True
     assert report.has_errors is True
     assert report.error_count == 4
@@ -6998,8 +6998,8 @@ def test_tick_reads_resting_orders_after_drain_and_isolates_failure(
     )
     report = svc.tick(budget_seconds=40.0, clock=_FakeClock())
     assert trace == [
-        "book.book_id",
         "fence.check",
+        "book.book_id",
         "book.run_round:advanced",
         "book.lapse_grants",
         "worker.drain",
@@ -7304,48 +7304,43 @@ class _FailingPartsBook:
         raise RuntimeError(f"no {name}")
 
 
-def test_service_tick_when_fence_paused_runs_no_work_and_reports_no_errors() -> None:
-    """A paused fence runs no round, sweep, or drain and returns an error-free paused report."""
-    parts_run: list[str] = []
+def test_service_tick_when_fence_paused_runs_no_work_and_reports_no_errors(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A paused fence touches no book methods, runs no work, and reports book_id and resting as None."""
+    book_calls: list[str] = []
 
     class _PausedFence:
         def check(self) -> FenceReport:
-            return FenceReport(outcome=FenceOutcome.PAUSED, ledger_mark=7)
+            return FenceReport(outcome=FenceOutcome.PAUSED)
 
         def require_verified(self) -> None:
             return None
 
-    class _CountingBook:
-        def book_id(self) -> str:
-            return "0123456789ab"
+    class _DeadBook:
+        def __getattr__(self, name: str) -> Any:
+            def _fail(*_args: object, **_kwargs: object) -> Any:
+                book_calls.append(name)
+                raise psycopg.OperationalError(f"exchange down on {name}")
 
-        def resting_orders(self) -> tuple[RestingOrders, ...]:
-            return (
-                RestingOrders(grade="advanced", open_orders=2, open_quantity=9, pending_orders=1),
-            )
+            return _fail
 
-        def run_round(self, *_args: object, **_kwargs: object) -> RoundResult:
-            parts_run.append("round")
-            raise AssertionError("round must not run when paused")
-
-        def lapse_grants(self, *_args: object, **_kwargs: object) -> LapseResult:
-            parts_run.append("sweep")
-            raise AssertionError("sweep must not run when paused")
-
-    class _CountingWorker:
+    class _DeadWorker:
         def drain(self, *_args: object, **_kwargs: object) -> Any:
-            parts_run.append("drain")
+            book_calls.append("drain")
             raise AssertionError("drain must not run when paused")
 
     service = AuctionService(
-        book=_CountingBook(),  # type: ignore[arg-type]
-        worker=_CountingWorker(),
+        book=_DeadBook(),  # type: ignore[arg-type]
+        worker=_DeadWorker(),
         fence=_PausedFence(),
         fee_bps=200,
         grades=("advanced", "efficient"),
     )
-    report = service.tick(budget_seconds=40.0, clock=_FakeClock())
-    assert parts_run == []
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        report = service.tick(budget_seconds=40.0, clock=_FakeClock())
+    assert book_calls == []
     assert report.rounds == ()
     assert report.sweep == SweepReport(
         lapsed_grants=0,
@@ -7368,10 +7363,12 @@ def test_service_tick_when_fence_paused_runs_no_work_and_reports_no_errors() -> 
     assert report.error_count == 0
     assert report.has_errors is False
     assert report.all_failed is False
-    assert report.book_id == "0123456789ab"
-    assert report.fence == FenceReport(outcome=FenceOutcome.PAUSED, ledger_mark=7)
-    assert report.resting == (
-        RestingOrders(grade="advanced", open_orders=2, open_quantity=9, pending_orders=1),
+    assert report.book_id is None
+    assert report.fence == FenceReport(outcome=FenceOutcome.PAUSED)
+    assert report.resting is None
+    assert not any(
+        r.getMessage().startswith(("auction_tick.book_id_unavailable", "auction_tick.resting_unavailable"))
+        for r in caplog.records
     )
 
 

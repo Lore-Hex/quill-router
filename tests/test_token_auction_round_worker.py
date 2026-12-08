@@ -32,7 +32,7 @@ import trusted_router.token_auction.tick_cli as tick_cli
 from trusted_router.config import Settings
 from trusted_router.storage import _STORE_PROXY, InMemoryStore, configure_store
 from trusted_router.synthetic import fleet as fleet_mod
-from trusted_router.token_auction.fence import FenceOutcome, FenceReport
+from trusted_router.token_auction.fence import BookFence, FenceOutcome, FenceReport
 from trusted_router.token_auction.service import (
     AuctionService,
     GradeRoundReport,
@@ -677,6 +677,132 @@ def test_health_200_after_first_run_paused_or_stopped(
     ]
 
 
+def test_health_stays_503_and_worker_gives_up_when_all_rounds_error(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """When every grade round errors, health stays 503 and five runs give up; one clear turns 200."""
+    monkeypatch.setattr(round_worker, "init_sentry", lambda _s: None)
+    cfg = _make_cfg(grades="advanced,efficient")
+
+    def _round_report(grade: str, outcome: RoundOutcome) -> GradeRoundReport:
+        cleared = outcome is RoundOutcome.CLEARED
+        return GradeRoundReport(
+            grade=grade,
+            outcome=outcome,
+            index_level=500_000_000 if cleared else None,
+            price=40_000_000 if cleared else None,
+            volume=1 if cleared else 0,
+            grants=1 if cleared else 0,
+            expired_orders=0,
+            self_match_blocked=0,
+            refused_reason=None,
+            error_type=None if cleared else "OperationalError",
+            duration_ms=1,
+        )
+
+    def _report_with_rounds(*rounds: GradeRoundReport) -> TickReport:
+        errors = sum(1 for r in rounds if r.outcome is RoundOutcome.ERROR)
+        return TickReport(
+            rounds=rounds,
+            sweep=SweepReport(0, 1, False, False, None, 0),
+            ledger=LedgerDrainReport(0, 0, 0, 1, True, False, None, 0),
+            error_count=errors,
+            rounds_duration_ms=1,
+            duration_ms=2,
+            book_id="0123456789ab",
+            fence=FenceReport(outcome=FenceOutcome.OPEN, book_mark=1, ledger_mark=1),
+            resting=(),
+        )
+
+    # 1. All rounds ERROR with sweep and drain fine: /health stays 503 and five runs give up.
+    all_error = _report_with_rounds(
+        _round_report("advanced", RoundOutcome.ERROR),
+        _round_report("efficient", RoundOutcome.ERROR),
+    )
+    assert all_error.all_failed is False
+
+    wall = [datetime(2026, 12, 8, 12, 0, 0, 500_000, tzinfo=UTC)]
+    server_err = round_worker.HealthServer(host="127.0.0.1", port=0)
+    observed_err: list[tuple[int, dict[str, Any]]] = []
+    heartbeats_err: list[str] = []
+    runs = [0]
+
+    class _AllErrorService:
+        def tick(self, *, budget_seconds: float = 40.0, clock: Any = None) -> TickReport:
+            _ = (budget_seconds, clock)
+            runs[0] += 1
+            wall[0] = wall[0] + timedelta(seconds=0.1)
+            return all_error
+
+        def close(self) -> None:
+            return None
+
+    def _on_wait_err(_timeout: float) -> float | None:
+        observed_err.append(_http_health(server_err.port))
+        if len(observed_err) >= round_worker.MAX_FAILED_RUNS:
+            stop_err.set()
+        return None
+
+    stop_err = _FakeStopEvent(wall, on_wait=_on_wait_err)
+    caplog.clear()
+    with caplog.at_level(logging.ERROR):
+        rc_err = round_worker.main(
+            settings=cfg,
+            service=_AllErrorService(),
+            now=lambda: wall[0],
+            stop_event=stop_err,
+            watchdog=_RecordingWatchdog(),
+            health_server=server_err,
+            heartbeat=lambda target, *, settings: heartbeats_err.append(target),
+            pending_pauses=lambda *_a, **_k: 0,
+            sender_available=lambda _s: False,
+        )
+    assert rc_err == 1
+    assert runs[0] == round_worker.MAX_FAILED_RUNS
+    assert len(heartbeats_err) == round_worker.MAX_FAILED_RUNS
+    assert observed_err == [(503, {"status": "starting"})] * (round_worker.MAX_FAILED_RUNS - 1)
+    assert any(r.getMessage() == "auction_rounds.giving_up failed_runs=5" for r in caplog.records)
+
+    # 2. One grade cleared beside one grade that failed: /health answers 200.
+    partial_clear = _report_with_rounds(
+        _round_report("advanced", RoundOutcome.CLEARED),
+        _round_report("efficient", RoundOutcome.ERROR),
+    )
+    wall = [datetime(2026, 12, 8, 12, 0, 0, 500_000, tzinfo=UTC)]
+    server_ok = round_worker.HealthServer(host="127.0.0.1", port=0)
+    observed_ok: list[tuple[int, dict[str, Any]]] = []
+
+    class _PartialService:
+        def tick(self, *, budget_seconds: float = 40.0, clock: Any = None) -> TickReport:
+            _ = (budget_seconds, clock)
+            wall[0] = wall[0] + timedelta(seconds=0.1)
+            return partial_clear
+
+        def close(self) -> None:
+            return None
+
+    def _on_wait_ok(_timeout: float) -> float | None:
+        observed_ok.append(_http_health(server_ok.port))
+        stop_ok.set()
+        return None
+
+    stop_ok = _FakeStopEvent(wall, on_wait=_on_wait_ok)
+    rc_ok = round_worker.main(
+        settings=cfg,
+        service=_PartialService(),
+        now=lambda: wall[0],
+        stop_event=stop_ok,
+        watchdog=_RecordingWatchdog(),
+        health_server=server_ok,
+        heartbeat=lambda *_a, **_k: None,
+        pending_pauses=lambda *_a, **_k: 0,
+        sender_available=lambda _s: False,
+    )
+    assert rc_ok == 0
+    assert observed_ok == [(200, {"status": "ok"})]
+
+
 def test_health_503_when_settings_fail_never_200(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -851,6 +977,73 @@ def test_signal_handler_arms_watchdog_before_setting_stop_event(
     assert rc == 0
     after_wait = events[events.index("wait") + 1 :]
     assert after_wait == [f"arm:{round_worker.STOP_LIMIT_SECONDS}", "set", "set", "close"]
+
+
+def test_sigterm_during_arm_rearms_stop_limit_and_skips_run_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stop signal arriving as the run watchdog arms restores the stop limit and skips run_once."""
+    monkeypatch.setattr(round_worker, "init_sentry", lambda _s: None)
+    wall = [datetime(2026, 12, 8, 12, 0, 0, 500_000, tzinfo=UTC)]
+    built = False
+    fired = False
+    run_once_calls = 0
+
+    class _RaceWatchdog:
+        def __init__(self) -> None:
+            self.armed: list[float] = []
+
+        def arm(self, seconds: float) -> None:
+            nonlocal fired
+            if built and not fired:
+                fired = True
+                handler = signal.getsignal(signal.SIGTERM)
+                assert callable(handler)
+                handler(signal.SIGTERM, None)
+            self.armed.append(seconds)
+
+        def close(self) -> None:
+            return None
+
+    class _IdleService:
+        def tick(self, *, budget_seconds: float = 40.0, clock: Any = None) -> TickReport:
+            _ = (budget_seconds, clock)
+            return _sample_report()
+
+        def close(self) -> None:
+            return None
+
+    def _service_factory(_s: Settings, *, store: Any) -> _IdleService:
+        nonlocal built
+        _ = store
+        built = True
+        return _IdleService()
+
+    orig_run_once = tick_cli.TickRunner.run_once
+
+    def _spy_run_once(self: tick_cli.TickRunner, **kwargs: Any) -> tuple[int, TickReport | None]:
+        nonlocal run_once_calls
+        run_once_calls += 1
+        return orig_run_once(self, **kwargs)
+
+    monkeypatch.setattr(tick_cli.TickRunner, "run_once", _spy_run_once)
+    watchdog = _RaceWatchdog()
+    rc = round_worker.main(
+        settings=_make_cfg(),
+        store=InMemoryStore(),
+        service_factory=_service_factory,
+        now=lambda: wall[0],
+        stop_event=threading.Event(),
+        watchdog=watchdog,
+        health_server=_NullHealthServer(),
+        heartbeat=lambda *_a, **_k: None,
+        pending_pauses=lambda *_a, **_k: 0,
+        sender_available=lambda _s: False,
+    )
+    assert rc == 0
+    assert fired is True
+    assert watchdog.armed[-1] == round_worker.STOP_LIMIT_SECONDS
+    assert run_once_calls == 0
 
 
 def test_slow_build_runs_once_in_minute_build_ended_then_next_minute(
@@ -2033,6 +2226,96 @@ def test_paused_switch_stops_worker_and_tick_cli_and_resume_restarts_real_postgr
         assert inspector.fence.state().mark == 2
     finally:
         inspector.close()
+
+
+def test_round_worker_paused_runs_ten_minutes_with_exchange_down(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """When paused, the worker runs ten minutes against a failing exchange without failing or giving up."""
+    monkeypatch.setattr(round_worker, "init_sentry", lambda _s: None)
+    store = InMemoryStore()
+    store.put_pool_rounds_paused(True)
+    exchange_calls: list[str] = []
+
+    class _DeadPool:
+        def __getattr__(self, name: str) -> Any:
+            def _fail(*_args: object, **_kwargs: object) -> Any:
+                exchange_calls.append(f"pool.{name}")
+                raise psycopg.OperationalError(f"exchange down on pool.{name}")
+
+            return _fail
+
+    class _DeadBook:
+        def __getattr__(self, name: str) -> Any:
+            def _fail(*_args: object, **_kwargs: object) -> Any:
+                exchange_calls.append(f"book.{name}")
+                raise psycopg.OperationalError(f"exchange down on book.{name}")
+
+            return _fail
+
+    class _DeadWorker:
+        def drain(self, *_args: object, **_kwargs: object) -> Any:
+            exchange_calls.append("worker.drain")
+            raise psycopg.OperationalError("exchange down on drain")
+
+    dead_book = _DeadBook()
+    service = AuctionService(
+        book=dead_book,  # type: ignore[arg-type]
+        worker=_DeadWorker(),
+        fence=BookFence(_DeadPool(), store, book_id=dead_book.book_id),  # type: ignore[arg-type]
+        fee_bps=550,
+        grades=("advanced", "efficient"),
+    )
+    wall = [datetime(2026, 12, 8, 12, 0, 0, 500_000, tzinfo=UTC)]
+    health = _NullHealthServer()
+    heartbeats: list[str] = []
+    waits_seen = [0]
+
+    def _on_wait(_timeout: float) -> float | None:
+        waits_seen[0] += 1
+        if waits_seen[0] >= 10:
+            stop.set()
+        return None
+
+    stop = _FakeStopEvent(wall, on_wait=_on_wait)
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        rc = round_worker.main(
+            settings=_make_cfg(grades="advanced,efficient"),
+            service=service,
+            now=lambda: wall[0],
+            stop_event=stop,
+            watchdog=_RecordingWatchdog(),
+            health_server=health,
+            heartbeat=lambda target, *, settings: heartbeats.append(target),
+            pending_pauses=lambda *_a, **_k: 0,
+            sender_available=lambda _s: False,
+        )
+
+    assert rc == 0
+    assert waits_seen[0] == 10
+    assert health.statuses == ["ok"]
+    assert heartbeats == []
+    assert exchange_calls == []
+    reports = [
+        json.loads(r.getMessage().removeprefix("auction_tick.report "))
+        for r in caplog.records
+        if r.getMessage().startswith("auction_tick.report ")
+    ]
+    assert len(reports) == 10
+    for rep in reports:
+        assert rep["error_count"] == 0
+        assert rep["book_id"] is None
+        assert rep["resting"] is None
+        assert rep["fence"] == {
+            "outcome": "paused",
+            "book_mark": None,
+            "ledger_mark": None,
+            "stop_reason": None,
+            "error_type": None,
+        }
+    assert not any(r.levelno >= logging.ERROR for r in caplog.records)
 
 
 def test_subprocess_sigterm_during_wait_and_during_run(tmp_path: Path) -> None:

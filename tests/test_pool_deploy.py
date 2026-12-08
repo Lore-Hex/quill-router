@@ -2357,7 +2357,9 @@ def test_t17_pool_jobs_step_sits_after_the_unconditional_enforcement() -> None:
         .splitlines()
         if line.lstrip().startswith("#")
     )
-    assert "earlier revision goes on running rounds" in comment_above_worker
+    assert "cannot complete a run does not replace one that can" in comment_above_worker
+    assert "after a new revision has already taken over" in comment_above_worker
+    assert "earlier revision" not in comment_above_worker
     assert "next release tries again" in comment_above_worker
 
     orchestrator = ORCHESTRATOR_SCRIPT.read_text(encoding="utf-8")
@@ -2505,15 +2507,48 @@ def test_t17_pool_rounds_worker_failure_report_writes_warning_and_summary(
     assert len(stdout_lines) == 1, stdout_lines
     assert stdout_lines[0].startswith("::warning::"), stdout_lines
     sentence = stdout_lines[0].removeprefix("::warning::")
-    assert "not deployed" in sentence
-    assert "could not be checked" in sentence
-    assert "earlier revision" in sentence
-    assert "TR_POOL_DEPLOY" in sentence
-    assert "release goes on" in sentence
+    assert sentence == (
+        "The Pool rounds worker was not deployed, or its deployment could not be checked; "
+        "the release goes on. Read the step for which. If this release changes TR_POOL_DEPLOY, "
+        "the change may not have reached the worker."
+    )
 
     summary_text = summary_file.read_text(encoding="utf-8")
     assert summary_text.startswith("earlier summary line\n"), summary_text
     assert sentence in summary_text.splitlines(), summary_text
+
+
+def test_t17_worker_failure_texts_never_claim_earlier_revision_continues() -> None:
+    """Worker deploy comments and failure warnings avoid claiming that the earlier revision goes on."""
+    workflow_text = WORKFLOW_PATH.read_text(encoding="utf-8")
+    worker_section = workflow_text.split("run: bash scripts/deploy/pool_jobs.sh\n", 1)[1].split(
+        "- name: Smoke test prod", 1
+    )[0]
+    worker_script_text = (ROOT / "scripts" / "deploy" / "pool_rounds_worker.sh").read_text(
+        encoding="utf-8"
+    )
+    orchestrator_text = ORCHESTRATOR_SCRIPT.read_text(encoding="utf-8")
+    orchestrator_worker = orchestrator_text.split('bash "${SCRIPT_DIR}/deploy/pool_jobs.sh"', 1)[
+        1
+    ].split('bash "${SCRIPT_DIR}/deploy/synthetic.sh"', 1)[0]
+
+    for label, text in (
+        ("deploy-production.yml", worker_section),
+        ("pool_rounds_worker.sh", worker_script_text),
+        ("deploy-gcp.sh", orchestrator_worker),
+    ):
+        lower = text.lower()
+        assert "earlier revision" not in lower, label
+        assert "keeps the traffic" not in lower, label
+        assert "goes on running rounds" not in lower, label
+
+    assert "cannot complete a run does not replace one that can" in " ".join(
+        worker_section.split()
+    )
+    assert "cannot complete a run does not replace one that can" in " ".join(
+        line.lstrip("#").strip() for line in worker_script_text.splitlines() if line.startswith("#")
+    )
+    assert "could not be checked" in orchestrator_worker
 
 
 _WARM_STEP_GCLOUD_STUB = r"""#!/usr/bin/env python3

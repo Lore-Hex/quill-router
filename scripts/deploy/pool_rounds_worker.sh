@@ -62,11 +62,12 @@ pool_build_round_env "$worker_auction_enabled"
 # Keep one always-on instance with CPU allocated so each minute round starts on
 # time without waiting for a cold start. Overlapping work during a replacement
 # is harmless because the database allows one round per grade per minute and
-# the credit ledger answers each event id once. A revision that cannot run a
-# round does not replace one that can: the process answers /health with 503
+# the credit ledger answers each event id once. A revision that cannot complete
+# a run does not replace one that can: the process answers /health with 503
 # until its first run has gone through (or, in dark, until it has read its
-# settings), so gcloud run deploy fails after the startup probe's four minutes,
-# and the earlier revision keeps the traffic.
+# settings), so gcloud run deploy fails after the startup probe's four minutes.
+# A later read-back failure still exits non-zero even after the new revision
+# has taken over.
 deploy_output=""
 if ! deploy_output="$(
   gc run deploy "$POOL_ROUNDS_SERVICE_NAME" \

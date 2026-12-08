@@ -57,7 +57,8 @@ from trusted_router.token_auction.service import (
     build_auction_service,
 )
 
-logger = logging.getLogger(__name__)
+# Name the logger literally so running this module with python -m does not log under __main__.
+logger = logging.getLogger("trusted_router.token_auction.tick_cli")
 
 HEARTBEAT_TARGET = "job:auction-tick"
 EARLY_START_WINDOW_SECONDS = 5.0

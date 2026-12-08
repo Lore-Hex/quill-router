@@ -31,7 +31,8 @@ from trusted_router.token_auction.service import (
     build_auction_service,
 )
 
-logger = logging.getLogger(__name__)
+# Name the logger literally so running this module with python -m does not log under __main__.
+logger = logging.getLogger("trusted_router.token_auction.fence_cli")
 
 
 def _parse_ledger_mark(raw: str) -> int:
@@ -195,6 +196,7 @@ def main(
         active_service = service
 
     exit_code = 0
+    switch_written = False
     try:
         fence = active_service.fence
         mark_error_logged = False
@@ -224,6 +226,7 @@ def main(
                 mark_error_logged = True
                 exit_code = 1
             else:
+                switch_written = True
                 logger.info("auction_fence.rounds_paused")
         elif args.command == "resume":
             try:
@@ -233,6 +236,7 @@ def main(
                 mark_error_logged = True
                 exit_code = 1
             else:
+                switch_written = True
                 logger.info("auction_fence.rounds_resumed")
 
         state = fence.state()
@@ -242,7 +246,8 @@ def main(
             ledger_mark = fence.ledger_mark()
         except Exception as exc:
             ledger_mark = None
-            exit_code = 1
+            if not switch_written:
+                exit_code = 1
             if not mark_error_logged:
                 logger.error(
                     "auction_fence.mark_unavailable error_type=%s",
@@ -253,7 +258,8 @@ def main(
             rounds_paused: bool | None = fence.paused()
         except Exception as exc:
             rounds_paused = None
-            exit_code = 1
+            if not switch_written:
+                exit_code = 1
             if not mark_error_logged:
                 logger.error(
                     "auction_fence.mark_unavailable error_type=%s",
@@ -264,7 +270,8 @@ def main(
             resting: tuple[RestingOrders, ...] | None = book.resting_orders()
         except Exception as exc:
             resting = None
-            exit_code = 1
+            if not switch_written:
+                exit_code = 1
             logger.error(
                 "auction_fence.resting_unavailable error_type=%s where=%s",
                 type(exc).__name__,
@@ -290,14 +297,16 @@ def main(
                 type(exc).__name__,
                 _innermost_frame_location(exc),
             )
-        exit_code = 1
+        if not switch_written:
+            exit_code = 1
     except Exception as exc:
         logger.error(
             "auction_fence.failed error_type=%s where=%s",
             type(exc).__name__,
             _innermost_frame_location(exc),
         )
-        exit_code = 1
+        if not switch_written:
+            exit_code = 1
     finally:
         try:
             active_service.close()

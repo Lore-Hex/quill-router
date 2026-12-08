@@ -1109,13 +1109,14 @@ jobs:
 
       # A failing or hanging Pool rounds worker deployment must never fail the
       # release, roll anything back, or block later steps and downstream jobs.
-      # A revision that cannot run a round does not replace one that can: the
-      # process answers /health with 503 until its first run has gone through
-      # (or, in dark, until it has read its settings), so gcloud run deploy
-      # fails after the startup probe's four minutes, and the earlier revision
-      # keeps the traffic. If this step fails or reaches its time limit, the
-      # earlier revision goes on running rounds, and the next release tries
-      # again.
+      # A revision that cannot complete a run does not replace one that can:
+      # the process answers /health with 503 until its first run has gone
+      # through (or, in dark, until it has read its settings), so gcloud run
+      # deploy fails after the startup probe's four minutes. The step itself
+      # can also fail after a new revision has already taken over if the
+      # read-back check fails or the step's time limit runs out, so inspect
+      # the step log rather than assuming which revision is serving; the next
+      # release tries again.
       - name: Deploy the Pool rounds worker (opt-in)
         id: pool-rounds-worker
         continue-on-error: true
@@ -1129,7 +1130,7 @@ jobs:
         continue-on-error: true
         run: |
           set -euo pipefail
-          msg='The Pool rounds worker was not deployed or could not be checked; its earlier revision, if there is one, goes on as it was (with a release that changes TR_POOL_DEPLOY, that means the change did not reach it), and the release goes on.'
+          msg='The Pool rounds worker was not deployed, or its deployment could not be checked; the release goes on. Read the step for which. If this release changes TR_POOL_DEPLOY, the change may not have reached the worker.'
           echo "::warning::${msg}"
           echo '### Pool rounds worker not deployed' >> "$GITHUB_STEP_SUMMARY"
           echo "${msg}" >> "$GITHUB_STEP_SUMMARY"

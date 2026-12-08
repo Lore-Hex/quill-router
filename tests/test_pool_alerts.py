@@ -86,6 +86,38 @@ def _render_report(report: svc.TickReport) -> list[str]:
     return [logging.Formatter(fmt).format(record) for fmt in FORMATS]
 
 
+def _has_main_block(tree: ast.Module) -> bool:
+    for node in tree.body:
+        if not (isinstance(node, ast.If) and isinstance(node.test, ast.Compare)):
+            continue
+        if len(node.test.ops) != 1 or not isinstance(node.test.ops[0], ast.Eq) or len(node.test.comparators) != 1:
+            continue
+        left, right = node.test.left, node.test.comparators[0]
+        if (
+            (isinstance(left, ast.Name) and left.id == "__name__" and isinstance(right, ast.Constant) and right.value == "__main__")
+            or (isinstance(right, ast.Name) and right.id == "__name__" and isinstance(left, ast.Constant) and left.value == "__main__")
+        ):
+            return True
+    return False
+
+
+def _module_logger_arg(tree: ast.Module) -> ast.expr:
+    found: list[ast.expr] = []
+    for node in tree.body:
+        if not isinstance(node, ast.Assign):
+            continue
+        if not any(isinstance(t, ast.Name) and t.id == "logger" for t in node.targets):
+            continue
+        if (
+            isinstance(node.value, ast.Call)
+            and ast.unparse(node.value.func) == "logging.getLogger"
+            and len(node.value.args) == 1
+        ):
+            found.append(node.value.args[0])
+    assert len(found) == 1, f"expected one module logger = logging.getLogger(...) call, got {len(found)}"
+    return found[0]
+
+
 def _check_ast_alert(policy_name: str, display_name: str, sources: tuple[tuple[str, str], ...], resources: tuple[Any, ...], others: tuple[Any, ...], min_calls: int) -> None:
     policy = _policy(policy_name)
     assert policy["displayName"] == display_name and policy["alertStrategy"] == LOG_STRATEGY
@@ -95,9 +127,14 @@ def _check_ast_alert(policy_name: str, display_name: str, sources: tuple[tuple[s
     for rel_path, prefix in sources:
         path = ROOT / rel_path
         text = path.read_text(encoding="utf-8")
-        assert "logger = logging.getLogger(__name__)" in text
+        tree = ast.parse(text)
         logger_name = ".".join(path.relative_to(ROOT / "src").with_suffix("").parts)
-        for node in ast.walk(ast.parse(text)):
+        arg = _module_logger_arg(tree)
+        if _has_main_block(tree):
+            assert isinstance(arg, ast.Constant) and arg.value == logger_name, (rel_path, ast.unparse(arg))
+        else:
+            assert isinstance(arg, ast.Name) and arg.id == "__name__", (rel_path, ast.unparse(arg))
+        for node in ast.walk(tree):
             if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str) and ast.unparse(node.func.value) == "logger"):
                 continue
             level, message = node.func.attr, node.args[0].value
@@ -246,3 +283,18 @@ def test_reliability_script_creates_pool_counters_and_orders_pool_policies_last(
         rc, fail_calls = billing._run_reliability(fail_dir, fail_metric=metric, fail_policy=pool_policy)
         reached = _applied_policies(fail_calls)
         assert rc != 0 and [p for p in reached if not p.startswith("pool-")] == non_pool and pool_policy in reached
+
+
+def test_token_auction_entry_points_name_their_loggers_literally() -> None:
+    """Every runnable module under token_auction requests its logger by its literal dotted name."""
+    pkg_dir = ROOT / "src/trusted_router/token_auction"
+    entry_points: list[Path] = []
+    for path in sorted(pkg_dir.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        if not _has_main_block(tree):
+            continue
+        entry_points.append(path)
+        expected_name = ".".join(path.relative_to(ROOT / "src").with_suffix("").parts)
+        arg = _module_logger_arg(tree)
+        assert isinstance(arg, ast.Constant) and arg.value == expected_name, (path.name, ast.unparse(arg))
+    assert {p.name for p in entry_points} >= {"fence_cli.py", "round_worker.py", "schema_cli.py", "tick_cli.py"}

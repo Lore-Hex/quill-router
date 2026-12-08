@@ -25,6 +25,7 @@ from trusted_router.storage import STORE, InMemoryStore
 from trusted_router.synthetic import fleet as fleet_mod
 from trusted_router.token_auction.book import BookStopped, RestingOrders
 from trusted_router.token_auction.fence import (
+    BookFence,
     BookMarkStore,
     FenceState,
 )
@@ -1042,7 +1043,7 @@ def test_fence_cli_pause_and_resume_write_switch_even_when_exchange_db_unreadabl
     scratch_schema: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """When the exchange database cannot be read, pause and resume still write the switch and exit 1."""
+    """When the exchange database cannot be read, pause and resume write the switch, log the error, and exit 0."""
     cfg = _make_cfg(pg_dsn, scratch_schema)
     store = InMemoryStore()
     _apply_schema(cfg, store)
@@ -1055,10 +1056,14 @@ def test_fence_cli_pause_and_resume_write_switch_even_when_exchange_db_unreadabl
     caplog.clear()
     with caplog.at_level(logging.INFO):
         rc_pause = fence_cli.main(["pause"], settings=cfg, store=store)
-    assert rc_pause == 1
+    assert rc_pause == 0
     assert store.get_pool_rounds_paused() is True
     assert any(
         r.levelno == logging.INFO and r.getMessage() == "auction_fence.rounds_paused"
+        for r in caplog.records
+    )
+    assert any(
+        r.levelno == logging.ERROR and r.getMessage() == "auction_fence.missing"
         for r in caplog.records
     )
     assert _extract_status_lines(caplog) == []
@@ -1066,13 +1071,98 @@ def test_fence_cli_pause_and_resume_write_switch_even_when_exchange_db_unreadabl
     caplog.clear()
     with caplog.at_level(logging.INFO):
         rc_resume = fence_cli.main(["resume"], settings=cfg, store=store)
-    assert rc_resume == 1
+    assert rc_resume == 0
     assert store.get_pool_rounds_paused() is False
     assert any(
         r.levelno == logging.INFO and r.getMessage() == "auction_fence.rounds_resumed"
         for r in caplog.records
     )
+    assert any(
+        r.levelno == logging.ERROR and r.getMessage() == "auction_fence.missing"
+        for r in caplog.records
+    )
     assert _extract_status_lines(caplog) == []
+
+
+def test_fence_cli_pause_resume_exit_zero_and_status_exits_one_when_exchange_down(
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """When state() raises OperationalError, pause and resume exit 0 while status exits 1."""
+    cfg = _make_cfg("postgresql://user:pw@localhost/auction", "auction")
+    store = InMemoryStore()
+    detail_marker = "EXCHANGE_DOWN_DETAIL_MARKER"
+
+    class _DownExchangePool:
+        def connection(self) -> Any:
+            raise psycopg.OperationalError(f"exchange unreachable: {detail_marker}")
+
+    class _DownExchangeBook:
+        def book_id(self) -> str:
+            raise psycopg.OperationalError(f"exchange unreachable: {detail_marker}")
+
+        def resting_orders(self) -> tuple[RestingOrders, ...]:
+            raise psycopg.OperationalError(f"exchange unreachable: {detail_marker}")
+
+    class _DownExchangeService:
+        def __init__(self) -> None:
+            self.book = _DownExchangeBook()
+            self.fence = BookFence(
+                _DownExchangePool(),  # type: ignore[arg-type]
+                store,
+                book_id=self.book.book_id,
+            )
+
+        def close(self) -> None:
+            return None
+
+    svc = _DownExchangeService()
+
+    # pause succeeds and exits 0 while logging the exchange status read error.
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        rc_pause = fence_cli.main(["pause"], settings=cfg, service=svc)
+    assert rc_pause == 0
+    assert store.get_pool_rounds_paused() is True
+    assert any(
+        r.levelno == logging.INFO and r.getMessage() == "auction_fence.rounds_paused"
+        for r in caplog.records
+    )
+    assert any(
+        r.levelno == logging.ERROR
+        and r.getMessage().startswith("auction_fence.failed error_type=OperationalError where=")
+        for r in caplog.records
+    )
+    assert detail_marker not in (caplog.text + capsys.readouterr().err)
+
+    # status against the same down exchange still exits 1.
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        rc_status = fence_cli.main(["status"], settings=cfg, service=svc)
+    assert rc_status == 1
+    assert any(
+        r.levelno == logging.ERROR
+        and r.getMessage().startswith("auction_fence.failed error_type=OperationalError where=")
+        for r in caplog.records
+    )
+    assert detail_marker not in (caplog.text + capsys.readouterr().err)
+
+    # resume succeeds and exits 0 while logging the exchange status read error.
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        rc_resume = fence_cli.main(["resume"], settings=cfg, service=svc)
+    assert rc_resume == 0
+    assert store.get_pool_rounds_paused() is False
+    assert any(
+        r.levelno == logging.INFO and r.getMessage() == "auction_fence.rounds_resumed"
+        for r in caplog.records
+    )
+    assert any(
+        r.levelno == logging.ERROR
+        and r.getMessage().startswith("auction_fence.failed error_type=OperationalError where=")
+        for r in caplog.records
+    )
+    assert detail_marker not in (caplog.text + capsys.readouterr().err)
 
 
 def test_fence_cli_pause_write_and_read_failures_log_mark_unavailable_and_exit_one(

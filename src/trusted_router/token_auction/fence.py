@@ -10,16 +10,17 @@ store also holds a rounds pause switch (kind ``pool_rounds_pause``, id
 restore or a release undoing it. Every run of the round job or worker, before
 anything else:
 
-1. reads the mark that the credit store holds for this book's ``book_id`` and
-   then reads the rounds pause switch. If rounds are paused, the run logs
-   ``auction_fence.paused``, returns ``PAUSED`` and stops without raising the
-   mark or writing anywhere;
-2. in one transaction with the fence row locked, compares it with the book's
+1. reads the rounds pause switch in the credit store. If rounds are paused, the
+   run logs ``auction_fence.paused``, returns ``PAUSED`` and stops without
+   reading the exchange database or the mark, and without writing anywhere;
+2. reads the book's ``book_id`` and the mark that the credit store holds for
+   it;
+3. in one transaction with the fence row locked, compares it with the book's
    own mark. A credit store ahead of the book means the book has lost history:
    the run records a stop in the book and does nothing else. Otherwise it
    raises the book's mark by one;
-3. writes the raised mark to the credit store;
-4. records in the book that it was verified (``verified_at``), unless the mark
+4. writes the raised mark to the credit store;
+5. records in the book that it was verified (``verified_at``), unless the mark
    it has just raised is no longer there: then the book was put back meanwhile,
    and the run stops it.
 
@@ -295,6 +296,14 @@ class BookFence:
     def check(self) -> FenceReport:
         """The round job's check. Never raises an ``Exception``."""
         try:
+            rounds_paused = _validated_paused(self._marks.get_pool_rounds_paused())
+        except Exception as exc:
+            return _unverified_report("read_pause", exc)
+        if rounds_paused:
+            logger.warning("auction_fence.paused")
+            return FenceReport(outcome=FenceOutcome.PAUSED)
+
+        try:
             book_id = self._book_id()
         except errors.UndefinedTable:
             logger.error("auction_fence.missing")
@@ -307,15 +316,8 @@ class BookFence:
 
         try:
             ledger_mark = _validated_mark(self._marks.get_pool_book_mark(book_id))
-            rounds_paused = _validated_paused(self._marks.get_pool_rounds_paused())
         except Exception as exc:
             return _unverified_report("read_mark", exc)
-        if rounds_paused:
-            logger.warning("auction_fence.paused")
-            return FenceReport(
-                outcome=FenceOutcome.PAUSED,
-                ledger_mark=ledger_mark,
-            )
 
         missing_row = False
         stopped_mark: int | None = None

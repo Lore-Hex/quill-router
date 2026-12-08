@@ -949,16 +949,15 @@ class AuctionService:
                 fence=None,
                 resting=None,
             )
-        book_id = self._read_book_id()
         fence_report = self._check_fence()
         if fence_report.outcome is FenceOutcome.PAUSED:
-            resting = self._read_resting()
             return self._paused_report(
                 duration_ms=_elapsed_ms(tick_start, clock()),
-                book_id=book_id,
+                book_id=None,
                 fence=fence_report,
-                resting=resting,
+                resting=None,
             )
+        book_id = self._read_book_id()
         if fence_report.outcome is not FenceOutcome.OPEN:
             part_error_type = (
                 "BookStopped"
