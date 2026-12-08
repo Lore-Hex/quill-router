@@ -53,6 +53,7 @@ def test_xai_advertises_only_billed_gateway_options() -> None:
     params = image_supported_parameters(XAI_IMAGINE_2)
     assert params["quality"] == {"type": "enum", "values": ["low", "medium"], "default": "medium"}
     assert params["resolution"]["values"] == ["1K", "2K"]
+    assert params["aspect_ratio"]["default"] == "auto"
     assert params["input_references"]["max"] == 0
     assert {r["variant"]: r["cost_usd"] for r in image_pricing_by_resolution(XAI_IMAGINE_2, 0, 0)} == {
         "low_1k": .0422, "low_2k": .0633, "medium_1k": .0633, "medium_2k": .0844,
