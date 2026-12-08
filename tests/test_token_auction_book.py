@@ -3028,6 +3028,16 @@ def test_text_arguments_at_exact_utf8_byte_bounds_are_accepted_and_stored(env: B
             lifetime_seconds=60,
         )
     assert book.get_order(over_order_id) is None
+    # No order can have an id this long, so every other method treats it as
+    # the id of an order that does not exist.
+    with pytest.raises(NotFoundError):
+        book.cancel_order(over_order_id)
+    with pytest.raises(NotFoundError):
+        book.record_hold_result(over_order_id)
+    assert book.claim_grants("gw-over", order_id=over_order_id) == ()
+    assert book.list_order_grants(over_order_id) == ()
+    assert book.list_order_outbox(over_order_id) == ()
+    assert book.pending_ledger_instructions(order_id=over_order_id) == ()
     # The longest ledger event ids built from an order id fit a 160-character
     # ledger column: the worker puts `auction_hold:<identity>:` (26 characters)
     # before it for a hold and `auction:<identity>:release:` (29) for a release.
@@ -3377,6 +3387,86 @@ def test_place_order_concurrent_race_same_order_id_replays_or_conflicts(env: Boo
         assert isinstance(err_diff[0], ConflictError)
         assert "different parameters" in str(err_diff[0])
         assert "already has an order" not in str(err_diff[0])
+    finally:
+        pool2.close()
+
+    env.assert_invariants()
+
+
+def test_place_order_concurrent_race_same_order_id_differs_only_in_api_key_hash(env: BookEnv) -> None:
+    """Concurrent place_order with the same order_id differing ONLY in api_key_hash
+    waits on the uncommitted winner, raises ConflictError after the winner commits,
+    and stores nothing from the conflicting caller."""
+    env.book.add_grade("pro")
+    pool2 = env.make_pool(max_size=2, lock_timeout_ms=30_000)
+    book2 = AuctionBook(pool2)
+    try:
+        cases = [
+            ("ord-race-hash-1", "batch-race-hash-1", "hash-first", "hash-second"),
+            ("ord-race-hash-2", "batch-race-hash-2", "", "hash-nonempty"),
+        ]
+        for idx, (order_id, batch_id, first_hash, second_hash) in enumerate(cases, start=1):
+            params_1: dict[str, Any] = {
+                "order_id": order_id,
+                "grade": "pro",
+                "owner": "buyer",
+                "batch_id": batch_id,
+                "limit_price": 50,
+                "quantity": 2,
+                "hold_microdollars": 500,
+                "lifetime_seconds": 300,
+                "api_key_hash": first_hash,
+            }
+            params_2 = params_1 | {"api_key_hash": second_hash}
+            res_second: list[Order] = []
+            err_second: list[BaseException] = []
+
+            with env.open_raw_connection(autocommit=False, lock_timeout_ms=30_000) as blocker:
+                blocker_pid = int(blocker.execute("SELECT pg_backend_pid()").fetchone()[0])  # type: ignore[index]
+                winner = AuctionBook(_ExistingConnPool(blocker)).place_order(**params_1)  # type: ignore[arg-type]
+
+                def _place_second(
+                    p: dict[str, Any] = params_2,
+                    r: list[Order] = res_second,
+                    e: list[BaseException] = err_second,
+                ) -> None:
+                    try:
+                        r.append(book2.place_order(**p))
+                    except BaseException as exc:
+                        e.append(exc)
+
+                t = threading.Thread(target=_place_second)
+                t.start()
+                try:
+                    with env.open_raw_connection(autocommit=True) as observer:
+                        _wait_until_blocked_by(observer, blocker_pid, worker=t, timeout_seconds=30.0)
+                    blocker.commit()
+                finally:
+                    if not blocker.closed and blocker.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
+                        blocker.rollback()
+                    t.join(timeout=30.0)
+                    assert not t.is_alive()
+
+            assert not res_second
+            assert len(err_second) == 1
+            assert isinstance(err_second[0], ConflictError)
+            assert "different parameters" in str(err_second[0])
+            assert "already has an order" not in str(err_second[0])
+
+            stored = env.book.get_order(order_id)
+            assert stored == winner
+            assert stored is not None and stored.api_key_hash == first_hash
+
+            with env.pool.connection() as conn, conn.transaction():
+                order_rows = conn.execute(
+                    "SELECT order_id, api_key_hash FROM auction_orders WHERE order_id = %s",
+                    [order_id],
+                ).fetchall()
+                total_orders = conn.execute("SELECT count(*) FROM auction_orders").fetchone()
+            assert order_rows == [(order_id, first_hash)]
+            assert total_orders == (idx,)
+            assert [row.kind for row in env.book.list_order_outbox(order_id)] == [OutboxKind.HOLD]
+            assert [ev[0] for ev in env.list_events(order_id=order_id)] == ["order_placed"]
     finally:
         pool2.close()
 
@@ -4032,7 +4122,13 @@ def test_validation_and_error_translation_never_leak_raw_db_errors(env: BookEnv)
         )
 
     book.place_offer(
-        offer_id="f1", grade="pro", owner="s", provider="p1", model="m1", limit_price=TOKENS_PER_BILLION, max_concurrency=2
+        offer_id="f1",
+        grade="pro",
+        owner="s",
+        provider="p1",
+        model="m1",
+        limit_price=TOKENS_PER_BILLION,
+        max_concurrency=2,
     )
     # Duplicate offer_id and duplicate active (provider, model, grade) -> ConflictError.
     with pytest.raises(ConflictError):
@@ -7374,7 +7470,7 @@ def test_all_returned_datetimes_are_utc_in_ny_timezone_lifecycle(
     ny_env.assert_invariants()
 
 
-# --- (g) Round 4: H5 min_interval_seconds, H6 claim by order_id, H7 ready_orders ---
+# --- (g) Round 4: H5 once_per_minute, H6 claim by order_id, H7 ready_orders ---
 
 
 def _table_row_counts(pool: ConnectionPool[Any]) -> dict[str, int]:
@@ -7614,6 +7710,23 @@ def test_run_round_once_per_minute_boundaries_no_writes_and_exemptions(
     assert r_halted.refused is False
     assert r_halted.round is None
     assert r_halted.expired_order_ids == ("ord-halted-exp",)
+
+    # 5b. Halting and resuming inside a minute that already cleared does not
+    # reset the rule: the resumed grade is too soon until the next minute.
+    book.resume_grade("pro")
+    t_resumed_same_min = t_next_us + timedelta(seconds=20)
+    assert t_resumed_same_min.replace(second=0, microsecond=0) == t_next_us.replace(second=0, microsecond=0)
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_resumed_same_min)
+        r_resumed = book.run_round("pro", once_per_minute=True)
+    assert r_resumed.halted is False
+    assert r_resumed.too_soon is True
+    assert r_resumed.round is None
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_next_us + timedelta(minutes=1))
+        r_after_resume = book.run_round("pro", once_per_minute=True)
+    assert r_after_resume.too_soon is False
+    assert r_after_resume.round is not None
 
     # 6. Non-bool values raise RuleError; removed min_interval_seconds raises TypeError.
     for bad in (1, 0, "true", None, 1.0):
@@ -10140,4 +10253,266 @@ def test_a_grant_id_is_its_round_number_its_fill_number_and_a_random_part(
     assert asked == [16, 16]
     # The ids the round returned are the ones the book stored.
     assert sorted(grant.grant_id for grant in book.claim_grants("gw-1", limit=10)) == ids
+    env.assert_invariants()
+
+
+# --- Grade-filtered claim index and behaviour ----------------------------------
+
+
+def test_claim_grants_plans_use_claim_indexes_without_seq_scan(env: BookEnv) -> None:
+    """With several thousand offered grants in one grade and none in another,
+    grade-filtered claims (empty and busy grades), unfiltered claims, and
+    per-order claims each use their dedicated partial index without a
+    sequential scan of auction_grants."""
+    book = env.book
+    book.add_grade("busy")
+    book.add_grade("quiet")
+    book.place_offer(
+        offer_id="off-busy",
+        grade="busy",
+        owner="seller",
+        provider="p1",
+        model="m1",
+        limit_price=30,
+        max_concurrency=MAX_OFFER_CONCURRENCY,
+    )
+    book.resume_offer("off-busy")
+
+    n_grants = 4_000
+    base_ts = datetime(2030, 7, 3, 12, 0, 0, tzinfo=UTC)
+    with env.pool.connection() as conn, conn.transaction():
+        clear_row = conn.execute(
+            """
+            INSERT INTO auction_clears (
+                grade, cleared_at, index_level, price, volume, demand_at_price, supply_at_price
+            )
+            VALUES ('busy', %s, NULL, 30, %s, %s, %s)
+            RETURNING clear_id
+            """,
+            [base_ts, n_grants, n_grants, n_grants],
+        ).fetchone()
+        assert clear_row is not None
+        clear_id = int(clear_row[0])
+
+        conn.execute(
+            """
+            INSERT INTO auction_orders (
+                order_id, grade, owner, batch_id, status, limit_price, deadline, on_deadline,
+                quantity, open_quantity, granted_quantity, done_quantity,
+                hold_microdollars, charged_microdollars, created_at, updated_at
+            )
+            SELECT
+                'o-' || lpad(i::text, 5, '0'),
+                'busy',
+                'buyer',
+                'b-' || lpad(i::text, 5, '0'),
+                'filled',
+                50,
+                %s + interval '1 hour',
+                'spot',
+                1,
+                0,
+                1,
+                0,
+                100,
+                0,
+                %s,
+                %s
+            FROM generate_series(1, %s) AS s(i)
+            """,
+            [base_ts, base_ts, base_ts, n_grants],
+        )
+        conn.execute(
+            """
+            INSERT INTO auction_grants (
+                grant_id, clear_id, grade, order_id, buyer, offer_id, seller,
+                quantity, price, status, claimed_by, lease_expires_at,
+                delivered_quantity, weighted_tokens, charged_microdollars,
+                created_at, updated_at
+            )
+            SELECT
+                'g-' || lpad(i::text, 5, '0'),
+                %s,
+                'busy',
+                'o-' || lpad(i::text, 5, '0'),
+                'buyer',
+                'off-busy',
+                'seller',
+                1,
+                30,
+                'offered',
+                NULL,
+                NULL,
+                0,
+                0,
+                0,
+                %s + (i * interval '1 millisecond'),
+                %s
+            FROM generate_series(1, %s) AS s(i)
+            """,
+            [clear_id, base_ts, base_ts, n_grants],
+        )
+        conn.execute("UPDATE auction_offers SET in_flight = %s WHERE offer_id = 'off-busy'", [n_grants])
+        conn.execute("ANALYZE auction_orders, auction_grants")
+
+    rec_pool = _ExplainPool(env.pool)
+    rec_book = AuctionBook(rec_pool)  # type: ignore[arg-type]
+
+    cases: list[tuple[str, Callable[[], tuple[Grant, ...]], list[str], str]] = [
+        (
+            "claim_grants(grade='quiet', limit=5)",
+            lambda: rec_book.claim_grants("gw-1", grade="quiet", limit=5),
+            [],
+            "auction_grants_to_claim_by_grade",
+        ),
+        (
+            "claim_grants(grade='busy', limit=5)",
+            lambda: rec_book.claim_grants("gw-1", grade="busy", limit=5),
+            [f"g-{i:05d}" for i in range(1, 6)],
+            "auction_grants_to_claim_by_grade",
+        ),
+        (
+            "claim_grants(unfiltered, limit=5)",
+            lambda: rec_book.claim_grants("gw-1", limit=5),
+            [f"g-{i:05d}" for i in range(6, 11)],
+            "auction_grants_to_claim",
+        ),
+        (
+            "claim_grants(order_id='o-02000', limit=5)",
+            lambda: rec_book.claim_grants("gw-1", order_id="o-02000", limit=5),
+            ["g-02000"],
+            "auction_grants_offered_by_order",
+        ),
+    ]
+
+    for label, fn, expected_ids, expected_index in cases:
+        got = fn()
+        assert [g.grant_id for g in got] == expected_ids
+
+        grant_selects = [(q, p) for q, p in rec_pool.recorded if "FROM auction_grants" in q]
+        assert len(grant_selects) == 1, f"{label} recorded {len(grant_selects)} auction_grants SELECTs"
+        sql_text, sql_params = grant_selects[0]
+        rec_pool.recorded.clear()
+
+        with env.pool.connection() as conn, conn.transaction():
+            plan = "\n".join(row[0] for row in conn.execute(f"EXPLAIN {sql_text}", sql_params).fetchall())
+        print(f"\n=== EXPLAIN {label} ===\n{plan}")
+        assert "Seq Scan on auction_grants" not in plan, f"{label} seq-scanned auction_grants:\n{plan}"
+        assert "Sort" not in plan, f"{label} added a Sort:\n{plan}"
+        assert re.search(rf"\b{expected_index}\b", plan), f"{label} did not use {expected_index}:\n{plan}"
+
+
+def test_claim_grants_by_grade_returns_only_that_grade_oldest_first(
+    env: BookEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With offered grants in two grades, claim_grants(gateway, grade=<one>) returns
+    only that grade's grants, oldest first, and leaves the other grade's grants offered."""
+    book = env.book
+    for grade in ("alpha", "beta"):
+        book.add_grade(grade)
+        book.place_offer(
+            offer_id=f"off-{grade}",
+            grade=grade,
+            owner=f"seller-{grade}",
+            provider=f"p-{grade}",
+            model=f"m-{grade}",
+            limit_price=30,
+            max_concurrency=10,
+        )
+        book.resume_offer(f"off-{grade}")
+
+    t_base = datetime(2030, 7, 4, 12, 0, 0, tzinfo=UTC)
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_base)
+        for oid, grade in (
+            ("ord-beta-1", "beta"),
+            ("ord-alpha-1", "alpha"),
+            ("ord-alpha-2", "alpha"),
+        ):
+            book.place_order(
+                order_id=oid,
+                grade=grade,
+                owner="buyer",
+                batch_id=f"b-{oid}",
+                limit_price=50,
+                quantity=1,
+                hold_microdollars=100,
+                lifetime_seconds=3600,
+            )
+            book.record_hold_result(oid, refused=False)
+
+    # Round 1 in beta is strictly older than any grant in alpha.
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_base + timedelta(seconds=10))
+        r_beta_1 = book.run_round("beta")
+    assert len(r_beta_1.grants) == 1
+
+    # Round 2 in alpha creates two grants at the same timestamp (ordered by grant_id).
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_base + timedelta(seconds=20))
+        r_alpha_1 = book.run_round("alpha")
+    assert len(r_alpha_1.grants) == 2
+    alpha_first_pair = sorted(r_alpha_1.grants, key=lambda g: (g.created_at, g.grant_id))
+
+    # Place a third alpha order and a second beta order, then clear them in later rounds.
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_base + timedelta(seconds=25))
+        for oid, grade in (("ord-alpha-3", "alpha"), ("ord-beta-2", "beta")):
+            book.place_order(
+                order_id=oid,
+                grade=grade,
+                owner="buyer",
+                batch_id=f"b-{oid}",
+                limit_price=50,
+                quantity=1,
+                hold_microdollars=100,
+                lifetime_seconds=3600,
+            )
+            book.record_hold_result(oid, refused=False)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_base + timedelta(seconds=30))
+        r_alpha_2 = book.run_round("alpha")
+    assert len(r_alpha_2.grants) == 1
+
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_base + timedelta(seconds=40))
+        r_beta_2 = book.run_round("beta")
+    assert len(r_beta_2.grants) == 1
+
+    # Re-date the newest alpha grant by hand so that it is the oldest. Its id
+    # still sorts last (an id carries its round number), so the order asserted
+    # below is by creation time first and by id only among equal times.
+    newest_alpha_id = r_alpha_2.grants[0].grant_id
+    assert newest_alpha_id > alpha_first_pair[1].grant_id
+    with env.pool.connection() as conn, conn.transaction():
+        conn.execute(
+            "UPDATE auction_grants SET created_at = %s WHERE grant_id = %s",
+            [t_base + timedelta(seconds=5), newest_alpha_id],
+        )
+    expected_alpha_ids = [newest_alpha_id, alpha_first_pair[0].grant_id, alpha_first_pair[1].grant_id]
+    beta_ids = [r_beta_1.grants[0].grant_id, r_beta_2.grants[0].grant_id]
+
+    # Claim alpha grants oldest first across two calls, then confirm alpha is drained.
+    first_batch = book.claim_grants("gw-alpha", grade="alpha", limit=2)
+    assert [g.grant_id for g in first_batch] == expected_alpha_ids[:2]
+    assert all(g.grade == "alpha" and g.status is GrantStatus.CLAIMED and g.claimed_by == "gw-alpha" for g in first_batch)
+
+    second_batch = book.claim_grants("gw-alpha", grade="alpha", limit=5)
+    assert [g.grant_id for g in second_batch] == expected_alpha_ids[2:]
+    assert second_batch[0].grade == "alpha"
+    assert second_batch[0].status is GrantStatus.CLAIMED
+    assert second_batch[0].claimed_by == "gw-alpha"
+
+    assert book.claim_grants("gw-alpha", grade="alpha", limit=5) == ()
+
+    # Every grant in beta remained offered and unclaimed.
+    for grant_id in beta_ids:
+        stored = book.get_grant(grant_id)
+        assert stored is not None
+        assert stored.grade == "beta"
+        assert stored.status is GrantStatus.OFFERED
+        assert stored.claimed_by is None
+        assert stored.lease_expires_at is None
+
     env.assert_invariants()

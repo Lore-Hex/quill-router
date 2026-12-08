@@ -5,18 +5,24 @@ Exit and heartbeat behaviour:
 
 * When ``TR_AUCTION_ENABLED`` is false, log once and exit 0 without opening
   connections or recording a heartbeat.
-* When the tick succeeds or only some parts fail, log the JSON report, record
-  the ``job:auction-tick`` heartbeat, and exit 0.
-* When every part of the tick fails (``report.all_failed``), exit 1 and
-  intentionally do NOT record the heartbeat so the staleness alert fires;
-  recording a heartbeat on total failure would silence the alert when the
-  exchange database or ledger worker is down.
+* When the tick succeeds or only some parts fail, log the JSON report
+  (at INFO when error-free, at ERROR when any part failed), record the
+  ``job:auction-tick`` heartbeat, and exit 0. When only the ledger part fails
+  (the credit store or the worker), the rounds and the sweep still ran, so
+  the job exits 0 with a heartbeat and logs the report at ERROR.
+* The heartbeat is withheld only when every part of the tick failed
+  (``report.all_failed``), which is what happens when the exchange database
+  is down: the job exits 1 without recording a heartbeat so the staleness
+  alert fires.
+* If writing the heartbeat itself fails, the job logs
+  ``auction_tick.heartbeat_failed`` with the exception's type name and a code
+  location (no exception text) and keeps exit code 0.
 
-After logging the tick report and recording the heartbeat (unless every part of
-the tick failed), the job also tries unsent overload pause emails when the
-credit store and email delivery are available, or logs an error with the count
-of waiting pauses when they are not, without changing the exit status or
-heartbeat.
+After logging the tick report and after the heartbeat step (whether the
+heartbeat was recorded, withheld or could not be written), the job also tries
+unsent overload pause emails when the credit store and email delivery are
+available, or logs an error with the count of waiting pauses when they are
+not, without changing the exit status or heartbeat.
 """
 
 from __future__ import annotations
@@ -33,14 +39,8 @@ from typing import Any
 from trusted_router.config import Settings
 from trusted_router.job_exit import run_job
 from trusted_router.sentry_config import init_sentry
-from trusted_router.storage import STORE, configure_store, create_store
-from trusted_router.synthetic.fleet import record_heartbeat
+from trusted_router.synthetic.fleet import write_heartbeat
 from trusted_router.token_auction.ledger import CreditStore
-from trusted_router.token_auction.overload import (
-    announce_for,
-    email_delivery_available,
-    watch_for,
-)
 from trusted_router.token_auction.service import (
     TickReport,
     _innermost_frame_location,
@@ -54,6 +54,34 @@ HEARTBEAT_TARGET = "job:auction-tick"
 EARLY_START_WINDOW_SECONDS = 5.0
 DEFAULT_BUDGET_SECONDS = 40.0
 ANNOUNCE_BUDGET_SECONDS = 20.0
+
+
+def watch_for(settings: Settings, service: Any) -> Any:
+    """The overload watch of ``service``.
+
+    The overload module loads the email service and with it storage, so it is
+    imported when the email step runs and not with this module: a tick that is
+    switched off or has no database URL imports no storage.
+    """
+    from trusted_router.token_auction.overload import watch_for as overload_watch_for
+
+    return overload_watch_for(settings, service)
+
+
+def announce_for(settings: Settings, *, store: Any) -> Any:
+    """The delivery callback of the overload module (imported late, see ``watch_for``)."""
+    from trusted_router.token_auction.overload import announce_for as overload_announce_for
+
+    return overload_announce_for(settings, store=store)
+
+
+def email_delivery_available(settings: Settings) -> bool:
+    """Whether this process can send the pause email (imported late, see ``watch_for``)."""
+    from trusted_router.token_auction.overload import (
+        email_delivery_available as overload_email_delivery_available,
+    )
+
+    return overload_email_delivery_available(settings)
 
 
 def announce_unsent_pauses(
@@ -124,7 +152,10 @@ def _parser() -> argparse.ArgumentParser:
         "--budget-seconds",
         type=_parse_budget_seconds,
         default=DEFAULT_BUDGET_SECONDS,
-        help="Soft budget in seconds for the grant sweep and ledger drain.",
+        help=(
+            "Soft tick budget in seconds: it caps the grant sweep and the ledger drain; "
+            "rounds always run, and their time counts against it."
+        ),
     )
     return parser
 
@@ -138,10 +169,10 @@ def main(
     now: Callable[[], datetime] | None = None,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
-    heartbeat: Callable[..., None] = record_heartbeat,
+    heartbeat: Callable[..., None] = write_heartbeat,
     settings_factory: Callable[[], Settings] = Settings,
     service_factory: Callable[..., Any] = build_auction_service,
-    store_factory: Callable[..., Any] = create_store,
+    store_factory: Callable[..., Any] | None = None,
     announce_pauses: Callable[..., int] = announce_unsent_pauses,
     pending_pauses: Callable[..., int] = count_unsent_pauses,
     sender_available: Callable[[Settings], bool] = email_delivery_available,
@@ -178,8 +209,11 @@ def main(
     if service is None:
         if store is None:
             try:
-                built_store = store_factory(active_settings, initialize_schema=False)
-                # record_heartbeat writes to trusted_router.storage.STORE; bind it to
+                from trusted_router.storage import configure_store, create_store
+
+                resolved_store_factory = create_store if store_factory is None else store_factory
+                built_store = resolved_store_factory(active_settings, initialize_schema=False)
+                # write_heartbeat writes to trusted_router.storage.STORE; bind it to
                 # the built store so heartbeats land in the real backing store.
                 configure_store(built_store)
                 active_store: Any = built_store
@@ -212,7 +246,10 @@ def main(
                     )
             return 1
     else:
-        active_store = store if store is not None else STORE
+        # A caller that brings its own service and no store gets the process
+        # store. It is resolved inside the guarded email step below, its only
+        # user: nothing is imported here, before the tick and the heartbeat.
+        active_store = store
         active_service = service
 
     exit_code = 0
@@ -236,9 +273,20 @@ def main(
         if report.all_failed:
             exit_code = 1
         else:
-            heartbeat(HEARTBEAT_TARGET, settings=active_settings)
+            try:
+                heartbeat(HEARTBEAT_TARGET, settings=active_settings)
+            except Exception as exc:
+                logger.error(
+                    "auction_tick.heartbeat_failed error_type=%s where=%s",
+                    type(exc).__name__,
+                    _innermost_frame_location(exc),
+                )
 
         try:
+            if active_store is None:
+                from trusted_router.storage import STORE
+
+                active_store = STORE
             if isinstance(active_store, _UnavailableCreditStore):
                 unsent_reason: str | None = "credit_store_unavailable"
             elif not sender_available(active_settings):

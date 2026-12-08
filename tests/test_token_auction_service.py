@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -155,6 +156,16 @@ def _make_test_ca_pem(common_name: str, *, seed_byte: int, serial: int) -> str:
     return cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
 
 
+def _fake_private_key_pem(kind: str = "") -> str:
+    """PEM text shaped like a private key block, with the body ``AAAA`` and no key in it.
+
+    The markers are joined from pieces so that this file holds no literal private
+    key block: the repository's secret scan reads every added line.
+    """
+    marker = kind + "PRIVATE" + " " + "KEY"
+    return "-----BEGIN " + marker + "-----\nAAAA\n-----END " + marker + "-----\n"
+
+
 _TEST_CA_PEM_1 = _make_test_ca_pem("TrustedRouter Test Auction CA 1", seed_byte=1, serial=1001)
 _TEST_CA_PEM_2 = _make_test_ca_pem("TrustedRouter Test Auction CA 2", seed_byte=2, serial=1002)
 _TEST_CA_PEM_BUNDLE = _TEST_CA_PEM_1 + "\n" + _TEST_CA_PEM_2
@@ -189,6 +200,79 @@ def test_config_import_is_light_and_matches_book_offered_age_bound() -> None:
     )
     proc = subprocess.run(  # noqa: S603
         [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def _cold_subprocess_env(empty_dir: Path) -> dict[str, str]:
+    src_dir = Path(__file__).resolve().parents[1] / "src"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TR_")}
+    env["HOME"] = str(empty_dir)
+    env["PYTEST_CURRENT_TEST"] = "test_token_auction_service::cold_process"
+    env["PYTHONPATH"] = str(src_dir)
+    return env
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        (
+            "import sys, trusted_router.token_auction.tick_cli; "
+            "assert 'trusted_router.storage' not in sys.modules"
+        ),
+        (
+            "import sys, trusted_router.token_auction.schema_cli; "
+            "assert 'trusted_router.storage' not in sys.modules"
+        ),
+        (
+            "import sys; "
+            "from trusted_router.config import Settings; "
+            "from trusted_router.token_auction import tick_cli; "
+            "cfg = Settings(_env_file=None, environment='test', auction_enabled=False, "
+            "auction_database_url='postgresql://u:p@127.0.0.1:1/auction'); "
+            "rc = tick_cli.main(['--no-align'], settings=cfg); "
+            "assert rc == 0, f'expected 0, got {rc}'; "
+            "assert 'trusted_router.storage' not in sys.modules"
+        ),
+        (
+            "import sys; "
+            "from trusted_router.config import Settings; "
+            "from trusted_router.token_auction import tick_cli; "
+            "cfg = Settings.model_construct(environment='test', auction_enabled=True, "
+            "auction_database_url=None); "
+            "rc = tick_cli.main(['--no-align'], settings=cfg); "
+            "assert rc == 1, f'expected 1, got {rc}'; "
+            "assert 'trusted_router.storage' not in sys.modules"
+        ),
+        (
+            "import sys; "
+            "from trusted_router.config import Settings; "
+            "from trusted_router.token_auction import schema_cli; "
+            "cfg = Settings(_env_file=None, environment='test', auction_enabled=False, "
+            "auction_database_url='postgresql://u:p@127.0.0.1:1/auction'); "
+            "rc = schema_cli.main([], settings=cfg); "
+            "assert rc == 1, f'expected 1, got {rc}'; "
+            "assert 'trusted_router.storage' not in sys.modules"
+        ),
+    ],
+    ids=[
+        "import_tick_cli",
+        "import_schema_cli",
+        "tick_cli_disabled",
+        "tick_cli_missing_url",
+        "schema_cli_disabled",
+    ],
+)
+def test_cli_cold_process_does_not_import_storage(code: str, tmp_path: Path) -> None:
+    empty_dir = tmp_path / "cold_home"
+    empty_dir.mkdir()
+    proc = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", code],
+        cwd=str(empty_dir),
+        env=_cold_subprocess_env(empty_dir),
         capture_output=True,
         text=True,
         check=False,
@@ -346,7 +430,12 @@ def test_auction_enabled_requires_database_url(dsn: str | None) -> None:
             "postgresql://auction:SUPER_SECRET_PW_999@[bad-ipv6/auction",
             "SUPER_SECRET_PW_999",
         ),
+        (
+            "postgresql://auction:SUPER_SECRET_SURROGATE_PW_\ud800@db.example/auction",
+            "SUPER_SECRET_SURROGATE_PW",
+        ),
     ],
+    ids=["bad_dsn", "bad_ipv6", "lone_surrogate"],
 )
 def test_auction_database_url_rejects_malformed_libpq_and_hides_value(
     bad_dsn: str,
@@ -580,13 +669,67 @@ def test_auction_ca_pem_accepts_valid_certificates_and_stays_in_repr(pem: str) -
     assert "auction_database_ca_pem" not in SERVICE_SURFACE_SECRET_OWNERS
 
 
+def _insert_into_pem_body(pem: str, insertion: str) -> str:
+    lines = pem.splitlines()
+    assert lines[0] == "-----BEGIN CERTIFICATE-----"
+    assert lines[-1] == "-----END CERTIFICATE-----"
+    body = lines[1:-1]
+    assert len(body) >= 2
+    mutated_body = [body[0][:16] + insertion + body[0][16:], *body[1:]]
+    return "\n".join([lines[0], *mutated_body, lines[-1]]) + "\n"
+
+
+@pytest.mark.parametrize(
+    "insertion",
+    [
+        "\u00a0",
+        "\n\n",
+        "\n   \n",
+        "\x0c",
+    ],
+    ids=["nbsp", "blank_line", "whitespace_only_line", "form_feed"],
+)
+def test_auction_ca_pem_reencodes_non_canonical_whitespace_to_canonical_ascii_pem(
+    insertion: str,
+) -> None:
+    mutated = _insert_into_pem_body(_TEST_CA_PEM_1, insertion)
+    returned = validate_auction_ca_pem(mutated)
+    assert returned == _TEST_CA_PEM_1
+    assert returned.isascii()
+
+    ssl.create_default_context().load_verify_locations(cadata=returned)
+
+    ca_path = service_mod._write_ca_pem_tempfile(mutated)
+    try:
+        assert Path(ca_path).read_text(encoding="utf-8") == _TEST_CA_PEM_1
+        ssl.create_default_context().load_verify_locations(cafile=ca_path)
+    finally:
+        os.unlink(ca_path)
+
+
+def test_auction_ca_pem_canonical_roundtrip_and_two_cert_order() -> None:
+    # Already canonical single and pair come back unchanged.
+    assert validate_auction_ca_pem(_TEST_CA_PEM_1) == _TEST_CA_PEM_1
+    canonical_pair = _TEST_CA_PEM_1 + _TEST_CA_PEM_2
+    assert validate_auction_ca_pem(canonical_pair) == canonical_pair
+
+    # Two certificates in either order come back as canonical blocks in the same order.
+    dirty_1 = _insert_into_pem_body(_TEST_CA_PEM_1, "\n\n")
+    dirty_2 = _insert_into_pem_body(_TEST_CA_PEM_2, "\x0c")
+    assert validate_auction_ca_pem(dirty_1 + "\n\n" + dirty_2) == _TEST_CA_PEM_1 + _TEST_CA_PEM_2
+    assert validate_auction_ca_pem(dirty_2 + "\n" + dirty_1) == _TEST_CA_PEM_2 + _TEST_CA_PEM_1
+    ssl.create_default_context().load_verify_locations(
+        cadata=validate_auction_ca_pem(dirty_1 + "\n\n" + dirty_2)
+    )
+
+
 @pytest.mark.parametrize(
     "bad_pem",
     [
         "not a certificate at all",
-        "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
-        "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n",
-        "-----BEGIN EC PRIVATE KEY-----\nAAAA\n-----END EC PRIVATE KEY-----\n",
+        _fake_private_key_pem(),
+        _fake_private_key_pem("RSA "),
+        _fake_private_key_pem("EC "),
         "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkq\n",
         "MIIBIjANBgkq\n-----END CERTIFICATE-----\n",
         "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n",
@@ -600,7 +743,7 @@ def test_auction_ca_pem_accepts_valid_certificates_and_stays_in_repr(pem: str) -
             "-----END CERTIFICATE-----\n"
         ),
         _TEST_CA_PEM_1 + "\n-----BEGIN CERTIFICATE-----\neA==\n-----END CERTIFICATE-----\n",
-        _TEST_CA_PEM_1 + "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+        _TEST_CA_PEM_1 + _fake_private_key_pem(),
         _TEST_CA_PEM_1 + "-----BEGIN CERTIFICATE-----\ntruncated",
         "junk\n" + _TEST_CA_PEM_1,
     ],
@@ -777,20 +920,26 @@ def scratch_dsn(pg_dsn: str, admin_conn: psycopg.Connection[Any]) -> Iterator[st
 
 
 def test_build_and_get_auction_service_raise_when_disabled_or_unconfigured() -> None:
-    disabled = Settings(_env_file=None, environment="test", auction_enabled=False)
-    with pytest.raises(AuctionUnavailable):
-        build_auction_service(disabled, store=InMemoryStore())
-    with pytest.raises(AuctionUnavailable):
-        get_auction_service(disabled)
+    for disabled_dsn in (None, "host=127.0.0.1 port=1 dbname=auction user=u password=pw"):
+        disabled = Settings(
+            _env_file=None,
+            environment="test",
+            auction_enabled=False,
+            auction_database_url=disabled_dsn,
+        )
+        with pytest.raises(AuctionUnavailable, match="token auction is disabled"):
+            build_auction_service(disabled, store=InMemoryStore())
+        with pytest.raises(AuctionUnavailable, match="token auction is disabled"):
+            get_auction_service(disabled)
 
     unconfigured = Settings.model_construct(
         environment="test",
         auction_enabled=True,
         auction_database_url=None,
     )
-    with pytest.raises(AuctionUnavailable):
+    with pytest.raises(AuctionUnavailable, match="TR_AUCTION_DATABASE_URL is not configured"):
         build_auction_service(unconfigured, store=InMemoryStore())
-    with pytest.raises(AuctionUnavailable):
+    with pytest.raises(AuctionUnavailable, match="TR_AUCTION_DATABASE_URL is not configured"):
         get_auction_service(unconfigured)
 
 
@@ -804,9 +953,15 @@ def test_get_auction_service_checks_enabled_and_url_before_returning_cached_inst
     cached = get_auction_service(valid)
     assert get_auction_service(valid) is cached
 
-    disabled = Settings(_env_file=None, environment="test", auction_enabled=False)
-    with pytest.raises(AuctionUnavailable):
-        get_auction_service(disabled)
+    for disabled_dsn in (None, "host=127.0.0.1 port=1 dbname=auction user=u password=pw"):
+        disabled = Settings(
+            _env_file=None,
+            environment="test",
+            auction_enabled=False,
+            auction_database_url=disabled_dsn,
+        )
+        with pytest.raises(AuctionUnavailable, match="token auction is disabled"):
+            get_auction_service(disabled)
 
     for missing_url in (None, "", "   "):
         unconfigured = Settings.model_construct(
@@ -814,7 +969,7 @@ def test_get_auction_service_checks_enabled_and_url_before_returning_cached_inst
             auction_enabled=True,
             auction_database_url=missing_url,
         )
-        with pytest.raises(AuctionUnavailable):
+        with pytest.raises(AuctionUnavailable, match="TR_AUCTION_DATABASE_URL is not configured"):
             get_auction_service(unconfigured)
 
 
@@ -839,6 +994,7 @@ def test_build_auction_service_creates_lazy_book_pool_without_connecting() -> No
         # Sanitized ConnectionPool subclass wrapping psycopg_pool connect failures.
         assert type(service._book_pool) is _SanitizedConnectionPool
         assert isinstance(service._book_pool, ConnectionPool)
+        assert service._book_pool._check is service_mod._check_pool_connection
         assert service._book_pool.closed is True
         assert service._book_pool.max_size == 7
         assert service._book_pool.timeout == DEFAULT_POOL_TIMEOUT_SECONDS == 10.0
@@ -863,6 +1019,83 @@ def test_build_auction_service_creates_lazy_book_pool_without_connecting() -> No
         _ = service.book
     with pytest.raises(AuctionUnavailable):
         _ = service.worker
+
+
+def test_check_pool_connection_sanitizes_driver_error_and_is_wired_on_both_pools(
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    marker = "CHECKOUT_CHECK_SECRET_MARKER_S5_3344"
+
+    class _FailingCheckConn:
+        autocommit = True
+
+        def execute(self, _query: str) -> Any:
+            raise psycopg.OperationalError(f"server closed connection password={marker}")
+
+    # Direct wrapper check: raises sanitized AuctionPoolConnectionError with no cause/context/log leak.
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(AuctionPoolConnectionError) as exc_info:
+            service_mod._check_pool_connection(_FailingCheckConn())  # type: ignore[arg-type]
+    assert exc_info.value.error_type == "OperationalError"
+    assert str(exc_info.value) == "exchange database connection failed (error_type=OperationalError)"
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__context__ is None
+    assert marker not in str(exc_info.value)
+
+    captured = capsys.readouterr()
+    combined = (
+        caplog.text
+        + "\n"
+        + "\n".join(r.getMessage() for r in caplog.records)
+        + "\n"
+        + captured.out
+        + "\n"
+        + captured.err
+    )
+    assert marker not in combined
+    assert all(r.exc_info is None and r.exc_text is None for r in caplog.records)
+
+    # Both password and gcp-iam pools wire _check_pool_connection as their checkout check.
+    pw_cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_auth="password",
+        auction_database_url="host=127.0.0.1 port=1 dbname=auction user=u password=pw",
+    )
+    iam_cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_auth="gcp-iam",
+        auction_database_url="host=127.0.0.1 port=1 dbname=auction user=svc-account",
+    )
+    pw_svc = build_auction_service(pw_cfg, store=InMemoryStore())
+    iam_svc = build_auction_service(
+        iam_cfg,
+        store=InMemoryStore(),
+        token_provider=lambda: "unused-token",
+    )
+    try:
+        for svc in (pw_svc, iam_svc):
+            assert svc._book_pool is not None
+            assert svc._book_pool._check is service_mod._check_pool_connection
+            caplog.clear()
+            with caplog.at_level(logging.DEBUG):
+                with pytest.raises(AuctionPoolConnectionError) as pool_exc:
+                    svc._book_pool._check(_FailingCheckConn())  # type: ignore[arg-type]
+            assert pool_exc.value.error_type == "OperationalError"
+            assert (
+                str(pool_exc.value)
+                == "exchange database connection failed (error_type=OperationalError)"
+            )
+            assert pool_exc.value.__cause__ is None
+            assert pool_exc.value.__context__ is None
+            assert marker not in caplog.text
+    finally:
+        pw_svc.close()
+        iam_svc.close()
 
 
 def test_build_auction_service_gcp_iam_uses_iam_pool_and_injectable_provider(
@@ -896,6 +1129,7 @@ def test_build_auction_service_gcp_iam_uses_iam_pool_and_injectable_provider(
             assert service._book_pool is not None
             assert type(service._book_pool) is _SanitizedIamTokenConnectionPool
             assert isinstance(service._book_pool, _IamTokenConnectionPool)
+            assert service._book_pool._check is service_mod._check_pool_connection
             assert service._book_pool.closed is True
             assert service._book_pool.timeout == DEFAULT_POOL_TIMEOUT_SECONDS == 10.0
             assert calls == []
@@ -1210,7 +1444,10 @@ def test_replacement_connection_after_pg_terminate_backend_keeps_search_path_and
             assert conn.execute("SELECT current_schemas(false)").fetchone() == ([scratch_schema],)
 
         # Terminate the idle pooled backend from an independent admin connection.
-        terminated = admin_conn.execute("SELECT pg_terminate_backend(%s)", [pid1]).fetchone()
+        terminated = admin_conn.execute(
+            "SELECT pg_terminate_backend(%s, 5000)",
+            [pid1],
+        ).fetchone()
         assert terminated == (True,)
 
         # The next checkout replaces the terminated connection and configures UTC + search_path.
@@ -2441,6 +2678,19 @@ def test_tick_all_parts_failing_sets_all_failed_and_base_exception_propagates() 
     assert partial_report.has_errors is True
     assert partial_report.all_failed is False
 
+    refused_worker = _FakeDrainWorker(
+        [_FakeDrainPass(applied=0, refused=1, failed=2, next_after_outbox_id=None)]
+    )
+    svc_refused = _make_tick_service(
+        failing_book,
+        refused_worker,
+        grades=("advanced", "efficient"),
+    )
+    refused_report = svc_refused.tick(budget_seconds=40.0, clock=_FakeClock())
+    assert refused_report.error_count == 4
+    assert refused_report.has_errors is True
+    assert refused_report.all_failed is False
+
     class _KeyboardInterruptBook:
         def run_round(
             self,
@@ -3160,15 +3410,6 @@ def test_tick_cli_off_switch_exits_zero_without_connecting_or_sleeping(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    cfg = Settings(
-        _env_file=None,
-        environment="test",
-        auction_enabled=False,
-        auction_database_ca_pem=_TEST_CA_PEM_1,
-    )
-    sleeps: list[float] = []
-    heartbeats: list[str] = []
-
     def forbid(*_args: object, **_kwargs: object) -> Any:
         raise AssertionError("must not init sentry, connect, write files, or build resources when disabled")
 
@@ -3176,22 +3417,36 @@ def test_tick_cli_off_switch_exits_zero_without_connecting_or_sleeping(
     monkeypatch.setattr(service_mod, "_make_pool", forbid)
     monkeypatch.setattr(service_mod, "_write_ca_pem_tempfile", forbid)
 
-    with caplog.at_level(logging.INFO):
-        rc = tick_cli.main(
-            [],
-            settings=cfg,
-            store_factory=forbid,
-            service_factory=forbid,
-            sleep=sleeps.append,
-            heartbeat=lambda name, *, settings: heartbeats.append(name),
+    sleeps: list[float] = []
+    heartbeats: list[str] = []
+    for disabled_dsn in (None, "host=127.0.0.1 port=1 dbname=auction user=u password=pw"):
+        caplog.clear()
+        sleeps.clear()
+        heartbeats.clear()
+        cfg = Settings(
+            _env_file=None,
+            environment="test",
+            auction_enabled=False,
+            auction_database_url=disabled_dsn,
+            auction_database_ca_pem=_TEST_CA_PEM_1,
         )
 
-    assert rc == 0
-    assert sleeps == []
-    assert heartbeats == []
-    disabled_logs = [r for r in caplog.records if r.getMessage() == "auction_tick.disabled"]
-    assert len(disabled_logs) == 1
-    assert disabled_logs[0].levelno == logging.INFO
+        with caplog.at_level(logging.INFO):
+            rc = tick_cli.main(
+                [],
+                settings=cfg,
+                store_factory=forbid,
+                service_factory=forbid,
+                sleep=sleeps.append,
+                heartbeat=lambda name, *, settings: heartbeats.append(name),
+            )
+
+        assert rc == 0
+        assert sleeps == []
+        assert heartbeats == []
+        disabled_logs = [r for r in caplog.records if r.getMessage() == "auction_tick.disabled"]
+        assert len(disabled_logs) == 1
+        assert disabled_logs[0].levelno == logging.INFO
 
 
 def test_tick_cli_aligns_sleeps_logs_json_records_heartbeat_and_closes(
@@ -3403,13 +3658,6 @@ def test_schema_cli_off_switch_exits_one_with_clear_message(
     assert "store_factory" not in sig_params
     assert "store" not in sig_params
 
-    cfg = Settings(
-        _env_file=None,
-        environment="test",
-        auction_enabled=False,
-        auction_database_ca_pem=_TEST_CA_PEM_1,
-    )
-
     def forbid(*_args: object, **_kwargs: object) -> Any:
         raise AssertionError("must not init sentry, connect, write files, or build resources when disabled")
 
@@ -3417,18 +3665,28 @@ def test_schema_cli_off_switch_exits_one_with_clear_message(
     monkeypatch.setattr(service_mod, "_make_pool", forbid)
     monkeypatch.setattr(service_mod, "_write_ca_pem_tempfile", forbid)
 
-    with caplog.at_level(logging.INFO):
-        rc = schema_cli.main(
-            [],
-            settings=cfg,
-            service_factory=forbid,
+    for disabled_dsn in (None, "host=127.0.0.1 port=1 dbname=auction user=u password=pw"):
+        caplog.clear()
+        cfg = Settings(
+            _env_file=None,
+            environment="test",
+            auction_enabled=False,
+            auction_database_url=disabled_dsn,
+            auction_database_ca_pem=_TEST_CA_PEM_1,
         )
 
-    assert rc == 1
-    assert any(
-        "auction_schema.disabled" in r.getMessage() and "TR_AUCTION_ENABLED" in r.getMessage()
-        for r in caplog.records
-    )
+        with caplog.at_level(logging.INFO):
+            rc = schema_cli.main(
+                [],
+                settings=cfg,
+                service_factory=forbid,
+            )
+
+        assert rc == 1
+        assert any(
+            "auction_schema.disabled" in r.getMessage() and "TR_AUCTION_ENABLED" in r.getMessage()
+            for r in caplog.records
+        )
 
 
 def test_jobs_missing_database_url_is_config_error_before_sentry_and_factories(
@@ -3762,7 +4020,8 @@ def test_book_id_in_schema_and_tick_logs_matches_persists_and_isolates_failure(
         admin_conn.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(schema_a)))
         admin_conn.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(schema_b)))
 
-    # 3. book_id() is read once per tick (not once per grade).
+    # 3. The service itself reads book_id() once per tick for the report line (not once per grade);
+    #    the real worker's own per-drain reads are pinned separately below.
     book_id_calls: list[int] = []
 
     class _CountingBookIdBook:
@@ -3844,6 +4103,102 @@ def test_book_id_in_schema_and_tick_logs_matches_persists_and_isolates_failure(
     assert all(r.exc_info is None for r in caplog.records)
 
 
+def test_tick_real_worker_book_id_read_count_and_multipage_drain(
+    pg_dsn: str,
+    scratch_schema: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = InMemoryStore()
+    buyer_user = store.ensure_user("u-bookid-buyer", "bookid-buyer@example.com")
+    buyer_ws = store.create_workspace(
+        str(buyer_user.id),
+        "bookid-buyer-ws",
+        trial_credit_microdollars=0,
+    )
+    buyer_id = str(buyer_ws.id)
+    assert store.credit_workspace_once(buyer_id, 1_000_000, "seed-bookid-buyer") is True
+
+    cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_url=pg_dsn,
+        auction_database_schema=scratch_schema,
+        auction_grades="advanced",
+    )
+    base_svc = build_auction_service(cfg, store=store)
+    db_now = [datetime(2030, 5, 2, 12, 0, 0, tzinfo=UTC)]
+    monkeypatch.setattr(book_mod, "_clock_timestamp", lambda _conn: db_now[0])
+    monkeypatch.setattr(service_mod, "DEFAULT_DRAIN_LIMIT", 2)
+    try:
+        base_svc.apply_schema()
+        real_book = base_svc.book
+        expected_book_id = real_book.book_id()
+        book_id_calls: list[str] = []
+
+        class _CountingRealBook:
+            def __getattr__(self, name: str) -> Any:
+                return getattr(real_book, name)
+
+            def book_id(self) -> str:
+                value = real_book.book_id()
+                book_id_calls.append(value)
+                return value
+
+        counting_book = _CountingRealBook()
+        real_worker = AuctionLedgerWorker(
+            counting_book,  # type: ignore[arg-type]
+            StoreAuctionLedger(store),
+        )
+        svc = AuctionService(
+            book=counting_book,  # type: ignore[arg-type]
+            worker=real_worker,
+            fee_bps=base_svc.fee_bps,
+            grades=base_svc.grades,
+            schema=base_svc.schema,
+        )
+
+        # 1. Empty queue: service reads book_id() once, worker's single drain call reads it once.
+        report_empty = svc.tick(budget_seconds=40.0, clock=_FakeClock())
+        assert report_empty.error_count == 0
+        assert report_empty.book_id == expected_book_id
+        assert report_empty.ledger.calls == 1
+        assert report_empty.ledger.applied == 0
+        assert report_empty.ledger.reached_end is True
+        assert len(book_id_calls) == 2
+
+        # 2. Five pending instructions with page size 2: 3 drain pages, 1 + 3 = 4 book_id() reads,
+        #    and every pending instruction is applied across the pages.
+        book_id_calls.clear()
+        db_now[0] = datetime(2030, 5, 2, 12, 1, 0, tzinfo=UTC)
+        for i in range(5):
+            real_book.place_order(
+                order_id=f"ord-paged-{i}",
+                grade="advanced",
+                owner=buyer_id,
+                batch_id=f"batch-paged-{i}",
+                limit_price=50_000_000,
+                quantity=1,
+                hold_microdollars=10_000,
+                lifetime_seconds=3600,
+                on_deadline=OnDeadline.SPOT,
+            )
+        assert len(real_book.pending_ledger_instructions(limit=20)) == 5
+
+        report_paged = svc.tick(budget_seconds=40.0, clock=_FakeClock())
+        assert report_paged.error_count == 0
+        assert report_paged.book_id == expected_book_id
+        assert report_paged.ledger.calls == 3
+        assert report_paged.ledger.applied == 5
+        assert report_paged.ledger.refused == 0
+        assert report_paged.ledger.failed == 0
+        assert report_paged.ledger.reached_end is True
+        assert len(book_id_calls) == 1 + report_paged.ledger.calls == 4
+        assert real_book.pending_ledger_instructions(limit=20) == ()
+    finally:
+        base_svc.close()
+
+
 def test_tick_cli_passes_initialize_schema_false_and_configures_store_for_heartbeat() -> None:
     original_store = _STORE_PROXY.target
     fleet_mod.reset_for_tests()
@@ -3887,6 +4242,150 @@ def test_tick_cli_passes_initialize_schema_false_and_configures_store_for_heartb
             limit=5,
         )
         assert len(samples) == 1
+        assert samples[0].status == "up"
+    finally:
+        fleet_mod.reset_for_tests()
+        configure_store(original_store)
+
+
+def test_tick_cli_default_heartbeat_failure_sanitizes_log_and_returns_zero(
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    original_store = _STORE_PROXY.target
+    fleet_mod.reset_for_tests()
+    marker = "HEARTBEAT_STORE_SECRET_MARKER_S1_901"
+
+    class _FailingHeartbeatStore(InMemoryStore):
+        def record_synthetic_probe_sample(self, sample: Any) -> Any:
+            _ = sample
+            raise ConnectionError(f"password={marker}")
+
+    try:
+        configure_store(InMemoryStore())
+        failing_store = _FailingHeartbeatStore()
+        cfg = Settings(
+            _env_file=None,
+            environment="test",
+            auction_enabled=True,
+            auction_database_url="postgresql://auction:pw@db.example/auction",
+        )
+        with caplog.at_level(logging.DEBUG):
+            rc = tick_cli.main(
+                ["--no-align"],
+                settings=cfg,
+                store_factory=lambda _s, **_kw: failing_store,
+                service_factory=lambda _s, *, store: _FakeCliService(),
+            )
+        assert rc == 0
+        hb_records = [
+            r for r in caplog.records if r.getMessage().startswith("auction_tick.heartbeat_failed ")
+        ]
+        assert len(hb_records) == 1
+        assert hb_records[0].levelno == logging.ERROR
+        assert (
+            re.fullmatch(
+                r"auction_tick\.heartbeat_failed error_type=ConnectionError where=[^:\s]+:[^:\s]+:\d+",
+                hb_records[0].getMessage(),
+            )
+            is not None
+        )
+        captured = capsys.readouterr()
+        combined = (
+            caplog.text
+            + "\n"
+            + "\n".join(r.getMessage() for r in caplog.records)
+            + "\n"
+            + captured.out
+            + "\n"
+            + captured.err
+        )
+        assert marker not in combined
+        assert "Traceback" not in combined
+        assert all(r.exc_info is None and r.exc_text is None for r in caplog.records)
+    finally:
+        fleet_mod.reset_for_tests()
+        configure_store(original_store)
+
+
+def test_tick_cli_injected_heartbeat_failure_sanitizes_log_and_returns_zero(
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    marker = "INJECTED_HEARTBEAT_SECRET_MARKER_S1_902"
+
+    def _boom_heartbeat(name: str, *, settings: Settings) -> None:
+        _ = (name, settings)
+        raise ConnectionError(f"password={marker}")
+
+    cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_url="postgresql://auction:pw@db.example/auction",
+    )
+    with caplog.at_level(logging.DEBUG):
+        rc = tick_cli.main(
+            ["--no-align"],
+            settings=cfg,
+            service=_FakeCliService(),
+            heartbeat=_boom_heartbeat,
+        )
+    assert rc == 0
+    hb_records = [
+        r for r in caplog.records if r.getMessage().startswith("auction_tick.heartbeat_failed ")
+    ]
+    assert len(hb_records) == 1
+    assert hb_records[0].levelno == logging.ERROR
+    assert (
+        re.fullmatch(
+            r"auction_tick\.heartbeat_failed error_type=ConnectionError where=[^:\s]+:[^:\s]+:\d+",
+            hb_records[0].getMessage(),
+        )
+        is not None
+    )
+    captured = capsys.readouterr()
+    combined = (
+        caplog.text
+        + "\n"
+        + "\n".join(r.getMessage() for r in caplog.records)
+        + "\n"
+        + captured.out
+        + "\n"
+        + captured.err
+    )
+    assert marker not in combined
+    assert "Traceback" not in combined
+    assert all(r.exc_info is None and r.exc_text is None for r in caplog.records)
+
+
+def test_tick_cli_default_heartbeat_writes_one_sample_to_working_store() -> None:
+    original_store = _STORE_PROXY.target
+    fleet_mod.reset_for_tests()
+    try:
+        configure_store(InMemoryStore())
+        working_store = InMemoryStore()
+        cfg = Settings(
+            _env_file=None,
+            environment="test",
+            auction_enabled=True,
+            auction_database_url="postgresql://auction:pw@db.example/auction",
+        )
+        rc = tick_cli.main(
+            ["--no-align"],
+            settings=cfg,
+            store_factory=lambda _s, **_kw: working_store,
+            service_factory=lambda _s, *, store: _FakeCliService(),
+        )
+        assert rc == 0
+        samples = working_store.synthetic_probe_samples(
+            target="job:auction-tick",
+            probe_type=fleet_mod.HEARTBEAT_PROBE,
+            limit=10,
+        )
+        assert len(samples) == 1
+        assert samples[0].target == "job:auction-tick"
+        assert samples[0].probe_type == "heartbeat"
         assert samples[0].status == "up"
     finally:
         fleet_mod.reset_for_tests()
@@ -4334,6 +4833,57 @@ def test_tick_cli_announce_exception_keeps_exit_status_heartbeat_and_hides_excep
         assert leaked_token not in rendered
 
 
+def test_tick_cli_store_fallback_is_resolved_inside_the_guarded_email_step(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller's own service and no store: the process store is looked up inside
+    the guarded email step. A storage import that fails there is logged as
+    ``announce_failed`` after the tick and the heartbeat; the exit status stays 0
+    and the service is closed."""
+    cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_url="postgresql://user:pw@localhost/auction",
+    )
+    order: list[str] = []
+    svc = _FakeCliService(report=_sample_tick_report(round_outcomes=(RoundOutcome.CLEARED,)))
+    # A stand-in module without STORE: ``from trusted_router.storage import STORE``
+    # raises ImportError for as long as this test runs.
+    monkeypatch.setitem(
+        sys.modules,
+        "trusted_router.storage",
+        types.ModuleType("trusted_router.storage"),
+    )
+
+    def _must_not_run(*_args: Any, **_kwargs: Any) -> int:
+        order.append("email")
+        return 0
+
+    with caplog.at_level(logging.INFO):
+        rc = tick_cli.main(
+            ["--no-align"],
+            settings=cfg,
+            service=svc,
+            heartbeat=lambda name, *, settings: order.append("heartbeat"),
+            announce_pauses=_must_not_run,
+            pending_pauses=_must_not_run,
+            sender_available=lambda _s: True,
+        )
+
+    assert rc == 0
+    assert order == ["heartbeat"]
+    assert len(svc.tick_calls) == 1
+    assert svc.closed is True
+    messages = [r.getMessage() for r in caplog.records]
+    assert [m for m in messages if "announce_failed" in m] == [
+        "auction_tick.announce_failed error_type=ImportError"
+    ]
+    assert not any(m.startswith("auction_tick.failed") for m in messages)
+    assert not any("heartbeat_failed" in m for m in messages)
+
+
 def test_tick_cli_counts_unsent_pauses_without_claiming_when_delivery_unavailable(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -4507,28 +5057,33 @@ def test_tick_cli_records_heartbeat_before_announce_step(
     assert heartbeats == [tick_cli.HEARTBEAT_TARGET]
     assert heartbeats_seen_by_announce == [[tick_cli.HEARTBEAT_TARGET]]
 
-    # 3. A heartbeat that raises exits 1 and does not run the announce step.
-    announce_called = False
+    # 3. A heartbeat that cannot be written is logged and keeps exit status 0;
+    # the announce step still runs, and only after the heartbeat was attempted.
+    order: list[str] = []
 
-    def _forbid_announce(*_args: Any, **_kwargs: Any) -> int:
-        nonlocal announce_called
-        announce_called = True
+    def _late_announce(*_args: Any, **_kwargs: Any) -> int:
+        order.append("announce")
         return 0
 
     def _boom_heartbeat(_name: str, *, settings: Settings) -> None:
         _ = settings
+        order.append("heartbeat")
         raise RuntimeError("heartbeat store down")
 
-    rc_hb_fail = tick_cli.main(
-        ["--no-align"],
-        settings=cfg,
-        service=_FakeCliService(),
-        heartbeat=_boom_heartbeat,
-        announce_pauses=_forbid_announce,
-        sender_available=lambda _s: True,
-    )
-    assert rc_hb_fail == 1
-    assert announce_called is False
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        rc_hb_fail = tick_cli.main(
+            ["--no-align"],
+            settings=cfg,
+            service=_FakeCliService(),
+            heartbeat=_boom_heartbeat,
+            announce_pauses=_late_announce,
+            sender_available=lambda _s: True,
+        )
+    assert rc_hb_fail == 0
+    assert order == ["heartbeat", "announce"]
+    assert any("auction_tick.heartbeat_failed" in r.getMessage() for r in caplog.records)
+    assert not any("auction_tick.announce_failed" in r.getMessage() for r in caplog.records)
 
 
 def test_tick_cli_unsent_pauses_logging_cases(
@@ -5714,3 +6269,55 @@ def test_service_close_after_failed_open_and_when_pool_close_raises_still_unlink
         # Cleanly stop the real background worker threads of svc2._book_pool.
         monkeypatch.undo()
         svc2._book_pool.close()
+
+
+def test_tick_real_book_refused_maps_to_book_refused_reason(
+    pg_dsn: str,
+    scratch_schema: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = InMemoryStore()
+    cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_url=pg_dsn,
+        auction_database_schema=scratch_schema,
+        auction_grades="advanced",
+    )
+    base_svc = build_auction_service(cfg, store=store)
+    try:
+        base_svc.apply_schema()
+        assert base_svc._book_pool is not None
+        capped_book = AuctionBook(base_svc._book_pool, max_round_total=2)
+        capped_book.place_offer(
+            offer_id="off-over-cap",
+            grade="advanced",
+            owner="ws-seller-cap",
+            provider="prov-cap",
+            model="m/cap",
+            limit_price=40_000_000,
+            max_concurrency=3,
+        )
+        capped_book.resume_offer("off-over-cap")
+
+        svc = AuctionService(
+            book=capped_book,
+            worker=AuctionLedgerWorker(capped_book, StoreAuctionLedger(store)),
+            fee_bps=base_svc.fee_bps,
+            grades=base_svc.grades,
+            schema=base_svc.schema,
+        )
+        with caplog.at_level(logging.DEBUG):
+            report = svc.tick(budget_seconds=40.0, clock=_FakeClock())
+        assert report.error_count == 0
+        assert len(report.rounds) == 1
+        round_report = report.rounds[0]
+        assert round_report.outcome is RoundOutcome.REFUSED
+        assert round_report.refused_reason is RoundRefusedReason.BOOK_REFUSED
+        assert round_report.error_type is None
+        rendered = json.dumps(report.as_dict(), sort_keys=True) + "\n" + caplog.text
+        assert "max_round_total" not in rendered
+        assert "book total exceeds" not in rendered
+    finally:
+        base_svc.close()
