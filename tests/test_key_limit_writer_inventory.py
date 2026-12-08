@@ -3688,6 +3688,17 @@ def test_a_name_that_is_another_scopes_is_followed(source: str) -> None:
     assert "UPDATE tr_key_limit" in _renderings("", source)
 
 
+def test_a_value_of_two_names_is_followed(tmp_path: Path) -> None:
+    """The reviewer's: self.a = self.b = a is the name a again, and is b too.
+    Read through b, it shows whether it is being rendered already, so cut at
+    once it would lose the UPDATE of a table not known."""
+    source = ("a = 'two words'\n"
+              "def seed(self):\n    self.a = self.b = a\n"
+              "    self.a = 'UPDATE ' + [self.b][0] + ' SET day_limit_micro=1'\n"
+              "def reader(self):\n    return self.a + ''\n")
+    assert ("sql.dynamic", "reader") in _scan_sample(tmp_path, "probe_two_names.py", source)
+
+
 def test_too_many_ways_through_a_cycle_fail_and_say_where(monkeypatch: pytest.MonkeyPatch) -> None:
     """Names bound to each other in n ways take 2**n renderings: the scan
     fails at a bound, naming the place, rather than run into a time limit."""
@@ -3703,16 +3714,22 @@ def test_too_many_ways_through_a_cycle_fail_and_say_where(monkeypatch: pytest.Mo
 def test_a_rendering_that_met_a_cycle_is_reused_only_where_it_is_the_same() -> None:
     """Random names bound to each other, in cycles mostly: every expression
     renders as it does with nothing kept that met a cycle and every name
-    followed to itself, in any order of asking."""
+    followed to itself, in any order of asking. (The programs which that
+    takes too long for are left out: the reason for keeping any.)"""
     import ast
     import random
 
     from tests.key_limit_writers import UNKNOWN, _bounded, _Index, _Module
 
+    class _TooLong(Exception):
+        pass
+
     class _NothingKept(_Module):
         """Renders again whatever met a cycle, and follows a name to itself."""
 
-        def _same_name(self, node: ast.Name | ast.Attribute, value: ast.AST, bound: list[ast.AST]) -> bool:
+        steps = 0
+
+        def _same_name(self, value: ast.AST, bound: list[ast.AST]) -> bool:
             return False
 
         def texts(self, node: ast.AST, seen: frozenset[int] = frozenset()) -> list[str]:
@@ -3722,6 +3739,9 @@ def test_a_rendering_that_met_a_cycle_is_reused_only_where_it_is_the_same() -> N
             if key in self._rendering:
                 self._met.add(key)
                 return [UNKNOWN]
+            self.steps += 1
+            if self.steps > 3000:
+                raise _TooLong
             outer, self._met = self._met, set()
             self._rendering.add(key)
             try:
@@ -3734,24 +3754,45 @@ def test_a_rendering_that_met_a_cycle_is_reused_only_where_it_is_the_same() -> N
             self._met |= met
             return result
 
-    forms = ("'{i}'", "{a}", "{a} + '{i}'", "'{i}' + {a}", "{a} if flag else {b}", "f'{{{a}}}-{{{b}}}'", "{a}.strip()",
-             "'x{i}'.replace('x', {a})", "'%s{i}' % {a}", "[{a}, {b}][0]", "{a}.title()", "'{i}'.join(({a}, {b}))")
-    reused = 0
-    for seed in range(400):
+    values = ("'{i} w'", "{a}", "{a}", "{a} + '{i}'", "'{i}' + {a}", "{a} if flag else {b}", "f'{{{a}}}-{{{b}}}'",
+              "{a}.strip()", "'x{i}'.replace('x', {a})", "'%s{i}' % {a}", "[{a}, {b}][0]", "{a}.title()",
+              "'{i}'.join(({a}, {b}))", "o.{a}", "[o.{a}][0]", "({a} := {b})")
+    targets = ("{a} = ", "{a} = ", "o.{a} = ", "o.{a} = o.{b} = ", "{a} = {b} = ", "{a} += ", "o.{a} += ", "{a}: T = ")
+    reused = cut_at_once = compared = 0
+    for seed in range(600):
         choose = random.Random(seed)  # noqa: S311 (a test's shapes)
-        names = [f"n{i}" for i in range(choose.randint(2, 5))]
-        source = "".join(
-            f"{name} = {choose.choice(forms).format(a=choose.choice(names), b=choose.choice(names), i=i)}\n"
-            for i, name in enumerate(names * 2))
-        tree = ast.parse(source)
-        index = _Index([tree])
-        kept = _Module(Path("probe_cycles.py"), tree, index)
-        plain = _NothingKept(Path("probe_cycles.py"), tree, index)
-        nodes = [node for node in ast.walk(tree) if isinstance(node, ast.expr)]
-        choose.shuffle(nodes)
-        for node in nodes:
-            assert kept.texts(node) == plain.texts(node), (seed, source, ast.unparse(node))
-        reused += bool(kept._cut_texts)
+        names = [f"n{i}" for i in range(choose.randint(1, 3))]
+
+        def some(forms: tuple[str, ...], i: int, choose: random.Random = choose, names: list[str] = names) -> str:
+            return choose.choice(forms).format(a=choose.choice(names), b=choose.choice(names), i=i)
+
+        lines = [some(targets, i) + some(values, i) for i in range(choose.randint(2, 5))]
+        # Its own name again, which every second program is given some of.
+        lines += [f"o.{name} = {choose.choice((name, 'p.' + name))}" for name in names for _ in range(2) if seed % 2]
+        choose.shuffle(lines)
+        split = choose.randint(0, len(lines))
+        # Some in a function of another module, where the names are the parameter or a local.
+        inner = "".join(f"    {line}\n" for line in lines[split:] if ": T" not in line)
+        sources = ["\n".join(lines[:split]) + "\n",
+                   f"def f(o{choose.choice(['', ', ' + names[0]])}):\n    pass\n{inner}"]
+        trees = [ast.parse(source) for source in sources]
+        index = _Index(trees)
+        for tree in trees:
+            kept = _Module(Path("probe_cycles.py"), tree, index)
+            plain = _NothingKept(Path("probe_cycles.py"), tree, index)
+            nodes = [node for one in trees for node in ast.walk(one) if isinstance(node, ast.expr)]
+            choose.shuffle(nodes)
+            try:
+                expected = [plain.texts(node) for node in nodes]
+            except _TooLong:
+                continue
+            for node, texts in zip(nodes, expected, strict=True):
+                assert kept.texts(node) == texts, (seed, sources, ast.unparse(node))
+            compared += 1
+            reused += bool(kept._cut_texts)
+            cut_at_once += any(kept._again.values())
+    assert compared > 900, "too many of the programs take too long"
+    assert cut_at_once > 200, "the shapes hold no name that is itself again"
     assert reused > 200, "the shapes hold no cycles"
 
 

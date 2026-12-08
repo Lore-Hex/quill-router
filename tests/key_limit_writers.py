@@ -1822,6 +1822,8 @@ class _Module:
         #: of that was being rendered around them.
         self._cut_texts: dict[int, dict[frozenset[int], dict[frozenset[int], list[str]]]] = {}
         self._cut_count = 0
+        #: What each value that is the name it is given to may be (_same_name).
+        self._again: dict[int, list[ast.AST]] = {}
         self.callees: dict[int, set[str]] = {}
         #: The module's helpers that run a statement they are given, and
         #: those shown to only run it (clean_sinks).
@@ -2291,25 +2293,49 @@ class _Module:
                 return [UNKNOWN]
             through: list[str] = []
             for value in bound:
-                through.extend([UNKNOWN] if _is_unknown(value) or self._same_name(node, value, bound)
+                through.extend([UNKNOWN] if _is_unknown(value) or self._same_name(value, bound)
                                else self.texts(value))
             return through
         return [UNKNOWN]
 
-    def _same_name(self, node: ast.Name | ast.Attribute, value: ast.AST, bound: list[ast.AST]) -> bool:
+    def _same_name(self, value: ast.AST, bound: list[ast.AST]) -> bool:
         """Whether one of the values a name may be is that name again, read
         where it may be the same values (self.reason = reason, the two being
         one name in the index). It may then be nothing the name is not
         already, so it is a cycle to cut here: followed, each of n such lines
         in the repository leads to the others, and the paths are n!."""
-        name = node.id if isinstance(node, ast.Name) else node.attr
-        if isinstance(value, ast.Name) and value.id == name:
-            again = self.bindings(value, name) or []
-        elif isinstance(value, ast.Attribute) and value.attr == name:
-            again = self.index.globals.get(name) or []
-        else:
+        if not isinstance(value, (ast.Name, ast.Attribute)):
             return False
+        if id(value) not in self._again:
+            self._again[id(value)] = self._read_again(value)
+        again = self._again[id(value)]
         return len(again) == len(bound) and all(one is other for one, other in zip(again, bound, strict=True))
+
+    def _read_again(self, value: ast.Name | ast.Attribute) -> list[ast.AST]:
+        """What a value that is the name it is given to may be there: none
+        unless it is the whole of an assignment to that one name and no part
+        of another of the name's values. Reached in any other way (self.a =
+        self.b = a, a walrus, a += piece that reads it), whether it is being
+        rendered already shows in what reaches it, so it has to be
+        followed."""
+        tree = self.index.owner.get(id(value))
+        ids = self.ids if tree is None else self.index.identities[tree]
+        statement = ids.parents.get(id(value))
+        if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+            target: ast.expr = statement.targets[0]
+        elif isinstance(statement, ast.AnnAssign):
+            target = statement.target
+        else:
+            return []
+        name = value.id if isinstance(value, ast.Name) else value.attr
+        if name != (target.id if isinstance(target, ast.Name) else target.attr if isinstance(target, ast.Attribute)
+                    else None):
+            return []
+        again = (self.bindings(value, name) if isinstance(value, ast.Name) else self.index.globals.get(name)) or []
+        if any(part is value or isinstance(part, _Earlier)
+               for other in again if other is not value for part in ast.walk(other)):
+            return []
+        return again
 
     def _known(self, node: ast.AST) -> list[str] | None:
         """An argument's renderings when each is known in full; else None."""
