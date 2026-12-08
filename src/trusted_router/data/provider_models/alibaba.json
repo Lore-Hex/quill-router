@@ -2382,32 +2382,56 @@
       "unresolved_since": "2026-08-03"
     },
     {
-      "id": "qwen/qwen-image-3.0",
+      "id": "qwen/qwen-image-3",
       "upstream_id": "qwen-image-3.0",
       "display_name": "Qwen Image 3.0",
       "title": "qwen-image-3.0",
-      "model_type": "chat",
+      "model_type": "image",
       "endpoints": [
-        "chat/completions"
+        "images"
       ],
       "created": 1796739168,
-      "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-08-07"
+      "routable": true,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 24754
+      },
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
     },
     {
-      "id": "qwen/qwen-image-3.0-pro",
+      "id": "qwen/qwen-image-3-pro",
       "upstream_id": "qwen-image-3.0-pro",
       "display_name": "Qwen Image 3.0 Pro",
       "title": "qwen-image-3.0-pro",
-      "model_type": "chat",
+      "model_type": "image",
       "endpoints": [
-        "chat/completions"
+        "images"
       ],
       "created": 1796739168,
-      "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-08-07"
+      "routable": true,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 34380
+      },
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
     },
     {
       "id": "moonshotai/kimi-k3",
@@ -2516,14 +2540,26 @@
       "upstream_id": "qwen-image-2.1-pro",
       "display_name": "Qwen Image 2.1 Pro",
       "title": "qwen-image-2.1-pro",
-      "model_type": "chat",
+      "model_type": "image",
       "endpoints": [
-        "chat/completions"
+        "images"
       ],
       "created": 1796739168,
-      "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-09-27"
+      "routable": true,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 35333
+      },
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
     },
     {
       "id": "deepseek/deepseek-v4.1-flash-1017",
