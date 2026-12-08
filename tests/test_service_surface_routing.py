@@ -258,10 +258,11 @@ def test_internal_surface_route_inventory_matches_capability_audit() -> None:
 
 @pytest.mark.parametrize("surface", ["combined", "internal"])
 @pytest.mark.parametrize("prefix", ["", "/v1"])
+@pytest.mark.parametrize("target", ["workspaces/missing/abuse", "users/missing/access"])
 def test_operator_routes_are_mounted_only_with_a_configured_token(
-    surface: str, prefix: str
+    surface: str, prefix: str, target: str
 ) -> None:
-    path = f"{prefix}/internal/admin/workspaces/missing/abuse"
+    path = f"{prefix}/internal/admin/{target}"
     without_token = TestClient(
         create_app(
             Settings(

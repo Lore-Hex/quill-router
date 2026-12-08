@@ -1278,6 +1278,8 @@ class InMemoryStore:
         def write(kind: str, key: str, value: Any) -> None:
             if kind == USER_ACCESS_EVENT:
                 self.user_access_events[key] = value
+            else:
+                self.users[key] = value
 
         with self._lock:
             return apply_user_block(

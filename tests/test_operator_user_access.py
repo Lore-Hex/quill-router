@@ -190,17 +190,21 @@ def test_block_stops_that_persons_management_keys_alone(client: TestClient) -> N
     made = client.post("/v1/keys", headers=theirs, json={"name": "made", "management": True})
     assert made.status_code in {200, 201}, made.text
     made_by_theirs = {"authorization": f"Bearer {made.json()['key']}"}
+    # Approving an app by key, which checks the key on a path of its own.
+    consent = {
+        "callback_url": "https://app.example.com/cb",
+        "code_challenge": CHALLENGE,
+        "code_challenge_method": "S256",
+    }
     for headers in (theirs, made_by_theirs, others, ownerless):
         assert client.get("/v1/keys", headers=headers).status_code == 200
+        assert client.get("/v1/auth", headers=headers, params=consent).status_code == 200
 
     _block(prober.id)
     for headers in (theirs, made_by_theirs):
         for path in ("/v1/keys", "/v1/oauth/authorized-apps", "/v1/auth/session"):
             assert client.get(path, headers=headers).status_code == 401
-        # This one answers with its sign-in page, so no consent was made.
-        assert client.get(
-            "/v1/auth", headers=headers, params={"callback_url": "https://app.example.com/cb"}
-        ).status_code in {400, 401}
+        assert client.get("/v1/auth", headers=headers, params=consent).status_code == 401
     for headers in (others, ownerless):
         assert client.get("/v1/keys", headers=headers).status_code == 200
     # Their inference keys are for the workspace's own pause to stop.
@@ -288,6 +292,20 @@ def test_block_stops_an_app_sign_in_approved_before_it(client: TestClient) -> No
     _block(developer.id)
     _, token = exchange(approved)
     assert token.status_code == 400 and token.json()["error"] == "invalid_grant"
+    for path, params in (
+        ("/v1/auth", {"callback_url": REDIRECT}),
+        ("/v1/oauth/authorize", {"redirect_uri": REDIRECT, "response_type": "code"}),
+    ):
+        page = client.get(
+            path,
+            params={
+                **params,
+                "client_id": APP_ID,
+                "code_challenge": CHALLENGE,
+                "code_challenge_method": "S256",
+            },
+        )
+        assert page.status_code == 400 and "client_id is unknown or suspended" in page.text
     assert client.get("/v1/auth/userinfo", headers=delegated).status_code == 200
 
 

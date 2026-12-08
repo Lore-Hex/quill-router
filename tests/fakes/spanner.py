@@ -3757,7 +3757,7 @@ def _execute_sql(
                 "creator_record.id=JSON_VALUE(key_record.body, '$.creator_user_id')",
                 "API-key-auth-context creator join",
             )
-            creator = db.rows.get(("user", str(json.loads(api_key.body)["creator_user_id"])))
+            creator = db.rows.get(("user", json.loads(api_key.body).get("creator_user_id")))
             result.append(creator.body if creator is not None else None)
         return [result]
 

@@ -29,7 +29,7 @@ from trusted_router.money import (
     format_money_display,
     microdollars_to_decimal,
 )
-from trusted_router.oauth_app_policy import oauth_app_can_authorize
+from trusted_router.oauth_app_policy import oauth_app_can_authorize, oauth_app_owner_is_blocked
 from trusted_router.routes.helpers import enforce_rate_limit, json_body
 from trusted_router.schemas import CheckoutRequest
 from trusted_router.scopes import DEFAULT_DELEGATED_SCOPES, KNOWN_SCOPES, SCOPE_PROFILE
@@ -466,9 +466,10 @@ def _registered_oauth_app(params: dict[str, Any]) -> OAuthApp | None:
     if client_id is None:
         return None
     app = STORE.get_oauth_app(client_id)
-    if app is None or app.suspended:
+    owner = STORE.get_user(app.owner_user_id) if app is not None else None
+    if app is None or app.suspended or oauth_app_owner_is_blocked(owner):
         raise api_error(400, "client_id is unknown or suspended", ErrorType.BAD_REQUEST)
-    if not _oauth_app_is_available(app):
+    if not oauth_app_can_authorize(app, owner):
         raise api_error(
             403,
             "This app cannot be presented because its owner's verified name is "

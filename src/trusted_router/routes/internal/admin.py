@@ -154,8 +154,9 @@ def register(router: APIRouter) -> None:
     ) -> dict[str, Any]:
         """Block a person from signing in, or let them in again.
 
-        Their sessions stop working at once. Their workspaces and keys are not
-        touched: pause those with the abuse route.
+        Their sessions and management keys stop working at once, and the apps
+        they own take no new sign-ins. Their workspaces and inference keys are
+        not touched: pause those with the abuse route.
         """
         identity = _operator_identity(request, settings)
         body = await json_body(request)
