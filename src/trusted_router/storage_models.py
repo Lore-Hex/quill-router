@@ -1092,6 +1092,13 @@ class GatewayAuthorization:
             self.gateway_request_id = generation.gateway_request_id
 
 
+def authorization_is_synthetic(authorization: Any) -> bool:
+    """Whether our own synthetic monitor made the request: authorize puts this
+    tag on the monitor key's. A customer may set the same tag on their own."""
+    tags = getattr(authorization, "tags", None)
+    return isinstance(tags, dict) and tags.get("purpose") == "synthetic_monitoring"
+
+
 @dataclass(frozen=True)
 class TypedFinalizeResult:
     finalized: bool

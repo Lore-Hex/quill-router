@@ -41,10 +41,12 @@ def _audit_log(level: int, message: str, *args: Any) -> None:
 _ACTIVITY_REPAIR_MAX_AGE_SECONDS = 6 * 60 * 60
 _REAP_BURST_ALERT_THRESHOLD = 20
 # The counter of holds the reaper gave back at their expiry with nothing
-# booked: no settle and no refund came from the gateway for two hours.
-# infra/hold_release_alerts.tf reads this name, and a test holds the places
-# it is written equal.
+# booked: no settle and no refund came from the gateway for two hours. Those
+# tagged as our synthetic monitor's go under the second name, which no policy
+# reads. infra/hold_release_alerts.tf reads these names, and a test holds the
+# places they are written equal.
 _RELEASED_EXPIRED_METRIC = "gateway_hold_released_expired_total"
+_RELEASED_EXPIRED_SYNTHETIC_METRIC = "gateway_hold_released_expired_synthetic_total"
 
 # Wall-clock budget for the row loop, below the 300s Cloud Run / Cloud
 # Scheduler request deadline so a slow batch returns a partial result instead
@@ -212,7 +214,7 @@ def _count_released_holds(metric: str, count: int) -> None:
     """One line for each hold released with no terminal from the gateway,
     naming nothing but the counter: no workspace, key, authorization or
     amount. infra/hold_release_alerts.tf counts the lines and notifies on
-    them, and the settle drain worker's output boundary keeps a listed
+    customers', and the settle drain worker's output boundary keeps a listed
     counter's name (settle_drain_observability._COUNTED_METRICS). Each is
     nearly always a gateway that authorized and then sent no terminal.
 
@@ -226,12 +228,22 @@ def _count_released_holds(metric: str, count: int) -> None:
         return
 
 
-def _released_at_expiry(reap_result: ReapPassResult) -> int:
-    """The holds a reaper pass gave back with nothing booked. A stream the
-    reaper ended at its last heartbeat's snapshot is charged that snapshot:
-    it is not a release, and the reaper's own line counts it
-    (snapshot_bookings)."""
-    return max(0, int(reap_result.count) - int(reap_result.snapshot_bookings))
+def _released_at_expiry(reap_result: ReapPassResult) -> dict[str, int]:
+    """The holds a reaper pass gave back with nothing booked, by counter: those
+    tagged as our monitor's, and all others as customers'. A stream the reaper
+    ended at its last heartbeat's snapshot is charged that snapshot: it is not
+    a release, and the reaper's own line counts it (snapshot_bookings).
+
+    A count of the monitor's that is missing, not a whole number, or outside
+    the holds released reads as none, so every hold notifies."""
+    released = max(0, int(reap_result.count) - int(reap_result.snapshot_bookings))
+    synthetic = getattr(reap_result, "synthetic_refunded", 0)
+    if type(synthetic) is not int or not 0 <= synthetic <= released:
+        synthetic = 0
+    return {
+        _RELEASED_EXPIRED_METRIC: released - synthetic,
+        _RELEASED_EXPIRED_SYNTHETIC_METRIC: synthetic,
+    }
 
 
 def drain_settle_outbox(
@@ -346,8 +358,9 @@ def drain_settle_outbox(
     try:
         released_at_expiry = _released_at_expiry(reap_result)
     except Exception:  # noqa: BLE001
-        released_at_expiry = 0
-    _count_released_holds(_RELEASED_EXPIRED_METRIC, released_at_expiry)
+        released_at_expiry = {}
+    for metric, count in released_at_expiry.items():
+        _count_released_holds(metric, count)
 
     if deferred:
         logger.warning(

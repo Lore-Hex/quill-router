@@ -1,0 +1,58 @@
+[
+ [
+  "snapshot.execute_sql",
+  "SELECT COUNT(*) FROM tr_settle_outbox WHERE authorization_id=@aid AND status IN ('pending', 'dead')"
+ ],
+ [
+  "snapshot.execute_sql",
+  "SELECT reservation_id, authorization_id, credit_reserved_micro, key_reserved_micro FROM tr_reservation WHERE settled=false AND expires_at < @now AND NOT EXISTS (SELECT 1 FROM tr_settle_outbox o WHERE o.authorization_id = tr_reservation.authorization_id AND o.status IN ('pending', 'dead')) LIMIT @limit"
+ ],
+ [
+  "transaction.execute_sql",
+  "SELECT reservation_id, workspace_id, key_hash, ws_shard, credit_shard, key_shard, credit_reserved_micro, key_reserved_micro, hold_usage_type, settled_usage_type, actual_micro, authorization_id, settled, expires_at FROM tr_reservation WHERE reservation_id=@rid"
+ ],
+ [
+  "transaction.execute_sql",
+  "SELECT COUNT(*) FROM tr_settle_outbox WHERE authorization_id=@aid AND status IN ('pending', 'dead')"
+ ],
+ [
+  "transaction.execute_sql",
+  "SELECT authorization_id, workspace_id, key_hash, reservation_id, model_id, provider, usage_type, estimated_microdollars, settled, created_at, payload, idempotency_fingerprint, finalization_outcome, finalized_cost_microdollars, started_at, heartbeat_seq, heartbeat_at, heartbeat_hash, selected_endpoint_id, delivered_usage, pricing_snapshot, stage_d_boot_kid, invocation_nonce, gateway_request_id FROM tr_gateway_authorization WHERE authorization_id=@authorization_id"
+ ],
+ [
+  "transaction.execute_update",
+  "UPDATE tr_reservation SET settled=true, actual_micro=@actual, settled_usage_type=@sut, terminal_at=@terminal_at WHERE reservation_id=@rid AND settled=false AND expires_at < @reap_now"
+ ],
+ [
+  "transaction.execute_update",
+  "UPDATE tr_gateway_authorization SET settled=true, payload=TO_JSON_STRING(PARSE_JSON(CONCAT(SUBSTR(@payload,1,LENGTH(@payload)-1),IF(COALESCE(JSON_TYPE(IF(heartbeat_seq IS NULL,JSON_QUERY(PARSE_JSON(payload),'$.heartbeat_seq'),TO_JSON(heartbeat_seq))),'null')='null','',CONCAT(',\"heartbeat_seq\":',TO_JSON_STRING(IF(heartbeat_seq IS NULL,JSON_QUERY(PARSE_JSON(payload),'$.heartbeat_seq'),TO_JSON(heartbeat_seq))))),IF(COALESCE(JSON_TYPE(IF(heartbeat_at IS NULL,JSON_QUERY(PARSE_JSON(payload),'$.heartbeat_at'),TO_JSON(FORMAT_TIMESTAMP(IF(MOD(UNIX_MICROS(heartbeat_at),1000000)=0,'%Y-%m-%dT%H:%M:%SZ','%Y-%m-%dT%H:%M:%E6SZ'),heartbeat_at,'UTC')))),'null')='null','',CONCAT(',\"heartbeat_at\":',TO_JSON_STRING(IF(heartbeat_at IS NULL,JSON_QUERY(PARSE_JSON(payload),'$.heartbeat_at'),TO_JSON(FORMAT_TIMESTAMP(IF(MOD(UNIX_MICROS(heartbeat_at),1000000)=0,'%Y-%m-%dT%H:%M:%SZ','%Y-%m-%dT%H:%M:%E6SZ'),heartbeat_at,'UTC')))))),IF(COALESCE(JSON_TYPE(IF(heartbeat_hash IS NULL,JSON_QUERY(PARSE_JSON(payload),'$.heartbeat_hash'),TO_JSON(heartbeat_hash))),'null')='null','',CONCAT(',\"heartbeat_hash\":',TO_JSON_STRING(IF(heartbeat_hash IS NULL,JSON_QUERY(PARSE_JSON(payload),'$.heartbeat_hash'),TO_JSON(heartbeat_hash))))),IF(COALESCE(JSON_TYPE(IF(started_at IS NULL,JSON_QUERY(PARSE_JSON(payload),'$.started_at'),TO_JSON(FORMAT_TIMESTAMP(IF(MOD(UNIX_MICROS(started_at),1000000)=0,'%Y-%m-%dT%H:%M:%SZ','%Y-%m-%dT%H:%M:%E6SZ'),started_at,'UTC')))),'null')='null','',CONCAT(',\"started_at\":',TO_JSON_STRING(IF(started_at IS NULL,JSON_QUERY(PARSE_JSON(payload),'$.started_at'),TO_JSON(FORMAT_TIMESTAMP(IF(MOD(UNIX_MICROS(started_at),1000000)=0,'%Y-%m-%dT%H:%M:%SZ','%Y-%m-%dT%H:%M:%E6SZ'),started_at,'UTC')))))),IF(COALESCE(JSON_TYPE(IF(selected_endpoint_id IS NULL,JSON_QUERY(PARSE_JSON(payload),'$.selected_endpoint_id'),TO_JSON(selected_endpoint_id))),'null')='null','',CONCAT(',\"selected_endpoint_id\":',TO_JSON_STRING(IF(selected_endpoint_id IS NULL,JSON_QUERY(PARSE_JSON(payload),'$.selected_endpoint_id'),TO_JSON(selected_endpoint_id))))),IF(COALESCE(JSON_TYPE(IF(delivered_usage IS NULL,JSON_QUERY(PARSE_JSON(payload),'$.delivered_usage'),TO_JSON(delivered_usage))),'null')='null','',CONCAT(',\"delivered_usage\":',TO_JSON_STRING(IF(delivered_usage IS NULL,JSON_QUERY(PARSE_JSON(payload),'$.delivered_usage'),TO_JSON(delivered_usage))))),'}'))), finalization_outcome=@finalization_outcome, finalized_cost_microdollars=@finalized_cost_microdollars, gateway_request_id=@gateway_request_id WHERE authorization_id=@authorization_id AND settled=false"
+ ],
+ [
+  "transaction.execute_update",
+  "INSERT INTO tr_generation (generation_id, workspace_id, key_hash, created_at, terminal_at, payload) VALUES (@generation_id, @workspace_id, @key_hash, @created_at, @terminal_at, @payload)"
+ ],
+ [
+  "transaction.execute_update",
+  "UPDATE tr_reservation SET terminal_at=@terminal_at WHERE reservation_id=@rid AND settled=true AND terminal_at IS NULL AND NOT EXISTS (SELECT 1 FROM tr_settle_outbox o WHERE o.authorization_id = tr_reservation.authorization_id AND o.status IN ('pending', 'dead'))"
+ ],
+ [
+  "transaction.execute_update",
+  "UPDATE tr_gateway_authorization SET terminal_at=@terminal_at WHERE authorization_id=@authorization_id AND settled=true AND terminal_at IS NULL AND NOT EXISTS (SELECT 1 FROM tr_settle_outbox o WHERE o.authorization_id = tr_gateway_authorization.authorization_id AND o.status IN ('pending', 'dead'))"
+ ],
+ [
+  "transaction.execute_sql",
+  "@{LOCK_SCANNED_RANGES=EXCLUSIVE} UPDATE tr_credit_balance SET reserved = reserved - @hold, total_usage = total_usage + @actual WHERE workspace_id=@ws AND shard=@shard AND reserved >= @hold THEN RETURN total_credits - total_usage - reserved, COALESCE(in_debt, FALSE)"
+ ],
+ [
+  "transaction.execute_sql",
+  "SELECT workspace_id, event_id, kind, provider, amount_micro, original_payment_ref, adverse_ref, occurred_at, recorded_at, payment_amount_micro, currency, credited_micro, recovered_micro, provider_subtype, lifecycle_status, cumulative_refunded, recovery_target, debit_status, unrecovered_micro, provider_ordering_watermark FROM tr_trust_event WHERE workspace_id=@pk AND kind='payment' AND unrecovered_micro>0 ORDER BY occurred_at, event_id"
+ ],
+ [
+  "transaction.execute_update",
+  "@{LOCK_SCANNED_RANGES=EXCLUSIVE} UPDATE tr_key_limit SET reserved = reserved - @hold, usage = usage + @actual, day_usage = COALESCE(day_usage, 0) + @actual, week_usage = COALESCE(week_usage, 0) + @actual, month_usage = COALESCE(month_usage, 0) + @actual WHERE key_hash=@kh AND shard=@shard AND reserved >= @hold AND day_start IS NOT NULL AND day_start >= @day_floor AND week_start IS NOT NULL AND week_start >= @week_floor AND month_start IS NOT NULL AND month_start >= @month_floor"
+ ],
+ [
+  "transaction.execute_update",
+  "@{LOCK_SCANNED_RANGES=EXCLUSIVE} UPDATE tr_key_limit SET reserved = reserved - @hold, usage = usage + @actual, day_usage = IF(day_start IS NULL OR day_start < @day_floor, @actual, COALESCE(day_usage, 0) + @actual), day_start = IF(day_start IS NULL OR day_start < @day_floor, @day_floor, day_start), week_usage = IF(week_start IS NULL OR week_start < @week_floor, @actual, COALESCE(week_usage, 0) + @actual), week_start = IF(week_start IS NULL OR week_start < @week_floor, @week_floor, week_start), month_usage = IF(month_start IS NULL OR month_start < @month_floor, @actual, COALESCE(month_usage, 0) + @actual), month_start = IF(month_start IS NULL OR month_start < @month_floor, @month_floor, month_start) WHERE key_hash=@kh AND shard=@shard AND reserved >= @hold"
+ ]
+]

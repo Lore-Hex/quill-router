@@ -1562,6 +1562,16 @@ today; the policy notifies on them on purpose, since each is a hold a
 customer waited two hours for, and the count should fall to none as the
 gateway's exits are fixed.
 
+What is not notified: a hold whose authorization has the tag
+`purpose=synthetic_monitoring`. Our own synthetic monitor's calls carry it: no
+customer waited, and the monitor's own checks report a failed call. A customer
+who sets the same tag on their own calls silences the email for their own holds
+only. The drain writes a tagged hold as
+`metric=gateway_hold_released_expired_synthetic_total`, which the log-based
+metric `gateway_hold_release_expired_synthetic` counts and no alert reads;
+`gateway.reaped` and the burst alert count it as any other. A hold whose tag
+cannot be read is notified.
+
 What is counted: holds given back with nothing booked. A stream that had
 started (heartbeats on its row) and then lost its gateway is ended by the
 reaper at its last heartbeat's snapshot and charged that snapshot; it is not
@@ -1570,7 +1580,8 @@ counted here, and the reaper's own line says how many
 
 What to do: find the gateway exit. The line names no customer on purpose, so
 start from the class of the released rows, an aggregate over the last hour by
-the reservation's terminal index (never a table read):
+the reservation's terminal index (never a table read; tagged holds are in it
+too):
 
 ```bash
 gcloud spanner databases execute-sql trusted-router \

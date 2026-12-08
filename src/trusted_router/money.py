@@ -55,6 +55,32 @@ def check_auto_refill_settings(
         )
 
 
+# Movement kinds whose guarded debits may remember a refusal
+# (``Store.debit_workspace_guarded(..., remember_refusal=True)``). A remembered
+# refusal is a marker in the once-only namespace that payments, grants and
+# transfers share, and payment reconciliation reads a marker under one of a
+# payment's evidence ids (``stripe_checkout:...``, ``paypal_capture:...``,
+# ``x402:...``, a Stripe event id) as "credited". No payment, grant or
+# transfer forms an id that starts with a kind listed here and a colon. Add a
+# kind only if that holds for it too.
+REMEMBERED_REFUSAL_KINDS: frozenset[str] = frozenset({"auction_hold"})
+
+
+def require_remembered_refusal_id(event_id: str, kind: str) -> None:
+    """Check the kind and event id of a guarded debit that may remember a refusal.
+
+    ``kind`` must be one of ``REMEMBERED_REFUSAL_KINDS`` and ``event_id`` must
+    be ``<kind>:`` followed by at least one character. The kind is judged
+    first. Together the two rules keep remembered refusals inside id families
+    that no payment evidence uses.
+    """
+    if kind not in REMEMBERED_REFUSAL_KINDS:
+        raise ValueError("kind_cannot_remember_refusal")
+    prefix = f"{kind}:"
+    if not event_id.startswith(prefix) or len(event_id) == len(prefix):
+        raise ValueError("event_id_must_start_with_kind")
+
+
 def money_pair(name: str, microdollars: int) -> dict[str, object]:
     """Return both the float-dollar field and the integer-microdollars field
     for a money value, so response shapes don't have to repeat the conversion.
