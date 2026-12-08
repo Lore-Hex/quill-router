@@ -66,6 +66,11 @@ from trusted_router.token_auction.ledger import (
     StoreAuctionLedger,
 )
 from trusted_router.token_auction.pricing import MAX_INDEX_LEVEL
+from trusted_router.token_auction.usage import (
+    BuyerUsageRecorder,
+    GrantUsageLog,
+    PrepaidUsageStore,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +86,7 @@ __all__ = [
     "AuctionDrainWorker",
     "AuctionPoolConnectionError",
     "AuctionService",
+    "AuctionStore",
     "AuctionUnavailable",
     "DEFAULT_DRAIN_LIMIT",
     "DEFAULT_POOL_TIMEOUT_SECONDS",
@@ -178,6 +184,10 @@ def _innermost_frame_location(exc: BaseException) -> str:
     frame = tb.tb_frame
     filename = Path(frame.f_code.co_filename).name
     return f"{filename}:{frame.f_code.co_name}:{tb.tb_lineno}"
+
+
+class AuctionStore(CreditStore, PrepaidUsageStore, Protocol):
+    """Store surface required by ``build_auction_service``."""
 
 
 class DrainPassReport(Protocol):
@@ -619,6 +629,13 @@ class AuctionService:
     def worker(self) -> AuctionDrainWorker:
         self._ensure_pool_open()
         return self._worker
+
+    @property
+    def book_pool(self) -> ConnectionPool[Any]:
+        self._require_not_closed()
+        if self._book_pool is None:
+            raise AuctionUnavailable("token auction service has no exchange connection pool")
+        return self._book_pool
 
     def open(self) -> None:
         """Open the exchange connection pool. Idempotent; raises if closed."""
@@ -1244,7 +1261,7 @@ class AuctionService:
 def build_auction_service(
     settings: Settings,
     *,
-    store: CreditStore,
+    store: AuctionStore,
     token_provider: Callable[[], str] | None = None,
 ) -> AuctionService:
     """Construct an ``AuctionService`` with a lazy-opening exchange connection pool."""
@@ -1276,7 +1293,11 @@ def build_auction_service(
         worker: AuctionDrainWorker = (
             _UnavailableDrainWorker(store.error_type)
             if isinstance(store, _UnavailableCreditStore)
-            else AuctionLedgerWorker(book, StoreAuctionLedger(store))
+            else AuctionLedgerWorker(
+                book,
+                StoreAuctionLedger(store),
+                on_charge=BuyerUsageRecorder(book, GrantUsageLog(book_pool), store),
+            )
         )
         return AuctionService(
             book=book,

@@ -368,6 +368,66 @@ def parse_auction_grades(raw: str) -> tuple[str, ...]:
     return tuple(grades)
 
 
+_AUCTION_OVERLOAD_STATUS_ITEM_RE = re.compile(r"\A([0-9]+)(?:\s*-\s*([0-9]+))?\Z")
+
+
+def parse_auction_overload_statuses(raw: str) -> frozenset[int]:
+    """Parse ``TR_AUCTION_OVERLOAD_STATUSES`` into HTTP status codes (100..599).
+
+    Accepts comma-separated whole numbers and inclusive ranges ``A-B`` (spaces
+    around the dash allowed), dropping empty items between commas. Rejects
+    non-numeric items, reversed ranges, out-of-range codes, and values that
+    name no status code at all.
+    """
+    if not isinstance(raw, str):
+        raise ValueError("TR_AUCTION_OVERLOAD_STATUSES must be a comma-separated string")
+    statuses: set[int] = set()
+    for chunk in raw.split(","):
+        item = chunk.strip()
+        if not item:
+            continue
+        match = _AUCTION_OVERLOAD_STATUS_ITEM_RE.fullmatch(item)
+        if match is None:
+            raise ValueError(
+                "TR_AUCTION_OVERLOAD_STATUSES entries must be whole numbers or ranges "
+                f"'A-B'; got {item!r}"
+            )
+        lo = int(match.group(1))
+        hi = lo if match.group(2) is None else int(match.group(2))
+        if not (100 <= lo <= 599 and 100 <= hi <= 599):
+            raise ValueError(
+                f"TR_AUCTION_OVERLOAD_STATUSES codes must be between 100 and 599; got {item!r}"
+            )
+        if lo > hi:
+            raise ValueError(
+                f"TR_AUCTION_OVERLOAD_STATUSES range must have start <= end; got {item!r}"
+            )
+        statuses.update(range(lo, hi + 1))
+    if not statuses:
+        raise ValueError("TR_AUCTION_OVERLOAD_STATUSES must name at least one status code")
+    return frozenset(statuses)
+
+
+def parse_auction_allowed_workspaces(raw: str) -> frozenset[str]:
+    """Parse ``TR_AUCTION_ALLOWED_WORKSPACES`` into a set of workspace ids.
+
+    An empty (or whitespace-only) value returns the empty set, meaning every
+    workspace is allowed. A non-empty value that contains no workspace ids
+    after splitting on commas (for example ``","`` or ``" , "``) raises
+    ``ValueError`` so a misconfiguration cannot silently open Pool to everyone.
+    """
+    if not isinstance(raw, str):
+        raise ValueError("TR_AUCTION_ALLOWED_WORKSPACES must be a comma-separated string")
+    if not raw.strip():
+        return frozenset()
+    workspaces = frozenset(item.strip() for item in raw.split(",") if item.strip())
+    if not workspaces:
+        raise ValueError(
+            "TR_AUCTION_ALLOWED_WORKSPACES must name at least one workspace id when set"
+        )
+    return workspaces
+
+
 # Credential-bearing settings are owned by explicit process surfaces.  This
 # table is intentionally importable by the mutation-sensitive contract test:
 # adding a credential requires naming every process allowed to receive it.
@@ -661,6 +721,10 @@ class Settings(BaseSettings):
         le=AUCTION_MAX_OFFERED_GRANT_AGE_SECONDS,
     )
     auction_pool_max_size: int = Field(default=4, ge=1, le=50)
+    auction_overload_reports: int = Field(default=3, ge=1, le=1000)
+    auction_overload_window_seconds: int = Field(default=300, ge=1, le=86_400)
+    auction_overload_statuses: str = "401,402,403,404,408,429,500-599"
+    auction_allowed_workspaces: str = ""
     gcp_project_id: str = "quill-cloud-proxy"
     spanner_instance_id: str | None = None
     spanner_database_id: str | None = None
@@ -2386,6 +2450,8 @@ class Settings(BaseSettings):
     def validate_auction_settings(self) -> Settings:
         validate_auction_database_schema(self.auction_database_schema)
         parse_auction_grades(self.auction_grades)
+        parse_auction_overload_statuses(self.auction_overload_statuses)
+        parse_auction_allowed_workspaces(self.auction_allowed_workspaces)
         has_ca_pem = False
         if self.auction_database_ca_pem is not None and self.auction_database_ca_pem.strip():
             self.auction_database_ca_pem = validate_auction_ca_pem(self.auction_database_ca_pem)
@@ -3287,6 +3353,14 @@ class Settings(BaseSettings):
     @property
     def auction_grade_list(self) -> tuple[str, ...]:
         return parse_auction_grades(self.auction_grades)
+
+    @property
+    def auction_overload_status_set(self) -> frozenset[int]:
+        return parse_auction_overload_statuses(self.auction_overload_statuses)
+
+    @property
+    def auction_allowed_workspace_ids(self) -> frozenset[str]:
+        return parse_auction_allowed_workspaces(self.auction_allowed_workspaces)
 
     @property
     def ses_enabled(self) -> bool:

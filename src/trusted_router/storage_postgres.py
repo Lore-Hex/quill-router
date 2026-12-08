@@ -1744,6 +1744,29 @@ class PostgresStore(OperationalAnalyticsReads):
 
         return self._run_transaction(read)
 
+    def list_provider_access_for_provider(self, provider: str) -> list[ProviderAccessGrant]:
+        normalized_provider = normalize_provider_access_slug(provider)
+        known = {field.name for field in dataclasses.fields(ProviderAccessGrant)}
+
+        def read(conn: Any) -> list[ProviderAccessGrant]:
+            rows = conn.execute(
+                "SELECT body FROM tr_entities "
+                "WHERE kind = 'provider_access' "
+                "ORDER BY id",
+            ).fetchall()
+            grants: list[ProviderAccessGrant] = []
+            for row in rows:
+                data = json.loads(row[0]) if isinstance(row[0], str) else dict(row[0])
+                grant = ProviderAccessGrant(
+                    **{key: value for key, value in data.items() if key in known}
+                )
+                if grant.provider == normalized_provider:
+                    grants.append(grant)
+            grants.sort(key=lambda grant: grant.user_id)
+            return grants
+
+        return self._run_transaction(read)
+
     def revoke_provider_access(self, user_id: str, provider: str) -> bool:
         normalized_provider = normalize_provider_access_slug(provider)
         return bool(

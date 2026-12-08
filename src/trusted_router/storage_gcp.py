@@ -966,6 +966,23 @@ class SpannerStore(OperationalAnalyticsReads):
             prefix=f"{user_id}#",
         )
 
+    def list_provider_access_for_provider(self, provider: str) -> list[ProviderAccessGrant]:
+        """List every portal access grant for one provider, ordered by user id.
+
+        Reads the rows of one ``kind`` (the leading column of ``tr_entities``'s
+        primary key), of which there is one per person with portal access.
+        """
+        slug = normalize_provider_access_slug(provider)
+        grants = self._list_entities(
+            "provider_access",
+            cls=ProviderAccessGrant,
+            suffix=f"#{slug}",
+        )
+        return sorted(
+            (grant for grant in grants if grant.provider == slug),
+            key=lambda grant: grant.user_id,
+        )
+
     def revoke_provider_access(self, user_id: str, provider: str) -> bool:
         normalized_provider = normalize_provider_access_slug(provider)
         entity_id = f"{user_id}#{normalized_provider}"

@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -49,7 +50,7 @@ from trusted_router.config import (
     validate_auction_database_schema,
 )
 from trusted_router.content import token_index as real_token_index
-from trusted_router.storage import _STORE_PROXY, InMemoryStore, configure_store
+from trusted_router.storage import _STORE_PROXY, STORE, InMemoryStore, configure_store
 from trusted_router.storage_postgres import _IamTokenConnectionPool
 from trusted_router.synthetic import fleet as fleet_mod
 from trusted_router.synthetic.fleet import BUILTIN_HEARTBEAT_TARGETS
@@ -65,6 +66,11 @@ from trusted_router.token_auction.book import (
 )
 from trusted_router.token_auction.ledger import AuctionLedgerWorker, StoreAuctionLedger
 from trusted_router.token_auction.lifecycle import OnDeadline
+from trusted_router.token_auction.overload import (
+    DEFAULT_COUNTED_STATUSES,
+    OverloadWatch,
+    email_delivery_available,
+)
 from trusted_router.token_auction.pricing import (
     MAX_INDEX_LEVEL,
     order_hold_microdollars,
@@ -2842,6 +2848,7 @@ def test_tick_and_cli_with_real_worker_and_failing_credit_store(
                 settings=cfg,
                 service=wrapped_svc,
                 heartbeat=lambda name, *, settings: heartbeats_all_failed.append(name),
+                pending_pauses=lambda *_a, **_k: 0,
             )
         assert rc_all == 1
         assert heartbeats_all_failed == []
@@ -3392,6 +3399,7 @@ def test_tick_cli_main_alignment_cases_with_injected_clock_and_sleep(
         now=lambda: current_wall[0],
         sleep=_sleep,
         heartbeat=lambda name, *, settings: None,
+        pending_pauses=lambda *_a, **_k: 0,
     )
     assert rc == 0
     assert sleeps == pytest.approx(expected_sleeps)
@@ -3462,6 +3470,7 @@ def test_tick_cli_aligns_sleeps_logs_json_records_heartbeat_and_closes(
             now=lambda: datetime(2026, 12, 5, 11, 59, 57, 500_000, tzinfo=UTC),
             sleep=sleeps.append,
             heartbeat=lambda name, *, settings: heartbeats.append((name, settings)),
+            pending_pauses=lambda *_a, **_k: 0,
         )
 
     assert rc == 0
@@ -3496,6 +3505,7 @@ def test_tick_cli_no_align_skips_sleep() -> None:
         now=lambda: datetime(2026, 12, 5, 11, 59, 58, 0, tzinfo=UTC),
         sleep=sleeps.append,
         heartbeat=lambda name, *, settings: heartbeats.append(name),
+        pending_pauses=lambda *_a, **_k: 0,
     )
 
     assert rc == 0
@@ -3525,6 +3535,7 @@ def test_tick_cli_partial_failure_logs_error_records_heartbeat_and_exits_zero(
             settings=cfg,
             service=fake_service,
             heartbeat=lambda name, *, settings: heartbeats.append(name),
+            pending_pauses=lambda *_a, **_k: 0,
         )
 
     assert rc == 0
@@ -3558,6 +3569,7 @@ def test_tick_cli_total_failure_logs_error_and_exits_one(
             settings=cfg,
             service=fake_service,
             heartbeat=lambda name, *, settings: heartbeats.append(name),
+            pending_pauses=lambda *_a, **_k: 0,
         )
 
     assert rc == 1
@@ -3783,6 +3795,7 @@ def test_jobs_missing_database_url_is_config_error_before_sentry_and_factories(
             store=InMemoryStore(),
             service_factory=_tick_svc_factory,
             heartbeat=lambda name, *, settings: None,
+            pending_pauses=lambda *_a, **_k: 0,
         )
         == 0
     )
@@ -4218,6 +4231,7 @@ def test_tick_cli_passes_initialize_schema_false_and_configures_store_for_heartb
             settings=cfg,
             store_factory=_spy_store_factory,
             service_factory=_fake_service_factory,
+            pending_pauses=lambda *_a, **_k: 0,
         )
         assert rc == 0
         assert factory_kwargs == [{"initialize_schema": False}]
@@ -4533,6 +4547,7 @@ def test_tick_cli_isolates_credit_store_failure_runs_rounds_and_sweep_against_re
             store_factory=_failing_store_factory,
             service_factory=_failing_exchange_service_factory,
             heartbeat=lambda name, *, settings: heartbeats_all_fail.append(name),
+            pending_pauses=lambda *_a, **_k: 0,
         )
     assert rc_all == 1
     assert heartbeats_all_fail == []
@@ -4632,6 +4647,7 @@ def test_tick_cli_happy_path_never_prints_or_logs_dsn_or_iam_token(
                 store=InMemoryStore(),
                 service_factory=_real_build_with_fake_conn,
                 heartbeat=lambda name, *, settings: None,
+                pending_pauses=lambda *_a, **_k: 0,
             )
 
         assert rc == 0
@@ -4641,6 +4657,722 @@ def test_tick_cli_happy_path_never_prints_or_logs_dsn_or_iam_token(
         combined = captured.out + captured.err + caplog.text
         for secret in (dsn, dsn_pw, iam_tok):
             assert secret not in combined
+
+def test_tick_cli_runs_announce_step_after_success_partial_and_total_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_url="postgresql://user:pw@localhost/auction",
+    )
+
+    # 1. Successful tick with ready service and no store -> passes STORE proxy and logs pauses count.
+    announce_calls: list[tuple[Settings, Any, Any, float]] = []
+    heartbeats: list[str] = []
+
+    def _recording_announce(
+        settings: Settings,
+        service: Any,
+        *,
+        store: Any,
+        budget_seconds: float,
+    ) -> int:
+        announce_calls.append((settings, service, store, budget_seconds))
+        return 2
+
+    svc_ok = _FakeCliService(report=_sample_tick_report(round_outcomes=(RoundOutcome.CLEARED,)))
+    with caplog.at_level(logging.INFO):
+        rc_ok = tick_cli.main(
+            ["--no-align"],
+            settings=cfg,
+            service=svc_ok,
+            heartbeat=lambda name, *, settings: heartbeats.append(name),
+            announce_pauses=_recording_announce,
+            sender_available=lambda _s: True,
+        )
+    assert rc_ok == 0
+    assert heartbeats == ["job:auction-tick"]
+    assert announce_calls == [(cfg, svc_ok, STORE, tick_cli.ANNOUNCE_BUDGET_SECONDS)]
+    assert tick_cli.ANNOUNCE_BUDGET_SECONDS == 20.0
+    assert any(
+        r.levelno == logging.INFO and r.getMessage() == "auction_tick.announced pauses=2"
+        for r in caplog.records
+    )
+
+    # 2. Partial-failure tick with explicit store -> passes given store, runs step, exits 0 + heartbeat.
+    caplog.clear()
+    announce_calls.clear()
+    heartbeats.clear()
+    explicit_store = InMemoryStore()
+    svc_partial = _FakeCliService(
+        report=_sample_tick_report(round_outcomes=(RoundOutcome.ERROR, RoundOutcome.NO_TRADE))
+    )
+
+    def _zero_announce(
+        settings: Settings,
+        service: Any,
+        *,
+        store: Any,
+        budget_seconds: float,
+    ) -> int:
+        announce_calls.append((settings, service, store, budget_seconds))
+        return 0
+
+    with caplog.at_level(logging.INFO):
+        rc_partial = tick_cli.main(
+            ["--no-align"],
+            settings=cfg,
+            store=explicit_store,
+            service_factory=lambda _s, *, store: svc_partial,
+            heartbeat=lambda name, *, settings: heartbeats.append(name),
+            announce_pauses=_zero_announce,
+            sender_available=lambda _s: True,
+        )
+    assert rc_partial == 0
+    assert heartbeats == ["job:auction-tick"]
+    assert announce_calls == [(cfg, svc_partial, explicit_store, tick_cli.ANNOUNCE_BUDGET_SECONDS)]
+    assert not any("auction_tick.announced" in r.getMessage() for r in caplog.records)
+
+    # 3. Total-failure tick (report.all_failed) -> still runs announce step, exits 1, no heartbeat.
+    announce_calls.clear()
+    heartbeats.clear()
+    built_store = InMemoryStore()
+    svc_all_fail = _FakeCliService(
+        report=_sample_tick_report(
+            round_outcomes=(RoundOutcome.ERROR,),
+            sweep_error="OperationalError",
+            ledger_error="OperationalError",
+        )
+    )
+    rc_fail = tick_cli.main(
+        ["--no-align"],
+        settings=cfg,
+        store_factory=lambda _s, **_kw: built_store,
+        service_factory=lambda _s, *, store: svc_all_fail,
+        heartbeat=lambda name, *, settings: heartbeats.append(name),
+        announce_pauses=_zero_announce,
+        sender_available=lambda _s: True,
+    )
+    assert rc_fail == 1
+    assert heartbeats == []
+    assert announce_calls == [(cfg, svc_all_fail, built_store, tick_cli.ANNOUNCE_BUDGET_SECONDS)]
+
+
+def test_tick_cli_announce_exception_keeps_exit_status_heartbeat_and_hides_exception_text(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_url="postgresql://user:pw@localhost/auction",
+    )
+    recipient_addr = "ops-alert@provider.example"
+    leaked_token = "sk-tick-secret-999"  # noqa: S105
+
+    def _boom_announce(*_args: Any, **_kwargs: Any) -> int:
+        raise RuntimeError(f"ses error for {recipient_addr} using {leaked_token}")
+
+    # Successful tick: exit 0 and heartbeat recorded despite announce failure.
+    heartbeats: list[str] = []
+    with caplog.at_level(logging.DEBUG):
+        rc_ok = tick_cli.main(
+            ["--no-align"],
+            settings=cfg,
+            service=_FakeCliService(),
+            heartbeat=lambda name, *, settings: heartbeats.append(name),
+            announce_pauses=_boom_announce,
+            sender_available=lambda _s: True,
+        )
+    assert rc_ok == 0
+    assert heartbeats == ["job:auction-tick"]
+    err_records = [
+        r for r in caplog.records if "auction_tick.announce_failed" in r.getMessage()
+    ]
+    assert len(err_records) == 1
+    assert err_records[0].levelno == logging.ERROR
+    assert err_records[0].exc_info is None
+    assert err_records[0].getMessage() == "auction_tick.announce_failed error_type=RuntimeError"
+    formatter = logging.Formatter()
+    for record in caplog.records:
+        rendered = formatter.format(record)
+        assert recipient_addr not in rendered
+        assert leaked_token not in rendered
+
+    # Total-failure tick: exit 1 and no heartbeat despite announce failure.
+    caplog.clear()
+    heartbeats.clear()
+    svc_fail = _FakeCliService(
+        report=_sample_tick_report(
+            round_outcomes=(RoundOutcome.ERROR,),
+            sweep_error="OperationalError",
+            ledger_error="OperationalError",
+        )
+    )
+    with caplog.at_level(logging.DEBUG):
+        rc_fail = tick_cli.main(
+            ["--no-align"],
+            settings=cfg,
+            service=svc_fail,
+            heartbeat=lambda name, *, settings: heartbeats.append(name),
+            announce_pauses=_boom_announce,
+            sender_available=lambda _s: True,
+        )
+    assert rc_fail == 1
+    assert heartbeats == []
+    err_records_fail = [
+        r for r in caplog.records if "auction_tick.announce_failed" in r.getMessage()
+    ]
+    assert len(err_records_fail) == 1
+    assert err_records_fail[0].exc_info is None
+    for record in caplog.records:
+        rendered = formatter.format(record)
+        assert recipient_addr not in rendered
+        assert leaked_token not in rendered
+
+
+def test_tick_cli_store_fallback_is_resolved_inside_the_guarded_email_step(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller's own service and no store: the process store is looked up inside
+    the guarded email step. A storage import that fails there is logged as
+    ``announce_failed`` after the tick and the heartbeat; the exit status stays 0
+    and the service is closed."""
+    cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_url="postgresql://user:pw@localhost/auction",
+    )
+    order: list[str] = []
+    svc = _FakeCliService(report=_sample_tick_report(round_outcomes=(RoundOutcome.CLEARED,)))
+    # A stand-in module without STORE: ``from trusted_router.storage import STORE``
+    # raises ImportError for as long as this test runs.
+    monkeypatch.setitem(
+        sys.modules,
+        "trusted_router.storage",
+        types.ModuleType("trusted_router.storage"),
+    )
+
+    def _must_not_run(*_args: Any, **_kwargs: Any) -> int:
+        order.append("email")
+        return 0
+
+    with caplog.at_level(logging.INFO):
+        rc = tick_cli.main(
+            ["--no-align"],
+            settings=cfg,
+            service=svc,
+            heartbeat=lambda name, *, settings: order.append("heartbeat"),
+            announce_pauses=_must_not_run,
+            pending_pauses=_must_not_run,
+            sender_available=lambda _s: True,
+        )
+
+    assert rc == 0
+    assert order == ["heartbeat"]
+    assert len(svc.tick_calls) == 1
+    assert svc.closed is True
+    messages = [r.getMessage() for r in caplog.records]
+    assert [m for m in messages if "announce_failed" in m] == [
+        "auction_tick.announce_failed error_type=ImportError"
+    ]
+    assert not any(m.startswith("auction_tick.failed") for m in messages)
+    assert not any("heartbeat_failed" in m for m in messages)
+
+
+def test_tick_cli_counts_unsent_pauses_without_claiming_when_delivery_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_url="postgresql://user:pw@localhost/auction",
+    )
+
+    def _forbid(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("must not claim or send when email delivery is unavailable")
+
+    monkeypatch.setattr(tick_cli, "watch_for", _forbid)
+    monkeypatch.setattr(tick_cli, "announce_for", _forbid)
+    assert tick_cli.announce_unsent_pauses(cfg, _FakeCliService(), store=InMemoryStore()) == 0
+
+    pending_reads = 0
+
+    class _CountingWatch:
+        def pending_announcements(self) -> int:
+            nonlocal pending_reads
+            pending_reads += 1
+            return 2
+
+        def announce_unsent(self, *_args: Any, **_kwargs: Any) -> int:
+            raise AssertionError("must not claim or send when email delivery is unavailable")
+
+        def announce_offer(self, *_args: Any, **_kwargs: Any) -> bool:
+            raise AssertionError("must not claim or send when email delivery is unavailable")
+
+    open_calls = 0
+
+    class _OpenableCliService(_FakeCliService):
+        def open(self) -> None:
+            nonlocal open_calls
+            open_calls += 1
+
+    monkeypatch.setattr(tick_cli, "watch_for", lambda _s, _svc: _CountingWatch())
+
+    heartbeats: list[str] = []
+    with caplog.at_level(logging.INFO):
+        rc = tick_cli.main(
+            ["--no-align"],
+            settings=cfg,
+            service=_OpenableCliService(),
+            heartbeat=lambda name, *, settings: heartbeats.append(name),
+        )
+    assert rc == 0
+    assert heartbeats == ["job:auction-tick"]
+    assert open_calls == 1
+    assert pending_reads == 1
+    unsent = [r for r in caplog.records if "auction_tick.announce_unsent" in r.getMessage()]
+    assert len(unsent) == 1
+    assert unsent[0].levelno == logging.ERROR
+    assert unsent[0].getMessage() == "auction_tick.announce_unsent pending=2 reason=sender_disabled"
+
+
+def test_tick_cli_counts_unsent_pauses_without_claiming_when_credit_store_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_url="postgresql://user:pw@localhost/auction",
+    )
+
+    def _failing_store_factory(settings: Settings, **kwargs: Any) -> Any:
+        _ = (settings, kwargs)
+        raise ConnectionError("credit store unreachable")
+
+    announce_calls: list[Any] = []
+
+    def _recording_announce(*args: Any, **kwargs: Any) -> int:
+        announce_calls.append((args, kwargs))
+        return 1
+
+    pending_reads = 0
+
+    class _CountingWatch:
+        def pending_announcements(self) -> int:
+            nonlocal pending_reads
+            pending_reads += 1
+            return 1
+
+        def announce_unsent(self, *_args: Any, **_kwargs: Any) -> int:
+            raise AssertionError("must not claim or send when credit store is unavailable")
+
+    monkeypatch.setattr(tick_cli, "watch_for", lambda _s, _svc: _CountingWatch())
+    monkeypatch.setattr(
+        tick_cli,
+        "announce_for",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("must not build announce")),
+    )
+
+    heartbeats: list[str] = []
+    with caplog.at_level(logging.INFO):
+        rc = tick_cli.main(
+            ["--no-align"],
+            settings=cfg,
+            store_factory=_failing_store_factory,
+            service_factory=lambda _s, *, store: _FakeCliService(),
+            heartbeat=lambda name, *, settings: heartbeats.append(name),
+            announce_pauses=_recording_announce,
+            sender_available=lambda _s: True,
+        )
+    assert rc == 0
+    assert heartbeats == ["job:auction-tick"]
+    assert announce_calls == []
+    assert pending_reads == 1
+    unsent = [r for r in caplog.records if "auction_tick.announce_unsent" in r.getMessage()]
+    assert len(unsent) == 1
+    assert unsent[0].levelno == logging.ERROR
+    assert (
+        unsent[0].getMessage()
+        == "auction_tick.announce_unsent pending=1 reason=credit_store_unavailable"
+    )
+
+
+def test_tick_cli_records_heartbeat_before_announce_step(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_url="postgresql://user:pw@localhost/auction",
+    )
+
+    # 1. Heartbeat is already recorded when announce_pauses runs.
+    heartbeats: list[str] = []
+    heartbeats_seen_by_announce: list[list[str]] = []
+
+    def _inspecting_announce(*_args: Any, **_kwargs: Any) -> int:
+        heartbeats_seen_by_announce.append(list(heartbeats))
+        return 0
+
+    rc = tick_cli.main(
+        ["--no-align"],
+        settings=cfg,
+        service=_FakeCliService(),
+        heartbeat=lambda name, *, settings: heartbeats.append(name),
+        announce_pauses=_inspecting_announce,
+        sender_available=lambda _s: True,
+    )
+    assert rc == 0
+    assert heartbeats == [tick_cli.HEARTBEAT_TARGET]
+    assert heartbeats_seen_by_announce == [[tick_cli.HEARTBEAT_TARGET]]
+
+    # 2. Raising announce_pauses still leaves heartbeat recorded and exit status 0.
+    heartbeats.clear()
+    heartbeats_seen_by_announce.clear()
+
+    def _raising_announce(*_args: Any, **_kwargs: Any) -> int:
+        heartbeats_seen_by_announce.append(list(heartbeats))
+        raise RuntimeError("mail down")
+
+    with caplog.at_level(logging.INFO):
+        rc_err = tick_cli.main(
+            ["--no-align"],
+            settings=cfg,
+            service=_FakeCliService(),
+            heartbeat=lambda name, *, settings: heartbeats.append(name),
+            announce_pauses=_raising_announce,
+            sender_available=lambda _s: True,
+        )
+    assert rc_err == 0
+    assert heartbeats == [tick_cli.HEARTBEAT_TARGET]
+    assert heartbeats_seen_by_announce == [[tick_cli.HEARTBEAT_TARGET]]
+
+    # 3. A heartbeat that cannot be written is logged and keeps exit status 0;
+    # the announce step still runs, and only after the heartbeat was attempted.
+    order: list[str] = []
+
+    def _late_announce(*_args: Any, **_kwargs: Any) -> int:
+        order.append("announce")
+        return 0
+
+    def _boom_heartbeat(_name: str, *, settings: Settings) -> None:
+        _ = settings
+        order.append("heartbeat")
+        raise RuntimeError("heartbeat store down")
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        rc_hb_fail = tick_cli.main(
+            ["--no-align"],
+            settings=cfg,
+            service=_FakeCliService(),
+            heartbeat=_boom_heartbeat,
+            announce_pauses=_late_announce,
+            sender_available=lambda _s: True,
+        )
+    assert rc_hb_fail == 0
+    assert order == ["heartbeat", "announce"]
+    assert any("auction_tick.heartbeat_failed" in r.getMessage() for r in caplog.records)
+    assert not any("auction_tick.announce_failed" in r.getMessage() for r in caplog.records)
+
+
+def test_tick_cli_unsent_pauses_logging_cases(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_url="postgresql://user:pw@localhost/auction",
+    )
+
+    # (i) 3 pending and sender disabled.
+    heartbeats: list[str] = []
+    announce_calls: list[Any] = []
+
+    def _record_announce(*args: Any, **kwargs: Any) -> int:
+        announce_calls.append((args, kwargs))
+        return 0
+
+    with caplog.at_level(logging.INFO):
+        rc_i = tick_cli.main(
+            ["--no-align"],
+            settings=cfg,
+            service=_FakeCliService(),
+            heartbeat=lambda name, *, settings: heartbeats.append(name),
+            announce_pauses=_record_announce,
+            pending_pauses=lambda _s, _svc: 3,
+            sender_available=lambda _s: False,
+        )
+    assert rc_i == 0
+    assert heartbeats == [tick_cli.HEARTBEAT_TARGET]
+    assert announce_calls == []
+    unsent_i = [
+        r for r in caplog.records if "auction_tick.announce_unsent" in r.getMessage()
+    ]
+    assert len(unsent_i) == 1
+    assert unsent_i[0].levelno == logging.ERROR
+    assert unsent_i[0].getMessage() == "auction_tick.announce_unsent pending=3 reason=sender_disabled"
+
+    # (ii) 0 pending and sender disabled -> no announce_unsent and no ERROR record.
+    caplog.clear()
+    heartbeats.clear()
+    with caplog.at_level(logging.INFO):
+        rc_ii = tick_cli.main(
+            ["--no-align"],
+            settings=cfg,
+            service=_FakeCliService(),
+            heartbeat=lambda name, *, settings: heartbeats.append(name),
+            announce_pauses=_record_announce,
+            pending_pauses=lambda _s, _svc: 0,
+            sender_available=lambda _s: False,
+        )
+    assert rc_ii == 0
+    assert heartbeats == [tick_cli.HEARTBEAT_TARGET]
+    assert announce_calls == []
+    assert not any("auction_tick.announce_unsent" in r.getMessage() for r in caplog.records)
+    assert not any(r.levelno >= logging.ERROR for r in caplog.records)
+
+    # (iii) Sender available and announce stub returns 2 -> announced logged, pending not called.
+    caplog.clear()
+    heartbeats.clear()
+    pending_calls = 0
+
+    def _counting_pending(_s: Settings, _svc: Any) -> int:
+        nonlocal pending_calls
+        pending_calls += 1
+        return 9
+
+    with caplog.at_level(logging.INFO):
+        rc_iii = tick_cli.main(
+            ["--no-align"],
+            settings=cfg,
+            service=_FakeCliService(),
+            heartbeat=lambda name, *, settings: heartbeats.append(name),
+            announce_pauses=lambda *_a, **_k: 2,
+            pending_pauses=_counting_pending,
+            sender_available=lambda _s: True,
+        )
+    assert rc_iii == 0
+    assert heartbeats == [tick_cli.HEARTBEAT_TARGET]
+    assert pending_calls == 0
+    assert any(
+        r.levelno == logging.INFO and r.getMessage() == "auction_tick.announced pauses=2"
+        for r in caplog.records
+    )
+    assert not any("auction_tick.announce_unsent" in r.getMessage() for r in caplog.records)
+
+    # (iv) Credit store unavailable and 1 pending.
+    caplog.clear()
+    heartbeats.clear()
+    announce_calls.clear()
+
+    def _down_store(_s: Settings, **_k: Any) -> Any:
+        raise ConnectionError("store down")
+
+    with caplog.at_level(logging.INFO):
+        rc_iv = tick_cli.main(
+            ["--no-align"],
+            settings=cfg,
+            store_factory=_down_store,
+            service_factory=lambda _s, *, store: _FakeCliService(),
+            heartbeat=lambda name, *, settings: heartbeats.append(name),
+            announce_pauses=_record_announce,
+            pending_pauses=lambda _s, _svc: 1,
+            sender_available=lambda _s: True,
+        )
+    assert rc_iv == 0
+    assert heartbeats == [tick_cli.HEARTBEAT_TARGET]
+    assert announce_calls == []
+    unsent_iv = [
+        r for r in caplog.records if "auction_tick.announce_unsent" in r.getMessage()
+    ]
+    assert len(unsent_iv) == 1
+    assert unsent_iv[0].levelno == logging.ERROR
+    assert (
+        unsent_iv[0].getMessage()
+        == "auction_tick.announce_unsent pending=1 reason=credit_store_unavailable"
+    )
+
+    # (v) Pending stub raises with marker string -> announce_failed without leaking marker.
+    caplog.clear()
+    heartbeats.clear()
+    marker = "PENDING_COUNT_SECRET_MARKER_R5"
+
+    def _boom_pending(_s: Settings, _svc: Any) -> int:
+        raise RuntimeError(f"count exploded: {marker}")
+
+    with caplog.at_level(logging.DEBUG):
+        rc_v = tick_cli.main(
+            ["--no-align"],
+            settings=cfg,
+            service=_FakeCliService(),
+            heartbeat=lambda name, *, settings: heartbeats.append(name),
+            pending_pauses=_boom_pending,
+            sender_available=lambda _s: False,
+        )
+    assert rc_v == 0
+    assert heartbeats == [tick_cli.HEARTBEAT_TARGET]
+    failed_v = [
+        r for r in caplog.records if "auction_tick.announce_failed" in r.getMessage()
+    ]
+    assert len(failed_v) == 1
+    assert failed_v[0].levelno == logging.ERROR
+    assert failed_v[0].exc_info is None
+    assert failed_v[0].getMessage() == "auction_tick.announce_failed error_type=RuntimeError"
+    formatter = logging.Formatter()
+    for record in caplog.records:
+        assert marker not in formatter.format(record)
+
+    # (vi) Wholly failed tick with 2 pending -> exit 1, no heartbeat, unsent logged once.
+    caplog.clear()
+    heartbeats.clear()
+    announce_calls.clear()
+    svc_all_fail = _FakeCliService(
+        report=_sample_tick_report(
+            round_outcomes=(RoundOutcome.ERROR,),
+            sweep_error="OperationalError",
+            ledger_error="OperationalError",
+        )
+    )
+    with caplog.at_level(logging.INFO):
+        rc_vi = tick_cli.main(
+            ["--no-align"],
+            settings=cfg,
+            service=svc_all_fail,
+            heartbeat=lambda name, *, settings: heartbeats.append(name),
+            announce_pauses=_record_announce,
+            pending_pauses=lambda _s, _svc: 2,
+            sender_available=lambda _s: False,
+        )
+    assert rc_vi == 1
+    assert heartbeats == []
+    assert announce_calls == []
+    unsent_vi = [
+        r for r in caplog.records if "auction_tick.announce_unsent" in r.getMessage()
+    ]
+    assert len(unsent_vi) == 1
+    assert unsent_vi[0].levelno == logging.ERROR
+    assert (
+        unsent_vi[0].getMessage()
+        == "auction_tick.announce_unsent pending=2 reason=sender_disabled"
+    )
+
+
+def test_tick_cli_logs_unsent_pause_when_sender_disabled_against_real_db(
+    pg_dsn: str,
+    scratch_schema: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_url=pg_dsn,
+        auction_database_schema=scratch_schema,
+        auction_grades="advanced",
+    )
+    assert email_delivery_available(cfg) is False
+
+    setup_svc = build_auction_service(cfg, store=InMemoryStore())
+    try:
+        setup_svc.apply_schema()
+        setup_svc.book.place_offer(
+            offer_id="off-unsent-e2e",
+            grade="advanced",
+            owner="ws-seller-e2e",
+            provider="prov-unsent-e2e",
+            model="m/e2e",
+            limit_price=30_000_000,
+            max_concurrency=10,
+        )
+        setup_svc.book.resume_offer("off-unsent-e2e")
+        setup_svc.book.place_order(
+            order_id="ord-unsent-e2e",
+            grade="advanced",
+            owner="ws-buyer-e2e",
+            batch_id="batch-unsent-e2e",
+            limit_price=50_000_000,
+            quantity=1,
+            hold_microdollars=1_000_000,
+            lifetime_seconds=3600,
+        )
+        setup_svc.book.record_hold_result("ord-unsent-e2e", refused=False)
+        round_result = setup_svc.book.run_round("advanced")
+        assert len(round_result.grants) == 1
+        claimed = setup_svc.book.claim_grants("gw-e2e", limit=1, order_id="ord-unsent-e2e")
+        assert len(claimed) == 1
+        watch = OverloadWatch(
+            book=setup_svc.book,
+            pool=setup_svc.book_pool,
+            threshold=1,
+            window_seconds=300,
+            counted_statuses=DEFAULT_COUNTED_STATUSES,
+        )
+        outcome = watch.report(
+            grant_id=claimed[0].grant_id,
+            gateway_id="gw-e2e",
+            status_code=503,
+            announce=None,
+        )
+        assert outcome.offer_paused is True
+        with setup_svc.book_pool.connection() as conn, conn.transaction():
+            pause_row = conn.execute(
+                "SELECT pause_id FROM auction_overload_pauses WHERE offer_id = %s",
+                ["off-unsent-e2e"],
+            ).fetchone()
+            assert pause_row is not None
+            pause_id = int(pause_row[0])
+    finally:
+        setup_svc.close()
+
+    heartbeats: list[str] = []
+    with caplog.at_level(logging.INFO):
+        rc = tick_cli.main(
+            ["--no-align"],
+            settings=cfg,
+            store=InMemoryStore(),
+            heartbeat=lambda name, *, settings: heartbeats.append(name),
+        )
+
+    assert rc == 0
+    assert heartbeats == [tick_cli.HEARTBEAT_TARGET]
+    unsent_records = [
+        r for r in caplog.records if "auction_tick.announce_unsent" in r.getMessage()
+    ]
+    assert len(unsent_records) == 1
+    assert unsent_records[0].levelno == logging.ERROR
+    assert (
+        unsent_records[0].getMessage()
+        == "auction_tick.announce_unsent pending=1 reason=sender_disabled"
+    )
+
+    with psycopg.connect(pg_dsn, options=f"-c search_path={scratch_schema}") as conn:
+        state_row = conn.execute(
+            """
+            SELECT emailed_at, announce_claimed_at, announce_claim_token,
+                   announce_attempted_at, recipients
+            FROM auction_overload_pauses
+            WHERE pause_id = %s
+            """,
+            [pause_id],
+        ).fetchone()
+        assert state_row == (None, None, None, None, None)
+        email_count_row = conn.execute(
+            "SELECT COUNT(*) FROM auction_overload_pause_emails WHERE pause_id = %s",
+            [pause_id],
+        ).fetchone()
+        assert email_count_row == (0,)
 
 
 def test_tick_report_omits_schema_dsn_and_ca_path_and_docstring_explains_heartbeat(
@@ -4987,6 +5719,7 @@ def test_jobs_catch_every_post_settings_exception_without_leaking_text(
             settings=cfg,
             service=_ExplodingCloseService(),
             heartbeat=lambda name, *, settings: None,
+            pending_pauses=lambda *_a, **_k: 0,
         ) == 1
         assert schema_cli.main([], settings=cfg, service=_ExplodingCloseService()) == 1
     captured2 = capsys.readouterr()
@@ -5053,6 +5786,7 @@ def test_tick_contains_pool_open_failure_returns_all_failed_report_and_docstring
             settings=cfg,
             service=service,
             heartbeat=lambda name, *, settings: heartbeats.append(name),
+            pending_pauses=lambda *_a, **_k: 0,
         )
     assert rc == 1
     assert heartbeats == []

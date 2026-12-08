@@ -92,6 +92,8 @@ def test_each_partial_index_covers_only_the_rows_its_reader_asks_for() -> None:
         "auction_ledger_outbox_pending": "applied_at IS NULL",
         "auction_ledger_outbox_pending_by_order": "applied_at IS NULL",
         "auction_events_by_order": "order_id IS NOT NULL",
+        "auction_overload_pauses_unsent": "emailed_at IS NULL",
+        "auction_events_offer_resumed": "kind = 'offer_resumed'",
     }
 
 
@@ -242,6 +244,17 @@ MAY_BE_EMPTY = {
     "auction_ledger_outbox": {"grant_id", "applied_at"},
     "auction_events": {"order_id", "offer_id", "clear_id", "grant_id"},
     "auction_book_identity": set(),
+    "auction_order_registrations": set(),
+    "auction_grant_usage": set(),
+    "auction_overload_reports": set(),
+    "auction_overload_pauses": {
+        "emailed_at",
+        "announce_claimed_at",
+        "announce_claim_token",
+        "announce_attempted_at",
+        "recipients",
+    },
+    "auction_overload_pause_emails": set(),
 }
 
 
@@ -282,6 +295,14 @@ def test_every_time_is_stored_as_an_instant(db: psycopg.Connection) -> None:
             "auction_ledger_outbox.applied_at",
             "auction_events.at",
             "auction_book_identity.created_at",
+            "auction_order_registrations.registered_at",
+            "auction_grant_usage.recorded_at",
+            "auction_overload_reports.reported_at",
+            "auction_overload_pauses.created_at",
+            "auction_overload_pauses.emailed_at",
+            "auction_overload_pauses.announce_claimed_at",
+            "auction_overload_pauses.announce_attempted_at",
+            "auction_overload_pause_emails.sent_at",
         }
     }
 
@@ -295,6 +316,8 @@ COLUMN_TYPES = {
         "auction_offers": "limit_bps max_concurrency in_flight",
         "auction_orders": "limit_bps quantity open_quantity granted_quantity done_quantity",
         "auction_grants": "quantity delivered_quantity",
+        "auction_overload_reports": "status_code",
+        "auction_overload_pauses": "report_count account_reports window_seconds last_status_code recipients",
     },
     "bigint": {
         "auction_offers": "limit_price sequence",
@@ -303,6 +326,10 @@ COLUMN_TYPES = {
         "auction_grants": "clear_id price weighted_tokens charged_microdollars",
         "auction_ledger_outbox": "outbox_id amount_microdollars provider_microdollars fee_microdollars",
         "auction_events": "event_id clear_id",
+        "auction_grant_usage": "weighted_tokens input_tokens output_tokens cached_tokens",
+        "auction_overload_reports": "report_id resume_event_id",
+        "auction_overload_pauses": "pause_id resume_event_id",
+        "auction_overload_pause_emails": "pause_id",
     },
     "text": {
         "auction_grades": "grade halted_reason",
@@ -313,12 +340,18 @@ COLUMN_TYPES = {
         "auction_ledger_outbox": "kind order_id grant_id idempotency_key",
         "auction_events": "kind grade order_id offer_id grant_id",
         "auction_book_identity": "book_id",
+        "auction_order_registrations": "order_id",
+        "auction_grant_usage": "grant_id",
+        "auction_overload_reports": "offer_id grant_id gateway_id detail",
+        "auction_overload_pauses": "offer_id status_codes announce_claim_token",
+        "auction_overload_pause_emails": "user_id",
     },
     "boolean": {
         "auction_grades": "halted",
         "auction_offers": "reveal_provider",
         "auction_ledger_outbox": "refused",
         "auction_book_identity": "singleton",
+        "auction_overload_reports": "counted provider_account",
     },
     "jsonb": {"auction_events": "detail"},
 }
@@ -553,6 +586,9 @@ INDEXES = {
     "auction_ledger_outbox_by_order": (False, ["order_id", "outbox_id"]),
     "auction_ledger_outbox_pending_by_order": (False, ["order_id", "outbox_id"]),
     "auction_events_by_order": (False, ["order_id", "event_id"]),
+    "auction_overload_reports_by_offer": (False, ["offer_id", "resume_event_id", "reported_at"]),
+    "auction_overload_pauses_unsent": (False, ["created_at"]),
+    "auction_events_offer_resumed": (False, ["offer_id", "event_id"]),
 }
 
 
@@ -1984,3 +2020,71 @@ def test_auction_book_id_method_reads_identity_and_raises_not_found_when_missing
         finally:
             pool.close()
             admin.execute(f'DROP SCHEMA "{missing_schema}" CASCADE')
+
+
+def test_overload_provider_account_and_account_reports_defaults_and_bounds(
+    db: psycopg.Connection,
+) -> None:
+    offer_id = _offer(db)
+    grant_id = _grant(db, offer_id=offer_id)
+
+    default_report = db.execute(
+        "INSERT INTO auction_overload_reports (offer_id, grant_id, gateway_id, status_code, counted) "
+        "VALUES (%s, %s, 'gw-1', 503, true) RETURNING provider_account",
+        [offer_id, grant_id],
+    ).fetchone()
+    assert default_report == (False,)
+
+    flagged_report = db.execute(
+        "INSERT INTO auction_overload_reports "
+        "(offer_id, grant_id, gateway_id, status_code, counted, provider_account) "
+        "VALUES (%s, %s, 'gw-1', 400, true, true) RETURNING provider_account",
+        [offer_id, grant_id],
+    ).fetchone()
+    assert flagged_report == (True,)
+
+    with pytest.raises(errors.NotNullViolation), db.transaction():
+        db.execute(
+            "INSERT INTO auction_overload_reports "
+            "(offer_id, grant_id, gateway_id, status_code, counted, provider_account) "
+            "VALUES (%s, %s, 'gw-1', 400, false, NULL)",
+            [offer_id, grant_id],
+        )
+
+    default_pause = db.execute(
+        "INSERT INTO auction_overload_pauses "
+        "(offer_id, resume_event_id, report_count, window_seconds, status_codes, last_status_code) "
+        "VALUES (%s, 0, 3, 300, '503', 503) RETURNING account_reports",
+        [offer_id],
+    ).fetchone()
+    assert default_pause == (0,)
+
+    for resume_id, count in ((1, 0), (2, 1), (3, 3)):
+        stored = db.execute(
+            "INSERT INTO auction_overload_pauses "
+            "(offer_id, resume_event_id, report_count, account_reports, window_seconds, "
+            "status_codes, last_status_code) "
+            "VALUES (%s, %s, 3, %s, 300, '400, 503', 400) RETURNING account_reports",
+            [offer_id, resume_id, count],
+        ).fetchone()
+        assert stored == (count,)
+
+    for bad_count in (-1, 4):
+        with pytest.raises(errors.CheckViolation) as refused, db.transaction():
+            db.execute(
+                "INSERT INTO auction_overload_pauses "
+                "(offer_id, resume_event_id, report_count, account_reports, window_seconds, "
+                "status_codes, last_status_code) "
+                "VALUES (%s, 10, 3, %s, 300, '400', 400)",
+                [offer_id, bad_count],
+            )
+        assert refused.value.diag.constraint_name == "auction_overload_pauses_counts"
+
+    with pytest.raises(errors.NotNullViolation), db.transaction():
+        db.execute(
+            "INSERT INTO auction_overload_pauses "
+            "(offer_id, resume_event_id, report_count, account_reports, window_seconds, "
+            "status_codes, last_status_code) "
+            "VALUES (%s, 11, 3, NULL, 300, '400', 400)",
+            [offer_id],
+        )

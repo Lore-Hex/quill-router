@@ -1,0 +1,618 @@
+"""Gateway-facing auction operations without HTTP concerns.
+
+Wraps ``AuctionBook``, ``GrantUsageLog``, and per-order ledger application into
+the seven non-overload operations consumed by ``routes/internal/auction.py``.
+Raises ``AuctionBook``'s own exceptions (``NotFoundError``, ``ConflictError``,
+``RuleError``) plus ``IndexUnavailable``, ``OrderNotFound`` (status and cancel,
+after the book was read) and ``OrderOutcomeUnknown`` (a registration that
+failed once the order may rest in the book), so HTTP routes maintain one
+mapping.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, NoReturn, Protocol, runtime_checkable
+
+from psycopg_pool import ConnectionPool, PoolClosed, PoolTimeout, TooManyRequests
+
+from trusted_router.token_auction import pricing
+from trusted_router.token_auction.book import (
+    MAX_CLAIM_LIMIT,
+    MAX_LEASE_SECONDS,
+    AuctionError,
+    ConflictError,
+    Grant,
+    NotFoundError,
+    Offer,
+    Order,
+    ReadyOrder,
+    RuleError,
+)
+from trusted_router.token_auction.lifecycle import (
+    GrantStatus,
+    OnDeadline,
+    OrderStatus,
+    is_whole,
+)
+from trusted_router.token_auction.service import AuctionService, AuctionUnavailable
+from trusted_router.token_auction.usage import GrantUsageLog
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    import psycopg
+
+logger = logging.getLogger(__name__)
+
+
+class IndexUnavailable(AuctionError):
+    """Raised when a grade has no fresh, valid index level to price a new order."""
+
+
+class OrderNotFound(NotFoundError):
+    """Raised after reading the book when an order is absent or owned by another workspace."""
+
+
+class OrderOutcomeUnknown(Exception):
+    """Raised when a registration fails after the caller's order may rest in the book."""
+
+    def __init__(self, order_id: str) -> None:
+        self.order_id = order_id
+        super().__init__(f"outcome unknown for order {order_id!r}")
+
+
+_POOL_CHECKOUT_ERRORS = (PoolTimeout, PoolClosed, TooManyRequests)
+
+
+def _raise_outcome_unknown(order_id: str, step: str, exc: Exception) -> NoReturn:
+    logger.error(
+        "auction_desk.register_outcome_unknown order_id=%s step=%s error_type=%s",
+        order_id,
+        step,
+        type(exc).__name__,
+    )
+    raise OrderOutcomeUnknown(order_id) from None
+
+
+@dataclass(frozen=True, slots=True)
+class RegisteredOrder:
+    """Result of ``GatewayDesk.register_order``."""
+
+    order: Order
+    created: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ClaimedGrant:
+    """One claimed grant paired with the offer metadata the gateway needs to run it."""
+
+    grant: Grant
+    model: str
+    provider: str
+    reveal_provider: bool
+
+
+@dataclass(frozen=True, slots=True)
+class SettledGrant:
+    """Result of ``GatewayDesk.settle_grant`` with the charge's provider/fee split."""
+
+    grant: Grant
+    provider_microdollars: int
+    fee_microdollars: int
+
+
+class DeskBook(Protocol):
+    """``AuctionBook`` methods consumed by ``GatewayDesk``."""
+
+    def get_order(self, order_id: str) -> Order | None: ...
+
+    def place_order(
+        self,
+        *,
+        order_id: str,
+        grade: str,
+        owner: str,
+        batch_id: str,
+        limit_price: int,
+        quantity: int,
+        hold_microdollars: int,
+        lifetime_seconds: int,
+        limit_bps: int | None = None,
+        on_deadline: OnDeadline = OnDeadline.SPOT,
+        api_key_hash: str = "",
+    ) -> Order: ...
+
+    def cancel_order(self, order_id: str) -> Order: ...
+
+    def ready_orders(
+        self,
+        *,
+        limit: int = 100,
+        after_order_id: str | None = None,
+    ) -> tuple[ReadyOrder, ...]: ...
+
+    def list_order_grants(self, order_id: str) -> tuple[Grant, ...]: ...
+
+    def claim_grants(
+        self,
+        gateway_id: str,
+        *,
+        limit: int = 1,
+        lease_seconds: int = 300,
+        grade: str | None = None,
+        order_id: str | None = None,
+        admit: Callable[[psycopg.Connection[Any]], int] | None = None,
+    ) -> tuple[Grant, ...]: ...
+
+    def get_offer(self, offer_id: str) -> Offer | None: ...
+
+    def renew_lease(
+        self,
+        grant_id: str,
+        gateway_id: str,
+        *,
+        lease_seconds: int = 300,
+    ) -> Grant: ...
+
+    def get_grant(self, grant_id: str) -> Grant | None: ...
+
+    def settle_grant(
+        self,
+        grant_id: str,
+        gateway_id: str,
+        *,
+        delivered_quantity: int,
+        input_tokens: int,
+        output_tokens: int,
+        cached_tokens: int = 0,
+        fee_bps: int,
+        on_settled: Callable[[psycopg.Connection[Any], Grant], None] | None = None,
+    ) -> Grant: ...
+
+
+class GrantUsageWriter(Protocol):
+    """Write surface of ``GrantUsageLog`` used by ``GatewayDesk``."""
+
+    def remember_in(
+        self,
+        conn: psycopg.Connection[Any],
+        grant_id: str,
+        *,
+        input_tokens: int,
+        output_tokens: int,
+        cached_tokens: int = 0,
+    ) -> None: ...
+
+
+@runtime_checkable
+class _OrderLedgerApplier(Protocol):
+    def apply(self, order_id: str) -> object: ...
+
+
+def ceiling_price(index_level: object, limit_bps: int) -> int:
+    """Resolve ``limit_bps`` of ``index_level`` into an order's ceiling price.
+
+    An invalid or out-of-range index level raises ``IndexUnavailable`` (never
+    blamed on the buyer). An invalid ``limit_bps`` or a resolved price above
+    ``pricing.MAX_PRICE`` raises ``RuleError``.
+    """
+    if (
+        not is_whole(index_level)
+        or not isinstance(index_level, int)
+        or not 1 <= index_level <= pricing.MAX_INDEX_LEVEL
+    ):
+        raise IndexUnavailable("grade index level is unavailable")
+    try:
+        ceiling = pricing.price_at(index_level, limit_bps)
+    except ValueError as exc:
+        raise RuleError(str(exc)) from exc
+    if ceiling > pricing.MAX_PRICE:
+        raise RuleError("resolved ceiling price exceeds MAX_PRICE")
+    return ceiling
+
+
+def order_hold(ceiling: int, requests: Iterable[tuple[int, int]]) -> int:
+    """Size an order's worst-case hold at ``ceiling`` using ``pricing``."""
+    try:
+        return pricing.order_hold_microdollars(ceiling, requests)
+    except ValueError as exc:
+        raise RuleError(str(exc)) from exc
+
+
+def _coerce_on_deadline(value: OnDeadline | str) -> OnDeadline:
+    if isinstance(value, OnDeadline):
+        return value
+    if isinstance(value, str):
+        try:
+            return OnDeadline(value)
+        except ValueError as exc:
+            raise RuleError(f"on_deadline must be 'spot' or 'cancel', got {value!r}") from exc
+    raise RuleError("on_deadline must be an OnDeadline member")
+
+
+def _order_is_ended(order: Order) -> bool:
+    return order.state.is_final or order.state.status in (
+        OrderStatus.CANCELED,
+        OrderStatus.EXPIRED,
+        OrderStatus.REJECTED,
+    )
+
+
+class GatewayDesk:
+    """Executes the gateway's Pool operations against explicit collaborators."""
+
+    def __init__(
+        self,
+        *,
+        book: DeskBook,
+        pool: ConnectionPool[Any],
+        apply_ledger: Callable[[str], object],
+        index_level: Callable[[str], int | None],
+        grades: Sequence[str],
+        fee_bps: int,
+        usage_log: GrantUsageWriter | None = None,
+    ) -> None:
+        self._book = book
+        self._pool = pool
+        self._usage_log: GrantUsageWriter = (
+            usage_log if usage_log is not None else GrantUsageLog(pool)
+        )
+        self._apply_ledger = apply_ledger
+        self._index_level = index_level
+        self.grades: tuple[str, ...] = tuple(grades)
+        self.fee_bps = fee_bps
+
+    def _apply_ledger_now(self, order_id: str) -> None:
+        """Apply pending ledger instructions for ``order_id`` without failing the call."""
+        try:
+            self._apply_ledger(order_id)
+        except Exception as exc:
+            logger.error(
+                "auction_desk.apply_ledger_failed order_id=%s error_type=%s",
+                order_id,
+                type(exc).__name__,
+            )
+
+    def _record_registration(self, order_id: str) -> bool:
+        with self._pool.connection() as conn, conn.transaction():
+            reg_row = conn.execute(
+                """
+                INSERT INTO auction_order_registrations (order_id)
+                VALUES (%s)
+                ON CONFLICT (order_id) DO NOTHING
+                RETURNING order_id
+                """,
+                [order_id],
+            ).fetchone()
+        return reg_row is not None
+
+    def _require_owned_order(self, order_id: str, owner: str) -> Order:
+        order = self._book.get_order(order_id)
+        if order is None or order.owner != owner:
+            raise OrderNotFound(f"order {order_id!r} does not exist")
+        return order
+
+    def register_order(
+        self,
+        *,
+        order_id: str,
+        batch_id: str,
+        owner: str,
+        api_key_hash: str,
+        grade: str,
+        limit_bps: int,
+        lifetime_seconds: int,
+        on_deadline: OnDeadline | str,
+        requests: Iterable[tuple[int, int]],
+    ) -> RegisteredOrder:
+        """Place an order (or replay an existing one) and attempt its hold at once.
+
+        On a replay, the replayed request list is sized at the ceiling the
+        order was originally placed with and checked by ``book.place_order``
+        against the stored parameters. Because the book stores only the request
+        count and total hold rather than individual requests, two request lists
+        with the same length and the same hold are indistinguishable to replay
+        comparison and are treated as the same order.
+        """
+        deadline_rule = _coerce_on_deadline(on_deadline)
+        request_pairs = tuple(requests)
+
+        existing = self._book.get_order(order_id)
+        if existing is not None and existing.owner != owner:
+            raise NotFoundError(f"order {order_id!r} does not exist")
+        if existing is None:
+            if grade not in self.grades:
+                raise RuleError(f"grade {grade!r} is not tradable")
+            level = self._index_level(grade)
+            if level is None:
+                raise IndexUnavailable(f"index level unavailable for grade {grade!r}")
+            ceiling = ceiling_price(level, limit_bps)
+            hold = order_hold(ceiling, request_pairs)
+            try:
+                order = self._book.place_order(
+                    order_id=order_id,
+                    grade=grade,
+                    owner=owner,
+                    batch_id=batch_id,
+                    limit_price=ceiling,
+                    limit_bps=limit_bps,
+                    quantity=len(request_pairs),
+                    hold_microdollars=hold,
+                    lifetime_seconds=lifetime_seconds,
+                    on_deadline=deadline_rule,
+                    api_key_hash=api_key_hash,
+                )
+            except NotFoundError as exc:
+                raise RuleError(str(exc)) from exc
+            except RuleError:
+                raise
+            except ConflictError:
+                try:
+                    raced = self._book.get_order(order_id)
+                except Exception as raced_exc:
+                    _raise_outcome_unknown(order_id, "raced_read", raced_exc)
+                if raced is None:
+                    raise
+                if raced.owner != owner:
+                    raise NotFoundError(f"order {order_id!r} does not exist") from None
+                existing = raced
+            except _POOL_CHECKOUT_ERRORS:
+                raise
+            except Exception as exc:
+                _raise_outcome_unknown(order_id, "place", exc)
+
+        if existing is not None:
+            try:
+                replay_hold = order_hold(existing.limit_price, request_pairs)
+            except RuleError as exc:
+                raise ConflictError(
+                    f"order {order_id!r} already exists with different parameters"
+                ) from exc
+            try:
+                order = self._book.place_order(
+                    order_id=order_id,
+                    grade=grade,
+                    owner=owner,
+                    batch_id=batch_id,
+                    limit_price=existing.limit_price,
+                    limit_bps=limit_bps,
+                    quantity=len(request_pairs),
+                    hold_microdollars=replay_hold,
+                    lifetime_seconds=lifetime_seconds,
+                    on_deadline=deadline_rule,
+                    api_key_hash=api_key_hash,
+                )
+            except (NotFoundError, RuleError, ConflictError):
+                raise
+            except Exception as exc:
+                _raise_outcome_unknown(order_id, "replay", exc)
+
+        try:
+            created = self._record_registration(order.order_id)
+        except Exception as exc:
+            _raise_outcome_unknown(order.order_id, "registration", exc)
+
+        if order.state.status is OrderStatus.PENDING_NEW:
+            self._apply_ledger_now(order.order_id)
+            try:
+                refreshed = self._book.get_order(order.order_id)
+            except Exception as exc:
+                logger.error(
+                    "auction_desk.refresh_failed order_id=%s error_type=%s",
+                    order.order_id,
+                    type(exc).__name__,
+                )
+            else:
+                if refreshed is not None:
+                    order = refreshed
+
+        return RegisteredOrder(order=order, created=created)
+
+    def cancel_order(self, *, order_id: str, owner: str) -> Order:
+        """Cancel an owned order idempotently and apply its release at once."""
+        order = self._require_owned_order(order_id, owner)
+        if _order_is_ended(order):
+            return order
+        try:
+            canceled = self._book.cancel_order(order_id)
+        except RuleError:
+            reread = self._book.get_order(order_id)
+            if reread is not None and reread.owner == owner and _order_is_ended(reread):
+                return reread
+            raise
+        self._apply_ledger_now(canceled.order_id)
+        return canceled
+
+    def order_status(self, *, order_id: str, owner: str) -> Order:
+        """Return an owned order's current state."""
+        return self._require_owned_order(order_id, owner)
+
+    def ready_orders(
+        self,
+        *,
+        limit: int,
+        after_order_id: str | None = None,
+    ) -> tuple[ReadyOrder, ...]:
+        """Return orders with at least one offered grant, ordered by ``order_id``."""
+        return self._book.ready_orders(limit=limit, after_order_id=after_order_id)
+
+    def claim_grants(
+        self,
+        *,
+        order_id: str,
+        gateway_id: str,
+        limit: int,
+        lease_seconds: int,
+    ) -> tuple[ClaimedGrant, ...]:
+        """Return up to ``limit`` claimed grants for ``order_id``, replaying held ones first."""
+        if not isinstance(gateway_id, str) or not gateway_id:
+            raise RuleError("gateway_id must be a non-empty string")
+        if not is_whole(limit) or not 1 <= limit <= MAX_CLAIM_LIMIT:
+            raise RuleError(f"limit must be between 1 and {MAX_CLAIM_LIMIT}")
+        if not is_whole(lease_seconds) or not 1 <= lease_seconds <= MAX_LEASE_SECONDS:
+            raise RuleError(f"lease_seconds must be between 1 and {MAX_LEASE_SECONDS}")
+
+        order = self._book.get_order(order_id)
+        if order is None:
+            raise NotFoundError(f"order {order_id!r} does not exist")
+
+        def _admit(conn: psycopg.Connection[Any]) -> int:
+            conn.execute(
+                "SELECT pg_advisory_xact_lock("
+                "hashtextextended('auction_claim:' || 'auction_orders'::regclass::oid::text || ':' || %s, 0)"
+                ")",
+                [order_id],
+            )
+            rows = conn.execute(
+                """
+                SELECT grant_id, claimed_by
+                FROM auction_grants
+                WHERE order_id = %s AND status = 'claimed'
+                """,
+                [order_id],
+            ).fetchall()
+            for _grant_id, claimed_by in rows:
+                if claimed_by != gateway_id:
+                    raise NotFoundError(f"order {order_id!r} does not exist")
+            return limit - len(rows)
+
+        self._book.claim_grants(
+            gateway_id,
+            limit=limit,
+            lease_seconds=lease_seconds,
+            order_id=order_id,
+            admit=_admit,
+        )
+
+        held = sorted(
+            (
+                grant
+                for grant in self._book.list_order_grants(order_id)
+                if grant.status is GrantStatus.CLAIMED and grant.claimed_by == gateway_id
+            ),
+            key=lambda g: (g.created_at, g.grant_id),
+        )[:limit]
+
+        offers_by_id: dict[str, Offer] = {}
+        claimed_grants: list[ClaimedGrant] = []
+        for grant in held:
+            offer = offers_by_id.get(grant.offer_id)
+            if offer is None:
+                fetched = self._book.get_offer(grant.offer_id)
+                if fetched is None:
+                    raise NotFoundError(f"offer {grant.offer_id!r} does not exist")
+                offers_by_id[grant.offer_id] = fetched
+                offer = fetched
+            claimed_grants.append(
+                ClaimedGrant(
+                    grant=grant,
+                    model=offer.model,
+                    provider=offer.provider,
+                    reveal_provider=offer.reveal_provider,
+                )
+            )
+        return tuple(claimed_grants)
+
+    def renew_grant(
+        self,
+        *,
+        grant_id: str,
+        gateway_id: str,
+        lease_seconds: int,
+    ) -> Grant:
+        """Renew the lease on a grant claimed by ``gateway_id``."""
+        try:
+            return self._book.renew_lease(
+                grant_id,
+                gateway_id,
+                lease_seconds=lease_seconds,
+            )
+        except ConflictError as exc:
+            grant = self._book.get_grant(grant_id)
+            if grant is not None and grant.status is GrantStatus.CLAIMED:
+                if grant.claimed_by != gateway_id:
+                    raise
+                try:
+                    return self._book.renew_lease(
+                        grant_id,
+                        gateway_id,
+                        lease_seconds=lease_seconds,
+                    )
+                except ConflictError as second_exc:
+                    reread = self._book.get_grant(grant_id)
+                    if reread is not None and reread.status is GrantStatus.CLAIMED:
+                        raise
+                    status = reread.status.value if reread is not None else "missing"
+                    raise RuleError(
+                        f"grant {grant_id!r} is not claimed (status is {status})"
+                    ) from second_exc
+            status = grant.status.value if grant is not None else "missing"
+            raise RuleError(
+                f"grant {grant_id!r} is not claimed (status is {status})"
+            ) from exc
+
+    def settle_grant(
+        self,
+        *,
+        grant_id: str,
+        gateway_id: str,
+        delivered_quantity: int,
+        input_tokens: int,
+        output_tokens: int,
+        cached_tokens: int,
+    ) -> SettledGrant:
+        """Settle a grant, store its token split inside the settlement transaction, and apply the ledger."""
+        grant = self._book.get_grant(grant_id)
+        if grant is None or grant.claimed_by != gateway_id:
+            raise NotFoundError(f"grant {grant_id!r} does not exist")
+
+        def _remember_split(conn: psycopg.Connection[Any], settled_grant: Grant) -> None:
+            if settled_grant.delivered_quantity > 0 and settled_grant.weighted_tokens > 0:
+                self._usage_log.remember_in(
+                    conn,
+                    settled_grant.grant_id,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    cached_tokens=cached_tokens,
+                )
+
+        settled = self._book.settle_grant(
+            grant_id,
+            gateway_id,
+            delivered_quantity=delivered_quantity,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cached_tokens=cached_tokens,
+            fee_bps=self.fee_bps,
+            on_settled=_remember_split,
+        )
+        self._apply_ledger_now(settled.order_id)
+        provider_microdollars, fee_microdollars = pricing.split_fee(
+            settled.charged_microdollars,
+            self.fee_bps,
+        )
+        return SettledGrant(
+            grant=settled,
+            provider_microdollars=provider_microdollars,
+            fee_microdollars=fee_microdollars,
+        )
+
+
+def desk_for(service: AuctionService) -> GatewayDesk:
+    """Build a ``GatewayDesk`` wired to ``service``."""
+    worker = service.worker
+    if not isinstance(worker, _OrderLedgerApplier):
+        raise AuctionUnavailable("auction ledger worker does not support per-order apply")
+    pool = service.book_pool
+    service.open()
+    return GatewayDesk(
+        book=service.book,
+        pool=pool,
+        apply_ledger=worker.apply,
+        index_level=service.index_level,
+        grades=service.grades,
+        fee_bps=service.fee_bps,
+    )

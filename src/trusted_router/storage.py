@@ -566,6 +566,18 @@ class InMemoryStore:
                 key=lambda grant: grant.provider,
             )
 
+    def list_provider_access_for_provider(self, provider: str) -> list[ProviderAccessGrant]:
+        normalized_provider = normalize_provider_access_slug(provider)
+        with self._lock:
+            return sorted(
+                (
+                    grant
+                    for grant in self.provider_access_grants.values()
+                    if grant.provider == normalized_provider
+                ),
+                key=lambda grant: grant.user_id,
+            )
+
     def revoke_provider_access(self, user_id: str, provider: str) -> bool:
         normalized_provider = normalize_provider_access_slug(provider)
         with self._lock:

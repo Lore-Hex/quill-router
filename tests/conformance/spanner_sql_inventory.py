@@ -30,6 +30,15 @@ SQL_START = re.compile(
 EXCLUSIONS = {
     "storage_postgres.py": "PostgreSQL dialect adapter",
     "token_auction/book.py": "PostgreSQL dialect adapter: the exchange database's order book",
+    "token_auction/gateway_desk.py": (
+        "PostgreSQL dialect adapter: the gateway desk's statements in the exchange database"
+    ),
+    "token_auction/overload.py": (
+        "PostgreSQL dialect adapter: the pause rule's tables in the exchange database"
+    ),
+    "token_auction/usage.py": (
+        "PostgreSQL dialect adapter: a settlement's token split in the exchange database"
+    ),
     "token_auction/views.py": "PostgreSQL dialect adapter: read views over the exchange database",
 }
 # The Spanner SDK calls that send SQL or DML and whose scopes the manifest tracks.
