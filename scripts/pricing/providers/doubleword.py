@@ -9,6 +9,7 @@ from typing import Any
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
 
 SLUG = "doubleword"
+MANIFEST_STALE_FALLBACK = True
 BASE_URL = "https://api.doubleword.ai/v1"
 URL = f"{BASE_URL}/models?include=pricing"
 NATIVE_ID = "moonshotai/Kimi-K3.1-Pro"
