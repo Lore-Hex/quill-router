@@ -47,6 +47,8 @@ from tests.prepaid_records import (
     with_changed_copy_dict,
     with_hidden_bad_model,
     with_renamed_model_key,
+    with_tags_that_raise_when_copied,
+    with_unreadable_model,
 )
 from trusted_router import money
 from trusted_router.routable_payouts import (
@@ -4809,6 +4811,24 @@ def test_record_prepaid_generation_ignores_caller_dict_tricks(
     assert loaded_c is not None and all(type(key) is str for key in vars(loaded_c))
     assert store.record_prepaid_generation(given_c) is False
     assert_same_record(store.get_generation(id_c), pristine_c)
+
+    # (d) a field whose read raises, whatever it raises
+    id_d = f"gen-prepaid-unreadable-{unique}"
+    given_d = with_unreadable_model(
+        _prepaid_generation(id_d, workspace_id, key_hash, created_at=created_at)
+    )
+    with pytest.raises(ValueError, match="^prepaid_generation_must_be_a_plain_record$"):
+        store.record_prepaid_generation(given_d)
+    assert store.get_generation(id_d) is None
+
+    # (e) tags whose keys raise when the mapping is copied
+    id_e = f"gen-prepaid-raising-tags-{unique}"
+    given_e = with_tags_that_raise_when_copied(
+        _prepaid_generation(id_e, workspace_id, key_hash, created_at=created_at)
+    )
+    with pytest.raises(ValueError, match="^prepaid_generation_nested_values_not_allowed$"):
+        store.record_prepaid_generation(given_e)
+    assert store.get_generation(id_e) is None
 
 
 def test_record_prepaid_generation_reads_caller_object_once_per_field(

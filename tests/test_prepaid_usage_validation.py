@@ -34,9 +34,12 @@ from tests.prepaid_records import (
     narrowest_prepaid_generation,
     text_held,
     widest_prepaid_generation,
+    with_a_tag_key_that_acts_as_another,
     with_changed_copy_dict,
     with_hidden_bad_model,
     with_renamed_model_key,
+    with_tags_that_raise_when_copied,
+    with_unreadable_model,
 )
 from trusted_router import prepaid_usage
 from trusted_router.prepaid_usage import checked_prepaid_generation
@@ -1099,6 +1102,80 @@ def test_reproduction_b_hidden_bad_value_is_refused() -> None:
     given = with_hidden_bad_model(_generation())
     assert vars(given).items() == ()
     assert _refused_as_a_record(given) == VALUE_TYPE
+
+
+def test_a_field_whose_read_raises_is_refused_as_a_record() -> None:
+    # Not only a missing attribute: here the key the attribute is kept
+    # under raises when it is compared, so the read raises RuntimeError.
+    given = with_unreadable_model(_generation())
+    with pytest.raises(RuntimeError):
+        str(given.model)
+    with pytest.raises(ValueError) as caught:
+        checked_prepaid_generation(given)
+    assert str(caught.value) == PLAIN_RECORD
+    assert type(caught.value.__cause__) is RuntimeError
+    # and it answers before every other rule, as a missing field does
+    every_other = {
+        key: value
+        for rule, change in BREAKS.items()
+        if rule != PLAIN_RECORD
+        for key, value in change.items()
+    }
+    assert _refused_as_a_record(with_unreadable_model(_generation(**every_other))) == (
+        PLAIN_RECORD
+    )
+
+
+class _Interrupt(BaseException):
+    """Stands for an exit or an interrupt: not an ``Exception``."""
+
+
+def test_an_exit_or_interrupt_raised_by_a_read_passes_through() -> None:
+    # Only an Exception is turned into the refusal. What asks the whole
+    # process to stop is not swallowed and not renamed.
+    given = with_unreadable_model(_generation(), _Interrupt("stop"))
+    with pytest.raises(_Interrupt):
+        checked_prepaid_generation(given)
+
+
+def test_tags_whose_keys_raise_when_copied_are_refused_as_nested_values() -> None:
+    # Copying a dict can compare its keys, and these raise when compared.
+    # The answer is the nested-values rule, not the keys' own error ...
+    assert _refused_as_a_record(with_tags_that_raise_when_copied(_generation())) == NESTED
+    # ... in its usual place: an earlier rule that is broken as well answers
+    # first, and a later one does not
+    earlier = with_tags_that_raise_when_copied(_generation(**BREAKS[ID_CHARACTERS]))
+    assert _refused_as_a_record(earlier) == ID_CHARACTERS
+    later = with_tags_that_raise_when_copied(_generation(**BREAKS[VALUE_TYPE]))
+    assert _refused_as_a_record(later) == NESTED
+
+
+def test_a_tag_key_that_acts_as_another_is_refused_and_not_merged() -> None:
+    # A copy that compared keys would fold the key that is not text into
+    # the text key it equals, and the record would pass every rule with
+    # the other value under that key.
+    given = with_a_tag_key_that_acts_as_another(_generation())
+    assert len(given.tags) == 2
+    assert _refused_as_a_record(given) == NESTED
+
+
+def test_the_read_copies_only_tags_whose_keys_are_all_text() -> None:
+    # What keeps a key's own code from running, whenever an interpreter
+    # compares keys to copy a dict: the read copies a dict only when
+    # every key is exactly str, and leaves any other as read for the
+    # nested-values rule.
+    plain = _generation(tags={"k": "v", "other": "w"})
+    copied = prepaid_usage._read_fields(plain)["tags"]
+    assert type(copied) is dict and copied == plain.tags and copied is not plain.tags
+    for tags in (
+        {1: "v"}, {"k": "v", 2: "last"}, {None: "v"}, {_Text("k"): "v"},
+        {"k": "v", _Text("m"): "w"}, {_Text("m"): "w", "k": "v"},
+    ):
+        given = _generation(tags=tags)
+        assert prepaid_usage._read_fields(given)["tags"] is tags
+        assert _refused_as_a_record(given) == NESTED
+    raising = with_tags_that_raise_when_copied(_generation())
+    assert prepaid_usage._read_fields(raising)["tags"] is raising.tags
 
 
 def test_reproduction_c_renamed_key_keeps_plain_model_and_all_fields() -> None:

@@ -133,10 +133,14 @@ def _read_fields(generation: Generation) -> dict[str, Any]:
 
     This is the only function in this module that touches the caller's object.
     Every field is read by its literal attribute name (never through a
-    computed name) in dataclass declaration order. Plain ``list`` and ``dict``
-    values for ``app_categories`` and ``tags`` are shallow-copied before any
-    check runs so every check operates on the copies; any other type stays as
-    read for the nested-values rule to refuse.
+    computed name) in dataclass declaration order. A ``list`` in
+    ``app_categories``, and a ``dict`` in ``tags`` whose keys are all exactly
+    ``str``, are shallow-copied before any check runs so every check operates
+    on the copies; anything else stays as read for the nested-values rule to
+    refuse. (Copying a ``dict`` may compare its keys, and a key that is not
+    exactly ``str`` could raise then, so such a ``dict`` is not copied.) A
+    read that raises an ``Exception`` of any kind refuses the object as not
+    a plain record; an exit or an interrupt passes through.
     """
     try:
         values: dict[str, Any] = {
@@ -203,13 +207,21 @@ def _read_fields(generation: Generation) -> dict[str, Any]:
             "video_generate_audio": generation.video_generate_audio,
             "requested_model": generation.requested_model,
         }
-    except AttributeError as exc:
+    except Exception as exc:
+        # Whatever the read raised: a deleted attribute, or a key of the
+        # caller's own making that raises when it is compared. Nothing has
+        # been read from a store or written yet. An exit or an interrupt (a
+        # BaseException that is not an Exception) is not caught.
         raise ValueError("prepaid_generation_must_be_a_plain_record") from exc
     categories = values["app_categories"]
     if type(categories) is list:
         values["app_categories"] = list(categories)
     tags = values["tags"]
-    if type(tags) is dict:
+    if type(tags) is dict and all(type(key) is str for key in tags):
+        # Copying a dict may compare its keys, and a key of the caller's own
+        # making can raise when it is compared; keys that are exactly str
+        # run no code of the caller's. A dict with any other key stays as
+        # read, and the nested-values rule refuses it in its usual place.
         values["tags"] = dict(tags)
     return values
 
@@ -438,6 +450,13 @@ def checked_prepaid_generation(generation: Generation) -> Generation:
     caller that lies about its object's contents, because the fresh record
     is built only from what was read and checked.
 
+    Code of the caller's own (a key or a value that raises when it is
+    compared, hashed, measured or iterated) can run only while the fields
+    are read, where any ``Exception`` becomes the first refusal below.
+    After the read a value is tested for identity and for its exact type
+    only, until that type is known to be a built-in one, so the answer is
+    a fresh record or the ``ValueError`` of a rule.
+
     Every backend calls this before it reads or writes anything and writes
     the fresh record it returns, so all of them refuse the same inputs with
     the same ``ValueError`` text. An attribute of the caller's object that
@@ -450,7 +469,8 @@ def checked_prepaid_generation(generation: Generation) -> Generation:
 
     ``prepaid_generation_must_be_a_plain_record``
         the object is not exactly a ``Generation``, or a field of it cannot
-        be read.
+        be read: the read raises an ``Exception`` of any kind (an exit or an
+        interrupt passes through).
     ``prepaid_generation_needs_id_and_workspace``
         ``id`` or ``workspace_id`` is not non-empty text.
     ``prepaid_generation_key_hash_must_be_text``

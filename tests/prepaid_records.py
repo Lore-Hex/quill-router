@@ -157,6 +157,94 @@ class _RenamedKey(str):
         return "renamed"
 
 
+class _UnreadableKey(str):
+    """An attribute name that raises ``error`` when it is compared."""
+
+    __hash__ = str.__hash__
+    error: BaseException
+
+    def __eq__(self, other: object) -> bool:
+        raise self.error
+
+
+def with_unreadable_model(
+    generation: Generation, error: BaseException | None = None
+) -> Generation:
+    """Keep ``model`` under a key that raises when the attribute is looked up.
+
+    It raises ``error``, or a ``RuntimeError`` when none is given.
+    """
+    state = vars(generation)
+    model = state.pop("model")
+    key = _UnreadableKey("model")
+    key.error = RuntimeError("cannot read model") if error is None else error
+    state[key] = model
+    return generation
+
+
+class _CollidingKey(str):
+    """A key with one hash for all, which raises when compared once ``armed``."""
+
+    armed: list[bool]
+
+    def __hash__(self) -> int:
+        return 0
+
+    def __eq__(self, other: object) -> bool:
+        if self.armed[0]:
+            raise RuntimeError("tag key compared")
+        return self is other
+
+
+def with_tags_that_raise_when_copied(generation: Generation) -> Generation:
+    """Give ``tags`` two keys that raise when compared, in a ``dict`` with gaps.
+
+    CPython copies a ``dict`` that has had entries deleted entry by entry,
+    and compares keys whose hashes are equal while it does.
+    """
+    armed = [False]
+    first, second = _CollidingKey("a"), _CollidingKey("b")
+    first.armed = second.armed = armed
+    tags: dict[Any, str] = {first: "x", second: "y"}
+    for filler in range(100):
+        tags[f"filler-{filler}"] = ""
+    for filler in range(100):
+        del tags[f"filler-{filler}"]
+    armed[0] = True
+    generation.tags = tags
+    return generation
+
+
+class _ActsAsAnotherKey:
+    """Not text. Once ``armed`` it equals the text ``a``, whose hash it has."""
+
+    armed = False
+
+    def __hash__(self) -> int:
+        return hash("a")
+
+    def __eq__(self, other: object) -> bool:
+        return self is other or (self.armed and type(other) is str and other == "a")
+
+
+def with_a_tag_key_that_acts_as_another(generation: Generation) -> Generation:
+    """Give ``tags`` the text key ``a`` and a key that is not text but equals it.
+
+    A copy that compares keys folds the two into one and keeps the second
+    value under the text key: ``{"a": "taken over"}``, which every rule
+    would pass. The ``dict`` has gaps, as in the helper above.
+    """
+    key = _ActsAsAnotherKey()
+    tags: dict[Any, str] = {"a": "kept", key: "taken over"}
+    for filler in range(100):
+        tags[f"filler-{filler}"] = ""
+    for filler in range(100):
+        del tags[f"filler-{filler}"]
+    key.armed = True
+    generation.tags = tags
+    return generation
+
+
 def with_changed_copy_dict(generation: Generation) -> Generation:
     """Replace ``__dict__`` with a dict subclass whose deepcopy alters ``model``."""
     generation.__dict__ = _ChangedCopyState(vars(generation))
