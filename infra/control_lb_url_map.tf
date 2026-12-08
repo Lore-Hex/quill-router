@@ -107,7 +107,7 @@ resource "google_compute_url_map" "control" {
         "/v1", "/v1/*", "/models/user", "/v1/models/user", "/bedrock-group-buy", "/bedrock-group-buy/*",
         "/google_oauth_callback", "/github_oauth_callback", "/console", "/console/*", "/provider", "/provider/*",
         "/mcp", "/chat-proxy", "/chat-proxy/*", "/auth", "/auth/*", "/byok", "/byok/*", "/credits", "/credits/*",
-        "/billing", "/billing/*", "/broadcast", "/broadcast/*", "/pool", "/pool/*", "/custom-models", "/custom-models/*",
+        "/billing", "/billing/*", "/broadcast", "/broadcast/*", "/pool/orders", "/custom-models", "/custom-models/*",
         "/user-models", "/user-models/*", "/earnings", "/earnings/*", "/key", "/keys", "/keys/*", "/activity", "/requests", "/requests/*", "/generation", "/generation/*",
         "/client-events", "/workspaces", "/workspaces/*", "/organization", "/organization/*", "/chat/completions",
         "/messages", "/embeddings", "/responses", "/audio", "/audio/*", "/rerank", "/videos", "/videos/*",

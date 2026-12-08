@@ -270,9 +270,9 @@ def test_disabled_renderer_differential_against_base(
     assert "/earnings" not in expected_control["paths"]
     index = expected_control["paths"].index("/user-models/*") + 1
     expected_control["paths"][index:index] = ["/earnings", "/earnings/*"]
-    assert not {"/pool", "/pool/*"} & set(expected_control["paths"])
+    assert "/pool/orders" not in expected_control["paths"]
     index = expected_control["paths"].index("/payouts/*") + 1
-    expected_control["paths"][index:index] = ["/pool", "/pool/*"]
+    expected_control["paths"][index:index] = ["/pool/orders"]
     assert not {"/requests", "/requests/*"} & set(expected_control["paths"])
     index = expected_control["paths"].index("/activity") + 1
     expected_control["paths"][index:index] = ["/requests", "/requests/*"]
@@ -384,5 +384,11 @@ def test_pool_orders_aliases_route_to_control_in_both_renderers(
     for prefix in ("", "/v1"):
         path = prefix + "/pool/orders"
         assert _resolve_backend(rendered, "trustedrouter.com", path) == CONTROL
-    assert any({"/pool", "/pool/*", "/v1", "/v1/*"} <= rule
+    # Only the orders list goes to the control service. "/pool" itself and
+    # anything else under it stay where an unlisted path goes.
+    unlisted = _resolve_backend(rendered, "trustedrouter.com", "/no-such-page")
+    assert unlisted != CONTROL
+    for path in ("/pool", "/pool/", "/pool/other", "/pool/orders/x"):
+        assert _resolve_backend(rendered, "trustedrouter.com", path) == unlisted
+    assert any({"/pool/orders", "/v1", "/v1/*"} <= rule
                for rule in _terraform_rule_paths("trusted-router-control-backend"))

@@ -100,8 +100,8 @@ CONTROL_PATH_PATTERNS = (
     "/broadcast/*",
     "/payouts",
     "/payouts/*",
-    "/pool",
-    "/pool/*",
+    # Only the orders list. "/pool" itself stays with the public service.
+    "/pool/orders",
     "/custom-models",
     "/custom-models/*",
     "/user-models",
