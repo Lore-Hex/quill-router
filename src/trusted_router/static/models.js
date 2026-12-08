@@ -24,6 +24,15 @@
   const originSummary = explorer.querySelector("[data-origin-summary]");
   const openWeights = explorer.querySelector("[data-open-weights-filter]");
   const dropdowns = [...explorer.querySelectorAll("[data-models-dd]")];
+  const sheet = explorer.querySelector("[data-filter-sheet]");
+  const sheetOpen = explorer.querySelector("[data-filter-sheet-open]");
+  const sheetDim = explorer.querySelector("[data-filter-sheet-dim]");
+  const sheetTotal = explorer.querySelector("[data-filter-sheet-total]");
+  const filterCount = explorer.querySelector("[data-filter-count]");
+  const devNotes = explorer.querySelector("[data-dev-notes]");
+  // Phones and tablets (the card layout) use the Filters panel; wider screens use the filter row.
+  const panelLayout = window.matchMedia("(max-width: 900px)");
+  const panelIsOpen = () => Boolean(sheet && sheet.hasAttribute("data-open"));
   const pageSize = Number.parseInt(explorer.dataset.pageSize || "24", 10);
   const params = new URLSearchParams(window.location.search);
   const kinds = new Set(kindTabs.map((tab) => tab.dataset.modelKindTab));
@@ -170,6 +179,13 @@
       showMore.textContent = `Show ${Math.min(pageSize, remaining)} more models`;
     }
     clearButtons.forEach((button) => { button.hidden = !filtersActive(); });
+    if (sheetTotal) sheetTotal.textContent = `Show ${matches.length} ${matches.length === 1 ? "model" : "models"}`;
+    if (filterCount) {
+      const chosen = (privacy() !== "open" ? 1 : 0) + origins().length + (openWeights.checked ? 1 : 0);
+      filterCount.textContent = String(chosen);
+      filterCount.hidden = chosen === 0;
+      sheetOpen.setAttribute("aria-label", chosen ? `Filters, ${chosen} on` : "Filters");
+    }
     const requestParams = new URLSearchParams({ category: "model" });
     if (search.value.trim()) requestParams.set("model", search.value.trim().slice(0, 200));
     requestLinks.forEach((link) => {
@@ -205,6 +221,7 @@
   originOptions.forEach((option) => option.addEventListener("change", refresh));
   privacyOptions.forEach((option) => option.addEventListener("change", () => {
     refresh();
+    if (panelIsOpen()) return;
     const dropdown = option.closest("details");
     dropdown.open = false;
     dropdown.querySelector("summary").focus();
@@ -224,14 +241,18 @@
   }));
 
   // One dropdown open at a time; outside clicks and Escape close it.
+  // Inside the Filters panel both lists stay open, so these rules apply to the filter row only.
   dropdowns.forEach((dropdown) => dropdown.addEventListener("toggle", () => {
+    if (panelIsOpen()) return;
     if (dropdown.open) dropdowns.forEach((other) => { if (other !== dropdown) other.open = false; });
   }));
   document.addEventListener("click", (event) => {
+    if (panelIsOpen()) return;
     dropdowns.forEach((dropdown) => { if (dropdown.open && !dropdown.contains(event.target)) dropdown.open = false; });
   });
   document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") return;
+    if (panelIsOpen()) { setPanel(false); return; }
     dropdowns.forEach((dropdown) => {
       if (!dropdown.open) return;
       dropdown.open = false;
@@ -446,6 +467,45 @@
       }
     });
   });
+
+  // The Filters panel (phones and tablets). Results update behind it as filters change;
+  // "Show N models", the close button, Escape or a tap on the dimmed page closes it.
+  function setPanel(open) {
+    if (!sheet) return;
+    const wasOpen = panelIsOpen();
+    if (open && !panelLayout.matches) return;
+    sheet.toggleAttribute("data-open", open);
+    sheetDim.hidden = !open;
+    sheetOpen.setAttribute("aria-expanded", String(open));
+    document.documentElement.classList.toggle("models-sheet-open", open);
+    if (open) {
+      sheet.setAttribute("role", "dialog");
+      sheet.setAttribute("aria-modal", "true");
+      dropdowns.forEach((dropdown) => { dropdown.open = true; });
+      sheet.scrollTop = 0;
+      sheet.querySelector("#models-filter-sheet-title").focus({ preventScroll: true });
+    } else {
+      sheet.removeAttribute("role");
+      sheet.removeAttribute("aria-modal");
+      dropdowns.forEach((dropdown) => { dropdown.open = false; });
+      if (wasOpen && panelLayout.matches) sheetOpen.focus({ preventScroll: true });
+    }
+  }
+  if (sheet) {
+    sheetOpen.addEventListener("click", () => setPanel(true));
+    sheetDim.addEventListener("click", () => setPanel(false));
+    sheet.querySelectorAll("[data-filter-sheet-close]").forEach((button) => button.addEventListener("click", () => setPanel(false)));
+    sheet.querySelector("[data-filter-sheet-reset]").addEventListener("click", () => {
+      sort.value = "featured";
+      privacyOptions.forEach((option) => { option.checked = option.value === "open"; });
+      originOptions.forEach((option) => { option.checked = false; });
+      openWeights.checked = false;
+      refresh();
+    });
+    panelLayout.addEventListener("change", () => setPanel(false));
+  }
+  // Phones fold the developer notes away; wider screens keep them open.
+  if (devNotes && panelLayout.matches) devNotes.open = false;
 
   // Cards (phones and tablets): a tap anywhere on the card opens its providers, not just the small arrow.
   // The name link, the copy button and the model ID keep their own behaviour.

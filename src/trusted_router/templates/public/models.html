@@ -45,10 +45,19 @@
     <label class="models-filter models-filter-search">
       <span class="models-filter-label">Search</span>
       <span class="models-search-box">
+        <svg class="models-search-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg>
         <input type="search" data-model-search aria-label="Search models" aria-controls="model-results" placeholder="Name, family or provider" autocomplete="off" spellcheck="false">
         <kbd aria-hidden="true">⌘K</kbd>
       </span>
     </label>
+    {#- Phones and tablets: the other filters live in a panel that slides up from the bottom (models.js).
+        On wider screens the panel's wrapper has no box of its own and the filters sit in one row, as designed. #}
+    <button type="button" class="models-filters-open" aria-expanded="false" aria-controls="models-filter-sheet" data-filter-sheet-open>Filters<span class="models-filters-n" data-filter-count hidden></span></button>
+    <div class="models-filter-sheet" id="models-filter-sheet" aria-labelledby="models-filter-sheet-title" data-filter-sheet>
+    <div class="models-sheet-head">
+      <h2 class="models-sheet-title" id="models-filter-sheet-title" tabindex="-1">Filters</h2>
+      <button type="button" class="models-sheet-close" aria-label="Close filters" data-filter-sheet-close><span aria-hidden="true">×</span></button>
+    </div>
     <div class="models-filter models-filter-privacy">
       <span class="models-filter-label" id="models-privacy-label">Privacy</span>
       <details class="models-dd" data-models-dd>
@@ -98,7 +107,13 @@
       <input type="checkbox" data-open-weights-filter>
       <span>Open weights</span>
     </label>
+    <div class="models-sheet-foot">
+      <button type="button" class="models-sheet-reset" data-filter-sheet-reset>Clear</button>
+      <button type="button" class="models-sheet-done" data-filter-sheet-close data-filter-sheet-total>Show models</button>
+    </div>
+    </div>
   </div>
+  <div class="models-sheet-dim" data-filter-sheet-dim hidden></div>
 
   <div class="models-status">
     <p class="models-kind-count"><span data-model-result-count role="status">600+ models</span></p>
@@ -202,10 +217,14 @@
     <p>Labels describe available provider routes, not every route. <a href="/docs#trusted-tier">Privacy routing</a></p>
   </div>
 
+  {#- Phones fold these notes away (models.js closes the fold there); wider screens show them as before. #}
+  <details class="models-dev-notes" open data-dev-notes>
+  <summary>For developers</summary>
   <div class="model-catalog-note">
     <p><strong>API JSON remains</strong> at <code>{{ api_base_url }}/models</code> with an API key. Use <code>trustedrouter/auto</code> for general routing, <code>trustedrouter/eu</code> for EU-focused routes, or a privacy floor such as <code>trustedrouter/zdr</code> or <code>trustedrouter/e2e</code>.</p>
     <p>Prices are customer prices per one million tokens unless another billing unit is shown. Character-billed speech is labeled per million input characters; Gemini speech uses text-input and audio-output tokens. Cached input is shown only when a provider publishes a distinct cache-read rate. Filter open weights or browse <a href="/us-ai-models">US</a>, <a href="/eu-ai-models">European</a>, and <a href="/china-ai-models">Chinese</a> model guides.</p>
   </div>
+  </details>
   <section class="models-tools" aria-labelledby="models-tools-heading">
     <h2 id="models-tools-heading">Go deeper</h2>
     <nav class="models-tools-links" aria-label="Model tools">

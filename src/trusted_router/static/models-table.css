@@ -256,3 +256,78 @@
 @media (min-width:1180px){.public-wrap:has(.models-table-explorer){--page-max:clamp(var(--tr-space-content),calc(100vw - 112px),1260px)}}
 /* When an ID is still too long, "· Open weights" moves down as one piece. */
 .models-name-meta .models-ow-tag{white-space:nowrap}
+
+/* Filters panel and developer notes: wide screens show the designed filter row and the notes as before. */
+.models-filters-open,.models-sheet-head,.models-sheet-foot,.models-sheet-dim,.models-search-icon,.models-dev-notes>summary{display:none}
+.models-filter-sheet{display:contents}
+
+/* Phones and tablets: search plus a Filters button; the filters open in a panel from the bottom of the screen.
+   The panel stops short of the top, the page behind is dimmed, and a tap on it closes the panel. */
+@media (max-width:900px){
+  .models-filters{display:flex;gap:10px;align-items:stretch}
+  .models-filter-search{flex:1;min-width:0;gap:0}
+  .models-filter-search>.models-filter-label{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+  .models-search-box{min-height:44px;font-size:16px}
+  .models-search-icon{display:block;flex:none;color:var(--mt-ink-2)}
+  .models-filters-open{all:unset;box-sizing:border-box;cursor:pointer;display:inline-flex;align-items:center;gap:8px;min-height:44px;padding:0 14px;border:1px solid var(--mt-ink);background:var(--mt-box);font:500 16px/1 var(--mt-sans);color:var(--mt-ink);touch-action:manipulation}
+  .models-filters-open:focus-visible,.models-sheet-close:focus-visible,.models-sheet-foot button:focus-visible{outline:1px solid var(--tr-color-focus);outline-offset:2px}
+  .models-filters-n{display:inline-grid;place-items:center;min-width:20px;height:20px;padding:0 5px;box-sizing:border-box;background:var(--mt-ink);color:var(--mt-box);font:600 12px/1 var(--mt-mono)}
+  .models-filters-n[hidden]{display:none}
+
+  .models-filter-sheet{display:none}
+  .models-filter-sheet[data-open]{display:block;position:fixed;left:0;right:0;bottom:0;z-index:1001;max-height:min(80vh,640px);overflow-y:auto;overscroll-behavior:contain;box-sizing:border-box;padding:0 20px;background:var(--mt-box);border-top:1px solid var(--mt-ink);box-shadow:0 -12px 32px rgba(0,0,0,.14);animation:models-sheet-in .18s ease-out}
+  .models-sheet-dim:not([hidden]){display:block;position:fixed;inset:0;z-index:1000;background:rgba(20,18,15,.42);animation:models-dim-in .18s ease-out}
+  html.models-sheet-open{overflow:hidden}
+  .models-sheet-head{display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:1;margin:0 -20px;padding:4px 6px 4px 20px;background:var(--mt-box);border-bottom:1px solid var(--mt-rule)}
+  #models-filter-sheet-title{margin:0;font:600 18px/1.2 var(--mt-sans);letter-spacing:normal;text-transform:none;color:var(--mt-ink)}
+  .models-sheet-title:focus{outline:none}
+  .models-sheet-close{all:unset;box-sizing:border-box;cursor:pointer;display:grid;place-items:center;width:48px;height:48px;font:300 30px/1 var(--mt-sans);color:var(--mt-ink)}
+
+  .models-filter-sheet .models-filter{display:block;margin-top:14px}
+  .models-filter-sheet .models-filter-label{display:block;margin-bottom:4px;font-size:12px}
+  /* Privacy: one short row per level; only the chosen level shows its line of help. */
+  .models-filter-sheet .models-dd>summary{display:none}
+  .models-filter-sheet .models-dd-panel{position:static;width:auto;max-height:none;overflow:visible;margin:0;padding:0;border:0;background:none}
+  .models-filter-sheet .models-dd-option{gap:12px;align-items:flex-start;min-height:38px;box-sizing:border-box;padding:9px 0 0;border-top:0;background:none}
+  .models-filter-sheet .models-dd-option:hover,.models-filter-sheet .models-dd-option:has(input:checked){background:none}
+  .models-filter-sheet .models-dd-option input{width:20px;height:20px;min-height:0;margin:0;padding:0;flex:none}
+  .models-filter-sheet .models-dd-text{gap:3px}
+  .models-filter-sheet .models-dd-detail{display:none}
+  .models-filter-sheet .models-dd-use{display:none;font-size:15px;line-height:1.35;color:var(--mt-ink)}
+  .models-filter-sheet .models-dd-option:has(input:checked) .models-dd-use{display:block}
+  .models-filter-sheet .models-dd-option:has(input:checked){padding-bottom:4px}
+  .models-filter-sheet .models-dd-text .models-badge{padding:4px 7px;font-size:11px}
+  .models-filter-sheet .models-dd-plain{padding:0;font-size:12px}
+  /* Origin: tap-to-toggle chips. */
+  .models-filter-sheet .models-filter-origin fieldset{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+  .models-filter-sheet .models-dd-intro{position:absolute;width:1px;height:1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+  .models-filter-sheet .models-dd-intro span{display:inline;color:inherit}
+  .models-filter-sheet .models-dd-check{position:relative;padding:0;border:0;background:none}
+  .models-filter-sheet .models-dd-check input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer}
+  .models-filter-sheet .models-dd-tag{display:block;padding:11px 11px;border:1px solid var(--mt-ink);background:var(--mt-box);font:400 15px/1 var(--mt-sans);letter-spacing:0;text-transform:none;color:var(--mt-ink)}
+  .models-filter-sheet .models-dd-check:has(input:checked) .models-dd-tag{background:var(--mt-ink);color:var(--mt-box)}
+  .models-filter-sheet .models-dd-check:has(input:focus-visible) .models-dd-tag{outline:1px solid var(--tr-color-focus);outline-offset:2px}
+  .models-filter-sheet .models-select{min-height:44px;font-size:16px}
+  /* Sort and Open weights share one row. */
+  .models-filter-sheet .models-filter-sort{display:inline-flex;vertical-align:bottom;width:56%;margin-right:4%}
+  .models-filter-sheet .models-open-weights{display:inline-flex;vertical-align:bottom;width:calc(40% - 12px);min-height:44px;font-size:16px}
+  .models-sheet-foot{display:flex;gap:10px;position:sticky;bottom:0;margin:14px -20px 0;padding:12px 20px calc(12px + env(safe-area-inset-bottom,0px));background:var(--mt-box);border-top:1px solid var(--mt-rule)}
+  .models-sheet-foot button{all:unset;box-sizing:border-box;cursor:pointer;flex:1;display:grid;place-items:center;min-height:48px;padding:0 12px;border:1px solid var(--mt-ink);font:500 16px/1 var(--mt-sans);color:var(--mt-ink);text-align:center;touch-action:manipulation}
+  .models-sheet-foot .models-sheet-done{flex:1.6;background:var(--mt-ink);color:var(--mt-box)}
+
+  /* Below the list: the privacy tags are explained in the Filters panel, so only the one-line note stays;
+     developer notes fold away; the tool links wrap as plain links. */
+  .catalog-privacy-legend dl{display:none}
+  .models-dev-notes{border-top:1px solid var(--mt-rule);border-bottom:1px solid var(--mt-rule)}
+  .models-dev-notes>summary{display:flex;justify-content:space-between;align-items:center;min-height:52px;cursor:pointer;list-style:none;font:500 16px/1 var(--mt-sans);color:var(--mt-ink)}
+  .models-dev-notes>summary::-webkit-details-marker{display:none}
+  .models-dev-notes>summary::after{content:"+";font:300 26px/1 var(--mt-sans)}
+  .models-dev-notes[open]>summary::after{content:"\2212"}
+  .models-dev-notes .model-catalog-note{border-top:0;padding-top:0}
+  :root[data-brand] .models-table-explorer .models-tools{margin-top:28px;padding-top:0;border-top:0}
+  :root[data-brand] .models-table-explorer .models-tools-links{display:flex;flex-wrap:wrap;gap:14px 22px}
+  :root[data-brand] .models-table-explorer .models-tools-links a{padding:0;border:0;font-size:16px}
+}
+@keyframes models-sheet-in{from{transform:translateY(24px);opacity:.6}to{transform:none;opacity:1}}
+@keyframes models-dim-in{from{opacity:0}to{opacity:1}}
+@media (prefers-reduced-motion:reduce){.models-filter-sheet[data-open],.models-sheet-dim:not([hidden]){animation:none}}
