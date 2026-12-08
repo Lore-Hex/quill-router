@@ -59,6 +59,7 @@ from trusted_router.token_auction.book import (
     DEFAULT_LAPSE_LIMIT,
     AuctionBook,
     ConflictError,
+    NotFoundError,
     RestingOrders,
 )
 from trusted_router.token_auction.fence import (
@@ -1168,11 +1169,24 @@ class AuctionService:
         idx_level: int | None = None
         try:
             idx_level = self.index_level(grade)
-            result = self._book.run_round(
-                grade,
-                index_level=idx_level,
-                once_per_minute=True,
-            )
+            try:
+                result = self._book.run_round(
+                    grade,
+                    index_level=idx_level,
+                    once_per_minute=True,
+                )
+            except NotFoundError:
+                try:
+                    self._book.add_grade(grade)
+                except ConflictError:
+                    pass
+                else:
+                    logger.info("auction_tick.grade_added grade=%s", grade)
+                result = self._book.run_round(
+                    grade,
+                    index_level=idx_level,
+                    once_per_minute=True,
+                )
         except ConflictError as exc:
             logger.warning(
                 "auction_tick.round_refused grade=%s reason=%s error_type=%s",

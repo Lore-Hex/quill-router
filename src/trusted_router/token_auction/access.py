@@ -19,9 +19,12 @@ def workspace_allowed(settings: Settings, workspace_id: str) -> bool:
     return not allowed or workspace_id in allowed
 
 
-def selling_allowed(settings: Settings, workspace_id: str) -> bool:
-    """Return True when ``workspace_id`` may create a Pool offer or turn one on.
+def selling_allowed(settings: Settings, provider: str, workspace_id: str) -> bool:
+    """Return True when ``workspace_id`` may create or turn on an offer of ``provider``'s.
 
-    Pool being open to a workspace lets it buy. Selling has a switch of its own.
+    Pool being open to a workspace lets it buy. Selling also needs the provider
+    to be listed, and an empty list lets nobody sell.
     """
-    return settings.auction_selling_enabled and workspace_allowed(settings, workspace_id)
+    return provider in settings.auction_selling_provider_slugs and workspace_allowed(
+        settings, workspace_id
+    )

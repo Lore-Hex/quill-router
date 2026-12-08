@@ -45,7 +45,7 @@ def pg_pool_env() -> Iterator[tuple[Settings, str]]:
         environment="test",
         service_surface="combined",
         auction_enabled=True,
-        auction_selling_enabled=True,
+        auction_selling_providers="chutes",
         auction_database_url=dsn,
         auction_database_schema=schema,
         auction_grades="advanced,professional,efficient",

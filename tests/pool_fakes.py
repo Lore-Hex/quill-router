@@ -10,7 +10,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from trusted_router.pool_portal import PoolExchange
-from trusted_router.token_auction import lifecycle, pricing
+from trusted_router.token_auction import lifecycle, plain_grade, pricing
 from trusted_router.token_auction.book import (
     MAX_IDENTIFIER_BYTES,
     ConflictError,
@@ -110,7 +110,14 @@ class FakeBook:
         self.grades: set[str] = (
             set(grades)
             if grades is not None
-            else {"advanced", "professional", "efficient"}
+            else {
+                "advanced",
+                "professional",
+                "efficient",
+                "advanced-open",
+                "professional-open",
+                "efficient-open",
+            }
         )
         self.offers: dict[str, Offer] = {}
         self._sequence = 0
@@ -551,7 +558,9 @@ class FakeExchange:
     def index_level(self, grade: str) -> int | None:
         if self.index_error is not None:
             raise self.index_error
-        return self.index_levels.get(grade)
+        if grade in self.index_levels:
+            return self.index_levels[grade]
+        return self.index_levels.get(plain_grade(grade))
 
     def as_exchange(self) -> PoolExchange:
         if self.doorway_error is not None:

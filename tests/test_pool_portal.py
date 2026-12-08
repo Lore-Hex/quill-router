@@ -290,6 +290,9 @@ def test_price_rate_and_percent_formatting() -> None:
     assert grade_title("advanced") == "Advanced"
     assert grade_title("professional") == "Professional"
     assert grade_title("efficient") == "Efficient"
+    assert grade_title("advanced-open") == "Advanced (open)"
+    assert grade_title("professional-open") == "Professional (open)"
+    assert grade_title("efficient-open") == "Efficient (open)"
     assert grade_title("custom") == "Custom"
 
     ts = datetime(2026, 12, 6, 9, 5, 0, tzinfo=UTC)
@@ -353,6 +356,49 @@ def test_offer_choices_and_qualifying_models_honor_configured_grades(
     assert by_grade == (
         ("professional", "Professional", ("deepseek/deepseek-v4.1-flash-1017", "z-ai/glm-5.2")),
         ("advanced", "Advanced", ("moonshotai/kimi-k3",)),
+    )
+
+    synthetic_six = (
+        *synthetic,
+        OfferablePair("advanced-open", "chutes", "moonshotai/kimi-k3"),
+        OfferablePair("advanced-open", "deepinfra", "openai/gpt-6-sol"),
+        OfferablePair("professional-open", "tinfoil", "deepseek/deepseek-v4.1-flash-1017"),
+        OfferablePair("professional-open", "deepinfra", "google/gemini-3.8-flash"),
+        OfferablePair("efficient-open", "openai", "openai/gpt-6-luna"),
+    )
+    monkeypatch.setattr(offerable, "offerable_pairs", lambda: synthetic_six)
+
+    collapsed = qualifying_models_by_grade(
+        (
+            "advanced",
+            "professional",
+            "efficient",
+            "advanced-open",
+            "professional-open",
+            "efficient-open",
+        )
+    )
+    assert collapsed == (
+        ("advanced", "Advanced", ("moonshotai/kimi-k3", "openai/gpt-6-sol")),
+        (
+            "professional",
+            "Professional",
+            (
+                "deepseek/deepseek-v4.1-flash-1017",
+                "z-ai/glm-5.2",
+                "google/gemini-3.8-flash",
+            ),
+        ),
+        (
+            "efficient",
+            "Efficient",
+            ("deepseek/deepseek-v4-flash-0731", "openai/gpt-6-luna"),
+        ),
+    )
+
+    open_only = qualifying_models_by_grade(("advanced-open",))
+    assert open_only == (
+        ("advanced-open", "Advanced (open)", ("moonshotai/kimi-k3", "openai/gpt-6-sol")),
     )
 
 

@@ -189,6 +189,7 @@ jobs:
         env:
           TR_POOL_DEPLOY: ${{ vars.TR_POOL_DEPLOY || '0' }}
           TR_AUCTION_ALLOWED_WORKSPACES: ${{ secrets.TR_AUCTION_ALLOWED_WORKSPACES || '' }}
+          TR_AUCTION_SELLING_PROVIDERS: ${{ secrets.TR_AUCTION_SELLING_PROVIDERS || '' }}
         run: bash scripts/deploy/pool_preflight.sh
       - name: Acquire production deployment mutex
         id: acquire_mutex
@@ -629,6 +630,7 @@ jobs:
           TR_TRUST_STRIPE_ACCOUNT_ID: ${{ vars.TR_TRUST_STRIPE_ACCOUNT_ID || '' }}
           TR_POOL_DEPLOY: ${{ vars.TR_POOL_DEPLOY || '0' }}
           TR_AUCTION_ALLOWED_WORKSPACES: ${{ secrets.TR_AUCTION_ALLOWED_WORKSPACES || '' }}
+          TR_AUCTION_SELLING_PROVIDERS: ${{ secrets.TR_AUCTION_SELLING_PROVIDERS || '' }}
         run: |
           set -euo pipefail
 
