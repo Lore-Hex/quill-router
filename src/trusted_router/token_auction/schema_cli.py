@@ -44,6 +44,14 @@ class _UnusedCreditStore:
         _ = (workspace_id, amount_microdollars, event_id)
         raise RuntimeError("schema_cli does not use a credit store")
 
+    def get_pool_book_mark(self, book_id: str) -> int | None:
+        _ = book_id
+        raise RuntimeError("schema_cli does not use a credit store")
+
+    def put_pool_book_mark(self, book_id: str, mark: int) -> None:
+        _ = (book_id, mark)
+        raise RuntimeError("schema_cli does not use a credit store")
+
 
 def _parser() -> argparse.ArgumentParser:
     return argparse.ArgumentParser(description=__doc__)

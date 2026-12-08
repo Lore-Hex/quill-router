@@ -157,6 +157,19 @@ class ConflictError(AuctionError):
     """The request conflicts with existing or concurrent exchange state."""
 
 
+class BookStopped(AuctionError):
+    """Raised when the book refuses a change because of the fence. Nothing was changed.
+
+    ``reason`` is ``"stopped"`` (the book is stopped until an operator clears
+    it), ``"unverified"`` (no run of the round job has verified it recently) or
+    ``"missing"`` (the database has no fence row or table yet).
+    """
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(f"the exchange book is closed ({reason})")
+
+
 class OutboxKind(StrEnum):
     """Kinds of ledger instructions written to ``auction_ledger_outbox``."""
 

@@ -60,6 +60,7 @@ from trusted_router.token_auction.book import (
     AuctionBook,
     ConflictError,
 )
+from trusted_router.token_auction.fence import BookFence, BookMarkStore, TickFence
 from trusted_router.token_auction.ledger import (
     AuctionLedgerWorker,
     CreditStore,
@@ -141,6 +142,14 @@ class _UnavailableCreditStore:
         _ = (workspace_id, amount_microdollars, event_id)
         raise _UnavailableDrainError(self.error_type)
 
+    def get_pool_book_mark(self, book_id: str) -> int | None:
+        _ = book_id
+        raise _UnavailableDrainError(self.error_type)
+
+    def put_pool_book_mark(self, book_id: str, mark: int) -> None:
+        _ = (book_id, mark)
+        raise _UnavailableDrainError(self.error_type)
+
 
 class _UnavailableDrainWorker:
     """AuctionDrainWorker stand-in that marks the ledger part failed with a fixed error_type."""
@@ -186,7 +195,7 @@ def _innermost_frame_location(exc: BaseException) -> str:
     return f"{filename}:{frame.f_code.co_name}:{tb.tb_lineno}"
 
 
-class AuctionStore(CreditStore, PrepaidUsageStore, Protocol):
+class AuctionStore(CreditStore, PrepaidUsageStore, BookMarkStore, Protocol):
     """Store surface required by ``build_auction_service``."""
 
 
@@ -591,6 +600,7 @@ class AuctionService:
         *,
         book: AuctionBook,
         worker: AuctionDrainWorker,
+        fence: TickFence,
         fee_bps: int,
         grades: tuple[str, ...],
         schema: str = "auction",
@@ -601,6 +611,7 @@ class AuctionService:
     ) -> None:
         self._book = book
         self._worker = worker
+        self._fence = fence
         self.fee_bps = fee_bps
         self.grades = tuple(grades)
         self.schema = validate_auction_database_schema(schema)
@@ -632,6 +643,11 @@ class AuctionService:
     def worker(self) -> AuctionDrainWorker:
         self._ensure_pool_open()
         return self._worker
+
+    @property
+    def fence(self) -> TickFence:
+        self._ensure_pool_open()
+        return self._fence
 
     def open(self) -> None:
         """Open the exchange connection pool. Idempotent; raises if closed."""
@@ -1306,6 +1322,7 @@ def build_auction_service(
         return AuctionService(
             book=book,
             worker=worker,
+            fence=BookFence(book_pool, store, book_id=book.book_id),
             fee_bps=settings.auction_fee_bps,
             grades=settings.auction_grade_list,
             schema=schema,
