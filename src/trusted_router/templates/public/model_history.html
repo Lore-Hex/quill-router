@@ -1,6 +1,30 @@
 {% extends "public/_base.html" %}
 {% block hero_free_note %}{% endblock %}
 {% block body %}
+{% include "public/_history_comparison_links.html" %}
+{% if featured %}
+<section class="panel">
+  <div class="panel-head"><h2>Which model can I call today?</h2></div>
+  <div class="panel-body">
+    {% if current_models %}
+    {% for mid, model in current_models.items() %}
+    <p>Of these two model IDs, <a href="/models/{{ mid }}">{{ model.name }}</a> is currently listed.
+    {% if model.context_length > 0 %}Its published context window is {{ "{:,}".format(model.context_length) }} tokens.{% endif %}
+    {% if "image" in model.input_modalities and "text" in model.output_modalities %}For image-to-text work, try the same image and prompt on the listed route and compare the response with your existing output.{% elif model.input_modalities == ("text",) %}For a text workload, replay a representative prompt on this route before switching the model ID.{% endif %}
+    {% if "tools" in model.supported_parameters %}For an application that calls tools, test the same tool definitions and check the returned arguments.{% endif %}
+    Check <a href="/models/{{ mid }}/providers">provider availability</a> and <a href="/models/{{ mid }}/pricing">token prices</a> before sending a request.</p>
+    {% endfor %}
+    {% else %}
+    <p>Both model IDs have left the public catalog. If your application still requests one of them, use the provider records below to find its removal date and any named successor.</p>
+    {% if shared_providers %}<p>Both models had routes through {{ shared_providers|join(", ") }}. If you routed requests through that provider, check the migration options for each model separately.</p>{% endif %}
+    {% endif %}
+    <dl>{% for mid, history in histories.items() %}
+      <dt><a href="/models/{{ mid }}">{{ mid }}</a></dt>
+      <dd>{% if history %}Archived · {{ history.providers|join(", ") }} · route removal recorded {{ history.removed }}{% else %}Currently listed · accepts {{ current_models[mid].input_modalities|join(", ") }} input{% endif %}</dd>
+    {% endfor %}</dl>
+  </div>
+</section>
+{% endif %}
 {% for model_id, history in histories.items() %}
 <section class="panel">
   <div class="panel-head"><h2>{% if histories|length > 1 %}<a href="/models/{{ model_id }}">{{ model_id }}</a>{% else %}{{ model_id }}{% endif %}</h2></div>

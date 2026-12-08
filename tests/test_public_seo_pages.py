@@ -1758,7 +1758,11 @@ def test_model_comparison_directory_links_every_sitemap_pair(client: TestClient)
             )
         )
 
-    assert len(sitemap_pairs) == 2_600
+    from trusted_router.public_model_history import visible_history_pairs
+
+    history_paths = {f"/compare/models/{a}/vs/{b}" for a, b in visible_history_pairs()}
+    assert history_paths <= sitemap_pairs
+    assert len(sitemap_pairs - history_paths) == 2_600
     assert linked_paths == sitemap_pairs
     assert all(
         left.casefold() < right.casefold()
