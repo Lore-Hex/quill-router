@@ -129,10 +129,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import subprocess
+from pathlib import Path
 from typing import Any
 
 import cbor2
 import pytest
+import yaml
 
 from scripts import verify_trust_measurements as drift
 
@@ -506,6 +509,79 @@ def test_a_region_serving_its_neighbours_policy_is_drift() -> None:
     assert "another region" in result.detail
 
 
+def test_the_shared_name_failing_over_is_a_gap_and_not_drift(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Azure moving its shared name to the other region is not a false record.
+
+    api-azure.trustedrouter.com is a Traffic Manager profile over both regions,
+    and the record attributes it to UAE North. On 2026-12-07 Azure restarted
+    that region and Sydney answered for six minutes, with exactly what the
+    record publishes for Sydney; the check called it a measurement that is not
+    what is running. It stays a failure: UAE North was not checked.
+    """
+    transport = whole_fleet(uaen_live=azure_token(SYD_HOSTDATA, SYD_ISSUER))
+    result = results_by_plane(transport)["azure"]
+
+    assert result.gap and not result.ok
+    assert f"answered by the region published at {SYD_URL}" in result.detail
+    assert result.unreached == (UAEN_ISSUER,)
+
+    assert drift.main(["--strict", "--control-plane", CONTROL_PLANE], transport) == 1
+    printed = capsys.readouterr()
+    assert "[GAP] azure" in printed.out
+    assert "DRIFT" not in printed.out
+    assert "not what is running" not in printed.err
+
+
+@pytest.mark.parametrize(
+    ("hostdata", "issuer"), [(SYD_HOSTDATA, UAEN_ISSUER), (UAEN_HOSTDATA, SYD_ISSUER)]
+)
+def test_the_shared_name_answering_as_half_a_region_is_drift(hostdata: str, issuer: str) -> None:
+    """A failover presents one region whole. A mixed pair is no region we run."""
+    result = results_by_plane(whole_fleet(uaen_live=azure_token(hostdata, issuer)))["azure"]
+
+    assert not result.ok and not result.gap
+
+
+def test_a_regions_own_name_never_fails_over() -> None:
+    """Only the advertised name fronts both regions; Sydney's points at Sydney."""
+    transport = whole_fleet(syd_live=azure_token(UAEN_HOSTDATA, UAEN_ISSUER))
+    result = results_by_plane(transport)["azure"]
+
+    assert not result.ok and not result.gap
+    assert f"{SYD_URL} serves hostdata the record attributes to another region" in result.detail
+
+
+def test_a_failover_does_not_hide_drift_in_the_region_that_took_over() -> None:
+    transport = whole_fleet(
+        uaen_live=azure_token(SYD_HOSTDATA, SYD_ISSUER),
+        syd_live=azure_token("ab" * 32, SYD_ISSUER),
+    )
+    result = results_by_plane(transport)["azure"]
+
+    assert not result.ok and not result.gap
+    assert f"{SYD_URL} serves hostdata that is not in the published set" in result.detail
+
+
+def test_a_failover_to_a_region_whose_issuer_is_unlisted_is_drift() -> None:
+    record = azure_record(attestation_issuers=[UAEN_ISSUER])
+    transport = whole_fleet(azure=record, uaen_live=azure_token(SYD_HOSTDATA, SYD_ISSUER))
+    result = results_by_plane(transport)["azure"]
+
+    assert not result.ok and not result.gap
+    assert f"live MAA issuer {SYD_ISSUER} is not in the published issuer list" in result.detail
+
+
+def test_a_region_published_without_its_issuer_cannot_vouch_for_a_failover() -> None:
+    record = azure_record()
+    record["regions"][1].pop("attestation_issuer")
+    transport = whole_fleet(azure=record, uaen_live=azure_token(SYD_HOSTDATA, SYD_ISSUER))
+    result = results_by_plane(transport)["azure"]
+
+    assert not result.ok and not result.gap
+
+
 def test_a_serving_region_the_record_cannot_reach_is_a_gap_not_a_pass(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -815,8 +891,6 @@ def test_a_scheduled_workflow_runs_the_checker_in_strict_mode() -> None:
     or that a failure reaches a human. This asserts wiring, which is the part
     that was missing.
     """
-    from pathlib import Path
-
     workflow = (
         Path(__file__).resolve().parents[1] / ".github/workflows/trust-drift.yml"
     ).read_text(encoding="utf-8")
@@ -827,6 +901,44 @@ def test_a_scheduled_workflow_runs_the_checker_in_strict_mode() -> None:
     # Prod state must never redden a PR — the offline proofs above are what
     # gate PRs. Same rule prod-smoke.yml states for itself.
     assert "pull_request" not in workflow
+
+
+@pytest.mark.parametrize(
+    ("passes_on", "status", "checks"), [(1, 0, 1), (3, 0, 3), (4, 0, 4), (9, 1, 4)]
+)
+def test_the_workflow_rechecks_before_it_fails(
+    tmp_path: Path, passes_on: int, status: int, checks: int
+) -> None:
+    """The step itself, run with a stand-in checker and no real waiting."""
+    workflow = yaml.safe_load(
+        (Path(__file__).resolve().parents[1] / ".github/workflows/trust-drift.yml").read_text()
+    )
+    job = workflow["jobs"]["drift"]
+    (step,) = [s for s in job["steps"] if "verify_trust_measurements.py" in s.get("run", "")]
+    calls, waits = tmp_path / "calls", tmp_path / "waits"
+    (tmp_path / "uv").write_text(
+        f'#!/bin/sh\necho "$@" >> "{calls}"\n[ "$(wc -l < "{calls}")" -ge {passes_on} ]\n'
+    )
+    (tmp_path / "sleep").write_text(f'#!/bin/sh\necho "$1" >> "{waits}"\n')
+    for stub in ("uv", "sleep"):
+        (tmp_path / stub).chmod(0o755)
+    run = subprocess.run(  # noqa: S603
+        ["/bin/bash", "-e", "-c", step["run"]],
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin", "CONTROL_PLANE": CONTROL_PLANE},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert run.returncode == status, run.stderr
+    lines = calls.read_text().splitlines()
+    assert lines == [
+        f"run python scripts/verify_trust_measurements.py --strict --control-plane {CONTROL_PLANE}"
+    ] * checks
+    waited = sum(int(line) for line in waits.read_text().splitlines()) if waits.exists() else 0
+    assert waited == 600 * (checks - 1)
+    assert waited < job["timeout-minutes"] * 60
+    assert ("::warning::" in run.stdout) == (status == 0 and checks > 1)
 
 
 # ---------------------------------------------------------------------------
