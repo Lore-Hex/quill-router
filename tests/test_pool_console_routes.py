@@ -1641,3 +1641,31 @@ def test_real_pool_exchange_get_auction_service_off_renders_buyer_unavailable(
     assert notices[0].get_text(" ", strip=True) == "Pool is not available right now. Try again in a minute."
     assert main.find("table") is None
     assert main.find("form") is None
+
+
+def test_open_grade_buyer_order_shows_open_title_and_plain_index_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    _user, _sess, ws = _login(client, "open-buyer@example.com")
+
+    fake.views.orders = [
+        make_order(
+            order_id="ord-open-pro",
+            owner=ws.id,
+            batch_id="batch-open-pro",
+            grade="professional-open",
+            limit_bps=8_500,
+        )
+    ]
+
+    for path in ("/console/pool", "/console/pool/orders/ord-open-pro"):
+        resp = client.get(path)
+        assert resp.status_code == 200
+        soup = _assert_clean_main(resp.text)
+        main_text = soup.find("main").get_text(" ", strip=True)  # type: ignore[union-attr]
+        assert "Professional (open)" in main_text
+        assert "85% of the Professional index" in main_text
+        assert "Professional (open) index" not in main_text

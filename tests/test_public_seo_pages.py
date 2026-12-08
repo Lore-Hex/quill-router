@@ -57,11 +57,12 @@ def test_public_footer_links_to_token_exchange(client: TestClient, path: str) ->
 
 
 @pytest.mark.parametrize("path", ["/", "/models", "/providers", "/trust"])
-def test_public_footer_links_to_encrypt_every_prompt(client: TestClient, path: str) -> None:
+def test_public_footer_external_links(client: TestClient, path: str) -> None:
     response = client.get(path)
     assert response.status_code == 200
     footer = response.text.split('<footer class="site-footer"', maxsplit=1)[1].split("</footer>", maxsplit=1)[0]
     assert footer.count('href="https://encrypteveryprompt.org/">Encrypt Every Prompt</a>') == 1
+    assert footer.count('href="https://jperla.com/">Created by Joseph Perla</a>') == 1
     assert 'letsencrypt.ai' not in footer
 
 
@@ -1757,7 +1758,11 @@ def test_model_comparison_directory_links_every_sitemap_pair(client: TestClient)
             )
         )
 
-    assert len(sitemap_pairs) == 2_600
+    from trusted_router.public_model_history import visible_history_pairs
+
+    history_paths = {f"/compare/models/{a}/vs/{b}" for a, b in visible_history_pairs()}
+    assert history_paths <= sitemap_pairs
+    assert len(sitemap_pairs - history_paths) == 2_600
     assert linked_paths == sitemap_pairs
     assert all(
         left.casefold() < right.casefold()

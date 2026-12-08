@@ -1532,7 +1532,8 @@
       ],
       "routable": true,
       "input_token_price_per_m": 100000,
-      "output_token_price_per_m": 300000
+      "output_token_price_per_m": 300000,
+      "missing_since": "2026-12-08"
     },
     {
       "display_name": "XiaomiMiMo/MiMo-V2-Flash",
@@ -2161,8 +2162,7 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 431200,
       "output_token_price_per_m": 1120000
     },
@@ -2863,8 +2863,7 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 1480000,
       "output_token_price_per_m": 1600000
     },
@@ -3467,8 +3466,7 @@
       "context_length": 32768,
       "max_output_tokens": 32768,
       "supported_features": [],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 400000,
       "output_token_price_per_m": 800000
     },
@@ -4082,8 +4080,7 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 400000,
       "output_token_price_per_m": 800000
     },
@@ -4298,8 +4295,7 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 200000,
       "output_token_price_per_m": 320000
     },
@@ -4634,7 +4630,7 @@
       "context_length": 8192,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable_reason": "provider-canary-failed",
       "input_token_price_per_m": 431200,
       "output_token_price_per_m": 1120000
     },
@@ -5271,7 +5267,7 @@
   ],
   "source": "https://api.featherless.ai/v1/models",
   "pricing_source": "https://featherless.ai/docs/request-pricing-and-credits",
-  "generated_at": "2026-12-08T14:15:22Z",
+  "generated_at": "2026-12-08T20:44:02Z",
   "price_scale": "microdollars_per_million",
   "model_count": 215
 }

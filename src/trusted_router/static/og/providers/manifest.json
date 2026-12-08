@@ -145,10 +145,10 @@
   },
   "chutes": {
     "card_version": 2,
-    "model_count": 18,
+    "model_count": 17,
     "name": "Chutes",
     "privacy": "Verified",
-    "route_count": 36,
+    "route_count": 34,
     "route_mode": "Prepaid + BYOK",
     "slug": "chutes"
   },
@@ -163,10 +163,10 @@
   },
   "cohere": {
     "card_version": 2,
-    "model_count": 7,
+    "model_count": 10,
     "name": "Cohere",
     "privacy": "TR-funded ZDR",
-    "route_count": 12,
+    "route_count": 15,
     "route_mode": "Prepaid + BYOK",
     "slug": "cohere"
   },
@@ -244,10 +244,10 @@
   },
   "deepinfra": {
     "card_version": 2,
-    "model_count": 92,
+    "model_count": 98,
     "name": "DeepInfra",
     "privacy": "Policy documented",
-    "route_count": 183,
+    "route_count": 190,
     "route_mode": "Prepaid + BYOK",
     "slug": "deepinfra"
   },
@@ -298,10 +298,10 @@
   },
   "featherless": {
     "card_version": 2,
-    "model_count": 137,
+    "model_count": 142,
     "name": "Featherless AI",
     "privacy": "Zero retention",
-    "route_count": 137,
+    "route_count": 142,
     "route_mode": "Prepaid",
     "slug": "featherless"
   },
@@ -667,10 +667,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 9,
+    "model_count": 11,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 9,
+    "route_count": 11,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -694,10 +694,10 @@
   },
   "parasail": {
     "card_version": 2,
-    "model_count": 25,
+    "model_count": 22,
     "name": "Parasail",
     "privacy": "Zero retention",
-    "route_count": 50,
+    "route_count": 44,
     "route_mode": "Prepaid + BYOK",
     "slug": "parasail"
   },

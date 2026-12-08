@@ -30,7 +30,7 @@ import trusted_router.token_auction.gateway_desk as desk_mod
 import trusted_router.token_auction.overload as overload_mod
 import trusted_router.token_auction.service as service_mod
 import trusted_router.token_auction.tick_cli as tick_cli_mod
-from trusted_router.catalog_data import PROVIDERS
+from trusted_router.catalog_data import PROVIDERS, ModelEndpoint
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.prepaid_usage import POOL_PROVIDER
@@ -67,6 +67,7 @@ from trusted_router.token_auction.book import (
     RuleError,
 )
 from trusted_router.token_auction.gateway_desk import (
+    ClaimedGrant,
     GatewayDesk,
     IndexUnavailable,
     OrderNotFound,
@@ -5839,3 +5840,208 @@ def test_pg_offered_grant_of_expired_order_is_claimed_settled_and_charged(
     )
     assert claim_again.status_code == 200, claim_again.text
     assert claim_again.json()["data"]["grants"] == []
+
+
+def test_claim_grants_upstream_model_for_open_plain_and_missing_endpoints(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+    lease_end = now + timedelta(minutes=5)
+
+    def _claimed(grant_id: str, grade: str, model: str, provider: str) -> ClaimedGrant:
+        return ClaimedGrant(
+            grant=Grant(
+                grant_id=grant_id,
+                clear_id=1,
+                grade=grade,
+                order_id="ord-up-1",
+                buyer="ws-buyer",
+                offer_id=f"off-{grant_id}",
+                seller="ws-seller",
+                quantity=2,
+                price=10_000_000,
+                status=GrantStatus.CLAIMED,
+                claimed_by="pool:batch-up",
+                lease_expires_at=lease_end,
+                delivered_quantity=0,
+                weighted_tokens=0,
+                charged_microdollars=0,
+                created_at=now,
+                updated_at=now,
+            ),
+            model=model,
+            provider=provider,
+            reveal_provider=False,
+        )
+
+    synthetic_endpoints = {
+        "moonshotai/kimi-k3@fireworks/prepaid": ModelEndpoint(
+            id="moonshotai/kimi-k3@fireworks/prepaid",
+            model_id="moonshotai/kimi-k3",
+            provider="fireworks",
+            usage_type="Credits",
+            upstream_id="accounts/fireworks/models/kimi-k3",
+        ),
+        "org/fallback-model@prov/prepaid": ModelEndpoint(
+            id="org/fallback-model@prov/prepaid",
+            model_id="org/fallback-model",
+            provider="prov",
+            usage_type="Credits",
+            upstream_id=None,
+        ),
+        "moonshotai/kimi-k3@chutes/prepaid": ModelEndpoint(
+            id="moonshotai/kimi-k3@chutes/prepaid",
+            model_id="moonshotai/kimi-k3",
+            provider="chutes",
+            usage_type="Credits",
+            upstream_id="moonshotai/Kimi-K3-TEE",
+        ),
+        "org/byok-named-prepaid@prov/prepaid": ModelEndpoint(
+            id="org/byok-named-prepaid@prov/prepaid",
+            model_id="org/byok-named-prepaid",
+            provider="prov",
+            usage_type="BYOK",
+            upstream_id="should-not-appear",
+        ),
+    }
+    claimed_batch = (
+        _claimed("g-open-upstream", "advanced-open", "moonshotai/kimi-k3", "fireworks"),
+        _claimed("g-open-fallback", "professional-open", "org/fallback-model", "prov"),
+        _claimed("g-plain", "advanced", "moonshotai/kimi-k3", "chutes"),
+        _claimed("g-open-missing", "efficient-open", "org/delisted-model", "prov"),
+        _claimed("g-open-byok", "efficient-open", "org/byok-named-prepaid", "prov"),
+    )
+
+    class _StubDesk:
+        def claim_grants(self, **_kwargs: Any) -> tuple[ClaimedGrant, ...]:
+            return claimed_batch
+
+    monkeypatch.setattr(auction_routes_mod, "MODEL_ENDPOINTS", synthetic_endpoints)
+    monkeypatch.setattr(auction_routes_mod, "_auction_desk", lambda _settings: _StubDesk())
+
+    settings = _make_settings(
+        auction_enabled=True,
+        auction_database_url="postgresql://unused@127.0.0.1:1/auction",
+    )
+    client = TestClient(create_app(settings, init_observability=False))
+    resp = client.post(
+        "/internal/gateway/auction/grants/claim",
+        headers=_headers(),
+        json={"order_id": "ord-up-1", "gateway_id": "pool:batch-up", "limit": 10, "lease_seconds": 300},
+    )
+    assert resp.status_code == 200, resp.text
+    by_id = {row["grant_id"]: row for row in resp.json()["data"]["grants"]}
+
+    # Open grant with Credits endpoint carries upstream_model.
+    assert by_id["g-open-upstream"]["upstream_model"] == "accounts/fireworks/models/kimi-k3"
+    # Open grant whose Credits endpoint has upstream_id=None falls back to endpoint.model_id.
+    assert by_id["g-open-fallback"]["upstream_model"] == "org/fallback-model"
+    # Plain grant never carries upstream_model (exact existing 8 keys).
+    assert "upstream_model" not in by_id["g-plain"]
+    assert set(by_id["g-plain"]) == {
+        "grant_id",
+        "order_id",
+        "quantity",
+        "price",
+        "model",
+        "provider",
+        "reveal_provider",
+        "lease_expires_at",
+    }
+    # Open grant whose catalog endpoint is gone succeeds without upstream_model.
+    assert "upstream_model" not in by_id["g-open-missing"]
+    assert by_id["g-open-missing"]["model"] == "org/delisted-model"
+    # Open grant whose endpoint at that id is not Credits omits upstream_model.
+    assert "upstream_model" not in by_id["g-open-byok"]
+
+
+def test_pg_claim_grants_upstream_model_for_open_and_plain_grades(
+    pg_dsn: str,
+    scratch_schema: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, settings = _pg_app_client(
+        pg_dsn,
+        scratch_schema,
+        monkeypatch,
+        grades="professional,professional-open",
+    )
+    service = get_auction_service(settings)
+    _, buyer_key = _seed_workspace_and_key(
+        user_id="u-claim-up-buyer",
+        email="claim-up-buyer@example.com",
+        ws_name="ws-claim-up-buyer",
+        credits=50_000_000,
+    )
+    seller_ws, _ = _seed_workspace_and_key(
+        user_id="u-claim-up-seller",
+        email="claim-up-seller@example.com",
+        ws_name="ws-claim-up-seller",
+        credits=0,
+    )
+
+    # 1. Plain grade offer on a real catalog confidential route.
+    service.book.place_offer(
+        offer_id="off-plain-pro",
+        grade="professional",
+        owner=seller_ws,
+        provider="tinfoil",
+        model="deepseek/deepseek-v4.1-flash-1017",
+        limit_price=20_000_000,
+        max_concurrency=5,
+    )
+    service.book.resume_offer("off-plain-pro")
+
+    # 2. Open grade offer on a real catalog Credits route whose upstream_id != model_id.
+    service.book.place_offer(
+        offer_id="off-open-pro",
+        grade="professional-open",
+        owner=seller_ws,
+        provider="fireworks",
+        model="z-ai/glm-5.3-flash",
+        limit_price=20_000_000,
+        max_concurrency=5,
+    )
+    service.book.resume_offer("off-open-pro")
+
+    for order_id, grade in (("ord-plain-pro", "professional"), ("ord-open-pro", "professional-open")):
+        reg = client.post(
+            "/internal/gateway/auction/orders/register",
+            headers=_headers(),
+            json={
+                "order_id": order_id,
+                "batch_id": f"batch-{order_id}",
+                "api_key_lookup_hash": buyer_key.lookup_hash,
+                "grade": grade,
+                "limit_bps": 10_000,
+                "lifetime_seconds": 3600,
+                "on_deadline": "spot",
+                "requests": [[10_000, 1_000]],
+            },
+        )
+        assert reg.status_code == 200, reg.text
+
+    for grade in ("professional", "professional-open"):
+        service.book.run_round(grade, index_level=service.index_level(grade), once_per_minute=False)
+
+    plain_claim = client.post(
+        "/internal/gateway/auction/grants/claim",
+        headers=_headers(),
+        json={"order_id": "ord-plain-pro", "gateway_id": "pool:plain", "limit": 10, "lease_seconds": 300},
+    )
+    assert plain_claim.status_code == 200, plain_claim.text
+    plain_grants = plain_claim.json()["data"]["grants"]
+    assert len(plain_grants) == 1
+    assert "upstream_model" not in plain_grants[0]
+
+    open_claim = client.post(
+        "/internal/gateway/auction/grants/claim",
+        headers=_headers(),
+        json={"order_id": "ord-open-pro", "gateway_id": "pool:open", "limit": 10, "lease_seconds": 300},
+    )
+    assert open_claim.status_code == 200, open_claim.text
+    open_grants = open_claim.json()["data"]["grants"]
+    assert len(open_grants) == 1
+    assert open_grants[0]["model"] == "z-ai/glm-5.3-flash"
+    assert open_grants[0]["provider"] == "fireworks"
+    assert open_grants[0]["upstream_model"] == "accounts/fireworks/models/glm-5p3-flash"

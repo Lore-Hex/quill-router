@@ -842,11 +842,11 @@
       "output_token_price_per_m": 96000,
       "cached_input_token_price_per_m": 8000,
       "unserved_prior_routable": true,
-      "routable_reason": "provider-route-unserved",
       "unserved_held_at": "2026-12-08T14:15:24Z",
-      "unserved_hold_count": 1
+      "unserved_hold_count": 1,
+      "routable_reason": "provider-route-unserved"
     }
   ],
-  "generated_at": "2026-12-08T14:15:22Z",
+  "generated_at": "2026-12-08T20:44:02Z",
   "model_count": 15
 }

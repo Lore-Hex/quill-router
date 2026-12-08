@@ -2,7 +2,7 @@
   "_about": "Provider-native Chutes TEE model catalog. Refreshed hourly from the authenticated Chutes OpenAI-compatible models API.",
   "provider": "chutes",
   "source": "https://llm.chutes.ai/v1/models",
-  "generated_at": "2026-12-08T14:15:22Z",
+  "generated_at": "2026-12-08T20:44:02Z",
   "price_scale": "microdollars_per_million",
   "model_count": 30,
   "models": [
@@ -315,9 +315,9 @@
         "structured_outputs",
         "reasoning"
       ],
-      "input_token_price_per_m": 250000,
+      "input_token_price_per_m": 249000,
       "output_token_price_per_m": 2430000,
-      "cached_input_token_price_per_m": 25000
+      "cached_input_token_price_per_m": 24900
     },
     {
       "display_name": "zai-org/GLM-5",
@@ -768,7 +768,7 @@
       ],
       "input_token_price_per_m": 850000,
       "output_token_price_per_m": 2650000,
-      "cached_input_token_price_per_m": 30005
+      "cached_input_token_price_per_m": 28475
     },
     {
       "display_name": "zai-org/GLM-5.2-TEE-H200",
@@ -830,7 +830,9 @@
       "input_token_price_per_m": 550000,
       "output_token_price_per_m": 1750000,
       "cached_input_token_price_per_m": 55000,
-      "missing_since": "2026-12-08"
+      "missing_since": "2026-12-08",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "google/gemma-4-26B-A4B-it",
@@ -858,9 +860,9 @@
         "structured_outputs",
         "reasoning"
       ],
-      "input_token_price_per_m": 45000,
-      "output_token_price_per_m": 165000,
-      "cached_input_token_price_per_m": 4500
+      "input_token_price_per_m": 43300,
+      "output_token_price_per_m": 159000,
+      "cached_input_token_price_per_m": 4330
     },
     {
       "display_name": "Qwen/Qwen4-35B-A3B",
@@ -918,9 +920,9 @@
         "structured_outputs",
         "reasoning"
       ],
-      "input_token_price_per_m": 25000,
-      "output_token_price_per_m": 100000,
-      "cached_input_token_price_per_m": 2500
+      "input_token_price_per_m": 24100,
+      "output_token_price_per_m": 96500,
+      "cached_input_token_price_per_m": 2410
     }
   ]
 }

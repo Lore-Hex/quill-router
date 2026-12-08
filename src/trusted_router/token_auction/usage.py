@@ -20,7 +20,7 @@ from psycopg_pool import ConnectionPool
 
 from trusted_router.prepaid_usage import POOL_PROVIDER, pool_provider_name
 from trusted_router.storage_models import Generation
-from trusted_router.token_auction import pricing
+from trusted_router.token_auction import plain_grade, pricing
 from trusted_router.token_auction.book import Grant, LedgerInstruction, Offer, Order
 from trusted_router.token_auction.ledger import LedgerError
 from trusted_router.types import UsageType
@@ -170,7 +170,7 @@ def build_buyer_generation(
         workspace_id=order.owner,
         key_hash=order.api_key_hash,
         model=offer.model,
-        requested_model=f"trustedrouter/{order.grade}",
+        requested_model=f"trustedrouter/{plain_grade(order.grade)}",
         provider=POOL_PROVIDER,
         provider_name=pool_provider_name(revealed_name),
         app="",

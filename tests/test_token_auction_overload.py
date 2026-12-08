@@ -473,6 +473,22 @@ def test_build_overload_pause_email_content_and_forbidden_words() -> None:
         for forbidden in ("overload", "overloaded", "busy", "buyer", "gateway", "order", "grant"):
             assert forbidden not in lower, f"unexpected word {forbidden!r} in email"
 
+    open_offer = _make_offer(
+        offer_id="off-100",
+        grade="professional-open",
+        provider="acme-gpu",
+        model="acme/llama-70b",
+    )
+    open_msg = build_overload_pause_email(
+        to="ops@acme.example",
+        offer=open_offer,
+        pause=pause,
+        portal_url=portal_url,
+    )
+    assert open_msg.html_body is not None
+    assert "(grade: professional-open)" in open_msg.text_body
+    assert "(grade: professional-open)" in open_msg.html_body
+
 
 def test_build_overload_pause_email_escapes_html_in_model_name() -> None:
     tricky_model = "vendor/a<b&c>\"'"

@@ -9,7 +9,7 @@
   <div class="panel-head pool-wrap">
     <div>
       <h2>{{ selected_provider }}</h2>
-      <p>Pool is an auction that runs once a minute for work on a capability grade. You set the lowest price you accept and how many requests you run at once, and you are paid the round's price for what you deliver. Pool keeps a fee of {{ fee_percent }} of each fill, taken from the provider's side; the rest is added to the credit balance of the account the offer is paid to. Every Pool request runs in confidential compute, so only this provider's confidential routes can be offered. One price covers every token: an output token is paid four times an input token, and a cached input token one tenth of one.</p>
+      <p>Pool is an auction that runs once a minute for work on a capability grade. You set the lowest price you accept and how many requests you run at once, and you are paid the round's price for what you deliver. Pool keeps a fee of {{ fee_percent }} of each fill, taken from the provider's side; the rest is added to the credit balance of the account the offer is paid to. Open grades accept any provider on a grade's list; the other grades are for confidential routes only. One price covers every token: an output token is paid four times an input token, and a cached input token one tenth of one.</p>
     </div>
     {% if grants|length > 1 %}
     <nav class="button-row" aria-label="Switch provider">
@@ -180,7 +180,7 @@
   </div>
   <div class="panel-body">
     {% if create_state == 'no_models' %}
-    <p>{{ selected_provider }} has no model that can be offered in Pool today. A model can be offered only in the grade whose list at the router it is on, and only by a provider that serves it on a confidential route.</p>
+    <p>{{ selected_provider }} has no model that can be offered in Pool today. A model can be offered only if it is on a grade's list at the router and this provider serves it for TrustedRouter credits. Open grades accept any provider; the others require a confidential route.</p>
     {% if qualifying_grades %}
     <p>Models that qualify today:</p>
     <ul class="plain-list">
@@ -205,7 +205,7 @@
           <option value="{{ c.value }}">{{ c.display_name }} ({{ c.model }}), {{ c.grade_label }} grade</option>
           {% endfor %}
         </select>
-        <span class="field-help">A model's grade is set by the router's list for that grade; it is not a choice.</span>
+        <span class="field-help">Open grades are for buyers who accept any provider. The others are for confidential providers only.</span>
       </label>
       <label>
         The price is

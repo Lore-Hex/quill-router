@@ -276,6 +276,37 @@ pool_resolve_allow_list() {
   return 0
 }
 
+# Validate TR_AUCTION_SELLING_PROVIDERS for rollout.sh and set non-exported
+# caller variables POOL_SELLING_PROVIDERS and POOL_SELLING_SUMMARY.
+#
+# An absent list lets no provider sell, so unset is a fine value in every mode.
+pool_resolve_selling_list() {
+  POOL_SELLING_PROVIDERS=""
+  POOL_SELLING_SUMMARY="no provider"
+
+  local raw="${TR_AUCTION_SELLING_PROVIDERS-}"
+  if [ -z "$raw" ]; then
+    return 0
+  fi
+
+  local nl=$'\n'
+  local pattern='^[a-z0-9][a-z0-9._-]*(,[a-z0-9][a-z0-9._-]*)*$'
+  if [[ "$raw" == *"$nl"* ]] || [[ ! "$raw" =~ $pattern ]]; then
+    echo "ERROR: invalid TR_AUCTION_SELLING_PROVIDERS value; expected comma-separated provider slugs matching [a-z0-9][a-z0-9._-]* with no spaces. Nothing was changed." >&2
+    return 1
+  fi
+
+  local commas="${raw//[^,]/}"
+  local count=$(( ${#commas} + 1 ))
+  POOL_SELLING_PROVIDERS="$raw"
+  if [ "$count" -eq 1 ]; then
+    POOL_SELLING_SUMMARY="1 listed provider"
+  else
+    POOL_SELLING_SUMMARY="${count} listed providers"
+  fi
+  return 0
+}
+
 # Join environment entries with Cloud Run's pipe delimiter so values that
 # contain commas or newlines pass without quoting ambiguity.
 pool_join_env_vars() {
