@@ -243,6 +243,7 @@ jobs:
                       ABLITERATION_API_KEY:trustedrouter-abliteration-api-key \
                       NSCALE_API_KEY:trustedrouter-nscale-api-key \
                       AION_LABS_API_KEY:trustedrouter-aion-labs-api-key \
+                      PERCEPTRON_INC_API_KEY:trustedrouter-perceptron-inc-api-key \
                       SAMBANOVA_API_KEY:trustedrouter-sambanova-api-key \
                       STREAMLAKE_API_KEY:trustedrouter-streamlake-api-key \
                       ARCEE_API_KEY:trustedrouter-arcee-api-key \

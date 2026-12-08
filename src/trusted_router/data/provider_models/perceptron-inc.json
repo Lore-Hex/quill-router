@@ -1,0 +1,34 @@
+{
+  "provider": "perceptron-inc",
+  "models": [
+    {
+      "display_name": "Perceptron Mk1.5",
+      "title": "perceptron-mk1.5",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "perceptron/perceptron-mk1.5",
+      "upstream_id": "perceptron-mk1.5",
+      "context_length": 36864,
+      "max_output_tokens": 8192,
+      "created": 1790035200,
+      "routable": true,
+      "input_token_price_per_m": 150000,
+      "output_token_price_per_m": 1500000,
+      "cached_input_token_price_per_m": 37500
+    }
+  ],
+  "source": "https://api.perceptron.inc/v1/models",
+  "pricing_source": "https://docs.perceptron.inc/perceptron-mk1.5/models/perceptron-mk1.5.md",
+  "generated_at": "2026-12-07T21:51:55Z",
+  "price_scale": "microdollars_per_million",
+  "model_count": 1
+}

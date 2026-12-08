@@ -100,19 +100,19 @@
   },
   "baseten": {
     "card_version": 2,
-    "model_count": 21,
+    "model_count": 24,
     "name": "Baseten",
     "privacy": "Zero retention",
-    "route_count": 41,
+    "route_count": 47,
     "route_mode": "Prepaid + BYOK",
     "slug": "baseten"
   },
   "bfl": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 6,
     "name": "Black Forest Labs",
     "privacy": "Policy documented",
-    "route_count": 5,
+    "route_count": 6,
     "route_mode": "Prepaid",
     "slug": "bfl"
   },
@@ -718,6 +718,15 @@
     "route_count": 0,
     "route_mode": "Catalog profile",
     "slug": "perceptron"
+  },
+  "perceptron-inc": {
+    "card_version": 2,
+    "model_count": 1,
+    "name": "Perceptron Inc",
+    "privacy": "Policy documented",
+    "route_count": 1,
+    "route_mode": "Prepaid",
+    "slug": "perceptron-inc"
   },
   "perplexity": {
     "card_version": 2,

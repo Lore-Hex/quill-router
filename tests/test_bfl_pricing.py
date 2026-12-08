@@ -42,11 +42,28 @@ def test_calculator_rejects_conflicting_prices() -> None:
         ]))
 
 
+def klein_price(value: str) -> str:
+    return ('<h3><a href="/models/flux-3-image-klein">Klein</a></h3><dl>'
+            '<dt>768 × 768</dt><dd>$0.008/img</dd><dt>1K</dt><dd>'
+            + value + '</dd><dt>2K</dt><dd>$0.014/img</dd></dl>')
+
+
+def test_klein_uses_only_its_exact_1k_per_image_quote() -> None:
+    html = klein_price("$0.009 /img")
+    assert bfl._parse_calculator_pricing(html) == {bfl.KLEIN3: 9_000}
+    assert bfl._parse_calculator_pricing(html.replace("flux-3-image-klein", "flux-3-image")) == {}
+    with pytest.raises(ValueError, match="ambiguous"):
+        bfl._parse_calculator_pricing(klein_price("$0.009/MP"))
+    with pytest.raises(ValueError, match="conflicting"):
+        bfl._parse_calculator_pricing(html + klein_price("$0.019/img"))
+
+
 def test_fetch_uses_calculator_when_documentation_price_cells_are_empty(monkeypatch) -> None:
     prices = [1.4, 1.5, 3, 7, 5]
     cards = [
         {"apiEndpoint": f"/v1/{upstream}", "firstMpPrice": price}
-        for (_, upstream), price in zip(bfl.MODELS.values(), prices, strict=True)
+        for (_, upstream), price in zip((v for v in bfl.MODELS.values() if v[0] != bfl.KLEIN3),
+                                        prices, strict=True)
     ]
     seen: list[str] = []
 
@@ -54,10 +71,10 @@ def test_fetch_uses_calculator_when_documentation_price_cells_are_empty(monkeypa
         seen.append(url)
         if url == bfl.PRICING_URL:
             return "<table><tr><td>FLUX.2 [pro]</td><td>from </td></tr></table>"
-        return calculator_html(cards)
+        return calculator_html(cards) + klein_price("$0.009/img")
 
     def get(_self: httpx.Client, url: str, **_kwargs: Any) -> httpx.Response:
-        body = {"paths": {card["apiEndpoint"]: {} for card in cards}}
+        body = {"paths": {"/v1/flux-3-image-klein": {}, **{card["apiEndpoint"]: {} for card in cards}}}
         return httpx.Response(200, json=body, request=httpx.Request("GET", url))
 
     monkeypatch.setenv("BFL_API_KEY", "test-only")
@@ -67,7 +84,7 @@ def test_fetch_uses_calculator_when_documentation_price_cells_are_empty(monkeypa
     result = bfl.fetch()
     assert seen == [bfl.PRICING_URL, "https://bfl.ai/pricing"]
     assert result.fetched_url == "https://bfl.ai/pricing"
-    assert len(result.prices) == 5
+    assert len(result.prices) == 6
     assert bfl._DISCOVERED_ROWS["black-forest-labs/flux-2-pro"][
         "fixed_output_price_microdollars"
     ] == {"1k": 30_000}

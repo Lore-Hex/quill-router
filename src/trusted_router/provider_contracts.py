@@ -290,11 +290,21 @@ BASETEN_SYSTEMONE_MODEL_IDS: frozenset[str] = frozenset({
     "decision-models/baseten-elephant-9b-latest",
     "decision-models/baseten-mammoth-27b-latest",
     "decision-models/baseten-joey-2b-latest",
+    "decision-models/baseten-bison-latest",
+    "decision-models/baseten-groundhog-latest",
 })
 # The gateway's Baseten System One adapter (quill-cloud-proxy) must be deployed
 # to a fleet before it can serve these. Older gateways send hosted decisions to
 # /evaluate, which Baseten does not serve.
 BASETEN_SYSTEMONE_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+# QCP #1044 runs these exact new or repaired native routes on GCP only.
+QCP_1044_GCP_ROUTES = frozenset({
+    ("perceptron-inc", "perceptron/perceptron-mk1.5"),
+    ("bfl", "black-forest-labs/flux-3-image-klein"),
+    ("baseten", "decision-models/baseten-bison-latest"),
+    ("baseten", "decision-models/baseten-groundhog-latest"),
+    ("baseten", "decision-models/baseten-joey-2b-latest"),
+})
 # NEAR AI's November 12 attestation re-pin (quill-cloud-proxy #755, 4a17b292)
 # is live only on the GCP fleet. AWS (45ff2be8) and Azure (629438f2) gateways
 # still embed the pre-re-pin near_ai_policy.json, refuse NEAR's current
@@ -314,6 +324,8 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
 # Regolo's decision adapter also requires a cloud-local credential. The Azure
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
+    **{route: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+       for route in QCP_1044_GCP_ROUTES},
     **{("mistral", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in MISTRAL_TYPED_MODELS},
     # QCP #1025 admits this managed identity. A control-plane rollout
