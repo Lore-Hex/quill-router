@@ -820,7 +820,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
         response_class=HTMLResponse,
         include_in_schema=False,
     )
-    def provider_pool_statement(
+    def provider_pool_statement_page(
         provider: str,
         context: ProviderPoolDep,
         account: str | None = Query(default=None),

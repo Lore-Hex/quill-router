@@ -612,3 +612,22 @@ def test_pool_docs_lists_unsupported_request_fields_refusal(
         "background",
     ]
     assert re.search(r"\b(?:HTTP\s*)?[45]\d\d\b", expected) is None
+
+
+def test_pool_docs_states_pre_provider_gateway_refusal_not_charged(
+    pool_client: TestClient,
+) -> None:
+    resp = pool_client.get("/docs/pool")
+    assert resp.status_code == 200
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    results_heading = soup.find("h2", string="Results and batch lifecycle")
+    assert results_heading is not None
+    panel = results_heading.find_parent("div", class_="panel")
+    assert panel is not None
+
+    expected = (
+        "A request the gateway refuses before any provider is called "
+        "(HTTP 400, 413, 415, 422 or 501) gets that error as its result and is not charged."
+    )
+    assert expected in _collapsed_text(panel)

@@ -195,6 +195,7 @@ print(batch["results"])</code></pre>
     <div class="panel-head"><h2>Results and batch lifecycle</h2></div>
     <div class="panel-body">
       <p>Each result names the model that ran, and the provider is named only where it has chosen to be.</p>
+      <p>A request the gateway refuses before any provider is called (HTTP 400, 413, 415, 422 or 501) gets that error as its result and is not charged.</p>
       <p>See the <a href="/docs/batch">Batch API documentation</a> for polling, results, storage, and retention of batches.</p>
     </div>
   </div>

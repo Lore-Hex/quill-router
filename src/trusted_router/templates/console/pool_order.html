@@ -56,9 +56,9 @@
     <div>
       <h2>Fills</h2>
       {% if fills_truncation_notice %}
-      <p>{{ fills_truncation_notice }}</p>
+      <p>{{ fills_truncation_notice }} A request refused before it reached a provider counts as finished, keeps that error as its result and is not charged.</p>
       {% else %}
-      <p>Newest fills first. Providers are named only when they opted in.</p>
+      <p>Newest fills first. Providers are named only when they opted in. A request refused before it reached a provider counts as finished, keeps that error as its result and is not charged.</p>
       {% endif %}
     </div>
     <span class="pill">{{ total_fills_display }} fill{{ '' if total_fills == 1 else 's' }}</span>

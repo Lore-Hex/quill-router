@@ -20,6 +20,7 @@ from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.storage import STORE
 from trusted_router.storage_models import AuthSession, User, Workspace
+from trusted_router.token_auction import service as auction_service
 from trusted_router.token_auction.book import NotFoundError, RuleError
 from trusted_router.token_auction.lifecycle import GrantStatus, OnDeadline, OrderStatus
 from trusted_router.token_auction.service import AuctionUnavailable
@@ -1557,3 +1558,81 @@ def test_path_uncarriable_order_ids_render_in_list_and_newline_link_is_404(
     assert r_newline.status_code == 404
     for batch_id in ("batch-dot", "batch-dotdot", "batch-newline", "batch-normal"):
         assert batch_id not in r_newline.text
+
+
+def test_order_detail_states_pre_provider_refusal_and_omits_when_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    _user, _sess, ws = _login(client, "refused-note-buyer@example.com")
+
+    fake.views.orders = [
+        make_order(
+            order_id="ord-refusal-note",
+            owner=ws.id,
+            batch_id="batch-refusal-note",
+            status=OrderStatus.FILLED,
+            quantity=3,
+            open_quantity=0,
+            granted_quantity=0,
+            done_quantity=3,
+        )
+    ]
+
+    expected = (
+        "A request refused before it reached a provider counts as finished, "
+        "keeps that error as its result and is not charged."
+    )
+
+    resp = client.get("/console/pool/orders/ord-refusal-note")
+    assert resp.status_code == 200
+    soup = _assert_clean_main(resp.text)
+    fills_head = soup.select_one("main section.panel .panel-head")
+    assert fills_head is not None
+    assert expected in " ".join(fills_head.get_text(" ").split())
+
+    exc = ViewUnavailable("exchange-unavailable-detail")
+    fake.views.errors["get_order_for"] = exc
+    r_unavail = client.get("/console/pool/orders/ord-refusal-note")
+    _assert_buyer_unavailable_page(
+        r_unavail,
+        expected_heading="Pool order",
+        secret_exc_text=str(exc),
+    )
+    assert expected not in r_unavail.text
+
+
+def test_real_pool_exchange_get_auction_service_off_renders_buyer_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+
+    def _raise_off(_settings: Settings) -> object:
+        nonlocal calls
+        calls += 1
+        raise AuctionUnavailable("off")
+
+    monkeypatch.setattr(auction_service, "get_auction_service", _raise_off)
+    client = _make_client()
+    _login(client, "real-doorway-off-buyer@example.com")
+
+    resp = client.get("/console/pool")
+    assert calls == 1
+    assert resp.status_code == 503
+    assert resp.headers.get("retry-after") == "30"
+    assert resp.headers.get("content-type", "").startswith("text/html")
+    assert resp.headers.get("cache-control") == "private, no-store"
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    main = soup.find("main")
+    assert main is not None
+    h1 = main.find("h1")
+    assert h1 is not None
+    assert h1.get_text(" ", strip=True) == "Pool orders"
+    notices = main.select(".notice")
+    assert len(notices) == 1
+    assert notices[0].get_text(" ", strip=True) == "Pool is not available right now. Try again in a minute."
+    assert main.find("table") is None
+    assert main.find("form") is None

@@ -757,7 +757,7 @@ class AuctionService:
     @property
     def book_pool(self) -> ConnectionPool[Any]:
         """Return the book connection pool, opening it lazily if needed."""
-        self._ensure_pool_open(self._book_pool)
+        self._ensure_pool_open()
         if self._book_pool is None:
             raise AuctionUnavailable("token auction service has no book pool")
         return self._book_pool

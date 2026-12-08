@@ -31,6 +31,7 @@ EXCLUSIONS = {
     "storage_postgres.py": "PostgreSQL dialect adapter",
     "token_auction/book.py": "PostgreSQL dialect adapter: the exchange database's order book",
     "token_auction/views.py": "PostgreSQL dialect adapter: read views over the exchange database",
+    "token_auction/portal_views.py": "PostgreSQL dialect adapter: the provider portal's read views over the exchange database",
 }
 # The Spanner SDK calls that send SQL or DML.
 SPANNER_DISPATCH_METHODS = frozenset(

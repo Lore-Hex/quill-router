@@ -6,6 +6,7 @@ import csv
 import inspect
 import io
 import logging
+import re
 from datetime import UTC, date, datetime, timedelta
 from urllib.parse import parse_qs, urlsplit
 
@@ -23,6 +24,7 @@ from trusted_router.routes import provider_pool
 from trusted_router.storage import STORE
 from trusted_router.storage_models import AuthSession, User, Workspace
 from trusted_router.token_auction import offerable
+from trusted_router.token_auction import service as auction_service
 from trusted_router.token_auction.book import RuleError
 from trusted_router.token_auction.lifecycle import (
     OFFER_PAUSED_FOR_ERRORS,
@@ -2510,3 +2512,126 @@ def test_statement_and_csv_refuse_foreign_and_missing_account_without_reading_vi
     assert fake.views.offers_calls == []
     assert fake.views.fills_calls == []
     assert fake.views.daily_calls == []
+
+
+def test_statement_and_csv_page_66_char_grant_ids_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    user, _session, ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="viewer")
+
+    base = datetime(2026, 12, 6, 18, 0, 0, 123456, tzinfo=UTC)
+    grant_id_re = re.compile(r"^grant-[0-9]{19}-[0-9]{7}-[0-9a-f]{32}$")
+    clear_part = f"{10**18 + 42:019d}"
+    seq_part = f"{1:07d}"
+    grant_ids = [
+        f"grant-{clear_part}-{seq_part}-{0xABCDEF0123456789ABCDEF0123456700 + (100 - i):032x}"
+        for i in range(55)
+    ]
+    assert all(len(gid) == 66 and grant_id_re.fullmatch(gid) for gid in grant_ids)
+
+    # Fills 49 (last on page 1) and 50 (first on page 2) share created_at so
+    # paging depends on the full 66-character grant_id cursor tie-breaker.
+    fake.views.fills[(ws.id, "chutes")] = [
+        make_seller_fill(
+            grant_id=grant_ids[i],
+            model=f"m/long-grant-{i:03d}",
+            created_at=base - timedelta(seconds=49 if i in (49, 50) else i),
+            updated_at=base - timedelta(seconds=i) + timedelta(seconds=5),
+            status=GrantStatus.SETTLED,
+        )
+        for i in range(55)
+    ]
+
+    r1 = client.get(f"/provider/chutes/pool?account={ws.id}&days=30")
+    assert r1.status_code == 200
+    soup1 = BeautifulSoup(r1.text, "html.parser")
+    fills_table1 = soup1.select("table.leaderboard-table")[1]
+    page1_models = [
+        tr.select_one("code.mono").get_text(" ", strip=True)  # type: ignore[union-attr]
+        for tr in fills_table1.select("tbody tr")
+    ]
+    assert page1_models == [f"m/long-grant-{i:03d}" for i in range(50)]
+    assert all(gid not in fills_table1.get_text() for gid in grant_ids)
+
+    older_link = soup1.find("a", string="Older fills")
+    assert older_link is not None
+    older_href = str(older_link["href"])
+    qs = parse_qs(urlsplit(older_href).query)
+    assert qs["before_id"] == [grant_ids[49]]
+
+    r2 = client.get(older_href)
+    assert r2.status_code == 200
+    soup2 = BeautifulSoup(r2.text, "html.parser")
+    fills_table2 = soup2.select("table.leaderboard-table")[1]
+    page2_models = [
+        tr.select_one("code.mono").get_text(" ", strip=True)  # type: ignore[union-attr]
+        for tr in fills_table2.select("tbody tr")
+    ]
+    assert page2_models == [f"m/long-grant-{i:03d}" for i in range(50, 55)]
+    assert set(page1_models).isdisjoint(page2_models)
+    assert soup2.find("a", string="Older fills") is None
+    assert all(gid not in fills_table2.get_text() for gid in grant_ids)
+
+    csv_resp = client.get(f"/provider/chutes/pool.csv?account={ws.id}&days=30")
+    assert csv_resp.status_code == 200
+    csv_rows = list(csv.DictReader(io.StringIO(csv_resp.text)))
+    assert [row["grant_id"] for row in csv_rows] == grant_ids
+
+
+def test_real_pool_exchange_get_auction_service_off_renders_provider_unavailable_and_post_503(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+
+    def _raise_off(_settings: Settings) -> object:
+        nonlocal calls
+        calls += 1
+        raise AuctionUnavailable("off")
+
+    monkeypatch.setattr(auction_service, "get_auction_service", _raise_off)
+    client = _make_client()
+    user, session, ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="admin")
+    tok = _csrf(session, user, "chutes")
+
+    r_offers = client.get("/provider/chutes/offers")
+    assert calls == 1
+    assert r_offers.status_code == 503
+    assert r_offers.headers.get("retry-after") == "30"
+    assert r_offers.headers.get("content-type", "").startswith("text/html")
+    assert r_offers.headers.get("cache-control") == "private, no-store"
+
+    soup = BeautifulSoup(r_offers.text, "html.parser")
+    main = soup.find("main")
+    assert main is not None
+    h1 = main.find("h1")
+    assert h1 is not None
+    assert h1.get_text(" ", strip=True) == "chutes Pool offers"
+    notices = main.select(".notice")
+    assert len(notices) == 1
+    assert notices[0].get_text(" ", strip=True) == "Pool is not available right now. Try again in a minute."
+    assert main.find("table") is None
+    assert main.find("form") is None
+
+    r_post = client.post(
+        "/provider/chutes/offers",
+        data={
+            "csrf_token": tok,
+            "choice": "advanced|moonshotai/kimi-k3",
+            "limit_kind": "percent",
+            "limit_percent": "80",
+            "max_concurrency": "5",
+            "workspace_id": ws.id,
+        },
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert calls == 2
+    assert r_post.status_code == 503
+    assert r_post.headers.get("retry-after") == "30"
+    assert "location" not in r_post.headers
+    assert r_post.json()["error"]["message"] == "Pool is temporarily unavailable"
