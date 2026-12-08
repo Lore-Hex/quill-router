@@ -724,9 +724,8 @@ def test_single_provider_model_shows_provider_posture_not_variation(
 ) -> None:
     # A model one provider serves, on a fixture route: Novita, whose privacy
     # posture is unknown.
-    drop_routes(monkeypatch, "qwen/qwen-2.5-72b-instruct")
-    serve_on_fixture_route(monkeypatch, "qwen/qwen-2.5-72b-instruct", "novita", author="novita")
-    detail = client.get("/models/qwen/qwen-2.5-72b-instruct")
+    serve_on_fixture_route(monkeypatch, "fixture/novita-only", "novita", author="novita")
+    detail = client.get("/models/fixture/novita-only")
 
     assert detail.status_code == 200
     assert "Novita AI" in detail.text
