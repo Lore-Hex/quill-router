@@ -23,4 +23,11 @@ def oauth_app_is_effectively_suspended(
 
 
 def oauth_app_can_authorize(app: OAuthApp, owner: User | None) -> bool:
+    """Whether people may sign in to the app now.
+
+    Not while an operator blocks its owner. Keys it already has are its users',
+    and go on working. An owner who closed their own account is no reason.
+    """
+    if owner is not None and owner.disabled and not owner.account_closed_at:
+        return False
     return not oauth_app_is_effectively_suspended(app, owner)

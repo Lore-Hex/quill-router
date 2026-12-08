@@ -211,8 +211,8 @@ class User:
     # a cached display count: every ownership-changing transaction rewrites it.
     owner_workspace_count: int = 0
     # Operator safety states. Either one blocks user-to-user money movement in
-    # both directions; they stay separate because suspension is reversible
-    # while disabling is an account lifecycle decision.
+    # both directions. Disabling also ends every sign-in: an operator's block
+    # sets it and can clear it, and closing an account sets it for good.
     suspended: bool = False
     disabled: bool = False
 

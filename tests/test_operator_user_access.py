@@ -12,9 +12,10 @@ from tests.fakes.spanner import make_fake_store
 from tests.test_oauth_increment_d import APP_ID, CHALLENGE, REDIRECT, VERIFIER
 from trusted_router.config import Settings
 from trusted_router.main import create_app
+from trusted_router.oauth_app_policy import oauth_app_can_authorize
 from trusted_router.routes.internal._shared import internal_service_credential
 from trusted_router.storage import STORE
-from trusted_router.storage_models import OAuthApp
+from trusted_router.storage_models import OAuthApp, User
 from trusted_router.storage_user_access import USER_ACCESS_EVENT
 
 _OPERATOR = {
@@ -257,3 +258,20 @@ def test_block_stops_an_app_sign_in_approved_before_it(client: TestClient) -> No
     assert token.status_code == 400 and token.json()["error"] == "invalid_grant"
     assert len(STORE.list_keys(workspace.id)) == keys
     assert client.get("/v1/auth/userinfo", headers=delegated).status_code == 401
+
+    # A blocked developer's app takes no sign-ins, whoever is signing in.
+    _block(prober.id, blocked=False)
+    _block(developer.id)
+    _, token = exchange()
+    assert token.status_code == 400 and token.json()["error"] == "invalid_grant"
+    assert client.get("/v1/auth/userinfo", headers=delegated).status_code == 200
+
+
+def test_only_a_block_stops_an_owners_app() -> None:
+    app = OAuthApp(id=APP_ID, owner_user_id="u", name="App", redirect_uris=[REDIRECT])
+    owner = User(id="u", email="u@example.com")
+    assert oauth_app_can_authorize(app, owner)
+    owner.disabled = True
+    assert not oauth_app_can_authorize(app, owner)
+    owner.account_closed_at = "2026-01-01T00:00:00Z"
+    assert oauth_app_can_authorize(app, owner)

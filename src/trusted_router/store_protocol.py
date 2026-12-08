@@ -145,7 +145,8 @@ class Store(Protocol):
         """Block a person's access or restore it, with an audit record.
 
         Returns False if it already stood so. Raises ValueError
-        ``user_not_found`` or ``account_closed``.
+        ``user_not_found`` or ``account_closed``, or for a blank operator or
+        reason. Sessions from before the block work again once it is lifted.
         """
         ...
     def set_user_identity_status(
