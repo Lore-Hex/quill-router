@@ -269,7 +269,7 @@ _PEM_CERT_BLOCK_RE = re.compile(
 
 
 def validate_auction_ca_pem(raw: str) -> str:
-    """Validate ``TR_AUCTION_DATABASE_CA_PEM`` as one or more PEM certificates."""
+    """Validate ``TR_AUCTION_DATABASE_CA_PEM`` as one or more X.509 PEM certificates."""
     if not isinstance(raw, str):
         raise ValueError("TR_AUCTION_DATABASE_CA_PEM must be a PEM certificate string")
     normalized = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
@@ -281,6 +281,10 @@ def validate_auction_ca_pem(raw: str) -> str:
             "TR_AUCTION_DATABASE_CA_PEM must contain one or more PEM certificates "
             "(-----BEGIN CERTIFICATE----- ... -----END CERTIFICATE-----)"
         )
+    # Lazy import so importing trusted_router.config does not pull in cryptography.
+    from cryptography import x509
+
+    blocks: list[str] = []
     pos = 0
     for match in matches:
         if normalized[pos : match.start()].strip():
@@ -299,13 +303,23 @@ def validate_auction_ca_pem(raw: str) -> str:
             ) from exc
         if not decoded:
             raise ValueError("TR_AUCTION_DATABASE_CA_PEM contains an empty certificate block")
+        cert_invalid = False
+        try:
+            x509.load_der_x509_certificate(decoded)
+        except ValueError:
+            cert_invalid = True
+        if cert_invalid:
+            raise ValueError(
+                "TR_AUCTION_DATABASE_CA_PEM contains a block that is not a valid X.509 certificate"
+            )
+        blocks.append(match.group(0))
         pos = match.end()
     if normalized[pos:].strip():
         raise ValueError(
             "TR_AUCTION_DATABASE_CA_PEM must contain only complete PEM certificates "
             "(no private keys, truncated blocks, or trailing text)"
         )
-    return normalized + "\n"
+    return "\n".join(blocks) + "\n"
 
 
 def validate_auction_database_schema(raw: str) -> str:
@@ -645,11 +659,6 @@ class Settings(BaseSettings):
         ge=60,
         le=AUCTION_MAX_OFFERED_GRANT_AGE_SECONDS,
     )
-    # A guard, not the cadence. The minute tick decides when rounds run (one a
-    # minute for each grade); this only makes the book refuse a round for a
-    # grade that starts less than this many seconds after that grade's last
-    # one, as when a tick is retried or two ticks overlap.
-    auction_round_min_interval_seconds: int = Field(default=45, ge=0, le=3600)
     auction_pool_max_size: int = Field(default=4, ge=1, le=50)
     gcp_project_id: str = "quill-cloud-proxy"
     spanner_instance_id: str | None = None
@@ -2378,7 +2387,7 @@ class Settings(BaseSettings):
         parse_auction_grades(self.auction_grades)
         has_ca_pem = False
         if self.auction_database_ca_pem is not None and self.auction_database_ca_pem.strip():
-            validate_auction_ca_pem(self.auction_database_ca_pem)
+            self.auction_database_ca_pem = validate_auction_ca_pem(self.auction_database_ca_pem)
             has_ca_pem = True
         dsn = (self.auction_database_url or "").strip()
         if self.auction_enabled and not dsn:
@@ -2387,20 +2396,33 @@ class Settings(BaseSettings):
             import psycopg
             from psycopg.conninfo import conninfo_to_dict
 
+            parse_failed = False
+            params: dict[str, Any] = {}
             try:
                 params = conninfo_to_dict(dsn)
-            except psycopg.ProgrammingError as exc:
+            except psycopg.ProgrammingError:
+                parse_failed = True
+            if parse_failed:
                 raise ValueError(
                     "TR_AUCTION_DATABASE_URL must be a valid libpq connection string or URI"
-                ) from exc
+                )
+            if self.auction_database_auth == "gcp-iam" and "password" in params:
+                raise ValueError(
+                    "TR_AUCTION_DATABASE_URL must not include a static password when "
+                    "TR_AUCTION_DATABASE_AUTH=gcp-iam"
+                )
             dsn_sslrootcert = str(params.get("sslrootcert") or "").strip()
+            sslmode = str(params.get("sslmode") or "")
+            if dsn_sslrootcert == "system" and sslmode != "verify-full":
+                raise ValueError(
+                    "TR_AUCTION_DATABASE_URL sslrootcert=system requires sslmode=verify-full"
+                )
             if dsn_sslrootcert and has_ca_pem:
                 raise ValueError(
                     "TR_AUCTION_DATABASE_URL sslrootcert and TR_AUCTION_DATABASE_CA_PEM "
                     "must not both be set"
                 )
             if self.environment.lower() not in {"local", "test"}:
-                sslmode = str(params.get("sslmode") or "")
                 if sslmode not in {"verify-ca", "verify-full"}:
                     raise ValueError(
                         "TR_AUCTION_DATABASE_URL must set sslmode=verify-ca or "

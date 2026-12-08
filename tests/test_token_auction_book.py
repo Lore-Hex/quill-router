@@ -18,7 +18,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, fields, is_dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any, get_args, get_type_hints
 
 import psycopg
@@ -40,7 +40,6 @@ from trusted_router.token_auction.book import (
     MAX_ORDER_ID_BYTES,
     MAX_OUTBOX_LIMIT,
     MAX_READY_LIMIT,
-    MAX_ROUND_MIN_INTERVAL_SECONDS,
     MAX_ROUND_TOTAL,
     AuctionBook,
     AuctionError,
@@ -182,11 +181,11 @@ _NO_SQL_BOOK = AuctionBook(_ForbidSqlPool())  # type: ignore[arg-type]
         lambda b: b.record_hold_result("o\x001"),
         lambda b: b.cancel_order("o\x001"),
         lambda b: b.run_round("g\x001"),
-        lambda b: b.run_round("pro", min_interval_seconds=-1),
-        lambda b: b.run_round("pro", min_interval_seconds=MAX_ROUND_MIN_INTERVAL_SECONDS + 1),
-        lambda b: b.run_round("pro", min_interval_seconds=True),
-        lambda b: b.run_round("pro", min_interval_seconds=1.0),  # type: ignore[arg-type]
-        lambda b: b.run_round("pro", min_interval_seconds="30"),  # type: ignore[arg-type]
+        lambda b: b.run_round("pro", once_per_minute=1),  # type: ignore[arg-type]
+        lambda b: b.run_round("pro", once_per_minute=0),  # type: ignore[arg-type]
+        lambda b: b.run_round("pro", once_per_minute="true"),  # type: ignore[arg-type]
+        lambda b: b.run_round("pro", once_per_minute=None),  # type: ignore[arg-type]
+        lambda b: b.run_round("pro", once_per_minute=1.0),  # type: ignore[arg-type]
         lambda b: b.claim_grants("gw\x001"),
         lambda b: b.claim_grants("gw-1", grade="g\x001"),
         lambda b: b.claim_grants("gw-1", order_id="o\x001"),
@@ -530,6 +529,7 @@ def test_every_bool_argument_of_every_public_method_is_validated_before_sql() ->
             reveal_provider=v,
         ),
         ("record_hold_result", "refused"): lambda b, v: b.record_hold_result("o1", refused=v),
+        ("run_round", "once_per_minute"): lambda b, v: b.run_round("pro", once_per_minute=v),
     }
 
     discovered: set[tuple[str, str]] = set()
@@ -585,7 +585,10 @@ def test_book_docstrings_document_clock_leases_lapse_and_outbox_rules() -> None:
     run_round_doc = " ".join((AuctionBook.run_round.__doc__ or "").split())
     assert "now <= last_cleared_at" in run_round_doc
     assert "ConflictError" in run_round_doc
-    assert "last_cleared_at < now < last_cleared_at + min_interval_seconds" in run_round_doc
+    assert "once_per_minute=True" in run_round_doc
+    assert "same UTC calendar minute" in run_round_doc
+    assert "once_per_minute=False" in run_round_doc
+    assert "min_interval_seconds" not in run_round_doc
     assert run_round_doc.index("now <= last_cleared_at") < run_round_doc.index("too_soon=True")
 
     halt_doc = " ".join((AuctionBook.halt_grade.__doc__ or "").split())
@@ -3869,7 +3872,11 @@ def test_list_order_grants_returns_created_at_then_grant_id_order(env: BookEnv) 
 def test_documented_bounds_exact_values_and_edges(env: BookEnv) -> None:
     """G7: pin the documented constants and test accepted-at-bound vs refused-one-past."""
     assert MAX_LEASE_SECONDS == 3600
-    assert MAX_ROUND_MIN_INTERVAL_SECONDS == 3600
+    assert not hasattr(book_mod, "MAX_ROUND_MIN_INTERVAL_SECONDS")
+    run_round_params = inspect.signature(AuctionBook.run_round).parameters
+    assert "min_interval_seconds" not in run_round_params
+    assert run_round_params["once_per_minute"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert run_round_params["once_per_minute"].default is False
     assert MAX_CLAIM_LIMIT == 1_000
     assert MAX_READY_LIMIT == 1_000
     assert DEFAULT_LAPSE_LIMIT == 500
@@ -7389,115 +7396,203 @@ def _table_row_counts(pool: ConnectionPool[Any]) -> dict[str, int]:
     return counts
 
 
-def test_run_round_min_interval_boundaries_no_writes_and_exemptions(
+def test_run_round_once_per_minute_boundaries_no_writes_and_exemptions(
     env: BookEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """H5: exact boundary, no writes on too_soon, no expiry on too_soon (and expiry on
-    next allowed round), halted and never-cleared exemptions, and bad-value refusals."""
+    """One round per UTC calendar minute: exact boundaries, zero writes on refusal,
+    halted and never-cleared exemptions, once_per_minute=False, and bad-value refusals."""
     book = env.book
-    book.add_grade("pro")
-    book.place_offer(
-        offer_id="off-1",
-        grade="pro",
-        owner="seller",
-        provider="p1",
-        model="m1",
-        limit_price=30,
-        max_concurrency=10,
-    )
-    book.resume_offer("off-1")
+    for grade_name in ("pro", "pro-adj", "pro-edge"):
+        book.add_grade(grade_name)
+        book.place_offer(
+            offer_id=f"off-{grade_name}",
+            grade=grade_name,
+            owner="seller",
+            provider=f"p-{grade_name}",
+            model="m1",
+            limit_price=30,
+            max_concurrency=10,
+        )
+        book.resume_offer(f"off-{grade_name}")
 
-    t0 = datetime(2030, 5, 1, 12, 0, 0, tzinfo=UTC)
+    # 1. 12:00:00 then 12:00:46 clears once; second is refused with too_soon=True and writes nothing
+    #    (even though an order is already past its deadline at 12:00:46).
+    t_place = datetime(2030, 5, 1, 11, 59, 30, tzinfo=UTC)
     with monkeypatch.context() as mp:
-        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t0)
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_place)
         book.place_order(
             order_id="ord-1",
             grade="pro",
             owner="buyer",
             batch_id="b-1",
             limit_price=50,
-            quantity=2,
+            quantity=1,
             hold_microdollars=1_000,
-            lifetime_seconds=60,
+            lifetime_seconds=3600,
         )
-    book.record_hold_result("ord-1", refused=False)
-
-    # Never-cleared grade ignores min_interval_seconds (even at MAX_ROUND_MIN_INTERVAL_SECONDS).
-    t_clear1 = t0 + timedelta(seconds=10)
-    with monkeypatch.context() as mp:
-        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_clear1)
-        r1 = book.run_round("pro", min_interval_seconds=MAX_ROUND_MIN_INTERVAL_SECONDS)
-    assert r1.round is not None and r1.round.cleared_at == t_clear1
-    assert r1.too_soon is False and r1.refused is False
-
-    # Place a second order whose deadline will have passed before the next allowed round.
-    with monkeypatch.context() as mp:
-        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_clear1)
+        # Deadline is 12:00:30: alive at 12:00:00, past deadline by 12:00:46.
         book.place_order(
             order_id="ord-exp",
             grade="pro",
             owner="buyer",
             batch_id="b-exp",
-            limit_price=20,  # below offer so it would only expire
+            limit_price=20,  # below offer so it can only expire
             quantity=1,
             hold_microdollars=100,
             lifetime_seconds=60,
         )
+    book.record_hold_result("ord-1", refused=False)
     book.record_hold_result("ord-exp", refused=False)
-    # ord-exp deadline is t_clear1 + 60s. With interval=120s, at t_clear1 + 120s - 1us
-    # ord-exp is already past deadline, yet too_soon must write NOTHING and NOT expire it.
-    t_too_soon = t_clear1 + timedelta(seconds=120) - timedelta(microseconds=1)
+
+    # Never-cleared grade clears at 12:00:00 even with once_per_minute=True.
+    t_120000 = datetime(2030, 5, 1, 12, 0, 0, tzinfo=UTC)
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_120000)
+        r1 = book.run_round("pro", once_per_minute=True)
+    assert r1.round is not None and r1.round.cleared_at == t_120000
+    assert r1.round.volume == 1
+    assert r1.too_soon is False and r1.refused is False
+
+    # Place another funded order before 12:00:46 so a wrongly-allowed round would fill it.
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_120000)
+        book.place_order(
+            order_id="ord-2",
+            grade="pro",
+            owner="buyer",
+            batch_id="b-2",
+            limit_price=50,
+            quantity=1,
+            hold_microdollars=1_000,
+            lifetime_seconds=3600,
+        )
+    book.record_hold_result("ord-2", refused=False)
+
     counts_before = _table_row_counts(env.pool)
     grade_before = book.get_grade("pro")
 
+    # 12:00:46 (and 12:00:59.999999) lie in the same UTC calendar minute: refused, zero writes.
+    for t_same_min in (
+        datetime(2030, 5, 1, 12, 0, 46, tzinfo=UTC),
+        datetime(2030, 5, 1, 12, 0, 59, 999_999, tzinfo=UTC),
+    ):
+        with monkeypatch.context() as mp:
+            mp.setattr(book_mod, "_clock_timestamp", lambda _conn, ts=t_same_min: ts)
+            r_soon = book.run_round("pro", once_per_minute=True)
+        assert r_soon.round is None
+        assert r_soon.halted is False
+        assert r_soon.expired_order_ids == ()
+        assert r_soon.grants == ()
+        assert r_soon.self_match_blocked == ()
+        assert r_soon.too_soon is True
+        assert r_soon.refused is True
+        assert r_soon.refused_reason is not None
+        assert _table_row_counts(env.pool) == counts_before
+        assert book.get_grade("pro") == grade_before
+        ord_exp_still = book.get_order("ord-exp")
+        assert ord_exp_still is not None and ord_exp_still.state.status is OrderStatus.NEW
+        ord_2_still = book.get_order("ord-2")
+        assert ord_2_still is not None and ord_2_still.state.status is OrderStatus.NEW
+
+    # Next minute (12:01:00) clears ord-2 AND expires ord-exp.
+    t_120100 = datetime(2030, 5, 1, 12, 1, 0, tzinfo=UTC)
     with monkeypatch.context() as mp:
-        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_too_soon)
-        r_soon = book.run_round("pro", min_interval_seconds=120)
-
-    assert r_soon.round is None
-    assert r_soon.halted is False
-    assert r_soon.expired_order_ids == ()
-    assert r_soon.grants == ()
-    assert r_soon.self_match_blocked == ()
-    assert r_soon.too_soon is True
-    assert r_soon.refused is True
-    assert r_soon.refused_reason is not None
-    assert t_clear1.isoformat() in r_soon.refused_reason
-    assert t_too_soon.isoformat() in r_soon.refused_reason
-    assert "120" in r_soon.refused_reason
-
-    # Verify zero writes across every table and untouched grade row / order state.
-    assert _table_row_counts(env.pool) == counts_before
-    assert book.get_grade("pro") == grade_before
-    ord_exp_still = book.get_order("ord-exp")
-    assert ord_exp_still is not None and ord_exp_still.state.status is OrderStatus.NEW
-
-    # Existing "clock <= last_cleared_at" check stays first and still raises ConflictError.
-    with monkeypatch.context() as mp:
-        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_clear1)
-        with pytest.raises(ConflictError, match="last_cleared_at"):
-            book.run_round("pro", min_interval_seconds=120)
-
-    # Exactly at the boundary (last_cleared_at + 120s): clears AND expires ord-exp!
-    t_exact = t_clear1 + timedelta(seconds=120)
-    with monkeypatch.context() as mp:
-        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_exact)
-        r2 = book.run_round("pro", min_interval_seconds=120)
-    assert r2.round is not None and r2.round.cleared_at == t_exact
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_120100)
+        r2 = book.run_round("pro", once_per_minute=True)
+    assert r2.round is not None and r2.round.cleared_at == t_120100
+    assert r2.round.volume == 1
     assert r2.too_soon is False and r2.refused is False
     assert r2.expired_order_ids == ("ord-exp",)
 
-    # min_interval_seconds=0 preserves existing behavior (1us later clears cleanly).
-    t_zero = t_exact + timedelta(microseconds=1)
+    # 2. 12:00:58 then 12:01:02 clears twice.
     with monkeypatch.context() as mp:
-        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_zero)
-        r_zero = book.run_round("pro", min_interval_seconds=0)
-    assert r_zero.round is not None and r_zero.round.cleared_at == t_zero
-    assert r_zero.too_soon is False
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_place)
+        book.place_order(
+            order_id="ord-adj-1",
+            grade="pro-adj",
+            owner="buyer",
+            batch_id="b-adj-1",
+            limit_price=50,
+            quantity=1,
+            hold_microdollars=1_000,
+            lifetime_seconds=3600,
+        )
+    book.record_hold_result("ord-adj-1", refused=False)
+    t_120058 = datetime(2030, 5, 1, 12, 0, 58, tzinfo=UTC)
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_120058)
+        r_adj1 = book.run_round("pro-adj", once_per_minute=True)
+    assert r_adj1.round is not None and r_adj1.round.volume == 1 and r_adj1.too_soon is False
 
-    # Halted grade ignores min_interval_seconds and still expires past-deadline orders.
     with monkeypatch.context() as mp:
-        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_zero)
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_120058)
+        book.place_order(
+            order_id="ord-adj-2",
+            grade="pro-adj",
+            owner="buyer",
+            batch_id="b-adj-2",
+            limit_price=50,
+            quantity=1,
+            hold_microdollars=1_000,
+            lifetime_seconds=3600,
+        )
+    book.record_hold_result("ord-adj-2", refused=False)
+    t_120102 = datetime(2030, 5, 1, 12, 1, 2, tzinfo=UTC)
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_120102)
+        r_adj2 = book.run_round("pro-adj", once_per_minute=True)
+    assert r_adj2.round is not None and r_adj2.round.volume == 1 and r_adj2.too_soon is False
+
+    # 3. 12:00:59.999999 then 12:01:00.000000 clears twice.
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_place)
+        book.place_order(
+            order_id="ord-edge-1",
+            grade="pro-edge",
+            owner="buyer",
+            batch_id="b-edge-1",
+            limit_price=50,
+            quantity=1,
+            hold_microdollars=1_000,
+            lifetime_seconds=3600,
+        )
+    book.record_hold_result("ord-edge-1", refused=False)
+    t_edge1 = datetime(2030, 5, 1, 12, 0, 59, 999_999, tzinfo=UTC)
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_edge1)
+        r_edge1 = book.run_round("pro-edge", once_per_minute=True)
+    assert r_edge1.round is not None and r_edge1.round.volume == 1 and r_edge1.too_soon is False
+
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_edge1)
+        book.place_order(
+            order_id="ord-edge-2",
+            grade="pro-edge",
+            owner="buyer",
+            batch_id="b-edge-2",
+            limit_price=50,
+            quantity=1,
+            hold_microdollars=1_000,
+            lifetime_seconds=3600,
+        )
+    book.record_hold_result("ord-edge-2", refused=False)
+    t_edge2 = datetime(2030, 5, 1, 12, 1, 0, 0, tzinfo=UTC)
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_edge2)
+        r_edge2 = book.run_round("pro-edge", once_per_minute=True)
+    assert r_edge2.round is not None and r_edge2.round.volume == 1 and r_edge2.too_soon is False
+
+    # 4. once_per_minute=False (default) applies no per-minute rule (1us later clears).
+    t_next_us = t_120100 + timedelta(microseconds=1)
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_next_us)
+        r_free = book.run_round("pro", once_per_minute=False)
+    assert r_free.round is not None and r_free.round.cleared_at == t_next_us
+    assert r_free.too_soon is False
+
+    # 5. Halted grade ignores once_per_minute=True and still expires past-deadline orders.
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_120000)
         book.place_order(
             order_id="ord-halted-exp",
             grade="pro",
@@ -7510,29 +7605,147 @@ def test_run_round_min_interval_boundaries_no_writes_and_exemptions(
         )
     book.record_hold_result("ord-halted-exp", refused=False)
     book.halt_grade("pro", "incident")
-    t_halted_exp = t_zero + timedelta(seconds=60)
+    t_halted_same_min = t_next_us + timedelta(seconds=10)
     with monkeypatch.context() as mp:
-        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_halted_exp)
-        r_halted = book.run_round("pro", min_interval_seconds=3600)
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_halted_same_min)
+        r_halted = book.run_round("pro", once_per_minute=True)
     assert r_halted.halted is True
     assert r_halted.too_soon is False
     assert r_halted.refused is False
     assert r_halted.round is None
     assert r_halted.expired_order_ids == ("ord-halted-exp",)
 
-    # Bad values raise RuleError.
-    for bad in (-1, MAX_ROUND_MIN_INTERVAL_SECONDS + 1, True, 1.0, "30"):
-        with pytest.raises(RuleError):
-            book.run_round("pro", min_interval_seconds=bad)  # type: ignore[arg-type]
+    # 6. Non-bool values raise RuleError; removed min_interval_seconds raises TypeError.
+    for bad in (1, 0, "true", None, 1.0):
+        with pytest.raises(RuleError, match="boolean"):
+            book.run_round("pro", once_per_minute=bad)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        book.run_round("pro", min_interval_seconds=45)  # type: ignore[call-arg]
 
     env.assert_invariants()
 
 
-def test_run_round_min_interval_two_threads_clear_once(
+def test_run_round_once_per_minute_independent_of_session_timezone(
     env: BookEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """H5: two threads calling run_round(..., min_interval_seconds=30) produce exactly
-    one cleared round whether they overlap on the grade lock or hand off immediately."""
+    """A session with a non-whole-hour offset (Asia/Kolkata, +05:30) or non-UTC
+    aware timestamps produces the exact same UTC calendar-minute decisions."""
+
+    def _configure_kolkata(conn: psycopg.Connection[Any]) -> None:
+        with conn.transaction():
+            conn.execute("SET TIME ZONE 'Asia/Kolkata'")
+            conn.execute(f'SET search_path = "{env.schema}"')
+
+    kolkata_pool = ConnectionPool(
+        conninfo=env.dsn,
+        min_size=1,
+        max_size=2,
+        open=True,
+        configure=_configure_kolkata,
+    )
+    try:
+        with kolkata_pool.connection() as conn:
+            tz_row = conn.execute("SHOW TimeZone").fetchone()
+            assert tz_row == ("Asia/Kolkata",)
+            probe = conn.execute("SELECT '2030-05-01T12:00:00Z'::timestamptz").fetchone()
+            assert probe is not None
+            assert probe[0].utcoffset() == timedelta(hours=5, minutes=30)
+
+        book = AuctionBook(kolkata_pool)
+        for grade_name in ("kolkata-same", "kolkata-adj", "kolkata-edge", "kolkata-submin"):
+            book.add_grade(grade_name)
+
+        # 12:00:00Z -> 12:00:46Z clears once (second refused, zero writes).
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                book_mod,
+                "_clock_timestamp",
+                _session_clock(datetime(2030, 5, 1, 12, 0, 0, tzinfo=UTC)),
+            )
+            r1 = book.run_round("kolkata-same", once_per_minute=True)
+        assert r1.round is not None and r1.too_soon is False
+
+        counts_before = _table_row_counts(kolkata_pool)
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                book_mod,
+                "_clock_timestamp",
+                _session_clock(datetime(2030, 5, 1, 12, 0, 46, tzinfo=UTC)),
+            )
+            r2 = book.run_round("kolkata-same", once_per_minute=True)
+        assert r2.round is None and r2.too_soon is True and r2.refused is True
+        assert _table_row_counts(kolkata_pool) == counts_before
+
+        # 12:00:58Z -> 12:01:02Z clears twice.
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                book_mod,
+                "_clock_timestamp",
+                _session_clock(datetime(2030, 5, 1, 12, 0, 58, tzinfo=UTC)),
+            )
+            r_adj1 = book.run_round("kolkata-adj", once_per_minute=True)
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                book_mod,
+                "_clock_timestamp",
+                _session_clock(datetime(2030, 5, 1, 12, 1, 2, tzinfo=UTC)),
+            )
+            r_adj2 = book.run_round("kolkata-adj", once_per_minute=True)
+        assert r_adj1.round is not None and r_adj1.too_soon is False
+        assert r_adj2.round is not None and r_adj2.too_soon is False
+
+        # 12:00:59.999999Z -> 12:01:00.000000Z clears twice.
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                book_mod,
+                "_clock_timestamp",
+                _session_clock(datetime(2030, 5, 1, 12, 0, 59, 999_999, tzinfo=UTC)),
+            )
+            r_edge1 = book.run_round("kolkata-edge", once_per_minute=True)
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                book_mod,
+                "_clock_timestamp",
+                _session_clock(datetime(2030, 5, 1, 12, 1, 0, 0, tzinfo=UTC)),
+            )
+            r_edge2 = book.run_round("kolkata-edge", once_per_minute=True)
+        assert r_edge1.round is not None and r_edge1.too_soon is False
+        assert r_edge2.round is not None and r_edge2.too_soon is False
+
+        # Non-UTC aware datetime with a sub-minute offset (+05:30:30): 12:00:00Z and 12:00:46Z
+        # have different local minute numbers (17:30 vs 17:31), yet lie in the same UTC minute
+        # (12:00Z), proving Python converts to UTC before truncating to the minute.
+        submin_tz = timezone(timedelta(hours=5, minutes=30, seconds=30))
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                book_mod,
+                "_clock_timestamp",
+                lambda _conn: datetime(2030, 5, 1, 12, 0, 0, tzinfo=UTC).astimezone(submin_tz),
+            )
+            r_sm1 = book.run_round("kolkata-submin", once_per_minute=True)
+        assert r_sm1.round is not None and r_sm1.too_soon is False
+
+        counts_sm = _table_row_counts(kolkata_pool)
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                book_mod,
+                "_clock_timestamp",
+                lambda _conn: datetime(2030, 5, 1, 12, 0, 46, tzinfo=UTC).astimezone(submin_tz),
+            )
+            r_sm2 = book.run_round("kolkata-submin", once_per_minute=True)
+        assert r_sm2.round is None and r_sm2.too_soon is True
+        assert _table_row_counts(kolkata_pool) == counts_sm
+    finally:
+        kolkata_pool.close()
+
+    env.assert_invariants()
+
+
+def test_run_round_once_per_minute_two_threads_clear_once(
+    env: BookEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two threads calling run_round(..., once_per_minute=True) in one UTC calendar minute
+    produce exactly one cleared round whether they overlap on the grade lock or hand off."""
     book = env.book
     book.add_grade("pro")
     book.place_offer(
@@ -7560,8 +7773,8 @@ def test_run_round_min_interval_two_threads_clear_once(
         )
     book.record_hold_result("ord-1", refused=False)
 
-    t1 = t_place + timedelta(seconds=10)
-    t2 = t1 + timedelta(seconds=5)  # inside the 30s interval
+    t1 = datetime(2030, 5, 2, 12, 0, 10, tzinfo=UTC)
+    t2 = datetime(2030, 5, 2, 12, 0, 46, tzinfo=UTC)  # same UTC minute
     clock_lock = threading.Lock()
     ticks = iter([t1, t2])
 
@@ -7586,7 +7799,7 @@ def test_run_round_min_interval_two_threads_clear_once(
 
                 def _thread_one() -> None:
                     try:
-                        t1_results.append(book.run_round("pro", min_interval_seconds=30))
+                        t1_results.append(book.run_round("pro", once_per_minute=True))
                     except BaseException as exc:
                         t1_errors.append(exc)
                     finally:
@@ -7595,7 +7808,7 @@ def test_run_round_min_interval_two_threads_clear_once(
                 def _thread_two_after() -> None:
                     assert t1_done.wait(timeout=30.0)
                     try:
-                        t2_after_results.append(book2.run_round("pro", min_interval_seconds=30))
+                        t2_after_results.append(book2.run_round("pro", once_per_minute=True))
                     except BaseException as exc:
                         t2_after_errors.append(exc)
 
@@ -7608,7 +7821,7 @@ def test_run_round_min_interval_two_threads_clear_once(
                         _wait_until_blocked_by(observer, blocker_pid, worker=th1, timeout_seconds=30.0)
                     # While thread 1 holds the grade lock: another caller gets ConflictError busy.
                     try:
-                        book2.run_round("pro", min_interval_seconds=30)
+                        book2.run_round("pro", once_per_minute=True)
                     except BaseException as exc:
                         t2_overlap_errors.append(exc)
                 finally:
@@ -7627,15 +7840,14 @@ def test_run_round_min_interval_two_threads_clear_once(
         with env.pool.connection() as conn:
             assert conn.execute("SELECT count(*) FROM auction_clears WHERE grade = 'pro'").fetchone() == (1,)
 
-        # Simultaneous race of two threads starting together on a fresh grade with a controlled
-        # clock (1s apart, always inside the 30s interval even under heavy load).
+        # Simultaneous race of two threads starting together on a fresh grade in the same UTC minute.
         book.add_grade("pro-race")
         barrier = threading.Barrier(2)
         race_results: list[RoundResult] = []
         race_errors: list[BaseException] = []
         race_lock = threading.Lock()
         race_clock_lock = threading.Lock()
-        race_ticks = iter([t1, t1 + timedelta(seconds=1)])
+        race_ticks = iter([t1, t2])
 
         def _next_race_tick(_conn: psycopg.Connection[Any]) -> datetime:
             with race_clock_lock:
@@ -7644,7 +7856,7 @@ def test_run_round_min_interval_two_threads_clear_once(
         def _race_worker(b: AuctionBook) -> None:
             try:
                 barrier.wait(timeout=30.0)
-                res = b.run_round("pro-race", min_interval_seconds=30)
+                res = b.run_round("pro-race", once_per_minute=True)
                 with race_lock:
                     race_results.append(res)
             except BaseException as exc:
@@ -9505,11 +9717,11 @@ def test_lift_offer_suspension_refuses_withdrawn_offer_as_non_revivable(env: Boo
     env.assert_invariants()
 
 
-def test_run_round_backward_clock_and_interval_precedence(
+def test_run_round_backward_clock_and_once_per_minute_precedence(
     env: BookEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Pin precedence between backward-clock ConflictError, too_soon refusal, expiry,
-    and the halted exemption in run_round."""
+    """Pin precedence between backward-clock ConflictError, once_per_minute too_soon
+    refusal, expiry, and the halted exemption in run_round."""
     book = env.book
     book.add_grade("pro")
     book.place_offer(
@@ -9523,16 +9735,10 @@ def test_run_round_backward_clock_and_interval_precedence(
     )
     book.resume_offer("off-1")
 
-    t0 = datetime(2030, 10, 4, 12, 0, 0, tzinfo=UTC)
-    t_clear1 = t0 + timedelta(seconds=10)
+    # Place an order at 11:59:30 expiring at 12:00:30 (alive at 12:00:10, expired by 12:00:46).
+    t_place = datetime(2030, 10, 4, 11, 59, 30, tzinfo=UTC)
     with monkeypatch.context() as mp:
-        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_clear1)
-        r1 = book.run_round("pro", min_interval_seconds=120)
-    assert r1.round is not None and r1.round.cleared_at == t_clear1
-
-    # Place an order expiring at t_clear1 + 60s.
-    with monkeypatch.context() as mp:
-        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_clear1)
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_place)
         book.place_order(
             order_id="ord-exp",
             grade="pro",
@@ -9545,6 +9751,13 @@ def test_run_round_backward_clock_and_interval_precedence(
         )
     book.record_hold_result("ord-exp", refused=False)
 
+    t_clear1 = datetime(2030, 10, 4, 12, 0, 10, tzinfo=UTC)
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_clear1)
+        r1 = book.run_round("pro", once_per_minute=True)
+    assert r1.round is not None and r1.round.cleared_at == t_clear1
+    assert r1.expired_order_ids == ()
+
     counts_before = _table_row_counts(env.pool)
 
     # 1. Clock strictly behind or equal to last_cleared_at raises ConflictError BEFORE too_soon.
@@ -9552,36 +9765,36 @@ def test_run_round_backward_clock_and_interval_precedence(
         with monkeypatch.context() as mp:
             mp.setattr(book_mod, "_clock_timestamp", lambda _conn, t=t_back: t)
             with pytest.raises(ConflictError, match="last_cleared_at"):
-                book.run_round("pro", min_interval_seconds=120)
+                book.run_round("pro", once_per_minute=True)
     assert _table_row_counts(env.pool) == counts_before
 
-    # 2. Clock strictly inside (last_cleared_at, last_cleared_at + interval) returns too_soon=True
-    #    at both edges and writes/expires nothing.
+    # 2. Clock later in the same UTC minute returns too_soon=True at both edges and writes/expires nothing.
     for t_inside in (
         t_clear1 + timedelta(microseconds=1),
-        t_clear1 + timedelta(seconds=120) - timedelta(microseconds=1),
+        datetime(2030, 10, 4, 12, 0, 46, tzinfo=UTC),
+        datetime(2030, 10, 4, 12, 0, 59, 999_999, tzinfo=UTC),
     ):
         with monkeypatch.context() as mp:
             mp.setattr(book_mod, "_clock_timestamp", lambda _conn, t=t_inside: t)
-            res = book.run_round("pro", min_interval_seconds=120)
+            res = book.run_round("pro", once_per_minute=True)
         assert res.round is None
         assert res.too_soon is True
         assert res.refused is True
         assert res.expired_order_ids == ()
     assert _table_row_counts(env.pool) == counts_before
 
-    # 3. Clock at exact boundary clears and expires ord-exp.
-    t_clear2 = t_clear1 + timedelta(seconds=120)
+    # 3. Clock at start of next UTC minute clears and expires ord-exp.
+    t_clear2 = datetime(2030, 10, 4, 12, 1, 0, 0, tzinfo=UTC)
     with monkeypatch.context() as mp:
         mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_clear2)
-        r2 = book.run_round("pro", min_interval_seconds=120)
+        r2 = book.run_round("pro", once_per_minute=True)
     assert r2.round is not None and r2.round.cleared_at == t_clear2
     assert r2.too_soon is False
     assert r2.expired_order_ids == ("ord-exp",)
 
-    # 4. Halted grade bypasses BOTH backward-clock ConflictError and too_soon, and still expires.
+    # 4. Halted grade bypasses BOTH backward-clock ConflictError and once_per_minute, and still expires.
     with monkeypatch.context() as mp:
-        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_clear1)
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_place)
         book.place_order(
             order_id="ord-halted",
             grade="pro",
@@ -9594,12 +9807,12 @@ def test_run_round_backward_clock_and_interval_precedence(
         )
     book.record_hold_result("ord-halted", refused=False)
     book.halt_grade("pro", "incident")
-    # t_halted_back is strictly behind last_cleared_at (t_clear2 = t_clear1 + 120s), yet >= ord-halted's deadline.
-    t_halted_back = t_clear1 + timedelta(seconds=90)
+    # t_halted_back is strictly behind last_cleared_at (t_clear2 = 12:01:00), yet >= ord-halted's deadline (12:00:30).
+    t_halted_back = datetime(2030, 10, 4, 12, 0, 45, tzinfo=UTC)
     assert t_halted_back < t_clear2
     with monkeypatch.context() as mp:
         mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_halted_back)
-        r_halted = book.run_round("pro", min_interval_seconds=3600)
+        r_halted = book.run_round("pro", once_per_minute=True)
     assert r_halted.halted is True
     assert r_halted.too_soon is False
     assert r_halted.refused is False

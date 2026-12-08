@@ -98,9 +98,6 @@ _MAX_BIGINT = (1 << 63) - 1
 # PostgreSQL timestamp/interval overflow).
 MAX_LEASE_SECONDS = 3600
 
-# Minimum interval between consecutive rounds on one grade (0 disables it).
-MAX_ROUND_MIN_INTERVAL_SECONDS = 3600
-
 # An offered grant cannot meaningfully sit unclaimed longer than the longest
 # order lifetime allowed by lifecycle rules (31 days).
 MAX_OFFERED_AGE_SECONDS = MAX_ORDER_DEADLINE_SECONDS
@@ -408,6 +405,11 @@ def _to_utc(value: datetime | None) -> datetime | None:
     if value is None:
         return None
     return value.astimezone(UTC)
+
+
+def _utc_minute(value: datetime) -> datetime:
+    """Return ``value`` converted to UTC and truncated to its calendar minute."""
+    return value.astimezone(UTC).replace(second=0, microsecond=0)
 
 
 def _grade_from_row(row: tuple[Any, ...]) -> Grade:
@@ -1458,7 +1460,7 @@ class AuctionBook:
         grade: str,
         *,
         index_level: int | None = None,
-        min_interval_seconds: int = 0,
+        once_per_minute: bool = False,
     ) -> RoundResult:
         """Expire past-deadline open orders for ``grade`` and clear one round if not halted.
 
@@ -1466,27 +1468,26 @@ class AuctionBook:
         matcher fails fast with ``ConflictError`` while new orders and offers
         remain unblocked.
 
-        On an unhalted grade that has cleared before, if the post-lock clock
-        reading ``now`` is at or behind ``last_cleared_at``
+        On an unhalted grade that has cleared before, if the post-lock database
+        clock reading ``now`` is at or behind ``last_cleared_at``
         (``now <= last_cleared_at``), raises ``ConflictError`` before
-        ``min_interval_seconds`` is considered. Otherwise, when
-        ``min_interval_seconds`` is positive and
-        ``last_cleared_at < now < last_cleared_at + min_interval_seconds``,
-        writes nothing and returns a refused ``RoundResult`` with
-        ``too_soon=True``. Because this check runs under the grade lock using
-        the post-lock clock reading, two callers cannot both pass it for the
-        same interval. Halted grades ignore both checks because their rounds
-        only expire orders.
+        ``once_per_minute`` is considered. Otherwise, when
+        ``once_per_minute=True`` and ``now`` lies in the same UTC calendar
+        minute as ``last_cleared_at`` (both aware timestamps converted to UTC
+        and truncated to the minute, independent of the session time zone),
+        writes nothing, expires no orders, emits no outbox rows, and returns a
+        refused ``RoundResult`` with ``too_soon=True``. Because this check runs
+        under the grade lock using the post-lock clock reading, two callers
+        cannot both clear the same grade in the same UTC calendar minute. A
+        grade that has never cleared is not refused. Halted grades ignore both
+        checks because their rounds only expire orders. With
+        ``once_per_minute=False`` (the default, for tests and hand-driven
+        rounds), no per-minute time rule applies.
         """
         _require_identifier(grade, "grade")
         if index_level is not None:
             _validate_index_level(index_level)
-        _require_bounded_int(
-            min_interval_seconds,
-            "min_interval_seconds",
-            minimum=0,
-            maximum=MAX_ROUND_MIN_INTERVAL_SECONDS,
-        )
+        _require_bool(once_per_minute, "once_per_minute")
 
         with self._pool.connection() as conn, conn.transaction():
             try:
@@ -1521,14 +1522,16 @@ class AuctionBook:
                     f"grade {grade!r}'s last_cleared_at ({grade_info.last_cleared_at.isoformat()})"
                 )
             if (
-                min_interval_seconds > 0
+                once_per_minute
                 and not grade_info.halted
                 and grade_info.last_cleared_at is not None
-                and round_now < grade_info.last_cleared_at + timedelta(seconds=min_interval_seconds)
+                and _utc_minute(round_now) == _utc_minute(grade_info.last_cleared_at)
             ):
+                minute_label = _utc_minute(grade_info.last_cleared_at).strftime("%Y-%m-%dT%H:%MZ")
                 reason = (
-                    f"grade {grade!r} last cleared at {grade_info.last_cleared_at.isoformat()}; "
-                    f"clock ({round_now.isoformat()}) is within min_interval_seconds ({min_interval_seconds}s)"
+                    f"grade {grade!r} already cleared in UTC minute {minute_label} "
+                    f"(last_cleared_at={grade_info.last_cleared_at.isoformat()}, "
+                    f"clock={round_now.isoformat()})"
                 )
                 return RoundResult(
                     round=None,

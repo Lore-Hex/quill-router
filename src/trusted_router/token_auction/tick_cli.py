@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -29,29 +30,48 @@ from trusted_router.sentry_config import init_sentry
 from trusted_router.storage import configure_store, create_store
 from trusted_router.synthetic.fleet import record_heartbeat
 from trusted_router.token_auction.ledger import CreditStore
-from trusted_router.token_auction.service import TickReport, build_auction_service
+from trusted_router.token_auction.service import (
+    TickReport,
+    _innermost_frame_location,
+    _UnavailableCreditStore,
+    build_auction_service,
+)
 
 logger = logging.getLogger(__name__)
 
 HEARTBEAT_TARGET = "job:auction-tick"
-MAX_ALIGN_WAIT_SECONDS = 55.0
+EARLY_START_WINDOW_SECONDS = 5.0
 DEFAULT_BUDGET_SECONDS = 40.0
 
 
 def align_wait_seconds(now: datetime) -> float:
     """Seconds to sleep until the next whole UTC minute, or 0.0 to run at once.
 
-    Returns 0.0 when already at second 0 or when waiting would exceed 55 seconds
-    (meaning the process started fewer than 5 seconds after the minute boundary).
+    The scheduler fires once a minute and job starts are usually several seconds
+    late, rarely slightly early. ``main`` samples ``now`` after settings loading
+    and service construction: if ``now`` falls in the last
+    ``EARLY_START_WINDOW_SECONDS`` (5.0 s) of a UTC minute, returns the time
+    remaining until the minute boundary (at most 5.0 s). Otherwise returns 0.0
+    so late starts run immediately for their scheduled minute.
     """
     utc_now = now.astimezone(UTC) if now.tzinfo is not None else now.replace(tzinfo=UTC)
     elapsed = utc_now.second + utc_now.microsecond / 1_000_000.0
     if elapsed == 0.0:
         return 0.0
     wait = 60.0 - elapsed
-    if wait > MAX_ALIGN_WAIT_SECONDS:
-        return 0.0
-    return wait
+    if wait <= EARLY_START_WINDOW_SECONDS:
+        return wait
+    return 0.0
+
+
+def _parse_budget_seconds(raw: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a finite number greater than zero") from None
+    if not math.isfinite(value) or value <= 0.0:
+        raise argparse.ArgumentTypeError("must be a finite number greater than zero")
+    return value
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -63,7 +83,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--budget-seconds",
-        type=float,
+        type=_parse_budget_seconds,
         default=DEFAULT_BUDGET_SECONDS,
         help="Soft budget in seconds for the grant sweep and ledger drain.",
     )
@@ -82,7 +102,7 @@ def main(
     heartbeat: Callable[..., None] = record_heartbeat,
     settings_factory: Callable[[], Settings] = Settings,
     service_factory: Callable[..., Any] = build_auction_service,
-    store_factory: Callable[[Settings], Any] = create_store,
+    store_factory: Callable[..., Any] = create_store,
 ) -> int:
     logging.basicConfig(level=logging.INFO)
     args = _parser().parse_args(argv)
@@ -96,27 +116,63 @@ def main(
     else:
         active_settings = settings
 
-    init_sentry(active_settings)
+    try:
+        if not active_settings.auction_enabled:
+            logger.info("auction_tick.disabled")
+            return 0
+        if not (active_settings.auction_database_url or "").strip():
+            logger.error("auction_tick.config_error reason=missing_database_url")
+            return 1
+        init_sentry(active_settings)
+    except Exception as exc:
+        logger.error(
+            "auction_tick.failed error_type=%s where=%s",
+            type(exc).__name__,
+            _innermost_frame_location(exc),
+        )
+        return 1
 
-    if not active_settings.auction_enabled:
-        logger.info("auction_tick.disabled")
-        return 0
-
+    built_store: Any | None = None
     if service is None:
-        try:
-            if store is None:
-                built_store = store_factory(active_settings)
+        if store is None:
+            try:
+                built_store = store_factory(active_settings, initialize_schema=False)
+                # record_heartbeat writes to trusted_router.storage.STORE; bind it to
+                # the built store so heartbeats land in the real backing store.
                 configure_store(built_store)
                 active_store: Any = built_store
-            else:
-                active_store = store
+            except Exception as exc:
+                store_error_type = type(exc).__name__
+                logger.error(
+                    "auction_tick.credit_store_unavailable error_type=%s",
+                    store_error_type,
+                )
+                active_store = _UnavailableCreditStore(store_error_type)
+        else:
+            active_store = store
+        try:
             active_service = service_factory(active_settings, store=active_store)
         except Exception as exc:
-            logger.error("auction_tick.init_failed error_type=%s", type(exc).__name__)
+            logger.error(
+                "auction_tick.init_failed error_type=%s where=%s",
+                type(exc).__name__,
+                _innermost_frame_location(exc),
+            )
+            close_store = getattr(built_store, "close", None)
+            if callable(close_store):
+                try:
+                    close_store()
+                except Exception as close_exc:
+                    logger.error(
+                        "auction_tick.store_close_failed error_type=%s where=%s",
+                        type(close_exc).__name__,
+                        _innermost_frame_location(close_exc),
+                    )
             return 1
     else:
         active_service = service
 
+    exit_code = 0
     try:
         if not args.no_align:
             wall_now = (now or (lambda: datetime.now(UTC)))()
@@ -135,12 +191,38 @@ def main(
             logger.info("auction_tick.report %s", payload)
 
         if report.all_failed:
-            return 1
-
-        heartbeat(HEARTBEAT_TARGET, settings=active_settings)
-        return 0
+            exit_code = 1
+        else:
+            heartbeat(HEARTBEAT_TARGET, settings=active_settings)
+    except Exception as exc:
+        logger.error(
+            "auction_tick.failed error_type=%s where=%s",
+            type(exc).__name__,
+            _innermost_frame_location(exc),
+        )
+        exit_code = 1
     finally:
-        active_service.close()
+        try:
+            active_service.close()
+        except Exception as exc:
+            logger.error(
+                "auction_tick.close_failed error_type=%s where=%s",
+                type(exc).__name__,
+                _innermost_frame_location(exc),
+            )
+            exit_code = 1
+        close_store = getattr(built_store, "close", None)
+        if callable(close_store):
+            try:
+                close_store()
+            except Exception as exc:
+                logger.error(
+                    "auction_tick.store_close_failed error_type=%s where=%s",
+                    type(exc).__name__,
+                    _innermost_frame_location(exc),
+                )
+                exit_code = 1
+    return exit_code
 
 
 if __name__ == "__main__":  # pragma: no cover - module entry point
