@@ -4377,3 +4377,32 @@ def test_t21_round_without_the_outbox_logs_heartbeat_failed_and_succeeds(
     assert "`auction_tick.heartbeat_failed error_type=RuntimeError`" in section
     assert "the execution still succeeds" in section
     assert "heartbeat record failed" not in section
+
+
+# -- T22: the schedule messages the runbook quotes ---------------------------------
+
+RUNBOOK_QUOTED_SCHEDULE_MESSAGES = (
+    "CRITICAL:",
+    "could not read Cloud Scheduler job",
+    "was not confirmed",
+    "a pause was attempted and confirmed",
+    "a pause was attempted and NOT confirmed",
+)
+
+
+@pytest.mark.parametrize("fragment", RUNBOOK_QUOTED_SCHEDULE_MESSAGES)
+def test_t22_runbook_quotes_schedule_messages_that_the_script_prints(fragment: str) -> None:
+    """The runbook says what to do after each of these messages by quoting a piece of it.
+
+    A piece the script no longer prints would leave the operator searching a release
+    log for text that is not there, so each one must be in the Pool section, quoted,
+    and in a line the script writes to stderr.
+    """
+    assert f"`{fragment}`" in _pool_runbook_section()
+    script_lines = (ROOT / "scripts" / "deploy" / "pool_jobs.sh").read_text(encoding="utf-8").splitlines()
+    printed = [
+        line
+        for line in script_lines
+        if line.lstrip().startswith("echo ") and line.rstrip().endswith(">&2") and fragment in line
+    ]
+    assert printed, fragment
