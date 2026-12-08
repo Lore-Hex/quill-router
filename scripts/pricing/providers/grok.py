@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 from scripts.pricing.base import ModelPrice, PriceTier, ProviderPricingResult, validate
 from scripts.pricing.base import fetch_catalog_json as fetch_json
@@ -14,10 +17,12 @@ from scripts.pricing.manifest import (
     write_discovered_chat_manifest,
 )
 from scripts.pricing.openai_catalog import positive_int, probe_openai_chat
+from trusted_router.image_generation import XAI_IMAGE_PRICES, XAI_IMAGINE_2
 
 SLUG = "grok"
 BASE_URL = "https://api.x.ai/v1"
 URL = f"{BASE_URL}/language-models"
+IMAGE_URL = f"{BASE_URL}/image-generation-models"
 MANIFEST_PATH = (
     Path(__file__).resolve().parents[3]
     / "src"
@@ -97,6 +102,52 @@ def _price(row: dict[str, Any]) -> ModelPrice | None:
     )
 
 
+def _qualified_image(api_key: str) -> dict[str, Any] | None:
+    # Never promote a newly discovered image, alias, or held route just because its name matches.
+    if not MANIFEST_PATH.exists():
+        return None
+    previous = next((r for r in json.loads(MANIFEST_PATH.read_text())["models"]
+                     if r.get("id") == XAI_IMAGINE_2), None)
+    if previous is None:
+        return None
+    row = dict(previous)
+    # Reactivation after any hold requires another paid image canary and review.
+    if row.get("routable") is False:
+        return row
+    row.update(routable=False, routable_reason="image-price-unverified")
+    native = XAI_IMAGINE_2.split("/", 1)[1]
+    if row.get("upstream_id") != native or row.get("model_type") != "image":
+        return row
+    try:
+        data = fetch_json(IMAGE_URL, extra_headers={"Authorization": f"Bearer {api_key}"})
+    except (httpx.HTTPError, OSError, RuntimeError, ValueError):
+        return row
+    sources = data.get("models") if isinstance(data, dict) else None
+    if not isinstance(sources, list):
+        return row
+    matches = [s for s in sources if isinstance(s, dict) and s.get("id") == native]
+    if len(matches) != 1 or matches[0].get("output_modalities") != ["image"]:
+        return row
+    rates = matches[0].get("pricing")
+    if not isinstance(rates, list):
+        return row
+    seen = set()
+    for rate in rates:
+        if not isinstance(rate, dict):
+            return row
+        key = f"{rate.get('quality')}_{rate.get('resolution')}"
+        if key not in XAI_IMAGE_PRICES:
+            continue
+        ticks = rate.get("price_per_image")
+        if key in seen or type(ticks) is not int or ticks != XAI_IMAGE_PRICES[key] * 10_000:
+            return row
+        seen.add(key)
+    if seen == XAI_IMAGE_PRICES.keys() and row.get("fixed_output_price_microdollars") == XAI_IMAGE_PRICES:
+        row["routable"] = True
+        row.pop("routable_reason", None)
+    return row
+
+
 def fetch() -> ProviderPricingResult:
     global _DISCOVERED_MANIFEST_ROWS  # noqa: PLW0603
 
@@ -170,6 +221,8 @@ def fetch() -> ProviderPricingResult:
         checked_model_ids=checked,
         healthy_model_ids=healthy,
     )
+    if image := _qualified_image(api_key):
+        discovered[XAI_IMAGINE_2] = image
     _DISCOVERED_MANIFEST_ROWS = discovered
     return ProviderPricingResult(
         slug=SLUG,
@@ -189,4 +242,5 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         manifest_path=MANIFEST_PATH,
         discovered_rows=_DISCOVERED_MANIFEST_ROWS,
         source_url=URL,
+        qualified_fixed_image_prices={XAI_IMAGINE_2: XAI_IMAGE_PRICES},
     )

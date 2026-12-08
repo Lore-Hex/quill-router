@@ -331,6 +331,7 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
 # Regolo's decision adapter also requires a cloud-local credential. The Azure
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
+    ("grok", "x-ai/grok-imagine-image-2.0"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     **{route: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for route in QCP_1044_GCP_ROUTES},
     **{("mistral", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})

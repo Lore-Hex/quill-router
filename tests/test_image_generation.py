@@ -19,6 +19,7 @@ from trusted_router.storage import STORE
 # Image routes the tests below ride, priced as their hosts publish them today.
 # Fixed-price models bill per image from FIXED_IMAGE_PRICES_MICRODOLLARS.
 _IMAGE_ROUTES: dict[str, tuple[str, dict[str, Any]]] = {
+    "x-ai/grok-imagine-image-2.0": ("grok", {"upstream_id": "grok-imagine-image-2.0"}),
     "google/gemini-3.1-flash-image": (
         "google-ai-studio",
         {
@@ -266,6 +267,8 @@ def test_gateway_authorizes_and_settles_only_image_models(
 
 
 @pytest.mark.parametrize("model_id,provider,quote", [
+    ("x-ai/grok-imagine-image-2.0", "grok", 42_200),
+    ("x-ai/grok-imagine-image-2.0", "grok", 84_400),
     ("black-forest-labs/flux-2-klein-4b", "bfl", 14_770),
     ("black-forest-labs/flux-3-image-klein", "bfl", 9_495),
     ("krea/krea-2-medium", "krea", 31_650),
