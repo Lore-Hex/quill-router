@@ -225,6 +225,12 @@ CREATE INDEX IF NOT EXISTS auction_orders_book
     ON auction_orders (grade, deadline)
     WHERE status IN ('new', 'partially_filled');
 
+-- Orders whose hold has no answer yet, for the minute's count of what rests.
+-- The other resting orders are in auction_orders_book.
+CREATE INDEX IF NOT EXISTS auction_orders_pending
+    ON auction_orders (grade)
+    WHERE status = 'pending_new';
+
 -- Buyer orders screen: one owner's orders newest first, with order_id
 -- breaking creation-time ties for keyset paging.
 CREATE INDEX IF NOT EXISTS auction_orders_by_owner
@@ -658,3 +664,58 @@ CREATE TABLE IF NOT EXISTS auction_overload_pause_emails (
 CREATE INDEX IF NOT EXISTS auction_events_offer_resumed
     ON auction_events (offer_id, event_id)
     WHERE kind = 'offer_resumed';
+
+-- ---------------------------------------------------------------------------
+-- The fence against a database put back to an earlier moment. The credit
+-- ledger does not go back with it, so a book that simply carried on would
+-- clear, charge and release again what the ledger has already settled.
+-- ---------------------------------------------------------------------------
+
+-- One row. mark only grows: every run of the round job raises it by one and
+-- then writes the new value to the credit store under this database's book_id.
+-- A book whose mark is below the one in the credit store has lost history, and
+-- the run that finds it so stops the book.
+-- verified_at is when a run of the round job last found the book not behind
+-- and recorded its mark in the credit store; empty until the first one, and
+-- emptied when a stop is cleared. Orders are registered and grants claimed only
+-- while it is recent, so a book that has just been put back takes neither
+-- before a run has looked at it.
+-- stopped_at, stop_reason and stop_ledger_mark are set together while the book
+-- is stopped: 'restored' when a run found the book behind, 'operator' when a
+-- person stopped it. stop_ledger_mark is the mark in the credit store at the
+-- time, which the command that clears the stop has to name. The row is never
+-- removed and its mark never goes down (triggers below).
+CREATE TABLE IF NOT EXISTS auction_fence (
+    singleton        boolean PRIMARY KEY DEFAULT true,
+    mark             bigint NOT NULL DEFAULT 0,
+    verified_at      timestamptz,
+    stopped_at       timestamptz,
+    stop_reason      text NOT NULL DEFAULT '',
+    stop_ledger_mark bigint,
+    CONSTRAINT auction_fence_singleton CHECK (singleton),
+    CONSTRAINT auction_fence_mark CHECK (mark >= 0),
+    CONSTRAINT auction_fence_stop_reason CHECK (stop_reason IN ('', 'restored', 'operator')),
+    CONSTRAINT auction_fence_stop_is_whole CHECK (CASE
+        WHEN stopped_at IS NULL THEN stop_reason = '' AND stop_ledger_mark IS NULL
+        ELSE stop_reason <> '' AND stop_ledger_mark IS NOT NULL END)
+);
+
+INSERT INTO auction_fence (singleton) VALUES (true)
+ON CONFLICT (singleton) DO NOTHING;
+
+CREATE OR REPLACE FUNCTION auction_fence_refuse_change() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'the fence row is never removed and its mark never goes down'
+        USING ERRCODE = 'restrict_violation';
+END
+$$;
+
+CREATE OR REPLACE TRIGGER auction_fence_mark_never_goes_down
+    BEFORE UPDATE ON auction_fence
+    FOR EACH ROW WHEN (NEW.mark < OLD.mark)
+    EXECUTE FUNCTION auction_fence_refuse_change();
+
+CREATE OR REPLACE TRIGGER auction_fence_never_removed
+    BEFORE DELETE OR TRUNCATE ON auction_fence
+    FOR EACH STATEMENT EXECUTE FUNCTION auction_fence_refuse_change();
