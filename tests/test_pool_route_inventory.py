@@ -39,6 +39,10 @@ EXPECTED_PUBLIC_POOL_ROUTE_METHODS: frozenset[tuple[str, str]] = frozenset(
         ("/docs/pool", "HEAD"),
         ("/docs/pool/", "GET"),
         ("/docs/pool/", "HEAD"),
+        ("/docs/pool/providers", "GET"),
+        ("/docs/pool/providers", "HEAD"),
+        ("/docs/pool/providers/", "GET"),
+        ("/docs/pool/providers/", "HEAD"),
     }
 )
 

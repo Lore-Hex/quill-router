@@ -73,6 +73,7 @@ from trusted_router.dashboard import (
     hipaa_readiness_json,
     llms_txt,
     pool_docs_html,
+    pool_providers_html,
     procurement_json,
     public_about_html,
     public_apps_html,
@@ -1588,6 +1589,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         @public_html_route("/docs/pool")
         def pool_docs() -> str:
             return pool_docs_html(settings)
+
+        @public_html_route("/docs/pool/providers")
+        def pool_providers() -> str:
+            return pool_providers_html(settings)
 
     @public_html_route("/docs/decide")
     def decide_docs() -> str:

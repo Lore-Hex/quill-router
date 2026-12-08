@@ -21,6 +21,7 @@ from trusted_router.main import create_app
 from trusted_router.storage import STORE
 from trusted_router.storage_models import AuthSession, User, Workspace
 from trusted_router.token_auction import service as auction_service
+from trusted_router.token_auction.access import workspace_allowed
 from trusted_router.token_auction.book import NotFoundError, RuleError
 from trusted_router.token_auction.lifecycle import GrantStatus, OnDeadline, OrderStatus
 from trusted_router.token_auction.service import AuctionUnavailable
@@ -322,7 +323,7 @@ def test_auction_allowed_workspaces_does_not_gate_buyer_pages(
         "auction_allowed_workspace_ids",
         parse_auction_allowed_workspaces(allowed_other_ws),
     )
-    assert not pool_portal.workspace_allowed(
+    assert not workspace_allowed(
         Settings(_env_file=None, environment="test"),
         ws.id,
     )

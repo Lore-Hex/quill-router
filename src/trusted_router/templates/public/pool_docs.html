@@ -8,6 +8,8 @@
     <h2>What Pool is</h2>
     <p>Pool is an auction that runs once a minute. You send a batch, name a capability grade instead of a model, the highest price you will pay, and how long you can wait.</p>
     <p>Each minute one price is set per grade, and your requests run when that price is at or below your limit; you pay the round's price, never more than your limit. In the auction every request runs on a confidential-compute route, and each result names the model that ran.</p>
+    <p>If no round reaches your price before your deadline, your requests run at the ordinary price, or not at all if you choose <code>"cancel"</code>.</p>
+    <p>Do you run models? See <a href="/docs/pool/providers">Pool for providers</a>.</p>
   </div>
   <div class="copy-terminal">
     <div class="code-head"><span>Create and poll</span><span>Python</span></div>

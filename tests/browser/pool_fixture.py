@@ -89,6 +89,7 @@ def render() -> dict[str, Any]:
         sentry_dsn=None,
         rate_limit_enabled=False,
         auction_enabled=True,
+        auction_selling_enabled=True,
         auction_database_url="postgresql://unused@127.0.0.1:9/unused",
     )
     app = create_app(settings, init_observability=False)
