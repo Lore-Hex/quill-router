@@ -3724,6 +3724,16 @@ def test_a_rendering_that_met_a_cycle_is_reused_only_where_it_is_the_same() -> N
     class _TooLong(Exception):
         pass
 
+    class _Counted(_Module):
+        """Counts the names it did not follow to themselves."""
+
+        cut = 0
+
+        def _same_name(self, value: ast.AST, bound: list[ast.AST]) -> bool:
+            same = super()._same_name(value, bound)
+            self.cut += same
+            return same
+
     class _NothingKept(_Module):
         """Renders again whatever met a cycle, and follows a name to itself."""
 
@@ -3778,7 +3788,7 @@ def test_a_rendering_that_met_a_cycle_is_reused_only_where_it_is_the_same() -> N
         trees = [ast.parse(source) for source in sources]
         index = _Index(trees)
         for tree in trees:
-            kept = _Module(Path("probe_cycles.py"), tree, index)
+            kept = _Counted(Path("probe_cycles.py"), tree, index)
             plain = _NothingKept(Path("probe_cycles.py"), tree, index)
             nodes = [node for one in trees for node in ast.walk(one) if isinstance(node, ast.expr)]
             choose.shuffle(nodes)
@@ -3790,7 +3800,7 @@ def test_a_rendering_that_met_a_cycle_is_reused_only_where_it_is_the_same() -> N
                 assert kept.texts(node) == texts, (seed, sources, ast.unparse(node))
             compared += 1
             reused += bool(kept._cut_texts)
-            cut_at_once += any(kept._again.values())
+            cut_at_once += bool(kept.cut)
     assert compared > 900, "too many of the programs take too long"
     assert cut_at_once > 200, "the shapes hold no name that is itself again"
     assert reused > 200, "the shapes hold no cycles"
