@@ -3495,6 +3495,7 @@ def _sample_tick_report(
         + int(ledger_error is not None)
     )
     return TickReport(
+        fence=FenceReport(outcome=FenceOutcome.OPEN, book_mark=1, ledger_mark=1),
         rounds=rounds,
         sweep=sweep,
         ledger=ledger,
@@ -7217,17 +7218,23 @@ def test_tick_cli_credit_store_unavailable_exits_one_without_heartbeat_and_count
         (FenceOutcome.OPEN, True),
         (FenceOutcome.STOPPED, False),
         (FenceOutcome.UNVERIFIED, False),
+        (None, False),
     ],
 )
 def test_tick_cli_sends_owed_pause_emails_only_when_the_fence_opened_the_book(
     caplog: pytest.LogCaptureFixture,
-    outcome: FenceOutcome,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: FenceOutcome | None,
     sends: bool,
 ) -> None:
-    """A book that was put back may have lost the record of an email it has sent."""
+    """A book that was put back may have lost the record of an email it has sent.
+
+    ``None`` is a run that could not open the exchange, so the fence never looked.
+    """
 
     class _Fence:
         def check(self) -> FenceReport:
+            assert outcome is not None
             return FenceReport(outcome=outcome, book_mark=1, ledger_mark=1)
 
         def require_verified(self) -> None:
@@ -7247,6 +7254,12 @@ def test_tick_cli_sends_owed_pause_emails_only_when_the_fence_opened_the_book(
         fee_bps=cfg.auction_fee_bps,
         grades=cfg.auction_grade_list,
     )
+    if outcome is None:
+
+        def _no_exchange() -> None:
+            raise ConnectionError("no exchange")
+
+        monkeypatch.setattr(service, "_ensure_pool_open", _no_exchange)
     sent: list[int] = []
 
     def _announce(_settings: Settings, _service: Any, **_kwargs: Any) -> int:

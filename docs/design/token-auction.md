@@ -625,7 +625,9 @@ identity, for ever. Every run of the round job begins by comparing the two:
    records a stop in the book and does nothing else. Otherwise it raises the
    book's mark by one.
 3. It writes the raised mark to the copy.
-4. It records in the book that the book is verified.
+4. It records in the book that the book is verified. If the mark it raised in
+   step 2 is no longer there, the book was put back meanwhile: it records a
+   stop instead.
 
 Only then do the rounds, the sweep and the drain run. That is one read and
 one write of the credit store for each run, both by complete primary key,

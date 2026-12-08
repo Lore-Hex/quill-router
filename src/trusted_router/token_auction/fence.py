@@ -78,7 +78,7 @@ class BookMarkUnavailable(Exception):
 
 
 class ClearRefused(RuleError):
-    """A stop was not cleared, and nothing was changed.
+    """A stop was not cleared.
 
     ``reason`` is ``not_stopped``, ``other_mark`` (the stop records another
     mark than the one named) or ``mark_moved`` (the credit store's mark is past
@@ -239,6 +239,13 @@ class FenceState:
     stopped_at: datetime | None
     stop_reason: str
     stop_ledger_mark: int | None
+
+
+def _require_clearable(state: FenceState, ledger_mark: int) -> None:
+    if state.stopped_at is None or state.stop_ledger_mark is None:
+        raise ClearRefused("not_stopped")
+    if state.stop_ledger_mark != ledger_mark:
+        raise ClearRefused("other_mark")
 
 
 class BookFence:
@@ -582,27 +589,36 @@ class BookFence:
     def clear(self, *, ledger_mark: int) -> FenceState:
         """Clear the stop that recorded ``ledger_mark``, after reconciliation.
 
-        Refuses (``ClearRefused``) if the credit store has moved past that mark:
-        only rounds run under this book's identity move it, so another copy of
-        this book has run since, and what it did was not reconciled.
+        Refuses (``ClearRefused``) if the credit store has moved past that mark.
+        Rounds run by another copy of this book move it, and what they did was
+        not reconciled. A call of this method that failed half-way also moves
+        it, by one.
 
         Both marks end up past the one the stop recorded, so that no later stop
-        can record the same one and be cleared by the same command. If the
-        credit store's could not be written (``BookMarkUnavailable``), the stop
-        is cleared all the same, and the next run writes it.
+        can record the same one and be cleared by the same command. The credit
+        store's goes first: if it cannot be written (``BookMarkUnavailable``)
+        the book stays stopped. A run that sees it ahead meanwhile finds the
+        book stopped already.
         """
         if isinstance(ledger_mark, bool) or not isinstance(ledger_mark, int):
             raise RuleError("ledger_mark must be a whole number")
 
+        before = self.state()
+        _require_clearable(before, ledger_mark)
         book_id = self._read_book_id_or_missing()
-        read_error_type: str | None = None
+        new_mark = max(before.mark, ledger_mark) + 1
+        store_error_type: str | None = None
         store_mark: int | None = None
         try:
             store_mark = _validated_mark(self._marks.get_pool_book_mark(book_id))
+            if store_mark is None or store_mark <= ledger_mark:
+                self._marks.put_pool_book_mark(book_id, new_mark)
         except Exception as exc:
-            read_error_type = _error_type_name(exc)
-        if read_error_type is not None:
-            raise BookMarkUnavailable(read_error_type)
+            store_error_type = _error_type_name(exc)
+        if store_error_type is not None:
+            raise BookMarkUnavailable(store_error_type)
+        if store_mark is not None and store_mark > ledger_mark:
+            raise ClearRefused("mark_moved")
 
         row: tuple[Any, ...] | None = None
         missing = False
@@ -617,17 +633,8 @@ class BookFence:
                     """
                 ).fetchone()
                 if row is not None:
-                    book_mark = int(row[0])
-                    stopped_at = row[2]
-                    stop_ledger_mark = None if row[4] is None else int(row[4])
-                    if stopped_at is None or stop_ledger_mark is None:
-                        raise ClearRefused("not_stopped")
-                    if stop_ledger_mark != ledger_mark:
-                        raise ClearRefused("other_mark")
-                    if store_mark is not None and store_mark > stop_ledger_mark:
-                        raise ClearRefused("mark_moved")
-                    new_mark = max(book_mark, stop_ledger_mark) + 1
-                    updated = conn.execute(
+                    _require_clearable(_state_from_row(row), ledger_mark)
+                    row = conn.execute(
                         """
                         UPDATE auction_fence
                         SET mark = %s,
@@ -640,29 +647,16 @@ class BookFence:
                         """,
                         [new_mark],
                     ).fetchone()
-                    assert updated is not None
+                    assert row is not None
                     _append_event(
                         conn,
                         kind="book_cleared",
                         grade="",
-                        detail={
-                            "mark": new_mark,
-                            "ledger_mark": stop_ledger_mark,
-                        },
+                        detail={"mark": new_mark, "ledger_mark": ledger_mark},
                     )
-                    row = updated
         except errors.UndefinedTable:
             missing = True
         if missing or row is None:
             logger.error("auction_fence.missing")
             raise BookStopped("missing")
-
-        state = _state_from_row(row)
-        write_error_type: str | None = None
-        try:
-            self._marks.put_pool_book_mark(book_id, state.mark)
-        except Exception as exc:
-            write_error_type = _error_type_name(exc)
-        if write_error_type is not None:
-            raise BookMarkUnavailable(write_error_type)
-        return state
+        return _state_from_row(row)

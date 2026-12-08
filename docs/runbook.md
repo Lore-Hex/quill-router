@@ -2913,9 +2913,11 @@ paused; here that is expected.
    With another number it refuses, which keeps a command written for one
    stop from lifting a later one. It also refuses
    (`auction_fence.clear_refused reason=mark_moved`) if the copy has moved
-   past that number since: another copy of this database still runs rounds
-   under the same identity. Find it, switch it off, run `stop` again, which
-   records the new number, and reconcile what it did.
+   past that number since. Moved by one, after a `clear` that failed, it was
+   that `clear`: run `stop` again, which records the new number, and clear
+   that one. Otherwise another copy of this database still runs rounds under
+   the same identity. Find it, switch it off, run `stop` again, and reconcile
+   what it did.
 
    Proof: the `auction_fence.status` line has no `stopped_at`, and its
    `book_mark` is not below its `ledger_mark`. An execution that failed may

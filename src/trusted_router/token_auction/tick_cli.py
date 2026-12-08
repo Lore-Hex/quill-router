@@ -309,7 +309,7 @@ def main(
                 active_store = STORE
             if isinstance(active_store, _UnavailableCreditStore):
                 unsent_reason: str | None = "credit_store_unavailable"
-            elif report.fence is not None and report.fence.outcome is not FenceOutcome.OPEN:
+            elif report.fence is None or report.fence.outcome is not FenceOutcome.OPEN:
                 unsent_reason = "book_not_open"
             elif not sender_available(active_settings):
                 unsent_reason = "sender_disabled"
