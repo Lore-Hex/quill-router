@@ -287,6 +287,14 @@ class ReadyOrder:
 
 
 @dataclass(frozen=True, slots=True)
+class RestingOrders:
+    grade: str
+    open_orders: int
+    open_quantity: int
+    pending_orders: int
+
+
+@dataclass(frozen=True, slots=True)
 class LapseResult:
     grants: tuple[Grant, ...]
     has_more: bool
@@ -542,6 +550,15 @@ def _ready_order_from_row(row: tuple[Any, ...]) -> ReadyOrder:
         offered_grants=int(row[3]),
         offered_quantity=int(row[4]),
         oldest_offered_at=_to_utc(row[5]),
+    )
+
+
+def _resting_orders_from_row(row: tuple[Any, ...]) -> RestingOrders:
+    return RestingOrders(
+        grade=row[0],
+        open_orders=int(row[1]),
+        open_quantity=int(row[2]),
+        pending_orders=int(row[3]),
     )
 
 
@@ -2940,3 +2957,44 @@ class AuctionBook:
                     [after_order_id, limit],
                 ).fetchall()
             return tuple(_ready_order_from_row(row) for row in rows)
+
+    def resting_orders(self) -> tuple[RestingOrders, ...]:
+        """Count resting orders and open quantity for every grade, ordered by grade.
+
+        Returns one entry for every grade in ``auction_grades``, including grades
+        with no resting orders. ``open_orders`` counts orders in status
+        ``pending_new``, ``new``, or ``partially_filled``; ``open_quantity`` sums
+        their open quantities; ``pending_orders`` counts those still in
+        ``pending_new`` waiting for their hold answer.
+
+        Reads in one statement so all grades come from a single snapshot, writes
+        nothing, and takes no row locks.
+        """
+        with self._pool.connection() as conn, conn.transaction():
+            rows = conn.execute(
+                """
+                SELECT g.grade,
+                       COALESCE(b.open_orders, 0) + COALESCE(p.pending_orders, 0) AS open_orders,
+                       COALESCE(b.open_quantity, 0) + COALESCE(p.open_quantity, 0) AS open_quantity,
+                       COALESCE(p.pending_orders, 0) AS pending_orders
+                FROM auction_grades g
+                LEFT JOIN (
+                    SELECT grade,
+                           COUNT(*) AS open_orders,
+                           SUM(open_quantity) AS open_quantity
+                    FROM auction_orders
+                    WHERE status IN ('new', 'partially_filled')
+                    GROUP BY grade
+                ) b ON b.grade = g.grade
+                LEFT JOIN (
+                    SELECT grade,
+                           COUNT(*) AS pending_orders,
+                           SUM(open_quantity) AS open_quantity
+                    FROM auction_orders
+                    WHERE status = 'pending_new'
+                    GROUP BY grade
+                ) p ON p.grade = g.grade
+                ORDER BY g.grade ASC
+                """
+            ).fetchall()
+            return tuple(_resting_orders_from_row(row) for row in rows)
