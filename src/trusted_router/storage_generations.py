@@ -7,12 +7,11 @@ doesn't need to know how API keys are stored."""
 
 from __future__ import annotations
 
-import copy
 import datetime as dt
 import threading
 from typing import Any, Protocol
 
-from trusted_router.prepaid_usage import validate_prepaid_generation
+from trusted_router.prepaid_usage import checked_prepaid_generation
 from trusted_router.storage_activity import (
     ActivityResult,
     filter_generations,
@@ -74,15 +73,16 @@ class InMemoryGenerations:
     def record_prepaid(self, generation: Generation) -> bool:
         """``Store.record_prepaid_generation`` in memory.
 
-        Keeps its own copy, once. Unlike ``add`` it charges no key and
-        records no benchmark sample.
+        Keeps the fresh record returned by ``checked_prepaid_generation``,
+        once. Unlike ``add`` it charges no key and records no benchmark
+        sample.
         """
-        validate_prepaid_generation(generation)
-        stored = copy.deepcopy(generation)
+        # From here on generation is the fresh record; the caller's object is out of reach.
+        generation = checked_prepaid_generation(generation)
         with self._lock:
-            if stored.id in self.generations:
+            if generation.id in self.generations:
                 return False
-            self.generations[stored.id] = stored
+            self.generations[generation.id] = generation
             return True
 
     def record_benchmark(self, sample: ProviderBenchmarkSample) -> None:

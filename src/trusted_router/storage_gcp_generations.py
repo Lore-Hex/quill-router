@@ -20,7 +20,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, overload
 
-from trusted_router.prepaid_usage import validate_prepaid_generation
+from trusted_router.prepaid_usage import checked_prepaid_generation
 from trusted_router.storage_errors import is_duplicate_key_error
 from trusted_router.storage_gcp_analytics_outbox import SpannerAnalyticsOutbox
 from trusted_router.storage_gcp_codec import (
@@ -115,7 +115,8 @@ class SpannerGenerations:
         ``generation`` entity in ``tr_entities``. That matches ``get`` so any
         id ``get_generation`` returns is treated as already recorded.
         """
-        validate_prepaid_generation(generation)
+        # From here on generation is the fresh record; the caller's object is out of reach.
+        generation = checked_prepaid_generation(generation)
         if self._param_types is None:
             raise RuntimeError("Spanner param types are not configured")
         param_types = self._param_types

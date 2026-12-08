@@ -1189,7 +1189,7 @@ class Store(Protocol):
         the Activity row commit in one transaction: on Spanner reads by
         primary key followed by inserts; on PostgreSQL an insert-once of the
         generation entity that gates the outbox insert; in memory under the
-        store lock, where the store keeps its own copy. Like any write the
+        store lock, where the store keeps the fresh record. Like any write the
         call can fail on a storage outage or on sustained contention; calling
         again with the same generation is then safe.
 
@@ -1199,11 +1199,13 @@ class Store(Protocol):
         records earnings or a payout.
 
         Refusals. A ``ValueError`` before anything is read or written, the
-        same on every backend; ``prepaid_usage.validate_prepaid_generation``
+        same on every backend; ``prepaid_usage.checked_prepaid_generation``
         lists every rule and their order, and says field by field why every
-        store takes what is accepted; what follows is a summary. The record
-        must be exactly a ``Generation`` that holds plain values: text
-        exactly ``str``, a whole number exactly ``int``, a flag exactly
+        store takes what is accepted; what follows is a summary. Every store
+        writes a fresh record built from the checked values, never the
+        caller's object, and an attribute which is not a field is not stored.
+        The record must be exactly a ``Generation`` that holds plain values:
+        text exactly ``str``, a whole number exactly ``int``, a flag exactly
         ``bool``, never an instance of a subclass.
         ``id`` (at most 128 characters), ``workspace_id`` (64) and
         ``key_hash`` (128) must be text, the two ids not empty, and the two
@@ -1218,8 +1220,8 @@ class Store(Protocol):
         that is known (``None`` says it is not), and the operator's cost and
         the video duration when known; each client-telemetry
         number that is known must fit its analytics column; the speed must
-        be a float or a whole number from zero to 2**53 (negative zero is
-        refused), and not so small that the
+        be exactly a ``float`` or a whole number, from zero to 2**53
+        (negative zero is refused), and not so small that the
         generation time readers derive from it leaves that range;
         ``usage_type`` must be Credits; no markup and no BYOK reference
         amount; ``created_at`` must be a UTC time written

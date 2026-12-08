@@ -9,6 +9,7 @@ here, not read from the code under test.
 from __future__ import annotations
 
 import dataclasses
+from typing import Any
 
 from trusted_router.storage_models import Generation
 from trusted_router.types import UsageType
@@ -139,3 +140,39 @@ def assert_same_record(read: Generation | None, given: Generation) -> None:
         assert answered == value, name
     assert all(type(item) is str for item in read.app_categories)
     assert all(type(key) is str and type(item) is str for key, item in read.tags.items())
+
+
+class _ChangedCopyState(dict):  # type: ignore[type-arg]
+    def __deepcopy__(self, memo: dict[int, Any]) -> dict[str, Any]:
+        return {**self, "model": "changed"}
+
+
+class _HiddenItemsState(dict):  # type: ignore[type-arg]
+    def items(self) -> Any:
+        return ()
+
+
+class _RenamedKey(str):
+    def __deepcopy__(self, memo: dict[int, Any]) -> str:
+        return "renamed"
+
+
+def with_changed_copy_dict(generation: Generation) -> Generation:
+    """Replace ``__dict__`` with a dict subclass whose deepcopy alters ``model``."""
+    generation.__dict__ = _ChangedCopyState(vars(generation))
+    return generation
+
+
+def with_hidden_bad_model(generation: Generation) -> Generation:
+    """Replace ``__dict__`` with a dict subclass whose ``items()`` hides ``model = b'x'``."""
+    generation.__dict__ = _HiddenItemsState(vars(generation))
+    generation.model = b"x"  # type: ignore[assignment]
+    return generation
+
+
+def with_renamed_model_key(generation: Generation) -> Generation:
+    """Replace the ``'model'`` key in ``__dict__`` with a str subclass renamed by deepcopy."""
+    state = vars(generation)
+    model = state.pop("model")
+    state[_RenamedKey("model")] = model
+    return generation

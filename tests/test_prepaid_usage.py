@@ -339,3 +339,23 @@ def test_console_activity_page_and_generation_endpoint_show_pool_fills() -> None
         headers={"Authorization": f"Bearer {other_raw_key}"},
     )
     assert other_resp.status_code == 404
+
+
+def test_in_memory_prepaid_generation_holds_fresh_record_and_containers() -> None:
+    from trusted_router.storage import InMemoryStore
+
+    store = InMemoryStore()
+    given = _valid_pool_generation(
+        id="gen-pool-identity-1",
+        app_categories=["coding"],
+        tags={"env": "prod"},
+    )
+    assert store.record_prepaid_generation(given) is True
+
+    held = store.generation_store.generations[given.id]
+    assert held is not given
+    assert held.app_categories is not given.app_categories
+    assert held.tags is not given.tags
+    assert type(held.app_categories) is list
+    assert type(held.tags) is dict
+    assert held == given

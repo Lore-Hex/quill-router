@@ -63,7 +63,7 @@ from trusted_router.postgres_dsn import (
     aws_dsql_connection_details,
     dsql_token_is_admin,
 )
-from trusted_router.prepaid_usage import validate_prepaid_generation
+from trusted_router.prepaid_usage import checked_prepaid_generation
 from trusted_router.receipt_keys import (
     RECEIPT_KEY_KIND,
     ReceiptKeyWriteOutcome,
@@ -7819,7 +7819,8 @@ class PostgresStore(OperationalAnalyticsReads):
         inserted is the Activity row queued, in the same transaction, so a
         replay queues nothing even after the drain deleted the first row.
         """
-        validate_prepaid_generation(generation)
+        # From here on generation is the fresh record; the caller's object is out of reach.
+        generation = checked_prepaid_generation(generation)
 
         def operation(conn: Any) -> bool:
             if not self._insert_entity_once_tx(conn, "generation", generation.id, generation):

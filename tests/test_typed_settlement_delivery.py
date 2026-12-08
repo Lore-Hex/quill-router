@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import dataclasses
 import datetime as dt
 import json
@@ -16,7 +17,10 @@ from tests.prepaid_records import (
     assert_same_record,
     narrowest_prepaid_generation,
     widest_prepaid_generation,
+    with_changed_copy_dict,
+    with_renamed_model_key,
 )
+from trusted_router import storage_gcp_generations
 from trusted_router.operational_analytics import _generation as _generation_from_row
 from trusted_router.operational_analytics_direct import DirectOperationalAnalyticsSink
 from trusted_router.prepaid_usage import POOL_PROVIDER, pool_provider_name
@@ -24,6 +28,9 @@ from trusted_router.storage import CreditAccount, create_store
 from trusted_router.storage_gcp_authorize import AuthorizeOutcome
 from trusted_router.storage_gcp_codec import generation_workspace_id
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
+from trusted_router.storage_gcp_operational_analytics_outbox import (
+    SpannerOperationalAnalyticsOutbox,
+)
 from trusted_router.storage_models import Generation
 from trusted_router.storage_operational_analytics import activity_payload
 from trusted_router.types import UsageType
@@ -571,7 +578,7 @@ def test_spanner_prepaid_generation_answers_back_the_widest_and_the_narrowest_re
         with_speed.speed_tokens_per_second = speed
         edges.append(with_speed)
     for queued, given in enumerate(edges, start=1):
-        as_given = dataclasses.replace(given)
+        as_given = copy.deepcopy(given)
         assert store.record_prepaid_generation(given) is True
         assert_same_record(store.get_generation(given.id), as_given)
         assert store.record_prepaid_generation(given) is False
@@ -825,3 +832,112 @@ def test_spanner_prepaid_generation_respects_legacy_entity_written_by_add_genera
     assert database.generation_records == {}
     assert database.rows[("generation", legacy.id)].body == stored_body
     assert database.operational_analytics_outbox == outbox_before
+
+
+@pytest.mark.parametrize("generation_records_enabled", [True, False])
+def test_spanner_prepaid_generation_writers_receive_fresh_record_and_match_activity_payload(
+    generation_records_enabled: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, database = make_fake_store(
+        operational_analytics_outbox_enabled=True,
+        generation_records_enabled=generation_records_enabled,
+    )
+    seen_insert: list[Generation] = []
+    seen_json_body: list[Generation] = []
+    seen_outbox: list[Generation] = []
+
+    orig_insert = storage_gcp_generations.insert_generation_record
+    orig_json_body = storage_gcp_generations.json_body
+    orig_enqueue = SpannerOperationalAnalyticsOutbox.enqueue_activity_tx
+
+    def rec_insert(
+        transaction: Any, param_types: Any, generation: Generation, *, terminal_at: Any,
+    ) -> None:
+        seen_insert.append(generation)
+        orig_insert(transaction, param_types, generation, terminal_at=terminal_at)
+
+    def rec_json_body(value: Any) -> str:
+        if isinstance(value, Generation):
+            seen_json_body.append(value)
+        return orig_json_body(value)
+
+    def rec_enqueue(self_outbox: Any, transaction: Any, generation: Generation) -> None:
+        seen_outbox.append(generation)
+        orig_enqueue(self_outbox, transaction, generation)
+
+    monkeypatch.setattr(storage_gcp_generations, "insert_generation_record", rec_insert)
+    monkeypatch.setattr(storage_gcp_generations, "json_body", rec_json_body)
+    monkeypatch.setattr(SpannerOperationalAnalyticsOutbox, "enqueue_activity_tx", rec_enqueue)
+
+    def assert_writers_saw_fresh(caller_obj: Generation) -> None:
+        if generation_records_enabled:
+            assert len(seen_insert) >= 1
+            assert seen_json_body == []
+        else:
+            assert len(seen_json_body) >= 1
+            assert seen_insert == []
+        assert len(seen_outbox) >= 1
+        received = seen_insert + seen_json_body + seen_outbox
+        assert len(received) >= 2
+        for rec in received:
+            assert rec is not caller_obj
+            assert rec.app_categories is not caller_obj.app_categories
+            assert rec.tags is not caller_obj.tags
+            assert type(rec.app_categories) is list
+            assert type(rec.tags) is dict
+
+    def queued_payload(generation_id: str) -> dict[str, Any]:
+        matching = [
+            row for row in database.operational_analytics_outbox if row["event_id"] == generation_id
+        ]
+        assert len(matching) == 1
+        return dict(json.loads(str(matching[0]["payload"])))
+
+    mode = int(generation_records_enabled)
+
+    # 1. Plain record + caller mutation after the call (T8(ii)) + writer identity.
+    given = _prepaid_pool_generation(f"gen-spanner-fresh-{mode}")
+    given.app_categories = ["coding"]
+    given.tags = {"env": "prod"}
+    pristine = copy.deepcopy(given)
+    seen_insert.clear()
+    seen_json_body.clear()
+    seen_outbox.clear()
+    assert store.record_prepaid_generation(given) is True
+    assert_writers_saw_fresh(given)
+    given.app_categories.append("mutated")
+    given.tags["added"] = "yes"
+    given.tags["env"] = "mutated"
+    given.model = "mutated/model"
+    given.total_cost_microdollars = 999_999
+    assert_same_record(store.get_generation(pristine.id), pristine)
+    assert queued_payload(pristine.id) == activity_payload(pristine)
+
+    # 2. Reproduction (a): changed copy dict.
+    given_a = _prepaid_pool_generation(f"gen-spanner-changed-copy-{mode}")
+    given_a.app_categories = ["coding"]
+    given_a.tags = {"env": "prod"}
+    pristine_a = copy.deepcopy(given_a)
+    with_changed_copy_dict(given_a)
+    seen_insert.clear()
+    seen_json_body.clear()
+    seen_outbox.clear()
+    assert store.record_prepaid_generation(given_a) is True
+    assert_writers_saw_fresh(given_a)
+    assert_same_record(store.get_generation(pristine_a.id), pristine_a)
+    assert queued_payload(pristine_a.id) == activity_payload(pristine_a)
+
+    # 3. Reproduction (c): renamed model key.
+    given_c = _prepaid_pool_generation(f"gen-spanner-renamed-key-{mode}")
+    given_c.app_categories = ["coding"]
+    given_c.tags = {"env": "prod"}
+    pristine_c = copy.deepcopy(given_c)
+    with_renamed_model_key(given_c)
+    seen_insert.clear()
+    seen_json_body.clear()
+    seen_outbox.clear()
+    assert store.record_prepaid_generation(given_c) is True
+    assert_writers_saw_fresh(given_c)
+    assert_same_record(store.get_generation(pristine_c.id), pristine_c)
+    assert queued_payload(pristine_c.id) == activity_payload(pristine_c)

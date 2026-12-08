@@ -33,6 +33,7 @@ import json
 import threading
 import uuid
 from collections.abc import Callable
+from typing import Any
 
 import pytest
 from psycopg.types.numeric import Int8
@@ -43,6 +44,9 @@ from tests.prepaid_records import (
     assert_same_record,
     narrowest_prepaid_generation,
     widest_prepaid_generation,
+    with_changed_copy_dict,
+    with_hidden_bad_model,
+    with_renamed_model_key,
 )
 from trusted_router import money
 from trusted_router.routable_payouts import (
@@ -4323,22 +4327,57 @@ def test_record_prepaid_generation_validates_in_order_and_leaves_no_trace(
     refused_id = f"gen-prepaid-refused-{unique}"
     key_hash = f"key-{unique}"
 
-    # 0. Only a Generation itself, with its own fields and no other, is a
-    # record: that precedes every later error, a missing id included.
-    with_more = _prepaid_generation(
-        "", workspace_id, key_hash, cost=-1, usage_type=UsageType.BYOK,
+    # 0. Only a Generation itself, with every required field readable, is a
+    # record: that precedes every later error, a missing id included. An extra
+    # non-field attribute is not read or stored, and a deleted attribute with
+    # a class-level default is read as that default.
+    with_less = _prepaid_generation(
+        refused_id, workspace_id, key_hash, cost=-1, usage_type=UsageType.BYOK,
         created_at="not-a-timestamp",
     )
-    with_more.not_a_field = 1  # type: ignore[attr-defined]
-    with_less = _prepaid_generation(refused_id, workspace_id, key_hash)
-    del with_less.region
+    del with_less.request_id
     subclass = _GenerationSubclass(
+        **vars(
+            _prepaid_generation(
+                "", workspace_id, key_hash, cost=-1, usage_type=UsageType.BYOK,
+                created_at="not-a-timestamp",
+            )
+        )
+    )
+    subclass_with_id = _GenerationSubclass(
         **vars(_prepaid_generation(refused_id, workspace_id, key_hash))
     )
-    for not_a_record in (with_more, with_less, subclass):
+    for not_a_record in (with_less, subclass, subclass_with_id):
         with pytest.raises(ValueError, match="^prepaid_generation_must_be_a_plain_record$"):
             store.record_prepaid_generation(not_a_record)
     assert store.get_generation(refused_id) is None
+
+    extra_id = f"gen-prepaid-extra-{unique}"
+    with_more = _prepaid_generation(
+        extra_id, workspace_id, key_hash, created_at="2026-08-01T12:00:00Z",
+    )
+    with_more.not_a_field = 1  # type: ignore[attr-defined]
+    expected_more = _prepaid_generation(
+        extra_id, workspace_id, key_hash, created_at="2026-08-01T12:00:00Z",
+    )
+    assert store.record_prepaid_generation(with_more) is True
+    loaded_more = store.get_generation(extra_id)
+    assert_same_record(loaded_more, expected_more)
+    assert loaded_more is not None and not hasattr(loaded_more, "not_a_field")
+
+    default_region_id = f"gen-prepaid-default-region-{unique}"
+    deleted_region = _prepaid_generation(
+        default_region_id, workspace_id, key_hash, created_at="2026-08-01T12:00:00Z",
+    )
+    deleted_region.region = "us-east-1"
+    del deleted_region.region
+    expected_region = _prepaid_generation(
+        default_region_id, workspace_id, key_hash, created_at="2026-08-01T12:00:00Z",
+    )
+    assert store.record_prepaid_generation(deleted_region) is True
+    loaded_region = store.get_generation(default_region_id)
+    assert loaded_region is not None and loaded_region.region is None
+    assert_same_record(loaded_region, expected_region)
 
     # 1. Missing id or workspace_id precedes all later errors.
     with pytest.raises(ValueError, match="^prepaid_generation_needs_id_and_workspace$"):
@@ -4730,3 +4769,112 @@ def test_record_prepaid_generation_appears_in_activity_and_usage_series(
     assert sum(bucket["requests"] for bucket in series["buckets"]) == 1
     assert sum(bucket["cost_micro"] for bucket in series["buckets"]) == 18_000
     assert sum(bucket["byok_micro"] for bucket in series["buckets"]) == 0
+
+
+def test_record_prepaid_generation_ignores_caller_dict_tricks(
+    store: Store, workspace_id: str, unique: str,
+) -> None:
+    key_hash = f"key-{unique}"
+    created_at = "2026-08-01T12:00:00Z"
+
+    # (a) changed copy
+    id_a = f"gen-prepaid-changed-copy-{unique}"
+    pristine_a = _prepaid_generation(id_a, workspace_id, key_hash, created_at=created_at)
+    given_a = with_changed_copy_dict(
+        _prepaid_generation(id_a, workspace_id, key_hash, created_at=created_at)
+    )
+    assert store.record_prepaid_generation(given_a) is True
+    assert_same_record(store.get_generation(id_a), pristine_a)
+    assert store.record_prepaid_generation(given_a) is False
+    assert_same_record(store.get_generation(id_a), pristine_a)
+
+    # (b) hidden value
+    id_b = f"gen-prepaid-hidden-value-{unique}"
+    given_b = with_hidden_bad_model(
+        _prepaid_generation(id_b, workspace_id, key_hash, created_at=created_at)
+    )
+    with pytest.raises(ValueError, match="^prepaid_generation_value_type_not_allowed$"):
+        store.record_prepaid_generation(given_b)
+    assert store.get_generation(id_b) is None
+
+    # (c) renamed key
+    id_c = f"gen-prepaid-renamed-key-{unique}"
+    pristine_c = _prepaid_generation(id_c, workspace_id, key_hash, created_at=created_at)
+    given_c = with_renamed_model_key(
+        _prepaid_generation(id_c, workspace_id, key_hash, created_at=created_at)
+    )
+    assert store.record_prepaid_generation(given_c) is True
+    loaded_c = store.get_generation(id_c)
+    assert_same_record(loaded_c, pristine_c)
+    assert loaded_c is not None and all(type(key) is str for key in vars(loaded_c))
+    assert store.record_prepaid_generation(given_c) is False
+    assert_same_record(store.get_generation(id_c), pristine_c)
+
+
+def test_record_prepaid_generation_reads_caller_object_once_per_field(
+    store: Store, workspace_id: str, unique: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    all_fields = tuple(field.name for field in dataclasses.fields(Generation))
+    expected_counts = {name: 1 for name in all_fields}
+    gen_id = f"gen-prepaid-read-once-{unique}"
+    given = _prepaid_generation(
+        gen_id, workspace_id, f"key-{unique}", created_at="2026-08-01T12:00:00Z",
+    )
+    given.app_categories = ["coding"]
+    given.tags = {"env": "prod"}
+    pristine = copy.deepcopy(given)
+    replay = copy.deepcopy(given)
+    replay.model = "openai/gpt-5.4-nano"
+    # every field set, and every field that may be empty left empty: a
+    # second read made only for one kind of value shows on one of them
+    widest = widest_prepaid_generation(
+        (f"gen-read-once-widest-{unique}-" + "x" * 128)[:128], workspace_id,
+    )
+    narrowest = narrowest_prepaid_generation(
+        f"gen-read-once-narrowest-{unique}", workspace_id,
+    )
+
+    for target, expected_result in (
+        (given, True), (replay, False), (widest, True), (narrowest, True), (widest, False),
+    ):
+        counts: dict[str, int] = {}
+
+        def counting(
+            self: object,
+            name: str,
+            *,
+            _target: object = target,
+            _counts: dict[str, int] = counts,
+        ) -> Any:
+            if self is _target:
+                _counts[name] = _counts.get(name, 0) + 1
+            return object.__getattribute__(self, name)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Generation, "__getattribute__", counting, raising=False)
+            assert store.record_prepaid_generation(target) is expected_result
+        assert counts == expected_counts
+
+    assert_same_record(store.get_generation(gen_id), pristine)
+
+
+def test_record_prepaid_generation_isolates_stored_record_from_caller_mutation(
+    store: Store, workspace_id: str, unique: str,
+) -> None:
+    gen_id = f"gen-prepaid-isolated-{unique}"
+    given = _prepaid_generation(
+        gen_id, workspace_id, f"key-{unique}", created_at="2026-08-01T12:00:00Z",
+    )
+    given.app_categories = ["coding"]
+    given.tags = {"env": "prod"}
+    pristine = copy.deepcopy(given)
+
+    assert store.record_prepaid_generation(given) is True
+
+    given.app_categories.append("mutated")
+    given.tags["added"] = "yes"
+    given.tags["env"] = "mutated"
+    given.model = "mutated/model"
+    given.total_cost_microdollars = 999_999
+
+    assert_same_record(store.get_generation(gen_id), pristine)

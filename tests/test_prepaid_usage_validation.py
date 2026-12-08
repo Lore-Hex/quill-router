@@ -1,13 +1,15 @@
 """The rules a prepaid generation must meet before any backend stores it.
 
-``validate_prepaid_generation`` is the one function every backend calls first,
+``checked_prepaid_generation`` is the one function every backend calls first,
 so these tests need no store: they pin each rule's boundary, the text of each
-refusal and the order the rules are checked in. Which backends call it, and
-that a refusal leaves nothing behind, is pinned in tests/conformance.
+refusal, the order the rules are checked in, and the fresh record returned.
+Which backends call it, and that a refusal leaves nothing behind, is pinned
+in tests/conformance.
 """
 from __future__ import annotations
 
 import collections
+import copy
 import dataclasses
 import datetime as dt
 import decimal
@@ -32,9 +34,12 @@ from tests.prepaid_records import (
     narrowest_prepaid_generation,
     text_held,
     widest_prepaid_generation,
+    with_changed_copy_dict,
+    with_hidden_bad_model,
+    with_renamed_model_key,
 )
 from trusted_router import prepaid_usage
-from trusted_router.prepaid_usage import validate_prepaid_generation
+from trusted_router.prepaid_usage import checked_prepaid_generation
 from trusted_router.storage_codec import json_body
 from trusted_router.storage_gcp_generation_records import (
     generation_insert_statement,
@@ -109,9 +114,12 @@ class _List(list):  # type: ignore[type-arg]
 class _Mapping(dict):  # type: ignore[type-arg]
     """A dict by inheritance only."""
 
+#: Sentinel instructing ``_generation`` to delete an attribute.
+_DELETE = object()
+
 #: One change per rule that breaks that rule and no other.
 BREAKS: dict[str, dict[str, Any]] = {
-    PLAIN_RECORD: {"not_a_field": 1},
+    PLAIN_RECORD: {"request_id": _DELETE},
     NEEDS_ID: {"id": ""},
     KEY_HASH: {"key_hash": None},
     TOO_LONG: {"key_hash": "k" * 129},
@@ -150,20 +158,30 @@ def _generation(**changes: Any) -> Generation:
         created_at="2026-12-01T10:11:12Z",
     )
     # Set after construction: Generation coerces its usage type when built,
-    # and a caller can change any field of the object it then passes in.
+    # and a caller can change or delete any field of the object it passes in.
     for name, value in changes.items():
-        setattr(generation, name, value)
+        if value is _DELETE:
+            delattr(generation, name)
+        else:
+            setattr(generation, name, value)
     return generation
+
+
+def _assert_accepted(given: Generation) -> Generation:
+    fresh = checked_prepaid_generation(given)
+    assert fresh is not given
+    assert_same_record(fresh, given)
+    return fresh
 
 
 def _refusal(**changes: Any) -> str:
     with pytest.raises(ValueError) as caught:
-        validate_prepaid_generation(_generation(**changes))
+        checked_prepaid_generation(_generation(**changes))
     return str(caught.value)
 
 
 def test_a_complete_generation_is_accepted() -> None:
-    assert validate_prepaid_generation(_generation()) is None
+    _assert_accepted(_generation())
 
 
 def test_every_rule_has_one_breaking_change_and_its_own_text() -> None:
@@ -190,14 +208,14 @@ def test_key_hash_must_be_text(value: Any) -> None:
 
 
 def test_key_hash_may_be_empty() -> None:
-    assert validate_prepaid_generation(_generation(key_hash="")) is None
+    _assert_accepted(_generation(key_hash=""))
 
 
 @pytest.mark.parametrize(
     ("field", "limit"), [("id", 128), ("workspace_id", 64), ("key_hash", 128)],
 )
 def test_each_length_limit_is_the_column_width(field: str, limit: int) -> None:
-    assert validate_prepaid_generation(_generation(**{field: "x" * limit})) is None
+    _assert_accepted(_generation(**{field: "x" * limit}))
     assert _refusal(**{field: "x" * (limit + 1)}) == TOO_LONG
 
 
@@ -219,7 +237,7 @@ def test_an_id_holds_ascii_letters_digits_and_four_marks_only(field: str) -> Non
         placed = (character, character + "ab", "a" + character + "b", "ab" + character)
         for value in placed:
             if character in ID_ALLOWED:
-                assert validate_prepaid_generation(_generation(**{field: value})) is None, code
+                _assert_accepted(_generation(**{field: value}))
             else:
                 assert _refusal(**{field: value}) == ID_CHARACTERS, (code, value)
 
@@ -246,16 +264,16 @@ def test_the_ids_other_writers_make_are_accepted() -> None:
         id="gen-0123456789abcdef0123456789abcdef",
         workspace_id="6f1e2d3c-4b5a-4978-8a6b-5c4d3e2f1a0b",
     )
-    assert validate_prepaid_generation(generation) is None
+    _assert_accepted(generation)
     pool_fill = _generation(id="pool-" + "b" * 32 + "-" + "c" * 32, workspace_id="A.b_c:d-9")
-    assert validate_prepaid_generation(pool_fill) is None
+    _assert_accepted(pool_fill)
 
 
 def test_the_character_rule_is_for_the_two_ids_only() -> None:
     generation = _generation(
         key_hash="kh#1 /+=", app="a#b c", model="m#1 (x)", request_id="req#1 2",
     )
-    assert validate_prepaid_generation(generation) is None
+    _assert_accepted(generation)
 
 
 @pytest.mark.parametrize("field", [field.name for field in dataclasses.fields(Generation)])
@@ -306,7 +324,7 @@ def test_any_other_text_is_accepted() -> None:
         app=text, provider_name=text, model=text, key_hash="kh#" + chr(0xE9),
         tags={text: text}, app_categories=[text],
     )
-    assert validate_prepaid_generation(generation) is None
+    _assert_accepted(generation)
 
 
 @pytest.mark.parametrize(
@@ -320,7 +338,7 @@ def test_a_record_with_tool_calls_is_refused(value: Any) -> None:
 
 @pytest.mark.parametrize("value", [[], ["a"], ["a", "b", ""]])
 def test_a_list_of_text_is_accepted_as_app_categories(value: Any) -> None:
-    assert validate_prepaid_generation(_generation(app_categories=value)) is None
+    _assert_accepted(_generation(app_categories=value))
 
 
 def _holds_itself() -> list[Any]:
@@ -349,7 +367,7 @@ def test_app_categories_that_are_not_a_list_of_text_are_refused(value: Any) -> N
     "value", [{}, {"k": "v"}, {"": ""}, {"k": "v", "other": "w"}],
 )
 def test_a_dict_of_text_to_text_is_accepted_as_tags(value: Any) -> None:
-    assert validate_prepaid_generation(_generation(tags=value)) is None
+    _assert_accepted(_generation(tags=value))
 
 
 @pytest.mark.parametrize(
@@ -402,7 +420,7 @@ def test_text_hidden_in_a_mapping_that_is_not_a_dict_is_refused() -> None:
 
 @pytest.mark.parametrize("value", [0, 1, INT64_MAX])
 def test_cost_in_range_is_accepted(value: int) -> None:
-    assert validate_prepaid_generation(_generation(total_cost_microdollars=value)) is None
+    _assert_accepted(_generation(total_cost_microdollars=value))
 
 
 @pytest.mark.parametrize("value", [-1, INT64_MAX + 1, True, False, 1.0, "1", None])
@@ -419,7 +437,7 @@ RECORD_ONLY_FIELDS = ("operator_cost_microdollars", "video_duration_seconds")
 @pytest.mark.parametrize("field", COUNT_FIELDS + DURATION_FIELDS + RECORD_ONLY_FIELDS)
 @pytest.mark.parametrize("value", [0, 1, INT64_MAX])
 def test_counts_and_durations_in_range_are_accepted(field: str, value: int) -> None:
-    assert validate_prepaid_generation(_generation(**{field: value})) is None
+    _assert_accepted(_generation(**{field: value}))
 
 
 @pytest.mark.parametrize("field", COUNT_FIELDS + DURATION_FIELDS + RECORD_ONLY_FIELDS)
@@ -435,7 +453,7 @@ def test_a_token_count_is_required(field: str) -> None:
 
 @pytest.mark.parametrize("field", DURATION_FIELDS + tuple(CLIENT_LIMITS) + RECORD_ONLY_FIELDS)
 def test_a_duration_or_client_number_may_be_unknown(field: str) -> None:
-    assert validate_prepaid_generation(_generation(**{field: None})) is None
+    _assert_accepted(_generation(**{field: None}))
 
 
 def _fields_declared(kind: str) -> list[str]:
@@ -465,7 +483,7 @@ def test_every_whole_number_field_of_the_record_is_bounded(field: str) -> None:
 @pytest.mark.parametrize(("field", "limit"), sorted(CLIENT_LIMITS.items()))
 def test_a_client_number_must_fit_its_analytics_column(field: str, limit: int) -> None:
     for accepted in (0, 1, limit):
-        assert validate_prepaid_generation(_generation(**{field: accepted})) is None
+        _assert_accepted(_generation(**{field: accepted}))
     for refused in (-1, limit + 1, True, False, 1.0, "1"):
         assert _refusal(**{field: refused}) == COUNTS
 
@@ -473,22 +491,24 @@ def test_a_client_number_must_fit_its_analytics_column(field: str, limit: int) -
 @pytest.mark.parametrize("value", SPEEDS)
 def test_a_speed_every_store_answers_back_as_given_is_accepted(value: Any) -> None:
     generation = _generation(speed_tokens_per_second=value, tokens_completion=0)
-    assert validate_prepaid_generation(generation) is None
+    _assert_accepted(generation)
 
 
 def test_a_speed_is_a_number_every_store_holds_exactly() -> None:
     # Why a speed stops at 2**53. Up to there every whole number is exactly
     # a float, the type of the analytics column. And a float below 1e16 is
-    # written with a decimal point, or with a negative exponent that a JSON
-    # column writes out as one; from 1e16 on it is written with an exponent
-    # and no decimal point, and a JSON column answers such a number back as
-    # a whole number.
+    # written in digits with a decimal point, or with a negative exponent
+    # that a JSON column writes out with one; from 1e16 on it is written
+    # with a positive exponent (with or without a decimal point before
+    # it), the number that stands for has no fractional digit, and a JSON
+    # column answers it back as a whole number.
     assert LARGEST_SPEED == 9_007_199_254_740_992
     assert float(LARGEST_SPEED) == LARGEST_SPEED < 1e16
     assert float(LARGEST_SPEED + 1) != LARGEST_SPEED + 1
     assert json.dumps(float(LARGEST_SPEED)) == "9007199254740992.0"
     assert json.dumps(math.nextafter(1e16, 0.0)) == "9999999999999998.0"
     assert json.dumps(1e16) == "1e+16"
+    assert json.dumps(1.5e16) == "1.5e+16"
     for value in SPEEDS:
         written = json.dumps(value)
         if type(value) is float:
@@ -499,9 +519,7 @@ def test_a_speed_is_a_number_every_store_holds_exactly() -> None:
             assert float(value) == value
         assert json.loads(written) == value
     for accepted in (LARGEST_SPEED, float(LARGEST_SPEED)):
-        assert validate_prepaid_generation(
-            _generation(speed_tokens_per_second=accepted)
-        ) is None
+        _assert_accepted(_generation(speed_tokens_per_second=accepted))
     for refused in (
         LARGEST_SPEED + 1, LARGEST_SPEED + 2, math.nextafter(float(LARGEST_SPEED), math.inf),
         math.nextafter(1e16, 0.0), 1e16, 1e17, 1e300, INT64_MAX, 10**16,
@@ -526,22 +544,21 @@ def test_negative_zero_is_not_a_speed() -> None:
     # verification would read as a changed row. Zero itself is a speed.
     assert _refusal(speed_tokens_per_second=-0.0) == COUNTS
     assert _refusal(speed_tokens_per_second=float("-0")) == COUNTS
-    assert validate_prepaid_generation(_generation(speed_tokens_per_second=0.0)) is None
-    assert validate_prepaid_generation(_generation(speed_tokens_per_second=5e-324,
-                                                   tokens_completion=0)) is None
+    _assert_accepted(_generation(speed_tokens_per_second=0.0))
+    _assert_accepted(_generation(speed_tokens_per_second=5e-324, tokens_completion=0))
 
 
 def test_a_speed_too_small_for_the_derived_generation_time_is_refused() -> None:
     # Readers answer int(1000 * (tokens_completion / speed)) when no elapsed
     # time is given, and 2**63 - 1 is about 9.2234e18.
     in_range = _generation(tokens_completion=9223, speed_tokens_per_second=1e-12)
-    assert validate_prepaid_generation(in_range) is None
+    _assert_accepted(in_range)
     assert _refusal(tokens_completion=9224, speed_tokens_per_second=1e-12) == COUNTS
     # the smallest float above zero: the derived time is infinite
     assert _refusal(tokens_completion=1, speed_tokens_per_second=5e-324) == COUNTS
     # with no completion tokens there is no derived time to overflow
     no_tokens = _generation(tokens_completion=0, speed_tokens_per_second=5e-324)
-    assert validate_prepaid_generation(no_tokens) is None
+    _assert_accepted(no_tokens)
     # and an elapsed time that is given does not lift the rule
     assert _refusal(
         tokens_completion=1, speed_tokens_per_second=5e-324, elapsed_milliseconds=12,
@@ -559,8 +576,8 @@ def test_the_generation_time_derived_from_an_accepted_speed_is_in_range(
     tokens: int, speed: Any,
 ) -> None:
     generation = _generation(tokens_completion=tokens, speed_tokens_per_second=speed)
-    validate_prepaid_generation(generation)
-    assert 0 <= generation.to_openrouter_generation()["generation_time"] <= INT64_MAX
+    fresh = _assert_accepted(generation)
+    assert 0 <= fresh.to_openrouter_generation()["generation_time"] <= INT64_MAX
 
 
 @pytest.mark.parametrize("value", [UsageType.BYOK, "Credits", "BYOK", None])
@@ -578,11 +595,13 @@ def test_only_the_credits_usage_type_is_accepted(value: Any) -> None:
         {"app_markup_microdollars": False},
         {"app_markup_microdollars": 0.0},
         {"app_markup_microdollars": None},
+        {"app_markup_microdollars": _Whole(0)},
         {"custom_model_markup_microdollars": 1},
         {"custom_model_markup_microdollars": -1},
         {"custom_model_markup_microdollars": False},
         {"custom_model_markup_microdollars": 0.0},
         {"custom_model_markup_microdollars": None},
+        {"custom_model_markup_microdollars": _Whole(0)},
         {"rampart_byok_reference_microdollars": 0},
         {"rampart_byok_reference_microdollars": 5},
     ],
@@ -651,11 +670,11 @@ REFUSED_TIMES = [
 @pytest.mark.parametrize("value", ACCEPTED_TIMES)
 def test_a_utc_time_in_either_written_form_is_accepted(value: str) -> None:
     generation = _generation(created_at=value)
-    assert validate_prepaid_generation(generation) is None
+    fresh = _assert_accepted(generation)
     # and the Spanner record writer, which parses the text for its
     # timestamp column, reads the same instant from every accepted form
     _sql, params, _types = generation_insert_statement(
-        SimpleNamespace(STRING="STRING", TIMESTAMP="TIMESTAMP"), generation, terminal_at=None,
+        SimpleNamespace(STRING="STRING", TIMESTAMP="TIMESTAMP"), fresh, terminal_at=None,
     )
     parsed = params["created_at"]
     assert parsed.utcoffset() == dt.timedelta(0)
@@ -691,20 +710,20 @@ def test_a_time_that_is_not_text_is_refused(value: Any) -> None:
 def test_the_default_created_at_is_accepted() -> None:
     # What Generation fills in when the caller gives no time, and what
     # iso_now() returns: both must pass, or every default record is refused.
-    assert validate_prepaid_generation(_generation(created_at=iso_now())) is None
+    _assert_accepted(_generation(created_at=iso_now()))
     built = Generation(
         id="gen-default", request_id="req", workspace_id="ws", key_hash="kh", model="m",
         provider_name="Pool", app="tests", tokens_prompt=0, tokens_completion=0,
         total_cost_microdollars=0, usage_type=UsageType.CREDITS, speed_tokens_per_second=0.0,
         finish_reason="stop", status="success", streamed=False,
     )
-    assert validate_prepaid_generation(built) is None
+    _assert_accepted(built)
 
 
 def test_validation_reads_and_changes_nothing_else() -> None:
     generation = _generation()
     before = dict(vars(generation))
-    validate_prepaid_generation(generation)
+    _assert_accepted(generation)
     assert vars(generation) == before
 
 
@@ -783,9 +802,9 @@ def test_a_text_field_holds_text_only(field: str) -> None:
     for refused in (7, 1.5, True, False, b"text", ["text"], {"text": "text"}, _Text("text")):
         assert _refusal(**{field: refused}) == _rule_of(field)
     if field in OPTIONAL_TEXT_FIELDS:
-        assert validate_prepaid_generation(_generation(**{field: None})) is None
-        assert validate_prepaid_generation(_generation(**{field: ""})) is None
-        assert validate_prepaid_generation(_generation(**{field: "text"})) is None
+        _assert_accepted(_generation(**{field: None}))
+        _assert_accepted(_generation(**{field: ""}))
+        _assert_accepted(_generation(**{field: "text"}))
     else:
         assert _refusal(**{field: None}) == _rule_of(field)
 
@@ -795,9 +814,9 @@ def test_a_flag_field_holds_a_flag_only(field: str) -> None:
     for refused in (0, 1, 0.0, 1.0, "", "true", "False", [], [True], _Whole(1)):
         assert _refusal(**{field: refused}) == VALUE_TYPE
     for accepted in (True, False):
-        assert validate_prepaid_generation(_generation(**{field: accepted})) is None
+        _assert_accepted(_generation(**{field: accepted}))
     if field in OPTIONAL_FLAG_FIELDS:
-        assert validate_prepaid_generation(_generation(**{field: None})) is None
+        _assert_accepted(_generation(**{field: None}))
     else:
         assert _refusal(**{field: None}) == VALUE_TYPE
 
@@ -817,8 +836,94 @@ class _GenerationSubclass(Generation):
 
 def _refused_as_a_record(value: Any) -> str:
     with pytest.raises(ValueError) as caught:
-        validate_prepaid_generation(value)
+        checked_prepaid_generation(value)
     return str(caught.value)
+
+
+#: Fields with no class-level default (including default_factory fields).
+FIELDS_WITHOUT_CLASS_DEFAULT = tuple(
+    field.name
+    for field in dataclasses.fields(Generation)
+    if field.default is dataclasses.MISSING
+)
+#: Fields with a class-level default attribute on Generation.
+FIELDS_WITH_CLASS_DEFAULT = tuple(
+    (field.name, field.default)
+    for field in dataclasses.fields(Generation)
+    if field.default is not dataclasses.MISSING
+)
+
+#: One other accepted value (different from ``_generation()``) for every field
+#: that admits more than one accepted value.
+OTHER_FIELD_VALUES: dict[str, Any] = {
+    "id": "gen-other-2",
+    "request_id": "req-other-2",
+    "workspace_id": "ws-other-2",
+    "key_hash": "kh-other-2",
+    "model": "anthropic/claude-haiku-4.5",
+    "provider_name": "Acme via Pool",
+    "app": "other-app",
+    "tokens_prompt": 77,
+    "tokens_completion": 88,
+    "total_cost_microdollars": 9999,
+    "speed_tokens_per_second": 12.5,
+    "finish_reason": "length",
+    "status": "error",
+    "streamed": True,
+    "app_id": "app-other",
+    "usage_estimated": True,
+    "settled_from": "heartbeat",
+    "cached_input_tokens": 15,
+    "reasoning_tokens": 25,
+    "created_at": "2026-12-02T03:04:05.678Z",
+    "provider": "anthropic",
+    "elapsed_milliseconds": 1234,
+    "first_token_milliseconds": 234,
+    "ttfb_milliseconds": 123,
+    "region": "us-east-1",
+    "user": "user-other",
+    "session_id": "sess-other",
+    "http_referer": "https://example.invalid/",
+    "app_categories": ["coding", "chat"],
+    "tags": {"env": "prod", "team": "core"},
+    "gateway_request_id": "gwreq-other",
+    "synthetic": True,
+    "client_source": "sdk",
+    "client_sdk": "python",
+    "client_sdk_version": "1.2.3",
+    "client_lang": "python",
+    "client_runtime": "cpython",
+    "client_os": "linux",
+    "client_arch": "arm64",
+    "client_timeout_ms": 30_000,
+    "client_attempt": 2,
+    "client_prev_outcome": "timeout",
+    "client_prev_error_class": "TimeoutError",
+    "client_prev_host": "api.example.invalid",
+    "client_prev_elapsed_ms": 500,
+    "client_since_first_ms": 600,
+    "client_stream": True,
+    "client_failover_used": True,
+    "operator_cost_microdollars": 555,
+    "custom_model_id": "cm-other",
+    "route_type": "chat",
+    "video_input_mode": "text",
+    "video_duration_seconds": 5,
+    "video_resolution": "1280x720",
+    "video_aspect_ratio": "16:9",
+    "video_generate_audio": True,
+    "requested_model": "nyte/fast",
+}
+
+#: The five fields that have a single accepted value, paired with the rule
+#: that fixes each and one refusing value.
+FIXED_VALUE_FIELDS: dict[str, tuple[Any, str, Any]] = {
+    "usage_type": (UsageType.CREDITS, CREDITS, UsageType.BYOK),
+    "tool_calls": (None, NESTED, []),
+    "app_markup_microdollars": (0, MARKUP, 1),
+    "custom_model_markup_microdollars": (0, MARKUP, 1),
+    "rampart_byok_reference_microdollars": (None, MARKUP, 0),
+}
 
 
 def test_only_a_generation_itself_is_a_record() -> None:
@@ -829,28 +934,186 @@ def test_only_a_generation_itself_is_a_record() -> None:
     ]
     for value in look_alikes:
         assert _refused_as_a_record(value) == PLAIN_RECORD
-    assert validate_prepaid_generation(dataclasses.replace(plain)) is None
+    _assert_accepted(dataclasses.replace(plain))
 
 
-def test_a_record_holds_the_fields_of_a_generation_and_nothing_else() -> None:
-    assert _refusal(not_a_field=None) == PLAIN_RECORD
-    # an attribute that hides a method of the class
-    assert _refusal(to_openrouter_generation=None) == PLAIN_RECORD
-    for missing in ("region", "id", "tags", "synthetic", "speed_tokens_per_second"):
-        short = _generation()
-        delattr(short, missing)
-        assert _refused_as_a_record(short) == PLAIN_RECORD
-        # as many attributes as a record has, one of them not a field
-        short.not_a_field = None  # type: ignore[attr-defined]
-        assert _refused_as_a_record(short) == PLAIN_RECORD
+@pytest.mark.parametrize("field", FIELDS_WITHOUT_CLASS_DEFAULT)
+def test_deleting_a_field_without_class_default_is_refused(field: str) -> None:
+    short = _generation()
+    delattr(short, field)
+    assert _refused_as_a_record(short) == PLAIN_RECORD
+    # Even with an extra attribute restoring the attribute count, still refused.
+    short.not_a_field = None  # type: ignore[attr-defined]
+    assert _refused_as_a_record(short) == PLAIN_RECORD
+
+
+@pytest.mark.parametrize(("field", "default"), FIELDS_WITH_CLASS_DEFAULT)
+def test_deleting_a_field_with_class_default_reads_the_default(
+    field: str, default: Any,
+) -> None:
+    initial = OTHER_FIELD_VALUES.get(field, default)
+    short = _generation(**{field: initial})
+    delattr(short, field)
+    assert field not in vars(short)
+    fresh = checked_prepaid_generation(short)
+    assert fresh is not short
+    expected = _generation(**{field: default})
+    assert_same_record(fresh, expected)
+
+
+def test_added_attributes_are_not_read_and_not_stored() -> None:
+    baseline = _generation()
+    for extra in (
+        {"not_a_field": None},
+        {"not_a_field": object()},
+        # an attribute that hides a method of the class
+        {"to_openrouter_generation": None},
+    ):
+        given = _generation(**extra)
+        fresh = checked_prepaid_generation(given)
+        assert fresh is not given
+        assert vars(fresh).keys() == set(ALL_FIELDS)
+        assert_same_record(fresh, baseline)
+        assert fresh.to_openrouter_generation()["id"] == fresh.id
 
 
 def test_the_plain_record_rule_answers_before_any_field_is_read() -> None:
-    # every other rule is broken as well, and the id cannot even be read
-    every_change = {key: value for change in BREAKS.values() for key, value in change.items()}
-    broken = _generation(**every_change)
-    delattr(broken, "id")
-    assert _refused_as_a_record(broken) == PLAIN_RECORD
+    # every other rule is broken as well, and a required field cannot be read
+    every_other = {
+        key: value
+        for rule, change in BREAKS.items()
+        if rule != PLAIN_RECORD
+        for key, value in change.items()
+    }
+    broken_deleted = _generation(**every_other)
+    delattr(broken_deleted, "id")
+    assert _refused_as_a_record(broken_deleted) == PLAIN_RECORD
+    broken_subclass = _GenerationSubclass(**vars(_generation(**every_other)))
+    assert _refused_as_a_record(broken_subclass) == PLAIN_RECORD
+
+
+# --------------------------------------------------------------------------
+# Wiring, read-once, container isolation, and structural defect reproductions
+# --------------------------------------------------------------------------
+
+
+def test_wiring_table_and_fixed_fields_cover_every_generation_field() -> None:
+    assert set(OTHER_FIELD_VALUES).isdisjoint(FIXED_VALUE_FIELDS)
+    assert set(OTHER_FIELD_VALUES) | set(FIXED_VALUE_FIELDS) == set(ALL_FIELDS)
+    assert set(FIELDS_WITHOUT_CLASS_DEFAULT) | {name for name, _ in FIELDS_WITH_CLASS_DEFAULT} == (
+        set(ALL_FIELDS)
+    )
+    fresh = _assert_accepted(_generation())
+    for field, (only_value, rule, refused_value) in FIXED_VALUE_FIELDS.items():
+        assert getattr(fresh, field) == only_value
+        assert type(getattr(fresh, field)) is type(only_value)
+        assert _refusal(**{field: refused_value}) == rule
+
+
+@pytest.mark.parametrize(("field", "other"), sorted(OTHER_FIELD_VALUES.items()))
+def test_changing_one_field_changes_only_that_field_on_the_fresh_record(
+    field: str, other: Any,
+) -> None:
+    base = _generation()
+    assert getattr(base, field) != other
+    changed = _generation(**{field: other})
+    fresh = checked_prepaid_generation(changed)
+    assert fresh is not changed
+    assert type(getattr(fresh, field)) is type(other)
+    assert getattr(fresh, field) == other
+    for name in ALL_FIELDS:
+        if name == field:
+            continue
+        expected = getattr(base, name)
+        answered = getattr(fresh, name)
+        assert type(answered) is type(expected), name
+        assert answered == expected, name
+    assert_same_record(fresh, changed)
+
+
+@pytest.mark.parametrize("record", ["usual", "widest", "narrowest"])
+def test_checked_prepaid_generation_reads_each_field_once(
+    record: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The widest record sets every field and the narrowest empties every
+    # one that may be empty: a second read made only for a value that is
+    # set, or only for one that is not, shows on one of them.
+    given = {
+        "usual": _generation(app_categories=["coding"], tags={"env": "test"}),
+        "widest": widest_prepaid_generation("g" * 128, "w" * 64),
+        "narrowest": narrowest_prepaid_generation("g", "w"),
+    }[record]
+    assert list(prepaid_usage._read_fields(given)) == list(ALL_FIELDS)
+
+    counts: dict[str, int] = {}
+
+    def counting(self: object, name: str) -> Any:
+        if self is given:
+            counts[name] = counts.get(name, 0) + 1
+        return object.__getattribute__(self, name)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Generation, "__getattribute__", counting, raising=False)
+        fresh = checked_prepaid_generation(given)
+
+    assert counts == {name: 1 for name in ALL_FIELDS}
+    assert fresh is not given
+    assert_same_record(fresh, given)
+
+
+def test_fresh_record_does_not_share_containers_or_state_with_caller() -> None:
+    given = _generation(app_categories=["coding"], tags={"env": "prod", "team": "core"})
+    pristine = _generation(app_categories=["coding"], tags={"env": "prod", "team": "core"})
+
+    fresh = checked_prepaid_generation(given)
+
+    assert fresh is not given
+    assert type(fresh.app_categories) is list
+    assert fresh.app_categories is not given.app_categories
+    assert type(fresh.tags) is dict
+    assert fresh.tags is not given.tags
+
+    given.app_categories.append("extra")
+    given.tags["env"] = "mutated"
+    given.tags["added"] = "yes"
+    given.model = "mutated/model"
+    given.total_cost_microdollars = 999_999
+
+    assert_same_record(fresh, pristine)
+
+
+def test_reproduction_a_changed_copy_dict_keeps_the_read_model() -> None:
+    pristine = _generation()
+    given = with_changed_copy_dict(_generation())
+
+    fresh = checked_prepaid_generation(given)
+
+    assert fresh is not given
+    assert type(vars(fresh)) is dict
+    assert fresh.model == pristine.model
+    assert fresh.model != "changed"
+    assert_same_record(fresh, pristine)
+
+
+def test_reproduction_b_hidden_bad_value_is_refused() -> None:
+    given = with_hidden_bad_model(_generation())
+    assert vars(given).items() == ()
+    assert _refused_as_a_record(given) == VALUE_TYPE
+
+
+def test_reproduction_c_renamed_key_keeps_plain_model_and_all_fields() -> None:
+    pristine = _generation()
+    given = with_renamed_model_key(_generation())
+
+    fresh = checked_prepaid_generation(given)
+
+    assert fresh is not given
+    assert len(vars(fresh)) == 62
+    assert vars(fresh).keys() == set(ALL_FIELDS)
+    assert all(type(key) is str for key in vars(fresh))
+    assert "renamed" not in vars(fresh)
+    assert fresh.model == pristine.model
+    assert_same_record(fresh, pristine)
 
 
 # --------------------------------------------------------------------------
@@ -873,7 +1136,7 @@ def _filled(where: str, beyond: int) -> Generation:
     elif where == "the-keys-of-the-tags":
         generation.tags = {"x" * (room - 1): "", "x": ""}
     else:
-        generation.tags = {"": "x" * (room - 1), "k": ""}
+        generation.tags = {"": "x" * (room - 2), "k": "x"}
     return generation
 
 
@@ -888,7 +1151,7 @@ def test_a_record_holds_a_bounded_amount_of_text_in_all(where: str) -> None:
     assert MAX_TEXT_CHARACTERS == 32_768
     at_the_limit = _filled(where, 0)
     assert text_held(at_the_limit) == MAX_TEXT_CHARACTERS
-    assert validate_prepaid_generation(at_the_limit) is None
+    _assert_accepted(at_the_limit)
     beyond = _filled(where, 1)
     assert text_held(beyond) == MAX_TEXT_CHARACTERS + 1
     assert _refused_as_a_record(beyond) == TOO_LARGE
@@ -897,10 +1160,10 @@ def test_a_record_holds_a_bounded_amount_of_text_in_all(where: str) -> None:
 def test_app_categories_and_tags_hold_a_bounded_number_of_entries() -> None:
     assert MAX_NESTED_ITEMS == 1_000
     most = [""] * MAX_NESTED_ITEMS
-    assert validate_prepaid_generation(_generation(app_categories=most)) is None
+    _assert_accepted(_generation(app_categories=most))
     assert _refusal(app_categories=[*most, ""]) == TOO_LARGE
     tags = {str(number): "" for number in range(MAX_NESTED_ITEMS)}
-    assert validate_prepaid_generation(_generation(tags=tags)) is None
+    _assert_accepted(_generation(tags=tags))
     assert _refusal(tags={**tags, "one-more": ""}) == TOO_LARGE
 
 
@@ -927,8 +1190,8 @@ def _edges() -> list[Generation]:
 
 def test_the_widest_and_the_narrowest_record_are_accepted() -> None:
     widest, narrowest = _edges()
-    assert validate_prepaid_generation(widest) is None
-    assert validate_prepaid_generation(narrowest) is None
+    _assert_accepted(widest)
+    _assert_accepted(narrowest)
     assert text_held(widest) == MAX_TEXT_CHARACTERS
     assert len(widest.app_categories) == len(widest.tags) == MAX_NESTED_ITEMS
     # one character more of text anywhere, or one more entry, is refused
@@ -940,7 +1203,7 @@ def test_the_stores_writers_answer_back_the_record_they_were_given() -> None:
     # What Spanner and PostgreSQL write is this JSON; read back, it must be
     # the record given, each value of the type given.
     for given in _edges():
-        as_given = dataclasses.replace(given)
+        as_given = copy.deepcopy(given)
         assert_same_record(Generation(**json.loads(json_body(given))), as_given)
         record = json.loads(generation_record_body(given))
         assert_same_record(Generation(**record), as_given)

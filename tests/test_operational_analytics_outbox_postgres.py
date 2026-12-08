@@ -17,6 +17,7 @@ review:
 
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import json
 import os
@@ -24,6 +25,7 @@ import socket
 import sqlite3
 import sys
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -37,6 +39,11 @@ from clickhouse.ingest_operational_outbox_postgres import (
     drain_once,
     drain_shard_once,
     retry_serialization,
+)
+from tests.prepaid_records import (
+    assert_same_record,
+    with_changed_copy_dict,
+    with_renamed_model_key,
 )
 from trusted_router.storage_models import (
     GatewayAuthorization,
@@ -1952,5 +1959,132 @@ def test_live_postgres_record_prepaid_generation_without_outbox() -> None:
                 ).fetchone()[0]
                 == 0
             )
+    finally:
+        store.close()
+
+
+def _assert_postgres_prepaid_writers_receive_fresh_record(
+    store: Any,
+    fetch_outbox_payload: Callable[[str], dict[str, Any]],
+    suffix: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from trusted_router.storage_postgres import PostgresStore
+
+    seen_insert: list[Generation] = []
+    seen_outbox: list[Generation] = []
+
+    orig_insert = PostgresStore._insert_entity_once_tx
+    orig_enqueue = PostgresOperationalAnalyticsOutbox.enqueue_activity_tx
+
+    def rec_insert(
+        self_store: Any, conn: Any, kind: str, entity_id: str, value: Any,
+    ) -> bool:
+        if kind == "generation" and isinstance(value, Generation):
+            seen_insert.append(value)
+        return orig_insert(self_store, conn, kind, entity_id, value)
+
+    def rec_enqueue(self_outbox: Any, conn: Any, generation: Generation) -> None:
+        seen_outbox.append(generation)
+        orig_enqueue(self_outbox, conn, generation)
+
+    monkeypatch.setattr(PostgresStore, "_insert_entity_once_tx", rec_insert)
+    monkeypatch.setattr(PostgresOperationalAnalyticsOutbox, "enqueue_activity_tx", rec_enqueue)
+
+    def assert_writers_saw_fresh(caller_obj: Generation) -> None:
+        assert len(seen_insert) >= 1
+        assert len(seen_outbox) >= 1
+        for rec in seen_insert + seen_outbox:
+            assert rec is not caller_obj
+            assert rec.app_categories is not caller_obj.app_categories
+            assert rec.tags is not caller_obj.tags
+            assert type(rec.app_categories) is list
+            assert type(rec.tags) is dict
+
+    # 1. Plain record + caller mutation after the call (T8(ii)) + writer identity.
+    given = _prepaid_pool_generation(f"gen-pg-fresh-{suffix}")
+    given.app_categories = ["coding"]
+    given.tags = {"env": "prod"}
+    pristine = copy.deepcopy(given)
+    seen_insert.clear()
+    seen_outbox.clear()
+    assert store.record_prepaid_generation(given) is True
+    assert_writers_saw_fresh(given)
+    given.app_categories.append("mutated")
+    given.tags["added"] = "yes"
+    given.tags["env"] = "mutated"
+    given.model = "mutated/model"
+    given.total_cost_microdollars = 999_999
+    assert_same_record(store.get_generation(pristine.id), pristine)
+    assert fetch_outbox_payload(pristine.id) == activity_payload(pristine)
+
+    # 2. Reproduction (a): changed copy dict.
+    given_a = _prepaid_pool_generation(f"gen-pg-changed-copy-{suffix}")
+    given_a.app_categories = ["coding"]
+    given_a.tags = {"env": "prod"}
+    pristine_a = copy.deepcopy(given_a)
+    with_changed_copy_dict(given_a)
+    seen_insert.clear()
+    seen_outbox.clear()
+    assert store.record_prepaid_generation(given_a) is True
+    assert_writers_saw_fresh(given_a)
+    assert_same_record(store.get_generation(pristine_a.id), pristine_a)
+    assert fetch_outbox_payload(pristine_a.id) == activity_payload(pristine_a)
+
+    # 3. Reproduction (c): renamed model key.
+    given_c = _prepaid_pool_generation(f"gen-pg-renamed-key-{suffix}")
+    given_c.app_categories = ["coding"]
+    given_c.tags = {"env": "prod"}
+    pristine_c = copy.deepcopy(given_c)
+    with_renamed_model_key(given_c)
+    seen_insert.clear()
+    seen_outbox.clear()
+    assert store.record_prepaid_generation(given_c) is True
+    assert_writers_saw_fresh(given_c)
+    assert_same_record(store.get_generation(pristine_c.id), pristine_c)
+    assert fetch_outbox_payload(pristine_c.id) == activity_payload(pristine_c)
+
+
+def test_postgres_record_prepaid_generation_writers_receive_fresh_record_against_real_ddl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, conn, _ = _sqlite_prepaid_postgres_store(outbox_enabled=True)
+
+    def fetch_payload(generation_id: str) -> dict[str, Any]:
+        rows = conn._raw.execute(
+            "SELECT payload FROM tr_operational_analytics_outbox "
+            "WHERE event_kind = ? AND event_id = ?",
+            (ACTIVITY_EVENT_KIND, generation_id),
+        ).fetchall()
+        assert len(rows) == 1
+        return dict(json.loads(rows[0][0]))
+
+    _assert_postgres_prepaid_writers_receive_fresh_record(
+        store, fetch_payload, "sqlite", monkeypatch,
+    )
+
+
+def test_live_postgres_record_prepaid_generation_writers_receive_fresh_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import uuid
+
+    store = _live_postgres_store(outbox_enabled=True)
+    suffix = uuid.uuid4().hex[:12]
+
+    def fetch_payload(generation_id: str) -> dict[str, Any]:
+        with store._pool.connection() as conn:
+            rows = conn.execute(
+                "SELECT payload FROM tr_operational_analytics_outbox "
+                "WHERE event_kind = %s AND event_id = %s",
+                (ACTIVITY_EVENT_KIND, generation_id),
+            ).fetchall()
+        assert len(rows) == 1
+        return dict(json.loads(rows[0][0]))
+
+    try:
+        _assert_postgres_prepaid_writers_receive_fresh_record(
+            store, fetch_payload, suffix, monkeypatch,
+        )
     finally:
         store.close()
