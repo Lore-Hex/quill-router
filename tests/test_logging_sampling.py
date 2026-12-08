@@ -582,6 +582,8 @@ KEPT = {
                  "admission_ms=1.0 lock_wait_ms=0.0 health=none health_ms=0.0 workspace_ms=0.4"),
         run_line("WARNING trusted_router.storage_gcp_authorize metric=key_usage_unbooked_total value=1"),
         run_line("WARNING trusted_router.services.settle_outbox_drain metric=gateway_hold_released_expired_total value=1"),
+        run_line("WARNING trusted_router.services.settle_outbox_drain "
+                 "metric=gateway_hold_released_expired_synthetic_total value=1"),
         # infra/email_verification_alerts.tf
         run_line("WARNING trusted_router.services.verification_send_guard email_verify.breaker_tripped "
                  "threshold=5 window_seconds=3600 pause_seconds=3600"),
