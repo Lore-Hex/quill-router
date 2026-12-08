@@ -52,6 +52,10 @@ class Case:
 _CASES = [
     Case("google-ai-studio", "google/gemini-4-argon", "gemini-4-argon",
          datetime(2026, 12, 15, tzinfo=UTC), "google/gemini-4-carbon"),
+    Case("deepinfra", "inclusionai/ling-3.0-flash", "inclusionAI/Ling-3.0-flash",
+         datetime(2026, 12, 15, tzinfo=UTC), None),
+    Case("deepinfra", "inclusionai/ling-3.0-flash-vl", "inclusionAI/Ling-3.0-flash-VL",
+         datetime(2026, 12, 15, tzinfo=UTC), None),
     Case("deepinfra", "microsoft/phi-4", "microsoft/phi-4",
          datetime(2026, 12, 31, tzinfo=UTC), "google/gemma-4-26b-a4b-it"),
     Case("deepinfra", "sao10k/l3.1-70b-euryale-v2.2", "Sao10K/L3.1-70B-Euryale-v2.2",

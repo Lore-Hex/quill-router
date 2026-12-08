@@ -136,6 +136,10 @@ DEEPINFRA_SAO10K_RETIREMENT_AT = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
 # DeepInfra deprecates microsoft/phi-4 on 31 Dec 2026 (date only, so 00:00
 # UTC) and then redirects it to google/gemma-4-26B-A4B-it under the old id.
 DEEPINFRA_PHI_4_RETIREMENT_AT = datetime(2026, 12, 31, 0, 0, tzinfo=UTC)
+# DeepInfra deprecates inclusionAI/Ling-3.0-flash and Ling-3.0-flash-VL on
+# 15 Dec 2026 (date only, so 00:00 UTC; its public model metadata says 02:08
+# UTC that day) and then redirects both to inclusionAI/Ling-3.2-flash.
+DEEPINFRA_LING_30_FLASH_RETIREMENT_AT = datetime(2026, 12, 15, 0, 0, tzinfo=UTC)
 # Boundless's November 24 notices stop serving 18 models on Thursday 26 Nov
 # 2026 at 23:59 UTC (the first named eight; the follow-up lists all 18).
 BOUNDLESS_NOV_26_RETIREMENT_AT = datetime(2026, 11, 26, 23, 59, tzinfo=UTC)
@@ -1804,6 +1808,20 @@ _RETIREMENTS = (
         upstream_ids=frozenset({"microsoft/phi-4"}),
         effective_at=DEEPINFRA_PHI_4_RETIREMENT_AT,
         replacement_model_ids=("google/gemma-4-26b-a4b-it",),
+    ),
+    # DeepInfra's December 8 notices: inclusionAI/Ling-3.0-flash and
+    # inclusionAI/Ling-3.0-flash-VL are each "being deprecated on 2026-12-15"
+    # (date only, so 00:00 UTC). Inference then keeps answering under the old
+    # ids but is redirected to Ling-3.2-flash, a larger model at five times
+    # the price, so retire DeepInfra's routes instead of accepting the
+    # substitution. Ling-3.2-flash accepts images but has no TR route yet, so
+    # no replacement is quoted. Novita's ling-3.0-flash route stays; no other
+    # provider routes the VL model.
+    _Retirement(
+        provider="deepinfra",
+        model_ids=frozenset({"inclusionai/ling-3.0-flash", "inclusionai/ling-3.0-flash-vl"}),
+        upstream_ids=frozenset({"inclusionAI/Ling-3.0-flash", "inclusionAI/Ling-3.0-flash-VL"}),
+        effective_at=DEEPINFRA_LING_30_FLASH_RETIREMENT_AT,
     ),
     # Boundless's November 24 notices: these 18 models stop serving on
     # Thursday 26 November 2026 at 23:59 UTC. The first notice named eight;
