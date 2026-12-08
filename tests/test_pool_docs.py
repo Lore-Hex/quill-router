@@ -364,6 +364,8 @@ def test_pool_docs_content_examples_wording_and_hygiene(
         "provider is named only where it has chosen to be",
         "At a max_price of 85% the rates are 85% of these.",
         "A bid is a percent of the grade's index, not a discount on one model's list price",
+        "The index is updated once a day from real usage on TrustedRouter at ordinary (spot) prices.",
+        "Pool trades are left out, so Pool prices never move the index.",
     ):
         assert phrase in main_text, phrase
     assert (
@@ -683,6 +685,10 @@ def test_pool_providers_page_states_the_fee_and_the_rate_card(
     text = _collapsed_text(main)
     assert f"You keep {share} of what the buyer pays." in text
     assert f"Pool's fee of {fee} comes out of your side." in text
+    assert (
+        "The index is updated once a day from real usage on TrustedRouter at ordinary (spot) "
+        "prices. Pool trades are left out, so Pool prices never move the index."
+    ) in text
 
     table = main.find("table", attrs={"data-reference-table": True})
     assert table is not None
