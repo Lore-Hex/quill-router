@@ -54,13 +54,17 @@ def test_krea_refresh_recovers_only_after_paid_generation(
 ) -> None:
     path = tmp_path / "krea.json"
     payload = json.loads(krea.MANIFEST_PATH.read_text())
-    payload["models"][0].update(routable=False, routable_reason="provider-canary-failed")
+    next(row for row in payload["models"] if row["id"] == krea.MODEL_ID).update(
+        routable=False, routable_reason="provider-canary-failed",
+    )
     path.write_text(json.dumps(payload))
     monkeypatch.setattr(krea, "MANIFEST_PATH", path)
     monkeypatch.setattr(krea, "_DISCOVERED_ROWS", {})
     monkeypatch.setenv("KREA_API_KEY", "test-key")
     monkeypatch.setattr(krea, "fetch_json", lambda url: {})
-    monkeypatch.setattr(krea, "_fixed_text_to_image_price", lambda payload: 30_000)
+    monkeypatch.setattr(krea, "_fixed_text_to_image_price", lambda payload, path: {
+        "medium": 30_000, "large": 60_000, "medium-turbo": 15_000,
+    }[path.rsplit("/", 1)[1]])
     monkeypatch.setattr(krea.time, "sleep", lambda delay: None)
     client_type = httpx.Client
     calls: list[tuple[str, str]] = []
@@ -80,7 +84,7 @@ def test_krea_refresh_recovers_only_after_paid_generation(
     ))
     result = krea.fetch()
     krea.write_provider_manifest(result)
-    row = json.loads(path.read_text())["models"][0]
+    row = next(row for row in json.loads(path.read_text())["models"] if row["id"] == krea.MODEL_ID)
     assert (row.get("routable") is not False) is expected_routable
     assert row["fixed_output_price_microdollars"] == {"1k": 30_000}
     assert ("POST", krea.GENERATE_PATH) in calls
@@ -246,7 +250,7 @@ def test_fal_h3_max_dated_standard_rates_fail_closed(old: str, new: str) -> None
 
 def _discovered_image_prices() -> dict[str, dict[str, int]]:
     discovered: dict[str, dict[str, int]] = {}
-    for provider in ("recraft", "bfl", "decart", "nscale", "krea", "fal", "alibaba"):
+    for provider in ("recraft", "bfl", "decart", "nscale", "krea", "fal", "alibaba", "byteplus"):
         discovered.update(_manifest_prices(provider))
     return discovered
 

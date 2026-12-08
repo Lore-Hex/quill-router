@@ -52,10 +52,23 @@ def unavailable_gateway_routes() -> frozenset[tuple[str, str]]:
     })
 
 
+_QUALIFIED_IMAGE_ORIGINS = {
+    ("krea", "krea/krea-2-large"): "krea/krea-2/large",
+    ("krea", "krea/krea-2-medium-turbo"): "krea/krea-2/medium-turbo",
+    ("recraft", "recraft/recraft-v4.1-flash-v2"): "recraftv4_1_flash_v2",
+    ("byteplus", "bytedance-seed/seedream-4.5"): "seedream-4-5-251128",
+    ("byteplus", "bytedance-seed/seedream-5-0-flash"): "dola-seedream-5-0-flash-260915",
+    ("byteplus", "bytedance-seed/seedream-5-0-pro"): "dola-seedream-5-0-pro-260628",
+}
+
+
 def _runtime_catalog_available(endpoint: ModelEndpoint, control_plane_region: str) -> bool:
     if endpoint.provider == "alibaba" and endpoint.model_id in ALIBABA_IMAGES:
         if endpoint.usage_type != "Credits" or endpoint.upstream_id != ALIBABA_IMAGES[endpoint.model_id][0]:
             return False
+    native = _QUALIFIED_IMAGE_ORIGINS.get((endpoint.provider, endpoint.model_id))
+    if native is not None and (endpoint.usage_type != "Credits" or endpoint.upstream_id != native):
+        return False
     if endpoint.provider == "cohere" and endpoint.model_id.removeprefix("cohere/") in COHERE_COMMAND_NATIVE:
         if endpoint.usage_type != "Credits" or endpoint.model_id.removeprefix("cohere/") != endpoint.upstream_id:
             return False
