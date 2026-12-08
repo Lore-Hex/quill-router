@@ -12,6 +12,7 @@ from __future__ import annotations
 import ast
 import base64
 import json
+import logging
 import os
 import re
 import subprocess
@@ -21,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from psycopg.conninfo import conninfo_to_dict
 
 from scripts.deploy import pool_database
@@ -178,10 +180,34 @@ def option_value(argv: list[str], name: str) -> str | None:
     return None
 
 
+def http_logging_enabled() -> bool:
+    return os.environ.get("CLOUDSDK_CORE_LOG_HTTP", "").lower() in {"true", "1"}
+
+
+def record_env_log(args: list[str]) -> None:
+    env_log = os.environ.get("POOL_FAKE_ENV_LOG")
+    if not env_log:
+        return
+    raw_http = os.environ.get("CLOUDSDK_CORE_LOG_HTTP")
+    parts = [
+        "UNSET" if raw_http is None else raw_http,
+        "gcloud",
+        *[arg.replace("\n", "\\n").replace("\t", "\\t") for arg in args],
+    ]
+    with open(env_log, "a", encoding="utf-8") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        handle.write("\t".join(parts) + "\n")
+        handle.flush()
+
+
 def main() -> int:
     raw_argv = sys.argv[1:]
     record_argv(raw_argv)
     args = strip_global_project(raw_argv)
+    record_env_log(args)
+    http_log = http_logging_enabled()
+    if http_log:
+        print(f"HTTP-LOGGING-ON: gcloud {' '.join(args[:4])}", file=sys.stderr)
     state_dir = Path(os.environ["POOL_FAKE_STATE_DIR"])
     state_dir.mkdir(parents=True, exist_ok=True)
 
@@ -202,7 +228,7 @@ def main() -> int:
             if doc_path and Path(doc_path).is_file()
             else ""
         )
-        if os.environ.get("POOL_FAKE_SQL_STDERR_DOC") == "1" and doc_text:
+        if (http_log or os.environ.get("POOL_FAKE_SQL_STDERR_DOC") == "1") and doc_text:
             print(f"DEBUG: HTTP response body: {doc_text}", file=sys.stderr)
         if os.environ.get("POOL_FAKE_SQL_FAIL") == "1":
             print("ERROR: PERMISSION_DENIED: cloudsql.instances.get", file=sys.stderr)
@@ -213,16 +239,40 @@ def main() -> int:
         sys.stdout.write(doc_text)
         return 0
 
+    if len(args) >= 4 and args[:3] == ["run", "services", "describe"]:
+        if http_log and os.environ.get("POOL_FAKE_SERVICE_POOL_ENV"):
+            print(f"HTTP-LOGGING-ON body: {os.environ['POOL_FAKE_SERVICE_POOL_ENV']}", file=sys.stderr)
+        print("{}")
+        return 0
+
+    if len(args) >= 3 and args[:2] == ["run", "deploy"]:
+        env_val = option_value(args, "--set-env-vars") or ""
+        if http_log and env_val:
+            print(f"HTTP-LOGGING-ON body: {env_val}", file=sys.stderr)
+        return 0
+
     if len(args) >= 4 and args[:2] == ["run", "jobs"]:
         action = args[2]
         name = args[3]
         job_marker = state_dir / f"job.{name}"
+        job_env_file = state_dir / f"job.{name}.env"
         if action == "describe":
             if job_marker.is_file():
+                if http_log:
+                    job_env = (
+                        job_env_file.read_text(encoding="utf-8")
+                        if job_env_file.is_file()
+                        else os.environ.get("POOL_FAKE_JOB_ENV", "")
+                    )
+                    if job_env:
+                        print(f"HTTP-LOGGING-ON body: {job_env}", file=sys.stderr)
                 return 0
             print(f"ERROR: job {name} not found", file=sys.stderr)
             return 1
-        if action in {"create", "update"}:
+        if action in {"create", "update", "deploy"}:
+            env_val = option_value(args, "--set-env-vars") or ""
+            if http_log and env_val:
+                print(f"HTTP-LOGGING-ON body: {env_val}", file=sys.stderr)
             if action == "create" and job_marker.is_file():
                 print(f"ERROR: job {name} already exists", file=sys.stderr)
                 return 1
@@ -230,12 +280,14 @@ def main() -> int:
                 print(f"ERROR: job {name} does not exist", file=sys.stderr)
                 return 1
             if os.environ.get("POOL_FAKE_JOB_FAIL") == name:
-                env_val = option_value(args, "--set-env-vars") or ""
+                fail_env = env_val
                 if os.environ.get("POOL_FAKE_JOB_FAIL_ESCAPED") == "1":
-                    env_val = env_val.replace("\n", "\\n")
-                print(f"ERROR: gcloud failed for {name} with env {env_val}", file=sys.stderr)
+                    fail_env = fail_env.replace("\n", "\\n")
+                print(f"ERROR: gcloud failed for {name} with env {fail_env}", file=sys.stderr)
                 return 1
             job_marker.write_text(action + "\n", encoding="utf-8")
+            if env_val:
+                job_env_file.write_text(env_val, encoding="utf-8")
             # Emit noise on success to prove pool_jobs.sh suppresses mutation output.
             print(f"Job [{name}] {action}d.")
             return 0
@@ -257,6 +309,9 @@ def main() -> int:
             ):
                 print(f"ERROR: simulated describe failure after update for {name}", file=sys.stderr)
                 return 1
+            if "POOL_FAKE_SCHEDULER_DESCRIBE_RAW" in os.environ:
+                print(os.environ["POOL_FAKE_SCHEDULER_DESCRIBE_RAW"])
+                return 0
             if not state_file.is_file() or not sched_file.is_file():
                 print(f"ERROR: NOT_FOUND: scheduler job {name}", file=sys.stderr)
                 return 1
@@ -328,9 +383,16 @@ def main() -> int:
             if update_fail == "before-apply":
                 print(f"ERROR: simulated update failure before apply for {name}", file=sys.stderr)
                 return 1
+            current_state = state_file.read_text(encoding="utf-8").strip()
             sched_file.write_text(cadence + "\n", encoding="utf-8")
             (state_dir / f"scheduler.{name}.updated").write_text("1\n", encoding="utf-8")
             if os.environ.get("POOL_FAKE_UPDATE_RESUMES") == "1":
+                state_file.write_text("ENABLED\n", encoding="utf-8")
+            elif (
+                current_state == "UPDATE_FAILED"
+                and os.environ.get("POOL_FAKE_UPDATE_KEEPS_UPDATE_FAILED") != "1"
+                and update_fail != "after-apply"
+            ):
                 state_file.write_text("ENABLED\n", encoding="utf-8")
             if update_fail == "after-apply":
                 print(f"ERROR: simulated update failure after apply for {name}", file=sys.stderr)
@@ -430,6 +492,18 @@ def _write_instance_doc_file(tmp_path: Path, instance_doc: dict[str, Any] | str 
     return doc_file
 
 
+def _read_env_log(path: Path) -> list[tuple[str, list[str]]]:
+    if not path.is_file():
+        return []
+    entries: list[tuple[str, list[str]]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line:
+            continue
+        parts = line.split("\t")
+        entries.append((parts[0], parts[1:]))
+    return entries
+
+
 def _run_pool_jobs(
     harness: DeployScriptHarness,
     tmp_path: Path,
@@ -442,13 +516,18 @@ def _run_pool_jobs(
     pause_fail_on: str = "",
     update_resumes: bool = False,
     update_fail: str = "",
+    update_keeps_update_failed: bool = False,
     describe_fail_after_update: bool = False,
+    scheduler_describe_raw: str | None = None,
     fail_job: str = "",
     fail_job_escaped: bool = False,
     existing_jobs: tuple[str, ...] = (),
     scheduler_state: str | None = None,
     scheduler_cadence: str | None = None,
     state_dir: Path | None = None,
+    log_http: str | None = None,
+    env_log_file: Path | None = None,
+    seeded_job_env: str | None = None,
 ) -> tuple[HarnessRun, Path]:
     if state_dir is None:
         state_dir = tmp_path / "state"
@@ -479,12 +558,22 @@ def _run_pool_jobs(
         extra_env["POOL_FAKE_UPDATE_RESUMES"] = "1"
     if update_fail:
         extra_env["POOL_FAKE_UPDATE_FAIL"] = update_fail
+    if update_keeps_update_failed:
+        extra_env["POOL_FAKE_UPDATE_KEEPS_UPDATE_FAILED"] = "1"
     if describe_fail_after_update:
         extra_env["POOL_FAKE_DESCRIBE_FAIL_AFTER_UPDATE"] = "1"
+    if scheduler_describe_raw is not None:
+        extra_env["POOL_FAKE_SCHEDULER_DESCRIBE_RAW"] = scheduler_describe_raw
     if fail_job:
         extra_env["POOL_FAKE_JOB_FAIL"] = fail_job
     if fail_job_escaped:
         extra_env["POOL_FAKE_JOB_FAIL_ESCAPED"] = "1"
+    if log_http is not None:
+        extra_env["CLOUDSDK_CORE_LOG_HTTP"] = log_http
+    if env_log_file is not None:
+        extra_env["POOL_FAKE_ENV_LOG"] = str(env_log_file)
+    if seeded_job_env is not None:
+        extra_env["POOL_FAKE_JOB_ENV"] = seeded_job_env
     return harness.run(POOL_JOBS_SCRIPT, extra_env=extra_env), state_dir
 
 
@@ -497,6 +586,8 @@ def _run_pool_preflight(
     instance_doc: dict[str, Any] | str | None = None,
     sql_fail: bool = False,
     sql_stderr_doc: bool = False,
+    log_http: str | None = None,
+    env_log_file: Path | None = None,
 ) -> HarnessRun:
     state_dir = tmp_path / "state"
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -513,6 +604,10 @@ def _run_pool_preflight(
         extra_env["POOL_FAKE_SQL_FAIL"] = "1"
     if sql_stderr_doc:
         extra_env["POOL_FAKE_SQL_STDERR_DOC"] = "1"
+    if log_http is not None:
+        extra_env["CLOUDSDK_CORE_LOG_HTTP"] = log_http
+    if env_log_file is not None:
+        extra_env["POOL_FAKE_ENV_LOG"] = str(env_log_file)
     return harness.run(POOL_PREFLIGHT_SCRIPT, extra_env=extra_env)
 
 
@@ -848,9 +943,12 @@ def test_t7_first_pause_failure_stops_before_update_leaving_placeholder(
         pause_fail_on="1",
     )
     assert run.returncode != 0
+    sched_actions = [call[5] for call in _gcloud_calls(run, "scheduler", "jobs")]
+    assert sched_actions == ["describe", "create", "pause"]
     assert not _gcloud_calls(run, "scheduler", "jobs", "update")
     assert _read_fake_scheduler(state_dir) == ("ENABLED", PLACEHOLDER_CADENCE)
     assert "next release will finish the creation" in run.stderr
+    _assert_no_forbidden_scheduler_actions(run)
 
 
 def test_t8_update_resuming_schedule_repauses_with_warning(
@@ -891,6 +989,16 @@ def test_t8_update_resuming_and_second_pause_failing_emits_critical(
         pause_fail_on="2",
     )
     assert run.returncode != 0
+    sched_actions = [call[5] for call in _gcloud_calls(run, "scheduler", "jobs")]
+    assert sched_actions == [
+        "describe",
+        "create",
+        "pause",
+        "describe",
+        "update",
+        "describe",
+        "pause",
+    ]
     assert _read_fake_scheduler(state_dir) == ("ENABLED", REAL_CADENCE)
     critical_lines = [line for line in run.stderr.splitlines() if line.startswith("CRITICAL:")]
     assert critical_lines, run.stderr
@@ -898,6 +1006,13 @@ def test_t8_update_resuming_and_second_pause_failing_emits_critical(
         f"gcloud --project {SYNTHETIC_PROJECT} scheduler jobs pause "
         f"{ROUND_SCHEDULE} --location=us-central1"
     ) in critical_lines[0]
+    assert (
+        f"gcloud --project {SYNTHETIC_PROJECT} scheduler jobs delete "
+        f"{ROUND_SCHEDULE} --location=us-central1"
+    ) in critical_lines[0]
+    assert "pause is refused" in critical_lines[0]
+    assert "next release creates it again, paused" in critical_lines[0]
+    _assert_no_forbidden_scheduler_actions(run)
 
 
 def _assert_no_forbidden_scheduler_actions(run: HarnessRun) -> None:
@@ -918,6 +1033,16 @@ def test_t8_update_applying_resuming_and_exiting_nonzero_repauses_with_error(
         update_fail="after-apply",
     )
     assert run.returncode == 1
+    sched_actions = [call[5] for call in _gcloud_calls(run, "scheduler", "jobs")]
+    assert sched_actions == [
+        "describe",
+        "create",
+        "pause",
+        "describe",
+        "update",
+        "pause",
+        "describe",
+    ]
     assert _read_fake_scheduler(state_dir) == ("PAUSED", REAL_CADENCE)
     error_lines = [line for line in run.stderr.splitlines() if line.startswith("ERROR:")]
     assert error_lines, run.stderr
@@ -942,8 +1067,20 @@ def test_t8_update_resuming_with_failing_readback_attempts_pause_and_emits_criti
     assert run.returncode == 1
     # The blind pause ran after the failing read-back and left the schedule PAUSED.
     sched_actions = [call[5] for call in _gcloud_calls(run, "scheduler", "jobs")]
-    update_idx = sched_actions.index("update")
-    assert "pause" in sched_actions[update_idx + 1 :], sched_actions
+    assert sched_actions == [
+        "describe",
+        "create",
+        "pause",
+        "describe",
+        "update",
+        "describe",
+        "describe",
+        "describe",
+        "pause",
+        "describe",
+        "describe",
+        "describe",
+    ]
     assert _read_fake_scheduler(state_dir) == ("PAUSED", REAL_CADENCE)
     critical_lines = [line for line in run.stderr.splitlines() if line.startswith("CRITICAL:")]
     assert critical_lines, run.stderr
@@ -955,6 +1092,12 @@ def test_t8_update_resuming_with_failing_readback_attempts_pause_and_emits_criti
         f"gcloud --project {SYNTHETIC_PROJECT} scheduler jobs pause "
         f"{ROUND_SCHEDULE} --location=us-central1"
     ) in critical_lines[0]
+    assert (
+        f"gcloud --project {SYNTHETIC_PROJECT} scheduler jobs delete "
+        f"{ROUND_SCHEDULE} --location=us-central1"
+    ) in critical_lines[0]
+    assert "pause is refused" in critical_lines[0]
+    assert "next release creates it again, paused" in critical_lines[0]
     _assert_no_forbidden_scheduler_actions(run)
 
 
@@ -971,9 +1114,16 @@ def test_t8_update_failing_before_apply_leaves_placeholder_and_next_run_finishes
     assert first_run.returncode == 1
     # Even when the schedule stayed PAUSED, the blind pause was attempted and its
     # FAILED_PRECONDITION refusal was tolerated before reading PAUSED back.
-    sched_actions = [call[5] for call in _gcloud_calls(first_run, "scheduler", "jobs")]
-    update_idx = sched_actions.index("update")
-    assert "pause" in sched_actions[update_idx + 1 :], sched_actions
+    first_sched_actions = [call[5] for call in _gcloud_calls(first_run, "scheduler", "jobs")]
+    assert first_sched_actions == [
+        "describe",
+        "create",
+        "pause",
+        "describe",
+        "update",
+        "pause",
+        "describe",
+    ]
     assert _read_fake_scheduler(state_dir) == ("PAUSED", PLACEHOLDER_CADENCE)
     error_lines = [line for line in first_run.stderr.splitlines() if line.startswith("ERROR:")]
     assert error_lines, first_run.stderr
@@ -992,8 +1142,215 @@ def test_t8_update_failing_before_apply_leaves_placeholder_and_next_run_finishes
         state_dir=state_dir,
     )
     assert second_run.returncode == 0, summarise(second_run)
+    second_sched_actions = [call[5] for call in _gcloud_calls(second_run, "scheduler", "jobs")]
+    assert second_sched_actions == [
+        "describe",
+        "describe",
+        "update",
+        "describe",
+    ]
     assert _read_fake_scheduler(state_dir) == ("PAUSED", REAL_CADENCE)
     _assert_no_forbidden_scheduler_actions(second_run)
+
+
+# -- F-A (A6): UPDATE_FAILED / non-ENABLED-non-PAUSED scheduler recovery -----------
+
+
+def test_a6a_placeholder_update_failed_repair_succeeds_and_finishes_paused(
+    pool_jobs_harness: DeployScriptHarness,
+    tmp_path: Path,
+) -> None:
+    run, state_dir = _run_pool_jobs(
+        pool_jobs_harness,
+        tmp_path,
+        mode="dark",
+        existing_jobs=(SCHEMA_JOB, ROUND_JOB),
+        scheduler_state="UPDATE_FAILED",
+        scheduler_cadence=PLACEHOLDER_CADENCE,
+    )
+    assert run.returncode == 0, summarise(run)
+    sched_calls = _gcloud_calls(run, "scheduler", "jobs")
+    sched_actions = [call[5] for call in sched_calls]
+    assert sched_actions == [
+        "describe",
+        "update",
+        "describe",
+        "pause",
+        "describe",
+        "update",
+        "describe",
+    ]
+
+    expected_scheduler_uri = (
+        f"https://us-central1-run.googleapis.com/apis/run.googleapis.com/v1/"
+        f"namespaces/{SYNTHETIC_PROJECT}/jobs/{ROUND_JOB}:run"
+    )
+    repair_call = sched_calls[1]
+    real_update_call = sched_calls[5]
+    for call, expected_cadence in (
+        (repair_call, PLACEHOLDER_CADENCE),
+        (real_update_call, REAL_CADENCE),
+    ):
+        assert call[6] == "http" and call[7] == ROUND_SCHEDULE
+        assert _flag_value(call, "--schedule") == expected_cadence
+        assert _flag_value(call, "--location") == "us-central1"
+        assert _flag_value(call, "--time-zone") == "UTC"
+        assert _flag_value(call, "--uri") == expected_scheduler_uri
+        assert _flag_value(call, "--http-method") == "POST"
+        assert _flag_value(call, "--oauth-service-account-email") == SYNTHETIC_SCHEDULER_SA
+        assert _flag_value(call, "--attempt-deadline") == "30s"
+        assert _flag_value(call, "--max-retry-attempts") == "0"
+        assert "--quiet" in call
+    assert REAL_CADENCE not in repair_call
+
+    assert _read_fake_scheduler(state_dir) == ("PAUSED", REAL_CADENCE)
+    assert "UPDATE_FAILED" in run.stderr
+    assert "retrying update at placeholder cadence" in run.stderr
+    _assert_no_forbidden_scheduler_actions(run)
+
+
+def test_a6b_placeholder_update_failed_repair_leaves_update_failed_exits_with_delete(
+    pool_jobs_harness: DeployScriptHarness,
+    tmp_path: Path,
+) -> None:
+    expected_delete = (
+        f"gcloud --project {SYNTHETIC_PROJECT} scheduler jobs delete "
+        f"{ROUND_SCHEDULE} --location=us-central1"
+    )
+
+    first_dir = tmp_path / "first"
+    first_dir.mkdir()
+    first_run, state_dir = _run_pool_jobs(
+        pool_jobs_harness,
+        first_dir,
+        mode="dark",
+        existing_jobs=(SCHEMA_JOB, ROUND_JOB),
+        scheduler_state="UPDATE_FAILED",
+        scheduler_cadence=PLACEHOLDER_CADENCE,
+        update_keeps_update_failed=True,
+    )
+
+    second_dir = tmp_path / "second"
+    second_dir.mkdir()
+    second_run, _ = _run_pool_jobs(
+        pool_jobs_harness,
+        second_dir,
+        mode="dark",
+        state_dir=state_dir,
+        update_keeps_update_failed=True,
+    )
+
+    for run in (first_run, second_run):
+        assert run.returncode == 1
+        sched_calls = _gcloud_calls(run, "scheduler", "jobs")
+        assert [call[5] for call in sched_calls] == [
+            "describe",
+            "update",
+            "describe",
+            "describe",
+            "describe",
+        ]
+        assert _flag_value(sched_calls[1], "--schedule") == PLACEHOLDER_CADENCE
+        assert not any(REAL_CADENCE in arg for call in run.calls for arg in call)
+        assert _read_fake_scheduler(state_dir) == ("UPDATE_FAILED", PLACEHOLDER_CADENCE)
+        error_lines = [line for line in run.stderr.splitlines() if line.startswith("ERROR:")]
+        assert len(error_lines) == 1, run.stderr
+        assert "UPDATE_FAILED" in error_lines[0]
+        assert expected_delete in error_lines[0]
+        assert "next release will finish" not in run.stdout + run.stderr
+        _assert_no_forbidden_scheduler_actions(run)
+
+
+def test_a6c_placeholder_update_failed_repair_update_call_fails_exits_with_delete(
+    pool_jobs_harness: DeployScriptHarness,
+    tmp_path: Path,
+) -> None:
+    run, state_dir = _run_pool_jobs(
+        pool_jobs_harness,
+        tmp_path,
+        mode="dark",
+        existing_jobs=(SCHEMA_JOB, ROUND_JOB),
+        scheduler_state="UPDATE_FAILED",
+        scheduler_cadence=PLACEHOLDER_CADENCE,
+        update_fail="before-apply",
+    )
+    assert run.returncode == 1
+    sched_calls = _gcloud_calls(run, "scheduler", "jobs")
+    assert [call[5] for call in sched_calls] == ["describe", "update"]
+    assert _flag_value(sched_calls[1], "--schedule") == PLACEHOLDER_CADENCE
+    assert not any(REAL_CADENCE in arg for call in run.calls for arg in call)
+    assert _read_fake_scheduler(state_dir) == ("UPDATE_FAILED", PLACEHOLDER_CADENCE)
+    error_lines = [line for line in run.stderr.splitlines() if line.startswith("ERROR:")]
+    assert len(error_lines) == 1, run.stderr
+    assert "UPDATE_FAILED" in error_lines[0]
+    assert (
+        f"gcloud --project {SYNTHETIC_PROJECT} scheduler jobs delete "
+        f"{ROUND_SCHEDULE} --location=us-central1"
+    ) in error_lines[0]
+    assert "next release will finish" not in run.stdout + run.stderr
+    _assert_no_forbidden_scheduler_actions(run)
+
+
+@pytest.mark.parametrize("initial_state", ["UPDATE_FAILED", "DISABLED"])
+def test_a6d_real_cadence_non_enabled_non_paused_warns_and_leaves_untouched(
+    pool_jobs_harness: DeployScriptHarness,
+    tmp_path: Path,
+    initial_state: str,
+) -> None:
+    run, state_dir = _run_pool_jobs(
+        pool_jobs_harness,
+        tmp_path,
+        mode="1",
+        existing_jobs=(SCHEMA_JOB, ROUND_JOB),
+        scheduler_state=initial_state,
+        scheduler_cadence=REAL_CADENCE,
+    )
+    assert run.returncode == 0, summarise(run)
+    sched_calls = _gcloud_calls(run, "scheduler", "jobs")
+    assert [call[5] for call in sched_calls] == ["describe"]
+    assert _read_fake_scheduler(state_dir) == (initial_state, REAL_CADENCE)
+    warning_lines = [line for line in run.stderr.splitlines() if line.startswith("WARNING:")]
+    assert len(warning_lines) == 1, run.stderr
+    assert initial_state in warning_lines[0]
+    assert "left it as it is" in warning_lines[0]
+    assert (
+        f"gcloud --project {SYNTHETIC_PROJECT} scheduler jobs delete "
+        f"{ROUND_SCHEDULE} --location=us-central1"
+    ) in warning_lines[0]
+    assert "recreates it paused" in warning_lines[0]
+    assert not any(line.startswith(("ERROR:", "CRITICAL:")) for line in run.stderr.splitlines())
+    _assert_no_forbidden_scheduler_actions(run)
+
+
+@pytest.mark.parametrize(
+    "raw_describe",
+    ["ENABLED", "garbled-no-tab", "", "\t* * * * *", "ENABLED\t"],
+    ids=["state-only", "garbled", "empty", "missing-state", "missing-schedule"],
+)
+def test_a6e_unparseable_scheduler_describe_fails_with_describe_command_and_no_promise(
+    pool_jobs_harness: DeployScriptHarness,
+    tmp_path: Path,
+    raw_describe: str,
+) -> None:
+    run, _ = _run_pool_jobs(
+        pool_jobs_harness,
+        tmp_path,
+        mode="dark",
+        existing_jobs=(SCHEMA_JOB, ROUND_JOB),
+        scheduler_describe_raw=raw_describe,
+    )
+    assert run.returncode == 1
+    sched_calls = _gcloud_calls(run, "scheduler", "jobs")
+    assert [call[5] for call in sched_calls] == ["describe"]
+    error_lines = [line for line in run.stderr.splitlines() if line.startswith("ERROR:")]
+    assert len(error_lines) == 1, run.stderr
+    assert "cannot tell the schedule's state" in error_lines[0]
+    assert (
+        f"gcloud --project {SYNTHETIC_PROJECT} scheduler jobs describe "
+        f"{ROUND_SCHEDULE} --location=us-central1 --format='value(state,schedule)'"
+    ) in error_lines[0]
+    assert "next release will finish" not in run.stdout + run.stderr
+    _assert_no_forbidden_scheduler_actions(run)
 
 
 # -- T9 & T10: fail-closed before any mutation -------------------------------------
@@ -1891,6 +2248,30 @@ def test_t4_redaction_replaces_escaped_newlines_cert_lines_and_single_ids(
     assert lines["EMPTY"] == "keep plain text"
 
 
+@pytest.mark.parametrize(
+    "allowed",
+    ["ws-prod,ws-prod-acme,ws", "ws-prod-acme,ws,ws-prod", "ws,ws-prod,ws-prod-acme"],
+    ids=["short-between", "longest-first", "shortest-first"],
+)
+def test_t4_redaction_replaces_the_longer_of_two_ids_before_the_one_it_starts_with(
+    rollout_harness: DeployScriptHarness,
+    allowed: str,
+) -> None:
+    """An id that is the start of another must not leave the rest of the longer one."""
+    script = rollout_harness.write_script(
+        "scripts/deploy/_test_pool_redact_prefix.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/pool_settings.sh"\n'
+        f'POOL_ALLOWED_WORKSPACES="{allowed}"\n'
+        'pool_redact_text "workspace ws-prod-acme rejected; ws-prod refused; ws next"\n',
+    )
+    run = rollout_harness.run(script)
+    assert run.returncode == 0, summarise(run)
+    assert run.calls == [], run.calls
+    assert run.stdout == "workspace [redacted] rejected; [redacted] refused; [redacted] next"
+
+
 _ECHOING_GCLOUD = r"""#!/usr/bin/env bash
 # Fails `run deploy` across a log longer than rollout.sh's 20-line tail, with
 # the raw echoed certificate straddling the last-20-lines cut, plus an
@@ -2256,36 +2637,584 @@ def test_t20_pool_ledger_order_error_alert_reads_the_round_job_and_the_line_the_
     """The one Pool alert reads the round job's log for the line that order_errors counts.
 
     The tick's report folds the drain's order_errors into "failed", so the log
-    line is the only signal that names them. This holds the policy to the job
-    name the release creates and to a line the worker really logs, in both
-    forms: with an instruction in hand and without one.
+    line is the only signal that names them. This holds the policy, parsed as
+    the YAML it is, to the job name the release creates, and holds its pattern
+    to the line the worker really writes: both calls that log it, at the level
+    they log it, under the logger's name and in the format the job configures.
     """
     policy_path = ROOT / "scripts" / "deploy" / "gateway-alerts" / "pool-ledger-order-error.yaml"
-    policy_text = policy_path.read_text(encoding="utf-8")
-    assert re.search(r'^displayName: "TR Pool: ledger order error"$', policy_text, flags=re.M)
-    filters = re.findall(r"^\s*filter: '([^']+)'$", policy_text, flags=re.M)
-    assert len(filters) == 1, filters
+    policy = yaml.safe_load(policy_path.read_text(encoding="utf-8"))
+    assert policy["displayName"] == "TR Pool: ledger order error"
+    assert policy["enabled"] is True
+    assert policy["combiner"] == "OR"
+    assert policy["alertStrategy"] == {
+        "notificationRateLimit": {"period": "1800s"},
+        "autoClose": "1800s",
+    }
+    conditions = policy["conditions"]
+    assert len(conditions) == 1, conditions
+    assert set(conditions[0]) == {"displayName", "conditionMatchedLog"}, conditions[0]
+    assert set(conditions[0]["conditionMatchedLog"]) == {"filter"}, conditions[0]
+    log_filter = conditions[0]["conditionMatchedLog"]["filter"]
+
     settings_text = (ROOT / POOL_SETTINGS_SCRIPT).read_text(encoding="utf-8")
     round_job = re.search(r'^POOL_ROUND_JOB_NAME="([a-z0-9-]+)"$', settings_text, flags=re.M)
     assert round_job is not None
     assert round_job.group(1) == ROUND_JOB
-    assert filters[0] == (
+    before_pattern = (
         'resource.type = "cloud_run_job" AND '
         f'resource.labels.job_name = "{round_job.group(1)}" AND '
-        'textPayload =~ "^ERROR[: ]trusted_router\\.token_auction\\.ledger[: ]auction_ledger\\.order_error "'
+        'textPayload =~ "'
     )
-    # The pattern names the module that logs the line.
-    assert (TOKEN_AUCTION_DIR / "ledger.py").is_file()
-    assert 'logger = logging.getLogger(__name__)' in (TOKEN_AUCTION_DIR / "ledger.py").read_text(encoding="utf-8")
-    assert re.search(
-        r"^alertStrategy:\n  notificationRateLimit:\n    period: 1800s\n  autoClose: 1800s$",
-        policy_text,
-        flags=re.M,
-    )
+    assert log_filter.startswith(before_pattern), log_filter
+    assert log_filter.endswith('"'), log_filter
+    pattern = log_filter[len(before_pattern) : -1]
+    assert pattern == "^ERROR[: ]trusted_router\\.token_auction\\.ledger[: ]auction_ledger\\.order_error "
 
-    ledger_text = (TOKEN_AUCTION_DIR / "ledger.py").read_text(encoding="utf-8")
-    logged = re.findall(r'"(auction_ledger\.order_error [^"]*)"', ledger_text)
-    assert len(logged) == 2, logged
-    assert sum("kind=%s" in line for line in logged) == 1, logged
+    # The calls that write the line, read from the source as calls: a string
+    # that merely sits in the file (a comment, a docstring) is not one, and a
+    # call at another level writes another line.
+    ledger_path = TOKEN_AUCTION_DIR / "ledger.py"
+    ledger_text = ledger_path.read_text(encoding="utf-8")
+    assert "logger = logging.getLogger(__name__)" in ledger_text
+    logger_name = ".".join(ledger_path.relative_to(ROOT / "src").with_suffix("").parts)
+    logged: list[tuple[str, str]] = []
+    for node in ast.walk(ast.parse(ledger_text)):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.args):
+            continue
+        first = node.args[0]
+        if not (isinstance(first, ast.Constant) and isinstance(first.value, str)):
+            continue
+        if not first.value.startswith("auction_ledger.order_error"):
+            continue
+        assert ast.unparse(node.func.value) == "logger", ast.unparse(node.func)
+        logged.append((node.func.attr, first.value))
+    assert [level for level, _ in logged] == ["error", "error"], logged
+    assert sum("kind=%s" in message for _, message in logged) == 1, logged
     assert "counts.add_order_error()" in ledger_text
     assert "order_errors" in ledger_text
+
+    # The round job configures the standard library's default line (level,
+    # logger, message) at INFO. Another format, such as JSON, would move the
+    # line out of textPayload, and the pattern would read nothing.
+    tick_text = (TOKEN_AUCTION_DIR / "tick_cli.py").read_text(encoding="utf-8")
+    configured = [
+        ast.unparse(node)
+        for node in ast.walk(ast.parse(tick_text))
+        if isinstance(node, ast.Call) and ast.unparse(node.func).startswith("logging.")
+        and ast.unparse(node.func) != "logging.getLogger"
+    ]
+    assert configured == ["logging.basicConfig(level=logging.INFO)"], configured
+
+    formatter = logging.Formatter(logging.BASIC_FORMAT)
+    for level, message in logged:
+        arguments = tuple(7 if spec == "%d" else "x" for spec in re.findall(r"%[sd]", message))
+        written = formatter.format(
+            logging.LogRecord(logger_name, getattr(logging, level.upper()), __file__, 0, message, arguments, None)
+        )
+        assert re.search(pattern, written), written
+        quieter = formatter.format(
+            logging.LogRecord(logger_name, logging.WARNING, __file__, 0, message, arguments, None)
+        )
+        assert not re.search(pattern, quieter), quieter
+
+
+# -- F-B (B4): gcloud HTTP logging (CLOUDSDK_CORE_LOG_HTTP) ------------------------
+
+
+_HTTP_LOGGING_GCLOUD_WRAPPER = r"""#!/usr/bin/env python3
+import fcntl
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+
+def strip_global_project(argv: list[str]) -> list[str]:
+    out: list[str] = []
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg == "--project" and idx + 1 < len(argv):
+            idx += 2
+            continue
+        if arg.startswith("--project="):
+            idx += 1
+            continue
+        out.append(arg)
+        idx += 1
+    return out
+
+
+def option_value(argv: list[str], name: str) -> str | None:
+    prefix = f"{name}="
+    for idx, arg in enumerate(argv):
+        if arg.startswith(prefix):
+            return arg[len(prefix):]
+        if arg == name and idx + 1 < len(argv):
+            return argv[idx + 1]
+    return None
+
+
+def main() -> int:
+    raw_argv = sys.argv[1:]
+    args = strip_global_project(raw_argv)
+    log_http_raw = os.environ.get("CLOUDSDK_CORE_LOG_HTTP")
+    http_log = (log_http_raw or "").lower() in {"true", "1"}
+
+    env_log = os.environ.get("POOL_FAKE_ENV_LOG")
+    if env_log:
+        parts = [
+            "UNSET" if log_http_raw is None else log_http_raw,
+            "gcloud",
+            *[arg.replace("\n", "\\n").replace("\t", "\\t") for arg in args],
+        ]
+        with open(env_log, "a", encoding="utf-8") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            handle.write("\t".join(parts) + "\n")
+            handle.flush()
+
+    state_dir_raw = os.environ.get("POOL_FAKE_STATE_DIR")
+    state_dir = Path(state_dir_raw) if state_dir_raw else None
+    if state_dir is not None:
+        state_dir.mkdir(parents=True, exist_ok=True)
+
+    generic = Path(__file__).resolve().parent / "generic" / "gcloud"
+    proc = subprocess.run(
+        [str(generic), *raw_argv],
+        stdin=sys.stdin,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+
+    if args[:2] == ["run", "deploy"] and state_dir is not None:
+        env_arg = option_value(args, "--set-env-vars")
+        region = option_value(args, "--region") or "default"
+        if env_arg:
+            (state_dir / f"service.{region}.env").write_text(env_arg, encoding="utf-8")
+    elif (
+        args[:3] in (["run", "jobs", "create"], ["run", "jobs", "update"], ["run", "jobs", "deploy"])
+        and state_dir is not None
+        and len(args) >= 4
+    ):
+        env_arg = option_value(args, "--set-env-vars")
+        if env_arg:
+            (state_dir / f"job.{args[3]}.env").write_text(env_arg, encoding="utf-8")
+
+    if http_log:
+        print(f"HTTP-LOGGING-ON: gcloud {' '.join(args[:4])}", file=sys.stderr)
+        if args[:3] == ["sql", "instances", "describe"] and proc.stdout:
+            print(f"HTTP-LOGGING-ON body: {proc.stdout}", file=sys.stderr)
+        elif args[:3] == ["run", "services", "describe"]:
+            region = option_value(args, "--region") or "default"
+            service_env = ""
+            if state_dir is not None and (state_dir / f"service.{region}.env").is_file():
+                service_env = (state_dir / f"service.{region}.env").read_text(encoding="utf-8")
+            elif os.environ.get("POOL_FAKE_SERVICE_POOL_ENV"):
+                service_env = os.environ["POOL_FAKE_SERVICE_POOL_ENV"]
+            body = proc.stdout.strip()
+            if service_env:
+                body = f"{body} {service_env}".strip()
+            if body:
+                print(f"HTTP-LOGGING-ON body: {body}", file=sys.stderr)
+        elif args[:3] == ["run", "jobs", "describe"]:
+            job_env = ""
+            if state_dir is not None and len(args) >= 4 and (state_dir / f"job.{args[3]}.env").is_file():
+                job_env = (state_dir / f"job.{args[3]}.env").read_text(encoding="utf-8")
+            elif os.environ.get("POOL_FAKE_JOB_ENV"):
+                job_env = os.environ["POOL_FAKE_JOB_ENV"]
+            if job_env:
+                print(f"HTTP-LOGGING-ON body: {job_env}", file=sys.stderr)
+        elif args[:2] == ["run", "deploy"] or args[:3] in (
+            ["run", "jobs", "deploy"],
+            ["run", "jobs", "create"],
+            ["run", "jobs", "update"],
+        ):
+            env_arg = option_value(args, "--set-env-vars") or ""
+            if env_arg:
+                print(f"HTTP-LOGGING-ON body: {env_arg}", file=sys.stderr)
+
+    if proc.stdout:
+        sys.stdout.write(proc.stdout)
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+    return proc.returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"""
+
+
+@pytest.fixture(scope="module")
+def rollout_http_logging_harness(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> DeployScriptHarness:
+    harness = DeployScriptHarness(tmp_path_factory.mktemp("pool-rollout-http-log"))
+    generic_dir = harness.bin / "generic"
+    generic_dir.mkdir()
+    (harness.bin / "gcloud").rename(generic_dir / "gcloud")
+    wrapper = harness.bin / "gcloud"
+    wrapper.write_text(_HTTP_LOGGING_GCLOUD_WRAPPER, encoding="utf-8")
+    wrapper.chmod(0o755)
+    return harness
+
+
+def _assert_no_pool_values_leaked(text: str, workspace_ids: tuple[str, ...] = ()) -> None:
+    assert SYNTHETIC_HOST not in text
+    assert SYNTHETIC_DSN not in text
+    assert SYNTHETIC_CA_PEM not in text
+    for cert_line in _cert_lines(SYNTHETIC_CA_PEM):
+        assert cert_line not in text
+    for workspace_id in workspace_ids:
+        assert workspace_id not in text
+
+
+@pytest.mark.parametrize("log_http", ["true", "TRUE", "True", "1"])
+def test_b4_fakes_emit_marker_and_pool_values_when_http_logging_is_on(
+    pool_jobs_harness: DeployScriptHarness,
+    rollout_http_logging_harness: DeployScriptHarness,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    log_http: str,
+) -> None:
+    """Prove both fakes really emit the marker and response bodies when CLOUDSDK_CORE_LOG_HTTP is on."""
+    state_dir = tmp_path / "state"
+    _seed_fake_state(state_dir, existing_jobs=(SCHEMA_JOB,))
+    doc_file = _write_instance_doc_file(tmp_path, None)
+    pool_env = f"^|^TR_AUCTION_DATABASE_URL={SYNTHETIC_DSN}|TR_AUCTION_ALLOWED_WORKSPACES=ws-alpha"
+
+    probe = pool_jobs_harness.write_script(
+        "scripts/deploy/_test_http_log_probe.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        "gcloud --project quill-cloud-proxy sql instances describe exchange-pg --format=json >/dev/null\n"
+        f"gcloud --project quill-cloud-proxy run jobs describe {SCHEMA_JOB} --region us-central1 >/dev/null\n"
+        f"gcloud --project quill-cloud-proxy run jobs update {SCHEMA_JOB} --region us-central1 --set-env-vars \"$TEST_POOL_ENV\" >/dev/null\n"
+        "gcloud --project quill-cloud-proxy run deploy trusted-router --region us-central1 --set-env-vars \"$TEST_POOL_ENV\" >/dev/null\n",
+    )
+    run = pool_jobs_harness.run(
+        probe,
+        extra_env={
+            "CLOUDSDK_CORE_LOG_HTTP": log_http,
+            "POOL_FAKE_STATE_DIR": str(state_dir),
+            "POOL_FAKE_SQL_DOC_FILE": str(doc_file),
+            "POOL_FAKE_JOB_ENV": pool_env,
+            "TEST_POOL_ENV": pool_env,
+        },
+    )
+    assert run.returncode == 0, summarise(run)
+    assert "HTTP-LOGGING-ON" in run.stderr
+    assert SYNTHETIC_HOST in run.stderr
+    assert SYNTHETIC_DSN in run.stderr
+    assert "ws-alpha" in run.stderr
+
+    _with_rollout_sql_fixture(monkeypatch)
+    rollout_probe = rollout_http_logging_harness.write_script(
+        "scripts/deploy/_test_rollout_http_log_probe.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        "gcloud --project quill-cloud-proxy run services describe trusted-router --region us-central1 --format=json >/dev/null\n"
+        "gcloud --project quill-cloud-proxy run deploy trusted-router --region us-central1 --set-env-vars \"$TEST_POOL_ENV\" >/dev/null\n",
+    )
+    rollout_run = rollout_http_logging_harness.run(
+        rollout_probe,
+        extra_env={
+            "CLOUDSDK_CORE_LOG_HTTP": log_http,
+            "POOL_FAKE_STATE_DIR": str(tmp_path / "rollout-state"),
+            "POOL_FAKE_SERVICE_POOL_ENV": pool_env,
+            "TEST_POOL_ENV": pool_env,
+        },
+    )
+    assert rollout_run.returncode == 0, summarise(rollout_run)
+    assert "HTTP-LOGGING-ON" in rollout_run.stderr
+    assert SYNTHETIC_DSN in rollout_run.stderr
+    assert "ws-alpha" in rollout_run.stderr
+
+
+@pytest.mark.parametrize("log_http", ["true", "TRUE", "1"])
+def test_b4a_preflight_and_jobs_armed_disable_gcloud_http_logging(
+    pool_jobs_harness: DeployScriptHarness,
+    tmp_path: Path,
+    log_http: str,
+) -> None:
+    for label, mode, allow_list in (
+        ("preflight-dark", "dark", None),
+        ("preflight-live", "1", "ws-alpha,ws-beta"),
+    ):
+        case_dir = tmp_path / label
+        case_dir.mkdir()
+        env_log = case_dir / "env.log"
+        run = _run_pool_preflight(
+            pool_jobs_harness,
+            case_dir,
+            mode=mode,
+            allow_list=allow_list,
+            log_http=log_http,
+            env_log_file=env_log,
+        )
+        assert run.returncode == 0, summarise(run)
+        combined = run.stdout + run.stderr
+        assert "HTTP-LOGGING-ON" not in combined, combined
+        _assert_no_pool_values_leaked(combined, ("ws-alpha", "ws-beta"))
+        entries = _read_env_log(env_log)
+        assert len(entries) == 2, entries
+        assert all(value == "false" for value, _ in entries), entries
+
+    seeded_job_env = (
+        f"^|^TR_AUCTION_DATABASE_URL={SYNTHETIC_DSN}"
+        f"|TR_AUCTION_DATABASE_CA_PEM={SYNTHETIC_CA_PEM}"
+    )
+    for label, mode, existing in (
+        ("jobs-dark-create", "dark", ()),
+        ("jobs-live-update", "1", (SCHEMA_JOB, ROUND_JOB)),
+    ):
+        case_dir = tmp_path / label
+        case_dir.mkdir()
+        env_log = case_dir / "env.log"
+        run, _ = _run_pool_jobs(
+            pool_jobs_harness,
+            case_dir,
+            mode=mode,
+            existing_jobs=existing,
+            scheduler_state="PAUSED" if existing else None,
+            scheduler_cadence=REAL_CADENCE if existing else None,
+            log_http=log_http,
+            env_log_file=env_log,
+            seeded_job_env=seeded_job_env,
+        )
+        assert run.returncode == 0, summarise(run)
+        combined = run.stdout + run.stderr
+        assert "HTTP-LOGGING-ON" not in combined, combined
+        _assert_no_pool_values_leaked(combined)
+        entries = _read_env_log(env_log)
+        assert entries, summarise(run)
+        assert all(value == "false" for value, _ in entries), entries
+
+
+@pytest.mark.parametrize(
+    ("mode", "allow_list"),
+    [("dark", None), ("1", "ws-alpha,ws-beta")],
+    ids=["dark", "live-list"],
+)
+def test_b4a_rollout_armed_disables_gcloud_http_logging_after_pool_block(
+    rollout_http_logging_harness: DeployScriptHarness,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    allow_list: str | None,
+) -> None:
+    """In rollout.sh, exactly one gcloud call precedes the Pool block: projects describe from _lib.sh."""
+    _with_rollout_sql_fixture(monkeypatch)
+    env_log = tmp_path / "env.log"
+    state_dir = tmp_path / "state"
+    seeded_service_env = (
+        f"^|^TR_AUCTION_DATABASE_URL={SYNTHETIC_DSN}"
+        f"|TR_AUCTION_DATABASE_CA_PEM={SYNTHETIC_CA_PEM}"
+        "|TR_AUCTION_ALLOWED_WORKSPACES=ws-alpha,ws-beta"
+    )
+    extra_env = {
+        "TR_DEPLOY_TARGET_REGIONS": "us-central1,us-east4",
+        "TR_POOL_DEPLOY": mode,
+        "CLOUDSDK_CORE_LOG_HTTP": "true",
+        "POOL_FAKE_ENV_LOG": str(env_log),
+        "POOL_FAKE_STATE_DIR": str(state_dir),
+        "POOL_FAKE_SERVICE_POOL_ENV": seeded_service_env,
+    }
+    if allow_list is not None:
+        extra_env["TR_AUCTION_ALLOWED_WORKSPACES"] = allow_list
+
+    run = rollout_http_logging_harness.run(ROLLOUT_SCRIPT, extra_env=extra_env)
+    assert run.returncode == 0, summarise(run)
+
+    entries = _read_env_log(env_log)
+    assert len(entries) >= 2, entries
+    # The sole gcloud call before rollout.sh's Pool block is `projects describe`
+    # executed when rollout.sh sources scripts/deploy/_lib.sh.
+    pre_pool_value, pre_pool_cmd = entries[0]
+    assert pre_pool_cmd[:3] == ["gcloud", "projects", "describe"], entries[0]
+    assert pre_pool_value == "true"
+
+    # The Pool block begins with `sql instances describe` and every call from
+    # that point through deploy, ingress read-back, and warm runs with
+    # CLOUDSDK_CORE_LOG_HTTP=false.
+    post_pool_entries = entries[1:]
+    assert post_pool_entries[0][1][:4] == ["gcloud", "sql", "instances", "describe"], post_pool_entries[0]
+    assert all(value == "false" for value, _ in post_pool_entries), post_pool_entries
+
+    combined = run.stdout + run.stderr
+    marker_lines = [line for line in combined.splitlines() if "HTTP-LOGGING-ON" in line]
+    assert len(marker_lines) == 1, marker_lines
+    assert "projects describe" in marker_lines[0], marker_lines
+    _assert_no_pool_values_leaked(combined, ("ws-alpha", "ws-beta"))
+
+
+def test_b4b_off_scripts_leave_gcloud_http_logging_untouched(
+    pool_jobs_harness: DeployScriptHarness,
+    rollout_http_logging_harness: DeployScriptHarness,
+    tmp_path: Path,
+) -> None:
+    # pool_preflight.sh and pool_jobs.sh make zero cloud calls when Pool is off.
+    for label, mode in (("unset", None), ("zero", "0")):
+        pre_dir = tmp_path / f"preflight-{label}"
+        pre_dir.mkdir()
+        pre_env_log = pre_dir / "env.log"
+        pre_run = _run_pool_preflight(
+            pool_jobs_harness,
+            pre_dir,
+            mode=mode,
+            log_http="true",
+            env_log_file=pre_env_log,
+        )
+        assert pre_run.returncode == 0, summarise(pre_run)
+        assert pre_run.calls == []
+        assert _read_env_log(pre_env_log) == []
+        assert "HTTP-LOGGING-ON" not in pre_run.stdout + pre_run.stderr
+
+        jobs_dir = tmp_path / f"jobs-{label}"
+        jobs_dir.mkdir()
+        jobs_env_log = jobs_dir / "env.log"
+        jobs_run, _ = _run_pool_jobs(
+            pool_jobs_harness,
+            jobs_dir,
+            mode=mode,
+            log_http="true",
+            env_log_file=jobs_env_log,
+        )
+        assert jobs_run.returncode == 0, summarise(jobs_run)
+        assert jobs_run.calls == []
+        assert _read_env_log(jobs_env_log) == []
+        assert "HTTP-LOGGING-ON" not in jobs_run.stdout + jobs_run.stderr
+
+    # Baseline rollout.sh run with Pool unset and CLOUDSDK_CORE_LOG_HTTP unset.
+    base_env = {"TR_DEPLOY_TARGET_REGIONS": "us-central1,us-east4"}
+    base_env_log = tmp_path / "rollout-base-env.log"
+    base_run = rollout_http_logging_harness.run(
+        ROLLOUT_SCRIPT,
+        extra_env={**base_env, "POOL_FAKE_ENV_LOG": str(base_env_log)},
+    )
+    assert base_run.returncode == 0, summarise(base_run)
+    assert "HTTP-LOGGING-ON" not in base_run.stdout + base_run.stderr
+    assert all(value == "UNSET" for value, _ in _read_env_log(base_env_log))
+
+    # With Pool off (unset and 0) and CLOUDSDK_CORE_LOG_HTTP=true, rollout.sh
+    # passes CLOUDSDK_CORE_LOG_HTTP=true untouched to every gcloud call (both
+    # before and after the Pool block). Note: scripts/deploy/_active_revision.sh
+    # merges `2>&1` on `run services describe --format=json` before json.load(),
+    # so any gcloud stderr (including HTTP logging) stops rollout.sh at
+    # active_revision_json on the off path just as it would without Pool.
+    def _strip_tmp(call: list[str]) -> list[str]:
+        return [re.sub(r"/run-\d+/tmp/tr-[^/]+/", "/run-N/tmp/tr-TMP/", arg) for arg in call]
+
+    http_runs: list[tuple[HarnessRun, list[tuple[str, list[str]]]]] = []
+    for label, extra_mode in (("unset", {}), ("zero", {"TR_POOL_DEPLOY": "0"})):
+        env_log = tmp_path / f"rollout-http-{label}.log"
+        run = rollout_http_logging_harness.run(
+            ROLLOUT_SCRIPT,
+            extra_env={
+                **base_env,
+                **extra_mode,
+                "CLOUDSDK_CORE_LOG_HTTP": "true",
+                "POOL_FAKE_ENV_LOG": str(env_log),
+            },
+        )
+        entries = [(val, _strip_tmp(cmd)) for val, cmd in _read_env_log(env_log)]
+        assert entries, summarise(run)
+        assert all(value == "true" for value, _ in entries), entries
+        assert any(cmd[:3] == ["gcloud", "secrets", "list"] for _, cmd in entries), entries
+        marker_lines = [line for line in run.stderr.splitlines() if "HTTP-LOGGING-ON" in line]
+        assert any("projects describe" in line for line in marker_lines), marker_lines
+        assert any("secrets list" in line for line in marker_lines), marker_lines
+        assert any("spanner databases execute-sql" in line for line in marker_lines), marker_lines
+        norm_http_calls = [_strip_tmp(call) for call in run.calls]
+        norm_base_prefix = [_strip_tmp(call) for call in base_run.calls[: len(run.calls)]]
+        assert norm_http_calls == norm_base_prefix
+        http_runs.append((run, entries))
+
+    assert http_runs[0][0].returncode == http_runs[1][0].returncode
+    assert [_strip_tmp(c) for c in http_runs[0][0].calls] == [_strip_tmp(c) for c in http_runs[1][0].calls]
+    assert http_runs[0][1] == http_runs[1][1]
+
+    # Across a complete exit-0 off-path rollout (with a non-truthy caller value
+    # that does not emit stderr into _active_revision.sh's `2>&1`), the variable
+    # still reaches every gcloud call untouched and recorded calls are identical
+    # to the run without the variable.
+    for label, extra_mode in (("unset", {}), ("zero", {"TR_POOL_DEPLOY": "0"})):
+        env_log = tmp_path / f"rollout-passthrough-{label}.log"
+        run = rollout_http_logging_harness.run(
+            ROLLOUT_SCRIPT,
+            extra_env={
+                **base_env,
+                **extra_mode,
+                "CLOUDSDK_CORE_LOG_HTTP": "caller-preserved",
+                "POOL_FAKE_ENV_LOG": str(env_log),
+            },
+        )
+        assert run.returncode == 0, summarise(run)
+        entries = _read_env_log(env_log)
+        assert entries, summarise(run)
+        assert all(value == "caller-preserved" for value, _ in entries), entries
+        assert _normalize_rollout_calls(run.calls) == _normalize_rollout_calls(base_run.calls)
+
+
+@pytest.mark.parametrize(
+    ("initial_http", "pool_mode"),
+    [
+        (None, None),
+        ("true", None),
+        ("true", "dark"),
+        ("1", "1"),
+        ("false", "0"),
+    ],
+    ids=["unset-unset", "true-unset", "true-dark", "one-live", "false-zero"],
+)
+def test_b4c_sourcing_pool_settings_alone_does_not_change_http_logging(
+    rollout_harness: DeployScriptHarness,
+    initial_http: str | None,
+    pool_mode: str | None,
+) -> None:
+    script = rollout_harness.write_script(
+        "scripts/deploy/_test_source_pool_settings_http.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/pool_settings.sh"\n'
+        'if [ "${CLOUDSDK_CORE_LOG_HTTP+set}" = "set" ]; then\n'
+        '  printf "SET:%s\\n" "$CLOUDSDK_CORE_LOG_HTTP"\n'
+        "else\n"
+        '  printf "UNSET\\n"\n'
+        "fi\n",
+    )
+    extra_env: dict[str, str] = {}
+    if initial_http is not None:
+        extra_env["CLOUDSDK_CORE_LOG_HTTP"] = initial_http
+    if pool_mode is not None:
+        extra_env["TR_POOL_DEPLOY"] = pool_mode
+    run = rollout_harness.run(script, extra_env=extra_env or None)
+    assert run.returncode == 0, summarise(run)
+    assert run.calls == []
+    assert run.stderr == ""
+    expected = "UNSET\n" if initial_http is None else f"SET:{initial_http}\n"
+    assert run.stdout == expected
+
+    # Calling the helper prints nothing and exports CLOUDSDK_CORE_LOG_HTTP=false
+    # for child processes.
+    helper_script = rollout_harness.write_script(
+        "scripts/deploy/_test_disable_http_helper.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/pool_settings.sh"\n'
+        'helper_out="$(pool_disable_gcloud_http_logging 2>&1)"\n'
+        '[ -z "$helper_out" ] || { printf "UNEXPECTED_OUTPUT:%s\\n" "$helper_out" >&2; exit 1; }\n'
+        "pool_disable_gcloud_http_logging\n"
+        'python3 -c \'import os; print(os.environ.get("CLOUDSDK_CORE_LOG_HTTP", "UNSET"))\'\n',
+    )
+    helper_run = rollout_harness.run(
+        helper_script,
+        extra_env={"CLOUDSDK_CORE_LOG_HTTP": "true"},
+    )
+    assert helper_run.returncode == 0, summarise(helper_run)
+    assert helper_run.calls == []
+    assert helper_run.stderr == ""
+    assert helper_run.stdout == "false\n"

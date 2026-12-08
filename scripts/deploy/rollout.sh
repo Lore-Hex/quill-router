@@ -73,6 +73,7 @@ if ! POOL_DEPLOY_MODE="$(pool_deploy_mode)"; then
   exit 1
 fi
 if [ "$POOL_DEPLOY_MODE" != "off" ]; then
+  pool_disable_gcloud_http_logging
   pool_resolve_allow_list "$POOL_DEPLOY_MODE" || exit 1
   pool_resolve_database || exit 1
 fi

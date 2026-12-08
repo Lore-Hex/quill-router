@@ -18,6 +18,8 @@ if [ "$POOL_DEPLOY_MODE" = "off" ]; then
   exit 0
 fi
 
+pool_disable_gcloud_http_logging
+
 # Source the shared deploy library only once opt-in is confirmed; _lib.sh
 # resolves PROJECT_NUMBER via gcloud when sourced.
 # shellcheck source=scripts/deploy/_lib.sh
@@ -139,6 +141,10 @@ gc run jobs add-iam-policy-binding "$POOL_ROUND_JOB_NAME" \
 POOL_PLACEHOLDER_SCHEDULE="0 0 1 1 *"
 POOL_REAL_SCHEDULE="* * * * *"
 
+describe_scheduler_cmd="gcloud --project ${PROJECT_ID} scheduler jobs describe ${POOL_ROUND_SCHEDULER_NAME} --location=${TR_POOL_REGION} --format='value(state,schedule)'"
+pause_scheduler_cmd="gcloud --project ${PROJECT_ID} scheduler jobs pause ${POOL_ROUND_SCHEDULER_NAME} --location=${TR_POOL_REGION}"
+delete_scheduler_cmd="gcloud --project ${PROJECT_ID} scheduler jobs delete ${POOL_ROUND_SCHEDULER_NAME} --location=${TR_POOL_REGION}"
+
 scheduler_uri="https://${TR_POOL_REGION}-run.googleapis.com/apis/run.googleapis.com/v1/namespaces/${PROJECT_ID}/jobs/${POOL_ROUND_JOB_NAME}:run"
 scheduler_common=(
   --location="$TR_POOL_REGION"
@@ -157,13 +163,19 @@ SCHEDULER_SCHEDULE=""
 parse_scheduler_describe() {
   local raw="$1"
   local tab=$'\t'
-  if [[ "$raw" != *"$tab"* ]]; then
+  local nl=$'\n'
+  if [[ "$raw" == *"$nl"* ]] || [[ "$raw" != *"$tab"* ]]; then
     SCHEDULER_STATE=""
     SCHEDULER_SCHEDULE=""
     return 1
   fi
   SCHEDULER_STATE="${raw%%"$tab"*}"
   SCHEDULER_SCHEDULE="${raw#*"$tab"}"
+  if [ -z "$SCHEDULER_STATE" ] || [ -z "$SCHEDULER_SCHEDULE" ]; then
+    SCHEDULER_STATE=""
+    SCHEDULER_SCHEDULE=""
+    return 1
+  fi
   return 0
 }
 
@@ -183,6 +195,33 @@ wait_scheduler_paused() {
       sleep 4
     fi
   done
+  return 1
+}
+
+read_scheduler_after_repair() {
+  local attempt output
+  local seen_state=""
+  local seen_schedule=""
+  for attempt in 1 2 3; do
+    if output="$(gc scheduler jobs describe "$POOL_ROUND_SCHEDULER_NAME" \
+        --location="$TR_POOL_REGION" \
+        --format='value(state,schedule)' 2>/dev/null)" \
+        && parse_scheduler_describe "$output"; then
+      seen_state="$SCHEDULER_STATE"
+      seen_schedule="$SCHEDULER_SCHEDULE"
+      if [ "$SCHEDULER_SCHEDULE" = "$POOL_PLACEHOLDER_SCHEDULE" ] \
+          && { [ "$SCHEDULER_STATE" = "ENABLED" ] || [ "$SCHEDULER_STATE" = "PAUSED" ]; }; then
+        return 0
+      fi
+    fi
+    if [ "$attempt" -eq 1 ]; then
+      sleep 2
+    elif [ "$attempt" -eq 2 ]; then
+      sleep 4
+    fi
+  done
+  SCHEDULER_STATE="$seen_state"
+  SCHEDULER_SCHEDULE="$seen_schedule"
   return 1
 }
 
@@ -225,7 +264,7 @@ fail_after_unconfirmed_scheduler_update() {
     exit 1
   fi
 
-  echo "CRITICAL: ${what_failed} for Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} in ${TR_POOL_REGION}; the schedule may be RUNNING without the operator having started it. Check it with: gcloud --project ${PROJECT_ID} scheduler jobs describe ${POOL_ROUND_SCHEDULER_NAME} --location=${TR_POOL_REGION} --format='value(state,schedule)' and pause it with: gcloud --project ${PROJECT_ID} scheduler jobs pause ${POOL_ROUND_SCHEDULER_NAME} --location=${TR_POOL_REGION}" >&2
+  echo "CRITICAL: ${what_failed} for Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} in ${TR_POOL_REGION}; the schedule may be RUNNING without the operator having started it. Check it with: ${describe_scheduler_cmd} and pause it with: ${pause_scheduler_cmd}; if pause is refused, delete it with: ${delete_scheduler_cmd} and the next release creates it again, paused." >&2
   exit 1
 }
 
@@ -269,8 +308,51 @@ finish_scheduler_creation() {
     return 0
   fi
 
-  echo "CRITICAL: Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} may be RUNNING without the operator having started it. Pause it immediately with: gcloud --project ${PROJECT_ID} scheduler jobs pause ${POOL_ROUND_SCHEDULER_NAME} --location=${TR_POOL_REGION}" >&2
+  echo "CRITICAL: Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} may be RUNNING without the operator having started it. Pause it immediately with: ${pause_scheduler_cmd}; if pause is refused, delete it with: ${delete_scheduler_cmd} and the next release creates it again, paused." >&2
   exit 1
+}
+
+# A schedule at the placeholder cadence in a state other than ENABLED or PAUSED
+# (for example UPDATE_FAILED or DISABLED) cannot be paused directly: Cloud
+# Scheduler refuses `pause` with FAILED_PRECONDITION for any state except
+# ENABLED. Retry the update at the placeholder cadence (never the every-minute
+# cadence while the state is not known to be PAUSED) so UPDATE_FAILED can
+# recover to ENABLED; if that does not leave it ENABLED or PAUSED at the
+# placeholder cadence, fail with the delete recovery command.
+repair_placeholder_schedule() {
+  local initial_state="$1"
+
+  log "Pool round schedule ${POOL_ROUND_SCHEDULER_NAME} is ${initial_state} at placeholder cadence; retrying update at placeholder cadence"
+  if ! gc scheduler jobs update http "$POOL_ROUND_SCHEDULER_NAME" \
+      --schedule="$POOL_PLACEHOLDER_SCHEDULE" \
+      "${scheduler_common[@]}" >/dev/null 2>&1; then
+    echo "ERROR: Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} in ${TR_POOL_REGION} was ${initial_state} at placeholder cadence and the repair update failed. Delete it with: ${delete_scheduler_cmd}; after which the next release creates it again, paused." >&2
+    exit 1
+  fi
+
+  if ! read_scheduler_after_repair; then
+    if [ -z "$SCHEDULER_STATE" ]; then
+      echo "ERROR: could not read back Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} in ${TR_POOL_REGION} after attempting to repair state ${initial_state} at placeholder cadence. Delete it with: ${delete_scheduler_cmd}; after which the next release creates it again, paused." >&2
+    elif [ "$SCHEDULER_SCHEDULE" != "$POOL_PLACEHOLDER_SCHEDULE" ]; then
+      echo "ERROR: Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} in ${TR_POOL_REGION} is ${SCHEDULER_STATE} with cadence '${SCHEDULER_SCHEDULE}' instead of placeholder (${POOL_PLACEHOLDER_SCHEDULE}) after repair. Delete it with: ${delete_scheduler_cmd}; after which the next release creates it again, paused." >&2
+    else
+      echo "ERROR: Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} in ${TR_POOL_REGION} is still ${SCHEDULER_STATE} after repairing at placeholder cadence. Delete it with: ${delete_scheduler_cmd}; after which the next release creates it again, paused." >&2
+    fi
+    exit 1
+  fi
+
+  case "$SCHEDULER_STATE" in
+    PAUSED)
+      finish_scheduler_creation 0
+      ;;
+    ENABLED)
+      finish_scheduler_creation 1
+      ;;
+    *)
+      echo "ERROR: Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} in ${TR_POOL_REGION} is still ${SCHEDULER_STATE} after repairing at placeholder cadence. Delete it with: ${delete_scheduler_cmd}; after which the next release creates it again, paused." >&2
+      exit 1
+      ;;
+  esac
 }
 
 # Cloud Scheduler cannot create a job directly in PAUSED state, and releases
@@ -282,18 +364,31 @@ if scheduler_describe="$(gc scheduler jobs describe "$POOL_ROUND_SCHEDULER_NAME"
     --location="$TR_POOL_REGION" \
     --format='value(state,schedule)' 2>/dev/null)"; then
   if ! parse_scheduler_describe "$scheduler_describe"; then
-    echo "ERROR: could not parse state and cadence for Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} in ${TR_POOL_REGION}; the next release will finish the creation." >&2
+    echo "ERROR: could not parse state and cadence for Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} in ${TR_POOL_REGION}; the release cannot tell the schedule's state. Inspect it with: ${describe_scheduler_cmd}" >&2
     exit 1
   fi
 
   if [ "$SCHEDULER_SCHEDULE" = "$POOL_PLACEHOLDER_SCHEDULE" ]; then
-    if [ "$SCHEDULER_STATE" = "PAUSED" ]; then
-      finish_scheduler_creation 0
-    else
-      finish_scheduler_creation 1
-    fi
+    case "$SCHEDULER_STATE" in
+      PAUSED)
+        finish_scheduler_creation 0
+        ;;
+      ENABLED)
+        finish_scheduler_creation 1
+        ;;
+      *)
+        repair_placeholder_schedule "$SCHEDULER_STATE"
+        ;;
+    esac
   elif [ "$SCHEDULER_SCHEDULE" = "$POOL_REAL_SCHEDULE" ]; then
-    log "Pool round schedule ${POOL_ROUND_SCHEDULER_NAME} is ${SCHEDULER_STATE}; left as it is"
+    case "$SCHEDULER_STATE" in
+      ENABLED|PAUSED)
+        log "Pool round schedule ${POOL_ROUND_SCHEDULER_NAME} is ${SCHEDULER_STATE}; left as it is"
+        ;;
+      *)
+        echo "WARNING: Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} in ${TR_POOL_REGION} is ${SCHEDULER_STATE}; the release left it as it is. Deleting it with: ${delete_scheduler_cmd} and releasing again recreates it paused." >&2
+        ;;
+    esac
   else
     echo "WARNING: Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} has cadence '${SCHEDULER_SCHEDULE}', not every minute; the release left it as it is. Deleting it and releasing again recreates it paused." >&2
   fi

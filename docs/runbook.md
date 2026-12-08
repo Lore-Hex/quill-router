@@ -2256,6 +2256,26 @@ service's account, the only identity with a login on the exchange:
   run (a retry, an overlap, a run by hand). No setting changes that, and no
   release passes one.
 
+A release creates the schedule in steps, because Cloud Scheduler cannot
+create a job paused: at a once-a-year cadence first (`0 0 1 1 *`), then
+paused, and only then at every minute. A release that could not finish
+says what it left. Usually that is the schedule at the once-a-year cadence,
+and the next release finishes it. Two cases need you:
+
+- The message says the schedule is in a state a release cannot finish
+  (`UPDATE_FAILED`, which a failed update leaves and from which a pause is
+  refused), or it carries a delete command. Delete the schedule; the next
+  release creates it again, paused:
+
+  ```sh
+  gcloud scheduler jobs delete trusted-router-pool-round-every-minute \
+    --project=quill-cloud-proxy --location=us-central1
+  ```
+
+- A line starts with `CRITICAL:`. The schedule may be running every minute
+  without you having resumed it. Pause it with the command under
+  "Stopping" below, and if the pause is refused, delete it as above.
+
 A run that starts late waits for the next minute, and a slow one can run
 into the next, so two executions can be alive at once. Nothing prevents
 that, and it is harmless: a second matcher on a grade is refused by the
@@ -2394,12 +2414,16 @@ role is lent only for the minutes between them.
    database. A database is never emptied and used again: a new book is a
    new database, with an identity of its own. The identity is one row in
    `auction_book_identity`, written by this first run and never changed
-   afterwards. Every ledger event id carries it and the credit ledger
-   remembers event ids for ever, so a book that started again under the
-   same identity would have its first holds and payments answered as
-   already made. A change to `schema.sql` after this first run does NOT
-   reach production by running the job again: it needs its own reviewed
-   step.
+   afterwards. Every ledger event id carries it, which keeps one book's
+   events apart from every other book's, and the credit ledger remembers
+   event ids for ever. A hold and its return are named by the order id,
+   which whoever places the order chooses. So in a book that started again
+   under an identity already used, an order id used before would have its
+   hold and its return answered from what the credit ledger recorded for
+   the earlier book, instead of being applied. (Payments are named by a
+   grant id with a random part and would not collide.) A change to
+   `schema.sql` after this first run does NOT reach production by running
+   the job again: it needs its own reviewed step.
 
 5. Take the role back:
 

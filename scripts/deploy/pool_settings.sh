@@ -43,6 +43,19 @@ pool_deploy_mode() {
   esac
 }
 
+# Switch gcloud HTTP logging off for the calling script's own gcloud calls.
+# Setting the environment variable overrides gcloud's core/log_http property so
+# reads and deploys cannot write Pool's connection string, address, server CA,
+# or workspace ids to standard error.
+#
+# Limit: this covers only the calling script's own gcloud calls (and child
+# processes it spawns) and the environment setting. It does not cover other
+# workflow steps, other workflows, or a release that runs with Pool off while
+# the serving revision still carries Pool's settings.
+pool_disable_gcloud_http_logging() {
+  export CLOUDSDK_CORE_LOG_HTTP=false
+}
+
 # The one-line reason the parser gave for a refusal. Anything else it wrote (a
 # traceback could quote the instance document) is replaced by a fixed text.
 pool_parser_reason() {
@@ -178,14 +191,29 @@ pool_redact_text() {
   fi
 
   if [ -n "$whole_list" ]; then
+    # Longest id first. An id that is the start of another one would
+    # otherwise be replaced inside it and leave the rest of the longer id.
+    local -a workspace_ids=()
     local remaining="${whole_list},"
     local workspace_id=""
+    local longest=0
     while [ -n "$remaining" ]; do
       workspace_id="${remaining%%,*}"
       remaining="${remaining#*,}"
       if [ -n "$workspace_id" ]; then
-        text="${text//"$workspace_id"/[redacted]}"
+        workspace_ids+=("$workspace_id")
+        if [ "${#workspace_id}" -gt "$longest" ]; then
+          longest="${#workspace_id}"
+        fi
       fi
+    done
+    local id_length
+    for ((id_length = longest; id_length > 0; id_length--)); do
+      for workspace_id in ${workspace_ids[@]+"${workspace_ids[@]}"}; do
+        if [ "${#workspace_id}" -eq "$id_length" ]; then
+          text="${text//"$workspace_id"/[redacted]}"
+        fi
+      done
     done
   fi
 
