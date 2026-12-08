@@ -7,6 +7,10 @@ from trusted_router.provider_contracts import provider_model_available_from_gate
 
 @pytest.mark.parametrize("provider,model", [
     ("deepinfra", "qwen/qwen3-reranker-0.6b"),
+    ("elevenlabs", "elevenlabs/eleven-v4"),
+    ("elevenlabs", "elevenlabs/eleven-v4-turbo"),
+    ("elevenlabs", "elevenlabs/eleven-v3-conversational"),
+    ("elevenlabs", "elevenlabs/eleven-flash-v2"),
     ("deepinfra", "qwen/qwen3-reranker-8b"),
     ("deepinfra", "qwen/qwen3-asr-0.6b"),
     ("deepinfra", "qwen/qwen3-asr-1.7b"),

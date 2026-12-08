@@ -302,6 +302,10 @@ COHERE_COMMAND_NATIVE = frozenset({"command-r7b-12-2024", "command-r-08-2024", "
 QCP_1044_GCP_ROUTES = frozenset({
     *(("cohere", "cohere/" + native) for native in COHERE_COMMAND_NATIVE),
     ("deepinfra", "qwen/qwen3-reranker-0.6b"),
+    ("elevenlabs", "elevenlabs/eleven-v4"),
+    ("elevenlabs", "elevenlabs/eleven-v4-turbo"),
+    ("elevenlabs", "elevenlabs/eleven-v3-conversational"),
+    ("elevenlabs", "elevenlabs/eleven-flash-v2"),
     ("deepinfra", "qwen/qwen3-reranker-8b"),
     ("deepinfra", "qwen/qwen3-asr-0.6b"),
     ("deepinfra", "qwen/qwen3-asr-1.7b"),

@@ -443,6 +443,10 @@ _MISTRAL_EXPLICIT_ORIGIN = {
 _QCP_1044_NEW_EXPLICIT_ORIGIN = {
     ("bfl", "black-forest-labs/flux-3-image-klein"),
     ("deepinfra", "qwen/qwen3-reranker-0.6b"),
+    ("elevenlabs", "elevenlabs/eleven-v4"),
+    ("elevenlabs", "elevenlabs/eleven-v4-turbo"),
+    ("elevenlabs", "elevenlabs/eleven-v3-conversational"),
+    ("elevenlabs", "elevenlabs/eleven-flash-v2"),
     ("deepinfra", "qwen/qwen3-reranker-8b"),
     ("deepinfra", "qwen/qwen3-asr-0.6b"),
     ("deepinfra", "qwen/qwen3-asr-1.7b"),

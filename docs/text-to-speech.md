@@ -51,6 +51,10 @@ them and includes supported formats, voices, and limits.
 | `elevenlabs/eleven-v3` | [Eight shared voices](#elevenlabs-voices) | PCM, MP3 | 1 | 5,000 characters |
 | `elevenlabs/eleven-multilingual-v2` | [Eight shared voices](#elevenlabs-voices) | PCM, MP3 | 1 | 10,000 characters |
 | `elevenlabs/eleven-flash-v2.5` | [Eight shared voices](#elevenlabs-voices) | PCM, MP3 | 1 | 40,000 characters |
+| `elevenlabs/eleven-v4` | [Eight shared voices](#elevenlabs-voices) | PCM, MP3 | 1 | 10,000 characters |
+| `elevenlabs/eleven-v4-turbo` | [Eight shared voices](#elevenlabs-voices) | PCM, MP3 | 1 | 5,000 characters |
+| `elevenlabs/eleven-v3-conversational` | [Eight shared voices](#elevenlabs-voices) | PCM, MP3 | 1 | 5,000 characters |
+| `elevenlabs/eleven-flash-v2` | [Eight shared voices](#elevenlabs-voices) | PCM, MP3 | 1 | 30,000 characters |
 | `elevenlabs/eleven-turbo-v2.5` | [Eight shared voices](#elevenlabs-voices) | PCM, MP3 | 1 | 40,000 characters |
 
 Required: `model`, `input` (a nonempty string), `voice`.
