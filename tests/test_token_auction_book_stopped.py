@@ -1240,7 +1240,7 @@ def test_desk_register_order_freshness_callback_order_and_skip_on_existing(
             requests=[(100, 50)],
         )
     assert exc_info.value.reason == "unverified"
-    assert trace == ["get_order", "require_verified"]
+    assert trace == ["get_order", "require_verified", "get_order"]
     assert book.get_order("ord-unverified") is None
 
     # Any exception raised by require_verified propagates directly.
@@ -1559,6 +1559,82 @@ def test_desk_register_order_book_stopped_new_vs_replay_and_conflict_race(
     assert race_exc.value.order_id == "ord-existing"
     assert racing_book.get_calls == 2
     assert racing_book.place_calls == 2
+
+
+@pytest.mark.parametrize("refusal", ["unverified", "stopped"])
+@pytest.mark.parametrize(
+    "placed_by", ["the same workspace", "another workspace", "nobody", "unreadable"]
+)
+def test_desk_register_order_refused_while_another_call_places_the_order(
+    env: BookEnv,
+    refusal: str,
+    placed_by: str,
+) -> None:
+    """A refusal reads as final, so it is only passed on when the order does not rest in the book."""
+    book = env.book
+    book.add_grade("advanced")
+
+    def another_call() -> None:
+        if placed_by == "nobody":
+            return
+        book.place_order(
+            order_id="ord-raced",
+            grade="advanced",
+            owner="ws-other" if placed_by == "another workspace" else "ws-buyer",
+            batch_id="batch-raced",
+            limit_price=50_000_000,
+            quantity=1,
+            hold_microdollars=1_000_000,
+            lifetime_seconds=3600,
+        )
+
+    class _RacingBook:
+        def __init__(self) -> None:
+            self.get_calls = 0
+
+        def get_order(self, order_id: str) -> Order | None:
+            self.get_calls += 1
+            if self.get_calls > 1 and placed_by == "unreadable":
+                raise RuntimeError("the book cannot be read")
+            return book.get_order(order_id)
+
+        def place_order(self, **kwargs: Any) -> Order:
+            assert refusal == "stopped"
+            another_call()
+            _stop_book(env.pool)
+            return book.place_order(**kwargs)
+
+    def require_verified() -> None:
+        if refusal == "unverified":
+            another_call()
+            raise BookStopped("unverified")
+
+    racing = _RacingBook()
+    desk = GatewayDesk(
+        book=racing,  # type: ignore[arg-type]
+        pool=env.pool,
+        apply_ledger=lambda _oid: None,
+        index_level=lambda _g: 500_000_000,
+        grades=("advanced",),
+        fee_bps=550,
+        require_verified=require_verified,
+    )
+    may_rest = placed_by in {"the same workspace", "unreadable"}
+    with pytest.raises(OrderOutcomeUnknown if may_rest else BookStopped) as raised:
+        desk.register_order(
+            order_id="ord-raced",
+            batch_id="batch-raced",
+            owner="ws-buyer",
+            api_key_hash="k-1",
+            grade="advanced",
+            limit_bps=10_000,
+            lifetime_seconds=3600,
+            on_deadline=OnDeadline.SPOT,
+            requests=[(1_000, 100)],
+        )
+    if isinstance(raised.value, BookStopped):
+        assert raised.value.reason == refusal
+    assert racing.get_calls == 2
 
 
 # --- Internal routes and provider/console pages ------------------------------

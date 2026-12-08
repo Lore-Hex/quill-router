@@ -7088,11 +7088,11 @@ def test_tick_reads_resting_orders_after_drain_and_isolates_failure(
     assert pool_report.as_dict()["resting"] is None
 
 
-def test_tick_cli_credit_store_unavailable_exits_one_without_heartbeat_and_runs_email_step(
+def test_tick_cli_credit_store_unavailable_exits_one_without_heartbeat_and_counts_unsent_emails(
     caplog: pytest.LogCaptureFixture,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """When the credit store cannot be opened, tick_cli exits 1 without a heartbeat and still runs email."""
+    """When the credit store cannot be opened, tick_cli exits 1 without a heartbeat and runs no part."""
     assert tick_cli.__doc__ is not None
     assert "credit store could not be opened" in tick_cli.__doc__
 
@@ -7132,20 +7132,30 @@ def test_tick_cli_credit_store_unavailable_exits_one_without_heartbeat_and_runs_
                     RestingOrders(grade="advanced", open_orders=1, open_quantity=4, pending_orders=0),
                 )
 
+            # The service catches what its parts raise, so a part that ran is
+            # remembered here and looked for at the end.
             def run_round(self, *_args: object, **_kwargs: object) -> RoundResult:
+                parts_run.append("round")
                 raise AssertionError("round must not run when credit store could not be opened")
 
             def lapse_grants(self, *_args: object, **_kwargs: object) -> LapseResult:
+                parts_run.append("sweep")
                 raise AssertionError("sweep must not run when credit store could not be opened")
+
+        class _NoWorkWorker:
+            def __getattr__(self, name: str) -> Any:
+                parts_run.append(f"worker.{name}")
+                raise AssertionError("drain must not run when credit store could not be opened")
 
         return AuctionService(
             book=_NoWorkBook(),  # type: ignore[arg-type]
-            worker=_FakeDrainWorker([AssertionError("drain must not run")]),  # type: ignore[list-item]
+            worker=_NoWorkWorker(),  # type: ignore[arg-type]
             fence=_MarkReadingFence(),
             fee_bps=settings.auction_fee_bps,
             grades=settings.auction_grade_list,
         )
 
+    parts_run: list[str] = []
     heartbeats: list[str] = []
     pending_calls: list[int] = []
 
@@ -7165,6 +7175,7 @@ def test_tick_cli_credit_store_unavailable_exits_one_without_heartbeat_and_runs_
         )
 
     assert rc == 1
+    assert parts_run == []
     assert heartbeats == []
     assert pending_calls == [1]
     assert not any(
@@ -7198,3 +7209,77 @@ def test_tick_cli_credit_store_unavailable_exits_one_without_heartbeat_and_runs_
     captured = capsys.readouterr()
     assert marker not in (caplog.text + captured.out + captured.err)
     assert all(r.exc_info is None for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("outcome", "sends"),
+    [
+        (FenceOutcome.OPEN, True),
+        (FenceOutcome.STOPPED, False),
+        (FenceOutcome.UNVERIFIED, False),
+    ],
+)
+def test_tick_cli_sends_owed_pause_emails_only_when_the_fence_opened_the_book(
+    caplog: pytest.LogCaptureFixture,
+    outcome: FenceOutcome,
+    sends: bool,
+) -> None:
+    """A book that was put back may have lost the record of an email it has sent."""
+
+    class _Fence:
+        def check(self) -> FenceReport:
+            return FenceReport(outcome=outcome, book_mark=1, ledger_mark=1)
+
+        def require_verified(self) -> None:
+            return None
+
+    cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_url="postgresql://user:pw@localhost/auction",
+        auction_grades="advanced",
+    )
+    service = AuctionService(
+        book=_FailingPartsBook(),  # type: ignore[arg-type]
+        worker=_FakeDrainWorker([RuntimeError("the drain is not what this is about")]),  # type: ignore[list-item]
+        fence=_Fence(),
+        fee_bps=cfg.auction_fee_bps,
+        grades=cfg.auction_grade_list,
+    )
+    sent: list[int] = []
+
+    def _announce(_settings: Settings, _service: Any, **_kwargs: Any) -> int:
+        sent.append(1)
+        return 1
+
+    with caplog.at_level(logging.INFO):
+        tick_cli.main(
+            ["--no-align"],
+            settings=cfg,
+            store=InMemoryStore(),
+            service=service,
+            heartbeat=lambda name, *, settings: None,
+            announce_pauses=_announce,
+            pending_pauses=lambda _settings, _service: 2,
+            sender_available=lambda _settings: True,
+        )
+    assert sent == ([1] if sends else [])
+    unsent = [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("auction_tick.announce_unsent")
+    ]
+    assert unsent == (
+        [] if sends else ["auction_tick.announce_unsent pending=2 reason=book_not_open"]
+    )
+
+
+class _FailingPartsBook:
+    """A book whose every part fails, for tests of what comes after the parts."""
+
+    def book_id(self) -> str:
+        return "0123456789ab"
+
+    def __getattr__(self, name: str) -> Any:
+        raise RuntimeError(f"no {name}")

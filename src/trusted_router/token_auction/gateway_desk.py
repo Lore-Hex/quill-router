@@ -291,6 +291,21 @@ class GatewayDesk:
                 type(exc).__name__,
             )
 
+    def _refuse_new_order(self, order_id: str, owner: str, refusal: BookStopped) -> NoReturn:
+        """Pass on the refusal of a new order, unless the order rests in the book after all.
+
+        Another call for the same order may have placed it since this one
+        looked it up. The refusal would then read as final for an order that
+        holds the buyer's money.
+        """
+        try:
+            placed = self._book.get_order(order_id)
+        except Exception as exc:
+            _raise_outcome_unknown(order_id, "raced_read", exc)
+        if placed is not None and placed.owner == owner:
+            _raise_outcome_unknown(order_id, "raced_stop", refusal)
+        raise refusal
+
     def _record_registration(self, order_id: str) -> bool:
         with self._pool.connection() as conn, conn.transaction():
             reg_row = conn.execute(
@@ -340,7 +355,10 @@ class GatewayDesk:
             raise NotFoundError(f"order {order_id!r} does not exist")
         if existing is None:
             if self._require_verified is not None:
-                self._require_verified()
+                try:
+                    self._require_verified()
+                except BookStopped as exc:
+                    self._refuse_new_order(order_id, owner, exc)
             if grade not in self.grades:
                 raise RuleError(f"grade {grade!r} is not tradable")
             level = self._index_level(grade)
@@ -376,8 +394,8 @@ class GatewayDesk:
                 if raced.owner != owner:
                     raise NotFoundError(f"order {order_id!r} does not exist") from None
                 existing = raced
-            except BookStopped:
-                raise
+            except BookStopped as exc:
+                self._refuse_new_order(order_id, owner, exc)
             except _POOL_CHECKOUT_ERRORS:
                 raise
             except Exception as exc:

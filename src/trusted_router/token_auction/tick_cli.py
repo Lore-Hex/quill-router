@@ -24,8 +24,9 @@ Exit and heartbeat behaviour:
 After logging the tick report and after the heartbeat step (whether the
 heartbeat was recorded, withheld or could not be written), the job also tries
 unsent overload pause emails when the credit store and email delivery are
-available, or logs an error with the count of waiting pauses when they are
-not, without changing the exit status or heartbeat.
+available and the fence has opened the book, or logs an error with the count
+of waiting pauses when not, without changing the exit status or heartbeat. (A
+book that was put back may have lost the record of an email it has sent.)
 """
 
 from __future__ import annotations
@@ -43,6 +44,7 @@ from trusted_router.config import Settings
 from trusted_router.job_exit import run_job
 from trusted_router.sentry_config import init_sentry
 from trusted_router.synthetic.fleet import write_heartbeat
+from trusted_router.token_auction.fence import FenceOutcome
 from trusted_router.token_auction.ledger import CreditStore
 from trusted_router.token_auction.service import (
     TickReport,
@@ -307,6 +309,8 @@ def main(
                 active_store = STORE
             if isinstance(active_store, _UnavailableCreditStore):
                 unsent_reason: str | None = "credit_store_unavailable"
+            elif report.fence is not None and report.fence.outcome is not FenceOutcome.OPEN:
+                unsent_reason = "book_not_open"
             elif not sender_available(active_settings):
                 unsent_reason = "sender_disabled"
             else:

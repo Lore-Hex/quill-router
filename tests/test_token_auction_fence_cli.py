@@ -457,7 +457,7 @@ def test_fence_cli_status_stop_clear_lifecycle_format_and_side_effect_bounds(
     assert datetime.fromisoformat(parsed_stop["stopped_at"]).tzinfo == UTC
     assert raw_store.get_pool_book_mark(book_id) == 2
 
-    # 4. clear --ledger-mark 2: lifts stop, raises book_mark to 2, clears verified_at.
+    # 4. clear --ledger-mark 2: lifts stop, takes both marks past 2, clears verified_at.
     caplog.clear()
     with caplog.at_level(logging.INFO):
         rc_clear = fence_cli.main(
@@ -467,8 +467,8 @@ def test_fence_cli_status_stop_clear_lifecycle_format_and_side_effect_bounds(
         )
     assert rc_clear == 0
     _, parsed_clear = _extract_status_lines(caplog)[0]
-    assert parsed_clear["book_mark"] == 2
-    assert parsed_clear["ledger_mark"] == 2
+    assert parsed_clear["book_mark"] == 3
+    assert parsed_clear["ledger_mark"] == 3
     assert parsed_clear["stopped_at"] is None
     assert parsed_clear["stop_reason"] is None
     assert parsed_clear["stop_ledger_mark"] is None

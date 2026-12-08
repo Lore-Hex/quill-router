@@ -13,7 +13,9 @@ the round job, before anything else:
    the run records a stop in the book and does nothing else. Otherwise it
    raises the book's mark by one;
 3. writes the raised mark to the credit store;
-4. records in the book that it was verified (``verified_at``).
+4. records in the book that it was verified (``verified_at``), unless the mark
+   it has just raised is no longer there: then the book was put back meanwhile,
+   and the run stops it.
 
 The order matters. The book's mark is raised and committed before the credit
 store learns of it, so at any moment the credit store's mark is one the book
@@ -47,6 +49,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol
 
+import psycopg
 from psycopg import errors
 from psycopg_pool import ConnectionPool
 
@@ -126,6 +129,32 @@ def _state_from_row(row: tuple[Any, ...]) -> FenceState:
         stopped_at=_to_utc(row[2]),
         stop_reason=str(row[3]),
         stop_ledger_mark=None if row[4] is None else int(row[4]),
+    )
+
+
+def _record_restored_stop(
+    conn: psycopg.Connection[Any], *, book_mark: int, ledger_mark: int
+) -> None:
+    """Stop the book because the credit store's mark is ahead of it."""
+    conn.execute(
+        """
+        UPDATE auction_fence
+        SET stopped_at = clock_timestamp(),
+            stop_reason = %s,
+            stop_ledger_mark = %s
+        WHERE singleton
+        """,
+        [STOP_REASON_RESTORED, ledger_mark],
+    )
+    _append_event(
+        conn,
+        kind="book_stopped",
+        grade="",
+        detail={
+            "reason": STOP_REASON_RESTORED,
+            "mark": book_mark,
+            "ledger_mark": ledger_mark,
+        },
     )
 
 
@@ -278,26 +307,7 @@ class BookFence:
                         stopped_mark = book_mark
                         stopped_reason = str(row[3])
                     elif ledger_mark is not None and ledger_mark > book_mark:
-                        conn.execute(
-                            """
-                            UPDATE auction_fence
-                            SET stopped_at = clock_timestamp(),
-                                stop_reason = %s,
-                                stop_ledger_mark = %s
-                            WHERE singleton
-                            """,
-                            [STOP_REASON_RESTORED, ledger_mark],
-                        )
-                        _append_event(
-                            conn,
-                            kind="book_stopped",
-                            grade="",
-                            detail={
-                                "reason": STOP_REASON_RESTORED,
-                                "mark": book_mark,
-                                "ledger_mark": ledger_mark,
-                            },
-                        )
+                        _record_restored_stop(conn, book_mark=book_mark, ledger_mark=ledger_mark)
                         stopped_mark = book_mark
                         stopped_reason = STOP_REASON_RESTORED
                     else:
@@ -365,6 +375,14 @@ class BookFence:
                 elif row[1] is not None:
                     confirm_stopped_mark = int(row[0])
                     confirm_stopped_reason = str(row[2])
+                elif int(row[0]) < new_mark:
+                    # This run has committed new_mark, so the book was put back
+                    # between the two transactions.
+                    confirm_stopped_mark = int(row[0])
+                    confirm_stopped_reason = STOP_REASON_RESTORED
+                    _record_restored_stop(
+                        conn, book_mark=confirm_stopped_mark, ledger_mark=new_mark
+                    )
                 else:
                     conn.execute(
                         """
@@ -567,6 +585,11 @@ class BookFence:
         Refuses (``ClearRefused``) if the credit store has moved past that mark:
         only rounds run under this book's identity move it, so another copy of
         this book has run since, and what it did was not reconciled.
+
+        Both marks end up past the one the stop recorded, so that no later stop
+        can record the same one and be cleared by the same command. If the
+        credit store's could not be written (``BookMarkUnavailable``), the stop
+        is cleared all the same, and the next run writes it.
         """
         if isinstance(ledger_mark, bool) or not isinstance(ledger_mark, int):
             raise RuleError("ledger_mark must be a whole number")
@@ -603,7 +626,7 @@ class BookFence:
                         raise ClearRefused("other_mark")
                     if store_mark is not None and store_mark > stop_ledger_mark:
                         raise ClearRefused("mark_moved")
-                    new_mark = max(book_mark, stop_ledger_mark)
+                    new_mark = max(book_mark, stop_ledger_mark) + 1
                     updated = conn.execute(
                         """
                         UPDATE auction_fence
@@ -633,4 +656,13 @@ class BookFence:
         if missing or row is None:
             logger.error("auction_fence.missing")
             raise BookStopped("missing")
-        return _state_from_row(row)
+
+        state = _state_from_row(row)
+        write_error_type: str | None = None
+        try:
+            self._marks.put_pool_book_mark(book_id, state.mark)
+        except Exception as exc:
+            write_error_type = _error_type_name(exc)
+        if write_error_type is not None:
+            raise BookMarkUnavailable(write_error_type)
+        return state

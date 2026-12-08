@@ -540,8 +540,8 @@ def test_e2e_restore_stops_book_prevents_double_payment_and_recovers_after_clear
         assert reopen_tick.error_count == 0
         assert reopen_tick.fence == FenceReport(
             outcome=FenceOutcome.OPEN,
-            book_mark=4,
-            ledger_mark=4,
+            book_mark=5,
+            ledger_mark=5,
         )
 
         # Register, clear, claim, and settle a new order on the recovered market.

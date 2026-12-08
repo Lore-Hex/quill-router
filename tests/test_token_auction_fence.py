@@ -1268,11 +1268,12 @@ def test_clear_refusals_recovery_and_late_write(
         assert other_mark.value.reason == "other_mark"
         assert fence.state().stopped_at is not None
 
-        # Clearing a restored stop raises mark to 5, clears stop and verified_at, writes no store mark.
+        # Clearing a restored stop takes both marks past 5 and clears the stop and verified_at.
         wrapped.put_calls = 0
         cleared = fence.clear(ledger_mark=5)
-        assert wrapped.put_calls == 0
-        assert cleared.mark == 5
+        assert wrapped.put_calls == 1
+        assert cleared.mark == 6
+        assert store.get_pool_book_mark(book.book_id()) == 6
         assert cleared.verified_at is None
         assert cleared.stopped_at is None
         assert cleared.stop_reason == ""
@@ -1280,7 +1281,7 @@ def test_clear_refusals_recovery_and_late_write(
         assert _fence_events(pool)[-1] == (
             "book_cleared",
             "",
-            {"mark": 5, "ledger_mark": 5},
+            {"mark": 6, "ledger_mark": 5},
         )
 
         # verified_at is empty after clear, so require_verified refuses until a check runs.
@@ -1289,24 +1290,116 @@ def test_clear_refusals_recovery_and_late_write(
         assert unverified_err.value.reason == "unverified"
 
         # Next two runs open cleanly and re-verify the book.
-        assert fence.check() == FenceReport(outcome=FenceOutcome.OPEN, book_mark=6, ledger_mark=6)
-        fence.require_verified()
         assert fence.check() == FenceReport(outcome=FenceOutcome.OPEN, book_mark=7, ledger_mark=7)
+        fence.require_verified()
+        assert fence.check() == FenceReport(outcome=FenceOutcome.OPEN, book_mark=8, ledger_mark=8)
 
         # Clearing an operator stop, followed by a late credit-store write of stop_ledger_mark.
         op_stopped = fence.stop()
-        assert op_stopped.stop_ledger_mark == 8
-        wrapped.put_calls = 0
-        op_cleared = fence.clear(ledger_mark=8)
-        assert wrapped.put_calls == 0
-        assert op_cleared.mark == 8
+        assert op_stopped.stop_ledger_mark == 9
+        op_cleared = fence.clear(ledger_mark=9)
+        assert op_cleared.mark == 10
         assert op_cleared.verified_at is None
         assert op_cleared.stopped_at is None
 
         # Simulate a late write of stop_ledger_mark arriving after clear.
-        store.put_pool_book_mark(book.book_id(), 8)
-        assert fence.check() == FenceReport(outcome=FenceOutcome.OPEN, book_mark=9, ledger_mark=9)
-        assert fence.check() == FenceReport(outcome=FenceOutcome.OPEN, book_mark=10, ledger_mark=10)
+        store.put_pool_book_mark(book.book_id(), 9)
+        assert fence.check() == FenceReport(outcome=FenceOutcome.OPEN, book_mark=11, ledger_mark=11)
+        assert fence.check() == FenceReport(outcome=FenceOutcome.OPEN, book_mark=12, ledger_mark=12)
+
+
+def test_a_clear_command_cannot_be_used_for_a_later_stop(
+    pg_dsn: str,
+    admin_conn: psycopg.Connection[Any],
+) -> None:
+    """Restored, cleared, and restored again before any run: the second stop has its own number."""
+    store = InMemoryStore()
+    with _scratch_book(pg_dsn, admin_conn) as (pool, book, _schema):
+        fence = BookFence(pool, store, book_id=book.book_id)
+        for _ in range(10):
+            assert fence.check().outcome is FenceOutcome.OPEN
+        _simulate_restore(pool, mark=5)
+        assert fence.check().outcome is FenceOutcome.STOPPED
+        assert fence.clear(ledger_mark=10).mark == 11
+
+        _simulate_restore(pool, mark=5)
+        assert fence.check().outcome is FenceOutcome.STOPPED
+        assert fence.state().stop_ledger_mark == 11
+        with pytest.raises(ClearRefused) as refused:
+            fence.clear(ledger_mark=10)
+        assert refused.value.reason == "other_mark"
+        assert fence.state().stopped_at is not None
+
+
+def test_clear_that_cannot_write_the_credit_store_has_cleared_the_stop(
+    pg_dsn: str,
+    admin_conn: psycopg.Connection[Any],
+) -> None:
+    """The stop is cleared, the caller is told of the write, and the next run makes up for it."""
+    store = InMemoryStore()
+    fail_write = {"on": False}
+
+    def maybe_fail_put(bid: str, mark: int, real_put: Callable[[str, int], None]) -> None:
+        if fail_write["on"]:
+            raise _ErrorTypeException("StoreUnavailable", "secret-clear-write-error")
+        real_put(bid, mark)
+
+    with _scratch_book(pg_dsn, admin_conn) as (pool, book, _schema):
+        fence = BookFence(pool, _WrappedMarks(store, on_put=maybe_fail_put), book_id=book.book_id)
+        assert fence.check().outcome is FenceOutcome.OPEN
+        assert fence.stop().stop_ledger_mark == 2
+        fail_write["on"] = True
+        with pytest.raises(BookMarkUnavailable) as unavailable:
+            fence.clear(ledger_mark=2)
+        assert unavailable.value.error_type == "StoreUnavailable"
+        assert unavailable.value.__cause__ is None
+        assert unavailable.value.__context__ is None
+        assert (fence.state().stopped_at, fence.state().mark) == (None, 3)
+        assert store.get_pool_book_mark(book.book_id()) == 2
+        fail_write["on"] = False
+        assert fence.check() == FenceReport(outcome=FenceOutcome.OPEN, book_mark=4, ledger_mark=4)
+
+
+@pytest.mark.parametrize("restored_to", [0, 9, 10])
+def test_a_book_put_back_while_a_run_checks_it_is_stopped_and_not_verified(
+    pg_dsn: str,
+    admin_conn: psycopg.Connection[Any],
+    restored_to: int,
+) -> None:
+    """The run's own mark is gone when it comes to confirm it."""
+    store = InMemoryStore()
+    restore_now = {"on": False}
+
+    with _scratch_book(pg_dsn, admin_conn) as (pool, book, _schema):
+
+        def put_then_restore(bid: str, mark: int, real_put: Callable[[str, int], None]) -> None:
+            real_put(bid, mark)
+            if restore_now["on"]:
+                _simulate_restore(pool, mark=restored_to, clear_verified=True)
+
+        fence = BookFence(
+            pool, _WrappedMarks(store, on_put=put_then_restore), book_id=book.book_id
+        )
+        for _ in range(10):
+            assert fence.check().outcome is FenceOutcome.OPEN
+        restore_now["on"] = True
+        assert fence.check() == FenceReport(
+            outcome=FenceOutcome.STOPPED,
+            book_mark=restored_to,
+            ledger_mark=11,
+            stop_reason=STOP_REASON_RESTORED,
+        )
+        state = fence.state()
+        assert state.stopped_at is not None
+        assert state.verified_at is None
+        assert (state.mark, state.stop_ledger_mark) == (restored_to, 11)
+        assert _fence_events(pool) == [
+            (
+                "book_stopped",
+                "",
+                {"reason": STOP_REASON_RESTORED, "mark": restored_to, "ledger_mark": 11},
+            )
+        ]
 
 
 def test_clear_refuses_a_credit_store_that_moved_past_the_stop(
@@ -1346,8 +1439,8 @@ def test_clear_refuses_a_credit_store_that_moved_past_the_stop(
         with pytest.raises(ClearRefused) as other:
             fence.clear(ledger_mark=5)
         assert other.value.reason == "other_mark"
-        assert fence.clear(ledger_mark=7).mark == 7
-        assert fence.check() == FenceReport(outcome=FenceOutcome.OPEN, book_mark=8, ledger_mark=8)
+        assert fence.clear(ledger_mark=7).mark == 8
+        assert fence.check() == FenceReport(outcome=FenceOutcome.OPEN, book_mark=9, ledger_mark=9)
 
 
 def test_stop_of_a_restored_book_that_could_not_read_the_credit_store(
@@ -1379,7 +1472,7 @@ def test_stop_of_a_restored_book_that_could_not_read_the_credit_store(
         assert moved.value.reason == "mark_moved"
         assert fence.stop().stop_ledger_mark == 10
         assert fence.ledger_mark() == 10
-        assert fence.clear(ledger_mark=10).mark == 10
+        assert fence.clear(ledger_mark=10).mark == 11
 
 
 def test_check_store_call_counts_and_ledger_mark_passthrough(

@@ -2918,7 +2918,9 @@ paused; here that is expected.
    under the same identity. Find it, switch it off, run `stop` again, which
    records the new number, and reconcile what it did. A book that a run has
    not stopped yet has no number: run `stop` first. Proof: the `auction_fence.status` line
-   has no `stopped_at`, and its `book_mark` is not below its `ledger_mark`.
+   has no `stopped_at`, and its `book_mark` is not below its `ledger_mark`. An
+   execution that failed may have cleared the stop all the same: the line
+   says which.
 
 4. Switch the market on again as in "Going live", steps 2 and 3.
 
@@ -3028,8 +3030,9 @@ debited until someone returns them by hand.
   provider may not have been told:
   - from the round job: `auction_tick.announce_failed` (the step itself
     failed) and `auction_tick.announce_unsent` (emails are owed and the job
-    cannot send them, with `reason=sender_disabled` or
-    `reason=credit_store_unavailable`); neither changes the job's exit
+    cannot send them, with `reason=sender_disabled`,
+    `reason=credit_store_unavailable` or, when the fence kept the run from
+    doing anything, `reason=book_not_open`); neither changes the job's exit
     status or the heartbeat;
   - from either, about a delivery: `auction_overload.announce_failed`,
     `auction_overload.announce_send_failed`,
