@@ -298,6 +298,14 @@ BASETEN_SYSTEMONE_MODEL_IDS: frozenset[str] = frozenset({
 # /evaluate, which Baseten does not serve.
 BASETEN_SYSTEMONE_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
 COHERE_COMMAND_NATIVE = frozenset({"command-r7b-12-2024", "command-r-08-2024", "command-r-plus-08-2024"})
+DEEPINFRA_TTS_NATIVE = {
+    "hexgrad/kokoro-82m": "hexgrad/Kokoro-82M",
+    "canopylabs/orpheus-3b-0.1-ft": "canopylabs/orpheus-3b-0.1-ft",
+    "sesame/csm-1b": "sesame/csm-1b",
+}
+DEEPINFRA_ADDITIONAL_AUDIO = frozenset({
+    *DEEPINFRA_TTS_NATIVE, "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b",
+})
 # QCP #1044 runs these exact new or repaired native routes on GCP only.
 QCP_1044_GCP_ROUTES = frozenset({
     *(("cohere", "cohere/" + native) for native in COHERE_COMMAND_NATIVE),
@@ -331,6 +339,8 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
 # Regolo's decision adapter also requires a cloud-local credential. The Azure
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
+    **{("deepinfra", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+       for model in DEEPINFRA_ADDITIONAL_AUDIO},
     **{route: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for route in QCP_1044_GCP_ROUTES},
     **{("mistral", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})

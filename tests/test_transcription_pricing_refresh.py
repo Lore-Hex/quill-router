@@ -26,6 +26,7 @@ def sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
                 {"model_name": native, "type": "automatic-speech-recognition",
                  "pricing": {"type": "input_length", "cents_per_input_sec": cents}}
                 for native, cents in (("Qwen/Qwen3-ASR-0.6B", 0.000333), ("Qwen/Qwen3-ASR-1.7B", 0.00075),
+                                      ("nvidia/Nemotron-3.5-ASR-Streaming-Multilingual-0.6b", 0.000333),
                                       ("nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B", 0.00333333))
             ])
         elif spec.upstream_id in {"voxtral-mini-transcribe-3", "voxtral-small-transcribe-3"}:
