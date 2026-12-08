@@ -697,8 +697,10 @@ provider enclave ◀──requests── batch worker ◀──claim── grant
 - **Entry.** `POST /api/beta/batches` with `model` set to a grade alias and
   a `pool` block (`max_price`, `finish_within`, `on_deadline`). The
   gateway stores the batch as it does today and registers the order,
-  with the lookup hash of the API key that placed it: the order keeps the
-  hash for the buyer's usage record, and no rule of the auction reads it.
+  with the lookup hash of the API key that placed it: the control plane
+  finds the key by it, and the order keeps that key's own hash (the one
+  usage records carry) for the buyer's usage record. No rule of the
+  auction reads it.
   `finish_within` runs from one minute (the next round) to 31 days; the
   screens offer 1, 5 and 15 minutes, 1, 2, 4, 8, 24 and 48 hours, 7 days and
   a month. An order of a week or a month is kept as long as the exchange can
@@ -744,7 +746,10 @@ provider enclave ◀──requests── batch worker ◀──claim── grant
   configuration error, not "off": both jobs exit 1 and the settings refuse
   to load. The round job exits 1 without a heartbeat when every part of
   the tick failed, and 0 with a heartbeat otherwise; any failure is logged
-  at ERROR with the report. Its report line and the schema job's line carry
+  at ERROR with the report. The heartbeat is recorded before the job tries
+  any unsent overload pause emails, and the email step never changes the
+  exit status or heartbeat (see grants/overload). Its report line and the
+  schema job's line carry
   the book's identity, so that a log shows which database a job acted on.
   No log line or report carries exception text, a connection string, a
   password or a token.
@@ -763,6 +768,588 @@ provider enclave ◀──requests── batch worker ◀──claim── grant
   exchange database. So the round job and the schema step have to run as
   the control surface's account, and the public service cannot read the
   tape from the exchange database. How the public tape reaches it is open.
+
+## The gateway contract
+
+The gateway and the control plane meet in eight internal routes. This
+section is the contract between the two. The control plane's side is
+`routes/internal/auction.py` over `token_auction/gateway_desk.py`,
+`overload.py` and `usage.py`; where this section says what the gateway does,
+that code lives in the gateway's repository and is not checked here.
+
+### What the buyer sends
+
+`POST /api/beta/batches` on the gateway, as for any batch, with two
+differences. `model` is a grade: `advanced`, `professional` or `efficient`,
+with or without the `trustedrouter/` prefix (Frontier is not traded). And
+the body carries a `pool` block:
+
+    "pool": {
+      "max_price": "85%",            percent of the grade's index; may be above 100%
+      "finish_within": "4h",         60 seconds to 31 days: Ns, Nm, Nh, Nd
+      "on_deadline": "spot",         "spot" (default) or "cancel"
+      "min_privacy": "confidential"  "confidential" (default) or "open"
+    }
+
+The gateway turns `max_price` into whole basis points of the index
+(`limit_bps`) and `finish_within` into whole seconds (`lifetime_seconds`).
+It refuses more than 28 days itself while its batch bucket deletes objects
+after 30. A pool batch is text only and has at most 50,000 requests.
+`min_privacy` stays in the gateway: it is not sent to the control plane, and
+every order rests in the one book of confidential offers whatever its value.
+It changes only the run at the spot price (the last part of this section).
+
+Every request has a bound, which the gateway works out before it registers
+the order and without knowing which model will run the request:
+`input_tokens`, the number of bytes of the stored request body, which is at
+or above its token count for ordinary text; and `max_output_tokens`, the
+request's own cap, or 4096 when it names none. The bound is what the buyer's
+money is held for, so a hold is usually several times the charge and the
+difference comes back when the order is final. The gateway sends the output
+cap to the provider as a hard limit and never reports more than a request's
+bound when it settles.
+
+### Rules for all eight routes
+
+- `POST` with a JSON body under `/internal/gateway/auction/`, with the
+  internal gateway credential that every `/internal/gateway/` route takes.
+- Three checks run in this order before a route does anything else. The
+  credential: a wrong or missing one is 401 `unauthorized`. The switch: with
+  Pool off (`TR_AUCTION_ENABLED` false) every route answers 503
+  `pool_unavailable`, whatever the body holds, and reads nothing. The body:
+  it is strict, so an unknown field, a value of the wrong type (no coercion)
+  or a value outside the range given below is 400 `bad_request`. (A body
+  that is not JSON at all is refused with the same 400 before the other two
+  checks.)
+- With Pool on, a route answers 503 `pool_unavailable` when the exchange
+  database or its connection cannot be reached, when the exchange database has
+  no identity row, or when the key store or credit store is unavailable or hits
+  a write conflict (except on orders/register once an order is or may be
+  placed, which follows the unknown-outcome rule below and answers 503
+  `service_unavailable`). That answer and the one for Pool being off are
+  retryable.
+- A success is `{"data": {...}}`. An error is the usual error object, and
+  every error these routes answer on purpose carries a non-empty `type`. The
+  gateway reads a 404 without a type as "this route is not deployed".
+- What the order book refuses keeps one mapping across the routes: a conflict
+  is 409 `conflict`, a broken rule is 422 `pool_rule_refused`, and something
+  that does not exist is 404, with `order_not_found` on orders/status and
+  orders/cancel, and `not_found` on every other route (orders/register and
+  the grants routes). On orders/status and orders/cancel, 404
+  `order_not_found` is answered when, and only when, the route has read the
+  book and it holds no order with that id for the caller's workspace; every
+  other failure keeps its own answer and is never `order_not_found` (a
+  deleted or unknown key is 404 `invalid_api_key`, and the switch being off
+  or the book being unreadable is 503 `pool_unavailable`). An order that
+  belongs to another workspace, and a grant that another gateway holds or
+  that nobody has claimed, answer exactly like one that does not exist
+  (grants/renew is the one exception, below).
+- Money is whole microdollars. A price is microdollars per billion weighted
+  tokens (a cached input token weighs 1, an uncached input token 10, an
+  output token 40). Times are RFC 3339 in UTC, ending in `Z`.
+- Identifiers and byte bounds: in the body, `order_id`, `batch_id`,
+  `after_order_id`, `grant_id` and `gateway_id` are 1 to 255 characters and
+  at most 255 UTF-8 bytes (`MAX_IDENTIFIER_BYTES`), `grade` is 1 to 64
+  characters and at most 255 UTF-8 bytes, and `api_key_lookup_hash` is 1 to
+  128 characters and at most 128 UTF-8 bytes; each must be valid UTF-8 with
+  no NUL characters. Anything outside is 400 `bad_request` on every route,
+  before anything is read. The order book enforces two tighter UTF-8 byte
+  limits on registration (422 `pool_rule_refused` beyond): 128 UTF-8 bytes
+  for a new order's `order_id` (`MAX_ORDER_ID_BYTES`) and 128 UTF-8 bytes for
+  the stored `api_key_hash` (`MAX_API_KEY_HASH_BYTES`). On orders/cancel and
+  orders/status, an `order_id` above 128 UTF-8 bytes (up to 255 UTF-8 bytes)
+  answers 404 `order_not_found`, since no such order can exist.
+- The gateway sends one fixed `gateway_id` for each order, `pool:<batch id>`,
+  from whichever of its instances holds the batch's job, so that a retry or a
+  takeover after a crash is the same holder. An `order_id` is the gateway's
+  own identifier (derived from the batch id so a retried registration replays)
+  and is used once for ever: the control plane refuses nothing extra for an
+  unused id, and a second registration of a used id with another body is the
+  409 conflict below (or 404 `not_found` if it belongs to another workspace).
+
+### orders/register
+
+Request:
+
+    order_id              1 to 255 characters and at most 255 UTF-8 bytes (400 beyond); above 128 UTF-8 bytes (MAX_ORDER_ID_BYTES) is 422; chosen by the gateway and used once for ever
+    batch_id              1 to 255 characters and at most 255 UTF-8 bytes (400 beyond); one order for each batch
+    api_key_lookup_hash   the buyer's key, 1 to 128 characters and at most 128 UTF-8 bytes (400 beyond); resolved key hash at most 128 UTF-8 bytes (MAX_API_KEY_HASH_BYTES, 422 beyond)
+    grade                 a traded grade, 1 to 64 characters and at most 255 UTF-8 bytes (400 beyond); any non-traded grade is 422
+    limit_bps             1 to 1,000,000 (400 beyond): the ceiling, in basis points of the grade's index
+    lifetime_seconds      60 to 2,678,400 (400 beyond)
+    on_deadline           "spot" or "cancel" (400 otherwise)
+    requests              1 to 50,000 pairs [input_tokens, max_output_tokens], each number 0 to 10^15 (400 beyond)
+
+The control plane checks the key, in this order, and stops at the first
+refusal:
+
+| What it finds | Answer |
+|---|---|
+| no such key | 404 `invalid_api_key` |
+| `TR_AUCTION_ALLOWED_WORKSPACES` is set and the key's workspace is not in it | 503 `pool_unavailable`, the same answer as Pool being off |
+| the key is disabled or expired | 404 `invalid_api_key` |
+| the key lacks the `inference` scope | 403 `insufficient_scope` |
+| the key belongs to another plane, or to a registered app | 403 `forbidden` |
+| the key has a spend cap of any kind | 403 `pool_key_capped` |
+| the workspace is missing, or its home is another plane | 403 `forbidden` |
+| the workspace's billing is paused | 403 `forbidden` after abuse, otherwise 503 `service_unavailable` with `Retry-After` |
+
+`TR_AUCTION_ALLOWED_WORKSPACES` is a list of workspace ids separated by
+commas, for a first test with a few buyers; empty, which is the default,
+admits every workspace. Nothing is read from the exchange database before
+that check.
+
+Then the control plane reads the grade's index (none that is fresh: 503
+`pool_index_unavailable`, retryable), sets the order's ceiling price to
+`limit_bps` of it (a ceiling above the largest price is 422), sizes the hold
+as the sum of every request's worst case at the ceiling (all input counted
+as uncached, output at its cap; more than an order may carry is 422), places
+the order, and takes the hold from the workspace's balance before it
+answers.
+
+Response `data`:
+
+    order_id, workspace_id, status, ceiling_price, hold_microdollars,
+    expires_at, created
+
+`status` is `new` when the hold was taken, `rejected` when the balance did
+not cover it, and `pending_new` only when the hold could not be decided
+before the answer or the order could not be read again afterwards; the
+gateway then asks orders/status, and the minute job decides any pending hold.
+A `pending_new` answer says that acceptance is not confirmed by this answer:
+the hold may already be taken. `created` is true for
+at most one call that was answered, also when two identical registrations
+race; after an unanswered registration the replay may be the one that sees
+it, and every later call answers `created` false. `workspace_id` is the
+buyer's workspace, which the gateway uses to scope the provider's prompt
+cache as it does for an ordinary request.
+
+Replay: an `order_id` that already belongs to another workspace answers 404
+`not_found` exactly like an unknown order, whatever the body holds (including
+a request list that would overflow the hold at the other order's ceiling), and
+takes no hold. For the caller's own order, the same `order_id` with the same
+body returns the same order, with `created` false (true for at most one
+answered call, including across concurrent races; after an unanswered
+registration the replay may be the one that sees `created` true) and whatever
+status the order has by then. A replayed body is sized at the ceiling the
+order was placed with, so an index that has moved does not turn a replay into
+a conflict, and it is answered even when the index has gone stale meanwhile. A
+body that differs in grade, batch, key, `limit_bps`, `lifetime_seconds`,
+`on_deadline`, the number of requests or the hold they add up to (including a
+request list whose hold or weighted total overflows at the stored ceiling) is
+409 `conflict`, and so is a second order for the same batch. Two request lists
+of the same length and the same hold are not told apart.
+
+No final refusal once an order may rest in the book: the gateway treats a
+typed refusal of orders/register as final for the buyer and forgets the
+batch: 400, 403, a 404 with a type, 409 and 422 with a type, 429 with a
+type, 503 `pool_unavailable`, 503 `pool_index_unavailable`, and an answer
+with `status: "rejected"`. So a call that has placed the caller's order, or
+found it already resting, never gives one of those answers for a failure:
+once the order is placed, or may be placed, any failure afterwards answers
+either the order itself (with status
+`pending_new` when the hold could not be decided or the order could not be
+read again after the hold step) or 503 `service_unavailable` (or a 500),
+never a final refusal above. The gateway treats 503 `service_unavailable`, a
+500, an error without a type, a timeout or a transport failure as an unknown
+outcome: it keeps the batch, resolves it by replaying orders/register with
+the same `order_id` and body or by asking orders/status or orders/cancel,
+and never tells the buyer "refused" while the outcome is unknown. `created`
+is true for at most one call that was answered: after an unanswered
+registration the replay may be the one that sees it. Two typed answers can
+still be given while an order of the caller rests: the 409 for a replay
+whose body differs from the stored order (the replay rule above), and a
+refusal given before the book was read, because a replay cannot be told
+from a first call until then (the key was disabled or capped in between,
+the switch was turned off, the exchange database or the key store could not
+be reached). That is why the gateway resolves an unknown outcome as follows.
+
+Resolving an unknown outcome (the gateway's side): once a registration has
+had an unknown outcome, only an answer that speaks about that order ends the
+resolution: the order from a replayed orders/register, an answer of
+orders/status or orders/cancel, or 404 `order_not_found` from one of those
+two. No other answer ends it: not 503 `pool_unavailable` or
+`pool_index_unavailable`, not 403, not a 404 of another type (such as
+`invalid_api_key` or `not_found`), and not 429. The gateway keeps its record
+and tries again until one of those arrives or until the order's
+`lifetime_seconds` plus a margin has passed since the first attempt. If the
+buyer was told the creation failed, the gateway cancels the order when it
+finds it; if the buyer was given the batch, it carries on with the order.
+
+Two limits of this version: an order whose key was deleted, and an order
+that rests while the switch is off (`TR_AUCTION_ENABLED` false), cannot be
+looked up or canceled through orders/status or orders/cancel (the routes
+answer 404 `invalid_api_key` and 503 `pool_unavailable`, never
+`order_not_found`). In either case the gateway keeps its record, and the
+order's hold is returned when the order expires in the book, which needs the
+round job to run.
+
+### orders/cancel
+
+Request: `order_id`, `api_key_lookup_hash`. Response: `order_id`, `status`.
+
+The key only says which workspace is asking: a key that does not exist (or
+was deleted) is 404 `invalid_api_key`, and a key that was disabled, expired
+or narrowed after the order was placed can still cancel it. The route
+answers 404 `order_not_found` when, and only when, it has read the book and
+it holds no order with that id for the caller's workspace (whether no such
+order exists or it belongs to another workspace, with the same wording apart
+from the order id). Every other failure keeps its own answer and is never
+`order_not_found`: a deleted or unknown key is 404 `invalid_api_key`, the
+switch off or the book or key store unreadable is 503 `pool_unavailable`,
+and a rule or conflict refusal of the book keeps 422 `pool_rule_refused` or
+409 `conflict`. An order that is already canceled, expired, rejected or
+complete answers its status again, so a cancel can be repeated. Work already
+granted and claimed finishes or lapses as it would have. When the cancel
+makes the order final, what is left of its hold goes back to the balance
+before the answer; if that step fails the cancel still stands and the minute
+job returns the money.
+
+### orders/status
+
+Request: `order_id`, `api_key_lookup_hash`, with the same key and error
+rules as orders/cancel: the route answers 404 `order_not_found` when, and
+only when, it has read the book and it holds no order with that id for the
+caller's workspace (no such order or another workspace's order, with the
+same wording apart from the order id), and every other failure keeps its own
+answer and is never `order_not_found` (a deleted or unknown key: 404
+`invalid_api_key`; the switch off or the book or key store unreadable: 503
+`pool_unavailable`). Response:
+
+    order_id, workspace_id, status, quantity, filled_quantity, open_quantity,
+    hold_microdollars, charged_microdollars, expires_at, on_deadline
+
+`status` is one of `pending_new`, `new`, `partially_filled`, `filled`,
+`canceled`, `expired`, `rejected`. `filled_quantity` counts the requests
+delivered. `open_quantity` counts the requests that are neither delivered
+nor out under a grant: `quantity` minus the delivered ones minus the ones a
+grant holds now. While the order works they rest in the book; once it has
+ended they are what was left undone, and for a rejected order that is all of
+them. For an order that has ended with `on_deadline` "spot",
+`open_quantity` is the work left for the ordinary price.
+
+Grants of an order that has ended. No grant is created once an order is
+`canceled`, `expired` or `rejected`. `filled` is not final in that sense:
+a grant that lapses, or is settled for fewer requests than it held,
+returns its work to open, the status goes back to `partially_filled`, and
+a later round before the deadline can grant it again. After orders/status
+says `expired` or `canceled`, a grant of that order can still be claimed
+(an offered grant stays claimable until the lapse job ages it out, 180
+seconds by default), renewed and settled with a charge, and orders/ready
+still lists the order. `open_quantity` never includes work out under a
+grant: `quantity` minus `filled_quantity` minus `open_quantity` is the work
+still under a grant, and an order is finished only when that is zero.
+
+So the gateway never treats an order as finished, and never starts the
+spot fallback for it, on the status word alone. A buyer is charged once
+for a request by three fences, none of them a clock: before any spot
+request the worker reads storage again and skips a request whose result
+exists; a granted run whose create-only write of the result is refused
+leaves that request out of what the grant is settled for; and the
+arithmetic above says when nothing is out under a grant. What remains is
+two runs of one request in flight at the same time, which needs a stale
+gateway instance that is still running. Refusing a claim once the order
+has ended is not part of this version: it would not close that case, and
+it would hold provider capacity until the grants age out.
+
+### orders/ready
+
+Request: `limit` (1 to 500, 400 beyond) and optionally `after_order_id` (1 to
+255 characters and at most 255 UTF-8 bytes, 400 beyond). Response:
+`orders`, a list of `order_id`, `batch_id`, `grade`, `offered_grants`,
+`offered_quantity`, ordered by `order_id`. It is a snapshot: an entry's
+grants may be gone by the time the gateway claims them.
+
+The gateway asks this route all the time, so the control plane also uses it
+as a clock: at most once a minute in each process whose email service is
+enabled, a call retries the pause emails of grants/overload that could not
+be sent. The retry runs after the answer has been sent and never changes it.
+
+### grants/claim
+
+Request: `order_id`, `gateway_id` (each 1 to 255 characters and at most 255
+UTF-8 bytes, 400 beyond), `limit` (1 to 100, 400 beyond), `lease_seconds` (1 to
+3600, 400 beyond). Response: `grants`, a list of
+
+    grant_id, order_id, quantity, price, model, provider, reveal_provider,
+    lease_expires_at
+
+`quantity` is a number of requests. `provider` and `model` are the offer's
+own strings, unchanged: the route's provider id and the public catalog model
+id, which the gateway looks up as a pair in its compiled list of
+confidential routes. A grant whose pair the gateway does not have is settled
+at once with `delivered_quantity` 0.
+
+One holder per order and replay: single-holder admission and claiming run in
+one transaction step per order, so concurrent calls cannot split an order
+across two gateways or leave one holder with more than `limit` grants.
+`limit` is the most grants the holder holds for the order after the call (if
+it already holds fewer than `limit`, new grants are claimed up to `limit`).
+The answer lists up to `limit` of the grants this `gateway_id` holds, oldest
+first by `(created_at, grant_id)`, with the leases they have: a retry whose
+first answer was lost gets the same grants back unchanged, and a `limit` below
+what this holder already holds answers the oldest `limit` held grants, claims
+nothing new and releases nothing. An order that does not exist, or whose
+claimed grants another `gateway_id` holds, is 404 `not_found`.
+
+### grants/renew
+
+Request: `grant_id`, `gateway_id` (each 1 to 255 characters and at most 255
+UTF-8 bytes, 400 beyond), `lease_seconds` (1 to 3600, 400 beyond). Response:
+`lease_expires_at`. A grant that does not exist is 404, one that another
+gateway holds is 409, and one that is not claimed (offered, settled or
+lapsed) is 422.
+
+### grants/settle
+
+Request: `grant_id`, `gateway_id` (each 1 to 255 characters and at most 255
+UTF-8 bytes, 400 beyond), `delivered_quantity` (0 to 1,000,000 in the body, 400
+beyond; more than the grant holds is 422), `input_tokens`, `output_tokens`,
+`cached_tokens` (each 0 to 10^15 in the body, 400 beyond; the weighted total
+`10 * input_tokens + 40 * output_tokens + cached_tokens` is at most
+`MAX_WEIGHTED_TOKENS` = 10^15, 422 beyond). Response:
+
+    grant_id, status, charged_microdollars, provider_microdollars,
+    fee_microdollars
+
+What the gateway counts, for each delivered request with bound (I, M) and
+provider usage (prompt P including cache reads, cache reads C, completion
+O):
+
+    output = min(O, M);  prompt = min(P, I);  cached = min(C, prompt);  input = prompt - cached
+
+`input_tokens` is the sum of input, the uncached part only; `cached_tokens`
+the sum of cached; `output_tokens` the sum of output. Cache writes count as
+input and reasoning tokens as part of the completion. The control plane does
+not know which requests a grant delivered, so it checks what it can: usage
+with `delivered_quantity` 0, more delivered than the grant holds, a weighted
+total above `MAX_WEIGHTED_TOKENS` (10^15), and a charge above what is left of
+the order's hold are each 422 `pool_rule_refused`.
+
+The token split stored for the buyer's usage record is the accepted
+settlement's, written inside the settlement transaction only when the book
+accepts the settlement (never before it, never on a refused settlement, and
+never overwritten by a replay).
+
+The charge is the usage at the grant's price, rounded to the microdollar;
+the fee is `TR_AUCTION_FEE_BPS` of it, rounded down, and the provider gets
+the rest. From a settlement with a charge the control plane credits the
+provider's workspace and writes the buyer's usage record (below), and when
+the order has become final it returns what is left of the hold. It does this
+before it answers; if that fails the settlement still stands and the minute
+job finishes it. The gateway makes no authorize, settle or refund call for a
+pool request.
+
+A grant may settle with `delivered_quantity` above zero and all three token
+sums zero (see the table below). Then the charge, the provider's credit and
+the fee are zero, no credit and no usage record is written, and the order's
+open quantity still goes down by the delivered quantity. The same holds for
+usage so small that the charge rounds to zero. Quantity that was not
+delivered goes back to the book while the order is still working.
+
+Replay: the same result from the same gateway returns the same answer. The
+same means the same `delivered_quantity`, the same weighted token total and
+the same money; a different result for a settled grant, and a settlement of
+a grant that lapsed in the gateway's hands, is 409. A grant that does not
+exist, that nobody has claimed or that another gateway holds is 404.
+
+### grants/overload
+
+Request: `grant_id`, `gateway_id`, `status_code` (100 to 599) and optionally
+`detail` (at most 200 characters, no request content; a `detail` beginning
+with `provider_account:` marks a failure of the provider's own account and is
+counted whatever `status_code` is). Response: `offer_paused`.
+
+The name is historical: the gateway calls it once for every request a
+provider failed, whatever the failure, with the provider's HTTP status (504
+for a connection failure or no answer in time). Each call is one report; a
+repeated call is stored again and counts again when counted. The control
+plane stores every report. A report is counted toward pausing the grant's
+offer only when the offer is live when the report is filed and either its
+status is in `TR_AUCTION_OVERLOAD_STATUSES` (401, 402, 403, 404, 408, 429
+and 500 to 599 unless set otherwise) or its `detail` begins with
+`provider_account:`; a report with neither is stored, logged and not counted,
+and a report filed while the offer is not live is stored uncounted. When an
+offer that is live has `TR_AUCTION_OVERLOAD_REPORTS` counted reports (3)
+within `TR_AUCTION_OVERLOAD_WINDOW_SECONDS` (300), the control plane pauses
+it. The decision and the pause are one step under the offer's lock, so an
+offer the provider turned back on is not switched off again by reports from
+before. Turning the offer back on starts the count again from zero; reports
+that arrived while the offer was off are never counted.
+
+The gateway reports only failures of a provider call. A refusal the gateway
+makes itself before any provider call (400, 413, 415, 422, and 501 for a
+parameter it does not support on that route) is the request's final error:
+the request counts in `delivered_quantity` with no tokens, nothing is
+charged, and it is never reported through grants/overload. A 501 that a
+provider answers is a provider failure and is reported; the control plane's
+counted set is unchanged.
+
+A provider's own account problem (out of credit, a provider key that was
+refused) can arrive as HTTP 400 or 422. The gateway treats it as a provider
+failure, leaves the request open for a later grant, and reports it once
+through grants/overload with that status and a `detail` that begins with
+`provider_account:`. The control plane counts every report whose `detail`
+begins with exactly that text (case-sensitive, at the start), whatever its
+status, and counts every other report only when its status is in the counted
+set. When a pause includes such reports, the email says that the provider's
+account refused the request.
+
+When the rule pauses an offer, the control plane sends one email to each
+person who has access to the provider's portal, the view-only role included,
+whose address is verified and not suppressed and whose account is active
+(one email per lower-cased address; a suppressed address is not written
+to). The email says that the offer was turned off because requests to it
+failed; it names the offer, its model and grade, how many requests failed
+in what time, the statuses seen and the status of the most recent one, and
+says that the offer stays off until someone turns it back on from the
+provider's portal.
+
+The email is sent by a process that holds the email credentials, and
+delivery is recorded per person so each person gets the email once. The
+minute tick job records the tick's heartbeat first and then tries every
+unsent pause each minute (the one tried longest ago first, for up to a day);
+its budget for emails also ends a delivery between two recipients, leaving
+the rest for a later run without writing to anyone twice. When emails are
+owed and the minute job cannot send them, it logs
+`auction_tick.announce_unsent pending=<n> reason=<sender_disabled|credit_store_unavailable>`
+at ERROR once per run, which costs one indexed count per run only in those
+two cases. A route tries only when its own process is able to send: right
+after the answer to the report that paused the offer, and with orders/ready
+at most once a minute. Where the routes cannot send, the email follows the
+pause by up to about a minute. If a person's message fails (the mail service
+fails, the attempt runs out of time, or the process stops), that person is
+tried again for up to a day, and the others are not written to twice. The
+offer is checked again before every recipient: once the provider turns it
+back on, nothing more is sent (its text, "the offer stays off until someone
+turns it back on", would no longer be true); an email already being sent at
+that moment still goes out, and the people who already got it are not
+written to again. A provider that has nobody to write to (including when
+every address is suppressed) gets none, and that is logged as an error.
+
+A run that leaves a due announcement unsent says so at ERROR. Every log line
+about the pause email has `.announce` in its name, so one filter covers
+them, and none carries an email address, a user id or a workspace id. From
+the minute job: `auction_tick.announced pauses=<n>` (INFO: what the run
+sent), `auction_tick.announce_unsent` (above) and
+`auction_tick.announce_failed error_type=<class>` (the email step raised).
+From the delivery of one pause, each naming the offer:
+`auction_overload.announce_failed` (the delivery raised),
+`auction_overload.announce_send_failed` (a send raised),
+`auction_overload.announce_not_sent reason=send_returned_false` (the mail
+service did not take a message and raised nothing),
+`auction_overload.announce_out_of_time sent=<n> outstanding=<n>` (the time
+ran out with recipients left) and `auction_overload.announce_no_recipients`
+(nobody to write to; this one is not retried). From the sweep:
+`auction_overload.announce_not_attempted pauses=<n> reason=<budget_ended|over_limit>`
+(pauses that were due and that the run did not reach). Two lines are not
+errors: `auction_overload.announce_stopped` (INFO: the offer was turned back
+on, nothing more is owed) and `auction_overload.announce_claim_lost`
+(WARNING: another process took the delivery over). A pause that another
+process claimed within the last five minutes is that process's to deliver
+and is not due for this run. When one of the ERROR lines appears, the pause
+stays in force and the announcement is retried every minute until its retry
+day ends; if it is still unsent then (or at once for
+`announce_no_recipients`), the operator tells the provider by hand.
+
+Two limits of this version. A pause that turns one day old between the
+sweep's selection and the claim is not attempted and not logged in that one
+run; every earlier run that could not send it has logged an ERROR. And no
+line says that a pause passed its retry day unannounced: the ERROR lines of
+the runs during that day are the signal, so a pause whose lines continue to
+the end of its day was not announced.
+
+`offer_paused` is true when the offer was paused for errors as the answer was
+built, whether this report did it or an earlier one. A grant that does not
+exist, that nobody has claimed or that was last claimed by another gateway
+is 404; the route checks only that the grant was last claimed by the
+reporting gateway, so a report for a grant the gateway has already settled,
+or one that lapsed in its hands, is accepted.
+
+### What happened to one request, by the provider's answer
+
+| The provider | The request | Tokens | Reported |
+|---|---|---|---|
+| answered with a result | delivered | counted as above | no |
+| refused it as invalid (400, 413, 415, 422; a 400 or 422 that is the provider's own account problem belongs to the next row), or began an answer that ran past the gateway's total time limit | delivered: the error is its final result | none, so nothing is charged | no |
+| failed (401, 402, 403, 404, 408, 429, any 5xx; a connection failure or no response headers in time counts as 504; a 400 or 422 that is the provider's own account problem, reported with a `detail` that begins with `provider_account:`) | not delivered: it stays open for a later grant | none | once, through grants/overload |
+
+### The buyer's usage record
+
+One record for each grant that was charged, written when the charge is
+applied to the ledger, so that Pool work shows in the buyer's activity and
+bill beside ordinary requests:
+
+- its id is `pool-<book id>-<grant id>` (the book id is the 12 lowercase
+  hex characters of the exchange database's `book_id` from
+  `auction_book_identity`; the grant id is opaque text) when that fits
+  in 128 characters and every character of `grant_id` is an ASCII letter,
+  ASCII digit, `.`, `_`, `:` or `-`, and
+  `pool-<book id>-<sha256 hex of grant_id>` (82 characters) otherwise, so it
+  is written once however often the charge is retried;
+- workspace and key: the order's workspace and the key the order was placed
+  with;
+- model: the offer's model. The requested model is the grade's alias
+  (`trustedrouter/<grade>`);
+- provider: `Pool`, or `<provider's name> via Pool` when the offer chose to
+  be named;
+- tokens: the three sums from the accepted settlement; cost: what the buyer
+  was charged; usage type: credits; time: when the grant was settled.
+
+The provider's credit and the usage record are both written before the
+charge is marked applied, and both are idempotent, so a failure of either is
+retried without doing the other twice. A settlement that charges nothing
+writes no record.
+
+Only the routes settle grants, and they store the token split with every
+settlement that has tokens, so a charged grant lacks a stored split only when
+it was settled straight through the book. In that case the usage record is
+still written, once, with the right cost: its prompt tokens are the weighted
+total divided by ten, rounded up, its completion and cached tokens are zero,
+it is marked `usage_estimated`, and a WARNING `auction_usage.split_missing`
+is logged.
+
+### What the buyer is told when registration is refused
+
+| The control plane answers | The gateway answers the buyer |
+|---|---|
+| `status: "rejected"` | 402, and the batch is not stored as a pool batch |
+| 403, `pool_key_capped` included | 403 with the control plane's message |
+| 404 with a type | 401 |
+| 409 or 422 | 400 with the control plane's message |
+| 503 `pool_index_unavailable`, 503 `pool_unavailable`, a 404 without a type, a network error | 503, retryable |
+
+The table says what the buyer is told. An answer it does not name (503
+`service_unavailable`, a 500, a timeout), and the answers of its last row
+that carry no type (a 404 without a type, a network error), also leave the
+outcome unknown: whatever the buyer is told, the gateway follows the
+unknown-outcome and resolution rules under orders/register above: the
+gateway keeps its record and resolves it by replaying orders/register with
+the same `order_id` and body or by asking orders/status or orders/cancel
+until an answer about that order (the order itself, or 404 `order_not_found`
+from orders/status or orders/cancel) arrives or the order's
+`lifetime_seconds` plus a margin has passed, and never tells the buyer
+"refused" while the outcome is unknown.
+
+On a 404 without a type, a 503 `pool_unavailable` or a network error from
+any of the eight routes, the gateway's worker goes quiet: it asks
+orders/ready once a minute and logs nothing at error level. Turning Pool on
+in the control plane needs no gateway release.
+
+### Two rules these routes rely on and do not enforce
+
+- **The run at the spot price.** At a final status with `on_deadline`
+  "spot", the gateway runs the open requests on its ordinary lane, where
+  each is authorized and settled as any batch item is. It changes each
+  request first: `model` becomes the grade's alias (`trustedrouter/<grade>`;
+  the bare grade name is not a model on the ordinary lane), and, unless the
+  batch said `min_privacy` "open", `provider.min_privacy` is set to
+  `"confidential"`.
+- **Which models an offer may name.** A provider and model may be offered
+  in a grade only if the model is in the alias pool of that grade and that
+  provider serves it on a confidential route, so that what a grade delivers
+  and what its spot run falls back to are one list. Where offers are
+  accepted is where this is checked.
 
 ## Market data and integrity (planned)
 
@@ -830,7 +1417,15 @@ gateway repository's design.
   connection pool, the index level a round clears against, and the
   minute tick (a round per grade, the sweep of lapsed grants, a pass of
   the ledger worker). `schema_cli.py` and `tick_cli.py`: the two job
-  entry points, which apply the schema and run one tick.
+  entry points, which apply the schema and run one tick and the pause emails
+  still owed.
+- The gateway's side (see "The gateway contract"):
+  `routes/internal/auction.py`, the eight internal routes;
+  `gateway_desk.py`, what they do with the book; `access.py`, the list of
+  workspaces a first test admits; `overload.py`, the pause of an offer
+  whose provider keeps failing and the email that goes with it;
+  `usage.py`, the buyer's usage record, which the ledger worker writes
+  when it applies a charge.
 - Tests: worked examples, property tests against independent definitions,
   exact-fraction checks for every money function, and schema tests against a
   real PostgreSQL (they run where `TR_CONFORMANCE_POSTGRES_DSN` is set, as CI
@@ -839,11 +1434,13 @@ gateway repository's design.
   sequences of operations whose every result is compared with what the pure
   rules predict. The views, the ledger worker and the service are tested
   against it too.
-- Nothing calls any of it yet. No route refers to the package and neither
-  entry point is deployed as a job. The settings are off by default
-  (`TR_AUCTION_ENABLED` is false and no database is named), and with them
-  off the tick logs that it is disabled and exits 0 ("How it runs" says
-  what each job does when it is off or misconfigured). The fleet monitor knows
+- Nothing runs yet. The eight gateway routes are the only code outside
+  the package that refers to it, the gateway does not call them yet, and
+  neither entry point is deployed as a job. The settings are off by
+  default (`TR_AUCTION_ENABLED` is false and no database is named), and
+  with them off every route answers 503 `pool_unavailable` and the tick
+  logs that it is disabled and exits 0 ("How it runs" says what each job
+  does when it is off or misconfigured). The fleet monitor knows
   the tick's heartbeat name and shows no row for it until a first
   heartbeat is recorded.
 
@@ -854,10 +1451,11 @@ gateway repository's design.
    each one transaction, tested against the pure model (done). The read
    views, the worker that applies the ledger instructions, and the service
    that runs the minute tick (done).
-3. The internal routes; the `pool` block on batches and
-   on single requests; the run at the spot price at a missed deadline; the
-   grant claim in the gateway worker (quill-cloud-proxy); the pause on
-   overload errors and the email that goes with it.
+3. The internal routes for the gateway, the pause of an offer whose
+   provider keeps failing with the email that goes with it, and the
+   buyer's usage record (done). Still to do: the `pool` block on batches
+   and on single requests; the run at the spot price at a missed deadline;
+   the grant claim in the gateway worker (quill-cloud-proxy).
 4. The provider's offer screen, the buyer's order screen, the public tape,
    and the page of instructions for agents.
 5. Sealed batches, for every kind of batch.

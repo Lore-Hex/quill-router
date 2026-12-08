@@ -4730,3 +4730,58 @@ def test_record_prepaid_generation_appears_in_activity_and_usage_series(
     assert sum(bucket["requests"] for bucket in series["buckets"]) == 1
     assert sum(bucket["cost_micro"] for bucket in series["buckets"]) == 18_000
     assert sum(bucket["byok_micro"] for bucket in series["buckets"]) == 0
+
+
+def test_list_provider_access_for_provider(store: Store, unique: str) -> None:
+    user_a = store.ensure_user(
+        f"prov-a-{unique}", f"prov-a-{unique}@example.com", trial_credit_microdollars=0
+    )
+    user_b = store.ensure_user(
+        f"prov-b-{unique}", f"prov-b-{unique}@example.com", trial_credit_microdollars=0
+    )
+    user_c = store.ensure_user(
+        f"prov-c-{unique}", f"prov-c-{unique}@example.com", trial_credit_microdollars=0
+    )
+    first, second = sorted((user_a, user_b), key=lambda user: user.id)
+
+    # Use '_' in the primary slug and a matching character in the other slug so
+    # any SQL LIKE-based filter would leak the other provider's grant.
+    provider = f"acme_one-{unique}"
+    other_provider = f"acmexone-{unique}"
+
+    # Grant the higher user_id first so ordering by user_id is distinct from insertion order.
+    second_grant = store.grant_provider_access(second.id, provider, role="admin")
+    first_grant = store.grant_provider_access(first.id, provider, role="viewer")
+    store.grant_provider_access(user_c.id, other_provider, role="admin")
+
+    listed = store.list_provider_access_for_provider(provider)
+    assert listed == [first_grant, second_grant]
+    assert [grant.role for grant in listed] == ["viewer", "admin"]
+
+    assert store.list_provider_access_for_provider(provider.upper()) == [first_grant, second_grant]
+    assert store.list_provider_access_for_provider(f"  {provider.upper()}  ") == [
+        first_grant,
+        second_grant,
+    ]
+
+    assert store.revoke_provider_access(first.id, provider) is True
+    assert store.list_provider_access_for_provider(provider) == [second_grant]
+
+    assert store.list_provider_access_for_provider(f"nobody-{unique}") == []
+
+    with pytest.raises(ValueError):
+        store.list_provider_access_for_provider("a/b")
+
+    tail_user = store.ensure_user(
+        f"prov-tail-{unique}", f"prov-tail-{unique}@example.com", trial_credit_microdollars=0
+    )
+    longer_user = store.ensure_user(
+        f"prov-longer-{unique}", f"prov-longer-{unique}@example.com", trial_credit_microdollars=0
+    )
+    tail_provider = f"ai-{unique}"
+    longer_provider = f"open-ai-{unique}"
+    assert longer_provider.endswith(tail_provider)
+    tail_grant = store.grant_provider_access(tail_user.id, tail_provider, role="viewer")
+    longer_grant = store.grant_provider_access(longer_user.id, longer_provider, role="admin")
+    assert store.list_provider_access_for_provider(tail_provider) == [tail_grant]
+    assert store.list_provider_access_for_provider(longer_provider) == [longer_grant]

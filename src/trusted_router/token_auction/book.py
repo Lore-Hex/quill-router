@@ -49,6 +49,7 @@ so instructions appearing behind the previous pass's cursor are never missed.
 from __future__ import annotations
 
 import secrets
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -925,8 +926,24 @@ class AuctionBook:
             _append_event(conn, kind="offer_resumed", grade=offer.grade, offer_id=offer_id)
             return _offer_from_row(row)
 
-    def pause_offer(self, offer_id: str, *, paused_for: str = "") -> Offer:
-        """Pause an offer (by provider with ``paused_for=''`` or exchange for overload errors)."""
+    def pause_offer(
+        self,
+        offer_id: str,
+        *,
+        paused_for: str = "",
+        only_if: Callable[[psycopg.Connection[Any], Offer], bool] | None = None,
+    ) -> Offer:
+        """Pause an offer (by provider with ``paused_for=''`` or exchange for overload errors).
+
+        When ``only_if`` is given, it is called once inside the transaction right
+        after the offer row is locked and before any status check or change, with
+        the transaction's connection and the locked ``Offer``. If it returns
+        false, the method returns the offer as it is and writes nothing (no error,
+        including for a withdrawn or suspended offer). If it returns true, pausing
+        proceeds as usual. If it raises, the transaction rolls back and the
+        exception propagates. Whatever the callback writes through the connection
+        commits or rolls back with the pause.
+        """
         _require_identifier(offer_id, "offer_id")
         _require_free_text(paused_for, "paused_for")
         if paused_for not in ("", OFFER_PAUSED_FOR_ERRORS):
@@ -935,6 +952,8 @@ class AuctionBook:
             )
         with self._pool.connection() as conn, conn.transaction():
             offer = _lock_offer(conn, offer_id)
+            if only_if is not None and not only_if(conn, offer):
+                return offer
             if offer.status is OfferStatus.WITHDRAWN:
                 raise RuleError(f"withdrawn offer {offer_id!r} cannot be paused")
             if offer.status is OfferStatus.SUSPENDED:
@@ -1891,11 +1910,19 @@ class AuctionBook:
         lease_seconds: int = 300,
         grade: str | None = None,
         order_id: str | None = None,
+        admit: Callable[[psycopg.Connection[Any]], int] | None = None,
     ) -> tuple[Grant, ...]:
         """Claim up to ``limit`` offered grants for ``gateway_id`` under a lease.
 
         May filter by ``grade`` or by ``order_id``, but not both. An unknown
         order or one with nothing offered returns ``()``.
+
+        When ``admit`` is given, it is called once inside the claim's
+        transaction, before any grant is picked, with the transaction's
+        connection, and returns the most grants this call may claim: the book
+        claims at most the smaller of that number and ``limit``; zero or less
+        claims nothing and returns ``()``. If ``admit`` raises, nothing is
+        claimed and the exception propagates.
         """
         _require_identifier(gateway_id, "gateway_id")
         _require_bounded_int(limit, "limit", minimum=1, maximum=MAX_CLAIM_LIMIT)
@@ -1910,6 +1937,15 @@ class AuctionBook:
             )
 
         with self._pool.connection() as conn, conn.transaction():
+            effective_limit = limit
+            if admit is not None:
+                admitted = admit(conn)
+                if not is_whole(admitted) or not isinstance(admitted, int):
+                    raise RuleError("admit must return a whole number")
+                effective_limit = min(limit, admitted)
+                if effective_limit <= 0:
+                    return ()
+
             if grade is None and order_id is None:
                 picked = conn.execute(
                     """
@@ -1920,7 +1956,7 @@ class AuctionBook:
                     FOR UPDATE SKIP LOCKED
                     LIMIT %s
                     """,
-                    [limit],
+                    [effective_limit],
                 ).fetchall()
             elif grade is not None:
                 picked = conn.execute(
@@ -1932,7 +1968,7 @@ class AuctionBook:
                     FOR UPDATE SKIP LOCKED
                     LIMIT %s
                     """,
-                    [grade, limit],
+                    [grade, effective_limit],
                 ).fetchall()
             else:
                 assert order_id is not None
@@ -1945,7 +1981,7 @@ class AuctionBook:
                     FOR UPDATE SKIP LOCKED
                     LIMIT %s
                     """,
-                    [order_id, limit],
+                    [order_id, effective_limit],
                 ).fetchall()
             if not picked:
                 return ()
@@ -2066,6 +2102,7 @@ class AuctionBook:
         output_tokens: int,
         cached_tokens: int = 0,
         fee_bps: int,
+        on_settled: Callable[[psycopg.Connection[Any], Grant], None] | None = None,
     ) -> Grant:
         """Settle a claimed grant with delivered counts and token usage.
 
@@ -2082,6 +2119,14 @@ class AuctionBook:
         An expired lease makes the grant eligible for ``lapse_grants``; it does
         not by itself refuse a settlement from the gateway that holds the grant.
         Whichever of the lapse sweep and the gateway locks the grant first wins.
+
+        When ``on_settled`` is given, it is called once inside the settlement's
+        transaction, after everything the settlement writes (grant, order,
+        offer, outbox rows, and the ``grant_settled`` event) and before the
+        commit, with the transaction's connection and the settled ``Grant``. It
+        is not called when the call is a matching replay of an already settled
+        grant, nor when the settlement is refused. If ``on_settled`` raises,
+        the whole settlement rolls back and the exception propagates.
         """
         _require_identifier(grant_id, "grant_id")
         _require_identifier(gateway_id, "gateway_id")
@@ -2281,6 +2326,8 @@ class AuctionBook:
                     "fee_microdollars": fee_amount,
                 },
             )
+            if on_settled is not None:
+                on_settled(conn, settled)
             return settled
 
     # 8. Lapse grants ---------------------------------------------------------

@@ -11,6 +11,12 @@ Exit and heartbeat behaviour:
   intentionally do NOT record the heartbeat so the staleness alert fires;
   recording a heartbeat on total failure would silence the alert when the
   exchange database or ledger worker is down.
+
+After logging the tick report and recording the heartbeat (unless every part of
+the tick failed), the job also tries unsent overload pause emails when the
+credit store and email delivery are available, or logs an error with the count
+of waiting pauses when they are not, without changing the exit status or
+heartbeat.
 """
 
 from __future__ import annotations
@@ -27,9 +33,14 @@ from typing import Any
 from trusted_router.config import Settings
 from trusted_router.job_exit import run_job
 from trusted_router.sentry_config import init_sentry
-from trusted_router.storage import configure_store, create_store
+from trusted_router.storage import STORE, configure_store, create_store
 from trusted_router.synthetic.fleet import record_heartbeat
 from trusted_router.token_auction.ledger import CreditStore
+from trusted_router.token_auction.overload import (
+    announce_for,
+    email_delivery_available,
+    watch_for,
+)
 from trusted_router.token_auction.service import (
     TickReport,
     _innermost_frame_location,
@@ -42,6 +53,34 @@ logger = logging.getLogger(__name__)
 HEARTBEAT_TARGET = "job:auction-tick"
 EARLY_START_WINDOW_SECONDS = 5.0
 DEFAULT_BUDGET_SECONDS = 40.0
+ANNOUNCE_BUDGET_SECONDS = 20.0
+
+
+def announce_unsent_pauses(
+    settings: Settings,
+    service: Any,
+    *,
+    store: Any,
+    budget_seconds: float = ANNOUNCE_BUDGET_SECONDS,
+) -> int:
+    """Send any unsent overload pause emails when this process can send email."""
+    if not email_delivery_available(settings):
+        return 0
+    open_service = getattr(service, "open", None)
+    if callable(open_service):
+        open_service()
+    return watch_for(settings, service).announce_unsent(
+        announce_for(settings, store=store),
+        budget_seconds=budget_seconds,
+    )
+
+
+def count_unsent_pauses(settings: Settings, service: Any) -> int:
+    """Return the number of overload pauses whose email is still owed."""
+    open_service = getattr(service, "open", None)
+    if callable(open_service):
+        open_service()
+    return watch_for(settings, service).pending_announcements()
 
 
 def align_wait_seconds(now: datetime) -> float:
@@ -103,6 +142,9 @@ def main(
     settings_factory: Callable[[], Settings] = Settings,
     service_factory: Callable[..., Any] = build_auction_service,
     store_factory: Callable[..., Any] = create_store,
+    announce_pauses: Callable[..., int] = announce_unsent_pauses,
+    pending_pauses: Callable[..., int] = count_unsent_pauses,
+    sender_available: Callable[[Settings], bool] = email_delivery_available,
 ) -> int:
     logging.basicConfig(level=logging.INFO)
     args = _parser().parse_args(argv)
@@ -170,6 +212,7 @@ def main(
                     )
             return 1
     else:
+        active_store = store if store is not None else STORE
         active_service = service
 
     exit_code = 0
@@ -194,6 +237,34 @@ def main(
             exit_code = 1
         else:
             heartbeat(HEARTBEAT_TARGET, settings=active_settings)
+
+        try:
+            if isinstance(active_store, _UnavailableCreditStore):
+                unsent_reason: str | None = "credit_store_unavailable"
+            elif not sender_available(active_settings):
+                unsent_reason = "sender_disabled"
+            else:
+                unsent_reason = None
+
+            if unsent_reason is None:
+                announced = announce_pauses(
+                    active_settings,
+                    active_service,
+                    store=active_store,
+                    budget_seconds=ANNOUNCE_BUDGET_SECONDS,
+                )
+                if announced > 0:
+                    logger.info("auction_tick.announced pauses=%d", announced)
+            else:
+                pending = pending_pauses(active_settings, active_service)
+                if pending > 0:
+                    logger.error(
+                        "auction_tick.announce_unsent pending=%d reason=%s",
+                        pending,
+                        unsent_reason,
+                    )
+        except Exception as exc:
+            logger.error("auction_tick.announce_failed error_type=%s", type(exc).__name__)
     except Exception as exc:
         logger.error(
             "auction_tick.failed error_type=%s where=%s",

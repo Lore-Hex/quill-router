@@ -9,6 +9,7 @@ from fastapi import APIRouter
 
 from . import admin as admin
 from . import adyen as adyen
+from . import auction as auction
 from . import broadcast_queue as broadcast_queue
 from . import chat_browser_key as chat_browser_key
 from . import designs as designs
@@ -49,6 +50,7 @@ def register_gateway_internal_routes(router: APIRouter) -> None:
     speculation.register(router)
     video_jobs.register(router)
     designs.register(router)
+    auction.register(router)
     fetch_image.register(router)
     reconcile.register(router)
     federation.register(router)

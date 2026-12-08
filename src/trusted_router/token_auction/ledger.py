@@ -60,6 +60,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -719,9 +720,23 @@ class AuctionLedgerWorker:
         self,
         book: AuctionOutboxBook,
         ledger: AuctionLedger,
+        *,
+        on_charge: Callable[[LedgerInstruction, Grant, Order, str], None] | None = None,
     ) -> None:
+        """Build a worker for ``book`` and ``ledger``.
+
+        When ``on_charge`` is set, it runs on every attempt of a ``charge``
+        instruction (after the provider credit and even when the provider's
+        share is zero) with ``(instruction, grant, order, book_id)``, where
+        ``book_id`` is the exchange database's 12-hex-character identity so the
+        usage record's id and the charge's ledger event id name the same
+        database. Because it runs on retries, it must be idempotent; the
+        instruction is marked applied only after the provider credit and the
+        hook have both succeeded.
+        """
         self._book = book
         self._ledger = ledger
+        self._on_charge = on_charge
 
     def _read_book_id(self) -> str:
         raw = self._book.book_id()
@@ -1062,6 +1077,16 @@ class AuctionLedgerWorker:
                     amount_microdollars=instr.provider_microdollars,
                     event_id=event_id,
                 )
+            except Exception as exc:
+                if _is_foreseen_ledger_error(exc):
+                    return self._record_charge_ledger_failure(
+                        instr, grant.seller, event_id, exc, counts
+                    )
+                raise
+
+        if self._on_charge is not None:
+            try:
+                self._on_charge(instr, grant, order, book_id)
             except Exception as exc:
                 if _is_foreseen_ledger_error(exc):
                     return self._record_charge_ledger_failure(
