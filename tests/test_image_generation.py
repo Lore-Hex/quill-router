@@ -291,6 +291,7 @@ def test_fixed_price_image_hold_settles_exactly_once(
             "max_output_tokens": 1,
             "route_type": "images",
             "idempotency_key": "fixed-image-one",
+            "region": "us-central1",
             "request_fingerprint": "b" * 64,
             "additional_cost_reservation_microdollars": quote,
         },
