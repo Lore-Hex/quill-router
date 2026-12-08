@@ -15,7 +15,7 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, fields, is_dataclass
 from datetime import UTC, datetime, timedelta, timezone
@@ -25,6 +25,7 @@ import psycopg
 import pytest
 from hypothesis import given, seed, settings
 from hypothesis import strategies as st
+from psycopg import sql as pg_sql
 from psycopg_pool import ConnectionPool
 
 import trusted_router.token_auction.book as book_mod
@@ -8370,6 +8371,94 @@ class _ExplainPool:
         return plans
 
 
+def _walk_plan_nodes(node: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    yield node
+    for child in node.get("Plans", ()):
+        yield from _walk_plan_nodes(child)
+
+
+def _rows_removed_by_filter(plan_root: dict[str, Any]) -> int:
+    return sum(int(node.get("Rows Removed by Filter", 0)) for node in _walk_plan_nodes(plan_root))
+
+
+def _pg_param_type(value: Any) -> str:
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "bigint"
+    if isinstance(value, str):
+        return "text"
+    if isinstance(value, datetime):
+        return "timestamptz"
+    raise TypeError(f"unsupported plan parameter type: {type(value)!r}")
+
+
+def _to_dollar_placeholders(query: str, param_count: int) -> str:
+    assert "%%" not in query, f"unexpected escaped percent in query:\n{query}"
+    parts = query.split("%s")
+    assert len(parts) - 1 == param_count, (
+        f"placeholder count {len(parts) - 1} != param count {param_count}"
+    )
+    out = parts[0]
+    for idx, piece in enumerate(parts[1:], start=1):
+        out += f"${idx}" + piece
+    return out
+
+
+def _explain_custom_and_generic(
+    pool: ConnectionPool[Any],
+    query: str,
+    params: Sequence[Any],
+) -> dict[str, tuple[str, dict[str, Any]]]:
+    """Run EXPLAIN (ANALYZE) on ``query`` as a custom plan and as a forced
+    generic prepared plan, each inside a rolled-back transaction."""
+    param_list = list(params)
+    dollar_sql = _to_dollar_placeholders(query, len(param_list))
+    type_clause = (
+        f"({', '.join(_pg_param_type(value) for value in param_list)})"
+        if param_list
+        else ""
+    )
+    stmt_name = f"plan_{uuid.uuid4().hex[:12]}"
+    if param_list:
+        arg_sql = pg_sql.SQL(" ({})").format(
+            pg_sql.SQL(", ").join(pg_sql.Literal(value) for value in param_list)
+        )
+    else:
+        arg_sql = pg_sql.SQL("")
+    explain_text = pg_sql.SQL("EXPLAIN (ANALYZE) EXECUTE {}{}").format(
+        pg_sql.Identifier(stmt_name),
+        arg_sql,
+    )
+    explain_json = pg_sql.SQL("EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE {}{}").format(
+        pg_sql.Identifier(stmt_name),
+        arg_sql,
+    )
+
+    results: dict[str, tuple[str, dict[str, Any]]] = {}
+    with pool.connection() as conn:
+        with conn.transaction():
+            conn.execute(f"PREPARE {stmt_name} {type_clause} AS {dollar_sql}")  # type: ignore[arg-type]
+        try:
+            for plan_kind, mode in (
+                ("custom", "force_custom_plan"),
+                ("generic", "force_generic_plan"),
+            ):
+                with conn.transaction(force_rollback=True):
+                    conn.execute(f"SET LOCAL plan_cache_mode = {mode}")  # type: ignore[arg-type]
+                    text_rows = conn.execute(explain_text).fetchall()
+                    json_row = conn.execute(explain_json).fetchone()
+                    assert json_row is not None
+                    results[plan_kind] = (
+                        "\n".join(row[0] for row in text_rows),
+                        json_row[0][0]["Plan"],
+                    )
+        finally:
+            with conn.transaction():
+                conn.execute(f"DEALLOCATE {stmt_name}")  # type: ignore[arg-type]
+    return results
+
+
 def test_ready_orders_plan_uses_offered_index_and_avoids_orders_seq_scan(env: BookEnv) -> None:
     """With 30,000 orders and 300 offered grants, both forms of ready_orders aggregate
     and limit via auction_grants_offered_by_order and join auction_orders by primary key
@@ -9938,7 +10027,9 @@ def test_run_round_backward_clock_and_once_per_minute_precedence(
 def test_lapse_grants_has_more_probe_has_no_order_by_or_sort(
     env: BookEnv, monkeypatch: pytest.MonkeyPatch, grade_filter: str | None
 ) -> None:
-    """The has_more existence probe in lapse_grants omits ORDER BY and does not sort."""
+    """The has_more existence probe in lapse_grants splits into claimed-then-offered
+    index-ordered existence queries (never ORDER BY grant_id or a single OR), short-
+    circuits when an expired claimed grant exists, and does not sort."""
     grants = _seed_grade_with_grants(env, "pro", 3)
     if grade_filter is not None:
         _seed_other_grade_eligible_grants(env, grade="other")
@@ -9954,13 +10045,58 @@ def test_lapse_grants_has_more_probe_has_no_order_by_or_sort(
     assert res.has_more is True
 
     probe_queries = [(q, p) for q, p in rec_pool.recorded if q.lstrip().startswith("SELECT 1")]
-    assert len(probe_queries) == 1
-    probe_sql, probe_params = probe_queries[0]
-    assert "ORDER BY" not in probe_sql.upper(), f"existence probe carries ORDER BY:\n{probe_sql}"
+    assert len(probe_queries) == 2, f"expected claimed then offered probes, got {len(probe_queries)}"
+    claimed_sql, claimed_params = probe_queries[0]
+    offered_sql, offered_params = probe_queries[1]
+    claimed_norm = " ".join(claimed_sql.split()).upper()
+    offered_norm = " ".join(offered_sql.split()).upper()
+
+    for label, norm_sql in (("claimed", claimed_norm), ("offered", offered_norm)):
+        assert " OR " not in norm_sql, f"{label} probe combines conditions with OR:\n{norm_sql}"
+        assert "ORDER BY GRANT_ID" not in norm_sql, f"{label} probe orders by grant_id:\n{norm_sql}"
+        assert "FOR UPDATE SKIP LOCKED LIMIT 1" in norm_sql, f"{label} probe missing SKIP LOCKED LIMIT 1:\n{norm_sql}"
+
+    assert "STATUS = 'CLAIMED'" in claimed_norm
+    assert "STATUS = 'OFFERED'" in offered_norm
+    if grade_filter is None:
+        assert "ORDER BY LEASE_EXPIRES_AT ASC" in claimed_norm
+        assert "ORDER BY CREATED_AT ASC" in offered_norm
+    else:
+        assert "GRADE >= %S AND GRADE <= %S" in claimed_norm
+        assert "ORDER BY GRADE, LEASE_EXPIRES_AT ASC" in claimed_norm
+        assert "GRADE >= %S AND GRADE <= %S" in offered_norm
+        assert "ORDER BY GRADE, CREATED_AT ASC" in offered_norm
 
     with env.pool.connection() as conn, conn.transaction():
-        plan = "\n".join(row[0] for row in conn.execute(f"EXPLAIN {probe_sql}", probe_params).fetchall())
-    assert "Sort" not in plan, f"existence probe added a Sort:\n{plan}"
+        offered_plan = "\n".join(
+            row[0] for row in conn.execute(f"EXPLAIN {offered_sql}", offered_params).fetchall()
+        )
+    assert "Sort" not in offered_plan, f"offered existence probe added a Sort:\n{offered_plan}"
+
+    # Short-circuit check: claim the last remaining grant and expire its lease so the
+    # first (claimed) probe finds it and the second (offered) probe never runs.
+    remaining_pro = sorted(g.grant_id for g in grants if g.grant_id != res.grants[0].grant_id)
+    assert len(remaining_pro) == 2
+    claimed_last = env.book.claim_grants("gw-probe", order_id=grants[2].order_id, limit=1, lease_seconds=60)
+    assert [g.grant_id for g in claimed_last] == [remaining_pro[1]]
+    env.expire_grant_lease(remaining_pro[1], now=t_sweep)
+
+    rec_pool.recorded.clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_sweep)
+        res2 = rec_book.lapse_grants(offered_max_age_seconds=60, grade=grade_filter, limit=1)
+    assert [g.grant_id for g in res2.grants] == [remaining_pro[0]]
+    assert res2.has_more is True
+
+    short_probes = [(q, p) for q, p in rec_pool.recorded if q.lstrip().startswith("SELECT 1")]
+    assert len(short_probes) == 1, f"claimed probe did not short-circuit: {len(short_probes)} probes ran"
+    short_sql, short_params = short_probes[0]
+    assert "STATUS = 'CLAIMED'" in " ".join(short_sql.split()).upper()
+    with env.pool.connection() as conn, conn.transaction():
+        claimed_plan = "\n".join(
+            row[0] for row in conn.execute(f"EXPLAIN {short_sql}", short_params).fetchall()
+        )
+    assert "Sort" not in claimed_plan, f"claimed existence probe added a Sort:\n{claimed_plan}"
     env.assert_invariants()
 
 
@@ -10394,12 +10530,175 @@ def test_claim_grants_plans_use_claim_indexes_without_seq_scan(env: BookEnv) -> 
         sql_text, sql_params = grant_selects[0]
         rec_pool.recorded.clear()
 
-        with env.pool.connection() as conn, conn.transaction():
-            plan = "\n".join(row[0] for row in conn.execute(f"EXPLAIN {sql_text}", sql_params).fetchall())
-        print(f"\n=== EXPLAIN {label} ===\n{plan}")
-        assert "Seq Scan on auction_grants" not in plan, f"{label} seq-scanned auction_grants:\n{plan}"
-        assert "Sort" not in plan, f"{label} added a Sort:\n{plan}"
-        assert re.search(rf"\b{expected_index}\b", plan), f"{label} did not use {expected_index}:\n{plan}"
+        plans = _explain_custom_and_generic(env.pool, sql_text, sql_params)
+        for plan_kind, (plan, plan_root) in plans.items():
+            print(f"\n=== EXPLAIN ({plan_kind}) {label} ===\n{plan}")
+            assert "Seq Scan on auction_grants" not in plan, (
+                f"{label} ({plan_kind}) seq-scanned auction_grants:\n{plan}"
+            )
+            assert "Sort" not in plan, f"{label} ({plan_kind}) added a Sort:\n{plan}"
+            assert re.search(rf"\b{expected_index}\b", plan), (
+                f"{label} ({plan_kind}) did not use {expected_index}:\n{plan}"
+            )
+            assert _rows_removed_by_filter(plan_root) == 0, (
+                f"{label} ({plan_kind}) removed rows by filter:\n{plan}"
+            )
+            assert "Rows Removed by Filter" not in plan, (
+                f"{label} ({plan_kind}) removed rows by filter:\n{plan}"
+            )
+            if "quiet" in label:
+                grant_nodes = [
+                    n for n in _walk_plan_nodes(plan_root) if n.get("Relation Name") == "auction_grants"
+                ]
+                assert grant_nodes, f"{label} ({plan_kind}) missing auction_grants scan:\n{plan}"
+                assert all(int(n.get("Actual Rows", 0)) == 0 for n in grant_nodes), (
+                    f"{label} ({plan_kind}) read another grade's rows:\n{plan}"
+                )
+
+
+def test_claim_grants_by_order_interleaved_plan_uses_offered_by_order(env: BookEnv) -> None:
+    """With five orders of 800 offered grants each interleaved in creation time,
+    per-order claim_grants (both for one of the orders with limit=1 and for an
+    order with no grants) uses auction_grants_offered_by_order and removes no
+    rows by filter under both custom and generic plans."""
+    book = env.book
+    book.add_grade("pro")
+    book.place_offer(
+        offer_id="off-pro",
+        grade="pro",
+        owner="seller",
+        provider="p1",
+        model="m1",
+        limit_price=30,
+        max_concurrency=MAX_OFFER_CONCURRENCY,
+    )
+    book.resume_offer("off-pro")
+
+    n_orders = 5
+    grants_per_order = 800
+    n_grants = n_orders * grants_per_order
+    base_ts = datetime(2030, 7, 3, 12, 0, 0, tzinfo=UTC)
+    with env.pool.connection() as conn, conn.transaction():
+        clear_row = conn.execute(
+            """
+            INSERT INTO auction_clears (
+                grade, cleared_at, index_level, price, volume, demand_at_price, supply_at_price
+            )
+            VALUES ('pro', %s, NULL, 30, %s, %s, %s)
+            RETURNING clear_id
+            """,
+            [base_ts, n_grants, n_grants, n_grants],
+        ).fetchone()
+        assert clear_row is not None
+        clear_id = int(clear_row[0])
+
+        conn.execute(
+            """
+            INSERT INTO auction_orders (
+                order_id, grade, owner, batch_id, status, limit_price, deadline, on_deadline,
+                quantity, open_quantity, granted_quantity, done_quantity,
+                hold_microdollars, charged_microdollars, created_at, updated_at
+            )
+            SELECT
+                'big-o-' || i::text,
+                'pro',
+                'buyer',
+                'big-b-' || i::text,
+                'filled',
+                50,
+                %s + interval '1 hour',
+                'spot',
+                %s,
+                0,
+                %s,
+                0,
+                100000,
+                0,
+                %s,
+                %s
+            FROM generate_series(1, %s) AS s(i)
+            """,
+            [base_ts, grants_per_order, grants_per_order, base_ts, base_ts, n_orders],
+        )
+        conn.execute(
+            """
+            INSERT INTO auction_grants (
+                grant_id, clear_id, grade, order_id, buyer, offer_id, seller,
+                quantity, price, status, claimed_by, lease_expires_at,
+                delivered_quantity, weighted_tokens, charged_microdollars,
+                created_at, updated_at
+            )
+            SELECT
+                'g-' || lpad(i::text, 5, '0'),
+                %s,
+                'pro',
+                'big-o-' || (((i - 1) %% %s) + 1)::text,
+                'buyer',
+                'off-pro',
+                'seller',
+                1,
+                30,
+                'offered',
+                NULL,
+                NULL,
+                0,
+                0,
+                0,
+                %s + (i * interval '1 millisecond'),
+                %s
+            FROM generate_series(1, %s) AS s(i)
+            """,
+            [clear_id, n_orders, base_ts, base_ts, n_grants],
+        )
+        conn.execute("UPDATE auction_offers SET in_flight = %s WHERE offer_id = 'off-pro'", [n_grants])
+        conn.execute("ANALYZE auction_orders, auction_grants")
+
+    rec_pool = _ExplainPool(env.pool)
+    rec_book = AuctionBook(rec_pool)  # type: ignore[arg-type]
+
+    cases: list[tuple[str, Callable[[], tuple[Grant, ...]], list[str], int]] = [
+        (
+            "claim_grants(order_id='big-o-5', limit=1)",
+            lambda: rec_book.claim_grants("gw-1", order_id="big-o-5", limit=1),
+            ["g-00005"],
+            1,
+        ),
+        (
+            "claim_grants(order_id='no-such-order', limit=1)",
+            lambda: rec_book.claim_grants("gw-1", order_id="no-such-order", limit=1),
+            [],
+            0,
+        ),
+    ]
+
+    for label, fn, expected_ids, expected_actual_rows in cases:
+        got = fn()
+        assert [g.grant_id for g in got] == expected_ids
+
+        grant_selects = [(q, p) for q, p in rec_pool.recorded if "FROM auction_grants" in q]
+        assert len(grant_selects) == 1, f"{label} recorded {len(grant_selects)} auction_grants SELECTs"
+        sql_text, sql_params = grant_selects[0]
+        rec_pool.recorded.clear()
+
+        plans = _explain_custom_and_generic(env.pool, sql_text, sql_params)
+        for plan_kind, (plan, plan_root) in plans.items():
+            print(f"\n=== EXPLAIN ({plan_kind}) {label} ===\n{plan}")
+            assert "Seq Scan on auction_grants" not in plan, (
+                f"{label} ({plan_kind}) seq-scanned auction_grants:\n{plan}"
+            )
+            assert "Sort" not in plan, f"{label} ({plan_kind}) added a Sort:\n{plan}"
+            assert re.search(r"\bauction_grants_offered_by_order\b", plan), (
+                f"{label} ({plan_kind}) did not use auction_grants_offered_by_order:\n{plan}"
+            )
+            assert _rows_removed_by_filter(plan_root) == 0, (
+                f"{label} ({plan_kind}) removed rows by filter:\n{plan}"
+            )
+            assert "Rows Removed by Filter" not in plan, (
+                f"{label} ({plan_kind}) removed rows by filter:\n{plan}"
+            )
+            assert int(plan_root["Actual Rows"]) == expected_actual_rows, (
+                f"{label} ({plan_kind}) expected {expected_actual_rows} rows, got {plan_root['Actual Rows']}:\n{plan}"
+            )
 
 
 def test_claim_grants_by_grade_returns_only_that_grade_oldest_first(
@@ -10516,3 +10815,683 @@ def test_claim_grants_by_grade_returns_only_that_grade_oldest_first(
         assert stored.lease_expires_at is None
 
     env.assert_invariants()
+
+
+# --- Lapse-sweep query plans and has_more behaviour ---------------------------
+
+
+_LAPSE_ACTIVE_INDEXES = frozenset({
+    "auction_grants_leases",
+    "auction_grants_leases_by_grade",
+    "auction_grants_to_claim",
+    "auction_grants_to_claim_by_grade",
+    "auction_grants_offered_by_order",
+    "auction_grants_unfinished",
+})
+
+
+def test_lapse_grants_grade_filtered_plan_reads_no_other_grade_rows(
+    env: BookEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With 2,000 expired claimed grants in grade 'busy' and none in 'quiet',
+    lapse_grants(grade='quiet')'s picking statement and both has_more probes
+    use grade-keyed partial indexes and read zero rows of 'busy' under both
+    custom and generic plans."""
+    book = env.book
+    book.add_grade("busy")
+    book.add_grade("quiet")
+    book.place_offer(
+        offer_id="off-busy",
+        grade="busy",
+        owner="seller",
+        provider="p1",
+        model="m1",
+        limit_price=30,
+        max_concurrency=MAX_OFFER_CONCURRENCY,
+    )
+    book.resume_offer("off-busy")
+
+    n_grants = 2_000
+    base_ts = datetime(2030, 7, 5, 12, 0, 0, tzinfo=UTC)
+    sweep_ts = base_ts + timedelta(seconds=2)
+    with env.pool.connection() as conn, conn.transaction():
+        clear_row = conn.execute(
+            """
+            INSERT INTO auction_clears (
+                grade, cleared_at, index_level, price, volume, demand_at_price, supply_at_price
+            )
+            VALUES ('busy', %s, NULL, 30, %s, %s, %s)
+            RETURNING clear_id
+            """,
+            [base_ts, n_grants, n_grants, n_grants],
+        ).fetchone()
+        assert clear_row is not None
+        clear_id = int(clear_row[0])
+
+        conn.execute(
+            """
+            INSERT INTO auction_orders (
+                order_id, grade, owner, batch_id, status, limit_price, deadline, on_deadline,
+                quantity, open_quantity, granted_quantity, done_quantity,
+                hold_microdollars, charged_microdollars, created_at, updated_at
+            )
+            SELECT
+                'o-' || lpad(i::text, 5, '0'),
+                'busy',
+                'buyer',
+                'b-' || lpad(i::text, 5, '0'),
+                'filled',
+                50,
+                %s + interval '1 hour',
+                'spot',
+                1,
+                0,
+                1,
+                0,
+                100,
+                0,
+                %s,
+                %s
+            FROM generate_series(1, %s) AS s(i)
+            """,
+            [base_ts, base_ts, base_ts, n_grants],
+        )
+        conn.execute(
+            """
+            INSERT INTO auction_grants (
+                grant_id, clear_id, grade, order_id, buyer, offer_id, seller,
+                quantity, price, status, claimed_by, lease_expires_at,
+                delivered_quantity, weighted_tokens, charged_microdollars,
+                created_at, updated_at
+            )
+            SELECT
+                'g-' || lpad(i::text, 5, '0'),
+                %s,
+                'busy',
+                'o-' || lpad(i::text, 5, '0'),
+                'buyer',
+                'off-busy',
+                'seller',
+                1,
+                30,
+                'claimed',
+                'gw-busy',
+                %s + interval '1 second',
+                0,
+                0,
+                0,
+                %s,
+                %s
+            FROM generate_series(1, %s) AS s(i)
+            """,
+            [clear_id, base_ts, base_ts, base_ts, n_grants],
+        )
+        conn.execute("UPDATE auction_offers SET in_flight = %s WHERE offer_id = 'off-busy'", [n_grants])
+        conn.execute("ANALYZE auction_orders, auction_grants")
+
+    rec_pool = _ExplainPool(env.pool)
+    rec_book = AuctionBook(rec_pool)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: sweep_ts)
+        res = rec_book.lapse_grants(offered_max_age_seconds=60, grade="quiet", limit=5)
+    assert res == LapseResult(grants=(), has_more=False)
+
+    grant_selects = [(q, p) for q, p in rec_pool.recorded if "FROM auction_grants" in q]
+    assert len(grant_selects) == 3, (
+        f"expected pick + claimed probe + offered probe, got {len(grant_selects)}"
+    )
+    stmt_specs = [
+        ("lapse_grants(grade='quiet') pick", grant_selects[0], "auction_grants_leases_by_grade", False),
+        ("lapse_grants(grade='quiet') probe claimed", grant_selects[1], "auction_grants_leases_by_grade", True),
+        ("lapse_grants(grade='quiet') probe offered", grant_selects[2], "auction_grants_to_claim_by_grade", True),
+    ]
+
+    for label, (sql_text, sql_params), expected_index, forbid_sort in stmt_specs:
+        plans = _explain_custom_and_generic(env.pool, sql_text, sql_params)
+        for plan_kind, (plan, plan_root) in plans.items():
+            print(f"\n=== EXPLAIN ({plan_kind}) {label} ===\n{plan}")
+            assert "Seq Scan on auction_grants" not in plan, (
+                f"{label} ({plan_kind}) seq-scanned auction_grants:\n{plan}"
+            )
+            if forbid_sort:
+                assert "Sort" not in plan, f"{label} ({plan_kind}) added a Sort:\n{plan}"
+            assert re.search(rf"\b{expected_index}\b", plan), (
+                f"{label} ({plan_kind}) did not use {expected_index}:\n{plan}"
+            )
+            assert _rows_removed_by_filter(plan_root) == 0, (
+                f"{label} ({plan_kind}) removed rows of busy by filter:\n{plan}"
+            )
+            assert "Rows Removed by Filter" not in plan, (
+                f"{label} ({plan_kind}) removed rows of busy by filter:\n{plan}"
+            )
+            grant_nodes = [
+                n for n in _walk_plan_nodes(plan_root) if n.get("Relation Name") == "auction_grants"
+            ]
+            assert grant_nodes, f"{label} ({plan_kind}) missing auction_grants scan:\n{plan}"
+            assert all(int(n.get("Actual Rows", 0)) == 0 for n in grant_nodes), (
+                f"{label} ({plan_kind}) read rows of busy:\n{plan}"
+            )
+
+
+def test_lapse_grants_plan_reads_no_settled_history_and_no_seq_scan(
+    env: BookEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With 5,000 settled grants and 4,000 fresh offered grants (none old enough
+    to lapse), lapse_grants probes (with and without a grade) and picking
+    statements never seq-scan auction_grants and read no settled row under both
+    custom and generic plans."""
+    book = env.book
+    book.add_grade("busy")
+    book.add_grade("quiet")
+    book.place_offer(
+        offer_id="off-busy",
+        grade="busy",
+        owner="seller",
+        provider="p1",
+        model="m1",
+        limit_price=30,
+        max_concurrency=MAX_OFFER_CONCURRENCY,
+    )
+    book.resume_offer("off-busy")
+
+    n_settled = 5_000
+    n_offered = 4_000
+    n_total = n_settled + n_offered
+    base_ts = datetime(2030, 7, 6, 12, 0, 0, tzinfo=UTC)
+    sweep_ts = base_ts + timedelta(seconds=20)
+    with env.pool.connection() as conn, conn.transaction():
+        clear_row = conn.execute(
+            """
+            INSERT INTO auction_clears (
+                grade, cleared_at, index_level, price, volume, demand_at_price, supply_at_price
+            )
+            VALUES ('busy', %s, NULL, 30, %s, %s, %s)
+            RETURNING clear_id
+            """,
+            [base_ts, n_total, n_total, n_total],
+        ).fetchone()
+        assert clear_row is not None
+        clear_id = int(clear_row[0])
+
+        conn.execute(
+            """
+            INSERT INTO auction_orders (
+                order_id, grade, owner, batch_id, status, limit_price, deadline, on_deadline,
+                quantity, open_quantity, granted_quantity, done_quantity,
+                hold_microdollars, charged_microdollars, created_at, updated_at
+            )
+            SELECT
+                'o-' || lpad(i::text, 5, '0'),
+                'busy',
+                'buyer',
+                'b-' || lpad(i::text, 5, '0'),
+                'filled',
+                50,
+                %s + interval '2 hours',
+                'spot',
+                1,
+                0,
+                CASE WHEN i > %s THEN 1 ELSE 0 END,
+                CASE WHEN i <= %s THEN 1 ELSE 0 END,
+                100,
+                0,
+                %s,
+                %s
+            FROM generate_series(1, %s) AS s(i)
+            """,
+            [base_ts, n_settled, n_settled, base_ts, base_ts, n_total],
+        )
+        conn.execute(
+            """
+            INSERT INTO auction_grants (
+                grant_id, clear_id, grade, order_id, buyer, offer_id, seller,
+                quantity, price, status, claimed_by, lease_expires_at,
+                delivered_quantity, weighted_tokens, charged_microdollars,
+                created_at, updated_at
+            )
+            SELECT
+                'g-' || lpad(i::text, 5, '0'),
+                %s,
+                'busy',
+                'o-' || lpad(i::text, 5, '0'),
+                'buyer',
+                'off-busy',
+                'seller',
+                1,
+                30,
+                CASE WHEN i <= %s THEN 'settled' ELSE 'offered' END,
+                CASE WHEN i <= %s THEN 'gw-busy' ELSE NULL END,
+                NULL,
+                CASE WHEN i <= %s THEN 1 ELSE 0 END,
+                0,
+                0,
+                %s + (i * interval '1 millisecond'),
+                %s
+            FROM generate_series(1, %s) AS s(i)
+            """,
+            [clear_id, n_settled, n_settled, n_settled, base_ts, base_ts, n_total],
+        )
+        conn.execute("UPDATE auction_offers SET in_flight = %s WHERE offer_id = 'off-busy'", [n_offered])
+        conn.execute("ANALYZE auction_orders, auction_grants")
+
+    def _assert_no_settled_scan(
+        label: str,
+        sql_text: str,
+        sql_params: Sequence[Any],
+        *,
+        expected_indexes: tuple[str, ...] | None = None,
+        forbid_sort: bool = False,
+        forbid_filter_removals: bool = True,
+    ) -> None:
+        plans = _explain_custom_and_generic(env.pool, sql_text, sql_params)
+        for plan_kind, (plan, plan_root) in plans.items():
+            print(f"\n=== EXPLAIN ({plan_kind}) {label} ===\n{plan}")
+            assert "Seq Scan on auction_grants" not in plan, (
+                f"{label} ({plan_kind}) seq-scanned auction_grants:\n{plan}"
+            )
+            if forbid_sort:
+                assert "Sort" not in plan, f"{label} ({plan_kind}) added a Sort:\n{plan}"
+            if forbid_filter_removals:
+                assert _rows_removed_by_filter(plan_root) == 0, (
+                    f"{label} ({plan_kind}) removed rows by filter:\n{plan}"
+                )
+                assert "Rows Removed by Filter" not in plan, (
+                    f"{label} ({plan_kind}) removed rows by filter:\n{plan}"
+                )
+            # Every index scan on auction_grants must use a partial index that excludes
+            # settled/lapsed history, proving zero settled rows are ever read.
+            index_nodes = [n for n in _walk_plan_nodes(plan_root) if "Index Name" in n]
+            assert index_nodes, f"{label} ({plan_kind}) used no index:\n{plan}"
+            used_indexes = {str(n["Index Name"]) for n in index_nodes}
+            assert used_indexes <= _LAPSE_ACTIVE_INDEXES, (
+                f"{label} ({plan_kind}) scanned index covering settled history {used_indexes}:\n{plan}"
+            )
+            if expected_indexes is not None:
+                assert any(idx in used_indexes for idx in expected_indexes), (
+                    f"{label} ({plan_kind}) did not use any of {expected_indexes} "
+                    f"(used {used_indexes}):\n{plan}"
+                )
+
+    rec_pool = _ExplainPool(env.pool)
+    rec_book = AuctionBook(rec_pool)  # type: ignore[arg-type]
+
+    for grade_filter in (None, "quiet", "busy"):
+        rec_pool.recorded.clear()
+        with monkeypatch.context() as mp:
+            mp.setattr(book_mod, "_clock_timestamp", lambda _conn: sweep_ts)
+            res = rec_book.lapse_grants(offered_max_age_seconds=3600, grade=grade_filter, limit=500)
+        assert res == LapseResult(grants=(), has_more=False)
+
+        grant_selects = [(q, p) for q, p in rec_pool.recorded if "FROM auction_grants" in q]
+        assert grant_selects, f"grade={grade_filter!r} recorded no auction_grants SELECTs"
+        pick_q = grant_selects[0]
+        probe_qs = grant_selects[1:]
+        assert probe_qs, f"grade={grade_filter!r} recorded no has_more probe"
+
+        _assert_no_settled_scan(
+            f"neon lapse(grade={grade_filter!r}) pick",
+            pick_q[0],
+            pick_q[1],
+            forbid_filter_removals=(grade_filter is not None),
+        )
+        # Check every probe statement's custom & generic plan before checking probe count,
+        # so an old single-statement OR probe fails directly on its generic Seq Scan.
+        for idx, probe_q in enumerate(probe_qs):
+            _assert_no_settled_scan(
+                f"neon lapse(grade={grade_filter!r}) probe[{idx}]",
+                probe_q[0],
+                probe_q[1],
+            )
+        assert len(probe_qs) == 2, (
+            f"grade={grade_filter!r} expected claimed + offered probes, got {len(probe_qs)}"
+        )
+        claimed_probe_q, offered_probe_q = probe_qs
+        if grade_filter is None:
+            _assert_no_settled_scan(
+                "neon lapse(grade=None) probe claimed (0 claimed)",
+                claimed_probe_q[0],
+                claimed_probe_q[1],
+                expected_indexes=("auction_grants_leases", "auction_grants_leases_by_grade"),
+            )
+            _assert_no_settled_scan(
+                "neon lapse(grade=None) probe offered",
+                offered_probe_q[0],
+                offered_probe_q[1],
+                expected_indexes=("auction_grants_to_claim",),
+                forbid_sort=True,
+            )
+        else:
+            _assert_no_settled_scan(
+                f"neon lapse(grade={grade_filter!r}) probe claimed",
+                claimed_probe_q[0],
+                claimed_probe_q[1],
+                expected_indexes=("auction_grants_leases_by_grade",),
+                forbid_sort=True,
+            )
+            # For the empty grade 'quiet' both custom and generic plans use
+            # auction_grants_to_claim_by_grade without a Sort; for 'busy' (the
+            # only grade holding rows, all fresher than cutoff), custom planning
+            # may pick the narrower auction_grants_to_claim partial index (still
+            # 0 rows read, 0 settled rows) while generic planning uses
+            # auction_grants_to_claim_by_grade.
+            _assert_no_settled_scan(
+                f"neon lapse(grade={grade_filter!r}) probe offered",
+                offered_probe_q[0],
+                offered_probe_q[1],
+                expected_indexes=(
+                    ("auction_grants_to_claim_by_grade",)
+                    if grade_filter == "quiet"
+                    else ("auction_grants_to_claim_by_grade", "auction_grants_to_claim")
+                ),
+                forbid_sort=(grade_filter == "quiet"),
+            )
+
+    # Also verify with 100 active (unexpired) claimed grants alongside the 5,000 settled
+    # and 3,900 fresh offered grants: unfiltered claimed probe must use auction_grants_leases
+    # with no Sort and no Seq Scan under both custom and generic plans.
+    with env.pool.connection() as conn, conn.transaction():
+        conn.execute(
+            """
+            UPDATE auction_grants
+            SET status = 'claimed',
+                claimed_by = 'gw-busy',
+                lease_expires_at = %s + interval '10 minutes'
+            WHERE status = 'offered' AND grant_id <= 'g-05100'
+            """,
+            [sweep_ts],
+        )
+        conn.execute("ANALYZE auction_grants")
+
+    for grade_filter in (None, "quiet"):
+        rec_pool.recorded.clear()
+        with monkeypatch.context() as mp:
+            mp.setattr(book_mod, "_clock_timestamp", lambda _conn: sweep_ts)
+            res = rec_book.lapse_grants(offered_max_age_seconds=3600, grade=grade_filter, limit=500)
+        assert res == LapseResult(grants=(), has_more=False)
+        grant_selects = [(q, p) for q, p in rec_pool.recorded if "FROM auction_grants" in q]
+        assert len(grant_selects) == 3
+        _, claimed_probe_q, offered_probe_q = grant_selects
+        _assert_no_settled_scan(
+            f"neon+claimed lapse(grade={grade_filter!r}) probe claimed",
+            claimed_probe_q[0],
+            claimed_probe_q[1],
+            expected_indexes=(
+                ("auction_grants_leases",) if grade_filter is None else ("auction_grants_leases_by_grade",)
+            ),
+            forbid_sort=True,
+        )
+        _assert_no_settled_scan(
+            f"neon+claimed lapse(grade={grade_filter!r}) probe offered",
+            offered_probe_q[0],
+            offered_probe_q[1],
+            expected_indexes=(
+                ("auction_grants_to_claim",)
+                if grade_filter is None
+                else ("auction_grants_to_claim_by_grade",)
+            ),
+            forbid_sort=True,
+        )
+
+
+@pytest.mark.parametrize("grade_filter", [None, "pro"], ids=["unfiltered", "grade_filtered"])
+@pytest.mark.parametrize("remaining_kind", ["claimed", "offered"])
+def test_lapse_grants_has_more_for_remaining_claimed_or_offered_and_other_grade(
+    env: BookEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    grade_filter: str | None,
+    remaining_kind: str,
+) -> None:
+    """has_more is True when one more lapsable grant remains beyond the limit
+    (whether an expired claimed grant or an old offered grant, with or without a
+    grade filter) and False once only another grade's lapsable grants remain."""
+    g1, g2 = _seed_grade_with_grants(env, "pro", 2)
+    assert g1.grant_id < g2.grant_id
+    if grade_filter is not None:
+        other_claimed, other_offered = _seed_other_grade_eligible_grants(env, grade="other")
+
+    t_sweep = max(g1.created_at, g2.created_at) + timedelta(seconds=120)
+    # g1 is always lapsed first (limit=1); configure g2 as the sole remaining lapsable grant
+    # of the requested kind.
+    env.age_offered_grant(g1.grant_id, age_seconds=120, now=t_sweep)
+    if remaining_kind == "claimed":
+        claimed = env.book.claim_grants("gw-1", order_id=g2.order_id, limit=1, lease_seconds=60)
+        assert [g.grant_id for g in claimed] == [g2.grant_id]
+        env.expire_grant_lease(g2.grant_id, now=t_sweep)
+    else:
+        env.age_offered_grant(g2.grant_id, age_seconds=120, now=t_sweep)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_sweep)
+        first = env.book.lapse_grants(offered_max_age_seconds=60, grade=grade_filter, limit=1)
+        assert [g.grant_id for g in first.grants] == [g1.grant_id]
+        assert first.has_more is True
+
+        second = env.book.lapse_grants(offered_max_age_seconds=60, grade=grade_filter, limit=1)
+        assert [g.grant_id for g in second.grants] == [g2.grant_id]
+        # When grade='pro', grade 'other' still holds both an expired claimed grant and
+        # an old offered grant, yet has_more must be False.
+        assert second.has_more is False
+
+    if grade_filter is not None:
+        assert env.book.get_grant(other_claimed.grant_id).status is GrantStatus.CLAIMED  # type: ignore[union-attr]
+        assert env.book.get_grant(other_offered.grant_id).status is GrantStatus.OFFERED  # type: ignore[union-attr]
+
+    env.assert_invariants()
+
+
+@pytest.mark.parametrize("grade_filter", [None, "pro"], ids=["unfiltered", "grade_filtered"])
+@pytest.mark.parametrize("remaining_kind", ["claimed", "offered"])
+def test_lapse_grants_has_more_false_when_only_remaining_grant_is_locked(
+    env: BookEnv,
+    grade_filter: str | None,
+    remaining_kind: str,
+) -> None:
+    """has_more is False when the only remaining lapsable grant (whether an
+    expired claimed grant or an old offered grant, with or without a grade
+    filter) is locked by another transaction, and lapses once unlocked."""
+    g1, g2 = _seed_grade_with_grants(env, "pro", 2)
+    assert g1.grant_id < g2.grant_id
+    if grade_filter is not None:
+        other_claimed, other_offered = _seed_other_grade_eligible_grants(env, grade="other")
+
+    env.age_offered_grant(g1.grant_id, age_seconds=120)
+    if remaining_kind == "claimed":
+        claimed = env.book.claim_grants("gw-1", order_id=g2.order_id, limit=1, lease_seconds=60)
+        assert [g.grant_id for g in claimed] == [g2.grant_id]
+        env.expire_grant_lease(g2.grant_id, past_seconds=10)
+    else:
+        env.age_offered_grant(g2.grant_id, age_seconds=120)
+
+    pool2 = env.make_pool(max_size=2, lock_timeout_ms=30_000)
+    book2 = AuctionBook(pool2)
+    try:
+        with env.open_raw_connection(autocommit=False, lock_timeout_ms=30_000) as holder:
+            holder.execute("SELECT 1 FROM auction_grants WHERE grant_id = %s FOR UPDATE", [g2.grant_id])
+
+            res_first = book2.lapse_grants(offered_max_age_seconds=60, grade=grade_filter, limit=1)
+            assert [g.grant_id for g in res_first.grants] == [g1.grant_id]
+            assert res_first.has_more is False
+
+            res_empty = book2.lapse_grants(offered_max_age_seconds=60, grade=grade_filter, limit=5)
+            assert res_empty == LapseResult(grants=(), has_more=False)
+
+            holder.rollback()
+
+        res_after = book2.lapse_grants(offered_max_age_seconds=60, grade=grade_filter, limit=5)
+        assert [g.grant_id for g in res_after.grants] == [g2.grant_id]
+        assert res_after.has_more is False
+    finally:
+        pool2.close()
+
+    if grade_filter is not None:
+        assert env.book.get_grant(other_claimed.grant_id).status is GrantStatus.CLAIMED  # type: ignore[union-attr]
+        assert env.book.get_grant(other_offered.grant_id).status is GrantStatus.OFFERED  # type: ignore[union-attr]
+
+    env.assert_invariants()
+
+
+# --- Ready-orders plan under settled history and generic prepared plans -------
+
+
+def test_ready_orders_plan_reads_no_settled_grants_and_no_orders_seq_scan(env: BookEnv) -> None:
+    """With 5,000 settled grants on older orders and 4,000 offered grants on
+    newer orders, ready_orders(limit=10) (with and without after_order_id) uses
+    auction_grants_offered_by_order, reads no settled grant, and avoids both
+    Seq Scan on auction_grants and Hash Join / Seq Scan on auction_orders under
+    both custom and generic plans."""
+    book = env.book
+    book.add_grade("pro")
+    book.place_offer(
+        offer_id="off-1",
+        grade="pro",
+        owner="seller",
+        provider="p1",
+        model="m1",
+        limit_price=30,
+        max_concurrency=MAX_OFFER_CONCURRENCY,
+    )
+    book.resume_offer("off-1")
+
+    n_settled = 5_000
+    n_offered = 4_000
+    n_total = n_settled + n_offered
+    base_ts = datetime(2030, 7, 7, 12, 0, 0, tzinfo=UTC)
+    with env.pool.connection() as conn, conn.transaction():
+        clear_row = conn.execute(
+            """
+            INSERT INTO auction_clears (
+                grade, cleared_at, index_level, price, volume, demand_at_price, supply_at_price
+            )
+            VALUES ('pro', %s, NULL, 30, %s, %s, %s)
+            RETURNING clear_id
+            """,
+            [base_ts, n_total, n_total, n_total],
+        ).fetchone()
+        assert clear_row is not None
+        clear_id = int(clear_row[0])
+
+        conn.execute(
+            """
+            INSERT INTO auction_orders (
+                order_id, grade, owner, batch_id, status, limit_price, deadline, on_deadline,
+                quantity, open_quantity, granted_quantity, done_quantity,
+                hold_microdollars, charged_microdollars, created_at, updated_at
+            )
+            SELECT
+                'o-' || lpad(i::text, 5, '0'),
+                'pro',
+                'buyer',
+                'b-' || lpad(i::text, 5, '0'),
+                'filled',
+                50,
+                %s + interval '2 hours',
+                'spot',
+                1,
+                0,
+                CASE WHEN i > %s THEN 1 ELSE 0 END,
+                CASE WHEN i <= %s THEN 1 ELSE 0 END,
+                100,
+                0,
+                %s,
+                %s
+            FROM generate_series(1, %s) AS s(i)
+            """,
+            [base_ts, n_settled, n_settled, base_ts, base_ts, n_total],
+        )
+        conn.execute(
+            """
+            INSERT INTO auction_grants (
+                grant_id, clear_id, grade, order_id, buyer, offer_id, seller,
+                quantity, price, status, claimed_by, lease_expires_at,
+                delivered_quantity, weighted_tokens, charged_microdollars,
+                created_at, updated_at
+            )
+            SELECT
+                'g-' || lpad(i::text, 5, '0'),
+                %s,
+                'pro',
+                'o-' || lpad(i::text, 5, '0'),
+                'buyer',
+                'off-1',
+                'seller',
+                1,
+                30,
+                CASE WHEN i <= %s THEN 'settled' ELSE 'offered' END,
+                CASE WHEN i <= %s THEN 'gw-1' ELSE NULL END,
+                NULL,
+                CASE WHEN i <= %s THEN 1 ELSE 0 END,
+                0,
+                0,
+                %s + (i * interval '1 millisecond'),
+                %s
+            FROM generate_series(1, %s) AS s(i)
+            """,
+            [clear_id, n_settled, n_settled, n_settled, base_ts, base_ts, n_total],
+        )
+        conn.execute("UPDATE auction_offers SET in_flight = %s WHERE offer_id = 'off-1'", [n_offered])
+        conn.execute("ANALYZE auction_orders, auction_grants")
+
+    rec_pool = _ExplainPool(env.pool)
+    rec_book = AuctionBook(rec_pool)  # type: ignore[arg-type]
+
+    cases: list[tuple[str, Callable[[], tuple[ReadyOrder, ...]], list[str]]] = [
+        (
+            "ready_orders(limit=10)",
+            lambda: rec_book.ready_orders(limit=10),
+            [f"o-{i:05d}" for i in range(5_001, 5_011)],
+        ),
+        (
+            "ready_orders(limit=10, after_order_id='o-06000')",
+            lambda: rec_book.ready_orders(limit=10, after_order_id="o-06000"),
+            [f"o-{i:05d}" for i in range(6_001, 6_011)],
+        ),
+    ]
+
+    for label, fn, expected_ids in cases:
+        rec_pool.recorded.clear()
+        got = fn()
+        assert [row.order_id for row in got] == expected_ids
+        for row in got:
+            idx = int(row.order_id.split("-")[1])
+            assert row.batch_id == f"b-{idx:05d}"
+            assert row.grade == "pro"
+            assert row.offered_grants == 1
+            assert row.offered_quantity == 1
+            assert row.oldest_offered_at == base_ts + timedelta(milliseconds=idx)
+
+        assert len(rec_pool.recorded) == 1, f"{label} recorded {len(rec_pool.recorded)} SELECTs"
+        sql_text, sql_params = rec_pool.recorded[0]
+
+        plans = _explain_custom_and_generic(env.pool, sql_text, sql_params)
+        for plan_kind, (plan, plan_root) in plans.items():
+            print(f"\n=== EXPLAIN ({plan_kind}) {label} ===\n{plan}")
+            assert "Seq Scan on auction_grants" not in plan, (
+                f"{label} ({plan_kind}) seq-scanned auction_grants:\n{plan}"
+            )
+            assert "Seq Scan on auction_orders" not in plan, (
+                f"{label} ({plan_kind}) seq-scanned auction_orders:\n{plan}"
+            )
+            assert "Hash Join" not in plan, f"{label} ({plan_kind}) used Hash Join:\n{plan}"
+            assert "auction_grants_by_order" not in plan, (
+                f"{label} ({plan_kind}) scanned auction_grants_by_order over settled history:\n{plan}"
+            )
+            assert re.search(r"\bauction_grants_offered_by_order\b", plan), (
+                f"{label} ({plan_kind}) did not use auction_grants_offered_by_order:\n{plan}"
+            )
+            assert re.search(r"\bIndex Scan using auction_orders_(?:pkey|grade_and_owner)\b", plan), (
+                f"{label} ({plan_kind}) did not probe auction_orders by unique index:\n{plan}"
+            )
+            assert _rows_removed_by_filter(plan_root) == 0, (
+                f"{label} ({plan_kind}) removed rows by filter (read settled grants):\n{plan}"
+            )
+            assert "Rows Removed by Filter" not in plan, (
+                f"{label} ({plan_kind}) removed rows by filter:\n{plan}"
+            )
+            order_nodes = [
+                n for n in _walk_plan_nodes(plan_root) if n.get("Relation Name") == "auction_orders"
+            ]
+            assert order_nodes, f"{label} ({plan_kind}) missing auction_orders scan:\n{plan}"
+            assert all(int(n.get("Actual Loops", 0)) == 10 for n in order_nodes), (
+                f"{label} ({plan_kind}) probed auction_orders != 10 times:\n{plan}"
+            )

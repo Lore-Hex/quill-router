@@ -10,6 +10,7 @@ import os
 import re
 import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
 from urllib.parse import urlsplit
@@ -266,6 +267,29 @@ _AUCTION_FORBIDDEN_SCHEMAS = frozenset({"public", "information_schema"})
 _PEM_CERT_BLOCK_RE = re.compile(
     r"-----BEGIN CERTIFICATE-----\n([A-Za-z0-9+/=\s]+?)\n-----END CERTIFICATE-----"
 )
+
+
+def auction_dsn_destinations_are_tcp(params: Mapping[str, Any]) -> bool:
+    """True when every destination of a parsed libpq connection string is TCP.
+
+    libpq takes ``host`` and ``hostaddr`` as comma-separated lists, one entry
+    per destination. A destination is TCP when its ``hostaddr`` is set, or when
+    its ``host`` is set and is not a socket: a ``host`` that begins with ``/``
+    is a Unix socket directory and one that begins with ``@`` is an abstract
+    socket. A destination with neither is libpq's default, which is a Unix
+    socket. On a socket libpq makes no TLS handshake, so ``sslmode`` and the
+    certificate authority are ignored there.
+    """
+    hosts = str(params.get("host") or "").split(",")
+    addrs = str(params.get("hostaddr") or "").split(",")
+    for index in range(max(len(hosts), len(addrs))):
+        host = hosts[index].strip() if index < len(hosts) else ""
+        addr = addrs[index].strip() if index < len(addrs) else ""
+        if addr:
+            continue
+        if not host or host.startswith(("/", "@")):
+            return False
+    return True
 
 
 def validate_auction_ca_pem(raw: str) -> str:
@@ -2468,7 +2492,7 @@ class Settings(BaseSettings):
             params: dict[str, Any] = {}
             try:
                 params = conninfo_to_dict(dsn)
-            except (psycopg.ProgrammingError, UnicodeEncodeError):
+            except (psycopg.ProgrammingError, UnicodeError):
                 parse_failed = True
             if parse_failed:
                 raise ValueError(
@@ -2501,6 +2525,12 @@ class Settings(BaseSettings):
                     raise ValueError(
                         "outside local/test, TR_AUCTION_DATABASE_URL requires a server "
                         "certificate authority via sslrootcert or TR_AUCTION_DATABASE_CA_PEM"
+                    )
+                if not auction_dsn_destinations_are_tcp(params):
+                    raise ValueError(
+                        "outside local/test, TR_AUCTION_DATABASE_URL must name a TCP host "
+                        "for every destination: libpq ignores sslmode on a Unix socket, "
+                        "and a connection string with no host uses one"
                     )
         return self
 

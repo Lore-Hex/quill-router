@@ -27,9 +27,10 @@ edge of a deadlock cycle:
   (never waiting on a locked grant), and ``renew_lease`` / ``settle_grant``
   lock only a single grant, so no transaction ever waits on a grant while
   holding another grant or any lock later in the order.
-* The final ``has_more`` probe in ``lapse_grants`` locks a grant after orders
-  and offers. This is equally safe because it is the last statement of the
-  transaction and uses ``FOR UPDATE SKIP LOCKED``, so it never waits.
+* The final ``has_more`` probe in ``lapse_grants`` (two statements, the second
+  only when the first finds nothing) locks at most one grant, after orders and
+  offers. This is equally safe because it ends the transaction and uses
+  ``FOR UPDATE SKIP LOCKED``, so it never waits.
 
 Rounds lock their grade row ``FOR NO KEY UPDATE NOWAIT``, which refuses a
 second concurrent matcher (or a round racing a halt or resume) without blocking
@@ -1979,16 +1980,23 @@ class AuctionBook:
                 ).fetchall()
             else:
                 assert order_id is not None
+                # `order_id >= x AND order_id <= x` selects exactly the rows
+                # that `order_id = x` selects. It is written this way, with
+                # order_id kept in ORDER BY, so that the planner reads
+                # auction_grants_offered_by_order. Given `order_id = x` it
+                # drops order_id from the sort order and can choose
+                # auction_grants_to_claim instead, which reads other orders'
+                # offered grants on the way.
                 picked = conn.execute(
                     """
                     SELECT grant_id
                     FROM auction_grants
-                    WHERE status = 'offered' AND order_id = %s
-                    ORDER BY created_at, grant_id
+                    WHERE status = 'offered' AND order_id >= %s AND order_id <= %s
+                    ORDER BY order_id, created_at, grant_id
                     FOR UPDATE SKIP LOCKED
                     LIMIT %s
                     """,
-                    [order_id, effective_limit],
+                    [order_id, order_id, effective_limit],
                 ).fetchall()
             if not picked:
                 return ()
@@ -2384,6 +2392,12 @@ class AuctionBook:
                     [lapse_now, lapse_now, offered_max_age_seconds, limit],
                 ).fetchall()
             else:
+                # `grade >= x AND grade <= x` selects exactly the rows that
+                # `grade = x` selects. Writing it as a range keeps the planner
+                # from treating `grade = $1` as high-selectivity under a
+                # generic plan (when one grade dominates the table) and falling
+                # back to auction_grants_unfinished, which would walk other
+                # grades' grants.
                 rows = conn.execute(
                     """
                     SELECT grant_id, clear_id, grade, order_id, buyer, offer_id, seller,
@@ -2391,14 +2405,14 @@ class AuctionBook:
                            delivered_quantity, weighted_tokens, charged_microdollars,
                            created_at, updated_at
                     FROM auction_grants
-                    WHERE grade = %s
+                    WHERE grade >= %s AND grade <= %s
                       AND ((status = 'claimed' AND lease_expires_at <= %s)
                            OR (status = 'offered' AND created_at <= %s - (%s * interval '1 second')))
                     ORDER BY grant_id ASC
                     FOR UPDATE SKIP LOCKED
                     LIMIT %s
                     """,
-                    [grade, lapse_now, lapse_now, offered_max_age_seconds, limit],
+                    [grade, grade, lapse_now, lapse_now, offered_max_age_seconds, limit],
                 ).fetchall()
 
             lapsed: list[Grant] = []
@@ -2523,36 +2537,69 @@ class AuctionBook:
                         [new_in_flight, lapse_now, offer_id],
                     )
 
-            # Final remaining-work probe: takes a grant lock after orders and
-            # offers, outside the documented lock order. Safe because it is the
-            # last statement of the transaction and uses SKIP LOCKED, so it
-            # never waits and cannot form the waiting edge of a deadlock cycle.
+            # Final remaining-work probe: takes at most one grant lock after
+            # orders and offers, outside the documented lock order. Safe
+            # because it runs at the end of the transaction and uses
+            # SKIP LOCKED, so it never waits and cannot form the waiting edge
+            # of a deadlock cycle. Split into two short existence queries
+            # (claimed first, then offered only if claimed found nothing), each
+            # ordered by its partial index's key (with grade spelled as a range
+            # when filtered) so PostgreSQL never falls back to a Seq Scan or
+            # cross-grade scan under a prepared generic plan.
             probe_now = _clock_timestamp(conn)
             if grade is None:
                 more_row = conn.execute(
                     """
                     SELECT 1
                     FROM auction_grants
-                    WHERE (status = 'claimed' AND lease_expires_at <= %s)
-                       OR (status = 'offered' AND created_at <= %s - (%s * interval '1 second'))
+                    WHERE status = 'claimed' AND lease_expires_at <= %s
+                    ORDER BY lease_expires_at ASC
                     FOR UPDATE SKIP LOCKED
                     LIMIT 1
                     """,
-                    [probe_now, probe_now, offered_max_age_seconds],
+                    [probe_now],
                 ).fetchone()
+                if more_row is None:
+                    more_row = conn.execute(
+                        """
+                        SELECT 1
+                        FROM auction_grants
+                        WHERE status = 'offered'
+                          AND created_at <= %s - (%s * interval '1 second')
+                        ORDER BY created_at ASC
+                        FOR UPDATE SKIP LOCKED
+                        LIMIT 1
+                        """,
+                        [probe_now, offered_max_age_seconds],
+                    ).fetchone()
             else:
                 more_row = conn.execute(
                     """
                     SELECT 1
                     FROM auction_grants
-                    WHERE grade = %s
-                      AND ((status = 'claimed' AND lease_expires_at <= %s)
-                           OR (status = 'offered' AND created_at <= %s - (%s * interval '1 second')))
+                    WHERE status = 'claimed'
+                      AND grade >= %s AND grade <= %s
+                      AND lease_expires_at <= %s
+                    ORDER BY grade, lease_expires_at ASC
                     FOR UPDATE SKIP LOCKED
                     LIMIT 1
                     """,
-                    [grade, probe_now, probe_now, offered_max_age_seconds],
+                    [grade, grade, probe_now],
                 ).fetchone()
+                if more_row is None:
+                    more_row = conn.execute(
+                        """
+                        SELECT 1
+                        FROM auction_grants
+                        WHERE status = 'offered'
+                          AND grade >= %s AND grade <= %s
+                          AND created_at <= %s - (%s * interval '1 second')
+                        ORDER BY grade, created_at ASC
+                        FOR UPDATE SKIP LOCKED
+                        LIMIT 1
+                        """,
+                        [grade, grade, probe_now, offered_max_age_seconds],
+                    ).fetchone()
 
             return LapseResult(grants=tuple(lapsed), has_more=more_row is not None)
 
@@ -2813,6 +2860,11 @@ class AuctionBook:
             _require_identifier(after_order_id, "after_order_id")
 
         with self._pool.connection() as conn, conn.transaction():
+            # `auction_orders.order_id` is the primary key (and referenced by FK
+            # from `auction_grants`), so `JOIN LATERAL (... LIMIT 1) o ON true`
+            # matches the exact same unique order row as a plain join while
+            # keeping PostgreSQL from flattening the join into a Hash Join with
+            # a Seq Scan on `auction_orders` under a prepared generic plan.
             if after_order_id is None:
                 rows = conn.execute(
                     """
@@ -2833,7 +2885,12 @@ class AuctionBook:
                         ORDER BY order_id ASC
                         LIMIT %s
                     ) r
-                    JOIN auction_orders o ON o.order_id = r.order_id
+                    JOIN LATERAL (
+                        SELECT o.batch_id, o.grade
+                        FROM auction_orders o
+                        WHERE o.order_id = r.order_id
+                        LIMIT 1
+                    ) o ON true
                     ORDER BY r.order_id ASC
                     """,
                     [limit],
@@ -2859,7 +2916,12 @@ class AuctionBook:
                         ORDER BY order_id ASC
                         LIMIT %s
                     ) r
-                    JOIN auction_orders o ON o.order_id = r.order_id
+                    JOIN LATERAL (
+                        SELECT o.batch_id, o.grade
+                        FROM auction_orders o
+                        WHERE o.order_id = r.order_id
+                        LIMIT 1
+                    ) o ON true
                     ORDER BY r.order_id ASC
                     """,
                     [after_order_id, limit],

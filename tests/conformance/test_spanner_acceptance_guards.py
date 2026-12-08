@@ -70,12 +70,20 @@ def test_spanner_call_in_an_excluded_file_fails_in_a_copy(tmp_path, relative):
     path = source / relative
     original = path.read_text()
     # A deliberate mutation in a copy: a Spanner call appended to an excluded
-    # file, once for every SDK method that carries SQL.
-    template = '\ndef _unreviewed(handle):\n    return handle.METHOD("SELECT id FROM tr_entities")\n'
+    # file, once for every SDK method that carries SQL and once for every way
+    # of reaching it: a direct call, the method bound to another name first,
+    # the method's name as a string, and a bare function of that name.
+    templates = (
+        '\ndef _unreviewed(handle):\n    return handle.METHOD("SELECT id FROM tr_entities")\n',
+        '\ndef _unreviewed(handle):\n    run = handle.METHOD\n    return run("SELECT id FROM tr_entities")\n',
+        '\ndef _unreviewed(handle):\n    return getattr(handle, "METHOD")("SELECT id FROM tr_entities")\n',
+        '\ndef _unreviewed(handle):\n    return METHOD(handle, "SELECT id FROM tr_entities")\n',
+    )
     for method in sorted(SPANNER_SQL_METHODS):
-        path.write_text(original + template.replace("METHOD", method))
-        with pytest.raises(AssertionError, match=rf"dialect exclusion broken: .* calls {method} "):
-            assert_exclusions_reviewed(source)
+        for template in templates:
+            path.write_text(original + template.replace("METHOD", method))
+            with pytest.raises(AssertionError, match=rf"dialect exclusion broken: .* names {method} "):
+                assert_exclusions_reviewed(source)
     with pytest.raises(AssertionError, match="dialect exclusion broken"):
         assert_complete(source)
     path.write_text(original)

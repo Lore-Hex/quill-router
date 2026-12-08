@@ -327,6 +327,7 @@ def test_store_adapter_translates_foreseen_errors_and_propagates_unforeseen() ->
         assert hold_err.value.reason == "store_error"
         assert hold_err.value.cause_type == type(exc).__name__
         assert marker not in str(hold_err.value)
+        assert hold_err.value.__cause__ is None and hold_err.value.__context__ is None
 
         with pytest.raises(LedgerError) as pay_err:
             adapter.pay_provider(
@@ -335,12 +336,14 @@ def test_store_adapter_translates_foreseen_errors_and_propagates_unforeseen() ->
         assert pay_err.value.reason == "store_error"
         assert pay_err.value.cause_type == type(exc).__name__
         assert marker not in str(pay_err.value)
+        assert pay_err.value.__cause__ is None and pay_err.value.__context__ is None
 
         with pytest.raises(LedgerError) as rel_err:
             adapter.release(workspace_id="ws-1", amount_microdollars=100, event_id=release_ev)
         assert rel_err.value.reason == "store_error"
         assert rel_err.value.cause_type == type(exc).__name__
         assert marker not in str(rel_err.value)
+        assert rel_err.value.__cause__ is None and rel_err.value.__context__ is None
 
     # Missing credit account on pay_provider and release becomes LedgerError (both backend spellings).
     for msg in ("credit_account_not_found", "credit account not found"):
@@ -351,14 +354,20 @@ def test_store_adapter_translates_foreseen_errors_and_propagates_unforeseen() ->
             )
         assert pay_missing.value.reason == "missing_credit_account"
         assert pay_missing.value.cause_type == "ValueError"
+        assert pay_missing.value.__cause__ is None and pay_missing.value.__context__ is None
         with pytest.raises(LedgerError) as rel_missing:
             adapter.release(workspace_id="ws-1", amount_microdollars=100, event_id=release_ev)
         assert rel_missing.value.reason == "missing_credit_account"
         assert rel_missing.value.cause_type == "ValueError"
+        assert rel_missing.value.__cause__ is None and rel_missing.value.__context__ is None
 
     # LedgerError rejects arbitrary free-form reasons.
     with pytest.raises(ValueError, match="unsupported LedgerError reason"):
         LedgerError("some freeform error text")
+    for bad_cause in ("", None, 123):
+        with pytest.raises(ValueError, match="cause_type must be a non-empty string"):
+            LedgerError("store_error", cause_type=bad_cause)  # type: ignore[arg-type]
+    assert (LedgerError().reason, LedgerError().cause_type) == ("store_error", "LedgerError")
 
     # Pre-built LedgerError from the store propagates unchanged (not swallowed or re-wrapped).
     upstream_err = LedgerError("missing_credit_account", cause_type="UpstreamStore")
@@ -4738,6 +4747,16 @@ def test_k5_validators_accept_valid_inputs() -> None:
             "non_integer_amount",
         ),
         (
+            "non_integer_order_hold",
+            lambda _now: (
+                "ord-v",
+                _pure_instr(1, OutboxKind.HOLD),
+                (_pure_instr(1, OutboxKind.HOLD),),
+                _pure_order(hold_microdollars=1000.0),
+            ),
+            "non_integer_amount",
+        ),
+        (
             "negative_amount",
             lambda _now: (
                 "ord-v",
@@ -4972,6 +4991,36 @@ def test_k5_validate_hold_every_refusal_reason(
             "non_integer_amount",
         ),
         (
+            "non_integer_provider",
+            lambda _now: (
+                "ord-v",
+                _pure_instr(2, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=300, provider_microdollars=284.0, fee_microdollars=16),
+                (_pure_instr(2, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=300, provider_microdollars=284.0, fee_microdollars=16),),
+                _pure_order(state=OrderState(OrderStatus.PARTIALLY_FILLED, 2, 1, 0, 1), charged_microdollars=300),
+            ),
+            "non_integer_amount",
+        ),
+        (
+            "non_integer_fee",
+            lambda _now: (
+                "ord-v",
+                _pure_instr(2, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=300, provider_microdollars=284, fee_microdollars=16.0),
+                (_pure_instr(2, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=300, provider_microdollars=284, fee_microdollars=16.0),),
+                _pure_order(state=OrderState(OrderStatus.PARTIALLY_FILLED, 2, 1, 0, 1), charged_microdollars=300),
+            ),
+            "non_integer_amount",
+        ),
+        (
+            "non_integer_order_charged",
+            lambda _now: (
+                "ord-v",
+                _pure_instr(2, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=300, provider_microdollars=284, fee_microdollars=16),
+                (_pure_instr(2, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=300, provider_microdollars=284, fee_microdollars=16),),
+                _pure_order(state=OrderState(OrderStatus.PARTIALLY_FILLED, 2, 1, 0, 1), charged_microdollars=300.0),
+            ),
+            "non_integer_amount",
+        ),
+        (
             "invalid_charge_split",
             lambda _now: (
                 "ord-v",
@@ -5181,6 +5230,30 @@ def test_k5_validate_charge_grant_every_refusal_reason(
             "missing_or_duplicate_hold",
         ),
         (
+            "two_holds",
+            lambda now: (
+                "ord-v",
+                _pure_instr(3, OutboxKind.RELEASE),
+                (
+                    _pure_instr(1, OutboxKind.HOLD, applied_at=now),
+                    _pure_instr(2, OutboxKind.HOLD, applied_at=now),
+                    _pure_instr(3, OutboxKind.RELEASE),
+                ),
+                _pure_order(state=OrderState(OrderStatus.CANCELED, 2, 0, 0, 0)),
+            ),
+            "missing_or_duplicate_hold",
+        ),
+        (
+            "no_release_row",
+            lambda now: (
+                "ord-v",
+                _pure_instr(2, OutboxKind.RELEASE),
+                (_pure_instr(1, OutboxKind.HOLD, applied_at=now),),
+                _pure_order(state=OrderState(OrderStatus.CANCELED, 2, 0, 0, 0)),
+            ),
+            "unexpected_release_row_count",
+        ),
+        (
             "hold_not_applied",
             lambda now: (
                 "ord-v",
@@ -5294,6 +5367,36 @@ def test_k5_validate_charge_grant_every_refusal_reason(
                 _pure_instr(2, OutboxKind.RELEASE, amount_microdollars=1000.0),
                 (_pure_instr(1, OutboxKind.HOLD, applied_at=now), _pure_instr(2, OutboxKind.RELEASE, amount_microdollars=1000.0)),
                 _pure_order(state=OrderState(OrderStatus.CANCELED, 2, 0, 0, 0)),
+            ),
+            "non_integer_amount",
+        ),
+        (
+            "non_integer_hold_row",
+            lambda now: (
+                "ord-v",
+                _pure_instr(2, OutboxKind.RELEASE),
+                (_pure_instr(1, OutboxKind.HOLD, applied_at=now, amount_microdollars=1000.0), _pure_instr(2, OutboxKind.RELEASE)),
+                _pure_order(state=OrderState(OrderStatus.CANCELED, 2, 0, 0, 0)),
+            ),
+            "non_integer_amount",
+        ),
+        (
+            "non_integer_order_hold",
+            lambda now: (
+                "ord-v",
+                _pure_instr(2, OutboxKind.RELEASE),
+                (_pure_instr(1, OutboxKind.HOLD, applied_at=now), _pure_instr(2, OutboxKind.RELEASE)),
+                _pure_order(state=OrderState(OrderStatus.CANCELED, 2, 0, 0, 0), hold_microdollars=1000.0),
+            ),
+            "non_integer_amount",
+        ),
+        (
+            "non_integer_order_charged",
+            lambda now: (
+                "ord-v",
+                _pure_instr(2, OutboxKind.RELEASE),
+                (_pure_instr(1, OutboxKind.HOLD, applied_at=now), _pure_instr(2, OutboxKind.RELEASE)),
+                _pure_order(state=OrderState(OrderStatus.CANCELED, 2, 0, 0, 0), charged_microdollars=0.0),
             ),
             "non_integer_amount",
         ),
@@ -6456,7 +6559,8 @@ def test_k6_failure_logs_never_leak_exception_text_or_traceback_and_use_expected
     assert "kind=release" in msg
     assert "outbox_id=" in msg
     assert "error_type=RuntimeError" in msg
-    assert re.search(r"where=[^/\\:\s]+:[^:\s]+:\d+", msg) is not None
+    # The innermost frame: the fake ledger's method that raised, not the worker's.
+    assert re.search(r"where=test_token_auction_ledger\.py:release:[1-9]\d*$", msg) is not None, msg
 
     # 10. order_error with NO instruction in hand: ERROR, order_errors=1, no kind, has where=.
     class BoomReadBook:
@@ -6495,7 +6599,12 @@ def test_k6_failure_logs_never_leak_exception_text_or_traceback_and_use_expected
     assert "order_id=ord-k6-readboom" in msg
     assert "kind=" not in msg
     assert "error_type=RuntimeError" in msg
-    assert re.search(r"where=[^/\\:\s]+:[^:\s]+:\d+", msg) is not None
+    assert (
+        re.search(r"where=test_token_auction_ledger\.py:pending_ledger_instructions:[1-9]\d*$", msg)
+        is not None
+    ), msg
+    # An exception that was never raised has no frame.
+    assert ledger_mod._innermost_frame_location(RuntimeError("x")) == "<unknown>:<unknown>:0"
 
 
 def test_k7_drain_cursor_skips_lower_id_committed_late_until_fresh_pass_from_zero() -> None:

@@ -98,7 +98,8 @@ class LedgerError(Exception):
     missing credit accounts. Carries only a fixed ``reason`` word
     (``"missing_credit_account"`` or ``"store_error"``) and ``cause_type``
     (the underlying exception class name) so callers and logs never carry raw
-    backend exception text. The worker records the failure, stops processing
+    backend exception text; ``StoreAuctionLedger`` raises it with neither a
+    cause nor a context. The worker records the failure, stops processing
     that order for the current pass, and continues with other orders.
     """
 
@@ -352,6 +353,10 @@ class StoreAuctionLedger:
         amount = _require_non_negative_int(amount_microdollars, "amount_microdollars")
         if amount == 0:
             return HoldOutcome.ACCEPTED
+        # Raised after the handler has ended: an exception raised inside one
+        # carries the backend's exception, and its text, as its context.
+        failure: LedgerError | None = None
+        result: str | None = None
         try:
             result = self._store.debit_workspace_guarded(
                 workspace_id,
@@ -363,9 +368,11 @@ class StoreAuctionLedger:
         except LedgerError:
             raise
         except Exception as exc:
-            if _is_foreseen_ledger_error(exc):
-                raise LedgerError("store_error", cause_type=type(exc).__name__) from exc
-            raise
+            if not _is_foreseen_ledger_error(exc):
+                raise
+            failure = LedgerError("store_error", cause_type=type(exc).__name__)
+        if failure is not None:
+            raise failure
         # "duplicate" may be read as accepted only because hold event ids live
         # in the dedicated ``auction_hold:<book_id>:<order_id>`` namespace that
         # nothing else uses.
@@ -389,21 +396,22 @@ class StoreAuctionLedger:
         amount = _require_non_negative_int(amount_microdollars, "amount_microdollars")
         if amount == 0:
             return
+        # Raised after the handler has ended, as in ``hold``.
+        failure: LedgerError | None = None
         try:
             self._store.credit_workspace_once(workspace_id, amount, event_id)
         except ValueError as exc:
-            if str(exc) in _MISSING_CREDIT_ACCOUNT_MESSAGES:
-                raise LedgerError(
-                    "missing_credit_account",
-                    cause_type=type(exc).__name__,
-                ) from exc
-            raise
+            if str(exc) not in _MISSING_CREDIT_ACCOUNT_MESSAGES:
+                raise
+            failure = LedgerError("missing_credit_account", cause_type=type(exc).__name__)
         except LedgerError:
             raise
         except Exception as exc:
-            if _is_foreseen_ledger_error(exc):
-                raise LedgerError("store_error", cause_type=type(exc).__name__) from exc
-            raise
+            if not _is_foreseen_ledger_error(exc):
+                raise
+            failure = LedgerError("store_error", cause_type=type(exc).__name__)
+        if failure is not None:
+            raise failure
 
     def pay_provider(
         self,

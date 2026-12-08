@@ -338,6 +338,14 @@ CREATE INDEX IF NOT EXISTS auction_grants_to_claim_by_grade
     ON auction_grants (grade, created_at, grant_id)
     WHERE status = 'offered';
 
+-- Per-order grant history in creation order. Defined before the matching
+-- partial index auction_grants_offered_by_order (just as
+-- auction_ledger_outbox_by_order precedes auction_ledger_outbox_pending_by_order)
+-- so PostgreSQL prefers the partial index even when every row in the table is
+-- offered and both indexes have identical size.
+CREATE INDEX IF NOT EXISTS auction_grants_by_order
+    ON auction_grants (order_id, created_at, grant_id);
+
 -- Offered grants by order for per-order claims and ready-order discovery,
 -- so neither walks claimed, settled, or lapsed grant history.
 CREATE INDEX IF NOT EXISTS auction_grants_offered_by_order
@@ -348,14 +356,18 @@ CREATE INDEX IF NOT EXISTS auction_grants_leases
     ON auction_grants (lease_expires_at)
     WHERE status = 'claimed';
 
--- Unfinished grants in grant_id order for the lapse sweep and its remaining-work
--- probe, so neither walks settled or lapsed grant history.
+-- Claimed grants by grade and lease expiry for grade-filtered lapse sweeps and
+-- remaining-work probes, so neither walks another grade's leases or offered,
+-- settled, or lapsed grant history.
+CREATE INDEX IF NOT EXISTS auction_grants_leases_by_grade
+    ON auction_grants (grade, lease_expires_at)
+    WHERE status = 'claimed';
+
+-- Unfinished grants in grant_id order for the lapse sweep, so it never walks
+-- settled or lapsed grant history.
 CREATE INDEX IF NOT EXISTS auction_grants_unfinished
     ON auction_grants (grant_id)
     WHERE status IN ('offered', 'claimed');
-
-CREATE INDEX IF NOT EXISTS auction_grants_by_order
-    ON auction_grants (order_id);
 
 -- Provider fills screen: one seller's grants newest first, with grant_id
 -- breaking creation-time ties for keyset paging.
