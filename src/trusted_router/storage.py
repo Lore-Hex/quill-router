@@ -147,6 +147,7 @@ from trusted_router.storage_pool_book_marks import (
 )
 from trusted_router.storage_rate_limits import InMemoryRateLimits
 from trusted_router.storage_synthetic import InMemorySyntheticChecks
+from trusted_router.storage_user_access import USER_ACCESS_EVENT, apply_user_block
 from trusted_router.storage_user_models import InMemoryUserProvidedModels
 from trusted_router.storage_verification_tokens import InMemoryVerificationTokens
 from trusted_router.storage_video_jobs import InMemoryVideoJobs
@@ -202,6 +203,7 @@ class InMemoryStore:
         )
         self.social_reward_enrollments: dict[str, SocialRewardEnrollment] = {}
         self.users: dict[str, User] = {}
+        self.user_access_events: dict[str, dict[str, Any]] = {}
         self._company_affiliation_documents: dict[str, dict[str, Any]] = {}
         self._company_affiliation_directory: Any = None
         self.user_ids_by_email: dict[str, str] = {}
@@ -317,6 +319,7 @@ class InMemoryStore:
             self.owner_workspaces.clear()
             self.trust_overrides.clear()
             self.trust_abuse_audits.clear()
+            self.user_access_events.clear()
             self.trust_demotion_remainders.clear()
             self.trust_backfills.clear()
             self.credit_trust_shards.clear()
@@ -1268,6 +1271,22 @@ class InMemoryStore:
     def close_user_account(self, user_id: str) -> User | None:
         from trusted_router.storage_account_closure import close_memory
         return close_memory(self, user_id)
+
+    def set_user_blocked(
+        self, user_id: str, *, blocked: bool, operator_identity: str, reason: str
+    ) -> bool:
+        def write(kind: str, key: str, value: Any) -> None:
+            if kind == USER_ACCESS_EVENT:
+                self.user_access_events[key] = value
+
+        with self._lock:
+            return apply_user_block(
+                self.users.get(user_id),
+                blocked=blocked,
+                operator_identity=operator_identity,
+                reason=reason,
+                write=write,
+            )
 
     def find_user_by_email(self, email: str) -> User | None:
         with self._lock:

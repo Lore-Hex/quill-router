@@ -11,6 +11,7 @@ from trusted_router.config import Settings
 from trusted_router.errors import api_error
 from trusted_router.request_limits import enforce_authenticated_rate_limit
 from trusted_router.scopes import SCOPE_INFERENCE
+from trusted_router.services.paused_topup import abuse_paused
 from trusted_router.storage import (
     STORE,
     ApiKey,
@@ -325,6 +326,14 @@ def require_management(
             403,
             "No delegated scope grants management access",
             ErrorType.INSUFFICIENT_SCOPE,
+        )
+    # A person an operator blocked may still hold management keys. Signed-in
+    # members of a workspace under review keep the console.
+    if principal.api_key is not None and abuse_paused(principal.workspace):
+        raise api_error(
+            403,
+            "This workspace is paused pending an account review. Contact support.",
+            ErrorType.FORBIDDEN,
         )
     return principal
 

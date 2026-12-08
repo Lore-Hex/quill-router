@@ -269,6 +269,7 @@ from trusted_router.storage_pool_book_marks import (
     pool_book_mark_body,
     pool_rounds_pause_body,
 )
+from trusted_router.storage_user_access import apply_user_block
 from trusted_router.trust_ownership import (
     TRUST_OWNER_MUTATION_BUDGET,
     TRUST_REPLICATED_COLUMN_COUNT,
@@ -2272,6 +2273,22 @@ class SpannerStore(OperationalAnalyticsReads):
     def close_user_account(self, user_id: str) -> User | None:
         from trusted_router.storage_account_closure import close_spanner
         return close_spanner(self, user_id)
+
+    def set_user_blocked(
+        self, user_id: str, *, blocked: bool, operator_identity: str, reason: str
+    ) -> bool:
+        def txn(transaction: Any) -> bool:
+            return apply_user_block(
+                self._read_entity_tx(transaction, "user", user_id, User),
+                blocked=blocked,
+                operator_identity=operator_identity,
+                reason=reason,
+                write=lambda kind, key, value: self._write_entity_tx(
+                    transaction, kind, key, value
+                ),
+            )
+
+        return self._run_in_transaction(txn)
 
     def find_user_by_email(self, email: str) -> User | None:
         record = self._read_entity("email_user", _normalize_email(email), dict)

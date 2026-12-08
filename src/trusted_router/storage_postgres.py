@@ -231,6 +231,7 @@ from trusted_router.storage_postgres_operational_analytics_outbox import (
     PostgresOperationalAnalyticsOutbox,
 )
 from trusted_router.storage_rate_limits import marker_entity_id, marker_row, marker_value
+from trusted_router.storage_user_access import apply_user_block
 from trusted_router.storage_video_jobs import (
     VIDEO_CONTENT_RETENTION_SECONDS,
     VIDEO_SUBMISSION_TIMEOUT_SECONDS,
@@ -2430,6 +2431,20 @@ class PostgresStore(OperationalAnalyticsReads):
     def close_user_account(self, user_id: str) -> User | None:
         from trusted_router.storage_account_closure import close_postgres
         return close_postgres(self, user_id)
+
+    def set_user_blocked(
+        self, user_id: str, *, blocked: bool, operator_identity: str, reason: str
+    ) -> bool:
+        def txn(conn: Any) -> bool:
+            return apply_user_block(
+                self._read_entity_tx(conn, "user", user_id, User, for_update=True),
+                blocked=blocked,
+                operator_identity=operator_identity,
+                reason=reason,
+                write=lambda kind, key, value: self._write_entity_tx(conn, kind, key, value),
+            )
+
+        return self._run_transaction(txn)
 
     def find_user_by_email(self, email: str) -> User | None:
         record = self._read_entity("email_user", normalize_email(email), dict)
