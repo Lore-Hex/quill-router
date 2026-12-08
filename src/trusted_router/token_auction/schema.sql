@@ -10,6 +10,10 @@
 -- the outbox is drained continuously.
 --
 -- Every statement is idempotent, so the file can be applied on every start.
+-- It is written for a database that has never held an earlier version of it:
+-- there are no upgrade statements, and CREATE ... IF NOT EXISTS leaves an
+-- object that already exists as it is. From the first production database on,
+-- every change to an existing table or index needs its own upgrade statement.
 -- docs/design/token-auction.md explains the rules these tables encode.
 --
 -- What the tables refuse by themselves: an order state the lifecycle model
@@ -141,6 +145,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS auction_offers_one_per_model
     ON auction_offers (provider, model, grade)
     WHERE status <> 'withdrawn';
 
+-- Provider offer screen: one owner's offers in arrival order across every
+-- status, so listing never walks another provider's rows.
+CREATE INDEX IF NOT EXISTS auction_offers_by_owner
+    ON auction_offers (owner, sequence);
+
 -- A buyer's order: one per batch, of at most lifecycle.MAX_ORDER_REQUESTS
 -- requests. limit_price is the ceiling the hold was sized for, at most
 -- pricing.MAX_PRICE; the hold is at most pricing.MAX_HOLD_MICRODOLLARS.
@@ -154,11 +163,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS auction_offers_one_per_model
 -- for every unit: open (in the book), granted (matched to a provider), done
 -- (delivered), and the rest closed unfilled. charged can never pass the hold
 -- taken at entry, and is nothing until some of the order's work is done.
+-- api_key_hash is the lookup hash of the API key that placed the order, or ''
+-- when none was given. It is kept for the buyer's usage record; no rule of the
+-- auction reads it.
 CREATE TABLE IF NOT EXISTS auction_orders (
     order_id             text PRIMARY KEY,
     grade                text NOT NULL REFERENCES auction_grades,
     owner                text NOT NULL,
     batch_id             text NOT NULL,
+    api_key_hash         text NOT NULL DEFAULT '',
     status               text NOT NULL DEFAULT 'pending_new',
     limit_price          bigint NOT NULL,
     limit_bps            integer,
@@ -212,8 +225,10 @@ CREATE INDEX IF NOT EXISTS auction_orders_book
     ON auction_orders (grade, deadline)
     WHERE status IN ('new', 'partially_filled');
 
+-- Buyer orders screen: one owner's orders newest first, with order_id
+-- breaking creation-time ties for keyset paging.
 CREATE INDEX IF NOT EXISTS auction_orders_by_owner
-    ON auction_orders (owner, created_at DESC);
+    ON auction_orders (owner, created_at DESC, order_id DESC);
 
 -- One row per round per grade: the tape. price is NULL when nothing traded.
 -- index_level is the index value the round's pegged limits were resolved at
@@ -317,12 +332,57 @@ CREATE INDEX IF NOT EXISTS auction_grants_to_claim
     ON auction_grants (created_at, grant_id)
     WHERE status = 'offered';
 
+-- Offered grants by grade for grade-filtered claims, so a claim in one grade
+-- never walks another grade's grants or claimed, settled, or lapsed history.
+CREATE INDEX IF NOT EXISTS auction_grants_to_claim_by_grade
+    ON auction_grants (grade, created_at, grant_id)
+    WHERE status = 'offered';
+
+-- Per-order grant history in creation order. Defined before the matching
+-- partial index auction_grants_offered_by_order (just as
+-- auction_ledger_outbox_by_order precedes auction_ledger_outbox_pending_by_order)
+-- so PostgreSQL prefers the partial index even when every row in the table is
+-- offered and both indexes have identical size.
+CREATE INDEX IF NOT EXISTS auction_grants_by_order
+    ON auction_grants (order_id, created_at, grant_id);
+
+-- Offered grants by order for per-order claims and ready-order discovery,
+-- so neither walks claimed, settled, or lapsed grant history.
+CREATE INDEX IF NOT EXISTS auction_grants_offered_by_order
+    ON auction_grants (order_id, created_at, grant_id)
+    WHERE status = 'offered';
+
 CREATE INDEX IF NOT EXISTS auction_grants_leases
     ON auction_grants (lease_expires_at)
     WHERE status = 'claimed';
 
-CREATE INDEX IF NOT EXISTS auction_grants_by_order
-    ON auction_grants (order_id);
+-- Claimed grants by grade and lease expiry for grade-filtered lapse sweeps and
+-- remaining-work probes, so neither walks another grade's leases or offered,
+-- settled, or lapsed grant history.
+CREATE INDEX IF NOT EXISTS auction_grants_leases_by_grade
+    ON auction_grants (grade, lease_expires_at)
+    WHERE status = 'claimed';
+
+-- Unfinished grants in grant_id order for the lapse sweep, so it never walks
+-- settled or lapsed grant history.
+CREATE INDEX IF NOT EXISTS auction_grants_unfinished
+    ON auction_grants (grant_id)
+    WHERE status IN ('offered', 'claimed');
+
+-- Provider fills screen: one seller's grants newest first, with grant_id
+-- breaking creation-time ties for keyset paging.
+CREATE INDEX IF NOT EXISTS auction_grants_by_seller
+    ON auction_grants (seller, created_at DESC, grant_id DESC);
+
+-- Provider fills screen filtered to one of the seller's offers, newest first.
+CREATE INDEX IF NOT EXISTS auction_grants_by_seller_offer
+    ON auction_grants (seller, offer_id, created_at DESC, grant_id DESC);
+
+-- Provider daily earnings rollup: one seller's settled grants by settle time,
+-- so daily sums never walk offered, claimed or lapsed grants.
+CREATE INDEX IF NOT EXISTS auction_grants_by_seller_settled
+    ON auction_grants (seller, updated_at DESC)
+    WHERE status = 'settled';
 
 -- Instructions for the ledger, each applied once by its idempotency key. The
 -- table allows one hold and one release per order and at most one charge per
@@ -406,6 +466,16 @@ CREATE INDEX IF NOT EXISTS auction_ledger_outbox_pending
     ON auction_ledger_outbox (outbox_id)
     WHERE applied_at IS NULL;
 
+-- Per-order outbox history.
+CREATE INDEX IF NOT EXISTS auction_ledger_outbox_by_order
+    ON auction_ledger_outbox (order_id, outbox_id);
+
+-- Per-order pending reads and earlier-pending checks, so neither walks
+-- applied instructions on a large order.
+CREATE INDEX IF NOT EXISTS auction_ledger_outbox_pending_by_order
+    ON auction_ledger_outbox (order_id, outbox_id)
+    WHERE applied_at IS NULL;
+
 -- The audit trail: every order, offer, round and grant event, in order.
 -- Rows are never changed or removed; the trigger below refuses.
 CREATE TABLE IF NOT EXISTS auction_events (
@@ -434,3 +504,157 @@ $$;
 CREATE OR REPLACE TRIGGER auction_events_append_only
     BEFORE UPDATE OR DELETE OR TRUNCATE ON auction_events
     FOR EACH STATEMENT EXECUTE FUNCTION auction_events_refuse_change();
+
+-- This exchange database's identity. The credit ledger remembers event ids for
+-- ever, while grant ids are built from a sequence inside this database; naming
+-- the database in every ledger event id keeps a freshly created exchange
+-- database from colliding with an earlier one's payments or holds. One row
+-- only, filled on first apply and never changed or removed afterwards.
+CREATE TABLE IF NOT EXISTS auction_book_identity (
+    singleton  boolean PRIMARY KEY DEFAULT true,
+    book_id    text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT auction_book_identity_singleton CHECK (singleton),
+    CONSTRAINT auction_book_identity_book_id CHECK (book_id ~ '^[0-9a-f]{12}$')
+);
+
+INSERT INTO auction_book_identity (book_id)
+VALUES (left(replace(gen_random_uuid()::text, '-', ''), 12))
+ON CONFLICT (singleton) DO NOTHING;
+
+CREATE OR REPLACE FUNCTION auction_book_identity_refuse_change() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'auction_book_identity cannot be changed' USING ERRCODE = 'restrict_violation';
+END
+$$;
+
+CREATE OR REPLACE TRIGGER auction_book_identity_immutable
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON auction_book_identity
+    FOR EACH STATEMENT EXECUTE FUNCTION auction_book_identity_refuse_change();
+
+-- ---------------------------------------------------------------------------
+-- Tables of the gateway routes (routes/internal/auction.py). The book never
+-- reads or writes them, and nothing below changes a row of a book table.
+-- ---------------------------------------------------------------------------
+
+-- One row per order whose registration through orders/register has been
+-- claimed as created. Inserting with ON CONFLICT DO NOTHING RETURNING decides
+-- created once per order, also when two identical registrations race and when
+-- a call died after placing the order and before answering.
+CREATE TABLE IF NOT EXISTS auction_order_registrations (
+    order_id      text PRIMARY KEY REFERENCES auction_orders (order_id),
+    registered_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- The three token counts a gateway reported when it settled a grant. The book
+-- keeps only their weighted total; the buyer's usage record needs the counts.
+-- grants/settle writes a row inside the settlement transaction when the book
+-- accepts the settlement, so at most one row exists per grant and a refused
+-- settlement rolls back without leaving a row.
+CREATE TABLE IF NOT EXISTS auction_grant_usage (
+    grant_id        text PRIMARY KEY REFERENCES auction_grants (grant_id),
+    weighted_tokens bigint NOT NULL,
+    input_tokens    bigint NOT NULL,
+    output_tokens   bigint NOT NULL,
+    cached_tokens   bigint NOT NULL,
+    recorded_at     timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT auction_grant_usage_counts CHECK (
+        input_tokens >= 0 AND output_tokens >= 0 AND cached_tokens >= 0
+        AND weighted_tokens = cached_tokens + input_tokens * 10 + output_tokens * 40
+        AND weighted_tokens <= 1000000000000000
+    )
+);
+
+-- One row for every request a gateway says a provider failed
+-- (grants/overload). resume_event_id is the newest 'offer_resumed' event of
+-- the offer when the report arrived (0: never resumed), so that turning an
+-- offer back on starts its count again. counted says whether the report
+-- counted toward pausing the offer when it arrived (the offer was live and
+-- either the status was in the counted set or the detail began with
+-- 'provider_account:'). provider_account is true whenever the detail began
+-- with 'provider_account:', whether or not the report was counted.
+CREATE TABLE IF NOT EXISTS auction_overload_reports (
+    report_id       bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    offer_id        text NOT NULL REFERENCES auction_offers (offer_id),
+    grant_id        text NOT NULL REFERENCES auction_grants (grant_id),
+    gateway_id      text NOT NULL,
+    status_code     integer NOT NULL,
+    counted         boolean NOT NULL,
+    provider_account boolean NOT NULL DEFAULT false,
+    detail          text NOT NULL DEFAULT '',
+    resume_event_id bigint NOT NULL DEFAULT 0,
+    reported_at     timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT auction_overload_reports_status CHECK (status_code BETWEEN 100 AND 599),
+    CONSTRAINT auction_overload_reports_detail CHECK (char_length(detail) <= 200),
+    CONSTRAINT auction_overload_reports_resume CHECK (resume_event_id >= 0)
+);
+
+-- Counting an offer's recent reports since it was last turned on.
+CREATE INDEX IF NOT EXISTS auction_overload_reports_by_offer
+    ON auction_overload_reports (offer_id, resume_event_id, reported_at);
+
+-- One row each time the reports paused an offer: at most one for each period
+-- the offer was live, which is what makes the provider's email go out once.
+-- account_reports is how many of the counted reports of the window were
+-- provider-account reports when the offer was paused.
+-- announce_claimed_at and announce_claim_token record when a request last took
+-- the job of sending this pause's email and which attempt owns the claim; both
+-- are emptied when that attempt finishes or fails, and a claim older than five
+-- minutes is free again, so that a process that died while sending does not
+-- lose the email. announce_attempted_at records when an attempt to send was
+-- last begun; it is kept when the claim is released so repeated failures do
+-- not starve newer pauses in the sweep. emailed_at is when the email went out
+-- to everyone on the list, or when it was established that the provider has
+-- nobody to write to (recipients 0). recipients is how many people the email
+-- went to.
+CREATE TABLE IF NOT EXISTS auction_overload_pauses (
+    pause_id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    offer_id         text NOT NULL REFERENCES auction_offers (offer_id),
+    resume_event_id  bigint NOT NULL,
+    report_count     integer NOT NULL,
+    account_reports  integer NOT NULL DEFAULT 0,
+    window_seconds   integer NOT NULL,
+    status_codes     text NOT NULL,
+    last_status_code integer NOT NULL,
+    created_at       timestamptz NOT NULL DEFAULT now(),
+    emailed_at       timestamptz,
+    announce_claimed_at timestamptz,
+    announce_claim_token text,
+    announce_attempted_at timestamptz,
+    recipients       integer,
+    CONSTRAINT auction_overload_pauses_once_per_live_period UNIQUE (offer_id, resume_event_id),
+    CONSTRAINT auction_overload_pauses_counts CHECK (
+        report_count >= 1 AND window_seconds >= 1 AND resume_event_id >= 0
+        AND account_reports BETWEEN 0 AND report_count
+        AND last_status_code BETWEEN 100 AND 599
+        AND (recipients IS NULL OR recipients >= 0)
+    )
+);
+
+-- Unsent pauses by creation time for the announce sweep and the tick job's
+-- pending count, so neither walks pauses whose email has already gone out.
+-- A new object, so in the header's terms: applying this file again to a
+-- database that already holds the table creates the index, and an index of
+-- this name that already exists is left as it is. The columns of the tables
+-- above are the other case: a database that held an earlier version of one
+-- of these tables would not get a column added since.
+CREATE INDEX IF NOT EXISTS auction_overload_pauses_unsent
+    ON auction_overload_pauses (created_at)
+    WHERE emailed_at IS NULL;
+
+-- One row for each person the email of a pause went to, so a partial send
+-- tries only the remaining people again and never writes to anyone twice.
+-- Holds the user's id, never an address.
+CREATE TABLE IF NOT EXISTS auction_overload_pause_emails (
+    pause_id bigint NOT NULL REFERENCES auction_overload_pauses (pause_id),
+    user_id  text NOT NULL,
+    sent_at  timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (pause_id, user_id)
+);
+
+-- Finding the newest time an offer was turned back on without reading the
+-- whole audit trail.
+CREATE INDEX IF NOT EXISTS auction_events_offer_resumed
+    ON auction_events (offer_id, event_id)
+    WHERE kind = 'offer_resumed';

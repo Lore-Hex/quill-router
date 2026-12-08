@@ -110,7 +110,14 @@ def test_console_route_async_split_and_worker_boundaries_are_total() -> None:
     # The guard must inspect every console route the app serves. Compare with
     # the app's own routes rather than a pinned count, which every new console
     # page had to bump.
-    app = create_app(Settings(environment="test"), init_observability=False)
+    app = create_app(
+        Settings(
+            environment="test",
+            auction_enabled=True,
+            auction_database_url="postgresql://unused@127.0.0.1:9/unused",
+        ),
+        init_observability=False,
+    )
     served = {
         route.endpoint.__name__
         for route in app.routes

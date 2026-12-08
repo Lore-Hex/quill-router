@@ -172,6 +172,14 @@ jobs:
           workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
           service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
       - uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+      - name: Pool preflight (opt-in)
+        # Check Pool's variable, allow-list, and exchange database before taking
+        # the production deployment mutex so a bad setting never strands the
+        # lease. When TR_POOL_DEPLOY is unset or 0, this makes no cloud call.
+        env:
+          TR_POOL_DEPLOY: ${{ vars.TR_POOL_DEPLOY || '0' }}
+          TR_AUCTION_ALLOWED_WORKSPACES: ${{ secrets.TR_AUCTION_ALLOWED_WORKSPACES || '' }}
+        run: bash scripts/deploy/pool_preflight.sh
       - name: Acquire production deployment mutex
         id: acquire_mutex
         env:
@@ -609,6 +617,8 @@ jobs:
         env:
           IMAGE_TAG: ${{ needs.select-release.outputs.sha }}
           TR_TRUST_STRIPE_ACCOUNT_ID: ${{ vars.TR_TRUST_STRIPE_ACCOUNT_ID || '' }}
+          TR_POOL_DEPLOY: ${{ vars.TR_POOL_DEPLOY || '0' }}
+          TR_AUCTION_ALLOWED_WORKSPACES: ${{ secrets.TR_AUCTION_ALLOWED_WORKSPACES || '' }}
         run: |
           set -euo pipefail
 
@@ -1086,6 +1096,16 @@ jobs:
         # paused scheduler and the disabled worker so configuration drift cannot
         # resume outbound advertising uploads.
         run: bash scripts/deploy/google_data_manager.sh
+
+      - name: Deploy the Pool jobs (opt-in)
+        # Opt-in by the repository variable TR_POOL_DEPLOY. Unset or 0 issues no
+        # cloud call. Values dark and 1 re-image the schema and round jobs on
+        # every release; the round schedule is created paused and never changed
+        # afterwards. Placed after the Data Manager step so a failure here
+        # cannot skip that unconditional enforcement.
+        env:
+          TR_POOL_DEPLOY: ${{ vars.TR_POOL_DEPLOY || '0' }}
+        run: bash scripts/deploy/pool_jobs.sh
 
       # No cross-region "final watchdog" step. Each region's health is
       # gated by its own per-region canary above (us-central1 first,

@@ -10,6 +10,7 @@ import os
 import re
 import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
 from urllib.parse import urlsplit
@@ -23,6 +24,7 @@ from pydantic_settings import (
 
 from trusted_router.enclave_regions import ENCLAVE_REGIONS
 from trusted_router.money import DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
+from trusted_router.token_auction import GRADE_INDEX_CODES
 from trusted_router.trust_ownership import (
     TRUST_OWNER_MUTATION_BUDGET,
     TRUST_REPLICATED_COLUMN_COUNT,
@@ -254,12 +256,209 @@ def _comma_set(raw: str, *, primary: str | None = None) -> tuple[str, ...]:
     return tuple(dict.fromkeys(values))
 
 
+# Upper bound for TR_AUCTION_OFFERED_GRANT_MAX_AGE_SECONDS (31 days, matching
+# token_auction.book.MAX_OFFERED_AGE_SECONDS). Kept as a literal here so
+# importing trusted_router.config never imports token_auction.book or psycopg.
+AUCTION_MAX_OFFERED_GRANT_AGE_SECONDS = 31 * 24 * 3600
+
+_AUCTION_SCHEMA_RE = re.compile(r"\A[a-z_][a-z0-9_]*\Z")
+_AUCTION_SCHEMA_MAX_BYTES = 63
+_AUCTION_FORBIDDEN_SCHEMAS = frozenset({"public", "information_schema"})
+_PEM_CERT_BLOCK_RE = re.compile(
+    r"-----BEGIN CERTIFICATE-----\n([A-Za-z0-9+/=\s]+?)\n-----END CERTIFICATE-----"
+)
+
+
+def auction_dsn_destinations_are_tcp(params: Mapping[str, Any]) -> bool:
+    """True when every destination of a parsed libpq connection string is TCP.
+
+    libpq takes ``host`` and ``hostaddr`` as comma-separated lists, one entry
+    per destination. A destination is TCP when its ``hostaddr`` is set, or when
+    its ``host`` is set and is not a socket: a ``host`` that begins with ``/``
+    is a Unix socket directory and one that begins with ``@`` is an abstract
+    socket. A destination with neither is libpq's default, which is a Unix
+    socket. On a socket libpq makes no TLS handshake, so ``sslmode`` and the
+    certificate authority are ignored there.
+    """
+    hosts = str(params.get("host") or "").split(",")
+    addrs = str(params.get("hostaddr") or "").split(",")
+    for index in range(max(len(hosts), len(addrs))):
+        host = hosts[index].strip() if index < len(hosts) else ""
+        addr = addrs[index].strip() if index < len(addrs) else ""
+        if addr:
+            continue
+        if not host or host.startswith(("/", "@")):
+            return False
+    return True
+
+
+def validate_auction_ca_pem(raw: str) -> str:
+    """Validate ``TR_AUCTION_DATABASE_CA_PEM`` as one or more X.509 PEM certificates."""
+    if not isinstance(raw, str):
+        raise ValueError("TR_AUCTION_DATABASE_CA_PEM must be a PEM certificate string")
+    normalized = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized:
+        raise ValueError("TR_AUCTION_DATABASE_CA_PEM must not be empty")
+    matches = list(_PEM_CERT_BLOCK_RE.finditer(normalized))
+    if not matches:
+        raise ValueError(
+            "TR_AUCTION_DATABASE_CA_PEM must contain one or more PEM certificates "
+            "(-----BEGIN CERTIFICATE----- ... -----END CERTIFICATE-----)"
+        )
+    # Lazy import so importing trusted_router.config does not pull in cryptography.
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+
+    blocks: list[str] = []
+    pos = 0
+    for match in matches:
+        if normalized[pos : match.start()].strip():
+            raise ValueError(
+                "TR_AUCTION_DATABASE_CA_PEM must contain only PEM certificates "
+                "(no private keys, truncated blocks, or extra text)"
+            )
+        payload = "".join(match.group(1).split())
+        if not payload:
+            raise ValueError("TR_AUCTION_DATABASE_CA_PEM contains an empty certificate block")
+        try:
+            decoded = base64.b64decode(payload, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError(
+                "TR_AUCTION_DATABASE_CA_PEM contains a malformed base64 certificate body"
+            ) from exc
+        if not decoded:
+            raise ValueError("TR_AUCTION_DATABASE_CA_PEM contains an empty certificate block")
+        cert: x509.Certificate | None = None
+        try:
+            cert = x509.load_der_x509_certificate(decoded)
+        except ValueError:
+            cert = None
+        if cert is None:
+            raise ValueError(
+                "TR_AUCTION_DATABASE_CA_PEM contains a block that is not a valid X.509 certificate"
+            )
+        blocks.append(cert.public_bytes(serialization.Encoding.PEM).decode("ascii").rstrip("\n"))
+        pos = match.end()
+    if normalized[pos:].strip():
+        raise ValueError(
+            "TR_AUCTION_DATABASE_CA_PEM must contain only complete PEM certificates "
+            "(no private keys, truncated blocks, or trailing text)"
+        )
+    return "\n".join(blocks) + "\n"
+
+
+def validate_auction_database_schema(raw: str) -> str:
+    """Validate ``TR_AUCTION_DATABASE_SCHEMA`` as a dedicated PostgreSQL schema name."""
+    if not isinstance(raw, str) or not _AUCTION_SCHEMA_RE.fullmatch(raw):
+        raise ValueError(
+            "TR_AUCTION_DATABASE_SCHEMA must be a plain lowercase PostgreSQL identifier "
+            "matching [a-z_][a-z0-9_]*"
+        )
+    if len(raw.encode("utf-8")) > _AUCTION_SCHEMA_MAX_BYTES:
+        raise ValueError(
+            f"TR_AUCTION_DATABASE_SCHEMA must be at most {_AUCTION_SCHEMA_MAX_BYTES} bytes"
+        )
+    if raw in _AUCTION_FORBIDDEN_SCHEMAS or raw.startswith("pg_"):
+        raise ValueError(
+            "TR_AUCTION_DATABASE_SCHEMA must name a dedicated schema (not public, "
+            "information_schema, or a pg_* system schema)"
+        )
+    return raw
+
+
+def parse_auction_grades(raw: str) -> tuple[str, ...]:
+    """Parse ``TR_AUCTION_GRADES`` into an ordered tuple of known grade names.
+
+    Rejects empty strings, empty entries, duplicates, and names outside
+    ``GRADE_INDEX_CODES``.
+    """
+    if not isinstance(raw, str):
+        raise ValueError("TR_AUCTION_GRADES must be a comma-separated string")
+    grades: list[str] = []
+    seen: set[str] = set()
+    for chunk in raw.split(","):
+        name = chunk.strip()
+        if not name:
+            raise ValueError("TR_AUCTION_GRADES must not contain empty grade names")
+        if name not in GRADE_INDEX_CODES:
+            allowed = ", ".join(GRADE_INDEX_CODES)
+            raise ValueError(
+                f"TR_AUCTION_GRADES contains unknown grade {name!r}; expected one of: {allowed}"
+            )
+        if name in seen:
+            raise ValueError(f"TR_AUCTION_GRADES contains duplicate grade {name!r}")
+        seen.add(name)
+        grades.append(name)
+    return tuple(grades)
+
+
+_AUCTION_OVERLOAD_STATUS_ITEM_RE = re.compile(r"\A([0-9]+)(?:\s*-\s*([0-9]+))?\Z")
+
+
+def parse_auction_overload_statuses(raw: str) -> frozenset[int]:
+    """Parse ``TR_AUCTION_OVERLOAD_STATUSES`` into HTTP status codes (100..599).
+
+    Accepts comma-separated whole numbers and inclusive ranges ``A-B`` (spaces
+    around the dash allowed), dropping empty items between commas. Rejects
+    non-numeric items, reversed ranges, out-of-range codes, and values that
+    name no status code at all.
+    """
+    if not isinstance(raw, str):
+        raise ValueError("TR_AUCTION_OVERLOAD_STATUSES must be a comma-separated string")
+    statuses: set[int] = set()
+    for chunk in raw.split(","):
+        item = chunk.strip()
+        if not item:
+            continue
+        match = _AUCTION_OVERLOAD_STATUS_ITEM_RE.fullmatch(item)
+        if match is None:
+            raise ValueError(
+                "TR_AUCTION_OVERLOAD_STATUSES entries must be whole numbers or ranges "
+                f"'A-B'; got {item!r}"
+            )
+        lo = int(match.group(1))
+        hi = lo if match.group(2) is None else int(match.group(2))
+        if not (100 <= lo <= 599 and 100 <= hi <= 599):
+            raise ValueError(
+                f"TR_AUCTION_OVERLOAD_STATUSES codes must be between 100 and 599; got {item!r}"
+            )
+        if lo > hi:
+            raise ValueError(
+                f"TR_AUCTION_OVERLOAD_STATUSES range must have start <= end; got {item!r}"
+            )
+        statuses.update(range(lo, hi + 1))
+    if not statuses:
+        raise ValueError("TR_AUCTION_OVERLOAD_STATUSES must name at least one status code")
+    return frozenset(statuses)
+
+
+def parse_auction_allowed_workspaces(raw: str) -> frozenset[str]:
+    """Parse ``TR_AUCTION_ALLOWED_WORKSPACES`` into a set of workspace ids.
+
+    An empty (or whitespace-only) value returns the empty set, meaning every
+    workspace is allowed. A non-empty value that contains no workspace ids
+    after splitting on commas (for example ``","`` or ``" , "``) raises
+    ``ValueError`` so a misconfiguration cannot silently open Pool to everyone.
+    """
+    if not isinstance(raw, str):
+        raise ValueError("TR_AUCTION_ALLOWED_WORKSPACES must be a comma-separated string")
+    if not raw.strip():
+        return frozenset()
+    workspaces = frozenset(item.strip() for item in raw.split(",") if item.strip())
+    if not workspaces:
+        raise ValueError(
+            "TR_AUCTION_ALLOWED_WORKSPACES must name at least one workspace id when set"
+        )
+    return workspaces
+
+
 # Credential-bearing settings are owned by explicit process surfaces.  This
 # table is intentionally importable by the mutation-sensitive contract test:
 # adding a credential requires naming every process allowed to receive it.
 SERVICE_SURFACE_SECRET_OWNERS: dict[str, frozenset[str]] = {
     "postgres_dsn": frozenset({"public", "control", "internal", "observer"}),
     "postgres_iam_auth": frozenset({"public", "control", "internal", "observer"}),
+    "auction_database_url": frozenset({"control", "internal"}),
     "clickhouse_url": frozenset({"control", "internal"}),
     "clickhouse_password": frozenset({"control", "internal"}),
     "provider_analytics_clickhouse_url": frozenset({"control"}),
@@ -372,7 +571,7 @@ def validate_shadow_probe_key(settings: Any, key: str) -> None:
         elif name in {"google_alias_credentials_json", "github_alias_credentials_json"}:
             credentials.extend(secret for pair in _parse_oauth_alias_credentials(value, name).values()
                                for secret in pair)
-        elif name == "postgres_dsn":
+        elif name in {"postgres_dsn", "auction_database_url"}:
             from trusted_router.postgres_dsn import dsn_field
             credentials.append(dsn_field(value, "password"))
         elif name in {"clickhouse_url", "provider_analytics_clickhouse_url", "operational_analytics_clickhouse_url"}:
@@ -530,6 +729,27 @@ class Settings(BaseSettings):
     # Normally inferred from ``<id>.dsql.<region>.on.aws``. This override is
     # available for endpoints whose hostname does not encode the AWS region.
     postgres_iam_region: str = ""
+    # Token auction ("Pool"): exchange database connection and minute-tick
+    # parameters. Disabled by default until an environment opts in.
+    auction_enabled: bool = False
+    auction_docs_enabled: bool = False
+    auction_database_url: str | None = Field(default=None, repr=False)
+    auction_database_auth: Literal["password", "gcp-iam"] = "password"
+    auction_database_schema: str = "auction"
+    auction_database_ca_pem: str | None = None
+    auction_fee_bps: int = Field(default=550, ge=0, le=10_000)
+    auction_grades: str = "advanced,professional,efficient"
+    auction_index_max_age_days: int = Field(default=7, ge=1, le=365)
+    auction_offered_grant_max_age_seconds: int = Field(
+        default=180,
+        ge=60,
+        le=AUCTION_MAX_OFFERED_GRANT_AGE_SECONDS,
+    )
+    auction_pool_max_size: int = Field(default=4, ge=1, le=50)
+    auction_overload_reports: int = Field(default=3, ge=1, le=1000)
+    auction_overload_window_seconds: int = Field(default=300, ge=1, le=86_400)
+    auction_overload_statuses: str = "401,402,403,404,408,429,500-599"
+    auction_allowed_workspaces: str = ""
     gcp_project_id: str = "quill-cloud-proxy"
     spanner_instance_id: str | None = None
     spanner_database_id: str | None = None
@@ -2252,6 +2472,69 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
+    def validate_auction_settings(self) -> Settings:
+        validate_auction_database_schema(self.auction_database_schema)
+        parse_auction_grades(self.auction_grades)
+        parse_auction_overload_statuses(self.auction_overload_statuses)
+        parse_auction_allowed_workspaces(self.auction_allowed_workspaces)
+        has_ca_pem = False
+        if self.auction_database_ca_pem is not None and self.auction_database_ca_pem.strip():
+            self.auction_database_ca_pem = validate_auction_ca_pem(self.auction_database_ca_pem)
+            has_ca_pem = True
+        dsn = (self.auction_database_url or "").strip()
+        if self.auction_enabled and not dsn:
+            raise ValueError("TR_AUCTION_ENABLED requires TR_AUCTION_DATABASE_URL")
+        if dsn:
+            import psycopg
+            from psycopg.conninfo import conninfo_to_dict
+
+            parse_failed = False
+            params: dict[str, Any] = {}
+            try:
+                params = conninfo_to_dict(dsn)
+            except (psycopg.ProgrammingError, UnicodeError):
+                parse_failed = True
+            if parse_failed:
+                raise ValueError(
+                    "TR_AUCTION_DATABASE_URL must be a valid libpq connection string or URI"
+                )
+            if self.auction_database_auth == "gcp-iam" and "password" in params:
+                raise ValueError(
+                    "TR_AUCTION_DATABASE_URL must not include a static password when "
+                    "TR_AUCTION_DATABASE_AUTH=gcp-iam"
+                )
+            dsn_sslrootcert = str(params.get("sslrootcert") or "").strip()
+            sslmode = str(params.get("sslmode") or "")
+            if dsn_sslrootcert == "system" and sslmode != "verify-full":
+                raise ValueError(
+                    "TR_AUCTION_DATABASE_URL sslrootcert=system requires sslmode=verify-full"
+                )
+            if dsn_sslrootcert and has_ca_pem:
+                raise ValueError(
+                    "TR_AUCTION_DATABASE_URL sslrootcert and TR_AUCTION_DATABASE_CA_PEM "
+                    "must not both be set"
+                )
+            if self.environment.lower() not in {"local", "test"}:
+                if sslmode not in {"verify-ca", "verify-full"}:
+                    raise ValueError(
+                        "TR_AUCTION_DATABASE_URL must set sslmode=verify-ca or "
+                        "sslmode=verify-full outside local/test so the server certificate "
+                        "is authenticated, not only the channel encrypted"
+                    )
+                if not dsn_sslrootcert and not has_ca_pem:
+                    raise ValueError(
+                        "outside local/test, TR_AUCTION_DATABASE_URL requires a server "
+                        "certificate authority via sslrootcert or TR_AUCTION_DATABASE_CA_PEM"
+                    )
+                if not auction_dsn_destinations_are_tcp(params):
+                    raise ValueError(
+                        "outside local/test, TR_AUCTION_DATABASE_URL must name a TCP host "
+                        "for every destination: libpq ignores sslmode on a Unix socket, "
+                        "and a connection string with no host uses one"
+                    )
+        return self
+
+    @model_validator(mode="after")
     def production_is_fail_closed(self) -> Settings:
         if 60 % self.async_settle_shadow_probe_cadence_minutes:
             raise ValueError("TR_ASYNC_SETTLE_SHADOW_PROBE_CADENCE_MINUTES must divide 60")
@@ -3097,6 +3380,22 @@ class Settings(BaseSettings):
             for workspace_id in self.stage_d_pilot_workspace_ids.split(",")
             if workspace_id.strip()
         )
+
+    @property
+    def auction_grade_list(self) -> tuple[str, ...]:
+        return parse_auction_grades(self.auction_grades)
+
+    @property
+    def auction_overload_status_set(self) -> frozenset[int]:
+        return parse_auction_overload_statuses(self.auction_overload_statuses)
+
+    @property
+    def auction_allowed_workspace_ids(self) -> frozenset[str]:
+        return parse_auction_allowed_workspaces(self.auction_allowed_workspaces)
+
+    @property
+    def auction_docs_visible(self) -> bool:
+        return self.auction_enabled or self.auction_docs_enabled
 
     @property
     def ses_enabled(self) -> bool:

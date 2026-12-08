@@ -18,9 +18,11 @@ from pathlib import Path
 import psycopg
 import pytest
 from psycopg import errors
+from psycopg_pool import ConnectionPool
 
 import trusted_router.token_auction as token_auction
 from tests.test_token_auction_lifecycle import reachable_order_states
+from trusted_router.token_auction.book import AuctionBook, NotFoundError
 from trusted_router.token_auction.clearing import Ask, Bid, Fill, clear
 from trusted_router.token_auction.lifecycle import (
     BOOK_STATUSES,
@@ -80,11 +82,19 @@ def test_each_partial_index_covers_only_the_rows_its_reader_asks_for() -> None:
         "auction_offers_one_per_model": f"status <> '{OfferStatus.WITHDRAWN.value}'",
         "auction_orders_book": f"status IN ({book})",
         "auction_grants_to_claim": f"status = '{GrantStatus.OFFERED.value}'",
+        "auction_grants_to_claim_by_grade": f"status = '{GrantStatus.OFFERED.value}'",
+        "auction_grants_offered_by_order": f"status = '{GrantStatus.OFFERED.value}'",
         "auction_grants_leases": f"status = '{GrantStatus.CLAIMED.value}'",
+        "auction_grants_leases_by_grade": f"status = '{GrantStatus.CLAIMED.value}'",
+        "auction_grants_unfinished": f"status IN ('{GrantStatus.OFFERED.value}', '{GrantStatus.CLAIMED.value}')",
+        "auction_grants_by_seller_settled": f"status = '{GrantStatus.SETTLED.value}'",
         "auction_ledger_outbox_one_charge_per_grant": "kind = 'charge'",
         "auction_ledger_outbox_one_hold_one_release": "kind <> 'charge'",
         "auction_ledger_outbox_pending": "applied_at IS NULL",
+        "auction_ledger_outbox_pending_by_order": "applied_at IS NULL",
         "auction_events_by_order": "order_id IS NOT NULL",
+        "auction_overload_pauses_unsent": "emailed_at IS NULL",
+        "auction_events_offer_resumed": "kind = 'offer_resumed'",
     }
 
 
@@ -234,6 +244,18 @@ MAY_BE_EMPTY = {
     "auction_grants": {"claimed_by", "lease_expires_at"},
     "auction_ledger_outbox": {"grant_id", "applied_at"},
     "auction_events": {"order_id", "offer_id", "clear_id", "grant_id"},
+    "auction_book_identity": set(),
+    "auction_order_registrations": set(),
+    "auction_grant_usage": set(),
+    "auction_overload_reports": set(),
+    "auction_overload_pauses": {
+        "emailed_at",
+        "announce_claimed_at",
+        "announce_claim_token",
+        "announce_attempted_at",
+        "recipients",
+    },
+    "auction_overload_pause_emails": set(),
 }
 
 
@@ -273,6 +295,15 @@ def test_every_time_is_stored_as_an_instant(db: psycopg.Connection) -> None:
             "auction_ledger_outbox.created_at",
             "auction_ledger_outbox.applied_at",
             "auction_events.at",
+            "auction_book_identity.created_at",
+            "auction_order_registrations.registered_at",
+            "auction_grant_usage.recorded_at",
+            "auction_overload_reports.reported_at",
+            "auction_overload_pauses.created_at",
+            "auction_overload_pauses.emailed_at",
+            "auction_overload_pauses.announce_claimed_at",
+            "auction_overload_pauses.announce_attempted_at",
+            "auction_overload_pause_emails.sent_at",
         }
     }
 
@@ -286,6 +317,8 @@ COLUMN_TYPES = {
         "auction_offers": "limit_bps max_concurrency in_flight",
         "auction_orders": "limit_bps quantity open_quantity granted_quantity done_quantity",
         "auction_grants": "quantity delivered_quantity",
+        "auction_overload_reports": "status_code",
+        "auction_overload_pauses": "report_count account_reports window_seconds last_status_code recipients",
     },
     "bigint": {
         "auction_offers": "limit_price sequence",
@@ -294,20 +327,32 @@ COLUMN_TYPES = {
         "auction_grants": "clear_id price weighted_tokens charged_microdollars",
         "auction_ledger_outbox": "outbox_id amount_microdollars provider_microdollars fee_microdollars",
         "auction_events": "event_id clear_id",
+        "auction_grant_usage": "weighted_tokens input_tokens output_tokens cached_tokens",
+        "auction_overload_reports": "report_id resume_event_id",
+        "auction_overload_pauses": "pause_id resume_event_id",
+        "auction_overload_pause_emails": "pause_id",
     },
     "text": {
         "auction_grades": "grade halted_reason",
         "auction_offers": "offer_id grade owner provider model status paused_for",
-        "auction_orders": "order_id grade owner batch_id status on_deadline",
+        "auction_orders": "order_id grade owner batch_id api_key_hash status on_deadline",
         "auction_clears": "grade",
         "auction_grants": "grant_id grade order_id buyer offer_id seller status claimed_by",
         "auction_ledger_outbox": "kind order_id grant_id idempotency_key",
         "auction_events": "kind grade order_id offer_id grant_id",
+        "auction_book_identity": "book_id",
+        "auction_order_registrations": "order_id",
+        "auction_grant_usage": "grant_id",
+        "auction_overload_reports": "offer_id grant_id gateway_id detail",
+        "auction_overload_pauses": "offer_id status_codes announce_claim_token",
+        "auction_overload_pause_emails": "user_id",
     },
     "boolean": {
         "auction_grades": "halted",
         "auction_offers": "reveal_provider",
         "auction_ledger_outbox": "refused",
+        "auction_book_identity": "singleton",
+        "auction_overload_reports": "counted provider_account",
     },
     "jsonb": {"auction_events": "detail"},
 }
@@ -524,15 +569,28 @@ def test_the_stored_arrival_numbers_decide_a_tie_in_the_auction(db: psycopg.Conn
 INDEXES = {
     "auction_offers_book": (False, ["grade"]),
     "auction_offers_one_per_model": (True, ["provider", "model", "grade"]),
+    "auction_offers_by_owner": (False, ["owner", "sequence"]),
     "auction_orders_book": (False, ["grade", "deadline"]),
-    "auction_orders_by_owner": (False, ["owner", "created_at DESC"]),
+    "auction_orders_by_owner": (False, ["owner", "created_at DESC", "order_id DESC"]),
     "auction_grants_to_claim": (False, ["created_at", "grant_id"]),
+    "auction_grants_to_claim_by_grade": (False, ["grade", "created_at", "grant_id"]),
+    "auction_grants_offered_by_order": (False, ["order_id", "created_at", "grant_id"]),
     "auction_grants_leases": (False, ["lease_expires_at"]),
-    "auction_grants_by_order": (False, ["order_id"]),
+    "auction_grants_leases_by_grade": (False, ["grade", "lease_expires_at"]),
+    "auction_grants_unfinished": (False, ["grant_id"]),
+    "auction_grants_by_order": (False, ["order_id", "created_at", "grant_id"]),
+    "auction_grants_by_seller": (False, ["seller", "created_at DESC", "grant_id DESC"]),
+    "auction_grants_by_seller_offer": (False, ["seller", "offer_id", "created_at DESC", "grant_id DESC"]),
+    "auction_grants_by_seller_settled": (False, ["seller", "updated_at DESC"]),
     "auction_ledger_outbox_one_charge_per_grant": (True, ["grant_id"]),
     "auction_ledger_outbox_one_hold_one_release": (True, ["order_id", "kind"]),
     "auction_ledger_outbox_pending": (False, ["outbox_id"]),
+    "auction_ledger_outbox_by_order": (False, ["order_id", "outbox_id"]),
+    "auction_ledger_outbox_pending_by_order": (False, ["order_id", "outbox_id"]),
     "auction_events_by_order": (False, ["order_id", "event_id"]),
+    "auction_overload_reports_by_offer": (False, ["offer_id", "resume_event_id", "reported_at"]),
+    "auction_overload_pauses_unsent": (False, ["created_at"]),
+    "auction_events_offer_resumed": (False, ["offer_id", "event_id"]),
 }
 
 
@@ -1160,6 +1218,7 @@ def test_a_settled_grant_is_charged_exactly_what_the_pricing_function_says(
     [
         (None, 3, 3, 3),
         (None, 1, 0, 0),
+        (None, -1, 0, 0),
         (None, 0, 1, 0),
         (None, 0, 0, 1),
         (None, 0, -1, 0),
@@ -1834,3 +1893,200 @@ def test_ids_and_arrival_numbers_are_not_limited_to_32_bits(db: psycopg.Connecti
     assert outbox is not None and event is not None
 
     assert min(*numbered, *outbox, *event) > beyond
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "UPDATE auction_book_identity SET book_id = '000000000000'",
+        "DELETE FROM auction_book_identity",
+        "TRUNCATE auction_book_identity",
+    ],
+)
+def test_book_identity_cannot_be_changed_or_emptied(db: psycopg.Connection, change: str) -> None:
+    before = db.execute("SELECT book_id FROM auction_book_identity").fetchall()
+    assert len(before) == 1
+
+    with pytest.raises(errors.RestrictViolation, match="cannot be changed"), db.transaction():
+        db.execute(change)  # type: ignore[arg-type]
+
+    assert db.execute("SELECT book_id FROM auction_book_identity").fetchall() == before
+
+
+def test_book_identity_is_idempotent_constrained_and_distinct_per_schema(db: psycopg.Connection) -> None:
+    rows = db.execute("SELECT singleton, book_id FROM auction_book_identity").fetchall()
+    assert len(rows) == 1
+    assert rows[0][0] is True
+    first_id = rows[0][1]
+    assert re.fullmatch(r"[0-9a-f]{12}", first_id)
+
+    # Re-applying the schema keeps the single row and the same id.
+    db.execute(SCHEMA)
+    rows_after = db.execute("SELECT singleton, book_id FROM auction_book_identity").fetchall()
+    assert rows_after == [(True, first_id)]
+
+    # A second row (whether singleton=false or singleton=true) is refused.
+    with pytest.raises(errors.CheckViolation) as bad_singleton, db.transaction():
+        db.execute(
+            "INSERT INTO auction_book_identity (singleton, book_id) VALUES (false, '0123456789ab')"
+        )
+    assert bad_singleton.value.diag.constraint_name == "auction_book_identity_singleton"
+
+    with pytest.raises(errors.UniqueViolation), db.transaction():
+        db.execute(
+            "INSERT INTO auction_book_identity (singleton, book_id) VALUES (true, '0123456789ab')"
+        )
+
+    # A second schema gets a distinct id, and invalid book_id formats are refused.
+    dsn = os.environ["TR_CONFORMANCE_POSTGRES_DSN"]
+    other_schema = f"auction_identity_test_{uuid.uuid4().hex}"
+    with psycopg.connect(dsn, autocommit=True) as other:
+        other.execute(f'CREATE SCHEMA "{other_schema}"')
+        other.execute(f'SET search_path TO "{other_schema}"')
+        try:
+            other.execute(SCHEMA)
+            other_row = other.execute("SELECT book_id FROM auction_book_identity").fetchone()
+            assert other_row is not None
+            assert re.fullmatch(r"[0-9a-f]{12}", other_row[0])
+            assert other_row[0] != first_id
+        finally:
+            other.execute(f'DROP SCHEMA "{other_schema}" CASCADE')
+
+    # The table's own CHECK refuses an id that is not 12 lowercase hex characters.
+    # The one row cannot be replaced while its trigger is on, so the trigger is
+    # switched off inside a transaction that is then rolled back.
+    with db.transaction():
+        db.execute(
+            "ALTER TABLE auction_book_identity DISABLE TRIGGER auction_book_identity_immutable"
+        )
+        db.execute("DELETE FROM auction_book_identity")
+        for bad_id in ("", "0123456789a", "0123456789abc", "0123456789AB", "0123456789ag"):
+            with pytest.raises(errors.CheckViolation) as bad, db.transaction():
+                db.execute("INSERT INTO auction_book_identity (book_id) VALUES (%s)", [bad_id])
+            assert bad.value.diag.constraint_name == "auction_book_identity_book_id"
+        db.execute("INSERT INTO auction_book_identity (book_id) VALUES ('0123456789ab')")
+        assert db.execute("SELECT book_id FROM auction_book_identity").fetchall() == [
+            ("0123456789ab",)
+        ]
+        raise psycopg.Rollback
+    assert db.execute("SELECT singleton, book_id FROM auction_book_identity").fetchall() == [
+        (True, first_id)
+    ]
+
+
+def test_auction_book_id_method_reads_identity_and_raises_not_found_when_missing(
+    db: psycopg.Connection,
+) -> None:
+    dsn = os.environ["TR_CONFORMANCE_POSTGRES_DSN"]
+    schema_name = f"auction_book_id_test_{uuid.uuid4().hex}"
+    with psycopg.connect(dsn, autocommit=True) as admin:
+        admin.execute(f'CREATE SCHEMA "{schema_name}"')
+        pool = ConnectionPool(
+            conninfo=dsn,
+            kwargs={"options": f"-c search_path={schema_name}"},
+            min_size=1,
+            max_size=2,
+            open=True,
+        )
+        try:
+            book = AuctionBook(pool)
+            book.apply_schema()
+            first = book.book_id()
+            assert re.fullmatch(r"[0-9a-f]{12}", first)
+            book.apply_schema()
+            assert book.book_id() == first
+        finally:
+            pool.close()
+            admin.execute(f'DROP SCHEMA "{schema_name}" CASCADE')
+
+    # Missing row raises NotFoundError.
+    missing_schema = f"auction_book_id_missing_{uuid.uuid4().hex}"
+    with psycopg.connect(dsn, autocommit=True) as admin:
+        admin.execute(f'CREATE SCHEMA "{missing_schema}"')
+        admin.execute(
+            f'CREATE TABLE "{missing_schema}".auction_book_identity ('
+            "singleton boolean PRIMARY KEY DEFAULT true, "
+            "book_id text NOT NULL, "
+            "created_at timestamptz NOT NULL DEFAULT now())"
+        )
+        pool = ConnectionPool(
+            conninfo=dsn,
+            kwargs={"options": f"-c search_path={missing_schema}"},
+            min_size=1,
+            max_size=2,
+            open=True,
+        )
+        try:
+            with pytest.raises(NotFoundError):
+                AuctionBook(pool).book_id()
+        finally:
+            pool.close()
+            admin.execute(f'DROP SCHEMA "{missing_schema}" CASCADE')
+
+
+def test_overload_provider_account_and_account_reports_defaults_and_bounds(
+    db: psycopg.Connection,
+) -> None:
+    offer_id = _offer(db)
+    grant_id = _grant(db, offer_id=offer_id)
+
+    default_report = db.execute(
+        "INSERT INTO auction_overload_reports (offer_id, grant_id, gateway_id, status_code, counted) "
+        "VALUES (%s, %s, 'gw-1', 503, true) RETURNING provider_account",
+        [offer_id, grant_id],
+    ).fetchone()
+    assert default_report == (False,)
+
+    flagged_report = db.execute(
+        "INSERT INTO auction_overload_reports "
+        "(offer_id, grant_id, gateway_id, status_code, counted, provider_account) "
+        "VALUES (%s, %s, 'gw-1', 400, true, true) RETURNING provider_account",
+        [offer_id, grant_id],
+    ).fetchone()
+    assert flagged_report == (True,)
+
+    with pytest.raises(errors.NotNullViolation), db.transaction():
+        db.execute(
+            "INSERT INTO auction_overload_reports "
+            "(offer_id, grant_id, gateway_id, status_code, counted, provider_account) "
+            "VALUES (%s, %s, 'gw-1', 400, false, NULL)",
+            [offer_id, grant_id],
+        )
+
+    default_pause = db.execute(
+        "INSERT INTO auction_overload_pauses "
+        "(offer_id, resume_event_id, report_count, window_seconds, status_codes, last_status_code) "
+        "VALUES (%s, 0, 3, 300, '503', 503) RETURNING account_reports",
+        [offer_id],
+    ).fetchone()
+    assert default_pause == (0,)
+
+    for resume_id, count in ((1, 0), (2, 1), (3, 3)):
+        stored = db.execute(
+            "INSERT INTO auction_overload_pauses "
+            "(offer_id, resume_event_id, report_count, account_reports, window_seconds, "
+            "status_codes, last_status_code) "
+            "VALUES (%s, %s, 3, %s, 300, '400, 503', 400) RETURNING account_reports",
+            [offer_id, resume_id, count],
+        ).fetchone()
+        assert stored == (count,)
+
+    for bad_count in (-1, 4):
+        with pytest.raises(errors.CheckViolation) as refused, db.transaction():
+            db.execute(
+                "INSERT INTO auction_overload_pauses "
+                "(offer_id, resume_event_id, report_count, account_reports, window_seconds, "
+                "status_codes, last_status_code) "
+                "VALUES (%s, 10, 3, %s, 300, '400', 400)",
+                [offer_id, bad_count],
+            )
+        assert refused.value.diag.constraint_name == "auction_overload_pauses_counts"
+
+    with pytest.raises(errors.NotNullViolation), db.transaction():
+        db.execute(
+            "INSERT INTO auction_overload_pauses "
+            "(offer_id, resume_event_id, report_count, account_reports, window_seconds, "
+            "status_codes, last_status_code) "
+            "VALUES (%s, 11, 3, NULL, 300, '400', 400)",
+            [offer_id],
+        )

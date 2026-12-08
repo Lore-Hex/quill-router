@@ -474,7 +474,7 @@ def credential_setting(field, key):
         value = 'http://reader:' + key + '@localhost:8123'
     elif field == 'sentry_dsn':
         value = 'https://' + key + '@sentry.invalid/1'
-    elif field == 'postgres_dsn':
+    elif field in {'postgres_dsn', 'auction_database_url'}:
         value = 'host=localhost user=fixture password=' + key
     else:
         value = key

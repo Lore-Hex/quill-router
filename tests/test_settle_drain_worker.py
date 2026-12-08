@@ -95,6 +95,15 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
             assert routes.count(design) == int(has_receiver)
             if has_receiver:
                 routes.remove(design)
+        # Pool's gateway-facing routes, beside the gateway's other internal ones.
+        for suffix, handler in (("orders/register", "register_order"), ("orders/ready", "ready_orders"),
+                                ("orders/status", "order_status"), ("orders/cancel", "cancel_order"),
+                                ("grants/claim", "claim_grants"), ("grants/renew", "renew_grant"),
+                                ("grants/settle", "settle_grant"), ("grants/overload", "overload_grant")):
+            pool_route = [f"{prefix}/internal/gateway/auction/{suffix}", ["POST"], f"register.<locals>.{handler}"]
+            assert routes.count(pool_route) == int(has_receiver)
+            if has_receiver:
+                routes.remove(pool_route)
         catalog_route = [f"{prefix}/rerank/models", ["GET"],
                          "register_catalog_routes.<locals>.rerank_models"]
         assert routes.count(catalog_route) == int(rerank_catalog)
@@ -552,6 +561,19 @@ def test_existing_factory_code_matches_frozen_main_below_worker_branch():
     assert ast.dump(extra) == ast.dump(ast.parse(
         "if surface == 'control': register_control_plane_evidence(app, settings)").body[0])
     branch.orelse.clear()
+    # The same for Pool's signed-in pages, registered only while Pool is on.
+    console, = [s for s in node.body if isinstance(s, ast.If)
+                and ast.unparse(s.test) == "surface in {'combined', 'control'}"
+                and ast.unparse(s.body[0]) == "register_oauth_routes(app, api)"]
+    pool, = [s for s in console.body if isinstance(s, ast.If)
+             and ast.unparse(s.test) == "settings.auction_enabled"]
+    assert ast.dump(pool) == ast.dump(ast.parse(
+        "if settings.auction_enabled:\n"
+        "    from trusted_router.routes.console.pool import register as register_console_pool_routes\n"
+        "    from trusted_router.routes.provider_pool import register_provider_pool_routes\n"
+        "    register_provider_pool_routes(app)\n"
+        "    register_console_pool_routes(app)\n").body[0])
+    console.body.remove(pool)
     assert hashlib.sha256(ast.dump(node).encode()).hexdigest() == frozen["factory_ast_sha256"]
 
 

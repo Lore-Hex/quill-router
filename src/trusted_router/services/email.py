@@ -235,6 +235,14 @@ def _sender_for_message(
     return settings.ses_from_name, settings.ses_from_email, settings.ses_configuration_set
 
 
+def alert_sender_configured(settings: Settings) -> bool:
+    """Whether an ``alerts`` message would have a sender to leave from."""
+    return bool(
+        (settings.ses_alert_from_email or "").strip()
+        and (settings.ses_alert_configuration_set or "").strip()
+    )
+
+
 def _reply_to_for_message(settings: Settings, message: EmailMessage) -> str | None:
     """The message's own Reply-To, else the support inbox for default-profile mail.
 

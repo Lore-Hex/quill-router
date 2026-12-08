@@ -64,6 +64,11 @@ ALLOWED = {
     # The portable Postgres adapter lazily imports boto3 only when its explicit
     # Aurora DSQL IAM-auth mode is selected.
     "storage_postgres.py",
+    # The exchange database's connection layer (token auction, PostgreSQL)
+    # lazily imports google.auth only when its explicit Cloud SQL IAM login
+    # mode (TR_AUCTION_DATABASE_AUTH=gcp-iam) is selected. Password login,
+    # the default, needs no cloud SDK.
+    "token_auction/service.py",
     # VENDOR PRODUCT APIs, not infrastructure — see the module docstring.
     # google.auth here mints an access token for Vertex AI as an upstream LLM
     # PROVIDER. Routing to Vertex requires Google credentials no matter which

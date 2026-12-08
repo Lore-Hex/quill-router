@@ -40,6 +40,11 @@ _CONTROL_SECRETS = {
 _ACTION_FORBIDDEN_CONFIG: tuple[tuple[str, object, str], ...] = (
     ("postgres_dsn", "postgresql://actions:secret@db/actions", "TR_POSTGRES_DSN"),
     ("postgres_iam_auth", "aws-dsql", "TR_POSTGRES_IAM_AUTH"),
+    (
+        "auction_database_url",
+        "postgresql://auction:secret@db.example/auction?sslmode=verify-full&sslrootcert=/etc/ssl/certs/ca-certificates.crt",
+        "TR_AUCTION_DATABASE_URL",
+    ),
     ("clickhouse_url", "https://clickhouse.example", "TR_CLICKHOUSE_URL"),
     ("clickhouse_password", "clickhouse-secret", "TR_CLICKHOUSE_PASSWORD"),
     (
@@ -161,6 +166,7 @@ _ACTION_FORBIDDEN_CONFIG: tuple[tuple[str, object, str], ...] = (
 _SENSITIVE_TEST_VALUES: dict[str, object] = {
     "postgres_dsn": "postgresql://surface:secret@db.example/surface",
     "postgres_iam_auth": "aws-dsql",
+    "auction_database_url": "postgresql://auction:secret@db.example/auction?sslmode=verify-full&sslrootcert=/etc/ssl/certs/ca-certificates.crt",
     "clickhouse_url": "https://clickhouse.example",
     "clickhouse_password": "clickhouse-secret",
     "provider_analytics_clickhouse_url": "https://provider-clickhouse.example",
@@ -237,6 +243,7 @@ _EXPECTED_OWNER_GROUPS: tuple[tuple[frozenset[str], tuple[str, ...]], ...] = (
     (
         frozenset({"control", "internal"}),
         (
+            "auction_database_url",
             "clickhouse_url",
             "clickhouse_password",
             "operational_analytics_clickhouse_write_password",

@@ -42,6 +42,9 @@ source "${SCRIPT_DIR}/_cloud_run_revision_probe.sh"
 # script.
 # shellcheck source=scripts/deploy/fastpath_lists.sh
 source "${SCRIPT_DIR}/fastpath_lists.sh"
+# Pool (token auction) opt-in mode, Cloud SQL lookup, and workspace allow-list.
+# shellcheck source=scripts/deploy/pool_settings.sh
+source "${SCRIPT_DIR}/pool_settings.sh"
 
 # Every deploy leaves the service at this ingress in each region it touches:
 # the deploy call below carries it. Ingress is a setting of the service, not
@@ -58,6 +61,22 @@ case "$TR_CLOUD_RUN_INGRESS" in
     exit 1
     ;;
 esac
+
+# Pool (the token auction) is switched by TR_POOL_DEPLOY alone, read afresh on
+# every release and never inherited from the serving revision. Unset or 0 is
+# the release as it was before Pool: no Pool setting and no cloud call from
+# here. Otherwise the allow-list and the exchange database's address and
+# certificate authority are resolved now, before the deploy mutex and before
+# any cloud mutation, so a value that cannot be used stops the release with
+# nothing changed.
+if ! POOL_DEPLOY_MODE="$(pool_deploy_mode)"; then
+  exit 1
+fi
+if [ "$POOL_DEPLOY_MODE" != "off" ]; then
+  pool_disable_gcloud_http_logging
+  pool_resolve_allow_list "$POOL_DEPLOY_MODE" || exit 1
+  pool_resolve_database || exit 1
+fi
 
 WARM_PROBE_TAG="staged-probe"
 WARM_PROBE_REGIONS=()
@@ -1063,6 +1082,29 @@ ENV_VARS=(
   # (--no-cpu-throttling); a throttled idle instance would see no ticks.
   "TR_LOOP_STALL_EXIT_SECONDS=30"
 )
+if [ "$POOL_DEPLOY_MODE" != "off" ]; then
+  if [ "$POOL_DEPLOY_MODE" = "live" ]; then
+    POOL_AUCTION_ENABLED="true"
+  else
+    POOL_AUCTION_ENABLED="false"
+  fi
+  ENV_VARS+=(
+    "TR_AUCTION_ENABLED=${POOL_AUCTION_ENABLED}"
+    "TR_AUCTION_DATABASE_URL=${POOL_DATABASE_URL}"
+    "TR_AUCTION_DATABASE_AUTH=gcp-iam"
+    "TR_AUCTION_DATABASE_CA_PEM=${POOL_DATABASE_CA_PEM}"
+  )
+  if [ -n "$POOL_ALLOWED_WORKSPACES" ]; then
+    ENV_VARS+=("TR_AUCTION_ALLOWED_WORKSPACES=${POOL_ALLOWED_WORKSPACES}")
+  fi
+  if [ "$POOL_DEPLOY_MODE" = "dark" ]; then
+    log "Pool deploy: dark (settings passed, Pool closed)"
+  elif [ -n "$POOL_ALLOWED_WORKSPACES" ]; then
+    log "Pool deploy: live for ${POOL_ALLOWED_SUMMARY}"
+  else
+    log "Pool deploy: live for EVERY workspace"
+  fi
+fi
 SET_ENV_VARS="$(IFS='|'; echo "^|^${ENV_VARS[*]}")"
 
 prune_failed_revisions() {
@@ -1318,7 +1360,15 @@ for idx in "${!TARGETS[@]}"; do
   if ! wait "$pid"; then
     deploy_failed=1
     log "deploy log for failed region ${fanout_region}:"
-    tail -20 "${REGION_LOGS[$idx]}" >&2 || true
+    if [ "$POOL_DEPLOY_MODE" = "off" ]; then
+      tail -20 "${REGION_LOGS[$idx]}" >&2 || true
+    else
+      # This deploy carried Pool's database settings, and gcloud's error
+      # text can repeat an argument: replace them in the whole log before
+      # its last lines are shown.
+      { pool_redact_text "$(cat "${REGION_LOGS[$idx]}" 2>/dev/null || true)" "$SET_ENV_VARS"; echo; } |
+        tail -20 >&2 || true
+    fi
   fi
 done
 

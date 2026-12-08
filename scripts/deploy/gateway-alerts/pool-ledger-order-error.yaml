@@ -1,0 +1,30 @@
+displayName: "TR Pool: ledger order error"
+combiner: OR
+enabled: true
+documentation:
+  mimeType: text/markdown
+  content: |
+    The Pool round job logged `auction_ledger.order_error`: an exception
+    nobody foresaw while the ledger worker was applying one order's
+    instructions. The drain counts the ones raised with no instruction in
+    hand as `order_errors`, which is part of `"failed"` in the ledger part
+    of `auction_tick.report`.
+
+    No money moved twice: the credit ledger answers each event id once. The
+    order's instructions stay pending and are tried again by the next run.
+    A lost connection to the exchange database raises this too and clears
+    by itself; the same order raising run after run stays stuck until
+    someone reads the line (`order_id`, `error_type`, `where`).
+
+    The filter is anchored to the start of the worker's own line, because a
+    buyer chooses the order id and a successful line can carry any text in
+    it.
+    Runbook: docs/runbook.md, "Pool (the token auction)", "What to watch".
+conditions:
+  - displayName: "The Pool round job logged auction_ledger.order_error"
+    conditionMatchedLog:
+      filter: 'resource.type = "cloud_run_job" AND resource.labels.job_name = "trusted-router-pool-round" AND textPayload =~ "^ERROR[: ]trusted_router\.token_auction\.ledger[: ]auction_ledger\.order_error "'
+alertStrategy:
+  notificationRateLimit:
+    period: 1800s
+  autoClose: 1800s

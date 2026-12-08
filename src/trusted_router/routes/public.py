@@ -72,6 +72,7 @@ from trusted_router.dashboard import (
     docs_llms_txt,
     hipaa_readiness_json,
     llms_txt,
+    pool_docs_html,
     procurement_json,
     public_about_html,
     public_apps_html,
@@ -1567,6 +1568,12 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     @public_html_route("/docs/batch")
     def batch_docs() -> str:
         return public_page_html(settings, "docs/batch")
+
+    if settings.auction_docs_visible:
+
+        @public_html_route("/docs/pool")
+        def pool_docs() -> str:
+            return pool_docs_html(settings)
 
     @public_html_route("/docs/decide")
     def decide_docs() -> str:

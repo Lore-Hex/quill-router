@@ -23,8 +23,41 @@ SQL_START = re.compile(
     r"\b(?:SELECT\b[\s\S]*?\bFROM|INSERT\b[\s\S]*?\bINTO|"
     r"UPDATE\b[\s\S]*?\bSET|DELETE\s+FROM)\b|^\s*SELECT\s"
 )
-# Reviewed dialect exclusion: this adapter emits PostgreSQL, not GoogleSQL.
-EXCLUSIONS = {"storage_postgres.py": "PostgreSQL dialect adapter"}
+# Reviewed dialect exclusions: each of these files is a PostgreSQL adapter. Every
+# statement in it is PostgreSQL, not GoogleSQL, it is exercised by its own tests
+# against PostgreSQL, and it holds no Spanner call: assert_exclusions_reviewed
+# checks that last part, so a Spanner statement cannot hide in an excluded file.
+EXCLUSIONS = {
+    "storage_postgres.py": "PostgreSQL dialect adapter",
+    "token_auction/book.py": "PostgreSQL dialect adapter: the exchange database's order book",
+    "token_auction/gateway_desk.py": (
+        "PostgreSQL dialect adapter: the gateway desk's statements in the exchange database"
+    ),
+    "token_auction/overload.py": (
+        "PostgreSQL dialect adapter: the pause rule's tables in the exchange database"
+    ),
+    "token_auction/usage.py": (
+        "PostgreSQL dialect adapter: a settlement's token split in the exchange database"
+    ),
+    "token_auction/views.py": "PostgreSQL dialect adapter: read views over the exchange database",
+    "token_auction/portal_views.py": "PostgreSQL dialect adapter: the provider portal's read views over the exchange database",
+}
+# The Spanner SDK calls that send SQL or DML and whose scopes the manifest tracks.
+SPANNER_DISPATCH_METHODS = frozenset(
+    {"execute_sql", "execute_update", "execute_partitioned_dml", "batch_update", "execute_batch_dml"}
+)
+# Every Spanner SDK call that carries SQL or DML, the partitioned and streaming
+# query forms included. An excluded file may make none of them. A test compares
+# this set with the methods of the installed SDK that take SQL.
+SPANNER_SQL_METHODS = SPANNER_DISPATCH_METHODS | frozenset(
+    {
+        "execute_streaming_sql",
+        "generate_query_batches",
+        "partition_query",
+        "process_query_batch",
+        "run_partitioned_query",
+    }
+)
 
 
 def source_paths(src: Path):
@@ -120,7 +153,7 @@ def builders(src: Path = SRC) -> dict[str, str]:
 def sql_sinks(src: Path = SRC) -> dict[str, str]:
     """Track dispatch scopes too: new indirect SQL/batch calls cannot hide behind names."""
     result = {}
-    methods = {"execute_sql", "execute_update", "execute_partitioned_dml", "batch_update", "execute_batch_dml"}
+    methods = SPANNER_DISPATCH_METHODS
     for path in source_paths(src):
         tree = ast.parse(path.read_text())
         module = ".".join(path.relative_to(src).with_suffix("").parts)
@@ -158,7 +191,49 @@ def load_manifest() -> dict[str, Any]:
     return json.loads(MANIFEST.read_text())
 
 
+def assert_exclusions_reviewed(src: Path = SRC) -> None:
+    """An excluded file exists, has a stated reason, and cannot reach Spanner.
+
+    A file is left out of the inventory because all of its SQL is another
+    dialect. That holds only while the file makes no Spanner call and does not
+    import the Spanner SDK, so both are refused here.
+    """
+    for relative, reason in EXCLUSIONS.items():
+        assert reason, f"Unreviewed dialect exclusion: {relative}"
+        path = src / relative
+        assert path.is_file(), f"stale dialect exclusion: {relative} does not exist"
+        tree = ast.parse(path.read_text())
+        for node in ast.walk(tree):
+            # Any mention counts, not only a direct call: `run = handle.execute_sql`
+            # followed by `run(...)`, a bare name, or the method's name as a
+            # string handed to getattr would all reach Spanner unseen.
+            name = ""
+            if isinstance(node, ast.Attribute):
+                name = node.attr
+            elif isinstance(node, ast.Name):
+                name = node.id
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                name = node.value
+            assert name not in SPANNER_SQL_METHODS, (
+                f"dialect exclusion broken: {relative} names {name} at line {node.lineno}; "
+                "a file with a Spanner call must be inventoried"
+            )
+            modules: list[str] = []
+            if isinstance(node, ast.Import):
+                modules = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                base = node.module or ""
+                # `from google import cloud` names the package in the alias.
+                modules = [base, *(f"{base}.{alias.name}" for alias in node.names if base)]
+            for module in modules:
+                assert module != "google.cloud" and not module.startswith("google.cloud."), (
+                    f"dialect exclusion broken: {relative} imports {module} at line {node.lineno}; "
+                    "a file that can reach Spanner must be inventoried"
+                )
+
+
 def assert_complete(src: Path = SRC) -> None:
+    assert_exclusions_reviewed(src)
     actual = discover(src)
     manifest = load_manifest()
     expected = {**manifest["expressions"], **manifest["non_google_sql"]}
