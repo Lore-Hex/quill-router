@@ -17,7 +17,7 @@ still costs Spanner, per request:
 |---|---|---|---|---|
 | Authorize | one insert commit | same | same | none, unless the client sent a retry key |
 | Stream heartbeat | one read-write transaction each | same | none | none |
-| Settle | an intent commit and a records commit, with reads | reads | reads | none |
+| Settle | on the older wire, an intent commit and a records commit, with reads; a drained `async-v1` settle, an intent commit, the drain's claim, a records commit and a done-mark commit | reads | reads | none |
 | Records and key usage | in the settle's commit | in the auditor's batches | same | same |
 
 This is the usual path. A marked settle the lease cannot confirm writes no
@@ -469,16 +469,30 @@ what the lease decided when it ended the hold uncharged or with a snapshot
 (step 4). It tells the auditor's zero reap from a snapshot reap by the
 lease's answer, not the row: Python commits a heartbeat to the row before it
 forwards it to the owner, so a row can show a heartbeat the owner never logged,
-and the auditor then reaps it with snapshot sequence zero. Step 4 has the
-front door's terminal and disposition answers carry the reap's snapshot
-owner sequence, from the drain-log row that already stores it and from the
-stored winner and the lease's record, which keep it from then on; a reap with
-sequence zero has no snapshot, whatever the row shows. It pushes the expiry
-out while the
-lease or the auditor is not finished, so such rows cannot crowd its scan, and
-pages when one is overdue. A settle the lease says won with no intent keeps
-today's handling, logged as settled without an intent and left: before step
-6 no record Python can read has its usage, and an unmarked winner's records
+and the auditor then reaps it with snapshot sequence zero, or at an earlier
+heartbeat than the row's. So step 4 brings §5.2's first and third changes
+forward: the owner logs every token count and the endpoint on every
+heartbeat; the owner, the auditor, the stored winner and the lease's record
+keep the last snapshot through a reap; and the front door's terminal and
+disposition answers carry that snapshot with its owner sequence. A reap with
+sequence zero has no snapshot, whatever the row shows. A reap with a snapshot
+writes its records from the answer's snapshot, its counts, endpoint and
+charge, never from the row's heartbeat fields, which may be a later heartbeat
+the owner never logged. The readers come first, as §5.2 has it: every Go
+reader takes the new fields, then the owner writes them, then the router
+sends them. The reaper changes only once no open stream was admitted before
+the router sent them, counted by the open-admission index (§4.1). The tests:
+`test_heartbeat_committed_forward_failed_reaps_as_zero`, and
+`test_heartbeat_committed_forward_failed_reaps_earlier_snapshot`, in which
+heartbeat 1 reaches the owner, heartbeat 2 is committed to the row and its
+forward fails, and the lease reaps at heartbeat 1: the reap's records carry
+heartbeat 1's counts, endpoint and charge.
+
+It pushes the expiry out while the lease or the auditor is not finished, so
+such rows cannot crowd its scan, and pages when one is overdue. A settle the
+lease says won with no intent keeps today's handling, logged as settled
+without an intent and left: before step 6 no record Python can read has its
+usage, and an unmarked winner's records
 are Python's. A marked row whose lease says the settle won is the auditor's:
 the reaper pushes its expiry, and never logs it as settled without an intent.
 No one finalizes a losing refund with only the winner's cost.
@@ -703,13 +717,14 @@ that, and why the rest do not, before anything is built.
 ### 5.2 Heartbeats
 
 The owner already logs every heartbeat before it is answered. Three changes
-make the row's copy unnecessary:
+make the row's copy unnecessary. The first and the third come in step 4, since
+a reap's records need them (§4.4); the second in step 9.
 
 1. The log carries what the row does: every token count and the endpoint, on
-   every heartbeat, and a forced exit's hand-off carries them too (today it
-   carries the tokens alone). Go reads the new fields in one release and logs
-   them in the next; then the router sends them, still writing the row. None
-   is rolled back past the one after it.
+   every heartbeat, and a forced exit's hand-off carries them too (today the
+   owner's snapshot and its hand-off carry the tokens alone). Go reads the new
+   fields in one release and logs them in the next; then the router sends
+   them, still writing the row. None is rolled back past the one after it.
 2. The owner enforces what the row's transaction does: sequence and replay,
    counts never falling, the endpoint fixed by the first heartbeat, which must
    be sequence 1, as the row's statement has it, and the first heartbeat's
@@ -718,13 +733,13 @@ make the row's copy unnecessary:
    vectors and the catalog's provider and model they read, with its fallback
    that reads them from the endpoint's id.
 3. The owner, the auditor, the stored winner and the lease's record keep the
-   last snapshot through a reap, so the lease's answer carries it, after the
-   lease is retired too, and Python writes the reap's records from it. Whether
-   a reap has a snapshot is read from the answer, by its owner sequence, from
-   step 4 on (§4.4). The auditor's zero reap of a hold no heartbeat reached
-   has none, sequence zero: the reaper records it as a refund (step 4), a
-   settle that arrives after it adds its own generation at no cost (§4.4),
-   and a refund records a refund.
+   last snapshot through a reap, so the lease's terminal and disposition
+   answers carry it, after the lease is retired too, and Python writes the
+   reap's records from it, never from the row. Whether a reap has a snapshot
+   is read from the answer, by its owner sequence (§4.4). The auditor's zero
+   reap of a hold no heartbeat reached has none, sequence zero: the reaper
+   records it as a refund (step 4), a settle that arrives after it adds its
+   own generation at no cost (§4.4), and a refund records a refund.
 
 A second mark, set at admission and only beside the first, says a stream's
 heartbeats live in the lease. The reaper asks the lease about a row with
@@ -798,14 +813,14 @@ it (step 5).
 | 1 | Count leased settles by wire, and why one has no ticket | router, Go | - |
 | 2 | A drain-log refund whose hold row had no boot binding no longer holds up its batch; its record keeps none | Go | the pin, once no such batch is pending |
 | 3 | `RecordHandover` | proofs | - |
-| 4 | The reaper asks the lease about every leased row, and it and a late terminal record what the lease decided when it ended the hold uncharged or with a snapshot, a zero reap told by the answer's snapshot owner sequence, which the terminal and disposition answers carry; a settle around a zero reap adds its generation at no cost, in either order, through the zero-reap mark (§4.4); a settle that won with no intent is left, as today (§4.4); a writer with no intent starts both rows' retention; the router accepts times. First, every leased row keeps its lease's id, written by the edge and by Python, with the two generated open columns and their indexes; a lease is retired only when no open row names it, by the auditor's retirement sweep; the key rotation runbook retires a key only when no open leased row was admitted before it last sealed; and the backfill of open rows admitted before the column, run once no old writer is left, which must write nothing admitted after that check before the reaper changes (§4.1) | DDL, then Go, then router (both admission paths write `lease_id`), then the wait for old writers, then the final backfill, then router (the reaper) | revert the reaper; the columns, sweep and backfill stay |
+| 4 | The reaper asks the lease about every leased row, and it and a late terminal record what the lease decided when it ended the hold uncharged or with a snapshot, heartbeats in full on the log and the hand-off, and a reap's snapshot kept and carried on the terminal and disposition answers with its owner sequence, readers first, then the owner, then the router (§5.2, items 1 and 3); a zero reap told by that sequence, and a snapshot reap's records written from the answer's snapshot, never the row, once no open stream was admitted before the router sent the fields; a settle around a zero reap adds its generation at no cost, in either order, through the zero-reap mark (§4.4); a settle that won with no intent is left, as today (§4.4); a writer with no intent starts both rows' retention; the router accepts times. First, every leased row keeps its lease's id, written by the edge and by Python, with the two generated open columns and their indexes; a lease is retired only when no open row names it, by the auditor's retirement sweep; the key rotation runbook retires a key only when no open leased row was admitted before it last sealed; and the backfill of open rows admitted before the column, run once no old writer is left, which must write nothing admitted after that check before the reaper changes (§4.1) | DDL, then Go (readers of the new heartbeat fields and answers), then Go (the owner writes them; the edge writes `lease_id`), then router (sends the fields; both admission paths write `lease_id`), then the wait for old writers, the final backfill and the wait for older streams, then router (the reaper) | revert the reaper; each Go and router release to the one before it, never further; the columns, sweep and backfill stay |
 | 5 | The gateway's safer copy (§7), after 4 | gateway | roll back |
 | 6 | The drain log raises an authorization's allocation on its first row only, and answers an append from the disposition once a winner is stored; the owner's answer carries the winning record's digest; the full record's publish interval travels beside its digest, on the owner's terminal (readers first, then writers), the drain-log row and the pack (§4.3); the record topic and the stager's and archive's subscriptions keep 31 days, and the one-hour and seven-day pages on those subscriptions (§4.3); the owner's terminal and the drain log carry where a settle came from; Python's route and its drain send the full record, with its origin beside it, and the drain's service copies that setting; each wire's record carries what today's settle on that wire writes (§4.3); the mark's columns and index, in the authorization table's own script and the edge's read-back, the origins column and §4.4's table | DDL, then Go, then router, infra | a setting |
 | 7 | The auditor compares that record with Python's rows, writing none | Go | a flag |
 | 7a | The prerequisites in §3: leased and `async-v1` settles check the refill once booked, lease-aware in the check and the claim; `async-v1` settles send budget emails and record milestones | router | revert |
 | | **Gate: match** | | |
 | 8 | **Stage A:** the auditor can write, on every node, with the envelope keys passed to it, the key shard cache, its writes made per batch (§4.4), the pack's commit time, the repair worker and its archive search (§4.3), the record archive's read access, and the follow-up rows (§4.5), whose DDL is run by hand before the change merges; the control plane drains the follow-ups, for the refill, the budget email and the milestone; the settlement status and recovery reads ask the owner, then the stored winner, then the row (§4.6); the older wire's marked settle is priced from the row's frozen facts (§4.2); the edge policy's mark list reaches every node before the router publishes it; Python verifies tickets with a key set that keeps a retired key 55 hours (§5.1). Then mark one workspace, then 10%, then all | DDL, then Go, then router | unmark (§4.1); the status reads stay |
-| 9 | Heartbeats in full on the log and the hand-off, in two releases; the owner enforces them, and keeps a reap's snapshot | Go, then router | each release to the one before it, never further (§5.2) |
+| 9 | The owner enforces what the row's heartbeat transaction does (§5.2, item 2) | Go, then router | revert |
 | 10 | Settles reach the edge, on replaced nodes, which prices beside Python; the policy publisher stops tying the route's decision to hosted decide; the billing 5xx alert reads the edge's answers, and the 5xx gate counts the edge's own 5xx, not every balancer log; the per-source request ceiling is checked for room | Go on every node, then router (the policy's fields), then infra: new nodes, then the old ones marked retiring and removed by a second hand apply (the automated one refuses a delete), then the watchdog and URL map script, then the route (§5.1) | the route, and the policy's settle workspaces emptied |
 | | **Gate: match** | | |
 | 11 | **Stage B:** Go answers settles, one workspace, then 10%, then all | router (the policy's workspaces) | the policy's workspaces, then the route |
