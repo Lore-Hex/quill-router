@@ -25,6 +25,16 @@ AZURE_SPIKE_TARGET = "x-ai/grok-4.20-reasoning"
 
 
 @pytest.mark.parametrize(("route", "dimension", "old", "new"), [
+    ("inclusionai/lingsante-3.1-air-vl [deepinfra:deepinfra/fp4:inclusionAI/LingSante-3.1-air-VL]",
+     "prompt", "6e-8", "1.2e-7"),
+    ("inclusionai/lingsante-3.1-air-vl [deepinfra:deepinfra/fp4:inclusionAI/LingSante-3.1-air-VL]",
+     "completion", "1.8e-7", "3.6e-7"),
+    ("inclusionai/lingsante-3.1-air-vl [deepinfra:deepinfra:inclusionAI/LingSante-3.1-air-VL]",
+     "prompt", "6e-8", "1.2e-7"),
+    ("inclusionai/lingsante-3.1-air-vl [deepinfra:deepinfra:inclusionAI/LingSante-3.1-air-VL]",
+     "completion", "1.8e-7", "3.6e-7"),
+    ("inclusionai/lingsante-3.1-air-vl [deepinfra:deepinfra:inclusionAI/LingSante-3.1-air-VL] cached-input",
+     "prompt", "1.2e-8", "2.4e-8"),
     ("tencent/hy4-flash [novita:novita:tencent/hy4-flash]", "prompt", "3.5e-8", "7e-8"),
     ("deepseek/deepseek-v3.2 [featherless:featherless:deepseek-ai/DeepSeek-V3.2]", "prompt", "2.64e-7", "9e-7"),
     ("deepseek/deepseek-v3.2 [featherless:featherless:deepseek-ai/DeepSeek-V3.2]", "completion", "4.1e-7", "1.6e-6"),
@@ -37,10 +47,11 @@ AZURE_SPIKE_TARGET = "x-ai/grok-4.20-reasoning"
     ("xiaomi/mimo-v2.6-flash-rl [makora:makora:XiaomiMiMo/MiMo-V2.6-Flash-RL] cached-input",
      "prompt", "4e-9", "8e-9"),
 ])
-def test_dec5_verified_provider_rates_are_exact(route, dimension, old, new):
+def test_december_verified_provider_rates_are_exact(route, dimension, old, new):
     prev = {"prompt": "1", "completion": "1", dimension: old}
     cur = {**prev, dimension: new}
     assert not check({route: prev}, {route: cur})[0]
+    assert check({route: {**prev, dimension: str(Decimal(old) / 2)}}, {route: cur})[0]
     assert check({route: prev}, {route: {**cur, dimension: str(Decimal(new) * 2)}})[0]
     assert check({route + "-other": prev}, {route + "-other": cur})[0]
 
