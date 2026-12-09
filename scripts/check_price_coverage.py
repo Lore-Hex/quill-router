@@ -58,6 +58,7 @@ from scripts.pricing.providers import (
     decart,
     deepinfra,
     digitalocean,
+    doubleword,
     fal,
     featherless,
     greenference,
@@ -93,6 +94,7 @@ from scripts.pricing.providers import (
     sambanova,
     scaledown,
     scaleway,
+    siliconflow,
     stepfun,
     streamlake,
     system1models,
@@ -534,6 +536,7 @@ _DISCOVERABLE_MANIFEST_PROVIDERS_BASE: tuple[
     ("jina", jina.URL, ("JINA_API_KEY",), _identity_model_id),
     ("morph", morph.MODELS_URL, ("MORPH_API_KEY",), _identity_model_id),
     ("nvidia-nim", nvidia_nim.CATALOG_URL, ("NVIDIA_NIM_API_KEY",), _identity_model_id),
+    ("siliconflow", siliconflow.MODELS_URL, ("SILICON_FLOW_API_KEY", "SILICONFLOW_API_KEY"), siliconflow.canonical_model_id),
     ("stepfun", stepfun.URL, ("STEPFUN_API_KEY",), _identity_model_id),
     ("tinfoil", tinfoil.URL, (), _identity_model_id),
     ("amazon-bedrock", amazon_bedrock.URL, ("BEDROCK_API_KEY",), amazon_bedrock.canonical_model_id),
@@ -552,6 +555,7 @@ _DISCOVERABLE_MANIFEST_PROVIDERS_BASE: tuple[
 # available to the hourly refresh workflow, so a missing workflow secret is a
 # deployment error, not an intentionally skipped discovery check.
 _CI_DIRECT_OPENAI_DISCOVERY_MODULES = (
+    doubleword,
     lyber,
     abliteration,
     coralbricks,
@@ -860,6 +864,8 @@ _STANDARD_GEMINI_TEXT_ID_RE = re.compile(r"^google/gemini-\d+(?:\.\d+)?-(?:pro|f
 
 
 def _required_discovery_model(slug: str, model_id: str) -> bool:
+    if slug == "doubleword":
+        return model_id == doubleword.MODEL_ID
     if slug == "lyber":
         return model_id.startswith("lyber/")
     if slug == "google-ai-studio":

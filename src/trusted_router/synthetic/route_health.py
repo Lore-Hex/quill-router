@@ -9,6 +9,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from trusted_router.catalog_data import ModelEndpoint
+from trusted_router.probed_routes import rotation_candidates as rotation_candidates
 from trusted_router.provider_error_detail import parse_error_message
 from trusted_router.provider_reliability import PROVIDER_FUNDING_ERROR_TYPE
 from trusted_router.storage_models import (
@@ -17,7 +18,6 @@ from trusted_router.storage_models import (
     scrub_provider_error_message,
 )
 from trusted_router.store_protocol import Store
-from trusted_router.synthetic.probes import rotation_candidates
 
 logger = logging.getLogger(__name__)
 
@@ -337,10 +337,8 @@ def _qualified_at(
 
 
 def probed_routes() -> frozenset[tuple[str, str]]:
-    """Every (provider, model) the configured-route probes watch: the chat
-    routes a provider serves on our own key in this catalog. Unserved-route
-    evidence can only name these, and the unserved-route hold counts a
-    provider's routes from the same list (unserved_route_hold_plan)."""
+    """trusted_router.probed_routes.probed_routes, from this module's
+    rotation_candidates (which tests replace)."""
     return frozenset(
         (provider, model)
         for provider, models in rotation_candidates().items()

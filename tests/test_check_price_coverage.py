@@ -118,6 +118,9 @@ def _known_provider_model_payload(url: str, _env_names: tuple[str, ...]) -> dict
     if url == "https://api.perceptron.inc/v1/models":
         assert _env_names == ("PERCEPTRON_INC_API_KEY",)
         return {"data": [{"id": "perceptron-mk1.5"}]}
+    if url == "https://api.doubleword.ai/v1/models?include=pricing":
+        assert _env_names == ("DOUBLEWORD_API_KEY",)
+        return {"data": [{"id": "moonshotai/Kimi-K3.1-Pro"}, {"id": "unreviewed/model"}]}
     if url == "https://api.lyber.ai/v1/models":
         assert _env_names == ("LYBER_API_KEY",)
         return {"data": [{"id": "hy4-abliterated", "object": "model", "owned_by": "lyber",
@@ -156,6 +159,8 @@ def _known_provider_model_payload(url: str, _env_names: tuple[str, ...]) -> dict
         return {"data": [{"model_group": "glm5.2", "mode": "chat"}]}
     if "api.openai.com" in url:
         return {"data": [{"id": "gpt-5.6-sol"}, {"id": "gpt-6-astra"}]}
+    if url == "https://api.siliconflow.com/v1/models":
+        return {"data": [{"id": "deepseek-ai/DeepSeek-R1"}, {"id": "Kev-4B"}]}
     if "api.x.ai" in url:
         return {"models": [{"id": "grok-4.6"}]}
     if "api.deepseek.com" in url:
@@ -1029,6 +1034,9 @@ def test_direct_provider_discovery_uses_route_canonical_ids() -> None:
     }
 
     assert normalizers["upstage"]("solar-pro4") == "upstage/solar-pro4"
+    assert normalizers["upstage"]("solar-decide-flash") == "upstage/solar-decide-flash"
+    assert normalizers["siliconflow"]("Kev-4B") == "jaredpalmer/kev-4b"
+    assert normalizers["siliconflow"]("jaredpalmer/kev-4b") is None
     assert normalizers["sail-research"]("zai-org/GLM-5.2-FP8") == "z-ai/glm-5.2"
     assert normalizers["reka"]("reka-edge-2603") == "reka/reka-edge-2603"
     assert normalizers["nextbit"]("deepseek:v4-flash-0731") == ("deepseek/deepseek-v4-flash-0731")
@@ -1119,10 +1127,12 @@ def test_model_discovery_reports_match_when_docs_models_are_published(
 
     assert warnings == []
     assert "zai: model discovery matched catalog (2 docs model(s)) ✓" in info
+    assert any(item.startswith("siliconflow: model discovery matched catalog") for item in info)
     assert any(item.startswith("minimax: model discovery matched catalog") for item in info)
     assert any(item.startswith("negbeta: model discovery matched catalog") for item in info)
     assert any(item.startswith("perceptron-inc: model discovery matched catalog") for item in info)
     assert any(item.startswith("lyber: model discovery matched catalog") for item in info)
+    assert any(item.startswith("doubleword: model discovery matched catalog (1 ") for item in info)
 
 
 def test_lyber_audit_flags_new_eligible_checkpoint_but_not_offline_or_restricted() -> None:

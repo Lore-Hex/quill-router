@@ -283,6 +283,126 @@ listed under Integrity.
 | Self-match prevention is mostly specified for continuous trading; some venues also apply it at auction order entry. | Written for the auction: the bid sits out, the offer stays. | A provider buying its own capacity would print volume and a price with no transfer behind them. |
 | Index-linked trades are kept out of the index they reference. | Auction prices are a separate published series and never an input to the grade index. | Pegged orders reference the index; an index fed by them would chase itself. |
 
+## Pool Instant
+
+A buyer who does not want to wait for the minute's round can ask for an instant
+match. The gateway sends `"instant": true` in `orders/register` with
+`lifetime_seconds` 60. After the order is placed and funded, the control plane
+runs a solo round (`book.fill_instant`, `clearing.clear_solo`) in the same call.
+If the order is still `pending_new`, nothing special runs. If the solo step
+fails, the desk logs one sanitized error line (`auction_desk.instant_failed`)
+and returns the open order as it is, so it lives out its lifetime like any
+order.
+
+Rules:
+
+- **Solo.** Only this order takes part, against the live offers of its grade
+  that have free capacity. No other buyer's order is read or changed. If a
+  scheduled round already filled the order in part, the solo round works on the
+  remaining open quantity only. Offers are eligible and ranked as in a
+  scheduled round: status `live`, free capacity above zero, pegged limits
+  resolved against the grade index the same way, cheapest first then earlier
+  arrival. The self-match rule and report are the same as in `clear`: if the
+  buyer's account also has a live offer with free capacity in the grade, the
+  bid sits out and is reported in `self_match_blocked`.
+- **Price.** Every fill of a solo round trades at the buyer's own limit price
+  (for a pegged order, its limit computed the same way as in a scheduled
+  round), not at the dearest offer used. An offer is used only if its limit is
+  at or below the buyer's limit. The buyer does not wait with the others, so it
+  pays its own limit. A buyer who waits pays the round's one price. The price
+  choice lives in `clearing.solo_clearing_price` so it can be changed in one
+  place.
+- **Order always ends.** When the solo step runs, the Instant order ends in
+  its transaction and reads `expired` in the book and API, whether it matched
+  whole, matched in part, or left everything unfilled. Ending even a
+  whole-matched order as `expired` keeps anything from resting in the book or
+  reopening if a grant later fails to deliver or its lease lapses. That
+  includes an order that the minute's round matched whole between the hold and
+  the solo step: the solo step matches nothing, writes no round, and ends the
+  order as `expired`. Because only an Instant order can be `expired` with
+  nothing closed (`closed == 0`), the console labels that case `"Filled"`
+  while the stored status and API `status` field stay `expired`. When the
+  grade is halted, rounds are paused (or the pause switch cannot be read), a
+  pegged order has no index level to price against, the order's deadline has
+  passed, `max_round_total` is exceeded, or no offer is usable, nothing trades
+  and the whole order ends `expired` with the same end state, hold release,
+  and `order_expired` event as a deadline expiry in a scheduled round. When
+  the solo round leaves the order final, the desk applies its hold release at
+  once. The cases in which the solo step does not run are under "Limits".
+- **Pause and verification.** Before calling `fill_instant`, the desk runs the
+  same verification check (`require_verified`) as new-order placement and grant
+  claims, so a replay with `"instant": true` cannot trade on an unverified,
+  stopped, or missing fence. When refused, the desk logs
+  `auction_desk.instant_skipped` with the reason and leaves the order as it is.
+  `fill_instant` also checks `auction_fence` at the start of its transaction
+  and raises `BookStopped` when the book is stopped or the fence is missing.
+  The operator's pause switch (`rounds_paused`) applies to solo rounds as well:
+  when rounds are paused or the pause switch cannot be read, the desk logs
+  `auction_desk.instant_skipped` (`reason=paused`, or `reason=pause_unreadable`
+  with `error_type`) and calls `fill_instant(..., expire_only=True)`, which
+  skips matching and ends the order unfilled as `expired`, the same as for a
+  halted grade.
+- **Minute auction untouched.** A solo round does not read or update
+  `auction_grades.last_cleared_at` and is not refused by `once_per_minute`. It
+  writes a row in `auction_clears` and a `round_cleared` event only when volume
+  trades; when nothing trades, neither is written. A solo round's
+  `round_cleared` event carries `"solo": true` in its `detail` JSON, while a
+  scheduled round's event omits `"solo"`. It uses the existing tables with no
+  schema change.
+
+**Locks.** A scheduled round locks its grade row `FOR NO KEY UPDATE NOWAIT`. A
+solo round reads `auction_grades.halted` without locking the row, and inserting
+into `auction_clears` takes only the foreign-key `FOR KEY SHARE` lock, which
+does not conflict with `FOR NO KEY UPDATE`. The solo round then locks its
+single row in `auction_orders` (`FOR NO KEY UPDATE`) and the grade's live rows
+in `auction_offers` in `offer_id` ascending order (`FOR NO KEY UPDATE`). That
+matches a scheduled round's lock order, so a solo round and a scheduled round
+wait briefly on shared rows, cannot deadlock, and cannot grant an offer's
+capacity twice. At the start of its transaction, `fill_instant` sets a
+transaction-local `lock_timeout` of 3 seconds (`INSTANT_LOCK_TIMEOUT_MS`, via
+`set_config('lock_timeout', ..., true)`). It does not change `run_round` or
+later transactions on the same connection. The limit applies to each lock
+wait, not to their sum: a wait for the order row followed by a wait for an
+offer row can take up to 3 seconds each. When the timeout fires,
+`fill_instant` rolls back and raises `ConflictError`, the desk logs
+`auction_desk.instant_failed` with `error_type=ConflictError`, and the order
+rests as it was (`new`, or `partially_filled` if a round had matched part of
+it).
+
+**Limits.**
+
+- A solo round that trades appears among the rounds in `auction_clears`, so
+  tape views (`latest_rounds`, `list_rounds`, `daily_summary`) list and
+  aggregate it alongside scheduled rounds.
+- Only one solo round runs at a time per grade because each locks the grade's
+  live offers.
+- The hold and the solo round are two transactions, so the minute's round can
+  land between them and fill the order, in part or whole, at the round's
+  price. The solo step then works on what is left, and ends the order either
+  way.
+- The solo step does not run in three cases, and the order then rests for its
+  60 seconds like an ordinary order (a round can match it, and a round expires
+  it at its deadline): the step failed (`auction_desk.instant_failed`, for
+  example on the lock wait limit); the book stopped being verified between the
+  start of the registering call and the solo step
+  (`auction_desk.instant_skipped`); or the order is still `pending_new`.
+- The pause rule depends on the pause switch. If rounds are stopped without
+  writing the switch (the worker removed and the schedule paused by hand),
+  Instant orders still run solo rounds and trade while the book stays
+  verified, which is up to ten minutes after the last good run. After that new
+  orders are refused.
+- If a solo round and a scheduled round read the same microsecond, the
+  scheduled round fails for that minute (`auction_clears_one_per_round`) and
+  runs on the next minute (a solo round colliding with an existing clear
+  timestamp steps forward by 1 microsecond).
+- A halt can return while a solo round that already read the grade commits,
+  because a solo round does not lock `auction_grades`.
+- Nothing ties `instant` to a lifetime of 60 seconds except the gateway.
+- The `instant` flag is not stored on the order, so replay comparison cannot
+  check it. Replaying an ordinary resting order (registered without `instant`)
+  with `"instant": true` runs a solo round and ends the order. The gateway
+  never sends that because a batch's instant flag is fixed when it is created.
+
 ## An order's life
 
 Statuses carry the names an exchange uses (FIX `OrdStatus`):
@@ -1029,6 +1149,7 @@ Request:
     lifetime_seconds      60 to 2,678,400 (400 beyond)
     on_deadline           "spot" or "cancel" (400 otherwise)
     requests              1 to 50,000 pairs [input_tokens, max_output_tokens], each number 0 to 10^15 (400 beyond)
+    instant               optional boolean, default false (400 if not a boolean); when true, runs one solo round immediately after funding (see Pool Instant)
 
 The control plane checks the key, in this order, and stops at the first
 refusal:
@@ -1062,7 +1183,8 @@ Response `data`:
     order_id, workspace_id, status, ceiling_price, hold_microdollars,
     expires_at, created
 
-`status` is `new` when the hold was taken, `rejected` when the balance did
+`status` is `new` when the hold was taken (or `expired` after a
+solo round when `instant` is true), `rejected` when the balance did
 not cover it, and `pending_new` only when the hold could not be decided
 before the answer or the order could not be read again afterwards; the
 gateway then asks orders/status, and the minute job decides any pending hold.
@@ -1584,6 +1706,29 @@ gateway repository's design.
   whose provider keeps failing and the email that goes with it;
   `usage.py`, the buyer's usage record, which the ledger worker writes
   when it applies a charge.
+- Buyer order listing (`routes/console/pool.py`, `routes/pool_orders.py`):
+  the console page `/console/pool` offers an "All" and "Open" filter
+  (`?show=open`; any other value shows all orders). It keeps that choice
+  across pagination links and shows "No open orders." when the open view is
+  empty. "Open" means an order can still be filled: being placed
+  (`pending_new`), waiting for a round (`new`), or partly filled
+  (`partially_filled`). An order that was matched whole (`filled`) is not
+  listed as open even while its granted work is still running. An Instant
+  order is never listed as open, because it ends in the registering call.
+  For programmatic callers, `GET /v1/pool/orders` (authenticated with a
+  management key or management session, like `GET /v1/credits`) returns the
+  caller's workspace orders newest first. It accepts `status` (`open` by
+  default, or `all`), `limit` (1 to 100, default 50), and an opaque
+  `before` cursor returned in `next_before`. Each entry carries the plain
+  grade name, `min_privacy` (`open` or `confidential`), prices, counts, and
+  credit totals, never provider names, offer ids, or API key hashes. The
+  route answers 503 with `Retry-After` when Pool is off or its database
+  cannot be reached. Known limit: the open list reads through the index on
+  `(owner, created_at, order_id)` with `status` as a filter. For a
+  workspace with a long order history and few open orders, a call reads
+  that history until it has a page. The read is limited to 2 seconds and
+  answers 503 past that. A dedicated index for open orders by owner is a
+  later schema change.
 - Tests: worked examples, property tests against independent definitions,
   exact-fraction checks for every money function, and schema tests against a
   real PostgreSQL (they run where `TR_CONFORMANCE_POSTGRES_DSN` is set, as CI

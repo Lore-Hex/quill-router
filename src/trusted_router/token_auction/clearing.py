@@ -176,6 +176,76 @@ def clear(bids: Iterable[Bid], asks: Iterable[Ask]) -> Clearing:
     )
 
 
+def solo_clearing_price(bid_limit_price: int, marginal_ask_price: int) -> int:
+    """Return the trade price for every fill of a solo (Instant) round.
+
+    An Instant buyer does not wait for the minute's call auction, so every fill
+    trades at the buyer's own limit price rather than the dearest offer used.
+    Keeping this decision in one function lets the price rule (for example,
+    switching to ``marginal_ask_price``) be changed in one place.
+    """
+    _ = marginal_ask_price
+    return bid_limit_price
+
+
+def clear_solo(bid: Bid, asks: Iterable[Ask]) -> Clearing:
+    """Clear one Instant order against eligible offers in a solo round.
+
+    Applies the same input validation, ask ranking, and self-match rule as
+    ``clear``: if ``bid.owner`` also has an offer in ``asks``, the bid sits
+    out and is reported in ``self_match_blocked``. Otherwise cheapest asks at
+    or below ``bid.limit_price`` fill first, and every fill trades at
+    ``solo_clearing_price(bid.limit_price, marginal_ask)``.
+    """
+    all_asks = list(asks)
+    _check_book([bid], all_asks)
+    book_asks = sorted(all_asks, key=_ask_priority)
+
+    sellers = {ask.owner for ask in book_asks}
+    if bid.owner in sellers:
+        return Clearing(
+            price=None,
+            volume=0,
+            fills=(),
+            demand_at_price=0,
+            supply_at_price=0,
+            self_match_blocked=(bid.order_id,),
+        )
+
+    fills: list[Fill] = []
+    volume = 0
+    marginal_ask = 0
+    bid_left = bid.quantity
+    for ask in book_asks:
+        if bid_left == 0 or bid.limit_price < ask.limit_price:
+            break
+        quantity = min(bid_left, ask.quantity)
+        fills.append(Fill(order_id=bid.order_id, offer_id=ask.offer_id, quantity=quantity))
+        volume += quantity
+        marginal_ask = ask.limit_price
+        bid_left -= quantity
+
+    if volume == 0:
+        return Clearing(
+            price=None,
+            volume=0,
+            fills=(),
+            demand_at_price=0,
+            supply_at_price=0,
+            self_match_blocked=(),
+        )
+
+    price = solo_clearing_price(bid.limit_price, marginal_ask)
+    return Clearing(
+        price=price,
+        volume=volume,
+        fills=tuple(fills),
+        demand_at_price=bid.quantity if bid.limit_price >= price else 0,
+        supply_at_price=sum(ask.quantity for ask in book_asks if ask.limit_price <= price),
+        self_match_blocked=(),
+    )
+
+
 def _bid_priority(bid: Bid) -> tuple[int, int, int, str]:
     return (-bid.limit_price, bid.deadline, bid.sequence, bid.order_id)
 

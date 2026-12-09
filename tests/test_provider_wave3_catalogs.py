@@ -170,6 +170,12 @@ def test_wave3_manifests_publish_only_canaried_priced_chat_routes() -> None:
                     assert row.get("missing_since")
                 continue
             assert row["input_token_price_per_m"] > 0
+            if module is upstage and row["id"] in upstage.SOLAR_DECISIONS:
+                assert row["model_type"] == "decision"
+                assert row["endpoints"] == ["decide"]
+                assert row["upstream_id"] == row["id"].removeprefix("upstage/")
+                assert row["output_token_price_per_m"] == 0
+                continue
             assert row["output_token_price_per_m"] > 0
 
 

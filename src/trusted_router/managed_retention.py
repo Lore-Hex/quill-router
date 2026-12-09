@@ -29,6 +29,7 @@ VERTEX_SAFETY_URL = (
 BEDROCK_RETENTION_URL = "https://docs.aws.amazon.com/bedrock/latest/userguide/data-retention.html"
 AZURE_DATA_URL = "https://learn.microsoft.com/en-us/azure/foundry/responsible-ai/openai/data-privacy"
 COHERE_DATA_URL = "https://cohere.com/security"
+DOUBLEWORD_DATA_URL = "https://doubleword.ai/zdr-dpa/"
 
 
 @dataclass(frozen=True)
@@ -138,6 +139,7 @@ _OPENAI_REVIEWED_IDS = frozenset({
     "gpt-5.2", "gpt-5.2-pro", "gpt-5.3-codex",
     "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.4-pro",
     "gpt-image-2.5-flare", "gpt-image-2.5-sunburst",
+    "gpt-image-2.6-flare", "gpt-image-2.6-sunburst",
     "o1", "o1-pro", "o3", "o3-mini", "o3-pro", "o4-mini",
     "text-embedding-3-small", "text-embedding-3-large", "text-embedding-ada-002",
 })
@@ -173,6 +175,12 @@ _AZURE_REVIEWED_ROUTES = {
 # Exact canonical/upstream pairs prevent a catalog alias from changing the
 # deployed model while retaining its predecessor's privacy approval.
 REVIEWED_ROUTES: dict[tuple[str, str, str], RetentionPolicy] = {
+    ("doubleword", "moonshotai/kimi-k3.1-pro", "moonshotai/Kimi-K3.1-Pro"): RetentionPolicy(
+        "zero_retention", "ZDR - managed realtime",
+        "Only the managed organization credential on this realtime chat route is qualified. "
+        "Transient memory caches and operational metadata are permitted; batch is excluded.",
+        DOUBLEWORD_DATA_URL, reviewed_on="2026-12-08",
+    ),
     **{("cohere", f"cohere/{name}", upstream): COHERE_ZDR
        for name, upstream in _COHERE_REVIEWED_ROUTES.items()},
     **{("azure", model, upstream): AZURE_FOUNDRY_ZDR
@@ -204,11 +212,11 @@ _VERTEX_DURABLE_MODELS = frozenset({
 def managed_retention_policy(
     provider: str, model_id: str, upstream_id: str | None, usage_type: str,
 ) -> RetentionPolicy | None:
-    if provider not in {"openai", "google-vertex", "amazon-bedrock", "azure", "cohere"}:
+    if provider not in {"openai", "google-vertex", "amazon-bedrock", "azure", "cohere", "doubleword"}:
         return None
     source = {"openai": OPENAI_DATA_URL, "google-vertex": VERTEX_DATA_URL,
               "amazon-bedrock": BEDROCK_RETENTION_URL, "azure": AZURE_DATA_URL,
-              "cohere": COHERE_DATA_URL}[provider]
+              "cohere": COHERE_DATA_URL, "doubleword": DOUBLEWORD_DATA_URL}[provider]
     if usage_type != "Credits":
         return RetentionPolicy(
             "unverified", "Customer account retention - unverified",

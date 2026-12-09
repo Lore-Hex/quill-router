@@ -393,7 +393,7 @@ with httpx.Client() as client:
   -H "Content-Type: application/json" \
   -d '{"model":"x-ai/grok-voice-tts-1.0","input":"Hello from TrustedRouter.","voice":"eve","response_format":"mp3"}' \
   --output speech.mp3</code></pre>
-  <p>xAI, Mistral, ElevenLabs, and Microsoft charge by input characters, including spaces and punctuation. Gemini charges by text-input and audio-output tokens: it reserves a maximum-token hold for 8,192 text-input and 16,384 audio-output tokens before synthesis, then charges only provider-reported usage and releases the unused hold. Token rates are frozen at authorization.</p>
+  <p>xAI, Mistral, ElevenLabs, and Microsoft charge by input characters, including spaces and punctuation. MiniMax Speech 2.8 also bills by character. It accepts up to 256 printable ASCII characters without angle brackets, and returns a mono MP3. Gemini charges by text-input and audio-output tokens: it reserves a maximum-token hold for 8,192 text-input and 16,384 audio-output tokens before synthesis, then charges only provider-reported usage and releases the unused hold. Token rates are frozen at authorization.</p>
   <p>Audio is buffered before settlement and delivery; this is not incremental synthesis streaming. Errors return JSON. <code>X-Generation-Id</code> identifies the billing record and <code>X-Usage-Cost</code> reports the charge in USD. Reusing an <code>Idempotency-Key</code> returns 409 without generating or charging again; audio is not stored for replay.</p>
   <p><a href="https://github.com/Lore-Hex/quill-router/blob/main/docs/text-to-speech.md">Speech models, parameters, SDK examples, privacy, and billing</a></p>
 </section>

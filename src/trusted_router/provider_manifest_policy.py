@@ -7,7 +7,13 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from trusted_router.pricing import provider_manifest_price_profile_is_valid
-from trusted_router.provider_contracts import baseten_systemone_model_reviewed
+from trusted_router.provider_contracts import (
+    DREX_DECISIONS,
+    KEV_DECISION,
+    KEV_NATIVE,
+    SOLAR_DECISIONS,
+    baseten_systemone_model_reviewed,
+)
 
 # Every provider whose live scraper can fall back to a committed manifest is
 # quarantined independently when that manifest ages out. All of them have CI
@@ -48,6 +54,7 @@ EXPIRING_PROVIDER_MANIFEST_SLUGS = frozenset(
         "muna",
         "negbeta",
         "lyber",
+        "doubleword",
         "coralbricks",
         "boundless",
         "zro",
@@ -69,6 +76,9 @@ EXPIRING_PROVIDER_MANIFEST_SLUGS = frozenset(
         "decisionmodelsio-eu",
     }
 )
+# These providers do not expire as a whole. Only the specified promotional
+# offers need a row deadline, and a missing deadline cannot extend an offer.
+ROW_ONLY_PRICE_DEADLINES = {"deepinfra": DREX_DECISIONS, "siliconflow": frozenset({KEV_DECISION})}
 PROVIDER_MANIFEST_MAX_AGE_DAYS = 14
 EXPIRED_PROVIDER_MANIFEST = datetime.min.replace(tzinfo=UTC)
 # The price refresh holds one listed route the provider has refused to serve
@@ -116,6 +126,13 @@ def decision_manifest_price_is_valid(row: dict[str, Any]) -> bool:
             or (model_id == "cloudflare/clef-flash" and row.get("upstream_id") == "clef-flash")
             or (model_id == "google/gemini-decision-1" and row.get("upstream_id") == "gemini-decision-1")
             or (row.get("upstream_id") == model_id and baseten_systemone_model_reviewed(model_id, model_id))
+            or (model_id in DREX_DECISIONS and row.get("upstream_id") == model_id
+                and isinstance(row.get("pricing_valid_until"), str))
+            or (model_id in SOLAR_DECISIONS and row.get("upstream_id") == model_id.removeprefix("upstage/")
+                and row.get("pricing_source") == f"https://console.upstage.ai/docs/models/{row['upstream_id']}")
+            or (model_id == KEV_DECISION and row.get("upstream_id") == KEV_NATIVE
+                and isinstance(row.get("pricing_valid_until"), str)
+                and row.get("pricing_source") == "https://www.siliconflow.com/models/kev-4b")
         )
         and (
             hold is None
@@ -239,18 +256,24 @@ def provider_manifest_row_pricing_deadlines(provider_slug: str, raw: Any) -> dic
     instant expires that row (fail closed).
     """
 
-    if provider_slug not in EXPIRING_PROVIDER_MANIFEST_SLUGS or not isinstance(raw, dict):
+    scoped_ids = ROW_ONLY_PRICE_DEADLINES.get(provider_slug)
+    if (provider_slug not in EXPIRING_PROVIDER_MANIFEST_SLUGS and scoped_ids is None) or not isinstance(raw, dict):
         return {}
     rows = raw.get("models")
     if not isinstance(rows, list):
         return {}
     deadlines: dict[str, datetime] = {}
     for row in rows:
-        if not isinstance(row, dict) or row.get("pricing_valid_until") is None:
+        if not isinstance(row, dict):
             continue
         model_id = row.get("id")
         if isinstance(model_id, str) and model_id:
-            deadline = _pricing_deadline(row["pricing_valid_until"])
+            if scoped_ids is not None:
+                if model_id not in scoped_ids:
+                    continue
+            elif row.get("pricing_valid_until") is None:
+                continue
+            deadline = _pricing_deadline(row.get("pricing_valid_until"))
             deadlines[model_id] = min(deadlines.get(model_id, deadline), deadline)
     return deadlines
 

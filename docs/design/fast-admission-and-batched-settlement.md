@@ -2486,6 +2486,11 @@ leases, and was retired on 2026-09-27.
 
 ## 9. Not decided here
 
+Decided since, on 2026-12-09
+([`fast-admission-terminals.md`](fast-admission-terminals.md) §2): the price
+basis, the durable settle copy, heartbeats on the Messages path, keyed
+requests, where records live, and one home region for each workspace.
+
 - **Tuning values:**
   - lease sizes and allowances per trust tier. An allowance is sized as the
     exposure it permits: the allowance times the largest ratio of bill to

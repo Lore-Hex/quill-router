@@ -1,0 +1,34 @@
+{
+  "provider": "doubleword",
+  "models": [
+    {
+      "display_name": "Kimi K3.1 Pro",
+      "title": "moonshotai/Kimi-K3.1-Pro",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "moonshotai/kimi-k3.1-pro",
+      "upstream_id": "moonshotai/Kimi-K3.1-Pro",
+      "supported_sampling_parameters": [
+        "max_tokens",
+        "reasoning_effort"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 2000000,
+      "output_token_price_per_m": 10000000,
+      "cached_input_token_price_per_m": 200000
+    }
+  ],
+  "source": "https://api.doubleword.ai/v1/models?include=pricing",
+  "generated_at": "2026-12-09T10:24:50Z",
+  "price_scale": "microdollars_per_million",
+  "model_count": 1
+}
