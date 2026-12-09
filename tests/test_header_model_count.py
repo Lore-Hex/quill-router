@@ -42,17 +42,18 @@ def test_live_model_count_recovers_and_logs_again_on_the_next_outage(
 
 @pytest.mark.parametrize(("counts", "claim"), [
     ((699, 699), "600+ models"),
-    ((620, 700), "700+ model and routing IDs"),
+    ((620, 700), "700+ models"),
     ((700, 799), "700+ models"),
-    ((710, 800), "800+ model and routing IDs"),
-    ((700, 810), "800+ model and routing IDs"),
-    ((799, 880), "800+ model and routing IDs"),
+    ((710, 800), "800+ models"),
+    ((700, 810), "800+ models"),
+    ((799, 880), "800+ models"),
     ((800, 885), "800+ models"),
     ((0, 0), "the model catalog"),
 ])
-def test_catalog_milestone_never_counts_routing_ids_as_models(monkeypatch, counts, claim):
+def test_catalog_milestone_counts_callable_api_ids_and_preserves_breakdown(monkeypatch, counts, claim):
     monkeypatch.setattr(catalog, "_current_catalog_payload",
                         lambda: SimpleNamespace(callable_counts=counts))
+    assert homepage.callable_catalog_counts() == counts
     assert homepage.public_catalog_claim() == claim
 
 

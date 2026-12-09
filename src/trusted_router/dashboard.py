@@ -4908,6 +4908,9 @@ def _popular_price_bars(*, test_mode: bool) -> list[dict[str, Any]]:
 
 
 def public_models_html(settings: Settings, *, model_filter: str = "all") -> str:
+    from trusted_router.homepage import callable_catalog_counts, public_catalog_claim
+
+    direct, callable_ids = callable_catalog_counts()
     test_mode = settings.environment == "test"
     all_models = [_model_view(model, test_mode=test_mode) for model in MODELS.values()
                   if is_publicly_listed(model) and not is_listing_alias(model.id, MODELS)]
@@ -4949,10 +4952,12 @@ def public_models_html(settings: Settings, *, model_filter: str = "all") -> str:
             title="AI Models: Prices, Providers & API Routes | TrustedRouter",
             heading="Models",
             description=(
-                "Compare 600+ models by price, context window, provider, "
+                f"Compare {public_catalog_claim()} by price, context window, provider, "
                 "privacy policy, and live API routes. Filter open-weight, US, and EU options."
             ),
             models=models,
+            direct_model_count=direct,
+            routing_model_count=callable_ids - direct,
             hero_price_bars=_models_hero_price_bars(all_models),
             total_model_count=len(all_models),
             # Count the complete public provider catalog, not only providers with
