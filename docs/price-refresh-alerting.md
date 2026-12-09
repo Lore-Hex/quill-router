@@ -253,6 +253,21 @@ alert counts as no publication.
 
 ## Provider quarantine
 
+Two December 8 snapshot failures illustrate the distinction between a route
+hold and a provider quarantine. Featherless returned 404 twice for Step 3.5
+Flash; its resulting delisting is independent of SiliconFlow's retirement of
+the same model. Tinfoil listed a positive request fee on Voxtral Small 24B in
+addition to token rates. The transcription implementation only settles tokens:
+the adapter must hold that route, not publish just the token component. The
+last accepted transcription tariff can stay on disk but must not be routable.
+Other models can refresh. A fresh, valid token-only contract lifts the
+adapter's tariff hold, but does not clear an explicit operator hold.
+
+Historical lifecycle and billing tests use a known serving route. Snapshot
+tests separately check the real manifest: a held tariff must have no serving
+endpoint. Do not restore a delisted route, widen a price threshold, or skip
+snapshot CI to get a refresh through.
+
 From 11-14 to 11-20, nearly every failed refresh had the same cause. One
 provider's fresh data broke a catalog contract test in the snapshot's
 exact-SHA CI, and that single failure held back every provider's prices. The
