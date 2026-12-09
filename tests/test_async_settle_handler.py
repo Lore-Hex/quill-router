@@ -389,6 +389,20 @@ def test_billing_matrix_enqueue_drain_and_sync_fallback(env, case, monkeypatch, 
     assert call(env, body).status_code == 200
 
 
+def test_drain_queues_a_benchmark_with_no_timing(env):
+    from clickhouse.benchmark_rows import normalise
+    from trusted_router.storage_gcp_analytics_outbox import SpannerAnalyticsOutbox
+
+    env[0].generation_store._analytics_outbox = SpannerAnalyticsOutbox(env[1], env[0]._param_types)
+    body, _, _ = prepare(env, SUPPORTED[0])
+    assert call(env, body).status_code == 202
+    assert _drain_async()['outcomes'] == {'settled_now': 1}
+    [row] = env[1].analytics_outbox
+    sample = normalise(json.loads(row['payload']))
+    assert sample is not None and sample['output_tokens'] > 0
+    assert sample['elapsed_milliseconds'] is None and sample['speed_tokens_per_second'] is None
+
+
 @pytest.mark.parametrize('elapsed', ['runner', 'injected'])
 def test_one_drain_pass_budget_is_spent_only_by_injected_time(env, monkeypatch, elapsed):
     """Runner load cannot end a helper pass before it claims; injected time can.

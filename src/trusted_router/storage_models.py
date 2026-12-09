@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import json
+import math
 import re
 import uuid
 from collections.abc import Iterable
@@ -1335,8 +1336,8 @@ class Generation:
         # An async-v1 settle's body carries no timing. Unknown is not a
         # millisecond: that would record a thousand times its output tokens
         # as its speed.
-        elapsed_raw = body.get("elapsed_seconds")
-        elapsed = max(float(elapsed_raw), 0.001) if elapsed_raw else None
+        stated = float(body.get("elapsed_seconds") or 0)
+        elapsed = max(stated, 0.001) if 0 < stated < math.inf else None
         first_token_raw = body.get("first_token_seconds") or body.get("time_to_first_token_seconds")
         first_token = max(float(first_token_raw), 0.001) if first_token_raw is not None else None
         first_byte_raw = body.get("first_byte_seconds") or body.get("time_to_first_byte_seconds")
@@ -1613,12 +1614,12 @@ class ProviderBenchmarkSample:
             input_tokens=generation.tokens_prompt,
             output_tokens=generation.tokens_completion,
             total_cost_microdollars=generation.total_cost_microdollars,
-            # A generation says 0 for a speed it does not know; a sample can
-            # say it does not know, so no median counts it.
+            # A generation with no time says 0 for its speed; a sample can say
+            # it does not know, so no median counts it.
             speed_tokens_per_second=(
-                generation.speed_tokens_per_second
-                if generation.elapsed_milliseconds is not None
-                else None
+                None
+                if generation.elapsed_milliseconds is None and not generation.speed_tokens_per_second
+                else generation.speed_tokens_per_second
             ),
             elapsed_milliseconds=generation.elapsed_milliseconds,
             first_token_milliseconds=generation.first_token_milliseconds,
