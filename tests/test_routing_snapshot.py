@@ -472,6 +472,7 @@ _QCP_1044_NEW_EXPLICIT_ORIGIN = {
     ("deepinfra", "nace-ai/drex-max-finance"),
     ("upstage", "upstage/solar-decide"),
     ("upstage", "upstage/solar-decide-flash"),
+    ("siliconflow", "jaredpalmer/kev-4b"),
     ("deepinfra", "qwen/qwen3-asr-0.6b"),
     ("together", "nvidia/parakeet-tdt-0.6b-v3"),
     ("openai", "openai/gpt-transcribe"),

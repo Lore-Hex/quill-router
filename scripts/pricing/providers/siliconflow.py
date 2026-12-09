@@ -11,11 +11,22 @@ OpenAI-compatible chat completions at api.siliconflow.com/v1.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from scripts.pricing.base import ProviderPricingResult, fetch_provider
+from bs4 import BeautifulSoup
+
+from scripts.pricing.base import (
+    ModelPrice,
+    ProviderPricingResult,
+    fetch_html,
+    fetch_provider,
+    runtime_required_models,
+)
 from scripts.pricing.base import fetch_catalog_json as fetch_json
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.model_ids import (
@@ -23,10 +34,13 @@ from scripts.pricing.model_ids import (
     price_aliases_for_versioned_families,
     remember_upstream_id,
 )
+from trusted_router.provider_contracts import KEV_DECISION, KEV_NATIVE
 
 SLUG = "siliconflow"
 URL = "https://www.siliconflow.com/models"
 MODELS_URL = "https://api.siliconflow.com/v1/models"
+KEV_CARD = f"{URL}/kev-4b"
+KEV_METER = "https://docs.siliconflow.com/en/api-reference/systemone/create-systemone.md"
 MANIFEST_PATH = (
     Path(__file__).resolve().parents[3]
     / "src"
@@ -46,6 +60,37 @@ _DISCOVERED_MANIFEST_ROWS: dict[str, dict[str, Any]] = {}
 _VERSIONED_PRICE_FAMILIES = {
     "deepseek/deepseek-v4-flash-": "deepseek/deepseek-v4-flash",
 }
+
+
+def _kev_row(card: str, spec: str, now: datetime) -> dict[str, Any]:
+    # The blank output cell is NOT evidence of free output. Check the
+    # System One usage schema independently on every renewal.
+    page = BeautifulSoup(card, "html.parser")
+    body = " ".join(page.stripped_strings)
+    meter = " ".join(spec.split())
+    if (not page.title or not page.title.get_text(strip=True).startswith(f"{KEV_NATIVE} - ")
+            or "Call **Kev-4B** with `POST /systemone`" not in meter
+            or "Token usage for this request. Input tokens are billed; output tokens are currently free." not in meter):
+        raise ValueError("siliconflow: cannot confirm Kev-4B input-only meter")
+    matches = re.findall(
+        r"Input Price \$\s*([0-9]+(?:\.[0-9]{1,6})?) / M Tokens Output Price \$\s*(?:0(?:\.0+)?)? / M Tokens",
+        body,
+    )
+    if not matches or len(set(matches)) != 1 or len(matches) != body.count("Input Price"):
+        raise ValueError("siliconflow: missing or ambiguous Kev-4B tariff")
+    rate = int(Decimal(matches[0]) * 1_000_000)
+    if rate <= 0:
+        raise ValueError("siliconflow: invalid Kev-4B input price")
+    # Same 12-24 hour bound as Drex, without aging out unrelated chat models.
+    deadline = now.replace(hour=now.hour // 12 * 12, minute=0, second=0, microsecond=0) + timedelta(days=1)
+    return {
+        "id": KEV_DECISION, "upstream_id": KEV_NATIVE, "display_name": KEV_NATIVE,
+        "model_type": "decision", "input_modalities": ["text"], "output_modalities": ["decision"],
+        "endpoints": ["decide"], "context_length": 8192, "routable": True,
+        "supported_features": [], "supported_sampling_parameters": [],
+        "pricing_source": KEV_CARD, "pricing_valid_until": deadline.isoformat(),
+        "input_token_price_per_m": rate, "output_token_price_per_m": 0,
+    }
 
 
 def _live_model_rows() -> dict[str, dict[str, Any]]:
@@ -68,8 +113,12 @@ def _live_model_rows() -> dict[str, dict[str, Any]]:
         native_id = row.get("id")
         if not isinstance(native_id, str):
             continue
+        if native_id == KEV_NATIVE:
+            discovered[KEV_DECISION] = _kev_row(fetch_html(KEV_CARD), fetch_html(KEV_METER), datetime.now(UTC))
+            remember_upstream_id(UPSTREAM_ID_MAP, KEV_DECISION, native_id)
+            continue
         canonical_id = canonicalize_native_model_id(native_id)
-        if canonical_id is None:
+        if canonical_id is None or canonical_id == KEV_DECISION:
             continue
         discovered[canonical_id] = {
             "id": canonical_id,
@@ -95,9 +144,14 @@ def fetch() -> ProviderPricingResult:
         slug=SLUG,
         url=URL,
         expected_models=EXPECTED_MODELS,
-        required_models=frozenset(price_aliases),
+        # Kev is priced independently; never send it to the chat parser.
+        required_models=(runtime_required_models(SLUG) | frozenset(price_aliases)) - {KEV_DECISION},
+        require_runtime_models=False,
         required_model_price_aliases=price_aliases,
     )
+    result.prices.pop(KEV_DECISION, None)
+    if KEV_DECISION in live_rows:
+        result.prices[KEV_DECISION] = ModelPrice(live_rows[KEV_DECISION]["input_token_price_per_m"], 0)
     if live_model_ids:
         result.notes.append(
             f"matched pricing against {len(live_model_ids)} authenticated live models"
