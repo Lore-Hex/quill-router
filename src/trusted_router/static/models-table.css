@@ -348,7 +348,11 @@
   :root[data-brand] .models-table-explorer .models-tools-links{grid-template-columns:minmax(0,1fr);gap:20px}
   :root[data-brand] .models-table-explorer .models-tools-links a{margin-bottom:8px}
   :root[data-brand] .models-table-explorer .models-dev-notes{margin-top:32px}
-  main.wrap:has(>.models-table-explorer){padding-bottom:40px}
+  main.wrap:has(>.models-table-explorer){padding-bottom:0}
+  /* Phones: less empty space around the type tabs. */
+  :root[data-brand] main.wrap>.models-table-explorer.model-explorer{margin-top:0;padding-top:0}
+  :root[data-brand] .models-table-explorer .models-kind-tabs{margin-bottom:4px}
+  :root[data-brand] .models-table-explorer .models-status{margin:8px 0 12px}
   /* Phones: the row holds the count and Filters only; Clear lives in the filters panel and the number on Filters shows what is on. */
   .models-status .model-clear-button{display:none}
   .models-status .models-kind-count{white-space:nowrap}
