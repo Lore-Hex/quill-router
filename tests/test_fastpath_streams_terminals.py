@@ -4,7 +4,7 @@ increment 3, sections 6.3 and 6.4).
 A terminal answered with the lease's reap of the stream's snapshot is
 decided as Decision 70 decides it today: reaped_snapshot, the snapshot's
 records at the lease's cost, nothing more booked. The reaper never decides a
-heartbeated leased row and never refunds one: it reads the lease's
+leased row, with a heartbeat or without, and never refunds one: it reads the lease's
 disposition through the front door and records what the lease decided, and
 reads every other answer, an older front door's 404 included, as pending.
 
@@ -548,7 +548,7 @@ def test_a_settle_committed_while_the_lease_is_asked_pages_no_one(caplog: pytest
     assert not [r for r in caplog.records if r.getMessage().startswith("fastpath.settled_without_intent ")]
 
 
-def test_a_settle_committed_after_the_rows_read_and_before_the_intents_pages_no_one(
+def test_a_settle_committed_while_the_intent_is_read_pages_no_one(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The intent is read before the row is read again: a settle whose
@@ -613,26 +613,71 @@ def test_a_row_its_time_cuts_off_is_deferred_without_an_error(caplog: pytest.Log
 
 
 def test_a_rows_spanner_calls_share_the_reconciles_finish(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The finish reaches the store as one shared Spanner deadline, the same
-    for every call of the row."""
+    """The finish reaches the store as one absolute Spanner deadline, set
+    once for the row: the first read, the intent read, the re-read, the
+    records commit, the re-read after that commit fails, and the expiry
+    write each end by it, however long each call before them took."""
+    from types import SimpleNamespace
+
     from trusted_router import storage_gcp_io
 
-    seen: list[float | None] = []
+    clock = {"now": 5.0}
+    fake_time = SimpleNamespace(monotonic=lambda: clock["now"])
+    monkeypatch.setattr(fastpath_settle, "time", fake_time)
+    monkeypatch.setattr(storage_gcp_io, "time", fake_time)
+    seen: list[tuple[str, float | None, float | None]] = []
+
+    def call(name: str) -> None:
+        # Each Spanner call sees the deadline, then takes two seconds.
+        seen.append((name, storage_gcp_io._SPANNER_RPC_DEADLINE.get(), storage_gcp_io.shared_rpc_budget_remaining()))
+        clock["now"] += 2.0
 
     class _Watching(_ReconcileStore):
         def get_gateway_authorization(self, _authorization_id: str) -> GatewayAuthorization | None:
-            seen.append(storage_gcp_io.shared_rpc_budget_remaining())
+            call("read")
             return self.authorization
 
+        def extend_reservation_expiry(self, *_args: Any) -> bool:
+            call("extend")
+            return True
+
+        def typed_finalize_leased_result(self, *_args: Any, **_kwargs: Any) -> None:
+            call("finalize")
+            assert self.authorization is not None
+            self.authorization = dataclasses.replace(self.authorization, settled=True)
+            raise RuntimeError("row already settled")
+
+    def has_intent(_authorization_id: str) -> bool:
+        call("intent")
+        return False
+
+    def reconcile(store: _Watching, answer: fd.Disposition, **kwargs: Any) -> dict[str, str]:
+        return fastpath_settle.reconcile_each(
+            _Disposing(answer), store, ["gwa-1"], now=dt.datetime.now(dt.UTC),  # type: ignore[arg-type]
+            grace_seconds=300, has_intent=has_intent, clock=lambda: clock["now"], **kwargs,
+        )
+
+    # A settle the lease booked with no intent: the read, the intent read,
+    # the re-read and the expiry write.
     store = _Watching(dataclasses.replace(_authorization(), credit_reservation_id="r"))
-    client = _Disposing(fd.Disposition(status="pending", outcome="", cost=0, cost_known=False))
-    fastpath_settle.reconcile_each(client, store, ["gwa-1"], now=dt.datetime.now(dt.UTC),  # type: ignore[arg-type]
-                                   grace_seconds=300, deadline=100.0, finish_by=15.0, clock=lambda: 5.0)
-    assert len(seen) == 1 and seen[0] is not None and 9.0 < seen[0] <= 10.0
+    settled = fd.Disposition(status="settled", outcome="settled", cost=306, cost_known=True)
+    outcomes = reconcile(store, settled, deadline=100.0, finish_by=20.0)
+    assert outcomes == {"gwa-1": fastpath_settle.RECONCILED_SETTLED_WITHOUT_INTENT}
+    assert seen == [("read", 20.0, 15.0), ("intent", 20.0, 13.0), ("read", 20.0, 11.0), ("extend", 20.0, 9.0)]
+    # A reap's records commit lost to a settle: the read, the commit, and
+    # the re-read that finds the row settled.
     seen.clear()
-    fastpath_settle.reconcile_each(client, store, ["gwa-1"], now=dt.datetime.now(dt.UTC),  # type: ignore[arg-type]
-                                   grace_seconds=300)
-    assert seen == [None]
+    clock["now"] = 5.0
+    store = _Watching(dataclasses.replace(_authorization(), credit_reservation_id="r"))
+    reaped = fd.Disposition(status="settled", outcome="reaped_snapshot", cost=40, cost_known=True)
+    outcomes = reconcile(store, reaped, deadline=100.0, finish_by=20.0)
+    assert outcomes == {"gwa-1": fastpath_settle.RECONCILED_SKIPPED}
+    assert seen == [("read", 20.0, 15.0), ("finalize", 20.0, 13.0), ("read", 20.0, 11.0)]
+    # With no finish, no deadline is set.
+    seen.clear()
+    store = _Watching(dataclasses.replace(_authorization(), credit_reservation_id="r"))
+    reconcile(store, fd.Disposition(status="pending", outcome="", cost=0, cost_known=False))
+    assert seen[0] == ("read", None, None)
 
 
 def test_a_records_commit_that_lost_to_a_settle_is_skipped_not_an_error(caplog: pytest.LogCaptureFixture) -> None:
@@ -801,12 +846,17 @@ def test_the_drain_defers_what_its_budget_does_not_reach(fleet: _Fleet, monkeypa
     minutes on from the reaper's renewal, for the next pass, and its lease is
     not asked."""
     monkeypatch.setattr(settle_outbox_drain, "_RECONCILE_BUDGET_SECONDS", -1.0)
-    store, _database, authorization, drained = _plain_reap_pass(
+    before = dt.datetime.now(dt.UTC)
+    store, database, authorization, drained = _plain_reap_pass(
         fleet, {"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True},
     )
+    after = dt.datetime.now(dt.UTC)
     still = store.get_gateway_authorization(authorization.id)
     assert still is not None and not still.settled and drained["reaped"] == 0
     assert "/v1/disposition" not in fleet.paths()
+    rescan = dt.timedelta(seconds=storage_gcp_authorize.LEASED_RESCAN_SECONDS)
+    expires_at = database.reservations[authorization.credit_reservation_id]["expires_at"]
+    assert before + rescan <= expires_at <= after + rescan
 
 
 def _expired_plain(store: Any, database: Any, key: Any) -> GatewayAuthorization:

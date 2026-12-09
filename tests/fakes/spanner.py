@@ -4048,11 +4048,11 @@ def _execute_sql(
     # Reaper scan: expired unsettled reservations. This must precede the generic
     # tr_settle_outbox dispatcher because the guarded scan names both tables; match
     # the more specific query first.
-    if "FROM tr_reservation WHERE settled=false AND expires_at" in sql:
+    if "FROM tr_reservation@{FORCE_INDEX=tr_reservation_by_expiry} WHERE settled=false AND expires_at" in sql:
         _require_pred(
             sql,
             "SELECT reservation_id, authorization_id, credit_reserved_micro, "
-            "key_reserved_micro FROM tr_reservation",
+            "key_reserved_micro FROM tr_reservation@{FORCE_INDEX=tr_reservation_by_expiry} ",
             "reaper-scan",
         )
         _require_pred(sql, "expires_at < @now", "reaper-scan")

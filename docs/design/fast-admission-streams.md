@@ -574,8 +574,10 @@ retry of the same sequence, its usual answer to a 503, closes it.
 
 Python's reaper:
 
-- never books a row with `fastpath_envelope` (the guard on
-  `snapshot_booked`, `storage_gcp_authorize.py:1463`);
+- never books or decides a row with `fastpath_envelope`: its pass returns
+  such a row as `SettleOutcome.LEASED` before anything could be booked,
+  moves only its expiry five minutes on (`LEASED_RESCAN_SECONDS`), and
+  hands it to the reconcile below;
 - reads `/v1/disposition` for every leased row, with or without
   `started_at` (until #3329's step 4 it finalized one with no `started_at`
   `refunded` without asking, which a settle the lease had won then found
@@ -591,8 +593,14 @@ Python's reaper:
   pending and logged as an error; `settled` leaves it to the settle's
   intent, and alerts when the row has no settle intent (a settle the lease
   booked that Python never recorded); `pending` pushes the expiry out by
-  the grace and alerts once the hold's end of life plus the grace and the
-  drain's overdue allowance have passed. A front door that does not
+  the grace (a write the drain skips when the grace is no longer than the
+  reaper's own five-minute renewal) and alerts once the hold's end of life
+  plus an allowance has passed: 15 minutes for a row with a snapshot (the
+  owner's grace and the auditor's ten-minute drain allowance,
+  `LEASED_REAP_OVERDUE`), 2 h 40 min for a row with none
+  (`LEASED_UNLISTED_REAP_OVERDUE`: an owner that stops without listing
+  such a hold leaves its lease to close only at the lease's expiry plus a
+  hold's longest life and its grace). A front door that does not
   answer, answers an error, or does not serve `/v1/disposition` reads as
   `pending`, never as `refunded`. Whatever it writes starts both rows'
   retention, unless an intent of theirs is unfinished. A row with no

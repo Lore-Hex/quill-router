@@ -1458,21 +1458,24 @@ def _outbox_table_available(database: Any, param_types: Any) -> bool:
 # Reaper scan, two forms, each taking the earliest expiry first, in the order
 # of tr_reservation_by_expiry (settled, expires_at, then the key), so a leased
 # row whose expiry the reaper renewed queues behind every hold that expired
-# before it is due again. The guarded form excludes holds with an outbox row
-# whose status is in GUARD_STATUSES IN THE SCAN so frozen holds never consume @limit and cannot
-# starve unguarded expired holds behind them (PR #116 review P2). The NOT
+# before it is due again. The index does not store the columns read, so the
+# scan names it: the planner may not choose a non-covering index itself, and
+# a base-table scan would sort every retained row on each pass. The guarded
+# form excludes holds with an outbox row whose status is in GUARD_STATUSES IN
+# THE SCAN so frozen holds never consume @limit and cannot starve unguarded
+# expired holds behind them (PR #116 review P2). The NOT
 # EXISTS runs on a snapshot, so it is ADVISORY ONLY — the strong re-read
 # inside settle_atomic(guard_outbox=True) remains the MF2 interlock.
 _REAP_SCAN_SQL = (
     "SELECT reservation_id, authorization_id, credit_reserved_micro, key_reserved_micro "
-    "FROM tr_reservation "
+    "FROM tr_reservation@{FORCE_INDEX=tr_reservation_by_expiry} "
     "WHERE settled=false AND expires_at < @now "
     "ORDER BY expires_at, reservation_id LIMIT @limit"
 )
 _REAP_SCAN_GUARDED_SQL = (
     "SELECT reservation_id, authorization_id, credit_reserved_micro, "  # noqa: S608
     "key_reserved_micro "
-    "FROM tr_reservation "
+    "FROM tr_reservation@{FORCE_INDEX=tr_reservation_by_expiry} "
     "WHERE settled=false AND expires_at < @now "
     "AND NOT EXISTS (SELECT 1 FROM tr_settle_outbox o "
     "WHERE o.authorization_id = tr_reservation.authorization_id "
