@@ -978,7 +978,7 @@ new = '''
 '''
 
 [RecordHandover]
-# docs/design/fast-admission-terminals.md, sections 4.2 to 4.4.
+# docs/design/fast-admission-terminals.md, sections 4.1 to 4.4.
 state = "planned"
 code = ["fastpath/internal/store/requestrows.go"]
 
@@ -988,12 +988,10 @@ name = "the-lease-decides-again"
 violates = "RecordsTheDecision"
 old = '''
 TakeRow ==
-    /\ ~up
     /\ decided = "none"
 '''
 new = '''
 TakeRow ==
-    /\ ~up
 '''
 
 # Assumption A2: a settle answered by a release from before the full record
@@ -1001,6 +999,7 @@ TakeRow ==
 [[RecordHandover.mutants]]
 name = "a-settle-without-its-rows"
 violates_property = "Recorded"
+cfg = "live"
 old = '''
     /\ decided' = job[p]
     /\ carried' = TRUE
@@ -1031,6 +1030,7 @@ new = '''
 [[RecordHandover.mutants]]
 name = "an-old-drain-leaves-it"
 violates_property = "Recorded"
+cfg = "live"
 old = '''
     /\ ans["drain"] \in Ended
     /\ Write(ans["drain"], "none")
@@ -1049,7 +1049,28 @@ new = '''
 [[RecordHandover.mutants]]
 name = "nobody-resolves-a-dead-intent"
 violates_property = "Recorded"
+cfg = "live"
 old = '''    /\ WF_vars(Requeue)
+'''
+new = ""
+
+# Assumption A6: the repair worker never finds a quarantined winner's record,
+# so nothing writes it.
+[[RecordHandover.mutants]]
+name = "the-record-is-never-found"
+violates_property = "Recorded"
+cfg = "live"
+old = '''    /\ WF_vars(Repair)
+'''
+new = ""
+
+# Assumption A7: the gateway holds a settle whose call failed and never sends
+# it again.
+[[RecordHandover.mutants]]
+name = "the-gateway-stops-retrying"
+violates_property = "AnsweredAtLast"
+cfg = "live"
+old = '''    /\ \A t \in Terminals : WF_vars(Retries(t))
 '''
 new = ""
 
@@ -1064,8 +1085,26 @@ new = '''usage' = IF d \notin Uncharged THEN'''
 [[RecordHandover.mutants]]
 name = "the-auditor-counts-again"
 violates = "CountedOnce"
-old = '''    /\ usage' = IF row = "open" THEN usage + 1 ELSE usage'''
-new = '''    /\ usage' = usage + 1'''
+old = '''          /\ usage' = IF row = "open" THEN usage + 1 ELSE usage'''
+new = '''          /\ usage' = usage + 1'''
+
+# The same, for the repair worker, after another node wrote the winner while
+# it sat in the quarantine table.
+[[RecordHandover.mutants]]
+name = "the-repair-counts-again"
+violates = "CountedOnce"
+old = '''
+    /\ quar
+    /\ row' = IF row = "open" THEN "settle" ELSE row
+    /\ rowcopy' = IF row = "open" THEN wincopy ELSE rowcopy
+    /\ usage' = IF row = "open" THEN usage + 1 ELSE usage
+'''
+new = '''
+    /\ quar
+    /\ row' = IF row = "open" THEN "settle" ELSE row
+    /\ rowcopy' = IF row = "open" THEN wincopy ELSE rowcopy
+    /\ usage' = usage + 1
+'''
 
 # The auditor writes a settle's body that was sent, not the one the lease
 # remembers: a retry's that was delivered and lost. Only a body the gateway
@@ -1073,8 +1112,8 @@ new = '''    /\ usage' = usage + 1'''
 [[RecordHandover.mutants]]
 name = "the-auditor-writes-any-copy"
 violates = "RecordsTheWinner"
-old = '''    /\ rowcopy' = IF row = "open" THEN wincopy ELSE rowcopy'''
-new = '''    /\ \E r \in sent : r[1] = "settle" /\ rowcopy' = IF row = "open" THEN r[2] ELSE rowcopy'''
+old = '''          /\ rowcopy' = IF row = "open" THEN wincopy ELSE rowcopy'''
+new = '''          /\ \E r \in sent : r[1] = "settle" /\ rowcopy' = IF row = "open" THEN r[2] ELSE rowcopy'''
 
 # The first fence: a handler told that the settle won, by a retry with other
 # bytes, writes its own body before the auditor writes the winner's.
@@ -1083,12 +1122,12 @@ name = "python-writes-its-own-copy"
 violates = "RecordsTheWinner"
 old = '''
     /\ Idle(p)
-    /\ UNCHANGED << lease, records, aud, sent, sends, faults >>
+    /\ UNCHANGED << lease, records, nocost, audit, zerohandlers, sent, sends, faults >>
 '''
 new = '''
     /\ IF job[p] = "settle" THEN Write("settle", copy[p]) ELSE UNCHANGED records
     /\ Idle(p)
-    /\ UNCHANGED << lease, aud, sent, sends, faults >>
+    /\ UNCHANGED << lease, nocost, audit, zerohandlers, sent, sends, faults >>
 '''
 
 # A settle in the drain log has not won: another row may be before it, and
@@ -1135,15 +1174,43 @@ violates = "KeptIsKept"
 old = '''
     /\ job[h] = "settle"
     /\ ans[h] \notin Decisions
-    /\ Idle(h)
-    /\ UNCHANGED << lease, records, aud, intent, gateway, sends, faults >>
+    /\ IF row = "open"
+       THEN /\ pc' = [pc EXCEPT ![h] = "ask"]
+            /\ ans' = [ans EXCEPT ![h] = "none"]
+            /\ UNCHANGED << job, copy >>
+       ELSE Idle(h)
+    /\ UNCHANGED << lease, records, nocost, audit, zerohandlers, intent, gateway, faults >>
 '''
 new = '''
     /\ job[h] = "settle"
     /\ ans[h] \notin Decisions
     /\ told' = [told EXCEPT !["settle"] = "kept"]
+    /\ held' = [held EXCEPT !["settle"] = FALSE]
     /\ Idle(h)
-    /\ UNCHANGED << lease, records, aud, intent, toldcopy, sent, sends, faults >>
+    /\ UNCHANGED << lease, records, nocost, audit, zerohandlers, intent, toldcopy, sent, sends, faults >>
+'''
+
+# The gateway drops its copy of a settle that was answered retry, with no
+# final answer: nothing else keeps it.
+[[RecordHandover.mutants]]
+name = "the-gateway-drops-its-copy"
+violates = "HeldUntilAnswered"
+old = '''
+    /\ job[h] = "settle"
+    /\ ans[h] \notin Decisions
+    /\ IF row = "open"
+       THEN /\ pc' = [pc EXCEPT ![h] = "ask"]
+            /\ ans' = [ans EXCEPT ![h] = "none"]
+            /\ UNCHANGED << job, copy >>
+       ELSE Idle(h)
+    /\ UNCHANGED << lease, records, nocost, audit, zerohandlers, intent, gateway, faults >>
+'''
+new = '''
+    /\ job[h] = "settle"
+    /\ ans[h] \notin Decisions
+    /\ held' = [held EXCEPT !["settle"] = FALSE]
+    /\ Idle(h)
+    /\ UNCHANGED << lease, records, nocost, audit, zerohandlers, intent, told, toldcopy, sent, sends, faults >>
 '''
 
 # A settle retried after a refund was recorded is answered finished.
@@ -1152,6 +1219,23 @@ name = "the-row-says-finished"
 violates = "ToldTheTruth"
 old = '''    /\ told' = [told EXCEPT ![t] = row]'''
 new = '''    /\ told' = [told EXCEPT ![t] = IF t = "settle" THEN "settle" ELSE row]'''
+
+# A retry of a copy the gateway holds is not answered from the written row:
+# once the gateway has used its sends, the copy is held for good.
+[[RecordHandover.mutants]]
+name = "a-written-row-answers-no-retry"
+violates_property = "AnsweredAtLast"
+cfg = "live"
+old = '''
+    /\ \/ /\ sends < MaxSends
+          /\ sends' = sends + 1
+       \/ /\ held[t]
+          /\ sends' = sends
+'''
+new = '''
+    /\ sends < MaxSends
+    /\ sends' = sends + 1
+'''
 
 # A retry whose body lost is answered finished with its own facts, not the
 # winner's: what today's already-settled reply would build from the request.
@@ -1164,6 +1248,62 @@ old = '''
 new = '''
     /\ toldcopy' = IF job[p] = "settle" THEN copy[p] ELSE wincopy
 '''
+
+# A settle that meets the lease's zero reap first records the refund with its
+# mark but not its own records: no later settle comes to add them.
+[[RecordHandover.mutants]]
+name = "a-settle-first-adds-nothing"
+violates = "ZeroReapKeepsTheSettle"
+old = '''    /\ IF job[h] = "settle" /\ ans[h] = "zero" THEN NoCost ELSE UNCHANGED nocost'''
+new = '''    /\ UNCHANGED nocost'''
+
+# A settle that finds the zero reap's mark already written returns at the
+# settled row, as today's code does, and its records are never written.
+[[RecordHandover.mutants]]
+name = "a-late-settle-adds-nothing"
+violates = "ZeroReapKeepsTheSettle"
+old = '''    /\ IF t = "settle" /\ row = "zero" /\ zerohandlers THEN NoCost ELSE UNCHANGED nocost'''
+new = '''    /\ UNCHANGED nocost'''
+
+# A settle's records at no cost are written without asking whether the
+# authorization's generation is there: a retry writes them again.
+[[RecordHandover.mutants]]
+name = "a-late-settle-adds-them-again"
+violates = "NoCostOnce"
+old = '''NoCost == nocost' = IF nocost = 0 THEN nocost + 1 ELSE nocost'''
+new = '''NoCost == nocost' = nocost + 1'''
+
+# A release deletes the zero-reap settle handlers while a row still has the
+# mark: the gateway's delayed settle is answered the refund, and its records
+# are never written.
+[[RecordHandover.mutants]]
+name = "the-zero-reap-handlers-go-early"
+violates = "ZeroReapKeepsTheSettle"
+old = '''
+    /\ row # "open"
+    /\ row # "zero"
+    /\ zerohandlers' = FALSE
+'''
+new = '''
+    /\ row # "open"
+    /\ zerohandlers' = FALSE
+'''
+
+# The refund drain records a zero reap as an ordinary refund, as it does
+# today: a settle after it finds no mark.
+[[RecordHandover.mutants]]
+name = "a-zero-reap-recorded-without-its-mark"
+violates = "RecordsTheDecision"
+old = '''    /\ Write(ans["drain"], "none")'''
+new = '''    /\ Write(IF ans["drain"] = "zero" THEN "refund" ELSE ans["drain"], "none")'''
+
+# The reaper tells a zero reap from a snapshot reap by the row, which shows a
+# heartbeat the owner never logged, and not by the answer's owner sequence.
+[[RecordHandover.mutants]]
+name = "the-reaper-reads-the-row"
+violates = "RecordsTheDecision"
+old = '''    /\ Write(ans["reaper"], "none")'''
+new = '''    /\ Write(IF ans["reaper"] = "zero" THEN "reap" ELSE ans["reaper"], "none")'''
 
 # A crash between the two loses the records.
 [[RecordHandover.mutants]]
@@ -1186,19 +1326,30 @@ violates = "IntentDoneIsWritten"
 old = '''
     /\ ans["drain"] \notin Decisions
     /\ Idle("drain")
-    /\ UNCHANGED << lease, records, aud, intent, gateway, sends, faults >>
+    /\ UNCHANGED << lease, records, nocost, audit, zerohandlers, intent, gateway, faults >>
 '''
 new = '''
     /\ ans["drain"] \notin Decisions
     /\ intent' = IF ans["drain"] = "recorded" THEN "done" ELSE intent
     /\ Idle("drain")
-    /\ UNCHANGED << lease, records, aud, gateway, sends, faults >>
+    /\ UNCHANGED << lease, records, nocost, audit, zerohandlers, gateway, faults >>
 '''
+
+# A refund told that the settle won leaves its intent pending, for the drain
+# to find later. Reaching it takes a third send: a refund kept, a settle that
+# wins, and the refund again.
+[[RecordHandover.mutants]]
+name = "a-refund-told-won-leaves-its-intent"
+violates = "WonEndsTheIntent"
+cfg = "three"
+old = '''    /\ intent' = IF job[p] = "refund" /\ intent \in Guarding THEN "done" ELSE intent'''
+new = '''    /\ intent' = intent'''
 
 # An intent ends with the request, whichever terminal won.
 [[RecordHandover.mutants]]
 name = "an-intent-that-lost-waits"
 violates_property = "IntentsEnd"
+cfg = "live"
 old = '''
     /\ row # "open"
     /\ intent' = "done"
@@ -1239,6 +1390,22 @@ violates = "OnlySent"
 old = '''    /\ rows' = IF Len(rows) < 2 /\ ~Logged(p) THEN Append(rows, << job[p], copy[p] >>) ELSE rows'''
 new = '''    /\ \E c \in Carries(job[p]) : rows' = IF Len(rows) < 2 /\ ~Logged(p) THEN Append(rows, << job[p], c >>) ELSE rows'''
 
+# The front door saves another body the gateway did send, from another call:
+# OnlySent holds, and every claim after it follows the substituted body.
+[[RecordHandover.mutants]]
+name = "the-log-saves-another-sent-copy"
+violates_property = "CallsKeepTheirBodies"
+old = '''    /\ rows' = IF Len(rows) < 2 /\ ~Logged(p) THEN Append(rows, << job[p], copy[p] >>) ELSE rows'''
+new = '''    /\ \E r \in sent : r[1] = job[p] /\ rows' = IF Len(rows) < 2 /\ ~Logged(p) THEN Append(rows, r) ELSE rows'''
+
+# The edge hands Python another body the gateway sent, not the one its own
+# call carried.
+[[RecordHandover.mutants]]
+name = "the-edge-hands-over-another-copy"
+violates_property = "CallsKeepTheirBodies"
+old = '''    /\ copy' = [copy EXCEPT ![h] = copy["edge"], !["edge"] = "none"]'''
+new = '''    /\ \E r \in sent : r[1] = "settle" /\ copy' = [copy EXCEPT ![h] = r[2], !["edge"] = "none"]'''
+
 # A retry with other bytes overwrites its terminal's row in the drain log
 # instead of adding its own: the row the lease would take changes under it.
 [[RecordHandover.mutants]]
@@ -1253,6 +1420,7 @@ new = '''    /\ rows' = IF \E i \in 1..Len(rows) : rows[i][1] = job[p] THEN [i \
 [[RecordHandover.mutants]]
 name = "a-closed-lease-records"
 violates_property = "Recorded"
+cfg = "live"
 old = '''
     /\ ~closed
     /\ ~up \/ faults < MaxFaults
@@ -1265,50 +1433,121 @@ new = '''
 [[RecordHandover.mutants]]
 name = "the-lease-never-closes"
 violates_property = "Recorded"
+cfg = "live"
 old = '''    /\ WF_vars(LeaseClose)
 '''
 new = ""
 
+# The backfill names the row of a lease the sweep retired before it could
+# see the row, and leaves the lease retired: whoever asks is told pending.
+[[RecordHandover.mutants]]
+name = "the-backfill-leaves-it-retired"
+violates_property = "Recorded"
+cfg = "backfill"
+old = '''
+    /\ named' = TRUE
+    /\ retired' = FALSE
+'''
+new = '''
+    /\ named' = TRUE
+    /\ retired' = retired
+'''
+
+# Step 4's final backfill pass never runs: a lease the sweep retired before
+# its row was named stays retired.
+[[RecordHandover.mutants]]
+name = "the-backfill-never-runs"
+violates_property = "Recorded"
+cfg = "backfill"
+old = '''    /\ WF_vars(BackfillRow)
+'''
+new = ""
+
+# The owner reaps or releases a request without reading the drain log
+# first, though a front door recorded the gateway's terminal there.
+[[RecordHandover.mutants]]
+name = "the-owner-ends-it-over-a-row"
+violates_property = "AdoptsBeforeEnding"
+old = '''
+    /\ up
+    /\ decided = "none"
+    /\ rows = << >>
+'''
+new = '''
+    /\ up
+    /\ decided = "none"
+'''
+
+# The owner adopts the drain log's last row, not its first.
+[[RecordHandover.mutants]]
+name = "the-owner-adopts-a-later-row"
+violates_property = "AdoptsBeforeEnding"
+old = '''
+    /\ decided' = Head(rows)[1]
+    /\ carried' = TRUE
+    /\ wincopy' = Head(rows)[2]
+'''
+new = '''
+    /\ decided' = rows[Len(rows)][1]
+    /\ carried' = TRUE
+    /\ wincopy' = rows[Len(rows)][2]
+'''
+
 # The owner crashed before it logged the hold, so the lease has no winner and
-# its closure is the only thing that says it released the request. Deleted
-# before the row is written, it leaves the reaper told pending for ever.
+# its closure is the only thing that says it released the request. Retired
+# before the row is written, as a sweep that read no open row naming the
+# lease could not do, it leaves the reaper told pending for ever.
 [[RecordHandover.mutants]]
 name = "the-lease-retires-first"
 violates_property = "Recorded"
+cfg = "live"
 old = '''
-    /\ closed
-    /\ row # "open"
+    /\ decided = "settle" => aud = "done"
+    /\ named => row # "open"
     /\ retired' = TRUE
 '''
 new = '''
-    /\ closed
+    /\ decided = "settle" => aud = "done"
     /\ retired' = TRUE
 '''
 
-# The auditor writes and never marks its work done: the lease cannot retire.
+# The auditor writes and is never made to mark its pack done: AuditorFinishes
+# fails. Its lease then never retires either, which no claim needs.
 [[RecordHandover.mutants]]
 name = "the-auditor-never-marks"
 violates_property = "AuditorFinishes"
+cfg = "live"
 old = '''    /\ WF_vars(AuditorDone)
 '''
 new = ""
 
 # The auditor drops a redelivered batch whose row is written, mark and all:
-# once a member crashed after writing, the work is never marked done.
+# once a node crashed after writing, the pack is never marked done.
 [[RecordHandover.mutants]]
 name = "a-written-row-stops-the-batch"
 violates_property = "AuditorFinishes"
+cfg = "live"
 old = '''
+    /\ decided = "settle"
     /\ carried
-    /\ row' = IF row = "open" THEN "settle" ELSE row
-'''
+    /\ \/ /\ row'''
 new = '''
+    /\ decided = "settle"
     /\ carried
     /\ row = "open"
-    /\ row' = IF row = "open" THEN "settle" ELSE row
+    /\ \/ /\ row'''
+
+# The repair worker writes a quarantined winner but leaves it in the table.
+[[RecordHandover.mutants]]
+name = "the-repair-leaves-it-listed"
+violates_property = "AuditorFinishes"
+cfg = "live"
+old = '''    /\ quar' = FALSE
+'''
+new = '''    /\ quar' = quar
 '''
 
-# A member's crash after the mark undoes it.
+# A node's crash after the mark undoes it.
 [[RecordHandover.mutants]]
 name = "a-crash-undoes-the-mark"
 violates_property = "DoneStaysDone"
@@ -1329,12 +1568,12 @@ new = '''
 name = "python-writes-it-too"
 old = '''
     /\ Idle(p)
-    /\ UNCHANGED << lease, records, aud, sent, sends, faults >>
+    /\ UNCHANGED << lease, records, nocost, audit, zerohandlers, sent, sends, faults >>
 '''
 new = '''
     /\ Write("settle", wincopy)
     /\ Idle(p)
-    /\ UNCHANGED << lease, aud, sent, sends, faults >>
+    /\ UNCHANGED << lease, nocost, audit, zerohandlers, sent, sends, faults >>
 '''
 
 [SurfaceCutover]
