@@ -572,8 +572,8 @@ Decision 2 needs the first before any workspace is marked.
 | 15 | `/v1/messages` (§7) | all | the capability |
 | 16 | Stage C's design | - | - |
 
-Steps 1 to 4 and 7a can be built at once. The rest go in order. Each size in steps 8,
-11, 12 and 14 holds for a week.
+Steps 1 to 4 and 7a can be built at once. The rest go in order. Each size in
+steps 8, 11, 12 and 14 holds for a week.
 
 **Match** means seven days in a row with no unexplained difference:
 
