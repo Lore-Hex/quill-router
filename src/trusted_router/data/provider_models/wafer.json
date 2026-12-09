@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for Wafer serverless API. Refreshed hourly from Wafer's OpenAI-compatible /v1/models feed.",
   "provider": "wafer",
   "source": "https://pass.wafer.ai/v1/models",
-  "generated_at": "2026-12-09T20:10:28Z",
+  "generated_at": "2026-12-09T21:42:31Z",
   "price_scale": "microdollars_per_million",
   "zdr_header": "Wafer-ZDR: required",
   "model_count": 19,
@@ -164,9 +164,9 @@
       "output_modalities": [
         "text"
       ],
-      "input_token_price_per_m": 600000,
+      "input_token_price_per_m": 190000,
       "output_token_price_per_m": 15000000,
-      "cached_input_token_price_per_m": 200000,
+      "cached_input_token_price_per_m": 182000,
       "supported_features": [
         "tools",
         "json-mode",
@@ -328,7 +328,7 @@
         "text"
       ],
       "input_token_price_per_m": 60000,
-      "output_token_price_per_m": 2300000,
+      "output_token_price_per_m": 1960000,
       "cached_input_token_price_per_m": 50000,
       "supported_features": [
         "tools",
@@ -414,9 +414,9 @@
       "output_modalities": [
         "text"
       ],
-      "input_token_price_per_m": 2000000,
-      "output_token_price_per_m": 10000000,
-      "cached_input_token_price_per_m": 200000
+      "input_token_price_per_m": 1800000,
+      "output_token_price_per_m": 9000000,
+      "cached_input_token_price_per_m": 180000
     },
     {
       "id": "moonshotai/kimi-k3.1-pro-us",
@@ -440,9 +440,9 @@
       "output_modalities": [
         "text"
       ],
-      "input_token_price_per_m": 2000000,
-      "output_token_price_per_m": 10000000,
-      "cached_input_token_price_per_m": 200000
+      "input_token_price_per_m": 1800000,
+      "output_token_price_per_m": 8100000,
+      "cached_input_token_price_per_m": 180000
     }
   ]
 }
