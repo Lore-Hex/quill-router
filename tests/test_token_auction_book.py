@@ -12952,6 +12952,10 @@ def test_fill_instant_concurrency_with_run_round_and_competing_solo_rounds(
 ) -> None:
     """(g) Solo round + scheduled round started together both finish without double-granting,
     and two competing solo rounds against a 1-slot offer produce exactly one grant."""
+    # A solo round here waits behind another round on purpose. On a slow runner
+    # that wait must not run into the 3 second lock wait limit, which has its
+    # own tests below.
+    monkeypatch.setattr(book_mod, "INSTANT_LOCK_TIMEOUT_MS", 120_000)
     book = env.book
     book.add_grade("pro")
     book.add_grade("pro-two")
@@ -14015,6 +14019,80 @@ def test_fill_instant_lock_timeout_raises_conflict_leaves_order_untouched_and_is
     env.assert_invariants()
 
 
+def test_fill_instant_lock_wait_limit_also_covers_the_order_row(
+    env: BookEnv,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The lock wait limit is set before the first row lock, so a wait for the
+    order's own row is bounded as well as a wait for an offer row."""
+    book = env.book
+    book.add_grade("pro")
+    book.place_offer(
+        offer_id="off-free",
+        grade="pro",
+        owner="seller-1",
+        provider="p1",
+        model="m1",
+        limit_price=30_000_000,
+        max_concurrency=2,
+    )
+    book.resume_offer("off-free")
+    book.place_order(
+        order_id="ord-row-held",
+        grade="pro",
+        owner="buyer-1",
+        batch_id="batch-row-held",
+        limit_price=50_000_000,
+        quantity=1,
+        hold_microdollars=1_000,
+        lifetime_seconds=3600,
+    )
+    book.record_hold_result("ord-row-held", refused=False)
+    before = book.get_order("ord-row-held")
+
+    outcome: dict[str, BaseException | None] = {}
+
+    def _solo_round() -> None:
+        try:
+            book.fill_instant("ord-row-held")
+        except BaseException as exc:  # noqa: BLE001 - the test inspects what was raised
+            outcome["error"] = exc
+        else:
+            outcome["error"] = None
+
+    with env.open_raw_connection(autocommit=False) as holder:
+        holder.execute(
+            "SELECT 1 FROM auction_orders WHERE order_id = 'ord-row-held' FOR NO KEY UPDATE"
+        )
+        try:
+            with monkeypatch.context() as mp:
+                mp.setattr(book_mod, "INSTANT_LOCK_TIMEOUT_MS", 100)
+                worker = threading.Thread(target=_solo_round, daemon=True)
+                worker.start()
+                # Without the limit the call would wait for the holder for ever;
+                # the test then lets the holder go below and fails here.
+                worker.join(timeout=10.0)
+                gave_up_in_time = not worker.is_alive()
+        finally:
+            holder.rollback()
+    worker.join(timeout=30.0)
+    assert not worker.is_alive()
+    assert gave_up_in_time, "fill_instant waited for the order row without a limit"
+    error = outcome["error"]
+    assert isinstance(error, ConflictError)
+    assert "timed out waiting for locks" in str(error)
+
+    assert book.get_order("ord-row-held") == before
+    assert book.list_order_grants("ord-row-held") == ()
+
+    # Once the row is free the solo round runs.
+    unblocked = book.fill_instant("ord-row-held")
+    assert unblocked.ran is True
+    assert len(unblocked.grants) == 1
+
+    env.assert_invariants()
+
+
 def _wait_until_blocked_or_exited(
     observer: psycopg.Connection[Any],
     blocker_pid: int,
@@ -14547,5 +14625,101 @@ def test_fill_instant_on_partially_filled_order_matches_remainder_only(env: Book
         OutboxKind.HOLD,
         OutboxKind.CHARGE,
     ]
+
+    env.assert_invariants()
+
+
+def test_fill_instant_ends_an_order_that_a_round_already_filled_whole(env: BookEnv) -> None:
+    """The minute's round can match an Instant order whole between its hold and
+    the solo step. The solo step then has nothing to match, but it still ends
+    the order: work that comes back undelivered is closed and never rests."""
+    book = env.book
+    book.add_grade("pro")
+    book.place_offer(
+        offer_id="off-whole",
+        grade="pro",
+        owner="seller-1",
+        provider="p1",
+        model="m1",
+        limit_price=30_000_000,
+        max_concurrency=5,
+    )
+    book.resume_offer("off-whole")
+    buyer_limit = 50_000_000
+    hold = order_hold_microdollars(buyer_limit, [(1_000, 200)] * 3)
+    book.place_order(
+        order_id="ord-whole",
+        grade="pro",
+        owner="buyer-1",
+        batch_id="batch-whole",
+        limit_price=buyer_limit,
+        quantity=3,
+        hold_microdollars=hold,
+        lifetime_seconds=3600,
+    )
+    book.record_hold_result("ord-whole", refused=False)
+
+    sched = book.run_round("pro")
+    assert [(g.offer_id, g.quantity) for g in sched.grants] == [("off-whole", 3)]
+    filled = book.get_order("ord-whole")
+    assert filled is not None
+    assert filled.state == OrderState(OrderStatus.FILLED, 3, 0, 3, 0)
+    with env.pool.connection() as conn:
+        clears_before = conn.execute("SELECT count(*) FROM auction_clears").fetchone()
+
+    solo = book.fill_instant("ord-whole")
+    assert solo.ran is True
+    assert solo.round is None
+    assert solo.grants == ()
+    assert solo.order.state == OrderState(OrderStatus.EXPIRED, 3, 0, 3, 0)
+    assert solo.order.state.closed == 0
+    expired_events = [e for e in env.list_events(order_id="ord-whole") if e[0] == "order_expired"]
+    assert len(expired_events) == 1
+    assert expired_events[0][6] == {
+        "on_deadline": "spot",
+        "closed_open": 0,
+        "granted_remaining": 3,
+    }
+    # Nothing was matched: no clear row, the round's grant is the only grant,
+    # and the release waits for that grant.
+    with env.pool.connection() as conn:
+        assert conn.execute("SELECT count(*) FROM auction_clears").fetchone() == clears_before
+    assert [(g.offer_id, g.quantity) for g in book.list_order_grants("ord-whole")] == [
+        ("off-whole", 3)
+    ]
+    assert [row.kind for row in book.list_order_outbox("ord-whole")] == [OutboxKind.HOLD]
+
+    # A second call finds the order ended and writes nothing.
+    again = book.fill_instant("ord-whole")
+    assert again.ran is False
+    assert again.order.state == solo.order.state
+
+    # The provider delivers nothing. The work is closed, not put back in the book.
+    claimed = book.claim_grants("gw-1", limit=5, lease_seconds=300, order_id="ord-whole")
+    assert len(claimed) == 1
+    settled = book.settle_grant(
+        claimed[0].grant_id,
+        "gw-1",
+        delivered_quantity=0,
+        input_tokens=0,
+        output_tokens=0,
+        fee_bps=550,
+    )
+    ended = book.get_order("ord-whole")
+    assert ended is not None
+    assert ended.state == OrderState(OrderStatus.EXPIRED, 3, 0, 0, 0)
+    assert ended.state.closed == 3
+    outbox = book.list_order_outbox("ord-whole")
+    assert [row.kind for row in outbox] == [OutboxKind.HOLD, OutboxKind.RELEASE]
+    assert outbox[1].amount_microdollars == hold
+
+    # The offer has free capacity again, and the next round gives this order nothing.
+    offer = book.get_offer("off-whole")
+    assert offer is not None and offer.in_flight == 0
+    later = book.run_round("pro")
+    assert later.grants == ()
+    assert book.get_order("ord-whole") == ended
+    assert book.list_order_grants("ord-whole") == (settled,)
+    assert book.list_order_outbox("ord-whole") == outbox
 
     env.assert_invariants()

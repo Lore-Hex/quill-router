@@ -4178,3 +4178,127 @@ def test_pg_desk_replay_resting_order_with_instant_true_runs_solo_round_and_ends
         assert bal_after is not None and bal_after["available"] == bal_before["available"]
     finally:
         service.close()
+
+
+def test_pg_desk_instant_ends_an_order_the_round_filled_whole_before_the_solo_step(
+    pg_dsn: str,
+    scratch_schema: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The minute's round can match an Instant order whole between its hold and the solo step.
+    The registering call then ends the order all the same, so that returned work cannot rest."""
+    index_level = 133_000_000
+    monkeypatch.setattr(service_mod.AuctionService, "index_level", lambda _self, _g: index_level)
+
+    store = InMemoryStore()
+    buyer_user = store.ensure_user("u-whole-buyer", "whole-buyer@example.com")
+    buyer_ws = store.create_workspace(
+        str(buyer_user.id), "whole-buyer-ws", trial_credit_microdollars=0
+    )
+    buyer_id = str(buyer_ws.id)
+    assert store.credit_workspace_once(buyer_id, 50_000_000, "seed-whole-buyer") is True
+
+    seller_user = store.ensure_user("u-whole-seller", "whole-seller@example.com")
+    seller_ws = store.create_workspace(
+        str(seller_user.id), "whole-seller-ws", trial_credit_microdollars=0
+    )
+    seller_id = str(seller_ws.id)
+
+    cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_url=pg_dsn,
+        auction_database_schema=scratch_schema,
+        auction_grades="advanced",
+        auction_fee_bps=550,
+    )
+    service = build_auction_service(cfg, store=store)
+    try:
+        service.apply_schema()
+        assert service.tick(budget_seconds=40.0).error_count == 0
+
+        offer_price = pricing.price_at(index_level, 5_000)
+        buyer_limit = ceiling_price(index_level, 10_000)
+        service.book.place_offer(
+            offer_id="off-whole",
+            grade="advanced",
+            owner=seller_id,
+            provider="tinfoil",
+            model="m/whole",
+            limit_price=offer_price,
+            max_concurrency=2,
+        )
+        service.book.resume_offer("off-whole")
+        desk = desk_for(service)
+
+        # The order is placed and held, and rests (this stands for the registering call up to
+        # its hold; the flag is not stored, so the call below is the same call's solo step).
+        placed = desk.register_order(
+            order_id="ord-whole",
+            batch_id="batch-whole",
+            owner=buyer_id,
+            api_key_hash="k-whole",
+            grade="advanced",
+            limit_bps=10_000,
+            lifetime_seconds=60,
+            on_deadline=OnDeadline.SPOT,
+            requests=[(1_000, 100), (1_000, 100)],
+            instant=False,
+        )
+        assert placed.order.state == OrderState(OrderStatus.NEW, 2, 2, 0, 0)
+
+        # The minute's round lands first and matches the whole order at the round's price.
+        scheduled = service.book.run_round("advanced", index_level=index_level)
+        assert [(g.offer_id, g.quantity) for g in scheduled.grants] == [("off-whole", 2)]
+        assert offer_price <= scheduled.grants[0].price <= buyer_limit
+        filled = service.book.get_order("ord-whole")
+        assert filled is not None
+        assert filled.state == OrderState(OrderStatus.FILLED, 2, 0, 2, 0)
+
+        # The solo step finds nothing open. It still ends the order.
+        registered = desk.register_order(
+            order_id="ord-whole",
+            batch_id="batch-whole",
+            owner=buyer_id,
+            api_key_hash="k-whole",
+            grade="advanced",
+            limit_bps=10_000,
+            lifetime_seconds=60,
+            on_deadline=OnDeadline.SPOT,
+            requests=[(1_000, 100), (1_000, 100)],
+            instant=True,
+        )
+        assert registered.created is False
+        assert registered.order.state == OrderState(OrderStatus.EXPIRED, 2, 0, 2, 0)
+        assert registered.order.state.closed == 0
+        grants = service.book.list_order_grants("ord-whole")
+        assert [(g.offer_id, g.quantity, g.price) for g in grants] == [
+            ("off-whole", 2, scheduled.grants[0].price)
+        ]
+
+        # The provider delivers nothing: the work is closed and the whole hold comes back.
+        bal_held = live_credit_summary(buyer_id, store=store)
+        claimed = service.book.claim_grants("gw-1", limit=5, lease_seconds=300, order_id="ord-whole")
+        assert len(claimed) == 1
+        service.book.settle_grant(
+            claimed[0].grant_id,
+            "gw-1",
+            delivered_quantity=0,
+            input_tokens=0,
+            output_tokens=0,
+            fee_bps=550,
+        )
+        ended = service.book.get_order("ord-whole")
+        assert ended is not None
+        assert ended.state == OrderState(OrderStatus.EXPIRED, 2, 0, 0, 0)
+        assert service.tick(budget_seconds=40.0).error_count == 0
+        bal_after = live_credit_summary(buyer_id, store=store)
+        assert bal_held is not None and bal_after is not None
+        assert bal_after["available"] > bal_held["available"]
+        still_ended = service.book.get_order("ord-whole")
+        assert still_ended is not None
+        assert still_ended.state == OrderState(OrderStatus.EXPIRED, 2, 0, 0, 0)
+        assert len(service.book.list_order_grants("ord-whole")) == 1
+    finally:
+        service.close()

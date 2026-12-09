@@ -2144,9 +2144,11 @@ class AuctionBook:
         nothing of an Instant order rests or reopens if a grant later fails or
         lapses. When ``expire_only`` is true (for example while rounds are
         paused), skips matching and ends the order unfilled exactly as for a
-        halted grade. If the order is not open (not ``new`` or
-        ``partially_filled``, or has no open quantity), writes nothing and
-        returns ``InstantResult(..., ran=False)``. Sets a transaction-local
+        halted grade. An order that a scheduled round already matched whole
+        (``filled`` with work still granted) is ended without matching. Any
+        other order that is not open (not ``new`` or ``partially_filled``, or
+        with no open quantity) is left alone: nothing is written and the
+        result is ``InstantResult(..., ran=False)``. Sets a transaction-local
         ``lock_timeout`` of ``INSTANT_LOCK_TIMEOUT_MS`` and raises
         ``ConflictError`` if it fires.
         """
@@ -2166,6 +2168,20 @@ class AuctionBook:
                 [f"{INSTANT_LOCK_TIMEOUT_MS}ms"],
             )
             order = _lock_order(conn, order_id)
+            if order.state.status is OrderStatus.FILLED and not order.state.is_final:
+                # The minute's round matched the whole order between its hold
+                # and this step. Nothing is left to match. The order is ended
+                # all the same, so that work which comes back undelivered is
+                # closed and cannot rest in the book.
+                solo_now = _clock_timestamp(conn)
+                expired = _expire_order(conn, order, at=solo_now)
+                return InstantResult(
+                    round=None,
+                    grants=(),
+                    order=expired,
+                    self_match_blocked=(),
+                    ran=True,
+                )
             if order.state.status not in BOOK_STATUSES or order.state.open <= 0:
                 return InstantResult(
                     round=None,

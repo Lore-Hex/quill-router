@@ -312,19 +312,23 @@ Rules:
   pays its own limit. A buyer who waits pays the round's one price. The price
   choice lives in `clearing.solo_clearing_price` so it can be changed in one
   place.
-- **Order always ends.** An Instant order always ends in the solo round's
-  transaction and reads `expired` in the book and API, whether it matched
+- **Order always ends.** When the solo step runs, the Instant order ends in
+  its transaction and reads `expired` in the book and API, whether it matched
   whole, matched in part, or left everything unfilled. Ending even a
   whole-matched order as `expired` keeps anything from resting in the book or
-  reopening if a grant later fails to deliver or its lease lapses. Because only
-  an Instant order can be `expired` with nothing closed (`closed == 0`), the
-  console labels that case `"Filled"` while the stored status and API `status`
-  field stay `expired`. When the grade is halted, rounds are paused (or the
-  pause switch cannot be read), the order's deadline has passed,
-  `max_round_total` is exceeded, or no offer is usable, nothing trades and the
-  whole order ends `expired` with the same end state, hold release, and
-  `order_expired` event as a deadline expiry in a scheduled round. When the
-  solo round leaves the order final, the desk applies its hold release at once.
+  reopening if a grant later fails to deliver or its lease lapses. That
+  includes an order that the minute's round matched whole between the hold and
+  the solo step: the solo step matches nothing, writes no round, and ends the
+  order as `expired`. Because only an Instant order can be `expired` with
+  nothing closed (`closed == 0`), the console labels that case `"Filled"`
+  while the stored status and API `status` field stay `expired`. When the
+  grade is halted, rounds are paused (or the pause switch cannot be read), a
+  pegged order has no index level to price against, the order's deadline has
+  passed, `max_round_total` is exceeded, or no offer is usable, nothing trades
+  and the whole order ends `expired` with the same end state, hold release,
+  and `order_expired` event as a deadline expiry in a scheduled round. When
+  the solo round leaves the order final, the desk applies its hold release at
+  once. The cases in which the solo step does not run are under "Limits".
 - **Pause and verification.** Before calling `fill_instant`, the desk runs the
   same verification check (`require_verified`) as new-order placement and grant
   claims, so a replay with `"instant": true` cannot trade on an unverified,
@@ -357,10 +361,13 @@ wait briefly on shared rows, cannot deadlock, and cannot grant an offer's
 capacity twice. At the start of its transaction, `fill_instant` sets a
 transaction-local `lock_timeout` of 3 seconds (`INSTANT_LOCK_TIMEOUT_MS`, via
 `set_config('lock_timeout', ..., true)`). It does not change `run_round` or
-later transactions on the same connection. When the timeout fires,
+later transactions on the same connection. The limit applies to each lock
+wait, not to their sum: a wait for the order row followed by a wait for an
+offer row can take up to 3 seconds each. When the timeout fires,
 `fill_instant` rolls back and raises `ConflictError`, the desk logs
 `auction_desk.instant_failed` with `error_type=ConflictError`, and the order
-rests in `new`.
+rests as it was (`new`, or `partially_filled` if a round had matched part of
+it).
 
 **Limits.**
 
@@ -370,7 +377,20 @@ rests in `new`.
 - Only one solo round runs at a time per grade because each locks the grade's
   live offers.
 - The hold and the solo round are two transactions, so the minute's round can
-  land between them and fill the order at the round's price.
+  land between them and fill the order, in part or whole, at the round's
+  price. The solo step then works on what is left, and ends the order either
+  way.
+- The solo step does not run in three cases, and the order then rests for its
+  60 seconds like an ordinary order (a round can match it, and a round expires
+  it at its deadline): the step failed (`auction_desk.instant_failed`, for
+  example on the lock wait limit); the book stopped being verified between the
+  start of the registering call and the solo step
+  (`auction_desk.instant_skipped`); or the order is still `pending_new`.
+- The pause rule depends on the pause switch. If rounds are stopped without
+  writing the switch (the worker removed and the schedule paused by hand),
+  Instant orders still run solo rounds and trade while the book stays
+  verified, which is up to ten minutes after the last good run. After that new
+  orders are refused.
 - If a solo round and a scheduled round read the same microsecond, the
   scheduled round fails for that minute (`auction_clears_one_per_round`) and
   runs on the next minute (a solo round colliding with an existing clear

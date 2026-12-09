@@ -251,6 +251,18 @@ def _error_type_name(exc: BaseException) -> str:
     return type(exc).__name__
 
 
+def _instant_step_applies(order: Order) -> bool:
+    """An Instant order that the solo step still has to end.
+
+    It has open work to match, or the minute's round matched it whole before
+    the solo step and its work is still granted.
+    """
+    state = order.state
+    if state.status in BOOK_STATUSES and state.open > 0:
+        return True
+    return state.status is OrderStatus.FILLED and not state.is_final
+
+
 def _order_is_ended(order: Order) -> bool:
     return order.state.is_final or order.state.status in (
         OrderStatus.CANCELED,
@@ -473,7 +485,7 @@ class GatewayDesk:
                 if refreshed is not None:
                     order = refreshed
 
-        if instant and order.state.status in BOOK_STATUSES and order.state.open > 0:
+        if instant and _instant_step_applies(order):
             skip_solo = False
             expire_only = False
             if self._require_verified is not None:
