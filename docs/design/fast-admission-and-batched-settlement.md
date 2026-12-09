@@ -1438,7 +1438,10 @@ when Python is unreachable: the first durable point is Python's
     lookup checks. An owner's refund or release record carries the binding;
     a refund the drain log decides has no full record, so its winner takes
     the hold's, which the hold's row keeps from the first heartbeat record
-    or the hand-off (§4.8). A release's outcome is `released` in its
+    or the hand-off (§4.8), else the one its money fields state (`"boot"`,
+    as every refund states it). A winner with neither is recorded without
+    one, `boot` left out and the column NULL, which no boot matches. A
+    release's outcome is `released` in its
     winner, its record and every answer. Today's values are `settled`,
     `reaped_snapshot` and `refunded`. The enclave counts a loss from
     `already_settled` without `settled`, and from a lookup only for
