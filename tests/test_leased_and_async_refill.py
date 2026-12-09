@@ -762,13 +762,16 @@ def test_a_step_that_does_not_fit_ends_the_pass_and_only_a_workspace_that_did_no
     assert world.keys() == [_key("auth-refill"), _key("auth-other")]
 
 
+@pytest.mark.parametrize("spacing", [1.0, SETTING_TTL_SECONDS + 1])
 def test_a_poll_that_cannot_afford_its_disposition_keeps_its_workspace_in_front(
-    world: World, monkeypatch: pytest.MonkeyPatch,
+    world: World, monkeypatch: pytest.MonkeyPatch, spacing: float,
 ) -> None:
-    """Round 9: a workspace ahead spends its share every pass, and the pass
-    leaves a leased settle behind it reads for its authorization but not its
-    disposition. That poll finished nothing, so its workspace stays in front
-    and the next pass makes it first: it is checked, not starved."""
+    """Rounds 9 and 10: a workspace ahead spends its share every pass, and
+    the pass leaves a leased settle behind it reads for its authorization but
+    not its disposition. That poll finished nothing, so its workspace stays
+    in front and the next pass makes it first: it is checked, not starved.
+    With the passes further apart than the setting's copy lasts, each pass
+    reads the setting again, which is not a finished step either."""
     busy = [f"auth-busy-{n}" for n in range(1000)]
     world.accounts["ws-busy"] = _account(workspace_id="ws-busy")
     for authorization_id in busy:
@@ -784,10 +787,13 @@ def test_a_poll_that_cannot_afford_its_disposition_keeps_its_workspace_in_front(
     passes = 0
     while world.keys() != [_key("auth-refill")]:
         world.run()
-        world.clock += 1
+        world.clock += spacing
         passes += 1
         assert passes <= 3, (passes, world.count("disposition", "env-auth-refill"))
     assert world.count("disposition", "env-auth-refill") == 1
+    if spacing > SETTING_TTL_SECONDS:
+        # The setting was read again on every pass it was reached.
+        assert world.count("account", WORKSPACE) == passes
 
 
 def test_a_workspace_served_waits_behind_the_others(world: World, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -63,10 +63,12 @@ booked, then checks the workspace once:
    polled and still waiting goes to the back of its workspace's settles, so
    the next pass polls the ones not yet read first. A step past the
    workspace's share ends its turn; one past the pass's reads ends the pass.
-   A workspace that finished any step goes to the back, and one that
-   finished none stays in front, so the next pass gives it its reads first:
-   a poll that read the authorization and could not afford the disposition
-   finished nothing, and is made first again.
+   A workspace that finished a settle's step (a poll's verdict or a check)
+   goes to the back, and one that finished none stays in front, so the next
+   pass gives it its reads first: a poll that read the authorization and
+   could not afford the disposition finished nothing, and is made first
+   again. Reading the setting is not such a step, so a setting read again
+   each pass (its 30 s copy aged) never sends an unfinished poll back.
 
 Like today's in-process check on this surface, the work is in memory: a
 restart loses settles noted and not yet checked, and the workspace's next
@@ -228,7 +230,8 @@ class _Share:
     """What one workspace, or the unplaced settles, spent in this pass."""
 
     spent: int = 0
-    # A step finished: a setting read, a poll's verdict, a check.
+    # A settle's step finished: a poll's verdict or a check. A setting read
+    # is not one.
     finished: bool = False
 
 
@@ -478,7 +481,6 @@ class RefillFollowUps:
         setting = _Setting(enabled=_wants_refill(account), read_at=now)
         with self._lock:
             self._settings[workspace_id] = setting
-        share.finished = True
         return setting
 
     def _drop_noted_before(self, followed: _Followed, read_at: float, result: PassResult) -> None:
