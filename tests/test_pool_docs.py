@@ -336,17 +336,36 @@ def test_pool_docs_content_examples_wording_and_hygiene(
         '"confidential"',
         '"open"',
         "the default",
-        "whatever this field says",
+        "run only on confidential-compute routes that TrustedRouter has verified, "
+        "in the auction and after a missed deadline",
+        "a second auction for the same grade, with its own price each minute",
+        "any provider that already serves a model of the grade for TrustedRouter credits",
         "any provider of the alias",
         "no confidentiality promise",
+        'Thinking and reasoning settings are refused on "open" batches.',
         "HTTP 400",
     ):
         assert phrase in min_privacy_text, phrase
+    assert "whatever this field says" not in min_privacy_text
+    finish_within_text = _collapsed_text(field_rows[2].find_all("td")[1])
+    assert '"instant"' in finish_within_text
+    assert "Pool Instant" in finish_within_text
 
     # Key phrases across D4 c, d, e, f, g in collapsed text.
     main_text = _collapsed_text(main)
     for phrase in (
-        "In the auction every request runs on a confidential-compute route",
+        'In the auction every request runs on a confidential-compute route unless you choose "open"',
+        # Pool Instant: alone, at once, at the buyer's own max price.
+        "It is matched at once, alone, against the providers that have free capacity right now",
+        "No other buyer's order takes part.",
+        "You pay your own max price.",
+        "A buyer who waits with the others pays the round's one price, which is usually lower.",
+        "What is not matched runs at once at the ordinary price",
+        "(for Pool Instant, at your max price)",
+        # The list of a buyer's orders is on the account API host, not the inference host.
+        "GET https://trustedrouter.com/v1/pool/orders",
+        "open orders by default, newest first, or every order with ?status=all",
+        "An Instant order is almost never open, because it ends in the call that places it.",
         'defaults to "spot"',
         "trustedrouter/professional",
         "with confidential providers only unless",
@@ -685,6 +704,22 @@ def test_pool_providers_page_states_the_fee_and_the_rate_card(
     text = _collapsed_text(main)
     assert f"You keep {share} of what the buyer pays." in text
     assert f"Pool's fee of {fee} comes out of your side." in text
+    # Two auctions per grade, and what an Instant order pays.
+    assert "Pool has two auctions for each grade." in text
+    assert (
+        "The confidential one takes only models on a confidential-compute route that "
+        "TrustedRouter has verified, and serves every buyer."
+    ) in text
+    assert (
+        "The open one takes any model of the grade that you already serve for TrustedRouter "
+        'credits, and serves the buyers who chose "open".'
+    ) in text
+    assert "Pool runs only on confidential-compute routes" not in text
+    assert (
+        "A Pool Instant order is matched at once against the offers that have free capacity, "
+        "cheapest first, and pays its own max price for the work you take, which is at or "
+        "above the price you set."
+    ) in text
     assert (
         "The index is updated once a day from real usage on TrustedRouter at ordinary (spot) "
         "prices. Pool trades are left out, so Pool prices never move the index."

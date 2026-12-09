@@ -20,8 +20,9 @@ import requests
 from bs4 import BeautifulSoup, Tag
 
 from scripts.pricing.base import safe_exception_summary
-from scripts.pricing.catalog_pages import collect_text_pages
+from scripts.pricing.catalog_pages import collect_text_pages, lists_endpoint
 from trusted_router.pricing_approvals import approved_dated_price_transition
+from trusted_router.provider_contracts import DEEPINFRA_TTS_NATIVE
 from trusted_router.provider_lifecycle import MISTRAL_VOXTRAL_TTS_2603_RETIREMENT_AT
 
 HELD_FOR_REVIEW_HEADING = "Held for price review (last published prices kept):"
@@ -41,6 +42,31 @@ class MissingSpeechTariff(ValueError):
     """The price page no longer lists the model at all (not a malformed row)."""
 
 
+def parse_deepinfra_character_prices(raw: str) -> dict[str, int]:
+    rows = json.loads(raw, parse_float=Decimal)
+    if not isinstance(rows, list):
+        raise ValueError("Invalid DeepInfra speech inventory")
+    rates = {}
+    for mid, native in DEEPINFRA_TTS_NATIVE.items():
+        matches = [r for r in rows if isinstance(r, dict) and r.get("model_name") == native]
+        if len(matches) != 1:
+            raise MissingSpeechTariff("Missing or duplicate DeepInfra speech tariff")
+        row = matches[0]
+        price = row.get("pricing")
+        if (row.get("type") != "text-to-speech" or any(row.get(k) for k in ("private", "deprecated", "replaced_by"))
+                or not isinstance(price, dict) or price.get("type") != "input_character_length"
+                or any(price.get(k) for k in ("discount", "table"))):
+            raise ValueError("Unsupported DeepInfra speech unit or lifecycle")
+        value = price.get("cents_per_input_chars")
+        if type(value) not in (int, Decimal):
+            raise ValueError("Invalid DeepInfra character tariff")
+        micro_per_m = Decimal(value) * 10_000_000_000
+        if not micro_per_m.is_finite() or micro_per_m <= 0 or micro_per_m != micro_per_m.to_integral_value():
+            raise ValueError("Invalid DeepInfra character rate")
+        rates[mid] = int(micro_per_m)
+    return rates
+
+
 def parse_tinfoil_request_prices(raw: str) -> dict[str, int]:
     payload = json.loads(raw, parse_float=Decimal)
     rows = payload.get("data") if isinstance(payload, dict) else payload
@@ -55,7 +81,7 @@ def parse_tinfoil_request_prices(raw: str) -> dict[str, int]:
         pricing = row.get("pricing")
         if (
             model in prices or row.get("type") != "tts"
-            or row.get("endpoints") != ["/v1/audio/speech"]
+            or not lists_endpoint(row, "/v1/audio/speech")
             or not isinstance(pricing, dict)
             or pricing.get("inputTokenPricePer1M") != 0
             or pricing.get("outputTokenPricePer1M") != 0
@@ -78,8 +104,11 @@ def parse_elevenlabs_prices(html: str) -> dict[str, int]:
     prices = {}
     for name, models in (
         ("v3", ("eleven-v3",)),
+        ("v4", ("eleven-v4",)),
+        ("v4 Turbo", ("eleven-v4-turbo",)),
+        ("v3 Conversational", ("eleven-v3-conversational",)),
         ("v2 Multilingual", ("eleven-multilingual-v2",)),
-        ("Flash / Turbo", ("eleven-flash-v2.5", "eleven-turbo-v2.5")),
+        ("Flash / Turbo", ("eleven-flash-v2", "eleven-flash-v2.5", "eleven-turbo-v2.5")),
     ):
         rates = set()
         for heading in soup.find_all("h3", string=name):
@@ -412,6 +441,7 @@ def _character_source(model: str) -> Updates:
 
 def _sources(today: date) -> list[tuple[str, Callable[[], Updates]]]:
     return [
+        ("deepinfra", lambda: {"prices": parse_deepinfra_character_prices(_fetch_text("https://api.deepinfra.com/models/list"))}),
         ("mistral", lambda: _mistral_source(today)),
         ("xai", lambda: _character_source("x-ai/grok-voice-tts-1.0")),
         ("elevenlabs", lambda: {"prices": parse_elevenlabs_prices(_fetch_text(ELEVENLABS_URL))}),

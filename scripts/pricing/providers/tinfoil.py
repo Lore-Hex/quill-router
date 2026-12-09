@@ -28,8 +28,10 @@ from scripts.pricing.base import (
 from scripts.pricing.base import (
     fetch_catalog_json as fetch_json,
 )
+from scripts.pricing.catalog_pages import lists_endpoint
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.model_ids import mapped_or_canonical_model_id, remember_upstream_id
+from scripts.pricing.tinfoil_audio import VOXTRAL_HOLD, VOXTRAL_ID, token_prices
 from trusted_router.provider_lifecycle import provider_model_retired
 
 SLUG = "tinfoil"
@@ -273,6 +275,7 @@ def fetch() -> ProviderPricingResult:
     rows = payload.get("data") if isinstance(payload, dict) else payload
     if not isinstance(rows, list):
         raise RuntimeError("tinfoil: /v1/models returned unexpected shape")
+    voxtral_count = sum(isinstance(row, dict) and row.get("id") == VOXTRAL_ID for row in rows)
     prices: dict[str, ModelPrice] = {}
     discovered: dict[str, dict[str, Any]] = {}
     notes: list[str] = []
@@ -294,36 +297,34 @@ def fetch() -> ProviderPricingResult:
             model_id=or_id,
             upstream_id=native_id,
         )
-        pricing = row.get("pricing") or {}
-        if not isinstance(pricing, dict):
-            continue
-        # A token-only tariff cannot represent a per-request charge. Keep
-        # unsupported protocols visible to discovery without advertising a
-        # working route or leaking zero token prices into the price index.
-        request_micro = _microdollars_per_million(pricing.get("requestPrice", 0))
-        if (
-            native_id == "voxtral-small-24b" and row.get("type") == "audio"
-            and "/v1/chat/completions" in row.get("endpoints", [])
-            and request_micro == 0 and pricing.get("requestPrice") == 0
-        ):
-            input_micro = _microdollars_per_million(pricing.get("inputTokenPricePer1M"))
-            output_micro = _microdollars_per_million(pricing.get("outputTokenPricePer1M"))
-            if input_micro is None or output_micro is None or input_micro <= 0 or output_micro <= 0:
-                raise ValueError("Invalid Tinfoil audio token tariff")
-            prices[or_id] = ModelPrice(input_micro, output_micro)
+        if native_id == VOXTRAL_ID:
             discovered[or_id] = {
                 "id": or_id, "upstream_id": native_id,
                 "display_name": str(row.get("name") or native_id),
                 "model_type": "audio", "input_modalities": ["audio"],
                 "output_modalities": ["transcription"], "endpoints": ["audio/transcriptions"],
-                "routable": True, "billing_unit": "tokens",
-                "input_token_price_per_m": input_micro, "output_token_price_per_m": output_micro,
+                "billing_unit": "tokens",
             }
+            try:
+                if voxtral_count != 1:
+                    raise ValueError("Duplicate Tinfoil audio model")
+                tariff = token_prices(row)
+            except ValueError as exc:
+                discovered[or_id].update(routable=False, routable_reason=VOXTRAL_HOLD)
+                notes.append(f"held {native_id}: {exc}")
+            else:
+                prices[or_id] = ModelPrice(tariff["input"], tariff["output"])
+                discovered[or_id].update(routable=True, input_token_price_per_m=tariff["input"],
+                                         output_token_price_per_m=tariff["output"])
             continue
+        pricing = row.get("pricing") or {}
+        if not isinstance(pricing, dict):
+            continue
+        request_micro = _microdollars_per_million(pricing.get("requestPrice", 0))
         if (
             native_id == "whisper-large-v3-turbo"
             and row.get("type") == "audio"
-            and row.get("endpoints") == ["/v1/audio/transcriptions"]
+            and lists_endpoint(row, "/v1/audio/transcriptions")
             and request_micro is not None and request_micro > 0
             and pricing.get("inputTokenPricePer1M") == 0
             and pricing.get("outputTokenPricePer1M") == 0
@@ -340,7 +341,7 @@ def fetch() -> ProviderPricingResult:
         if (
             native_id in {"qwen3-tts", "voxtral-tts"}
             and row.get("type") == "tts"
-            and row.get("endpoints") == ["/v1/audio/speech"]
+            and lists_endpoint(row, "/v1/audio/speech")
             and request_micro is not None and request_micro > 0
             and pricing.get("inputTokenPricePer1M") == 0
             and pricing.get("outputTokenPricePer1M") == 0
@@ -430,6 +431,18 @@ def fetch() -> ProviderPricingResult:
 
 
 def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
+    holds = {} if _DEEPSEEK_1017_ID in _DISCOVERED_MANIFEST_ROWS else {
+        _DEEPSEEK_1017_ID: "upstream-revision-unconfirmed",
+    }
+    # A mass-prune guard may keep previously healthy rows, but it must not
+    # reactivate an explicit media route with an unbillable tariff.
+    voxtral = _NATIVE_TO_OR_ID[VOXTRAL_ID]
+    invalid_tariff = _DISCOVERED_MANIFEST_ROWS.get(voxtral, {}).get("routable_reason") == VOXTRAL_HOLD
+    if invalid_tariff and MANIFEST_PATH.exists():
+        old_rows = json.loads(MANIFEST_PATH.read_text())["models"]
+        if any(isinstance(r, dict) and r.get("id") == voxtral and r.get("routable") is not False
+               for r in old_rows):
+            holds[voxtral] = VOXTRAL_HOLD
     return write_discovered_chat_manifest(
         result,
         manifest_path=MANIFEST_PATH,
@@ -437,6 +450,6 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         source_url=URL,
         # Do not let tombstone grace periods keep a dated route callable after
         # its stable upstream ID stops identifying the promised revision.
-        operator_hold_reasons={_DEEPSEEK_1017_ID: "upstream-revision-unconfirmed"}
-        if _DEEPSEEK_1017_ID not in _DISCOVERED_MANIFEST_ROWS else None,
+        operator_hold_reasons=holds,
+        confirmed_disabled_ids={voxtral} if invalid_tariff else (),
     )

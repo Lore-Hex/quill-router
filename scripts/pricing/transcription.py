@@ -13,10 +13,11 @@ import requests
 from bs4 import BeautifulSoup
 
 from scripts.pricing.base import safe_exception_summary
-from scripts.pricing.catalog_pages import collect_text_pages
+from scripts.pricing.catalog_pages import collect_text_pages, lists_endpoint
 from scripts.pricing.currency import ECB_FX_URL, eur_microdollars_per_million, usd_per_eur
 from scripts.pricing.deepinfra_native import tariff as deepinfra_tariff
 from scripts.pricing.mistral_media import audio_input_rate
+from scripts.pricing.tinfoil_audio import VOXTRAL_ID, token_prices
 from trusted_router.transcription import DEEPINFRA_AUDIO, TRANSCRIPTION_MODELS
 
 SNAPSHOT = Path(__file__).resolve().parents[2] / "src/trusted_router/data/transcription_pricing.json"
@@ -36,23 +37,10 @@ def parse_token_prices(raw: str) -> dict[str, int]:
     rows = payload.get("data") if isinstance(payload, dict) else payload
     if not isinstance(rows, list):
         raise ValueError("Invalid Tinfoil model list")
-    matches = [row for row in rows if isinstance(row, dict) and row.get("id") == "voxtral-small-24b"]
+    matches = [row for row in rows if isinstance(row, dict) and row.get("id") == VOXTRAL_ID]
     if len(matches) != 1:
         raise ValueError("Missing or duplicate Tinfoil audio model")
-    row = matches[0]
-    price = row["pricing"]
-    if row.get("type") != "audio" or "/v1/chat/completions" not in row.get("endpoints", []) or price.get("requestPrice") != 0:
-        raise ValueError("Changed Tinfoil audio token contract")
-    result = {}
-    for kind, field in (("input", "inputTokenPricePer1M"), ("output", "outputTokenPricePer1M")):
-        amount = price[field]
-        if isinstance(amount, bool) or not isinstance(amount, (int, Decimal)):
-            raise ValueError("Invalid audio token price")
-        micro = Decimal(amount) * 1_000_000
-        if not micro.is_finite() or micro <= 0 or micro != micro.to_integral_value():
-            raise ValueError("Invalid audio token price")
-        result[kind] = int(micro)
-    return result
+    return token_prices(matches[0])
 
 
 def parse_price(model: str, raw: str, *, usd_eur_rate: Decimal | None = None) -> int:
@@ -96,7 +84,7 @@ def parse_price(model: str, raw: str, *, usd_eur_rate: Decimal | None = None) ->
             raise ValueError("Missing or duplicate Tinfoil transcription model")
         row = matches[0]
         pricing = row["pricing"]
-        if row.get("type") != "audio" or row.get("endpoints") != ["/v1/audio/transcriptions"] or pricing.get("inputTokenPricePer1M") != 0 or pricing.get("outputTokenPricePer1M") != 0:
+        if row.get("type") != "audio" or not lists_endpoint(row, "/v1/audio/transcriptions") or pricing.get("inputTokenPricePer1M") != 0 or pricing.get("outputTokenPricePer1M") != 0:
             raise ValueError("Changed Tinfoil transcription contract")
         amount = pricing["requestPrice"]
         if isinstance(amount, bool) or not isinstance(amount, (int, Decimal)):

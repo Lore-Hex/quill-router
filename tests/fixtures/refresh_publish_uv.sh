@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Offline uv double for the publication step. Its one uv command is the
-# reproduction of a failed snapshot CI run (scripts/pricing/quarantine.py
+# Offline uv double for the publication step. Its uv commands are the
+# model-change check of a carried snapshot (below) and the reproduction of a failed snapshot CI run (scripts/pricing/quarantine.py
 # reproduce), answered by the scenario's `reproduce`: "fails" (exit 0,
 # reproduced), "passes" (exit 3, the default: a flake), "timeout" (exit 124,
 # as timeout(1) reports a run it stopped) or "error" (exit 1).
@@ -8,6 +8,28 @@
 set -euo pipefail
 source "${TMPDIR}/record-event.sh"
 record_event uv "$@"
+
+# The model-change check of a carried snapshot (scenario `model_changes`:
+# "passes", the default, "fails" or "timeout"): run in a checkout of the
+# carried commit, a child of main's head, with that checkout's own package.
+if [ "$#" -eq 4 ] && [ "$1 $2" = "run python" ] && [ "$4" = --check ] && \
+   [ "${3##*/tree/}" = scripts/update_model_changes.py ]; then
+  tree=${3%/scripts/update_model_changes.py}
+  if [ "${PYTHONPATH:-}" != "${tree}/src" ]; then
+    echo "model-change check without its checkout's package" >&2
+    exit 1
+  fi
+  if [ "$(git -C "${tree}" rev-parse HEAD^)" != "$(git rev-parse origin/main)" ] || \
+     [ "$(cat "${tree}/src/trusted_router/data/openrouter_snapshot.json")" != '{"generated": true}' ]; then
+    echo "model-change check on something other than the carried snapshot" >&2
+    exit 1
+  fi
+  case "$(jq -r '.model_changes // "passes"' "${TMPDIR}/scenario.json")" in
+    passes) exit 0 ;;
+    timeout) exit 124 ;;
+    *) exit 1 ;;
+  esac
+fi
 
 expected=(run python -m scripts.pricing.quarantine reproduce
           --repo "${GITHUB_REPOSITORY}" --ci-run)

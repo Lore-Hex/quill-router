@@ -498,11 +498,12 @@ def test_a_run_on_other_manifests_does_not_read_this_checkouts_catalog(
 
 
 def test_the_served_routes_are_the_ones_route_health_probes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from trusted_router import probed_routes
     from trusted_router.synthetic import route_health
 
-    monkeypatch.setattr(route_health, "rotation_candidates", lambda: {
-        "acme": ["vendor/a", "vendor/b"], "other": ["vendor/a"], "empty": [],
-    })
+    candidates = {"acme": ["vendor/a", "vendor/b"], "other": ["vendor/a"], "empty": []}
+    monkeypatch.setattr(probed_routes, "rotation_candidates", lambda: candidates)
+    monkeypatch.setattr(route_health, "rotation_candidates", lambda: candidates)
 
     assert route_health.probed_routes() == {("acme", "vendor/a"), ("acme", "vendor/b"), ("other", "vendor/a")}
     assert step.served_routes() == route_health.probed_routes()

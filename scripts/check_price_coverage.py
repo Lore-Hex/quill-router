@@ -58,6 +58,7 @@ from scripts.pricing.providers import (
     decart,
     deepinfra,
     digitalocean,
+    doubleword,
     fal,
     featherless,
     greenference,
@@ -552,6 +553,7 @@ _DISCOVERABLE_MANIFEST_PROVIDERS_BASE: tuple[
 # available to the hourly refresh workflow, so a missing workflow secret is a
 # deployment error, not an intentionally skipped discovery check.
 _CI_DIRECT_OPENAI_DISCOVERY_MODULES = (
+    doubleword,
     lyber,
     abliteration,
     coralbricks,
@@ -860,6 +862,8 @@ _STANDARD_GEMINI_TEXT_ID_RE = re.compile(r"^google/gemini-\d+(?:\.\d+)?-(?:pro|f
 
 
 def _required_discovery_model(slug: str, model_id: str) -> bool:
+    if slug == "doubleword":
+        return model_id == doubleword.MODEL_ID
     if slug == "lyber":
         return model_id.startswith("lyber/")
     if slug == "google-ai-studio":

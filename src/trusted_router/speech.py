@@ -9,6 +9,7 @@ from pathlib import Path
 
 from trusted_router.money import format_money_precise
 from trusted_router.pricing import customer_fixed_price_microdollars
+from trusted_router.provider_contracts import DEEPINFRA_TTS_NATIVE
 
 
 @dataclass(frozen=True)
@@ -30,7 +31,7 @@ class SpeechModel:
 
     @property
     def default_response_format(self) -> str | None:
-        default = "wav" if self.provider == "tinfoil" else "pcm"
+        default = "wav" if self.provider in {"tinfoil", "deepinfra"} else "pcm"
         return default if default in self.formats else None
 
     @property
@@ -148,6 +149,11 @@ SPEECH_MODELS = {
         ),
     )
 }
+for _id, _native in DEEPINFRA_TTS_NATIVE.items():
+    SPEECH_MODELS[_id] = SpeechModel(
+        _id, _native.split("/")[1], "deepinfra", _native, _PRICES[_id],
+        ("default",), ("wav",), 256, 1, 1, "https://api.deepinfra.com/models/list",
+    )
 for _model in ("gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"):
     _id = "google/" + _model
     SPEECH_MODELS[_id] = SpeechModel(
@@ -168,6 +174,10 @@ for _model in ("gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"):
 
 for _slug, _native, _limit in (
     ("eleven-v3", "eleven_v3", 5000),
+    ("eleven-v4", "eleven_v4", 10000),
+    ("eleven-v4-turbo", "eleven_v4_turbo", 5000),
+    ("eleven-v3-conversational", "eleven_v3_conversational", 5000),
+    ("eleven-flash-v2", "eleven_flash_v2", 30000),
     ("eleven-multilingual-v2", "eleven_multilingual_v2", 10000),
     ("eleven-flash-v2.5", "eleven_flash_v2_5", 40000),
     ("eleven-turbo-v2.5", "eleven_turbo_v2_5", 40000),

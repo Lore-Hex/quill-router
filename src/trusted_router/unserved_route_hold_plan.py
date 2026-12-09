@@ -260,7 +260,7 @@ def plan_unserved_route_holds(
     retirement is not a route (see _live).
 
     ``served`` is every route the provider serves on our own key and the
-    route probes watch (route_health.probed_routes), as (manifest stem, model
+    route probes watch (probed_routes.probed_routes), as (manifest stem, model
     id). Only those can be held, and the per-provider limits count only
     those: a manifest lists many rows the catalog never serves, and counting
     them let "half of the provider" cover every route it does serve. ``None``
