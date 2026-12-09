@@ -221,6 +221,8 @@ class TickFence(Protocol):
 
     def require_verified(self) -> None: ...
 
+    def paused(self) -> bool: ...
+
 
 class FenceOutcome(StrEnum):
     """What one check found."""

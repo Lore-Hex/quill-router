@@ -71,6 +71,8 @@ class OnDeadline(StrEnum):
 
 # Statuses whose open quantity the auction may fill.
 BOOK_STATUSES = frozenset({OrderStatus.NEW, OrderStatus.PARTIALLY_FILLED})
+# Statuses of an order that can still be filled: in the book or waiting for its hold.
+OPEN_ORDER_STATUSES = BOOK_STATUSES | {OrderStatus.PENDING_NEW}
 _WORKING = BOOK_STATUSES | {OrderStatus.FILLED}
 _ENDED = frozenset({OrderStatus.CANCELED, OrderStatus.EXPIRED})
 
