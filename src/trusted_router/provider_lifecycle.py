@@ -220,6 +220,8 @@ NOVITA_MINIMAX_M27_RETIREMENT_AT = datetime(2026, 12, 10, 0, 0, tzinfo=UTC)
 ARCEE_TRINITY_LARGE_THINKING_RETIREMENT_AT = datetime(2026, 10, 26, 0, 0, tzinfo=UTC)
 ALIBABA_OCTOBER_2026_RETIREMENT_AT = datetime(2026, 10, 9, 16, 0, tzinfo=UTC)
 AZURE_COMMAND_A_PLUS_RETIREMENT_AT = datetime(2026, 10, 16, 0, 0, tzinfo=UTC)
+# Foundry's Cohere-command-a: 15 Feb 2027 (date only, so 00:00 UTC).
+AZURE_COMMAND_A_RETIREMENT_AT = datetime(2027, 2, 15, 0, 0, tzinfo=UTC)
 WANDB_OCTOBER_2026_RETIREMENT_AT = datetime(2026, 10, 5, 0, 0, tzinfo=UTC)
 NSCALE_NOVEMBER_2026_RETIREMENT_AT = datetime(2026, 11, 2, 0, 0, tzinfo=UTC)
 # https://docs.nscale.com/docs/ai-services/models (read 2026-11-16): "These
@@ -707,6 +709,19 @@ _RETIREMENTS = (
             "Cohere-command-a-plus-05-2026", "cohere-command-a-plus-05-2026",
         }),
         effective_at=AZURE_COMMAND_A_PLUS_RETIREMENT_AT,
+    ),
+    # Microsoft's December 8 notice retires Foundry's Cohere-command-a on 15
+    # February 2027 (date only, so 00:00 UTC): existing deployments stop working,
+    # which includes customers' own (BYOK). It is deprecated but still served
+    # from 15 December 2026, so nothing changes here before the retirement. No
+    # replacement is quoted: the notice names none, Microsoft's published
+    # Command A Plus options need managed compute, and TR routes no other
+    # Command A (Cohere's own Command R models are an older generation).
+    _Retirement(
+        provider="azure",
+        model_ids=frozenset({"cohere/command-a"}),
+        upstream_ids=frozenset({"Cohere-command-a", "cohere-command-a"}),
+        effective_at=AZURE_COMMAND_A_RETIREMENT_AT,
     ),
     # Account-scoped ARM model catalog, Microsoft-Decision-1 version 1,
     # deprecation.inference, verified 2026-10-12. Do not silently upgrade.
