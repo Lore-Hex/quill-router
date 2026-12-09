@@ -380,6 +380,11 @@ func (p *Pending) readStaged(ctx context.Context, winners []winnerWork) (bool, e
 		w := &winners[i]
 		w.boot = w.work.Boot
 		if !w.staged() {
+			if len(w.boot) == 0 {
+				// A drain-log refund of a hold the auditor never saw: only
+				// its money fields state the boot.
+				w.boot = bootOf(w.work.Money)
+			}
 			continue
 		}
 		k := key{w.AuthorizationID, string(w.work.Digest)}
@@ -430,8 +435,8 @@ func bootOf(body []byte) []byte {
 // a reap's staged full record is read first, for its records and its boot
 // binding, which a refund's or a release's work carries itself: the pack's
 // in as few reads as readBatch allows. A winner with no boot binding is told
-// and has its records written without one. Then every
-// outcome is published, so a record written can be rebuilt from the topic's
+// and has its records written without one. Then every outcome
+// is published, so a record written can be rebuilt from the topic's
 // export once the pack is gone; once every one is acknowledged the records
 // are written, in batches; once every one is written the pack is marked
 // done; and then its winners' staged records are dropped, in batches too.

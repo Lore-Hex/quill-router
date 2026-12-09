@@ -1057,6 +1057,52 @@ func TestAPackIsFirstSeenWhenItsPageIsRead(t *testing.T) {
 	}
 }
 
+// TestARefundsBootBinding: a refund's records state the boot its work does,
+// else the one its money fields do, as the control plane and the edge write
+// it; one with neither is told, and holds up no other winner.
+func TestARefundsBootBinding(t *testing.T) {
+	money := func(m string) []byte { return encoded(Work{V: 1, Money: []byte(m), Cause: "unreachable"}) }
+	stated := `{"boot":"Ym9vdC1k","charge":0,"estimate":100}`
+	pack := store.Pack{CommitVersion: 4, Winners: []store.Winner{
+		{AuthorizationID: "work", Kind: "refund", FromDrain: true,
+			Work: encoded(Work{V: 1, Boot: boot, Money: []byte(stated)})},
+		{AuthorizationID: "money", Kind: "refund", FromDrain: true, Work: money(stated)},
+		{AuthorizationID: "neither", Kind: "refund", FromDrain: true, Work: money(`{"charge":0,"estimate":100}`)},
+		{AuthorizationID: "empty", Kind: "refund", FromDrain: true, Work: money(`{"boot":"","charge":0}`)},
+		{AuthorizationID: "unreadable", Kind: "refund", FromDrain: true, Work: money(`{"boot":7}`)},
+		{AuthorizationID: "release", Kind: "release", Work: encoded(Work{V: 1, Boot: boot})}}}
+	want := map[string][]byte{"work": boot, "money": []byte("boot-d"), "release": boot}
+	var events, alerts []string
+	s := &fakePending{events: &events, staged: true}
+	topic := &fakeTopic{events: &events, failAuth: map[string]bool{}}
+	p, err := NewPending(PendingConfig{Store: s, Records: topic, Every: time.Hour, Limit: 1, Wait: time.Second,
+		Alert: func(auth, what string) { alerts = append(alerts, auth+": "+what) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done, err := p.Do(context.Background(), store.LeaseRef{Workspace: "ws", LeaseID: "l"}, pack); !done || err != nil {
+		t.Fatalf("done %v, %v", done, err)
+	}
+	told := []string{"neither: " + AlertNoBootBinding, "empty: " + AlertNoBootBinding, "unreadable: " + AlertNoBootBinding}
+	if !slices.Equal(alerts, told) {
+		t.Fatalf("told %v, want %v", alerts, told)
+	}
+	if len(topic.data) != len(pack.Winners) || len(s.written) != 1 || len(s.written[0]) != len(pack.Winners) {
+		t.Fatalf("published %d, wrote %d batches", len(topic.data), len(s.written))
+	}
+	for i, w := range pack.Winners {
+		var out OutcomeRecord
+		if err := json.Unmarshal(topic.data[i], &out); err != nil || !bytes.Equal(out.Boot, want[w.AuthorizationID]) {
+			t.Fatalf("%s: the outcome %+v %v, want the boot binding %q", w.AuthorizationID, out, err,
+				want[w.AuthorizationID])
+		}
+		if r := s.written[0][i]; r.AuthorizationID != w.AuthorizationID ||
+			!bytes.Equal(r.BootBinding, want[w.AuthorizationID]) {
+			t.Fatalf("%s: the record %+v, want the boot binding %q", w.AuthorizationID, r, want[w.AuthorizationID])
+		}
+	}
+}
+
 // TestAReapsWorkReadsNoBootBindingFromABasis: a pack of one reap winner
 // whose staged full record states no boot binding is told, and its outcome
 // and its records state none, whatever the record's basis, the gateway's,

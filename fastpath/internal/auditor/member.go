@@ -100,9 +100,8 @@ type Lease struct {
 // acknowledged record again. A settle's or a reap's full record is the
 // staged one with Digest; a refund or a release writes a disposition record
 // with Boot, an owner's from its record and a drain-log refund's from its
-// hold's row, else from its own money fields; a reap charged the snapshot of
-// the heartbeat record with SnapshotSeq; a drain-log row's Money and Cause are
-// its own.
+// hold's row; a reap charged the snapshot of the heartbeat record with
+// SnapshotSeq; a drain-log row's Money and Cause are its own.
 type Work struct {
 	V           int    `json:"v"`
 	Estimate    int64  `json:"est"`
@@ -446,18 +445,12 @@ func (l *Lease) ApplyRow(row store.DrainRow) error {
 	if row.SnapshotOwnerSeq.Valid {
 		work.SnapshotSeq = row.SnapshotOwnerSeq.Int64
 	}
-	if row.Kind == "refund" {
+	if h := l.holds[row.AuthorizationID]; h != nil && row.Kind == "refund" {
 		// A refund has no full record to read a boot binding from: its
 		// disposition record states the hold's (§4.9), which the owner's
 		// refund record would carry, and the hold's row keeps the owner's
 		// statement of it, from the first heartbeat record or the hand-off.
-		// A hold with neither has no row: the refund's money fields state it.
-		if h := l.holds[row.AuthorizationID]; h != nil {
-			work.Boot = h.row.Boot
-		}
-		if len(work.Boot) == 0 {
-			work.Boot = bootOf(row.Money)
-		}
+		work.Boot = h.row.Boot
 	}
 	l.winners[row.AuthorizationID] = true
 	l.won = append(l.won, store.Winner{AuthorizationID: row.AuthorizationID, Kind: row.Kind, Charge: row.Charge,
