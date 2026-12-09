@@ -65,10 +65,10 @@ def test_recraft_conflicting_duplicate_prices_are_rejected():
         recraft._parse_pricing(html + html.replace("$0.035", "$0.05"))
 
 
-def test_recraft_family_tables_price_the_same_eight_raster_variants():
+def test_recraft_family_tables_preserve_old_prices_and_price_flash_v2():
     current = (FIXTURES / "recraft_family_tables.html").read_text()
     previous = (FIXTURES / "recraft_raster_columns.html").read_text()
-    assert recraft._parse_pricing(current) == recraft._parse_pricing(previous)
+    assert recraft._parse_pricing(current) == {**recraft._parse_pricing(previous), "recraft/recraft-v4.1-flash-v2": 7_000}
 
 
 @pytest.mark.parametrize("before,after", [

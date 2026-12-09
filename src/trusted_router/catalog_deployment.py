@@ -13,6 +13,7 @@ from trusted_router.provider_contracts import (
     DEEPINFRA_ADDITIONAL_AUDIO,
     MISTRAL_TYPED_MODELS,
     QCP_1044_GCP_ROUTES,
+    QCP_1066_ASR_ROUTES,
     TINFOIL_INKLING_SMALL,
     maple_managed_endpoint,
     provider_model_available_from_gateway_region,
@@ -52,6 +53,16 @@ def unavailable_gateway_routes() -> frozenset[tuple[str, str]]:
     })
 
 
+_QUALIFIED_IMAGE_ORIGINS = {
+    ("krea", "krea/krea-2-large"): "krea/krea-2/large",
+    ("krea", "krea/krea-2-medium-turbo"): "krea/krea-2/medium-turbo",
+    ("recraft", "recraft/recraft-v4.1-flash-v2"): "recraftv4_1_flash_v2",
+    ("byteplus", "bytedance-seed/seedream-4.5"): "seedream-4-5-251128",
+    ("byteplus", "bytedance-seed/seedream-5-0-flash"): "dola-seedream-5-0-flash-260915",
+    ("byteplus", "bytedance-seed/seedream-5-0-pro"): "dola-seedream-5-0-pro-260628",
+}
+
+
 def _runtime_catalog_available(endpoint: ModelEndpoint, control_plane_region: str) -> bool:
     if endpoint.provider == "grok" and endpoint.model_id == XAI_IMAGINE_2:
         if endpoint.usage_type != "Credits" or endpoint.upstream_id != "grok-imagine-image-2.0":
@@ -59,6 +70,9 @@ def _runtime_catalog_available(endpoint: ModelEndpoint, control_plane_region: st
     if endpoint.provider == "alibaba" and endpoint.model_id in ALIBABA_IMAGES:
         if endpoint.usage_type != "Credits" or endpoint.upstream_id != ALIBABA_IMAGES[endpoint.model_id][0]:
             return False
+    native = _QUALIFIED_IMAGE_ORIGINS.get((endpoint.provider, endpoint.model_id))
+    if native is not None and (endpoint.usage_type != "Credits" or endpoint.upstream_id != native):
+        return False
     if endpoint.provider == "cohere" and endpoint.model_id.removeprefix("cohere/") in COHERE_COMMAND_NATIVE:
         if endpoint.usage_type != "Credits" or endpoint.model_id.removeprefix("cohere/") != endpoint.upstream_id:
             return False
@@ -106,13 +120,14 @@ def apply_gateway_admission_holds(
         google_decision = (endpoint.provider, endpoint.model_id) == ("google-ai-studio", "google/gemini-decision-1")
         mistral_typed = endpoint.provider == "mistral" and endpoint.model_id in MISTRAL_TYPED_MODELS
         tinfoil_inkling = (endpoint.provider, endpoint.model_id) == ("tinfoil", TINFOIL_INKLING_SMALL)
-        gcp_1044 = (endpoint.provider, endpoint.model_id) in QCP_1044_GCP_ROUTES
-        xai_image = (endpoint.provider, endpoint.model_id) == ("grok", XAI_IMAGINE_2)
+        route = (endpoint.provider, endpoint.model_id)
+        gcp_native = route in QCP_1044_GCP_ROUTES or route in QCP_1066_ASR_ROUTES
         alibaba_image = endpoint.provider == "alibaba" and endpoint.model_id in ALIBABA_IMAGES
         deepinfra_audio = endpoint.provider == "deepinfra" and endpoint.model_id in DEEPINFRA_ADDITIONAL_AUDIO
+        xai_image = route == ("grok", XAI_IMAGINE_2)
         runtime_unavailable = (
-            (endpoint.provider == "maple" or bedrock_runtime or google_decision or tinfoil_inkling
-             or mistral_typed or gcp_1044 or alibaba_image or deepinfra_audio or xai_image)
+            (endpoint.provider == "maple" or bedrock_runtime or google_decision or tinfoil_inkling or xai_image
+             or mistral_typed or gcp_native or alibaba_image or deepinfra_audio)
             and not _runtime_catalog_available(endpoint, region)
         )
         mantle_unavailable = endpoint.provider == "amazon-bedrock" and not bedrock_runtime and legacy_bedrock_unavailable

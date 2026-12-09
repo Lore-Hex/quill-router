@@ -5,7 +5,7 @@ import json
 import re
 from copy import deepcopy
 from datetime import UTC, date, datetime
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +44,37 @@ def parse_token_prices(raw: str) -> dict[str, int]:
 
 
 def parse_price(model: str, raw: str, *, usd_eur_rate: Decimal | None = None) -> int:
+    if model == "nvidia/parakeet-tdt-0.6b-v3":
+        rows = [[cell.strip() for cell in line.strip().strip("|").split("|")]
+                for line in raw.replace(r"\$", "$").splitlines() if line.startswith("|")]
+        tariffs = [r[4] for r in rows if len(r) == 5 and r[1] == "Speech-to-Text" and r[3] == model]
+        match = re.fullmatch(r"\$(\d+(?:\.\d+)?) per audio min \(standard\), \$\d+(?:\.\d+)? per audio min \(realtime\)", tariffs[0]) if len(tariffs) == 1 else None
+        if match is None:
+            raise MissingTranscriptionTariff("Missing explicit Together batch tariff")
+        micro = Decimal(match[1]) * 1_000_000
+        if micro <= 0 or micro != micro.to_integral_value():
+            raise ValueError("Invalid Together batch tariff")
+        return int(micro)
+    if model in {"elevenlabs/scribe-v2", "elevenlabs/scribe-v2-medical"}:
+        title = "Scribe v2 Medical" if model.endswith("-medical") else "Scribe v2"
+        rates = set()
+        for heading in BeautifulSoup(raw, "html.parser").find_all("h3", string=title):
+            for parent in heading.parents:
+                text = parent.get_text(" ", strip=True)
+                if "Price per hour" not in text:
+                    continue
+                values = re.findall(r"\$(\d+(?:\.\d+)?)", text)
+                if len(values) != 1 or "Speech to Text" not in text:
+                    raise ValueError("Ambiguous ElevenLabs batch tariff")
+                rates.add(Decimal(values[0]))
+                break
+        if len(rates) != 1:
+            raise MissingTranscriptionTariff("Missing ElevenLabs batch tariff")
+        # Snap the hourly rate once to the ledger's integer microdollars/minute.
+        per_min = (rates.pop() * 1_000_000 / 60).to_integral_value(rounding=ROUND_HALF_UP)
+        if per_min <= 0:
+            raise ValueError("Invalid ElevenLabs batch tariff")
+        return int(per_min)
     if model in DEEPINFRA_AUDIO:
         rows = json.loads(raw, parse_float=Decimal)
         if not isinstance(rows, list):
