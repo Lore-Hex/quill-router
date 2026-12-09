@@ -272,8 +272,10 @@
   .models-filter-search>.models-filter-label{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
   .models-search-box{min-height:44px;font-size:16px}
   .models-search-icon{display:block;flex:none;color:var(--mt-ink-2)}
-  .models-filters-open{all:unset;box-sizing:border-box;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:48px;min-width:128px;padding:0 24px;border:1px solid var(--mt-ink);background:var(--mt-box);font:500 16px/1 var(--mt-sans);color:var(--mt-ink);touch-action:manipulation}
+  .models-filters-open{all:unset;box-sizing:border-box;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:8px;height:44px;margin-left:auto;padding:0 16px;flex:none;border:1px solid var(--mt-ink);background:var(--mt-box);font:500 16px/1 var(--mt-sans);color:var(--mt-ink);touch-action:manipulation}
   .models-filters-open:focus-visible,.models-sheet-close:focus-visible,.models-sheet-foot button:focus-visible{outline:1px solid var(--tr-color-focus);outline-offset:2px}
+  .models-filters-icon{flex:none}
+  .models-filters-icon circle{fill:var(--mt-box)}
   .models-filters-n{display:inline-grid;place-items:center;min-width:20px;height:20px;padding:0 5px;box-sizing:border-box;background:var(--mt-ink);color:var(--mt-box);font:600 12px/1 var(--mt-mono)}
   .models-filters-n[hidden]{display:none}
 
@@ -342,10 +344,14 @@
 :root[data-brand] .models-table-explorer .models-tools-links a{display:table;margin:0 0 12px;padding:0;border:0;box-shadow:none;background:none;font-size:16px;text-decoration:underline;text-decoration-color:var(--mt-rule);text-decoration-thickness:1px;text-underline-offset:6px}
 :root[data-brand] .models-table-explorer .models-tools-links a:hover{text-decoration-color:currentColor}
 @media (max-width:600px){
-  :root[data-brand] .models-table-explorer .models-tools{margin-top:48px}
-  :root[data-brand] .models-table-explorer .models-tools-links{grid-template-columns:minmax(0,1fr);gap:24px}
-  :root[data-brand] .models-table-explorer .models-tools-links a{margin-left:12px}
-  :root[data-brand] .models-table-explorer .models-dev-notes{margin-top:40px}
+  :root[data-brand] .models-table-explorer .models-tools{margin-top:32px;margin-bottom:0}
+  :root[data-brand] .models-table-explorer .models-tools-links{grid-template-columns:minmax(0,1fr);gap:20px}
+  :root[data-brand] .models-table-explorer .models-tools-links a{margin-bottom:8px}
+  :root[data-brand] .models-table-explorer .models-dev-notes{margin-top:32px}
+  main.wrap:has(>.models-table-explorer){padding-bottom:40px}
+  /* Phones: the row holds the count and Filters only; Clear lives in the filters panel and the number on Filters shows what is on. */
+  .models-status .model-clear-button{display:none}
+  .models-status .models-kind-count{white-space:nowrap}
 }
 /* Show more: dark border like the cards and Filters (the theme's grey secondary border is for standalone buttons). Fits its label on wide screens, full width only on phones. */
 :root[data-brand] .models-table-explorer .model-show-more-wrap .btn:not([hidden]){min-height:48px;padding:0 28px;border:1px solid var(--mt-ink);font-size:16px}
