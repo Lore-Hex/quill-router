@@ -95,8 +95,8 @@ FROZEN_GATEWAY = _load_frozen()
 
 # Independent reference: the measured gateway's table, verbatim, not the
 # control-plane implementation. A catalog refresh may not extend this ceiling.
-_GATEWAY_TABLE = (FROZEN.parent / "confidential_routes_5c72a18e.go.txt").read_bytes()
-assert hashlib.sha256(_GATEWAY_TABLE).hexdigest() == "2f3afe4b99b1ab7d7da033d92175cdeaebfbfbf99e948b2a5dea72f836177783"
+_GATEWAY_TABLE = (FROZEN.parent / "confidential_routes_05833d33.go.txt").read_bytes()
+assert hashlib.sha256(_GATEWAY_TABLE).hexdigest() == "bdb3392de0ba06f55030f945c0e0f6580da848ec8d5963e2d1595a192a28879b"
 _PRIVATE_IDENTITIES = {
     (provider, model, upstream, usage)
     for provider, model, upstream, byok in re.findall(
@@ -400,6 +400,8 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
                     ("cloudflare-workers-ai", "cloudflare/clairic"),
                     # Release c50fb9d5: these exact new identities are GCP-only.
                     ("tinfoil", "thinkingmachines/inkling-2-small"),
+                    # QCP #1092: Tinfoil's Qwen3 embedding identity, GCP fleet only.
+                    ("tinfoil", "qwen/qwen3-embedding-0.6b-tinfoil"),
                     ("mistral", "mistralai/codestral-embed"),
                     ("mistral", "mistralai/mistral-embed"),
                     ("mistral", "mistralai/voxtral-mini-tts-3"),

@@ -503,6 +503,7 @@ def test_gateway_regions_agree_with_the_provider_contract(live, settings) -> Non
             endpoint.provider in {"amazon-bedrock", "maple", "lyber", "doubleword"}
             or (endpoint.provider, endpoint.model_id) in {
                 ("tinfoil", "thinkingmachines/inkling-2-small"),
+                ("tinfoil", "qwen/qwen3-embedding-0.6b-tinfoil"),
                 ("scaledown", "scaledown/toolcall"),
                 ("cloudflare-workers-ai", "cloudflare/clairic"),
                 ("regolo", "cloudflare/clef-flash"),
@@ -573,6 +574,7 @@ def test_the_request_region_is_checked_even_when_it_is_not_configured(live) -> N
                 endpoint.provider, endpoint.model_id
             ) in {
                 ("tinfoil", "thinkingmachines/inkling-2-small"),
+                ("tinfoil", "qwen/qwen3-embedding-0.6b-tinfoil"),
                 ("scaledown", "scaledown/toolcall"),
                 ("cloudflare-workers-ai", "cloudflare/clairic"),
                 ("regolo", "cloudflare/clef-flash"),

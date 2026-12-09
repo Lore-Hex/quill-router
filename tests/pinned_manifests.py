@@ -1120,6 +1120,22 @@ CONFIDENTIAL_MEDIA_ROUTES: tuple[tuple[str, dict[str, Any]], ...] = (
         "billing_unit": "request",
         "fixed_request_price_microdollars": 10000,
     }),
+    # Listed by the refresh from Tinfoil's feed on 2026-12-09.
+    ("tinfoil", {
+        "display_name": "Qwen3 Embedding 0.6B (Tinfoil)",
+        "title": "qwen/qwen3-embedding-0.6b-tinfoil",
+        "model_type": "embedding",
+        "input_modalities": ["text"],
+        "output_modalities": ["embeddings"],
+        "endpoints": ["embeddings"],
+        "status": 1,
+        "id": "qwen/qwen3-embedding-0.6b-tinfoil",
+        "upstream_id": "qwen-embed-text",
+        "features": [],
+        "context_length": 4096,
+        "input_token_price_per_m": 20000,
+        "output_token_price_per_m": 0,
+    }),
     # Novita's feed prices 100x below its public table; its manifest header's
     # scale restores them.
     ("novita", {
