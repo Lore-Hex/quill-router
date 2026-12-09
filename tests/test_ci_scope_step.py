@@ -584,6 +584,13 @@ def test_a_draft_skips_every_path_scoped_job_until_it_is_ready(scope_repo: Scope
     assert scope_repo.flags["run_fastpath"]
 
 
+def test_a_draft_that_runs_the_complete_matrix_is_not_failed_as_a_draft(scope_repo: ScopeRepo) -> None:
+    # An unfetchable base runs every path-scoped job; the run may then pass.
+    c = scope_repo.commit("C", {GO: "package store // changed\n"})
+    assert scope_repo.run(event="pull_request", head=c, pr_base="f" * 40, draft=True) == "false"
+    assert scope_repo.flags == ALL and not scope_repo.draft
+
+
 def test_a_draft_still_takes_the_data_only_decision(scope_repo: ScopeRepo) -> None:
     a = scope_repo.shas["A"]
     c = scope_repo.commit("C", {SNAPSHOT: '{"v": 2}\n'})

@@ -254,7 +254,6 @@ jobs:
           echo "data_only=${data_only}"
           echo "data_only=${data_only}" >> "$GITHUB_OUTPUT"
           echo "base_pending=${base_pending}" >> "$GITHUB_OUTPUT"
-          echo "draft=${draft}" >> "$GITHUB_OUTPUT"
           echo "base=${base}" >> "$GITHUB_OUTPUT"
           ref=""
           if [ -z "${full}" ]; then
@@ -282,6 +281,8 @@ jobs:
             fi
           fi
           if [ -n "${full}" ]; then
+            # The complete matrix runs, so a draft's run may succeed too.
+            draft=false
             echo "::notice title=CI scope::${full}; every path-scoped job runs"
             python3 scripts/ci/commit_scope.py jobs --full < /dev/null | tee -a "$GITHUB_OUTPUT"
           elif [ "${draft}" = true ]; then
@@ -296,6 +297,7 @@ jobs:
             python3 scripts/ci/commit_scope.py jobs --event "${EVENT_NAME}" --lines scoped-lines.patch \
               < scoped-paths.txt | tee -a "$GITHUB_OUTPUT"
           fi
+          echo "draft=${draft}" >> "$GITHUB_OUTPUT"
 
   base-ci:
     # Runs only when the scope job took the data-only skips over a base whose
