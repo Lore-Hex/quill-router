@@ -107,7 +107,7 @@
       ]
     },
     "storage_gcp:constants:2": {
-      "fingerprint": "24d45df87dd93f89a9dbd8bd6062486d13dab22ed70d241eed6175eb23fb4d77",
+      "fingerprint": "86c7c83338987a521354d7ca7b0e31329d11784da7e7b0b7e53a214d8f55ea12",
       "scenarios": [
         {
           "bindings": {},
@@ -5144,7 +5144,7 @@
     "storage_gcp:SpannerStore._heal_stale_debt_mark": "f25e9f5272f81014a7d1d3f43d530268d81f3e9f30a9da9f2eafccd7f4aa4d6c",
     "storage_gcp:SpannerStore._demote_owner_trust_tx": "3735ec2b15cfed0435caf727abd7634a1d8041ee62f5354ff07a06e26b2f9c53",
     "storage_gcp:SpannerStore.gateway_api_key_auth_context": "b98a51cb809aae9d4c187a84d4f800b34560d4795f93093997202cc4eb972d9c",
-    "storage_gcp:SpannerStore.api_key_auth_context": "00bbec2cdc8b0d46e1f86a2db2b9014f2c5add8829401d276cb83a74db08f996",
+    "storage_gcp:SpannerStore.api_key_auth_context": "b3ee69cc772186b98793a9073aadf00bebb1ce102dadff151b4446cdc3117f51",
     "storage_gcp:SpannerStore.workspace_owner_usernames.batch": "beb26aae4436137f6613743edbc2476607aaa0874457e122489a7554df57ff26",
     "storage_gcp:SpannerStore.mark_earnings_cashout.txn": "446039cd7c42b0b03d335359e589f28eefa2697b2cb5b6a231cc775b997c6d33",
     "storage_gcp:SpannerStore.earnings_summary": "49f2f9f7f1b71667528f206817321da349f8a713ffae7287288f7b2be7e20ab8",

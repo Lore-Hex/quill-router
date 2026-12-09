@@ -42,6 +42,8 @@ def register_auth_routes(router: APIRouter) -> None:
             and principal.api_key.creator_user_id
         ):
             user = await run_in_threadpool(STORE.get_user, principal.api_key.creator_user_id)
+        if user is not None and user.disabled:
+            raise api_error(401, "Invalid API key", "unauthorized")
         if user is None:
             # Legacy ownerless keys retain origin/main's null-subject response.
             # Scoped keys stay strict: a delegated profile grant must resolve
