@@ -106,6 +106,13 @@ Decisions 6, 7, 8, 10 and 12 keep what exists.
   after the lease retires, and as pending after.
 - **An envelope names no key**, so which rows a key sealed is known only by
   when they were admitted.
+- **The reaper's scan is no census:** it skips a row with a pending or dead
+  intent, stops at a limit, and loses for a while a row whose expiry it
+  pushed out (`storage_gcp_authorize.py`).
+- **A statement that stamps the commit time is its table's last write** in a
+  transaction: Spanner refuses a later read or write of that table. Today's
+  activity, benchmark and other outbox inserts stamp it, one settle per
+  transaction.
 - **Today's intent fixes an older-wire settle's facts** before its first
   answer: its drain rebuilds the generation from the intent alone, even once
   the endpoint has left the catalog (`_frozen_generation`). A settle the
@@ -137,6 +144,28 @@ the change merges, since a change under `scripts/deploy/` starts a rollout,
 which migrates, and waited to be ready. The edge's read-back of a retried
 authorize (`store.isOurs`) compares the new columns too, so a row it wrote
 never reads as another's.
+
+Every leased row, marked or not, also keeps its lease's id while it is open:
+written at admission by the edge and by Python, cleared in the transaction
+that settles the row, with a null-filtered index that stores the row's
+admission time. So what still depends on a lease, or on a key, is counted by a
+seek, never judged by time:
+
+- A lease is retired only when its packs are done and no open row names it.
+  Its closed row, which answers released for a hold no record names (§3),
+  its drain log and its winners then outlive every row that may ask for them,
+  and the stager, which drops a record for a retired lease, still stages a
+  late one for an open row (§4.3). A row left open for a person keeps its
+  lease with it.
+- An envelope key is retired only when its 55 hours have passed (§4.3) and no
+  open leased row was admitted before it last sealed.
+
+Step 4 adds the column, its index and both rules, before its reaper asks the
+lease about every leased row: from then every open leased row needs its
+lease's answer and its envelope's key, however long it stays open. A lease
+granted before the column existed retires as today, and the first rotation
+after it waits until no row admitted before the column is open, checked once
+by hand.
 
 Every reader of the mark is live before the first one is set, the settle
 drain's service included: it deploys after the others and copies only the
@@ -274,15 +303,11 @@ where it came from.
 The auditor opens the envelope on the row, with the front door's current and
 accepted envelope keys, which step 8 passes to it (its nodes pass it none
 today). The rotation runbook keeps today's rule, a key accepted 55 hours after
-it last sealed, which covers every envelope, marked or not, a live stream's
-included. It adds one, from step 4, when the reaper starts asking the lease
-about every leased row and so needs every row's envelope to open: a key also
-stays accepted while any leased row admitted before it last sealed is open,
-marked or not, whoever finishes that row. An envelope names no key (§3), and
-a hold lives at most 2 hours 20 minutes, so past the 55 hours any such row is
-past its end of life, and the reaper's overdue check (step 4) counts it. A key
-is retired only after a reaper pass, made after its 55 hours, finds no leased
-row overdue.
+it last sealed, for the gateway's replays, and from step 4 adds §4.1's: no
+open leased row, marked or not, was admitted before the key last sealed. An
+envelope names no key (§3), so the second rule goes by admission time, and is
+counted by the open-lease index, not read from the reaper's scan, which is no
+census.
 
 A record whose lease, authorization, workspace or key is not that row's,
 whose charge is not the winner's, or that cannot be read, is never written: it
@@ -292,23 +317,28 @@ time step 8 adds to the pack, which has none today; until then it waits, and
 the pack's other winners are written. The record topic keeps 7 days, as
 today, and the archive keeps every record.
 
-A winner moved to that table for want of its record is not lost. Its lease is
-not retired while any winner of it waits there, so the stager, which drops a
-record for a retired lease today, still stages a late one. A repair worker,
-not the pack, then writes each such winner: from the staged record once it
-arrives, under the auditor's statements and guards, in a transaction that also
-clears it from the table. It pages until then. Once the topic's seven days
-have passed, it searches the archive, whose files are written each minute and
-named by the time they were written. The full record is acknowledged before
-the owner is asked, so it was published within the front door's publish wait
+A winner moved to that table for want of its record is not lost. Its row is
+open, so its lease is not retired (§4.1), and the stager still stages a late
+record. A repair worker, not the pack, then writes each such winner from the
+staged record once it arrives, with the auditor's writes and guards (§4.4), in
+a transaction that also clears it from the table, and pages until then.
+
+Once the stager's subscription has dropped the message, after its seven days,
+the worker searches the archive, whose files are named by the minute they were
+written. The archive's own subscription keeps a message it has not yet
+written for seven days and then drops it, so a record published at a time T is
+in a file written between T and seven days after T, or nowhere; the lag alert
+bounds nothing. The record was published within the front door's publish wait
 before the winner's terminal was logged, a time the quarantine entry keeps
-(the drain-log row's commit time for a drain-log winner). The worker reads
-only the files from a minute before that to the archive's lag alert after
-it, matching each message's authorization attribute and the digest of its
-bytes. Step 8 gives the nodes read access to the record archive, which
-they lack today, and tests the repair with neither the staged record nor the
-topic's copy left. A record that does not match its row stays for a person,
-and the lease waits with it.
+(the drain-log row's commit time for a drain-log winner). The worker reads the
+files in name order from a minute before that time, matching each message's
+authorization attribute and the digest of its bytes, and stores how far it
+has read, so it resumes. It stops at the record, or seven days and a minute
+past that time, when a record found nowhere pages for a person. Step 8 gives
+the nodes read access to the record archive, which they lack today, and tests
+the repair with neither the staged record nor the topic's copy left and the
+archive's writer delayed past its alert. A record that does not match its row
+stays for a person.
 
 ### 4.4 One writer
 
@@ -322,9 +352,19 @@ write under today's guard: one transaction claims the authorization and its
 reservation, each only if unsettled, and books the key usage. A redelivered
 record finds its row settled and books nothing.
 
-The auditor runs Python's statements, not new ones: they keep heartbeat fields
-already on the row, book a deleted or resharded key as today, and take the
-window at commit. Whoever writes also starts both rows' retention, unless an
+The auditor makes Python's writes, with their guards and values: it keeps
+heartbeat fields already on the row, books a deleted or resharded key as
+today, and takes the window at commit. It makes them per batch, not per
+winner, since today's outbox inserts stamp the commit time and Spanner then
+refuses a second write to their tables in the transaction (§3). So each table
+is written once per batch: one set-based statement per table claims the
+batch's rows, each only if unsettled, and returns which it claimed; the key
+usage of the claimed winners is booked summed per key, shard and window; and
+the rows that carry the commit time are written as mutations for the claimed
+winners only, which Spanner applies at commit. Golden tests hold a batch's
+rows to what Python's statements write for the same winners, and a test
+commits batches of several winners, sharing keys and workspaces, against
+Spanner. Whoever writes also starts both rows' retention, unless an
 intent of theirs is unfinished; that intent's completion then does, as today.
 Today's leased finalize starts it only through an intent's done mark, so a
 writer with none, the auditor or the reaper, starts it in its own
@@ -344,9 +384,12 @@ transaction (step 4 for the reaper).
 - A batch's size is set from the worst case per winner (every table, its
   indexes and the follow-up rows) under Spanner's mutation limit, not today's
   thousand rows. A quarantine write is idempotent, so a batch retried in parts
-  writes each once. A batch takes workspace and key rows in one order, and the
-  pending workers, two on each node, split the packs by lease, so they neither
-  deadlock nor work the same pack at once.
+  writes each once. A batch takes workspace and key rows in one order, so the
+  pending workers do not deadlock. Each node's two workers split the packs by
+  lease, but every node sweeps every pack, as today, so two nodes can work one
+  pack at once. Correctness rests on the guards, not on that split: a claim
+  only if open, an idempotent quarantine, a pack marked done once. A test
+  replays one pack on two nodes at once.
 
 Before any row is marked, the reaper learns to ask the lease about every
 leased row, as it already does for a stream with heartbeats, and to record
@@ -362,11 +405,9 @@ the reaper pushes its expiry, and never logs it as settled without an intent.
 No one finalizes a losing refund with only the winner's cost.
 
 A hold whose owner crashed before logging it has no winner, and reads as
-released only while its closed lease's row exists (§3). From step 4, an
-auditor's close also writes a small closure row, not interleaved in the lease
-and kept 31 days, longer than any open row is left before it pages, and the
-read-only disposition reads it once the lease is gone. Such a row then
-records a refund whenever the reaper reaches it.
+released only from its closed lease's row (§3). From step 4 that row outlives
+every open row of the lease (§4.1), so such a row records a refund whenever
+the reaper reaches it, however late.
 
 The TLA+ spec, `RecordHandover`, passes in CI before the code. It models
 retries, refunds, reaps, the drain, the reaper, and the auditor with
@@ -375,10 +416,11 @@ has it: no intent, every answer the lease's decision or a retry, two bodies of
 one settle on either wire, the edge's owner-only settle beside Python's, a
 refund's intent, and the owner out of reach while the drain log takes a row.
 It must model an owner that crashes after admitting a hold it never logged,
-so that the hold has no winner, the lease closes and retires, and the reaper
-reaches the row only after the lease's row is gone, reading the closure row.
-It must model a winner quarantined for want of its record, kept from
-retirement and written by the repair worker. It claims too that a settle
+so that the hold has no winner and the lease closes, with the reaper reaching
+the row arbitrarily late, and the lease retired only once no open row names
+it. It must model a winner quarantined for want of its record, its lease kept
+by its open row, written by the repair worker, and two auditor nodes working
+one pack at once. It claims too that a settle
 answered finished is the lease's winner, with the winner's facts. Every charge
 the lease made, for a
 settle or a reap, is recorded and counted on its key exactly once (or never,
@@ -397,14 +439,19 @@ follow-ups are per workspace and per key:
   settled, so a redelivered record adds nothing. It reads no setting. Each
   workspace gets one row, which asks for a refill check and a milestone and
   carries the latest settle's model and provider, which the milestone logs.
-  Each key whose usage the batch booked gets one row of its own, under its
-  workspace, with the windows the batch booked it into and its totals in them
-  after the batch, read in that transaction, for its budget check.
+  Each key whose usage the batch booked gets one row per window instance it
+  booked into, keyed by the window and its start, under its workspace, with
+  the key's total in that instance after the batch, read in that transaction,
+  for its budget check.
 - Every row has a fixed size. An upsert to a pending row keeps the earliest
-  due time and the latest model and provider, or the key's latest totals per
-  window, and bumps that row's generation, which only grows and is kept when
-  the row finishes. A batch's size counts the workspace's row and one row per
-  key it booked, as it counts the records' tables (§4.4).
+  due time and the latest model and provider, or its instance's latest total,
+  and bumps that row's generation, which only grows and is kept when the row
+  finishes. A batch in a new window instance writes a new row and leaves the
+  last instance's row as it is. A key has more than one pending row per
+  window only while the drain has not reached it, one more each time a window
+  turns, and a drain that falls behind pages. A batch's size counts the
+  workspace's row and one row per key and window instance it booked, as it
+  counts the records' tables (§4.4).
 - The control plane's follow-up drain claims a row, reads the current
   settings and decides: the refill check and the milestone for a workspace's
   row, the budget check for a key's. It reads a balance with every settled
@@ -421,9 +468,10 @@ follow-ups are per workspace and per key:
   today's five minutes. An outcome today's refill drain retries keeps the
   workspace's row pending, with that drain's backoff; the milestone is
   recorded once, on the first pass, and the keys' rows finish on their own.
-- A budget check reads the totals its row carries for the windows it names,
+- A budget check reads the total its row carries for its window instance,
   not the key's current window, so a batch that crosses a daily threshold
-  just before midnight still alerts after it. It never moves a key's alert
+  just before midnight still alerts after it, even when another batch books
+  the next day before the drain claims either. It never moves a key's alert
   marker back to an older window.
 
 Python makes no refill check, sends no budget email and records no milestone
@@ -434,9 +482,10 @@ settle Go answers later drops none of them. Step 8 marks nothing until the
 follow-up drain does all three, and its tests cover both wires, both orders
 of the auditor's batch and the drain's claim, a single request that crosses a
 budget threshold, whose records commit after its answer, with no request
-after it, a threshold crossed just before a window ends, two refills a
-generation apart, a generation that moves while a payment is pending, and a
-refill outcome that is retried.
+after it, a threshold crossed just before a window ends, batches on both
+sides of midnight before the drain's first claim, two refills a generation
+apart, a generation that moves while a payment is pending, and a refill
+outcome that is retried.
 
 ### 4.6 What a customer can notice
 
@@ -637,13 +686,13 @@ Decision 2 needs the first before any workspace is marked.
 | 1 | Count leased settles by wire, and why one has no ticket | router, Go | - |
 | 2 | A drain-log refund whose hold row had no boot binding no longer holds up its batch; its record keeps none | Go | the pin, once no such batch is pending |
 | 3 | `RecordHandover` | proofs | - |
-| 4 | The reaper asks the lease about every leased row, and it and a late terminal record what the lease decided when it ended the hold uncharged or with a snapshot, a zero reap told by the row's snapshot; a settle that won with no intent is left, as today (§4.4); a writer with no intent starts both rows' retention; the router accepts times. First, in Go, an auditor's close writes a closure row kept 31 days, which the read-only disposition reads once the lease is gone (§4.4); and the key rotation runbook keeps a key until a reaper pass finds no leased row overdue (§4.3) | DDL, then Go, then router | revert |
+| 4 | The reaper asks the lease about every leased row, and it and a late terminal record what the lease decided when it ended the hold uncharged or with a snapshot, a zero reap told by the row's snapshot; a settle that won with no intent is left, as today (§4.4); a writer with no intent starts both rows' retention; the router accepts times. First, every leased row keeps its lease's id while open, with a null-filtered index, written by the edge and by Python; a lease is retired only when no open row names it; and the key rotation runbook retires a key only when no open leased row was admitted before it last sealed (§4.1) | DDL, then Go, then router | revert |
 | 5 | The gateway's safer copy (§7), after 4 | gateway | roll back |
 | 6 | The drain log raises an authorization's allocation on its first row only, and answers an append from the disposition once a winner is stored; the owner's answer carries the winning record's digest; the owner's terminal and the drain log carry where a settle came from; Python's route and its drain send the full record, with its origin beside it, and the drain's service copies that setting; each wire's record carries what today's settle on that wire writes (§4.3); the mark's columns and index, in the authorization table's own script and the edge's read-back, the origins column and §4.4's table | DDL, then Go, then router | a setting |
 | 7 | The auditor compares that record with Python's rows, writing none | Go | a flag |
 | 7a | The prerequisites in §3: leased and `async-v1` settles check the refill once booked, lease-aware in the check and the claim; `async-v1` settles send budget emails and record milestones | router | revert |
 | | **Gate: match** | | |
-| 8 | **Stage A:** the auditor can write, on every node, with the envelope keys passed to it, the key shard cache, the pack's commit time, the repair worker and the lease kept unretired while a winner of it waits for its record (§4.3), the record archive's read access, and the follow-up rows (§4.5), whose DDL is run by hand before the change merges; the control plane drains the follow-ups, for the refill, the budget email and the milestone; the settlement status and recovery reads ask the owner, then the stored winner, then the row (§4.6); the older wire's marked settle is priced from the row's frozen facts (§4.2); the edge policy's mark list reaches every node before the router publishes it; Python verifies tickets with a key set that keeps a retired key 55 hours (§5.1). Then mark one workspace, then 10%, then all | DDL, then Go, then router | unmark (§4.1); the status reads stay |
+| 8 | **Stage A:** the auditor can write, on every node, with the envelope keys passed to it, the key shard cache, its writes made per batch (§4.4), the pack's commit time, the repair worker and its archive search (§4.3), the record archive's read access, and the follow-up rows (§4.5), whose DDL is run by hand before the change merges; the control plane drains the follow-ups, for the refill, the budget email and the milestone; the settlement status and recovery reads ask the owner, then the stored winner, then the row (§4.6); the older wire's marked settle is priced from the row's frozen facts (§4.2); the edge policy's mark list reaches every node before the router publishes it; Python verifies tickets with a key set that keeps a retired key 55 hours (§5.1). Then mark one workspace, then 10%, then all | DDL, then Go, then router | unmark (§4.1); the status reads stay |
 | 9 | Heartbeats in full on the log and the hand-off, in two releases; the owner enforces them, and keeps a reap's snapshot | Go, then router | each release to the one before it, never further (§5.2) |
 | 10 | Settles reach the edge, on replaced nodes, which prices beside Python; the policy publisher stops tying the route's decision to hosted decide; the billing 5xx alert reads the edge's answers, and the 5xx gate counts the edge's own 5xx, not every balancer log; the per-source request ceiling is checked for room | Go on every node, then router (the policy's fields), then infra: new nodes, then the old ones marked retiring and removed by a second hand apply (the automated one refuses a delete), then the watchdog and URL map script, then the route (§5.1) | the route, and the policy's settle workspaces emptied |
 | | **Gate: match** | | |
