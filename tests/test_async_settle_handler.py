@@ -384,7 +384,23 @@ def test_billing_matrix_enqueue_drain_and_sync_fallback(env, case, monkeypatch, 
     generation = env[0].get_generation(settled.finalized_generation_id)
     assert generation.total_cost_microdollars == expected
     assert generation.tokens_prompt == case['expected_normalized_usage']['total_prompt_tokens']
+    # The request states no timing, so its record states none either.
+    assert generation.elapsed_milliseconds is None and generation.speed_tokens_per_second == 0
     assert call(env, body).status_code == 200
+
+
+def test_drain_queues_a_benchmark_with_no_timing(env):
+    from clickhouse.benchmark_rows import normalise
+    from trusted_router.storage_gcp_analytics_outbox import SpannerAnalyticsOutbox
+
+    env[0].generation_store._analytics_outbox = SpannerAnalyticsOutbox(env[1], env[0]._param_types)
+    body, _, _ = prepare(env, SUPPORTED[0])
+    assert call(env, body).status_code == 202
+    assert _drain_async()['outcomes'] == {'settled_now': 1}
+    [row] = env[1].analytics_outbox
+    sample = normalise(json.loads(row['payload']))
+    assert sample is not None and sample['output_tokens'] > 0
+    assert sample['elapsed_milliseconds'] is None and sample['speed_tokens_per_second'] is None
 
 
 @pytest.mark.parametrize('elapsed', ['runner', 'injected'])

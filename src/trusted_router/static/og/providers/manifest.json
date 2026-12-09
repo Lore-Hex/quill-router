@@ -269,6 +269,15 @@
     "route_mode": "Prepaid + BYOK",
     "slug": "digitalocean"
   },
+  "doubleword": {
+    "card_version": 2,
+    "model_count": 1,
+    "name": "Doubleword",
+    "privacy": "TR-funded ZDR",
+    "route_count": 1,
+    "route_mode": "Prepaid",
+    "slug": "doubleword"
+  },
   "elevenlabs": {
     "card_version": 2,
     "model_count": 4,

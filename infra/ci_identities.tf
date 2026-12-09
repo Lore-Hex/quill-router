@@ -128,6 +128,7 @@ locals {
     "trustedrouter-chutes-api-key",
     "trustedrouter-near-ai-api-key",
     "trustedrouter-digitalocean-api-key",
+    "trustedrouter-doubleword-api-key",
     "trustedrouter-cloudflare-workers-ai-api-token",
     "trustedrouter-inceptron-api-key",
     "trustedrouter-morph-api-key",

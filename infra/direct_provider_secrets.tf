@@ -62,6 +62,7 @@ locals {
     "trustedrouter-deepinfra-api-key",
     "trustedrouter-deepseek-api-key",
     "trustedrouter-digitalocean-api-key",
+    "trustedrouter-doubleword-api-key",
     "trustedrouter-elevenlabs-api-key",
     "trustedrouter-engy-api-key",
     "trustedrouter-exa-api-key",
@@ -157,8 +158,8 @@ resource "google_secret_manager_secret_iam_member" "direct_provider_secret_reade
   for_each = {
     for pair in setproduct(keys(local.direct_provider_secret_readers), local.direct_provider_secret_ids) :
     "${pair[0]}/${pair[1]}" => { reader = pair[0], secret_id = pair[1] }
-    # Mk1.5 is bootstrapped inside the measured workload; deploy needs no key bytes.
-    if !(pair[0] == "deploy" && pair[1] == "trustedrouter-perceptron-inc-api-key")
+    # These keys are bootstrapped inside the measured workload; deploy needs no key bytes.
+    if !(pair[0] == "deploy" && contains(["trustedrouter-perceptron-inc-api-key", "trustedrouter-doubleword-api-key"], pair[1]))
   }
 
   project   = local.gcp_project_id
