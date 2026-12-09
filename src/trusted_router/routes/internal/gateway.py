@@ -5986,8 +5986,9 @@ def _settle_leased_authorization(
     here in one commit with the intent resolved, and nothing booked: the
     lease did the booking. A decided success whose records this commit
     wrote schedules today's follow-ups (the acquisition milestones and any
-    budget alert); the auto-refill rides the intent, as today's does on the
-    internal surface."""
+    budget alert). The auto-refill is today's too: on the internal surface it
+    rides the intent; elsewhere it is checked in this process, after a settle
+    that charges or may yet charge, as today's settle checks it."""
     from trusted_router.services import fastpath_settle
 
     unavailable = api_error(
@@ -5997,6 +5998,16 @@ def _settle_leased_authorization(
         raise unavailable
     charge = fastpath_settle.charge_for(success=success, actual_cost=actual_cost, selected_usage_type=selected_usage_type)
     intent = dataclasses.replace(settle_intent, actual_cost_micro=charge)
+    refill = success and customer_billing_event and selected_usage_type == UsageType.CREDITS
+
+    def intent_durable() -> dict[str, Any]:
+        # The intent is pending with this settle's charge, which the drain
+        # books unless the lease decides otherwise; the hold is still
+        # counted against the balance meanwhile, as today's deferred settle.
+        if refill:
+            _schedule_auto_refill(authorization.workspace_id, authorization.id, settings, background_tasks)
+        return {"data": _intent_durable_gateway_data(authorization, intent)}
+
     try:
         enqueued = spanner_settle_outbox().enqueue(intent, initial_delay_seconds=60)
     except Exception:
@@ -6004,7 +6015,7 @@ def _settle_leased_authorization(
         raise unavailable from None
     if enqueued == ENQ_LEASED:
         # A drain holds the row: it asks the front door itself.
-        return {"data": _intent_durable_gateway_data(authorization, intent)}
+        return intent_durable()
     # The pending intent fences the reaper (its transaction re-reads the
     # outbox guard); this read sees a reap that committed before it. A
     # terminal authorization answers its stored disposition and the front
@@ -6013,7 +6024,7 @@ def _settle_leased_authorization(
         current = STORE.get_gateway_authorization(authorization.id)
     except Exception:
         logger.exception("fastpath pilot terminal read failed, left to the drain authorization_id=%s", authorization.id)
-        return {"data": _intent_durable_gateway_data(authorization, intent)}
+        return intent_durable()
     if enqueued == ENQ_EXISTS_TERMINAL or current is None or current.settled:
         refreshed = current or authorization
         _release_user_model_slot_safely(refreshed)
@@ -6029,7 +6040,7 @@ def _settle_leased_authorization(
             authorization.id,
             undecided,
         )
-        return {"data": _intent_durable_gateway_data(authorization, intent)}
+        return intent_durable()
     try:
         result = typed_store.typed_finalize_leased_result(
             authorization.id,
@@ -6051,13 +6062,15 @@ def _settle_leased_authorization(
         logger.exception(
             "fastpath pilot records deferred after a decided terminal authorization_id=%s", authorization.id,
         )
-        return {"data": _intent_durable_gateway_data(authorization, intent)}
+        return intent_durable()
     if result is None:
         refreshed = STORE.get_gateway_authorization(authorization.id) or authorization
         _release_user_model_slot_safely(refreshed)
         return {"data": _already_settled_gateway_data(refreshed)}
     _finalize, finalized = result
     _release_user_model_slot_safely(finalized)
+    if refill and decision.success:
+        _schedule_auto_refill(finalized.workspace_id, finalized.id, settings, background_tasks)
     if decision.success and decision.outcome is None and customer_billing_event:
         # The window usage is booked in the commit above, so an alert-only
         # key's crossing is visible to the alert check, as after today's settle.

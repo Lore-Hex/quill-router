@@ -779,7 +779,10 @@ worker heartbeat and confirmed empty backlog.
 Side effects require explicit scope: `apply_frozen_settle` does not replay
 budget emails, metadata broadcast or inline auto-refill. The outbox has a
 separate auto-refill attachment/lease mechanism; preserve it where already
-supported or exclude dependent pilot traffic. Do not promise side-effect
+supported or exclude dependent pilot traffic. (Since the fast path's widening,
+an accepted settle makes the synchronous settle's auto-refill check: on the
+internal surface its intent carries the attachment, and elsewhere the check
+runs once the answer is sent; `async_settle_handler.schedule_refill`.) Do not promise side-effect
 parity from the money primitive alone. No Bigtable work is added; typed activity
 uses its existing atomic operational-analytics delivery intent.
 

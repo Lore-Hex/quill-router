@@ -10,6 +10,7 @@ from urllib.parse import quote
 
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse
+from starlette.background import BackgroundTask
 
 from trusted_router import async_settle_timing as timing
 from trusted_router import billing_snapshot as billing
@@ -194,13 +195,50 @@ def settlement(row: SettleOutboxRow, *, resolve: bool = True) -> dict[str, Any]:
     return view
 
 
+class SettlementResponse(JSONResponse):
+    """An accepted or duplicate settlement's answer, with the intent it
+    answers for and that intent's status, for schedule_refill."""
+
+    def __init__(self, content: Any, *, status_code: int, row: SettleOutboxRow, status: str) -> None:
+        super().__init__(content, status_code=status_code)
+        self.row = row
+        self.settlement_status = status
+
+
 def response(row: SettleOutboxRow, *, duplicate: bool = False, resolve: bool = True) -> JSONResponse:
     timing.outcome("duplicate" if duplicate else "accepted")
     view = settlement(row, resolve=duplicate and resolve)
-    return JSONResponse({"data": {"acceptance": {
+    return SettlementResponse({"data": {"acceptance": {
         "status": "duplicate" if duplicate else "accepted", "payload_hash": row.payload_hash,
         "settlement_status": view["settlement_status"]}, "trusted_router_settlement": view}},
-        status_code=202 if view["settlement_status"] == "pending" else 200)
+        status_code=202 if view["settlement_status"] == "pending" else 200,
+        row=row, status=str(view["settlement_status"]))
+
+
+def schedule_refill(result: JSONResponse, settings: Settings) -> None:
+    """The workspace's auto-refill check after a settle that charges or may
+    yet charge, run once the answer is sent, as the synchronous settle runs
+    it (routes/internal/gateway._schedule_auto_refill). An async settle is a
+    customer's credit settle: the contract leaves out partner billing and
+    every usage type but credits (services/async_settle.Eligibility). The
+    internal surface has no payment credential, and its intent carries the
+    check to the payment-owning drain instead (_handle)."""
+    if not isinstance(result, SettlementResponse) or settings.service_surface == "internal":
+        return
+    row = result.row
+    if row.intent_kind != "settle" or not row.workspace_id or result.settlement_status in {"failed", "refunded"}:
+        return
+    from trusted_router.services.auto_refill import (
+        maybe_charge_after_settle,
+        settlement_auto_refill_idempotency_key,
+    )
+
+    result.background = BackgroundTask(
+        maybe_charge_after_settle,
+        row.workspace_id,
+        settings=settings,
+        idempotency_key=settlement_auto_refill_idempotency_key(row.authorization_id),
+    )
 
 
 def duplicate(outbox: SpannerSettleOutbox, row: SettleOutboxRow) -> JSONResponse | None:
@@ -330,6 +368,10 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                     return finish(existing, outbox) if synchronous else response(existing, duplicate=True, resolve=not memory_mode)
                 raise
             row = intent(value, claims, amount)
+            if settings.service_surface == "internal" and row.intent_kind == "settle":
+                # As the synchronous settle's intent asks on this surface
+                # (gateway refill_required): the drain makes the check.
+                row = replace(row, auto_refill_workspace_id=row.workspace_id)
             # Expired/disabled/admission-flipped retries still resolve accepted work.
             if synchronous or now >= claims.exp or not settings.async_settle_admission_enabled:
                 timing.stop_validation()
@@ -454,6 +496,7 @@ def handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Settings
                              started=started, synchronous=synchronous)
             if time.monotonic() >= started + 2:
                 raise unavailable("deadline_exceeded")
+            schedule_refill(result, settings)
             return result
         except transient_store_error_types() as exc:
             raise unavailable("transient_store_error") from exc
