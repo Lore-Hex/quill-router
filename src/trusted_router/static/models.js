@@ -273,31 +273,46 @@
     if (document.visibilityState === "hidden") flushSearch();
   });
   sort.addEventListener("change", refresh);
+  // Arrow keys move through a list's options without closing it; a click or Enter closes it.
+  let arrowKeyChoice = false;
+  const closeDropdown = (option) => {
+    const dropdown = option.closest("details");
+    dropdown.open = false;
+    dropdown.querySelector("summary").focus({ preventScroll: true });
+  };
+  [...sortOptions, ...privacyOptions].forEach((option) => option.addEventListener("keydown", (event) => {
+    if (event.key.startsWith("Arrow")) {
+      arrowKeyChoice = true;
+      setTimeout(() => { arrowKeyChoice = false; });
+    }
+    if (event.key === "Enter" && !panelIsOpen()) {
+      event.preventDefault();
+      closeDropdown(option);
+    }
+  }));
+  const closeAfterChoice = (option) => {
+    const byArrow = arrowKeyChoice;
+    arrowKeyChoice = false;
+    if (!byArrow && !panelIsOpen()) closeDropdown(option);
+  };
   sortOptions.forEach((option) => option.addEventListener("change", () => {
     flushSearch();
     sort.value = option.value;
     trackSort(sort.value);
     refresh();
-    const dropdown = option.closest("details");
-    dropdown.open = false;
-    dropdown.querySelector("summary").focus({ preventScroll: true });
   }));
   openWeights.addEventListener("change", () => {
     if (openWeights.checked) trackFilter("open");
     refresh();
   });
-  originOptions.forEach((option) => option.addEventListener("change", () => {
-    if (option.checked) trackFilter(option.value);
-    refresh();
-  }));
+  // Origin is not sent: the endpoint's "us" and "eu" values mean the older route filters, not model origin.
+  originOptions.forEach((option) => option.addEventListener("change", refresh));
   privacyOptions.forEach((option) => option.addEventListener("change", () => {
     trackFilter({ open: "all", confidential: "verified" }[option.value] || option.value);
     refresh();
-    if (panelIsOpen()) return;
-    const dropdown = option.closest("details");
-    dropdown.open = false;
-    dropdown.querySelector("summary").focus();
   }));
+  // Closing on click, not change, also closes the list when the chosen option is clicked again.
+  [...sortOptions, ...privacyOptions].forEach((option) => option.addEventListener("click", () => closeAfterChoice(option)));
   showMore.addEventListener("click", () => {
     visibleLimit += pageSize;
     render();
@@ -594,6 +609,7 @@
     sheetDim.addEventListener("click", () => setPanel(false));
     sheet.querySelectorAll("[data-filter-sheet-close]").forEach((button) => button.addEventListener("click", () => setPanel(false)));
     sheet.querySelector("[data-filter-sheet-reset]").addEventListener("click", () => {
+      if (sort.value !== "featured") trackSort("featured");
       sort.value = "featured";
       privacyOptions.forEach((option) => { option.checked = option.value === "open"; });
       originOptions.forEach((option) => { option.checked = false; });
@@ -602,13 +618,10 @@
     });
     panelLayout.addEventListener("change", () => setPanel(false));
   }
-  // Phones fold the developer notes away; wider screens keep them open.
-
   // Cards (phones and tablets): a tap anywhere on the card opens its providers, not just the small arrow.
   // The name link, the copy button and the model ID keep their own behaviour.
-  const cardLayout = window.matchMedia("(max-width: 900px)");
   explorer.addEventListener("click", (event) => {
-    if (!cardLayout.matches) return;
+    if (!panelLayout.matches) return;
     const row = event.target.closest(".models-table-row > tr:first-child");
     if (!row || event.target.closest("a, button, code, input, select, label")) return;
     if (String(window.getSelection && window.getSelection()).trim()) return;

@@ -325,7 +325,6 @@ html {
 
   .trnav .search { max-width: none; }
   .trnav .signin { margin-left: 0; }
-  .trnav .tbar--no-search .signin { margin-left: auto; }
 
   .trnav .menu {
     display: inline-flex;
@@ -356,7 +355,6 @@ html {
 
 @media (max-width: 360px) {
   .trnav .menu { margin-left: auto; }
-  .trnav .tbar--no-search .menu { margin-left: 0; }
   .trnav .search { gap: 8px; padding: 0 10px; font-size: 13px; }
   .trnav .search-verb { display: none; }
   /* inline-block starts a new word for capitalize; inline, Chrome treats the hidden words before it as the start. */

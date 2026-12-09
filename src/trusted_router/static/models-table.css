@@ -10,28 +10,20 @@
 .models-kind-n{margin-left:7px;font:400 13px/1 var(--mt-mono);color:var(--mt-ink-2)}
 .models-kind-tabs a:focus-visible,.models-table th button:focus-visible,.models-routes-toggle:focus-visible,.models-info:focus-visible{outline:1px solid var(--tr-color-focus);outline-offset:3px}
 
+/* The search box lives in the sticky header. With the site's scroll-padding-top the browser treats a focused
+   header field as hidden under the header and scrolls up on every keystroke, so this page clears it and
+   anchor targets keep their own offset instead. */
+html:has(.tbar--catalog){scroll-padding-top:0}
+.models-table-explorer [id]{scroll-margin-top:var(--sticky-header-height,88px)}
+
 /* Filter row */
 .models-filters{display:flex;flex-wrap:wrap;align-items:flex-end;gap:16px}
 .models-filter{position:relative;display:flex;flex-direction:column;gap:10px}
-.models-filter-search{flex:0 1 232px}
 .models-filter-privacy{flex:0 1 224px}
 .models-filter-origin{flex:0 1 200px}
 .models-filter-sort{flex:0 1 200px}
 .models-select[hidden]{display:none}
 .models-filter-label{font:600 13px/1 var(--mt-mono);letter-spacing:.12em;text-transform:uppercase;color:var(--mt-ink)}
-.models-search-box,.models-dd>summary,.models-select{box-sizing:border-box;display:flex;align-items:center;min-height:40px;border:1px solid var(--mt-ink);border-radius:0;background:var(--mt-box);color:var(--mt-ink);font:400 15px/1 var(--mt-sans)}
-.models-search-box{gap:8px;padding:0 10px 0 12px}
-.models-search-box input{all:unset;flex:1;min-width:0;font:inherit;color:inherit}
-/* One focus outline, on the box: the field inside draws none of its own. */
-.models-table-explorer .models-search-box input:is(:focus,:focus-visible){outline:none;box-shadow:none}
-.models-search-box input::-webkit-search-cancel-button{-webkit-appearance:none;appearance:none;width:16px;height:16px;margin:0;cursor:pointer;background:var(--mt-ink-2);-webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 4l8 8M12 4l-8 8' stroke='black' stroke-width='1.5'/%3E%3C/svg%3E") center/16px no-repeat;mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 4l8 8M12 4l-8 8' stroke='black' stroke-width='1.5'/%3E%3C/svg%3E") center/16px no-repeat}
-.models-search-box input::-webkit-search-cancel-button:hover{background:var(--mt-ink)}
-/* The shortcut hint shows only while the box is empty and not in use, and never on touch screens. */
-.models-search-box:focus-within kbd,.models-search-box:has(input:not(:placeholder-shown)) kbd{display:none}
-@media (hover:none){.models-search-box kbd{display:none}}
-.models-search-box input::placeholder{color:var(--mt-ink-2)}
-.models-search-box kbd{font:400 11px/1 var(--mt-mono);color:var(--mt-ink-2)}
-.models-search-box:focus-within{outline:none;box-shadow:inset 0 0 0 1px var(--mt-ink)}
 .models-dd>summary{cursor:pointer;justify-content:space-between;gap:12px;padding:0 14px;list-style:none}
 .models-dd>summary::-webkit-details-marker{display:none}
 .models-dd>summary::after{content:"";flex:none;width:7px;height:7px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:translateY(-2px) rotate(45deg)}
@@ -119,12 +111,7 @@
 [data-active-kind="video"] .models-table [data-col="price"],[data-active-kind="video"] .models-table [data-col="length"],[data-active-kind="video"] .models-table [data-col="res"]{display:table-cell}
 
 @media (max-width:900px){
-  .models-filters{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px 12px}
-  .models-filter{min-width:0}
-  .models-filter-search{grid-column:1/-1}
   .models-open-weights{align-self:end}
-  .models-dd-panel,.models-filter-origin .models-dd-panel{width:min(420px,calc(100vw - 40px));max-height:70vh;overflow:auto}
-  .models-filter-origin .models-dd-panel{left:auto;right:0}
   .models-status{justify-content:space-between;margin:18px 0 12px}
   .models-table{border-top:0}
   .models-table thead{display:none}
@@ -261,17 +248,13 @@
 .models-name-meta .models-ow-tag{white-space:nowrap}
 
 /* Filters panel and developer notes: wide screens show the designed filter row and the notes as before. */
-.models-filters-open,.models-sheet-head,.models-sheet-foot,.models-sheet-dim,.models-search-icon{display:none}
+.models-filters-open,.models-sheet-head,.models-sheet-foot,.models-sheet-dim{display:none}
 .models-filter-sheet{display:contents}
 
-/* Phones and tablets: search plus a Filters button; the filters open in a panel from the bottom of the screen.
+/* Phones and tablets: a Filters button; the filters open in a panel from the bottom of the screen.
    The panel stops short of the top, the page behind is dimmed, and a tap on it closes the panel. */
 @media (max-width:900px){
   .models-filters{display:flex;gap:10px;align-items:stretch}
-  .models-filter-search{flex:1;min-width:0;gap:0}
-  .models-filter-search>.models-filter-label{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
-  .models-search-box{min-height:44px;font-size:16px}
-  .models-search-icon{display:block;flex:none;color:var(--mt-ink-2)}
   .models-filters-open{all:unset;box-sizing:border-box;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:8px;height:44px;margin-left:auto;padding:0 16px;flex:none;border:1px solid var(--mt-ink);background:var(--mt-box);font:500 16px/1 var(--mt-sans);color:var(--mt-ink);touch-action:manipulation}
   .models-filters-open:focus-visible,.models-sheet-close:focus-visible,.models-sheet-foot button:focus-visible{outline:1px solid var(--tr-color-focus);outline-offset:2px}
   .models-filters-icon{flex:none}

@@ -27,7 +27,6 @@ MODEL_KINDS: Final[tuple[tuple[str, str], ...]] = (
     ("embeddings", "Embeddings"),
     ("other", "Other"),
 )
-MODEL_KIND_IDS: Final[frozenset[str]] = frozenset(kind for kind, _ in MODEL_KINDS)
 
 _RESOLUTION_ORDER: Final[tuple[str, ...]] = ("480p", "540p", "720p", "768p", "1080p", "1440p", "2k", "4k")
 

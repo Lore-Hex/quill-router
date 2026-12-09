@@ -76,7 +76,7 @@
   const catalogSearch = $("[data-model-search]");
   // Narrow phones have room for one word in the header box: "Models", as on every other page's search button.
   // The accessible label stays "Search models".
-  if (catalogSearch && catalogSearch.closest(".trnav")) {
+  if (catalogSearch) {
     const fullHint = catalogSearch.placeholder;
     const narrow = window.matchMedia("(max-width: 360px)");
     const setHint = () => { catalogSearch.placeholder = narrow.matches ? "Models" : fullHint; };
