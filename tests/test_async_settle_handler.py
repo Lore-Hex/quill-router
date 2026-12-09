@@ -269,6 +269,26 @@ def test_duplicate_conflict_expired_and_immutable(env):
     assert env[1].settle_outbox[(auth.id, 'settle')]['actual_cost_micro'] == 2
 
 
+
+@pytest.mark.parametrize('stored', ['payload', 'legacy'])
+def test_finish_refuses_a_row_its_stored_intent_no_longer_matches(env, stored):
+    """finish() reads the stored intent again before it applies. One whose
+    payload, or whose async version, no longer matches the row it was handed
+    (a write between its caller's read and its own) is refused with a 409,
+    and nothing is applied."""
+    body, auth, _ = prepare(env)
+    assert call(env, body).status_code == 202
+    row = row_for(env, body)
+    if stored == 'payload':
+        row = dataclasses.replace(row, payload_hash='different')
+    else:
+        env[1].settle_outbox[(auth.id, 'settle')]['async_version'] = None
+    original = copy.deepcopy(env[1].settle_outbox)
+    with pytest.raises(HTTPException) as exc:
+        handler.finish(row, _outbox(env[0]), surface='combined')
+    assert exc.value.status_code == 409 and env[1].settle_outbox == original
+    assert not env[0].get_gateway_authorization(auth.id).settled
+
 @pytest.mark.parametrize('kind', ['settle', 'refund'])
 def test_drain_and_status_ownership(env, kind):
     body, auth, key = prepare(env, kind=kind)

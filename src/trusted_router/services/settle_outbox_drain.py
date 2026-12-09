@@ -275,10 +275,12 @@ def drain_settle_outbox(
             # outlives this request, so the next tick reclaims it cleanly.
             deferred += 1
             continue
-        if not attach_missing_refill(row, outbox, surface) or _monotonic() >= deadline:
-            # Left leased and unapplied, as above: the next tick retries it.
-            # The attachment is a transaction of its own, so the budget is
-            # read again after it.
+        if (not attach_missing_refill(row, outbox, surface) or _monotonic() >= deadline
+                or lease_ran_out(row, dt.datetime.now(dt.UTC))):
+            # Left unapplied, as above: the next tick retries it. The
+            # attachment is a transaction of its own, so the budget and the
+            # row's lease (the watchdog's are short) are read after it, just
+            # before the apply.
             deferred += 1
             continue
         error_note: str | None = None
@@ -437,6 +439,16 @@ _DURABLE_REFILL_SURFACES = frozenset({"internal", "settle-drain"})
 # As the gateway's own settle attaches it to an older intent: the booking
 # lands first, and the refill drain waits for its evidence either way.
 _ATTACH_DELAY_SECONDS = 60
+
+
+def lease_ran_out(row: SettleOutboxRow, now: dt.datetime) -> bool:
+    """Whether a claimed row is no longer held at `now`: its lease has
+    passed, so another drain may claim it, or it records none (every claim
+    sets one). The drain tick and the dedicated worker apply a row only while
+    held, each reading `now` from its own clock."""
+    if row.leased_until is None:
+        return True
+    return dt.datetime.fromisoformat(row.leased_until.replace("Z", "+00:00")) <= now
 
 
 def attach_missing_refill(row: SettleOutboxRow, outbox: SpannerSettleOutbox, surface: str) -> bool:

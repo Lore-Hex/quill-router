@@ -41,13 +41,23 @@ MUTATIONS = [
         ('[*intent_insert_counts(statements), (1,)]', '[*intent_insert_counts(statements), (0, 1)]'),
         ('if len(actual) == len(statements) and actual[-1] == 0:', 'if False:'),
     ])], 'test_admission_miss_rolls_back'),
+    # finish()'s read of the stored intent before it applies; its callers
+    # hand it the row they read, so only a write between the two reads
+    # reaches this check, which the witness makes directly.
     ('refresh-conflicting-payload', [(HANDLER, [
         ('        if existing.async_version != 1 or existing.payload_hash != row.payload_hash:\n'
          '            raise api_error(409, "Settlement intent already exists with a different payload", "conflict")',
          '        if existing.payload_hash != row.payload_hash:\n'
          '            outbox.enqueue(row)\n'
          '            existing = outbox.get(row.authorization_id, row.intent_kind)'),
-    ]), ('src/trusted_router/storage_gcp_settle_outbox.py', [
+    ])], 'test_finish_refuses_a_row_its_stored_intent_no_longer_matches'),
+    # The async path's duplicate check, and the storage fence that keeps an
+    # accepted async intent from being overwritten.
+    ('accept-conflicting-duplicate', [(HANDLER, [
+        ('    return existing.async_version != 1 or existing.payload_hash != row.payload_hash\n',
+         '    return existing.async_version != 1\n'),
+    ])], 'test_duplicate_conflict_expired_and_immutable'),
+    ('overwrite-async-intent', [('src/trusted_router/storage_gcp_settle_outbox.py', [
         ('("AND async_version IS NULL " if self._async_fence else "")', '""'),
     ])], 'test_duplicate_conflict_expired_and_immutable'),
     ('drop-hash-comparisons', [(HANDLER, [

@@ -49,12 +49,18 @@ MUTATIONS = [
       ('return timed_health_read(backend._database) if settings.async_settle_admission_enabled else None',
        'return timed_health_read(backend._database)')],
      TEST + 'test_consumer_off_no_rpc_and_on_bounded_refresh'),
+    # held_back(): the pass budget and the row's lease, read before the
+    # apply (and again after a refill attachment).
     ('drop-batch-tail-rule', DRAIN,
-     [('        elif time.monotonic() >= deadline:\n            reason = "deadline"\n'
-       '        elif (row.leased_until is None\n'
-       "              or dt.datetime.fromisoformat(row.leased_until.replace('Z', '+00:00')) <= now):\n"
-       '            reason = "lease"\n', '')],
+     [('        if time.monotonic() >= deadline:\n            return "deadline"\n'
+       '        if drain.lease_ran_out(row, dt.datetime.now(dt.UTC)):\n            return "lease"\n', '')],
      TEST + 'test_batch_tail_expired_claim_never_applied'),
+    ('drop-batch-tail-deadline', DRAIN,
+     [('        if time.monotonic() >= deadline:\n            return "deadline"\n', '')],
+     TEST + 'test_batch_tail_expired_claim_never_applied[budget]'),
+    ('drop-batch-tail-lease', DRAIN,
+     [('        if drain.lease_ran_out(row, dt.datetime.now(dt.UTC)):\n            return "lease"\n', '')],
+     TEST + 'test_batch_tail_expired_claim_never_applied[lease]'),
     ('retention-body-clear', 'src/trusted_router/storage_gcp_settle_outbox.py',
      [('terminal_at=@now, settle_body=NULL', 'terminal_at=@now, settle_body=settle_body')],
      'tests/test_async_settle_proof.py::test_four_path_billing_state[component_half_up]'),

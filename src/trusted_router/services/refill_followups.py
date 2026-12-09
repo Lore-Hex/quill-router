@@ -63,8 +63,10 @@ booked, then checks the workspace once:
    polled and still waiting goes to the back of its workspace's settles, so
    the next pass polls the ones not yet read first. A step past the
    workspace's share ends its turn; one past the pass's reads ends the pass.
-   A workspace that did any work goes to the back, and only one that could
-   afford nothing at all stays in front.
+   A workspace that finished any step goes to the back, and one that
+   finished none stays in front, so the next pass gives it its reads first:
+   a poll that read the authorization and could not afford the disposition
+   finished nothing, and is made first again.
 
 Like today's in-process check on this surface, the work is in memory: a
 restart loses settles noted and not yet checked, and the workspace's next
@@ -226,6 +228,8 @@ class _Share:
     """What one workspace, or the unplaced settles, spent in this pass."""
 
     spent: int = 0
+    # A step finished: a setting read, a poll's verdict, a check.
+    finished: bool = False
 
 
 class _OutOfReads(Exception):
@@ -307,8 +311,10 @@ class RefillFollowUps:
                 except _ShareSpent:
                     pass
                 except _OutOfReads:
-                    # One that could afford nothing stays in front.
-                    if share.spent:
+                    # One that finished nothing stays in front: reads spent on
+                    # a poll that could not afford its disposition decided
+                    # nothing, and the next pass makes that poll first.
+                    if share.finished:
                         self._to_back(workspace_id, followed)
                     raise
                 except Exception as exc:  # noqa: BLE001 - one workspace never stops the pass
@@ -472,6 +478,7 @@ class RefillFollowUps:
         setting = _Setting(enabled=_wants_refill(account), read_at=now)
         with self._lock:
             self._settings[workspace_id] = setting
+        share.finished = True
         return setting
 
     def _drop_noted_before(self, followed: _Followed, read_at: float, result: PassResult) -> None:
@@ -507,6 +514,7 @@ class RefillFollowUps:
             if verdict == UNANSWERED:
                 result.errors += 1
                 verdict = WAIT
+        share.finished = True
         with self._lock:
             if followed.unbooked.get(authorization_id) is not entry:
                 # Dropped while it was read: a newer settle took its place.
@@ -539,6 +547,7 @@ class RefillFollowUps:
             authorization_id = next(reversed(followed.booked))
         self._reserve(result, share, CHECK_READS)
         result.checks += 1
+        share.finished = True
         try:
             outcome = maybe_charge_after_settle(
                 workspace_id,

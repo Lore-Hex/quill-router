@@ -219,8 +219,7 @@ def _apply_claimed(outbox: SpannerSettleOutbox, row: SettleOutboxRow,
             return "stop"
         if time.monotonic() >= deadline:
             return "deadline"
-        if (row.leased_until is None
-                or dt.datetime.fromisoformat(row.leased_until.replace('Z', '+00:00')) <= dt.datetime.now(dt.UTC)):
+        if drain.lease_ran_out(row, dt.datetime.now(dt.UTC)):
             return "lease"
         return None
 

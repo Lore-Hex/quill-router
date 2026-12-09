@@ -15,6 +15,7 @@ newest booked settle's key."""
 from __future__ import annotations
 
 import copy
+import datetime as dt
 import logging
 import threading
 from dataclasses import replace
@@ -759,6 +760,34 @@ def test_a_step_that_does_not_fit_ends_the_pass_and_only_a_workspace_that_did_no
     monkeypatch.setattr(refill_followups, "READS_PER_PASS", 200)
     world.run()
     assert world.keys() == [_key("auth-refill"), _key("auth-other")]
+
+
+def test_a_poll_that_cannot_afford_its_disposition_keeps_its_workspace_in_front(
+    world: World, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 9: a workspace ahead spends its share every pass, and the pass
+    leaves a leased settle behind it reads for its authorization but not its
+    disposition. That poll finished nothing, so its workspace stays in front
+    and the next pass makes it first: it is checked, not starved."""
+    busy = [f"auth-busy-{n}" for n in range(1000)]
+    world.accounts["ws-busy"] = _account(workspace_id="ws-busy")
+    for authorization_id in busy:
+        world.authorizations[authorization_id] = _authorization(id=authorization_id, workspace_id="ws-busy", settled=False)
+        world.follow_ups.note("ws-busy", authorization_id)
+    world.authorizations["auth-refill"] = _leased_charged()
+    world.dispositions["env-auth-refill"] = _disposition()
+    world.follow_ups.note(WORKSPACE, "auth-refill")
+    # ws-busy's share, then this workspace's setting and authorization, and
+    # one read short of its disposition.
+    monkeypatch.setattr(refill_followups, "READS_PER_PASS", SHARE_PER_PASS + SETTING_READS + AUTHORIZATION_READS + 1)
+    world.clock += FIRST_POLL
+    passes = 0
+    while world.keys() != [_key("auth-refill")]:
+        world.run()
+        world.clock += 1
+        passes += 1
+        assert passes <= 3, (passes, world.count("disposition", "env-auth-refill"))
+    assert world.count("disposition", "env-auth-refill") == 1
 
 
 def test_a_workspace_served_waits_behind_the_others(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1663,7 +1692,25 @@ def test_the_dedicated_worker_reads_its_stop_budget_and_lease_again_after_the_at
     assert row["status"] == "pending" and row["auto_refill_status"] == "pending"
 
 
-def test_the_drain_tick_reads_its_budget_again_after_the_attachment(env: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(("leased_until", "ran_out"), [
+    (None, True),
+    ("2026-12-09T12:00:00.000001Z", False),
+    ("2026-12-09T12:00:00Z", True),
+    ("2026-12-09T11:59:59.999999Z", True),
+])
+def test_a_claimed_row_is_held_only_until_its_lease(leased_until: str | None, ran_out: bool) -> None:
+    """The one rule the drain tick and the dedicated worker share: a row is
+    applied only while its lease is in the future. One recording no lease
+    is not held (every claim sets one)."""
+    row = SettleOutboxRow(authorization_id="auth-refill", intent_kind="settle", settle_origin="typed",
+                          actual_cost_micro=306, leased_until=leased_until)
+    assert drain_mod.lease_ran_out(row, dt.datetime(2026, 12, 9, 12, tzinfo=dt.UTC)) is ran_out
+
+
+@pytest.mark.parametrize("during", ["deadline", "lease"])
+def test_the_drain_tick_reads_its_budget_and_lease_again_after_the_attachment(
+    env: Any, monkeypatch: pytest.MonkeyPatch, during: str,
+) -> None:
     body, auth, _ = prepare(env)
     assert call(env, body).status_code == 202
     env[1].settle_outbox[(auth.id, "settle")]["next_attempt_at"] = drain_tests.EXPIRED_AT
@@ -1672,8 +1719,12 @@ def test_the_drain_tick_reads_its_budget_again_after_the_attachment(env: Any, mo
 
     def slow_attach(row: SettleOutboxRow, outbox: Any, surface: str) -> bool:
         confirmed = attach(row, outbox, surface)
-        # The tick's deadline, exactly.
-        monkeypatch.setattr(drain_mod, "_monotonic", lambda: 100.0 + drain_mod._DRAIN_BUDGET_SECONDS)
+        if during == "deadline":
+            # The tick's deadline, exactly.
+            monkeypatch.setattr(drain_mod, "_monotonic", lambda: 100.0 + drain_mod._DRAIN_BUDGET_SECONDS)
+        else:
+            # The lease ran out while the attachment ran.
+            row.leased_until = dt.datetime.now(dt.UTC).isoformat()
         return confirmed
 
     monkeypatch.setattr(drain_mod, "_monotonic", lambda: 100.0)
