@@ -306,13 +306,14 @@ winner, an append the drain log already has is answered from that disposition
 minute is then the gateway's retry, not an error, and a lease whose owner is
 gone decides once it drains.
 
-A marked settle never uses the memory handoff, and neither does a marked
-row's refund, since neither would be durable there. Reading the body and the
-checks keep the handler's 2 s limits; only the call to the lease gets the
-older wire's time limit, so the route's outer limit grows by that call alone,
-and a settle that is not marked keeps today's limits. The `async-v1` checks
-that protect the intent table (its health, a workspace's pending total, the
-regions that may write it, the ticket's `async_eligible`) do not apply: a
+A marked settle never uses the memory handoff, and neither does a marked row's
+refund, since neither would be durable there. Reading the body and the checks
+keep the handler's 2 s limits; only the call to the lease gets the older wire's
+time limit, so the route's outer limit grows by that call alone, and a settle
+that is not marked keeps today's limits. The `async-v1` checks that protect the
+intent table (its health, a workspace's pending total, the regions that may
+write it, the ticket's `async_eligible`), and the memory handoff's own caps
+(`src/trusted_router/services/async_settle_memory.py:86`), do not apply: a
 marked settle writes no intent.
 
 With no intent, a retry must price as the first try did, even after a deploy
@@ -369,23 +370,51 @@ Python never answers a marked settle pending. The gateway takes a 202 whose
 acceptance is pending, with its own body's hash, as final at once and stops
 retrying (`asyncSettlementAttempt`, line 426), and the older wire takes any
 answer below 400 so (`qcp:enclave-go/internal/trustedrouter/client.go:1825`).
-Today an intent makes that answer durable; a marked settle has none, so a
-pending answer before the lease decides would end the gateway's copy with
-nothing durable, and a later zero reap would lose the charge and its records.
-Every answer Python gives a marked settle, and what the gateway does with it,
-by line of `async_settlement.go` unless another file is named:
+In the durable outbox mode an intent makes that answer durable before it is
+given; production runs the memory handoff (`scripts/deploy/rollout.sh:965`),
+whose 202 follows an insert in memory
+(`src/trusted_router/services/async_settle_memory.py:90`), and a crash can lose
+it (§3). A marked settle has neither, so a pending answer before the lease
+decides would end the gateway's copy with nothing durable, and a later zero
+reap would lose the charge and its records. Every answer Python gives a marked
+settle, and what the gateway does with it, by line of `async_settlement.go`
+unless another file is named:
 
 | Python's answer | On `async-v1` | In `sync` mode | On the older wire |
 |---|---|---|---|
-| finished: this body won | 200, a duplicate acceptance with this body's hash and the final settlement, today's shape for a finished intent (`src/trusted_router/services/async_settle_handler.py:197`): final (lines 415 and 416) | 200, the plain settle shape with its cost: final (lines 324 to 327) | 200, the same: final (`qcp:enclave-go/internal/trustedrouter/client.go:1387`) |
+| finished: this body won | 200, a duplicate acceptance with this body's hash and the final settlement, settled, with the winner's cost, built from the lease's answer in the shape `response` gives a finished intent it resolves (`src/trusted_router/services/async_settle_handler.py:179` and `:197`); today only the outbox mode resolves one, and the memory handoff's duplicate is a pending 202 (line 304): final (lines 415 and 416) | 200, the plain settle shape with its cost: final (lines 324 to 327) | 200, the same: final (`qcp:enclave-go/internal/trustedrouter/client.go:1387`) |
 | decided otherwise, or another body won | 409: `sync` at once (lines 406, 259 and 268) | 200, the plain shape, already settled with the lease's outcome and cost: final (line 327) | the same: final |
 | no durable decision yet | 200, `sync_required`: `sync` at once (line 422) | 503: tried three times (line 317), then the older wire in the same call (line 271) | 503: retried within 28 seconds (`qcp:enclave-go/internal/trustedrouter/settlement_retry.go:56`), then queued and parked (§4.3); never final |
-| a ticket refused, 401, as today | unknown: three tries, then `sync` (lines 434 and 259) | not checked: `sync` mode allows expiry and checks no epoch | carries no ticket |
+| a ticket refused for its authority epoch or journal region, 401, as today | unknown: three tries, then `sync` (lines 434 and 259) | not checked: `sync` mode allows expiry and checks neither, so it answers as a row above | carries no ticket |
+| a ticket refused for its signature or its binding to the terminal, 401, as today (`src/trusted_router/services/async_settle_handler.py:117` to `:126`) | unknown: three tries, then `sync` (lines 434 and 259), which refuses it again | a rejection, not final, and soft (lines 324 and 278), so no fall back to the older wire in that call, which only a 5xx or a network failure earns (lines 314, 317 and 271): the settle fails (`qcp:enclave-go/internal/trustedrouter/client.go:1367`) and only its older-wire copy recovers it (below) | carries no ticket, so is never refused so |
 | pending, a 202, never given | final at once (line 426) | a rejection, not final (line 324) | final, as any answer below 400 (`qcp:enclave-go/internal/trustedrouter/client.go:1825`) |
+
+A signature or binding refusal does not clear on its own: `sync` mode checks
+both, as `async-v1` does, so a ticket signed with a key Python no longer
+trusts, or bound to other terms, is refused in both modes, and the gateway's
+call ends with an error. Only the settle's older-wire copy, which carries no
+ticket, can then reach the lease. From step 5, which every mark follows, a
+settle that fails once is parked in the gateway's bucket, whatever its kind
+(§7), and the sweeper replays its older-wire body with no age limit, treating
+a 503 as a retry (`classify`,
+`qcp:enclave-go/internal/settleoutbox/sweeper.go:573`). Each gateway lists a
+page of the bucket every minute, and a replay that failed is eligible again
+within one to two minutes (`DefaultSweepInterval`, `DefaultLease` and
+`backoff`, `sweeper.go:45`, `:50` and `:469`). Each replay asks the lease,
+priced from the row's frozen facts (above), so the settle is final at the first
+replay after the lease decides; if the lease decided otherwise first, the
+replay gets that decision (§4.4). Before step 5 the copy waits in the
+gateway's queue first (§4.3), and no workspace is marked then. The tests:
+`test_marked_sync_settle_signature_refused_then_older_wire_replay_finishes` and
+`test_marked_sync_settle_binding_refused_then_older_wire_replay_finishes`, in
+which the `sync` answer is a 401, with nothing written and no lease asked, and
+the same settle's older-wire body then asks the lease and is answered finished;
+the golden cells cover the gateway's side.
 
 So no answer is final before the lease decides, and every answer before then
 moves the gateway toward `sync` mode or the older wire, both of which ask the
-lease again. The gateway tries `async-v1` only on a settle's first call, and
+lease again, or, for a signature or binding refusal, toward the older-wire
+copy alone. The gateway tries `async-v1` only on a settle's first call, and
 only with the ticket's margin left (line 251), so an expired ticket mostly
 arrives in `sync` mode already. The tests:
 `test_marked_async_v1_settle_without_decision_answers_sync_required`, for an
@@ -400,8 +429,9 @@ finality included, as the check that the test can fail.
 A refund of a marked row whose settle won is answered with the settle's
 outcome, and its intent is marked done with nothing written, since the
 auditor writes the winner; today that refund is left undecided (§3).
-Otherwise a refund keeps today's intent, and meets a settle at the lease as it
-does today.
+Otherwise a refund keeps today's intent, committed before it answers, as the
+outbox mode commits one, never through the memory handoff (above), and meets a
+settle at the lease as it does today.
 
 A finished answer, on either wire, states the winner's facts, never a losing
 body's. The owner's answer carries the winning record's digest (step 6). When
