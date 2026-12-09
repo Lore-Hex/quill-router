@@ -210,3 +210,29 @@ def test_buyer_pool_console_end_to_end_against_postgres(
     assert r_other_order.status_code == 404
     assert r_other_missing.status_code == 404
     assert r_other_order.text == r_other_missing.text
+
+    # 5. ?show=open hides filled orders (showing "No open orders.") and surfaces open ones.
+    r_open_empty = buyer_client.get("/console/pool?show=open")
+    assert r_open_empty.status_code == 200
+    assert "No open orders." in r_open_empty.text
+    assert "batch-pg-console-1" not in r_open_empty.text
+
+    service.book.place_order(
+        order_id="buyer-pg-ord-open",
+        grade="advanced",
+        owner=buyer_ws.id,
+        batch_id="batch-pg-console-open",
+        limit_price=60_000_000,
+        quantity=2,
+        hold_microdollars=5_000_000,
+        lifetime_seconds=3600,
+    )
+    r_open = buyer_client.get("/console/pool?show=open")
+    assert r_open.status_code == 200
+    assert "batch-pg-console-open" in r_open.text
+    assert "batch-pg-console-1" not in r_open.text
+
+    r_other_open = other_client.get("/console/pool?show=open")
+    assert r_other_open.status_code == 200
+    assert "No open orders." in r_other_open.text
+    assert "batch-pg-console-open" not in r_other_open.text

@@ -14,7 +14,15 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from trusted_router.token_auction.clearing import Ask, Bid, Clearing, Fill, clear
+from trusted_router.token_auction.clearing import (
+    Ask,
+    Bid,
+    Clearing,
+    Fill,
+    clear,
+    clear_solo,
+    solo_clearing_price,
+)
 from trusted_router.token_auction.lifecycle import MAX_OFFER_CONCURRENCY, MAX_ORDER_REQUESTS
 from trusted_router.token_auction.pricing import (
     BASIS_POINTS,
@@ -899,3 +907,180 @@ def test_raising_the_limit_of_a_filled_order_moves_neither_the_price_nor_any_qua
 
     assert (after.price, after.volume) == (before.price, before.volume)
     assert _filled(after) == _filled(before)
+
+
+# --- Solo rounds (Pool Instant) ----------------------------------------------
+
+
+def test_solo_clearing_price_is_buyers_limit_not_marginal_ask() -> None:
+    assert solo_clearing_price(50, 30) == 50
+    assert solo_clearing_price(50, 50) == 50
+
+
+def test_clear_solo_fills_cheapest_first_at_buyers_limit_when_filled_whole() -> None:
+    asks = [
+        ask("dear", "p2", 40, 10, sequence=2),
+        ask("cheap", "p1", 30, 3, sequence=1),
+        ask("within-limit-unused", "p3", 45, 7, sequence=3),
+        ask("above-limit", "p4", 51, 9, sequence=4),
+    ]
+    result = clear_solo(bid("o1", "w1", 50, 5), asks)
+
+    assert result == Clearing(
+        price=50,
+        volume=5,
+        fills=(Fill("o1", "cheap", 3), Fill("o1", "dear", 2)),
+        demand_at_price=5,
+        supply_at_price=20,
+        self_match_blocked=(),
+    )
+
+
+def test_clear_solo_fills_in_part_at_buyers_limit_and_never_uses_ask_above_bid() -> None:
+    asks = [
+        ask("a1", "p1", 25, 3, sequence=1),
+        ask("a2", "p2", 35, 4, sequence=2),
+        ask("too-dear", "p3", 51, 10, sequence=3),
+    ]
+    result = clear_solo(bid("o1", "w1", 50, 10), asks)
+
+    assert result == Clearing(
+        price=50,
+        volume=7,
+        fills=(Fill("o1", "a1", 3), Fill("o1", "a2", 4)),
+        demand_at_price=10,
+        supply_at_price=7,
+        self_match_blocked=(),
+    )
+    assert result.volume == min(result.demand_at_price, result.supply_at_price)
+
+
+def test_clear_solo_uses_an_offer_priced_exactly_at_the_buyers_limit() -> None:
+    """An offer is used when its limit is at or below the buyer's limit: equal counts."""
+    asks = [
+        ask("at-limit", "p1", 50, 4, sequence=1),
+        ask("one-above", "p2", 51, 4, sequence=2),
+    ]
+    result = clear_solo(bid("o1", "w1", 50, 6), asks)
+
+    assert result == Clearing(
+        price=50,
+        volume=4,
+        fills=(Fill("o1", "at-limit", 4),),
+        demand_at_price=6,
+        supply_at_price=4,
+        self_match_blocked=(),
+    )
+
+
+def test_clear_solo_ranks_equal_price_offers_by_earlier_arrival_then_id() -> None:
+    asks = [
+        ask("a-second", "p2", 30, 5, sequence=2),
+        ask("b-first", "p1", 30, 5, sequence=1),
+    ]
+    assert clear_solo(bid("o1", "w1", 40, 5), asks).fills == (Fill("o1", "b-first", 5),)
+
+    tied = [ask("z-id", "p1", 30, 5, sequence=7), ask("a-id", "p2", 30, 5, sequence=7)]
+    assert [clear_solo(bid("o1", "w1", 40, 5), order).fills for order in (tied, tied[::-1])] == [
+        (Fill("o1", "a-id", 5),)
+    ] * 2
+
+
+def test_clear_solo_trades_nothing_when_no_ask_is_at_or_below_bid_or_book_empty() -> None:
+    empty = Clearing(
+        price=None,
+        volume=0,
+        fills=(),
+        demand_at_price=0,
+        supply_at_price=0,
+        self_match_blocked=(),
+    )
+    assert clear_solo(bid("o1", "w1", 29, 5), [ask("a1", "p1", 30, 10)]) == empty
+    assert clear_solo(bid("o1", "w1", 50, 5), []) == empty
+    assert clear_solo(bid("o1", "w1", 50, 5), iter([])) == empty
+
+
+def test_clear_solo_blocks_and_reports_buyers_own_offer_same_as_clear() -> None:
+    only_own = clear_solo(bid("own", "p1", 90, 5), [ask("a1", "p1", 30, 5)])
+    assert only_own == Clearing(
+        price=None,
+        volume=0,
+        fills=(),
+        demand_at_price=0,
+        supply_at_price=0,
+        self_match_blocked=("own",),
+    )
+
+    with_other = clear_solo(
+        bid("own", "p1", 90, 5),
+        [ask("a1", "p1", 30, 5), ask("a2", "p2", 40, 5)],
+    )
+    assert with_other == Clearing(
+        price=None,
+        volume=0,
+        fills=(),
+        demand_at_price=0,
+        supply_at_price=0,
+        self_match_blocked=("own",),
+    )
+
+
+def test_clear_solo_validates_inputs_and_reads_iterator_once() -> None:
+    asks = [ask("a2", "p2", 40, 2, sequence=2), ask("a1", "p1", 30, 2, sequence=1)]
+    b = bid("o1", "w1", 50, 3)
+    assert clear_solo(b, iter(asks)) == clear_solo(b, asks)
+
+    with pytest.raises(ValueError, match="duplicate offer_id"):
+        clear_solo(b, [ask("a1", "p1", 30), ask("a1", "p2", 40)])
+    with pytest.raises(ValueError, match="order o1"):
+        clear_solo(bid("o1", "w1", 0, 1), asks)
+    with pytest.raises(ValueError, match="order o1"):
+        clear_solo(Bid("o1", "p1", 50, True, 0, 0), [ask("a1", "p1", 30)])
+    with pytest.raises(ValueError, match="offer a1"):
+        clear_solo(b, [ask("a1", "p1", -1, 1)])
+
+
+@given(books(sellers=(*SELLERS, "w1"), tied_arrivals=True), st.randoms(use_true_random=False))
+def test_clear_solo_properties_and_permutation_invariance(
+    book: tuple[list[Bid], list[Ask]], rng: object
+) -> None:
+    bids, asks = book
+    if not bids:
+        return
+    solo_bid = bids[0]
+    shuffled_asks = list(asks)
+    rng.shuffle(shuffled_asks)  # type: ignore[attr-defined]
+
+    result = clear_solo(solo_bid, asks)
+    assert clear_solo(solo_bid, shuffled_asks) == result
+    assert clear_solo(solo_bid, iter(asks)) == result
+
+    sellers = {a.owner for a in asks}
+    if solo_bid.owner in sellers:
+        assert result.self_match_blocked == (solo_bid.order_id,)
+        assert result.volume == 0
+        assert result.price is None
+        assert result.fills == ()
+        return
+
+    assert result.self_match_blocked == ()
+    eligible_supply = sum(a.quantity for a in asks if a.limit_price <= solo_bid.limit_price)
+    expected_volume = min(solo_bid.quantity, eligible_supply)
+    assert result.volume == expected_volume
+    assert sum(f.quantity for f in result.fills) == result.volume
+    ask_by_id = {a.offer_id: a for a in asks}
+    for fill in result.fills:
+        assert fill.order_id == solo_bid.order_id
+        assert fill.quantity <= ask_by_id[fill.offer_id].quantity
+        assert ask_by_id[fill.offer_id].limit_price <= solo_bid.limit_price
+        assert ask_by_id[fill.offer_id].owner != solo_bid.owner
+
+    if expected_volume == 0:
+        assert result.price is None
+        assert result.demand_at_price == 0
+        assert result.supply_at_price == 0
+    else:
+        assert result.price == solo_bid.limit_price
+        assert result.demand_at_price == solo_bid.quantity
+        assert result.supply_at_price == eligible_supply
+        assert result.volume == min(result.demand_at_price, result.supply_at_price)

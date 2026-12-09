@@ -248,3 +248,13 @@ def catalog_get(client: httpx.Client, url: str, **kwargs: Any) -> httpx.Response
     if not paginated:
         return first
     return httpx.Response(200, json=payload, request=httpx.Request("GET", url))
+
+
+def lists_endpoint(row: dict[str, Any], path: str) -> bool:
+    """Whether a feed's model row lists this API path, whatever else it lists.
+
+    A provider may add paths to a model without changing the reviewed one.
+    The caller still checks the price and billing unit separately.
+    """
+    endpoints = row.get("endpoints")
+    return isinstance(endpoints, list) and path in endpoints
