@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import os
 
+# Before anything slow: on macOS the `pytest` script leaks kernel memory.
+import tests.macos_launch_guard  # noqa: F401 - import-time side effect
+
 # The per-test footprint recorder, opt-in (the Test map workflow's shards set
 # TR_TESTMAP_OUT). Imported before anything else so the application's
 # import-time reads and memoized functions are recorded; see the module.
