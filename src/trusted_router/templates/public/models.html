@@ -42,6 +42,14 @@
   </div>
 
   <div class="models-filters">
+    {#- Desktop searches here, beside the filters; smaller screens use the search box in the sticky header. #}
+    <label class="models-filter models-filter-search">
+      <span class="models-filter-label">Search</span>
+      <span class="models-search-box">
+        <input type="search" data-model-search aria-label="Search models" aria-controls="model-results" placeholder="Name, family or provider" autocomplete="off" spellcheck="false">
+        <kbd aria-hidden="true">⌘K</kbd>
+      </span>
+    </label>
     {#- Phones and tablets: the other filters live in a panel that slides up from the bottom (models.js).
         On wider screens the panel's wrapper has no box of its own and the filters sit in one row, as designed. #}
     <div class="models-filter-sheet" id="models-filter-sheet" aria-labelledby="models-filter-sheet-title" data-filter-sheet>

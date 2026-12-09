@@ -24,7 +24,21 @@ html:has(.tbar--catalog){scroll-padding-top:0}
 .models-filter-sort{flex:0 1 200px}
 .models-select[hidden]{display:none}
 .models-filter-label{font:600 13px/1 var(--mt-mono);letter-spacing:.12em;text-transform:uppercase;color:var(--mt-ink)}
-.models-dd>summary,.models-select{box-sizing:border-box;display:flex;align-items:center;min-height:40px;border:1px solid var(--mt-ink);border-radius:0;background:var(--mt-box);color:var(--mt-ink);font:400 15px/1 var(--mt-sans)}
+.models-filter-search{flex:0 1 232px}
+.models-search-box{gap:8px;padding:0 10px 0 12px}
+.models-search-box input{all:unset;flex:1;min-width:0;font:inherit;color:inherit}
+/* One focus outline, on the box: the field inside draws none of its own. */
+.models-table-explorer .models-search-box input:is(:focus,:focus-visible){outline:none;box-shadow:none}
+.models-search-box input::-webkit-search-cancel-button{appearance:none;width:16px;height:16px;margin:0;cursor:pointer;background:var(--mt-ink-2);mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 4l8 8M12 4l-8 8' stroke='black' stroke-width='1.5'/%3E%3C/svg%3E") center/16px no-repeat}
+.models-search-box input::-webkit-search-cancel-button:hover{background:var(--mt-ink)}
+/* The shortcut hint shows only while the box is empty and not in use, and never on touch screens. */
+.models-search-box:focus-within kbd,.models-search-box:has(input:not(:placeholder-shown)) kbd{display:none}
+
+@media (hover:none){.models-search-box kbd{display:none}}
+.models-search-box input::placeholder{color:var(--mt-ink-2)}
+.models-search-box kbd{font:400 11px/1 var(--mt-mono);color:var(--mt-ink-2)}
+.models-search-box:focus-within{outline:none;box-shadow:inset 0 0 0 1px var(--mt-ink)}
+.models-search-box,.models-dd>summary,.models-select{box-sizing:border-box;display:flex;align-items:center;min-height:40px;border:1px solid var(--mt-ink);border-radius:0;background:var(--mt-box);color:var(--mt-ink);font:400 15px/1 var(--mt-sans)}
 .models-dd>summary{cursor:pointer;justify-content:space-between;gap:12px;padding:0 14px;list-style:none}
 .models-dd>summary::-webkit-details-marker{display:none}
 .models-dd>summary::after{content:"";flex:none;width:7px;height:7px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:translateY(-2px) rotate(45deg)}
@@ -357,3 +371,15 @@ html:has(.tbar--catalog){scroll-padding-top:0}
 @media (prefers-reduced-motion:reduce){.models-filter-sheet[data-open],.models-sheet-dim:not([hidden]){animation:none}}
 /* Phones: each label sits above its definition so the text keeps the full width. */
 @media (max-width:600px){.models-dev-notes .catalog-privacy-legend{grid-template-columns:minmax(0,1fr);gap:0}.models-dev-notes .catalog-privacy-legend dd{margin-bottom:8px}}
+/* One search box at a time: beside the filters on desktop (as in the design), in the sticky header on smaller screens,
+   where the filter row has no room for it. */
+@media (min-width:1120px){.trnav .tbar--catalog .search{display:none}}
+/* Wide screens: search and every filter on one row; the boxes narrow a little before anything wraps. */
+@media (min-width:901px){
+  .models-filters{flex-wrap:nowrap}
+  .models-filters .models-filter{min-width:0}
+  .models-dd>summary>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .models-open-weights{flex:none;white-space:nowrap}
+}
+
+@media (max-width:1119px){.models-filters .models-filter-search{display:none}}

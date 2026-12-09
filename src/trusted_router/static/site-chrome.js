@@ -74,6 +74,8 @@
   }
 
   const catalogSearch = $("[data-model-search]");
+  // /models also has a search box beside its filters on wide screens; the shortcut goes to whichever box shows.
+  const visibleCatalogSearch = () => [...document.querySelectorAll("[data-model-search]")].find((box) => box.getClientRects().length) || catalogSearch;
   // Narrow phones have room for one word in the header box: "Models", as on every other page's search button.
   // The accessible label stays "Search models".
   if (catalogSearch) {
@@ -91,7 +93,9 @@
     event.preventDefault();
     if (catalogSearch) {
       closeMenu();
-      catalogSearch.focus({ preventScroll: true });
+      const box = visibleCatalogSearch();
+      // The header box is always on screen; the box beside the filters may need scrolling into view.
+      box.focus({ preventScroll: Boolean(box.closest(".trnav")) });
     } else {
       openSearch(active);
     }

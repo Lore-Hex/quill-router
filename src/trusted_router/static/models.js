@@ -13,7 +13,12 @@
   }
 
   const results = explorer.querySelector("[data-model-results]");
-  const search = document.querySelector("[data-model-search]");
+  // Two search boxes: beside the filters on desktop, in the sticky header on smaller screens.
+  // CSS shows one at a time; both hold the same text, and `search` is the one read.
+  const searchBoxes = [...document.querySelectorAll("[data-model-search]")];
+  const search = searchBoxes[0];
+  const setSearch = (value) => searchBoxes.forEach((box) => { box.value = value; });
+  const visibleSearch = () => searchBoxes.find((box) => box.getClientRects().length) || search;
   const sort = explorer.querySelector("[data-model-sort]");
   const count = explorer.querySelector("[data-model-result-count]");
   const empty = explorer.querySelector("[data-model-empty]");
@@ -21,8 +26,9 @@
   const clearButtons = [...explorer.querySelectorAll("[data-model-clear]")];
   const requestLinks = [...document.querySelectorAll("[data-model-request]")];
   // The search shortcut is ⌘K on Apple keyboards and Ctrl K everywhere else.
-  const shortcutHint = document.querySelector(".tbar--catalog .search kbd");
-  if (shortcutHint && !/Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent)) shortcutHint.textContent = "Ctrl K";
+  if (!/Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent)) {
+    document.querySelectorAll(".tbar--catalog .search kbd, .models-search-box kbd").forEach((hint) => { hint.textContent = "Ctrl K"; });
+  }
   const cards = [...explorer.querySelectorAll("[data-model-card]")];
   const kindTabs = [...explorer.querySelectorAll("[data-model-kind-tab]")];
   const kindRow = explorer.querySelector("[data-model-kind-row]");
@@ -93,7 +99,7 @@
   const isMedia = (card) => card.dataset.kind === "image" || card.dataset.kind === "video";
 
   // Read the link: new parameters first, then the old ?filter= values.
-  search.value = params.get("q") || "";
+  setSearch(params.get("q") || "");
   const requestedSort = params.get("sort") === "input" ? "price" : params.get("sort");
   if ([...sort.options].some((option) => option.value === requestedSort)) sort.value = requestedSort;
   const legacyFilter = explorer.dataset.initialFilter;
@@ -259,16 +265,18 @@
     trackSort(sort.value);
     refresh();
   }));
-  search.addEventListener("input", () => {
+  searchBoxes.forEach((box) => box.addEventListener("input", () => {
+    searchBoxes.forEach((other) => { if (other !== box) other.value = box.value; });
     visibleLimit = pageSize;
     scheduleSearch(render());
-    // The search box stays in the sticky header: bring the top of the list (tabs and result count) just under it,
-    // from above or below, so typing always shows its results.
+    if (!box.closest(".trnav")) return;
+    // The header box stays on screen while the page scrolls: bring the top of the list (tabs and result count)
+    // just under the header, from above or below, so typing always shows its results.
     const headerBottom = document.querySelector(".trnav")?.getBoundingClientRect().bottom || 0;
     const top = explorer.getBoundingClientRect().top;
     if (Math.abs(top - headerBottom) > 1) window.scrollTo({ top: window.scrollY + top - headerBottom, behavior: "instant" });
-  });
-  search.addEventListener("blur", flushSearch);
+  }));
+  searchBoxes.forEach((box) => box.addEventListener("blur", flushSearch));
   window.addEventListener("pagehide", flushSearch);
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") flushSearch();
@@ -322,12 +330,12 @@
     flushSearch();
     lastSearch = "";
     if (sort.value !== "featured") trackSort("featured");
-    search.value = "";
+    setSearch("");
     sort.value = "featured";
     privacyOptions.forEach((option) => { option.checked = option.value === "open"; });
     originOptions.forEach((option) => { option.checked = false; });
     openWeights.checked = false;
-    search.focus();
+    visibleSearch().focus();
     refresh();
   }));
 

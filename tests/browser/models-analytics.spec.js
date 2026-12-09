@@ -25,7 +25,7 @@ test('catalog events debounce search and preserve privacy without duplicate rend
   await page.goto('/models?q=initial-query');
   await page.clock.runFor(600);
   expect(sent).toHaveLength(0); // restored URL state is not a new interaction
-  const search = page.locator('[data-model-search]');
+  const search = page.locator('[data-model-search]:visible');
   await search.fill('private-query-canary');
   await page.clock.runFor(250);
   await search.fill('private-query-canary-final');
@@ -85,7 +85,7 @@ for (const signal of ['globalPrivacyControl', 'doNotTrack']) {
     }), signal);
     const sent = await capture(page);
     await page.goto('/models');
-    await page.locator('[data-model-search]').fill('private-query-canary');
+    await page.locator('[data-model-search]:visible').fill('private-query-canary');
     await choose(page, '[data-sort-summary]', '[data-sort-option][value="name"]');
     await choose(page, '[data-privacy-summary]', '[data-privacy-option][value="zdr"]');
     await page.waitForTimeout(600);
@@ -98,10 +98,10 @@ test('failed telemetry leaves search and sorting usable', async ({ page }) => {
   page.on('pageerror', error => errors.push(error.message));
   await page.route('**/analytics/events', route => route.abort());
   await page.goto('/models');
-  await page.locator('[data-model-search]').fill('private-query-canary');
+  await page.locator('[data-model-search]:visible').fill('private-query-canary');
   await page.waitForTimeout(600);
   await expect(page.locator('[data-model-empty]')).toBeVisible();
-  await page.locator('[data-model-search]').fill('deepseek');
+  await page.locator('[data-model-search]:visible').fill('deepseek');
   await choose(page, '[data-sort-summary]', '[data-sort-option][value="name"]');
   await expect(page.locator('[data-model-empty]')).toBeHidden();
   expect(errors).toEqual([]);
@@ -110,7 +110,7 @@ test('failed telemetry leaves search and sorting usable', async ({ page }) => {
 test('clearing then quickly repeating a successful search counts a new search', async ({ page }) => {
   const sent = await capture(page);
   await page.goto('/models');
-  const search = page.locator('[data-model-search]');
+  const search = page.locator('[data-model-search]:visible');
   await search.fill('deepseek');
   await expect.poll(() => sent.length).toBe(1);
   // Clear and retype without giving the empty value its own debounce interval.
