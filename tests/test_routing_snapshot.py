@@ -467,6 +467,8 @@ _QCP_1044_NEW_EXPLICIT_ORIGIN = {
     ("deepinfra", "canopylabs/orpheus-3b-0.1-ft"),
     ("deepinfra", "sesame/csm-1b"),
     ("deepinfra", "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b"),
+    ("deepinfra", "nace-ai/drex-max"),
+    ("deepinfra", "nace-ai/drex-max-finance"),
     ("deepinfra", "qwen/qwen3-asr-0.6b"),
     ("together", "nvidia/parakeet-tdt-0.6b-v3"),
     ("openai", "openai/gpt-transcribe"),

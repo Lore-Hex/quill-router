@@ -11,6 +11,7 @@ from trusted_router.provider_contracts import (
     BEDROCK_RUNTIME_PROFILES,
     COHERE_COMMAND_NATIVE,
     DEEPINFRA_ADDITIONAL_AUDIO,
+    DREX_DECISIONS,
     GCP_METERED_ASR_ROUTES,
     MINIMAX_SPEECH_28,
     MISTRAL_TYPED_MODELS,
@@ -67,6 +68,10 @@ _QUALIFIED_IMAGE_ORIGINS = {
 
 
 def _runtime_catalog_available(endpoint: ModelEndpoint, control_plane_region: str) -> bool:
+    if endpoint.model_id in DREX_DECISIONS and (
+        endpoint.provider != "deepinfra" or endpoint.usage_type != "Credits" or endpoint.upstream_id != endpoint.model_id
+    ):
+        return False
     if endpoint.provider == "grok" and endpoint.model_id == XAI_IMAGINE_2:
         if endpoint.usage_type != "Credits" or endpoint.upstream_id != "grok-imagine-image-2.0":
             return False
@@ -141,6 +146,7 @@ def apply_gateway_admission_holds(
         runtime_unavailable = (
             (endpoint.provider == "maple" or bedrock_runtime or google_decision or tinfoil_inkling or xai_image
              or mistral_typed or gcp_native or alibaba_image or deepinfra_audio
+             or endpoint.model_id in DREX_DECISIONS
              or endpoint.model_id in MINIMAX_SPEECH_28 or endpoint.model_id in OPENAI_IMAGE_26)
             and not _runtime_catalog_available(endpoint, region)
         )
