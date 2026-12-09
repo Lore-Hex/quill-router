@@ -977,6 +977,131 @@ new = '''
     /\ FALSE
 '''
 
+[RecordHandover]
+# docs/design/fast-admission-terminals.md, section 4.
+state = "planned"
+code = ["fastpath/internal/store/requestrows.go"]
+
+# Assumption A1: the lease decides once.
+[[RecordHandover.mutants]]
+name = "the-lease-decides-again"
+violates = "RecordsTheDecision"
+old = '''
+TakeRow ==
+    /\ ~up
+    /\ decided = "none"
+'''
+new = '''
+TakeRow ==
+    /\ ~up
+'''
+
+# Assumption A2: a settle answered by a release from before the full record
+# leaves the auditor nothing to write, and this release writes nothing itself.
+[[RecordHandover.mutants]]
+name = "a-settle-without-its-rows"
+violates_property = "Recorded"
+old = '''
+    /\ decided' = job[p]
+    /\ carried' = TRUE
+'''
+new = '''
+    /\ decided' = job[p]
+    /\ carried' = FALSE
+'''
+
+# Assumption A3: a reaper from before section 4.4 refunds an open row without
+# asking the lease.
+[[RecordHandover.mutants]]
+name = "the-reaper-does-not-ask"
+violates = "RecordsTheDecision"
+old = '''    /\ Answered("reaper", "none")'''
+new = '''    /\ Answered("reaper", "refund")'''
+
+# The claim on open rows: the reaper and a handler both write one reap.
+[[RecordHandover.mutants]]
+name = "python-counts-again"
+violates = "CountedOnce"
+old = '''usage' = IF row = "open" /\ d \notin Uncharged THEN'''
+new = '''usage' = IF d \notin Uncharged THEN'''
+
+# The same, for a record the auditor is given twice.
+[[RecordHandover.mutants]]
+name = "the-auditor-counts-again"
+violates = "CountedOnce"
+old = '''    /\ usage' = IF row = "open" THEN usage + 1 ELSE usage'''
+new = '''    /\ usage' = usage + 1'''
+
+# A settle in the drain log has not won: another row may be before it.
+[[RecordHandover.mutants]]
+name = "recorded-is-finished"
+violates = "ToldTheTruth"
+old = '''
+    /\ ans[h] = "settle"
+'''
+new = '''
+    /\ ans[h] \in {"settle", "recorded"}
+'''
+
+[[RecordHandover.mutants]]
+name = "kept-with-no-intent"
+violates = "KeptIsKept"
+old = '''
+    /\ intent' = [intent EXCEPT ![job[h]] = IF @ = "none" THEN "pending" ELSE @]
+'''
+new = '''
+    /\ intent' = intent
+'''
+
+# A crash between the two loses the records.
+[[RecordHandover.mutants]]
+name = "done-before-writing"
+violates = "DoneIsWritten"
+old = '''
+    /\ aud = "wrote"
+    /\ aud' = "done"
+'''
+new = '''
+    /\ decided = "settle"
+    /\ aud' = "done"
+'''
+
+# An intent ends with the request, whichever terminal won.
+[[RecordHandover.mutants]]
+name = "an-intent-that-lost-waits"
+violates_property = "IntentsEnd"
+old = '''
+    /\ row # "open"
+    /\ intent' = [intent EXCEPT ![t] = "done"]
+'''
+new = '''
+    /\ row = t
+    /\ intent' = [intent EXCEPT ![t] = "done"]
+'''
+
+# The drain log keeps one row of a terminal, however often it is sent.
+[[RecordHandover.mutants]]
+name = "a-terminal-recorded-twice"
+violates = "TypeOK"
+old = '''IF Len(rows) < 2 /\ << job[p] >> # rows THEN'''
+new = '''IF Len(rows) < 2 THEN'''
+
+# The second fence: a handler that also writes a won settle itself, as Python
+# does for a request with no mark, claims open rows or none.
+[[RecordHandover.survivors]]
+name = "python-writes-it-too"
+old = '''
+    /\ told' = told \cup {"finished"}
+    /\ Idle(h)
+    /\ UNCHANGED << lease, records, aud, intent, sends, faults >>
+'''
+new = '''
+    /\ told' = told \cup {"finished"}
+    /\ Write("settle")
+    /\ Idle(h)
+    /\ UNCHANGED << lease, aud, intent, sends, faults >>
+'''
+
 [SurfaceCutover]
 state = "implemented"
 unswept = "written before the guard table; its mutants are its hand-run notes"

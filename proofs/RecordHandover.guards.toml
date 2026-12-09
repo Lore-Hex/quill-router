@@ -1,0 +1,477 @@
+# Every guard of every action, and what breaks when it alone is removed.
+# Written by proofs/guard_sweep.py. Each `why` is written by hand and kept.
+
+inputs_sha256 = "ca6e4fa28f59d35183591fcb26b51226df71e45125618a039c8b2f8ecb47cac5"
+
+# The distinct states each configuration reaches with every guard in place.
+[states]
+"RecordHandover.cfg" = 61114
+
+[[guard]]
+action = "Send"
+text = '''/\ pc[h] = "idle"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+A handler that sends a new terminal while still handling one drops the first, as a crash then a send does, only without counting a fault: new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "Send"
+text = '''/\ sends < MaxSends'''
+breaks = "TypeOK"
+why = '''
+A bound of the model: the terminals the gateway sends, retries included.
+'''
+
+[[guard]]
+action = "Send"
+text = '''/\ row = "open"'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+A settled row answers by itself. Without the guard a handler asks after the row is written, as one that sent just before the write already does: no new state.
+'''
+
+[[guard]]
+action = "DrainTake"
+text = '''/\ pc["drain"] = "idle"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+A drain that takes an intent while still asking for another drops the first, as a crash then a take does, only without counting a fault: new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "DrainTake"
+text = '''/\ intent[t] = "pending"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+A drain that asks for a terminal no intent holds asks as a handler would: the lease answers its decision, or the drain log takes the terminal as a handler's call would. It writes only what the lease decided, under the claim on open rows, so every claim reads it the same; the intents it marks done were never pending, which no claim counts.
+'''
+
+[[guard]]
+action = "DrainTake"
+text = '''/\ row = "open"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+With the row written the lease has decided, so the drain's ask is answered with the decision, its write claims nothing, and it marks the intent done, as DrainDone would.
+'''
+
+[[guard]]
+action = "DrainDone"
+text = '''/\ intent[t] = "pending"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Marking done a terminal that never had an intent: no claim counts an intent that was never pending.
+'''
+
+[[guard]]
+action = "DrainDone"
+text = '''/\ row # "open"'''
+breaks = "KeptIsKept"
+
+[[guard]]
+action = "ReaperTake"
+text = '''/\ pc["reaper"] = "idle"'''
+breaks = "Recorded"
+
+[[guard]]
+action = "ReaperTake"
+text = '''/\ row = "open"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+With the row written the lease has decided: the reaper is answered with the decision, and its write claims nothing.
+'''
+
+[[guard]]
+action = "Decide"
+text = '''/\ pc[p] = "ask"'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+A process holding an answer, of a call that failed while the owner was up, has the terminal decided as if the call had arrived: states the call arriving reaches.
+'''
+
+[[guard]]
+action = "Decide"
+text = '''/\ job[p] \in Terminals'''
+breaks = "TypeOK"
+why = '''
+The reaper's job is to look, not a terminal: without the guard its look becomes the lease's decision, a value outside Decisions, which TypeOK reports first. The reaper sends the lease nothing.
+'''
+
+[[guard]]
+action = "Decide"
+text = '''/\ up'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+A lease whose owner is gone decides by the drain log's first row. Deciding a terminal directly is that terminal's row coming first, and the lease still decides once: new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "Decide"
+text = '''/\ decided = "none"'''
+breaks = "ToldTheTruth"
+
+[[guard]]
+action = "Decided"
+text = '''/\ pc[p] = "ask"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+An answer that reaches a process that did not ask is ignored or acted on as if it had asked: it writes only what the lease decided, under the claim on open rows, and anything it keeps is kept for a lease that has decided. New states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "Decided"
+text = '''/\ decided # "none"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Telling an undecided lease's state answers "none", the answer of a call that failed (Fail), only without counting a fault.
+'''
+
+[[guard]]
+action = "Record"
+text = '''/\ pc[p] = "ask"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+A process that already has its answer sends its terminal to the drain log again, as a retry does; the log's first row still decides, once.
+'''
+
+[[guard]]
+action = "Record"
+text = '''/\ job[p] \in Terminals'''
+breaks = "TypeOK"
+why = '''
+The reaper's look would be appended to the drain log, a value outside its type, which TypeOK reports first. The reaper sends the lease nothing.
+'''
+
+[[guard]]
+action = "Record"
+text = '''/\ ~up'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+A front door that cannot reach a live owner appends to the drain log, as it does today when the owner is unreachable from it alone. The owner decides first, and the log's rows are read only once it is gone, so the lease still decides once.
+'''
+
+[[guard]]
+action = "Look"
+text = '''/\ pc["reaper"] = "ask"'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+An idle reaper told "none" is one that took the request and looked; one already answered keeps the same answer: no new state.
+'''
+
+[[guard]]
+action = "Look"
+text = '''/\ decided = "none"'''
+breaks = "Recorded"
+
+[[guard]]
+action = "Fail"
+text = '''/\ pc[p] = "ask"'''
+breaks = "KeptIsKept"
+
+[[guard]]
+action = "Fail"
+text = '''/\ faults < MaxFaults'''
+breaks = "TypeOK"
+why = '''
+A bound of the model: the faults of every actor together.
+'''
+
+[[guard]]
+action = "Lose"
+text = '''/\ pc[p] = "asked"'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+A process that is idle or still asking has no answer to lose: the step spends a fault and reaches states other faults reach.
+'''
+
+[[guard]]
+action = "Lose"
+text = '''/\ faults < MaxFaults'''
+breaks = "TypeOK"
+why = '''
+A bound of the model: the faults of every actor together.
+'''
+
+[[guard]]
+action = "Crash"
+text = '''/\ pc[p] # "idle"'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+An idle process that crashes changes only the fault count, to states other faults reach.
+'''
+
+[[guard]]
+action = "Crash"
+text = '''/\ faults < MaxFaults'''
+breaks = "TypeOK"
+why = '''
+A bound of the model: the faults of every actor together.
+'''
+
+[[guard]]
+action = "Won"
+text = '''/\ pc[h] = "asked"'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Only an answered process has an answer: an idle one has no job and none, and one still asking has none yet, so the step reaches nothing it does not reach from an answer.
+'''
+
+[[guard]]
+action = "Won"
+text = '''/\ job[h] = "settle"'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+A refund that lost to a settle is told finished only when the lease decided the settle, which that settle's own handler is told anyway: no new state. Section 4.2 keeps an intent for it instead (Keep), which the drain leaves until the row is written.
+'''
+
+[[guard]]
+action = "Won"
+text = '''/\ ans[h] = "settle"'''
+breaks = "ToldTheTruth"
+
+[[guard]]
+action = "Otherwise"
+text = '''/\ pc[h] = "asked"'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Only an answered process has an answer: an idle one has no job and none, and one still asking has none yet, so the step reaches nothing it does not reach from an answer.
+'''
+
+[[guard]]
+action = "Otherwise"
+text = '''/\ ans[h] \in Ended'''
+breaks = "CountedOnce"
+
+[[guard]]
+action = "Keep"
+text = '''/\ pc[h] = "asked"'''
+breaks = "KeptIsKept"
+
+[[guard]]
+action = "Keep"
+text = '''/\ ans[h] \notin Ended'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+A handler answered with a refund or a reap keeps an intent instead of writing it. The drain asks again and writes the same decision, so the request is recorded a little later: new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "Keep"
+text = '''/\ << job[h], ans[h] >> # << "settle", "settle" >>'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+A settle that won keeps an intent as well as being finished. The drain asks again, finds the settle won and only marks the intent done (DrainWon), as section 4.2 says it does for an intent kept before the settle won.
+'''
+
+[[guard]]
+action = "DrainWon"
+text = '''/\ pc["drain"] = "asked"'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Only an answered process has an answer: an idle one has no job and none, and one still asking has none yet, so the step reaches nothing it does not reach from an answer.
+'''
+
+[[guard]]
+action = "DrainWon"
+text = '''/\ job["drain"] = "settle"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+A refund intent that lost to a settle is marked done at once instead of left until the row is written (DrainDone). The lease decided the settle, which the auditor writes, so the refund has nothing left to do either way: new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "DrainWon"
+text = '''/\ ans["drain"] = "settle"'''
+breaks = "KeptIsKept"
+
+[[guard]]
+action = "DrainOtherwise"
+text = '''/\ pc["drain"] = "asked"'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Only an answered process has an answer: an idle one has no job and none, and one still asking has none yet, so the step reaches nothing it does not reach from an answer.
+'''
+
+[[guard]]
+action = "DrainOtherwise"
+text = '''/\ ans["drain"] \in Ended'''
+breaks = "CountedOnce"
+
+[[guard]]
+action = "DrainLeave"
+text = '''/\ pc["drain"] = "asked"'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Only an answered process has an answer: an idle one has no job and none, and one still asking has none yet, so the step reaches nothing it does not reach from an answer.
+'''
+
+[[guard]]
+action = "DrainLeave"
+text = '''/\ ans["drain"] \notin Ended'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+A drain that leaves an intent the lease ended goes back to idle, as a crash does; it takes the intent again, or the reaper writes the end and DrainDone finishes the intent: no new state.
+'''
+
+[[guard]]
+action = "ReaperOtherwise"
+text = '''/\ pc["reaper"] = "asked"'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Only an answered process has an answer: an idle one has no job and none, and one still asking has none yet, so the step reaches nothing it does not reach from an answer.
+'''
+
+[[guard]]
+action = "ReaperOtherwise"
+text = '''/\ ans["reaper"] \in Ended'''
+breaks = "CountedOnce"
+
+[[guard]]
+action = "ReaperLeave"
+text = '''/\ pc["reaper"] = "asked"'''
+breaks = "Recorded"
+
+[[guard]]
+action = "ReaperLeave"
+text = '''/\ ans["reaper"] \notin Ended'''
+breaks = "Recorded"
+
+[[guard]]
+action = "OwnerEnds"
+text = '''/\ up'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+A lease whose owner is gone ending itself is the lease ending just before its owner left, whose drain log can still take rows after: no new state.
+'''
+
+[[guard]]
+action = "OwnerEnds"
+text = '''/\ decided = "none"'''
+breaks = "ToldTheTruth"
+
+[[guard]]
+action = "OwnerGone"
+text = '''/\ up'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+An owner already gone leaving again is a step to the same state.
+'''
+
+[[guard]]
+action = "TakeRow"
+text = '''/\ ~up'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+The drain log has rows only once the owner is gone (Record), and an owner never comes back, so the next guard implies this one.
+'''
+
+[[guard]]
+action = "TakeRow"
+text = '''/\ decided = "none"'''
+breaks = "ToldTheTruth"
+
+[[guard]]
+action = "TakeRow"
+text = '''/\ rows # << >>'''
+breaks = "evaluation"
+why = '''
+Without it the lease takes the head of an empty drain log, which TLC cannot evaluate. A lease with no rows is closed by Close instead.
+'''
+
+[[guard]]
+action = "Close"
+text = '''/\ ~up'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+A lease that closes undecided while its owner is up, with no rows, is the owner ending it (OwnerEnds): no new state.
+'''
+
+[[guard]]
+action = "Close"
+text = '''/\ decided = "none"'''
+breaks = "ToldTheTruth"
+
+[[guard]]
+action = "Close"
+text = '''/\ rows = << >>'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Closing over the drain log's rows decides an end the lease could have decided before they arrived, an owner's end then a terminal's Record: no new state. The rows decide a lease that has not decided.
+'''
+
+[[guard]]
+action = "AuditorWrite"
+text = '''/\ aud # "done"'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+A record redelivered after the work is done finds the row written and claims nothing: its state is one the first write reached.
+'''
+
+[[guard]]
+action = "AuditorWrite"
+text = '''/\ decided = "settle"'''
+breaks = "RecordsTheDecision"
+
+[[guard]]
+action = "AuditorWrite"
+text = '''/\ carried'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Here a settle is decided only by a terminal (Decide, TakeRow), and every terminal carries the rows to write, so `carried` holds whenever the lease decided the settle. Assumption A2's mutant, a-settle-without-its-rows, decides one without them; there the guard keeps the auditor from writing a record it does not have, and Recorded fails.
+'''
+
+[[guard]]
+action = "AuditorDone"
+text = '''/\ aud = "wrote"'''
+breaks = "DoneIsWritten"
+
+[[guard]]
+action = "AuditorCrash"
+text = '''/\ aud = "wrote"'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+An auditor that is idle or done crashing only resets work a redelivery repeats harmlessly (AuditorWrite claims nothing on a written row): no new state.
+'''
+
+[[guard]]
+action = "AuditorCrash"
+text = '''/\ faults < MaxFaults'''
+breaks = "TypeOK"
+why = '''
+A bound of the model: the faults of every actor together.
+'''
