@@ -354,6 +354,8 @@ def _authorization(**changes: Any) -> GatewayAuthorization:
     (None, False),
     (_authorization(settled=False), False),
     (_authorization(settled=True, finalization_outcome="refunded", finalized_cost_microdollars=0), False),
+    # A refund with no cost recorded is still a refund.
+    (_authorization(settled=True, finalization_outcome="refunded"), False),
     (_authorization(settled=True, finalization_outcome="settled", finalized_cost_microdollars=0), False),
     (_authorization(settled=True, finalization_outcome="settled", finalized_cost_microdollars=306), True),
 ])
@@ -396,6 +398,7 @@ def setting_reads(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 @pytest.mark.parametrize(("account", "answer"), [
     (None, False),
     (CreditAccount(workspace_id=WORKSPACE), False),
+    (CreditAccount(workspace_id=WORKSPACE, auto_refill_amount_microdollars=1), False),
     (CreditAccount(workspace_id=WORKSPACE, auto_refill_enabled=True), False),
     (CreditAccount(workspace_id=WORKSPACE, auto_refill_enabled=True, auto_refill_amount_microdollars=1), True),
 ])
@@ -536,10 +539,15 @@ def test_the_drain_charges_nothing_for_a_settle_that_charged_nothing(
     assert queued is not None and queued.status == "done"
 
 
+@pytest.mark.parametrize("ending", [
+    {"settled": False},
+    # Not settled is not uncharged, whatever cost the row shows so far.
+    {"settled": False, "finalized_cost_microdollars": 0},
+])
 def test_the_drain_waits_for_a_settle_not_yet_booked(
-    fake_store: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch,
+    fake_store: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch, ending: dict[str, Any],
 ) -> None:
-    calls, drained, queued = _drained(fake_store, monkeypatch, {"settled": False}, "ws-refill-pending")
+    calls, drained, queued = _drained(fake_store, monkeypatch, ending, "ws-refill-pending")
     assert calls == []
     assert drained["outcomes"] == {"settlement_pending": 1}
     assert queued is not None and queued.status == "pending"
