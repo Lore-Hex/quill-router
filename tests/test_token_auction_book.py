@@ -14356,6 +14356,45 @@ def test_fill_instant_past_deadline_expires_without_trading(
     env.assert_invariants()
 
 
+def test_fill_instant_trades_when_demand_and_supply_equal_max_round_total(env: BookEnv) -> None:
+    """The limit refuses totals above it. Demand and supply exactly at the limit trade."""
+    small_book = AuctionBook(env.pool, max_round_total=5)
+    small_book.add_grade("pro-at-limit")
+    small_book.place_offer(
+        offer_id="off-at-limit",
+        grade="pro-at-limit",
+        owner="seller-at-limit",
+        provider="p-at-limit",
+        model="m-at-limit",
+        limit_price=20_000_000,
+        max_concurrency=5,
+    )
+    small_book.resume_offer("off-at-limit")
+    small_book.place_order(
+        order_id="ord-at-limit",
+        grade="pro-at-limit",
+        owner="buyer-at-limit",
+        batch_id="batch-at-limit",
+        limit_price=50_000_000,
+        quantity=5,
+        hold_microdollars=5_000,
+        lifetime_seconds=60,
+    )
+    small_book.record_hold_result("ord-at-limit", refused=False)
+
+    res = small_book.fill_instant("ord-at-limit")
+    assert res.ran is True
+    assert res.refused is False
+    assert res.round is not None
+    assert (res.round.price, res.round.volume) == (50_000_000, 5)
+    assert [(g.offer_id, g.quantity, g.price) for g in res.grants] == [
+        ("off-at-limit", 5, 50_000_000),
+    ]
+    assert res.order.state == OrderState(OrderStatus.EXPIRED, 5, 0, 5, 0)
+
+    env.assert_invariants()
+
+
 def test_fill_instant_max_round_total_refuses_and_expires(env: BookEnv) -> None:
     """(A5) Exceeding max_round_total (via supply or demand) appends round_refused,
     expires the order unfilled with full release, and writes no clear row or grants."""

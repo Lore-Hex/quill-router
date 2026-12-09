@@ -4302,3 +4302,147 @@ def test_pg_desk_instant_ends_an_order_the_round_filled_whole_before_the_solo_st
         assert len(service.book.list_order_grants("ord-whole")) == 1
     finally:
         service.close()
+
+
+def test_pg_desk_instant_verification_error_leaves_the_order_and_no_pause_switch_means_not_paused(
+    pg_dsn: str,
+    scratch_schema: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Two branches of the Instant step. When the verification check raises something other
+    than a closed book, the solo step is skipped, the pause switch is not asked, and the order
+    is left as it is. A desk built without a pause switch treats rounds as not paused."""
+    index_level = 133_000_000
+    monkeypatch.setattr(service_mod.AuctionService, "index_level", lambda _self, _g: index_level)
+
+    store = InMemoryStore()
+    buyer_user = store.ensure_user("u-verr-buyer", "verr-buyer@example.com")
+    buyer_ws = store.create_workspace(
+        str(buyer_user.id), "verr-buyer-ws", trial_credit_microdollars=0
+    )
+    buyer_id = str(buyer_ws.id)
+    assert store.credit_workspace_once(buyer_id, 50_000_000, "seed-verr-buyer") is True
+
+    seller_user = store.ensure_user("u-verr-seller", "verr-seller@example.com")
+    seller_ws = store.create_workspace(
+        str(seller_user.id), "verr-seller-ws", trial_credit_microdollars=0
+    )
+    seller_id = str(seller_ws.id)
+
+    cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_url=pg_dsn,
+        auction_database_schema=scratch_schema,
+        auction_grades="advanced",
+        auction_fee_bps=550,
+    )
+    service = build_auction_service(cfg, store=store)
+    try:
+        service.apply_schema()
+        assert service.tick(budget_seconds=40.0).error_count == 0
+
+        offer_price = pricing.price_at(index_level, 5_000)
+        buyer_limit = ceiling_price(index_level, 10_000)
+        service.book.place_offer(
+            offer_id="off-verr",
+            grade="advanced",
+            owner=seller_id,
+            provider="tinfoil",
+            model="m/verr",
+            limit_price=offer_price,
+            max_concurrency=2,
+        )
+        service.book.resume_offer("off-verr")
+        assert buyer_limit > offer_price
+
+        # 1. The verification check passes while the order is placed and funded,
+        #    and raises an unexpected error when the Instant step asks: by then
+        #    the order is funded and reads "new".
+        verified_calls = {"n": 0, "raised": 0}
+
+        def _verified_then_error() -> None:
+            verified_calls["n"] += 1
+            placed = service.book.get_order("ord-verr")
+            if placed is not None and placed.state.status is OrderStatus.NEW:
+                verified_calls["raised"] += 1
+                raise RuntimeError("verification backend unavailable")
+            service.fence.require_verified()
+
+        paused_calls = {"n": 0}
+
+        def _paused() -> bool:
+            paused_calls["n"] += 1
+            return True
+
+        desk_err = GatewayDesk(
+            book=service.book,
+            pool=service.book_pool,
+            apply_ledger=service.worker.apply,  # type: ignore[attr-defined]
+            index_level=service.index_level,
+            grades=service.grades,
+            fee_bps=service.fee_bps,
+            require_verified=_verified_then_error,
+            rounds_paused=_paused,
+        )
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="trusted_router.token_auction.gateway_desk"):
+            left = desk_err.register_order(
+                order_id="ord-verr",
+                batch_id="batch-verr",
+                owner=buyer_id,
+                api_key_hash="k-verr",
+                grade="advanced",
+                limit_bps=10_000,
+                lifetime_seconds=60,
+                on_deadline=OnDeadline.SPOT,
+                requests=[(1_000, 100)],
+                instant=True,
+            )
+        assert verified_calls["raised"] == 1
+        assert verified_calls["n"] > verified_calls["raised"]
+        # Skipped means skipped: the pause switch is not asked, nothing is matched
+        # and the order is not ended. It rests like an ordinary order.
+        assert paused_calls["n"] == 0
+        assert left.created is True
+        assert left.order.state == OrderState(OrderStatus.NEW, 1, 1, 0, 0)
+        assert service.book.list_order_grants("ord-verr") == ()
+        assert [r.kind for r in service.book.list_order_outbox("ord-verr")] == [OutboxKind.HOLD]
+        desk_lines = [
+            rec.getMessage()
+            for rec in caplog.records
+            if rec.name == "trusted_router.token_auction.gateway_desk"
+        ]
+        assert desk_lines == [
+            "auction_desk.instant_failed order_id=ord-verr error_type=RuntimeError"
+        ]
+
+        # 2. A desk with no pause switch: rounds count as not paused and the solo round runs.
+        desk_no_switch = GatewayDesk(
+            book=service.book,
+            pool=service.book_pool,
+            apply_ledger=service.worker.apply,  # type: ignore[attr-defined]
+            index_level=service.index_level,
+            grades=service.grades,
+            fee_bps=service.fee_bps,
+            require_verified=service.fence.require_verified,
+        )
+        matched = desk_no_switch.register_order(
+            order_id="ord-no-switch",
+            batch_id="batch-no-switch",
+            owner=buyer_id,
+            api_key_hash="k-verr",
+            grade="advanced",
+            limit_bps=10_000,
+            lifetime_seconds=60,
+            on_deadline=OnDeadline.SPOT,
+            requests=[(1_000, 100)],
+            instant=True,
+        )
+        assert matched.order.state == OrderState(OrderStatus.EXPIRED, 1, 0, 1, 0)
+        grants = service.book.list_order_grants("ord-no-switch")
+        assert [(g.offer_id, g.quantity, g.price) for g in grants] == [("off-verr", 1, buyer_limit)]
+    finally:
+        service.close()
