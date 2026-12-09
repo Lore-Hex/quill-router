@@ -1394,6 +1394,7 @@ body.console .console-main:has(.key-list-panel) { background: var(--tr-color-sur
 
 /* Phones: the top bar has no room beside the balance, so search moves into the Menu sidebar. */
 .console-search-menu { display: none; }
+
 @media (max-width: 800px) {
   .console-topbar > .console-search { display: none; }
   .console-sidebar .console-search-menu { display: flex; align-items: center; min-height: 44px; padding: 10px 12px; box-sizing: border-box; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
