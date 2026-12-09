@@ -443,7 +443,7 @@ type fakePending struct {
 	body                          []byte
 	failWrite, failMark, failDrop bool
 	failRead, perAuth             bool
-	markedAlready                 bool
+	found                         []store.PendingPack
 	missing                       map[string]bool
 	reads                         []int
 	written                       [][]store.LeaseRecord
@@ -453,6 +453,17 @@ type fakePending struct {
 // ReadStagedBatch answers each key's record, unless staged is unset or its
 // authorization is missing, in the order opposite to the keys', since the
 // store promises none.
+func (f *fakePending) PendingPacks(_ context.Context, after store.PendingPack, _ int) ([]store.PendingPack, error) {
+	if after != (store.PendingPack{}) {
+		return nil, nil
+	}
+	return f.found, nil
+}
+
+func (f *fakePending) LoadWinners(context.Context, store.LeaseRef) ([]store.Pack, time.Time, error) {
+	return nil, time.Time{}, nil
+}
+
 func (f *fakePending) ReadStagedBatch(_ context.Context, keys ...store.StagedKey) ([]store.StagedRecord, error) {
 	e := "read"
 	for _, k := range keys {
@@ -494,7 +505,7 @@ func (f *fakePending) MarkPackDone(context.Context, store.LeaseRef, int64) (bool
 	if f.failMark {
 		return false, errors.New("the mark failed")
 	}
-	return !f.markedAlready, nil
+	return true, nil
 }
 
 func (f *fakePending) DropStaged(_ context.Context, keys ...store.StagedKey) error {
@@ -1060,8 +1071,8 @@ func TestAPackIsFirstSeenWhenItsPageIsRead(t *testing.T) {
 
 // TestARefundsBootBinding: a refund's records state the boot its work does,
 // else the one its money fields do, as the control plane and the edge write
-// it; one with neither is told, once, by the member that marks its pack done,
-// and holds up no other winner.
+// it; one with neither holds up no other winner, and is told, once its records
+// are written and before its pack is done, and only once if that fails.
 func TestARefundsBootBinding(t *testing.T) {
 	money := func(m string) []byte { return encoded(Work{V: 1, Money: []byte(m), Cause: "unreachable"}) }
 	stated := `{"boot":"Ym9vdC1k","charge":0,"estimate":100}`
@@ -1075,32 +1086,47 @@ func TestARefundsBootBinding(t *testing.T) {
 		{AuthorizationID: "release", Kind: "release", Work: encoded(Work{V: 1, Boot: boot})}}}
 	want := map[string][]byte{"work": boot, "money": []byte("boot-d"), "release": boot}
 	var events, alerts []string
-	do := func(s *fakePending) (*fakeTopic, bool) {
-		events, alerts = nil, nil
-		s.events, s.staged = &events, true
-		topic := &fakeTopic{events: &events, failAuth: map[string]bool{}}
-		p, err := NewPending(PendingConfig{Store: s, Records: topic, Every: time.Hour, Limit: 1, Wait: time.Second,
-			Alert: func(auth, what string) { alerts = append(alerts, auth+": "+what) }})
-		if err != nil {
-			t.Fatal(err)
-		}
+	s := &fakePending{events: &events, staged: true, failWrite: true}
+	topic := &fakeTopic{events: &events, failAuth: map[string]bool{}}
+	p, err := NewPending(PendingConfig{Store: s, Records: topic, Every: time.Hour, Limit: 1, Wait: time.Second,
+		Alert: func(auth, what string) {
+			alerts, events = append(alerts, auth+": "+what), append(events, "alert")
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	do := func() bool {
+		events, topic.data, s.written = nil, nil, nil
 		done, _ := p.Do(context.Background(), store.LeaseRef{Workspace: "ws", LeaseID: "l"}, pack)
-		return topic, done
+		return done
 	}
-	for name, s := range map[string]*fakePending{"a write that failed": {failWrite: true},
-		"a mark that failed": {failMark: true}, "a pack marked by another": {markedAlready: true}} {
-		if _, done := do(s); done != s.markedAlready || len(alerts) != 0 {
-			t.Fatalf("%s: done %v, told %v", name, done, alerts)
-		}
+	if do() || len(alerts) != 0 {
+		t.Fatalf("a write that failed: told %v", alerts)
 	}
-	s := &fakePending{}
-	topic, done := do(s)
-	if !done {
-		t.Fatal("not done")
-	}
+	s.failWrite, s.failMark = false, true
 	told := []string{"neither: " + AlertNoBootBinding, "empty: " + AlertNoBootBinding, "unreadable: " + AlertNoBootBinding}
-	if !slices.Equal(alerts, told) {
-		t.Fatalf("told %v, want %v", alerts, told)
+	if do() || !slices.Equal(alerts, told) || !slices.Equal(events[len(events)-5:],
+		[]string{"write", "alert", "alert", "alert", "mark"}) {
+		t.Fatalf("a mark that failed: told %v, want %v; %v", alerts, told, events)
+	}
+	s.failMark = false
+	if !do() || !slices.Equal(alerts, told) {
+		t.Fatalf("told %v, want %v once", alerts, told)
+	}
+	// A sweep forgets the packs it no longer finds, and only those.
+	for _, found := range []bool{true, false} {
+		s.found = nil
+		if found {
+			s.found = []store.PendingPack{{Ref: store.LeaseRef{Workspace: "ws", LeaseID: "l"}, CommitVersion: 4}}
+		}
+		p.sweepPacks(context.Background())
+		want := told
+		if !found {
+			want = slices.Concat(told, told)
+		}
+		if !do() || !slices.Equal(alerts, want) {
+			t.Fatalf("a sweep that found the pack %v: told %v, want %v", found, alerts, want)
+		}
 	}
 	if len(topic.data) != len(pack.Winners) || len(s.written) != 1 || len(s.written[0]) != len(pack.Winners) {
 		t.Fatalf("published %d, wrote %d batches", len(topic.data), len(s.written))

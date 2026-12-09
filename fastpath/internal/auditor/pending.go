@@ -99,7 +99,8 @@ const DefaultDropEvery = time.Minute
 // several leases' packs at once (Workers); a lease's own packs it works one
 // at a time, in commit order, as one sweep did all of them.
 //
-// Only the sweep's goroutine reads and writes firstSaw, told and dropped.
+// Only the sweep's goroutine reads and writes firstSaw, told and dropped;
+// its workers write unbound.
 type Pending struct {
 	cfg PendingConfig
 	// firstSaw is when each pack whose work is not done was first seen,
@@ -107,6 +108,9 @@ type Pending struct {
 	// forgotten at the next sweep.
 	firstSaw map[string]time.Time
 	told     map[string]bool
+	// unbound is each pack whose winners with no boot binding were told;
+	// packs done are forgotten with told's.
+	unbound sync.Map
 	// dropped is when a sweep last began dropping retired leases' staged
 	// records; zero before the first.
 	dropped time.Time
@@ -197,6 +201,12 @@ func (p *Pending) sweepPacks(ctx context.Context) {
 				delete(p.told, k)
 			}
 		}
+		p.unbound.Range(func(k, _ any) bool {
+			if _, ok := seen[k.(string)]; !ok {
+				p.unbound.Delete(k)
+			}
+			return true
+		})
 	}()
 	defer w.wg.Wait()
 	for ctx.Err() == nil {
@@ -287,10 +297,15 @@ func (w *leaseWorkers) start(ctx context.Context, lw leaseWork, work func(contex
 	}()
 }
 
+// packKey names a pack.
+func packKey(ref store.LeaseRef, version int64) string {
+	return fmt.Sprintf("%s/%s@%d", ref.Workspace, ref.LeaseID, version)
+}
+
 // overdue tells of a pack pending longer than Overdue, once, from when the
 // sweep first saw it.
 func (p *Pending) overdue(pp store.PendingPack, now time.Time, seen map[string]time.Time) {
-	key := fmt.Sprintf("%s/%s@%d", pp.Ref.Workspace, pp.Ref.LeaseID, pp.CommitVersion)
+	key := packKey(pp.Ref, pp.CommitVersion)
 	first, ok := p.firstSaw[key]
 	if !ok {
 		first = now
@@ -370,8 +385,9 @@ var readBatch = store.MaxReadStaged
 // readStaged reads the staged full records of a pack's settles and reaps,
 // readBatch at a time, each by its winner's authorization and digest
 // (§4.9), and gives each winner its record's body and, when its work
-// carries no boot binding, the one its record states. It reports whether
-// every one is staged, and reads no more once one is not.
+// carries no boot binding, the one its record states, or its money fields
+// when it has no record. It reports whether every one is staged, and reads no
+// more once one is not.
 func (p *Pending) readStaged(ctx context.Context, winners []winnerWork) (bool, error) {
 	type key struct{ auth, digest string }
 	at := map[key][]int{}
@@ -502,15 +518,17 @@ func (p *Pending) Do(ctx context.Context, ref store.LeaseRef, pack store.Pack) (
 		}
 		records = records[n:]
 	}
-	marked, err := p.cfg.Store.MarkPackDone(ctx, ref, pack.CommitVersion)
-	if err != nil {
-		return false, err
-	}
-	for _, w := range winners {
-		// Once, by the member that marked the pack.
-		if marked && len(w.boot) == 0 {
-			p.cfg.Alert(w.AuthorizationID, AlertNoBootBinding)
+	// Told before the pack is done, since no sweep comes back to it after,
+	// and once, since one does if it cannot be marked.
+	if _, told := p.unbound.LoadOrStore(packKey(ref, pack.CommitVersion), true); !told {
+		for _, w := range winners {
+			if len(w.boot) == 0 {
+				p.cfg.Alert(w.AuthorizationID, AlertNoBootBinding)
+			}
 		}
+	}
+	if _, err := p.cfg.Store.MarkPackDone(ctx, ref, pack.CommitVersion); err != nil {
+		return false, err
 	}
 	for len(drop) > 0 {
 		n := min(len(drop), stagedBatch)

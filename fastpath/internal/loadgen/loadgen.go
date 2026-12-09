@@ -321,7 +321,7 @@ type Config struct {
 	// 5 seconds do: three at most, the later two after a Retry or a call
 	// that failed (§4.5).
 	HeartbeatWait time.Duration
-	// Boot is the boot binding every authorize and full record carries.
+	// Boot is the boot binding every authorize, full record and refund carries.
 	Boot []byte
 	// Enclaves is how many enclaves the generations spread over, in turn.
 	// Each has its retry queue: a terminal failed or not answered joins its
