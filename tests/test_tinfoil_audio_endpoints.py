@@ -1,7 +1,9 @@
 """Tinfoil's feed may list more API paths for a reviewed audio model.
 
 The reviewed path keeps routing at its own price and the added paths stay
-unrouted. Losing the reviewed path, or any price we do not bill, holds it.
+unrouted. Losing the reviewed path, or any price we do not bill, holds it:
+Voxtral Small under its own tariff hold, the request-billed models as an
+unsupported endpoint or billing unit.
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ import pytest
 
 from scripts.pricing.providers import tinfoil
 from scripts.pricing.speech import parse_tinfoil_request_prices
+from scripts.pricing.tinfoil_audio import VOXTRAL_HOLD
 from scripts.pricing.transcription import parse_price, parse_token_prices
 
 VOXTRAL = "mistralai/voxtral-small-24b"
@@ -107,6 +110,7 @@ HELD: list[tuple[str, dict[str, Any]]] = [
     *((model, {"endpoints": without(CASES[model]["called"])}) for model in CASES),
     *((model, {"endpoints": []}) for model in CASES),
     (VOXTRAL, {"requestPrice": None}),
+    (VOXTRAL, {"inputTokenPricePer1M": None}),
     # Tinfoil's feed since 2026-12-08: the same token prices plus a fee per
     # request, which token billing does not charge.
     (VOXTRAL, {"endpoints": ["/v1/audio/transcriptions", "/v1/audio/translations", "/v1/chat/completions"],
@@ -129,18 +133,7 @@ def test_a_lost_endpoint_or_unbilled_price_holds_a_live_route(
     row = feed_row(model, **change)
     saved = publish(monkeypatch, tmp_path, model, live, row)
     assert saved["routable"] is False
-    assert saved["routable_reason"] == "unsupported-endpoint-or-billing"
+    assert saved["routable_reason"] == (VOXTRAL_HOLD if model == VOXTRAL else "unsupported-endpoint-or-billing")
     assert not {"input_token_price_per_m", "output_token_price_per_m"} & saved.keys()
     with pytest.raises((ValueError, KeyError)):
         tariff(model, row)
-
-
-def test_missing_token_price_never_publishes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """An unreadable token tariff fails Tinfoil's whole refresh, so its
-    committed rows and prices stay as they were."""
-    row = feed_row(VOXTRAL, inputTokenPricePer1M=None)
-    with pytest.raises(ValueError, match="Invalid Tinfoil audio token tariff"):
-        publish(monkeypatch, tmp_path, VOXTRAL, row)
-    assert not (tmp_path / "tinfoil.json").exists()
-    with pytest.raises((ValueError, KeyError)):
-        tariff(VOXTRAL, row)

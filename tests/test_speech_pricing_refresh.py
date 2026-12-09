@@ -75,6 +75,8 @@ def refresh_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pa
         "checked_on": "2026-12-30",
         "unit": "microdollars_per_million_input_characters",
         "prices": {
+            "minimax/speech-2.8-hd": 100_000_000,
+            "minimax/speech-2.8-turbo": 60_000_000,
             "hexgrad/kokoro-82m": 990_000,
             "canopylabs/orpheus-3b-0.1-ft": 7_000_000,
             "sesame/csm-1b": 7_000_000,
@@ -97,6 +99,8 @@ def refresh_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pa
         "request_prices": {"qwen/qwen3-tts": 10000, "mistralai/voxtral-4b-tts-2603": 2000},
     }))
     pages = {
+        speech.MINIMAX_URL: "| **T2A** (Sync) | speech-2.8-hd | example | $100 / M characters |\n"
+        "| **T2A** (Sync) | speech-2.8-turbo | example | $60 / M characters |",
         "https://api.deepinfra.com/models/list": json.dumps([
             {"model_name": native, "type": "text-to-speech",
              "pricing": {"type": "input_character_length", "cents_per_input_chars": price}}
@@ -210,6 +214,7 @@ def test_majority_of_speech_sources_failing_publishes_nothing(
     before = snapshot.read_bytes()
     get = speech.requests.get
     down = {
+        speech.MINIMAX_URL,
         speech.SOURCES["mistralai/voxtral-mini-tts-2603"],
         speech.SOURCES["x-ai/grok-voice-tts-1.0"],
         speech.ELEVENLABS_URL,
@@ -227,11 +232,13 @@ def test_majority_of_speech_sources_failing_publishes_nothing(
     assert speech.refresh() == 1
     assert snapshot.read_bytes() == before
     out = capsys.readouterr().out
-    assert "Systemic speech refresh failure: 4/7 sources failed; nothing published." in out
+    assert "Systemic speech refresh failure: 5/8 sources failed; nothing published." in out
     assert _held_section(out) == [
         "  elevenlabs:",
         "    refresh failed: HTTPError status=503",
         "  microsoft:",
+        "    refresh failed: HTTPError status=503",
+        "  minimax:",
         "    refresh failed: HTTPError status=503",
         "  mistral:",
         "    refresh failed: HTTPError status=503",

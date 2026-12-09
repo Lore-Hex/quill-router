@@ -130,15 +130,50 @@ def _is_stable_chat_model(row: dict[str, Any]) -> bool:
     return value.startswith(("gpt-", "o1", "o3", "o4", "chat-latest"))
 
 
+def _audio_meter_notes(document: str, available: set[str]) -> list[str]:
+    """Report native tariffs without treating four meters as two chat rates."""
+    tables = re.findall(
+        r"^Realtime & Audio\s+### Grouped Pricing Table data\s+"
+        r"\| Model \| Modality \| Input \| Output \| Cached input \|\s*\n((?:\|[^\n]*\n?)+)",
+        document, re.M,
+    )
+    rates: list[str] = []
+    for model in sorted(available):
+        if not isinstance(model, str) or not re.fullmatch(r"gpt-audio(?:-mini|-[0-9]+\.[0-9]+)?", model):
+            continue
+        axes: dict[str, str] = {}
+        for line in tables[0].splitlines() if len(tables) == 1 else ():
+            fields = [v.strip() for v in line.strip("|").split("|")]
+            if fields[0] != model:
+                continue
+            if (len(fields) != 5 or fields[1] in axes or fields[4] != "-"
+                    or not all(re.fullmatch(r"\$[0-9]+(?:\.[0-9]+)?", f) for f in fields[2:4])):
+                axes.clear()
+                break
+            axes[fields[1]] = "/".join(fields[2:4])
+        if set(axes) == {"Text", "Audio"}:
+            rates.append(f"{model} text {axes['Text']}, audio {axes['Audio']}")
+        else:
+            rates.append(f"{model} tariff missing or ambiguous")
+    return ["Held for separate text/audio metering (input/output USD per 1M): " + "; ".join(rates)] if rates else []
+
+
 def fetch() -> ProviderPricingResult:
     global _DISCOVERED_MANIFEST_ROWS  # noqa: PLW0603
 
     _DISCOVERED_MANIFEST_ROWS = {}
+    documents: list[str] = []
+
+    def capture_pricing(document: str) -> str:
+        documents.append(document)
+        return document
+
     result = fetch_provider(
         slug=SLUG,
         url=URL,
         expected_models=EXPECTED_MODELS,
         require_runtime_models=False,
+        source_transform=capture_pricing,
     )
     unpriced = sorted(runtime_required_models(SLUG) - result.prices.keys())
     if unpriced:
@@ -171,6 +206,8 @@ def fetch() -> ProviderPricingResult:
             row.update(metadata)
 
     available = {row.get("id") for row in rows}
+    if documents:
+        result.notes[:0] = _audio_meter_notes(documents[0], {s for s in available if isinstance(s, str)})
     for model_id in sorted(OPENAI_IMAGE_MODEL_IDS):
         native_id = model_id.removeprefix("openai/")
         if native_id not in available:
@@ -178,7 +215,7 @@ def fetch() -> ProviderPricingResult:
         UPSTREAM_ID_MAP[model_id] = native_id
         discovered[model_id] = {
             "id": model_id, "upstream_id": native_id,
-            "display_name": "GPT Image 2.5 " + native_id.rsplit("-", 1)[1].title(),
+            "display_name": "GPT Image " + native_id.removeprefix("gpt-image-").replace("-", " ").title(),
             "model_type": "image", "endpoints": ["images"],
             "input_modalities": ["text"], "output_modalities": ["image"],
         }

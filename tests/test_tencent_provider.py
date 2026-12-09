@@ -117,6 +117,12 @@ def test_tencent_manifest_credits_route_only_priced_canary_successes() -> None:
     for endpoint in endpoints:
         row = eligible[endpoint.model_id]
         assert endpoint.upstream_id == row["upstream_id"]
+        if endpoint.model_id == "tencent/hy-image-v3.5-preview":
+            assert row["endpoints"] == ["images"]
+            assert row["fixed_output_price_microdollars"] == {"1k": 24000}
+            assert endpoint.prompt_price_microdollars_per_million_tokens == 0
+            assert endpoint.completion_price_microdollars_per_million_tokens == 0
+            continue
         assert endpoint.prompt_price_microdollars_per_million_tokens > 0
         assert endpoint.completion_price_microdollars_per_million_tokens > 0
     provider = PROVIDERS["tencent"]
@@ -192,6 +198,7 @@ def test_tencent_discovery_joins_exact_catalog_prices_and_canaries(
         {"id": "deepseek-v4-flash", "status": "discontinued"},
         {"id": "glm-5.1", "status": "pre-offline"},
         {"id": "hy-image-v3", "status": "online"},
+        {"id": "hy-image-v3.5-preview", "status": "online"},
         {"id": "hy999-unpriced", "status": "online"},
     ]
     monkeypatch.setattr(_direct_openai, "fetch_json", lambda *a, **kw: {"data": rows})
@@ -216,10 +223,16 @@ def test_tencent_discovery_joins_exact_catalog_prices_and_canaries(
     import json
     manifest = json.loads((tmp_path / "tencent.json").read_text())
     assert manifest["provider"] == "tencent"
+    image = next(r for r in manifest["models"] if r["id"] == "tencent/hy-image-v3.5-preview")
+    assert image["endpoints"] == ["images"] and image["routable"] is True
+    assert image["fixed_output_price_microdollars"] == {"1k": 24000}
+    assert "input_token_price_per_m" not in image and "output_token_price_per_m" not in image
+    next(r for r in rows if r["id"] == "hy-image-v3.5-preview")["status"] = "discontinued"
     assert "test-key" not in json.dumps(manifest)
     probes.clear()
     tencent.fetch()
     assert [p["model"] for p in probes] == ["glm-5.3-flash"]
+    assert "tencent/hy-image-v3.5-preview" not in tencent.CATALOG.discovered_rows
 
 
 # Bodies served for both 1300/78934 and 1300/78937 after intl.cloud.tencent.com

@@ -26,11 +26,63 @@
       "routable": true,
       "input_token_price_per_m": 0,
       "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Krea 2 Large",
+      "title": "krea/krea-2/large",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "krea/krea-2-large",
+      "upstream_id": "krea/krea-2/large",
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 60000
+      },
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Krea 2 Medium Turbo",
+      "title": "krea/krea-2/medium-turbo",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "krea/krea-2-medium-turbo",
+      "upstream_id": "krea/krea-2/medium-turbo",
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 15000
+      },
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
     }
   ],
   "source": "https://api.krea.ai/openapi.json",
   "pricing_source": "https://api.krea.ai/openapi.json",
-  "generated_at": "2026-12-09T07:28:46Z",
+  "generated_at": "2026-12-09T10:24:50Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 1
+  "model_count": 3
 }

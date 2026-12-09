@@ -60,8 +60,14 @@ def _normalize(monkeypatch: pytest.MonkeyPatch, rows: list[dict[str, Any]], html
     return featherless._normalize_rows(rows)
 
 
-def test_reviewed_card_cache_requires_exact_model_and_matching_uncached_prices(monkeypatch):
-    native = "tngtech/DeepSeek-TNG-R1T2-Chimera"
+@pytest.mark.parametrize("native", [
+    "tngtech/DeepSeek-TNG-R1T2-Chimera",
+    "Qwen/Qwen1.5-0.5B-Chat",
+    "Qwen/Qwen2-Math-7B",
+    "Qwen/Qwen2.5-Coder-3B-Instruct",
+    "Qwen/Qwen2.5-VL-3B-Instruct",
+])
+def test_reviewed_card_cache_requires_exact_model_and_matching_uncached_prices(monkeypatch, native):
     card = f"<h1>{native}</h1><span><span>Pricing:</span>Input $1 / Cached $0.02 / Output $2.625</span>"
     def fetch(url):
         assert url in {featherless.PRICING_URL, f"https://featherless.ai/models/{native}"}

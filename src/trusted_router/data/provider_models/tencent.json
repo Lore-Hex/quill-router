@@ -920,11 +920,37 @@
       "input_token_price_per_m": 800000,
       "output_token_price_per_m": 3100000,
       "cached_input_token_price_per_m": 50000
+    },
+    {
+      "id": "tencent/hy-image-v3.5-preview",
+      "upstream_id": "hy-image-v3.5-preview",
+      "title": "hy-image-v3.5-preview",
+      "display_name": "Hy-Image-3.5-preview",
+      "model_type": "image",
+      "endpoints": [
+        "images"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "supported_features": [
+        "image-generation"
+      ],
+      "status": 1,
+      "routable": true,
+      "fixed_output_price_microdollars": {
+        "1k": 24000
+      },
+      "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
+      "created": 1790035200
     }
   ],
   "source": "https://tokenhub-intl.tencentcloudmaas.com/v1/models",
   "pricing_source": "https://tokenhub.intl.tencentcloudapi.com/?Action=DescribeModelList&Version=2026-03-22",
-  "generated_at": "2026-12-09T07:28:46Z",
+  "generated_at": "2026-12-09T10:24:50Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 30
+  "model_count": 31
 }

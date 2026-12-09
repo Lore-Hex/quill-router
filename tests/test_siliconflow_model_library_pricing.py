@@ -11,6 +11,7 @@ with labelled price fields. The fixture is a capture of that page.
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,58 @@ from scripts.pricing.parsers import siliconflow as parser
 from scripts.pricing.providers import siliconflow
 
 _FIXTURE = Path(__file__).parent / "fixtures" / "pricing" / "siliconflow.html"
+
+_KEV_CARD = "<title>Kev-4B - Model Info</title>Input Price $ 0.042 / M Tokens Output Price $ / M Tokens"
+_KEV_SPEC = (
+    "Call **Kev-4B** with `POST /systemone`. "
+    "Token usage for this request. Input tokens are billed; output tokens are\n  currently free."
+)
+
+
+@pytest.mark.parametrize(("card", "spec"), [
+    (_KEV_CARD, ""),
+    (_KEV_CARD, _KEV_SPEC.replace("free", "billed")),
+    (_KEV_CARD.replace("Kev", "Jev"), _KEV_SPEC),
+    (_KEV_CARD.replace("Output Price $", "Output Price $0.1"), _KEV_SPEC),
+    (_KEV_CARD + _KEV_CARD.replace("0.042", "0.2"), _KEV_SPEC),
+    (_KEV_CARD.replace("M Tokens", "K Tokens"), _KEV_SPEC),
+])
+def test_kev_blank_output_is_not_a_price(card, spec):
+    with pytest.raises(ValueError):
+        siliconflow._kev_row(card, spec, datetime.now(UTC))
+
+
+def test_kev_hourly_refresh_proves_meter_and_preserves_chat_guard(monkeypatch, tmp_path):
+    from trusted_router.catalog import MODEL_ENDPOINTS, MODELS
+    from trusted_router.provider_manifest_policy import decision_manifest_price_is_valid
+
+    mid = "jaredpalmer/kev-4b"
+    path = tmp_path / "siliconflow.json"
+    monkeypatch.setenv("SILICON_FLOW_API_KEY", "test")
+    monkeypatch.setattr(siliconflow, "UPSTREAM_ID_MAP", {})
+    monkeypatch.setattr(siliconflow, "MANIFEST_PATH", path)
+    monkeypatch.setattr(siliconflow, "_DISCOVERED_MANIFEST_ROWS", {})
+    pages = {siliconflow.KEV_CARD: _KEV_CARD, siliconflow.KEV_METER: _KEV_SPEC}
+    monkeypatch.setattr(siliconflow, "fetch_html", pages.__getitem__)
+    monkeypatch.setattr(base, "fetch_html", lambda *a, **k: _FIXTURE.read_text())
+    monkeypatch.setattr(base, "self_heal_parser", _unexpected_self_heal)
+    ids = ["deepseek-ai/DeepSeek-R1", "Kev-4B"]
+    monkeypatch.setattr(siliconflow, "fetch_json", lambda *a, **k: {"data": [{"id": i} for i in ids]})
+    monkeypatch.setattr(siliconflow, "runtime_required_models", lambda slug: frozenset({mid, "deepseek/deepseek-r1"}))
+    result = siliconflow.fetch()
+    assert result.prices[mid] == base.ModelPrice(42_000, 0)
+    siliconflow.write_provider_manifest(result)
+    rows = {r["id"]: r for r in json.loads(path.read_text())["models"]}
+    assert decision_manifest_price_is_valid(rows[mid])
+    assert not decision_manifest_price_is_valid({**rows[mid], "upstream_id": "Kev-4B-preview"})
+    assert not decision_manifest_price_is_valid({**rows[mid], "pricing_valid_until": None})
+    assert MODELS[mid].supports_decide and not MODELS[mid].supports_chat
+    (endpoint,) = [r for r in MODEL_ENDPOINTS.values() if r.model_id == mid]
+    assert (endpoint.provider, endpoint.upstream_id, endpoint.usage_type) == ("siliconflow", "Kev-4B", "Credits")
+    assert endpoint.prompt_price_microdollars_per_million_tokens == 44_310
+    assert endpoint.completion_price_microdollars_per_million_tokens == 0
+    ids.remove("Kev-4B")
+    assert mid not in siliconflow.fetch().prices
 
 # USD per 1M tokens on the 2026-11-24 capture, as microdollars per 1M.
 _LIBRARY_PRICES = {
