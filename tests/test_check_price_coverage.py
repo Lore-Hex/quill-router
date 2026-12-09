@@ -120,7 +120,8 @@ def _known_provider_model_payload(url: str, _env_names: tuple[str, ...]) -> dict
         return {"data": [{"id": "perceptron-mk1.5"}]}
     if url == "https://api.doubleword.ai/v1/models?include=pricing":
         assert _env_names == ("DOUBLEWORD_API_KEY",)
-        return {"data": [{"id": "moonshotai/Kimi-K3.1-Pro"}, {"id": "unreviewed/model"}]}
+        return {"data": [{"id": "moonshotai/Kimi-K3.1-Pro"}, {"id": "batch/only", "tariffs": [
+            {"api_key_purpose": "batch", "is_active": True}]}]}
     if url == "https://api.lyber.ai/v1/models":
         assert _env_names == ("LYBER_API_KEY",)
         return {"data": [{"id": "hy4-abliterated", "object": "model", "owned_by": "lyber",

@@ -2158,12 +2158,12 @@ PROVIDERS: dict[str, Provider] = {
         provider_policy_url="https://trust.coralbricks.ai/",
     ),
     "doubleword": Provider(
-        slug="doubleword", name="Doubleword", supports_prepaid=True, supports_byok=False,
+        slug="doubleword", name="Doubleword", supports_prepaid=True, supports_byok=False, supports_embeddings=True,
         provider_headquarters_country="GB", stores_content=True, provider_zero_data_retention=False,
         prepaid_zero_data_retention=True, prepaid_zero_data_retention_effective_on="2026-12-08",
         provider_confidential_compute=False, provider_e2ee=False,
         provider_policy=(
-            "Zero data retention applies to managed Kimi realtime chat on TrustedRouter's "
+            "Zero data retention applies to reviewed managed realtime routes on TrustedRouter's "
             "ZDR-enabled Doubleword organization, not to batch or independent accounts. "
             "Request and response content is not durably stored; transient memory caching "
             "and operational metadata are permitted. Doubleword may use ZDR-compatible "
