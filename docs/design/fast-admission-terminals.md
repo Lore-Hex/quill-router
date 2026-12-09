@@ -214,14 +214,19 @@ request ends with its outcome recorded.
 ### 4.5 What follows a settle
 
 A marked settle that won leaves no intent, so the refill request cannot ride
-one. The auditor's batch writes it instead: the done settle-outbox row in the
-full record, its refill pending, in the transaction that writes the records,
-and only if no row of that settle is there yet, so a redelivered record
-writes none. The control plane's refill drain charges it as it does for the
-`internal` surface today: once the row is settled, which it now already is,
-under the settle's own key, so the check reads a balance with this charge
-booked. Python makes no refill check of its own for a marked settle. Step 8
-marks nothing until this is in place.
+one. The auditor's batch makes it instead, in the transaction that writes the
+records. If no settle-outbox row of that settle is there, it writes the done
+row from the full record with its refill pending. If one is there, which a
+settle that fell back to today's intent (§4.2's last line) leaves on either
+wire, it attaches the refill to that row only if the row has none, and leaves
+a refill already pending or done as it is. Either way a redelivered record
+changes nothing, and the drain still owns the row. The control plane's refill
+drain charges it as it does for the `internal` surface today: once the row is
+settled, which it now already is, under the settle's own key, so the check
+reads a balance with this charge booked. Python makes no refill check of its
+own for a marked settle. Step 8 marks nothing until this is in place, and its
+tests cover both wires and both orders of the auditor's batch and the drain's
+done mark.
 
 Python still answers, so it still starts what it starts today: the budget
 email and the milestone, for the settles that have them. The usage is booked a
