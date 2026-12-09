@@ -225,6 +225,16 @@ CREATE INDEX IF NOT EXISTS auction_orders_book
     ON auction_orders (grade, deadline)
     WHERE status IN ('new', 'partially_filled');
 
+-- The best bid waiting in a grade, for Pool Instant's price floor
+-- (book._best_waiting_bid): the open book by price, highest first. The read
+-- names this predicate literally, so that a generic plan can use the index.
+-- limit_price > 0 always holds (auction_orders_limit_in_range); it is here so
+-- that only that read, which says it too, can use this index, and the book's
+-- other reads of open orders keep auction_orders_book.
+CREATE INDEX IF NOT EXISTS auction_orders_open_by_grade_price
+    ON auction_orders (grade, limit_price DESC)
+    WHERE status IN ('new', 'partially_filled') AND limit_price > 0;
+
 -- Orders whose hold has no answer yet, for the minute's count of what rests.
 -- The other resting orders are in auction_orders_book.
 CREATE INDEX IF NOT EXISTS auction_orders_pending

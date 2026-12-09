@@ -297,7 +297,8 @@ order.
 Rules:
 
 - **Solo.** Only this order takes part, against the live offers of its grade
-  that have free capacity. No other buyer's order is read or changed. If a
+  that have free capacity. No other buyer's order is changed (the floor
+  below reads them). If a
   scheduled round already filled the order in part, the solo round works on the
   remaining open quantity only. Offers are eligible and ranked as in a
   scheduled round: status `live`, free capacity above zero, pegged limits
@@ -312,6 +313,34 @@ Rules:
   pays its own limit. A buyer who waits pays the round's one price. The price
   choice lives in `clearing.solo_clearing_price` so it can be changed in one
   place.
+- **Floor.** A solo round trades only if the buyer's limit is at least
+  `clearing.instant_floor`: `INSTANT_PREMIUM_BPS` (10%) above the higher of the
+  cheapest usable offer and the best waiting bid, rounded up. The best waiting
+  bid (`book._best_waiting_bid`) is the highest limit among other accounts'
+  orders in the grade that are `new` or `partially_filled` with their deadline
+  ahead; a pegged order counts at its ceiling, the most it can pay. Below the
+  floor nothing trades and the order ends as when no offer is usable. An order
+  at or above the floor outbids, by 10%, every other account's order that the
+  read finds waiting in the grade; the read runs after the offers are locked
+  and sees what was committed then (the limits below say what it can miss).
+  The buyer's own orders do not count. Without a floor, a buyer could raise an
+  Instant order's limit a step at a time until it met the cheapest offer, and
+  take capacity that waiting buyers would have won, below what they bid. The
+  read is one SELECT, without row locks, that the partial index
+  `auction_orders_open_by_grade_price` supports. It reads the grade's open
+  orders from the highest limit down until one is another account's with its
+  deadline ahead, so it reads past the buyer's own orders and any past their
+  deadline that a round has not expired yet, while the offers stay locked.
+- **Spot only.** A new Instant order must choose `on_deadline` "spot": the
+  desk refuses "cancel" with `RuleError` (422 `pool_rule_refused`, which the
+  gateway passes to the buyer as a 400) before anything is placed or held.
+  What the solo round does not match runs at once at the ordinary price, and
+  is charged at that price for each request that succeeds. With "cancel" a
+  miss would run and charge nothing, so a buyer could step a limit up a miss
+  at a time and read the floor for free. This takes away the choice not to
+  pay on a miss; it does not ensure that a miss is paid for (see the limits
+  below). A replay with `"instant": true` of an order placed with "cancel"
+  gets no solo round.
 - **Order always ends.** When the solo step runs, the Instant order ends in
   its transaction and reads `expired` in the book and API, whether it matched
   whole, matched in part, or left everything unfilled. Ending even a
@@ -347,8 +376,8 @@ Rules:
   writes a row in `auction_clears` and a `round_cleared` event only when volume
   trades; when nothing trades, neither is written. A solo round's
   `round_cleared` event carries `"solo": true` in its `detail` JSON, while a
-  scheduled round's event omits `"solo"`. It uses the existing tables with no
-  schema change.
+  scheduled round's event omits `"solo"`. It uses the existing tables; its
+  floor reads the open book through `auction_orders_open_by_grade_price`.
 
 **Locks.** A scheduled round locks its grade row `FOR NO KEY UPDATE NOWAIT`. A
 solo round reads `auction_grades.halted` without locking the row, and inserting
@@ -398,10 +427,38 @@ it).
 - A halt can return while a solo round that already read the grade commits,
   because a solo round does not lock `auction_grades`.
 - Nothing ties `instant` to a lifetime of 60 seconds except the gateway.
+- Probing the floor is cheap, and not always paid for. A miss runs the
+  unmatched requests at the ordinary price, a batch can be one request, and a
+  fallback request that fails (for example because the buyer cannot pay the
+  ordinary price) is not charged. A miss also has other causes (no free
+  capacity, the self-match rule, a halt). A probe that rules those out learns
+  10% over the higher of the cheapest offer and the best waiting bid, not the
+  bid itself.
+- The floor counts orders as its read sees them. An order whose hold is
+  confirmed, or whose work comes back to the book, after the read is not
+  counted, and the solo round can take capacity that order would have won in
+  the next scheduled round.
+- A scheduled round chooses the orders it will match by its own clock,
+  before it locks the offers. An order whose deadline falls between that
+  moment and a solo round's read can still be matched by that round, if
+  capacity is left, but does not count toward the solo round's floor, so the
+  solo round can take the capacity first at a lower price.
+- Instant orders are in the open book while they are being matched (from
+  their hold to the end of their solo step), so an Instant order counts as a
+  waiting bid for another one. Solo rounds of one grade wait for each other
+  on the offer locks: the one that runs first counts an Instant order queued
+  behind it (that order is still open), and the queued one reads the book
+  after the first has ended. Under load this raises the first order's floor,
+  and an order that misses runs at the ordinary price.
+- A pegged order counts at its ceiling, which can be above the limit its peg
+  resolves to in a round, and it counts even when there is no index level to
+  price it, when it cannot trade at all. Either way the floor is higher, not
+  lower, than the bid the order could make.
 - The `instant` flag is not stored on the order, so replay comparison cannot
   check it. Replaying an ordinary resting order (registered without `instant`)
-  with `"instant": true` runs a solo round and ends the order. The gateway
-  never sends that because a batch's instant flag is fixed when it is created.
+  with `"instant": true` runs a solo round and ends the order, unless the
+  order chose "cancel". The gateway never sends that because a batch's
+  instant flag is fixed when it is created.
 
 ## An order's life
 

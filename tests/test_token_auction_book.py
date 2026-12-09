@@ -12494,7 +12494,10 @@ def test_fill_instant_two_offers_full_and_partial_fill_and_expiry_matches_run_ro
 
 
 def test_fill_instant_does_not_touch_other_buyers_resting_order(env: BookEnv) -> None:
-    """(b) A resting order of another buyer with a higher limit is untouched by a solo round."""
+    """(b) A solo round never touches another buyer's resting order. Against a
+    resting limit of 90, an Instant order at 50 trades nothing (the floor is 99,
+    10% over the waiting bid); one at 99 trades, and the resting order is
+    unchanged either way."""
     book = env.book
     book.add_grade("pro")
     book.place_offer(
@@ -12534,9 +12537,26 @@ def test_fill_instant_does_not_touch_other_buyers_resting_order(env: BookEnv) ->
     )
     book.record_hold_result("ord-instant", refused=False)
 
-    res = book.fill_instant("ord-instant")
+    below = book.fill_instant("ord-instant")
+    assert below.ran is True and below.round is None and below.grants == ()
+    assert below.order.state == OrderState(OrderStatus.EXPIRED, 3, 0, 0, 0)
+    assert book.get_order("ord-resting") == resting_before
+
+    book.place_order(
+        order_id="ord-instant-99",
+        grade="pro",
+        owner="buyer-instant",
+        batch_id="batch-instant-99",
+        limit_price=99_000_000,
+        quantity=3,
+        hold_microdollars=60_000,
+        lifetime_seconds=60,
+    )
+    book.record_hold_result("ord-instant-99", refused=False)
+
+    res = book.fill_instant("ord-instant-99")
     assert res.ran is True
-    assert res.round is not None and res.round.price == 50_000_000 and res.round.volume == 3
+    assert res.round is not None and res.round.price == 99_000_000 and res.round.volume == 3
     assert res.order.state == OrderState(OrderStatus.EXPIRED, 3, 0, 3, 0)
     assert res.order.state.closed == 0
 
@@ -12569,13 +12589,15 @@ def test_fill_instant_leaves_last_cleared_at_unchanged_and_scheduled_round_still
     t_place = datetime(2030, 6, 1, 11, 59, 50, tzinfo=UTC)
     with monkeypatch.context() as mp:
         mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_place)
-        for oid in ("ord-inst-before", "ord-sched-1"):
+        # Each Instant order bids more than 10% over every order waiting
+        # beside it, so it clears the Instant floor (clearing.instant_floor).
+        for oid, limit in (("ord-inst-before", 60_000_000), ("ord-sched-1", 50_000_000)):
             book.place_order(
                 order_id=oid,
                 grade="pro",
                 owner=f"buyer-{oid}",
                 batch_id=f"batch-{oid}",
-                limit_price=50_000_000,
+                limit_price=limit,
                 quantity=2,
                 hold_microdollars=10_000,
                 lifetime_seconds=3600,
@@ -12606,13 +12628,13 @@ def test_fill_instant_leaves_last_cleared_at_unchanged_and_scheduled_round_still
     # Place fresh orders after sched1 for the subsequent solo rounds.
     with monkeypatch.context() as mp:
         mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_120020)
-        for oid in ("ord-inst-after", "ord-inst-same-ts"):
+        for oid, limit in (("ord-inst-after", 70_000_000), ("ord-inst-same-ts", 60_000_000)):
             book.place_order(
                 order_id=oid,
                 grade="pro",
                 owner=f"buyer-{oid}",
                 batch_id=f"batch-{oid}",
-                limit_price=50_000_000,
+                limit_price=limit,
                 quantity=2,
                 hold_microdollars=10_000,
                 lifetime_seconds=3600,
@@ -13131,13 +13153,17 @@ def test_fill_instant_concurrency_with_run_round_and_competing_solo_rounds(
             max_concurrency=1,
         )
         book.resume_offer("off-one-slot")
-        for oid in ("ord-two-1", "ord-two-2"):
+        # ord-two-1 bids more than 10% over ord-two-2, which is still waiting
+        # when ord-two-1's solo round reads the book, so it clears the Instant
+        # floor. ord-two-2's solo round reads the book after ord-two-1's has
+        # ended it, so only the one slot stops ord-two-2.
+        for oid, limit in (("ord-two-1", 60_000_000), ("ord-two-2", 50_000_000)):
             book.place_order(
                 order_id=oid,
                 grade="pro-two",
                 owner=f"buyer-{oid}",
                 batch_id=f"batch-{oid}",
-                limit_price=50_000_000,
+                limit_price=limit,
                 quantity=1,
                 hold_microdollars=1_000,
                 lifetime_seconds=60,
@@ -13161,11 +13187,11 @@ def test_fill_instant_concurrency_with_run_round_and_competing_solo_rounds(
                 solo1_pid.append(int(row[0]))
             return orig_clock_timestamp(conn)
 
-        def _hook_clear_two(bid: Any, asks: Any) -> Any:
+        def _hook_clear_two(bid: Any, asks: Any, **kwargs: Any) -> Any:
             if threading.current_thread().name == "solo-two-1":
                 solo1_holding_offer.set()
                 assert release_solo1.wait(timeout=10.0), "timed out releasing solo-two-1"
-            return orig_clear_solo(bid, asks)
+            return orig_clear_solo(bid, asks, **kwargs)
 
         def _solo_worker_1() -> None:
             try:
@@ -13212,7 +13238,7 @@ def test_fill_instant_concurrency_with_run_round_and_competing_solo_rounds(
 
         assert len(res1.grants) + len(res2.grants) == 1
         assert len(res1.grants) == 1
-        assert res1.grants[0].price == 50_000_000
+        assert res1.grants[0].price == 60_000_000
         assert res1.order.state == OrderState(OrderStatus.EXPIRED, 1, 0, 1, 0)
         assert res1.order.state.closed == 0
 
@@ -13696,13 +13722,15 @@ def test_round_cleared_event_marks_solo_only_and_leaves_scheduled_unchanged(env:
     )
     book.resume_offer("off-1")
 
-    for oid in ("ord-solo", "ord-sched"):
+    # ord-solo bids more than 10% over ord-sched, waiting beside it, so it
+    # clears the Instant floor.
+    for oid, limit in (("ord-solo", 60_000_000), ("ord-sched", 50_000_000)):
         book.place_order(
             order_id=oid,
             grade="pro",
             owner=f"buyer-{oid}",
             batch_id=f"batch-{oid}",
-            limit_price=50_000_000,
+            limit_price=limit,
             quantity=2,
             hold_microdollars=10_000,
             lifetime_seconds=3600,
@@ -13724,7 +13752,7 @@ def test_round_cleared_event_marks_solo_only_and_leaves_scheduled_unchanged(env:
 
     assert solo_detail == {
         "index_level": None,
-        "price": 50_000_000,
+        "price": 60_000_000,
         "volume": 2,
         "demand_at_price": 2,
         "supply_at_price": 10,
@@ -13895,13 +13923,15 @@ def test_fill_instant_lock_timeout_raises_conflict_leaves_order_untouched_and_is
     )
     book.resume_offer("off-locked")
 
-    for oid in ("ord-normal", "ord-sched"):
+    # Each Instant order here bids more than 10% over ord-sched, waiting
+    # beside it, so it clears the Instant floor.
+    for oid, limit in (("ord-normal", 60_000_000), ("ord-sched", 50_000_000)):
         book.place_order(
             order_id=oid,
             grade="pro",
             owner=f"buyer-{oid}",
             batch_id=f"batch-{oid}",
-            limit_price=50_000_000,
+            limit_price=limit,
             quantity=2,
             hold_microdollars=2_000,
             lifetime_seconds=3600,
@@ -13962,7 +13992,7 @@ def test_fill_instant_lock_timeout_raises_conflict_leaves_order_untouched_and_is
             grade="pro",
             owner="buyer-blocked",
             batch_id="batch-blocked",
-            limit_price=50_000_000,
+            limit_price=60_000_000,
             quantity=2,
             hold_microdollars=2_000,
             lifetime_seconds=3600,
@@ -14177,11 +14207,11 @@ def test_fill_instant_and_run_round_contend_on_offers_only_deterministic(
             solo_pid.append(int(row[0]))
         return orig_clock_timestamp(conn)
 
-    def _hook_clear_solo(bid: Any, asks: Any) -> Any:
+    def _hook_clear_solo(bid: Any, asks: Any, **kwargs: Any) -> Any:
         if threading.current_thread().name == "solo-round":
             solo_after_offers.set()
             assert release_solo.wait(timeout=10.0), "timed out releasing solo round"
-        return orig_clear_solo(bid, asks)
+        return orig_clear_solo(bid, asks, **kwargs)
 
     pool2 = env.make_pool(max_size=2, lock_timeout_ms=30_000)
     book2 = AuctionBook(pool2)
@@ -14762,3 +14792,306 @@ def test_fill_instant_ends_an_order_that_a_round_already_filled_whole(env: BookE
     assert book.list_order_outbox("ord-whole") == outbox
 
     env.assert_invariants()
+
+
+# --- Pool Instant price floor ---------------------------------------------------
+
+
+def _funded_order(
+    book: AuctionBook,
+    order_id: str,
+    *,
+    limit_price: int,
+    quantity: int = 1,
+    owner: str | None = None,
+    limit_bps: int | None = None,
+    lifetime_seconds: int = 60,
+) -> None:
+    book.place_order(
+        order_id=order_id,
+        grade="pro",
+        owner=owner or f"buyer-{order_id}",
+        batch_id=f"batch-{order_id}",
+        limit_price=limit_price,
+        limit_bps=limit_bps,
+        quantity=quantity,
+        hold_microdollars=order_hold_microdollars(limit_price, [(10_000, 2_000)] * quantity),
+        lifetime_seconds=lifetime_seconds,
+    )
+    book.record_hold_result(order_id, refused=False)
+
+
+def _live_offer(book: AuctionBook, offer_id: str, *, limit_price: int, capacity: int = 5) -> None:
+    book.place_offer(
+        offer_id=offer_id,
+        grade="pro",
+        owner=f"seller-{offer_id}",
+        provider=f"provider-{offer_id}",
+        model="m1",
+        limit_price=limit_price,
+        max_concurrency=capacity,
+    )
+    book.resume_offer(offer_id)
+
+
+def test_fill_instant_floor_counts_the_best_bid_other_buyers_have_waiting(env: BookEnv) -> None:
+    """One slot offered at 30 and two buyers waiting at 100 and 90: the round
+    would give the slot to the 100 bid. An Instant order must bid 10% over
+    100 to take it; at 33 (10% over the offer alone) it does not."""
+    book = env.book
+    book.add_grade("pro")
+    _live_offer(book, "off-1", limit_price=30_000_000, capacity=1)
+    _funded_order(book, "waits-100", limit_price=100_000_000)
+    _funded_order(book, "waits-90", limit_price=90_000_000)
+
+    _funded_order(book, "instant-33", limit_price=33_000_000)
+    low = book.fill_instant("instant-33")
+    assert (low.ran, low.round, low.grants) == (True, None, ())
+    assert low.order.state.status is OrderStatus.EXPIRED
+
+    _funded_order(book, "instant-109", limit_price=109_999_999)
+    assert book.fill_instant("instant-109").round is None
+
+    _funded_order(book, "instant-110", limit_price=110_000_000)
+    high = book.fill_instant("instant-110")
+    assert high.round is not None and high.round.price == 110_000_000
+    assert [g.offer_id for g in high.grants] == ["off-1"]
+    waiting = (book.get_order("waits-100"), book.get_order("waits-90"))
+    assert [o.state.status for o in waiting if o is not None] == [OrderStatus.NEW, OrderStatus.NEW]
+
+
+def test_fill_instant_floor_leaves_out_orders_that_are_not_waiting(env: BookEnv) -> None:
+    """Only other accounts' funded orders whose deadline is ahead count: not
+    the buyer's own, not one still waiting for its hold, not a cancelled one,
+    not one past its deadline. A pegged order counts at its ceiling."""
+    book = env.book
+    book.add_grade("pro")
+    _live_offer(book, "off-1", limit_price=30_000_000)
+
+    _funded_order(book, "own-resting", limit_price=200_000_000, owner="buyer-x")
+    book.place_order(
+        order_id="unfunded",
+        grade="pro",
+        owner="buyer-unfunded",
+        batch_id="batch-unfunded",
+        limit_price=200_000_000,
+        quantity=1,
+        hold_microdollars=order_hold_microdollars(200_000_000, [(10_000, 2_000)]),
+        lifetime_seconds=60,
+    )
+    _funded_order(book, "cancelled", limit_price=200_000_000)
+    book.cancel_order("cancelled")
+    _funded_order(book, "past-deadline", limit_price=200_000_000)
+    with env.pool.connection() as conn:
+        conn.execute(
+            "UPDATE auction_orders SET created_at = created_at - interval '1 hour', "
+            "deadline = clock_timestamp() - interval '1 second' WHERE order_id = 'past-deadline'"
+        )
+
+    _funded_order(book, "instant-own", limit_price=33_000_000, owner="buyer-x")
+    own = book.fill_instant("instant-own")
+    assert own.round is not None and own.round.price == 33_000_000
+    book.cancel_order("own-resting")
+
+    _funded_order(book, "pegged", limit_price=60_000_000, limit_bps=5_000)
+    _funded_order(book, "instant-under-ceiling", limit_price=65_999_999)
+    assert book.fill_instant("instant-under-ceiling").round is None
+    _funded_order(book, "instant-over-ceiling", limit_price=66_000_000)
+    over = book.fill_instant("instant-over-ceiling")
+    assert over.round is not None and over.round.price == 66_000_000
+
+
+def test_fill_instant_floor_counts_a_partly_filled_order_and_no_other_grade(env: BookEnv) -> None:
+    """A waiting order that a round filled in part still counts at its whole
+    limit while it has open work. A higher bid in another grade does not count."""
+    book = env.book
+    book.add_grade("pro")
+    book.add_grade("other")
+    _live_offer(book, "off-1", limit_price=30_000_000, capacity=1)
+    _funded_order(book, "waits-100", limit_price=100_000_000, quantity=2)
+    first = book.run_round("pro")
+    assert first.round is not None and first.round.volume == 1
+    partly = book.get_order("waits-100")
+    assert partly is not None and partly.state.status is OrderStatus.PARTIALLY_FILLED
+    _live_offer(book, "off-2", limit_price=30_000_000, capacity=1)
+
+    _funded_order(book, "instant-109", limit_price=109_999_999)
+    assert book.fill_instant("instant-109").round is None
+    _funded_order(book, "instant-110", limit_price=110_000_000)
+    took = book.fill_instant("instant-110")
+    assert took.round is not None and [g.offer_id for g in took.grants] == ["off-2"]
+
+    book.cancel_order("waits-100")
+    book.place_offer(
+        offer_id="off-other",
+        grade="other",
+        owner="seller-other",
+        provider="provider-other",
+        model="m1",
+        limit_price=30_000_000,
+        max_concurrency=5,
+    )
+    book.resume_offer("off-other")
+    book.place_order(
+        order_id="waits-other",
+        grade="other",
+        owner="buyer-other",
+        batch_id="batch-waits-other",
+        limit_price=500_000_000,
+        quantity=1,
+        hold_microdollars=order_hold_microdollars(500_000_000, [(10_000, 2_000)]),
+        lifetime_seconds=60,
+    )
+    book.record_hold_result("waits-other", refused=False)
+    _live_offer(book, "off-3", limit_price=30_000_000, capacity=1)
+    _funded_order(book, "instant-33", limit_price=33_000_000)
+    cheap = book.fill_instant("instant-33")
+    assert cheap.round is not None and cheap.round.price == 33_000_000
+
+
+def test_fill_instant_floor_counts_a_waiting_order_until_its_deadline(
+    env: BookEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A waiting order counts while its deadline is after the solo round's
+    clock, and not at its deadline, when a round would expire it."""
+    book = env.book
+    book.add_grade("pro")
+    _live_offer(book, "off-1", limit_price=30_000_000)
+    _funded_order(book, "waits-100", limit_price=100_000_000, lifetime_seconds=3600)
+    deadline = datetime.now(UTC).replace(microsecond=0) + timedelta(minutes=10)
+    with env.pool.connection() as conn:
+        conn.execute(
+            "UPDATE auction_orders SET deadline = %s WHERE order_id = 'waits-100'", [deadline]
+        )
+    # Each Instant order is placed only when its turn comes, so the one
+    # waiting order is the only bid the floor can count.
+    _funded_order(book, "instant-before", limit_price=33_000_000, lifetime_seconds=3600)
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: deadline - timedelta(microseconds=1))
+        assert book.fill_instant("instant-before").round is None
+    _funded_order(book, "instant-at", limit_price=33_000_000, lifetime_seconds=3600)
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: deadline)
+        at = book.fill_instant("instant-at")
+    assert at.round is not None and at.round.price == 33_000_000
+
+
+def test_fill_instant_floor_applies_to_a_pegged_orders_resolved_limit(env: BookEnv) -> None:
+    """A pegged Instant order is held to the floor at the limit its peg
+    resolves to, not at its ceiling: pegged at 30% of an index that makes that
+    a price of 30, its limit is under the floor of 33, though its ceiling is 50."""
+    index_level = 370_000_000
+    assert price_at(index_level, 3_000) == 30_000_000
+    assert price_at(index_level, 3_300) == 33_000_000
+    book = env.book
+    book.add_grade("pro")
+    _live_offer(book, "off-1", limit_price=30_000_000)
+    _funded_order(book, "pegged-30", limit_price=50_000_000, limit_bps=3_000)
+    assert book.fill_instant("pegged-30", index_level=index_level).round is None
+    _funded_order(book, "pegged-33", limit_price=50_000_000, limit_bps=3_300)
+    took = book.fill_instant("pegged-33", index_level=index_level)
+    assert took.round is not None and took.round.price == 33_000_000
+
+
+def test_fill_instant_floor_reads_the_book_after_waiting_for_the_offers(
+    env: BookEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two Instant orders from different accounts at 50 race for one grade.
+    The first locks the offers and reads the second as waiting, so its floor is
+    55 and it misses. The second waits for the offer locks and must read the
+    book after the first has ended, so its floor is 33 and it fills at 50. A
+    read taken before the offer locks would still see the first order open."""
+    monkeypatch.setattr(book_mod, "INSTANT_LOCK_TIMEOUT_MS", 120_000)
+    book = env.book
+    book.add_grade("pro")
+    _live_offer(book, "off-1", limit_price=30_000_000)
+    _funded_order(book, "first", limit_price=50_000_000)
+    _funded_order(book, "second", limit_price=50_000_000)
+
+    pool2 = env.make_pool(max_size=2, lock_timeout_ms=30_000)
+    book2 = AuctionBook(pool2)
+    first_holding = threading.Event()
+    release_first = threading.Event()
+    first_pid: list[int] = []
+    out: dict[str, InstantResult] = {}
+    errors: list[BaseException] = []
+    orig_clock = book_mod._clock_timestamp
+    orig_clear_solo = book_mod.clear_solo
+
+    def _clock(conn: psycopg.Connection[Any]) -> datetime:
+        if threading.current_thread().name == "solo-first" and not first_pid:
+            row = conn.execute("SELECT pg_backend_pid()").fetchone()
+            assert row is not None
+            first_pid.append(int(row[0]))
+        return orig_clock(conn)
+
+    def _clear(bid: Any, asks: Any, **kwargs: Any) -> Any:
+        if threading.current_thread().name == "solo-first":
+            first_holding.set()
+            assert release_first.wait(timeout=10.0), "timed out releasing the first solo round"
+        return orig_clear_solo(bid, asks, **kwargs)
+
+    def _run(name: str, target_book: AuctionBook, order_id: str) -> None:
+        try:
+            out[order_id] = target_book.fill_instant(order_id)
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            if name == "solo-first":
+                first_holding.set()
+
+    blocked = False
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(book_mod, "_clock_timestamp", _clock)
+            mp.setattr(book_mod, "clear_solo", _clear)
+            ta = threading.Thread(target=_run, args=("solo-first", book, "first"), name="solo-first")
+            tb = threading.Thread(target=_run, args=("solo-second", book2, "second"), name="solo-second")
+            ta.start()
+            try:
+                assert first_holding.wait(timeout=10.0)
+                assert errors == [], errors
+                assert len(first_pid) == 1
+                tb.start()
+                with env.open_raw_connection(autocommit=True) as observer:
+                    blocked = _wait_until_blocked_or_exited(observer, first_pid[0], tb)
+            finally:
+                release_first.set()
+                ta.join(timeout=30.0)
+                if tb.ident is not None:
+                    tb.join(timeout=30.0)
+    finally:
+        pool2.close()
+
+    assert not ta.is_alive() and not tb.is_alive()
+    assert errors == [], errors
+    assert blocked, "the second solo round did not wait for the first one's offer locks"
+    assert out["first"].round is None and out["first"].grants == ()
+    assert out["second"].round is not None and out["second"].round.price == 50_000_000
+    assert [g.offer_id for g in out["second"].grants] == ["off-1"]
+
+
+def test_best_waiting_bid_read_uses_its_partial_index_under_a_generic_plan(env: BookEnv) -> None:
+    """psycopg prepares a statement after five runs, and a generic plan cannot
+    match a partial index through a bound status list. The read names its
+    statuses literally; with sequential scans off, the generic plan must use
+    auction_orders_open_by_grade_price."""
+    sql_text = inspect.getsource(book_mod._best_waiting_bid)
+    query = sql_text.split('"""')[3]
+    numbered = iter(range(1, query.count("%s") + 1))
+    prepared = re.sub(r"%s", lambda _m: f"${next(numbered)}", query)
+    pool = env.make_pool(max_size=1)
+    try:
+        with pool.connection() as conn:
+            conn.prepare_threshold = None
+            conn.execute(f"PREPARE best_waiting_bid_plan AS {prepared}")
+            conn.execute("SET LOCAL plan_cache_mode = force_generic_plan")
+            conn.execute("SET LOCAL enable_seqscan = off")
+            rows = conn.execute(
+                "EXPLAIN EXECUTE best_waiting_bid_plan('pro', 'buyer-x', clock_timestamp())"
+            ).fetchall()
+            conn.execute("DEALLOCATE best_waiting_bid_plan")
+    finally:
+        pool.close()
+    plan = "\n".join(str(row[0]) for row in rows)
+    assert "auction_orders_open_by_grade_price" in plan, plan

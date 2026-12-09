@@ -360,7 +360,18 @@ def test_pool_docs_content_examples_wording_and_hygiene(
         "No other buyer's order takes part.",
         "You pay your own max price.",
         "A buyer who waits with the others pays the round's one price, which is usually lower.",
-        "What is not matched runs at once at the ordinary price",
+        "Your max price must clear the Instant floor.",
+        "is matched only if your max_price is at least 10% above the cheapest offer, and at least "
+        "10% above the highest max price among the other buyers' open orders in the grade that the "
+        "match reads.",
+        "It reads them once, as your batch is matched: an order funded after that read is not "
+        "counted, and neither is one past its deadline by then, even if a minute auction already "
+        "under way can still match it.",
+        "Below the floor nothing is matched, and everything in the batch not yet matched runs at "
+        "once at the ordinary price.",
+        "What is not matched runs at once at the ordinary price, so an Instant batch must use "
+        '"on_deadline": "spot" (the default) and cannot use "cancel".',
+        'A batch with "finish_within": "instant" must use "spot" and cannot use "cancel".',
         "(for Pool Instant, at your max price)",
         # The list of a buyer's orders is on the account API host, not the inference host.
         "GET https://trustedrouter.com/v1/pool/orders",
@@ -718,7 +729,10 @@ def test_pool_providers_page_states_the_fee_and_the_rate_card(
     assert (
         "A Pool Instant order is matched at once against the offers that have free capacity, "
         "cheapest first, and pays its own max price for the work you take, which is at or "
-        "above the price you set."
+        "above the price you set. That price is at least 10% above the cheapest offer, and at "
+        "least 10% above the highest max price among the other buyers' open orders in the grade "
+        "that the match reads (an order funded after that read is not counted, and neither is one "
+        "past its deadline by then, even if a minute auction already under way can still match it)."
     ) in text
     assert (
         "The index is updated once a day from real usage on TrustedRouter at ordinary (spot) "
