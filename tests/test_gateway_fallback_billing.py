@@ -482,8 +482,9 @@ def test_gateway_web_search_cost_uses_typed_reservation_and_finalize() -> None:
     assert settled_cost >= 7_000
 
 
+@pytest.mark.parametrize("region", [None, "us-central1", "eu-west-1"])
 def test_gateway_authorizes_every_liberty_alias_to_working_nemotron_hosts(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, region: str | None,
 ) -> None:
     # Every liberty alias offers each Credits host the catalog serves Nemotron
     # on, whichever those are today; Fireworks serves it here on a fixture route
@@ -508,6 +509,7 @@ def test_gateway_authorizes_every_liberty_alias_to_working_nemotron_hosts(
                 "model": model_id,
                 "estimated_input_tokens": 1,
                 "max_output_tokens": 1,
+                **({"region": region} if region else {}),
             },
         )
 
@@ -525,6 +527,11 @@ def test_gateway_authorizes_every_liberty_alias_to_working_nemotron_hosts(
             if endpoint.usage_type == "Credits"
         }
         assert "fireworks" in expected_hosts
+        # Doubleword is compiled into GCP only. An omitted region is not
+        # evidence of a GCP gateway, even through a Liberty alias.
+        if region != "us-central1":
+            expected_hosts.discard("doubleword")
+            assert "doubleword" not in nemotron_hosts, (model_id, region)
         assert expected_hosts <= nemotron_hosts, (model_id, routes)
         assert "gmi" not in nemotron_hosts, (model_id, routes)
 

@@ -67,6 +67,7 @@ from trusted_router.token_auction.book import (
     RuleError,
 )
 from trusted_router.token_auction.gateway_desk import (
+    INSTANT_NEEDS_SPOT_MESSAGE,
     ClaimedGrant,
     GatewayDesk,
     IndexUnavailable,
@@ -6120,6 +6121,27 @@ def test_pg_route_register_order_instant_and_e2e_claim_settle_at_buyers_limit(
         },
     )
     _assert_typed_error(bad_instant, 400, ErrorType.BAD_REQUEST)
+
+    # 1b. An Instant order choosing "cancel" is refused with the Pool rule
+    # type, which the gateway passes to the buyer as a 400, and nothing is placed.
+    instant_cancel = client.post(
+        "/internal/gateway/auction/orders/register",
+        headers=_headers(),
+        json={
+            "order_id": "ord-rt-inst-cancel",
+            "batch_id": "batch-rt-inst-cancel",
+            "api_key_lookup_hash": buyer_key.lookup_hash,
+            "grade": "advanced",
+            "limit_bps": 10_000,
+            "lifetime_seconds": 60,
+            "on_deadline": "cancel",
+            "requests": [[10_000, 1_000]],
+            "instant": True,
+        },
+    )
+    _assert_typed_error(instant_cancel, 422, ERROR_TYPE_POOL_RULE_REFUSED)
+    assert instant_cancel.json()["error"]["message"] == INSTANT_NEEDS_SPOT_MESSAGE
+    assert service.book.get_order("ord-rt-inst-cancel") is None
 
     # 2. instant=false matches existing behaviour byte-for-byte (status=new, no solo grant).
     resp_false = client.post(

@@ -626,8 +626,13 @@ Touchpoints, in order:
 1. `src/trusted_router/catalog.py`:
    - `PROVIDERS` dict — add a `Provider(slug=..., name=..., supports_prepaid=True)`
    - `GATEWAY_PREPAID_PROVIDER_SLUGS` — add the slug
-2. `scripts/pricing/providers/<provider>.py` — new scraper (template:
-   copy `gmi.py` for API-direct, `parasail.py` for operator-pasted rates).
+2. Register a scheduled adapter in `scripts/pricing/refresh.py` and wire
+   provider-specific inventory checks in `scripts/check_price_coverage.py`.
+   Read all pages through the catalog fetcher. Check every supported model
+   type against real rates and the matching serving API, including input-only
+   billing where applicable. Test that an unseen ID can enter discovery
+   without editing a launch allowlist. Hold unsupported and unqualified
+   routes, preserve price guards, and review retention separately.
 3. `scripts/ingest_openrouter_catalog.py::PROVIDER_NAME_TO_SLUG` — add
    the OR-side provider name → slug mapping.
 4. `scripts/deploy/secrets.sh` — add `ensure_secret_from_env_file` for
@@ -2269,9 +2274,11 @@ then spends up to about 20 seconds on pause emails that are still owed.
   no release runs it: only the command in "First run" executes it (5
   minute limit). A release does give the job the new image, but it does
   not create an index added to `schema.sql` (such as
-  `auction_orders_open_by_owner`, for a buyer's open orders): someone has
-  to apply it, by running the job again with step 4's command or by hand
-  with the same definition. Running the job again is safe, but not free:
+  `auction_orders_open_by_owner`, for a buyer's open orders, or
+  `auction_orders_open_by_grade_price`, for the Pool Instant floor):
+  someone has to apply it, by running the job again with step 4's command
+  or by hand with the same definition. Running the job again is safe, but
+  not free:
   it applies the whole file in one transaction, and a lock it takes on a
   table is held until that transaction ends. While the job waits for a
   lock that blocks writes, transactions already writing to the table go

@@ -1,6 +1,6 @@
 """Control-plane admission ceiling, not a grant of Confidential status.
 
-Mirror of quill-cloud-proxy@194fd883 (#1092) enclave-go/internal/trustedrouter/
+Mirror of quill-cloud-proxy@05833d33 (#1092) enclave-go/internal/trustedrouter/
 confidential_routes.go. Expand only after the reviewed gateway route is serving;
 discovery and provider-wide privacy flags cannot authorize a new identity.
 The enclave still checks the entire authorization and each actual dispatch.

@@ -107,12 +107,13 @@ class ScopeRepo:
     def run(self, *, event: str, head: str, before: str = "", pr_base: str = "",
             runs: list[dict[str, object]] | None = None, mutation: str | None = None,
             dispatch_scope: str = "paths", labels: list[str] | None = None,
-            labels_error: bool = False) -> str:
+            labels_error: bool = False, draft: bool = False, draft_error: bool = False) -> str:
         """data_only; the path-scoped flags are in self.flags afterwards.
         dispatch_scope defaults to the price refresh's scope=paths; labels
         are the pull request's labels when the step runs."""
         (self.root / "scenario.json").write_text(json.dumps(
-            {"runs": runs or [], "labels": labels or [], "labels_error": labels_error}))
+            {"runs": runs or [], "labels": labels or [], "labels_error": labels_error,
+             "draft": draft, "draft_error": draft_error}))
         script = self.script.replace(
             "python3 scripts/ci/commit_scope.py",
             f"python3 {shlex.quote(str(ROOT / 'scripts/ci/commit_scope.py'))}",
@@ -153,6 +154,9 @@ class ScopeRepo:
         tests = [line for line in output.read_text().splitlines() if line.startswith("post_cutover_tests=")]
         assert len(tests) == 1, output.read_text()
         self.post_cutover_tests = tests[0].removeprefix("post_cutover_tests=").split()
+        drafts = [line for line in output.read_text().splitlines() if line.startswith("draft=")]
+        assert len(drafts) == 1, output.read_text()
+        self.draft = drafts[0] == "draft=true"
         self.last = result
         return lines[0].removeprefix("data_only=")
 
@@ -558,6 +562,40 @@ def test_unreadable_labels_run_the_complete_matrix(scope_repo: ScopeRepo) -> Non
     assert scope_repo.run(event="pull_request", head=c, pr_base=a, runs=[run_record(a)], labels_error=True) == "false"
     assert scope_repo.flags == ALL
     assert "labels could not be read" in scope_repo.last.stdout
+
+
+def test_a_draft_skips_every_path_scoped_job_until_it_is_ready(scope_repo: ScopeRepo) -> None:
+    a = scope_repo.shas["A"]
+    c = scope_repo.commit("C", {GO: "package store // changed\n"})
+    assert scope_repo.run(event="pull_request", head=c, pr_base=a, runs=[run_record(a)], draft=True) == "false"
+    assert scope_repo.flags == NONE and scope_repo.post_cutover_tests == []
+    assert scope_repo.draft  # which the summary job fails
+    assert "is a draft" in scope_repo.last.stdout
+    assert any("pulls/42" in arg for call in scope_repo.gh_calls for arg in call)
+    # Ready (the ready_for_review run), the same change runs what it reaches.
+    assert scope_repo.run(event="pull_request", head=c, pr_base=a, runs=[run_record(a)]) == "false"
+    assert scope_repo.flags["run_fastpath"] and not scope_repo.draft
+    # ci:full beats draft; an unreadable state is not a draft.
+    assert scope_repo.run(event="pull_request", head=c, pr_base=a, runs=[run_record(a)], draft=True,
+                          labels=["ci:full"]) == "false"
+    assert scope_repo.flags == ALL
+    assert scope_repo.run(event="pull_request", head=c, pr_base=a, runs=[run_record(a)],
+                          draft_error=True) == "false"
+    assert scope_repo.flags["run_fastpath"]
+
+
+def test_a_draft_that_runs_the_complete_matrix_is_not_failed_as_a_draft(scope_repo: ScopeRepo) -> None:
+    # An unfetchable base runs every path-scoped job; the run may then pass.
+    c = scope_repo.commit("C", {GO: "package store // changed\n"})
+    assert scope_repo.run(event="pull_request", head=c, pr_base="f" * 40, draft=True) == "false"
+    assert scope_repo.flags == ALL and not scope_repo.draft
+
+
+def test_a_draft_still_takes_the_data_only_decision(scope_repo: ScopeRepo) -> None:
+    a = scope_repo.shas["A"]
+    c = scope_repo.commit("C", {SNAPSHOT: '{"v": 2}\n'})
+    assert scope_repo.run(event="pull_request", head=c, pr_base=a, runs=[run_record(a)], draft=True) == "true"
+    assert scope_repo.flags == NONE
 
 
 def test_only_a_pull_request_reads_labels(scope_repo: ScopeRepo) -> None:

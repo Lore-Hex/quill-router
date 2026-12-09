@@ -15,12 +15,14 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from trusted_router.token_auction.clearing import (
+    INSTANT_PREMIUM_BPS,
     Ask,
     Bid,
     Clearing,
     Fill,
     clear,
     clear_solo,
+    instant_floor,
     solo_clearing_price,
 )
 from trusted_router.token_auction.lifecycle import MAX_OFFER_CONCURRENCY, MAX_ORDER_REQUESTS
@@ -956,8 +958,10 @@ def test_clear_solo_fills_in_part_at_buyers_limit_and_never_uses_ask_above_bid()
 
 
 def test_clear_solo_uses_an_offer_priced_exactly_at_the_buyers_limit() -> None:
-    """An offer is used when its limit is at or below the buyer's limit: equal counts."""
+    """Once the limit clears the floor (set here by the cheapest offer), an
+    offer is used when its limit is at or below the buyer's limit: equal counts."""
     asks = [
+        ask("cheap", "p3", 40, 1, sequence=0),
         ask("at-limit", "p1", 50, 4, sequence=1),
         ask("one-above", "p2", 51, 4, sequence=2),
     ]
@@ -965,12 +969,69 @@ def test_clear_solo_uses_an_offer_priced_exactly_at_the_buyers_limit() -> None:
 
     assert result == Clearing(
         price=50,
-        volume=4,
-        fills=(Fill("o1", "at-limit", 4),),
+        volume=5,
+        fills=(Fill("o1", "cheap", 1), Fill("o1", "at-limit", 4)),
         demand_at_price=6,
-        supply_at_price=4,
+        supply_at_price=5,
         self_match_blocked=(),
     )
+
+
+def test_instant_floor_is_the_premium_over_the_higher_of_cheapest_offer_and_waiting_bid() -> None:
+    assert INSTANT_PREMIUM_BPS == 1_000
+    assert instant_floor(40, None) == 44
+    assert instant_floor(40, 30) == 44  # a waiting bid below the cheapest offer does not lower it
+    assert instant_floor(40, 50) == 55
+    assert instant_floor(41, None) == 46  # 45.1, rounded up to a whole price
+    assert instant_floor(1, None) == 2
+    assert instant_floor(10, None) == 11
+    for bad in (0, -1, True, 1.5, "40"):
+        with pytest.raises(ValueError, match="cheapest_ask_price"):
+            instant_floor(bad, None)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="waiting_bid"):
+            instant_floor(40, bad)  # type: ignore[arg-type]
+
+
+def test_clear_solo_trades_only_at_or_above_the_floor() -> None:
+    """The cheapest offer sets the floor alone, and the best waiting bid
+    raises it but never lowers it. A limit exactly at the floor trades; one
+    below trades nothing, with no other effect."""
+    asks = [ask("cheap", "p1", 40, 3, sequence=1), ask("dear", "p2", 45, 3, sequence=2)]
+    no_trade = Clearing(
+        price=None, volume=0, fills=(), demand_at_price=0, supply_at_price=0, self_match_blocked=()
+    )
+
+    assert clear_solo(bid("o1", "w1", 43, 2), asks) == no_trade
+    assert clear_solo(bid("o1", "w1", 44, 2), asks) == Clearing(
+        price=44,
+        volume=2,
+        fills=(Fill("o1", "cheap", 2),),
+        demand_at_price=2,
+        supply_at_price=3,
+        self_match_blocked=(),
+    )
+
+    assert clear_solo(bid("o1", "w1", 44, 2), asks, waiting_bid=30).volume == 2
+    assert instant_floor(40, 49) == 54
+    assert clear_solo(bid("o1", "w1", 53, 5), asks, waiting_bid=49) == no_trade
+    assert clear_solo(bid("o1", "w1", 54, 5), asks, waiting_bid=49) == Clearing(
+        price=54,
+        volume=5,
+        fills=(Fill("o1", "cheap", 3), Fill("o1", "dear", 2)),
+        demand_at_price=5,
+        supply_at_price=6,
+        self_match_blocked=(),
+    )
+    with pytest.raises(ValueError, match="waiting_bid"):
+        clear_solo(bid("o1", "w1", 54, 5), asks, waiting_bid=0)
+
+
+def test_clear_solo_floor_does_not_hide_a_self_match() -> None:
+    """The buyer's own offer is reported as before, even when the limit is
+    below the floor."""
+    blocked = clear_solo(bid("own", "p1", 31, 5), [ask("a1", "p1", 30, 5)], waiting_bid=90)
+    assert blocked.self_match_blocked == ("own",)
+    assert blocked.volume == 0
 
 
 def test_clear_solo_ranks_equal_price_offers_by_earlier_arrival_then_id() -> None:
@@ -1065,7 +1126,10 @@ def test_clear_solo_properties_and_permutation_invariance(
 
     assert result.self_match_blocked == ()
     eligible_supply = sum(a.quantity for a in asks if a.limit_price <= solo_bid.limit_price)
-    expected_volume = min(solo_bid.quantity, eligible_supply)
+    clears_floor = bool(asks) and solo_bid.limit_price >= instant_floor(
+        min(a.limit_price for a in asks), None
+    )
+    expected_volume = min(solo_bid.quantity, eligible_supply) if clears_floor else 0
     assert result.volume == expected_volume
     assert sum(f.quantity for f in result.fills) == result.volume
     ask_by_id = {a.offer_id: a for a in asks}
