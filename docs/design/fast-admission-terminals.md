@@ -99,10 +99,17 @@ Decisions 6, 7, 8, 10 and 12 keep what exists.
   closed lease's settle after a refund or a release, and its refund after a
   release, are decided. A release has no intent to record it, so a late
   terminal after one dies on an open lease and its rows stay open.
-- **The lease's order puts the owner's records before the drain log**
-  (`terminalorder`), and the drain log is applied only once the lease drains.
-  A terminal appended while its owner could not be reached loses to one the
-  owner decides later.
+- **The lease's order puts the owner's records before the drain log's**
+  (`terminalorder`), but not every drain-log row waits for the drain. A live
+  owner, at each renewal round, adopts the rows committed since its last read
+  (`adoptDrain`, `fastpath/internal/owner/spanner.go:143`): a row of a hold
+  still open becomes the owner's own decision, and a later terminal finds the
+  hold decided (`fastpath/internal/owner/adopt.go:315`, `adopt_test.go:164`). A
+  row of a hold already decided changes nothing. Only a row no owner adopted is
+  applied once the lease drains, behind the owner's records. So a terminal
+  appended while its owner could not be reached loses to one the owner decides
+  before its next renewal round reads the row, and wins over one it decides
+  after.
 - **The lease's read-only disposition asks no owner**
   (`FrontDoor.Disposition`): a winner the auditor has not stored yet reads as
   pending. A hold its owner admitted and never logged, because it crashed
@@ -287,9 +294,10 @@ allocation, as today. Nothing is accepted before the lease decides,
 so no answer can be overtaken, and the lease's order is the only fence:
 between two bodies, two wires, a settle and a refund, Python and the edge. An
 intent could not be fenced. The owner decides without reading the intent
-table, and the lease's order puts the owner's records before the drain log
-(§3), so a body the drain log took while its owner was out of reach would lose
-to another the owner decided later, after the first was told it was accepted.
+table, and the lease's order puts the owner's records before a drain-log row
+no owner has adopted (§3), so a body the drain log took while its owner was
+out of reach could lose to another the owner decided before adopting it, after
+the first was told it was accepted.
 
 The gateway keeps its copy until an answer is final, and retries the rest;
 §7's safer copy comes first (step 5). Once the auditor has stored a lease's
@@ -336,11 +344,13 @@ wire it uses, and even if its body differs. Each mode answers in the shape
 the gateway takes
 (`qcp:enclave-go/internal/trustedrouter/async_settlement.go`):
 
-- **`async-v1`:** a 409, as today. The gateway then stops trying `async-v1`
-  and asks again at once in `sync` mode (`asyncSettlementAttempt`, line 406).
-  A plain 200 would not do: that mode reads a 200 only as a duplicate
-  acceptance, and anything else as unknown, which it retries in `async-v1`
-  (line 434) within the 28 seconds the request has.
+- **`async-v1`:** a 409, as today. The gateway then stops trying `async-v1` and
+  asks again at once in `sync` mode (`asyncSettlementAttempt`, line 406). A 200
+  carrying `sync_required` would switch it to `sync` at once too (line 422),
+  but an ordinary settle-shaped 200 would not do: that mode reads a 200 only as
+  a duplicate acceptance or `sync_required`, and anything else as unknown,
+  which it retries in `async-v1` (line 434) within the 28 seconds the request
+  has.
 - **`sync` and the older wire:** the plain settle shape, settled or already
   settled with the cost, which the gateway takes as final. The `sync` decoder
   takes an acceptance only with its own body's hash (`decodeFinalSettlement`),
@@ -570,10 +580,12 @@ key usage, and the settle's records at no cost, each written once.
 - **A settle after the mark.** A settle that finds the row settled with that
   mark, on either wire, the older route, the `async-v1` intent apply and a
   marked settle alike, asks no lease and writes the settle's records at no
-  cost, listed below, under the generation id the authorization fixes, in
-  one transaction, and only if that generation is absent. It claims nothing,
-  books no key usage, changes no outcome, and answers the refund. Today each
-  of those paths returns at a settled row, and finalize refuses one.
+  cost, listed below, under the generation id the authorization fixes, in one
+  transaction. That transaction's update of the row requires the mark and a
+  null `finalized_generation_id`, and sets it, so the records are written only
+  while the row names no generation. It claims nothing, books no key usage,
+  changes no outcome, and answers the refund. Today each of those paths returns
+  at a settled row, and finalize refuses one.
 - **A settle first.** It finds the lease's zero reap (the answer's sequence
   zero), and records the refund, with the mark, and the same records at no
   cost, in one transaction. A reaper or refund after it finds the row
@@ -585,9 +597,20 @@ its records in one transaction (`typed_finalize_leased_result`, in
 `src/trusted_router/storage_gcp.py`). The zero-reap path keeps or leaves out
 each thing that transaction writes:
 
-- **The generation** (`storage_gcp.py:5858`): kept. Production requires
-  generation records (`src/trusted_router/config.py:3126`), so there is
-  always a generation to guard on.
+- **The generation** (`storage_gcp.py:5858`): kept, but it is not the guard. A
+  generation row is eligible for deletion 30 days after its own terminal time
+  (`scripts/deploy/migrate_generation_records.sh:30`), while the authorization
+  row's retention waits for any unfinished sibling intent
+  (`src/trusted_router/storage_gcp_settle_outbox.py:157`), so the row can
+  outlive its generation, and a guard on the generation's absence would let a
+  late settle write the records again. The guard is the authorization row,
+  which every later settle reads: step 4 adds `finalized_generation_id` to its
+  typed columns (`src/trusted_router/storage_gcp_request_records.py:39`),
+  beside the payload's copy. No refund or uncharged reap passes a generation
+  (`src/trusted_router/routes/internal/gateway.py:4933`,
+  `src/trusted_router/storage_gcp_authorize.py:1782`), so a zero reap's row
+  names none until a settle's records are written: a settle first sets it, and
+  a settle after the mark sets it under its guard.
 - **The activity row** (`storage_gcp.py:5861`): kept, so the request shows in
   activity and its charts, as today, which a test pins
   (`tests/test_fastpath_streams_terminals.py:397`).
@@ -604,13 +627,14 @@ each thing that transaction writes:
   puts the generation's id, model, provider, region, token counts and request
   id on the row, and the billing outcome route returns that id even for a
   refund (`src/trusted_router/routes/activity.py:77`). A settle first writes
-  them with the refund; a settle after the mark, by an update of its own that
-  requires the mark. The row's outcome, cost and usage type stay the
-  refund's; every writer of a zero reap's refund records credits, as the
-  reaper does (`src/trusted_router/storage_gcp_authorize.py:1877`).
-- **The pending intent's done-mark** (`storage_gcp.py:5874`): kept, in the
-  same transaction, so a retried intent finds the generation and writes
-  nothing more; the drain marks its own row afterwards, as today.
+  them with the refund; a settle after the mark, in its guarded update. The
+  row's outcome, cost and usage type stay the refund's; every writer of a zero
+  reap's refund records credits, as the reaper does
+  (`src/trusted_router/storage_gcp_authorize.py:1877`).
+- **The pending intent's done-mark** (`storage_gcp.py:5874`): kept, in the same
+  transaction, so a retried intent finds the row's `finalized_generation_id`
+  set and writes nothing more; the drain marks its own row afterwards, as
+  today.
 - **The settled update** (`storage_gcp.py:5846`): left out. It changes only
   an open row (`src/trusted_router/storage_gcp_request_records.py:372`), and
   the outcome and cost stay the refund's.
@@ -637,7 +661,30 @@ generation's id on the row, no key usage and the refund outcome:
 `test_heartbeat_committed_forward_failed_reaps_as_zero`: a heartbeat is
 committed to the row, its forward to the owner fails, a hand-off carries no
 snapshot and the auditor reaps with sequence zero; the row records a refund,
-and a settle after it adds its records.
+and a settle after it adds its records. And
+`test_zero_reap_settle_replayed_after_its_generation_is_deleted`: a sibling
+intent keeps the authorization row while its generation row is deleted, and a
+settle replayed then, on either wire and in the drain, writes nothing.
+
+A write made once needs a guard that lasts as long as what it guards can still
+arrive. The design's other such writes have one:
+
+- A claim only if open, by the auditor or by Python, reads the authorization
+  row, and the auditor's follow-ups ride that claim. Once the row is gone, a
+  settle finds no row, as today, and a pack worked again finds it missing and
+  quarantines it for a person, so neither writes twice. A pack is worked again
+  only until it is marked done, and a backlog pages (§4.6).
+- A drain-log row, the raise its first row makes, and a lease's stored winner
+  last as long as their lease, which outlives every open row that names it
+  (§4.1). A settle that finds its row settled is answered from the row, as
+  today (`src/trusted_router/routes/internal/gateway.py:4450`), and appends
+  nothing.
+- A pack's done mark is on the pack, and goes with it.
+- A quarantine is skipped by what the authorization row says, not by the table,
+  and the repair worker clears an entry in the transaction that settles its
+  row.
+- A key's follow-up row is fenced by its claim id, and a workspace's row, which
+  keys the refill, is never deleted (§4.5).
 
 The other outcomes a writer records need no mark, since no later writer reads
 how they were recorded:
@@ -706,8 +753,9 @@ reads. Each step 4 behaviour a rollback could undo for a request in flight:
   (`workspace.go:217`). Without them a lease is retired, and its row deleted
   days later, while a row admitted before the rollback still needs its
   answer.
-- **The columns, their indexes, the backfill and the key rule:** stay, as
-  step 4's way back says.
+- **The columns, their indexes, the backfill and the key rule:** stay, as step
+  4's way back says, and so do `zero_reap_at` and the typed
+  `finalized_generation_id`, which the kept handlers read.
 
 The zero-reap gate runs this query, which reads at most one entry of the
 null-filtered index, and passes when it returns no row:
@@ -752,19 +800,20 @@ retries, refunds, reaps, the drain, the reaper, and the auditor with
 redelivery, and a crash at each step. It must model a marked settle as §4.2
 has it: no intent, every answer the lease's decision or a retry, two bodies of
 one settle on either wire, the edge's owner-only settle beside Python's, a
-refund's intent, and the owner out of reach while the drain log takes a row.
-It must model an owner that crashes after admitting a hold it never logged,
-so that the hold has no winner and the lease closes, with the reaper reaching
-the row arbitrarily late, and the lease retired only by the sweep, once no
-open row names it, a backfilled row included. It must model a winner
-quarantined for want of its record, its lease kept by its open row, written
-by the repair worker, two auditor nodes working one pack at once, and a
+refund's intent, the owner out of reach while the drain log takes a row, and
+that owner, still alive, adopting the row at a renewal round, before or after
+another body reaches it. It must model an owner that crashes after admitting a
+hold it never logged, so that the hold has no winner and the lease closes, with
+the reaper reaching the row arbitrarily late, and the lease retired only by the
+sweep, once no open row names it, a backfilled row included. It must model a
+winner quarantined for want of its record, its lease kept by its open row,
+written by the repair worker, two auditor nodes working one pack at once, and a
 settle before or after a zero reap, a refund first among them, its records
 written once. It claims too that a settle answered finished is the lease's
-winner, with the winner's facts. Every charge the lease made, for a settle or
-a reap, is recorded and counted on its key exactly once (or never, as today,
-on a key since deleted); a refund or a release is neither; and every request
-ends with its outcome recorded.
+winner, with the winner's facts. Every charge the lease made, for a settle or a
+reap, is recorded and counted on its key exactly once (or never, as today, on a
+key since deleted); a refund or a release is neither; and every request ends
+with its outcome recorded.
 
 ### 4.5 What follows a settle
 
