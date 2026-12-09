@@ -383,11 +383,28 @@ unless another file is named:
 | Python's answer | On `async-v1` | In `sync` mode | On the older wire |
 |---|---|---|---|
 | finished: this body won | 200, a duplicate acceptance with this body's hash and the final settlement, settled, with the winner's cost, built from the lease's answer in the shape `response` gives a finished intent it resolves (`src/trusted_router/services/async_settle_handler.py:179` and `:197`); today only the outbox mode resolves one, and the memory handoff's duplicate is a pending 202 (line 304): final (lines 415 and 416) | 200, the plain settle shape with its cost: final (lines 324 to 327) | 200, the same: final (`qcp:enclave-go/internal/trustedrouter/client.go:1387`) |
-| decided otherwise, or another body won | 409: `sync` at once (lines 406, 259 and 268) | 200, the plain shape, already settled with the lease's outcome and cost: final (line 327) | the same: final |
-| no durable decision yet | 200, `sync_required`: `sync` at once (line 422) | 503: tried three times (line 317), then the older wire in the same call (line 271) | 503: retried within 28 seconds (`qcp:enclave-go/internal/trustedrouter/settlement_retry.go:56`), then queued and parked (§4.3); never final |
-| a ticket refused for its authority epoch or journal region, 401, as today | unknown: three tries, then `sync` (lines 434 and 259) | not checked: `sync` mode allows expiry and checks neither, so it answers as a row above | carries no ticket |
-| a ticket refused for its signature or its binding to the terminal, 401, as today (`src/trusted_router/services/async_settle_handler.py:117` to `:126`) | unknown: three tries, then `sync` (lines 434 and 259), which refuses it again | a rejection, not final, and soft (lines 324 and 278), so no fall back to the older wire in that call, which only a 5xx or a network failure earns (lines 314, 317 and 271): the settle fails (`qcp:enclave-go/internal/trustedrouter/client.go:1367`) and only its older-wire copy recovers it (below) | carries no ticket, so is never refused so |
+| decided otherwise, or another body won | 409: `sync` at once (lines 406, 259 and 268), if the budget has time left (below) | 200, the plain shape, already settled with the lease's outcome and cost: final (line 327) | the same: final |
+| no durable decision yet | 200, `sync_required`: `sync` at once (line 422), if the budget has time left (below) | 503: tried up to three times while the budget lasts (lines 317, 285 and 292), then the older wire in the same call (line 271) if time is left; a budget spent first ends the call soft, with no older-wire post (lines 285, 293 and 311), and the copy recovers it (below) | 503: retried within 28 seconds (`qcp:enclave-go/internal/trustedrouter/settlement_retry.go:56`), then queued and parked (§4.3); never final |
+| a ticket refused for its authority epoch or journal region, 401, as today | unknown: up to three tries, then `sync` (lines 434 and 259), each while the budget lasts (below) | not checked: `sync` mode allows expiry and checks neither, so it answers as a row above | carries no ticket |
+| a ticket refused for its signature or its binding to the terminal, 401, as today (`src/trusted_router/services/async_settle_handler.py:117` to `:126`) | unknown: up to three tries, then `sync` (lines 434 and 259), each while the budget lasts (below), which refuses it again | a rejection, not final, and soft (lines 324 and 278), so no fall back to the older wire in that call, which only a 5xx, or a network failure while the budget lasts, earns (lines 311 to 317 and 271): the settle fails (`qcp:enclave-go/internal/trustedrouter/client.go:1367`) and only its older-wire copy recovers it (below) | carries no ticket, so is never refused so |
 | pending, a 202, never given | final at once (line 426) | a rejection, not final (line 324) | final, as any answer below 400 (`qcp:enclave-go/internal/trustedrouter/client.go:1825`) |
+
+Every step the table takes after an answer, another try, `sync` mode, or the
+older wire in the same call, needs time left in the settle's one budget:
+`Settle` gives `async-v1`, `sync` mode and the older wire's fallback 28 seconds
+together (`qcp:enclave-go/internal/trustedrouter/client.go:1364`). Once it is
+spent, `sync` mode stops before its next try or in its backoff
+(`async_settlement.go:285` and `:292`), and a transport failure after it reads
+as soft (line 311), so the call ends with an error and never posts the older
+wire. An answer that arrives in time is handled as its cell says, so the final
+cells need no time after it; a call the budget ends first is recovered, as a
+signature refusal is, only by the settle's older-wire copy (below). The test,
+in the gateway with step 5's release:
+`TestSettleBudgetExhaustedRecoversThroughParkedCopy`, in which a test server
+answers `async-v1` with `sync_required` and holds `sync` mode until the budget
+is spent; `Client.Settle` returns a soft error and posts nothing on the older
+wire, its older-wire copy is parked, and the sweeper's replay, to a server that
+answers as a lease that has decided, is final.
 
 A signature or binding refusal does not clear on its own: `sync` mode checks
 both, as `async-v1` does, so a ticket signed with a key Python no longer
@@ -402,21 +419,27 @@ page of the bucket every minute, and a replay that failed is eligible again
 within one to two minutes (`DefaultSweepInterval`, `DefaultLease` and
 `backoff`, `sweeper.go:45`, `:50` and `:469`). Each replay asks the lease,
 priced from the row's frozen facts (above), so the settle is final at the first
-replay after the lease decides; if the lease decided otherwise first, the
-replay gets that decision (§4.4). Before step 5 the copy waits in the
-gateway's queue first (§4.3), and no workspace is marked then. The tests:
+replay after the decision, once the winner's facts are readable: a replay whose
+body is not the winner's is answered from the winner's record, and gets retry
+until that record is staged or written (below). If the lease decided otherwise
+first, the replay gets that decision (§4.4). Before step 5 the copy waits in
+the gateway's queue first (§4.3), and no workspace is marked then. The tests:
 `test_marked_sync_settle_signature_refused_then_older_wire_replay_finishes` and
 `test_marked_sync_settle_binding_refused_then_older_wire_replay_finishes`, in
 which the `sync` answer is a 401, with nothing written and no lease asked, and
 the same settle's older-wire body then asks the lease and is answered finished;
-the golden cells cover the gateway's side.
+and `test_marked_settle_lost_reply_other_body_waits_for_winner_record`, in
+which body A wins at the lease and its reply is lost, a ticket refusal sends
+body B, which differs, through the bucket while A's record is not yet staged,
+and B's replays get a 503 until that record is staged, then are answered
+finished with A's facts, never B's. The golden cells cover the gateway's side.
 
 So no answer is final before the lease decides, and every answer before then
 moves the gateway toward `sync` mode or the older wire, both of which ask the
-lease again, or, for a signature or binding refusal, toward the older-wire
-copy alone. The gateway tries `async-v1` only on a settle's first call, and
-only with the ticket's margin left (line 251), so an expired ticket mostly
-arrives in `sync` mode already. The tests:
+lease again, or, for a signature or binding refusal or a spent budget, toward
+the older-wire copy alone. The gateway tries `async-v1` only on a settle's
+first call, and only with the ticket's margin left (line 251), so an expired
+ticket mostly arrives in `sync` mode already. The tests:
 `test_marked_async_v1_settle_without_decision_answers_sync_required`, for an
 expired ticket, a drain-log row, a closed lease with no outcome and no answer,
 each a 200 with `sync_required` and never a 202; and golden answers, one per
