@@ -441,6 +441,7 @@ _MISTRAL_EXPLICIT_ORIGIN = {
 }
 
 _QCP_1044_NEW_EXPLICIT_ORIGIN = {
+    ("grok", "x-ai/grok-imagine-image-2.0"),
     ("bfl", "black-forest-labs/flux-3-image-klein"),
     ("alibaba", "qwen/qwen-image-3"),
     ("alibaba", "qwen/qwen-image-3-pro"),
