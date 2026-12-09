@@ -14,6 +14,7 @@ from trusted_router.provider_contracts import (
     GCP_METERED_ASR_ROUTES,
     MINIMAX_SPEECH_28,
     MISTRAL_TYPED_MODELS,
+    OPENAI_IMAGE_26,
     QCP_1044_GCP_ROUTES,
     QCP_1066_ASR_ROUTES,
     TINFOIL_INKLING_SMALL,
@@ -72,6 +73,11 @@ def _runtime_catalog_available(endpoint: ModelEndpoint, control_plane_region: st
     if endpoint.model_id in MINIMAX_SPEECH_28 and (
         endpoint.provider != "minimax" or endpoint.usage_type != "Credits"
         or endpoint.upstream_id != endpoint.model_id.removeprefix("minimax/")
+    ):
+        return False
+    if endpoint.model_id in OPENAI_IMAGE_26 and (
+        endpoint.provider != "openai" or endpoint.usage_type != "Credits"
+        or endpoint.upstream_id != endpoint.model_id.removeprefix("openai/")
     ):
         return False
     if endpoint.provider == "alibaba" and endpoint.model_id in ALIBABA_IMAGES:
@@ -134,7 +140,8 @@ def apply_gateway_admission_holds(
         xai_image = route == ("grok", XAI_IMAGINE_2)
         runtime_unavailable = (
             (endpoint.provider == "maple" or bedrock_runtime or google_decision or tinfoil_inkling or xai_image
-             or mistral_typed or gcp_native or alibaba_image or deepinfra_audio or endpoint.model_id in MINIMAX_SPEECH_28)
+             or mistral_typed or gcp_native or alibaba_image or deepinfra_audio
+             or endpoint.model_id in MINIMAX_SPEECH_28 or endpoint.model_id in OPENAI_IMAGE_26)
             and not _runtime_catalog_available(endpoint, region)
         )
         mantle_unavailable = endpoint.provider == "amazon-bedrock" and not bedrock_runtime and legacy_bedrock_unavailable

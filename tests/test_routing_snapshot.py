@@ -445,6 +445,8 @@ _QCP_1044_NEW_EXPLICIT_ORIGIN = {
     ("minimax", "minimax/speech-2.8-hd"),
     ("minimax", "minimax/speech-2.8-turbo"),
     ("google-ai-studio", "google/gemini-decision-1"),
+    ("openai", "openai/gpt-image-2.6-flare"),
+    ("openai", "openai/gpt-image-2.6-sunburst"),
     ("bfl", "black-forest-labs/flux-3-image-klein"),
     ("alibaba", "qwen/qwen-image-3"),
     ("alibaba", "qwen/qwen-image-3-pro"),
