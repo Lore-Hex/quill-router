@@ -40,7 +40,15 @@ INTERVAL = timedelta(hours=6)
 # been created or started for this long. One dispatch per window at most,
 # recorded in the ledger's "refresh_dispatch" cooldown.
 DISPATCH_AFTER = timedelta(minutes=90)
-ACTIVE = {"queued", "in_progress", "waiting", "requested", "pending"}
+RUNNING = "in_progress"
+# Statuses of a run that has not started.
+PENDING = {"queued", "waiting", "requested", "pending"}
+# GitHub can leave a run queued forever: run 47900351751 never got a job while
+# later runs came and went, and counting it as active stopped every dispatch
+# from 2026-12-07. A run normally leaves the queue within minutes of the run
+# before it ending (an hour or so when runners are short), and while that run
+# is going it is what suppresses dispatches. A pending run this old is stuck.
+PENDING_STUCK_AFTER = timedelta(hours=3)
 FAILURES = {"failure", "timed_out", "action_required", "startup_failure"}
 STAGES = {
     "Install dependencies": "dependency_install",
@@ -489,10 +497,39 @@ def refresh_runs() -> list[dict[str, Any]]:
     return list(runs.values())
 
 
+def queued_at(run: dict[str, Any]) -> datetime | None:
+    """When the run, or its latest attempt, joined the queue."""
+    times = [timestamp(value) for value in (run.get("created_at"), run.get("run_started_at")) if value]
+    return max(times) if times else None
+
+
+def stuck_pending(run: dict[str, Any], runs: list[dict[str, Any]], now: datetime) -> bool:
+    """Whether a pending run will never start.
+
+    Its wait is implausibly long, or a run queued after it has started:
+    refresh-prices' concurrency group starts runs in order and cancels a
+    pending run that a newer one replaces, so a live one is never overtaken.
+    A cancelled newer run proves nothing: it may have been cancelled while
+    pending itself. A run whose age cannot be read counts as live.
+    """
+    since = queued_at(run)
+    if since is None:
+        return False
+    if now - since >= PENDING_STUCK_AFTER:
+        return True
+    return any(
+        other.get("status") == RUNNING
+        or other.get("status") == "completed" and other.get("conclusion") in {"success", "failure", "timed_out"}
+        for other in runs if (when := queued_at(other)) is not None and when > since
+    )
+
+
 def dispatch_decision(runs: list[dict[str, Any]], state: dict[str, Any],
                       now: datetime) -> str:
     """Why the observer would ("dispatch") or would not kick the refresh."""
-    if any(candidate.get("status") in ACTIVE for candidate in runs):
+    if any(candidate.get("status") == RUNNING
+           or candidate.get("status") in PENDING and not stuck_pending(candidate, runs, now)
+           for candidate in runs):
         # refresh-prices keeps one pending run per concurrency group, so a
         # dispatch now could cancel the queued run instead of adding one.
         return "active"

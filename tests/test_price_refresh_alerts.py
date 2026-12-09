@@ -217,10 +217,79 @@ def test_no_dispatch_while_a_refresh_is_active(observer, status, beyond_page):
     _, data, calls = observer
     data["runs"] = []
     # A rerun of an old run keeps its created_at, so it can fall outside the
-    # newest page; refresh_runs asks for queued and in_progress runs too.
-    data["recent"] = [{**recent(status, created=NOW - timedelta(days=2)), "beyond_page": beyond_page}]
+    # newest page; refresh_runs asks for queued and in_progress runs too. Its
+    # attempt started (joined the queue) past the 90 minutes that alone suppress.
+    data["recent"] = [{**recent(status, created=NOW - timedelta(days=2), started=NOW - timedelta(minutes=100)),
+                       "beyond_page": beyond_page}]
     alerts.main(dispatch=True)
     assert not dispatches(calls)
+
+
+def refresh(status, queued, conclusion=None, run_id=200):
+    return {**recent(status, created=queued, run_id=run_id), "conclusion": conclusion}
+
+
+@pytest.mark.parametrize("status", ["queued", "waiting", "requested", "pending"])
+def test_a_pending_run_stops_suppressing_once_implausibly_old(status):
+    limit = alerts.PENDING_STUCK_AFTER
+    assert alerts.DISPATCH_AFTER < limit < alerts.INTERVAL
+    for age, decision in ((limit - timedelta(seconds=1), "active"), (limit, "dispatch")):
+        assert alerts.dispatch_decision([refresh(status, NOW - age)], {"sent": {}}, NOW) == decision
+
+
+@pytest.mark.parametrize("age", [timedelta(minutes=1), timedelta(hours=100)])
+def test_a_running_refresh_always_suppresses(age):
+    stuck = refresh("queued", NOW - timedelta(days=1))
+    assert alerts.dispatch_decision([stuck, refresh("in_progress", NOW - age)], {"sent": {}}, NOW) == "active"
+
+
+@pytest.mark.parametrize("status,conclusion,overtaken", [
+    ("completed", "success", True), ("completed", "failure", True), ("completed", "timed_out", True),
+    # May have been cancelled, or failed, before it started.
+    ("completed", "cancelled", False), ("completed", "startup_failure", False), ("pending", None, False),
+])
+def test_a_pending_run_that_a_newer_one_overtook_is_stuck(status, conclusion, overtaken):
+    pending = refresh("queued", NOW - timedelta(minutes=150))
+    newer = refresh(status, NOW - timedelta(minutes=100), conclusion)
+    older = refresh(status, NOW - timedelta(minutes=151), conclusion)
+    if status == "pending":
+        older = refresh("completed", NOW - timedelta(minutes=151), "success")
+    assert alerts.dispatch_decision([pending, newer], {"sent": {}}, NOW) == ("dispatch" if overtaken else "active")
+    # The run before it, or one queued in the same second, proves nothing.
+    assert alerts.dispatch_decision([pending, older], {"sent": {}}, NOW) == "active"
+    same = {**newer, "created_at": pending["created_at"], "run_started_at": pending["run_started_at"]}
+    assert alerts.dispatch_decision([pending, same], {"sent": {}}, NOW) == "active"
+
+
+def test_a_pending_rerun_counts_from_its_latest_attempt():
+    rerun = recent("queued", created=NOW - timedelta(days=2), started=NOW - timedelta(minutes=100))
+    between = refresh("completed", NOW - timedelta(days=1), "success")
+    assert alerts.dispatch_decision([rerun, between], {"sent": {}}, NOW) == "active"
+
+
+def test_a_pending_run_of_unknown_age_suppresses():
+    assert alerts.dispatch_decision([{"status": "queued"}], {"sent": {}}, NOW) == "active"
+
+
+def test_a_stuck_run_leaves_the_recent_start_and_the_cooldown_in_force():
+    stuck = refresh("queued", NOW - timedelta(days=1))
+    recent_run = refresh("completed", NOW - timedelta(minutes=89), "cancelled")
+    assert alerts.dispatch_decision([stuck, recent_run], {"sent": {}}, NOW) == "recent"
+    sent = {"sent": {"refresh_dispatch": (NOW - timedelta(minutes=89)).isoformat()}}
+    assert alerts.dispatch_decision([stuck], sent, NOW) == "cooldown"
+
+
+def test_the_run_stuck_since_december_7_no_longer_stops_dispatches(observer):
+    # Run 47900351751: queued with no jobs since 2026-12-07T19:23:49Z, beyond
+    # the newest page by now; the runs after it ran normally.
+    _, data, calls = observer
+    data["runs"] = []
+    data["recent"] = [
+        {**refresh("queued", NOW - timedelta(hours=31, minutes=47), run_id=199), "beyond_page": True},
+        refresh("completed", NOW - timedelta(hours=2), "success"),
+    ]
+    alerts.main(dispatch=True)
+    assert len(dispatches(calls)) == 1
 
 
 def test_no_dispatch_after_a_recent_start_or_rerun(observer):

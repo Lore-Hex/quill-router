@@ -97,6 +97,39 @@ jobs:
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Start from main's head
+        # The checkout above is the commit main had when this run was created.
+        # A run created while another one was going waits for it (the
+        # concurrency group), so that commit misses everything main gained
+        # since, starting with the other run's own snapshot: the refresh then
+        # computed a snapshot that the publication step had to discard (run
+        # 48158063510, 2026-12-08; 10 of the 39 discards of 12-03 to 12-09).
+        # Every later step, the publication step's base included, uses HEAD.
+        # A main that rewound, or that changed this file (whose steps are
+        # already fixed for this run), keeps the original commit: publication
+        # then finds the change and recomputes.
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF}" != refs/heads/main ]; then
+            echo "not a run of main; starting from ${GITHUB_SHA}"
+            exit 0
+          fi
+          if ! timeout -k 5 25 git fetch -q origin main; then
+            echo "::warning::could not read main's head; starting from ${GITHUB_SHA}"
+            exit 0
+          fi
+          head=$(git rev-parse origin/main)
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" "${head}"; then
+            echo "main ${head} does not descend from ${GITHUB_SHA}; starting from the latter"
+            exit 0
+          fi
+          if ! git diff --quiet "${GITHUB_SHA}" "${head}" -- .github/workflows/refresh-prices.yml; then
+            echo "main changed this workflow; starting from ${GITHUB_SHA}"
+            exit 0
+          fi
+          git reset -q --hard "${head}"
+          echo "starting from main ${head} (created for ${GITHUB_SHA})"
+
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -503,8 +536,13 @@ jobs:
         # complete). Publication carries the snapshot onto a newer main only
         # when main gained no change to these paths. Without the list it
         # cannot prove that, and recomputes instead, as it always did.
+        # The second list is the paths whose whole effect on a snapshot the
+        # publication step re-checks on the carried commit instead.
         continue-on-error: true
-        run: uv run python -m scripts.pricing.refresh_inputs > /tmp/refresh-inputs.txt
+        run: |
+          set -euo pipefail
+          uv run python -m scripts.pricing.refresh_inputs > /tmp/refresh-inputs.txt
+          uv run python -m scripts.pricing.refresh_inputs --checked > /tmp/refresh-checked-inputs.txt
 
       # No local test pass here. GitHub suppresses push-triggered CI for
       # GITHUB_TOKEN commits, so the commit step below dispatches ci.yml on the
@@ -590,7 +628,12 @@ jobs:
           # and the upstream prices. When REFRESH_BASE..main changes none of
           # those paths, a refresh of the new main computes this same snapshot.
           # Any other change, a rewind or force-push of main, or a missing input
-          # list recomputes from the new main as before.
+          # list recomputes from the new main as before. One kind of input is
+          # checked instead (/tmp/refresh-checked-inputs.txt): code that
+          # reaches a snapshot only through its model-change record. When main
+          # changed some of it, the carried commit must first pass CI's own
+          # check of that record, run with the new main's code
+          # (model_changes_hold); a failed check recomputes.
           #
           # Accepting a carried data-only snapshot. Requiring a green run of
           # the exact SHA on top of the latest main meant any merge during the
@@ -604,9 +647,10 @@ jobs:
           # more than any pull request gets:
           #   1. its exact-SHA CI run concluded success on TESTED_BASE (with
           #      base-ci, after TESTED_BASE's own push run succeeded too);
-          #   2. main gained no refresh input since REFRESH_BASE (carry_check):
-          #      the new main's refresh would write the same bytes, and every
-          #      catalog loader in the refresh's import closure is unchanged;
+          #   2. main gained no refresh input since REFRESH_BASE (carry_check),
+          #      and the model-change record holds if main gained a checked
+          #      one: the new main's refresh would write the same bytes, and
+          #      every module that loads or builds the catalog is unchanged;
           #   3. alias vectors move only if main gained nothing under fastpath/,
           #      the vectors' one reader outside the refresh inputs;
           #   4. main's head has no ci.yml run that concluded without success:
@@ -625,8 +669,9 @@ jobs:
           # the next round carries (with its own CI run) or recomputes.
           # Rounds stop after MAX_ROUNDS exact-SHA CI runs or once the next
           # round could not finish within the job's time limit.
-          REFRESH_BASE="${GITHUB_SHA}"
-          PUBLISH_BASE="${GITHUB_SHA}"
+          # The commit the refresh ran on ("Start from main's head").
+          REFRESH_BASE=$(git rev-parse HEAD^)
+          PUBLISH_BASE="${REFRESH_BASE}"
           MAX_ROUNDS=6
           # Carried pushes that main's next merge may race before a new round.
           MAX_ACCEPT_TRIES=5
@@ -654,11 +699,13 @@ jobs:
           #     10-minute search ends by the 40th poll after its request,
           #     inside the poll budget that rerun_time_left reserved;
           #   * no publication attempt (the exact push, or an acceptance try)
-          #     starts from minute 295 (publish_time_left).
+          #     starts from minute 292 (publish_time_left).
           # Every GitHub call is bounded: a push, a dispatch or the rerun
           # request to 130 seconds (timeout -k 10 120), every other one (gh
           # api, run list, view and cancel, git fetch) to 30 seconds (timeout
-          # -k 5 25), and the reproduction to 20.5 minutes. A poll that fails
+          # -k 5 25), the reproduction to 20.5 minutes, and a carry's
+          # model-change check to 3 (a carry at a round's start comes before
+          # the dispatch deadline's check, so it only uses up time). A poll that fails
           # or times out is asked again at the next one, so the deadline
           # checks go on. Worst case against the job's 360-minute timeout,
           # each call taking its whole bound:
@@ -670,10 +717,10 @@ jobs:
           #     seconds late, then the same (by minute 231);
           #   * a failed run then goes to the 45-minute quarantine step;
           #   * a passed one is published. One publication attempt (a fetch,
-          #     the red-main check, the branch push, the status bridge's 30
+          #     the red-main check, the model-change check, the branch push, the status bridge's 30
           #     calls and up to 4 main pushes, each failed one followed by a
-          #     fetch) takes at most 31 minutes, and the last one starts
-          #     before minute 295. At most a fetch and three bounded calls
+          #     fetch) takes at most 34 minutes, and the last one starts
+          #     before minute 292. At most a fetch and three bounded calls
           #     follow (the next round's branch push, a dispatch: the accepted
           #     snapshot's or a recompute, and the branch's deletion), so
           #     publication ends by minute 333, at least 10 minutes (the
@@ -720,10 +767,14 @@ jobs:
           }
           ROUND_START_DEADLINE=$(( 156 * 60 ))
           CI_WAIT_DEADLINE=$(( 210 * 60 ))
-          PUBLISH_DEADLINE=$(( 295 * 60 ))
+          PUBLISH_DEADLINE=$(( 292 * 60 ))
           refresh_inputs=()
           if [ -s /tmp/refresh-inputs.txt ]; then
             mapfile -t refresh_inputs < /tmp/refresh-inputs.txt
+          fi
+          checked_inputs=()
+          if [ -s /tmp/refresh-checked-inputs.txt ]; then
+            mapfile -t checked_inputs < /tmp/refresh-checked-inputs.txt
           fi
           # What the snapshot commit changes; a carry keeps it unchanged.
           snapshot_data_only=1
@@ -739,7 +790,7 @@ jobs:
           # move onto $1 at all. Changes nothing.
           carry_check() {
             local target=$1
-            if [ "${#refresh_inputs[@]}" -eq 0 ]; then
+            if [ "${#refresh_inputs[@]}" -eq 0 ] || [ "${#checked_inputs[@]}" -eq 0 ]; then
               echo "refresh input list unavailable; cannot prove the snapshot is current"
               return 1
             fi
@@ -752,6 +803,27 @@ jobs:
               git diff --name-only "${REFRESH_BASE}" "${target}" -- "${refresh_inputs[@]}"
               return 1
             fi
+          }
+
+          # Whether carried snapshot $1 holds the model-change record that its
+          # own code (the new main's) computes from its own data: the check
+          # ci.yml's lint job makes, in a separate checkout. It is the whole
+          # effect of the checked inputs on a snapshot
+          # (scripts/pricing/refresh_inputs.py). Changes nothing here; any
+          # error answers no. PYTHONPATH puts that checkout's package before
+          # the installed one, which is this job's own tree.
+          model_changes_hold() {
+            local commit=$1 scratch rc=0
+            scratch=$(mktemp -d) || return 1
+            if git worktree add -q --detach "${scratch}/tree" "${commit}"; then
+              PYTHONPATH="${scratch}/tree/src" timeout -k 10 170 \
+                uv run python "${scratch}/tree/scripts/update_model_changes.py" --check || rc=1
+            else
+              rc=1
+            fi
+            git worktree remove --force "${scratch}/tree" || \
+              echo "::warning::could not remove the checkout of ${commit}"
+            return "${rc}"
           }
 
           # Move the snapshot commit onto $1 when that is safe; return non-zero,
@@ -768,6 +840,13 @@ jobs:
             # errexit does not apply inside a function called from `if !`, so
             # every step that the carry depends on is checked explicitly.
             carried=$(git show -s --format=%B HEAD | git commit-tree "${tree}" -p "${target}") || return 1
+            if ! git diff --quiet "${REFRESH_BASE}" "${target}" -- "${checked_inputs[@]}"; then
+              echo "  main gained changes to checked inputs; checking the snapshot's model-change record on ${target}"
+              if ! model_changes_hold "${carried}"; then
+                echo "the snapshot's model-change record does not hold on ${target}"
+                return 1
+              fi
+            fi
             git reset -q --soft "${carried}" || return 1
             if [ "$(git rev-parse HEAD^)" != "${target}" ]; then
               echo "carried snapshot is not a child of ${target}"
@@ -827,7 +906,7 @@ jobs:
           }
 
           # Whether a publication attempt (the exact push, or an acceptance
-          # try) may still start: one takes at most 31 minutes.
+          # try) may still start: one takes at most 34 minutes.
           publish_time_left() {
             [ "$(elapsed)" -lt "${PUBLISH_DEADLINE}" ]
           }

@@ -31,11 +31,14 @@ the requested model ID, visible text, and consistent metered token counts.
   `:37` cron started only twice on 2026-11-18, and the last validated refresh
   that day was 15:52Z until a manual dispatch). When no `refresh-prices.yml`
   run on main was created or started in the last 90 minutes and none is
-  queued, waiting or in progress, the workflow observer (`--dispatch-stalled`)
+  in progress or pending (queued, waiting), the workflow observer (`--dispatch-stalled`)
   dispatches `refresh-prices.yml` on main itself, so a dropped cron recovers
   within about an hour instead of paging after six. It never dispatches while
   a run is active: the refresh keeps one pending run per concurrency group, so
-  a dispatch then could cancel the queued run. At most one dispatch per 90
+  a dispatch then could cancel the queued run. A pending run stops counting
+  once it is stuck: queued for three hours, or overtaken by a run queued after
+  it that started. (Run 47900351751 sat queued with no job from 2026-12-07 and
+  stopped every dispatch.) At most one dispatch per 90
   minutes, recorded as `refresh_dispatch` in the durable ledger; a crash
   before the ledger write is still bounded because the dispatched run itself
   counts as a recent start. `--dry-run` prints the decision without
@@ -46,7 +49,7 @@ the requested model ID, visible text, and consistent metered token counts.
   observer runs on GitHub's scheduler too, which is the one dropping the
   refresh cron, so the independent host observer (below) dispatches as well,
   with its own narrowly scoped token. Both apply the same guards to the same
-  run list: nothing while a refresh run is queued, waiting or in progress,
+  run list: nothing while a refresh run is in progress or pending and not stuck,
   and nothing within 90 minutes of a run's creation or start, so the run one
   observer dispatched blocks the other. Their cooldown ledgers are separate
   (the host imports the bot ledger's cooldowns; the bot cannot read the
@@ -147,8 +150,16 @@ rules keep the race winnable without ever pushing an untested tree:
   catalog data, parsers, lock, workflow, and only the `static/` directories the
   social cards are drawn from and written to), the snapshot commit is
   replayed onto the new head and that new SHA gets its own CI run. A change
-  to an input still queues a fresh recomputation. Until 2026-11-20 all of
+  to an input still queues a fresh recomputation. Code that reaches a snapshot
+  only through its model-change record (the control plane's settings, request
+  routing and what they import: `refresh_inputs --checked`) is re-checked
+  instead: the carried commit must pass `update_model_changes.py --check` with
+  the new main's code. Until 2026-12-09 that code, and all the stores behind
+  the route probes, counted as inputs. Until 2026-11-20 all of
   `static/` counted, so every site-page or CSS merge forced a recompute.
+* **Start from main's head.** A run created while another one was going is
+  checked out at the commit main had then, so it used to recompute a snapshot
+  that was out of date before it began. The job now moves to main's head first.
 * **Restart at once.** The CI poll checks main about once a minute. When main
   moves, the running CI run can no longer be published: it is cancelled by id
   and the next round starts right away (carry and re-dispatch, or recompute).
@@ -239,9 +250,9 @@ after it tells (the snapshot is then in main's history, even if another
 merge followed it), and one that did not land stops the step.
 
 No publication attempt (the exact push, or an acceptance try) starts from
-minute 295; a fresh recomputation is queued instead. With every call taking
+minute 292; a fresh recomputation is queued instead. With every call taking
 its whole bound, the CI wait ends by minute 231, and a passed snapshot's
-publication by minute 333: an attempt takes at most 31 minutes, and at most
+publication by minute 333: an attempt takes at most 34 minutes, and at most
 a fetch and three bounded calls follow the last one. That leaves the
 accepted snapshot's own CI wait at least its 10-minute search for the run
 before it stops by minute 345, cancelling its run within two of its

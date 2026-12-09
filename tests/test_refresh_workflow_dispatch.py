@@ -17,10 +17,11 @@ import yaml
 
 from scripts.deploy.price_snapshot_deploy import SNAPSHOT_SUBJECT_PREFIX
 from scripts.pricing import accepted_snapshot_ci
-from scripts.pricing.refresh_inputs import refresh_inputs
+from scripts.pricing.refresh_inputs import checked_inputs, refresh_inputs
 
 ROOT = Path(__file__).resolve().parents[1]
 REFRESH_INPUTS = refresh_inputs()
+CHECKED_INPUTS = checked_inputs()
 DEPLOY_DISPATCH = 'gh workflow run deploy.yml --ref main --repo "${GITHUB_REPOSITORY}" -f track_main=true'
 # External commands in the extracted step. Shell builtins/functions (echo,
 # test/[ /[[, trap, cleanup_branch, etc.) need no executable. The allowlisted
@@ -143,6 +144,12 @@ def remove_publication_guard(script: str, guard: str) -> str:
         # Carry a snapshot whatever main changed.
         before = 'if ! git diff --quiet "${REFRESH_BASE}" "${target}" -- "${refresh_inputs[@]}"; then'
         after = "if false; then"
+    elif guard == "checked_inputs_unchecked":
+        # Carry over a checked input's change without the model-change check.
+        before, after = 'if ! model_changes_hold "${carried}"; then', "if false; then"
+    elif guard == "base_is_the_dispatch_sha":
+        # Measure main's changes from the run's creation, as before.
+        before, after = "REFRESH_BASE=$(git rev-parse HEAD^)", 'REFRESH_BASE="${GITHUB_SHA}"'
     elif guard == "no_push_retry":
         # The single-attempt main push that GitHub's lagging hook defeated.
         before, after = "for push_try in 1 2 3 4; do", "for push_try in 4; do"
@@ -403,6 +410,8 @@ class PublicationRepo:
         move_main: str | None = None, changed: bool = True, mutation: str | None = None,
         advance_main: dict[str, object] | None = None, premove: str | None = None,
         inputs: bool = True,
+        checked: bool = True,
+        model_changes: str | None = None,
         run_states: list[tuple[str, str | None] | tuple[str, str | None, int]] | None = None,
         status_fault: str | None = None,
         status_missing_reads: int = 0,
@@ -540,6 +549,11 @@ class PublicationRepo:
                 scenario["advance_main"] = {"clone": str(peer), **advance_main}
         inputs_path = self.root / "refresh-inputs.txt"
         inputs_path.write_text("".join(f"{spec}\n" for spec in REFRESH_INPUTS) if inputs else "")
+        if checked:
+            (self.root / "refresh-checked-inputs.txt").write_text("".join(f"{spec}\n" for spec in CHECKED_INPUTS))
+        if model_changes is not None:
+            # The carried snapshot's model-change check (fake uv): passes (the default) or fails.
+            scenario["model_changes"] = model_changes
         if status_fault:
             scenario["status_fault"] = status_fault
         scenario["status_missing_reads"] = status_missing_reads
@@ -560,7 +574,8 @@ class PublicationRepo:
         # Relocate only the workflow's fixed scratch paths. Gate logic and all
         # polling iterations run verbatim; the fake sleep moves the fake
         # clock on instead of waiting.
-        for name in ("spike-summary.txt", "refresh-summary.txt", "commit-msg.txt", "refresh-inputs.txt"):
+        for name in ("spike-summary.txt", "refresh-summary.txt", "commit-msg.txt", "refresh-inputs.txt",
+                     "refresh-checked-inputs.txt"):
             script = script.replace(
                 f"/tmp/{name}", shlex.quote(str(self.root / name)),  # noqa: S108 -- relocate workflow paths
             )
@@ -1525,10 +1540,10 @@ def test_polls_failing_through_minute_210_still_end_at_the_deadline_and_cancel(
 
 @pytest.mark.parametrize("mutation, wall", [
     (None, None), ("no_publish_deadline", None), *((None, wall) for wall in WALL_STEPS)])
-def test_no_publication_starts_from_minute_295(
+def test_no_publication_starts_from_minute_292(
     publication_repo: PublicationRepo, mutation: str | None, wall: int | None,
 ) -> None:
-    # The run's pass is read at minute 295 (its dispatch returned that late):
+    # The run's pass is read at minute 292 (its dispatch returned that late):
     # a publication started now could run past the job's time limit, so a
     # fresh recomputation is queued instead.
     result = publication_repo.run(started_minutes_ago=209, dispatch_seconds=86 * 60, mutation=mutation,
@@ -1548,7 +1563,7 @@ def test_no_publication_starts_from_minute_295(
 
 @pytest.mark.parametrize("mutation, wall", [
     (None, None), ("no_accept_deadline", None), *((None, wall) for wall in WALL_STEPS)])
-def test_no_acceptance_try_starts_from_minute_295(
+def test_no_acceptance_try_starts_from_minute_292(
     publication_repo: PublicationRepo, mutation: str | None, wall: int | None,
 ) -> None:
     # The pass is read at minute 289. The exact publication starts in time,
@@ -1851,11 +1866,17 @@ def test_the_publication_time_limits_fit_the_job_timeout() -> None:
     publish = (n_contexts * ((1 + n_reads) * short + (n_reads - 1) * Fraction(2, 60))
                + n_tries * (long + short) + Fraction(sum(10 * t for t in range(1, n_tries)), 60))
     # The longest attempt is an acceptance try: a fetch, the red-main check,
-    # the branch push, then the publication (the exact one is a fetch and the
-    # publication). The last starts before minute 295. At most a fetch and
+    # the carry's model-change check, the branch push, then the publication (the exact one is a fetch and the
+    # publication). The last starts before minute 292. At most a fetch and
     # three bounded calls follow: the next round's branch push, a dispatch
     # (the accepted snapshot's, or a recompute) and the branch's deletion.
-    attempt = 2 * short + long + publish
+    check_bound = re.search(r'timeout -k (\d+) (\d+) \\\n\s+uv run python "\$\{scratch\}/tree/scripts/update_model_changes\.py"',
+                            code)
+    assert check_bound is not None
+    check = Fraction(int(check_bound[1]) + int(check_bound[2]), 60)
+    assert f"model-change check to {check} " in " ".join(
+        line.strip().lstrip("#").strip() for line in script.splitlines() if line.strip().startswith("#"))
+    attempt = 2 * short + check + long + publish
     passed_ends = minutes("PUBLISH_DEADLINE") + attempt + short + 3 * long
     # The accepted snapshot's wait looks for its run for FIND_SECONDS before
     # its deadline; it ends at most two of its bounded calls past it (the
@@ -1994,7 +2015,7 @@ def limit_checks() -> str:
 
 
 @pytest.mark.parametrize("elapsed, poll", [
-    *((seconds, 1) for limit in (156 * 60, 210 * 60 - 130 - 10 * 60, 210 * 60, 295 * 60)
+    *((seconds, 1) for limit in (156 * 60, 210 * 60 - 130 - 10 * 60, 210 * 60, 292 * 60)
       for seconds in (limit - 1, limit, limit + 1)),
     (0, 439), (0, 440), (0, 441), (0, 479), (0, 480),
 ])
@@ -2004,7 +2025,7 @@ def test_each_time_limit_holds_until_its_second_and_ends_at_it(tmp_path: Path, e
     # a reproduction or rerun starts and a ci run is dispatched or waited for
     # until minute 210 (a rerun only if its request and 10-minute search end
     # by then, with 40 polls left of the 480), and a publication attempt
-    # starts until minute 295.
+    # starts until minute 292.
     source = tmp_path / "uptime"
     source.write_text(f"{100_000 + elapsed}.42 1.00\n")
     names = ("round_start_stops", "ci_time_left", "rerun_time_left", "publish_time_left", "dispatch_stops",
@@ -2017,7 +2038,7 @@ def test_each_time_limit_holds_until_its_second_and_ends_at_it(tmp_path: Path, e
         "round_start_stops": elapsed >= 156 * 60,
         "ci_time_left": elapsed < 210 * 60 and poll < 480,
         "rerun_time_left": elapsed + 130 + 10 * 60 <= 210 * 60 and poll + 40 <= 480,
-        "publish_time_left": elapsed < 295 * 60,
+        "publish_time_left": elapsed < 292 * 60,
         "dispatch_stops": elapsed >= 210 * 60,
         "poll_wait_stops": poll % 4 == 1 and elapsed >= 210 * 60,
     }
@@ -2333,10 +2354,15 @@ def test_refresh_inputs_step_feeds_publication() -> None:
     record = next(step for step in steps if step.get("id") == "refresh_inputs")
     publication = next(step for step in steps if step.get("id") == "publication")
     assert steps.index(record) == steps.index(publication) - 1
-    assert record["run"].strip() == "uv run python -m scripts.pricing.refresh_inputs > /tmp/refresh-inputs.txt"
+    assert record["run"].splitlines() == [
+        "set -euo pipefail",
+        "uv run python -m scripts.pricing.refresh_inputs > /tmp/refresh-inputs.txt",
+        "uv run python -m scripts.pricing.refresh_inputs --checked > /tmp/refresh-checked-inputs.txt",
+    ]
     # A failed listing falls back to recomputation; it never blocks publication.
     assert record["continue-on-error"] is True
     assert "mapfile -t refresh_inputs < /tmp/refresh-inputs.txt" in publication["run"]
+    assert "mapfile -t checked_inputs < /tmp/refresh-checked-inputs.txt" in publication["run"]
 
 
 def test_publication_does_nothing_without_staged_changes(publication_repo: PublicationRepo) -> None:
@@ -3000,3 +3026,163 @@ def test_raced_accepted_pushes_are_bounded(publication_repo: PublicationRepo) ->
     assert publication_repo.main == publication_repo.dispatched_shas[-1]
     assert main_push_attempts(publication_repo) == 6
     assert Path(publication_repo.env["GITHUB_OUTPUT"]).read_text() == "validated=true\n"
+
+
+# --- Checked inputs (2026-12-09, run 48206165910) ---
+
+# What #3317 changed that the refresh then counted as inputs. Only
+# storage_models.py is still loaded by a refresh, as a checked input.
+BLOCK_ACCESS_MERGE = {
+    "src/trusted_router/storage.py": False,
+    "src/trusted_router/storage_gcp.py": False,
+    "src/trusted_router/storage_models.py": True,
+    "src/trusted_router/storage_postgres.py": False,
+    "src/trusted_router/store_protocol.py": False,
+}
+
+
+def model_change_checks(repo: PublicationRepo) -> list[list[str]]:
+    return [event for event in repo.events
+            if event[0] == "uv" and event[-1] == "--check"]
+
+
+@pytest.mark.parametrize("path, checked", BLOCK_ACCESS_MERGE.items())
+def test_a_control_plane_merge_keeps_the_snapshot(
+    publication_repo: PublicationRepo, path: str, checked: bool,
+) -> None:
+    result = publication_repo.run(advance_main={"dispatches": 1, "path": path}, run_states=SLOW_RUN)
+    assert_snapshot_accepted(publication_repo, result)
+    assert cancels(publication_repo) == []
+    assert_carried_onto(publication_repo, (publication_repo.root / "main-moved").read_text().strip())
+    assert len(model_change_checks(publication_repo)) == (1 if checked else 0)
+    # The check ran before anything was published, and its checkout is gone.
+    if checked:
+        events = publication_repo.events
+        check = events.index(model_change_checks(publication_repo)[0])
+        assert check < next(i for i, event in enumerate(events) if event[:2] == ["gh", "api"])
+    assert len(publication_repo.git("worktree", "list").splitlines()) == 1
+
+
+CHECKED_PATH = "src/trusted_router/config.py"
+
+
+@pytest.mark.parametrize("answer", ["fails", "timeout"])
+def test_a_snapshot_whose_model_changes_do_not_hold_is_recomputed(
+    publication_repo: PublicationRepo, answer: str,
+) -> None:
+    assert CHECKED_PATH in CHECKED_INPUTS
+    result = publication_repo.run(advance_main={"dispatches": 1, "path": CHECKED_PATH}, model_changes=answer)
+    assert_snapshot_withheld(publication_repo, result, rounds=1)
+    assert "model-change record does not hold" in result.stdout
+    assert model_change_checks(publication_repo)
+
+
+def test_skipping_the_model_change_check_is_detected(publication_repo: PublicationRepo) -> None:
+    result = publication_repo.run(advance_main={"dispatches": 1, "path": CHECKED_PATH}, model_changes="fails",
+                                  mutation="checked_inputs_unchecked")
+    assert_snapshot_accepted(publication_repo, result)
+    with pytest.raises(AssertionError):
+        assert_snapshot_withheld(publication_repo, result, rounds=1)
+
+
+@pytest.mark.parametrize("answer", ["passes", "fails"])
+def test_a_carry_before_the_first_ci_run_is_checked_too(publication_repo: PublicationRepo, answer: str) -> None:
+    result = publication_repo.run(premove=CHECKED_PATH, model_changes=answer)
+    assert len(model_change_checks(publication_repo)) == 1
+    if answer == "passes":
+        assert_snapshot_published(publication_repo, result)
+    else:
+        assert_snapshot_withheld(publication_repo, result, rounds=0)
+
+
+def test_a_checked_change_never_excuses_an_input_change(publication_repo: PublicationRepo) -> None:
+    states = [("in_progress", None)] * 20 + [("completed", "success")]
+    result = publication_repo.run(advance_main={"dispatches": 1, "path": CHECKED_PATH}, run_states=states,
+                                  poll_move=(6, "src/trusted_router/money.py"))
+    assert_snapshot_withheld(publication_repo, result, rounds=1)
+    assert len(cancels(publication_repo)) == 1
+    assert not model_change_checks(publication_repo)
+
+
+def test_every_raced_acceptance_is_checked_on_its_own_main(publication_repo: PublicationRepo) -> None:
+    result = publication_repo.run(advance_main={"dispatches": 1, "path": CHECKED_PATH},
+                                  protection_rejects=1, protection_moves_main=True)
+    assert_snapshot_accepted(publication_repo, result, main_pushes=2, posts=10)
+    assert len(model_change_checks(publication_repo)) == 2
+
+
+def test_snapshot_is_recomputed_without_the_checked_input_list(publication_repo: PublicationRepo) -> None:
+    result = publication_repo.run(premove="docs/unrelated.md", checked=False)
+    assert_snapshot_withheld(publication_repo, result, rounds=0)
+    assert "refresh input list unavailable" in result.stdout
+
+
+# --- Starting from main's head (2026-12-08, run 48158063510) ---
+
+
+@pytest.mark.parametrize("mutation", [None, "base_is_the_dispatch_sha"])
+def test_main_is_compared_with_the_commit_the_refresh_ran_on(
+    publication_repo: PublicationRepo, mutation: str | None,
+) -> None:
+    # The run was created on `created`; another run's snapshot then landed,
+    # and the job started from it.
+    repo = publication_repo
+    created = repo.base
+    data = "src/trusted_router/data/provider_models/fixture.json"
+    (repo.clone / data).write_text('{"other": "run"}\n')
+    repo.git("add", data)
+    repo.git("commit", "-qm", "Another run's snapshot")
+    repo.git("push", "-q", "origin", "main")
+    repo.base = repo.git("rev-parse", "HEAD")
+    (repo.root / "events.jsonl").write_text("")
+    repo.env["GITHUB_SHA"] = created
+    result = repo.run(advance_main={"dispatches": 1, "path": "docs/unrelated.md"}, mutation=mutation)
+    if mutation is None:
+        assert_snapshot_accepted(repo, result)
+    else:
+        # Main moved, as that rule sees it, before the job even began.
+        repo.moved = repo.base
+        assert_snapshot_withheld(repo, result, rounds=0)
+        assert data in result.stdout
+
+
+def test_the_job_starts_from_mains_head_before_anything_reads_the_tree() -> None:
+    workflow = yaml.safe_load((ROOT / ".github/workflows/refresh-prices.yml").read_text())
+    names = [step.get("name") or step["uses"].split("@")[0] for step in workflow["jobs"]["refresh"]["steps"]]
+    assert names[:4] == ["Record when the refresh began", "actions/checkout", "Start from main's head",
+                         "Set up Python"]
+
+
+@pytest.mark.parametrize("case, moves", [
+    ("advanced", True),
+    ("unmoved", False),
+    ("workflow_changed", False),
+    ("rewound", False),
+    ("other_ref", False),
+    ("fetch_fails", False),
+])
+def test_start_from_mains_head(publication_repo: PublicationRepo, case: str, moves: bool) -> None:
+    repo = publication_repo
+    origin, created = repo.root / "origin.git", repo.base
+    peer = repo.root / "peer"
+    repo.git("clone", "-q", str(origin), str(peer))
+    head = created
+    if case == "rewound":
+        repo.git("push", "-q", "--force", "origin", f"{repo.previous}:main", cwd=peer)
+    elif case != "unmoved":
+        path = ".github/workflows/refresh-prices.yml" if case == "workflow_changed" else "docs/unrelated.md"
+        (peer / path).parent.mkdir(parents=True, exist_ok=True)
+        repo.peer_commit(peer, path)
+        head = repo.git("rev-parse", "HEAD", cwd=peer)
+        assert head != created
+    if case == "fetch_fails":
+        repo.git("remote", "set-url", "origin", str(repo.root / "missing.git"))
+    env = {**repo.env, "GITHUB_REF": "refs/heads/other" if case == "other_ref" else "refs/heads/main"}
+    script = repo.root / "start.sh"
+    script.write_text(job_scripts()["Start from main's head"])
+    result = subprocess.run(  # noqa: S603 -- the workflow's own step, local git only
+        [str(repo.root / "bin/bash"), "--noprofile", "--norc", str(script)],
+        cwd=repo.clone, env=env, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert repo.git("rev-parse", "HEAD") == (head if moves else created)
+    assert repo.git("status", "--porcelain") == ""

@@ -2,7 +2,11 @@
 from __future__ import annotations
 
 import ast
+import os
 import re
+import subprocess
+import sys
+from functools import cache
 from pathlib import Path
 
 import pytest
@@ -122,6 +126,8 @@ def test_only_the_social_card_renderer_reads_static_files() -> None:
     specs = module.refresh_inputs()
     for path in ("og/providers/x.png", "provider-logos/x.png", "fonts/archivo-latin.woff2"):
         assert covered(f"src/trusted_router/static/{path}", specs), path
+    # The site's own font styles are not drawn from (run 47465888037).
+    assert not covered("src/trusted_router/static/fonts/pelikan.css", specs)
 
 
 def test_cli_prints_one_pathspec_per_line(capsys: pytest.CaptureFixture[str]) -> None:
@@ -180,3 +186,152 @@ def test_entry_points_require_a_publication_step_and_existing_targets(tree: Path
     # Commands after the publication step are not refresh inputs.
     text = f"run: uv run python scripts/entry.py\n{step}\nrun: uv run python scripts/child.py\n"
     assert module.entry_points(text) == [Path("scripts/entry.py")]
+
+
+# Merges that discarded a snapshot, the paths that did it, and what each is
+# now: "input" (recompute), "checked" (carry after the model-change check) or
+# None (carry).
+DISCARDS = {
+    "48195436480": {  # 3318: a genuine overlap
+        "scripts/pricing/providers/alibaba.py": "input",
+        "src/trusted_router/catalog_deployment.py": "input",
+        "src/trusted_router/data/provider_models/alibaba.json": "input",
+        "src/trusted_router/provider_contracts.py": "input",
+    },
+    "48206165910": {  # 3317: no overlap
+        "src/trusted_router/storage.py": None,
+        "src/trusted_router/storage_gcp.py": None,
+        "src/trusted_router/storage_models.py": "checked",
+        "src/trusted_router/storage_postgres.py": None,
+        "src/trusted_router/store_protocol.py": None,
+    },
+    "48211284465": {  # 3320: a genuine overlap
+        "scripts/pricing/manifest.py": "input",
+        "src/trusted_router/data/model_changes_state.json": "input",
+        "src/trusted_router/data/provider_models/grok.json": "input",
+        "src/trusted_router/image_generation.py": "input",
+    },
+    "47931661728": {  # 3272: a genuine overlap
+        "scripts/pricing/parsers/cohere.py": "input",
+        "src/trusted_router/catalog_data.py": "input",
+        "src/trusted_router/data/provider_models/byteplus.json": "input",
+        "src/trusted_router/managed_retention.py": "input",
+    },
+    "48153234305": {
+        "src/trusted_router/config.py": "checked",
+        "src/trusted_router/token_auction/__init__.py": "checked",
+    },
+    "47572265646": {"src/trusted_router/synthetic/probes.py": None},
+}
+
+
+@cache
+def listed() -> tuple[list[str], list[str]]:
+    return module.refresh_inputs(), module.checked_inputs()
+
+
+@pytest.mark.parametrize("path, kind", [
+    pytest.param(path, kind, id=f"{run}-{path}") for run, paths in DISCARDS.items() for path, kind in paths.items()
+])
+def test_what_discarded_snapshots(path: str, kind: str | None) -> None:
+    assert (ROOT / path).is_file()
+    inputs, checked = listed()
+    assert covered(path, inputs) is (kind == "input")
+    assert covered(path, checked) is (kind == "checked")
+
+
+def test_the_checked_list_is_disjoint_and_complete(capsys: pytest.CaptureFixture[str]) -> None:
+    inputs, checked = module.refresh_inputs(), module.checked_inputs()
+    assert "src/trusted_router/routing.py" in checked
+    assert not [path for path in checked if covered(path, inputs)]
+    everything = module.closure(module.entry_points(WORKFLOW.read_text()))
+    assert all(covered(path.as_posix(), [*inputs, *checked]) for path in everything)
+    assert module.main(["--checked"]) == 0
+    assert capsys.readouterr().out.splitlines() == checked
+    # Provider adapters are loaded by name: theirs count too.
+    adapters = [path.relative_to(ROOT) for path in (ROOT / "scripts/pricing").rglob("*.py")]
+    assert all(covered(path.as_posix(), inputs) for path in module.closure(adapters, checked=False))
+
+
+# Run with the checked modules unimportable (their names are the arguments).
+BLOCK = """
+import importlib.abc, sys
+
+class Blocker(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path=None, target=None):
+        if name in sys.argv[1:]:
+            raise AssertionError(f"loads the checked input {name}")
+
+sys.meta_path.insert(0, Blocker())
+"""
+# What each entry point that loads the catalog computes from it.
+CATALOG_STEPS = """
+from datetime import UTC, datetime
+
+import scripts.check_price_coverage as coverage
+import scripts.fastpath.model_alias_vectors as vectors
+import scripts.generate_provider_og as cards
+from scripts.pricing import unserved_route_holds
+
+coverage._run_audit(30, datetime.now(UTC), check_model_discovery=False)
+assert vectors.render()
+assert cards.all_provider_og_facts()
+assert unserved_route_holds.served_routes()
+"""
+# The model-change record's reader does load them (the control).
+MODEL_ROWS = """
+from trusted_router import catalog
+
+for model in catalog.MODELS.values():
+    catalog.model_to_openrouter_shape(model)
+"""
+
+
+def run_blocked(code: str) -> subprocess.CompletedProcess[str]:
+    blocked = [module.module_name(Path(path)) for path in module.checked_inputs()]
+    return subprocess.run(  # noqa: S603 - this repository's own code, offline
+        [sys.executable, "-c", BLOCK + code, *blocked], cwd=ROOT, capture_output=True, text=True, timeout=300,
+        env={"PATH": os.environ.get("PATH", ""), "PYTHONPATH": f"{ROOT}:{ROOT / 'src'}", "PYTHONDONTWRITEBYTECODE": "1"},
+        check=False)
+
+
+def entries_reaching(target: str) -> set[str]:
+    return {entry.as_posix() for entry in module.entry_points(WORKFLOW.read_text())
+            if Path(target) in module.closure([entry], checked=False)}
+
+
+def test_only_the_model_change_record_loads_the_checked_inputs() -> None:
+    # A checked module runs only if catalog.py's two lazy imports do. Every
+    # entry point that loads the catalog, except the one --check repeats:
+    assert entries_reaching("src/trusted_router/catalog.py") == {
+        "scripts/check_price_coverage.py", "scripts/fastpath/model_alias_vectors.py",
+        "scripts/generate_provider_og.py", "scripts/pricing/unserved_route_holds.py",
+        "scripts/update_model_changes.py",
+    }
+    steps = run_blocked(CATALOG_STEPS)
+    assert steps.returncode == 0, steps.stderr
+    control = run_blocked(MODEL_ROWS)
+    assert control.returncode != 0 and "loads the checked input trusted_router.routing" in control.stderr
+
+
+def test_a_checked_edge_taken_at_import_time_is_followed(tree: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    edge = tree / "src/trusted_router/edge.py"
+    monkeypatch.setattr(module, "CHECKED_EDGES", {"trusted_router.edge": "trusted_router.leaf"})
+    for source, followed in {
+        "def f():\n    from trusted_router.leaf import VALUE\n": False,
+        "class A:\n    def f(self):\n        import trusted_router.leaf\n": False,
+        "if TYPE_CHECKING:\n    from trusted_router.leaf import VALUE\n": False,
+        "from trusted_router.leaf import VALUE\n": True,
+        "class A:\n    from trusted_router.leaf import VALUE\n": True,
+        "try:\n    from trusted_router import leaf\nexcept ImportError:\n    pass\n": True,
+        "if TYPE_CHECKING:\n    pass\nelse:\n    import trusted_router.leaf\n": True,
+        "from trusted_router.leaf import VALUE\ndef f():\n    from trusted_router.leaf import VALUE\n": True,
+    }.items():
+        edge.write_text(source)
+        found = module.closure([Path("src/trusted_router/edge.py")], checked=False)
+        assert (Path("src/trusted_router/leaf.py") in found) is followed, source
+        assert Path("src/trusted_router/leaf.py") in module.closure([Path("src/trusted_router/edge.py")])
+    # Another module's import of the same target is followed all the same.
+    edge.write_text("def f():\n    import trusted_router.leaf\n")
+    (tree / "src/trusted_router/direct.py").write_text("import trusted_router.edge\ndef f():\n    import trusted_router.leaf\n")
+    assert Path("src/trusted_router/leaf.py") in module.closure([Path("src/trusted_router/direct.py")], checked=False)

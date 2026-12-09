@@ -32,6 +32,7 @@ from trusted_router.catalog_privacy import endpoint_meets_privacy_requirement
 from trusted_router.config import Settings, parse_gateway_region_targets
 from trusted_router.enclave_regions import ENCLAVE_REGIONS
 from trusted_router.gateway_confidential_routes import gateway_supports_floor
+from trusted_router.probed_routes import rotation_candidates as rotation_candidates
 from trusted_router.provider_contracts import INPUT_ONLY_PROVIDER_MODELS
 from trusted_router.provider_error_detail import (
     ProviderErrorDetail,
@@ -2035,50 +2036,6 @@ async def gateway_fallback_probe(
 # get a daily API-drift signal. Deliberately NOT a SyntheticProbeSample: it
 # never touches the /status router-health SLO or its burn-rate alerts.
 # ---------------------------------------------------------------------------
-
-
-def rotation_candidates(*, include_input_only: bool = True) -> dict[str, list[str]]:
-    """Map each provider to the model IDs it serves via a prepaid (Credits)
-    endpoint. Iterates ENDPOINTS rather than Model.prepaid_available (a catalog
-    dedup marker) so supplemental provider-native models are covered too."""
-    from trusted_router.catalog import MODEL_ENDPOINTS, MODELS, PROVIDERS
-    from trusted_router.provider_lifecycle import provider_model_retired
-
-    pool: dict[str, list[str]] = {}
-    for endpoint in MODEL_ENDPOINTS.values():
-        if endpoint.provider in {"openrouter", "trustedrouter"}:
-            # Router names are not callable provider.only targets.
-            continue
-        if not endpoint.catalog_is_current():
-            continue
-        if endpoint.usage_type != "Credits":
-            continue
-        if (endpoint.provider, endpoint.model_id) == ("scaledown", "scaledown/toolcall"):
-            # This probe streams text. Toolcall needs functions and cannot stream.
-            continue
-        if (
-            not include_input_only
-            and (endpoint.provider, endpoint.model_id) in INPUT_ONLY_PROVIDER_MODELS
-        ):
-            continue
-        if provider_model_retired(
-            endpoint.provider,
-            endpoint.model_id,
-            endpoint.upstream_id,
-        ):
-            continue
-        model = MODELS.get(endpoint.model_id)
-        provider = PROVIDERS.get(endpoint.provider)
-        if model is None or provider is None:
-            continue
-        if model.internal_only or provider.internal_only:
-            continue
-        if not model.supports_chat or not provider.supports_chat:
-            continue
-        models = pool.setdefault(endpoint.provider, [])
-        if endpoint.model_id not in models:
-            models.append(endpoint.model_id)
-    return pool
 
 
 def choose_rotation_target(
