@@ -118,6 +118,9 @@ def _known_provider_model_payload(url: str, _env_names: tuple[str, ...]) -> dict
     if url == "https://api.perceptron.inc/v1/models":
         assert _env_names == ("PERCEPTRON_INC_API_KEY",)
         return {"data": [{"id": "perceptron-mk1.5"}]}
+    if url == "https://api.doubleword.ai/v1/models?include=pricing":
+        assert _env_names == ("DOUBLEWORD_API_KEY",)
+        return {"data": [{"id": "moonshotai/Kimi-K3.1-Pro"}, {"id": "unreviewed/model"}]}
     if url == "https://api.lyber.ai/v1/models":
         assert _env_names == ("LYBER_API_KEY",)
         return {"data": [{"id": "hy4-abliterated", "object": "model", "owned_by": "lyber",
@@ -1123,6 +1126,7 @@ def test_model_discovery_reports_match_when_docs_models_are_published(
     assert any(item.startswith("negbeta: model discovery matched catalog") for item in info)
     assert any(item.startswith("perceptron-inc: model discovery matched catalog") for item in info)
     assert any(item.startswith("lyber: model discovery matched catalog") for item in info)
+    assert any(item.startswith("doubleword: model discovery matched catalog (1 ") for item in info)
 
 
 def test_lyber_audit_flags_new_eligible_checkpoint_but_not_offline_or_restricted() -> None:
