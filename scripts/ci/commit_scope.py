@@ -18,7 +18,8 @@ before `uv sync`:
              the whole suite). REF is the commit ci.yml's
              scope job compares with (see "Path-scoped jobs" below).
              --lines names the `git diff -U0` of the same two commits outside
-             src/, which the post-cutover rule reads. --full
+             src/, which the post-cutover rule reads. --none prints every
+             flag false (a draft pull request). --full
              prints every flag true. So does a record that is not an add,
              modify or delete of a regular file (a rename or copy, a type or
              mode change, a symlink or submodule, a quoted path, a line that is
@@ -1375,7 +1376,9 @@ def main(argv: list[str] | None = None) -> int:
     jobs = sub.add_parser("jobs", help="stdin: git diff --no-renames --raw REF HEAD; stdout: <flag>=true|false")
     jobs.add_argument("--event", default="", help="github.event_name")
     jobs.add_argument("--lines", type=Path, help="git diff -U0 REF HEAD outside src/")
-    jobs.add_argument("--full", action="store_true", help="every flag true; stdin is not read")
+    choice = jobs.add_mutually_exclusive_group()
+    choice.add_argument("--full", action="store_true", help="every flag true; stdin is not read")
+    choice.add_argument("--none", action="store_true", help="every flag false (a draft); stdin is not read")
     sub.add_parser("summarize", help="env NEEDS (JSON), DATA_ONLY, EVENT_NAME; exit 1 on any failure")
     heavy = sub.add_parser("heavy-tests", help="the heavy lane's test files, as one line of pytest arguments")
     mode = heavy.add_mutually_exclusive_group(required=True)
@@ -1405,6 +1408,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "jobs":
         if args.full:
             flags, notes, selected = everything("the scope job asked for the complete matrix")
+        elif args.none:
+            flags, notes, selected = dict.fromkeys(PATH_FLAGS, False), ["no path-scoped job runs: a draft"], ()
         else:
             lines: str | None = None
             if args.lines is not None:

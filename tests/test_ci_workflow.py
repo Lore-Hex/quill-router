@@ -711,8 +711,10 @@ def test_the_complete_matrix_is_one_dispatch_or_one_label_away():
     assert triggers["workflow_dispatch"] == {"inputs": {"scope": {
         "description": "full runs every job; paths skips a path-scoped job none of whose inputs changed",
         "type": "choice", "options": ["full", "paths"], "default": "full"}}}
-    # GitHub's default activity types: opened, synchronize, reopened.
-    assert triggers["pull_request"] == {"branches": ["main"]}
+    # GitHub's default activity types, and ready_for_review: a draft skips
+    # the path-scoped jobs, so marking it ready must run them.
+    assert triggers["pull_request"] == {
+        "branches": ["main"], "types": ["opened", "synchronize", "reopened", "ready_for_review"]}
     assert "labeled" not in json.dumps(triggers)
     scope = workflow["jobs"]["scope"]
     assert scope["env"]["DISPATCH_SCOPE"] == "${{ inputs.scope }}"
