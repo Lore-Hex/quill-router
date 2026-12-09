@@ -15,7 +15,7 @@ driven to the bad schedule. It is written before the code it describes.
 | `CreditDebt` | Money across leases and credit shards: grants under the trust allowance, a settle above its hold and the shortfall its owner, a front door or the auditor reserves, returns, covering, the debt mark and payments (fast admission §4.2, §4.7) | implemented |
 | `AuditorCommit` | The auditor's per-lease commit: what a member stores so another can carry on, under redelivery, takeover, a member that stalled, records stored twice or out of order, raises between a load and a commit, reaps, the drain log and the checkpoint audit (fast admission §4.8) | planned |
 | `KeyCapFence` | Adding a cap to a key while leases may hold its requests: the key-status version a grant carries, the owners' caches, the checkpoint that shows none of the key's holds open, and the condition on which Python enables the cap (fast admission §4.6) | planned |
-| `RecordHandover` | One leased request whose settle's records the auditor writes: retries, refunds, reaps, the drain, the reaper, and a crash at each step (`docs/design/fast-admission-terminals.md` §4) | planned |
+| `RecordHandover` | One leased request whose settle's records the auditor writes: a settle that writes no intent and the gateway's retries, two bodies of one settle, the edge beside Python, a refund's intent and its drain, reaps, the reaper, a lease retired after its owner crashed, and a crash at each step (`docs/design/fast-admission-terminals.md` §4.2 to §4.4) | planned |
 
 `docs/design/fast-admission-and-batched-settlement.md` §5.1 has the plan for
 the fast-admission specs.
@@ -200,7 +200,7 @@ knows S, and the member takes it for a gap the log does not have
 pair needs one of, the other 50 removed all together break nothing. That
 covers every claim in `two`, `lying` and `ahead`; in `again` and the main
 configuration, at 95 and 69 million states, the liveness claims were not
-checked. `KeyCapFence`'s 6 break nothing even when all are removed together. So do `RecordHandover`'s 33, the claims' own fences being the guards that break one alone.
+checked. `KeyCapFence`'s 6 break nothing even when all are removed together. So do 40 of `RecordHandover`'s 42, the claims' own fences being the guards that break one alone. Each of the other two breaks a claim beside one more removed with it: `GiveUp`'s check that its intent is pending, with its check that the drain is asking, lets the drain give up on an intent nobody wrote (`OnlySent`), and `Gone`'s check that the process is asking, with `Retire`'s that the lease is closed, lets an idle edge told pending hand Python a settle with no body, which the drain log takes (`TypeOK`).
 
 ## Ways a check proves nothing
 

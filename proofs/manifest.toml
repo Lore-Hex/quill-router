@@ -978,7 +978,7 @@ new = '''
 '''
 
 [RecordHandover]
-# docs/design/fast-admission-terminals.md, section 4.
+# docs/design/fast-admission-terminals.md, sections 4.2 to 4.4.
 state = "planned"
 code = ["fastpath/internal/store/requestrows.go"]
 
@@ -1025,22 +1025,23 @@ new = '''
     /\ Answered("reaper", "refund")
 '''
 
-# Assumption A4: a drain from before section 4.2 leaves a settle's intent when
-# the lease says a refund won, for the refund's own intent to write. A release
-# by the owner, or a refund handler that asked first and crashed, left none,
-# and the settle's intent keeps the reaper off.
+# Assumption A4: a drain from before step 4 leaves a refund's intent when the
+# lease reaped the request. The intent keeps the reaper off, so nobody records
+# the reap.
 [[RecordHandover.mutants]]
 name = "an-old-drain-leaves-it"
 violates_property = "Recorded"
 old = '''
+    /\ ans["drain"] \in Ended
     /\ Write(ans["drain"], "none")
-    /\ intent' = [intent EXCEPT ![job["drain"]] = "done"]
+    /\ intent' = "done"
 '''
 new = '''
-    /\ IF << job["drain"], ans["drain"] >> = << "settle", "refund" >>
+    /\ ans["drain"] \in Ended
+    /\ IF ans["drain"] = "reap"
        THEN UNCHANGED << records, intent >>
        ELSE /\ Write(ans["drain"], "none")
-            /\ intent' = [intent EXCEPT ![job["drain"]] = "done"]
+            /\ intent' = "done"
 '''
 
 # Assumption A5: nobody resolves a dead intent. It keeps the reaper off, and
@@ -1048,7 +1049,7 @@ new = '''
 [[RecordHandover.mutants]]
 name = "nobody-resolves-a-dead-intent"
 violates_property = "Recorded"
-old = '''    /\ \A t \in Terminals : WF_vars(Requeue(t))
+old = '''    /\ WF_vars(Requeue)
 '''
 new = ""
 
@@ -1066,89 +1067,103 @@ violates = "CountedOnce"
 old = '''    /\ usage' = IF row = "open" THEN usage + 1 ELSE usage'''
 new = '''    /\ usage' = usage + 1'''
 
-# The auditor writes a settle's record it was given, not the one the lease
-# remembers: a retry's copy that lost.
+# The auditor writes a settle's body that was sent, not the one the lease
+# remembers: a retry's that was delivered and lost. Only a body the gateway
+# sent can be staged, so the counterexample sends both.
 [[RecordHandover.mutants]]
 name = "the-auditor-writes-any-copy"
 violates = "RecordsTheWinner"
 old = '''    /\ rowcopy' = IF row = "open" THEN wincopy ELSE rowcopy'''
-new = '''    /\ \E c \in Copies : rowcopy' = IF row = "open" THEN c ELSE rowcopy'''
+new = '''    /\ \E r \in sent : r[1] = "settle" /\ rowcopy' = IF row = "open" THEN r[2] ELSE rowcopy'''
 
 # The first fence: a handler told that the settle won, by a retry with other
-# bytes, writes its own copy before the auditor writes the winner's.
+# bytes, writes its own body before the auditor writes the winner's.
 [[RecordHandover.mutants]]
 name = "python-writes-its-own-copy"
 violates = "RecordsTheWinner"
 old = '''
-    /\ told' = told \cup {job[h]}
-    /\ Idle(h)
-    /\ UNCHANGED << lease, records, aud, intents, kept, sent, sends, faults >>
+    /\ Idle(p)
+    /\ UNCHANGED << lease, records, aud, sent, sends, faults >>
 '''
 new = '''
-    /\ told' = told \cup {job[h]}
-    /\ Write("settle", copy[h])
-    /\ Idle(h)
-    /\ UNCHANGED << lease, aud, intents, kept, sent, sends, faults >>
+    /\ IF job[p] = "settle" THEN Write("settle", copy[p]) ELSE UNCHANGED records
+    /\ Idle(p)
+    /\ UNCHANGED << lease, aud, sent, sends, faults >>
 '''
 
-# A settle in the drain log has not won: another row may be before it.
+# A settle in the drain log has not won: another row may be before it, and
+# the owner's records come first.
 [[RecordHandover.mutants]]
 name = "recorded-is-finished"
 violates = "ToldTheTruth"
 old = '''
-    /\ ans[h] = "settle"
+    /\ ans[p] = "settle"
 '''
 new = '''
-    /\ ans[h] \in {"settle", "recorded"}
+    /\ ans[p] \in {"settle", "recorded"}
 '''
 
 [[RecordHandover.mutants]]
 name = "kept-with-no-intent"
 violates = "KeptIsKept"
 old = '''
-    /\ intent' = [intent EXCEPT ![job[h]] = IF @ = "none" THEN "pending" ELSE @]
+    /\ intent' = IF intent = "none" THEN "pending" ELSE intent
 '''
 new = '''
     /\ intent' = intent
 '''
 
-# A terminal recorded in the drain log keeps no intent: the gateway forgets
-# it, and nothing is left to make it but a row the lease may not take.
+# A refund recorded in the drain log keeps no intent: the gateway forgets it,
+# and nothing is left to make it but a row the lease may not take.
 [[RecordHandover.mutants]]
 name = "recorded-keeps-no-intent"
 violates = "KeptIsKept"
 old = '''
-    /\ intent' = [intent EXCEPT ![job[h]] = IF @ = "none" THEN "pending" ELSE @]
+    /\ intent' = IF intent = "none" THEN "pending" ELSE intent
 '''
 new = '''
-    /\ intent' = IF ans[h] = "recorded" THEN intent ELSE [intent EXCEPT ![job[h]] = IF @ = "none" THEN "pending" ELSE @]
+    /\ intent' = IF ans[h] = "recorded" THEN intent ELSE IF intent = "none" THEN "pending" ELSE intent
 '''
 
-# A settle that fails keeps the refund's intent: the drain then makes the
-# refund, and the settle the gateway forgot is lost.
+# The table before section 4.2's: a settle the drain log took, or whose call
+# failed, is told it is accepted, and the gateway forgets its copy. The drain
+# log's row can lose to a body the owner decides later, and a failed call
+# left nothing at all.
 [[RecordHandover.mutants]]
-name = "kept-for-the-other-terminal"
+name = "a-settle-told-accepted"
 violates = "KeptIsKept"
 old = '''
-    /\ intent' = [intent EXCEPT ![job[h]] = IF @ = "none" THEN "pending" ELSE @]
+    /\ job[h] = "settle"
+    /\ ans[h] \notin Decisions
+    /\ Idle(h)
+    /\ UNCHANGED << lease, records, aud, intent, gateway, sends, faults >>
 '''
 new = '''
-    /\ intent' = [intent EXCEPT ![IF job[h] = "settle" THEN "refund" ELSE "settle"] = IF @ = "none" THEN "pending" ELSE @]
+    /\ job[h] = "settle"
+    /\ ans[h] \notin Decisions
+    /\ told' = [told EXCEPT !["settle"] = "kept"]
+    /\ Idle(h)
+    /\ UNCHANGED << lease, records, aud, intent, toldcopy, sent, sends, faults >>
 '''
 
 # A settle retried after a refund was recorded is answered finished.
 [[RecordHandover.mutants]]
 name = "the-row-says-finished"
 violates = "ToldTheTruth"
-old = '''    /\ told' = IF t = "settle" /\ row = "settle" THEN told \cup {t} ELSE told'''
-new = '''    /\ told' = IF t = "settle" THEN told \cup {t} ELSE told'''
+old = '''    /\ told' = [told EXCEPT ![t] = row]'''
+new = '''    /\ told' = [told EXCEPT ![t] = IF t = "settle" THEN "settle" ELSE row]'''
 
-# A refund retried after a settle was recorded is answered finished.
+# A retry whose body lost is answered finished with its own facts, not the
+# winner's: what today's already-settled reply would build from the request.
 [[RecordHandover.mutants]]
-name = "a-refund-told-finished"
-violates = "ToldTheTruth"
-old = '''    /\ told' = IF t = "settle" /\ row = "settle" THEN told \cup {t} ELSE told'''
-new = '''    /\ told' = IF row = "settle" THEN told \cup {t} ELSE told'''
+name = "a-finished-answer-from-its-own-body"
+violates = "WinnersFacts"
+old = '''
+    /\ toldcopy' = wincopy
+'''
+new = '''
+    /\ toldcopy' = IF job[p] = "settle" THEN copy[p] ELSE wincopy
+'''
 
 # A crash between the two loses the records.
 [[RecordHandover.mutants]]
@@ -1163,19 +1178,21 @@ new = '''
     /\ aud' = "done"
 '''
 
-# A refund's intent answered that the settle won is marked done, though the
-# refund lost and its row is open.
+# The drain takes a refund the drain log recorded as made, though its row is
+# open and the log's row may lose to a body the owner decides later.
 [[RecordHandover.mutants]]
-name = "a-refund-intent-done-by-the-settle"
+name = "a-refund-done-once-logged"
 violates = "IntentDoneIsWritten"
 old = '''
-    /\ pc["drain"] = "asked"
-    /\ job["drain"] = "settle"
-    /\ ans["drain"] = "settle"
+    /\ ans["drain"] \notin Decisions
+    /\ Idle("drain")
+    /\ UNCHANGED << lease, records, aud, intent, gateway, sends, faults >>
 '''
 new = '''
-    /\ pc["drain"] = "asked"
-    /\ ans["drain"] = "settle"
+    /\ ans["drain"] \notin Decisions
+    /\ intent' = IF ans["drain"] = "recorded" THEN "done" ELSE intent
+    /\ Idle("drain")
+    /\ UNCHANGED << lease, records, aud, gateway, sends, faults >>
 '''
 
 # An intent ends with the request, whichever terminal won.
@@ -1184,35 +1201,51 @@ name = "an-intent-that-lost-waits"
 violates_property = "IntentsEnd"
 old = '''
     /\ row # "open"
-    /\ intent' = [intent EXCEPT ![t] = "done"]
+    /\ intent' = "done"
 '''
 new = '''
-    /\ row = t
-    /\ intent' = [intent EXCEPT ![t] = "done"]
+    /\ row = "refund"
+    /\ intent' = "done"
 '''
 
-# The model's bound on the drain log: each row once, by terminal and copy,
+# The model's bound on the drain log: each row once, by terminal and body,
 # and at most two. The code may keep a second settle row of a retry with other
 # bytes, as the model does; the lease decides by the first row, so a second
 # row changes no decision.
 [[RecordHandover.mutants]]
 name = "a-terminal-recorded-twice"
 violates = "TypeOK"
-old = '''IF Len(rows) < 2 /\ << << job[p], copy[p] >> >> # rows THEN'''
+old = '''IF Len(rows) < 2 /\ ~Logged(p) THEN'''
 new = '''IF Len(rows) < 2 THEN'''
 
-# The drain asks for an intent it does not have: a settle never sent is
-# decided and charged.
+# The drain asks for an intent it does not have: a refund never sent is
+# recorded in the drain log, and may decide the request.
 [[RecordHandover.mutants]]
-name = "the-drain-makes-up-a-settle"
+name = "the-drain-makes-up-a-refund"
 violates = "OnlySent"
 old = '''
     /\ pc["drain"] = "idle"
-    /\ intent[t] = "pending"
+    /\ intent = "pending"
 '''
 new = '''
     /\ pc["drain"] = "idle"
 '''
+
+# The front door saves a body in the drain log other than the one it was
+# sent: the lease may then decide, and the auditor write, bytes nobody sent.
+[[RecordHandover.mutants]]
+name = "the-log-saves-an-unsent-copy"
+violates = "OnlySent"
+old = '''    /\ rows' = IF Len(rows) < 2 /\ ~Logged(p) THEN Append(rows, << job[p], copy[p] >>) ELSE rows'''
+new = '''    /\ \E c \in Carries(job[p]) : rows' = IF Len(rows) < 2 /\ ~Logged(p) THEN Append(rows, << job[p], c >>) ELSE rows'''
+
+# A retry with other bytes overwrites its terminal's row in the drain log
+# instead of adding its own: the row the lease would take changes under it.
+[[RecordHandover.mutants]]
+name = "a-retry-overwrites-its-row"
+violates_property = "RowsStay"
+old = '''    /\ rows' = IF Len(rows) < 2 /\ ~Logged(p) THEN Append(rows, << job[p], copy[p] >>) ELSE rows'''
+new = '''    /\ rows' = IF \E i \in 1..Len(rows) : rows[i][1] = job[p] THEN [i \in 1..Len(rows) |-> IF rows[i][1] = job[p] THEN << job[p], copy[p] >> ELSE rows[i]] ELSE IF Len(rows) < 2 THEN Append(rows, << job[p], copy[p] >>) ELSE rows'''
 
 # A closed lease still takes drain-log rows: the drain records the intent
 # again and again, its row open, and the reaper, kept off by the intent,
@@ -1235,6 +1268,22 @@ violates_property = "Recorded"
 old = '''    /\ WF_vars(LeaseClose)
 '''
 new = ""
+
+# The owner crashed before it logged the hold, so the lease has no winner and
+# its closure is the only thing that says it released the request. Deleted
+# before the row is written, it leaves the reaper told pending for ever.
+[[RecordHandover.mutants]]
+name = "the-lease-retires-first"
+violates_property = "Recorded"
+old = '''
+    /\ closed
+    /\ row # "open"
+    /\ retired' = TRUE
+'''
+new = '''
+    /\ closed
+    /\ retired' = TRUE
+'''
 
 # The auditor writes and never marks its work done: the lease cannot retire.
 [[RecordHandover.mutants]]
@@ -1274,20 +1323,18 @@ new = '''
 
 # The second fence: a handler that also writes a won settle itself, as Python
 # does for a request with no mark, claims open rows or none. It writes the
-# winner's copy here; with its own it breaks RecordsTheWinner
+# winner's body here; with its own it breaks RecordsTheWinner
 # (python-writes-its-own-copy).
 [[RecordHandover.survivors]]
 name = "python-writes-it-too"
 old = '''
-    /\ told' = told \cup {job[h]}
-    /\ Idle(h)
-    /\ UNCHANGED << lease, records, aud, intents, kept, sent, sends, faults >>
+    /\ Idle(p)
+    /\ UNCHANGED << lease, records, aud, sent, sends, faults >>
 '''
 new = '''
-    /\ told' = told \cup {job[h]}
     /\ Write("settle", wincopy)
-    /\ Idle(h)
-    /\ UNCHANGED << lease, aud, intents, kept, sent, sends, faults >>
+    /\ Idle(p)
+    /\ UNCHANGED << lease, aud, sent, sends, faults >>
 '''
 
 [SurfaceCutover]
