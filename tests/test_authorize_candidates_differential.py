@@ -400,6 +400,8 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
                     ("cloudflare-workers-ai", "cloudflare/clairic"),
                     # Release c50fb9d5: these exact new identities are GCP-only.
                     ("tinfoil", "thinkingmachines/inkling-2-small"),
+                    # QCP #1092: Tinfoil's Qwen3 embedding identity, GCP fleet only.
+                    ("tinfoil", "qwen/qwen3-embedding-0.6b-tinfoil"),
                     ("mistral", "mistralai/codestral-embed"),
                     ("mistral", "mistralai/mistral-embed"),
                     ("mistral", "mistralai/voxtral-mini-tts-3"),
