@@ -38,7 +38,9 @@ from trusted_router.token_auction.book import (
     RuleError,
 )
 from trusted_router.token_auction.lifecycle import (
+    BOOK_STATUSES,
     OFFER_PAUSED_FOR_ERRORS,
+    OPEN_ORDER_STATUSES,
     GrantStatus,
     OfferStatus,
     OrderStatus,
@@ -303,6 +305,11 @@ def test_provider_bad_arguments_fail_before_sql(call: Callable[[AuctionViews], o
         lambda v: v.list_orders("b", limit=2**63),
         lambda v: v.list_orders("b", status="new"),  # type: ignore[arg-type]
         lambda v: v.list_orders("b", status=123),  # type: ignore[arg-type]
+        lambda v: v.list_orders("b", status=set()),
+        lambda v: v.list_orders("b", status=frozenset()),
+        lambda v: v.list_orders("b", status={OrderStatus.NEW, "filled"}),  # type: ignore[arg-type]
+        lambda v: v.list_orders("b", status=[OrderStatus.NEW]),  # type: ignore[arg-type]
+        lambda v: v.list_orders("b", status=(OrderStatus.NEW,)),  # type: ignore[arg-type]
         lambda v: v.list_orders("b", before=(_NAIVE_TS, "o1")),
         lambda v: v.list_orders("b", before=(_AWARE_TS, "")),
         lambda v: v.list_orders("b", before=(_AWARE_TS, "bad\x00id")),
@@ -724,6 +731,26 @@ def _all_view_call_cases(
             method="list_orders",
             call=lambda v: v.list_orders(
                 buyer, limit=limit, before=(before_ts, "zzz"), status=OrderStatus.FILLED
+            ),
+            expected_indexes=("auction_orders_by_owner",),
+            has_cursor=True,
+        ),
+        _ViewCallCase(
+            label="list_orders(status_set)",
+            method="list_orders",
+            call=lambda v: v.list_orders(
+                buyer, limit=limit, status=frozenset({OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED})
+            ),
+            expected_indexes=("auction_orders_by_owner",),
+        ),
+        _ViewCallCase(
+            label="list_orders(status_set, before)",
+            method="list_orders",
+            call=lambda v: v.list_orders(
+                buyer,
+                limit=limit,
+                before=(before_ts, "zzz"),
+                status=frozenset({OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED}),
             ),
             expected_indexes=("auction_orders_by_owner",),
             has_cursor=True,
@@ -2228,6 +2255,197 @@ def test_list_orders_status_and_cursor_branch_returns_at_most_limit(env: ViewsEn
         "buyer-lim", limit=1, before=(page_1[-1].created_at, page_1[-1].order_id)
     )
     assert [o.order_id for o in plain_2] == newest_first[1:2]
+
+
+def test_list_orders_status_set_filter_paging_and_owner_isolation(env: ViewsEnv) -> None:
+    """Status-set filtering returns exactly the owner's orders in those statuses,
+    newest first across ties, pages without gaps or repeats, and never leaks
+    another owner's orders."""
+    assert OPEN_ORDER_STATUSES == BOOK_STATUSES | {OrderStatus.PENDING_NEW}
+    env.book.add_grade("pro")
+
+    # 1. Create a filled order and a partially_filled order via real rounds.
+    env.book.place_offer(
+        offer_id="set-off-1",
+        grade="pro",
+        owner="seller-set",
+        provider="prov-set",
+        model="m/set",
+        limit_price=10_000_000,
+        max_concurrency=2,
+    )
+    env.book.resume_offer("set-off-1")
+
+    _place_funded_order(
+        env.book, order_id="b1-filled", grade="pro", owner="buyer-1", limit_price=10_000_000, quantity=2
+    )
+    r_fill = env.book.run_round("pro")
+    assert len(r_fill.grants) == 1
+    env.book.claim_grants("gw-set", limit=10)
+    env.book.settle_grant(
+        r_fill.grants[0].grant_id,
+        "gw-set",
+        delivered_quantity=2,
+        input_tokens=100,
+        output_tokens=20,
+        fee_bps=550,
+    )
+    filled = env.book.get_order("b1-filled")
+    assert filled is not None and filled.state.status is OrderStatus.FILLED
+
+    # Now offer capacity is free (2 slots): a quantity-5 order becomes partially_filled.
+    _place_funded_order(
+        env.book, order_id="b1-partial", grade="pro", owner="buyer-1", limit_price=10_000_000, quantity=5
+    )
+    r_part = env.book.run_round("pro")
+    assert len(r_part.grants) == 1
+    partial = env.book.get_order("b1-partial")
+    assert partial is not None and partial.state.status is OrderStatus.PARTIALLY_FILLED
+
+    # Pause the offer so subsequent rounds only expire orders and do not fill new ones.
+    env.book.pause_offer("set-off-1")
+
+    # 2. Expired order: push its created_at/deadline into the past, then run a round.
+    _place_funded_order(
+        env.book, order_id="b1-expired", grade="pro", owner="buyer-1", limit_price=10_000_000, quantity=2
+    )
+    env.set_timestamps(
+        table="auction_orders",
+        row_id="b1-expired",
+        created_at=datetime(2020, 1, 1, 0, 0, 0, tzinfo=UTC),
+    )
+    r_exp = env.book.run_round("pro")
+    assert "b1-expired" in r_exp.expired_order_ids
+    expired = env.book.get_order("b1-expired")
+    assert expired is not None and expired.state.status is OrderStatus.EXPIRED
+
+    # 3. Canceled, rejected, pending_new, and three new orders for buyer-1.
+    _place_funded_order(
+        env.book, order_id="b1-canceled", grade="pro", owner="buyer-1", limit_price=10_000_000, quantity=2
+    )
+    canceled = env.book.cancel_order("b1-canceled")
+    assert canceled.state.status is OrderStatus.CANCELED
+
+    env.book.place_order(
+        order_id="b1-rejected",
+        grade="pro",
+        owner="buyer-1",
+        batch_id="batch-b1-rejected",
+        limit_price=10_000_000,
+        quantity=2,
+        hold_microdollars=1_000_000,
+        lifetime_seconds=3600,
+    )
+    env.book.record_hold_result("b1-rejected", refused=True)
+    rejected = env.book.get_order("b1-rejected")
+    assert rejected is not None and rejected.state.status is OrderStatus.REJECTED
+
+    env.book.place_order(
+        order_id="b1-pending",
+        grade="pro",
+        owner="buyer-1",
+        batch_id="batch-b1-pending",
+        limit_price=10_000_000,
+        quantity=2,
+        hold_microdollars=1_000_000,
+        lifetime_seconds=3600,
+    )
+    _place_funded_order(
+        env.book, order_id="b1-new-1", grade="pro", owner="buyer-1", limit_price=10_000_000, quantity=2
+    )
+    _place_funded_order(
+        env.book, order_id="b1-new-2", grade="pro", owner="buyer-1", limit_price=10_000_000, quantity=2
+    )
+    _place_funded_order(
+        env.book, order_id="b1-new-3", grade="pro", owner="buyer-1", limit_price=10_000_000, quantity=2
+    )
+
+    # 4. Open orders belonging to buyer-2 at interleaved and tied timestamps.
+    env.book.place_order(
+        order_id="b2-pending",
+        grade="pro",
+        owner="buyer-2",
+        batch_id="batch-b2-pending",
+        limit_price=10_000_000,
+        quantity=2,
+        hold_microdollars=1_000_000,
+        lifetime_seconds=3600,
+    )
+    _place_funded_order(
+        env.book, order_id="b2-new", grade="pro", owner="buyer-2", limit_price=10_000_000, quantity=2
+    )
+
+    # Deliberate timestamps with ties:
+    # t3: b1-new-3, b1-new-1, b2-new (buyer-2 tied at top)
+    # t2: b1-pending, b1-expired, b1-filled
+    # t1: b1-partial, b1-new-2, b2-pending (buyer-2 tied at bottom)
+    # t0: b1-canceled, b1-rejected
+    t3 = datetime(2026, 6, 1, 15, 0, 0, tzinfo=UTC)
+    t2 = datetime(2026, 6, 1, 14, 0, 0, tzinfo=UTC)
+    t1 = datetime(2026, 6, 1, 13, 0, 0, tzinfo=UTC)
+    t0 = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    for oid, ts in (
+        ("b1-new-3", t3),
+        ("b1-new-1", t3),
+        ("b2-new", t3),
+        ("b1-pending", t2),
+        ("b1-expired", t2),
+        ("b1-filled", t2),
+        ("b1-partial", t1),
+        ("b1-new-2", t1),
+        ("b2-pending", t1),
+        ("b1-canceled", t0),
+        ("b1-rejected", t0),
+    ):
+        env.set_timestamps(table="auction_orders", row_id=oid, created_at=ts)
+
+    expected_open_ids = [
+        "b1-new-3",
+        "b1-new-1",
+        "b1-pending",
+        "b1-partial",
+        "b1-new-2",
+    ]
+    open_orders = env.views.list_orders("buyer-1", status=OPEN_ORDER_STATUSES)
+    assert [o.order_id for o in open_orders] == expected_open_ids
+    assert all(o.owner == "buyer-1" for o in open_orders)
+    assert all(o.state.status in OPEN_ORDER_STATUSES for o in open_orders)
+
+    # Mutable set and single-element set work identically.
+    assert env.views.list_orders("buyer-1", status=set(OPEN_ORDER_STATUSES)) == open_orders
+    assert [o.order_id for o in env.views.list_orders("buyer-1", status={OrderStatus.EXPIRED})] == [
+        "b1-expired"
+    ]
+    assert [o.order_id for o in env.views.list_orders("buyer-2", status=OPEN_ORDER_STATUSES)] == [
+        "b2-new",
+        "b2-pending",
+    ]
+
+    # Page through all 5 open orders (2 + 2 + 1 + empty) across tied timestamps.
+    p1 = env.views.list_orders("buyer-1", status=OPEN_ORDER_STATUSES, limit=2)
+    assert [o.order_id for o in p1] == ["b1-new-3", "b1-new-1"]
+    p2 = env.views.list_orders(
+        "buyer-1",
+        status=OPEN_ORDER_STATUSES,
+        limit=2,
+        before=(p1[-1].created_at, p1[-1].order_id),
+    )
+    assert [o.order_id for o in p2] == ["b1-pending", "b1-partial"]
+    p3 = env.views.list_orders(
+        "buyer-1",
+        status=OPEN_ORDER_STATUSES,
+        limit=2,
+        before=(p2[-1].created_at, p2[-1].order_id),
+    )
+    assert [o.order_id for o in p3] == ["b1-new-2"]
+    p4 = env.views.list_orders(
+        "buyer-1",
+        status=OPEN_ORDER_STATUSES,
+        limit=2,
+        before=(p3[-1].created_at, p3[-1].order_id),
+    )
+    assert p4 == ()
+    assert p1 + p2 + p3 == open_orders
 
 
 def test_get_order_for_and_get_order_for_batch_indistinguishable_for_foreign_ids(

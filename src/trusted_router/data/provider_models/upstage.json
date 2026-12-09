@@ -116,7 +116,6 @@
       "supported_features": [],
       "supported_sampling_parameters": [],
       "pricing_source": "https://console.upstage.ai/docs/models/solar-decide",
-      "pricing_valid_until": "2026-12-22T15:00:00+00:00",
       "input_token_price_per_m": 100000,
       "output_token_price_per_m": 0
     },
@@ -141,14 +140,13 @@
       "supported_features": [],
       "supported_sampling_parameters": [],
       "pricing_source": "https://console.upstage.ai/docs/models/solar-decide-flash",
-      "pricing_valid_until": "2026-12-22T15:00:00+00:00",
       "input_token_price_per_m": 100000,
       "output_token_price_per_m": 0
     }
   ],
   "source": "https://api.upstage.ai/v1/models",
   "pricing_source": "https://www.upstage.ai/pricing/api",
-  "generated_at": "2026-12-08T20:44:02Z",
+  "generated_at": "2026-12-09T13:29:51Z",
   "price_scale": "microdollars_per_million",
   "model_count": 6,
   "pricing_valid_until": "2026-12-16T00:00:00+00:00"

@@ -127,7 +127,7 @@ def decision_manifest_price_is_valid(row: dict[str, Any]) -> bool:
             or (model_id in DREX_DECISIONS and row.get("upstream_id") == model_id
                 and isinstance(row.get("pricing_valid_until"), str))
             or (model_id in SOLAR_DECISIONS and row.get("upstream_id") == model_id.removeprefix("upstage/")
-                and prompt == 100_000 and row.get("pricing_valid_until") == "2026-12-22T15:00:00+00:00")
+                and row.get("pricing_source") == f"https://console.upstage.ai/docs/models/{row['upstream_id']}")
         )
         and (
             hold is None

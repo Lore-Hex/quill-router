@@ -3970,7 +3970,7 @@
       "supported_features": [],
       "input_token_price_per_m": 120000,
       "output_token_price_per_m": 0,
-      "pricing_valid_until": "2026-12-10T00:00:00+00:00",
+      "pricing_valid_until": "2026-12-10T12:00:00+00:00",
       "pricing_source": "https://api.deepinfra.com/models/list"
     },
     {
@@ -3994,7 +3994,7 @@
       "supported_features": [],
       "input_token_price_per_m": 120000,
       "output_token_price_per_m": 0,
-      "pricing_valid_until": "2026-12-10T00:00:00+00:00",
+      "pricing_valid_until": "2026-12-10T12:00:00+00:00",
       "pricing_source": "https://api.deepinfra.com/models/list"
     }
   ],

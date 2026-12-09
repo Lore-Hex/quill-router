@@ -221,20 +221,40 @@ def _split_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return chat
 
 
+def _decision_input_rate(mid: str, source: str) -> int:
+    """Only a uniform token meter can be represented by the Decide adapter."""
+    page = BeautifulSoup(source, "html.parser")
+    title = mid.removeprefix("upstage/").replace("-", " ").title()
+    if not page.title or page.title.get_text(strip=True).partition("|")[0].strip() != title:
+        raise ValueError(f"upstage: wrong decision price card for {mid}")
+    axes: dict[str, str] = {}
+    for label in page.select("span.detail"):
+        name = label.get_text(strip=True)
+        if not name.endswith(" Token"):
+            continue
+        if name in axes or label.parent is None:
+            raise ValueError(f"upstage: ambiguous decision price for {mid}")
+        axes[name] = label.parent.get_text(strip=True).removesuffix(name)
+    if set(axes) != {"Input Token", "Cached Token", "Output Token"} or axes["Output Token"] != "Free":
+        raise ValueError(f"upstage: unsupported decision meter for {mid}")
+    match = re.fullmatch(r"\$(\d+(?:\.\d+)?)/1M tokens", axes["Input Token"])
+    if not match or axes["Input Token"] != axes["Cached Token"] or not (rate := _micro_per_m(match[1])):
+        raise ValueError(f"upstage: unsupported decision input price for {mid}")
+    return rate
+
+
 def decision_row(mid: str) -> dict[str, Any]:
     if mid not in SOLAR_DECISIONS:
         raise ValueError("unreviewed Upstage decision model")
     native = mid.removeprefix("upstage/")
-    # Both cards quote the same input and cache tariff. Never use the
-    # underlying Solar Mini chat price. Require review before Dec 23 KST.
+    url = f"https://console.upstage.ai/docs/models/{native}"
+    rate = _decision_input_rate(mid, fetch_html(url))
     return {
         "id": mid, "upstream_id": native, "title": native, "display_name": native.replace("-", " ").title(),
         "model_type": "decision", "input_modalities": ["text"], "output_modalities": ["decision"],
         "endpoints": ["decide"], "context_length": 512000, "status": 1, "routable": True,
         "supported_features": [], "supported_sampling_parameters": [],
-        "pricing_source": f"https://console.upstage.ai/docs/models/{native}",
-        "pricing_valid_until": "2026-12-22T15:00:00+00:00",
-        "input_token_price_per_m": 100000, "output_token_price_per_m": 0,
+        "pricing_source": url, "input_token_price_per_m": rate, "output_token_price_per_m": 0,
     }
 
 
@@ -255,15 +275,20 @@ CATALOG = DirectOpenAIProvider(
     manifest_path=MANIFEST_PATH,
 )
 UPSTREAM_ID_MAP = CATALOG.upstream_id_map
-fetch = CATALOG.fetch
 
 
-def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
+def fetch() -> ProviderPricingResult:
+    # Include typed prices before validation and spike checks, never at write time.
+    result = CATALOG.fetch()
     for mid in sorted(_decisions):
         row = decision_row(mid)
         CATALOG.discovered_rows[mid] = row
         CATALOG.upstream_id_map[mid] = row["upstream_id"]
         result.prices[mid] = ModelPrice(row["input_token_price_per_m"], 0)
+    return result
+
+
+def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
     before = CATALOG.manifest_path.read_bytes() if CATALOG.manifest_path.exists() else None
     notes = CATALOG.write_provider_manifest(result)
     if before == CATALOG.manifest_path.read_bytes():

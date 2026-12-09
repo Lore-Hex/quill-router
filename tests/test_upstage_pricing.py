@@ -370,7 +370,6 @@ def _stub_refresh(monkeypatch, tmp_path, *, page: str, listed: list[str]):
     monkeypatch.setattr(upstage, "_PRICING_VALID_UNTIL", upstage._PRICING_VALID_UNTIL)
     catalog = DirectOpenAIProvider(replace(upstage.CATALOG.spec), manifest_path=path)
     monkeypatch.setattr(upstage, "CATALOG", catalog)
-    monkeypatch.setattr(upstage, "fetch", catalog.fetch)
     return catalog, path
 
 
@@ -383,6 +382,25 @@ def _freeze_clock(monkeypatch, moment: str) -> None:
             return frozen
 
     monkeypatch.setattr(upstage, "datetime", _Clock)
+
+
+def _decision_page(name: str) -> str:
+    return (
+        f"<title>{name.replace('-', ' ').title()} | Upstage Console</title>"
+        '<div><span>$<!-- -->0.1<!-- -->/1M tokens</span><span class="detail">Input Token</span></div>'
+        '<div><span>Free</span><span class="detail">Output Token</span></div>'
+        '<div><span>$0.1/1M tokens</span><span class="detail">Cached Token</span></div>'
+    )
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    ("Solar Decide", "Solar Decide Flash"), ("1M tokens", "1K tokens"),
+    ("Free", "$0.3/1M tokens"), ("Cached Token", "Input Token"),
+    ("$0.1/", "$0.05/"), ("Cached Token", "Other Token"),
+])
+def test_decide_requires_exact_price_card_and_meter(old, new):
+    with pytest.raises(ValueError):
+        upstage._decision_input_rate("upstage/solar-decide", _decision_page("solar-decide").replace(old, new))
 
 
 def test_decide_has_no_chat_or_byok_route(monkeypatch, tmp_path):
@@ -400,7 +418,12 @@ def test_decide_has_no_chat_or_byok_route(monkeypatch, tmp_path):
     )
     calls = []
     monkeypatch.setattr(_direct_openai, "probe_openai_chat", lambda **kw: calls.append(kw["model"]) or True)
-    upstage.write_provider_manifest(catalog.fetch())
+    pages = {f"https://console.upstage.ai/docs/models/{name}": _decision_page(name) for name in native}
+    pages[upstage.PRICING_URL] = LIVE_PAGE.read_text(encoding="utf-8")
+    monkeypatch.setattr(upstage, "fetch_html", pages.__getitem__)
+    result = upstage.fetch()
+    assert result.prices["upstage/solar-decide"] == ModelPrice(100_000, 0)
+    upstage.write_provider_manifest(result)
     assert set(native).isdisjoint(calls)
     rows = {r["id"]: r for r in json.loads(path.read_text())["models"]}
     for name in native:
@@ -408,14 +431,19 @@ def test_decide_has_no_chat_or_byok_route(monkeypatch, tmp_path):
         row = rows[mid]
         assert decision_manifest_price_is_valid(row)
         assert not decision_manifest_price_is_valid({**row, "upstream_id": "solar-pro4"})
-        assert not decision_manifest_price_is_valid({**row, "input_token_price_per_m": 10_000})
-        assert not decision_manifest_price_is_valid({**row, "pricing_valid_until": None})
+        assert not decision_manifest_price_is_valid({**row, "pricing_source": upstage.PRICING_URL})
+        assert not decision_manifest_price_is_valid({**row, "input_token_price_per_m": 0})
         assert MODELS[mid].supports_decide and not MODELS[mid].supports_chat
         (route,) = [r for r in MODEL_ENDPOINTS.values() if r.model_id == mid]
         assert (route.provider, route.upstream_id, route.usage_type) == ("upstage", name, "Credits")
         assert route.prompt_price_microdollars_per_million_tokens == 105_500
         assert route.completion_price_microdollars_per_million_tokens == 0
-        assert not route.catalog_is_current(at=datetime(2026, 12, 22, 15, tzinfo=UTC))
+        assert not route.catalog_is_current(at=datetime(2027, 1, 1, tzinfo=UTC))
+    _freeze_clock(monkeypatch, "2026-12-24T00:00:00")
+    pages["https://console.upstage.ai/docs/models/solar-decide"] = _decision_page("solar-decide").replace("0.1", "0.12")
+    updated = upstage.fetch()
+    assert updated.prices["upstage/solar-decide"] == ModelPrice(120_000, 0)
+    assert updated.prices["upstage/solar-decide-flash"] == ModelPrice(100_000, 0)
 
 
 def test_live_page_refresh_with_stubbed_discovery_renews_manifest(monkeypatch, tmp_path):

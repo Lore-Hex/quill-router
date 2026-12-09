@@ -20,7 +20,7 @@ import requests
 from bs4 import BeautifulSoup, Tag
 
 from scripts.pricing.base import safe_exception_summary
-from scripts.pricing.catalog_pages import collect_text_pages
+from scripts.pricing.catalog_pages import collect_text_pages, lists_endpoint
 from trusted_router.pricing_approvals import approved_dated_price_transition
 from trusted_router.provider_contracts import DEEPINFRA_TTS_NATIVE
 from trusted_router.provider_lifecycle import MISTRAL_VOXTRAL_TTS_2603_RETIREMENT_AT
@@ -82,7 +82,7 @@ def parse_tinfoil_request_prices(raw: str) -> dict[str, int]:
         pricing = row.get("pricing")
         if (
             model in prices or row.get("type") != "tts"
-            or row.get("endpoints") != ["/v1/audio/speech"]
+            or not lists_endpoint(row, "/v1/audio/speech")
             or not isinstance(pricing, dict)
             or pricing.get("inputTokenPricePer1M") != 0
             or pricing.get("outputTokenPricePer1M") != 0
