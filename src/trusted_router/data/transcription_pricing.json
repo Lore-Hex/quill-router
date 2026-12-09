@@ -1,6 +1,7 @@
 {
   "checked_on": "2026-12-08",
   "minute_prices": {
+    "openai/gpt-transcribe": 4500,
     "elevenlabs/scribe-v2": 3333,
     "elevenlabs/scribe-v2-medical": 3333,
     "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b": 200,

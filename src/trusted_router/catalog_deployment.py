@@ -11,6 +11,7 @@ from trusted_router.provider_contracts import (
     BEDROCK_RUNTIME_PROFILES,
     COHERE_COMMAND_NATIVE,
     DEEPINFRA_ADDITIONAL_AUDIO,
+    GCP_METERED_ASR_ROUTES,
     MISTRAL_TYPED_MODELS,
     QCP_1044_GCP_ROUTES,
     QCP_1066_ASR_ROUTES,
@@ -118,7 +119,7 @@ def apply_gateway_admission_holds(
         mistral_typed = endpoint.provider == "mistral" and endpoint.model_id in MISTRAL_TYPED_MODELS
         tinfoil_inkling = (endpoint.provider, endpoint.model_id) == ("tinfoil", TINFOIL_INKLING_SMALL)
         route = (endpoint.provider, endpoint.model_id)
-        gcp_native = route in QCP_1044_GCP_ROUTES or route in QCP_1066_ASR_ROUTES
+        gcp_native = route in QCP_1044_GCP_ROUTES or route in QCP_1066_ASR_ROUTES or route in GCP_METERED_ASR_ROUTES
         alibaba_image = endpoint.provider == "alibaba" and endpoint.model_id in ALIBABA_IMAGES
         deepinfra_audio = endpoint.provider == "deepinfra" and endpoint.model_id in DEEPINFRA_ADDITIONAL_AUDIO
         runtime_unavailable = (

@@ -312,6 +312,7 @@ QCP_1066_ASR_ROUTES = frozenset({
     ("elevenlabs", "elevenlabs/scribe-v2"), ("elevenlabs", "elevenlabs/scribe-v2-medical"),
     ("together", "nvidia/parakeet-tdt-0.6b-v3"),
 })
+GCP_METERED_ASR_ROUTES = frozenset({("openai", "openai/gpt-transcribe")})
 # QCP #1044 runs these exact new or repaired native routes on GCP only.
 QCP_1044_GCP_ROUTES = frozenset({
     *(("cohere", "cohere/" + native) for native in COHERE_COMMAND_NATIVE),
@@ -360,7 +361,7 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     **{("deepinfra", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in DEEPINFRA_ADDITIONAL_AUDIO},
     **{route: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
-       for route in QCP_1044_GCP_ROUTES | QCP_1066_ASR_ROUTES},
+       for route in QCP_1044_GCP_ROUTES | QCP_1066_ASR_ROUTES | GCP_METERED_ASR_ROUTES},
     **{("mistral", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in MISTRAL_TYPED_MODELS},
     # QCP #1025 admits this managed identity. A control-plane rollout

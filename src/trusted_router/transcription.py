@@ -32,8 +32,12 @@ class TranscriptionModel:
         return self.input_token_cost > 0
 
     @property
+    def basic_batch(self) -> bool:
+        return self.provider in {"deepinfra", "elevenlabs", "together"} or self.id == "openai/gpt-transcribe"
+
+    @property
     def response_formats(self) -> tuple[str, ...]:
-        return ("json",) if self.provider in {"deepinfra", "elevenlabs", "together"} or self.token_billed or self.id == "mistralai/voxtral-mini-3b-2507" else ("json", "verbose_json")
+        return ("json",) if self.basic_batch or self.token_billed or self.id == "mistralai/voxtral-mini-3b-2507" else ("json", "verbose_json")
 
     def quote(self, duration_ms: int) -> int:
         if type(duration_ms) is not int or not 1 <= duration_ms <= 600_000:
@@ -96,6 +100,9 @@ TRANSCRIPTION_MODELS = {
         TranscriptionModel("mistralai/voxtral-small-24b", "Voxtral Small 24B", "tinfoil", "voxtral-small-24b", input_token_cost=_PRICES["token_prices"]["mistralai/voxtral-small-24b"]["input"], output_token_cost=_PRICES["token_prices"]["mistralai/voxtral-small-24b"]["output"], pricing_source="https://inference.tinfoil.sh/v1/models"),
         TranscriptionModel("openai/whisper-large-v3-turbo", "Whisper Large V3 Turbo", "tinfoil", "whisper-large-v3-turbo", request_cost_microdollars=_PRICES["request_prices"]["openai/whisper-large-v3-turbo"], pricing_source="https://inference.tinfoil.sh/v1/models"),
         TranscriptionModel("openai/whisper-1", "OpenAI Whisper", "openai", "whisper-1", minute_cost_microdollars=_PRICES["minute_prices"]["openai/whisper-1"], pricing_source="https://developers.openai.com/api/docs/models/whisper-1"),
+        TranscriptionModel("openai/gpt-transcribe", "GPT-Transcribe", "openai", "gpt-transcribe",
+                           minute_cost_microdollars=_PRICES["minute_prices"]["openai/gpt-transcribe"],
+                           pricing_source="https://developers.openai.com/api/docs/models/gpt-transcribe"),
         TranscriptionModel("mistralai/voxtral-mini-2602", "Voxtral Mini Transcribe 2", "mistral", "voxtral-mini-2602", minute_cost_microdollars=_PRICES["minute_prices"]["mistralai/voxtral-mini-2602"], pricing_source="https://docs.mistral.ai/models/voxtral-mini-transcribe-26-02"),
         TranscriptionModel("mistralai/voxtral-mini-transcribe-3", "Voxtral Mini Transcribe 3", "mistral", "voxtral-mini-transcribe-3", minute_cost_microdollars=_PRICES["minute_prices"]["mistralai/voxtral-mini-transcribe-3"], pricing_source="https://docs.mistral.ai/inference/pricing"),
         TranscriptionModel("mistralai/voxtral-small-transcribe-3", "Voxtral Small Transcribe 3", "mistral", "voxtral-small-transcribe-3", minute_cost_microdollars=_PRICES["minute_prices"]["mistralai/voxtral-small-transcribe-3"], pricing_source="https://docs.mistral.ai/inference/pricing"),
