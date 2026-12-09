@@ -358,6 +358,7 @@ MISTRAL_TYPED_MODELS = frozenset({
     "mistralai/voxtral-mini-transcribe-3", "mistralai/voxtral-small-transcribe-3",
 })
 TINFOIL_INKLING_SMALL = "thinkingmachines/inkling-2-small"
+TINFOIL_QWEN_EMBED_TEXT = "qwen/qwen3-embedding-0.6b-tinfoil"
 # Lyber requires both the new gateway adapter and a cloud-local credential.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
     slug: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
@@ -388,6 +389,9 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     # QCP #1025 admits this managed identity. A control-plane rollout
     # alone does not upgrade the AWS or Azure gateway.
     ("tinfoil", TINFOIL_INKLING_SMALL): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+    # QCP #1092 admits Tinfoil's Qwen3 embedding identity; only the GCP fleet
+    # runs it until the AWS/Azure gateways are rolled.
+    ("tinfoil", TINFOIL_QWEN_EMBED_TEXT): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     # Publish only after the normal QCP #968 rollout completes on these fleets.
     ("scaledown", "scaledown/toolcall"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     ("cloudflare-workers-ai", "cloudflare/clairic"): CLAIRIC_GATEWAY_REGIONS,
