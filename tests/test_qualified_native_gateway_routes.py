@@ -10,6 +10,8 @@ from trusted_router.provider_contracts import provider_model_available_from_gate
 
 @pytest.mark.parametrize("provider,model", [
     ("tencent", "tencent/hy-image-v3.5-preview"),
+    ("deepinfra", "nace-ai/drex-max"),
+    ("deepinfra", "nace-ai/drex-max-finance"),
     ("alibaba", "qwen/qwen-image-3"),
     ("alibaba", "qwen/qwen-image-3-pro"),
     ("alibaba", "qwen/qwen-image-2.1-pro"),
@@ -54,6 +56,8 @@ def test_exact_native_routes_require_a_qualified_gateway(monkeypatch, provider, 
     monkeypatch.setenv("TR_SERVING_REGION", region)
     origins = {
         "tencent/hy-image-v3.5-preview": "hy-image-v3.5-preview",
+        "nace-ai/drex-max": "nace-ai/drex-max",
+        "nace-ai/drex-max-finance": "nace-ai/drex-max-finance",
         **{mid: spec[0] for mid, spec in ALIBABA_IMAGES.items()},
         "bytedance-seed/seedream-4.5": "seedream-4-5-251128",
         "bytedance-seed/seedream-5-0-flash": "dola-seedream-5-0-flash-260915",
