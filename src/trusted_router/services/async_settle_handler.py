@@ -148,7 +148,11 @@ def price(value: Input) -> int:
         raise api_error(400, "Invalid async settlement snapshot", "bad_request") from exc
 
 
-def intent(value: Input, claims: TicketClaims, amount: int) -> SettleOutboxRow:
+def intent(value: Input, claims: TicketClaims, amount: int, *, refill: bool = False) -> SettleOutboxRow:
+    """The settle's intent. With refill (the internal surface, which owns no
+    payments), a settle's intent carries its auto-refill work for the
+    payment-owning refill drain, as the gateway's own settle intent does on
+    that surface (auto_refill_workspace_id); both handoff modes insert it."""
     terminal = value.terminal
     candidate = next(c for c in value.snapshot.candidates if c.endpoint_id == terminal.selected_endpoint)
     if len(candidate.endpoint_id) > 128 or len(candidate.model_id) > 128:
@@ -173,6 +177,9 @@ def intent(value: Input, claims: TicketClaims, amount: int) -> SettleOutboxRow:
         selected_usage_type="Credits", settle_body=json.dumps(repair, separators=(",", ":")),
         async_version=1, workspace_id=claims.workspace_id, snapshot_hash=claims.snapshot_hash,
         payload_hash=billing.canonical_hash(terminal),
+        auto_refill_workspace_id=(
+            claims.workspace_id if refill and terminal.terminal_kind == "settle" else None
+        ),
     )
 
 
@@ -277,7 +284,7 @@ def enqueue_failure(exc: Exception, outbox: SpannerSettleOutbox,
 
 def finish(row: SettleOutboxRow, outbox: SpannerSettleOutbox | None) -> JSONResponse:
     from trusted_router.services.settle_outbox_apply import apply_frozen_settle
-    from trusted_router.services.settle_outbox_drain import _resolve_row
+    from trusted_router.services.settle_outbox_drain import _resolve_row, note_refill_after_apply
 
     assert outbox is not None
     existing = outbox.get(row.authorization_id, row.intent_kind)
@@ -293,6 +300,9 @@ def finish(row: SettleOutboxRow, outbox: SpannerSettleOutbox | None) -> JSONResp
                 return result
             raise unavailable("done_row_unreadable")
     outcome = apply_frozen_settle(row)
+    # Before anything can fail after the booking: a resolve that raises
+    # leaves no row a later pass would note.
+    note_refill_after_apply(row, outcome)
     # A direct synchronous fallback can race a new INSERT after its first read.
     # Never let its resolution mark/park a different accepted payload.
     existing = outbox.get(row.authorization_id, row.intent_kind)
@@ -358,7 +368,7 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                     metric("duplicate")
                     return finish(existing, outbox) if synchronous else response(existing, duplicate=True, resolve=not memory_mode)
                 raise
-            row = intent(value, claims, amount)
+            row = intent(value, claims, amount, refill=settings.service_surface == "internal")
             # Expired/disabled/admission-flipped retries still resolve accepted work.
             if synchronous or now >= claims.exp or not settings.async_settle_admission_enabled:
                 timing.stop_validation()
@@ -372,6 +382,14 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                 if not synchronous:
                     return sync_required("ticket_expired" if now >= claims.exp else "disabled")
             if synchronous:
+                if row.auto_refill_workspace_id is not None:
+                    # The internal surface owns no payments: a settle's
+                    # refill rides its intent row, and a fresh synchronous
+                    # apply writes none. As the gateway's own settle there
+                    # refuses when it cannot make the refill durable, this
+                    # one is not made: the gateway's older-wire copy settles
+                    # it with the refill attached.
+                    raise unavailable("refill_unattached")
                 return finish(row, outbox)
             if not synchronous:
                 expected = claims.model_dump(mode="json")

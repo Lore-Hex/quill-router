@@ -52,11 +52,16 @@ booked, then checks the workspace once:
 4. The budget. A pass makes at most READS_PER_PASS reads, and one workspace,
    or the unplaced settles together, at most SHARE_PER_PASS of them. Each
    step's reads are reserved before it is made, at its worst case with no
-   transaction retry: a transaction the store retries (_run_in_transaction)
-   can repeat its reads past the budget, bounded by that retry. A
-   workspace's due check comes before its polls, so a backlog of polls never
-   holds its check back; with none due, a settle its polls find booked is
-   checked after them. One check a workspace a pass. A step past the
+   transaction retry. An aborted transaction is retried by two layers, the
+   Spanner client re-running its callback and the store's wrapper
+   (storage_gcp_io.run_in_transaction_with_retry, up to 8 outer attempts),
+   both inside one wall-clock budget (TXN_BUDGET_SECONDS, 20 s); a retried
+   claim or outcome repeats its reads within that budget, not a fixed number
+   of times. A workspace's due check comes before its polls, so a backlog of
+   polls never holds its check back; with none due, a settle its polls find
+   booked is checked after them. One check a workspace a pass. A settle
+   polled and still waiting goes to the back of its workspace's settles, so
+   the next pass polls the ones not yet read first. A step past the
    workspace's share ends its turn; one past the pass's reads ends the pass.
    A workspace that did any work goes to the back, and only one that could
    afford nothing at all stays in front.
@@ -115,9 +120,11 @@ SETTING_READS = 1  # the credit account
 # the workspace, for closure (1) and for the charge's metadata (1); the
 # claim's transaction, the account, the claim, the key's trigger, the leases
 # and the credit rows (5); and the outcome's, the account and the claim (2).
-# None of them falls back to a second read. The store retries an aborted
-# transaction (_run_in_transaction, up to 8 attempts), which repeats the
-# claim's or the outcome's reads past this count.
+# None of them falls back to a second read. An aborted transaction is
+# retried by the Spanner client, which re-runs its callback, and by the
+# store's wrapper (storage_gcp_io.run_in_transaction_with_retry, up to 8 outer
+# attempts), both within TXN_BUDGET_SECONDS (20 s): a retried claim or outcome
+# repeats its reads past this count, as often as that budget allows.
 CHECK_READS = 13
 # A leased authorization's disposition once its auditor has booked a charge.
 BOOKED_OUTCOMES = frozenset({"settled", "reaped_snapshot"})
@@ -504,11 +511,13 @@ class RefillFollowUps:
             if followed.unbooked.get(authorization_id) is not entry:
                 # Dropped while it was read: a newer settle took its place.
                 return
-            if verdict == WAIT:
-                if not self._waits_on(entry, authorization_id, now, result):
-                    del followed.unbooked[authorization_id]
-                return
             del followed.unbooked[authorization_id]
+            if verdict == WAIT:
+                # Still waiting: to the back of the workspace's settles, so
+                # the next pass polls the ones it has not read yet first.
+                if self._waits_on(entry, authorization_id, now, result):
+                    followed.unbooked[authorization_id] = entry
+                return
             if verdict == DROP:
                 result.dropped += 1
                 return

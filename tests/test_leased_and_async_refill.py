@@ -800,6 +800,29 @@ def test_a_pass_reads_waiting_settles_within_its_reads(world: World, monkeypatch
 # Fairness: a workspace's share of a pass.
 
 
+def test_settles_still_waiting_go_to_the_back_so_a_booked_one_behind_them_is_checked(world: World) -> None:
+    """Round 7: a thousand leased settles whose dispositions stay pending,
+    and a booked settle noted after them. A poll that still waits goes to
+    the back of its workspace's settles, so the passes read each settle
+    before any again, and the booked one is reached and checked."""
+    backlog = [f"auth-{n}" for n in range(1000)]
+    for authorization_id in backlog:
+        world.authorizations[authorization_id] = _leased_charged(authorization_id)
+        world.dispositions[f"env-{authorization_id}"] = PENDING
+        world.follow_ups.note(WORKSPACE, authorization_id)
+    world.authorizations["auth-booked"] = _charged("auth-booked")
+    world.follow_ups.note(WORKSPACE, "auth-booked")
+    polls_per_pass = (SHARE_PER_PASS - SETTING_READS) // (AUTHORIZATION_READS + DISPOSITION_READS)
+    world.clock += FIRST_POLL
+    passes = 0
+    while world.keys() != [_key("auth-booked")]:
+        world.run()
+        world.clock += 1
+        passes += 1
+        assert passes <= len(backlog) // polls_per_pass + 2
+    assert all(world.count("authorization", authorization_id) >= 1 for authorization_id in backlog)
+
+
 def test_a_backlog_of_polls_starves_neither_its_own_check_nor_other_workspaces(
     world: World, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -1660,3 +1660,54 @@ def test_rollout_pins_accept_regions_to_measured_regions():
     assert pins == ['TR_ASYNC_SETTLE_ACCEPT_REGIONS=' + ACCEPT]
     cfg = settings(async_settle_accept_regions=pins[0].split('=', 1)[1], serving_region='europe-west4')
     assert not cfg.async_settle_accept_region_allowed()
+
+
+@pytest.mark.parametrize(('surface', 'kind', 'attached'), [
+    ('internal', 'settle', True), ('internal', 'refund', False), ('combined', 'settle', False),
+])
+def test_the_internal_surface_attaches_a_settles_refill_to_its_intent(env, surface, kind, attached):
+    """The internal surface owns no payments: an accepted settle's intent
+    carries its auto-refill work for the payment-owning refill drain, as
+    the gateway's own settle intent does there. Elsewhere the in-process
+    follow-ups make the check."""
+    env[3].service_surface = surface
+    body, auth, _ = prepare(env, kind=kind)
+    assert call(env, body).status_code == 202
+    row = env[1].settle_outbox[(auth.id, kind)]
+    assert row['auto_refill_workspace_id'] == ('ws-v1' if attached else None)
+    assert row['auto_refill_status'] == ('pending' if attached else None)
+
+
+def test_a_fresh_synchronous_settle_on_the_internal_surface_is_left_to_the_older_wire(env):
+    """A fresh synchronous apply writes no intent, so on the internal surface
+    its refill would ride nothing. As the gateway's own settle there, it is
+    refused before any money moves; the gateway's older-wire copy settles it
+    with the refill attached."""
+    env[3].service_surface = 'internal'
+    body, auth, _ = prepare(env)
+    before = copy.deepcopy(env[1].typed)
+    with pytest.raises(HTTPException) as refused:
+        call(env, body, synchronous=True)
+    assert refused.value.status_code == 503
+    assert env[1].typed == before and not env[1].settle_outbox
+    assert not env[1].reservations[auth.credit_reservation_id]['settled']
+
+
+def test_a_synchronous_settle_notes_its_refill_before_its_row_is_resolved(env, monkeypatch):
+    """The note follows the apply that books the charge, ahead of the
+    resolve: a resolve that fails leaves no row a later pass would note."""
+    from trusted_router.services import refill_followups, settle_outbox_drain
+
+    noted: list[tuple[str | None, str | None]] = []
+    monkeypatch.setattr(refill_followups.FOLLOW_UPS, 'note', lambda workspace_id, authorization_id: noted.append(
+        (workspace_id, authorization_id)))
+
+    def resolve_fails(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError('resolve failed')
+
+    monkeypatch.setattr(settle_outbox_drain, '_resolve_row', resolve_fails)
+    body, auth, _ = prepare(env)
+    with pytest.raises(RuntimeError, match='resolve failed'):
+        call(env, body, synchronous=True)
+    assert env[1].reservations[auth.credit_reservation_id]['actual_micro'] == 2
+    assert noted == [('ws-v1', auth.id)]

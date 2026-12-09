@@ -16,8 +16,8 @@ ADMISSION = 'src/trusted_router/services/async_settle.py'
 REFRESH = 'src/trusted_router/services/async_settle_admission_refresh.py'
 MUTATIONS = [
     ('accept-before-eligibility', HANDLER,
-     '            row = intent(value, claims, amount)',
-     '            row = intent(value, claims, amount)\n'
+     '            row = intent(value, claims, amount, refill=settings.service_surface == "internal")',
+     '            row = intent(value, claims, amount, refill=settings.service_surface == "internal")\n'
      '            if memory_mode and memory is not None:\n'
      '                return memory.accept(row)',
      'test_checks_before_acceptance[region]'),
