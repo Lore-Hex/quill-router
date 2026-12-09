@@ -93,7 +93,7 @@
 
   // Search dialog, fed by the public picker endpoint. On console pages the
   // page data adds console pages, actions, docs and (for managers) API keys,
-  // shown in groups ahead of the models. Public pages search models only.
+  // shown in groups after the models. Public pages search models only.
   const search = $("#model-search");
   const query = $("#model-query");
   if (!search || !query) return;
@@ -107,8 +107,7 @@
   let searchFailed = false;
   let searchKeys = null;
   let keysLoading = false;
-  const MAX_MODELS = extra ? 8 : 50;
-  const MAX_PER_GROUP = 8;
+  const MAX_MODELS = 50;
 
   function resultLink(href, title, detail, iconSrc) {
     const a = document.createElement("a");
@@ -141,10 +140,6 @@
       icons[model.id.split("/")[0]] || "/static/homepage/mark.svg",
     );
   }
-  function keyLink(key) {
-    const detail = [key.label, key.management ? "Management" : "", key.disabled ? "Disabled" : ""].filter(Boolean).join(" · ");
-    return resultLink("/console/api-keys#key-" + encodeURIComponent(key.hash), key.name || key.label || "Unnamed key", detail);
-  }
   function appendGroup(results, title, links) {
     if (!links.length) return;
     const group = document.createElement("div");
@@ -168,46 +163,115 @@
     for (const model of models.slice(0, MAX_MODELS)) results.append(modelLink(model));
   }
 
-  function renderGrouped(results, needle) {
-    const matchEntry = (entry) => window.TRModelSearch.matches(`${entry.title} ${entry.keywords || ""}`, needle);
-    const entries = needle ? extra.entries.filter(matchEntry) : extra.entries.filter((e) => e.group !== "Docs");
-    const byGroup = (name) => entries.filter((e) => e.group === name);
-    let total = 0;
-    const add = (title, links, matched = links.length) => { total += matched; appendGroup(results, title, links); };
-    let truncated = false;
-    // The empty-query page list is short and complete; matches cap at MAX_PER_GROUP per group.
-    const capped = (list, cap = MAX_PER_GROUP) => { if (list.length > cap) truncated = true; return list.slice(0, cap); };
-    const entryLinks = (list) => (needle ? capped(list) : list).map((e) => resultLink(e.href, e.title));
-    add("Console", entryLinks(byGroup("Console")), byGroup("Console").length);
-    add("Actions", entryLinks(byGroup("Actions")), byGroup("Actions").length);
-    const notes = [];
-    if (needle) {
-      if (extra.keys_url) {
-        if (searchKeys) {
-          const keys = searchKeys.filter((k) => window.TRModelSearch.matches(`${k.name || ""} ${k.label || ""}`, needle));
-          add("API keys", capped(keys).map(keyLink), keys.length);
-        } else if (keysLoading) {
-          notes.push("Loading your API keys…");
-        }
-      }
-      if (searchModels) {
-        const models = searchModels.filter((m) => window.TRModelSearch.matchesModel(m, needle));
-        add("Models", capped(models, MAX_MODELS).map(modelLink), models.length);
-      } else if (searchLoading) {
-        notes.push("Loading the model catalog…");
-      } else if (searchFailed) {
-        notes.push("The model catalog could not be loaded.");
-      }
-      add("Docs", entryLinks(byGroup("Docs")), byGroup("Docs").length);
+  // Console search: models first, then API keys, pages (with actions) and docs.
+  // The chips narrow it to one kind; capped groups end in a "Show all" row
+  // that switches to that kind, so arrow keys and Enter stay linear.
+  let scope = "all";
+  const RECENT_KEY = "tr-console-recent-models";
+  const ALL_CAP = { models: 5, keys: 3, pages: 3, docs: 3 };
+  const SCOPE_NAMES = { models: "models", keys: "API keys", pages: "pages", docs: "guides" };
+  function recentModelIds() {
+    try { return JSON.parse(localStorage.getItem(RECENT_KEY) || "[]").filter((id) => typeof id === "string"); } catch { return []; }
+  }
+  function rememberModel(id) {
+    try { localStorage.setItem(RECENT_KEY, JSON.stringify([id, ...recentModelIds().filter((x) => x !== id)].slice(0, 6))); } catch { /* storage off */ }
+  }
+  function compactRow(href, title, tagText, mono = false) {
+    const a = resultLink(href, title);
+    a.classList.add("search-row-compact");
+    if (tagText) {
+      const tag = document.createElement("span");
+      tag.className = mono ? "search-tag search-tag-mono" : "search-tag";
+      tag.textContent = tagText;
+      a.append(tag);
     }
-    // Retry only where the failure is explained: the catalog is searched once there is a query.
-    $("#search-retry").hidden = !(searchFailed && needle);
+    return a;
+  }
+  const pageLink = (entry) => compactRow(entry.href, entry.title, entry.group === "Actions" ? "Action" : "");
+  const docLink = (entry) => compactRow(entry.href, entry.title);
+  const keyRow = (key) => compactRow(
+    "/console/api-keys#key-" + encodeURIComponent(key.hash),
+    key.name || key.label || "Unnamed key",
+    [key.label, key.management ? "Management" : "", key.disabled ? "Disabled" : ""].filter(Boolean).join(" · "),
+    true,
+  );
+  function showAllRow(kind, count) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "search-more";
+    button.dataset.searchScope = kind;
+    button.textContent = `Show all ${count} ${SCOPE_NAMES[kind]}`;
+    return button;
+  }
+  function setScope(next) {
+    scope = next;
+    $$(".search-scopes [data-search-scope]", search).forEach((chip) => {
+      chip.setAttribute("aria-pressed", String(chip.dataset.searchScope === scope));
+    });
+    renderSearch();
+  }
+
+  function renderGrouped(results, needle) {
+    const matchEntry = (entry) => !needle || window.TRModelSearch.matches(`${entry.title} ${entry.keywords || ""}`, needle);
+    const pages = extra.entries.filter((e) => e.group !== "Docs" && matchEntry(e));
+    const docs = needle ? extra.entries.filter((e) => e.group === "Docs" && matchEntry(e)) : [];
+    let models = [];
+    if (searchModels) {
+      if (needle) {
+        models = searchModels.filter((m) => window.TRModelSearch.matchesModel(m, needle));
+      } else {
+        // Empty query: models opened from this search before, then the catalog's own order.
+        const byId = new Map(searchModels.map((m) => [m.id, m]));
+        const recent = recentModelIds().map((id) => byId.get(id)).filter(Boolean);
+        models = [...recent, ...searchModels.filter((m) => !recent.includes(m))];
+      }
+    }
+    const keys = needle && searchKeys
+      ? searchKeys.filter((k) => window.TRModelSearch.matches(`${k.name || ""} ${k.label || ""}`, needle))
+      : [];
+    const groups = {
+      models: { title: "Models", items: models, row: modelLink, cap: needle ? ALL_CAP.models : 6 },
+      keys: { title: "API keys", items: extra.keys_url ? keys : [], row: keyRow, cap: ALL_CAP.keys },
+      pages: { title: "Pages", items: pages, row: pageLink, cap: needle ? ALL_CAP.pages : Infinity, grid: !needle },
+      docs: { title: "Docs", items: docs, row: docLink, cap: ALL_CAP.docs },
+    };
+    // A page or action whose title starts with the query goes first, so "credits" + Enter opens Credits.
+    const squash = (text) => text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+    const best = scope === "all" && needle ? pages.find((e) => squash(e.title).startsWith(squash(needle))) : null;
+    if (best) appendGroup(results, "Best match", [pageLink(best)]);
+    let total = best ? 1 : 0;
+    for (const [kind, group] of Object.entries(groups)) {
+      if (scope !== "all" && scope !== kind) continue;
+      const items = group.items.filter((item) => item !== best);
+      total += items.length;
+      const cap = scope === "all" ? group.cap : (kind === "models" ? MAX_MODELS : Infinity);
+      const rows = items.slice(0, cap).map(group.row);
+      if (scope === "all" && items.length > cap) rows.push(showAllRow(kind, items.length));
+      appendGroup(results, group.title, rows);
+      if (group.grid && rows.length) results.lastElementChild.classList.add("search-group-grid");
+    }
+    const notes = [];
+    if ((scope === "all" || scope === "models") && !searchModels) {
+      if (searchLoading) notes.push("Loading the model catalog…");
+      else if (searchFailed) notes.push("The model catalog could not be loaded.");
+    }
+    if (needle && (scope === "all" || scope === "keys") && extra.keys_url && keysLoading) notes.push("Loading your API keys…");
+    $("#search-retry").hidden = !(searchFailed && (scope === "all" || scope === "models"));
     const stillLoading = searchLoading || keysLoading;
-    const summary = !needle
-      ? `Jump to a page, or type to search ${extra.keys_url ? "API keys, " : ""}models and docs.`
-      : total ? `${total} ${total === 1 ? "match" : "matches"}${truncated ? " · showing the top of each group" : ""}`
-        : stillLoading ? "" : "No matches. Try another word.";
+    const summary = total ? `${total} ${total === 1 ? "result" : "results"}` : stillLoading ? "" : "No matches. Try another word.";
     $("#search-count").textContent = [summary, ...notes].filter(Boolean).join(" ");
+    // Loading and errors stay visible even though the count line is for screen readers.
+    if (notes.length && !total) {
+      const note = document.createElement("p");
+      note.className = "search-empty";
+      note.textContent = notes.join(" ");
+      results.append(note);
+    } else if (!total && !stillLoading) {
+      const note = document.createElement("p");
+      note.className = "search-empty";
+      note.textContent = "No matches. Try another word.";
+      results.append(note);
+    }
   }
 
   function renderSearch() {
@@ -255,6 +319,7 @@
   function openSearch(trigger, preset = "") {
     if (search.open) return;
     searchTrigger = trigger;
+    if (extra && scope !== "all") setScope("all");
     closeMenu();
     search.showModal();
     query.value = preset;
@@ -277,7 +342,7 @@
   search.addEventListener("keydown", (event) => {
     if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); search.close(); return; }
     // Arrow keys move between the query and the results; Enter in the query opens the first result.
-    const links = $$("#search-results a");
+    const links = $$("#search-results a, #search-results .search-more");
     if (event.key === "Enter" && event.target === query && links.length) {
       event.preventDefault();
       links[0].click();
@@ -296,7 +361,20 @@
     const box = search.getBoundingClientRect();
     if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) search.close();
   });
+  // Chips and "Show all" rows switch the scope; focus returns to the query so typing continues.
+  search.addEventListener("click", (event) => {
+    const chip = event.target.closest("[data-search-scope]");
+    if (!chip || !extra) return;
+    setScope(chip.dataset.searchScope);
+    query.focus();
+  });
   // Close on a pick, so a same-page link (an API key row on the API Keys page) is not left under the dialog.
-  $("#search-results").addEventListener("click", (event) => { if (event.target.closest("a")) { picked = true; search.close(); } });
+  $("#search-results").addEventListener("click", (event) => {
+    const link = event.target.closest("a");
+    if (!link) return;
+    if (extra && link.pathname.startsWith("/models/")) rememberModel(decodeURIComponent(link.pathname.slice("/models/".length)));
+    picked = true;
+    search.close();
+  });
   query.addEventListener("input", renderSearch);
 })();
