@@ -285,7 +285,7 @@ what the lease says:
 |---|---|
 | this settle won, now or before | answers that it is finished, with the winner's facts, and writes no intent or records |
 | the lease decided otherwise (refunded, released, reaped, or a closed lease's zero reap) | writes those records and says so |
-| anything else: recorded in the drain log, failed, a closed lease with no outcome yet, no answer | writes no intent or records and answers retry, as `sync` mode's 503 does today |
+| anything else: recorded in the drain log, failed, a closed lease with no outcome yet, no answer | writes no intent or records and answers retry: `sync_required` on `async-v1`, and a 503 in `sync` mode and on the older wire, as `sync` mode's is today; never pending (below) |
 
 So a marked settle never writes an intent, and every answer Python gives it is
 the lease's decision or a retry. Its only write is the front door's: a
@@ -332,12 +332,12 @@ live ticket with the wrong authority epoch or journal region is refused, 401,
 as today), then the pilot's workspaces. A settle that fails one gets today's
 answer from the row, or from the lease's read-only disposition (§4.6), never a
 settle at the lease, so turning the wire off, revoking tickets or removing a
-workspace still refuses new settles. An expired ticket gets pending, or
-`sync_required`, until the lease decides or the row is written, and the
-gateway then uses `sync` mode, which asks the lease. `sync` mode verifies the
-ticket's signature and its binding to the terminal, allowing expiry, as today,
-and not the epoch or journal region. Both modes therefore need the key that
-signed the ticket for as long as the gateway can replay it (§5.1).
+workspace still refuses new settles. An expired ticket gets `sync_required`
+until the lease decides or the row is written, never pending, and the gateway
+then uses `sync` mode, which asks the lease. `sync` mode verifies the ticket's
+signature and its binding to the terminal, allowing expiry, as today, and not
+the epoch or journal region. Both modes therefore need the key that signed the
+ticket for as long as the gateway can replay it (§5.1).
 
 Once the lease has decided, a retry is answered with its decision, whichever
 wire it uses, and even if its body differs. Each mode answers in the shape
@@ -349,12 +349,14 @@ the gateway takes
   carrying `sync_required` would switch it to `sync` at once too (line 422),
   but an ordinary settle-shaped 200 would not do: that mode reads a 200 only as
   a duplicate acceptance or `sync_required`, and anything else as unknown,
-  which it retries in `async-v1` (line 434) within the 28 seconds the request
-  has.
+  which it tries in `async-v1` three times in all and then asks in `sync` mode
+  (lines 434, 259 and 268).
 - **`sync` and the older wire:** the plain settle shape, settled or already
-  settled with the cost, which the gateway takes as final. The `sync` decoder
-  takes an acceptance only with its own body's hash (`decodeFinalSettlement`),
-  so a body that differs is never answered with one.
+  settled, with `cost_microdollars` even when it is zero, which the gateway
+  takes as final; without it the `sync` decoder refuses the answer
+  (`qcp:enclave-go/internal/trustedrouter/settlement_cost.go:5`). The `sync`
+  decoder takes an acceptance only with its own body's hash
+  (`decodeFinalSettlement`), so a body that differs is never answered with one.
 - **The bucket:** the gateway's queue and bucket replay only the older wire's
   body, and the sweeper files a 409 as dead for a person
   (`qcp:enclave-go/internal/settleoutbox/sweeper.go`), so the older wire never
@@ -362,6 +364,38 @@ the gateway takes
 
 The tests: `test_decided_retry_other_body_async_v1_409_then_sync_final` and
 `test_decided_retry_other_body_older_wire_plain_final`.
+
+Python never answers a marked settle pending. The gateway takes a 202 whose
+acceptance is pending, with its own body's hash, as final at once and stops
+retrying (`asyncSettlementAttempt`, line 426), and the older wire takes any
+answer below 400 so (`qcp:enclave-go/internal/trustedrouter/client.go:1825`).
+Today an intent makes that answer durable; a marked settle has none, so a
+pending answer before the lease decides would end the gateway's copy with
+nothing durable, and a later zero reap would lose the charge and its records.
+Every answer Python gives a marked settle, and what the gateway does with it,
+by line of `async_settlement.go` unless another file is named:
+
+| Python's answer | On `async-v1` | In `sync` mode | On the older wire |
+|---|---|---|---|
+| finished: this body won | 200, a duplicate acceptance with this body's hash and the final settlement, today's shape for a finished intent (`src/trusted_router/services/async_settle_handler.py:197`): final (lines 415 and 416) | 200, the plain settle shape with its cost: final (lines 324 to 327) | 200, the same: final (`qcp:enclave-go/internal/trustedrouter/client.go:1387`) |
+| decided otherwise, or another body won | 409: `sync` at once (lines 406, 259 and 268) | 200, the plain shape, already settled with the lease's outcome and cost: final (line 327) | the same: final |
+| no durable decision yet | 200, `sync_required`: `sync` at once (line 422) | 503: tried three times (line 317), then the older wire in the same call (line 271) | 503: retried within 28 seconds (`qcp:enclave-go/internal/trustedrouter/settlement_retry.go:56`), then queued and parked (§4.3); never final |
+| a ticket refused, 401, as today | unknown: three tries, then `sync` (lines 434 and 259) | not checked: `sync` mode allows expiry and checks no epoch | carries no ticket |
+| pending, a 202, never given | final at once (line 426) | a rejection, not final (line 324) | final, as any answer below 400 (`qcp:enclave-go/internal/trustedrouter/client.go:1825`) |
+
+So no answer is final before the lease decides, and every answer before then
+moves the gateway toward `sync` mode or the older wire, both of which ask the
+lease again. The gateway tries `async-v1` only on a settle's first call, and
+only with the ticket's margin left (line 251), so an expired ticket mostly
+arrives in `sync` mode already. The tests:
+`test_marked_async_v1_settle_without_decision_answers_sync_required`, for an
+expired ticket, a drain-log row, a closed lease with no outcome and no answer,
+each a 200 with `sync_required` and never a 202; and golden answers, one per
+cell of the table above, which a router test writes and a gateway test,
+`TestMarkedSettleGoldenAnswersClassify`, shipped in step 5's release, runs
+through `asyncSettlementAttempt`, `snapshotSyncAttempt` and the older wire's
+decoder against a test server, asserting each cell's outcome, the pending 202's
+finality included, as the check that the test can fail.
 
 A refund of a marked row whose settle won is answered with the settle's
 outcome, and its intent is marked done with nothing written, since the
@@ -1068,9 +1102,24 @@ checked by `qcp:tools/verify-stage-d-stream.py` and which, when the template
 turns heartbeats on, reads the row's heartbeat through the router's lookup by
 gateway request id (`stage_d_evidence_state`, `qcp:tools/stage-d-gate-lib.sh`).
 `synthetic/cli.py --expect-stage-d` reads it every few minutes.
-Their workspaces are never marked: before step 12 the rollout's joins the
-pilot's exclusion list beside the probes' (it is not on it today), and a test
-holds both there.
+Their workspaces are never marked, and must not be: the gate waits 60 seconds
+for the row to read settled (`qcp:tools/verify-region-before-dns.sh:298`,
+`qcp:tools/stage-d-gate-lib.sh:88`), the lookup returns the row's own flag
+(`src/trusted_router/routes/internal/gateway.py:1059`), and a marked row reads
+settled only once the auditor's batch commits. Both are off the fast path
+today, so never leased and never marked: the enabler leaves out the workspaces
+of the synthetic monitor's key and the Stage D probe's key
+(`src/trusted_router/fastpath_enabler.py:134`,
+`scripts/deploy/fastpath_enabler_job.sh:152`). The rollout's canary uses a key
+in the Stage D probe's workspace
+(`qcp:.github/workflows/deploy-enclave-gcp.yml:730`), or the monitor's key when
+that is unset (`qcp:tools/stage-d-gate-lib.sh:18`), and the gate fails a
+probe-key canary whose row is not `local_typed` (line 92), so a leased one
+would fail it today too. From step 8, the first step that could send either
+workspace's settles to the auditor, a test holds that no workspace the enabler
+leaves out as a probe's, the monitor's or excluded (`fastpath_enabler.py:559`
+to `:572`) is on any of the edge policy's workspace lists: the marks (steps 8
+and 12) and Go's settles and heartbeats (steps 10, 11, 13 and 14).
 
 ## 6. Stage C: no row
 
@@ -1119,12 +1168,12 @@ it (step 5).
 | 7 | The auditor compares that record with Python's rows, writing none | Go | a flag |
 | 7a | The prerequisites in §3: leased and `async-v1` settles check the refill once booked, lease-aware in the check and the claim; `async-v1` settles send budget emails and record milestones | router | revert |
 | | **Gate: match** | | |
-| 8 | **Stage A:** the auditor can write, on every node, with the envelope keys passed to it, the key shard cache, its writes made per batch (§4.4), the pack's commit time, the repair worker and its archive search (§4.3), the record archive's read access, and the follow-up rows (§4.5), whose DDL is run by hand before the change merges; the control plane drains the follow-ups, for the refill, the budget email and the milestone; the settlement status and recovery reads ask the owner, then the stored winner, then the row (§4.6); the older wire's marked settle is priced from the row's frozen facts (§4.2); the edge policy's mark list reaches every node before the router publishes it; Python verifies tickets with a key set that keeps a retired key 55 hours (§5.1). Then mark one workspace, then 10%, then all | DDL, then Go, then router | unmark (§4.1); the status reads stay |
+| 8 | **Stage A:** the auditor can write, on every node, with the envelope keys passed to it, the key shard cache, its writes made per batch (§4.4), the pack's commit time, the repair worker and its archive search (§4.3), the record archive's read access, and the follow-up rows (§4.5), whose DDL is run by hand before the change merges; the control plane drains the follow-ups, for the refill, the budget email and the milestone; the settlement status and recovery reads ask the owner, then the stored winner, then the row (§4.6); the older wire's marked settle is priced from the row's frozen facts (§4.2); the edge policy's mark list reaches every node before the router publishes it; Python verifies tickets with a key set that keeps a retired key 55 hours (§5.1); a test holds every workspace the enabler leaves out, the probes' and the rollout's among them, off every edge policy workspace list (§5.2). Then mark one workspace, then 10%, then all | DDL, then Go, then router | unmark (§4.1); the status reads stay |
 | 9 | The owner enforces what the row's heartbeat transaction does (§5.2, item 2) | Go, then router | revert |
 | 10 | Settles reach the edge, on replaced nodes, which prices beside Python; the policy publisher stops tying the route's decision to hosted decide; the billing 5xx alert reads the edge's answers, and the 5xx gate counts the edge's own 5xx, not every balancer log; the per-source request ceiling is checked for room | Go on every node, then router (the policy's fields), then infra: new nodes, then the old ones marked retiring and removed by a second hand apply (the automated one refuses a delete), then the watchdog and URL map script, then the route (§5.1) | the route, and the policy's settle workspaces emptied |
 | | **Gate: match** | | |
 | 11 | **Stage B:** Go answers settles, one workspace, then 10%, then all | router (the policy's workspaces) | the policy's workspaces, then the route |
-| 12 | Both marks at admission; Python stops writing heartbeats, the same way, and says whose a refusal is; the reservation's expiry covers the longest stream; the rollout's workspace joins the exclusion list; the policy's second mark list reaches every node first | Go, then router | unmark; the router's code goes back only once live second-marked streams finish, up to 2 h 20 m |
+| 12 | Both marks at admission; Python stops writing heartbeats, the same way, and says whose a refusal is; the reservation's expiry covers the longest stream; the policy's second mark list reaches every node first | Go, then router | unmark; the router's code goes back only once live second-marked streams finish, up to 2 h 20 m |
 | 13 | Heartbeats reach the edge, which checks and prices them beside Python; the per-source request ceiling, applied by hand, is checked for heartbeats; the edge's heartbeat 5xx joins the billing alert and gate | Go on every node (the policy's heartbeat field), then router (the field), then deploy scripts, then the route (the unversioned heartbeat path) | the route, and the policy's heartbeat workspaces emptied |
 | | **Gate: match** | | |
 | 14 | Go answers heartbeats, the same way | router (the policy's workspaces) | the policy's workspaces, then the route |
