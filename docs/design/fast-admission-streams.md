@@ -595,12 +595,19 @@ Python's reaper:
   drain's overdue allowance have passed. A front door that does not
   answer, answers an error, or does not serve `/v1/disposition` reads as
   `pending`, never as `refunded`. Whatever it writes starts both rows'
-  retention, unless an intent of theirs is unfinished. A refunded row counts
-  as one the reaper refunded, in its line and its alerts.
+  retention, unless an intent of theirs is unfinished. A row with no
+  heartbeat that it records refunded counts as the reaper's own refunds do,
+  in its line and its alerts, as it did when the reaper refunded such a row
+  itself. It reads the rows in a random order within a budget of its own,
+  and the reaper's transaction moves each leased row's expiry five minutes
+  on, so a row the reconcile does not reach is not first in the next scan,
+  and leased rows cannot fill the scan's limit ahead of other holds.
 
-A terminal that reaches the lease after it ended the hold uncharged (a
-refund, a release, or that zero reap) records a refund, since no other
-intent would; a settle never records its own charge over one.
+A terminal that reaches the lease after it refunded or released the hold
+records a refund, since no other intent would, and a settle never records its
+own charge over one. After the auditor's zero reap of a hold with no
+heartbeat, a refund records a refund, and a settle still records its own
+generation at the lease's cost of zero, outcome `settled`, as before.
 
 It never sends a refund for a heartbeated stream: in a draining lease that
 refund could precede the auditor's reap in the drain log and charge

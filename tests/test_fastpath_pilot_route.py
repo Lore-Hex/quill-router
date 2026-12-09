@@ -539,7 +539,9 @@ def test_a_pending_intent_keeps_the_reaper_off_a_leased_authorization(door: _Doo
     assert authorization is not None and not authorization.settled
     now = dt.datetime.now(dt.UTC)
     database.reservations[authorization.credit_reservation_id]["expires_at"] = now - dt.timedelta(seconds=1)
-    assert store.reap_expired_reservations_result(now=now, limit=10).count == 0
+    result = store.reap_expired_reservations_result(now=now, limit=10)
+    # Not even handed to the reconcile: the scan does not return it.
+    assert result.count == 0 and result.leased == () and result.not_eligible == 0
     still = store.get_gateway_authorization(authorization.id)
     assert still is not None and not still.settled
 

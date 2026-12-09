@@ -3887,6 +3887,18 @@
         }
       ]
     },
+    "storage_gcp_authorize:renew_leased_reservation_expiry:1": {
+      "fingerprint": "d2485bf19dea6a12e476eb4a32ea91653db3ff9d4b7eea3350bf353e57371559",
+      "scenarios": [
+        {
+          "bindings": {},
+          "types": {
+            "renewed_expires_at": "TIMESTAMP",
+            "rid": "STRING"
+          }
+        }
+      ]
+    },
     "storage_gcp_counter_dml:reserve_credit_with_pause:1": {
       "fingerprint": "b34bddd532fb04138962049f4e4b4b1802bcdc81321076f0bd758451aafd6142",
       "scenarios": [
@@ -5127,7 +5139,7 @@
     "storage_gcp:SpannerStore.release_earnings_cashout.txn": "388a70c4eb9250f38b3c0de6fd47ef656942e170b28cbc44f2aded31a08cbddd",
     "storage_gcp:SpannerStore.ensure_earnings_account.txn": "3b8b24a33d9fd21c48fd2874d95cdb2180d64242ecb2319c151d41603bf75a20",
     "storage_gcp:SpannerStore._authorize_gateway_leased.txn": "e0d7dd393533de8693295ae4b7428ce8de6a5ef93822ba3f0840a58c0830c657",
-    "storage_gcp:SpannerStore.typed_finalize_leased_result.txn": "f77ee92a6773c3a162d63dbb91e0f4e59667a76ebca3b408d0d44ba2a5802137",
+    "storage_gcp:SpannerStore.typed_finalize_leased_result.txn": "f9364c473f6494f9421eacecfcf35a0a228c289f58d11681ef25420af572d207",
     "storage_gcp:SpannerStore.list_trust_tier_workspace_ids": "23274f4aadb7fb256a7d77dceeb8cc3eea2a821cfc5b57bc85ef38e3c20c7d49",
     "storage_gcp:SpannerStore.list_receipt_keys": "034fc4c2aa0e3f4e61b560cf0918985acb48d2df2ac8deeef6fa8bce0e0b4638",
     "storage_gcp:SpannerStore.backfill_receipt_key_versions_page.txn": "71478382c5ed383a324b6f00d917d82b8947cc4ce0813cad3e00f5a4e9c22185",
@@ -5167,13 +5179,14 @@
     "storage_gcp_authorize:authorize_atomic.txn": "dfc082a7d9c136bf792bcd4e857744e93aac9d385199d930fee87cc09e415d25",
     "storage_gcp_authorize:typed_finalize_atomic.speculative_batch": "1b8803d8c43dd8699f32d77df1322ad36429a38cf4ca93a1f17ca1aa95fccd51",
     "storage_gcp_authorize:key_window_limit_decision": "c3a6a446d41d22101d05f45a45017f26d4e033b012295550785b6dc5e92d332b",
-    "storage_gcp_authorize:reap_expired_reservations_result": "fc7b95b37a88dff8e4ed2e1cc873d868298d14cfdf59d031bcf9395ca19cb758",
+    "storage_gcp_authorize:reap_expired_reservations_result": "1bfee121c14bc264daac2f39d062d9e86613f2a1b2c74cb94d937ac7e3212f56",
     "storage_gcp_authorize:typed_finalize_atomic.txn": "e2878f7b195cfca1739b344d3190a8d098243095540be148d1bde9c4f4f1f442",
     "storage_gcp_authorize:key_lifetime_cap_precheck": "4e9ee17c7e9363a1fc3a9d614f15148ad6fb20ff04d272785809beef92ab0b4c",
     "storage_gcp_authorize:credit_exhaustion_precheck": "2b74957c929a595d7177fa13c738d8758ef91c89e40d2c1dfd3a307857ef739b",
-    "storage_gcp_authorize:_finalize_reaped_reservation_atomic.txn": "92d671b3970bd78e14f65f8a6ab0c743b43b43e889a99ec31a9d6eebb557ebf5",
+    "storage_gcp_authorize:_finalize_reaped_reservation_atomic.txn": "ca267a5ca7dd889325c30f01a553c4df04191d811b1f5cfcd50f0ae7270ce6e4",
     "storage_gcp_authorize:settle_atomic.txn": "5415d0c16b4dd6fc436ca4e86128d9173d00879624bb16f236b578b00a7935d8",
     "storage_gcp_authorize:_outbox_table_available": "40f44f259524be5dc275f8a3400fc40fc5b8fe850c0482362de0382296e3f910",
+    "storage_gcp_authorize:renew_leased_reservation_expiry": "d2485bf19dea6a12e476eb4a32ea91653db3ff9d4b7eea3350bf353e57371559",
     "storage_gcp_batch_dml:execute_batch_dml": "cf69cc8e1a62f4028bd2370e9d3d22e5f6f28856795ef05514f1f8dbc5130169",
     "storage_gcp_counter_dml:reserve_credit": "918d7a73492b0dbee6d859c244f96ba9a90b4c25f049dcd90d4cad292794fbb9",
     "storage_gcp_counter_dml:debit_workspace_credit": "ecb5f2a550bafecf029f91f3e60e39d118419f887c326c7e88221195eb1a4a0d",

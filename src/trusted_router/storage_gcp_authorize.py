@@ -27,7 +27,7 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from google.api_core.exceptions import AlreadyExists, GoogleAPICallError
@@ -1024,6 +1024,38 @@ class OneCommitSettleDeclined(Exception):
         self.reason = reason
 
 
+# A leased row the reaper finds expires again this long after the pass, the
+# drain's interval: the reconcile that reads its disposition may not reach it
+# within its budget, and a row it leaves would otherwise keep its old expiry,
+# first in the next scan, and enough of them would fill the scan's limit
+# with rows only the lease can end, ahead of holds the reaper ends itself.
+LEASED_RESCAN_SECONDS = 300
+
+
+def renew_leased_reservation_expiry(transaction: Any, pt: Any, reservation_id: str, until: datetime) -> int:
+    """The open reservation expires again at `until`, never sooner than it
+    would: SpannerStore.extend_reservation_expiry's statement, in the
+    reaper's transaction."""
+    return int(transaction.execute_update(
+        "UPDATE tr_reservation SET expires_at=GREATEST(expires_at,@renewed_expires_at) "
+        "WHERE reservation_id=@rid AND settled=false",
+        params={"rid": reservation_id, "renewed_expires_at": until},
+        param_types={"rid": pt.STRING, "renewed_expires_at": pt.TIMESTAMP},
+    ))
+
+
+@dataclass(frozen=True, slots=True)
+class LeasedRow:
+    """A leased row the pass left to its lease, as the pass would have
+    counted it had it refunded the row itself, as it did one with no
+    heartbeat before it asked the lease."""
+
+    authorization_id: str
+    released_hold_micro: int = 0
+    started_marker: bool = False
+    out_of_cohort: bool = False
+
+
 @dataclass(frozen=True, slots=True)
 class ReapPassResult:
     count: int = 0
@@ -1042,6 +1074,7 @@ class ReapPassResult:
     # The leased rows the pass left to their leases: the reconcile reads
     # each one's disposition.
     leased: tuple[str, ...] = ()
+    leased_rows: tuple[LeasedRow, ...] = ()
 
     @property
     def outcome_counts(self) -> dict[str, int]:
@@ -1514,6 +1547,7 @@ def reap_expired_reservations_result(
     synthetic_refunded = 0
     orphans_closed = 0
     leased: list[str] = []
+    leased_rows: list[LeasedRow] = []
     for (
         reservation_id,
         _authorization_id,
@@ -1575,6 +1609,12 @@ def reap_expired_reservations_result(
             continue
         if result.outcome == SettleOutcome.LEASED:
             leased.append(result.authorization_id)
+            leased_rows.append(LeasedRow(
+                result.authorization_id,
+                released_hold_micro=result.released_hold_micro,
+                started_marker=result.started_marker,
+                out_of_cohort=result.out_of_cohort,
+            ))
             continue
         if result.outcome == SettleOutcome.OUTBOX_GUARDED:
             guarded += 1
@@ -1612,6 +1652,7 @@ def reap_expired_reservations_result(
         synthetic_refunded=synthetic_refunded,
         orphans_closed=orphans_closed,
         leased=tuple(leased),
+        leased_rows=tuple(leased_rows),
     )
 
 
@@ -1774,7 +1815,22 @@ def _finalize_reaped_reservation_atomic(
             # docs/design/fast-admission-terminals.md section 4.4). Never a
             # refund of its own: a stream would be charged and recorded
             # refunded, and a settle the lease took would have no record.
-            return _ReapOneResult(SettleOutcome.LEASED, authorization_id=authorization_id)
+            # Its expiry moves on, so a row the reconcile does not reach is
+            # not first in the next scan (LEASED_RESCAN_SECONDS).
+            if renew_leased_reservation_expiry(
+                transaction, pt, reservation_id, reap_timestamp + timedelta(seconds=LEASED_RESCAN_SECONDS),
+            ) != 1:
+                raise _ReapGuardLost("leased reservation renewal guard lost")
+            return _ReapOneResult(
+                SettleOutcome.LEASED,
+                authorization_id=authorization_id,
+                released_hold_micro=max(
+                    int(res["credit_reserved_micro"] or 0),
+                    int(res["key_reserved_micro"] or 0),
+                ),
+                started_marker=started_marker,
+                out_of_cohort=out_of_cohort,
+            )
         snapshot_booked = bool(snapshot_booking_enabled and started_marker and not out_of_cohort)
         generation: Generation | None = None
         app_markup_payout: AppMarkupPayout | None = None

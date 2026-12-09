@@ -1550,8 +1550,8 @@ authorization, with nothing booked. Each one is nearly always a gateway exit
 that authorized and then sent no terminal. Until the release the customer's
 credit is locked: a small balance can be held whole by a handful of stranded
 requests, and its later requests are refused. A leased hold is ended by its
-lease; the reaper asks the lease what became of it, and counts one the lease
-refunded or released the same way.
+lease; the reaper asks the lease what became of it, and counts one with no
+heartbeat that the lease refunded or released the same way.
 
 The drain writes one WARNING line for each hold released, naming the counter
 and nothing else (no workspace, key, authorization or amount):

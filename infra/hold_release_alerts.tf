@@ -7,8 +7,8 @@
 # one is nearly always a gateway exit that authorized and then sent no
 # terminal, and until the release the customer's credit is locked, so it is
 # worth a person's look the same day. A leased hold is ended by its lease:
-# the reaper asks the lease, and counts one it refunded or released the same
-# way.
+# the reaper asks the lease, and counts one with no heartbeat that it
+# refunded or released the same way.
 #
 # The drain writes one line for each hold released, naming the counter and
 # nothing else: no workspace, key, authorization or amount. The log-based

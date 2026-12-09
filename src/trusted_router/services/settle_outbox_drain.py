@@ -4,6 +4,7 @@ import dataclasses
 import datetime as dt
 import json
 import logging
+import random
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator
@@ -55,9 +56,16 @@ _RELEASED_EXPIRED_SYNTHETIC_METRIC = "gateway_hold_released_expired_synthetic_to
 # as ``deferred`` and stay leased until the lease lapses.
 _DRAIN_BUDGET_SECONDS = 240.0
 # The reaper's leased rows are each read from their lease after the row loop,
-# so the reads get their own budget, which with the loop's stays under the
-# request deadline. A row not reached is read on the next pass.
+# so the reads get their own budget: 30 s, and none started later than 10 s
+# past the row loop's own budget, so that one still in flight (its front-door
+# call's 1.5 s, its transaction's 20 s) ends under the request deadline. A
+# row not reached is read on a later pass, and the rows are taken in a random
+# order, so the same slow ones cannot use every pass's budget: the reaper's
+# scan returns them in a stable order, and a pending row is due again in five
+# minutes, the drain's own interval.
 _RECONCILE_BUDGET_SECONDS = 30.0
+_RECONCILE_PAST_LOOP_SECONDS = 10.0
+_shuffle = random.shuffle
 # The claim lease must cover the whole budget (plus the claim pass itself) so a
 # row cannot lose its lease mid-run and be resolved by two workers at once.
 _DRAIN_LEASE_SECONDS = 300
@@ -175,12 +183,12 @@ def _recover_async(outbox: SpannerSettleOutbox, *, limit: int, deadline: float,
             logger.warning("async_recovery.protection_disabled due_count_at_least=%s", blocked)
 
 
-def _reconcile_leased(reap_result: ReapPassResult) -> dict[str, int]:
+def _reconcile_leased(reap_result: ReapPassResult, *, not_after: float | None = None) -> dict[str, str]:
     """The reaper pass's leased rows, each read from its lease and recorded
     as the lease decided it, or left pending
     (fastpath_settle.reconcile_reaped; docs/design/fast-admission-streams.md
-    section 6.4). Python never decides one, and never refunds one of its
-    own."""
+    section 6.4), and each one's outcome. Python never decides one, and never
+    refunds one of its own."""
     leased = tuple(getattr(reap_result, "leased", ()) or ())
     if not leased:
         return {}
@@ -204,25 +212,32 @@ def _reconcile_leased(reap_result: ReapPassResult) -> dict[str, int]:
         logger.warning("fastpath leased reap reconcile without the settle outbox count=%s", len(leased))
         has_intent = every_intent_pending
 
-    counts = fastpath_settle.reconcile_reaped_leases(
+    order = list(leased)
+    _shuffle(order)
+    deadline = _monotonic() + _RECONCILE_BUDGET_SECONDS
+    if not_after is not None:
+        deadline = min(deadline, not_after)
+    outcomes = fastpath_settle.reconcile_each(
         _fastpath_front_door(settings),
         store,
-        leased,
+        order,
         now=dt.datetime.now(dt.UTC),
         grace_seconds=settings.heartbeat_grace_seconds,
         has_intent=has_intent,
-        deadline=_monotonic() + _RECONCILE_BUDGET_SECONDS,
+        deadline=deadline,
         clock=_monotonic,
     )
+    counts = Counter(outcomes.values())
     logger.info("fastpath leased reap reconciled %s", json.dumps(counts, sort_keys=True, separators=(",", ":")))
-    return counts
+    return outcomes
 
 
-def _reap(*, reap_snapshot_booking_enabled: bool) -> ReapPassResult:
-    """One reaper pass, then its leased rows read from their leases. A hold
-    a lease ended uncharged counts as one the reaper refunded, as it did
-    before the reaper asked the lease, in the pass's line, its burst alert
-    and the holds released at expiry."""
+def _reap(*, reap_snapshot_booking_enabled: bool, not_after: float | None = None) -> ReapPassResult:
+    """One reaper pass, then its leased rows read from their leases. A row
+    with no heartbeat that its lease ended uncharged counts as the reaper
+    counted it when it refunded such a row itself, before it asked the lease:
+    in the pass's line, its burst alert and the holds released at expiry, and
+    no longer among the leased rows. Any other leased row counts as before."""
     reap_now = dt.datetime.now(dt.UTC)
     rich_reaper = getattr(STORE, "reap_expired_reservations_result", None)
     if not callable(rich_reaper):
@@ -241,16 +256,27 @@ def _reap(*, reap_snapshot_booking_enabled: bool) -> ReapPassResult:
     )
     from trusted_router.services import fastpath_settle
 
-    counts = _reconcile_leased(reap_result)
-    synthetic = counts.get(fastpath_settle.RECONCILED_REFUND_SYNTHETIC, 0)
-    refunded = counts.get(fastpath_settle.RECONCILED_REFUND, 0) + synthetic
-    if not refunded:
+    outcomes = _reconcile_leased(reap_result, not_after=not_after)
+    refunds = {fastpath_settle.RECONCILED_REFUND, fastpath_settle.RECONCILED_REFUND_SYNTHETIC}
+    ended = [
+        row for row in reap_result.leased_rows
+        if not row.started_marker and outcomes.get(row.authorization_id) in refunds
+    ]
+    if not ended:
         return reap_result
+    gone = {row.authorization_id for row in ended}
+    synthetic = sum(
+        outcomes[row.authorization_id] == fastpath_settle.RECONCILED_REFUND_SYNTHETIC for row in ended
+    )
     return dataclasses.replace(
         reap_result,
-        count=reap_result.count + refunded,
-        refunded=reap_result.refunded + refunded,
+        count=reap_result.count + len(ended),
+        refunded=reap_result.refunded + len(ended),
         synthetic_refunded=reap_result.synthetic_refunded + synthetic,
+        released_hold_micro=reap_result.released_hold_micro + sum(row.released_hold_micro for row in ended),
+        out_of_cohort=reap_result.out_of_cohort + sum(row.out_of_cohort for row in ended),
+        leased=tuple(aid for aid in reap_result.leased if aid not in gone),
+        leased_rows=tuple(row for row in reap_result.leased_rows if row.authorization_id not in gone),
     )
 
 
@@ -355,7 +381,10 @@ def drain_settle_outbox(
     # still only has request logs. The durable health signals are request-log
     # tick latency plus the response's reaped/outcomes fields. See
     # docs/runbook.md#settle-outbox.
-    reap_result = _reap(reap_snapshot_booking_enabled=reap_snapshot_booking_enabled)
+    reap_result = _reap(
+        reap_snapshot_booking_enabled=reap_snapshot_booking_enabled,
+        not_after=deadline + _RECONCILE_PAST_LOOP_SECONDS,
+    )
     logger.info(
         "gateway.reaped count=%s released_hold_micro=%s started_marker_share=%.6f "
         "snapshot_bookings=%s out_of_cohort_share=%.6f not_eligible=%s guarded=%s "
