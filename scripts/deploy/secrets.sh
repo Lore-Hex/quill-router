@@ -179,6 +179,12 @@ ensure_secret_from_env_file "VERIFF_API_KEY" "trustedrouter-veriff-api-key"
 ensure_secret_from_env_file \
   "VERIFF_SHARED_SECRET_KEY" \
   "trustedrouter-veriff-shared-secret-key"
+# Cloudflare Turnstile widget secret (wallet email-verification human check).
+# The runtime reads it through the project-level accessor role; no grant.
+ensure_secret_from_env_file \
+  "TURNSTILE_SECRET_KEY" \
+  "trustedrouter-turnstile-secret" \
+  "TR_TURNSTILE_SECRET_KEY"
 ensure_secret_from_env_file "THINKING_MACHINES_API_KEY" "trustedrouter-thinking-machines-api-key" "TINKER_API_KEY"
 ensure_secret_from_env_file "WAFER_API_KEY" "trustedrouter-wafer-api-key"
 ensure_secret_from_env_file "CRUSOE_API_KEY" "trustedrouter-crusoe-api-key"
@@ -213,6 +219,8 @@ ensure_secret_from_env_file "GREENFERENCE_API_KEY" "trustedrouter-greenference-a
 ensure_secret_from_env_file "HIXTUBE_API_KEY" "trustedrouter-hixtube-api-key"
 ensure_secret_from_env_file "MUNA_API_KEY" "trustedrouter-muna-api-key"
 ensure_secret_from_env_file "NEGBETA_API_KEY" "trustedrouter-negbeta-api-key"
+ensure_secret_from_env_file "LYBER_API_KEY" "trustedrouter-lyber-api-key"
+ensure_secret_from_env_file "DOUBLEWORD_API_KEY" "trustedrouter-doubleword-api-key"
 ensure_secret_from_env_file "CORALBRICKS_API_KEY" "trustedrouter-coralbricks-api-key"
 ensure_secret_from_env_file "BOUNDLESS_API_KEY" "trustedrouter-boundless-api-key"
 ensure_secret_from_env_file "ZRO_API_KEY" "trustedrouter-zro-api-key"
@@ -235,6 +243,7 @@ ensure_secret_from_env_file "AION_LABS_API_KEY" "trustedrouter-aion-labs-api-key
 ensure_secret_from_env_file "SAMBANOVA_API_KEY" "trustedrouter-sambanova-api-key"
 ensure_secret_from_env_file "ARCEE_API_KEY" "trustedrouter-arcee-api-key"
 ensure_secret_from_env_file "INCEPTION_API_KEY" "trustedrouter-inception-api-key"
+ensure_secret_from_env_file "PERCEPTRON_INC_API_KEY" "trustedrouter-perceptron-inc-api-key"
 ensure_secret_from_env_file "IONET_API_KEY" "trustedrouter-io-net-api-key" "IO_NET_API_KEY"
 ensure_secret_from_env_file "SCALEWAY_SECRET_KEY" "trustedrouter-scaleway-api-key"
 ensure_secret_from_env_file "FEATHERLESS_API_KEY" "trustedrouter-featherless-api-key"
@@ -364,6 +373,7 @@ grant_tr_deploy_secret_access "trustedrouter-greenference-api-key"
 grant_tr_deploy_secret_access "trustedrouter-hixtube-api-key"
 grant_tr_deploy_secret_access "trustedrouter-muna-api-key"
 grant_tr_deploy_secret_access "trustedrouter-negbeta-api-key"
+grant_tr_deploy_secret_access "trustedrouter-lyber-api-key"
 grant_tr_deploy_secret_access "trustedrouter-coralbricks-api-key"
 grant_tr_deploy_secret_access "trustedrouter-boundless-api-key"
 grant_tr_deploy_secret_access "trustedrouter-zro-api-key"

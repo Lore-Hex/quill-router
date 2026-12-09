@@ -8,6 +8,9 @@
   // Words are runs of letters or of digits, so "kimi-k2.6" is kimi, k, 2, 6.
   const words = value => String(value).normalize("NFKC").toLowerCase().match(/\p{L}+|\p{N}+/gu) || [];
   window.TRModelSearch = {
+    matchesModel(model, query) {
+      return this.matches([model.name, model.id, model.search_aliases].join(" "), query);
+    },
     // Each search term must start at the beginning of a word: "df" no longer finds "Cloudflare".
     // A term may run across words, so "glm53" still finds "GLM 5.3" and "zai" finds "z.ai".
     matches(text, query) {
@@ -111,7 +114,7 @@
     if (searchLoading) { $("#search-count").textContent = "Loading the model catalog…"; return; }
     if (searchFailed) { $("#search-count").textContent = "The catalog could not be loaded. Try again or browse all models."; return; }
     const needle = query.value.trim().toLowerCase();
-    const models = (searchModels || []).filter((m) => window.TRModelSearch.matches(m.name + " " + m.id, needle));
+    const models = (searchModels || []).filter((m) => window.TRModelSearch.matchesModel(m, needle));
     $("#search-count").textContent = models.length
       ? `${models.length} ${models.length === 1 ? "match" : "matches"}${models.length > 50 ? " · showing the first 50" : ""}`
       : "No matching models. Try another name or browse all models.";

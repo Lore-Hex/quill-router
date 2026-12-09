@@ -17,10 +17,14 @@ authorization row payload that Python settles from.
 
 Line citations are against `origin/main` at `bc5a19c16`.
 
-Status (G11): the decide pipeline, its full-response shadow
-(`-edge-decide-shadow`) and the decide path that admits, inserts and
-answers (`-edge-decide`) are built and dark: both flags default off, and
-the decide table is empty, so nothing answers.
+Status (G11): live. The decide path (`-edge-decide`) and its
+full-response shadow (`-edge-decide-shadow`) are on on both fast-path
+nodes, the control load balancer sends the enclaves' authorizes through the
+edge, Python's pilot set is in all mode since 2026-11-09, and the wildcard
+decide row is on for every GCP region since 2026-11-15
+(`fast-admission-widening.md` §8.2), so the edge answers the cohort for every
+workspace the switch enables. Settle, heartbeat, disposition, the reaper and
+every refusal are still Python's.
 
 ## 1. What Go answers
 
@@ -68,7 +72,21 @@ The flow, per request, in this order:
    reads boots from): a strong refresh every 5 s of each entry used in the
    last minute, 15 s maximum age, a cold miss passes, and a Python 401, 402
    or 403 (or a pause 503) for a cached lookup hash evicts the key and its
-   workspace. No per-key publisher and no new signing key.
+   workspace. A 402 that names the key's own lifetime limit
+   (`key_limit_exceeded`, read from an unencoded body of at most 4 KiB; a
+   longer or encoded body is not read) evicts the key alone: the cap check
+   reads the key's rows strongly on every request, so the refusal says
+   nothing stale of the workspace, and a capped key retrying at its cap
+   would otherwise drop its workspace's other keys and credit entry on every
+   retry. Which eviction an answer calls for is read once, from the answer
+   as Python sent it, and the decide path and the decide shadow (which
+   share the cache) both evict by that one reading. Nothing is read ahead:
+   the answer passes to the enclave as it comes, and the eviction comes
+   when its body ends (with a declared length, in the read that brings its
+   last bytes, before they are passed on), fails or is closed; a body
+   declaring more than 4 KiB is not read at all, and one with no declared
+   length is settled as not read in the read that takes it past 4 KiB. No
+   per-key publisher and no new signing key.
    **Read-through (2026-11, `-edge-decide-cache-wait`, off by default).**
    An entry unused for a minute is not refreshed and is stale 15 s later,
    so a key whose requests reach a node more than about 75 s apart finds
@@ -480,6 +498,12 @@ evaluator's exclusions, with every key cap, window, `budget_strict`,
 [`fast-admission-e2-strict-keys.md`](fast-admission-e2-strict-keys.md) a
 `budget_strict` key with no limit at all, behind
 `fastpath_pilot_strict_keys`.
+[`fast-admission-e2-soft-caps.md`](fast-admission-e2-soft-caps.md) brings in
+a key with a lifetime cap that is not strict, while it is far from its cap,
+behind `fastpath_pilot_soft_caps`; its passes near the cap, beside the
+node's own recent answers or on a doubtful read are `key_cap.near`,
+`key_cap.busy`, `key_cap.untracked`, `key_cap.unread`, `key_cap.rows`,
+`key_cap.config_drift` and `key_cap.overflow`.
 
 ## 4. Edge policy publication
 
@@ -1166,7 +1190,7 @@ authorization id, Estimate, Stream: false, Boot: []byte(kid)}`
 (`frontdoor.go:184-198`), as Python sends it (`gateway.py:5087-5093`). The
 refund after `ScopeTaken` or `Failed` (or a `Finish` that refuses after
 `Admitted`) is `RefundOf{Envelope, Money:
-[]byte(`{"charge":0,"estimate":0}`)}`, Python's
+[]byte(`{"boot":"<kid, base64>","charge":0,"estimate":0}`)}`, Python's
 `_fastpath_release_after_failure` (`gateway.py:5104-5133`), sent beside the
 pass on a context of its own with 1 s. An `Admitted` with no envelope
 passes (`owner.invalid`), with nothing to refund with.
@@ -1824,20 +1848,40 @@ counts, per snapshot and policy digest:
   answers this 402. Neither an agreement nor a would-admit: counted,
   never paged. Python answers a workspace marked in debt with the same
   402, and that one Go's `workspace.in_debt` gate should have stopped
-  (decision 17), so the mark is what the read is for: a marked row, rows
-  that cover the hold, or no read (a failure, the limiter of five reads
-  a second, no reader) leave the refusal
+  (decision 17), so the mark is what the read is for: a marked row (but
+  for `funding_lag`, below), rows that cover the hold, or no read (a
+  failure, no token of the limiter in time, no reader) leave the refusal
   `would_admit_python_refused.402.insufficient_credits`, which pages
   with the reason (`funding=marked`, `covered`, `unread`, `limiter`,
-  `no_reader`). The read is strong and follows Python's answer, so what
-  changes between the two is read as it stands afterwards. Credit freed
+  `no_reader`). The limiter is a bucket of five reads refilled at five a
+  second, and one queue makes its reads (`fundingQueue`): a refusal is
+  put in its workspace's lane, with its hold and the read Python's 402
+  names and none of the request's or the answer's bytes, and its
+  comparison's job and bytes are given back; it is counted once it is
+  settled. The lanes take turns at the tokens. A turn is one strong read
+  for every refusal the lane holds, each held to its own hold, or one
+  re-read, for a single refusal (`funding_race`, below) or for those that
+  share it (`funding_lag`, below), and a lane with several to make takes
+  them in turn; so one workspace's burst costs another's read at most one
+  token a turn. A token is taken as its read begins, so a
+  timer that goes off late finds no more than a full bucket, and every
+  refusal a read settles came before it began: a read under way is never
+  joined, since it may miss what Python refused on. A refusal whose read
+  has not begun within two seconds, or that comes when the node holds
+  4,096 unsettled or 512 of its workspace's, or that waits at the node's
+  stop, is `limiter`; a read that fails or panics is `unread`. Before the
+  queue a refusal that found no token paged at once, as a burst of one
+  workspace out of credit did on 2026-12-06 at 22:36Z. The read is strong
+  and follows Python's answer, by up to two seconds when it waits, so
+  what changes between the two is read as it stands afterwards. Credit freed
   or added reads as `covered`, which the read Python's refusal names
-  settles (`funding_race`, below); a mark set since pages. A mark cleared
-  since, with the
-  rows still short of the hold, is counted as the balance and not paged:
+  settles (`funding_race`, below); a mark set since is a lag
+  (`funding_lag`, below). A mark cleared since, with the rows still short
+  of the hold, is counted as the balance and not paged:
   Python itself clears a stale mark (rows marked whose signed sum is no
   longer negative) inside the refusing request, and its refusal is then
-  for the balance, while a mark that stands is still there at the read.
+  for the balance, while a mark that stands is still there at the read:
+  the wait misses one only if it is cleared within the two seconds.
   Python's first refusal of a workspace with several rows goes by their
   signed sum alone, so it can refuse while one row covers the hold beside
   one that owes; that reads as `covered` and pages. Before the
@@ -1846,7 +1890,7 @@ counts, per snapshot and policy digest:
   no row marked.
 - `funding_race.402.insufficient_credits`: the same refusal whose rows,
   read by the shadow after it, are unmarked and cover the hold, while the
-  read Python's refusal names did not (`confirmFundingRace`). Python's
+  read Python's refusal names did not (`fundingRefusal.covered`). Python's
   internal 402 names it in `X-TR-Credit-Refusal-Read`
   (`trusted_router/credit_refusal_read.py`): the last read of the
   workspace's credit rows after its last authorize transaction, or the
@@ -1867,8 +1911,9 @@ counts, per snapshot and policy digest:
   the shadow's read found, Python held it to the hold the decision takes
   and neither a row nor the sum reached it, and, for a snapshot, the rows
   re-read at exactly its read timestamp (`store.ReadCreditStandingAt`,
-  within the funding limiter, a second token) are as many, unmarked and
-  short too, as the window race is confirmed at Python's read timestamp:
+  within the funding limiter, a second token that no other refusal
+  shares, begun within the same two seconds) are as many, unmarked
+  and short too, as the window race is confirmed at Python's read timestamp:
   a hold released or credit added between Python's read and the shadow's.
   Counted, never paged. The locked read is taken on Python's figures
   alone, its row count checked; it reads no debt mark (selecting it would
@@ -1890,6 +1935,30 @@ counts, per snapshot and policy digest:
   nearly out of credit, whose concurrent requests' settles swung its sum
   by tens of thousands of microdollars a second, paged `funding=covered`
   (a hold of 82,074, the shadow's sum 87,331): this.
+- `funding_lag.402.insufficient_credits`: the same refusal whose rows,
+  read by the shadow after it, carry a debt mark they did not carry when
+  Go read the facts it decided on (`fundingRefusal.marked`): the lag
+  decision 17 allows. The shadow re-reads them
+  (`store.ReadCreditStandingAt`, within the funding limiter and the same
+  two seconds) at Spanner's own timestamp of the cache's strong read of
+  those facts (`store.CreditState.Snapshot`). They are the rows the gate
+  had, so a mark in the re-read is one it missed. Facts over 15 s old
+  once Go had decided page with no re-read: the gate judges their age at
+  the request's arrival (decision 15), and a body may come slowly. So a
+  mark that stood for the whole 15 s before a decision always pages. The
+  age is by the node's clock and the re-read by Spanner's, and neither
+  is held to the other, so a node's clock that is off changes nothing.
+  The refusals of a burst that wait together share one re-read, of the
+  earliest of their facts, when each was decided within 15 s of them: a
+  strong read begun in each one's own 15 s, and one in which a gate that
+  works found no mark. Counted, never paged. Anything else stays the
+  would-admit and pages with `lag=<why>`: rows marked then too
+  (`reread_marked`), facts that old, read after the decision or at no
+  known time (`facts_aged`), or no re-read (`limiter`, `unread`). The
+  rate of lags needs no alert: a gate that misses a mark has at most its
+  first 15 s called a lag, and the refusals after them page. Before the
+  re-read every mark paged, as one 3.8 s old did on 2026-12-07 at
+  01:43Z.
 - `stale.<cache>`: Go would pass for `cache.<cache>`.
 - `python_unavailable` (decision 1's 503: Python's own insert outcome) and
   `python_error.<status>` (any other 5xx): not refusals on the facts.
@@ -1923,7 +1992,12 @@ or not its body was read through (a 4xx unread is
 `would_admit_python_refused.<status>.unread`). A Python 401, 402 or 403 (by
 status alone), or a pause 503, evicts the lookup hash the request named,
 whether the cache held it or not (read leniently from a body the strict
-parse passed), and the key's workspace when the cache said which. Each
+parse passed), and the key's workspace when the cache said which; a 402
+that says `key_limit_exceeded` evicts the lookup hash alone. The shadow
+does not judge the answer from its own copy: it evicts by the one reading
+of the answer as Python sent it that the decide path evicts by (decision
+2), whatever its copy held, so the two never evict differently from the
+cache they share. Each
 `would_admit_python_refused` raises an alert line of kind
 `edge_would_admit_python_refused` (the service's `<3>` JSON line, label
 `fastpath_alert`; its alert policy is I1's or G12's). An INFO line per
@@ -1945,7 +2019,8 @@ read it, not a cause, and no code says whether the commit applied (§8.4);
 remembers, and `deadline_exceeded` the local deadline or the
 transaction's own, so several nodes answering unavailable at once point
 at what they share, Spanner among it, without proving it. A period with an
-unavailable answer raises `edge_decide_unavailable`, three such periods
+unavailable answer raises `edge_decide_unavailable` (an incident that
+notifies no one since 2026-11-30: each answer is already Python's), three such periods
 with no 200 between them `edge_decide_unavailable_sustained` (a period
 that answered nothing neither adds to the run nor ends it), and a pass past decision 12's 1 s at
 the edge or 25 s in all `edge_decide_pass_slow` (one slow only by its body's read, beside
@@ -1990,7 +2065,8 @@ answers, the scope taken, replays, Python's per-key in-flight 429
 read through, `passed.inflight.key` or `inflight_unchecked.*`, and its
 credit refusal of a workspace whose rows cannot take the hold,
 `funding_unchecked.*`, or could not when Python read them,
-`funding_race.*`); zero
+`funding_race.*`, or were marked in debt only since Go read its facts,
+`funding_lag.*`); zero
 `differ.estimate*` and zero
 `row.idempotency_fingerprint`, with no field counted `other` (a period's
 fields past the line's bound, which could hide either); zero

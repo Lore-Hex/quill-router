@@ -36,6 +36,14 @@ trap cleanup EXIT
 # Committed objects only: never bundle concurrent or uncommitted source.
 git archive "$sha" scripts/price_refresh_alerts.py \
   scripts/ops/price-refresh-observer.service scripts/ops/price-refresh-observer.timer > "$tmp/observer.tar"
+# The host compares its script's git blob id with main's (observer_outdated).
+# Line-ending settings (core.autocrlf, eol attributes) can rewrite archived
+# files; a rewritten copy would report itself outdated forever.
+archived_blob=$(tar -xOf "$tmp/observer.tar" scripts/price_refresh_alerts.py | git hash-object --no-filters --stdin)
+if [[ "$archived_blob" != "$(git rev-parse "$sha:scripts/price_refresh_alerts.py")" ]]; then
+  echo "The archived observer differs from its committed bytes (check line-ending settings). Nothing was installed." >&2
+  exit 1
+fi
 # Both secrets are read by this operator's own gcloud identity (the owner login
 # or tr-deploy, which already read every secret); the host never gets IAM.
 umask 077

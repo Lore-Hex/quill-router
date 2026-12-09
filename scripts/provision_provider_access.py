@@ -10,6 +10,12 @@ import argparse
 
 from trusted_router.config import Settings
 from trusted_router.storage import create_store
+from trusted_router.storage_gcp import SpannerStore
+
+if __package__:
+    from .sync_provider_ops_access import DATABASE, EMAIL, sync
+else:  # Preserve the executable script entry point.
+    from sync_provider_ops_access import DATABASE, EMAIL, sync
 
 
 def main() -> int:
@@ -22,6 +28,10 @@ def main() -> int:
     parser.add_argument("--spanner-database", default="trusted-router")
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
+    canonical = (args.project, args.spanner_instance, args.spanner_database) == DATABASE
+    ops_target = args.email.strip().lower() == EMAIL
+    if canonical and ops_target and args.role != "viewer":
+        parser.error("The canonical provider operations account is read-only")
 
     settings = Settings(
         environment="local",
@@ -38,7 +48,15 @@ def main() -> int:
             f"DRY RUN: {'existing' if existing else 'new'} user {args.email}; "
             f"grant {args.role} access to {args.provider}; trial credit $0"
         )
+        if canonical:
+            print("The existing verified provider operations account will receive viewer access.")
         return 0
+    if canonical:
+        if not isinstance(store, SpannerStore):
+            raise RuntimeError("Expected the canonical Spanner provider store")
+        sync(store, [args.provider.strip().lower()], apply=True)
+        if ops_target:
+            return 0
 
     user = existing or store.ensure_user(
         args.email,

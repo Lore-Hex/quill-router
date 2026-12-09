@@ -205,10 +205,12 @@ def test_hy4_future_serving_page_discloses_discount_expiry(
     from trusted_router import catalog
 
     # Pin a synthetic route to test both pricing periods independently of
-    # live account state. Monkeypatch restores the registry. HY3 is the
-    # template because HY4 Preview retires on 2026-12-06.
-    serve_committed_route(monkeypatch, tmp_path, "tencent/hy3@tencent/prepaid")
-    base = catalog.MODELS["tencent/hy3"]
+    # live account state. Monkeypatch restores the registry. HY4's own
+    # committed TokenHub route is the template: HY4 Preview retires on
+    # 2026-12-06 and HY3 on 2026-12-29, so neither survives the
+    # post-cutover clock.
+    serve_committed_route(monkeypatch, tmp_path, f"{MODEL}@tencent/prepaid")
+    base = catalog.MODELS[MODEL]
     template = next(e for e in catalog_vehicles.registry_endpoints().values()
                     if e.model_id == base.id and e.provider == "tencent" and e.usage_type == "Credits")
     endpoint = replace(template, id=f"{MODEL}@tencent/prepaid", model_id=MODEL, upstream_id="hy4")

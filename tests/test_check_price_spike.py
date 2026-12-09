@@ -24,6 +24,38 @@ AZURE_OPENROUTER_ABSENT_IDS = frozenset(
 AZURE_SPIKE_TARGET = "x-ai/grok-4.20-reasoning"
 
 
+@pytest.mark.parametrize(("route", "dimension", "old", "new"), [
+    ("inclusionai/lingsante-3.1-air-vl [deepinfra:deepinfra/fp4:inclusionAI/LingSante-3.1-air-VL]",
+     "prompt", "6e-8", "1.2e-7"),
+    ("inclusionai/lingsante-3.1-air-vl [deepinfra:deepinfra/fp4:inclusionAI/LingSante-3.1-air-VL]",
+     "completion", "1.8e-7", "3.6e-7"),
+    ("inclusionai/lingsante-3.1-air-vl [deepinfra:deepinfra:inclusionAI/LingSante-3.1-air-VL]",
+     "prompt", "6e-8", "1.2e-7"),
+    ("inclusionai/lingsante-3.1-air-vl [deepinfra:deepinfra:inclusionAI/LingSante-3.1-air-VL]",
+     "completion", "1.8e-7", "3.6e-7"),
+    ("inclusionai/lingsante-3.1-air-vl [deepinfra:deepinfra:inclusionAI/LingSante-3.1-air-VL] cached-input",
+     "prompt", "1.2e-8", "2.4e-8"),
+    ("tencent/hy4-flash [novita:novita:tencent/hy4-flash]", "prompt", "3.5e-8", "7e-8"),
+    ("deepseek/deepseek-v3.2 [featherless:featherless:deepseek-ai/DeepSeek-V3.2]", "prompt", "2.64e-7", "9e-7"),
+    ("deepseek/deepseek-v3.2 [featherless:featherless:deepseek-ai/DeepSeek-V3.2]", "completion", "4.1e-7", "1.6e-6"),
+    ("xiaomi/mimo-v2.6-flash-mopd [featherless:featherless:XiaomiMiMo/MiMo-V2.6-Flash-MOPD]", "prompt", "1.5e-7", "5e-7"),
+    ("xiaomi/mimo-v2.6-flash-mopd [featherless:featherless:XiaomiMiMo/MiMo-V2.6-Flash-MOPD]", "completion", "4.2e-7", "1e-6"),
+    ("xiaomi/mimo-v2.6-flash-rl [featherless:featherless:XiaomiMiMo/MiMo-V2.6-Flash-RL]", "prompt", "1.078e-7", "2.5e-7"),
+    ("xiaomi/mimo-v2.6-flash-rl [featherless:featherless:XiaomiMiMo/MiMo-V2.6-Flash-RL]", "completion", "2.8e-7", "8e-7"),
+    ("tencent/hy4-flash [novita:novita:tencent/hy4-flash]", "completion", "1.405e-7", "2.81e-7"),
+    ("tencent/hy4-flash [novita:novita:tencent/hy4-flash] cached-input", "prompt", "1.5e-9", "3e-9"),
+    ("xiaomi/mimo-v2.6-flash-rl [makora:makora:XiaomiMiMo/MiMo-V2.6-Flash-RL] cached-input",
+     "prompt", "4e-9", "8e-9"),
+])
+def test_december_verified_provider_rates_are_exact(route, dimension, old, new):
+    prev = {"prompt": "1", "completion": "1", dimension: old}
+    cur = {**prev, dimension: new}
+    assert not check({route: prev}, {route: cur})[0]
+    assert check({route: {**prev, dimension: str(Decimal(old) / 2)}}, {route: cur})[0]
+    assert check({route: prev}, {route: {**cur, dimension: str(Decimal(new) * 2)}})[0]
+    assert check({route + "-other": prev}, {route + "-other": cur})[0]
+
+
 @pytest.mark.parametrize(("suffix", "dimension", "old", "new"), [
     ("", "prompt", "0.00000004", "0.0000002"),
     ("", "completion", "0.00000015", "0.00000075"),
@@ -58,6 +90,22 @@ def test_november_1_inception_tariff_approval_is_exact(suffix, dimension, old, n
         "inception/mercury-2.5",
     ):
         assert check({other_route: before[route]}, {other_route: after[route]})[0]
+
+
+def test_makora_qwen4_cache_approval_is_exact():
+    route = "qwen/qwen4-35b-a3b [makora:makora:Qwen/Qwen4-35B-A3B] cached-input"
+
+    def spikes(key=route, dimension="prompt", old="3e-9", new="6e-9"):
+        before = {"prompt": "1", "completion": "1", dimension: old}
+        return check({key: before}, {key: {**before, dimension: new}})[0]
+
+    assert not spikes()
+    assert spikes(key=route.removesuffix(" cached-input"))
+    assert spikes(key=route.replace("35b-a3b", "other"))
+    assert spikes(key=route.replace("makora:makora:", "other:other:"))
+    assert spikes(dimension="completion")
+    assert spikes(old="2e-9")
+    assert spikes(new="7e-9")
 
 
 def test_november_1_inception_snapshot_and_manifest_spikes_pass(tmp_path, monkeypatch):
@@ -233,6 +281,21 @@ def test_tencent_step5_verified_output_correction_is_exact():
         assert check({other: before[route]}, {other: after[route]})[0]
     assert check({route: {"prompt": "0.00000027", "completion": "1"}},
                  {route: {"prompt": "0.0000027", "completion": "1"}})[0]
+
+
+def test_tencent_step5_preview_cache_price_review_is_exact():
+    route = "stepfun/step-5-preview [tencent:tencent:step-5-preview] cached-input"
+
+    def failures(label, dimension="prompt", old="5E-8", new="1E-7"):
+        unchanged = {"prompt": "0", "completion": "0"}
+        return check({label: {**unchanged, dimension: old}}, {label: {**unchanged, dimension: new}})[0]
+
+    assert not failures(route)
+    assert failures(route, old="4E-8") and failures(route, new="1.1E-7")
+    assert failures(route, dimension="completion")
+    for other in (route.replace("tencent:tencent:", "other:other:"), route.removesuffix(" cached-input"),
+                  route.replace("step-5-preview", "step-5")):
+        assert failures(other)
 
 
 @pytest.mark.parametrize(("route", "dimension", "old", "new"), [
@@ -1807,6 +1870,15 @@ NOVEMBER_20_INCEPTRON_TRANSITIONS = [
     ),
     ("z-ai/glm-5.3 [inceptron:inceptron:zai-org/GLM-5.3]", "prompt", "2.445E-7", "1.05E-6"),
 ]
+NOVEMBER_28_MAKORA_TRANSITIONS = [
+    ("moonshotai/kimi-k3 [makora:makora:moonshotai/kimi-k3]", "prompt", "3.6E-7", "0.000001"),
+    ("moonshotai/kimi-k3 [makora:makora:moonshotai/Kimi-K3]", "prompt", "3.6E-7", "0.000001"),
+    ("moonshotai/kimi-k3 [makora:makora:moonshotai/Kimi-K3] cached-input", "prompt", "1.6E-7", "5E-7"),
+    ("z-ai/glm-5.3 [makora:makora:z-ai/glm-5.3]", "prompt", "1.8E-7", "0.0000015"),
+    ("z-ai/glm-5.3 [makora:makora:zai-org/GLM-5.3]", "prompt", "1.8E-7", "0.0000015"),
+    ("z-ai/glm-5.3 [makora:makora:zai-org/GLM-5.3] cached-input", "prompt", "1.25E-7", "2.6E-7"),
+    ("google/gemma-4-26b-a4b-it [makora:makora:google/gemma-4-26B-A4B]", "completion", "1E-7", "2.8E-7"),
+]
 NOVEMBER_19_REFRESH_TRANSITIONS = [
     (_ATLAS_SOL_CODEX, "prompt", "1E-7", "0.000002"),
     (_ATLAS_SOL_CODEX, "completion", "5E-7", "0.00001"),
@@ -1843,7 +1915,8 @@ NOVEMBER_19_REFRESH_TRANSITIONS = [
     + SEPTEMBER_22_REFRESH_TRANSITIONS
     + SEPTEMBER_27_WAFER_REFRESH_TRANSITIONS
     + NOVEMBER_19_REFRESH_TRANSITIONS
-    + NOVEMBER_20_INCEPTRON_TRANSITIONS,
+    + NOVEMBER_20_INCEPTRON_TRANSITIONS
+    + NOVEMBER_28_MAKORA_TRANSITIONS,
 )
 def test_confirmed_refresh_transition_is_allowed(
     route: str, dimension: str, old: str, new: str,
@@ -1894,7 +1967,8 @@ def test_november_19_verified_transitions_pass_only_with_their_approvals(
     + SEPTEMBER_22_REFRESH_TRANSITIONS
     + SEPTEMBER_27_WAFER_REFRESH_TRANSITIONS
     + NOVEMBER_19_REFRESH_TRANSITIONS
-    + NOVEMBER_20_INCEPTRON_TRANSITIONS,
+    + NOVEMBER_20_INCEPTRON_TRANSITIONS
+    + NOVEMBER_28_MAKORA_TRANSITIONS,
 )
 @pytest.mark.parametrize("mutation", ["remove-approval", "after-price", "endpoint-tag"])
 def test_confirmed_refresh_mutations_still_block(

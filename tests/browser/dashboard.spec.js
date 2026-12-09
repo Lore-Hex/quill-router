@@ -6,7 +6,7 @@ test("homepage opens sign-in modal and handles missing MetaMask", async ({ page 
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("Encrypt all your AI chats");
   await expect(page.locator("#top .hero-promises li")).toHaveCount(4);
   await expect(page.locator("#top .hero .sub")).toHaveText(
-    "Access 600+ models confidentially through a single OpenAI-compatible API.",
+    /^Browse \d+00\+ (models|model and routing IDs) with one OpenAI-compatible API\. Choose an end-to-end encrypted route to run confidentially\.$/,
   );
   await expect(page.locator("#top .hero .button-primary")).toHaveText("Start building");
   await expect(page.locator("#top .cta-note")).toContainText("No card required");
@@ -44,12 +44,23 @@ test("homepage opens sign-in modal and handles missing MetaMask", async ({ page 
   expect(faintTextContrast.note).toBeGreaterThanOrEqual(4.5);
   expect(faintTextContrast.press).toBeGreaterThanOrEqual(4.5);
 
-  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.getByRole("button", { name: "Sign up", exact: true }).click();
   await expect(page.locator("#signinModal")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Get your API key" })).toBeVisible();
+  await page.locator("#signinModal [data-switch-mode]").click();
   await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
 
   await page.getByRole("button", { name: /MetaMask/ }).click();
   await expect(page.locator("#signinError")).toContainText("MetaMask is not installed");
+});
+
+test("app sign-in flow keeps the header on Sign in", async ({ page }) => {
+  // Visitors sent by another app's "Sign in with TrustedRouter" button are signing in.
+  await page.goto("/pricing?next=%2Fauth%3Fclient_id%3Dexample");
+  const headerButton = page.locator(".trnav [data-action='open-signin']");
+  await expect(headerButton).toHaveText("Sign in");
+  await headerButton.click();
+  await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
 });
 
 test("paid search quickstart copies runnable code and opens key creation", async ({
@@ -90,6 +101,12 @@ test("wallet sign-in completes without email gate", async ({ page }) => {
   await page.route("**/auth/wallet/email", async (route) => {
     emailRequests += 1;
     await route.fulfill({ status: 500, body: "email gate should not be reached" });
+  });
+  // No human_check in the challenge (Turnstile off): Cloudflare is never contacted.
+  let cloudflareRequests = 0;
+  await page.route("https://challenges.cloudflare.com/**", async (route) => {
+    cloudflareRequests += 1;
+    await route.abort();
   });
   await page.route("**/v1/auth/wallet/challenge", async (route) => {
     const body = route.request().postDataJSON();
@@ -144,6 +161,202 @@ test("wallet sign-in completes without email gate", async ({ page }) => {
   await expect(page).toHaveURL(/\/provider$/);
   await expect(page.getByRole("heading", { name: "Provider operations" })).toBeVisible();
   expect(emailRequests).toBe(0);
+  expect(cloudflareRequests).toBe(0);
+});
+
+// The local server runs with Turnstile off, so these tests stub the wallet
+// challenge with the human check the control service sends under "enforce",
+// and stub Cloudflare's script: nothing reaches Cloudflare. A turnstileScript
+// of null blocks the script; "stall" never answers.
+async function walletWithHumanCheck(page, address, turnstileScript) {
+  await page.addInitScript((walletAddress) => {
+    window.ethereum = {
+      request: async ({ method }) => {
+        if (method === "eth_requestAccounts") return [walletAddress];
+        if (method === "personal_sign") return "0xsigned";
+        throw new Error(`unexpected ethereum method ${method}`);
+      },
+    };
+  }, address);
+  const scriptLoads = [];
+  await page.route("https://challenges.cloudflare.com/**", async (route) => {
+    scriptLoads.push(route.request().url());
+    if (turnstileScript === null) await route.abort();
+    else if (turnstileScript === "stall") return;
+    else await route.fulfill({ status: 200, contentType: "text/javascript", body: turnstileScript });
+  });
+  const challengeBodies = [];
+  await page.route("**/v1/auth/wallet/challenge", async (route) => {
+    challengeBodies.push(route.request().postDataJSON());
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        data: {
+          message: "trustedrouter.com wants you to sign in",
+          nonce: "wallet-nonce",
+          expires_at: "2099-01-01T00:00:00Z",
+          human_check: { sitekey: "test-site-key", action: "wallet-signup" },
+        },
+      }),
+    });
+  });
+  const verifyBodies = [];
+  await page.route("**/v1/auth/wallet/verify", async (route) => {
+    verifyBodies.push(route.request().postDataJSON());
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ data: { redirect: "/signed-in", state: "active", email_required: false, workspace_id: "ws_wallet" } }),
+    });
+  });
+  await page.route("**/signed-in", async (route) => {
+    await route.fulfill({ status: 200, contentType: "text/html", body: "<main><h1>Signed in</h1></main>" });
+  });
+  await page.goto("/?reason=signin");
+  return { scriptLoads, challengeBodies, verifyBodies };
+}
+
+// Only the MetaMask route may touch Cloudflare. With the wallet check on (every
+// challenge asks for one), a visitor who browses, opens sign-in from the header
+// and from a sign-up call to action, switches modes both ways, hovers, tabs to
+// or focuses the MetaMask button, and picks Google or GitHub loads no Turnstile
+// script, renders no widget, gets no element
+// pointing at Cloudflare and sends nothing there, even after each page's timers
+// have run for a minute. Clicking MetaMask is the one thing that loads it, which
+// also proves the counter below would have seen a load.
+test("only choosing MetaMask contacts Cloudflare, even with the wallet check on", async ({ page }) => {
+  // Many pages and a minute of timers per step: give it room on a busy machine.
+  test.setTimeout(90_000);
+  const address = "0x7777777777777777777777777777777777777777";
+  const fakeTurnstile = `
+    window.turnstile = {
+      render(container, options) { setTimeout(() => options.callback("test-turnstile-token"), 0); return "widget-7"; },
+      remove() {},
+    };`;
+  // Real time keeps flowing; runFor() below also jumps each page's timers ahead.
+  await page.clock.install();
+  const seen = await walletWithHumanCheck(page, address, fakeTurnstile);
+  for (const provider of ["google", "github"]) {
+    await page.route(`**/auth/${provider}/login**`, async (route) => {
+      await route.fulfill({ status: 200, contentType: "text/html", body: `<main><h1>${provider} sign-in</h1></main>` });
+    });
+  }
+  const metamask = page.getByRole("button", { name: /MetaMask/ });
+  const untouched = async (where) => {
+    await page.clock.runFor(60_000);
+    await page.waitForTimeout(250);
+    const state = await page.evaluate(() => ({
+      turnstile: typeof window.turnstile,
+      elements: document.querySelectorAll('[src*="challenges.cloudflare.com"], [href*="challenges.cloudflare.com"]').length,
+    }));
+    expect(state, where).toEqual({ turnstile: "undefined", elements: 0 });
+    expect(seen.scriptLoads, where).toEqual([]);
+    expect(seen.challengeBodies, where).toEqual([]);
+  };
+
+  await expect(metamask).toBeVisible();
+  await untouched("/?reason=signin");
+  for (const path of ["/models", "/trust", "/docs"]) {
+    await page.goto(path);
+    await untouched(path);
+  }
+  await page.goto("/");
+  await page.getByRole("banner").getByRole("button", { name: "Sign up" }).click();
+  await expect(metamask).toBeVisible();
+  await page.locator('[data-switch-mode="signin"]').click();
+  await page.getByRole("button", { name: "Create an account" }).click();
+  await metamask.hover();
+  await metamask.focus();
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Shift+Tab");
+  await expect(page.locator("#signinHumanCheck")).toBeHidden();
+  await untouched("header sign-up, mode switches, MetaMask hover, focus and Tab");
+  // The sign-up calls to action ("Start building") open the dialog in sign-up mode.
+  await page.goto("/");
+  await page.locator('#top [data-action="open-signin"][data-signin-mode="signup"]').first().click();
+  await expect(metamask).toBeVisible();
+  await untouched("sign-up call to action");
+  for (const provider of ["google", "github"]) {
+    await page.goto("/?reason=signin");
+    await page.locator(`a[data-provider="${provider}"]`).click();
+    await expect(page.getByRole("heading", { name: `${provider} sign-in` })).toBeVisible();
+    await untouched(`${provider} sign-in`);
+  }
+
+  await page.goto("/?reason=signin");
+  await metamask.click();
+  await expect.poll(() => seen.scriptLoads.length, { timeout: 15_000 }).toBe(1);
+  await page.clock.runFor(1_000);
+  await expect(page).toHaveURL(/\/signed-in$/, { timeout: 15_000 });
+  expect(seen.scriptLoads).toEqual(["https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit"]);
+  expect(seen.challengeBodies).toEqual([{ address }]);
+});
+
+test("wallet sign-in sends a Turnstile token when the button asks for one", async ({ page }) => {
+  const address = "0x3333333333333333333333333333333333333333";
+  const fakeTurnstile = `
+    window.turnstile = {
+      render(box, options) {
+        if (options.sitekey !== "test-site-key" || options.action !== "wallet-signup") {
+          throw new Error("rendered with the wrong site key or action");
+        }
+        setTimeout(() => options.callback("test-turnstile-token"), 0);
+        return "widget-1";
+      },
+      remove(id) { window.__turnstileRemoved = id; },
+    };`;
+  const seen = await walletWithHumanCheck(page, address, fakeTurnstile);
+  expect(seen.scriptLoads).toEqual([]);
+  await page.getByRole("button", { name: /MetaMask/ }).click();
+
+  await expect(page).toHaveURL(/\/signed-in$/);
+  expect(seen.scriptLoads).toEqual(["https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit"]);
+  // The challenge carries only the address; the token goes with the signed verify.
+  expect(seen.challengeBodies).toEqual([{ address }]);
+  expect(seen.verifyBodies).toEqual([
+    { address, signature: "0xsigned", nonce: "wallet-nonce", turnstile_token: "test-turnstile-token" },
+  ]);
+});
+
+test("a blocked Turnstile script never stops a wallet sign-in", async ({ page }) => {
+  // The server checks the token only when a sign-in would create an
+  // account; an existing one signs in without it.
+  const address = "0x4444444444444444444444444444444444444444";
+  const seen = await walletWithHumanCheck(page, address, null);
+  await page.getByRole("button", { name: /MetaMask/ }).click();
+
+  await expect(page).toHaveURL(/\/signed-in$/);
+  expect(seen.scriptLoads).toHaveLength(1);
+  expect(seen.verifyBodies).toEqual([{ address, signature: "0xsigned", nonce: "wallet-nonce" }]);
+});
+
+test("a failed Turnstile check sends no token", async ({ page }) => {
+  const address = "0x5555555555555555555555555555555555555555";
+  const failingTurnstile = `
+    window.turnstile = {
+      render(box, options) { setTimeout(() => options["error-callback"](), 0); return "widget-2"; },
+      remove() {},
+    };`;
+  const seen = await walletWithHumanCheck(page, address, failingTurnstile);
+  await page.getByRole("button", { name: /MetaMask/ }).click();
+
+  await expect(page).toHaveURL(/\/signed-in$/);
+  expect(seen.verifyBodies).toEqual([{ address, signature: "0xsigned", nonce: "wallet-nonce" }]);
+});
+
+test("a stalled Turnstile script holds a sign-in for at most ten seconds", async ({ page }) => {
+  test.setTimeout(30_000);
+  const address = "0x6666666666666666666666666666666666666666";
+  const seen = await walletWithHumanCheck(page, address, "stall");
+  const started = Date.now();
+  await page.getByRole("button", { name: /MetaMask/ }).click();
+
+  await expect(page).toHaveURL(/\/signed-in$/, { timeout: 20_000 });
+  const waited = Date.now() - started;
+  expect(waited).toBeGreaterThanOrEqual(9_000);
+  expect(waited).toBeLessThan(20_000);
+  expect(seen.verifyBodies).toEqual([{ address, signature: "0xsigned", nonce: "wallet-nonce" }]);
 });
 
 test("a first-time wallet is told why it cannot create an account", async ({ page }) => {
@@ -282,18 +495,19 @@ test("homepage exposes confidentiality, free-start, migration and open-source cl
   ).toBeVisible();
 });
 
-test("homepage press section leads with VentureBeat and links every story", async ({ page }) => {
+test("homepage press section leads with Bloomberg and links every story", async ({ page }) => {
   await page.goto("/");
 
   const press = page.locator("#press");
+  await expect(press).not.toContainText("Our catalog:");
   await expect(press).toBeVisible();
   await expect(press.getByRole("heading", { name: "In the press" })).toBeVisible();
   await expect(press.getByRole("link", { name: "Read the story" })).toHaveAttribute(
     "href",
-    /^https:\/\/venturebeat\.com\//,
+    /^https:\/\/www\.bloomberg\.com\//,
   );
   for (const href of [
-    "https://www.axios.com/2026/08/25/routing-is-coming-for-the-frontier-ai-labs",
+    "https://venturebeat.com/technology/trustedrouter-launches-three-new-encrypted-fusion-models-that-combine-multiple-llms-including-one-exclusively-with-u-s-model-providers",
     "https://semafor.com/article/10/16/2026/openrouter-challenger-closes-seed-round",
     "https://www.theinformation.com/newsletters/the-briefing/anthropic-miss-peak-ipo-moment/",
   ]) {
@@ -381,7 +595,7 @@ test("model picker applies privacy to exact provider routes", async ({ page }) =
   await expect(picker.locator(".model-card", { hasText: "DeepSeek V4 Pro" })).toHaveCount(0);
   const routeLabels = await picker.locator(".provider-route").allTextContents();
   expect(routeLabels.length).toBeGreaterThan(0);
-  expect(routeLabels.every((label) => /· (TEE|Trusted)$/.test(label))).toBe(true);
+  expect(routeLabels.every((label) => /· (Verified|Trusted)$/.test(label))).toBe(true);
 
   await picker.locator("#privacy").selectOption("4");
   await expect(picker.locator(".route-recommendation code").first()).toHaveText(
@@ -390,7 +604,7 @@ test("model picker applies privacy to exact provider routes", async ({ page }) =
   const trustedRouteLabels = await picker.locator(".provider-route").allTextContents();
   expect(trustedRouteLabels.length).toBeGreaterThan(0);
   expect(trustedRouteLabels.every((label) =>
-    /^(Tinfoil|Privatemode|Maple) · .* · Trusted$/.test(label),
+    /^(Tinfoil|Privatemode) · .* · Trusted$/.test(label),
   )).toBe(true);
 
   await picker.locator("#privacy").selectOption("2");
@@ -427,16 +641,17 @@ test("model picker keeps catalog claims stable and evaluated and matching counts
       catalog_model_count: 466,
       catalog_provider_count: 84,
       catalog_route_count: 1722,
+      catalog_breadth_label: "700+ model and routing IDs",
       evaluated_model_count: 37,
     });
     await route.fulfill({ json: payload });
   });
   await page.goto("/static/choose-app.html");
-  await expect(page.locator("#liveCount")).toHaveText("600+");
+  await expect(page.locator("#liveCount")).toHaveText("700+ model and routing IDs");
   await expect(page.locator("#providerCount")).toHaveText("100+");
   await expect(page.locator("#evaluatedCount")).toHaveText("37");
   await expect(page.locator("#loadText")).toHaveText(
-    "37 independently scored models matched against a catalog of 600+ models across 100+ providers.",
+    "37 independently scored models matched against 700+ model and routing IDs across 100+ providers.",
   );
   await page.getByRole("button", { name: /Simple/ }).click();
   await page.getByRole("button", { name: /Any/ }).click();

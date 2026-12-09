@@ -42,6 +42,7 @@ from trusted_router.config import Settings, parse_settlement_inbound_tokens
 from trusted_router.domains import (
     control_domain_for_hostname,
     is_status_hostname,
+    is_trust_hostname,
     is_www_hostname,
     request_hostname,
 )
@@ -58,6 +59,7 @@ from trusted_router.request_limits import (
     rate_limit_headers,
 )
 from trusted_router.security import constant_time_equal
+from trusted_router.services import turnstile
 from trusted_router.spend_windows import (
     SPEND_WINDOW_DECISION_STATE,
     KeyWindowLimitDecision,
@@ -118,6 +120,31 @@ STATUS_HOST_EXACT_PATHS = frozenset(
     }
 )
 STATUS_HOST_PATH_PREFIXES = ("/static/", "/status/")
+# The trust host serves the trust page, its release records, and what that
+# page itself loads: assets, the status badge, the header model picker and
+# analytics. Everything else, sign-in included, belongs to the apex: control
+# accepts OAuth and wallet sign-in only for an apex origin, so on the trust
+# host those answered 400 and 403, and the marketing site was duplicated.
+TRUST_HOST_EXACT_PATHS = frozenset(
+    {
+        "/",
+        "/analytics/events",
+        "/favicon.ico",
+        "/health",
+        "/healthz",
+        "/og.png",
+        "/ready",
+        "/robots.txt",
+        "/status.json",
+        "/trust",
+        "/v1/analytics/events",
+        "/v1/health",
+        "/v1/healthz",
+        "/v1/models/picker",
+        "/v1/ready",
+    }
+)
+TRUST_HOST_PATH_PREFIXES = ("/static/", "/trust/")
 COOKIE_FREE_PUBLIC_ANALYTICS_PATHS = frozenset(
     {
         "/leaderboard",
@@ -237,6 +264,8 @@ def register_http_middleware(app: FastAPI, settings: Settings) -> None:
         crawlers discover the entire marketing site under the status host.
         Redirecting those escaped paths prevents duplicate pages and
         status-host 404s without changing the status API or static assets.
+        The trust hostname gets the same treatment, which also sends its
+        sign-in links to the apex, the only origin control signs in for.
         """
         hostname = request_hostname(request)
         path = request.url.path
@@ -246,6 +275,11 @@ def register_http_middleware(app: FastAPI, settings: Settings) -> None:
                 status_code=308,
             )
         if is_status_hostname(settings, hostname) and not _status_host_path(path):
+            return RedirectResponse(
+                url=_apex_public_url(settings, request, hostname),
+                status_code=308,
+            )
+        if is_trust_hostname(settings, hostname) and not _trust_host_path(path):
             return RedirectResponse(
                 url=_apex_public_url(settings, request, hostname),
                 status_code=308,
@@ -367,6 +401,12 @@ def register_http_middleware(app: FastAPI, settings: Settings) -> None:
             return limited
         return await call_next(request)
 
+    # The sign-in modal is on every public page. Where its MetaMask button
+    # runs the wallet handshake on this origin, the challenge may ask for a
+    # Turnstile check, so the policy allows that one origin (when, see
+    # services/turnstile.py). Nothing loads unless a challenge asks.
+    wallet_signup_origins = turnstile.wallet_signin_page_origins(settings)
+
     @app.middleware("http")
     async def security_headers_middleware(
         request: Request,
@@ -416,16 +456,17 @@ def register_http_middleware(app: FastAPI, settings: Settings) -> None:
             # was exercised. Report-only lets real traffic prove those paths
             # before a blocked script can break a money path. Flip this to
             # "content-security-policy" once the violation reports are clean.
-            response.headers.setdefault(
-                "content-security-policy-report-only",
-                content_security_policy(nonce),
-            )
+            for header in CSP_HEADER_NAMES:
+                response.headers.setdefault(
+                    header, content_security_policy(nonce, extra_origins=wallet_signup_origins),
+                )
         return response
 
     # Registered last, therefore outermost in Starlette. It never rejects or
     # admits a request itself: the source limiter still counts framing errors.
     # It only prevents early auth/rate/read-only/404 responses from leaving an
-    # unread request body on a reusable HTTP/1 backend connection.
+    # unread request body on a reusable HTTP/1 backend connection, or from being
+    # lost to the reset that closing over one sends.
     app.add_middleware(UnreadRequestBodyCloseMiddleware)
 
 
@@ -446,6 +487,12 @@ def current_csp_nonce() -> str:
     return _CSP_NONCE.get()
 
 
+#: The header(s) every HTML response carries the policy in: report-only for
+#: now (see security_headers_middleware). A route that extends the policy for
+#: one page writes the same names, read from here at request time, so moving
+#: to an enforcing header cannot leave such a page without its origins.
+CSP_HEADER_NAMES: tuple[str, ...] = ("content-security-policy-report-only",)
+
 #: The policy the site would have to satisfy before CSP can be enforced.
 #: Chat libraries are served from 'self'. The credits page also uses Adyen.
 CSP_SCRIPT_ORIGINS = (
@@ -454,8 +501,17 @@ CSP_SCRIPT_ORIGINS = (
 )
 
 
-def content_security_policy(nonce: str) -> str:
+def content_security_policy(nonce: str, *, extra_origins: tuple[str, ...] = ()) -> str:
     """Build the policy for one request.
+
+    ``extra_origins`` join script-src and frame-src. A route that renders a
+    third-party widget sets this header itself (the middleware below only
+    fills it in when absent), so the origin is allowed on that page and
+    nowhere else; the Turnstile check on the email form is one such page
+    (services/turnstile.py). The other is the wallet sign-up check: its
+    button is in the sign-in modal on every public page, so where that
+    button runs the wallet handshake the middleware adds the Turnstile origin
+    to every HTML response.
 
     ``script-src`` carries a nonce, which makes browsers IGNORE any
     ``'unsafe-inline'`` there -- that is the whole point, and why every inline
@@ -467,17 +523,18 @@ def content_security_policy(nonce: str) -> str:
     change with no security payoff next to script-src, so it is not bundled
     here. Said plainly rather than left looking like an oversight.
     """
+    extra = "".join(f" {origin}" for origin in extra_origins)
     return "; ".join(
         (
             "default-src 'self'",
-            f"script-src 'self' 'nonce-{nonce}' " + " ".join(CSP_SCRIPT_ORIGINS),
+            f"script-src 'self' 'nonce-{nonce}' " + " ".join(CSP_SCRIPT_ORIGINS) + extra,
             "style-src 'self' 'unsafe-inline'",
             "img-src 'self' data: https:",
             "font-src 'self' data:",
             "connect-src 'self' https://api.trustedrouter.com "
             "https://trust.trustedrouter.com https://status.trustedrouter.com",
             "frame-src 'self' https://checkoutshopper-live.cdn.adyen.com "
-            "https://checkoutshopper-test.cdn.adyen.com",
+            "https://checkoutshopper-test.cdn.adyen.com" + extra,
             "frame-ancestors 'self'",
             "base-uri 'self'",
             "form-action 'self'",
@@ -488,6 +545,10 @@ def content_security_policy(nonce: str) -> str:
 
 def _status_host_path(path: str) -> bool:
     return path in STATUS_HOST_EXACT_PATHS or path.startswith(STATUS_HOST_PATH_PREFIXES)
+
+
+def _trust_host_path(path: str) -> bool:
+    return path in TRUST_HOST_EXACT_PATHS or path.startswith(TRUST_HOST_PATH_PREFIXES)
 
 
 def _internal_auth_before_body(

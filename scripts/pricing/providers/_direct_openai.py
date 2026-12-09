@@ -11,16 +11,20 @@ from typing import Any
 from scripts.pricing.base import (
     ModelPrice,
     ProviderPricingResult,
-    fetch_json,
     validate,
+)
+from scripts.pricing.base import (
+    fetch_catalog_json as fetch_json,
 )
 from scripts.pricing.manifest import (
     apply_canary_results,
+    hourly_canary_window,
     models_requiring_canary,
     write_discovered_chat_manifest,
 )
 from scripts.pricing.model_ids import mapped_or_canonical_model_id
 from scripts.pricing.openai_catalog import (
+    ProviderCanaryRateLimited,
     discover_available_priced_chat_catalog,
     discover_openai_chat_catalog,
     probe_openai_chat,
@@ -71,9 +75,13 @@ class DirectOpenAIProviderSpec:
     # providers. A fresh price removes this hold, but still requires a canary.
     reviewed_unpriced_model_ids: frozenset[str] = frozenset()
     canary_max_tokens: int = 16
+    canary_model_max_tokens: dict[str, int] = field(default_factory=dict)
     canary_expected_content: str | None = None
     canary_require_usage: bool = False
     canary_require_message: bool = False
+    canary_require_model_match: bool = False
+    canary_batch_limit: int | None = None
+    canary_require_visible_content: bool = False
     canary_endpoint_path: str = "/chat/completions"
     canary_extra_body: dict[str, Any] = field(default_factory=dict)
     canary_prompt: str = "Reply PONG"
@@ -239,25 +247,41 @@ class DirectOpenAIProvider:
                 - operator_holds.keys(),
                 failure_reason="price-unavailable",
             )
-        healthy = {
-            model_id
-            for model_id in checked
-            if probe_openai_chat(
-                base_url=self.spec.base_url,
-                api_key=api_key,
-                model=self.upstream_id_map[model_id],
-                max_tokens=self.spec.canary_max_tokens,
-                expected_content=self.spec.canary_expected_content,
-                require_usage=self.spec.canary_require_usage,
-                require_message=self.spec.canary_require_message,
-                endpoint_path=self.spec.canary_endpoint_path,
-                extra_body=self.spec.canary_extra_body,
-                prompt=self.spec.canary_prompt,
+        limit = self.spec.canary_batch_limit
+        scheduled = checked if limit is None else hourly_canary_window(checked, limit=limit)
+        attempted: set[str] = set()
+        healthy: set[str] = set()
+        for model_id in scheduled:
+            try:
+                passed = probe_openai_chat(
+                    base_url=self.spec.base_url,
+                    api_key=api_key,
+                    model=self.upstream_id_map[model_id],
+                    max_tokens=self.spec.canary_model_max_tokens.get(model_id, self.spec.canary_max_tokens),
+                    expected_content=self.spec.canary_expected_content,
+                    require_usage=self.spec.canary_require_usage,
+                    require_message=self.spec.canary_require_message,
+                    **({"require_model_match": True} if self.spec.canary_require_model_match else {}),
+                    **({"stop_on_rate_limit": True} if limit is not None else {}),
+                    **({"require_visible_content": True} if self.spec.canary_require_visible_content else {}),
+                    endpoint_path=self.spec.canary_endpoint_path,
+                    extra_body=self.spec.canary_extra_body,
+                    prompt=self.spec.canary_prompt,
+                )
+            except ProviderCanaryRateLimited:
+                break
+            attempted.add(model_id)
+            if passed:
+                healthy.add(model_id)
+        deferred = checked - attempted
+        if deferred:
+            apply_canary_results(
+                discovered, checked_model_ids=deferred, healthy_model_ids=(),
+                failure_reason="awaiting-canary",
             )
-        }
         apply_canary_results(
             discovered,
-            checked_model_ids=checked,
+            checked_model_ids=attempted,
             healthy_model_ids=healthy,
         )
         for model_id, reason in operator_holds.items():
@@ -278,13 +302,17 @@ class DirectOpenAIProvider:
             fetched_url=self.spec.pricing_source_url or catalog_url,
             notes=[
                 f"discovered {len(prices)} priced chat models",
-                f"canaried {len(checked)} new or unhealthy routes; {len(healthy)} passed",
+                f"canaried {len(attempted)} new or unhealthy routes; {len(healthy)} passed",
+                *([f"{len(deferred)} candidates remain held pending a canary"] if deferred else []),
             ],
         )
         self._fetched = True
         return result
 
-    def write_provider_manifest(self, result: ProviderPricingResult) -> list[str]:
+    def write_provider_manifest(
+        self, result: ProviderPricingResult, *, pricing_source_url: str | None = None,
+        qualified_fixed_image_prices: dict[str, dict[str, int]] | None = None,
+    ) -> list[str]:
         if not self._fetched:
             raise RuntimeError(f"{self.spec.slug}: fetch must succeed before writing manifest")
         return write_discovered_chat_manifest(
@@ -292,7 +320,8 @@ class DirectOpenAIProvider:
             manifest_path=self.manifest_path,
             discovered_rows=self.discovered_rows,
             source_url=self.spec.catalog_url or f"{self.spec.base_url.rstrip('/')}/models",
-            pricing_source_url=self.spec.pricing_source_url,
+            pricing_source_url=pricing_source_url or self.spec.pricing_source_url,
             operator_hold_reasons=self._operator_holds(result.prices),
             confirmed_disabled_ids=self.spec.confirmed_disabled_model_ids,
+            qualified_fixed_image_prices=qualified_fixed_image_prices,
         )

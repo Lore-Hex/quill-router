@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -191,6 +191,8 @@ def write_discovered_chat_manifest(
     operator_hold_reasons: dict[str, str] | None = None,
     confirmed_disabled_ids: Collection[str] = (),
     hold_tier_removal: bool = False,
+    qualified_fixed_image_prices: dict[str, dict[str, int]] | None = None,
+    prepare_rows: Callable[[list[Any]], None] | None = None,
 ) -> list[str]:
     """Rebuild a chat-provider manifest from a fresh provider catalog.
 
@@ -312,7 +314,12 @@ def write_discovered_chat_manifest(
             row.pop("output_token_price_per_m", None)
             row.pop("cached_input_token_price_per_m", None)
             row.pop("price_tiers", None)
-            if request_billed_speech_price_is_valid(discovered) or request_billed_transcription_price_is_valid(discovered):
+            fixed_image = (qualified_fixed_image_prices or {}).get(model_id)
+            if (fixed_image and discovered.get("model_type") == "image" and discovered.get("endpoints") == ["images"]
+                    and discovered.get("fixed_output_price_microdollars") == fixed_image
+                    and all(type(v) is int and v > 0 for v in fixed_image.values())):
+                request_priced_ids.add(model_id)
+            elif request_billed_speech_price_is_valid(discovered) or request_billed_transcription_price_is_valid(discovered):
                 request_priced_ids.add(model_id)
             elif (
                 row.get("routable") is not False
@@ -328,6 +335,8 @@ def write_discovered_chat_manifest(
         priced_ids=set(result.prices) | request_priced_ids,
         source=result.source,
     )
+    if prepare_rows is not None:
+        prepare_rows(rebuilt)
     # Discovery and tombstone recovery never have authority to clear an
     # operator safety hold. Apply these at the final manifest boundary so a
     # delist/relist cycle cannot accidentally publish a held route.
@@ -443,8 +452,25 @@ def models_requiring_canary(
         for model_id in discovered_model_ids
         if model_id not in existing
         or existing[model_id].get("routable_reason")
-        in {failure_reason, "delisted-upstream", "awaiting-price"}
+        in {failure_reason, "delisted-upstream", "awaiting-price", "awaiting-canary"}
     )
+
+
+def hourly_canary_window(
+    model_ids: Collection[str], *, limit: int, now: datetime | None = None,
+) -> tuple[str, ...]:
+    """Bound paid probes and rotate the first probe too, in case of account throttling."""
+    ordered = sorted(set(model_ids), key=lambda key: (hashlib.sha256(key.encode()).digest(), key))
+    if not ordered or limit <= 0:
+        return ()
+    hour = int((now or datetime.now(UTC)).timestamp() // 3600)
+    # Even a 429 on the first probe must not strand a fixed first model.
+    size = min(limit, len(ordered))
+    # Interleave blocks; each full sweep also rotates which model leads a block.
+    blocks = (len(ordered) + size - 1) // size
+    sweep, block = divmod(hour, blocks)
+    start = (block * size + sweep) % len(ordered)
+    return tuple((ordered + ordered)[start:start + size])
 
 
 def routable_models_to_recheck(

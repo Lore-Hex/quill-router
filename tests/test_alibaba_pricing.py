@@ -70,6 +70,23 @@ def test_deepseek_v4_flash_family_uses_published_ga_price() -> None:
         assert price.tiers[0].prompt_cached_micro_per_m == 28_000
 
 
+def test_qwen4_35b_exact_frankfurt_sku_and_prepaid_markup(monkeypatch, tmp_path) -> None:
+    from tests.pinned_manifests import serve_committed_route
+
+    price = alibaba._price("qwen4-35b-a3b")
+    assert price is not None
+    assert (price.prompt_micro_per_m, price.completion_micro_per_m,
+            price.tiers[0].prompt_cached_micro_per_m) == (57_000, 339_000, 3_000)
+    assert alibaba._price("qwen4-35b-a3b-preview") is None
+    key = "qwen/qwen4-35b-a3b@alibaba/prepaid"
+    serve_committed_route(monkeypatch, tmp_path, key)
+    route = MODEL_ENDPOINTS[key]
+    assert route.upstream_id == "qwen4-35b-a3b"
+    tier, = route.price_tiers
+    assert (tier.prompt_price_microdollars_per_million_tokens, tier.completion_price_microdollars_per_million_tokens,
+            tier.prompt_cached_price_microdollars_per_million_tokens) == (60_135, 357_645, 10_000)
+
+
 def test_qwen4_max_price_is_for_the_exact_frankfurt_sku() -> None:
     price = alibaba._price("qwen4-max")
     assert price is not None
@@ -305,6 +322,10 @@ def test_unknown_live_model_is_discovered_but_held_until_priced(
                     "data": [
                         *_expected_model_rows(),
                         {"id": "new-frontier-model", "created": 9},
+                        {"id": "qwen-image-3.0", "created": 9},
+                        {"id": "qwen-image-3.0-pro", "created": 9},
+                        {"id": "qwen-image-2.1-pro", "created": 9},
+                        {"id": "qwen-image-2.1-turbo", "created": 9},
                     ]
                 }
             )
@@ -324,6 +345,14 @@ def test_unknown_live_model_is_discovered_but_held_until_priced(
     assert unresolved["unresolved_since"]
     assert "input_token_price_per_m" not in unresolved
     assert "output_token_price_per_m" not in unresolved
+    for mid, price in {"qwen/qwen-image-3": 24754, "qwen/qwen-image-3-pro": 34380,
+                       "qwen/qwen-image-2.1-pro": 35333}.items():
+        image = by_id[mid]
+        assert image.get("routable", True)
+        assert image["model_type"] == "image" and image["endpoints"] == ["images"]
+        assert image["fixed_output_price_microdollars"] == {"1k": price}
+        assert mid not in result.prices  # Never publish as token-priced chat.
+    assert by_id["qwen/qwen-image-2.1-turbo"]["routable"] is False
 
 
 def test_alibaba_is_wired_to_hourly_refresh() -> None:

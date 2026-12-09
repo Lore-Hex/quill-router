@@ -52,7 +52,7 @@ def provider_og_facts(provider_slug: str) -> ProviderOgFacts:
         route_mode = "Catalog profile"
 
     if provider_confidential_inference(provider, prepaid=True):
-        privacy = "Confidential + ZDR"
+        privacy = "Verified"
     elif provider.provider_zero_data_retention:
         privacy = "Zero retention"
     elif provider.prepaid_zero_data_retention:

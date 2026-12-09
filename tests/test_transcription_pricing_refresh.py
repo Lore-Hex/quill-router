@@ -6,6 +6,8 @@ import pytest
 import requests
 
 from scripts.pricing import transcription
+from trusted_router.media_discovery import media_discovery
+from trusted_router.pricing import customer_fixed_price_microdollars
 
 
 @pytest.fixture
@@ -19,8 +21,26 @@ def sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         transcription.ECB_FX_URL: '<Envelope><Cube><Cube time="2026-10-30"><Cube currency="USD" rate="1.1"/></Cube></Cube></Envelope>',
     }
     for spec in transcription.TRANSCRIPTION_MODELS.values():
-        if spec.provider == "openai":
+        if spec.id == "openai/gpt-transcribe":
+            pages[spec.pricing_source] = "gpt-transcribe Transcription audio duration Per minute Price $0.0045"
+        elif spec.provider == "openai":
             pages[spec.pricing_source] = "Transcription Cost / minute $0.0065"
+        elif spec.provider == "together":
+            pages[spec.pricing_source] = "| NVIDIA | Speech-to-Text | Parakeet | nvidia/parakeet-tdt-0.6b-v3 | $0.0015 per audio min (standard), $0.0035 per audio min (realtime) |"
+        elif spec.provider == "elevenlabs":
+            pages[spec.pricing_source] = "".join(f"<div><h3>{name}</h3>Speech to Text $0.20 Price per hour</div>" for name in ("Scribe v2", "Scribe v2 Medical"))
+        elif spec.provider == "deepinfra":
+            pages[spec.pricing_source] = json.dumps([
+                {"model_name": native, "type": "automatic-speech-recognition",
+                 "pricing": {"type": "input_length", "cents_per_input_sec": cents}}
+                for native, cents in (("Qwen/Qwen3-ASR-0.6B", 0.000333), ("Qwen/Qwen3-ASR-1.7B", 0.00075),
+                                      ("nvidia/Nemotron-3.5-ASR-Streaming-Multilingual-0.6b", 0.000333),
+                                      ("nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B", 0.00333333))
+            ])
+        elif spec.upstream_id in {"voxtral-mini-transcribe-3", "voxtral-small-transcribe-3"}:
+            pages[spec.pricing_source] = """<table><tr><th>Model</th><th>Input</th><th>Cached input</th><th>Output</th></tr>
+            <tr><td>Voxtral Mini Transcribe 3</td><td>$0.0035 /Min</td><td>-</td><td>-</td></tr>
+            <tr><td>Voxtral Small Transcribe 3</td><td>$0.004 /Min</td><td>-</td><td>-</td></tr></table>"""
         elif spec.provider == "mistral":
             pages[spec.pricing_source] = "voxtral-mini-2602 $0.003 /Min"
         elif spec.provider == "privatemode":
@@ -57,7 +77,37 @@ def url(model):
     return transcription.TRANSCRIPTION_MODELS[model].pricing_source
 
 
+def test_gpt_transcribe_seconds_and_exact_native_tariff(sources):
+    spec = transcription.TRANSCRIPTION_MODELS["openai/gpt-transcribe"]
+    raw = sources[1][spec.pricing_source]
+    assert transcription.parse_price(spec.id, raw) == 4500
+    for wrong in (raw + " " + raw, raw.replace("Per minute", "Per hour"), raw.replace("gpt-transcribe", "another model")):
+        with pytest.raises(ValueError):
+            transcription.parse_price(spec.id, wrong)
+    assert spec.basic_batch and spec.pricing == {"input_audio_minute": "0.004748"}
+    assert [spec.quote(ms) for ms in (2440, 3000, 3001, 3750)] == [238, 238, 317, 317]
+    discovery = media_discovery(spec.id, [], spec.pricing)
+    assert discovery is not None
+    assert set(discovery["parameters"]) == {"file", "input_audio", "response_format"}
+
+
+@pytest.mark.parametrize("model,minute", [
+    ("nvidia/parakeet-tdt-0.6b-v3", 1500), ("elevenlabs/scribe-v2", 3333), ("elevenlabs/scribe-v2-medical", 3333),
+])
+def test_batch_tariff_excludes_live_and_paid_extras(sources, model, minute):
+    _, pages, _ = sources
+    spec = transcription.TRANSCRIPTION_MODELS[model]
+    raw = pages[spec.pricing_source]
+    assert transcription.parse_price(model, raw) == minute
+    assert spec.response_formats == ("json",)
+    assert spec.quote(60_000) == customer_fixed_price_microdollars(minute)
+    assert spec.quote(3_457) == (4 * customer_fixed_price_microdollars(minute) + 59) // 60
+    with pytest.raises(ValueError):
+        transcription.parse_price(model, raw.replace("(standard)", "(realtime)").replace("Price per hour", "Price per minute"))
+
+
 MISTRAL_DEPRECATED_MODELS = Path(__file__).parent / "fixtures/pricing/mistral_deprecated_models_2026-11-07.html"
+MISTRAL_DEPRECATED_MODELS_HEADED = Path(__file__).parent / "fixtures/pricing/mistral_deprecated_models_2026-11-28.html"
 # Reduced from Mistral's official 26.02 model page on 2026-11-01: the
 # deprecated model's price is absent, not its successor's tariff.
 MISTRAL_DEPRECATED_PAGE = """<h1>Voxtral Mini Transcribe 2</h1>
@@ -65,14 +115,17 @@ MISTRAL_DEPRECATED_PAGE = """<h1>Voxtral Mini Transcribe 2</h1>
     <a href="/models/voxtral-mini-transcribe-3-0">Voxtral Mini Transcribe 3</a>"""
 
 
-def test_deprecated_tariff_is_kept_while_mistral_schedules_retirement(sources, capsys, monkeypatch):
+@pytest.mark.parametrize("lifecycle", [MISTRAL_DEPRECATED_MODELS, MISTRAL_DEPRECATED_MODELS_HEADED], ids=["legacy", "headed"])
+def test_deprecated_tariff_is_kept_while_mistral_schedules_retirement(sources, capsys, monkeypatch, lifecycle):
     # Refresh run 42864346256 (2026-11-10) held all of Mistral for this page.
     # Mistral's models page deprecates voxtral-mini-2602 on 10/31/2026 and
     # retires it on 4/30/2027, the same treatment as Voxtral TTS 26.03.
     path, pages, _ = sources
     previous = json.loads(path.read_text())
+    # Since 2026-11-28 the headed table lists "voxtral-mini-2602
+    # voxtral-mini-latest" in one API cell (runs 46198885213, 46199960467).
     pages[url("mistralai/voxtral-mini-2602")] = MISTRAL_DEPRECATED_PAGE
-    pages[transcription.MISTRAL_MODELS_URL] = MISTRAL_DEPRECATED_MODELS.read_text()
+    pages[transcription.MISTRAL_MODELS_URL] = lifecycle.read_text()
     monkeypatch.setattr(transcription, "_today", lambda: date(2026, 11, 10))
     assert transcription.refresh() == 0
     after = json.loads(path.read_text())
@@ -154,15 +207,17 @@ def test_fx_failure_holds_only_euro_source_and_redacts_transport_error(sources, 
     assert "secret-in-transport-url" not in output
 
 
-@pytest.mark.parametrize("count,expected", [(2, 0), (3, 1), (4, 1)])
-def test_strict_majority_source_failures_publish_nothing(sources, count, expected, capsys):
+@pytest.mark.parametrize("majority", [False, True])
+def test_strict_majority_source_failures_publish_nothing(sources, majority, capsys):
     path, pages, _ = sources
     previous = path.read_bytes()
-    models = ["openai/whisper-1", "mistralai/voxtral-mini-2602", "openai/whisper-large-v3-turbo", "openai/whisper-large-v3"]
-    for model in models[:count]:
-        pages[url(model)] = requests.Timeout("private transport data")
-    assert transcription.refresh() == expected
-    if expected:
+    providers = sorted({spec.provider for spec in transcription.TRANSCRIPTION_MODELS.values()})
+    failing = set(providers[:len(providers) // 2 + int(majority)])
+    for spec in transcription.TRANSCRIPTION_MODELS.values():
+        if spec.provider in failing:
+            pages[spec.pricing_source] = requests.Timeout("private transport data")
+    assert transcription.refresh() == int(majority)
+    if majority:
         assert path.read_bytes() == previous
         assert "nothing published" in capsys.readouterr().out
 
@@ -171,6 +226,18 @@ def test_all_sources_refresh_and_update_checked_date(sources):
     path, _, _ = sources
     assert transcription.refresh() == 0
     assert json.loads(path.read_text())["checked_on"] == datetime.now(UTC).date().isoformat()
+
+
+def test_native_audio_tariff_rejects_duplicate_or_wrong_unit(sources):
+    _, pages, _ = sources
+    model = "qwen/qwen3-asr-0.6b"
+    rows = json.loads(pages[url(model)])
+    assert transcription.parse_price(model, json.dumps(rows)) == 200
+    with pytest.raises(ValueError):
+        transcription.parse_price(model, json.dumps(rows + [rows[0]]))
+    rows[0]["pricing"]["type"] = "tokens"
+    with pytest.raises(ValueError):
+        transcription.parse_price(model, json.dumps(rows))
 
 
 def test_workflow_reports_transcription_holds_and_preserves_pipefail():

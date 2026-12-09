@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
 import re
 from copy import deepcopy
 from pathlib import Path
@@ -64,6 +65,22 @@ def test_terraform_routes_every_public_path_the_renderer_routes() -> None:
 
 
 BASE_COMMIT = "5f6d67c3b0f42aa5081237669c08cc0af11f341e"
+
+
+def test_terraform_font_paths_survive_a_service_deploy() -> None:
+    module = _module()
+    paths = [f"/static/fonts/pelikan-v1/{f}" for f in json.loads((ROOT / "infra/pelikan-v1.json").read_text())]
+    assert len(paths) == 8 and all(p.endswith(".woff2") for p in paths)
+    rule = {"paths": paths, "service": BASE_LINK.replace("backendServices", "backendBuckets") + "licensed-webfonts"}
+    live = _render(module)
+    assert rule not in live["pathMatchers"][0]["pathRules"]
+    live["pathMatchers"][0]["pathRules"].append(rule)
+    assert rule in _render(module, live)["pathMatchers"][0]["pathRules"]
+    rule["paths"] = paths + ["/static/fonts/pelikan-v1/*"]
+    with pytest.raises(ValueError, match="unexpected licensed font route"):
+        _render(module, live)
+
+
 # Exact bytes from BASE_COMMIT; .txt keeps frozen code out of lint/collection.
 BASE_FIXTURES = {
     "scripts/deploy/service_surface_url_map.py": (
@@ -253,6 +270,9 @@ def test_disabled_renderer_differential_against_base(
     assert "/earnings" not in expected_control["paths"]
     index = expected_control["paths"].index("/user-models/*") + 1
     expected_control["paths"][index:index] = ["/earnings", "/earnings/*"]
+    assert "/pool/orders" not in expected_control["paths"]
+    index = expected_control["paths"].index("/payouts/*") + 1
+    expected_control["paths"][index:index] = ["/pool/orders"]
     assert not {"/requests", "/requests/*"} & set(expected_control["paths"])
     index = expected_control["paths"].index("/activity") + 1
     expected_control["paths"][index:index] = ["/requests", "/requests/*"]
@@ -350,3 +370,25 @@ def test_rerank_catalog_routes_to_public_and_post_stays_control() -> None:
         assert _resolve_backend(rendered, "trustedrouter.com", path) == CONTROL
     assert any("/v1/rerank/models" in rule
                for rule in _terraform_rule_paths("trusted-router-public-backend"))
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_pool_orders_aliases_route_to_control_in_both_renderers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool,
+) -> None:
+    from tests.test_internal_surface_edge import _resolve_backend
+
+    module = _module()
+    _switch(module, tmp_path, monkeypatch, enabled)
+    rendered = _render(module, internal="internal-backend", gateway="gateway-backend")
+    for prefix in ("", "/v1"):
+        path = prefix + "/pool/orders"
+        assert _resolve_backend(rendered, "trustedrouter.com", path) == CONTROL
+    # Only the orders list goes to the control service. "/pool" itself and
+    # anything else under it stay where an unlisted path goes.
+    unlisted = _resolve_backend(rendered, "trustedrouter.com", "/no-such-page")
+    assert unlisted != CONTROL
+    for path in ("/pool", "/pool/", "/pool/other", "/pool/orders/x"):
+        assert _resolve_backend(rendered, "trustedrouter.com", path) == unlisted
+    assert any({"/pool/orders", "/v1", "/v1/*"} <= rule
+               for rule in _terraform_rule_paths("trusted-router-control-backend"))

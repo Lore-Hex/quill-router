@@ -312,6 +312,7 @@ class FakeSpannerDatabase:
         self.stage_d_policy_watermark_versions: dict[str, int] = {}
         # Metadata-only typed generation records and durable ClickHouse handoff.
         self.generation_records: dict[str, dict] = {}
+        self.generation_record_versions: dict[str, int] = {}
         self.operational_analytics_outbox: list[dict] = []
         self.analytics_outbox: list[dict] = []
         # tr_settle_outbox: PK (authorization_id, intent_kind) -> {column: value}.
@@ -478,6 +479,8 @@ class FakeSpannerDatabase:
                         key[1],
                         0,
                     )
+                elif isinstance(key, tuple) and len(key) == 2 and key[0] == "generation_record":
+                    current_version = self.generation_record_versions.get(key[1], 0)
                 else:
                     current = self.rows.get(key)
                     current_version = current.version if current is not None else 0
@@ -551,6 +554,7 @@ class FakeSpannerDatabase:
                 elif op[0] in ("insert_generation", "upsert_generation"):
                     _, generation_id, record = op
                     self.generation_records[generation_id] = record
+                    self.generation_record_versions[generation_id] = new_version
                 elif op[0] == "insert_operational_analytics_outbox":
                     self.operational_analytics_outbox.append(dict(op[1]))
                 elif op[0] == "insert_analytics_outbox":
@@ -811,6 +815,16 @@ class _FakeTransaction:
             ("stage_d_policy", plane),
             self.db.stage_d_policy_watermark_versions.get(plane, 0),
             self.db.stage_d_policy_watermarks.get(plane),
+        )
+
+    def _generation_record_current(self, generation_id: str) -> dict | None:
+        for op in reversed(self.pending_writes):
+            if op[0] in ("insert_generation", "upsert_generation") and op[1] == generation_id:
+                return dict(op[2])
+        return self._pinned_read(
+            ("generation_record", generation_id),
+            self.db.generation_record_versions.get(generation_id, 0),
+            self.db.generation_records.get(generation_id),
         )
 
     def _typed_pks(self, table: str) -> list[tuple]:
@@ -1571,6 +1585,26 @@ class _FakeTransaction:
             if self._typed_current("tr_credit_movement", pk) is not None:
                 if sql.startswith("INSERT OR IGNORE"):
                     return 0
+                # A concurrent writer can commit the marker and movement after
+                # our absent marker read. Real Spanner aborts that stale
+                # read-write transaction. Keep genuine duplicate inserts as
+                # AlreadyExists on a fresh read (or within the same txn).
+                in_pending = any(
+                    op[0] == "insert_typed_dml"
+                    and op[1] == "tr_credit_movement"
+                    and op[2] == pk
+                    for op in self.pending_writes
+                )
+                marker = ("stripe_event", p["movement_id"])
+                current = self.db.rows.get(marker)
+                if (
+                    not in_pending
+                    and pk in self.db.typed.get("tr_credit_movement", {})
+                    and marker in self.read_versions
+                    and current is not None
+                    and self.read_versions[marker] != current.version
+                ):
+                    raise FakeAborted()
                 raise FakeAlreadyExists(f"tr_credit_movement/{pk}")
             # Strict on purpose: created_at is NOT a commit-timestamp column,
             # so real Spanner requires a client TIMESTAMP param here. A writer
@@ -1956,8 +1990,25 @@ class _FakeTransaction:
             return 1
         if sql.startswith("INSERT INTO tr_generation"):
             generation_id = str(p["generation_id"])
-            if generation_id in self.db.generation_records:
+            if any(
+                op[0] in ("insert_generation", "upsert_generation") and op[1] == generation_id
+                for op in self.pending_writes
+            ):
                 raise FakeAlreadyExists(generation_id)
+            version_key = ("generation_record", generation_id)
+            if generation_id in self.db.generation_records:
+                if (
+                    version_key in self.read_versions
+                    and self.read_versions[version_key]
+                    != self.db.generation_record_versions.get(generation_id, 0)
+                ):
+                    raise FakeAborted()
+                raise FakeAlreadyExists(generation_id)
+            # A blind insert records no read: only a transaction that read the
+            # row first is validated at commit. Tests restore
+            # ``generation_records`` by name between runs, so an absent row can
+            # still have a version; a literal "absent is version 0" here would
+            # abort every later insert of that id.
             self.pending_writes.append(("insert_generation", generation_id, dict(p)))
             return 1
         if sql.startswith("INSERT OR UPDATE INTO tr_generation"):
@@ -2444,6 +2495,28 @@ class _FakeTransaction:
                     ("upsert_typed", table, *_with_emulator_resets(table, columns, value_tuple, existing))
                 )
 
+    def insert(
+        self, *, table: str, columns: tuple[str, ...], values: list[tuple]
+    ) -> None:
+        """An INSERT mutation on a typed table: new rows only. Real Spanner
+        fails the commit with ALREADY_EXISTS when a row is there; the fake
+        reads each row (recording its version, so a concurrent insert aborts
+        this transaction and the retry sees the row) and raises here."""
+        if self._did_dml:
+            raise RuntimeError("mutation after DML in the same transaction")
+        key_columns = _TYPED_PRIMARY_KEYS[table]
+        seen: set[tuple] = set()
+        for value in values:
+            record = dict(zip(columns, value, strict=True))
+            pk = tuple(record[column] for column in key_columns)
+            if pk in seen or self._typed_current(table, pk) is not None:
+                raise FakeAlreadyExists(f"{table}/{pk}")
+            seen.add(pk)
+        self._did_mutation = True
+        self.pending_writes.extend(
+            ("upsert_typed", table, columns, value) for value in values
+        )
+
     def update(
         self, *, table: str, columns: tuple[str, ...], values: list[tuple]
     ) -> None:
@@ -2517,16 +2590,23 @@ class _FakeSnapshot:
             # reviewed one-second budget. Money reads retain their 500 ms cap.
             runtime_stop = (sql == "SELECT body FROM tr_entities WHERE kind=@kind AND id=@id"
                             and params == {"kind": "async_settle_shadow_control_v2", "id": "stop-v2"})
-            assert 0 < rpc_options["timeout"] <= (1.0 if runtime_stop else 0.5)
+            # The health publisher's backlog read crosses the unresolved
+            # index's retained deletes and has its own reviewed 1.5 s budget.
+            backlog = rpc_options["request_options"].get("request_tag") == "tr_async_drain_backlog"
+            assert 0 < rpc_options["timeout"] <= (1.0 if runtime_stop else 1.5 if backlog else 0.5)
             assert rpc_options["retry"] is None
             options = dict(rpc_options["request_options"])
             tag = options.pop("request_tag", None)
             assert options == {"priority": "PRIORITY_LOW"}
             # The frozen billing oracle still issues untagged reads. New
-            # diagnostics may tag only these two fixed admission query shapes.
+            # diagnostics may tag only these three fixed query shapes.
             if tag is not None:
                 if sql.startswith("SELECT pending.n, pending.amount, trust.trust_tier"):
                     assert tag == "tr_async_admission"
+                elif tag == "tr_async_drain_backlog":
+                    assert sql == ("SELECT unresolved_at, actual_cost_micro, status FROM tr_settle_outbox"
+                                   "@{FORCE_INDEX=tr_settle_outbox_unresolved} "
+                                   "WHERE unresolved_at IS NOT NULL ORDER BY unresolved_at LIMIT @limit")
                 else:
                     assert sql == "SELECT body FROM tr_entities WHERE kind=@kind AND id=@id"
                     assert params == {"kind": "settle_drain_control", "id": "fleet-v1"}
@@ -2562,6 +2642,16 @@ class _FakeBatch:
         if exc_type is not None:
             return None
         with self.db._commit_lock:
+            inserted: set[tuple] = set()
+            for op in self.pending_writes:
+                if op[0] != "insert_typed":
+                    continue
+                _, table, columns, value_tuple = op
+                record = dict(zip(columns, value_tuple, strict=True))
+                pk = tuple(record[column] for column in _TYPED_PRIMARY_KEYS[table])
+                if (table, pk) in inserted or pk in self.db.typed.get(table, {}):
+                    raise FakeAlreadyExists(f"{table}/{pk}")
+                inserted.add((table, pk))
             self.db._global_version += 1
             new_version = self.db._global_version
             for op in self.pending_writes:
@@ -2576,7 +2666,7 @@ class _FakeBatch:
                     _, _table, kind, entity_id = op
                     self.db.rows.pop((kind, entity_id), None)
                     self.db.entity_kind_versions[kind] = new_version
-                elif op[0] == "upsert_typed":
+                elif op[0] in ("upsert_typed", "insert_typed"):
                     _, table, columns, value_tuple = op
                     _apply_upsert_typed(
                         self.db.typed,
@@ -2609,6 +2699,16 @@ class _FakeBatch:
                 self.pending_writes.append(
                     ("upsert_typed", table, *_with_emulator_resets(table, columns, value_tuple, existing))
                 )
+
+    def insert(
+        self, *, table: str, columns: tuple[str, ...], values: list[tuple]
+    ) -> None:
+        """An INSERT mutation on a typed table, checked at commit: a row
+        already there fails the whole batch with ALREADY_EXISTS."""
+        _TYPED_PRIMARY_KEYS[table]  # a typed table, or KeyError
+        self.pending_writes.extend(
+            ("insert_typed", table, tuple(columns), tuple(value)) for value in values
+        )
 
     def delete(self, table: str, keyset: _KeySet) -> None:
         for entry in keyset.keys:
@@ -3650,6 +3750,15 @@ def _execute_sql(
             _require_pred(sql, "boot_record.id=@boot_kid", "bounded boot primary key")
             boot = db.rows.get(("spend_lease_boot", params["boot_kid"]))
             result.append(boot.body if boot is not None else None)
+        else:
+            _require_pred(sql, "creator_record.kind='user'", "API-key-auth-context creator kind")
+            _require_pred(
+                sql,
+                "creator_record.id=JSON_VALUE(key_record.body, '$.creator_user_id')",
+                "API-key-auth-context creator join",
+            )
+            creator = db.rows.get(("user", json.loads(api_key.body).get("creator_user_id")))
+            result.append(creator.body if creator is not None else None)
         return [result]
 
     if (
@@ -3778,7 +3887,12 @@ def _execute_sql(
         )
         return [] if rec is None else [[rec["total_microdollars"]]]
     if sql.startswith("SELECT payload FROM tr_generation"):
-        generation = db.generation_records.get(str(params["generation_id"]))
+        generation_id = str(params["generation_id"])
+        generation = (
+            txn._generation_record_current(generation_id)
+            if txn is not None
+            else db.generation_records.get(generation_id)
+        )
         return [[str(generation["payload"])]] if generation is not None else []
     if sql.startswith("SELECT payload FROM tr_gateway_authorization "):
         rows = [
@@ -4781,6 +4895,10 @@ def make_fake_store(
     store.user_model_store = SpannerUserProvidedModels(io)
     store.broadcast_store = SpannerBroadcastDestinations(io)
     store.video_job_store = SpannerVideoJobs(io)
+    if hasattr(type(store), "design_purchases"):  # The differential harness also instantiates frozen main.
+        from trusted_router.storage_design_jobs import spanner_design_jobs
+
+        store.design_jobs = spanner_design_jobs(io)
     store.settle_outbox = SpannerSettleOutbox(store._database, store._param_types)
     store.auth_session_store = SpannerAuthSessions(io)
     store.oauth_app_store = SpannerOAuthApps(io)

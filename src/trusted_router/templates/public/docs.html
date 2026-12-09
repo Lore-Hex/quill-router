@@ -29,7 +29,7 @@
       <li>Add <code>provider.min_privacy = "zdr"</code> for a hard zero-retention floor</li>
       <li>Add <code>provider.min_privacy = "confidential"</code> to require verified provider compute + E2EE + ZDR</li>
     </ul>
-    <a class="btn" href="/docs/migrate-from-openrouter">Migration guide →</a>
+    <a class="btn" href="/docs/migrate-from-openrouter">Migration guide</a>
   </div>
   <div class="copy-terminal">
     <div class="code-head"><span>Drop-in</span><span>TypeScript</span></div>
@@ -59,13 +59,14 @@ const r = await client.chat.completions.create({
       <p>This is a hard minimum. If no endpoint for the selected model and provider filters has a tracked ZDR guarantee, the request fails before inference.</p>
     </div>
     <div class="marketing-card">
-      <h3 id="require-confidential-verified-compute-e2ee-zdr">{{ topic("require-confidential-verified-compute-e2ee-zdr", "Require Confidential: verified compute + E2EE + ZDR") }}</h3>
+      <h3 id="require-confidential-verified-compute-e2ee-zdr">{{ topic("require-confidential-verified-compute-e2ee-zdr", "Require Verified: attested compute + E2EE + ZDR") }}</h3>
       <pre><code>{
   "model": "your/model",
   "provider": {"min_privacy": "confidential"}
 }</code></pre>
-      <p>Confidential requires all three on the same route: verified provider-side confidential compute, end-to-end encryption and explicit zero data retention. Missing or false ZDR makes a route ineligible even when its compute and encryption are verified. The model's own vendor never qualifies, so a Confidential request never reaches it. <code>e2e</code> and <code>e2ee</code> are accepted value aliases. Unsupported model/provider combinations fail closed.</p>
-      <p>Catalog fields <code>provider_confidential_compute</code> and <code>provider_e2ee</code> report individual technical properties. The Confidential label and endpoint <code>privacy_tier: 3</code> additionally require <code>provider_zero_data_retention: true</code> for that exact route.</p>
+      <p>Verified requires all three on the same route: verified provider-side confidential compute, end-to-end encryption and explicit zero data retention. Missing or false ZDR makes a route ineligible even when its compute and encryption are verified. The model's own vendor never qualifies, so a Verified request never reaches it. On the ordinary API, <code>verified</code>, <code>confidential</code>, <code>e2e</code> and <code>e2ee</code> all request tier 3. Unsupported model/provider combinations fail closed.</p>
+      <p>Catalog fields <code>provider_confidential_compute</code> and <code>provider_e2ee</code> report individual technical properties. The Verified label and endpoint <code>privacy_tier: 3</code> additionally require <code>provider_zero_data_retention: true</code> for that exact route.</p>
+      <p>Attestation can also establish which model and quantization served a request when its evidence binds those details. A Verified badge alone does not establish either one. Trusted adds a separate review of the operator, including physical security.</p>
     </div>
   </div>
   <p class="muted" style="margin-top:14px"><code>trustedrouter/e2e</code> and <code>trustedrouter/confidential</code> select the same verified compute + E2EE + ZDR pool. A TR-funded ZDR agreement qualifies only the funded route, not BYOK. <code>provider.data_collection = "deny"</code> remains an OpenRouter-compatible routing preference; use <code>min_privacy</code> when the privacy floor must never be relaxed.</p>
@@ -73,20 +74,21 @@ const r = await client.chat.completions.create({
 
 <section style="margin-top:48px" id="trusted-tier">
   <h2 id="trusted-selected-operators-confidential-inference">{{ topic("trusted-tier", "Trusted: selected operators, confidential inference") }}</h2>
-  <p><a href="/models/trustedrouter/trusted"><code>trustedrouter/trusted</code></a> and <code>nyte/trusted</code> route only through eligible Confidential endpoints from <a href="/providers/tinfoil">Tinfoil</a>, <a href="/providers/privatemode">Privatemode</a>, and <a href="/providers/maple">Maple</a>. For Maple, only the managed <a href="/models/dealignai/deepseek-v4.1-flash-1017-uncensored">DeepSeek V4.1 Flash Uncensored</a> route qualifies. Other Maple models and customer keys do not. TrustedRouter selects these operators for their physical-security posture and history of reliability. This is our operator assessment, separate from hardware attestation or an independent certification.</p>
-  <p>Every eligible endpoint must also meet the Confidential requirements: verified confidential compute, provider-side E2EE and explicit ZDR. Every fallback keeps those requirements and the same two-provider restriction. When no qualifying route remains, the request fails before inference.</p>
+  <p><a href="/models/trustedrouter/trusted"><code>trustedrouter/trusted</code></a> and <code>nyte/trusted</code> route only through eligible Verified endpoints from <a href="/providers/tinfoil">Tinfoil</a> and <a href="/providers/privatemode">Privatemode</a>. Maple's managed <a href="/models/dealignai/deepseek-v4.1-flash-1017-uncensored">DeepSeek V4.1 Flash Uncensored</a> route qualifies for Verified, not Trusted. TrustedRouter selects Trusted operators for their physical-security posture and history of reliability. This is our operator assessment, separate from hardware attestation or an independent certification.</p>
+  <p>Every eligible endpoint must also meet the Verified requirements: verified confidential compute, provider-side E2EE and explicit ZDR. Every fallback keeps those requirements and the same two-provider restriction. When no qualifying route remains, the request fails before inference.</p>
   <pre><code>{
   "model": "trustedrouter/trusted",
   "messages": [{"role": "user", "content": "Hello"}],
   "stream": true
 }</code></pre>
   <p>To choose a specific model instead, send <code>provider.min_privacy: "trusted"</code> on the ordinary API. Catalog endpoints in this tier report <code>privacy_tier: 4</code> and <code>privacy_tier_label: "Trusted"</code>. Provider filters can narrow the tier, never expand it.</p>
+  <p>In <code>/v1/models</code>, a model's <code>available_privacy_tier</code> describes a route you can select, not a promise about the default route. <code>default_min_privacy_tier</code> is the floor required by the model ID itself. A null available tier means the catalog cannot establish the tier across all required hops.</p>
   <p>On <code>api.confidential.nytokenexchange.com</code> or <code>api.confidential.trustedrouter.com</code>, use <code>model: "nyte/trusted"</code> with the host's required <code>provider.min_privacy: "confidential"</code>. The model's stronger Trusted restriction still applies. These aliases use your TrustedRouter credits; pricing follows the selected eligible route.</p>
 </section>
 
 <section style="margin-top:48px" id="confidential-api">
-  <h2 id="confidential-only-api-hostname">{{ topic("confidential-api", "Confidential-only API hostname") }}</h2>
-  <p>Use <code>https://api.confidential.trustedrouter.com/v1</code> and explicitly include <code>"provider": {"min_privacy": "confidential"}</code> in every inference request. The hostname is an additional guard, not an implicit default: missing, weaker, or alias values such as <code>e2e</code> return <code>400 confidential_privacy_required</code> before inference.</p>
+  <h2 id="confidential-only-api-hostname">{{ topic("confidential-api", "Verified-only API hostname") }}</h2>
+  <p>Use <code>https://api.confidential.trustedrouter.com/v1</code> with <code>"provider": {"min_privacy": "confidential"}</code> in every inference request to require Verified routes. The hostname is an additional guard, not an implicit default: missing or weaker values, including Open, return <code>400 confidential_privacy_required</code> before inference.</p>
   <pre><code>from openai import OpenAI
 import os
 
@@ -110,6 +112,9 @@ response = client.chat.completions.create(
     <a class="marketing-card card-as-link" href="#deidentification"><h3>Deidentify</h3><p>Mask detected personal information before a provider receives your request.</p><span class="card-link">Open →</span></a>
     <a class="marketing-card card-as-link" href="/for-developers"><h3>60-second quickstart</h3><p>Make one request, inspect the catalog, and verify the live prompt path.</p><span class="card-link">Open →</span></a>
     <a class="marketing-card card-as-link" href="/docs/agent-setup"><h3>Agent setup</h3><p>Use the OpenAI-compatible base URL for Codex, Cursor, Hermes, and other OpenAI clients; use the Anthropic-compatible base URL for Claude Code and Anthropic SDKs.</p><span class="card-link">Open →</span></a>
+    <a class="marketing-card card-as-link" href="/docs/claude-code"><h3>Claude Code</h3><p>Connect with two environment variables, choose a Claude model and see what a session costs.</p><span class="card-link">Open →</span></a>
+    <a class="marketing-card card-as-link" href="/docs/opencode"><h3>OpenCode</h3><p>Connect your key with /connect, pick from built-in aliases or add any catalog model.</p><span class="card-link">Open →</span></a>
+    <a class="marketing-card card-as-link" href="/coding-agent-api-keys"><h3>Codex and Cursor</h3><p>Add TrustedRouter as a custom provider and test a tool call before moving a project.</p><span class="card-link">Open →</span></a>
     <a class="marketing-card card-as-link" href="/docs/mcp"><h3>MCP server</h3><p>Let agents inspect live models, pricing, provider posture, credits, docs, and quick test messages.</p><span class="card-link">Open →</span></a>
     <a class="marketing-card card-as-link" href="/docs/agent-setup#codex-skill"><h3>Agent skill</h3><p>Help Codex, Claude Code, Hermes, and other agents choose models using speed, cost, AI IQ, privacy, context length, and prompt-cache fit.</p><span class="card-link">Open →</span></a>
     <a class="marketing-card card-as-link" href="/docs/migrate-from-openai"><h3>Migrate from OpenAI</h3><p>Change the base URL and key. Keep the OpenAI SDK and your model names.</p><span class="card-link">Open →</span></a>
@@ -177,6 +182,7 @@ GET /v1/models/changes?upcoming=true</code></pre>
 <section id="deidentification" style="margin-top:48px">
   <h2 class="section-center" id="optional-de-identification">{{ topic("deidentification", "Optional de-identification") }}</h2>
   <p>Send <code>"deidentify": true</code> to replace detected personal information with placeholders before a provider receives it. TrustedRouter runs <a href="https://huggingface.co/nationaldesignstudio/rampart" rel="nofollow">National Design Studio's Rampart</a> locally inside the confidential gateway, then restores the original values for you in JSON and streaming replies. The mapping stays inside the gateway for that request. The flag works with text and function tools on Chat Completions, Responses, and native Anthropic Messages.</p>
+  <p>Rampart adds 5.5% of the underlying inference price on successful requests. For $1.00 of inference, prepaid usage with Rampart costs $1.11: $1.00 plus the standard $0.055 fee and the $0.055 Rampart fee. With your own provider key (BYOK), your provider bills for inference; TrustedRouter debits your credits only for Rampart, using the equivalent catalog price. The fee does not apply to credit purchases or failed requests.</p>
   <pre><code>response = client.chat.completions.create(
     model="anthropic/claude-opus-5.5",
     messages=[{"role": "user", "content": "Write a greeting to Alice Smith."}],
@@ -219,7 +225,7 @@ GET /v1/models/changes?upcoming=true</code></pre>
 
 <section class="marketing-section" id="rerank">
   <h2>{{ topic("rerank", "Rerank") }}</h2>
-  <p>Use <code>POST /v1/rerank</code> with Voyage rerank models from <code>GET /v1/rerank/models</code> to rank text documents for a query.</p>
+  <p>Use <code>POST /v1/rerank</code> with a model from <code>GET /v1/rerank/models</code> to rank text documents for a query.</p>
   <p>Rerank is served on the GCP API hosts: the default <code>{{ api_base_url }}</code> and EU regional <code>https://api-europe-west4.quillrouter.com/v1</code>. It is not yet served on the AWS API host <code>https://api-aws.trustedrouter.com/v1</code> or Azure API host <code>https://api-azure.trustedrouter.com/v1</code>.</p>
   <p>Send a non-empty <code>query</code> and 1 to 1,000 <code>documents</code>, each a string or an object containing only a string <code>text</code>; image documents are refused. Optional <code>top_n</code> is a positive integer capped at the document count, and <code>return_documents</code> is a boolean defaulting to <code>true</code>. Optional <code>user</code>, <code>session_id</code>, and <code>provider</code> preferences work as for embeddings, limited to prepaid.</p>
   {% if rerank_example_model %}<pre><code>curl {{ api_base_url }}/rerank \
@@ -330,10 +336,11 @@ HTTP 200
       <p>By default, window checks are approximate: in-flight holds are not included. Use <code>RateLimit-Remaining</code> to slow down before rejection, and treat <code>Retry-After</code> as authoritative after a <code>429</code>.</p>
       <h3 id="strict-budgets">{{ topic("strict-budgets", "Strict budget admission") }}</h3>
       <p><a href="/docs/spend-controls">Full spend-controls guide</a>: key creation, mode selection, and retry handling. Strict mode is off by default.</p>
-      <p>Set <code>budget_strict: true</code> when creating an API key to count outstanding reservations against daily, weekly, and monthly limits atomically. This mode is fixed at creation; create a new key to switch. It can be much slower because authorization uses a shared database counter instead of approximate snapshots or local spend leases.</p>
+      <p>Set <code>budget_strict: true</code> when creating an API key to count outstanding reservations against daily, weekly, and monthly limits atomically. This mode is fixed at creation; create a new key to switch. It can be much slower because authorization uses a shared database counter instead of approximate snapshots or local spend leases (a strict key with no limit may skip the counter).</p>
       <pre><code>{"name":"Strict project budget","limit_daily":5,"limit_monthly":100,"budget_strict":true}</code></pre>
+      <p>Set a strict key's limits when you create it. A strict key with no limit (no <code>limit</code>, <code>limit_daily</code>, <code>limit_weekly</code> or <code>limit_monthly</code>) cannot gain one: <code>PATCH /v1/keys/{hash}</code> answers <code>400</code> and leaves the key unchanged. Create a new strict key with the limits instead. A strict key's existing limits can still be changed, and removed in the console; once its last limit is removed, it can never have a limit again.</p>
       <p>Strict mode bounds admission using estimated cost, not final provider usage. Actual charges can exceed estimates. Outstanding holds continue to count across UTC window resets until settlement or refund. <code>budget_alert_only: true</code> still means notify without blocking; use its default <code>false</code> for enforced limits.</p>
-      <p>Strict authorization has a five-second database-work budget and bounded concurrency without an in-memory waiting queue. Busy requests return a retryable <code>503</code>; use exponential backoff with jitter. Window exhaustion returns <code>429</code> with <code>Retry-After</code>. Successful authorizations release the admission slot before generation, so long model responses do not hold it.</p>
+      <p>Strict authorization has a five-second database-work budget and bounded concurrency: a request that cannot get an admission slot waits up to one second for one. A request still waiting then, or arriving when too many are already waiting, returns a retryable <code>503</code>; use exponential backoff with jitter. Window exhaustion returns <code>429</code> with <code>Retry-After</code>. Successful authorizations release the admission slot before generation, so long model responses do not hold it.</p>
     </div>
     <div class="copy-terminal">
       <div class="code-head"><span>Agent backoff loop</span><span>Python</span></div>
@@ -386,7 +393,7 @@ with httpx.Client() as client:
   -H "Content-Type: application/json" \
   -d '{"model":"x-ai/grok-voice-tts-1.0","input":"Hello from TrustedRouter.","voice":"eve","response_format":"mp3"}' \
   --output speech.mp3</code></pre>
-  <p>xAI, Mistral, ElevenLabs, and Microsoft charge by input characters, including spaces and punctuation. Gemini charges by text-input and audio-output tokens: it reserves a maximum-token hold for 8,192 text-input and 16,384 audio-output tokens before synthesis, then charges only provider-reported usage and releases the unused hold. Token rates are frozen at authorization.</p>
+  <p>xAI, Mistral, ElevenLabs, and Microsoft charge by input characters, including spaces and punctuation. MiniMax Speech 2.8 also bills by character. It accepts up to 256 printable ASCII characters without angle brackets, and returns a mono MP3. Gemini charges by text-input and audio-output tokens: it reserves a maximum-token hold for 8,192 text-input and 16,384 audio-output tokens before synthesis, then charges only provider-reported usage and releases the unused hold. Token rates are frozen at authorization.</p>
   <p>Audio is buffered before settlement and delivery; this is not incremental synthesis streaming. Errors return JSON. <code>X-Generation-Id</code> identifies the billing record and <code>X-Usage-Cost</code> reports the charge in USD. Reusing an <code>Idempotency-Key</code> returns 409 without generating or charging again; audio is not stored for replay.</p>
   <p><a href="https://github.com/Lore-Hex/quill-router/blob/main/docs/text-to-speech.md">Speech models, parameters, SDK examples, privacy, and billing</a></p>
 </section>

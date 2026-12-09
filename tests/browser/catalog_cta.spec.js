@@ -1,11 +1,10 @@
 const { expect, test } = require("@playwright/test");
 
-// Catalog pages (model, comparison, provider) carry one page-specific sign-up
+// Catalog pages (model section, provider) carry one page-specific sign-up
 // call to action in the hero. It must be the first thing a phone shows below
 // the header, and it must open the shared dialog in sign-up mode.
 const PAGES = [
   { family: "model section", path: "/models/moonshotai/kimi-k3/pricing", label: null, pitch: /^Try Kimi K3 on us\. One key/ },
-  { family: "comparison", path: "/compare/models/moonshotai/kimi-k3/vs/z-ai/glm-5.3", hero: ".compare-hero", lead: ".compare-lead", label: null, pitch: /One API key runs both\.$/ },
   { family: "provider", path: "/providers/tinfoil", hero: ".pd-hero", lead: ".pd-lead", label: null, pitch: /^Try Tinfoil on us\. One key/ },
 ];
 
@@ -86,6 +85,29 @@ for (const { viewport, firstRow } of [
   });
 }
 
+// Comparison pages have no hero button, so the header's Orange Sign up is the
+// first-screen sign-up, coloured like the closing band's button. Phones
+// show the short Practical read, laptops the full sentence.
+for (const viewport of [{ width: 320, height: 568 }, { width: 390, height: 844 }, { width: 1440, height: 900 }]) {
+  test(`comparison hero reads at ${viewport.width}px`, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    await page.route("**/v1/models/picker", route => route.fulfill({ json: { data: [] } }));
+    await page.goto("/compare/models/moonshotai/kimi-k3/vs/z-ai/glm-5.3");
+
+    const hero = page.locator(".compare-hero");
+    await expect(hero.locator("button")).toHaveCount(0);
+    const phone = viewport.width <= 700;
+    await expect(hero.locator(".compare-verdict-short")).toBeVisible({ visible: phone });
+    await expect(hero.locator(".compare-verdict-full")).toBeVisible({ visible: !phone });
+    await expect(hero.locator(".compare-verdict-full")).toHaveText(/One API key runs both\.$/);
+    const signup = page.locator(".trnav .signin");
+    await expect(signup).toHaveText("Sign up");
+    const bandColour = await page.locator(".compare-band [data-action='open-signin']").first()
+      .evaluate(el => getComputedStyle(el).backgroundColor);
+    await expect(signup).toHaveCSS("background-color", bandColour);
+  });
+}
+
 test("model page quickstart switches tabs and folds the prompt on phones", async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 812 });
   await page.route("**/v1/models/picker", route => route.fulfill({ json: { data: [] } }));
@@ -136,3 +158,16 @@ test("provider and homepage heroes read Start building", async ({ page }) => {
   await page.goto("/");
   await expect(page.locator("#top .hero .button-primary")).toHaveText("Start building");
 });
+
+// The header Sign up is the one Orange button in view; hero main buttons are Lime.
+for (const path of ["/", "/models/moonshotai/kimi-k3", "/pricing"]) {
+  test(`hero main button is Lime under the Orange header on ${path}`, async ({ page }) => {
+    await page.route("**/v1/models/picker", route => route.fulfill({ json: { data: [] } }));
+    await page.goto(path);
+    await expect(page.locator(".trnav .signin")).toHaveCSS("background-color", "rgb(255, 107, 53)");
+    const hero = page.locator(":is(#top .hero, .public-hero, .md-hero) :is(.button-primary, .btn.primary)").first();
+    await expect(hero).toHaveText("Start building");
+    await expect(hero).toHaveCSS("background-color", "rgb(201, 226, 101)");
+    await expect(hero).toHaveCSS("color", "rgb(21, 19, 17)");
+  });
+}

@@ -179,7 +179,7 @@ def test_concurrent_grant_after_receipt_read_retries_without_double_credit(monke
     from trusted_router.typed_balance import live_credit_summary
 
     store, db = make_fake_store()
-    user = store.ensure_user('grant-race@example.com', trial_credit_microdollars=150_000,
+    user = store.ensure_user('grant-race@example.com', trial_credit_microdollars=30_000,
                              social_rewards_issuer='primary')
     enrollment = store.get_social_reward_enrollment(user.id)
     assert enrollment is not None
@@ -206,7 +206,7 @@ def test_concurrent_grant_after_receipt_read_retries_without_double_credit(monke
     assert db.aborts == aborts_before + 1
     assert store.has_credit_grant(workspace_id, event_id)
     summary = live_credit_summary(workspace_id, store=store)
-    assert summary is not None and summary['total_credits'] == 180_000
+    assert summary is not None and summary['total_credits'] == 60_000
 
     # A genuinely duplicate insert on a fresh transaction must still fail.
     import pytest
@@ -218,3 +218,89 @@ def test_concurrent_grant_after_receipt_read_retries_without_double_credit(monke
         db.run_in_transaction(lambda txn: txn.execute_update(
             'INSERT INTO tr_trust_event', params=record, param_types=None,
         ))
+
+
+def test_concurrent_credit_movement_after_marker_read_retries_without_already_exists(
+    monkeypatch,
+) -> None:
+    """Stale absent-marker read + concurrent movement insert aborts; fresh duplicate raises."""
+    import pytest
+
+    from tests.fakes.spanner import FakeAlreadyExists
+    from trusted_router.storage_gcp import SpannerStore
+    from trusted_router.typed_balance import live_credit_summary
+
+    store, db = make_fake_store()
+    workspace = store.create_workspace(owner_user_id="owner", name="movement-race")
+    assert store.credit_workspace_once(workspace.id, 200, "evt-movement-race-fund")
+    event_id = "auction_hold:movement-race"
+    original = SpannerStore._insert_credit_movement_tx
+    raced = False
+
+    def insert_with_competing_debit(self, transaction, *args, **kwargs):
+        nonlocal raced
+        if kwargs.get("movement_id") == event_id and not raced:
+            raced = True
+            assert (
+                store.debit_workspace_guarded(
+                    workspace.id,
+                    60,
+                    event_id,
+                    kind="auction_hold",
+                    remember_refusal=True,
+                )
+                == "accepted"
+            )
+        return original(self, transaction, *args, **kwargs)
+
+    monkeypatch.setattr(SpannerStore, "_insert_credit_movement_tx", insert_with_competing_debit)
+
+    aborts_before = db.aborts
+    answer = store.debit_workspace_guarded(
+        workspace.id,
+        60,
+        event_id,
+        kind="auction_hold",
+        remember_refusal=True,
+    )
+
+    assert raced
+    assert answer == "duplicate"
+    assert db.aborts == aborts_before + 1
+    summary = live_credit_summary(workspace.id, store=store)
+    assert summary is not None and summary["available"] == 140
+    movements = store.list_credit_movements(workspace.id)
+    assert [(m.movement_id, m.amount_microdollars) for m in movements] == [(event_id, -60)]
+
+    # Genuine duplicate inserts on a fresh read must still raise FakeAlreadyExists:
+    # both when the transaction did not read the marker and when it read the committed marker.
+    existing = db.typed["tr_credit_movement"][(workspace.id, event_id)]
+    dup_params = {
+        "account_id": existing["account_id"],
+        "movement_id": existing["movement_id"],
+        "kind": existing["kind"],
+        "amount": existing["amount_microdollars"],
+        "counterparty": existing["counterparty_account_id"],
+        "custom_model_id": existing["custom_model_id"],
+        "authorization_id": existing["authorization_id"],
+        "created_at": existing["created_at"],
+    }
+    with pytest.raises(FakeAlreadyExists):
+        db.run_in_transaction(
+            lambda txn: txn.execute_update(
+                "INSERT INTO tr_credit_movement",
+                params=dup_params,
+                param_types=None,
+            )
+        )
+
+    def fresh_read_then_duplicate_insert(txn):
+        assert store._read_entity_tx(txn, "stripe_event", event_id, dict) is not None
+        return txn.execute_update(
+            "INSERT INTO tr_credit_movement",
+            params=dup_params,
+            param_types=None,
+        )
+
+    with pytest.raises(FakeAlreadyExists):
+        db.run_in_transaction(fresh_read_then_duplicate_insert)

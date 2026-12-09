@@ -19,7 +19,7 @@ initial live checks cover text JSON/SSE only, not all declared capabilities.
 
 ## Privacy And Location
 
-Standard privacy, not strict ZDR, Confidential or provider-side E2EE. Negbeta
+Open privacy, not strict ZDR, Verified or provider-side E2EE. Negbeta
 declares no training or prompt/output logging. Its current prefix caches are
 memory-only, shared per model server, LRU-evicted and restart-cleared. The
 October 29 data policy explicitly permits future local-disk caching, unlike the

@@ -54,12 +54,22 @@ jobs:
             exit 0
           fi
           echo "checking CI (ci.yml) on ${GITHUB_SHA}"
-          run_json=$(gh run list \
-            --repo "${GITHUB_REPOSITORY}" \
-            --workflow ci.yml \
-            --commit "${GITHUB_SHA}" \
-            --json databaseId,status,conclusion,event \
-            --jq '[.[] | select(.event == "push" or .event == "workflow_dispatch")][0]')
+          # GitHub can free ci.yml's lock a few seconds before its API says the
+          # run completed. So a run that still reads in_progress is read again,
+          # every 5 seconds for up to 90. Every other answer is final.
+          for reread in {0..18}; do
+            run_json=$(gh run list \
+              --repo "${GITHUB_REPOSITORY}" \
+              --workflow ci.yml \
+              --commit "${GITHUB_SHA}" \
+              --json databaseId,status,conclusion,event \
+              --jq '[.[] | select(.event == "push" or .event == "workflow_dispatch")][0]')
+            if [ "$(jq -r .status <<<"${run_json}")" != in_progress ] || [ "${reread}" = 18 ]; then
+              break
+            fi
+            echo "CI still reads in_progress; reading it again in 5 seconds."
+            sleep 5
+          done
           if [ "$(jq -r '.status == "completed" and .conclusion == "success"' <<<"${run_json}")" = true ]; then
             echo "CI is green: run $(jq -r .databaseId <<<"${run_json}") for ${GITHUB_SHA}."
           else
@@ -172,6 +182,15 @@ jobs:
           workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
           service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
       - uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+      - name: Pool preflight (opt-in)
+        # Check Pool's variable, allow-list, and exchange database before taking
+        # the production deployment mutex so a bad setting never strands the
+        # lease. When TR_POOL_DEPLOY is unset or 0, this makes no cloud call.
+        env:
+          TR_POOL_DEPLOY: ${{ vars.TR_POOL_DEPLOY || '0' }}
+          TR_AUCTION_ALLOWED_WORKSPACES: ${{ secrets.TR_AUCTION_ALLOWED_WORKSPACES || '' }}
+          TR_AUCTION_SELLING_PROVIDERS: ${{ secrets.TR_AUCTION_SELLING_PROVIDERS || '' }}
+        run: bash scripts/deploy/pool_preflight.sh
       - name: Acquire production deployment mutex
         id: acquire_mutex
         env:
@@ -609,6 +628,9 @@ jobs:
         env:
           IMAGE_TAG: ${{ needs.select-release.outputs.sha }}
           TR_TRUST_STRIPE_ACCOUNT_ID: ${{ vars.TR_TRUST_STRIPE_ACCOUNT_ID || '' }}
+          TR_POOL_DEPLOY: ${{ vars.TR_POOL_DEPLOY || '0' }}
+          TR_AUCTION_ALLOWED_WORKSPACES: ${{ secrets.TR_AUCTION_ALLOWED_WORKSPACES || '' }}
+          TR_AUCTION_SELLING_PROVIDERS: ${{ secrets.TR_AUCTION_SELLING_PROVIDERS || '' }}
         run: |
           set -euo pipefail
 
@@ -747,21 +769,18 @@ jobs:
             exit 1
           fi
           echo "us-central1 ramp baseline: snapshot=${SNAPSHOT_REVISION} current=${current_revision} new=${NEW_REVISION}"
-          revision_ordinal() {
-            if [[ ! "$1" =~ ^trusted-router-([0-9]{5})-[a-z0-9]+$ ]]; then
-              echo "::error::cannot parse Cloud Run revision ordinal from $1" >&2
-              return 1
-            fi
-            printf '%s\n' "$((10#${BASH_REMATCH[1]}))"
-          }
-          current_ordinal="$(revision_ordinal "${current_revision}")"
-          new_ordinal="$(revision_ordinal "${NEW_REVISION}")"
           if [ "${current_revision}" != "${SNAPSHOT_REVISION}" ] && \
              [ "${current_revision}" != "${NEW_REVISION}" ]; then
             echo "::warning::us-central1 operator intervention: snapshot=${SNAPSHOT_REVISION} current=${current_revision} new=${NEW_REVISION}; traffic untouched"
             echo "action=held" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # Name first, then the generation label: an operator-named
+          # revision (--revision-suffix) has no ordinal in its name. Only a
+          # ramp needs the order, so a hold above never depends on it.
+          source scripts/deploy/_revision_ordinal.sh
+          current_ordinal="$(revision_ordinal "${current_revision}" us-central1)"
+          new_ordinal="$(revision_ordinal "${NEW_REVISION}" us-central1)"
           if [ "${new_ordinal}" -lt "${current_ordinal}" ]; then
             echo "::error::us-central1 ramp refused: new revision ${NEW_REVISION} is older than current serving revision ${current_revision}"
             exit 1
@@ -1090,6 +1109,44 @@ jobs:
         # resume outbound advertising uploads.
         run: bash scripts/deploy/google_data_manager.sh
 
+      - name: Deploy the Pool jobs (opt-in)
+        # Opt-in by the repository variable TR_POOL_DEPLOY. Unset or 0 issues no
+        # cloud call. Values dark and 1 re-image the schema and round jobs on
+        # every release; the round schedule is created paused and never changed
+        # afterwards. Placed after the Data Manager step so a failure here
+        # cannot skip that unconditional enforcement.
+        env:
+          TR_POOL_DEPLOY: ${{ vars.TR_POOL_DEPLOY || '0' }}
+        run: bash scripts/deploy/pool_jobs.sh
+
+      # A failing or hanging Pool rounds worker deployment must never fail the
+      # release, roll anything back, or block later steps and downstream jobs.
+      # A revision that cannot complete a run does not replace one that can:
+      # the process answers /health with 503 until its first run has gone
+      # through (or, in dark, until it has read its settings), so gcloud run
+      # deploy fails after the startup probe's four minutes. The step itself
+      # can also fail after a new revision has already taken over if the
+      # read-back check fails or the step's time limit runs out, so inspect
+      # the step log rather than assuming which revision is serving; the next
+      # release tries again.
+      - name: Deploy the Pool rounds worker (opt-in)
+        id: pool-rounds-worker
+        continue-on-error: true
+        timeout-minutes: 8
+        env:
+          TR_POOL_DEPLOY: ${{ vars.TR_POOL_DEPLOY || '0' }}
+        run: bash scripts/deploy/pool_rounds_worker.sh
+
+      - name: Report a Pool rounds worker that was not deployed
+        if: ${{ success() && steps.pool-rounds-worker.outcome != 'success' }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          msg='The Pool rounds worker was not deployed, or its deployment could not be checked; the release goes on. Read the step for which. If this release changes TR_POOL_DEPLOY, the change may not have reached the worker.'
+          echo "::warning::${msg}"
+          echo '### Pool rounds worker not deployed' >> "$GITHUB_STEP_SUMMARY"
+          echo "${msg}" >> "$GITHUB_STEP_SUMMARY"
+
       # No cross-region "final watchdog" step. Each region's health is
       # gated by its own per-region canary above (us-central1 first,
       # then the secondaries together, each with its own 3-min
@@ -1365,10 +1422,11 @@ jobs:
 
   public-surface-companion:
     # This job creates/updates the isolated T1 service only after the legacy
-    # rollout is healthy. It never prepares or imports a URL map. Before the
-    # owner cutover it deploys the smokeable run.app companion; after cutover
-    # it detects the public backend in the live map and preserves routed-mode
-    # ingress/header trust on every later automatic deploy.
+    # rollout is healthy. It never prepares or imports a URL map. It deploys
+    # routed (load-balancer-only) revisions and nothing else: the run.app
+    # companion stage, which opened the service's ingress to all, is retired,
+    # so a public backend missing from the live map, or a failed lookup,
+    # stops the job instead of choosing a direct-reachable origin.
     needs: [rollout-secondaries, admit-cloud, select-release]
     if: github.repository == 'Lore-Hex/quill-router'
     continue-on-error: false
@@ -1414,8 +1472,8 @@ jobs:
             echo "stage=routed" >> "$GITHUB_OUTPUT"
             echo "public backend is live; preserving routed-only ingress"
           else
-            echo "stage=companion" >> "$GITHUB_OUTPUT"
-            echo "public backend is not live; deploying smokeable companion only"
+            echo "::error::trusted-router-public-backend is not in the live URL map (or the lookup failed); refusing to deploy the public service"
+            exit 1
           fi
 
       # Observations have no deploy outputs and cannot gate or suppress a mutation.
@@ -1442,24 +1500,11 @@ jobs:
         run: bash scripts/deploy/public_surface.sh "${{ steps.public_stage.outputs.stage }}"
 
       - name: Smoke isolated T1 public service
-        env:
-          PUBLIC_STAGE: ${{ steps.public_stage.outputs.stage }}
         run: |
           set -euo pipefail
-          if [ "${PUBLIC_STAGE}" = "routed" ]; then
-            base_url="https://trustedrouter.com"
-            for path in / /health /ready /status.json /v1/models /static/charter.css; do
-              curl -fsS --max-time 20 -o /dev/null "${base_url}${path}"
-            done
-            exit 0
-          fi
-          for region in us-central1 us-east4 europe-west4 southamerica-east1; do
-            base_url="$(gcloud run services describe trusted-router-public \
-              --project="${PROJECT_ID}" --region="${region}" \
-              --format='value(status.url)')"
-            for path in /health /ready /status.json /v1/models /static/charter.css; do
-              curl -fsS --max-time 20 -o /dev/null "${base_url}${path}"
-            done
+          base_url="https://trustedrouter.com"
+          for path in / /health /ready /status.json /v1/models /static/charter.css; do
+            curl -fsS --max-time 20 -o /dev/null "${base_url}${path}"
           done
 
       - name: Report whether the public deployment changed the fleet
@@ -1649,3 +1694,24 @@ jobs:
             echo '::error::Cloud reservation retained. Verify rollback and owner termination before recovery.'
             exit 1
           fi
+
+  sync-provider-dashboard-viewers:
+    needs: [select-release, public-surface-companion, finalize-cloud]
+    if: >-
+      github.repository == 'Lore-Hex/quill-router' && github.ref == 'refs/heads/main' &&
+      needs.select-release.outputs.proceed == 'true' &&
+      needs.public-surface-companion.result == 'success' && needs.finalize-cloud.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.select-release.outputs.commit }}
+          persist-credentials: false
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60
+      - run: uv sync --frozen --no-dev
+      - uses: Lore-Hex/quill-router/.github/actions/gcp-auth@b4a639784c65566218e0018ad1552d5fa1d85c60
+        with:
+          workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
+          service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
+      - run: uv run --no-sync python -m scripts.sync_provider_ops_access --apply

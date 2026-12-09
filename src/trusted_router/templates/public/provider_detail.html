@@ -15,6 +15,7 @@
       <h1 id="pd-title">{{ heading }}</h1>
     </div>
     <p class="pd-lead">{{ hero_pitch }}</p>
+    {% if pricing_example %}<p>{{ pricing_example.name }} costs {{ pricing_example.prompt_price }} input and {{ pricing_example.completion_price }} output tokens. <a href="#model-{{ pricing_example.id }}">See the model pricing row</a>.</p>{% endif %}
     {% if provider_figures %}
     <dl class="pd-figures">
       {% for label, value in provider_figures %}<div><dt>{{ label }}</dt><dd>{{ value }}</dd></div>{% endfor %}
@@ -52,7 +53,7 @@
       </thead>
       <tbody>
         {% for model in served_models %}
-        <tr>
+        <tr id="model-{{ model.id }}">
           <td>
             <a href="{{ model.detail_href }}"><code>{{ model.id }}</code></a><br>{{ model.name }}
             {% for retention in model.retention_policies %}
@@ -98,7 +99,7 @@
     {% if provider.id == 'trustedrouter' %}
     <p><strong>Gateway only.</strong> TrustedRouter's attestation covers the router. Compare <a href="/providers">upstream providers</a> for model inference privacy, or <a href="/trust">verify the gateway</a>.</p>
     {% else %}
-    <p>These privacy labels describe {{ provider.name }}, the upstream model provider. Confidential requires all three: verified provider compute, end-to-end encryption and explicit zero data retention. Account and billing metadata are outside the content-retention claim.</p>
+    <p>These privacy labels describe {{ provider.name }}, the upstream model provider. Verified requires all three: verified provider compute, end-to-end encryption and explicit zero data retention. Account and billing metadata are outside the content-retention claim.</p>
     {% if provider.trusted_provider %}<p><a href="/docs#trusted-tier">Trusted</a> adds TrustedRouter's assessment of the operator's physical-security posture and reliability history. Only qualifying confidential routes receive this designation.{% if provider.id == "maple" %} For Maple, this covers only the TR-managed DeepSeek V4.1 Flash Uncensored route, not other models or customer keys.{% endif %}</p>{% endif %}
     {% endif %}
     <table>

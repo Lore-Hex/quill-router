@@ -2,9 +2,9 @@
   "_about": "Provider-native supplement for Crusoe Managed Inference routes. Generated from https://api.inference.crusoecloud.com/v1/models; prices are provider cost in integer microdollars per million tokens and catalog applies markup.",
   "provider": "crusoe",
   "source": "https://api.inference.crusoecloud.com/v1/models",
-  "generated_at": "2026-11-27T13:06:32Z",
+  "generated_at": "2026-12-09T10:24:50Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 22,
+  "model_count": 23,
   "models": [
     {
       "id": "deepseek/deepseek-v3-0324",
@@ -200,7 +200,7 @@
       "upstream_id": "google/gemma-4-31b-it",
       "display_name": "google/gemma-4-31b-it",
       "title": "google/gemma-4-31b-it",
-      "context_length": 259871,
+      "context_length": 260079,
       "model_type": "chat",
       "endpoints": [
         "chat/completions"
@@ -1377,6 +1377,75 @@
       "input_token_price_per_m": 100000,
       "output_token_price_per_m": 400000,
       "cached_input_token_price_per_m": 80000
+    },
+    {
+      "display_name": "zai-org/GLM-5.4",
+      "title": "zai-org/GLM-5.4",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-5.4",
+      "upstream_id": "zai-org/GLM-5.4",
+      "context_length": 1048576,
+      "supported_parameters": [
+        "add_generation_prompt",
+        "background",
+        "cache_salt",
+        "chat_template_kwargs",
+        "continue_final_message",
+        "conversation",
+        "ebnf",
+        "frequency_penalty",
+        "include",
+        "instructions",
+        "logit_bias",
+        "logprobs",
+        "max_completion_tokens",
+        "max_output_tokens",
+        "max_tokens",
+        "max_tool_calls",
+        "metadata",
+        "min_p",
+        "parallel_tool_calls",
+        "presence_penalty",
+        "previous_response_id",
+        "prompt_cache_key",
+        "reasoning",
+        "reasoning_effort",
+        "regex",
+        "repetition_penalty",
+        "response_format",
+        "return_token_ids",
+        "safety_identifier",
+        "seed",
+        "service_tier",
+        "skip_special_tokens",
+        "stop",
+        "stop_sequences",
+        "stop_token_ids",
+        "store",
+        "structured_outputs",
+        "temperature",
+        "thinking",
+        "tool_choice",
+        "tools",
+        "top_k",
+        "top_logprobs",
+        "top_p",
+        "truncation",
+        "user"
+      ],
+      "input_token_price_per_m": 1400000,
+      "output_token_price_per_m": 4400000,
+      "cached_input_token_price_per_m": 260000
     }
   ]
 }

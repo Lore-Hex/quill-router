@@ -2,7 +2,12 @@
 from __future__ import annotations
 
 import copy
+import gc
+import json
+import multiprocessing
+import shutil
 import tracemalloc
+from unittest.mock import patch
 
 from scripts.async_settle import shadow_v2_window as command
 from tests.test_async_settle_shadow_v2_pack_round3_composition import composed  # noqa: F401
@@ -10,13 +15,7 @@ from trusted_router.async_settle_shadow_v2_pack_plan import PackFiles
 from trusted_router.detached_jws import canonical
 
 
-def test_day_originals_materialize_inside_day_call(tmp_path, composed, monkeypatch):  # noqa: F811
-    import gc
-    import shutil
-
-    from trusted_router import async_settle_shadow_v2_pack_composition as composition
-    from trusted_router.async_settle_shadow_v2_pack_originals import DayFiles
-
+def test_day_originals_materialize_inside_day_call(tmp_path, composed):  # noqa: F811
     root, original_plan = composed
     source = tmp_path / 'source'
     shutil.copytree(root / 'capture', source)
@@ -24,6 +23,21 @@ def test_day_originals_materialize_inside_day_call(tmp_path, composed, monkeypat
     files = PackFiles(source)
     for index in range(256):
         plan['files'].append(files.put(f'memory/{index:05d}', ('x' * 65536).encode()))
+    # tracemalloc measures the entire interpreter, including other pytest
+    # threads. Give the real producer its own heap without changing its budget.
+    probe = multiprocessing.get_context('spawn').Process(target=_measure_day, args=(source, tmp_path, plan))
+    probe.start()
+    probe.join()
+    assert probe.exitcode == 0, 'isolated day measurement failed'
+    peaks = json.loads((tmp_path / 'peaks.json').read_bytes())
+    assert peaks['day'] > 16_000_000
+    assert peaks['producer'] < 12_000_000, peaks
+
+
+def _measure_day(source, tmp_path, plan):
+    from trusted_router import async_settle_shadow_v2_pack_composition as composition
+    from trusted_router.async_settle_shadow_v2_pack_originals import DayFiles
+
     active = False
     original = DayFiles.originals
     assemble = composition.assemble_day
@@ -48,26 +62,24 @@ def test_day_originals_materialize_inside_day_call(tmp_path, composed, monkeypat
                 tracemalloc.reset_peak()
         return call
 
-    monkeypatch.setattr(DayFiles, 'originals', originals)
-    monkeypatch.setattr(composition, 'assemble_day', measured('day', assemble))
     # Stage loading has separate end-to-end coverage. This regression traces
     # the producer and the unchanged day validation call only.
-    monkeypatch.setattr(command, 'evaluate_stage', lambda *args, **kwargs: dict(missing=[]))
-    tracemalloc.start()
-    try:
-        command.collect_day(source, tmp_path / 'out', plan)
-        peaks['producer'] = max(peaks['producer'], tracemalloc.get_traced_memory()[1])
-    finally:
-        tracemalloc.stop()
+    with (patch.object(DayFiles, 'originals', originals),
+          patch.object(composition, 'assemble_day', measured('day', assemble)),
+          patch.object(command, 'evaluate_stage', lambda *args, **kwargs: dict(missing=[]))):
+        gc.collect()
+        tracemalloc.stop()  # The child may have inherited PYTHONTRACEMALLOC.
+        tracemalloc.start()
+        try:
+            command.collect_day(source, tmp_path / 'out', plan)
+            peaks['producer'] = max(peaks['producer'], tracemalloc.get_traced_memory()[1])
+        finally:
+            tracemalloc.stop()
     (tmp_path / 'peaks.json').write_bytes(canonical(peaks))
-    assert peaks['day'] > 16_000_000
-    assert peaks['producer'] < 12_000_000, peaks
 
 
 
 def test_midnight_writer_terminal_is_retained(tmp_path):
-    import json
-
     from tests.shadow_v2_pack_round5_captures import midnight_writer
     from trusted_router import async_settle_shadow_v2_evidence as p1
     from trusted_router.async_settle_shadow_v2_pack_references import TerminalReconciliation

@@ -12,10 +12,9 @@ Line citations are against `origin/main` at `12ddee3b3`.
 
 ## 1. Why
 
-Over the edge's shadow logs for 2026-10-29 18:00Z to 01:00Z (all GCP
-traffic, about 78,000 authorizes), 61,031 (78%) passed with `key.key_window`.
-No other pass reason was above 5%. Windowed keys are the one lever for edge
-coverage.
+In the edge's shadow logs when this was designed, `key.key_window` was by
+far the largest pass reason, and no other came close. Windowed keys are the
+one lever for edge coverage.
 
 ## 2. What Python does today, end to end
 
@@ -508,7 +507,7 @@ optional member).
 
 The split of `key.key_window` into `key.key_window` and
 `key.key_window_alert` (§4.7) costs nothing and answers the one fact this
-design lacks: how much of the 78% is alert-only. If alert-only keys are a
+design lacks: how much of the windowed share is alert-only. If alert-only keys are a
 small share, increments 2 and 4 ship together and alert mode is skipped as
 a rollout stage.
 
@@ -604,6 +603,9 @@ A count gate, not a calendar one: decided by Joseph on 2026-10-30, the
 disagreements, however long that takes. There is no 7-day minimum. Every
 condition below holds over those 20,000:
 
+**Taken early, 2026-11-28 (Joseph).** The setting moved to `enforce` before
+the shadow reached 20,000, on Joseph's decision. The way back is unchanged.
+
 - **Enforce:**
   - **same inputs, same answer:** among comparisons where Python's
     `RateLimit-Limit` and `RateLimit-Remaining` equal Go's, every verdict
@@ -644,7 +646,11 @@ e2-decide §9's levers.
   ([`fast-admission-e2-strict-keys.md`](fast-admission-e2-strict-keys.md)).
 - **Lifetime caps** (`limit_microdollars`), alone or with windows: they
   take a key hold whose release the lease does not model; batched-settlement
-  §4.6 keeps them synchronous. They stay `key.key_cap`.
+  §4.6 keeps them synchronous. They stay `key.key_cap`. A capped key that is
+  not strict, while the room under its cap is at least ten of the request's
+  holds, is answered by the edge with no key hold behind
+  `fastpath_pilot_soft_caps`, its windows checked on the same read
+  ([`fast-admission-e2-soft-caps.md`](fast-admission-e2-soft-caps.md)).
 - **BYOK**: the cohort is credits only, so the `include_byok_in_limit`
   branch of §2.3 never applies.
 - **Other planes**: the edge decides only on GCP (`policy.Plane.Cloud`).
@@ -688,10 +694,10 @@ edge serves from its caches, come on top of Python's column.
 Settle is unchanged by this design: a leased settle costs what it costs
 today for an uncapped pilot key.
 
-At the measured rate (61,031 windowed authorizes in 7 hours, about
-2.4 a second over all GCP regions) the edge adds about 2.4 strong
-single-row-range reads a second and removes about 12 Python calls a second
-and every credit-row lock those requests take today. The read is a strong
+For each authorize of a key with an enforcing window that it decides, the
+edge adds one strong single-row-range read and removes about five Python
+calls and every credit-row lock the request takes today; an alert-only key
+takes no window read (the table above). The read is a strong
 read of one key's rows: lock-free, though it waits for a settle of the same
 key that is mid-commit, as Python's snapshot read does. Increment 0's shadow
 line can log Python's `data.timing.spanner_rpcs` for these requests to

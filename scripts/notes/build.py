@@ -2,6 +2,7 @@
 import argparse
 import json
 import re
+import runpy
 from datetime import UTC, date, datetime
 from html import escape
 from pathlib import Path
@@ -18,6 +19,10 @@ TOKENS = ROOT / "docs/brand/nyte/v2/03_Design_Tokens/nyte-tokens.css"
 BAND = ROOT / "sites/token-exchange/nyte-v2/band-sky.svg"
 STYLE = (TOKENS if TOKENS.exists() else HERE / "nyte-tokens.css").read_text() + (HERE / "notes.css").read_text()
 SKY_BAND = (BAND if BAND.exists() else HERE / "band-sky.svg").read_text()
+# Slugs the app answers with a redirect: never publish, list or sitemap them.
+# The editorial preview copy has no app source beside it, so it previews everything.
+REDIRECTS = ROOT / "src/trusted_router/notes_redirects.py"
+REDIRECTED_SLUGS = frozenset(runpy.run_path(str(REDIRECTS))["NOTE_REDIRECTS"] if REDIRECTS.exists() else ())
 md = MarkdownIt("commonmark", {"html": False}).enable("table").disable("image")
 
 
@@ -50,7 +55,7 @@ def build(source, output, today):
         draft = meta.get("draft", True)
         if type(draft) is not bool:
             raise ValueError(f"Expected boolean draft: {file.name}")
-        if draft:
+        if draft or file.stem in REDIRECTED_SLUGS:
             continue
         day = date.fromisoformat(str(meta["date"]))
         if day > today:

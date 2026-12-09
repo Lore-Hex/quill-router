@@ -102,6 +102,12 @@ locals {
     # holds gcp, and reconciles the Sydney origin's Cloud DNS record. Its
     # Azure identity is quill-cloud-proxy tools/azure-gateway-rollout-identity.
     "${local.github_owner}/quill-cloud-proxy/.github/workflows/rollout-azure-gateway.yml@refs/heads/main",
+    # Operator-dispatched only. Changes the DNS reconciler's gateway load
+    # balancer setting (infra/gateway_lb.tf, docs/design/gateway-load-balancer.md):
+    # it sets backend capacities on the gateway load balancer and writes the
+    # rollout's drain record, as a gateway deploy's drain does with this
+    # identity, and runs in the deploy's own concurrency group.
+    "${local.github_owner}/quill-cloud-proxy/.github/workflows/set-gateway-balancer-mode.yml@refs/heads/main",
   ]
 
   # The admitted workflows of each repository: the union of its tier lists.

@@ -302,6 +302,12 @@ def test_a_second_settle_of_a_leased_request_is_a_replay(door: _Door) -> None:
     assert len(database.operational_analytics_outbox) == 1
 
 
+def _refund_boot(sent: dict[str, Any]) -> bytes:
+    """The boot a refund's money fields state, which the auditor reads from
+    the drain log (fastpath/internal/auditor, bootOf)."""
+    return base64.b64decode(json.loads(base64.b64decode(sent["Money"]))["boot"])
+
+
 def test_the_refund_of_a_leased_request_goes_to_the_front_door_and_records_a_refund(door: _Door) -> None:
     store, database, key = _seed()
     authorized = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
@@ -312,6 +318,7 @@ def test_the_refund_of_a_leased_request_goes_to_the_front_door_and_records_a_ref
     assert authorization.finalization_outcome == "refunded"
     path, sent = door.seen[1]
     assert path == "/v1/refund" and sent["Envelope"] == "sealed-pilot"
+    assert _refund_boot(sent) == b"boot-pilot"
     assert _credit(database) == credit_before
     assert database.operational_analytics_outbox == []
     # The provider-error benchmark rides with the refund, as today.
@@ -758,6 +765,7 @@ def test_a_failed_insert_after_admission_gives_the_hold_back(door: _Door, monkey
         gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())
     assert [path for path, _sent in door.seen] == ["/v1/authorize", "/v1/refund"]
     assert door.seen[1][1]["Envelope"] == "sealed-pilot"
+    assert _refund_boot(door.seen[1][1]) == b"boot-pilot"
 
 
 def test_an_insert_whose_outcome_is_unknown_keeps_the_hold_and_answers_503(door: _Door, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -49,9 +49,9 @@ CURATED_NATIVE_MODELS = (
     "zai-org/GLM-5.3-Flash",
 )
 
-# Featherless serves tens of thousands of community fine-tunes. Scan a bounded
-# release window, but only admit first-party model publishers we route elsewhere.
-# Recheck committed routes independently of this window. Required models above
+# Featherless serves tens of thousands of community fine-tunes. Only admit
+# first-party model publishers we route elsewhere, across the complete listing.
+# Recheck committed routes independently of the listing. Required models above
 # remain fail-closed; other committed routes use the normal delisting policy.
 DISCOVERY_NATIVE_OWNERS = frozenset(
     {
@@ -65,19 +65,93 @@ DISCOVERY_NATIVE_OWNERS = frozenset(
     }
 )
 DISCOVERY_PAGE_SIZE = 1000
+DISCOVERY_EXACT_IDS = frozenset({
+    "dphn/Dolphin-Mistral-24B-Venice-Edition",
+    "google/gemma-4-E4B-it",
+    "microsoft/Phi-4-mini-instruct",
+    "mistralai/Mistral-Small-3.1-24B-Instruct-2503",
+    "NousResearch/Hermes-4-14B",
+    "nvidia/AceMath-7B-Instruct",
+    "swiss-ai/Apertus-8B-Instruct-2509",
+    "google/gemma-2-27b-it",
+    "huihui-ai/Huihui-Qwen3.8-27B-abliterated",
+    "inclusionAI/Ling-3.2-air",
+    "meta-llama/Meta-Llama-3.1-70B-Instruct",
+    "Sao10K/L3-8B-Lunaris-v1",
+    "TheDrummer/UnslopNemo-12B-v4.1",
+    "tngtech/DeepSeek-TNG-R1T2-Chimera",
+})
+_MAX_DISCOVERY_PAGES = 128
 _PRESERVED_NATIVE_IDS: set[str] = set()
+
+# Text instruction families, not every upload or re-quantization by a publisher.
+# Use full matches on native IDs; a similarly named community fork is not eligible.
+_CHAT_FAMILIES = tuple(re.compile(pattern) for pattern in (
+    r"google/(?:gemma(?:-\d+)?-(?:[Ee]?\d+(?:[BbMm])?)(?:-[Aa]\d+[Bb])?|translategemma-\d+b)-it",
+    r"microsoft/Phi-[\d.]+-(?:mini|small|medium)(?:-\d+k)?-instruct",
+    r"mistralai/Mistral-(?:\d+B-Instruct-v[\d.]+|Small-[\d.]+-\d+B-Instruct-\d{4})",
+    r"nvidia/AceMath-[\d.]+B-Instruct",
+    r"nvidia/Llama-3\.1-Nemotron-8B-UltraLong-[124]M-Instruct",
+    r"ibm-granite/granite-[\d.]+(?:-\d+b|b)-instruct",
+    r"upstage/SOLAR-[\d.]+B-Instruct-v[\d.]+",
+))
 
 # Shared serving is 256K; the API currently reports the base model's 1M.
 # Full 1M is a separate dedicated offering. Do not raise a lower API limit.
 # https://featherless.ai/blog/minimax-m3-1-flash-is-live-on-featherless
 _SHARED_CONTEXT_CAPS = {"MiniMaxAI/MiniMax-M3.1-Flash": 262_144}
 
+# These native detail responses omit the cached price from their model cards.
+_EXACT_PRICE_CARDS = {
+    "Qwen/Qwen1.5-0.5B-Chat",
+    "Qwen/Qwen2-Math-1.5B-Instruct",
+    "Qwen/Qwen2-Math-7B",
+    "Qwen/Qwen2.5-Coder-3B-Instruct",
+    "Qwen/Qwen2.5-VL-3B-Instruct",
+    "dphn/Dolphin-Mistral-24B-Venice-Edition",
+    "tngtech/DeepSeek-TNG-R1T2-Chimera",
+}
+
+
+def _card_price(native: str, html: str) -> ModelPrice:
+    soup = BeautifulSoup(html, "html.parser")
+    heading = soup.find("h1")
+    if heading is None or heading.get_text(strip=True) != native:
+        raise RuntimeError(f"featherless: wrong price card for {native}")
+    labels = soup.find_all(string=lambda text: isinstance(text, str) and text.strip() == "Pricing:")
+    if len(labels) != 1 or labels[0].parent is None or labels[0].parent.parent is None:
+        raise RuntimeError(f"featherless: missing or ambiguous price card for {native}")
+    label = labels[0].parent.parent.get_text(" ", strip=True)
+    usd = r"(\$[0-9]+(?:\.[0-9]+)?)"
+    match = re.fullmatch(rf"Pricing:\s*Input {usd} / Cached {usd} / Output {usd}", label)
+    if not match:
+        raise RuntimeError(f"featherless: malformed price card for {native}")
+    prompt, cached, completion = map(_table_price, match.groups())
+    if cached > prompt:
+        raise RuntimeError(f"featherless: invalid cache price for {native}")
+    return ModelPrice(prompt, completion, prompt_cached_micro_per_m=cached)
+
+
+def _priced_chat_family(native_id: str, row: dict[str, Any]) -> bool:
+    if not any(pattern.fullmatch(native_id) for pattern in _CHAT_FAMILIES):
+        return False
+    pricing = row.get("pricing")
+    if not isinstance(pricing, dict) or positive_int(row.get("context_length")) is None:
+        return False
+    # Featherless's input/output fields are USD per MILLION, not USD/token.
+    return all((dollars_per_token_to_micro_per_m(pricing.get(k)) or 0) > 0
+               for k in ("prompt", "completion"))
+
 
 def _is_discovery_candidate(row: dict[str, Any]) -> bool:
     native_id = row.get("id")
     return (
         isinstance(native_id, str)
-        and native_id.partition("/")[0] in DISCOVERY_NATIVE_OWNERS
+        and (
+            native_id.partition("/")[0] in DISCOVERY_NATIVE_OWNERS
+            or native_id in DISCOVERY_EXACT_IDS
+            or _priced_chat_family(native_id, row)
+        )
         and row.get("available_on_current_plan") is True
     )
 
@@ -102,29 +176,62 @@ def _committed_native_models() -> list[str]:
     return native_ids
 
 
-def _load_rows(api_key: str) -> list[dict[str, Any]]:
-    _PRESERVED_NATIVE_IDS.clear()
-    query = urlencode(
-        {
+def _listed_candidates(api_key: str) -> dict[str, dict[str, Any]]:
+    candidates: dict[str, dict[str, Any]] = {}
+    seen: set[str] = set()
+    expected_shape: tuple[int, int] | None = None
+    for page in range(1, _MAX_DISCOVERY_PAGES + 1):
+        query = urlencode({
             "available_on_current_plan": "true",
             "status": "active",
             "sort": "-hf_created_at",
-            "page": "1",
+            "page": str(page),
             "per_page": str(DISCOVERY_PAGE_SIZE),
-        }
-    )
-    listing = fetch_json(
-        f"{URL}?{query}",
-        extra_headers={"Authorization": f"Bearer {api_key}"},
-    )
-    if not isinstance(listing, dict) or not isinstance(listing.get("data"), list):
-        raise RuntimeError("featherless: invalid paginated model catalog")
+        })
+        listing = fetch_json(
+            f"{URL}?{query}", extra_headers={"Authorization": f"Bearer {api_key}"},
+            follow_redirects=False,
+        )
+        if not isinstance(listing, dict) or not isinstance(listing.get("data"), list):
+            raise RuntimeError("featherless: invalid paginated model catalog")
+        meta = listing.get("pagination")
+        if not isinstance(meta, dict) or not all(
+            type(meta.get(field)) is int and meta[field] > 0
+            for field in ("current_page", "total_pages", "total_items", "per_page")
+        ):
+            raise RuntimeError("featherless: missing or invalid pagination metadata")
+        total, size, pages = meta["total_items"], meta["per_page"], meta["total_pages"]
+        if (meta["current_page"] != page or pages != (total + size - 1) // size
+                or not page <= pages <= _MAX_DISCOVERY_PAGES or size > DISCOVERY_PAGE_SIZE
+                or (expected_shape is not None and (pages, size) != expected_shape)
+                or not 0 < len(listing["data"]) <= size):
+            raise RuntimeError("featherless: inconsistent or oversized catalog pagination")
+        expected_shape = (pages, size)
+        before = len(seen)
+        for row in listing["data"]:
+            native_id = row.get("id") if isinstance(row, dict) else None
+            if not isinstance(native_id, str) or not native_id:
+                raise RuntimeError("featherless: missing paginated model id")
+            eligible = _is_discovery_candidate(row)
+            if native_id in seen:
+                if (native_id in candidates) != eligible or (eligible and candidates[native_id] != row):
+                    raise RuntimeError("featherless: conflicting duplicate paginated model")
+                continue
+            seen.add(native_id)
+            if eligible:
+                candidates[native_id] = row
+        if len(seen) == before:
+            raise RuntimeError("featherless: catalog page made no progress")
+        # The account listing can return fewer rows than per_page even on
+        # intermediate pages. Only the provider's last page ends the walk.
+        if page == pages:
+            return candidates
+    raise RuntimeError("featherless: incomplete paginated model catalog")
 
-    rows_by_id = {
-        str(row["id"]): row
-        for row in listing["data"]
-        if isinstance(row, dict) and _is_discovery_candidate(row)
-    }
+
+def _load_rows(api_key: str) -> list[dict[str, Any]]:
+    _PRESERVED_NATIVE_IDS.clear()
+    rows_by_id = _listed_candidates(api_key)
     for native_id in dict.fromkeys((*CURATED_NATIVE_MODELS, *_committed_native_models())):
         try:
             payload = fetch_json(
@@ -263,7 +370,11 @@ def _normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if cached is None or cached > current.prompt_micro_per_m:
                 raise RuntimeError(f"featherless: invalid API cache price for {row.get('id')}")
             continue
-        published = models.get(str(row.get("id")), classes.get(str(row.get("model_class"))))
+        native = str(row["id"])
+        if native in _EXACT_PRICE_CARDS:
+            published = _card_price(native, fetch_html(f"https://featherless.ai/models/{native}"))
+        else:
+            published = models.get(native, classes.get(str(row.get("model_class"))))
         if published is None or published.tiers[0].prompt_cached_micro_per_m is None:
             continue
         if (current.prompt_micro_per_m, current.completion_micro_per_m) != (
@@ -284,7 +395,13 @@ CATALOG = DirectOpenAIProvider(
         slug=SLUG,
         base_url=BASE_URL,
         api_key_env="FEATHERLESS_API_KEY",
-        explicit_model_map={},
+        explicit_model_map={
+            "dphn/Dolphin-Mistral-24B-Venice-Edition": "cognitivecomputations/dolphin-mistral-24b-venice-edition",
+            "meta-llama/Meta-Llama-3.1-70B-Instruct": "meta-llama/llama-3.1-70b-instruct",
+            "Sao10K/L3-8B-Lunaris-v1": "sao10k/l3-lunaris-8b",
+            "TheDrummer/UnslopNemo-12B-v4.1": "thedrummer/unslopnemo-12b",
+            "tngtech/DeepSeek-TNG-R1T2-Chimera": "tngtech/deepseek-r1t2-chimera",
+        },
         expected_models=(
             "deepseek/deepseek-v4.1-flash",
             "deepseek/deepseek-v4-flash-0731",
@@ -299,6 +416,12 @@ CATALOG = DirectOpenAIProvider(
         normalize_rows=_normalize_rows,
         pricing_source_url=PRICING_URL,
         canary_max_tokens=32,
+        canary_model_max_tokens={"tngtech/deepseek-r1t2-chimera": 256},
+        canary_require_message=True,
+        canary_require_usage=True,
+        canary_require_model_match=True,
+        canary_batch_limit=12,
+        canary_require_visible_content=True,
     ),
     manifest_path=MANIFEST_PATH,
 )

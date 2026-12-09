@@ -607,8 +607,14 @@ jobs:
           --splitting-algorithm least_duration
           --store-durations --durations-path=durations-${{ matrix.shard }}.json --clean-durations
           --cov=trusted_router --cov-report=
+      # Split weights for later runs (merge_shard_durations.py), advisory: a
+      # failed upload (the artifact service timing out) must not fail the
+      # shard or skip the coverage stash after it, which would fail the
+      # coverage job and block a release whose tests all passed.
       - name: Upload this shard's durations
         if: always()
+        continue-on-error: true
+        timeout-minutes: 5
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: durations-default-${{ matrix.shard }}
@@ -696,8 +702,12 @@ jobs:
           ${HEAVY_FILES}
       - name: Upload this shard's durations
         # Named under durations-default-*, so merge_shard_durations.py's
-        # default profile reads the lane with the eight shards.
+        # default profile reads the lane with the eight shards. Advisory, as
+        # the shards' upload: it cannot fail the lane or skip the coverage
+        # stash.
         if: always()
+        continue-on-error: true
+        timeout-minutes: 5
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: durations-default-heavy-${{ matrix.shard }}
@@ -1066,6 +1076,8 @@ jobs:
       # backend) and waits on /health — no DB service containers needed.
       - name: Homepage JavaScript regression checks
         run: node --test tests/js/homepage_*.test.cjs
+      - name: Stage verified webfonts in the browser test checkout
+        run: python3 scripts/deploy/verify_pelikan.py --stage-tr-preview
       - name: Browser smoke
         run: npm run test:browser
 
@@ -1113,6 +1125,8 @@ jobs:
           '
       - name: Homepage JavaScript regression checks
         run: node --test tests/js/homepage_*.test.cjs
+      - name: Stage verified webfonts in the browser test checkout
+        run: python3 scripts/deploy/verify_pelikan.py --stage-tr-preview
       - name: Browser smoke with every scheduled cutover already past
         run: npm run test:browser
 

@@ -20,7 +20,9 @@ import requests
 from bs4 import BeautifulSoup, Tag
 
 from scripts.pricing.base import safe_exception_summary
+from scripts.pricing.catalog_pages import collect_text_pages, lists_endpoint
 from trusted_router.pricing_approvals import approved_dated_price_transition
+from trusted_router.provider_contracts import DEEPINFRA_TTS_NATIVE
 from trusted_router.provider_lifecycle import MISTRAL_VOXTRAL_TTS_2603_RETIREMENT_AT
 
 HELD_FOR_REVIEW_HEADING = "Held for price review (last published prices kept):"
@@ -31,6 +33,7 @@ SOURCES = {
 SNAPSHOT = Path(__file__).resolve().parents[2] / "src/trusted_router/data/speech_pricing.json"
 GEMINI_URL = "https://ai.google.dev/gemini-api/docs/pricing"
 ELEVENLABS_URL = "https://elevenlabs.io/pricing/api"
+MINIMAX_URL = "https://platform.minimax.io/docs/pricing/overview.md"
 MICROSOFT_URL = "https://microsoft.ai/news/our-first-streaming-transcription-model/"
 TINFOIL_URL = "https://inference.tinfoil.sh/v1/models"
 MISTRAL_MODELS_URL = "https://docs.mistral.ai/models"
@@ -38,6 +41,31 @@ MISTRAL_MODELS_URL = "https://docs.mistral.ai/models"
 
 class MissingSpeechTariff(ValueError):
     """The price page no longer lists the model at all (not a malformed row)."""
+
+
+def parse_deepinfra_character_prices(raw: str) -> dict[str, int]:
+    rows = json.loads(raw, parse_float=Decimal)
+    if not isinstance(rows, list):
+        raise ValueError("Invalid DeepInfra speech inventory")
+    rates = {}
+    for mid, native in DEEPINFRA_TTS_NATIVE.items():
+        matches = [r for r in rows if isinstance(r, dict) and r.get("model_name") == native]
+        if len(matches) != 1:
+            raise MissingSpeechTariff("Missing or duplicate DeepInfra speech tariff")
+        row = matches[0]
+        price = row.get("pricing")
+        if (row.get("type") != "text-to-speech" or any(row.get(k) for k in ("private", "deprecated", "replaced_by"))
+                or not isinstance(price, dict) or price.get("type") != "input_character_length"
+                or any(price.get(k) for k in ("discount", "table"))):
+            raise ValueError("Unsupported DeepInfra speech unit or lifecycle")
+        value = price.get("cents_per_input_chars")
+        if type(value) not in (int, Decimal):
+            raise ValueError("Invalid DeepInfra character tariff")
+        micro_per_m = Decimal(value) * 10_000_000_000
+        if not micro_per_m.is_finite() or micro_per_m <= 0 or micro_per_m != micro_per_m.to_integral_value():
+            raise ValueError("Invalid DeepInfra character rate")
+        rates[mid] = int(micro_per_m)
+    return rates
 
 
 def parse_tinfoil_request_prices(raw: str) -> dict[str, int]:
@@ -54,7 +82,7 @@ def parse_tinfoil_request_prices(raw: str) -> dict[str, int]:
         pricing = row.get("pricing")
         if (
             model in prices or row.get("type") != "tts"
-            or row.get("endpoints") != ["/v1/audio/speech"]
+            or not lists_endpoint(row, "/v1/audio/speech")
             or not isinstance(pricing, dict)
             or pricing.get("inputTokenPricePer1M") != 0
             or pricing.get("outputTokenPricePer1M") != 0
@@ -72,13 +100,38 @@ def parse_tinfoil_request_prices(raw: str) -> dict[str, int]:
     return prices
 
 
+def parse_minimax_prices(markdown: str) -> dict[str, int]:
+    wanted = {"speech-2.8-hd", "speech-2.8-turbo"}
+    prices: dict[str, int] = {}
+    for line in markdown.splitlines():
+        if not line.startswith("|") or not line.rstrip().endswith("|"):
+            continue
+        cells = [s.strip() for s in line.strip().strip("|").split("|")]
+        if len(cells) != 4 or cells[0] != "**T2A** (Sync)" or cells[1] not in wanted:
+            continue
+        model = "minimax/" + cells[1]
+        match = re.fullmatch(r"\\?\$(\d+(?:\.\d+)?)\s*/\s*M characters", cells[3])
+        if model in prices or not match:
+            raise ValueError(f"Ambiguous MiniMax sync speech character tariff: {model}")
+        micro = Decimal(match[1]) * 1_000_000
+        if micro <= 0 or micro != int(micro):
+            raise ValueError(f"Invalid MiniMax character tariff: {model}")
+        prices[model] = int(micro)
+    if len(prices) != len(wanted):
+        raise ValueError("Missing MiniMax sync speech tariffs")
+    return prices
+
+
 def parse_elevenlabs_prices(html: str) -> dict[str, int]:
     soup = BeautifulSoup(html, "html.parser")
     prices = {}
     for name, models in (
         ("v3", ("eleven-v3",)),
+        ("v4", ("eleven-v4",)),
+        ("v4 Turbo", ("eleven-v4-turbo",)),
+        ("v3 Conversational", ("eleven-v3-conversational",)),
         ("v2 Multilingual", ("eleven-multilingual-v2",)),
-        ("Flash / Turbo", ("eleven-flash-v2.5", "eleven-turbo-v2.5")),
+        ("Flash / Turbo", ("eleven-flash-v2", "eleven-flash-v2.5", "eleven-turbo-v2.5")),
     ):
         rates = set()
         for heading in soup.find_all("h3", string=name):
@@ -282,22 +335,77 @@ def parse_character_price(model: str, html: str) -> int:
     return found.pop()
 
 
+# Mistral has printed lifecycle dates as "10/31/2026" and, since 2026-11-28,
+# as "Oct 31, 2026". Anything date-shaped in another form is rejected.
+_MISTRAL_DATE_SHAPE = re.compile(r"\b\d{1,2}/\d{1,2}/\d{4}\b|\b[A-Z][a-z]+\.? \d{1,2}, \d{4}\b")
+_MISTRAL_DATE_FORMATS = ("%m/%d/%Y", "%b %d, %Y", "%B %d, %Y")
+
+
+def _mistral_lifecycle_dates(text: str, upstream_id: str) -> list[date]:
+    dates: list[date] = []
+    for match in _MISTRAL_DATE_SHAPE.findall(text):
+        for fmt in _MISTRAL_DATE_FORMATS:
+            try:
+                dates.append(datetime.strptime(match.replace(".", ""), fmt).date())
+                break
+            except ValueError:
+                continue
+        else:
+            raise ValueError(f"Unrecognized Mistral lifecycle dates for {upstream_id}")
+    return dates
+
+
+def _mistral_lifecycle_columns(table: Tag | None) -> tuple[int, int, int] | None:
+    """(column count, deprecation index, retirement index) from a header row."""
+    header = table.find("tr") if table else None
+    if not isinstance(header, Tag) or not header.find("th"):
+        return None
+    names = [
+        cell.get_text(" ", strip=True).lower()
+        for cell in header.find_all(["td", "th"], recursive=False)
+    ]
+    if names.count("deprecation") != 1 or names.count("retirement") != 1:
+        raise ValueError("Unrecognized Mistral lifecycle table columns")
+    return len(names), names.index("deprecation"), names.index("retirement")
+
+
 def parse_mistral_lifecycle(html: str, upstream_id: str) -> tuple[date, date]:
-    """Return (deprecated_on, retires_on) from Mistral's deprecated-models table."""
+    """Return (deprecated_on, retires_on) from Mistral's deprecated-models table.
+
+    A row matches when one of its cells lists ``upstream_id`` as a whole
+    token: the API cell can also carry aliases ("voxtral-mini-2602
+    voxtral-mini-latest"). A headed table must put exactly one date in each of
+    its Deprecation and Retirement columns; the legacy headerless table must
+    carry exactly two dates across the row.
+    """
     soup = BeautifulSoup(html, "html.parser")
     found: list[tuple[date, date]] = []
     for row in soup.select("table tr"):
         cells = row.find_all(["td", "th"], recursive=False)
-        if not any(cell.get_text(" ", strip=True) == upstream_id for cell in cells):
+        if not any(upstream_id in cell.get_text(" ", strip=True).split() for cell in cells):
             continue
         heading = row.find_previous(["h2", "h3"])
         if heading is None or "deprecated" not in heading.get_text(" ", strip=True).lower():
             continue
-        dates = [
-            datetime.strptime(match, "%m/%d/%Y").date()
-            for cell in cells
-            for match in re.findall(r"\b\d{1,2}/\d{1,2}/\d{4}\b", cell.get_text(" ", strip=True))
-        ]
+        columns = _mistral_lifecycle_columns(row.find_parent("table"))
+        if columns is None:
+            dates = [
+                when
+                for cell in cells
+                for when in _mistral_lifecycle_dates(cell.get_text(" ", strip=True), upstream_id)
+            ]
+        else:
+            width, deprecation, retirement = columns
+            if len(cells) != width:
+                raise ValueError(f"Unrecognized Mistral lifecycle dates for {upstream_id}")
+            dates = []
+            for index in (deprecation, retirement):
+                cell_dates = _mistral_lifecycle_dates(
+                    cells[index].get_text(" ", strip=True), upstream_id
+                )
+                if len(cell_dates) != 1:
+                    raise ValueError(f"Unrecognized Mistral lifecycle dates for {upstream_id}")
+                dates.extend(cell_dates)
         if len(dates) != 2 or dates[0] >= dates[1]:
             raise ValueError(f"Unrecognized Mistral lifecycle dates for {upstream_id}")
         found.append((dates[0], dates[1]))
@@ -315,8 +423,12 @@ def _mistral_source(today: date) -> Updates:
     page still shows that exact schedule; anything else holds for review.
     """
     model = "mistralai/voxtral-mini-tts-2603"
+    from scripts.pricing.mistral_media import audio_input_rate
+
+    html = _fetch_text(SOURCES[model])
+    rates = {}
     try:
-        return {"prices": {model: parse_character_price(model, _fetch_text(SOURCES[model]))}}
+        rates[model] = parse_character_price(model, html)
     except MissingSpeechTariff:
         deprecated_on, retires_on = parse_mistral_lifecycle(
             _fetch_text(MISTRAL_MODELS_URL), "voxtral-mini-tts-2603"
@@ -328,7 +440,8 @@ def _mistral_source(today: date) -> Updates:
             ) from None
         if not deprecated_on <= today < retires_on:
             raise ValueError(f"No published Mistral tariff for {model}") from None
-        return {}
+    rates["mistralai/voxtral-mini-tts-3"] = audio_input_rate(html, "Voxtral Mini TTS 3", "M Chars")
+    return {"prices": rates}
 
 
 # Section of the snapshot each source refreshes, keyed by model id.
@@ -340,7 +453,9 @@ def _fetch_text(url: str) -> str:
     headers = {"User-Agent": "Mozilla/5.0"} if url == ELEVENLABS_URL else {}
     response = requests.get(url, headers=headers, timeout=30)
     response.raise_for_status()
-    return response.text
+    return collect_text_pages(url, response, lambda target: requests.get(
+        target, headers=headers, timeout=30, allow_redirects=False,
+    ))
 
 
 def _character_source(model: str) -> Updates:
@@ -349,9 +464,11 @@ def _character_source(model: str) -> Updates:
 
 def _sources(today: date) -> list[tuple[str, Callable[[], Updates]]]:
     return [
+        ("deepinfra", lambda: {"prices": parse_deepinfra_character_prices(_fetch_text("https://api.deepinfra.com/models/list"))}),
         ("mistral", lambda: _mistral_source(today)),
         ("xai", lambda: _character_source("x-ai/grok-voice-tts-1.0")),
         ("elevenlabs", lambda: {"prices": parse_elevenlabs_prices(_fetch_text(ELEVENLABS_URL))}),
+        ("minimax", lambda: {"prices": parse_minimax_prices(_fetch_text(MINIMAX_URL))}),
         ("microsoft", lambda: {"prices": parse_microsoft_prices(_fetch_text(MICROSOFT_URL))}),
         ("gemini", lambda: {
             "token_prices": parse_gemini_token_prices(_fetch_text(GEMINI_URL), today=today),

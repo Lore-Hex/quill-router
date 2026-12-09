@@ -48,6 +48,7 @@ from trusted_router.catalog import (
     model_to_openrouter_shape,
     offers_chat,
 )
+from trusted_router.homepage import public_catalog_claim
 from trusted_router.measured import measured_snapshot
 from trusted_router.seo_meta import provider_link_rel
 from trusted_router.storage_models import utcnow
@@ -102,7 +103,7 @@ _ROUTE_DESCRIPTIONS = {
         "Readable alias for the same verified compute, provider-E2EE and explicit-ZDR route pool."
     ),
     TRUSTED_MODEL_ID: (
-        "Confidential inference only from operators selected by TrustedRouter "
+        "Verified inference only from operators selected by TrustedRouter "
         "for operator physical security and reliability history. Every fallback stays in this tier."
     ),
     SYNTH_MODEL_ID: (
@@ -135,12 +136,14 @@ def choose_catalog_payload(*, test_mode: bool = False) -> dict[str, Any]:
         test_mode=test_mode,
     )
     measured = measured_snapshot(test_mode=test_mode)
-    return build_choose_catalog_payload(
+    payload = build_choose_catalog_payload(
         catalog_models=catalog_models,
         quality_models=quality.get("models", {}),
         quality_updated_at=quality.get("updated_at", ""),
         measured=measured,
     )
+    payload["catalog_breadth_label"] = public_catalog_claim()
+    return payload
 
 
 def build_choose_catalog_payload(

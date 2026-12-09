@@ -10,8 +10,14 @@
  *   3. Drive the MetaMask SIWE handshake against /v1/auth/wallet/*.
  */
 
+interface HumanCheck {
+  sitekey: string;
+  action: string;
+}
+
 interface ChallengeResponse {
-  data: { message: string; nonce: string; expires_at: string };
+  // human_check: present when the wallet sign-up check is on, for every address.
+  data: { message: string; nonce: string; expires_at: string; human_check?: HumanCheck };
 }
 
 interface VerifyResponse {
@@ -43,6 +49,13 @@ function applySigninTarget(): void {
         "Accounts created for this app start at $0. After sign in, add credits and choose the maximum this app may spend.";
       // setSigninMode() must leave the app-flow note alone.
       creditNote.dataset.locked = "1";
+    }
+    // People arriving from another app's "Sign in with TrustedRouter" button
+    // are signing in, so the header button says so and opens sign-in mode.
+    const headerButton = document.querySelector<HTMLElement>('.trnav [data-action="open-signin"]');
+    if (headerButton) {
+      headerButton.textContent = "Sign in";
+      headerButton.dataset.signinMode = "signin";
     }
   }
 }
@@ -145,6 +158,76 @@ function trackFunnelEvent(event: MarketingFunnelEvent): void {
   });
 }
 
+// Shared click tracker for every page that loads this script. It sends fixed
+// labels only: where on the page (section), what kind of control, and for a
+// link the destination path (same site) or host (elsewhere). Never link text,
+// queries, fragments or anything typed. The Axiom export maps paths to page names.
+type ClickSection = "site_menu" | "header" | "body" | "footer";
+type ClickKind = "sign_in" | "link" | "outside_link" | "same_page" | "copy" | "expand" | "button";
+interface ClickDetails {
+  section: ClickSection;
+  kind: ClickKind;
+  destination_path?: string;
+  destination_host?: string;
+}
+const CLICKABLE = "a[href], button, summary, [role='button']";
+// Caps one page view's events, so repeated copy or tab clicks cannot flood the feed.
+const MAX_TRACKED_CLICKS = 30;
+let trackedClicks = 0;
+
+function clickSection(element: Element): ClickSection | null {
+  // Pop-ups (the sign-in dialog) report through their own events.
+  if (element.closest("dialog")) return null;
+  if (element.closest(".trnav")) return "site_menu";
+  if (element.closest(".site-footer")) return "footer";
+  if (element.closest(".public-hero, .compare-hero, main > section:first-of-type")) return "header";
+  if (element.closest("main")) return "body";
+  return null;
+}
+
+// Copy buttons come from several components: each has a data-*copy* attribute, the
+// copy-code action, or a label starting "Copy". The label is read here, never sent.
+function isCopyControl(element: HTMLElement): boolean {
+  if (element.closest('[data-action="copy-code"]')) return true;
+  if (element.getAttributeNames().some((name) => name.startsWith("data-") && name.includes("copy"))) return true;
+  return /^copy\b/i.test((element.getAttribute("aria-label") || element.textContent || "").trim());
+}
+
+function clickDetails(element: HTMLElement): Omit<ClickDetails, "section"> {
+  if (element.closest('[data-action="open-signin"]')) return { kind: "sign_in" };
+  if (isCopyControl(element)) return { kind: "copy" };
+  if (element.tagName === "SUMMARY") return { kind: "expand" };
+  if (!(element instanceof HTMLAnchorElement)) return { kind: "button" };
+  let url: URL;
+  try {
+    url = new URL(element.href, location.href);
+  } catch {
+    return { kind: "link" };
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return { kind: "outside_link" };
+  if (url.origin !== location.origin) return { kind: "outside_link", destination_host: url.hostname };
+  if (url.pathname === location.pathname && url.hash) return { kind: "same_page" };
+  return { kind: "link", destination_path: url.pathname };
+}
+
+function trackPageClick(target: HTMLElement): void {
+  const element = target.closest(CLICKABLE) as HTMLElement | null;
+  if (!element || trackedClicks >= MAX_TRACKED_CLICKS) return;
+  const section = clickSection(element);
+  if (!section) return;
+  trackedClicks += 1;
+  const click: ClickDetails = { section, ...clickDetails(element) };
+  void fetch("/analytics/events", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ event: "page.clicked", click }),
+    credentials: "same-origin",
+    keepalive: true,
+  }).catch(() => {
+    /* measurement is best-effort and must never interrupt navigation */
+  });
+}
+
 function trackEngagedLanding(): void {
   // Every page load counts once as "viewed"; "engaged" follows after 1.5 s on
   // a visible page. Bounce rate = 1 - engaged / viewed.
@@ -224,6 +307,120 @@ function setSigninError(message: string): void {
   }
 }
 
+// Turnstile loads only when a wallet challenge asks for a human check (the
+// control service's wallet sign-up check is on). The page cannot know that in
+// advance: it is often rendered by the public service.
+const TURNSTILE_SCRIPT = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+// How long a sign-in waits on Cloudflare before going on without a token:
+// briefly for the script and a silent check, longer once the widget asks the
+// visitor to click.
+const HUMAN_CHECK_WAIT_MS = 10_000;
+const HUMAN_CHECK_INTERACTIVE_WAIT_MS = 120_000;
+let turnstileLoad: Promise<TurnstileApi | null> | null = null;
+let pendingHumanCheck: Promise<string> | null = null;
+
+function loadTurnstile(): Promise<TurnstileApi | null> {
+  if (window.turnstile) return Promise.resolve(window.turnstile);
+  if (!turnstileLoad) {
+    turnstileLoad = new Promise((resolve) => {
+      const script = document.createElement("script");
+      script.src = TURNSTILE_SCRIPT;
+      script.async = true;
+      const nonce = document.querySelector<HTMLScriptElement>("script[nonce]")?.nonce;
+      if (nonce) script.nonce = nonce;
+      script.onload = () => resolve(window.turnstile ?? null);
+      script.onerror = () => {
+        // Blocked or offline: a later click tries again.
+        turnstileLoad = null;
+        resolve(null);
+      };
+      document.head.appendChild(script);
+    });
+  }
+  return turnstileLoad;
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return new Promise((resolve) => {
+    const timer = window.setTimeout(() => resolve(fallback), ms);
+    promise.then(
+      (value) => {
+        window.clearTimeout(timer);
+        resolve(value);
+      },
+      () => {
+        window.clearTimeout(timer);
+        resolve(fallback);
+      },
+    );
+  });
+}
+
+// A Turnstile token for the wallet verify, or "" when the challenge asks for
+// none or the check could not run. The server checks the token only when the
+// sign-in would create an account, so "" never stops an existing account
+// signing in; a new one is told to complete the check.
+function humanCheckToken(check: HumanCheck | undefined): Promise<string> {
+  const box = document.getElementById("signinHumanCheck");
+  if (!check?.sitekey || !check.action || !box) return Promise.resolve("");
+  if (!pendingHumanCheck) {
+    pendingHumanCheck = runHumanCheck(check.sitekey, check.action, box).finally(() => {
+      pendingHumanCheck = null;
+    });
+  }
+  return pendingHumanCheck;
+}
+
+async function runHumanCheck(sitekey: string, action: string, box: HTMLElement): Promise<string> {
+  // A stalled script (a blackholed connection, not an error) must not hold
+  // up an existing account's sign-in.
+  const api = await withTimeout(loadTurnstile(), HUMAN_CHECK_WAIT_MS, null);
+  if (!api) return "";
+  box.replaceChildren();
+  box.removeAttribute("hidden");
+  return new Promise<string>((resolve) => {
+    let done = false;
+    let widget: string | undefined;
+    // finish runs no earlier than this timer fires, after it is defined below.
+    let timer = window.setTimeout(() => finish(""), HUMAN_CHECK_WAIT_MS);
+    const finish = (token: string): void => {
+      if (done) return;
+      done = true;
+      window.clearTimeout(timer);
+      // Removed after the widget's own callback has returned.
+      window.setTimeout(() => {
+        if (widget !== undefined) api.remove(widget);
+        box.replaceChildren();
+        box.setAttribute("hidden", "");
+      }, 0);
+      resolve(token);
+    };
+    try {
+      widget = api.render(box, {
+        sitekey,
+        action,
+        // Shown only if Cloudflare needs the visitor to click.
+        appearance: "interaction-only",
+        retry: "never",
+        callback: (token) => finish(token),
+        // The visitor has a checkbox to click: give them longer.
+        "before-interactive-callback": () => {
+          window.clearTimeout(timer);
+          timer = window.setTimeout(() => finish(""), HUMAN_CHECK_INTERACTIVE_WAIT_MS);
+        },
+        "error-callback": () => {
+          finish("");
+          return true;
+        },
+        "timeout-callback": () => finish(""),
+        "unsupported-callback": () => finish(""),
+      });
+    } catch {
+      finish("");
+    }
+  });
+}
+
 async function startMetaMaskSignin(): Promise<void> {
   setSigninError("");
   const ethereum = window.ethereum;
@@ -259,6 +456,11 @@ async function startMetaMaskSignin(): Promise<void> {
     setSigninError(refusal || "Unable to start sign-in. Please try again.");
     return;
   }
+  // Before the signature, so any click the check needs comes first. The
+  // server reads the token only if this sign-in creates an account.
+  // (The server reuses an unexpired challenge, so a check that outlasts it
+  // fails verify; the next click then gets a fresh challenge.)
+  const turnstileToken = await humanCheckToken(challenge.data.human_check);
 
   let signature: string;
   try {
@@ -271,9 +473,10 @@ async function startMetaMaskSignin(): Promise<void> {
     return;
   }
 
+  const signed = { address, signature, nonce: challenge.data.nonce };
   const verify = await postJSON<VerifyResponse>(
     "/v1/auth/wallet/verify",
-    { address, signature, nonce: challenge.data.nonce },
+    turnstileToken ? { ...signed, turnstile_token: turnstileToken } : signed,
     noteRefusal,
   );
   if (!verify?.data?.redirect) {
@@ -296,7 +499,9 @@ async function postJSON<T>(
       credentials: "same-origin",
     });
     if (!res.ok) {
-      if (res.status === 403 && onForbidden) {
+      // 403 and 503 carry a reason worth showing (a refusal, or a human
+      // check that could not run).
+      if ((res.status === 403 || res.status === 503) && onForbidden) {
         const refused = (await res.json()) as { error?: { message?: string } };
         if (refused?.error?.message) onForbidden(refused.error.message);
       }
@@ -332,21 +537,24 @@ function applyAuthAwareChrome(): void {
   if (!hasSignedInHint()) return;
   document.querySelectorAll('[data-action="open-signin"]').forEach((el) => {
     // The marketing chrome has two of these:
-    //   header nav: <button>Sign in</button>
-    //   hero CTA:   <button>Get an API key</button>
-    // For a signed-in user, both should become "Open console" links.
+    //   header nav: <button>Sign up</button>
+    //   hero CTA:   <button>Start building</button>
+    // For a signed-in user, the header says "Console" and page buttons
+    // "Open console"; both link to the console.
     const replacement = document.createElement("a");
     replacement.href = "/console/api-keys";
     replacement.className = (el as HTMLElement).className;
     // The homepage's three API-key buttons (data-homepage-cta) read
-    // "Get my API key" and keep their marker so click tracking survives.
-    const homepageCta = el.hasAttribute("data-homepage-cta");
-    replacement.textContent = homepageCta
-      ? "Get my API key"
-      : el.getAttribute("data-signin-mode") === "signup" || (el.textContent || "").trim().toLowerCase().includes("api key")
-        ? "Open console"
-        : "Console";
-    if (homepageCta) replacement.setAttribute("data-homepage-cta", "");
+    // "Get my API key" and keep their marker so click tracking survives. The
+    // header button stays the short "Console" so it fits on phones.
+    if (el.hasAttribute("data-homepage-cta")) {
+      replacement.textContent = "Get my API key";
+      replacement.setAttribute("data-homepage-cta", "");
+    } else {
+      const pageSignup = !el.closest(".trnav")
+        && (el.getAttribute("data-signin-mode") === "signup" || (el.textContent || "").trim().toLowerCase().includes("api key"));
+      replacement.textContent = pageSignup ? "Open console" : "Console";
+    }
     el.replaceWith(replacement);
   });
   // Sign-up notes ("No card required...", free tokens, starter credit) are for
@@ -368,6 +576,7 @@ function init(): void {
   document.addEventListener("click", (event) => {
     const target = event.target as HTMLElement | null;
     if (!target) return;
+    trackPageClick(target);
     const opener = target.closest('[data-action="open-signin"]') as HTMLElement | null;
     if (opener) {
       event.preventDefault();

@@ -62,6 +62,7 @@ import {
 }
 
 resource "google_compute_url_map" "control" {
+  depends_on      = [google_compute_backend_bucket.webfonts, google_storage_bucket_iam_member.webfont_reader]
   name            = "trusted-router-control-map"
   default_service = "projects/${local.gcp_project_id}/global/backendServices/trusted-router-public-backend"
 
@@ -106,7 +107,7 @@ resource "google_compute_url_map" "control" {
         "/v1", "/v1/*", "/models/user", "/v1/models/user", "/bedrock-group-buy", "/bedrock-group-buy/*",
         "/google_oauth_callback", "/github_oauth_callback", "/console", "/console/*", "/provider", "/provider/*",
         "/mcp", "/chat-proxy", "/chat-proxy/*", "/auth", "/auth/*", "/byok", "/byok/*", "/credits", "/credits/*",
-        "/billing", "/billing/*", "/broadcast", "/broadcast/*", "/custom-models", "/custom-models/*",
+        "/billing", "/billing/*", "/broadcast", "/broadcast/*", "/pool/orders", "/custom-models", "/custom-models/*",
         "/user-models", "/user-models/*", "/earnings", "/earnings/*", "/key", "/keys", "/keys/*", "/activity", "/requests", "/requests/*", "/generation", "/generation/*",
         "/client-events", "/workspaces", "/workspaces/*", "/organization", "/organization/*", "/chat/completions",
         "/messages", "/embeddings", "/responses", "/audio", "/audio/*", "/rerank", "/videos", "/videos/*",
@@ -175,6 +176,13 @@ resource "google_compute_url_map" "control" {
         }
       }
     }
+
+    # Keep every existing path_rule at its state index; Terraform models these
+    # as a list even though the LB selects the most specific matching path.
+    path_rule {
+      paths   = local.webfont_paths
+      service = local.webfont_link
+    }
   }
 
   dynamic "path_matcher" {
@@ -182,6 +190,19 @@ resource "google_compute_url_map" "control" {
     content {
       name            = path_matcher.value.name
       default_service = path_matcher.value.redirect == null ? local.exchange_bucket : null
+
+      # Use a matcher-level error policy, not the shared bucket's website fallback.
+      dynamic "default_custom_error_response_policy" {
+        for_each = path_matcher.value.name == "exchange-new-york" && path_matcher.value.redirect == null ? [1] : []
+        content {
+          error_service = local.exchange_bucket
+          error_response_rule {
+            match_response_codes   = ["404"]
+            path                   = "/new-york/404.html"
+            override_response_code = 404
+          }
+        }
+      }
 
       dynamic "default_url_redirect" {
         for_each = path_matcher.value.redirect == null ? [] : [path_matcher.value.redirect]
@@ -203,6 +224,14 @@ resource "google_compute_url_map" "control" {
               path_prefix_rewrite = "/${path_matcher.value.slug}/${path_rule.value.file}"
             }
           }
+        }
+      }
+
+      dynamic "path_rule" {
+        for_each = path_matcher.value.name == "exchange-new-york" ? [1] : []
+        content {
+          paths   = local.webfont_paths
+          service = local.webfont_link
         }
       }
     }

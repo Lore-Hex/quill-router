@@ -3,7 +3,7 @@ const { test, expect } = require("@playwright/test");
 test("provider contact address appears only when a visitor uses the link", async ({ page }) => {
   await page.goto("/providers/marketplace");
   const contacts = page.locator("a[data-provider-contact]");
-  const inbox = "provider.ops@nytex.com";
+  const inbox = "ops@nytex.com";
   const plain = "mailto:" + inbox;
   const application = plain + "?subject=Provider%20marketplace%20application%20for%20%5Bcompany%5D";
   await expect(contacts).toHaveCount(4);

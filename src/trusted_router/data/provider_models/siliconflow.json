@@ -2,8 +2,8 @@
   "_about": "Provider-native supplement for SiliconFlow models whose live /v1/models feed is ahead of the shared snapshot. Verified against https://api.siliconflow.com/v1/models on 2026-06-22.",
   "provider": "siliconflow",
   "source": "https://api.siliconflow.com/v1/models",
-  "generated_at": "2026-11-27T13:06:32Z",
-  "model_count": 85,
+  "generated_at": "2026-12-09T13:37:35Z",
+  "model_count": 88,
   "models": [
     {
       "id": "z-ai/glm-5.2",
@@ -1072,9 +1072,11 @@
       "status": 1,
       "id": "qwen/qwen3-vl-30b-a3b-thinking",
       "upstream_id": "Qwen/Qwen3-VL-30B-A3B-Thinking",
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 290000,
-      "output_token_price_per_m": 1000000
+      "output_token_price_per_m": 1000000,
+      "missing_since": "2026-12-01",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Qwen/Qwen3-VL-32B-Instruct",
@@ -1311,9 +1313,11 @@
       "status": 1,
       "id": "stepfun-ai/step-3.5-flash",
       "upstream_id": "stepfun-ai/Step-3.5-Flash",
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 100000,
-      "output_token_price_per_m": 300000
+      "output_token_price_per_m": 300000,
+      "missing_since": "2026-12-01",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "tencent/Hunyuan-A13B-Instruct",
@@ -1332,7 +1336,10 @@
       "id": "tencent/hunyuan-a13b-instruct",
       "upstream_id": "tencent/Hunyuan-A13B-Instruct",
       "input_token_price_per_m": 140000,
-      "output_token_price_per_m": 570000
+      "output_token_price_per_m": 570000,
+      "missing_since": "2026-12-01",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "tencent/Hy3",
@@ -1723,6 +1730,71 @@
       "routable": false,
       "routable_reason": "awaiting-price",
       "unresolved_since": "2026-11-12"
+    },
+    {
+      "display_name": "XingChenAGI/Xing4.1-Preview",
+      "title": "XingChenAGI/Xing4.1-Preview",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "xingchenagi/xing4.1-preview",
+      "upstream_id": "XingChenAGI/Xing4.1-Preview",
+      "routable": false,
+      "routable_reason": "awaiting-price",
+      "unresolved_since": "2026-12-03"
+    },
+    {
+      "display_name": "OpenMOSS-Team/MOSS-Image",
+      "title": "OpenMOSS-Team/MOSS-Image",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openmoss-team/moss-image",
+      "upstream_id": "OpenMOSS-Team/MOSS-Image",
+      "routable": false,
+      "routable_reason": "awaiting-price",
+      "unresolved_since": "2026-12-07"
+    },
+    {
+      "display_name": "Kev-4B",
+      "title": "Kev-4B",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "jaredpalmer/kev-4b",
+      "upstream_id": "Kev-4B",
+      "context_length": 8192,
+      "routable": true,
+      "supported_features": [],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://www.siliconflow.com/models/kev-4b",
+      "pricing_valid_until": "2026-12-10T12:00:00+00:00",
+      "input_token_price_per_m": 42000,
+      "output_token_price_per_m": 0
     }
   ],
   "price_scale": "microdollars_per_million"

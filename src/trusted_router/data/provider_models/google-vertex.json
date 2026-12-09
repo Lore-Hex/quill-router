@@ -3,8 +3,8 @@
   "provider": "google-vertex",
   "source": "https://aiplatform.googleapis.com/v1beta1/publishers/google/models",
   "pricing_source": "https://cloud.google.com/vertex-ai/generative-ai/pricing",
-  "generated_at": "2026-11-27T13:06:32Z",
-  "model_count": 50,
+  "generated_at": "2026-12-09T10:24:50Z",
+  "model_count": 51,
   "models": [
     {
       "id": "google/gemini-3.6-flash",
@@ -666,9 +666,9 @@
       "routable": true,
       "canary_status_code": 200,
       "canary_verified_at": "2026-11-10T16:44:15Z",
-      "input_token_price_per_m": 2000000,
-      "output_token_price_per_m": 10000000,
-      "cached_input_token_price_per_m": 100000
+      "input_token_price_per_m": 4000000,
+      "output_token_price_per_m": 20000000,
+      "cached_input_token_price_per_m": 200000
     },
     {
       "display_name": "Gemini 4 Argon",
@@ -692,9 +692,9 @@
       "features": [],
       "canary_status_code": 200,
       "canary_verified_at": "2026-10-21T14:39:45.403721+00:00",
-      "input_token_price_per_m": 2000000,
-      "output_token_price_per_m": 10000000,
-      "cached_input_token_price_per_m": 100000
+      "input_token_price_per_m": 4000000,
+      "output_token_price_per_m": 20000000,
+      "cached_input_token_price_per_m": 200000
     },
     {
       "display_name": "google/gemini-3.5-transcribe",
@@ -1260,6 +1260,25 @@
       "status": 1,
       "id": "google/gemini-4-neon",
       "upstream_id": "gemini-4-neon",
+      "routable": false,
+      "routable_reason": "unsupported-vertex-api"
+    },
+    {
+      "display_name": "google/gemini-nano-banana-3",
+      "title": "gemini-nano-banana-3",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "google/gemini-nano-banana-3",
+      "upstream_id": "gemini-nano-banana-3",
       "routable": false,
       "routable_reason": "unsupported-vertex-api"
     }

@@ -15,7 +15,7 @@ import json
 from dataclasses import replace
 from datetime import datetime
 
-from trusted_router import fortanix_launch, provider_lifecycle
+from trusted_router import design_billing, fortanix_launch, provider_lifecycle
 from trusted_router.catalog_aliases import consolidate_model_routes
 from trusted_router.catalog_data import (  # noqa: F401 - re-exported for back-compat
     _EMBEDDING_SPECS,
@@ -293,7 +293,7 @@ MODELS: dict[str, Model] = {
     ),
     E2E_MODEL_ID: Model(
         id=E2E_MODEL_ID,
-        name="TrustedRouter E2E",
+        name="TrustedRouter Verified (E2EE)",
         provider="trustedrouter",
         context_length=128_000,
         supports_messages=False,
@@ -311,7 +311,7 @@ MODELS: dict[str, Model] = {
     ),
     CONFIDENTIAL_MODEL_ID: Model(
         id=CONFIDENTIAL_MODEL_ID,
-        name="TrustedRouter Confidential",
+        name="TrustedRouter Verified (Confidential alias)",
         provider="trustedrouter",
         context_length=128_000,
         supports_messages=False,
@@ -1376,6 +1376,12 @@ for _speech in SPEECH_MODELS.values():
             provider_policy="Azure Speech MAI preview; no route-specific ZDR commitment verified.",
             provider_policy_url="https://learn.microsoft.com/en-us/azure/ai-services/speech-service/mai-voices",
         )
+    if _speech.provider in {"deepinfra", "minimax"}:
+        _MODEL_PROVIDER_PRIVACY_OVERRIDES[(_speech.id, _speech.provider)] = ModelProviderPrivacyOverride(
+            privacy_tier=0, provider_zero_data_retention=False,
+            provider_confidential_compute=False, provider_e2ee=False,
+            provider_policy="No verified audio-specific retention commitment.", provider_policy_url=_speech.pricing_source,
+        )
     MODELS[_speech.id] = Model(
         id=_speech.id, name=_speech.name, provider=_speech.provider,
         upstream_id=_speech.upstream_id, context_length=8192 if _speech.token_billed else 0,
@@ -1414,7 +1420,8 @@ for _transcription in TRANSCRIPTION_MODELS.values():
         completion_price_microdollars_per_million_tokens=customer_fixed_price_microdollars(_transcription.output_token_cost),
         published_prompt_price_microdollars_per_million_tokens=customer_fixed_price_microdollars(_transcription.input_token_cost),
         published_completion_price_microdollars_per_million_tokens=customer_fixed_price_microdollars(_transcription.output_token_cost),
-        supported_parameters=("language", "response_format") + (("timestamp_granularities",) if "verbose_json" in _transcription.response_formats else ()),
+        supported_parameters=(("response_format",) if _transcription.basic_batch else ("language", "response_format"))
+        + (("timestamp_granularities",) if "verbose_json" in _transcription.response_formats else ()),
         documentation=ModelDocumentation(
             description="File transcription, billed from reported audio input and text output tokens." if _transcription.token_billed else "File transcription, billed per request or audio duration, not text tokens.",
             input_format="POST /v1/audio/transcriptions with multipart file or base64 input_audio, and model. PCM WAV or MP3, at most 7 MiB and ten minutes.",
@@ -1445,6 +1452,41 @@ _MODEL_PROVIDER_PRIVACY_OVERRIDES[(FETCH_MODEL_ID, "deepseek")] = ModelProviderP
 )
 
 MODEL_ENDPOINTS: dict[str, ModelEndpoint] = _build_endpoints(MODELS)
+_juice_visible = design_billing.purchases_enabled()
+_juice_prompt_per_million = design_billing.JUICE_V1.prompt_microdollars * 1_000_000
+_juice_completion_per_million = design_billing.JUICE_V1.completion_microdollars * 1_000_000
+PROVIDERS[design_billing.PROVIDER] = Provider(
+    slug=design_billing.PROVIDER, name="Juice by MagicPath", supports_chat=False,
+    supports_prepaid=True, supports_byok=False, internal_only=not _juice_visible,
+    provider_zero_data_retention=False, provider_confidential_compute=False, provider_e2ee=False,
+    provider_policy="Juice stores design jobs and hosted assets until deletion.",
+    provider_policy_url="https://tryjuice.ai/platform/docs/errors-and-limits",
+)
+JUICE_MODEL = Model(
+    id=design_billing.MODEL, name="Juice 1", upstream_id="juice-1", provider=design_billing.PROVIDER,
+    context_length=0, supports_chat=False, supports_messages=False, prepaid_available=True,
+    byok_available=False, input_modalities=("text",), output_modalities=("html",),
+    prompt_price_microdollars_per_million_tokens=_juice_prompt_per_million,
+    published_prompt_price_microdollars_per_million_tokens=_juice_prompt_per_million,
+    completion_price_microdollars_per_million_tokens=_juice_completion_per_million,
+    published_completion_price_microdollars_per_million_tokens=_juice_completion_per_million,
+    documentation=ModelDocumentation(
+        description="Asynchronous HTML design generation. Generated images are billed separately; hosted assets and designs are retained by Juice.",
+        input_format="POST /v1/designs with an Idempotency-Key header, model and prompt.",
+        output_format="Poll the returned job URL. Retrieve completed HTML and assets as untrusted JSON from the artifacts URL.",
+        example_input='{"model":"magicpath/juice-1","prompt":"A minimal blue business card"}',
+        example_output='{"id":"design_...","status":"pending","polling_url":"/v1/designs/design_..."}',
+    ),
+)
+JUICE_ENDPOINT = ModelEndpoint(
+    id=design_billing.ENDPOINT, model_id=design_billing.MODEL, provider=design_billing.PROVIDER,
+    upstream_id="juice-1", usage_type="Credits", input_modalities=("text",),
+    prompt_price_microdollars_per_million_tokens=_juice_prompt_per_million,
+    completion_price_microdollars_per_million_tokens=_juice_completion_per_million,
+)
+if _juice_visible:
+    MODELS[JUICE_MODEL.id] = JUICE_MODEL
+    MODEL_ENDPOINTS[JUICE_ENDPOINT.id] = JUICE_ENDPOINT
 MODELS[POLYPHEMUS_MODEL_ID] = Model(
     id=POLYPHEMUS_MODEL_ID,
     name="Polyphemus 1.0",
@@ -1460,7 +1502,7 @@ MODELS[POLYPHEMUS_MODEL_ID] = Model(
     documentation=ModelDocumentation(
         description=(
             "TrustedRouter selects a model for your task, then runs it. "
-            "Responses API only. Standard privacy, not ZDR or confidential. "
+            "Responses API only. Open privacy tier, not ZDR or Verified. "
             "$0.05 per million selector prompt tokens plus the selected model's "
             "normal token charges; generation is not free. Selector tokens are "
             "estimated from the serialized conversation and tools (UTF-8 bytes / 4, "
@@ -1794,7 +1836,7 @@ CLOSED_WEIGHT_SETTLEMENT_ENDPOINTS = {
 }
 MODEL_ENDPOINTS = _filter_unserved_provider_endpoints(
     MODEL_ENDPOINTS,
-    explicit_model_ids=frozenset(_VIDEO_MODELS) | frozenset(SPEECH_MODELS) | frozenset(TRANSCRIPTION_MODELS) | {FETCH_MODEL_ID},
+    explicit_model_ids=frozenset(_VIDEO_MODELS) | frozenset(SPEECH_MODELS) | frozenset(TRANSCRIPTION_MODELS) | {FETCH_MODEL_ID, design_billing.MODEL},
     at=CATALOG_RESOLVED_AT,
 )
 # A model whose only routes were closed-weight reseller routes stays known (so
@@ -1815,6 +1857,10 @@ for _video_model_id in frozenset(_VIDEO_MODELS) - _routed_model_ids:
             MODELS[_video_model_id], prepaid_available=False, byok_available=False,
         )
 _settle_deepseek_v4_pro_0423_leaf(_DEEPSEEK_V4_PRO_0423_HOST_WINDOWS)
+
+# Stock Ergo's public name must not depend on which native manifest was read first.
+if "amazon/ergo" in MODELS:
+    MODELS["amazon/ergo"] = replace(MODELS["amazon/ergo"], name="Amazon Ergo")
 
 # Apply gateway rollout holds after every catalog source has merged and before
 # capabilities are derived. An hourly refresh must not reintroduce held routes.
@@ -2019,5 +2065,7 @@ if not provider_model_retired(
 # Rerank inference uses its dedicated authorization resolver.
 _RERANK_MODELS = {key: model for key, model in _rerank_models().items() if key not in MODELS}
 if _RERANK_MODELS:
+    _rerank_endpoints = _apply_provider_manifest_expiry(_build_endpoints(_RERANK_MODELS))
+    apply_gateway_admission_holds(_RERANK_MODELS, _rerank_endpoints)
     MODELS.update(_RERANK_MODELS)
-    MODEL_ENDPOINTS.update(_apply_provider_manifest_expiry(_build_endpoints(_RERANK_MODELS)))
+    MODEL_ENDPOINTS.update(_rerank_endpoints)

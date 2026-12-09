@@ -27,6 +27,7 @@ from trusted_router import catalog_data, catalog_ingest, catalog_registry, routi
 from trusted_router.catalog import model_to_openrouter_shape
 from trusted_router.catalog_data import Model
 from trusted_router.choose_catalog import choose_catalog_payload
+from trusted_router.homepage import public_catalog_claim
 from trusted_router.internal_model_access import internal_model_ids, requests_internal_model
 from trusted_router.model_changes import route_state
 from trusted_router.pricing import (
@@ -67,11 +68,13 @@ def _manifest(path: Path, rows: list[dict]) -> None:
     }))
 
 
-def test_rerank_flags_only_voyage_enabled(monkeypatch, tmp_path) -> None:
+def test_rerank_flags_only_qualified_providers_enabled(monkeypatch, tmp_path) -> None:
     install_public_rerank_models(monkeypatch, tmp_path)
-    assert {p.slug for p in catalog_data.PROVIDERS.values() if p.supports_rerank} == {"voyage"}
+    qualified = {"voyage", "cohere", "deepinfra"}
+    assert {p.slug for p in catalog_data.PROVIDERS.values() if p.supports_rerank} == qualified
     assert not Model("example/model", "Model", "voyage", 8192).supports_rerank
-    assert {model.provider for model in catalog_registry.MODELS.values() if model.supports_rerank} == {"voyage"}
+    published = {model.provider for model in catalog_registry.MODELS.values() if model.supports_rerank}
+    assert published == qualified
 
 
 def test_rerank_manifest_requires_provider_opt_in(tmp_path, monkeypatch) -> None:
@@ -212,9 +215,9 @@ def test_rerank_parser_to_manifest(provider, fixture, expected, manifest_state, 
             assert row["context_length"] == voyage.RERANK_CONTEXT_LIMITS[row["upstream_id"]]
         assert row["pricing_source"] == provider.URL
         assert provider_manifest_row_price_is_valid(row)
-    assert catalog_data.PROVIDERS[provider.SLUG].supports_rerank == (provider is voyage)
+    assert catalog_data.PROVIDERS[provider.SLUG].supports_rerank
     monkeypatch.setattr(catalog_ingest, "_PROVIDER_MODELS_DIR", tmp_path)
-    assert set(catalog_ingest._rerank_models()) == (set(expected) if provider is voyage else set())
+    assert set(catalog_ingest._rerank_models()) == set(expected)
     with monkeypatch.context() as patch:
         patch.setitem(catalog_data.PROVIDERS, provider.SLUG,
                       replace(catalog_data.PROVIDERS[provider.SLUG], supports_rerank=False))
@@ -381,7 +384,10 @@ def test_rerank_catalog_public_and_routing_differential(
             outputs["internal_models"] = internal_model_ids()
             outputs["internal_key"] = requests_internal_model({"model": RERANK_ID})
             assert not outputs["internal_key"]
-            outputs["choose"] = choose_catalog_payload(test_mode=True)
+            picker = choose_catalog_payload(test_mode=True)
+            # The site-wide milestone can cross a hundred without changing a single chat recommendation.
+            assert picker["catalog_breadth_label"] == public_catalog_claim()
+            outputs["choose"] = {key: value for key, value in picker.items() if key != "catalog_breadth_label"}
             outputs["provider_og"] = all_provider_og_facts()
             outputs["counts"] = seo_catalog_evidence("openrouter", test_mode=True)
             for route in (routing.chat_route_endpoint_candidates, routing.embeddings_route_endpoint_candidates):

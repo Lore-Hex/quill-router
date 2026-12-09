@@ -22,6 +22,7 @@ fraction of observations; its RPC costs are synthetic, not measured traces.
 """
 from __future__ import annotations
 
+import ast
 import heapq
 import importlib.util
 import json
@@ -29,6 +30,7 @@ import random
 import sys
 import tempfile
 import threading
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -44,7 +46,7 @@ from trusted_router.async_settle_shadow_v2_a1_health import (
     PUBLISHER_SLOT_TRACE,
 )
 from trusted_router.async_settle_shadow_v2_schema import POLICY
-from trusted_router.storage_gcp_shadow_io import _RECORDER
+from trusted_router.storage_gcp_shadow_io import _RECORDER, elapsed_clock
 
 ROOT = Path(__file__).resolve().parents[1]
 START = 896313600
@@ -53,18 +55,43 @@ MODULE_SOURCES = (("observation", "storage_gcp_shadow_observation.py"),
                   ("lifecycle", "async_settle_shadow_lifecycle.py"))
 
 
+def real_clock_reads(source):
+    """Where a copy could read the real clock past on_virtual_clock, which rebinds only
+    module-level ``time`` and ``sleep``."""
+    found = []
+    tree = ast.parse(source)
+    top = set(map(id, tree.body))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found += [f"line {node.lineno}: import {a.name}" for a in node.names
+                      if a.name == "time" and (a.asname or id(node) not in top)]
+        elif isinstance(node, ast.ImportFrom) and node.module == "time":
+            found += [f"line {node.lineno}: from time import {a.name}" for a in node.names
+                      if a.name != "sleep" or a.asname or id(node) not in top]
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+              and node.func.attr in ("now", "utcnow", "today")):
+            found.append(f"line {node.lineno}: {node.func.attr}()")
+    return found
+
+
 def modules():
     """Import fresh copies of the worktree sources, so a control's patches stay local."""
     result = []
     with tempfile.TemporaryDirectory() as directory:
         for name, source in MODULE_SOURCES:
             dest = Path(directory)/f"{name}.py"
-            dest.write_bytes((ROOT/"src/trusted_router"/source).read_bytes())
+            text = (ROOT/"src/trusted_router"/source).read_bytes()
+            assert not (reads := real_clock_reads(text)), f"{source} reads the real clock: {reads}"
+            dest.write_bytes(text)
             key = "shadow_sim_" + name
             spec = importlib.util.spec_from_file_location(key, dest)
             module = importlib.util.module_from_spec(spec)
+            # Registered only while it runs: dataclasses look the module up then.
             sys.modules[key] = module
-            spec.loader.exec_module(module)
+            try:
+                spec.loader.exec_module(module)
+            finally:
+                del sys.modules[key]
             result.append(module)
     storage, publisher, lifecycle = result
     publisher.lifecycle = lifecycle
@@ -72,6 +99,23 @@ def modules():
     for name in ("Budget", "ContentionLoss", "UnknownCommit", "ObservationStore"):
         setattr(publisher, name, getattr(storage, name))
     return storage, publisher
+
+
+class OffVirtualClock(BaseException):
+    """A product copy blocked or read a clock outside the virtual clock.
+
+    Not an Exception, so nothing in the product can hide it: the publisher's
+    cycle catches every Exception, and lifecycle.step turns ValueError,
+    TypeError and AttributeError into an invalid_event Fault.
+    """
+
+
+class ClockStopped(BaseException):
+    """Ends a cooperative worker once the scheduler has failed.
+
+    A BaseException, so the product's own handlers pass it through to
+    Clock.worker, which catches it.
+    """
 
 
 class Clock:
@@ -84,21 +128,33 @@ class Clock:
         self.finished = 0
         self.ready = 0
         self.callbacks = 0
+        self.stopped = False
+        self.handoffs = 0  # Turns given to cooperative workers: the run's work, whatever the host.
 
     def sleep(self, seconds):
+        # Only a cooperative worker can block.
+        if not hasattr(self.local, "index"):
+            raise OffVirtualClock("a blocking sleep off the cooperative workers, on the owner")
+        if seconds < 0:
+            raise ValueError("sleep length must be non-negative")  # As time.sleep.
         ident = threading.get_ident()
         with self.condition:
             heapq.heappush(self.events, (self.now + seconds, self.local.index, ident))
-            self.active = None
-            self.condition.notify_all()
-            self.condition.wait_for(lambda: self.active == ident)
+            self.yield_turn(ident)
 
     def park(self):
-        ident = threading.get_ident()
         with self.condition:
-            self.active = None
-            self.condition.notify_all()
-            self.condition.wait_for(lambda: self.active == ident)
+            self.yield_turn(threading.get_ident())
+
+    def yield_turn(self, ident):
+        """Give up the turn and wait for it again, or for the scheduler to fail."""
+        if self.stopped:
+            raise ClockStopped
+        self.active = None
+        self.condition.notify_all()
+        self.condition.wait_for(lambda: self.active == ident or self.stopped)
+        if self.stopped:
+            raise ClockStopped
 
     def wake(self, tx):
         heapq.heappush(self.events, (self.now, tx.index, tx.ident))
@@ -107,20 +163,36 @@ class Clock:
         self.local.index = index
         with self.condition:
             self.ready += 1
-        self.sleep(0)
         try:
+            self.sleep(0)
             return function()
+        except ClockStopped:
+            return None  # The scheduler's own failure is what the test reports.
         finally:
             with self.condition:
                 self.finished += 1
                 self.active = None
                 self.condition.notify_all()
 
-    def run(self, count):
+    @contextmanager
+    def scheduling(self):
+        """Hold the clock while scheduling; if that fails, wake every parked
+        worker to end, so the caller's executor can shut down and report the
+        failure instead of waiting on workers only the scheduler could wake."""
         with self.condition:
+            try:
+                yield
+            except BaseException:
+                self.stopped = True
+                self.condition.notify_all()
+                raise
+
+    def run(self, count):
+        with self.scheduling():
             self.condition.wait_for(lambda: self.ready == count and len(self.events) == count)
             while self.finished < count:
                 self.now, _, self.active = heapq.heappop(self.events)
+                self.handoffs += 1
                 self.condition.notify_all()
                 self.condition.wait_for(lambda: self.active is None)
 
@@ -131,16 +203,167 @@ class Clock:
 
     def run_queue(self):
         """Owner callbacks run on the caller, workers on cooperative threads."""
-        with self.condition:
+        with self.scheduling():
             while self.events:
                 self.now, _, event = heapq.heappop(self.events)
                 if callable(event):
                     event()
                 else:
                     self.active = event
+                    self.handoffs += 1
                     self.condition.notify_all()
                     self.condition.wait_for(lambda: self.active is None)
             assert self.finished == self.ready
+
+
+WALL_CLOCK_IDS = {time.CLOCK_REALTIME}
+# Elapsed-time clocks, as this platform names them.
+ELAPSED_CLOCK_IDS = {getattr(time, name) for name in (
+    "CLOCK_MONOTONIC", "CLOCK_MONOTONIC_RAW", "CLOCK_MONOTONIC_RAW_APPROX", "CLOCK_BOOTTIME",
+    "CLOCK_UPTIME", "CLOCK_UPTIME_RAW", "CLOCK_UPTIME_RAW_APPROX", "CLOCK_HIGHRES") if hasattr(time, name)}
+
+
+class VirtualTime:
+    """The ``time`` module as the loaded product copies see it on the virtual clock.
+
+    ``sleep`` takes virtual time and every clock reads it, so a blocking delay
+    in the product path, even a real ``time.sleep``, shows on the virtual clock
+    instead of passing unseen in wall time. Any other function fails the run,
+    so a new real-time source in a copy cannot pass unseen either.
+    """
+
+    def __init__(self, clock, *, sleep=None, wall=None):
+        self.sleep = sleep or clock.sleep
+        self.monotonic = self.perf_counter = lambda: clock.now
+        self.time = wall or (lambda: clock.now)
+        self.monotonic_ns = self.perf_counter_ns = lambda: round(clock.now*1e9)
+        self.time_ns = lambda: round(self.time()*1e9)
+
+    def clock_gettime(self, clock_id):
+        if clock_id in WALL_CLOCK_IDS:
+            return self.time()
+        if clock_id in ELAPSED_CLOCK_IDS:
+            return self.monotonic()
+        # CPU-time clocks, TAI, and ids this platform does not name.
+        raise OffVirtualClock(f"clock id {clock_id} is not on the virtual clock")
+
+    def clock_gettime_ns(self, clock_id):
+        return round(self.clock_gettime(clock_id)*1e9)
+
+    def __getattr__(self, name):
+        if name.startswith("CLOCK_"):
+            return getattr(time, name)
+        if name.startswith("_"):
+            raise AttributeError(name)
+        raise OffVirtualClock(f"time.{name} is not on the virtual clock")
+
+
+def on_virtual_clock(clock, storage, publisher, *, sleep=None, wall=None):
+    """Point the copies' ``sleep`` and ``time`` names, and their default clocks, at the virtual clock.
+
+    Outside it: threading waits (lock and event timeouts) and the modules
+    that are not copied. modules() rejects the other ways a copy could reach
+    the real clock: a nested or aliased ``time`` import, a ``from time``
+    import other than ``sleep``, and ``now``, ``utcnow`` or ``today`` calls.
+    """
+    virtual = VirtualTime(clock, sleep=sleep, wall=wall)
+    for module in (storage, publisher, publisher.lifecycle):
+        module.sleep, module.time = virtual.sleep, virtual
+    # Bound when the copy was imported, before this ran. Every virtual run
+    # passes its clocks explicitly, but none can fall back to real time.
+    storage.elapsed_clock = virtual.monotonic
+    storage.Budget.clock = virtual.monotonic  # The class attribute; each Budget sets its own.
+    storage.Budget.__init__.__defaults__ = (virtual.monotonic,)
+    storage.ObservationStore.__init__.__kwdefaults__ = dict(clock=virtual.monotonic, wall=virtual.time)
+    # Any other binding made at import time still holds a real clock.
+    for module in (storage, publisher, publisher.lifecycle):
+        assert not (bound := real_clock_bindings(module)), f"{module.__name__} keeps real clocks: {bound}"
+
+
+# The real time module and its functions (an alias of the module, t = time,
+# reaches them all), and the product's elapsed_clock, which reads the real
+# clock from a module that is not copied.
+REAL_CLOCKS = ({id(time), id(elapsed_clock)}
+               | {id(value) for value in vars(time).values() if callable(value)})
+
+
+def real_clock_bindings(module):
+    """Where a module's own globals, classes and functions still hold a real clock (REAL_CLOCKS).
+
+    Looks at module and class attributes, property accessors, function
+    defaults and closures (a dataclass's default factory lives in its
+    __init__'s closure), the places a binding made at import time keeps its
+    value. Run after on_virtual_clock, which rebinds the module's own ``time``.
+    """
+    found = []
+
+    def function(where, value):
+        value = getattr(value, "__func__", value)  # staticmethod and classmethod
+        if getattr(value, "__module__", None) != module.__name__ or not hasattr(value, "__code__"):
+            return
+        for index, default in enumerate(value.__defaults__ or ()):
+            check(f"{where} default {index}", default)
+        for name, default in (value.__kwdefaults__ or {}).items():
+            check(f"{where} default {name}", default)
+        for cell in value.__closure__ or ():
+            try:
+                check(f"{where} closure", cell.cell_contents)
+            except ValueError:
+                pass  # An empty cell.
+
+    def check(where, value):
+        if id(value) in REAL_CLOCKS:
+            found.append(where)
+
+    for name, value in vars(module).items():
+        check(name, value)
+        function(name, value)
+        if isinstance(value, type) and value.__module__ == module.__name__:
+            for attribute, member in vars(value).items():
+                check(f"{name}.{attribute}", getattr(member, "__func__", member))  # staticmethod(time.time)
+                function(f"{name}.{attribute}", member)
+                if isinstance(member, property):
+                    for accessor in (member.fget, member.fset, member.fdel):
+                        check(f"{name}.{attribute}", accessor)  # property(time.monotonic)
+                        function(f"{name}.{attribute}", accessor)
+    return found
+
+
+# The longest a published owner may take, with fixed RPC costs, from its claim
+# read (the trace's claim_at_ns) to its observation on the virtual clock (the
+# interval the product records as publication_elapsed_us), and to its ack.
+# There the claim transaction (a read and a commit) takes exactly 53 ms, and
+# the observation and publish exactly 153 ms more, so each bound catches a
+# blocking delay of about 50 ms or more: before the observation, or between it
+# and the ack. Both are far inside the 250 ms the product allows from the
+# boundary and its 500 ms cycle. They start after any follower stagger and run
+# on the virtual clock, so neither a late or staggered owner nor a loaded host
+# can fail them. Seeded, production-calibrated costs reach about 200 ms to the
+# observation and 380 ms to the ack (slow commits plus lock waits), so those
+# runs only report their longest intervals.
+CLAIM_TO_OBSERVATION_MS = 100
+CLAIM_TO_ACK_MS = 260
+PUBLISH_COMMIT_SECONDS = .033  # The fake's publish commit, within CLAIM_TO_ACK_MS.
+
+
+def claim_intervals_ms(traces, *, bounded, offsets=None, publish_commit_seconds=PUBLISH_COMMIT_SECONDS):
+    """The longest published claim-to-observation and claim-to-ack intervals; within the bounds if ``bounded``.
+
+    The claim and observation stamps are server time; the ack is the boot's
+    local wall, so ``offsets`` (server minus local wall, in seconds, by boot)
+    puts it on the server clock too. A slower publish commit than the
+    default moves the ack bound by the difference.
+    """
+    offsets = offsets or {}
+    published = [t for t in traces if t["outcome"] == "published"]
+    observed = sorted((t["observed_at_ns"]-t["claim_at_ns"])/1e6 for t in published)
+    acked = sorted((t["ack_at_us"]*1000+round(offsets.get(t["boot"], 0)*1e9)-t["claim_at_ns"])/1e6
+                   for t in published)
+    ack_bound = CLAIM_TO_ACK_MS+(publish_commit_seconds-PUBLISH_COMMIT_SECONDS)*1000
+    assert not bounded or not observed or observed[-1] <= CLAIM_TO_OBSERVATION_MS, f"claim to observation (ms): {observed[-5:]}"
+    assert not bounded or not acked or acked[-1] <= ack_bound, f"claim to ack (ms): {acked[-5:]}"
+    return dict(max_published_claim_to_observation_ms=observed[-1] if observed else None,
+                max_published_claim_to_ack_ms=acked[-1] if acked else None)
 
 
 class Lock:
@@ -199,7 +422,7 @@ class Lock:
 
 
 class Database:
-    def __init__(self, clock, storage, *, publish_commit_seconds=.033, distributed=False,
+    def __init__(self, clock, storage, *, publish_commit_seconds=PUBLISH_COMMIT_SECONDS, distributed=False,
                  injected_ordering_fault=False, microsecond_reads=False, bound_wait_probability=0.):
         self.clock, self.storage = clock, storage
         self.rows = {}
@@ -422,10 +645,10 @@ class Reader:
 
 
 def simulate(n=8, *, warm=False, slots=130, abort=False, kill_at=None,
-             publish_commit_seconds=.033):
+             publish_commit_seconds=PUBLISH_COMMIT_SECONDS):
     storage, publisher = modules()
     clock = Clock()
-    publisher.sleep = clock.sleep
+    on_virtual_clock(clock, storage, publisher)
     db = Database(clock, storage, publish_commit_seconds=publish_commit_seconds)
     boots = [f"boot-{i}" for i in range(n)]
     incumbent = boots[0] if warm else None
@@ -512,7 +735,9 @@ def simulate(n=8, *, warm=False, slots=130, abort=False, kill_at=None,
         unknowns=unknowns, attempts=attempts, unknown_ratio=unknowns/max(1, attempts),
         first_published_slot_offset=first,
         first_incumbent_ms=None if first is None else first*2000+first_ack/1000,
-        max_published_observation_ms=max_observed/1000, aborts=db.aborts)
+        max_published_observation_ms=max_observed/1000, aborts=db.aborts,
+        clock_handoffs=clock.handoffs,
+        **claim_intervals_ms(traces, bounded=not db.distributed, publish_commit_seconds=publish_commit_seconds))
 
 
 def simulate_lifecycle(*, warm=False, slots=130, post_ack_probability=0.,
@@ -568,7 +793,9 @@ def simulate_lifecycle(*, warm=False, slots=130, post_ack_probability=0.,
     offsets = tuple(value/1000 for value in (clock_offsets_ms or (0,)*n))
     assert len(offsets) == n
     clock.now = START*2. + min(offsets)
-    publisher.sleep = clock.sleep
+    # A worker's wall is its own boot's; owner callbacks see the server clock.
+    on_virtual_clock(clock, storage, publisher, wall=lambda: clock.now-(
+        offsets[clock.local.index] if hasattr(clock.local, "index") else 0))
     db = Database(clock, storage, distributed=not fixed_rpc_costs, injected_ordering_fault=injected_ordering_fault,
                   microsecond_reads=microsecond_reads, bound_wait_probability=bound_wait_probability)
     db.unknown_claim_slot = START + unknown_claim_at if unknown_claim_at is not None else None
@@ -816,6 +1043,8 @@ def simulate_lifecycle(*, warm=False, slots=130, post_ack_probability=0.,
         max_published_observation_ms=max(((t["observed_at_ns"]-t["slot"]*2_000_000_000)/1e6
             for t in published), default=None),
         max_published_cycle_ms=max((t["cycle_us"]/1000 for t in published), default=None),
+        **claim_intervals_ms(traces, bounded=not db.distributed,
+                             offsets=dict(zip(boots, offsets, strict=True))),
         empty_claim_commits=sum(tx.final_rpc == "empty_commit" for tx in claim_txs),
         rollback_claims=sum(tx.final_rpc == "rollback" for tx in claim_txs),
         early_claim_reads=sum(tx.claim_at_ns is not None and tx.claim_at_ns < tx.slot*2_000_000_000

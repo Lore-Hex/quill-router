@@ -7,7 +7,7 @@ from collections import Counter
 from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import quote, unquote
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import httpx
 import pytest
@@ -19,6 +19,18 @@ AGED_OUT_NATIVE = "Qwen/Qwen3.5-9B"
 AGED_OUT_MODEL = "qwen/qwen3.5-9b"
 
 
+@pytest.mark.parametrize("native", sorted(featherless.DISCOVERY_EXACT_IDS))
+def test_gap_candidates_require_exact_name_and_current_plan(native):
+    assert featherless._is_discovery_candidate({"id": native, "available_on_current_plan": True})
+    assert not featherless._is_discovery_candidate({"id": native, "available_on_current_plan": False})
+    assert not featherless._is_discovery_candidate({"id": native + "-other", "available_on_current_plan": True})
+
+
+def test_new_featherless_routes_cannot_qualify_with_only_http_200():
+    spec = featherless.CATALOG.spec
+    assert spec.canary_require_message and spec.canary_require_usage and spec.canary_require_model_match
+
+
 @pytest.fixture
 def catalog(monkeypatch, tmp_path):
     committed = json.loads(featherless.MANIFEST_PATH.read_text())
@@ -26,7 +38,7 @@ def catalog(monkeypatch, tmp_path):
     # the hourly refresh holds as unserved is still listed by Featherless, so
     # start from the manifest with that hold lifted, the way the refresh's own
     # step lifts it. A row that is unroutable for any other reason stays so.
-    lift_expired_unserved_holds(committed["models"], now=datetime.max.replace(tzinfo=UTC))
+    lift_expired_unserved_holds(committed["models"], now=datetime.max.replace(tzinfo=UTC), provider=featherless.SLUG)
     manifest = tmp_path / "featherless.json"
     manifest.write_text(json.dumps(committed))
     # Only curated models remain in the recent-model listing. All other
@@ -44,11 +56,14 @@ def catalog(monkeypatch, tmp_path):
     listing = [deepcopy(details[native]) for native in featherless.CURATED_NATIVE_MODELS]
     requests = []
 
-    def api(url, *, extra_headers):
+    def api(url, *, extra_headers, follow_redirects=True):
         assert extra_headers == {"Authorization": "Bearer test-key"}
         requests.append(url)
         if url.startswith(featherless.URL + "?"):
-            return {"data": listing, "total": 22_185}
+            assert not follow_redirects
+            return {"data": listing, "pagination": {
+                "current_page": 1, "per_page": 1000, "total_items": len(listing), "total_pages": 1,
+            }}
         payload = details[unquote(url.removeprefix(featherless.URL + "/"))]
         if isinstance(payload, Exception):
             raise payload
@@ -58,12 +73,114 @@ def catalog(monkeypatch, tmp_path):
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.txt"))
     monkeypatch.setattr(featherless, "fetch_json", api)
     html = (Path(__file__).parent / "fixtures/pricing/featherless_request_pricing_2026-10-11.html")
-    monkeypatch.setattr(featherless, "fetch_html", lambda _url: html.read_text())
+    def fetch_html(url):
+        if url == featherless.PRICING_URL:
+            return html.read_text()
+        native = url.removeprefix("https://featherless.ai/models/")
+        assert native in featherless._EXACT_PRICE_CARDS
+        return f"<h1>{native}</h1><span><span>Pricing:</span>Input $0.17 / Cached $0.01 / Output $0.25</span>"
+
+    monkeypatch.setattr(featherless, "fetch_html", fetch_html)
     monkeypatch.setattr(featherless.CATALOG, "manifest_path", manifest)
     monkeypatch.setattr(featherless.CATALOG, "upstream_id_map", {})
     monkeypatch.setattr(featherless.CATALOG, "discovered_rows", {})
     monkeypatch.setattr(featherless.CATALOG, "_fetched", False)
     return details, listing, requests, manifest
+
+
+def test_discovers_eligible_models_beyond_first_page(monkeypatch):
+    pages_seen = []
+    ids = ["community/model", "Qwen/not-on-plan", "Qwen/later"]
+
+    def listing(url, *, extra_headers, follow_redirects):
+        assert extra_headers == {"Authorization": "Bearer test-key"}
+        assert not follow_redirects
+        parts = urlsplit(url)
+        assert f"{parts.scheme}://{parts.netloc}{parts.path}" == featherless.URL
+        query = parse_qs(parts.query)
+        assert query["available_on_current_plan"] == ["true"]
+        assert query["status"] == ["active"]
+        page = int(query["page"][0])
+        pages_seen.append(page)
+        rows = [{"id": ids[page - 1], "available_on_current_plan": page != 2}]
+        if page == 3:
+            rows.insert(0, {"id": ids[1], "available_on_current_plan": False})
+        return {"pagination": {"current_page": page, "per_page": 2, "total_pages": 3,
+                               "total_items": 5 if page == 2 else 6}, "data": rows}
+
+    monkeypatch.setattr(featherless, "fetch_json", listing)
+    assert list(featherless._listed_candidates("test-key")) == ["Qwen/later"]
+    assert pages_seen == [1, 2, 3]
+
+
+def test_huihui_qwen_is_scoped_to_exact_publisher_variant_and_plan(catalog, monkeypatch):
+    details, listing, requests, manifest = catalog
+    native = "huihui-ai/Huihui-Qwen3.8-27B-abliterated"
+    detail_url = f"{featherless.URL}/{quote(native, safe='')}"
+    probes = []
+
+    def probe(**request):
+        probes.append(request["model"])
+        return request["model"] == native
+
+    monkeypatch.setattr("scripts.pricing.providers._direct_openai.probe_openai_chat", probe)
+    # Exercise first discovery even after the hourly job has shipped this row.
+    before = json.loads(manifest.read_text())
+    before["models"] = [row for row in before["models"] if row["upstream_id"] != native]
+    manifest.write_text(json.dumps(before))
+    source = {"id": native, "available_on_current_plan": True, "context_length": 32768,
+              "pricing": {"prompt": "0.0000016", "completion": "0.000012"}}
+    listing.extend([source, {**source, "id": native.replace("huihui-ai/", "mirror/")},
+                    {**source, "id": native + "-other"}])
+    assert not featherless._is_discovery_candidate({**source, "available_on_current_plan": False})
+    result = featherless.fetch()
+    assert native.lower() in result.prices
+    assert native.lower().replace("huihui-ai/", "mirror/") not in result.prices
+    assert native.lower() + "-other" not in result.prices
+    assert detail_url not in requests
+    featherless.write_provider_manifest(result)
+    row = next(m for m in json.loads(manifest.read_text())["models"] if m["id"] == native.lower())
+    assert probes.count(native) == 1 and row["routable"] is True
+    assert (row["upstream_id"], row["input_token_price_per_m"], row["output_token_price_per_m"]) == (
+        native, 1_600_000, 12_000_000,
+    )
+
+    # A committed model is rechecked by detail even if it leaves the listing.
+    listing.remove(source)
+    details[native] = deepcopy(source)
+    again = featherless.fetch()
+    assert requests.count(detail_url) == 1
+    assert again.prices[native.lower()] == result.prices[native.lower()]
+    featherless.write_provider_manifest(again)
+    after = next(m for m in json.loads(manifest.read_text())["models"] if m["id"] == native.lower())
+    assert (after["upstream_id"], after["input_token_price_per_m"], after["output_token_price_per_m"]) == (
+        native, 1_600_000, 12_000_000,
+    )
+
+
+@pytest.mark.parametrize("broken", ["repeat", "short", "shift", "oversize", "missing", "overlap", "conflict"])
+def test_incomplete_pagination_refuses_partial_listing(monkeypatch, broken):
+    def listing(url, *, extra_headers, follow_redirects):
+        page = int(parse_qs(urlsplit(url).query)["page"][0])
+        meta = {"current_page": page, "per_page": 1, "total_pages": 2, "total_items": 2}
+        row = {"id": f"Qwen/model-{page}", "available_on_current_plan": True}
+        if page == 2:
+            if broken == "missing":
+                return {"data": [row]}
+            if broken == "short":
+                return {"pagination": meta, "data": []}
+            if broken in {"overlap", "conflict"}:
+                row["id"] = "Qwen/model-1"
+                row["available_on_current_plan"] = broken != "conflict"
+            if broken == "repeat":
+                meta["current_page"] = 1
+            if broken in {"shift", "oversize"}:
+                meta["total_pages"] = meta["total_items"] = 3 if broken == "shift" else 10000
+        return {"pagination": meta, "data": [row]}
+
+    monkeypatch.setattr(featherless, "fetch_json", listing)
+    with pytest.raises(RuntimeError, match="featherless:"):
+        featherless._listed_candidates("test-key")
 
 
 def test_fetch_keeps_committed_models_outside_discovery_window(catalog):

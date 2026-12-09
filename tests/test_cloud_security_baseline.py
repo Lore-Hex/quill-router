@@ -219,6 +219,7 @@ def _restricted_fleet() -> list[dict[str, Any]]:
         for region in CONTROL_PLANE_REGIONS
     ]
     fleet.append(_cloud_run_service("us-central1", "trusted-router-settle-drain", "internal"))
+    fleet.append(_cloud_run_service("us-central1", "trusted-router-pool-rounds", "internal"))
     fleet.append(_cloud_run_service("us-central1", "lorehex-site", "all", "all"))
     return fleet
 
@@ -308,7 +309,7 @@ def test_gcp_ingress_check_accepts_a_restricted_fleet_and_the_listed_public_site
     _, lines, calls = _run_ingress_check(tmp_path, json.dumps(_restricted_fleet()))
     assert not [line for line in lines if line.startswith("DRIFT")], lines
     assert "note  us-central1/lorehex-site ingress all: listed as meant to be public" in lines
-    assert "ok    9 Cloud Run services accept only internal or load-balancer traffic" in lines
+    assert "ok    10 Cloud Run services accept only internal or load-balancer traffic" in lines
     # One listing, with no --region, covers every region the project uses.
     listings = [call for call in calls if call.startswith("run services list")]
     assert listings == ["run services list --project=quill-cloud-proxy --format=json"]
@@ -320,6 +321,7 @@ def test_gcp_ingress_check_accepts_a_restricted_fleet_and_the_listed_public_site
         *((region, "trusted-router") for region in CONTROL_PLANE_REGIONS),
         *((region, "trusted-router-public") for region in CONTROL_PLANE_REGIONS),
         ("us-central1", "trusted-router-settle-drain"),
+        ("us-central1", "trusted-router-pool-rounds"),
         # A region no deploy list names, and the public site outside its region.
         ("asia-northeast1", "trusted-router"),
         ("europe-west4", "lorehex-site"),

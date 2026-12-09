@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 from scripts.pricing import refresh
@@ -43,6 +44,30 @@ def _pricing_html() -> str:
 
 def _supported_models_html() -> str:
     return "\n".join(databricks.UPSTREAM_ID_MAP.values())
+
+
+def test_fetch_admits_supported_models_from_second_document_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    urls: list[str] = []
+
+    def serve(req: httpx.Request) -> httpx.Response:
+        urls.append(str(req.url))
+        assert req.headers["Accept"] == "text/html"
+        if str(req.url) == databricks.PRICING_URL:
+            return httpx.Response(200, text=_pricing_html())
+        if str(req.url) == databricks.SUPPORTED_MODELS_URL:
+            return httpx.Response(200, text='<link rel="next" href="?page=2">')
+        assert req.url.params["page"] == "2"
+        return httpx.Response(200, text=_supported_models_html())
+
+    client = httpx.Client(transport=httpx.MockTransport(serve))
+    monkeypatch.setattr(databricks.httpx, "Client", lambda **_: client)
+    monkeypatch.delenv("DATABRICKS_TOKEN", raising=False)
+    monkeypatch.delenv("DATABRICKS_HOST", raising=False)
+    for name in ("_DISCOVERED_MANIFEST_ROWS", "_LIVE_CANARY_HEALTHY_MODEL_IDS", "_LIVE_CANARY_CHECKED_MODEL_IDS"):
+        monkeypatch.setattr(databricks, name, getattr(databricks, name))
+    result = databricks.fetch()
+    assert len(urls) == 3
+    assert "openai/gpt-oss-20b" in result.prices
 
 
 def test_databricks_parser_converts_official_dbu_rates_exactly(
@@ -263,7 +288,7 @@ def test_databricks_fetch_runs_private_canary_when_pair_is_configured(
 
     def fake_probe(**kwargs: Any) -> bool:
         calls.append(copy.deepcopy(kwargs))
-        return kwargs["model"] != "databricks-glm-5-2"
+        return kwargs["model"] != "system.ai.glm-5-2"
 
     monkeypatch.setattr(
         databricks,
@@ -273,19 +298,24 @@ def test_databricks_fetch_runs_private_canary_when_pair_is_configured(
 
     databricks.fetch()
 
+    routed = {
+        model_id for model_id in databricks.EXPECTED_MODELS
+        if databricks.UPSTREAM_ID_MAP[model_id] not in {"databricks-kimi-k3", "databricks-inkling"}
+    }
+    assert len(routed) == 9
     assert calls == [
         {
-            "base_url": "https://dbc-1234.cloud.databricks.com/serving-endpoints",
+            "base_url": "https://dbc-1234.cloud.databricks.com/ai-gateway/mlflow/v1",
             "api_key": "token",
-            "model": databricks.UPSTREAM_ID_MAP[model_id],
+            "model": "system.ai." + databricks.UPSTREAM_ID_MAP[model_id].removeprefix("databricks-"),
             "max_tokens": 4,
+            "require_usage": True,
+            "require_message": True,
         }
-        for model_id in databricks.EXPECTED_MODELS
+        for model_id in databricks.EXPECTED_MODELS if model_id in routed
     ]
-    assert databricks._LIVE_CANARY_CHECKED_MODEL_IDS == set(databricks.EXPECTED_MODELS)
-    assert databricks._LIVE_CANARY_HEALTHY_MODEL_IDS == {
-        model_id for model_id in databricks.EXPECTED_MODELS if model_id != "z-ai/glm-5.2"
-    }
+    assert databricks._LIVE_CANARY_CHECKED_MODEL_IDS == routed
+    assert databricks._LIVE_CANARY_HEALTHY_MODEL_IDS == routed - {"z-ai/glm-5.2"}
 
 
 def test_databricks_fetch_rejects_partial_private_configuration(
@@ -441,7 +471,7 @@ def test_databricks_kimi_k3_is_held_for_disabled_account_access() -> None:
     assert committed[CONTROL].get("routable") is not False or control_held
     built = catalog_vehicles.registry_endpoints()
     assert f"{KIMI_K3}@databricks/prepaid" not in built
-    assert f"{CONTROL}@databricks/prepaid" in built or control_held
+    assert (f"{CONTROL}@databricks/prepaid" in built) is not control_held
 
 
 def test_databricks_kimi_k3_hold_survives_refresh_and_passing_canary(

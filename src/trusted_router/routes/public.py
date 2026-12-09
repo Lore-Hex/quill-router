@@ -72,6 +72,8 @@ from trusted_router.dashboard import (
     docs_llms_txt,
     hipaa_readiness_json,
     llms_txt,
+    pool_docs_html,
+    pool_providers_html,
     procurement_json,
     public_about_html,
     public_apps_html,
@@ -95,6 +97,7 @@ from trusted_router.dashboard import (
     public_model_compare_html,
     public_model_compare_index_html,
     public_model_detail_html,
+    public_model_history_html,
     public_model_not_found_html,
     public_model_region_html,
     public_model_section_html,
@@ -130,6 +133,7 @@ from trusted_router.domains import (
     request_control_domain,
     request_hostname,
     status_hostname_for_domain,
+    subdomain_signin_origin,
 )
 from trusted_router.encrypted_ai import directory_view
 from trusted_router.exchange_analytics import ExchangeEvent, accept_event
@@ -159,11 +163,13 @@ from trusted_router.provider_contract import (
     PROVIDER_CATALOG_SCHEMA,
     PROVIDER_CATALOG_V2_SCHEMA,
 )
+from trusted_router.provider_reliability import public_failure_label
 from trusted_router.public_analytics_snapshots import current_public_analytics_snapshot
 from trusted_router.public_catalog_aliases import (
     canonical_public_model_id,
     canonical_public_provider_slug,
 )
+from trusted_router.public_model_history import model_history
 from trusted_router.receipt_keys import (
     is_canonical_receipt_kid,
     with_receipt_attestation_sha256,
@@ -172,12 +178,13 @@ from trusted_router.request_limits import normalized_client_identity
 from trusted_router.routes.mcp import MCP_PROTOCOL_VERSION
 from trusted_router.routes.notes import register_notes
 from trusted_router.scopes import KNOWN_SCOPES
-from trusted_router.services.email import EmailMessage, get_email_service
+from trusted_router.services.email import EmailMessage, get_email_service, sendable_address
 from trusted_router.services.reserved_tokens import (
     ReservationRequest,
     create_reservation_checkout,
     reservation_quote,
 )
+from trusted_router.services.support_mail import support_display
 from trusted_router.services.trust_release import (
     ResolvedTrustRelease,
     TrustReleaseResolver,
@@ -600,6 +607,11 @@ def _inquiry_client_identity(request: Request, settings: Settings) -> str:
     return normalized_client_identity(request, settings)
 
 
+def _send_email(settings: Settings, message: EmailMessage) -> bool:
+    """Build the SES client and send. Both block, so call this on a worker thread."""
+    return get_email_service(settings).send(message)
+
+
 async def _handle_trustedos_inquiry(settings: Settings, request: Request) -> JSONResponse:
     """Receive a TrustedOS partner-inquiry submission and email it to the
     configured recipient. Returns an opaque {"ok": true} on accept so the
@@ -630,30 +642,10 @@ async def _handle_trustedos_inquiry(settings: Settings, request: Request) -> JSO
     if not _inquiry_rate_ok(client_ip):
         return JSONResponse({"ok": False, "error": "rate_limited"}, status_code=429)
 
-    recipient = settings.partner_inquiry_email or settings.ses_from_email
-    if not recipient:
-        # No inbox configured — emit a metadata-only diagnostic and still
-        # report success to the sender.
-        log.error(
-            "trustedos_inquiry.no_recipient name=%r email=%r company_len=%d message_len=%d",
-            name,
-            email,
-            len(company or ""),
-            len(message or ""),
-        )
-        # Full lead goes to first-party stderr logs only. This logger is outside
-        # the trusted_router namespace and propagate=False keeps it off the
-        # root-attached third-party Axiom handler.
-        _leads_log.error(
-            "trustedos_inquiry.lead recipient=%r name=%r email=%r company=%r message=%r",
-            recipient,
-            name,
-            email,
-            company,
-            message,
-        )
-        return ok
-
+    # A real inbox, never the sender: the sender address receives no mail. If
+    # the send fails (SES unconfigured, recipient suppressed), the lead is
+    # logged locally below.
+    recipient = settings.partner_inquiry_email or "enterprise@trustedrouter.com"
     log.info(
         "trustedos_inquiry.received name=%r email=%r company_len=%d message_len=%d",
         name,
@@ -671,15 +663,15 @@ async def _handle_trustedos_inquiry(settings: Settings, request: Request) -> JSO
         f"Message:\n{message}\n"
     )
     subject = f"TrustedOS inquiry: {company or name}"
+    inquiry = EmailMessage(
+        to=recipient,
+        reply_to=email,
+        subject=subject,
+        text_body=text_body,
+        mail_class="partner_inquiry",
+    )
     try:
-        sent = get_email_service(settings).send(
-            EmailMessage(
-                to=recipient,
-                subject=subject,
-                text_body=text_body,
-                mail_class="partner_inquiry",
-            )
-        )
+        sent = await run_in_threadpool(_send_email, settings, inquiry)
     except Exception:  # noqa: BLE001 - never surface mailer errors to the form
         sent = False
         log.exception(
@@ -743,7 +735,7 @@ async def _handle_support_inquiry(
         not name
         or not subject
         or not message
-        or not _EMAIL_RE.fullmatch(email)
+        or sendable_address(email) is None
         or category_label is None
     ):
         return JSONResponse({"ok": False, "error": "missing_fields"}, status_code=422)
@@ -752,29 +744,29 @@ async def _handle_support_inquiry(
     if not _inquiry_rate_ok(f"support:{client_ip}"):
         return JSONResponse({"ok": False, "error": "rate_limited"}, status_code=429)
 
+    verified_display = support_display(verified_account_email) if verified_account_email else "(not verified for this request)"
     text_body = (
         "New TrustedRouter support request\n\n"
-        f"Verified account email: {verified_account_email or '(not verified for this request)'}\n\n"
-        "Submitted contact details:\n"
+        f"Verified account email: {verified_display}\n\n"
+        "Submitted contact details (untrusted; addresses shown as text):\n"
         f"Category:   {category_label}\n"
-        f"Name:       {name}\n"
-        f"Email:      {email}\n"
-        f"Request ID: {request_id or '(not given)'}\n\n"
-        f"Subject: {subject}\n\n"
-        f"Message:\n{message}\n"
+        f"Name:       {support_display(name)}\n"
+        f"Email:      {support_display(email)}\n"
+        f"Request ID: {support_display(request_id) or '(not given)'}\n\n"
+        f"Subject: {support_display(subject)}\n\n"
+        f"Message:\n{support_display(message, multiline=True)}\n"
     )
     support_message = EmailMessage(
         to=settings.support_email,
         reply_to=email,
-        subject=f"TrustedRouter support: {category_label}: {subject}",
+        # No submitter-controlled headers besides the validated Reply-To. Use a
+        # first-party reference so unrelated reports do not share one thread.
+        subject=f"TrustedRouter support: {category_label} [{uuid.uuid4().hex[:16]}]",
         text_body=text_body,
         mail_class="support_inquiry",
     )
     try:
-        sent = await run_in_threadpool(
-            get_email_service(settings).send,
-            support_message,
-        )
+        sent = await run_in_threadpool(_send_email, settings, support_message)
     except Exception:  # noqa: BLE001 - return a stable support fallback
         sent = False
         log.exception(
@@ -970,7 +962,7 @@ async def _handle_enterprise_brief(settings: Settings, request: Request) -> Resp
         mail_class="enterprise_brief",
     )
     try:
-        sent = await run_in_threadpool(get_email_service(settings).send, message)
+        sent = await run_in_threadpool(_send_email, settings, message)
     except Exception:  # noqa: BLE001 - never expose submitted identity in exception logs
         sent = False
     if not sent:
@@ -1205,7 +1197,9 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def trust_response_status(status: str) -> int:
         return 200 if status in {"live", "embedded"} else 503
 
-    async def trust_page_response(*, public_domain: str, api_base_url: str) -> HTMLResponse:
+    async def trust_page_response(
+        *, public_domain: str, api_base_url: str, signin_origin: str | None = None
+    ) -> HTMLResponse:
         """The trust page, rendering the three records their own routes serve.
 
         The page takes the cache policy of its least cacheable record: a stale
@@ -1234,6 +1228,7 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
                 aws_status=aws_status,
                 azure_record=azure,
                 azure_status=azure_status,
+                signin_origin=signin_origin,
             ),
             status_code=trust_response_status(release.status),
             headers=headers,
@@ -1370,6 +1365,18 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
                 legacy_api_reference
             )
 
+    if settings.service_surface == "observer":
+        @app.api_route("/openapi.json", methods=["GET", "HEAD"], include_in_schema=False)
+        @app.api_route("/bedrock-group-buy", methods=["GET", "HEAD"], include_in_schema=False)
+        def observer_public_document(request: Request) -> RedirectResponse:
+            # Regional marketing hosts link to the public schema and signup
+            # site. Keep private observer origins and other surfaces closed.
+            if request_hostname(request) not in {
+                f"aws.{settings.trusted_domain}", f"azure.{settings.trusted_domain}",
+            }:
+                raise HTTPException(status_code=404)
+            return RedirectResponse(url=f"https://{settings.trusted_domain}{request.url.path}", status_code=301)
+
     def legacy_openapi_spec() -> RedirectResponse:
         return RedirectResponse(url="/openapi.json", status_code=301)
 
@@ -1385,7 +1392,11 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         domain = request_control_domain(request, settings)
         api_base_url = request_api_base_url(request, settings)
         if is_trust_hostname(settings, hostname):
-            return await trust_page_response(public_domain=domain, api_base_url=api_base_url)
+            return await trust_page_response(
+                public_domain=domain,
+                api_base_url=api_base_url,
+                signin_origin=subdomain_signin_origin(settings, hostname),
+            )
         if is_status_hostname(settings, hostname):
             return await _cached_status_page_response(
                 settings,
@@ -1415,7 +1426,28 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         return await trust_page_response(
             public_domain=request_control_domain(request, settings),
             api_base_url=request_api_base_url(request, settings),
+            signin_origin=subdomain_signin_origin(settings, request_hostname(request)),
         )
+
+    @public_html_route("/claude-vs-chatgpt")
+    def seo_claude_vs_chatgpt() -> str:
+        return public_page_html(settings, "claude-vs-chatgpt")
+
+    @public_html_route("/gpt-vs-gemini")
+    def seo_gpt_vs_gemini() -> str:
+        return public_page_html(settings, "gpt-vs-gemini")
+
+    @public_html_route("/gemini-vs-claude")
+    def seo_gemini_vs_claude() -> str:
+        return public_page_html(settings, "gemini-vs-claude")
+
+    @public_html_route("/best-llm-for-coding")
+    def seo_best_llm_for_coding() -> str:
+        return public_page_html(settings, "best-llm-for-coding")
+
+    @public_html_route("/coding-agent-api-keys")
+    def seo_coding_agent_api_keys() -> str:
+        return public_page_html(settings, "coding-agent-api-keys")
 
     @public_html_route("/compare/openrouter")
     def compare_openrouter() -> HTMLResponse:
@@ -1474,6 +1506,18 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     @public_html_route("/docs/opencode-deepseek")
     def opencode_deepseek_docs() -> str:
         return public_page_html(settings, "docs/opencode-deepseek")
+
+    @public_html_route("/docs/deepseek-harness")
+    def deepseek_harness_docs() -> str:
+        return public_page_html(settings, "docs/deepseek-harness")
+
+    @public_html_route("/docs/gomodel")
+    def gomodel_docs() -> str:
+        return public_page_html(settings, "docs/gomodel")
+
+    @public_html_route("/docs/agentrun")
+    def agentrun_docs() -> str:
+        return public_page_html(settings, "docs/agentrun")
 
     @public_html_route("/docs/cut-llm-api-costs")
     def cut_llm_api_costs_docs() -> str:
@@ -1540,6 +1584,16 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     @public_html_route("/docs/batch")
     def batch_docs() -> str:
         return public_page_html(settings, "docs/batch")
+
+    if settings.auction_docs_visible:
+
+        @public_html_route("/docs/pool")
+        def pool_docs() -> str:
+            return pool_docs_html(settings)
+
+        @public_html_route("/docs/pool/providers")
+        def pool_providers() -> str:
+            return pool_providers_html(settings)
 
     @public_html_route("/docs/decide")
     def decide_docs() -> str:
@@ -1608,6 +1662,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     @public_html_route("/deepseek-api-privacy")
     def seo_deepseek_api_privacy() -> str:
         return public_page_html(settings, "deepseek-api-privacy")
+
+    @public_html_route("/uncensored-ai-models")
+    def seo_uncensored_ai_models() -> str:
+        return public_page_html(settings, "uncensored-ai-models")
 
     @public_html_route("/abliterated-deepseek")
     def seo_abliterated_deepseek() -> str:
@@ -2027,6 +2085,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
 
     @public_html_route("/blog/{slug}")
     def blog_post(slug: str) -> Any:
+        if slug == "models-we-have-not-verified":
+            return RedirectResponse(url="/blog/you-are-a-model-provider", status_code=301)
+        if slug == "sign-in-with-trustedrouter-slopnazi":
+            return RedirectResponse(url="/blog/sign-in-with-trustedrouter", status_code=301)
         if slug in {"zeus-terminal-bench-hard-72", "socrates-pro-plus-terminal-bench-hard-72"}:
             return RedirectResponse(
                 url="/blog/socrates-1.1-terminal-bench-hard-72", status_code=301
@@ -2607,6 +2669,14 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             requested_path = f"/compare/models/{requested_left_id}/vs/{requested_right_id}"
             if requested_path != canonical_path:
                 return RedirectResponse(url=canonical_path, status_code=301)
+        if canonical_path is None:
+            ordered = tuple(sorted((left_id, right_id), key=str.casefold))
+            archive = public_model_history_html(settings, ordered)
+            if archive:
+                path = "/compare/models/" + "/vs/".join(ordered)
+                if path != f"/compare/models/{requested_left_id}/vs/{requested_right_id}":
+                    return RedirectResponse(url=path, status_code=301)
+                return HTMLResponse(archive)
         body = public_model_compare_html(settings, left_id, right_id)
         if body is None:
             return HTMLResponse(
@@ -2652,10 +2722,21 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         legacy_model_id = (
             maybe_base_model_id if separator and maybe_section in MODEL_SEO_SECTIONS else cleaned
         )
+        # Existing permanent page redirects can intentionally drop a retired
+        # facet, even when the base ID is also an accepted inference alias.
+        legacy_target = LEGACY_MODEL_PAGE_REDIRECTS.get(legacy_model_id)
+        if legacy_target:
+            return RedirectResponse(url=legacy_target, status_code=301)
         canonical_model_id = _canonical_public_model_id(legacy_model_id)
         section_redirect = LEGACY_MODEL_SECTION_REDIRECTS.get((canonical_model_id, maybe_section))
         if section_redirect and canonical_model_id in MODELS:
             return RedirectResponse(url=section_redirect, status_code=301)
+        if model_history(canonical_model_id):
+            if cleaned != canonical_model_id:
+                return RedirectResponse(url=f"/models/{canonical_model_id}", status_code=301)
+            archive = public_model_history_html(settings, (canonical_model_id,))
+            if archive:
+                return HTMLResponse(archive)
         if canonical_model_id != legacy_model_id:
             section_suffix = (
                 f"/{maybe_section}" if separator and maybe_section in MODEL_SEO_SECTIONS else ""
@@ -2664,9 +2745,6 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
                 url=f"/models/{canonical_model_id}{section_suffix}",
                 status_code=301,
             )
-        legacy_target = LEGACY_MODEL_PAGE_REDIRECTS.get(legacy_model_id)
-        if legacy_target:
-            return RedirectResponse(url=legacy_target, status_code=301)
         if separator and maybe_section in MODEL_SEO_SECTIONS:
             body = public_model_section_html(settings, maybe_base_model_id, maybe_section)
             if body is None:
@@ -3143,7 +3221,7 @@ def _unserved_routes_json_body() -> bytes:
                 "samples": route.samples,
                 "first_failure_at": route.first_failure_at,
                 "last_failure_at": route.last_failure_at,
-                "error_types": list(route.error_types),
+                "error_types": sorted({public_failure_label(t) for t in route.error_types}),
                 "kind": route.kind,
             }
             for route in routes
@@ -3231,6 +3309,11 @@ def _status_history_page_html(
         ),
         google_enabled=settings.google_oauth_enabled,
         github_enabled=settings.github_oauth_enabled,
+        wallet_signin_href=(
+            f"{signin_origin}/?reason=signin"
+            if (signin_origin := subdomain_signin_origin(settings, hostname))
+            else settings.wallet_signin_href
+        ),
         static_version=settings.release,
         snapshot=_status_snapshot(settings),
         history=history,
@@ -4102,6 +4185,11 @@ def _status_page_html(settings: Settings, *, host: str) -> str:
         ),
         google_enabled=settings.google_oauth_enabled,
         github_enabled=settings.github_oauth_enabled,
+        wallet_signin_href=(
+            f"{signin_origin}/?reason=signin"
+            if (signin_origin := subdomain_signin_origin(settings, hostname))
+            else settings.wallet_signin_href
+        ),
         static_version=settings.release,
         snapshot=snapshot,
         public_client_observed_enabled=settings.public_client_observed_enabled,

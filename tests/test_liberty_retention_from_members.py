@@ -14,6 +14,7 @@ import pytest
 
 from tests.lifecycle_clock import catalog_predates
 from trusted_router.catalog import (
+    MODEL_ENDPOINTS,
     MODELS,
     PROVIDERS,
     endpoints_for_model,
@@ -141,3 +142,17 @@ def test_one_non_zdr_member_route_demotes_liberty_41_not_40(
 
     assert model_max_privacy_tier(MODELS[LIBERTY_4_1_MODEL_ID]) < PRIVACY_TIER_ZERO_RETENTION
     assert model_max_privacy_tier(MODELS[LIBERTY_4_0_MODEL_ID]) == liberty_40_before
+
+
+@pytest.mark.parametrize("standalone_window", [524_288, LIBERTY_WINDOW])
+def test_direct_tinfoil_cannot_rescue_the_liberty_panel(monkeypatch, standalone_window):
+    row = _inkling_endpoints().get("cloudflare-workers-ai")
+    if row is None:
+        pytest.skip("Cloudflare Inkling is not present at this catalog clock")
+    standalone = replace(row, id=f"{INKLING_2_SMALL}@tinfoil/prepaid", provider="tinfoil",
+                         upstream_id="inkling-2-small", context_length=standalone_window)
+    monkeypatch.setitem(MODEL_ENDPOINTS, standalone.id, standalone)
+    monkeypatch.setitem(PROVIDERS, row.provider, replace(PROVIDERS[row.provider],
+                        stores_content=True, provider_zero_data_retention=False))
+    assert endpoint_privacy_tier(standalone) >= PRIVACY_TIER_ZERO_RETENTION
+    assert model_max_privacy_tier(MODELS[LIBERTY_4_1_MODEL_ID]) < PRIVACY_TIER_ZERO_RETENTION

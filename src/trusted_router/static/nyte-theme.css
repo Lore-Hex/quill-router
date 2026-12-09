@@ -1015,6 +1015,13 @@
   color: var(--nyte-ink);
 }
 
+/* Light page bodies: the header Sign up is the one Orange button in view, so
+   a body's main button is Lime on the same Ink rule. Guide pages show these
+   as text links and keep their own style. */
+:root[data-brand="nyte"] :where(main.public-wrap:not(.guide-page)) :is(.marketing-copy, .cta-band) .btn.primary {
+  background: var(--nyte-lime);
+}
+
 :root[data-brand="nyte"] :is(
   .button.button-primary,
   .button.button-secondary,
@@ -1034,16 +1041,24 @@
   border-color: var(--nyte-ink-2-dark);
 }
 
-/* Buttons inside Ink areas: Cream rule; primary keeps Orange with an Orange rule */
+/* Buttons inside Ink areas: Cream rule. The header Sign up is the one Orange
+   button in view, so a hero's main button is Lime with an Ink label (13:1). */
 :root[data-brand="nyte"] :is(.trnav .tbar, .site-footer, .console-topbar, .verify-section, .public-hero, .models-page-hero, .md-hero, .compare-hero, .blog-index-head, .routing-feature-hero, .company-intro, .status-hero, .ti-hero, .lb-hero, .green-hero, .tm-hero, .ts-heading, .tx-heading, .bgb-hero, .cc-hero, .media-intro)
   :is(.button.button-secondary, .btn.secondary, .btn:not(.primary, .danger)) {
   border-color: var(--nyte-cream);
   color: var(--nyte-cream);
 }
 
-:root[data-brand="nyte"] :is(.trnav .tbar, .site-footer, .console-topbar, .verify-section, .public-hero, .models-page-hero, .md-hero, .compare-hero, .blog-index-head, .routing-feature-hero, .company-intro, .status-hero, .ti-hero, .lb-hero, .green-hero, .tm-hero, .ts-heading, .tx-heading, .bgb-hero, .cc-hero, .media-intro)
+:root[data-brand="nyte"] :is(.trnav .tbar, .site-footer, .console-topbar, .verify-section)
   :is(.button.button-primary, .btn.primary) {
   border-color: var(--nyte-orange);
+}
+
+:root[data-brand="nyte"] :is(.public-hero, .models-page-hero, .md-hero, .compare-hero, .blog-index-head, .routing-feature-hero, .company-intro, .status-hero, .ti-hero, .lb-hero, .green-hero, .tm-hero, .ts-heading, .tx-heading, .bgb-hero, .cc-hero, .media-intro)
+  :is(.button.button-primary, .btn.primary) {
+  border-color: var(--nyte-lime);
+  background: var(--nyte-lime);
+  color: var(--nyte-ink);
 }
 
 :root[data-brand="nyte"] :is(.trnav .tbar, .site-footer, .console-topbar, .verify-section, .public-hero, .models-page-hero, .md-hero, .compare-hero, .blog-index-head, .routing-feature-hero, .company-intro, .status-hero, .ti-hero, .lb-hero, .green-hero, .tm-hero, .ts-heading, .tx-heading, .bgb-hero, .cc-hero, .media-intro)
@@ -1051,6 +1066,67 @@
   border-color: var(--nyte-cream);
   background: var(--nyte-cream);
   color: var(--nyte-ink);
+}
+
+/* Button rows on public pages: buttons side by side share one width, the
+   longer label's, on a line of their own, and a row never squeezes its labels
+   onto two lines. Phones: a lone body button fills the column; a pair shares
+   the row at half width each when both labels fit, and stacks otherwise. */
+:root[data-brand="nyte"] :where(main.public-wrap:not(.guide-page)) :is(.hero-actions, .cta-band-actions, .green-actions, .bgb-actions, p):has(> .btn + .btn) {
+  display: grid;
+  grid-auto-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
+  gap: 10px;
+  width: max-content;
+  min-width: max-content;
+}
+
+/* The /vibe-coders paste column, beside its prompt above 1040px (see
+   claude-code.css), is too narrow for its pair side by side. */
+@media (min-width: 1041px) {
+  :root[data-brand="nyte"] main .cc-paste-copy .hero-actions:has(> .btn + .btn) {
+    grid-auto-flow: row;
+  }
+}
+
+/* The green tokens header is centred. */
+:root[data-brand="nyte"] .green-hero .green-actions {
+  margin-inline: auto;
+}
+
+:root[data-brand="nyte"] :where(main.public-wrap:not(.guide-page)) p:has(> .btn + .btn) > .btn {
+  margin: 0;
+}
+
+@media (max-width: 760px) {
+  :root[data-brand="nyte"] :where(main.public-wrap:not(.guide-page)) .cta-band-actions {
+    display: grid;
+    width: 100%;
+  }
+
+  :root[data-brand="nyte"] :where(main.public-wrap:not(.guide-page)) :is(.marketing-copy, .copy-terminal, .marketing-copy :is(p, .hero-actions), .copy-terminal p, .cta-band-actions) > .btn {
+    box-sizing: border-box;
+    width: 100%;
+  }
+
+  :root[data-brand="nyte"] :where(main.public-wrap:not(.guide-page)) :is(.hero-actions, .cta-band-actions, .green-actions, .bgb-actions, p):has(> .btn + .btn) {
+    display: flex;
+    flex-wrap: wrap;
+    width: 100%;
+    min-width: 0;
+  }
+
+  :root[data-brand="nyte"] :where(main.public-wrap:not(.guide-page)) :is(.hero-actions, .cta-band-actions, .green-actions, .bgb-actions, p):has(> .btn + .btn) > .btn {
+    flex: 1 1 calc(50% - 5px);
+    min-width: max-content;
+  }
+}
+
+@media (max-width: 359px) {
+  :root[data-brand="nyte"] :where(main.public-wrap:not(.guide-page)) :is(.hero-actions, .cta-band-actions, .green-actions, .bgb-actions, p):has(> .btn + .btn) > .btn {
+    flex-basis: 100%;
+    min-width: 0;
+  }
 }
 
 /* Display type: Pelikan Light with tight tracking; headings Medium */
@@ -1398,13 +1474,34 @@
 
 
 :root[data-brand="nyte"] #top .hero .button.button-primary {
-  border-color: var(--nyte-orange);
+  border-color: var(--nyte-lime);
+  background: var(--nyte-lime);
+  color: var(--nyte-ink);
 }
 
 :root[data-brand="nyte"] #top .hero .button.button-secondary {
   border-color: var(--nyte-cream);
   background: transparent;
   color: var(--nyte-cream);
+}
+
+/* Homepage button rows: a pair shares one width, the longer label's, and one
+   height. Phones split the migration row across the column. */
+:root[data-brand="nyte"] :is(#top .cta, .trm .acts, .closing-cta .cta) {
+  display: inline-grid;
+  grid-auto-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
+  align-items: stretch;
+}
+
+:root[data-brand="nyte"] .trm .acts {
+  align-self: flex-start;
+}
+
+@media (max-width: 700px) {
+  :root[data-brand="nyte"] .trm .acts {
+    align-self: stretch;
+  }
 }
 
 :root[data-brand="nyte"] #top .hero .button:hover {
@@ -1442,22 +1539,10 @@
   outline-color: var(--nyte-ink);
 }
 
-/* On the homepage the hero's button is the one Orange button in view
-   (COL-05): the header Sign in is outlined, and the header has no lead band
-   because the Ink hero follows it. */
+/* On the homepage the header has no lead band because the Ink hero follows
+   it. */
 :root[data-brand="nyte"]:has(#top .hero) .trnav .tbar {
   box-shadow: inset 0 -1.5px 0 var(--nyte-dark-rule);
-}
-
-:root[data-brand="nyte"]:has(#top .hero) .trnav .signin.button.button-primary {
-  border-color: var(--nyte-cream);
-  background: transparent;
-  color: var(--nyte-cream);
-}
-
-:root[data-brand="nyte"]:has(#top .hero) .trnav .signin.button.button-primary:hover {
-  background: var(--nyte-cream);
-  color: var(--nyte-ink);
 }
 
 /* Press: the outlet logos read Ink on the white list (they are drawn white
@@ -2040,6 +2125,392 @@
   }
 }
 
+/* Guide pages (templates/public/seo_*.html, except /openrouter-alternative):
+   the comparison pages' shorter header with no buttons, the first block
+   unboxed, every body button as a plain link, and one sign-up in the closing
+   band (_compare_kit.closing_band, styled by compare.css). */
+:root[data-brand="nyte"] main > .public-hero.page-header.guide-header {
+  padding-bottom: 64px;
+}
+
+:root[data-brand="nyte"] main > .public-hero.page-header.guide-header::after {
+  height: 48px;
+  background-size: 100% 60px;
+}
+
+/* The free-tokens line lives in the closing band, under the page's only
+   orange button. The old notes beside body buttons repeat it. */
+:root main.guide-page > :not(.compare-band) :is(.microcopy, .hero-free-note) {
+  display: none;
+}
+
+/* Buttons in the body read as links, one row per group. The closing band
+   keeps the page's only orange button. */
+:root main.guide-page > :not(.compare-band, .public-hero) .btn {
+  display: inline;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  color: var(--nyte-deep-purple, var(--tr-color-link-base));
+  font: inherit;
+  font-size: 17px;
+  font-weight: 500;
+  line-height: 1.4;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 4px;
+  cursor: pointer;
+}
+
+:root main.guide-page > :not(.compare-band, .public-hero) .btn:hover {
+  color: var(--nyte-deep-purple, var(--tr-color-link-base));
+  background: none;
+  text-decoration-thickness: 2px;
+}
+
+:root main.guide-page > :not(.compare-band, .public-hero) :is(p, div):has(> .btn):not(:has(> :not(.btn))) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 10px 28px;
+}
+
+/* The band spans the guide's content column (compare.css caps it at the
+   comparison pages' 880px reading column). */
+:root main.guide-page > .compare-band {
+  max-width: none;
+  margin-top: 48px;
+}
+
+/* Whatever section comes before the band, the gap above it is the same. */
+:root main.guide-page > :has(+ .compare-band) {
+  margin-bottom: 0;
+}
+
+/* Body polish. One rhythm for every white section: 24px between sections
+   (the main grid's gap), 32px under the header, 28px inside each box, and
+   rules (never boxes) inside a box. */
+:root main.guide-page > .guide-header + section {
+  margin-top: 8px;
+}
+
+/* Panels (link lists, "Put these guides into practice", Questions): the same
+   inset and heading size as the copy boxes beside them. */
+:root main.guide-page > .panel {
+  padding: 28px;
+}
+
+:root main.guide-page > .panel > .panel-head {
+  padding: 0 0 20px;
+}
+
+:root main.guide-page > .panel > .panel-head h2 {
+  margin: 0;
+  font-size: 30px;
+  line-height: 1.12;
+}
+
+:root main.guide-page > .panel > .panel-head > a {
+  flex: none;
+  white-space: nowrap;
+}
+
+:root main.guide-page > .panel > .panel-body {
+  padding: 0;
+}
+
+:root main.guide-page > .panel > .panel-head + .panel-body {
+  padding-top: 20px;
+}
+
+:root main.guide-page > .panel > .panel-body > :first-child {
+  margin-top: 0;
+}
+
+:root main.guide-page > .panel > .panel-body > :last-child {
+  margin-bottom: 0;
+}
+
+/* Link lists: rows divided by rules inside the panel, not boxes in a box. */
+:root main.guide-page .link-list {
+  gap: 0;
+}
+
+:root main.guide-page .link-list li {
+  margin: 0;
+  padding: 16px 0;
+  border: 0;
+  border-top: 1px solid var(--nyte-stone-2, #F1EEE7);
+  background: none;
+  box-shadow: none;
+}
+
+:root main.guide-page .link-list li:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+/* Link descriptions at the readable fine-print size, in body colour. */
+/* A mid-page sign-up strip reads as one more white box in the row of
+   boxes, with its link on the right. */
+:root main.guide-page > .cta-band {
+  padding: 28px;
+  border: 1px solid var(--nyte-stone, #DEDAD0);
+  background: var(--tr-color-surface, #fff);
+}
+
+:root main.guide-page > .cta-band strong {
+  font-size: 20px;
+}
+
+:root main.guide-page > .cta-band span {
+  font-size: 15px;
+  line-height: 1.45;
+}
+
+:root main.guide-page .link-list li > span {
+  display: block;
+  margin-top: 4px;
+  font-size: 15px;
+  line-height: 1.45;
+  color: var(--tr-color-text, var(--nyte-ink));
+}
+
+:root main.guide-page .link-list li:last-child {
+  padding-bottom: 0;
+}
+
+/* Plain bullet lists in panels sit on the copy's left edge. */
+:root main.guide-page > .panel .panel-body > ul:not(.link-list) {
+  margin: 16px 0;
+  padding-left: 20px;
+}
+
+:root main.guide-page > .panel .panel-body > ul:not(.link-list) li + li {
+  margin-top: 6px;
+}
+
+/* Questions: one rule between questions, room to tap. */
+:root main.guide-page > .faq-panel details {
+  border-top: 1px solid var(--nyte-stone-2, #F1EEE7);
+}
+
+:root main.guide-page > .faq-panel details:first-of-type {
+  border-top: 0;
+}
+
+:root main.guide-page > .faq-panel summary {
+  padding: 14px 0;
+  font-size: 17px;
+}
+
+:root main.guide-page > .faq-panel details:first-of-type > summary {
+  padding-top: 0;
+}
+
+:root main.guide-page > .faq-panel details:last-of-type:not([open]) > summary {
+  padding-bottom: 0;
+}
+
+/* Three-up cards: a white box like its neighbours, columns split by rules. */
+:root main.guide-page > .marketing-grid {
+  border: 1px solid var(--nyte-stone, #DEDAD0);
+  background: var(--tr-color-surface, #fff);
+}
+
+:root main.guide-page > .marketing-grid > .marketing-card {
+  padding: 28px;
+}
+
+/* Inline code in copy stays unboxed (the code standard); a setting name is
+   never split across two lines. */
+:root main.guide-page > section :is(p, li) > code {
+  white-space: nowrap;
+}
+
+:root main.guide-page > section :is(p, li) > code wbr {
+  display: none;
+}
+
+/* Phones: a long model ID wraps instead of making the page wider than the screen. */
+@media (max-width: 640px) {
+  :root main.guide-page > section :is(p, li) > code {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+
+/* Live catalog evidence: heading with its note underneath (not a tall note
+   beside it), one stats row sized to its cells, room around the caption,
+   and the same gap above it as every other section, without loose rules. */
+:root main.guide-page > .seo-evidence {
+  margin-top: 0;
+  padding: 0;
+  border: 0;
+}
+
+:root main.guide-page .seo-evidence-head {
+  display: block;
+}
+
+:root main.guide-page .seo-evidence-head > p {
+  max-width: 760px;
+  margin: 12px 0 0;
+}
+
+/* dashboard.css lays the stats out for six cells; guides show five, which
+   left an empty cell. Wide screens: one row of equal cells. Narrower: the
+   last cell fills the rest of its row. */
+@media (min-width: 1041px) {
+  :root main.guide-page .seo-evidence-stats {
+    grid-template-columns: none;
+    grid-auto-columns: minmax(0, 1fr);
+    grid-auto-flow: column;
+  }
+}
+
+@media (max-width: 1040px) {
+  :root main.guide-page .seo-evidence-stats > div:last-child:nth-child(3n + 2) {
+    grid-column: span 2;
+  }
+
+  :root main.guide-page .seo-evidence-stats > div:last-child:nth-child(3n + 1) {
+    grid-column: span 3;
+  }
+}
+
+:root main.guide-page .seo-evidence-stats strong {
+  white-space: nowrap;
+}
+
+/* The site eyebrow keeps padding from its old pill style, so its bar sat
+   9px in from the text edge. Line it up with the heading below. */
+:root main.guide-page .eyebrow {
+  padding-left: 0;
+}
+
+/* Small print in the evidence block at a readable size. */
+:root main.guide-page .seo-evidence-stats span,
+:root main.guide-page .seo-provider-row > span,
+:root main.guide-page .seo-evidence-foot > span,
+:root main.guide-page .matrix-row > *,
+:root main.guide-page .card-link {
+  font-size: 15px;
+  line-height: 1.4;
+}
+
+:root main.guide-page .provider-identity-copy small {
+  font-size: 15px;
+}
+
+
+:root main.guide-page .seo-evidence .table-note {
+  margin: 24px 0;
+}
+
+:root main.guide-page .seo-evidence-foot {
+  margin-top: 20px;
+}
+
+@media (max-width: 760px) {
+  :root[data-brand="nyte"] main > .public-hero.page-header.guide-header {
+    padding-bottom: 40px;
+  }
+
+  :root[data-brand="nyte"] main > .public-hero.page-header.guide-header::after {
+    height: 32px;
+    background-size: 100% 40px;
+  }
+
+  :root main.guide-page > .compare-band {
+    margin-top: 32px;
+  }
+
+  :root main.guide-page > .panel,
+  :root main.guide-page > .marketing-grid > .marketing-card,
+  :root main.guide-page > .cta-band {
+    padding: 20px;
+  }
+
+  :root main.guide-page > .panel > .panel-head h2 {
+    font-size: 26px;
+  }
+
+  :root main.guide-page .seo-evidence-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  :root main.guide-page .seo-evidence-stats > div {
+    border-right: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
+  }
+
+  :root main.guide-page .seo-evidence-stats > div:nth-child(2n),
+  :root main.guide-page .seo-evidence-stats > div:last-child {
+    border-right: 0;
+  }
+
+  :root main.guide-page .seo-evidence-stats > div:last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+  }
+
+  :root main.guide-page .seo-evidence-stats > div:last-child,
+  :root main.guide-page .seo-evidence-stats > div:nth-last-child(2):nth-child(odd) {
+    border-bottom: 0;
+  }
+
+  :root main.guide-page .seo-evidence-stats strong {
+    font-size: 20px;
+  }
+}
+
+/* Model comparison pages: a shorter hero. The Band is half height and the
+   bottom padding (which holds the Band) is tighter, so the table starts
+   sooner. The hero has no button; the closing band carries Start building. */
+:root[data-brand="nyte"] main > .compare-hero {
+  /* Copy starts at the same left edge as the table below, not centred. */
+  align-content: stretch;
+  padding-top: 28px;
+  padding-bottom: 80px;
+}
+
+:root[data-brand="nyte"] main > .compare-hero::after {
+  height: 48px;
+  background-size: 100% 60px;
+}
+
+/* Title and Practical read use the table's full width, so both edges line
+   up with the table below. */
+:root[data-brand="nyte"] main > .compare-hero > * {
+  width: 100%;
+}
+
+/* Long model names step the title down (data-title-size, set from its
+   length in page_headers.py) instead of stacking up three lines. */
+@media (min-width: 761px) {
+  :root[data-brand="nyte"] main > .compare-hero[data-title-size="l"] h1 { font-size: 48px; }
+  :root[data-brand="nyte"] main > .compare-hero[data-title-size="xl"] h1 { font-size: 40px; }
+}
+
+@media (max-width: 760px) {
+  :root[data-brand="nyte"] main > .compare-hero[data-phone-title-size="l"] h1 { font-size: 30px; }
+  :root[data-brand="nyte"] main > .compare-hero[data-phone-title-size="xl"] h1 { font-size: 26px; }
+}
+
+@media (max-width: 700px) {
+  :root[data-brand="nyte"] main > .compare-hero {
+    padding-top: 24px;
+    padding-bottom: 40px;
+  }
+
+  :root[data-brand="nyte"] main > .compare-hero::after {
+    height: 32px;
+    background-size: 100% 40px;
+  }
+}
+
 /* The model page sets its colour names on its wrapper; the Ink hero
    re-points them at the dark values. */
 :root[data-brand="nyte"] .model-detail-page .md-hero {
@@ -2087,21 +2558,9 @@
   z-index: 1;
 }
 
-/* With an Ink hero the hero's button is the one Orange button in view:
-   the header Sign in is outlined, as on the homepage. */
+/* With an Ink hero the header has no lead band, as on the homepage. */
 :root[data-brand="nyte"]:has(:is(.public-hero, .models-page-hero, .md-hero, .compare-hero, .blog-index-head, .routing-feature-hero, .company-intro, .status-hero, .ti-hero, .lb-hero, .green-hero, .tm-hero, .ts-heading, .tx-heading, .bgb-hero, .cc-hero, .media-intro)) .trnav .tbar {
   box-shadow: inset 0 -1.5px 0 var(--nyte-dark-rule);
-}
-
-:root[data-brand="nyte"]:has(:is(.public-hero, .models-page-hero, .md-hero, .compare-hero, .blog-index-head, .routing-feature-hero, .company-intro, .status-hero, .ti-hero, .lb-hero, .green-hero, .tm-hero, .ts-heading, .tx-heading, .bgb-hero, .cc-hero, .media-intro)) .trnav .signin.button.button-primary {
-  border-color: var(--nyte-cream);
-  background: transparent;
-  color: var(--nyte-cream);
-}
-
-:root[data-brand="nyte"]:has(:is(.public-hero, .models-page-hero, .md-hero, .compare-hero, .blog-index-head, .routing-feature-hero, .company-intro, .status-hero, .ti-hero, .lb-hero, .green-hero, .tm-hero, .ts-heading, .tx-heading, .bgb-hero, .cc-hero, .media-intro)) .trnav .signin.button.button-primary:hover {
-  background: var(--nyte-cream);
-  color: var(--nyte-ink);
 }
 
 /* Links in prose on Ink use the kit's light link colour */
@@ -2172,59 +2631,21 @@
   display: none;
 }
 
-:root[data-brand="nyte"] main > .public-hero.page-header .hero-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-  margin-top: 20px;
-}
-
-:root[data-brand="nyte"] main > .public-hero.page-header .hero-actions .btn {
-  justify-content: center;
-  min-width: 150px;
-}
-
 :root[data-brand="nyte"] main > .public-hero.page-header .hero-free-note {
   margin-top: 10px;
 }
 
-/* Provider marketplace: three equal buttons in a row at the shared button
-   size; on phones the main action takes the first row and the other two share
-   the next, and below 360px they stack. */
-:root[data-brand="nyte"] main > .public-hero.page-header .hero-actions.provider-hero-actions {
-  display: inline-grid;
-  grid-auto-columns: minmax(0, 1fr);
-  grid-auto-flow: column;
-  gap: 10px;
-}
-
-:root[data-brand="nyte"] main > .public-hero.page-header .provider-hero-actions form {
-  display: flex;
-  margin: 0;
-}
-
-:root[data-brand="nyte"] main > .public-hero.page-header .provider-hero-actions .btn {
-  box-sizing: border-box;
-  width: 100%;
-  min-width: 0;
-  text-align: center;
+/* Only the provider marketplace header has a button, with the provider
+   sign-in line under it; on phones the button fills the column. */
+:root[data-brand="nyte"] main > .public-hero.page-header .provider-hero-actions {
+  margin: 20px 0 0;
 }
 
 @media (max-width: 680px) {
-  :root[data-brand="nyte"] main > .public-hero.page-header .hero-actions.provider-hero-actions {
-    display: grid;
-    grid-auto-flow: row;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  :root[data-brand="nyte"] main > .public-hero.page-header .provider-hero-actions > :first-child {
-    grid-column: 1 / -1;
-  }
-}
-
-@media (max-width: 359px) {
-  :root[data-brand="nyte"] main > .public-hero.page-header .hero-actions.provider-hero-actions {
-    grid-template-columns: minmax(0, 1fr);
+  :root[data-brand="nyte"] main > .public-hero.page-header .provider-hero-actions .btn {
+    box-sizing: border-box;
+    justify-content: center;
+    width: 100%;
   }
 }
 
@@ -2246,10 +2667,6 @@
 
   :root[data-brand="nyte"] main > .public-hero.page-header .lead {
     font-size: 18px;
-  }
-
-  :root[data-brand="nyte"] main > .public-hero.page-header .hero-actions {
-    margin-top: 16px;
   }
 }
 
@@ -2314,20 +2731,8 @@
     display: inline;
   }
 
-  :root[data-brand="nyte"] main > .public-hero.page-header .hero-actions {
-    display: flex;
-    flex-wrap: nowrap;
+  :root[data-brand="nyte"] main > .public-hero.page-header .provider-hero-actions {
     margin-top: 18px;
-  }
-
-  :root[data-brand="nyte"] main > .public-hero.page-header .hero-free-note {
-    display: block;
-    margin: 10px 0 0;
-  }
-
-  :root[data-brand="nyte"] main > .public-hero.page-header .hero-actions .btn {
-    flex: 1 1 0;
-    min-width: 0;
   }
 }
 
@@ -2362,35 +2767,16 @@
     font-size: 16px;
   }
 
-  :root[data-brand="nyte"] main > .public-hero.page-header .hero-actions {
+  :root[data-brand="nyte"] main > .public-hero.page-header .provider-hero-actions {
     margin-top: 12px;
-  }
-
-  /* The line wraps to two rows here and would push the header past 40% of
-     the screen; the sign-up button stays. */
-  :root[data-brand="nyte"] main > .public-hero.page-header .hero-free-note {
-    display: none;
   }
 }
 
-/* Wider screens: the free-tokens line sits beside the buttons, so it adds
-   no height. */
 @media (min-width: 761px) {
   :root[data-brand="nyte"] main > .public-hero.page-header .lead {
     margin-bottom: 20px;
   }
 
-  :root[data-brand="nyte"] main > .public-hero.page-header .hero-actions {
-    display: inline-flex;
-    margin: 0;
-    vertical-align: middle;
-  }
-
-  :root[data-brand="nyte"] main > .public-hero.page-header .hero-free-note {
-    display: inline-block;
-    margin: 0 0 0 18px;
-    vertical-align: middle;
-  }
 }
 
 /* /pricing: the shared price bars (_price_bars.html) beside the copy, then
@@ -2407,7 +2793,7 @@
   width: 100%;
   max-width: 1040px;
   margin: 0 auto;
-  padding: 72px 0 0;
+  padding: 56px 0 0; /* + the page grid's 24px gap = 80px, as on comparison pages */
 }
 
 :root[data-brand="nyte"] .pricing-page .pricing-section h2,
@@ -2502,7 +2888,7 @@
   width: 100%;
   max-width: 1040px;
   min-width: 0;
-  margin: 72px auto 96px !important;
+  margin: 56px auto 96px !important;
   padding: 0 !important;
   background: transparent !important;
   border: 0 !important;
@@ -2520,6 +2906,7 @@
 }
 
 :root[data-brand="nyte"] .pricing-page #minimum-charges .mc-summary { max-width: 46ch; font-size: 20px; line-height: 1.5; margin: 0 0 24px; }
+:root[data-brand="nyte"] .pricing-page #api-comparison p { max-width: 70ch; }
 
 :root[data-brand="nyte"] .pricing-page #minimum-charges .mc-rules { border-block: 1px solid var(--nyte-stone, #DEDAD0); }
 
@@ -2573,7 +2960,7 @@
 }
 
 @media (max-width: 760px) {
-  :root[data-brand="nyte"] .pricing-page .pricing-section { padding-top: var(--tr-phone-section-space); }
+  :root[data-brand="nyte"] .pricing-page .pricing-section { padding-top: calc(var(--tr-phone-section-space) - 24px); }
   :root[data-brand="nyte"] .pricing-page .public-hero + .pricing-section { padding-top: 0; }
   :root[data-brand="nyte"] .pricing-page .pricing-section h2,
 :root[data-brand="nyte"] .pricing-page #minimum-charges h2 { font-size: 30px; }
@@ -2585,7 +2972,7 @@
   :root[data-brand="nyte"] .pricing-page .pricing-rates tbody th { width: auto; padding: 16px 0 0; border-bottom: 0; }
   :root[data-brand="nyte"] .pricing-page .pricing-rates tr:first-child > td { border-top: 0; }
   :root[data-brand="nyte"] .pricing-page .pricing-rates td { padding: 4px 0 16px; }
-  :root[data-brand="nyte"] .pricing-page #minimum-charges { margin: var(--tr-phone-section-space) auto 72px !important; }
+  :root[data-brand="nyte"] .pricing-page #minimum-charges { margin: calc(var(--tr-phone-section-space) - 24px) auto 72px !important; }
   :root[data-brand="nyte"] .pricing-page #minimum-charges .mc-summary { font-size: 18px; }
   :root[data-brand="nyte"] .pricing-page #minimum-charges ol li { padding-left: 36px; }
   :root[data-brand="nyte"] .pricing-page #minimum-charges ol li::before { font-size: 24px; }

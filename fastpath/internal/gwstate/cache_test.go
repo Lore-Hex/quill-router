@@ -208,10 +208,11 @@ func TestAMissPassesColdAndOneReadFillsIt(t *testing.T) {
 }
 
 // TestCreditRowsAreReadOnlyForAKeyInTheCohort: a key the facts put outside
-// the cohort, or no key, never costs a credit read.
+// the cohort (a budget_strict key with a lifetime cap, key_limit under every
+// mode), or no key, never costs a credit read.
 func TestCreditRowsAreReadOnlyForAKeyInTheCohort(t *testing.T) {
 	r, c := newFakeReader(), start()
-	r.keys["capped"] = keyContext("capped", "ws", `,"limit_microdollars":5`)
+	r.keys["capped"] = keyContext("capped", "ws", `,"limit_microdollars":5,"budget_strict":true`)
 	r.credits["ws"] = funded
 	cache := newTestCache(t, r, c)
 	for _, hash := range []string{"capped", "nobody"} {
@@ -230,6 +231,32 @@ func TestCreditRowsAreReadOnlyForAKeyInTheCohort(t *testing.T) {
 	}
 	if got := cache.Counters(); got.KeyMissing != 1 {
 		t.Fatalf("the counters: %+v", got)
+	}
+}
+
+// TestASoftCappedKeyIsInTheCachesCohort
+// (docs/design/fast-admission-e2-soft-caps.md section 4.2): a key with a
+// lifetime cap that is not strict is eligible with its Cap, whatever the
+// edge policy's mode (the cache knows none), so its workspace's credit rows
+// are read and kept as for any key in the cohort, as a windowed key's and a
+// limitless strict key's are. The mode gates it in the decide pipeline.
+func TestASoftCappedKeyIsInTheCachesCohort(t *testing.T) {
+	r, c := newFakeReader(), start()
+	r.keys["capped"] = keyContext("capped", "ws", `,"limit_microdollars":5`)
+	r.credits["ws"] = funded
+	cache := newTestCache(t, r, c)
+	cache.Lookup("capped", c.Now())
+	cache.settle()
+	got := cache.Lookup("capped", c.Now())
+	if got.Key != Fresh || !got.Facts.Key.Eligible || got.Facts.Key.Cap == nil || got.Facts.Key.Cap.Limit != 5 ||
+		got.Credit != Fresh || !got.Usable() {
+		t.Fatalf("a soft-capped key: %+v", got)
+	}
+	if ok, reason := got.Facts.Key.PilotAt(c.Now()); ok || reason != ReasonKeyLimit {
+		t.Fatalf("its pilot reason: %v %q", ok, reason)
+	}
+	if n := r.creditReads("ws"); n != 1 {
+		t.Fatalf("%d credit reads", n)
 	}
 }
 
@@ -437,6 +464,63 @@ func TestEvictDropsTheKeyAndItsWorkspace(t *testing.T) {
 	}
 }
 
+// TestEvictKeyDropsTheKeyAlone: Python's refusal of a key's own lifetime
+// limit evicts that key and nothing else: the workspace's other keys and its
+// credit entry stay fresh, unread again. A read of the key running is
+// discarded, as for any eviction. With the workspace's last key evicted its
+// credit entry goes too, as when any key is dropped.
+func TestEvictKeyDropsTheKeyAlone(t *testing.T) {
+	r, c := newFakeReader(), start()
+	for hash, ws := range map[string]string{"a": "ws", "b": "ws", "c": "other"} {
+		r.keys[hash] = keyContext(hash, ws, "")
+		r.credits[ws] = funded
+	}
+	r.keys["capped"] = keyContext("capped", "ws", `,"limit_microdollars":5`)
+	cache := newTestCache(t, r, c)
+	for _, hash := range []string{"a", "b", "c", "capped"} {
+		cache.Lookup(hash, c.Now())
+	}
+	cache.settle()
+	keyReads, creditReads := r.reads("a")+r.reads("b"), r.creditReads("ws")
+	cache.EvictKey("capped")
+	if keys, credits := cache.Len(); keys != 3 || credits != 2 {
+		t.Fatalf("after evicting the capped key: %d keys, %d credit entries", keys, credits)
+	}
+	for hash, want := range map[string]Status{"capped": Cold, "a": Fresh, "b": Fresh, "c": Fresh} {
+		got := cache.Lookup(hash, c.Now())
+		if got.Key != want {
+			t.Fatalf("%s after evicting the capped key: %v, want %v", hash, got.Key, want)
+		}
+		if want == Fresh && got.Credit != Fresh {
+			t.Fatalf("%s's credit entry after evicting the capped key: %+v", hash, got)
+		}
+		if hash == "capped" && got.KeyMiss != MissEvicted {
+			t.Fatalf("the capped key's miss: %q", got.KeyMiss)
+		}
+	}
+	cache.settle()
+	if got, want := r.reads("a")+r.reads("b"), keyReads; got != want {
+		t.Fatalf("the sibling keys were read again: %d reads, want %d", got, want)
+	}
+	if got := r.creditReads("ws"); got != creditReads {
+		t.Fatalf("the workspace's credit was read again: %d reads, want %d", got, creditReads)
+	}
+	// Its workspace's last key evicted, the credit entry no key needs goes.
+	cache.EvictKey("c")
+	if keys, credits := cache.Len(); keys != 3 || credits != 1 {
+		t.Fatalf("after evicting the other workspace's one key: %d keys, %d credit entries", keys, credits)
+	}
+	// A key not held is remembered evicted, and nothing else changes.
+	cache.EvictKey("never")
+	if got := cache.Lookup("never", c.Now()); got.Key != Cold || got.KeyMiss != MissEvicted {
+		t.Fatalf("a key evicted before it was held: %+v", got)
+	}
+	cache.settle()
+	if got := cache.Counters(); got.Evictions != 3 {
+		t.Fatalf("the counters: %+v", got)
+	}
+}
+
 // TestAnEvictionDiscardsAReadRunning: a read that began before an eviction
 // may have read before the change Python saw, so its answer is discarded
 // and the entry stays cold; a key read running when another workspace is
@@ -444,6 +528,7 @@ func TestEvictDropsTheKeyAndItsWorkspace(t *testing.T) {
 func TestAnEvictionDiscardsAReadRunning(t *testing.T) {
 	for _, evict := range []func(*Cache){
 		func(c *Cache) { c.Evict("lh") },
+		func(c *Cache) { c.EvictKey("lh") },
 		func(c *Cache) { c.EvictWorkspace("ws") },
 	} {
 		r, c := newFakeReader(), start()

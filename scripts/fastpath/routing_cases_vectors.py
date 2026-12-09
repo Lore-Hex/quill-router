@@ -376,7 +376,7 @@ def cases() -> list[dict[str, Any]]:
     # content, Wafer and Together are ZDR, Chutes Confidential, Tinfoil
     # Trusted. Confidential drops Wafer, the leader by rank and preference;
     # Trusted keeps Tinfoil alone.
-    for spelling in ("standard", "any", "no_store", "no-store", "nostore", "zdr", "zero_retention",
+    for spelling in ("open", "standard", "any", "no_store", "no-store", "nostore", "zdr", "zero_retention",
                      "zero-retention", "confidential", "trusted", "e2e", "e2ee", "max", "maximum",
                      " Confidential ", "secret", ""):
         add(f"min_privacy:{spelling or 'blank'}", {"model": GLM, "provider": {"min_privacy": spelling}})

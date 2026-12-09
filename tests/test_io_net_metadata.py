@@ -74,7 +74,7 @@ def test_io_net_declaration_does_not_promote_privacy_without_applicable_terms(
     assert provider.provider_e2ee is not True
     assert provider.provider_policy_url == "https://io.net/privacy"
     for claim in ("not stored or logged", "not used for training", "Content-free",
-                  "provider declaration", "DPA has not been reviewed", "Standard pending"):
+                  "provider declaration", "DPA has not been reviewed", "Open pending"):
         assert claim in provider.provider_policy
     assert not endpoint_meets_privacy_requirement(io_net_endpoint, PRIVACY_TIER_ZERO_RETENTION)
     assert not endpoint_meets_privacy_requirement(io_net_endpoint, PRIVACY_TIER_CONFIDENTIAL)

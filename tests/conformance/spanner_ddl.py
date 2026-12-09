@@ -4,7 +4,7 @@ Regenerate: python -m tests.conformance.spanner_schema_source
 Do not remove emulator-incompatible DDL; provisioning must report it.
 """
 
-SOURCE_DIGESTS = {'scripts/deploy/infra.sh': '259931cd73d94d0f3fc535b5f8a6ef523ab7d21dd0ad4efbe679d2f5c5e92ef4',
+SOURCE_DIGESTS = {'scripts/deploy/infra.sh': '8fa8fd928a979facb20c9f3eb737c7c408452bc9ebc747b45f3fbe98229fceb8',
  'scripts/deploy/migrate_analytics_outbox.sh': 'ae244118bf4d3266e286e663f99e4907289be8e24dea76d05f4bc0814fd4167a',
  'scripts/deploy/migrate_async_settle_admission.sh': '1fac3e0df16cfa720f4d385a4018e2b350c08a346d4951cf53ca6d8e863aeb1b',
  'scripts/deploy/migrate_async_settle_drain_health.sh': '588828c2e795532cf485fd3c771bf524a133015d57e0bdfad0d3208fc62bfb61',

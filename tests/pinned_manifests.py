@@ -984,23 +984,6 @@ GLM_5_2_ROUTES: tuple[tuple[str, dict[str, Any]], ...] = (
         "endpoints": ["chat/completions"],
         "status": 1,
     }),
-    ("friendli", {
-        "id": "z-ai/glm-5.2",
-        "upstream_id": "zai-org/GLM-5.2",
-        "display_name": "zai-org/GLM-5.2",
-        "title": "zai-org/GLM-5.2",
-        "context_length": 1048576,
-        "max_output_tokens": 131072,
-        "input_token_price_per_m": 1400000,
-        "output_token_price_per_m": 4400000,
-        "cached_input_token_price_per_m": 260000,
-        "model_type": "chat",
-        "features": ["reasoning", "function-calling", "structured-outputs", "serverless"],
-        "input_modalities": ["text"],
-        "output_modalities": ["text"],
-        "endpoints": ["chat/completions"],
-        "status": 1,
-    }),
     ("baseten", {
         "id": "z-ai/glm-5.2",
         "upstream_id": "zai-org/GLM-5.2",
@@ -1332,7 +1315,14 @@ def serve_committed_route(monkeypatch: pytest.MonkeyPatch, directory: Path, endp
     model_id, _, rest = endpoint_id.rpartition("@")
     provider = rest.split("/", 1)[0]
     row = committed_row(provider, model_id)
-    if row is None or not row_taken_down_by_refresh(row):
+    # Voxtral's contract tests exercise token-only audio. Its adapter can
+    # explicitly withdraw that tariff even while Tinfoil still lists it.
+    voxtral_tariff_hold = (endpoint_id == "mistralai/voxtral-small-24b@tinfoil/prepaid"
+                           and row is not None and row.get("routable") is False
+                           and row.get("routable_reason") in {
+                               "tinfoil-unsupported-transcription-tariff", "unsupported-endpoint-or-billing",
+                           })
+    if row is None or not (row_taken_down_by_refresh(row) or voxtral_tariff_hold):
         return
     if _media_model(model_id):
         # Speech and transcription routes are not built from manifest rows:

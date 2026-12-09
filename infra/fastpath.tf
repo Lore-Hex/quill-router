@@ -283,8 +283,141 @@ locals {
   #   - test vectors (the price refreshes).
   # No decision changes until a switch is set. The wire format is
   # unchanged, so the nodes may run either release while one is replaced.
-  # Off switch: pin e1ed7b362 again. One node at a time.
-  fastpath_release        = "ddde9504f147db9d83402f9fb1cbb8d3820186a9"
+  # Off switch then: pin e1ed7b362 again. Not any more: e1ed7b362 predates
+  # #2904 and refuses a policy carrying fastpath_pilot_strict_keys, which is
+  # enforce, so it needs TR_FASTPATH_PILOT_STRICT_KEYS=off as well.
+  # 98a89d9e2 (#3147): send Rampart authorizations to the control plane for
+  # pricing. Includes #3109's capped-key path, which reads the policy member
+  # fastpath_pilot_soft_caps; soft caps are in shadow from 2026-12-04 (#3173).
+  # Verify both serving processes on this pin before enabling the enclave fee.
+  # Roll back the enclave first, then return to ddde9504f one node at a time.
+  # ddde9504f predates #3109 and refuses a policy that carries the member
+  # (every request passes as cache.policy, every gate off), so first set
+  # TR_FASTPATH_PILOT_SOFT_CAPS=off in rollout.sh, deploy the control plane,
+  # and wait out the policy's 60 s life. e1ed7b362 would also need
+  # TR_FASTPATH_PILOT_STRICT_KEYS=off (it predates #2904).
+  # e76361dbd: main after #3224. Its fastpath/ changes since 98a89d9e2:
+  #   - #3224: Python's 402 for a key's own lifetime limit
+  #     (key_limit_exceeded, its body read whole) evicts that key alone from
+  #     the node's cache, keeping its workspace's other keys and credit
+  #     entry; a 401, a 403, any other 402 and Python's pause 503 evict as
+  #     before. The decide path and its shadow evict by one reading of the
+  #     answer, and a 402 or 503 body passes to the enclave as it comes,
+  #     nothing read ahead. Live once a node runs it, whatever the switches.
+  #   - #3224: with edge tickets on, the async ticket is asked for only once
+  #     a key's cap or window check admits, so a pass those checks make
+  #     costs no control-plane call. Live for windowed keys (key windows
+  #     enforce); for capped keys only once soft caps enforce.
+  #   - #3142: a request naming amazon-fmr/ergo passes to Python
+  #     (body.canonical_model), which serves it as amazon/ergo, as for the
+  #     other router aliases.
+  #   - test vectors (the price refreshes).
+  # No policy member, flag, startup attribute or wire format changes, so
+  # the switches stay as they are (soft caps shadow, strict keys and key
+  # windows enforce, hosted decide on), and the nodes may run either
+  # release while one is replaced: each evicts from its own cache only.
+  # Have it on both nodes before soft caps enforce: on 98a89d9e2 each
+  # refused retry of a capped key at its limit evicts its workspace and
+  # discards a ticket.
+  # Off switch: pin 98a89d9e2 again, one node at a time. It reads every
+  # policy member the control plane publishes today, so no switch moves
+  # first; going further back follows 98a89d9e2's notes above.
+  # c53e80e2b: main after #3252. Its fastpath/ changes since e76361dbd:
+  #   - #3228: a key's python_admission_only field. True reads as key_limit
+  #     at the cap's place in the fact order: no Cap, no Windows, no
+  #     StrictLimitless, so no soft caps mode reads or answers the key and
+  #     Python admits it alone. Any non-bool value is key_shape; absent or
+  #     false reads as today. The control plane sets it on every chat key
+  #     from #3228's deploy on (2026-12-06). Live once a node runs it,
+  #     whatever the switches; under soft caps shadow it changes no answer,
+  #     since shadow answers no capped key.
+  #   - #3232: a 402 or 503 with no declared length is settled as not read
+  #     in the read that takes it past the refusal bound, and an answer's
+  #     scope ends before its body closes. Live once a node runs it.
+  #   - #3239, as #3252 bounds it: for each decide 200, one
+  #     gateway.provider_choice log line: the generation id, the primary
+  #     provider, the count of eligible providers and a bounded projection
+  #     of the request's provider choices (booleans, allowed enum values,
+  #     catalog provider and model names, which other filters are present;
+  #     any other value is "unrecorded"). One writer off the answer's path
+  #     builds and writes it, at most 20 a second per node (a burst of 20)
+  #     with a queue of 40; a line past either is not written and is counted
+  #     in the node's per-minute decide line (provider_choice_dropped).
+  #     Logging only; docs/runbooks/provider-choice.md reads it.
+  #   - #3238: a request naming magicpath/juice-1 or juice-1, or a juice-1-
+  #     variant, passes to Python (body.priced_extra), which refuses it
+  #     outside POST /v1/designs and bills a design purchase from its job's
+  #     receipt; e76361dbd reads it like any other model. Live once a node
+  #     runs it.
+  #   - #3251: a leased insert that the node's own deadline cancels reports
+  #     its insert code as DeadlineExceeded, not Canceled; its outcome and
+  #     read back are as before. Reporting only.
+  #   - test vectors (#3237's routes, #3239's provider_choice.json, the
+  #     price refreshes, #3228's cases).
+  # No policy member, flag, startup attribute or wire format changes, so
+  # the switches stay as they are (soft caps shadow, strict keys and key
+  # windows enforce, hosted decide on), and the nodes may run either
+  # release while one is replaced: under shadow both pass every capped key
+  # to Python. Have it on both nodes before soft caps enforce (#3221): on
+  # e76361dbd a chat key reads as a Cap, which enforce would answer, and
+  # tests/test_fastpath_python_admission_only.py fails enforce while the
+  # pinned release's ParseKey does not read the field.
+  # Off switch: pin e76361dbd again, one node at a time, while soft caps
+  # are not enforce. It reads every policy member the control plane
+  # publishes today, so no switch moves first. Chat keys are created with
+  # a cap; one whose cap was later removed would be passed to Python by
+  # c53e80e2b and could be answered by e76361dbd. Going further back
+  # follows e76361dbd's notes above.
+  # 94b6c4c62: main after #3259. Its fastpath/ changes since c53e80e2b:
+  #   - #3259: the decide shadow queues a credit refusal of Python's that Go
+  #     would have admitted, for up to 2 s, until a credit read settles it:
+  #     still five reads a second, but one read settles every refusal its
+  #     workspace has waiting, and workspaces take turns. On c53e80e2b a
+  #     refusal that found no read left paged at once
+  #     (edge_would_admit_python_refused, funding=limiter), so a burst of
+  #     refusals of one workspace out of credit paged falsely. One that no
+  #     read settles in time pages as before. A credit read that panics
+  #     pages (unread), where c53e80e2b's process ended. The shadow answers
+  #     nothing. Live once a node runs it.
+  #   - #3254: the refusal of an unknown provider.min_privacy names the
+  #     tiers as Python's does since #3254 (open, verified), and the
+  #     provider-choice log line records those two. Which spellings are
+  #     accepted comes from the routing snapshot, as before.
+  #   - tests and test vectors (#3257, #3255, #3256, the price refreshes).
+  # No policy member, flag, startup attribute or wire format changes, so
+  # the switches stay as they are (soft caps shadow, strict keys and key
+  # windows enforce, hosted decide on), and the nodes may run either
+  # release while one is replaced.
+  # Off switch: pin c53e80e2b again, one node at a time. It reads every
+  # policy member the control plane publishes today, so no switch moves
+  # first; going further back follows c53e80e2b's notes above.
+  # ffb606338: main after #3263. Its fastpath/ changes since 94b6c4c62:
+  #   - #3263: when Python refuses for credit a request Go would have
+  #     admitted, and the shadow's credit read finds the workspace's debt
+  #     mark, the shadow reads the same rows again as of the moment Go's own
+  #     facts were read (they may be 15 s old). Refusals of one workspace
+  #     that wait together may share that read, at the moment of any facts
+  #     read in the 15 s before each was decided. No mark then is counted
+  #     (funding_lag.402.insufficient_credits) and does not page; 94b6c4c62
+  #     pages on it (edge_would_admit_python_refused). A mark then, facts
+  #     older than that, or a second read that fails or is not made in time
+  #     pages as before, and the line says why (lag=). So a mark that stood
+  #     for the 15 s before a decision always pages. To know the moment, the
+  #     facts' own read (store.ReadCreditState) also keeps its Spanner
+  #     timestamp; it reads nothing more and nothing is decided on it. The
+  #     shadow answers nothing. Live once a node runs it.
+  #   - #3261: the shadow's queue of those refusals goes by one clock
+  #     reading a turn and drops what it has popped; tests that do not race
+  #     the clock.
+  #   - test vectors (the price refreshes).
+  # No policy member, flag, startup attribute or wire format changes, so
+  # the switches stay as they are (soft caps shadow, strict keys and key
+  # windows enforce, hosted decide on), and the nodes may run either
+  # release while one is replaced.
+  # Off switch: pin 94b6c4c62 again, one node at a time. It reads every
+  # policy member the control plane publishes today, so no switch moves
+  # first; going further back follows 94b6c4c62's notes above.
+  fastpath_release        = "ffb606338767788f81826e5d4922da951b4aaca5"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -302,6 +435,26 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "ffb606338767788f81826e5d4922da951b4aaca5" = {
+      fastpath   = "5d2d12b144b697058fbc0237d502dc8da2dd33259d9853934574eebc92aeac6d"
+      sha256sums = "db1e49cf39fa0dd24866ef8f36407ae03b8aaf6126be9098b26c2c6cd8d18e0a"
+    }
+    "94b6c4c62eb4c2d56c679433c8929ae884806e60" = {
+      fastpath   = "c1fd8e46a443c83a83e13753b6389ea54f9d4cac03bb2091ecd8772e32691886"
+      sha256sums = "ccdc546912765463ef732ad0aecd2d200271995d0f785b5237e4ad39f820dea1"
+    }
+    "c53e80e2b5a39bcd0b33d3ef0576e7f7e0ed6f4a" = {
+      fastpath   = "d6c5cbbcc1003d84064fb9f4ed04bfdf1af8f533670ff92cce54d80c7c90c043"
+      sha256sums = "5c33c4658861066ca4b0704d5c1b95922bde807ea538e922eb7eb3aefd94fac0"
+    }
+    "e76361dbddd0c011f0be5950b85c8c35b829c7fe" = {
+      fastpath   = "44557797bfb7c078597a90149e95e783c351237b7280116d6e8300f727c467ce"
+      sha256sums = "e9881ddbece7de59a985461ce151f3a7e2a62064a5a783fcdc5512757896a25c"
+    }
+    "98a89d9e2e13aa5cbfba4b2c5487a5f58a88abfa" = {
+      fastpath   = "30d2c1a4172051e72963f2df64a4e0a31611d79adc9078622f12ac4964c3a31c"
+      sha256sums = "0706df69b1b320259cf8f23465d5469e65055bd695bff82bcbe28de9793d8e19"
+    }
     "ddde9504f147db9d83402f9fb1cbb8d3820186a9" = {
       fastpath   = "f8c0ae718e27acba890730426964017b3587f383fb0a686aa75096a323b28887"
       sha256sums = "3a3c52badd01b15063d18aa38b95eb6abfadc0da20fb47145a314b0df5fee876"
@@ -608,20 +761,28 @@ resource "google_pubsub_subscription" "fastpath_archive" {
   project = local.gcp_project_id
   name    = "${each.key}-archive"
   topic   = each.value
-  # A Cloud Storage subscription's max_duration (300 s) must not exceed its
-  # deadline, and the live subscriptions report 300: so says this, and a
-  # plan is clean.
-  ack_deadline_seconds       = 300
+  # Pub/Sub keeps a Cloud Storage subscription's deadline at its
+  # max_duration whatever is asked for, so this says the same, and a plan is
+  # clean. At 300 every apply asked again.
+  ack_deadline_seconds       = 60
   message_retention_duration = "604800s"
 
   expiration_policy {
     ttl = ""
   }
 
+  # A file is written every max_duration, so a message waits up to that
+  # long before it is in the archive and acknowledged. 60 s, the least
+  # Pub/Sub allows: a lease stopped at a gap waits a minute for the archive,
+  # not five, and the lag alert (ten minutes) keeps nine minutes for the
+  # writer to fall behind before it pages. At 300 s the archive sat at five
+  # minutes (p50 288 s, p99 301 s over a week) and one seven-minute stall in
+  # Pub/Sub's writer during a burst paged (2026-12-06). It makes about five
+  # times as many, smaller, files; the bytes are the same.
   cloud_storage_config {
     bucket          = google_storage_bucket.fastpath_archive[each.key].name
     filename_prefix = "${each.key}/"
-    max_duration    = "300s"
+    max_duration    = "60s"
     max_bytes       = 100000000
 
     avro_config {

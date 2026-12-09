@@ -72,11 +72,82 @@
       "input_token_price_per_m": 150000,
       "output_token_price_per_m": 600000,
       "cached_input_token_price_per_m": 30000
+    },
+    {
+      "display_name": "solar-mini-4-5",
+      "title": "solar-mini-4-5",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "upstage/solar-mini-4-5",
+      "upstream_id": "solar-mini-4-5",
+      "created": 20261203,
+      "routable": true,
+      "input_token_price_per_m": 10000,
+      "output_token_price_per_m": 40000,
+      "cached_input_token_price_per_m": 1000
+    },
+    {
+      "id": "upstage/solar-decide",
+      "upstream_id": "solar-decide",
+      "title": "solar-decide",
+      "display_name": "Solar Decide",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "context_length": 512000,
+      "status": 1,
+      "routable": true,
+      "supported_features": [],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://console.upstage.ai/docs/models/solar-decide",
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 0
+    },
+    {
+      "id": "upstage/solar-decide-flash",
+      "upstream_id": "solar-decide-flash",
+      "title": "solar-decide-flash",
+      "display_name": "Solar Decide Flash",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "context_length": 512000,
+      "status": 1,
+      "routable": true,
+      "supported_features": [],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://console.upstage.ai/docs/models/solar-decide-flash",
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 0
     }
   ],
   "source": "https://api.upstage.ai/v1/models",
   "pricing_source": "https://www.upstage.ai/pricing/api",
-  "generated_at": "2026-11-23T04:03:03Z",
+  "generated_at": "2026-12-09T13:29:51Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 3
+  "model_count": 6,
+  "pricing_valid_until": "2026-12-16T00:00:00+00:00"
 }

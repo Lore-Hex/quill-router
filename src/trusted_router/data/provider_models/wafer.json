@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for Wafer serverless API. Refreshed hourly from Wafer's OpenAI-compatible /v1/models feed.",
   "provider": "wafer",
   "source": "https://pass.wafer.ai/v1/models",
-  "generated_at": "2026-11-27T13:06:32Z",
+  "generated_at": "2026-12-09T10:24:50Z",
   "price_scale": "microdollars_per_million",
   "zdr_header": "Wafer-ZDR: required",
   "model_count": 19,
@@ -388,7 +388,9 @@
       "input_token_price_per_m": 150000,
       "output_token_price_per_m": 600000,
       "cached_input_token_price_per_m": 15000,
-      "routable": true
+      "routable": false,
+      "missing_since": "2026-12-03",
+      "routable_reason": "delisted-upstream"
     },
     {
       "id": "moonshotai/kimi-k3.1-pro",
@@ -404,7 +406,7 @@
         "structured-outputs",
         "reasoning"
       ],
-      "context_length": 1048576,
+      "context_length": 770000,
       "input_modalities": [
         "text",
         "image"
@@ -430,7 +432,7 @@
         "structured-outputs",
         "reasoning"
       ],
-      "context_length": 1048576,
+      "context_length": 770000,
       "input_modalities": [
         "text",
         "image"

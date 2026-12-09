@@ -37,7 +37,7 @@ X-Title: My AI Product
       </tbody>
     </table>
   </div>
-  <p class="sdk-stack-note">Ranked by request volume over the recent traffic window, combining organic and synthetic-coverage requests. A further {{ "{:,}".format(apps.direct_requests) }} requests came from untitled / Direct traffic and are aggregated anonymously. Set <code>X-Title</code> to appear here. Apps on Confidential routes are also ranked in the <a href="/encrypted-ai">encrypted AI directory</a>.</p>
+  <p class="sdk-stack-note">Ranked by request volume over the recent traffic window, combining organic and synthetic-coverage requests. A further {{ "{:,}".format(apps.direct_requests) }} requests came from untitled / Direct traffic and are aggregated anonymously. Set <code>X-Title</code> to appear here. Apps on Verified routes are also ranked in the <a href="/encrypted-ai">encrypted AI directory</a>.</p>
   {% elif apps and apps.data_unavailable %}
   <div class="callout" role="status">
     <strong>The app directory is temporarily unavailable.</strong> Usage data could not be read just now, so no apps are listed. This is not a report that no app is sending traffic.
@@ -51,7 +51,7 @@ X-Title: My AI Product
 
 <section class="marketing-grid three" style="margin-top:40px">
   <div class="marketing-card"><h3>Privacy-safe by design</h3><p>The directory is built from metadata-only rollups. No prompt or output bodies are ever read or stored.</p></div>
-  <div class="marketing-card"><h3>One API, every model</h3><p>Apps reach 600+ models across providers through a single OpenAI-compatible endpoint.</p></div>
+  <div class="marketing-card"><h3>One API, every model</h3><p>Apps reach {{ public_catalog_claim() }} across providers through a single OpenAI-compatible endpoint.</p></div>
   <div class="marketing-card"><h3>Bring your own users</h3><p>With <a href="/sign-in-with-trustedrouter">Sign in with TrustedRouter</a>, your users bring their own credits and any model.</p></div>
 </section>
 

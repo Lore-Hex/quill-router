@@ -2,6 +2,16 @@
   const explorer = document.querySelector("[data-model-explorer]");
   if (!explorer) return;
 
+  // Same attributed endpoint as homepage telemetry; never send the search URL.
+  function track(event, catalog) {
+    if (navigator.globalPrivacyControl || navigator.doNotTrack === "1") return;
+    Promise.resolve().then(() => fetch("/analytics/events", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ event, ...(catalog ? { catalog } : {}) }),
+      credentials: "same-origin", keepalive: true, referrerPolicy: "no-referrer",
+    })).catch(() => {});
+  }
+
   const results = explorer.querySelector("[data-model-results]");
   const search = document.querySelector("[data-model-search]");
   const sort = explorer.querySelector("[data-model-sort]");
@@ -46,6 +56,34 @@
   let kind = kinds.has(params.get("makes")) ? params.get("makes") : "all";
 
   const normalize = (value) => value.trim().toLocaleLowerCase().replace(/\s+/g, " ");
+
+  // Typed searches are counted after 500 ms idle, blur or page exit. The query stays in page memory.
+  let searchTimer;
+  let pendingSearch;
+  let lastSearch = "";
+  function flushSearch() {
+    clearTimeout(searchTimer);
+    if (!pendingSearch) return;
+    const { query, zero } = pendingSearch;
+    pendingSearch = null;
+    if (query === lastSearch) return;
+    lastSearch = query;
+    if (!query) return;
+    track("models.search_used");
+    if (zero) track("models.search_zero_results");
+  }
+  function scheduleSearch(resultCount) {
+    clearTimeout(searchTimer);
+    const query = normalize(search.value);
+    if (!query) lastSearch = "";
+    pendingSearch = { query, zero: resultCount === 0 };
+    searchTimer = setTimeout(flushSearch, 500);
+  }
+  // The endpoint accepts fixed names: this page's "price" sort is "input", "confidential" is "verified".
+  const trackSort = (value) => track("models.sort_changed", { sort: value === "price" ? "input" : value });
+  const trackFilter = (filter) => {
+    if (["all", "trusted", "verified", "zdr", "open", "us", "eu"].includes(filter)) track("models.filter_changed", { filter });
+  };
   const numberValue = (card, key, fallback = Number.POSITIVE_INFINITY) => {
     const raw = card.dataset[key];
     if (raw === undefined || raw === "") return fallback;
@@ -196,6 +234,7 @@
     });
     renderChrome();
     writeUrl();
+    return matches.length;
   }
 
   function refresh() {
@@ -215,21 +254,40 @@
   if (kindRow) kindRow.addEventListener("scroll", markRowEnds, { passive: true });
   window.addEventListener("resize", markRowEnds);
   sortHeads.forEach((button) => button.addEventListener("click", () => {
+    flushSearch();
     sort.value = sort.value === button.dataset.sortKey ? "featured" : button.dataset.sortKey;
+    trackSort(sort.value);
     refresh();
   }));
-  search.addEventListener("input", refresh);
+  search.addEventListener("input", () => {
+    visibleLimit = pageSize;
+    scheduleSearch(render());
+  });
+  search.addEventListener("blur", flushSearch);
+  window.addEventListener("pagehide", flushSearch);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") flushSearch();
+  });
   sort.addEventListener("change", refresh);
   sortOptions.forEach((option) => option.addEventListener("change", () => {
+    flushSearch();
     sort.value = option.value;
+    trackSort(sort.value);
     refresh();
     const dropdown = option.closest("details");
     dropdown.open = false;
     dropdown.querySelector("summary").focus({ preventScroll: true });
   }));
-  openWeights.addEventListener("change", refresh);
-  originOptions.forEach((option) => option.addEventListener("change", refresh));
+  openWeights.addEventListener("change", () => {
+    if (openWeights.checked) trackFilter("open");
+    refresh();
+  });
+  originOptions.forEach((option) => option.addEventListener("change", () => {
+    if (option.checked) trackFilter(option.value);
+    refresh();
+  }));
   privacyOptions.forEach((option) => option.addEventListener("change", () => {
+    trackFilter({ open: "all", confidential: "verified" }[option.value] || option.value);
     refresh();
     if (panelIsOpen()) return;
     const dropdown = option.closest("details");
@@ -241,6 +299,9 @@
     render();
   });
   clearButtons.forEach((button) => button.addEventListener("click", () => {
+    flushSearch();
+    lastSearch = "";
+    if (sort.value !== "featured") trackSort("featured");
     search.value = "";
     sort.value = "featured";
     privacyOptions.forEach((option) => { option.checked = option.value === "open"; });
@@ -273,6 +334,24 @@
       dropdown.querySelector("summary").focus();
     });
   });
+
+  // Delegate provider clicks so asynchronously loaded comparisons are covered too.
+  function trackLink(event) {
+    if (event.type === "auxclick" && event.button !== 1) return;
+    const link = event.target.closest("a[href]");
+    if (!link) return;
+    const card = link.closest("[data-model-card]");
+    if (!card) return;
+    const href = link.getAttribute("href");
+    const model_id = card.dataset.modelId;
+    if (href.startsWith("/providers/")) {
+      track("models.provider_clicked", { model_id, provider_id: decodeURIComponent(href.slice(11)) });
+    } else if (link.closest(".models-name-title, .models-routes-link")) {
+      track("models.model_clicked", { model_id });
+    }
+  }
+  explorer.addEventListener("click", trackLink);
+  explorer.addEventListener("auxclick", trackLink);
 
   function element(tag, className, text) {
     const node = document.createElement(tag);
@@ -318,8 +397,8 @@
 
   // The strongest level any of a provider's routes meets, using the levels of the Privacy filter.
   const routeLevels = {
-    trusted: { rank: 3, label: "Trusted", title: "Confidential route from an operator selected for physical security and reliability history." },
-    confidential: { rank: 2, label: "Confidential", title: "Verified hardware, end-to-end encryption and zero retention." },
+    trusted: { rank: 3, label: "Trusted", title: "Verified route from an operator selected for physical security and reliability history." },
+    confidential: { rank: 2, label: "Verified", title: "Attested hardware, end-to-end encryption and zero retention." },
     zdr: { rank: 1, label: "ZDR", title: "Documented zero data retention." },
   };
 
@@ -461,6 +540,7 @@
       const panel = document.getElementById(toggle.getAttribute("aria-controls"));
       if (!panel) return;
       const open = toggle.getAttribute("aria-expanded") !== "true";
+      if (open) track("models.comparison_expanded", { model_id: toggle.closest("[data-model-card]").dataset.modelId });
       toggle.setAttribute("aria-expanded", String(open));
       panel.hidden = !open;
       if (!open || toggle.dataset.loaded === "true" || toggle.dataset.loading === "true") return;

@@ -2,6 +2,14 @@
 
 MAPLE_MODEL_ID = "dealignai/deepseek-v4.1-flash-1017-uncensored"
 MAPLE_NATIVE_ID = "deepseek-v4-1-flash-1017-uncensored"
+MAPLE_ERGO_MODEL_ID = "amazon/ergo"
+MAPLE_ERGO_NATIVE_ID = "ergo"
+MAPLE_INKLING_MODEL_ID = "benthecarman/inkling-2-small-uncensored"
+MAPLE_INKLING_NATIVE_ID = "inkling-2-small-uncensored"
+MAPLE_NATIVE_IDS = {
+    MAPLE_MODEL_ID: MAPLE_NATIVE_ID, MAPLE_ERGO_MODEL_ID: MAPLE_ERGO_NATIVE_ID,
+    MAPLE_INKLING_MODEL_ID: MAPLE_INKLING_NATIVE_ID,
+}
 BASETEN_SYSTEMONE_PREFIX = "decision-models/"
 BASETEN_SYSTEMONE_HOLD_REASON = "systemone-adapter-not-implemented"
 CONFIDENTIAL_AI_RETIRED_MODEL_IDS = frozenset({
@@ -16,6 +24,28 @@ MAPLE_GATEWAY_REGIONS: frozenset[str] = frozenset({
     "us-central1", "us-east4", "europe-west4", "us-west1",
     "aws-eu-west-1", "aws-eu-west-3", "azure-uaenorth", "azure-australiaeast",
 })
+# Separate release and worker; never inherit DeepSeek's qualified regions.
+MAPLE_ERGO_GATEWAY_REGIONS: frozenset[str] = frozenset({
+    "us-central1", "us-east4", "europe-west4", "us-west1",
+})
+# Dedicated i02 route only; stock Inkling is a different upstream.
+MAPLE_INKLING_GATEWAY_REGIONS: frozenset[str] = frozenset({
+    "us-central1", "us-east4", "europe-west4", "us-west1",
+})
+
+
+def maple_gateway_regions(model_id: str) -> frozenset[str]:
+    if model_id == MAPLE_MODEL_ID:
+        return MAPLE_GATEWAY_REGIONS
+    if model_id == MAPLE_ERGO_MODEL_ID:
+        return MAPLE_ERGO_GATEWAY_REGIONS
+    if model_id == MAPLE_INKLING_MODEL_ID:
+        return MAPLE_INKLING_GATEWAY_REGIONS
+    return frozenset()
+
+
+def maple_managed_endpoint(model_id: str, native_id: str | None, usage_type: str) -> bool:
+    return native_id is not None and MAPLE_NATIVE_IDS.get(model_id) == native_id and usage_type == "Credits"
 
 # AWS BootstrapData.Region and Azure QUILL_AZURE_REGION carry native names.
 # These are alternate wire names for reviewed fleets, not additional locations.
@@ -88,6 +118,13 @@ PREPAID_PROVIDER_HOLD_REASONS: dict[str, str] = {
     # Keep managed billing dark until a reviewed adapter accounts for them.
     # https://docs.perplexity.ai/docs/agent-api/migrate-from-sonar/overview
     "perplexity": "billing-contract-unverified",
+    # November 29-30, 2026: every Muna route is refused with HTTP 429
+    # rate_limit_error on every probe, hourly for at least a day (Sentry
+    # QUILL-ROUTER-M3, -FX, -HZ). Route health does not hold a provider-wide
+    # failure one route at a time, so prepaid traffic is held here. To lift:
+    # confirm the account's limits with Muna, pass a paid-path recovery
+    # canary, and delete this line.
+    "muna": "provider-access-unavailable",
 }
 # Lightning revoked platform access during its October 16 security incident.
 # This applies to both managed and customer keys. Require reviewed recovery,
@@ -157,6 +194,15 @@ OPERATOR_HELD_PROVIDER_MODELS = frozenset(
         # hung for the full 90 s with no response, while its other routes
         # serve. Require a reviewed live recovery before re-enabling.
         ("sail-research", "google/gemma-4-12b-it"),
+        # November 27-28, 2026: Phala answers HTTP 502 to every probe of GLM
+        # OCR and GLM 5.3 Uncensored while its other routes serve (Sentry
+        # QUILL-ROUTER-KH and -KV). Each was held by the price refresh as
+        # provider-route-unserved for 24 h, failed again as soon as the hold
+        # lifted, and is now on its second, 48 h hold (QUILL-ROUTER-KY and
+        # -KZ, which ask for this). Require a reviewed live recovery before
+        # re-enabling.
+        ("phala", "z-ai/glm-ocr"),
+        ("phala", "z-ai/glm-5.3-uncensored"),
         # November 25, 2026: held as GROK_IMAGINE_VIDEO_HOLD_REASON
         # (provider-access-unavailable). TR's xAI team turned on zero data
         # retention on November 2 (#2264). Under ZDR xAI stores no outputs, so
@@ -197,12 +243,14 @@ EXACT_GLOBAL_SETTLEMENT_PROVIDER_MODELS = frozenset(
 # reported input count, and do not apply the generic output-token price floor.
 INPUT_ONLY_PROVIDER_MODELS = frozenset(
     ("scaledown", f"scaledown/{task}")
-    for task in ("compress", "summarize", "extract", "classify")
+    # Input-only refers to pricing: Toolcall still reports generated tokens.
+    for task in ("compress", "summarize", "extract", "classify", "toolcall")
 )
 INPUT_ONLY_PROVIDER_MODELS |= {("cloudflare-workers-ai", "cloudflare/clairic")}
 EXACT_GLOBAL_SETTLEMENT_PROVIDER_MODELS |= INPUT_ONLY_PROVIDER_MODELS
 PASSTHROUGH_RETAIL_PROVIDER_MODELS = frozenset(
     {
+        ("scaledown", "scaledown/toolcall"),
         # Match the public Fugu price used by other router marketplaces while
         # preserving Sakana's exact first-party cost in its manifest.
         ("sakana", SAKANA_FUGU_MODEL_ID),
@@ -242,22 +290,109 @@ BASETEN_SYSTEMONE_MODEL_IDS: frozenset[str] = frozenset({
     "decision-models/baseten-elephant-9b-latest",
     "decision-models/baseten-mammoth-27b-latest",
     "decision-models/baseten-joey-2b-latest",
+    "decision-models/baseten-bison-latest",
+    "decision-models/baseten-groundhog-latest",
 })
 # The gateway's Baseten System One adapter (quill-cloud-proxy) must be deployed
 # to a fleet before it can serve these. Older gateways send hosted decisions to
 # /evaluate, which Baseten does not serve.
 BASETEN_SYSTEMONE_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+DREX_DECISIONS = frozenset({"nace-ai/drex-max", "nace-ai/drex-max-finance"})
+SOLAR_DECISIONS = frozenset({"upstage/solar-decide", "upstage/solar-decide-flash"})
+KEV_DECISION = "jaredpalmer/kev-4b"
+KEV_NATIVE = "Kev-4B"
+SYSTEM_ONE_ROUTES = {
+    **{mid: ("upstage", mid.removeprefix("upstage/")) for mid in SOLAR_DECISIONS},
+    KEV_DECISION: ("siliconflow", KEV_NATIVE),
+}
+COHERE_COMMAND_NATIVE = frozenset({"command-r7b-12-2024", "command-r-08-2024", "command-r-plus-08-2024"})
+DEEPINFRA_TTS_NATIVE = {
+    "hexgrad/kokoro-82m": "hexgrad/Kokoro-82M",
+    "canopylabs/orpheus-3b-0.1-ft": "canopylabs/orpheus-3b-0.1-ft",
+    "sesame/csm-1b": "sesame/csm-1b",
+}
+DEEPINFRA_ADDITIONAL_AUDIO = frozenset({
+    *DEEPINFRA_TTS_NATIVE, "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b",
+})
+
+# Do not publish these batch-only adapters on older non-GCP gateways.
+MINIMAX_SPEECH_28 = frozenset({"minimax/speech-2.8-hd", "minimax/speech-2.8-turbo"})
+
+QCP_1066_ASR_ROUTES = frozenset({
+    ("elevenlabs", "elevenlabs/scribe-v2"), ("elevenlabs", "elevenlabs/scribe-v2-medical"),
+    ("together", "nvidia/parakeet-tdt-0.6b-v3"),
+})
+GCP_METERED_ASR_ROUTES = frozenset({("openai", "openai/gpt-transcribe")})
+# QCP #1044 runs these exact new or repaired native routes on GCP only.
+QCP_1044_GCP_ROUTES = frozenset({
+    *(("cohere", "cohere/" + native) for native in COHERE_COMMAND_NATIVE),
+    ("deepinfra", "qwen/qwen3-reranker-0.6b"),
+    ("elevenlabs", "elevenlabs/eleven-v4"),
+    ("elevenlabs", "elevenlabs/eleven-v4-turbo"),
+    ("elevenlabs", "elevenlabs/eleven-v3-conversational"),
+    ("elevenlabs", "elevenlabs/eleven-flash-v2"),
+    ("deepinfra", "qwen/qwen3-reranker-8b"),
+    ("deepinfra", "qwen/qwen3-asr-0.6b"),
+    ("deepinfra", "qwen/qwen3-asr-1.7b"),
+    ("deepinfra", "nvidia/nemotron-3.5-transcribe"),
+    ("perceptron-inc", "perceptron/perceptron-mk1.5"),
+    ("bfl", "black-forest-labs/flux-3-image-klein"),
+    ("krea", "krea/krea-2-large"),
+    ("krea", "krea/krea-2-medium-turbo"),
+    ("recraft", "recraft/recraft-v4.1-flash-v2"),
+    ("byteplus", "bytedance-seed/seedream-4.5"),
+    ("byteplus", "bytedance-seed/seedream-5-0-flash"),
+    ("byteplus", "bytedance-seed/seedream-5-0-pro"),
+    ("baseten", "decision-models/baseten-bison-latest"),
+    ("baseten", "decision-models/baseten-groundhog-latest"),
+    ("baseten", "decision-models/baseten-joey-2b-latest"),
+})
 # NEAR AI's November 12 attestation re-pin (quill-cloud-proxy #755, 4a17b292)
 # is live only on the GCP fleet. AWS (45ff2be8) and Azure (629438f2) gateways
 # still embed the pre-re-pin near_ai_policy.json, refuse NEAR's current
 # attestation and would return 502. Remove when AWS/Azure gateways run
 # quill-cloud-proxy >= 4a17b292 (QCP #755).
 NEAR_AI_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+MISTRAL_TYPED_MODELS = frozenset({
+    "mistralai/codestral-embed", "mistralai/mistral-embed", "mistralai/voxtral-mini-tts-3",
+    "mistralai/voxtral-mini-transcribe-3", "mistralai/voxtral-small-transcribe-3",
+})
+TINFOIL_INKLING_SMALL = "thinkingmachines/inkling-2-small"
+# Lyber requires both the new gateway adapter and a cloud-local credential.
+EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
+    slug: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+    for slug in ("lyber", "juice", "doubleword")
+}
 # Regolo's decision adapter also requires a cloud-local credential. The Azure
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.
+OPENAI_IMAGE_26 = ("openai/gpt-image-2.6-flare", "openai/gpt-image-2.6-sunburst")
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
+    **{("deepinfra", mid): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+       for mid in DREX_DECISIONS},
+    **{(provider, mid): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+       for mid, (provider, _) in SYSTEM_ONE_ROUTES.items()},
+    ("grok", "x-ai/grok-imagine-image-2.0"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+    **{("minimax", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+       for model in MINIMAX_SPEECH_28},
+    **{("openai", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+       for model in OPENAI_IMAGE_26},
+    ("tencent", "tencent/hy-image-v3.5-preview"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+    **{("alibaba", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+       for model in ("qwen/qwen-image-3", "qwen/qwen-image-3-pro", "qwen/qwen-image-2.1-pro")},
+    **{("deepinfra", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+       for model in DEEPINFRA_ADDITIONAL_AUDIO},
+    **{route: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+       for route in QCP_1044_GCP_ROUTES | QCP_1066_ASR_ROUTES | GCP_METERED_ASR_ROUTES},
+    **{("mistral", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+       for model in MISTRAL_TYPED_MODELS},
+    # QCP #1025 admits this managed identity. A control-plane rollout
+    # alone does not upgrade the AWS or Azure gateway.
+    ("tinfoil", TINFOIL_INKLING_SMALL): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+    # Publish only after the normal QCP #968 rollout completes on these fleets.
+    ("scaledown", "scaledown/toolcall"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     ("cloudflare-workers-ai", "cloudflare/clairic"): CLAIRIC_GATEWAY_REGIONS,
     ("regolo", "cloudflare/clef-flash"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+    ("google-ai-studio", "google/gemini-decision-1"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     **{("baseten", model_id): BASETEN_SYSTEMONE_GATEWAY_REGIONS for model_id in BASETEN_SYSTEMONE_MODEL_IDS},
     # Remove when AWS/Azure gateways run quill-cloud-proxy >= 4a17b292 (NEAR
     # policy re-pin, QCP #755).
@@ -407,13 +542,15 @@ def provider_model_available_from_gateway_region(
     gateway_region: str,
 ) -> bool:
     if provider_slug == "maple":
-        return model_id == MAPLE_MODEL_ID and gateway_region in qualified_gateway_origin_names(MAPLE_GATEWAY_REGIONS)
+        return gateway_region in qualified_gateway_origin_names(maple_gateway_regions(model_id))
     if provider_slug == "amazon-bedrock":
         return gateway_region in (
             qualified_gateway_origin_names(BEDROCK_RUNTIME_GATEWAY_REGIONS) if model_id in BEDROCK_RUNTIME_PROFILES
             else BEDROCK_GATEWAY_REGIONS
         )
-    required_regions = EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL.get((provider_slug, model_id))
+    required_regions = EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL.get(
+        (provider_slug, model_id), EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER.get(provider_slug),
+    )
     if required_regions is not None:
         return gateway_region in required_regions
     unsupported = UNSUPPORTED_GATEWAY_REGIONS_BY_PROVIDER_MODEL.get(

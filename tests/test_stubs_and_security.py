@@ -13,6 +13,7 @@ from tests.private_repository import mentions as private_repository_mentions
 from tests.route_inventory import route_methods
 from trusted_router.catalog import MODELS
 from trusted_router.config import Settings
+from trusted_router.homepage import public_catalog_claim
 from trusted_router.main import create_app
 from trusted_router.money import DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
 from trusted_router.og import og_image_svg, pricing_og_image_svg
@@ -29,8 +30,8 @@ TEST_BYOK_KMS_KEY_NAME = (
 
 
 def test_signup_credit_defaults_stay_aligned() -> None:
-    assert DEFAULT_SIGNUP_CREDIT_MICRODOLLARS == 30_000
-    assert Settings(environment="test").signup_trial_credit_microdollars == 30_000
+    assert DEFAULT_SIGNUP_CREDIT_MICRODOLLARS == 300_000
+    assert Settings(environment="test").signup_trial_credit_microdollars == 300_000
 
 
 TEST_SES_SETTINGS = {
@@ -145,14 +146,9 @@ def test_users_have_uuid_ids_not_email_identifiers(
 ) -> None:
     org = client.post("/v1/workspaces", headers=user_headers, json={"name": "Org"}).json()["data"]
     org_headers = {**user_headers, "x-trustedrouter-workspace": org["id"]}
-    add = client.post(
-        f"/v1/workspaces/{org['id']}/members/add",
-        headers=org_headers,
-        json={"emails": ["bob@example.com"], "role": "member"},
-    )
-    assert add.status_code == 200
-    member = add.json()["data"][0]
-    assert member["email"] == "bob@example.com"
+    STORE.add_members(org["id"], ["bob@example.com"], role="member")
+    members = client.get("/v1/organization/members", headers=org_headers).json()["data"]
+    member = next(item for item in members if item["email"] == "bob@example.com")
     assert member["user_id"] != "bob@example.com"
 
     remove = client.post(
@@ -167,7 +163,7 @@ def test_users_have_uuid_ids_not_email_identifiers(
 
 @pytest.mark.parametrize(
     ("suffix", "field_name"),
-    [("add", "emails"), ("remove", "user_ids")],
+    [("remove", "user_ids")],
 )
 def test_workspace_member_mutations_reject_oversized_batches_before_member_store_work(
     client: TestClient,
@@ -214,18 +210,7 @@ def test_workspace_member_mutations_deduplicate_before_store(
         json={"name": "Deduplicated membership"},
     ).json()["data"]
     headers = {**user_headers, "x-trustedrouter-workspace": workspace["id"]}
-    added: list[str] = []
     removed: list[str] = []
-
-    def capture_add(
-        _store: InMemoryStore,
-        _workspace_id: str,
-        emails: list[str],
-        role: str = "member",
-    ) -> list[object]:
-        assert role == "member"
-        added.extend(emails)
-        return []
 
     def capture_remove(
         _store: InMemoryStore,
@@ -234,68 +219,17 @@ def test_workspace_member_mutations_deduplicate_before_store(
     ) -> None:
         removed.extend(identifiers)
 
-    monkeypatch.setattr(InMemoryStore, "add_members", capture_add)
     monkeypatch.setattr(InMemoryStore, "remove_members", capture_remove)
 
-    add_response = client.post(
-        f"/v1/workspaces/{workspace['id']}/members/add",
-        headers=headers,
-        json={
-            "emails": [
-                " Alice@Example.com ",
-                "alice@example.com",
-                "BOB@example.com",
-            ]
-        },
-    )
     remove_response = client.post(
         f"/v1/workspaces/{workspace['id']}/members/remove",
         headers=headers,
         json={"user_ids": [" User-1 ", "user-1", "User-2"]},
     )
 
-    assert add_response.status_code == 200
-    assert added == ["alice@example.com", "bob@example.com"]
     assert remove_response.status_code == 200
     assert removed == ["User-1", "User-2"]
     assert remove_response.json()["data"]["removed"] == 2
-
-
-@pytest.mark.parametrize(
-    "role",
-    ["owner", "x" * 100_000],
-    ids=["privilege-escalation", "oversized"],
-)
-def test_workspace_member_add_rejects_invalid_role_before_member_store_work(
-    client: TestClient,
-    user_headers: dict[str, str],
-    monkeypatch: pytest.MonkeyPatch,
-    role: str,
-) -> None:
-    workspace = client.post(
-        "/v1/workspaces",
-        headers=user_headers,
-        json={"name": "Role validation"},
-    ).json()["data"]
-    headers = {**user_headers, "x-trustedrouter-workspace": workspace["id"]}
-    member_store_calls: list[str] = []
-
-    def unexpected_member_store_work(*_args: object, **_kwargs: object) -> None:
-        member_store_calls.append("called")
-        raise AssertionError("invalid role reached member Store work")
-
-    monkeypatch.setattr(InMemoryStore, "find_user_by_email", unexpected_member_store_work)
-    monkeypatch.setattr(InMemoryStore, "add_members", unexpected_member_store_work)
-
-    response = client.post(
-        f"/v1/workspaces/{workspace['id']}/members/add",
-        headers=headers,
-        json={"emails": ["member@example.com"], "role": role},
-    )
-
-    assert response.status_code == 400
-    assert response.json()["error"]["type"] == "bad_request"
-    assert member_store_calls == []
 
 
 def test_api_key_secrets_are_salted(client: TestClient, user_headers: dict[str, str]) -> None:
@@ -462,8 +396,8 @@ def test_signup_creates_management_key_and_rejects_duplicate_email(client: TestC
     assert data["email"] == "alpha@example.com"
     assert data["management"] is True
     assert data["user_id"] != "alpha@example.com"
-    assert data["trial_credit_microdollars"] == 30_000
-    assert live_credit_summary(data["workspace_id"])["total_credits"] == 30_000
+    assert data["trial_credit_microdollars"] == 300_000
+    assert live_credit_summary(data["workspace_id"])["total_credits"] == 300_000
 
     headers = {"authorization": f"Bearer {data['key']}"}
     workspaces = client.get("/v1/workspaces", headers=headers)
@@ -473,7 +407,7 @@ def test_signup_creates_management_key_and_rejects_duplicate_email(client: TestC
     duplicate = client.post("/v1/signup", json={"email": "alpha@example.com"})
     assert duplicate.status_code == 409
     assert duplicate.json()["error"]["type"] == "already_registered"
-    assert live_credit_summary(data["workspace_id"])["total_credits"] == 30_000
+    assert live_credit_summary(data["workspace_id"])["total_credits"] == 300_000
 
 
 def test_signup_validates_email(client: TestClient) -> None:
@@ -537,7 +471,7 @@ def test_secondary_workspace_does_not_repeat_signup_credit(
 
     assert created.status_code == 201, created.text
     second_id = created.json()["data"]["id"]
-    assert live_credit_summary(signup_data["workspace_id"])["total_credits"] == 30_000
+    assert live_credit_summary(signup_data["workspace_id"])["total_credits"] == 300_000
     assert live_credit_summary(second_id)["total_credits"] == 0
 
 
@@ -572,7 +506,8 @@ def test_dashboard_emits_open_graph_and_twitter_card(
     assert '<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">' in dashboard.text
     assert '<link rel="apple-touch-icon" href="/static/apple-touch-icon.png">' in dashboard.text
     title = "TrustedRouter: Encrypt all your AI chats"
-    description = "Access 600+ models confidentially through a single OpenAI-compatible API."
+    description = (f"Browse {public_catalog_claim()} with one OpenAI-compatible API. "
+                   "Choose an end-to-end encrypted route to run confidentially.")
     social_card = "https://trustedrouter.com/static/homepage/social-card-v2.jpg"
     assert 'property="og:type" content="website"' in dashboard.text
     assert f'property="og:title" content="{title}"' in dashboard.text
@@ -668,6 +603,18 @@ def test_favicon_assets_are_served(client: TestClient) -> None:
     assert release.json()["source_repositories"]["provider_check"] == (
         "https://github.com/Lore-Hex/trustedrouter-provider-check"
     )
+
+
+@pytest.mark.parametrize("path", ["/", "/models"])
+def test_pelikan_preloads_and_stylesheet_are_served(client: TestClient, path: str) -> None:
+    response = client.get(path)
+    assert response.status_code == 200
+    font = "/static/fonts/pelikan-v1/ABCPelikanVariable.woff2"
+    assert response.text.count(f'href="{font}" as="font" type="font/woff2" crossorigin') == 1
+    assert response.text.count('href="/static/fonts/pelikan.css?') == 1
+    stylesheet = client.get("/static/fonts/pelikan.css")
+    assert stylesheet.status_code == 200
+    assert f'src: url("{font}")' in stylesheet.text
 
 
 def test_static_fonts_force_woff2_media_type(
@@ -778,7 +725,8 @@ def test_the_auth_fingerprint_covers_every_asset_it_versions() -> None:
     template = (TEMPLATES_DIR / "auth" / "_base.html").read_text(encoding="utf-8")
     versioned = re.findall(r"/static/([^\"'?]+)\?v=\{\{ auth_styles_version\(\) \}\}", template)
     assert {"content-layout.css", "content-layout.js", "auth.css"} <= set(versioned)
-    sheets = ["tokens.css", "brand.css", "auth.css", "charter.css", "content-layout.css", "content-layout.js"]
+    sheets = ["fonts/pelikan.css", "tokens.css", "brand.css", "auth.css", "charter.css",
+              "content-layout.css", "content-layout.js"]
     if brand_theme() == "nyte":
         sheets += ["nyte-page.js", "nyte-theme.css"]
     assert set(versioned) <= set(sheets)
@@ -1544,3 +1492,57 @@ def test_in_memory_rate_limit_cleanup_keeps_different_window_lengths_independent
     assert long_first.allowed is True
     assert short_next_window.allowed is True
     assert long_same_window.allowed is False
+
+
+def test_management_keys_cannot_remove_members(
+    client: TestClient, user_headers: dict[str, str]
+) -> None:
+    org = client.post("/v1/workspaces", headers=user_headers, json={"name": "Org"}).json()["data"]
+    org_headers = {**user_headers, "x-trustedrouter-workspace": org["id"]}
+    STORE.add_members(org["id"], ["bob@example.com"])
+    management_key = client.post(
+        "/v1/keys",
+        headers=org_headers,
+        json={"name": "org management", "management": True},
+    ).json()["key"]
+    management_headers = {"authorization": f"Bearer {management_key}"}
+
+
+    remove = client.post(
+        f"/v1/workspaces/{org['id']}/members/remove",
+        headers=management_headers,
+        json={"user_ids": ["bob@example.com"]},
+    )
+    assert remove.status_code == 403, remove.text
+    bob = STORE.find_user_by_email("bob@example.com")
+    assert bob is not None and STORE.user_is_member(bob.id, org["id"])
+
+    # The key still reads its own workspace.
+    assert client.get(f"/v1/workspaces/{org['id']}", headers=management_headers).status_code == 200
+
+
+@pytest.mark.parametrize("auth", ["user", "management_key"])
+def test_adding_members_by_email_is_not_supported(
+    client: TestClient, user_headers: dict[str, str], auth: str
+) -> None:
+    org = client.post("/v1/workspaces", headers=user_headers, json={"name": "Org"}).json()["data"]
+    headers = {**user_headers, "x-trustedrouter-workspace": org["id"]}
+    if auth == "management_key":
+        key = client.post(
+            "/v1/keys", headers=headers, json={"name": "mgmt", "management": True}
+        ).json()["key"]
+        headers = {"authorization": f"Bearer {key}"}
+
+    response = client.post(
+        f"/v1/workspaces/{org['id']}/members/add",
+        headers=headers,
+        json={"emails": ["x'@example.com", "victim@example.com"], "role": "admin"},
+    )
+
+    assert response.status_code == 501, response.text
+    # No account or personal workspace is created for any address.
+    assert STORE.find_user_by_email("victim@example.com") is None
+    assert STORE.find_user_by_email("x'@example.com") is None
+    owner = STORE.find_user_by_email("alice@example.com")
+    assert owner is not None
+    assert [m.user_id for m in STORE.list_members(org["id"])] == [owner.id]

@@ -20,6 +20,7 @@ from trusted_router.auth import (
     SettingsDep,
     principal_from_request,
 )
+from trusted_router.billing_policy import WALLET_ONLY_STABLECOIN_MESSAGE, is_wallet_only_principal
 from trusted_router.config import Settings
 from trusted_router.domains import request_control_origin
 from trusted_router.errors import api_error, assert_workspace_billing_active
@@ -28,7 +29,7 @@ from trusted_router.money import (
     format_money_display,
     microdollars_to_decimal,
 )
-from trusted_router.oauth_app_policy import oauth_app_can_authorize
+from trusted_router.oauth_app_policy import oauth_app_can_authorize, oauth_app_owner_is_blocked
 from trusted_router.routes.helpers import enforce_rate_limit, json_body
 from trusted_router.schemas import CheckoutRequest
 from trusted_router.scopes import DEFAULT_DELEGATED_SCOPES, KNOWN_SCOPES, SCOPE_PROFILE
@@ -130,6 +131,11 @@ def register_oauth_key_routes(router: APIRouter) -> None:
             if not principal.is_management:
                 raise api_error(403, "Only management users can fund credits", ErrorType.FORBIDDEN)
             _deny_scoped_delegator(principal)
+            # This form only opens card checkout. Apply the payment-method
+            # policy of /v1/billing/checkout and the console: a wallet-only
+            # account funds with stablecoin, so card is refused the same way.
+            if is_wallet_only_principal(principal):
+                raise api_error(403, WALLET_ONLY_STABLECOIN_MESSAGE, ErrorType.FORBIDDEN)
             consent = _owned_consent(str(form.get("consent") or ""), principal)
 
             amount = str(form.get("fund_amount") or "")
@@ -279,6 +285,10 @@ def register_oauth_key_routes(router: APIRouter) -> None:
                 app = STORE.get_oauth_app(code.client_app_id)
                 if not _oauth_app_is_available(app):
                     raise api_error(403, "OAuth app is unavailable", ErrorType.FORBIDDEN)
+            # An operator may have blocked the person since they approved the app.
+            user = STORE.get_user(code.user_id) if code.user_id else None
+            if user is not None and user.disabled:
+                raise api_error(403, "Invalid or expired authorization code", ErrorType.FORBIDDEN)
             # Quiesce: a pre-pause OAuth code must not mint a key during pause.
             assert_workspace_billing_active(STORE.get_workspace(code.workspace_id))
             raw_key, key = STORE.create_api_key(
@@ -295,7 +305,6 @@ def register_oauth_key_routes(router: APIRouter) -> None:
             # Return the signed-in user's identity alongside the key so the app
             # knows WHO signed in without a second /auth/userinfo round-trip
             # ("Sign in with TrustedRouter" = key + identity).
-            user = STORE.get_user(code.user_id) if code.user_id else None
             return code, raw_key, key, user
 
         code, raw_key, key, user = await run_in_threadpool(mint)
@@ -338,6 +347,9 @@ def register_oauth_key_routes(router: APIRouter) -> None:
             app = STORE.get_oauth_app(code.client_app_id)
             if not _oauth_app_is_available(app):
                 return _oauth_error("invalid_grant", "OAuth app is unavailable")
+            user = STORE.get_user(code.user_id) if code.user_id else None
+            if user is not None and user.disabled:
+                return _oauth_error("invalid_grant", "Authorization code is invalid, expired, or already used")
             assert_workspace_billing_active(STORE.get_workspace(code.workspace_id))
             raw_key, _key = STORE.create_api_key(
                 workspace_id=code.workspace_id, name=code.key_label,
@@ -345,7 +357,6 @@ def register_oauth_key_routes(router: APIRouter) -> None:
                 limit_microdollars=code.limit_microdollars, limit_reset=code.limit_reset,
                 expires_at=code.expires_at, scopes=code.scopes, app_id=code.client_app_id,
             )
-            user = STORE.get_user(code.user_id) if code.user_id else None
             return code, raw_key, user
 
         minted = await run_in_threadpool(mint)
@@ -455,9 +466,10 @@ def _registered_oauth_app(params: dict[str, Any]) -> OAuthApp | None:
     if client_id is None:
         return None
     app = STORE.get_oauth_app(client_id)
-    if app is None or app.suspended:
+    owner = STORE.get_user(app.owner_user_id) if app is not None else None
+    if app is None or app.suspended or oauth_app_owner_is_blocked(owner):
         raise api_error(400, "client_id is unknown or suspended", ErrorType.BAD_REQUEST)
-    if not _oauth_app_is_available(app):
+    if not oauth_app_can_authorize(app, owner):
         raise api_error(
             403,
             "This app cannot be presented because its owner's verified name is "
@@ -891,6 +903,7 @@ def _signin_html(
         ),
         google_enabled=settings.google_oauth_enabled,
         github_enabled=settings.github_oauth_enabled,
+        wallet_signin_href=settings.wallet_signin_href,
         # Use the same urllib.parse.quote shape the test asserts against —
         # Jinja's `urlencode` filter has different `safe=` defaults.
         next_path_encoded=urlencode({"next": next_path})[len("next=") :],

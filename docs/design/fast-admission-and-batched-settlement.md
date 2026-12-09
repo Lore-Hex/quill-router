@@ -1,6 +1,11 @@
 # Fast admission and batched settlement
 
-Status: **approved by Joseph on 2026-10-03 (v25). Nothing built.** v8 changed
+Status: **approved by Joseph on 2026-10-03 (v25). Admission is built and
+live; settlement is not.** The leases are granted to every eligible GCP
+workspace (`fast-admission-widening.md`), and the Go edge answers the
+cohort's authorizes itself (E2 of `fast-admission-enclave-direct.md`). Settle,
+the request records and stream heartbeats still go through Python, with
+Spanner commits per request (E3 and E4 there are not built). v8 changed
 direction to regional leases, Joseph's choice (§2). Codex and Fable reviewed
 v1-v25 (§11) and both accepted v25. v26 to v41 add §4.13, how this fits with
 the work in flight on the same path, and §5.1, the TLA+ specs that are
@@ -904,6 +909,17 @@ charges nothing more.
 - **Capped keys stay synchronous at first,** like window-limited and
   `budget_strict` keys (§4.11). On the fast path, a lowered cap could be
   overspent by the leases already out.
+  - One class no longer does, behind a switch: a capped key that is not
+    `budget_strict`, while the room under its cap is at least ten of the
+    request's holds, is answered by the edge with no key hold
+    ([`fast-admission-e2-soft-caps.md`](fast-admission-e2-soft-caps.md)).
+    That gives up the exact cap for that class. Each node counts what it
+    answered on the key in the last five minutes on top of the ten holds, so
+    one edge process's unsettled answers never exceed the room it read when
+    it last answered, and a burst can pass the cap by at most the largest
+    room a process reads while it lasts, once for each edge process (that
+    note's §4.5). A request near the cap, and every strict key with a cap,
+    stays synchronous.
 - **Uncapped keys:**
   - The auditor books usage per key to `tr_key_limit`, with the lease's other
     bookings. It advances the key's window counters too, as `release_key`
@@ -1422,7 +1438,10 @@ when Python is unreachable: the first durable point is Python's
     lookup checks. An owner's refund or release record carries the binding;
     a refund the drain log decides has no full record, so its winner takes
     the hold's, which the hold's row keeps from the first heartbeat record
-    or the hand-off (§4.8). A release's outcome is `released` in its
+    or the hand-off (§4.8), else the one its money fields state (`"boot"`,
+    as every refund states it). A winner with neither is recorded without
+    one, `boot` left out and the column NULL, which no boot matches. A
+    release's outcome is `released` in its
     winner, its record and every answer. Today's values are `settled`,
     `reaped_snapshot` and `refunded`. The enclave counts a loss from
     `already_settled` without `settled`, and from a lookup only for
@@ -1508,7 +1527,10 @@ it is put in. These stay on today's Python path:
 - keys with lifetime caps or window limits, and `budget_strict` keys (§4.6).
   A `budget_strict` key with no limit, which can never gain one, is the
   exception the edge decides behind a switch, with no key hold
-  ([`fast-admission-e2-strict-keys.md`](fast-admission-e2-strict-keys.md));
+  ([`fast-admission-e2-strict-keys.md`](fast-admission-e2-strict-keys.md)).
+  A capped key that is not strict, while it is far from its cap, is another,
+  behind its own switch, with a stated overshoot
+  ([`fast-admission-e2-soft-caps.md`](fast-admission-e2-soft-caps.md));
 - OAuth-app keys with a markup, and synthetic-probe workspaces;
 - workspaces that are paused, in debt, below the minimum balance, or below the
   trust tier that allows leases. That tier is 3 at first (`trust_tiers.py`).
@@ -2466,6 +2488,11 @@ leases, and was retired on 2026-09-27.
    `fast-admission-widening.md`.
 
 ## 9. Not decided here
+
+Decided since, on 2026-12-09
+([`fast-admission-terminals.md`](fast-admission-terminals.md) §2): the price
+basis, the durable settle copy, heartbeats on the Messages path, keyed
+requests, where records live, and one home region for each workspace.
 
 - **Tuning values:**
   - lease sizes and allowances per trust tier. An allowance is sized as the

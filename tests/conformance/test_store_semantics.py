@@ -25,14 +25,32 @@ Known limits of this suite — read before trusting it
 
 from __future__ import annotations
 
+import collections
+import copy
+import dataclasses
 import datetime as dt
 import json
 import threading
+import uuid
+from collections.abc import Callable
+from typing import Any
 
 import pytest
 from psycopg.types.numeric import Int8
 
 from tests.fakes.credit_hold import reserve_for_transfer
+from tests.prepaid_records import (
+    SPEEDS,
+    assert_same_record,
+    narrowest_prepaid_generation,
+    widest_prepaid_generation,
+    with_changed_copy_dict,
+    with_hidden_bad_model,
+    with_renamed_model_key,
+    with_tags_that_raise_when_copied,
+    with_unreadable_model,
+)
+from trusted_router import money
 from trusted_router.routable_payouts import (
     payout_idempotency_entity_id,
     payout_request_fingerprint,
@@ -199,6 +217,1259 @@ def test_guarded_debit_never_overdraws_or_records_a_rejected_attempt(
     assert summary is not None
     assert summary["available"] == 100
     assert store.list_credit_movements(workspace_id) == []
+
+
+def test_guarded_debit_remembered_refusal_survives_topup(
+    store: Store,
+    workspace_id: str,
+    unique: str,
+) -> None:
+    assert store.credit_workspace_once(workspace_id, 100, f"evt-fund-refuse-{unique}")
+    event_id = f"auction_hold:refuse-{unique}"
+
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id,
+            101,
+            event_id,
+            kind="auction_hold",
+            remember_refusal=True,
+        )
+        == "refused"
+    )
+    before_topup = live_credit_summary(workspace_id, store=store)
+    assert before_topup is not None
+    assert before_topup["available"] == 100
+    assert store.list_credit_movements(workspace_id) == []
+
+    assert store.credit_workspace_once(workspace_id, 1_000, f"evt-topup-refuse-{unique}")
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id,
+            101,
+            event_id,
+            kind="auction_hold",
+            remember_refusal=True,
+        )
+        == "refused"
+    )
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id,
+            101,
+            event_id,
+            kind="auction_hold",
+            remember_refusal=False,
+        )
+        == "refused"
+    )
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id,
+            50,
+            event_id,
+            kind="other_kind",
+        )
+        == "refused"
+    )
+    assert (
+        store.debit_workspace_guarded(
+            f"ws-other-{unique}",
+            1,
+            event_id,
+            kind="other_kind",
+        )
+        == "refused"
+    )
+    after_topup = live_credit_summary(workspace_id, store=store)
+    assert after_topup is not None
+    assert after_topup["total_credits"] == 1_100
+    assert after_topup["available"] == 1_100
+    assert store.list_credit_movements(workspace_id) == []
+
+
+def test_guarded_debit_default_forgets_insufficient_until_remembered(
+    store: Store,
+    workspace_id: str,
+    unique: str,
+) -> None:
+    assert store.credit_workspace_once(workspace_id, 100, f"evt-fund-forget-{unique}")
+    retry_event = f"evt-forget-retry-{unique}"
+
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id,
+            101,
+            retry_event,
+            kind="auction_hold",
+        )
+        == "insufficient"
+    )
+    assert store.credit_workspace_once(workspace_id, 50, f"evt-topup-forget-{unique}")
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id,
+            101,
+            retry_event,
+            kind="auction_hold",
+        )
+        == "accepted"
+    )
+    after_accept = live_credit_summary(workspace_id, store=store)
+    assert after_accept is not None
+    assert after_accept["available"] == 49
+
+    latch_event = f"auction_hold:forget-then-refuse-{unique}"
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id,
+            100,
+            latch_event,
+            kind="auction_hold",
+        )
+        == "insufficient"
+    )
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id,
+            100,
+            latch_event,
+            kind="auction_hold",
+            remember_refusal=True,
+        )
+        == "refused"
+    )
+    assert store.credit_workspace_once(workspace_id, 500, f"evt-topup-latch-{unique}")
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id,
+            100,
+            latch_event,
+            kind="auction_hold",
+            remember_refusal=True,
+        )
+        == "refused"
+    )
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id,
+            100,
+            latch_event,
+            kind="auction_hold",
+        )
+        == "refused"
+    )
+    final_summary = live_credit_summary(workspace_id, store=store)
+    assert final_summary is not None
+    assert final_summary["available"] == 549
+    movements = store.list_credit_movements(workspace_id)
+    assert [(m.movement_id, m.amount_microdollars) for m in movements] == [(retry_event, -101)]
+
+
+def test_guarded_debit_accepted_stays_duplicate_with_remember_refusal(
+    store: Store,
+    workspace_id: str,
+    unique: str,
+) -> None:
+    assert store.credit_workspace_once(workspace_id, 100, f"evt-fund-dup-{unique}")
+    event_id = f"auction_hold:accept-dup-{unique}"
+
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id,
+            60,
+            event_id,
+            kind="auction_hold",
+        )
+        == "accepted"
+    )
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id,
+            1_000,
+            event_id,
+            kind="auction_hold",
+            remember_refusal=True,
+        )
+        == "duplicate"
+    )
+    summary = live_credit_summary(workspace_id, store=store)
+    assert summary is not None
+    assert summary["available"] == 40
+    movements = store.list_credit_movements(workspace_id)
+    assert [(m.movement_id, m.amount_microdollars) for m in movements] == [(event_id, -60)]
+
+    flagged_event = f"auction_hold:accept-flagged-{unique}"
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id,
+            10,
+            flagged_event,
+            kind="auction_hold",
+            remember_refusal=True,
+        )
+        == "accepted"
+    )
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id,
+            500,
+            flagged_event,
+            kind="auction_hold",
+            remember_refusal=True,
+        )
+        == "duplicate"
+    )
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id,
+            500,
+            flagged_event,
+            kind="auction_hold",
+            remember_refusal=False,
+        )
+        == "duplicate"
+    )
+    after = live_credit_summary(workspace_id, store=store)
+    assert after is not None
+    assert after["available"] == 30
+
+
+def test_guarded_debit_remembered_refusal_consumes_event_id_for_credits(
+    store: Store,
+    workspace_id: str,
+    unique: str,
+) -> None:
+    assert store.credit_workspace_once(workspace_id, 100, f"evt-fund-c6-{unique}")
+    event_id = f"auction_hold:refuse-c6-{unique}"
+
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id,
+            101,
+            event_id,
+            kind="auction_hold",
+            remember_refusal=True,
+        )
+        == "refused"
+    )
+    assert store.credit_workspace_once(workspace_id, 5, event_id) is False
+    summary = live_credit_summary(workspace_id, store=store)
+    assert summary is not None
+    assert summary["total_credits"] == 100
+    assert summary["available"] == 100
+    assert store.list_credit_movements(workspace_id) == []
+
+
+def test_guarded_debit_remembered_refusal_without_credit_account(
+    store: Store,
+    unique: str,
+) -> None:
+    missing_workspace_id = f"ws-no-credit-account-{unique}"
+    event_id = f"auction_hold:refuse-no-account-{unique}"
+
+    assert (
+        store.debit_workspace_guarded(
+            missing_workspace_id,
+            50,
+            event_id,
+            kind="auction_hold",
+            remember_refusal=True,
+        )
+        == "refused"
+    )
+    assert (
+        store.debit_workspace_guarded(
+            missing_workspace_id,
+            50,
+            event_id,
+            kind="auction_hold",
+            remember_refusal=True,
+        )
+        == "refused"
+    )
+    assert (
+        store.debit_workspace_guarded(
+            missing_workspace_id,
+            50,
+            event_id,
+            kind="auction_hold",
+            remember_refusal=False,
+        )
+        == "refused"
+    )
+    assert store.list_credit_movements(missing_workspace_id) == []
+
+
+def test_guarded_debit_remembered_refusal_concurrent_outcomes_are_consistent(
+    store: Store,
+    workspace_id: str,
+    unique: str,
+) -> None:
+    assert store.credit_workspace_once(workspace_id, 1_000, f"evt-fund-conc-{unique}")
+
+    def run_race(event_id: str, amount: int) -> list[str]:
+        ready = threading.Barrier(8)
+        outcomes: list[str] = []
+        escaped: list[BaseException] = []
+        result_lock = threading.Lock()
+
+        def worker() -> None:
+            ready.wait(timeout=30)
+            try:
+                outcome = store.debit_workspace_guarded(
+                    workspace_id,
+                    amount,
+                    event_id,
+                    kind="auction_hold",
+                    remember_refusal=True,
+                )
+            except BaseException as exc:  # noqa: BLE001 - reported and re-asserted below
+                with result_lock:
+                    escaped.append(exc)
+                return
+            with result_lock:
+                outcomes.append(outcome)
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+        assert all(not thread.is_alive() for thread in threads), "guarded debit threads hung"
+        assert escaped == [], f"unexpected errors during concurrent guarded debit: {escaped!r}"
+        return outcomes
+
+    accept_event = f"auction_hold:conc-accept-{unique}"
+    accept_outcomes = run_race(accept_event, 60)
+    assert len(accept_outcomes) == 8
+    assert accept_outcomes.count("accepted") == 1
+    assert accept_outcomes.count("duplicate") == 7
+    after_accept = live_credit_summary(workspace_id, store=store)
+    assert after_accept is not None
+    assert after_accept["available"] == 940
+    movements = store.list_credit_movements(workspace_id)
+    assert [(m.movement_id, m.amount_microdollars) for m in movements] == [(accept_event, -60)]
+
+    refuse_event = f"auction_hold:conc-refuse-{unique}"
+    refuse_outcomes = run_race(refuse_event, 1_000)
+    assert refuse_outcomes == ["refused"] * 8
+    after_refuse = live_credit_summary(workspace_id, store=store)
+    assert after_refuse is not None
+    assert after_refuse["available"] == 940
+    assert len(store.list_credit_movements(workspace_id)) == 1
+
+    assert store.credit_workspace_once(workspace_id, 500, f"evt-topup-conc-{unique}")
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id,
+            1_000,
+            refuse_event,
+            kind="auction_hold",
+            remember_refusal=True,
+        )
+        == "refused"
+    )
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id,
+            1_000,
+            refuse_event,
+            kind="auction_hold",
+            remember_refusal=False,
+        )
+        == "refused"
+    )
+    after_topup = live_credit_summary(workspace_id, store=store)
+    assert after_topup is not None
+    assert after_topup["available"] == 1_440
+    assert len(store.list_credit_movements(workspace_id)) == 1
+
+
+@pytest.mark.parametrize("remember_refusal", [False, True])
+def test_guarded_debit_accepts_an_amount_equal_to_the_balance(
+    store: Store,
+    workspace_id: str,
+    unique: str,
+    remember_refusal: bool,
+) -> None:
+    """The balance check is "at least", not "more than".
+
+    A backend that refuses an exact-balance debit turns an affordable order
+    into a permanent refusal when the flag is set.
+    """
+    assert store.credit_workspace_once(workspace_id, 100, f"evt-fund-exact-{unique}")
+    event_id = f"auction_hold:exact-{remember_refusal}-{unique}"
+
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id,
+            100,
+            event_id,
+            kind="auction_hold",
+            remember_refusal=remember_refusal,
+        )
+        == "accepted"
+    )
+    summary = live_credit_summary(workspace_id, store=store)
+    assert summary is not None
+    assert summary["available"] == 0
+    assert [
+        (m.movement_id, m.amount_microdollars)
+        for m in store.list_credit_movements(workspace_id)
+    ] == [(event_id, -100)]
+    for remember in (True, False):
+        assert (
+            store.debit_workspace_guarded(
+                workspace_id,
+                100,
+                event_id,
+                kind="auction_hold",
+                remember_refusal=remember,
+            )
+            == "duplicate"
+        )
+    assert len(store.list_credit_movements(workspace_id)) == 1
+
+
+@pytest.mark.parametrize("amount", [0, -1])
+def test_guarded_debit_rejects_a_non_positive_amount_before_looking_at_the_event_id(
+    store: Store,
+    workspace_id: str,
+    unique: str,
+    amount: int,
+) -> None:
+    """The answers of the contract are for positive amounts only.
+
+    Validation comes first on every backend, so a zero or negative amount is
+    an error even for an id that was already accepted or remembered as refused,
+    and it changes nothing.
+    """
+    assert store.credit_workspace_once(workspace_id, 100, f"evt-fund-nonpos-{unique}")
+    accepted_id = f"auction_hold:nonpos-accepted-{amount}-{unique}"
+    refused_id = f"auction_hold:nonpos-refused-{amount}-{unique}"
+    fresh_id = f"auction_hold:nonpos-fresh-{amount}-{unique}"
+    assert (
+        store.debit_workspace_guarded(workspace_id, 60, accepted_id, kind="auction_hold")
+        == "accepted"
+    )
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id, 1_000, refused_id, kind="auction_hold", remember_refusal=True
+        )
+        == "refused"
+    )
+
+    for event_id in (accepted_id, refused_id, fresh_id):
+        for remember in (False, True):
+            with pytest.raises(ValueError, match="amount_must_be_positive"):
+                store.debit_workspace_guarded(
+                    workspace_id,
+                    amount,
+                    event_id,
+                    kind="auction_hold",
+                    remember_refusal=remember,
+                )
+
+    summary = live_credit_summary(workspace_id, store=store)
+    assert summary is not None
+    assert summary["available"] == 40
+    assert [
+        (m.movement_id, m.amount_microdollars)
+        for m in store.list_credit_movements(workspace_id)
+    ] == [(accepted_id, -60)]
+    # The rejected calls recorded nothing: the fresh id is still usable, and
+    # the other two answer as before.
+    assert (
+        store.debit_workspace_guarded(workspace_id, 10, fresh_id, kind="auction_hold")
+        == "accepted"
+    )
+    assert (
+        store.debit_workspace_guarded(workspace_id, 60, accepted_id, kind="auction_hold")
+        == "duplicate"
+    )
+    assert (
+        store.debit_workspace_guarded(workspace_id, 60, refused_id, kind="auction_hold")
+        == "refused"
+    )
+
+
+def test_guarded_debit_remembered_refusal_lives_in_the_event_id_marker(
+    store: Store,
+    workspace_id: str,
+    unique: str,
+) -> None:
+    """The refusal is one field on the record that already marks the id as used.
+
+    There is no second record to fall out of step with the first: a remembered
+    refusal is the id's marker saying ``"outcome": "refused"`` and naming the
+    workspace it was decided for, and an accepted debit's marker has no
+    outcome. The memory store keeps the same two facts as two sets.
+    """
+    assert store.credit_workspace_once(workspace_id, 100, f"evt-fund-marker-{unique}")
+    refused_id = f"auction_hold:marker-refused-{unique}"
+    accepted_id = f"auction_hold:marker-accepted-{unique}"
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id, 1_000, refused_id, kind="auction_hold", remember_refusal=True
+        )
+        == "refused"
+    )
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id, 60, accepted_id, kind="auction_hold", remember_refusal=True
+        )
+        == "accepted"
+    )
+
+    read_entity = getattr(store, "_read_entity", None)
+    if read_entity is None:
+        used = store.stripe_events  # type: ignore[attr-defined]
+        refused = store.refused_debit_events  # type: ignore[attr-defined]
+        assert refused_id in used and refused_id in refused
+        assert accepted_id in used and accepted_id not in refused
+        return
+    refused_marker = read_entity("stripe_event", refused_id, dict)
+    assert refused_marker is not None
+    assert refused_marker["outcome"] == "refused"
+    assert refused_marker["workspace_id"] == workspace_id
+    assert refused_marker["created_at"]
+    assert set(refused_marker) == {"created_at", "workspace_id", "outcome"}
+    accepted_marker = read_entity("stripe_event", accepted_id, dict)
+    assert accepted_marker is not None
+    assert accepted_marker["workspace_id"] == workspace_id
+    assert set(accepted_marker) == {"created_at", "workspace_id"}
+
+
+def _race(calls: list[Callable[[], object]]) -> list[object]:
+    """Run the calls from one start barrier; return their results in call order."""
+    ready = threading.Barrier(len(calls))
+    results: list[object] = [None] * len(calls)
+    escaped: list[BaseException] = []
+    result_lock = threading.Lock()
+
+    def worker(index: int, call: Callable[[], object]) -> None:
+        ready.wait(timeout=30)
+        try:
+            result = call()
+        except BaseException as exc:  # noqa: BLE001 - reported and re-asserted below
+            with result_lock:
+                escaped.append(exc)
+            return
+        with result_lock:
+            results[index] = result
+
+    threads = [
+        threading.Thread(target=worker, args=(index, call)) for index, call in enumerate(calls)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    assert all(not thread.is_alive() for thread in threads), "racing calls hung"
+    assert escaped == [], f"unexpected errors during the race: {escaped!r}"
+    return results
+
+
+def test_guarded_debit_mixed_concurrent_callers_agree_on_one_first_outcome(
+    store: Store,
+    workspace_id: str,
+    unique: str,
+) -> None:
+    """Affordable and unaffordable callers share one event id.
+
+    Whichever decides first settles the id for everyone: either one caller is
+    accepted and the rest see a duplicate, or the id is refused for all. An
+    acceptance beside a remembered refusal is money taken for an order that
+    was rejected.
+    """
+    assert store.credit_workspace_once(workspace_id, 1_000, f"evt-fund-mixed-{unique}")
+    event_id = f"auction_hold:mixed-{unique}"
+
+    def debit(amount: int) -> Callable[[], object]:
+        return lambda: store.debit_workspace_guarded(
+            workspace_id,
+            amount,
+            event_id,
+            kind="auction_hold",
+            remember_refusal=True,
+        )
+
+    outcomes = _race([debit(60), debit(1_001)] * 4)
+
+    summary = live_credit_summary(workspace_id, store=store)
+    assert summary is not None
+    movements = [
+        (m.movement_id, m.amount_microdollars)
+        for m in store.list_credit_movements(workspace_id)
+    ]
+    if "accepted" in outcomes:
+        assert sorted(outcomes) == ["accepted"] + ["duplicate"] * 7
+        assert summary["available"] == 940
+        assert movements == [(event_id, -60)]
+        settled = "duplicate"
+    else:
+        assert outcomes == ["refused"] * 8
+        assert summary["available"] == 1_000
+        assert movements == []
+        settled = "refused"
+    for amount in (60, 1_001):
+        for remember in (True, False):
+            assert (
+                store.debit_workspace_guarded(
+                    workspace_id,
+                    amount,
+                    event_id,
+                    kind="auction_hold",
+                    remember_refusal=remember,
+                )
+                == settled
+            )
+    after = live_credit_summary(workspace_id, store=store)
+    assert after is not None
+    assert after["available"] == summary["available"]
+
+
+@pytest.mark.parametrize(
+    ("debit_amount", "debit_wins_as"), [(60, "accepted"), (101, "refused")]
+)
+def test_guarded_debit_racing_a_credit_under_one_event_id_applies_exactly_one(
+    store: Store,
+    workspace_id: str,
+    unique: str,
+    debit_amount: int,
+    debit_wins_as: str,
+) -> None:
+    """A guarded debit and a once-only credit that share an event id.
+
+    Exactly one operation owns the id. If the credit wins, every debit sees a
+    duplicate; if a debit wins (accepted, or refused and remembered), no
+    credit applies. A remembered refusal beside an applied credit, or an
+    accepted debit beside one, means the id was used twice.
+    """
+    assert store.credit_workspace_once(workspace_id, 100, f"evt-fund-shared-{unique}")
+    event_id = f"auction_hold:shared-{debit_wins_as}-{unique}"
+
+    def debit() -> object:
+        return store.debit_workspace_guarded(
+            workspace_id,
+            debit_amount,
+            event_id,
+            kind="auction_hold",
+            remember_refusal=True,
+        )
+
+    def credit() -> object:
+        return store.credit_workspace_once(workspace_id, 500, event_id)
+
+    results = _race([debit, credit] * 4)
+    debits = results[0::2]
+    credits = results[1::2]
+
+    summary = live_credit_summary(workspace_id, store=store)
+    assert summary is not None
+    debit_movements = [
+        m.amount_microdollars
+        for m in store.list_credit_movements(workspace_id)
+        if m.amount_microdollars < 0
+    ]
+    if True in credits:
+        assert credits.count(True) == 1
+        assert debits == ["duplicate"] * 4
+        assert summary["available"] == 600
+        assert debit_movements == []
+    else:
+        assert credits == [False] * 4
+        if debit_wins_as == "accepted":
+            assert sorted(debits) == ["accepted"] + ["duplicate"] * 3
+            assert summary["available"] == 100 - debit_amount
+            assert debit_movements == [-debit_amount]
+        else:
+            assert debits == ["refused"] * 4
+            assert summary["available"] == 100
+            assert debit_movements == []
+    assert store.credit_workspace_once(workspace_id, 500, event_id) is False
+    after = live_credit_summary(workspace_id, store=store)
+    assert after is not None
+    assert after["available"] == summary["available"]
+
+
+def test_guarded_debit_remember_refusal_enforces_kind_prefix_namespace(
+    store: Store,
+    workspace_id: str,
+    unique: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C10: with remember_refusal=True, event_id must start with '<kind>:' + non-empty.
+
+    Checked right after the positive-amount check and before the event id is
+    looked at, for fresh, already-accepted, and already-refused ids alike.
+    Without the flag, the same ids remain accepted as before.
+
+    The test lists two kinds of its own as kinds that may remember a refusal,
+    so that every id it invents is new on a database that is never reset. The
+    list itself is the subject of the next test.
+    """
+    assert store.credit_workspace_once(workspace_id, 200, f"evt-fund-c10-{unique}")
+    debit_kind = f"auction_hold_{unique}"
+    other_kind = f"other_kind_{unique}"
+    monkeypatch.setattr(
+        money, "REMEMBERED_REFUSAL_KINDS", frozenset({debit_kind, other_kind})
+    )
+
+    # Fresh invalid ids: bare, other kind's prefix, exact "<kind>:", and kind without colon.
+    # Use an unaffordable amount (500) so a missing guard would record a refusal.
+    fresh_bad_ids = [
+        f"bare-{unique}",
+        f"{other_kind}:fresh-{unique}",
+        f"{debit_kind}:",
+        f"{debit_kind}-no-colon-{unique}",
+        # The prefix must be at the very start, spelled exactly.
+        f"x-{debit_kind}:inside-{unique}",
+        f" {debit_kind}:leading-space-{unique}",
+        f"{debit_kind.upper()}:other-case-{unique}",
+    ]
+    assert debit_kind.upper() != debit_kind
+    for bad_id in fresh_bad_ids:
+        with pytest.raises(ValueError, match="event_id_must_start_with_kind"):
+            store.debit_workspace_guarded(
+                workspace_id,
+                500,
+                bad_id,
+                kind=debit_kind,
+                remember_refusal=True,
+            )
+
+    # Non-positive amount still raises before the C10 check.
+    with pytest.raises(ValueError, match="amount_must_be_positive"):
+        store.debit_workspace_guarded(
+            workspace_id,
+            0,
+            f"bare-nonpos-{unique}",
+            kind=debit_kind,
+            remember_refusal=True,
+        )
+
+    # An empty kind is not a listed kind, whatever the id looks like.
+    with pytest.raises(ValueError, match="kind_cannot_remember_refusal"):
+        store.debit_workspace_guarded(
+            workspace_id,
+            10,
+            f":empty-kind-{unique}",
+            kind="",
+            remember_refusal=True,
+        )
+
+    assert store.list_credit_movements(workspace_id) == []
+
+    # Without the flag, all these shapes are still accepted (proving the rejected
+    # calls recorded nothing and the unflagged contract did not tighten).
+    for bad_id in fresh_bad_ids:
+        assert (
+            store.debit_workspace_guarded(
+                workspace_id,
+                10,
+                bad_id,
+                kind=debit_kind,
+            )
+            == "accepted"
+        )
+
+    # Already-accepted ids that violate debit_kind still raise with the flag.
+    accepted_other = f"{other_kind}:accepted-{unique}"
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id,
+            10,
+            accepted_other,
+            kind=other_kind,
+            remember_refusal=True,
+        )
+        == "accepted"
+    )
+    for bad_accepted_id in [*fresh_bad_ids, accepted_other]:
+        with pytest.raises(ValueError, match="event_id_must_start_with_kind"):
+            store.debit_workspace_guarded(
+                workspace_id,
+                10,
+                bad_accepted_id,
+                kind=debit_kind,
+                remember_refusal=True,
+            )
+
+    # Already-refused id under another kind still raises with the flag for debit_kind,
+    # and still answers "refused" without the flag (C3).
+    refused_other = f"{other_kind}:refused-{unique}"
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id,
+            500,
+            refused_other,
+            kind=other_kind,
+            remember_refusal=True,
+        )
+        == "refused"
+    )
+    with pytest.raises(ValueError, match="event_id_must_start_with_kind"):
+        store.debit_workspace_guarded(
+            workspace_id,
+            10,
+            refused_other,
+            kind=debit_kind,
+            remember_refusal=True,
+        )
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id,
+            10,
+            refused_other,
+            kind=debit_kind,
+            remember_refusal=False,
+        )
+        == "refused"
+    )
+
+    # One character after the colon is enough.
+    shortest = f"{debit_kind}:x"
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id,
+            10,
+            shortest,
+            kind=debit_kind,
+            remember_refusal=True,
+        )
+        == "accepted"
+    )
+
+    summary = live_credit_summary(workspace_id, store=store)
+    assert summary is not None
+    # Ten each for the ids accepted without the flag, for accepted_other and
+    # for the shortest id.
+    accepted = len(fresh_bad_ids) + 2
+    assert accepted == 9
+    assert summary["available"] == 200 - 10 * accepted
+    assert len(store.list_credit_movements(workspace_id)) == accepted
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "stripe_checkout",
+        "paypal_capture",
+        "adyen_checkout",
+        "x402",
+        "lifetime_backfill",
+        "trust-backfill",
+        "verification_fee",
+        "AUCTION_HOLD",
+        "auction_hold ",
+        "auction_hold:",
+        "auction_hol",
+    ],
+)
+def test_guarded_debit_remembers_refusals_only_for_listed_kinds(
+    store: Store,
+    workspace_id: str,
+    unique: str,
+    kind: str,
+) -> None:
+    """Only a kind in ``money.REMEMBERED_REFUSAL_KINDS`` may remember a refusal.
+
+    Payment reconciliation reads a marker under a payment's evidence id
+    (``stripe_checkout:<id>``, ``paypal_capture:<id>``, ``x402:<id>`` and the
+    like) as "credited". If a guarded debit of such a kind could remember a
+    refusal under such an id, the payment's own credit would later be turned
+    away as a replay. So the kind is refused before the event id is looked at,
+    nothing is recorded, and the id stays new for the operation that owns it.
+    """
+    assert kind not in money.REMEMBERED_REFUSAL_KINDS
+    assert store.credit_workspace_once(workspace_id, 100, f"evt-fund-kinds-{unique}")
+    evidence_id = f"{kind}:{unique}"
+    listed_kind_id = f"auction_hold:wrong-kind-{unique}"
+
+    # The id has this kind's prefix, the amount is not affordable: without the
+    # rule this call would remember a refusal under ``evidence_id``.
+    for event_id, amount in ((evidence_id, 101), (evidence_id, 60), (listed_kind_id, 101)):
+        with pytest.raises(ValueError, match="kind_cannot_remember_refusal"):
+            store.debit_workspace_guarded(
+                workspace_id,
+                amount,
+                event_id,
+                kind=kind,
+                remember_refusal=True,
+            )
+    # The amount is still judged first.
+    with pytest.raises(ValueError, match="amount_must_be_positive"):
+        store.debit_workspace_guarded(
+            workspace_id,
+            0,
+            evidence_id,
+            kind=kind,
+            remember_refusal=True,
+        )
+    assert store.list_credit_movements(workspace_id) == []
+    before = live_credit_summary(workspace_id, store=store)
+    assert before is not None
+    assert before["available"] == 100
+
+    # Without the flag the kind is as free as before, and a short balance
+    # records nothing.
+    assert (
+        store.debit_workspace_guarded(workspace_id, 101, evidence_id, kind=kind)
+        == "insufficient"
+    )
+
+    # The payment's credit under that id is new, and is granted once.
+    assert store.credit_workspace_once(workspace_id, 100, evidence_id) is True
+    assert store.credit_workspace_once(workspace_id, 100, evidence_id) is False
+    after = live_credit_summary(workspace_id, store=store)
+    assert after is not None
+    assert after["available"] == 200
+
+
+def test_guarded_debit_without_flag_missing_credit_account_answers_insufficient(
+    store: Store,
+    workspace_id: str,
+    unique: str,
+) -> None:
+    """F5a: without the flag, a missing credit account answers insufficient and records nothing."""
+    missing_workspace_id = f"ws-no-credit-unflagged-{unique}"
+    event_id = f"evt-no-account-unflagged-{unique}"
+
+    assert (
+        store.debit_workspace_guarded(
+            missing_workspace_id,
+            50,
+            event_id,
+            kind="auction_hold",
+        )
+        == "insufficient"
+    )
+    assert (
+        store.debit_workspace_guarded(
+            missing_workspace_id,
+            50,
+            event_id,
+            kind="auction_hold",
+        )
+        == "insufficient"
+    )
+    assert store.list_credit_movements(missing_workspace_id) == []
+
+    # Nothing was recorded under event_id: the same id is still fresh on a funded workspace.
+    assert store.credit_workspace_once(workspace_id, 100, f"evt-fund-noacct-unflagged-{unique}")
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id,
+            50,
+            event_id,
+            kind="auction_hold",
+        )
+        == "accepted"
+    )
+    summary = live_credit_summary(workspace_id, store=store)
+    assert summary is not None
+    assert summary["available"] == 50
+
+
+def test_guarded_debit_remembered_refusal_consumes_id_across_once_only_operations(
+    store: Store,
+    user_id: str,
+    workspace_id: str,
+    unique: str,
+) -> None:
+    """F5b (C6): a remembered refusal consumes the event id for all shared once-only operations."""
+    assert store.credit_workspace_once(workspace_id, 100, f"evt-fund-c6-all-{unique}")
+    store.ensure_earnings_account(user_id)
+    assert store.credit_user_earnings(user_id, 100, f"evt-earn-seed-c6-{unique}")
+
+    def remember_refusal(suffix: str) -> str:
+        event_id = f"auction_hold:c6-{suffix}-{unique}"
+        assert (
+            store.debit_workspace_guarded(
+                workspace_id,
+                101,
+                event_id,
+                kind="auction_hold",
+                remember_refusal=True,
+            )
+            == "refused"
+        )
+        return event_id
+
+    # 1. credit_user_earnings -> False, no earnings or user movement added.
+    earnings_id = remember_refusal("earnings")
+    assert store.credit_user_earnings(user_id, 50, earnings_id) is False
+    assert store.earnings_summary(user_id) == {
+        "total_earned": 100,
+        "total_transferred": 0,
+        "available": 100,
+    }
+    assert [m.movement_id for m in store.list_credit_movements(f"user:{user_id}")] == [
+        f"evt-earn-seed-c6-{unique}"
+    ]
+
+    # 2. transfer_earnings_to_workspace -> "duplicate", neither earnings nor workspace changes.
+    transfer_id = remember_refusal("transfer")
+    assert store.transfer_earnings_to_workspace(user_id, workspace_id, 50, transfer_id) == "duplicate"
+    assert store.earnings_summary(user_id) == {
+        "total_earned": 100,
+        "total_transferred": 0,
+        "available": 100,
+    }
+    summary_after_transfer = live_credit_summary(workspace_id, store=store)
+    assert summary_after_transfer is not None
+    assert summary_after_transfer["total_credits"] == 100
+    assert store.list_credit_movements(workspace_id) == []
+
+    # 3. add_lifetime_topup -> False, lifetime topup stays 0.
+    topup_id = remember_refusal("topup")
+    assert store.add_lifetime_topup(user_id, 25, topup_id) is False
+    assert store.get_lifetime_topup_microdollars(user_id) == 0
+
+    # 4. credit_workspace_typed_direct -> False, workspace balance and movements unchanged.
+    direct_id = remember_refusal("direct")
+    assert (
+        store.credit_workspace_typed_direct(
+            workspace_id,
+            50,
+            direct_id,
+            provenance=CreditProvenance.system_grant(),
+        )
+        is False
+    )
+    summary_after_direct = live_credit_summary(workspace_id, store=store)
+    assert summary_after_direct is not None
+    assert summary_after_direct["total_credits"] == 100
+    assert summary_after_direct["available"] == 100
+    assert store.list_credit_movements(workspace_id) == []
+
+
+@pytest.mark.parametrize("remember_exact", [False, True])
+def test_guarded_debit_counts_booked_usage_and_reservations_in_available_balance(
+    store: Store,
+    workspace_id: str,
+    unique: str,
+    remember_exact: bool,
+) -> None:
+    """F5c: the balance check uses total_credits - total_usage - reserved, not total_credits."""
+    kh = _credit_and_key(store, workspace_id, unique, 100)
+    # Book 30 in usage.
+    if hasattr(store, "authorize_gateway_typed"):
+        outcome, auth = store.authorize_gateway_typed(  # type: ignore[attr-defined]
+            workspace_id=workspace_id,
+            key_hash=kh,
+            estimate=30,
+            has_credit_candidate=True,
+            reservation_usage_type="Credits",
+            model_id="test/model",
+            provider="test",
+            requested_model_id="test/model",
+            candidate_model_ids=["test/model"],
+            region="us",
+            endpoint_id="test/model@test",
+            candidate_endpoint_ids=["test/model@test"],
+            idempotency_key=None,
+            idempotency_fingerprint=None,
+            expires_at=dt.datetime(2099, 1, 1, tzinfo=dt.UTC),
+        )
+        assert outcome == "accepted" and auth is not None
+        assert (
+            store.typed_finalize_gateway_authorization(  # type: ignore[attr-defined]
+                auth.id,
+                success=True,
+                actual_microdollars=30,
+                selected_usage_type="Credits",
+            )
+            is True
+        )
+    else:
+        hold = store.reserve(workspace_id, kh, 30)
+        store.settle(hold.id, 30)
+
+    # Hold 25 in active reservations -> available = 100 - 30 - 25 = 45.
+    release_hold = reserve_for_transfer(store, workspace_id, 25)
+    try:
+        before = live_credit_summary(workspace_id, store=store)
+        assert before is not None
+        assert before["total_credits"] == 100
+        assert before["total_usage"] == 30
+        assert before["reserved"] == 25
+        assert before["available"] == 45
+
+        # 46 <= (100 - 30 = 70) and 46 <= (100 - 25 = 75), so both usage AND reserved
+        # must be deducted for 46 to be rejected.
+        unflagged_id = f"evt-avail-short-{remember_exact}-{unique}"
+        assert (
+            store.debit_workspace_guarded(
+                workspace_id,
+                46,
+                unflagged_id,
+                kind="auction_hold",
+            )
+            == "insufficient"
+        )
+        refused_id = f"auction_hold:avail-refuse-{remember_exact}-{unique}"
+        assert (
+            store.debit_workspace_guarded(
+                workspace_id,
+                46,
+                refused_id,
+                kind="auction_hold",
+                remember_refusal=True,
+            )
+            == "refused"
+        )
+
+        # Exact available balance (45) must be accepted with either flag value.
+        exact_id = f"auction_hold:avail-exact-{remember_exact}-{unique}"
+        assert (
+            store.debit_workspace_guarded(
+                workspace_id,
+                45,
+                exact_id,
+                kind="auction_hold",
+                remember_refusal=remember_exact,
+            )
+            == "accepted"
+        )
+        after = live_credit_summary(workspace_id, store=store)
+        assert after is not None
+        assert after["total_credits"] == 55
+        assert after["total_usage"] == 30
+        assert after["reserved"] == 25
+        assert after["available"] == 0
+    finally:
+        release_hold()
+
+    # Releasing the reservation restores 25 of available balance; the remembered refusal holds.
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id,
+            10,
+            refused_id,
+            kind="auction_hold",
+            remember_refusal=True,
+        )
+        == "refused"
+    )
+
+
+def test_guarded_debit_remembered_refusal_without_credit_account_survives_funding(
+    store: Store,
+    user_id: str,
+    unique: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F5d: after a refusal for a workspace with no credit account, funding it changes nothing."""
+    planned_uuid = uuid.uuid4()
+    planned_workspace_id = str(planned_uuid)
+    event_id = f"auction_hold:noacct-funded-{unique}"
+    assert store.get_credit_account(planned_workspace_id) is None
+
+    assert (
+        store.debit_workspace_guarded(
+            planned_workspace_id,
+            50,
+            event_id,
+            kind="auction_hold",
+            remember_refusal=True,
+        )
+        == "refused"
+    )
+
+    # Now materialize that exact workspace id with a credit account and fund it.
+    real_uuid4 = uuid.uuid4
+    used_planned = False
+
+    def next_uuid() -> uuid.UUID:
+        nonlocal used_planned
+        if not used_planned:
+            used_planned = True
+            return planned_uuid
+        return real_uuid4()
+
+    monkeypatch.setattr(uuid, "uuid4", next_uuid)
+    workspace = store.create_workspace(
+        user_id,
+        f"funded-after-refusal-{unique}",
+        trial_credit_microdollars=0,
+    )
+    monkeypatch.undo()
+    assert workspace.id == planned_workspace_id
+    assert store.credit_workspace_once(
+        planned_workspace_id, 500, f"evt-fund-after-noacct-{unique}"
+    )
+
+    for remember in (True, False):
+        assert (
+            store.debit_workspace_guarded(
+                planned_workspace_id,
+                50,
+                event_id,
+                kind="auction_hold",
+                remember_refusal=remember,
+            )
+            == "refused"
+        )
+    summary = live_credit_summary(planned_workspace_id, store=store)
+    assert summary is not None
+    assert summary["available"] == 500
+    assert store.list_credit_movements(planned_workspace_id) == []
+
+    # A different event id on the now-funded workspace succeeds.
+    assert (
+        store.debit_workspace_guarded(
+            planned_workspace_id,
+            50,
+            f"auction_hold:noacct-other-{unique}",
+            kind="auction_hold",
+            remember_refusal=True,
+        )
+        == "accepted"
+    )
+
+
+def test_guarded_debit_race_with_different_amounts_agrees_on_outcome_and_balance(
+    store: Store,
+    workspace_id: str,
+    unique: str,
+) -> None:
+    """F5e: racing one event id with different amounts yields one accepted+duplicates or all refused."""
+    assert store.credit_workspace_once(workspace_id, 940, f"evt-fund-diff-amt-{unique}")
+    event_id = f"auction_hold:diff-amt-{unique}"
+    amounts = [500, 1_000, 300, 1_200, 500, 1_000, 300, 1_200]
+
+    def debit(amount: int) -> Callable[[], object]:
+        return lambda: store.debit_workspace_guarded(
+            workspace_id,
+            amount,
+            event_id,
+            kind="auction_hold",
+            remember_refusal=True,
+        )
+
+    outcomes = _race([debit(amount) for amount in amounts])
+    summary = live_credit_summary(workspace_id, store=store)
+    assert summary is not None
+    movements = [
+        (m.movement_id, m.amount_microdollars)
+        for m in store.list_credit_movements(workspace_id)
+    ]
+
+    if "accepted" in outcomes:
+        assert outcomes.count("accepted") == 1
+        assert outcomes.count("duplicate") == len(amounts) - 1
+        assert "refused" not in outcomes
+        winner_amount = amounts[outcomes.index("accepted")]
+        assert winner_amount <= 940
+        assert summary["available"] == 940 - winner_amount
+        assert movements == [(event_id, -winner_amount)]
+    else:
+        assert outcomes == ["refused"] * len(amounts)
+        assert summary["available"] == 940
+        assert movements == []
 
 
 def test_user_earnings_seed_and_payout_are_idempotent(
@@ -2220,6 +3491,42 @@ def test_finalize_gateway_authorization_is_exactly_once(
     assert settled.finalized_usage_type == "Credits"
 
 
+def test_rampart_byok_wallet_capacity_after_replayed_settle(store: Store, workspace_id: str, unique: str) -> None:
+    kh = _credit_and_key(store, workspace_id, unique, 100_000)
+    if hasattr(store, "authorize_gateway_typed"):
+        def reserve(amount):
+            return store.authorize_gateway_typed(
+                workspace_id=workspace_id, key_hash=kh, estimate=amount, has_credit_candidate=True,
+                reservation_usage_type="Credits", rampart_fee_basis_points=550, model_id="test/model",
+                provider="test", requested_model_id="test/model", candidate_model_ids=["test/model"],
+                region="us", endpoint_id="test/model@test/byok", candidate_endpoint_ids=["test/model@test/byok"],
+                idempotency_key=None, idempotency_fingerprint=None, expires_at=dt.datetime(2099, 1, 1, tzinfo=dt.UTC),
+            )
+        outcome, auth = reserve(55_000)
+        assert auth is not None, outcome
+        finalize = store.typed_finalize_gateway_authorization
+    else:
+        hold = store.reserve(workspace_id, kh, 55_000)
+        auth = _authorize(store, workspace_id, kh, rampart_fee_basis_points=550,
+                          credit_reservation_id=hold.id, estimated_microdollars=55_000)
+        finalize = store.finalize_gateway_authorization
+    generation = Generation.from_settle_body(
+        authorization=auth, provider_name="Test", provider="test", usage_type=UsageType.BYOK,
+        body={}, input_tokens=1, output_tokens=1, actual_cost_microdollars=55_000,
+        rampart_byok_reference_microdollars=1_055_000,
+    )
+    for won in (True, False):
+        assert finalize(
+            auth.id, success=True, actual_microdollars=55_000, selected_usage_type=UsageType.BYOK,
+            generation=generation,
+        ) is won
+    if hasattr(store, "authorize_gateway_typed"):
+        assert reserve(45_000)[1] is not None
+        assert reserve(1)[0] == "insufficient_credits"
+    else:
+        _assert_exact_available_capacity(store, workspace_id, kh, 45_000, unique)
+
+
 def test_finalize_unknown_authorization_is_false_not_error(store: Store, unique: str) -> None:
     assert (
         store.finalize_gateway_authorization(
@@ -2842,3 +4149,807 @@ def test_abuse_clear_keeps_a_later_migration_pause(store, unique, workspace_id):
     _latch_abuse(store, workspace_id, unique)
     store.update_workspace(workspace_id, billing_paused=True)
     _clear_abuse_then_resume(store, workspace_id, unique)
+
+
+# --------------------------------------------------------------------------
+# Prepaid generation recording (already-charged usage, e.g. Pool fills)
+# --------------------------------------------------------------------------
+
+
+def _prepaid_generation(
+    generation_id: str,
+    workspace_id: str,
+    key_hash: str,
+    *,
+    cost: int = 12_500,
+    model: str = "anthropic/claude-haiku-4.5",
+    requested_model: str = "nyte/fast",
+    provider: str = "pool",
+    provider_name: str = "Pool",
+    tokens_prompt: int = 100,
+    tokens_completion: int = 40,
+    created_at: str | None = None,
+    usage_type: UsageType = UsageType.CREDITS,
+    app_markup_microdollars: int = 0,
+    custom_model_markup_microdollars: int = 0,
+    rampart_byok_reference_microdollars: int | None = None,
+) -> Generation:
+    return Generation(
+        id=generation_id,
+        request_id=f"req-{generation_id}",
+        workspace_id=workspace_id,
+        key_hash=key_hash,
+        model=model,
+        requested_model=requested_model,
+        provider=provider,
+        provider_name=provider_name,
+        app="TrustedRouter Pool",
+        tokens_prompt=tokens_prompt,
+        tokens_completion=tokens_completion,
+        total_cost_microdollars=cost,
+        usage_type=usage_type,
+        app_markup_microdollars=app_markup_microdollars,
+        custom_model_markup_microdollars=custom_model_markup_microdollars,
+        rampart_byok_reference_microdollars=rampart_byok_reference_microdollars,
+        speed_tokens_per_second=40.0,
+        finish_reason="stop",
+        status="success",
+        streamed=False,
+        usage_estimated=False,
+        created_at=(
+            created_at
+            if created_at is not None
+            else dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ),
+    )
+
+
+class _GenerationSubclass(Generation):
+    """A generation by inheritance only: no store records one."""
+
+
+def test_record_prepaid_generation_is_exactly_once_and_immutable(
+    store: Store, workspace_id: str, unique: str
+) -> None:
+    first_id = f"gen-prepaid-{unique}-1"
+    second_id = f"gen-prepaid-{unique}-2"
+    first_created_at = "2026-08-01T10:00:00Z"
+    original = _prepaid_generation(
+        first_id,
+        workspace_id,
+        f"key-{unique}",
+        cost=15_000,
+        model="anthropic/claude-haiku-4.5",
+        provider_name="Pool",
+        tokens_prompt=100,
+        tokens_completion=50,
+        created_at=first_created_at,
+    )
+
+    assert store.record_prepaid_generation(original) is True
+    as_first_given = copy.deepcopy(original)
+
+    # Mutate the caller's object after the first write: stored record must stay intact.
+    original.total_cost_microdollars = 999_999
+    original.model = "mutated/model"
+    original.provider_name = "Mutated Provider"
+    original.tokens_prompt = 9_999
+    original.tokens_completion = 8_888
+    original.created_at = "2026-09-09T09:09:09Z"
+
+    # Replay with a brand-new object differing in cost, model, provider_name, tokens, created_at.
+    replay = _prepaid_generation(
+        first_id,
+        workspace_id,
+        f"key-{unique}",
+        cost=77_777,
+        model="openai/gpt-5.4-nano",
+        provider_name="Other Provider via Pool",
+        tokens_prompt=500,
+        tokens_completion=250,
+        created_at="2026-08-02T11:11:11Z",
+    )
+    assert store.record_prepaid_generation(replay) is False
+    # The id alone decides: under another workspace and key it is a replay too.
+    elsewhere = _prepaid_generation(first_id, f"ws-other-{unique}", f"key-other-{unique}", cost=1)
+    assert store.record_prepaid_generation(elsewhere) is False
+
+    loaded = store.get_generation(first_id)
+    assert loaded is not None
+    assert loaded == as_first_given
+    assert loaded.id == first_id
+    assert loaded.workspace_id == workspace_id
+    assert loaded.total_cost_microdollars == 15_000
+    assert loaded.model == "anthropic/claude-haiku-4.5"
+    assert loaded.provider_name == "Pool"
+    assert loaded.tokens_prompt == 100
+    assert loaded.tokens_completion == 50
+    assert loaded.created_at == first_created_at
+
+    # A second distinct generation id is recorded independently; a key hash
+    # may be empty. The method does not require the Pool label either: a
+    # named provider is stored as given.
+    second = _prepaid_generation(
+        second_id, workspace_id, "", cost=0, provider="anthropic", provider_name="Anthropic",
+    )
+    second_as_given = dataclasses.replace(second)
+    assert store.record_prepaid_generation(second) is True
+    loaded_second = store.get_generation(second_id)
+    assert loaded_second is not None
+    assert loaded_second == second_as_given
+    assert loaded_second.id == second_id
+    assert loaded_second.key_hash == ""
+    assert loaded_second.total_cost_microdollars == 0
+    assert loaded_second.provider == "anthropic"
+    assert loaded_second.provider_name == "Anthropic"
+
+
+def test_record_prepaid_generation_moves_no_money_and_touches_no_key_counters(
+    store: Store, workspace_id: str, user_id: str, unique: str
+) -> None:
+    assert store.credit_workspace_once(workspace_id, 100_000, f"evt-prepaid-fund-{unique}")
+    _raw_key, api_key = store.create_api_key(
+        workspace_id=workspace_id,
+        name=f"prepaid-key-{unique}",
+        creator_user_id=user_id,
+        limit_microdollars=50_000,
+        limit_daily_microdollars=50_000,
+    )
+
+    credit_before = live_credit_summary(workspace_id, store=store)
+    movements_before = store.list_credit_movements(workspace_id)
+    key_snapshots_before = store.list_api_keys_with_usage(workspace_id)
+    key_before = store.get_key_by_hash(api_key.hash)
+    earnings_before = store.earnings_summary(user_id)
+
+    # A model no other test names, so the benchmark read below can only
+    # see what these calls wrote.
+    model = f"pool-conformance/{unique}"
+    generation = _prepaid_generation(
+        f"gen-prepaid-nomoney-{unique}",
+        workspace_id,
+        api_key.hash,
+        cost=25_000,
+        model=model,
+    )
+    assert store.record_prepaid_generation(generation) is True
+    assert store.record_prepaid_generation(generation) is False
+
+    assert live_credit_summary(workspace_id, store=store) == credit_before
+    assert store.list_credit_movements(workspace_id) == movements_before == []
+    assert store.list_api_keys_with_usage(workspace_id) == key_snapshots_before
+    assert store.get_key_by_hash(api_key.hash) == key_before
+    assert store.provider_benchmark_samples(provider="pool", model=model, limit=10) == []
+    assert store.earnings_summary(user_id) == earnings_before
+
+
+def test_record_prepaid_generation_validates_in_order_and_leaves_no_trace(
+    store: Store, workspace_id: str, unique: str
+) -> None:
+    refused_id = f"gen-prepaid-refused-{unique}"
+    key_hash = f"key-{unique}"
+
+    # 0. Only a Generation itself, with every required field readable, is a
+    # record: that precedes every later error, a missing id included. An extra
+    # non-field attribute is not read or stored, and a deleted attribute with
+    # a class-level default is read as that default.
+    with_less = _prepaid_generation(
+        refused_id, workspace_id, key_hash, cost=-1, usage_type=UsageType.BYOK,
+        created_at="not-a-timestamp",
+    )
+    del with_less.request_id
+    subclass = _GenerationSubclass(
+        **vars(
+            _prepaid_generation(
+                "", workspace_id, key_hash, cost=-1, usage_type=UsageType.BYOK,
+                created_at="not-a-timestamp",
+            )
+        )
+    )
+    subclass_with_id = _GenerationSubclass(
+        **vars(_prepaid_generation(refused_id, workspace_id, key_hash))
+    )
+    for not_a_record in (with_less, subclass, subclass_with_id):
+        with pytest.raises(ValueError, match="^prepaid_generation_must_be_a_plain_record$"):
+            store.record_prepaid_generation(not_a_record)
+    assert store.get_generation(refused_id) is None
+
+    extra_id = f"gen-prepaid-extra-{unique}"
+    with_more = _prepaid_generation(
+        extra_id, workspace_id, key_hash, created_at="2026-08-01T12:00:00Z",
+    )
+    with_more.not_a_field = 1  # type: ignore[attr-defined]
+    expected_more = _prepaid_generation(
+        extra_id, workspace_id, key_hash, created_at="2026-08-01T12:00:00Z",
+    )
+    assert store.record_prepaid_generation(with_more) is True
+    loaded_more = store.get_generation(extra_id)
+    assert_same_record(loaded_more, expected_more)
+    assert loaded_more is not None and not hasattr(loaded_more, "not_a_field")
+
+    default_region_id = f"gen-prepaid-default-region-{unique}"
+    deleted_region = _prepaid_generation(
+        default_region_id, workspace_id, key_hash, created_at="2026-08-01T12:00:00Z",
+    )
+    deleted_region.region = "us-east-1"
+    del deleted_region.region
+    expected_region = _prepaid_generation(
+        default_region_id, workspace_id, key_hash, created_at="2026-08-01T12:00:00Z",
+    )
+    assert store.record_prepaid_generation(deleted_region) is True
+    loaded_region = store.get_generation(default_region_id)
+    assert loaded_region is not None and loaded_region.region is None
+    assert_same_record(loaded_region, expected_region)
+
+    # 1. Missing id or workspace_id precedes all later errors.
+    with pytest.raises(ValueError, match="^prepaid_generation_needs_id_and_workspace$"):
+        store.record_prepaid_generation(
+            _prepaid_generation(
+                "",
+                workspace_id,
+                key_hash,
+                cost=-1,
+                usage_type=UsageType.BYOK,
+                app_markup_microdollars=1,
+                created_at="not-a-timestamp",
+            )
+        )
+    with pytest.raises(ValueError, match="^prepaid_generation_needs_id_and_workspace$"):
+        store.record_prepaid_generation(
+            _prepaid_generation(
+                refused_id,
+                "",
+                key_hash,
+                cost=-1,
+                usage_type=UsageType.BYOK,
+                app_markup_microdollars=1,
+                created_at="not-a-timestamp",
+            )
+        )
+    assert store.get_generation(refused_id) is None
+
+    # A key hash that is not text precedes every later error.
+    with pytest.raises(ValueError, match="^prepaid_generation_key_hash_must_be_text$"):
+        store.record_prepaid_generation(
+            _prepaid_generation(
+                refused_id,
+                workspace_id,
+                None,  # type: ignore[arg-type]
+                cost=-1,
+                usage_type=UsageType.BYOK,
+                app_markup_microdollars=1,
+                created_at="not-a-timestamp",
+            )
+        )
+    assert store.get_generation(refused_id) is None
+
+    # 2. Field length limits precede cost, usage_type, markup, and created_at.
+    too_long_id = "g" * 129
+    with pytest.raises(ValueError, match="^prepaid_generation_field_too_long$"):
+        store.record_prepaid_generation(
+            _prepaid_generation(
+                too_long_id,
+                workspace_id,
+                key_hash,
+                cost=-1,
+                usage_type=UsageType.BYOK,
+                app_markup_microdollars=1,
+                created_at="not-a-timestamp",
+            )
+        )
+    with pytest.raises(ValueError, match="^prepaid_generation_field_too_long$"):
+        store.record_prepaid_generation(
+            _prepaid_generation(refused_id, "w" * 65, key_hash)
+        )
+    with pytest.raises(ValueError, match="^prepaid_generation_field_too_long$"):
+        store.record_prepaid_generation(
+            _prepaid_generation(refused_id, workspace_id, "k" * 129)
+        )
+    assert store.get_generation(refused_id) is None
+
+    # A character an id may not hold, in either id, then a nested value
+    # that is not plain text, then a text field or a flag that holds
+    # something else, then too much text, then text no store can hold,
+    # precede the numbers.
+    accented = "caf" + chr(0xE9)
+    for refused_ids in (
+        (f"{refused_id}#x", workspace_id),
+        (refused_id, f"{workspace_id}#x"),
+        (f"{refused_id} x", workspace_id),
+        (f"{refused_id}-{accented}", workspace_id),
+        (refused_id, f"{workspace_id}/x"),
+    ):
+        with pytest.raises(
+            ValueError, match="^prepaid_generation_id_characters_not_allowed$"
+        ):
+            store.record_prepaid_generation(
+                _prepaid_generation(
+                    *refused_ids, key_hash, cost=-1, created_at="not-a-timestamp",
+                )
+            )
+    for nested_field, nested_value in (
+        ("tool_calls", []),
+        ("tool_calls", [{"function": {"name": "f", "arguments": "{}"}}]),
+        ("app_categories", ("coding",)),
+        ("app_categories", ["coding", 1]),
+        ("tags", {"team": 1}),
+        ("tags", [("team", "a")]),
+        # a dict subclass: the stores' writer would rebuild it as something else
+        ("tags", collections.Counter({"team": "a"})),
+        ("tags", collections.OrderedDict(team="a")),
+    ):
+        nested = _prepaid_generation(
+            refused_id, workspace_id, key_hash, cost=-1, created_at="not-a-timestamp",
+        )
+        setattr(nested, nested_field, nested_value)
+        nested.app = "a" + chr(0) + "b"
+        with pytest.raises(
+            ValueError, match="^prepaid_generation_nested_values_not_allowed$"
+        ):
+            store.record_prepaid_generation(nested)
+    for plain_field, not_plain in (
+        ("streamed", 1),
+        ("client_stream", "yes"),
+        ("model", b"model"),
+        ("user", 7),
+        ("created_at", dt.datetime(2026, 12, 1, tzinfo=dt.UTC)),
+    ):
+        wrong_type = _prepaid_generation(
+            refused_id, workspace_id, key_hash, cost=-1, created_at="not-a-timestamp",
+        )
+        setattr(wrong_type, plain_field, not_plain)
+        wrong_type.app = "a" + chr(0) + "b"
+        with pytest.raises(ValueError, match="^prepaid_generation_value_type_not_allowed$"):
+            store.record_prepaid_generation(wrong_type)
+    for too_much in (
+        {"user": "u" * 32_768},
+        {"app_categories": [""] * 1_001},
+        {"tags": {str(number): "" for number in range(1_001)}},
+    ):
+        too_large = _prepaid_generation(
+            refused_id, workspace_id, key_hash, cost=-1, created_at="not-a-timestamp",
+        )
+        for large_field, large_value in too_much.items():
+            setattr(too_large, large_field, large_value)
+        too_large.app = "a" + chr(0) + "b"
+        with pytest.raises(ValueError, match="^prepaid_generation_record_too_large$"):
+            store.record_prepaid_generation(too_large)
+    for unstorable_text in ("a" + chr(0) + "b", "a" + chr(0xD800) + "b"):
+        unstorable = _prepaid_generation(
+            refused_id, workspace_id, key_hash, cost=-1, created_at="not-a-timestamp",
+        )
+        unstorable.app = unstorable_text
+        with pytest.raises(ValueError, match="^prepaid_generation_text_not_storable$"):
+            store.record_prepaid_generation(unstorable)
+    assert store.get_generation(refused_id) is None
+    assert store.get_generation(f"{refused_id}#x") is None
+    assert store.get_generation(f"{refused_id} x") is None
+
+    # 3. Cost: a whole number of at least zero (not a bool), before usage_type, markup, and created_at.
+    for bad_cost in (-1, True, False):
+        with pytest.raises(ValueError, match="^prepaid_generation_cost_out_of_range$"):
+            store.record_prepaid_generation(
+                _prepaid_generation(
+                    refused_id,
+                    workspace_id,
+                    key_hash,
+                    cost=bad_cost,  # type: ignore[arg-type]
+                    usage_type=UsageType.BYOK,
+                    app_markup_microdollars=1,
+                    created_at="not-a-timestamp",
+                )
+            )
+    assert store.get_generation(refused_id) is None
+
+    # A token count below zero precedes usage_type, markup, and created_at.
+    with pytest.raises(ValueError, match="^prepaid_generation_counts_out_of_range$"):
+        store.record_prepaid_generation(
+            _prepaid_generation(
+                refused_id,
+                workspace_id,
+                key_hash,
+                tokens_prompt=-1,
+                usage_type=UsageType.BYOK,
+                app_markup_microdollars=1,
+                created_at="not-a-timestamp",
+            )
+        )
+    assert store.get_generation(refused_id) is None
+
+    # A whole number that travels only in the stored record is bounded too:
+    # one of thousands of digits would be kept in memory and refused by the
+    # JSON writer of the other stores.
+    for record_only_field in ("operator_cost_microdollars", "video_duration_seconds"):
+        for too_large in (2**63, 10**4300):
+            oversized = _prepaid_generation(
+                refused_id, workspace_id, key_hash, usage_type=UsageType.BYOK,
+                created_at="not-a-timestamp",
+            )
+            setattr(oversized, record_only_field, too_large)
+            with pytest.raises(ValueError, match="^prepaid_generation_counts_out_of_range$"):
+                store.record_prepaid_generation(oversized)
+    assert store.get_generation(refused_id) is None
+
+    # A speed too small for the generation time readers derive from it.
+    too_slow = _prepaid_generation(
+        refused_id, workspace_id, key_hash, usage_type=UsageType.BYOK, created_at="not-a-timestamp",
+    )
+    too_slow.speed_tokens_per_second = 5e-324
+    with pytest.raises(ValueError, match="^prepaid_generation_counts_out_of_range$"):
+        store.record_prepaid_generation(too_slow)
+    assert store.get_generation(refused_id) is None
+
+    # A speed above 2**53. A JSON column would answer a float of 1e16 or
+    # more back as a whole number, where the in-memory store keeps the
+    # float; and a larger whole number need not be exactly a float, which
+    # is what the analytics column holds.
+    for beyond in (9007199254740994.0, 1e16, 1e300, 2**53 + 1, 2**63 - 1):
+        too_fast = _prepaid_generation(
+            refused_id, workspace_id, key_hash, usage_type=UsageType.BYOK,
+            created_at="not-a-timestamp",
+        )
+        too_fast.speed_tokens_per_second = beyond
+        with pytest.raises(ValueError, match="^prepaid_generation_counts_out_of_range$"):
+            store.record_prepaid_generation(too_fast)
+    assert store.get_generation(refused_id) is None
+
+    # 4. UsageType.CREDITS required, precedes markup and created_at.
+    with pytest.raises(ValueError, match="^prepaid_generation_must_be_credits$"):
+        store.record_prepaid_generation(
+            _prepaid_generation(
+                refused_id,
+                workspace_id,
+                key_hash,
+                usage_type=UsageType.BYOK,
+                app_markup_microdollars=1,
+                created_at="not-a-timestamp",
+            )
+        )
+    assert store.get_generation(refused_id) is None
+
+    # 5. No markup or rampart BYOK reference, precedes created_at.
+    for bad_markup in (
+        {"app_markup_microdollars": 1},
+        {"custom_model_markup_microdollars": 1},
+        {"rampart_byok_reference_microdollars": 0},
+    ):
+        with pytest.raises(ValueError, match="^prepaid_generation_must_carry_no_markup$"):
+            store.record_prepaid_generation(
+                _prepaid_generation(
+                    refused_id,
+                    workspace_id,
+                    key_hash,
+                    created_at="not-a-timestamp",
+                    **bad_markup,
+                )
+            )
+    assert store.get_generation(refused_id) is None
+
+    # 6. The time must be written the way iso_now() writes it, in a year
+    # the analytics store holds.
+    for bad_time in ("not-a-timestamp", "1899-12-31T23:59:59Z", "2300-01-01T00:00:00Z"):
+        with pytest.raises(ValueError, match="^prepaid_generation_created_at_invalid$"):
+            store.record_prepaid_generation(
+                _prepaid_generation(refused_id, workspace_id, key_hash, created_at=bad_time)
+            )
+    assert store.get_generation(refused_id) is None
+
+    # A previously refused id left no trace and can be recorded cleanly afterward.
+    valid = _prepaid_generation(refused_id, workspace_id, key_hash, cost=5_000)
+    assert store.record_prepaid_generation(valid) is True
+    loaded = store.get_generation(refused_id)
+    assert loaded is not None
+    assert loaded.total_cost_microdollars == 5_000
+
+    # The rules run on every call: a replay that breaks one is refused, not
+    # answered False, and the stored record stays as it was.
+    broken_replay = _prepaid_generation(refused_id, workspace_id, key_hash, cost=6_000)
+    broken_replay.app = "a" + chr(0) + "b"
+    with pytest.raises(ValueError, match="^prepaid_generation_text_not_storable$"):
+        store.record_prepaid_generation(broken_replay)
+    assert store.get_generation(refused_id) == loaded
+
+
+def test_record_prepaid_generation_answers_back_every_field_as_given(
+    store: Store, workspace_id: str, unique: str
+) -> None:
+    # The widest and the narrowest record the rules admit. Every store
+    # writes each one, and answers back each field with the value and the
+    # exact type it was given: what the rules accept, no store refuses or
+    # keeps as something else.
+    widest = widest_prepaid_generation(
+        (f"gen-widest-{unique}-" + "x" * 128)[:128], workspace_id,
+    )
+    narrowest = narrowest_prepaid_generation(f"gen-narrowest-{unique}", workspace_id)
+    assert len(widest.id) == 128
+    for given in (widest, narrowest):
+        as_given = copy.deepcopy(given)
+        assert store.record_prepaid_generation(given) is True
+        assert_same_record(store.get_generation(given.id), as_given)
+        # a replay writes the record again on some stores before it finds
+        # the first: it is answered False, and nothing is kept of it
+        assert store.record_prepaid_generation(given) is False
+        assert_same_record(store.get_generation(given.id), as_given)
+
+
+def test_record_prepaid_generation_answers_back_a_speed_as_given(
+    store: Store, workspace_id: str, unique: str
+) -> None:
+    # A float stays a float and a whole number a whole number, whichever
+    # way its JSON is written: with a fraction, with a negative exponent,
+    # as a whole float just below the limit, or in digits only.
+    for number, speed in enumerate(SPEEDS):
+        given = _prepaid_generation(
+            f"gen-speed-{unique}-{number}", workspace_id, f"key-{unique}", tokens_completion=0,
+        )
+        given.speed_tokens_per_second = speed
+        assert store.record_prepaid_generation(given) is True
+        answered = store.get_generation(given.id)
+        assert answered is not None
+        assert type(answered.speed_tokens_per_second) is type(speed), speed
+        assert answered.speed_tokens_per_second == speed
+
+
+def test_record_prepaid_generation_concurrent_first_calls_record_once(
+    store: Store, workspace_id: str, unique: str
+) -> None:
+    generation_id = f"gen-prepaid-race-{unique}"
+    barrier = threading.Barrier(2)
+    outcomes: list[tuple[int, bool]] = []
+    errors: list[BaseException] = []
+    lock = threading.Lock()
+
+    def worker(cost: int) -> None:
+        gen = _prepaid_generation(generation_id, workspace_id, f"key-{unique}", cost=cost)
+        try:
+            barrier.wait(timeout=60)
+            recorded = store.record_prepaid_generation(gen)
+            with lock:
+                outcomes.append((cost, recorded))
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+            with lock:
+                errors.append(exc)
+
+    threads = [
+        threading.Thread(target=worker, args=(10_000,)),
+        threading.Thread(target=worker, args=(20_000,)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=120)
+        assert not thread.is_alive()
+
+    assert errors == []
+    assert sorted(recorded for _cost, recorded in outcomes) == [False, True]
+    # the stored record is the one the call that answered True carried
+    [winning_cost] = [cost for cost, recorded in outcomes if recorded]
+    loaded = store.get_generation(generation_id)
+    assert loaded is not None
+    assert loaded.total_cost_microdollars == winning_cost
+
+
+def test_record_prepaid_generation_appears_in_activity_and_usage_series(
+    store: Store, workspace_id: str, unique: str
+) -> None:
+    # Only a backend that serves Activity reads by itself can show this. The
+    # Spanner and PostgreSQL stores read Activity from ClickHouse, which the
+    # conformance run does not have: what they hand to it, the outbox row, is
+    # pinned by their own tests.
+    analytics = getattr(store, "_operational_analytics", None)
+    if analytics is not None and not hasattr(analytics, "activity_generations"):
+        pytest.skip("this backend's conformance reader does not serve Activity")
+    try:
+        store.activity_events(workspace_id, limit=1)
+    except NotImplementedError:
+        pytest.skip("backend does not serve Activity without ClickHouse")
+
+    generation_id = f"gen-prepaid-activity-{unique}"
+    gen = _prepaid_generation(
+        generation_id,
+        workspace_id,
+        f"key-{unique}",
+        cost=18_000,
+    )
+    assert store.record_prepaid_generation(gen) is True
+    assert store.record_prepaid_generation(gen) is False
+
+    events = store.activity_events(workspace_id, limit=10)
+    matching_events = [row for row in events if row["id"] == generation_id]
+    assert len(matching_events) == 1
+    assert matching_events[0]["provider_name"] == "Pool"
+    assert matching_events[0]["cost_microdollars"] == 18_000
+
+    grouped = store.activity(workspace_id)
+    assert len(grouped) == 1
+    assert grouped[0]["requests"] == 1
+    assert grouped[0]["usage_microdollars"] == 18_000
+    assert grouped[0]["byok_usage_inference_microdollars"] == 0
+    assert grouped[0]["provider_name"] == "Pool"
+
+    series = store.usage_series(workspace_id, window_minutes=1440, granularity="day")
+    assert sum(bucket["requests"] for bucket in series["buckets"]) == 1
+    assert sum(bucket["cost_micro"] for bucket in series["buckets"]) == 18_000
+    assert sum(bucket["byok_micro"] for bucket in series["buckets"]) == 0
+
+
+def test_record_prepaid_generation_ignores_caller_dict_tricks(
+    store: Store, workspace_id: str, unique: str,
+) -> None:
+    key_hash = f"key-{unique}"
+    created_at = "2026-08-01T12:00:00Z"
+
+    # (a) changed copy
+    id_a = f"gen-prepaid-changed-copy-{unique}"
+    pristine_a = _prepaid_generation(id_a, workspace_id, key_hash, created_at=created_at)
+    given_a = with_changed_copy_dict(
+        _prepaid_generation(id_a, workspace_id, key_hash, created_at=created_at)
+    )
+    assert store.record_prepaid_generation(given_a) is True
+    assert_same_record(store.get_generation(id_a), pristine_a)
+    assert store.record_prepaid_generation(given_a) is False
+    assert_same_record(store.get_generation(id_a), pristine_a)
+
+    # (b) hidden value
+    id_b = f"gen-prepaid-hidden-value-{unique}"
+    given_b = with_hidden_bad_model(
+        _prepaid_generation(id_b, workspace_id, key_hash, created_at=created_at)
+    )
+    with pytest.raises(ValueError, match="^prepaid_generation_value_type_not_allowed$"):
+        store.record_prepaid_generation(given_b)
+    assert store.get_generation(id_b) is None
+
+    # (c) renamed key
+    id_c = f"gen-prepaid-renamed-key-{unique}"
+    pristine_c = _prepaid_generation(id_c, workspace_id, key_hash, created_at=created_at)
+    given_c = with_renamed_model_key(
+        _prepaid_generation(id_c, workspace_id, key_hash, created_at=created_at)
+    )
+    assert store.record_prepaid_generation(given_c) is True
+    loaded_c = store.get_generation(id_c)
+    assert_same_record(loaded_c, pristine_c)
+    assert loaded_c is not None and all(type(key) is str for key in vars(loaded_c))
+    assert store.record_prepaid_generation(given_c) is False
+    assert_same_record(store.get_generation(id_c), pristine_c)
+
+    # (d) a field whose read raises, whatever it raises
+    id_d = f"gen-prepaid-unreadable-{unique}"
+    given_d = with_unreadable_model(
+        _prepaid_generation(id_d, workspace_id, key_hash, created_at=created_at)
+    )
+    with pytest.raises(ValueError, match="^prepaid_generation_must_be_a_plain_record$"):
+        store.record_prepaid_generation(given_d)
+    assert store.get_generation(id_d) is None
+
+    # (e) tags whose keys raise when the mapping is copied
+    id_e = f"gen-prepaid-raising-tags-{unique}"
+    given_e = with_tags_that_raise_when_copied(
+        _prepaid_generation(id_e, workspace_id, key_hash, created_at=created_at)
+    )
+    with pytest.raises(ValueError, match="^prepaid_generation_nested_values_not_allowed$"):
+        store.record_prepaid_generation(given_e)
+    assert store.get_generation(id_e) is None
+
+
+def test_record_prepaid_generation_reads_caller_object_once_per_field(
+    store: Store, workspace_id: str, unique: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    all_fields = tuple(field.name for field in dataclasses.fields(Generation))
+    expected_counts = {name: 1 for name in all_fields}
+    gen_id = f"gen-prepaid-read-once-{unique}"
+    given = _prepaid_generation(
+        gen_id, workspace_id, f"key-{unique}", created_at="2026-08-01T12:00:00Z",
+    )
+    given.app_categories = ["coding"]
+    given.tags = {"env": "prod"}
+    pristine = copy.deepcopy(given)
+    replay = copy.deepcopy(given)
+    replay.model = "openai/gpt-5.4-nano"
+    # every field set, and every field that may be empty left empty: a
+    # second read made only for one kind of value shows on one of them
+    widest = widest_prepaid_generation(
+        (f"gen-read-once-widest-{unique}-" + "x" * 128)[:128], workspace_id,
+    )
+    narrowest = narrowest_prepaid_generation(
+        f"gen-read-once-narrowest-{unique}", workspace_id,
+    )
+
+    for target, expected_result in (
+        (given, True), (replay, False), (widest, True), (narrowest, True), (widest, False),
+    ):
+        counts: dict[str, int] = {}
+
+        def counting(
+            self: object,
+            name: str,
+            *,
+            _target: object = target,
+            _counts: dict[str, int] = counts,
+        ) -> Any:
+            if self is _target:
+                _counts[name] = _counts.get(name, 0) + 1
+            return object.__getattribute__(self, name)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Generation, "__getattribute__", counting, raising=False)
+            assert store.record_prepaid_generation(target) is expected_result
+        assert counts == expected_counts
+
+    assert_same_record(store.get_generation(gen_id), pristine)
+
+
+def test_record_prepaid_generation_isolates_stored_record_from_caller_mutation(
+    store: Store, workspace_id: str, unique: str,
+) -> None:
+    gen_id = f"gen-prepaid-isolated-{unique}"
+    given = _prepaid_generation(
+        gen_id, workspace_id, f"key-{unique}", created_at="2026-08-01T12:00:00Z",
+    )
+    given.app_categories = ["coding"]
+    given.tags = {"env": "prod"}
+    pristine = copy.deepcopy(given)
+
+    assert store.record_prepaid_generation(given) is True
+
+    given.app_categories.append("mutated")
+    given.tags["added"] = "yes"
+    given.tags["env"] = "mutated"
+    given.model = "mutated/model"
+    given.total_cost_microdollars = 999_999
+
+    assert_same_record(store.get_generation(gen_id), pristine)
+
+
+def test_list_provider_access_for_provider(store: Store, unique: str) -> None:
+    user_a = store.ensure_user(
+        f"prov-a-{unique}", f"prov-a-{unique}@example.com", trial_credit_microdollars=0
+    )
+    user_b = store.ensure_user(
+        f"prov-b-{unique}", f"prov-b-{unique}@example.com", trial_credit_microdollars=0
+    )
+    user_c = store.ensure_user(
+        f"prov-c-{unique}", f"prov-c-{unique}@example.com", trial_credit_microdollars=0
+    )
+    first, second = sorted((user_a, user_b), key=lambda user: user.id)
+
+    # Use '_' in the primary slug and a matching character in the other slug so
+    # any SQL LIKE-based filter would leak the other provider's grant.
+    provider = f"acme_one-{unique}"
+    other_provider = f"acmexone-{unique}"
+
+    # Grant the higher user_id first so ordering by user_id is distinct from insertion order.
+    second_grant = store.grant_provider_access(second.id, provider, role="admin")
+    first_grant = store.grant_provider_access(first.id, provider, role="viewer")
+    store.grant_provider_access(user_c.id, other_provider, role="admin")
+
+    listed = store.list_provider_access_for_provider(provider)
+    assert listed == [first_grant, second_grant]
+    assert [grant.role for grant in listed] == ["viewer", "admin"]
+
+    assert store.list_provider_access_for_provider(provider.upper()) == [first_grant, second_grant]
+    assert store.list_provider_access_for_provider(f"  {provider.upper()}  ") == [
+        first_grant,
+        second_grant,
+    ]
+
+    assert store.revoke_provider_access(first.id, provider) is True
+    assert store.list_provider_access_for_provider(provider) == [second_grant]
+
+    assert store.list_provider_access_for_provider(f"nobody-{unique}") == []
+
+    with pytest.raises(ValueError):
+        store.list_provider_access_for_provider("a/b")
+
+    tail_user = store.ensure_user(
+        f"prov-tail-{unique}", f"prov-tail-{unique}@example.com", trial_credit_microdollars=0
+    )
+    longer_user = store.ensure_user(
+        f"prov-longer-{unique}", f"prov-longer-{unique}@example.com", trial_credit_microdollars=0
+    )
+    tail_provider = f"ai-{unique}"
+    longer_provider = f"open-ai-{unique}"
+    assert longer_provider.endswith(tail_provider)
+    tail_grant = store.grant_provider_access(tail_user.id, tail_provider, role="viewer")
+    longer_grant = store.grant_provider_access(longer_user.id, longer_provider, role="admin")
+    assert store.list_provider_access_for_provider(tail_provider) == [tail_grant]
+    assert store.list_provider_access_for_provider(longer_provider) == [longer_grant]

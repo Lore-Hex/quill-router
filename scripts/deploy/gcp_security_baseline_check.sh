@@ -105,7 +105,7 @@ else
     *)  drift "auditConfigs = $TYPES (want ADMIN_READ)" ;;
   esac
   # Spanner DATA_READ (infra/spanner_audit.tf, INC-2026-003 corrective action
-  # 6) is one of the two service-level configs (Secret Manager's is below),
+  # 6) is one of the service-level configs (the others are below),
   # and its serving-fleet exemption list is the one allowed exemption. allServices DATA_READ above stays a regression:
   # this config records operators, CI, the vendor and tr-clickhouse, not the
   # metering reads that made the allServices version cost ~$236/month.
@@ -139,8 +139,16 @@ else
   else
     ok "IAM reads recorded (iam DATA_READ)"
   fi
+  # Cloud KMS DATA_READ (infra/kms_audit.tf) records every use of a key
+  # (Decrypt, Encrypt), for every caller.
+  KMS_TYPES="$(jq -r '[.auditConfigs[]? | select(.service=="cloudkms.googleapis.com") | .auditLogConfigs[].logType] | sort | join(",")' <<<"$POLICY")"
+  if [ "$KMS_TYPES" != "DATA_READ" ]; then
+    drift "cloudkms.googleapis.com auditConfigs = '${KMS_TYPES}' (want DATA_READ; infra/kms_audit.tf)"
+  else
+    ok "key uses recorded (cloudkms DATA_READ)"
+  fi
   OTHER_EXEMPT="$(jq -r '[.auditConfigs[]? | select(.service!="spanner.googleapis.com") | .auditLogConfigs[]?.exemptedMembers[]?] | length' <<<"$POLICY")"
-  OTHER_SERVICES="$(jq -r '[.auditConfigs[]? | .service | select(.!="allServices" and .!="spanner.googleapis.com" and .!="secretmanager.googleapis.com" and .!="iam.googleapis.com")] | join(",")' <<<"$POLICY")"
+  OTHER_SERVICES="$(jq -r '[.auditConfigs[]? | .service | select(.!="allServices" and .!="spanner.googleapis.com" and .!="secretmanager.googleapis.com" and .!="iam.googleapis.com" and .!="cloudkms.googleapis.com")] | join(",")' <<<"$POLICY")"
   [ "$OTHER_EXEMPT" = "0" ] \
     && ok "no audit exemptions outside spanner DATA_READ" \
     || drift "an auditLogConfig outside spanner DATA_READ has exemptedMembers — some principal is exempt from audit logging"

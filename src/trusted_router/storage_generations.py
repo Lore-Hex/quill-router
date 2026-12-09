@@ -11,6 +11,7 @@ import datetime as dt
 import threading
 from typing import Any, Protocol
 
+from trusted_router.prepaid_usage import checked_prepaid_generation
 from trusted_router.storage_activity import (
     ActivityResult,
     filter_generations,
@@ -60,11 +61,29 @@ class InMemoryGenerations:
             self.generations[generation.id] = generation
             if generation.app != "TrustedRouter Synthetic":
                 self.provider_benchmarks.append(ProviderBenchmarkSample.from_generation(generation))
+        external = generation.rampart_byok_reference_microdollars
+        if external is not None:
+            self._add_usage_to_key(generation.key_hash, external, is_byok=True)
         self._add_usage_to_key(
             generation.key_hash,
             generation.total_cost_microdollars,
-            is_byok=_is_byok(generation.usage_type),
+            is_byok=external is None and _is_byok(generation.usage_type),
         )
+
+    def record_prepaid(self, generation: Generation) -> bool:
+        """``Store.record_prepaid_generation`` in memory.
+
+        Keeps the fresh record returned by ``checked_prepaid_generation``,
+        once. Unlike ``add`` it charges no key and records no benchmark
+        sample.
+        """
+        # From here on generation is the fresh record; the caller's object is out of reach.
+        generation = checked_prepaid_generation(generation)
+        with self._lock:
+            if generation.id in self.generations:
+                return False
+            self.generations[generation.id] = generation
+            return True
 
     def record_benchmark(self, sample: ProviderBenchmarkSample) -> None:
         with self._lock:

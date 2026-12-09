@@ -296,6 +296,10 @@ def settings_facts(
         # fast-admission-e2-strict-keys.md section 5), for the same reason.
         **({} if settings.fastpath_pilot_strict_keys == "off"
            else {"fastpath_pilot_strict_keys": settings.fastpath_pilot_strict_keys}),
+        # Optional, published only when not off (docs/design/
+        # fast-admission-e2-soft-caps.md section 5), for the same reason.
+        **({} if settings.fastpath_pilot_soft_caps == "off"
+           else {"fastpath_pilot_soft_caps": settings.fastpath_pilot_soft_caps}),
         # Optional, published only when the edge may decide streams
         # (docs/design/fast-admission-streams.md section 5.4): its own switch,
         # the pilot's, and snapshot booking, which the lease always does, all

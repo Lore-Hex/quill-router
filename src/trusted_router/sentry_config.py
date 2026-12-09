@@ -74,6 +74,8 @@ SENSITIVE_STRING_FRAGMENTS: tuple[str, ...] = (
     "hixtube_api_key",
     "muna_api_key",
     "negbeta_api_key",
+    "lyber_api_key",
+    "doubleword_api_key",
     "privatemode_api_key",
     "confidential_ai_api_key",
     "cohere_api_key",
@@ -218,6 +220,7 @@ def init_sentry(settings: Settings) -> None:
     import sentry_sdk
     from sentry_sdk.integrations.fastapi import FastApiIntegration
     from sentry_sdk.integrations.logging import LoggingIntegration
+    from sentry_sdk.integrations.modules import ModulesIntegration
     from sentry_sdk.integrations.starlette import StarletteIntegration
 
     sentry_sdk.init(
@@ -252,6 +255,15 @@ def init_sentry(settings: Settings) -> None:
                 failed_request_status_codes=SENTRY_FAILED_REQUEST_STATUS_CODES,
             ),
         ],
+        # The SDK's default modules integration lists every installed
+        # distribution on the first event it processes. It reads each one's
+        # METADATA file on whichever thread builds the event, before
+        # before_send can drop it. For a request Starlette reports, a public
+        # wrong-method request included, that thread is the event loop. On a
+        # fresh instance those reads have stopped the loop for seconds, long
+        # enough for the stall sampler to fire. The release names the build
+        # and uv.lock its packages, so the list is not worth a stalled loop.
+        disabled_integrations=[ModulesIntegration()],
         # cast over Sentry's TypedDict event/log signatures — the scrubbers
         # operate on whatever shape Sentry hands them, and we don't want to
         # depend on private TypedDict imports to stay in sync.

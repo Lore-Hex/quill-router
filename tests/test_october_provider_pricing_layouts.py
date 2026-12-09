@@ -65,6 +65,30 @@ def test_recraft_conflicting_duplicate_prices_are_rejected():
         recraft._parse_pricing(html + html.replace("$0.035", "$0.05"))
 
 
+def test_recraft_family_tables_preserve_old_prices_and_price_flash_v2():
+    current = (FIXTURES / "recraft_family_tables.html").read_text()
+    previous = (FIXTURES / "recraft_raster_columns.html").read_text()
+    assert recraft._parse_pricing(current) == {**recraft._parse_pricing(previous), "recraft/recraft-v4.1-flash-v2": 7_000}
+
+
+@pytest.mark.parametrize("before,after", [
+    ("Price per image.", "Price per request."),
+    ("$1 = 1,000 units.", "$1 = 500 units."),
+    ("<th>Price</th>", "<th>Price per second</th>"),
+    ("$0.035", "$0.035 per second"),
+    ("$0.035", "EUR 0.035"),
+    ("<td>35</td>", "<td>350</td>"),
+    ("$0.035", "$0.0350001"),
+    ("V4.1 Utility Pro</td>", "V4.1 Utility Pro Vector</td>"),
+    ("V4.1 Flash V2</td>", "V4.1 Pro</td>"),
+    ("<h3>Recraft V3</h3>", "<h3>Recraft V2</h3>"),
+])
+def test_recraft_family_tables_fail_closed_on_ambiguous_evidence(before, after):
+    html = (FIXTURES / "recraft_family_tables.html").read_text()
+    with pytest.raises(RuntimeError):
+        recraft._parse_pricing(html.replace(before, after))
+
+
 DO_ROW = "| Z.ai | [GLM-5.2](https://huggingface.co/zai-org/GLM-5.2) | USD per 1 million tokens. Standard, All prompts: Input $1.40; Output $4.40; Cache read $0.21. |"
 
 

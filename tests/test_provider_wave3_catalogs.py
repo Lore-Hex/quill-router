@@ -170,6 +170,12 @@ def test_wave3_manifests_publish_only_canaried_priced_chat_routes() -> None:
                     assert row.get("missing_since")
                 continue
             assert row["input_token_price_per_m"] > 0
+            if module is upstage and row["id"] in upstage.SOLAR_DECISIONS:
+                assert row["model_type"] == "decision"
+                assert row["endpoints"] == ["decide"]
+                assert row["upstream_id"] == row["id"].removeprefix("upstage/")
+                assert row["output_token_price_per_m"] == 0
+                continue
             assert row["output_token_price_per_m"] > 0
 
 
@@ -332,6 +338,7 @@ def test_reka_uses_model_api_rates_without_the_retired_html_table(
             {"id": "reka-edge-2603", "context_length": 16384, "pricing": {
                 "prompt": "0.0000001", "completion": "0.0000001", "input_cache_read": "0",
             }},
+            {"id": "reka-flash-3", "pricing": {"prompt": "0.0000001", "completion": "0.0000002"}},
             # Unreviewed native names must not acquire a guessed model identity.
             {"id": "unknown-family", "pricing": {"prompt": "0.1", "completion": "0.2"}},
         ]},
@@ -339,7 +346,10 @@ def test_reka_uses_model_api_rates_without_the_retired_html_table(
     monkeypatch.setattr(_direct_openai, "models_requiring_canary", lambda *_args: set())
     monkeypatch.setattr(reka, "fetch_html", lambda _url: "# Current rates\nRead GET /v1/models.")
     result = reka.fetch()
-    assert set(result.prices) == {"reka/reka-edge-2603"}
+    assert set(result.prices) == {"reka/reka-edge-2603", "rekaai/reka-flash-3"}
+    assert result.prices["rekaai/reka-flash-3"] == ModelPrice(100_000, 200_000)
+    assert reka.CATALOG.spec.canary_require_visible_content
+    assert reka.CATALOG.spec.canary_require_usage
     assert result.prices["reka/reka-edge-2603"] == ModelPrice(
         100_000, 100_000, prompt_cached_micro_per_m=0,
     )

@@ -115,7 +115,7 @@
         ? "View rewards" : "Earn API credit for a follow";
     }
     openers.forEach((button) => { button.hidden = !(state.eligible && state.enabled); });
-    if (!state.enabled && dialog.open) dialog.close();
+    if ((!state.eligible || !state.enabled) && dialog.open) dialog.close();
     if (!state.eligible) {
       list.replaceChildren();
       notice.hidden = false;
@@ -237,9 +237,17 @@
     dialog.querySelector("h2").focus();
   }
   function canAutoOpen() {
-    return !document.querySelector("[data-key-onboarding]") && !document.querySelector("dialog[open]");
+    return document.visibilityState === "visible"
+      && !document.querySelector("[data-key-onboarding]") && !document.querySelector("dialog[open]");
   }
-  async function refresh(auto = false) {
+  const checkout = location.pathname === "/console/credits"
+    ? new URLSearchParams(location.search).get("checkout") : null;
+  let checkCheckout = ["success", "processing", "paypal_pending"].includes(checkout);
+  let reservedOffer = false;
+  // Recheck at roughly 2, 5 and 10 seconds while the first top-up settles.
+  const retryDelays = [2000, 3000, 5000];
+  let retryTimer = null;
+  async function refresh() {
     if (refreshing) { refreshAgain = true; return; }
     if (pending.size) return;
     refreshing = true;
@@ -252,13 +260,29 @@
         try { await request("/dismiss", {}); } catch { /* Retain local suppression for the next visit. */ }
         if (current !== generation) return;
       }
+      // An account already eligible on a pending return may have paid long ago.
+      if (!state && next.eligible && checkout !== "success") checkCheckout = false;
       render(next);
-      if (auto && state.eligible && state.enabled && state.first_call_complete && !state.dismissed
-          && canAutoOpen()) {
+      if (!canAutoOpen()) return;
+      if (!state.enabled || state.dismissed) checkCheckout = false;
+      if (checkCheckout && state.eligible) {
         const shown = await request("/shown", {});
         if (current !== generation) return;
         render(shown);
-        if (shown.show_now && canAutoOpen()) open();
+        checkCheckout = false;
+        reservedOffer = shown.show_now;
+      } else if (checkCheckout && retryTimer === null) {
+        const delay = retryDelays.shift();
+        if (delay === undefined) return; // A later focus can still see a delayed first top-up.
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          if (checkCheckout && document.visibilityState === "visible") refresh();
+        }, delay);
+      }
+      // The server reserves the offer once. A tab switch during /shown can delay display.
+      if (reservedOffer && state.eligible && state.enabled && !locallyDismissed && canAutoOpen()) {
+        reservedOffer = false;
+        open("credits");
       }
     } catch { /* Optional offer must not block the console or key setup. */ }
     finally {
@@ -267,6 +291,7 @@
     }
   }
   function dismiss() {
+    reservedOffer = false;
     locallyDismissed = true;
     generation += 1; // Invalidate any automatic opening already in flight.
     try { localStorage.setItem(dismissalKey, "1"); } catch { /* Keep suppression in memory. */ }
@@ -292,6 +317,9 @@
   });
   dialog.addEventListener("cancel", (event) => { event.preventDefault(); dismiss(); });
   dialog.addEventListener("close", () => returningFocus?.focus());
-  window.addEventListener("focus", () => refresh(!dialog.open));
-  refresh(true);
+  window.addEventListener("focus", refresh);
+  document.addEventListener("visibilitychange", () => {
+    if ((checkCheckout || reservedOffer) && document.visibilityState === "visible") refresh();
+  });
+  refresh();
 })();

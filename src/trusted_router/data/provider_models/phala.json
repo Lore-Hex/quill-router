@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for Phala routes live ahead of the shared snapshot. phala/* upstream IDs select the Confidential AI tier. Upstream-author pass-through routes are separately classified and must not inherit the confidential or ZDR posture of phala/* routes.",
   "provider": "phala",
   "source": "https://inference.phala.com/v1/models",
-  "generated_at": "2026-11-27T13:06:32Z",
+  "generated_at": "2026-12-09T10:24:50Z",
   "model_count": 7,
   "models": [
     {
@@ -50,7 +50,8 @@
         "top_k",
         "top_p"
       ],
-      "provider_route_class": "standard_pass_through"
+      "provider_route_class": "standard_pass_through",
+      "routable": true
     },
     {
       "id": "moonshotai/kimi-k3",
@@ -274,8 +275,7 @@
       "input_token_price_per_m": 30000,
       "output_token_price_per_m": 30000,
       "cached_input_token_price_per_m": 10000,
-      "unserved_hold_count": 1,
-      "unserved_lifted_at": "2026-11-27T03:15:09Z"
+      "routable": true
     },
     {
       "display_name": "Phala: GLM 5.3 Uncensored",
@@ -315,8 +315,7 @@
       "input_token_price_per_m": 1400000,
       "output_token_price_per_m": 4400000,
       "cached_input_token_price_per_m": 260000,
-      "unserved_hold_count": 1,
-      "unserved_lifted_at": "2026-11-27T09:50:14Z"
+      "routable": true
     }
   ],
   "price_scale": "microdollars_per_million"

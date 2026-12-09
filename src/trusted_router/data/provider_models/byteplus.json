@@ -163,48 +163,10 @@
         "tools",
         "prompt_caching"
       ],
+      "routable": true,
       "input_token_price_per_m": 500000,
       "output_token_price_per_m": 2500000,
-      "cached_input_token_price_per_m": 100000,
-      "routable": true
-    },
-    {
-      "display_name": "dola-seedream-5-0-flash",
-      "title": "dola-seedream-5-0-flash-260915",
-      "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
-      "status": 1,
-      "id": "bytedance/dola-seedream-5-0-flash-260915",
-      "upstream_id": "dola-seedream-5-0-flash-260915",
-      "routable": false,
-      "routable_reason": "unsupported-api"
-    },
-    {
-      "display_name": "dola-seedream-5-0-pro",
-      "title": "dola-seedream-5-0-pro-260628",
-      "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
-      "status": 1,
-      "id": "bytedance/dola-seedream-5-0-pro-260628",
-      "upstream_id": "dola-seedream-5-0-pro-260628",
-      "routable": false,
-      "routable_reason": "unsupported-api"
+      "cached_input_token_price_per_m": 100000
     },
     {
       "display_name": "dreamina-seedance-2-0-mini",
@@ -949,25 +911,6 @@
       "routable_reason": "unsupported-api"
     },
     {
-      "display_name": "seedream-4-5",
-      "title": "seedream-4-5-251128",
-      "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
-      "status": 1,
-      "id": "bytedance/seedream-4-5-251128",
-      "upstream_id": "seedream-4-5-251128",
-      "routable": false,
-      "routable_reason": "unsupported-api"
-    },
-    {
       "display_name": "seedream-5-0",
       "title": "seedream-5-0-260128",
       "model_type": "chat",
@@ -1388,11 +1331,139 @@
       "upstream_id": "dreamina-seedance-2-5-flash-261115",
       "routable": false,
       "routable_reason": "unsupported-api"
+    },
+    {
+      "display_name": "glm-5-4",
+      "title": "glm-5-4-261123",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "bytedance/glm-5-4-261123",
+      "upstream_id": "glm-5-4-261123",
+      "routable": true,
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "supported_features": [
+        "streaming",
+        "tools",
+        "prompt_caching"
+      ],
+      "input_token_price_per_m": 1400000,
+      "output_token_price_per_m": 4400000,
+      "cached_input_token_price_per_m": 260000
+    },
+    {
+      "display_name": "dola-seed-audio-1-5",
+      "title": "dola-seed-audio-1-5-261128",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "bytedance/dola-seed-audio-1-5-261128",
+      "upstream_id": "dola-seed-audio-1-5-261128",
+      "routable": false,
+      "routable_reason": "unsupported-api"
+    },
+    {
+      "display_name": "seedream-4-5",
+      "title": "seedream-4-5-251128",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "bytedance-seed/seedream-4.5",
+      "upstream_id": "seedream-4-5-251128",
+      "context_length": 0,
+      "routable": true,
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "2k": 40000
+      },
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "dola-seedream-5-0-flash",
+      "title": "dola-seedream-5-0-flash-260915",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "bytedance-seed/seedream-5-0-flash",
+      "upstream_id": "dola-seedream-5-0-flash-260915",
+      "context_length": 0,
+      "routable": true,
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "2k": 18000
+      },
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "dola-seedream-5-0-pro",
+      "title": "dola-seedream-5-0-pro-260628",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "bytedance-seed/seedream-5-0-pro",
+      "upstream_id": "dola-seedream-5-0-pro-260628",
+      "context_length": 0,
+      "routable": true,
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "2k": 90000
+      },
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
     }
   ],
   "source": "https://ark.ap-southeast.bytepluses.com/api/v3/models",
   "pricing_source": "https://docs.byteplus.com/en/docs/modelark/model-pricing",
-  "generated_at": "2026-11-27T13:06:32Z",
+  "generated_at": "2026-12-09T10:24:50Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 62
+  "model_count": 64
 }

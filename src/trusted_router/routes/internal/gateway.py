@@ -23,6 +23,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import replace
 from functools import lru_cache
 from itertools import product
@@ -35,6 +36,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from trusted_router import catalog as model_catalog
+from trusted_router import design_billing, design_jobs, provider_choice
 from trusted_router import openai_service_tiers as _openai_service_tiers
 from trusted_router import provider_contracts as _provider_contracts
 from trusted_router import routing as _routing
@@ -119,6 +121,7 @@ from trusted_router.gateway_boot import (
     verify_boot_auth,
     verify_boot_signature,
 )
+from trusted_router.gateway_confidential_routes import gateway_supports_floor
 from trusted_router.gateway_timing import (
     gateway_phase,
     gateway_timing_phase,
@@ -142,12 +145,15 @@ from trusted_router.polyphemus import MODEL_ID as POLYPHEMUS_MODEL_ID
 from trusted_router.polyphemus import SELECT_ROUTE_TYPE as POLYPHEMUS_SELECT_ROUTE_TYPE
 from trusted_router.post_commit import defer_post_commit
 from trusted_router.pricing import (
+    RAMPART_FEE_BASIS_POINTS,
     SIGNED_RECEIPT_TOTAL_FEE_BASIS_POINTS,
+    rampart_charge_microdollars,
     signed_receipt_price_microdollars,
 )
 from trusted_router.provider_compat import byok_storage_provider_candidates
 from trusted_router.provider_contracts import (
     provider_model_has_private_price_tier_basis,
+    provider_model_uses_passthrough_retail_price,
 )
 from trusted_router.provider_locations import inference_location_metadata
 from trusted_router.provider_reliability import is_provider_funding_failure
@@ -270,6 +276,9 @@ from trusted_router.storage_models import (
     iso_now,
     workspace_billing_paused,
 )
+from trusted_router.storage_models import (
+    authorization_is_synthetic as _authorization_is_synthetic,
+)
 from trusted_router.synthetic.fleet import record_heartbeat
 from trusted_router.synthetic.funding import ensure_monitor_funding, monitor_lookup_hash
 from trusted_router.transcription import (
@@ -294,6 +303,7 @@ from trusted_router.web_fetch import (
     FETCH_ROUTE_TYPE,
     FETCH_UPSTREAM_COST_MICRODOLLARS,
 )
+from trusted_router.workspace_billing_gate import observe_reserve_pressure, reserve_under_pressure
 from trusted_router.workspace_origin_policy import POLICIES, eligible_candidates
 
 logger = logging.getLogger(__name__)
@@ -596,21 +606,30 @@ async def authorize_gateway(
     """
     subject = body.api_key_lookup_hash or body.api_key_hash
     assert subject is not None  # GatewayAuthorizeRequest validates one identifier.
+    observe = (
+        settings.gateway_authorize_reserve_backpressure
+        and settings.storage_backend == "spanner-clickhouse"
+    )
+    limit = settings.gateway_authorize_max_in_flight_per_key
+    narrowed = observe and limit > 2 and reserve_under_pressure(subject)
+    if narrowed:
+        limit = 2
     if not _AUTHORIZE_ADMISSION.try_acquire(
         subject,
-        limit=settings.gateway_authorize_max_in_flight_per_key,
+        limit=limit,
     ):
         logger.warning(
-            "billing.authorize_admission_limited",
+            "billing.authorize_reserve_backpressure" if narrowed else "billing.authorize_admission_limited",
             extra={
                 "request_id": getattr(request.state, "request_id", None),
                 "key_subject_fingerprint": hashlib.sha256(subject.encode("utf-8")).hexdigest()[:16],
-                "limit": settings.gateway_authorize_max_in_flight_per_key,
+                "limit": limit,
             },
         )
         raise api_error(
             429,
-            "Too many concurrent requests for this API key",
+            "Too many concurrent reserves for this API key"
+            if narrowed else "Too many concurrent requests for this API key",
             ErrorType.RATE_LIMITED,
             headers={"Retry-After": "1"},
         )
@@ -622,14 +641,15 @@ async def authorize_gateway(
             # channel. Real routed requests always provide the exact cached bytes.
             raw_body = b""
         continuation = worker_continuation() if settings.speculative_provider_shadow_enabled else None
-        return await run_in_threadpool(
-            cast(Any, _authorize_gateway_sync),  # wrapper consumes the private handoff keyword
-            request,
-            body,
-            settings,
-            raw_body,
-            **({"_shadow_continuation": continuation} if continuation is not None else {}),
-        )
+        with observe_reserve_pressure(subject) if observe else nullcontext():
+            return await run_in_threadpool(
+                cast(Any, _authorize_gateway_sync),  # wrapper consumes the private handoff keyword
+                request,
+                body,
+                settings,
+                raw_body,
+                **({"_shadow_continuation": continuation} if continuation is not None else {}),
+            )
     finally:
         _AUTHORIZE_ADMISSION.release(subject)
 
@@ -777,6 +797,7 @@ def _heartbeat_gateway_sync(
             # prompt, takes the charge clamped to the cap, which is what its
             # reap would charge either way.
             running=min(int(result.running_micro), int(result.cap_micro)),
+            trace_id=_cloud_trace_id(request),
         )
     return {
         "accepted": True,
@@ -794,13 +815,15 @@ def _forward_leased_heartbeat(
     *,
     canonical_body: bytes,
     running: int,
+    trace_id: str = "-",
 ) -> int:
     """The owner's answer to a leased heartbeat today's transaction accepted:
     its deadline in epoch milliseconds, else today's rejection, else 503 with
     Retry-After as the heartbeat kill switch answers, which the enclave
     retries within its budget and then stops the stream. A front door's
     `retry` is sent once more within the same front door budget before it
-    is a 503 (FrontDoorClient.heartbeat)."""
+    is a 503 (FrontDoorClient.heartbeat); a 503 for a `retry` to both is
+    marked with _log_heartbeat_owner_retry under the request's trace_id."""
     from trusted_router.services import fastpath_heartbeat
 
     forwarded = fastpath_heartbeat.forward(
@@ -818,11 +841,42 @@ def _forward_leased_heartbeat(
         raise _heartbeat_rejection(forwarded.reason)
     # fastpath_heartbeat.forward logged why the owner did not answer; the
     # enclave retries this 503 within its budget. It is not a Sentry error.
+    if forwarded.owner_retry:
+        _log_heartbeat_owner_retry(authorization.id, seq=int(body.seq), trace_id=trace_id)
     raise expected_api_error(
         503,
         "Stage D heartbeat owner unavailable; retry",
         ErrorType.SERVICE_UNAVAILABLE,
         headers={"Retry-After": "1"},
+    )
+
+
+def _log_heartbeat_owner_retry(authorization_id: str, *, seq: int, trace_id: str = "-") -> None:
+    """The mark of the owner-retry heartbeat 503: a leased stream's heartbeat
+    that today's transaction accepted, and whose front door answered `retry`
+    to the send and to its resend (fastpath_heartbeat.Forwarded.owner_retry).
+    The lease's owner did not take it: unreached, past its cutoff, its lease
+    not yet adopted, or its record not acknowledged within the owner wait
+    (2026-12-05: a settle-log acknowledgement of about 1.3 s, past the resend
+    too, rolled a healthy control-plane revision back). That is the owner's
+    state, not the request's content: an owner refuses a heartbeat whose
+    content it cannot take as `rejected` or `stale`, a 409, before it can
+    answer `retry`. A `retry` with no resend is not marked. The enclave
+    retries the 503 with the same bytes, which the owner takes as a replay.
+
+    The answer is the route's 503 with Retry-After, unchanged, and the
+    request log records only status and URL, so this line is what tells it
+    from the heartbeat 503s a revision can cause itself (no front door
+    client, no front door answering in the budget, a budget too short for
+    the resend, a basis that failed, the kill switch): the billing 5xx
+    deploy gate pairs it with the request log by trace_id, and excuses at
+    most a few per rollout (scripts/deploy/billing_5xx_lease_headroom.py). Its prefix,
+    "INFO <logger> billing.heartbeat_owner_retry ", and "trace=<id>" are
+    read there, so a change to either is a change to the gate. It carries no
+    key, amount or model."""
+    logger.info(
+        "billing.heartbeat_owner_retry authorization_id=%s seq=%d trace=%s",
+        _log_value(authorization_id), seq, _log_value(trace_id),
     )
 
 
@@ -1295,6 +1349,10 @@ def _authorize_gateway_sync_impl(
         route_type=body.route_type,
         idempotency_key=request_idempotency_key,
     )
+    if body.rampart_applied and (
+        body.route_type not in {"chat.completions", "responses", "messages"} or partner_mode is not None
+    ):
+        raise api_error(400, "Rampart requires a direct inference route", ErrorType.BAD_REQUEST)
 
     def prepare_live_routing() -> None:
         nonlocal route_model_id, native_retention_allowed
@@ -1337,6 +1395,17 @@ def _authorize_gateway_sync_impl(
     is_speech_request = body.route_type == "audio.speech"
     is_transcription_request = body.route_type == "audio.transcriptions"
     is_fetch_request = body.route_type == FETCH_ROUTE_TYPE
+    is_design = body.route_type == design_billing.ROUTE
+    if is_design:
+        if settings.storage_backend not in {"memory", "spanner-clickhouse"}:
+            raise api_error(400, "Design purchases are unavailable on this plane", ErrorType.MODEL_NOT_SUPPORTED)
+        if (not design_billing.purchases_enabled() or body.model != design_billing.MODEL or body.models
+            or not request_idempotency_key or not body.request_fingerprint or body.estimated_input_tokens
+            or body.output_estimate != 1 or body.service_tier or body.inference_receipt or body.rampart_applied
+            or body.additional_cost_reservation_microdollars):
+            raise api_error(400, "Invalid native design purchase", ErrorType.BAD_REQUEST)
+    elif any(canonical_model_id(name) == design_billing.MODEL for name in (route_model_id, *(body.models or []))):
+        raise api_error(400, "Juice requires POST /v1/designs", ErrorType.MODEL_NOT_SUPPORTED)
     if is_fetch_request:
         if (
             body.model != FETCH_MODEL_ID or body.models
@@ -1434,6 +1503,7 @@ def _authorize_gateway_sync_impl(
                 else _required_privacy_postures(effective_route_preferences)
             ),
             video_replay=catalog_video_request,
+            measured_privacy_pool=not catalog_video_request and effective_route_preferences.measured_privacy_pool,
             input_modalities=(
                 # Video replay uses its frozen execution envelope before live
                 # routing preferences exist, just like its privacy decision.
@@ -1588,6 +1658,8 @@ def _authorize_gateway_sync_impl(
     additional_cost_reservation = speech_quote if is_speech_request else body.additional_cost_reservation_microdollars
     if is_transcription_request:
         additional_cost_reservation = transcription_quote
+    if is_design:
+        additional_cost_reservation = design_billing.JUICE_V1.hold
 
     affinity: Affinity = "none"
 
@@ -1605,6 +1677,8 @@ def _authorize_gateway_sync_impl(
         # its prepaid routes behind every other eligible candidate.
         return ROUTING_STATE.demote_funding_held(ranked)
 
+    rampart_bps = RAMPART_FEE_BASIS_POINTS if body.rampart_applied else 0
+    receipt_fee_basis_points = SIGNED_RECEIPT_TOTAL_FEE_BASIS_POINTS if body.inference_receipt else 0
     try:
         candidate_outcome = finish_candidates(
             route_plan,
@@ -1620,6 +1694,9 @@ def _authorize_gateway_sync_impl(
             user_model_prices=None,
             partner_mode=partner_mode,
             rerank=rerank,
+            rampart_bps=rampart_bps,
+            receipt_total_bps=receipt_fee_basis_points,
+            include_byok_in_limit=api_key.include_byok_in_limit,
         )
     except NamedChainRefusal as refusal:
         if refusal.event == "filtered":
@@ -1651,10 +1728,14 @@ def _authorize_gateway_sync_impl(
     model_estimate = candidate_outcome.model_estimate
     model_reservation = candidate_outcome.model_reservation
     model_usage_type = UsageType.for_endpoint(endpoint)
+    if is_design:
+        if endpoint.id != design_billing.ENDPOINT or model_usage_type != UsageType.CREDITS:
+            raise api_error(400, "Design purchases require the fixed prepaid tariff", ErrorType.BAD_REQUEST)
+        model_estimate = model_reservation = 0
     if (is_transcription_request and not transcription_spec.token_billed) or (is_speech_request and not speech_spec.token_billed):
         # Duration/characters are not tokens. The complete frozen quote is held below.
         model_estimate = model_reservation = 0
-    has_credit_candidate = any(
+    has_credit_candidate = bool(rampart_bps) or any(
         UsageType.for_endpoint(candidate_endpoint) == UsageType.CREDITS
         for _candidate_model, candidate_endpoint in endpoint_candidates
     )
@@ -1689,10 +1770,7 @@ def _authorize_gateway_sync_impl(
             request, workspace, body.session_id, settings,
             has_existing_authorization=_has_existing_authorization,
         )
-    receipt_fee_basis_points = (
-        SIGNED_RECEIPT_TOTAL_FEE_BASIS_POINTS if body.inference_receipt else 0
-    )
-    if receipt_fee_basis_points and partner_mode is None:
+    if receipt_fee_basis_points and not rampart_bps and partner_mode is None:
         model_estimate = signed_receipt_price_microdollars(model_estimate, receipt_fee_basis_points)
         model_reservation = signed_receipt_price_microdollars(model_reservation, receipt_fee_basis_points)
     # Video candidates are either fixed-quote or output-token billed. Reserve
@@ -1723,6 +1801,8 @@ def _authorize_gateway_sync_impl(
     # Suspension stops NEW authorizations. Resolve replay first so a lost
     # response can be recovered and in-flight work can settle under frozen terms.
     app_markup_basis_points, app_owner_user_id = _oauth_app_terms_for_key(api_key)
+    if is_design and app_markup_basis_points:
+        raise api_error(400, "Design purchases do not support app markups", ErrorType.BAD_REQUEST)
     if app_markup_basis_points > 0:
         # Settle-side caps compare against this frozen hold. If authorize held
         # only the base, those caps would claw the app markup back at settle.
@@ -1735,6 +1815,7 @@ def _authorize_gateway_sync_impl(
     authorization_id = _new_gateway_authorization_id()
     standard_endpoint_pricing = (
         partner_mode is None
+        and not rampart_bps
         and additional_cost_reservation == 0
         and not native_batch_eligible
     )
@@ -1894,7 +1975,10 @@ def _authorize_gateway_sync_impl(
             if admitted is not None:
                 # Admitted under a lease, but no authorization row: give the
                 # hold back now, so it is not held until the lease drains.
-                _fastpath_release_after_failure(settings, admitted, authorization_id=authorization_id)
+                _fastpath_release_after_failure(
+                    settings, admitted, authorization_id=authorization_id,
+                    boot_kid=boot_auth.kid if boot_auth is not None else None,
+                )
 
         try:
             with gateway_phase("store_ms", after="post_commit_ms"):
@@ -1919,6 +2003,7 @@ def _authorize_gateway_sync_impl(
                     app_id=api_key.app_id,
                     app_markup_basis_points=app_markup_basis_points,
                     receipt_fee_basis_points=receipt_fee_basis_points,
+                    rampart_fee_basis_points=rampart_bps,
                     app_owner_user_id=app_owner_user_id,
                     key_usage_shards=key_usage_shards,
                     # The entity is already authenticated; a no-op reserve
@@ -2301,6 +2386,7 @@ def _authorize_gateway_sync_impl(
             app_id=api_key.app_id,
             app_markup_basis_points=app_markup_basis_points,
             receipt_fee_basis_points=receipt_fee_basis_points,
+            rampart_fee_basis_points=rampart_bps,
             app_owner_user_id=app_owner_user_id,
             custom_model_id=None,
             custom_model_revision=None,
@@ -3132,6 +3218,7 @@ def _authorization_endpoint_candidates(
     *,
     privacy_requirements: frozenset[int] = frozenset(),
     video_replay: bool = False,
+    measured_privacy_pool: bool = False,
     input_modalities: frozenset[str] = frozenset(),
 ) -> list[tuple[Model, ModelEndpoint]]:
     user_model_pair = _authorized_user_model_pair(authorization)
@@ -3167,13 +3254,13 @@ def _authorization_endpoint_candidates(
             continue
         # A replay never restores a route the request's privacy floor now
         # excludes.
-        if not all(
+        if (measured_privacy_pool and not gateway_supports_floor(endpoint, privacy_requirements)) or not all(
             endpoint_meets_privacy_requirement(endpoint, requirement)
             for requirement in privacy_requirements
         ):
             privacy_excluded = True
             continue
-        model = MODELS.get(endpoint.model_id)
+        model = _model_for_authorized_endpoint(endpoint)
         if model is None:
             continue
         if not endpoint_supports_input_modalities(endpoint, input_modalities):
@@ -3323,10 +3410,16 @@ def _gateway_authorize_response(
                     streamed=bool(async_body and async_body.stream), endpoints=[e for _, e in endpoint_candidates])
         except Exception:  # noqa: S110 - diagnostic failure cannot affect billing
             pass
+    generation_id = generation_id_for_authorization(authorization.id)
+    if not idempotent_replay and async_body is not None:
+        provider_choice.record(
+            generation_id, async_body.provider, (async_body.model_extra or {}).get("allow_fallbacks"),
+            async_body.models, endpoint.provider, len({e.provider for _, e in endpoint_candidates}),
+        )
     return {
         "data": {
             "authorization_id": authorization.id,
-            "generation_id": generation_id_for_authorization(authorization.id),
+            "generation_id": generation_id,
             "workspace_id": workspace_id,
             "api_key_hash": key_hash,
             **({"openai_safety_identifier": openai_safety_identifier} if openai_safety_identifier else {}),
@@ -3359,6 +3452,8 @@ def _gateway_authorize_response(
                 authorization.additional_cost_reservation_microdollars
             ),
             "receipt_fee_basis_points": authorization.receipt_fee_basis_points,
+            **({"rampart_fee_basis_points": authorization.rampart_fee_basis_points}
+               if authorization.rampart_fee_basis_points else {}),
             # Eligible requests bill the served endpoint's authorization-time
             # snapshot, including on retries after a catalog refresh.
             "candidate_cost_reporting": billing_pricing_snapshot(authorization) is not None,
@@ -4477,7 +4572,7 @@ def _settle_gateway_authorization(
     model = (
         user_model_pair[0]
         if user_model_pair is not None
-        else MODELS.get(selected_endpoint.model_id)
+        else _model_for_authorized_endpoint(selected_endpoint)
     )
     if model is None:
         raise api_error(500, "Authorized model is no longer configured", ErrorType.INTERNAL_ERROR)
@@ -4621,7 +4716,17 @@ def _settle_gateway_authorization(
             native_batch_eligible=authorization.native_batch_eligible,
             selected_usage_type=UsageType.for_endpoint(selected_endpoint),
         )
-    if (
+    rampart_byok_reference: int | None = None
+    if success and authorization.rampart_fee_basis_points:
+        byok = UsageType.for_endpoint(selected_endpoint).is_byok()
+        if byok:
+            rampart_byok_reference = actual_cost
+        actual_cost = rampart_charge_microdollars(
+            actual_cost, byok=byok, receipt_total_bps=authorization.receipt_fee_basis_points,
+            rampart_bps=authorization.rampart_fee_basis_points,
+            passthrough=provider_model_uses_passthrough_retail_price(selected_endpoint.provider, selected_endpoint.model_id),
+        )
+    elif (
         success
         and authorization.receipt_fee_basis_points > 0
         and UsageType.for_endpoint(selected_endpoint) == UsageType.CREDITS
@@ -4638,6 +4743,16 @@ def _settle_gateway_authorization(
         )
         actual_cost += custom_model_markup_micro
     additional_cost = body.additional_cost_microdollars
+    if authorization.model_id == design_billing.MODEL:
+        job = STORE.design_purchases().owned(design_jobs.public_id(authorization.id), authorization.workspace_id, authorization.key_hash)
+        if (not job or job.authorization_id != authorization.id or body.route_type != design_billing.ROUTE
+            or selected_endpoint.id != design_billing.ENDPOINT or additional_cost or cache_read or cache_creation
+            or body.service_tier or body.usage_estimated or job.status != ("settle_due" if success else "refund_due")
+            or (total_input, output_tokens) != (job.prompt_tokens, job.completion_tokens)):
+            raise api_error(409, "Design settlement requires a matching terminal receipt", ErrorType.CONFLICT)
+        actual_cost = job.cost
+    elif body.route_type == design_billing.ROUTE:
+        raise api_error(400, "Authorization is not for a design purchase", ErrorType.BAD_REQUEST)
     fetch_operator_cost = (
         billing_snapshot.get("fetch_upstream_cost_microdollars")
         if authorization.model_id == FETCH_MODEL_ID and billing_snapshot is not None else None
@@ -4833,6 +4948,7 @@ def _settle_gateway_authorization(
             app_markup_microdollars=app_markup_micro,
             custom_model_markup_microdollars=custom_model_markup_micro,
             operator_cost_microdollars=operator_cost,
+            rampart_byok_reference_microdollars=rampart_byok_reference,
         )
         generation_id = generation.id
 
@@ -4898,7 +5014,7 @@ def _settle_gateway_authorization(
         settings.service_surface == "internal"
         and success
         and is_customer_billing_event
-        and selected_usage_type == UsageType.CREDITS
+        and (selected_usage_type == UsageType.CREDITS or rampart_byok_reference is not None)
     )
     refill_attached = not refill_required
     # A refund's provider-error benchmark is pure computation; build it before
@@ -4920,6 +5036,8 @@ def _settle_gateway_authorization(
     if settings.settle_outbox_enabled:
         try:
             frozen_settle_body = _settle_repair_metadata(settle_body)
+            if rampart_byok_reference is not None:
+                frozen_settle_body["rampart_byok_reference_microdollars"] = rampart_byok_reference
             if operator_cost is not None:
                 frozen_settle_body[PARTNER_OPERATOR_COST_SETTLE_FIELD] = operator_cost
             if user_model_payout is not None:
@@ -5814,16 +5932,21 @@ def _fastpath_admission(
     return admitted
 
 
-def _fastpath_release_after_failure(settings: Settings, admitted: _fastpath.Admitted, *, authorization_id: str) -> None:
+def _fastpath_release_after_failure(
+    settings: Settings, admitted: _fastpath.Admitted, *, authorization_id: str, boot_kid: str | None,
+) -> None:
     """A hold admitted under a lease whose authorization row was not
     written: refunded at once, best effort, so the hold ends now rather
     than when the lease drains. A refund that cannot be sent is logged; the
     hold then ends with the lease (docs/design/fast-admission-pilot.md)."""
+    from trusted_router.services import fastpath_settle
+
     client = _fastpath_front_door(settings)
     if client is None:
         return
     try:
-        terminal = client.refund(envelope=admitted.envelope, money={"charge": 0, "estimate": 0})
+        boot = fastpath_settle.boot_binding(boot_kid, authorization_id=authorization_id)
+        terminal = client.refund(envelope=admitted.envelope, money={"boot": boot, "charge": 0, "estimate": 0})
     except _fastpath.FrontDoorUnavailable:
         logger.error("fastpath pilot hold not released after a failed insert authorization_id=%s", authorization_id)
         return
@@ -6192,11 +6315,6 @@ def _synthetic_metadata_enabled(metadata: dict[str, Any]) -> bool:
     }
 
 
-def _authorization_is_synthetic(authorization: Any) -> bool:
-    tags = getattr(authorization, "tags", None)
-    return isinstance(tags, dict) and tags.get("purpose") == "synthetic_monitoring"
-
-
 def _is_synthetic_settlement(
     body: GatewaySettleRequest,
     authorization: Any | None = None,
@@ -6409,6 +6527,24 @@ def _select_authorized_endpoint(
     return default_endpoint_for_model(model) if model is not None else None
 
 
+_PRE_RENAME_ERGO_ENDPOINTS = {
+    f"amazon-fmr/ergo@{suffix}": f"amazon/ergo@{suffix}"
+    for suffix in ("chutes/prepaid", "chutes/byok", "io-net/prepaid")
+}
+
+
+def _model_for_authorized_endpoint(endpoint: ModelEndpoint) -> Model | None:
+    if endpoint.id == design_billing.ENDPOINT:
+        from trusted_router.catalog_registry import JUICE_MODEL
+
+        return JUICE_MODEL
+    # Keep the original receipt identity on an existing hold, without adding
+    # the old model to the catalog or minting new holds under retired IDs.
+    if endpoint.id in _PRE_RENAME_ERGO_ENDPOINTS and (model := MODELS.get("amazon/ergo")):
+        return replace(model, id=endpoint.model_id)
+    return MODELS.get(endpoint.model_id)
+
+
 def _endpoint_for_id_compat(endpoint_id: str) -> ModelEndpoint | None:
     endpoint = endpoint_for_id(endpoint_id)
     if endpoint is not None:
@@ -6419,13 +6555,21 @@ def _endpoint_for_id_compat(endpoint_id: str) -> ModelEndpoint | None:
     from trusted_router.catalog_registry import (
         CLOSED_WEIGHT_SETTLEMENT_ENDPOINTS,
         HELD_PREPAID_SETTLEMENT_ENDPOINTS,
+        JUICE_ENDPOINT,
     )
+
+    if endpoint_id == JUICE_ENDPOINT.id:
+        return JUICE_ENDPOINT
 
     held_endpoint = HELD_PREPAID_SETTLEMENT_ENDPOINTS.get(
         endpoint_id
     ) or CLOSED_WEIGHT_SETTLEMENT_ENDPOINTS.get(endpoint_id)
     if held_endpoint is not None:
         return held_endpoint
+
+    if canonical := _PRE_RENAME_ERGO_ENDPOINTS.get(endpoint_id):
+        route = endpoint_for_id(canonical)
+        return replace(route, id=endpoint_id, model_id="amazon-fmr/ergo") if route is not None else None
 
     model_id, separator, usage_suffix = endpoint_id.partition("@gemini/")
     if not separator or usage_suffix not in {"prepaid", "byok"}:

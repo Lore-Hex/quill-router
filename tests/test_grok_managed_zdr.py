@@ -105,4 +105,4 @@ def test_managed_zdr_social_cards_do_not_claim_byok_coverage(provider):
 
 def test_provider_wide_zdr_and_confidential_social_labels_are_unchanged():
     assert provider_og_facts("together").privacy == "Zero retention"
-    assert provider_og_facts("maple").privacy == "Confidential + ZDR"
+    assert provider_og_facts("maple").privacy == "Verified"

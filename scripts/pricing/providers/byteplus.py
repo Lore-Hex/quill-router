@@ -18,11 +18,14 @@ from scripts.pricing.base import (
     PriceTier,
     ProviderPricingResult,
     fetch_html,
-    fetch_json,
     validate,
+)
+from scripts.pricing.base import (
+    fetch_catalog_json as fetch_json,
 )
 from scripts.pricing.manifest import (
     apply_canary_results,
+    guard_fixed_output_prices,
     models_requiring_canary,
     write_discovered_chat_manifest,
 )
@@ -45,7 +48,13 @@ VIDEO_MODELS = {
     "dreamina-seedance-2-0-260128": "bytedance/seedance-2.0",
     "dreamina-seedance-2-0-fast-260128": "bytedance/seedance-2.0-fast",
 }
+IMAGE_MODELS = {
+    "seedream-4-5-251128": "bytedance-seed/seedream-4.5",
+    "dola-seedream-5-0-flash-260915": "bytedance-seed/seedream-5-0-flash",
+    "dola-seedream-5-0-pro-260628": "bytedance-seed/seedream-5-0-pro",
+}
 MODEL_IDS = {
+    **IMAGE_MODELS,
     **VIDEO_MODELS,
     "glm-5-3-flash-260828": "z-ai/glm-5.3-flash",
     "glm-5-2-260617": "z-ai/glm-5.2",
@@ -95,6 +104,9 @@ def _table(section: str, columns: int) -> list[list[str]]:
         if not line.startswith("|"):
             continue
         cells = [c.strip().replace("\\-", "-") for c in line.strip()[1:-1].split("|")]
+        # The December tariff wraps individual values for presentation. Never
+        # join text across an interior line break (it may be a second rate).
+        cells = [re.sub(r"^<br>([^<>]+)<br>$", r"\1", c) for c in cells]
         if cells[0].startswith("**Model") or all(c == "---" for c in cells):
             continue
         if len(cells) != columns:
@@ -334,6 +346,36 @@ def parse_prices(md: str) -> dict[str, ModelPrice]:
     return prices
 
 
+def square_image_price(md: str, native: str) -> int:
+    # Only quote text -> one 2048x2048 output. In particular, the Pro
+    # layer-decomposition tariff is not the single-image generation tariff.
+    heading = "## Image generation models"
+    header = "|Model ID |Input image |Output image |"
+    if md.count(heading) != 1:
+        raise RuntimeError("byteplus: image generation price section changed")
+    section = md.split(heading, 1)[1].split("\n## ", 1)[0]
+    if section.count(header) != 1:
+        raise RuntimeError("byteplus: image price table changed")
+    rows = [line.strip("|").split("|") for line in section.splitlines() if line.startswith(f"|`{native}` |")]
+    if len(rows) != 1 or len(rows[0]) != 3:
+        raise RuntimeError("byteplus: missing or ambiguous image price row")
+    price = rows[0][2].strip()
+    if native == "dola-seedream-5-0-pro-260628":
+        price = price.replace("\\-", "-").replace("\\>", ">")
+        generation, separator, _ = price.partition("<br><br>* Layer decomposition:")
+        if not separator:
+            raise RuntimeError("byteplus: missing independent Pro single-image price")
+        match = re.fullmatch(
+            r"\* Single-image generation:<br><br>\s*\* P ≤ 2\.61 million \(1\.5K or lower\): \$[\d.]+"
+            r"<br><br>\s*\* P > 2\.61 million \(higher than 1\.5K\): \$(\d+(?:\.\d+)?)", generation,
+        )
+    else:
+        match = re.fullmatch(r"\$(\d+(?:\.\d+)?)", price)
+    if not match or (amount := _usd(match[1])) <= 0:
+        raise RuntimeError("byteplus: unverified single-image tariff")
+    return amount
+
+
 def discover(payload: object, md: str) -> tuple[dict[str, ModelPrice], dict[str, dict[str, Any]]]:
     if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
         raise RuntimeError("byteplus: catalog data missing")
@@ -353,6 +395,11 @@ def discover(payload: object, md: str) -> tuple[dict[str, ModelPrice], dict[str,
             reason = "provider-retired"
         elif source.get("status") not in _LIVE_STATUSES:
             reason = "unknown-provider-status"
+        elif native in IMAGE_MODELS:
+            row.update(model_type="image", endpoints=["images"], input_modalities=["text"], output_modalities=["image"],
+                       context_length=0, routable=True, supported_features=["image-generation"],
+                       fixed_output_price_microdollars={"2k": square_image_price(md, native)})
+            prices[model_id] = ModelPrice(0, 0)
         elif native in VIDEO_MODELS:
             row.update(model_type="video", billing_unit="output_tokens", endpoints=["videos"], input_modalities=["text", "image"], output_modalities=["video"], context_length=0)
             row["output_token_price_per_m_by_resolution"] = video_tariffs[native]
@@ -362,8 +409,12 @@ def discover(payload: object, md: str) -> tuple[dict[str, ModelPrice], dict[str,
             else:
                 row["routable"] = True
         elif source.get("domain") in {"LLM", "VLM"}:
-            price = tariffs.get(PRICE_ALIASES.get(native, native))
-            if price is None:
+            exact = tariffs.get(native)
+            alias = tariffs.get(PRICE_ALIASES.get(native, ""))
+            price = exact or alias
+            if exact is not None and alias is not None and exact != alias:
+                reason = "conflicting-standard-price"
+            elif price is None:
                 reason = "time-dependent-pricing-unsupported" if native == "deepseek-v4-1-flash-260910" else "awaiting-price"
             else:
                 limits = source.get("token_limits", {})
@@ -418,6 +469,7 @@ def fetch() -> ProviderPricingResult:
     prices, rows = discover(fetch_json(URL, extra_headers={"Authorization": f"Bearer {key}"}), pricing_markdown(fetch_html(PRICING_URL)))
     chats = {key for key in prices if rows[key].get("model_type") == "chat"}
     needs_canary = models_requiring_canary(MANIFEST_PATH, chats)
+    needs_canary |= models_requiring_canary(MANIFEST_PATH, chats, failure_reason="conflicting-standard-price")
     if NATIVE_ROUTES_DEPLOYED:
         needs_canary |= models_requiring_canary(
             MANIFEST_PATH, chats, failure_reason="gateway-upgrade-required",
@@ -425,10 +477,12 @@ def fetch() -> ProviderPricingResult:
     checked = sorted(needs_canary)
     def probe(model_id: str) -> bool:
         return probe_openai_chat(base_url=BASE_URL, api_key=key, model=rows[model_id]["upstream_id"],
-                                 max_tokens=512, expected_content="PONG", prompt="Reply with exactly PONG and nothing else.")
+                                 max_tokens=512, expected_content="PONG", prompt="Reply with exactly PONG and nothing else.",
+                                 require_model_match=True, require_usage=True, require_visible_content=True)
     with ThreadPoolExecutor(max_workers=3) as pool:
         healthy = {model_id for model_id, passed in zip(checked, pool.map(probe, checked), strict=True) if passed}
     apply_canary_results(rows, checked_model_ids=checked, healthy_model_ids=healthy)
+    guard_fixed_output_prices(MANIFEST_PATH, rows)
     UPSTREAM_ID_MAP.update({model_id: row["upstream_id"] for model_id, row in rows.items()})
     _DISCOVERED_ROWS = rows
     return ProviderPricingResult(slug=SLUG, prices=prices, source="api", fetched_url=PRICING_URL,

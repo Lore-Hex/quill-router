@@ -1,13 +1,17 @@
 # Streams on the fast-path lease
 
-Status: design, no code. Amends [`fast-admission-pilot.md`](fast-admission-pilot.md)
+Status: built and on. Python's leased path takes streams since gate P
+(2026-11-01, `TR_FASTPATH_PILOT_STREAMS`), the Go edge decides them since
+gate E (2026-11-02, `TR_FASTPATH_EDGE_STREAMS`), and §12's ceiling beside the
+hold is on (`TR_FASTPATH_STREAM_CEILING`); each heartbeat still reaches
+Python, which forwards a leased stream's to its front door. Amends [`fast-admission-pilot.md`](fast-admission-pilot.md)
 and [`fast-admission-e2-decide.md`](fast-admission-e2-decide.md) §3 and §5
 ("The two figures", "Streams"), which keep every streaming authorize out of
 the lease cohort (Python `pilot_reason` "stream", Go `body.stream`). This
 document says why that exclusion no longer has its stated cause, what still
 keeps streams out, what Python and Go must change, how money stays bounded,
 how parity is measured, and in what order it ships. Nothing here changes a
-decision until §10's increment 4, behind a setting that is off.
+decision until §10's increment 4, behind a setting that was off until gate P.
 
 Line citations are against quill-router `origin/main` at `c06417b7f` and
 quill-cloud-proxy `origin/main` at `bb69aa0c` (prefixed `qcp:`, paths from
@@ -295,7 +299,7 @@ reasons from its closed set.
 | accepted | `deadline_passed` | 409 `already_terminal` (§11 item 4) |
 | accepted | `rejected` | 409 `out_of_cohort`, logged as `fastpath.heartbeat_divergence` |
 | accepted | `invalid` | 409 `out_of_cohort`, logged and alerted: the envelope's seal failed |
-| accepted | `retry` twice (below), or no answer in the budget | 503 `Retry-After: 1`, as the kill switch answers |
+| accepted | `retry` twice (below), or no answer in the budget | 503 `Retry-After: 1`, as the kill switch answers; a `retry` to the send and to its resend is marked `billing.heartbeat_owner_retry ... trace=<id>`, which the billing 5xx deploy gate pairs with the 503 and excuses, at most three per region in a rollout (2026-12-05); a `retry` with no resend, or no answer, is unmarked and counts |
 
 A `retry` is sent once more, the same bytes, within what remains of the
 same budget (§4.7), no sooner than 0.25 s after the first send and not with

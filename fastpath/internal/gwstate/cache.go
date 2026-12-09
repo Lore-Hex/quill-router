@@ -110,8 +110,8 @@ const (
 	// lookup hash: its first lookup since the process started, or since the
 	// cache forgot dropping it (it remembers the last Size it dropped).
 	MissNew = "cold.new"
-	// MissEvicted: dropped by Evict or EvictWorkspace, Python's refusal of
-	// the key, or of a key of its workspace.
+	// MissEvicted: dropped by Evict, EvictKey or EvictWorkspace, Python's
+	// refusal of the key, or of a key of its workspace.
 	MissEvicted = "cold.evicted"
 	// MissDisplaced: dropped by the size bound.
 	MissDisplaced = "cold.displaced"
@@ -162,8 +162,8 @@ type Read struct {
 	// Credit is the status of the key's workspace's credit entry; unless
 	// Cold or Unneeded, CreditRows is whether the workspace has complete
 	// credit rows (false: store.ErrCreditRowsIncomplete, which a grant
-	// refuses), CreditState what they say, and CreditReadAt when the read
-	// began.
+	// refuses), CreditState what they say, and CreditReadAt when the read,
+	// a strong one, began: every debt mark committed by then is in them.
 	Credit       Status
 	CreditRows   bool
 	CreditState  store.CreditState
@@ -203,9 +203,9 @@ type Counters struct {
 	// filled for every read being busy, Voided the reads whose answer an
 	// eviction made while they ran discarded.
 	Reads, ReadFailures, ReadTimeouts, Dropped, Voided int64
-	// Evictions by Evict and EvictWorkspace; Displaced the keys the size
-	// bound dropped; Unrefreshed the reads a refresh pass gave up when its
-	// context ended.
+	// Evictions by Evict, EvictKey and EvictWorkspace; Displaced the keys
+	// the size bound dropped; Unrefreshed the reads a refresh pass gave up
+	// when its context ended.
 	Evictions, Displaced, Unrefreshed int64
 }
 
@@ -221,9 +221,10 @@ type Counters struct {
 // is usable only if read within MaxAge of the request's instant.
 //
 // Python's 401, 402 or 403 for a key, or its pause 503, says the facts held
-// may be behind the store's: the edge calls Evict, or EvictWorkspace, and a
-// read already running when it does is discarded, as it may have read
-// before the change Python saw.
+// may be behind the store's: the edge calls Evict, or EvictWorkspace (or
+// EvictKey alone for the 402 of the key's own lifetime limit), and a read
+// already running when it does is discarded, as it may have read before the
+// change Python saw.
 type Cache struct {
 	cfg CacheConfig
 	// reads are every read's turn; refreshes the refresh's share of them.
@@ -605,19 +606,39 @@ func (c *Cache) Evict(lookupHash string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.evictions.Add(1)
+	if ws := c.evictKey(lookupHash); ws != "" {
+		c.evictWorkspace(ws)
+	}
+}
+
+// EvictKey drops what the cache holds for a lookup hash alone: Python
+// answered the key a refusal of the key's own (its 402 for the key's
+// lifetime limit) that says nothing of its workspace. The workspace's other
+// keys and its credit entry are kept; the credit entry goes only when no
+// other key held needs it, as when any key is dropped. A read of the key
+// running is discarded.
+func (c *Cache) EvictKey(lookupHash string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.evictions.Add(1)
+	c.evictKey(lookupHash)
+}
+
+// evictKey drops a lookup hash's entry and discards a read of it running,
+// and returns the workspace the facts held named ("" for none, or no entry
+// held); c.mu is held.
+func (c *Cache) evictKey(lookupHash string) string {
 	c.voidKey(lookupHash)
 	// Remembered held or not: a read of it running is discarded, so its
 	// next lookup is cold for the eviction.
 	c.remember(lookupHash, MissEvicted)
 	e := c.keys[lookupHash]
 	if e == nil {
-		return
+		return ""
 	}
 	ws := e.facts.Key.WorkspaceID
 	c.remove(e, MissEvicted)
-	if ws != "" {
-		c.evictWorkspace(ws)
-	}
+	return ws
 }
 
 // EvictWorkspace drops a workspace's credit entry and every key held whose

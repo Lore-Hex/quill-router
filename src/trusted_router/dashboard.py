@@ -11,7 +11,7 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from functools import lru_cache
 from itertools import combinations
 from pathlib import Path
@@ -79,7 +79,11 @@ from trusted_router.catalog import (
     published_context_length,
     serves_bare_chat,
 )
-from trusted_router.catalog_aliases import is_listing_alias
+from trusted_router.catalog_aliases import (
+    is_listing_alias,
+    model_display_name,
+    model_search_aliases,
+)
 from trusted_router.catalog_data import (
     AUTHORS_NAMING_NO_MAKER,
     maker_provider_slug,
@@ -96,6 +100,7 @@ from trusted_router.competitor_comparisons import (
     VERIFIED_ON as COMPETITOR_COMPARISONS_VERIFIED_ON,
 )
 from trusted_router.config import Settings
+from trusted_router.content import token_index as _token_index
 from trusted_router.content.blog import (
     FEATURED_SLUGS,
     BlogPost,
@@ -113,6 +118,7 @@ from trusted_router.content.legal import (
 )
 from trusted_router.content.token_index import token_index_context
 from trusted_router.content_handling import CONTENT_HANDLING_CLAIM, VENDOR_EXCLUSION_CLAIM
+from trusted_router.decision_model_page import decide_page_context
 from trusted_router.domains import canonical_public_url
 from trusted_router.fortanix_launch import COMPARISON_MODEL_ID as LAUNCH_OFFER_BASE_MODEL_ID
 from trusted_router.fortanix_launch import MODEL_ID as LAUNCH_OFFER_MODEL_ID
@@ -160,17 +166,28 @@ from trusted_router.provider_locations import (
     provider_model_locations,
 )
 from trusted_router.provider_precision import endpoint_precision_metadata
+from trusted_router.public_model_history import (
+    HISTORY_PAGES,
+    SEARCH_VISIBLE_PAIRS,
+    model_history,
+    reviewed_history_pair,
+    visible_history_pairs,
+)
 from trusted_router.public_price_tiers import public_token_price_tiers
 from trusted_router.routing_candidates import cheap_candidate_models
 from trusted_router.seo_catalog import seo_catalog_evidence
 from trusted_router.seo_meta import (
+    SEO_DESCRIPTION_MAX_LENGTH,
     SEO_TITLE_MAX_LENGTH,
+    fit_seo_description,
     provider_link_rel,
     seo_meta_description,
     seo_title,
 )
 from trusted_router.speech import SPEECH_MODELS, speech_metadata
 from trusted_router.storage_models import BedrockGroupBuyPledge
+from trusted_router.token_auction import GRADE_INDEX_CODES
+from trusted_router.token_auction.pricing import price_at
 from trusted_router.transcription import TRANSCRIPTION_MODELS, transcription_metadata
 from trusted_router.web_fetch import FETCH_MODEL_ID, fetch_metadata, fetch_price_label
 
@@ -212,7 +229,14 @@ _MODEL_DISCOVERY_PRIORITY_INDEX = {
     model_id: index for index, model_id in enumerate(MODEL_DISCOVERY_PRIORITY)
 }
 SEO_CORE_PATHS: tuple[str, ...] = (
+    "/claude-vs-chatgpt",
+    "/gpt-vs-gemini",
+    "/gemini-vs-claude",
+    "/best-llm-for-coding",
+    "/coding-agent-api-keys",
+
     "/abliterated-deepseek",
+    "/uncensored-ai-models",
     "/azure-openai-alternative",
     "/deepseek-api-privacy",
     "/glm-5-api",
@@ -270,6 +294,9 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     "/docs/opencode",
     "/docs/claude-code",
     "/docs/opencode-deepseek",
+    "/docs/deepseek-harness",
+    "/docs/gomodel",
+    "/docs/agentrun",
     "/docs/cut-llm-api-costs",
     "/llm-gateway-pricing",
     "/terms",
@@ -827,7 +854,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     "spend-controls": PublicPage(
         template="public/spend_controls_landing.html",
         title="Programmable LLM API Spend Controls & Budgets",
-        description="Set programmable daily, weekly, monthly and lifetime API key budgets. Include in-flight cost estimates with opt-in strict admission; final charges can exceed estimates.",
+        description="Compare programmable API key budgets in TrustedRouter, OpenRouter and LiteLLM. See reset windows and how TrustedRouter counts concurrent requests.",
     ),
     "prompt-caching": PublicPage(
         template="public/prompt_caching_landing.html",
@@ -890,12 +917,23 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
         ),
     ),
+    "uncensored-ai-models": PublicPage(
+        template="public/seo_uncensored_ai_models.html",
+        title="Uncensored & Abliterated AI Models: APIs, Prices & Privacy",
+        description="Every uncensored and abliterated AI model on one API, including DeepSeek and Abliteration. See model IDs, live prices, context length and provider privacy.",
+        faq_items=(
+            ("What is an uncensored AI model?", "An uncensored AI model is released with fewer content restrictions, so it answers requests that stock models decline. TrustedRouter lists each one by its exact model ID, with live prices and provider privacy."),
+            ("Are uncensored and abliterated models the same?", "Uncensored is the broad name. Abliterated names one method: the weights are edited to change refusal behavior. dealignai publishes its DeepSeek release under both names."),
+            ("Which uncensored model is best?", "It depends on the task. DeepSeek V4.1 Flash Uncensored is a good starting point for coding and security analysis, and Abliteration's Large models are a separate family worth comparing. One API key runs the same prompts on each."),
+            ("Does uncensored mean private or encrypted?", "Privacy is a separate choice that you control. Each model shows its privacy tier, and you can require Verified routing on any request."),
+        ),
+    ),
     "abliterated-deepseek": PublicPage(
         template="public/seo_abliterated_deepseek.html",
         title="Abliterated DeepSeek: Uncensored API for Cyberdefense",
         description=(
-            "Use abliterated (uncensored) DeepSeek for cyberdefense: SOC alert triage, "
-            "defensive code review and incident response via Maple's Confidential API."
+            "Find the DeepSeek V4.1 Flash 1017 Uncensored API model ID, compare routes, "
+            "and run a private alert-summary test with Maple’s Confidential API."
         ),
         faq_items=(
             ("Are abliterated DeepSeek and uncensored DeepSeek the same model?",
@@ -910,7 +948,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
              "No. The publisher describes a weight-level edit to refusal behavior, not a system-prompt wrapper. Evaluate the modified checkpoint separately for your own tasks; lower refusal rates do not prove better accuracy."),
             ("Which API features can I use?",
              "The current Maple integration supports text Chat Completions, streaming and non-streaming, and cached-input billing. Images, tools, structured-output schemas and BYOK are not currently advertised on this route. Check the model page for current availability and pricing."),
-            ("How do I keep the request on the Confidential route?",
+            ("How do I keep the request on the Verified route?",
              "Use provider.only=[\"maple\"], provider.allow_fallbacks=false and provider.min_privacy=\"confidential\". The request fails closed if no qualified route is available. Account and billing records are separate from prompt and output retention."),
         ),
     ),
@@ -924,11 +962,11 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         faq_items=(
             (
                 "Is the DeepSeek API safe to use?",
-                f"It depends on which endpoint you call. api.deepseek.com is the vendor's own service, and several US states have restricted it on government devices. TrustedRouter serves the same MIT-licensed V4 weights through a hardware-attested gateway, and DeepSeek's own API is one of its routes. {VENDOR_EXCLUSION_CLAIM} {CONTENT_HANDLING_CLAIM} You can verify the attestation live at any time instead of relying on a policy.",
+                f"TrustedRouter lets you run DeepSeek through an attested gateway and enforce the privacy level your application requires. {VENDOR_EXCLUSION_CLAIM} {CONTENT_HANDLING_CLAIM} Review the selected provider’s privacy posture alongside the gateway attestation.",
             ),
             (
                 "Does using DeepSeek through TrustedRouter send data to China?",
-                f"It can on Standard routing, where DeepSeek's own API is one of the V4 routes. {VENDOR_EXCLUSION_CLAIM} Zero-Data-Retention routes add a contractual guarantee that providers keep nothing. Each route's privacy tier is listed on the models page, and the gateway's attestation is checkable live.",
+                f"Open routing can include DeepSeek’s own API. {VENDOR_EXCLUSION_CLAIM} Verified is a privacy requirement, not a geographic setting. For data-residency requirements, also review the selected provider’s inference location.",
             ),
             (
                 "How do I require DeepSeek zero data retention?",
@@ -951,7 +989,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "Do my prompts go to Zhipu or z.ai?",
-                f"They can on Standard routing, where Z.AI's own API is one of the GLM routes. {VENDOR_EXCLUSION_CLAIM} Zero-Data-Retention and TEE tiers are available, and on TEE routes even the hosting provider cannot read the prompt. {CONTENT_HANDLING_CLAIM}",
+                f"They can on Open routing, where Z.AI's own API is one of the GLM routes. {VENDOR_EXCLUSION_CLAIM} Zero-Data-Retention and TEE tiers are available, and on TEE routes even the hosting provider cannot read the prompt. {CONTENT_HANDLING_CLAIM}",
             ),
             (
                 "Why does GLM answer more questions through TrustedRouter than on the vendor API?",
@@ -989,11 +1027,11 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     "chinese-ai-models-us-hosted": PublicPage(
         template="public/seo_chinese_ai_models_us_hosted.html",
         title="Qwen, GLM, Kimi & DeepSeek APIs Hosted on US Infrastructure",
-        description="Use Qwen, GLM, Kimi, and DeepSeek through US-hosted attested infrastructure. With Confidential privacy, prompts never reach the model vendor, and you can verify the gateway live.",
+        description="Use Qwen, GLM, Kimi, and DeepSeek through US-hosted attested infrastructure. With Verified privacy, prompts never reach the model vendor, and you can verify the gateway live.",
         faq_items=(
             (
                 "Do my prompts go to China when I use Qwen, GLM, or Kimi through TrustedRouter?",
-                f"They can on Standard routing, where the vendors' own APIs are among the routes. {VENDOR_EXCLUSION_CLAIM} Zero-Data-Retention and TEE tiers are available per route; on the TEE tier, end-to-end confidential compute means even the hosting provider cannot read your prompt. You can verify the gateway live through the attestation endpoint described on the security page.",
+                f"They can on Open routing, where the vendors' own APIs are among the routes. {VENDOR_EXCLUSION_CLAIM} Zero-Data-Retention and TEE tiers are available per route; on the TEE tier, end-to-end confidential compute means even the hosting provider cannot read your prompt. You can verify the gateway live through the attestation endpoint described on the security page.",
             ),
             (
                 "Is the GLM served through TrustedRouter the same model as the vendor-hosted API?",
@@ -1024,7 +1062,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "Do my prompts go to MiniMax when I use this API?",
-                f"They can on Standard routing, where MiniMax's own API is one of the M3 routes. {VENDOR_EXCLUSION_CLAIM} Zero-Data-Retention routes are available. {CONTENT_HANDLING_CLAIM} You can verify the gateway yourself: the attestation endpoint returns a JWT signed by the CPU vendor's root key, bound to your live TLS session.",
+                f"They can on Open routing, where MiniMax's own API is one of the M3 routes. {VENDOR_EXCLUSION_CLAIM} Zero-Data-Retention routes are available. {CONTENT_HANDLING_CLAIM} You can verify the gateway yourself: the attestation endpoint returns a JWT signed by the CPU vendor's root key, bound to your live TLS session.",
             ),
             (
                 "How do I switch from OpenRouter to TrustedRouter for MiniMax M3?",
@@ -1169,7 +1207,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "Can we use open-weight models like DeepSeek or Qwen without sending data to the model vendor?",
-                f"Yes. {VENDOR_EXCLUSION_CLAIM} For legal work that means access to frontier open-weight models without adding the model vendor to your disclosure chain. Standard routing can include a vendor's own API, so set the Confidential tier for matters that require it.",
+                f"Yes. {VENDOR_EXCLUSION_CLAIM} For legal work that means access to frontier open-weight models without adding the model vendor to your disclosure chain. Open routing can include a vendor's own API, so set the Verified tier for matters that require it.",
             ),
         ),
     ),
@@ -1261,7 +1299,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "Can I use DeepSeek, Kimi, or GLM in Cline without sending code to the model vendor?",
-                f"Yes. {VENDOR_EXCLUSION_CLAIM} Standard routing can include a vendor's own API, so set the Confidential tier for code that must not reach it. With it, you get the capability of the open weights while your codebase stays inside infrastructure you can verify.",
+                f"Yes. {VENDOR_EXCLUSION_CLAIM} Open routing can include a vendor's own API, so set the Verified tier for code that must not reach it. With it, you get the capability of the open weights while your codebase stays inside infrastructure you can verify.",
             ),
         ),
     ),
@@ -1444,6 +1482,81 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
         ),
     ),
+    "claude-vs-chatgpt": PublicPage(
+        template="public/seo_claude_vs_chatgpt.html",
+        title="Claude vs ChatGPT: Writing, Coding and API Choice",
+        description="Compare Claude and ChatGPT with a customer email, a coding task and a side-by-side checklist. Find the app or API model that fits your work.",
+        faq_items=(
+            (
+                "Is ChatGPT the same thing as GPT?",
+                "No. ChatGPT is an application; GPT models are also available through APIs. App tools, subscriptions and API features should be compared separately.",
+            ),
+            (
+                "Which is better for writing, Claude or ChatGPT?",
+                "Test the same brief and source material, then compare factual fidelity, tone and editing time. The better choice depends on your task, model version and workflow.",
+            ),
+        ),
+    ),
+    "gpt-vs-gemini": PublicPage(
+        template="public/seo_gpt_vs_gemini.html",
+        title="GPT vs Gemini for Everyday Use and API Work",
+        description="Compare GPT and Gemini for everyday work with a meeting recap, a document check and a multimodal task. See how app features and API costs affect your choice.",
+        faq_items=(
+            (
+                "Is GPT or Gemini better for everyday use?",
+                "Choose using your recurring tasks and the app features available in your plan. For API use, compare exact model versions and routes with a fixed task set.",
+            ),
+            (
+                "Does a Gemini or ChatGPT subscription cover TrustedRouter?",
+                "No. TrustedRouter API usage is billed from TrustedRouter credits, separately from any app subscription.",
+            ),
+        ),
+    ),
+    "gemini-vs-claude": PublicPage(
+        template="public/seo_gemini_vs_claude.html",
+        title="Gemini vs Claude: Compare Models for Your Workflow",
+        description="Compare Gemini and Claude for recordings, documents and code. Check native input support, try a transcript exercise and compare current API routes.",
+        faq_items=(
+            (
+                "Which has the biggest context window, Gemini or Claude?",
+                "Compare the context length on each model's page in the TrustedRouter catalog. Your prompt, the reply and any tool output all share that space.",
+            ),
+            (
+                "Can I compare Gemini, Claude and GPT together?",
+                "Yes. Use the same task set and separate scores for quality, latency, cost and route privacy rather than combining incompatible benchmark claims.",
+            ),
+        ),
+    ),
+    "best-llm-for-coding": PublicPage(
+        template="public/seo_best_llm_for_coding.html",
+        title="Best LLM for Coding: Compare Claude, GPT, DeepSeek and Kimi",
+        description="Find the best LLM for your coding workflow. Compare Claude, GPT, DeepSeek and Kimi on working patches, test results, review time and cost per accepted fix.",
+        faq_items=(
+            (
+                "What is the best AI model for coding right now?",
+                "It depends on your code. Give two or three models, such as Claude, GPT and DeepSeek, the same real bug, and keep the one whose fixes you use most often for the least money. One TrustedRouter key lets you switch between them without opening new accounts.",
+            ),
+            (
+                "Is the cheapest coding model always cheaper to use?",
+                "No. Extra attempts, long tool histories and human repair time can outweigh a low token price. Measure cost per accepted result.",
+            ),
+        ),
+    ),
+    "coding-agent-api-keys": PublicPage(
+        template="public/seo_coding_agent_api_keys.html",
+        title="Codex and Cursor API Keys: Model Gateway Setup",
+        description="Set up Codex and Cursor API keys, configure a Responses gateway for Codex and check which Cursor features use your provider key. Includes a first tool-call test.",
+        faq_items=(
+            (
+                "Does a ChatGPT subscription automatically pay for gateway usage?",
+                "No. TrustedRouter requests are billed from TrustedRouter credits, separately from a ChatGPT plan.",
+            ),
+            (
+                "Will a Cursor API key replace Tab completion?",
+                "Cursor documents custom API keys for chat models. Tab completion continues to use its built-in models; check current feature support for your version.",
+            ),
+        ),
+    ),
     "compare/openrouter": PublicPage(
         template="public/compare_openrouter.html",
         title="TrustedRouter Compared With OpenRouter",
@@ -1554,6 +1667,9 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
              "price per million. The guide works an example of 50 requests at current prices for the cheapest "
              "listed Claude model and the newest Opus; listed prices already include the 5.5% fee. "
              "Usage is metered against the key set in ANTHROPIC_AUTH_TOKEN."),
+            ("Can Claude Code use DeepSeek, GLM or Kimi through TrustedRouter?",
+             "Claude Code runs Claude models: set ANTHROPIC_MODEL to a listed Claude ID. For DeepSeek, GLM "
+             "or Kimi in a coding agent, connect OpenCode with the same TrustedRouter key."),
         ),
     ),
     "docs/opencode": PublicPage(
@@ -1581,6 +1697,52 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ("How do I use DeepSeek through TrustedRouter in OpenCode?",
              "Connect TrustedRouter and add deepseek/deepseek-v4.1-flash to its models "
              "map, then select trustedrouter/deepseek/deepseek-v4.1-flash."),
+        ),
+    ),
+    "docs/deepseek-harness": PublicPage(
+        template="public/deepseek_harness_docs.html",
+        title="DeepSeek Harness with TrustedRouter: setup and models",
+        description="Add TrustedRouter to DeepSeek Harness as a custom model API and keep prompts on confidential GPUs with trustedrouter/trusted.",
+        faq_items=(
+            ("How do I use TrustedRouter in DeepSeek Harness?",
+             "Open Settings, Models, Add model provider, and choose Custom model API. Enter the "
+             "Provider ID trustedrouter, the base URL https://api.trustedrouter.com/v1, the "
+             "OpenAI Chat Completions protocol and a TrustedRouter key, then fetch models."),
+            ("Which providers serve DeepSeek through TrustedRouter?",
+             "A specific model ID can be served by any provider on its model page. For private "
+             "work, choose trustedrouter/trusted: it runs only on Trusted-tier confidential "
+             "endpoints from Tinfoil and Privatemode, prefers DeepSeek V4.1 Flash, and fails "
+             "instead of falling back to a less private provider. The trustedrouter/zdr and "
+             "trustedrouter/e2e pools also restrict providers. All three choose the model too."),
+        ),
+    ),
+    "docs/gomodel": PublicPage(
+        template="public/gomodel_docs.html",
+        title="GoModel with TrustedRouter: setup and models",
+        description="Use TrustedRouter as an upstream in the GoModel AI gateway: set TRUSTEDROUTER_API_KEY or config.yaml, choose a model or privacy pool, and track cost.",
+        faq_items=(
+            ("How do I use TrustedRouter in GoModel?",
+             "Set TRUSTEDROUTER_API_KEY in the environment that runs GoModel, or add a provider "
+             "with type trustedrouter to config.yaml. GoModel then discovers TrustedRouter's "
+             "models from the live catalog."),
+            ("How do I send a GoModel request to TrustedRouter?",
+             "Name a TrustedRouter model such as trustedrouter/auto, or prefix a catalog model "
+             "with the provider name, as in trustedrouter/anthropic/claude-sonnet-4.6."),
+        ),
+    ),
+    "docs/agentrun": PublicPage(
+        template="public/agentrun_docs.html",
+        title="AgentRun with TrustedRouter: model gateway setup",
+        description="Run AgentRun's pi, Codex, OpenCode and Claude harnesses on one TrustedRouter key: save it as the model gateway, pick a default model, and choose who sees prompts.",
+        faq_items=(
+            ("How do I use TrustedRouter in AgentRun?",
+             "Open Settings, Model keys, and choose Use a model gateway. Enter the address "
+             "https://api.trustedrouter.com/v1 and a TrustedRouter key, choose Test, pick a "
+             "default model such as openai/gpt-6.1-terra, and save."),
+            ("Does AgentRun's Claude harness work through TrustedRouter?",
+             "Yes. Name the model agent-model/anthropic/claude-sonnet-5.5 so it goes through the "
+             "gateway, or set ANTHROPIC_BASE_URL to https://api.trustedrouter.com and "
+             "ANTHROPIC_API_KEY to a TrustedRouter key where AgentRun starts."),
         ),
     ),
     "llm-gateway-pricing": PublicPage(
@@ -1949,10 +2111,10 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     "private-llm-api": PublicPage(
         template="public/seo_private_llm_api.html",
         og_card="private-llm-api.png",
-        title="Private LLM API — Verifiable, Attested, Open Source",
+        title="Private LLM API: No Prompt Logs, Verifiable, 600+ Models",
         description=(
-            "Make a private LLM API request with the OpenAI SDK. Require encrypted provider "
-            "inference and zero data retention, then verify the gateway attestation."
+            "One OpenAI-compatible API for 600+ models. TrustedRouter keeps no prompt or "
+            "output logs; pin zero-retention providers and verify the gateway. Free to start."
         ),
     ),
     "openrouter-alternative/quickstart": PublicPage(
@@ -2478,6 +2640,110 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     ),
 }
 
+# Pool documentation stays out of PUBLIC_PAGES while feature-flagged so the
+# sitemap and other listings cannot pick it up when auction_docs_visible is off.
+_POOL_DOCS_PAGE = PublicPage(
+    template="public/pool_docs.html",
+    title="Pool: Batch Inference at Auction Prices",
+    description=(
+        "Send a batch with a capability grade, highest price and deadline. "
+        "Pool runs it when the minute auction meets your limit, or at once "
+        "with Pool Instant."
+    ),
+)
+
+_POOL_PROVIDERS_PAGE = PublicPage(
+    template="public/pool_providers.html",
+    title="Pool for Providers: Sell Your Capacity",
+    description=(
+        "Sell inference capacity in Pool's minute auction. Set your lowest price "
+        "and how many requests you run at once, and get paid for what you finish."
+    ),
+)
+
+_POOL_RATE_CARD_GRADES: tuple[tuple[str, str], ...] = (
+    ("advanced", "Advanced"),
+    ("professional", "Professional"),
+    ("efficient", "Efficient"),
+)
+
+
+def format_pool_dollars(amount: Decimal) -> str:
+    """Format a positive USD amount with 4 significant figures and at least 2 decimal places."""
+    if not amount.is_finite() or amount <= 0:
+        raise ValueError("amount must be a finite positive Decimal")
+    decimals = max(2, 3 - amount.adjusted())
+    rounded = amount.quantize(Decimal(1).scaleb(-decimals), rounding=ROUND_HALF_UP)
+    if decimals > 2:
+        new_decimals = max(2, 3 - rounded.adjusted())
+        if new_decimals < decimals:
+            decimals = new_decimals
+            rounded = rounded.quantize(Decimal(1).scaleb(-decimals), rounding=ROUND_HALF_UP)
+    fixed = f"{rounded:,.{decimals}f}"
+    integer_part, frac_part = fixed.split(".")
+    trimmed_frac = frac_part.rstrip("0")
+    if len(trimmed_frac) < 2:
+        trimmed_frac = frac_part[:2]
+    return f"${integer_part}.{trimmed_frac}"
+
+
+def pool_rate_card_rows(quotes: Mapping[str, object]) -> list[dict[str, object]]:
+    """Compute the 100%-of-index Pool rate card rows for Advanced, Professional, Efficient."""
+    rows: list[dict[str, object]] = []
+    for grade, label in _POOL_RATE_CARD_GRADES:
+        code = GRADE_INDEX_CODES[grade]
+        entry = quotes.get(code) if isinstance(quotes, Mapping) else None
+        raw_value = entry.get("value") if isinstance(entry, Mapping) else None
+        index_level: int | None = None
+        price_at_100: int | None = None
+        index_display = "not published"
+        input_display = "not published"
+        output_display = "not published"
+        cached_display = "not published"
+        if (
+            not isinstance(raw_value, bool)
+            and isinstance(raw_value, int | float)
+            and math.isfinite(raw_value)
+            and raw_value > 0
+        ):
+            try:
+                quote_dollars = Decimal(str(raw_value))
+                candidate_level = int(
+                    (quote_dollars * Decimal(MICRODOLLARS_PER_DOLLAR)).to_integral_value(
+                        rounding=ROUND_HALF_UP
+                    )
+                )
+                if candidate_level > 0:
+                    candidate_price = price_at(candidate_level, 10_000)
+                    price_dec = Decimal(candidate_price)
+                    index_level = candidate_level
+                    price_at_100 = candidate_price
+                    index_display = (
+                        f"${int(quote_dollars):,}"
+                        if quote_dollars == quote_dollars.to_integral_value()
+                        else format_pool_dollars(quote_dollars)
+                    )
+                    input_display = format_pool_dollars(price_dec / Decimal(100_000_000))
+                    output_display = format_pool_dollars(price_dec / Decimal(25_000_000))
+                    cached_display = format_pool_dollars(price_dec / Decimal(1_000_000_000))
+            except (InvalidOperation, ValueError, OverflowError):
+                pass
+        rows.append(
+            {
+                "grade": grade,
+                "label": label,
+                "code": code,
+                "published": price_at_100 is not None,
+                "index_level": index_level,
+                "price_at_100": price_at_100,
+                "index": index_display,
+                "input": input_display,
+                "output": output_display,
+                "cached_input": cached_display,
+            }
+        )
+    return rows
+
 
 def _format_uptime(value: float | None, decimals: int = 4) -> str:
     """Render an uptime percentage. Caps display at "99.99%" — claiming
@@ -2498,9 +2764,10 @@ def _format_uptime(value: float | None, decimals: int = 4) -> str:
 
 def _seo_model_name(model: Model) -> str:
     prefix = f"{model.provider}: "
-    if model.name.lower().startswith(prefix.lower()):
-        return model.name[len(prefix) :]
-    return model.name
+    name = model_display_name(model)
+    if name.lower().startswith(prefix.lower()):
+        return name[len(prefix) :]
+    return name
 
 
 def _hero_model_name(model: Model) -> str:
@@ -2865,26 +3132,230 @@ def _provider_hero_figures(
         if view.get("zero_data_retention_scope_label") == "All routes":
             figures.append(("Zero retention", "All routes"))
         if view.get("confidential_inference_verified"):
-            figures.append(("Confidential", "Verified"))
+            figures.append(("Verified", "Attested"))
     return figures
 
 
-def _seo_comparison_title(left: Model, right: Model) -> str:
-    left_name = " ".join(_hero_model_name(left).split())
-    right_name = " ".join(_hero_model_name(right).split())
-    base = f"{left_name} vs {right_name}"
-    context_title_pairs = {
-        ("openai/gpt-oss-120b", "qwen/qwen3.8-27b"),
-        ("qwen/qwen3.8-27b", "thinkingmachines/inkling"),
-    }
-    if (left.id, right.id) in context_title_pairs and left.context_length and right.context_length:
-        return f"{base}: {_compare_tokens(left.context_length)} vs {_compare_tokens(right.context_length)} context"
-    detailed_suffix = ": Price, Speed & Context"
-    compact_suffix = ": Price & Speed"
-    if len(f"{base}{detailed_suffix}") <= SEO_TITLE_MAX_LENGTH:
-        return f"{base}{detailed_suffix}"
-    if len(f"{base}{compact_suffix}") <= SEO_TITLE_MAX_LENGTH:
-        return f"{base}{compact_suffix}"
+_GEMMA_CODING_PAIR = ("google/gemma-4-31b-it", "openai/gpt-oss-120b")
+
+# Pairs whose title names both context windows instead of "Price & ...".
+_CONTEXT_TITLE_PAIRS = {
+    ("openai/gpt-oss-120b", "qwen/qwen3.8-27b"),
+    ("qwen/qwen3.8-27b", "thinkingmachines/inkling"),
+}
+
+# Comparisons searched as a bare "X vs Y": the snippet gives both prices and
+# both context windows, and the heading keeps each publisher.
+_FEATURED_COMPARISON_PAIRS = _CONTEXT_TITLE_PAIRS | {
+    ("nvidia/nemotron-3-ultra-550b-a55b", "nvidia/nemotron-3.5-lightning"),
+    ("nvidia/nemotron-3-ultra-550b-a55b", "z-ai/glm-5.3-flash"),
+    ("deepseek/deepseek-v4.1-flash", "reflection/beam-1.0"),
+    ("google/gemma-4-31b-it", "openai/gpt-oss-20b"),
+    ("deepseek/deepseek-v4.1-flash", "nvidia/nemotron-3.5-lightning"),
+    ("deepseek/deepseek-v4-flash", "nvidia/nemotron-3-ultra-550b-a55b"),
+    ("qwen/qwen3.5-122b-a10b", "tencent/hy4-preview"),
+    ("deepseek/deepseek-v4.1-flash", "nvidia/nemotron-3.5-super-vl"),
+    ("openai/gpt-oss-120b", "qwen/qwen-3-8-max"),
+    _GEMMA_CODING_PAIR,
+}
+
+
+def _comparison_model_name(model: Model) -> str:
+    # Use the catalog's publisher label, which can differ from the serving provider.
+    # Retain established public spellings for these catalog labels.
+    if model.id == "reflection/beam-1.0" and model.name == "Beam":
+        return "Reflection Beam"
+    if model.id == "tencent/hy4-preview" and model.name == "Tencent: Hy4 preview":
+        return "Tencent Hy4 Preview"
+    publisher, separator, name = model.name.partition(": ")
+    if not separator:
+        return model.name
+    if name.casefold().startswith(publisher.casefold()):
+        return name
+    if publisher.casefold() == "z.ai":
+        publisher = "Z.AI"
+    return f"{publisher} {name}"
+
+
+def _snippet_name(name: str) -> str:
+    """A catalog name as a search snippet quotes it.
+
+    Runs of whitespace (double spaces, tabs, non-breaking spaces) and spaces
+    at either end collapse the way the snippet collapses its text. The snippet
+    keeps one space where a run was, so a name published with a trailing
+    space ("UI-TARS 7B ") and formatted before ".", "," or ":" would read
+    "UI-TARS 7B ." unless the name is collapsed before formatting.
+    """
+    return " ".join(name.split())
+
+
+def _comparison_subject_name(model: Model) -> str:
+    """The name a comparison summary sentence opens with, collapsed as
+    `_snippet_name` does, so the snippet finds the name in the summary exactly.
+    """
+    return _snippet_name(_comparison_model_name(model))
+
+
+def _comparison_heading_names(left: Model, right: Model) -> tuple[str, str]:
+    if (left.id, right.id) not in _FEATURED_COMPARISON_PAIRS:
+        return _hero_model_name(left), _hero_model_name(right)
+    left_name, right_name = _comparison_model_name(left), _comparison_model_name(right)
+    # "NVIDIA X vs NVIDIA Y" names the publisher once.
+    publisher = left_name.removesuffix(_hero_model_name(left)).strip()
+    if publisher and right_name.startswith(f"{publisher} "):
+        right_name = right_name.removeprefix(f"{publisher} ")
+    return left_name, right_name
+
+
+def _comparison_on_credits(comparison: Mapping[str, object]) -> bool:
+    """Both models have a Credits route, so one TrustedRouter key runs both on credits."""
+    return bool(comparison.get("left_routes")) and bool(comparison.get("right_routes"))
+
+
+def _comparison_description_tails(comparison: Mapping[str, object], *, featured: bool) -> tuple[str, ...]:
+    """Tails for one pair's snippet, each stating what that pair's page shows.
+
+    The "Side by side:" table, its More detail row's Overview link for each
+    model and the model IDs in its header are on every comparison page. The
+    price note only describes a cheapest route when both models have a priced
+    Credits route, and one key routes both on credits only when both have a
+    Credits route. A featured snippet already ends by inviting a try. Each tail
+    fits the 40-character slack.
+    """
+    left_route, right_route = cast(
+        tuple[object, object], comparison.get("priced_routes") or (None, None)
+    )
+    both_priced = left_route is not None and right_route is not None
+    return (
+        "See them side by side below.",
+        *(("Prices use each model's cheapest route.",) if both_priced else ()),
+        *(("Try both with one TrustedRouter key.",) if _comparison_on_credits(comparison) and not featured else ()),
+        "Each model links to its overview page.",
+        "Each model's API ID is in the table.",
+    )
+
+
+def _seo_comparison_description(left: Model, right: Model, comparison: Mapping[str, object]) -> str:
+    pair = (left.id, right.id)
+    first, second = (_snippet_name(name) for name in _comparison_heading_names(left, right))
+    # Name only what the table compares: a price row needs a price for both
+    # models, and speed needs both timed.
+    shown = (
+        *(("price",) if comparison.get("shows_price") else ()),
+        *(("speed",) if comparison.get("both_timed") else ()),
+        "context",
+    )
+    compared = f"{', '.join(shown)}, and privacy" if len(shown) > 1 else "context and privacy"
+    # Names too long for any wording are left out whole, never cut.
+    nameless = f"Compare {compared} for these two models on TrustedRouter."
+    if pair not in _FEATURED_COMPARISON_PAIRS:
+        sentences = [
+            text
+            for sentence in cast(Sequence[str], comparison["summary_sentences"])
+            if (text := " ".join(sentence.split()))
+        ]
+        lead = " ".join(sentences)
+        # Too long: keep the first sentence, so the snippet is not cut off with
+        # "...". The summary comes as separate sentences, so no sentence end is
+        # looked for inside a name such as "Dr. Llama 70B".
+        first_sentence = sentences[0] if sentences else ""
+        # Too thin: name both models.
+        named = f"Compare {compared} for {first} and {second}"
+        # One sentence listing several advantages can fill the snippet alone,
+        # without its "(1,048,576 vs 262,144 tokens)" detail, or down to its
+        # first advantage, before any cut. Both edits look only past the model
+        # name the sentence opens with, so a name such as "Kimi-K3.1-Pro (US)"
+        # or "Qvx has Eyes and Ears" is never edited. The summary writes each
+        # name as `_comparison_subject_name` gives it, whitespace already
+        # collapsed as above, so the match is exact. A sentence that opens with
+        # neither name (a note such as "Each model is served by one provider.")
+        # is left as it is.
+        subjects = sorted(
+            {_comparison_subject_name(left), _comparison_subject_name(right)} - {""}, key=len, reverse=True,
+        )
+        subject = next((name for name in subjects if first_sentence.startswith(f"{name} has ")), None)
+        if subject is None:
+            compact = first_claim = first_sentence
+        else:
+            claims = re.sub(r" \([\d,]+ vs [\d,]+ tokens\)", "", first_sentence.removeprefix(subject))
+            compact = f"{subject}{claims}"
+            first_claim = subject + re.sub(r"^( has .+?)(?:, | and ).*$", r"\1.", claims)
+        naming_both = (
+            f"{lead} {named} on TrustedRouter.",
+            f"{first_sentence} {named} on TrustedRouter.",
+            *(
+                f"{claim} {both}"
+                for claim in (lead, first_sentence, compact, first_claim)
+                for both in (f"{named}.", f"Compare {first} and {second}.")
+            ),
+        )
+        naming_one = (
+            f"{lead} Compare {compared}.",
+            f"{first_sentence} Compare {compared}.",
+            lead,
+            first_sentence,
+            compact,
+            f"{first_claim} Compare {compared}.",
+        )
+        # A wording that names both models wins whenever one fits, even padded
+        # with tails; one that names a single model is for names too long to fit.
+        # With no summary there is no such wording: a bare "Compare context and
+        # privacy." would leave the tails' "them" with nothing to point at.
+        fits = any(len(" ".join(wording.split())) <= SEO_DESCRIPTION_MAX_LENGTH for wording in naming_both)
+        return fit_seo_description(
+            naming_both if fits else naming_one if lead else nameless,
+            *_comparison_description_tails(comparison, featured=False),
+            fallback=nameless,
+        )
+
+    # Searchers type the bare "X vs Y": answer with both prices and both
+    # context windows, then one reason to try them here.
+    facts = []
+    left_price, right_price = comparison.get("left_price"), comparison.get("right_price")
+    if left_price is not None and right_price is not None:
+        facts.append(f"1M in + 1M out: {first} from {left_price}, {second} from {right_price}.")
+    if left.context_length and right.context_length:
+        left_window, right_window = _compare_tokens(left.context_length), _compare_tokens(right.context_length)
+        label = "Context" if facts else f"{first} vs {second} context"
+        facts.append(
+            f"{label}: both fit {left_window} tokens." if left_window == right_window
+            else f"{label}: {left_window} vs {right_window} tokens."
+        )
+    tails = _comparison_description_tails(comparison, featured=True)
+    # One key runs both on credits only when both models have a Credits route.
+    on_credits = _comparison_on_credits(comparison)
+    if not facts:
+        invite = " Try both with one API key." if on_credits else ""
+        return fit_seo_description(f"{first} vs {second} on TrustedRouter.{invite}", *tails, fallback=nameless)
+    short_hook = "Try both on TrustedRouter."
+    hook = (
+        short_hook if not on_credits
+        else "Test both on your code with one TrustedRouter key." if pair == _GEMMA_CODING_PAIR
+        else "Try both with one TrustedRouter key."
+    )
+    # Long names drop the hook's detail, then the second fact, before any cut.
+    return fit_seo_description(
+        (" ".join((*facts, hook)), " ".join((*facts, short_hook)), f"{facts[0]} {short_hook}"),
+        *tails,
+        fallback=nameless,
+    )
+
+
+def _seo_comparison_title(left: Model, right: Model, comparison: Mapping[str, object]) -> str:
+    left_name, right_name = _comparison_heading_names(left, right)
+    base = " ".join(f"{left_name} vs {right_name}".split())
+    if (left.id, right.id) in _CONTEXT_TITLE_PAIRS and left.context_length and right.context_length:
+        left_limit, right_limit = _compare_tokens(left.context_length), _compare_tokens(right.context_length)
+        for title in (f"{base}: {left_limit} vs {right_limit} context", f"{base}: {left_limit}/{right_limit} context"):
+            if len(title) <= SEO_TITLE_MAX_LENGTH:
+                return title
+    # Promise speed only when both models have measurements.
+    suffixes = (
+        (": Price, Speed & Context", ": Price & Speed") if comparison.get("both_timed") else (": Price & Context",)
+    ) + (" Pricing",)
+    for suffix in suffixes:
+        if len(f"{base}{suffix}") <= SEO_TITLE_MAX_LENGTH:
+            return f"{base}{suffix}"
     # Model versions and sizes distinguish the query intent. Drop boilerplate
     # before names; the search engine can choose its own display truncation.
     return base
@@ -2920,9 +3391,10 @@ def _env() -> Environment:
     env.globals["csp_nonce"] = current_csp_nonce
     # Shared header: live catalog size and lab icons for the model search.
     # Lazy import: trusted_router.homepage imports this module at call time.
-    from trusted_router.homepage import live_model_count, publisher_icons
+    from trusted_router.homepage import live_model_count, public_catalog_claim, publisher_icons
 
     env.globals["live_model_count"] = live_model_count
+    env.globals["public_catalog_claim"] = public_catalog_claim
     env.globals["publisher_icons"] = publisher_icons
     from trusted_router.brand_theme import brand_og_alt, brand_og_image, brand_theme
 
@@ -2987,6 +3459,7 @@ def dashboard_html(
             tr_config=json.dumps(tr_config),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             paypal_enabled=settings.paypal_enabled,
             primary_region=settings.primary_region,
             static_version=_static_version(settings),
@@ -3011,6 +3484,7 @@ def public_apps_html(settings: Settings, *, apps: dict[str, object]) -> str:
             og_image=_og_image_url(settings, page.og_card),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
             apps=apps,
         )
@@ -3033,6 +3507,7 @@ def public_encrypted_ai_html(settings: Settings, *, view: dict[str, object]) -> 
             og_image=_og_image_url(settings, page.og_card),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
             view=view,
         )
@@ -3435,10 +3910,12 @@ def public_page_html(
         ) if page_key == "llm-gateway-pricing" else (),
         extra_context=(
             (opencode_context() | gateway_cost_context())
-            if page_key in {"docs/opencode", "docs/opencode-deepseek"}
+            if page_key in {"docs/opencode", "docs/opencode-deepseek", "docs/deepseek-harness"}
+            else opencode_context() if page_key in {"coding-agent-api-keys", "docs/agentrun"}
             else claude_code_context() if page_key == "docs/claude-code"
             else gateway_cost_context()
             if page_key in {"llm-gateway-pricing", "docs/cut-llm-api-costs"}
+            else decide_page_context() if page_key == "docs/decide"
             else _green_tokens_context() if page_key == "green-tokens"
             else token_index_context() if page_key == "index"
             else company_signin_context(page_key) if page_key in COMPANY_SIGNIN_PAGES
@@ -3448,6 +3925,48 @@ def public_page_html(
             else None
         ),
     )
+
+
+def _pool_index_context() -> dict[str, Any]:
+    as_of = (
+        _token_index.AS_OF
+        if isinstance(_token_index.AS_OF, str) and _token_index.AS_OF.strip()
+        else None
+    )
+    quotes = _token_index.QUOTES if isinstance(_token_index.QUOTES, Mapping) else {}
+    return {
+        "pool_index_as_of": as_of,
+        "pool_rate_card": pool_rate_card_rows(quotes),
+    }
+
+
+def pool_docs_html(settings: Settings) -> str:
+    return _render_public_page(
+        settings,
+        _POOL_DOCS_PAGE,
+        path="/docs/pool",
+        extra_context=_pool_index_context(),
+    )
+
+
+def pool_providers_html(settings: Settings) -> str:
+    fee_bps = settings.auction_fee_bps
+    return _render_public_page(
+        settings,
+        _POOL_PROVIDERS_PAGE,
+        path="/docs/pool/providers",
+        extra_context={
+            **_pool_index_context(),
+            "pool_fee": _format_bps_percent(fee_bps),
+            "pool_provider_share": _format_bps_percent(10_000 - fee_bps),
+        },
+    )
+
+
+def _format_bps_percent(bps: int) -> str:
+    """Render basis points as a percentage without trailing zeros (``550`` is ``5.5%``)."""
+    whole, hundredths = divmod(bps, 100)
+    return f"{whole}.{hundredths:02d}".rstrip("0").rstrip(".") + "%"
 
 
 def _cents_per_million(microdollars_per_million: int) -> str:
@@ -3476,12 +3995,13 @@ def _free_llm_api_page(page: PublicPage, floor: str) -> PublicPage:
         f"Your first tokens are free: up to 1 million, with no card. After that, the cheapest models "
         f"cost {floor} per million tokens, so small projects cost very little."
     )
+    lead = (
+        "Get a free LLM API key with up to 1 million free tokens. No card required. "
+        f"After that, models start at {floor} per million tokens"
+    )
     return replace(
         page,
-        description=(
-            "Get a free LLM API key with up to 1 million free tokens. No card required. "
-            f"After that, models start at {floor} per million tokens through one OpenAI-compatible API."
-        ),
+        description=fit_seo_description((f"{lead} through one OpenAI-compatible API.", f"{lead}.")),
         faq_items=tuple(faq.items()),
     )
 
@@ -3676,6 +4196,7 @@ def public_competitor_compare_index_html(settings: Settings) -> str:
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -3731,15 +4252,16 @@ def public_competitor_compare_html(settings: Settings, slug: str) -> str | None:
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
 
 
 def _rerank_example_model() -> str | None:
-    """A listed Voyage rerank model for the docs example, or none while unlisted."""
+    """Choose a currently listed reranker, retaining the known example when available."""
     listed = [m.id for m in MODELS.values()
-              if m.provider == "voyage" and m.supports_rerank and is_publicly_listed(m)]
+              if m.supports_rerank and is_publicly_listed(m)]
     return "voyage/rerank-2.5" if "voyage/rerank-2.5" in listed else next(iter(listed), None)
 
 
@@ -3754,6 +4276,7 @@ def _render_public_page(
     robots_meta: str | None = None,
     extra_context: Mapping[str, object] | None = None,
     extra_json_ld: Sequence[dict[str, object]] = (),
+    signin_origin: str | None = None,
 ) -> str:
     canonical_url = canonical_url_override or canonical_public_url(settings, path)
     resolved_site_url = site_url or canonical_url
@@ -3809,6 +4332,10 @@ def _render_public_page(
             robots_meta=robots_meta,
             faq_items=page.faq_items,
             catalog_evidence=catalog_evidence,
+            # Guide pages share one layout: a header without buttons and the
+            # comparison pages' closing band. /openrouter-alternative keeps its
+            # own hero and buttons.
+            guide_page=page.template.startswith("public/seo_") and page_key != "openrouter-alternative",
             verified_on_label=verified_on_label,
             json_ld_blob=_json_ld_graph(
                 settings,
@@ -3821,6 +4348,9 @@ def _render_public_page(
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=(
+                f"{signin_origin}/?reason=signin" if signin_origin else settings.wallet_signin_href
+            ),
             static_version=_static_version(settings),
             provider_catalog_example_json=json.dumps(
                 PROVIDER_CATALOG_EXAMPLE,
@@ -3839,7 +4369,9 @@ def _render_public_page(
     )
 
 
-def public_not_found_html(settings: Settings, requested_path: str) -> str:
+def public_not_found_html(
+    settings: Settings, requested_path: str, *, signin_origin: str | None = None
+) -> str:
     # ASGI paths are decoded user input, not the trusted paths of published pages.
     safe_path = "/" + quote(requested_path.lstrip("/"), safe="/")
     return _render_public_page(
@@ -3848,6 +4380,7 @@ def public_not_found_html(settings: Settings, requested_path: str) -> str:
         path=safe_path,
         site_url=f"https://{settings.trusted_domain}{safe_path}",
         robots_meta="noindex,follow",
+        signin_origin=signin_origin,
     )
 
 
@@ -3906,6 +4439,7 @@ def public_blog_index_html(settings: Settings) -> str:
             json_ld_blob=_blog_index_json_ld(settings),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -3931,6 +4465,7 @@ def public_blog_post_html(settings: Settings, slug: str) -> str | None:
             json_ld_blob=_blog_post_json_ld(settings, post),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -3959,6 +4494,7 @@ def public_legal_html(settings: Settings) -> str:
             subprocessors=subprocessor_packet(),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -3996,6 +4532,7 @@ def public_about_html(settings: Settings) -> str:
             entity=legal_entity(settings),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4034,6 +4571,7 @@ def public_contact_html(settings: Settings) -> str:
             support_email=settings.support_email,
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4068,6 +4606,7 @@ def public_privacy_html(settings: Settings) -> str:
             entity=legal_entity(settings),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4096,6 +4635,7 @@ def public_sms_html(settings: Settings) -> str:
             entity=legal_entity(settings),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4117,6 +4657,7 @@ def public_terms_html(settings: Settings) -> str:
             entity=legal_entity(settings),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4142,6 +4683,7 @@ def public_support_html(settings: Settings) -> str:
             support_email=settings.support_email,
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4203,6 +4745,7 @@ def public_bedrock_group_buy_html(
             share_after_commit=share_after_commit,
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4224,6 +4767,7 @@ def public_dpa_html(settings: Settings) -> str:
             subprocessors=subprocessor_packet(),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4245,6 +4789,7 @@ def public_baa_html(settings: Settings) -> str:
             entity=legal_entity(settings),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4268,6 +4813,7 @@ def public_soc2_readiness_html(settings: Settings) -> str:
             packet=packet,
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4291,6 +4837,7 @@ def public_hipaa_readiness_html(settings: Settings) -> str:
             packet=packet,
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4314,6 +4861,7 @@ def public_subprocessors_html(settings: Settings) -> str:
             provider_subprocessors=provider_subprocessor_rows(),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4407,13 +4955,13 @@ _CATALOG_PRIVACY_OPTIONS: tuple[dict[str, str], ...] = (
         "id": "trusted",
         "label": "Trusted",
         "use": "For the most sensitive work.",
-        "detail": "Confidential routes only from operators selected for physical security and reliability history.",
+        "detail": "Verified routes only from operators selected for physical security and reliability history.",
     },
     {
         "id": "confidential",
-        "label": "Confidential",
+        "label": "Verified",
         "use": "For client material, regulated records and source code.",
-        "detail": "Verified hardware, end-to-end encryption, zero retention.",
+        "detail": "Attested hardware, end-to-end encryption, zero retention.",
     },
     {
         "id": "zdr",
@@ -4502,6 +5050,9 @@ def _short_price(micro_dollars: object) -> str:
 
 
 def public_models_html(settings: Settings, *, model_filter: str = "all") -> str:
+    from trusted_router.homepage import callable_catalog_counts, public_catalog_claim
+
+    direct, callable_ids = callable_catalog_counts()
     test_mode = settings.environment == "test"
     all_models = [_model_view(model, test_mode=test_mode) for model in MODELS.values()
                   if is_publicly_listed(model) and not is_listing_alias(model.id, MODELS)]
@@ -4519,7 +5070,7 @@ def public_models_html(settings: Settings, *, model_filter: str = "all") -> str:
         models = [model for model in models if model.get("us_provider_available")]
     elif normalized_filter == "eu":
         models = [model for model in models if model.get("eu_focused_provider_available")]
-    elif normalized_filter in {"e2e", "confidential"}:
+    elif normalized_filter in {"e2e", "e2ee", "verified", "confidential"}:
         normalized_filter = "confidential"
     elif normalized_filter not in {"zdr", "trusted"}:
         normalized_filter = "all"
@@ -4542,10 +5093,12 @@ def public_models_html(settings: Settings, *, model_filter: str = "all") -> str:
             title="AI Models: Prices, Providers & API Routes | TrustedRouter",
             heading="Models",
             description=(
-                "Compare 600+ models by price, context window, provider, "
+                f"Compare {public_catalog_claim()} by price, context window, provider, "
                 "privacy policy, and live API routes. Filter open-weight, US, and EU options."
             ),
             models=models,
+            direct_model_count=direct,
+            routing_model_count=callable_ids - direct,
             hero_price_bars=_models_hero_price_bars(all_models),
             total_model_count=len(all_models),
             # Count the complete public provider catalog, not only providers with
@@ -4568,6 +5121,7 @@ def public_models_html(settings: Settings, *, model_filter: str = "all") -> str:
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4614,6 +5168,7 @@ def public_benchmarks_html(settings: Settings) -> str:
             ],
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4660,6 +5215,7 @@ def public_benchmark_reports_index_html(settings: Settings) -> str:
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4679,11 +5235,7 @@ def public_benchmark_report_html(settings: Settings, period: str) -> str | None:
             site_url=f"https://{settings.trusted_domain}{site_path}",
             title=f"{view['period_label']} LLM Provider Benchmark Report | TrustedRouter",
             heading=f"{view['period_label']} LLM provider benchmark report",
-            description=(
-                f"Measured availability, TTFT, throughput, and route results across "
-                f"{view['provider_count_label']} providers and {view['model_count_label']} "
-                f"models during {view['period_label']}, with reproducible methodology and JSON."
-            ),
+            description=_benchmark_report_description(view),
             report=view,
             json_ld_blob=json.dumps(
                 {
@@ -4711,9 +5263,19 @@ def public_benchmark_report_html(settings: Settings, period: str) -> str | None:
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
+
+
+def _benchmark_report_description(view: Mapping[str, object]) -> str:
+    lead = (
+        f"Measured availability, TTFT, throughput, and route results across "
+        f"{view['provider_count_label']} providers and {view['model_count_label']} "
+        f"models during {view['period_label']}"
+    )
+    return fit_seo_description((f"{lead}, with reproducible methodology and JSON.", f"{lead}."))
 
 
 def public_leaderboard_html(settings: Settings, snapshot: dict[str, object]) -> str:
@@ -4751,6 +5313,7 @@ def public_leaderboard_html(settings: Settings, snapshot: dict[str, object]) -> 
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4797,6 +5360,7 @@ def public_video_leaderboard_html(settings: Settings, snapshot: dict[str, object
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4822,6 +5386,7 @@ def public_rankings_html(settings: Settings) -> str:
             benchmark_links=list(_BENCHMARK_INDEX_LINKS),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4856,6 +5421,7 @@ def public_chat_html(settings: Settings) -> str:
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
             storage_key="tr_chat_state_v1",
         )
@@ -4880,6 +5446,7 @@ def public_fusion_html(settings: Settings) -> str:
             og_image_alt="TrustedRouter Synth compares a model panel and returns one answer",
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4921,6 +5488,7 @@ def public_providers_html(settings: Settings) -> str:
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4935,6 +5503,19 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
     provider_faq_items = _provider_faq_items(provider, model_count=len(served_models))
     hero_label, hero_pitch = _provider_hero(provider, len(served_models))
     provider_view = _provider_detail_view(provider, served_models=served_models)
+    pricing_example = None
+    if provider_slug == "byteplus":
+        # Quote a row priced per token on both sides. A zero price (a model
+        # billed per image or second, or a free route) is labeled "selected
+        # route", which would read "costs selected route input".
+        pricing_example = next(
+            (
+                row for row in served_models
+                if row["min_prompt_microdollars"] and row["completion_price"] != "selected route"
+            ),
+            None,
+        )
+    description = _provider_description(provider.name, pricing_example)
     return (
         _env()
         .get_template("public/provider_detail.html")
@@ -4945,10 +5526,8 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
             heading=provider.name,
             hero_label=hero_label,
             hero_pitch=hero_pitch,
-            description=(
-                f"Explore {provider.name} models on TrustedRouter with current routes, token pricing, "
-                "policy sources, privacy posture, regional availability, and API support."
-            ),
+            description=description,
+            pricing_example=pricing_example,
             og_image=_absolute_url(settings, provider_og_image_url(provider.slug)),
             og_image_alt=f"{provider.name} models and routes on TrustedRouter",
             provider=provider_view,
@@ -4982,9 +5561,79 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
+
+
+# Each one states what every provider page shows: the model table's rates, its
+# row links to model pages and its Context column, and the provider table's
+# Routing status row. Only a provider name much shorter than "BytePlus ModelArk"
+# with a long price row reaches the last, which keeps every such snippet at 120 or
+# more. Each fits the 40-character slack.
+_PROVIDER_PRICING_DESCRIPTION_TAILS = (
+    "Compare model rates below.",
+    "Each row links to its model page.",
+    "The table lists context limits too.",
+    "Routing status is listed below.",
+)
+
+
+def _provider_description(name: str, pricing_example: Mapping[str, object] | None) -> str:
+    """Search snippet for /providers/{slug}, in range for any provider or catalog row.
+
+    The BytePlus snippet quotes a live row, so an hourly price refresh changes
+    its length; it must never leave the 120 to 160 character range.
+    """
+    name = _snippet_name(name)
+    if pricing_example:
+        model, prompt, completion = (
+            _snippet_name(str(pricing_example["name"])),
+            pricing_example["prompt_price"],
+            pricing_example["completion_price"],
+        )
+        return fit_seo_description(
+            (
+                f"{name} pricing: {model} costs {prompt} input and {completion} output tokens.",
+                f"{name} pricing for {model}: {prompt} input, {completion} output.",
+                f"{name} pricing for {model}.",
+            ),
+            *_PROVIDER_PRICING_DESCRIPTION_TAILS,
+            # A model or provider name too long to quote is left out whole, never
+            # cut. The nameless wording is the shorter, so a provider name that
+            # fits is kept.
+            fallback=(f"{name} pricing on TrustedRouter.", "Pricing on TrustedRouter."),
+        )
+
+    def ladder(subject: str) -> tuple[str, ...]:
+        explore = f"Explore {subject} models on TrustedRouter"
+        return (
+            f"{explore} with current routes, token pricing, policy sources, privacy posture, "
+            "regional availability, and API support.",
+            f"{explore} with current routes, token pricing, privacy posture, and regional availability.",
+            f"{explore} with current routes, token pricing, and privacy posture.",
+            f"{explore} with current routes and token pricing.",
+            f"{explore}.",
+        )
+
+    return fit_seo_description(ladder(name), fallback=ladder("this provider's"))
+
+
+def _provider_performance_description(name: str) -> str:
+    name = _snippet_name(name)
+
+    def ladder(subject: str) -> tuple[str, ...]:
+        review = "Review measured TTFT, effective throughput"
+        return (
+            f"{review}, uptime, and sampled model routes for {subject} on TrustedRouter "
+            "using metadata-only production probes.",
+            f"{review}, uptime, and sampled model routes for {subject} on TrustedRouter.",
+            f"{review}, and uptime for {subject} on TrustedRouter.",
+            f"Review measured TTFT and uptime for {subject}.",
+        )
+
+    return fit_seo_description(ladder(name), fallback=ladder("this provider"))
 
 
 def public_provider_performance_html(settings: Settings, provider_slug: str) -> str | None:
@@ -5009,10 +5658,7 @@ def public_provider_performance_html(settings: Settings, provider_slug: str) -> 
             robots_meta=None if indexable else "noindex,follow",
             title=f"{provider.name} Speed, Uptime and Throughput | TrustedRouter",
             heading=f"{provider.name} performance",
-            description=(
-                f"Review measured TTFT, effective throughput, uptime, and sampled model routes "
-                f"for {provider.name} on TrustedRouter using metadata-only production probes."
-            ),
+            description=_provider_performance_description(provider.name),
             og_image=_absolute_url(settings, provider_og_image_url(provider.slug)),
             og_image_alt=f"{provider.name} route performance on TrustedRouter",
             provider=_provider_detail_view(
@@ -5046,6 +5692,7 @@ def public_provider_performance_html(settings: Settings, provider_slug: str) -> 
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -5079,17 +5726,11 @@ def public_model_detail_html(settings: Settings, model_id: str) -> str | None:
         site_domain=settings.trusted_domain,
     )
     title = f"{seo_name} API, Pricing and Providers | TrustedRouter"
-    description = (
-        f"Compare every TrustedRouter route for {seo_name}, including "
-        + (
-            "per-image pricing"
-            if model_view["kind"] == "image"
-            else "per-second pricing"
-            if model_view["kind"] == "video"
-            else "token pricing, context limits"
-        )
-        + ", privacy policy, regional availability, measured uptime, and API support."
-    )
+    search_aliases = model_search_aliases(model.id, model.name)
+    snippet_name = seo_name
+    if search_aliases and "uncensored" not in seo_name.casefold():
+        snippet_name = f"{seo_name} (uncensored)"
+    description = _model_detail_description(snippet_name, kind=str(model_view["kind"]))
     offer = launch_offer_facts() if model.id == LAUNCH_OFFER_MODEL_ID else None
     # Passed only when set: the base template's `default` filter keeps None.
     social_card: dict[str, str] = {}
@@ -5126,10 +5767,12 @@ def public_model_detail_html(settings: Settings, model_id: str) -> str | None:
             hero_pitch=hero_pitch,
             description=description,
             model=model_view,
+            model_search_aliases=search_aliases,
             page=_model_page(settings, model, model_view, route_evidence, offer),
             route_evidence=route_evidence,
             related_comparisons=related_comparisons,
             compare_chips=compare_chips,
+            history_pairs=visible_history_pairs(model.id),
             # Service/Offer JSON-LD. The page sells API access to a hosted
             # routing service, not a retail product with customer ratings.
             # Avoid Product schema so Search Console doesn't expect review
@@ -5143,9 +5786,47 @@ def public_model_detail_html(settings: Settings, model_id: str) -> str | None:
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
+
+
+def _model_detail_description(name: str, *, kind: str = "text") -> str:
+    name = _snippet_name(name)
+    # Image and video models are priced per image or per second and have no token context.
+    pricing = (
+        "per-image pricing" if kind == "image"
+        else "per-second pricing" if kind == "video"
+        else "token pricing"
+    )
+    limits = "" if kind in {"image", "video"} else ", context limits"
+
+    # Longer names drop list items, at most 40 characters at a time, so the
+    # snippet stays a whole sentence in range instead of ending in "...". A name
+    # too long for any of them is left out whole, never cut.
+    def ladder(subject: str) -> tuple[str, ...]:
+        compare = f"Compare every TrustedRouter route for {subject}"
+        return (
+            f"{compare}, including {pricing}{limits}, privacy policy, regional "
+            "availability, measured uptime, and API support.",
+            f"{compare}, including {pricing}{limits}, privacy policy, and regional availability.",
+            f"{compare}, including {pricing}{limits}{',' if limits else ''} and privacy policy.",
+            f"{compare}, including {pricing}.",
+            f"{compare}.",
+        )
+
+    return fit_seo_description(ladder(name), fallback=ladder("this model"))
+
+
+# For the launch-offer chat model page, which shows the Input, Output and Context
+# stats, each route's retention policy, the Modes row and an OpenAI SDK example.
+# Each fits the 40-character slack.
+_MODEL_PAGE_DESCRIPTION_TAILS = (
+    "See token pricing and context limits.",
+    "Check privacy policy and API support.",
+    "Call it with an OpenAI-compatible API.",
+)
 
 
 def _launch_offer_title_description(offer: LaunchOfferFacts) -> tuple[str, str]:
@@ -5154,12 +5835,18 @@ def _launch_offer_title_description(offer: LaunchOfferFacts) -> tuple[str, str]:
     Only called while the offer gate is on; every number comes from the live
     route, and the lowest-price claim only appears when it is computed true.
     """
-    name, provider_name = offer.model_name, offer.provider_name
-    lowest = f", the lowest {name} price on TrustedRouter" if offer.lowest else ""
+    name, provider_name = _snippet_name(offer.model_name), _snippet_name(offer.provider_name)
+    # A long name drops the lowest-price claim before anything is cut.
+    claims = (f", the lowest {name} price on TrustedRouter", "") if offer.lowest else ("",)
+    phrasings = [
+        f"{name} on {provider_name}: {offer.price_phrase}{claim}. Zero data retention. Ends {offer.end_label}."
+        for claim in claims
+    ]
+    # Names too long for any wording are left out whole, never cut.
+    nameless = f"Introductory offer: {offer.price_phrase}. Zero data retention. Ends {offer.end_label}."
     return (
         f"{name} for {offer.price_label} ({provider_name}) | TrustedRouter",
-        f"{name} on {provider_name}: {offer.price_phrase}{lowest}. "
-        f"Zero data retention. Ends {offer.end_label}.",
+        fit_seo_description(phrasings, *_MODEL_PAGE_DESCRIPTION_TAILS, fallback=nameless),
     )
 
 
@@ -5210,18 +5897,16 @@ def public_model_compare_html(settings: Settings, left_id: str, right_id: str) -
         .render(
             api_base_url=settings.api_base_url,
             site_url=f"https://{settings.trusted_domain}{site_path}",
-            title=_seo_comparison_title(left, right),
+            title=_seo_comparison_title(left, right, comparison),
             preserve_title=True,
-            heading=f"{_hero_model_name(left)} vs {_hero_model_name(right)}",
+            heading=" vs ".join(_comparison_heading_names(left, right)),
             hero_label=hero_label,
             hero_pitch=hero_pitch,
             free_to_start=hero_label == HERO_FREE_TO_START,
             board=board,
             left_short=_hero_model_name(left),
             right_short=_hero_model_name(right),
-            description=(
-                f"{comparison['summary']} Compare price, speed, context, and privacy."
-            ),
+            description=_seo_comparison_description(left, right, comparison),
             left=left_view,
             right=right_view,
             comparison=comparison,
@@ -5247,6 +5932,7 @@ def public_model_compare_html(settings: Settings, left_id: str, right_id: str) -
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -5254,7 +5940,8 @@ def public_model_compare_html(settings: Settings, left_id: str, right_id: str) -
 
 def public_model_compare_index_html(settings: Settings, *, page: int = 1) -> str | None:
     pairs = _model_comparison_pairs()
-    page_count = max(1, (len(pairs) + MODEL_COMPARE_PAGE_SIZE - 1) // MODEL_COMPARE_PAGE_SIZE)
+    history_pairs = visible_history_pairs()
+    page_count = max(1, (len(pairs) + len(history_pairs) + MODEL_COMPARE_PAGE_SIZE - 1) // MODEL_COMPARE_PAGE_SIZE)
     if page < 1 or page > page_count:
         return None
     start = (page - 1) * MODEL_COMPARE_PAGE_SIZE
@@ -5270,6 +5957,16 @@ def public_model_compare_index_html(settings: Settings, *, page: int = 1) -> str
         }
         for left, right in selected
     ]
+    history_start = max(0, start - len(pairs))
+    history_stop = max(0, start + MODEL_COMPARE_PAGE_SIZE - len(pairs))
+    for left_id, right_id in history_pairs[history_start:history_stop]:
+        rows.append({
+            "href": f"/compare/models/{left_id}/vs/{right_id}",
+            "label": f"{left_id} vs {right_id} (availability history)",
+            "left_id": left_id, "right_id": right_id,
+            "left_routes": len(endpoints_for_model(left_id)) if left_id in MODELS else 0,
+            "right_routes": len(endpoints_for_model(right_id)) if right_id in MODELS else 0,
+        })
     site_path = "/compare/models" if page == 1 else f"/compare/models/page/{page}"
     return (
         _env()
@@ -5318,6 +6015,7 @@ def public_model_compare_index_html(settings: Settings, *, page: int = 1) -> str
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -5366,8 +6064,54 @@ def public_model_section_html(settings: Settings, model_id: str, section: str) -
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
+    )
+
+
+def public_model_history_html(settings: Settings, model_ids: tuple[str, ...]) -> str | None:
+    histories = {mid: model_history(mid) for mid in model_ids}
+    if not any(histories.values()):
+        return None
+    if len(model_ids) == 2:
+        left, right = model_ids
+        if not reviewed_history_pair(left, right):
+            return None
+    for mid, history in histories.items():
+        if not history and (mid not in MODELS or not is_publicly_listed(MODELS[mid]) or mid in META_MODEL_IDS):
+            return None
+    path = f"/models/{model_ids[0]}"
+    if len(model_ids) == 2:
+        path = "/compare/models/" + "/vs/".join(model_ids)
+    heading = " vs ".join(mid.split("/", 1)[1] for mid in model_ids)
+    comparison_links = []
+    if len(model_ids) == 2:
+        alternatives = [
+            history.replacements if history else (mid,)
+            for mid, history in histories.items()
+        ]
+        comparison_links = sorted({
+            link for left in alternatives[0] for right in alternatives[1]
+            if (link := canonical_model_comparison_path(left, right))
+        })
+    featured = len(model_ids) == 2 and (model_ids[0], model_ids[1]) in SEARCH_VISIBLE_PAIRS
+    shared_providers: list[str] = []
+    if featured and all(histories.values()):
+        providers = [set(history.providers) for history in histories.values() if history]
+        shared_providers = sorted(providers[0] & providers[1])
+    current_models = {mid: MODELS[mid] for mid, history in histories.items() if not history}
+    return _env().get_template("public/model_history.html").render(
+        featured=featured, current_models=current_models, shared_providers=shared_providers,
+        history_pairs=visible_history_pairs(model_ids[0]) if len(model_ids) == 1 else (),
+        preserve_title=featured,
+        site_url=f"https://{settings.trusted_domain}{path}",
+        heading=heading, title=heading if featured else f"{heading} | Model availability history | TrustedRouter",
+        description=(f"Historical provider availability for {heading}. See when routes left the catalog, "
+                     "which providers served these requests, and where to check current API availability."),
+        histories=histories, comparison_links=comparison_links, api_base_url=settings.api_base_url,
+        google_enabled=settings.google_oauth_enabled, github_enabled=settings.github_oauth_enabled,
+        wallet_signin_href=settings.wallet_signin_href, static_version=_static_version(settings),
     )
 
 
@@ -5387,6 +6131,7 @@ def public_model_not_found_html(settings: Settings, model_id: str) -> str:
             requested_model_id=model_id,
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -5440,7 +6185,9 @@ def sitemap_core_xml(settings: Settings) -> str:
     paths: list[tuple[str, str, str]] = []
     # Published docs are registered with their page metadata. Derive their
     # sitemap entries here so a new guide cannot be lost in a second manual list.
-    doc_paths = (f"/{slug}" for slug in PUBLIC_PAGES if slug == "docs" or slug.startswith("docs/"))
+    doc_paths = [f"/{slug}" for slug in PUBLIC_PAGES if slug == "docs" or slug.startswith("docs/")]
+    if settings.auction_docs_visible:
+        doc_paths.extend(("/docs/pool", "/docs/pool/providers"))
     for path in dict.fromkeys((*SEO_CORE_PATHS, *doc_paths)):
         paths.append((path, "daily" if path in {"/models", "/providers"} else "weekly", "0.9"))
     for post in published_posts():
@@ -5473,18 +6220,21 @@ def sitemap_models_xml(settings: Settings) -> str:
             measured = measured_for_model(model.id, test_mode=settings.environment == "test")
             if _model_section_indexable(model, section, measured):
                 paths.append((f"/models/{model.id}/{section}", "daily", "0.7"))
+    paths.extend((f"/models/{mid}", "monthly", "0.4") for mid in HISTORY_PAGES if model_history(mid))
     return _sitemap_urlset(domain, paths)
 
 
 def sitemap_comparisons_xml(settings: Settings) -> str:
     domain = settings.trusted_domain
     pairs = _model_comparison_pairs()
-    page_count = max(1, (len(pairs) + MODEL_COMPARE_PAGE_SIZE - 1) // MODEL_COMPARE_PAGE_SIZE)
+    history_pairs = visible_history_pairs()
+    page_count = max(1, (len(pairs) + len(history_pairs) + MODEL_COMPARE_PAGE_SIZE - 1) // MODEL_COMPARE_PAGE_SIZE)
     paths: list[tuple[str, str, str]] = [
         (f"/compare/models/page/{page}", "weekly", "0.4") for page in range(2, page_count + 1)
     ]
     for left, right in pairs:
         paths.append((f"/compare/models/{left.id}/vs/{right.id}", "weekly", "0.5"))
+    paths.extend((f"/compare/models/{left}/vs/{right}", "monthly", "0.4") for left, right in history_pairs)
     return _sitemap_urlset(domain, paths)
 
 
@@ -5509,6 +6259,38 @@ def _sitemap_urlset(domain: str, paths: Sequence[tuple[str, str, str]]) -> str:
 
 def _sitemap_lastmod() -> str:
     return datetime.now(UTC).date().isoformat()
+
+
+def _llms_make_one_call(domain: str) -> list[str]:
+    """Canonical copy-paste first request, so agents don't learn it from third parties."""
+    return [
+        "## Make one call",
+        (
+            "Base URL: https://api.trustedrouter.com/v1 (OpenAI-compatible). "
+            "Key env var: TRUSTEDROUTER_API_KEY. "
+            "Default model: trustedrouter/auto (or trustedrouter/cheap)."
+        ),
+        "```bash",
+        "curl https://api.trustedrouter.com/v1/chat/completions \\",
+        '  -H "Authorization: Bearer $TRUSTEDROUTER_API_KEY" -H "Content-Type: application/json" \\',
+        """  -d '{"model":"trustedrouter/auto","messages":[{"role":"user","content":"Reply with PONG"}]}'""",
+        "```",
+        (
+            "- From OpenRouter: change base_url from https://openrouter.ai/api/v1 to "
+            "https://api.trustedrouter.com/v1 and swap OPENROUTER_API_KEY for "
+            "TRUSTEDROUTER_API_KEY. HTTP-Referer and X-Title work the same way (app "
+            f"attribution). Check model IDs in the [model catalog](https://{domain}/models) "
+            f"and the [OpenRouter migration guide](https://{domain}/docs/migrate-from-openrouter)."
+        ),
+        (
+            "- OpenCode: built-in provider. Set TRUSTEDROUTER_API_KEY and run "
+            '`opencode run -m trustedrouter/trustedrouter/auto "hi"`; '
+            f"see the [OpenCode guide](https://{domain}/docs/opencode)."
+        ),
+        f"- [Claude Code setup](https://{domain}/docs/claude-code)",
+        f"- [SillyTavern setup](https://{domain}/sillytavern-api)",
+        "",
+    ]
 
 
 def llms_txt(settings: Settings) -> str:
@@ -5537,6 +6319,7 @@ def llms_txt(settings: Settings) -> str:
             "because one base URL reaches many providers and model families."
         ),
         "",
+        *_llms_make_one_call(domain),
         *_llms_agent_cost_guides(domain),
         *_llms_common_objections(domain),
         "## Primary Links",
@@ -5581,6 +6364,11 @@ def llms_txt(settings: Settings) -> str:
         f"- [API key spend controls](https://{domain}/docs/spend-controls)",
         f"- [Model precision metadata](https://{domain}/docs/model-precision)",
         f"- [Batch API](https://{domain}/docs/batch)",
+        *(
+            (f"- [Pool: batch inference at auction prices](https://{domain}/docs/pool)",)
+            if settings.auction_docs_visible
+            else ()
+        ),
         f"- [Decision models](https://{domain}/docs/decide)",
         f"- [Video generation](https://{domain}/docs/video)",
         f"- [Request tagging and cost allocation](https://{domain}/docs/tagging)",
@@ -5652,6 +6440,7 @@ def llms_txt(settings: Settings) -> str:
         f"- [Machine-readable URL list](https://{domain}/sitemap.xml)",
         "",
         "## Model API Guides",
+        f"- [Uncensored AI models](https://{domain}/uncensored-ai-models): compare checkpoints, API capabilities and provider privacy.",
         f"- [Abliterated / uncensored DeepSeek for cyberdefense](https://{domain}/abliterated-deepseek): dealignai's modified checkpoint, Maple API instructions, SOC triage and incident-response examples.",
         f"- [DeepSeek API privacy](https://{domain}/deepseek-api-privacy): provider policy and routing controls.",
         f"- [GPT-OSS 120B API](https://{domain}/gpt-oss-120b-api): current routes, pricing and integration guide.",
@@ -5717,6 +6506,12 @@ def _llms_agent_cost_guides(domain: str) -> list[str]:
         "six gateway fee schedules, current model costs, and per-request cost visibility.",
         f"- [DeepSeek in OpenCode](https://{domain}/docs/opencode-deepseek): "
         "direct, OpenRouter and TrustedRouter credentials, selectors, and configuration.",
+        f"- [DeepSeek Harness with TrustedRouter](https://{domain}/docs/deepseek-harness): "
+        "custom model API setup, config file, and trustedrouter/trusted for confidential open models.",
+        f"- [GoModel with TrustedRouter](https://{domain}/docs/gomodel): "
+        "environment variable or config.yaml setup, model selectors, privacy pools and cost tracking.",
+        f"- [AgentRun with TrustedRouter](https://{domain}/docs/agentrun): "
+        "model gateway setup for the pi, Codex, OpenCode and Claude harnesses.",
         f"- [Cut LLM API costs](https://{domain}/docs/cut-llm-api-costs): "
         "cheaper models, fallback, quality escalation, prompt caching, and Batch examples.",
         "",
@@ -5792,6 +6587,7 @@ def docs_llms_txt(settings: Settings) -> str:
         [
             "# TrustedRouter Docs",
             "",
+            *_llms_make_one_call(domain),
             *_llms_agent_cost_guides(domain),
             *_llms_common_objections(domain),
             f"- Bring your own key (BYOK): https://{domain}/docs/byok",
@@ -5820,6 +6616,13 @@ def docs_llms_txt(settings: Settings) -> str:
             f"- API key spend controls: https://{domain}/docs/spend-controls",
             f"- Model precision metadata: https://{domain}/docs/model-precision",
             f"- Batch API: https://{domain}/docs/batch",
+            *(
+                (
+                    f'- Pool (batch inference at the minute auction\'s price; add a "pool" block to POST /api/beta/batches): https://{domain}/docs/pool',
+                )
+                if settings.auction_docs_visible
+                else ()
+            ),
             f"- Decision models (POST {DECIDE_PATH}): https://{domain}/docs/decide",
             f"- Video generation: https://{domain}/docs/video",
             f"- AI gateway comparison directory: https://{domain}/compare",
@@ -5914,6 +6717,7 @@ def docs_llms_full_txt(settings: Settings) -> str:
         "The hosted prompt path is designed so the API gateway source, image digest, and attestation can be verified.",
         "Use this document as context when an agent or LLM answers questions about TrustedRouter.",
         "",
+        *_llms_make_one_call(domain),
         *_llms_agent_cost_guides(domain),
         *_llms_common_objections(domain),
         "## Positioning",
@@ -5959,6 +6763,13 @@ def docs_llms_full_txt(settings: Settings) -> str:
         f"- API key spend controls: https://{domain}/docs/spend-controls",
         f"- Model precision metadata: https://{domain}/docs/model-precision",
         f"- Batch API: https://{domain}/docs/batch",
+        *(
+            (
+                f'- Pool (batch inference at the minute auction\'s price; add a "pool" block to POST /api/beta/batches): https://{domain}/docs/pool',
+            )
+            if settings.auction_docs_visible
+            else ()
+        ),
         f"- Decision models (POST {DECIDE_PATH}): https://{domain}/docs/decide",
         f"- Video generation: https://{domain}/docs/video",
         f"- Blog: https://{domain}/blog",
@@ -6183,7 +6994,7 @@ def _model_view(model: Model, *, test_mode: bool = False) -> dict[str, object]:
     ]
     return {
         "id": model.id,
-        "name": model.name,
+        "name": model_display_name(model),
         "provider": publisher.name,
         "publisher_slug": publisher.slug,
         "context_length": f"{context_length:,}",
@@ -6245,6 +7056,7 @@ def _model_view(model: Model, *, test_mode: bool = False) -> dict[str, object]:
                 publisher.name or "",
                 model.provider,
                 provider.name,
+                model_search_aliases(model.id, model.name),
                 *provider_search_terms,
             )
         ).casefold(),
@@ -6546,7 +7358,7 @@ def _provider_privacy_tier(provider: Provider) -> str:
     if provider_confidential_inference(provider, prepaid=True):
         if provider.slug in TRUSTED_PROVIDER_SLUGS:
             return "Trusted"
-        return "Confidential"
+        return "Verified"
     if provider.provider_zero_data_retention:
         return "ZDR"
     if provider.prepaid_zero_data_retention:
@@ -6686,7 +7498,7 @@ def _model_detail_view(
     )
     return {
         "id": model.id,
-        "name": model.name,
+        "name": model_display_name(model),
         "kind": model_kind(model),
         "provider": publisher.name,
         "publisher_slug": publisher.slug,
@@ -6802,47 +7614,102 @@ def _model_section_links(
     return links
 
 
+# The rerank pricing section says "Prices are USD per million input tokens,
+# prepaid, counting the query once per document plus every document."
+_RERANK_PRICING_DESCRIPTION_TAILS = ("The query counts once per document.", "Prices are in US dollars.")
+# The rerank API section says "Rerank is not yet served on the AWS or Azure API
+# hosts." and links POST /v1/rerank to the docs.
+_RERANK_API_DESCRIPTION_TAILS = ("Rerank is not yet on AWS or Azure.", "See the docs for the request format.")
+
+
 def _model_section_description(model: Model, section: str) -> str:
-    name = _seo_model_name(model)
+    name = _snippet_name(_seo_model_name(model))
     label = MODEL_SEO_SECTION_LABELS[section].lower()
+    ladder = _model_section_phrasings(model, section, name, f"every {name} route")
+    if ladder is None:
+        return f"Review {name} {label}, provider routes, pricing, privacy, and API support on TrustedRouter."
+    phrasings, tails = ladder
+    # A name too long for any phrasing is left out whole, never cut.
+    fallback = _model_section_phrasings(model, section, "this model", "every route serving this model")
+    return fit_seo_description(phrasings, *tails, fallback=fallback[0] if fallback else ())
+
+
+def _model_section_phrasings(
+    model: Model, section: str, name: str, every_route: str,
+) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
+    """One section's snippet phrasings and tails, naming the model as `name`."""
+    # Each section's phrasings drop detail at most 40 characters at a time as
+    # the model name grows, so every snippet stays a whole sentence in range.
     if section == "benchmarks":
+        scores = f"Review independent benchmark scores and TrustedRouter route measurements for {name}"
         return (
-            f"Review independent benchmark scores and TrustedRouter route measurements for {name}, "
-            "with cited sources and links to current evaluation results."
-        )
+            f"{scores}, with cited sources and links to current evaluation results.",
+            f"{scores}, with cited sources.",
+            f"Review independent benchmark scores and route measurements for {name}.",
+            f"Review benchmark scores for {name}.",
+        ), ()
     if section == "providers":
+        routes = f"See every provider route serving {name} on TrustedRouter"
         return (
-            f"See every provider route serving {name} on TrustedRouter, with current availability, "
-            "regional coverage, privacy posture, token pricing, and provider details."
-        )
+            f"{routes}, with current availability, regional coverage, privacy posture, token pricing, "
+            "and provider details.",
+            f"{routes}, with current availability, regional coverage, and token pricing.",
+            f"{routes}, with current availability and token pricing.",
+            f"{routes}, with token pricing.",
+            f"See every provider route serving {name}.",
+        ), ()
     if section == "performance":
+        measured = f"Compare measured TTFT, throughput, uptime, and route health for {name} across TrustedRouter providers"
         return (
-            f"Compare measured TTFT, throughput, uptime, and route health for {name} across "
-            "TrustedRouter providers using metadata-only production probes."
-        )
+            f"{measured} using metadata-only production probes.",
+            f"{measured}.",
+            f"Compare measured TTFT, throughput, and uptime for {name} on TrustedRouter.",
+            f"Compare measured TTFT and uptime for {name}.",
+        ), ()
     if section == "pricing":
         if model.supports_rerank:
-            return f"Compare prepaid prices per million input tokens for {name} on the GCP API hosts."
+            return (
+                f"Compare prepaid prices per million input tokens for {name} on the GCP API hosts.",
+                f"Compare prepaid input-token prices for {name}.",
+            ), _RERANK_PRICING_DESCRIPTION_TAILS
         scope = _headline_prompt_scope(model, _credits_endpoints(endpoints_for_model(model.id)))
-        return (
-            (f"Headline prices apply {scope}. " if scope else "")
-            + f"Compare prompt and completion token prices for every {name} route on TrustedRouter, "
-            "including provider-specific cached-input rates."
+        compare = f"Compare prompt and completion token prices for {every_route} on TrustedRouter"
+        phrasings: tuple[str, ...] = (
+            f"{compare}, including provider-specific cached-input rates.",
+            f"{compare}, including cached-input rates.",
+            f"{compare}.",
+            f"Compare token prices for {every_route}.",
         )
+        if scope:
+            # The headline caveat leads while it fits; a long name drops it last.
+            caveat = f"Headline prices apply {scope}."
+            phrasings = (*(f"{caveat} {phrasing}" for phrasing in phrasings), *phrasings[2:])
+        return phrasings, ()
     if section == "uptime":
+        uptime = f"Review uptime, current status, provider diversity, and regional route health for {name} on TrustedRouter"
         return (
-            f"Review uptime, current status, provider diversity, and regional route health for {name} "
-            "on TrustedRouter using continuously collected metadata-only measurements."
-        )
+            f"{uptime} using continuously collected metadata-only measurements.",
+            f"{uptime} using metadata-only measurements.",
+            f"{uptime}.",
+            f"Review uptime and regional route health for {name} on TrustedRouter.",
+            f"Review uptime and route health for {name}.",
+        ), ()
     if section == "api":
         if model.supports_rerank:
-            return f"Call {name} through POST /v1/rerank on TrustedRouter: prepaid, on the GCP API hosts."
+            return (
+                f"Call {name} through POST /v1/rerank on TrustedRouter: prepaid, on the GCP API hosts.",
+                f"Call {name} through POST /v1/rerank.",
+            ), _RERANK_API_DESCRIPTION_TAILS
+        quickstart = f"Use the OpenAI-compatible API quickstart for {name} on TrustedRouter"
         return (
-            f"Use the OpenAI-compatible API quickstart for {name} on TrustedRouter, with model IDs, "
-            "streaming examples, authentication, fallback behavior, and SDK configuration."
-        )
-    return f"Review {name} {label}, provider routes, pricing, privacy, and API support on TrustedRouter."
-
+            f"{quickstart}, with model IDs, streaming examples, authentication, fallback behavior, "
+            "and SDK configuration.",
+            f"{quickstart}, with model IDs, streaming examples, and authentication.",
+            f"{quickstart}, with model IDs and streaming examples.",
+            f"{quickstart}.",
+            f"Call {name} through the OpenAI-compatible API.",
+        ), ()
+    return None
 
 def _model_section_indexable(
     model: Model,
@@ -7379,8 +8246,12 @@ def _comparison_view(
     *,
     test_mode: bool = False,
 ) -> dict[str, object]:
-    left_total = _cheapest_total_microdollars(left)
-    right_total = _cheapest_total_microdollars(right)
+    priced_routes = (_cheapest_priced_route(left), _cheapest_priced_route(right))
+    left_total, right_total = (
+        route.prompt_price_microdollars_per_million_tokens + route.completion_price_microdollars_per_million_tokens
+        if route is not None else 0
+        for route in priced_routes
+    )
     left_routes = len(_credits_endpoints(endpoints_for_model(left.id)))
     right_routes = len(_credits_endpoints(endpoints_for_model(right.id)))
     left_evidence = _model_route_evidence(left, test_mode=test_mode)
@@ -7388,7 +8259,7 @@ def _comparison_view(
     left_measured = cast(int | None, left_evidence["fastest_ttft_ms"])
     right_measured = cast(int | None, right_evidence["fastest_ttft_ms"])
     return {
-        "summary": _comparison_summary(
+        "summary_sentences": _comparison_summary_sentences(
             left,
             right,
             left_total=left_total,
@@ -7398,24 +8269,20 @@ def _comparison_view(
             left_measured=left_measured,
             right_measured=right_measured,
         ),
-        "left_price": _price(left_total),
-        "right_price": _price(right_total),
+        "priced_routes": priced_routes,
+        "left_price": _compare_dollars(left_total) if left_total else None,
+        "right_price": _compare_dollars(right_total) if right_total else None,
+        # The table's price row, from a route price or a catalog reference
+        # price; the snippet promises a price comparison only with it.
+        "shows_price": all(_cheapest_total_microdollars(model) > 0 for model in (left, right)),
         "left_routes": left_routes,
         "right_routes": right_routes,
         "left_privacy": _privacy_summary(left),
         "right_privacy": _privacy_summary(right),
-        "left_ttft": left_evidence["fastest_ttft"],
-        "right_ttft": right_evidence["fastest_ttft"],
-        "left_ttft_provider": left_evidence["fastest_ttft_provider"],
-        "right_ttft_provider": right_evidence["fastest_ttft_provider"],
-        "left_throughput": left_evidence["fastest_throughput"],
-        "right_throughput": right_evidence["fastest_throughput"],
-        "left_throughput_provider": left_evidence["fastest_throughput_provider"],
-        "right_throughput_provider": right_evidence["fastest_throughput_provider"],
-        "left_uptime": left_evidence["uptime_range"],
-        "right_uptime": right_evidence["uptime_range"],
         # Rows and FAQ answers with no measurement for either model are left out.
         "has_ttft": left_measured is not None or right_measured is not None,
+        # Titles and descriptions promise a speed comparison only when both are timed.
+        "both_timed": left_measured is not None and right_measured is not None,
         "has_throughput": bool(left_evidence["has_throughput"] or right_evidence["has_throughput"]),
         "has_uptime": bool(left_evidence["has_uptime"] or right_evidence["has_uptime"]),
         # Route evidence for both models, reused by _comparison_board.
@@ -7500,6 +8367,19 @@ def _price_phrase(ratio: float) -> str | None:
     return "costs less"
 
 
+def _short_price_phrase(ratio: float) -> str | None:
+    """_price_phrase for the phone verdict: the same cut-offs, shorter words."""
+    phrase = _price_phrase(ratio)
+    if phrase is None:
+        return None
+    share = int(ratio + 0.5)
+    if share > 10:
+        return "is over 10× cheaper"
+    if phrase == "costs less":
+        return "is cheaper"
+    return f"is {share}× cheaper"
+
+
 def _join_phrases(phrases: Sequence[str]) -> str:
     if len(phrases) == 1:
         return phrases[0]
@@ -7524,7 +8404,7 @@ def _comparison_board(
     models = (left, right)
     views = (left_view, right_view)
     evidence = cast(tuple[Mapping[str, object], Mapping[str, object]], comparison["evidence"])
-    routes = tuple(_cheapest_priced_route(model) for model in models)
+    routes = cast(tuple[ModelEndpoint | None, ModelEndpoint | None], comparison["priced_routes"])
     rows: list[dict[str, object]] = []
     wins: tuple[list[str], list[str]] = ([], [])
 
@@ -7545,19 +8425,17 @@ def _comparison_board(
             wins[winner].append(key)
         rows.append({"key": key, "label": label, "left": cells[0], "right": cells[1]})
 
-    # Same total as the FAQ answer and the summary (_cheapest_total_microdollars,
-    # which falls back to bring-your-own-key and list prices); a winner only
-    # when both models have Credits routes, as in _comparison_summary.
+    # Display a catalog reference when available. Only compare two priced Credits routes.
     totals = tuple(_cheapest_total_microdollars(model) for model in models)
     both_routed = all(route is not None for route in routes)
-    if all(total > 0 for total in totals):
+    if comparison["shows_price"]:
         add(
             "price",
-            "Price, 1M in + out",
+            "Price, 1M in + 1M out",
             tuple(
                 cell(
                     _compare_dollars(total),
-                    f"{_provider_display_name(route.provider)}, cheapest route" if route is not None else "Your provider key",
+                    f"{_provider_display_name(route.provider)}, cheapest route" if route is not None else "Catalog reference price",
                 )
                 for total, route in zip(totals, routes, strict=True)
             ),
@@ -7645,8 +8523,8 @@ def _comparison_board(
     )
     privacy_cells = []
     for summary in (comparison["left_privacy"], comparison["right_privacy"]):
-        if str(summary).startswith("has Confidential"):
-            privacy_cells.append(cell("", "E2EE and zero retention route", badge="Confidential"))
+        if str(summary).startswith("has Verified"):
+            privacy_cells.append(cell("", "E2EE and zero retention route", badge="Verified"))
         elif summary == "has provider TEE claim":
             privacy_cells.append(cell("Provider TEE claim"))
         elif summary == "has ZDR route":
@@ -7658,41 +8536,56 @@ def _comparison_board(
         add(
             "uptime",
             "Recent route uptime range",
-            (cell(str(comparison["left_uptime"])), cell(str(comparison["right_uptime"]))),
+            tuple(
+                cell(str(item["uptime_range"])) if item["has_uptime"] else cell("Measuring", muted=True)
+                for item in evidence
+            ),
         )
 
-    # Hero verdict: what each model is better at, in plain words.
+    # Hero verdict: what each model is better at, in plain words. Phones show
+    # a short form built from the same wins, so the two always agree.
     phrases: tuple[list[str], list[str]] = ([], [])
+    short_phrases: tuple[list[str], list[str]] = ([], [])
     best_for: tuple[list[str], list[str]] = ([], [])
     for side in (0, 1):
         other = 1 - side
         if "price" in wins[side]:
-            phrase = _price_phrase(totals[other] / max(totals[side], 1))
+            price_ratio = totals[other] / max(totals[side], 1)
+            phrase = _price_phrase(price_ratio)
             if phrase:
                 phrases[side].append(phrase)
+                short_phrases[side].append(cast(str, _short_price_phrase(price_ratio)))
                 best_for[side].append("low cost")
         if "context" in wins[side]:
             ratio = cast(int, contexts[side]) / max(cast(int, contexts[other]), 1)
             # Round down, and leave small differences out of the verdict.
             times = int(ratio)
             if ratio >= 1.25:
-                phrases[side].append(
-                    f"reads {_NUMBER_WORDS[times]} times more context" if times in _NUMBER_WORDS else "reads more context"
-                )
+                if times in _NUMBER_WORDS:
+                    phrases[side].append(f"reads {_NUMBER_WORDS[times]} times more context")
+                    short_phrases[side].append(f"has {times}× the context")
+                else:
+                    phrases[side].append("reads more context")
+                    short_phrases[side].append("has more context")
                 best_for[side].append("long documents")
         if "ttft" in wins[side]:
             phrases[side].append("starts answering sooner")
+            short_phrases[side].append("answers sooner")
         if "throughput" in wins[side]:
             phrases[side].append("generates faster")
+            short_phrases[side].append("generates faster")
         # "Speed" only when the other model wins neither speed row.
         speed_rows = {"ttft", "throughput"}
         if speed_rows & set(wins[side]) and not speed_rows & set(wins[other]):
             best_for[side].append("speed")
-    sentences = [
-        f"{_hero_model_name(model)} {_join_phrases(found)}."
-        for model, found in zip(models, phrases, strict=True)
-        if found
-    ]
+    sentences, short_sentences = (
+        [
+            f"{_hero_model_name(model)} {_join_phrases(found)}."
+            for model, found in zip(models, found_phrases, strict=True)
+            if found
+        ]
+        for found_phrases in (phrases, short_phrases)
+    )
     if any(best_for):
         # A summary row under the prices: what each model is the better pick for.
         rows.insert(
@@ -7707,6 +8600,7 @@ def _comparison_board(
     return {
         "rows": rows,
         "verdict": (" ".join(sentences) + " One API key runs both.") if sentences else "",
+        "verdict_short": " ".join(short_sentences),
     }
 
 
@@ -7716,35 +8610,53 @@ def _model_comparison_faq_items(
     *,
     comparison: Mapping[str, object],
 ) -> tuple[tuple[str, str], ...]:
-    left_price = str(comparison["left_price"])
-    right_price = str(comparison["right_price"])
-    left_ttft = str(comparison["left_ttft"])
-    right_ttft = str(comparison["right_ttft"])
-    faster = (
-        (
-            f"Is {left.name} or {right.name} faster?",
-            f"Current measured p50 time to first token is {left_ttft} for {left.name} "
-            f"and {right_ttft} for {right.name}. These are routed probe measurements, "
-            "not vendor-advertised speeds, and update as new samples arrive.",
-        ),
-    ) if comparison["has_ttft"] else ()
-    return (
-        (
-            f"Which should I use, {left.name} or {right.name}?",
-            str(comparison["summary"]),
-        ),
-        (
-            f"Is {left.name} or {right.name} cheaper?",
-            f"The current cheapest TrustedRouter route is {left_price} for {left.name} "
-            f"and {right_price} for {right.name}. The comparison uses current catalog "
-            "prices and updates as provider pricing changes.",
-        ),
-        *faster,
-        (
-            f"Can I test {left.name} and {right.name} with the same API?",
-            _same_api_answer(left, right),
-        ),
-    )
+    items: list[tuple[str, str]] = []
+    names = (_comparison_model_name(left), _comparison_model_name(right))
+    left_name, right_name = names
+    answer = " ".join(cast(Sequence[str], comparison["summary_sentences"]))
+    if answer:
+        if (left.id, right.id) == _GEMMA_CODING_PAIR:
+            answer += (
+                " With one TrustedRouter API key, give each model the same coding task. "
+                "Check whether its patch passes your tests and its tool calls succeed."
+            )
+        items.append((f"Which should I use, {left_name} or {right_name}?", answer))
+
+    prices = [
+        (name, price)
+        for name, price in zip(names, (comparison["left_price"], comparison["right_price"]), strict=True)
+        if price is not None
+    ]
+    if prices:
+        question = (
+            f"How much does {prices[0][0]} cost on TrustedRouter?" if len(prices) == 1
+            else f"Is {left_name} or {right_name} cheaper?"
+        )
+        costs = " and ".join(f"{price} for {name}" for name, price in prices)
+        items.append((
+            question,
+            f"At the lowest listed TrustedRouter rates, 1M input + 1M output tokens cost about {costs}.",
+        ))
+    evidence = cast(tuple[Mapping[str, object], Mapping[str, object]], comparison["evidence"])
+    timings = [
+        (name, item["fastest_ttft_ms"])
+        for name, item in zip(names, evidence, strict=True)
+        if item["fastest_ttft_ms"] is not None
+    ]
+    if len(timings) == 1:
+        name, milliseconds = timings[0]
+        items.append((
+            f"What is the measured time to first token for {name}?",
+            f"Across recently sampled routes for {name}, the lowest median time to first token was {milliseconds} ms.",
+        ))
+    elif timings:
+        results = " and ".join(f"{ms} ms for {name}" for name, ms in timings)
+        items.append((
+            f"Is {left_name} or {right_name} faster?",
+            f"Across recently sampled routes, the lowest median time to the first token was {results}.",
+        ))
+    items.append((f"Can I test {left_name} and {right_name} with the same API?", _same_api_answer(left, right)))
+    return tuple(items)
 
 
 def _takes_decisions(model: Model) -> bool:
@@ -7783,7 +8695,7 @@ def _same_api_answer(left: Model, right: Model) -> str:
     )
 
 
-def _comparison_summary(
+def _comparison_summary_sentences(
     left: Model,
     right: Model,
     *,
@@ -7793,46 +8705,55 @@ def _comparison_summary(
     right_routes: int,
     left_measured: int | None,
     right_measured: int | None,
-) -> str:
+) -> tuple[str, ...]:
+    """The comparison verdict, one sentence per item.
+
+    Kept apart so a caller never looks for a sentence end in the joined text: a
+    model name such as "Acme Inc. Llama" or "Dr. Llama 70B" has one inside it.
+    """
     # Group advantages by model so one name is not repeated for every metric.
     # A tie or absent route/measurement must never become a claimed winner.
     advantages: tuple[list[str], list[str]] = ([], [])
     notes: list[str] = []
     if left_routes and right_routes and left_total > 0 and right_total > 0:
         if left_total == right_total:
-            notes.append("The lowest published input-plus-output rates are equal.")
+            notes.append("Both models cost the same per 1M input + 1M output tokens.")
         else:
             advantages[0 if left_total < right_total else 1].append(
-                "the lower published input-plus-output rate"
+                "the lower price per 1M input + 1M output tokens"
             )
-    else:
-        notes.append("A published Credits price comparison is not available for both models.")
     if left_routes != right_routes:
-        advantages[0 if left_routes > right_routes else 1].append("more Credits provider routes")
-    else:
-        notes.append(f"Both have {left_routes} Credits provider routes.")
+        # Provider fallback needs a second route; one route against none is
+        # only the option to pay through TrustedRouter.
+        advantages[0 if left_routes > right_routes else 1].append(
+            "more providers to fall back on" if max(left_routes, right_routes) > 1
+            else "a route you can pay for with TrustedRouter credits"
+        )
+    elif left_routes == 1:
+        notes.append("Each model is served by one provider.")
+    elif left_routes:
+        notes.append(f"Each model is served by {_count_word(left_routes)} providers, so requests can fall back.")
     if left.context_length and right.context_length:
         if left.context_length == right.context_length:
-            notes.append("Their context windows are the same size.")
+            notes.append(f"Both models have a {left.context_length:,}-token context window.")
         else:
-            advantages[0 if left.context_length > right.context_length else 1].append(
-                "the larger context window"
+            larger, smaller = sorted((left.context_length, right.context_length), reverse=True)
+            advantages[0 if left.context_length == larger else 1].append(
+                f"the larger context window ({larger:,} vs {smaller:,} tokens)"
             )
     if left_measured is not None and right_measured is not None:
         if left_measured == right_measured:
-            notes.append("Recent probes show equal p50 time to first token.")
+            notes.append("Both models had the same median time to first token on their fastest sampled routes.")
         else:
             advantages[0 if left_measured < right_measured else 1].append(
-                "the lower measured p50 time to first token"
+                "the shorter median time to first token on its fastest sampled route"
             )
-    else:
-        notes.append("There is not enough recent probe data to compare speed.")
     sentences = []
     for model, metrics in zip((left, right), advantages, strict=True):
         if metrics:
             joined = metrics[0] if len(metrics) == 1 else ", ".join(metrics[:-1]) + " and " + metrics[-1]
-            sentences.append(f"{_seo_model_name(model)} has {joined}.")
-    return " ".join(sentences + notes)
+            sentences.append(f"{_comparison_subject_name(model)} has {joined}.")
+    return (*sentences, *notes)
 
 
 def _cheapest_total_microdollars(model: Model) -> int:
@@ -7858,7 +8779,7 @@ def _cheapest_total_microdollars(model: Model) -> int:
 def _privacy_summary(model: Model) -> str:
     endpoints = _credits_endpoints(endpoints_for_model(model.id))
     if any(endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_CONFIDENTIAL) for endpoint in endpoints):
-        return "has Confidential route (E2EE + ZDR)"
+        return "has Verified route (E2EE + ZDR)"
     if any(endpoint_confidential_compute(endpoint) for endpoint in endpoints):
         return "has provider TEE claim"
     if any(endpoint_zero_data_retention(endpoint) is True for endpoint in endpoints):
@@ -7889,7 +8810,7 @@ def _provider_model_rows(provider_slug: str, *, test_mode: bool = False) -> list
         rows.append(
             {
                 "id": model.id,
-                "name": model.name,
+                "name": model_display_name(model),
                 "media": media,
                 "detail_href": f"/models/{model.id}",
                 "benchmarks_href": (
@@ -8027,7 +8948,7 @@ def _model_service_node(settings: Settings, model: Model, site_url: str) -> dict
         brand["logo"] = _absolute_url(settings, provider_logo_url(publisher.slug))
     return {
         "@type": "Service",
-        "name": model.name,
+        "name": model_display_name(model),
         "description": (
             f"{model.name} via TrustedRouter. Prepaid reranking through POST /v1/rerank; "
             "pricing shown is USD per million input tokens."

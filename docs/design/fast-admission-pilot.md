@@ -237,10 +237,10 @@ The pilot's first minutes, from 04:55Z, ran with them:
   authorization row is not written and the best-effort refund is not
   taken (logged at error), or when a durable intent is never decided. The
   audit shows such holds; W2's turn-off drains them.
-- A refund that reaches the drain log (the owner out of reach) becomes a
-  winner with no boot binding, so the auditor's pending work alerts
-  `no_boot_binding` on every sweep and that pack is never marked done;
-  the lease does not retire. Money is unaffected.
+- A refund that reached the drain log (the owner out of reach) became a
+  winner with no boot binding, whose pack was never marked done, so the
+  lease did not retire. Money was unaffected. Refunds now state their boot,
+  and a winner with none no longer holds up its pack.
 
 ## What is not in the pilot
 

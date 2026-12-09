@@ -2,8 +2,8 @@
   "_about": "Provider-native supplement for FriendliAI serverless Model API routes. Verified against https://api.friendli.ai/serverless/v1/models on 2026-06-22.",
   "provider": "friendli",
   "source": "https://api.friendli.ai/serverless/v1/models",
-  "generated_at": "2026-11-27T13:06:32Z",
-  "model_count": 12,
+  "generated_at": "2026-12-09T10:24:50Z",
+  "model_count": 13,
   "models": [
     {
       "id": "meta-llama/llama-3.3-70b-instruct",
@@ -258,7 +258,8 @@
         "parallel-tool-calls",
         "structured-outputs",
         "reasoning"
-      ]
+      ],
+      "retirement_at": "2026-12-28T00:00:00Z"
     },
     {
       "display_name": "google/gemma-4-31B-it",
@@ -366,6 +367,34 @@
         "structured-outputs",
         "reasoning"
       ]
+    },
+    {
+      "display_name": "zai-org/GLM-5.4",
+      "title": "zai-org/GLM-5.4",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-5.4",
+      "upstream_id": "zai-org/GLM-5.4",
+      "supported_features": [
+        "tools",
+        "tool-choice",
+        "parallel-tool-calls",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "context_length": 1048576,
+      "input_token_price_per_m": 1400000,
+      "output_token_price_per_m": 4400000,
+      "cached_input_token_price_per_m": 260000
     }
   ]
 }

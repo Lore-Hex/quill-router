@@ -19,6 +19,7 @@ from trusted_router.catalog import (
 )
 from trusted_router.config import Settings
 from trusted_router.dashboard import (
+    _MODEL_PAGE_DESCRIPTION_TAILS,
     STATIC_DIR,
     _credits_endpoints,
     _price_label,
@@ -329,6 +330,31 @@ def test_lowest_price_claim_needs_a_cheaper_route_than_every_alternative(client,
     assert page.select_one("[data-launch-offer]") is not None
     assert page.select_one("[data-launch-offer-lead]") is None
     assert "lowest-price" not in page.text
+
+
+def test_launch_offer_snippet_tails_are_true_on_the_model_page(client, monkeypatch):
+    # Without the lowest-price claim the snippet is short, so it is padded with
+    # sentences about the page; each must describe what the page shows.
+    route = _other_credit_routes()[0]
+    monkeypatch.setitem(
+        MODEL_ENDPOINTS,
+        route.id,
+        replace(route, prompt_price_microdollars_per_million_tokens=RETAIL_MICRO_PER_M),
+    )
+    page = BeautifulSoup(client.get(f"/models/{MODEL_ID}").text, "html.parser")
+    description = page.find("meta", attrs={"name": "description"})["content"]
+    tails = _MODEL_PAGE_DESCRIPTION_TAILS
+    assert description.endswith(f" {tails[0]}") and 120 <= len(description) <= 160
+    stats = {node.get_text(strip=True) for node in page.select(".md-stat .md-label")}
+    route_details = {node.get_text(strip=True) for node in page.select(".md-detail-label")}
+    facts = {node.get_text(strip=True) for node in page.select(".md-facts dt")}
+    checks = {
+        "See token pricing and context limits.": {"Input / 1M", "Output / 1M", "Context"} <= stats,
+        "Check privacy policy and API support.": "Retention" in route_details and "Modes" in facts,
+        "Call it with an OpenAI-compatible API.": "from openai import OpenAI" in page.get_text(),
+    }
+    assert set(checks) == set(tails)
+    assert all(checks.values()), checks
 
 
 def test_launch_offer_lede_disappears_with_the_offer(client, monkeypatch):

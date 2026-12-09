@@ -196,8 +196,8 @@
       ],
       "routable": true,
       "input_token_price_per_m": 90000,
-      "output_token_price_per_m": 300000,
-      "cached_input_token_price_per_m": 50000
+      "output_token_price_per_m": 270000,
+      "cached_input_token_price_per_m": 45000
     },
     {
       "display_name": "qwen3:14b",
@@ -235,8 +235,8 @@
         "top_logprobs"
       ],
       "routable": true,
-      "input_token_price_per_m": 100000,
-      "output_token_price_per_m": 220000
+      "input_token_price_per_m": 170000,
+      "output_token_price_per_m": 340000
     },
     {
       "display_name": "euryale:33-70b",
@@ -322,7 +322,7 @@
     }
   ],
   "source": "https://eu.api.nextbit256.com/v1/models",
-  "generated_at": "2026-11-27T13:06:32Z",
+  "generated_at": "2026-12-09T10:24:50Z",
   "price_scale": "microdollars_per_million",
   "model_count": 8
 }

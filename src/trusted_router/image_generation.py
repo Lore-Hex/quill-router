@@ -12,8 +12,29 @@ from decimal import Decimal
 from typing import Final
 
 from trusted_router.pricing import customer_fixed_price_microdollars
+from trusted_router.provider_contracts import OPENAI_IMAGE_26
+
+XAI_IMAGINE_2: Final = "x-ai/grok-imagine-image-2.0"
+HY_IMAGE_NATIVE: Final = "hy-image-v3.5-preview"
+HY_IMAGE: Final = f"tencent/{HY_IMAGE_NATIVE}"
+# Tencent international image table: 15,000 tokens at $1.60/M, 1K only.
+HY_IMAGE_PRICES: Final = {"1k": 24_000}
+# Variants implemented by the enclave. xAI's 1.5K and image-edit tariffs
+# are deliberately not advertised until both request validation and billing support them.
+XAI_IMAGE_PRICES: Final = {"low_1k": 40_000, "low_2k": 60_000, "medium_1k": 60_000, "medium_2k": 80_000}
+# Frankfurt workspace (Global serving scope), single square 1024px output.
+# Native IDs retain the provider's ".0"; public IDs follow the model family.
+ALIBABA_IMAGES: Final = {
+    "qwen/qwen-image-3": ("qwen-image-3.0", 24_754),
+    "qwen/qwen-image-3-pro": ("qwen-image-3.0-pro", 34_380),
+    "qwen/qwen-image-2.1-pro": ("qwen-image-2.1-pro", 35_333),
+}
 
 IMAGE_MODEL_IDS: Final[tuple[str, ...]] = (
+    *OPENAI_IMAGE_26,
+    *ALIBABA_IMAGES,
+    HY_IMAGE,
+    XAI_IMAGINE_2,
     "openai/gpt-image-2.5-flare",
     "openai/gpt-image-2.5-sunburst",
     "google/gemini-3.1-flash-image",
@@ -31,15 +52,23 @@ IMAGE_MODEL_IDS: Final[tuple[str, ...]] = (
     "black-forest-labs/flux-2-pro",
     "black-forest-labs/flux-2-max",
     "black-forest-labs/flux-2-flex",
+    "black-forest-labs/flux-3-image-klein",
     "black-forest-labs/flux.1-schnell",
     "decart/lucy-image-2",
     "krea/krea-2-medium",
+    "krea/krea-2-large",
+    "krea/krea-2-medium-turbo",
+    "recraft/recraft-v4.1-flash-v2",
+    "bytedance-seed/seedream-4.5",
+    "bytedance-seed/seedream-5-0-flash",
+    "bytedance-seed/seedream-5-0-pro",
     "fal/flux-1-schnell",
 )
 IMAGE_MODEL_ID_SET: Final[frozenset[str]] = frozenset(IMAGE_MODEL_IDS)
 
 # Text-to-image only until edit input modalities are priced separately.
 OPENAI_IMAGE_MODEL_IDS: Final[frozenset[str]] = frozenset({
+    *OPENAI_IMAGE_26,
     "openai/gpt-image-2.5-flare", "openai/gpt-image-2.5-sunburst",
 })
 OPENAI_IMAGE_NATIVE_SIZES: Final[tuple[str, ...]] = (
@@ -55,6 +84,9 @@ GEMINI_IMAGE_MODEL_IDS: Final[frozenset[str]] = frozenset(
 )
 
 FIXED_IMAGE_PRICES_MICRODOLLARS: Final[dict[str, dict[str, int]]] = {
+    XAI_IMAGINE_2: XAI_IMAGE_PRICES,
+    HY_IMAGE: HY_IMAGE_PRICES,
+    **{model: {"1k": price} for model, (_, price) in ALIBABA_IMAGES.items()},
     "recraft/recraftv4_1_pro": {"2k": 210_000},
     "recraft/recraftv4_1_utility_pro": {"2k": 210_000},
     "recraft/recraftv4_1": {"1k": 35_000},
@@ -68,9 +100,16 @@ FIXED_IMAGE_PRICES_MICRODOLLARS: Final[dict[str, dict[str, int]]] = {
     "black-forest-labs/flux-2-pro": {"1k": 30_000},
     "black-forest-labs/flux-2-max": {"1k": 70_000},
     "black-forest-labs/flux-2-flex": {"1k": 50_000},
+    "black-forest-labs/flux-3-image-klein": {"1k": 9_000},
     "black-forest-labs/flux.1-schnell": {"1k": 1_364},
     "decart/lucy-image-2": {"480p": 10_000, "720p": 20_000},
     "krea/krea-2-medium": {"1k": 30_000},
+    "krea/krea-2-large": {"1k": 60_000},
+    "krea/krea-2-medium-turbo": {"1k": 15_000},
+    "recraft/recraft-v4.1-flash-v2": {"1k": 7_000},
+    "bytedance-seed/seedream-4.5": {"2k": 40_000},
+    "bytedance-seed/seedream-5-0-flash": {"2k": 18_000},
+    "bytedance-seed/seedream-5-0-pro": {"2k": 90_000},
     "fal/flux-1-schnell": {"1k": 3_146},
 }
 
@@ -172,7 +211,16 @@ def image_supported_parameters(model_id: str) -> dict[str, dict[str, object]]:
     parameters: dict[str, dict[str, object]] = {
         "n": {"type": "range", "min": 1, "max": 1, "default": 1},
     }
-    if model_id in OPENAI_IMAGE_MODEL_IDS:
+    if model_id in OPENAI_IMAGE_26:
+        parameters.update({
+            "size": {"type": "enum", "values": ["1024x1024"], "default": "1024x1024"},
+            "aspect_ratio": {"type": "enum", "values": ["1:1"], "default": "1:1"},
+            "quality": {"type": "enum", "values": ["low"], "default": "low"},
+            "output_format": {"type": "enum", "values": ["png"], "default": "png"},
+            "background": {"type": "enum", "values": ["auto"], "default": "auto"},
+            "input_references": {"type": "range", "min": 0, "max": 0},
+        })
+    elif model_id in OPENAI_IMAGE_MODEL_IDS:
         parameters.update({
             "size": {"type": "enum", "values": list(OPENAI_IMAGE_NATIVE_SIZES)},
             "aspect_ratio": {"type": "enum", "values": ["1:1", "3:2", "2:3", "4:3", "3:4", "16:9", "9:16", "21:9", "auto"], "default": "auto"},
@@ -180,6 +228,13 @@ def image_supported_parameters(model_id: str) -> dict[str, dict[str, object]]:
             "background": {"type": "enum", "values": ["auto", "transparent", "opaque"], "default": "auto"},
             "output_format": {"type": "enum", "values": ["png", "jpeg", "webp"], "default": "png"},
             "output_compression": {"type": "range", "min": 0, "max": 100, "default": 100},
+            "input_references": {"type": "range", "min": 0, "max": 0},
+        })
+    elif model_id == XAI_IMAGINE_2:
+        parameters.update({
+            "resolution": {"type": "enum", "values": ["1K", "2K"], "default": "1K"},
+            "quality": {"type": "enum", "values": ["low", "medium"], "default": "medium"},
+            "aspect_ratio": {"type": "enum", "values": ["1:1", "3:4", "4:3", "9:16", "16:9", "2:3", "3:2", "9:19.5", "19.5:9", "9:20", "20:9", "1:2", "2:1", "auto"], "default": "auto"},
             "input_references": {"type": "range", "min": 0, "max": 0},
         })
     elif model_id in GEMINI_IMAGE_MODEL_IDS:

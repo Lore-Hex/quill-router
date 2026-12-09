@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.drain_pass_clock import PassClock, injected_pass_time
 from tests.route_inventory import effective_routes
 from tests.test_async_settle_drain import seed
 from tests.test_service_surface_secret_isolation import _SENSITIVE_TEST_VALUES
@@ -67,12 +68,20 @@ def inventory_settings(surface, enabled):
 
 
 def inventory(app, retired_route_delta=None, *, abliterated_page=False, management_key=False, console_support=False,
-              wallet_email_verify=False, routing_evidence=False, request_billing=False,
+              wallet_email_verify=False, routing_evidence=False, request_billing=False, pool_orders=False,
               byok_docs=False, notes=False, activity_tags=False, rerank_catalog=False, rerank_gateway=False,
               evidence_surface=None):
     routes = sorted([path, sorted(getattr(route, "methods", []) or []),
                      getattr(getattr(route, "endpoint", None), "__qualname__", "")]
                     for path, route in effective_routes(app))
+    # Pin these two public-document redirects to the observer only; all
+    # remaining routes must still match the complete frozen inventory.
+    for path in ("/openapi.json", "/bedrock-group-buy"):
+        redirect = [path, ["GET", "HEAD"], "register_public_routes.<locals>.observer_public_document"]
+        expected = evidence_surface == "observer"
+        assert routes.count(redirect) == int(expected)
+        if expected:
+            routes.remove(redirect)
     if evidence_surface:
         evidence = ["/trust/control-plane.json", ["GET"], "register_control_plane_evidence.<locals>.trust_control_plane"]
         exists = evidence_surface in {"control", "public", "observer", "combined"}
@@ -82,6 +91,27 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
         if evidence_surface in {"public", "observer", "combined"}:
             routes.append([evidence[0], evidence[1], "register_public_routes.<locals>.trust_control_plane"])
     for prefix in ("", "/v1"):
+        growth = [prefix + "/internal/gateway/growth-attempts", ["POST"], "register.<locals>.growth_attempts"]
+        has_receiver = evidence_surface in {"combined", "internal"}
+        assert routes.count(growth) == int(has_receiver)
+        if has_receiver:
+            routes.remove(growth)
+        for suffix, handler in (("prepare", "prepare"), ("claim", "claim"),
+                                ("{job_id}/lookup", "lookup"), ("{job_id}/receipt", "record"),
+                                ("{job_id}/rejected", "rejected")):
+            design = [f"{prefix}/internal/gateway/designs/{suffix}", ["POST"], f"register.<locals>.{handler}"]
+            assert routes.count(design) == int(has_receiver)
+            if has_receiver:
+                routes.remove(design)
+        # Pool's gateway-facing routes, beside the gateway's other internal ones.
+        for suffix, handler in (("orders/register", "register_order"), ("orders/ready", "ready_orders"),
+                                ("orders/status", "order_status"), ("orders/cancel", "cancel_order"),
+                                ("grants/claim", "claim_grants"), ("grants/renew", "renew_grant"),
+                                ("grants/settle", "settle_grant"), ("grants/overload", "overload_grant")):
+            pool_route = [f"{prefix}/internal/gateway/auction/{suffix}", ["POST"], f"register.<locals>.{handler}"]
+            assert routes.count(pool_route) == int(has_receiver)
+            if has_receiver:
+                routes.remove(pool_route)
         catalog_route = [f"{prefix}/rerank/models", ["GET"],
                          "register_catalog_routes.<locals>.rerank_models"]
         assert routes.count(catalog_route) == int(rerank_catalog)
@@ -94,14 +124,20 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
             routes.remove(gateway_route)
             routes.append([f"{prefix}/rerank", ["POST"], "register_compat_stub_routes.<locals>.rerank"])
     routes.sort()
-    # Only the two reviewed billing-lookup aliases may extend this inventory;
-    # keep the frozen lifecycle and all other route identities unchanged.
+    # Only the reviewed billing-lookup and Pool orders API aliases may extend
+    # this inventory; keep the frozen lifecycle and all other route identities
+    # unchanged.
     for prefix in ("", "/v1"):
         billing_route = [f"{prefix}/requests/{{gateway_request_id}}/billing", ["GET"],
                          "register_activity_routes.<locals>.request_billing"]
         assert routes.count(billing_route) == int(request_billing)
         if request_billing:
             routes.remove(billing_route)
+        pool_orders_route = [f"{prefix}/pool/orders", ["GET"],
+                             "register_pool_orders_routes.<locals>.list_pool_orders"]
+        assert routes.count(pool_orders_route) == int(pool_orders)
+        if pool_orders:
+            routes.remove(pool_orders_route)
     # The BYOK documentation page and its slash alias are public HTML only.
     # Pin their identities and absence on other surfaces; retain every frozen
     # API, lifecycle, and state assertion below.
@@ -113,6 +149,9 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
                           ("/docs/opencode", "opencode_docs"),
                           ("/docs/claude-code", "claude_code_docs"),
                           ("/docs/opencode-deepseek", "opencode_deepseek_docs"),
+                          ("/docs/deepseek-harness", "deepseek_harness_docs"),
+                          ("/docs/gomodel", "gomodel_docs"),
+                          ("/docs/agentrun", "agentrun_docs"),
                           ("/docs/cut-llm-api-costs", "cut_llm_api_costs_docs"),
                           ("/llm-gateway-pricing", "llm_gateway_pricing"),
                           ("/api/docs", "legacy_api_reference"),
@@ -126,7 +165,13 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
                           ("/docs/openapi", "legacy_openapi_spec"),
                           ("/openapi.yaml", "legacy_openapi_spec"),
                           ("/docs/migrate-from-openai", "migrate_from_openai"),
-                          ("/free-llm-api", "free_llm_api")):
+                          ("/free-llm-api", "free_llm_api"),
+                          ("/claude-vs-chatgpt", "seo_claude_vs_chatgpt"),
+                          ("/gpt-vs-gemini", "seo_gpt_vs_gemini"),
+                          ("/gemini-vs-claude", "seo_gemini_vs_claude"),
+                          ("/best-llm-for-coding", "seo_best_llm_for_coding"),
+                          ("/coding-agent-api-keys", "seo_coding_agent_api_keys"),
+                          ("/uncensored-ai-models", "seo_uncensored_ai_models")):
         for path in (base, base + "/"):
             docs_route = [path, ["GET", "HEAD"],
                           f"register_public_routes.<locals>.{handler}"]
@@ -151,13 +196,25 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
     assert routes.count(unserved_route) == int(routing_evidence)
     if routing_evidence:
         routes.remove(unserved_route)
-    # Account for exactly the wallet email-attach link target (and its /v1
-    # alias), only on surfaces that serve the wallet auth routes.
-    for path in ("/auth/wallet/email/verify", "/v1/auth/wallet/email/verify"):
-        verify_route = [path, ["GET"], "register_wallet_oauth_routes.<locals>.wallet_email_verify"]
-        assert routes.count(verify_route) == int(wallet_email_verify)
-        if wallet_email_verify:
-            routes.remove(verify_route)
+    # Pin the provider-neutral verifier and its wallet-only aliases to the control
+    # surface. Map the two moved wallet form handlers back to the frozen names.
+    for prefix in ("", "/v1"):
+        for path, method, fn in (
+            ("/auth/wallet/email/verify", "GET", "wallet_email_legacy_link"),
+            ("/auth/wallet/email/verify", "POST", "confirm_email_code"),
+            ("/auth/verify-email", "POST", "confirm_email_code"),
+            ("/auth/verify-email/request", "POST", "request_email_code"),
+            ("/auth/wallet/email", "POST", "request_email_code"),
+            ("/auth/wallet/email", "GET", "wallet_email_form"),
+        ):
+            route = [prefix + path, [method], f"register_email_verify_routes.<locals>.{fn}"]
+            assert routes.count(route) == int(wallet_email_verify)
+            if wallet_email_verify:
+                routes.remove(route)
+                if path == "/auth/wallet/email":
+                    old = "wallet_email_form" if method == "GET" else "wallet_email_submit"
+                    routes.append([prefix + path, [method], f"register_wallet_oauth_routes.<locals>.{old}"])
+    routes.sort()
     # Account for exactly the new guarded console POST, only on console surfaces.
     # All other routes, lifecycle hooks and state remain pinned to the baseline.
     management_route = ["/console/api-keys/management", ["POST"],
@@ -169,6 +226,16 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
     assert routes.count(support_route) == int(console_support)
     if console_support:
         routes.remove(support_route)
+    # Adding members by email is now a 501 stub on the same path and method.
+    # Map exactly that stub back to the frozen handler name on control surfaces.
+    for prefix in ("", "/v1"):
+        path = f"{prefix}/workspaces/{{id}}/members/add"
+        stub = [path, ["POST"], "_add_current_openrouter_stubs.<locals>.stub"]
+        assert routes.count(stub) == int(management_key)
+        if management_key:
+            routes.remove(stub)
+            routes.append([path, ["POST"], "register_workspace_routes.<locals>.add_workspace_members"])
+    routes.sort()
     # Account for exactly the two request-tag reads of the Observability page,
     # only on console surfaces and absent everywhere else.
     for path, handler in (("/console/activity/tags.json", "console_activity_tags"),
@@ -229,6 +296,7 @@ def test_existing_surfaces_match_main_inventory(surface, enabled):
                      console_support=surface in {"combined", "control"},
                      activity_tags=surface in {"combined", "control"},
                      request_billing=surface in {"combined", "control"},
+                     pool_orders=surface in {"combined", "control"},
                      wallet_email_verify=surface in {"combined", "control"}) == frozen[f"{surface}/{enabled}"]
 
 
@@ -315,7 +383,8 @@ def test_failed_pass_recovers_without_publishing_failure(fake_store, monkeypatch
         stop.set()
         return result
     monkeypatch.setattr(worker, "drain_pass", run)
-    worker.run_worker(config(settle_outbox_poll_interval_seconds=.01), stop)
+    with injected_pass_time(monkeypatch):
+        worker.run_worker(config(settle_outbox_poll_interval_seconds=.01), stop)
     assert len(calls) == 2
     assert read_health(fake_store[1]) is not None
 
@@ -448,9 +517,9 @@ def test_stopped_claim_is_reclaimable_at_worker_lease_expiry(fake_store, monkeyp
         result = original(self, candidates, **kwargs)
         stop.set()
         return result
-    with monkeypatch.context() as patch:
+    with monkeypatch.context() as patch, injected_pass_time(monkeypatch) as clock:
         patch.setattr(SpannerSettleOutbox, "claim_candidates", claim)
-        assert worker._apply_slot(box, 0, 30, time.monotonic() + 2, stop) == (1, "deferred", 0)
+        assert worker._apply_slot(box, 0, 30, clock.monotonic() + 2, stop) == (1, "deferred", 0)
     [pending] = list(fake_store[1].settle_outbox.values())
     assert pending["status"] == "pending"
     assert box.claim_shard(shard=0, lease_seconds=30) == []
@@ -507,6 +576,19 @@ def test_existing_factory_code_matches_frozen_main_below_worker_branch():
     assert ast.dump(extra) == ast.dump(ast.parse(
         "if surface == 'control': register_control_plane_evidence(app, settings)").body[0])
     branch.orelse.clear()
+    # The same for Pool's signed-in pages, registered only while Pool is on.
+    console, = [s for s in node.body if isinstance(s, ast.If)
+                and ast.unparse(s.test) == "surface in {'combined', 'control'}"
+                and ast.unparse(s.body[0]) == "register_oauth_routes(app, api)"]
+    pool, = [s for s in console.body if isinstance(s, ast.If)
+             and ast.unparse(s.test) == "settings.auction_enabled"]
+    assert ast.dump(pool) == ast.dump(ast.parse(
+        "if settings.auction_enabled:\n"
+        "    from trusted_router.routes.console.pool import register as register_console_pool_routes\n"
+        "    from trusted_router.routes.provider_pool import register_provider_pool_routes\n"
+        "    register_provider_pool_routes(app)\n"
+        "    register_console_pool_routes(app)\n").body[0])
+    console.body.remove(pool)
     assert hashlib.sha256(ast.dump(node).encode()).hexdigest() == frozen["factory_ast_sha256"]
 
 
@@ -527,8 +609,8 @@ def test_worker_primitive_logs_have_no_identifiers(fake_store, monkeypatch, capl
     factory = logging.getLogRecordFactory()
     from trusted_router.services.settle_drain_observability import install_logging
     cleanup = install_logging()
-    with caplog.at_level(logging.INFO):
-        assert worker._apply_slot(box, 0, 30, time.monotonic() + 2)[0] == 1
+    with caplog.at_level(logging.INFO), injected_pass_time(monkeypatch) as clock:
+        assert worker._apply_slot(box, 0, 30, clock.monotonic() + 2)[0] == 1
     cleanup()
     assert logging.getLogRecordFactory() is factory
     assert caplog.records
@@ -612,7 +694,8 @@ def test_repeated_claim_failures_cannot_refresh_durable_health(fake_store, monke
         return result
 
     monkeypatch.setattr(worker, 'drain_pass', observe_pass)
-    worker.run_worker(cfg, stop, cadence=cadence)
+    with injected_pass_time(monkeypatch):
+        worker.run_worker(cfg, stop, cadence=cadence)
     assert pass_errors == []
     assert len(calls) == 3
     assert failed_health == [before, before, before]
@@ -749,16 +832,17 @@ def test_busy_workspace_rows_stay_unleased_for_the_next_pass(fake_store, monkeyp
         row["queue_shard"] = 0
     monkeypatch.setattr(drain, "apply_frozen_settle", lambda row: ApplyOutcome.SETTLED_NOW)
     assert worker._WORKSPACES.enter("hot")
-    try:
-        assert worker._apply_slot(box, 0, 30, time.monotonic() + 2)[:2] == (1, ApplyOutcome.SETTLED_NOW)
-        assert worker._apply_slot(box, 0, 30, time.monotonic() + 2) == (0, "", 0)
-    finally:
-        worker._WORKSPACES.leave("hot")
-    statuses = {aid: row["status"] for (aid, _), row in fake_store[1].settle_outbox.items()}
-    assert statuses == {"fast-0": "pending", "fast-1": "done"}
-    # The skipped row was never leased, so the next pass claims it at once.
-    assert fake_store[1].settle_outbox[("fast-0", "settle")]["lease_owner"] is None
-    assert worker._apply_slot(box, 0, 30, time.monotonic() + 2)[0] == 1
+    with injected_pass_time(monkeypatch) as clock:
+        try:
+            assert worker._apply_slot(box, 0, 30, clock.monotonic() + 2)[:2] == (1, ApplyOutcome.SETTLED_NOW)
+            assert worker._apply_slot(box, 0, 30, clock.monotonic() + 2) == (0, "", 0)
+        finally:
+            worker._WORKSPACES.leave("hot")
+        statuses = {aid: row["status"] for (aid, _), row in fake_store[1].settle_outbox.items()}
+        assert statuses == {"fast-0": "pending", "fast-1": "done"}
+        # The skipped row was never leased, so the next pass claims it at once.
+        assert fake_store[1].settle_outbox[("fast-0", "settle")]["lease_owner"] is None
+        assert worker._apply_slot(box, 0, 30, clock.monotonic() + 2)[0] == 1
     assert worker._WORKSPACES._busy == {}
 
 
@@ -766,16 +850,16 @@ def test_failed_claim_releases_the_workspace(fake_store, monkeypatch):
     box = _workspace_rows(fake_store, ["hot"])
     def fail(self, candidates, **kwargs):
         raise TimeoutError
-    with monkeypatch.context() as patch:
+    with monkeypatch.context() as patch, injected_pass_time(monkeypatch) as clock:
         patch.setattr(SpannerSettleOutbox, "claim_candidates", fail)
         with pytest.raises(TimeoutError):
-            worker._apply_slot(box, 0, 30, time.monotonic() + 2)
+            worker._apply_slot(box, 0, 30, clock.monotonic() + 2)
     assert worker._WORKSPACES._busy == {}
     def lost(self, candidates, **kwargs):
         return []
-    with monkeypatch.context() as patch:
+    with monkeypatch.context() as patch, injected_pass_time(monkeypatch) as clock:
         patch.setattr(SpannerSettleOutbox, "claim_candidates", lost)
-        assert worker._apply_slot(box, 0, 30, time.monotonic() + 2) == (0, "", 0)
+        assert worker._apply_slot(box, 0, 30, clock.monotonic() + 2) == (0, "", 0)
     assert worker._WORKSPACES._busy == {}
 
 
@@ -785,8 +869,8 @@ def test_apply_failure_releases_the_workspace(fake_store, monkeypatch):
         raise KeyboardInterrupt
     monkeypatch.setattr(drain, "apply_frozen_settle", lambda row: ApplyOutcome.SETTLED_NOW)
     monkeypatch.setattr(drain, "_resolve_row", resolve)
-    with pytest.raises(KeyboardInterrupt):
-        worker._apply_slot(box, 0, 30, time.monotonic() + 2)
+    with pytest.raises(KeyboardInterrupt), injected_pass_time(monkeypatch) as clock:
+        worker._apply_slot(box, 0, 30, clock.monotonic() + 2)
     assert worker._WORKSPACES._busy == {}
 
 
@@ -884,6 +968,8 @@ def test_two_workspace_slots_overlap_claim_and_resolve_but_serialize_applies(
 def test_workspace_wait_rechecks_before_apply(fake_store, monkeypatch, caplog, workspace_turns, reason):
     from concurrent.futures import ThreadPoolExecutor
 
+    from trusted_router import storage_gcp_settle_outbox as adapter
+
     box = _workspace_rows(fake_store, ['hot'])
     clock = [0.]
     now = dt.datetime.now(dt.UTC)
@@ -897,6 +983,11 @@ def test_workspace_wait_rechecks_before_apply(fake_store, monkeypatch, caplog, w
 
     monkeypatch.setattr(worker, 'time', SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
     monkeypatch.setattr(worker, 'dt', SimpleNamespace(datetime=DateTime, UTC=dt.UTC))
+    # The claim writes its 30 s lease from the same injected UTC clock the
+    # apply checks it against. On the real clock, a runner stall of over a
+    # second before the claim left that lease unexpired at clock 31.
+    monkeypatch.setattr(adapter, '_iso_now', lambda: DateTime.now(dt.UTC).replace(microsecond=0)
+                        .isoformat().replace('+00:00', 'Z'))
     monkeypatch.setattr(drain, 'apply_frozen_settle', lambda row: applied.append(row))
     original_release = SpannerSettleOutbox.release_claim
 
@@ -990,8 +1081,83 @@ def test_drain_pass_threads_workspace_slots(fake_store, monkeypatch, slots):
 
     monkeypatch.setattr(worker, '_apply_slot', slot)
     monkeypatch.setattr(drain, 'apply_frozen_settle', lambda row: ApplyOutcome.SETTLED_NOW)
-    assert worker.drain_pass(1, settings=config(settle_outbox_workspace_slots=slots))['claimed'] == 1
+    with injected_pass_time(monkeypatch):
+        assert worker.drain_pass(1, settings=config(settle_outbox_workspace_slots=slots))['claimed'] == 1
     assert seen == [slots]
+
+
+@pytest.mark.parametrize('elapsed', ['runner', 'injected'])
+def test_one_pass_budget_is_spent_only_by_injected_time(fake_store, monkeypatch, elapsed):
+    """Runner load cannot end a pinned pass before it claims; injected time can."""
+    seed(fake_store[0], 1)
+    fake_store[1].settle_outbox[("fast-0", "settle")]["queue_shard"] = 0
+    monkeypatch.setattr(drain, "apply_frozen_settle", lambda row: ApplyOutcome.SETTLED_NOW)
+    original = worker._apply_slot_inner
+    injected = [0.]
+
+    def stall(*args):
+        if elapsed == 'runner':
+            time.sleep(.05)  # Real time, ten times the pass budget below.
+        else:
+            injected[0] += 1
+        return original(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, '_apply_slot_inner', stall)
+        if elapsed == 'injected':
+            patch.setattr(time, 'monotonic', lambda: injected[0])
+        with injected_pass_time(monkeypatch):
+            result = worker.drain_pass(1, settings=config(settle_outbox_pass_budget_seconds=.005))
+    row = fake_store[1].settle_outbox[("fast-0", "settle")]
+    if elapsed == 'runner':
+        assert result['outcomes'] == {ApplyOutcome.SETTLED_NOW: 1} and row['status'] == 'done'
+        return
+    # As in production, the exhausted pass leaves the row to the next one.
+    assert result['claimed'] == 0 and result['outcomes'] == {}
+    assert row['status'] == 'pending' and row['lease_owner'] is None
+    with injected_pass_time(monkeypatch):
+        assert worker.drain_pass(1, settings=config())['outcomes'] == {ApplyOutcome.SETTLED_NOW: 1}
+
+
+def test_pass_clock_never_mistakes_a_clock_patched_at_import_for_the_real_one(monkeypatch):
+    import importlib
+
+    import tests.drain_pass_clock as module
+
+    monkeypatch.setattr(time, 'monotonic', lambda: 7.)
+    module = importlib.reload(module)  # An import while a test's clock is patched.
+    assert module.PassClock().monotonic() == 7.
+    monkeypatch.undo()
+    assert module.PassClock().monotonic() == module.PassClock.instant
+
+
+def test_injected_pass_time_keeps_a_worker_clock_the_test_installed(monkeypatch):
+    with injected_pass_time(monkeypatch) as clock:
+        assert worker.time is clock and clock.monotonic() == PassClock.instant
+    assert worker.time is time
+    own = SimpleNamespace(monotonic=lambda: 5., time=time.time)
+    monkeypatch.setattr(worker, 'time', own)
+    with injected_pass_time(monkeypatch) as clock:
+        assert clock is own and worker.time is own
+    assert worker.time is own
+
+
+def test_a_worker_clock_patched_inside_the_block_never_outlives_the_test():
+    # Stands in for the test's function-scoped monkeypatch, so its teardown
+    # can be observed here.
+    test_monkeypatch = pytest.MonkeyPatch()
+    own = SimpleNamespace(monotonic=lambda: 5., time=time.time)
+    try:
+        with injected_pass_time(test_monkeypatch) as clock:
+            assert worker.time is clock
+            # Saves the pin as the value its teardown restores.
+            test_monkeypatch.setattr(worker, 'time', own)
+        kept = worker.time is own
+    finally:
+        test_monkeypatch.undo()  # The test's teardown.
+        after_teardown = worker.time
+        worker.time = time  # A failure here must not leave the pin to later tests.
+    assert kept and after_teardown is time, after_teardown
 
 
 def test_workspace_wait_timing_excludes_wait_and_capacity_parser_accepts_it(

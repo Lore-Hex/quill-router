@@ -183,6 +183,7 @@ def test_internal_surface_route_inventory_matches_capability_audit() -> None:
         ("GET", "/health"),
         ("GET", "/ready"),
         ("POST", "/internal/gateway/validate"),
+        ("POST", "/internal/gateway/growth-attempts"),
         ("POST", "/internal/gateway/key"),
         ("POST", "/internal/gateway/authorize"),
         ("POST", "/internal/gateway/heartbeat"),
@@ -201,6 +202,19 @@ def test_internal_surface_route_inventory_matches_capability_audit() -> None:
         ("POST", "/internal/gateway/home-settlement/drain"),
         ("POST", "/internal/gateway/deferred/reap"),
         ("POST", "/internal/gateway/video/replay-lookup"),
+        ("POST", "/internal/gateway/designs/prepare"),
+        ("POST", "/internal/gateway/designs/claim"),
+        ("POST", "/internal/gateway/designs/{job_id}/lookup"),
+        ("POST", "/internal/gateway/designs/{job_id}/receipt"),
+        ("POST", "/internal/gateway/designs/{job_id}/rejected"),
+        ("POST", "/internal/gateway/auction/orders/register"),
+        ("POST", "/internal/gateway/auction/orders/cancel"),
+        ("POST", "/internal/gateway/auction/orders/status"),
+        ("POST", "/internal/gateway/auction/orders/ready"),
+        ("POST", "/internal/gateway/auction/grants/claim"),
+        ("POST", "/internal/gateway/auction/grants/renew"),
+        ("POST", "/internal/gateway/auction/grants/settle"),
+        ("POST", "/internal/gateway/auction/grants/overload"),
         ("POST", "/internal/gateway/video/jobs/prepare"),
         ("POST", "/internal/gateway/video/jobs/{job_id}/queued"),
         ("POST", "/internal/gateway/video/jobs/{job_id}/lookup"),
@@ -244,10 +258,11 @@ def test_internal_surface_route_inventory_matches_capability_audit() -> None:
 
 @pytest.mark.parametrize("surface", ["combined", "internal"])
 @pytest.mark.parametrize("prefix", ["", "/v1"])
+@pytest.mark.parametrize("target", ["workspaces/missing/abuse", "users/missing/access"])
 def test_operator_routes_are_mounted_only_with_a_configured_token(
-    surface: str, prefix: str
+    surface: str, prefix: str, target: str
 ) -> None:
-    path = f"{prefix}/internal/admin/workspaces/missing/abuse"
+    path = f"{prefix}/internal/admin/{target}"
     without_token = TestClient(
         create_app(
             Settings(

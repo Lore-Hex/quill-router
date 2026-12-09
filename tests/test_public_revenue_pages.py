@@ -15,6 +15,7 @@ from tests.lifecycle_clock import catalog_predates
 from trusted_router.catalog import endpoints_for_model
 from trusted_router.catalog_data import Model
 from trusted_router.dashboard import PUBLIC_PAGES
+from trusted_router.homepage import public_catalog_claim
 from trusted_router.pricing import (
     SIGNED_RECEIPT_TOTAL_FEE_BASIS_POINTS,
     STANDARD_PRICE_MARKUP_BASIS_POINTS,
@@ -363,10 +364,10 @@ def test_router_comparisons_publish_current_catalog_and_composable_litellm_stack
     assert "LiteLLM and TrustedRouter fit in the same stack." in litellm.text
     assert "Direct provider A" in litellm.text
     assert "TrustedRouter completes the map" in litellm.text
-    assert "600+ models" in litellm.text
+    assert public_catalog_claim() in litellm.text
     assert "Use LiteLLM in front of TrustedRouter." in litellm_seo.text
-    assert "600+ models across 100+ providers" in openrouter.text
-    assert "TrustedRouter offers 600+ models" in openrouter.text
+    assert f"{public_catalog_claim()} across 100+ providers" in openrouter.text
+    assert f"TrustedRouter offers {public_catalog_claim()}" in openrouter.text
 
 
 def test_paid_search_landing_pages_drive_a_runnable_first_call(
@@ -460,7 +461,7 @@ def test_choose_app_static_asset_is_served(client: TestClient) -> None:
     assert "Upstream privacy floor" in response.text
     assert 'id="providerCount"' in response.text
     assert "/static/choose-app.css?v=2" in response.text
-    assert "/static/choose-app.js?v=6" in response.text
+    assert "/static/choose-app.js?v=8" in response.text
     assert "fonts.googleapis.com" not in response.text
     # Privacy floor defaults to Open (any provider), not ZDR.
     assert '<option value="0" selected>' in response.text
@@ -594,7 +595,7 @@ def test_public_models_page_is_a_ranked_searchable_price_explorer(
     assert 'href="/docs/quickstart"' not in body
     assert 'data-endpoints-url="/v1/models/z-ai/glm-5.3-flash/endpoints"' in body
     assert "100+ providers" in body
-    assert "600+ models" in body
+    assert public_catalog_claim() in body
 
     glm = body.index('data-model-id="z-ai/glm-5.3-flash"')
     kimi = body.index('data-model-id="moonshotai/kimi-k3"')
@@ -708,7 +709,7 @@ def test_public_kimi_k3_page_separates_router_attestation_from_provider_e2ee(
     assert catalog.status_code == 200
     assert detail.status_code == 200
     assert "TR router attested" not in catalog.text
-    assert "Verified provider compute + E2EE + explicit ZDR" in catalog.text
+    assert "Attested provider compute, end-to-end encryption and explicit zero retention" in catalog.text
     assert '<a class="md-inline-link" href="/trust">how we check privacy claims</a>' in detail.text
     assert "<th>TR router attested</th>" not in detail.text
     assert "<th>Attested</th>" not in detail.text
@@ -725,9 +726,8 @@ def test_single_provider_model_shows_provider_posture_not_variation(
 ) -> None:
     # A model one provider serves, on a fixture route: Novita, whose privacy
     # posture is unknown.
-    drop_routes(monkeypatch, "qwen/qwen-2.5-72b-instruct")
-    serve_on_fixture_route(monkeypatch, "qwen/qwen-2.5-72b-instruct", "novita", author="novita")
-    detail = client.get("/models/qwen/qwen-2.5-72b-instruct")
+    serve_on_fixture_route(monkeypatch, "fixture/novita-only", "novita", author="novita")
+    detail = client.get("/models/fixture/novita-only")
 
     assert detail.status_code == 200
     assert "Novita AI" in detail.text
@@ -853,7 +853,7 @@ def test_polyphemus_page_uses_routing_neutral_publisher(client: TestClient) -> N
     assert "TrustedRouter selects a model for your task" in response.text
     assert "$0.05 per million selector prompt tokens" in response.text
     assert "estimated from the serialized conversation and tools" in response.text
-    assert "Standard privacy, not ZDR or confidential" in response.text
+    assert "Open privacy tier, not ZDR or Verified" in response.text
     assert "same session_id" in response.text
     assert "one hour of inactivity" in response.text
     assert "without a selector fee" in response.text
@@ -954,7 +954,7 @@ def test_public_docs_explain_hard_confidential_e2ee_filter(client: TestClient) -
     assert '<span class="title-full">TrustedRouter API Docs: Quickstart and SDKs</span></h1>' in docs.text
     assert '"min_privacy": "confidential"' in docs.text
     assert "<code>e2e</code> and <code>e2ee</code>" in docs.text
-    assert "Confidential requires all three on the same route" in docs.text
+    assert "Verified requires all three on the same route" in docs.text
     assert "end-to-end encryption and explicit zero data retention" in docs.text
     assert "Missing or false ZDR makes a route ineligible" in docs.text
     assert "Unsupported model/provider combinations fail closed" in docs.text

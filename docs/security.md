@@ -208,7 +208,14 @@ an incident, set
 ## Cloudflare
 
 `trustedrouter.com` can be Cloudflare proxied. `api.trustedrouter.com` must be
-DNS-only so TLS reaches the attested Confidential Space workload.
+DNS-only (not Cloudflare proxied) so TLS ends inside the attested Confidential
+Space workload. It can resolve to the gateway load balancer
+([design](design/gateway-load-balancer.md)), a TCP proxy that cannot read or
+change request contents. The proxy sees the client's IP address (which it
+passes to the gateway in a PROXY protocol header), the TLS ClientHello with
+its server name, and the connection's timing and byte counts.
+Attestation still binds the TLS session to the measured image. The
+confidential, trusted and NYTE confidential names never go through it.
 
 `trust.trustedrouter.com` is hosted on **GitHub Pages**, independently of the
 control plane and the enclave API. Its custom domain is declared in

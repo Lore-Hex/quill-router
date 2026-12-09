@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
-from trusted_router.catalog import PROVIDERS
+from trusted_router.catalog import PRIVACY_TIER_LABELS, PRIVACY_TIER_STANDARD, PROVIDERS
 from trusted_router.money import (
     microdollars_per_million_tokens_to_token_decimal,
     microdollars_to_float,
@@ -237,6 +237,7 @@ def user_model_public_shape(
         },
         "user_provided": True,
         "privacy_tier": "standard",
+        "privacy_tier_label": PRIVACY_TIER_LABELS[PRIVACY_TIER_STANDARD],
         "attested": False,
         "zero_data_retention": False,
         "privacy_notice": privacy_notice,

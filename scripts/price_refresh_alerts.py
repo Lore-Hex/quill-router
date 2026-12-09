@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -39,7 +40,12 @@ INTERVAL = timedelta(hours=6)
 # been created or started for this long. One dispatch per window at most,
 # recorded in the ledger's "refresh_dispatch" cooldown.
 DISPATCH_AFTER = timedelta(minutes=90)
-ACTIVE = {"queued", "in_progress", "waiting", "requested", "pending"}
+RUNNING = "in_progress"
+# Statuses of a run that has not started.
+PENDING = {"queued", "waiting", "requested", "pending"}
+# GitHub can leave a run queued forever: run 47900351751 never got a job while
+# later runs came and went, and counting it as active stopped every dispatch
+# from 2026-12-07 (stuck_pending).
 FAILURES = {"failure", "timed_out", "action_required", "startup_failure"}
 STAGES = {
     "Install dependencies": "dependency_install",
@@ -68,6 +74,15 @@ def timestamp(value: str) -> datetime:
 _github_token: str | None = None
 GITHUB_TOKEN_PATTERN = re.compile(r"github_pat_[A-Za-z0-9_]{20,250}")
 DISPATCH_PATH = f"actions/workflows/{WORKFLOW}/dispatches"
+# The host observer is a copy installed by hand (docs/price-refresh-alerting.md),
+# so a fix merged here does nothing until someone reinstalls it. On 2026-12-03 the
+# host still ran the 2026-11-19 copy, without the read retries or the two-hour
+# paging threshold merged since, and one transient read paged. Each host run
+# compares its own bytes with main's copy and reports a copy that has differed
+# for a day. The installer refuses to ship bytes other than the committed blob,
+# so a reinstall always clears the difference.
+OBSERVER_SOURCE_PATH = "contents/scripts/price_refresh_alerts.py?ref=main"
+OBSERVER_OUTDATED_AFTER = timedelta(hours=24)
 
 
 def read_github_token(path: Path) -> str:
@@ -196,7 +211,9 @@ def public_gh(path: str, data: dict[str, Any] | None = None) -> Any:
     the dispatch POST is attempted once, because a dispatch that timed out may
     already have queued a run and a second one could cancel it.
     """
-    if "://" in path or ".." in path or not path.startswith(("actions/", "search/issues?q=repo:" + REPOSITORY)):
+    if "://" in path or ".." in path or not (
+            path.startswith(("actions/", "search/issues?q=repo:" + REPOSITORY))
+            or path == OBSERVER_SOURCE_PATH):
         raise ValueError("Unexpected public monitoring API path")
     if data is not None and (_github_token is None or path != DISPATCH_PATH):
         raise ValueError("Public observer cannot write to GitHub")
@@ -264,7 +281,8 @@ def read_local_state(path: Path, remote: dict[str, Any]) -> dict[str, Any]:
     local = json.loads(raw)
     if not isinstance(local, dict) or not isinstance(local.get("sent"), dict):
         raise ValueError("Monitoring state is invalid")
-    for value in [local.get("last_validated_at"), *local["sent"].values()]:
+    for value in [local.get("last_validated_at"), local.get("observer_outdated_since"),
+                  *local["sent"].values()]:
         if value is not None:
             timestamp(value)
     state.update(local)
@@ -456,7 +474,8 @@ def report(kind: str, details: dict[str, Any], state: dict[str, Any], now: datet
         "level": "error", "logger": "price_refresh_monitor", "environment": "production",
         "message": {"refresh_failed": "Price/catalog refresh failed",
                     "catalog_stale": "No validated catalog refresh within six hours",
-                    "refresh_dispatch_failed": "Could not dispatch a stalled price refresh"}[kind],
+                    "refresh_dispatch_failed": "Could not dispatch a stalled price refresh",
+                    "observer_outdated": "Host price observer differs from main; reinstall it"}[kind],
         "fingerprint": ["price-refresh", kind],
         "tags": {"component": "price-refresh", "failure_kind": kind},
         "extra": details,
@@ -466,23 +485,63 @@ def report(kind: str, details: dict[str, Any], state: dict[str, Any], now: datet
 
 
 def refresh_runs() -> list[dict[str, Any]]:
-    """Recently created runs plus any queued or running rerun of an older one."""
+    """Recently created runs of main, any queued or running rerun of an older
+    one, and any run in progress on another branch (runs of every branch share
+    the concurrency group)."""
     runs: dict[int, dict[str, Any]] = {}
-    for query in ("", "&status=queued", "&status=in_progress"):
-        for candidate in gh(f"actions/workflows/{WORKFLOW}/runs?branch=main&per_page=20{query}")["workflow_runs"]:
+    # A run of another branch shares the concurrency group: one in progress
+    # holds main's pending run back (dispatch_decision).
+    for query in ("branch=main&", "branch=main&status=queued&", "branch=main&status=in_progress&",
+                  "status=in_progress&"):
+        for candidate in gh(f"actions/workflows/{WORKFLOW}/runs?{query}per_page=20")["workflow_runs"]:
             if candidate.get("path") == f".github/workflows/{WORKFLOW}":
                 runs[int(candidate["id"])] = candidate
     return list(runs.values())
 
 
+def queued_at(run: dict[str, Any]) -> datetime | None:
+    """When the run, or its latest attempt, joined the queue."""
+    times = [timestamp(value) for value in (run.get("created_at"), run.get("run_started_at")) if value]
+    return max(times) if times else None
+
+
+def on_main(run: dict[str, Any]) -> bool:
+    return run.get("head_branch", "main") == "main"
+
+
+def stuck_pending(run: dict[str, Any], runs: list[dict[str, Any]]) -> bool:
+    """Whether a pending run will never start: a run of main queued after it
+    has started. refresh-prices' concurrency group starts runs in order and
+    cancels a pending run that a newer one replaces, so a live one is never
+    overtaken. A cancelled newer run proves nothing (it may have been
+    cancelled while pending itself), nor does another branch's run (whose
+    workflow file may name another group). Age proves nothing either: a run
+    can wait for hours behind a run that the listing no longer shows (an old
+    run's rerun) and start seconds after it ends. A run whose queue time
+    cannot be read counts as live. A stuck run that nothing overtakes still
+    stops dispatches; the catalog-stale alert then reports the stall.
+    """
+    since = queued_at(run)
+    if since is None:
+        return False
+    return any(
+        other.get("status") == RUNNING
+        or other.get("status") == "completed" and other.get("conclusion") in {"success", "failure", "timed_out"}
+        for other in runs if on_main(other) and (when := queued_at(other)) is not None and when > since
+    )
+
+
 def dispatch_decision(runs: list[dict[str, Any]], state: dict[str, Any],
                       now: datetime) -> str:
     """Why the observer would ("dispatch") or would not kick the refresh."""
-    if any(candidate.get("status") in ACTIVE for candidate in runs):
+    if any(candidate.get("status") == RUNNING
+           or candidate.get("status") in PENDING and not stuck_pending(candidate, runs)
+           for candidate in runs):
         # refresh-prices keeps one pending run per concurrency group, so a
         # dispatch now could cancel the queued run instead of adding one.
         return "active"
-    starts = [timestamp(value) for candidate in runs
+    # Only main's runs: another branch's says nothing about main's schedule.
+    starts = [timestamp(value) for candidate in runs if on_main(candidate)
               for value in (candidate.get("created_at"), candidate.get("run_started_at")) if value]
     if starts and now - max(starts) < DISPATCH_AFTER:
         return "recent"
@@ -512,6 +571,57 @@ def dispatch_refresh(state: dict[str, Any], now: datetime) -> str:
     return decision
 
 
+def installed_blob_sha() -> str:
+    """Git's blob id for this file as installed, comparable with main's."""
+    data = Path(__file__).read_bytes()
+    return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
+
+
+def observer_source(state: dict[str, Any], now: datetime) -> tuple[bool, dict[str, Any] | None]:
+    """Whether this copy matches main's, and the report once it has differed for a day.
+
+    Records when the difference was first seen in the local ledger and clears
+    it once a reinstall makes the copies match again.
+    """
+    try:
+        main_blob = gh(OBSERVER_SOURCE_PATH).get("sha")
+    except MonitoringReadError as exc:
+        # Main has no file at this path (it moved): this copy is not main's.
+        if str(exc) != "GitHub monitoring API request failed (HTTP 404)":
+            raise
+        main_blob = "absent from main"
+    else:
+        if not isinstance(main_blob, str) or not re.fullmatch(r"[0-9a-f]{40}", main_blob):
+            raise ValueError("Unexpected observer source metadata")
+    installed = installed_blob_sha()
+    if main_blob == installed:
+        state.pop("observer_outdated_since", None)
+        return True, None
+    since = state.get("observer_outdated_since") or now.isoformat()
+    state["observer_outdated_since"] = since
+    if now - timestamp(since) < OBSERVER_OUTDATED_AFTER:
+        return False, None
+    return False, {
+        "differs_since": since, "installed_blob": installed, "main_blob": main_blob,
+        "runbook": f"https://github.com/{REPOSITORY}/blob/main/docs/price-refresh-alerting.md",
+    }
+
+
+def check_observer_source(state: dict[str, Any], now: datetime) -> tuple[bool | None, dict[str, Any] | None]:
+    """observer_source, except that a failed check never stops the run (None: unknown).
+
+    It is a reminder: the dispatch and the alerts must not depend on it.
+    """
+    try:
+        return observer_source(state, now)
+    except Exception as exc:  # noqa: BLE001 - reported below; never blocks dispatch or alerts
+        # As in dispatch_refresh: a MonitoringReadError's text is a fixed
+        # phrase plus at most a status code; anything else prints its class.
+        detail = f": {exc}" if isinstance(exc, MonitoringReadError) else f" ({type(exc).__name__})"
+        print(f"::warning::Observer source check failed{detail}", file=sys.stderr)
+        return None, None
+
+
 def observe(*, dry_run: bool = False, state_path: Path | None = None,
             dispatch: bool = False) -> None:
     number, state = read_state()
@@ -519,7 +629,8 @@ def observe(*, dry_run: bool = False, state_path: Path | None = None,
         state = read_local_state(state_path, state)
     now = datetime.now(UTC)
     if any(timestamp(value) > now for value in
-           [state.get("last_validated_at"), *state["sent"].values()] if value is not None):
+           [state.get("last_validated_at"), state.get("observer_outdated_since"),
+            *state["sent"].values()] if value is not None):
         raise ValueError("Monitoring state contains a future timestamp")
     # Bounded query, including successes whose final reporting step failed.
     runs = gh(f"actions/workflows/{WORKFLOW}/runs?branch=main&status=completed&per_page=20")["workflow_runs"]
@@ -552,11 +663,15 @@ def observe(*, dry_run: bool = False, state_path: Path | None = None,
     failure = (latest_failure if failure_key != state.get("last_failure") else current_failure)
     stale = (state["last_validated_at"] is None
              or now - timestamp(state["last_validated_at"]) >= INTERVAL)
+    # Only the host runs a hand-installed copy; the workflow observer runs main.
+    host = state_path is not None and direct_api()
     if dry_run:
         preview: dict[str, Any] = {"failure": failure, "stale": stale,
                                    "last_validated_at": state["last_validated_at"]}
         if dispatch:
             preview["dispatch"] = dispatch_decision(refresh_runs(), state, now)
+        if host:
+            preview["observer_current"] = check_observer_source(state, now)[0]
         print(json.dumps(preview, sort_keys=True))
         return
     # Kick a dropped schedule before alerting; the stale alert still fires
@@ -574,12 +689,19 @@ def observe(*, dry_run: bool = False, state_path: Path | None = None,
             "threshold_minutes": int(DISPATCH_AFTER.total_seconds() // 60),
             "workflow_url": f"https://github.com/{REPOSITORY}/actions/workflows/{WORKFLOW}",
         }, state, now)
+    # After the dispatch and the alerts, which must never wait on it.
+    current, outdated = check_observer_source(state, now) if host else (None, None)
+    if outdated:
+        report("observer_outdated", outdated, state, now)
     if failure_key:
         state["last_failure"] = failure_key
     unhealthy = bool(current_failure) or stale or dispatched == "failed"
     status = "Attention required" if unhealthy else "Recovered"
     if dispatched == "dispatch":
         print(f"Dispatched {WORKFLOW} on main: no refresh run for {DISPATCH_AFTER}")
+    if current is False:
+        print("This observer differs from main's copy since "
+              f"{state['observer_outdated_since']}; reinstall it (docs/price-refresh-alerting.md)")
     if state_path is not None:
         write_local_state(state_path, state)
         print(f"Price refresh monitoring: {status}; durable local ledger")

@@ -38,6 +38,9 @@ def test_public_reader_has_no_credentials_or_redirects(monkeypatch):
 
     monkeypatch.setenv("GH_TOKEN", "must-not-leave-this-process")
     monkeypatch.setattr(alerts, "build_opener", opener)
+    # Exercise the anonymous read within a fresh observer run, as main() does.
+    monkeypatch.setattr(alerts, "_run_started", None)
+    alerts.start_run_budget()
     result = alerts.public_gh("actions/workflows/refresh-prices.yml/runs?per_page=20")
     assert result == {"workflow_runs": []}
     assert seen[0].full_url.startswith("https://api.github.com/repos/Lore-Hex/quill-router/")
@@ -45,7 +48,12 @@ def test_public_reader_has_no_credentials_or_redirects(monkeypatch):
     assert "must-not-leave" not in repr(seen[0].header_items())
 
 
-@pytest.mark.parametrize("path", ["https://evil.invalid", "../other", "/user", "repos/other/repo/actions"])
+@pytest.mark.parametrize("path", [
+    "https://evil.invalid", "../other", "/user", "repos/other/repo/actions",
+    # Only main's copy of the observer itself is readable outside actions/.
+    "contents/scripts/other.py?ref=main", "contents/scripts/price_refresh_alerts.py?ref=evil",
+    "contents/scripts/price_refresh_alerts.py",
+])
 def test_public_reader_rejects_out_of_scope_paths(path):
     with pytest.raises(ValueError):
         alerts.public_gh(path)
@@ -252,9 +260,12 @@ def test_token_file_is_stripped_and_validated(tmp_path):
 class FakeGitHub:
     """api.github.com for the host observer: a stalled refresh, no ledger."""
 
-    def __init__(self, *, dispatch_status=204):
+    def __init__(self, *, dispatch_status=204, main_blob=None, source_status=None):
         self.requests = []
         self.dispatch_status = dispatch_status
+        self.source_status = source_status
+        # Main's copy of the observer; by default the copy under test.
+        self.main_blob = main_blob or alerts.installed_blob_sha()
         old = datetime.now(UTC) - timedelta(hours=3)
         self.old_run = {
             "id": 7, "run_attempt": 1, "head_sha": "a" * 40, "status": "completed",
@@ -276,6 +287,10 @@ class FakeGitHub:
             if self.dispatch_status != 204:
                 raise HTTPError(url, self.dispatch_status, "denied", {}, None)
             return self.Response(b"")
+        if url.endswith("/" + alerts.OBSERVER_SOURCE_PATH):
+            if self.source_status is not None:
+                raise HTTPError(url, self.source_status, "denied", {}, None)
+            return self.Response(json.dumps({"sha": self.main_blob, "content": "..."}).encode())
         if "/search/issues" in url:
             return self.Response(b'{"total_count": 0, "incomplete_results": false, "items": []}')
         if "status=completed" in url or "status=" in url:
@@ -397,3 +412,127 @@ def test_cli_never_echoes_the_token(tmp_path):
         assert result.returncode == 1
         assert "Price refresh monitoring failed (ValueError)" in result.stderr
         assert TOKEN not in result.stdout + result.stderr
+
+
+def test_installed_blob_sha_is_the_git_blob_id():
+    # The comparison with main is only as good as this hash: prove it is git's.
+    root = Path(__file__).resolve().parents[1]
+    script = root / "scripts/price_refresh_alerts.py"
+    # A fixed git command on this repository's own file.
+    expected = subprocess.run(  # noqa: S603
+        ["git", "hash-object", str(script)],  # noqa: S607
+        capture_output=True, text=True, check=True, timeout=30,
+    ).stdout.strip()
+    assert alerts.installed_blob_sha() == expected
+
+
+def _write_host_state(path, **extra):
+    alerts.write_local_state(path, {"last_validated_at": datetime.now(UTC).isoformat(),
+                                    "sent": {}, **extra})
+
+
+def _events(sent):
+    return [payload["fingerprint"][1] for kind, payload in sent if kind == "event"]
+
+
+def test_host_observer_matching_main_clears_an_earlier_difference(tmp_path, monkeypatch, host):
+    path = tmp_path / "state.json"
+    _write_host_state(path, observer_outdated_since=(datetime.now(UTC) - timedelta(days=3)).isoformat())
+    github = FakeGitHub()
+    monkeypatch.setattr(alerts, "build_opener", github)
+    alerts.main(state_path=path)
+    assert any(request.full_url.endswith(alerts.OBSERVER_SOURCE_PATH) for request in github.requests)
+    assert "observer_outdated_since" not in json.loads(path.read_text())
+    assert "observer_outdated" not in _events(host)
+
+
+def test_host_observer_reports_a_copy_that_differs_from_main_for_a_day(
+        tmp_path, monkeypatch, host, capsys):
+    path = tmp_path / "state.json"
+    _write_host_state(path)
+    monkeypatch.setattr(alerts, "build_opener", FakeGitHub(main_blob="b" * 40))
+    # First sighting: recorded and logged, not yet reported (a reinstall
+    # normally follows the merge within the day).
+    alerts.main(state_path=path)
+    first_seen = alerts.timestamp(json.loads(path.read_text())["observer_outdated_since"])
+    assert datetime.now(UTC) - first_seen < timedelta(minutes=1)
+    assert "observer_outdated" not in _events(host)
+    assert "reinstall it" in capsys.readouterr().out
+    # Still different a day later: one error event, and the run itself is healthy.
+    _write_host_state(path, observer_outdated_since=(datetime.now(UTC) - timedelta(hours=24)).isoformat())
+    alerts.main(state_path=path)
+    events = [payload for kind, payload in host if kind == "event"]
+    assert [event["fingerprint"] for event in events] == [["price-refresh", "observer_outdated"]]
+    assert events[0]["extra"]["main_blob"] == "b" * 40
+    assert events[0]["extra"]["installed_blob"] == alerts.installed_blob_sha()
+    assert host[-1][0] == "check_in" and host[-1][1]["status"] == "ok"
+    state = json.loads(path.read_text())
+    assert "observer_outdated" in state["sent"]
+    # The difference keeps its first-seen time across runs.
+    alerts.main(state_path=path)
+    assert json.loads(path.read_text())["observer_outdated_since"] == state["observer_outdated_since"]
+    # The six-hour cooldown bounds the reminders.
+    assert _events(host).count("observer_outdated") == 1
+
+
+def test_host_dry_run_previews_whether_the_copy_matches_main(tmp_path, monkeypatch, host, capsys):
+    monkeypatch.setattr(alerts, "build_opener", FakeGitHub(main_blob="c" * 40))
+    alerts.main(dry_run=True, state_path=tmp_path / "state.json")
+    assert json.loads(capsys.readouterr().out)["observer_current"] is False
+    assert list(tmp_path.iterdir()) == []
+    assert not host
+
+
+def test_host_observer_ignores_malformed_source_metadata(tmp_path, monkeypatch, host, capsys):
+    path = tmp_path / "state.json"
+    _write_host_state(path)
+    monkeypatch.setattr(alerts, "build_opener", FakeGitHub(main_blob="not-a-blob-id"))
+    alerts.main(state_path=path)
+    assert "Observer source check failed (ValueError)" in capsys.readouterr().err
+    assert "observer_outdated_since" not in json.loads(path.read_text())
+    assert [payload["status"] for kind, payload in host if kind == "check_in"] == ["in_progress", "ok"]
+
+
+def test_a_failed_source_check_never_blocks_dispatch_or_alerts(tmp_path, monkeypatch, host, capsys):
+    # The host exists to dispatch a dropped refresh and alert on a stale
+    # catalog: a reminder about its own copy must never stop either.
+    github = FakeGitHub(source_status=403)
+    monkeypatch.setattr(alerts, "build_opener", github)
+    path = tmp_path / "state.json"
+    alerts.main(state_path=path, dispatch=True, github_token=TOKEN)
+    assert len([request for request in github.requests if request.get_method() == "POST"]) == 1
+    assert _events(host) == ["catalog_stale"]
+    assert host[-1][0] == "check_in" and host[-1][1]["status"] == "ok"
+    err = capsys.readouterr().err
+    assert "Observer source check failed: GitHub monitoring API request failed (HTTP 403)" in err
+    assert TOKEN not in err
+    assert "refresh_dispatch" in json.loads(path.read_text())["sent"]
+
+
+def test_a_script_missing_from_main_counts_as_a_difference(tmp_path, monkeypatch, host):
+    # A later change moves the script: main answers 404 for this copy's path.
+    path = tmp_path / "state.json"
+    _write_host_state(path, observer_outdated_since=(datetime.now(UTC) - timedelta(hours=25)).isoformat())
+    monkeypatch.setattr(alerts, "build_opener", FakeGitHub(source_status=404))
+    alerts.main(state_path=path)
+    events = [payload for kind, payload in host if kind == "event"]
+    assert [event["fingerprint"][1] for event in events] == ["observer_outdated"]
+    assert events[0]["extra"]["main_blob"] == "absent from main"
+
+
+def test_a_null_first_sighting_is_replaced_not_fatal(tmp_path, monkeypatch, host):
+    path = tmp_path / "state.json"
+    _write_host_state(path, observer_outdated_since=None)
+    monkeypatch.setattr(alerts, "build_opener", FakeGitHub(main_blob="d" * 40))
+    alerts.main(state_path=path)
+    since = json.loads(path.read_text())["observer_outdated_since"]
+    assert datetime.now(UTC) - alerts.timestamp(since) < timedelta(minutes=1)
+    assert host[-1][1]["status"] == "ok"
+
+
+def test_future_outdated_since_is_rejected(tmp_path, monkeypatch, host):
+    path = tmp_path / "state.json"
+    _write_host_state(path, observer_outdated_since=(datetime.now(UTC) + timedelta(hours=1)).isoformat())
+    monkeypatch.setattr(alerts, "build_opener", FakeGitHub())
+    with pytest.raises(ValueError, match="future timestamp"):
+        alerts.main(state_path=path)

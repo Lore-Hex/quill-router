@@ -86,6 +86,21 @@ def test_venice_discovery_respects_retirement_and_preserves_replacement(
     assert _OLD not in refresh._index_provider_prices({"venice": result})
 
 
+def test_venice_qwen4_keeps_legacy_spelling_and_prices(monkeypatch) -> None:
+    native = "qwen-4-35b-a3b"
+    monkeypatch.setenv("VENICE_API_KEY", "test-only")
+    monkeypatch.setattr(venice, "UPSTREAM_ID_MAP", dict(venice.UPSTREAM_ID_MAP))
+    monkeypatch.setattr(venice, "_DISCOVERED_MANIFEST_ROWS", {})
+    monkeypatch.setattr(venice, "fetch_json", lambda *a, **kw: {"data": [{
+        "id": native, "model_spec": {"pricing": {"input": {"usd": "0.04"}, "output": {"usd": "0.30"}}}
+    }]})
+    result = venice.fetch()
+    for public_id in ("qwen/qwen4-35b-a3b", "qwen/qwen-4-35b-a3b"):
+        assert venice._DISCOVERED_MANIFEST_ROWS[public_id]["upstream_id"] == native
+        assert (result.prices[public_id].prompt_micro_per_m, result.prices[public_id].completion_micro_per_m) == (
+            40_000, 300_000)
+
+
 def test_venice_committed_catalog_records_migration() -> None:
     rows = {row["id"]: row for row in json.loads(venice.MANIFEST_PATH.read_text())["models"]}
     assert rows[_OLD]["retirement_at"] == "2026-09-15T00:00:00Z"

@@ -4,11 +4,12 @@ import gzip
 import hashlib
 import json
 from dataclasses import dataclass
-from functools import lru_cache
-from typing import Any
+from functools import cached_property, lru_cache
+from typing import Any, Literal
 
 from fastapi import APIRouter, Request
 from fastapi.responses import Response
+from pydantic import BaseModel
 
 from trusted_router.auth import ManagementPrincipal, SettingsDep
 from trusted_router.catalog import (
@@ -33,7 +34,7 @@ from trusted_router.catalog import (
     provider_to_openrouter_shape,
     providers_for_display,
 )
-from trusted_router.catalog_aliases import is_listing_alias
+from trusted_router.catalog_aliases import is_listing_alias, model_search_aliases
 from trusted_router.catalog_capabilities import (
     provider_extension_parameters,
     union_supported_parameters,
@@ -41,6 +42,7 @@ from trusted_router.catalog_capabilities import (
 from trusted_router.chat_capabilities import reasoning_modes
 from trusted_router.image_generation import (
     IMAGE_MODEL_ID_SET,
+    OPENAI_IMAGE_26,
     OPENAI_IMAGE_MODEL_IDS,
     image_input_modalities,
     image_pricing_by_resolution,
@@ -102,6 +104,16 @@ class _PublicCatalogPayload:
     picker_gzip_body: bytes
     picker_gzip_etag: str
 
+    @cached_property
+    def callable_counts(self) -> tuple[int, int]:
+        models = ids = 0
+        for row in self.shapes:
+            tr = row["trustedrouter"]
+            if tr.get("prepaid_available") or tr.get("byok_available"):
+                ids += 1
+                models += tr.get("route_kind") == "model"
+        return models, ids
+
 
 def _json_bytes(data: object) -> bytes:
     return json.dumps(
@@ -144,6 +156,7 @@ def _includes_endpoints(request: Request) -> bool:
 
 
 def _picker_model_shape(shape: dict[str, Any]) -> dict[str, Any]:
+    aliases = model_search_aliases(shape.get("id") or "", shape.get("name") or "")
     pricing = shape.get("pricing")
     trustedrouter = shape.get("trustedrouter")
     pricing = pricing if isinstance(pricing, dict) else {}
@@ -152,6 +165,7 @@ def _picker_model_shape(shape: dict[str, Any]) -> dict[str, Any]:
         "id": shape.get("id"),
         "name": shape.get("name"),
         "description": shape.get("description"),
+        **({"search_aliases": aliases} if aliases else {}),
         "context_length": shape.get("context_length"),
         "pricing": {
             "prompt": pricing.get("prompt"),
@@ -201,8 +215,8 @@ def _public_catalog_payload(revision: tuple[int, str]) -> _PublicCatalogPayload:
             trustedrouter["last_route_change_at"] = last_changes.get(model.id)
         shapes.append(shape)
     frozen_shapes = tuple(shapes)
-    full_body = _json_bytes({"data": frozen_shapes})
-    body = _json_bytes({"data": [_list_model_shape(shape) for shape in frozen_shapes]})
+    full_body = _json_bytes(_model_list(frozen_shapes))
+    body = _json_bytes(_model_list([_list_model_shape(shape) for shape in frozen_shapes]))
     picker_body = _json_bytes({"data": [_picker_model_shape(shape) for shape in frozen_shapes]})
     gzip_body = gzip.compress(body, compresslevel=6, mtime=0)
     full_gzip_body = gzip.compress(full_body, compresslevel=6, mtime=0)
@@ -348,9 +362,13 @@ def _openai_service_tier_metadata(provider: str, model_id: str) -> dict[str, Any
 
 
 def _endpoint_pricing_payload(endpoint: ModelEndpoint) -> dict[str, Any]:
+    from trusted_router import design_billing
     from trusted_router.speech import SPEECH_MODELS
     from trusted_router.transcription import TRANSCRIPTION_MODELS
     from trusted_router.web_fetch import FETCH_MODEL_ID, fetch_pricing
+
+    if endpoint.id == design_billing.ENDPOINT:
+        return design_billing.public_pricing()
 
     if endpoint.model_id == FETCH_MODEL_ID:
         return fetch_pricing()
@@ -487,7 +505,7 @@ def _image_endpoint_shape(model: Any, endpoint: ModelEndpoint) -> dict[str, Any]
         "provider_slug": endpoint.provider,
         "provider_tag": endpoint.provider,
         "supported_parameters": image_supported_parameters(model.id),
-        "allowed_passthrough_parameters": ["moderation"] if model.id in OPENAI_IMAGE_MODEL_IDS else [],
+        "allowed_passthrough_parameters": ["moderation"] if model.id in OPENAI_IMAGE_MODEL_IDS and model.id not in OPENAI_IMAGE_26 else [],
         "supports_streaming": False,
         "pricing": image_pricing_by_resolution(
             model.id,
@@ -513,6 +531,19 @@ def _image_endpoint_shape(model: Any, endpoint: ModelEndpoint) -> dict[str, Any]
             "byok_available": endpoint.usage_type == "BYOK",
         },
     }
+
+
+class ModelListResponse(BaseModel):
+    """Schema for GET /v1/models: OpenAI's list envelope around OpenRouter rows."""
+
+    object: Literal["list"]
+    data: list[dict[str, Any]]
+
+
+def _model_list(shapes: Any) -> dict[str, Any]:
+    """GET /v1/models envelope. OpenRouter sends only `data`; OpenAI also sends
+    `"object": "list"`, and strict OpenAI-compatible clients check for it."""
+    return {"object": "list", "data": shapes}
 
 
 def public_video_models() -> dict[str, Any]:
@@ -588,7 +619,7 @@ def register_catalog_routes(router: APIRouter) -> None:
 
     @router.get(
         "/models",
-        response_model=dict[str, list[dict[str, Any]]],
+        response_model=ModelListResponse,
         summary="List public models",
         description=(
             "Returns the live public model catalog. No API key is required. "
@@ -662,7 +693,7 @@ def register_catalog_routes(router: APIRouter) -> None:
         shapes = _public_model_shapes(request)
         if not include_endpoints:
             shapes = [_list_model_shape(shape) for shape in shapes]
-        body = _json_bytes({"data": shapes})
+        body = _json_bytes(_model_list(shapes))
         compressed = gzip.compress(body, compresslevel=6, mtime=0)
         return _cached_json_response(
             request,

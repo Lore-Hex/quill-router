@@ -2981,7 +2981,7 @@ def test_model_shape_without_routes_uses_its_own_cache_rate(monkeypatch, model_c
                 ("z-ai/glm-5.2", "together"),
                 ("z-ai/glm-5.2", "venice"),
                 ("z-ai/glm-5.2", "parasail"),
-                ("z-ai/glm-5.2", "friendli"),
+                ("z-ai/glm-5.3", "friendli"),
                 ("cerebras/gpt-oss-120b", "cerebras"),
             )
             for usage in ("prepaid", "byok")

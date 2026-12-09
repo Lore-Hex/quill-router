@@ -131,7 +131,7 @@
       "deprecation_at": null,
       "retirement_at": null,
       "replacement_model_id": null,
-      "routable": false,
+      "routable": true,
       "reliability": {
         "first_token_timeout_seconds": 30.0,
         "completion_timeout_seconds": 300.0,
@@ -149,8 +149,7 @@
       },
       "input_token_price_per_m": 76000,
       "output_token_price_per_m": 228000,
-      "cached_input_token_price_per_m": 38000,
-      "routable_reason": "provider-canary-failed"
+      "cached_input_token_price_per_m": 38000
     },
     {
       "display_name": "Qwen: Qwen3 30B A3B",
@@ -181,7 +180,7 @@
       "deprecation_at": null,
       "retirement_at": null,
       "replacement_model_id": null,
-      "routable": false,
+      "routable": true,
       "reliability": {
         "first_token_timeout_seconds": 30.0,
         "completion_timeout_seconds": 300.0,
@@ -199,8 +198,7 @@
       },
       "input_token_price_per_m": 95000,
       "output_token_price_per_m": 285000,
-      "cached_input_token_price_per_m": 47500,
-      "routable_reason": "provider-canary-failed"
+      "cached_input_token_price_per_m": 47500
     },
     {
       "display_name": "Qwen: Qwen3 32B",
@@ -231,7 +229,7 @@
       "deprecation_at": null,
       "retirement_at": null,
       "replacement_model_id": null,
-      "routable": false,
+      "routable": true,
       "reliability": {
         "first_token_timeout_seconds": 30.0,
         "completion_timeout_seconds": 300.0,
@@ -249,9 +247,7 @@
       },
       "input_token_price_per_m": 95000,
       "output_token_price_per_m": 285000,
-      "cached_input_token_price_per_m": 47500,
-      "routable_reason": "delisted-upstream",
-      "missing_since": "2026-11-26"
+      "cached_input_token_price_per_m": 47500
     },
     {
       "display_name": "Qwen: Qwen3 8B",
@@ -381,7 +377,7 @@
       "deprecation_at": null,
       "retirement_at": null,
       "replacement_model_id": null,
-      "routable": true,
+      "routable": false,
       "reliability": {
         "first_token_timeout_seconds": 30.0,
         "completion_timeout_seconds": 300.0,
@@ -399,7 +395,11 @@
       },
       "input_token_price_per_m": 150000,
       "output_token_price_per_m": 1350000,
-      "cached_input_token_price_per_m": 75000
+      "cached_input_token_price_per_m": 75000,
+      "unserved_prior_routable": true,
+      "unserved_held_at": "2026-12-08T11:27:17Z",
+      "unserved_hold_count": 1,
+      "routable_reason": "provider-route-unserved"
     },
     {
       "display_name": "Zai Org: GLM 4.7 Flash",
@@ -506,7 +506,7 @@
     }
   ],
   "source": "https://llm.eu.greenference.com/trustedrouter/v1/models",
-  "generated_at": "2026-11-27T13:06:32Z",
+  "generated_at": "2026-12-09T10:24:50Z",
   "price_scale": "microdollars_per_million",
   "model_count": 10
 }

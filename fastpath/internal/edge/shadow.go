@@ -924,6 +924,9 @@ func requestOf(body []byte, call *shadowCall) (req routingsnapshot.Request, affi
 	if v, ok := f["inference_receipt"]; ok && !bytes.Equal(bytes.TrimSpace(v), []byte("false")) {
 		return req, false, "an inference receipt's fee"
 	}
+	if _, ok := f["rampart_applied"]; ok {
+		return req, false, "de-identification pricing"
+	}
 	if present("video_resolution") || call.videoProviders {
 		return req, false, "a video resolution or allowed providers"
 	}

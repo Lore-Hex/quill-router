@@ -82,6 +82,10 @@ def canonicalize_native_model_id(native_id: str) -> str | None:
     raw = native_id.strip()
     if not raw or "/" not in raw:
         return None
+    # The stock checkpoint's upstream org is not its public model namespace.
+    # Do not rewrite any other Amazon-FMR checkpoint or an abliterated variant.
+    if raw.casefold() == "amazon-fmr/ergo":
+        return "amazon/ergo"
 
     author, model = raw.split("/", 1)
     author_key = author.strip().casefold()

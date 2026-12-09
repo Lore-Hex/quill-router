@@ -57,7 +57,6 @@ from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.money import MICRODOLLARS_PER_DOLLAR
 from trusted_router.routes import catalog as catalog_routes
-from trusted_router.routes.wallet_oauth import reset_attach_send_limits
 from trusted_router.storage import STORE, InMemoryStore, configure_store
 
 
@@ -164,8 +163,6 @@ def reset_store() -> None:
     if not isinstance(STORE.target, InMemoryStore):
         configure_store(InMemoryStore())
     STORE.reset()
-    # Per-process send counters key on user ids, which repeat after a reset.
-    reset_attach_send_limits()
 
 
 @pytest.fixture(autouse=True)
@@ -227,6 +224,22 @@ def fresh_routing_state(monkeypatch: pytest.MonkeyPatch) -> None:
     from trusted_router.routing_state import RoutingState
 
     monkeypatch.setattr(gateway, "ROUTING_STATE", RoutingState())
+
+
+@pytest.fixture(autouse=True)
+def offline_mail_domains() -> Iterator[None]:
+    """No test asks real DNS whether a domain takes mail: every domain has an
+    MX record, and the cache starts empty. Tests of the check itself install
+    their own lookup (tests/test_mail_domain.py)."""
+    from trusted_router.services import mail_domain
+
+    mail_domain.set_mail_domain_checker(
+        mail_domain.MailDomainChecker(
+            lambda _name, rdtype, _timeout: ("10 mx.mail.test.",) if rdtype == "MX" else (),
+        )
+    )
+    yield
+    mail_domain.set_mail_domain_checker(None)
 
 
 @pytest.fixture(autouse=True)

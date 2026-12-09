@@ -1367,3 +1367,18 @@ body.console .console-main:has(.key-list-panel) { background: var(--tr-color-sur
 @media (max-width: 360px) {
   .console-topbar:has(.console-balance) { padding-inline: 12px; column-gap: 8px; }
 }
+
+/* Pool pages: wrap long opaque ids, table cells, panel headers, state pills, and form controls. */
+.pool-wrap,
+.pool-wrap > *,
+.pool-wrap .pill,
+.pool-wrap label,
+.pool-wrap select,
+.pool-wrap input,
+.leaderboard-table td.pool-wrap {
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}

@@ -36,7 +36,7 @@ from trusted_router.catalog_data import (
     maker_provider_slug,
 )
 from trusted_router.closed_weight_routes import closed_weight_route_disallowed
-from trusted_router.image_generation import OPENAI_IMAGE_MODEL_IDS
+from trusted_router.image_generation import OPENAI_IMAGE_26, OPENAI_IMAGE_MODEL_IDS
 from trusted_router.model_aliases import merge_openrouter_model_rows
 from trusted_router.pricing import (
     PriceTier,
@@ -63,8 +63,11 @@ from trusted_router.provider_contract import (
 )
 from trusted_router.provider_contracts import (
     BASETEN_SYSTEMONE_PREFIX,
+    COHERE_COMMAND_NATIVE,
+    DREX_DECISIONS,
     INPUT_ONLY_PROVIDER_MODELS,
     PREPAID_PROVIDER_HOLD_REASONS,
+    SYSTEM_ONE_ROUTES,
     baseten_systemone_model_reviewed,
     provider_model_operator_held,
     provider_model_uses_passthrough_retail_price,
@@ -75,6 +78,7 @@ from trusted_router.provider_manifest_policy import (
 )
 from trusted_router.provider_manifest_policy import (
     EXPIRING_PROVIDER_MANIFEST_SLUGS,
+    ROW_ONLY_PRICE_DEADLINES,
     decision_manifest_price_is_valid,
     provider_manifest_row_price_is_valid,
     provider_manifest_row_pricing_deadlines,
@@ -222,6 +226,30 @@ def _has_token_prices(raw_model: dict[str, Any]) -> bool:
 # freezing unrelated catalog updates. The hourly authenticated discovery
 # advances the deadline automatically.
 _EXPIRING_PROVIDER_MANIFEST_SLUGS = EXPIRING_PROVIDER_MANIFEST_SLUGS
+_TOOLCALL = "scaledown/toolcall"
+
+
+def _scaledown_toolcall_manifest() -> dict[str, Any]:
+    """Toolcall is a separate product with its own origin, canary and price clock."""
+    path = _PROVIDER_MODELS_DIR / "scaledown_toolcall.json"
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    rows = raw.get("models") if isinstance(raw, dict) else None
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        return {}
+    row = rows[0]
+    if not (
+        raw.get("provider") == "scaledown" and _provider_manifest_price_scale(raw) == 1
+        and row.get("id") == _TOOLCALL and row.get("upstream_id") == "toolcall"
+        and row.get("model_type") == "chat" and row.get("endpoints") == ["chat/completions"]
+        and row.get("routable") is True and row.get("input_token_price_per_m") == 50_000
+        and provider_manifest_price_profile_is_valid(row)
+        and not {"fixed_request_price_microdollars", "fixed_output_price_microdollars"} & row.keys()
+    ):
+        return {}
+    return raw
 
 
 def provider_manifest_deadlines() -> dict[str, datetime]:
@@ -251,7 +279,7 @@ def provider_manifest_model_deadlines() -> dict[tuple[str, str], datetime]:
     alone: the routing snapshot's publisher places windows at these too.
     """
     deadlines: dict[tuple[str, str], datetime] = {}
-    for provider_slug in _EXPIRING_PROVIDER_MANIFEST_SLUGS:
+    for provider_slug in _EXPIRING_PROVIDER_MANIFEST_SLUGS.union(ROW_ONLY_PRICE_DEADLINES):
         path = _PROVIDER_MODELS_DIR / f"{provider_slug}.json"
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
@@ -259,6 +287,11 @@ def provider_manifest_model_deadlines() -> dict[tuple[str, str], datetime]:
             continue  # The provider deadline already fails every route closed.
         for model_id, deadline in provider_manifest_row_pricing_deadlines(provider_slug, raw).items():
             deadlines[(provider_slug, model_id)] = deadline
+    companion = _scaledown_toolcall_manifest()
+    if companion:
+        deadlines[("scaledown", _TOOLCALL)] = (
+            _provider_manifest_valid_until("scaledown", companion) or _EXPIRED_PROVIDER_MANIFEST
+        )
     return deadlines
 
 
@@ -278,14 +311,18 @@ def _apply_provider_manifest_expiry(
     model_deadlines = provider_manifest_model_deadlines()
 
     def deadline_for(endpoint: ModelEndpoint) -> datetime:
+        if endpoint.model_id in ROW_ONLY_PRICE_DEADLINES.get(endpoint.provider, ()):
+            return model_deadlines.get((endpoint.provider, endpoint.model_id), _EXPIRED_PROVIDER_MANIFEST)
         deadline = deadlines[endpoint.provider]
         model_deadline = model_deadlines.get((endpoint.provider, endpoint.model_id))
+        if (endpoint.provider, endpoint.model_id) == ("scaledown", _TOOLCALL):
+            return model_deadline or _EXPIRED_PROVIDER_MANIFEST
         return deadline if model_deadline is None else min(deadline, model_deadline)
 
     return {
         endpoint_id: (
             replace(endpoint, catalog_valid_until=deadline_for(endpoint))
-            if endpoint.provider in deadlines
+            if endpoint.provider in deadlines or endpoint.model_id in ROW_ONLY_PRICE_DEADLINES.get(endpoint.provider, ())
             else endpoint
         )
         for endpoint_id, endpoint in endpoints.items()
@@ -343,6 +380,8 @@ _AUTHORITATIVE_PROVIDER_MANIFEST_SLUGS = frozenset(
         "hixtube",
         "muna",
         "negbeta",
+        "lyber",
+        "doubleword",
         "abliteration",
         "coralbricks",
         "boundless",
@@ -374,6 +413,8 @@ def _authoritative_provider_model_ids(
             provider_slug, str(spec["id"]), str(spec.get("upstream_id") or spec["id"]), at=at,
         )
     }
+    if provider_slug == "scaledown" and _scaledown_toolcall_manifest():
+        allowed.add(_TOOLCALL)
     path = _PROVIDER_MODELS_DIR / f"{provider_slug}.json"
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -392,6 +433,8 @@ def _authoritative_provider_model_ids(
             continue
         model_id = row.get("id")
         if not isinstance(model_id, str) or not model_id:
+            continue
+        if provider_slug == "scaledown" and model_id == _TOOLCALL:
             continue
         upstream_id = str(row.get("upstream_id") or model_id)
         if provider_model_operator_held(provider_slug, model_id, upstream_id):
@@ -920,6 +963,8 @@ def _ingested_models_and_endpoints(
             slug = raw_ep.get("tr_provider_slug")
             if not isinstance(slug, str) or slug not in PROVIDERS:
                 continue
+            if model_id in {_TOOLCALL, "google/gemini-decision-1"}:
+                continue
             upstream_id = str(raw_ep.get("model_id") or model_id)
             if _is_provider_deprecated_model(slug, model_id, upstream_id, at=at):
                 continue
@@ -1126,7 +1171,7 @@ def _supplemental_provider_models_and_endpoints(
     """
     models: dict[str, Model] = {}
     endpoints: dict[str, ModelEndpoint] = {}
-    for provider_slug in (
+    for feed in (
         "abliterate",
         "abliteration",
         "decisionmodelsio",
@@ -1140,6 +1185,7 @@ def _supplemental_provider_models_and_endpoints(
         "google-vertex",
         "fireworks",
         "deepinfra",
+        "cohere",
         "deepseek",
         "grok",
         "gmi",
@@ -1170,6 +1216,7 @@ def _supplemental_provider_models_and_endpoints(
         "pearl",
         "confidential-ai",
         "scaledown",
+        "scaledown_toolcall",
         "stepfun",
         "relace",
         "recraft",
@@ -1197,6 +1244,7 @@ def _supplemental_provider_models_and_endpoints(
         "aion-labs",
         "sambanova",
         "arcee",
+        "perceptron-inc",
         "inception",
         "io-net",
         "tencent",
@@ -1208,6 +1256,8 @@ def _supplemental_provider_models_and_endpoints(
         "hixtube",
         "muna",
         "negbeta",
+        "lyber",
+        "doubleword",
         "coralbricks",
         "boundless",
         "zro",
@@ -1221,12 +1271,13 @@ def _supplemental_provider_models_and_endpoints(
         "fal",
         "meta",
     ):
+        provider_slug = "scaledown" if feed == "scaledown_toolcall" else feed
         if held_decisions_only and provider_slug not in {"decisionmodelsio", "decisionmodelsio-eu"}:
             continue
-        path = _PROVIDER_MODELS_DIR / f"{provider_slug}.json"
+        path = _PROVIDER_MODELS_DIR / f"{feed}.json"
         if not path.exists() or provider_slug not in PROVIDERS:
             continue
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = _scaledown_toolcall_manifest() if feed == "scaledown_toolcall" else json.loads(path.read_text(encoding="utf-8"))
         raw_models = raw.get("models")
         if not isinstance(raw_models, list):
             continue
@@ -1257,9 +1308,16 @@ def _supplemental_provider_models_and_endpoints(
             model_id = raw_model.get("id")
             if not isinstance(model_id, str) or not model_id:
                 continue
+            if model_id == _TOOLCALL and feed != "scaledown_toolcall":
+                continue
             upstream_id = raw_model.get("upstream_id")
             if not isinstance(upstream_id, str) or not upstream_id:
                 upstream_id = model_id
+            if feed == "cohere" and (upstream_id not in COHERE_COMMAND_NATIVE
+                                     or model_id != "cohere/" + upstream_id
+                                     or raw_model.get("endpoints") != ["chat/completions"]
+                                     or raw_model.get("model_type") != "chat"):
+                continue
             if provider_model_operator_held(provider_slug, model_id, upstream_id):
                 continue
             if _is_provider_deprecated_model(provider_slug, model_id, upstream_id, at=at):
@@ -1267,6 +1325,11 @@ def _supplemental_provider_models_and_endpoints(
             if raw_model.get("model_type") not in (None, "chat", "image", "embedding", "decision", "video"):
                 continue
             endpoint_types = {str(item) for item in (raw_model.get("endpoints") or [])}
+            if model_id in OPENAI_IMAGE_26 and not (
+                provider_slug == "openai" and upstream_id == model_id.removeprefix("openai/")
+                and raw_model.get("model_type") == "image" and endpoint_types == {"images"}
+            ):
+                continue
             if not endpoint_types.intersection({"chat/completions", "images", "embeddings", "decide", "videos"}):
                 continue
             token_video = raw_model.get("model_type") == "video"
@@ -1278,6 +1341,15 @@ def _supplemental_provider_models_and_endpoints(
                 continue
             embedding = raw_model.get("model_type") == "embedding"
             decision = raw_model.get("model_type") == "decision"
+            drex = provider_slug == "deepinfra" and model_id in DREX_DECISIONS and model_id == upstream_id
+            native_route = (provider_slug, upstream_id)
+            system_one = SYSTEM_ONE_ROUTES.get(model_id) == native_route
+            if (model_id in SYSTEM_ONE_ROUTES or native_route in SYSTEM_ONE_ROUTES.values()) and not (decision and system_one):
+                continue
+            if (model_id in DREX_DECISIONS or upstream_id in DREX_DECISIONS) and not (decision and drex):
+                continue
+            if model_id == "google/gemini-decision-1" and not (decision and provider_slug == "google-ai-studio"):
+                continue
             # Clef's hosted decision protocol is not chat. A generic /models
             # listing must not inherit Regolo's adapter or regional admission.
             if model_id == "cloudflare/clef-flash" and not decision:
@@ -1292,7 +1364,10 @@ def _supplemental_provider_models_and_endpoints(
                 not (
                     (provider_slug in {"decisionmodelsio", "decisionmodelsio-eu"} and model_id.startswith(provider_slug + "/s1-"))
                     or (provider_slug == "regolo" and model_id == "cloudflare/clef-flash" and upstream_id == "clef-flash")
+                    or (provider_slug == "google-ai-studio" and model_id == "google/gemini-decision-1" and upstream_id == "gemini-decision-1")
                     or (provider_slug == "baseten" and baseten_systemone_model_reviewed(model_id, upstream_id))
+                    or drex
+                    or system_one
                 )
                 or not decision_manifest_price_is_valid(raw_model)
             ):
@@ -1519,7 +1594,8 @@ def _supplemental_provider_models_and_endpoints(
                     catalog_valid_until=catalog_valid_until,
                     output_token_price_per_m_by_resolution=resolution_prices,
                 )
-            if provider.supports_byok:
+            if (provider.supports_byok and model_id != "google/gemini-decision-1"
+                    and model_id not in OPENAI_IMAGE_26 and not (drex or system_one)):
                 byok_id = f"{model_id}@{provider_slug}/byok"
                 endpoints[byok_id] = ModelEndpoint(
                     id=byok_id,
@@ -1858,7 +1934,13 @@ def _provider_manifest_dark_model_ids() -> dict[str, frozenset[str]]:
         rows = raw.get("models")
         if not isinstance(provider_slug, str) or not isinstance(rows, list):
             continue
-        dark[provider_slug] = frozenset(
+        if path.stem == "scaledown_toolcall":
+            if provider_slug != "scaledown":
+                continue
+            rows = [row for row in rows if isinstance(row, dict) and row.get("id") == _TOOLCALL]
+        elif provider_slug == "scaledown":
+            rows = [row for row in rows if isinstance(row, dict) and row.get("id") != _TOOLCALL]
+        dark[provider_slug] = dark.get(provider_slug, frozenset()) | frozenset(
             row["id"]
             for row in rows
             if isinstance(row, dict)

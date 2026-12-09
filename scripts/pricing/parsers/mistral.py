@@ -19,6 +19,12 @@ from bs4 import BeautifulSoup, Tag
 
 # Display name on mistral.ai → OR-canonical id. Extended over time.
 _NAME_TO_OR_ID = {
+    "Codestral Embed": "mistralai/codestral-embed",
+    "Mistral Embed": "mistralai/mistral-embed",
+    "GLM-5.4": "z-ai/glm-5.4",
+    "GLM 5.3": "z-ai/glm-5.3",
+    "GLM 5.3 Flash": "z-ai/glm-5.3-flash",
+    "DeepSeek V4.1 Flash 1017": "deepseek/deepseek-v4.1-flash-1017",
     "Mistral Medium 3.5": "mistralai/mistral-medium-3-5",
     "Mistral Medium 3.1": "mistralai/mistral-medium-3.1",
     "Mistral Medium 3": "mistralai/mistral-medium-3",
@@ -35,6 +41,9 @@ _NAME_TO_OR_ID = {
     "Ministral 3 3B": "mistralai/ministral-3b-2512",
     "Ministral 3 8B": "mistralai/ministral-8b-2512",
     "Ministral 3 14B": "mistralai/ministral-14b-2512",
+    "Ministral 3 (3B)": "mistralai/ministral-3b-2512",
+    "Ministral 3 (8B)": "mistralai/ministral-8b-2512",
+    "Ministral 3 (14B)": "mistralai/ministral-14b-2512",
     "Codestral": "mistralai/codestral-2508",
     "Pixtral Large": "mistralai/pixtral-large-2411",
     "Mixtral 8x22B": "mistralai/mixtral-8x22b-instruct",
@@ -230,6 +239,10 @@ def _parse_tables(html: str) -> dict:
                 # of regional/discounted prices as one token rate.
                 if re.fullmatch(r"\$\d+(?:\.\d+)?", text):
                     row[field] = _to_micro_per_m(text)
+            if name in {"Codestral Embed", "Mistral Embed"}:
+                if any(_table_rate_text(values[label]) not in {"-", "\u2014"} for label in ("output", "cached input")):
+                    continue
+                row["completion_micro_per_m"] = 0
             if "prompt_micro_per_m" not in row or "completion_micro_per_m" not in row:
                 continue
             cached_text = values["cached input"].get_text(" ", strip=True)
@@ -242,12 +255,14 @@ def _parse_tables(html: str) -> dict:
 
 
 def _table_rate_text(cell: Tag) -> str:
-    text = cell.get_text(" ", strip=True)
+    # React can split the currency sign from the amount with a comment.
+    # Normalize only that gap, preserving units and separate price tokens.
+    text = re.sub(r"\$\s+(?=\d)", "$", cell.get_text(" ", strip=True))
     sale, old = cell.find_all("ins"), cell.find_all("del")
     if len(sale) == len(old) == 1 and len(_DOLLAR_RE.findall(text)) == 2:
         # October 2026 docs explicitly mark the replaced and effective rates.
         # The href is a documentation slug, not the canonical model ID.
-        return sale[0].get_text(" ", strip=True).removeprefix("Sale price:").strip()
+        return re.sub(r"\$\s+(?=\d)", "$", sale[0].get_text(" ", strip=True)).removeprefix("Sale price:").strip()
     return text
 
 

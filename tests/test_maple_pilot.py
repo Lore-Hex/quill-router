@@ -42,14 +42,15 @@ def test_only_exact_managed_maple_route_qualifies_for_confidential(variant):
         endpoint = replace(endpoint, upstream_id=None)
     elif variant == "byok":
         endpoint = replace(endpoint, usage_type="BYOK")
-    for requirement in (PRIVACY_TIER_TRUSTED, PRIVACY_TIER_CONFIDENTIAL, PRIVACY_TIER_ZERO_RETENTION):
+    assert not endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_TRUSTED)
+    for requirement in (PRIVACY_TIER_CONFIDENTIAL, PRIVACY_TIER_ZERO_RETENTION):
         assert endpoint_meets_privacy_requirement(endpoint, requirement) is (variant == "approved")
 
 
 def test_maple_provider_page_explains_exact_scope(client):
     response = client.get("/providers/maple")
     assert response.status_code == 200
-    for text in ("Maple", "Transport V2", "Unexpected measurements fail closed",
+    for text in ("Maple", "Transport V2", "Amazon Ergo", "Unexpected measurements fail closed",
                  "other models or BYOK", "https://maple.ai/pricing"):
         assert text in response.text
 
@@ -97,7 +98,7 @@ def test_maple_api_example_is_hidden_when_managed_route_is_not_published(client,
 
 
 def test_maple_precision_preserves_mixed_weights_and_exact_scope(client):
-    endpoint = next(e for e in MODEL_ENDPOINTS.values() if e.provider == "maple")
+    endpoint, = [e for e in MODEL_ENDPOINTS.values() if e.provider == "maple" and e.model_id == MAPLE_MODEL_ID]
     precision = endpoint_precision(endpoint)
     assert precision is not None
     assert precision.weight_formats == ("fp8", "fp4")

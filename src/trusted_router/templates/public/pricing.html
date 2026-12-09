@@ -9,8 +9,8 @@
     <h1>{{ heading }}</h1>
     <p class="lead">{{ description }}</p>
     <div class="hero-actions">
-      <button class="btn primary" type="button" data-action="open-signin" data-signin-mode="signup">Start building</button>
-      <a class="btn" href="https://trust.trustedrouter.com">Verify gateway <span aria-hidden="true">→</span></a>
+      <button class="btn primary button button-primary" type="button" data-action="open-signin" data-signin-mode="signup">Start building</button>
+      <a class="btn" href="https://trust.trustedrouter.com">Verify gateway</a>
     </div>
     <p class="hero-free-note">{{ free_tokens_line() }}</p>
   </div>
@@ -44,6 +44,7 @@
   <table class="pricing-rates">
     <tbody>
       <tr><th scope="row">Text and embeddings</th><td>Prepaid text and embedding prices are provider cost + 5.5%, with a $0.01 per million token floor</td></tr>
+      <tr><th scope="row"><a href="/docs#deidentification">Optional Rampart de-identification</a></th><td>Adds 5.5% on the same inference base, not on the markup. For $1.00 of standard inference, pay $1.11 prepaid, or $0.055 in credits with BYOK plus your provider's own bill.</td></tr>
       <tr><th scope="row">Video generation</th><td>Video generation is the direct provider quote + 20%, billed as exact integer microdollars</td></tr>
       <tr><th scope="row">Each model and route</th><td>Input, cached-input, output, and provider-specific prices are listed on the Models page.</td></tr>
     </tbody>
@@ -61,11 +62,16 @@
     <li>Metadata-only billing records — no prompt or output bodies stored</li>
     <li>Card, ACH bank, PayPal, and stablecoin checkout for prepaid credits</li>
   </ul>
-  <button class="btn primary" type="button" data-action="open-signin" data-signin-mode="signup">Get an API key</button>
+  <button class="btn primary button button-primary" type="button" data-action="open-signin" data-signin-mode="signup">Get an API key</button>
 </section>
 
+<section class="pricing-section" id="api-comparison" aria-labelledby="api-comparison-title">
+  <h2 id="api-comparison-title">LLM API pricing comparison</h2>
+  <p>Compare real prices for any two models on the <a href="/compare/models">model comparison page</a>.</p>
+  <p>A cheap model that needs three tries can cost more than one that gets it right the first time. Test cheaper models with the <a href="/best-llm-for-coding">coding guide</a>.</p>
+</section>
 {% set minimum_charges_collapsed = true %}
 {% include "public/_minimum_charges.html" %}
 
-<p>See <a href="/docs/claude-code">Claude Code setup and session costs</a>, <a href="/docs/opencode-deepseek">DeepSeek in OpenCode</a> and <a href="/docs/cut-llm-api-costs">cut LLM API costs</a> for setup and savings examples.</p>
+<p>See <a href="/docs/claude-code">Claude Code setup and session costs</a>, <a href="/docs/opencode-deepseek">DeepSeek in OpenCode</a>, <a href="/docs/deepseek-harness">DeepSeek Harness</a>, <a href="/docs/agentrun">AgentRun</a> and <a href="/docs/cut-llm-api-costs">cut LLM API costs</a> for setup and savings examples.</p>
 {% endblock %}

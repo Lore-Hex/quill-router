@@ -177,7 +177,8 @@ lines, summed, are its counts. It prints JSON:
   to a workspace whose credit rows, read by the shadow, are unmarked and
   short of the request's hold, and `funding_race.*`, the same 402 to rows
   that covered the hold by the shadow's read but not by the read Python's
-  refusal names). Then
+  refusal names, and `funding_lag.*`, the same 402 to rows marked in debt
+  only since Go read the facts it decided on). Then
   `differ` and `differ_by_field` (every `differ.*` and `row.*` field),
   `differ_affinity_warm` (the differs whose Python 200 is Go's decision
   re-ranked for an endpoint a Python process remembered for the request's

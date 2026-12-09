@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import httpx
 import pytest
 
 from scripts.pricing.base import ModelPrice, ProviderPricingResult
@@ -83,6 +84,81 @@ def test_morph_checkpoint_fallback_covers_published_live_chat_catalog() -> None:
         "completion_micro_per_m": 1_200_000,
     }
     assert prices["qwen/qwen3.5-397b-a17b"]["prompt_cached_micro_per_m"] == 300_000
+
+
+def test_morph_ergo_native_id_and_pricing() -> None:
+    assert morph.UPSTREAM_ID_MAP["amazon/ergo"] == "morph-ergo"
+    html = "<table><tr><td>morph-ergo</td><td>$1.00/1M</td><td>$0.03/1M</td><td>$3.00/1M</td></tr></table>"
+    for source in (html, "Vercel Security Checkpoint"):
+        assert morph_parser.parse(source)["amazon/ergo"] == {
+            "prompt_micro_per_m": 1_000_000,
+            "prompt_cached_micro_per_m": 30_000,
+            "completion_micro_per_m": 3_000_000,
+        }
+
+
+@pytest.mark.parametrize("listed", [True, False])
+def test_morph_ergo_discovery_requires_live_listing(monkeypatch: pytest.MonkeyPatch, listed: bool) -> None:
+    monkeypatch.setenv("MORPH_API_KEY", "test-only")
+    monkeypatch.setattr(morph, "_DISCOVERED_MANIFEST_ROWS", {})
+    prices = {
+        model_id: ModelPrice(**fields)
+        for model_id, fields in morph_parser.parse("Vercel Security Checkpoint").items()
+    }
+    monkeypatch.setattr(morph, "fetch_provider", lambda **kw: ProviderPricingResult(
+        slug="morph", prices=prices, source="parser", fetched_url=morph.URL,
+    ))
+    def catalog(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == morph.MODELS_URL
+        rows = [{"id": "morph-v3-fast"}]
+        if listed:
+            rows.append({"id": "morph-ergo", "supported_parameters": ["tools", "reasoning"]})
+        return httpx.Response(200, json={"data": rows})
+
+    monkeypatch.setattr(morph.httpx, "HTTPTransport", lambda **kw: httpx.MockTransport(catalog))
+    result = morph.fetch()
+    assert ("amazon/ergo" in result.prices) is listed
+    assert ("amazon/ergo" in morph._DISCOVERED_MANIFEST_ROWS) is listed
+    if listed:
+        row = morph._DISCOVERED_MANIFEST_ROWS["amazon/ergo"]
+        assert (row["upstream_id"], row["context_length"], row["max_output_tokens"]) == (
+            "morph-ergo", 1_048_576, 131_072,
+        )
+        assert row["supported_parameters"] == ["tools", "reasoning"]
+
+
+@pytest.mark.parametrize(("listed", "passes"), [(False, False), (True, False), (True, True)])
+def test_morph_qwen4_needs_listing_price_and_inference(monkeypatch, tmp_path, listed, passes) -> None:
+    model = "qwen/qwen4-35b-a3b"
+    native = "morph-qwen4-35b-a3b"
+    path = tmp_path / "morph.json"
+    path.write_text(json.dumps({"models": [{"id": model, "routable": False,
+                                            "routable_reason": "provider-canary-failed"}]}))
+    monkeypatch.setenv("MORPH_API_KEY", "test-only")
+    monkeypatch.setattr(morph, "MANIFEST_PATH", path)
+    monkeypatch.setattr(morph, "_DISCOVERED_MANIFEST_ROWS", {})
+    prices = {k: ModelPrice(**v) for k, v in morph_parser.parse("Vercel Security Checkpoint").items()}
+    monkeypatch.setattr(morph, "fetch_provider", lambda **kw: ProviderPricingResult("morph", prices, "api"))
+    ids = ["morph-v3-fast", native] if listed else ["morph-v3-fast"]
+    monkeypatch.setattr(morph.httpx, "HTTPTransport", lambda **kw: httpx.MockTransport(
+        lambda request: httpx.Response(200, json={"data": [{"id": i} for i in ids]})))
+    calls = []
+
+    def probe(**kwargs):
+        calls.append(kwargs["model"])
+        assert kwargs["require_usage"] and kwargs["require_model_match"] and kwargs["require_message"]
+        return passes
+
+    monkeypatch.setattr(morph, "probe_openai_chat", probe)
+    result = morph.fetch()
+    assert calls == ([native] if listed else [])
+    assert (model in result.prices) == listed
+    if listed:
+        morph.write_provider_manifest(result)
+        row = next(r for r in json.loads(path.read_text())["models"] if r["id"] == model)
+        assert row["upstream_id"] == native
+        assert row.get("routable", True) is passes
+        assert row.get("routable_reason") == (None if passes else "provider-canary-failed")
 
 
 def test_openai_catalog_preserves_exact_ids_and_filters_non_text_output() -> None:

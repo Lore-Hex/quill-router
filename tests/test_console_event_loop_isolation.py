@@ -110,7 +110,14 @@ def test_console_route_async_split_and_worker_boundaries_are_total() -> None:
     # The guard must inspect every console route the app serves. Compare with
     # the app's own routes rather than a pinned count, which every new console
     # page had to bump.
-    app = create_app(Settings(environment="test"), init_observability=False)
+    app = create_app(
+        Settings(
+            environment="test",
+            auction_enabled=True,
+            auction_database_url="postgresql://unused@127.0.0.1:9/unused",
+        ),
+        init_observability=False,
+    )
     served = {
         route.endpoint.__name__
         for route in app.routes
@@ -181,6 +188,65 @@ def test_authenticated_support_mail_is_sent_off_event_loop(monkeypatch: pytest.M
         assert len(send_threads) == 1 and send_threads[0] != threading.get_ident()
 
     asyncio.run(scenario())
+
+
+def test_anonymous_partner_inquiry_mail_is_sent_off_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stalled SES connect held the loop for 30 s on 2026-12-07 and ended the instance."""
+    from trusted_router.routes import public as public_routes
+
+    with public_routes._INQUIRY_RATE_LOCK:
+        public_routes._INQUIRY_HITS.clear()
+        public_routes._INQUIRY_GLOBAL_HITS.clear()
+    app = create_app(Settings(environment="test"), init_observability=False)
+    threads: list[int] = []
+
+    class Mail:
+        def send(self, _message: Any) -> bool:
+            threads.append(threading.get_ident())
+            return True
+
+    def mail(_settings: Any) -> Mail:
+        # Building the SES client blocks too: boto3 loads its service models.
+        threads.append(threading.get_ident())
+        return Mail()
+
+    monkeypatch.setattr("trusted_router.routes.public.get_email_service", mail)
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+        ) as client:
+            response = await client.post(
+                "/trustedos/inquiry",
+                json={"name": "Test", "email": "reply@example.com", "message": "Test"},
+            )
+        assert response.status_code == 200
+        assert len(threads) == 2 and threading.get_ident() not in threads
+
+    asyncio.run(scenario())
+
+
+def test_no_async_function_builds_the_mail_service_on_the_event_loop() -> None:
+    callers: set[str] = set()
+    on_loop: list[str] = []
+    for path in sorted((_ROOT / "src" / "trusted_router").rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for function in ast.walk(tree):
+            if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
+                continue
+            for node in _walk_without_nested_functions(function):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name | ast.Attribute)
+                    and ast.unparse(node.func).rpartition(".")[2] in {"get_email_service", "EmailService"}
+                ):
+                    callers.add(function.name)
+                    if isinstance(function, ast.AsyncFunctionDef):
+                        on_loop.append(f"{path.name}:{node.lineno} {function.name}")
+    assert "_send_email" in callers, "guard must see the public forms' sender"
+    assert on_loop == []
 
 
 async def _wait_until_started(started: threading.Event) -> None:

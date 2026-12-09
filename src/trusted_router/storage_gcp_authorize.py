@@ -43,6 +43,7 @@ from trusted_router.custom_model_billing import user_model_payout_event_id
 from trusted_router.custom_model_markup_billing import (
     custom_model_markup_payout_event_id,
 )
+from trusted_router.design_billing import MODEL as DESIGN_MODEL
 from trusted_router.spend_windows import (
     KeyWindowLimitDecision,
     KeyWindowLimitExceeded,
@@ -109,6 +110,7 @@ from trusted_router.storage_models import (
     Generation,
     SettleOutboxRow,
     UserModelPayout,
+    authorization_is_synthetic,
 )
 from trusted_router.types import UsageType
 
@@ -730,6 +732,16 @@ def authorize_atomic(
     legacy_auth_body = (
         build_auth_body(authorization_id, reservation_id) if build_auth_body is not None else None
     )
+    design_inserts: tuple[DmlStatement, ...] = ()
+    if authorization is not None and authorization.model_id == DESIGN_MODEL:
+        from trusted_router.design_jobs import DUE_KIND, JOB_KIND, DesignJobs
+        from trusted_router.storage_gcp_codec import json_body
+
+        job = DesignJobs.reservation(authorization, int(created_at.timestamp()))
+        design_inserts = (
+            entity_insert_statement(pt, JOB_KIND, job.id, json_body(job)),
+            entity_insert_statement(pt, DUE_KIND, job.due_id, json_body(job.pointer)),
+        )
 
     def _replay(transaction: Any, existing: dict) -> dict:
         if existing["idempotency_fingerprint"] != idempotency_fingerprint:
@@ -918,7 +930,7 @@ def authorize_atomic(
             ))
         # Credit before key; no client RPC between these locks and commit.
         # A zero does not stop Batch DML: check the prefix before INSERT errors.
-        statements.extend([reservation_statement, authorization_statement])
+        statements.extend((reservation_statement, authorization_statement, *design_inserts))
         execute_batch_dml(
             transaction, statements, [(1,)] * len(statements), check_prefix=check_prefix,
         )
@@ -1024,6 +1036,8 @@ class ReapPassResult:
     guard_lost: int = 0
     errors: int = 0
     refunded: int = 0
+    # Of refunded, those tagged as our own synthetic monitor's.
+    synthetic_refunded: int = 0
     orphans_closed: int = 0
     # The heartbeated leased rows the pass left to their leases: the
     # reconcile reads each one's disposition.
@@ -1058,6 +1072,7 @@ class _ReapOneResult:
     started_marker: bool = False
     snapshot_booked: bool = False
     out_of_cohort: bool = False
+    synthetic: bool = False
     missing_key_releases: tuple[dict[str, Any], ...] = ()
     authorization_id: str = ""
 
@@ -1496,6 +1511,7 @@ def reap_expired_reservations_result(
     guard_lost = 0
     errors = 0
     refunded = 0
+    synthetic_refunded = 0
     orphans_closed = 0
     leased: list[str] = []
     for (
@@ -1580,6 +1596,7 @@ def reap_expired_reservations_result(
         started_markers += int(result.started_marker)
         snapshot_bookings += int(result.snapshot_booked)
         refunded += int(not result.snapshot_booked)
+        synthetic_refunded += int(result.synthetic and not result.snapshot_booked)
         out_of_cohort += int(result.out_of_cohort)
     return ReapPassResult(
         count=count,
@@ -1592,6 +1609,7 @@ def reap_expired_reservations_result(
         guard_lost=guard_lost,
         errors=errors,
         refunded=refunded,
+        synthetic_refunded=synthetic_refunded,
         orphans_closed=orphans_closed,
         leased=tuple(leased),
     )
@@ -1933,6 +1951,7 @@ def _finalize_reaped_reservation_atomic(
             started_marker=started_marker,
             snapshot_booked=snapshot_booked,
             out_of_cohort=out_of_cohort,
+            synthetic=authorization_is_synthetic(authorization),
             missing_key_releases=tuple(missing_key_releases),
         )
 
@@ -2060,7 +2079,11 @@ def typed_finalize_atomic(
     )
     pt = param_types
     book_actual = actual_micro if success else 0
-    book_to_byok = settled_usage_type == "BYOK"
+    external = authorization.rampart_external_usage(success, settled_usage_type, generation) if authorization else None
+    book_to_byok = settled_usage_type == "BYOK" and external is None
+    # The reservation is the wallet auditor's receipt. The generation and
+    # authorization retain the actual provider funding type (BYOK).
+    wallet_usage_type = "Credits" if external is not None else settled_usage_type
     writes = generation_writes or []
     resolved_outbox_available = (
         _outbox_table_available(database, pt) if outbox_available is None else outbox_available
@@ -2121,7 +2144,7 @@ def typed_finalize_atomic(
         if include_claim:
             statements.append(claim_reservation_statement(
                 pt, reservation_id, actual_micro=book_actual,
-                settled_usage_type=settled_usage_type, terminal_at=now,
+                settled_usage_type=wallet_usage_type, terminal_at=now,
                 defer_retention=True, outbox_available=resolved_outbox_available,
                 async_fence=async_fence,
             ))
@@ -2268,7 +2291,7 @@ def typed_finalize_atomic(
                 pt,
                 reservation_id,
                 actual_micro=book_actual,
-                settled_usage_type=settled_usage_type,
+                settled_usage_type=wallet_usage_type,
                 terminal_at=now,
                 defer_retention=True,
                 outbox_available=resolved_outbox_available,
@@ -2412,7 +2435,7 @@ def typed_finalize_atomic(
         # The `!= 1` raises still abort the whole transaction.
         missing_key_releases = []
         if not fold_tail and res["credit_reserved_micro"] > 0:
-            credit_actual = book_actual if settled_usage_type == "Credits" else 0
+            credit_actual = book_actual if settled_usage_type == "Credits" or external is not None else 0
             credit_count = release_credit(
                 transaction,
                 pt,
@@ -2432,6 +2455,14 @@ def typed_finalize_atomic(
                 missing_key_releases.append(warning)
             if res["key_reserved_micro"] > 0 and key_count != 1:
                 raise _SettleError("key release row-count != 1")
+            if external:
+                count, warning = _release_key_or_skip_deleted(
+                    transaction, pt, {**res, "key_reserved_micro": 0}, external, book_to_byok=True,
+                )
+                if count != 1:
+                    raise _SettleError("BYOK reference booking row-count != 1")
+                if warning is not None:
+                    missing_key_releases.append(warning)
 
         return {
             "outcome": SettleOutcome.SETTLED,

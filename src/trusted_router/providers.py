@@ -124,6 +124,8 @@ OPENAI_COMPATIBLE_PROVIDERS: dict[str, tuple[tuple[str, ...], str]] = {
     "greenference": (("GREENFERENCE_API_KEY",), "https://llm.eu.greenference.com/trustedrouter/v1"),
     "muna": (("MUNA_API_KEY",), "https://inference.muna.ai/v1"),
     "negbeta": (("NEGBETA_API_KEY",), "https://inference.negbeta.com/v1"),
+    "lyber": (("LYBER_API_KEY",), "https://api.lyber.ai/v1"),
+    "doubleword": (("DOUBLEWORD_API_KEY",), "https://api.doubleword.ai/v1"),
     "coralbricks": (("CORALBRICKS_API_KEY",), "https://inference.coralbricks.ai/v1"),
     "boundless": (("BOUNDLESS_API_KEY",), "https://api.inference.boundless.network/v1"),
     "zro": (("ZRO_API_KEY",), "https://zro.moonmath.ai/v1"),

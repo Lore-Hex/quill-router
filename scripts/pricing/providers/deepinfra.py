@@ -20,8 +20,10 @@ as full-rate input.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
+from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -36,10 +38,14 @@ from scripts.pricing.base import (
     ProviderPricingResult,
     validate,
 )
+from scripts.pricing.catalog_pages import catalog_get
+from scripts.pricing.deepinfra_native import RERANK_NATIVE, drex_row, tariff
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.model_ids import mapped_or_canonical_model_id, remember_upstream_id
 from scripts.pricing.openai_catalog import positive_int
+from trusted_router.provider_contracts import DREX_DECISIONS
 from trusted_router.provider_lifecycle import provider_model_retired
+from trusted_router.transcription import DEEPINFRA_AUDIO, TRANSCRIPTION_MODELS
 
 SLUG = "deepinfra"
 URL = "https://api.deepinfra.com/v1/openai/models"
@@ -93,10 +99,10 @@ _DISCOVERED_MANIFEST_ROWS: dict[str, dict[str, Any]] = {}
 _MICRODOLLARS_PER_DOLLAR = Decimal(1_000_000)
 
 
-def _model_features(client: httpx.Client) -> dict[str, list[str]] | None:
+def _native_rows(client: httpx.Client) -> dict[str, dict[str, Any]] | None:
     """The public list declares capabilities absent from the priced API feed."""
     try:
-        response = client.get(
+        response = catalog_get(client,
             MODELS_LIST_URL,
             headers={"User-Agent": PROVIDER_FETCH_UA, "Accept": "application/json"},
         )
@@ -107,20 +113,23 @@ def _model_features(client: httpx.Client) -> dict[str, list[str]] | None:
     except (httpx.HTTPError, ValueError) as exc:
         logger.warning("DeepInfra %s capability fetch failed: %s", MODELS_LIST_URL, exc)
         return None
+    indexed: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if isinstance(row, dict) and isinstance(name := row.get("model_name"), str):
+            if name in indexed:
+                raise ValueError("Duplicate DeepInfra model in native feed")
+            indexed[name] = row
+    return indexed
+
+
+def _features(row: dict[str, Any]) -> list[str]:
     labels = {
         "tools": "tools",
         "structured-output": "structured-outputs",
         "json": "json-mode",
         "reasoning": "reasoning",
     }
-    return {
-        row["model_name"]: [
-            label for tag, label in labels.items()
-            if isinstance(row.get("tags"), list) and tag in row["tags"]
-        ]
-        for row in rows
-        if isinstance(row, dict) and isinstance(row.get("model_name"), str)
-    }
+    return [label for tag, label in labels.items() if isinstance(row.get("tags"), list) and tag in row["tags"]]
 
 
 def _price_micro_per_m(value: Any) -> int | None:
@@ -151,10 +160,10 @@ def fetch() -> ProviderPricingResult:
         follow_redirects=True,
         transport=transport,
     ) as client:
-        response = client.get(URL, headers=headers)
+        response = catalog_get(client, URL, headers=headers)
         response.raise_for_status()
         payload = response.json()
-        features = _model_features(client)
+        native_rows = _native_rows(client)
     rows = payload.get("data") or []
     prices: dict[str, ModelPrice] = {}
     discovered: dict[str, dict[str, Any]] = {}
@@ -165,7 +174,7 @@ def fetch() -> ProviderPricingResult:
         if not isinstance(native_id, str):
             continue
         or_id = mapped_or_canonical_model_id(native_id, _NATIVE_TO_OR_ID)
-        if or_id is None:
+        if or_id is None or or_id in DREX_DECISIONS or native_id in DREX_DECISIONS:
             continue
         if provider_model_retired(SLUG, or_id, native_id):
             continue
@@ -193,8 +202,8 @@ def fetch() -> ProviderPricingResult:
             "display_name": str(row.get("name") or native_id),
             "endpoints": ["chat/completions"],
         }
-        if features is not None:
-            discovered_row["supported_features"] = features.get(native_id, [])
+        if native_rows is not None:
+            discovered_row["supported_features"] = _features(native_rows.get(native_id, {}))
         tags = meta.get("tags")
         if isinstance(tags, list) and any(tag in {"vision", "vlm", "multimodal"} for tag in tags if isinstance(tag, str)):
             discovered_row["input_modalities"] = ["text", "image"]
@@ -220,6 +229,40 @@ def fetch() -> ProviderPricingResult:
         discovered_row["limits_source"] = "api" if max_output is not None else "placeholder"
         discovered[or_id] = discovered_row
 
+    chat_ids = frozenset(prices)
+    observed = datetime.now(UTC)
+    for mid in sorted(DREX_DECISIONS):
+        native_row = (native_rows or {}).get(mid)
+        if native_row is None or provider_model_retired(SLUG, mid, mid):
+            continue
+        decision = drex_row(native_row, observed)
+        if decision is None:
+            logger.warning("DeepInfra %s tariff changed; not renewing decision route", mid)
+            continue
+        prices[mid] = ModelPrice(decision["input_token_price_per_m"], 0)
+        discovered[mid] = decision
+    for mid, native in {**DEEPINFRA_AUDIO, **{n.lower(): n for n in RERANK_NATIVE}}.items():
+        row = (native_rows or {}).get(native)
+        if row is None or provider_model_retired(SLUG, mid, native):
+            continue
+        audio = mid in DEEPINFRA_AUDIO
+        rate = tariff(row, audio=audio)
+        typed: dict[str, Any] = {
+            "id": mid, "upstream_id": native, "display_name": native.split("/")[1],
+            "model_type": "audio" if audio else "rerank",
+            "endpoints": ["audio/transcriptions" if audio else "rerank"],
+            "input_modalities": ["audio" if audio else "text"],
+            "output_modalities": ["transcription" if audio else "scores"],
+            "pricing_source": MODELS_LIST_URL,
+        }
+        if audio:
+            typed.update(billing_unit="audio_minute",
+                         audio_minute_price_microdollars=TRANSCRIPTION_MODELS[mid].minute_cost_microdollars)
+        else:
+            prices[mid] = ModelPrice(rate, 0)
+            if (ctx := positive_int(row.get("max_tokens"))) is not None:
+                typed["context_length"] = ctx
+        discovered[mid] = typed
     _DISCOVERED_MANIFEST_ROWS = discovered
 
     notes: list[str] = []
@@ -232,11 +275,16 @@ def fetch() -> ProviderPricingResult:
         prices=prices,
         source="api",
         fetched_url=URL,
+        price_index_model_ids=chat_ids,
         notes=notes,
     )
 
 
 def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
+    if (MANIFEST_PATH.exists()
+            and any(r.get("model_type") in ("rerank", "audio") for r in json.loads(MANIFEST_PATH.read_text())["models"])
+            and not any(r.get("model_type") in ("rerank", "audio") for r in _DISCOVERED_MANIFEST_ROWS.values())):
+        raise ValueError("DeepInfra native inventory missing; preserving committed tariffs")
     return write_discovered_chat_manifest(
         result,
         manifest_path=MANIFEST_PATH,

@@ -5,6 +5,8 @@ from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
+from trusted_router import design_billing
+from trusted_router.catalog_aliases import model_display_name
 from trusted_router.catalog_capabilities import (
     manifest_supported_parameters,
     provider_extension_parameters,
@@ -257,6 +259,7 @@ from trusted_router.pricing import (  # noqa: F401 - re-exported for back-compat
     customer_fixed_price_microdollars,
     select_price_tier,
 )
+from trusted_router.provider_contracts import INPUT_ONLY_PROVIDER_MODELS
 from trusted_router.provider_lifecycle import (
     ProviderPrice,
     provider_long_context_price,
@@ -411,7 +414,8 @@ def effective_endpoint(
     )
     if provider_price is None:
         return endpoint
-    (base_tier,) = _announced_customer_tier(provider_price)
+    input_only = (endpoint.provider, endpoint.model_id) in INPUT_ONLY_PROVIDER_MODELS
+    (base_tier,) = _announced_customer_tier(provider_price, input_only=input_only)
     prompt_price = base_tier.prompt_price_microdollars_per_million_tokens
     completion_price = base_tier.completion_price_microdollars_per_million_tokens
     tiers: tuple[PriceTier, ...] = (base_tier,)
@@ -425,7 +429,7 @@ def effective_endpoint(
         # billed at the short-context rate just because a price is pinned.
         tiers = (
             replace(base_tier, max_prompt_tokens=long_context.above_prompt_tokens),
-            *_announced_customer_tier(long_context.price),
+            *_announced_customer_tier(long_context.price, input_only=input_only),
         )
     return replace(
         endpoint,
@@ -438,11 +442,11 @@ def effective_endpoint(
     )
 
 
-def _announced_customer_tier(price: ProviderPrice) -> tuple[PriceTier, ...]:
+def _announced_customer_tier(price: ProviderPrice, *, input_only: bool) -> tuple[PriceTier, ...]:
     cached = price.prompt_cached_microdollars_per_million_tokens
     return _flat_tier(
         _customer_price(price.prompt_microdollars_per_million_tokens),
-        _customer_price(price.completion_microdollars_per_million_tokens),
+        0 if input_only else _customer_price(price.completion_microdollars_per_million_tokens),
         prompt_cached=_customer_price(cached) if cached is not None else None,
     )
 
@@ -629,14 +633,23 @@ WEAKEST_MEMBER_PRIVACY_MODEL_IDS = frozenset({LIBERTY_4_0_MODEL_ID, LIBERTY_4_1_
 
 def _weakest_member_privacy_tier(model_id: str) -> int:
     us_only = model_id in US_PROVIDER_ONLY_MODEL_IDS
+
+    def eligible(endpoint: ModelEndpoint) -> bool:
+        if us_only and PROVIDERS[endpoint.provider].provider_headquarters_country != PROVIDER_JURISDICTION_US:
+            return False
+        if model_id == LIBERTY_4_1_MODEL_ID and endpoint.model_id == "thinkingmachines/inkling-2-small":
+            # The gateway's longContextComboProviders pins this member to Cloudflare.
+            # A higher-tier standalone endpoint cannot elevate the panel's rating.
+            return (endpoint.provider == "cloudflare-workers-ai"
+                    and (endpoint.context_length or 0) >= MODELS[model_id].context_length)
+        return True
+
     member_tiers = [
         max(
             (
                 endpoint_privacy_tier(endpoint)
                 for endpoint in endpoints_for_model(member.id)
-                if not us_only
-                or PROVIDERS[endpoint.provider].provider_headquarters_country
-                == PROVIDER_JURISDICTION_US
+                if eligible(endpoint)
             ),
             default=PRIVACY_TIER_STANDARD,
         )
@@ -974,6 +987,8 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
         pricing = TRANSCRIPTION_MODELS[model.id].pricing
     if model.id == FETCH_MODEL_ID:
         pricing = fetch_pricing()
+    if model.id == design_billing.MODEL:
+        pricing = design_billing.public_pricing()
     # The endpoint payloads have always published input_cache_read; the model
     # headline never did, so /v1/models hid the cache-read discount on more
     # than a thousand endpoints. OR convention, same field name. The cache rate
@@ -1029,6 +1044,16 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
     if model.hidden_public_metadata:
         route_kind = "private_proxy" if model.id in PRIVATE_PROXY_MODEL_TARGETS else "private_orchestration"
 
+    # A catalog candidate is not evidence of which model saw a prompt. In
+    # particular an advisor, judge or nested panel may require other hops.
+    composite = route_kind.endswith("_orchestration") or route_kind in {"fusion_panel", "private_proxy"}
+    documented = not composite or model.id in WEAKEST_MEMBER_PRIVACY_MODEL_IDS
+    available_tier = _model_max_privacy_tier(model, endpoints) if documented else None
+    display_tier = PRIVACY_TIER_STANDARD if available_tier is None else available_tier
+    default_floor = ROUTING_MODEL_MIN_PRIVACY_TIERS.get(
+        ROUTING_MODEL_ALIAS_TARGETS.get(model.id, model.id), PRIVACY_TIER_STANDARD,
+    )
+
     documentation = (
         model.documentation.to_dict()
         if model.documentation is not None
@@ -1061,12 +1086,12 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
         "required_provider_jurisdiction": (
             PROVIDER_JURISDICTION_US if model.id in US_PROVIDER_ONLY_MODEL_IDS else None
         ),
-        # Highest privacy tier reachable for this model — the max across
-        # every provider that serves it (a request can route to the best
-        # one). Lets the picker / SEO pages show "this model can run
-        # confidential" without re-deriving from raw posture flags.
-        "privacy_tier": _model_max_privacy_tier(model, endpoints),
-        "privacy_tier_label": PRIVACY_TIER_LABELS[_model_max_privacy_tier(model, endpoints)],
+        "privacy_tier": display_tier,
+        "privacy_tier_label": PRIVACY_TIER_LABELS[display_tier],
+        "privacy_tier_scope": "available_route" if documented else "not_established",
+        "available_privacy_tier": available_tier,
+        "default_min_privacy_tier": default_floor,
+        "default_min_privacy_tier_label": PRIVACY_TIER_LABELS[default_floor],
         **({
             "routing_tier": "Trusted",
             "required_provider_slugs": list(TRUSTED_PROVIDER_ORDER),
@@ -1186,6 +1211,11 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
     if model.id == FETCH_MODEL_ID:
         tr_block["supports_fetch"] = True
         tr_block["fetch"] = fetch_metadata()
+    if model.id == design_billing.MODEL:
+        tariff = design_billing.JUICE_V1
+        tr_block["design"] = {"endpoint": "/v1/designs", "reservation_microdollars": tariff.hold,
+                              "combined_billable_token_limit": tariff.token_limit, "billable_image_limit": tariff.image_limit,
+                              "token_allocation": "input_first", "output": "untrusted_html_and_hosted_assets"}
     if model.id in SPEECH_MODELS:
         tr_block["speech"] = speech_metadata(model.id)
         tr_block["supports_speech"] = True
@@ -1235,7 +1265,7 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
 
     return {
         "id": model.id,
-        "name": model.name,
+        "name": model_display_name(model),
         "created": 0,
         "description": (
             model.documentation.description

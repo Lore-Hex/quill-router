@@ -402,6 +402,8 @@ def test_near_ai_satisfies_scoped_zdr_and_e2e_only_with_fresh_catalog_evidence(
     # Expired evidence takes the model off the E2E ladder as well.
     e2e_ids = {model.id for model in e2e_candidate_models(limit=100)}
     assert (model_id in e2e_ids) is not expired
+    # Fresh catalog evidence alone does not grant measured gateway admission.
+    assert model_id not in {m.id for m in e2e_candidate_models(limit=100, require_gateway_admission=True)}
 
     settings = Settings(environment="test")
     request = {

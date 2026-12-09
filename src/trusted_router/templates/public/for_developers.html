@@ -4,16 +4,16 @@
 <section class="public-hero marketing-hero developer-hero" aria-label="TrustedRouter for developers">
   <div>
     <div class="kicker">One API for every model</div>
-    <h1>Test 600+ models without rewriting your app.</h1>
+    <h1>Test {{ public_catalog_claim() }} without rewriting your app.</h1>
     <p class="lead">Keep the OpenAI client you already use. Change one base URL, run the same prompt across open and frontier models, and compare the result on price, speed, privacy, and reliability.</p>
     <div class="hero-actions">
       <button class="btn primary" type="button" data-action="open-signin">Create my test key</button>
-      <a class="btn ghost" href="/models">Browse live models <span aria-hidden="true">→</span></a>
+      <a class="btn ghost" href="/models">Browse live models</a>
     </div>
     <p class="microcopy">No subscription. No card required. Text models cost the provider price plus 5.5%.</p>
   </div>
   <div class="public-hero-metrics" aria-label="TrustedRouter quick facts">
-    <div><strong>600+ models</strong><span>in one catalog</span></div>
+    <div><strong>{{ public_catalog_claim() }}</strong><span>in one catalog</span></div>
     <div><strong>One</strong><span>OpenAI compatible client</span></div>
     <div><strong>Zero</strong><span>prompt or output logs</span></div>
   </div>
@@ -41,7 +41,7 @@
     </ol>
     <div class="hero-actions">
       <button class="btn primary" type="button" data-action="open-signin">Create my test key</button>
-      <a class="btn ghost" href="/docs/migrate-from-openrouter">Read the migration guide <span aria-hidden="true">→</span></a>
+      <a class="btn ghost" href="/docs/migrate-from-openrouter">Read the migration guide</a>
     </div>
     <p class="microcopy">Start with aliases, then pin the exact model and provider combination that wins your eval.</p>
   </div>
@@ -85,7 +85,7 @@ for model in (
   <a class="marketing-card card-as-link" href="/models">
     <span class="card-label">Model choice</span>
     <h3>Stop integrating providers one at a time.</h3>
-    <p>Use one request format across 600+ models. Compare context, capabilities, privacy, and current pricing before you call.</p>
+    <p>Use one request format across {{ public_catalog_claim() }}. Compare context, capabilities, privacy, and current pricing before you call.</p>
     <span class="card-link">Browse live models →</span>
   </a>
   <a class="marketing-card card-as-link" href="/leaderboard">
@@ -112,7 +112,7 @@ for model in (
       <li>Measure answer quality, total cost, first-token latency, and failures.</li>
       <li>Pin the winner, keep a fallback, and expand the eval only when it changes a decision.</li>
     </ul>
-    <a class="btn ghost" href="/docs/evals">Run a focused eval <span aria-hidden="true">→</span></a>
+    <a class="btn ghost" href="/docs/evals">Run a focused eval</a>
   </div>
   <div class="marketing-copy">
     <span class="eyebrow">Privacy with proof</span>

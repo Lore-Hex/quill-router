@@ -72,10 +72,11 @@ PRIVACY_TIER_TRUSTED = 4  # Confidential plus TrustedRouter's curated operator a
 # This is an explicit product allowlist, not inferred from a provider's own
 # security claims. Adding an operator requires a separate physical-security
 # and operating-history review; technical Confidential eligibility still applies.
-TRUSTED_PROVIDER_ORDER = ("tinfoil", "privatemode", "maple")
+TRUSTED_PROVIDER_ORDER = ("tinfoil", "privatemode")
 TRUSTED_PROVIDER_SLUGS = frozenset(TRUSTED_PROVIDER_ORDER)
 
 PRIVACY_TIER_ALIASES: dict[str, int] = {
+    "open": PRIVACY_TIER_STANDARD,
     "standard": PRIVACY_TIER_STANDARD,
     "any": PRIVACY_TIER_STANDARD,
     "no_store": PRIVACY_TIER_NO_STORE,
@@ -84,6 +85,7 @@ PRIVACY_TIER_ALIASES: dict[str, int] = {
     "zdr": PRIVACY_TIER_ZERO_RETENTION,
     "zero_retention": PRIVACY_TIER_ZERO_RETENTION,
     "zero-retention": PRIVACY_TIER_ZERO_RETENTION,
+    "verified": PRIVACY_TIER_CONFIDENTIAL,
     "confidential": PRIVACY_TIER_CONFIDENTIAL,
     "trusted": PRIVACY_TIER_TRUSTED,
     "e2e": PRIVACY_TIER_CONFIDENTIAL,
@@ -93,10 +95,10 @@ PRIVACY_TIER_ALIASES: dict[str, int] = {
 }
 
 PRIVACY_TIER_LABELS: dict[int, str] = {
-    PRIVACY_TIER_STANDARD: "Standard",
+    PRIVACY_TIER_STANDARD: "Open",
     PRIVACY_TIER_NO_STORE: "No-store",
     PRIVACY_TIER_ZERO_RETENTION: "Zero retention",
-    PRIVACY_TIER_CONFIDENTIAL: "Confidential + E2EE + ZDR",
+    PRIVACY_TIER_CONFIDENTIAL: "Verified",
     PRIVACY_TIER_TRUSTED: "Trusted",
 }
 
@@ -145,6 +147,7 @@ PROVIDER_JURISDICTION_SG = "SG"
 # starts where this one stopped instead of repeating it. Keys must be provider
 # slugs whose provider_headquarters_country is None.
 PROVIDER_JURISDICTION_UNVERIFIED: dict[str, str] = {
+    "juice": "Checked the Juice design API documentation at tryjuice.ai/platform/docs/errors-and-limits. We have not verified the provider's legal headquarters.",
     "maple": (
         "Checked maple.ai/privacy and maple.ai/terms on 2026-10-28. They name "
         "Maple Privacy Labs Inc.; the pilot has not established the contracting "
@@ -207,6 +210,7 @@ PROVIDER_JURISDICTION_UNVERIFIED: dict[str, str] = {
             "mancer",
             "modal",
             "perceptron",
+            "perceptron-inc",
             "perplexity",
             "reka",
             "riverflow",
@@ -273,7 +277,7 @@ PROVIDER_JURISDICTION_UNVERIFIED: dict[str, str] = {
 #     claim that every provider in it is EU-based.
 #   * PRIVACY_TIER_* plus Provider.stores_content and the ZDR, confidential-
 #     compute, and E2EE flags carry retention and confidentiality posture.
-#     Jurisdiction is orthogonal: a US operator can be Standard tier and a
+#     Jurisdiction is orthogonal: a US operator can be Open tier and a
 #     non-US operator can be ZDR.
 #   * MODEL_ORIGINS (end of file) carries model-creator countries. Do not read a
 #     provider's country as its models' origin, or the reverse.
@@ -294,7 +298,7 @@ class ModelProviderPrivacyOverride:
 # Venice's labels are not accepted as hardware proof: no current route exposes
 # a client-verifiable chain from the live TLS key through immutable source and
 # hardware measurements to committed model weights. Any new Venice route
-# therefore defaults to Standard. The model-level list below records only
+# therefore defaults to Open. The model-level list below records only
 # Venice's separate, policy-backed "Private" retention claim.
 _VENICE_PRIVATE_MODEL_IDS = frozenset(
     {
@@ -375,7 +379,7 @@ _MODEL_PROVIDER_PRIVACY_OVERRIDES: dict[tuple[str, str], ModelProviderPrivacyOve
         provider_policy=(
             "Wafer withdrew ZDR support for Kimi-K2.6 on 2026-06-26 "
             "(capabilities.zdr.supported=false in their /v1/models). The "
-            "route is served at standard tier and excluded from "
+            "route is served at Open tier and excluded from "
             "trustedrouter/zdr and provider.min_privacy=zdr routing."
         ),
     ),
@@ -688,6 +692,7 @@ PROVIDERS: dict[str, Provider] = {
         slug="mistral",
         name="Mistral",
         supports_prepaid=True,
+        supports_embeddings=True,
         provider_zero_data_retention=False,
         provider_policy=(
             "TrustedRouter's managed Mistral account has model-training use disabled, "
@@ -1290,7 +1295,7 @@ PROVIDERS: dict[str, Provider] = {
             "Pearl Research states that it retains operational metadata for "
             "security and does not train on customer data. No public "
             "contractual zero-data-retention terms are linked, so "
-            "TrustedRouter classifies these routes as Standard and excludes "
+            "TrustedRouter classifies these routes as Open and excludes "
             "them from ZDR, confidential-compute, and E2EE routing."
         ),
         provider_policy_url="https://pearlresearch.ai/legal/privacy",
@@ -1308,7 +1313,7 @@ PROVIDERS: dict[str, Provider] = {
             "StepFun's public privacy policy does not provide contractual "
             "zero retention or confidential-compute guarantees for API "
             "requests. TrustedRouter therefore classifies this route as "
-            "Standard."
+            "Open."
         ),
         provider_policy_url="https://platform.stepfun.com/legal/privacy-policy.html",
         provider_headquarters_country=PROVIDER_JURISDICTION_CN,
@@ -1324,7 +1329,7 @@ PROVIDERS: dict[str, Provider] = {
         provider_policy=(
             "Relace's public API documentation does not publish contractual "
             "zero retention, confidential compute, or end-to-end encryption "
-            "for hosted open-model requests. This route is Standard."
+            "for hosted open-model requests. This route is Open."
         ),
         provider_policy_url="https://docs.relace.ai/api-reference/introduction",
     ),
@@ -1340,7 +1345,7 @@ PROVIDERS: dict[str, Provider] = {
         provider_policy=(
             "Recraft's developer terms say API inputs and outputs are not "
             "used to train its models, but do not promise zero retention or "
-            "confidential compute. This route is Standard."
+            "confidential compute. This route is Open."
         ),
         provider_policy_url="https://www.recraft.ai/legal/terms",
     ),
@@ -1356,7 +1361,7 @@ PROVIDERS: dict[str, Provider] = {
         provider_policy=(
             "Black Forest Labs does not publish contractual zero retention, "
             "confidential compute, or end-to-end encryption for the hosted "
-            "FLUX API. This route is Standard."
+            "FLUX API. This route is Open."
         ),
         provider_policy_url="https://bfl.ai/legal/developer-terms-of-service",
         # Black Forest Labs GmbH identifies Freiburg, Germany as its legal
@@ -1375,7 +1380,7 @@ PROVIDERS: dict[str, Provider] = {
         provider_policy=(
             "Decart's public terms permit service-related use of submitted "
             "content and do not promise zero retention or confidential "
-            "compute. This route is Standard."
+            "compute. This route is Open."
         ),
         provider_policy_url="https://decart.ai/terms",
         # Decart.AI, Inc. publishes a Wilmington, Delaware address in its
@@ -1394,7 +1399,7 @@ PROVIDERS: dict[str, Provider] = {
         provider_policy=(
             "NVIDIA's hosted NIM API Catalog endpoints are preview services for "
             "development and prototyping. TrustedRouter exposes chat-capable models "
-            "from its configured API Catalog key as Standard routes. NVIDIA requires "
+            "from its configured API Catalog key as Open routes. NVIDIA requires "
             "an NVIDIA AI Enterprise entitlement for production deployments. NVIDIA "
             "does not publish hosted preview token rates, so TrustedRouter uses a "
             "conservative fallback price and excludes these routes from price indexing."
@@ -1415,7 +1420,7 @@ PROVIDERS: dict[str, Provider] = {
             "W&B Serverless Inference runs on CoreWeave infrastructure. W&B "
             "does not publish a zero-retention, confidential-compute, or "
             "end-to-end-encryption commitment for this service, so these "
-            "routes use the Standard privacy tier. TrustedRouter does not "
+            "routes use the Open privacy tier. TrustedRouter does not "
             "enable W&B Weave tracing for provider calls."
         ),
         provider_policy_url="https://wandb.ai/site/inference/",
@@ -1484,7 +1489,7 @@ PROVIDERS: dict[str, Provider] = {
             "Nscale publishes a general nonlogging statement for serverless "
             "inference, but TrustedRouter has not verified a contractual "
             "zero-retention commitment for this account. These routes remain "
-            "Standard and make no confidential-compute or E2EE claim."
+            "Open and make no confidential-compute or E2EE claim."
         ),
         provider_policy_url="https://docs.nscale.com/changelog/changelog",
         provider_headquarters_country=PROVIDER_JURISDICTION_GB,
@@ -1503,7 +1508,7 @@ PROVIDERS: dict[str, Provider] = {
             "pay-per-token workloads are HIPAA compliant. Databricks may "
             "temporarily process or store inputs and outputs for abuse "
             "prevention, and may process data outside the originating cloud "
-            "or region. This route is therefore standard privacy, not ZDR, "
+            "or region. This route is therefore Open privacy, not ZDR, "
             "confidential compute, or end-to-end encrypted."
         ),
         provider_policy_url=(
@@ -1546,6 +1551,7 @@ PROVIDERS: dict[str, Provider] = {
     "deepinfra": Provider(
         slug="deepinfra",
         name="DeepInfra",
+        supports_rerank=True,
         supports_prepaid=True,
         stores_content=False,
         provider_zero_data_retention=False,
@@ -1779,7 +1785,7 @@ PROVIDERS: dict[str, Provider] = {
         supports_byok=False,
         provider_policy=(
             "No contractual zero-retention, confidential-compute, or E2EE claim "
-            "is tracked for TrustedRouter's Upstage account. This route is Standard."
+            "is tracked for TrustedRouter's Upstage account. This route is Open."
         ),
         provider_policy_url="https://console.upstage.ai/docs/getting-started/models",
         provider_headquarters_country=PROVIDER_JURISDICTION_KR,
@@ -1808,9 +1814,9 @@ PROVIDERS: dict[str, Provider] = {
         supports_byok=False,
         provider_policy=(
             "No contractual zero-retention, confidential-compute, or E2EE claim "
-            "is tracked for TrustedRouter's Perplexity account. Sonar runs with "
-            "low search context and its first-party token and fixed successful-request "
-            "charges settle exactly. This route is Standard."
+            "is tracked for TrustedRouter's Perplexity account. Sonar is held: "
+            "Perplexity now charges Agent API tool calls per invocation, not the "
+            "fixed per-request fee our Sonar integration supports."
         ),
         provider_policy_url="https://docs.perplexity.ai/",
     ),
@@ -1821,7 +1827,7 @@ PROVIDERS: dict[str, Provider] = {
         supports_byok=False,
         provider_policy=(
             "No contractual zero-retention, confidential-compute, or E2EE claim "
-            "is tracked for TrustedRouter's Reka account. This route is Standard."
+            "is tracked for TrustedRouter's Reka account. This route is Open."
         ),
         provider_policy_url="https://docs.reka.ai/",
     ),
@@ -1833,7 +1839,7 @@ PROVIDERS: dict[str, Provider] = {
         provider_policy=(
             "NextBit's global API can use third-party infrastructure outside the EEA. "
             "Its DPA permits exceptional legal retention for up to 30 days, so this "
-            "route remains Standard. Use NextBit (EU) for Spain-only processing and "
+            "route remains Open. Use NextBit (EU) for Spain-only processing and "
             "zero content retention. No confidential-compute or E2EE claim is made."
         ),
         provider_policy_url="https://www.nextbit256.com/docs/dpa",
@@ -1866,7 +1872,7 @@ PROVIDERS: dict[str, Provider] = {
         supports_byok=False,
         provider_policy=(
             "No contractual zero-retention, confidential-compute, or E2EE claim "
-            "is tracked for TrustedRouter's AkashML account. This route is Standard."
+            "is tracked for TrustedRouter's AkashML account. This route is Open."
         ),
         provider_policy_url="https://akashml.com/",
     ),
@@ -1903,7 +1909,7 @@ PROVIDERS: dict[str, Provider] = {
         supports_byok=False,
         provider_policy=(
             "No contractual zero-retention, confidential-compute, or E2EE claim "
-            "is tracked for TrustedRouter's Mancer account. This route is Standard."
+            "is tracked for TrustedRouter's Mancer account. This route is Open."
         ),
         provider_policy_url="https://mancer.tech/docs-api/",
     ),
@@ -1914,7 +1920,7 @@ PROVIDERS: dict[str, Provider] = {
         supports_byok=False,
         provider_policy=(
             "No contractual zero-retention, confidential-compute, or E2EE claim "
-            "is tracked for TrustedRouter's Aion Labs account. This route is Standard."
+            "is tracked for TrustedRouter's Aion Labs account. This route is Open."
         ),
         provider_policy_url="https://aionlabs.ai/",
     ),
@@ -1925,7 +1931,7 @@ PROVIDERS: dict[str, Provider] = {
         supports_byok=False,
         provider_policy=(
             "No contractual zero-retention, confidential-compute, or E2EE claim "
-            "is tracked for TrustedRouter's SambaNova account. This route is Standard."
+            "is tracked for TrustedRouter's SambaNova account. This route is Open."
         ),
         provider_policy_url="https://docs.sambanova.ai/",
     ),
@@ -1938,20 +1944,27 @@ PROVIDERS: dict[str, Provider] = {
             "Arcee's July 24 privacy policy permits collection of inputs and "
             "outputs to provide and improve its services. No route-specific "
             "ZDR exception is verified for TrustedRouter's account. These "
-            "routes remain Standard, not confidential compute or E2EE."
+            "routes remain Open, not confidential compute or E2EE."
         ),
         provider_policy_url="https://www.arcee.ai/privacy-policy",
     ),
+    "perceptron-inc": Provider(
+        slug="perceptron-inc",
+        name="Perceptron Inc",
+        supports_prepaid=True,
+        supports_byok=False,
+        provider_policy="Open. No contractual ZDR or attested inference is verified for this account.",
+        provider_policy_url="https://docs.perceptron.inc/perceptron-mk1.5/best-practices/security",
+    ),
     "perceptron": Provider(
         slug="perceptron",
-        name="Perceptron",
+        name="Perceptron Cloud (perceptron.cloud)",
         supports_prepaid=False,
         supports_byok=False,
         provider_policy=(
-            "No contractual zero-retention, confidential-compute, or E2EE claim "
-            "is tracked for TrustedRouter's Perceptron account. Its public catalog "
-            "is priced, but the configured inference credential did not authenticate "
-            "during the live canary, so routes remain dark."
+            "This is the perceptron.cloud catalog, not the Perceptron Inc platform "
+            "that serves Mk1.5. No prepaid or BYOK route is enabled here. "
+            "No contractual zero retention, confidential compute or E2EE is verified."
         ),
         provider_policy_url="https://perceptron.cloud/docs/inference",
     ),
@@ -1962,7 +1975,7 @@ PROVIDERS: dict[str, Provider] = {
         supports_byok=False,
         provider_policy=(
             "No contractual zero-retention, confidential-compute, or E2EE claim "
-            "is tracked for TrustedRouter's Inception account. This route is Standard."
+            "is tracked for TrustedRouter's Inception account. This route is Open."
         ),
         provider_policy_url="https://docs.inceptionlabs.ai/",
     ),
@@ -2061,7 +2074,7 @@ PROVIDERS: dict[str, Provider] = {
             "abuse prevention. This is a provider declaration: the reviewed public "
             "privacy policy does not establish inference-specific zero-retention "
             "terms, and the applicable DPA has not been reviewed. Routes remain "
-            "Standard pending that evidence. Confidential compute is offered on "
+            "Open pending that evidence. Confidential compute is offered on "
             "request, but this integration has no verified confidential-compute "
             "or provider-side E2EE guarantee."
         ),
@@ -2144,6 +2157,32 @@ PROVIDERS: dict[str, Provider] = {
         ),
         provider_policy_url="https://trust.coralbricks.ai/",
     ),
+    "doubleword": Provider(
+        slug="doubleword", name="Doubleword", supports_prepaid=True, supports_byok=False,
+        provider_headquarters_country="GB", stores_content=True, provider_zero_data_retention=False,
+        prepaid_zero_data_retention=True, prepaid_zero_data_retention_effective_on="2026-12-08",
+        provider_confidential_compute=False, provider_e2ee=False,
+        provider_policy=(
+            "Zero data retention applies to managed Kimi realtime chat on TrustedRouter's "
+            "ZDR-enabled Doubleword organization, not to batch or independent accounts. "
+            "Request and response content is not durably stored; transient memory caching "
+            "and operational metadata are permitted. Doubleword may use ZDR-compatible "
+            "subprocessors. No attested compute, provider E2EE or inference residency is claimed."
+        ),
+        provider_policy_url="https://doubleword.ai/zdr-dpa/",
+    ),
+    "lyber": Provider(
+        slug="lyber", name="Lyber", supports_prepaid=True, supports_byok=False,
+        # Lyber's terms identify Tektonik Labs, LLC as a United States company.
+        provider_headquarters_country=PROVIDER_JURISDICTION_US,
+        stores_content=True, provider_zero_data_retention=False,
+        provider_confidential_compute=False, provider_e2ee=False,
+        provider_policy=(
+            "Direct Lyber chat. Serving operators and cache retention vary by model; "
+            "TrustedRouter does not qualify these routes as ZDR or Confidential."
+        ),
+        provider_policy_url="https://www.lyber.ai/privacy/",
+    ),
     "negbeta": Provider(
         slug="negbeta", name="Negbeta", supports_prepaid=True, supports_byok=False,
         stores_content=True, provider_zero_data_retention=False,
@@ -2156,7 +2195,7 @@ PROVIDERS: dict[str, Provider] = {
             "content and no prompt/output logging are declared. Current prefix caches are "
             "memory-only, shared per model server, evicted by LRU and cleared on restart. "
             "The published data policy permits future disk-backed prompt caching, so these "
-            "routes remain Standard, not strict ZDR, Confidential or provider-side E2EE. "
+            "routes remain Open, not strict ZDR, Confidential or provider-side E2EE. "
             "Operational metadata is retained for 180 days; IP addresses and user agents "
             "for 30 days. Cloudflare terminates TLS and may process traffic outside the EU. "
             "Renewable electricity coverage is unverified."
@@ -2172,7 +2211,7 @@ PROVIDERS: dict[str, Provider] = {
             "Muna (NatML Inc.) operates its own serving stack on rented US GPUs, "
             "without reselling downstream model APIs. No training on customer content. "
             "Its published zero-retention policy permits incidental content fragments "
-            "in diagnostic logs for up to 30 days, so these routes remain Standard, "
+            "in diagnostic logs for up to 30 days, so these routes remain Open, "
             "not strict ZDR or confidential/E2EE. Shared prefix and decoded-image "
             "caches are memory-only; prefix caching is not account-isolated. "
             "Request and edge metadata remain for 30 days, billing records for seven years. "
@@ -2212,7 +2251,7 @@ PROVIDERS: dict[str, Provider] = {
             "Direct Amazon Bedrock Mantle inference through the US East (N. Virginia) "
             "regional endpoint. Only exact-priced, account-tested standard-tier models "
             "are enabled. No global or cross-region inference profiles are used. "
-            "These routes are Standard: no contracted ZDR or confidential-inference "
+            "These routes are Open: no contracted ZDR or confidential-inference "
             "guarantee is asserted. Model-specific data-retention terms apply."
         ),
         provider_policy_url="https://docs.aws.amazon.com/bedrock/latest/userguide/data-protection.html",
@@ -2229,7 +2268,7 @@ PROVIDERS: dict[str, Provider] = {
             "to generate results, are not stored beyond technical necessity, and "
             "are not used for training or analysis. No account-specific ZDR or "
             "verified confidential-compute guarantee is tracked; these routes "
-            "remain Standard. German company jurisdiction is not a guarantee "
+            "remain Open. German company jurisdiction is not a guarantee "
             "that every model executes in the EU."
         ),
         provider_policy_url="https://lyceum.technology/legal/terms/index.html",
@@ -2262,7 +2301,7 @@ PROVIDERS: dict[str, Provider] = {
             "Service catalog and priced from Scaleway's first-party EUR price "
             "feed with a bounded FX reserve. No contractual ZDR, confidential-"
             "compute, or E2EE claim is tracked for this account, so these routes "
-            "are Standard."
+            "are Open."
         ),
         provider_policy_url="https://www.scaleway.com/en/pricing/model-as-a-service/",
         provider_headquarters_country=PROVIDER_JURISDICTION_FR,
@@ -2296,7 +2335,7 @@ PROVIDERS: dict[str, Provider] = {
         provider_policy=(
             "Jina routes are embedding-only and use exact prices from Jina's "
             "authenticated model catalog. No contractual ZDR, confidential-compute, "
-            "or E2EE claim is tracked for this account, so these routes are Standard."
+            "or E2EE claim is tracked for this account, so these routes are Open."
         ),
         provider_policy_url="https://jina.ai/embeddings/",
         provider_headquarters_country=PROVIDER_JURISDICTION_DE,
@@ -2467,13 +2506,15 @@ PROVIDERS: dict[str, Provider] = {
         slug="cohere",
         name="Cohere",
         supports_embeddings=True,
+        supports_rerank=True,
         supports_prepaid=True,
-        stores_content=False,
-        provider_zero_data_retention=True,
+        stores_content=True,
+        provider_zero_data_retention=False,
+        prepaid_zero_data_retention=True,
         provider_policy=(
-            "Marked ZDR — Cohere does not retain prompt/response content for "
-            "TrustedRouter's configured account and does not train on customer "
-            "API data. (Not a confidential-compute/TEE provider.)"
+            "Cohere's ZDR agreement covers reviewed routes on TrustedRouter's "
+            "managed account. Customer-supplied keys do not inherit this agreement. "
+            "This is not confidential compute or end-to-end encryption."
         ),
         provider_policy_url="https://cohere.com/security",
         # Cohere Inc., 171 John Street, Suite 200, Toronto, ON Canada M5T 1X3,
@@ -2531,11 +2572,11 @@ PROVIDERS: dict[str, Provider] = {
         provider_confidential_compute=True,
         provider_e2ee=True,
         provider_policy=(
-            "The managed uncensored DeepSeek route uses Maple Transport V2 from "
-            "inside TrustedRouter's measured enclave. Each request verifies a "
-            "Nitro image against the gateway's production measurement policy. "
-            "The qualified route enforces the reviewed dedicated GPU worker "
-            "and immutable model weights. Unexpected measurements fail closed; "
+            "On qualified gateways, the managed uncensored DeepSeek, Amazon Ergo and Inkling 2 Small Uncensored "
+            "routes use Maple Transport V2 from inside TrustedRouter's measured enclave. "
+            "Each request verifies the Maple front against that model's measurement "
+            "policy. Ergo requires the reviewed front that pins its dedicated GPU worker. "
+            "Unexpected measurements fail closed; "
             "there is no plaintext fallback. API prompt/response zero retention "
             "was confirmed for TrustedRouter's account on October 28, 2026. "
             "Account and billing metadata are separate from prompt/response content. "
@@ -2547,6 +2588,7 @@ PROVIDERS: dict[str, Provider] = {
 
 GATEWAY_PREPAID_PROVIDER_SLUGS = frozenset(
     {
+        "juice",
         "maple",
         "fortanix",
         "byteplus",
@@ -2560,6 +2602,8 @@ GATEWAY_PREPAID_PROVIDER_SLUGS = frozenset(
         "hixtube",
         "muna",
         "negbeta",
+        "lyber",
+        "doubleword",
         "coralbricks",
         "boundless",
         "zro",
@@ -2649,6 +2693,7 @@ GATEWAY_PREPAID_PROVIDER_SLUGS = frozenset(
         "aion-labs",
         "sambanova",
         "arcee",
+        "perceptron-inc",
         "inception",
         "io-net",
         "tencent",
@@ -2821,7 +2866,7 @@ class NamedDecisionModel(NamedTuple):
     # rate limited, hence a chain rather than one host (measured medians, in
     # order: 353, 522, 941, 1125 ms). A host joins a chain only after it has been
     # measured there, and only if it is fast enough to be the same product:
-    # zev (on GLM 5.2 Fast) was Fireworks 340-468 ms then Baseten 616 ms; lev is SambaNova 371-450
+    # zev (on GLM 5.2 Fast) was Fireworks 340-468 ms then Baseten 616 ms; lev was SambaNova 371-450
     # ms, Parasail 927 ms, Together 1576 ms. dev is Wafer 1371 ms, DeepInfra
     # 1858 ms, W&B 1987 ms: measured end to end through TrustedRouter's
     # /api/alpha/decide on 2026-09-25, each provider pinned with fallbacks off.
@@ -2839,6 +2884,17 @@ class NamedDecisionModel(NamedTuple):
     # Makora, Scaleway and Cloudflare think by default (about 1,000 output tokens
     # a decision, 5-15x the cost) and were excluded; Gemma 4 31B Turbo scored
     # 84/87.
+    # lev moved to W&B, Parasail, IO Intelligence on 2026-11-28: SambaNova
+    # delisted Llama 3.3 70B (retired 2026-11-26) and Together's leg retired
+    # on 2026-10-22, which left Parasail alone. The same 8 tickets and 29
+    # checks were run that day through /api/alpha/decide, each host pinned
+    # with fallbacks off. W&B, IO Intelligence, Scaleway and Parasail each
+    # scored 58/58 in client-side timing. W&B was fastest or near fastest
+    # with the tightest tail: its host-time median, from the gateway's
+    # request_end records, was 805 ms over 13 joined samples, 853 ms at
+    # most. Parasail had a 3.4 s p90 in one run. Scaleway would raise lev's
+    # price by about 45%; Telnyx (1803 ms) and AkashML (2088 ms) were too
+    # slow, and Tinfoil answered 502 to every call.
     # The rest are pinned to the single host they were measured on. The
     # attested gateway asks for exactly this chain and authorize enforces it,
     # so neither side can widen it alone.
@@ -2873,7 +2929,7 @@ NAMED_DECISION_MODELS: tuple[NamedDecisionModel, ...] = (
         LEV_1_0_MODEL_ID,
         "TrustedRouter Lev 1.0",
         "meta-llama/llama-3.3-70b-instruct",
-        ("sambanova", "parasail", "together"),
+        ("wandb", "parasail", "io-net"),
     ),
     NamedDecisionModel(
         GEV_1_0_MODEL_ID,
@@ -3839,7 +3895,7 @@ NATIVE_DECISION_MODEL_PROVIDERS: dict[str, str] = {
     **{named.id: named.chain[0] for named in NAMED_DECISION_MODELS},
     "inception/mercury-3": "inception",
     "z-ai/glm-5.3-fast": "fireworks",
-    "meta-llama/llama-3.3-70b-instruct": "sambanova",
+    "meta-llama/llama-3.3-70b-instruct": "wandb",
     "google/gemini-3.1-flash-lite": "google-ai-studio",
     "openai/gpt-oss-20b": "deepinfra",
     "google/gemma-4-26b-a4b-it": "nextbit",
@@ -3857,6 +3913,34 @@ class _EmbeddingSpec(TypedDict):
 
 
 _EMBEDDING_SPECS: tuple[_EmbeddingSpec, ...] = (
+    # DeepInfra /models/list quotes cents per input token; rates here are USD/M.
+    # Keep native case for dispatch and publish a case-stable catalog ID.
+    *(
+        _EmbeddingSpec(
+            id=native.lower(), name=native.split("/", 1)[1], provider="deepinfra",
+            upstream_id=native, context_length=context, cost_dollars_per_million=rate,
+        )
+        for native, context, rate in (
+            ("BAAI/bge-base-en-v1.5", 512, "0.005"),
+            ("BAAI/bge-en-icl", 8192, "0.01"),
+            ("BAAI/bge-large-en-v1.5", 512, "0.01"),
+            ("BAAI/bge-m3", 8192, "0.01"),
+            ("intfloat/e5-base-v2", 512, "0.005"),
+            ("intfloat/e5-large-v2", 512, "0.01"),
+            ("intfloat/multilingual-e5-large", 512, "0.01"),
+            ("nvidia/Nemotron-3-Embed-1B-BF16", 32768, "0.015"),
+            ("nvidia/Nemotron-3-Embed-8B", 32768, "0.035"),
+            ("Qwen/Qwen3-Embedding-0.6B", 32768, "0.01"),
+            ("sentence-transformers/all-MiniLM-L6-v2", 512, "0.005"),
+            ("sentence-transformers/all-MiniLM-L12-v2", 512, "0.005"),
+            ("sentence-transformers/all-mpnet-base-v2", 512, "0.005"),
+            ("sentence-transformers/multi-qa-mpnet-base-dot-v1", 512, "0.005"),
+            ("sentence-transformers/paraphrase-MiniLM-L6-v2", 512, "0.005"),
+            ("shibing624/text2vec-base-chinese", 512, "0.005"),
+            ("thenlper/gte-base", 512, "0.005"),
+            ("thenlper/gte-large", 512, "0.01"),
+        )
+    ),
     # OpenAI — api.openai.com/v1/embeddings (OpenAI-shaped)
     {
         "id": "openai/text-embedding-3-large",
@@ -4291,6 +4375,33 @@ _MODEL_ORIGIN_INDEPENDENT_SAO10K = ModelOrigin(
 )
 
 MODEL_ORIGINS: dict[str, ModelOrigin] = {
+    "krea": ModelOrigin(
+        country=PROVIDER_JURISDICTION_US,
+        lab_name="Krea",
+        source_url="https://www.krea.ai/business-terms",
+        note="KREA.AI, INC. gives its business address in San Francisco, California.",
+    ),
+    "bytedance-seed": ModelOrigin(
+        country=PROVIDER_JURISDICTION_CN,
+        lab_name="ByteDance Seed",
+        source_url="https://www.bytedance.com/about?locale=en",
+        note="ByteDance was founded in Beijing. Model origin is distinct from BytePlus serving location.",
+    ),
+    "baai": ModelOrigin(
+        country="CN", lab_name="Beijing Academy of Artificial Intelligence",
+        source_url="https://huggingface.co/BAAI/bge-m3",
+        note="Model developer, not the location of the serving endpoint.",
+    ),
+    "intfloat": ModelOrigin(
+        country=None, lab_name="E5 authors (intfloat)",
+        source_url="https://huggingface.co/intfloat/e5-large-v2",
+        note="The model card identifies the authors, not a single developer jurisdiction.",
+    ),
+    "sentence-transformers": ModelOrigin(
+        country=None, lab_name="Sentence Transformers contributors",
+        source_url="https://www.sbert.net/docs/publications.html",
+        note="This community namespace covers multiple collaborations, not a single legal entity.",
+    ),
     # --- United States ---
     "trustedrouter": _MODEL_ORIGIN_US_TRUSTEDROUTER,
     "voyage": ModelOrigin(
@@ -4605,6 +4716,12 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
     ),
     "sao10k": _MODEL_ORIGIN_INDEPENDENT_SAO10K,
     "Sao10K": _MODEL_ORIGIN_INDEPENDENT_SAO10K,
+    "lyber": ModelOrigin(
+        country=None, lab_name="Lyber (API model namespace)",
+        source_url="https://www.lyber.ai/docs/models/",
+        note="These IDs select different abliterated checkpoints. The US operator's "
+             "jurisdiction does not establish a common country of origin for their weights.",
+    ),
     "abliteration": ModelOrigin(
         country=None, lab_name="Abliteration (API model namespace)",
         source_url="https://docs.abliteration.ai/models",
@@ -4618,6 +4735,23 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
             "These are Abliterate's API model names. The origin country and "
             "underlying model creators are not verified; the serving namespace "
             "does not establish where the model weights were built."
+        ),
+    ),
+    "zero-g": ModelOrigin(
+        country=None,
+        lab_name="0G (0GM fine-tunes of Qwen weights)",
+        source_url="https://huggingface.co/0G-AI/0GM-1.0-35B-A3B-0427",
+        note=(
+            "The zero-g ingest assigns this prefix only to 0G's own 0GM ids; "
+            "other models 0G hosts keep their makers' prefixes. The model card "
+            "lists Qwen/Qwen3.6-35B-A3B as the base of these fine-tunes, so "
+            "the weights start at a Chinese lab. 0G's model page credits the "
+            "0G Foundation, a Cayman Islands foundation company, while the "
+            "page footer and the 0g.ai privacy policy name 0G Labs (Zero "
+            "Gravity Labs, Inc., Delaware). With the base weights from one "
+            "country and the fine-tuner's entity split across two others, no "
+            "single creator country is recorded. 0G's serving jurisdiction "
+            "is on the zero-g provider row and is not read as model origin."
         ),
     ),
     "aion-labs": ModelOrigin(
@@ -4683,6 +4817,21 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
             "Gemma. Cerebras Systems Inc. is itself a US company with principal "
             "executive offices in Sunnyvale, California, which is recorded as "
             "the cerebras PROVIDER jurisdiction, not as a model origin."
+        ),
+    ),
+    "coralbricks": ModelOrigin(
+        country=None,
+        lab_name="Coral Bricks (serving namespace)",
+        source_url="https://www.coralbricks.ai/models",
+        note=(
+            "Not a creator prefix: the coralbricks ingest namespaces Coral "
+            "Bricks' unqualified upstream ids under its own slug. Checked "
+            "coralbricks.ai and its models page on 2026-12-03: the ids are "
+            "Value, Standard and Fast serving tiers of DeepSeek V4.1 Flash "
+            "and a Value tier of Amazon Ergo 1.0, and Coral Bricks claims no "
+            "training or fine-tuning of them. Origin varies per model and is "
+            "read from those labs' rows. Coral Bricks AI Inc.'s US home is "
+            "the coralbricks PROVIDER jurisdiction, not a model origin."
         ),
     ),
     **{

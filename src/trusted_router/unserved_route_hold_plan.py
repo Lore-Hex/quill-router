@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import copy
 import json
-from collections.abc import Iterable, Sequence, Set
+from collections.abc import Iterable, Mapping, Sequence, Set
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -29,6 +29,8 @@ from trusted_router.provider_manifest_policy import (
     UNSERVED_ROUTE_HOLD_COUNT_FIELD,
     UNSERVED_ROUTE_HOLD_REASON,
     UNSERVED_ROUTE_LIFTED_AT_FIELD,
+    UNSERVED_ROUTE_PRIOR_REASON_FIELD,
+    UNSERVED_ROUTE_PRIOR_ROUTABLE_FIELD,
     provider_manifest_row_price_is_valid,
 )
 
@@ -101,25 +103,70 @@ def _forget_stale_hold_history(row: dict[str, Any], now: datetime) -> None:
         row.pop(UNSERVED_ROUTE_LIFTED_AT_FIELD, None)
 
 
-def lift_expired_unserved_holds(rows: Iterable[Any], *, now: datetime) -> list[str]:
-    """Lift every expired hold in place; return the lifted model ids.
+def record_routability_before_hold(row: dict[str, Any]) -> None:
+    """Record on ``row`` its routability before an unserved-route hold, for
+    lift_expired_unserved_holds to restore. Call before the hold overwrites
+    ``routable`` and ``routable_reason``."""
+    prior = row.get("routable") is not False
+    row[UNSERVED_ROUTE_PRIOR_ROUTABLE_FIELD] = prior
+    reason = row.get("routable_reason")
+    if not prior and isinstance(reason, str) and reason != UNSERVED_ROUTE_HOLD_REASON:
+        row[UNSERVED_ROUTE_PRIOR_REASON_FIELD] = reason
+    else:
+        row.pop(UNSERVED_ROUTE_PRIOR_REASON_FIELD, None)
+
+
+def _forget_prior_routability(row: dict[str, Any]) -> None:
+    row.pop(UNSERVED_ROUTE_PRIOR_ROUTABLE_FIELD, None)
+    row.pop(UNSERVED_ROUTE_PRIOR_REASON_FIELD, None)
+
+
+def lift_expired_unserved_holds(
+    rows: Iterable[Any], *, now: datetime, provider: str,
+    discovered_rows: dict[str, dict[str, Any]] | None = None,
+) -> list[str]:
+    """Lift eligible expired holds in place; return the lifted model ids.
 
     A lifted row keeps its hold count and records when it lifted, so a quick
-    re-qualification escalates the next hold. The record of a row that is not
+    re-qualification escalates the next hold. Its routability is restored to
+    what it was when the hold was placed (record_routability_before_hold):
+    ``routable: true`` for a routable row, written explicitly, unless it has
+    since been delisted or lost its price; never routable for a row that was
+    not. The record of a row that is not
     held is cleared once the re-qualify window has passed.
     """
+    explicit = provider == "cloudflare-workers-ai"
     lifted = []
     for row in rows:
         if not isinstance(row, dict):
             continue
         if row.get("routable_reason") != UNSERVED_ROUTE_HOLD_REASON:
             _forget_stale_hold_history(row, now)
+            # Left behind when another hold replaced this one (a failed canary).
+            _forget_prior_routability(row)
             continue
         # A missing, malformed or future-dated stamp cannot prove the hold is
         # young; lift it rather than risk a hold that never expires.
         if _hold_is_live(row, now):
             continue
+        # Cloudflare explicitly declares account funding, model pricing and
+        # (for Clairic) canary status. A timer or a cached price proves none
+        # of these. Only the fresh writer can restore that disposition.
+        model = row.get("id")
+        observed = discovered_rows.get(model, {}) if discovered_rows and isinstance(model, str) else {}
+        # A hold placed before the prior state was recorded was placed on a
+        # routable row: the planner holds only routable rows (_live).
+        prior_routable = row.get(UNSERVED_ROUTE_PRIOR_ROUTABLE_FIELD) is not False
+        if explicit and prior_routable and not row.get("missing_since"):
+            funded = observed.get("routable") is True and observed.get("routable_reason") is None
+            denied = observed.get("routable") is False and observed.get("routable_reason") in {
+                "account-unfunded", "awaiting-price", "provider-canary-failed",
+            }
+            if not (funded or denied):
+                continue
         row.pop(UNSERVED_ROUTE_HELD_AT_FIELD, None)
+        row.pop(UNSERVED_ROUTE_PRIOR_ROUTABLE_FIELD, None)
+        prior_reason = row.pop(UNSERVED_ROUTE_PRIOR_REASON_FIELD, None)
         row[UNSERVED_ROUTE_HOLD_COUNT_FIELD] = _hold_count(row)
         row[UNSERVED_ROUTE_LIFTED_AT_FIELD] = _iso(now)
         # While held, discovery could not record its own state (the hold
@@ -128,14 +175,27 @@ def lift_expired_unserved_holds(rows: Iterable[Any], *, now: datetime) -> list[s
         # Judge the price as the row would be published once lifted: some
         # validators accept fields only on a row that is not routable.
         as_lifted = {key: value for key, value in row.items() if key not in {"routable", "routable_reason"}}
-        if row.get("missing_since"):
+        if not prior_routable:
+            # The hold never made this row unroutable; the lift must not make
+            # it routable.
+            row["routable"] = False
+            if isinstance(prior_reason, str) and prior_reason:
+                row["routable_reason"] = prior_reason
+            else:
+                row.pop("routable_reason", None)
+        elif row.get("missing_since"):
             row["routable"] = False
             row["routable_reason"] = "delisted-upstream"
+        elif explicit and observed["routable"] is False:
+            row["routable"] = False
+            row["routable_reason"] = observed["routable_reason"]
         elif not provider_manifest_row_price_is_valid(as_lifted):
             row["routable"] = False
-            row["routable_reason"] = "price-unavailable"
+            row["routable_reason"] = "awaiting-price" if explicit else "price-unavailable"
         else:
-            row.pop("routable", None)
+            # Explicit, as discovery and the strictest manifest checks write a
+            # routable row; popping the key left it ambiguous.
+            row["routable"] = True
             row.pop("routable_reason", None)
         lifted.append(str(row.get("id")))
     return lifted
@@ -200,7 +260,7 @@ def plan_unserved_route_holds(
     retirement is not a route (see _live).
 
     ``served`` is every route the provider serves on our own key and the
-    route probes watch (route_health.probed_routes), as (manifest stem, model
+    route probes watch (probed_routes.probed_routes), as (manifest stem, model
     id). Only those can be held, and the per-provider limits count only
     those: a manifest lists many rows the catalog never serves, and counting
     them let "half of the provider" cover every route it does serve. ``None``
@@ -321,29 +381,84 @@ def served_with_lifted(served: Set[Route] | None, stem: str, lifted: Iterable[st
     return frozenset(served) | {(stem, model) for model in lifted}
 
 
+def drop_failures_predating_lift(
+    evidence: Set[Route],
+    manifests: Iterable[tuple[str, Sequence[Any]]],
+    last_failures: Mapping[Route, datetime],
+    *,
+    now: datetime,
+    lifted_this_run: Set[Route] = frozenset(),
+) -> tuple[set[Route], list[str]]:
+    """The evidence less routes whose newest failure is no later than their
+    row's last lift, with a note for each dropped route.
+
+    Probes stop while a route is held, so right after a lift its newest
+    samples are still the failures that placed the hold, and they qualify as
+    evidence for hours (route_health.UNSERVED_MAX_AGE). The probe-gap rule only
+    compares consecutive samples, so it cannot tell. The next probe decides
+    instead: a success clears the streak; a new failure is later than the lift
+    and holds the route again, escalated.
+
+    Only a lift from an earlier run counts: a hold lifted in this run (it
+    expired) was never published as lifted, so its evidence is judged as
+    before. A route without a known newest failure, or with a lift stamp from
+    the future, is not excused. Evidence over MAX_ROUTES is returned whole, so
+    the route cap still measures what route health reported."""
+    if len(evidence) > MAX_ROUTES or not last_failures:
+        return set(evidence), []
+    lifts: dict[Route, datetime] = {}
+    for stem, rows in manifests:
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+                continue
+            when = _parse_time(row.get(UNSERVED_ROUTE_LIFTED_AT_FIELD))
+            if when is not None and when <= now + MAX_CLOCK_SKEW and (stem, row["id"]) not in lifted_this_run:
+                lifts[(stem, row["id"])] = when
+    kept: set[Route] = set()
+    notes: list[str] = []
+    for route in sorted(evidence):
+        last, lift = last_failures.get(route), lifts.get(route)
+        if last is not None and lift is not None and last <= lift:
+            notes.append(f"{route[0]}: {route[1]} not held; its newest failure ({_iso(last)}) "
+                         f"predates its lift ({_iso(lift)}), so the next probe decides")
+            continue
+        kept.add(route)
+    return kept, notes
+
+
 def pending_unserved_route_holds(
     evidence: set[Route], *, manifest_dir: Path | None = None, now: datetime | None = None,
-    served: Set[Route] | None = None,
+    served: Set[Route] | None = None, last_failures: Mapping[Route, datetime] | None = None,
 ) -> set[Route]:
     """The evidenced routes the next refresh would hold, judged on copies of
     the deployed manifests after the same expiry lift the refresh applies
     first. Quarantine state is not known here."""
-    return set(pending_unserved_route_hold_counts(evidence, manifest_dir=manifest_dir, now=now, served=served))
+    return set(pending_unserved_route_hold_counts(
+        evidence, manifest_dir=manifest_dir, now=now, served=served, last_failures=last_failures,
+    ))
 
 
 def pending_unserved_route_hold_counts(
     evidence: set[Route], *, manifest_dir: Path | None = None, now: datetime | None = None,
-    served: Set[Route] | None = None,
+    served: Set[Route] | None = None, last_failures: Mapping[Route, datetime] | None = None,
 ) -> dict[Route, int]:
     """pending_unserved_route_holds, with the hold count each would carry
     (above 1 for a repeat hold, see next_unserved_hold_count). ``served`` is
-    the planner's: the routes this deployment serves and probes."""
+    the planner's: the routes this deployment serves and probes.
+    ``last_failures`` is each evidenced route's newest failure; the refresh
+    applies drop_failures_predating_lift with it, and so does this."""
     now = now or datetime.now(UTC)
     manifests: list[tuple[str, list[Any]]] = []
+    lifted_this_run: set[Route] = set()
     for stem, raw_rows in _manifest_rows(manifest_dir):
         rows = copy.deepcopy(raw_rows)
-        served = served_with_lifted(served, stem, lift_expired_unserved_holds(rows, now=now))
+        lifted = lift_expired_unserved_holds(rows, now=now, provider=stem)
+        lifted_this_run.update((stem, model) for model in lifted)
+        served = served_with_lifted(served, stem, lifted)
         manifests.append((stem, rows))
+    evidence, _lift_notes = drop_failures_predating_lift(
+        evidence, manifests, last_failures or {}, now=now, lifted_this_run=lifted_this_run,
+    )
     planned, _notes = plan_unserved_route_holds(
         evidence, manifests, manifest_stems=[stem for stem, _ in manifests], now=now, served=served,
     )

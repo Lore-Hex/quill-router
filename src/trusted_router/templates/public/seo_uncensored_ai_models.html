@@ -1,0 +1,35 @@
+{% extends "public/_base.html" %}
+{# The live model table is this page's main content, so it sits right after the introduction. #}
+{% block catalog_evidence_slot %}{% endblock %}
+{% block body %}
+<section class="marketing-split" aria-label="Choose an uncensored model">
+  <div class="marketing-copy">
+    <span class="eyebrow">Uncensored AI models · OpenAI-compatible API</span>
+    <h2>Every uncensored and abliterated model, with one API key.</h2>
+    <p>TrustedRouter lists each <strong>uncensored</strong> and <strong>abliterated model</strong> by its exact ID, with current prices, context length and the privacy of every provider that serves it. Call any of them through the OpenAI SDK you already use.</p>
+    <p>Each model keeps its own identity. dealignai's DeepSeek V4.1 Flash Uncensored and Abliteration's Large models are separate models, and switching between them is a one-line change.</p>
+    <p><a class="btn primary" href="#seo-evidence-heading">See models and prices</a> <a class="btn" href="/abliterated-deepseek#sdk-examples">Set up the uncensored DeepSeek API</a></p>
+  </div>
+  <div class="panel"><div class="panel-head"><h2>Uncensored or abliterated?</h2></div><div class="panel-body">
+    <p><strong>Uncensored</strong> is the broad name for models released with fewer content restrictions. <strong>Abliterated</strong> names one method: the weights are edited to change refusal behavior.</p>
+    <p>Privacy is a separate choice. The table shows a privacy tier for each model, and you can require Verified routing on any request.</p>
+  </div></div>
+</section>
+{% include "public/_catalog_evidence.html" %}
+<section class="panel" aria-label="Where to start">
+  <div class="panel-head"><h2>Where to start</h2></div><div class="panel-body">
+    <h3><a href="/models/dealignai/deepseek-v4.1-flash-1017-uncensored">DeepSeek V4.1 Flash Uncensored by dealignai</a></h3>
+    <p>A modified DeepSeek checkpoint with a dedicated Maple Verified route. Copy the <a href="/abliterated-deepseek#sdk-examples">Python or JavaScript example</a>, or try the <a href="/abliterated-deepseek#cyberdefense-prompts">cyberdefense prompts</a> for SOC triage, detection-rule review and incident reporting.</p>
+    <h3><a href="/models/abliteration/abliterated-model-large-flash">Abliterated Large Flash</a></h3>
+    <p>A separate model from Abliteration. Its <a href="/models/abliteration/abliterated-model-large-flash/performance">performance page</a> shows measured latency and the sample counts behind it.</p>
+    <h3><a href="/models/abliteration/abliterated-model-large-v2">Abliterated Large v2</a></h3>
+    <p>The larger model in the <a href="/providers/abliteration">Abliteration family</a>. The similarly named <a href="/providers/abliterate">Abliterate provider</a> is a separate service with its own models and policies.</p>
+  </div>
+</section>
+<section class="marketing-grid three" aria-label="Evaluate uncensored models">
+  <div class="marketing-card"><h3>Measure useful answers</h3><p>Run your own writing, research, code-review or security-analysis tasks. Score accuracy, refusals and review time separately. <a href="/docs/evals">Build a repeatable evaluation</a>.</p></div>
+  <div class="marketing-card"><h3>Match the API to your application</h3><p>Check text, images, tools, structured outputs and streaming one by one. Each model page lists what its hosted routes support today.</p></div>
+  <div class="marketing-card"><h3>Choose privacy explicitly</h3><p>Pick the privacy tier your application needs and require it on every request. The <a href="/deepseek-api-privacy">DeepSeek privacy guide</a> shows the route controls.</p></div>
+</section>
+<section class="panel"><div class="panel-head"><h2>Looking for the best uncensored model for cybersecurity?</h2></div><div class="panel-body"><p>Start with DeepSeek V4.1 Flash Uncensored on Maple's Verified route. The <a href="/abliterated-deepseek#cyberdefense-prompts">DeepSeek cyberdefense guide</a> has ready prompts for SOC triage, detection-rule review and incident reports, so you can test it on your own cases in minutes.</p></div></section>
+{% endblock %}

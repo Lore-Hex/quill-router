@@ -90,7 +90,8 @@ func TestTheCacheAgainstTheStore(t *testing.T) {
 	got := cache.Lookup(lookup, c.Now())
 	if got.Key != Fresh || !got.Found || !got.Facts.Key.Eligible || got.Facts.Key.Hash != keyHash ||
 		!got.Facts.Workspace.Eligible || len(got.Facts.BYOKProviders) != 1 || got.Credit != Fresh ||
-		!got.CreditRows || got.CreditState != (store.CreditState{Shards: 1, Tier: 3}) {
+		!got.CreditRows || got.CreditState.Snapshot.IsZero() ||
+		got.CreditState != (store.CreditState{Shards: 1, Tier: 3, Snapshot: got.CreditState.Snapshot}) {
 		t.Fatalf("filled: %+v", got)
 	}
 

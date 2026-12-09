@@ -23,6 +23,7 @@ MICROSOFT_ARTICLE = Path(__file__).parent / "fixtures/pricing/microsoft_speech_a
 def mistral_audio_pricing_html() -> str:
     return """<table><tr><th>Model</th><th>Input</th><th>Cached input</th><th>Output</th></tr>
     <tr><td>Voxtral TTS 3</td><td>$13 /M Chars</td><td>$1.3 /M Chars</td><td>-</td></tr>
+    <tr><td>Voxtral Mini TTS 3</td><td>$<!-- -->13 /M Chars</td><td>-</td><td>-</td></tr>
     <tr><td>Voxtral TTS</td><td>$16 /M Chars</td><td>$1.6 /M Chars</td><td>-</td></tr></table>"""
 
 
@@ -74,9 +75,19 @@ def refresh_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pa
         "checked_on": "2026-12-30",
         "unit": "microdollars_per_million_input_characters",
         "prices": {
+            "minimax/speech-2.8-hd": 100_000_000,
+            "minimax/speech-2.8-turbo": 60_000_000,
+            "hexgrad/kokoro-82m": 990_000,
+            "canopylabs/orpheus-3b-0.1-ft": 7_000_000,
+            "sesame/csm-1b": 7_000_000,
             "x-ai/grok-voice-tts-1.0": 15_000_000,
             "mistralai/voxtral-mini-tts-2603": 16_000_000,
+            "mistralai/voxtral-mini-tts-3": 13_000_000,
             "elevenlabs/eleven-v3": 80_000_000,
+            "elevenlabs/eleven-v4": 80_000_000,
+            "elevenlabs/eleven-v4-turbo": 40_000_000,
+            "elevenlabs/eleven-v3-conversational": 40_000_000,
+            "elevenlabs/eleven-flash-v2": 40_000_000,
             "elevenlabs/eleven-multilingual-v2": 80_000_000,
             "elevenlabs/eleven-flash-v2.5": 40_000_000,
             "elevenlabs/eleven-turbo-v2.5": 40_000_000,
@@ -88,6 +99,14 @@ def refresh_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pa
         "request_prices": {"qwen/qwen3-tts": 10000, "mistralai/voxtral-4b-tts-2603": 2000},
     }))
     pages = {
+        speech.MINIMAX_URL: "| **T2A** (Sync) | speech-2.8-hd | example | $100 / M characters |\n"
+        "| **T2A** (Sync) | speech-2.8-turbo | example | $60 / M characters |",
+        "https://api.deepinfra.com/models/list": json.dumps([
+            {"model_name": native, "type": "text-to-speech",
+             "pricing": {"type": "input_character_length", "cents_per_input_chars": price}}
+            for native, price in (("hexgrad/Kokoro-82M", 0.000099), ("canopylabs/orpheus-3b-0.1-ft", 0.0007),
+                                  ("sesame/csm-1b", 0.0007))
+        ]),
         speech.TINFOIL_URL: json.dumps({"data": [
             {"id": model, "type": "tts", "endpoints": ["/v1/audio/speech"],
              "pricing": {"inputTokenPricePer1M": 0, "outputTokenPricePer1M": 0, "requestPrice": price}}
@@ -95,11 +114,11 @@ def refresh_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pa
         ]}),
         speech.SOURCES["x-ai/grok-voice-tts-1.0"]:
             "<table><tr><td>Pricing</td><td>$15 / 1M chars</td></tr></table>",
-        speech.SOURCES["mistralai/voxtral-mini-tts-2603"]:
-            "<table><tr><td>Voxtral TTS</td><td>-</td><td>-</td><td>$16 /M Chars</td></tr></table>",
+        speech.SOURCES["mistralai/voxtral-mini-tts-2603"]: mistral_audio_pricing_html(),
         speech.ELEVENLABS_URL: "".join(
             f"<section><h3>{name}</h3><p>Text to Speech</p><p>${price}</p><p>Price per 1K characters</p></section>"
-            for name, price in (("v3", "0.08"), ("v2 Multilingual", "0.08"), ("Flash / Turbo", "0.04"))
+            for name, price in (("v3", "0.08"), ("v4", "0.08"), ("v4 Turbo", "0.04"),
+                                ("v3 Conversational", "0.04"), ("v2 Multilingual", "0.08"), ("Flash / Turbo", "0.04"))
         ),
         speech.MICROSOFT_URL: MICROSOFT_ARTICLE.read_text(),
         speech.GEMINI_URL: "".join(
@@ -195,6 +214,7 @@ def test_majority_of_speech_sources_failing_publishes_nothing(
     before = snapshot.read_bytes()
     get = speech.requests.get
     down = {
+        speech.MINIMAX_URL,
         speech.SOURCES["mistralai/voxtral-mini-tts-2603"],
         speech.SOURCES["x-ai/grok-voice-tts-1.0"],
         speech.ELEVENLABS_URL,
@@ -212,11 +232,13 @@ def test_majority_of_speech_sources_failing_publishes_nothing(
     assert speech.refresh() == 1
     assert snapshot.read_bytes() == before
     out = capsys.readouterr().out
-    assert "Systemic speech refresh failure: 4/6 sources failed; nothing published." in out
+    assert "Systemic speech refresh failure: 5/8 sources failed; nothing published." in out
     assert _held_section(out) == [
         "  elevenlabs:",
         "    refresh failed: HTTPError status=503",
         "  microsoft:",
+        "    refresh failed: HTTPError status=503",
+        "  minimax:",
         "    refresh failed: HTTPError status=503",
         "  mistral:",
         "    refresh failed: HTTPError status=503",
@@ -503,6 +525,11 @@ def test_gemini_tariff_manifest_spike_gate_and_publication(
 GEMINI_MARKDOC = Path(__file__).parent / "fixtures/pricing/gemini_aistudio_markdoc_2026-11-07.md"
 MISTRAL_AUDIO_PRICING = Path(__file__).parent / "fixtures/pricing/mistral_audio_pricing_2026-11-07.html"
 MISTRAL_DEPRECATED_MODELS = Path(__file__).parent / "fixtures/pricing/mistral_deprecated_models_2026-11-07.html"
+# Redesigned table (2026-11-28): Deprecation/Retirement header columns, "Oct 31,
+# 2026" dates, and aliases beside the dated id in the API cell.
+MISTRAL_DEPRECATED_MODELS_HEADED = (
+    Path(__file__).parent / "fixtures/pricing/mistral_deprecated_models_2026-11-28.html"
+)
 
 
 @pytest.mark.parametrize("today, expected", [
@@ -565,23 +592,72 @@ def test_mistral_deprecated_voxtral_table_dates() -> None:
         speech.parse_mistral_lifecycle(MISTRAL_DEPRECATED_MODELS.read_text(), "voxtral-mini-tts-9999")
 
 
+@pytest.mark.parametrize(
+    "upstream_id", ["voxtral-mini-tts-2603", "voxtral-mini-2602", "voxtral-mini-latest"],
+)
+def test_mistral_headed_lifecycle_table_dates(upstream_id: str) -> None:
+    # Refresh runs 46198885213 and 46199960467 held Mistral on this layout.
+    assert speech.parse_mistral_lifecycle(
+        MISTRAL_DEPRECATED_MODELS_HEADED.read_text(), upstream_id,
+    ) == (date(2026, 10, 31), date(2027, 4, 30))
+
+
+def test_mistral_headed_lifecycle_table_matches_whole_ids_only() -> None:
+    html = MISTRAL_DEPRECATED_MODELS_HEADED.read_text()
+    # "voxtral-mini" is a prefix of listed ids, never an id of its own.
+    for upstream_id in ("voxtral-mini", "voxtral-mini-tts-9999"):
+        with pytest.raises(ValueError, match="Missing or conflicting Mistral lifecycle row"):
+            speech.parse_mistral_lifecycle(html, upstream_id)
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("Apr 30, 2027", "Apr 31, 2027"),  # not a calendar date
+        ("Apr 30, 2027", "Soon 30, 2027"),  # date-shaped, unknown month
+        ("Apr 30, 2027", "-"),  # no retirement date
+        ("Apr 30, 2027", "Apr 30, 2027 Jun 30, 2027"),  # two dates in one column
+        ("Apr 30, 2027", "Oct 1, 2026"),  # retires before it is deprecated
+    ],
+)
+def test_mistral_headed_lifecycle_table_rejects_unreadable_dates(old: str, new: str) -> None:
+    html = MISTRAL_DEPRECATED_MODELS_HEADED.read_text()
+    row_start = html.index("voxtral-mini-tts-2603")
+    row_end = html.index("</tr>", row_start)
+    html = html[:row_start] + html[row_start:row_end].replace(old, new) + html[row_end:]
+    with pytest.raises(ValueError, match="Unrecognized Mistral lifecycle dates"):
+        speech.parse_mistral_lifecycle(html, "voxtral-mini-tts-2603")
+
+
+def test_mistral_headed_lifecycle_table_needs_both_date_columns() -> None:
+    html = MISTRAL_DEPRECATED_MODELS_HEADED.read_text().replace(">Retirement<", ">Retired<", 1)
+    with pytest.raises(ValueError, match="Unrecognized Mistral lifecycle table columns"):
+        speech.parse_mistral_lifecycle(html, "voxtral-mini-tts-2603")
+
+
 def test_mistral_price_page_without_voxtral_tts_row_is_a_missing_tariff() -> None:
     # Only "Voxtral TTS 3" remains; never bind its $13 tariff to 26.03.
     with pytest.raises(speech.MissingSpeechTariff):
         speech.parse_character_price("mistralai/voxtral-mini-tts-2603", MISTRAL_AUDIO_PRICING.read_text())
 
 
-def _mistral_deprecated_pages(pages: dict[str, str]) -> None:
-    pages[speech.SOURCES["mistralai/voxtral-mini-tts-2603"]] = MISTRAL_AUDIO_PRICING.read_text()
-    pages[speech.MISTRAL_MODELS_URL] = MISTRAL_DEPRECATED_MODELS.read_text()
+def _mistral_deprecated_pages(pages: dict[str, str], lifecycle: Path = MISTRAL_DEPRECATED_MODELS) -> None:
+    pages[speech.SOURCES["mistralai/voxtral-mini-tts-2603"]] = MISTRAL_AUDIO_PRICING.read_text() + (
+        '<table><tr><th>Model</th><th>Input</th><th>Cached input</th><th>Output</th></tr>'
+        '<tr><td>Voxtral Mini TTS 3</td><td>$13 /M Chars</td><td>-</td><td>-</td></tr></table>'
+    )
+    pages[speech.MISTRAL_MODELS_URL] = lifecycle.read_text()
 
 
+@pytest.mark.parametrize(
+    "lifecycle", [MISTRAL_DEPRECATED_MODELS, MISTRAL_DEPRECATED_MODELS_HEADED], ids=["legacy", "headed"],
+)
 def test_refresh_keeps_deprecated_voxtral_price_while_mistral_schedules_retirement(
     refresh_sources: tuple[Path, dict[str, str]], monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+    capsys: pytest.CaptureFixture[str], lifecycle: Path,
 ) -> None:
     snapshot, pages = refresh_sources
-    _mistral_deprecated_pages(pages)
+    _mistral_deprecated_pages(pages, lifecycle)
     previous = json.loads(snapshot.read_text())
     _freeze_today(monkeypatch, date(2026, 12, 30))
     assert speech.refresh() == 0
@@ -590,7 +666,7 @@ def test_refresh_keeps_deprecated_voxtral_price_while_mistral_schedules_retireme
         previous["prices"]["mistralai/voxtral-mini-tts-2603"]
     )
     out = capsys.readouterr().out
-    assert "  mistral: kept committed prices (deprecated model, no published tariff)" in out
+    assert "  mistral: refreshed mistralai/voxtral-mini-tts-3" in out
     assert speech.HELD_FOR_REVIEW_HEADING not in out
 
 
@@ -655,3 +731,21 @@ def test_voxtral_tts_retirement_is_scheduled_without_substitution(monkeypatch: p
     assert len(catalog.endpoints_for_model(model)) == 2
     monkeypatch.setattr(provider_lifecycle, "_utc_now", lambda: cutoff)
     assert [row.provider for row in catalog.endpoints_for_model(model)] == ["unaffected-provider"]
+
+
+def test_refresh_holds_voxtral_when_the_headed_table_moves_its_retirement(
+    refresh_sources: tuple[Path, dict[str, str]], monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    snapshot, pages = refresh_sources
+    _mistral_deprecated_pages(pages, MISTRAL_DEPRECATED_MODELS_HEADED)
+    pages[speech.MISTRAL_MODELS_URL] = pages[speech.MISTRAL_MODELS_URL].replace(
+        "Apr 30, 2027", "Jan 31, 2027",
+    )
+    _freeze_today(monkeypatch, date(2026, 12, 30))
+    previous = json.loads(snapshot.read_text())
+    assert speech.refresh() == 0
+    assert json.loads(snapshot.read_text())["prices"] == previous["prices"]
+    held = _held_section(capsys.readouterr().out)
+    assert held[0] == "  mistral:"
+    assert "retirement to 2027-01-31" in held[1]

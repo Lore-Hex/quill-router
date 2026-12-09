@@ -150,12 +150,17 @@ def fixture_settings(**overrides: object) -> Settings:
         async_settle_protection=False,
         fastpath_edge_decide_async=False,
         fastpath_edge_async_ticket_workspaces="",
-        # Off, as deployed: the body carries no fastpath_pilot_key_windows,
-        # the member Go nodes accept only from e2-key-windows increment 2.
+        # Off in these vectors (production enforces since 2026-11-28): the
+        # body carries no fastpath_pilot_key_windows, the member Go nodes
+        # accept only from e2-key-windows increment 2.
         fastpath_pilot_key_windows="off",
-        # Off, as deployed: the body carries no fastpath_pilot_strict_keys,
-        # the member Go nodes accept only from e2-strict-keys' edge release.
+        # Off in these vectors (production enforces since 2026-11-30): the
+        # body carries no fastpath_pilot_strict_keys, the member Go nodes
+        # accept only from e2-strict-keys' edge release.
         fastpath_pilot_strict_keys="off",
+        # Off, as deployed: the body carries no fastpath_pilot_soft_caps, the
+        # member Go nodes accept only from e2-soft-caps' edge release.
+        fastpath_pilot_soft_caps="off",
     )
     values.update(overrides)
     return Settings(_env_file=None, **values)  # type: ignore[call-arg, arg-type]

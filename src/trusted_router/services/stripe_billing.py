@@ -18,10 +18,71 @@ from trusted_router.services.checkout_fees import (
     rail_processing_fee,
     stripe_max_credit_cents,
 )
+from trusted_router.services.email import sendable_address
 from trusted_router.services.paused_topup import refuse_topup_if_abuse_paused
 from trusted_router.services.stripe_radar import payment_account_signals
+from trusted_router.signup_gate import require_non_disposable_billing_email
 from trusted_router.storage import STORE
 from trusted_router.types import ErrorType
+
+INVALID_CHECKOUT_EMAIL_MESSAGE = (
+    "Stripe did not accept the email address on this account. "
+    "Contact support to change it, then try again."
+)
+
+
+def _stripe_prefill_email(account_email: str | None) -> str | None:
+    """The account email to hand Stripe, or None to let Stripe ask the payer.
+
+    Stored emails were not all checked by us: older wallet emails were written
+    unverified as free text, and Stripe refuses an address that is not one
+    bare addr-spec. Omitting it takes the same path as an account with no
+    email, so an address this stricter check wrongly flags still pays; the
+    payer only types an email at Stripe. A usable address is passed through
+    unchanged.
+
+    A disposable-domain address never gets here: the callers refuse billing
+    for such an account with a 403 before any Stripe call
+    (``require_non_disposable_billing_email``). The 400 below remains for a
+    permanent-domain address that Stripe still refuses.
+    """
+    if not account_email:
+        return None
+    if sendable_address(account_email) is None:
+        return None
+    return account_email
+
+
+def _is_email_rejection(
+    exc: stripe.InvalidRequestError, sent_args: dict[str, Any], email_param: str
+) -> bool:
+    """True only when Stripe refused the email we actually sent as email_param.
+
+    A different code on our email field (for example ``parameter_unknown``) is
+    a configuration error, and an email message about a different field is not
+    ours either; both must keep raising so they reach Sentry as 500s.
+    """
+    if email_param not in sent_args:
+        return False
+    if exc.code == "email_invalid":
+        return True
+    if exc.param == email_param:
+        return exc.code is None
+    if exc.param or exc.code:
+        return False
+    # Stripe has returned this one without param/code; match it narrowly.
+    return (exc.user_message or "").lower().startswith("invalid email address")
+
+
+def _raise_if_email_rejected(
+    exc: stripe.InvalidRequestError, sent_args: dict[str, Any], email_param: str
+) -> None:
+    """Answer Stripe's refusal of the account email as a 400, without the address.
+
+    Returns for every other InvalidRequestError; the caller re-raises those.
+    """
+    if _is_email_rejection(exc, sent_args, email_param):
+        raise api_error(400, INVALID_CHECKOUT_EMAIL_MESSAGE, ErrorType.BAD_REQUEST) from exc
 
 
 def create_checkout_session(
@@ -33,6 +94,7 @@ def create_checkout_session(
     customer_id: str | None,
     settings: Settings,
 ) -> dict[str, Any]:
+    require_non_disposable_billing_email(customer_email)
     workspace = STORE.get_workspace(workspace_id)
     if workspace is None:
         raise api_error(404, "Workspace not found", ErrorType.NOT_FOUND)
@@ -73,18 +135,19 @@ def create_checkout_session(
             "line_items": fee.checkout_line_items(),
             "metadata": payment_metadata,
         }
+        prefill_email = _stripe_prefill_email(customer_email)
         if stablecoin_requested:
             session_args["payment_method_types"] = ["crypto"]
             session_args["payment_intent_data"] = {"metadata": payment_metadata}
-            if customer_email:
-                session_args["customer_email"] = customer_email
+            if prefill_email:
+                session_args["customer_email"] = prefill_email
         else:
             if customer_id:
                 session_args["customer"] = customer_id
             else:
                 session_args["customer_creation"] = "always"
-                if customer_email:
-                    session_args["customer_email"] = customer_email
+                if prefill_email:
+                    session_args["customer_email"] = prefill_email
             if ach_requested:
                 session_args["payment_method_types"] = ["us_bank_account"]
                 session_args["payment_method_options"] = {
@@ -114,6 +177,7 @@ def create_checkout_session(
                 raise api_error(
                     400, f"Stripe could not accept this amount. {amount_message}", ErrorType.BAD_REQUEST
                 ) from exc
+            _raise_if_email_rejected(exc, session_args, "customer_email")
             raise
         mode = (
             "stripe_stablecoin"
@@ -169,6 +233,7 @@ def create_payment_method_session(
     cancel_url: str,
     settings: Settings,
 ) -> dict[str, Any]:
+    require_non_disposable_billing_email(customer_email)
     workspace = STORE.get_workspace(workspace_id)
     if workspace is None:
         raise api_error(404, "Workspace not found", ErrorType.NOT_FOUND)
@@ -183,9 +248,14 @@ def create_payment_method_session(
                     "purpose": "payment_method_setup",
                 }
             }
-            if customer_email:
-                customer_args["email"] = customer_email
-            customer = stripe.Customer.create(**customer_args)
+            prefill_email = _stripe_prefill_email(customer_email)
+            if prefill_email:
+                customer_args["email"] = prefill_email
+            try:
+                customer = stripe.Customer.create(**customer_args)
+            except stripe.InvalidRequestError as exc:
+                _raise_if_email_rejected(exc, customer_args, "email")
+                raise
             checkout_customer_id = str(customer["id"])
         session_args: dict[str, Any] = {
             "mode": "setup",

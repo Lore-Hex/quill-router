@@ -71,7 +71,7 @@ const scenarios = () => {
       await expect(page.locator("#homepage-nav")).not.toBeVisible();
       await expect(page.locator(".trnav .signin")).toBeVisible();
       await expect(page.locator(".trnav .search span[aria-hidden='true']")).toHaveText("Search models", { useInnerText: true });
-      await expect(page.locator(".trnav .search")).toHaveAccessibleName(/^Search 600\+ models/);
+      await expect(page.locator(".trnav .search")).toHaveAccessibleName(/^Search the model catalog/);
       await page.locator(".trnav .search").click();
       await expect(page.getByRole("dialog", { name: "Find a model" })).toBeVisible();
       await page.getByRole("searchbox").press("Escape");
@@ -103,11 +103,11 @@ test.describe("iPhone 13", () => {
 
 test.describe("smallest phones", () => {
   test.use({ viewport: { width: 320, height: 700 } });
-  test("header keeps Sign in and a short search label at 320px", async ({ page }) => {
+  test("header keeps Sign up and a short search label at 320px", async ({ page }) => {
     await page.goto("/");
     await expect(page.locator(".trnav .signin")).toBeVisible();
     await expect(page.locator(".trnav .search span[aria-hidden='true']")).toHaveText("Models", { useInnerText: true }); // capitalised by CSS, as on /models
-    await expect(page.locator(".trnav .search")).toHaveAccessibleName(/^Search 600\+ models/);
+    await expect(page.locator(".trnav .search")).toHaveAccessibleName(/^Search the model catalog/);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   });
 });

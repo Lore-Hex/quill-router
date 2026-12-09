@@ -16,7 +16,8 @@ application bugs, quota exhaustion, or hot-row retries.
   regions. `nam6` cannot be edited down to three locations; a three-location
   topology would require a separate migration to `nam7`.
 - Database deletion protection: enabled
-- Point-in-time recovery: 7 days
+- Point-in-time recovery: 1 day (7 days until 2026-11-29; see Version
+  retention and queue-shaped indexes)
 - Backups: daily full plus incremental every 4 hours, retained for 7 days
 - Isolated copy: latest daily full backup copied every day to
   `trustedrouter-dr/trusted-router-backups`, retained for 30 days
@@ -141,9 +142,25 @@ policy:
   non-blocking descriptor of its own, so a backed-up stderr loses the stacks
   rather than holding the exit. Read the stacks from the instance's stderr:
   the frame each thread is waiting in is the cause, and it belongs in the
-  follow-up. An exit with no stacks points at the log pipe, and a
-  `serve.stall_dump_blocking` warning at startup means the descriptor fell
-  back to stderr itself.
+  follow-up. An exit with no stacks points at the log pipe. Where the
+  process cannot open that descriptor it uses stderr itself. If stderr
+  blocks, as it normally does, the exit timer still writes to it, and can
+  then wait behind a full pipe. The early samples below are not taken (a
+  sample must never wait on a full pipe while it holds every Python thread)
+  and nothing is logged about either fact: the note of a failed diagnostic
+  is never written to a descriptor that blocks. A
+  `serve.stall_diagnostics_unavailable` line marks a diagnostic that failed
+  where there was a descriptor safe to say so on.
+  Earlier, at 5 and at 15 seconds without a tick, the process writes a
+  `serve.loop_stall_sample` line and every thread's stack, and keeps running.
+  It takes those stacks while holding the GIL, because a sample taken from a
+  signal handler, without the GIL, once ended the process it was observing.
+  A sample line with `python_progress=stalled` and no stacks under it comes
+  from a helper process: native code was holding the GIL, no Python thread
+  could run, and the stacks could not be read safely. `main_wait` on that
+  line is the kernel wait of the main thread; the stacks follow if the loop
+  is still stalled when Python runs again, and in any case when the 30-second
+  exit fires.
 - Successful billing calls taking at least 10 seconds are counted. More than
   two per minute for three consecutive minutes opens one incident.
 - The general Spanner contention policy has three independent gates: more than
@@ -379,6 +396,31 @@ a retry. That exchange is the point of the gate: the settle's 503 pages and
 rolls deploys back; a few seconds on the bursting workspace's own reserves
 does neither.
 
+**November 27: backpressure on new authorizations.** In the 17:14-17:15 UTC
+minute, 12 GCP instances served authorization traffic. 2,411 calls got a 429;
+273 of 275 successful calls still took at least a second. The local credit-row
+queues reported 614 reserve timeouts and 164 full-queue reserve bypasses.
+Across 17:13-17:29 UTC one workspace's single credit row accounted for
+150,385 cumulative lock-wait seconds. This is concurrent wait, not downtime.
+The lock, API failure and slow billing call alerts resolved before any fix.
+
+With `TR_GATEWAY_AUTHORIZE_RESERVE_BACKPRESSURE=true`, when a reserve on
+this instance waits at least a second and times out, or finds its *own*
+workspace queue full, it still runs the original transaction. Until the last
+such transaction for its key exits, new authorizations for that key have a
+per-process concurrency limit of two (never higher than the configured limit).
+Excess new calls get 429 with `Retry-After: 1` before creating a hold.
+Settles, refunds and existing requests keep their slots. A full global queue
+alone does not trigger the change. This does not serialize different keys or
+instances and is not a promise to eliminate contention.
+
+On a comparable burst, compare successful throughput and latency, HTTP 429
+and 5xx counts, lock waits, settle aborts, and outbox drain age. A fall in
+lock waits caused only by rejecting more useful work is not success.
+`billing.authorize_reserve_backpressure` distinguishes these refusals from
+the static per-key limit. Roll back by setting the flag false in the GCP
+rollout. No alert or transaction deadline changes.
+
 The model that ships with the gate
 (`tests/test_workspace_billing_gate_storm_model.py`) compares these
 mechanisms. It is a model, not Spanner: the lock queue's order (wound-wait,
@@ -496,6 +538,12 @@ per-shape latencies above, request logs, the tags' own code paths).
 Separate Spanner server latency from network and application latency. Inspect
 the `method`, `status`, and serving-region labels. `ABORTED` is tracked by the
 contention policy; unexpected statuses are tracked by the API-failure policy.
+
+A steady trickle of `ExecuteStreamingSql` `deadline_exceeded`, a few an hour
+that grow from day to day with no slow minute behind them, is a scan running
+out of its deadline rather than an incident. Find the scan in
+`SPANNER_SYS.QUERY_STATS_TOP_HOUR` (`TIMED_OUT_EXECUTION_COUNT`) and see
+Version retention and queue-shaped indexes.
 
 For a gateway billing-path incident:
 
@@ -849,6 +897,104 @@ typed-table reads after the first typed authorization is created.
 Spanner table-size metrics include retained historical versions. TTL deletion
 is asynchronous, and physical storage can remain visible until the database
 version-retention window and compaction have elapsed.
+
+## Version retention and queue-shaped indexes
+
+Point-in-time recovery is one day. It was seven days from 2026-07-27 to
+2026-11-29.
+
+Spanner keeps every version of a row, including deletions, for the
+version-retention period. A read at the current time still steps over each
+version kept in the key range it scans, whether or not it returns the row.
+Most of the ledger never notices, because its reads are primary-key reads
+or short ranges of rows that are rarely deleted.
+
+Indexes shaped like queues do notice. In these, an entry is added when work
+starts and removed seconds later when it finishes. The deleted entries pile
+up across the whole retention period. A scan that starts at the beginning of
+such an index, an `ORDER BY` with no lower bound, steps over every entry
+removed during that period, even when the index holds no live rows. Its cost
+grows with request volume times the retention period.
+
+Two scans showed this in November 2026:
+
+- `tr_settle_outbox_unresolved`, read in full by the drain's health
+  publication (`publish_health`) and by the shadow v2 observer, each then
+  under a 0.5 s deadline (`READ_DEADLINE_SECONDS`, `CYCLE_SECONDS`). The timeouts
+  traced to `publish_health`, which logs
+  `async_drain.health_publish_failed error_class=DeadlineExceeded`.
+- `tr_lease_winners_by_work`, read by the fast path's pending-packs pass
+  (request tag `fastpath-pending-packs`).
+
+Their CPU per run rose with traffic while they returned almost no rows. They
+became the two largest Spanner CPU consumers. The outbox scan's slowest runs
+passed their deadline, and those `ExecuteStreamingSql` `deadline_exceeded`
+responses opened **TR Spanner: API failures** again and again.
+
+How to recognise it: in `SPANNER_SYS.QUERY_STATS_TOP_HOUR`, `AVG_CPU_SECONDS`
+is nearly equal to `AVG_LATENCY_SECONDS` (the time is work, not waiting),
+while `AVG_ROWS_SCANNED` stays near zero, and the CPU per run climbs over
+days as volume grows.
+
+```sql
+SELECT INTERVAL_END, REQUEST_TAG, SUBSTR(TEXT, 1, 120) AS text,
+       EXECUTION_COUNT, TIMED_OUT_EXECUTION_COUNT,
+       AVG_LATENCY_SECONDS, AVG_CPU_SECONDS, AVG_ROWS_SCANNED
+FROM SPANNER_SYS.QUERY_STATS_TOP_HOUR
+WHERE INTERVAL_END >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 DAY)
+ORDER BY AVG_CPU_SECONDS * EXECUTION_COUNT DESC
+LIMIT 20
+```
+
+A sevenfold shorter period means about sevenfold fewer deleted entries to
+step over. Recovery past one day uses the incremental backups (every four
+hours, kept seven days) and the daily isolated copy (kept 30 days).
+Shortening the period takes effect only as versions older than the new
+period are garbage-collected, in the background. An hour after the change
+the outbox scan's CPU per run had not moved, so judge the result after a
+day or more.
+
+Meanwhile the drain's backlog read got its own deadline,
+`HEALTH_BACKLOG_READ_SECONDS` (1.5 s), and the request tag
+`tr_async_drain_backlog`, so it shows by name in the statistics above
+(#3047). The record's age counts from the read's start, and admission
+accepts it for `CACHE_SECONDS` (5 s). The deadlines on the read and on the
+three 0.5 s steps after it (the grace read, the leased-wait read and the
+publishing transaction) add up to 3 s from that start. They apply to each
+RPC attempt: a result stream the SDK restarts gets a fresh deadline, and
+the row handling between steps is not timed, so a record can land later.
+A timed-out read publishes no health record. With a publish every 2 s, two
+in a row always leave async admission without a fresh record, so it closes
+until the next publish lands, and one does too when the next publish takes
+more than about a second to land. The shadow v2 observer's read keeps its
+0.5 s cycle.
+
+This happened once before, in September 2026, with two reads of the
+operational analytics outbox that stepped over a week of drained rows on
+every poll. Both were fixed in code:
+
+- the poller's fetch (`clickhouse/ingest_operational_outbox.py`), with
+  key-range seeks and a watermark;
+- the control plane's per-shard head read, replaced by a point read of the
+  poller's heartbeat (`operational_analytics_freshness.py`).
+
+If one of these scans grows slow again, do not raise its deadline further
+or bring the retention back up. The backlog read's 1.5 s already uses most
+of the room inside the record's freshness. Fix the scan instead:
+
+- Give it a lower bound that skips the deleted entries. For the outbox
+  index, which is ordered by creation time, the scan can start from the
+  oldest entry the previous complete pass found live. Leave a margin below
+  that: `created_at` is a writer-supplied timestamp, not a commit
+  timestamp, so a row committed after the previous pass can carry an
+  older one. Before relying on the bound, check that no writer moves a row
+  back into `pending` or `dead`, or writes one with an old or NULL
+  `created_at` (NULL sorts at the epoch).
+- That bound does not work for `tr_lease_winners_by_work`. Its entries with
+  `work_done_at` NULL are ordered by workspace and a random lease ID, so
+  deleted entries sit among the live ones. That index needs a different key,
+  or the pending set tracked elsewhere.
+- Or keep the summary the scan computes in a row that the writers maintain.
 
 ## CPU for background work
 

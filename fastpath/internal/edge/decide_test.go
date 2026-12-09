@@ -105,7 +105,12 @@ type authorizeCase struct {
 	// held it: absent for a key that is not strict, null for a row that is
 	// missing, else its four mirrored limits (store.StrictKeyLimit).
 	KeyLimitRow json.RawMessage `json:"key_limit_row"`
-	Facts       struct {
+	// KeyCapRows are a capped key's tr_key_limit rows, every shard, as
+	// Python's world held them before the case's request, in the columns the
+	// edge's cap check reads (store.ReadKeyCap): absent for a key with no
+	// lifetime cap, and for a strict one.
+	KeyCapRows []capRowCase `json:"key_cap_rows"`
+	Facts      struct {
 		Key struct {
 			LookupHash  string `json:"lookup_hash"`
 			Hash        string `json:"hash"`
@@ -319,6 +324,8 @@ type fakeWorld struct {
 	reads atomic.Int64
 	// slow delays every read (the slow-shadow test).
 	slow time.Duration
+	// snapshot is the credit rows' read timestamp (zero: none is named).
+	snapshot time.Time
 }
 
 func (w *fakeWorld) ReadKeyContext(ctx context.Context, lookupHash string) (store.KeyContext, bool, error) {
@@ -366,7 +373,7 @@ func (w *fakeWorld) ReadCreditState(ctx context.Context, workspace string) (stor
 		return store.CreditState{}, store.ErrCreditRowsIncomplete
 	}
 	// As store.ReadCreditState and rowsRefuse read them.
-	out := store.CreditState{Shards: len(rows), Tier: 3}
+	out := store.CreditState{Shards: len(rows), Tier: 3, Snapshot: w.snapshot}
 	for i, r := range rows {
 		if r.Shard != int64(i) {
 			return store.CreditState{}, store.ErrCreditRowsIncomplete

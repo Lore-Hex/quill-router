@@ -20,24 +20,33 @@ Primary signals (each one alone raises an alert):
   another, spending each signup credit and moving on. A different abuse with
   a different remedy (the signup gate), so it is its own Sentry issue and
   never dilutes the payment-ring one.
+
+Corroborated signal (alerts only alongside a risk signal):
+
 * ``single_model_concentration``: at least ``CONCENTRATION_MIN_SHARE`` of a
   workspace's Credits spend on one model, over ``CONCENTRATION_MIN_SPEND``,
   within ``CONCENTRATION_WINDOW`` of its first top-up. ``models_used_1`` is
-  reported alongside when exactly one model was used. Real customers explore
-  a router; established single-model customers are excluded by the
-  first-top-up window, not by the share.
+  reported alongside when exactly one model was used. Many ordinary customers
+  use a single model, so concentration alone never alerts: it raises its own
+  finding only when the workspace is also in a shared session or carries a
+  risk context signal (``RISK_CONTEXT_SIGNALS``). A concentrated workspace in
+  a shared session is also marked as such in that session's alert.
 
 Context signals (reported with a finding, never alerting on their own):
 
-* ``new_github_account``: the signup's GitHub account was under
+* ``new_github_account`` (risk): the signup's GitHub account was under
   ``NEW_GITHUB_ACCOUNT_AGE`` old when the TrustedRouter account was created.
-* ``paypal_payer_mismatch``: a first-week account whose PayPal payer email
-  differed from the account email (stored as a boolean only).
+* ``paypal_payer_mismatch`` (risk): a first-week account whose PayPal payer
+  email differed from the account email (stored as a boolean only).
+* ``models_used_1``: exactly one model used (with a concentration finding).
 * ``already_paused``: the workspace is already billing-paused.
+* ``abuse_latched``: the workspace is already abuse-latched.
 
 One sweep runs per hour across every replica, piggybacking on the synthetic
 monitor tick. Each finding alerts once: per shared session (re-alerting when
-another workspace joins it) and per concentrated workspace.
+another workspace joins it) and per concentrated workspace. A concentrated
+workspace without a risk signal is not claimed, so it alerts on the first
+sweep that sees it corroborated.
 
 Sentry groups by signal type, not by session or workspace: every finding of
 one type is an event in that type's single issue (``ALERT_FINGERPRINTS``). The
@@ -67,6 +76,10 @@ CONCENTRATION_WINDOW = dt.timedelta(days=7)
 CONCENTRATION_MIN_SHARE_BASIS_POINTS = 9_500  # 95 %
 CONCENTRATION_MIN_SPEND_MICRODOLLARS = 5_000_000  # 5 USD
 NEW_GITHUB_ACCOUNT_AGE = dt.timedelta(hours=24)
+# Context signals that corroborate a single-model concentration finding.
+# ``already_paused`` and ``abuse_latched`` are state, not risk (and a paused
+# workspace is skipped before this matters).
+RISK_CONTEXT_SIGNALS = frozenset({"new_github_account", "paypal_payer_mismatch"})
 FIRST_WEEK = dt.timedelta(days=7)
 QUERY_LIMIT = 500
 MAX_ALERTS_PER_SWEEP = 25
@@ -345,12 +358,17 @@ def evaluate_concentration(
         anchor = item.first_topup_at or item.created_at
         if anchor is None or now - anchor > CONCENTRATION_WINDOW:
             continue
-        primary = ["single_model_concentration"]
-        if models == 1:
-            primary.append("models_used_1")
-        if workspace_id in shared:
-            primary.append("shared_session")
-        signals = [*primary, *item.context_signals(now)]
+        corroborating = ["shared_session"] if workspace_id in shared else []
+        context_signals = item.context_signals(now)
+        corroborating += [signal for signal in context_signals if signal in RISK_CONTEXT_SIGNALS]
+        if not corroborating:
+            continue  # one model alone is ordinary customer behaviour
+        signals = [
+            "single_model_concentration",
+            *(["models_used_1"] if models == 1 else []),
+            *(["shared_session"] if workspace_id in shared else []),
+            *context_signals,
+        ]
         findings.append(
             Finding(
                 claim_key=f"concentration:{workspace_id}",
@@ -381,7 +399,7 @@ def run_tripwire_sweep(
     emit: Callable[[Finding], bool] | None = None,
     auto_latch_linked: bool = False,
 ) -> list[Finding]:
-    """Evaluate both primary tripwires once; emit each finding at most once.
+    """Evaluate both tripwires once; emit each finding at most once.
 
     Returns the findings that were emitted this sweep.
     """

@@ -19,6 +19,7 @@ from scripts.pricing.base import (
     ProviderPricingResult,
     validate,
 )
+from scripts.pricing.catalog_pages import collect_text_pages
 from scripts.pricing.manifest import (
     set_manifest_model_canary_states,
     write_discovered_chat_manifest,
@@ -26,6 +27,14 @@ from scripts.pricing.manifest import (
 from scripts.pricing.openai_catalog import probe_openai_chat
 
 SLUG = "databricks"
+# Keep in step with databricksUnityModel in the attested gateway. A model being
+# listed or priced does not mean that the managed gateway can dispatch it.
+_GATEWAY_UNITY_ENDPOINTS = frozenset({
+    "databricks-gemma-3-12b", "databricks-meta-llama-3-1-8b-instruct",
+    "databricks-meta-llama-3-3-70b-instruct", "databricks-llama-4-maverick",
+    "databricks-gpt-oss-20b", "databricks-gpt-oss-120b", "databricks-glm-5-2",
+    "databricks-qwen3-next-80b-a3b-instruct", "databricks-qwen35-122b-a10b",
+})
 PRICING_URL = "https://www.databricks.com/product/pricing/foundation-model-serving"
 SUPPORTED_MODELS_URL = (
     "https://docs.databricks.com/aws/en/machine-learning/"
@@ -375,15 +384,15 @@ def fetch() -> ProviderPricingResult:
         transport=transport,
         headers={"User-Agent": PROVIDER_FETCH_UA},
     ) as client:
-        pricing_response = client.get(PRICING_URL, headers={"Accept": "text/html"})
-        pricing_response.raise_for_status()
-        models_response = client.get(
-            SUPPORTED_MODELS_URL,
-            headers={"Accept": "text/html"},
-        )
-        models_response.raise_for_status()
+        def document(url: str) -> str:
+            headers = {"Accept": "text/html"}
+            response = client.get(url, headers=headers)
+            response.raise_for_status()
+            return collect_text_pages(
+                url, response, lambda target: client.get(target, headers=headers, follow_redirects=False),
+            )
 
-    prices, discovered = _parse_catalog(pricing_response.text, models_response.text)
+        prices, discovered = _parse_catalog(document(PRICING_URL), document(SUPPORTED_MODELS_URL))
     _DISCOVERED_MANIFEST_ROWS = discovered
     errors = validate(prices, EXPECTED_MODELS)
     if errors:
@@ -396,14 +405,19 @@ def fetch() -> ProviderPricingResult:
     _LIVE_CANARY_CHECKED_MODEL_IDS = set()
     _LIVE_CANARY_HEALTHY_MODEL_IDS = set()
     if token and host:
-        base_url = f"{normalize_workspace_host(host)}/serving-endpoints"
+        base_url = f"{normalize_workspace_host(host)}/ai-gateway/mlflow/v1"
         for model_id, row in discovered.items():
+            endpoint = str(row["upstream_id"])
+            if endpoint not in _GATEWAY_UNITY_ENDPOINTS or model_id in _OPERATOR_HOLD_REASONS:
+                continue
             _LIVE_CANARY_CHECKED_MODEL_IDS.add(model_id)
             if probe_openai_chat(
                 base_url=base_url,
                 api_key=token,
-                model=str(row["upstream_id"]),
+                model="system.ai." + endpoint.removeprefix("databricks-"),
                 max_tokens=4,
+                require_usage=True,
+                require_message=True,
             ):
                 _LIVE_CANARY_HEALTHY_MODEL_IDS.add(model_id)
 

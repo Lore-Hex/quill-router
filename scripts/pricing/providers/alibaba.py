@@ -27,7 +27,9 @@ from scripts.pricing.base import (
     reconcile_manifest_tombstones,
     validate,
 )
+from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.model_ids import remember_upstream_id
+from trusted_router.image_generation import ALIBABA_IMAGES
 from trusted_router.provider_lifecycle import (
     ALIBABA_OCTOBER_2026_RETIREMENT_AT,
     provider_model_retired,
@@ -79,6 +81,9 @@ def _canonical_model_id(native_id: str) -> str | None:
     if not value:
         return None
     lowered = value.lower()
+    for public, (native, _) in ALIBABA_IMAGES.items():
+        if lowered == native:
+            return public
     if lowered.startswith("glm-"):
         return f"z-ai/{lowered}"
     if lowered.startswith("kimi-"):
@@ -147,6 +152,9 @@ def _price(native_id: str) -> ModelPrice | None:
         # one rate through 1M input tokens; cached is a hit, not cache creation.
         # https://www.alibabacloud.com/help/en/model-studio/model-pricing
         prompt, completion, cached = 1.413, 4.24, 0.071
+    elif model == "qwen4-35b-a3b":
+        # Germany (Frankfurt), Global: https://www.alibabacloud.com/help/en/model-studio/qwen4-35b-a3b
+        prompt, completion, cached = 0.057, 0.339, 0.003
     elif model.startswith("glm-5."):
         prompt, completion, cached = 1.40, 4.40, 0.26
     elif model == "kimi-k2.7-code":
@@ -251,6 +259,9 @@ def _manifest_row(
         row["created"] = created
     if native_id.startswith("qwen3.7-"):
         row["context_length"] = 1_048_576
+    if native_id == "qwen4-35b-a3b":
+        row.update(context_length=1_000_000, max_output_tokens=131_072,
+                   input_modalities=["text", "image"], output_modalities=["text"])
     if native_id.startswith("qwen3.7-flash"):
         row["input_modalities"] = ["text", "image"]
         row["output_modalities"] = ["text"]
@@ -284,7 +295,7 @@ def fetch() -> ProviderPricingResult:
         follow_redirects=True,
         transport=transport,
     ) as client:
-        response = client.get(URL, headers=headers)
+        response = catalog_get(client, URL, headers=headers)
         response.raise_for_status()
         payload = response.json()
 
@@ -392,6 +403,11 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
             row["upstream_id"] = discovered["upstream_id"]
             if "created" in discovered:
                 row["created"] = discovered["created"]
+        if model_id in ALIBABA_IMAGES and discovered["upstream_id"] == ALIBABA_IMAGES[model_id][0]:
+            row.update(model_type="image", endpoints=["images"], input_modalities=["text"],
+                       output_modalities=["image"], supported_features=["image-generation"],
+                       fixed_output_price_microdollars={"1k": ALIBABA_IMAGES[model_id][1]},
+                       input_token_price_per_m=0, output_token_price_per_m=0)
         price = result.prices.get(model_id)
         if price is not None:
             _apply_price(row, price)
@@ -401,7 +417,8 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
     refreshed_rows = reconcile_manifest_tombstones(
         rows,
         present_rows,
-        priced_ids=set(result.prices),
+        priced_ids=set(result.prices) | {mid for mid in ALIBABA_IMAGES if mid in present_rows
+                                         and present_rows[mid].get("upstream_id") == ALIBABA_IMAGES[mid][0]},
         source=result.source,
     )
     guarded = guard_manifest_prune(rows, refreshed_rows, provider_slug=SLUG)

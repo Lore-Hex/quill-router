@@ -60,6 +60,35 @@ MIN_REMOVED_MODELS_FOR_MASS_REMOVAL = 10
 # route, dimension, old value, or new value still fails closed.
 APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
     {
+        # 2026-12-09: api.deepinfra.com/models/list and
+        # deepinfra.com/inclusionAI/LingSante-3.1-air-VL agree: $0.12 input,
+        # $0.36 output, $0.024 cached per million. Only the manifest has cache.
+        ("inclusionai/lingsante-3.1-air-vl [deepinfra:deepinfra/fp4:inclusionAI/LingSante-3.1-air-VL]",
+         "prompt", Decimal("6E-8"), Decimal("1.2E-7")),
+        ("inclusionai/lingsante-3.1-air-vl [deepinfra:deepinfra/fp4:inclusionAI/LingSante-3.1-air-VL]",
+         "completion", Decimal("1.8E-7"), Decimal("3.6E-7")),
+        ("inclusionai/lingsante-3.1-air-vl [deepinfra:deepinfra:inclusionAI/LingSante-3.1-air-VL]",
+         "prompt", Decimal("6E-8"), Decimal("1.2E-7")),
+        ("inclusionai/lingsante-3.1-air-vl [deepinfra:deepinfra:inclusionAI/LingSante-3.1-air-VL]",
+         "completion", Decimal("1.8E-7"), Decimal("3.6E-7")),
+        ("inclusionai/lingsante-3.1-air-vl [deepinfra:deepinfra:inclusionAI/LingSante-3.1-air-VL] cached-input",
+         "prompt", Decimal("1.2E-8"), Decimal("2.4E-8")),
+        # 2026-12-05: Novita's /openai/v1/models agrees with novita.ai/pricing
+        # on HY4 Flash ($0.07 input / $0.281 output / $0.003 cached per M).
+        ("tencent/hy4-flash [novita:novita:tencent/hy4-flash]",
+         "prompt", Decimal("3.5E-8"), Decimal("7E-8")),
+        ("tencent/hy4-flash [novita:novita:tencent/hy4-flash]",
+         "completion", Decimal("1.405E-7"), Decimal("2.81E-7")),
+        ("tencent/hy4-flash [novita:novita:tencent/hy4-flash] cached-input",
+         "prompt", Decimal("1.5E-9"), Decimal("3E-9")),
+        # Makora's authenticated inference.makora.com/v1/models: only the
+        # MiMo V2.6 Flash RL cache-read price crossed the threshold ($0.008/M).
+        ("xiaomi/mimo-v2.6-flash-rl [makora:makora:XiaomiMiMo/MiMo-V2.6-Flash-RL] cached-input",
+         "prompt", Decimal("4E-9"), Decimal("8E-9")),
+        # 2026-12-06: Makora /v1/models confirms Qwen4-35B-A3B cache reads
+        # at $0.006/M (was $0.003/M); ordinary input and output did not change.
+        ("qwen/qwen4-35b-a3b [makora:makora:Qwen/Qwen4-35B-A3B] cached-input",
+         "prompt", Decimal("3E-9"), Decimal("6E-9")),
         # Zro's public price table https://zro.moonmath.ai/docs/models and
         # https://zro.moonmath.ai/docs/models/abyss1, verified 2026-11-16:
         # Abyss 1 (the uncensored DeepSeek V4.1 Flash) is now billed at V4.1
@@ -180,7 +209,28 @@ APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
             Decimal("0.00000027"),
             Decimal("0.0000027"),
         ),
+        # TokenHub DescribeModelList and the Singapore console agree (2026-12-02):
+        # $0.10/M cache read; the public table still shows $0.05/M.
+        (
+            "stepfun/step-5-preview [tencent:tencent:step-5-preview] cached-input",
+            "prompt", Decimal("0.00000005"), Decimal("0.00000010"),
+        ),
         # Featherless's authenticated GET https://api.featherless.ai/v1/models,
+        # 2026-12-05 authenticated per-model details: these six continuing
+        # input/output rates were individually approved. No cache or tier change.
+        ("deepseek/deepseek-v3.2 [featherless:featherless:deepseek-ai/DeepSeek-V3.2]",
+         "prompt", Decimal("2.64e-7"), Decimal("9e-7")),
+        ("deepseek/deepseek-v3.2 [featherless:featherless:deepseek-ai/DeepSeek-V3.2]",
+         "completion", Decimal("4.1e-7"), Decimal("1.6e-6")),
+        ("xiaomi/mimo-v2.6-flash-mopd [featherless:featherless:XiaomiMiMo/MiMo-V2.6-Flash-MOPD]",
+         "prompt", Decimal("1.5e-7"), Decimal("5e-7")),
+        ("xiaomi/mimo-v2.6-flash-mopd [featherless:featherless:XiaomiMiMo/MiMo-V2.6-Flash-MOPD]",
+         "completion", Decimal("4.2e-7"), Decimal("1e-6")),
+        ("xiaomi/mimo-v2.6-flash-rl [featherless:featherless:XiaomiMiMo/MiMo-V2.6-Flash-RL]",
+         "prompt", Decimal("1.078e-7"), Decimal("2.5e-7")),
+        ("xiaomi/mimo-v2.6-flash-rl [featherless:featherless:XiaomiMiMo/MiMo-V2.6-Flash-RL]",
+         "completion", Decimal("2.8e-7"), Decimal("8e-7")),
+        # Prior, independently verified exception:
         # verified 2026-10-11: XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B reports
         # prompt=0.0000004312 and completion=0.00000112 USD/token (4x), with
         # model_class=qwen3_5-9b. Its docs describe niche-model multipliers:
@@ -847,6 +897,44 @@ APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
             "[wafer:wafer:DeepSeek-V4.1-Flash-1017] cached-input",
             "prompt", Decimal("3E-9"), Decimal("8E-9"),
         ),
+        # Makora's authenticated GET https://inference.makora.com/v1/models,
+        # the account's billable prices, as read by the 2026-11-28 01:12Z
+        # refresh, and OpenRouter's public listing of Makora's endpoints
+        # (GET https://openrouter.ai/api/v1/models/<model>/endpoints, provider
+        # "Makora"), verified 2026-11-28 03:40Z. The two agree on every value:
+        # Kimi K3 is $1.00 input and $0.50 cache read per M (was $0.36 and
+        # $0.16); GLM 5.3 is $1.50 input and $0.26 cache read (was $0.18 and
+        # $0.125); Gemma 4 26B A4B output is $0.28 (was $0.10). Makora's other
+        # prices moved under 2x. Until these were approved the refresh kept
+        # Makora's 2026-11-05 manifest, which also kept its new models out.
+        (
+            "moonshotai/kimi-k3 [makora:makora:moonshotai/kimi-k3]",
+            "prompt", Decimal("3.6E-7"), Decimal("0.000001"),
+        ),
+        (
+            "moonshotai/kimi-k3 [makora:makora:moonshotai/Kimi-K3]",
+            "prompt", Decimal("3.6E-7"), Decimal("0.000001"),
+        ),
+        (
+            "moonshotai/kimi-k3 [makora:makora:moonshotai/Kimi-K3] cached-input",
+            "prompt", Decimal("1.6E-7"), Decimal("5E-7"),
+        ),
+        (
+            "z-ai/glm-5.3 [makora:makora:z-ai/glm-5.3]",
+            "prompt", Decimal("1.8E-7"), Decimal("0.0000015"),
+        ),
+        (
+            "z-ai/glm-5.3 [makora:makora:zai-org/GLM-5.3]",
+            "prompt", Decimal("1.8E-7"), Decimal("0.0000015"),
+        ),
+        (
+            "z-ai/glm-5.3 [makora:makora:zai-org/GLM-5.3] cached-input",
+            "prompt", Decimal("1.25E-7"), Decimal("2.6E-7"),
+        ),
+        (
+            "google/gemma-4-26b-a4b-it [makora:makora:google/gemma-4-26B-A4B]",
+            "completion", Decimal("1E-7"), Decimal("2.8E-7"),
+        ),
     }
 )
 
@@ -1039,13 +1127,18 @@ def _load_provider_manifests(directory: Path) -> dict[str, dict[str, str]]:
         provider = raw.get("provider")
         if not isinstance(provider, str) or not provider:
             raise ValueError(f"provider manifest has no provider slug: {path}")
-        if provider != path.stem:
+        toolcall_feed = path.name == "scaledown_toolcall.json"
+        if provider != ("scaledown" if toolcall_feed else path.stem):
             raise ValueError(
                 f"provider manifest slug {provider!r} does not match {path.name}"
             )
         rows = raw.get("models")
         if not isinstance(rows, list):
             raise ValueError(f"provider manifest has no models list: {path}")
+        if toolcall_feed and not (len(rows) == 1 and isinstance(rows[0], dict)
+                                  and rows[0].get("id") == "scaledown/toolcall"
+                                  and rows[0].get("upstream_id") == "toolcall"):
+            raise ValueError(f"{path}: expected exactly the native ScaleDown Toolcall row")
 
         scale = _manifest_scale(raw, path)
 

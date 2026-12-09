@@ -9,7 +9,7 @@
   </div>
 
   <div class="seo-evidence-stats" aria-label="Current TrustedRouter catalog facts">
-    <div><strong>600+ models</strong><span>public catalog</span></div>
+    <div><strong>{{ public_catalog_claim() }}</strong><span>public catalog</span></div>
     <div><strong>100+ providers</strong><span>catalog coverage</span></div>
     <div><strong>{{ catalog_evidence.zdr_route_count }}</strong><span>ZDR routes</span></div>
     <div><strong>{{ catalog_evidence.e2e_route_count }}</strong><span>provider E2EE routes</span></div>
@@ -46,7 +46,7 @@
           <td>{{ model.prompt_price }}</td>
           <td>{{ model.completion_price }}</td>
           <td>
-            {% if model.has_confidential %}<span class="pill good">Confidential + ZDR</span>{% elif model.has_zdr %}<span class="pill good">ZDR</span>{% elif model.has_e2e %}<span class="pill">Provider E2EE</span>{% else %}<span class="pill">varies</span>{% endif %}
+            {% if model.has_confidential %}<span class="pill good">Verified</span>{% elif model.has_zdr %}<span class="pill good">ZDR</span>{% elif model.has_e2e %}<span class="pill">Provider E2EE</span>{% else %}<span class="pill">varies</span>{% endif %}
             {% if model.benchmark_count %}<a class="table-note" href="{{ model.detail_href }}/benchmarks">{{ model.benchmark_count }} cited scores</a>{% endif %}
           </td>
           {% if not compact_catalog_evidence %}<td>

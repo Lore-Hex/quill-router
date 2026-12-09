@@ -93,11 +93,21 @@ def test_modern_layout_matches_standard_and_resolution_tariffs():
     assert byteplus.video_resolution_prices(MODERN_MD) == byteplus.video_resolution_prices(MD)
 
 
+def test_wrapped_tariff_cells_preserve_rates_and_video_resolutions():
+    wrapped = MODERN_MD
+    for cell in ("Input", "Cached input", "Cache storage", "Output", "$0.50", "$3.00",
+                 "Online inference", "480p and 720p", "1080p", "$10.70", "Not supported"):
+        wrapped = wrapped.replace(f"|{cell} |", f"|<br>{cell}<br> |")
+    assert byteplus.parse_prices(wrapped) == byteplus.parse_prices(MODERN_MD)
+    assert byteplus.video_resolution_prices(wrapped) == byteplus.video_resolution_prices(MODERN_MD)
+
+
 @pytest.mark.parametrize("old,new", [
     ("USD per million tokens", "USD per thousand tokens"),
     ("**Standard**\n|Provider", "**Other**\n|Provider"),
     ("|Input |Cached input |Cache storage |Output |", "|Input |Output |Cache storage |Cached input |"),
     ("|$0.50 |$0.10", "|$0.50 or $0.25 |$0.10"),
+    ("|$0.50 |$0.10", "|<br>$0.50<br>$0.25<br> |$0.10"),
     ("|$0.50 |$0.10", "|EUR0.50 |$0.10"),
     ("|(128, 256]", "|Unknown tier"),
     ("**Input without video**\n|Model", "**Other input**\n|Model"),
@@ -147,6 +157,25 @@ def catalog():
 def html(md=MD):
     data = {"loaderData": {"(lang)/docs/(libcode)/(doccode$)/page": {"curDoc": {"MDContent": md}}}}
     return '<script>window._ROUTER_DATA=' + json.dumps(data) + ';</script>'
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_seed_turbo_dated_standard_tariff(conflict):
+    native = "dola-seed-2-1-turbo-260628"
+    model_id = byteplus.canonical_model_id(native)
+    original = "|ByteDance |`dola-seed-2-1-turbo` |[0, 256] |$0.5 |$0.1 |$0.0083 |$2.5 |"
+    dated = original.replace("turbo`", "turbo-260628`")
+    md = MODERN_MD.replace(original, dated + ("\n" + original.replace("$2.5", "$1.25") if conflict else ""))
+    prices, rows = byteplus.discover(catalog(), md)
+    if conflict:
+        assert model_id not in prices
+        assert rows[model_id]["routable_reason"] == "conflicting-standard-price"
+        assert byteplus.canonical_model_id("seed-2-0-pro-260328") in prices
+    else:
+        tier = prices[model_id].tiers[0]
+        assert (tier.prompt_micro_per_m, tier.prompt_cached_micro_per_m, tier.completion_micro_per_m) == (
+            500_000, 100_000, 2_500_000,
+        )
 
 
 def test_exact_standard_context_cache_and_video_tariffs():

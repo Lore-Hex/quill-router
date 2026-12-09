@@ -12,7 +12,7 @@
 {%- endmacro %}
 
 {% macro positive_badges(row) -%}
-{% if row.confidential or row.zdr %}<span class="md-badges">{% if row.confidential %}<span class="md-badge md-badge-confidential" data-privacy="confidential" title="Verified provider confidential compute, end-to-end encryption (E2EE), and explicit zero data retention (ZDR).">Confidential</span>{% endif %}{% if row.zdr %}<span class="md-badge md-badge-zdr" data-privacy="zdr" title="Zero data retention is a provider retention commitment, separate from confidential compute.">Zero retention</span>{% endif %}</span>{% endif %}
+{% if row.confidential or row.zdr %}<span class="md-badges">{% if row.confidential %}<span class="md-badge md-badge-confidential" data-privacy="confidential" title="Verified provider confidential compute, end-to-end encryption (E2EE), and explicit zero data retention (ZDR).">Verified</span>{% endif %}{% if row.zdr %}<span class="md-badge md-badge-zdr" data-privacy="zdr" title="Zero data retention is a provider retention commitment, separate from confidential compute.">Zero retention</span>{% endif %}</span>{% endif %}
 {%- endmacro %}
 
 {% block hero %}
@@ -28,6 +28,9 @@
   {% else %}
   <p class="md-lead">{{ page.sentence }}</p>
   {% endif %}
+  {% if model_search_aliases %}
+  <p class="md-note">Looking for an uncensored model? Compare {{ name }} with other <a href="/uncensored-ai-models">uncensored and abliterated models</a> by provider, context window and token price.</p>
+  {% endif %}
   {% if model.id == 'abliteration/abliterated-model-large-flash' %}
   <p class="md-note"><strong>What is Abliterated Large Flash?</strong> Abliteration's chat model is available through the OpenAI-compatible API with the exact ID <code>abliteration/abliterated-model-large-flash</code>. Evaluate it for document analysis, drafting and analyst-assisted security reviews using your own representative tasks; the model name alone does not establish accuracy or a DeepSeek base model.</p>
   <p class="md-note">Check the current context limit, supported features and provider retention policy below, then compare <a href="/models/abliteration/abliterated-model-large-flash/performance">measured Large Flash latency and availability</a>. Looking for the separate dealignai checkpoint served by Maple? See <a href="/abliterated-deepseek">abliterated DeepSeek for cyberdefense</a>.</p>
@@ -36,12 +39,12 @@
   <p class="md-note"><strong>Abliterated DeepSeek.</strong> A separate checkpoint by dealignai, not stock DeepSeek or a system-prompt wrapper. <a href="/abliterated-deepseek">Explore uncensored DeepSeek cyberdefense prompts and the Confidential API</a>.</p>
   {% endif %}
   {% if model.id in ['deepseek/deepseek-v4-1-flash-1017-uncensored', 'deepseek/deepseek-v4-1-flash-uncensored', 'dealignai/deepseek-v4.1-flash-1017-uncensored-fp8'] %}
-  <p class="md-note"><strong>Uncensored DeepSeek for cyberdefense.</strong> <a href="/abliterated-deepseek">Read the abliterated DeepSeek guide for SOC triage, incident response and evaluation prompts</a>. The guide's Maple example uses its own model ID and qualified Confidential route. Check this page's providers and capabilities before choosing a route; similar names do not establish identical weights or privacy guarantees.</p>
+  <p class="md-note"><strong>Uncensored DeepSeek for cyberdefense.</strong> <a href="/abliterated-deepseek">Read the abliterated DeepSeek guide for SOC triage, incident response and evaluation prompts</a>. The guide's Maple example uses its own model ID and qualified Verified route. Check this page's providers and capabilities before choosing a route; similar names do not establish identical weights or privacy guarantees.</p>
   {% endif %}
   {% if model.id == 'trustedrouter/trusted' %}
   <p class="md-note"><strong>Trusted.</strong> Confidential inference only through operators selected by TrustedRouter for operator physical security and reliability history. Every fallback remains in this tier. Also available as <code>nyte/trusted</code>. <a href="/docs#trusted-tier">API and qualification details</a></p>
   {% endif %}
-  {% if model.id == 'deepseek/deepseek-v4-1-flash-uncensored' %}
+  {% if model.id in ['deepseek/deepseek-v4-1-flash-uncensored', 'deepseek/deepseek-v4-1-flash-1017-uncensored'] %}
   <div id="first-request">
     <p>Model ID <code>{{ model.id }}</code></p>
     {% set first_curl %}curl {{ api_base_url }}/chat/completions \
@@ -438,6 +441,7 @@ print(response.choices[0].message.content)
 <div class="md-section md-legacy">{% include "public/_maple_api.html" %}</div>
 {% endif %}
 
+{% include "public/_history_comparison_links.html" %}
 {% if model.documentation %}
 <section class="md-section" aria-labelledby="model-usage-heading">
   <div class="md-eyebrow">Usage</div>
@@ -454,6 +458,27 @@ print(response.choices[0].message.content)
 </section>
 {% endif %}
 
+{% if model.id in ('amazon/ergo', 'z-ai/glm-5.4') %}
+<section class="panel" aria-labelledby="model-guides-heading">
+  <div class="panel-head"><h2 id="model-guides-heading">Guides for {{ name }}</h2></div>
+  <div class="panel-body">
+    <ul>
+      <li><a href="/notes/amazon-ergo-vs-glm-5-4">Amazon Ergo vs GLM 5.4 for coding</a></li>
+      <li><a href="/notes/amazon-ergo-api-quickstart">Amazon Ergo API quickstart</a></li>
+      <li><a href="/notes/glm-5-4-api-quickstart">GLM 5.4 API quickstart</a></li>
+      <li><a href="/notes/ergo-glm-5-4-token-pricing">Worked token pricing examples</a></li>
+      <li><a href="/notes/amazon-ergo-bedrock-or-self-host">Ergo on Bedrock, via an API or self-hosted</a></li>
+      <li><a href="/notes/glm-5-4-vision-ui-testing">UI screenshot testing with GLM 5.4</a></li>
+      <li><a href="/notes/glm-5-4-amazon-ergo-million-token-context">Test both million-token context windows</a></li>
+      {% if model.id == 'amazon/ergo' %}
+      <li><a href="/notes/amazon-ergo-maple-private-inference">Call Ergo on Maple’s confidential route</a> · <a href="https://maple.ai/blog/amazon-ergo-guide">Maple’s Amazon Ergo guide</a></li>
+      <li><a href="/notes/amazon-ergo-code-review">Review a pagination bug with Ergo</a></li>
+      <li><a href="/notes/amazon-ergo-release-notes">Draft customer release notes with Ergo</a></li>
+      {% endif %}
+    </ul>
+  </div>
+</section>
+{% endif %}
 {% endblock %}
 
 {% block faq %}

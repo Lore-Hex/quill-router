@@ -34,6 +34,7 @@ def _auth_styles_version() -> str:
     static_dir = Path(__file__).parent / "static"
     # Every asset auth/_base.html versions with this fingerprint.
     sheets = [
+        "fonts/pelikan.css",
         "tokens.css",
         "brand.css",
         "auth.css",
@@ -132,9 +133,10 @@ def _env() -> Environment:
     # requests, so it must read the per-request ContextVar at render time.
     env.globals["csp_nonce"] = current_csp_nonce
     # Shared header (public/_nav.html): live catalog size and lab icons.
-    from trusted_router.homepage import live_model_count, publisher_icons
+    from trusted_router.homepage import live_model_count, public_catalog_claim, publisher_icons
 
     env.globals["live_model_count"] = live_model_count
+    env.globals["public_catalog_claim"] = public_catalog_claim
     env.globals["publisher_icons"] = publisher_icons
     env.globals["auth_styles_version"] = _auth_styles_version
     from trusted_router.brand_theme import brand_og_alt, brand_og_image, brand_theme

@@ -16,7 +16,17 @@ from bs4 import BeautifulSoup, Tag
 
 from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_html
 from scripts.pricing.manifest import write_discovered_chat_manifest
-from trusted_router.provider_contracts import MAPLE_MODEL_ID, MAPLE_NATIVE_ID
+from trusted_router.provider_contracts import (
+    MAPLE_ERGO_MODEL_ID,
+    MAPLE_ERGO_NATIVE_ID,
+    MAPLE_INKLING_MODEL_ID,
+    MAPLE_INKLING_NATIVE_ID,
+    MAPLE_MODEL_ID,
+    MAPLE_NATIVE_ID,
+    maple_gateway_regions,
+    maple_managed_endpoint,
+)
+from trusted_router.provider_manifest_policy import UNSERVED_ROUTE_HOLD_REASON
 
 SLUG = "maple"
 PRICING_URL = "https://maple.ai/pricing"
@@ -30,6 +40,7 @@ MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/p
 MANIFEST_STALE_FALLBACK = True
 INCLUDE_IN_PRICE_INDEX = True
 _CHAT_MODELS = {
+    MAPLE_ERGO_NATIVE_ID: (MAPLE_ERGO_MODEL_ID, "Amazon Ergo"),
     NATIVE_ID: (MODEL_ID, DISPLAY_NAME),
     "glm-5-3-flash": ("z-ai/glm-5.3-flash", "GLM-5.3 Flash"),
     "glm-5-3": ("z-ai/glm-5.3", "GLM 5.3"),
@@ -44,6 +55,7 @@ _CHAT_MODELS = {
     # stock Thinking Machines weights. Held like every row but the qualified
     # workload above.
     "inkling-2-small": ("thinkingmachines/inkling-2-small", "Inkling 2 Small"),
+    MAPLE_INKLING_NATIVE_ID: (MAPLE_INKLING_MODEL_ID, "Inkling 2 Small Uncensored"),
 }
 UPSTREAM_ID_MAP = {canonical: native for native, (canonical, _) in _CHAT_MODELS.items()}
 # Release only after the matching measured gateway image passes every cloud.
@@ -60,7 +72,7 @@ _USD_PER_M_UNIT_PHRASES = (
 _UNIT_SCOPE_STOP = frozenset({"section", "article", "main", "body", "[document]"})
 _PRICE_HEADERS = frozenset({"model", "input", "cached input", "output"})
 _PRICE_CELL = "{price}"
-# Reviewed 2026-11-19: the visible text of the section that holds the price
+# Reviewed 2026-12-04: the visible text of the section that holds the price
 # table (section#prices), whitespace-normalized, with each price cell's value
 # replaced by {price}. Its lead and caption state USD per one million tokens.
 # Any other text change in that section (a unit, footnote, qualifier, new row
@@ -78,7 +90,9 @@ _REVIEWED_PRICING_SECTION = " ".join((
         for model in (
             "DeepSeek V4.1 Flash",
             "DeepSeek V4.1 Flash Uncensored",
+            "Amazon Ergo",
             "Inkling 2 Small",
+            "Inkling 2 Small Uncensored",
             "GLM-5.3 Flash",
             "GLM 5.3",
             "Kimi K3.1 Pro",
@@ -257,12 +271,16 @@ def parse_catalog(html: str) -> dict[str, dict[str, Any]]:
                 "routable_reason": "attested-enclave-qualification-pending",
             }
             # Vendor capabilities are not proof of TR's encrypted adapter or
-            # downstream privacy. Existing qualified scope remains text-only.
-            if native == NATIVE_ID:
+            # downstream privacy. Advertise only the measured adapter's scope.
+            if maple_managed_endpoint(canonical, native, "Credits") and maple_gateway_regions(canonical):
                 row["routable"] = canonical not in _PENDING_ENCLAVE_MODELS
                 row.pop("routable_reason")
                 if not row["routable"]:
                     row["routable_reason"] = "attested-enclave-rollout-pending"
+                if native == MAPLE_ERGO_NATIVE_ID:
+                    tools = values.get("tool calls")
+                    row["supports_tools"] = bool(row["routable"] and tools and tools.get_text(strip=True) == "Yes")
+                    row["supported_parameters"] = ["tools", "tool_choice"] if row["supports_tools"] else []
             else:
                 flags: dict[str, bool] = {}
                 for field in ("thinking", "image input", "tool calls"):
@@ -315,6 +333,10 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         for row in json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))["models"]:
             if row.get("routable") is False and row.get("routable_reason") == "provider-canary-failed":
                 holds[row["id"]] = "provider-canary-failed"
+            elif (row.get("routable") is False and row.get("routable_reason") == UNSERVED_ROUTE_HOLD_REASON
+                  and _DISCOVERED.get(row["id"], {}).get("routable") is True):
+                # Only the route-health hold workflow may lift this hold.
+                holds[row["id"]] = UNSERVED_ROUTE_HOLD_REASON
     return write_discovered_chat_manifest(
         result, manifest_path=MANIFEST_PATH, discovered_rows=_DISCOVERED,
         source_url=MODEL_DOCS_URL, pricing_source_url=PRICING_URL,

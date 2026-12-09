@@ -25,9 +25,9 @@
         "prompt_caching"
       ],
       "routable": true,
-      "input_token_price_per_m": 250000,
-      "output_token_price_per_m": 300000,
-      "cached_input_token_price_per_m": 60000,
+      "input_token_price_per_m": 125000,
+      "output_token_price_per_m": 150000,
+      "cached_input_token_price_per_m": 30000,
       "limits_source": "api"
     },
     {
@@ -612,9 +612,9 @@
         "prompt_caching"
       ],
       "routable": true,
-      "input_token_price_per_m": 1400000,
-      "output_token_price_per_m": 4400000,
-      "cached_input_token_price_per_m": 260000,
+      "input_token_price_per_m": 700000,
+      "output_token_price_per_m": 2200000,
+      "cached_input_token_price_per_m": 130000,
       "limits_source": "api"
     },
     {
@@ -642,9 +642,9 @@
         "prompt_caching"
       ],
       "routable": true,
-      "input_token_price_per_m": 200000,
-      "output_token_price_per_m": 500000,
-      "cached_input_token_price_per_m": 50000,
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 250000,
+      "cached_input_token_price_per_m": 25000,
       "limits_source": "api"
     },
     {
@@ -741,9 +741,9 @@
         "prompt_caching"
       ],
       "routable": true,
-      "input_token_price_per_m": 330000,
-      "output_token_price_per_m": 1300000,
-      "cached_input_token_price_per_m": 33000,
+      "input_token_price_per_m": 165000,
+      "output_token_price_per_m": 650000,
+      "cached_input_token_price_per_m": 16500,
       "limits_source": "api"
     },
     {
@@ -763,7 +763,7 @@
       "id": "meta-llama/llama-3.3-70b-instruct",
       "upstream_id": "meta-llama/llama-3.3-70b-instruct",
       "routable": false,
-      "routable_reason": "upstream-model-alias"
+      "routable_reason": "provider-unpublished"
     },
     {
       "display_name": "MiniMax M3.1 Flash",
@@ -820,9 +820,9 @@
         "prompt_caching"
       ],
       "routable": true,
-      "input_token_price_per_m": 2000000,
-      "output_token_price_per_m": 10000000,
-      "cached_input_token_price_per_m": 200000,
+      "input_token_price_per_m": 1000000,
+      "output_token_price_per_m": 5000000,
+      "cached_input_token_price_per_m": 100000,
       "limits_source": "api"
     },
     {
@@ -885,7 +885,7 @@
   ],
   "source": "https://api.lyceum.technology/openai/v1/models",
   "pricing_source": "https://api.lyceum.technology/openai/v1/models",
-  "generated_at": "2026-11-27T13:06:32Z",
+  "generated_at": "2026-12-08T03:14:46Z",
   "price_scale": "microdollars_per_million",
   "model_count": 36
 }

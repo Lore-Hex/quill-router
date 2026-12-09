@@ -20,9 +20,9 @@
 {% block hero %}
 <section class="models-page-hero">
   <div>
-    <div class="kicker">Public catalog · 600+ models · 100+ providers</div>
+    <div class="kicker">Public catalog · {{ public_catalog_claim() }} · 100+ providers</div>
     <h1>Find the right model.</h1>
-    <p class="models-hero-lead">600+ models, searchable by name, family, or provider. Compare input and output prices, inspect cached-input rates, and open every provider route without leaving the page.</p>
+    <p class="models-hero-lead">{% if direct_model_count and routing_model_count %}The API lists {{ direct_model_count }} direct models and {{ routing_model_count }} routers. {% endif %}Search by name, family, or provider. Compare input, cached input, and output prices across routes.</p>
     <div class="models-page-hero-cta">
       <button class="btn primary" type="button" data-action="open-signin" data-signin-mode="signup">Start building</button>
       {% from "_free_tokens.html" import free_tokens_line %}<p class="cta-note hero-free-note">{{ free_tokens_line() }}</p>
@@ -32,7 +32,7 @@
 </section>
 {% endblock %}
 {% block body %}
-{% set privacy_badge_label = {'trusted': 'Trusted', 'confidential': 'Confidential', 'zdr': 'ZDR'} %}
+{% set privacy_badge_label = {'trusted': 'Trusted', 'confidential': 'Verified', 'zdr': 'ZDR'} %}
 <section class="model-explorer models-table-explorer" data-model-explorer data-page-size="{{ initial_page_size }}" data-active-kind="all" data-initial-filter="{{ active_filter }}">
   <div class="models-kind-tabs" role="toolbar" aria-label="What the model makes" data-model-kind-row>
     <a href="/models" data-model-kind-tab="all" aria-current="page">All <span class="models-kind-n" data-kind-count="all"></span></a>
@@ -127,7 +127,7 @@
   <div class="models-sheet-dim" data-filter-sheet-dim hidden></div>
 
   <div class="models-status">
-    <p class="models-kind-count"><span data-model-result-count role="status">600+ models</span></p>
+    <p class="models-kind-count"><span data-model-result-count role="status">{{ public_catalog_claim() }}</span></p>
     <button class="model-clear-button" type="button" data-model-clear hidden>Clear filters</button>
   </div>
 
@@ -188,7 +188,7 @@
           {%- endif %}
         </td>
         <td class="models-cell-origin" data-col="origin" data-label="Origin">{% if model.origin_country %}<span title="{{ model.origin_lab }}">{{ model.origin_country }}</span>{% else %}<span title="Origin not recorded">—</span>{% endif %}</td>
-        <td class="models-cell-privacy" data-col="privacy" data-label="Privacy">{% if model.privacy_level != 'open' %}<span class="models-badge models-badge-{{ model.privacy_level }}" data-privacy="{{ model.privacy_level }}" title="{{ {'trusted': 'Confidential inference from an operator selected by TrustedRouter for operator physical security and reliability history.', 'confidential': 'Verified provider confidential compute, end-to-end encryption (E2EE), and explicit zero data retention (ZDR).', 'zdr': 'Zero data retention is a provider retention commitment, separate from confidential compute.'}[model.privacy_level] }}">{{ privacy_badge_label[model.privacy_level] }}</span>{% endif %}</td>
+        <td class="models-cell-privacy" data-col="privacy" data-label="Privacy">{% if model.privacy_level != 'open' %}<span class="models-badge models-badge-{{ model.privacy_level }}" data-privacy="{{ model.privacy_level }}" title="{{ {'trusted': 'Verified route from an operator selected by TrustedRouter for operator physical security and reliability history.', 'confidential': 'Attested provider compute, end-to-end encryption (E2EE), and explicit zero data retention (ZDR).', 'zdr': 'Zero data retention is a provider retention commitment, separate from confidential compute.'}[model.privacy_level] }}">{{ privacy_badge_label[model.privacy_level] }}</span>{% endif %}</td>
         <td class="models-num" data-col="providers" data-label="Providers">{% if model.endpoints_url %}{{ model.provider_count }}{% else %}<a class="models-routes-link" href="{{ model.detail_href }}">Details</a>{% endif %}</td>
         <td class="models-num" data-col="in" data-label="Input"{% if not (is_media and model.media_price) and model.input_price_short and not model.speech and not model.transcription %} data-card-label="Input /1M"{% endif %}>{% if is_media and model.media_price %}{% if model.media_price_from %}<small>from</small> {% endif %}{{ model.media_price }}{% elif model.input_price_short and not model.speech and not model.transcription %}<span class="models-price">{{ model.input_price_short }}</span><span class="models-unit">/ 1M tokens</span>{% else %}{{ from_price(model.prompt_price) }}{% endif %}</td>
         <td class="models-num" data-col="out" data-label="Output"{% if not (is_media and model.media_price) and model.output_price_short and not model.speech and not model.transcription %} data-card-label="Output /1M"{% endif %}>{% if is_media and model.media_price %}—{% elif model.output_price_short and not model.speech and not model.transcription %}<span class="models-price">{{ model.output_price_short }}</span><span class="models-unit">/ 1M tokens</span>{% else %}{{ from_price(model.completion_price) }}{% endif %}</td>
@@ -224,9 +224,10 @@
   <summary>For developers</summary>
   <div class="catalog-privacy-legend">
     <dl>
-      <div><dt>Trusted</dt><dd>Confidential routes from operators selected for operator physical security and reliability history.</dd></div>
-      <div><dt>Confidential</dt><dd>Verified provider compute + E2EE + explicit ZDR.</dd></div>
+      <div><dt>Trusted</dt><dd>Verified routes from operators selected for operator physical security and reliability history.</dd></div>
+      <div><dt>Verified</dt><dd>Attested provider compute, end-to-end encryption and explicit zero retention. Model identity and quantization are verified only when the route evidence identifies them.</dd></div>
       <div><dt>ZDR</dt><dd>Zero data retention.</dd></div>
+      <div><dt>Open</dt><dd>The provider's data policy applies. No zero-retention or verified-compute guarantee.</dd></div>
     </dl>
     <p>Labels describe available provider routes, not every route. <a href="/docs#trusted-tier">Privacy routing</a></p>
   </div>

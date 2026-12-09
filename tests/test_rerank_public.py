@@ -91,7 +91,10 @@ def test_public_visibility_keeps_provider_opt_in(client, monkeypatch):
     assert is_publicly_listed(model)
     assert client.get("/v1/rerank/models").json()["data"]
     monkeypatch.setitem(PROVIDERS, model.provider, replace(PROVIDERS[model.provider], supports_rerank=False))
-    assert client.get("/v1/rerank/models").json() == {"data": []}
+    remaining = {row["id"] for row in client.get("/v1/rerank/models").json()["data"]}
+    assert remaining == {m.id for m in MODELS.values() if m.supports_rerank
+                         and m.provider != model.provider and is_publicly_listed(m)}
+    assert model.id not in remaining
     assert not is_publicly_listed(model)
     assert not is_publicly_listed(model, include_internal=True)
     assert not is_publicly_listed(replace(model, provider="missing"))

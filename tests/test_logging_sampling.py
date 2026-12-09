@@ -11,11 +11,14 @@ ones: the success lines it is meant to sample must match it (so the checker
 is not vacuous), and no failure line, nor any line a log metric, alert or
 deploy gate reads, may match any exclusion. The evaluator below implements
 the part of the Logging query language these filters use; an exclusion that
-needs more of it fails to parse here rather than passing unchecked.
+needs more of it fails to parse here rather than passing unchecked. The same
+evaluator reads the exclude_logs rule the fast path nodes' startup script
+gives the Ops Agent, which drops the warnings one exclusion samples.
 """
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -327,6 +330,110 @@ def launcher(message: str) -> dict[str, Any]:
     }
 
 
+SERVICE_UNIT = "fastpath.service"
+COLLECTOR_UNIT = "google-cloud-ops-agent-opentelemetry-collector.service"
+
+
+def journal(message: str, unit: str = SERVICE_UNIT, severity: str = "INFO") -> dict[str, Any]:
+    """A fast path node's journal line as Cloud Logging stores it (fastpath_journal).
+
+    The node's agent (infra/fastpath_node_startup.sh.tftpl) moved the line's
+    _SYSTEMD_UNIT into labels.unit; a line parse_json could not parse keeps
+    its MESSAGE. journald records a unit's stdout at priority 6, INFO.
+    """
+    return {
+        "logName": PROJECT_LOGS + "fastpath_journal",
+        "resource": {"type": "gce_instance", "labels": {"instance_id": "1", "zone": "us-central1-a"}},
+        "labels": {"compute.googleapis.com/resource_name": "tr-fastpath-1", "unit": unit},
+        "jsonPayload": {"MESSAGE": message, "PRIORITY": "6", "_TRANSPORT": "stdout"},
+        "severity": severity,
+    }
+
+
+def collector(level: str, caller: str, message: str, fields: str = "{}", severity: str = "INFO") -> dict[str, Any]:
+    """A line of the agent's collector: its console log, tab separated."""
+    return journal(f"2001-02-03T04:05:06.789Z\t{level}\t{caller}\t{message}\t{fields}", COLLECTOR_UNIT, severity)
+
+
+PARSE_STATEMENT = (
+    'set(log.cache[\\"__parsed_json\\"], ParseJSON(log.body[\\"MESSAGE\\"])) '
+    'where (log.body != nil and log.body[\\"MESSAGE\\"] != nil)'
+)
+
+
+def parse_warning(error: str = "json: float unexpected end of JSON input", caller: str = "ottl@v1.4.1/parser.go:526",
+                  level: str = "warn", statement: str = PARSE_STATEMENT, severity: str = "INFO") -> dict[str, Any]:
+    """The collector's warning that a journal line's MESSAGE was not JSON."""
+    fields = (
+        '{"resource": {"service.name": "otelopscol"}, '
+        '"otelcol.component.id": "transform/logs_fastpath_logging_fastpath__journal_0", '
+        '"otelcol.component.kind": "processor", "otelcol.signal": "logs", '
+        f'"error": "{error}", "statement": "{statement}"}}'
+    )
+    return collector(level, caller, "failed to execute statement", fields, severity)
+
+
+def fastpath_alert(kind: str, subject: str) -> dict[str, Any]:
+    """An alert the service writes as JSON at err priority; parsed, its labels are the entry's."""
+    entry = journal("", severity="ERROR")
+    entry["labels"]["fastpath_alert"] = kind
+    entry["jsonPayload"] = {"message": f"{kind}: {subject}", "subject": subject, "PRIORITY": "3"}
+    return entry
+
+
+AGENT_WARNINGS = "sample_fastpath_agent_parse_warnings"
+OTHER_STATEMENT = '{"error": "expected string", "statement": "set(attributes[\\"unit\\"], body[\\"_SYSTEMD_UNIT\\"])"}'
+
+# The fast path journal's lines that the agent warning exclusion keeps, and
+# that the agent's own rule on a node created from today's startup script
+# ships (test_the_agent_drops_what_the_exclusion_samples_and_ships_the_rest).
+# The counts and times are made up.
+JOURNAL_KEPT = [
+    # The service's lines that are not JSON, each the cause of one warning.
+    journal("2001/02/03 04:05:06 fastpath edge policy: poll status=200 outcome=installed size=123"),
+    journal("2001/02/03 04:05:06 fastpath owner: acks=12 ack_avg_ms=3 publish_failures=0"),
+    # The warning's own text, from any other unit.
+    journal(parse_warning()["jsonPayload"]["MESSAGE"]),
+    journal(parse_warning()["jsonPayload"]["MESSAGE"], unit="google-guest-agent-manager.service"),
+    # The collector's errors: lines it dropped, a journal it stopped reading.
+    collector("error", "internal/queue_sender.go:57", "Exporting failed. Dropping data.",
+              '{"error": "rpc error: code = Unavailable"}'),
+    collector("error", "journald/input.go:102", "journalctl command exited", '{"error": "signal: terminated"}'),
+    # Its other warnings and its startup lines.
+    collector("warn", "builders/builders.go:40", '"metricstransform" alias is deprecated; use "metrics_transform" instead'),
+    collector("info", "adapter/receiver.go:52", "Starting stanza receiver"),
+    journal("        processors: [fastpath_json, fastpath_fields]", COLLECTOR_UNIT),
+    # Another processor's failed statement, and the parse's at other levels.
+    collector("warn", "ottl@v1.4.1/parser.go:526", "failed to execute statement", OTHER_STATEMENT),
+    parse_warning(level="error"),
+    parse_warning(level="info"),
+]
+
+# The fast path journal's lines that its alert policies, its log metric,
+# fastpathwatch and the runbooks read. The counts and times are made up.
+EDGE_REPORT_LINES = [
+    # fastpathwatch's edge report reads these (edgeFilter).
+    journal("2001/02/03 04:05:06 fastpath edge decide: answered=1 read_back=2 unavailable=3"),
+    journal("2001/02/03 04:05:06 fastpath edge decide shadow: snapshot=s1 policy=p1 agree_full=1 differ=0 "
+            "would_admit_python_refused=0 read_back=0"),
+    journal("2001/02/03 04:05:06 fastpath edge decide shadow: dropped=0 evictions=0 distinct_keys=1 "
+            "distinct_keys_since=981173106"),
+]
+EDGE_PASS_LINE = journal(
+    "2001/02/03 04:05:06 fastpath edge pass: seconds=60 passes=12 aborted=0 connection={} conn_wait={} slow=0")
+FLEET_AUDIT_LINE = journal("2001/02/03 04:05:06 fastpath fleet audit: due=3 audited=3 faults=0")
+JOURNAL_READ = [
+    fastpath_alert("gap", "lease l"),
+    fastpath_alert("edge_decide_unavailable", "authorization a"),
+    FLEET_AUDIT_LINE,
+    *EDGE_REPORT_LINES,
+    EDGE_PASS_LINE,
+    journal("2001/02/03 04:05:06 fastpath edge pass slow: status=200 aborted=false total_ms=1234"),
+    journal("2001/02/03 04:05:06 fastpath front door: published=12 publish_max_ms=34"),
+    journal("2001/02/03 04:05:06 gateway.provider_choice provider=p"),
+]
+
+
 GW = "INFO trusted_router.routes.internal.gateway "
 AID = "gwa-" + "0" * 32
 SETTLE = (f"{GW}settle timing authorization_id={AID} success=True origin=typed total_ms=41.2 auth_ms=3.1 "
@@ -389,6 +496,13 @@ SAMPLED = {
         site(308, "0.010s", backend=PUBLIC, enforcedSecurityPolicy=ARMOR_ACCEPT),
         site(404, "0.020s", backend=PUBLIC, enforcedSecurityPolicy=ARMOR_ACCEPT),
         site(404, "0.999s", backend=PUBLIC, enforcedSecurityPolicy=ARMOR_ACCEPT),
+    ],
+    AGENT_WARNINGS: [
+        parse_warning(),
+        # A node on an older agent, whose OTTL is another version.
+        parse_warning(caller="ottl@v0.162.0/parser.go:483"),
+        # A line that starts with a letter fails with another error.
+        parse_warning(error="invalid character 'M' looking for beginning of value"),
     ],
 }
 
@@ -468,6 +582,16 @@ KEPT = {
                  "admission_ms=1.0 lock_wait_ms=0.0 health=none health_ms=0.0 workspace_ms=0.4"),
         run_line("WARNING trusted_router.storage_gcp_authorize metric=key_usage_unbooked_total value=1"),
         run_line("WARNING trusted_router.services.settle_outbox_drain metric=gateway_hold_released_expired_total value=1"),
+        run_line("WARNING trusted_router.services.settle_outbox_drain "
+                 "metric=gateway_hold_released_expired_synthetic_total value=1"),
+        # infra/email_verification_alerts.tf
+        run_line("WARNING trusted_router.services.verification_send_guard email_verify.breaker_tripped "
+                 "threshold=5 window_seconds=3600 pause_seconds=3600"),
+        run_line("WARNING trusted_router.services.verification_send_guard email_verify.global_ceiling_reached "
+                 "limit=60 window_seconds=3600"),
+        run_line("WARNING trusted_router.routes.ses_notifications ses_feedback.received kind=bounce "
+                 "bounce_type=Permanent recipients=1 blocked=1 class=email_verification profile=unknown "
+                 "source=unknown medium=unknown campaign=unknown message_id=m feedback_id=f"),
         run_line("ERROR trusted_router.fastpath fastpath.heartbeat_divergence authorization_id=x"),
         run_line("ERROR trusted_router.fastpath fastpath.leased_reap_overdue count=1"),
         run_line("INFO trusted_router.routes.client_events client_observed.invisible_outage tenant=t"),
@@ -479,7 +603,10 @@ KEPT = {
         launcher("enclave.invoke_attempt provider=x outcome=fail "),
         launcher("enclave.stage_d_cap_reached streams=64"),
         launcher("settle_outbox.sweep dead=1 quarantined=0"),
+        # infra/fastpath_alerts.tf, fastpathwatch and the fast path runbooks.
+        *JOURNAL_READ,
     ],
+    "fast path journal: the agent's other lines and the service's": JOURNAL_KEPT,
     "public site and exchange site failures, slow calls and Armor matches": [
         site(403, "0.002s", "denied_by_security_policy", PUBLIC, enforcedSecurityPolicy=ARMOR_HOST_DENY),
         site(403, "0.030s"),
@@ -539,6 +666,7 @@ NEW_EXCLUSIONS = (
     "sample_tdx_quote_events",
     "sample_control_plane_access_successes",
     "sample_control_plane_routine_lines",
+    AGENT_WARNINGS,
 )
 HIGH_SEVERITY = [
     pytest.param({**entry, "severity": severity}, id=f"{name}-{i}-{severity}")
@@ -564,7 +692,7 @@ def test_no_exclusion_matches_an_otherwise_sampled_entry_at_warning_or_above(ent
 
 def test_the_new_exclusions_still_match_default_info_and_notice() -> None:
     for name in ("sample_edge_lb_request_successes", "sample_control_plane_access_successes",
-                 "sample_control_plane_routine_lines", STATIC_SITE):
+                 "sample_control_plane_routine_lines", STATIC_SITE, AGENT_WARNINGS):
         entry = SAMPLED[name][0]
         for severity in (None, "DEFAULT", "INFO", "NOTICE"):
             assert matches(_filter(name), {**entry, "severity": severity}), (name, severity)
@@ -699,6 +827,36 @@ def test_static_site_armor_guard_names_the_outcome_not_the_field() -> None:
         assert not matches(presence, entry), entry
 
 
+# Each guard of the agent warning exclusion, and entries that guard alone
+# keeps: with the guard taken out, each would be sampled.
+AGENT_WARNING_GUARDS = [
+    pytest.param(r"\n\s*AND labels\.unit=[^\n]+", [
+        journal(parse_warning()["jsonPayload"]["MESSAGE"]),
+        journal(parse_warning()["jsonPayload"]["MESSAGE"], unit="google-guest-agent-manager.service"),
+    ], id="unit"),
+    pytest.param(r"\n\s*AND severity<WARNING", [
+        parse_warning(severity="WARNING"),
+        parse_warning(severity="ERROR"),
+    ], id="severity"),
+    pytest.param(r"\n\s*AND jsonPayload\.MESSAGE=~[^\n]+", [
+        parse_warning(level="error"),
+        parse_warning(level="info"),
+    ], id="level-and-message"),
+    pytest.param(r'\n\s*AND jsonPayload\.MESSAGE:"ParseJSON\("', [
+        collector("warn", "ottl@v1.4.1/parser.go:526", "failed to execute statement", OTHER_STATEMENT),
+    ], id="statement"),
+]
+
+
+@pytest.mark.parametrize("pattern,entries", AGENT_WARNING_GUARDS)
+def test_each_agent_warning_guard_keeps_what_it_guards(pattern: str, entries: list[dict[str, Any]]) -> None:
+    f = _filter(AGENT_WARNINGS)
+    loose = _loosened(f, pattern)
+    for entry in entries:
+        assert not matches_either_way(f, entry), entry
+        assert matches_either_way(loose, entry), entry
+
+
 # --- The evaluator follows Cloud Logging's rules -------------------------------
 
 def test_evaluator_precedence_is_not_then_or_then_and() -> None:
@@ -775,6 +933,16 @@ GATEWAY_METRIC_ENTRIES = {
     "SETTLE_UNAVAILABLE_METRIC_NAME": run_line(
         "WARNING trusted_router.services.async_settle_handler async_settle.unavailable reason=finish_unconfirmed"
     ),
+    "POOL_ROUND_COMPLETED_METRIC_NAME": run_line(
+        'INFO:trusted_router.token_auction.tick_cli:auction_tick.report {"fence":{"outcome":"open"},"rounds":[{"outcome":"cleared"}]}',
+        "stderr",
+        service="trusted-router-pool-rounds",
+    ),
+    "POOL_LEDGER_FAILED_RUN_METRIC_NAME": run_line(
+        'ERROR:trusted_router.token_auction.tick_cli:auction_tick.report {"ledger":{"failed":1}}',
+        "stderr",
+        service="trusted-router-pool-rounds",
+    ),
 }
 
 
@@ -794,16 +962,189 @@ def test_no_exclusion_matches_a_line_a_gateway_alert_reads() -> None:
         for f in re.findall(r"^\s*filter: '([^']+)'", path.read_text(), re.M):
             if "textPayload" in f or "httpRequest" in f:
                 alerts[path.name] = f
-    entries = {
-        "billing-5xx.yaml": run_request(500, "0.4s", "https://x/internal/gateway/settle"),
-        "client-invisible-outage.yaml": run_line("INFO trusted_router.routes.client_events client_observed.invisible_outage t"),
-        "client-telemetry-stale.yaml": run_line("WARNING trusted_router.client_telemetry client_observed.pipeline_stale"),
+    def pool_job(text: str) -> dict[str, Any]:
+        return {
+            "logName": PROJECT_LOGS + "run.googleapis.com%2Fstderr",
+            "resource": {"type": "cloud_run_job", "labels": {"job_name": "trusted-router-pool-round"}},
+            "textPayload": text,
+        }
+
+    pool_order_error = (
+        "ERROR:trusted_router.token_auction.ledger:auction_ledger.order_error "
+        "order_id=o-1 error_type=RuntimeError where=ledger.py:_apply_order:1"
+    )
+    pool_fence_stopped = "ERROR:trusted_router.token_auction.fence:auction_fence.stopped reason=restored book_mark=1 ledger_mark=2"
+    pool_round_error = 'ERROR:trusted_router.token_auction.tick_cli:auction_tick.report {"error_count":1}'
+    entries: dict[str, list[dict[str, Any]]] = {
+        "billing-5xx.yaml": [run_request(500, "0.4s", "https://x/internal/gateway/settle")],
+        "client-invisible-outage.yaml": [
+            run_line("INFO trusted_router.routes.client_events client_observed.invisible_outage t")
+        ],
+        "client-telemetry-stale.yaml": [
+            run_line("WARNING trusted_router.client_telemetry client_observed.pipeline_stale")
+        ],
+        "pool-fence-stopped.yaml": [
+            pool_job(pool_fence_stopped),
+            run_line(pool_fence_stopped, "stderr", service="trusted-router-pool-rounds"),
+        ],
+        "pool-ledger-order-error.yaml": [
+            pool_job(pool_order_error),
+            run_line(pool_order_error, "stderr", service="trusted-router-pool-rounds"),
+        ],
+        "pool-pause-email.yaml": [
+            pool_job("ERROR:trusted_router.token_auction.tick_cli:auction_tick.announce_failed error_type=RuntimeError"),
+            run_line(
+                "ERROR:trusted_router.token_auction.overload:auction_overload.announce_failed offer_id=o pause_id=1 error_type=RuntimeError",
+                "stderr",
+                service="trusted-router-pool-rounds",
+            ),
+            run_line("ERROR trusted_router.routes.internal.auction auction.announce_failed error_type=RuntimeError"),
+        ],
+        "pool-round-errors.yaml": [
+            pool_job(pool_round_error),
+            run_line(pool_round_error, "stderr", service="trusted-router-pool-rounds"),
+        ],
     }
     assert sorted(alerts) == sorted(entries)
     for name, alert_filter in alerts.items():
-        assert matches(alert_filter, entries[name]), name
+        for entry in entries[name]:
+            assert matches(alert_filter, entry), (name, entry)
+            for exclusion in EXCLUSIONS:
+                assert not matches(_filter(exclusion), entry), (name, exclusion)
+    assert not matches(alerts["pool-ledger-order-error.yaml"], run_line(pool_order_error))
+
+
+def test_the_pool_ledger_alert_reads_the_worker_line_and_not_an_order_named_like_it() -> None:
+    policy = (ROOT / "scripts/deploy/gateway-alerts/pool-ledger-order-error.yaml").read_text()
+    (alert_filter,) = re.findall(r"^\s*filter: '([^']+)'", policy, re.M)
+
+    def job_line(text: str, job: str = "trusted-router-pool-round") -> dict[str, Any]:
+        return {
+            "logName": PROJECT_LOGS + "run.googleapis.com%2Fstderr",
+            "resource": {"type": "cloud_run_job", "labels": {"job_name": job}},
+            "textPayload": text,
+        }
+
+    def service_line(text: str, service: str = "trusted-router-pool-rounds") -> dict[str, Any]:
+        return run_line(text, "stderr", service=service)
+
+    ledger = "trusted_router.token_auction.ledger"
+    fires = [
+        # No instruction in hand: what the drain counts as order_errors.
+        f"ERROR:{ledger}:auction_ledger.order_error order_id=o-1 error_type=RuntimeError where=ledger.py:_apply_order:1",
+        # An instruction in hand.
+        f"ERROR:{ledger}:auction_ledger.order_error order_id=o-1 kind=charge outbox_id=7 "
+        "error_type=KeyError where=book.py:get_order:1",
+        # The same line in the service's log format, should the job ever be configured like it.
+        f"ERROR {ledger} auction_ledger.order_error order_id=o-1 error_type=RuntimeError where=ledger.py:_apply_order:1",
+    ]
+    for text in fires:
+        for entry in (job_line(text), service_line(text)):
+            assert matches(alert_filter, entry), entry
+            for exclusion in EXCLUSIONS:
+                assert not matches(_filter(exclusion), entry), (entry, exclusion)
+    # A buyer chooses the order id, so a line can carry the marker as data.
+    marker = "auction_ledger.order_error"
+    silent = [
+        f"INFO:{ledger}:auction_ledger.applied kind=hold outbox_id=1 order_id={marker} workspace_id=w "
+        f"amount_microdollars=1 event_id=auction_hold:0123456789ab:{marker} outcome=accepted ledger_called=True",
+        f"WARNING:{ledger}:auction_ledger.failed kind=hold outbox_id=1 order_id=ERROR:{ledger}:{marker} x "
+        "grant_id=None workspace_id=w amount_microdollars=1 event_id=e error_type=E reason=store_error",
+        f"ERROR:{ledger}:auction_ledger.invariant_failed kind=hold outbox_id=1 order_id={marker} "
+        "grant_id=None amount_microdollars=1 reason=order_missing",
+    ]
+    for text in silent:
+        assert not matches(alert_filter, job_line(text)), text
+        assert not matches(alert_filter, service_line(text)), text
+    # The same text from the schema job, another service, or a mismatched resource/label must not page.
+    assert not matches(alert_filter, job_line(fires[0], job="trusted-router-pool-schema"))
+    assert not matches(alert_filter, service_line(fires[0], service="trusted-router"))
+    assert not matches(alert_filter, service_line(fires[0], service="trusted-router-settle-drain"))
+    assert not matches(
+        alert_filter,
+        {
+            "logName": PROJECT_LOGS + "run.googleapis.com%2Fstderr",
+            "resource": {"type": "cloud_run_job", "labels": {"service_name": "trusted-router-pool-rounds"}},
+            "textPayload": fires[0],
+        },
+    )
+    assert not matches(
+        alert_filter,
+        {
+            "logName": PROJECT_LOGS + "run.googleapis.com%2Fstderr",
+            "resource": {"type": "cloud_run_revision", "labels": {"job_name": "trusted-router-pool-round"}},
+            "textPayload": fires[0],
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        'INFO:trusted_router.token_auction.tick_cli:auction_tick.report {"book_id":"0123456789ab","error_count":0}',
+        "INFO:trusted_router.token_auction.round_worker:auction_rounds.started mode=live",
+        "INFO:trusted_router.token_auction.fence:auction_fence.open book_id=0123456789ab",
+    ],
+    ids=["auction_tick.report", "auction_rounds.", "auction_fence."],
+)
+def test_no_exclusion_drops_pool_rounds_worker_info_lines(payload: str) -> None:
+    """The always-on Pool rounds service logs INFO lines to stderr that no exclusion may drop."""
+    entry = {
+        **run_line(payload, "stderr", service="trusted-router-pool-rounds"),
+        "severity": "INFO",
+    }
+    for name in EXCLUSIONS:
+        assert not matches_either_way(_filter(name), entry), (name, entry)
+
+
+def _fastpath_alerts_filter(after: str, kind: str = "") -> str:
+    """The filter a join(" AND ", [...]) of quoted strings in infra/fastpath_alerts.tf builds."""
+    tf = (ROOT / "infra/fastpath_alerts.tf").read_text()
+    start = tf.index('join(" AND ", [', tf.index(after)) + len('join(" AND ", [')
+    parts = re.findall(r'"((?:[^"\\]|\\.)*)"', tf[start: tf.index("])", start)])
+    assert parts, after
+    text = " AND ".join(re.sub(r"\\(.)", r"\1", p) for p in parts)
+    return text.replace("${local.gcp_project_id}", "quill-cloud-proxy").replace("${each.key}", kind)
+
+
+def test_no_exclusion_matches_a_line_a_fast_path_alert_or_log_metric_reads() -> None:
+    reads = [
+        (_fastpath_alerts_filter('resource "google_monitoring_alert_policy" "fastpath_alert"', "gap"),
+         fastpath_alert("gap", "lease l")),
+        (_fastpath_alerts_filter('resource "google_monitoring_alert_policy" "fastpath_alert"', "edge_decide_unavailable"),
+         fastpath_alert("edge_decide_unavailable", "authorization a")),
+        (_fastpath_alerts_filter("fastpath_fleet_audit_summary_filter = "), FLEET_AUDIT_LINE),
+    ]
+    for read_filter, entry in reads:
+        assert matches(read_filter, entry), f"the fixture no longer matches {read_filter}"
         for exclusion in EXCLUSIONS:
-            assert not matches(_filter(exclusion), entries[name]), (name, exclusion)
+            assert not matches_either_way(_filter(exclusion), entry), (read_filter, exclusion)
+    # The fixture of each kind matches only its own policy.
+    assert not matches(reads[0][0], reads[1][1])
+
+
+def _edge_report_filter(since: str, until: str) -> str:
+    """The filter fastpathwatch's edge report reads the journal with
+    (edgeFilter in fastpath/cmd/fastpathwatch/edge.go), for the span given."""
+    go = (ROOT / "fastpath/cmd/fastpathwatch/edge.go").read_text()
+    start = go.index("func edgeFilter(")
+    call = go[go.index("fmt.Sprintf(", start): go.index(", project,", start)]
+    text = "".join(re.findall(r"`([^`]*)`", call))
+    assert text.count("%s") == 3, text
+    return text.replace("%s", "quill-cloud-proxy", 1).replace("%s", since, 1).replace("%s", until, 1)
+
+
+def test_no_exclusion_matches_a_line_fastpathwatchs_edge_report_reads() -> None:
+    edge = _edge_report_filter("2001-02-03T00:00:00Z", "2001-02-04T00:00:00Z")
+    for entry in EDGE_REPORT_LINES:
+        entry = {**entry, "timestamp": "2001-02-03T04:05:06Z"}
+        assert matches(edge, entry), f"the fixture no longer matches {edge}"
+        for exclusion in EXCLUSIONS:
+            assert not matches_either_way(_filter(exclusion), entry), (entry, exclusion)
+    # The report reads the decide path's and the shadow's lines, not the
+    # pass timer's, nor the agent's warning about one of them.
+    for entry in (EDGE_PASS_LINE, SAMPLED[AGENT_WARNINGS][0]):
+        assert not matches(edge, {**entry, "timestamp": "2001-02-03T04:05:06Z"}), entry
 
 
 # --- Pins on each exclusion --------------------------------------------------
@@ -908,6 +1249,87 @@ def test_routine_line_sampling_names_only_info_lines_and_their_success_forms() -
     for read_elsewhere in ("billing.", "metric=", "fastpath.", "client_observed", "terminal won", "verdict compared"):
         assert read_elsewhere not in f, read_elsewhere
     assert "sample(insertId, 0.9)" in f
+
+
+def test_agent_parse_warning_sampling_is_scoped_to_the_collector_and_keeps_one_percent() -> None:
+    f = _filter(AGENT_WARNINGS)
+    assert 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"' in f
+    assert 'resource.type="gce_instance"' in f
+    assert f'labels.unit="{COLLECTOR_UNIT}"' in f
+    assert "AND severity<WARNING" in f
+    assert 'jsonPayload.MESSAGE:"ParseJSON("' in f
+    # 1%: the sample is only evidence that a node still warns.
+    assert "sample(insertId, 0.99)" in f
+    assert "fastpath_alert" not in f and SERVICE_UNIT not in f
+
+
+def _agent_warning_pattern() -> str:
+    found = re.search(r'jsonPayload\.MESSAGE=~"([^"]+)"', _filter(AGENT_WARNINGS))
+    assert found
+    return found.group(1)
+
+
+def test_agent_parse_warning_pattern_names_the_level_and_the_message() -> None:
+    pattern = _agent_warning_pattern()
+    # No backslash: Cloud Logging hands RE2 the pattern as written, so one
+    # would be RE2's and two would match a backslash; and the startup script
+    # carries the same pattern through a heredoc and YAML. Each `.` stands
+    # for a tab, and RE2 and Python read the pattern alike.
+    assert "\\" not in pattern and "$" not in pattern
+    line = parse_warning()["jsonPayload"]["MESSAGE"]
+    assert re.search(pattern, line)
+    assert re.search(pattern, parse_warning(caller="ottl@v0.162.0/parser.go:483")["jsonPayload"]["MESSAGE"])
+    for other in (
+        line.replace("\twarn\t", "\terror\t"),
+        line.replace("\twarn\t", "\twarning\t"),
+        line.replace("\twarn\t", "\tinfo\t"),
+        line.replace("failed to execute statement", "failed to execute"),
+        "fastpath: " + line,
+    ):
+        assert not re.search(pattern, other), other
+
+
+def _agent_rule() -> str:
+    """The exclude_logs rule a node created from today's startup script runs."""
+    import yaml
+
+    script = (ROOT / "infra/fastpath_node_startup.sh.tftpl").read_text()
+    agent = re.search(r"<<'AGENT'\n(.*?)\nAGENT\n", script, re.S)
+    assert agent
+    (rule,) = yaml.safe_load(agent.group(1))["logging"]["processors"]["fastpath_agent_parse_warnings"]["match_any"]
+    return str(rule)
+
+
+def _as_the_agent_reads_it(entry: dict[str, Any]) -> dict[str, Any]:
+    """The journal record the agent's exclude_logs sees: before parse_json, and
+    before fastpath_fields moves _SYSTEMD_UNIT into labels.unit."""
+    payload = dict(entry["jsonPayload"])
+    if "MESSAGE" not in payload:
+        # A JSON line, which the journal held as text.
+        payload = {"MESSAGE": json.dumps(payload), "PRIORITY": payload.get("PRIORITY", "6")}
+    payload["_SYSTEMD_UNIT"] = entry["labels"]["unit"]
+    return {"jsonPayload": payload, "severity": entry["severity"]}
+
+
+def test_the_agent_drops_what_the_exclusion_samples_and_ships_the_rest() -> None:
+    """A node created from today's startup script gives the agent a rule
+    that drops each of the same warnings before parse_json, so it never
+    warns about it again. The rule is the exclusion's pattern and statement guard, word for
+    word, on the unit's journal field; it has no severity guard, unlike the
+    exclusion, since the collector's lines are its stdout, which journald
+    records at INFO. The agent compares `=` without case,
+    which this evaluator does not; the fixtures spell the unit as journald
+    does."""
+    rule = _agent_rule()
+    assert rule == (
+        f'jsonPayload._SYSTEMD_UNIT = "{COLLECTOR_UNIT}"'
+        f' AND jsonPayload.MESSAGE =~ "{_agent_warning_pattern()}"'
+        ' AND jsonPayload.MESSAGE : "ParseJSON("'
+    )
+    for entry in SAMPLED[AGENT_WARNINGS]:
+        assert matches(rule, _as_the_agent_reads_it(entry)), entry
+    for entry in JOURNAL_KEPT + JOURNAL_READ:
+        assert not matches(rule, _as_the_agent_reads_it(entry)), entry
 
 
 # --- The boot integrity alert (infra/boot_integrity_alert.tf) -----------------

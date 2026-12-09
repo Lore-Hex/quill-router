@@ -62,7 +62,7 @@ resource "google_monitoring_alert_policy" "log_ingestion_ceiling" {
     content   = <<-EOT
       Billed Cloud Logging ingestion for the project passed 16 GiB in a day.
 
-      First check whether Data Access audit logging changed: compare the project's auditConfigs with infra/ and scripts/deploy/gcp_security_baseline_check.sh (DATA_READ is meant to be off). If it did not, find the growing log: Logs Explorer, Log fields panel or `gcloud logging read` grouped by logName and resource type over the last day, and compare with the sampling exclusions in infra/logging_sampling.tf. Organic traffic growth reaching this ceiling means the noisiest routine success lines need sampling; failure lines are always kept.
+      First check whether Data Access audit logging changed: compare the project's auditConfigs with infra/ and scripts/deploy/gcp_security_baseline_check.sh (DATA_READ is meant to be off for allServices, and on for the services in infra/*_audit.tf: leave those on). If it did not, find the growing log: Logs Explorer, Log fields panel or `gcloud logging read` grouped by logName and resource type over the last day, and compare with the sampling exclusions in infra/logging_sampling.tf. Organic traffic growth reaching this ceiling means the noisiest routine success lines need sampling; failure lines are always kept.
 
       Managed in infra/log_ingestion_cost_guard.tf in Lore-Hex/quill-router. The sudden-jump guard is "TR Logging: ingestion step change".
     EOT
@@ -110,7 +110,7 @@ resource "google_monitoring_alert_policy" "log_ingestion_step_change" {
     content   = <<-EOT
       Cloud Logging ingestion over the last six hours is more than 2.5 times the same six hours a day earlier, and more than 2 GiB.
 
-      Most likely causes, in order: Data Access audit logging changed (DATA_READ is meant to be off; compare the project's auditConfigs with scripts/deploy/gcp_security_baseline_check.sh), a sampling exclusion in infra/logging_sampling.tf was removed or stopped matching, or a service started logging every request or a stack trace per request. Find the log that grew with Logs Explorer's Log fields panel, or `gcloud logging read` grouped by logName and resource type, for the last six hours against the day before. A planned large traffic step can also trip it; if so, note it and let it close.
+      Most likely causes, in order: Data Access audit logging changed (DATA_READ is meant to be off for allServices, and on for the services in infra/*_audit.tf: leave those on; compare the project's auditConfigs with scripts/deploy/gcp_security_baseline_check.sh), a sampling exclusion in infra/logging_sampling.tf was removed or stopped matching, or a service started logging every request or a stack trace per request. Find the log that grew with Logs Explorer's Log fields panel, or `gcloud logging read` grouped by logName and resource type, for the last six hours against the day before. A planned large traffic step can also trip it; if so, note it and let it close.
 
       Managed in infra/log_ingestion_cost_guard.tf in Lore-Hex/quill-router. The daily ceiling is "TR Logging: ingestion volume spike (audit-log cost guard)".
     EOT

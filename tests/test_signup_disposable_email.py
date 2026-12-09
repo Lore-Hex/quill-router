@@ -81,6 +81,34 @@ def test_vendored_list_loads_and_carries_local_additions() -> None:
     ("someone@gmail.com", False),
     ("someone@example.com", False),
     ("someone@notqtymail.com", False),
+    # The 2026-12 verification-probe campaign's throwaway domains.
+    ("probe1796328406@burnermail.io", True),
+    ("probe1796330289@mailtemp.net", True),
+    ("name1234@hiihuu.malam.or.id", True),
+    ("x@edu.tmail.unduhin.my.id", True),
+    ("x@voltmail.anti-spam.technology", True),
+    ("x@ripelane.com", True),
+    # Their parents may be unrelated organisations; only the hosts are listed.
+    ("someone@malam.or.id", False),
+    ("someone@unduhin.my.id", False),
+    # The alias forwarders the campaign probed, including per-user subdomains.
+    ("alias@anonaddy.me", True),
+    ("alias@user.anonaddy.com", True),
+    ("alias@addy.io", True),
+    ("alias@simplelogin.co", True),
+    ("alias@aleeas.com", True),
+    ("alias@slmail.me", True),
+    ("alias@dralias.com", True),
+    ("alias@spamgourmet.org", True),
+    ("alias@simplelogin.com", True),
+    ("x@temp-mail.io", True),
+    ("x@tempmail.dev", True),
+    ("x@fakermail.com", True),
+    ("alias@user.33mail.com", True),
+    # Forwarders the campaign did not use are not listed.
+    ("alias@mozmail.com", False),
+    ("alias@duck.com", False),
+    ("alias@privaterelay.appleid.com", False),
     ("", False),
     (None, False),
     ("no-at-sign", False),
@@ -130,37 +158,9 @@ def test_returning_user_on_disposable_domain_still_signs_in(provider: str) -> No
     assert response.headers["location"] == "/console/api-keys"
 
 
-def test_invite_refuses_unknown_disposable_address_without_partial_writes() -> None:
-    existing = STORE.ensure_user("existing@example.com", email="existing@example.com")
-    STORE.ensure_user("owner@example.com", email="owner@example.com")
-    owner = STORE.find_user_by_email("owner@example.com")
-    assert owner is not None
-    workspace = STORE.list_workspaces_for_user(owner.id)[0]
+@pytest.mark.parametrize("domain", ["mail.cx", "uqu.me", "9k3r.com", "ddker.com"])
+def test_mail_cx_temp_mail_domains_are_disposable(domain: str) -> None:
+    from trusted_router.signup_gate import is_disposable_email
 
-    response = _client().post(
-        f"/v1/workspaces/{workspace.id}/members/add",
-        headers={"x-trustedrouter-user": "owner@example.com"},
-        json={"emails": ["existing@example.com", "invitee@qtymail.com"]},
-    )
-
-    assert response.status_code == 403
-    assert response.json()["error"]["message"] == DISPOSABLE_EMAIL_MESSAGE
-    assert STORE.find_user_by_email("invitee@qtymail.com") is None
-    assert not STORE.user_is_member(existing.id, workspace.id)
-
-
-def test_invite_allows_existing_account_on_disposable_domain() -> None:
-    existing = STORE.ensure_user("member@qtymail.com", email="member@qtymail.com")
-    STORE.ensure_user("owner@example.com", email="owner@example.com")
-    owner = STORE.find_user_by_email("owner@example.com")
-    assert owner is not None
-    workspace = STORE.list_workspaces_for_user(owner.id)[0]
-
-    response = _client().post(
-        f"/v1/workspaces/{workspace.id}/members/add",
-        headers={"x-trustedrouter-user": "owner@example.com"},
-        json={"emails": ["member@qtymail.com"]},
-    )
-
-    assert response.status_code == 200, response.text
-    assert STORE.user_is_member(existing.id, workspace.id)
+    assert is_disposable_email(f"someone@{domain}")
+    assert is_disposable_email(f"someone@inbox.{domain}")

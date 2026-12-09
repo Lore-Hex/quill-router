@@ -32,7 +32,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from scripts.pricing.base import (
-    fetch_json as fetch_provider_json,
+    fetch_catalog_json as fetch_provider_json,
 )
 from scripts.pricing.base import (
     read_stale_provider_manifest,
@@ -48,24 +48,32 @@ from scripts.pricing.providers import (
     akashml,
     amazon_bedrock,
     arcee,
+    atlas_cloud,
     bfl,
     boundless,
     byteplus,
+    chutes,
     confidential_ai,
     coralbricks,
     decart,
+    deepinfra,
+    digitalocean,
+    doubleword,
     fal,
     featherless,
     greenference,
     hixtube,
     inception,
+    inceptron,
     io_net,
     jina,
     krea,
+    lyber,
     lyceum,
     mancer,
     maple,
     meta,
+    morph,
     muna,
     near_ai,
     negbeta,
@@ -73,6 +81,7 @@ from scripts.pricing.providers import (
     nextbit_eu,
     nscale,
     nvidia_nim,
+    perceptron_inc,
     perplexity,
     phala,
     privatemode,
@@ -85,11 +94,13 @@ from scripts.pricing.providers import (
     sambanova,
     scaledown,
     scaleway,
+    siliconflow,
     stepfun,
     streamlake,
     system1models,
     system1models_eu,
     tencent,
+    tinfoil,
     upstage,
     wandb,
     zro,
@@ -518,6 +529,16 @@ _DISCOVERABLE_MANIFEST_PROVIDERS_BASE: tuple[
         nscale._canonical_id,
     ),
     ("lyceum", lyceum.URL, ("LYCEUM_API_KEY",), lyceum.canonical_model_id),
+    ("atlas-cloud", atlas_cloud.URL, ("ATLAS_CLOUD_API_KEY",), _identity_model_id),
+    ("chutes", chutes.URL, ("CHUTES_API_KEY",), _identity_model_id),
+    ("deepinfra", deepinfra.URL, ("DEEPINFRA_API_KEY",), _identity_model_id),
+    ("digitalocean", digitalocean.URL, ("DIGITAL_OCEAN_API_KEY",), _identity_model_id),
+    ("jina", jina.URL, ("JINA_API_KEY",), _identity_model_id),
+    ("morph", morph.MODELS_URL, ("MORPH_API_KEY",), _identity_model_id),
+    ("nvidia-nim", nvidia_nim.CATALOG_URL, ("NVIDIA_NIM_API_KEY",), _identity_model_id),
+    ("siliconflow", siliconflow.MODELS_URL, ("SILICON_FLOW_API_KEY", "SILICONFLOW_API_KEY"), siliconflow.canonical_model_id),
+    ("stepfun", stepfun.URL, ("STEPFUN_API_KEY",), _identity_model_id),
+    ("tinfoil", tinfoil.URL, (), _identity_model_id),
     ("amazon-bedrock", amazon_bedrock.URL, ("BEDROCK_API_KEY",), amazon_bedrock.canonical_model_id),
     ("greenference", greenference.URL, ("GREENFERENCE_API_KEY",), greenference.canonical_model_id),
     ("hixtube", hixtube.URL, ("HIXTUBE_API_KEY",), hixtube.canonical_model_id),
@@ -534,6 +555,8 @@ _DISCOVERABLE_MANIFEST_PROVIDERS_BASE: tuple[
 # available to the hourly refresh workflow, so a missing workflow secret is a
 # deployment error, not an intentionally skipped discovery check.
 _CI_DIRECT_OPENAI_DISCOVERY_MODULES = (
+    doubleword,
+    lyber,
     abliteration,
     coralbricks,
     meta,
@@ -550,6 +573,7 @@ _CI_DIRECT_OPENAI_DISCOVERY_MODULES = (
     arcee,
     inception,
     confidential_ai,
+    perceptron_inc,
     perplexity,
     regolo,
     scaleway,
@@ -604,7 +628,7 @@ _DISCOVERABLE_MANIFEST_PROVIDERS = _DISCOVERABLE_MANIFEST_PROVIDERS_BASE + tuple
         module.CATALOG.api_key_envs,
         module.CATALOG.model_id,
     )
-    for module in _CI_DIRECT_OPENAI_DISCOVERY_MODULES
+    for module in (*_CI_DIRECT_OPENAI_DISCOVERY_MODULES, inceptron)
 )
 
 _GLM_DISCOVERABLE_PROVIDER_APIS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
@@ -725,6 +749,12 @@ def _fetch_json(url: str, env_names: tuple[str, ...]) -> Any:
         "User-Agent": "TrustedRouterModelDiscovery/1.0",
     }
     token = next((os.environ.get(name) for name in env_names if os.environ.get(name)), None)
+    if url == featherless.URL:
+        if not token:
+            raise ValueError("Featherless current-plan inventory requires its account credential")
+        # Its account API allows overlapping short pages and also has curated
+        # model-detail overrides. Read metadata only; fetch() would run paid canaries.
+        return {"data": featherless._load_rows(token)}
     is_gemini = "generativelanguage.googleapis.com" in url
     if token:
         if is_gemini:
@@ -834,6 +864,10 @@ _STANDARD_GEMINI_TEXT_ID_RE = re.compile(r"^google/gemini-\d+(?:\.\d+)?-(?:pro|f
 
 
 def _required_discovery_model(slug: str, model_id: str) -> bool:
+    if slug == "doubleword":
+        return model_id == doubleword.MODEL_ID
+    if slug == "lyber":
+        return model_id.startswith("lyber/")
     if slug == "google-ai-studio":
         return _STANDARD_GEMINI_TEXT_ID_RE.fullmatch(model_id) is not None
     return slug in {
@@ -912,6 +946,14 @@ _REVIEWED_UNPRICED_PROVIDER_GLM_IDS: frozenset[tuple[str, str]] = frozenset({
     # the GLM-5.3 Flash Parasail already serves; its pricing page lists no rate
     # for it (2026-11-02). It blocked every provider's catalog publication.
     ("parasail", "z-ai/glm-5.3-flash-fast"),
+    # GLM-5.4 at Z.AI itself: listed by the account's model API, but sold only
+    # inside the GLM Coding Plan subscription. Z.AI's model page says "The
+    # Model API will be made available upon completion of the security
+    # assessment" (docs.z.ai/guides/llm/glm-5.4), and its pricing page has no
+    # GLM-5.4 row (docs.z.ai/guides/overview/pricing), both checked
+    # 2026-11-28. There is no per-token price to publish. When the pricing
+    # page gains the row, the Z.AI parser reads it and the model publishes.
+    ("zai", "z-ai/glm-5.4"),
 })
 
 
@@ -994,7 +1036,7 @@ def _model_discovery_audit(
         # Provider-specific manifests are authoritative for provider route
         # coverage.  The global catalog can contain the same model through a
         # different provider and must not hide this provider's unresolved row.
-        published = routable or published_model_ids
+        published = routable
         try:
             payload = fetch_json(url, env_names)
         except Exception as exc:  # noqa: BLE001
@@ -1005,6 +1047,8 @@ def _model_discovery_audit(
         zro_bare_ids = {row.get("id") for row in catalog_rows if isinstance(row.get("id"), str)} if slug == "zro" else set()
         for row in catalog_rows:
             if not _active_discovery_row(row):
+                continue
+            if slug == "lyber" and not lyber.eligible_checkpoint(row):
                 continue
             raw_id = row.get("id") or row.get("name")
             if slug == "regolo":
@@ -1371,6 +1415,15 @@ def _run_audit(
         warnings.extend(discovery_warnings)
         hard_fail_warnings.extend(filter(_is_discovery_gap, discovery_warnings))
         info.extend(discovery_info)
+        general = {item[0] for item in _DISCOVERABLE_MANIFEST_PROVIDERS}
+        glm_only = {item[0] for item in _GLM_DISCOVERABLE_PROVIDER_APIS} - general
+        serving = {endpoint.provider for endpoint in MODEL_ENDPOINTS.values()}
+        for label, slugs in (
+            ("general model-list comparison", serving & general),
+            ("GLM-only comparison", serving & glm_only),
+            ("provider-specific source; no independent full-list comparison", serving - general - glm_only),
+        ):
+            info.append(f"Inventory audit scope ({label}): {', '.join(sorted(slugs)) or 'none'}")
 
     return warnings, info, hard_fail_warnings
 

@@ -30,6 +30,7 @@ from trusted_router.catalog import validate_auto_model_order
 from trusted_router.catalog_ingest import report_refused_manifest_rows
 from trusted_router.config import Settings, get_settings, in_v2_cohort
 from trusted_router.dashboard import public_not_found_html, public_not_found_markdown
+from trusted_router.domains import request_hostname, subdomain_signin_origin
 from trusted_router.errors import error_response
 from trusted_router.gateway_timing import gateway_error_timing_fields
 from trusted_router.markdown_negotiation import (
@@ -96,6 +97,7 @@ from trusted_router.routes.oauth_apps import register_oauth_app_routes
 from trusted_router.routes.oauth_authorized_apps import register_oauth_authorized_app_routes
 from trusted_router.routes.oauth_keys import register_oauth_key_routes
 from trusted_router.routes.payouts import register_payout_routes
+from trusted_router.routes.pool_orders import register_pool_orders_routes
 from trusted_router.routes.provider_portal import register_provider_portal_routes
 from trusted_router.routes.public import (
     register_control_plane_evidence,
@@ -143,9 +145,11 @@ _ACQUISITION_CLOUD_FIELDS = (
     "first_creative_id",
     "landing_path",
     "page_path",
+    "catalog_model_id", "catalog_provider_id", "catalog_pick", "catalog_filter", "catalog_sort",
     "device_category",
     "reward_action",
     "cta", "position", "form", "destination_host", "unit", "underlying_kind", "grade",
+    "click_section", "click_kind", "destination_path",
     "reward_placement",
     "observation_id",
     "site_domain",
@@ -690,7 +694,11 @@ def create_app(
             headers = dict(exc.headers or {})
             headers["vary"] = "Accept"
             return HTMLResponse(
-                public_not_found_html(settings, request.scope["path"]),
+                public_not_found_html(
+                    settings,
+                    request.scope["path"],
+                    signin_origin=subdomain_signin_origin(settings, request_hostname(request)),
+                ),
                 status_code=404,
                 headers=headers,
             )
@@ -818,6 +826,12 @@ def create_app(
         register_oauth_routes(app, api)
         register_console_routes(app)
         register_provider_portal_routes(app)
+        if settings.auction_enabled:
+            from trusted_router.routes.console.pool import register as register_console_pool_routes
+            from trusted_router.routes.provider_pool import register_provider_pool_routes
+
+            register_provider_pool_routes(app)
+            register_console_pool_routes(app)
         register_mcp_routes(app, settings)
         # Same-origin streaming pipe for the authenticated chat playground.
         # It is deliberately absent from anonymous and billing processes.
@@ -964,6 +978,7 @@ def _make_api_router(settings: Settings, surface: str) -> APIRouter:
         register_oauth_authorized_app_routes(router)
         register_oauth_key_routes(router)
         register_payout_routes(router)
+        register_pool_orders_routes(router)
         register_activity_routes(router)
         register_settlement_routes(router)
         register_client_events_routes(router)

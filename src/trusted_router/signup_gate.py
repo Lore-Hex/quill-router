@@ -35,6 +35,45 @@ _DISPOSABLE_EMAIL_DOMAINS_PATH = Path(__file__).parent / "data" / "disposable_em
 LOCAL_DISPOSABLE_EMAIL_DOMAINS = frozenset({
     # 2026-11 stolen-PayPal top-up ring.
     "qtymail.com",
+    # Mail.cx temp-mail service: its site, the domain mail.cx redirects from,
+    # and the domains its web app offers. 2026-11-28 sign-up burst.
+    "mail.cx",
+    "uqu.me",
+    "9k3r.com",
+    "ddker.com",
+    # 2026-12 scripted wallet accounts probing which throwaway domains the
+    # verification sender mails: domains they verified, and hosts their
+    # probe addresses bounced from. Exact hosts where the parent may be an
+    # unrelated organisation (or.id, my.id).
+    "ripelane.com",
+    "hiihuu.malam.or.id",
+    "tmail.unduhin.my.id",
+    "voltmail.anti-spam.technology",
+    "temp-mail.io",
+    "tempmail.dev",
+    "fakermail.com",
+    "burnermail.io",
+    "mailtemp.net",
+    "spamgourmet.com",
+    "spamgourmet.net",
+    "spamgourmet.org",
+    # Alias forwarders the same campaign probed. They mint unlimited
+    # addresses on demand, so they are treated as disposable too: new
+    # accounts, verification codes and PayPal top-ups refuse them. Each
+    # service's shared alias domains are listed (addy.io, SimpleLogin, 33mail).
+    "addy.io",
+    "anonaddy.com",
+    "anonaddy.me",
+    "simplelogin.co",
+    "simplelogin.com",
+    "simplelogin.fr",
+    "aleeas.com",
+    "slmail.me",
+    "silomails.com",
+    "8alias.com",
+    "8shield.net",
+    "dralias.com",
+    "33mail.com",
 })
 
 
@@ -69,6 +108,32 @@ def require_non_disposable_email(email: str | None) -> None:
         raise api_error(403, DISPOSABLE_EMAIL_MESSAGE, ErrorType.FORBIDDEN)
 
 
+DISPOSABLE_EMAIL_BILLING_MESSAGE = (
+    "Billing is not available for accounts with a disposable email address. "
+    "Sign in with a Google or GitHub account whose primary email is permanent."
+)
+# The ``checkout_guard`` code on the refusal, so the console can show the
+# message on its credits page instead of a generic "unavailable" line.
+CHECKOUT_GUARD_DISPOSABLE_EMAIL = "billing_disposable_email"
+
+
+def require_non_disposable_billing_email(email: str | None) -> None:
+    """Refuse billing for an account whose email is at a disposable domain.
+
+    Called before any payment provider is contacted (Stripe Checkout, Stripe
+    payment-method setup, PayPal, Adyen), so a refused account leaves no
+    customer, session or order behind. Unlike ``require_non_disposable_email``
+    this applies to existing accounts too: some predate the domain list.
+    """
+    if is_disposable_email(email):
+        raise api_error(
+            403,
+            DISPOSABLE_EMAIL_BILLING_MESSAGE,
+            ErrorType.FORBIDDEN,
+            extra={"checkout_guard": CHECKOUT_GUARD_DISPOSABLE_EMAIL},
+        )
+
+
 WALLET_SIGNUPS_DISABLED_MESSAGE = (
     "New accounts cannot be created with a wallet. Sign in with Google or GitHub. "
     "Wallets that already have an account can still sign in."
@@ -93,11 +158,15 @@ def require_wallet_account_creation(settings: Settings) -> None:
 def starter_credit_for_email(email: str, starter_credit_microdollars: int) -> int:
     """Starter credit a new account with this address receives.
 
-    Hotmail and Outlook addresses (hotmail.com, outlook.com, hotmail.co.uk, ...)
-    receive none: they are free to mint in bulk and carried the 2026-10-14
-    starter-credit farming waves.
+    Only addresses on a ``.com`` domain receive any: throwaway mail services sit
+    on cheap non-.com domains (.me, .cx, .xyz and country codes), and starter
+    credit is a trial, not something every address needs. Hotmail and Outlook
+    addresses (hotmail.com, outlook.com, ...) receive none either: they are free
+    to mint in bulk and carried the 2026-10-14 starter-credit farming waves.
     """
-    domain = email.rsplit("@", 1)[-1].strip().lower()
+    domain = email.rsplit("@", 1)[-1].strip().lower().rstrip(".")
+    if not domain.endswith(".com"):
+        return 0
     if domain.startswith(("hotmail.", "outlook.")):
         return 0
     return starter_credit_microdollars

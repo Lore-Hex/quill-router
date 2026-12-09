@@ -18,8 +18,8 @@
       "id": "deepseek/deepseek-v4-flash",
       "upstream_id": "deepseek-v4-flash",
       "routable": true,
-      "input_token_price_per_m": 287424,
-      "output_token_price_per_m": 798400
+      "input_token_price_per_m": 319360,
+      "output_token_price_per_m": 1197600
     },
     {
       "display_name": "DeepSeek V4 Flash 0731",
@@ -38,8 +38,8 @@
       "id": "deepseek/deepseek-v4-flash-0731",
       "upstream_id": "deepseek-v4-flash-0731",
       "routable": true,
-      "input_token_price_per_m": 239520,
-      "output_token_price_per_m": 798400
+      "input_token_price_per_m": 319360,
+      "output_token_price_per_m": 1197600
     },
     {
       "display_name": "Gemma 4 31B Instruct",
@@ -100,8 +100,8 @@
       "id": "openai/gpt-oss-120b",
       "upstream_id": "gpt-oss-120b",
       "routable": true,
-      "input_token_price_per_m": 135728,
-      "output_token_price_per_m": 598800
+      "input_token_price_per_m": 199600,
+      "output_token_price_per_m": 798400
     },
     {
       "display_name": "ReMM-SLerp",
@@ -140,13 +140,13 @@
       "id": "z-ai/glm-4.7",
       "upstream_id": "glm-4.7",
       "routable": true,
-      "input_token_price_per_m": 1117760,
+      "input_token_price_per_m": 1197600,
       "output_token_price_per_m": 3992000
     }
   ],
   "source": "https://mancer.tech/oai/v1/models",
   "pricing_source": "https://mancer.tech/models",
-  "generated_at": "2026-11-27T13:06:32Z",
+  "generated_at": "2026-12-09T10:24:50Z",
   "price_scale": "microdollars_per_million",
   "model_count": 7
 }
