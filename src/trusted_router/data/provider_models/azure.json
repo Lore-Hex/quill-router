@@ -34,7 +34,6 @@
     {
       "id": "cohere/command-a",
       "upstream_id": "cohere-command-a",
-      "retirement_at": "2027-02-15T00:00:00Z",
       "display_name": "cohere-command-a",
       "title": "cohere-command-a",
       "model_type": "chat",

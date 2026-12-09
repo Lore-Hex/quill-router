@@ -111,7 +111,7 @@ def test_hourly_refresh_keeps_it_until_the_cutoff_then_turns_it_off(
         source="api", fetched_url=azure.URL,
     ))
     rows = {row["id"]: row for row in json.loads(path.read_text(encoding="utf-8"))["models"]}
-    # The row stays in the manifest either way; only its routing changes.
+    # The row stays in the manifest either way; after the cutoff it is unpriced and off.
     assert rows.keys() == {_MODEL, *others}
     assert (rows[_MODEL].get("routable") is not False) is routable
     assert all(rows[model_id]["routable"] is True for model_id in others)

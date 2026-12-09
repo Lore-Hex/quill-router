@@ -11,7 +11,6 @@ from scripts.pricing.providers import (
     anthropic,
     arcee,
     atlas_cloud,
-    azure,
     chutes,
     cloudflare_workers_ai,
     crusoe,
@@ -51,8 +50,6 @@ class Case:
 
 
 _CASES = [
-    Case("azure", "cohere/command-a", "cohere-command-a",
-         datetime(2027, 2, 15, tzinfo=UTC), None),
     Case("google-ai-studio", "google/gemini-4-argon", "gemini-4-argon",
          datetime(2026, 12, 15, tzinfo=UTC), "google/gemini-4-carbon"),
     Case("deepinfra", "inclusionai/ling-3.0-flash", "inclusionAI/Ling-3.0-flash",
@@ -289,7 +286,6 @@ _CASES = [
          datetime(2026, 10, 14, 10, tzinfo=UTC), "xiaomi/mimo-v2.6-flash"),
 ]
 _MANIFESTS = {
-    "azure": azure.MANIFEST_PATH,
     "decisionmodelsio": system1models.MANIFEST_PATH,
     "decisionmodelsio-eu": system1models_eu.MANIFEST_PATH,
     "digitalocean": digitalocean.MANIFEST_PATH,

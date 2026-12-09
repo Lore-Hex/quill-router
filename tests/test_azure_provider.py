@@ -687,10 +687,25 @@ def test_azure_cache_meter_contract_fails_closed_when_meter_disappears(
     assert model_id not in prices
 
 
+def _assert_manifest_holds_the_launch_set(rows: list[dict[str, object]]) -> None:
+    """Every launch model exactly once; only a retired one may be missing.
+
+    After a retirement the hourly refresh keeps the row, without its prices;
+    the account sync writes a manifest without it.
+    """
+    ids = [row["id"] for row in rows]
+    assert len(ids) == len(set(ids))
+    assert set(ids) <= _EXPECTED_AZURE_LAUNCH_IDS
+    assert all(
+        provider_model_retired("azure", model_id)
+        for model_id in _EXPECTED_AZURE_LAUNCH_IDS - set(ids)
+    )
+
+
 def test_azure_manifest_versions_match_retail_contract() -> None:
     raw = json.loads(azure.MANIFEST_PATH.read_text(encoding="utf-8"))
 
-    assert {row["id"] for row in raw["models"]} == _EXPECTED_AZURE_LAUNCH_IDS
+    _assert_manifest_holds_the_launch_set(raw["models"])
     for row in raw["models"]:
         model_id = row["id"]
         assert row["azure_model_version"] in azure._ALLOWED_MODEL_VERSIONS[model_id]  # noqa: SLF001
@@ -702,6 +717,7 @@ def test_azure_fetch_uses_current_pricing_validation_contract(
     # Command A retires on 2027-02-15; this test is about its live price.
     pin_request_clock_before(monkeypatch, AZURE_COMMAND_A_RETIREMENT_AT)
     model_id = "cohere/command-a"
+    monkeypatch.setattr(azure, "_manifest_model_versions", lambda: {model_id: "1"})
     monkeypatch.setattr(
         azure,
         "fetch_retail_rows",
@@ -1864,8 +1880,8 @@ def test_azure_manifest_registers_prepaid_only_gateway_routes() -> None:
     assert PROVIDERS["azure"].supports_prepaid is True
     # BYOK takes a native Azure credential (endpoint, key, deployments).
     assert PROVIDERS["azure"].supports_byok is True
-    assert raw["model_count"] == len(rows) == len(_EXPECTED_AZURE_LAUNCH_IDS) == 10
-    assert {row["id"] for row in rows} == _EXPECTED_AZURE_LAUNCH_IDS
+    assert raw["model_count"] == len(rows)
+    _assert_manifest_holds_the_launch_set(rows)
     assert azure.retail_model_ids() == {
         model_id for model_id in _EXPECTED_AZURE_LAUNCH_IDS
         if not provider_model_retired("azure", model_id)
@@ -1983,6 +1999,8 @@ def test_azure_price_refresh_preserves_discovery_and_pricing_provenance(
             prompt_cached_micro_per_m=row.get("cached_input_token_price_per_m"),
         )
         for row in raw["models"]
+        # A retired model's row has no prices.
+        if "input_token_price_per_m" in row
     }
     result = azure.ProviderPricingResult(
         slug="azure",
