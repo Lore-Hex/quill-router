@@ -40,6 +40,10 @@ ELEVENLABS_VOICES = {
     "pFZP5JQG7iQjIQuC4Bku": "Lily",
 }
 ELEVENLABS_MODELS = (
+    "elevenlabs/eleven-v4",
+    "elevenlabs/eleven-v4-turbo",
+    "elevenlabs/eleven-v3-conversational",
+    "elevenlabs/eleven-flash-v2",
     "elevenlabs/eleven-v3",
     "elevenlabs/eleven-multilingual-v2",
     "elevenlabs/eleven-flash-v2.5",
@@ -56,6 +60,9 @@ EXPECTED_GEMINI_VOICES = (
 @pytest.mark.parametrize("path", ["/v1/models", "/v1/models?output_modalities=speech"])
 def test_speech_catalog_voice_lists(client: TestClient, path: str) -> None:
     expected = {
+        "hexgrad/kokoro-82m": ["default"],
+        "canopylabs/orpheus-3b-0.1-ft": ["default"],
+        "sesame/csm-1b": ["default"],
         "qwen/qwen3-tts": "aiden dylan eric ono_anna ryan serena sohee uncle_fu vivian".split(),
         "mistralai/voxtral-4b-tts-2603": "neutral_female neutral_male casual_female casual_male cheerful_female ar_male de_female de_male es_female es_male fr_female fr_male hi_female hi_male it_female it_male nl_female nl_male pt_female pt_male".split(),
         **{model: list(ELEVENLABS_VOICES) for model in ELEVENLABS_MODELS},
@@ -303,10 +310,14 @@ def test_elevenlabs_and_microsoft_price_parsers() -> None:
 
     html = "".join(
         f"<section><h3>{name}</h3><p>Text to Speech</p><p>${price}</p><p>Price per 1K characters</p></section>"
-        for name, price in (("v3", "0.08"), ("v2 Multilingual", "0.08"), ("Flash / Turbo", "0.04"))
+        for name, price in (("v3", "0.08"), ("v4", "0.08"), ("v4 Turbo", "0.04"),
+                            ("v3 Conversational", "0.04"), ("v2 Multilingual", "0.08"), ("Flash / Turbo", "0.04"))
     )
     rates = parse_elevenlabs_prices(html)
     assert rates["elevenlabs/eleven-v3"] == 80_000_000
+    assert rates["elevenlabs/eleven-v4"] == 80_000_000
+    assert rates["elevenlabs/eleven-v4-turbo"] == rates["elevenlabs/eleven-v3-conversational"] == 40_000_000
+    assert rates["elevenlabs/eleven-flash-v2"] == 40_000_000
     assert rates["elevenlabs/eleven-flash-v2.5"] == 40_000_000
     for broken in (
         html.replace("1K characters", "1M tokens"),

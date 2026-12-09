@@ -10,6 +10,7 @@ from trusted_router.image_generation import ALIBABA_IMAGES, XAI_IMAGINE_2
 from trusted_router.provider_contracts import (
     BEDROCK_RUNTIME_PROFILES,
     COHERE_COMMAND_NATIVE,
+    DEEPINFRA_ADDITIONAL_AUDIO,
     MISTRAL_TYPED_MODELS,
     QCP_1044_GCP_ROUTES,
     TINFOIL_INKLING_SMALL,
@@ -108,8 +109,10 @@ def apply_gateway_admission_holds(
         gcp_1044 = (endpoint.provider, endpoint.model_id) in QCP_1044_GCP_ROUTES
         xai_image = (endpoint.provider, endpoint.model_id) == ("grok", XAI_IMAGINE_2)
         alibaba_image = endpoint.provider == "alibaba" and endpoint.model_id in ALIBABA_IMAGES
+        deepinfra_audio = endpoint.provider == "deepinfra" and endpoint.model_id in DEEPINFRA_ADDITIONAL_AUDIO
         runtime_unavailable = (
-            (endpoint.provider == "maple" or bedrock_runtime or google_decision or tinfoil_inkling or mistral_typed or gcp_1044 or alibaba_image or xai_image)
+            (endpoint.provider == "maple" or bedrock_runtime or google_decision or tinfoil_inkling
+             or mistral_typed or gcp_1044 or alibaba_image or deepinfra_audio or xai_image)
             and not _runtime_catalog_available(endpoint, region)
         )
         mantle_unavailable = endpoint.provider == "amazon-bedrock" and not bedrock_runtime and legacy_bedrock_unavailable
