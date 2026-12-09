@@ -18,6 +18,7 @@ from trusted_router.provider_contracts import (
     OPENAI_IMAGE_26,
     QCP_1044_GCP_ROUTES,
     QCP_1066_ASR_ROUTES,
+    SYSTEM_ONE_ROUTES,
     TINFOIL_INKLING_SMALL,
     maple_managed_endpoint,
     provider_model_available_from_gateway_region,
@@ -68,6 +69,11 @@ _QUALIFIED_IMAGE_ORIGINS = {
 
 
 def _runtime_catalog_available(endpoint: ModelEndpoint, control_plane_region: str) -> bool:
+    if endpoint.model_id in SYSTEM_ONE_ROUTES and (
+        endpoint.usage_type != "Credits"
+        or (endpoint.provider, endpoint.upstream_id) != SYSTEM_ONE_ROUTES[endpoint.model_id]
+    ):
+        return False
     if endpoint.model_id in DREX_DECISIONS and (
         endpoint.provider != "deepinfra" or endpoint.usage_type != "Credits" or endpoint.upstream_id != endpoint.model_id
     ):
@@ -150,7 +156,8 @@ def apply_gateway_admission_holds(
         runtime_unavailable = (
             (endpoint.provider == "maple" or bedrock_runtime or google_decision or tinfoil_inkling or xai_image
              or mistral_typed or gcp_native or alibaba_image or deepinfra_audio
-             or endpoint.model_id in DREX_DECISIONS or endpoint.model_id == HY_IMAGE
+             or endpoint.model_id in DREX_DECISIONS or endpoint.model_id in SYSTEM_ONE_ROUTES
+             or endpoint.model_id == HY_IMAGE
              or endpoint.model_id in MINIMAX_SPEECH_28 or endpoint.model_id in OPENAI_IMAGE_26)
             and not _runtime_catalog_available(endpoint, region)
         )

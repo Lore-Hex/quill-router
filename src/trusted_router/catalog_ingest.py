@@ -67,6 +67,7 @@ from trusted_router.provider_contracts import (
     DREX_DECISIONS,
     INPUT_ONLY_PROVIDER_MODELS,
     PREPAID_PROVIDER_HOLD_REASONS,
+    SYSTEM_ONE_ROUTES,
     baseten_systemone_model_reviewed,
     provider_model_operator_held,
     provider_model_uses_passthrough_retail_price,
@@ -1341,6 +1342,10 @@ def _supplemental_provider_models_and_endpoints(
             embedding = raw_model.get("model_type") == "embedding"
             decision = raw_model.get("model_type") == "decision"
             drex = provider_slug == "deepinfra" and model_id in DREX_DECISIONS and model_id == upstream_id
+            native_route = (provider_slug, upstream_id)
+            system_one = SYSTEM_ONE_ROUTES.get(model_id) == native_route
+            if (model_id in SYSTEM_ONE_ROUTES or native_route in SYSTEM_ONE_ROUTES.values()) and not (decision and system_one):
+                continue
             if (model_id in DREX_DECISIONS or upstream_id in DREX_DECISIONS) and not (decision and drex):
                 continue
             if model_id == "google/gemini-decision-1" and not (decision and provider_slug == "google-ai-studio"):
@@ -1362,6 +1367,7 @@ def _supplemental_provider_models_and_endpoints(
                     or (provider_slug == "google-ai-studio" and model_id == "google/gemini-decision-1" and upstream_id == "gemini-decision-1")
                     or (provider_slug == "baseten" and baseten_systemone_model_reviewed(model_id, upstream_id))
                     or drex
+                    or system_one
                 )
                 or not decision_manifest_price_is_valid(raw_model)
             ):
@@ -1588,7 +1594,8 @@ def _supplemental_provider_models_and_endpoints(
                     catalog_valid_until=catalog_valid_until,
                     output_token_price_per_m_by_resolution=resolution_prices,
                 )
-            if provider.supports_byok and model_id != "google/gemini-decision-1" and model_id not in OPENAI_IMAGE_26 and not drex:
+            if (provider.supports_byok and model_id != "google/gemini-decision-1"
+                    and model_id not in OPENAI_IMAGE_26 and not (drex or system_one)):
                 byok_id = f"{model_id}@{provider_slug}/byok"
                 endpoints[byok_id] = ModelEndpoint(
                     id=byok_id,

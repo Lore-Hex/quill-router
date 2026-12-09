@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -37,7 +38,7 @@ type PendingConfig struct {
 	Limit int
 	Wait  time.Duration
 	// Alert tells a person of a winner whose work cannot be done as it is,
-	// and of a pack whose work has been pending longer than Overdue
+	// of one recorded with no boot binding, and of a pack whose work has been pending longer than Overdue
 	// (AlertPendingWorkOverdue), once per pack, counted from when the sweep
 	// first saw it, since a pack carries no time of its own; 0 tells no
 	// one. Clock is the sweep's; nil is the wall clock.
@@ -99,7 +100,8 @@ const DefaultDropEvery = time.Minute
 // several leases' packs at once (Workers); a lease's own packs it works one
 // at a time, in commit order, as one sweep did all of them.
 //
-// Only the sweep's goroutine reads and writes firstSaw, told and dropped.
+// Only the sweep's goroutine reads and writes firstSaw, told and dropped;
+// its workers write unbound.
 type Pending struct {
 	cfg PendingConfig
 	// firstSaw is when each pack whose work is not done was first seen,
@@ -107,6 +109,9 @@ type Pending struct {
 	// forgotten at the next sweep.
 	firstSaw map[string]time.Time
 	told     map[string]bool
+	// unbound is each pack whose winners with no boot binding were told;
+	// packs done are forgotten with told's.
+	unbound sync.Map
 	// dropped is when a sweep last began dropping retired leases' staged
 	// records; zero before the first.
 	dropped time.Time
@@ -197,6 +202,12 @@ func (p *Pending) sweepPacks(ctx context.Context) {
 				delete(p.told, k)
 			}
 		}
+		p.unbound.Range(func(k, _ any) bool {
+			if _, ok := seen[k.(string)]; !ok {
+				p.unbound.Delete(k)
+			}
+			return true
+		})
 	}()
 	defer w.wg.Wait()
 	for ctx.Err() == nil {
@@ -287,10 +298,15 @@ func (w *leaseWorkers) start(ctx context.Context, lw leaseWork, work func(contex
 	}()
 }
 
+// packKey names a pack.
+func packKey(ref store.LeaseRef, version int64) string {
+	return fmt.Sprintf("%s/%s@%d", ref.Workspace, ref.LeaseID, version)
+}
+
 // overdue tells of a pack pending longer than Overdue, once, from when the
 // sweep first saw it.
 func (p *Pending) overdue(pp store.PendingPack, now time.Time, seen map[string]time.Time) {
-	key := fmt.Sprintf("%s/%s@%d", pp.Ref.Workspace, pp.Ref.LeaseID, pp.CommitVersion)
+	key := packKey(pp.Ref, pp.CommitVersion)
 	first, ok := p.firstSaw[key]
 	if !ok {
 		first = now
@@ -370,8 +386,9 @@ var readBatch = store.MaxReadStaged
 // readStaged reads the staged full records of a pack's settles and reaps,
 // readBatch at a time, each by its winner's authorization and digest
 // (§4.9), and gives each winner its record's body and, when its work
-// carries no boot binding, the one its record states. It reports whether
-// every one is staged, and reads no more once one is not.
+// carries no boot binding, the one its record states, or its money fields
+// when it has no record. It reports whether every one is staged, and reads no
+// more once one is not.
 func (p *Pending) readStaged(ctx context.Context, winners []winnerWork) (bool, error) {
 	type key struct{ auth, digest string }
 	at := map[key][]int{}
@@ -380,6 +397,11 @@ func (p *Pending) readStaged(ctx context.Context, winners []winnerWork) (bool, e
 		w := &winners[i]
 		w.boot = w.work.Boot
 		if !w.staged() {
+			if len(w.boot) == 0 {
+				// A drain-log refund of a hold the auditor never saw: only
+				// its money fields state the boot.
+				w.boot = bootOf(w.work.Money)
+			}
 			continue
 		}
 		k := key{w.AuthorizationID, string(w.work.Digest)}
@@ -413,13 +435,14 @@ func (p *Pending) readStaged(ctx context.Context, winners []winnerWork) (bool, e
 	return true, nil
 }
 
-// bootOf is the boot binding a full record states (§4.9): a gateway's, an
-// owner's reap's and an auditor's reap's each carry it, as "boot".
+// bootOf is the boot binding a full record or a refund's money fields state
+// (§4.9): a gateway's, an owner's reap's and an auditor's reap's record, and
+// the control plane's and the edge's refunds, each carry it, as "boot".
 func bootOf(body []byte) []byte {
 	var full struct {
 		Boot []byte `json:"boot"`
 	}
-	if json.Unmarshal(body, &full) != nil {
+	if json.Unmarshal(body, &full) != nil || len(full.Boot) == 0 {
 		return nil
 	}
 	return full.Boot
@@ -428,8 +451,11 @@ func bootOf(body []byte) []byte {
 // Do does a pack's work, and reports whether the pack is done. A settle's or
 // a reap's staged full record is read first, for its records and its boot
 // binding, which a refund's or a release's work carries itself: the pack's
-// in as few reads as readBatch allows. Then every
-// outcome is published, so a record written can be rebuilt from the topic's
+// in as few reads as readBatch allows. A winner with no boot binding has its
+// records written without one, which no boot matches: none will state one
+// later, and waiting would hold up the pack's other winners and keep the
+// lease from retiring for good. Then every outcome is published, so a record
+// written can be rebuilt from the topic's
 // export once the pack is gone; once every one is acknowledged the records
 // are written, in batches; once every one is written the pack is marked
 // done; and then its winners' staged records are dropped, in batches too.
@@ -452,12 +478,6 @@ func (p *Pending) Do(ctx context.Context, ref store.LeaseRef, pack store.Pack) (
 	if ok, err := p.readStaged(ctx, winners); err != nil || !ok {
 		// Not staged yet: the record topic's consumer is behind.
 		return false, err
-	}
-	for _, w := range winners {
-		if len(w.boot) == 0 {
-			p.cfg.Alert(w.AuthorizationID, AlertNoBootBinding)
-			return false, errors.New("auditor: a winner with no boot binding")
-		}
 	}
 	waits := make([]Waiter, len(winners))
 	for i, w := range winners {
@@ -498,6 +518,18 @@ func (p *Pending) Do(ctx context.Context, ref store.LeaseRef, pack store.Pack) (
 			return false, err
 		}
 		records = records[n:]
+	}
+	// Told before the pack is done, since no sweep comes back to it after,
+	// and once, since one does if it cannot be marked.
+	unbound := slices.ContainsFunc(winners, func(w winnerWork) bool { return len(w.boot) == 0 })
+	if unbound {
+		if _, told := p.unbound.LoadOrStore(packKey(ref, pack.CommitVersion), true); !told {
+			for _, w := range winners {
+				if len(w.boot) == 0 {
+					p.cfg.Alert(w.AuthorizationID, AlertNoBootBinding)
+				}
+			}
+		}
 	}
 	if _, err := p.cfg.Store.MarkPackDone(ctx, ref, pack.CommitVersion); err != nil {
 		return false, err

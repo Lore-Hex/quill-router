@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -403,7 +404,8 @@ func TestEveryGoldenCaseThroughTheDecidePath(t *testing.T) {
 			}
 			if strings.HasPrefix(reason, "insert.") {
 				if len(refunds) != 1 || refunds[0].Envelope != c.Admitted.Envelope ||
-					string(refunds[0].Money) != `{"charge":0,"estimate":0}` || !live[0] || counts.Refunded != 1 {
+					string(refunds[0].Money) != fmt.Sprintf(`{"boot":%q,"charge":0,"estimate":0}`,
+						base64.StdEncoding.EncodeToString([]byte(c.Boot.Kid))) || !live[0] || counts.Refunded != 1 {
 					t.Errorf("%s: refunds %+v (live %v)", c.Name, refunds, live)
 				}
 				refunded++

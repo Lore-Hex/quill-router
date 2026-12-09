@@ -98,6 +98,22 @@ def test_unknown_openai_model_does_not_strip_other_models_supported_parameters(
     assert model_id not in models
 
 
+def test_separate_audio_rates_are_reported_but_never_published_as_chat():
+    document = """Realtime & Audio
+### Grouped Pricing Table data
+| Model | Modality | Input | Output | Cached input |
+| --- | --- | --- | --- | --- |
+| gpt-audio-mini | Audio | $10.00 | $20.00 | - |
+| gpt-audio-mini | Text | $0.60 | $2.40 | - |
+"""
+    models = {"gpt-audio-mini"}
+    assert openai._audio_meter_notes(document, set()) == []
+    assert "text $0.60/$2.40, audio $10.00/$20.00" in openai._audio_meter_notes(document, models)[0]
+    assert not openai._is_stable_chat_model({"id": "gpt-audio-mini"})
+    for invalid in (document * 2, document.replace("$10.00", "-"), document.replace("Text", "Audio")):
+        assert "tariff missing or ambiguous" in openai._audio_meter_notes(invalid, models)[0]
+
+
 def test_openai_isolation_does_not_accept_invalid_prices(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
