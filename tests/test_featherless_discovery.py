@@ -73,7 +73,14 @@ def catalog(monkeypatch, tmp_path):
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.txt"))
     monkeypatch.setattr(featherless, "fetch_json", api)
     html = (Path(__file__).parent / "fixtures/pricing/featherless_request_pricing_2026-10-11.html")
-    monkeypatch.setattr(featherless, "fetch_html", lambda _url: html.read_text())
+    def fetch_html(url):
+        if url == featherless.PRICING_URL:
+            return html.read_text()
+        native = url.removeprefix("https://featherless.ai/models/")
+        assert native in featherless._EXACT_PRICE_CARDS
+        return f"<h1>{native}</h1><span><span>Pricing:</span>Input $0.17 / Cached $0.01 / Output $0.25</span>"
+
+    monkeypatch.setattr(featherless, "fetch_html", fetch_html)
     monkeypatch.setattr(featherless.CATALOG, "manifest_path", manifest)
     monkeypatch.setattr(featherless.CATALOG, "upstream_id_map", {})
     monkeypatch.setattr(featherless.CATALOG, "discovered_rows", {})

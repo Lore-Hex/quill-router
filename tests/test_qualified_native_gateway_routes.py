@@ -2,10 +2,14 @@ import pytest
 
 from tests.fixture_routes import serve_on_fixture_route
 from trusted_router.catalog_deployment import apply_gateway_admission_holds
+from trusted_router.image_generation import ALIBABA_IMAGES
 from trusted_router.provider_contracts import provider_model_available_from_gateway_region
 
 
 @pytest.mark.parametrize("provider,model", [
+    ("alibaba", "qwen/qwen-image-3"),
+    ("alibaba", "qwen/qwen-image-3-pro"),
+    ("alibaba", "qwen/qwen-image-2.1-pro"),
     ("deepinfra", "qwen/qwen3-reranker-0.6b"),
     ("deepinfra", "qwen/qwen3-reranker-8b"),
     ("deepinfra", "qwen/qwen3-asr-0.6b"),
@@ -27,7 +31,8 @@ def test_exact_native_routes_require_a_qualified_gateway(monkeypatch, provider, 
     monkeypatch.setenv("TR_ENVIRONMENT", "production")
     monkeypatch.delenv("TR_PRIMARY_REGION", raising=False)
     monkeypatch.setenv("TR_SERVING_REGION", region)
-    ep = serve_on_fixture_route(monkeypatch, model, provider, author=model.split("/", 1)[0])
+    overrides = {"upstream_id": ALIBABA_IMAGES[model][0]} if provider == "alibaba" else {}
+    ep = serve_on_fixture_route(monkeypatch, model, provider, author=model.split("/", 1)[0], **overrides)
     endpoints = {ep.id: ep}
     apply_gateway_admission_holds({}, endpoints)
     assert (ep.id in endpoints) is listed

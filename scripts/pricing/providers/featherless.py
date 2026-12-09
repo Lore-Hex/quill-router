@@ -66,6 +66,7 @@ DISCOVERY_NATIVE_OWNERS = frozenset(
 )
 DISCOVERY_PAGE_SIZE = 1000
 DISCOVERY_EXACT_IDS = frozenset({
+    "dphn/Dolphin-Mistral-24B-Venice-Edition",
     "google/gemma-4-E4B-it",
     "microsoft/Phi-4-mini-instruct",
     "mistralai/Mistral-Small-3.1-24B-Instruct-2503",
@@ -99,6 +100,31 @@ _CHAT_FAMILIES = tuple(re.compile(pattern) for pattern in (
 # Full 1M is a separate dedicated offering. Do not raise a lower API limit.
 # https://featherless.ai/blog/minimax-m3-1-flash-is-live-on-featherless
 _SHARED_CONTEXT_CAPS = {"MiniMaxAI/MiniMax-M3.1-Flash": 262_144}
+
+# These native detail responses omit the cached price from their model cards.
+_EXACT_PRICE_CARDS = {
+    "dphn/Dolphin-Mistral-24B-Venice-Edition",
+    "tngtech/DeepSeek-TNG-R1T2-Chimera",
+}
+
+
+def _card_price(native: str, html: str) -> ModelPrice:
+    soup = BeautifulSoup(html, "html.parser")
+    heading = soup.find("h1")
+    if heading is None or heading.get_text(strip=True) != native:
+        raise RuntimeError(f"featherless: wrong price card for {native}")
+    labels = soup.find_all(string=lambda text: isinstance(text, str) and text.strip() == "Pricing:")
+    if len(labels) != 1 or labels[0].parent is None or labels[0].parent.parent is None:
+        raise RuntimeError(f"featherless: missing or ambiguous price card for {native}")
+    label = labels[0].parent.parent.get_text(" ", strip=True)
+    usd = r"(\$[0-9]+(?:\.[0-9]+)?)"
+    match = re.fullmatch(rf"Pricing:\s*Input {usd} / Cached {usd} / Output {usd}", label)
+    if not match:
+        raise RuntimeError(f"featherless: malformed price card for {native}")
+    prompt, cached, completion = map(_table_price, match.groups())
+    if cached > prompt:
+        raise RuntimeError(f"featherless: invalid cache price for {native}")
+    return ModelPrice(prompt, completion, prompt_cached_micro_per_m=cached)
 
 
 def _priced_chat_family(native_id: str, row: dict[str, Any]) -> bool:
@@ -339,7 +365,11 @@ def _normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if cached is None or cached > current.prompt_micro_per_m:
                 raise RuntimeError(f"featherless: invalid API cache price for {row.get('id')}")
             continue
-        published = models.get(str(row.get("id")), classes.get(str(row.get("model_class"))))
+        native = str(row["id"])
+        if native in _EXACT_PRICE_CARDS:
+            published = _card_price(native, fetch_html(f"https://featherless.ai/models/{native}"))
+        else:
+            published = models.get(native, classes.get(str(row.get("model_class"))))
         if published is None or published.tiers[0].prompt_cached_micro_per_m is None:
             continue
         if (current.prompt_micro_per_m, current.completion_micro_per_m) != (
@@ -361,6 +391,7 @@ CATALOG = DirectOpenAIProvider(
         base_url=BASE_URL,
         api_key_env="FEATHERLESS_API_KEY",
         explicit_model_map={
+            "dphn/Dolphin-Mistral-24B-Venice-Edition": "cognitivecomputations/dolphin-mistral-24b-venice-edition",
             "meta-llama/Meta-Llama-3.1-70B-Instruct": "meta-llama/llama-3.1-70b-instruct",
             "Sao10K/L3-8B-Lunaris-v1": "sao10k/l3-lunaris-8b",
             "TheDrummer/UnslopNemo-12B-v4.1": "thedrummer/unslopnemo-12b",
@@ -380,6 +411,7 @@ CATALOG = DirectOpenAIProvider(
         normalize_rows=_normalize_rows,
         pricing_source_url=PRICING_URL,
         canary_max_tokens=32,
+        canary_model_max_tokens={"tngtech/deepseek-r1t2-chimera": 256},
         canary_require_message=True,
         canary_require_usage=True,
         canary_require_model_match=True,
