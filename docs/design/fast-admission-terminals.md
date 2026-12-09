@@ -332,21 +332,32 @@ and not the epoch or journal region. Both modes therefore need the key that
 signed the ticket for as long as the gateway can replay it (§5.1).
 
 Once the lease has decided, a retry is answered with its decision, whichever
-wire it uses, and even if its body differs. `async-v1` says 409 to that today,
-and the gateway then asks again in `sync` mode
-(`qcp:enclave-go/internal/trustedrouter/async_settlement.go`,
-`asyncSettlementAttempt`). Its `sync` decoder takes an acceptance only with
-its own body's hash (`decodeFinalSettlement`), so the decision answered to a
-body that differs uses the plain settle shape, settled or already settled
-with the cost, which the gateway takes as final on either wire. The gateway's
-queue and bucket replay only the older wire's body, and the bucket's sweeper
-files a 409 as dead for a person
-(`qcp:enclave-go/internal/settleoutbox/sweeper.go`), so the older wire never
-answers a decided retry with 409. A refund of a marked row whose settle won is
-answered with the settle's outcome, and its intent is marked done with nothing
-written, since the auditor writes the winner; today that refund is left
-undecided (§3). Otherwise a refund keeps today's intent, and meets a settle at
-the lease as it does today.
+wire it uses, and even if its body differs. Each mode answers in the shape
+the gateway takes
+(`qcp:enclave-go/internal/trustedrouter/async_settlement.go`):
+
+- **`async-v1`:** a 409, as today. The gateway then stops trying `async-v1`
+  and asks again at once in `sync` mode (`asyncSettlementAttempt`, line 406).
+  A plain 200 would not do: that mode reads a 200 only as a duplicate
+  acceptance, and anything else as unknown, which it retries in `async-v1`
+  (line 434) within the 28 seconds the request has.
+- **`sync` and the older wire:** the plain settle shape, settled or already
+  settled with the cost, which the gateway takes as final. The `sync` decoder
+  takes an acceptance only with its own body's hash (`decodeFinalSettlement`),
+  so a body that differs is never answered with one.
+- **The bucket:** the gateway's queue and bucket replay only the older wire's
+  body, and the sweeper files a 409 as dead for a person
+  (`qcp:enclave-go/internal/settleoutbox/sweeper.go`), so the older wire never
+  answers a decided retry with 409.
+
+The tests: `test_decided_retry_other_body_async_v1_409_then_sync_final` and
+`test_decided_retry_other_body_older_wire_plain_final`.
+
+A refund of a marked row whose settle won is answered with the settle's
+outcome, and its intent is marked done with nothing written, since the
+auditor writes the winner; today that refund is left undecided (§3).
+Otherwise a refund keeps today's intent, and meets a settle at the lease as it
+does today.
 
 A finished answer, on either wire, states the winner's facts, never a losing
 body's. The owner's answer carries the winning record's digest (step 6). When
@@ -400,9 +411,12 @@ today). The rotation runbook keeps today's rule, a key accepted 55 hours after
 it last sealed, and from step 4 adds §4.1's: no open leased row, marked or
 not, was admitted before the key last sealed. The second rule is the one that
 holds a late replay. The runbook gives 55 hours for a queue that retries for
-about 52, but the gateway's queue gives up after six tries, a few minutes
-at most (`qcp:enclave-go/cmd/enclave/settlement_retry.go`), and parks the
-settle in a bucket whose sweeper replays it with no age limit
+about 52. The gateway's queue gives one settle six tries, each within 28
+seconds (`qcp:enclave-go/internal/trustedrouter/settlement_retry.go:13`), but
+it holds up to 1,024 and works them one at a time
+(`qcp:enclave-go/cmd/enclave/settlement_retry.go`), so a settle can wait in
+memory for hours, and it then parks the settle in a bucket whose sweeper
+replays it with no age limit
 (`qcp:enclave-go/internal/settleoutbox/sweeper.go`); the bucket ages out only
 replayed objects (`qcp:infra/gcp/settle-outbox/main.tf`). An envelope names no
 key (§3), so the second rule goes by admission time, and is counted by the
