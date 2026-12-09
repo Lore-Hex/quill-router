@@ -1011,12 +1011,19 @@ new = '''
 '''
 
 # Assumption A3: a reaper from before section 4.4 refunds an open row without
-# asking the lease.
+# asking the lease, whatever it decided.
 [[RecordHandover.mutants]]
 name = "the-reaper-does-not-ask"
 violates = "RecordsTheDecision"
-old = '''    /\ Answered("reaper", "none")'''
-new = '''    /\ Answered("reaper", "refund")'''
+old = '''
+    /\ pc["reaper"] = "ask"
+    /\ decided = "none"
+    /\ Answered("reaper", "none")
+'''
+new = '''
+    /\ pc["reaper"] = "ask"
+    /\ Answered("reaper", "refund")
+'''
 
 # The claim on open rows: the reaper and a handler both write one reap.
 [[RecordHandover.mutants]]
@@ -1053,6 +1060,25 @@ new = '''
     /\ intent' = intent
 '''
 
+# A settle that fails keeps the refund's intent: the drain then makes the
+# refund, and the settle the gateway forgot is lost.
+[[RecordHandover.mutants]]
+name = "kept-for-the-other-terminal"
+violates = "KeptIsKept"
+old = '''
+    /\ intent' = [intent EXCEPT ![job[h]] = IF @ = "none" THEN "pending" ELSE @]
+'''
+new = '''
+    /\ intent' = [intent EXCEPT ![IF job[h] = "settle" THEN "refund" ELSE "settle"] = IF @ = "none" THEN "pending" ELSE @]
+'''
+
+# A settle retried after a refund was recorded is answered finished.
+[[RecordHandover.mutants]]
+name = "the-row-says-finished"
+violates = "ToldTheTruth"
+old = '''    /\ told' = IF t = "settle" /\ row = "settle" THEN told \cup {"finished"} ELSE told'''
+new = '''    /\ told' = IF t = "settle" THEN told \cup {"finished"} ELSE told'''
+
 # A crash between the two loses the records.
 [[RecordHandover.mutants]]
 name = "done-before-writing"
@@ -1079,12 +1105,57 @@ new = '''
     /\ intent' = [intent EXCEPT ![t] = "done"]
 '''
 
-# The drain log keeps one row of a terminal, however often it is sent.
+# The model's bound on the drain log: one row of each terminal. The code may
+# keep a second settle row of a retry with other bytes; the lease decides by
+# the first row, so a second row of the same kind changes no decision.
 [[RecordHandover.mutants]]
 name = "a-terminal-recorded-twice"
 violates = "TypeOK"
 old = '''IF Len(rows) < 2 /\ << job[p] >> # rows THEN'''
 new = '''IF Len(rows) < 2 THEN'''
+
+# The drain asks for an intent it does not have: a settle never sent is
+# decided and charged.
+[[RecordHandover.mutants]]
+name = "the-drain-makes-up-a-settle"
+violates = "OnlySent"
+old = '''
+    /\ pc["drain"] = "idle"
+    /\ intent[t] = "pending"
+'''
+new = '''
+    /\ pc["drain"] = "idle"
+'''
+
+# A closed lease still takes drain-log rows: the drain records the intent
+# again and again, its row open, and the reaper, kept off by the intent,
+# never asks.
+[[RecordHandover.mutants]]
+name = "a-closed-lease-records"
+violates_property = "Recorded"
+old = '''
+    /\ ~closed
+    /\ ~up \/ faults < MaxFaults
+'''
+new = '''
+    /\ ~up \/ faults < MaxFaults
+'''
+
+# The same, with a lease that never closes.
+[[RecordHandover.mutants]]
+name = "the-lease-never-closes"
+violates_property = "Recorded"
+old = '''    /\ WF_vars(LeaseClose)
+'''
+new = ""
+
+# The auditor writes and never marks its work done: the lease cannot retire.
+[[RecordHandover.mutants]]
+name = "the-auditor-never-marks"
+violates_property = "AuditorFinishes"
+old = '''    /\ WF_vars(AuditorDone)
+'''
+new = ""
 
 # The second fence: a handler that also writes a won settle itself, as Python
 # does for a request with no mark, claims open rows or none.
@@ -1093,13 +1164,13 @@ name = "python-writes-it-too"
 old = '''
     /\ told' = told \cup {"finished"}
     /\ Idle(h)
-    /\ UNCHANGED << lease, records, aud, intent, sends, faults >>
+    /\ UNCHANGED << lease, records, aud, intent, kept, sent, sends, faults >>
 '''
 new = '''
     /\ told' = told \cup {"finished"}
     /\ Write("settle")
     /\ Idle(h)
-    /\ UNCHANGED << lease, aud, intent, sends, faults >>
+    /\ UNCHANGED << lease, aud, intent, kept, sent, sends, faults >>
 '''
 
 [SurfaceCutover]
