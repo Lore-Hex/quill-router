@@ -75,10 +75,17 @@ def refresh_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pa
         "checked_on": "2026-12-30",
         "unit": "microdollars_per_million_input_characters",
         "prices": {
+            "hexgrad/kokoro-82m": 990_000,
+            "canopylabs/orpheus-3b-0.1-ft": 7_000_000,
+            "sesame/csm-1b": 7_000_000,
             "x-ai/grok-voice-tts-1.0": 15_000_000,
             "mistralai/voxtral-mini-tts-2603": 16_000_000,
             "mistralai/voxtral-mini-tts-3": 13_000_000,
             "elevenlabs/eleven-v3": 80_000_000,
+            "elevenlabs/eleven-v4": 80_000_000,
+            "elevenlabs/eleven-v4-turbo": 40_000_000,
+            "elevenlabs/eleven-v3-conversational": 40_000_000,
+            "elevenlabs/eleven-flash-v2": 40_000_000,
             "elevenlabs/eleven-multilingual-v2": 80_000_000,
             "elevenlabs/eleven-flash-v2.5": 40_000_000,
             "elevenlabs/eleven-turbo-v2.5": 40_000_000,
@@ -90,6 +97,12 @@ def refresh_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pa
         "request_prices": {"qwen/qwen3-tts": 10000, "mistralai/voxtral-4b-tts-2603": 2000},
     }))
     pages = {
+        "https://api.deepinfra.com/models/list": json.dumps([
+            {"model_name": native, "type": "text-to-speech",
+             "pricing": {"type": "input_character_length", "cents_per_input_chars": price}}
+            for native, price in (("hexgrad/Kokoro-82M", 0.000099), ("canopylabs/orpheus-3b-0.1-ft", 0.0007),
+                                  ("sesame/csm-1b", 0.0007))
+        ]),
         speech.TINFOIL_URL: json.dumps({"data": [
             {"id": model, "type": "tts", "endpoints": ["/v1/audio/speech"],
              "pricing": {"inputTokenPricePer1M": 0, "outputTokenPricePer1M": 0, "requestPrice": price}}
@@ -100,7 +113,8 @@ def refresh_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pa
         speech.SOURCES["mistralai/voxtral-mini-tts-2603"]: mistral_audio_pricing_html(),
         speech.ELEVENLABS_URL: "".join(
             f"<section><h3>{name}</h3><p>Text to Speech</p><p>${price}</p><p>Price per 1K characters</p></section>"
-            for name, price in (("v3", "0.08"), ("v2 Multilingual", "0.08"), ("Flash / Turbo", "0.04"))
+            for name, price in (("v3", "0.08"), ("v4", "0.08"), ("v4 Turbo", "0.04"),
+                                ("v3 Conversational", "0.04"), ("v2 Multilingual", "0.08"), ("Flash / Turbo", "0.04"))
         ),
         speech.MICROSOFT_URL: MICROSOFT_ARTICLE.read_text(),
         speech.GEMINI_URL: "".join(
@@ -213,7 +227,7 @@ def test_majority_of_speech_sources_failing_publishes_nothing(
     assert speech.refresh() == 1
     assert snapshot.read_bytes() == before
     out = capsys.readouterr().out
-    assert "Systemic speech refresh failure: 4/6 sources failed; nothing published." in out
+    assert "Systemic speech refresh failure: 4/7 sources failed; nothing published." in out
     assert _held_section(out) == [
         "  elevenlabs:",
         "    refresh failed: HTTPError status=503",
