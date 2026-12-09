@@ -471,7 +471,7 @@ def test_gateway_regions_agree_with_the_provider_contract(live, settings) -> Non
         endpoint = raw[entry.id]
         rule = entry.gateway_regions
         assert rule.requires_explicit_origin == (
-            endpoint.provider in {"amazon-bedrock", "maple", "lyber"}
+            endpoint.provider in {"amazon-bedrock", "maple", "lyber", "doubleword"}
             or (endpoint.provider, endpoint.model_id) in {
                 ("tinfoil", "thinkingmachines/inkling-2-small"),
                 ("scaledown", "scaledown/toolcall"),
@@ -540,7 +540,7 @@ def test_the_request_region_is_checked_even_when_it_is_not_configured(live) -> N
         rule = entry.gateway_regions
         for body_region in (None, "", "europe-west4", "us-east4", "unknown-region"):
             checked = _gateway_region(settings, rule, body_region)
-            explicit_origin = endpoint.provider in {"amazon-bedrock", "maple", "lyber"} or (
+            explicit_origin = endpoint.provider in {"amazon-bedrock", "maple", "lyber", "doubleword"} or (
                 endpoint.provider, endpoint.model_id
             ) in {
                 ("tinfoil", "thinkingmachines/inkling-2-small"),
