@@ -384,6 +384,8 @@ def test_billing_matrix_enqueue_drain_and_sync_fallback(env, case, monkeypatch, 
     generation = env[0].get_generation(settled.finalized_generation_id)
     assert generation.total_cost_microdollars == expected
     assert generation.tokens_prompt == case['expected_normalized_usage']['total_prompt_tokens']
+    # The request states no timing, so its record states none either.
+    assert generation.elapsed_milliseconds is None and generation.speed_tokens_per_second == 0
     assert call(env, body).status_code == 200
 
 

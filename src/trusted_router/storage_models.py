@@ -1332,7 +1332,11 @@ class Generation:
         operator_cost_microdollars: int | None = None,
         rampart_byok_reference_microdollars: int | None = None,
     ) -> Generation:
-        elapsed = max(float(body.get("elapsed_seconds") or 0.001), 0.001)
+        # An async-v1 settle's body carries no timing. Unknown is not a
+        # millisecond: that would record a thousand times its output tokens
+        # as its speed.
+        elapsed_raw = body.get("elapsed_seconds")
+        elapsed = max(float(elapsed_raw), 0.001) if elapsed_raw else None
         first_token_raw = body.get("first_token_seconds") or body.get("time_to_first_token_seconds")
         first_token = max(float(first_token_raw), 0.001) if first_token_raw is not None else None
         first_byte_raw = body.get("first_byte_seconds") or body.get("time_to_first_byte_seconds")
@@ -1362,7 +1366,7 @@ class Generation:
             tokens_completion=output_tokens,
             total_cost_microdollars=actual_cost_microdollars,
             usage_type=UsageType.coerce(usage_type or authorization.usage_type),
-            speed_tokens_per_second=output_tokens / elapsed,
+            speed_tokens_per_second=output_tokens / elapsed if elapsed is not None else 0.0,
             finish_reason=str(body.get("finish_reason") or "stop"),
             status=str(body.get("status") or "success"),
             streamed=bool(body.get("streamed", False)),
@@ -1386,7 +1390,9 @@ class Generation:
             # control-plane activity index never persists them.
             tool_calls=None,
             provider=provider,
-            elapsed_milliseconds=_seconds_to_milliseconds(elapsed),
+            elapsed_milliseconds=(
+                _seconds_to_milliseconds(elapsed) if elapsed is not None else None
+            ),
             first_token_milliseconds=(
                 _seconds_to_milliseconds(first_token) if first_token is not None else None
             ),
@@ -1607,7 +1613,13 @@ class ProviderBenchmarkSample:
             input_tokens=generation.tokens_prompt,
             output_tokens=generation.tokens_completion,
             total_cost_microdollars=generation.total_cost_microdollars,
-            speed_tokens_per_second=generation.speed_tokens_per_second,
+            # A generation says 0 for a speed it does not know; a sample can
+            # say it does not know, so no median counts it.
+            speed_tokens_per_second=(
+                generation.speed_tokens_per_second
+                if generation.elapsed_milliseconds is not None
+                else None
+            ),
             elapsed_milliseconds=generation.elapsed_milliseconds,
             first_token_milliseconds=generation.first_token_milliseconds,
             ttfb_milliseconds=generation.ttfb_milliseconds,
