@@ -5,11 +5,13 @@ import re
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 from bs4 import BeautifulSoup
 
 from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_html
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
+from trusted_router.provider_contracts import SOLAR_DECISIONS
 
 SLUG = "upstage"
 BASE_URL = "https://api.upstage.ai/v1"
@@ -204,6 +206,38 @@ def _load_prices() -> dict[str, ModelPrice]:
     return prices
 
 
+_decisions: set[str] = set()
+
+
+def _split_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    _decisions.clear()
+    chat = []
+    for row in rows:
+        mid = f"upstage/{row.get('id')}"
+        if mid in SOLAR_DECISIONS:
+            _decisions.add(mid)
+        else:
+            chat.append(row)
+    return chat
+
+
+def decision_row(mid: str) -> dict[str, Any]:
+    if mid not in SOLAR_DECISIONS:
+        raise ValueError("unreviewed Upstage decision model")
+    native = mid.removeprefix("upstage/")
+    # Both cards quote the same input and cache tariff. Never use the
+    # underlying Solar Mini chat price. Require review before Dec 23 KST.
+    return {
+        "id": mid, "upstream_id": native, "title": native, "display_name": native.replace("-", " ").title(),
+        "model_type": "decision", "input_modalities": ["text"], "output_modalities": ["decision"],
+        "endpoints": ["decide"], "context_length": 512000, "status": 1, "routable": True,
+        "supported_features": [], "supported_sampling_parameters": [],
+        "pricing_source": f"https://console.upstage.ai/docs/models/{native}",
+        "pricing_valid_until": "2026-12-22T15:00:00+00:00",
+        "input_token_price_per_m": 100000, "output_token_price_per_m": 0,
+    }
+
+
 CATALOG = DirectOpenAIProvider(
     DirectOpenAIProviderSpec(
         slug=SLUG,
@@ -211,6 +245,7 @@ CATALOG = DirectOpenAIProvider(
         api_key_env="UPSTAGE_API_KEY",
         explicit_model_map=EXPLICIT_MODEL_MAP,
         price_loader=_load_prices,
+        normalize_rows=_split_rows,
         canary_max_tokens=96,
         canary_require_visible_content=True,
         canary_require_usage=True,
@@ -224,6 +259,11 @@ fetch = CATALOG.fetch
 
 
 def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
+    for mid in sorted(_decisions):
+        row = decision_row(mid)
+        CATALOG.discovered_rows[mid] = row
+        CATALOG.upstream_id_map[mid] = row["upstream_id"]
+        result.prices[mid] = ModelPrice(row["input_token_price_per_m"], 0)
     before = CATALOG.manifest_path.read_bytes() if CATALOG.manifest_path.exists() else None
     notes = CATALOG.write_provider_manifest(result)
     if before == CATALOG.manifest_path.read_bytes():

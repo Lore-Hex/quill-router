@@ -450,6 +450,8 @@ _QCP_1044_NEW_EXPLICIT_ORIGIN = {
     ("deepinfra", "qwen/qwen3-reranker-8b"),
     ("deepinfra", "nace-ai/drex-max"),
     ("deepinfra", "nace-ai/drex-max-finance"),
+    ("upstage", "upstage/solar-decide"),
+    ("upstage", "upstage/solar-decide-flash"),
     ("deepinfra", "qwen/qwen3-asr-0.6b"),
     ("deepinfra", "qwen/qwen3-asr-1.7b"),
     ("deepinfra", "nvidia/nemotron-3.5-transcribe"),

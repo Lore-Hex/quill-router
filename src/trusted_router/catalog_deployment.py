@@ -13,6 +13,7 @@ from trusted_router.provider_contracts import (
     DREX_DECISIONS,
     MISTRAL_TYPED_MODELS,
     QCP_1044_GCP_ROUTES,
+    SOLAR_DECISIONS,
     TINFOIL_INKLING_SMALL,
     maple_managed_endpoint,
     provider_model_available_from_gateway_region,
@@ -53,6 +54,11 @@ def unavailable_gateway_routes() -> frozenset[tuple[str, str]]:
 
 
 def _runtime_catalog_available(endpoint: ModelEndpoint, control_plane_region: str) -> bool:
+    if endpoint.model_id in SOLAR_DECISIONS and (
+        endpoint.provider != "upstage" or endpoint.usage_type != "Credits"
+        or endpoint.upstream_id != endpoint.model_id.removeprefix("upstage/")
+    ):
+        return False
     if endpoint.model_id in DREX_DECISIONS and (
         endpoint.provider != "deepinfra" or endpoint.usage_type != "Credits" or endpoint.upstream_id != endpoint.model_id
     ):
@@ -115,7 +121,8 @@ def apply_gateway_admission_holds(
         alibaba_image = endpoint.provider == "alibaba" and endpoint.model_id in ALIBABA_IMAGES
         runtime_unavailable = (
             (endpoint.provider == "maple" or bedrock_runtime or google_decision or tinfoil_inkling or mistral_typed
-             or gcp_1044 or alibaba_image or xai_image or endpoint.model_id in DREX_DECISIONS)
+             or gcp_1044 or alibaba_image or xai_image or endpoint.model_id in DREX_DECISIONS
+             or endpoint.model_id in SOLAR_DECISIONS)
             and not _runtime_catalog_available(endpoint, region)
         )
         mantle_unavailable = endpoint.provider == "amazon-bedrock" and not bedrock_runtime and legacy_bedrock_unavailable

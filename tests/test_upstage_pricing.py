@@ -385,6 +385,39 @@ def _freeze_clock(monkeypatch, moment: str) -> None:
     monkeypatch.setattr(upstage, "datetime", _Clock)
 
 
+def test_decide_has_no_chat_or_byok_route(monkeypatch, tmp_path):
+    import json
+
+    from scripts.pricing.providers import _direct_openai
+    from trusted_router.catalog import MODEL_ENDPOINTS, MODELS
+    from trusted_router.provider_manifest_policy import decision_manifest_price_is_valid
+
+    _freeze_clock(monkeypatch, "2026-12-09T00:00:00")
+    native = ["solar-decide", "solar-decide-flash"]
+    catalog, path = _stub_refresh(
+        monkeypatch, tmp_path, page=LIVE_PAGE.read_text(encoding="utf-8"),
+        listed=["solar-pro4", "solar-mini-4-5", *native],
+    )
+    calls = []
+    monkeypatch.setattr(_direct_openai, "probe_openai_chat", lambda **kw: calls.append(kw["model"]) or True)
+    upstage.write_provider_manifest(catalog.fetch())
+    assert set(native).isdisjoint(calls)
+    rows = {r["id"]: r for r in json.loads(path.read_text())["models"]}
+    for name in native:
+        mid = "upstage/" + name
+        row = rows[mid]
+        assert decision_manifest_price_is_valid(row)
+        assert not decision_manifest_price_is_valid({**row, "upstream_id": "solar-pro4"})
+        assert not decision_manifest_price_is_valid({**row, "input_token_price_per_m": 10_000})
+        assert not decision_manifest_price_is_valid({**row, "pricing_valid_until": None})
+        assert MODELS[mid].supports_decide and not MODELS[mid].supports_chat
+        (route,) = [r for r in MODEL_ENDPOINTS.values() if r.model_id == mid]
+        assert (route.provider, route.upstream_id, route.usage_type) == ("upstage", name, "Credits")
+        assert route.prompt_price_microdollars_per_million_tokens == 105_500
+        assert route.completion_price_microdollars_per_million_tokens == 0
+        assert not route.catalog_is_current(at=datetime(2026, 12, 22, 15, tzinfo=UTC))
+
+
 def test_live_page_refresh_with_stubbed_discovery_renews_manifest(monkeypatch, tmp_path):
     import json
 

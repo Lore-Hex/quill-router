@@ -7,7 +7,11 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from trusted_router.pricing import provider_manifest_price_profile_is_valid
-from trusted_router.provider_contracts import DREX_DECISIONS, baseten_systemone_model_reviewed
+from trusted_router.provider_contracts import (
+    DREX_DECISIONS,
+    SOLAR_DECISIONS,
+    baseten_systemone_model_reviewed,
+)
 
 # Every provider whose live scraper can fall back to a committed manifest is
 # quarantined independently when that manifest ages out. All of them have CI
@@ -121,6 +125,8 @@ def decision_manifest_price_is_valid(row: dict[str, Any]) -> bool:
             or (row.get("upstream_id") == model_id and baseten_systemone_model_reviewed(model_id, model_id))
             or (model_id in DREX_DECISIONS and row.get("upstream_id") == model_id
                 and isinstance(row.get("pricing_valid_until"), str))
+            or (model_id in SOLAR_DECISIONS and row.get("upstream_id") == model_id.removeprefix("upstage/")
+                and prompt == 100_000 and row.get("pricing_valid_until") == "2026-12-22T15:00:00+00:00")
         )
         and (
             hold is None
