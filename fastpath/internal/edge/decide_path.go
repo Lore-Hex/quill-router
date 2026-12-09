@@ -2,6 +2,7 @@ package edge
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"maps"
@@ -154,8 +155,19 @@ const (
 )
 
 // refundMoney is a refund's money fields, Python's
-// _fastpath_release_after_failure's (gateway.py).
-var refundMoney = []byte(`{"charge":0,"estimate":0}`)
+// _fastpath_release_after_failure's (gateway.py): they carry the
+// authorization's boot, which a refund in the drain log states nowhere else.
+func refundMoney(kid string) []byte {
+	b, err := json.Marshal(struct {
+		Boot     []byte `json:"boot"`
+		Charge   int64  `json:"charge"`
+		Estimate int64  `json:"estimate"`
+	}{Boot: []byte(kid)})
+	if err != nil {
+		panic(err) // Bytes and integers always encode.
+	}
+	return b
+}
 
 // Inserter writes an admitted decision's two rows and reports what the
 // commit, and its one read-back, prove (store.Store.InsertLeasedAuthorization).
@@ -579,7 +591,7 @@ func (e *Edge) decide(w http.ResponseWriter, r *http.Request, at time.Time, mark
 	}
 	composed, err := d.Finish(got.Envelope, got.EndOfLife)
 	if err != nil {
-		dp.refund(admitter, got.Envelope)
+		dp.refund(admitter, got.Envelope, d.Kid)
 		return pass(PassCompose)
 	}
 	insertStarted := time.Now()
@@ -632,10 +644,10 @@ func (e *Edge) decide(w http.ResponseWriter, r *http.Request, at time.Time, mark
 		writeAnswer(w, gwauth.UnavailableStatus, gwauth.Unavailable(timing(rpcs+2)))
 		return true, passed
 	case store.ScopeTaken:
-		dp.refund(admitter, got.Envelope)
+		dp.refund(admitter, got.Envelope, d.Kid)
 		return pass(PassInsertScopeTaken)
 	}
-	dp.refund(admitter, got.Envelope)
+	dp.refund(admitter, got.Envelope, d.Kid)
 	return pass(PassInsertFailed)
 }
 
@@ -902,13 +914,13 @@ func writeAnswer(w http.ResponseWriter, status int, body []byte) {
 // refund gives back a hold nothing of ours can have landed under, beside
 // the pass and within RefundBudget. A refund that is not sent ends with the
 // lease, as Python's does.
-func (dp *decider) refund(a Admitter, envelope string) {
+func (dp *decider) refund(a Admitter, envelope, kid string) {
 	dp.refunds.Add(1)
 	go func() {
 		defer dp.refunds.Done()
 		ctx, cancel := context.WithTimeout(context.Background(), RefundBudget)
 		defer cancel()
-		got := a.Refund(ctx, frontdoor.RefundOf{Envelope: envelope, Money: refundMoney})
+		got := a.Refund(ctx, frontdoor.RefundOf{Envelope: envelope, Money: refundMoney(kid)})
 		switch got.Status {
 		case frontdoor.Won, frontdoor.Recorded, frontdoor.Settled:
 			dp.count(func(t *decideTally) { t.refunded++ })

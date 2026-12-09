@@ -30,6 +30,7 @@ from trusted_router.token_auction.lifecycle import (
     MAX_ORDER_DEADLINE_SECONDS,
     MAX_ORDER_REQUESTS,
     OFFER_PAUSED_FOR_ERRORS,
+    OPEN_ORDER_STATUSES,
     GrantStatus,
     OfferStatus,
     OnDeadline,
@@ -76,12 +77,14 @@ def test_each_partial_index_covers_only_the_rows_its_reader_asks_for() -> None:
     the withdrawn ones, so a model can be offered again."""
     predicates = dict(re.findall(r"INDEX IF NOT EXISTS (\w+)\n[^;]*\n\s+WHERE ([^;]*);", SCHEMA))
     book = ", ".join(sorted(f"'{status.value}'" for status in BOOK_STATUSES))
+    open_ = ", ".join(sorted(f"'{status.value}'" for status in OPEN_ORDER_STATUSES))
 
     assert predicates == {
         "auction_offers_book": f"status = '{OfferStatus.LIVE.value}'",
         "auction_offers_one_per_model": f"status <> '{OfferStatus.WITHDRAWN.value}'",
         "auction_orders_book": f"status IN ({book})",
         "auction_orders_pending": f"status = '{OrderStatus.PENDING_NEW.value}'",
+        "auction_orders_open_by_owner": f"status IN ({open_})",
         "auction_grants_to_claim": f"status = '{GrantStatus.OFFERED.value}'",
         "auction_grants_to_claim_by_grade": f"status = '{GrantStatus.OFFERED.value}'",
         "auction_grants_offered_by_order": f"status = '{GrantStatus.OFFERED.value}'",
@@ -580,6 +583,7 @@ INDEXES = {
     "auction_orders_book": (False, ["grade", "deadline"]),
     "auction_orders_pending": (False, ["grade"]),
     "auction_orders_by_owner": (False, ["owner", "created_at DESC", "order_id DESC"]),
+    "auction_orders_open_by_owner": (False, ["owner", "created_at DESC", "order_id DESC"]),
     "auction_grants_to_claim": (False, ["created_at", "grant_id"]),
     "auction_grants_to_claim_by_grade": (False, ["grade", "created_at", "grant_id"]),
     "auction_grants_offered_by_order": (False, ["order_id", "created_at", "grant_id"]),
