@@ -40,6 +40,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from scripts.pricing.catalog_pages import collect_catalog, collect_text_pages
+from scripts.pricing.tinfoil_audio import VOXTRAL_HOLD
 from trusted_router.pricing import provider_manifest_price_profile_is_valid
 from trusted_router.provider_contracts import BASETEN_SYSTEMONE_HOLD_REASON
 
@@ -877,6 +878,8 @@ def reconcile_manifest_tombstones(
         # Vertex rechecks adapter support, complete pricing/limits and a live
         # canary before recovering this machine-created classification.
         "unsupported-vertex-api",
+        # Tinfoil checks the complete Voxtral contract again on every fetch.
+        VOXTRAL_HOLD,
         # Code-owned, not an operator decision: provider_contracts decides
         # which Baseten System One IDs are reviewed, and the Baseten writer
         # reapplies this hold to every unreviewed ID at the final manifest
@@ -987,6 +990,7 @@ def reconcile_manifest_tombstones(
         classified_hold = row.get("routable") is False and reason in {
             "provider-canary-failed", "vertex-metadata-unavailable",
             "vertex-price-context-incomplete", "unsupported-vertex-api",
+            VOXTRAL_HOLD,
         }
         if model_id not in priced_ids and not operator_hold and not classified_hold:
             row["routable"] = False
