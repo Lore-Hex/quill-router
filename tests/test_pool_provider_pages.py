@@ -463,9 +463,24 @@ def test_c8_paused_offer_turn_on_replacement_and_index_unavailable(
     assert soup.find("form", attrs={"action": "/provider/chutes/offers"}) is None
 
 
+def _offers_without_neurometric(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A live catalog refresh can restore Neurometric's open-grade routes.
+    # Exercise the empty seller state independently of that availability.
+    monkeypatch.setattr(
+        offerable,
+        "offerable_pairs",
+        lambda: (
+            OfferablePair("advanced", "chutes", "moonshotai/kimi-k3"),
+            OfferablePair("professional", "tinfoil", "deepseek/deepseek-v4.1-flash-1017"),
+            OfferablePair("efficient", "chutes", "deepseek/deepseek-v4-flash-0731"),
+        ),
+    )
+
+
 def test_c8c_provider_with_no_offerable_models_shows_qualifying_list_and_no_form(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _offers_without_neurometric(monkeypatch)
     fake = FakeExchange()
     _install_fake_exchange(monkeypatch, fake)
     client = _make_client()
@@ -828,7 +843,9 @@ def test_offers_page_create_form_checkbox_button_and_no_form_states(
     assert "0 offers" in soup.get_text(" ", strip=True)
 
     # 2. No-choice state.
-    r_no_models = client.get("/provider/neurometric/offers")
+    with monkeypatch.context() as empty_seller:
+        _offers_without_neurometric(empty_seller)
+        r_no_models = client.get("/provider/neurometric/offers")
     assert r_no_models.status_code == 200
     soup_nm = _assert_no_inline_script_style_or_handlers(r_no_models.text)
     assert soup_nm.find("form", attrs={"action": "/provider/neurometric/offers"}) is None
