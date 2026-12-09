@@ -442,6 +442,9 @@ _MISTRAL_EXPLICIT_ORIGIN = {
 
 _QCP_1044_NEW_EXPLICIT_ORIGIN = {
     ("bfl", "black-forest-labs/flux-3-image-klein"),
+    ("alibaba", "qwen/qwen-image-3"),
+    ("alibaba", "qwen/qwen-image-3-pro"),
+    ("alibaba", "qwen/qwen-image-2.1-pro"),
     ("deepinfra", "qwen/qwen3-reranker-0.6b"),
     ("deepinfra", "qwen/qwen3-reranker-8b"),
     ("deepinfra", "qwen/qwen3-asr-0.6b"),

@@ -13,7 +13,16 @@ from typing import Final
 
 from trusted_router.pricing import customer_fixed_price_microdollars
 
+# Frankfurt workspace (Global serving scope), single square 1024px output.
+# Native IDs retain the provider's ".0"; public IDs follow the model family.
+ALIBABA_IMAGES: Final = {
+    "qwen/qwen-image-3": ("qwen-image-3.0", 24_754),
+    "qwen/qwen-image-3-pro": ("qwen-image-3.0-pro", 34_380),
+    "qwen/qwen-image-2.1-pro": ("qwen-image-2.1-pro", 35_333),
+}
+
 IMAGE_MODEL_IDS: Final[tuple[str, ...]] = (
+    *ALIBABA_IMAGES,
     "openai/gpt-image-2.5-flare",
     "openai/gpt-image-2.5-sunburst",
     "google/gemini-3.1-flash-image",
@@ -56,6 +65,7 @@ GEMINI_IMAGE_MODEL_IDS: Final[frozenset[str]] = frozenset(
 )
 
 FIXED_IMAGE_PRICES_MICRODOLLARS: Final[dict[str, dict[str, int]]] = {
+    **{model: {"1k": price} for model, (_, price) in ALIBABA_IMAGES.items()},
     "recraft/recraftv4_1_pro": {"2k": 210_000},
     "recraft/recraftv4_1_utility_pro": {"2k": 210_000},
     "recraft/recraftv4_1": {"1k": 35_000},
