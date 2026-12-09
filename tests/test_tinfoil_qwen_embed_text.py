@@ -20,7 +20,7 @@ import pytest
 from scripts.pricing.providers import tinfoil
 from tests.pinned_manifests import CONFIDENTIAL_MEDIA_ROUTES, serve_manifest_rows
 from tests.provider_holds import committed_row
-from tests.test_decide_models import _authorize
+from tests.test_decide_models import _assert_no_financial_side_effects, _authorize
 from trusted_router import catalog, provider_lifecycle
 from trusted_router.catalog_data import (
     PRIVACY_TIER_CONFIDENTIAL,
@@ -29,6 +29,7 @@ from trusted_router.catalog_data import (
 )
 from trusted_router.config import Settings
 from trusted_router.gateway_confidential_routes import gateway_supports_floor
+from trusted_router.provider_contracts import provider_model_available_from_gateway_region
 from trusted_router.request_capabilities import endpoint_capabilities
 from trusted_router.routing import embeddings_route_endpoint_candidates
 from trusted_router.token_auction.offerable import offerable_pairs
@@ -143,9 +144,39 @@ async def test_gateway_authorizes_a_confidential_embedding(floor: str) -> None:
     response = await _authorize({
         "model": MODEL, "route_type": "embeddings",
         "estimated_input_tokens": 12, "max_output_tokens": 1,
-        "provider": {"min_privacy": floor},
+        "provider": {"min_privacy": floor}, "region": "us-central1",
     })
     assert response.status_code == 200, response.text
     payload = _payload(response)
     assert (payload["provider"], payload["model"], payload["upstream_model"]) == ("tinfoil", MODEL, NATIVE)
     assert all(c["provider"] == "tinfoil" for c in payload.get("route_candidates", []))
+
+
+@pytest.mark.parametrize(("gateway_region", "available"), [
+    ("us-central1", True), ("us-east4", True), ("europe-west4", True), ("us-west1", True),
+    ("aws-eu-west-3", False), ("aws-eu-west-1", False), ("azure-australiaeast", False),
+    ("azure-uaenorth", False), ("eu-west-3", False), ("unknown", False), ("", False),
+])
+def test_only_gcp_gateways_run_the_release_that_admits_it(gateway_region: str, available: bool) -> None:
+    # QCP #1092 is rolled out on the GCP fleet only; a control plane on any
+    # cloud must not hand this route to an AWS, Azure or unnamed gateway.
+    assert provider_model_available_from_gateway_region("tinfoil", MODEL, gateway_region) is available
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("served")
+@pytest.mark.parametrize(("region", "expected"), [
+    ("us-central1", 200), ("europe-west4", 200), ("aws-eu-west-3", 400), ("azure-australiaeast", 400),
+    ("unknown", 400), (None, 400),
+])
+async def test_authorize_follows_the_requesting_gateway(region: str | None, expected: int) -> None:
+    body: dict[str, Any] = {
+        "model": MODEL, "route_type": "embeddings", "estimated_input_tokens": 12, "max_output_tokens": 1,
+        "provider": {"only": ["tinfoil"], "min_privacy": "confidential", "allow_fallbacks": False},
+    }
+    if region is not None:
+        body["region"] = region
+    response = await _authorize(body)
+    assert response.status_code == expected, response.text
+    if expected != 200:
+        _assert_no_financial_side_effects()
