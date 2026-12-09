@@ -9,6 +9,7 @@ import pytest
 
 from scripts import check_price_spike
 from scripts.check_price_spike import _load_provider_manifests, _summary_line, check
+from trusted_router.provider_lifecycle import provider_model_retired
 
 ROOT = Path(__file__).parents[1]
 AZURE_MANIFEST = ROOT / "src" / "trusted_router" / "data" / "provider_models" / "azure.json"
@@ -589,19 +590,26 @@ def test_provider_manifest_loader_covers_azure_chat_and_decision() -> None:
     manifest = json.loads(AZURE_MANIFEST.read_text(encoding="utf-8"))
     manifest_ids = {row["id"] for row in manifest["models"]}
 
-    assert len(manifest_ids) == 10
-    assert AZURE_OPENROUTER_ABSENT_IDS <= manifest_ids
+    # Only a retired model may leave the manifest, or stay in it without prices.
+    assert all(
+        provider_model_retired("azure", model_id)
+        for model_id in AZURE_OPENROUTER_ABSENT_IDS - manifest_ids
+    )
+    priced = [row for row in manifest["models"] if "input_token_price_per_m" in row]
+    for row in manifest["models"]:
+        assert row in priced or provider_model_retired("azure", row["id"]), row["id"]
 
     loaded = _load_provider_manifests(AZURE_MANIFEST.parent)
     expected_base_routes = {
         f"{row['id']} [azure:azure:{row['upstream_id']}]"
-        for row in manifest["models"]
+        for row in priced
     }
-    assert len(expected_base_routes) == len(manifest_ids) == 10
+    assert len(expected_base_routes) == len(priced)
     assert expected_base_routes <= loaded.keys()
-    decision = loaded["microsoft/microsoft-decision-1 [azure:azure:tr-decision-1]"]
-    assert Decimal(decision["prompt"]) == Decimal("0.000000042")
-    assert Decimal(decision["completion"]) == 0
+    if not provider_model_retired("azure", "microsoft/microsoft-decision-1"):
+        decision = loaded["microsoft/microsoft-decision-1 [azure:azure:tr-decision-1]"]
+        assert Decimal(decision["prompt"]) == Decimal("0.000000042")
+        assert Decimal(decision["completion"]) == 0
     expected_cached_routes = {
         f"{row['id']} [azure:azure:{row['upstream_id']}] cached-input"
         for row in manifest["models"]
@@ -826,7 +834,8 @@ def test_individual_depriced_provider_row_remains_nonblocking(
 
 def test_provider_manifest_loader_rejects_partial_price_pair(tmp_path: Path) -> None:
     manifest = json.loads(AZURE_MANIFEST.read_text(encoding="utf-8"))
-    manifest["models"][0].pop("output_token_price_per_m")
+    target = next(row for row in manifest["models"] if row["id"] == AZURE_SPIKE_TARGET)
+    target.pop("output_token_price_per_m")
     manifest_dir = _write_provider_manifest_dir(tmp_path, "partial", manifest)
 
     with pytest.raises(ValueError, match="both input and output prices"):
@@ -835,7 +844,8 @@ def test_provider_manifest_loader_rejects_partial_price_pair(tmp_path: Path) -> 
 
 def test_provider_manifest_loader_rejects_duplicate_stable_rate(tmp_path: Path) -> None:
     manifest = json.loads(AZURE_MANIFEST.read_text(encoding="utf-8"))
-    manifest["models"].append(dict(manifest["models"][0]))
+    target = next(row for row in manifest["models"] if row["id"] == AZURE_SPIKE_TARGET)
+    manifest["models"].append(dict(target))
     manifest_dir = _write_provider_manifest_dir(tmp_path, "duplicate", manifest)
 
     with pytest.raises(ValueError, match="duplicate provider-manifest rate"):
