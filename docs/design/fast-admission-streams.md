@@ -576,20 +576,31 @@ Python's reaper:
 
 - never books a row with `fastpath_envelope` (the guard on
   `snapshot_booked`, `storage_gcp_authorize.py:1463`);
-- finalizes a leased row with no `started_at` as today, `refunded`;
-- for a leased row with `started_at`, reads `/v1/disposition`:
-  `reaped_snapshot` with a cost writes today's snapshot records (the
+- reads `/v1/disposition` for every leased row, with or without
+  `started_at` (until #3329's step 4 it finalized one with no `started_at`
+  `refunded` without asking, which a settle the lease had won then found
+  closed):
+  `reaped_snapshot` with a cost and a snapshot writes today's snapshot records (the
   generation from the row's `delivered_usage` and selected endpoint,
   `finish_reason: reaped_snapshot`, `settled_from: heartbeat`,
   `storage_gcp_authorize.py:1466-1531`) with the lease's cost, through
-  `typed_finalize_leased_result` with nothing booked; `refunded` or
-  `released` finalizes `refunded`; `settled` leaves it to the settle's
+  `typed_finalize_leased_result` with nothing booked; `refunded`,
+  `released`, or a reap at no cost of a row with no snapshot (the
+  auditor's uncharged reap at a hold's end of life) finalizes `refunded`;
+  a charged reap of a row with no snapshot, which no owner makes, is left
+  pending and logged as an error; `settled` leaves it to the settle's
   intent, and alerts when the row has no settle intent (a settle the lease
   booked that Python never recorded); `pending` pushes the expiry out by
   the grace and alerts once the hold's end of life plus the grace and the
   drain's overdue allowance have passed. A front door that does not
   answer, answers an error, or does not serve `/v1/disposition` reads as
-  `pending`, never as `refunded`.
+  `pending`, never as `refunded`. Whatever it writes starts both rows'
+  retention, unless an intent of theirs is unfinished. A refunded row counts
+  as one the reaper refunded, in its line and its alerts.
+
+A terminal that reaches the lease after it ended the hold uncharged (a
+refund, a release, or that zero reap) records a refund, since no other
+intent would; a settle never records its own charge over one.
 
 It never sends a refund for a heartbeated stream: in a draining lease that
 refund could precede the auditor's reap in the drain log and charge

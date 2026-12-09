@@ -161,12 +161,12 @@ def _authorization(*, snapshot: bool = True) -> GatewayAuthorization:
 
 @pytest.mark.parametrize("answer", [REAP_WON, {"Status": "settled", "Outcome": "reaped_snapshot", "Cost": 0,
                                                "CostKnown": True}], ids=["won_reap", "auditor_zero_reap"])
-def test_a_reap_of_a_hold_no_heartbeat_reached_keeps_todays_handling(answer: dict[str, Any]) -> None:
+def test_a_reap_of_a_hold_no_heartbeat_reached(answer: dict[str, Any]) -> None:
     """The auditor reaps an open hold with no heartbeat at its end of life,
     uncharged: no snapshot to record. A settle keeps its own generation at
-    the lease's cost, outcome settled, as before; a refund stays undecided,
-    as before; and a won reap, which no owner makes of such a hold, stays
-    undecided."""
+    the lease's cost, outcome settled, as before; a refund records a refund,
+    which no other intent would; and a won reap, which no owner makes of
+    such a hold, stays undecided."""
     plain = _authorization(snapshot=False)
     generation = Generation(id="gen-1", request_id="r", workspace_id=WORKSPACE, key_hash="k", model="m",
                             provider_name="p", app="a", tokens_prompt=1, tokens_completion=1,
@@ -183,9 +183,9 @@ def test_a_reap_of_a_hold_no_heartbeat_reached_keeps_todays_handling(answer: dic
     assert decision.outcome is None and decision.success and decision.charge == 0
     assert decision.generation is not None and decision.generation.id == "gen-1"
     assert decision.generation.total_cost_microdollars == 0
-    with pytest.raises(fastpath_settle.Undecided):
-        fastpath_settle.forward_terminal(_Terminal(answer), plain, success=False, charge=0,  # type: ignore[arg-type]
-                                         generation=None)
+    refund = fastpath_settle.forward_terminal(_Terminal(answer), plain, success=False, charge=0,  # type: ignore[arg-type]
+                                              generation=None)
+    assert refund == fastpath_settle.Decision(success=False, charge=0, generation=None)
 
 
 @pytest.mark.parametrize("success", [True, False], ids=["settle", "refund"])
@@ -201,14 +201,13 @@ def test_a_terminal_after_a_reap_is_decided_as_the_snapshot(success: bool, answe
 @pytest.mark.parametrize(
     ("success", "answer"),
     [
-        (True, {"Status": "won", "Kind": "refund", "Charge": 0}),
         (False, {"Status": "won", "Kind": "settle", "Charge": 9}),
         (False, {"Status": "settled", "Outcome": "settled", "Cost": 9, "CostKnown": True}),
         (True, {"Status": "settled", "Outcome": "reaped_snapshot"}),
         (False, {"Status": "settled", "Outcome": "reaped_snapshot"}),
         (True, {"Status": "recorded"}),
     ],
-    ids=["settle_lost_to_refund", "refund_lost_to_settle", "refund_after_a_closed_settle",
+    ids=["refund_lost_to_settle", "refund_after_a_closed_settle",
          "settle_after_a_reap_of_unknown_cost", "refund_after_a_reap_of_unknown_cost", "recorded"],
 )
 def test_what_the_lease_has_not_decided_for_this_terminal_stays_undecided(success: bool, answer: dict[str, Any]) -> None:
@@ -216,6 +215,23 @@ def test_what_the_lease_has_not_decided_for_this_terminal_stays_undecided(succes
         fastpath_settle.forward_terminal(
             _Terminal(answer), _authorization(), success=success, charge=300, generation=None,  # type: ignore[arg-type]
         )
+
+
+@pytest.mark.parametrize("snapshot", [True, False], ids=["stream", "plain"])
+@pytest.mark.parametrize(
+    ("success", "won"), [(True, "refund"), (True, "release"), (False, "release")],
+    ids=["settle_after_a_refund", "settle_after_a_release", "refund_after_a_release"],
+)
+def test_a_terminal_after_an_uncharged_end_records_a_refund(success: bool, won: str, snapshot: bool) -> None:
+    """The lease ended the hold uncharged first, by a refund or by releasing
+    it: this terminal records that, since a release has no intent of
+    Python's to record it, and the records are a refund's, never this
+    settle's charge."""
+    decision = fastpath_settle.forward_terminal(
+        _Terminal({"Status": "won", "Kind": won, "Charge": 0}), _authorization(snapshot=snapshot),  # type: ignore[arg-type]
+        success=success, charge=300 if success else 0, generation=None,
+    )
+    assert decision == fastpath_settle.Decision(success=False, charge=0, generation=None)
 
 
 def test_a_settle_after_a_closed_lease_settle_keeps_its_own_records() -> None:
@@ -303,7 +319,7 @@ def test_the_reaper_leaves_a_heartbeated_leased_row_to_its_lease(fleet: _Fleet) 
     now = _expire(database, authorization)
     result = store.reap_expired_reservations_result(now=now, limit=10, snapshot_booking_enabled=True)
     assert result.count == 0 and result.leased == (authorization.id,)
-    assert result.outcome_counts["leased_stream"] == 1
+    assert result.outcome_counts["leased"] == 1
     still = store.get_gateway_authorization(authorization.id)
     assert still is not None and not still.settled
     assert not database.reservations[authorization.credit_reservation_id]["settled"]
@@ -326,6 +342,9 @@ def test_a_reaped_disposition_records_the_snapshot_at_the_lease_cost(fleet: _Fle
     assert ("/v1/disposition", {"Envelope": "sealed-pilot"}) in fleet.seen
     assert "/v1/refund" not in fleet.paths()
     _assert_reaped(store, database, key, authorization.id, 55)
+    # With no intent to resolve, the reaper starts both rows' retention.
+    assert database.gateway_authorizations[authorization.id]["terminal_at"] is not None
+    assert database.reservations[authorization.credit_reservation_id]["terminal_at"] is not None
 
 
 @pytest.mark.parametrize("outcome", ["refunded", "released"])
@@ -414,9 +433,9 @@ def test_a_settle_after_the_auditors_zero_reap_of_a_plain_hold_keeps_its_records
     fleet.answers["/v1/refund"] = (200, {"Status": "settled", "Outcome": "reaped_snapshot", "Cost": 0, "CostKnown": True})
     data = gateway._settle_gateway_authorization(_settle_body(second, success=False), success=False,
                                                  settings=_pilot())["data"]
-    assert data["disposition"] == "intent_durable"
-    still = store.get_gateway_authorization(second["authorization_id"])
-    assert still is not None and not still.settled
+    assert data["already_settled"] is True and data["finalization_outcome"] == "refunded"
+    refunded = store.get_gateway_authorization(second["authorization_id"])
+    assert refunded is not None and refunded.settled and refunded.finalization_outcome == "refunded"
 
 
 class _ReconcileStore:
@@ -506,14 +525,125 @@ def test_a_disposition_pending_past_the_end_of_life_is_told(fleet: _Fleet, caplo
     assert [r for r in caplog.records if r.getMessage().startswith("fastpath.leased_reap_overdue ")]
 
 
-def test_a_leased_row_with_no_heartbeat_is_refunded_as_today(fleet: _Fleet) -> None:
+def _plain_reap_pass(
+    fleet: _Fleet, disposition: dict[str, Any], *, tags: dict[str, str] | None = None,
+) -> tuple[Any, Any, GatewayAuthorization, dict[str, Any]]:
+    """A leased row no heartbeat reached, expired, through a drain pass whose
+    front door answers its disposition."""
     store, database, key = _seed()
     authorized = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
+    if tags is not None:
+        row = database.gateway_authorizations[authorized["authorization_id"]]
+        payload = json.loads(row["payload"])
+        payload["tags"] = tags
+        row["payload"] = json.dumps(payload)
     authorization = store.get_gateway_authorization(authorized["authorization_id"])
-    assert authorization is not None
+    assert authorization is not None and authorization.started_at is None
     now = _expire(database, authorization)
     result = store.reap_expired_reservations_result(now=now, limit=10, snapshot_booking_enabled=True)
-    assert result.count == 1 and result.leased == ()
-    finalized = store.get_gateway_authorization(authorization.id)
-    assert finalized is not None and finalized.finalization_outcome == "refunded"
+    assert result.count == 0 and result.leased == (authorization.id,)
     assert "/v1/disposition" not in fleet.paths()
+    fleet.answers["/v1/disposition"] = (200, disposition)
+    return store, database, authorization, settle_outbox_drain.drain_settle_outbox(10)
+
+
+@pytest.mark.parametrize(
+    "disposition",
+    [{"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True},
+     {"Status": "settled", "Outcome": "refunded", "Cost": 0, "CostKnown": True},
+     {"Status": "settled", "Outcome": "reaped_snapshot", "Cost": 0, "CostKnown": True}],
+    ids=["released", "refunded", "zero_reap"],
+)
+def test_a_leased_row_with_no_heartbeat_is_ended_as_its_lease_ended_it(
+    fleet: _Fleet, caplog: pytest.LogCaptureFixture, disposition: dict[str, Any],
+) -> None:
+    """The reaper asks the lease about a leased row no heartbeat reached too,
+    and records the uncharged end the lease made of it: a refund, counted
+    as the reaper's own refunds are, its rows' retention started."""
+    caplog.set_level(logging.INFO)
+    store, database, authorization, drained = _plain_reap_pass(fleet, disposition)
+    assert ("/v1/disposition", {"Envelope": "sealed-pilot"}) in fleet.seen
+    assert "/v1/refund" not in fleet.paths()
+    finalized = store.get_gateway_authorization(authorization.id)
+    assert finalized is not None and finalized.settled and finalized.finalization_outcome == "refunded"
+    assert finalized.finalized_cost_microdollars == 0 and not _generations(database)
+    assert database.gateway_authorizations[authorization.id]["terminal_at"] is not None
+    assert database.reservations[authorization.credit_reservation_id]["terminal_at"] is not None
+    assert drained["reaped"] == 1
+    lines = [r.getMessage() for r in caplog.records]
+    assert sum("metric=gateway_hold_released_expired_total " in line for line in lines) == 1
+    assert any(line.startswith("gateway.reaped count=1 ") and " refunded=1 " in line for line in lines)
+
+
+def test_the_drain_defers_what_its_budget_does_not_reach(fleet: _Fleet, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Past the reads' budget a leased row is left expired and unsettled, for
+    the next pass, and its lease is not asked."""
+    monkeypatch.setattr(settle_outbox_drain, "_RECONCILE_BUDGET_SECONDS", -1.0)
+    store, _database, authorization, drained = _plain_reap_pass(
+        fleet, {"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True},
+    )
+    still = store.get_gateway_authorization(authorization.id)
+    assert still is not None and not still.settled and drained["reaped"] == 0
+    assert "/v1/disposition" not in fleet.paths()
+
+
+def test_rows_past_the_deadline_are_deferred(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[str] = []
+
+    def reconcile(_client: Any, _store: Any, authorization_id: str, **_kwargs: Any) -> str:
+        seen.append(authorization_id)
+        return fastpath_settle.RECONCILED_REAP
+
+    monkeypatch.setattr(fastpath_settle, "reconcile_reaped", reconcile)
+    ticks = iter([0.0, 9.9, 10.0])
+    counts = fastpath_settle.reconcile_reaped_leases(
+        None, object(), ["a", "b", "c"], now=dt.datetime.now(dt.UTC), grace_seconds=300,
+        deadline=10.0, clock=lambda: next(ticks),
+    )
+    assert seen == ["a", "b"]
+    assert counts == {fastpath_settle.RECONCILED_REAP: 2, fastpath_settle.RECONCILED_DEFERRED: 1}
+
+
+def test_our_monitors_leased_row_counts_apart(fleet: _Fleet, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO)
+    _plain_reap_pass(fleet, {"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True},
+                     tags={"purpose": "synthetic_monitoring"})
+    lines = [r.getMessage() for r in caplog.records]
+    assert not any("metric=gateway_hold_released_expired_total " in line for line in lines)
+    assert sum("metric=gateway_hold_released_expired_synthetic_total " in line for line in lines) == 1
+
+
+def test_a_charged_reap_of_a_row_no_heartbeat_reached_is_left_and_told(
+    fleet: _Fleet, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """No owner reaps a hold with no heartbeat at a charge, so the row has
+    no snapshot to record it with: it is left pending and told, never
+    refunded."""
+    caplog.set_level(logging.INFO)
+    store, database, authorization, drained = _plain_reap_pass(
+        fleet, {"Status": "settled", "Outcome": "reaped_snapshot", "Cost": 40, "CostKnown": True},
+    )
+    still = store.get_gateway_authorization(authorization.id)
+    assert still is not None and not still.settled and drained["reaped"] == 0
+    assert [r for r in caplog.records if r.getMessage().startswith("fastpath leased reap without a snapshot ")
+            and r.levelno == logging.ERROR]
+
+
+def test_a_leased_row_with_an_intent_outstanding_keeps_it_from_retention(fleet: _Fleet) -> None:
+    """The reconcile's retention is guarded as an intent's resolution is: a
+    dead intent of the row's keeps both rows from expiring."""
+    store, database, key = _seed()
+    authorized = _leased_stream(store, database, key)
+    authorization = store.get_gateway_authorization(authorized["authorization_id"])
+    assert authorization is not None
+    database.settle_outbox[(authorization.id, "settle")] = {
+        "authorization_id": authorization.id, "intent_kind": "settle", "status": "dead",
+        "workspace_id": WORKSPACE, "actual_cost_micro": 9, "attempts": 9, "settle_origin": "typed",
+        "created_at": "2026-10-01T00:00:00Z", "updated_at": "2026-10-01T00:00:00Z",
+    }
+    fleet.answers["/v1/disposition"] = (200, REAPED)
+    outcome = fastpath_settle.reconcile_reaped(gateway._fastpath_client, store, authorization.id,
+                                               now=dt.datetime.now(dt.UTC), grace_seconds=300)
+    assert outcome == fastpath_settle.RECONCILED_REAP
+    assert database.gateway_authorizations[authorization.id]["terminal_at"] is None
+    assert database.reservations[authorization.credit_reservation_id]["terminal_at"] is None

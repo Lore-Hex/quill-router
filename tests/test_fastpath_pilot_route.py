@@ -436,12 +436,13 @@ def test_a_reap_that_lands_before_the_intent_answers_the_refund_and_asks_no_fron
     door: _Door, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The settle read the leased authorization unsettled; the reaper then
-    finalized it, expired and holding nothing, before the intent was
-    enqueued. The settle answers the stored refund and forwards no charge
-    the records would never show; the drain marks its intent done."""
+    finalized it, expired and holding nothing, as the lease released it,
+    before the intent was enqueued. The settle answers the stored refund and
+    forwards no charge the records would never show; the drain marks its
+    intent done."""
     import datetime as dt
 
-    from trusted_router.services import settle_outbox_drain
+    from trusted_router.services import fastpath_settle, settle_outbox_drain
 
     store, database, key = _seed()
     authorized = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
@@ -450,21 +451,26 @@ def test_a_reap_that_lands_before_the_intent_answers_the_refund_and_asks_no_fron
     now = dt.datetime.now(dt.UTC)
     database.reservations[authorization.credit_reservation_id]["expires_at"] = now - dt.timedelta(seconds=1)
     outbox = gateway.spanner_settle_outbox()
-    reaped: list[int] = []
+    reaped: list[str] = []
+    door.answers["/v1/disposition"] = {"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True}
 
     class _ReapFirst:
         def __getattr__(self, name: str) -> Any:
             return getattr(outbox, name)
 
         def enqueue(self, *args: Any, **kwargs: Any) -> Any:
-            reaped.append(store.reap_expired_reservations_result(now=now, limit=10).count)
+            leased = store.reap_expired_reservations_result(now=now, limit=10).leased
+            reaped.extend(fastpath_settle.reconcile_reaped(
+                gateway._fastpath_front_door(_pilot()), store, aid, now=now, grace_seconds=300,
+            ) for aid in leased)
             return outbox.enqueue(*args, **kwargs)
 
     monkeypatch.setattr(gateway, "spanner_settle_outbox", lambda: _ReapFirst())
     doors_before = len(door.seen)
     data = gateway._settle_gateway_authorization(_settle_body(authorized), success=True, settings=_pilot())["data"]
-    assert reaped == [1], "the reaper finalized the leased authorization first"
-    assert [path for path, _sent in door.seen[doors_before:]] == [], "no charge is forwarded"
+    assert reaped == [fastpath_settle.RECONCILED_REFUND], "the reaper finalized the leased authorization first"
+    assert [path for path, _sent in door.seen[doors_before:]] == ["/v1/disposition"], "no charge is forwarded"
+    doors_before = len(door.seen)
     assert data["already_settled"] is True and data["finalization_outcome"] == "refunded"
     reaped_row = store.get_gateway_authorization(authorization.id)
     assert reaped_row is not None and reaped_row.finalization_outcome == "refunded"
@@ -486,9 +492,12 @@ def _expiry(row: dict[str, Any]) -> Any:
 
 def test_an_abandoned_leased_authorization_is_reaped_on_todays_schedule(door: _Door) -> None:
     """A leased authorization that never sees a terminal expires as today's
-    does: the reaper finalizes it released, holding nothing, so no unsettled
-    reservation outlives it (the resharders count those)."""
+    does: the reaper asks its lease, which released it, and finalizes it
+    refunded, holding nothing, so no unsettled reservation outlives it (the
+    resharders count those)."""
     import datetime as dt
+
+    from trusted_router.services import fastpath_settle
 
     store, database, key = _seed()
     leased = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
@@ -502,7 +511,13 @@ def test_an_abandoned_leased_authorization_is_reaped_on_todays_schedule(door: _D
     control_expiry = _expiry(database.reservations[control_auth.credit_reservation_id])
     assert abs(leased_expiry - control_expiry) < dt.timedelta(minutes=1)
     after = max(leased_expiry, control_expiry) + dt.timedelta(seconds=1)
-    assert store.reap_expired_reservations_result(now=after, limit=10).count == 2
+    result = store.reap_expired_reservations_result(now=after, limit=10)
+    assert result.count == 1 and result.leased == (leased_auth.id,)
+    door.answers["/v1/disposition"] = {"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True}
+    counts = fastpath_settle.reconcile_reaped_leases(
+        gateway._fastpath_front_door(_pilot()), store, result.leased, now=after, grace_seconds=300,
+    )
+    assert counts == {fastpath_settle.RECONCILED_REFUND: 1}
     for authorization_id in (leased_auth.id, control_auth.id):
         reaped = store.get_gateway_authorization(authorization_id)
         assert reaped is not None and reaped.settled and reaped.finalization_outcome == "refunded"

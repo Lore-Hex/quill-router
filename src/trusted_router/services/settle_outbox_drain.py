@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import json
 import logging
@@ -53,6 +54,10 @@ _RELEASED_EXPIRED_SYNTHETIC_METRIC = "gateway_hold_released_expired_synthetic_to
 # of a 504 that hides which rows were resolved. Rows not reached are reported
 # as ``deferred`` and stay leased until the lease lapses.
 _DRAIN_BUDGET_SECONDS = 240.0
+# The reaper's leased rows are each read from their lease after the row loop,
+# so the reads get their own budget, which with the loop's stays under the
+# request deadline. A row not reached is read on the next pass.
+_RECONCILE_BUDGET_SECONDS = 30.0
 # The claim lease must cover the whole budget (plus the claim pass itself) so a
 # row cannot lose its lease mid-run and be resolved by two workers at once.
 _DRAIN_LEASE_SECONDS = 300
@@ -171,10 +176,11 @@ def _recover_async(outbox: SpannerSettleOutbox, *, limit: int, deadline: float,
 
 
 def _reconcile_leased(reap_result: ReapPassResult) -> dict[str, int]:
-    """The reaper pass's heartbeated leased rows, each read from its lease
-    and recorded as the lease decided it, or left pending
+    """The reaper pass's leased rows, each read from its lease and recorded
+    as the lease decided it, or left pending
     (fastpath_settle.reconcile_reaped; docs/design/fast-admission-streams.md
-    section 6.4). Python never decides one, and never refunds one."""
+    section 6.4). Python never decides one, and never refunds one of its
+    own."""
     leased = tuple(getattr(reap_result, "leased", ()) or ())
     if not leased:
         return {}
@@ -205,9 +211,47 @@ def _reconcile_leased(reap_result: ReapPassResult) -> dict[str, int]:
         now=dt.datetime.now(dt.UTC),
         grace_seconds=settings.heartbeat_grace_seconds,
         has_intent=has_intent,
+        deadline=_monotonic() + _RECONCILE_BUDGET_SECONDS,
+        clock=_monotonic,
     )
     logger.info("fastpath leased reap reconciled %s", json.dumps(counts, sort_keys=True, separators=(",", ":")))
     return counts
+
+
+def _reap(*, reap_snapshot_booking_enabled: bool) -> ReapPassResult:
+    """One reaper pass, then its leased rows read from their leases. A hold
+    a lease ended uncharged counts as one the reaper refunded, as it did
+    before the reaper asked the lease, in the pass's line, its burst alert
+    and the holds released at expiry."""
+    reap_now = dt.datetime.now(dt.UTC)
+    rich_reaper = getattr(STORE, "reap_expired_reservations_result", None)
+    if not callable(rich_reaper):
+        reaped_count = cast(Any, STORE).reap_expired_reservations(
+            now=reap_now,
+            limit=200,
+        )
+        return ReapPassResult(count=int(reaped_count))
+    reap_result = cast(
+        ReapPassResult,
+        rich_reaper(
+            now=reap_now,
+            limit=200,
+            snapshot_booking_enabled=reap_snapshot_booking_enabled,
+        ),
+    )
+    from trusted_router.services import fastpath_settle
+
+    counts = _reconcile_leased(reap_result)
+    synthetic = counts.get(fastpath_settle.RECONCILED_REFUND_SYNTHETIC, 0)
+    refunded = counts.get(fastpath_settle.RECONCILED_REFUND, 0) + synthetic
+    if not refunded:
+        return reap_result
+    return dataclasses.replace(
+        reap_result,
+        count=reap_result.count + refunded,
+        refunded=reap_result.refunded + refunded,
+        synthetic_refunded=reap_result.synthetic_refunded + synthetic,
+    )
 
 
 def _count_released_holds(metric: str, count: int) -> None:
@@ -311,23 +355,7 @@ def drain_settle_outbox(
     # still only has request logs. The durable health signals are request-log
     # tick latency plus the response's reaped/outcomes fields. See
     # docs/runbook.md#settle-outbox.
-    reap_now = dt.datetime.now(dt.UTC)
-    rich_reaper = getattr(STORE, "reap_expired_reservations_result", None)
-    if callable(rich_reaper):
-        reap_result = cast(
-            ReapPassResult,
-            rich_reaper(
-                now=reap_now,
-                limit=200,
-                snapshot_booking_enabled=reap_snapshot_booking_enabled,
-            ),
-        )
-    else:
-        reaped_count = cast(Any, STORE).reap_expired_reservations(
-            now=reap_now,
-            limit=200,
-        )
-        reap_result = ReapPassResult(count=int(reaped_count))
+    reap_result = _reap(reap_snapshot_booking_enabled=reap_snapshot_booking_enabled)
     logger.info(
         "gateway.reaped count=%s released_hold_micro=%s started_marker_share=%.6f "
         "snapshot_bookings=%s out_of_cohort_share=%.6f not_eligible=%s guarded=%s "
@@ -344,7 +372,6 @@ def drain_settle_outbox(
         reap_result.refunded,
         reap_result.orphans_closed,
     )
-    _reconcile_leased(reap_result)
     if reap_result.count >= _REAP_BURST_ALERT_THRESHOLD:
         ops_alert(
             "ALERT gateway reaper burst "
@@ -781,23 +808,7 @@ def housekeeping(outbox: SpannerSettleOutbox, *, reap_snapshot_booking_enabled: 
     # still only has request logs. The durable health signals are request-log
     # tick latency plus the response's reaped/outcomes fields. See
     # docs/runbook.md#settle-outbox.
-    reap_now = dt.datetime.now(dt.UTC)
-    rich_reaper = getattr(STORE, "reap_expired_reservations_result", None)
-    if callable(rich_reaper):
-        reap_result = cast(
-            ReapPassResult,
-            rich_reaper(
-                now=reap_now,
-                limit=200,
-                snapshot_booking_enabled=reap_snapshot_booking_enabled,
-            ),
-        )
-    else:
-        reaped_count = cast(Any, STORE).reap_expired_reservations(
-            now=reap_now,
-            limit=200,
-        )
-        reap_result = ReapPassResult(count=int(reaped_count))
+    reap_result = _reap(reap_snapshot_booking_enabled=reap_snapshot_booking_enabled)
     logger.info(
         "gateway.reaped count=%s released_hold_micro=%s started_marker_share=%.6f "
         "snapshot_bookings=%s out_of_cohort_share=%.6f not_eligible=%s guarded=%s "
@@ -814,7 +825,6 @@ def housekeeping(outbox: SpannerSettleOutbox, *, reap_snapshot_booking_enabled: 
         reap_result.refunded,
         reap_result.orphans_closed,
     )
-    _reconcile_leased(reap_result)
     if reap_result.count >= _REAP_BURST_ALERT_THRESHOLD:
         ops_alert(
             "ALERT gateway reaper burst "

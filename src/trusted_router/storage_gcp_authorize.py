@@ -996,7 +996,7 @@ class SettleOutcome:
     NOT_ELIGIBLE = "not_eligible"  # reaper strong read found renewed/already-terminal state
     GUARD_LOST = "guard_lost"  # reaper candidate changed after its decisive read
     AUTHORIZATION_NOT_TYPED = "authorization_not_typed"
-    LEASED_STREAM = "leased_stream"  # reaper: a heartbeated leased row, the lease's to reap; nothing written
+    LEASED = "leased"  # reaper: a leased row, the lease's to end; nothing written
     ORPHAN_CLOSED = "orphan_closed"  # reaper: a zero-hold row its settled authorization never claimed
 
 
@@ -1039,8 +1039,8 @@ class ReapPassResult:
     # Of refunded, those tagged as our own synthetic monitor's.
     synthetic_refunded: int = 0
     orphans_closed: int = 0
-    # The heartbeated leased rows the pass left to their leases: the
-    # reconcile reads each one's disposition.
+    # The leased rows the pass left to their leases: the reconcile reads
+    # each one's disposition.
     leased: tuple[str, ...] = ()
 
     @property
@@ -1050,7 +1050,7 @@ class ReapPassResult:
             SettleOutcome.OUTBOX_GUARDED: self.guarded,
             SettleOutcome.GUARD_LOST: self.guard_lost,
             SettleOutcome.ERROR: self.errors,
-            SettleOutcome.LEASED_STREAM: len(self.leased),
+            SettleOutcome.LEASED: len(self.leased),
             SettleOutcome.ORPHAN_CLOSED: self.orphans_closed,
             "refunded": self.refunded,
             "snapshot_booked": self.snapshot_bookings,
@@ -1573,7 +1573,7 @@ def reap_expired_reservations_result(
         if result.outcome == SettleOutcome.NOT_ELIGIBLE:
             not_eligible += 1
             continue
-        if result.outcome == SettleOutcome.LEASED_STREAM:
+        if result.outcome == SettleOutcome.LEASED:
             leased.append(result.authorization_id)
             continue
         if result.outcome == SettleOutcome.OUTBOX_GUARDED:
@@ -1764,21 +1764,18 @@ def _finalize_reaped_reservation_atomic(
 
         started_marker = authorization.started_at is not None
         out_of_cohort = authorization.pricing_snapshot is None
-        # A leased authorization's hold is a lease's, which books its own
-        # reap at the snapshot the owner holds: the reaper never books one,
-        # or a leased stream would be charged twice
-        # (docs/design/fast-admission-streams.md section 6.4).
-        leased = authorization.fastpath_envelope is not None
-        if leased and started_marker:
-            # A leased stream with a heartbeat: the lease reaps it at the
-            # owner's snapshot, so nothing is decided or written here; the
-            # pass hands it to the reconcile, which reads the lease's
-            # disposition (docs/design/fast-admission-streams.md section
-            # 6.4). Never a refund.
-            return _ReapOneResult(SettleOutcome.LEASED_STREAM, authorization_id=authorization_id)
-        snapshot_booked = bool(
-            snapshot_booking_enabled and started_marker and not out_of_cohort and not leased
-        )
+        if authorization.fastpath_envelope is not None:
+            # A leased authorization's hold is its lease's, which ends it:
+            # charged at a stream's snapshot, released uncharged, or settled
+            # by a terminal the lease took and no intent of Python's records.
+            # So nothing is decided or written here; the pass hands it to the
+            # reconcile, which reads what the lease decided
+            # (docs/design/fast-admission-streams.md section 6.4,
+            # docs/design/fast-admission-terminals.md section 4.4). Never a
+            # refund of its own: a stream would be charged and recorded
+            # refunded, and a settle the lease took would have no record.
+            return _ReapOneResult(SettleOutcome.LEASED, authorization_id=authorization_id)
+        snapshot_booked = bool(snapshot_booking_enabled and started_marker and not out_of_cohort)
         generation: Generation | None = None
         app_markup_payout: AppMarkupPayout | None = None
         actual_micro = 0
