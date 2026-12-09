@@ -1384,7 +1384,7 @@ body.console .console-main:has(.key-list-panel) { background: var(--tr-color-sur
 }
 
 /* Header search: opens the shared search dialog (templates/_site_search_dialog.html,
-   static/site-chrome.js). Icon only on phones, where the nav moves into the sidebar. */
+   static/site-chrome.js). On phones it moves into the Menu sidebar (below). */
 .console-search { display: inline-flex; align-items: center; gap: 10px; width: min(320px, 28vw); min-height: 36px; box-sizing: border-box; padding: 0 8px 0 12px; border: 1px solid color-mix(in srgb, var(--tr-color-accent-hover) 28%, transparent); border-radius: var(--tr-radius-control); background: color-mix(in srgb, var(--tr-color-accent-ink) 60%, transparent); color: var(--tr-color-text-secondary); font: 500 14px/1.2 var(--tr-font-family-sans); cursor: pointer; }
 .console-search:hover { border-color: color-mix(in srgb, var(--tr-color-accent-hover) 50%, transparent); color: var(--tr-color-text-primary); }
 .console-search:focus-visible { outline: 2px solid var(--tr-color-accent-base); outline-offset: 2px; }

@@ -82,6 +82,7 @@
 
 #search-results a:focus-visible {
   outline-offset: -3px !important;
+  background: var(--tr-color-surface-hover);
 }
 
 #search-results .model-lab-icon {
@@ -125,8 +126,4 @@
 #search-results .search-group a {
   min-height: 48px;
   padding: 8px 6px;
-}
-
-#search-results a:focus-visible {
-  background: var(--tr-color-surface-hover);
 }

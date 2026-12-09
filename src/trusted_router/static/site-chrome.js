@@ -73,6 +73,10 @@
     setHint();
     narrow.addEventListener("change", setHint);
   }
+  // The shortcut hint reads ⌘K in the markup; elsewhere than Apple platforms the key is Ctrl.
+  if (!/Mac|iPhone|iPad/.test(navigator.userAgentData?.platform || navigator.platform || "")) {
+    $$("kbd").forEach((kbd) => { if (kbd.textContent.trim() === "⌘K") kbd.textContent = "Ctrl K"; });
+  }
   document.addEventListener("keydown", (event) => {
     if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "k") return;
     // Leave the shortcut to text fields: Ctrl+K deletes to the end of the line on macOS.
@@ -170,7 +174,10 @@
     const byGroup = (name) => entries.filter((e) => e.group === name);
     let total = 0;
     const add = (title, links, matched = links.length) => { total += matched; appendGroup(results, title, links); };
-    const entryLinks = (list) => list.slice(0, MAX_PER_GROUP).map((e) => resultLink(e.href, e.title));
+    let truncated = false;
+    // The empty-query page list is short and complete; matches cap at MAX_PER_GROUP per group.
+    const capped = (list, cap = MAX_PER_GROUP) => { if (list.length > cap) truncated = true; return list.slice(0, cap); };
+    const entryLinks = (list) => (needle ? capped(list) : list).map((e) => resultLink(e.href, e.title));
     add("Console", entryLinks(byGroup("Console")), byGroup("Console").length);
     add("Actions", entryLinks(byGroup("Actions")), byGroup("Actions").length);
     const notes = [];
@@ -178,14 +185,14 @@
       if (extra.keys_url) {
         if (searchKeys) {
           const keys = searchKeys.filter((k) => window.TRModelSearch.matches(`${k.name || ""} ${k.label || ""}`, needle));
-          add("API keys", keys.slice(0, MAX_PER_GROUP).map(keyLink), keys.length);
+          add("API keys", capped(keys).map(keyLink), keys.length);
         } else if (keysLoading) {
           notes.push("Loading your API keys…");
         }
       }
       if (searchModels) {
         const models = searchModels.filter((m) => window.TRModelSearch.matchesModel(m, needle));
-        add("Models", models.slice(0, MAX_MODELS).map(modelLink), models.length);
+        add("Models", capped(models, MAX_MODELS).map(modelLink), models.length);
       } else if (searchLoading) {
         notes.push("Loading the model catalog…");
       } else if (searchFailed) {
@@ -193,19 +200,22 @@
       }
       add("Docs", entryLinks(byGroup("Docs")), byGroup("Docs").length);
     }
-    $("#search-retry").hidden = !searchFailed;
+    // Retry only where the failure is explained: the catalog is searched once there is a query.
+    $("#search-retry").hidden = !(searchFailed && needle);
+    const stillLoading = searchLoading || keysLoading;
     const summary = !needle
-      ? "Jump to a page, or type to search API keys, models and docs."
-      : total ? `${total} ${total === 1 ? "match" : "matches"}` : "No matches. Try another word.";
-    $("#search-count").textContent = [summary, ...notes].join(" ");
+      ? `Jump to a page, or type to search ${extra.keys_url ? "API keys, " : ""}models and docs.`
+      : total ? `${total} ${total === 1 ? "match" : "matches"}${truncated ? " · showing the top of each group" : ""}`
+        : stillLoading ? "" : "No matches. Try another word.";
+    $("#search-count").textContent = [summary, ...notes].filter(Boolean).join(" ");
   }
 
   function renderSearch() {
     const results = $("#search-results");
     results.replaceChildren();
-    $("#search-retry").hidden = !searchFailed;
     const needle = query.value.trim().toLowerCase();
-    if (extra) renderGrouped(results, needle); else renderModelsOnly(results, needle);
+    if (extra) renderGrouped(results, needle);
+    else { $("#search-retry").hidden = !searchFailed; renderModelsOnly(results, needle); }
   }
   async function loadSearch() {
     if (searchLoading || searchModels) return;

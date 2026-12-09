@@ -107,3 +107,18 @@ def test_public_search_stays_models_only(client: TestClient) -> None:
     html = client.get("/pricing").text
     assert _search_data(html)["search"] is None
     assert 'href="/static/site-search.css' in html
+
+
+def test_member_search_does_not_promise_key_results(client: TestClient) -> None:
+    owner = STORE.ensure_user("search-owner@example.com", email="search-owner@example.com")
+    workspace = STORE.list_workspaces_for_user(owner.id)[0]
+    member = STORE.add_members(workspace.id, ["search-member@example.com"], role="member")[0]
+    raw_session, _ = STORE.create_auth_session(
+        user_id=member.user_id, provider="test", label="t", ttl_seconds=3600,
+        workspace_id=workspace.id, state="active",
+    )
+    client.cookies.set("tr_session", raw_session)
+    html = client.get("/console/settings").text
+    assert _search_data(html)["search"]["keys_url"] is None
+    assert 'aria-label="Search console, models and docs"' in html
+    assert "API keys" not in re.sub(r'<script id="site-chrome-data".*?</script>', "", html, flags=re.S).split("<dialog")[1]

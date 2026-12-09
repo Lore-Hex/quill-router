@@ -54,6 +54,8 @@ test('Cmd+K opens console search with pages first, then keys, models and docs', 
   await expect(dialog.getByRole('group', { name: 'Console' }).getByRole('link', { name: 'Routing' })).toBeVisible();
   await expect(dialog.getByRole('group', { name: 'Actions' }).getByRole('link', { name: 'Create API key' })).toBeVisible();
   await expect(dialog.getByRole('group', { name: 'Docs' })).toHaveCount(0);
+  // The empty-query page list is complete, not capped.
+  await expect(dialog.getByRole('group', { name: 'Console' }).getByRole('link', { name: 'Verification' })).toBeVisible();
 
   await page.locator('#model-query').fill('e2e');
   const keyGroup = dialog.getByRole('group', { name: 'API keys' });

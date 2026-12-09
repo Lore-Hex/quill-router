@@ -34,7 +34,7 @@
   <header class="console-topbar">
     {% include "_brand.html" %}
     {% set search_extra = console_search|default(none) %}
-    <button type="button" class="console-search" data-open-search aria-haspopup="dialog" aria-label="{{ 'Search console, API keys, models and docs' if search_extra else 'Search models' }}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg><span class="console-search-label" aria-hidden="true">{{ 'Search console, models, docs' if search_extra else 'Search models' }}</span><kbd aria-hidden="true">⌘K</kbd></button>
+    <button type="button" class="console-search" data-open-search aria-haspopup="dialog" aria-label="{{ ('Search console, API keys, models and docs' if search_extra.keys_url else 'Search console, models and docs') if search_extra else 'Search models' }}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg><span class="console-search-label" aria-hidden="true">{{ 'Search console, models, docs' if search_extra else 'Search models' }}</span><kbd aria-hidden="true">⌘K</kbd></button>
     <div class="console-utilities">
       <nav class="console-topnav" aria-label="Resources">
         <button type="button" class="console-search-menu" data-open-search aria-haspopup="dialog">Search</button>
