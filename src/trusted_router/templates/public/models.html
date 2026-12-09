@@ -1,6 +1,6 @@
 {% extends "public/_base.html" %}
 {% block promotion %}{% include "public/_fortanix_promo.html" %}{% endblock %}
-{% set catalog_header_search = 'page' %}
+{% set catalog_header_search = true %}
 {% from "public/_catalog_privacy.html" import privacy_badges, serving_provider_chip %}
 {% macro from_price(label) -%}
 {%- set parts = label.split(' to ') -%}
@@ -42,14 +42,6 @@
   </div>
 
   <div class="models-filters">
-    <label class="models-filter models-filter-search">
-      <span class="models-filter-label">Search</span>
-      <span class="models-search-box">
-        <svg class="models-search-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg>
-        <input type="search" data-model-search aria-label="Search models" aria-controls="model-results" placeholder="Search models" autocomplete="off" spellcheck="false">
-        <kbd aria-hidden="true">⌘K</kbd>
-      </span>
-    </label>
     {#- Phones and tablets: the other filters live in a panel that slides up from the bottom (models.js).
         On wider screens the panel's wrapper has no box of its own and the filters sit in one row, as designed. #}
     <button type="button" class="models-filters-open" aria-expanded="false" aria-controls="models-filter-sheet" data-filter-sheet-open>Filters<span class="models-filters-n" data-filter-count hidden></span></button>

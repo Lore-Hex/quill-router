@@ -21,7 +21,7 @@
   const clearButtons = [...explorer.querySelectorAll("[data-model-clear]")];
   const requestLinks = [...document.querySelectorAll("[data-model-request]")];
   // The search shortcut is ⌘K on Apple keyboards and Ctrl K everywhere else.
-  const shortcutHint = explorer.querySelector(".models-search-box kbd");
+  const shortcutHint = document.querySelector(".tbar--catalog .search kbd");
   if (shortcutHint && !/Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent)) shortcutHint.textContent = "Ctrl K";
   const cards = [...explorer.querySelectorAll("[data-model-card]")];
   const kindTabs = [...explorer.querySelectorAll("[data-model-kind-tab]")];
@@ -262,6 +262,10 @@
   search.addEventListener("input", () => {
     visibleLimit = pageSize;
     scheduleSearch(render());
+    // The search box stays in the sticky header; when the list top has scrolled away, bring it back so typing shows results.
+    const headerBottom = document.querySelector(".trnav")?.getBoundingClientRect().bottom || 0;
+    const top = explorer.getBoundingClientRect().top;
+    if (top < headerBottom) window.scrollTo({ top: window.scrollY + top - headerBottom, behavior: "instant" });
   });
   search.addEventListener("blur", flushSearch);
   window.addEventListener("pagehide", flushSearch);
