@@ -43,7 +43,11 @@ def test_live_model_count_recovers_and_logs_again_on_the_next_outage(
 @pytest.mark.parametrize(("counts", "claim"), [
     ((699, 699), "600+ models"),
     ((620, 700), "700+ model and routing IDs"),
-    ((700, 810), "700+ models"),
+    ((700, 799), "700+ models"),
+    ((710, 800), "800+ model and routing IDs"),
+    ((700, 810), "800+ model and routing IDs"),
+    ((799, 880), "800+ model and routing IDs"),
+    ((800, 885), "800+ models"),
     ((0, 0), "the model catalog"),
 ])
 def test_catalog_milestone_never_counts_routing_ids_as_models(monkeypatch, counts, claim):

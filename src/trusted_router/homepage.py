@@ -78,7 +78,7 @@ def public_catalog_claim() -> str:
     if payload is None:
         return "the model catalog"
     models, listed = (value // 100 * 100 for value in payload.callable_counts)
-    if models < 700 <= listed:
+    if models < 700 <= listed or models < 800 <= listed:
         return f"{listed}+ model and routing IDs"
     return f"{models}+ models" if models else "the model catalog"
 
