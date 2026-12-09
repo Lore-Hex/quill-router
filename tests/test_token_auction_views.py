@@ -756,6 +756,21 @@ def _all_view_call_cases(
             has_cursor=True,
         ),
         _ViewCallCase(
+            label="list_orders(open)",
+            method="list_orders",
+            call=lambda v: v.list_orders(buyer, limit=limit, status=OPEN_ORDER_STATUSES),
+            expected_indexes=("auction_orders_open_by_owner",),
+        ),
+        _ViewCallCase(
+            label="list_orders(open, before)",
+            method="list_orders",
+            call=lambda v: v.list_orders(
+                buyer, limit=limit, before=(before_ts, "zzz"), status=OPEN_ORDER_STATUSES
+            ),
+            expected_indexes=("auction_orders_open_by_owner",),
+            has_cursor=True,
+        ),
+        _ViewCallCase(
             label="get_order_for",
             method="get_order_for",
             call=lambda v: v.get_order_for(buyer, order_id),
@@ -3708,6 +3723,226 @@ def test_explain_plans_use_indexes_for_every_public_method(env: ViewsEnv) -> Non
                     )
 
     assert not failures, "\n\n".join(failures)
+
+
+# --- The open-orders list and its partial index ------------------------------
+
+_OPEN_LIST_LITERAL = re.compile(r"status IN \(([^)]*)\)")
+
+
+def _seed_order_rows(
+    env: ViewsEnv,
+    *,
+    grade: str,
+    owner: str,
+    finished: int,
+    open_ages_minutes: tuple[float, ...],
+    other_owners: int = 0,
+) -> set[str]:
+    """Insert ``finished`` ended orders for ``owner``, one a minute going back,
+    and one open order (pending_new, new, partially_filled in turn) at each
+    age in ``open_ages_minutes``, so the open ones sit among the history.
+    ``other_owners`` owners get five orders each, one of them open. Rows are
+    written directly: a buyer with thousands of orders through the book's
+    calls would take minutes. Returns the open orders' ids."""
+    with env.pool.connection() as conn, conn.transaction():
+        conn.execute(
+            """
+            INSERT INTO auction_orders (order_id, grade, owner, batch_id, status, limit_price,
+                deadline, quantity, open_quantity, done_quantity, hold_microdollars, created_at)
+            SELECT 'hist-' || g, %s, %s, 'batch-hist-' || g, pick.s, 1000,
+                   now() - g * interval '1 minute' + interval '1 day', 2, 0,
+                   CASE WHEN pick.s = 'filled' THEN 2 ELSE 0 END, 1000,
+                   now() - g * interval '1 minute'
+            FROM generate_series(1, %s) AS g,
+                 LATERAL (SELECT (ARRAY['filled', 'canceled', 'expired', 'rejected'])[1 + mod(g, 4)]
+                          AS s) AS pick
+            """,
+            [grade, owner, finished],
+        )
+        open_ids: set[str] = set()
+        kinds = (("pending_new", 2, 2, 0), ("new", 2, 2, 0), ("partially_filled", 3, 1, 2))
+        for index, age in enumerate(open_ages_minutes):
+            status, quantity, open_quantity, granted = kinds[index % len(kinds)]
+            order_id = f"open-{index}"
+            conn.execute(
+                """
+                INSERT INTO auction_orders (order_id, grade, owner, batch_id, status, limit_price,
+                    deadline, quantity, open_quantity, granted_quantity, hold_microdollars,
+                    created_at)
+                VALUES (%s, %s, %s, %s, %s, 1000, now() + interval '1 day', %s, %s, %s, 1000,
+                        now() - %s * interval '1 minute')
+                """,
+                [order_id, grade, owner, f"batch-{order_id}", status, quantity, open_quantity,
+                 granted, age],
+            )
+            open_ids.add(order_id)
+        if other_owners:
+            conn.execute(
+                """
+                INSERT INTO auction_orders (order_id, grade, owner, batch_id, status, limit_price,
+                    deadline, quantity, open_quantity, hold_microdollars, created_at)
+                SELECT 'other-' || g, %s, 'other-owner-' || mod(g, %s), 'batch-other-' || g,
+                       CASE WHEN mod(g, 5) = 0 THEN 'new' ELSE 'canceled' END, 1000,
+                       now() + interval '1 day', 2,
+                       CASE WHEN mod(g, 5) = 0 THEN 2 ELSE 0 END, 1000,
+                       now() - g * interval '1 second'
+                FROM generate_series(1, %s) AS g
+                """,
+                [grade, other_owners, other_owners * 5],
+            )
+        conn.execute("ANALYZE auction_orders")
+    return open_ids
+
+
+def _order_scan_nodes(plan_root: dict[str, Any]) -> list[dict[str, Any]]:
+    return [n for n in _walk_plan_nodes(plan_root) if n.get("Relation Name") == "auction_orders"]
+
+
+def _generic_plan(env: ViewsEnv, query: str) -> str:
+    """EXPLAIN (GENERIC_PLAN) of a recorded statement: the plan PostgreSQL
+    keeps for a prepared statement once it stops planning per call. psycopg
+    prepares a statement after a few runs on one connection, and the server
+    may then reuse a plan made without the values."""
+    numbered = iter(range(1, query.count("%s") + 1))
+    sql = re.sub(r"%s", lambda _match: f"${next(numbered)}", query)
+    with env.pool.connection() as conn, conn.transaction():
+        rows = conn.execute(f"EXPLAIN (GENERIC_PLAN) {sql}").fetchall()
+    return "\n".join(row[0] for row in rows)
+
+
+def test_open_orders_list_reads_only_open_orders_with_every_plan(env: ViewsEnv) -> None:
+    """A buyer with thousands of ended orders and three open ones: the open
+    list reads the three through auction_orders_open_by_owner, on the first
+    page and on a later one, planned with the values or without them. The
+    unfiltered list keeps auction_orders_by_owner. A bound array of statuses
+    would lose the index in the plan made without values, and the list would
+    read the whole history to fill a page."""
+    env.book.add_grade("pro")
+    open_ids = _seed_order_rows(
+        env,
+        grade="pro",
+        owner="buyer-long-history",
+        finished=4000,
+        open_ages_minutes=(900.5, 2100.5, 3300.5),
+        other_owners=200,
+    )
+    rec_pool = _ExplainPool(env.pool)
+    rec_views = AuctionViews(rec_pool)  # type: ignore[arg-type]
+    later = (datetime.now(UTC) - timedelta(minutes=1500), "zzz")
+
+    calls: list[tuple[str, Callable[[], tuple[Order, ...]], str, int]] = [
+        (
+            "open, first page",
+            lambda: rec_views.list_orders("buyer-long-history", limit=20, status=OPEN_ORDER_STATUSES),
+            "auction_orders_open_by_owner",
+            3,
+        ),
+        (
+            "open, later page",
+            lambda: rec_views.list_orders(
+                "buyer-long-history", limit=20, before=later, status=OPEN_ORDER_STATUSES
+            ),
+            "auction_orders_open_by_owner",
+            2,
+        ),
+        (
+            "all, first page",
+            lambda: rec_views.list_orders("buyer-long-history", limit=20),
+            "auction_orders_by_owner",
+            20,
+        ),
+    ]
+    for label, call, index_name, expected_rows in calls:
+        rec_pool.reset_trace()
+        rows = call()
+        assert len(rows) == expected_rows, label
+        if index_name == "auction_orders_open_by_owner":
+            assert {row.order_id for row in rows} <= open_ids, label
+        assert len(rec_pool.recorded) == 1, label
+        query, _params = rec_pool.recorded[0]
+
+        generic = _generic_plan(env, query)
+        assert re.search(rf"\b{index_name}\b", generic), f"{label}, generic plan:\n{generic}"
+        assert "Sort" not in generic, f"{label}, generic plan:\n{generic}"
+
+        [(text_plan, plan_root)] = rec_pool.explain_analyze_last()
+        nodes = _order_scan_nodes(plan_root)
+        assert [n.get("Index Name") for n in nodes] == [index_name], f"{label}:\n{text_plan}"
+        read = sum(
+            (float(n.get("Actual Rows", 0)) + float(n.get("Rows Removed by Filter", 0)))
+            * int(n.get("Actual Loops", 1))
+            for n in nodes
+        )
+        assert read <= expected_rows, f"{label} read {read} rows:\n{text_plan}"
+
+
+def test_open_orders_list_answers_as_a_filter_of_the_full_list(env: ViewsEnv) -> None:
+    """Paged two at a time, the open list returns exactly the open orders of
+    the full list, in the same order, with no repeat and no gap, and none of
+    another owner's."""
+    env.book.add_grade("pro")
+    open_ids = _seed_order_rows(
+        env,
+        grade="pro",
+        owner="buyer-mixed",
+        finished=40,
+        open_ages_minutes=(0.5, 3.5, 3.75, 17.5, 39.5, 41.5, 70.0),
+        other_owners=10,
+    )
+    full: list[Order] = []
+    cursor: tuple[datetime, str] | None = None
+    while True:
+        page = env.views.list_orders("buyer-mixed", limit=7, before=cursor)
+        full.extend(page)
+        if len(page) < 7:
+            break
+        cursor = (page[-1].created_at, page[-1].order_id)
+    assert len(full) == 40 + len(open_ids)
+
+    open_pages: list[Order] = []
+    cursor = None
+    while True:
+        page = env.views.list_orders("buyer-mixed", limit=2, before=cursor, status=OPEN_ORDER_STATUSES)
+        open_pages.extend(page)
+        if len(page) < 2:
+            break
+        cursor = (page[-1].created_at, page[-1].order_id)
+
+    expected = [order for order in full if order.state.status in OPEN_ORDER_STATUSES]
+    assert [order.order_id for order in open_pages] == [order.order_id for order in expected]
+    assert {order.order_id for order in open_pages} == open_ids
+    assert all(order.owner == "buyer-mixed" for order in open_pages)
+
+
+def test_the_open_list_the_open_index_and_the_lifecycle_name_one_set(env: ViewsEnv) -> None:
+    """The open list writes its statuses into the query; the index is partial
+    on a written list too; lifecycle.OPEN_ORDER_STATUSES is the rule. If any of
+    the three changes alone, the list either stops using the index or shows
+    the wrong orders."""
+    env.book.add_grade("pro")
+    rec_pool = _ExplainPool(env.pool)
+    rec_views = AuctionViews(rec_pool)  # type: ignore[arg-type]
+    rec_views.list_orders("buyer", limit=5, status=OPEN_ORDER_STATUSES)
+    rec_views.list_orders(
+        "buyer", limit=5, before=(datetime.now(UTC), "zzz"), status=set(OPEN_ORDER_STATUSES)
+    )
+    assert len(rec_pool.recorded) == 2
+
+    rule = {status.value for status in OPEN_ORDER_STATUSES}
+    for query, _params in rec_pool.recorded:
+        [listed] = _OPEN_LIST_LITERAL.findall(query)
+        assert {item.strip().strip("'") for item in listed.split(",")} == rule
+
+    with env.pool.connection() as conn, conn.transaction():
+        row = conn.execute(
+            "SELECT pg_get_expr(i.indpred, i.indrelid) FROM pg_index i "
+            "JOIN pg_class c ON c.oid = i.indexrelid "
+            "WHERE c.relname = 'auction_orders_open_by_owner' "
+            "AND c.relnamespace = current_schema()::regnamespace"
+        ).fetchone()
+    assert row is not None
+    assert set(re.findall(r"'([a-z_]+)'::text", row[0])) == rule
 
 
 # --- Step 6: Additional behavioral and boundary coverage ---------------------
