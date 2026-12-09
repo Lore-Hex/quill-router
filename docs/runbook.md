@@ -626,8 +626,13 @@ Touchpoints, in order:
 1. `src/trusted_router/catalog.py`:
    - `PROVIDERS` dict — add a `Provider(slug=..., name=..., supports_prepaid=True)`
    - `GATEWAY_PREPAID_PROVIDER_SLUGS` — add the slug
-2. `scripts/pricing/providers/<provider>.py` — new scraper (template:
-   copy `gmi.py` for API-direct, `parasail.py` for operator-pasted rates).
+2. Register a scheduled adapter in `scripts/pricing/refresh.py` and wire
+   provider-specific inventory checks in `scripts/check_price_coverage.py`.
+   Read all pages through the catalog fetcher. Check every supported model
+   type against real rates and the matching serving API, including input-only
+   billing where applicable. Test that an unseen ID can enter discovery
+   without editing a launch allowlist. Hold unsupported and unqualified
+   routes, preserve price guards, and review retention separately.
 3. `scripts/ingest_openrouter_catalog.py::PROVIDER_NAME_TO_SLUG` — add
    the OR-side provider name → slug mapping.
 4. `scripts/deploy/secrets.sh` — add `ensure_secret_from_env_file` for

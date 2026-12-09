@@ -31,6 +31,14 @@ Decision records it depends on:
 
 ## Hard rules
 
+**Every new provider must include automatic catalog refresh.** Register its
+adapter in the scheduled pricing workflow, traverse every inventory page,
+and test discovery of an ID not in the launch snapshot. Verify native ID,
+modality, tariff (including cache), actual usage and serving eligibility before
+publication. Never infer privacy approval from discovery. If upstream cannot
+support automatic qualification, report the blocker rather than shipping a
+static-only list. See the new-provider checklist in `docs/runbook.md`.
+
 **CI has three gates. Run all three locally before claiming done.**
 
 ```bash

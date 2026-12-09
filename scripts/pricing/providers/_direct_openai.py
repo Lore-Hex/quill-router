@@ -176,6 +176,13 @@ class DirectOpenAIProvider:
             rows = _catalog_rows(payload, slug=self.spec.slug)
         else:
             rows = self.spec.catalog_loader(api_key)
+        result = self._price_rows(api_key, catalog_url, rows)
+        self._fetched = True
+        return result
+
+    def _price_rows(
+        self, api_key: str, catalog_url: str, rows: list[dict[str, Any]],
+    ) -> ProviderPricingResult:
         if self.spec.normalize_rows is not None:
             rows = self.spec.normalize_rows(rows)
 
@@ -306,7 +313,6 @@ class DirectOpenAIProvider:
                 *([f"{len(deferred)} candidates remain held pending a canary"] if deferred else []),
             ],
         )
-        self._fetched = True
         return result
 
     def write_provider_manifest(

@@ -1593,6 +1593,9 @@ def _install_deepseek_v4_pro_release_routes() -> dict[str, int]:
         fireworks_current = MODEL_ENDPOINTS.get(
             f"{DEEPSEEK_V4_PRO_0813_MODEL_ID}@fireworks/prepaid"
         )
+        doubleword_current = MODEL_ENDPOINTS.get(
+            f"{DEEPSEEK_V4_PRO_0813_MODEL_ID}@doubleword/prepaid"
+        )
 
     # Versioned release IDs are immutable Credits-only products. The hourly
     # provider manifests may discover matching native IDs later, but those
@@ -1662,7 +1665,11 @@ def _install_deepseek_v4_pro_release_routes() -> dict[str, int]:
             DEEPSEEK_V4_PRO_0813_MODEL_ID,
             "DeepSeek V4 Pro 0813",
             [current, baseten_current]
-            + ([fireworks_current] if fireworks_current is not None else []),
+            + ([fireworks_current] if fireworks_current is not None else [])
+            + ([doubleword_current] if doubleword_current is not None
+               and doubleword_current.provider == "doubleword"
+               and doubleword_current.usage_type == "Credits"
+               and doubleword_current.upstream_id == "deepseek-ai/DeepSeek-V4-Pro-0813" else []),
         )
     return historical_windows
 
