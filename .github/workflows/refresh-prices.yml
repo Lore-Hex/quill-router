@@ -542,7 +542,10 @@ jobs:
         run: |
           set -euo pipefail
           uv run python -m scripts.pricing.refresh_inputs > /tmp/refresh-inputs.txt
-          uv run python -m scripts.pricing.refresh_inputs --checked > /tmp/refresh-checked-inputs.txt
+          # Renamed into place only once complete: publication reads the file,
+          # which may be empty, as the list.
+          uv run python -m scripts.pricing.refresh_inputs --checked > /tmp/refresh-checked-inputs.partial
+          mv /tmp/refresh-checked-inputs.partial /tmp/refresh-checked-inputs.txt
 
       # No local test pass here. GitHub suppresses push-triggered CI for
       # GITHUB_TOKEN commits, so the commit step below dispatches ci.yml on the

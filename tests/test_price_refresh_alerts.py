@@ -172,6 +172,9 @@ def observer(monkeypatch, emitted):
             return {"workflow_runs": data["runs"]}
         if path.endswith("/jobs?per_page=100"):
             return {"total_count": 1, "jobs": data["jobs"]}
+        if path.endswith("/jobs?per_page=1"):
+            # has_jobs: the pending runs here have none unless set.
+            return {"total_count": data.get("job_counts", {}).get(int(path.split("/")[2]), 0), "jobs": []}
         if path.startswith("actions/runs/"):
             return data.get("trigger", run())
         if path == "issues/123":
@@ -234,8 +237,25 @@ def refresh(status, queued, conclusion=None, run_id=200, ended=None):
     return {**run, "updated_at": (ended or queued).isoformat()}
 
 
+@pytest.fixture
+def job_counts(monkeypatch):
+    """Jobs per run id for has_jobs (none unless set); "error" makes the read fail."""
+    counts: dict[int, object] = {}
+    real_gh = alerts.gh
+
+    def fake_gh(path, payload=None):
+        if "/attempts/" in path and path.endswith("/jobs?per_page=1"):
+            count = counts.get(int(path.split("/")[2]), 0)
+            if count == "error":
+                raise RuntimeError("GitHub monitoring API request failed")
+            return {"total_count": count, "jobs": []}
+        return real_gh(path, payload)
+    monkeypatch.setattr(alerts, "gh", fake_gh)
+    return counts
+
+
 @pytest.mark.parametrize("status", ["queued", "waiting", "requested", "pending"])
-def test_a_pending_run_stops_suppressing_once_implausibly_old(status):
+def test_a_pending_run_stops_suppressing_once_implausibly_old(status, job_counts):
     limit = alerts.PENDING_STUCK_AFTER
     assert alerts.DISPATCH_AFTER < limit <= alerts.INTERVAL
     for age, decision in ((limit - timedelta(seconds=1), "active"), (limit, "dispatch")):
@@ -309,7 +329,16 @@ def test_a_pending_run_of_unknown_age_suppresses():
     assert alerts.dispatch_decision([{"status": "queued"}], {"sent": {}}, NOW) == "active"
 
 
-def test_a_stuck_run_leaves_the_recent_start_and_the_cooldown_in_force():
+@pytest.mark.parametrize("jobs, decision", [(0, "dispatch"), (1, "active"), ("error", "active")])
+def test_an_old_pending_run_with_jobs_is_waiting_for_a_runner(job_counts, jobs, decision):
+    # Its predecessor (an old run's rerun) ended outside the listing, so its
+    # age alone could not tell; a stuck run has no job.
+    job_counts[200] = jobs
+    pending = refresh("queued", NOW - timedelta(hours=7))
+    assert alerts.dispatch_decision([pending], {"sent": {}}, NOW) == decision
+
+
+def test_a_stuck_run_leaves_the_recent_start_and_the_cooldown_in_force(job_counts):
     stuck = refresh("queued", NOW - timedelta(days=1))
     recent_run = refresh("completed", NOW - timedelta(minutes=89), "cancelled")
     assert alerts.dispatch_decision([stuck, recent_run], {"sent": {}}, NOW) == "recent"

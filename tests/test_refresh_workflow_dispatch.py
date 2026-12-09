@@ -2361,7 +2361,10 @@ def test_refresh_inputs_step_feeds_publication() -> None:
     assert record["run"].splitlines() == [
         "set -euo pipefail",
         "uv run python -m scripts.pricing.refresh_inputs > /tmp/refresh-inputs.txt",
-        "uv run python -m scripts.pricing.refresh_inputs --checked > /tmp/refresh-checked-inputs.txt",
+        "# Renamed into place only once complete: publication reads the file,",
+        "# which may be empty, as the list.",
+        "uv run python -m scripts.pricing.refresh_inputs --checked > /tmp/refresh-checked-inputs.partial",
+        "mv /tmp/refresh-checked-inputs.partial /tmp/refresh-checked-inputs.txt",
     ]
     # A failed listing falls back to recomputation; it never blocks publication.
     assert record["continue-on-error"] is True

@@ -511,11 +511,24 @@ def queued_at(run: dict[str, Any]) -> datetime | None:
     return max(times) if times else None
 
 
+def has_jobs(run: dict[str, Any]) -> bool:
+    """Whether the run's latest attempt has any job (a run left queued for good
+    has none; one waiting for a runner has its jobs queued). Unreadable: yes."""
+    try:
+        result = gh(f"actions/runs/{int(run['id'])}/attempts/{int(run.get('run_attempt', 1))}/jobs?per_page=1")
+        return not (isinstance(result, dict) and result.get("total_count") == 0)
+    except Exception:  # noqa: BLE001 - an unknown answer keeps the run live
+        return True
+
+
 def stuck_pending(run: dict[str, Any], runs: list[dict[str, Any]], now: datetime) -> bool:
     """Whether a pending run will never start.
 
     Its wait is implausibly long (counted from when it joined the queue or
-    the last run queued ahead of it ended, whichever is later), or a run
+    the last run queued ahead of it that this listing shows ended, whichever
+    is later) and its latest attempt has no job: a run waiting for a runner
+    has its jobs queued, and one ahead of it that ended outside this listing
+    (an old run's rerun) cannot make it look stuck. Or a run
     queued after it has started (any run in progress, of any branch,
     suppresses dispatches before this counts): refresh-prices' concurrency
     group starts runs in order and cancels a pending run that a newer one
@@ -529,7 +542,7 @@ def stuck_pending(run: dict[str, Any], runs: list[dict[str, Any]], now: datetime
     ended = [timestamp(other["updated_at"]) for other in runs
              if other.get("status") == "completed" and other.get("updated_at")
              and (when := queued_at(other)) is not None and when <= since]
-    if now - max([since, *ended]) >= PENDING_STUCK_AFTER:
+    if now - max([since, *ended]) >= PENDING_STUCK_AFTER and not has_jobs(run):
         return True
     return any(
         other.get("status") == RUNNING
