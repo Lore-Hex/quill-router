@@ -306,6 +306,24 @@ Scope: Global
 <tr><td>Image Generation</td><td>0.014133</td><td>Per image</td></tr></table>
 </Tab>
 """
+OMNI_PRICE = """<Tab title="Germany (Frankfurt)">
+| **Model ID** | **Service Deployment Scope** | **Input unit price (per million tokens)** | **Cache hit input unit price (per million tokens)** | **Output unit price (per million tokens)** |
+| `qwen3.8-omni-flash` | Global | $0.113 | $0.014 | $0.382 |
+</Tab>"""
+
+
+@pytest.fixture(autouse=True)
+def offline_rates(monkeypatch):
+    rates = {alibaba.TURBO_URL: TURBO_PRICE, alibaba.OMNI_URL: OMNI_PRICE}
+    monkeypatch.setattr(alibaba, "fetch_html", rates.__getitem__)
+
+
+def test_omni_rates_require_exact_scope_and_units():
+    price = alibaba._omni_price(OMNI_PRICE).tiers[0]
+    assert (price.prompt_micro_per_m, price.prompt_cached_micro_per_m, price.completion_micro_per_m) == (113000, 14000, 382000)
+    for invalid in [OMNI_PRICE * 2, OMNI_PRICE.replace("Germany", "other"), OMNI_PRICE.replace("million", "thousand")]:
+        with pytest.raises(ValueError):
+            alibaba._omni_price(invalid)
 
 
 @pytest.mark.parametrize("changed", ["0.014133", "Per image", "Germany (Frankfurt)", "Price (USD)"])
@@ -343,6 +361,7 @@ def test_unknown_live_model_is_discovered_but_held_until_priced(
                         {"id": "qwen-image-3.0", "created": 9},
                         {"id": "qwen-image-3.0-pro", "created": 9},
                         {"id": "qwen-image-2.1-pro", "created": 9},
+                        {"id": "qwen-image-2.1-turbo", "created": 9},
                     ]
                 }
             )

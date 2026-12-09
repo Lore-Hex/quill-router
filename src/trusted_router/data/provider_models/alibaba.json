@@ -5,7 +5,7 @@
   "price_source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
   "generated_at": "2026-12-09T10:24:49Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 93,
+  "model_count": 94,
   "models": [
     {
       "id": "z-ai/glm-5.2",
@@ -2476,6 +2476,27 @@
       "routable_reason": "delisted-upstream",
       "unresolved_since": "2026-09-01",
       "missing_since": "2026-09-01"
+    },
+    {
+      "id": "qwen/qwen3.8-omni-flash",
+      "upstream_id": "qwen3.8-omni-flash",
+      "display_name": "Qwen3.8 Omni Flash",
+      "title": "qwen3.8-omni-flash",
+      "model_type": "chat",
+      "endpoints": [
+        "chat/completions"
+      ],
+      "context_length": 1000000,
+      "max_output_tokens": 131072,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "input_token_price_per_m": 113000,
+      "output_token_price_per_m": 382000,
+      "cached_input_token_price_per_m": 14000
     },
     {
       "id": "qwen/qwen3.8-flash",

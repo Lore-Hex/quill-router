@@ -12,6 +12,7 @@ import json
 import os
 import re
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +42,8 @@ from trusted_router.provider_lifecycle import (
 SLUG = "alibaba"
 TURBO_ID = "qwen/qwen-image-2.1-turbo"
 TURBO_URL = "https://www.alibabacloud.com/help/en/model-studio/qwen-image-2-1-turbo.md"
+OMNI_ID = "qwen/qwen3.8-omni-flash"
+OMNI_URL = "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md"
 URL = (
     os.environ.get("ALIBABA_BASE_URL")
     or "https://ws-el6e4bpnggpx7g88.eu-central-1.maas.aliyuncs.com/compatible-mode/v1"
@@ -267,6 +270,9 @@ def _manifest_row(
     if native_id == "qwen4-35b-a3b":
         row.update(context_length=1_000_000, max_output_tokens=131_072,
                    input_modalities=["text", "image"], output_modalities=["text"])
+    if model_id == OMNI_ID:
+        row.update(context_length=1_000_000, max_output_tokens=131_072,
+                   input_modalities=["text"], output_modalities=["text"])
     if native_id.startswith("qwen3.7-flash"):
         row["input_modalities"] = ["text", "image"]
         row["output_modalities"] = ["text"]
@@ -296,6 +302,30 @@ def _verify_turbo_tariff(source: str) -> None:
     rate = f"{ALIBABA_IMAGES[TURBO_ID][1] / 1_000_000:.6f}"
     if rows != [["Billing Item", "Price (USD)", "Unit"], ["Image Generation", rate, "Per image"]]:
         raise ValueError("alibaba: Frankfurt Turbo tariff differs from gateway")
+
+
+def _omni_price(source: str) -> ModelPrice:
+    header = ["Model ID", "Service Deployment Scope", "Input unit price (per million tokens)",
+              "Cache hit input unit price (per million tokens)", "Output unit price (per million tokens)"]
+    rates: list[list[str]] = []
+    for tab in re.findall(r'(?s)<Tab title="Germany \(Frankfurt\)">(.*?)</Tab>', source):
+        fields: list[str] = []
+        for line in tab.splitlines():
+            if not line.strip().startswith("|"):
+                continue
+            cells = [cell.strip().strip("*`") for cell in line.strip().strip("|").split("|")]
+            if cells[0] == "Model ID":
+                fields = cells
+            if cells[:2] == ["qwen3.8-omni-flash", "Global"]:
+                if fields != header or len(cells) != 5:
+                    raise ValueError("alibaba: unrecognized Frankfurt Omni units")
+                rates.append([cell.replace(r"\$", "$") for cell in cells[2:]])
+    if len(rates) != 1 or not all(re.fullmatch(r"\$\d+(?:\.\d{1,6})?", rate) for rate in rates[0]):
+        raise ValueError("alibaba: missing or ambiguous Frankfurt Omni pricing")
+    prompt, cached, completion = [int(Decimal(rate[1:]) * 1_000_000) for rate in rates[0]]
+    if not (0 < cached <= prompt and completion > 0):
+        raise ValueError("alibaba: invalid Frankfurt Omni prices")
+    return ModelPrice(prompt_micro_per_m=prompt, prompt_cached_micro_per_m=cached, completion_micro_per_m=completion)
 
 
 def fetch() -> ProviderPricingResult:
@@ -351,14 +381,21 @@ def fetch() -> ProviderPricingResult:
     errors = validate(prices, EXPECTED_MODELS)
     if errors:
         raise RuntimeError("; ".join(errors))
-    # The compatible-mode listing omits this qualified native-only image
-    # endpoint. Use the dedicated Frankfurt tariff as supplemental evidence.
-    if TURBO_ID in manifest_rows or "qwen/qwen-image-2.1-pro" in manifest_rows:
-        _verify_turbo_tariff(fetch_html(TURBO_URL))
-        if TURBO_ID not in manifest_rows:
-            manifest_rows[TURBO_ID] = _manifest_row(
-                model_id=TURBO_ID, native_id=ALIBABA_IMAGES[TURBO_ID][0], source_row={},
-            )
+    # The compatible-mode listing omits two directly qualified Frankfurt
+    # SKUs. A public price alone must not introduce an unreviewed route.
+    known = {r["id"]: r for r in json.loads(MANIFEST_PATH.read_text())["models"]}
+    for mid in (TURBO_ID, OMNI_ID):
+        native = mid.removeprefix("qwen/")
+        if mid not in manifest_rows and known.get(mid, {}).get("upstream_id") != native:
+            continue
+        if provider_model_retired(SLUG, mid, native):
+            continue
+        if mid == TURBO_ID:
+            _verify_turbo_tariff(fetch_html(TURBO_URL))
+        else:
+            prices[mid] = _omni_price(fetch_html(OMNI_URL))
+            remember_upstream_id(UPSTREAM_ID_MAP, mid, native)
+        manifest_rows.setdefault(mid, _manifest_row(model_id=mid, native_id=native, source_row={}))
     _DISCOVERED_MANIFEST_ROWS = manifest_rows
     return ProviderPricingResult(
         slug=SLUG,
