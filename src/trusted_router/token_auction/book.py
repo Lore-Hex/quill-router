@@ -56,7 +56,8 @@ from __future__ import annotations
 import dataclasses
 import logging
 import secrets
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -107,6 +108,11 @@ _MAX_BIGINT = (1 << 63) - 1
 # dead gateway from reserving work and offer capacity indefinitely (and avoiding
 # PostgreSQL timestamp/interval overflow).
 MAX_LEASE_SECONDS = 3600
+
+# Bound how long fill_instant waits for row locks inside an order-registration
+# call. Applied transaction-locally so run_round and other book calls keep the
+# session's lock_timeout default.
+INSTANT_LOCK_TIMEOUT_MS = 3_000
 
 # An offered grant cannot meaningfully sit unclaimed longer than the longest
 # order lifetime allowed by lifecycle rules (31 days).
@@ -1020,6 +1026,17 @@ def _insert_solo_clear(
             return round_info, round_info.cleared_at
         candidate += timedelta(microseconds=1)
     raise ConflictError(f"grade {grade!r} could not allocate a unique clear timestamp")
+
+
+@contextmanager
+def _translate_instant_lock_timeout(order_id: str) -> Iterator[None]:
+    """Translate PostgreSQL ``LockNotAvailable`` from ``fill_instant`` into ``ConflictError``."""
+    try:
+        yield
+    except errors.LockNotAvailable as exc:
+        raise ConflictError(
+            f"solo round for order {order_id!r} timed out waiting for locks"
+        ) from exc
 
 
 def _check_idempotent_order(
@@ -2129,15 +2146,25 @@ class AuctionBook:
         paused), skips matching and ends the order unfilled exactly as for a
         halted grade. If the order is not open (not ``new`` or
         ``partially_filled``, or has no open quantity), writes nothing and
-        returns ``InstantResult(..., ran=False)``.
+        returns ``InstantResult(..., ran=False)``. Sets a transaction-local
+        ``lock_timeout`` of ``INSTANT_LOCK_TIMEOUT_MS`` and raises
+        ``ConflictError`` if it fires.
         """
         _require_identifier(order_id, "order_id")
         if index_level is not None:
             _validate_index_level(index_level)
         _require_bool(expire_only, "expire_only")
 
-        with self._pool.connection() as conn, conn.transaction():
+        with (
+            _translate_instant_lock_timeout(order_id),
+            self._pool.connection() as conn,
+            conn.transaction(),
+        ):
             _require_running(conn)
+            conn.execute(
+                "SELECT set_config('lock_timeout', %s, true)",
+                [f"{INSTANT_LOCK_TIMEOUT_MS}ms"],
+            )
             order = _lock_order(conn, order_id)
             if order.state.status not in BOOK_STATUSES or order.state.open <= 0:
                 return InstantResult(

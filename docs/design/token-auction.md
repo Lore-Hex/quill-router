@@ -291,19 +291,20 @@ match. The gateway sends `"instant": true` in `orders/register` with
 runs a solo round (`book.fill_instant`, `clearing.clear_solo`) in the same call.
 If the order is still `pending_new`, nothing special runs. If the solo step
 fails, the desk logs one sanitized error line (`auction_desk.instant_failed`)
-and returns the open order as it is, so it lives out its 60 seconds like any
+and returns the open order as it is, so it lives out its lifetime like any
 order.
 
 Rules:
 
 - **Solo.** Only this order takes part, against the live offers of its grade
-  that have free capacity. No other buyer's order is read or changed. Offers
-  are eligible and ranked as in a scheduled round: status `live`, free capacity
-  above zero, pegged limits resolved against the grade index the same way,
-  cheapest first then earlier arrival. The self-match rule and report are the
-  same as in `clear`: if the buyer's account also has a live offer with free
-  capacity in the grade, the bid sits out and is reported in
-  `self_match_blocked`.
+  that have free capacity. No other buyer's order is read or changed. If a
+  scheduled round already filled the order in part, the solo round works on the
+  remaining open quantity only. Offers are eligible and ranked as in a
+  scheduled round: status `live`, free capacity above zero, pegged limits
+  resolved against the grade index the same way, cheapest first then earlier
+  arrival. The self-match rule and report are the same as in `clear`: if the
+  buyer's account also has a live offer with free capacity in the grade, the
+  bid sits out and is reported in `self_match_blocked`.
 - **Price.** Every fill of a solo round trades at the buyer's own limit price
   (for a pegged order, its limit computed the same way as in a scheduled
   round), not at the dearest offer used. An offer is used only if its limit is
@@ -311,15 +312,39 @@ Rules:
   pays its own limit. A buyer who waits pays the round's one price. The price
   choice lives in `clearing.solo_clearing_price` so it can be changed in one
   place.
-- **Nothing rests.** Any open quantity left unfilled ends in the same
-  transaction as `expired`, with the same end state, hold release, and
+- **Order always ends.** An Instant order always ends in the solo round's
+  transaction and reads `expired` in the book and API, whether it matched
+  whole, matched in part, or left everything unfilled. Ending even a
+  whole-matched order as `expired` keeps anything from resting in the book or
+  reopening if a grant later fails to deliver or its lease lapses. Because only
+  an Instant order can be `expired` with nothing closed (`closed == 0`), the
+  console labels that case `"Filled"` while the stored status and API `status`
+  field stay `expired`. When the grade is halted, rounds are paused (or the
+  pause switch cannot be read), the order's deadline has passed,
+  `max_round_total` is exceeded, or no offer is usable, nothing trades and the
+  whole order ends `expired` with the same end state, hold release, and
   `order_expired` event as a deadline expiry in a scheduled round. When the
-  grade is halted, or no offer is usable, nothing trades and the whole order
-  expires the same way.
+  solo round leaves the order final, the desk applies its hold release at once.
+- **Pause and verification.** Before calling `fill_instant`, the desk runs the
+  same verification check (`require_verified`) as new-order placement and grant
+  claims, so a replay with `"instant": true` cannot trade on an unverified,
+  stopped, or missing fence. When refused, the desk logs
+  `auction_desk.instant_skipped` with the reason and leaves the order as it is.
+  `fill_instant` also checks `auction_fence` at the start of its transaction
+  and raises `BookStopped` when the book is stopped or the fence is missing.
+  The operator's pause switch (`rounds_paused`) applies to solo rounds as well:
+  when rounds are paused or the pause switch cannot be read, the desk logs
+  `auction_desk.instant_skipped` (`reason=paused`, or `reason=pause_unreadable`
+  with `error_type`) and calls `fill_instant(..., expire_only=True)`, which
+  skips matching and ends the order unfilled as `expired`, the same as for a
+  halted grade.
 - **Minute auction untouched.** A solo round does not read or update
-  `auction_grades.last_cleared_at`, is not refused by `once_per_minute`, and
-  writes a row in `auction_clears` only when volume trades. It uses the
-  existing tables with no schema change.
+  `auction_grades.last_cleared_at` and is not refused by `once_per_minute`. It
+  writes a row in `auction_clears` and a `round_cleared` event only when volume
+  trades; when nothing trades, neither is written. A solo round's
+  `round_cleared` event carries `"solo": true` in its `detail` JSON, while a
+  scheduled round's event omits `"solo"`. It uses the existing tables with no
+  schema change.
 
 **Locks.** A scheduled round locks its grade row `FOR NO KEY UPDATE NOWAIT`. A
 solo round reads `auction_grades.halted` without locking the row, and inserting
@@ -329,12 +354,34 @@ single row in `auction_orders` (`FOR NO KEY UPDATE`) and the grade's live rows
 in `auction_offers` in `offer_id` ascending order (`FOR NO KEY UPDATE`). That
 matches a scheduled round's lock order, so a solo round and a scheduled round
 wait briefly on shared rows, cannot deadlock, and cannot grant an offer's
-capacity twice.
+capacity twice. At the start of its transaction, `fill_instant` sets a
+transaction-local `lock_timeout` of 3 seconds (`INSTANT_LOCK_TIMEOUT_MS`, via
+`set_config('lock_timeout', ..., true)`). It does not change `run_round` or
+later transactions on the same connection. When the timeout fires,
+`fill_instant` rolls back and raises `ConflictError`, the desk logs
+`auction_desk.instant_failed` with `error_type=ConflictError`, and the order
+rests in `new`.
 
-**Limits.** A solo round that trades appears among the rounds in
-`auction_clears`, so tape views (`latest_rounds`, `list_rounds`,
-`daily_summary`) list and aggregate it alongside scheduled rounds. Only one
-solo round runs at a time per grade because each locks the grade's live offers.
+**Limits.**
+
+- A solo round that trades appears among the rounds in `auction_clears`, so
+  tape views (`latest_rounds`, `list_rounds`, `daily_summary`) list and
+  aggregate it alongside scheduled rounds.
+- Only one solo round runs at a time per grade because each locks the grade's
+  live offers.
+- The hold and the solo round are two transactions, so the minute's round can
+  land between them and fill the order at the round's price.
+- If a solo round and a scheduled round read the same microsecond, the
+  scheduled round fails for that minute (`auction_clears_one_per_round`) and
+  runs on the next minute (a solo round colliding with an existing clear
+  timestamp steps forward by 1 microsecond).
+- A halt can return while a solo round that already read the grade commits,
+  because a solo round does not lock `auction_grades`.
+- Nothing ties `instant` to a lifetime of 60 seconds except the gateway.
+- The `instant` flag is not stored on the order, so replay comparison cannot
+  check it. Replaying an ordinary resting order (registered without `instant`)
+  with `"instant": true` runs a solo round and ends the order. The gateway
+  never sends that because a batch's instant flag is fixed when it is created.
 
 ## An order's life
 
@@ -1116,7 +1163,7 @@ Response `data`:
     order_id, workspace_id, status, ceiling_price, hold_microdollars,
     expires_at, created
 
-`status` is `new` when the hold was taken (or `filled` or `expired` after a
+`status` is `new` when the hold was taken (or `expired` after a
 solo round when `instant` is true), `rejected` when the balance did
 not cover it, and `pending_new` only when the hold could not be decided
 before the answer or the order could not be read again afterwards; the
