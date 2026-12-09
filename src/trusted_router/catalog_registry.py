@@ -1376,8 +1376,8 @@ for _speech in SPEECH_MODELS.values():
             provider_policy="Azure Speech MAI preview; no route-specific ZDR commitment verified.",
             provider_policy_url="https://learn.microsoft.com/en-us/azure/ai-services/speech-service/mai-voices",
         )
-    if _speech.provider == "deepinfra":
-        _MODEL_PROVIDER_PRIVACY_OVERRIDES[(_speech.id, "deepinfra")] = ModelProviderPrivacyOverride(
+    if _speech.provider in {"deepinfra", "minimax"}:
+        _MODEL_PROVIDER_PRIVACY_OVERRIDES[(_speech.id, _speech.provider)] = ModelProviderPrivacyOverride(
             privacy_tier=0, provider_zero_data_retention=False,
             provider_confidential_compute=False, provider_e2ee=False,
             provider_policy="No verified audio-specific retention commitment.", provider_policy_url=_speech.pricing_source,
@@ -1420,7 +1420,7 @@ for _transcription in TRANSCRIPTION_MODELS.values():
         completion_price_microdollars_per_million_tokens=customer_fixed_price_microdollars(_transcription.output_token_cost),
         published_prompt_price_microdollars_per_million_tokens=customer_fixed_price_microdollars(_transcription.input_token_cost),
         published_completion_price_microdollars_per_million_tokens=customer_fixed_price_microdollars(_transcription.output_token_cost),
-        supported_parameters=(("response_format",) if _transcription.provider == "deepinfra" else ("language", "response_format"))
+        supported_parameters=(("response_format",) if _transcription.basic_batch else ("language", "response_format"))
         + (("timestamp_granularities",) if "verbose_json" in _transcription.response_formats else ()),
         documentation=ModelDocumentation(
             description="File transcription, billed from reported audio input and text output tokens." if _transcription.token_billed else "File transcription, billed per request or audio duration, not text tokens.",

@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -38,10 +39,11 @@ from scripts.pricing.base import (
     validate,
 )
 from scripts.pricing.catalog_pages import catalog_get
-from scripts.pricing.deepinfra_native import RERANK_NATIVE, tariff
+from scripts.pricing.deepinfra_native import RERANK_NATIVE, drex_row, tariff
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.model_ids import mapped_or_canonical_model_id, remember_upstream_id
 from scripts.pricing.openai_catalog import positive_int
+from trusted_router.provider_contracts import DREX_DECISIONS
 from trusted_router.provider_lifecycle import provider_model_retired
 from trusted_router.transcription import DEEPINFRA_AUDIO, TRANSCRIPTION_MODELS
 
@@ -172,7 +174,7 @@ def fetch() -> ProviderPricingResult:
         if not isinstance(native_id, str):
             continue
         or_id = mapped_or_canonical_model_id(native_id, _NATIVE_TO_OR_ID)
-        if or_id is None:
+        if or_id is None or or_id in DREX_DECISIONS or native_id in DREX_DECISIONS:
             continue
         if provider_model_retired(SLUG, or_id, native_id):
             continue
@@ -228,6 +230,17 @@ def fetch() -> ProviderPricingResult:
         discovered[or_id] = discovered_row
 
     chat_ids = frozenset(prices)
+    observed = datetime.now(UTC)
+    for mid in sorted(DREX_DECISIONS):
+        native_row = (native_rows or {}).get(mid)
+        if native_row is None or provider_model_retired(SLUG, mid, mid):
+            continue
+        decision = drex_row(native_row, observed)
+        if decision is None:
+            logger.warning("DeepInfra %s tariff changed; not renewing decision route", mid)
+            continue
+        prices[mid] = ModelPrice(decision["input_token_price_per_m"], 0)
+        discovered[mid] = decision
     for mid, native in {**DEEPINFRA_AUDIO, **{n.lower(): n for n in RERANK_NATIVE}}.items():
         row = (native_rows or {}).get(native)
         if row is None or provider_model_retired(SLUG, mid, native):

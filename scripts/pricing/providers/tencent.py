@@ -16,6 +16,7 @@ from scripts.pricing.base import ModelPrice, PriceTier, ProviderPricingResult, f
 from scripts.pricing.model_ids import canonicalize_unqualified_model_id
 from scripts.pricing.providers import tencent_cloud_api
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
+from trusted_router.image_generation import HY_IMAGE, HY_IMAGE_NATIVE, HY_IMAGE_PRICES
 from trusted_router.provider_lifecycle import (
     TENCENT_HY4_LIST_PRICE,
     TENCENT_HY4_PROMOTION_END_AT,
@@ -339,6 +340,22 @@ def _api_models(credentials: tuple[str, str]) -> tuple[dict[str, dict[str, Any]]
     return documented, prices
 
 
+def _image_row(source: dict[str, Any]) -> dict[str, Any]:
+    # Reviewed separately from DescribeModelList's chat tariffs. The enclave
+    # requires exactly one square 1K PNG and 15,000 metered tokens.
+    if source.get("id") != HY_IMAGE_NATIVE or source.get("status") != "online":
+        raise ValueError("tencent: HY Image is not available")
+    return {
+        "id": HY_IMAGE, "upstream_id": HY_IMAGE_NATIVE, "title": HY_IMAGE_NATIVE,
+        "display_name": "Hy-Image-3.5-preview", "model_type": "image",
+        "endpoints": ["images"], "input_modalities": ["text"], "output_modalities": ["image"],
+        "supported_features": ["image-generation"], "status": 1, "routable": True,
+        "fixed_output_price_microdollars": dict(HY_IMAGE_PRICES),
+        "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
+        "created": 1790035200,
+    }
+
+
 def _normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     global _API_PRICES
     _METADATA.clear()
@@ -354,6 +371,10 @@ def _normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     pre_offline = _pre_offline_ids()
     for source in rows:
         native_id = str(source.get("id", ""))
+        if native_id == HY_IMAGE_NATIVE:
+            if source.get("status") == "online":
+                _METADATA[HY_IMAGE] = _image_row(source)
+            continue
         model_id = canonical_model_id(native_id)
         metadata = documented.get(native_id)
         available = source.get("status") == "online" or (source.get("status") == "pre-offline" and native_id in pre_offline)
@@ -406,8 +427,16 @@ def fetch() -> ProviderPricingResult:
         result.notes.append("Singapore model tariffs from signed TokenHub DescribeModelList")
     for model_id, row in CATALOG.discovered_rows.items():
         row.update(_METADATA.get(model_id, {}))
+    if HY_IMAGE in _METADATA:
+        if HY_IMAGE in result.prices or HY_IMAGE in CATALOG.discovered_rows:
+            raise ValueError("tencent: conflicting HY Image chat route or tariff")
+        CATALOG.discovered_rows[HY_IMAGE] = _METADATA[HY_IMAGE]
+        UPSTREAM_ID_MAP[HY_IMAGE] = HY_IMAGE_NATIVE
     return result
 
 
 def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
-    return CATALOG.write_provider_manifest(result, pricing_source_url=result.fetched_url)
+    return CATALOG.write_provider_manifest(
+        result, pricing_source_url=result.fetched_url,
+        qualified_fixed_image_prices={HY_IMAGE: HY_IMAGE_PRICES},
+    )

@@ -171,7 +171,12 @@ def test_together_credits_follow_started_serverless_manifest() -> None:
     # retire. The generated manifest is the availability contract; freezing a
     # transient model ID here blocks every later catalog refresh after its
     # provider-confirmed retirement.
-    assert together_credits == allow
+    # File ASR has a separate, per-minute route contract, not a chat manifest row.
+    from trusted_router.transcription import TRANSCRIPTION_MODELS
+
+    file_asr = {mid for mid, spec in TRANSCRIPTION_MODELS.items() if spec.provider == "together"}
+    assert allow.isdisjoint(file_asr)
+    assert together_credits == allow | file_asr
     assert "meta-llama/llama-3.1-70b-instruct" not in together_credits
 
 

@@ -297,6 +297,7 @@ BASETEN_SYSTEMONE_MODEL_IDS: frozenset[str] = frozenset({
 # to a fleet before it can serve these. Older gateways send hosted decisions to
 # /evaluate, which Baseten does not serve.
 BASETEN_SYSTEMONE_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+DREX_DECISIONS = frozenset({"nace-ai/drex-max", "nace-ai/drex-max-finance"})
 COHERE_COMMAND_NATIVE = frozenset({"command-r7b-12-2024", "command-r-08-2024", "command-r-plus-08-2024"})
 DEEPINFRA_TTS_NATIVE = {
     "hexgrad/kokoro-82m": "hexgrad/Kokoro-82M",
@@ -306,6 +307,15 @@ DEEPINFRA_TTS_NATIVE = {
 DEEPINFRA_ADDITIONAL_AUDIO = frozenset({
     *DEEPINFRA_TTS_NATIVE, "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b",
 })
+
+# Do not publish these batch-only adapters on older non-GCP gateways.
+MINIMAX_SPEECH_28 = frozenset({"minimax/speech-2.8-hd", "minimax/speech-2.8-turbo"})
+
+QCP_1066_ASR_ROUTES = frozenset({
+    ("elevenlabs", "elevenlabs/scribe-v2"), ("elevenlabs", "elevenlabs/scribe-v2-medical"),
+    ("together", "nvidia/parakeet-tdt-0.6b-v3"),
+})
+GCP_METERED_ASR_ROUTES = frozenset({("openai", "openai/gpt-transcribe")})
 # QCP #1044 runs these exact new or repaired native routes on GCP only.
 QCP_1044_GCP_ROUTES = frozenset({
     *(("cohere", "cohere/" + native) for native in COHERE_COMMAND_NATIVE),
@@ -320,6 +330,12 @@ QCP_1044_GCP_ROUTES = frozenset({
     ("deepinfra", "nvidia/nemotron-3.5-transcribe"),
     ("perceptron-inc", "perceptron/perceptron-mk1.5"),
     ("bfl", "black-forest-labs/flux-3-image-klein"),
+    ("krea", "krea/krea-2-large"),
+    ("krea", "krea/krea-2-medium-turbo"),
+    ("recraft", "recraft/recraft-v4.1-flash-v2"),
+    ("byteplus", "bytedance-seed/seedream-4.5"),
+    ("byteplus", "bytedance-seed/seedream-5-0-flash"),
+    ("byteplus", "bytedance-seed/seedream-5-0-pro"),
     ("baseten", "decision-models/baseten-bison-latest"),
     ("baseten", "decision-models/baseten-groundhog-latest"),
     ("baseten", "decision-models/baseten-joey-2b-latest"),
@@ -342,14 +358,22 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
 }
 # Regolo's decision adapter also requires a cloud-local credential. The Azure
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.
+OPENAI_IMAGE_26 = ("openai/gpt-image-2.6-flare", "openai/gpt-image-2.6-sunburst")
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
+    **{("deepinfra", mid): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+       for mid in DREX_DECISIONS},
     ("grok", "x-ai/grok-imagine-image-2.0"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+    **{("minimax", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+       for model in MINIMAX_SPEECH_28},
+    **{("openai", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+       for model in OPENAI_IMAGE_26},
+    ("tencent", "tencent/hy-image-v3.5-preview"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     **{("alibaba", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in ("qwen/qwen-image-3", "qwen/qwen-image-3-pro", "qwen/qwen-image-2.1-pro")},
     **{("deepinfra", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in DEEPINFRA_ADDITIONAL_AUDIO},
     **{route: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
-       for route in QCP_1044_GCP_ROUTES},
+       for route in QCP_1044_GCP_ROUTES | QCP_1066_ASR_ROUTES | GCP_METERED_ASR_ROUTES},
     **{("mistral", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in MISTRAL_TYPED_MODELS},
     # QCP #1025 admits this managed identity. A control-plane rollout
