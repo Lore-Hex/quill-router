@@ -1270,8 +1270,8 @@
       ],
       "context_length": 1048576,
       "routable": true,
-      "input_token_price_per_m": 1000000,
-      "output_token_price_per_m": 3000000,
+      "input_token_price_per_m": 900000,
+      "output_token_price_per_m": 2700000,
       "cached_input_token_price_per_m": 30000
     },
     {
@@ -1339,7 +1339,7 @@
   ],
   "source": "https://api.inference.boundless.network/v1/models",
   "pricing_source": "https://inference.boundless.network/models",
-  "generated_at": "2026-12-09T10:24:50Z",
+  "generated_at": "2026-12-09T20:10:28Z",
   "price_scale": "microdollars_per_million",
   "model_count": 44
 }
