@@ -522,6 +522,31 @@ def _order_from_row(row: tuple[Any, ...]) -> Order:
     )
 
 
+def _best_waiting_bid(conn: psycopg.Connection[Any], order: Order, *, at: datetime) -> int | None:
+    """The highest limit among other accounts' orders now waiting in ``order``'s
+    grade, or None. A pegged order counts at its ceiling, the most it can pay.
+    One SELECT, without row locks, that ``auction_orders_open_by_grade_price``
+    supports; its predicate is written literally so that a generic plan can use
+    that partial index. The owner and deadline conditions filter what the index
+    returns, so it reads past the buyer's own orders and orders past their
+    deadline that a round has not expired yet."""
+    row = conn.execute(
+        """
+        SELECT limit_price
+        FROM auction_orders
+        WHERE grade = %s
+          AND status IN ('new', 'partially_filled')
+          AND limit_price > 0
+          AND owner <> %s
+          AND deadline > %s
+        ORDER BY limit_price DESC
+        LIMIT 1
+        """,
+        [order.grade, order.owner, at],
+    ).fetchone()
+    return None if row is None else int(row[0])
+
+
 def _round_from_row(row: tuple[Any, ...]) -> Round:
     return Round(
         clear_id=row[0],
@@ -2265,7 +2290,11 @@ class AuctionBook:
                     refused_reason=reason,
                 )
 
-            clearing = clear_solo(bid, asks)
+            clearing = clear_solo(
+                bid,
+                asks,
+                waiting_bid=_best_waiting_bid(conn, order, at=solo_now),
+            )
             if clearing.volume == 0:
                 expired = _expire_order(conn, order, at=solo_now)
                 return InstantResult(

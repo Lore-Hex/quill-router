@@ -34,6 +34,7 @@ from trusted_router.token_auction.book import (
 )
 from trusted_router.token_auction.fence import FenceOutcome, FenceReport
 from trusted_router.token_auction.gateway_desk import (
+    INSTANT_NEEDS_SPOT_MESSAGE,
     GatewayDesk,
     IndexUnavailable,
     OrderNotFound,
@@ -4176,6 +4177,90 @@ def test_pg_desk_replay_resting_order_with_instant_true_runs_solo_round_and_ends
         assert service.book.list_order_grants("ord-a5-rest-empty") == ()
         bal_after = live_credit_summary(buyer_id, store=store)
         assert bal_after is not None and bal_after["available"] == bal_before["available"]
+    finally:
+        service.close()
+
+
+def test_pg_desk_instant_needs_spot_new_order_refused_and_cancel_replay_gets_no_solo_round(
+    pg_dsn: str,
+    scratch_schema: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A new Instant order choosing "cancel" is refused before anything is
+    placed or held: a missed solo round would then cost nothing, so it could
+    probe the book's prices for free. A replay with instant=True of an order
+    already placed with "cancel" leaves it resting with no solo round. An
+    Instant order choosing "spot" trades, as a control."""
+    index_level = 133_000_000
+    monkeypatch.setattr(service_mod.AuctionService, "index_level", lambda _self, _g: index_level)
+
+    store = InMemoryStore()
+    buyer_user = store.ensure_user("u-spot-buyer", "spot-buyer@example.com")
+    buyer_ws = store.create_workspace(str(buyer_user.id), "spot-buyer-ws", trial_credit_microdollars=0)
+    buyer_id = str(buyer_ws.id)
+    assert store.credit_workspace_once(buyer_id, 50_000_000, "seed-spot-buyer") is True
+    seller_user = store.ensure_user("u-spot-seller", "spot-seller@example.com")
+    seller_ws = store.create_workspace(str(seller_user.id), "spot-seller-ws", trial_credit_microdollars=0)
+
+    cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_url=pg_dsn,
+        auction_database_schema=scratch_schema,
+        auction_grades="advanced",
+        auction_fee_bps=550,
+    )
+    service = build_auction_service(cfg, store=store)
+    try:
+        service.apply_schema()
+        assert service.tick(budget_seconds=40.0).error_count == 0
+        service.book.place_offer(
+            offer_id="off-spot",
+            grade="advanced",
+            owner=str(seller_ws.id),
+            provider="tinfoil",
+            model="m/spot",
+            limit_price=pricing.price_at(index_level, 5_000),
+            max_concurrency=4,
+        )
+        service.book.resume_offer("off-spot")
+        desk = desk_for(service)
+        balance_before = live_credit_summary(buyer_id, store=store)
+        assert balance_before is not None
+
+        def register(order_id: str, on_deadline: OnDeadline, *, instant: bool) -> Any:
+            return desk.register_order(
+                order_id=order_id,
+                batch_id=f"batch-{order_id}",
+                owner=buyer_id,
+                api_key_hash="k-spot",
+                grade="advanced",
+                limit_bps=10_000,
+                lifetime_seconds=3600,
+                on_deadline=on_deadline,
+                requests=[(1_000, 100)],
+                instant=instant,
+            )
+
+        with pytest.raises(RuleError) as refused:
+            register("ord-instant-cancel", OnDeadline.CANCEL, instant=True)
+        assert str(refused.value) == INSTANT_NEEDS_SPOT_MESSAGE
+        assert service.book.get_order("ord-instant-cancel") is None
+        assert service.book.list_order_outbox("ord-instant-cancel") == ()
+        assert live_credit_summary(buyer_id, store=store) == balance_before
+
+        resting = register("ord-cancel", OnDeadline.CANCEL, instant=False)
+        assert resting.created is True
+        assert resting.order.state == OrderState(OrderStatus.NEW, 1, 1, 0, 0)
+        replay = register("ord-cancel", OnDeadline.CANCEL, instant=True)
+        assert replay.created is False
+        assert replay.order.state == OrderState(OrderStatus.NEW, 1, 1, 0, 0)
+        assert service.book.list_order_grants("ord-cancel") == ()
+
+        spot = register("ord-instant-spot", OnDeadline.SPOT, instant=True)
+        assert spot.order.state == OrderState(OrderStatus.EXPIRED, 1, 0, 1, 0)
+        assert len(service.book.list_order_grants("ord-instant-spot")) == 1
     finally:
         service.close()
 

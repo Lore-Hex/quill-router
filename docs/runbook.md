@@ -2269,9 +2269,11 @@ then spends up to about 20 seconds on pause emails that are still owed.
   no release runs it: only the command in "First run" executes it (5
   minute limit). A release does give the job the new image, but it does
   not create an index added to `schema.sql` (such as
-  `auction_orders_open_by_owner`, for a buyer's open orders): someone has
-  to apply it, by running the job again with step 4's command or by hand
-  with the same definition. Running the job again is safe, but not free:
+  `auction_orders_open_by_owner`, for a buyer's open orders, or
+  `auction_orders_open_by_grade_price`, for the Pool Instant floor):
+  someone has to apply it, by running the job again with step 4's command
+  or by hand with the same definition. Running the job again is safe, but
+  not free:
   it applies the whole file in one transaction, and a lock it takes on a
   table is held until that transaction ends. While the job waits for a
   lock that blocks writes, transactions already writing to the table go
