@@ -2,9 +2,24 @@
   "provider": "grok",
   "source": "https://api.x.ai/v1/language-models",
   "generated_at": "2026-12-08T20:44:02Z",
-  "model_count": 8,
+  "model_count": 9,
   "_note": "xAI first-party OpenAI-compatible chat at api.x.ai/v1. Model IDs are verified against the authenticated xAI catalog; context and tiered prices come from xAI's official pricing table.",
   "models": [
+    {
+      "id": "x-ai/grok-imagine-image-2.0",
+      "upstream_id": "grok-imagine-image-2.0",
+      "display_name": "Grok Imagine Image 2.0",
+      "title": "grok-imagine-image-2.0",
+      "model_type": "image",
+      "input_modalities": ["text"],
+      "output_modalities": ["image"],
+      "endpoints": ["images"],
+      "supported_features": ["image-generation"],
+      "fixed_output_price_microdollars": {"low_1k": 40000, "low_2k": 60000, "medium_1k": 60000, "medium_2k": 80000},
+      "pricing_source": "https://api.x.ai/v1/image-generation-models",
+      "status": 1,
+      "routable": true
+    },
     {
       "id": "x-ai/grok-4.6",
       "upstream_id": "grok-4.6",

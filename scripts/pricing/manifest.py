@@ -191,6 +191,7 @@ def write_discovered_chat_manifest(
     operator_hold_reasons: dict[str, str] | None = None,
     confirmed_disabled_ids: Collection[str] = (),
     hold_tier_removal: bool = False,
+    qualified_fixed_image_prices: dict[str, dict[str, int]] | None = None,
     prepare_rows: Callable[[list[Any]], None] | None = None,
 ) -> list[str]:
     """Rebuild a chat-provider manifest from a fresh provider catalog.
@@ -313,7 +314,12 @@ def write_discovered_chat_manifest(
             row.pop("output_token_price_per_m", None)
             row.pop("cached_input_token_price_per_m", None)
             row.pop("price_tiers", None)
-            if request_billed_speech_price_is_valid(discovered) or request_billed_transcription_price_is_valid(discovered):
+            fixed_image = (qualified_fixed_image_prices or {}).get(model_id)
+            if (fixed_image and discovered.get("model_type") == "image" and discovered.get("endpoints") == ["images"]
+                    and discovered.get("fixed_output_price_microdollars") == fixed_image
+                    and all(type(v) is int and v > 0 for v in fixed_image.values())):
+                request_priced_ids.add(model_id)
+            elif request_billed_speech_price_is_valid(discovered) or request_billed_transcription_price_is_valid(discovered):
                 request_priced_ids.add(model_id)
             elif (
                 row.get("routable") is not False
