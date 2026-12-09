@@ -90,7 +90,7 @@ def test_routes_without_a_deadline_keep_the_provider_serving(monkeypatch):
     [(provider, ids) for provider, ids in sorted(route_health.ROW_ONLY_PRICE_DEADLINES.items())],
 )
 def test_rolling_row_ceilings_page_only_when_refresh_stops_renewing_them(monkeypatch, provider, rolling_ids):
-    # Each published refresh moves these ceilings to the next 12-hour boundary
+    # Each published refresh moves these ceilings to the most recent 12-hour boundary
     # plus a day, so they always sit 12-24 hours out; that is not an alert, and
     # it is never a provider-wide one while the provider's other routes serve.
     now = datetime(2026, 12, 9, 16, tzinfo=UTC)
@@ -108,7 +108,8 @@ def test_rolling_row_ceilings_page_only_when_refresh_stops_renewing_them(monkeyp
     stale = now + timedelta(hours=route_health.ROLLING_ROW_DEADLINE_WARNING_HOURS) - timedelta(minutes=1)
     assert route_health.report_catalog_freshness(endpoints=endpoints(stale), now=now) == [provider]
     (message, _kw), = events
-    assert message.startswith(f"catalog-freshness: {provider} models {', '.join(rolling)} expire within 48 hours;")
+    assert message.startswith(f"catalog-freshness: {provider} models {', '.join(rolling)} expire within "
+        f"{route_health.ROLLING_ROW_DEADLINE_WARNING_HOURS} hours;")
     assert "Repair discovery" not in message
     events.clear()
     assert route_health.report_catalog_freshness(endpoints=endpoints(now), now=now) == [provider]

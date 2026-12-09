@@ -1160,7 +1160,7 @@ def report_route_health_unevaluable(exc: BaseException) -> None:
 
 CATALOG_FRESHNESS_WARNING_HOURS = 48
 # Row-only offers (ROW_ONLY_PRICE_DEADLINES) carry our own rolling freshness
-# ceiling: each published price refresh sets it to the next 12-hour boundary
+# ceiling: each published price refresh sets it to the most recent 12-hour boundary
 # plus a day, so it is always 12-24 hours away and the 48-hour window would
 # flag it permanently. Fewer than six hours left means no refresh has renewed
 # it for at least six hours past a boundary, which is worth a page.
@@ -1208,9 +1208,14 @@ def report_catalog_freshness(
             # A row-level price deadline (one model's promotion) ends only
             # that model's routes; the provider's other routes keep serving.
             models = ", ".join(sorted({route.model_id for _deadline, route in expiring}))
+            window = (
+                ROLLING_ROW_DEADLINE_WARNING_HOURS
+                if all(getattr(route, "model_id", None) in rolling for _deadline, route in expiring)
+                else CATALOG_FRESHNESS_WARNING_HOURS
+            )
             message = (
                 f"catalog-freshness: {provider} models {models} "
-                f"{'expired' if expired else 'expire within 48 hours'}; "
+                f"{'expired' if expired else f'expire within {window} hours'}; "
                 f"deadline={deadline.isoformat()}. Only these models' routes are affected; "
                 "the next price refresh after the deadline restores them at the current price."
             )
