@@ -384,9 +384,9 @@ unless another file is named:
 |---|---|---|---|
 | finished: this body won | 200, a duplicate acceptance with this body's hash and the final settlement, settled, with the winner's cost, built from the lease's answer in the shape `response` gives a finished intent it resolves (`src/trusted_router/services/async_settle_handler.py:179` and `:197`); today only the outbox mode resolves one, and the memory handoff's duplicate is a pending 202 (line 304): final (lines 415 and 416) | 200, the plain settle shape with its cost: final (lines 324 to 327) | 200, the same: final (`qcp:enclave-go/internal/trustedrouter/client.go:1387`) |
 | decided otherwise, or another body won | 409: `sync` at once (lines 406, 259 and 268), if the budget has time left (below) | 200, the plain shape, already settled with the lease's outcome and cost: final (line 327) | the same: final |
-| no durable decision yet | 200, `sync_required`: `sync` at once (line 422), if the budget has time left (below) | 503: tried up to three times while the budget lasts (lines 317, 285 and 292), then the older wire in the same call (line 271) if time is left; a budget spent first ends the call soft, with no older-wire post (lines 285, 293 and 311), and the copy recovers it (below) | 503: retried within 28 seconds (`qcp:enclave-go/internal/trustedrouter/settlement_retry.go:56`), then queued and parked (§4.3); never final |
+| no durable decision yet | 200, `sync_required`: `sync` at once (line 422), if the budget has time left (below) | 503: tried up to three times while the budget lasts (lines 317, 285 and 292), then the older wire in the same call (line 271) if time is left; a budget spent first ends the call with no older-wire post, soft (lines 285, 293 and 311) or, after a third try whose body read failed, hard, with the switch to the older wire stopped by the spent budget (lines 320 to 322 and 271), and the copy recovers it (below) | 503: retried within 28 seconds (`qcp:enclave-go/internal/trustedrouter/settlement_retry.go:56`), then queued and parked (§4.3); never final |
 | a ticket refused for its authority epoch or journal region, 401, as today | unknown: up to three tries, then `sync` (lines 434 and 259), each while the budget lasts (below) | not checked: `sync` mode allows expiry and checks neither, so it answers as a row above | carries no ticket |
-| a ticket refused for its signature or its binding to the terminal, 401, as today (`src/trusted_router/services/async_settle_handler.py:117` to `:126`) | unknown: up to three tries, then `sync` (lines 434 and 259), each while the budget lasts (below), which refuses it again | a rejection, not final, and soft (lines 324 and 278), so no fall back to the older wire in that call, which only a 5xx, or a network failure while the budget lasts, earns (lines 311 to 317 and 271): the settle fails (`qcp:enclave-go/internal/trustedrouter/client.go:1367`) and only its older-wire copy recovers it (below) | carries no ticket, so is never refused so |
+| a ticket refused for its signature or its binding to the terminal, 401, as today (`src/trusted_router/services/async_settle_handler.py:117` to `:126`) | unknown: up to three tries, then `sync` (lines 434 and 259), each while the budget lasts (below), which refuses it again | a rejection, not final, and soft (lines 324 and 278), so no fall back to the older wire in that call, which only a 5xx, a network failure while the budget lasts, or a body that fails to read earns (lines 311 to 322 and 271): the settle fails (`qcp:enclave-go/internal/trustedrouter/client.go:1367`) and only its older-wire copy recovers it (below) | carries no ticket, so is never refused so |
 | pending, a 202, never given | final at once (line 426) | a rejection, not final (line 324) | final, as any answer below 400 (`qcp:enclave-go/internal/trustedrouter/client.go:1825`) |
 
 Every step the table takes after an answer, another try, `sync` mode, or the
@@ -395,16 +395,25 @@ older wire in the same call, needs time left in the settle's one budget:
 together (`qcp:enclave-go/internal/trustedrouter/client.go:1364`). Once it is
 spent, `sync` mode stops before its next try or in its backoff
 (`async_settlement.go:285` and `:292`), and a transport failure after it reads
-as soft (line 311), so the call ends with an error and never posts the older
-wire. An answer that arrives in time is handled as its cell says, so the final
-cells need no time after it; a call the budget ends first is recovered, as a
-signature refusal is, only by the settle's older-wire copy (below). The test,
-in the gateway with step 5's release:
+as soft (line 311). One branch is hard whatever the budget: a body that fails
+to read (lines 320 to 322). So a third try whose headers arrive in time and
+whose body stalls past the budget switches the call to the older wire (line
+271), but that post is made under the same spent budget (`client.go:1364`), and
+its request is bound to it
+(`qcp:enclave-go/internal/trustedrouter/client.go:1721`), so it fails before it
+reaches the router. Either way the call ends with an error and never posts the
+older wire. An answer that arrives in time is handled as its cell says, so the
+final cells need no time after it; a call the budget ends first is recovered,
+as a signature refusal is, only by the settle's older-wire copy (below). The
+test, in the gateway with step 5's release:
 `TestSettleBudgetExhaustedRecoversThroughParkedCopy`, in which a test server
 answers `async-v1` with `sync_required` and holds `sync` mode until the budget
 is spent; `Client.Settle` returns a soft error and posts nothing on the older
 wire, its older-wire copy is parked, and the sweeper's replay, to a server that
-answers as a lease that has decided, is final.
+answers as a lease that has decided, is final; and a second case in which the
+third `sync` try's headers arrive and its body stalls until the budget is
+spent, so the call switches to the older wire, the test server receives no
+older-wire post, and the parked copy's replay is again final.
 
 A signature or binding refusal does not clear on its own: `sync` mode checks
 both, as `async-v1` does, so a ticket signed with a key Python no longer
