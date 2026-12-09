@@ -2273,9 +2273,11 @@ then spends up to about 20 seconds on pause emails that are still owed.
   to apply it, by running the job again with step 4's command or by hand
   with the same definition. Running the job again is safe, but not free:
   it applies the whole file in one transaction, and a lock it takes on a
-  table is held until that transaction commits. Writes to the table wait
-  from the moment the job asks for the lock until the commit, which
-  includes any wait for a lock later in the file. `CREATE INDEX IF NOT
+  table is held until that transaction ends. While the job waits for a
+  lock that blocks writes, transactions already writing to the table go
+  on, but new writes queue behind the job. Once the job has the lock, no
+  write to the table proceeds until the job's transaction commits or
+  aborts, which includes any wait for a lock later in the file. `CREATE INDEX IF NOT
   EXISTS` takes a lock that blocks writes to the table even when the
   index exists and nothing is built. Run the job when such a pause is
   acceptable. On a large table, build the index by hand first with
