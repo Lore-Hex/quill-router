@@ -9,8 +9,10 @@ catalog.py re-exports these names for backward compatibility.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import NamedTuple, TypedDict
 
 from trusted_router.polyphemus import MODEL_ID as POLYPHEMUS_MODEL_ID
@@ -2763,32 +2765,33 @@ EFFICIENT_MODEL_ID = "trustedrouter/efficient"
 
 DEEPSEEK_V4_1_FLASH_1017_MODEL_ID = "deepseek/deepseek-v4.1-flash-1017"
 
-# Fixed routing pools: the first member is preferred, the rest are fallbacks.
-# These aliases do not synthesize responses or imply an upstream privacy floor.
+# Grade membership, written by the NYTE Token Index refresh
+# (nytokenexchange scripts/export_grade_members.py) into data/grade_members.json:
+# every model the index puts in each grade that day, most-traded first. Pool
+# sells a grade's members at that grade's index price (token_auction.offerable).
+GRADE_MEMBERS_PATH = Path(__file__).parent / "data" / "grade_members.json"
+_GRADE_ALIASES = {
+    "frontier": FRONTIER_MODEL_ID,
+    "advanced": ADVANCED_MODEL_ID,
+    "professional": PROFESSIONAL_MODEL_ID,
+    "efficient": EFFICIENT_MODEL_ID,
+}
+
+
+def _load_grade_members(path: Path = GRADE_MEMBERS_PATH) -> dict[str, tuple[str, ...]]:
+    grades = json.loads(path.read_text())["grades"]
+    return {alias: tuple(grades[grade]) for grade, alias in _GRADE_ALIASES.items()}
+
+
+GRADE_MEMBERS: dict[str, tuple[str, ...]] = _load_grade_members()
+
+# Fixed routing pools: the grade's most-traded members, the first preferred and
+# the rest fallbacks, so a call (or a Pool order that misses its deadline) never
+# falls back to an expensive older model the grade also holds. These aliases do
+# not synthesize responses or imply an upstream privacy floor.
+ROUTING_POOL_SIZE = 4
 TIER_MODEL_ORDERS: dict[str, tuple[str, ...]] = {
-    FRONTIER_MODEL_ID: (
-        "anthropic/claude-opus-5.5",
-        "openai/gpt-6-astra",
-        "anthropic/claude-fable-5.1",
-    ),
-    ADVANCED_MODEL_ID: (
-        "moonshotai/kimi-k3",
-        "anthropic/claude-opus-5",
-        "openai/gpt-6-sol",
-        "anthropic/claude-fable-5",
-    ),
-    PROFESSIONAL_MODEL_ID: (
-        DEEPSEEK_V4_1_FLASH_1017_MODEL_ID,
-        "z-ai/glm-5.3-flash",
-        "z-ai/glm-5.2",
-        "google/gemini-3.8-flash",
-    ),
-    EFFICIENT_MODEL_ID: (
-        "google/gemini-2.5-flash-lite",
-        "anthropic/claude-haiku-5.5",
-        "openai/gpt-6-luna",
-        "deepseek/deepseek-v4-flash-0731",
-    ),
+    alias: members[:ROUTING_POOL_SIZE] for alias, members in GRADE_MEMBERS.items()
 }
 
 EU_MODEL_ID = "trustedrouter/eu"
