@@ -211,8 +211,8 @@ class User:
     # a cached display count: every ownership-changing transaction rewrites it.
     owner_workspace_count: int = 0
     # Operator safety states. Either one blocks user-to-user money movement in
-    # both directions; they stay separate because suspension is reversible
-    # while disabling is an account lifecycle decision.
+    # both directions. Disabling also ends every sign-in: an operator's block
+    # sets it and can clear it, and closing an account sets it for good.
     suspended: bool = False
     disabled: bool = False
 
@@ -2082,6 +2082,17 @@ class ApiKeyAuthContext:
     boot_record_body: str | None = None
     # Distinguish a completed missing-row lookup from an unfetched boot.
     boot_record_loaded: bool = False
+    # An operator blocked, or they closed, the account of the key's creator.
+    creator_disabled: bool = False
+
+    @property
+    def barred(self) -> bool:
+        """Whether the key would let a blocked person carry on without signing in.
+
+        A management key made with another names the same creator. Inference
+        keys are for the workspace's own pause to stop.
+        """
+        return self.api_key.management and self.creator_disabled
 
 
 @dataclass

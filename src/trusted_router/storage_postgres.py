@@ -231,6 +231,7 @@ from trusted_router.storage_postgres_operational_analytics_outbox import (
     PostgresOperationalAnalyticsOutbox,
 )
 from trusted_router.storage_rate_limits import marker_entity_id, marker_row, marker_value
+from trusted_router.storage_user_access import apply_user_block
 from trusted_router.storage_video_jobs import (
     VIDEO_CONTENT_RETENTION_SECONDS,
     VIDEO_SUBMISSION_TIMEOUT_SECONDS,
@@ -539,7 +540,7 @@ _SESSION_AUTH_CONTEXT_SQL = """
 
 _API_KEY_AUTH_CONTEXT_SQL = """
     /* api_key_auth_context */
-    SELECT key_record.body, workspace_record.body
+    SELECT key_record.body, workspace_record.body, creator_record.body
     FROM tr_entities AS lookup_record
     JOIN tr_entities AS key_record
       ON key_record.kind = 'api_key'
@@ -547,6 +548,9 @@ _API_KEY_AUTH_CONTEXT_SQL = """
     LEFT JOIN tr_entities AS workspace_record
       ON workspace_record.kind = 'workspace'
      AND workspace_record.id = key_record.body ->> 'workspace_id'
+    LEFT JOIN tr_entities AS creator_record
+      ON creator_record.kind = 'user'
+     AND creator_record.id = key_record.body ->> 'creator_user_id'
     WHERE lookup_record.kind = 'api_key_lookup'
       AND lookup_record.id = %s
 """
@@ -2431,6 +2435,20 @@ class PostgresStore(OperationalAnalyticsReads):
         from trusted_router.storage_account_closure import close_postgres
         return close_postgres(self, user_id)
 
+    def set_user_blocked(
+        self, user_id: str, *, blocked: bool, operator_identity: str, reason: str
+    ) -> bool:
+        def txn(conn: Any) -> bool:
+            return apply_user_block(
+                self._read_entity_tx(conn, "user", user_id, User, for_update=True),
+                blocked=blocked,
+                operator_identity=operator_identity,
+                reason=reason,
+                write=lambda kind, key, value: self._write_entity_tx(conn, kind, key, value),
+            )
+
+        return self._run_transaction(txn)
+
     def find_user_by_email(self, email: str) -> User | None:
         record = self._read_entity("email_user", normalize_email(email), dict)
         if record is None:
@@ -3755,7 +3773,7 @@ class PostgresStore(OperationalAnalyticsReads):
         return None
 
     def api_key_auth_context(self, raw_key: str) -> ApiKeyAuthContext | None:
-        """Resolve and verify an API key with its workspace in one query."""
+        """Resolve and verify an API key with its workspace and creator in one query."""
         lookup_hash = lookup_hash_api_key(raw_key)
 
         def resolve(conn: Any) -> ApiKeyAuthContext | None:
@@ -3771,7 +3789,12 @@ class PostgresStore(OperationalAnalyticsReads):
             workspace = _dataclass_from_json(row[1], Workspace) if row[1] is not None else None
             if workspace is not None and workspace.deleted:
                 workspace = None
-            return ApiKeyAuthContext(api_key=api_key, workspace=workspace)
+            creator = _dataclass_from_json(row[2], User) if row[2] is not None else None
+            return ApiKeyAuthContext(
+                api_key=api_key,
+                workspace=workspace,
+                creator_disabled=creator is not None and creator.disabled,
+            )
 
         return self._run_transaction(resolve)
 
