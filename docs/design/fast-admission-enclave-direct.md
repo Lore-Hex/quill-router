@@ -167,6 +167,10 @@ watch, and a way back that needs no deploy.
 
 ### E4. Terminals to Go; records and key usage to the auditor
 
+The plan in pull requests, with the operator's decisions of 2026-12-09, is
+[`fast-admission-terminals.md`](fast-admission-terminals.md). It covers E3's
+heartbeats too, and wins where it differs from this section.
+
 - **What moves:** Go answers settle and refund for its own authorizations:
   prices the charge from the envelope's frozen prices (§9's decision),
   publishes the full request record (the generation, activity and benchmark
