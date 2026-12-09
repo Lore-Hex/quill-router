@@ -6,6 +6,7 @@ import pytest
 import requests
 
 from scripts.pricing import transcription
+from trusted_router.media_discovery import media_discovery
 from trusted_router.pricing import customer_fixed_price_microdollars
 
 
@@ -20,7 +21,9 @@ def sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         transcription.ECB_FX_URL: '<Envelope><Cube><Cube time="2026-10-30"><Cube currency="USD" rate="1.1"/></Cube></Cube></Envelope>',
     }
     for spec in transcription.TRANSCRIPTION_MODELS.values():
-        if spec.provider == "openai":
+        if spec.id == "openai/gpt-transcribe":
+            pages[spec.pricing_source] = "gpt-transcribe Transcription audio duration Per minute Price $0.0045"
+        elif spec.provider == "openai":
             pages[spec.pricing_source] = "Transcription Cost / minute $0.0065"
         elif spec.provider == "together":
             pages[spec.pricing_source] = "| NVIDIA | Speech-to-Text | Parakeet | nvidia/parakeet-tdt-0.6b-v3 | $0.0015 per audio min (standard), $0.0035 per audio min (realtime) |"
@@ -72,6 +75,20 @@ def sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 def url(model):
     return transcription.TRANSCRIPTION_MODELS[model].pricing_source
+
+
+def test_gpt_transcribe_seconds_and_exact_native_tariff(sources):
+    spec = transcription.TRANSCRIPTION_MODELS["openai/gpt-transcribe"]
+    raw = sources[1][spec.pricing_source]
+    assert transcription.parse_price(spec.id, raw) == 4500
+    for wrong in (raw + " " + raw, raw.replace("Per minute", "Per hour"), raw.replace("gpt-transcribe", "another model")):
+        with pytest.raises(ValueError):
+            transcription.parse_price(spec.id, wrong)
+    assert spec.basic_batch and spec.pricing == {"input_audio_minute": "0.004748"}
+    assert [spec.quote(ms) for ms in (2440, 3000, 3001, 3750)] == [238, 238, 317, 317]
+    discovery = media_discovery(spec.id, [], spec.pricing)
+    assert discovery is not None
+    assert set(discovery["parameters"]) == {"file", "input_audio", "response_format"}
 
 
 @pytest.mark.parametrize("model,minute", [

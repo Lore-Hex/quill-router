@@ -467,6 +467,7 @@ _QCP_1044_NEW_EXPLICIT_ORIGIN = {
     ("deepinfra", "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b"),
     ("deepinfra", "qwen/qwen3-asr-0.6b"),
     ("together", "nvidia/parakeet-tdt-0.6b-v3"),
+    ("openai", "openai/gpt-transcribe"),
     ("elevenlabs", "elevenlabs/scribe-v2"),
     ("elevenlabs", "elevenlabs/scribe-v2-medical"),
     ("deepinfra", "qwen/qwen3-asr-1.7b"),

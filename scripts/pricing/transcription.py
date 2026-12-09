@@ -125,6 +125,10 @@ def parse_price(model: str, raw: str, *, usd_eur_rate: Decimal | None = None) ->
         text = BeautifulSoup(raw, "html.parser").get_text(" ", strip=True)
         if model == "openai/whisper-1":
             matches = re.findall(r"Transcription\s+Cost\s*/\s*minute\s+\$(\d+(?:\.\d+)?)", text)
+        elif model == "openai/gpt-transcribe" and re.search(r"\bgpt-transcribe\b", text, re.IGNORECASE):
+            matches = re.findall(r"Transcription audio duration\s+Per minute\s+Price\s+\$(\d+(?:\.\d+)?)\b", text)
+            if len(matches) != 1:
+                raise ValueError("Expected one GPT-Transcribe duration tariff")
         elif model == "mistralai/voxtral-mini-2602" and "voxtral-mini-2602" in text:
             matches = re.findall(r"\$(\d+(?:\.\d+)?)\s*/\s*Min\b", text)
         else:
