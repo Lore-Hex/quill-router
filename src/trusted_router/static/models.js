@@ -262,10 +262,11 @@
   search.addEventListener("input", () => {
     visibleLimit = pageSize;
     scheduleSearch(render());
-    // The search box stays in the sticky header; when the list top has scrolled away, bring it back so typing shows results.
+    // The search box stays in the sticky header: bring the top of the list (tabs and result count) just under it,
+    // from above or below, so typing always shows its results.
     const headerBottom = document.querySelector(".trnav")?.getBoundingClientRect().bottom || 0;
     const top = explorer.getBoundingClientRect().top;
-    if (top < headerBottom) window.scrollTo({ top: window.scrollY + top - headerBottom, behavior: "instant" });
+    if (Math.abs(top - headerBottom) > 1) window.scrollTo({ top: window.scrollY + top - headerBottom, behavior: "instant" });
   });
   search.addEventListener("blur", flushSearch);
   window.addEventListener("pagehide", flushSearch);

@@ -26,10 +26,9 @@ test("models explorer loads provider cache prices without horizontal overflow", 
   const card = page.locator('[data-model-card][data-model-id="z-ai/glm-5.3-flash"]');
   await expect(card).toBeVisible();
   await card.locator("[data-route-toggle]").click();
-  await expect(card.locator(".model-route-row").first()).toBeVisible();
-  await expect(card.getByText("Cached input", { exact: true }).first()).toBeVisible();
-  await expect(card.locator(".model-route-head")).not.toContainText("Routes");
-  await expect(card.locator(".model-route-results")).not.toContainText("BYOK");
+  await expect(card.locator(".models-routes-table tbody tr").first()).toBeVisible();
+  await expect(card.locator(".models-routes-table th", { hasText: "Cached input" })).toBeVisible();
+  await expect(card.locator(".models-routes-table")).not.toContainText("BYOK");
 
   for (const viewport of [
     { width: 1280, height: 800 },
@@ -63,19 +62,20 @@ test("expanded provider privacy shows both dimensions and never combines differe
   await page.goto("/models?q=glm-5.3-flash");
   const card = page.locator('[data-model-id="z-ai/glm-5.3-flash"]');
   await card.locator("[data-route-toggle]").click();
-  const rows = card.locator(".model-route-row");
+  // One row per provider; the BYOK route is left out. Each row shows its strongest proven level, or the provider's own policy.
+  const rows = card.locator(".models-routes-table tbody tr");
   await expect(rows).toHaveCount(6);
-  await expect(rows.filter({ hasText: "tinfoil" }).locator("[data-privacy]")).toHaveCount(2);
-  await expect(rows.filter({ hasText: "openai" }).locator('[data-privacy="zdr"]')).toBeVisible();
+  await expect(rows.filter({ hasText: "tinfoil" }).locator(".models-badge-confidential")).toHaveCount(1);
+  await expect(rows.filter({ hasText: "openai" }).locator(".models-badge-zdr")).toHaveCount(1);
   for (const slug of ["phala", "novita", "unknown-zdr", "retained"]) {
-    await expect(rows.filter({ hasText: slug }).locator("[data-privacy]")).toHaveCount(0);
-    await expect(rows.filter({ hasText: slug })).toContainText("Not verified");
+    await expect(rows.filter({ hasText: slug }).locator(".models-badge")).toHaveCount(0);
+    await expect(rows.filter({ hasText: slug })).toContainText("Provider policy");
   }
 });
 
 test("model privacy is visible in the row and old filter links still work", async ({ page }) => {
   await page.goto("/models?filter=e2e");
-  await expect(page.locator("[data-privacy-summary]")).toHaveText("Confidential");
+  await expect(page.locator("[data-privacy-summary]")).toHaveText("Verified");
   const cards = page.locator("[data-model-card]:visible");
   expect(await cards.count()).toBeGreaterThan(0);
   for (const card of await cards.all()) {
@@ -103,7 +103,7 @@ for (const width of [1440, 390, 320]) {
     await expect(page.locator("[data-model-result-count]")).toHaveText("Showing 0 of 0 models");
     await expect(page.locator("[data-model-empty]")).toBeVisible();
     await expect(page.locator("[data-model-result-count]")).toBeInViewport();
-    await page.locator("[data-model-clear]").first().click();
+    await page.locator("[data-model-clear]:visible").first().click();
     await expect(search).toHaveValue("");
     await expect(search).toBeFocused();
     await expect(page).toHaveURL(/\/models$/);
@@ -130,15 +130,14 @@ for (const width of [1440, 390, 320]) {
 
 for (const width of [1440, 390]) {
   test(`type filters and media prices at ${width}px`, async ({ page }) => {
+    // Twelve full loads of the 900-model page.
+    test.slow();
     await page.setViewportSize({width, height: 900});
     await page.goto('/models?makes=image');
     const cards = page.locator('[data-model-card]:visible');
     for (const kind of ['image', 'video', 'speech', 'embeddings', 'text']) {
-      if (width < 761 && ['speech', 'embeddings'].includes(kind)) {
-        await page.locator('[data-model-kind-more]').selectOption(kind);
-      } else {
-        await page.locator(`[data-model-kind-tab="${kind}"]`).click();
-      }
+      // Phones scroll the tab row sideways; every type stays a tab.
+      await page.locator(`[data-model-kind-tab="${kind}"]`).click();
       await expect(page).toHaveURL(new RegExp(`makes=${kind}`));
       expect(await cards.count()).toBeGreaterThan(0);
       for (const card of await cards.all()) await expect(card).toHaveAttribute('data-kind', kind);
@@ -151,9 +150,9 @@ for (const width of [1440, 390]) {
       await expect(priced.locator('[data-col="price"]')).toContainText(unit);
       await expect(priced.locator('h2 a')).toHaveAttribute('href', /\/models\//);
       await priced.locator('[data-route-toggle]').click();
-      await expect(priced.locator('.model-route-row').first()).toBeVisible();
-      await expect(priced.locator('.model-route-results')).toContainText(unit);
-      await expect(priced.locator('.model-route-row a').first()).toHaveAttribute('href', /\/providers\//);
+      await expect(priced.locator('.models-routes-table tbody tr').first()).toBeVisible();
+      await expect(priced.locator('.models-routes-table')).toContainText(unit);
+      await expect(priced.locator('.models-routes-table tbody a').first()).toHaveAttribute('href', /\/providers\//);
       const prices = await cards.evaluateAll(rows => rows.map(r => Number(r.dataset.mediaPrice || Infinity)));
       expect(prices).toEqual([...prices].sort((a,b) => a-b));
       expect(await page.evaluate(() => document.documentElement.scrollWidth-innerWidth)).toBeLessThanOrEqual(1);
@@ -165,16 +164,26 @@ for (const width of [1440, 390]) {
   test(`privacy, origin and open-weights filters combine and live in the URL at ${width}px`, async ({ page }) => {
     await page.setViewportSize({width, height: 844});
     await page.goto('/models?makes=text&q=glm&sort=name');
-    await page.locator('[data-privacy-summary]').click();
-    await expect(page.getByText('For internal business content that isn\'t regulated.')).toBeVisible();
+    const phone = width <= 900;
+    if (phone) {
+      // Phones and tablets: the filters live in a panel opened from the Filters button beside the result count.
+      await page.locator('[data-filter-sheet-open]').click();
+      await expect(page.locator('[data-filter-sheet]')).toHaveAttribute('data-open', /.*/);
+    } else {
+      await page.locator('[data-privacy-summary]').click();
+      await expect(page.getByText('For internal business content that isn\'t regulated.')).toBeVisible();
+    }
     await page.locator('[data-privacy-option][value="zdr"]').check();
     await expect(page.locator('[data-privacy-summary]')).toHaveText('Zero data retention');
-    await page.locator('[data-origin-summary]').click();
-    await expect(page.getByText('Not where your requests run.')).toBeVisible();
+    if (!phone) {
+      await page.locator('[data-origin-summary]').click();
+      await expect(page.getByText('Not where your requests run.')).toBeVisible();
+    }
     expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
-    await page.locator('[data-origin-option][value="cn"]').check();
-    await page.keyboard.press('Escape');
+    await page.locator('[data-origin-option][value="cn"]').check({ force: phone });
+    if (!phone) await page.keyboard.press('Escape');
     await page.locator('[data-open-weights-filter]').check();
+    if (phone) await page.locator('.models-sheet-done').click();
     const expected = {makes:'text', q:'glm', sort:'name', privacy:'zdr', origin:'cn', open_weights:'1'};
     expect(Object.fromEntries(new URL(page.url()).searchParams)).toMatchObject(expected);
     const cards = page.locator('[data-model-card]:visible');
@@ -185,11 +194,20 @@ for (const width of [1440, 390]) {
       await expect(card).toHaveAttribute('data-open-weights', 'true');
       await expect(card).toHaveAttribute('data-privacy', /^(trusted|confidential|zdr)$/);
     }
+    if (phone) await expect(page.locator('[data-filter-sheet-open]')).toHaveAttribute('aria-label', 'Filters, 3 on');
     await page.reload();
     await expect(page.locator('[data-privacy-summary]')).toHaveText('Zero data retention');
     await expect(page.locator('[data-origin-summary]')).toHaveText('China');
     await expect(page.locator('[data-open-weights-filter]')).toBeChecked();
-    await page.locator('[data-model-clear]').first().click();
-    await expect(page).toHaveURL(/makes=text$/);
+    if (phone) {
+      // Clear inside the panel resets the filters and sort; the search stays.
+      await page.locator('[data-filter-sheet-open]').click();
+      await page.locator('[data-filter-sheet-reset]').click();
+      await page.locator('.models-sheet-done').click();
+      await expect(page).toHaveURL(/makes=text&q=glm$/);
+    } else {
+      await page.locator('[data-model-clear]:visible').first().click();
+      await expect(page).toHaveURL(/makes=text$/);
+    }
   });
 }
