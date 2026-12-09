@@ -237,10 +237,14 @@ def test_a_terminal_after_an_uncharged_end_records_a_refund(success: bool, won: 
     """The lease ended the hold uncharged first, by a refund or by releasing
     it: this terminal records that, since a release has no intent of
     Python's to record it, and the records are a refund's, never this
-    settle's charge."""
+    settle's charge or generation."""
+    generation = Generation(id="gen-1", request_id="r", workspace_id=WORKSPACE, key_hash="k", model="m",
+                            provider_name="p", app="a", tokens_prompt=1, tokens_completion=1,
+                            total_cost_microdollars=300, usage_type="Credits", speed_tokens_per_second=1.0,
+                            finish_reason="stop", status="success", streamed=False)
     decision = fastpath_settle.forward_terminal(
         _Terminal({"Status": "won", "Kind": won, "Charge": 0}), _authorization(snapshot=snapshot),  # type: ignore[arg-type]
-        success=success, charge=300 if success else 0, generation=None,
+        success=success, charge=300 if success else 0, generation=generation if success else None,
     )
     assert decision == fastpath_settle.Decision(success=False, charge=0, generation=None)
 
@@ -428,7 +432,7 @@ def test_a_settle_after_the_auditors_zero_reap_of_a_plain_hold_keeps_its_records
     """Through the route, a leased request no heartbeat reached: its settle
     answered with the closed lease's uncharged reap records the settle's own
     generation and activity row at the lease's cost, outcome settled, as
-    before; a refund answered so stays durable and pending, as before."""
+    before; a refund answered so records a refund."""
     store, database, key = _seed()
     authorized = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
     fleet.answers["/v1/settle"] = (200, {"Status": "settled", "Outcome": "reaped_snapshot", "Cost": 0, "CostKnown": True})
@@ -544,6 +548,93 @@ def test_a_settle_committed_while_the_lease_is_asked_pages_no_one(caplog: pytest
     assert not [r for r in caplog.records if r.getMessage().startswith("fastpath.settled_without_intent ")]
 
 
+def test_a_settle_committed_after_the_rows_read_and_before_the_intents_pages_no_one(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The intent is read before the row is read again: a settle whose
+    commit lands while the intent is read is then found settled."""
+    caplog.set_level(logging.INFO, logger="trusted_router.fastpath")
+    store = _ReconcileStore(dataclasses.replace(_authorization(), credit_reservation_id="r"))
+
+    def has_intent(_authorization_id: str) -> bool:
+        assert store.authorization is not None
+        store.authorization = dataclasses.replace(store.authorization, settled=True)
+        return False
+
+    client = _Disposing(fd.Disposition(status="settled", outcome="settled", cost=306, cost_known=True))
+    outcome = fastpath_settle.reconcile_reaped(client, store, "gwa-1", now=dt.datetime.now(dt.UTC),  # type: ignore[arg-type]
+                                               grace_seconds=300, has_intent=has_intent)
+    assert outcome == fastpath_settle.RECONCILED_SKIPPED and store.writes == []
+    assert not [r for r in caplog.records if r.getMessage().startswith("fastpath.settled_without_intent ")]
+
+
+def test_a_settled_answer_whose_row_cannot_be_read_again_pages_no_one(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO, logger="trusted_router.fastpath")
+    authorization = dataclasses.replace(_authorization(), credit_reservation_id="r")
+    reads = {"n": 0}
+
+    class _Flaky(_ReconcileStore):
+        def get_gateway_authorization(self, _authorization_id: str) -> GatewayAuthorization | None:
+            reads["n"] += 1
+            if reads["n"] > 1:
+                raise RuntimeError("store away")
+            return self.authorization
+
+    store = _Flaky(authorization)
+    client = _Disposing(fd.Disposition(status="settled", outcome="settled", cost=306, cost_known=True))
+    outcome = fastpath_settle.reconcile_reaped(client, store, "gwa-1", now=dt.datetime.now(dt.UTC),  # type: ignore[arg-type]
+                                               grace_seconds=300, has_intent=lambda _aid: False)
+    assert outcome == fastpath_settle.RECONCILED_PENDING and store.writes == ["extend"]
+    assert not [r for r in caplog.records if r.getMessage().startswith("fastpath.settled_without_intent ")]
+
+
+def test_a_row_its_time_cuts_off_is_deferred_without_an_error(caplog: pytest.LogCaptureFixture) -> None:
+    """Every Spanner call of a row ends by the reconcile's finish: a row cut
+    off is deferred, logged as cut off and not as an error, and a row whose
+    finish has passed before it starts is not started."""
+    caplog.set_level(logging.INFO, logger="trusted_router.fastpath")
+    clock = {"now": 0.0}
+
+    class _Slow(_ReconcileStore):
+        def typed_finalize_leased_result(self, *_args: Any, **_kwargs: Any) -> None:
+            clock["now"] = 25.0
+            raise RuntimeError("deadline exceeded")
+
+    store = _Slow(dataclasses.replace(_authorization(snapshot=False), credit_reservation_id="r"))
+    client = _Disposing(fd.Disposition(status="settled", outcome="released", cost=0, cost_known=True))
+    outcomes = fastpath_settle.reconcile_each(
+        client, store, ["gwa-1", "gwa-2"], now=dt.datetime.now(dt.UTC), grace_seconds=300,  # type: ignore[arg-type]
+        deadline=30.0, finish_by=20.0, clock=lambda: clock["now"],
+    )
+    assert outcomes == {"gwa-1": fastpath_settle.RECONCILED_DEFERRED, "gwa-2": fastpath_settle.RECONCILED_DEFERRED}
+    assert client.asked == 1
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert [r for r in caplog.records if r.getMessage().startswith("fastpath leased reap reconcile cut off ")]
+
+
+def test_a_rows_spanner_calls_share_the_reconciles_finish(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The finish reaches the store as one shared Spanner deadline, the same
+    for every call of the row."""
+    from trusted_router import storage_gcp_io
+
+    seen: list[float | None] = []
+
+    class _Watching(_ReconcileStore):
+        def get_gateway_authorization(self, _authorization_id: str) -> GatewayAuthorization | None:
+            seen.append(storage_gcp_io.shared_rpc_budget_remaining())
+            return self.authorization
+
+    store = _Watching(dataclasses.replace(_authorization(), credit_reservation_id="r"))
+    client = _Disposing(fd.Disposition(status="pending", outcome="", cost=0, cost_known=False))
+    fastpath_settle.reconcile_each(client, store, ["gwa-1"], now=dt.datetime.now(dt.UTC),  # type: ignore[arg-type]
+                                   grace_seconds=300, deadline=100.0, finish_by=15.0, clock=lambda: 5.0)
+    assert len(seen) == 1 and seen[0] is not None and 9.0 < seen[0] <= 10.0
+    seen.clear()
+    fastpath_settle.reconcile_each(client, store, ["gwa-1"], now=dt.datetime.now(dt.UTC),  # type: ignore[arg-type]
+                                   grace_seconds=300)
+    assert seen == [None]
+
+
 def test_a_records_commit_that_lost_to_a_settle_is_skipped_not_an_error(caplog: pytest.LogCaptureFixture) -> None:
     """The records commit refuses a row another writer settled while the
     lease was asked; the pass counts it skipped and logs no error."""
@@ -607,6 +698,50 @@ def test_a_disposition_pending_past_the_end_of_life_is_told(fleet: _Fleet, caplo
     assert [r for r in caplog.records if r.getMessage().startswith("fastpath.leased_reap_overdue ")]
 
 
+@pytest.mark.parametrize(("snapshot", "past", "told"), [
+    (True, dt.timedelta(minutes=16), True),
+    (True, dt.timedelta(minutes=14), False),
+    # A hold no heartbeat reached: an unlisted lease's auditor closes it
+    # only past a hold's maximum life, so within that it is not overdue.
+    (False, dt.timedelta(minutes=16), False),
+    (False, dt.timedelta(hours=2, minutes=30), False),
+    (False, dt.timedelta(hours=2, minutes=41), True),
+])
+def test_a_pending_disposition_is_overdue_past_its_rows_allowance(
+    caplog: pytest.LogCaptureFixture, snapshot: bool, past: dt.timedelta, told: bool,
+) -> None:
+    caplog.set_level(logging.INFO, logger="trusted_router.fastpath")
+    now = dt.datetime(2026, 12, 9, 12, tzinfo=dt.UTC)
+    authorization = dataclasses.replace(
+        _authorization(snapshot=snapshot), fastpath_end_of_life=(now - past).isoformat().replace("+00:00", "Z"),
+    )
+    store = _ReconcileStore(authorization)
+    outcome = fastpath_settle.reconcile_reaped(
+        _Disposing(fd.Disposition(status="pending", outcome="", cost=0, cost_known=False)),  # type: ignore[arg-type]
+        store, "gwa-1", now=now, grace_seconds=300,
+    )
+    assert outcome == fastpath_settle.RECONCILED_PENDING
+    overdue = [r for r in caplog.records if r.getMessage().startswith("fastpath.leased_reap_overdue ")]
+    assert bool(overdue) is told
+
+
+@pytest.mark.parametrize("answer", [
+    fd.Disposition(status="pending", outcome="", cost=0, cost_known=False),
+    fd.Disposition(status="settled", outcome="settled", cost=9, cost_known=True),
+])
+def test_a_reconcile_after_the_reapers_renewal_writes_no_second_expiry(answer: fd.Disposition) -> None:
+    store = _ReconcileStore(dataclasses.replace(_authorization(), credit_reservation_id="res-1"))
+    fastpath_settle.reconcile_each(
+        _Disposing(answer), store, ["gwa-1"], now=dt.datetime.now(dt.UTC), grace_seconds=300,  # type: ignore[arg-type]
+        push_expiry=False,
+    )
+    assert store.writes == []
+    fastpath_settle.reconcile_each(
+        _Disposing(answer), store, ["gwa-1"], now=dt.datetime.now(dt.UTC), grace_seconds=300,  # type: ignore[arg-type]
+    )
+    assert store.writes == ["extend"]
+
+
 def _plain_reap_pass(
     fleet: _Fleet, disposition: dict[str, Any], *, tags: dict[str, str] | None = None,
 ) -> tuple[Any, Any, GatewayAuthorization, dict[str, Any]]:
@@ -662,8 +797,9 @@ def test_a_leased_row_with_no_heartbeat_is_ended_as_its_lease_ended_it(
 
 
 def test_the_drain_defers_what_its_budget_does_not_reach(fleet: _Fleet, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Past the reads' budget a leased row is left expired and unsettled, for
-    the next pass, and its lease is not asked."""
+    """Past the reads' budget a leased row is left unsettled, its expiry five
+    minutes on from the reaper's renewal, for the next pass, and its lease is
+    not asked."""
     monkeypatch.setattr(settle_outbox_drain, "_RECONCILE_BUDGET_SECONDS", -1.0)
     store, _database, authorization, drained = _plain_reap_pass(
         fleet, {"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True},
@@ -707,19 +843,28 @@ def test_a_lease_ended_row_counts_as_the_reaper_counted_it(fleet: _Fleet) -> Non
 
 def test_a_leased_row_the_reaper_handed_on_does_not_lead_its_next_scan(fleet: _Fleet) -> None:
     """Whether or not the reconcile reaches it, a leased row the reaper
-    found is not first in the next scan, so leased rows cannot fill the
-    scan's limit pass after pass ahead of every other expired hold."""
+    found queues behind every hold that expired before it is due again, so
+    leased rows cannot fill the scan's limit pass after pass ahead of every
+    other expired hold: passes five minutes apart take them in turn."""
     store, database, key = _seed()
     older = _expired_plain(store, database, key)
     newer = _expired_plain(store, database, key)
     database.reservations[older.credit_reservation_id]["expires_at"] -= dt.timedelta(seconds=60)
     now = dt.datetime.now(dt.UTC)
-    first = store.reap_expired_reservations_result(now=now, limit=1, snapshot_booking_enabled=True)
-    assert first.leased == (older.id,)
-    second = store.reap_expired_reservations_result(now=now, limit=1, snapshot_booking_enabled=True)
-    assert second.leased == (newer.id,)
-    third = store.reap_expired_reservations_result(now=now, limit=1, snapshot_booking_enabled=True)
-    assert third.leased == () and third.count == 0
+
+    def scan(at: dt.datetime) -> tuple[str, ...]:
+        return store.reap_expired_reservations_result(now=at, limit=1, snapshot_booking_enabled=True).leased
+
+    second = dt.timedelta(seconds=1)
+    assert scan(now) == (older.id,)
+    # Within the renewal, the next pass finds the other row, then none.
+    assert scan(now + second) == (newer.id,)
+    assert scan(now + 2 * second) == ()
+    # Each is due again five minutes after its pass, and is taken then,
+    # before a row due later.
+    later = now + dt.timedelta(seconds=storage_gcp_authorize.LEASED_RESCAN_SECONDS) + second
+    assert scan(later) == (older.id,)
+    assert scan(later + second) == (newer.id,)
     assert "/v1/disposition" not in fleet.paths()
 
 
@@ -732,7 +877,7 @@ def test_the_rows_are_read_in_a_shuffled_order_within_the_drains_time(
     seen: dict[str, Any] = {}
 
     def reconcile_each(_client: Any, _store: Any, order: list[str], **kwargs: Any) -> dict[str, str]:
-        seen["order"], seen["deadline"] = list(order), kwargs["deadline"]
+        seen["order"], seen["deadline"], seen["finish_by"] = list(order), kwargs["deadline"], kwargs["finish_by"]
         return {aid: fastpath_settle.RECONCILED_PENDING for aid in order}
 
     monkeypatch.setattr(fastpath_settle, "reconcile_each", reconcile_each)
@@ -742,6 +887,7 @@ def test_the_rows_are_read_in_a_shuffled_order_within_the_drains_time(
     assert sorted(result.leased) == sorted(ids)
     assert seen["order"] == list(reversed(result.leased))
     assert seen["deadline"] == 110.0
+    assert seen["finish_by"] == 110.0 + settle_outbox_drain._RECONCILE_ROW_SECONDS
     for row in rows:
         _expire(database, row)
     settle_outbox_drain._reap(reap_snapshot_booking_enabled=True, not_after=500.0)
@@ -762,6 +908,19 @@ def test_the_drain_gives_the_reconcile_no_start_past_its_own_time(monkeypatch: p
     monkeypatch.setattr(settle_outbox_drain, "_monotonic", lambda: 1000.0)
     settle_outbox_drain.drain_settle_outbox(10)
     assert seen["not_after"] == 1000.0 + settle_outbox_drain._DRAIN_BUDGET_SECONDS + 10.0
+
+
+def test_the_drain_leaves_the_expiry_its_reapers_pass_pushed(monkeypatch: pytest.MonkeyPatch) -> None:
+    _seed()
+    seen: dict[str, Any] = {}
+
+    def each(*_args: Any, **kwargs: Any) -> dict[str, str]:
+        seen.update(kwargs)
+        return {}
+
+    monkeypatch.setattr(fastpath_settle, "reconcile_each", each)
+    settle_outbox_drain._reconcile_leased(storage_gcp_authorize.ReapPassResult(leased=("gwa-x",)))
+    assert seen["push_expiry"] is False and seen["grace_seconds"] <= storage_gcp_authorize.LEASED_RESCAN_SECONDS
 
 
 def test_rows_past_the_deadline_are_deferred(monkeypatch: pytest.MonkeyPatch) -> None:

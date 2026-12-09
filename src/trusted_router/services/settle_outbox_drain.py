@@ -21,7 +21,7 @@ from trusted_router.services.settle_outbox_apply import (
 from trusted_router.services.settle_outbox_audit import row_ref as _row_ref
 from trusted_router.storage import STORE
 from trusted_router.storage_errors import is_deterministic_store_error
-from trusted_router.storage_gcp_authorize import ReapPassResult
+from trusted_router.storage_gcp_authorize import LEASED_RESCAN_SECONDS, ReapPassResult
 from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
 from trusted_router.storage_models import SettleOutboxRow, generation_id_for_authorization
 from trusted_router.synthetic.alerts import ops_alert
@@ -57,14 +57,16 @@ _RELEASED_EXPIRED_SYNTHETIC_METRIC = "gateway_hold_released_expired_synthetic_to
 _DRAIN_BUDGET_SECONDS = 240.0
 # The reaper's leased rows are each read from their lease after the row loop,
 # so the reads get their own budget: 30 s, and none started later than 10 s
-# past the row loop's own budget, so that one still in flight (its front-door
-# call's 1.5 s, its transaction's 20 s) ends under the request deadline. A
-# row not reached is read on a later pass, and the rows are taken in a random
-# order, so the same slow ones cannot use every pass's budget: the reaper's
-# scan returns them in a stable order, and a pending row is due again in five
-# minutes, the drain's own interval.
+# past the row loop's own budget. Every Spanner call of a row ends within 20 s
+# of the last start, so the reads end by 270 s, under the request's 300 s; a
+# row cut off is deferred, unsettled, and its front-door call has its own
+# 1.5 s timeout. A row not reached is read on a later pass: the reaper's scan
+# takes the earliest expiry first and renews each leased row's expiry five
+# minutes on, so a row read once queues behind every hold that expired before
+# it is due again, and the rows of one pass are read in a random order.
 _RECONCILE_BUDGET_SECONDS = 30.0
 _RECONCILE_PAST_LOOP_SECONDS = 10.0
+_RECONCILE_ROW_SECONDS = 20.0
 _shuffle = random.shuffle
 # The claim lease must cover the whole budget (plus the claim pass itself) so a
 # row cannot lose its lease mid-run and be resolved by two workers at once.
@@ -225,7 +227,11 @@ def _reconcile_leased(reap_result: ReapPassResult, *, not_after: float | None = 
         grace_seconds=settings.heartbeat_grace_seconds,
         has_intent=has_intent,
         deadline=deadline,
+        finish_by=deadline + _RECONCILE_ROW_SECONDS,
         clock=_monotonic,
+        # The pass that found each row pushed its expiry out already; a
+        # second write would only move it a few seconds more.
+        push_expiry=settings.heartbeat_grace_seconds > LEASED_RESCAN_SECONDS,
     )
     counts = Counter(outcomes.values())
     logger.info("fastpath leased reap reconciled %s", json.dumps(counts, sort_keys=True, separators=(",", ":")))

@@ -17,8 +17,9 @@
 #     no settle intent to write its records (services/fastpath_settle.py,
 #     reconcile_reaped).
 #   - leased_reap_overdue: a leased row, stream or not, whose lease still
-#     gives no recordable disposition past the hold's end of life plus 15
-#     minutes, repeated each reaper pass until it does
+#     gives no recordable disposition past the hold's end of life plus its
+#     allowance (15 minutes, or 2 hours 40 minutes for a row no heartbeat
+#     reached), repeated each reaper pass until it does
 #     (services/fastpath_settle.py).
 #
 # What each means and what to do: docs/runbooks/fastpath-alerts.md.

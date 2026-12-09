@@ -996,7 +996,7 @@ class SettleOutcome:
     NOT_ELIGIBLE = "not_eligible"  # reaper strong read found renewed/already-terminal state
     GUARD_LOST = "guard_lost"  # reaper candidate changed after its decisive read
     AUTHORIZATION_NOT_TYPED = "authorization_not_typed"
-    LEASED = "leased"  # reaper: a leased row, the lease's to end; nothing written
+    LEASED = "leased"  # reaper: a leased row, the lease's to end; only its expiry moved on
     ORPHAN_CLOSED = "orphan_closed"  # reaper: a zero-hold row its settled authorization never claimed
 
 
@@ -1455,7 +1455,10 @@ def _outbox_table_available(database: Any, param_types: Any) -> bool:
         return available
 
 
-# Reaper scan, two forms. The guarded form excludes holds with an outbox row
+# Reaper scan, two forms, each taking the earliest expiry first, in the order
+# of tr_reservation_by_expiry (settled, expires_at, then the key), so a leased
+# row whose expiry the reaper renewed queues behind every hold that expired
+# before it is due again. The guarded form excludes holds with an outbox row
 # whose status is in GUARD_STATUSES IN THE SCAN so frozen holds never consume @limit and cannot
 # starve unguarded expired holds behind them (PR #116 review P2). The NOT
 # EXISTS runs on a snapshot, so it is ADVISORY ONLY — the strong re-read
@@ -1463,7 +1466,8 @@ def _outbox_table_available(database: Any, param_types: Any) -> bool:
 _REAP_SCAN_SQL = (
     "SELECT reservation_id, authorization_id, credit_reserved_micro, key_reserved_micro "
     "FROM tr_reservation "
-    "WHERE settled=false AND expires_at < @now LIMIT @limit"
+    "WHERE settled=false AND expires_at < @now "
+    "ORDER BY expires_at, reservation_id LIMIT @limit"
 )
 _REAP_SCAN_GUARDED_SQL = (
     "SELECT reservation_id, authorization_id, credit_reserved_micro, "  # noqa: S608
@@ -1473,7 +1477,7 @@ _REAP_SCAN_GUARDED_SQL = (
     "AND NOT EXISTS (SELECT 1 FROM tr_settle_outbox o "
     "WHERE o.authorization_id = tr_reservation.authorization_id "
     f"AND o.status IN ({_GUARD_STATUS_SQL})) "
-    "LIMIT @limit"
+    "ORDER BY expires_at, reservation_id LIMIT @limit"
 )
 
 
@@ -1811,8 +1815,7 @@ def _finalize_reaped_reservation_atomic(
             # by a terminal the lease took and no intent of Python's records.
             # So nothing is decided or written here; the pass hands it to the
             # reconcile, which reads what the lease decided
-            # (docs/design/fast-admission-streams.md section 6.4,
-            # docs/design/fast-admission-terminals.md section 4.4). Never a
+            # (docs/design/fast-admission-streams.md section 6.4). Never a
             # refund of its own: a stream would be charged and recorded
             # refunded, and a settle the lease took would have no record.
             # Its expiry moves on, so a row the reconcile does not reach is

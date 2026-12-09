@@ -912,7 +912,7 @@
       ]
     },
     "storage_gcp_authorize:constants:1": {
-      "fingerprint": "3b1c20d776c5b798a40eb0e9b2850381af191edb3625e49d3ae57049aca59f34",
+      "fingerprint": "9c8dba4fdb40e707a43fb24d32a0ff1bae587dff101c0dd60278c204d5480a77",
       "scenarios": [
         {
           "bindings": {},
@@ -924,7 +924,7 @@
       ]
     },
     "storage_gcp_authorize:constants:2": {
-      "fingerprint": "4c2ab4aeec080847c4c41e9217c06d0b983a01aa1f1384ab04013e990f5e257e",
+      "fingerprint": "4eb10ee28c829159679c7237d5e35c74550e5c78e765814f49afee9305c9a345",
       "scenarios": [
         {
           "bindings": {},

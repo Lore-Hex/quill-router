@@ -4056,7 +4056,7 @@ def _execute_sql(
             "reaper-scan",
         )
         _require_pred(sql, "expires_at < @now", "reaper-scan")
-        _require_pred(sql, "LIMIT @limit", "reaper-scan")
+        _require_pred(sql, "ORDER BY expires_at, reservation_id LIMIT @limit", "reaper-scan")
         guarded = "NOT EXISTS" in sql
         if guarded:
             _require_pred(
@@ -4068,10 +4068,15 @@ def _execute_sql(
         now = params["now"]
         limit = int(params.get("limit", 100))
         out: list[list] = []
-        for rid, rec in db.reservations.items():
-            exp = rec.get("expires_at")
-            if rec.get("settled") or exp is None or _utc_datetime(exp) >= _utc_datetime(now):
-                continue
+        due = sorted(
+            (
+                (rid, rec) for rid, rec in db.reservations.items()
+                if not rec.get("settled") and rec.get("expires_at") is not None
+                and _utc_datetime(rec["expires_at"]) < _utc_datetime(now)
+            ),
+            key=lambda item: (_utc_datetime(item[1]["expires_at"]), str(item[0])),
+        )
+        for rid, rec in due:
             if guarded:
                 # Model NOT EXISTS semantics before LIMIT (MF6): a dropped guard
                 # predicate must fail tests instead of letting frozen rows consume

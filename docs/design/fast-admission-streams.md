@@ -617,8 +617,9 @@ nothing where today's reaper charges the snapshot.
 
 No heartbeat issued, no settle (the enclave answers 503 and settles
 nothing, §3.2). The owner releases the hold uncharged at its end of life
-plus the grace; Python's reaper finalizes the row `refunded` at 2 h, as for
-a leased non-stream. Both agree with today, which refunds an unstarted
+plus the grace; Python's reaper, finding the row expired at 2 h, reads that
+from the lease (§6.4) and records the row `refunded`, as for a leased
+non-stream. Both agree with today, which refunds an unstarted
 stream. Until then the hold's e sits in the lease, not on the credit row: a
 lease without room answers `busy`, which is Python's path for the pilot and
 a pass for the edge, never a 402 or a 503 to the customer. The

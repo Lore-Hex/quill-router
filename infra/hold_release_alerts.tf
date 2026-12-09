@@ -8,7 +8,7 @@
 # terminal, and until the release the customer's credit is locked, so it is
 # worth a person's look the same day. A leased hold is ended by its lease:
 # the reaper asks the lease, and counts one with no heartbeat that it
-# refunded or released the same way.
+# refunded, released, or reaped at no cost the same way.
 #
 # The drain writes one line for each hold released, naming the counter and
 # nothing else: no workspace, key, authorization or amount. The log-based
@@ -46,7 +46,7 @@ locals {
       title    = "TR Holds: released at expiry"
       severity = "WARNING"
       period   = "3600s"
-      what     = "The reaper released a hold at its reservation's expiry, two hours after the authorization, with no settle or refund from the gateway and nothing booked. Expect tens a week until the gateway's exits are fixed; each is a hold a customer waited two hours for. Not notified: holds tagged `purpose=synthetic_monitoring`, as our own synthetic monitor's are. A customer who sets that tag on their own calls silences this email for their own holds only. Tagged holds still count in `logging.googleapis.com/user/gateway_hold_release_expired_synthetic`, in `gateway.reaped` and toward the burst alert."
+      what     = "The reaper released a hold at its reservation's expiry, two hours after the authorization, with no settle or refund from the gateway and nothing booked, or found that a fast-path lease had ended such a hold uncharged. Expect tens a week until the gateway's exits are fixed; each is a hold a customer waited two hours for. Not notified: holds tagged `purpose=synthetic_monitoring`, as our own synthetic monitor's are. A customer who sets that tag on their own calls silences this email for their own holds only. Tagged holds still count in `logging.googleapis.com/user/gateway_hold_release_expired_synthetic`, in `gateway.reaped` and toward the burst alert."
     }
     expired_synthetic = {
       payload = "WARNING trusted_router.services.settle_outbox_drain metric=gateway_hold_released_expired_synthetic_total "
