@@ -1,25 +1,37 @@
-# Terminals and records in Go
+# Terminals and records off the request path
 
 Status: **plan, not built.** The operator made the decisions in §2 on
 2026-12-09. This is stage E4 of
 [`fast-admission-enclave-direct.md`](fast-admission-enclave-direct.md), with
-E3's heartbeats, cut into pull requests. Where it differs from the older
-documents it says so, because the code has moved since they were written.
+E3's heartbeats, cut into pull requests. It wins where they differ.
 
 Code was read at quill-router `f4277c597` and quill-cloud-proxy `9e19ab91`
 (prefixed `qcp:`).
 
 ## 1. What this buys
 
-The Go edge admits a request under a lease without touching its customer's
-balance row. The request still costs Spanner, per request:
+A leased request is admitted without touching its customer's balance row. It
+still costs Spanner, per request:
 
-| Step | Writer | Today | After |
-|---|---|---|---|
-| Authorize | Go edge | one insert commit (authorization and zero-hold reservation) | none, unless the client sent its own retry key |
-| Each stream heartbeat | Python | one read-write transaction | none |
-| Settle or refund | Python | an intent commit and a finalize commit, with strong reads around them | none |
-| Lease money, records, key usage | Go auditor | lease money only, in batches | all of it, in batches |
+| Step | Today | Stage A | Stage B | Stage C |
+|---|---|---|---|---|
+| Authorize | one insert commit | same | same | none, unless the client sent a retry key |
+| Stream heartbeat | one read-write transaction each | same | none | none |
+| Settle | an intent commit and a records commit, with reads | reads | reads | none |
+| Records and key usage | in the settle's commit | in the auditor's batches | same | same |
+
+This is the usual path. When a lease's owner is out of reach, a terminal is
+one more write, to the drain log, at every stage. A refund keeps today's
+commits until stage C.
+
+- **Stage A: Python still answers, but stops writing.** The lease decides, the
+  settle log keeps it, and the auditor writes the records.
+- **Stage B: Go answers.** It reads the authorization's row to do it.
+- **Stage C: no row.** It gets its own design first (§6).
+
+The order is the safety. After stage A nothing about a settle lives in the
+process that answered it, so in stage B Go or Python can answer any request,
+in either order, and a switch can move between them at any time.
 
 ## 2. Decisions
 
@@ -38,198 +50,237 @@ balance row. The request still costs Spanner, per request:
 10. **Regions:** one billing region per customer.
 11. **Proof before scaling up:** real growth. A load test only before a
     customer who would triple our traffic.
-12. **Our own monitoring traffic:** stays off Go.
+12. **Our own monitoring traffic:** stays off Go. The workspace the gateway's
+    rollout gate uses counts as ours.
 
-Decisions 6, 7, 8, 10 and 12 keep what exists and need no code.
+Decisions 6, 7, 8, 10 and 12 keep what exists.
 
 ## 3. What the code does that the older documents do not say
 
-- **There are two settle wires.** The older one posts measured usage and
-  Python prices it. The newer, `async-v1`, posts the frozen
-  `billing_snapshot` that authorize answered, a signed `settlement_ticket`
-  bound to its hash, the raw usage, and the charge, which the server
-  recomputes and must equal (`services/async_settle_handler.py`, `price`).
-  The edge already gets tickets for requests it admits itself
-  (`fastpath/internal/edge/ticket.go`).
-- **`async-v1` is accepted in memory.** `TR_ASYNC_SETTLE_HANDOFF_MODE=memory`
-  answers 202 before anything is durable. Decision 2 is stricter than that.
-- **The lease and the row use different authorization ids.** The owner mints
-  `gwa-` + lease + random (`store/ids.go`). The edge mints `gwa-` + uuid4
-  (`gwauth/ids.go`) for the row, the gateway, the ticket and the generation
-  id. They meet only in the row's payload.
-- **The gateway never sees the envelope** the front door settles against. It
-  is only in the row's payload, so without the row a terminal cannot find its
-  lease.
-- **The envelope holds no prices.** The older plan's "price from the
-  envelope" has nothing to read. The `billing_snapshot` is what exists.
-- **The auditor writes none of production's tables.** Its records are its own
-  (`tr_lease_record`); Python writes the authorization, generation, activity,
-  benchmark and key-usage rows.
-- **Auto-refill, budget emails and milestones hang off Python's settle.** An
-  `async-v1` settle already asks for no refill.
-- **The gateway is further on than the plan says.** It declares heartbeats,
-  marks retry keys it minted itself, and parks settles it could not deliver
-  in a bucket (GCP only). It writes there only after its retries fail, so a
-  crash during them loses the charge.
+- **Two settle wires.** On the older, the gateway posts usage and Python
+  prices it. On `async-v1` it posts frozen prices with a signed ticket bound
+  to them; Python checks them, the usage and the charge
+  (`services/async_settle_handler.py`). A ticket lasts at most five minutes
+  and some leased requests get none, so one request can use either wire, or
+  both on a retry.
+- **An `async-v1` settle is accepted in memory** in production: the 202 comes
+  before anything is durable. Decision 2 is stricter.
+- **The lease and the row use different authorization ids,** and the gateway
+  never sees the lease's envelope. Only the row's payload links them.
+- **The auditor writes credit balances and its own records.** Python writes
+  the authorization, generation, activity, benchmark and key-usage rows.
+- **A leased settle asks for no auto-refill,** on either wire: production runs
+  the `combined` surface, which attaches none to the intent, and the leased
+  path returns before the direct call.
+- **The reaper refunds a leased row that has no heartbeat** when it expires,
+  without asking the lease (`storage_gcp_authorize.py`).
+- **The frozen-price evaluator in Go is the gateway's,** not `fastpath/`'s.
 
-## 4. Design
+## 4. Stage A: Python answers and stops writing
 
-### 4.1 Go settles `async-v1`, and nothing else
+### 4.1 The mark
 
-Go answers a settle only when it carries a ticket and a snapshot. It then
-prices with the frozen-price evaluator that both sides already share, so
-decision 1 holds by construction, and none of Python's catalog, tier, fee or
-markup branches is ported. A settle on the older wire goes to Python as today.
+At admission a leased row is **marked**: its settle's records are the
+auditor's to write. The edge and Python's own lease admission mark by the same
+workspace list. A mark never changes, and a row without one is Python's, so
+moving the list affects new requests only. A retried authorize finds the row
+and its mark.
 
-So coverage grows by making more requests `async-v1`, which the gateway and
-Python already negotiate per request, not by teaching Go to price. The first
-measurement (§5, M0) is how many leased settles carry a ticket, and why the
-rest do not.
+### 4.2 A marked settle
 
-Python signs each ticket today, one call per authorize. That stays until the
-insert is gone, then Go signs (§5, step 12).
+On either wire Python reads the row, checks and prices as today. Then, instead
+of an intent or the memory handoff, it sends the front door the settle with
+its full record (§4.3), and answers:
 
-### 4.2 One authorization id
-
-The edge uses the owner's id for the row, the ticket, the generation and the
-answer. The owner mints it at admission, so the ticket is asked for after the
-admit rather than before it; it still runs beside the insert. Everything
-downstream then shares one id: the log, the drain rows, the winners, refunds,
-releases and reaps, with no new log field.
-
-Before it ships, a test lists every place that matches or bounds an
-authorization id, in both repositories, and passes each the 48-character form.
-
-### 4.3 The gateway returns the envelope
-
-Authorize's 200 gains one opaque string, the envelope, which the owner has
-already authenticated. The gateway sends it back unchanged on that
-authorization's heartbeats, settle and refund, as a header,
-`X-TR-Lease-Envelope`, and keeps it with a parked settle.
-
-A header, not a body field: heartbeat and `async-v1` bodies refuse unknown
-fields, a body is signed and frozen for replay, and Python ignores a header it
-does not know. A gateway that sends none is answered by Python.
-
-### 4.4 Answering a terminal
-
-For a settle or refund with an envelope, the edge:
-
-1. checks what Python checks first: the internal token, and a boot signature
-   if one is sent, a bad one being 401 `boot_not_accepted`;
-2. verifies the envelope, the ticket and the snapshot's hash, prices, and
-   refuses a charge that differs, as Python does;
-3. publishes the full record, then the terminal through the owner, and waits
-   for both acknowledgements (§4.9 of the main design);
-4. answers in Python's shape.
-
-Rules, because the gateway drops its copy on any status below 400:
-
-- **No success before the log confirms.** A publish that fails or times out
-  is 503.
-- **Never 404 or 409 for something Go does not know.** The gateway's sweeper
-  takes those as final. Anything Go cannot decide goes to Python unchanged.
-- **The first terminal wins,** as the owner and drain log already ensure, and
-  a repeat gets the first one's answer.
-
-### 4.5 One writer for each request's rows
-
-Today Python's settle route, its drain and its reaper can each finalize a
-row, and its `settled = false` guard lets one win. The auditor becomes a
-fourth. Two rules keep it exactly once:
-
-- **The writer is chosen at admission** and stored on the row. It is never
-  read from a switch when the terminal arrives, so flipping a switch cannot
-  strand or double a request in flight.
-- **The auditor writes under the same guard,** in one transaction per batch:
-  the rows, the key usage and the claim together. A row whose claim does not
-  match is dropped from the batch, not counted.
-
-This is a new protocol, so its TLA+ spec, `RecordHandover`, passes in CI
-before the code: four writers, redelivery, a switch flipped mid-request, a
-crash at each step; every settled request's rows and key usage written exactly
-once, and none for one refunded.
-
-### 4.6 Side effects
-
-| Effect | Who does it after |
+| The front door says | Python answers |
 |---|---|
-| Auto-refill | a durable trigger the auditor writes with the batch, once per workspace, drained by today's drain. `AutoRefillHandoff` changes first |
-| Budget email, milestone | the same trigger |
-| Activity, benchmark, ClickHouse | the auditor, from the full record, through today's outbox tables |
-| Metadata webhooks, latency feedback | unchanged: leased settles already have none |
+| the settle won, now or before | today's answer for a finished settle |
+| the lease decided otherwise (refunded, released, reaped) | as today, writing those records as today |
+| recorded: durable in the drain log, the order not yet decided | today's answer for a durable settle not yet finished |
+| anything else | 503 |
 
-### 4.7 Heartbeats
+A 503 is safe because the gateway keeps its copy and retries; §7 makes that
+true for every settle before stage A starts. A retry is answered with the
+lease's decision, whichever wire it uses. The gateway never hears a success
+that the log does not hold.
 
-The owner already has each heartbeat on the log before it is answered, and
-the auditor already reaps the right money from it after an owner dies. Go
-also needs the full token counts and the endpoint in the snapshot it logs,
-and Python's checks: counts never fall, the endpoint is a candidate, the
-charge is within the cap.
+### 4.3 The full record
 
-The gateway's rollout gate reads `heartbeat_seq` from Python's row
-(`qcp:tools/verify-stage-d-stream.py`). Its workspace is our own monitoring,
-which decision 12 keeps on Python, and a test holds it there. Otherwise every
-gateway rollout would stop.
+Python sends the rows it would have written: the finalized authorization, the
+generation, the activity event, the benchmark, and the key usage with its
+shard. The auditor composes nothing, so it cannot disagree with Python.
 
-An owner that moves must never answer `unknown` to a live stream: anything
-but `accepted` ends it.
+The record has fixed, versioned fields and cannot name a table. The auditor
+refuses one whose authorization, workspace or key is not the row's. The record
+topic keeps 31 days instead of 7; its subscriptions cannot, and stay at 7.
 
-### 4.8 Dropping the insert
+### 4.4 One writer
 
-Last, per workspace. Every reader of the two rows needs an answer without
-them: settle, refund, disposition, evidence, settlement status, customer
-billing lookups, replay, the reaper and the refill drain. They read the
-auditor's rows, and `pending` until those are written.
+| The lease's decision | Who writes the records |
+|---|---|
+| the settle won | the auditor |
+| refunded, released or reaped | Python, after asking the lease, as today |
 
-Requests whose retry key is the client's keep the insert (decision 5). The
-gateway marks the keys it mints; every other key counts as the client's.
+A lease decides once, so only one of them writes. As a second fence, both
+write under today's guard: one transaction claims the authorization and its
+reservation, each only if unsettled, and books the key usage. A redelivered
+record finds its row settled and books nothing.
 
-## 5. Steps
+- A row already settled is dropped from the batch, with its key usage.
+- A missing row, or one settled with another outcome, pages, and holds back
+  only itself.
+- The auditor marks its work done only after that transaction, so a crash
+  repeats it harmlessly.
 
-Each is small, has a switch or changes nothing observable, and has a way back
-that needs no deploy until step 11.
+Before any row is marked, the reaper learns to ask the lease about every
+marked row, as it already does for a stream with heartbeats. It pushes the
+expiry out while the lease or the auditor is not finished, so such rows cannot
+crowd its scan, and pages when one is overdue.
 
-| # | Step | Where | Gate to the next |
+The TLA+ spec, `RecordHandover`, passes in CI before the code. It models a
+settle on each wire, a refund, a reap, the reaper, the auditor with redelivery
+and a crash at each step, and a list changed mid-request. Every settle that
+won is recorded and counted on its key exactly once. Nothing else adds key
+usage or a generation, and every request still ends with its outcome recorded.
+
+### 4.5 What follows a settle
+
+In that same transaction the auditor writes one **follow-up** for each key in
+the batch: the workspace, the key, one of the batch's authorizations, its
+model and provider. A control-plane worker drains the new table and calls
+today's functions: the refill check, the budget email and the milestone. The
+refill keeps its idempotency key, from the authorization named.
+`AutoRefillHandoff` covers it before it ships.
+
+The table and worker ship first, with nothing writing to them. Unmarked
+requests keep what they do today.
+
+### 4.6 What a customer can notice
+
+A request's record and its key's usage appear when the auditor's batch
+commits, not with the settle. Until then a billing lookup says pending, and a
+key's spending limit does not see the request. Step 7 measures that delay.
+Stage A starts only if 99% are under 30 seconds, and pages past two minutes.
+
+## 5. Stage B: Go answers
+
+### 5.1 Settles
+
+The load balancer sends settles to the edge, with today's long timeout. The
+edge answers a marked `async-v1` settle with a valid ticket, and passes
+everything else through, unchanged: refunds, the older wire, an expired
+ticket, anything it cannot decide. Passing through is always safe (§1), and Go
+never answers 404 or 409 of its own, which the gateway takes as final.
+
+It reads the row by its key and trusts what Python trusts, no more. Nothing is
+added to what the gateway sends. Every check Python makes on that wire is
+ported: the ticket against the row, eligibility, usage, snapshot hash, charge,
+and a repeat with a different body. The gateway's evaluator is copied in, with
+the golden vectors that hold it to Python's. So is the full record. Until it
+answers, the edge does all this beside Python and compares.
+
+Coverage is then whatever share of settles carry a live ticket. Step 1 counts
+that, and why the rest do not, before anything is built.
+
+### 5.2 Heartbeats
+
+The owner already logs every heartbeat before it is answered. Three changes
+make the row's copy unnecessary:
+
+1. The log carries what the row does: every token count and the endpoint. The
+   reader ships a release before the writer.
+2. The owner enforces what the row's transaction does: sequence and replay,
+   counts never falling, the endpoint fixed by the first heartbeat. Pricing,
+   the token budget and the prompt's overrun of its estimate stay in Python's
+   pure functions, then are ported with golden vectors.
+3. The lease's answer about a reap carries the snapshot, and Python writes the
+   reap's records from it.
+
+A second mark, set at admission, says a stream's heartbeats live in the lease.
+Python stops writing for those first. Then the edge answers, reading the row
+once per stream. A stream keeps its mark to the end, so no switch moves a live
+one. An owner that moves ends its streams no more often than today.
+
+`qcp:tools/verify-stage-d-stream.py` reads heartbeats from the row on every
+gateway rollout. Its workspace is never marked, and a test holds it so.
+
+## 6. Stage C: no row
+
+A separate design, with its own spec, reviewed before any of it is built. It
+has to answer:
+
+- one authorization id, and how a terminal finds its lease, bound to the
+  request and its boot;
+- what guards exactly-once when there is no row to claim;
+- where the admission's facts live: the boot, tags, region, requested model;
+- every reader of the rows: disposition, evidence, settlement status, billing
+  lookups by request id, replay, the reaper;
+- requests that end up on Python anyway, which must never be a 404;
+- which retry keys are the client's (decision 5).
+
+It starts when stage B has answered every workspace it can for 30 days.
+
+## 7. The gateway
+
+One release, before stage A:
+
+- A settle that fails once goes to the gateway's bucket, not after six tries.
+  So does one in flight at shutdown, and the kinds that are not queued today.
+- A settle whose outcome is unknown is never followed by a refund.
+- `async-v1` settles state their times. The router accepts the field first.
+
+**`/v1/messages` (decision 9)** is a second release. The router and the edge
+learn that route's streams, tickets and usage first, behind a capability the
+new gateway declares, so an old gateway's streams stay on Python.
+
+## 8. Steps
+
+| # | Step | Where | Way back |
 |---|---|---|---|
-| M0 | Count leased settles by wire, and why one has no ticket | router | a week of counts |
-| 1 | A winner the auditor cannot finish holds up only itself, and a drain-log refund always carries its boot | Go | - |
-| 2 | One authorization id (§4.2) | Go, router | every consumer passes |
-| 3 | `RecordHandover`; `AutoRefillHandoff` changed | proofs | passes in CI |
-| 4 | Router takes the header and timings; refill leaves the intent (§4.6) | router | - |
-| 5 | One gateway release: return the envelope; park a settle at its first failure and at shutdown; send timings; `/v1/messages` heartbeats | gateway | a normal rollout |
-| 6 | The full record: Python sends everything the rows need | router, Go | golden vectors match |
-| 7 | The auditor composes the rows and writes none; a comparator reads both | Go | **match**, below |
-| 8 | The auditor writes the rows, one workspace, then more | Go | a week at each size |
-| 9 | Terminals reach the edge, which passes them all to Python and prices beside it | infra, Go | **match** |
-| 10 | Go answers refunds, then settles, then heartbeats, one workspace, then more | Go | a week at each size |
-| 11 | Drop the insert, one workspace, then more | Go | a full retention window after 10 |
-| 12 | Go signs tickets; records to ClickHouse | Go | - |
+| 1 | Count leased settles by wire, and why one has no ticket | router | - |
+| 2 | One winner the auditor cannot finish no longer holds up its batch | Go | the pin |
+| 3 | `RecordHandover`; `AutoRefillHandoff` covers follow-ups | proofs | - |
+| 4 | The follow-up table and worker; the reaper asks the lease | router | revert |
+| 5 | The gateway's first release (§7) | gateway | roll back |
+| 6 | Python sends the full record; the topic keeps 31 days | router | a setting |
+| 7 | The auditor compares that record with Python's rows, writing none | Go | a flag |
+| | **Gate: match** | | |
+| 8 | **Stage A:** mark one workspace, then 10%, then all | router, Go | unmark |
+| 9 | Heartbeats in full on the log; the owner enforces them | Go | a flag |
+| 10 | Settles reach the edge, which prices beside Python | infra, Go | the route |
+| | **Gate: match** | | |
+| 11 | **Stage B:** Go answers settles, one workspace, then 10%, then all | Go | a list |
+| 12 | Python stops writing heartbeats, then Go answers them, the same way | router, Go | unmark |
+| 13 | `/v1/messages` (§7) | all | the capability |
+| 14 | Stage C's design | - | - |
 
-**Match** means seven days in a row with every charge equal to the
-microdollar, every key's usage equal, and every record field equal, for every
-request in the cohort. A difference with a known harmless cause is listed by
-name in the comparator before the week starts, never waived after. One
-unexplained difference restarts the week.
+Steps 1 to 5 can be built at once. Each size in steps 8, 11 and 12 holds for a
+week.
 
-Steps 1 to 3 and M0 need nothing from each other and start together.
+**Match** means seven days in a row with no unexplained difference:
 
-## 6. What could go wrong
+- The requests compared are every settle the lease's own books say won, not
+  the ones both sides happen to have. One missing after ten minutes is a
+  difference.
+- Step 7 compares every field, the charge and each key's usage. Step 10
+  compares the answer, the charge and the full record.
+- A difference with a harmless cause is listed by name before the week starts.
+  Any other restarts it.
 
-- **Step 8 is the riskiest.** Four writers can finalize one request, and key
-  usage added twice is a customer billed against a limit they did not reach.
-  §4.5 and the spec are for that.
-- **Step 11 cannot be undone** for a request already in flight. Its switch
-  stops new requests only, and drains the rest.
-- **A gateway that crashes before its first settle attempt fails** still loses
-  that copy. Step 5 narrows the window; closing it needs a copy written before
-  each settle. A stream is then billed at its last heartbeat, and any other
-  request is not billed. That is today's exposure, not a new one.
-- **The settle log's retention is 7 days,** where the main design says 31.
-  Step 6 raises it first.
+## 9. What could go wrong
 
-## 7. Not in this plan
+- **Step 8 is the riskiest.** A settle recorded twice counts twice against a
+  customer's key limit; one never recorded was charged with no record. §4.4
+  and the spec are for that, and a daily check compares the lease's books with
+  the rows.
+- **A backlog at the auditor** delays records and lets a limited key overspend
+  by the delay. §4.6 pages on it.
+- **A gateway that crashes before its first settle attempt fails** loses that
+  copy. A stream is then billed at its last heartbeat, and any other request
+  is not billed. That is today's exposure.
 
-AWS and Azure, new accounts, strictly capped keys, several billing regions
-for one customer, our own monitoring traffic (§2), and any change to what a
-customer is charged.
+## 10. Not in this plan
+
+AWS and Azure, new accounts, strictly capped keys, several billing regions for
+one customer, our own monitoring traffic (§2), ClickHouse records, and any
+change to what a customer is charged.

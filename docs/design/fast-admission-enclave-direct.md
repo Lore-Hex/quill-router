@@ -149,6 +149,9 @@ watch, and a way back that needs no deploy.
 
 ### E3. Streams: heartbeats to Go
 
+E3's heartbeats are planned in
+[`fast-admission-terminals.md`](fast-admission-terminals.md) §5.2.
+
 - **Prerequisites, in the enclave (§9, §4.11):** the registration carries
   `capabilities.usage_heartbeat` (Python stores it since #1519; the enclave
   at `origin/main` sends none, so every stream is on Python today), and
