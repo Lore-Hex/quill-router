@@ -1,11 +1,11 @@
 {
   "checked_on": "2026-12-08",
   "minute_prices": {
-    "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b": 200,
     "mistralai/voxtral-mini-2602": 3000,
     "mistralai/voxtral-mini-3b-2507": 4556,
     "mistralai/voxtral-mini-transcribe-3": 3500,
     "mistralai/voxtral-small-transcribe-3": 4000,
+    "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b": 200,
     "nvidia/nemotron-3.5-transcribe": 2000,
     "openai/whisper-1": 6000,
     "openai/whisper-large-v3": 15944,

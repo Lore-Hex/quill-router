@@ -13,7 +13,7 @@ import requests
 from bs4 import BeautifulSoup
 
 from scripts.pricing.base import safe_exception_summary
-from scripts.pricing.catalog_pages import collect_text_pages
+from scripts.pricing.catalog_pages import collect_text_pages, lists_endpoint
 from scripts.pricing.currency import ECB_FX_URL, eur_microdollars_per_million, usd_per_eur
 from scripts.pricing.deepinfra_native import tariff as deepinfra_tariff
 from scripts.pricing.mistral_media import audio_input_rate
@@ -84,7 +84,7 @@ def parse_price(model: str, raw: str, *, usd_eur_rate: Decimal | None = None) ->
             raise ValueError("Missing or duplicate Tinfoil transcription model")
         row = matches[0]
         pricing = row["pricing"]
-        if row.get("type") != "audio" or row.get("endpoints") != ["/v1/audio/transcriptions"] or pricing.get("inputTokenPricePer1M") != 0 or pricing.get("outputTokenPricePer1M") != 0:
+        if row.get("type") != "audio" or not lists_endpoint(row, "/v1/audio/transcriptions") or pricing.get("inputTokenPricePer1M") != 0 or pricing.get("outputTokenPricePer1M") != 0:
             raise ValueError("Changed Tinfoil transcription contract")
         amount = pricing["requestPrice"]
         if isinstance(amount, bool) or not isinstance(amount, (int, Decimal)):

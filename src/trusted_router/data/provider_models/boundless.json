@@ -567,7 +567,7 @@
       ],
       "status": 1,
       "id": "z-ai/glm-5.3",
-      "upstream_id": "glm-5.3",
+      "upstream_id": "z-ai/glm-5.3",
       "retirement_at": "2026-11-26T23:59:00Z",
       "supported_features": [
         "chat",
@@ -578,8 +578,10 @@
         "tools"
       ],
       "context_length": 1048576,
-      "routable": false,
-      "routable_reason": "awaiting-price"
+      "routable": true,
+      "input_token_price_per_m": 1400000,
+      "output_token_price_per_m": 4400000,
+      "cached_input_token_price_per_m": 260000
     },
     {
       "display_name": "GLM-5.3 Flash",
@@ -1337,7 +1339,7 @@
   ],
   "source": "https://api.inference.boundless.network/v1/models",
   "pricing_source": "https://inference.boundless.network/models",
-  "generated_at": "2026-12-08T14:15:22Z",
+  "generated_at": "2026-12-09T10:24:50Z",
   "price_scale": "microdollars_per_million",
   "model_count": 44
 }

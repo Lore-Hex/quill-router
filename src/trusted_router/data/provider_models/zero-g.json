@@ -285,7 +285,8 @@
       "pricing_policy": "maximum-active-private-route",
       "input_token_price_per_m": 150000,
       "output_token_price_per_m": 500000,
-      "cached_input_token_price_per_m": 30000
+      "cached_input_token_price_per_m": 30000,
+      "missing_since": "2026-12-09"
     },
     {
       "display_name": "0GM-1.0",
@@ -347,5 +348,5 @@
     }
   ],
   "model_count": 6,
-  "generated_at": "2026-12-08T20:44:02Z"
+  "generated_at": "2026-12-09T10:24:50Z"
 }
