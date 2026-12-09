@@ -1827,10 +1827,9 @@ _RETIREMENTS = (
     ),
     # Tinfoil's December 8 notice deprecates nomic-embed-text on 15 December
     # 2026 (date only, so 00:00 UTC) and points to its qwen-embed-text (Qwen3
-    # Embedding 0.6B), which TR does not route. No replacement is quoted:
-    # vectors from different embedding models are not interchangeable, so
-    # moving means re-embedding stored data, and TR's only other route for that
-    # model (DeepInfra) is not confidential. No other provider routes
+    # Embedding 0.6B), which TR routes as qwen/qwen3-embedding-0.6b-tinfoil. No
+    # replacement is quoted: vectors from different embedding models are not
+    # interchangeable, so moving means re-embedding stored data. No other provider routes
     # nomic-ai/nomic-embed-text; Maple's unroutable nomic row is not affected.
     _Retirement(
         provider="tinfoil",
