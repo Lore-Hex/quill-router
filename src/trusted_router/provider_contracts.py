@@ -334,6 +334,8 @@ OPENAI_IMAGE_26 = ("openai/gpt-image-2.6-flare", "openai/gpt-image-2.6-sunburst"
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     **{("openai", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in OPENAI_IMAGE_26},
+    **{("alibaba", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+       for model in ("qwen/qwen-image-3", "qwen/qwen-image-3-pro", "qwen/qwen-image-2.1-pro")},
     **{route: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for route in QCP_1044_GCP_ROUTES},
     **{("mistral", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})

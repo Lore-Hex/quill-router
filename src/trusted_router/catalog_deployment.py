@@ -6,6 +6,7 @@ import os
 from dataclasses import replace
 
 from trusted_router.catalog_data import Model, ModelEndpoint
+from trusted_router.image_generation import ALIBABA_IMAGES
 from trusted_router.provider_contracts import (
     BEDROCK_RUNTIME_PROFILES,
     COHERE_COMMAND_NATIVE,
@@ -57,6 +58,9 @@ def _runtime_catalog_available(endpoint: ModelEndpoint, control_plane_region: st
         or endpoint.upstream_id != endpoint.model_id.removeprefix("openai/")
     ):
         return False
+    if endpoint.provider == "alibaba" and endpoint.model_id in ALIBABA_IMAGES:
+        if endpoint.usage_type != "Credits" or endpoint.upstream_id != ALIBABA_IMAGES[endpoint.model_id][0]:
+            return False
     if endpoint.provider == "cohere" and endpoint.model_id.removeprefix("cohere/") in COHERE_COMMAND_NATIVE:
         if endpoint.usage_type != "Credits" or endpoint.model_id.removeprefix("cohere/") != endpoint.upstream_id:
             return False
@@ -105,8 +109,10 @@ def apply_gateway_admission_holds(
         mistral_typed = endpoint.provider == "mistral" and endpoint.model_id in MISTRAL_TYPED_MODELS
         tinfoil_inkling = (endpoint.provider, endpoint.model_id) == ("tinfoil", TINFOIL_INKLING_SMALL)
         gcp_1044 = (endpoint.provider, endpoint.model_id) in QCP_1044_GCP_ROUTES
+        alibaba_image = endpoint.provider == "alibaba" and endpoint.model_id in ALIBABA_IMAGES
         runtime_unavailable = (
-            (endpoint.provider == "maple" or bedrock_runtime or google_decision or tinfoil_inkling or mistral_typed or gcp_1044 or endpoint.model_id in OPENAI_IMAGE_26)
+            (endpoint.provider == "maple" or bedrock_runtime or google_decision or tinfoil_inkling or mistral_typed
+             or gcp_1044 or alibaba_image or endpoint.model_id in OPENAI_IMAGE_26)
             and not _runtime_catalog_available(endpoint, region)
         )
         mantle_unavailable = endpoint.provider == "amazon-bedrock" and not bedrock_runtime and legacy_bedrock_unavailable

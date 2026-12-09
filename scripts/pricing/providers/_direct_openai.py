@@ -75,6 +75,7 @@ class DirectOpenAIProviderSpec:
     # providers. A fresh price removes this hold, but still requires a canary.
     reviewed_unpriced_model_ids: frozenset[str] = frozenset()
     canary_max_tokens: int = 16
+    canary_model_max_tokens: dict[str, int] = field(default_factory=dict)
     canary_expected_content: str | None = None
     canary_require_usage: bool = False
     canary_require_message: bool = False
@@ -256,7 +257,7 @@ class DirectOpenAIProvider:
                     base_url=self.spec.base_url,
                     api_key=api_key,
                     model=self.upstream_id_map[model_id],
-                    max_tokens=self.spec.canary_max_tokens,
+                    max_tokens=self.spec.canary_model_max_tokens.get(model_id, self.spec.canary_max_tokens),
                     expected_content=self.spec.canary_expected_content,
                     require_usage=self.spec.canary_require_usage,
                     require_message=self.spec.canary_require_message,

@@ -322,6 +322,10 @@ def test_unknown_live_model_is_discovered_but_held_until_priced(
                     "data": [
                         *_expected_model_rows(),
                         {"id": "new-frontier-model", "created": 9},
+                        {"id": "qwen-image-3.0", "created": 9},
+                        {"id": "qwen-image-3.0-pro", "created": 9},
+                        {"id": "qwen-image-2.1-pro", "created": 9},
+                        {"id": "qwen-image-2.1-turbo", "created": 9},
                     ]
                 }
             )
@@ -341,6 +345,14 @@ def test_unknown_live_model_is_discovered_but_held_until_priced(
     assert unresolved["unresolved_since"]
     assert "input_token_price_per_m" not in unresolved
     assert "output_token_price_per_m" not in unresolved
+    for mid, price in {"qwen/qwen-image-3": 24754, "qwen/qwen-image-3-pro": 34380,
+                       "qwen/qwen-image-2.1-pro": 35333}.items():
+        image = by_id[mid]
+        assert image.get("routable", True)
+        assert image["model_type"] == "image" and image["endpoints"] == ["images"]
+        assert image["fixed_output_price_microdollars"] == {"1k": price}
+        assert mid not in result.prices  # Never publish as token-priced chat.
+    assert by_id["qwen/qwen-image-2.1-turbo"]["routable"] is False
 
 
 def test_alibaba_is_wired_to_hourly_refresh() -> None:
