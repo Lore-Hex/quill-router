@@ -1,6 +1,7 @@
 """The call-auction order book on PostgreSQL.
 
-Every public method of ``AuctionBook`` runs in one database transaction, uses
+Every public method of ``AuctionBook`` runs in one database transaction
+(``apply_schema`` in two: see its docstring), uses
 the database clock for every stored timestamp (``clock_timestamp()`` for order
 placement, rounds, claims, lease renewals, and lapse sweeps; ``now()``
 elsewhere), and delegates every decision about clearing, order state, free
@@ -36,9 +37,10 @@ Rounds lock their grade row ``FOR NO KEY UPDATE NOWAIT``, which refuses a
 second concurrent matcher (or a round racing a halt or resume) without blocking
 new orders or offers (whose foreign keys take ``FOR KEY SHARE``). Solo rounds
 (``fill_instant``) do not lock ``auction_grades`` (inserting into
-``auction_clears`` takes only ``FOR KEY SHARE``) and lock the single order row
-then the grade's live offers in ``offer_id`` ascending order, matching the
-global lock order above.
+``auction_clears`` takes only ``FOR KEY SHARE``) and lock their order rows
+(the caller's order and the other Instant orders open in its grade, in one
+statement, by ``order_id`` ascending) then the grade's live offers in
+``offer_id`` ascending order, matching the global lock order above.
 
 Outbox cursor
 -------------
@@ -56,7 +58,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import secrets
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -113,6 +115,92 @@ MAX_LEASE_SECONDS = 3600
 # call. Applied transaction-locally so run_round and other book calls keep the
 # session's lock_timeout default.
 INSTANT_LOCK_TIMEOUT_MS = 3_000
+
+# The most Instant orders one solo step matches together: the caller's own and
+# up to this many others open in its grade. Bounds the step's transaction.
+INSTANT_GROUP_MAX = 256
+
+_INSERT_ORDER_SQL = """
+INSERT INTO auction_orders (
+    order_id, grade, owner, batch_id, status, limit_price, limit_bps,
+    deadline, on_deadline, quantity, open_quantity, granted_quantity,
+    done_quantity, hold_microdollars, charged_microdollars,
+    created_at, updated_at, api_key_hash
+)
+VALUES (
+    %s, %s, %s, %s, %s, %s, %s,
+    %s + (%s * interval '1 second'), %s, %s, %s, %s,
+    %s, %s, 0,
+    %s, %s, %s
+)
+ON CONFLICT DO NOTHING
+RETURNING order_id, grade, owner, batch_id, status, limit_price, limit_bps,
+          deadline, on_deadline, quantity, open_quantity, granted_quantity,
+          done_quantity, hold_microdollars, charged_microdollars, sequence,
+          created_at, updated_at, api_key_hash
+"""
+
+# The same, for a Pool Instant order once the book has the instant column.
+_INSERT_INSTANT_ORDER_SQL = """
+INSERT INTO auction_orders (
+    order_id, grade, owner, batch_id, status, limit_price, limit_bps,
+    deadline, on_deadline, quantity, open_quantity, granted_quantity,
+    done_quantity, hold_microdollars, charged_microdollars,
+    created_at, updated_at, api_key_hash, instant
+)
+VALUES (
+    %s, %s, %s, %s, %s, %s, %s,
+    %s + (%s * interval '1 second'), %s, %s, %s, %s,
+    %s, %s, 0,
+    %s, %s, %s, true
+)
+ON CONFLICT DO NOTHING
+RETURNING order_id, grade, owner, batch_id, status, limit_price, limit_bps,
+          deadline, on_deadline, quantity, open_quantity, granted_quantity,
+          done_quantity, hold_microdollars, charged_microdollars, sequence,
+          created_at, updated_at, api_key_hash
+"""
+
+# _lock_instant_group's statement. The inner read names the predicate of
+# auction_orders_instant_open literally, so that a generic plan can use it.
+_LOCK_INSTANT_GROUP_SQL = """
+SELECT order_id, grade, owner, batch_id, status, limit_price, limit_bps,
+       deadline, on_deadline, quantity, open_quantity, granted_quantity,
+       done_quantity, hold_microdollars, charged_microdollars, sequence,
+       created_at, updated_at, api_key_hash
+FROM auction_orders
+WHERE order_id = ANY(ARRAY[%s::text] || ARRAY(
+    SELECT order_id
+    FROM auction_orders
+    WHERE grade = %s
+      AND instant
+      AND status IN ('new', 'partially_filled')
+    ORDER BY order_id
+    LIMIT %s
+))
+ORDER BY order_id
+FOR NO KEY UPDATE
+"""
+
+_INSTANT_COLUMN_SQL = """
+SELECT EXISTS (
+    SELECT 1 FROM pg_attribute
+    WHERE attrelid = to_regclass('auction_orders')
+      AND attname = 'instant'
+      AND NOT attisdropped
+)
+"""
+# An auction_orders table made before the instant column, which it lacks.
+_INSTANT_COLUMN_MISSING_SQL = f"""
+SELECT to_regclass('auction_orders') IS NOT NULL AND NOT ({_INSTANT_COLUMN_SQL.strip()})
+"""
+_ADD_INSTANT_COLUMN_SQL = (
+    "ALTER TABLE auction_orders ADD COLUMN IF NOT EXISTS instant boolean NOT NULL DEFAULT false"
+)
+# How long apply_schema waits for auction_orders' exclusive lock to add the
+# column: it waits behind every transaction using the table, and each new one
+# waits behind it.
+INSTANT_COLUMN_LOCK_TIMEOUT = "2s"
 
 # An offered grant cannot meaningfully sit unclaimed longer than the longest
 # order lifetime allowed by lifecycle rules (31 days).
@@ -301,6 +389,14 @@ class InstantResult:
     ran: bool = True
     halted: bool = False
     refused_reason: str | None = None
+    # The order was open when this call first read it and was expired by the
+    # time this call held its lock: another transaction ended it meanwhile
+    # (another call's solo step, or a round that expired it at its deadline).
+    # This call then wrote nothing (``ran`` is false).
+    ended_elsewhere: bool = False
+    # The other Instant orders this call's solo step matched and ended, as it
+    # left them.
+    others: tuple[Order, ...] = ()
 
     @property
     def refused(self) -> bool:
@@ -522,29 +618,101 @@ def _order_from_row(row: tuple[Any, ...]) -> Order:
     )
 
 
-def _best_waiting_bid(conn: psycopg.Connection[Any], order: Order, *, at: datetime) -> int | None:
-    """The highest limit among other accounts' orders now waiting in ``order``'s
-    grade, or None. A pegged order counts at its ceiling, the most it can pay.
-    One SELECT, without row locks, that ``auction_orders_open_by_grade_price``
-    supports; its predicate is written literally so that a generic plan can use
-    that partial index. The owner and deadline conditions filter what the index
-    returns, so it reads past the buyer's own orders and orders past their
-    deadline that a round has not expired yet."""
+def _waiting_bid_sql(*, instant_column: bool) -> str:
+    """The read behind ``_read_waiting_bids``, one statement: the best bid
+    waiting in a grade with its owner, and, only when that owner is among the
+    accounts given (the CASE runs its subquery for that branch alone), the best
+    bid of every other account. Parameters: the accounts, then grade, time and
+    orders left out for the subquery, then the same three for the outer read.
+    The status and price conditions are written literally, as
+    ``auction_orders_open_by_grade_price`` states them, so that a generic plan
+    can use that partial index for both reads; the other conditions filter
+    what the index returns."""
+
+    # Every fragment joined here is a literal; values go in as parameters.
+    return (
+        "SELECT best.limit_price, best.owner,\n"  # noqa: S608
+        "       CASE WHEN best.owner = ANY(%s::text[]) THEN (\n"
+        "           SELECT other.limit_price\n"
+        "           FROM auction_orders AS other\n"
+        "           WHERE other.grade = %s\n"
+        "             AND other.status IN ('new', 'partially_filled')\n"
+        "             AND other.limit_price > 0\n"
+        "             AND other.deadline > %s\n"
+        "             AND other.order_id <> ALL(%s::text[])\n"
+        + ("             AND NOT other.instant\n" if instant_column else "")
+        + "             AND other.owner <> best.owner\n"
+        "           ORDER BY other.limit_price DESC\n"
+        "           LIMIT 1)\n"
+        "       END\n"
+        "FROM (\n"
+        "    SELECT top_bid.limit_price, top_bid.owner\n"
+        "    FROM auction_orders AS top_bid\n"
+        "    WHERE top_bid.grade = %s\n"
+        "      AND top_bid.status IN ('new', 'partially_filled')\n"
+        "      AND top_bid.limit_price > 0\n"
+        "      AND top_bid.deadline > %s\n"
+        "      AND top_bid.order_id <> ALL(%s::text[])\n"
+        + ("      AND NOT top_bid.instant\n" if instant_column else "")
+        + "    ORDER BY top_bid.limit_price DESC\n"
+        "    LIMIT 1) AS best"
+    )
+
+
+_WAITING_BID_SQL = {
+    instant_column: _waiting_bid_sql(instant_column=instant_column)
+    for instant_column in (False, True)
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _WaitingBids:
+    """The best bid waiting in a grade and its owner, and the best bid of every
+    other account: together, the best bid of the accounts other than any one."""
+
+    best: int | None = None
+    best_owner: str | None = None
+    best_of_other_owners: int | None = None
+
+    def for_owner(self, owner: str) -> int | None:
+        """The highest limit among the waiting orders of accounts other than ``owner``."""
+        if owner != self.best_owner:
+            return self.best
+        return self.best_of_other_owners
+
+
+def _read_waiting_bids(
+    conn: psycopg.Connection[Any],
+    *,
+    grade: str,
+    at: datetime,
+    leave_out: Sequence[str],
+    owners: Iterable[str],
+    instant_column: bool,
+) -> _WaitingBids:
+    """The bids now waiting in ``grade``, for the Pool Instant floor.
+
+    Waiting means open (``new`` or ``partially_filled``) with its deadline after
+    ``at``; a pegged order counts at its ceiling, the most it can pay. The
+    orders in ``leave_out`` are not counted, nor, once the book has the column,
+    any Instant order: the next solo step in the grade matches those, so they
+    do not wait for the minute's round. One statement, without row locks, and
+    so one snapshot, finds the best bid and, only if that bid's owner is among
+    ``owners``, the best bid of the other accounts. Each part reads
+    ``auction_orders_open_by_grade_price`` from the top, past the rows its
+    other conditions leave out."""
+    leave_out_ids = list(leave_out)
     row = conn.execute(
-        """
-        SELECT limit_price
-        FROM auction_orders
-        WHERE grade = %s
-          AND status IN ('new', 'partially_filled')
-          AND limit_price > 0
-          AND owner <> %s
-          AND deadline > %s
-        ORDER BY limit_price DESC
-        LIMIT 1
-        """,
-        [order.grade, order.owner, at],
+        _WAITING_BID_SQL[instant_column],
+        [sorted(set(owners)), grade, at, leave_out_ids, grade, at, leave_out_ids],
     ).fetchone()
-    return None if row is None else int(row[0])
+    if row is None:
+        return _WaitingBids()
+    return _WaitingBids(
+        best=int(row[0]),
+        best_owner=str(row[1]),
+        best_of_other_owners=None if row[2] is None else int(row[2]),
+    )
 
 
 def _round_from_row(row: tuple[Any, ...]) -> Round:
@@ -755,6 +923,33 @@ def _lock_order(conn: psycopg.Connection[Any], order_id: str) -> Order:
     return _order_from_row(row)
 
 
+def _lock_instant_group(
+    conn: psycopg.Connection[Any],
+    order: Order,
+    *,
+    instant_column: bool,
+    limit: int,
+) -> dict[str, Order]:
+    """Lock ``order`` and up to ``limit`` other Instant orders open in its grade.
+
+    One statement locks them all ``FOR NO KEY UPDATE`` in ``order_id``
+    ascending order, as ``run_round`` locks a grade's open orders, and before
+    any offer, so the two never wait on each other in a cycle. The others are
+    the open Instant orders with the lowest ids, which
+    ``auction_orders_instant_open`` lists. A row another transaction holds is
+    returned as that transaction left it, which may no longer be open; the
+    caller checks. Without the ``instant`` column, locks ``order`` alone."""
+    if not instant_column:
+        return {order.order_id: _lock_order(conn, order.order_id)}
+    rows = conn.execute(
+        _LOCK_INSTANT_GROUP_SQL, [order.order_id, order.grade, limit]
+    ).fetchall()
+    locked = {str(row[0]): _order_from_row(row) for row in rows}
+    if order.order_id not in locked:
+        raise NotFoundError(f"order {order.order_id!r} does not exist")
+    return locked
+
+
 def _select_order(conn: psycopg.Connection[Any], order_id: str) -> Order | None:
     row = conn.execute(
         """
@@ -838,47 +1033,101 @@ def _expire_order(
     at: datetime,
 ) -> Order:
     """Expire an order's open work, write its release if final, and append ``order_expired``."""
-    new_state = order.state.expired()
+    return _expire_orders(conn, [(order, at)])[0]
+
+
+def _expire_orders(
+    conn: psycopg.Connection[Any],
+    orders: Sequence[tuple[Order, datetime]],
+) -> list[Order]:
+    """Expire each order's open work at its own time, write the releases of
+    those now final, and append an ``order_expired`` event for each, in the
+    given order. One statement for each kind of row, whatever the number of
+    orders."""
+    if not orders:
+        return []
+    ended: list[Order] = []
+    for order, at in orders:
+        ended.append(
+            dataclasses.replace(order, state=order.state.expired(), updated_at=_to_utc(at))
+        )
+    ats = [at for _order, at in orders]
+    ids = [order.order_id for order in ended]
     conn.execute(
         """
-        UPDATE auction_orders
-        SET status = %s,
-            open_quantity = %s,
-            granted_quantity = %s,
-            done_quantity = %s,
-            updated_at = %s
-        WHERE order_id = %s
+        UPDATE auction_orders AS o
+        SET status = v.status,
+            open_quantity = v.open_quantity,
+            granted_quantity = v.granted_quantity,
+            done_quantity = v.done_quantity,
+            updated_at = v.at
+        FROM unnest(%s::text[], %s::text[], %s::integer[], %s::integer[], %s::integer[],
+                    %s::timestamptz[])
+            AS v(order_id, status, open_quantity, granted_quantity, done_quantity, at)
+        WHERE o.order_id = v.order_id
         """,
         [
-            new_state.status.value,
-            new_state.open,
-            new_state.granted,
-            new_state.done,
-            at,
-            order.order_id,
+            ids,
+            [order.state.status.value for order in ended],
+            [order.state.open for order in ended],
+            [order.state.granted for order in ended],
+            [order.state.done for order in ended],
+            ats,
         ],
     )
-    if new_state.is_final:
-        _insert_release(
-            conn,
-            order_id=order.order_id,
-            hold_microdollars=order.hold_microdollars,
-            charged_microdollars=order.charged_microdollars,
-            created_at=at,
+    finals = [
+        (order, at) for order, at in zip(ended, ats, strict=True) if order.state.is_final
+    ]
+    if finals:
+        conn.execute(
+            """
+            INSERT INTO auction_ledger_outbox (kind, order_id, amount_microdollars, idempotency_key, created_at)
+            SELECT 'release', v.order_id, v.amount, 'release:' || v.order_id, v.at
+            FROM unnest(%s::text[], %s::bigint[], %s::timestamptz[]) WITH ORDINALITY
+                AS v(order_id, amount, at, ord)
+            ORDER BY v.ord
+            """,
+            [
+                [order.order_id for order, _at in finals],
+                [order.hold_microdollars - order.charged_microdollars for order, _at in finals],
+                [at for _order, at in finals],
+            ],
         )
-    _append_event(
-        conn,
-        kind="order_expired",
-        grade=order.grade,
-        order_id=order.order_id,
-        detail={
-            "on_deadline": order.on_deadline.value,
-            "closed_open": order.state.open,
-            "granted_remaining": new_state.granted,
-        },
-        at=at,
+    conn.execute(
+        """
+        INSERT INTO auction_events (at, kind, grade, order_id, detail)
+        SELECT v.at, 'order_expired', v.grade, v.order_id,
+               jsonb_build_object(
+                   'on_deadline', v.on_deadline,
+                   'closed_open', v.closed_open,
+                   'granted_remaining', v.granted_remaining)
+        FROM unnest(%s::timestamptz[], %s::text[], %s::text[], %s::text[], %s::integer[],
+                    %s::integer[]) WITH ORDINALITY
+            AS v(at, grade, order_id, on_deadline, closed_open, granted_remaining, ord)
+        ORDER BY v.ord
+        """,
+        [
+            ats,
+            [order.grade for order, _at in orders],
+            ids,
+            [order.on_deadline.value for order, _at in orders],
+            [order.state.open for order, _at in orders],
+            [order.state.granted for order in ended],
+        ],
     )
-    return dataclasses.replace(order, state=new_state, updated_at=_to_utc(at))
+    return ended
+
+
+@dataclass(frozen=True, slots=True)
+class _ClearingToWrite:
+    """One clearing of a round to persist: its ``auction_clears`` row, the
+    clearing itself, the time to stamp its rows with, and its event's detail."""
+
+    round_info: Round
+    clearing: Clearing
+    at: datetime
+    expired_orders: int
+    solo: bool = False
 
 
 def _write_clearing_fills(
@@ -895,162 +1144,285 @@ def _write_clearing_fills(
     solo: bool = False,
 ) -> tuple[list[Grant], dict[str, OrderState]]:
     """Persist grants, order states, offer in-flight counts, and events for a cleared round."""
+    grants_by_clear, order_states = _write_clearings(
+        conn,
+        grade=grade,
+        clearings=[
+            _ClearingToWrite(
+                round_info=round_info,
+                clearing=clearing,
+                at=at,
+                expired_orders=expired_orders,
+                solo=solo,
+            )
+        ],
+        active_orders=active_orders,
+        live_offers=live_offers,
+        index_level=index_level,
+    )
+    return grants_by_clear[0], order_states
+
+
+def _write_clearings(
+    conn: psycopg.Connection[Any],
+    *,
+    grade: str,
+    clearings: Sequence[_ClearingToWrite],
+    active_orders: dict[str, Order],
+    live_offers: dict[str, Offer],
+    index_level: int | None,
+) -> tuple[list[list[Grant]], dict[str, OrderState]]:
+    """Persist the grants, order states, offer in-flight counts and events of
+    one or more clearings of ``grade``, each with its own ``auction_clears`` row.
+
+    Writes each kind of row with one statement, whatever the number of
+    clearings and fills: the grants, their ``grant_created`` events (in fill
+    order), the orders' new states, the offers' new in-flight counts and one
+    ``round_cleared`` event per clearing, so the cost does not grow by a round
+    trip per fill. Capacity is counted across all the clearings: an offer's
+    in-flight count starts from ``live_offers`` and adds every fill. Returns the
+    grants of each clearing, in the order given, and every order's new state."""
     order_states: dict[str, OrderState] = {}
     offer_in_flight: dict[str, int] = {}
-    grants: list[Grant] = []
-    for idx, fill in enumerate(clearing.fills):
-        assert clearing.price is not None
-        order = active_orders[fill.order_id]
-        offer = live_offers[fill.offer_id]
-        current_state = order_states.get(fill.order_id, order.state)
-        order_states[fill.order_id] = current_state.filled(fill.quantity)
-        offer_in_flight[fill.offer_id] = (
-            offer_in_flight.get(fill.offer_id, offer.in_flight) + fill.quantity
-        )
+    grant_ids: list[str] = []
+    fill_orders: list[Order] = []
+    fill_offers: list[Offer] = []
+    fill_quantities: list[int] = []
+    fill_clear_ids: list[int] = []
+    fill_prices: list[int] = []
+    fill_ats: list[datetime] = []
+    fill_counts: list[int] = []
+    for item in clearings:
+        clearing = item.clearing
+        assert clearing.price is not None or not clearing.fills
+        fill_counts.append(len(clearing.fills))
+        for idx, fill in enumerate(clearing.fills):
+            assert clearing.price is not None
+            order = active_orders[fill.order_id]
+            offer = live_offers[fill.offer_id]
+            current_state = order_states.get(fill.order_id, order.state)
+            order_states[fill.order_id] = current_state.filled(fill.quantity)
+            offer_in_flight[fill.offer_id] = (
+                offer_in_flight.get(fill.offer_id, offer.in_flight) + fill.quantity
+            )
+            # The id ends in a random part of sixteen bytes. The credit
+            # ledger remembers a grant's payment by this id for ever, and
+            # the round number and the fill number alone would repeat if
+            # this database were restored to an earlier moment: its round
+            # counter goes back.
+            grant_ids.append(
+                f"grant-{item.round_info.clear_id:019d}-{idx:07d}-{secrets.token_hex(16)}"
+            )
+            fill_orders.append(order)
+            fill_offers.append(offer)
+            fill_quantities.append(fill.quantity)
+            fill_clear_ids.append(item.round_info.clear_id)
+            fill_prices.append(clearing.price)
+            fill_ats.append(item.at)
 
-        # The id ends in a random part of sixteen bytes. The credit
-        # ledger remembers a grant's payment by this id for ever, and
-        # the round number and the fill number alone would repeat if
-        # this database were restored to an earlier moment: its round
-        # counter goes back.
-        grant_id = f"grant-{round_info.clear_id:019d}-{idx:07d}-{secrets.token_hex(16)}"
-        grant_row = conn.execute(
+    grants: list[Grant] = []
+    if grant_ids:
+        order_ids = [order.order_id for order in fill_orders]
+        offer_ids = [offer.offer_id for offer in fill_offers]
+        grant_rows = conn.execute(
             """
             INSERT INTO auction_grants (
                 grant_id, clear_id, grade, order_id, buyer, offer_id, seller,
                 quantity, price, status, created_at, updated_at
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'offered', %s, %s)
+            SELECT v.grant_id, v.clear_id, %s, v.order_id, v.buyer, v.offer_id, v.seller,
+                   v.quantity, v.price, 'offered', v.at, v.at
+            FROM unnest(%s::text[], %s::bigint[], %s::text[], %s::text[], %s::text[], %s::text[],
+                        %s::integer[], %s::bigint[], %s::timestamptz[]) WITH ORDINALITY
+                AS v(grant_id, clear_id, order_id, buyer, offer_id, seller, quantity, price, at, ord)
+            ORDER BY v.ord
             RETURNING grant_id, clear_id, grade, order_id, buyer, offer_id, seller,
                       quantity, price, status, claimed_by, lease_expires_at,
                       delivered_quantity, weighted_tokens, charged_microdollars,
                       created_at, updated_at
             """,
             [
-                grant_id,
-                round_info.clear_id,
                 grade,
-                order.order_id,
-                order.owner,
-                offer.offer_id,
-                offer.owner,
-                fill.quantity,
-                clearing.price,
-                at,
-                at,
+                grant_ids,
+                fill_clear_ids,
+                order_ids,
+                [order.owner for order in fill_orders],
+                offer_ids,
+                [offer.owner for offer in fill_offers],
+                fill_quantities,
+                fill_prices,
+                fill_ats,
             ],
-        ).fetchone()
-        assert grant_row is not None
-        grant = _grant_from_row(grant_row)
-        grants.append(grant)
-        _append_event(
-            conn,
-            kind="grant_created",
-            grade=grade,
-            order_id=order.order_id,
-            offer_id=offer.offer_id,
-            clear_id=round_info.clear_id,
-            grant_id=grant_id,
-            detail={"quantity": fill.quantity, "price": clearing.price},
-            at=at,
-        )
-
-    for order_id in sorted(order_states):
-        new_state = order_states[order_id]
+        ).fetchall()
+        by_id = {str(row[0]): _grant_from_row(row) for row in grant_rows}
+        assert len(by_id) == len(grant_ids)
+        grants = [by_id[grant_id] for grant_id in grant_ids]
         conn.execute(
             """
-            UPDATE auction_orders
-            SET status = %s,
-                open_quantity = %s,
-                granted_quantity = %s,
-                done_quantity = %s,
-                updated_at = %s
-            WHERE order_id = %s
+            INSERT INTO auction_events (at, kind, grade, order_id, offer_id, clear_id, grant_id, detail)
+            SELECT v.at, 'grant_created', %s, v.order_id, v.offer_id, v.clear_id, v.grant_id,
+                   jsonb_build_object('quantity', v.quantity, 'price', v.price)
+            FROM unnest(%s::timestamptz[], %s::text[], %s::text[], %s::bigint[], %s::text[],
+                        %s::integer[], %s::bigint[]) WITH ORDINALITY
+                AS v(at, order_id, offer_id, clear_id, grant_id, quantity, price, ord)
+            ORDER BY v.ord
             """,
             [
-                new_state.status.value,
-                new_state.open,
-                new_state.granted,
-                new_state.done,
-                at,
-                order_id,
+                grade,
+                fill_ats,
+                order_ids,
+                offer_ids,
+                fill_clear_ids,
+                grant_ids,
+                fill_quantities,
+                fill_prices,
             ],
         )
 
-    for offer_id in sorted(offer_in_flight):
-        offer = live_offers[offer_id]
-        new_in_flight = offer_in_flight[offer_id]
-        free_capacity(offer.max_concurrency, new_in_flight)
+    last_at = max(item.at for item in clearings)
+    if order_states:
+        ids = sorted(order_states)
+        order_at = {
+            fill.order_id: item.at for item in clearings for fill in item.clearing.fills
+        }
         conn.execute(
             """
-            UPDATE auction_offers
-            SET in_flight = %s, updated_at = %s
-            WHERE offer_id = %s
+            UPDATE auction_orders AS o
+            SET status = v.status,
+                open_quantity = v.open_quantity,
+                granted_quantity = v.granted_quantity,
+                done_quantity = v.done_quantity,
+                updated_at = v.at
+            FROM unnest(%s::text[], %s::text[], %s::integer[], %s::integer[], %s::integer[],
+                        %s::timestamptz[])
+                AS v(order_id, status, open_quantity, granted_quantity, done_quantity, at)
+            WHERE o.order_id = v.order_id
             """,
-            [new_in_flight, at, offer_id],
+            [
+                ids,
+                [order_states[i].status.value for i in ids],
+                [order_states[i].open for i in ids],
+                [order_states[i].granted for i in ids],
+                [order_states[i].done for i in ids],
+                [order_at[i] for i in ids],
+            ],
         )
 
-    round_detail: dict[str, Any] = {
-        "index_level": index_level,
-        "price": clearing.price,
-        "volume": clearing.volume,
-        "demand_at_price": clearing.demand_at_price,
-        "supply_at_price": clearing.supply_at_price,
-        "grants": len(grants),
-        "expired_orders": expired_orders,
-        "self_match_blocked": list(clearing.self_match_blocked),
-    }
-    if solo:
-        round_detail["solo"] = True
-    _append_event(
-        conn,
-        kind="round_cleared",
-        grade=grade,
-        clear_id=round_info.clear_id,
-        detail=round_detail,
-        at=at,
+    if offer_in_flight:
+        ids = sorted(offer_in_flight)
+        for offer_id in ids:
+            free_capacity(live_offers[offer_id].max_concurrency, offer_in_flight[offer_id])
+        conn.execute(
+            """
+            UPDATE auction_offers AS f
+            SET in_flight = v.in_flight, updated_at = %s
+            FROM unnest(%s::text[], %s::integer[]) AS v(offer_id, in_flight)
+            WHERE f.offer_id = v.offer_id
+            """,
+            [last_at, ids, [offer_in_flight[i] for i in ids]],
+        )
+
+    grants_by_clear: list[list[Grant]] = []
+    start = 0
+    details: list[Jsonb] = []
+    for item, count in zip(clearings, fill_counts, strict=True):
+        grants_by_clear.append(grants[start : start + count])
+        start += count
+        clearing = item.clearing
+        round_detail: dict[str, Any] = {
+            "index_level": index_level,
+            "price": clearing.price,
+            "volume": clearing.volume,
+            "demand_at_price": clearing.demand_at_price,
+            "supply_at_price": clearing.supply_at_price,
+            "grants": count,
+            "expired_orders": item.expired_orders,
+            "self_match_blocked": list(clearing.self_match_blocked),
+        }
+        if item.solo:
+            round_detail["solo"] = True
+        details.append(Jsonb(round_detail))
+    conn.execute(
+        """
+        INSERT INTO auction_events (at, kind, grade, clear_id, detail)
+        SELECT v.at, 'round_cleared', %s, v.clear_id, v.detail
+        FROM unnest(%s::timestamptz[], %s::bigint[], %s::jsonb[]) WITH ORDINALITY
+            AS v(at, clear_id, detail, ord)
+        ORDER BY v.ord
+        """,
+        [
+            grade,
+            [item.at for item in clearings],
+            [item.round_info.clear_id for item in clearings],
+            details,
+        ],
     )
-    return grants, order_states
+    return grants_by_clear, order_states
 
 
-def _insert_solo_clear(
+def _insert_solo_clears(
     conn: psycopg.Connection[Any],
     *,
     grade: str,
     cleared_at: datetime,
     index_level: int | None,
-    clearing: Clearing,
+    clearings: Sequence[Clearing],
     max_attempts: int = 1_000,
-) -> tuple[Round, datetime]:
-    """Insert a solo round's ``auction_clears`` row, stepping by 1us on a timestamp collision."""
-    candidate = cleared_at
+) -> list[Round]:
+    """Insert one ``auction_clears`` row for each solo clearing, in the order given.
+
+    A grade's rounds need distinct timestamps: the clearings take
+    ``cleared_at``, ``cleared_at`` + 1us, and so on, and any that collides with
+    an existing round moves on past the timestamps tried so far. One statement
+    per attempt, whatever the number of clearings."""
+    rounds: list[Round | None] = [None] * len(clearings)
+    pending = list(range(len(clearings)))
+    offset = 0
     for _ in range(max_attempts):
-        row = conn.execute(
+        if not pending:
+            break
+        candidates = [
+            cleared_at + timedelta(microseconds=offset + step) for step in range(len(pending))
+        ]
+        chosen = [clearings[i] for i in pending]
+        rows = conn.execute(
             """
             INSERT INTO auction_clears (
                 grade, cleared_at, index_level, price, volume,
                 demand_at_price, supply_at_price
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            SELECT %s, v.cleared_at, %s, v.price, v.volume, v.demand_at_price, v.supply_at_price
+            FROM unnest(%s::timestamptz[], %s::bigint[], %s::bigint[], %s::bigint[],
+                        %s::bigint[]) WITH ORDINALITY
+                AS v(cleared_at, price, volume, demand_at_price, supply_at_price, ord)
+            ORDER BY v.ord
             ON CONFLICT (grade, cleared_at) DO NOTHING
             RETURNING clear_id, grade, cleared_at, index_level, price, volume,
                       demand_at_price, supply_at_price
             """,
             [
                 grade,
-                candidate,
                 index_level,
-                clearing.price,
-                clearing.volume,
-                clearing.demand_at_price,
-                clearing.supply_at_price,
+                candidates,
+                [clearing.price for clearing in chosen],
+                [clearing.volume for clearing in chosen],
+                [clearing.demand_at_price for clearing in chosen],
+                [clearing.supply_at_price for clearing in chosen],
             ],
-        ).fetchone()
-        if row is not None:
-            round_info = _round_from_row(row)
-            return round_info, round_info.cleared_at
-        candidate += timedelta(microseconds=1)
-    raise ConflictError(f"grade {grade!r} could not allocate a unique clear timestamp")
+        ).fetchall()
+        inserted = {round_info.cleared_at: round_info for round_info in map(_round_from_row, rows)}
+        still: list[int] = []
+        for candidate, index in zip(candidates, pending, strict=True):
+            round_info = inserted.get(_to_utc(candidate))
+            if round_info is None:
+                still.append(index)
+            else:
+                rounds[index] = round_info
+        offset += len(pending)
+        pending = still
+    if pending:
+        raise ConflictError(f"grade {grade!r} could not allocate a unique clear timestamp")
+    return [round_info for round_info in rounds if round_info is not None]
 
 
 @contextmanager
@@ -1135,13 +1507,48 @@ class AuctionBook:
         _require_bounded_int(max_round_total, "max_round_total", minimum=1, maximum=MAX_ROUND_TOTAL)
         self._pool = pool
         self._max_round_total = max_round_total
+        self._instant_column_seen = False
+
+    def _has_instant_column(self, conn: psycopg.Connection[Any]) -> bool:
+        """Whether ``auction_orders`` has its ``instant`` column yet.
+
+        The schema job adds it; releases do not run that job, so code that
+        uses the column can be serving before it exists. Until then the book
+        does without it: orders are placed without the flag, the Instant floor
+        counts every open order, and each solo step matches only its own
+        order. Asks the catalog on each call until the column is seen, then
+        never again: a column, once added, stays."""
+        if self._instant_column_seen:
+            return True
+        row = conn.execute(_INSTANT_COLUMN_SQL).fetchone()
+        if row is not None and bool(row[0]):
+            self._instant_column_seen = True
+        return self._instant_column_seen
 
     # 1. Schema and grades ----------------------------------------------------
 
     def apply_schema(self) -> None:
-        """Apply ``schema.sql`` idempotently in one transaction."""
-        with self._pool.connection() as conn, conn.transaction():
-            conn.execute(_SCHEMA_SQL)
+        """Apply ``schema.sql`` idempotently, the file in one transaction.
+
+        A book made before ``auction_orders.instant`` first gains the column,
+        in a transaction of its own that commits before the file runs: adding
+        a column takes an ``ACCESS EXCLUSIVE`` lock on the table, which stops
+        its readers too, so it waits at most ``INSTANT_COLUMN_LOCK_TIMEOUT`` for that lock
+        (raising ``psycopg.errors.LockNotAvailable`` and changing nothing),
+        and does not hold it while the file builds the column's index. A book
+        that has the column, or has no ``auction_orders`` yet, skips the step
+        after one catalog read, without taking any lock on the table."""
+        with self._pool.connection() as conn:
+            with conn.transaction():
+                missing = conn.execute(_INSTANT_COLUMN_MISSING_SQL).fetchone()
+                if missing is not None and bool(missing[0]):
+                    conn.execute(
+                        "SELECT set_config('lock_timeout', %s, true)",
+                        [INSTANT_COLUMN_LOCK_TIMEOUT],
+                    )
+                    conn.execute(_ADD_INSTANT_COLUMN_SQL)
+            with conn.transaction():
+                conn.execute(_SCHEMA_SQL)
 
     def book_id(self) -> str:
         """Return this exchange database's 12-hex-character identity."""
@@ -1593,6 +2000,7 @@ class AuctionBook:
         limit_bps: int | None = None,
         on_deadline: OnDeadline = OnDeadline.SPOT,
         api_key_hash: str = "",
+        instant: bool = False,
     ) -> Order:
         """Place a new order in ``pending_new`` and enqueue its hold instruction.
 
@@ -1606,6 +2014,11 @@ class AuctionBook:
         ``MAX_API_KEY_HASH_BYTES`` UTF-8 bytes, stored on the order and returned
         with it. No rule of the auction reads it, but it is one of the order's
         parameters: a replay with a different value is a conflict.
+
+        ``instant`` marks a Pool Instant order, which does not wait in the book:
+        the Instant floor does not count it as a waiting bid, and any solo step
+        in its grade may match it (``fill_instant``). It is stored only once
+        the book has the ``instant`` column, and a replay does not compare it.
 
         Caller obligation: ``settle_grant`` refuses any charge that would exceed
         what is left of the order's hold (clamping the charge would break the
@@ -1642,6 +2055,7 @@ class AuctionBook:
             raise RuleError(str(exc)) from exc
         if not isinstance(on_deadline, OnDeadline):
             raise RuleError("on_deadline must be an OnDeadline member")
+        _require_bool(instant, "instant")
 
         with self._pool.connection() as conn, conn.transaction():
             _require_running(conn)
@@ -1671,27 +2085,10 @@ class AuctionBook:
                 reason = f": {grade_row[1]}" if grade_row[1] else ""
                 raise RuleError(f"grade {grade!r} is halted{reason}")
 
+            store_instant = instant and self._has_instant_column(conn)
             order_now = _clock_timestamp(conn)
             row = conn.execute(
-                """
-                INSERT INTO auction_orders (
-                    order_id, grade, owner, batch_id, status, limit_price, limit_bps,
-                    deadline, on_deadline, quantity, open_quantity, granted_quantity,
-                    done_quantity, hold_microdollars, charged_microdollars,
-                    created_at, updated_at, api_key_hash
-                )
-                VALUES (
-                    %s, %s, %s, %s, %s, %s, %s,
-                    %s + (%s * interval '1 second'), %s, %s, %s, %s,
-                    %s, %s, 0,
-                    %s, %s, %s
-                )
-                ON CONFLICT DO NOTHING
-                RETURNING order_id, grade, owner, batch_id, status, limit_price, limit_bps,
-                          deadline, on_deadline, quantity, open_quantity, granted_quantity,
-                          done_quantity, hold_microdollars, charged_microdollars, sequence,
-                          created_at, updated_at, api_key_hash
-                """,
+                _INSERT_INSTANT_ORDER_SQL if store_instant else _INSERT_ORDER_SQL,
                 [
                     order_id,
                     grade,
@@ -2035,16 +2432,17 @@ class AuctionBook:
                     [round_now, grade],
                 ).fetchall()
 
-            expired_ids: list[str] = []
+            to_expire: list[tuple[Order, datetime]] = []
             active_orders: dict[str, Order] = {}
             for raw in order_rows:
                 order = _order_from_row(raw[:-1])
                 is_expired = bool(raw[-1])
                 if is_expired:
-                    _expire_order(conn, order, at=round_now)
-                    expired_ids.append(order.order_id)
+                    to_expire.append((order, round_now))
                 else:
                     active_orders[order.order_id] = order
+            _expire_orders(conn, to_expire)
+            expired_ids = [order.order_id for order, _at in to_expire]
 
             if grade_info.halted:
                 return RoundResult(
@@ -2158,24 +2556,41 @@ class AuctionBook:
         index_level: int | None = None,
         expire_only: bool = False,
     ) -> InstantResult:
-        """Match one open order in a solo round and end the order in the same transaction.
+        """Match one open order in a solo round, with the other Instant orders
+        open in its grade, and end each in the same transaction.
 
         Runs in one transaction without touching ``auction_grades.last_cleared_at``
-        or taking a conflicting lock on ``auction_grades``. Locks the single
-        order row ``FOR NO KEY UPDATE``, then the grade's live offers in
-        ``offer_id`` ascending order ``FOR NO KEY UPDATE`` (the same lock order
-        as ``run_round``). Ends the order as ``expired`` whenever it is not
-        already final after fills, whether or not anything remains open, so
-        nothing of an Instant order rests or reopens if a grant later fails or
-        lapses. When ``expire_only`` is true (for example while rounds are
-        paused), skips matching and ends the order unfilled exactly as for a
-        halted grade. An order that a scheduled round already matched whole
-        (``filled`` with work still granted) is ended without matching. Any
-        other order that is not open (not ``new`` or ``partially_filled``, or
-        with no open quantity) is left alone: nothing is written and the
-        result is ``InstantResult(..., ran=False)``. Sets a transaction-local
-        ``lock_timeout`` of ``INSTANT_LOCK_TIMEOUT_MS`` and raises
-        ``ConflictError`` if it fires.
+        or taking a conflicting lock on ``auction_grades``. Locks the order and up
+        to ``INSTANT_GROUP_MAX`` other Instant orders open in its grade
+        ``FOR NO KEY UPDATE`` in ``order_id`` order (``_lock_instant_group``), then
+        the grade's live offers in ``offer_id`` order (the same lock order as
+        ``run_round``). Each order is matched in a solo round of its own at its
+        own limit, highest limit first (earliest arrival breaks a tie), against
+        the capacity the orders before it left, and only at or above the Instant
+        floor (``clearing.instant_floor``). The floor counts the bids waiting in
+        the grade (``_read_waiting_bids``): not this step's orders, not other
+        Instant orders, and not the order's own account's. Every order the step
+        matches is ended as ``expired`` whenever it is not already final after
+        fills, whether or not anything remains open, so nothing of an Instant
+        order rests or reopens if a grant later fails or lapses. One statement
+        writes each kind of row for the whole step.
+
+        Another Instant order joins only if it is open, before its deadline, and
+        can be priced (a pegged order needs ``index_level``); others are left for
+        their own calls. When ``expire_only`` is true (for example while rounds
+        are paused), or the grade is halted, skips matching and ends this order
+        alone, unfilled. An order that a scheduled round already matched whole
+        (``filled`` with work still granted) is ended without matching. An
+        order that is not open (not ``new`` or ``partially_filled``, or with no
+        open quantity) is left alone: nothing is written and the result is
+        ``InstantResult(..., ran=False)``, with ``ended_elsewhere`` when this
+        call first read it open and another transaction expired it while this
+        call waited for its lock (another call's step, which matched it, or a
+        round at its deadline). An order not open at the first read is locked
+        alone. Until the book has its ``instant``
+        column (``_has_instant_column``), matches this order alone. Sets a
+        transaction-local ``lock_timeout`` of ``INSTANT_LOCK_TIMEOUT_MS`` and
+        raises ``ConflictError`` if it fires.
         """
         _require_identifier(order_id, "order_id")
         if index_level is not None:
@@ -2192,7 +2607,20 @@ class AuctionBook:
                 "SELECT set_config('lock_timeout', %s, true)",
                 [f"{INSTANT_LOCK_TIMEOUT_MS}ms"],
             )
-            order = _lock_order(conn, order_id)
+            instant_column = self._has_instant_column(conn)
+            seen = _select_order(conn, order_id)
+            if seen is None:
+                raise NotFoundError(f"order {order_id!r} does not exist")
+            was_open = seen.state.status in BOOK_STATUSES and seen.state.open > 0
+            # An order this call did not find open has nothing to match, so
+            # it waits for no other order's lock.
+            locked = _lock_instant_group(
+                conn,
+                seen,
+                instant_column=instant_column and was_open,
+                limit=INSTANT_GROUP_MAX,
+            )
+            order = locked[order_id]
             if order.state.status is OrderStatus.FILLED and not order.state.is_final:
                 # The minute's round matched the whole order between its hold
                 # and this step. Nothing is left to match. The order is ended
@@ -2208,12 +2636,15 @@ class AuctionBook:
                     ran=True,
                 )
             if order.state.status not in BOOK_STATUSES or order.state.open <= 0:
+                # Open when this call first read it and expired now: another
+                # transaction ended it while this call waited for its lock.
                 return InstantResult(
                     round=None,
                     grants=(),
                     order=order,
                     self_match_blocked=(),
                     ran=False,
+                    ended_elsewhere=was_open and order.state.status is OrderStatus.EXPIRED,
                 )
 
             grade_row = conn.execute(
@@ -2290,55 +2721,111 @@ class AuctionBook:
                     refused_reason=reason,
                 )
 
-            clearing = clear_solo(
-                bid,
-                asks,
-                waiting_bid=_best_waiting_bid(conn, order, at=solo_now),
-            )
-            if clearing.volume == 0:
-                expired = _expire_order(conn, order, at=solo_now)
-                return InstantResult(
-                    round=None,
-                    grants=(),
-                    order=expired,
-                    self_match_blocked=clearing.self_match_blocked,
-                    ran=True,
-                )
+            members: list[tuple[Order, Bid]] = [(order, bid)]
+            for other in locked.values():
+                if other.order_id == order_id:
+                    continue
+                if other.state.status not in BOOK_STATUSES or other.state.open <= 0:
+                    continue
+                if other.deadline <= solo_now:
+                    continue
+                other_bid = _order_to_bid(other, index_level=index_level)
+                if other_bid is None or other_bid.quantity > self._max_round_total:
+                    continue
+                members.append((other, other_bid))
+            members.sort(key=lambda m: (-m[1].limit_price, m[0].sequence, m[0].order_id))
 
-            round_info, clear_now = _insert_solo_clear(
+            waiting = _read_waiting_bids(
+                conn,
+                grade=order.grade,
+                at=solo_now,
+                leave_out=[member.order_id for member, _bid in members],
+                owners=[member.owner for member, _bid in members],
+                instant_column=instant_column,
+            )
+            offers_now = dict(live_offers)
+            outcomes: list[tuple[Order, Clearing]] = []
+            for member, member_bid in members:
+                clearing = clear_solo(
+                    member_bid,
+                    _offers_to_asks(offers_now.values(), index_level=index_level),
+                    waiting_bid=waiting.for_owner(member.owner),
+                )
+                for fill in clearing.fills:
+                    offer = offers_now[fill.offer_id]
+                    offers_now[fill.offer_id] = dataclasses.replace(
+                        offer, in_flight=offer.in_flight + fill.quantity
+                    )
+                outcomes.append((member, clearing))
+
+            traded = [(member, clearing) for member, clearing in outcomes if clearing.volume > 0]
+            rounds = _insert_solo_clears(
                 conn,
                 grade=order.grade,
                 cleared_at=solo_now,
                 index_level=index_level,
-                clearing=clearing,
+                clearings=[clearing for _member, clearing in traded],
             )
-            will_expire = not order.state.filled(clearing.volume).is_final
-            grants, order_states = _write_clearing_fills(
-                conn,
-                grade=order.grade,
-                round_info=round_info,
-                clearing=clearing,
-                active_orders={order.order_id: order},
-                live_offers=live_offers,
-                index_level=index_level,
-                expired_orders=1 if will_expire else 0,
-                at=clear_now,
-                solo=True,
-            )
-            updated_order = dataclasses.replace(
-                order,
-                state=order_states[order.order_id],
-                updated_at=_to_utc(clear_now),
-            )
-            if not updated_order.state.is_final:
-                updated_order = _expire_order(conn, updated_order, at=clear_now)
+            round_of = {
+                member.order_id: round_info
+                for (member, _clearing), round_info in zip(traded, rounds, strict=True)
+            }
+            grants_of: dict[str, list[Grant]] = {}
+            order_states: dict[str, OrderState] = {}
+            if traded:
+                grants_by_clear, order_states = _write_clearings(
+                    conn,
+                    grade=order.grade,
+                    clearings=[
+                        _ClearingToWrite(
+                            round_info=round_info,
+                            clearing=clearing,
+                            at=round_info.cleared_at,
+                            expired_orders=(
+                                0 if member.state.filled(clearing.volume).is_final else 1
+                            ),
+                            solo=True,
+                        )
+                        for (member, clearing), round_info in zip(traded, rounds, strict=True)
+                    ],
+                    active_orders={member.order_id: member for member, _bid in members},
+                    live_offers=live_offers,
+                    index_level=index_level,
+                )
+                grants_of = {
+                    member.order_id: grants
+                    for (member, _clearing), grants in zip(traded, grants_by_clear, strict=True)
+                }
 
+            ended: dict[str, Order] = {}
+            to_expire: list[tuple[Order, datetime]] = []
+            for member, _bid in members:
+                current = member
+                at = solo_now
+                if member.order_id in round_of:
+                    at = round_of[member.order_id].cleared_at
+                    current = dataclasses.replace(
+                        member, state=order_states[member.order_id], updated_at=_to_utc(at)
+                    )
+                if current.state.is_final:
+                    ended[member.order_id] = current
+                else:
+                    to_expire.append((current, at))
+            for expired in _expire_orders(conn, to_expire):
+                ended[expired.order_id] = expired
+
+            own_clearing = next(c for m, c in outcomes if m.order_id == order_id)
             return InstantResult(
-                round=round_info,
-                grants=tuple(grants),
-                order=updated_order,
-                self_match_blocked=clearing.self_match_blocked,
+                round=round_of.get(order_id),
+                grants=tuple(grants_of.get(order_id, ())),
+                order=ended[order_id],
+                self_match_blocked=own_clearing.self_match_blocked,
                 ran=True,
+                others=tuple(
+                    ended[member.order_id]
+                    for member, _bid in members
+                    if member.order_id != order_id
+                ),
             )
 
     # 7. Claim, renew lease, settle grants ------------------------------------

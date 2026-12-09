@@ -2266,29 +2266,34 @@ then spends up to about 20 seconds on pause emails that are still owed.
   ended after 150 seconds, the process ends and Cloud Run starts another.
 
 - `trusted-router-pool-schema` applies the schema. Nothing schedules it and
-  no release runs it: only the command in "First run" executes it (5
-  minute limit). A release does give the job the new image, but it does
-  not create an index added to `schema.sql` (such as
-  `auction_orders_open_by_owner`, for a buyer's open orders, or
-  `auction_orders_open_by_grade_price`, for the Pool Instant floor):
-  someone has to apply it, by running the job again with step 4's command
-  or by hand with the same definition. Running the job again is safe, but
-  not free:
-  it applies the whole file in one transaction, and a lock it takes on a
-  table is held until that transaction ends. While the job waits for a
-  lock that blocks writes, transactions already writing to the table go
-  on, but new writes queue behind the job. Once the job has the lock, no
-  write to the table proceeds until the job's transaction commits or
-  aborts, which includes any wait for a lock later in the file. `CREATE INDEX IF NOT
-  EXISTS` takes a lock that blocks writes to the table even when the
-  index exists and nothing is built. Run the job when such a pause is
-  acceptable. On a large table, build the index by hand first with
-  `CREATE INDEX CONCURRENTLY` and the same definition: that takes the
-  build out of the job, not the job's locks. If a concurrent build fails,
-  check whether it left an index of that name marked invalid
-  (`pg_index.indisvalid` is false). The job skips any index whose name
-  exists, valid or not, so drop an invalid one with `DROP INDEX
-  CONCURRENTLY` and build it again.
+  no release runs it: only the command in "First run" executes it (5 minute
+  limit). A release does give the job the new image, but it does not create
+  an index added to `schema.sql` (such as `auction_orders_open_by_owner`,
+  for a buyer's open orders, or `auction_orders_open_by_grade_price`, for
+  the Pool Instant floor, or `auction_orders_instant_open`, for the Instant
+  orders a solo step matches together): someone has to apply it, by running
+  the job again with step 4's command or by hand with the same definition.
+  Running the job again is safe, but not free: it applies the whole file in
+  one transaction, and a lock it takes on a table is held until that
+  transaction ends. While the job waits for a lock that blocks writes,
+  transactions already writing to the table go on, but new writes queue
+  behind the job. Once the job has the lock, no write to the table proceeds
+  until the job's transaction commits or aborts, which includes any wait for
+  a lock later in the file. `CREATE INDEX IF NOT EXISTS` takes a lock that
+  blocks writes to the table even when the index exists and nothing is
+  built. Run the job when such a pause is acceptable. On a large table,
+  build the index by hand first with `CREATE INDEX CONCURRENTLY` and the
+  same definition: that takes the build out of the job, not the job's locks.
+  If a concurrent build fails, check whether it left an index of that name
+  marked invalid (`pg_index.indisvalid` is false). The job skips any index
+  whose name exists, valid or not, so drop an invalid one with `DROP INDEX
+  CONCURRENTLY` and build it again. The first run on a book made before the
+  `instant` column of `auction_orders` adds that column first, in a
+  transaction of its own: it needs an `ACCESS EXCLUSIVE` lock on
+  `auction_orders`, which stops readers too, waits at most two seconds for
+  it, and holds it only while the column is added. If it cannot get the lock
+  in time the job fails and changes nothing; run it again. To build
+  `auction_orders_instant_open` by hand, the column must exist first.
 - `trusted-router-pool-round` makes one run and ends (150 second limit). An
   execution needs half a minute to two minutes to start, so it is the tool
   for a run by hand, and the fence's commands run in it too. It runs at
