@@ -9,7 +9,6 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from trusted_router.catalog_data import ModelEndpoint
-from trusted_router.probed_routes import probed_routes as probed_routes
 from trusted_router.probed_routes import rotation_candidates as rotation_candidates
 from trusted_router.provider_error_detail import parse_error_message
 from trusted_router.provider_reliability import PROVIDER_FUNDING_ERROR_TYPE
@@ -335,6 +334,16 @@ def _qualified_at(
         if count >= UNSERVED_MIN_SAMPLES and created - start >= min_span and errors >= min_errors:
             return created
     return run[0][0]
+
+
+def probed_routes() -> frozenset[tuple[str, str]]:
+    """trusted_router.probed_routes.probed_routes, from this module's
+    rotation_candidates (which tests replace)."""
+    return frozenset(
+        (provider, model)
+        for provider, models in rotation_candidates().items()
+        for model in models
+    )
 
 
 def evaluate_unserved_routes(
