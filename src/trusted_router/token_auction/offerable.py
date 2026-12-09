@@ -1,13 +1,15 @@
 """Pure catalog eligibility rule for Pool provider offers.
 
 A provider does not choose an offer's capability tier: a ``(provider, model)``
-pair may be offered in plain grade ``G`` only if the model belongs to the
-router's alias pool for ``G`` and that provider serves it on a current,
+pair may be offered in plain grade ``G`` only if the NYTE Token Index puts the
+model in ``G`` (``GRADE_MEMBERS``, data/grade_members.json, refreshed with the
+index) and that provider serves it on a current,
 non-retired confidential Credits route that the gateway will run. It may be
-offered in the matching open grade ``G-open`` if the model belongs to ``G``'s
-alias pool and that provider serves it on any current, non-retired Credits
-route that ordinary routing can use. A grade's deliverables and the models its
-orders fall back to therefore come from one list, kept in one place.
+offered in the matching open grade ``G-open`` if the index puts the model in
+``G`` and that provider serves it on any current, non-retired Credits route
+that ordinary routing can use. What a grade sells is what the index grades it;
+an order that misses its deadline falls back to the grade's routing pool
+(``TIER_MODEL_ORDERS``), the first members of the same list.
 """
 
 from __future__ import annotations
@@ -15,8 +17,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from trusted_router.catalog_data import (
+    GRADE_MEMBERS,
     PRIVACY_TIER_CONFIDENTIAL,
-    TIER_MODEL_ORDERS,
     ModelEndpoint,
 )
 from trusted_router.catalog_privacy import endpoint_meets_privacy_requirement
@@ -58,8 +60,8 @@ def offerable_pairs() -> tuple[OfferablePair, ...]:
     """Return every currently offerable ``(grade, provider, model)`` triple.
 
     Ordered by ``OFFERABLE_GRADES`` (the three plain confidential grades first,
-    then the three open grades in the same order), then the plain grade's alias
-    list order in ``TIER_MODEL_ORDERS``, then ascending provider id. Each pair
+    then the three open grades in the same order), then the plain grade's member
+    list order in ``GRADE_MEMBERS``, then ascending provider id. Each pair
     appears once.
 
     Only endpoints that ordinary routing (``routing.py`` / ``endpoints_for_model``)
@@ -71,7 +73,7 @@ def offerable_pairs() -> tuple[OfferablePair, ...]:
     alias_model_ids = {
         model_id
         for grade in OFFERABLE_GRADES
-        for model_id in TIER_MODEL_ORDERS.get(f"trustedrouter/{plain_grade(grade)}", ())
+        for model_id in GRADE_MEMBERS.get(f"trustedrouter/{plain_grade(grade)}", ())
     }
     endpoints_by_model: dict[str, list[ModelEndpoint]] = {}
     for ep in MODEL_ENDPOINTS.values():
@@ -84,7 +86,7 @@ def offerable_pairs() -> tuple[OfferablePair, ...]:
     seen: set[OfferablePair] = set()
     for grade in OFFERABLE_GRADES:
         open_grade = is_open_grade(grade)
-        alias_models = TIER_MODEL_ORDERS.get(f"trustedrouter/{plain_grade(grade)}", ())
+        alias_models = GRADE_MEMBERS.get(f"trustedrouter/{plain_grade(grade)}", ())
         for model_id in alias_models:
             model = MODELS.get(model_id)
             if (

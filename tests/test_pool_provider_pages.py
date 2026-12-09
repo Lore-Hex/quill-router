@@ -25,6 +25,9 @@ from trusted_router.token_auction.lifecycle import OFFER_PAUSED_FOR_ERRORS
 from trusted_router.token_auction.offerable import OfferablePair
 from trusted_router.token_auction.views import ViewUnavailable
 
+# Portal behaviour, not grade data: see FROZEN_POOL_GRADES in tests/conftest.py.
+pytestmark = pytest.mark.usefixtures("frozen_pool_grades")
+
 
 def _make_client(*, auction_enabled: bool = True, **overrides: object) -> TestClient:
     extra: dict[str, object] = {}
