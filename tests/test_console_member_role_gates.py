@@ -35,8 +35,10 @@ OWNER_CUSTOMER = "cus_gates_owner"
 WEBHOOK_URL = "https://owner-collector.example/otlp"
 WEBHOOK_HEADER = "X-Owner-Collector-Token"
 # A fake provider key, assembled so no literal looks like a credential.
-BYOK_KEY = "-".join(["mistral", "owner", "fake", "9876"])
-BYOK_HINT = "mistra...9876"
+# The last four are not hex digits: pages carry random UUIDs, and one of those
+# can contain any four hex digits.
+BYOK_KEY = "-".join(["mistral", "owner", "fake", "zyxw"])
+BYOK_HINT = "mistra...zyxw"
 RECEIPT_URL = "https://pay.stripe.test/receipts/owner-receipt"
 FORBIDDEN = "Requires workspace manager role"
 
@@ -343,7 +345,7 @@ def test_member_cannot_save_byok_and_sees_no_key_hint(gates: Gates) -> None:
     assert page.status_code == 200
     assert "Mistral" in page.text and "Key set" in page.text
     assert "Only workspace owners and admins can manage provider keys." in page.text
-    assert BYOK_HINT not in page.text and "9876" not in page.text
+    assert BYOK_HINT not in page.text and "zyxw" not in page.text
     assert 'action="/console/byok"' not in page.text
     assert BYOK_HINT in owner.get("/console/byok").text
 
