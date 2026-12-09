@@ -955,6 +955,24 @@ def test_clear_solo_fills_in_part_at_buyers_limit_and_never_uses_ask_above_bid()
     assert result.volume == min(result.demand_at_price, result.supply_at_price)
 
 
+def test_clear_solo_uses_an_offer_priced_exactly_at_the_buyers_limit() -> None:
+    """An offer is used when its limit is at or below the buyer's limit: equal counts."""
+    asks = [
+        ask("at-limit", "p1", 50, 4, sequence=1),
+        ask("one-above", "p2", 51, 4, sequence=2),
+    ]
+    result = clear_solo(bid("o1", "w1", 50, 6), asks)
+
+    assert result == Clearing(
+        price=50,
+        volume=4,
+        fills=(Fill("o1", "at-limit", 4),),
+        demand_at_price=6,
+        supply_at_price=4,
+        self_match_blocked=(),
+    )
+
+
 def test_clear_solo_ranks_equal_price_offers_by_earlier_arrival_then_id() -> None:
     asks = [
         ask("a-second", "p2", 30, 5, sequence=2),
