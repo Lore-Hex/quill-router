@@ -465,7 +465,8 @@ def register_http_middleware(app: FastAPI, settings: Settings) -> None:
     # Registered last, therefore outermost in Starlette. It never rejects or
     # admits a request itself: the source limiter still counts framing errors.
     # It only prevents early auth/rate/read-only/404 responses from leaving an
-    # unread request body on a reusable HTTP/1 backend connection.
+    # unread request body on a reusable HTTP/1 backend connection, or from being
+    # lost to the reset that closing over one sends.
     app.add_middleware(UnreadRequestBodyCloseMiddleware)
 
 
