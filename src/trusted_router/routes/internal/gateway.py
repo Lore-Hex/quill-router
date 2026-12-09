@@ -5989,7 +5989,8 @@ def _settle_leased_authorization(
     budget alert). Its auto-refill check waits for the lease's auditor to
     book the charge: on the internal surface it rides the intent, as
     today's does; where payments are owned, services/refill_followups makes
-    it."""
+    it, for a customer's credit settle decided here or left to the drain
+    (_note_leased_refill)."""
     from trusted_router.services import fastpath_settle
 
     unavailable = api_error(
@@ -6004,8 +6005,13 @@ def _settle_leased_authorization(
     except Exception:
         logger.exception("fastpath pilot intent enqueue failed authorization_id=%s", authorization.id)
         raise unavailable from None
+    refill = functools.partial(
+        _note_leased_refill, authorization, selected_usage_type=selected_usage_type,
+        customer_billing_event=customer_billing_event,
+    )
     if enqueued == ENQ_LEASED:
         # A drain holds the row: it asks the front door itself.
+        refill(charge)
         return {"data": _intent_durable_gateway_data(authorization, intent)}
     # The pending intent fences the reaper (its transaction re-reads the
     # outbox guard); this read sees a reap that committed before it. A
@@ -6015,6 +6021,7 @@ def _settle_leased_authorization(
         current = STORE.get_gateway_authorization(authorization.id)
     except Exception:
         logger.exception("fastpath pilot terminal read failed, left to the drain authorization_id=%s", authorization.id)
+        refill(charge)
         return {"data": _intent_durable_gateway_data(authorization, intent)}
     if enqueued == ENQ_EXISTS_TERMINAL or current is None or current.settled:
         refreshed = current or authorization
@@ -6031,6 +6038,7 @@ def _settle_leased_authorization(
             authorization.id,
             undecided,
         )
+        refill(charge)
         return {"data": _intent_durable_gateway_data(authorization, intent)}
     try:
         result = typed_store.typed_finalize_leased_result(
@@ -6053,8 +6061,12 @@ def _settle_leased_authorization(
         logger.exception(
             "fastpath pilot records deferred after a decided terminal authorization_id=%s", authorization.id,
         )
+        refill(decision.charge if decision.success and decision.outcome is None else 0)
         return {"data": _intent_durable_gateway_data(authorization, intent)}
     if result is None:
+        # Another finalizer (a drain, maybe one that owns no payments) wrote
+        # it first; the pass reads what was booked.
+        refill(decision.charge if decision.success and decision.outcome is None else 0)
         refreshed = STORE.get_gateway_authorization(authorization.id) or authorization
         _release_user_model_slot_safely(refreshed)
         return {"data": _already_settled_gateway_data(refreshed)}
@@ -6070,11 +6082,29 @@ def _settle_leased_authorization(
             model=generation_model_id,
             provider=generation_provider,
         )
-        if selected_usage_type == UsageType.CREDITS and decision.charge > 0:
-            from trusted_router.services.refill_followups import FOLLOW_UPS
-
-            FOLLOW_UPS.note(finalized.workspace_id, finalized.id, booked=True)
+        refill(decision.charge)
     return {"data": _already_settled_gateway_data(finalized)}
+
+
+def _note_leased_refill(
+    authorization: GatewayAuthorization,
+    charge: int,
+    *,
+    selected_usage_type: UsageType | str,
+    customer_billing_event: bool,
+) -> None:
+    """A customer's leased credit settle with a charge gets its auto-refill
+    check where payments are owned (services/refill_followups), which waits
+    for the lease's auditor to book it: a terminal decided here, or one left
+    to the drain (a drain holding the row, the terminal unread, undecided,
+    or its records not written), or written first by another finalizer. In
+    memory, no read and no write; nothing on the internal surface, where the
+    intent carries the check."""
+    if not customer_billing_event or charge <= 0 or UsageType.coerce(selected_usage_type) != UsageType.CREDITS:
+        return
+    from trusted_router.services.refill_followups import FOLLOW_UPS
+
+    FOLLOW_UPS.note(authorization.workspace_id, authorization.id)
 
 
 def _schedule_successful_settle_followups(

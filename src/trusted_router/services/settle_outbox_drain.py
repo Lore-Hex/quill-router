@@ -412,12 +412,13 @@ def _log_not_parked(row: SettleOutboxRow, what: str) -> None:
 
 
 def _note_refill(row: SettleOutboxRow) -> None:
-    """A credit settle this pass booked (or a lease decided, for a leased
-    intent) gets the auto-refill check its request did not make: the
-    request answered before the booking, or did not finish. In memory, for
-    services/refill_followups, which reads the authorization before any
-    check; nothing on a surface that owns no payments, where an internal
-    intent carries its own check."""
+    """A credit settle this pass resolved gets the auto-refill check its
+    request did not make: the request answered before the booking, or did
+    not finish. In memory, for services/refill_followups, which waits for
+    the authorization's evidence before any check: the row's amount is what
+    was asked, and a leased row resolved here may have lost to a refund or
+    a reap at no charge. Nothing on a surface that owns no payments, where
+    an internal intent carries its own check."""
     if row.selected_usage_type is None or int(row.actual_cost_micro) <= 0:
         return
     if UsageType.coerce(row.selected_usage_type) != UsageType.CREDITS:
@@ -425,9 +426,9 @@ def _note_refill(row: SettleOutboxRow) -> None:
     from trusted_router.services.refill_followups import FOLLOW_UPS
 
     if row.workspace_id:
-        FOLLOW_UPS.note(row.workspace_id, row.authorization_id, booked=True)
+        FOLLOW_UPS.note(row.workspace_id, row.authorization_id)
     else:
-        FOLLOW_UPS.note_booked(row.authorization_id)
+        FOLLOW_UPS.note_unplaced(row.authorization_id)
 
 
 def _resolve_row(

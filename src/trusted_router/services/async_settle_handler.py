@@ -215,24 +215,21 @@ def response(row: SettleOutboxRow, *, duplicate: bool = False, resolve: bool = T
 
 def note_refill(result: JSONResponse) -> None:
     """Hand a settle's auto-refill check to services/refill_followups, which
-    makes it once the charge is booked: an accepted settle once the settle
-    drain books it, a settled one now (finish books it in the commit that
-    settles it, or its lease decided it). No read and no write: the note is
-    in memory, and does nothing on a surface that owns no payments. An async
-    settle is a customer's credit settle (services/async_settle.Eligibility
-    leaves out partner billing and every usage type but credits)."""
+    makes it once the charge is booked: an accepted settle, and one answered
+    settled with a charge (finish books it in the commit that settles it, or
+    its lease decided it and the lease's auditor books it). No read and no
+    write: the note is in memory, and does nothing on a surface that owns no
+    payments. An async settle is a customer's credit settle
+    (services/async_settle.Eligibility leaves out partner billing and every
+    usage type but credits)."""
     if not isinstance(result, SettlementResponse) or result.row.intent_kind != "settle":
         return
     status = result.view["settlement_status"]
-    if status == "pending":
-        booked = False
-    elif status == "settled" and int(result.view["cost_microdollars"] or 0) > 0:
-        booked = True
-    else:
+    if status != "pending" and not (status == "settled" and int(result.view["cost_microdollars"] or 0) > 0):
         return
     from trusted_router.services.refill_followups import FOLLOW_UPS
 
-    FOLLOW_UPS.note(result.row.workspace_id, result.row.authorization_id, booked=booked)
+    FOLLOW_UPS.note(result.row.workspace_id, result.row.authorization_id)
 
 
 def duplicate(outbox: SpannerSettleOutbox, row: SettleOutboxRow) -> JSONResponse | None:

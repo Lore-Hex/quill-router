@@ -2,16 +2,15 @@
 
 Today's settle checks its workspace's auto-refill once its charge is booked,
 right after the answer (routes/internal/gateway._schedule_auto_refill). A
-leased settle (the lease's auditor books it a moment after its owner decides
-it) and an async settle (the settle drain books it) answered before their
-booking, so neither ever refilled.
+leased settle (the lease's auditor books it after its owner decides it, or
+the settle drain resolves it) and an async settle (the settle drain books
+it) answered before their booking, so neither ever refilled.
 
 The settle path now notes them in memory (services/refill_followups), and a
-pass makes each check once the charge is booked: an accepted settle once its
-authorization reads settled, and a workspace on two balances, available
-(counting what its leases reserve unspent as spent) and that plus the lease
-headroom. It charges below the threshold with the headroom added, stops at
-or above it with none added, and checks again between the two."""
+pass waits for evidence of each booking: the authorization reads settled
+with a charge, and for a leased one the front door's disposition says the
+auditor stored the winner. Then the workspace gets one check, with the
+newest booked settle's key."""
 
 from __future__ import annotations
 
@@ -46,11 +45,15 @@ from trusted_router.main import create_app
 from trusted_router.routes.internal import gateway
 from trusted_router.services import async_settle_handler as handler
 from trusted_router.services import async_settle_memory as memory
-from trusted_router.services import auto_refill, refill_followups
+from trusted_router.services import auto_refill, fastpath_settle, refill_followups
+from trusted_router.services import fastpath_frontdoor as frontdoor
 from trusted_router.services import settle_outbox_drain as drain_mod
 from trusted_router.services.refill_followups import (
-    RECHECK_SECONDS,
-    RETRYABLE_RECHECKS,
+    AUTHORIZATION_READS,
+    CHARGE_RETRY_SECONDS,
+    CHECK_READS,
+    DISPOSITION_READS,
+    SETTING_READS,
     SETTING_TTL_SECONDS,
     UNBOOKED_GIVE_UP_SECONDS,
     UNBOOKED_POLL_SECONDS,
@@ -59,6 +62,7 @@ from trusted_router.services.refill_followups import (
 from trusted_router.services.settle_outbox_apply import ApplyOutcome
 from trusted_router.storage import STORE, InMemoryStore
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
+from trusted_router.storage_gcp_settle_outbox import ENQ_LEASED
 from trusted_router.storage_models import CreditAccount, GatewayAuthorization, SettleOutboxRow
 from trusted_router.typed_balance import refill_balance
 from trusted_router.types import UsageType
@@ -68,6 +72,10 @@ env = async_tests.env
 THRESHOLD = 10_000_000
 # Only ever compared with "": no request leaves the test.
 STRIPE_TEST_KEY = "sk_test_followups"  # noqa: S105 - not a credential
+CHARGED = auto_refill.AutoRefillOutcome(fired=True, reason="charged")
+RETRYABLE = auto_refill.AutoRefillOutcome(fired=False, reason="pending", retryable=True)
+SPENT = auto_refill.AutoRefillOutcome(fired=False, reason="already_attempted")
+FIRST_POLL = UNBOOKED_POLL_SECONDS[0]
 
 
 def _key(authorization_id: str) -> str:
@@ -96,30 +104,51 @@ def _charged(authorization_id: str = "auth-refill", **changes: Any) -> GatewayAu
     )
 
 
-# The pass (services/refill_followups.RefillFollowUps), over a store and
-# clock of its own.
+def _leased_charged(authorization_id: str = "auth-refill", **changes: Any) -> GatewayAuthorization:
+    """A leased authorization its owner decided at a charge: settled in
+    Python's row, its booking still the auditor's."""
+    return _charged(authorization_id, fastpath_envelope=f"env-{authorization_id}", **changes)
+
+
+def _disposition(outcome: str = "settled", *, status: str = frontdoor.SETTLED, cost: int = 306) -> frontdoor.Disposition:
+    return frontdoor.Disposition(status=status, outcome=outcome, cost=cost, cost_known=True)
+
+
+PENDING = frontdoor.Disposition(status=frontdoor.PENDING, outcome="", cost=0, cost_known=False)
+
+
+# The pass (services/refill_followups.RefillFollowUps), over a store, a front
+# door and a clock of its own.
 
 
 class World:
-    """The store the pass reads, its clock, and the charges it asks for."""
+    """The store and front door the pass reads, its clock, and the charges
+    it asks for."""
 
     def __init__(self) -> None:
         self.clock = 1_000.0
         self.accounts: dict[str, CreditAccount] = {WORKSPACE: _account()}
         self.authorizations: dict[str, GatewayAuthorization] = {}
-        self.balances: dict[str, tuple[int, int]] = {WORKSPACE: (2_000_000, 0)}
+        # A leased authorization's disposition by envelope (pending when
+        # absent); an exception is raised.
+        self.dispositions: dict[str, Any] = {}
+        self.served = True
         self.reads: list[tuple[str, str]] = []
         self.charges: list[tuple[str, str | None]] = []
         # "account", "authorization", or "account:<workspace>".
         self.failing: set[str] = set()
-        self.outcome = auto_refill.AutoRefillOutcome(fired=True, reason="charged")
-        self.during_charge: Any = None
+        self.outcome = CHARGED
+        # A check's answer by its key, ahead of outcome; an exception is raised.
+        self.answers: dict[str, Any] = {}
         self.during_read: Any = None
+        self.during_account: Any = None
         self.follow_ups = RefillFollowUps(clock=lambda: self.clock)
         self.follow_ups.enable()
 
     def get_credit_account(self, workspace_id: str) -> CreditAccount | None:
         self.reads.append(("account", workspace_id))
+        if self.during_account is not None:
+            self.during_account()
         if "account" in self.failing or f"account:{workspace_id}" in self.failing:
             raise RuntimeError("store unavailable")
         return self.accounts.get(workspace_id)
@@ -132,15 +161,22 @@ class World:
             raise RuntimeError("store unavailable")
         return self.authorizations.get(authorization_id)
 
-    def balance(self, workspace_id: str, *, store: Any = None) -> tuple[int, int] | None:
-        self.reads.append(("balance", workspace_id))
-        return self.balances.get(workspace_id)
+    def disposition(self, *, envelope: str) -> frontdoor.Disposition:
+        self.reads.append(("disposition", envelope))
+        answer = self.dispositions.get(envelope, PENDING)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def front_door(self, _settings: Any) -> World | None:
+        return self if self.served else None
 
     def charge(self, workspace_id: str, *, settings: Any, idempotency_key: str | None = None) -> Any:
         self.charges.append((workspace_id, idempotency_key))
-        if self.during_charge is not None:
-            self.during_charge()
-        return self.outcome
+        answer = self.answers.get(idempotency_key or "", self.outcome)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
     def run(self, *, errors: int = 0) -> refill_followups.PassResult:
         """One pass; it must count exactly ``errors`` failures, so a fault the
@@ -152,108 +188,328 @@ class World:
     def count(self, kind: str, key: str) -> int:
         return self.reads.count((kind, key))
 
-    def booked(self, workspace_id: str = WORKSPACE) -> str | None:
+    def booked(self, workspace_id: str = WORKSPACE) -> list[str]:
         followed = self.follow_ups._work.get(workspace_id)
-        return None if followed is None else followed.booked
+        return [] if followed is None else list(followed.booked)
 
     def unbooked(self, workspace_id: str = WORKSPACE) -> list[str]:
         followed = self.follow_ups._work.get(workspace_id)
         return [] if followed is None else list(followed.unbooked)
+
+    def keys(self) -> list[str | None]:
+        return [key for _workspace, key in self.charges]
 
 
 @pytest.fixture
 def world(monkeypatch: pytest.MonkeyPatch) -> World:
     state = World()
     monkeypatch.setattr(storage, "STORE", state)
-    monkeypatch.setattr(typed_balance, "refill_balance", state.balance)
     monkeypatch.setattr(auto_refill, "maybe_charge_after_settle", state.charge)
+    monkeypatch.setattr(gateway, "_fastpath_front_door", state.front_door)
+    # The settle path's notes reach this world's follow-ups.
+    monkeypatch.setattr(refill_followups, "FOLLOW_UPS", state.follow_ups)
     return state
 
 
 def test_a_note_does_nothing_where_no_pass_runs() -> None:
     follow_ups = RefillFollowUps()
-    follow_ups.note(WORKSPACE, "auth-refill", booked=True)
-    follow_ups.note(WORKSPACE, "auth-other", booked=False)
-    follow_ups.note_booked("auth-third")
-    assert follow_ups.pending() == 0
+    follow_ups.note(WORKSPACE, "auth-refill")
+    follow_ups.note_unplaced("auth-refill")
+    assert follow_ups.pending() == 0 and follow_ups._work == {} and follow_ups._unplaced == {}
 
 
-def test_a_booked_settle_below_the_threshold_with_its_headroom_charges(
+def test_a_settle_is_checked_once_its_authorization_reads_settled(
     world: World, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    # 2 available and 3 held: 5 is below 10 even with the headroom counted.
-    world.balances[WORKSPACE] = (2_000_000, 3_000_000)
-    world.follow_ups.note(WORKSPACE, "auth-refill", booked=True)
+    world.authorizations["auth-refill"] = _charged()
+    world.follow_ups.note(WORKSPACE, "auth-refill")
+    # Nothing is read before the first wait.
+    assert world.run().reads_used == 0 and world.reads == []
+    world.clock += FIRST_POLL
     with caplog.at_level(logging.INFO):
         result = world.run()
+    assert world.reads == [("account", WORKSPACE), ("authorization", "auth-refill")]
     assert world.charges == [(WORKSPACE, _key("auth-refill"))]
-    assert (result.checks, result.charges, result.rechecks) == (1, 1, 0)
-    assert world.follow_ups.pending() == 0
+    assert (result.reads_used, result.checks, result.charges) == (SETTING_READS + AUTHORIZATION_READS + CHECK_READS, 1, 1)
+    assert world.follow_ups.pending() == 0 and world.follow_ups._work == {}
     assert "auto_refill.follow_up_checked authorization_id=auth-refill reason=charged" in caplog.text
 
 
-def test_a_booked_settle_at_the_threshold_with_no_headroom_is_done(world: World) -> None:
-    """Not below the threshold even with every lease's headroom counted as
-    spent: no charge a lease decided can take it below."""
-    world.balances[WORKSPACE] = (THRESHOLD, 5_000_000)
-    world.follow_ups.note(WORKSPACE, "auth-refill", booked=True)
-    assert world.run().rechecks == 0
-    assert world.charges == []
-    assert world.follow_ups.pending() == 0
-
-
-@pytest.mark.parametrize(("settled_balance", "charged"), [
-    # The auditor books the decided charge: the headroom shrinks by it.
-    ((5_000_000, 3_000_000), True),
-    # The lease returns its headroom: what was reserved is available again.
-    ((13_000_000, 0), False),
-])
-def test_between_the_two_balances_the_workspace_is_checked_again_until_one_holds(
-    world: World, settled_balance: tuple[int, int], charged: bool,
-) -> None:
-    world.balances[WORKSPACE] = (5_000_000, 8_000_000)
-    world.follow_ups.note(WORKSPACE, "auth-refill", booked=True)
-    assert world.run().rechecks == 1
-    assert world.charges == [] and world.booked() == "auth-refill"
-    # Not again before its time.
-    world.clock += RECHECK_SECONDS[0] - 0.5
-    assert world.run().checks == 0
-    world.clock += 0.5
-    assert world.run().rechecks == 1
-    # The next wait is longer.
-    world.clock += RECHECK_SECONDS[1] - 0.5
-    assert world.run().checks == 0
-    world.balances[WORKSPACE] = settled_balance
-    world.clock += 0.5
-    world.run()
-    assert world.charges == ([(WORKSPACE, _key("auth-refill"))] if charged else [])
-    assert world.follow_ups.pending() == 0
-
-
-def test_a_charge_answered_retryable_is_made_again_a_few_times(world: World) -> None:
-    world.outcome = auto_refill.AutoRefillOutcome(fired=False, reason="pending", retryable=True)
-    world.follow_ups.note(WORKSPACE, "auth-refill", booked=True)
-    for wait in (0.0, *RECHECK_SECONDS[:RETRYABLE_RECHECKS]):
-        world.clock += wait
+def test_a_settle_not_yet_settled_is_read_on_its_backoff(world: World) -> None:
+    world.authorizations["auth-refill"] = _authorization(settled=False)
+    world.follow_ups.note(WORKSPACE, "auth-refill")
+    for wait in (*UNBOOKED_POLL_SECONDS, UNBOOKED_POLL_SECONDS[-1]):
+        reads = world.count("authorization", "auth-refill")
+        world.clock += wait - 1
         world.run()
-    assert len(world.charges) == RETRYABLE_RECHECKS + 1
-    assert world.follow_ups.pending() == 0
-
-
-def test_a_charge_answered_final_is_not_made_again(world: World) -> None:
-    world.outcome = auto_refill.AutoRefillOutcome(fired=False, reason="stripe_error:card_declined")
-    world.follow_ups.note(WORKSPACE, "auth-refill", booked=True)
+        assert world.count("authorization", "auth-refill") == reads
+        world.clock += 1
+        world.run()
+        assert world.count("authorization", "auth-refill") == reads + 1
+    assert world.charges == [] and world.unbooked() == ["auth-refill"]
+    world.authorizations["auth-refill"] = _charged()
+    world.clock += UNBOOKED_POLL_SECONDS[-1]
     world.run()
-    world.clock += 60
-    world.run()
-    assert len(world.charges) == 1
+    assert world.keys() == [_key("auth-refill")]
 
 
-def test_an_amount_of_one_microdollar_is_auto_refill_on(world: World) -> None:
-    world.accounts[WORKSPACE] = _account(amount=1)
-    world.follow_ups.note(WORKSPACE, "auth-refill", booked=True)
+@pytest.mark.parametrize("waiting", ["unsettled", "pending", "unread"])
+def test_a_settle_never_booked_stops_waiting(world: World, caplog: pytest.LogCaptureFixture, waiting: str) -> None:
+    for authorization_id in ("auth-refill", "auth-younger"):
+        if waiting == "unsettled":
+            world.authorizations[authorization_id] = _authorization(id=authorization_id, settled=False)
+        else:
+            world.authorizations[authorization_id] = _leased_charged(authorization_id)
+    world.failing = {"authorization"} if waiting == "unread" else set()
+    world.follow_ups.note(WORKSPACE, "auth-refill")
+    world.clock += 1
+    world.follow_ups.note(WORKSPACE, "auth-younger")
+    # Four hours after the first note, to the second: the younger stays.
+    world.clock = 1_000.0 + UNBOOKED_GIVE_UP_SECONDS
+    with caplog.at_level(logging.WARNING):
+        assert world.run(errors=2 if waiting == "unread" else 0).dropped == 1
+    assert world.unbooked() == ["auth-younger"] and world.charges == []
+    assert "auto_refill.follow_up_gave_up authorization_id=auth-refill" in caplog.text
+
+
+@pytest.mark.parametrize("authorization", [
+    None,
+    _authorization(settled=True, finalization_outcome="refunded", finalized_cost_microdollars=306),
+    _authorization(settled=True, finalization_outcome="settled", finalized_cost_microdollars=0),
+    _authorization(settled=True, finalization_outcome="settled", finalized_cost_microdollars=None),
+    _authorization(settled=True, finalization_outcome="refunded", fastpath_envelope="env-auth-refill"),
+])
+def test_a_settle_that_ended_uncharged_is_dropped(world: World, authorization: Any) -> None:
+    if authorization is not None:
+        world.authorizations["auth-refill"] = authorization
+    world.follow_ups.note(WORKSPACE, "auth-refill")
+    world.clock += FIRST_POLL
+    assert world.run().dropped == 1
+    assert world.charges == [] and world.follow_ups.pending() == 0
+    assert ("disposition", "env-auth-refill") not in world.reads
+
+
+@pytest.mark.parametrize(("authorization", "uncharged"), [
+    (_authorization(settled=False, finalization_outcome="refunded"), False),
+    (_authorization(settled=True, finalization_outcome="refunded", finalized_cost_microdollars=306), True),
+    (_authorization(settled=True, finalization_outcome="settled", finalized_cost_microdollars=0), True),
+    (_authorization(settled=True, finalization_outcome="settled", finalized_cost_microdollars=1), False),
+])
+def test_settled_without_charge(authorization: GatewayAuthorization, uncharged: bool) -> None:
+    assert refill_followups.settled_without_charge(authorization) is uncharged
+
+
+# A leased settle: its booking is the auditor's.
+
+
+def test_a_leased_settle_is_checked_only_once_its_auditor_has_booked_it(world: World) -> None:
+    """Round 4: the lease's owner may decide a charge past what the lease
+    holds and store that shortfall after it answers, so the authorization
+    reads settled while nothing on the credit rows bounds the charge. No
+    check is made until the disposition says the auditor stored the
+    winner."""
+    world.authorizations["auth-refill"] = _leased_charged()
+    world.follow_ups.note(WORKSPACE, "auth-refill")
+    world.clock += FIRST_POLL
+    result = world.run()
+    assert result.reads_used == SETTING_READS + AUTHORIZATION_READS + DISPOSITION_READS
+    assert world.count("disposition", "env-auth-refill") == 1
+    assert world.charges == [] and world.unbooked() == ["auth-refill"]
+    world.dispositions["env-auth-refill"] = _disposition("settled")
+    world.clock += UNBOOKED_POLL_SECONDS[1]
     world.run()
     assert world.charges == [(WORKSPACE, _key("auth-refill"))]
+    assert world.follow_ups.pending() == 0
+
+
+@pytest.mark.parametrize(("answer", "verdict"), [
+    (_disposition("settled"), "booked"),
+    (_disposition("reaped_snapshot"), "booked"),
+    (_disposition("refunded", cost=0), "dropped"),
+    (_disposition("released", cost=0), "dropped"),
+    (PENDING, "waits"),
+    (_disposition("settled", status="failed"), "waits"),
+    (_disposition("settled", status="invalid"), "waits"),
+])
+def test_a_leased_settle_by_its_disposition(world: World, answer: frontdoor.Disposition, verdict: str) -> None:
+    world.authorizations["auth-refill"] = _leased_charged()
+    world.dispositions["env-auth-refill"] = answer
+    world.follow_ups.note(WORKSPACE, "auth-refill")
+    world.clock += FIRST_POLL
+    result = world.run()
+    assert world.keys() == ([_key("auth-refill")] if verdict == "booked" else [])
+    assert result.dropped == (verdict == "dropped")
+    assert world.unbooked() == (["auth-refill"] if verdict == "waits" else [])
+
+
+@pytest.mark.parametrize("served", [True, False])
+def test_a_leased_settle_whose_disposition_is_unanswered_waits(
+    world: World, caplog: pytest.LogCaptureFixture, served: bool,
+) -> None:
+    world.served = served
+    world.authorizations["auth-refill"] = _leased_charged()
+    world.dispositions["env-auth-refill"] = frontdoor.FrontDoorUnavailable("/v1/disposition")
+    world.follow_ups.note(WORKSPACE, "auth-refill")
+    world.clock += FIRST_POLL
+    with caplog.at_level(logging.WARNING):
+        world.run(errors=1)
+    why = "/v1/disposition" if served else "no front door"
+    assert f"auto_refill.follow_up_disposition_unread authorization_id=auth-refill why={why}" in caplog.text
+    assert world.unbooked() == ["auth-refill"] and world.charges == []
+    world.served = True
+    world.dispositions["env-auth-refill"] = _disposition()
+    world.clock += UNBOOKED_POLL_SECONDS[1]
+    world.run()
+    assert world.keys() == [_key("auth-refill")]
+
+
+def test_a_leased_settle_left_to_the_drain_is_checked_once_booked(world: World) -> None:
+    """Round 4: a leased settle the front door did not decide (recorded,
+    records failed, a drain holding the row) is noted by the request and
+    waits for the drain, then for the auditor."""
+    world.authorizations["auth-refill"] = _authorization(settled=False, fastpath_envelope="env-auth-refill")
+    world.follow_ups.note(WORKSPACE, "auth-refill")
+    world.clock += FIRST_POLL
+    world.run()
+    assert world.count("disposition", "env-auth-refill") == 0
+    world.authorizations["auth-refill"] = _leased_charged()
+    world.clock += UNBOOKED_POLL_SECONDS[1]
+    world.run()
+    assert world.count("disposition", "env-auth-refill") == 1 and world.charges == []
+    world.dispositions["env-auth-refill"] = _disposition()
+    world.clock += UNBOOKED_POLL_SECONDS[2]
+    world.run()
+    assert world.keys() == [_key("auth-refill")]
+
+
+def test_a_leased_winner_the_drain_resolved_as_a_refund_is_not_charged(world: World) -> None:
+    """Round 4: the drain resolves a leased settle whose lease decided a
+    refund. The row's amount is what was asked; the pass reads what was
+    decided."""
+    row = SettleOutboxRow(
+        authorization_id="auth-refill", intent_kind="settle", settle_origin="typed", actual_cost_micro=306,
+        selected_usage_type="Credits", workspace_id=WORKSPACE,
+    )
+    drain_mod._note_refill(row)
+    world.authorizations["auth-refill"] = _authorization(
+        settled=True, finalization_outcome="refunded", finalized_cost_microdollars=0, fastpath_envelope="env-auth-refill",
+    )
+    world.clock += FIRST_POLL
+    assert world.run().dropped == 1
+    assert world.charges == [] and world.follow_ups.pending() == 0
+
+
+# The check.
+
+
+def test_one_check_answers_for_every_settle_booked_before_it(world: World) -> None:
+    for authorization_id in ("auth-a", "auth-b"):
+        world.authorizations[authorization_id] = _charged(authorization_id)
+        world.follow_ups.note(WORKSPACE, authorization_id)
+    world.clock += FIRST_POLL
+    result = world.run()
+    assert world.keys() == [_key("auth-b")] and result.checks == 1
+    assert world.follow_ups.pending() == 0
+
+
+def test_a_settle_noted_twice_does_not_spend_a_newer_settles_check(world: World) -> None:
+    """Round 4: auth-old was checked and charged. auth-new is booked; then a
+    duplicate answer for auth-old notes it again, and it is found booked
+    after auth-new. Its key is spent: only it is dropped, and auth-new is
+    checked next."""
+    for authorization_id in ("auth-old", "auth-new"):
+        world.authorizations[authorization_id] = _charged(authorization_id)
+    world.follow_ups.note(WORKSPACE, "auth-old")
+    world.clock += FIRST_POLL
+    world.run()
+    assert world.keys() == [_key("auth-old")]
+    world.answers[_key("auth-old")] = SPENT
+    world.follow_ups.note(WORKSPACE, "auth-new")
+    world.clock += 1
+    world.follow_ups.note(WORKSPACE, "auth-old")
+    world.clock += FIRST_POLL
+    world.run()
+    assert world.keys() == [_key("auth-old"), _key("auth-old")]
+    assert world.booked() == ["auth-new"]
+    world.run()
+    assert world.keys()[-1] == _key("auth-new") and world.follow_ups.pending() == 0
+
+
+def test_a_retryable_charge_is_made_again_past_the_claims_own_waits(
+    world: World, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The claim refuses a new charge for five minutes after a failure or a
+    send not yet answered, and thirty after an accepted one
+    (refill_claim.decide_claim): the retries outlast both."""
+    world.outcome = RETRYABLE
+    world.authorizations["auth-refill"] = _charged()
+    world.follow_ups.note(WORKSPACE, "auth-refill")
+    world.clock += FIRST_POLL
+    world.run()
+    checked_at = [world.clock]
+    for wait in CHARGE_RETRY_SECONDS:
+        world.clock += wait - 1
+        world.run()
+        assert len(world.charges) == len(checked_at)
+        world.clock += 1
+        with caplog.at_level(logging.WARNING):
+            result = world.run()
+        checked_at.append(world.clock)
+        assert len(world.charges) == len(checked_at)
+        assert result.retries == (len(checked_at) <= len(CHARGE_RETRY_SECONDS))
+    # The last retry answered retryable too: it stops.
+    assert world.booked() == [] and world.follow_ups.pending() == 0
+    assert f"auto_refill.follow_up_retries_exhausted workspace={WORKSPACE} authorization_id=auth-refill" in caplog.text
+    assert checked_at[-1] - checked_at[0] == sum(CHARGE_RETRY_SECONDS) > 30 * 60
+    world.clock += 3600
+    world.run()
+    assert len(world.charges) == len(CHARGE_RETRY_SECONDS) + 1
+
+
+def test_a_settle_booked_while_a_retry_waits_is_checked_at_the_retry(world: World) -> None:
+    world.answers[_key("auth-a")] = RETRYABLE
+    for authorization_id in ("auth-a", "auth-b"):
+        world.authorizations[authorization_id] = _charged(authorization_id)
+    world.follow_ups.note(WORKSPACE, "auth-a")
+    world.clock += FIRST_POLL
+    world.run()
+    world.follow_ups.note(WORKSPACE, "auth-b")
+    world.clock += FIRST_POLL
+    world.run()
+    assert world.booked() == ["auth-a", "auth-b"] and world.keys() == [_key("auth-a")]
+    world.clock += CHARGE_RETRY_SECONDS[0] - FIRST_POLL
+    world.run()
+    assert world.keys() == [_key("auth-a"), _key("auth-b")] and world.follow_ups.pending() == 0
+
+
+@pytest.mark.parametrize("reason", ["above_threshold", "no_payment_method", "disabled", "stripe_error:card_declined"])
+def test_a_check_answered_final_clears_its_workspace(world: World, reason: str) -> None:
+    world.outcome = auto_refill.AutoRefillOutcome(fired=False, reason=reason)
+    world.authorizations["auth-refill"] = _charged()
+    world.follow_ups.note(WORKSPACE, "auth-refill")
+    world.clock += FIRST_POLL
+    assert world.run().charges == 0
+    world.clock += 3600
+    world.run()
+    assert world.keys() == [_key("auth-refill")] and world.follow_ups.pending() == 0
+
+
+def test_a_failed_check_is_made_again_as_a_retryable_one(world: World, caplog: pytest.LogCaptureFixture) -> None:
+    world.answers[_key("auth-refill")] = RuntimeError("store unavailable")
+    world.authorizations["auth-refill"] = _charged()
+    world.follow_ups.note(WORKSPACE, "auth-refill")
+    world.clock += FIRST_POLL
+    with caplog.at_level(logging.WARNING):
+        assert world.run(errors=1).retries == 1
+    assert f"auto_refill.follow_up_check_failed workspace={WORKSPACE} error=RuntimeError" in caplog.text
+    assert world.booked() == ["auth-refill"]
+    del world.answers[_key("auth-refill")]
+    world.clock += CHARGE_RETRY_SECONDS[0]
+    world.run()
+    assert world.keys() == [_key("auth-refill")] * 2 and world.follow_ups.pending() == 0
+
+
+# The setting.
 
 
 @pytest.mark.parametrize("account", [None, _account(enabled=False), _account(amount=0)])
@@ -262,40 +518,99 @@ def test_auto_refill_off_at_a_read_after_the_note_drops_its_settles(world: World
         del world.accounts[WORKSPACE]
     else:
         world.accounts[WORKSPACE] = account
-    world.follow_ups.note(WORKSPACE, "auth-refill", booked=True)
-    world.follow_ups.note(WORKSPACE, "auth-accepted", booked=False)
-    result = world.run()
-    assert result.dropped == 2 and world.follow_ups.pending() == 0
-    # No authorization, balance or charge for a workspace with it off.
-    assert world.reads == [("account", WORKSPACE)] and world.charges == []
+    world.authorizations["auth-refill"] = _charged()
+    world.follow_ups.note(WORKSPACE, "auth-refill")
+    world.clock += FIRST_POLL
+    assert world.run().dropped == 1
+    assert world.charges == [] and world.follow_ups.pending() == 0
+    assert ("authorization", "auth-refill") not in world.reads
 
 
-def test_a_settle_noted_after_a_read_that_found_it_off_waits_for_the_next_read(world: World) -> None:
+def test_an_amount_of_one_microdollar_is_auto_refill_on(world: World) -> None:
+    world.accounts[WORKSPACE] = _account(amount=1)
+    world.authorizations["auth-refill"] = _charged()
+    world.follow_ups.note(WORKSPACE, "auth-refill")
+    world.clock += FIRST_POLL
+    world.run()
+    assert world.keys() == [_key("auth-refill")]
+
+
+def test_auto_refill_off_drops_booked_settles_and_their_retry(world: World) -> None:
+    """A settle noted while the setting is read waits for the next read."""
+    world.outcome = RETRYABLE
+    world.authorizations["auth-refill"] = _charged()
+    world.follow_ups.note(WORKSPACE, "auth-refill")
+    world.clock += FIRST_POLL
+    world.run()
+    assert world.booked() == ["auth-refill"]
     world.accounts[WORKSPACE] = _account(enabled=False)
-    world.follow_ups.note(WORKSPACE, "auth-early", booked=True)
+    world.follow_ups.setting_changed(WORKSPACE)
+
+    def noted_during_the_read() -> None:
+        world.during_account = None
+        world.clock += 1
+        world.follow_ups.note(WORKSPACE, "auth-later")
+
+    world.during_account = noted_during_the_read
+    world.clock += CHARGE_RETRY_SECONDS[0]
+    assert world.run().dropped == 1
+    followed = world.follow_ups._work[WORKSPACE]
+    assert (followed.booked, followed.retry_at, followed.retries) == ({}, None, 0)
+    assert world.unbooked() == ["auth-later"] and len(world.charges) == 1
+
+
+def test_auto_refill_off_drops_a_waiting_settle_noted_at_the_reads_own_time(world: World) -> None:
+    world.accounts[WORKSPACE] = _account(enabled=False)
+    world.follow_ups.note(WORKSPACE, "auth-due")
+    world.clock += FIRST_POLL
+    world.follow_ups.note(WORKSPACE, "auth-now")
+    assert world.run().dropped == 2 and world.follow_ups.pending() == 0
+
+
+def test_auto_refill_off_drops_a_booked_settle_noted_at_the_reads_own_time(
+    world: World, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Placed, found booked and its check too big for the pass, all at one
+    clock reading; the setting then read off at that reading drops it."""
+    monkeypatch.setattr(refill_followups, "READS_PER_PASS", 2 * AUTHORIZATION_READS + SETTING_READS)
+    world.authorizations["auth-refill"] = _charged()
+    world.follow_ups.note_unplaced("auth-refill")
     world.run()
-    # Turned on in another process; this one's read is half a minute old.
-    world.accounts[WORKSPACE] = _account()
-    world.clock += 1
-    world.follow_ups.note(WORKSPACE, "auth-refill", booked=True)
-    world.run()
-    assert world.booked() == "auth-refill" and world.charges == []
-    assert world.reads == [("account", WORKSPACE)]
-    world.clock += SETTING_TTL_SECONDS
-    world.run()
-    assert world.charges == [(WORKSPACE, _key("auth-refill"))]
+    assert world.booked() == ["auth-refill"] and world.charges == []
+    world.accounts[WORKSPACE] = _account(enabled=False)
+    world.follow_ups.setting_changed(WORKSPACE)
+    assert world.run().dropped == 1
+    assert world.follow_ups.pending() == 0 and world.charges == []
 
 
 def test_a_setting_saved_here_is_read_again_at_once(world: World) -> None:
     world.accounts[WORKSPACE] = _account(enabled=False)
-    world.follow_ups.note(WORKSPACE, "auth-first", booked=True)
-    world.run()
+    world.follow_ups.note(WORKSPACE, "auth-first")
+    world.clock += FIRST_POLL
+    assert world.run().dropped == 1
     world.accounts[WORKSPACE] = _account()
+    world.authorizations["auth-refill"] = _charged()
     world.clock += 1
-    world.follow_ups.note(WORKSPACE, "auth-refill", booked=True)
+    world.follow_ups.note(WORKSPACE, "auth-refill")
     world.follow_ups.setting_changed(WORKSPACE)
+    world.clock += FIRST_POLL
     world.run()
-    assert world.charges == [(WORKSPACE, _key("auth-refill"))]
+    assert world.keys() == [_key("auth-refill")] and world.count("account", WORKSPACE) == 2
+
+
+def test_a_setting_read_is_trusted_for_exactly_its_ttl(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(refill_followups, "UNBOOKED_POLL_SECONDS", (1.0,))
+    world.authorizations["auth-refill"] = _authorization(settled=False)
+    world.follow_ups.note(WORKSPACE, "auth-refill")
+    world.clock += 1
+    world.run()
+    read_at = world.clock
+    world.clock = read_at + SETTING_TTL_SECONDS - 1
+    world.run()
+    assert world.count("account", WORKSPACE) == 1
+    world.clock = read_at + SETTING_TTL_SECONDS
+    world.run()
+    assert world.count("account", WORKSPACE) == 2
 
 
 def test_the_console_save_tells_this_processes_follow_ups() -> None:
@@ -321,172 +636,222 @@ def test_the_console_save_tells_this_processes_follow_ups() -> None:
     assert set(follow_ups._settings) == {"ws-other"}
 
 
-def test_an_accepted_settle_waits_for_its_booking(world: World) -> None:
-    world.authorizations["auth-refill"] = _authorization(settled=False)
-    world.follow_ups.note(WORKSPACE, "auth-refill", booked=False)
-    # Not read before its first wait.
-    world.run()
-    assert ("authorization", "auth-refill") not in world.reads
-    for wait in UNBOOKED_POLL_SECONDS[:3]:
-        world.clock += wait
-        world.run()
-    assert world.reads.count(("authorization", "auth-refill")) == 3
-    assert world.unbooked() == ["auth-refill"] and world.charges == []
-    world.authorizations["auth-refill"] = _charged()
-    world.clock += UNBOOKED_POLL_SECONDS[3]
-    world.run()
-    assert world.charges == [(WORKSPACE, _key("auth-refill"))]
-    assert world.follow_ups.pending() == 0
+# The budget.
 
 
-@pytest.mark.parametrize("authorization", [
-    None,
-    _authorization(settled=True, finalization_outcome="refunded", finalized_cost_microdollars=0),
-    # A refund with no cost recorded is still a refund.
-    _authorization(settled=True, finalization_outcome="refunded"),
-    # A closed lease's reap with no heartbeat is recorded as settled at no cost.
-    _authorization(settled=True, finalization_outcome="settled", finalized_cost_microdollars=0),
+@pytest.mark.parametrize(("budget", "checked"), [
+    (SETTING_READS + AUTHORIZATION_READS + CHECK_READS, True),
+    (SETTING_READS + AUTHORIZATION_READS + CHECK_READS - 1, False),
 ])
-def test_an_accepted_settle_that_ended_uncharged_is_dropped(world: World, authorization: Any) -> None:
-    if authorization is not None:
-        world.authorizations["auth-refill"] = authorization
-    world.follow_ups.note(WORKSPACE, "auth-refill", booked=False)
-    world.clock += UNBOOKED_POLL_SECONDS[0]
-    assert world.run().dropped == 1
-    assert world.charges == [] and world.follow_ups.pending() == 0
+def test_a_check_is_made_only_if_its_reads_fit(
+    world: World, monkeypatch: pytest.MonkeyPatch, budget: int, checked: bool,
+) -> None:
+    monkeypatch.setattr(refill_followups, "READS_PER_PASS", budget)
+    world.authorizations["auth-refill"] = _charged()
+    world.follow_ups.note(WORKSPACE, "auth-refill")
+    world.clock += FIRST_POLL
+    first = world.run()
+    assert first.reads_used == (budget if checked else SETTING_READS + AUTHORIZATION_READS)
+    assert first.checks == checked and world.booked() == ([] if checked else ["auth-refill"])
+    if not checked:
+        # The setting is fresh: the check alone.
+        assert world.run().reads_used == CHECK_READS
+    assert world.keys() == [_key("auth-refill")]
 
 
-def test_an_accepted_settle_never_booked_stops_waiting(world: World, caplog: pytest.LogCaptureFixture) -> None:
-    world.authorizations["auth-refill"] = _authorization(settled=False)
-    world.follow_ups.note(WORKSPACE, "auth-refill", booked=False)
-    world.authorizations["auth-younger"] = _authorization(id="auth-younger", settled=False)
-    world.clock += 1
-    world.follow_ups.note(WORKSPACE, "auth-younger", booked=False)
-    # Four hours after the first note, to the second: the younger stays.
-    world.clock = 1_000.0 + UNBOOKED_GIVE_UP_SECONDS
-    with caplog.at_level(logging.WARNING):
-        assert world.run().dropped == 1
-    assert world.unbooked() == ["auth-younger"]
-    assert "auto_refill.follow_up_gave_up authorization_id=auth-refill" in caplog.text
-
-
-def test_the_latest_booked_settle_is_the_checks_key(world: World) -> None:
-    world.authorizations["auth-old"] = _charged("auth-old")
-    world.follow_ups.note(WORKSPACE, "auth-old", booked=False)
-    world.clock += 1
-    world.follow_ups.note(WORKSPACE, "auth-new", booked=True)
-    world.clock += UNBOOKED_POLL_SECONDS[0]
+@pytest.mark.parametrize(("budget", "asked"), [
+    (SETTING_READS + AUTHORIZATION_READS + DISPOSITION_READS, True),
+    (SETTING_READS + AUTHORIZATION_READS + DISPOSITION_READS - 1, False),
+])
+def test_a_disposition_is_asked_only_if_its_reads_fit(
+    world: World, monkeypatch: pytest.MonkeyPatch, budget: int, asked: bool,
+) -> None:
+    monkeypatch.setattr(refill_followups, "READS_PER_PASS", budget)
+    world.authorizations["auth-refill"] = _leased_charged()
+    world.dispositions["env-auth-refill"] = _disposition()
+    world.follow_ups.note(WORKSPACE, "auth-refill")
+    world.clock += FIRST_POLL
     world.run()
-    assert world.charges == [(WORKSPACE, _key("auth-new"))]
+    assert world.count("disposition", "env-auth-refill") == asked
+    assert world.booked() == (["auth-refill"] if asked else [])
+    if not asked:
+        # Still due: the next pass asks it.
+        assert world.unbooked() == ["auth-refill"]
+        world.run()
+        assert world.booked() == ["auth-refill"]
 
 
-def test_a_settle_booked_during_a_check_is_checked_next(world: World) -> None:
-    world.balances[WORKSPACE] = (5_000_000, 8_000_000)
-    world.follow_ups.note(WORKSPACE, "auth-first", booked=True)
-    world.run()
-    world.balances[WORKSPACE] = (2_000_000, 0)
-    world.outcome = auto_refill.AutoRefillOutcome(fired=False, reason="pending", retryable=True)
-    world.during_charge = lambda: world.follow_ups.note(WORKSPACE, "auth-second", booked=True)
-    world.clock += RECHECK_SECONDS[0]
-    world.run()
-    assert world.booked() == "auth-second"
-    world.during_charge = None
-    world.run()
-    assert world.charges == [(WORKSPACE, _key("auth-first")), (WORKSPACE, _key("auth-second"))]
-
-
-def test_a_pass_reads_a_bounded_amount_and_serves_every_workspace(
+def test_a_step_that_does_not_fit_ends_the_pass_with_its_workspace_first(
     world: World, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(refill_followups, "READS_PER_PASS", 3)
-    for n in range(4):
-        workspace_id = f"ws-{n}"
-        world.accounts[workspace_id] = _account(workspace_id=workspace_id)
-        world.balances[workspace_id] = (THRESHOLD, 0)
-        world.follow_ups.note(workspace_id, f"auth-{n}", booked=True)
-    # Each workspace is a setting read, then an account and a balance read.
-    first = world.run()
-    assert first.reads == 3 and first.checks == 1
+    monkeypatch.setattr(refill_followups, "READS_PER_PASS", SETTING_READS + AUTHORIZATION_READS)
+    world.authorizations["auth-refill"] = _charged()
+    world.authorizations["auth-other"] = _charged("auth-other", workspace_id="ws-other")
+    world.accounts["ws-other"] = _account(workspace_id="ws-other")
+    world.follow_ups.note(WORKSPACE, "auth-refill")
+    world.follow_ups.note("ws-other", "auth-other")
+    world.clock += FIRST_POLL
+    world.run()
+    # Booked, its check too big for the pass; ws-other never reached.
+    assert world.booked() == ["auth-refill"]
     world.run()
     world.run()
+    assert not [read for read in world.reads if read[1] in ("ws-other", "auth-other")]
+    assert list(world.follow_ups._work) == [WORKSPACE, "ws-other"]
+    monkeypatch.setattr(refill_followups, "READS_PER_PASS", 200)
     world.run()
-    assert world.follow_ups.pending() == 0 and world.follow_ups._work == {}
-    assert sorted({w for kind, w in world.reads if kind == "balance"}) == ["ws-0", "ws-1", "ws-2", "ws-3"]
+    assert world.keys() == [_key("auth-refill"), _key("auth-other")]
 
 
 def test_a_workspace_served_waits_behind_the_others(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     """One whose reads fail every pass does not starve the rest."""
-    monkeypatch.setattr(refill_followups, "READS_PER_PASS", 1)
+    monkeypatch.setattr(refill_followups, "READS_PER_PASS", CHECK_READS)
     world.failing = {"account:ws-stuck"}
-    world.follow_ups.note("ws-stuck", "auth-stuck", booked=True)
-    world.follow_ups.note(WORKSPACE, "auth-refill", booked=True)
+    world.authorizations["auth-refill"] = _charged()
+    world.follow_ups.note("ws-stuck", "auth-stuck")
+    world.follow_ups.note(WORKSPACE, "auth-refill")
+    world.clock += FIRST_POLL
     world.run(errors=1)
-    assert ("balance", WORKSPACE) not in world.reads
+    assert world.booked() == ["auth-refill"] and world.charges == []
     world.run()
-    assert world.charges == [(WORKSPACE, _key("auth-refill"))]
-    assert world.booked("ws-stuck") == "auth-stuck"
+    assert world.keys() == [_key("auth-refill")]
+    assert world.unbooked("ws-stuck") == ["auth-stuck"]
+
+
+def test_a_pass_places_unplaced_settles_within_its_reads(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(refill_followups, "READS_PER_PASS", AUTHORIZATION_READS)
+    for authorization_id in ("auth-a", "auth-b"):
+        world.authorizations[authorization_id] = _charged(authorization_id)
+        world.follow_ups.note_unplaced(authorization_id)
+    world.run()
+    assert world.count("authorization", "auth-a") == 1 and ("authorization", "auth-b") not in world.reads
+    assert set(world.follow_ups._unplaced) == {"auth-b"} and world.unbooked() == ["auth-a"]
+
+
+def test_a_pass_reads_waiting_settles_within_its_reads(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(refill_followups, "READS_PER_PASS", 2)
+    for authorization_id in ("auth-a", "auth-b", "auth-c"):
+        world.authorizations[authorization_id] = _authorization(id=authorization_id, settled=False)
+        world.follow_ups.note(WORKSPACE, authorization_id)
+    world.clock += FIRST_POLL
+    # A setting read, then one settle.
+    assert world.run().reads_used == 2
+    assert [world.count("authorization", a) for a in ("auth-a", "auth-b", "auth-c")] == [1, 0, 0]
+    # The setting is still fresh: two settles.
+    assert world.run().reads_used == 2
+    assert [world.count("authorization", a) for a in ("auth-a", "auth-b", "auth-c")] == [1, 1, 1]
+
+
+# Faults.
 
 
 def test_a_failed_read_is_told_and_its_settle_kept(world: World, caplog: pytest.LogCaptureFixture) -> None:
+    world.authorizations["auth-refill"] = _charged()
+    world.follow_ups.note(WORKSPACE, "auth-refill")
+    world.clock += FIRST_POLL
     with caplog.at_level(logging.WARNING):
         world.failing = {"account"}
-        world.follow_ups.note(WORKSPACE, "auth-refill", booked=True)
         world.run(errors=1)
-        assert "auto_refill.follow_up_setting_unread" in caplog.text and "RuntimeError" in caplog.text
-        assert world.booked() == "auth-refill" and world.charges == []
+        assert f"auto_refill.follow_up_setting_unread workspace={WORKSPACE} error=RuntimeError" in caplog.text
+        assert world.unbooked() == ["auth-refill"] and ("authorization", "auth-refill") not in world.reads
         world.failing = {"authorization"}
-        world.follow_ups.note(WORKSPACE, "auth-accepted", booked=False)
-        world.clock += UNBOOKED_POLL_SECONDS[0]
         world.run(errors=1)
-        assert "auto_refill.follow_up_authorization_unread authorization_id=auth-accepted" in caplog.text
-        assert world.unbooked() == ["auth-accepted"]
-        world.failing = set()
-        world.authorizations["auth-accepted"] = _charged("auth-accepted")
-        world.clock += UNBOOKED_POLL_SECONDS[1]
-        world.run()
-    assert world.unbooked() == [] and ("authorization", "auth-accepted") in world.reads
+        assert "auto_refill.follow_up_authorization_unread authorization_id=auth-refill error=RuntimeError" in caplog.text
+        assert world.unbooked() == ["auth-refill"] and world.charges == []
+    world.failing = set()
+    world.clock += UNBOOKED_POLL_SECONDS[1]
+    world.run()
+    assert world.keys() == [_key("auth-refill")]
 
 
-def test_a_failed_check_is_told_and_its_workspace_kept(
-    world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
-) -> None:
-    def fail(_workspace_id: str, *, store: Any = None) -> Any:
-        raise RuntimeError("store unavailable")
-
-    monkeypatch.setattr(typed_balance, "refill_balance", fail)
-    world.follow_ups.note(WORKSPACE, "auth-refill", booked=True)
+def test_a_failed_step_is_told_and_its_workspace_kept(world: World, caplog: pytest.LogCaptureFixture) -> None:
+    world.authorizations["auth-refill"] = _leased_charged()
+    world.dispositions["env-auth-refill"] = RuntimeError("front door broke")
+    world.follow_ups.note(WORKSPACE, "auth-refill")
+    world.clock += FIRST_POLL
     with caplog.at_level(logging.WARNING):
         world.run(errors=1)
     assert f"auto_refill.follow_up_failed workspace={WORKSPACE} error=RuntimeError" in caplog.text
-    assert world.booked() == "auth-refill"
+    assert world.unbooked() == ["auth-refill"]
+    world.dispositions["env-auth-refill"] = _disposition()
+    world.run()
+    assert world.keys() == [_key("auth-refill")]
 
 
-def test_a_settle_the_drain_booked_is_placed_under_its_workspace(world: World) -> None:
+def test_a_settle_dropped_while_its_authorization_is_read_stays_dropped(world: World) -> None:
+    world.authorizations["auth-refill"] = _charged()
+    world.follow_ups.note(WORKSPACE, "auth-refill")
+    world.follow_ups.note(WORKSPACE, "auth-other")
+    world.during_read = lambda: world.follow_ups._work[WORKSPACE].unbooked.pop("auth-refill", None)
+    world.clock += FIRST_POLL
+    world.run()
+    assert world.booked() == [] and world.charges == []
+
+
+# Settles the drain resolved with no workspace on their row.
+
+
+def test_an_unplaced_settle_is_placed_under_its_workspace(world: World) -> None:
     world.authorizations["auth-refill"] = _charged()
     world.authorizations["auth-refunded"] = _authorization(
         id="auth-refunded", settled=True, finalization_outcome="refunded", finalized_cost_microdollars=0,
     )
     world.authorizations["auth-unsettled"] = _authorization(id="auth-unsettled", settled=False)
     for authorization_id in ("auth-refill", "auth-refunded", "auth-unsettled", "auth-missing"):
-        world.follow_ups.note_booked(authorization_id)
-    assert world.run().dropped == 3
-    assert world.charges == [(WORKSPACE, _key("auth-refill"))]
-    assert world.follow_ups.pending() == 0
+        world.follow_ups.note_unplaced(authorization_id)
+    # Placed, then read for its evidence, in one pass.
+    assert world.run().dropped == 2
+    assert world.keys() == [_key("auth-refill")]
+    assert world.unbooked() == ["auth-unsettled"] and world.follow_ups._unplaced == {}
 
 
-def test_a_settle_the_drain_booked_whose_read_failed_is_placed_later(
-    world: World, caplog: pytest.LogCaptureFixture,
-) -> None:
+def test_an_unplaced_settle_whose_read_failed_is_placed_later(world: World, caplog: pytest.LogCaptureFixture) -> None:
     world.authorizations["auth-refill"] = _charged()
-    world.follow_ups.note_booked("auth-refill")
+    world.follow_ups.note_unplaced("auth-refill")
     world.failing = {"authorization"}
     with caplog.at_level(logging.WARNING):
         world.run(errors=1)
     assert "auto_refill.follow_up_authorization_unread authorization_id=auth-refill error=RuntimeError" in caplog.text
-    assert world.follow_ups.pending() == 1 and world.charges == []
+    assert set(world.follow_ups._unplaced) == {"auth-refill"} and world.charges == []
     world.failing = set()
     world.run()
-    assert world.charges == [(WORKSPACE, _key("auth-refill"))]
+    assert world.keys() == [_key("auth-refill")]
+
+
+def test_an_unplaced_settle_keeps_when_it_was_noted(world: World) -> None:
+    """Auto-refill off at a read after the drain's note drops it."""
+    world.authorizations["auth-refill"] = _charged()
+    world.follow_ups.note_unplaced("auth-refill")
+    world.accounts[WORKSPACE] = _account(enabled=False)
+    world.clock += 1
+    assert world.run().dropped == 1 and world.follow_ups.pending() == 0
+
+
+def test_an_unplaced_settle_noted_twice_is_one_settle(world: World, monkeypatch: pytest.MonkeyPatch,
+                                                      caplog: pytest.LogCaptureFixture) -> None:
+    monkeypatch.setattr(refill_followups, "MAX_WORKSPACES", 1)
+    world.follow_ups.note_unplaced("auth-refill")
+    world.follow_ups.note_unplaced("auth-refill")
+    with caplog.at_level(logging.WARNING):
+        world.run()
+    assert "follow_up_overflow" not in caplog.text
+
+
+def test_an_unplaced_settle_with_no_room_for_its_workspace_is_dropped(
+    world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(refill_followups, "MAX_WORKSPACES", 1)
+    world.follow_ups.note("ws-other", "auth-other")
+    world.authorizations["auth-refill"] = _charged()
+    world.follow_ups.note_unplaced("auth-refill")
+    with caplog.at_level(logging.WARNING):
+        world.run()
+    assert WORKSPACE not in world.follow_ups._work and world.follow_ups._unplaced == {}
+    assert world.count("account", WORKSPACE) == 0 and world.charges == []
+    assert "auto_refill.follow_up_overflow dropped=1" in caplog.text
+
+
+# Memory.
 
 
 def test_the_follow_ups_keep_their_memory_bounded(
@@ -495,352 +860,91 @@ def test_the_follow_ups_keep_their_memory_bounded(
     monkeypatch.setattr(refill_followups, "MAX_UNBOOKED_PER_WORKSPACE", 2)
     monkeypatch.setattr(refill_followups, "MAX_WORKSPACES", 1)
     for n in range(3):
-        world.follow_ups.note(WORKSPACE, f"auth-{n}", booked=False)
+        world.follow_ups.note(WORKSPACE, f"auth-{n}")
     # The oldest goes.
     assert world.unbooked() == ["auth-1", "auth-2"]
-    world.follow_ups.note("ws-other", "auth-other", booked=True)
+    world.follow_ups.note("ws-other", "auth-other")
     assert "ws-other" not in world.follow_ups._work
-    world.follow_ups.note_booked("auth-third")
-    world.follow_ups.note_booked("auth-fourth")
+    world.follow_ups.note_unplaced("auth-third")
+    world.follow_ups.note_unplaced("auth-fourth")
     assert set(world.follow_ups._unplaced) == {"auth-third"}
     with caplog.at_level(logging.WARNING):
         world.run()
     assert "auto_refill.follow_up_overflow dropped=3" in caplog.text
-    # Read setting answers are kept no longer than they are trusted.
+    # Setting reads are kept no longer than they are trusted.
+    world.clock += FIRST_POLL
+    world.run()
+    assert world.follow_ups._settings
     world.clock += SETTING_TTL_SECONDS
     world.follow_ups._work.clear()
     world.run()
     assert world.follow_ups._settings == {}
 
 
-def test_a_workspace_turned_off_before_its_check_is_not_charged(world: World) -> None:
-    world.follow_ups.note(WORKSPACE, "auth-accepted", booked=False)
-    world.run()
-    world.authorizations["auth-accepted"] = _charged("auth-accepted")
-    world.accounts[WORKSPACE] = _account(enabled=False)
-    world.clock += UNBOOKED_POLL_SECONDS[0]
-    world.run()
-    assert world.charges == [] and world.follow_ups.pending() == 0
-
-
-@pytest.mark.parametrize(("authorization", "uncharged"), [
-    (_authorization(settled=False), False),
-    (_authorization(settled=False, finalization_outcome="refunded", finalized_cost_microdollars=0), False),
-    (_authorization(settled=True, finalization_outcome="refunded", finalized_cost_microdollars=306), True),
-    (_authorization(settled=True, finalization_outcome="refunded"), True),
-    (_authorization(settled=True, finalization_outcome="settled", finalized_cost_microdollars=0), True),
-    (_authorization(settled=True, finalization_outcome="settled"), True),
-    (_charged(), False),
-])
-def test_settled_without_charge(authorization: GatewayAuthorization, uncharged: bool) -> None:
-    assert refill_followups.settled_without_charge(authorization) is uncharged
-
-
-def test_a_note_without_a_workspace_or_authorization_is_ignored(world: World) -> None:
-    for workspace_id, authorization_id in ((None, "auth-refill"), ("", "auth-refill"), (WORKSPACE, None),
-                                           (WORKSPACE, "")):
-        world.follow_ups.note(workspace_id, authorization_id, booked=True)
-        world.follow_ups.note(workspace_id, authorization_id, booked=False)
-    world.follow_ups.note_booked(None)
-    world.follow_ups.note_booked("")
-    assert world.follow_ups.pending() == 0 and world.follow_ups._work == {}
-
-
-def test_pending_counts_every_settle_noted(world: World) -> None:
-    world.follow_ups.note(WORKSPACE, "auth-booked", booked=True)
-    world.follow_ups.note(WORKSPACE, "auth-a", booked=False)
-    world.follow_ups.note(WORKSPACE, "auth-b", booked=False)
-    world.follow_ups.note("ws-other", "auth-c", booked=False)
-    world.follow_ups.note_booked("auth-d")
-    assert world.follow_ups.pending() == 5
-
-
-def test_a_settle_noted_booked_after_its_acceptance_is_no_longer_waited_on(world: World) -> None:
-    world.follow_ups.note(WORKSPACE, "auth-refill", booked=False)
-    world.follow_ups.note(WORKSPACE, "auth-refill", booked=True)
-    assert world.unbooked() == [] and world.booked() == "auth-refill"
-    world.run()
-    assert ("authorization", "auth-refill") not in world.reads
-    assert world.charges == [(WORKSPACE, _key("auth-refill"))]
-
-
-def _between(world: World) -> None:
-    """auth-first booked at 1000 and checked between the two balances: its
-    next check is due at 1005."""
-    world.balances[WORKSPACE] = (5_000_000, 8_000_000)
-    world.follow_ups.note(WORKSPACE, "auth-first", booked=True)
-    assert world.run().rechecks == 1
-
-
-def test_a_settle_booked_while_a_workspace_waits_is_checked_at_once(world: World) -> None:
-    _between(world)
-    world.clock += 1
-    world.follow_ups.note(WORKSPACE, "auth-second", booked=True)
-    assert world.run().checks == 1
-    # Its own waits start again from the first.
-    world.clock += RECHECK_SECONDS[0] - 0.5
-    assert world.run().checks == 0
-    world.clock += 0.5
-    world.balances[WORKSPACE] = (2_000_000, 0)
-    world.run()
-    assert world.charges == [(WORKSPACE, _key("auth-second"))]
-
-
-def test_a_settle_the_drain_booked_while_a_workspace_waits_is_checked_at_once(world: World) -> None:
-    _between(world)
-    world.clock += 1
-    world.authorizations["auth-second"] = _charged("auth-second")
-    world.follow_ups.note_booked("auth-second")
-    assert world.run().checks == 1
-    world.clock += RECHECK_SECONDS[0] - 0.5
-    assert world.run().checks == 0
-    world.clock += 0.5
-    world.balances[WORKSPACE] = (2_000_000, 0)
-    world.run()
-    assert world.charges == [(WORKSPACE, _key("auth-second"))]
-
-
-def test_an_older_settle_placed_after_a_newer_one_keeps_the_newer_key(world: World) -> None:
-    world.authorizations["auth-old"] = _charged("auth-old")
-    world.follow_ups.note_booked("auth-old")
-    world.failing = {"authorization"}
-    world.run(errors=1)
-    world.failing = set()
-    world.clock += 5
-    world.follow_ups.note(WORKSPACE, "auth-new", booked=True)
-    world.run()
-    assert world.charges == [(WORKSPACE, _key("auth-new"))]
-
-
-def test_an_older_settle_booked_after_a_finished_check_is_checked(world: World) -> None:
-    """The check after auth-new found the workspace above its level; auth-old,
-    accepted before it, is booked later and gets a check of its own."""
-    world.authorizations["auth-old"] = _authorization(id="auth-old", settled=False)
-    world.follow_ups.note(WORKSPACE, "auth-old", booked=False)
-    world.clock += 1
-    world.balances[WORKSPACE] = (THRESHOLD, 0)
-    world.follow_ups.note(WORKSPACE, "auth-new", booked=True)
-    world.run()
-    assert world.booked() is None and world.unbooked() == ["auth-old"]
-    world.authorizations["auth-old"] = _charged("auth-old")
-    world.balances[WORKSPACE] = (2_000_000, 0)
-    world.clock += UNBOOKED_POLL_SECONDS[0]
-    world.run()
-    assert world.charges == [(WORKSPACE, _key("auth-old"))]
-
-
-def test_an_older_settle_drain_booked_after_a_finished_check_is_checked(world: World) -> None:
-    world.authorizations["auth-old"] = _charged("auth-old")
-    world.follow_ups.note_booked("auth-old")
-    world.failing = {"authorization"}
-    world.run(errors=1)
-    world.failing = set()
-    world.clock += 1
-    world.balances[WORKSPACE] = (THRESHOLD, 0)
-    world.follow_ups.note("ws-other", "auth-other", booked=False)
-    world.follow_ups.note(WORKSPACE, "auth-new", booked=True)
-    # auth-old is read first and placed under the workspace before its check.
-    world.balances[WORKSPACE] = (2_000_000, 0)
-    world.run()
-    assert world.charges == [(WORKSPACE, _key("auth-new"))]
-
-
-def test_a_settle_the_drain_booked_after_a_read_that_found_it_off_waits_for_the_next_read(world: World) -> None:
-    world.accounts[WORKSPACE] = _account(enabled=False)
-    world.follow_ups.note(WORKSPACE, "auth-early", booked=False)
-    world.run()
-    world.accounts[WORKSPACE] = _account()
-    world.clock += 1
-    world.authorizations["auth-refill"] = _charged()
-    world.follow_ups.note_booked("auth-refill")
-    world.run()
-    assert world.booked() == "auth-refill" and world.charges == []
-    world.clock += SETTING_TTL_SECONDS
-    world.run()
-    assert world.charges == [(WORKSPACE, _key("auth-refill"))]
-
-
-def test_a_setting_read_is_trusted_for_exactly_its_ttl(world: World) -> None:
-    world.authorizations["auth-refill"] = _authorization(settled=False)
-    world.follow_ups.note(WORKSPACE, "auth-refill", booked=False)
-    world.run()
-    assert world.count("account", WORKSPACE) == 1
-    world.clock = 1_000.0 + SETTING_TTL_SECONDS - 0.5
-    world.run()
-    assert world.count("account", WORKSPACE) == 1
-    world.clock = 1_000.0 + SETTING_TTL_SECONDS
-    world.run()
-    assert world.count("account", WORKSPACE) == 2
-
-
-def test_an_accepted_settle_is_read_on_its_backoff(world: World) -> None:
-    world.authorizations["auth-refill"] = _authorization(settled=False)
-    world.follow_ups.note(WORKSPACE, "auth-refill", booked=False)
-    due = 1_000.0
-    for polls, wait in enumerate((*UNBOOKED_POLL_SECONDS, UNBOOKED_POLL_SECONDS[-1], UNBOOKED_POLL_SECONDS[-1])):
-        due += wait
-        world.clock = due - 0.5
-        world.run()
-        assert world.count("authorization", "auth-refill") == polls, (polls, world.clock)
-        world.clock = due
-        world.run()
-        assert world.count("authorization", "auth-refill") == polls + 1, (polls, world.clock)
-
-
-def test_a_workspace_between_the_balances_is_checked_on_its_backoff(world: World) -> None:
-    world.balances[WORKSPACE] = (5_000_000, 8_000_000)
-    world.follow_ups.note(WORKSPACE, "auth-refill", booked=True)
-    world.run()
-    due = 1_000.0
-    for checks, wait in enumerate((*RECHECK_SECONDS, RECHECK_SECONDS[-1], RECHECK_SECONDS[-1]), start=1):
-        due += wait
-        world.clock = due - 0.5
-        world.run()
-        assert world.count("balance", WORKSPACE) == checks, (checks, world.clock)
-        world.clock = due
-        assert world.run().rechecks == 1
-        assert world.count("balance", WORKSPACE) == checks + 1, (checks, world.clock)
-    assert world.charges == []
-
-
-def test_a_balance_whose_sum_is_the_threshold_is_not_below_it(world: World) -> None:
-    world.balances[WORKSPACE] = (THRESHOLD - 1, 1)
-    world.follow_ups.note(WORKSPACE, "auth-refill", booked=True)
-    assert world.run().rechecks == 1
-    assert world.charges == []
-
-
-def test_a_workspace_with_no_balance_is_done(world: World) -> None:
-    del world.balances[WORKSPACE]
-    world.follow_ups.note(WORKSPACE, "auth-refill", booked=True)
-    world.run()
-    assert world.charges == [] and world.follow_ups.pending() == 0
-
-
-def test_an_account_gone_by_the_check_is_done(world: World) -> None:
-    world.follow_ups.note(WORKSPACE, "auth-refill", booked=True)
-    reads = 0
-    accounts = world.get_credit_account
-
-    def first_only(workspace_id: str) -> CreditAccount | None:
-        nonlocal reads
-        reads += 1
-        return accounts(workspace_id) if reads == 1 else None
-
-    world.get_credit_account = first_only  # type: ignore[method-assign]
-    world.run()
-    assert reads == 2 and world.charges == [] and world.follow_ups.pending() == 0
-
-
-def test_a_pass_places_drain_booked_settles_within_its_reads(
-    world: World, monkeypatch: pytest.MonkeyPatch,
+def test_booked_settles_keep_their_memory_bounded(
+    world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    monkeypatch.setattr(refill_followups, "READS_PER_PASS", 1)
-    for authorization_id in ("auth-a", "auth-b"):
-        world.authorizations[authorization_id] = _charged(authorization_id)
-        world.follow_ups.note_booked(authorization_id)
-    world.run()
-    assert world.count("authorization", "auth-a") == 1 and ("authorization", "auth-b") not in world.reads
-    assert world.follow_ups.pending() == 2
-    world.run()
-    world.run()
-    assert world.charges == [(WORKSPACE, _key("auth-b"))]
-
-
-def test_a_pass_reads_accepted_settles_within_its_reads(
-    world: World, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(refill_followups, "READS_PER_PASS", 2)
+    monkeypatch.setattr(refill_followups, "MAX_BOOKED_PER_WORKSPACE", 2)
+    monkeypatch.setattr(refill_followups, "READS_PER_PASS", SETTING_READS + 3 * AUTHORIZATION_READS)
     for authorization_id in ("auth-a", "auth-b", "auth-c"):
-        world.authorizations[authorization_id] = _authorization(id=authorization_id, settled=False)
-        world.follow_ups.note(WORKSPACE, authorization_id, booked=False)
-    world.clock += UNBOOKED_POLL_SECONDS[0]
-    # A setting read, then one settle.
-    assert world.run().reads == 2
-    assert [world.count("authorization", a) for a in ("auth-a", "auth-b", "auth-c")] == [1, 0, 0]
-    # The setting is still fresh: two settles.
-    assert world.run().reads == 2
-    assert [world.count("authorization", a) for a in ("auth-a", "auth-b", "auth-c")] == [1, 1, 1]
-
-
-def test_a_settle_dropped_while_its_authorization_is_read_stays_dropped(world: World) -> None:
-    world.authorizations["auth-refill"] = _charged()
-    world.follow_ups.note(WORKSPACE, "auth-refill", booked=False)
-    world.follow_ups.note(WORKSPACE, "auth-other", booked=False)
-    world.during_read = lambda: world.follow_ups._work[WORKSPACE].unbooked.pop("auth-refill", None)
-    world.clock += UNBOOKED_POLL_SECONDS[0]
-    world.run()
-    assert world.booked() is None and world.charges == []
+        world.authorizations[authorization_id] = _charged(authorization_id)
+        world.follow_ups.note(WORKSPACE, authorization_id)
+    world.clock += FIRST_POLL
+    with caplog.at_level(logging.WARNING):
+        world.run()
+    assert world.booked() == ["auth-b", "auth-c"]
+    assert "auto_refill.follow_up_overflow dropped=1" in caplog.text
 
 
 def test_an_overflow_is_told_once(
     world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
     monkeypatch.setattr(refill_followups, "MAX_WORKSPACES", 1)
-    world.follow_ups.note(WORKSPACE, "auth-refill", booked=False)
-    world.follow_ups.note("ws-other", "auth-other", booked=False)
+    world.follow_ups.note(WORKSPACE, "auth-refill")
+    world.follow_ups.note("ws-other", "auth-other")
     with caplog.at_level(logging.WARNING):
         world.run()
         assert "auto_refill.follow_up_overflow dropped=1" in caplog.text
         caplog.clear()
         world.run()
         assert "follow_up_overflow" not in caplog.text
-        world.follow_ups.note("ws-third", "auth-third", booked=False)
+        world.follow_ups.note("ws-third", "auth-third")
         world.run()
         assert "auto_refill.follow_up_overflow dropped=1" in caplog.text
 
 
-def test_a_settle_the_drain_booked_twice_is_one_settle(world: World, monkeypatch: pytest.MonkeyPatch,
-                                                         caplog: pytest.LogCaptureFixture) -> None:
-    monkeypatch.setattr(refill_followups, "MAX_WORKSPACES", 1)
-    world.follow_ups.note_booked("auth-refill")
-    world.follow_ups.note_booked("auth-refill")
-    with caplog.at_level(logging.WARNING):
-        world.run()
-    assert "follow_up_overflow" not in caplog.text
+def test_a_note_without_a_workspace_or_authorization_is_ignored(world: World) -> None:
+    world.follow_ups.note("", "auth-refill")
+    world.follow_ups.note(None, "auth-refill")
+    world.follow_ups.note(WORKSPACE, "")
+    world.follow_ups.note(WORKSPACE, None)
+    world.follow_ups.note_unplaced("")
+    world.follow_ups.note_unplaced(None)
+    assert world.follow_ups.pending() == 0 and world.follow_ups._work == {}
 
 
-def test_a_drain_booked_settle_with_no_room_for_its_workspace_is_dropped(
-    world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
-) -> None:
-    monkeypatch.setattr(refill_followups, "MAX_WORKSPACES", 1)
-    world.follow_ups.note("ws-other", "auth-other", booked=False)
+def test_a_settle_noted_while_waiting_or_booked_is_one_settle(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(refill_followups, "READS_PER_PASS", SETTING_READS + AUTHORIZATION_READS)
     world.authorizations["auth-refill"] = _charged()
-    world.follow_ups.note_booked("auth-refill")
-    with caplog.at_level(logging.WARNING):
-        world.run()
-    assert WORKSPACE not in world.follow_ups._work and world.follow_ups._unplaced == {}
-    # Never followed: its setting was not read and nothing was charged.
-    assert world.count("account", WORKSPACE) == 0 and world.charges == []
-    assert "auto_refill.follow_up_overflow dropped=1" in caplog.text
+    world.follow_ups.note(WORKSPACE, "auth-refill")
+    world.clock += 1
+    world.follow_ups.note(WORKSPACE, "auth-refill")
+    assert world.follow_ups._work[WORKSPACE].unbooked["auth-refill"].noted_at == 1_000.0
+    world.clock += FIRST_POLL
+    world.run()
+    world.follow_ups.note(WORKSPACE, "auth-refill")
+    assert world.booked() == ["auth-refill"] and world.unbooked() == []
 
 
-def test_an_older_settle_booked_late_keeps_the_newer_key_and_restarts_its_waits(world: World) -> None:
-    """auth-x was accepted before auth-a, which is booked and checked first;
-    auth-x's later booking checks the workspace at once, under the newer key."""
-    world.authorizations["auth-x"] = _authorization(id="auth-x", settled=False)
-    world.authorizations["auth-a"] = _authorization(id="auth-a", settled=False)
-    world.clock = 999.0
-    world.follow_ups.note(WORKSPACE, "auth-x", booked=False)
-    world.clock = 1_000.0
-    world.follow_ups.note(WORKSPACE, "auth-a", booked=False)
-    world.clock = 1_004.0
+def test_pending_counts_every_settle_noted(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(refill_followups, "READS_PER_PASS", SETTING_READS + AUTHORIZATION_READS)
+    world.authorizations["auth-booked"] = _charged("auth-booked")
+    world.follow_ups.note(WORKSPACE, "auth-booked")
+    world.clock += FIRST_POLL
     world.run()
-    assert world.count("authorization", "auth-x") == 1 and world.count("authorization", "auth-a") == 0
-    world.authorizations["auth-a"] = _charged("auth-a")
-    world.balances[WORKSPACE] = (5_000_000, 8_000_000)
-    world.clock = 1_005.0
-    assert world.run().rechecks == 1
-    world.clock = 1_010.0
-    assert world.run().rechecks == 1
-    # The next check is due at 1020; auth-x's booking at 1014 brings it forward.
-    world.authorizations["auth-x"] = _charged("auth-x")
-    world.clock = 1_014.0
-    assert world.run().checks == 1 and world.booked() == "auth-a"
-    world.clock = 1_019.0
-    world.balances[WORKSPACE] = (2_000_000, 0)
-    world.run()
-    assert world.charges == [(WORKSPACE, _key("auth-a"))]
+    world.follow_ups.note(WORKSPACE, "auth-waiting")
+    world.follow_ups.note_unplaced("auth-unplaced")
+    assert world.follow_ups.pending() == 3
 
 
 # The settles noted: the leased settle (gateway._settle_leased_authorization).
@@ -854,8 +958,10 @@ def follow_ups() -> RefillFollowUps:
     return refill_followups.FOLLOW_UPS
 
 
-def _noted(follow_ups: RefillFollowUps) -> dict[str, tuple[str | None, list[str]]]:
-    return {w: (f.booked, list(f.unbooked)) for w, f in follow_ups._work.items()}
+def _noted(follow_ups: RefillFollowUps) -> dict[str, list[str]]:
+    """The settles noted, by workspace: every one waits for its evidence."""
+    assert all(not f.booked for f in follow_ups._work.values())
+    return {w: list(f.unbooked) for w, f in follow_ups._work.items()}
 
 
 def _combined() -> Any:
@@ -878,26 +984,32 @@ def _balance(database: Any, *, credits: int, reserved: int, usage: int = 0) -> N
     )
 
 
-def test_a_decided_leased_settle_is_noted_and_then_checked(
+def test_a_decided_leased_settle_is_noted_and_checked_once_its_auditor_booked_it(
     door: _Door, follow_ups: RefillFollowUps, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store, database, intent, _data = _leased(_combined())
     authorization_id = intent["authorization_id"]
     authorization = store.get_gateway_authorization(authorization_id)
     assert authorization is not None and authorization.finalization_outcome == "settled"
-    assert _noted(follow_ups) == {WORKSPACE: (authorization_id, [])}
+    assert _noted(follow_ups) == {WORKSPACE: [authorization_id]}
     # Nothing rides the intent on this surface.
     assert intent["auto_refill_workspace_id"] is None
-    # The pass, on the real store: below the threshold, it charges.
+    # The pass, on the real store and front door client.
     store._write_entity("credit", WORKSPACE, _account())
     _balance(database, credits=12_000_000, reserved=5_000_000)
     charges: list[tuple[str, str | None]] = []
 
     def charge(workspace_id: str, **kwargs: Any) -> auto_refill.AutoRefillOutcome:
         charges.append((workspace_id, kwargs["idempotency_key"]))
-        return auto_refill.AutoRefillOutcome(fired=True, reason="charged")
+        return CHARGED
 
     monkeypatch.setattr(auto_refill, "maybe_charge_after_settle", charge)
+    door.answers["/v1/disposition"] = {"Status": "pending"}
+    follow_ups._work[WORKSPACE].unbooked[authorization_id].next_poll = 0.0
+    follow_ups.run_pass(_combined())
+    assert charges == [] and _noted(follow_ups) == {WORKSPACE: [authorization_id]}
+    door.answers["/v1/disposition"] = {"Status": "settled", "Outcome": "settled", "Cost": 306, "CostKnown": True}
+    follow_ups._work[WORKSPACE].unbooked[authorization_id].next_poll = 0.0
     follow_ups.run_pass(_combined())
     assert charges == [(WORKSPACE, _key(authorization_id))]
 
@@ -908,36 +1020,104 @@ def test_a_won_leased_settle_is_noted_only_with_a_charge(
 ) -> None:
     door.answers["/v1/settle"] = {"Status": "won", "Kind": "settle", "Charge": charge}
     _store, _database, intent, _data = _leased(_combined())
-    assert _noted(follow_ups) == ({WORKSPACE: (intent["authorization_id"], [])} if noted else {})
+    assert _noted(follow_ups) == ({WORKSPACE: [intent["authorization_id"]]} if noted else {})
 
 
 @pytest.mark.parametrize("answer", [
     {"Status": "recorded"},
-    {"Status": "settled", "Outcome": "refunded", "Cost": 0, "CostKnown": True},
+    # A winner of another kind: the drain asks again (fastpath_settle).
     {"Status": "won", "Kind": "refund", "Charge": 0},
 ])
-def test_an_undecided_or_uncharged_leased_settle_is_not_noted(
+def test_an_undecided_leased_settle_is_noted_for_the_drain(
     door: _Door, follow_ups: RefillFollowUps, answer: dict[str, Any],
 ) -> None:
-    """The drain notes an undecided one once it books it (below)."""
+    """Round 4: left to the drain, which may run in a worker that owns no
+    payments, it is noted by the request's process; the pass drops it if
+    it ends with no charge."""
     door.answers["/v1/settle"] = answer
+    _store, _database, intent, data = _leased(_combined())
+    assert data["disposition"] == "intent_durable"
+    assert _noted(follow_ups) == {WORKSPACE: [intent["authorization_id"]]}
+
+
+def test_a_leased_settle_decided_uncharged_is_not_noted(door: _Door, follow_ups: RefillFollowUps) -> None:
+    door.answers["/v1/settle"] = {"Status": "settled", "Outcome": "refunded", "Cost": 0, "CostKnown": True}
     _leased(_combined())
     assert _noted(follow_ups) == {}
 
 
-def test_a_leased_settle_whose_records_fail_is_not_noted(
-    door: _Door, follow_ups: RefillFollowUps, monkeypatch: pytest.MonkeyPatch,
+def _authorized(store: Any, key: Any) -> GatewayAuthorization:
+    authorized = gateway._authorize_gateway_sync(_request(), _body(key.hash), _combined())["data"]
+    authorization = store.get_gateway_authorization(authorized["authorization_id"])
+    assert authorization is not None
+    return authorization
+
+
+def _settle_leased(
+    store: Any, authorization: GatewayAuthorization, *, usage_type: str = "Credits", customer_billing_event: bool = True,
+) -> dict[str, Any]:
+    intent = SettleOutboxRow(
+        authorization_id=authorization.id, intent_kind="settle", settle_origin="typed", actual_cost_micro=306,
+        selected_usage_type=usage_type, reservation_id=authorization.credit_reservation_id,
+    )
+    return gateway._settle_leased_authorization(
+        authorization, settings=_combined(), success=True, actual_cost=306, selected_usage_type=usage_type,
+        generation=None, refund_benchmark=None, settle_intent=intent, typed_store=gateway.typed_billing_store(store),
+        background_tasks=None, customer_billing_event=customer_billing_event, generation_model_id=MODEL,
+        generation_provider="anthropic",
+    )["data"]
+
+
+@pytest.mark.parametrize("deferral", ["records", "read", "leased", "finalized"])
+def test_a_leased_settle_left_to_the_drain_is_noted(
+    door: _Door, follow_ups: RefillFollowUps, monkeypatch: pytest.MonkeyPatch, deferral: str,
 ) -> None:
+    """Round 4: its records not written after a decided win, its row unread,
+    a drain already holding the row, or another finalizer (a drain that
+    owns no payments) writing it first."""
     store, _database, key = _seed()
+    authorization = _authorized(store, key)
 
     def fail(*_args: Any, **_kwargs: Any) -> Any:
-        raise RuntimeError("records unavailable")
+        raise RuntimeError("store unavailable")
 
-    monkeypatch.setattr(store, "typed_finalize_leased_result", fail)
-    authorized = gateway._authorize_gateway_sync(_request(), _body(key.hash), _combined())["data"]
-    data = gateway._settle_gateway_authorization(_settle_body(authorized), success=True, settings=_combined())["data"]
-    assert data["disposition"] == "intent_durable"
-    assert _noted(follow_ups) == {}
+    if deferral == "records":
+        monkeypatch.setattr(store, "typed_finalize_leased_result", fail)
+    elif deferral == "finalized":
+        monkeypatch.setattr(store, "typed_finalize_leased_result", lambda *_args, **_kwargs: None)
+    elif deferral == "read":
+        monkeypatch.setattr(store, "get_gateway_authorization", fail)
+    else:
+        monkeypatch.setattr(gateway, "spanner_settle_outbox", lambda: SimpleNamespace(
+            enqueue=lambda _intent, **_kwargs: ENQ_LEASED,
+        ))
+    data = _settle_leased(store, authorization)
+    assert data["already_settled"] if deferral == "finalized" else data["disposition"] == "intent_durable"
+    assert _noted(follow_ups) == {WORKSPACE: [authorization.id]}
+
+
+@pytest.mark.parametrize("finalize", ["records", "finalized"])
+@pytest.mark.parametrize(("decision", "noted"), [
+    (fastpath_settle.Decision(success=True, charge=306, generation=None), True),
+    # A reap of the stream's snapshot: today's decided path makes no check.
+    (fastpath_settle.Decision(success=True, charge=306, generation=None, outcome=fastpath_settle.REAPED_SNAPSHOT), False),
+    (fastpath_settle.Decision(success=False, charge=0, generation=None), False),
+])
+def test_a_decided_terminal_left_to_the_drain_is_noted_only_as_a_charged_settle(
+    door: _Door, follow_ups: RefillFollowUps, monkeypatch: pytest.MonkeyPatch,
+    decision: fastpath_settle.Decision, noted: bool, finalize: str,
+) -> None:
+    store, _database, key = _seed()
+    authorization = _authorized(store, key)
+    monkeypatch.setattr(fastpath_settle, "forward_terminal", lambda *_args, **_kwargs: decision)
+
+    def fail(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("store unavailable")
+
+    monkeypatch.setattr(store, "typed_finalize_leased_result", fail if finalize == "records" else (
+        lambda *_args, **_kwargs: None))
+    _settle_leased(store, authorization)
+    assert _noted(follow_ups) == ({WORKSPACE: [authorization.id]} if noted else {})
 
 
 @pytest.mark.parametrize("answer", [None, {"Status": "recorded"}])
@@ -948,27 +1128,17 @@ def test_a_leased_refund_is_not_noted(door: _Door, follow_ups: RefillFollowUps, 
     assert _noted(follow_ups) == {}
 
 
+@pytest.mark.parametrize("answer", [None, {"Status": "recorded"}])
 @pytest.mark.parametrize(("usage_type", "customer_billing_event"), [("BYOK", True), ("Credits", False)])
 def test_a_leased_settle_not_billed_to_a_customers_credits_is_not_noted(
-    door: _Door, follow_ups: RefillFollowUps, usage_type: str, customer_billing_event: bool,
+    door: _Door, follow_ups: RefillFollowUps, usage_type: str, customer_billing_event: bool, answer: Any,
 ) -> None:
-    """Today's check follows customer credit settles only."""
+    """Today's check follows customer credit settles only, decided or not."""
+    if answer is not None:
+        door.answers["/v1/settle"] = answer
     store, _database, key = _seed()
-    authorized = gateway._authorize_gateway_sync(_request(), _body(key.hash), _combined())["data"]
-    authorization = store.get_gateway_authorization(authorized["authorization_id"])
-    assert authorization is not None
-    intent = SettleOutboxRow(
-        authorization_id=authorization.id, intent_kind="settle", settle_origin="typed", actual_cost_micro=306,
-        selected_usage_type=usage_type, reservation_id=authorization.credit_reservation_id,
-    )
-    gateway._settle_leased_authorization(
-        authorization, settings=_combined(), success=True, actual_cost=306, selected_usage_type=usage_type,
-        generation=None, refund_benchmark=None, settle_intent=intent, typed_store=gateway.typed_billing_store(store),
-        background_tasks=None, customer_billing_event=customer_billing_event, generation_model_id=MODEL,
-        generation_provider="anthropic",
-    )
-    settled = store.get_gateway_authorization(authorization.id)
-    assert settled is not None and settled.settled
+    authorization = _authorized(store, key)
+    _settle_leased(store, authorization, usage_type=usage_type, customer_billing_event=customer_billing_event)
     assert _noted(follow_ups) == {}
 
 
@@ -986,7 +1156,7 @@ def test_a_leased_settle_on_the_internal_surface_rides_its_intent_as_today(door:
 def test_an_accepted_settle_is_noted_to_wait_for_its_booking(env: Any, follow_ups: RefillFollowUps) -> None:
     body, auth, _key_row = prepare(env)
     assert call(env, body).status_code == 202
-    assert _noted(follow_ups) == {"ws-v1": (None, [auth.id])}
+    assert _noted(follow_ups) == {"ws-v1": [auth.id]}
     # Nothing rides the intent.
     assert env[1].settle_outbox[(auth.id, "settle")]["auto_refill_workspace_id"] is None
 
@@ -999,14 +1169,14 @@ def test_a_settle_accepted_in_memory_is_noted_to_wait_for_its_booking(env: Any, 
     env[2].memory = writer
     assert call(env, body).status_code == 202
     assert (auth.id, "settle") in writer.index
-    assert _noted(follow_ups) == {"ws-v1": (None, [auth.id])}
+    assert _noted(follow_ups) == {"ws-v1": [auth.id]}
 
 
-def test_a_synchronous_settle_is_noted_booked(env: Any, follow_ups: RefillFollowUps) -> None:
+def test_a_synchronous_settle_is_noted(env: Any, follow_ups: RefillFollowUps) -> None:
     body, auth, _key_row = prepare(env)
     result = call(env, body, synchronous=True)
     assert result.status_code == 200 and result.view["settlement_status"] == "settled"
-    assert _noted(follow_ups) == {"ws-v1": (auth.id, [])}
+    assert _noted(follow_ups) == {"ws-v1": [auth.id]}
 
 
 def test_an_async_refund_is_not_noted(env: Any, follow_ups: RefillFollowUps) -> None:
@@ -1016,18 +1186,19 @@ def test_an_async_refund_is_not_noted(env: Any, follow_ups: RefillFollowUps) -> 
 
 
 @pytest.mark.parametrize(("kind", "status", "cost", "noted"), [
-    ("settle", "pending", 2, (None, ["auth-refill"])),
-    ("settle", "settled", 2, ("auth-refill", [])),
-    ("settle", "settled", 1, ("auth-refill", [])),
-    ("settle", "settled", 0, None),
-    ("settle", "settled", None, None),
-    ("settle", "refunded", 0, None),
-    ("settle", "failed", 2, None),
-    ("refund", "pending", 0, None),
-    ("refund", "settled", 0, None),
+    ("settle", "pending", 2, True),
+    ("settle", "pending", 0, True),
+    ("settle", "settled", 2, True),
+    ("settle", "settled", 1, True),
+    ("settle", "settled", 0, False),
+    ("settle", "settled", None, False),
+    ("settle", "refunded", 2, False),
+    ("settle", "failed", 2, False),
+    ("refund", "pending", 0, False),
+    ("refund", "settled", 0, False),
 ])
 def test_note_refill_notes_a_settle_by_its_answer(
-    follow_ups: RefillFollowUps, kind: str, status: str, cost: int | None, noted: Any,
+    follow_ups: RefillFollowUps, kind: str, status: str, cost: int | None, noted: bool,
 ) -> None:
     row = SettleOutboxRow(
         authorization_id="auth-refill", intent_kind=kind, settle_origin="typed", actual_cost_micro=cost or 0,
@@ -1036,21 +1207,21 @@ def test_note_refill_notes_a_settle_by_its_answer(
     view = {"settlement_status": status, "cost_microdollars": cost}
     handler.note_refill(handler.SettlementResponse({}, status_code=200, row=row, view=view))
     handler.note_refill(handler.JSONResponse({}, status_code=503))
-    assert _noted(follow_ups) == ({} if noted is None else {"ws-v1": noted})
+    assert _noted(follow_ups) == ({"ws-v1": ["auth-refill"]} if noted else {})
 
 
 # The settle drain (services/settle_outbox_drain._note_refill).
 
 
 @pytest.mark.parametrize(("changes", "noted"), [
-    ({"workspace_id": "ws-v1", "async_version": 1}, {"ws-v1": ("auth-refill", [])}),
+    ({"workspace_id": "ws-v1", "async_version": 1}, {"ws-v1": ["auth-refill"]}),
     ({}, "unplaced"),
     ({"selected_usage_type": "BYOK"}, None),
     ({"actual_cost_micro": 0}, None),
-    ({"actual_cost_micro": 1, "workspace_id": "ws-v1"}, {"ws-v1": ("auth-refill", [])}),
+    ({"actual_cost_micro": 1, "workspace_id": "ws-v1"}, {"ws-v1": ["auth-refill"]}),
     ({"selected_usage_type": None}, None),
 ])
-def test_the_drain_notes_a_credit_settle_it_booked(
+def test_the_drain_notes_a_credit_settle_it_resolved(
     follow_ups: RefillFollowUps, changes: dict[str, Any], noted: Any,
 ) -> None:
     row = replace(SettleOutboxRow(

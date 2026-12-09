@@ -85,20 +85,31 @@ nothing. A hold admitted whose authorization row then could not be written
 is refunded at once, best effort, so it does not wait for the lease to
 drain.
 
-The auto-refill check of a decided customer credit settle waits for its
-booking. The lease's owner decides the charge; the lease's auditor books it
-on the credit rows a moment later. Where payments are owned, the settle is
-noted in memory (`services/refill_followups.py`), and a pass every second
-checks the workspace on two balances: available, counting what its leases
-reserve and have not spent as spent, and available plus that headroom. It
-charges below the threshold with the headroom added (a charge decided and
-not yet booked is inside the headroom, so the balance once it is booked is
-lower still), stops at or above the threshold with none added, and between
-the two checks again, up to every minute, until the booking or the lease's
-return of its headroom settles it. The settle drain notes the settles it
-books in the same way. A restart loses settles noted and not yet checked,
-as today's in-process check loses one; the workspace's next settle notes it
-again.
+The auto-refill check of a customer credit settle waits for evidence of
+its booking. The lease's owner decides the charge and the lease's auditor
+books it on the credit rows later; the owner may decide a charge past what
+the lease holds and store that shortfall after it answers, so until the
+auditor books it nothing on the credit rows bounds it. Where payments are
+owned, the settle is noted in memory (`services/refill_followups.py`): one
+decided here, and one left to the drain (a drain holding the row, the
+terminal unread, undecided, its records not written, or written first by
+another finalizer). A pass every second reads the authorization by key
+until it reads settled, then asks a front door for the authorization's
+disposition (`POST /v1/disposition`, a read that writes nothing and asks
+no owner), which answers pending until the auditor has stored the winner,
+in the one commit that also books its charge. Settled or reaped_snapshot
+is booked; refunded or released, or an authorization settled with no
+charge, is dropped; pending or no answer is read again after 5 s, then 10,
+30 and every 60, for up to four hours. A workspace then gets one check
+(`auto_refill.maybe_charge_after_settle`) with the newest booked settle's
+idempotency key, which answers for every settle booked before it; a key
+already used (a settle noted twice) drops only that settle, and the next
+newest is checked. A charge that answers retryable is made again after 30
+s, then 1, 2, 5, 10, 20 and 30 minutes, past the claim's own waits. The
+settle drain notes the settles it resolves in the same way. A pass makes
+at most 200 reads, each step's reserved before it is made. A restart loses
+settles noted and not yet checked, as today's in-process check loses one;
+the workspace's next settle notes it again.
 
 The cohort, `pilot_reason` in `services/fastpath_frontdoor.py`, is the
 design's §4.11 at its narrowest: a credit-funded key on a standard route,

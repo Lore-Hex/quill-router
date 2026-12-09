@@ -781,13 +781,16 @@ budget emails, metadata broadcast or inline auto-refill. The outbox has a
 separate auto-refill attachment/lease mechanism; preserve it where already
 supported or exclude dependent pilot traffic. Do not promise side-effect
 parity from the money primitive alone. Auto-refill now has its own path for
-async settles: the handler notes an accepted or settled credit settle in
-memory (`async_settle_handler.note_refill`, no read and no write on the
-answer's clock), and where payments are owned `services/refill_followups.py`
-checks the workspace once the drain's commit has booked the charge. The
-note is lost with the process, as an accepted settle in memory mode is. No
-Bigtable work is added; typed activity uses its existing atomic
-operational-analytics delivery intent.
+async settles: the handler notes an accepted credit settle, or one answered
+settled with a charge, in memory (`async_settle_handler.note_refill`, no read
+and no write on the answer's clock). Where payments are owned,
+`services/refill_followups.py` reads the authorization until the drain's
+commit has settled it, asks a front door for the disposition of a leased one
+until its auditor has booked the charge, drops one that ended with no charge,
+and then checks the workspace once with the newest booked settle's idempotency
+key, retrying a retryable charge for about an hour. The note is lost with the
+process, as an accepted settle in memory mode is. No Bigtable work is added;
+typed activity uses its existing atomic operational-analytics delivery intent.
 
 ## 6. Exposure bound
 
