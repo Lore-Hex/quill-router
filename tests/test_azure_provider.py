@@ -46,7 +46,7 @@ _EXPECTED_AZURE_CHAT_IDS = frozenset(
         "x-ai/grok-4.20-reasoning",
     }
 )
-_EXPECTED_AZURE_LAUNCH_IDS = _EXPECTED_AZURE_CHAT_IDS | {azure.DECISION_MODEL_ID}
+_EXPECTED_AZURE_LAUNCH_IDS = _EXPECTED_AZURE_CHAT_IDS | {azure.DECISION_MODEL_ID, "microsoft/microsoft-decision-1.1"}
 _EXPECTED_AZURE_HOLD_IDS = frozenset(
     {
         "cohere/command-a-plus-05-2026",
@@ -81,7 +81,7 @@ def _canary_candidate(
         native_name=native_name,
         version="1",
         model_format=model_format,
-        deployment_name=native_name.replace(".", "-"),
+        deployment_name=azure.DECISION_DEPLOYMENTS.get(model_id, native_name.replace(".", "-")),
         sku="GlobalStandard",
         capacity=sync.MINIMUM_LAUNCH_CAPACITY,
         is_default_version=True,
@@ -1913,12 +1913,12 @@ def test_azure_manifest_registers_prepaid_only_gateway_routes() -> None:
         assert endpoint.usage_type == "Credits"
         assert endpoint.upstream_id == row["upstream_id"]
         assert endpoint.prompt_price_microdollars_per_million_tokens > 0
-        if model_id == azure.DECISION_MODEL_ID:
+        if model_id in azure.DECISION_DEPLOYMENTS:
             assert endpoint.completion_price_microdollars_per_million_tokens == 0
         else:
             assert endpoint.completion_price_microdollars_per_million_tokens > 0
         # Chat models gain a BYOK route; the decision model stays prepaid-only.
-        assert (f"{model_id}@azure/byok" in built) == (model_id != azure.DECISION_MODEL_ID)
+        assert (f"{model_id}@azure/byok" in built) == (model_id not in azure.DECISION_DEPLOYMENTS)
 
 
 @pytest.mark.parametrize(

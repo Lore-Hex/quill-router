@@ -16,6 +16,7 @@ from trusted_router.provider_contracts import OPENAI_IMAGE_26
 
 XAI_IMAGINE_2: Final = "x-ai/grok-imagine-image-2.0"
 HY_IMAGE_NATIVE: Final = "hy-image-v3.5-preview"
+NANO_BANANA_3: Final = "google/gemini-nano-banana-3"
 HY_IMAGE: Final = f"tencent/{HY_IMAGE_NATIVE}"
 # Tencent international image table: 15,000 tokens at $1.60/M, 1K only.
 HY_IMAGE_PRICES: Final = {"1k": 24_000}
@@ -28,11 +29,13 @@ ALIBABA_IMAGES: Final = {
     "qwen/qwen-image-3": ("qwen-image-3.0", 24_754),
     "qwen/qwen-image-3-pro": ("qwen-image-3.0-pro", 34_380),
     "qwen/qwen-image-2.1-pro": ("qwen-image-2.1-pro", 35_333),
+    "qwen/qwen-image-2.1-turbo": ("qwen-image-2.1-turbo", 14_133),
 }
 
 IMAGE_MODEL_IDS: Final[tuple[str, ...]] = (
     *OPENAI_IMAGE_26,
     *ALIBABA_IMAGES,
+    NANO_BANANA_3,
     HY_IMAGE,
     XAI_IMAGINE_2,
     "openai/gpt-image-2.5-flare",
@@ -237,6 +240,13 @@ def image_supported_parameters(model_id: str) -> dict[str, dict[str, object]]:
             "aspect_ratio": {"type": "enum", "values": ["1:1", "3:4", "4:3", "9:16", "16:9", "2:3", "3:2", "9:19.5", "19.5:9", "9:20", "20:9", "1:2", "2:1", "auto"], "default": "auto"},
             "input_references": {"type": "range", "min": 0, "max": 0},
         })
+    elif model_id == NANO_BANANA_3:
+        parameters.update({
+            "resolution": {"type": "enum", "values": ["1K", "2K"], "default": "1K"},
+            "aspect_ratio": {"type": "enum", "values": ["1:1"], "default": "1:1"},
+            "size": {"type": "enum", "values": ["1024x1024", "2048x2048"], "default": "1024x1024"},
+            "input_references": {"type": "range", "min": 0, "max": 0},
+        })
     elif model_id in GEMINI_IMAGE_MODEL_IDS:
         parameters.update(
             {
@@ -335,15 +345,11 @@ def image_pricing_by_resolution(
     )
     return [
         {
-            "billable": "input_text",
+            "billable": billable,
             "unit": "token",
             "cost_usd": float(input_price_per_token),
-        },
-        {
-            "billable": "input_image",
-            "unit": "token",
-            "cost_usd": float(input_price_per_token),
-        },
+        }
+        for billable in (("input_text",) if model_id == NANO_BANANA_3 else ("input_text", "input_image"))
     ] + [
         {
             "billable": "output_image",
@@ -352,4 +358,5 @@ def image_pricing_by_resolution(
             "cost_usd": float(price_per_token * token_count),
         }
         for resolution, token_count in IMAGE_OUTPUT_TOKENS.items()
+        if model_id != NANO_BANANA_3 or resolution in {"1K", "2K"}
     ]

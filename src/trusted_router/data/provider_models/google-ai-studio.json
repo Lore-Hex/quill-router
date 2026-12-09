@@ -1214,24 +1214,26 @@
       "display_name": "Nano Banana 3",
       "title": "google/gemini-nano-banana-3",
       "model_type": "chat",
-      "features": [],
+      "features": [
+        "image-generation"
+      ],
       "input_modalities": [
         "text"
       ],
       "output_modalities": [
-        "text"
+        "image"
       ],
       "endpoints": [
-        "chat/completions"
+        "images"
       ],
       "status": 1,
       "id": "google/gemini-nano-banana-3",
       "upstream_id": "gemini-nano-banana-3",
       "context_length": 131072,
       "max_output_tokens": 65536,
-      "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-08"
+      "routable": true,
+      "input_token_price_per_m": 1500000,
+      "output_token_price_per_m": 30000000
     }
   ],
   "pricing_source": "https://ai.google.dev/gemini-api/docs/pricing"

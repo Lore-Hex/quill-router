@@ -4,6 +4,8 @@ import json
 from datetime import timedelta
 from pathlib import Path
 
+import pytest
+
 from scripts.pricing import refresh
 from scripts.pricing.providers import alibaba
 from trusted_router import provider_lifecycle
@@ -296,6 +298,22 @@ def test_manifest_refresh_appends_new_models_with_tiered_prices(
     assert recovered["cached_input_token_price_per_m"] == 71_000
 
 
+TURBO_PRICE = """# qwen-image-2.1-turbo
+## Pricing
+<Tab title="Germany (Frankfurt)">
+Scope: Global
+<table><tr><th>Billing Item</th><th>Price (USD)</th><th>Unit</th></tr>
+<tr><td>Image Generation</td><td>0.014133</td><td>Per image</td></tr></table>
+</Tab>
+"""
+
+
+@pytest.mark.parametrize("changed", ["0.014133", "Per image", "Germany (Frankfurt)", "Price (USD)"])
+def test_turbo_requires_exact_regional_billing(changed):
+    with pytest.raises(ValueError):
+        alibaba._verify_turbo_tariff(TURBO_PRICE.replace(changed, "different"))
+
+
 def test_unknown_live_model_is_discovered_but_held_until_priced(
     tmp_path: Path,
     monkeypatch,
@@ -325,7 +343,6 @@ def test_unknown_live_model_is_discovered_but_held_until_priced(
                         {"id": "qwen-image-3.0", "created": 9},
                         {"id": "qwen-image-3.0-pro", "created": 9},
                         {"id": "qwen-image-2.1-pro", "created": 9},
-                        {"id": "qwen-image-2.1-turbo", "created": 9},
                     ]
                 }
             )
@@ -333,6 +350,7 @@ def test_unknown_live_model_is_discovered_but_held_until_priced(
     monkeypatch.setattr(alibaba, "MANIFEST_PATH", manifest_path)
     monkeypatch.setattr(alibaba.httpx, "Client", FakeClient)
 
+    monkeypatch.setattr(alibaba, "fetch_html", lambda url: TURBO_PRICE if url == alibaba.TURBO_URL else pytest.fail(url))
     result = alibaba.fetch()
     alibaba.write_provider_manifest(result)
 
@@ -346,13 +364,12 @@ def test_unknown_live_model_is_discovered_but_held_until_priced(
     assert "input_token_price_per_m" not in unresolved
     assert "output_token_price_per_m" not in unresolved
     for mid, price in {"qwen/qwen-image-3": 24754, "qwen/qwen-image-3-pro": 34380,
-                       "qwen/qwen-image-2.1-pro": 35333}.items():
+                       "qwen/qwen-image-2.1-pro": 35333, "qwen/qwen-image-2.1-turbo": 14133}.items():
         image = by_id[mid]
         assert image.get("routable", True)
         assert image["model_type"] == "image" and image["endpoints"] == ["images"]
         assert image["fixed_output_price_microdollars"] == {"1k": price}
         assert mid not in result.prices  # Never publish as token-priced chat.
-    assert by_id["qwen/qwen-image-2.1-turbo"]["routable"] is False
 
 
 def test_alibaba_is_wired_to_hourly_refresh() -> None:

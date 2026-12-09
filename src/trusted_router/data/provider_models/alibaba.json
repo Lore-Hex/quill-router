@@ -5,7 +5,7 @@
   "price_source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
   "generated_at": "2026-12-09T10:24:49Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 92,
+  "model_count": 93,
   "models": [
     {
       "id": "z-ai/glm-5.2",
@@ -2557,6 +2557,31 @@
       ],
       "fixed_output_price_microdollars": {
         "1k": 35333
+      },
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    },
+    {
+      "id": "qwen/qwen-image-2.1-turbo",
+      "upstream_id": "qwen-image-2.1-turbo",
+      "display_name": "Qwen Image 2.1 Turbo",
+      "title": "qwen-image-2.1-turbo",
+      "model_type": "image",
+      "endpoints": [
+        "images"
+      ],
+      "routable": true,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 14133
       },
       "input_token_price_per_m": 0,
       "output_token_price_per_m": 0

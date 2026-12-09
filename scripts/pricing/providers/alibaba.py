@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import httpx
+from bs4 import BeautifulSoup
 
 from scripts.pricing.base import (
     PROVIDER_FETCH_TIMEOUT,
@@ -23,6 +25,7 @@ from scripts.pricing.base import (
     ModelPrice,
     PriceTier,
     ProviderPricingResult,
+    fetch_html,
     guard_manifest_prune,
     reconcile_manifest_tombstones,
     validate,
@@ -36,6 +39,8 @@ from trusted_router.provider_lifecycle import (
 )
 
 SLUG = "alibaba"
+TURBO_ID = "qwen/qwen-image-2.1-turbo"
+TURBO_URL = "https://www.alibabacloud.com/help/en/model-studio/qwen-image-2-1-turbo.md"
 URL = (
     os.environ.get("ALIBABA_BASE_URL")
     or "https://ws-el6e4bpnggpx7g88.eu-central-1.maas.aliyuncs.com/compatible-mode/v1"
@@ -278,6 +283,21 @@ def _manifest_row(
     return row
 
 
+def _verify_turbo_tariff(source: str) -> None:
+    # The billed unit is compiled into the gateway. A different region or
+    # unit cannot be substituted by an automatic price refresh.
+    section = re.search(r"(?ms)^## Pricing\b(.*?)(?:^## |\Z)", source)
+    tabs = re.findall(r'(?s)<Tab title="Germany \(Frankfurt\)">(.*?)</Tab>', section[1] if section else "")
+    if (not re.search(r"(?m)^# qwen-image-2\.1-turbo\s*$", source)
+            or len(tabs) != 1 or "Scope: Global" not in tabs[0]):
+        raise ValueError("alibaba: missing Frankfurt Turbo pricing")
+    rows = [[cell.get_text(strip=True) for cell in row.find_all(["th", "td"])]
+            for row in BeautifulSoup(tabs[0], "html.parser").select("table tr")]
+    rate = f"{ALIBABA_IMAGES[TURBO_ID][1] / 1_000_000:.6f}"
+    if rows != [["Billing Item", "Price (USD)", "Unit"], ["Image Generation", rate, "Per image"]]:
+        raise ValueError("alibaba: Frankfurt Turbo tariff differs from gateway")
+
+
 def fetch() -> ProviderPricingResult:
     global _DISCOVERED_MANIFEST_ROWS  # noqa: PLW0603
 
@@ -328,10 +348,18 @@ def fetch() -> ProviderPricingResult:
         remember_upstream_id(UPSTREAM_ID_MAP, model_id, native_id)
         prices[model_id] = price
 
-    _DISCOVERED_MANIFEST_ROWS = manifest_rows
     errors = validate(prices, EXPECTED_MODELS)
     if errors:
         raise RuntimeError("; ".join(errors))
+    # The compatible-mode listing omits this qualified native-only image
+    # endpoint. Use the dedicated Frankfurt tariff as supplemental evidence.
+    if TURBO_ID in manifest_rows or "qwen/qwen-image-2.1-pro" in manifest_rows:
+        _verify_turbo_tariff(fetch_html(TURBO_URL))
+        if TURBO_ID not in manifest_rows:
+            manifest_rows[TURBO_ID] = _manifest_row(
+                model_id=TURBO_ID, native_id=ALIBABA_IMAGES[TURBO_ID][0], source_row={},
+            )
+    _DISCOVERED_MANIFEST_ROWS = manifest_rows
     return ProviderPricingResult(
         slug=SLUG,
         prices=prices,
