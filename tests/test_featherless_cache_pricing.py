@@ -63,6 +63,7 @@ def _normalize(monkeypatch: pytest.MonkeyPatch, rows: list[dict[str, Any]], html
 @pytest.mark.parametrize("native", [
     "tngtech/DeepSeek-TNG-R1T2-Chimera",
     "Qwen/Qwen1.5-0.5B-Chat",
+    "Qwen/Qwen2-Math-1.5B-Instruct",
     "Qwen/Qwen2-Math-7B",
     "Qwen/Qwen2.5-Coder-3B-Instruct",
     "Qwen/Qwen2.5-VL-3B-Instruct",
