@@ -182,9 +182,9 @@ request ends with its outcome recorded.
 Python still answers, so it still starts what it starts today: the budget
 email and the milestone, for the settles that have them. The usage is booked a
 moment later, so the email's check reads the row and the key's total at one
-moment, and adds this settle's own charge only if the row was still open then. Several at once can still miss
-a crossing. The key's next request catches it, unless its window has reset by
-then.
+moment, and adds this settle's own charge only if the row was still open then.
+Several at once can still miss a crossing. The key's next request catches it,
+unless its window has reset by then.
 
 ### 4.6 What a customer can notice
 
@@ -249,11 +249,10 @@ make the row's copy unnecessary:
 
 A second mark, set at admission and only beside the first, says a stream's
 heartbeats live in the lease. The reaper asks the lease about a row with
-either. Python stops writing for those streams first. Then the edge checks and prices
-them beside Python, and once that matches, answers, reading the row once per
-stream. A stream keeps its marks to the end, so no
-switch moves a live one. An owner that moves ends its streams no more often
-than today.
+either. Python stops writing for those streams first. Then the edge checks
+and prices them beside Python, and once that matches, answers, reading the row
+once per stream. A stream keeps its marks to the end, so no switch moves a
+live one. An owner that moves ends its streams no more often than today.
 
 `qcp:tools/verify-stage-d-stream.py` reads heartbeats from the row on every
 gateway rollout, and `synthetic/cli.py --expect-stage-d` every few minutes.
