@@ -236,6 +236,16 @@ CREATE INDEX IF NOT EXISTS auction_orders_pending
 CREATE INDEX IF NOT EXISTS auction_orders_by_owner
     ON auction_orders (owner, created_at DESC, order_id DESC);
 
+-- The same screen's Open choice, and GET /v1/pool/orders?status=open: one
+-- owner's orders that can still be filled (lifecycle.OPEN_ORDER_STATUSES),
+-- newest first. Partial, so a long history of finished orders is never read
+-- to find a few open ones. views.list_orders writes this set out in its query
+-- instead of binding it, so that every plan, generic ones included, can prove
+-- the query matches this predicate.
+CREATE INDEX IF NOT EXISTS auction_orders_open_by_owner
+    ON auction_orders (owner, created_at DESC, order_id DESC)
+    WHERE status IN ('new', 'partially_filled', 'pending_new');
+
 -- One row per round per grade: the tape. price is NULL when nothing traded.
 -- index_level is the index value the round's pegged limits were resolved at
 -- (at most pricing.MAX_INDEX_LEVEL), NULL when the index had not published
