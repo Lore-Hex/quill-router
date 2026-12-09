@@ -225,6 +225,16 @@ CREATE INDEX IF NOT EXISTS auction_orders_book
     ON auction_orders (grade, deadline)
     WHERE status IN ('new', 'partially_filled');
 
+-- The best bid waiting in a grade, for Pool Instant's price floor
+-- (book._best_waiting_bid): the open book by price, highest first. The read
+-- names this predicate literally, so that a generic plan can use the index.
+-- limit_price > 0 always holds (auction_orders_limit_in_range); it is here so
+-- that only that read, which says it too, can use this index, and the book's
+-- other reads of open orders keep auction_orders_book.
+CREATE INDEX IF NOT EXISTS auction_orders_open_by_grade_price
+    ON auction_orders (grade, limit_price DESC)
+    WHERE status IN ('new', 'partially_filled') AND limit_price > 0;
+
 -- Orders whose hold has no answer yet, for the minute's count of what rests.
 -- The other resting orders are in auction_orders_book.
 CREATE INDEX IF NOT EXISTS auction_orders_pending
@@ -235,6 +245,16 @@ CREATE INDEX IF NOT EXISTS auction_orders_pending
 -- breaking creation-time ties for keyset paging.
 CREATE INDEX IF NOT EXISTS auction_orders_by_owner
     ON auction_orders (owner, created_at DESC, order_id DESC);
+
+-- The same screen's Open choice, and GET /v1/pool/orders?status=open: one
+-- owner's orders that can still be filled (lifecycle.OPEN_ORDER_STATUSES),
+-- newest first. Partial, so a long history of finished orders is never read
+-- to find a few open ones. views.list_orders writes this set out in its query
+-- instead of binding it, so that every plan, generic ones included, can prove
+-- the query matches this predicate.
+CREATE INDEX IF NOT EXISTS auction_orders_open_by_owner
+    ON auction_orders (owner, created_at DESC, order_id DESC)
+    WHERE status IN ('new', 'partially_filled', 'pending_new');
 
 -- One row per round per grade: the tape. price is NULL when nothing traded.
 -- index_level is the index value the round's pegged limits were resolved at

@@ -102,10 +102,12 @@
       "supported_sampling_parameters": [
         "max_tokens"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 290000,
       "output_token_price_per_m": 990000,
-      "cached_input_token_price_per_m": 29000
+      "cached_input_token_price_per_m": 29000,
+      "missing_since": "2026-12-09",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Ergo Abliterated",
@@ -187,7 +189,7 @@
     }
   ],
   "source": "https://api.lyber.ai/v1/models",
-  "generated_at": "2026-12-08T20:44:02Z",
+  "generated_at": "2026-12-09T20:10:28Z",
   "price_scale": "microdollars_per_million",
   "model_count": 7
 }

@@ -8,7 +8,7 @@
   <div>
     <div class="kicker">Public catalog · {{ public_catalog_claim() }} · 100+ providers</div>
     <h1>Find the right model.</h1>
-    <p class="models-hero-lead">{{ public_catalog_claim() }}, searchable by name, family, or provider. Compare input and output prices, inspect cached-input rates, and open every provider route without leaving the page.</p>
+    <p class="models-hero-lead">{% if direct_model_count and routing_model_count %}The API lists {{ direct_model_count }} direct models and {{ routing_model_count }} routers. {% endif %}Search by name, family, or provider. Compare input, cached input, and output prices across routes.</p>
     <div class="models-page-hero-cta">
       <button class="btn primary" type="button" data-action="open-signin" data-signin-mode="signup">Start building</button>
       {% from "_free_tokens.html" import free_tokens_line %}<p class="cta-note hero-free-note">{{ free_tokens_line() }}</p>

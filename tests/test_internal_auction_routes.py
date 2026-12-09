@@ -67,6 +67,7 @@ from trusted_router.token_auction.book import (
     RuleError,
 )
 from trusted_router.token_auction.gateway_desk import (
+    INSTANT_NEEDS_SPOT_MESSAGE,
     ClaimedGrant,
     GatewayDesk,
     IndexUnavailable,
@@ -303,7 +304,7 @@ class _FakeService:
     ) -> None:
         self.book = book if book is not None else _FakeBookWithIdentity()
         self.book_pool = book_pool if book_pool is not None else object()
-        self.fence = SimpleNamespace(require_verified=lambda: None)
+        self.fence = SimpleNamespace(require_verified=lambda: None, paused=lambda: False)
 
     def open(self) -> None:
         return None
@@ -1953,7 +1954,7 @@ def test_announce_unsent_pauses_rate_limit_and_swallows_errors(
         book=object(),
         book_pool=object(),
         open=lambda: None,
-        fence=SimpleNamespace(require_verified=lambda: None),
+        fence=SimpleNamespace(require_verified=lambda: None, paused=lambda: False),
     )
     clock = [10.0]
     sweep_calls: list[Any] = []
@@ -6045,3 +6046,277 @@ def test_pg_claim_grants_upstream_model_for_open_and_plain_grades(
     assert open_grants[0]["model"] == "z-ai/glm-5.3-flash"
     assert open_grants[0]["provider"] == "fireworks"
     assert open_grants[0]["upstream_model"] == "accounts/fireworks/models/glm-5p3-flash"
+
+
+def test_pg_route_register_order_instant_and_e2e_claim_settle_at_buyers_limit(
+    pg_dsn: str,
+    scratch_schema: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """(h, i) Route instant=true/false, strict typing, replay, solo failure, and full claim/settle/charge."""
+    index_level = 133_000_000
+    client, settings = _pg_app_client(
+        pg_dsn,
+        scratch_schema,
+        monkeypatch,
+        quotes={"A": {"value": 133}},
+        grades="advanced",
+    )
+    service = get_auction_service(settings)
+    buyer_ws, buyer_key = _seed_workspace_and_key(
+        user_id="u-rt-inst-buyer",
+        email="rt-inst-buyer@example.com",
+        ws_name="ws-rt-inst-buyer",
+        credits=50_000_000,
+    )
+    seller_ws, _ = _seed_workspace_and_key(
+        user_id="u-rt-inst-seller",
+        email="rt-inst-seller@example.com",
+        ws_name="ws-rt-inst-seller",
+        credits=0,
+    )
+
+    from trusted_router.token_auction.pricing import price_at, split_fee, usage_cost_microdollars
+
+    offer_price = price_at(index_level, 5_000)
+    buyer_limit = ceiling_price(index_level, 10_000)
+    assert buyer_limit > offer_price
+
+    service.book.place_offer(
+        offer_id="off-rt-inst",
+        grade="advanced",
+        owner=seller_ws,
+        provider="tinfoil",
+        model="deepseek/deepseek-v4.1-flash-1017",
+        limit_price=offer_price,
+        max_concurrency=2,
+    )
+    service.book.resume_offer("off-rt-inst")
+
+    expected_keys = {
+        "order_id",
+        "workspace_id",
+        "status",
+        "ceiling_price",
+        "hold_microdollars",
+        "expires_at",
+        "created",
+    }
+
+    # 1. Strict typing refuses non-bool instant.
+    bad_instant = client.post(
+        "/internal/gateway/auction/orders/register",
+        headers=_headers(),
+        json={
+            "order_id": "ord-rt-bad-bool",
+            "batch_id": "batch-rt-bad-bool",
+            "api_key_lookup_hash": buyer_key.lookup_hash,
+            "grade": "advanced",
+            "limit_bps": 10_000,
+            "lifetime_seconds": 60,
+            "on_deadline": "spot",
+            "requests": [[10_000, 1_000]],
+            "instant": "true",
+        },
+    )
+    _assert_typed_error(bad_instant, 400, ErrorType.BAD_REQUEST)
+
+    # 1b. An Instant order choosing "cancel" is refused with the Pool rule
+    # type, which the gateway passes to the buyer as a 400, and nothing is placed.
+    instant_cancel = client.post(
+        "/internal/gateway/auction/orders/register",
+        headers=_headers(),
+        json={
+            "order_id": "ord-rt-inst-cancel",
+            "batch_id": "batch-rt-inst-cancel",
+            "api_key_lookup_hash": buyer_key.lookup_hash,
+            "grade": "advanced",
+            "limit_bps": 10_000,
+            "lifetime_seconds": 60,
+            "on_deadline": "cancel",
+            "requests": [[10_000, 1_000]],
+            "instant": True,
+        },
+    )
+    _assert_typed_error(instant_cancel, 422, ERROR_TYPE_POOL_RULE_REFUSED)
+    assert instant_cancel.json()["error"]["message"] == INSTANT_NEEDS_SPOT_MESSAGE
+    assert service.book.get_order("ord-rt-inst-cancel") is None
+
+    # 2. instant=false matches existing behaviour byte-for-byte (status=new, no solo grant).
+    resp_false = client.post(
+        "/internal/gateway/auction/orders/register",
+        headers=_headers(),
+        json={
+            "order_id": "ord-rt-false",
+            "batch_id": "batch-rt-false",
+            "api_key_lookup_hash": buyer_key.lookup_hash,
+            "grade": "advanced",
+            "limit_bps": 10_000,
+            "lifetime_seconds": 60,
+            "on_deadline": "spot",
+            "requests": [[10_000, 1_000]],
+            "instant": False,
+        },
+    )
+    assert resp_false.status_code == 200, resp_false.text
+    data_false = resp_false.json()["data"]
+    assert set(data_false) == expected_keys
+    assert data_false["status"] == "new"
+    assert data_false["created"] is True
+    assert service.book.list_order_grants("ord-rt-false") == ()
+
+    # 3. instant=true fills immediately, returns status "expired" (matched whole), replay never double-trades.
+    inst_body = {
+        "order_id": "ord-rt-inst-1",
+        "batch_id": "batch-rt-inst-1",
+        "api_key_lookup_hash": buyer_key.lookup_hash,
+        "grade": "advanced",
+        "limit_bps": 10_000,
+        "lifetime_seconds": 60,
+        "on_deadline": "spot",
+        "requests": [[10_000, 2_000], [10_000, 2_000]],
+        "instant": True,
+    }
+    buyer_bal_before = live_credit_summary(buyer_ws, store=STORE)
+    assert buyer_bal_before is not None
+    resp_inst = client.post(
+        "/internal/gateway/auction/orders/register",
+        headers=_headers(),
+        json=inst_body,
+    )
+    assert resp_inst.status_code == 200, resp_inst.text
+    data_inst = resp_inst.json()["data"]
+    assert set(data_inst) == expected_keys
+    assert data_inst["status"] == "expired"
+    assert data_inst["ceiling_price"] == buyer_limit
+    assert data_inst["created"] is True
+
+    # Replay returns same final status with created=False and no second grant.
+    resp_replay = client.post(
+        "/internal/gateway/auction/orders/register",
+        headers=_headers(),
+        json=inst_body,
+    )
+    assert resp_replay.status_code == 200, resp_replay.text
+    data_replay = resp_replay.json()["data"]
+    assert data_replay == {**data_inst, "created": False}
+    assert len(service.book.list_order_grants("ord-rt-inst-1")) == 1
+
+    # 4. instant=true when offer is full -> status "expired", hold immediately released.
+    bal_before_exp = live_credit_summary(buyer_ws, store=STORE)
+    assert bal_before_exp is not None
+    resp_exp = client.post(
+        "/internal/gateway/auction/orders/register",
+        headers=_headers(),
+        json={
+            "order_id": "ord-rt-inst-exp",
+            "batch_id": "batch-rt-inst-exp",
+            "api_key_lookup_hash": buyer_key.lookup_hash,
+            "grade": "advanced",
+            "limit_bps": 10_000,
+            "lifetime_seconds": 60,
+            "on_deadline": "spot",
+            "requests": [[10_000, 1_000]],
+            "instant": True,
+        },
+    )
+    assert resp_exp.status_code == 200, resp_exp.text
+    data_exp = resp_exp.json()["data"]
+    assert set(data_exp) == expected_keys
+    assert data_exp["status"] == "expired"
+    assert data_exp["created"] is True
+    bal_after_exp = live_credit_summary(buyer_ws, store=STORE)
+    assert bal_after_exp is not None and bal_after_exp["available"] == bal_before_exp["available"]
+
+    # 5. End-to-end claim & settle of the solo grant charges at buyer's limit.
+    claim_resp = client.post(
+        "/internal/gateway/auction/grants/claim",
+        headers=_headers(),
+        json={
+            "order_id": "ord-rt-inst-1",
+            "gateway_id": "pool:batch-rt-inst-1",
+            "limit": 10,
+            "lease_seconds": 300,
+        },
+    )
+    assert claim_resp.status_code == 200, claim_resp.text
+    grants = claim_resp.json()["data"]["grants"]
+    assert len(grants) == 1
+    assert grants[0]["quantity"] == 2
+    assert grants[0]["price"] == buyer_limit
+    grant_id = grants[0]["grant_id"]
+
+    settle_resp = client.post(
+        "/internal/gateway/auction/grants/settle",
+        headers=_headers(),
+        json={
+            "grant_id": grant_id,
+            "gateway_id": "pool:batch-rt-inst-1",
+            "delivered_quantity": 2,
+            "input_tokens": 8_000,
+            "output_tokens": 1_500,
+            "cached_tokens": 2_000,
+        },
+    )
+    assert settle_resp.status_code == 200, settle_resp.text
+    settled_data = settle_resp.json()["data"]
+    expected_charge = usage_cost_microdollars(
+        buyer_limit,
+        input_tokens=8_000,
+        output_tokens=1_500,
+        cached_tokens=2_000,
+    )
+    expected_provider, expected_fee = split_fee(expected_charge, settings.auction_fee_bps)
+    assert settled_data["status"] == "settled"
+    assert settled_data["charged_microdollars"] == expected_charge
+    assert settled_data["provider_microdollars"] == expected_provider
+    assert settled_data["fee_microdollars"] == expected_fee
+    seller_after = live_credit_summary(seller_ws, store=STORE)
+    buyer_after = live_credit_summary(buyer_ws, store=STORE)
+    assert seller_after is not None and seller_after["available"] == expected_provider
+    assert buyer_after is not None and buyer_after["available"] == (
+        buyer_bal_before["available"] - expected_charge
+    )
+
+    # 6. Solo failure at the book layer is logged and route still returns 200 with status "new".
+    sentinel_detail = "route-solo-error-text-never-log"
+
+    def _boom_fill_instant(
+        self: AuctionBook,
+        order_id: str,
+        *,
+        index_level: int | None = None,
+        expire_only: bool = False,
+    ) -> Any:
+        _ = (self, order_id, index_level, expire_only)
+        raise RuntimeError(sentinel_detail)
+
+    monkeypatch.setattr(AuctionBook, "fill_instant", _boom_fill_instant)
+    with caplog.at_level(logging.ERROR, logger="trusted_router.token_auction.gateway_desk"):
+        resp_fail = client.post(
+            "/internal/gateway/auction/orders/register",
+            headers=_headers(),
+            json={
+                "order_id": "ord-rt-inst-fail",
+                "batch_id": "batch-rt-inst-fail",
+                "api_key_lookup_hash": buyer_key.lookup_hash,
+                "grade": "advanced",
+                "limit_bps": 10_000,
+                "lifetime_seconds": 60,
+                "on_deadline": "spot",
+                "requests": [[10_000, 1_000]],
+                "instant": True,
+            },
+        )
+    assert resp_fail.status_code == 200, resp_fail.text
+    data_fail = resp_fail.json()["data"]
+    assert set(data_fail) == expected_keys
+    assert data_fail["status"] == "new"
+    assert data_fail["created"] is True
+    assert any(
+        rec.getMessage()
+        == "auction_desk.instant_failed order_id=ord-rt-inst-fail error_type=RuntimeError"
+        for rec in caplog.records
+    )
+    assert all(sentinel_detail not in rec.getMessage() for rec in caplog.records)

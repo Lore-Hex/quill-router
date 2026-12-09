@@ -1,8 +1,42 @@
 """Tariffs for qualified DeepInfra native endpoints outside its chat feed."""
+from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
+from trusted_router.provider_contracts import DREX_DECISIONS
+
 RERANK_NATIVE = frozenset({"Qwen/Qwen3-Reranker-0.6B", "Qwen/Qwen3-Reranker-8B"})
+
+
+def drex_row(row: dict[str, Any], observed: datetime) -> dict[str, Any] | None:
+    """Renew only the reviewed live offer. The numeric rate already includes the discount."""
+    mid = row.get("model_name")
+    price = row.get("pricing")
+    if (mid not in DREX_DECISIONS or row.get("type") != "decision"
+            or any(row.get(k) for k in ("private", "deprecated", "replaced_by"))
+            or not isinstance(price, dict) or price.get("type") != "tokens"
+            or price.get("short") != "$0.12 / 1M tokens" or price.get("discount") != 0.5
+            or price.get("discount_ends_at") is not None or price.get("table") is not None
+            or price.get("rate_per_input_token_cached") != 1 or row.get("max_tokens") != 262144):
+        return None
+    try:
+        rate = Decimal(str(price.get("cents_per_input_token"))) * 10_000_000_000
+        output = Decimal(str(price.get("cents_per_output_token")))
+    except InvalidOperation:
+        return None
+    if rate != 120_000 or output != 0:
+        return None
+    # This is our own freshness ceiling, not a claim about the provider's end date.
+    # Bucket checks to avoid a release on every hourly refresh.
+    deadline = observed.replace(hour=observed.hour // 12 * 12, minute=0, second=0, microsecond=0) + timedelta(days=1)
+    return {
+        "id": mid, "upstream_id": mid, "display_name": "Drex Max Finance" if mid.endswith("-finance") else "Drex Max",
+        "model_type": "decision", "input_modalities": ["text"], "output_modalities": ["decision"],
+        "endpoints": ["decide"], "context_length": row["max_tokens"],
+        "supported_sampling_parameters": [], "supported_features": [],
+        "input_token_price_per_m": int(rate), "output_token_price_per_m": 0,
+        "pricing_valid_until": deadline.isoformat(), "pricing_source": "https://api.deepinfra.com/models/list",
+    }
 
 
 def tariff(row: dict[str, Any], *, audio: bool) -> int:

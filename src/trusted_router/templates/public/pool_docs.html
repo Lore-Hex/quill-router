@@ -7,8 +7,9 @@
     <span class="eyebrow">Minute-cadence batch auction</span>
     <h2>What Pool is</h2>
     <p>Pool is an auction that runs once a minute. You send a batch, name a capability grade instead of a model, the highest price you will pay, and how long you can wait.</p>
-    <p>Each minute one price is set per grade, and your requests run when that price is at or below your limit; you pay the round's price, never more than your limit. In the auction every request runs on a confidential-compute route, and each result names the model that ran.</p>
+    <p>Each minute one price is set per grade, and your requests run when that price is at or below your limit; you pay the round's price, never more than your limit. In the auction every request runs on a confidential-compute route unless you choose <code>"open"</code>, and each result names the model that ran.</p>
     <p>If no round reaches your price before your deadline, your requests run at the ordinary price, or not at all if you choose <code>"cancel"</code>.</p>
+    <p>Cannot wait a minute? <a href="#pool-instant">Pool Instant</a> matches your batch at once, at your own max price.</p>
     <p>Do you run models? See <a href="/docs/pool/providers">Pool for providers</a>.</p>
   </div>
   <div class="copy-terminal">
@@ -112,19 +113,41 @@ print(batch["results"])</code></pre>
             </tr>
             <tr>
               <td><code>pool.finish_within</code></td>
-              <td>How long the order may wait: a whole number and a unit (<code>s</code>, <code>m</code>, <code>h</code>, or <code>d</code>), for example <code>"60s"</code>, <code>"5m"</code>, <code>"15m"</code>, <code>"4h"</code>, <code>"2d"</code>, or <code>"7d"</code>. From 60 seconds to 28 days. A longer wait lets you bid lower; it is not a promise that your price is met.</td>
+              <td>How long the order may wait: a whole number and a unit (<code>s</code>, <code>m</code>, <code>h</code>, or <code>d</code>), for example <code>"60s"</code>, <code>"5m"</code>, <code>"15m"</code>, <code>"4h"</code>, <code>"2d"</code>, or <code>"7d"</code>. From 60 seconds to 28 days. A longer wait lets you bid lower; it is not a promise that your price is met. Or <code>"instant"</code>: see <a href="#pool-instant">Pool Instant</a>.</td>
             </tr>
             <tr>
               <td><code>pool.on_deadline</code></td>
-              <td><code>"spot"</code> or <code>"cancel"</code>. <code>on_deadline</code> defaults to "spot". Requests still open at the deadline then run at the ordinary price: each is sent to the router's ordinary alias for the grade (<code>trustedrouter/&lt;grade&gt;</code>, for example <code>trustedrouter/professional</code>), with confidential providers only unless <code>min_privacy</code> is "open", and is charged at the ordinary price of the model that runs it, which can be above your bid. With "cancel" the open requests are not run and not charged.</td>
+              <td><code>"spot"</code> or <code>"cancel"</code>. <code>on_deadline</code> defaults to "spot". Requests still open at the deadline then run at the ordinary price: each is sent to the router's ordinary alias for the grade (<code>trustedrouter/&lt;grade&gt;</code>, for example <code>trustedrouter/professional</code>), with confidential providers only unless <code>min_privacy</code> is "open", and is charged at the ordinary price of the model that runs it, which can be above your bid. With "cancel" the open requests are not run and not charged. A batch with <code>"finish_within": "instant"</code> must use "spot" and cannot use "cancel".</td>
             </tr>
             <tr>
               <td><code>pool.min_privacy</code></td>
-              <td>Optional: <code>"confidential"</code> (the default) or <code>"open"</code>. During the auction every order is served by confidential providers only, whatever this field says. The field decides the run at the ordinary price after a missed deadline: with "confidential" that run is limited to confidential providers of the grade's alias; with "open" it may use any provider of the alias (more capacity, no confidentiality promise for that run). Any other value is refused with HTTP 400.</td>
+              <td>Optional: <code>"confidential"</code> (the default) or <code>"open"</code>. With "confidential" your requests run only on confidential-compute routes that TrustedRouter has verified, in the auction and after a missed deadline. With "open" your order goes into a second auction for the same grade, with its own price each minute, where any provider that already serves a model of the grade for TrustedRouter credits may compete; after a missed deadline the run at the ordinary price may use any provider of the alias. Open means more capacity and often a lower price, with no confidentiality promise. Thinking and reasoning settings are refused on "open" batches. Any other value is refused with HTTP 400.</td>
             </tr>
           </tbody>
         </table>
       </div>
+    </div>
+  </div>
+
+  <div class="panel" id="pool-instant">
+    <div class="panel-head"><h2>Pool Instant</h2></div>
+    <div class="panel-body">
+      <p>Send <code>"finish_within": "instant"</code> and your batch does not wait for the minute's auction. It is matched at once, alone, against the providers that have free capacity right now, cheapest first. No other buyer's order takes part.</p>
+      <ul class="check-list">
+        <li><strong>You pay your own max price.</strong> Every request that is matched is charged at your <code>max_price</code>, not at a round's price. A buyer who waits with the others pays the round's one price, which is usually lower. Instant costs more because it does not wait.</li>
+        <li><strong>Your max price must clear the Instant floor.</strong> An Instant batch is matched only if your <code>max_price</code> is at least 10% above the cheapest offer, and at least 10% above the highest max price among the other buyers' open orders in the grade that the match reads. It reads them once, as your batch is matched: an order funded after that read is not counted, and neither is one past its deadline by then, even if a minute auction already under way can still match it. Below the floor nothing is matched, and everything in the batch not yet matched runs at once at the ordinary price.</li>
+        <li><strong>Nothing waits.</strong> What is not matched runs at once at the ordinary price, so an Instant batch must use <code>"on_deadline": "spot"</code> (the default) and cannot use "cancel". If the instant match cannot run at that moment, the batch is handled as an ordinary 60 second order.</li>
+        <li><strong>Everything else is the same.</strong> The hold, the batch id, polling, results, and <code>min_privacy</code> work as for any Pool batch.</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="panel" id="pool-orders">
+    <div class="panel-head"><h2>See your orders</h2></div>
+    <div class="panel-body">
+      <p>Every Pool batch is one order. The console lists them at <a href="/console/pool">Pool orders</a>, with an <strong>Open</strong> choice for the ones still waiting.</p>
+      <p>With a management key, <code>GET {{ control_plane_api_base_url }}/pool/orders</code> returns the same list: open orders by default, newest first, or every order with <code>?status=all</code>. Each entry has the order and batch id, the grade, the status, your limit, the deadline, how many requests are open, running and done, and what is held and charged. Pass <code>next_before</code> from one page as <code>before</code> to read the next.</p>
+      <p>An order is open while it can still be filled: it is being placed, is waiting for a round, or is partly filled. An Instant order is almost never open, because it ends in the call that places it.</p>
     </div>
   </div>
 
@@ -145,7 +168,7 @@ print(batch["results"])</code></pre>
   <div class="panel">
     <div class="panel-head"><h2>Money, holds, and status codes</h2></div>
     <div class="panel-body">
-      <p>When the batch is accepted, its worst case at your limit is held from your credits (each request's input is counted by the bytes of its body, its output by its cap). You are charged for the tokens that ran, at the price of the round that ran them; what is left of the hold is released when the order is final.</p>
+      <p>When the batch is accepted, its worst case at your limit is held from your credits (each request's input is counted by the bytes of its body, its output by its cap). You are charged for the tokens that ran, at the price of the round that ran them (for Pool Instant, at your max price); what is left of the hold is released when the order is final.</p>
       <ul class="check-list">
         <li><strong>HTTP 402</strong>: your credits do not cover the hold, so the batch is refused.</li>
         <li><strong>HTTP 403</strong>: API keys that carry a spend cap are refused for now.</li>

@@ -31,20 +31,31 @@ Decision records it depends on:
 
 ## Hard rules
 
+**Every new provider must include automatic catalog refresh.** Register its
+adapter in the scheduled pricing workflow, traverse every inventory page,
+and test discovery of an ID not in the launch snapshot. Verify native ID,
+modality, tariff (including cache), actual usage and serving eligibility before
+publication. Never infer privacy approval from discovery. If upstream cannot
+support automatic qualification, report the blocker rather than shipping a
+static-only list. See the new-provider checklist in `docs/runbook.md`.
+
 **CI has three gates. Run all three locally before claiming done.**
 
 ```bash
-uv run ruff check . && uv run mypy && uv run pytest -q
+uv run ruff check . && uv run mypy && uv run python -m pytest -q
 ```
+
+* On a Mac, always `uv run python -m pytest`, never `uv run pytest`: the `pytest` script
+  leaks kernel memory until the machine panics, and `tests/macos_launch_guard.py` refuses it.
 
 * **Never run `ruff format .`** — CI only runs `ruff check`, and formatting the tree
   produces an enormous unrelated diff.
 * Coverage must stay **≥ 70%**.
 * `uv run mypy` is a real gate. Green ruff + pytest locally still fails CI without it.
-* `uv run pytest` selects what CI's release jobs run: it skips `proof_oracle` (over an hour
+* Plain pytest selects what CI's release jobs run: it skips `proof_oracle` (over an hour
   of frozen-main differentials; CI shards it) and `provider_health` (live provider state).
   When you touch async settle or billing, run the oracle explicitly:
-  `uv run pytest -q -n 4 -m proof_oracle tests/test_async_settle_proof_oracle.py`.
+  `uv run python -m pytest -q -n 4 -m proof_oracle tests/test_async_settle_proof_oracle.py`.
 
 **Run the FULL suite, not just your new file.** Test pollution here is real: this repo has a
 module-global `STORE` proxy that forwards via `__getattr__`, and `monkeypatch.setattr(STORE, ...)`

@@ -176,6 +176,13 @@ class DirectOpenAIProvider:
             rows = _catalog_rows(payload, slug=self.spec.slug)
         else:
             rows = self.spec.catalog_loader(api_key)
+        result = self._price_rows(api_key, catalog_url, rows)
+        self._fetched = True
+        return result
+
+    def _price_rows(
+        self, api_key: str, catalog_url: str, rows: list[dict[str, Any]],
+    ) -> ProviderPricingResult:
         if self.spec.normalize_rows is not None:
             rows = self.spec.normalize_rows(rows)
 
@@ -306,10 +313,12 @@ class DirectOpenAIProvider:
                 *([f"{len(deferred)} candidates remain held pending a canary"] if deferred else []),
             ],
         )
-        self._fetched = True
         return result
 
-    def write_provider_manifest(self, result: ProviderPricingResult, *, pricing_source_url: str | None = None) -> list[str]:
+    def write_provider_manifest(
+        self, result: ProviderPricingResult, *, pricing_source_url: str | None = None,
+        qualified_fixed_image_prices: dict[str, dict[str, int]] | None = None,
+    ) -> list[str]:
         if not self._fetched:
             raise RuntimeError(f"{self.spec.slug}: fetch must succeed before writing manifest")
         return write_discovered_chat_manifest(
@@ -320,4 +329,5 @@ class DirectOpenAIProvider:
             pricing_source_url=pricing_source_url or self.spec.pricing_source_url,
             operator_hold_reasons=self._operator_holds(result.prices),
             confirmed_disabled_ids=self.spec.confirmed_disabled_model_ids,
+            qualified_fixed_image_prices=qualified_fixed_image_prices,
         )

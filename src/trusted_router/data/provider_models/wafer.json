@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for Wafer serverless API. Refreshed hourly from Wafer's OpenAI-compatible /v1/models feed.",
   "provider": "wafer",
   "source": "https://pass.wafer.ai/v1/models",
-  "generated_at": "2026-12-08T20:44:02Z",
+  "generated_at": "2026-12-09T20:10:28Z",
   "price_scale": "microdollars_per_million",
   "zdr_header": "Wafer-ZDR: required",
   "model_count": 19,
@@ -236,9 +236,9 @@
       "zdr_supported": true,
       "context_length": 1048576,
       "routable": true,
-      "input_token_price_per_m": 200000,
-      "output_token_price_per_m": 1800000,
-      "cached_input_token_price_per_m": 180000,
+      "input_token_price_per_m": 180000,
+      "output_token_price_per_m": 1400000,
+      "cached_input_token_price_per_m": 178000,
       "supported_features": [
         "tools",
         "json-mode",
@@ -255,9 +255,9 @@
       ],
       "zdr_supported": true,
       "context_length": 1048576,
-      "input_token_price_per_m": 140000,
-      "output_token_price_per_m": 280000,
-      "cached_input_token_price_per_m": 28000,
+      "input_token_price_per_m": 120000,
+      "output_token_price_per_m": 170000,
+      "cached_input_token_price_per_m": 24000,
       "routable": true,
       "supported_features": [
         "tools",
@@ -359,9 +359,9 @@
       "output_modalities": [
         "text"
       ],
-      "input_token_price_per_m": 130000,
+      "input_token_price_per_m": 70000,
       "output_token_price_per_m": 500000,
-      "cached_input_token_price_per_m": 8000
+      "cached_input_token_price_per_m": 6500
     },
     {
       "id": "minimax/minimax-m3.1-flash",
@@ -406,7 +406,7 @@
         "structured-outputs",
         "reasoning"
       ],
-      "context_length": 1048576,
+      "context_length": 770000,
       "input_modalities": [
         "text",
         "image"
@@ -432,7 +432,7 @@
         "structured-outputs",
         "reasoning"
       ],
-      "context_length": 1048576,
+      "context_length": 770000,
       "input_modalities": [
         "text",
         "image"

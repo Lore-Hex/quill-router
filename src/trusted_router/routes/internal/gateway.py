@@ -1975,7 +1975,10 @@ def _authorize_gateway_sync_impl(
             if admitted is not None:
                 # Admitted under a lease, but no authorization row: give the
                 # hold back now, so it is not held until the lease drains.
-                _fastpath_release_after_failure(settings, admitted, authorization_id=authorization_id)
+                _fastpath_release_after_failure(
+                    settings, admitted, authorization_id=authorization_id,
+                    boot_kid=boot_auth.kid if boot_auth is not None else None,
+                )
 
         try:
             with gateway_phase("store_ms", after="post_commit_ms"):
@@ -5929,16 +5932,21 @@ def _fastpath_admission(
     return admitted
 
 
-def _fastpath_release_after_failure(settings: Settings, admitted: _fastpath.Admitted, *, authorization_id: str) -> None:
+def _fastpath_release_after_failure(
+    settings: Settings, admitted: _fastpath.Admitted, *, authorization_id: str, boot_kid: str | None,
+) -> None:
     """A hold admitted under a lease whose authorization row was not
     written: refunded at once, best effort, so the hold ends now rather
     than when the lease drains. A refund that cannot be sent is logged; the
     hold then ends with the lease (docs/design/fast-admission-pilot.md)."""
+    from trusted_router.services import fastpath_settle
+
     client = _fastpath_front_door(settings)
     if client is None:
         return
     try:
-        terminal = client.refund(envelope=admitted.envelope, money={"charge": 0, "estimate": 0})
+        boot = fastpath_settle.boot_binding(boot_kid, authorization_id=authorization_id)
+        terminal = client.refund(envelope=admitted.envelope, money={"boot": boot, "charge": 0, "estimate": 0})
     except _fastpath.FrontDoorUnavailable:
         logger.error("fastpath pilot hold not released after a failed insert authorization_id=%s", authorization_id)
         return

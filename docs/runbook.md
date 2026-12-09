@@ -626,8 +626,13 @@ Touchpoints, in order:
 1. `src/trusted_router/catalog.py`:
    - `PROVIDERS` dict — add a `Provider(slug=..., name=..., supports_prepaid=True)`
    - `GATEWAY_PREPAID_PROVIDER_SLUGS` — add the slug
-2. `scripts/pricing/providers/<provider>.py` — new scraper (template:
-   copy `gmi.py` for API-direct, `parasail.py` for operator-pasted rates).
+2. Register a scheduled adapter in `scripts/pricing/refresh.py` and wire
+   provider-specific inventory checks in `scripts/check_price_coverage.py`.
+   Read all pages through the catalog fetcher. Check every supported model
+   type against real rates and the matching serving API, including input-only
+   billing where applicable. Test that an unseen ID can enter discovery
+   without editing a launch allowlist. Hold unsupported and unqualified
+   routes, preserve price guards, and review retention separately.
 3. `scripts/ingest_openrouter_catalog.py::PROVIDER_NAME_TO_SLUG` — add
    the OR-side provider name → slug mapping.
 4. `scripts/deploy/secrets.sh` — add `ensure_secret_from_env_file` for
@@ -2267,7 +2272,28 @@ then spends up to about 20 seconds on pause emails that are still owed.
 
 - `trusted-router-pool-schema` applies the schema. Nothing schedules it and
   no release runs it: only the command in "First run" executes it (5
-  minute limit).
+  minute limit). A release does give the job the new image, but it does
+  not create an index added to `schema.sql` (such as
+  `auction_orders_open_by_owner`, for a buyer's open orders, or
+  `auction_orders_open_by_grade_price`, for the Pool Instant floor):
+  someone has to apply it, by running the job again with step 4's command
+  or by hand with the same definition. Running the job again is safe, but
+  not free:
+  it applies the whole file in one transaction, and a lock it takes on a
+  table is held until that transaction ends. While the job waits for a
+  lock that blocks writes, transactions already writing to the table go
+  on, but new writes queue behind the job. Once the job has the lock, no
+  write to the table proceeds until the job's transaction commits or
+  aborts, which includes any wait for a lock later in the file. `CREATE INDEX IF NOT
+  EXISTS` takes a lock that blocks writes to the table even when the
+  index exists and nothing is built. Run the job when such a pause is
+  acceptable. On a large table, build the index by hand first with
+  `CREATE INDEX CONCURRENTLY` and the same definition: that takes the
+  build out of the job, not the job's locks. If a concurrent build fails,
+  check whether it left an index of that name marked invalid
+  (`pg_index.indisvalid` is false). The job skips any index whose name
+  exists, valid or not, so drop an invalid one with `DROP INDEX
+  CONCURRENTLY` and build it again.
 - `trusted-router-pool-round` makes one run and ends (150 second limit). An
   execution needs half a minute to two minutes to start, so it is the tool
   for a run by hand, and the fence's commands run in it too. It runs at
@@ -2839,23 +2865,33 @@ set the variable to `dark` before it, or have the switch written by then.
 
 While the rounds are stopped nothing does a round's work:
 
-- No matching. Open orders and offers stay in the book as they are.
-- No expiry. Only a round expires an order, so an order past its deadline
-  stays open, and its hold stays held, until a round after you resume
-  expires it. What is left of its hold is released once none of its granted
-  work is outstanding: at once if it has none, otherwise when its last
-  grant finishes or lapses.
+- No matching of resting orders. Open orders and offers stay in the book as
+  they are. With the pause switch written, an Instant order is not matched
+  either: it is ended at once, unfilled, and its hold goes back while the
+  book is still verified. If you stopped the rounds the other way (the
+  worker deleted and the schedule paused, the switch not written), Instant
+  orders are still matched, each in its own solo round, until the book stops
+  being verified ten minutes after the last good run; after that new orders
+  answer 503. To stop those too, write the switch as soon as the command can
+  run, or close Pool.
+- No expiry of resting orders. Apart from Instant orders (above), only a
+  round expires an order, so a resting order past its deadline stays open,
+  and its hold stays held, until a round after you resume expires it. What
+  is left of its hold is released once none of its granted work is
+  outstanding: at once if it has none, otherwise when its last grant
+  finishes or lapses.
 - No lapse of grants that were offered and never claimed, or claimed and
   never finished.
 - No drain of the ledger outbox. Every money movement of the exchange is an
   instruction there (`hold`, `charge`, `release`). With Pool open the
-  service applies an order's own instructions as it takes the order, cancels
-  it or settles its work, so money still moves for the first ten minutes of
-  a pause. What waits for a run meanwhile is what the service could
-  not apply at that moment (it logs `auction_desk.apply_ledger_failed`, or
-  one of the `auction_ledger` lines under "What to watch"), and what only a
-  round starts: the return of an expired order's hold, or of one whose last
-  granted work lapsed.
+  service applies an order's own instructions as it takes the order, ends an
+  Instant order, cancels an order or settles its work, so money still moves
+  for the first ten minutes of a pause. What waits for a run meanwhile is
+  what the service could not apply at that moment (it logs
+  `auction_desk.apply_ledger_failed`, or one of the `auction_ledger` lines
+  under "What to watch"), and what only a round starts: the return of a
+  resting order whose deadline passed, or of one whose last granted work
+  lapsed.
 - After ten minutes, no new order and no new claim: both answer 503
   `pool_unavailable` until a run has found the book open again ("The fence",
   below). Work already claimed can still be renewed and settled, and orders
@@ -2868,10 +2904,11 @@ so the first run after `resume` carries on where the last one stopped.
 
 What each off state means for orders that already rest in the book:
 
-- **The rounds paused, whatever the variable says.** Only a run expires
-  orders and lapses grants. So while there is none, an order that
-  is not cancelled keeps its hold, past its deadline too: a long stop
-  leaves buyers' money held until the rounds run again. The first
+- **The rounds paused, whatever the variable says.** Apart from Instant
+  orders (which, with the pause switch written, are not matched and are ended
+  at once), only a run expires orders and lapses grants. So while there is none, a resting
+  order that is not cancelled keeps its hold, past its deadline too: a long
+  stop leaves buyers' money held until the rounds run again. The first
   round of each grade after a resume expires every one of its orders that
   is past its deadline, in that one round. What is left of each one's
   hold goes back once none of its granted work is outstanding: at once if
@@ -3095,6 +3132,24 @@ debited until someone returns them by hand.
   ```bash
   gcloud logging read \
     'resource.type="cloud_run_revision" AND resource.labels.service_name="trusted-router-pool-rounds" AND ("auction_rounds." OR "Timeout")' \
+    --project=quill-cloud-proxy --freshness=6h --limit=20 --format='value(timestamp,textPayload)'
+  ```
+
+- **Instant orders.** The service, not the worker, runs an Instant order's
+  solo round, so these lines are in the service's log.
+  `auction_desk.instant_failed` (with `order_id` and `error_type`): the solo
+  step raised an error, and the order rests for its 60 seconds like an
+  ordinary one. `error_type=ConflictError` is the 3 second lock wait limit: a
+  few are normal when many Instant orders arrive for one grade at once.
+  `auction_desk.instant_skipped` (with `reason`): `paused` or
+  `pause_unreadable` means the order was ended unfilled because rounds are
+  paused or the switch could not be read; `stopped`, `unverified` or
+  `missing` means the book was not verified and the order was left as it
+  was. Nothing pages on these lines yet.
+
+  ```bash
+  gcloud logging read \
+    'resource.type="cloud_run_revision" AND resource.labels.service_name="trusted-router" AND "auction_desk.instant_"' \
     --project=quill-cloud-proxy --freshness=6h --limit=20 --format='value(timestamp,textPayload)'
   ```
 

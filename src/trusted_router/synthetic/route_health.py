@@ -9,7 +9,9 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from trusted_router.catalog_data import ModelEndpoint
+from trusted_router.probed_routes import rotation_candidates as rotation_candidates
 from trusted_router.provider_error_detail import parse_error_message
+from trusted_router.provider_manifest_policy import ROW_ONLY_PRICE_DEADLINES
 from trusted_router.provider_reliability import PROVIDER_FUNDING_ERROR_TYPE
 from trusted_router.storage_models import (
     ProviderBenchmarkSample,
@@ -17,7 +19,6 @@ from trusted_router.storage_models import (
     scrub_provider_error_message,
 )
 from trusted_router.store_protocol import Store
-from trusted_router.synthetic.probes import rotation_candidates
 
 logger = logging.getLogger(__name__)
 
@@ -337,10 +338,8 @@ def _qualified_at(
 
 
 def probed_routes() -> frozenset[tuple[str, str]]:
-    """Every (provider, model) the configured-route probes watch: the chat
-    routes a provider serves on our own key in this catalog. Unserved-route
-    evidence can only name these, and the unserved-route hold counts a
-    provider's routes from the same list (unserved_route_hold_plan)."""
+    """trusted_router.probed_routes.probed_routes, from this module's
+    rotation_candidates (which tests replace)."""
     return frozenset(
         (provider, model)
         for provider, models in rotation_candidates().items()
@@ -1159,25 +1158,45 @@ def report_route_health_unevaluable(exc: BaseException) -> None:
     )
 
 
+CATALOG_FRESHNESS_WARNING_HOURS = 48
+# Row-only offers (ROW_ONLY_PRICE_DEADLINES) carry our own rolling freshness
+# ceiling: each published price refresh sets it to the most recent 12-hour boundary
+# plus a day, so it is always 12-24 hours away and the 48-hour window would
+# flag it permanently. Fewer than six hours left means no refresh has renewed
+# it for at least six hours past a boundary, which is worth a page.
+ROLLING_ROW_DEADLINE_WARNING_HOURS = 6
+
+
 def report_catalog_freshness(
     *, endpoints: Iterable[ModelEndpoint] | None = None, now: dt.datetime | None = None,
 ) -> list[str]:
-    """Alert before runtime expiry hides a provider, without reading request data."""
+    """Alert before runtime expiry hides a provider, without reading request data.
+
+    The provider-wide message is reserved for the case where every one of the
+    provider's routes expires. Routes without a deadline never expire, so they
+    count as serving: a provider whose only deadlines are a few promotional
+    rows gets the per-model message instead.
+    """
     from trusted_router.catalog import MODEL_ENDPOINTS
     from trusted_router.synthetic.alerts import ops_alert
 
     now = now or dt.datetime.now(dt.UTC)
-    soon = now + dt.timedelta(hours=48)
-    by_provider: dict[str, list[tuple[dt.datetime, ModelEndpoint]]] = {}
+    soon = now + dt.timedelta(hours=CATALOG_FRESHNESS_WARNING_HOURS)
+    rolling_soon = now + dt.timedelta(hours=ROLLING_ROW_DEADLINE_WARNING_HOURS)
+    by_provider: dict[str, list[tuple[dt.datetime | None, ModelEndpoint]]] = {}
     for endpoint in MODEL_ENDPOINTS.values() if endpoints is None else endpoints:
-        if endpoint.catalog_valid_until is not None:
-            by_provider.setdefault(endpoint.provider, []).append((endpoint.catalog_valid_until, endpoint))
+        by_provider.setdefault(endpoint.provider, []).append((endpoint.catalog_valid_until, endpoint))
     flagged = []
     for provider, routes in sorted(by_provider.items()):
-        expiring = [route for deadline, route in routes if deadline <= soon]
+        rolling = ROW_ONLY_PRICE_DEADLINES.get(provider, frozenset())
+        expiring = [
+            (deadline, route) for deadline, route in routes
+            if deadline is not None
+            and deadline <= (rolling_soon if getattr(route, "model_id", None) in rolling else soon)
+        ]
         if not expiring:
             continue
-        deadline = min(deadline for deadline, _route in routes)
+        deadline = min(deadline for deadline, _route in expiring)
         expired = deadline <= now
         if len(expiring) == len(routes):
             state = "expired" if expired else "expires within 48 hours"
@@ -1188,10 +1207,15 @@ def report_catalog_freshness(
         else:
             # A row-level price deadline (one model's promotion) ends only
             # that model's routes; the provider's other routes keep serving.
-            models = ", ".join(sorted({route.model_id for route in expiring}))
+            models = ", ".join(sorted({route.model_id for _deadline, route in expiring}))
+            window = (
+                ROLLING_ROW_DEADLINE_WARNING_HOURS
+                if all(getattr(route, "model_id", None) in rolling for _deadline, route in expiring)
+                else CATALOG_FRESHNESS_WARNING_HOURS
+            )
             message = (
                 f"catalog-freshness: {provider} models {models} "
-                f"{'expired' if expired else 'expire within 48 hours'}; "
+                f"{'expired' if expired else f'expire within {window} hours'}; "
                 f"deadline={deadline.isoformat()}. Only these models' routes are affected; "
                 "the next price refresh after the deadline restores them at the current price."
             )

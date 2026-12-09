@@ -60,6 +60,19 @@ MIN_REMOVED_MODELS_FOR_MASS_REMOVAL = 10
 # route, dimension, old value, or new value still fails closed.
 APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
     {
+        # 2026-12-09: api.deepinfra.com/models/list and
+        # deepinfra.com/inclusionAI/LingSante-3.1-air-VL agree: $0.12 input,
+        # $0.36 output, $0.024 cached per million. Only the manifest has cache.
+        ("inclusionai/lingsante-3.1-air-vl [deepinfra:deepinfra/fp4:inclusionAI/LingSante-3.1-air-VL]",
+         "prompt", Decimal("6E-8"), Decimal("1.2E-7")),
+        ("inclusionai/lingsante-3.1-air-vl [deepinfra:deepinfra/fp4:inclusionAI/LingSante-3.1-air-VL]",
+         "completion", Decimal("1.8E-7"), Decimal("3.6E-7")),
+        ("inclusionai/lingsante-3.1-air-vl [deepinfra:deepinfra:inclusionAI/LingSante-3.1-air-VL]",
+         "prompt", Decimal("6E-8"), Decimal("1.2E-7")),
+        ("inclusionai/lingsante-3.1-air-vl [deepinfra:deepinfra:inclusionAI/LingSante-3.1-air-VL]",
+         "completion", Decimal("1.8E-7"), Decimal("3.6E-7")),
+        ("inclusionai/lingsante-3.1-air-vl [deepinfra:deepinfra:inclusionAI/LingSante-3.1-air-VL] cached-input",
+         "prompt", Decimal("1.2E-8"), Decimal("2.4E-8")),
         # 2026-12-05: Novita's /openai/v1/models agrees with novita.ai/pricing
         # on HY4 Flash ($0.07 input / $0.281 output / $0.003 cached per M).
         ("tencent/hy4-flash [novita:novita:tencent/hy4-flash]",

@@ -1376,6 +1376,12 @@ for _speech in SPEECH_MODELS.values():
             provider_policy="Azure Speech MAI preview; no route-specific ZDR commitment verified.",
             provider_policy_url="https://learn.microsoft.com/en-us/azure/ai-services/speech-service/mai-voices",
         )
+    if _speech.provider in {"deepinfra", "minimax"}:
+        _MODEL_PROVIDER_PRIVACY_OVERRIDES[(_speech.id, _speech.provider)] = ModelProviderPrivacyOverride(
+            privacy_tier=0, provider_zero_data_retention=False,
+            provider_confidential_compute=False, provider_e2ee=False,
+            provider_policy="No verified audio-specific retention commitment.", provider_policy_url=_speech.pricing_source,
+        )
     MODELS[_speech.id] = Model(
         id=_speech.id, name=_speech.name, provider=_speech.provider,
         upstream_id=_speech.upstream_id, context_length=8192 if _speech.token_billed else 0,
@@ -1414,7 +1420,7 @@ for _transcription in TRANSCRIPTION_MODELS.values():
         completion_price_microdollars_per_million_tokens=customer_fixed_price_microdollars(_transcription.output_token_cost),
         published_prompt_price_microdollars_per_million_tokens=customer_fixed_price_microdollars(_transcription.input_token_cost),
         published_completion_price_microdollars_per_million_tokens=customer_fixed_price_microdollars(_transcription.output_token_cost),
-        supported_parameters=(("response_format",) if _transcription.provider == "deepinfra" else ("language", "response_format"))
+        supported_parameters=(("response_format",) if _transcription.basic_batch else ("language", "response_format"))
         + (("timestamp_granularities",) if "verbose_json" in _transcription.response_formats else ()),
         documentation=ModelDocumentation(
             description="File transcription, billed from reported audio input and text output tokens." if _transcription.token_billed else "File transcription, billed per request or audio duration, not text tokens.",
@@ -1587,6 +1593,9 @@ def _install_deepseek_v4_pro_release_routes() -> dict[str, int]:
         fireworks_current = MODEL_ENDPOINTS.get(
             f"{DEEPSEEK_V4_PRO_0813_MODEL_ID}@fireworks/prepaid"
         )
+        doubleword_current = MODEL_ENDPOINTS.get(
+            f"{DEEPSEEK_V4_PRO_0813_MODEL_ID}@doubleword/prepaid"
+        )
 
     # Versioned release IDs are immutable Credits-only products. The hourly
     # provider manifests may discover matching native IDs later, but those
@@ -1656,7 +1665,11 @@ def _install_deepseek_v4_pro_release_routes() -> dict[str, int]:
             DEEPSEEK_V4_PRO_0813_MODEL_ID,
             "DeepSeek V4 Pro 0813",
             [current, baseten_current]
-            + ([fireworks_current] if fireworks_current is not None else []),
+            + ([fireworks_current] if fireworks_current is not None else [])
+            + ([doubleword_current] if doubleword_current is not None
+               and doubleword_current.provider == "doubleword"
+               and doubleword_current.usage_type == "Credits"
+               and doubleword_current.upstream_id == "deepseek-ai/DeepSeek-V4-Pro-0813" else []),
         )
     return historical_windows
 

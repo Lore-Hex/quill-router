@@ -40,7 +40,12 @@ INTERVAL = timedelta(hours=6)
 # been created or started for this long. One dispatch per window at most,
 # recorded in the ledger's "refresh_dispatch" cooldown.
 DISPATCH_AFTER = timedelta(minutes=90)
-ACTIVE = {"queued", "in_progress", "waiting", "requested", "pending"}
+RUNNING = "in_progress"
+# Statuses of a run that has not started.
+PENDING = {"queued", "waiting", "requested", "pending"}
+# GitHub can leave a run queued forever: run 47900351751 never got a job while
+# later runs came and went, and counting it as active stopped every dispatch
+# from 2026-12-07 (stuck_pending).
 FAILURES = {"failure", "timed_out", "action_required", "startup_failure"}
 STAGES = {
     "Install dependencies": "dependency_install",
@@ -480,23 +485,63 @@ def report(kind: str, details: dict[str, Any], state: dict[str, Any], now: datet
 
 
 def refresh_runs() -> list[dict[str, Any]]:
-    """Recently created runs plus any queued or running rerun of an older one."""
+    """Recently created runs of main, any queued or running rerun of an older
+    one, and any run in progress on another branch (runs of every branch share
+    the concurrency group)."""
     runs: dict[int, dict[str, Any]] = {}
-    for query in ("", "&status=queued", "&status=in_progress"):
-        for candidate in gh(f"actions/workflows/{WORKFLOW}/runs?branch=main&per_page=20{query}")["workflow_runs"]:
+    # A run of another branch shares the concurrency group: one in progress
+    # holds main's pending run back (dispatch_decision).
+    for query in ("branch=main&", "branch=main&status=queued&", "branch=main&status=in_progress&",
+                  "status=in_progress&"):
+        for candidate in gh(f"actions/workflows/{WORKFLOW}/runs?{query}per_page=20")["workflow_runs"]:
             if candidate.get("path") == f".github/workflows/{WORKFLOW}":
                 runs[int(candidate["id"])] = candidate
     return list(runs.values())
 
 
+def queued_at(run: dict[str, Any]) -> datetime | None:
+    """When the run, or its latest attempt, joined the queue."""
+    times = [timestamp(value) for value in (run.get("created_at"), run.get("run_started_at")) if value]
+    return max(times) if times else None
+
+
+def on_main(run: dict[str, Any]) -> bool:
+    return run.get("head_branch", "main") == "main"
+
+
+def stuck_pending(run: dict[str, Any], runs: list[dict[str, Any]]) -> bool:
+    """Whether a pending run will never start: a run of main queued after it
+    has started. refresh-prices' concurrency group starts runs in order and
+    cancels a pending run that a newer one replaces, so a live one is never
+    overtaken. A cancelled newer run proves nothing (it may have been
+    cancelled while pending itself), nor does another branch's run (whose
+    workflow file may name another group). Age proves nothing either: a run
+    can wait for hours behind a run that the listing no longer shows (an old
+    run's rerun) and start seconds after it ends. A run whose queue time
+    cannot be read counts as live. A stuck run that nothing overtakes still
+    stops dispatches; the catalog-stale alert then reports the stall.
+    """
+    since = queued_at(run)
+    if since is None:
+        return False
+    return any(
+        other.get("status") == RUNNING
+        or other.get("status") == "completed" and other.get("conclusion") in {"success", "failure", "timed_out"}
+        for other in runs if on_main(other) and (when := queued_at(other)) is not None and when > since
+    )
+
+
 def dispatch_decision(runs: list[dict[str, Any]], state: dict[str, Any],
                       now: datetime) -> str:
     """Why the observer would ("dispatch") or would not kick the refresh."""
-    if any(candidate.get("status") in ACTIVE for candidate in runs):
+    if any(candidate.get("status") == RUNNING
+           or candidate.get("status") in PENDING and not stuck_pending(candidate, runs)
+           for candidate in runs):
         # refresh-prices keeps one pending run per concurrency group, so a
         # dispatch now could cancel the queued run instead of adding one.
         return "active"
-    starts = [timestamp(value) for candidate in runs
+    # Only main's runs: another branch's says nothing about main's schedule.
+    starts = [timestamp(value) for candidate in runs if on_main(candidate)
               for value in (candidate.get("created_at"), candidate.get("run_started_at")) if value]
     if starts and now - max(starts) < DISPATCH_AFTER:
         return "recent"

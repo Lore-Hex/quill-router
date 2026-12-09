@@ -225,7 +225,31 @@ def test_eu_gemma_3_27b_is_out_of_the_committed_snapshot():
     model = next(model for model in snapshot["models"] if model["id"] == GEMMA_3_27B)
     providers = {e.get("tr_provider_slug") for e in model["endpoints"]}
     assert "nextbit-eu" not in providers
-    # The global route is not held, unless the hourly refresh took Nextbit's
-    # own row down this hour.
+    # Snapshot prices follow fresh inventory immediately. The independent
+    # global manifest keeps a route for one miss before tombstoning it.
     global_row = committed_row("nextbit", GEMMA_3_27B)
-    assert "nextbit" in providers or (global_row is not None and row_taken_down_by_refresh(global_row))
+    if "nextbit" not in providers:
+        assert global_row is not None
+        if not row_taken_down_by_refresh(global_row):
+            manifest = json.loads(nextbit.MANIFEST_PATH.read_text(encoding="utf-8"))
+            assert global_row["upstream_id"] == "gemma3:27b"
+            assert global_row["routable"] is True
+            assert not global_row.get("routable_reason")
+            assert global_row["missing_since"] == manifest["generated_at"][:10]
+
+
+def test_global_first_miss_is_temporary_and_does_not_release_eu():
+    from scripts.pricing.base import reconcile_manifest_tombstones
+
+    global_row = {"id": GEMMA_3_27B, "upstream_id": "gemma3:27b", "routable": True}
+    eu_row = {**global_row, "routable": False, "routable_reason": "provider-access-unavailable"}
+
+    def missing(row):
+        return reconcile_manifest_tombstones(
+            [row], {}, priced_ids=set(), source="api", missing_date="2026-12-09",
+        )[0]
+
+    first = missing(global_row)
+    assert first == {**global_row, "missing_since": "2026-12-09"}
+    assert row_taken_down_by_refresh(missing(first))
+    assert missing(missing(eu_row)) == {**eu_row, "missing_since": "2026-12-09"}

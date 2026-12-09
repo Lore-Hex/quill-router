@@ -689,6 +689,11 @@ func TestATerminalIsRetriedAsTheEnclaveDoes(t *testing.T) {
 		len(lost.settles) != 0 {
 		t.Fatalf("%d refunds, %+v", n, rep.Outcomes)
 	}
+	var money map[string][]byte
+	if err := json.Unmarshal(lost.refunds[0].Money, &money); err != nil || len(money["boot"]) == 0 ||
+		!bytes.Equal(money["boot"], cfg.Boot) {
+		t.Fatalf("a refund's money %s, want the boot %q", lost.refunds[0].Money, cfg.Boot)
+	}
 	for i, r := range lost.refunds {
 		if !reflect.DeepEqual(r, lost.refunds[0]) {
 			t.Fatalf("refund attempt %d is %+v, the first %+v", i+1, r, lost.refunds[0])

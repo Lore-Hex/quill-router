@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for Tinfoil models whose live API is ahead of the snapshot. Tinfoil launched Kimi K3 and DeepSeek V4 Flash on 2026-08-20, then GLM 5.3 and multimodal GLM 5.3 Flash on 2026-09-03. Tinfoil supports confidential prompt caching where published by its live feed. Deprecated Tinfoil routes are filtered in catalog.py.",
   "provider": "tinfoil",
   "source": "https://inference.tinfoil.sh/v1/models",
-  "generated_at": "2026-12-08T20:44:02Z",
+  "generated_at": "2026-12-09T20:10:28Z",
   "model_count": 19,
   "models": [
     {
@@ -223,7 +223,8 @@
         "text"
       ],
       "endpoints": [
-        "chat/completions"
+        "chat/completions",
+        "responses"
       ],
       "status": 1,
       "id": "meta-llama/llama-3.3-70b-instruct",
@@ -290,10 +291,9 @@
       "status": 1,
       "id": "mistralai/voxtral-small-24b",
       "upstream_id": "voxtral-small-24b",
-      "routable": true,
+      "routable": false,
       "billing_unit": "tokens",
-      "input_token_price_per_m": 200000,
-      "output_token_price_per_m": 600000
+      "routable_reason": "tinfoil-unsupported-transcription-tariff"
     },
     {
       "display_name": "Nomic Embed Text",

@@ -392,10 +392,10 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
                     }
                 # Independent release contract, not the production allowlist:
                 # these native adapters are deployed and credentialed on GCP only.
-                if provider == "lyber" or (provider, model) in {
-                    ("doubleword", "moonshotai/kimi-k3.1-pro"),
+                if provider in {"lyber", "doubleword"} or (provider, model) in {
                     # Toolcall's native adapter was admitted only on GCP (#3082).
                     ("scaledown", "scaledown/toolcall"),
+                    ("google-ai-studio", "google/gemini-decision-1"),
                     ("regolo", "cloudflare/clef-flash"),
                     ("cloudflare-workers-ai", "cloudflare/clairic"),
                     # Release c50fb9d5: these exact new identities are GCP-only.
@@ -414,12 +414,31 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
                     ("baseten", "decision-models/baseten-groundhog-latest"),
                     ("perceptron-inc", "perceptron/perceptron-mk1.5"),
                     ("bfl", "black-forest-labs/flux-3-image-klein"),
+                    ("tencent", "tencent/hy-image-v3.5-preview"),
                     ("alibaba", "qwen/qwen-image-3"),
                     ("alibaba", "qwen/qwen-image-3-pro"),
                     ("alibaba", "qwen/qwen-image-2.1-pro"),
+                    ("krea", "krea/krea-2-large"),
+                    ("krea", "krea/krea-2-medium-turbo"),
+                    ("recraft", "recraft/recraft-v4.1-flash-v2"),
+                    ("byteplus", "bytedance-seed/seedream-4.5"),
+                    ("byteplus", "bytedance-seed/seedream-5-0-flash"),
+                    ("byteplus", "bytedance-seed/seedream-5-0-pro"),
                     ("deepinfra", "qwen/qwen3-reranker-0.6b"),
+                    ("elevenlabs", "elevenlabs/eleven-v4"),
+                    ("elevenlabs", "elevenlabs/eleven-v4-turbo"),
+                    ("elevenlabs", "elevenlabs/eleven-v3-conversational"),
+                    ("elevenlabs", "elevenlabs/eleven-flash-v2"),
                     ("deepinfra", "qwen/qwen3-reranker-8b"),
+                    ("deepinfra", "hexgrad/kokoro-82m"),
+                    ("deepinfra", "canopylabs/orpheus-3b-0.1-ft"),
+                    ("deepinfra", "sesame/csm-1b"),
+                    ("deepinfra", "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b"),
                     ("deepinfra", "qwen/qwen3-asr-0.6b"),
+                    ("together", "nvidia/parakeet-tdt-0.6b-v3"),
+                    ("openai", "openai/gpt-transcribe"),
+                    ("elevenlabs", "elevenlabs/scribe-v2"),
+                    ("elevenlabs", "elevenlabs/scribe-v2-medical"),
                     ("deepinfra", "qwen/qwen3-asr-1.7b"),
                     ("deepinfra", "nvidia/nemotron-3.5-transcribe"),
                     ("cohere", "cohere/command-r7b-12-2024"),
@@ -623,10 +642,13 @@ def test_native_decision_origin_contract_is_byte_identical(
 
 
 @pytest.mark.parametrize("region,expected", [(None, 400), ("eu-west-1", 400), ("us-central1", 200)])
-def test_doubleword_zdr_requires_a_qualified_origin(monkeypatch, caplog, tmp_path, region, expected):
-    model = "moonshotai/kimi-k3.1-pro"
+@pytest.mark.parametrize("model,route", [
+    ("moonshotai/kimi-k3.1-pro", "chat.completions"), ("amazon/ergo", "chat.completions"),
+    ("deepseek/deepseek-v4-pro-0813", "chat.completions"), ("qwen/qwen3-embedding-8b", "embeddings"),
+])
+def test_doubleword_zdr_requires_a_qualified_origin(monkeypatch, caplog, tmp_path, region, expected, model, route):
     serve_committed_route(monkeypatch, tmp_path, f"{model}@doubleword/prepaid")
-    case = {"model": model, "route_type": "chat.completions", "region": region,
+    case = {"model": model, "route_type": route, "region": region,
             "provider": {"only": ["doubleword"], "allow_fallbacks": False, "usage": "credits",
                          "min_privacy": "zdr", "data_collection": "deny"}}
     assert _compare([case], "memory", monkeypatch, caplog) == {expected: 1}

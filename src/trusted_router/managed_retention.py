@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Literal
 
+from trusted_router.doubleword import REVIEWED_MODELS as DOUBLEWORD_MODELS
 from trusted_router.provider_contracts import BEDROCK_RUNTIME_PROFILES
 
 RetentionMode = Literal[
@@ -139,6 +140,7 @@ _OPENAI_REVIEWED_IDS = frozenset({
     "gpt-5.2", "gpt-5.2-pro", "gpt-5.3-codex",
     "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.4-pro",
     "gpt-image-2.5-flare", "gpt-image-2.5-sunburst",
+    "gpt-image-2.6-flare", "gpt-image-2.6-sunburst",
     "o1", "o1-pro", "o3", "o3-mini", "o3-pro", "o4-mini",
     "text-embedding-3-small", "text-embedding-3-large", "text-embedding-ada-002",
 })
@@ -174,12 +176,12 @@ _AZURE_REVIEWED_ROUTES = {
 # Exact canonical/upstream pairs prevent a catalog alias from changing the
 # deployed model while retaining its predecessor's privacy approval.
 REVIEWED_ROUTES: dict[tuple[str, str, str], RetentionPolicy] = {
-    ("doubleword", "moonshotai/kimi-k3.1-pro", "moonshotai/Kimi-K3.1-Pro"): RetentionPolicy(
+    **{("doubleword", model, native): RetentionPolicy(
         "zero_retention", "ZDR - managed realtime",
-        "Only the managed organization credential on this realtime chat route is qualified. "
+        "Only the managed organization credential on this realtime route is qualified. "
         "Transient memory caches and operational metadata are permitted; batch is excluded.",
-        DOUBLEWORD_DATA_URL, reviewed_on="2026-12-08",
-    ),
+        DOUBLEWORD_DATA_URL, reviewed_on="2026-12-09",
+    ) for native, model in DOUBLEWORD_MODELS.items()},
     **{("cohere", f"cohere/{name}", upstream): COHERE_ZDR
        for name, upstream in _COHERE_REVIEWED_ROUTES.items()},
     **{("azure", model, upstream): AZURE_FOUNDRY_ZDR

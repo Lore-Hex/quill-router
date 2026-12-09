@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for Together AI routes that are live ahead of the shared OpenRouter snapshot. Verified against https://api.together.xyz/v1/models on 2026-06-22.",
   "provider": "together",
   "source": "https://api.together.xyz/v1/endpoints?type=serverless",
-  "generated_at": "2026-12-08T20:44:02Z",
+  "generated_at": "2026-12-09T20:10:28Z",
   "model_count": 26,
   "models": [
     {
@@ -322,7 +322,10 @@
       ],
       "context_length": 131072,
       "input_token_price_per_m": 150000,
-      "output_token_price_per_m": 600000
+      "output_token_price_per_m": 600000,
+      "missing_since": "2026-12-09",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "OpenAI GPT-OSS 20B",

@@ -282,7 +282,7 @@ def served_routes() -> frozenset[Route]:
     """The routes the catalog built from this checkout's manifests serves on
     our own key and probes. Built here, in this step's own process, after the
     provider refresh has written the manifests."""
-    from trusted_router.synthetic.route_health import probed_routes
+    from trusted_router.probed_routes import probed_routes
 
     return probed_routes()
 

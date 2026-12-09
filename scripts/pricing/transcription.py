@@ -5,7 +5,7 @@ import json
 import re
 from copy import deepcopy
 from datetime import UTC, date, datetime
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +13,7 @@ import requests
 from bs4 import BeautifulSoup
 
 from scripts.pricing.base import safe_exception_summary
-from scripts.pricing.catalog_pages import collect_text_pages
+from scripts.pricing.catalog_pages import collect_text_pages, lists_endpoint
 from scripts.pricing.currency import ECB_FX_URL, eur_microdollars_per_million, usd_per_eur
 from scripts.pricing.deepinfra_native import tariff as deepinfra_tariff
 from scripts.pricing.mistral_media import audio_input_rate
@@ -44,6 +44,37 @@ def parse_token_prices(raw: str) -> dict[str, int]:
 
 
 def parse_price(model: str, raw: str, *, usd_eur_rate: Decimal | None = None) -> int:
+    if model == "nvidia/parakeet-tdt-0.6b-v3":
+        rows = [[cell.strip() for cell in line.strip().strip("|").split("|")]
+                for line in raw.replace(r"\$", "$").splitlines() if line.startswith("|")]
+        tariffs = [r[4] for r in rows if len(r) == 5 and r[1] == "Speech-to-Text" and r[3] == model]
+        match = re.fullmatch(r"\$(\d+(?:\.\d+)?) per audio min \(standard\), \$\d+(?:\.\d+)? per audio min \(realtime\)", tariffs[0]) if len(tariffs) == 1 else None
+        if match is None:
+            raise MissingTranscriptionTariff("Missing explicit Together batch tariff")
+        micro = Decimal(match[1]) * 1_000_000
+        if micro <= 0 or micro != micro.to_integral_value():
+            raise ValueError("Invalid Together batch tariff")
+        return int(micro)
+    if model in {"elevenlabs/scribe-v2", "elevenlabs/scribe-v2-medical"}:
+        title = "Scribe v2 Medical" if model.endswith("-medical") else "Scribe v2"
+        rates = set()
+        for heading in BeautifulSoup(raw, "html.parser").find_all("h3", string=title):
+            for parent in heading.parents:
+                text = parent.get_text(" ", strip=True)
+                if "Price per hour" not in text:
+                    continue
+                values = re.findall(r"\$(\d+(?:\.\d+)?)", text)
+                if len(values) != 1 or "Speech to Text" not in text:
+                    raise ValueError("Ambiguous ElevenLabs batch tariff")
+                rates.add(Decimal(values[0]))
+                break
+        if len(rates) != 1:
+            raise MissingTranscriptionTariff("Missing ElevenLabs batch tariff")
+        # Snap the hourly rate once to the ledger's integer microdollars/minute.
+        per_min = (rates.pop() * 1_000_000 / 60).to_integral_value(rounding=ROUND_HALF_UP)
+        if per_min <= 0:
+            raise ValueError("Invalid ElevenLabs batch tariff")
+        return int(per_min)
     if model in DEEPINFRA_AUDIO:
         rows = json.loads(raw, parse_float=Decimal)
         if not isinstance(rows, list):
@@ -84,7 +115,7 @@ def parse_price(model: str, raw: str, *, usd_eur_rate: Decimal | None = None) ->
             raise ValueError("Missing or duplicate Tinfoil transcription model")
         row = matches[0]
         pricing = row["pricing"]
-        if row.get("type") != "audio" or row.get("endpoints") != ["/v1/audio/transcriptions"] or pricing.get("inputTokenPricePer1M") != 0 or pricing.get("outputTokenPricePer1M") != 0:
+        if row.get("type") != "audio" or not lists_endpoint(row, "/v1/audio/transcriptions") or pricing.get("inputTokenPricePer1M") != 0 or pricing.get("outputTokenPricePer1M") != 0:
             raise ValueError("Changed Tinfoil transcription contract")
         amount = pricing["requestPrice"]
         if isinstance(amount, bool) or not isinstance(amount, (int, Decimal)):
@@ -94,6 +125,10 @@ def parse_price(model: str, raw: str, *, usd_eur_rate: Decimal | None = None) ->
         text = BeautifulSoup(raw, "html.parser").get_text(" ", strip=True)
         if model == "openai/whisper-1":
             matches = re.findall(r"Transcription\s+Cost\s*/\s*minute\s+\$(\d+(?:\.\d+)?)", text)
+        elif model == "openai/gpt-transcribe" and re.search(r"\bgpt-transcribe\b", text, re.IGNORECASE):
+            matches = re.findall(r"Transcription audio duration\s+Per minute\s+Price\s+\$(\d+(?:\.\d+)?)\b", text)
+            if len(matches) != 1:
+                raise ValueError("Expected one GPT-Transcribe duration tariff")
         elif model == "mistralai/voxtral-mini-2602" and "voxtral-mini-2602" in text:
             matches = re.findall(r"\$(\d+(?:\.\d+)?)\s*/\s*Min\b", text)
         else:

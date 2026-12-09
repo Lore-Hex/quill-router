@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import pytest
 
 from tests.fixture_routes import serve_on_fixture_route
@@ -7,15 +9,39 @@ from trusted_router.provider_contracts import provider_model_available_from_gate
 
 
 @pytest.mark.parametrize("provider,model", [
+    ("tencent", "tencent/hy-image-v3.5-preview"),
+    ("deepinfra", "nace-ai/drex-max"),
+    ("deepinfra", "nace-ai/drex-max-finance"),
+    ("siliconflow", "jaredpalmer/kev-4b"),
+    ("upstage", "upstage/solar-decide"),
+    ("upstage", "upstage/solar-decide-flash"),
     ("alibaba", "qwen/qwen-image-3"),
     ("alibaba", "qwen/qwen-image-3-pro"),
     ("alibaba", "qwen/qwen-image-2.1-pro"),
     ("deepinfra", "qwen/qwen3-reranker-0.6b"),
+    ("elevenlabs", "elevenlabs/eleven-v4"),
+    ("elevenlabs", "elevenlabs/eleven-v4-turbo"),
+    ("elevenlabs", "elevenlabs/eleven-v3-conversational"),
+    ("elevenlabs", "elevenlabs/eleven-flash-v2"),
     ("deepinfra", "qwen/qwen3-reranker-8b"),
+    ("deepinfra", "hexgrad/kokoro-82m"),
+    ("deepinfra", "canopylabs/orpheus-3b-0.1-ft"),
+    ("deepinfra", "sesame/csm-1b"),
+    ("deepinfra", "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b"),
     ("deepinfra", "qwen/qwen3-asr-0.6b"),
+    ("together", "nvidia/parakeet-tdt-0.6b-v3"),
+    ("openai", "openai/gpt-transcribe"),
+    ("elevenlabs", "elevenlabs/scribe-v2"),
+    ("elevenlabs", "elevenlabs/scribe-v2-medical"),
     ("deepinfra", "qwen/qwen3-asr-1.7b"),
     ("deepinfra", "nvidia/nemotron-3.5-transcribe"),
     ("bfl", "black-forest-labs/flux-3-image-klein"),
+    ("krea", "krea/krea-2-large"),
+    ("krea", "krea/krea-2-medium-turbo"),
+    ("recraft", "recraft/recraft-v4.1-flash-v2"),
+    ("byteplus", "bytedance-seed/seedream-4.5"),
+    ("byteplus", "bytedance-seed/seedream-5-0-flash"),
+    ("byteplus", "bytedance-seed/seedream-5-0-pro"),
     ("perceptron-inc", "perceptron/perceptron-mk1.5"),
     ("baseten", "decision-models/baseten-bison-latest"),
     ("baseten", "decision-models/baseten-groundhog-latest"),
@@ -31,9 +57,29 @@ def test_exact_native_routes_require_a_qualified_gateway(monkeypatch, provider, 
     monkeypatch.setenv("TR_ENVIRONMENT", "production")
     monkeypatch.delenv("TR_PRIMARY_REGION", raising=False)
     monkeypatch.setenv("TR_SERVING_REGION", region)
-    overrides = {"upstream_id": ALIBABA_IMAGES[model][0]} if provider == "alibaba" else {}
-    ep = serve_on_fixture_route(monkeypatch, model, provider, author=model.split("/", 1)[0], **overrides)
+    origins = {
+        "tencent/hy-image-v3.5-preview": "hy-image-v3.5-preview",
+        "nace-ai/drex-max": "nace-ai/drex-max",
+        "nace-ai/drex-max-finance": "nace-ai/drex-max-finance",
+        "jaredpalmer/kev-4b": "Kev-4B",
+        "upstage/solar-decide": "solar-decide",
+        "upstage/solar-decide-flash": "solar-decide-flash",
+        **{mid: spec[0] for mid, spec in ALIBABA_IMAGES.items()},
+        "bytedance-seed/seedream-4.5": "seedream-4-5-251128",
+        "bytedance-seed/seedream-5-0-flash": "dola-seedream-5-0-flash-260915",
+        "bytedance-seed/seedream-5-0-pro": "dola-seedream-5-0-pro-260628",
+        "krea/krea-2-large": "krea/krea-2/large",
+        "krea/krea-2-medium-turbo": "krea/krea-2/medium-turbo",
+        "recraft/recraft-v4.1-flash-v2": "recraftv4_1_flash_v2",
+    }
+    ep = serve_on_fixture_route(monkeypatch, model, provider, author=model.split("/", 1)[0], upstream_id=origins.get(model))
     endpoints = {ep.id: ep}
     apply_gateway_admission_holds({}, endpoints)
     assert (ep.id in endpoints) is listed
     assert provider_model_available_from_gateway_region(provider, model, region) is authorized
+    if model in origins:
+        for overrides in ({"upstream_id": "wrong-model"}, {"usage_type": "BYOK"}):
+            wrong = replace(ep, **overrides)
+            invalid = {wrong.id: wrong}
+            apply_gateway_admission_holds({}, invalid)
+            assert not invalid

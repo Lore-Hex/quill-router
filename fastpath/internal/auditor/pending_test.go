@@ -443,6 +443,7 @@ type fakePending struct {
 	body                          []byte
 	failWrite, failMark, failDrop bool
 	failRead, perAuth             bool
+	found                         []store.PendingPack
 	missing                       map[string]bool
 	reads                         []int
 	written                       [][]store.LeaseRecord
@@ -452,6 +453,17 @@ type fakePending struct {
 // ReadStagedBatch answers each key's record, unless staged is unset or its
 // authorization is missing, in the order opposite to the keys', since the
 // store promises none.
+func (f *fakePending) PendingPacks(_ context.Context, after store.PendingPack, _ int) ([]store.PendingPack, error) {
+	if after != (store.PendingPack{}) {
+		return nil, nil
+	}
+	return f.found, nil
+}
+
+func (f *fakePending) LoadWinners(context.Context, store.LeaseRef) ([]store.Pack, time.Time, error) {
+	return nil, time.Time{}, nil
+}
+
 func (f *fakePending) ReadStagedBatch(_ context.Context, keys ...store.StagedKey) ([]store.StagedRecord, error) {
 	e := "read"
 	for _, k := range keys {
@@ -593,9 +605,17 @@ func TestAPacksWorkIsDoneInItsOrder(t *testing.T) {
 		!slices.Equal(events, want) {
 		t.Fatalf("a drop that failed: done %v, %v; want %v", done, events, want)
 	}
-	if done, events, alerts, _, _ := run(func(s *fakePending, _ *fakeTopic) { s.body = []byte("not json") }); done ||
-		!slices.Equal(alerts, []string{"a: " + AlertNoBootBinding}) || slices.Contains(events, "publish a") {
-		t.Fatalf("a full record that states no boot binding: done %v, %v, told %v", done, events, alerts)
+	// Full records that state no boot binding are told, and hold up nothing:
+	// every winner's records are written, theirs without one.
+	done, events, alerts, s, _ = run(func(s *fakePending, _ *fakeTopic) { s.body = []byte("not json") })
+	if told := []string{"a: " + AlertNoBootBinding, "b: " + AlertNoBootBinding}; !done || !slices.Equal(events, want) ||
+		!slices.Equal(alerts, told) {
+		t.Fatalf("full records that state no boot binding: done %v, %v, told %v", done, events, alerts)
+	}
+	for _, r := range s.written[0] {
+		if stated := r.AuthorizationID == "c"; (len(r.BootBinding) > 0) != stated {
+			t.Fatalf("%s's record has the boot binding %q", r.AuthorizationID, r.BootBinding)
+		}
 	}
 
 	// The records go in batches each within its bounds.
@@ -1049,10 +1069,96 @@ func TestAPackIsFirstSeenWhenItsPageIsRead(t *testing.T) {
 	}
 }
 
+// TestARefundsBootBinding: a refund's records state the boot its work does,
+// else the one its money fields do, as the control plane and the edge write
+// it; one with neither holds up no other winner, and is told, once its records
+// are written and before its pack is done, and only once if that fails.
+func TestARefundsBootBinding(t *testing.T) {
+	money := func(m string) []byte { return encoded(Work{V: 1, Money: []byte(m), Cause: "unreachable"}) }
+	stated := `{"boot":"Ym9vdC1k","charge":0,"estimate":100}`
+	pack := store.Pack{CommitVersion: 4, Winners: []store.Winner{
+		{AuthorizationID: "work", Kind: "refund", FromDrain: true,
+			Work: encoded(Work{V: 1, Boot: boot, Money: []byte(stated)})},
+		{AuthorizationID: "money", Kind: "refund", FromDrain: true, Work: money(stated)},
+		{AuthorizationID: "neither", Kind: "refund", FromDrain: true, Work: money(`{"charge":0,"estimate":100}`)},
+		{AuthorizationID: "empty", Kind: "refund", FromDrain: true, Work: money(`{"boot":"","charge":0}`)},
+		{AuthorizationID: "unreadable", Kind: "refund", FromDrain: true, Work: money(`{"boot":7}`)},
+		{AuthorizationID: "release", Kind: "release", Work: encoded(Work{V: 1, Boot: boot})}}}
+	want := map[string][]byte{"work": boot, "money": []byte("boot-d"), "release": boot}
+	var events, alerts []string
+	s := &fakePending{events: &events, staged: true, failWrite: true}
+	topic := &fakeTopic{events: &events, failAuth: map[string]bool{}}
+	p, err := NewPending(PendingConfig{Store: s, Records: topic, Every: time.Hour, Limit: 1, Wait: time.Second,
+		Alert: func(auth, what string) {
+			alerts, events = append(alerts, auth+": "+what), append(events, "alert")
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	do := func() bool {
+		events, topic.data, s.written = nil, nil, nil
+		done, _ := p.Do(context.Background(), store.LeaseRef{Workspace: "ws", LeaseID: "l"}, pack)
+		return done
+	}
+	if do() || len(alerts) != 0 {
+		t.Fatalf("a write that failed: told %v", alerts)
+	}
+	s.failWrite, s.failMark = false, true
+	told := []string{"neither: " + AlertNoBootBinding, "empty: " + AlertNoBootBinding, "unreadable: " + AlertNoBootBinding}
+	if do() || !slices.Equal(alerts, told) || !slices.Equal(events[len(events)-5:],
+		[]string{"write", "alert", "alert", "alert", "mark"}) {
+		t.Fatalf("a mark that failed: told %v, want %v; %v", alerts, told, events)
+	}
+	s.failMark = false
+	if !do() || !slices.Equal(alerts, told) {
+		t.Fatalf("told %v, want %v once", alerts, told)
+	}
+	// A pack whose winners all state a boot is not kept.
+	bound := store.Pack{CommitVersion: 5, Winners: []store.Winner{pack.Winners[0], pack.Winners[1]}}
+	if done, _ := p.Do(context.Background(), store.LeaseRef{Workspace: "ws", LeaseID: "l"}, bound); !done {
+		t.Fatal("a bound pack not done")
+	}
+	if _, kept := p.unbound.Load(packKey(store.LeaseRef{Workspace: "ws", LeaseID: "l"}, 5)); kept {
+		t.Fatal("a pack with no unbound winner is kept")
+	}
+	// A sweep forgets the packs it no longer finds, and only those.
+	for _, found := range []bool{true, false} {
+		s.found = nil
+		if found {
+			s.found = []store.PendingPack{{Ref: store.LeaseRef{Workspace: "ws", LeaseID: "l"}, CommitVersion: 4}}
+		}
+		p.sweepPacks(context.Background())
+		want := told
+		if !found {
+			want = slices.Concat(told, told)
+		}
+		if !do() || !slices.Equal(alerts, want) {
+			t.Fatalf("a sweep that found the pack %v: told %v, want %v", found, alerts, want)
+		}
+	}
+	if len(topic.data) != len(pack.Winners) || len(s.written) != 1 || len(s.written[0]) != len(pack.Winners) {
+		t.Fatalf("published %d, wrote %d batches", len(topic.data), len(s.written))
+	}
+	for i, w := range pack.Winners {
+		var out OutcomeRecord
+		var body DispositionRecord
+		if err := json.Unmarshal(topic.data[i], &out); err != nil || !bytes.Equal(out.Boot, want[w.AuthorizationID]) {
+			t.Fatalf("%s: the outcome %+v %v, want the boot binding %q", w.AuthorizationID, out, err,
+				want[w.AuthorizationID])
+		}
+		r := s.written[0][i]
+		if err := json.Unmarshal(r.Body, &body); err != nil || r.AuthorizationID != w.AuthorizationID ||
+			!bytes.Equal(body.Boot, want[w.AuthorizationID]) || !bytes.Equal(r.BootBinding, want[w.AuthorizationID]) ||
+			(len(r.BootBinding) == 0 && r.BootBinding != nil) { // Spanner's NULL, not its empty bytes.
+			t.Fatalf("%s: the record %+v, want the boot binding %q", w.AuthorizationID, r, want[w.AuthorizationID])
+		}
+	}
+}
+
 // TestAReapsWorkReadsNoBootBindingFromABasis: a pack of one reap winner
-// whose staged full record states no boot binding is told, and nothing is
-// published, written, marked done or dropped, whatever the record's basis,
-// the gateway's, contains.
+// whose staged full record states no boot binding is told, and its outcome
+// and its records state none, whatever the record's basis, the gateway's,
+// contains.
 func TestAReapsWorkReadsNoBootBindingFromABasis(t *testing.T) {
 	ctx := context.Background()
 	pack := store.Pack{CommitVersion: 4, Winners: []store.Winner{
@@ -1067,10 +1173,19 @@ func TestAReapsWorkReadsNoBootBindingFromABasis(t *testing.T) {
 		t.Fatal(err)
 	}
 	done, _ := p.Do(ctx, store.LeaseRef{Workspace: "ws", LeaseID: "l"}, pack)
-	if done || !slices.Equal(events, []string{"read b"}) || !slices.Equal(alerts, []string{"b: " + AlertNoBootBinding}) ||
-		len(s.written) != 0 || len(topic.data) != 0 {
+	if !done || !slices.Equal(events, []string{"read b", "publish b", "write", "mark", "drop b"}) ||
+		!slices.Equal(alerts, []string{"b: " + AlertNoBootBinding}) || len(s.written) != 1 || len(topic.data) != 1 {
 		t.Fatalf("a reap whose record states no boot binding: done %v, %v, told %v, wrote %d, published %d", done, events,
 			alerts, len(s.written), len(topic.data))
+	}
+	var out OutcomeRecord
+	if err := json.Unmarshal(topic.data[0], &out); err != nil || len(out.Boot) != 0 {
+		t.Fatalf("the outcome %+v %v, want no boot binding", out, err)
+	}
+	for _, r := range s.written[0] {
+		if len(r.BootBinding) != 0 {
+			t.Fatalf("a record took the boot binding %q from the basis", r.BootBinding)
+		}
 	}
 }
 

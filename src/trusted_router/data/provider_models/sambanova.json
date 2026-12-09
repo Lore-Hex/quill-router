@@ -170,7 +170,7 @@
     }
   ],
   "source": "https://api.sambanova.ai/v1/models",
-  "generated_at": "2026-12-08T20:44:02Z",
+  "generated_at": "2026-12-09T20:10:28Z",
   "price_scale": "microdollars_per_million",
   "model_count": 7
 }

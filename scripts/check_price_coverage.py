@@ -94,6 +94,7 @@ from scripts.pricing.providers import (
     sambanova,
     scaledown,
     scaleway,
+    siliconflow,
     stepfun,
     streamlake,
     system1models,
@@ -535,6 +536,7 @@ _DISCOVERABLE_MANIFEST_PROVIDERS_BASE: tuple[
     ("jina", jina.URL, ("JINA_API_KEY",), _identity_model_id),
     ("morph", morph.MODELS_URL, ("MORPH_API_KEY",), _identity_model_id),
     ("nvidia-nim", nvidia_nim.CATALOG_URL, ("NVIDIA_NIM_API_KEY",), _identity_model_id),
+    ("siliconflow", siliconflow.MODELS_URL, ("SILICON_FLOW_API_KEY", "SILICONFLOW_API_KEY"), siliconflow.canonical_model_id),
     ("stepfun", stepfun.URL, ("STEPFUN_API_KEY",), _identity_model_id),
     ("tinfoil", tinfoil.URL, (), _identity_model_id),
     ("amazon-bedrock", amazon_bedrock.URL, ("BEDROCK_API_KEY",), amazon_bedrock.canonical_model_id),
@@ -863,7 +865,7 @@ _STANDARD_GEMINI_TEXT_ID_RE = re.compile(r"^google/gemini-\d+(?:\.\d+)?-(?:pro|f
 
 def _required_discovery_model(slug: str, model_id: str) -> bool:
     if slug == "doubleword":
-        return model_id == doubleword.MODEL_ID
+        return True
     if slug == "lyber":
         return model_id.startswith("lyber/")
     if slug == "google-ai-studio":
@@ -1044,6 +1046,8 @@ def _model_discovery_audit(
         catalog_rows = _json_model_rows(payload)
         zro_bare_ids = {row.get("id") for row in catalog_rows if isinstance(row.get("id"), str)} if slug == "zro" else set()
         for row in catalog_rows:
+            if slug == "doubleword" and not doubleword.eligible_inventory_row(row):
+                continue
             if not _active_discovery_row(row):
                 continue
             if slug == "lyber" and not lyber.eligible_checkpoint(row):

@@ -12,7 +12,9 @@ from scripts.pricing.refresh import (
     _index_provider_prices,
     _write_provider_manifests,
 )
+from tests import provider_holds
 from tests.fixture_routes import bypass_catalog_caches
+from tests.pinned_manifests import serve_committed_route
 from tests.test_authorize_one_clock_reading import _authorize_at
 from trusted_router import catalog_ingest as ingest
 from trusted_router import catalog_registry
@@ -106,6 +108,19 @@ def manifests(tmp_path, monkeypatch):
               "models": [{**row, "id": "scaledown/classify", "upstream_id": "classify"}, row]}
     (tmp_path / "scaledown.json").write_text(json.dumps(legacy))
     return companion, raw
+
+
+@pytest.mark.parametrize("reason, rebuilt", [("provider-canary-failed", True), ("awaiting-price", False)])
+def test_gateway_fixture_uses_companion_only_for_refresh_holds(manifests, monkeypatch, tmp_path, reason, rebuilt):
+    path, raw = manifests
+    raw["models"][0].update(routable=False, routable_reason=reason)
+    path.write_text(json.dumps(raw))
+    monkeypatch.setattr(provider_holds, "_PROVIDER_MODELS_DIR", tmp_path)
+    monkeypatch.delitem(catalog_registry.MODEL_ENDPOINTS, ROUTE, raising=False)
+    serve_committed_route(monkeypatch, tmp_path, ROUTE)
+    assert (ROUTE in catalog_registry.MODEL_ENDPOINTS) is rebuilt
+    assert json.loads(path.read_text()) == raw
+    assert not ingest._scaledown_toolcall_manifest()
 
 
 @pytest.mark.parametrize("defect", ["missing", "identity", "SKU", "extra", "price", "output", "fee", "held", "scale"])

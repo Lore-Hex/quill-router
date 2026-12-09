@@ -1314,7 +1314,10 @@ def serve_committed_route(monkeypatch: pytest.MonkeyPatch, directory: Path, endp
     other reason, is left exactly as it is."""
     model_id, _, rest = endpoint_id.rpartition("@")
     provider = rest.split("/", 1)[0]
-    row = committed_row(provider, model_id)
+    # Toolcall shares the provider slug, but ingestion rejects its SKU in
+    # scaledown.json and requires an explicit live flag in its companion.
+    feed = "scaledown_toolcall" if endpoint_id == "scaledown/toolcall@scaledown/prepaid" else provider
+    row = committed_row(feed, model_id)
     # Voxtral's contract tests exercise token-only audio. Its adapter can
     # explicitly withdraw that tariff even while Tinfoil still lists it.
     voxtral_tariff_hold = (endpoint_id == "mistralai/voxtral-small-24b@tinfoil/prepaid"
@@ -1337,7 +1340,9 @@ def serve_committed_route(monkeypatch: pytest.MonkeyPatch, directory: Path, endp
         )
         return
     revived = {key: value for key, value in row.items() if key not in _REFRESH_TAKE_DOWN_FIELDS}
-    serve_manifest_rows(monkeypatch, directory, provider, [revived])
+    if feed == "scaledown_toolcall":
+        revived["routable"] = True
+    serve_manifest_rows(monkeypatch, directory, feed, [revived])
     assert endpoint_id in catalog_registry.MODEL_ENDPOINTS, f"{endpoint_id} was not rebuilt from {revived}"
 
 

@@ -154,7 +154,7 @@ gateway and cert), so existing integrations keep working with no migration.
 
 ```bash
 uv sync
-uv run pytest
+uv run python -m pytest
 uv run uvicorn trusted_router.main:app --reload
 ```
 

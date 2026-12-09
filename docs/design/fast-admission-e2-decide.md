@@ -1190,7 +1190,7 @@ authorization id, Estimate, Stream: false, Boot: []byte(kid)}`
 (`frontdoor.go:184-198`), as Python sends it (`gateway.py:5087-5093`). The
 refund after `ScopeTaken` or `Failed` (or a `Finish` that refuses after
 `Admitted`) is `RefundOf{Envelope, Money:
-[]byte(`{"charge":0,"estimate":0}`)}`, Python's
+[]byte(`{"boot":"<kid, base64>","charge":0,"estimate":0}`)}`, Python's
 `_fastpath_release_after_failure` (`gateway.py:5104-5133`), sent beside the
 pass on a context of its own with 1 s. An `Admitted` with no envelope
 passes (`owner.invalid`), with nothing to refund with.

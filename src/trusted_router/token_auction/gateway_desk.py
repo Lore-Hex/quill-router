@@ -26,6 +26,7 @@ from trusted_router.token_auction.book import (
     BookStopped,
     ConflictError,
     Grant,
+    InstantResult,
     NotFoundError,
     Offer,
     Order,
@@ -33,6 +34,7 @@ from trusted_router.token_auction.book import (
     RuleError,
 )
 from trusted_router.token_auction.lifecycle import (
+    BOOK_STATUSES,
     GrantStatus,
     OnDeadline,
     OrderStatus,
@@ -127,6 +129,14 @@ class DeskBook(Protocol):
     ) -> Order: ...
 
     def cancel_order(self, order_id: str) -> Order: ...
+
+    def fill_instant(
+        self,
+        order_id: str,
+        *,
+        index_level: int | None = None,
+        expire_only: bool = False,
+    ) -> InstantResult: ...
 
     def ready_orders(
         self,
@@ -223,6 +233,16 @@ def order_hold(ceiling: int, requests: Iterable[tuple[int, int]]) -> int:
         raise RuleError(str(exc)) from exc
 
 
+# Pool Instant needs the work now, so what its solo round does not match runs
+# at once at the ordinary price: an Instant order cannot choose "cancel". With
+# "cancel", a missed solo round would run and charge nothing, so a buyer could
+# probe the book's prices (the Instant floor, clearing.instant_floor) for free.
+INSTANT_NEEDS_SPOT_MESSAGE = (
+    'an Instant batch must use on_deadline "spot": what it does not match '
+    "runs at once at the ordinary price"
+)
+
+
 def _coerce_on_deadline(value: OnDeadline | str) -> OnDeadline:
     if isinstance(value, OnDeadline):
         return value
@@ -232,6 +252,25 @@ def _coerce_on_deadline(value: OnDeadline | str) -> OnDeadline:
         except ValueError as exc:
             raise RuleError(f"on_deadline must be 'spot' or 'cancel', got {value!r}") from exc
     raise RuleError("on_deadline must be an OnDeadline member")
+
+
+def _error_type_name(exc: BaseException) -> str:
+    error_type = getattr(exc, "error_type", None)
+    if isinstance(error_type, str) and error_type:
+        return error_type
+    return type(exc).__name__
+
+
+def _instant_step_applies(order: Order) -> bool:
+    """An Instant order that the solo step still has to end.
+
+    It has open work to match, or the minute's round matched it whole before
+    the solo step and its work is still granted.
+    """
+    state = order.state
+    if state.status in BOOK_STATUSES and state.open > 0:
+        return True
+    return state.status is OrderStatus.FILLED and not state.is_final
 
 
 def _order_is_ended(order: Order) -> bool:
@@ -256,6 +295,7 @@ class GatewayDesk:
         fee_bps: int,
         usage_log: GrantUsageWriter | None = None,
         require_verified: Callable[[], None] | None = None,
+        rounds_paused: Callable[[], bool] | None = None,
     ) -> None:
         self._book = book
         self._pool = pool
@@ -265,6 +305,7 @@ class GatewayDesk:
         self._apply_ledger = apply_ledger
         self._index_level = index_level
         self._require_verified = require_verified
+        self._rounds_paused = rounds_paused
         self.grades: tuple[str, ...] = tuple(grades)
         self.fee_bps = fee_bps
 
@@ -337,6 +378,7 @@ class GatewayDesk:
         lifetime_seconds: int,
         on_deadline: OnDeadline | str,
         requests: Iterable[tuple[int, int]],
+        instant: bool = False,
     ) -> RegisteredOrder:
         """Place an order (or replay an existing one) and attempt its hold at once.
 
@@ -346,7 +388,17 @@ class GatewayDesk:
         count and total hold rather than individual requests, two request lists
         with the same length and the same hold are indistinguishable to replay
         comparison and are treated as the same order.
+
+        A new order with ``instant`` true must have ``on_deadline`` "spot"
+        (``RuleError`` otherwise, before anything is placed). When ``instant``
+        is true, the order's ``on_deadline`` is "spot", and the order is open
+        after the hold step, runs a solo round via ``book.fill_instant`` with
+        the grade's current index level; a replayed order placed with
+        "cancel" gets no solo round. Any failure in the solo step is logged without error text
+        and swallowed so registration still returns the open order as it is.
         """
+        if not isinstance(instant, bool):
+            raise RuleError("instant must be a boolean")
         deadline_rule = _coerce_on_deadline(on_deadline)
         request_pairs = tuple(requests)
 
@@ -354,6 +406,8 @@ class GatewayDesk:
         if existing is not None and existing.owner != owner:
             raise NotFoundError(f"order {order_id!r} does not exist")
         if existing is None:
+            if instant and deadline_rule is OnDeadline.CANCEL:
+                raise RuleError(INSTANT_NEEDS_SPOT_MESSAGE)
             if self._require_verified is not None:
                 try:
                     self._require_verified()
@@ -445,6 +499,65 @@ class GatewayDesk:
             else:
                 if refreshed is not None:
                     order = refreshed
+
+        if instant and order.on_deadline is OnDeadline.SPOT and _instant_step_applies(order):
+            skip_solo = False
+            expire_only = False
+            if self._require_verified is not None:
+                try:
+                    self._require_verified()
+                except BookStopped as exc:
+                    logger.warning(
+                        "auction_desk.instant_skipped order_id=%s reason=%s",
+                        order.order_id,
+                        exc.reason,
+                    )
+                    skip_solo = True
+                except Exception as exc:
+                    logger.error(
+                        "auction_desk.instant_failed order_id=%s error_type=%s",
+                        order.order_id,
+                        type(exc).__name__,
+                    )
+                    skip_solo = True
+
+            if not skip_solo and self._rounds_paused is not None:
+                try:
+                    paused = self._rounds_paused()
+                    if not isinstance(paused, bool):
+                        raise TypeError("rounds_paused must return a bool")
+                except Exception as exc:
+                    expire_only = True
+                    logger.error(
+                        "auction_desk.instant_skipped order_id=%s reason=pause_unreadable error_type=%s",
+                        order.order_id,
+                        _error_type_name(exc),
+                    )
+                else:
+                    if paused:
+                        expire_only = True
+                        logger.warning(
+                            "auction_desk.instant_skipped order_id=%s reason=paused",
+                            order.order_id,
+                        )
+
+            if not skip_solo:
+                try:
+                    instant_result = self._book.fill_instant(
+                        order.order_id,
+                        index_level=None if expire_only else self._index_level(order.grade),
+                        expire_only=expire_only,
+                    )
+                except Exception as exc:
+                    logger.error(
+                        "auction_desk.instant_failed order_id=%s error_type=%s",
+                        order.order_id,
+                        type(exc).__name__,
+                    )
+                else:
+                    order = instant_result.order
+                    if instant_result.ran and order.state.is_final:
+                        self._apply_ledger_now(order.order_id)
 
         return RegisteredOrder(order=order, created=created)
 
@@ -655,4 +768,5 @@ def desk_for(service: AuctionService) -> GatewayDesk:
         grades=service.grades,
         fee_bps=service.fee_bps,
         require_verified=service.fence.require_verified,
+        rounds_paused=service.fence.paused,
     )
