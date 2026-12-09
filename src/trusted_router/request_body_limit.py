@@ -6,12 +6,16 @@ also have a total deadline and share process-wide upload-concurrency and memory
 budgets.  A separate outer wrapper closes HTTP/1 connections whenever a route
 returns without consuming a possible body; this prevents early 401/429/404
 responses from leaving attacker-controlled bytes on a reusable backend socket.
+In between it reads and discards that body, within small bounds: closing a
+socket that holds unread bytes resets it, which can destroy the response on its
+way out.
 """
 
 from __future__ import annotations
 
 import asyncio
 import threading
+from asyncio import Event
 from dataclasses import dataclass
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -23,6 +27,18 @@ _MAX_CONTENT_LENGTH_DIGITS = 20
 _DEFER_BODY_RESERVATION_METHODS = frozenset(
     {"GET", "HEAD", "DELETE", "OPTIONS"}
 )
+
+# What may be read and discarded of a body its application left unread, after the
+# response and before the close. Cloud Run passes on no HTTP/1 request above
+# 32 MiB, so any body that arrives within the time is read whole. A sender that
+# pauses for the idle time has left nothing unread for a close to reset: an upload
+# that stops holds its request for a second, and one that trickles for five.
+_DISCARD_MAX_BYTES = 33 * 1024 * 1024
+_DISCARD_MAX_SECONDS = 5.0
+_DISCARD_IDLE_SECONDS = 1.0
+# At most this many requests discard at once, a quarter of the 16 that Cloud Run
+# gives an instance; any more are closed as they stand.
+_DISCARD_MAX_CONCURRENT = 4
 
 
 @dataclass(frozen=True)
@@ -266,10 +282,28 @@ class UnreadRequestBodyCloseMiddleware:
     limiter still counts malformed/oversized requests. It only observes whether
     the application consumed the body and injects ``Connection: close`` into
     an early 401/404/429/etc. response when bytes may remain on the socket.
+
+    Before the last of such a response, which is when the server closes, the
+    body is read and thrown away, within the ``_DISCARD_*`` bounds. A close with
+    bytes unread resets the connection, and a reset destroys a response its peer
+    has not read yet: on 2026-12-08 Cloud Run logged a 503 of its own for a 413
+    that this application had sent.
     """
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        max_discard_bytes: int = _DISCARD_MAX_BYTES,
+        max_discard_seconds: float = _DISCARD_MAX_SECONDS,
+        discard_idle_seconds: float = _DISCARD_IDLE_SECONDS,
+        max_concurrent_discards: int = _DISCARD_MAX_CONCURRENT,
+    ) -> None:
         self.app = app
+        self.max_discard_bytes = max_discard_bytes
+        self.max_discard_seconds = max_discard_seconds
+        self.discard_idle_seconds = discard_idle_seconds
+        self._discard_slots = threading.BoundedSemaphore(max_concurrent_discards)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or not _scope_has_possible_body(scope):
@@ -277,15 +311,44 @@ class UnreadRequestBodyCloseMiddleware:
             return
 
         body_complete = False
+        # The application's own reads now waiting. A streaming response listens
+        # for the client's disconnect while it sends, which reads the body too,
+        # and two readers would race for it: the body is not discarded then,
+        # and a read that comes during a discard waits for its end.
+        reads_waiting = 0
+        discard_over: Event | None = None
 
         async def observed_receive() -> Message:
-            nonlocal body_complete
-            message = await receive()
+            nonlocal body_complete, reads_waiting
+            if discard_over is not None:
+                await discard_over.wait()
+            reads_waiting += 1
+            try:
+                message = await receive()
+            finally:
+                reads_waiting -= 1
             if message["type"] == "http.request" and not message.get("more_body", False):
                 body_complete = True
             return message
 
+        async def discard_body() -> None:
+            clock = asyncio.get_running_loop().time
+            deadline = clock() + self.max_discard_seconds
+            discarded = 0
+            while discarded <= self.max_discard_bytes:
+                patience = min(self.discard_idle_seconds, deadline - clock())
+                if patience <= 0:
+                    return
+                try:
+                    message = await asyncio.wait_for(receive(), timeout=patience)
+                except TimeoutError:
+                    return
+                if message["type"] != "http.request" or not message.get("more_body", False):
+                    return
+                discarded += len(message.get("body", b""))
+
         async def close_unread_send(message: Message) -> None:
+            nonlocal discard_over
             if message["type"] == "http.response.start" and not body_complete:
                 headers = [
                     (name, value)
@@ -294,6 +357,24 @@ class UnreadRequestBodyCloseMiddleware:
                 ]
                 headers.append((b"connection", b"close"))
                 message = {**message, "headers": headers}
+            elif (
+                message["type"] == "http.response.body"
+                and not message.get("more_body", False)
+                and not body_complete
+                and not reads_waiting
+                and self._discard_slots.acquire(blocking=False)
+            ):
+                # Everything but the end goes out first: the peer need not wait
+                # for its answer, and one that asked to be told before it sends
+                # its body (Expect: 100-continue) is told not to.
+                discard_over = Event()
+                try:
+                    await send({**message, "more_body": True})
+                    await discard_body()
+                finally:
+                    discard_over.set()
+                    self._discard_slots.release()
+                message = {"type": "http.response.body", "body": b"", "more_body": False}
             await send(message)
 
         await self.app(scope, observed_receive, close_unread_send)
