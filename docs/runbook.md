@@ -2267,19 +2267,24 @@ then spends up to about 20 seconds on pause emails that are still owed.
 
 - `trusted-router-pool-schema` applies the schema. Nothing schedules it and
   no release runs it: only the command in "First run" executes it (5
-  minute limit). A release does give the job the new image, so an index
-  added to `schema.sql` (such as `auction_orders_open_by_owner`, for a
-  buyer's open orders) exists in the database only after the job has been
-  run again with step 4's command. Running it again is safe, but not
-  free: the job applies the whole file in one transaction, and the lock
-  it takes to build an index is held until that transaction ends. Writes
-  to the table wait for the whole run, which includes any wait for a lock
-  later in the file, not only the build itself. Run it when such a pause
-  is acceptable. On a large table, build the index by hand first with
-  `CREATE INDEX CONCURRENTLY` and the same definition: the job then finds
-  it and builds nothing, though applying the file still takes its other
-  locks. A concurrent build that fails leaves an invalid index of that
-  name, which the job does not repair: drop it and build it again.
+  minute limit). A release does give the job the new image, but it does
+  not create an index added to `schema.sql` (such as
+  `auction_orders_open_by_owner`, for a buyer's open orders): someone has
+  to apply it, by running the job again with step 4's command or by hand
+  with the same definition. Running the job again is safe, but not free:
+  it applies the whole file in one transaction, and a lock it takes on a
+  table is held until that transaction commits. Writes to the table wait
+  from the moment the job asks for the lock until the commit, which
+  includes any wait for a lock later in the file. `CREATE INDEX IF NOT
+  EXISTS` takes a lock that blocks writes to the table even when the
+  index exists and nothing is built. Run the job when such a pause is
+  acceptable. On a large table, build the index by hand first with
+  `CREATE INDEX CONCURRENTLY` and the same definition: that takes the
+  build out of the job, not the job's locks. If a concurrent build fails,
+  check whether it left an index of that name marked invalid
+  (`pg_index.indisvalid` is false). The job skips any index whose name
+  exists, valid or not, so drop an invalid one with `DROP INDEX
+  CONCURRENTLY` and build it again.
 - `trusted-router-pool-round` makes one run and ends (150 second limit). An
   execution needs half a minute to two minutes to start, so it is the tool
   for a run by hand, and the fence's commands run in it too. It runs at

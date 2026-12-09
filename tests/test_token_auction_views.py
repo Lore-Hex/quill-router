@@ -3805,20 +3805,21 @@ def _generic_plan(env: ViewsEnv, query: str, params: Any) -> str:
     connection, and the server may then reuse a plan made without the
     values. The recorded statement is prepared under its own name and
     explained with plan_cache_mode = force_generic_plan (PostgreSQL 12 and
-    later; EXPLAIN (GENERIC_PLAN) would need 16)."""
+    later; EXPLAIN (GENERIC_PLAN) would need 16). It is done on a
+    connection of its own, closed at the end, which drops the statement
+    however the explain ends; psycopg prepares nothing on it, so no rollback
+    of psycopg's deallocates statements under it."""
     numbered = iter(range(1, query.count("%s") + 1))
     prepared = re.sub(r"%s", lambda _match: f"${next(numbered)}", query)
     values = sql.SQL(", ").join(sql.Literal(value) for value in params)
-    with env.pool.connection() as conn:
+    with env.open_raw_connection(autocommit=True) as conn:
+        conn.prepare_threshold = None
         conn.execute(f"PREPARE open_list_plan_check AS {prepared}")
-        try:
-            with conn.transaction():
-                conn.execute("SET LOCAL plan_cache_mode = force_generic_plan")
-                rows = conn.execute(
-                    sql.SQL("EXPLAIN EXECUTE open_list_plan_check({})").format(values)
-                ).fetchall()
-        finally:
-            conn.execute("DEALLOCATE open_list_plan_check")
+        with conn.transaction():
+            conn.execute("SET LOCAL plan_cache_mode = force_generic_plan")
+            rows = conn.execute(
+                sql.SQL("EXPLAIN EXECUTE open_list_plan_check({})").format(values)
+            ).fetchall()
     return "\n".join(row[0] for row in rows)
 
 
