@@ -140,8 +140,10 @@ workspace still refuses new settles.
 For a settle that passes those, Python asks the lease before it reads the
 intent table, on every wire and mode. An intent the drain marked done because
 the settle won, whose records the auditor has not committed yet, is then
-answered finished from the lease's answer: never `sync` mode's
-`done_row_unreadable` 503, and never an expired ticket's pending.
+answered finished from the lease's answer, never `sync` mode's
+`done_row_unreadable` 503. An expired ticket outside `sync` mode stays on the
+lookup path above: pending, or `sync_required`, until the winner or the row
+is written, and the gateway then uses `sync` mode, which asks the lease.
 
 Once the lease has decided, a retry is answered with its decision, whichever
 wire it uses, and even if its body differs. `async-v1` says 409 to that today;
@@ -150,11 +152,10 @@ the gateway takes both as final.
 ### 4.3 The full record
 
 Python sends the rows it would have written: the finalized authorization, the
-generation, the activity event, the benchmark, the key usage, and for a
-credit settle the settle-outbox row its intent would have become once done,
-with its refill pending (§4.5). The auditor
-composes nothing, so it cannot disagree with Python about what happened. It
-picks only the key's usage shard.
+generation, the activity event, the benchmark and the key usage, and says
+which follow-ups the settle needs (§4.5), from the credit account and key it
+read. The auditor composes nothing, so it cannot disagree with Python about
+what happened. It picks only the key's usage shard.
 
 The same settle always makes the same bytes, with its times from the row and
 the settle, never the clock. A retry then adds no second row to the drain log,
@@ -214,37 +215,43 @@ request ends with its outcome recorded.
 ### 4.5 What follows a settle
 
 A marked settle that won leaves no intent, so the refill request cannot ride
-one. The auditor's batch makes it instead, in the transaction that writes the
-records. If no settle-outbox row of that settle is there, it writes the done
-row from the full record with its refill pending. If one is there, which a
-settle that fell back to today's intent (§4.2's last line) leaves on either
-wire, it attaches the refill to that row only if the row has none, and leaves
-a refill already pending or done as it is. Either way a redelivered record
-changes nothing, and the drain still owns the row. The control plane's refill
-drain charges it as it does for the `internal` surface today: once the row is
-settled, which it now already is, under the settle's own key, so the check
-reads a balance with this charge booked. Python makes no refill check of its
-own for a marked settle. Step 8 marks nothing until this is in place, and its
-tests cover both wires and both orders of the auditor's batch and the drain's
-done mark.
+one, and a settle that fell back to today's intent (§4.2's last line) has
+none attached on most surfaces. A row per settle would also bring back a
+commit per request and swamp today's refill drain, which claims and resolves
+one row at a time. So the follow-ups are per workspace:
 
-Python still answers, so it still starts what it starts today: the budget
-email and the milestone, for the settles that have them. The usage is booked a
-moment later, so the email's check reads the row and the key's total at one
-moment, and adds this settle's own charge only if the row was still open then.
-Several at once can still miss a crossing. The key's next settle on the older
-wire catches it, unless its window has reset by then; an `async-v1` settle
-sends no budget email today (§3), so a key on that wire alone does not.
+- The full record says whether the settle needs a refill check (its
+  workspace had auto-refill on), a budget check (its key has a budget alert)
+  or a milestone (one is pending).
+- In the transaction that writes a batch's records, the auditor upserts one
+  follow-up row per workspace that has any, only for rows that transaction
+  moved from open to settled, so a redelivered record adds nothing and
+  neither does a fallback intent's row. A row already pending is left as it
+  is, with the earliest due time.
+- The control plane's follow-up drain reads those rows, makes the refill
+  check under a key of the row's own (today's in-flight check stops a second
+  charge while one is pending), and reads a balance with every settled charge
+  booked. It never runs after a refund or a reap, which write no such row.
+
+Python makes no refill check of its own for a marked settle. Until step 10,
+Python still sends the budget email and records the milestone when it
+answers, as today; from step 10 the follow-up drain does both, so a settle Go
+answers drops neither. A per-workspace row means a budget email follows the
+records, a moment later than today, and reads the key's total with them
+booked. Step 8 marks nothing until the refill follow-up is in place, and its
+tests cover both wires, a fallback intent, and both orders of the auditor's
+batch and the drain's done mark.
 
 ### 4.6 What a customer can notice
 
 A request's record and its key's usage appear when the auditor's batch
 commits, not with the settle. Until then a billing lookup says pending,
 `/v1/generation` says not found, as it does for `async-v1` today, and a key's
-spending limit does not see the request. `/v1/settlements` reads the intent
-today, and still does, including the done row the auditor writes. For a marked
-settle with no such row yet it falls back to the authorization's row: pending,
-with no cost yet and the row's creation as its last update, then finished.
+spending limit does not see the request. `/v1/settlements` reads an
+`async-v1` intent today, and still does. For the settle of a marked request
+with no such intent it falls back to the authorization's row: pending, with
+no cost yet and the row's creation as its last update, then finished. A
+refund's status keeps today's answers.
 That includes a marked request still in flight, before any settle, which today
 is not found. While it says pending it gives no terminal time, on either path,
 even from an intent the drain marked done whose records the auditor has not
@@ -313,15 +320,17 @@ A second mark, set at admission and only beside the first, says a stream's
 heartbeats live in the lease. The reaper asks the lease about a row with
 either. Python stops writing for those streams first. Then the edge checks and
 prices them beside Python, and once that matches, answers, reading the row
-once per stream. Python's answer says whether a refusal was its own check or
-the owner's, in a header the gateway ignores, so the edge's verdict can be
-compared with Python's own. Which workspaces the edge answers heartbeats for
-is in the signed edge policy, as for settles: every node reads the field
-before the router publishes it. Both heartbeat paths get a route timeout of
-their own, set from Python's heartbeat deadline, as settles do (§5.1); the
-edge backend's default would cut a slow one. A stream keeps its marks to the
-end, so no switch moves a live one. An owner that moves ends its streams no
-more often than today.
+once per stream on each node that serves it. A node passes a heartbeat
+through, and forgets the row, whenever the owner answers that the stream is
+finished or asks it to retry. Python's answer says whether a refusal was its
+own check or the owner's, in a header the gateway ignores, so the edge's
+verdict can be compared with Python's own. Which workspaces the edge answers
+heartbeats for is in the signed edge policy, as for settles: every node reads
+the field before the router publishes it. Both heartbeat paths get a route
+timeout of their own, set from Python's heartbeat deadline, as settles do
+(§5.1); the edge backend's default would cut a slow one. A stream keeps its
+marks to the end, so no switch moves a live one. An owner that moves ends its
+streams no more often than today.
 
 `qcp:tools/verify-stage-d-stream.py` reads heartbeats from the row on every
 gateway rollout, and `synthetic/cli.py --expect-stage-d` every few minutes.
@@ -370,9 +379,9 @@ Decision 2 needs the first before any workspace is marked.
 | 6 | The drain log raises an authorization's allocation once; Python's route and its drain send the full record, with where it came from beside it; the topic keeps 31 days; the mark's columns and index, the provenance column and §4.4's table | DDL, then Go, then router, infra | a setting |
 | 7 | The auditor compares that record with Python's rows, writing none | Go | a flag |
 | | **Gate: match** | | |
-| 8 | **Stage A:** the auditor can write, with the refill request (§4.5), on every node, and settlement status falls back to the row. Then mark one workspace, then 10%, then all | Go, then router | unmark (§4.1) |
+| 8 | **Stage A:** the auditor can write, with the per-workspace follow-up row (§4.5), on every node; the control plane drains it; settlement status falls back to the row. Then mark one workspace, then 10%, then all | DDL, then Go, then router | unmark (§4.1) |
 | 9 | Heartbeats in full on the log, in two releases; the owner enforces them, and keeps a reap's snapshot | Go, then router | a flag, until 12 |
-| 10 | Settles reach the edge, on replaced nodes, which prices beside Python | Go on every node, then router (the policy's fields), then infra and deploy scripts | the route |
+| 10 | The follow-up drain sends the budget email and the milestone; settles reach the edge, on replaced nodes, which prices beside Python | router; Go on every node, then router (the policy's fields), then infra: new nodes, old ones retired, then the route and deploy scripts | the route |
 | | **Gate: match** | | |
 | 11 | **Stage B:** Go answers settles, one workspace, then 10%, then all | router (the policy's workspaces) | the route |
 | 12 | Both marks at admission; Python stops writing heartbeats, the same way, and says whose a refusal is | Go, then router | unmark; live streams finish |
