@@ -11,7 +11,6 @@ from typing import Any
 from trusted_router.config import Settings
 from trusted_router.services.auto_refill import (
     maybe_charge_after_settle,
-    settled_without_charge,
     settlement_auto_refill_idempotency_key,
 )
 from trusted_router.services.settle_outbox_drain import spanner_settle_outbox
@@ -25,18 +24,6 @@ STALE_AFTER_SECONDS = 5 * 60
 RETRY_AFTER_SECONDS = 5 * 60
 TRANSIENT_FAILURE_ALERT_THRESHOLD = 3
 TRANSIENT_FAILURE_REMINDER_INTERVAL = 20
-PASS_INTERVAL_SECONDS = 30.0
-CATCH_UP_INTERVAL_SECONDS = 1.0
-
-
-def next_pass_delay(result: dict[str, Any] | None, *, limit: int) -> float:
-    """Seconds until the next pass: at once (nearly) after a pass that
-    claimed a full batch, since more work is likely due, otherwise the
-    usual interval. Every fast-path and async credit settle of a workspace
-    with auto-refill on brings one row."""
-    if result is not None and int(result.get("claimed") or 0) >= limit:
-        return CATCH_UP_INTERVAL_SECONDS
-    return PASS_INTERVAL_SECONDS
 
 
 @dataclass
@@ -101,19 +88,7 @@ def drain_auto_refill_outbox(settings: Settings, *, limit: int = 100) -> dict[st
     outcomes: Counter[str] = Counter()
     for row in rows:
         authorization = STORE.get_gateway_authorization(row.authorization_id)
-        if authorization is None or settled_without_charge(authorization):
-            # Nothing was charged, or there is no authorization to charge for:
-            # the work is done without a check. Attachments are made before
-            # the outcome is known (a leased settle's intent, an async one's),
-            # and a refund, a release or an uncharged reap can win.
-            outbox.resolve_auto_refill(
-                row.authorization_id,
-                lease_owner=str(row.lease_owner),
-                done=True,
-            )
-            outcomes["settlement_uncharged" if authorization is not None else "authorization_missing"] += 1
-            continue
-        if not authorization.settled:
+        if authorization is None or not authorization.settled:
             outbox.resolve_auto_refill(
                 row.authorization_id,
                 lease_owner=str(row.lease_owner),

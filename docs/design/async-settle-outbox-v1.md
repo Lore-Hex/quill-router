@@ -779,18 +779,15 @@ worker heartbeat and confirmed empty backlog.
 Side effects require explicit scope: `apply_frozen_settle` does not replay
 budget emails, metadata broadcast or inline auto-refill. The outbox has a
 separate auto-refill attachment/lease mechanism; preserve it where already
-supported or exclude dependent pilot traffic. (Since the fast path's
-widening, an accepted settle's intent carries an auto-refill check when its
-workspace has auto-refill on, and every credit settle's does on the internal
-surface (`async_settle_handler.with_refill`; a memory-mode intent gets it when
-the writer writes it). The refill drain makes the check a minute later, once
-the settle is booked, and none after an uncharged end: refunded, released, or
-settled at no cost. A synchronous settle writes no intent of its own: on the
-combined surface it makes today's synchronous check once its booking is done;
-the internal surface's synchronous fallback makes none, as before.) Do not
-promise side-effect parity from the money primitive alone. No Bigtable work
-is added; typed activity
-uses its existing atomic operational-analytics delivery intent.
+supported or exclude dependent pilot traffic. Do not promise side-effect
+parity from the money primitive alone. Auto-refill now has its own path for
+async settles: the handler notes an accepted or settled credit settle in
+memory (`async_settle_handler.note_refill`, no read and no write on the
+answer's clock), and where payments are owned `services/refill_followups.py`
+checks the workspace once the drain's commit has booked the charge. The
+note is lost with the process, as an accepted settle in memory mode is. No
+Bigtable work is added; typed activity uses its existing atomic
+operational-analytics delivery intent.
 
 ## 6. Exposure bound
 

@@ -5986,12 +5986,11 @@ def _settle_leased_authorization(
     here in one commit with the intent resolved, and nothing booked: the
     lease did the booking. A decided success whose records this commit
     wrote schedules today's follow-ups (the acquisition milestones and any
-    budget alert). The auto-refill check rides the intent to the refill
-    drain on every surface, as today's does on the internal surface: the
-    drain checks a minute later, once the lease has booked the charge, and
-    not at all after an uncharged end (auto_refill.refill_wanted says which
-    workspaces attach it)."""
-    from trusted_router.services import auto_refill, fastpath_settle
+    budget alert). Its auto-refill check waits for the lease's auditor to
+    book the charge: on the internal surface it rides the intent, as
+    today's does; where payments are owned, services/refill_followups makes
+    it."""
+    from trusted_router.services import fastpath_settle
 
     unavailable = api_error(
         503, "Settlement unavailable; retry", ErrorType.SERVICE_UNAVAILABLE, headers={"Retry-After": "1"},
@@ -5999,22 +5998,7 @@ def _settle_leased_authorization(
     if settle_intent is None:
         raise unavailable
     charge = fastpath_settle.charge_for(success=success, actual_cost=actual_cost, selected_usage_type=selected_usage_type)
-    refill_workspace_id = settle_intent.auto_refill_workspace_id
-    if (
-        refill_workspace_id is None
-        and success
-        and customer_billing_event
-        and selected_usage_type == UsageType.CREDITS
-        and auto_refill.refill_wanted(authorization.workspace_id)
-    ):
-        # The combined surface's settle checks in process after its own
-        # booking (_schedule_auto_refill); a leased settle is booked by the
-        # lease, so its check waits on the intent with the internal surface's.
-        refill_workspace_id = authorization.workspace_id
-    intent = dataclasses.replace(
-        settle_intent, actual_cost_micro=charge, auto_refill_workspace_id=refill_workspace_id,
-    )
-
+    intent = dataclasses.replace(settle_intent, actual_cost_micro=charge)
     try:
         enqueued = spanner_settle_outbox().enqueue(intent, initial_delay_seconds=60)
     except Exception:
@@ -6086,6 +6070,10 @@ def _settle_leased_authorization(
             model=generation_model_id,
             provider=generation_provider,
         )
+        if selected_usage_type == UsageType.CREDITS and decision.charge > 0:
+            from trusted_router.services.refill_followups import FOLLOW_UPS
+
+            FOLLOW_UPS.note(finalized.workspace_id, finalized.id, booked=True)
     return {"data": _already_settled_gateway_data(finalized)}
 
 

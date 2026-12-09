@@ -47,11 +47,8 @@ class Pending:
 
 class MemoryHandoff:
     def __init__(self, *, outbox: Callable[[], SpannerSettleOutbox] = spanner_settle_outbox,
-                 clock: Callable[[], float] = time.monotonic, internal: bool = False) -> None:
+                 clock: Callable[[], float] = time.monotonic) -> None:
         self.outbox, self.clock = outbox, clock
-        # The surface, for the auto-refill check each written intent carries
-        # (handler.with_refill).
-        self.internal = internal
         self.condition = threading.Condition()
         # Insertion order is the queue; the in-flight head stays indexed/capped.
         self.index: dict[tuple[str, str], Pending] = {}
@@ -127,8 +124,7 @@ class MemoryHandoff:
         started = self.clock()
         try:
             with spanner_rpc_deadline(deadline):
-                row = handler.with_refill(replace(entry.row), internal=self.internal)
-                outcome, _ = handler.enqueue_outcome(self.outbox(), row, deadline)
+                outcome, _ = handler.enqueue_outcome(self.outbox(), replace(entry.row), deadline)
         except Exception:
             # Includes unknown commit results and duplicate reconciliation reads.
             # No exception text or request identifiers enter logs.
@@ -177,7 +173,7 @@ def install(app: FastAPI, settings: Settings) -> None:
         runtime = getattr(app.state, "async_settle", None)
         if worker is not None or not isinstance(runtime, Runtime) or runtime.admission is None:
             return
-        worker = MemoryHandoff(internal=settings.service_surface == "internal")
+        worker = MemoryHandoff()
         runtime.memory = worker
         worker.thread.start()
 

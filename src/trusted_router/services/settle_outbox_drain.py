@@ -23,6 +23,7 @@ from trusted_router.storage_gcp_authorize import ReapPassResult
 from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
 from trusted_router.storage_models import SettleOutboxRow, generation_id_for_authorization
 from trusted_router.synthetic.alerts import ops_alert
+from trusted_router.types import UsageType
 
 logger = logging.getLogger(__name__)
 
@@ -299,6 +300,7 @@ def drain_settle_outbox(
             continue
         if outcome == ApplyOutcome.SETTLED_NOW and row.intent_kind == "settle":
             recovered_micro += int(row.actual_cost_micro)
+            _note_refill(row)
     purged = outbox.purge_done()
     # §3/§4: free-release only expired settled=false holds whose authorization
     # has no pending/dead outbox row. Running after row resolution means a just-
@@ -407,6 +409,25 @@ def _log_not_parked(row: SettleOutboxRow, what: str) -> None:
         row.authorization_id,
         row.intent_kind,
     )
+
+
+def _note_refill(row: SettleOutboxRow) -> None:
+    """A credit settle this pass booked (or a lease decided, for a leased
+    intent) gets the auto-refill check its request did not make: the
+    request answered before the booking, or did not finish. In memory, for
+    services/refill_followups, which reads the authorization before any
+    check; nothing on a surface that owns no payments, where an internal
+    intent carries its own check."""
+    if row.selected_usage_type is None or int(row.actual_cost_micro) <= 0:
+        return
+    if UsageType.coerce(row.selected_usage_type) != UsageType.CREDITS:
+        return
+    from trusted_router.services.refill_followups import FOLLOW_UPS
+
+    if row.workspace_id:
+        FOLLOW_UPS.note(row.workspace_id, row.authorization_id, booked=True)
+    else:
+        FOLLOW_UPS.note_booked(row.authorization_id)
 
 
 def _resolve_row(

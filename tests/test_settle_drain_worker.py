@@ -582,6 +582,15 @@ def test_existing_factory_code_matches_frozen_main_below_worker_branch():
         "    register_provider_pool_routes(app)\n"
         "    register_console_pool_routes(app)\n").body[0])
     console.body.remove(pool)
+    # And the auto-refill follow-up pass (services/refill_followups), started
+    # only where payments are owned.
+    follow_ups, = [s for s in node.body if isinstance(s, ast.If)
+                   and ast.unparse(s.test) == "surface in {'combined', 'control'} and settings.stripe_secret_key"]
+    started, = follow_ups.body
+    assert isinstance(started, ast.AsyncFunctionDef) and started.name == "_start_refill_follow_ups"
+    assert [ast.unparse(d) for d in started.decorator_list] == ["app.on_event('startup')"]
+    assert not follow_ups.orelse
+    node.body.remove(follow_ups)
     assert hashlib.sha256(ast.dump(node).encode()).hexdigest() == frozen["factory_ast_sha256"]
 
 

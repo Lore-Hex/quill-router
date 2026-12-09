@@ -163,6 +163,11 @@ def reset_store() -> None:
     if not isinstance(STORE.target, InMemoryStore):
         configure_store(InMemoryStore())
     STORE.reset()
+    # The auto-refill follow-ups are process memory: each test starts with
+    # none noted, turned off as on a surface that owns no payments.
+    from trusted_router.services import refill_followups
+
+    refill_followups.FOLLOW_UPS = refill_followups.RefillFollowUps()
 
 
 @pytest.fixture(autouse=True)

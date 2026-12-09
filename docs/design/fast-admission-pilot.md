@@ -30,16 +30,16 @@ unchanged.
 
 ## What it enables
 
-For an authorize in the cohort, the control plane asks a front door
-(`POST /v1/authorize` with the workspace, the authorization id as the
-request's hash, the estimate, the stream flag and the enclave boot's binding)
-and, if admitted, writes the authorization row with the sealed envelope in
-its payload and reserves nothing: no credit hold, no key hold; the
+For an authorize in the cohort, the control plane asks a front door (`POST
+/v1/authorize` with the workspace, the authorization id as the request's
+hash, the estimate, the stream flag and the enclave boot's binding) and,
+if admitted, writes the authorization row with the sealed envelope in its
+payload and reserves nothing: no credit hold, no key hold; the
 `tr_reservation` row it writes holds nothing and carries only the
-idempotency scope. The hold is the lease's. At settle or refund the control
-plane prices the actual charge as today, forwards the terminal to a front
-door (`/v1/settle` with the charge, the full record and the money fields;
-`/v1/refund`), and then writes the terminal's records alone: the
+idempotency scope. The hold is the lease's. At settle or refund the
+control plane prices the actual charge as today, forwards the terminal to
+a front door (`/v1/settle` with the charge, the full record and the money
+fields; `/v1/refund`), and then writes the terminal's records alone: the
 authorization marked settled with its finalization facts, the generation
 record, the activity row and the benchmark row. It claims no reservation,
 releases no hold, books no credit usage and pays no markup; the lease
@@ -47,11 +47,11 @@ booked the usage, and the audit (`fastpathctl audit`) holds it. It books
 the charge to the key's usage and window counters (`tr_key_limit`), as
 today's settle does for a key that held nothing, so a cap or window set
 later sees the pilot's spend; the design has the auditor do this (§4.6)
-once the control plane leaves the hot path. The records say what
-the fast path decided, never what the route asked: the owner's winner (its
-kind and charge), or the closed lease's disposition, and the generation
-and activity rows carry that charge too. The terminal is durable before
-the front door is asked, as today's two-commit settle makes it: the
+once the control plane leaves the hot path. The records say what the fast
+path decided, never what the route asked: the owner's winner (its kind and
+charge), or the closed lease's disposition, and the generation and
+activity rows carry that charge too. The terminal is durable before the
+front door is asked, as today's two-commit settle makes it: the
 settle-outbox intent is pending first, with the charge frozen. A terminal
 the fast path has not decided (`recorded`, durable in the drain log with
 the lease's order still to decide; `failed`; `invalid`; a winner of
@@ -60,37 +60,45 @@ record; no front door in reach) is answered as today's `intent_durable`,
 and the drain asks the front door again later (`_apply_leased` in
 `services/settle_outbox_apply.py`), since the enclave does not retry a
 non-streaming terminal itself. Decided, the records commit in one commit
-with the intent resolved, so the refill attachment and the row's
-retention clock are as today's (the outbox's own rule: armed only once no
-sibling intent is outstanding). A credit settle's intent carries an
-auto-refill check when its workspace has auto-refill on, as every credit
-settle's does on the internal surface (`auto_refill.refill_wanted`). The
-refill drain makes it a minute later, once the lease has booked the charge,
-and none after an uncharged end. The check, and the claim that decides the
-charge, count what the workspace's open and draining leases hold as unspent:
-a lease reserves headroom on the credit rows it has not spent, and counting
-it as spent would charge a busy workspace's card while most of its balance
-sits unused. A record commit that fails after the
-front door decided is answered `intent_durable` too, and the drain writes
-the records. The drain marks a row done without asking the front door
-once the authorization is settled, and parks a row, spending no attempt,
-when the store is away or the fast path has not decided the terminal: the
-lease's order decides it by the time the lease closes, up to the hold's
-longest life and the grace after an owner crash, so an intent younger than
-three hours is asked again after as long as it has already waited (one
-second at the soonest, five minutes at the longest), and an older one
-spends its attempts as today, toward `dead` and its alert. While such a
-row is parked, its age is the fast path's time and not drain lag, so the
-drain's health (whose p95 age closes async admission for every workspace
-past five seconds) leaves it out of its percentiles until the park falls
-due and counts it from then. That holds while at most 100 unresolved rows
-of any kind are between five seconds and about three hours old; with more,
-every row's age counts and admission closes. The row stays in the
-backlog count, the frozen amount and the oldest age, and its workspace's
-own admission still counts its amount. A BYOK terminal (the key's own provider
-paid) charges the lease nothing, as today's path books nothing. A hold
-admitted whose authorization row then could not be written is refunded
-at once, best effort, so it does not wait for the lease to drain.
+with the intent resolved, so the row's retention clock is as today's (the
+outbox's own rule: armed only once no sibling intent is outstanding), and
+so is the refill attachment on the internal surface; a record commit that
+fails after the front door decided is answered `intent_durable` too, and
+the drain writes the records. The drain marks a row done without asking
+the front door once the authorization is settled, and parks a row,
+spending no attempt, when the store is away or the fast path has not
+decided the terminal: the lease's order decides it by the time the lease
+closes, up to the hold's longest life and the grace after an owner crash,
+so an intent younger than three hours is asked again after as long as it
+has already waited (one second at the soonest, five minutes at the
+longest), and an older one spends its attempts as today, toward `dead` and
+its alert. While such a row is parked, its age is the fast path's time and
+not drain lag, so the drain's health (whose p95 age closes async admission
+for every workspace past five seconds) leaves it out of its percentiles
+until the park falls due and counts it from then. That holds while at most
+100 unresolved rows of any kind are between five seconds and about three
+hours old; with more, every row's age counts and admission closes. The row
+stays in the backlog count, the frozen amount and the oldest age, and its
+workspace's own admission still counts its amount. A BYOK terminal (the
+key's own provider paid) charges the lease nothing, as today's path books
+nothing. A hold admitted whose authorization row then could not be written
+is refunded at once, best effort, so it does not wait for the lease to
+drain.
+
+The auto-refill check of a decided customer credit settle waits for its
+booking. The lease's owner decides the charge; the lease's auditor books it
+on the credit rows a moment later. Where payments are owned, the settle is
+noted in memory (`services/refill_followups.py`), and a pass every second
+checks the workspace on two balances: available, counting what its leases
+reserve and have not spent as spent, and available plus that headroom. It
+charges below the threshold with the headroom added (a charge decided and
+not yet booked is inside the headroom, so the balance once it is booked is
+lower still), stops at or above the threshold with none added, and between
+the two checks again, up to every minute, until the booking or the lease's
+return of its headroom settles it. The settle drain notes the settles it
+books in the same way. A restart loses settles noted and not yet checked,
+as today's in-process check loses one; the workspace's next settle notes it
+again.
 
 The cohort, `pilot_reason` in `services/fastpath_frontdoor.py`, is the
 design's §4.11 at its narrowest: a credit-funded key on a standard route,

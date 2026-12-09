@@ -10,7 +10,6 @@ from urllib.parse import quote
 
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse
-from starlette.background import BackgroundTask
 
 from trusted_router import async_settle_timing as timing
 from trusted_router import billing_snapshot as billing
@@ -197,12 +196,12 @@ def settlement(row: SettleOutboxRow, *, resolve: bool = True) -> dict[str, Any]:
 
 class SettlementResponse(JSONResponse):
     """An accepted or duplicate settlement's answer, with the intent it
-    answers for and that intent's status, for schedule_sync_refill."""
+    answers for and its settlement view, for note_refill."""
 
-    def __init__(self, content: Any, *, status_code: int, row: SettleOutboxRow, status: str) -> None:
+    def __init__(self, content: Any, *, status_code: int, row: SettleOutboxRow, view: dict[str, Any]) -> None:
         super().__init__(content, status_code=status_code)
         self.row = row
-        self.settlement_status = status
+        self.view = view
 
 
 def response(row: SettleOutboxRow, *, duplicate: bool = False, resolve: bool = True) -> JSONResponse:
@@ -211,50 +210,29 @@ def response(row: SettleOutboxRow, *, duplicate: bool = False, resolve: bool = T
     return SettlementResponse({"data": {"acceptance": {
         "status": "duplicate" if duplicate else "accepted", "payload_hash": row.payload_hash,
         "settlement_status": view["settlement_status"]}, "trusted_router_settlement": view}},
-        status_code=202 if view["settlement_status"] == "pending" else 200,
-        row=row, status=str(view["settlement_status"]))
+        status_code=202 if view["settlement_status"] == "pending" else 200, row=row, view=view)
 
 
-def with_refill(row: SettleOutboxRow, *, internal: bool) -> SettleOutboxRow:
-    """The intent to write, with its auto-refill check attached when its
-    workspace wants one (auto_refill.refill_wanted; on the internal surface
-    every credit settle, as that surface's synchronous intent attaches). The
-    refill drain makes the check once the settle is booked with a charge,
-    and none after an uncharged end. An async settle is a customer's credit
-    settle: the contract leaves out partner billing and every usage type but
-    credits (services/async_settle.Eligibility)."""
-    if row.intent_kind != "settle" or row.auto_refill_workspace_id is not None or not row.workspace_id:
-        return row
-    if not internal:
-        from trusted_router.services.auto_refill import refill_wanted
-
-        if not refill_wanted(row.workspace_id):
-            return row
-    return replace(row, auto_refill_workspace_id=row.workspace_id)
-
-
-def schedule_sync_refill(result: JSONResponse, settings: Settings) -> None:
-    """After a synchronous settle on the combined surface, the auto-refill
-    check today's synchronous settle makes after its booking
-    (gateway._schedule_auto_refill), run once the answer is sent. finish
-    answers only a decided settle, and a settled one is booked in the commit
-    that settled it; the check reads the authorization again and checks
-    nothing after an uncharged end. An accepted intent this settle finished
-    may carry the check to the refill drain as well: both use the
-    authorization's idempotency key, and a key already used charges nothing
-    (refill_claim.decide_claim, "already_attempted"). The internal surface
-    has no payment credential, and its synchronous fallback makes no check,
-    as before."""
-    if settings.service_surface == "internal" or not isinstance(result, SettlementResponse):
+def note_refill(result: JSONResponse) -> None:
+    """Hand a settle's auto-refill check to services/refill_followups, which
+    makes it once the charge is booked: an accepted settle once the settle
+    drain books it, a settled one now (finish books it in the commit that
+    settles it, or its lease decided it). No read and no write: the note is
+    in memory, and does nothing on a surface that owns no payments. An async
+    settle is a customer's credit settle (services/async_settle.Eligibility
+    leaves out partner billing and every usage type but credits)."""
+    if not isinstance(result, SettlementResponse) or result.row.intent_kind != "settle":
         return
-    row = result.row
-    if row.intent_kind != "settle" or result.settlement_status != "settled" or not row.workspace_id:
+    status = result.view["settlement_status"]
+    if status == "pending":
+        booked = False
+    elif status == "settled" and int(result.view["cost_microdollars"] or 0) > 0:
+        booked = True
+    else:
         return
-    from trusted_router.services.auto_refill import check_after_settle
+    from trusted_router.services.refill_followups import FOLLOW_UPS
 
-    result.background = BackgroundTask(
-        check_after_settle, row.authorization_id, row.workspace_id, settings=settings,
-    )
+    FOLLOW_UPS.note(result.row.workspace_id, result.row.authorization_id, booked=booked)
 
 
 def duplicate(outbox: SpannerSettleOutbox, row: SettleOutboxRow) -> JSONResponse | None:
@@ -428,14 +406,11 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
             timing.stop_validation()
             deadline = started + (2 if synchronous else 0.5)
             if memory_mode:
-                # The writer attaches the refill check when it writes the
-                # intent (async_settle_memory), off the answer's clock.
                 with timing.measure("enqueue_ms"):
                     result = memory.accept(row) if memory is not None else sync_required("handoff_unhealthy")
                 timing.save_total(time.monotonic())
                 return result
             assert outbox is not None
-            row = with_refill(row, internal=settings.service_surface == "internal")
             try:
                 with timing.measure("enqueue_ms"):
                     enqueue(outbox, row, deadline)
@@ -511,8 +486,7 @@ def handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Settings
                              started=started, synchronous=synchronous)
             if time.monotonic() >= started + 2:
                 raise unavailable("deadline_exceeded")
-            if synchronous:
-                schedule_sync_refill(result, settings)
+            note_refill(result)
             return result
         except transient_store_error_types() as exc:
             raise unavailable("transient_store_error") from exc

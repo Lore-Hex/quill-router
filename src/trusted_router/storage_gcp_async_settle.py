@@ -15,7 +15,6 @@ from trusted_router.storage_gcp_io import (
 )
 from trusted_router.storage_gcp_settle_outbox import (
     SpannerSettleOutbox,
-    _iso_after_seconds,
     _iso_now,
     intent_insert_counts,
     intent_insert_statements,
@@ -36,9 +35,6 @@ def async_reservation_admission_statement(pt: Any, row: SettleOutboxRow) -> DmlS
     )
 
 
-REFILL_GRACE_SECONDS = 60
-
-
 def enqueue(outbox: SpannerSettleOutbox, row: SettleOutboxRow, deadline: float) -> None:
     """One INSERT and retention batch. Caller resolves duplicates after rollback.
 
@@ -50,14 +46,8 @@ def enqueue(outbox: SpannerSettleOutbox, row: SettleOutboxRow, deadline: float) 
     row.created_at = now
     row.updated_at = now
     row.next_attempt_at = now
-    # An attached refill check waits a minute for the settle drain to book
-    # the charge, as the gateway's attached intents do; the refill drain
-    # retries one whose settle is not booked yet.
     statements = intent_insert_statements(
         pt, row, now=now, next_attempt_at=now, resolved=False, async_metadata=True,
-        refill_next_attempt_at=(
-            _iso_after_seconds(REFILL_GRACE_SECONDS) if row.auto_refill_workspace_id is not None else None
-        ),
     )
     counts = [*intent_insert_counts(statements), (1,)]
     statements.append(async_reservation_admission_statement(pt, row))
