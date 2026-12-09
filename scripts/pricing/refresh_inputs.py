@@ -46,7 +46,7 @@ run that began with a quarantine in force (TR_PRICE_QUARANTINE, judged at
 TR_PRICE_QUARANTINE_AT; one that cannot be read counts) lists QUARANTINE_INPUTS
 as its inputs and checks nothing.
 
-Stdlib only. Usage: python -m scripts.pricing.refresh_inputs [--checked] [--workflow PATH]
+Stdlib (and scripts.pricing.quarantine, itself stdlib) only. Usage: python -m scripts.pricing.refresh_inputs [--checked] [--workflow PATH]
 """
 
 from __future__ import annotations
