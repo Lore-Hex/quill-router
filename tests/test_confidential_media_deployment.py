@@ -75,6 +75,7 @@ def test_media_discovery_and_authorization_follow_gateway_release(
             from trusted_router.catalog import MODELS, MODEL_ENDPOINTS, endpoints_for_model
             from trusted_router.config import Settings
             from trusted_router.main import create_app
+            from trusted_router.provider_lifecycle import provider_model_retired
 
             allowed = os.environ["TR_SERVING_REGION"] in {"us-central1", "europe-west4"}
             routes = {
@@ -85,9 +86,12 @@ def test_media_discovery_and_authorization_follow_gateway_release(
                 ("mistralai/voxtral-mini-3b-2507", "privatemode"),
                 ("mistralai/voxtral-small-24b", "tinfoil"),
             }
+            # A retired route is gone on every cloud; the release rule is about the rest.
+            retired = {(m, p) for m, p in routes if provider_model_retired(p, m)}
             for model, provider in routes:
                 assert any(e.model_id == model and e.provider == provider
-                           for e in MODEL_ENDPOINTS.values()) is allowed, (model, provider)
+                           for e in MODEL_ENDPOINTS.values()) is (
+                    allowed and (model, provider) not in retired), (model, provider)
             # A hold is provider-specific: Novita OCR and existing Tinfoil audio stay up.
             assert any(e.provider == "novita" for e in endpoints_for_model("deepseek/deepseek-ocr-2"))
             assert any(e.provider == "tinfoil" for e in endpoints_for_model("openai/whisper-large-v3-turbo"))
@@ -100,7 +104,7 @@ def test_media_discovery_and_authorization_follow_gateway_release(
                     response = await client.get("/v1/models")
                 assert response.status_code == 200, response.text
                 ids = {row["id"] for row in response.json()["data"]}
-                for model, provider in routes:
+                for model, provider in routes - retired:
                     # A model another host serves stays listed (Novita's OCR).
                     elsewhere = any(e.provider != provider for e in endpoints_for_model(model))
                     assert (model in ids) is (allowed or elsewhere), model

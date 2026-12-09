@@ -18,6 +18,7 @@ import re
 from dataclasses import dataclass
 from typing import Literal
 
+from botocore.config import Config
 from botocore.exceptions import ClientError
 from email_validator import EmailNotValidError, validate_email
 
@@ -33,6 +34,16 @@ _SES_TAG_VALUE_RE = re.compile(r"[^A-Za-z0-9_-]+")
 _MAX_ADDRESS_LENGTH = 254
 _MAX_LOCAL_PART_LENGTH = 64
 _ADDRESS_SPECIALS = frozenset('<>,;:"()[]\\')
+
+
+# A send holds a request or a worker thread while it waits. botocore's own
+# limits, a minute to connect and as long to answer, five times over, let one
+# dropped packet hold it for minutes. SES answers in well under a second.
+_SES_CLIENT_CONFIG = Config(
+    connect_timeout=5,
+    read_timeout=10,
+    retries={"mode": "standard", "total_max_attempts": 2},
+)
 
 
 class EmailAddressRejected(Exception):
@@ -97,6 +108,7 @@ class EmailService:
                     region_name=settings.aws_region,
                     aws_access_key_id=settings.aws_access_key_id,
                     aws_secret_access_key=settings.aws_secret_access_key,
+                    config=_SES_CLIENT_CONFIG,
                 )
             except ImportError:  # pragma: no cover - boto3 is in dependencies.
                 log.warning("boto3 not installed; email sending disabled")

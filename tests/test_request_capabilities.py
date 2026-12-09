@@ -11,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.fixture_routes import drop_routes, serve_on_fixture_route
+from tests.lifecycle_clock import CATALOG_CLOCK
 from tests.pinned_manifests import serve_committed_route
 from tests.provider_holds import (
     committed_route_taken_down,
@@ -489,9 +490,13 @@ def test_zdr_does_not_imply_confidential(monkeypatch):
     ("qwen/qwen3-embedding-4b", "privatemode"),
 ])
 def test_reviewed_confidential_media_capability_matches_routing(model_id, provider, monkeypatch, tmp_path):
+    endpoint_id = f"{model_id}@{provider}/prepaid"
+    if provider_lifecycle.provider_model_retired(provider, model_id, at=CATALOG_CLOCK):
+        assert endpoint_id not in catalog.MODEL_ENDPOINTS
+        return
     # The reviewed host's committed route, whether or not the hourly refresh
     # has it down this hour.
-    serve_committed_route(monkeypatch, tmp_path, f"{model_id}@{provider}/prepaid")
+    serve_committed_route(monkeypatch, tmp_path, endpoint_id)
     model = catalog.MODELS[model_id]
     endpoints = [ep for ep in catalog.endpoints_for_model(model_id) if ep.provider == provider]
     assert endpoints
