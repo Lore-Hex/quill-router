@@ -337,6 +337,7 @@
 .models-dev-notes .model-catalog-note p{font-size:15px;color:var(--mt-ink)}
 :root[data-brand] .models-table-explorer .models-tools{margin-top:28px;padding-top:0;border-top:0}
 :root[data-brand] .models-table-explorer .models-tools-links{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:24px 32px}
+:root[data-brand] .models-table-explorer .models-tools h2{margin:0 0 18px;font:600 20px/1.25 var(--mt-sans);letter-spacing:normal;text-transform:none;color:var(--mt-ink)}
 .models-tools-group h3{margin:0 0 10px;font:500 13px/1.4 var(--mt-sans);letter-spacing:.06em;text-transform:uppercase;color:var(--mt-ink-2)}
 :root[data-brand] .models-table-explorer .models-tools-links a{display:table;margin:0 0 10px;padding:0;border:0;font-size:16px}
 @media (max-width:600px){
