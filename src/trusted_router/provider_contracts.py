@@ -308,6 +308,8 @@ DEEPINFRA_ADDITIONAL_AUDIO = frozenset({
 })
 
 # Do not publish these batch-only adapters on older non-GCP gateways.
+MINIMAX_SPEECH_28 = frozenset({"minimax/speech-2.8-hd", "minimax/speech-2.8-turbo"})
+
 QCP_1066_ASR_ROUTES = frozenset({
     ("elevenlabs", "elevenlabs/scribe-v2"), ("elevenlabs", "elevenlabs/scribe-v2-medical"),
     ("together", "nvidia/parakeet-tdt-0.6b-v3"),
@@ -356,6 +358,8 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     ("grok", "x-ai/grok-imagine-image-2.0"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+    **{("minimax", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+       for model in MINIMAX_SPEECH_28},
     **{("alibaba", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in ("qwen/qwen-image-3", "qwen/qwen-image-3-pro", "qwen/qwen-image-2.1-pro")},
     **{("deepinfra", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})

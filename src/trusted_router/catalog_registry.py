@@ -1376,8 +1376,8 @@ for _speech in SPEECH_MODELS.values():
             provider_policy="Azure Speech MAI preview; no route-specific ZDR commitment verified.",
             provider_policy_url="https://learn.microsoft.com/en-us/azure/ai-services/speech-service/mai-voices",
         )
-    if _speech.provider == "deepinfra":
-        _MODEL_PROVIDER_PRIVACY_OVERRIDES[(_speech.id, "deepinfra")] = ModelProviderPrivacyOverride(
+    if _speech.provider in {"deepinfra", "minimax"}:
+        _MODEL_PROVIDER_PRIVACY_OVERRIDES[(_speech.id, _speech.provider)] = ModelProviderPrivacyOverride(
             privacy_tier=0, provider_zero_data_retention=False,
             provider_confidential_compute=False, provider_e2ee=False,
             provider_policy="No verified audio-specific retention commitment.", provider_policy_url=_speech.pricing_source,
