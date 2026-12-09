@@ -344,6 +344,8 @@
   :root[data-brand] .models-table-explorer .models-tools-links{grid-template-columns:minmax(0,1fr);gap:20px}
   :root[data-brand] .models-table-explorer .models-tools-links a{margin-left:16px}
 }
+.models-table-explorer :is(.model-explorer-empty,.model-show-more-wrap) .btn:not([hidden]){display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;min-height:44px;padding:0 18px;border:1px solid var(--mt-ink);border-radius:0;background:var(--mt-box);font:500 15px/1 var(--mt-sans);color:var(--mt-ink);box-shadow:none}
+.models-table-explorer .model-explorer-empty .btn.primary{border-color:var(--nyte-orange,#FF6B35);background:var(--nyte-orange,#FF6B35);color:var(--mt-ink)}
 @keyframes models-sheet-in{from{transform:translateY(24px);opacity:.6}to{transform:none;opacity:1}}
 @keyframes models-dim-in{from{opacity:0}to{opacity:1}}
 @media (prefers-reduced-motion:reduce){.models-filter-sheet[data-open],.models-sheet-dim:not([hidden]){animation:none}}

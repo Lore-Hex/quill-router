@@ -46,7 +46,7 @@
       <span class="models-filter-label">Search</span>
       <span class="models-search-box">
         <svg class="models-search-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg>
-        <input type="search" data-model-search aria-label="Search models" aria-controls="model-results" placeholder="Name, family or provider" autocomplete="off" spellcheck="false">
+        <input type="search" data-model-search aria-label="Search models" aria-controls="model-results" placeholder="Search models" autocomplete="off" spellcheck="false">
         <kbd aria-hidden="true">⌘K</kbd>
       </span>
     </label>
@@ -192,7 +192,7 @@
         <td class="models-num" data-col="providers" data-label="Providers">{% if model.endpoints_url %}{{ model.provider_count }}{% else %}<a class="models-routes-link" href="{{ model.detail_href }}">Details</a>{% endif %}</td>
         <td class="models-num" data-col="in" data-label="Input"{% if not (is_media and model.media_price) and model.input_price_short and not model.speech and not model.transcription %} data-card-label="Input /1M"{% endif %}>{% if is_media and model.media_price %}{% if model.media_price_from %}<small>from</small> {% endif %}{{ model.media_price }}{% elif model.input_price_short and not model.speech and not model.transcription %}<span class="models-price">{{ model.input_price_short }}</span><span class="models-unit">/ 1M tokens</span>{% else %}{{ from_price(model.prompt_price) }}{% endif %}</td>
         <td class="models-num" data-col="out" data-label="Output"{% if not (is_media and model.media_price) and model.output_price_short and not model.speech and not model.transcription %} data-card-label="Output /1M"{% endif %}>{% if is_media and model.media_price %}—{% elif model.output_price_short and not model.speech and not model.transcription %}<span class="models-price">{{ model.output_price_short }}</span><span class="models-unit">/ 1M tokens</span>{% else %}{{ from_price(model.completion_price) }}{% endif %}</td>
-        <td class="models-num" data-col="ctx" data-label="{{ 'Input limit' if model.speech or model.transcription else 'Context' }}">{% if model.transcription %}7 MiB, 10 min{% elif model.speech %}{{ model.speech.max_input_characters }} chars{% elif is_media %}—{% else %}<span title="{{ model.context_length }} tokens">{{ model.context_length_compact }}</span>{% endif %}</td>
+        <td class="models-num" data-col="ctx" data-label="{{ 'Input limit' if model.speech or model.transcription else 'Context' }}">{% if model.transcription %}7 MiB, 10 min{% elif model.speech %}{% if model.speech.max_input_characters is number %}{{ "{:,}".format(model.speech.max_input_characters) }}{% else %}{{ model.speech.max_input_characters }}{% endif %} chars{% elif is_media %}—{% else %}<span title="{{ model.context_length }} tokens">{{ model.context_length_compact }}</span>{% endif %}</td>
         <td class="models-num" data-col="price" data-label="Price">{% if model.media_price %}{% if model.media_price_from %}<small>from</small> {% endif %}{{ model.media_price }}{% elif model.completion_price_sort %}{{ from_price(model.completion_price) }}/1M output{% else %}Not published{% endif %}</td>
         <td class="models-num" data-col="accepts" data-label="Accepts">{{ model.media_accepts or '—' }}</td>
         <td class="models-num" data-col="length" data-label="Length">{{ model.media_length or '—' }}</td>
