@@ -4,7 +4,10 @@ from pathlib import Path
 
 import pytest
 
+from scripts.pricing.providers import tinfoil
 from scripts.pricing.transcription import parse_price, parse_token_prices
+from tests.provider_holds import row_taken_down_by_refresh
+from trusted_router import catalog_ingest, catalog_registry
 from trusted_router.provider_manifest_policy import request_billed_transcription_price_is_valid
 from trusted_router.transcription import TRANSCRIPTION_MODELS
 
@@ -60,8 +63,75 @@ def test_token_audio_snapshot_manifest_and_billing_prices_agree() -> None:
     spec = TRANSCRIPTION_MODELS[model_id]
     manifest = json.loads((Path(__file__).parents[1] / "src/trusted_router/data/provider_models/tinfoil.json").read_text())
     row = next(row for row in manifest["models"] if row["id"] == model_id)
+    endpoints = [ep for ep in catalog.endpoints_for_model(model_id) if ep.provider == "tinfoil"]
+    if row.get("routable") is False:
+        assert row_taken_down_by_refresh(row) or row.get("routable_reason") in {
+            "unsupported-endpoint-or-billing", "tinfoil-unsupported-transcription-tariff",
+        }
+        assert not endpoints, "a held transcription tariff must never reach admission"
+        return
+    assert endpoints, "a published transcription tariff must have a route"
     assert row["input_token_price_per_m"] == spec.input_token_cost
     assert row["output_token_price_per_m"] == spec.output_token_cost
-    for endpoint in catalog.endpoints_for_model(model_id):
+    for endpoint in endpoints:
         assert Decimal(spec.pricing["prompt"]) * 10**12 == endpoint.prompt_price_microdollars_per_million_tokens
         assert Decimal(spec.pricing["completion"]) * 10**12 == endpoint.completion_price_microdollars_per_million_tokens
+
+
+@pytest.mark.parametrize("drift", [
+    {"requestPrice": 0.001}, {"requestPrice": False}, {"inputTokenPricePer1M": "0.2"},
+    {"outputTokenPricePer1M": 0.0000001},
+])
+def test_voxtral_contract_drift_is_isolated_and_recovers(monkeypatch, tmp_path, drift):
+    model = "mistralai/voxtral-small-24b"
+    endpoint_id = f"{model}@tinfoil/prepaid"
+    upstream = {"id": "voxtral-small-24b", "type": "audio", "endpoints": ["/v1/chat/completions"],
+                "pricing": {"requestPrice": 0, "inputTokenPricePer1M": 0.2, "outputTokenPricePer1M": 0.6}}
+    sibling = {"id": "gemma4-31b", "type": "chat", "pricing": {
+        "inputTokenPricePer1M": 0.1, "outputTokenPricePer1M": 0.5, "requestPrice": 0,
+    }}
+    path = tmp_path / "tinfoil.json"
+    monkeypatch.setattr(tinfoil, "MANIFEST_PATH", path)
+    monkeypatch.setattr(tinfoil, "_DISCOVERED_MANIFEST_ROWS", {})
+    monkeypatch.setattr(tinfoil, "UPSTREAM_ID_MAP", dict(tinfoil.UPSTREAM_ID_MAP))
+    monkeypatch.setattr(tinfoil, "fetch_json", lambda _: {"data": [upstream, sibling]})
+    monkeypatch.setattr(catalog_ingest, "_PROVIDER_MODELS_DIR", tmp_path)
+    static = catalog_ingest._build_endpoints({model: catalog_registry.MODELS[model]})
+
+    for compatible in (True, False, True):
+        original = dict(upstream["pricing"])
+        if not compatible:
+            upstream["pricing"].update(drift)
+            sibling["pricing"]["inputTokenPricePer1M"] = 0.12
+            with pytest.raises(ValueError):
+                parse_token_prices(json.dumps([upstream]))
+        result = tinfoil.fetch()
+        tinfoil.write_provider_manifest(result)
+        rows = {r["id"]: r for r in json.loads(path.read_text())["models"]}
+        assert (model in result.prices) is compatible
+        assert rows[model]["routable"] is compatible
+        assert (endpoint_id in catalog_ingest._filter_unserved_provider_endpoints(
+            static, explicit_model_ids=frozenset({model}),
+        )) is compatible
+        if compatible:
+            rates = parse_token_prices(json.dumps([upstream]))
+            assert rows[model]["input_token_price_per_m"] == rates["input"]
+            assert rows[model]["output_token_price_per_m"] == rates["output"]
+            assert "routable_reason" not in rows[model]
+        else:
+            assert rows[model]["routable_reason"] == "tinfoil-unsupported-transcription-tariff"
+            assert "input_token_price_per_m" not in rows[model]
+            assert rows["google/gemma-4-31b-it"]["input_token_price_per_m"] == 120000
+        upstream["pricing"] = original
+
+    # A later operator hold is not the adapter's to clear or relabel.
+    manifest = json.loads(path.read_text())
+    next(r for r in manifest["models"] if r["id"] == model).update(
+        routable=False, routable_reason="operator-review",
+    )
+    path.write_text(json.dumps(manifest))
+    for fee in (0.001, 0):
+        upstream["pricing"]["requestPrice"] = fee
+        tinfoil.write_provider_manifest(tinfoil.fetch())
+        held = next(r for r in json.loads(path.read_text())["models"] if r["id"] == model)
+        assert held["routable"] is False and held["routable_reason"] == "operator-review"
