@@ -28,6 +28,7 @@ from scripts.pricing.base import (
 from scripts.pricing.base import (
     fetch_catalog_json as fetch_json,
 )
+from scripts.pricing.catalog_pages import lists_endpoint
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.model_ids import mapped_or_canonical_model_id, remember_upstream_id
 from scripts.pricing.tinfoil_audio import VOXTRAL_HOLD, VOXTRAL_ID, token_prices
@@ -323,7 +324,7 @@ def fetch() -> ProviderPricingResult:
         if (
             native_id == "whisper-large-v3-turbo"
             and row.get("type") == "audio"
-            and row.get("endpoints") == ["/v1/audio/transcriptions"]
+            and lists_endpoint(row, "/v1/audio/transcriptions")
             and request_micro is not None and request_micro > 0
             and pricing.get("inputTokenPricePer1M") == 0
             and pricing.get("outputTokenPricePer1M") == 0
@@ -340,7 +341,7 @@ def fetch() -> ProviderPricingResult:
         if (
             native_id in {"qwen3-tts", "voxtral-tts"}
             and row.get("type") == "tts"
-            and row.get("endpoints") == ["/v1/audio/speech"]
+            and lists_endpoint(row, "/v1/audio/speech")
             and request_micro is not None and request_micro > 0
             and pricing.get("inputTokenPricePer1M") == 0
             and pricing.get("outputTokenPricePer1M") == 0
