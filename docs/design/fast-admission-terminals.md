@@ -6,7 +6,8 @@ Status: **plan, not built.** The operator made the decisions in §2 on
 E3's heartbeats, cut into pull requests. It wins where they differ.
 
 Code was read at quill-router `c9d6727e8` and quill-cloud-proxy `9e19ab91`
-(prefixed `qcp:`).
+(prefixed `qcp:`). Every `qcp:` reference and every claim about the gateway
+was checked again at quill-cloud-proxy `70352210`.
 
 ## 1. What this buys
 
@@ -331,8 +332,17 @@ and not the epoch or journal region. Both modes therefore need the key that
 signed the ticket for as long as the gateway can replay it (§5.1).
 
 Once the lease has decided, a retry is answered with its decision, whichever
-wire it uses, and even if its body differs. `async-v1` says 409 to that today;
-the gateway takes both as final. A refund of a marked row whose settle won is
+wire it uses, and even if its body differs. `async-v1` says 409 to that today,
+and the gateway then asks again in `sync` mode
+(`qcp:enclave-go/internal/trustedrouter/async_settlement.go`,
+`asyncSettlementAttempt`). Its `sync` decoder takes an acceptance only with
+its own body's hash (`decodeFinalSettlement`), so the decision answered to a
+body that differs uses the plain settle shape, settled or already settled
+with the cost, which the gateway takes as final on either wire. The gateway's
+queue and bucket replay only the older wire's body, and the bucket's sweeper
+files a 409 as dead for a person
+(`qcp:enclave-go/internal/settleoutbox/sweeper.go`), so the older wire never
+answers a decided retry with 409. A refund of a marked row whose settle won is
 answered with the settle's outcome, and its intent is marked done with nothing
 written, since the auditor writes the winner; today that refund is left
 undecided (§3). Otherwise a refund keeps today's intent, and meets a settle at
@@ -387,11 +397,16 @@ where it came from.
 The auditor opens the envelope on the row, with the front door's current and
 accepted envelope keys, which step 8 passes to it (its nodes pass it none
 today). The rotation runbook keeps today's rule, a key accepted 55 hours after
-it last sealed, for the gateway's replays, and from step 4 adds §4.1's: no
-open leased row, marked or not, was admitted before the key last sealed. An
-envelope names no key (§3), so the second rule goes by admission time, and is
-counted by the open-lease index, not read from the reaper's scan, which is no
-census.
+it last sealed, and from step 4 adds §4.1's: no open leased row, marked or
+not, was admitted before the key last sealed. The second rule is the one that
+holds a late replay. The runbook gives 55 hours for a queue that retries for
+about 52, but the gateway's queue gives up after six tries, a few minutes
+at most (`qcp:enclave-go/cmd/enclave/settlement_retry.go`), and parks the
+settle in a bucket whose sweeper replays it with no age limit
+(`qcp:enclave-go/internal/settleoutbox/sweeper.go`); the bucket ages out only
+replayed objects (`qcp:infra/gcp/settle-outbox/main.tf`). An envelope names no
+key (§3), so the second rule goes by admission time, and is counted by the
+open-lease index, not read from the reaper's scan, which is no census.
 
 A record whose lease, authorization, workspace or key is not that row's,
 whose charge is not the winner's, or that cannot be read, is never written: it
@@ -669,8 +684,8 @@ reads. Each step 4 behaviour a rollback could undo for a request in flight:
   lost.
 - **The times field:** kept, and never deleted. Today's parse refuses a body
   with any other key, at its top (`async_settle_handler.py:101`) or in its
-  envelope (`src/trusted_router/billing_snapshot.py:80`), so a settle stating
-  its times, from the gateway or its bucket, would be refused.
+  envelope (`src/trusted_router/billing_snapshot.py:80`), so an `async-v1`
+  settle stating its times would be refused.
 - **The retirement guards:** kept, in Go's first step 4 release, which the
   way back never goes past: the close's check (`close.go:119`), the last
   pack's (`close.go:324`), the sweep, and the workspace check
@@ -916,11 +931,15 @@ switches that turn `async-v1` off; the route's decision, which the policy
 publisher today drops when hosted decide is off, a tie step 10 removes; and
 the workspaces it answers for. All are in the edge policy the router signs.
 Its parser refuses a field it does not know, so every node reads the new
-fields before the router publishes them. Python, which verifies a replayed
+fields before the router publishes them. Python, which verifies a retried
 ticket in either mode, learns a set too, and keeps a retired key 55 hours
-after it last signed, the gateway queue's replay horizon that envelope keys
-keep (§4.3), so a settle replayed with an old ticket still reaches the lease.
-Today it trusts one key, so a rotation already refuses such a replay. Until
+after it last signed. That is more than it needs: the gateway sends an
+`async-v1` body only within its request's own retry budget, 28 seconds
+(`qcp:enclave-go/internal/trustedrouter/settlement_retry.go:13`), and its queue
+and bucket replay only the older wire's body, frozen with no ticket and no
+mode header (`qcp:enclave-go/internal/trustedrouter/frozen_terminal.go`).
+Today it trusts one key, so a rotation already refuses a retry within that
+budget. Until
 it answers, the edge does all this beside Python, and compares it with the
 record Python published.
 
@@ -980,8 +999,12 @@ trace header Python passes on. A stream keeps its marks to the end, so no
 switch moves a live one. An owner that moves ends its streams no more often
 than today.
 
-`qcp:tools/verify-stage-d-stream.py` reads heartbeats from the row on every
-gateway rollout, and `synthetic/cli.py --expect-stage-d` every few minutes.
+Every GCP gateway rollout (`qcp:.github/workflows/deploy-enclave-gcp.yml`)
+runs `qcp:tools/verify-region-before-dns.sh`, whose streaming canary is
+checked by `qcp:tools/verify-stage-d-stream.py` and which, when the template
+turns heartbeats on, reads the row's heartbeat through the router's lookup by
+gateway request id (`stage_d_evidence_state`, `qcp:tools/stage-d-gate-lib.sh`).
+`synthetic/cli.py --expect-stage-d` reads it every few minutes.
 Their workspaces are never marked: before step 12 the rollout's joins the
 pilot's exclusion list beside the probes' (it is not on it today), and a test
 holds both there.
