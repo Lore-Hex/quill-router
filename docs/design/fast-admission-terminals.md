@@ -237,7 +237,9 @@ one whose records nobody has written: one in flight, one whose winner the
 auditor has not reached, or one held in §4.4's table, which stays unsettled
 until it is written, so its open copy stays too. Both are counted, not timed.
 The auditor's packs are not: unmarked leases add one every second, so that
-count never reaches zero.
+count never reaches zero. Step 4 has its own way back, writers first, its
+zero-reap settle handlers kept until the zero-reap gate finds no marked row
+(§4.4).
 
 ### 4.2 A marked settle
 
@@ -503,11 +505,13 @@ and every order ends with the same rows: the refund outcome, no charge, no
 key usage, and the settle's records at no cost, each written once.
 
 - **The mark.** Every writer that records a zero reap's refund marks the
-  row's refund as a zero reap's, in a column step 4 adds, in the same
-  transaction: the reaper; a settle; and a refund on either wire, inline on
-  the older route or through the refund drain, which today passes no
-  generation and stores an ordinary refunded outcome. No path records that
-  refund without the mark.
+  row's refund as a zero reap's, in the same transaction, in a column step 4
+  adds: `zero_reap_at`, that commit's time, null on every other row, with a
+  null-filtered index, `tr_gateway_authorization_by_zero_reap`. The
+  writers: the reaper; a settle; and a refund on either wire, inline on the
+  older route or through the refund drain, which today passes no generation
+  and stores an ordinary refunded outcome. No path records that refund
+  without the mark.
 - **A settle after the mark.** A settle that finds the row settled with that
   mark, on either wire, the older route, the `async-v1` intent apply and a
   marked settle alike, asks no lease and writes the settle's records at no
@@ -596,6 +600,81 @@ A hold whose owner crashed before logging it has no winner, and reads as
 released only from its closed lease's row (§3). From step 4 that row outlives
 every open row of the lease (§4.1), so such a row records a refund whenever
 the reaper reaches it, however late.
+
+**Rolling back step 4.** Its way back goes writers first, and a request in
+flight keeps every record step 4 wrote for it. Step 4's first router release
+carries only readers: the zero-reap settle handlers, a settle after the mark
+on either wire and in the drain, and the `async-v1` settle's times field.
+The way back never goes past that release, as step 8's never takes the status
+reads. Each step 4 behaviour a rollback could undo for a request in flight:
+
+- **The zero-reap settle handlers:** kept. Without them, today's code returns
+  at a settled row (`src/trusted_router/routes/internal/gateway.py:4450`,
+  `src/trusted_router/services/settle_outbox_apply.py:517`), so a settle
+  delayed past the rollback would get the refund, and its generation,
+  activity row and sample would never be written. A later release may delete
+  them only once the zero-reap gate, below, finds no marked row.
+- **The mark's writers:** not kept. The reaper, a settle first, both refund
+  wires and the refund drain go back together, before any Go release. A zero
+  reap recorded after that has no mark and is finished as today: a settle at
+  the lease's cost, zero, with its records (`fastpath_settle.py:168`), or a
+  refund left undecided (§3). No row step 4 wrote changes.
+- **Snapshot reaps written from the answer's snapshot:** not kept. A row
+  written so is final, and a late terminal after it answers the reap under
+  today's code as under step 4's. A row not yet reaped gets today's reaper,
+  which reads the row's heartbeat, with today's risk (above).
+- **The owner's full heartbeats, and the snapshot with its sequence on the
+  answers (Go):** kept while the reaper reads them, since the reaper goes back
+  before any Go release. The reaper reads an answer with no sequence as
+  undecided, never as a zero reap, so a Go release rolled back first leaves
+  rows open, never refunded. Python still writes the row's heartbeat in step
+  4 (§5.2), so today's reaper has what it reads.
+- **The router sending the heartbeat fields:** not kept. Once the reaper is
+  back, nothing reads them. Rolling forward again repeats the wait for older
+  streams before the reaper changes.
+- **`lease_id`, written at the edge and in both admission paths:** not kept,
+  and gone only after the reaper. A row admitted after that names no lease,
+  so its lease retires at its close and its key by the 55-hour rule, as
+  today. A row admitted before keeps its id, and the columns, indexes and
+  sweep stay, so its lease and key stay with it. Rolling forward again
+  repeats the wait for old writers and the final backfill.
+- **Retention started by a writer with no intent:** not kept. It only
+  deletes, so a row finished after the rollback is kept, as today, never
+  lost.
+- **The times field:** kept, and never deleted. Today's parse refuses a body
+  with any other key, at its top (`async_settle_handler.py:101`) or in its
+  envelope (`src/trusted_router/billing_snapshot.py:80`), so a settle stating
+  its times, from the gateway or its bucket, would be refused.
+- **The columns, their indexes, the sweep, the backfill and the key rule:**
+  stay, as step 4's way back says.
+
+The zero-reap gate runs this query, which reads at most one entry of the
+null-filtered index, and passes when it returns no row:
+
+```sql
+SELECT authorization_id
+FROM
+tr_gateway_authorization@{FORCE_INDEX=tr_gateway_authorization_by_zero_reap}
+WHERE zero_reap_at IS NOT NULL
+LIMIT 1
+```
+
+A mark expires with its row. The table's deletion policy drops a settled row
+30 days after its terminal time
+(`scripts/deploy/migrate_request_retention.sh:81`), and every writer of a
+zero reap starts that time, or its intent's completion does. A settle later
+than that finds no row, today as after step 4. A marked row whose retention
+never starts keeps the handlers, which is safe, and the gate names it.
+
+The rollback tests:
+`test_rollback_zero_reap_refund_then_delayed_older_wire_settle`,
+`test_rollback_zero_reap_refund_then_delayed_async_v1_settle` and
+`test_rollback_zero_reap_refund_then_delayed_drained_settle`, in which a
+zero-reap refund writes the mark, the writers go back to the readers' release,
+a permitted rollback, and the delayed settle then writes exactly one
+generation and one activity row at no cost, with the refund outcome and no key
+usage; `test_zero_reap_gate_query_seeks_its_index`, which reads the query's
+plan; and `test_reaper_reads_an_answer_without_a_sequence_as_undecided`.
 
 The TLA+ spec, `RecordHandover`, passes in CI before the code. It models
 retries, refunds, reaps, the drain, the reaper, and the auditor with
@@ -880,7 +959,7 @@ it (step 5).
 | 1 | Count leased settles by wire, and why one has no ticket | router, Go | - |
 | 2 | A drain-log refund whose hold row had no boot binding no longer holds up its batch; its record keeps none | Go | the pin, once no such batch is pending |
 | 3 | `RecordHandover` | proofs | - |
-| 4 | The reaper asks the lease about every leased row, and it and a late terminal record what the lease decided when it ended the hold uncharged or with a snapshot, heartbeats in full on the log and the hand-off, and a reap's snapshot kept and carried on the terminal and disposition answers with its owner sequence, readers first, then the owner, then the router (§5.2, items 1 and 3); a zero reap told by that sequence, and a snapshot reap's records written from the answer's snapshot, never the row, once no open stream was admitted before the router sent the fields; a settle around a zero reap adds its records at no cost, its generation and activity row in one transaction and once, in any order, through the zero-reap mark, which every writer of a zero reap's refund stores, the refund wires and the refund drain included (§4.4); a settle that won with no intent is left, as today (§4.4); a writer with no intent starts both rows' retention; the router accepts times. First, every leased row keeps its lease's id, written by the edge and by Python, with the two generated open columns and their indexes; a lease is retired only when no open row names it, by the auditor's retirement sweep; the key rotation runbook retires a key only when no open leased row was admitted before it last sealed; and the backfill of open rows admitted before the column, run once no old writer is left, which must write nothing admitted after that check before the reaper changes (§4.1) | DDL, then Go (readers of the new heartbeat fields and answers), then Go (the owner writes them; the edge writes `lease_id`), then router (sends the fields; both admission paths write `lease_id`), then the wait for old writers, the final backfill and the wait for older streams, then router (the reaper) | revert the reaper; each Go and router release to the one before it, never further; the columns, sweep and backfill stay |
+| 4 | The reaper asks the lease about every leased row, and it and a late terminal record what the lease decided when it ended the hold uncharged or with a snapshot, heartbeats in full on the log and the hand-off, and a reap's snapshot kept and carried on the terminal and disposition answers with its owner sequence, readers first, then the owner, then the router (§5.2, items 1 and 3); a zero reap told by that sequence, and a snapshot reap's records written from the answer's snapshot, never the row, once no open stream was admitted before the router sent the fields; a settle around a zero reap adds its records at no cost, its generation and activity row in one transaction and once, in any order, through the zero-reap mark, `zero_reap_at` and its null-filtered index, which every writer of a zero reap's refund stores, the refund wires and the refund drain included (§4.4); a settle that won with no intent is left, as today (§4.4); a writer with no intent starts both rows' retention; the router accepts times. First, every leased row keeps its lease's id, written by the edge and by Python, with the two generated open columns and their indexes; a lease is retired only when no open row names it, by the auditor's retirement sweep; the key rotation runbook retires a key only when no open leased row was admitted before it last sealed; and the backfill of open rows admitted before the column, run once no old writer is left, which must write nothing admitted after that check before the reaper changes (§4.1) | DDL, then router (readers only: the zero-reap settle handlers, on both wires and in the drain, and the times field), then Go (readers of the new heartbeat fields and answers), then Go (the owner writes them; the edge writes `lease_id`), then router (sends the fields; both admission paths write `lease_id`), then the wait for old writers, the final backfill and the wait for older streams, then router (the reaper and the mark's writers) | revert the reaper and the mark's writers, before any Go release; each Go and router release to the one before it, never further, and never past the router's readers' release: its zero-reap settle handlers go only by a later release, once the zero-reap gate finds no marked row, and its times field stays (§4.4); the columns, sweep and backfill stay |
 | 5 | The gateway's safer copy (§7), after 4 | gateway | roll back |
 | 6 | The drain log raises an authorization's allocation on its first row only, and answers an append from the disposition once a winner is stored; the owner's answer carries the winning record's digest; the full record's publish interval travels beside its digest, on the owner's terminal (readers first, then writers), the drain-log row and the pack (§4.3); the record topic and the stager's and archive's subscriptions keep 31 days, and the one-hour and seven-day pages on those subscriptions (§4.3); the owner's terminal and the drain log carry where a settle came from; Python's route and its drain send the full record, with its origin beside it, and the drain's service copies that setting; each wire's record carries what today's settle on that wire writes (§4.3); the mark's columns and index, in the authorization table's own script and the edge's read-back, the origins column and §4.4's table | DDL, then Go, then router, infra | a setting |
 | 7 | The auditor compares that record with Python's rows, writing none | Go | a flag |
