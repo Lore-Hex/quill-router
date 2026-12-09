@@ -6937,6 +6937,73 @@ class SpannerStore(OperationalAnalyticsReads):
                 return None
             return self._refill_balance_from(snapshot, workspace_id, account)
 
+    def typed_refill_available(
+        self,
+        workspace_id: str,
+        *,
+        unbooked_reservation_id: str | None = None,
+        unbooked_charge: int = 0,
+    ) -> int | None:
+        """The balance an auto-refill compares with its threshold, in one snapshot.
+
+        Credits less usage less what is reserved, as typed_credit_snapshot's
+        counters give it, but with what the workspace's open and draining
+        fast-path leases still hold added back: a lease reserves headroom it
+        has not spent (fastpath/internal/store/grant.go), and counting that as
+        spent would charge a busy workspace's card while most of its balance
+        sits unspent. With ``unbooked_reservation_id``, a settle whose
+        reservation is still open in this snapshot counts as booked: its
+        credit hold released and ``unbooked_charge`` spent, as its booking
+        will do in one commit. One snapshot, so a booking, grant or return
+        between the reads is neither counted twice nor missed. A workspace
+        without a metadata account returns None.
+        """
+        with self._database.snapshot(multi_use=True) as snapshot:
+            account = self._read_entity_from(snapshot, "credit", workspace_id, CreditAccount)
+            if account is None:
+                return None
+            credits, usage, reserved = self._refill_balance_from(snapshot, workspace_id, account)
+            available = credits - usage - reserved + self._lease_held_from(snapshot, workspace_id)
+            if unbooked_reservation_id is not None:
+                available += self._unbooked_settle_from(snapshot, unbooked_reservation_id, unbooked_charge)
+            return available
+
+    def _lease_held_from(self, reader: Any, workspace_id: str) -> int:
+        # The statement credit_exhaustion_precheck reads for the same term:
+        # each live lease's donors' remaining allocation, two index seeks
+        # bounded to the workspace's live leases, then their donors by key.
+        rows = list(
+            reader.execute_sql(
+                "/* fastpath_lease_held_of */ "
+                "SELECT COALESCE(SUM(d.allocation - d.consumed), 0) "
+                "FROM tr_lease@{FORCE_INDEX=tr_lease_by_state} AS l "
+                "JOIN tr_lease_donor AS d "
+                "ON d.workspace_id = l.workspace_id AND d.lease_id = l.lease_id "
+                "WHERE l.state IN ('open', 'draining') AND l.workspace_id=@ws",
+                params={"ws": workspace_id},
+                param_types={"ws": self._param_types.STRING},
+            )
+        )
+        return max(0, int(rows[0][0])) if rows and rows[0][0] is not None else 0
+
+    def _unbooked_settle_from(self, reader: Any, reservation_id: str, charge: int) -> int:
+        # A point read by the primary key. A settled reservation's booking is
+        # already in the counters; a hold on no credit row (a lease's) books
+        # through the lease, on its own clock, so it is not projected.
+        rows = list(
+            reader.execute_sql(
+                "SELECT settled, credit_reserved_micro FROM tr_reservation WHERE reservation_id=@rid",
+                params={"rid": reservation_id},
+                param_types={"rid": self._param_types.STRING},
+            )
+        )
+        if not rows:
+            return 0
+        settled, held = rows[0]
+        if settled or not held:
+            return 0
+        return int(held) - max(0, int(charge))
+
     def _refill_balance_from(
         self, reader: Any, workspace_id: str, account: CreditAccount,
     ) -> tuple[int, int, int]:

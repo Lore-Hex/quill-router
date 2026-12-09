@@ -3,9 +3,12 @@ configured threshold, charge the saved Stripe payment method off-session
 and credit the workspace via the existing webhook path.
 
 Trigger surface: `maybe_charge_after_settle(workspace_id)` should be
-called after every successful `STORE.settle(...)`. It's a no-op for
-workspaces with auto_refill disabled, and a no-op while another refill
-is in flight (idempotency-key gated).
+called after every successful `STORE.settle(...)`, and
+`check_after_fast_settle` after a fast-path or async settle. It's a no-op
+for workspaces with auto_refill disabled, and a no-op while another refill
+is in flight (idempotency-key gated). The available balance counts what the
+workspace's open fast-path leases hold as unspent
+(typed_balance.refill_available).
 
 The actual credit happens via the `payment_intent.succeeded` webhook on
 `/internal/stripe/webhook` — this function only kicks off the charge.
@@ -18,16 +21,21 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import threading
+import time
 import uuid
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from trusted_router.config import Settings
 from trusted_router.refill_claim import recent_block, refill_now
 from trusted_router.services.paused_topup import abuse_paused
 from trusted_router.services.stripe_fees import stripe_processing_fee
 from trusted_router.storage import STORE
-from trusted_router.typed_balance import live_credit_summary
+from trusted_router.typed_balance import UnbookedSettle, refill_available
+
+if TYPE_CHECKING:
+    from trusted_router.storage_models import GatewayAuthorization
 
 log = logging.getLogger(__name__)
 
@@ -55,18 +63,103 @@ def settlement_auto_refill_idempotency_key(authorization_id: str) -> str:
     return f"auto-refill-settlement:{authorization_id}"
 
 
+def settled_without_charge(authorization: GatewayAuthorization) -> bool:
+    """Whether a settled authorization ended without a charge: refunded,
+    released (recorded as refunded), or reaped at no cost. No refill check
+    follows such an end, as none follows today's refund."""
+    if not authorization.settled:
+        return False
+    if authorization.finalization_outcome == "refunded":
+        return True
+    return authorization.finalization_outcome == "reaped_snapshot" and authorization.finalized_cost_microdollars == 0
+
+
+# A workspace whose check found auto-refill off (or no account) is not read
+# again by check_after_fast_settle for this long. Turning auto-refill on takes
+# effect for fast settles within it; turning it off is read by the check
+# itself before any charge, so a stale entry can only skip a check.
+DISABLED_RECHECK_SECONDS = 60.0
+_DISABLED_CAP = 50_000
+_disabled_until: dict[str, float] = {}
+_checking: set[str] = set()
+_checks_lock = threading.Lock()
+
+
+def check_after_fast_settle(
+    authorization_id: str,
+    workspace_id: str,
+    *,
+    settings: Settings,
+    reservation_id: str | None = None,
+    charge: int = 0,
+) -> AutoRefillOutcome | None:
+    """The workspace's auto-refill check after a fast-path or async settle,
+    run in a payment-owning process once the answer is sent.
+
+    The authorization is read first, so a settle that ended without a charge
+    (settled_without_charge) checks nothing, however it was answered. A settle
+    not yet booked whose ``reservation_id`` holds credit is counted as booked
+    at ``charge`` while that reservation is open (one snapshot), so neither
+    its estimate hold nor an overrun misleads the threshold. A leased settle
+    names no reservation: its booking moves its charge from the lease's
+    holding to usage within a second, and the next settle's check sees it.
+
+    One check per workspace at a time in this process (a concurrent one is
+    skipped: the running check or the next settle's sees the balance), and a
+    workspace found with auto-refill off is skipped for
+    DISABLED_RECHECK_SECONDS. Never raises: a failure is logged and the next
+    settle checks again."""
+    now = time.monotonic()
+    with _checks_lock:
+        if _disabled_until.get(workspace_id, 0.0) > now or workspace_id in _checking:
+            return None
+        _checking.add(workspace_id)
+    try:
+        authorization = STORE.get_gateway_authorization(authorization_id)
+        if authorization is None or settled_without_charge(authorization):
+            return None
+        unbooked = (
+            UnbookedSettle(reservation_id, charge)
+            if reservation_id is not None and not authorization.settled
+            else None
+        )
+        outcome = maybe_charge_after_settle(
+            workspace_id,
+            settings=settings,
+            idempotency_key=settlement_auto_refill_idempotency_key(authorization_id),
+            unbooked=unbooked,
+        )
+        if outcome.reason in {"disabled", "no_account"}:
+            with _checks_lock:
+                if len(_disabled_until) >= _DISABLED_CAP:
+                    for stale in [w for w, until in _disabled_until.items() if until <= now]:
+                        del _disabled_until[stale]
+                if len(_disabled_until) < _DISABLED_CAP:
+                    _disabled_until[workspace_id] = time.monotonic() + DISABLED_RECHECK_SECONDS
+        return outcome
+    except Exception:  # noqa: BLE001 - a background check must not fail the request's task group.
+        log.exception("auto_refill.fast_settle_check_failed workspace=%s", workspace_id)
+        return None
+    finally:
+        with _checks_lock:
+            _checking.discard(workspace_id)
+
+
 def maybe_charge_after_settle(
     workspace_id: str,
     *,
     settings: Settings,
     idempotency_key: str | None = None,
+    unbooked: UnbookedSettle | None = None,
 ) -> AutoRefillOutcome:
     """Check the workspace's auto-refill state and fire a charge if due.
 
     Returns a structured outcome so callers can log without re-deriving
-    the decision. Never raises — Stripe / network failures are surfaced
-    via `last_auto_refill_status` so retries are bounded by the next
-    settle event."""
+    the decision. Stripe failures are surfaced via `last_auto_refill_status`
+    so retries are bounded by the next settle event; a store failure raises
+    (check_after_fast_settle and the outbox drain catch it). ``unbooked`` is
+    a settle answered before its booking: while its reservation is open its
+    booking is counted as done (typed_balance.refill_available)."""
     # Typed-aware: for a typed workspace the authoritative usage/reserved live in
     # the typed table; reading stale JSON here would overstate available and the
     # threshold would never trip → the card never charges (underbill).
@@ -78,14 +171,12 @@ def maybe_charge_after_settle(
         return AutoRefillOutcome(fired=False, reason="disabled")
     if account.auto_refill_amount_microdollars <= 0:
         return AutoRefillOutcome(fired=False, reason="disabled")
-    summary = live_credit_summary(workspace_id, store=STORE)
-    if summary is None:
+    # Unclamped (negative for an overdrawn balance): at threshold 0 a floored
+    # balance would suppress a refill the overdraw was meant to cover. What
+    # open fast-path leases hold is counted as unspent (refill_available).
+    available = refill_available(workspace_id, store=STORE, unbooked=unbooked)
+    if available is None:
         return AutoRefillOutcome(fired=False, reason="no_account")
-    # Unclamped available (may be negative for an overdrawn balance) so the
-    # threshold comparison is byte-identical to the pre-C2b inline computation.
-    # summary["available"] is floored at 0 for display and must NOT be used here:
-    # at threshold 0 it would suppress a refill the overdraw was meant to cover.
-    available = summary["total_credits"] - summary["total_usage"] - summary["reserved"]
     # The product promise is "when balance drops below the threshold".
     # Equal-to-threshold is still not below, so do not charge yet.
     if available >= account.auto_refill_threshold_microdollars:

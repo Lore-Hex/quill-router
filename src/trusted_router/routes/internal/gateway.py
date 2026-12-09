@@ -5209,6 +5209,14 @@ def _settle_gateway_authorization(
                 winner = STORE.get_gateway_authorization(authorization.id)
                 if winner is None or not winner.settled:
                     raise api_error(503, "Settlement is pending", ErrorType.SERVICE_UNAVAILABLE)
+                _refill_after_frozen_winner(
+                    winner,
+                    settings=settings,
+                    background_tasks=background_tasks,
+                    credit_settle=success and is_customer_billing_event and selected_usage_type == UsageType.CREDITS,
+                    refill_required=refill_required,
+                    outbox=settle_outbox,
+                )
                 return {"data": _already_settled_gateway_data(winner)}
             if refill_required:
                 # A matching fresh INSERT already committed the attachment.
@@ -5458,6 +5466,16 @@ def _settle_gateway_authorization(
                     finish(existing_intent, existing_outbox)
                     winner = STORE.get_gateway_authorization(authorization.id)
                     if winner is not None and winner.settled:
+                        _refill_after_frozen_winner(
+                            winner,
+                            settings=settings,
+                            background_tasks=background_tasks,
+                            credit_settle=(
+                                success and is_customer_billing_event and selected_usage_type == UsageType.CREDITS
+                            ),
+                            refill_required=refill_required,
+                            outbox=existing_outbox,
+                        )
                         return {"data": _already_settled_gateway_data(winner)}
         if outbox_enqueued:
             return {"data": _intent_durable_gateway_data(refreshed, durable_intent)}
@@ -5986,9 +6004,9 @@ def _settle_leased_authorization(
     here in one commit with the intent resolved, and nothing booked: the
     lease did the booking. A decided success whose records this commit
     wrote schedules today's follow-ups (the acquisition milestones and any
-    budget alert). The auto-refill is today's too: on the internal surface it
-    rides the intent; elsewhere it is checked in this process, after a settle
-    that charges or may yet charge, as today's settle checks it."""
+    budget alert). The auto-refill check follows a settle the lease charged or
+    has not decided, never one it ended uncharged (_schedule_fast_refill): on
+    the internal surface the intent carries it to the drain."""
     from trusted_router.services import fastpath_settle
 
     unavailable = api_error(
@@ -6000,12 +6018,12 @@ def _settle_leased_authorization(
     intent = dataclasses.replace(settle_intent, actual_cost_micro=charge)
     refill = success and customer_billing_event and selected_usage_type == UsageType.CREDITS
 
-    def intent_durable() -> dict[str, Any]:
+    def intent_durable(*, may_charge: bool = True) -> dict[str, Any]:
         # The intent is pending with this settle's charge, which the drain
-        # books unless the lease decides otherwise; the hold is still
-        # counted against the balance meanwhile, as today's deferred settle.
-        if refill:
-            _schedule_auto_refill(authorization.workspace_id, authorization.id, settings, background_tasks)
+        # books unless the lease decided otherwise. ``may_charge`` is false
+        # once the lease said another kind won.
+        if refill and may_charge:
+            _schedule_fast_refill(authorization, settings, background_tasks)
         return {"data": _intent_durable_gateway_data(authorization, intent)}
 
     try:
@@ -6040,7 +6058,7 @@ def _settle_leased_authorization(
             authorization.id,
             undecided,
         )
-        return intent_durable()
+        return intent_durable(may_charge=not undecided.uncharged)
     try:
         result = typed_store.typed_finalize_leased_result(
             authorization.id,
@@ -6062,7 +6080,7 @@ def _settle_leased_authorization(
         logger.exception(
             "fastpath pilot records deferred after a decided terminal authorization_id=%s", authorization.id,
         )
-        return intent_durable()
+        return intent_durable(may_charge=decision.success)
     if result is None:
         refreshed = STORE.get_gateway_authorization(authorization.id) or authorization
         _release_user_model_slot_safely(refreshed)
@@ -6070,7 +6088,7 @@ def _settle_leased_authorization(
     _finalize, finalized = result
     _release_user_model_slot_safely(finalized)
     if refill and decision.success:
-        _schedule_auto_refill(finalized.workspace_id, finalized.id, settings, background_tasks)
+        _schedule_fast_refill(finalized, settings, background_tasks)
     if decision.success and decision.outcome is None and customer_billing_event:
         # The window usage is booked in the commit above, so an alert-only
         # key's crossing is visible to the alert check, as after today's settle.
@@ -6790,6 +6808,69 @@ def _partner_billing_mode_or_error(
         )
     except ValueError as exc:
         raise api_error(400, str(exc), ErrorType.BAD_REQUEST) from exc
+
+
+def _refill_after_frozen_winner(
+    winner: GatewayAuthorization,
+    *,
+    settings: Settings,
+    background_tasks: BackgroundTasks | None,
+    credit_settle: bool,
+    refill_required: bool,
+    outbox: Any,
+) -> None:
+    """A settle that resolved an async intent's frozen winner makes the
+    refill check that intent's own answer would have, in case that answer
+    never went out (its commit outran its deadline). The check reads the
+    winner and does nothing after an uncharged end; on the internal surface
+    the intent's attachment is repaired instead (a one-way attach), and the
+    drain makes the check."""
+    if credit_settle:
+        _schedule_fast_refill(winner, settings, background_tasks)
+    if refill_required:
+        try:
+            outbox.attach_auto_refill(winner.id, winner.workspace_id, initial_delay_seconds=60)
+        except Exception:
+            logger.warning(
+                "settlement auto-refill attachment repair failed authorization_id=%s", winner.id, exc_info=True,
+            )
+
+
+def _schedule_fast_refill(
+    authorization: GatewayAuthorization,
+    settings: Settings,
+    background_tasks: BackgroundTasks | None,
+    *,
+    reservation_id: str | None = None,
+    charge: int = 0,
+) -> None:
+    """The auto-refill check after a fast-path or async settle
+    (auto_refill.check_after_fast_settle), once the answer is sent. It reads
+    the authorization first and checks nothing after a settle that ended
+    uncharged. The internal surface has no payment credential: there the
+    settle's intent carries the refill to the payment-owning drain, which
+    checks once the settle is booked with a charge."""
+    if settings.service_surface == "internal":
+        return
+    from trusted_router.services.auto_refill import check_after_fast_settle
+
+    if background_tasks is not None:
+        background_tasks.add_task(
+            check_after_fast_settle,
+            authorization.id,
+            authorization.workspace_id,
+            settings=settings,
+            reservation_id=reservation_id,
+            charge=charge,
+        )
+        return
+    check_after_fast_settle(
+        authorization.id,
+        authorization.workspace_id,
+        settings=settings,
+        reservation_id=reservation_id,
+        charge=charge,
+    )
 
 
 def _schedule_auto_refill(

@@ -62,10 +62,15 @@ and the drain asks the front door again later (`_apply_leased` in
 non-streaming terminal itself. Decided, the records commit in one commit
 with the intent resolved, so the refill attachment and the row's
 retention clock are as today's (the outbox's own rule: armed only once no
-sibling intent is outstanding). The auto-refill check is today's on every
-surface: the internal surface's intent carries it to the drain, and the
-others make it in process after a credit settle the lease charged or has not
-yet decided, never after one it ended uncharged; a record commit that fails after the
+sibling intent is outstanding). A credit settle the lease charged or has not
+yet decided makes an auto-refill check, never one it ended uncharged
+(`auto_refill.check_after_fast_settle`, which reads the authorization again
+when it runs); the internal surface's intent carries it to the drain, which
+checks only after a settle booked with a charge. The check counts what the
+workspace's open and draining leases hold as unspent: a lease reserves
+headroom on the credit rows it has not spent, and counting it as spent would
+charge a busy workspace's card while most of its balance sits unused. A
+record commit that fails after the
 front door decided is answered `intent_durable` too, and the drain writes
 the records. The drain marks a row done without asking the front door
 once the authorization is settled, and parks a row, spending no attempt,

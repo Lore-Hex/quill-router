@@ -11,6 +11,7 @@ from typing import Any
 from trusted_router.config import Settings
 from trusted_router.services.auto_refill import (
     maybe_charge_after_settle,
+    settled_without_charge,
     settlement_auto_refill_idempotency_key,
 )
 from trusted_router.services.settle_outbox_drain import spanner_settle_outbox
@@ -88,7 +89,19 @@ def drain_auto_refill_outbox(settings: Settings, *, limit: int = 100) -> dict[st
     outcomes: Counter[str] = Counter()
     for row in rows:
         authorization = STORE.get_gateway_authorization(row.authorization_id)
-        if authorization is None or not authorization.settled:
+        if authorization is None or settled_without_charge(authorization):
+            # Nothing was charged, or there is no authorization to charge for:
+            # the work is done without a check. Attachments are made before
+            # the outcome is known (a leased settle's intent, an async one's),
+            # and a refund, a release or an uncharged reap can win.
+            outbox.resolve_auto_refill(
+                row.authorization_id,
+                lease_owner=str(row.lease_owner),
+                done=True,
+            )
+            outcomes["settlement_uncharged" if authorization is not None else "authorization_missing"] += 1
+            continue
+        if not authorization.settled:
             outbox.resolve_auto_refill(
                 row.authorization_id,
                 lease_owner=str(row.lease_owner),

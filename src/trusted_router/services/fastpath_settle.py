@@ -51,7 +51,13 @@ class Undecided(Exception):
     the drain log, the lease's order still to decide), `failed`, `invalid`,
     a settle or a refund that won over the other kind, a closed lease's
     settle answered to a refund (which has no settle body to record), or no
-    front door. The caller keeps the intent pending and asks again later."""
+    front door. The caller keeps the intent pending and asks again later.
+    ``uncharged`` says the lease did decide, and not with this settle's
+    charge: another kind won at the owner."""
+
+    def __init__(self, why: str, *, uncharged: bool = False) -> None:
+        super().__init__(why)
+        self.uncharged = uncharged
 
 
 def has_snapshot(authorization: GatewayAuthorization) -> bool:
@@ -145,7 +151,7 @@ def forward_terminal(
         if terminal.kind != kind:
             # Another terminal of this authorization won at the owner; its
             # own intent writes the records.
-            raise Undecided(f"{kind}: lost to {terminal.kind}")
+            raise Undecided(f"{kind}: lost to {terminal.kind}", uncharged=success)
         booked_success, booked = success, int(terminal.charge)
         if booked != charge:
             logger.warning(
