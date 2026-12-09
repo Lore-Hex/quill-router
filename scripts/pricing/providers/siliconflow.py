@@ -93,6 +93,13 @@ def _kev_row(card: str, spec: str, now: datetime) -> dict[str, Any]:
     }
 
 
+def canonical_model_id(native_id: str) -> str | None:
+    if native_id == KEV_NATIVE:
+        return KEV_DECISION
+    mid = canonicalize_native_model_id(native_id)
+    return None if mid == KEV_DECISION else mid
+
+
 def _live_model_rows() -> dict[str, dict[str, Any]]:
     api_key = os.environ.get("SILICON_FLOW_API_KEY") or os.environ.get(
         "SILICONFLOW_API_KEY"
@@ -113,12 +120,12 @@ def _live_model_rows() -> dict[str, dict[str, Any]]:
         native_id = row.get("id")
         if not isinstance(native_id, str):
             continue
-        if native_id == KEV_NATIVE:
+        canonical_id = canonical_model_id(native_id)
+        if canonical_id == KEV_DECISION:
             discovered[KEV_DECISION] = _kev_row(fetch_html(KEV_CARD), fetch_html(KEV_METER), datetime.now(UTC))
             remember_upstream_id(UPSTREAM_ID_MAP, KEV_DECISION, native_id)
             continue
-        canonical_id = canonicalize_native_model_id(native_id)
-        if canonical_id is None or canonical_id == KEV_DECISION:
+        if canonical_id is None:
             continue
         discovered[canonical_id] = {
             "id": canonical_id,

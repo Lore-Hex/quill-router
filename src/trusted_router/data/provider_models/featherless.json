@@ -2089,10 +2089,10 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 40000,
-      "output_token_price_per_m": 80000
+      "output_token_price_per_m": 80000,
+      "cached_input_token_price_per_m": 2000
     },
     {
       "display_name": "Qwen/Qwen1.5-1.8B",
@@ -2550,10 +2550,10 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 400000,
-      "output_token_price_per_m": 800000
+      "output_token_price_per_m": 800000,
+      "cached_input_token_price_per_m": 80000
     },
     {
       "display_name": "Qwen/Qwen2-Math-7B-Instruct",
@@ -3200,10 +3200,10 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 320000,
-      "output_token_price_per_m": 1600000
+      "output_token_price_per_m": 1600000,
+      "cached_input_token_price_per_m": 64000
     },
     {
       "display_name": "Qwen/Qwen2.5-Coder-7B",
@@ -3418,10 +3418,10 @@
       "context_length": 32768,
       "max_output_tokens": 32768,
       "supported_features": [],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 320000,
-      "output_token_price_per_m": 1600000
+      "output_token_price_per_m": 1600000,
+      "cached_input_token_price_per_m": 16000
     },
     {
       "display_name": "Qwen/Qwen2.5-VL-72B-Instruct",

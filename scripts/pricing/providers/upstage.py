@@ -22,6 +22,7 @@ MANIFEST_PATH = (
 )
 MANIFEST_STALE_FALLBACK = True
 EXPLICIT_MODEL_MAP = {
+    **{mid.removeprefix("upstage/"): mid for mid in SOLAR_DECISIONS},
     "solar-mini-4-5": "upstage/solar-mini-4-5",
     "solar-pro2": "upstage/solar-pro2",
     "solar-pro3": "upstage/solar-pro3",
