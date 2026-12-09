@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -520,10 +521,13 @@ func (p *Pending) Do(ctx context.Context, ref store.LeaseRef, pack store.Pack) (
 	}
 	// Told before the pack is done, since no sweep comes back to it after,
 	// and once, since one does if it cannot be marked.
-	if _, told := p.unbound.LoadOrStore(packKey(ref, pack.CommitVersion), true); !told {
-		for _, w := range winners {
-			if len(w.boot) == 0 {
-				p.cfg.Alert(w.AuthorizationID, AlertNoBootBinding)
+	unbound := slices.ContainsFunc(winners, func(w winnerWork) bool { return len(w.boot) == 0 })
+	if unbound {
+		if _, told := p.unbound.LoadOrStore(packKey(ref, pack.CommitVersion), true); !told {
+			for _, w := range winners {
+				if len(w.boot) == 0 {
+					p.cfg.Alert(w.AuthorizationID, AlertNoBootBinding)
+				}
 			}
 		}
 	}

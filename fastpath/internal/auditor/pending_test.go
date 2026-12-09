@@ -1113,6 +1113,14 @@ func TestARefundsBootBinding(t *testing.T) {
 	if !do() || !slices.Equal(alerts, told) {
 		t.Fatalf("told %v, want %v once", alerts, told)
 	}
+	// A pack whose winners all state a boot is not kept.
+	bound := store.Pack{CommitVersion: 5, Winners: []store.Winner{pack.Winners[0], pack.Winners[1]}}
+	if done, _ := p.Do(context.Background(), store.LeaseRef{Workspace: "ws", LeaseID: "l"}, bound); !done {
+		t.Fatal("a bound pack not done")
+	}
+	if _, kept := p.unbound.Load(packKey(store.LeaseRef{Workspace: "ws", LeaseID: "l"}, 5)); kept {
+		t.Fatal("a pack with no unbound winner is kept")
+	}
 	// A sweep forgets the packs it no longer finds, and only those.
 	for _, found := range []bool{true, false} {
 		s.found = nil
