@@ -443,6 +443,7 @@ type fakePending struct {
 	body                          []byte
 	failWrite, failMark, failDrop bool
 	failRead, perAuth             bool
+	markedAlready                 bool
 	missing                       map[string]bool
 	reads                         []int
 	written                       [][]store.LeaseRecord
@@ -493,7 +494,7 @@ func (f *fakePending) MarkPackDone(context.Context, store.LeaseRef, int64) (bool
 	if f.failMark {
 		return false, errors.New("the mark failed")
 	}
-	return true, nil
+	return !f.markedAlready, nil
 }
 
 func (f *fakePending) DropStaged(_ context.Context, keys ...store.StagedKey) error {
@@ -1059,7 +1060,8 @@ func TestAPackIsFirstSeenWhenItsPageIsRead(t *testing.T) {
 
 // TestARefundsBootBinding: a refund's records state the boot its work does,
 // else the one its money fields do, as the control plane and the edge write
-// it; one with neither is told, and holds up no other winner.
+// it; one with neither is told, once, by the member that marks its pack done,
+// and holds up no other winner.
 func TestARefundsBootBinding(t *testing.T) {
 	money := func(m string) []byte { return encoded(Work{V: 1, Money: []byte(m), Cause: "unreachable"}) }
 	stated := `{"boot":"Ym9vdC1k","charge":0,"estimate":100}`
@@ -1073,15 +1075,28 @@ func TestARefundsBootBinding(t *testing.T) {
 		{AuthorizationID: "release", Kind: "release", Work: encoded(Work{V: 1, Boot: boot})}}}
 	want := map[string][]byte{"work": boot, "money": []byte("boot-d"), "release": boot}
 	var events, alerts []string
-	s := &fakePending{events: &events, staged: true}
-	topic := &fakeTopic{events: &events, failAuth: map[string]bool{}}
-	p, err := NewPending(PendingConfig{Store: s, Records: topic, Every: time.Hour, Limit: 1, Wait: time.Second,
-		Alert: func(auth, what string) { alerts = append(alerts, auth+": "+what) }})
-	if err != nil {
-		t.Fatal(err)
+	do := func(s *fakePending) (*fakeTopic, bool) {
+		events, alerts = nil, nil
+		s.events, s.staged = &events, true
+		topic := &fakeTopic{events: &events, failAuth: map[string]bool{}}
+		p, err := NewPending(PendingConfig{Store: s, Records: topic, Every: time.Hour, Limit: 1, Wait: time.Second,
+			Alert: func(auth, what string) { alerts = append(alerts, auth+": "+what) }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		done, _ := p.Do(context.Background(), store.LeaseRef{Workspace: "ws", LeaseID: "l"}, pack)
+		return topic, done
 	}
-	if done, err := p.Do(context.Background(), store.LeaseRef{Workspace: "ws", LeaseID: "l"}, pack); !done || err != nil {
-		t.Fatalf("done %v, %v", done, err)
+	for name, s := range map[string]*fakePending{"a write that failed": {failWrite: true},
+		"a mark that failed": {failMark: true}, "a pack marked by another": {markedAlready: true}} {
+		if _, done := do(s); done != s.markedAlready || len(alerts) != 0 {
+			t.Fatalf("%s: done %v, told %v", name, done, alerts)
+		}
+	}
+	s := &fakePending{}
+	topic, done := do(s)
+	if !done {
+		t.Fatal("not done")
 	}
 	told := []string{"neither: " + AlertNoBootBinding, "empty: " + AlertNoBootBinding, "unreadable: " + AlertNoBootBinding}
 	if !slices.Equal(alerts, told) {
@@ -1092,12 +1107,15 @@ func TestARefundsBootBinding(t *testing.T) {
 	}
 	for i, w := range pack.Winners {
 		var out OutcomeRecord
+		var body DispositionRecord
 		if err := json.Unmarshal(topic.data[i], &out); err != nil || !bytes.Equal(out.Boot, want[w.AuthorizationID]) {
 			t.Fatalf("%s: the outcome %+v %v, want the boot binding %q", w.AuthorizationID, out, err,
 				want[w.AuthorizationID])
 		}
-		if r := s.written[0][i]; r.AuthorizationID != w.AuthorizationID ||
-			!bytes.Equal(r.BootBinding, want[w.AuthorizationID]) {
+		r := s.written[0][i]
+		if err := json.Unmarshal(r.Body, &body); err != nil || r.AuthorizationID != w.AuthorizationID ||
+			!bytes.Equal(body.Boot, want[w.AuthorizationID]) || !bytes.Equal(r.BootBinding, want[w.AuthorizationID]) ||
+			(len(r.BootBinding) == 0 && r.BootBinding != nil) { // Spanner's NULL, not its empty bytes.
 			t.Fatalf("%s: the record %+v, want the boot binding %q", w.AuthorizationID, r, want[w.AuthorizationID])
 		}
 	}

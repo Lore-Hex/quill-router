@@ -37,7 +37,7 @@ type PendingConfig struct {
 	Limit int
 	Wait  time.Duration
 	// Alert tells a person of a winner whose work cannot be done as it is,
-	// and of a pack whose work has been pending longer than Overdue
+	// of one recorded with no boot binding, and of a pack whose work has been pending longer than Overdue
 	// (AlertPendingWorkOverdue), once per pack, counted from when the sweep
 	// first saw it, since a pack carries no time of its own; 0 tells no
 	// one. Clock is the sweep's; nil is the wall clock.
@@ -425,7 +425,7 @@ func bootOf(body []byte) []byte {
 	var full struct {
 		Boot []byte `json:"boot"`
 	}
-	if json.Unmarshal(body, &full) != nil {
+	if json.Unmarshal(body, &full) != nil || len(full.Boot) == 0 {
 		return nil
 	}
 	return full.Boot
@@ -434,9 +434,11 @@ func bootOf(body []byte) []byte {
 // Do does a pack's work, and reports whether the pack is done. A settle's or
 // a reap's staged full record is read first, for its records and its boot
 // binding, which a refund's or a release's work carries itself: the pack's
-// in as few reads as readBatch allows. A winner with no boot binding is told
-// and has its records written without one. Then every outcome
-// is published, so a record written can be rebuilt from the topic's
+// in as few reads as readBatch allows. A winner with no boot binding has its
+// records written without one, which no boot matches: none will state one
+// later, and waiting would hold up the pack's other winners and keep the
+// lease from retiring for good. Then every outcome is published, so a record
+// written can be rebuilt from the topic's
 // export once the pack is gone; once every one is acknowledged the records
 // are written, in batches; once every one is written the pack is marked
 // done; and then its winners' staged records are dropped, in batches too.
@@ -459,14 +461,6 @@ func (p *Pending) Do(ctx context.Context, ref store.LeaseRef, pack store.Pack) (
 	if ok, err := p.readStaged(ctx, winners); err != nil || !ok {
 		// Not staged yet: the record topic's consumer is behind.
 		return false, err
-	}
-	for _, w := range winners {
-		if len(w.boot) == 0 {
-			// No record will state one later, so waiting would hold up the
-			// pack's other winners and keep the lease from retiring for
-			// good. Its records state none, which no boot matches.
-			p.cfg.Alert(w.AuthorizationID, AlertNoBootBinding)
-		}
 	}
 	waits := make([]Waiter, len(winners))
 	for i, w := range winners {
@@ -508,8 +502,15 @@ func (p *Pending) Do(ctx context.Context, ref store.LeaseRef, pack store.Pack) (
 		}
 		records = records[n:]
 	}
-	if _, err := p.cfg.Store.MarkPackDone(ctx, ref, pack.CommitVersion); err != nil {
+	marked, err := p.cfg.Store.MarkPackDone(ctx, ref, pack.CommitVersion)
+	if err != nil {
 		return false, err
+	}
+	for _, w := range winners {
+		// Once, by the member that marked the pack.
+		if marked && len(w.boot) == 0 {
+			p.cfg.Alert(w.AuthorizationID, AlertNoBootBinding)
+		}
 	}
 	for len(drop) > 0 {
 		n := min(len(drop), stagedBatch)

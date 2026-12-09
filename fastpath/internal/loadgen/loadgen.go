@@ -799,7 +799,8 @@ func (p *played) attempt(ctx context.Context, t *queued) bool {
 	began := time.Now()
 	var got frontdoor.TerminalAnswer
 	var err error
-	money := []byte(`{}`)
+	// The boot, as the control plane's refunds state it.
+	money, _ := json.Marshal(map[string]any{"boot": r.cfg.Boot})
 	if done.Kind == record.Settle {
 		got, err = p.gateway().Settle(tctx, frontdoor.SettleOf{Envelope: t.envelope, Charge: done.Charge, Full: t.full,
 			Money: money})
