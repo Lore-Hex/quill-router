@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import threading
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
@@ -1627,6 +1628,61 @@ def test_the_dedicated_worker_leaves_a_row_whose_refill_is_not_attached(
     assert applied == [] and result["outcomes"] == {"deferred": 1}
     row = fake_store[1].settle_outbox[("fast-0", "settle")]
     assert row["status"] == "pending" and row["auto_refill_status"] is None
+
+
+# The attachment is a transaction of its own: what it outlasts is read again.
+@pytest.mark.parametrize("during", ["stop", "deadline", "lease"])
+def test_the_dedicated_worker_reads_its_stop_budget_and_lease_again_after_the_attachment(
+    fake_store: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch, during: str,
+) -> None:
+    worker_tests._workspace_rows(fake_store, [WORKSPACE])
+    fake_store[1].settle_outbox[("fast-0", "settle")]["async_version"] = 1
+    applied: list[str] = []
+    stop = threading.Event()
+    attach = drain_mod.attach_missing_refill
+    monkeypatch.setattr(drain_mod, "apply_frozen_settle",
+                        lambda row: applied.append(row.authorization_id) or ApplyOutcome.SETTLED_NOW)
+    cfg = worker_tests.config(service_surface="settle-drain")
+    with injected_pass_time(monkeypatch) as clock:
+        def slow_attach(row: SettleOutboxRow, outbox: Any, surface: str) -> bool:
+            confirmed = attach(row, outbox, surface)
+            if during == "stop":
+                stop.set()
+            elif during == "deadline":
+                # The pass started at the clock's instant: its deadline, exactly.
+                clock.instant += cfg.settle_outbox_pass_budget_seconds
+            else:
+                row.leased_until = "2000-01-01T00:00:00Z"
+            return confirmed
+
+        monkeypatch.setattr(drain_mod, "attach_missing_refill", slow_attach)
+        result = worker.drain_pass(1, settings=cfg, stop=stop)
+    assert applied == [] and result["outcomes"] == {"deferred": 1}
+    row = fake_store[1].settle_outbox[("fast-0", "settle")]
+    # The refill work stays durable for the pass that applies it.
+    assert row["status"] == "pending" and row["auto_refill_status"] == "pending"
+
+
+def test_the_drain_tick_reads_its_budget_again_after_the_attachment(env: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    body, auth, _ = prepare(env)
+    assert call(env, body).status_code == 202
+    env[1].settle_outbox[(auth.id, "settle")]["next_attempt_at"] = drain_tests.EXPIRED_AT
+    env[3].service_surface = "internal"
+    attach = drain_mod.attach_missing_refill
+
+    def slow_attach(row: SettleOutboxRow, outbox: Any, surface: str) -> bool:
+        confirmed = attach(row, outbox, surface)
+        # The tick's deadline, exactly.
+        monkeypatch.setattr(drain_mod, "_monotonic", lambda: 100.0 + drain_mod._DRAIN_BUDGET_SECONDS)
+        return confirmed
+
+    monkeypatch.setattr(drain_mod, "_monotonic", lambda: 100.0)
+    monkeypatch.setattr(drain_mod, "attach_missing_refill", slow_attach)
+    result = drain_mod.drain_settle_outbox(10, settings=env[3])
+    assert result["deferred"] == 1 and not result["outcomes"]
+    assert not env[1].reservations[auth.credit_reservation_id]["settled"]
+    row = env[1].settle_outbox[(auth.id, "settle")]
+    assert row["status"] == "pending" and row["auto_refill_status"] == "pending"
 
 
 @pytest.mark.parametrize(("surface", "attached"), [("internal", True), ("combined", False)])

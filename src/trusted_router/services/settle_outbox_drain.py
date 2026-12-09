@@ -275,8 +275,10 @@ def drain_settle_outbox(
             # outlives this request, so the next tick reclaims it cleanly.
             deferred += 1
             continue
-        if not attach_missing_refill(row, outbox, surface):
+        if not attach_missing_refill(row, outbox, surface) or _monotonic() >= deadline:
             # Left leased and unapplied, as above: the next tick retries it.
+            # The attachment is a transaction of its own, so the budget is
+            # read again after it.
             deferred += 1
             continue
         error_note: str | None = None

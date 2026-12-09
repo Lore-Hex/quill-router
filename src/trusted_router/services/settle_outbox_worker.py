@@ -214,22 +214,30 @@ def _apply_claimed(outbox: SpannerSettleOutbox, row: SettleOutboxRow,
                row.lease_owner or "none", row.leased_until or "none")
     # Claims and waiting for a turn can consume the lease/budget. Check only
     # after taking the turn, even though the reservation fence prevents rebilling.
-    reason = None
+    def held_back() -> str | None:
+        if stop is not None and stop.is_set():
+            return "stop"
+        if time.monotonic() >= deadline:
+            return "deadline"
+        if (row.leased_until is None
+                or dt.datetime.fromisoformat(row.leased_until.replace('Z', '+00:00')) <= dt.datetime.now(dt.UTC)):
+            return "lease"
+        return None
+
     error_note = None
     apply_error = None
     with _WORKSPACES.applying(row.workspace_id) as wait_seconds:
-        now = dt.datetime.now(dt.UTC)
-        if stop is not None and stop.is_set():
-            reason = "stop"
-        elif time.monotonic() >= deadline:
-            reason = "deadline"
-        elif (row.leased_until is None
-              or dt.datetime.fromisoformat(row.leased_until.replace('Z', '+00:00')) <= now):
-            reason = "lease"
-        elif not drain.attach_missing_refill(row, outbox, surface):
-            # Its refill work is not durable yet: unapplied, the claim
-            # lapses and a later pass retries it.
-            reason = "refill"
+        reason = held_back()
+        if reason is None:
+            if not drain.attach_missing_refill(row, outbox, surface):
+                # Its refill work is not durable yet: unapplied, the claim
+                # lapses and a later pass retries it.
+                reason = "refill"
+            else:
+                # The attachment is a transaction of its own, which can
+                # outlast the stop, the budget or the lease: each is read
+                # again before the apply.
+                reason = held_back()
         if reason is None:
             started = time.monotonic()
             try:
