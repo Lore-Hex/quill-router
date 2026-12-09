@@ -22,7 +22,11 @@ from tests.pinned_manifests import CONFIDENTIAL_MEDIA_ROUTES, serve_manifest_row
 from tests.provider_holds import committed_row
 from tests.test_decide_models import _authorize
 from trusted_router import catalog, provider_lifecycle
-from trusted_router.catalog_data import PRIVACY_TIER_CONFIDENTIAL, PRIVACY_TIER_TRUSTED
+from trusted_router.catalog_data import (
+    PRIVACY_TIER_CONFIDENTIAL,
+    PRIVACY_TIER_TRUSTED,
+    ModelEndpoint,
+)
 from trusted_router.config import Settings
 from trusted_router.gateway_confidential_routes import gateway_supports_floor
 from trusted_router.request_capabilities import endpoint_capabilities
@@ -102,10 +106,29 @@ def test_pool_never_offers_the_embedding_route() -> None:
     assert all(pair.model != MODEL for pair in offerable_pairs())
 
 
-def test_the_new_route_outlives_nomic() -> None:
-    retired = provider_lifecycle.provider_model_retired
-    assert retired("tinfoil", "nomic-ai/nomic-embed-text", "nomic-embed-text", at=NOMIC_CUTOFF)
-    assert not retired("tinfoil", MODEL, NATIVE, at=NOMIC_CUTOFF)
+@pytest.mark.usefixtures("served")
+def test_the_route_keeps_serving_after_nomic_retires(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(provider_lifecycle.LIFECYCLE_CLOCK_OVERRIDE_ENV, NOMIC_CUTOFF.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    nomic = "nomic-ai/nomic-embed-text"
+    for usage_type, suffix in (("Credits", "prepaid"), ("BYOK", "byok")):
+        endpoint_id = f"{nomic}@tinfoil/{suffix}"
+        monkeypatch.setitem(catalog.MODEL_ENDPOINTS, endpoint_id, ModelEndpoint(
+            id=endpoint_id, model_id=nomic, provider="tinfoil", usage_type=usage_type, upstream_id="nomic-embed-text",
+        ))
+    assert catalog.endpoints_for_model(nomic) == []
+    endpoints = catalog.endpoints_for_model(MODEL)
+    assert {e.usage_type for e in endpoints} == {"Credits", "BYOK"}
+    assert all(catalog.endpoint_meets_privacy_requirement(e, PRIVACY_TIER_CONFIDENTIAL) for e in endpoints)
+    pool = embeddings_route_endpoint_candidates(
+        {"model": MODEL, "provider": {"min_privacy": "confidential"}}, Settings(environment="test"),
+    )
+    assert {e.provider for _, e in pool} == {"tinfoil"}
+    # The refresh keeps publishing it once Tinfoil's feed drops nomic's row too.
+    monkeypatch.setattr(tinfoil, "_DISCOVERED_MANIFEST_ROWS", {})
+    nomic_row = {**FEED_ROW, "id": "nomic-embed-text", "name": "Nomic Embed Text", "context_window": 8192}
+    monkeypatch.setattr(tinfoil, "fetch_json", lambda _: {"data": [nomic_row, FEED_ROW]})
+    prices = tinfoil.fetch().prices
+    assert MODEL in prices and nomic not in prices
 
 
 def _payload(response: Any) -> dict[str, Any]:
