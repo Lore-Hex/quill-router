@@ -5163,10 +5163,10 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 1000000,
-      "output_token_price_per_m": 2625000
+      "output_token_price_per_m": 2625000,
+      "cached_input_token_price_per_m": 20000
     },
     {
       "display_name": "upstage/SOLAR-10.7B-Instruct-v1.0",
@@ -5263,11 +5263,37 @@
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 200000,
       "output_token_price_per_m": 320000
+    },
+    {
+      "display_name": "dphn/Dolphin-Mistral-24B-Venice-Edition",
+      "title": "dphn/Dolphin-Mistral-24B-Venice-Edition",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "cognitivecomputations/dolphin-mistral-24b-venice-edition",
+      "upstream_id": "dphn/Dolphin-Mistral-24B-Venice-Edition",
+      "context_length": 32768,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 700000,
+      "output_token_price_per_m": 1160000,
+      "cached_input_token_price_per_m": 40000
     }
   ],
   "source": "https://api.featherless.ai/v1/models",
   "pricing_source": "https://featherless.ai/docs/request-pricing-and-credits",
   "generated_at": "2026-12-08T20:44:02Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 215
+  "model_count": 216
 }
