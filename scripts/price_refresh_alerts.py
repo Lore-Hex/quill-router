@@ -46,9 +46,12 @@ PENDING = {"queued", "waiting", "requested", "pending"}
 # GitHub can leave a run queued forever: run 47900351751 never got a job while
 # later runs came and went, and counting it as active stopped every dispatch
 # from 2026-12-07. A run normally leaves the queue within minutes of the run
-# before it ending (an hour or so when runners are short), and while that run
-# is going it is what suppresses dispatches. A pending run this old is stuck.
-PENDING_STUCK_AFTER = timedelta(hours=3)
+# ahead of it ending (an hour or so when runners are short), and while that
+# run is going it is what suppresses dispatches. A pending run still waiting
+# this long after it joined the queue and after the last run ahead of it ended
+# is stuck. As long as the catalog-stale alert's window: a dispatch that could
+# replace a live run behind a runner backlog comes no sooner than that alert.
+PENDING_STUCK_AFTER = timedelta(hours=6)
 FAILURES = {"failure", "timed_out", "action_required", "startup_failure"}
 STAGES = {
     "Install dependencies": "dependency_install",
@@ -488,10 +491,15 @@ def report(kind: str, details: dict[str, Any], state: dict[str, Any], now: datet
 
 
 def refresh_runs() -> list[dict[str, Any]]:
-    """Recently created runs plus any queued or running rerun of an older one."""
+    """Recently created runs, any queued or running rerun of an older one of
+    main, and any run in progress on another branch (runs of every branch
+    share the concurrency group)."""
     runs: dict[int, dict[str, Any]] = {}
-    for query in ("", "&status=queued", "&status=in_progress"):
-        for candidate in gh(f"actions/workflows/{WORKFLOW}/runs?branch=main&per_page=20{query}")["workflow_runs"]:
+    # A run of another branch shares the concurrency group: one in progress
+    # holds main's pending run back (dispatch_decision).
+    for query in ("branch=main&", "branch=main&status=queued&", "branch=main&status=in_progress&",
+                  "", "status=in_progress&"):
+        for candidate in gh(f"actions/workflows/{WORKFLOW}/runs?{query}per_page=20")["workflow_runs"]:
             if candidate.get("path") == f".github/workflows/{WORKFLOW}":
                 runs[int(candidate["id"])] = candidate
     return list(runs.values())
@@ -506,16 +514,22 @@ def queued_at(run: dict[str, Any]) -> datetime | None:
 def stuck_pending(run: dict[str, Any], runs: list[dict[str, Any]], now: datetime) -> bool:
     """Whether a pending run will never start.
 
-    Its wait is implausibly long, or a run queued after it has started:
-    refresh-prices' concurrency group starts runs in order and cancels a
-    pending run that a newer one replaces, so a live one is never overtaken.
-    A cancelled newer run proves nothing: it may have been cancelled while
-    pending itself. A run whose age cannot be read counts as live.
+    Its wait is implausibly long (counted from when it joined the queue or
+    the last run queued ahead of it ended, whichever is later), or a run
+    queued after it has started (any run in progress, of any branch,
+    suppresses dispatches before this counts): refresh-prices' concurrency
+    group starts runs in order and cancels a pending run that a newer one
+    replaces, so a live one is never overtaken. A cancelled newer run proves
+    nothing: it may have been cancelled while pending itself. A run whose age
+    cannot be read counts as live.
     """
     since = queued_at(run)
     if since is None:
         return False
-    if now - since >= PENDING_STUCK_AFTER:
+    ended = [timestamp(other["updated_at"]) for other in runs
+             if other.get("status") == "completed" and other.get("updated_at")
+             and (when := queued_at(other)) is not None and when <= since]
+    if now - max([since, *ended]) >= PENDING_STUCK_AFTER:
         return True
     return any(
         other.get("status") == RUNNING

@@ -772,8 +772,12 @@ jobs:
           if [ -s /tmp/refresh-inputs.txt ]; then
             mapfile -t refresh_inputs < /tmp/refresh-inputs.txt
           fi
+          # Empty while a quarantine is in force (refresh_inputs.py), but
+          # written: a missing file means the listing failed.
           checked_inputs=()
-          if [ -s /tmp/refresh-checked-inputs.txt ]; then
+          checked_listed=""
+          if [ -f /tmp/refresh-checked-inputs.txt ]; then
+            checked_listed=1
             mapfile -t checked_inputs < /tmp/refresh-checked-inputs.txt
           fi
           # What the snapshot commit changes; a carry keeps it unchanged.
@@ -790,7 +794,7 @@ jobs:
           # move onto $1 at all. Changes nothing.
           carry_check() {
             local target=$1
-            if [ "${#refresh_inputs[@]}" -eq 0 ] || [ "${#checked_inputs[@]}" -eq 0 ]; then
+            if [ "${#refresh_inputs[@]}" -eq 0 ] || [ -z "${checked_listed}" ]; then
               echo "refresh input list unavailable; cannot prove the snapshot is current"
               return 1
             fi
@@ -840,7 +844,9 @@ jobs:
             # errexit does not apply inside a function called from `if !`, so
             # every step that the carry depends on is checked explicitly.
             carried=$(git show -s --format=%B HEAD | git commit-tree "${tree}" -p "${target}") || return 1
-            if ! git diff --quiet "${REFRESH_BASE}" "${target}" -- "${checked_inputs[@]}"; then
+            # (An empty pathspec would compare the whole tree.)
+            if [ "${#checked_inputs[@]}" -gt 0 ] && \
+               ! git diff --quiet "${REFRESH_BASE}" "${target}" -- "${checked_inputs[@]}"; then
               echo "  main gained changes to checked inputs; checking the snapshot's model-change record on ${target}"
               if ! model_changes_hold "${carried}"; then
                 echo "the snapshot's model-change record does not hold on ${target}"

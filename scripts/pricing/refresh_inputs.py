@@ -39,6 +39,13 @@ new main's code; a failed check recomputes.
 tests/test_refresh_inputs.py runs every other refresh entry point that loads
 the catalog with the checked modules unimportable.
 
+A quarantined provider breaks both lists. The refresh re-runs the tests that
+quarantined it (scripts/pricing/quarantine.py recheck) to decide whether its
+fresh data goes in, and those tests may load any module, tests included. So a
+run that began with a quarantine in force (TR_PRICE_QUARANTINE, judged at
+TR_PRICE_QUARANTINE_AT; one that cannot be read counts) lists QUARANTINE_INPUTS
+as its inputs and checks nothing.
+
 Stdlib only. Usage: python -m scripts.pricing.refresh_inputs [--checked] [--workflow PATH]
 """
 
@@ -46,6 +53,8 @@ from __future__ import annotations
 
 import argparse
 import ast
+import json
+import os
 import re
 import sys
 from collections.abc import Iterable
@@ -88,6 +97,11 @@ STATIC_INPUTS: tuple[str, ...] = (
     "pyproject.toml",
     "uv.lock",
     ".github/workflows/refresh-prices.yml",
+)
+
+# A run with a quarantine in force: every path its rechecked tests can load.
+QUARANTINE_INPUTS: tuple[str, ...] = (
+    *STATIC_INPUTS, "src/", "scripts/", "tests/", "conftest.py", "pytest.ini", "setup.cfg",
 )
 
 # Imports whose target modules are checked inputs, not inputs (see above), by
@@ -247,8 +261,34 @@ def covered(path: str, prefixes: Iterable[str]) -> bool:
                for prefix in prefixes)
 
 
+def quarantine_in_force() -> bool:
+    """Whether this run began with a provider quarantined, so its refresh
+    re-ran that provider's recorded tests. Outside a refresh run (no
+    TR_PRICE_QUARANTINE) no. A state or time that cannot be read counts as yes.
+    """
+    path = os.environ.get("TR_PRICE_QUARANTINE", "")
+    if not path:
+        return False
+    from datetime import datetime
+
+    from scripts.pricing.quarantine import active, load_state
+
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        at = datetime.fromisoformat(os.environ["TR_PRICE_QUARANTINE_AT"])
+    except (OSError, ValueError, KeyError):
+        return True
+    if not isinstance(raw, dict) or not isinstance(raw.get("quarantined"), list) or at.tzinfo is None:
+        return True
+    entries = load_state(Path(path))
+    # An entry load_state could not read is counted, not skipped.
+    return len(entries) != len(raw["quarantined"]) or bool(active(entries, at))
+
+
 def refresh_inputs(workflow: Path = WORKFLOW) -> list[str]:
     """Sorted pathspecs: the static inputs, then closure files they do not cover."""
+    if quarantine_in_force():
+        return list(QUARANTINE_INPUTS)
     text = (ROOT / workflow).read_text(encoding="utf-8")
     modules = sorted(path.as_posix() for path in closure(entry_points(text), checked=False))
     extra = [path for path in modules if not covered(path, STATIC_INPUTS)]
@@ -256,7 +296,10 @@ def refresh_inputs(workflow: Path = WORKFLOW) -> list[str]:
 
 
 def checked_inputs(workflow: Path = WORKFLOW) -> list[str]:
-    """Sorted modules a refresh loads only over CHECKED_EDGES."""
+    """Sorted modules a refresh loads only over CHECKED_EDGES (none while a
+    quarantine is in force)."""
+    if quarantine_in_force():
+        return []
     text = (ROOT / workflow).read_text(encoding="utf-8")
     inputs = refresh_inputs(workflow)
     return sorted(path for path in (found.as_posix() for found in closure(entry_points(text)))

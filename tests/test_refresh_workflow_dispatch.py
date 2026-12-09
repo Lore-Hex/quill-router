@@ -17,7 +17,7 @@ import yaml
 
 from scripts.deploy.price_snapshot_deploy import SNAPSHOT_SUBJECT_PREFIX
 from scripts.pricing import accepted_snapshot_ci
-from scripts.pricing.refresh_inputs import checked_inputs, refresh_inputs
+from scripts.pricing.refresh_inputs import QUARANTINE_INPUTS, checked_inputs, refresh_inputs
 
 ROOT = Path(__file__).resolve().parents[1]
 REFRESH_INPUTS = refresh_inputs()
@@ -411,6 +411,7 @@ class PublicationRepo:
         advance_main: dict[str, object] | None = None, premove: str | None = None,
         inputs: bool = True,
         checked: bool = True,
+        quarantined: bool = False,
         model_changes: str | None = None,
         run_states: list[tuple[str, str | None] | tuple[str, str | None, int]] | None = None,
         status_fault: str | None = None,
@@ -548,9 +549,12 @@ class PublicationRepo:
             if advance_main is not None:
                 scenario["advance_main"] = {"clone": str(peer), **advance_main}
         inputs_path = self.root / "refresh-inputs.txt"
-        inputs_path.write_text("".join(f"{spec}\n" for spec in REFRESH_INPUTS) if inputs else "")
+        listing = list(QUARANTINE_INPUTS) if quarantined else REFRESH_INPUTS
+        inputs_path.write_text("".join(f"{spec}\n" for spec in listing) if inputs else "")
         if checked:
-            (self.root / "refresh-checked-inputs.txt").write_text("".join(f"{spec}\n" for spec in CHECKED_INPUTS))
+            # Written but empty while a quarantine is in force.
+            (self.root / "refresh-checked-inputs.txt").write_text(
+                "" if quarantined else "".join(f"{spec}\n" for spec in CHECKED_INPUTS))
         if model_changes is not None:
             # The carried snapshot's model-change check (fake uv): passes (the default) or fails.
             scenario["model_changes"] = model_changes
@@ -1546,7 +1550,7 @@ def test_no_publication_starts_from_minute_292(
     # The run's pass is read at minute 292 (its dispatch returned that late):
     # a publication started now could run past the job's time limit, so a
     # fresh recomputation is queued instead.
-    result = publication_repo.run(started_minutes_ago=209, dispatch_seconds=86 * 60, mutation=mutation,
+    result = publication_repo.run(started_minutes_ago=209, dispatch_seconds=83 * 60, mutation=mutation,
                                   wall_step=stepped("dispatch", wall))
     if mutation is None:
         assert result.returncode == 0, result.stdout + result.stderr
@@ -3186,3 +3190,20 @@ def test_start_from_mains_head(publication_repo: PublicationRepo, case: str, mov
     assert result.returncode == 0, result.stdout + result.stderr
     assert repo.git("rev-parse", "HEAD") == (head if moves else created)
     assert repo.git("status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize("path, carried", [
+    ("docs/unrelated.md", True),
+    (CHECKED_PATH, False),
+    ("src/trusted_router/storage.py", False),
+])
+def test_while_a_quarantine_is_in_force_only_untestable_paths_are_carried_over(
+    publication_repo: PublicationRepo, path: str, carried: bool,
+) -> None:
+    result = publication_repo.run(advance_main={"dispatches": 1, "path": path}, quarantined=True)
+    assert not model_change_checks(publication_repo)
+    if carried:
+        assert_snapshot_accepted(publication_repo, result)
+    else:
+        assert_snapshot_withheld(publication_repo, result, rounds=1)
+        assert "main gained changes to refresh inputs:" in result.stdout

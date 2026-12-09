@@ -10,6 +10,7 @@ import urllib.request
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs
 
 import pytest
 import yaml
@@ -158,12 +159,15 @@ def observer(monkeypatch, emitted):
                 raise RuntimeError("GitHub monitoring API request failed")
             return None
         if path.startswith("actions/workflows/") and "status=completed" not in path:
-            wanted = path.split("&status=", 1)[1] if "&status=" in path else None
+            query = parse_qs(path.split("?", 1)[1])
+            wanted = query.get("status", [None])[0]
+            branch = query.get("branch", [None])[0]
             # "beyond_page" marks a run older than the 20 newest: only a
-            # status-filtered query returns it.
+            # status-filtered query returns it. "branch" defaults to main.
             return {"workflow_runs": [item for item in data.get("recent", [])
-                                      if (wanted is None and not item.get("beyond_page"))
-                                      or wanted == item["status"]]}
+                                      if branch in (None, item.get("branch", "main"))
+                                      and ((wanted is None and not item.get("beyond_page"))
+                                           or wanted == item["status"])]}
         if path.startswith("actions/workflows/"):
             return {"workflow_runs": data["runs"]}
         if path.endswith("/jobs?per_page=100"):
@@ -225,14 +229,15 @@ def test_no_dispatch_while_a_refresh_is_active(observer, status, beyond_page):
     assert not dispatches(calls)
 
 
-def refresh(status, queued, conclusion=None, run_id=200):
-    return {**recent(status, created=queued, run_id=run_id), "conclusion": conclusion}
+def refresh(status, queued, conclusion=None, run_id=200, ended=None):
+    run = {**recent(status, created=queued, run_id=run_id), "conclusion": conclusion}
+    return {**run, "updated_at": (ended or queued).isoformat()}
 
 
 @pytest.mark.parametrize("status", ["queued", "waiting", "requested", "pending"])
 def test_a_pending_run_stops_suppressing_once_implausibly_old(status):
     limit = alerts.PENDING_STUCK_AFTER
-    assert alerts.DISPATCH_AFTER < limit < alerts.INTERVAL
+    assert alerts.DISPATCH_AFTER < limit <= alerts.INTERVAL
     for age, decision in ((limit - timedelta(seconds=1), "active"), (limit, "dispatch")):
         assert alerts.dispatch_decision([refresh(status, NOW - age)], {"sent": {}}, NOW) == decision
 
@@ -259,6 +264,39 @@ def test_a_pending_run_that_a_newer_one_overtook_is_stuck(status, conclusion, ov
     assert alerts.dispatch_decision([pending, older], {"sent": {}}, NOW) == "active"
     same = {**newer, "created_at": pending["created_at"], "run_started_at": pending["run_started_at"]}
     assert alerts.dispatch_decision([pending, same], {"sent": {}}, NOW) == "active"
+
+
+@pytest.mark.parametrize("ahead_branch", ["main", "other"])
+def test_a_pending_run_waits_its_full_time_after_the_run_ahead_of_it_ends(observer, ahead_branch):
+    # Queued at 00:37 behind a run that ran until 03:50: at 03:50:10 it is
+    # about to start, not stuck.
+    _, data, calls = observer
+    data["runs"] = []
+    ahead = {**refresh("completed", NOW - timedelta(hours=4), "success", run_id=197,
+                       ended=NOW - timedelta(seconds=10)), "branch": ahead_branch}
+    pending = refresh("queued", NOW - timedelta(hours=3, minutes=13), run_id=199)
+    data["recent"] = [ahead, pending]
+    alerts.main(dispatch=True)
+    assert not dispatches(calls)
+    limit = alerts.PENDING_STUCK_AFTER
+    later = NOW + limit - timedelta(seconds=10)
+    assert alerts.dispatch_decision([ahead, pending], {"sent": {}}, later - timedelta(seconds=1)) == "active"
+    assert alerts.dispatch_decision([ahead, pending], {"sent": {}}, later) == "dispatch"
+
+
+def test_a_run_of_another_branch_in_progress_holds_mains_pending_run(observer):
+    # The concurrency group spans branches: main's run waits behind it.
+    _, data, calls = observer
+    data["runs"] = []
+    other = {**refresh("in_progress", NOW - timedelta(hours=8), run_id=198), "branch": "other", "beyond_page": True}
+    pending = refresh("queued", NOW - timedelta(hours=7), run_id=199)
+    data["recent"] = [other, pending]
+    alerts.main(dispatch=True)
+    assert not dispatches(calls)
+    data["recent"] = [{**other, "status": "completed", "conclusion": "success",
+                       "updated_at": (NOW - timedelta(hours=6, minutes=1)).isoformat()}, pending]
+    alerts.main(dispatch=True)
+    assert len(dispatches(calls)) == 1
 
 
 def test_a_pending_rerun_counts_from_its_latest_attempt():

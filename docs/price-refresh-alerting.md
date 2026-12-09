@@ -36,7 +36,8 @@ the requested model ID, visible text, and consistent metered token counts.
   within about an hour instead of paging after six. It never dispatches while
   a run is active: the refresh keeps one pending run per concurrency group, so
   a dispatch then could cancel the queued run. A pending run stops counting
-  once it is stuck: queued for three hours, or overtaken by a run queued after
+  once it is stuck: still waiting six hours after it joined the queue and after
+  the last run ahead of it (of any branch) ended, or overtaken by a run queued after
   it that started. (Run 47900351751 sat queued with no job from 2026-12-07 and
   stopped every dispatch.) At most one dispatch per 90
   minutes, recorded as `refresh_dispatch` in the durable ledger; a crash
@@ -49,7 +50,7 @@ the requested model ID, visible text, and consistent metered token counts.
   observer runs on GitHub's scheduler too, which is the one dropping the
   refresh cron, so the independent host observer (below) dispatches as well,
   with its own narrowly scoped token. Both apply the same guards to the same
-  run list: nothing while a refresh run is in progress or pending and not stuck,
+  run list: nothing while a refresh run is in progress (of any branch) or pending and not stuck,
   and nothing within 90 minutes of a run's creation or start, so the run one
   observer dispatched blocks the other. Their cooldown ledgers are separate
   (the host imports the bot ledger's cooldowns; the bot cannot read the

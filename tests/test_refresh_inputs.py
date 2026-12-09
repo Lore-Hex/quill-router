@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import os
 import re
 import subprocess
@@ -335,3 +336,34 @@ def test_a_checked_edge_taken_at_import_time_is_followed(tree: Path, monkeypatch
     edge.write_text("def f():\n    import trusted_router.leaf\n")
     (tree / "src/trusted_router/direct.py").write_text("import trusted_router.edge\ndef f():\n    import trusted_router.leaf\n")
     assert Path("src/trusted_router/leaf.py") in module.closure([Path("src/trusted_router/direct.py")], checked=False)
+
+
+@pytest.mark.parametrize("state, at, strict", [
+    ({"quarantined": []}, "2026-12-09T00:00:00+00:00", False),
+    ({"quarantined": [{"slug": "p", "reason": "r", "until": "2026-12-09T06:00:00+00:00", "tests": ["t"]}]},
+     "2026-12-09T00:00:00+00:00", True),
+    # Expired by the run's start: nothing was rechecked.
+    ({"quarantined": [{"slug": "p", "reason": "r", "until": "2026-12-08T23:00:00+00:00"}]},
+     "2026-12-09T00:00:00+00:00", False),
+    ({"quarantined": [{"slug": "p"}]}, "2026-12-09T00:00:00+00:00", True),  # unreadable entry
+    ("not json", "2026-12-09T00:00:00+00:00", True),
+    ({"quarantined": []}, "not a time", True),
+    (None, "2026-12-09T00:00:00+00:00", True),  # missing state
+])
+def test_a_quarantine_in_force_makes_every_testable_path_an_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: object, at: str, strict: bool,
+) -> None:
+    # Its recorded tests decided which fresh data went in, and they can load anything.
+    path = tmp_path / "price-quarantine.json"
+    if state is not None:
+        path.write_text(state if isinstance(state, str) else json.dumps(state))
+    monkeypatch.setenv("TR_PRICE_QUARANTINE", str(path))
+    monkeypatch.setenv("TR_PRICE_QUARANTINE_AT", at)
+    inputs, checked = module.refresh_inputs(), module.checked_inputs()
+    if strict:
+        assert inputs == list(module.QUARANTINE_INPUTS) and checked == []
+        for changed in ("src/trusted_router/routing.py", "src/trusted_router/storage.py",
+                        "tests/test_maple_pricing.py", "tests/conftest.py"):
+            assert covered(changed, inputs), changed
+    else:
+        assert (inputs, checked) == listed()
