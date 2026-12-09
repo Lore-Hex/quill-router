@@ -1,8 +1,10 @@
 package tlc
 
 import (
+	"bytes"
 	"math/rand"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -257,6 +259,42 @@ func TestBindConfigurationRefusesWhatChangesTheModel(t *testing.T) {
 	dir := copyWith("")
 	refused(dir, leaseLifecycleConstants[1:], "MaxHolds is assigned, and is no constant the test declares")
 	refused(dir, append([]string{"MaxOwners"}, leaseLifecycleConstants...), "MaxOwners is not assigned")
+}
+
+// TestBindConfigurationReadsOnlyWhatTheParserPrints: what the JVM itself
+// writes is never read as a setting of the .cfg. A JVM that could not use its
+// performance-data file once warned on stdout, and the warning was refused
+// as a setting. JAVA_TOOL_OPTIONS makes the JVM write here, on every version:
+// it reports the variable on stderr, and the logging it asks for (the
+// collector the JVM chose) the JVM writes on stdout unless told otherwise.
+func TestBindConfigurationReadsOnlyWhatTheParserPrints(t *testing.T) {
+	proofs, err := ProofsDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	java, err := exec.LookPath("java")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("JAVA_TOOL_OPTIONS", "-Xlog:gc=info")
+	// The control: without jvmOptions the JVM writes lines of its own on
+	// both streams.
+	plain := exec.Command(java, "-version")
+	var plainErr bytes.Buffer
+	plain.Stderr = &plainErr
+	plainOut, err := plain.Output()
+	if err != nil || !strings.Contains(string(plainOut), "[gc]") ||
+		!strings.Contains(plainErr.String(), "Picked up JAVA_TOOL_OPTIONS") {
+		t.Fatalf("the JVM did not write on both streams (%v):\nstdout:\n%s\nstderr:\n%s", err, plainOut, plainErr.Bytes())
+	}
+	if err := BindConfiguration(proofs, "LeaseLifecycle", "LeaseLifecycle.cfg", leaseLifecycleConstants, "MaxHolds = 3"); err != nil {
+		t.Fatal(err)
+	}
+	// And with them, nothing of the JVM's own reaches stdout.
+	out, err := javaCommand(java, "-version").Output()
+	if err != nil || len(out) > 0 {
+		t.Errorf("the JVM wrote on stdout (%v):\n%s", err, out)
+	}
 }
 
 // The patterns the line readers took the place of, which they must agree
