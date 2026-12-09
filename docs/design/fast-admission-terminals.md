@@ -104,8 +104,9 @@ Every reader of the mark is live before the first one is set, the settle
 drain's service included: it deploys after the others and copies only the
 settings listed for it, so each setting it needs joins that list. To roll back
 past a reader, unmark first, then wait until no marked row is open (the index
-above) and the auditor has nothing left to write (`tr_lease_winners_by_work`).
-Both are counted, not timed.
+above), the auditor has nothing left to write (`tr_lease_winners_by_work`),
+and no follow-up row (§4.5) is pending, claimed or waiting to retry; today's
+drains cannot read those rows. All three are counted, not timed.
 
 ### 4.2 A marked settle
 
@@ -233,14 +234,15 @@ one row at a time. So the follow-ups are per workspace:
   charge while one is pending), and reads a balance with every settled charge
   booked. It never runs after a refund or a reap, which write no such row.
 
-Python makes no refill check of its own for a marked settle. Until step 10,
-Python still sends the budget email and records the milestone when it
-answers, as today; from step 10 the follow-up drain does both, so a settle Go
-answers drops neither. A per-workspace row means a budget email follows the
-records, a moment later than today, and reads the key's total with them
-booked. Step 8 marks nothing until the refill follow-up is in place, and its
-tests cover both wires, a fallback intent, and both orders of the auditor's
-batch and the drain's done mark.
+Python makes no refill check, sends no budget email and records no milestone
+of its own for a marked settle: the follow-up drain does all three, after the
+records are booked, as today's settle does them after its own booking. A
+budget email then follows the records, a moment later than today, and a
+settle Go answers later drops none of them. Step 8 marks nothing until the
+follow-up drain does all three, and its tests cover both wires, a fallback
+intent, both orders of the auditor's batch and the drain's done mark, and a
+single request that crosses a budget threshold, whose records commit after
+its answer, with no request after it.
 
 ### 4.6 What a customer can notice
 
@@ -379,9 +381,9 @@ Decision 2 needs the first before any workspace is marked.
 | 6 | The drain log raises an authorization's allocation once; Python's route and its drain send the full record, with where it came from beside it; the topic keeps 31 days; the mark's columns and index, the provenance column and §4.4's table | DDL, then Go, then router, infra | a setting |
 | 7 | The auditor compares that record with Python's rows, writing none | Go | a flag |
 | | **Gate: match** | | |
-| 8 | **Stage A:** the auditor can write, with the per-workspace follow-up row (§4.5), on every node; the control plane drains it; settlement status falls back to the row. Then mark one workspace, then 10%, then all | DDL, then Go, then router | unmark (§4.1) |
+| 8 | **Stage A:** the auditor can write, with the per-workspace follow-up row (§4.5), on every node; the control plane drains it, for the refill, the budget email and the milestone; settlement status falls back to the row. Then mark one workspace, then 10%, then all | DDL, then Go, then router | unmark (§4.1) |
 | 9 | Heartbeats in full on the log, in two releases; the owner enforces them, and keeps a reap's snapshot | Go, then router | a flag, until 12 |
-| 10 | The follow-up drain sends the budget email and the milestone; settles reach the edge, on replaced nodes, which prices beside Python | router; Go on every node, then router (the policy's fields), then infra: new nodes, old ones retired, then the route and deploy scripts | the route |
+| 10 | Settles reach the edge, on replaced nodes, which prices beside Python | Go on every node, then router (the policy's fields), then infra: new nodes, old ones retired, then the route and deploy scripts | the route |
 | | **Gate: match** | | |
 | 11 | **Stage B:** Go answers settles, one workspace, then 10%, then all | router (the policy's workspaces) | the route |
 | 12 | Both marks at admission; Python stops writing heartbeats, the same way, and says whose a refusal is | Go, then router | unmark; live streams finish |
