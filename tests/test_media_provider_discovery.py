@@ -250,7 +250,7 @@ def test_fal_h3_max_dated_standard_rates_fail_closed(old: str, new: str) -> None
 
 def _discovered_image_prices() -> dict[str, dict[str, int]]:
     discovered: dict[str, dict[str, int]] = {}
-    for provider in ("recraft", "bfl", "decart", "nscale", "krea", "fal", "alibaba", "grok", "byteplus"):
+    for provider in ("recraft", "bfl", "decart", "nscale", "krea", "fal", "alibaba", "grok", "byteplus", "tencent"):
         discovered.update(_manifest_prices(provider))
     return discovered
 

@@ -367,6 +367,7 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
        for model in MINIMAX_SPEECH_28},
     **{("openai", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in OPENAI_IMAGE_26},
+    ("tencent", "tencent/hy-image-v3.5-preview"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     **{("alibaba", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in ("qwen/qwen-image-3", "qwen/qwen-image-3-pro", "qwen/qwen-image-2.1-pro")},
     **{("deepinfra", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
