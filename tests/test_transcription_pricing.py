@@ -80,7 +80,7 @@ def test_token_audio_snapshot_manifest_and_billing_prices_agree() -> None:
 
 @pytest.mark.parametrize("drift", [
     {"requestPrice": 0.001}, {"requestPrice": False}, {"inputTokenPricePer1M": "0.2"},
-    {"outputTokenPricePer1M": 0.0000001},
+    {"outputTokenPricePer1M": 0.0000001}, {},
 ])
 def test_voxtral_contract_drift_is_isolated_and_recovers(monkeypatch, tmp_path, drift):
     model = "mistralai/voxtral-small-24b"
@@ -94,7 +94,8 @@ def test_voxtral_contract_drift_is_isolated_and_recovers(monkeypatch, tmp_path, 
     monkeypatch.setattr(tinfoil, "MANIFEST_PATH", path)
     monkeypatch.setattr(tinfoil, "_DISCOVERED_MANIFEST_ROWS", {})
     monkeypatch.setattr(tinfoil, "UPSTREAM_ID_MAP", dict(tinfoil.UPSTREAM_ID_MAP))
-    monkeypatch.setattr(tinfoil, "fetch_json", lambda _: {"data": [upstream, sibling]})
+    feed = [upstream, sibling]
+    monkeypatch.setattr(tinfoil, "fetch_json", lambda _: {"data": feed})
     monkeypatch.setattr(catalog_ingest, "_PROVIDER_MODELS_DIR", tmp_path)
     static = catalog_ingest._build_endpoints({model: catalog_registry.MODELS[model]})
 
@@ -102,9 +103,11 @@ def test_voxtral_contract_drift_is_isolated_and_recovers(monkeypatch, tmp_path, 
         original = dict(upstream["pricing"])
         if not compatible:
             upstream["pricing"].update(drift)
+            if not drift:
+                feed.append(dict(upstream))
             sibling["pricing"]["inputTokenPricePer1M"] = 0.12
             with pytest.raises(ValueError):
-                parse_token_prices(json.dumps([upstream]))
+                parse_token_prices(json.dumps(feed))
         result = tinfoil.fetch()
         tinfoil.write_provider_manifest(result)
         rows = {r["id"]: r for r in json.loads(path.read_text())["models"]}
@@ -123,6 +126,7 @@ def test_voxtral_contract_drift_is_isolated_and_recovers(monkeypatch, tmp_path, 
             assert "input_token_price_per_m" not in rows[model]
             assert rows["google/gemma-4-31b-it"]["input_token_price_per_m"] == 120000
         upstream["pricing"] = original
+        del feed[2:]
 
     # A later operator hold is not the adapter's to clear or relabel.
     manifest = json.loads(path.read_text())

@@ -274,6 +274,7 @@ def fetch() -> ProviderPricingResult:
     rows = payload.get("data") if isinstance(payload, dict) else payload
     if not isinstance(rows, list):
         raise RuntimeError("tinfoil: /v1/models returned unexpected shape")
+    voxtral_count = sum(isinstance(row, dict) and row.get("id") == VOXTRAL_ID for row in rows)
     prices: dict[str, ModelPrice] = {}
     discovered: dict[str, dict[str, Any]] = {}
     notes: list[str] = []
@@ -304,6 +305,8 @@ def fetch() -> ProviderPricingResult:
                 "billing_unit": "tokens",
             }
             try:
+                if voxtral_count != 1:
+                    raise ValueError("Duplicate Tinfoil audio model")
                 tariff = token_prices(row)
             except ValueError as exc:
                 discovered[or_id].update(routable=False, routable_reason=VOXTRAL_HOLD)
