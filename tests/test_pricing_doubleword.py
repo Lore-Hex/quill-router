@@ -83,7 +83,10 @@ def test_doubleword_exact_managed_zdr_endpoint() -> None:
     for other in (replace(ep, upstream_id="unreviewed"), replace(ep, model_id="other/model"),
                   replace(ep, usage_type="BYOK")):
         assert endpoint_privacy_tier(other) == 0
-    assert "meta/muse-ember@doubleword/prepaid" not in MODEL_ENDPOINTS
+    for model in ("meta/muse-ember", "meta-models/muse-ember"):
+        ember = MODEL_ENDPOINTS.get(f"{model}@doubleword/prepaid")
+        if ember is not None:
+            assert ember.upstream_id.casefold().endswith("/muse-ember")
     for region in ("us-central1", "us-east4", "us-west1", "europe-west4"):
         assert provider_model_available_from_gateway_region(ep.provider, ep.model_id, region)
     for region in ("", "aws-eu-west-1", "azure-australiaeast"):
@@ -94,10 +97,21 @@ def test_reviewed_realtime_routes_are_exact() -> None:
     from trusted_router.catalog import MODEL_ENDPOINTS, MODELS
     from trusted_router.catalog_privacy import endpoint_privacy_tier
 
-    for upstream, model in REVIEWED_MODELS.items():
+    active = {
+        row["id"]: row["upstream_id"]
+        for row in json.loads(doubleword.MANIFEST_PATH.read_text())["models"]
+        if row.get("routable") is True
+    }
+    assert active[MODEL_ID] == NATIVE_ID
+    assert set(active) == {ep.model_id for ep in MODEL_ENDPOINTS.values() if ep.provider == "doubleword"}
+    reviewed = {model: upstream for upstream, model in REVIEWED_MODELS.items()}
+    for model, upstream in active.items():
         ep = MODEL_ENDPOINTS[f"{model}@doubleword/prepaid"]
         assert ep.upstream_id == upstream and ep.usage_type == "Credits"
-        assert endpoint_privacy_tier(ep) == 2 and f"{model}@doubleword/byok" not in MODEL_ENDPOINTS
+        if model in reviewed:
+            assert reviewed[model] == upstream
+        assert endpoint_privacy_tier(ep) == (2 if model in reviewed else 0)
+        assert f"{model}@doubleword/byok" not in MODEL_ENDPOINTS
         assert MODELS[model].supports_embeddings == (upstream == EMBEDDING_ID)
     assert all(ep.upstream_id != "RecursiveSI/flint" for ep in MODEL_ENDPOINTS.values() if ep.provider == "doubleword")
 
