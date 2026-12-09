@@ -1349,6 +1349,10 @@ def summarize(needs: dict[str, dict[str, object]], data_only: str, event_name: s
         failures.append(f"scope: {scope.get('result')}")
     outputs = scope.get("outputs")
     flags = outputs if isinstance(outputs, dict) else {}
+    if flags.get("draft") == "true":
+        # Its path-scoped jobs skipped because it is a draft, not because
+        # their inputs are unchanged: never a success a merge could rest on.
+        failures.append("draft: the path-scoped jobs run when the pull request is marked ready for review")
     for job, info in sorted(needs.items()):
         if job == "scope":
             continue

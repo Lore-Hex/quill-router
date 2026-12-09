@@ -154,6 +154,9 @@ class ScopeRepo:
         tests = [line for line in output.read_text().splitlines() if line.startswith("post_cutover_tests=")]
         assert len(tests) == 1, output.read_text()
         self.post_cutover_tests = tests[0].removeprefix("post_cutover_tests=").split()
+        drafts = [line for line in output.read_text().splitlines() if line.startswith("draft=")]
+        assert len(drafts) == 1, output.read_text()
+        self.draft = drafts[0] == "draft=true"
         self.last = result
         return lines[0].removeprefix("data_only=")
 
@@ -566,11 +569,12 @@ def test_a_draft_skips_every_path_scoped_job_until_it_is_ready(scope_repo: Scope
     c = scope_repo.commit("C", {GO: "package store // changed\n"})
     assert scope_repo.run(event="pull_request", head=c, pr_base=a, runs=[run_record(a)], draft=True) == "false"
     assert scope_repo.flags == NONE and scope_repo.post_cutover_tests == []
+    assert scope_repo.draft  # which the summary job fails
     assert "is a draft" in scope_repo.last.stdout
     assert any("pulls/42" in arg for call in scope_repo.gh_calls for arg in call)
     # Ready (the ready_for_review run), the same change runs what it reaches.
     assert scope_repo.run(event="pull_request", head=c, pr_base=a, runs=[run_record(a)]) == "false"
-    assert scope_repo.flags["run_fastpath"]
+    assert scope_repo.flags["run_fastpath"] and not scope_repo.draft
     # ci:full beats draft; an unreadable state is not a draft.
     assert scope_repo.run(event="pull_request", head=c, pr_base=a, runs=[run_record(a)], draft=True,
                           labels=["ci:full"]) == "false"

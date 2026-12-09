@@ -2,9 +2,6 @@ from __future__ import annotations
 
 import os
 
-# Before anything slow: on macOS the `pytest` script leaks kernel memory.
-import tests.macos_launch_guard  # noqa: F401 - import-time side effect
-
 # The per-test footprint recorder, opt-in (the Test map workflow's shards set
 # TR_TESTMAP_OUT). Imported before anything else so the application's
 # import-time reads and memoized functions are recorded; see the module.
@@ -12,6 +9,10 @@ if os.environ.get("TR_TESTMAP_OUT"):
     import scripts.ci.testmap_recorder  # noqa: F401
 
     pytest_plugins = ["scripts.ci.testmap_recorder"]
+
+# Before anything slow (after the footprint recorder, which must see it run):
+# on macOS the `pytest` script leaks kernel memory.
+import tests.macos_launch_guard  # noqa: E402,F401 - import-time side effect
 
 # In GitHub Actions, the session records its failed test IDs for the shadow
 # selection's comparison (scripts/ci/failure_record.py; ci.yml's test job

@@ -14,24 +14,22 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_the_script_is_refused_on_macos_with_the_command_to_run() -> None:
-    message = refusal("darwin", [SCRIPT, "-q", "-k", "a and b"], {})
+    message = refusal("darwin", [SCRIPT, "-q", "-k", "a and b"])
     assert message is not None
     assert "uv run python -m pytest -q -k 'a and b'" in message
 
 
 @pytest.mark.parametrize(
-    ("platform", "argv", "environ"),
+    ("platform", "argv"),
     [
-        ("linux", [SCRIPT], {}),
-        ("darwin", ["/repo/.venv/lib/python3.12/site-packages/pytest/__main__.py"], {}),
-        ("darwin", [SCRIPT], {"PYTEST_XDIST_WORKER": "gw0"}),
-        ("darwin", [], {}),
+        ("linux", [SCRIPT]),
+        ("darwin", ["/repo/.venv/lib/python3.12/site-packages/pytest/__main__.py"]),
+        ("darwin", ["-c"]),  # an xdist worker
+        ("darwin", []),
     ],
 )
-def test_other_launches_are_allowed(
-    platform: str, argv: list[str], environ: dict[str, str]
-) -> None:
-    assert refusal(platform, argv, environ) is None
+def test_other_launches_are_allowed(platform: str, argv: list[str]) -> None:
+    assert refusal(platform, argv) is None
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="the leak and the guard are macOS only")

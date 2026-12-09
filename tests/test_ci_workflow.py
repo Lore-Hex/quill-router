@@ -693,6 +693,7 @@ def test_path_scoped_jobs_skip_only_on_their_own_flag():
         "base": "${{ steps.scope.outputs.base }}",
         "base_pending": "${{ steps.scope.outputs.base_pending }}",
         "post_cutover_tests": "${{ steps.scope.outputs.post_cutover_tests }}",
+        "draft": "${{ steps.scope.outputs.draft }}",
         **{flag: f"${{{{ steps.scope.outputs.{flag} }}}}" for flag in PATH_FLAGS}}
     # Run unless the flag is exactly false: a missing output runs the job.
     for name, flag in PATH_SCOPED_JOBS.items():
@@ -747,7 +748,7 @@ def test_scope_classifies_the_commit_against_the_commit_it_supersedes():
 
     jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
     scope = jobs["scope"]
-    assert set(scope["outputs"]) == {"data_only", "base", "base_pending", "post_cutover_tests", *PATH_FLAGS}
+    assert set(scope["outputs"]) == {"data_only", "base", "base_pending", "post_cutover_tests", "draft", *PATH_FLAGS}
     assert scope["permissions"] == {"contents": "read", "actions": "read", "pull-requests": "read"}
     assert "needs" not in scope
     step = next(step for step in scope["steps"] if step.get("id") == "scope")

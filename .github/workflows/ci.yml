@@ -114,6 +114,7 @@ jobs:
       post_cutover_tests: ${{ steps.scope.outputs.post_cutover_tests }}
       run_proof_oracle: ${{ steps.scope.outputs.run_proof_oracle }}
       run_proofs: ${{ steps.scope.outputs.run_proofs }}
+      draft: ${{ steps.scope.outputs.draft }}
     env:
       GH_TOKEN: ${{ github.token }}
       EVENT_NAME: ${{ github.event_name }}
@@ -187,7 +188,12 @@ jobs:
             # A draft cannot merge, and the ready_for_review event runs CI
             # again, so its path-scoped jobs (about 60% of a run's minutes)
             # wait for that. Read now, not from the event, like the labels;
-            # a state that cannot be read is not a draft.
+            # a state that cannot be read is not a draft. The summary job
+            # FAILS a draft's run (draft=true): its required CI check must
+            # never be green on a commit whose path-scoped jobs did not run,
+            # or the PR could merge on it once ready (auto-merge before the
+            # ready run reports, a ready run cancelled or not started by a
+            # GITHUB_TOKEN, a re-run of the draft run's failed jobs).
             elif [ "$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.draft' || true)" = true ]; then
               draft=true
             fi
@@ -248,6 +254,7 @@ jobs:
           echo "data_only=${data_only}"
           echo "data_only=${data_only}" >> "$GITHUB_OUTPUT"
           echo "base_pending=${base_pending}" >> "$GITHUB_OUTPUT"
+          echo "draft=${draft}" >> "$GITHUB_OUTPUT"
           echo "base=${base}" >> "$GITHUB_OUTPUT"
           ref=""
           if [ -z "${full}" ]; then
