@@ -12,8 +12,10 @@ from decimal import Decimal
 from typing import Final
 
 from trusted_router.pricing import customer_fixed_price_microdollars
+from trusted_router.provider_contracts import OPENAI_IMAGE_26
 
 IMAGE_MODEL_IDS: Final[tuple[str, ...]] = (
+    *OPENAI_IMAGE_26,
     "openai/gpt-image-2.5-flare",
     "openai/gpt-image-2.5-sunburst",
     "google/gemini-3.1-flash-image",
@@ -41,6 +43,7 @@ IMAGE_MODEL_ID_SET: Final[frozenset[str]] = frozenset(IMAGE_MODEL_IDS)
 
 # Text-to-image only until edit input modalities are priced separately.
 OPENAI_IMAGE_MODEL_IDS: Final[frozenset[str]] = frozenset({
+    *OPENAI_IMAGE_26,
     "openai/gpt-image-2.5-flare", "openai/gpt-image-2.5-sunburst",
 })
 OPENAI_IMAGE_NATIVE_SIZES: Final[tuple[str, ...]] = (
@@ -174,7 +177,16 @@ def image_supported_parameters(model_id: str) -> dict[str, dict[str, object]]:
     parameters: dict[str, dict[str, object]] = {
         "n": {"type": "range", "min": 1, "max": 1, "default": 1},
     }
-    if model_id in OPENAI_IMAGE_MODEL_IDS:
+    if model_id in OPENAI_IMAGE_26:
+        parameters.update({
+            "size": {"type": "enum", "values": ["1024x1024"], "default": "1024x1024"},
+            "aspect_ratio": {"type": "enum", "values": ["1:1"], "default": "1:1"},
+            "quality": {"type": "enum", "values": ["low"], "default": "low"},
+            "output_format": {"type": "enum", "values": ["png"], "default": "png"},
+            "background": {"type": "enum", "values": ["auto"], "default": "auto"},
+            "input_references": {"type": "range", "min": 0, "max": 0},
+        })
+    elif model_id in OPENAI_IMAGE_MODEL_IDS:
         parameters.update({
             "size": {"type": "enum", "values": list(OPENAI_IMAGE_NATIVE_SIZES)},
             "aspect_ratio": {"type": "enum", "values": ["1:1", "3:2", "2:3", "4:3", "3:4", "16:9", "9:16", "21:9", "auto"], "default": "auto"},
