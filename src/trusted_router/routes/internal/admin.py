@@ -1,4 +1,4 @@
-"""Dedicated operator-only trust controls."""
+"""Dedicated operator-only trust and access controls."""
 
 from __future__ import annotations
 
@@ -15,7 +15,12 @@ from trusted_router.services.stripe_radar import report_workspace_card_fraud
 from trusted_router.storage import STORE
 from trusted_router.types import ErrorType
 
-_OPERATOR_PATH_PREFIX = "/internal/admin/workspaces/"
+# Each kind of thing an operator can act on, and the actions on it.
+_OPERATOR_ACTIONS = {
+    "workspaces": frozenset({"trust-override", "abuse"}),
+    "users": frozenset({"access"}),
+}
+_OPERATOR_PATH_PREFIX = "/internal/admin/"
 _MAX_OPERATOR_TEXT = 500
 _MAX_ABUSE_REF = 255
 
@@ -141,17 +146,46 @@ def register(router: APIRouter) -> None:
             )
         return {"data": data}
 
+    @router.post("/internal/admin/users/{user_id}/access")
+    async def user_access(
+        user_id: str,
+        request: Request,
+        settings: SettingsDep,
+    ) -> dict[str, Any]:
+        """Block a person from signing in, or let them in again.
+
+        Their sessions and management keys stop working at once, and the apps
+        they own take no new sign-ins. Their workspaces and inference keys are
+        not touched: pause those with the abuse route.
+        """
+        identity = _operator_identity(request, settings)
+        body = await json_body(request)
+        action = body.get("action")
+        if action not in ("block", "restore"):
+            raise api_error(400, "action must be block or restore", ErrorType.BAD_REQUEST)
+        try:
+            applied = await run_in_threadpool(
+                STORE.set_user_blocked,
+                user_id,
+                blocked=action == "block",
+                operator_identity=identity,
+                reason=_required_text(body, "reason"),
+            )
+        except ValueError as exc:
+            if str(exc) == "user_not_found":
+                raise api_error(404, "Resource not found", ErrorType.NOT_FOUND) from exc
+            if str(exc) == "account_closed":
+                raise api_error(409, "The account is closed", ErrorType.CONFLICT) from exc
+            raise
+        return {"data": {"user_id": user_id, "action": action, "applied": applied}}
+
 
 def is_operator_route(path: str) -> bool:
     normalized = path[3:] if path.startswith("/v1/internal/") else path
     if not normalized.startswith(_OPERATOR_PATH_PREFIX):
         return False
-    workspace_id, separator, action = normalized[len(_OPERATOR_PATH_PREFIX) :].partition(
-        "/"
-    )
-    return bool(
-        workspace_id
-        and separator
-        and "/" not in action
-        and action in {"trust-override", "abuse"}
-    )
+    parts = normalized[len(_OPERATOR_PATH_PREFIX) :].split("/")
+    if len(parts) != 3:
+        return False
+    target, target_id, action = parts
+    return bool(target_id) and action in _OPERATOR_ACTIONS.get(target, frozenset())
