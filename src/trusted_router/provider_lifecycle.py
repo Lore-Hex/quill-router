@@ -140,6 +140,8 @@ DEEPINFRA_PHI_4_RETIREMENT_AT = datetime(2026, 12, 31, 0, 0, tzinfo=UTC)
 # 15 Dec 2026 (date only, so 00:00 UTC; its public model metadata says 02:08
 # UTC that day) and then redirects both to inclusionAI/Ling-3.2-flash.
 DEEPINFRA_LING_30_FLASH_RETIREMENT_AT = datetime(2026, 12, 15, 0, 0, tzinfo=UTC)
+# Tinfoil deprecates nomic-embed-text on 15 Dec 2026 (date only, so 00:00 UTC).
+TINFOIL_NOMIC_EMBED_TEXT_RETIREMENT_AT = datetime(2026, 12, 15, 0, 0, tzinfo=UTC)
 # Boundless's November 24 notices stop serving 18 models on Thursday 26 Nov
 # 2026 at 23:59 UTC (the first named eight; the follow-up lists all 18).
 BOUNDLESS_NOV_26_RETIREMENT_AT = datetime(2026, 11, 26, 23, 59, tzinfo=UTC)
@@ -1822,6 +1824,19 @@ _RETIREMENTS = (
         model_ids=frozenset({"inclusionai/ling-3.0-flash", "inclusionai/ling-3.0-flash-vl"}),
         upstream_ids=frozenset({"inclusionAI/Ling-3.0-flash", "inclusionAI/Ling-3.0-flash-VL"}),
         effective_at=DEEPINFRA_LING_30_FLASH_RETIREMENT_AT,
+    ),
+    # Tinfoil's December 8 notice deprecates nomic-embed-text on 15 December
+    # 2026 (date only, so 00:00 UTC) and points to its qwen-embed-text (Qwen3
+    # Embedding 0.6B), which TR does not route. No replacement is quoted:
+    # vectors from different embedding models are not interchangeable, so
+    # moving means re-embedding stored data, and TR's only other route for that
+    # model (DeepInfra) is not confidential. No other provider routes
+    # nomic-ai/nomic-embed-text; Maple's unroutable nomic row is not affected.
+    _Retirement(
+        provider="tinfoil",
+        model_ids=frozenset({"nomic-ai/nomic-embed-text"}),
+        upstream_ids=frozenset({"nomic-embed-text"}),
+        effective_at=TINFOIL_NOMIC_EMBED_TEXT_RETIREMENT_AT,
     ),
     # Boundless's November 24 notices: these 18 models stop serving on
     # Thursday 26 November 2026 at 23:59 UTC. The first notice named eight;
