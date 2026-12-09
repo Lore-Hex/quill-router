@@ -500,6 +500,7 @@ def create_app(
 
             from trusted_router.services.auto_refill_outbox_drain import (
                 AutoRefillDrainPass,
+                next_pass_delay,
             )
             from trusted_router.synthetic.fleet import record_heartbeat
 
@@ -507,8 +508,9 @@ def create_app(
                 drain_pass = AutoRefillDrainPass()
                 await _asyncio.sleep(_random.uniform(5, 30))  # noqa: S311
                 while True:
+                    result = None
                     try:
-                        await _asyncio.to_thread(
+                        result = await _asyncio.to_thread(
                             drain_pass.run,
                             settings,
                             limit=100,
@@ -522,7 +524,7 @@ def create_app(
                         "scheduler:auto-refill-outbox",
                         settings=settings,
                     )
-                    await _asyncio.sleep(30)
+                    await _asyncio.sleep(next_pass_delay(result, limit=100))
 
             _asyncio.create_task(loop())  # noqa: RUF006 - lifetime is the process
 

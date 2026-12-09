@@ -779,16 +779,17 @@ worker heartbeat and confirmed empty backlog.
 Side effects require explicit scope: `apply_frozen_settle` does not replay
 budget emails, metadata broadcast or inline auto-refill. The outbox has a
 separate auto-refill attachment/lease mechanism; preserve it where already
-supported or exclude dependent pilot traffic. (Since the fast path's widening,
-an accepted, duplicate or synchronous settle makes an auto-refill check once
-the answer is sent, `auto_refill.check_after_fast_settle`: it reads the
-authorization first and checks nothing after a settle that ended uncharged,
-and counts a settle whose reservation is still open as booked at its charge,
-so neither the estimate hold nor an overrun misleads the threshold. On the
-internal surface the intent carries the attachment instead, a synchronous
-settle there records its intent before applying it, and the drain checks
-only after a settle booked with a charge.) Do not promise side-effect
-parity from the money primitive alone. No Bigtable work is added; typed activity
+supported or exclude dependent pilot traffic. (Since the fast path's
+widening, an accepted settle's intent carries an auto-refill check when its
+workspace has auto-refill on, and every credit settle's does on the internal
+surface (`async_settle_handler.with_refill`; a memory-mode intent gets it when
+the writer writes it). The refill drain makes the check a minute later, once
+the settle is booked, and none after an uncharged end: refunded, released, or
+settled at no cost. A synchronous settle writes no intent of its own: on the
+combined surface it makes today's synchronous check once its booking is done;
+the internal surface's synchronous fallback makes none, as before.) Do not
+promise side-effect parity from the money primitive alone. No Bigtable work
+is added; typed activity
 uses its existing atomic operational-analytics delivery intent.
 
 ## 6. Exposure bound

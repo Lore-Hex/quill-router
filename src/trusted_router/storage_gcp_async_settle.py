@@ -50,8 +50,9 @@ def enqueue(outbox: SpannerSettleOutbox, row: SettleOutboxRow, deadline: float) 
     row.created_at = now
     row.updated_at = now
     row.next_attempt_at = now
-    # A refill attached on the internal surface waits for the settle, as the
-    # gateway's attached intents do, instead of racing the settle drain.
+    # An attached refill check waits a minute for the settle drain to book
+    # the charge, as the gateway's attached intents do; the refill drain
+    # retries one whose settle is not booked yet.
     statements = intent_insert_statements(
         pt, row, now=now, next_attempt_at=now, resolved=False, async_metadata=True,
         refill_next_attempt_at=(

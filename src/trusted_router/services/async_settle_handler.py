@@ -197,7 +197,7 @@ def settlement(row: SettleOutboxRow, *, resolve: bool = True) -> dict[str, Any]:
 
 class SettlementResponse(JSONResponse):
     """An accepted or duplicate settlement's answer, with the intent it
-    answers for and that intent's status, for schedule_refill."""
+    answers for and that intent's status, for schedule_sync_refill."""
 
     def __init__(self, content: Any, *, status_code: int, row: SettleOutboxRow, status: str) -> None:
         super().__init__(content, status_code=status_code)
@@ -215,47 +215,46 @@ def response(row: SettleOutboxRow, *, duplicate: bool = False, resolve: bool = T
         row=row, status=str(view["settlement_status"]))
 
 
-def schedule_refill(result: JSONResponse, settings: Settings) -> None:
-    """The workspace's auto-refill check after a settle answered accepted,
-    duplicate or settled, run once the answer is sent
-    (auto_refill.check_after_fast_settle). An async settle is a customer's
-    credit settle: the contract leaves out partner billing and every usage
-    type but credits (services/async_settle.Eligibility). The check reads the
-    authorization when it runs, so a settle that ended uncharged checks
-    nothing whatever this answer said, and counts a settle not yet booked as
-    booked at its charge while its reservation is open. The internal surface
-    has no payment credential: its intent carries the check to the
-    payment-owning drain instead (_handle)."""
-    if not isinstance(result, SettlementResponse) or settings.service_surface == "internal":
+def with_refill(row: SettleOutboxRow, *, internal: bool) -> SettleOutboxRow:
+    """The intent to write, with its auto-refill check attached when its
+    workspace wants one (auto_refill.refill_wanted; on the internal surface
+    every credit settle, as that surface's synchronous intent attaches). The
+    refill drain makes the check once the settle is booked with a charge,
+    and none after an uncharged end. An async settle is a customer's credit
+    settle: the contract leaves out partner billing and every usage type but
+    credits (services/async_settle.Eligibility)."""
+    if row.intent_kind != "settle" or row.auto_refill_workspace_id is not None or not row.workspace_id:
+        return row
+    if not internal:
+        from trusted_router.services.auto_refill import refill_wanted
+
+        if not refill_wanted(row.workspace_id):
+            return row
+    return replace(row, auto_refill_workspace_id=row.workspace_id)
+
+
+def schedule_sync_refill(result: JSONResponse, settings: Settings) -> None:
+    """After a synchronous settle on the combined surface, the auto-refill
+    check today's synchronous settle makes after its booking
+    (gateway._schedule_auto_refill), run once the answer is sent. finish
+    answers only a decided settle, and a settled one is booked in the commit
+    that settled it; the check reads the authorization again and checks
+    nothing after an uncharged end. An accepted intent this settle finished
+    may carry the check to the refill drain as well: both use the
+    authorization's idempotency key, and a key already used charges nothing
+    (refill_claim.decide_claim, "already_attempted"). The internal surface
+    has no payment credential, and its synchronous fallback makes no check,
+    as before."""
+    if settings.service_surface == "internal" or not isinstance(result, SettlementResponse):
         return
     row = result.row
-    if row.intent_kind != "settle" or not row.workspace_id or result.settlement_status in {"failed", "refunded"}:
+    if row.intent_kind != "settle" or result.settlement_status != "settled" or not row.workspace_id:
         return
-    from trusted_router.services.auto_refill import check_after_fast_settle
+    from trusted_router.services.auto_refill import check_after_settle
 
     result.background = BackgroundTask(
-        check_after_fast_settle,
-        row.authorization_id,
-        row.workspace_id,
-        settings=settings,
-        reservation_id=row.reservation_id,
-        charge=int(row.actual_cost_micro),
+        check_after_settle, row.authorization_id, row.workspace_id, settings=settings,
     )
-
-
-def record_for_refill(outbox: SpannerSettleOutbox, row: SettleOutboxRow, deadline: float) -> None:
-    """On the internal surface a synchronous settle's refill rides its intent,
-    so a fresh one records the intent (carrying the attachment) before it is
-    applied; finish then resolves that row. A reservation no longer open was
-    settled by another path, whose own answer owns its refill; a row already
-    there is the one finish resolves."""
-    try:
-        enqueue(outbox, row, deadline)
-    except ReservationNotOpen:
-        return
-    except Exception as exc:
-        if not _is_already_exists(exc):
-            raise
 
 
 def duplicate(outbox: SpannerSettleOutbox, row: SettleOutboxRow) -> JSONResponse | None:
@@ -385,10 +384,6 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                     return finish(existing, outbox) if synchronous else response(existing, duplicate=True, resolve=not memory_mode)
                 raise
             row = intent(value, claims, amount)
-            if settings.service_surface == "internal" and row.intent_kind == "settle":
-                # As the synchronous settle's intent asks on this surface
-                # (gateway refill_required): the drain makes the check.
-                row = replace(row, auto_refill_workspace_id=row.workspace_id)
             # Expired/disabled/admission-flipped retries still resolve accepted work.
             if synchronous or now >= claims.exp or not settings.async_settle_admission_enabled:
                 timing.stop_validation()
@@ -402,9 +397,6 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                 if not synchronous:
                     return sync_required("ticket_expired" if now >= claims.exp else "disabled")
             if synchronous:
-                if row.auto_refill_workspace_id is not None:
-                    assert outbox is not None
-                    record_for_refill(outbox, row, started + 2)
                 return finish(row, outbox)
             if not synchronous:
                 expected = claims.model_dump(mode="json")
@@ -436,11 +428,14 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
             timing.stop_validation()
             deadline = started + (2 if synchronous else 0.5)
             if memory_mode:
+                # The writer attaches the refill check when it writes the
+                # intent (async_settle_memory), off the answer's clock.
                 with timing.measure("enqueue_ms"):
                     result = memory.accept(row) if memory is not None else sync_required("handoff_unhealthy")
                 timing.save_total(time.monotonic())
                 return result
             assert outbox is not None
+            row = with_refill(row, internal=settings.service_surface == "internal")
             try:
                 with timing.measure("enqueue_ms"):
                     enqueue(outbox, row, deadline)
@@ -516,7 +511,8 @@ def handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Settings
                              started=started, synchronous=synchronous)
             if time.monotonic() >= started + 2:
                 raise unavailable("deadline_exceeded")
-            schedule_refill(result, settings)
+            if synchronous:
+                schedule_sync_refill(result, settings)
             return result
         except transient_store_error_types() as exc:
             raise unavailable("transient_store_error") from exc

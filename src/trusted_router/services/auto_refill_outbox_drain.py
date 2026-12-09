@@ -25,6 +25,18 @@ STALE_AFTER_SECONDS = 5 * 60
 RETRY_AFTER_SECONDS = 5 * 60
 TRANSIENT_FAILURE_ALERT_THRESHOLD = 3
 TRANSIENT_FAILURE_REMINDER_INTERVAL = 20
+PASS_INTERVAL_SECONDS = 30.0
+CATCH_UP_INTERVAL_SECONDS = 1.0
+
+
+def next_pass_delay(result: dict[str, Any] | None, *, limit: int) -> float:
+    """Seconds until the next pass: at once (nearly) after a pass that
+    claimed a full batch, since more work is likely due, otherwise the
+    usual interval. Every fast-path and async credit settle of a workspace
+    with auto-refill on brings one row."""
+    if result is not None and int(result.get("claimed") or 0) >= limit:
+        return CATCH_UP_INTERVAL_SECONDS
+    return PASS_INTERVAL_SECONDS
 
 
 @dataclass

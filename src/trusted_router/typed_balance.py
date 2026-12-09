@@ -7,7 +7,6 @@ store has its own single balance book, exposed through ``credit_money_snapshot``
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Any, TypedDict
 
 from trusted_router.money import microdollars_to_decimal
@@ -64,27 +63,16 @@ def live_credit_summary(
     return None
 
 
-@dataclass(frozen=True)
-class UnbookedSettle:
-    """A settle that was answered and may not be booked yet: its reservation
-    and the charge its booking will spend."""
-
-    reservation_id: str
-    charge: int
-
-
 def refill_available(
     workspace_id: str,
     *,
     store: Any | None = None,
-    unbooked: UnbookedSettle | None = None,
 ) -> int | None:
     """The balance an auto-refill compares with its threshold.
 
     Unclamped credits less usage less what is reserved, except that what the
     workspace's open and draining fast-path leases still hold counts as
-    unspent, and an ``unbooked`` settle whose reservation is still open
-    counts as booked (SpannerStore.typed_refill_available, one snapshot).
+    unspent (SpannerStore.typed_refill_available, one snapshot).
     Stores with no leases, the in-memory twin and PostgreSQL, answer the
     plain balance. None when the workspace has no account.
     """
@@ -92,14 +80,7 @@ def refill_available(
     typed_store = typed_billing_store(active_store)
     reader = getattr(typed_store, "typed_refill_available", None) if typed_store is not None else None
     if reader is not None:
-        if unbooked is None:
-            value = reader(workspace_id)
-        else:
-            value = reader(
-                workspace_id,
-                unbooked_reservation_id=unbooked.reservation_id,
-                unbooked_charge=unbooked.charge,
-            )
+        value = reader(workspace_id)
         return None if value is None else int(value)
     summary = live_credit_summary(workspace_id, store=active_store)
     if summary is None:
