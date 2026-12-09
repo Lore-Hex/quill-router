@@ -2157,6 +2157,20 @@ PROVIDERS: dict[str, Provider] = {
         ),
         provider_policy_url="https://trust.coralbricks.ai/",
     ),
+    "doubleword": Provider(
+        slug="doubleword", name="Doubleword", supports_prepaid=True, supports_byok=False,
+        provider_headquarters_country="GB", stores_content=True, provider_zero_data_retention=False,
+        prepaid_zero_data_retention=True, prepaid_zero_data_retention_effective_on="2026-12-08",
+        provider_confidential_compute=False, provider_e2ee=False,
+        provider_policy=(
+            "Zero data retention applies to managed Kimi realtime chat on TrustedRouter's "
+            "ZDR-enabled Doubleword organization, not to batch or independent accounts. "
+            "Request and response content is not durably stored; transient memory caching "
+            "and operational metadata are permitted. Doubleword may use ZDR-compatible "
+            "subprocessors. No attested compute, provider E2EE or inference residency is claimed."
+        ),
+        provider_policy_url="https://doubleword.ai/zdr-dpa/",
+    ),
     "lyber": Provider(
         slug="lyber", name="Lyber", supports_prepaid=True, supports_byok=False,
         # Lyber's terms identify Tektonik Labs, LLC as a United States company.
@@ -2589,6 +2603,7 @@ GATEWAY_PREPAID_PROVIDER_SLUGS = frozenset(
         "muna",
         "negbeta",
         "lyber",
+        "doubleword",
         "coralbricks",
         "boundless",
         "zro",
@@ -4360,6 +4375,18 @@ _MODEL_ORIGIN_INDEPENDENT_SAO10K = ModelOrigin(
 )
 
 MODEL_ORIGINS: dict[str, ModelOrigin] = {
+    "krea": ModelOrigin(
+        country=PROVIDER_JURISDICTION_US,
+        lab_name="Krea",
+        source_url="https://www.krea.ai/business-terms",
+        note="KREA.AI, INC. gives its business address in San Francisco, California.",
+    ),
+    "bytedance-seed": ModelOrigin(
+        country=PROVIDER_JURISDICTION_CN,
+        lab_name="ByteDance Seed",
+        source_url="https://www.bytedance.com/about?locale=en",
+        note="ByteDance was founded in Beijing. Model origin is distinct from BytePlus serving location.",
+    ),
     "baai": ModelOrigin(
         country="CN", lab_name="Beijing Academy of Artificial Intelligence",
         source_url="https://huggingface.co/BAAI/bge-m3",

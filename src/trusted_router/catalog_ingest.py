@@ -36,7 +36,7 @@ from trusted_router.catalog_data import (
     maker_provider_slug,
 )
 from trusted_router.closed_weight_routes import closed_weight_route_disallowed
-from trusted_router.image_generation import OPENAI_IMAGE_MODEL_IDS
+from trusted_router.image_generation import OPENAI_IMAGE_26, OPENAI_IMAGE_MODEL_IDS
 from trusted_router.model_aliases import merge_openrouter_model_rows
 from trusted_router.pricing import (
     PriceTier,
@@ -381,6 +381,7 @@ _AUTHORITATIVE_PROVIDER_MANIFEST_SLUGS = frozenset(
         "muna",
         "negbeta",
         "lyber",
+        "doubleword",
         "abliteration",
         "coralbricks",
         "boundless",
@@ -1256,6 +1257,7 @@ def _supplemental_provider_models_and_endpoints(
         "muna",
         "negbeta",
         "lyber",
+        "doubleword",
         "coralbricks",
         "boundless",
         "zro",
@@ -1323,6 +1325,11 @@ def _supplemental_provider_models_and_endpoints(
             if raw_model.get("model_type") not in (None, "chat", "image", "embedding", "decision", "video"):
                 continue
             endpoint_types = {str(item) for item in (raw_model.get("endpoints") or [])}
+            if model_id in OPENAI_IMAGE_26 and not (
+                provider_slug == "openai" and upstream_id == model_id.removeprefix("openai/")
+                and raw_model.get("model_type") == "image" and endpoint_types == {"images"}
+            ):
+                continue
             if not endpoint_types.intersection({"chat/completions", "images", "embeddings", "decide", "videos"}):
                 continue
             token_video = raw_model.get("model_type") == "video"
@@ -1586,7 +1593,8 @@ def _supplemental_provider_models_and_endpoints(
                     catalog_valid_until=catalog_valid_until,
                     output_token_price_per_m_by_resolution=resolution_prices,
                 )
-            if provider.supports_byok and model_id != "google/gemini-decision-1" and not (drex or solar):
+            if (provider.supports_byok and model_id != "google/gemini-decision-1"
+                    and model_id not in OPENAI_IMAGE_26 and not (drex or solar)):
                 byok_id = f"{model_id}@{provider_slug}/byok"
                 endpoints[byok_id] = ModelEndpoint(
                     id=byok_id,

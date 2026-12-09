@@ -442,17 +442,41 @@ _MISTRAL_EXPLICIT_ORIGIN = {
 
 _QCP_1044_NEW_EXPLICIT_ORIGIN = {
     ("grok", "x-ai/grok-imagine-image-2.0"),
+    ("minimax", "minimax/speech-2.8-hd"),
+    ("minimax", "minimax/speech-2.8-turbo"),
+    ("google-ai-studio", "google/gemini-decision-1"),
+    ("openai", "openai/gpt-image-2.6-flare"),
+    ("openai", "openai/gpt-image-2.6-sunburst"),
     ("bfl", "black-forest-labs/flux-3-image-klein"),
+    ("tencent", "tencent/hy-image-v3.5-preview"),
     ("alibaba", "qwen/qwen-image-3"),
     ("alibaba", "qwen/qwen-image-3-pro"),
     ("alibaba", "qwen/qwen-image-2.1-pro"),
+    ("krea", "krea/krea-2-large"),
+    ("krea", "krea/krea-2-medium-turbo"),
+    ("recraft", "recraft/recraft-v4.1-flash-v2"),
+    ("byteplus", "bytedance-seed/seedream-4.5"),
+    ("byteplus", "bytedance-seed/seedream-5-0-flash"),
+    ("byteplus", "bytedance-seed/seedream-5-0-pro"),
     ("deepinfra", "qwen/qwen3-reranker-0.6b"),
+    ("elevenlabs", "elevenlabs/eleven-v4"),
+    ("elevenlabs", "elevenlabs/eleven-v4-turbo"),
+    ("elevenlabs", "elevenlabs/eleven-v3-conversational"),
+    ("elevenlabs", "elevenlabs/eleven-flash-v2"),
     ("deepinfra", "qwen/qwen3-reranker-8b"),
+    ("deepinfra", "hexgrad/kokoro-82m"),
+    ("deepinfra", "canopylabs/orpheus-3b-0.1-ft"),
+    ("deepinfra", "sesame/csm-1b"),
+    ("deepinfra", "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b"),
     ("deepinfra", "nace-ai/drex-max"),
     ("deepinfra", "nace-ai/drex-max-finance"),
     ("upstage", "upstage/solar-decide"),
     ("upstage", "upstage/solar-decide-flash"),
     ("deepinfra", "qwen/qwen3-asr-0.6b"),
+    ("together", "nvidia/parakeet-tdt-0.6b-v3"),
+    ("openai", "openai/gpt-transcribe"),
+    ("elevenlabs", "elevenlabs/scribe-v2"),
+    ("elevenlabs", "elevenlabs/scribe-v2-medical"),
     ("deepinfra", "qwen/qwen3-asr-1.7b"),
     ("deepinfra", "nvidia/nemotron-3.5-transcribe"),
     ("cohere", "cohere/command-r7b-12-2024"),
@@ -475,7 +499,7 @@ def test_gateway_regions_agree_with_the_provider_contract(live, settings) -> Non
         endpoint = raw[entry.id]
         rule = entry.gateway_regions
         assert rule.requires_explicit_origin == (
-            endpoint.provider in {"amazon-bedrock", "maple", "lyber"}
+            endpoint.provider in {"amazon-bedrock", "maple", "lyber", "doubleword"}
             or (endpoint.provider, endpoint.model_id) in {
                 ("tinfoil", "thinkingmachines/inkling-2-small"),
                 ("scaledown", "scaledown/toolcall"),
@@ -544,7 +568,7 @@ def test_the_request_region_is_checked_even_when_it_is_not_configured(live) -> N
         rule = entry.gateway_regions
         for body_region in (None, "", "europe-west4", "us-east4", "unknown-region"):
             checked = _gateway_region(settings, rule, body_region)
-            explicit_origin = endpoint.provider in {"amazon-bedrock", "maple", "lyber"} or (
+            explicit_origin = endpoint.provider in {"amazon-bedrock", "maple", "lyber", "doubleword"} or (
                 endpoint.provider, endpoint.model_id
             ) in {
                 ("tinfoil", "thinkingmachines/inkling-2-small"),

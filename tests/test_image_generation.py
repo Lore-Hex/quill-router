@@ -20,6 +20,7 @@ from trusted_router.storage import STORE
 # Fixed-price models bill per image from FIXED_IMAGE_PRICES_MICRODOLLARS.
 _IMAGE_ROUTES: dict[str, tuple[str, dict[str, Any]]] = {
     "x-ai/grok-imagine-image-2.0": ("grok", {"upstream_id": "grok-imagine-image-2.0"}),
+    "tencent/hy-image-v3.5-preview": ("tencent", {"upstream_id": "hy-image-v3.5-preview"}),
     "qwen/qwen-image-3": ("alibaba", {"upstream_id": "qwen-image-3.0"}),
     "qwen/qwen-image-3-pro": ("alibaba", {"upstream_id": "qwen-image-3.0-pro"}),
     "qwen/qwen-image-2.1-pro": ("alibaba", {"upstream_id": "qwen-image-2.1-pro"}),
@@ -272,6 +273,7 @@ def test_gateway_authorizes_and_settles_only_image_models(
 @pytest.mark.parametrize("model_id,provider,quote", [
     ("x-ai/grok-imagine-image-2.0", "grok", 42_200),
     ("x-ai/grok-imagine-image-2.0", "grok", 84_400),
+    ("tencent/hy-image-v3.5-preview", "tencent", 25320),
     ("qwen/qwen-image-3", "alibaba", 26116),
     ("qwen/qwen-image-3-pro", "alibaba", 36271),
     ("qwen/qwen-image-2.1-pro", "alibaba", 37277),

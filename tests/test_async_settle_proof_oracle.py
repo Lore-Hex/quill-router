@@ -385,7 +385,9 @@ def test_frozen_main_complete_entry(env, monkeypatch, case, kind, mode, commit_p
                         def crash(*a, **kw):
                             raise RuntimeError('F1 crash after durable insert before finalize')
                         fault.setattr(type(store), 'typed_finalize_gateway_authorization_result', crash)
-                    reply = client.post('/v1/internal/gateway/'+kind, json=legacy_body(body),
+                    # The gateway states a time on every settle of this wire. Frozen
+                    # main made one up for a settle that states none.
+                    reply = client.post('/v1/internal/gateway/'+kind, json={**legacy_body(body), 'elapsed_seconds': 1.5},
                                         headers={'X-TR-Settlement-Mode': 'async-v1'} if mode == 'header_off' else {})
                     assert reply.status_code == 200, reply.text
                 client.close()

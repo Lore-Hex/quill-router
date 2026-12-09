@@ -25,6 +25,11 @@ OPENAPI_URL = f"{BASE_URL}/openapi.json"
 MODEL_ID = "krea/krea-2-medium"
 UPSTREAM_ID = "krea/krea-2/medium"
 GENERATE_PATH = f"/generate/image/{UPSTREAM_ID}"
+ROUTES = {
+    MODEL_ID: (UPSTREAM_ID, "Krea 2 Medium"),
+    "krea/krea-2-large": ("krea/krea-2/large", "Krea 2 Large"),
+    "krea/krea-2-medium-turbo": ("krea/krea-2/medium-turbo", "Krea 2 Medium Turbo"),
+}
 MANIFEST_PATH = (
     Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/krea.json"
 )
@@ -33,15 +38,15 @@ MANIFEST_STALE_FALLBACK = True
 _DISCOVERED_ROWS: dict[str, dict[str, Any]] = {}
 
 
-def _fixed_text_to_image_price(openapi: object) -> int:
+def _fixed_text_to_image_price(openapi: object, path: str = GENERATE_PATH) -> int:
     if not isinstance(openapi, dict):
         raise RuntimeError("krea: OpenAPI document is not an object")
     try:
-        operation = openapi["paths"][GENERATE_PATH]["post"]
+        operation = openapi["paths"][path]["post"]
         pricing = operation["x-krea-pricing"]
         points = pricing["price_points"]
     except (KeyError, TypeError) as exc:
-        raise RuntimeError("krea: Krea 2 Medium pricing contract is missing") from exc
+        raise RuntimeError(f"krea: pricing contract missing for {path}") from exc
     if pricing.get("type") != "fixed" or pricing.get("currency") != "USD":
         raise RuntimeError("krea: unsupported pricing contract")
     for point in points if isinstance(points, list) else []:
@@ -61,13 +66,13 @@ def _fixed_text_to_image_price(openapi: object) -> int:
     raise RuntimeError("krea: text-to-image price point is missing")
 
 
-def _probe_generation(api_key: str) -> bool:
+def _probe_generation(api_key: str, path: str = GENERATE_PATH) -> bool:
     """Run one paid canary while a route is new or remains unhealthy."""
 
     try:
         with httpx.Client(timeout=30, follow_redirects=False) as client:
             response = client.post(
-                f"{BASE_URL}{GENERATE_PATH}",
+                f"{BASE_URL}{path}",
                 headers={"Authorization": f"Bearer {api_key}"},
                 json={
                     "prompt": "A solid black square on a white background",
@@ -119,7 +124,6 @@ def fetch() -> ProviderPricingResult:
     if not api_key:
         raise RuntimeError("krea: KREA_API_KEY is required")
     openapi = fetch_json(OPENAPI_URL)
-    fixed_price = _fixed_text_to_image_price(openapi)
 
     # Authentication and catalog access are free. A generation canary is
     # performed only for a new or previously unhealthy route below.
@@ -132,27 +136,28 @@ def fetch() -> ProviderPricingResult:
         auth.raise_for_status()
 
     rows = {
-        MODEL_ID: {
-            "id": MODEL_ID,
-            "upstream_id": UPSTREAM_ID,
-            "display_name": "Krea 2 Medium",
+        model: {
+            "id": model,
+            "upstream_id": native,
+            "display_name": name,
             "model_type": "image",
             "input_modalities": ["text"],
             "output_modalities": ["image"],
             "endpoints": ["images"],
             "supported_features": ["image-generation"],
-            "fixed_output_price_microdollars": {"1k": fixed_price},
+            "fixed_output_price_microdollars": {"1k": _fixed_text_to_image_price(openapi, f"/generate/image/{native}")},
             "status": 1,
         }
+        for model, (native, name) in ROUTES.items()
     }
     checked = models_requiring_canary(MANIFEST_PATH, rows)
-    healthy = {MODEL_ID} if MODEL_ID in checked and _probe_generation(api_key) else set()
+    healthy = {model for model in checked if _probe_generation(api_key, f"/generate/image/{ROUTES[model][0]}")}
     apply_canary_results(rows, checked_model_ids=checked, healthy_model_ids=healthy)
     guard_fixed_output_prices(MANIFEST_PATH, rows)
     _DISCOVERED_ROWS = rows
 
-    prices = {MODEL_ID: ModelPrice(0, 0)}
-    errors = validate(prices, [MODEL_ID], allow_all_zero=True)
+    prices = {model: ModelPrice(0, 0) for model in rows}
+    errors = validate(prices, list(ROUTES), allow_all_zero=True)
     if errors:
         raise RuntimeError("; ".join(errors))
     return ProviderPricingResult(

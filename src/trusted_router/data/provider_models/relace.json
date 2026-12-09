@@ -60,11 +60,76 @@
       "input_token_price_per_m": 2000000,
       "output_token_price_per_m": 14000000,
       "cached_input_token_price_per_m": 300000
+    },
+    {
+      "display_name": "Relace: Instant Apply v3",
+      "title": "relace-apply-3",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "relace/relace-apply-3",
+      "upstream_id": "relace-apply-3",
+      "context_length": 256000,
+      "max_output_tokens": 128000,
+      "supported_features": [
+        "chat"
+      ],
+      "documentation": {
+        "description": "Applies a proposed edit to original code.",
+        "input_format": "Wrap the original code in <code> and the edit in <update>.",
+        "output_format": "The merged source text.",
+        "example_input": "<code>x = 1</code><update>x = 2</update>",
+        "example_output": "x = 2"
+      },
+      "routable": true,
+      "input_token_price_per_m": 800000,
+      "output_token_price_per_m": 1200000
+    },
+    {
+      "display_name": "Relace: Search",
+      "title": "relace-search",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "relace/relace-search",
+      "upstream_id": "relace-search",
+      "context_length": 256000,
+      "max_output_tokens": 128000,
+      "supported_features": [
+        "chat",
+        "tools"
+      ],
+      "documentation": {
+        "description": "Locates relevant code with client-supplied search tools.",
+        "input_format": "Send a question and search tools. Execute tool calls in your client.",
+        "output_format": "Search tool calls or a report of the relevant file and lines.",
+        "example_input": "Where does colors.py define BLUE?",
+        "example_output": "A report_back tool call identifying colors.py."
+      },
+      "routable": true,
+      "input_token_price_per_m": 1000000,
+      "output_token_price_per_m": 3000000
     }
   ],
   "source": "https://docs.relace.ai/docs/open-models/quickstart.md",
   "pricing_source": "https://docs.relace.ai/docs/open-models/quickstart.md",
-  "generated_at": "2026-12-08T20:44:02Z",
+  "generated_at": "2026-12-09T00:26:36Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 2
+  "model_count": 4
 }

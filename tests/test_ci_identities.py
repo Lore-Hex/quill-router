@@ -269,9 +269,12 @@ def test_enclave_and_deploy_readers_come_from_the_one_provider_list() -> None:
     assert (
         "for pair in setproduct(keys(local.direct_provider_secret_readers), local.direct_provider_secret_ids) :" in block
     )
-    resource_id = "trustedrouter-perceptron-inc-api-key"
-    assert f'if !(pair[0] == "deploy" && pair[1] == "{resource_id}")' in block
-    assert f'grant_tr_deploy_secret_access "{resource_id}"' not in (ROOT / "scripts/deploy/secrets.sh").read_text()
+    excluded = re.search(r'if !\(pair\[0\] == "deploy" && contains\(\[(.*?)\], pair\[1\]\)\)', block)
+    assert excluded is not None
+    ids = re.findall(r'"([^"]+)"', excluded[1])
+    assert set(ids) == {"trustedrouter-perceptron-inc-api-key", "trustedrouter-doubleword-api-key"}
+    grants = (ROOT / "scripts/deploy/secrets.sh").read_text()
+    assert all(f'grant_tr_deploy_secret_access "{resource_id}"' not in grants for resource_id in ids)
     assert re.findall(r"^  role\s*=\s*(.+)$", block, re.MULTILINE) == ['"roles/secretmanager.secretAccessor"']
     assert re.findall(r"^  secret_id\s*=\s*(.+)$", block, re.MULTILINE) == ["each.value.secret_id"]
     # Additive only: an authoritative binding or policy would drop the other
