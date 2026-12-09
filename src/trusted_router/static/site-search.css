@@ -138,7 +138,7 @@
   white-space: nowrap;
 }
 
-.search-dialog--console {
+#model-search.search-dialog--console {
   padding: 16px 18px 18px;
 }
 

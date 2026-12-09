@@ -71,6 +71,12 @@ test('empty search leads with models, then compact pages and actions', async ({ 
   await expect(page.getByRole('button', { name: 'Models', pressed: true })).toBeVisible();
   await expect(group(page, 'Models').getByRole('link')).toHaveCount(7);
   await expect(group(page, 'Pages')).toHaveCount(0);
+
+  // The API keys and Docs chips list everything before any typing.
+  await page.locator('.search-scopes').getByRole('button', { name: 'API keys', exact: true }).click();
+  await expect(group(page, 'API keys').getByRole('link')).toHaveCount(2);
+  await page.locator('.search-scopes').getByRole('button', { name: 'Docs', exact: true }).click();
+  expect(await group(page, 'Docs').getByRole('link').count()).toBeGreaterThan(20);
 });
 
 test('typing ranks models first, a page title match first of all', async ({ page }, testInfo) => {

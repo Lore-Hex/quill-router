@@ -214,7 +214,8 @@
   function renderGrouped(results, needle) {
     const matchEntry = (entry) => !needle || window.TRModelSearch.matches(`${entry.title} ${entry.keywords || ""}`, needle);
     const pages = extra.entries.filter((e) => e.group !== "Docs" && matchEntry(e));
-    const docs = needle ? extra.entries.filter((e) => e.group === "Docs" && matchEntry(e)) : [];
+    // Docs and keys join an empty query only under their own chip.
+    const docs = needle || scope === "docs" ? extra.entries.filter((e) => e.group === "Docs" && matchEntry(e)) : [];
     let models = [];
     if (searchModels) {
       if (needle) {
@@ -226,7 +227,7 @@
         models = [...recent, ...searchModels.filter((m) => !recent.includes(m))];
       }
     }
-    const keys = needle && searchKeys
+    const keys = (needle || scope === "keys") && searchKeys
       ? searchKeys.filter((k) => window.TRModelSearch.matches(`${k.name || ""} ${k.label || ""}`, needle))
       : [];
     const groups = {
@@ -255,13 +256,13 @@
       if (searchLoading) notes.push("Loading the model catalog…");
       else if (searchFailed) notes.push("The model catalog could not be loaded.");
     }
-    if (needle && (scope === "all" || scope === "keys") && extra.keys_url && keysLoading) notes.push("Loading your API keys…");
+    if ((needle || scope === "keys") && (scope === "all" || scope === "keys") && extra.keys_url && keysLoading) notes.push("Loading your API keys…");
     $("#search-retry").hidden = !(searchFailed && (scope === "all" || scope === "models"));
     const stillLoading = searchLoading || keysLoading;
     const summary = total ? `${total} ${total === 1 ? "result" : "results"}` : stillLoading ? "" : "No matches. Try another word.";
     $("#search-count").textContent = [summary, ...notes].filter(Boolean).join(" ");
     // Loading and errors stay visible even though the count line is for screen readers.
-    if (notes.length && !total) {
+    if (notes.length) {
       const note = document.createElement("p");
       note.className = "search-empty";
       note.textContent = notes.join(" ");
@@ -343,7 +344,7 @@
     if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); search.close(); return; }
     // Arrow keys move between the query and the results; Enter in the query opens the first result.
     const links = $$("#search-results a, #search-results .search-more");
-    if (event.key === "Enter" && event.target === query && links.length) {
+    if (event.key === "Enter" && !event.isComposing && event.target === query && links.length) {
       event.preventDefault();
       links[0].click();
       return;
