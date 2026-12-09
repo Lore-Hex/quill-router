@@ -23,7 +23,7 @@ from typing import Any
 
 import psycopg
 import pytest
-from psycopg import errors
+from psycopg import errors, sql
 from psycopg_pool import ConnectionPool, PoolClosed, PoolTimeout, TooManyRequests
 
 import trusted_router.token_auction.views as views_mod
@@ -3783,13 +3783,13 @@ def _seed_order_rows(
                 INSERT INTO auction_orders (order_id, grade, owner, batch_id, status, limit_price,
                     deadline, quantity, open_quantity, hold_microdollars, created_at)
                 SELECT 'other-' || g, %s, 'other-owner-' || mod(g, %s), 'batch-other-' || g,
-                       CASE WHEN mod(g, 5) = 0 THEN 'new' ELSE 'canceled' END, 1000,
+                       CASE WHEN g <= %s THEN 'new' ELSE 'canceled' END, 1000,
                        now() + interval '1 day', 2,
-                       CASE WHEN mod(g, 5) = 0 THEN 2 ELSE 0 END, 1000,
+                       CASE WHEN g <= %s THEN 2 ELSE 0 END, 1000,
                        now() - g * interval '1 second'
                 FROM generate_series(1, %s) AS g
                 """,
-                [grade, other_owners, other_owners * 5],
+                [grade, other_owners, other_owners, other_owners, other_owners * 5],
             )
         conn.execute("ANALYZE auction_orders")
     return open_ids
@@ -3799,15 +3799,26 @@ def _order_scan_nodes(plan_root: dict[str, Any]) -> list[dict[str, Any]]:
     return [n for n in _walk_plan_nodes(plan_root) if n.get("Relation Name") == "auction_orders"]
 
 
-def _generic_plan(env: ViewsEnv, query: str) -> str:
-    """EXPLAIN (GENERIC_PLAN) of a recorded statement: the plan PostgreSQL
-    keeps for a prepared statement once it stops planning per call. psycopg
-    prepares a statement after a few runs on one connection, and the server
-    may then reuse a plan made without the values."""
+def _generic_plan(env: ViewsEnv, query: str, params: Any) -> str:
+    """The plan PostgreSQL keeps for a prepared statement once it stops
+    planning per call: psycopg prepares a statement after a few runs on one
+    connection, and the server may then reuse a plan made without the
+    values. The recorded statement is prepared under its own name and
+    explained with plan_cache_mode = force_generic_plan (PostgreSQL 12 and
+    later; EXPLAIN (GENERIC_PLAN) would need 16)."""
     numbered = iter(range(1, query.count("%s") + 1))
-    sql = re.sub(r"%s", lambda _match: f"${next(numbered)}", query)
-    with env.pool.connection() as conn, conn.transaction():
-        rows = conn.execute(f"EXPLAIN (GENERIC_PLAN) {sql}").fetchall()
+    prepared = re.sub(r"%s", lambda _match: f"${next(numbered)}", query)
+    values = sql.SQL(", ").join(sql.Literal(value) for value in params)
+    with env.pool.connection() as conn:
+        conn.execute(f"PREPARE open_list_plan_check AS {prepared}")
+        try:
+            with conn.transaction():
+                conn.execute("SET LOCAL plan_cache_mode = force_generic_plan")
+                rows = conn.execute(
+                    sql.SQL("EXPLAIN EXECUTE open_list_plan_check({})").format(values)
+                ).fetchall()
+        finally:
+            conn.execute("DEALLOCATE open_list_plan_check")
     return "\n".join(row[0] for row in rows)
 
 
@@ -3860,9 +3871,9 @@ def test_open_orders_list_reads_only_open_orders_with_every_plan(env: ViewsEnv) 
         if index_name == "auction_orders_open_by_owner":
             assert {row.order_id for row in rows} <= open_ids, label
         assert len(rec_pool.recorded) == 1, label
-        query, _params = rec_pool.recorded[0]
+        query, params = rec_pool.recorded[0]
 
-        generic = _generic_plan(env, query)
+        generic = _generic_plan(env, query, params)
         assert re.search(rf"\b{index_name}\b", generic), f"{label}, generic plan:\n{generic}"
         assert "Sort" not in generic, f"{label}, generic plan:\n{generic}"
 

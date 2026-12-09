@@ -2270,12 +2270,16 @@ then spends up to about 20 seconds on pause emails that are still owed.
   minute limit). A release does give the job the new image, so an index
   added to `schema.sql` (such as `auction_orders_open_by_owner`, for a
   buyer's open orders) exists in the database only after the job has been
-  run again with step 4's command. Running it again is safe. The job
-  applies the file in one transaction, and while it builds an index on a
-  table it blocks writes to that table. While the table is small that
-  takes well under a second. For a large table, build the index by hand
-  first with `CREATE INDEX CONCURRENTLY` and the same definition; the job
-  then finds it and builds nothing.
+  run again with step 4's command. Running it again is safe, but not
+  free: the job applies the whole file in one transaction, and the lock
+  it takes to build an index is held until that transaction ends. Writes
+  to the table wait for the whole run, which includes any wait for a lock
+  later in the file, not only the build itself. Run it when such a pause
+  is acceptable. On a large table, build the index by hand first with
+  `CREATE INDEX CONCURRENTLY` and the same definition: the job then finds
+  it and builds nothing, though applying the file still takes its other
+  locks. A concurrent build that fails leaves an invalid index of that
+  name, which the job does not repair: drop it and build it again.
 - `trusted-router-pool-round` makes one run and ends (150 second limit). An
   execution needs half a minute to two minutes to start, so it is the tool
   for a run by hand, and the fence's commands run in it too. It runs at
