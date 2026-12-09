@@ -25,8 +25,13 @@ from scripts.providers.sync_azure_foundry import (
 )
 from scripts.smoke_all_providers import PROBES
 from tests import catalog_vehicles
+from tests.lifecycle_clock import pin_request_clock_before
 from trusted_router.catalog import MODEL_ENDPOINTS, PROVIDERS
-from trusted_router.provider_lifecycle import provider_model_retired
+from trusted_router.provider_lifecycle import (
+    AZURE_COMMAND_A_RETIREMENT_AT,
+    latest_scheduled_cutover,
+    provider_model_retired,
+)
 
 _EXPECTED_AZURE_CHAT_IDS = frozenset(
     {
@@ -364,7 +369,11 @@ def test_azure_grok_43_incomplete_long_context_meters_fail_closed(
     assert "x-ai/grok-4.3" not in prices
 
 
-def test_azure_production_holds_do_not_block_healthy_routes() -> None:
+def test_azure_production_holds_do_not_block_healthy_routes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Command A retires on 2027-02-15; this test is about its live price.
+    pin_request_clock_before(monkeypatch, AZURE_COMMAND_A_RETIREMENT_AT)
     healthy_model_id = "cohere/command-a"
     rows = _minimum_retail_rows(healthy_model_id)
     model_versions = {
@@ -525,7 +534,11 @@ def test_azure_retail_price_unknown_version_with_only_0731_fails_closed(
     assert "deepseek/deepseek-v4-flash" not in prices
 
 
-def test_azure_retail_price_same_version_meter_ambiguity_fails_closed() -> None:
+def test_azure_retail_price_same_version_meter_ambiguity_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Command A retires on 2027-02-15; this test is about its live price.
+    pin_request_clock_before(monkeypatch, AZURE_COMMAND_A_RETIREMENT_AT)
     rows = [
         _price_row(
             product="Cohere Models",
@@ -551,7 +564,11 @@ def test_azure_retail_price_same_version_meter_ambiguity_fails_closed() -> None:
         )
 
 
-def test_azure_distinct_equal_rate_meters_are_ambiguous() -> None:
+def test_azure_distinct_equal_rate_meters_are_ambiguous(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Command A retires on 2027-02-15; this test is about its live price.
+    pin_request_clock_before(monkeypatch, AZURE_COMMAND_A_RETIREMENT_AT)
     rows = [
         _price_row(
             product="Cohere Models",
@@ -577,7 +594,11 @@ def test_azure_distinct_equal_rate_meters_are_ambiguous() -> None:
         )
 
 
-def test_azure_absent_model_ambiguity_does_not_block_other_prices() -> None:
+def test_azure_absent_model_ambiguity_does_not_block_other_prices(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Command A retires on 2027-02-15; this test is about its live price.
+    pin_request_clock_before(monkeypatch, AZURE_COMMAND_A_RETIREMENT_AT)
     rows = [
         _price_row(
             product="Azure Mistral Models",
@@ -678,6 +699,8 @@ def test_azure_manifest_versions_match_retail_contract() -> None:
 def test_azure_fetch_uses_current_pricing_validation_contract(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Command A retires on 2027-02-15; this test is about its live price.
+    pin_request_clock_before(monkeypatch, AZURE_COMMAND_A_RETIREMENT_AT)
     model_id = "cohere/command-a"
     monkeypatch.setattr(
         azure,
@@ -1897,7 +1920,11 @@ def test_azure_tool_incompatible_routes_are_absent_from_runtime_catalog(
 
 
 def test_all_provider_smoke_includes_azure() -> None:
-    assert ("azure", "cohere/command-a") in PROBES
+    azure_models = [model for provider, model in PROBES if provider == "azure"]
+    assert azure_models and set(azure_models) <= _EXPECTED_AZURE_CHAT_IDS
+    # Not one already scheduled to retire: the smoke would fail on that date.
+    for model_id in azure_models:
+        assert not provider_model_retired("azure", model_id, at=latest_scheduled_cutover())
 
 
 def test_azure_sync_leaves_unchanged_manifest_byte_identical(
