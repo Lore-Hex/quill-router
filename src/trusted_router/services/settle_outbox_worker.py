@@ -233,6 +233,9 @@ def _apply_claimed(outbox: SpannerSettleOutbox, row: SettleOutboxRow,
                 _audit_log(logging.WARNING, "async_drain.apply_failed error_class=%s", type(exc).__name__)
                 outcome, apply_error = ApplyOutcome.ERROR, exc
                 error_note = f"{type(exc).__name__}: {exc}"
+            # Nothing where this process owns no payments (the dedicated
+            # worker); the payment-owning surface's follow-ups otherwise.
+            drain.note_refill_after_apply(row, outcome)
     if reason is not None:
         released = _release_deadline_claim(outbox, row) if reason == "deadline" else "none"
         _audit_log(logging.INFO, "async_drain.deferred ref=%s owner=%s reason=%s released=%s",

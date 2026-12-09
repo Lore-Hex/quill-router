@@ -106,10 +106,23 @@ idempotency key, which answers for every settle booked before it; a key
 already used (a settle noted twice) drops only that settle, and the next
 newest is checked. A charge that answers retryable is made again after 30
 s, then 1, 2, 5, 10, 20 and 30 minutes, past the claim's own waits. The
-settle drain notes the settles it resolves in the same way. A pass makes
-at most 200 reads, each step's reserved before it is made. A restart loses
-settles noted and not yet checked, as today's in-process check loses one;
-the workspace's next settle notes it again.
+settle drain notes each settle right after its apply books the charge,
+before it resolves the row, and again when a retry finds the settle
+already settled. The internal surface's refill drain
+(`services/auto_refill_outbox_drain.py`) checks only on the same evidence:
+pending or no answer is read again in a minute with no attempt spent, and
+refunded or released resolves the row with no charge. A pass makes at most
+200 reads, one workspace (or the settles still to be placed) at most 50 of
+them, each step's reserved at its worst case before it is made: two for
+the authorization (its typed row, then the legacy entity), seven for a
+disposition (the front doors' membership, then two doors' three reads
+each), one for the setting and thirteen for the check. A transaction the
+store retries can repeat its reads past that, bounded by the store's own
+retry. A workspace's due check comes before its polls; a workspace that
+did any work goes to the back of the pass, and only one that could afford
+nothing stays in front. A restart loses settles noted and not yet checked,
+as today's in-process check loses one; the workspace's next settle notes
+it again.
 
 The cohort, `pilot_reason` in `services/fastpath_frontdoor.py`, is the
 design's §4.11 at its narrowest: a credit-funded key on a standard route,

@@ -28,7 +28,8 @@ booked, then checks the workspace once:
    pending until the auditor has stored the winner, in the one commit that
    also books its charge (fastpath/internal/store/commit.go): settled or
    reaped_snapshot is booked, refunded or released is dropped, and pending
-   or no answer waits as above.
+   or no answer waits as above. The same evidence (booking_evidence) gates
+   the internal surface's refill drain (services/auto_refill_outbox_drain).
 2. The check. A workspace keeps its booked settles in the order they were
    found booked, and checks with the newest one's idempotency key
    (auto_refill.maybe_charge_after_settle, which compares the balance with
@@ -40,15 +41,25 @@ booked, then checks the workspace once:
      error): all are kept and the check is made again after
      CHARGE_RETRY_SECONDS, about 68 minutes in all, past the claim's own
      waits (five minutes after a failure or a send not yet answered, thirty
-     after an accepted one). Then it stops and logs it.
+     after an accepted one). reconcile_required is retryable too. Once the
+     retries are spent it logs auto_refill.follow_up_retries_exhausted and
+     stops; the workspace's next settle starts again.
    - Anything else: done, and every booked settle is cleared.
 3. The setting. Each workspace's auto-refill setting is read at most once
    per SETTING_TTL_SECONDS. Off at a read drops the settles noted before
    that read; a settle noted after it waits for the next. Saving the setting
    here clears this process's copy at once.
-4. The budget. A pass makes at most READS_PER_PASS reads, each step's
-   reserved before it is made; a step that does not fit ends the pass, and
-   its workspace is served first on the next.
+4. The budget. A pass makes at most READS_PER_PASS reads, and one workspace,
+   or the unplaced settles together, at most SHARE_PER_PASS of them. Each
+   step's reads are reserved before it is made, at its worst case with no
+   transaction retry: a transaction the store retries (_run_in_transaction)
+   can repeat its reads past the budget, bounded by that retry. A
+   workspace's due check comes before its polls, so a backlog of polls never
+   holds its check back; with none due, a settle its polls find booked is
+   checked after them. One check a workspace a pass. A step past the
+   workspace's share ends its turn; one past the pass's reads ends the pass.
+   A workspace that did any work goes to the back, and only one that could
+   afford nothing at all stays in front.
 
 Like today's in-process check on this surface, the work is in memory: a
 restart loses settles noted and not yet checked, and the workspace's next
@@ -85,15 +96,28 @@ MAX_UNBOOKED_PER_WORKSPACE = 2_000
 MAX_BOOKED_PER_WORKSPACE = 2_000
 # The reads one pass may make; the rest wait for the next pass.
 READS_PER_PASS = 200
-# What each step reads, reserved before it is made.
-AUTHORIZATION_READS = 1  # the authorization, by key
-DISPOSITION_READS = 3  # the front door's: the lease by its ID, its winners, then its records
+# The most of them one workspace, or the unplaced settles together, may
+# spend in a pass.
+SHARE_PER_PASS = 50
+# What each step reads at its worst, with no transaction retry, reserved
+# before it is made.
+# The authorization: its typed row by key (1), then the legacy entity when
+# the typed row is missing (1).
+AUTHORIZATION_READS = 2
+# A leased authorization's disposition: the front doors' membership when
+# this process's 30 s copy of it has aged (1); then up to DOORS_PER_CALL (2)
+# front doors, each reading the lease by its ID, its winners and, while
+# pending, its records (3 each).
+DISPOSITION_READS = 7
 SETTING_READS = 1  # the credit account
 # auto_refill.maybe_charge_after_settle at its most: the credit account (1);
 # refill_balance's snapshot, the account, the leases and the credit rows (3);
 # the workspace, for closure (1) and for the charge's metadata (1); the
 # claim's transaction, the account, the claim, the key's trigger, the leases
 # and the credit rows (5); and the outcome's, the account and the claim (2).
+# None of them falls back to a second read. The store retries an aborted
+# transaction (_run_in_transaction, up to 8 attempts), which repeats the
+# claim's or the outcome's reads past this count.
 CHECK_READS = 13
 # A leased authorization's disposition once its auditor has booked a charge.
 BOOKED_OUTCOMES = frozenset({"settled", "reaped_snapshot"})
@@ -108,6 +132,49 @@ def settled_without_charge(authorization: Any) -> bool:
     if authorization.finalization_outcome == "refunded":
         return True
     return int(authorization.finalized_cost_microdollars or 0) == 0
+
+
+# booking_evidence's answers.
+WAIT, DROP, BOOKED, UNANSWERED = "wait", "drop", "booked", "unanswered"
+
+
+def booking_evidence(
+    authorization: Any, settings: Settings, *, before_disposition: Callable[[], None] | None = None,
+) -> str:
+    """Whether a settle's charge is booked on the credit rows, so an
+    auto-refill check after it sees the balance the charge left: BOOKED,
+    DROP (it ended with no charge), WAIT (not yet), or UNANSWERED (a leased
+    one whose disposition no front door answered, which waits too).
+
+    A settle that is not leased books its charge in the commit that settles
+    it. A leased one reads settled once the lease's owner has decided the
+    charge, which its auditor books later, so its disposition is read: the
+    front door answers pending until the auditor has stored the winner, in
+    the commit that also books its charge. `before_disposition` runs before
+    that read (the pass reserves its reads there)."""
+    if not authorization.settled:
+        return WAIT
+    if settled_without_charge(authorization):
+        return DROP
+    envelope = authorization.fastpath_envelope
+    if envelope is None:
+        return BOOKED
+    if before_disposition is not None:
+        before_disposition()
+    from trusted_router.routes.internal.gateway import _fastpath_front_door
+    from trusted_router.services import fastpath_frontdoor as frontdoor
+
+    client = _fastpath_front_door(settings)
+    try:
+        if client is None:
+            raise frontdoor.FrontDoorUnavailable("no front door")
+        answer = client.disposition(envelope=str(envelope))
+    except frontdoor.FrontDoorUnavailable as exc:
+        log.warning("auto_refill.disposition_unread authorization_id=%s why=%s", authorization.id, exc)
+        return UNANSWERED
+    if answer.status != frontdoor.SETTLED:
+        return WAIT
+    return BOOKED if answer.outcome in BOOKED_OUTCOMES else DROP
 
 
 @dataclass(slots=True)
@@ -147,12 +214,22 @@ class PassResult:
     errors: int = 0
 
 
+@dataclass(slots=True)
+class _Share:
+    """What one workspace, or the unplaced settles, spent in this pass."""
+
+    spent: int = 0
+
+
 class _OutOfReads(Exception):
     """A step that does not fit in the pass's reads: the pass ends."""
 
 
+class _ShareSpent(Exception):
+    """A step past the workspace's share of the pass: its turn ends."""
+
+
 _UNREAD = object()
-_WAIT, _DROP, _BOOKED = "wait", "drop", "booked"
 
 
 class RefillFollowUps:
@@ -164,7 +241,7 @@ class RefillFollowUps:
         self._work: dict[str, _Followed] = {}
         # Settles the settle drain resolved whose row carries no workspace,
         # by authorization: the pass reads each one's workspace first.
-        self._unplaced: dict[str, float] = {}
+        self._unplaced: dict[str, _Unbooked] = {}
         self._settings: dict[str, _Setting] = {}
         self._overflow = 0
         self._overflow_told = 0
@@ -196,7 +273,8 @@ class RefillFollowUps:
             if len(self._unplaced) >= MAX_WORKSPACES:
                 self._overflow += 1
                 return
-            self._unplaced[authorization_id] = self._clock()
+            now = self._clock()
+            self._unplaced[authorization_id] = _Unbooked(now, now)
 
     def setting_changed(self, workspace_id: str) -> None:
         """This process saved the workspace's auto-refill settings."""
@@ -216,21 +294,22 @@ class RefillFollowUps:
             with self._lock:
                 order = list(self._work.items())
             for workspace_id, followed in order:
+                share = _Share()
                 try:
-                    self._follow(workspace_id, followed, now, settings, result)
+                    self._follow(workspace_id, followed, now, settings, result, share)
+                except _ShareSpent:
+                    pass
                 except _OutOfReads:
+                    # One that could afford nothing stays in front.
+                    if share.spent:
+                        self._to_back(workspace_id, followed)
                     raise
                 except Exception as exc:  # noqa: BLE001 - one workspace never stops the pass
                     result.errors += 1
                     log.warning(
                         "auto_refill.follow_up_failed workspace=%s error=%s", workspace_id, type(exc).__name__,
                     )
-                with self._lock:
-                    # Round robin: a workspace served goes to the back, so a
-                    # pass that runs out of reads serves the others next.
-                    del self._work[workspace_id]
-                    if followed.unbooked or followed.booked:
-                        self._work[workspace_id] = followed
+                self._to_back(workspace_id, followed)
         except _OutOfReads:
             pass
         with self._lock:
@@ -273,18 +352,40 @@ class RefillFollowUps:
         followed.retry_at = None
         followed.retries = 0
 
+    def _waits_on(self, entry: _Unbooked, authorization_id: str, now: float, result: PassResult) -> bool:
+        """A settle with no evidence yet: read again after its backoff, or
+        given up past UNBOOKED_GIVE_UP_SECONDS (False)."""
+        if now - entry.noted_at >= UNBOOKED_GIVE_UP_SECONDS:
+            result.dropped += 1
+            log.warning("auto_refill.follow_up_gave_up authorization_id=%s", authorization_id)
+            return False
+        entry.polls += 1
+        entry.next_poll = now + UNBOOKED_POLL_SECONDS[min(entry.polls, len(UNBOOKED_POLL_SECONDS) - 1)]
+        return True
+
+    def _to_back(self, workspace_id: str, followed: _Followed) -> None:
+        """Round robin: a workspace served goes to the back, so a pass that
+        runs out of reads serves the others next."""
+        with self._lock:
+            del self._work[workspace_id]
+            if followed.unbooked or followed.booked:
+                self._work[workspace_id] = followed
+
     # -- the steps --------------------------------------------------------
 
     @staticmethod
-    def _reserve(result: PassResult, reads: int) -> None:
+    def _reserve(result: PassResult, share: _Share, reads: int) -> None:
         if result.reads_used + reads > READS_PER_PASS:
             raise _OutOfReads
+        if share.spent + reads > SHARE_PER_PASS:
+            raise _ShareSpent
         result.reads_used += reads
+        share.spent += reads
 
-    def _read_authorization(self, authorization_id: str, result: PassResult) -> Any:
+    def _read_authorization(self, authorization_id: str, result: PassResult, share: _Share) -> Any:
         from trusted_router.storage import STORE
 
-        self._reserve(result, AUTHORIZATION_READS)
+        self._reserve(result, share, AUTHORIZATION_READS)
         try:
             return STORE.get_gateway_authorization(authorization_id)
         except Exception as exc:  # noqa: BLE001 - read again later
@@ -296,48 +397,63 @@ class RefillFollowUps:
             return _UNREAD
 
     def _place(self, now: float, result: PassResult) -> None:
+        """Reads each due unplaced settle's authorization, within their share
+        of the pass, and places it under its workspace, where its evidence
+        is read in this pass. One whose read fails waits on the same backoff
+        as any other, at the back."""
+        share = _Share()
         with self._lock:
-            unplaced = list(self._unplaced.items())
-        for authorization_id, noted_at in unplaced:
-            authorization = self._read_authorization(authorization_id, result)
-            if authorization is _UNREAD:
-                continue
+            due = [(a, u) for a, u in self._unplaced.items() if u.next_poll <= now]
+        for authorization_id, entry in due:
+            try:
+                authorization = self._read_authorization(authorization_id, result, share)
+            except _ShareSpent:
+                return
             with self._lock:
                 del self._unplaced[authorization_id]
+                if authorization is _UNREAD:
+                    if self._waits_on(entry, authorization_id, now, result):
+                        self._unplaced[authorization_id] = entry
+                    continue
                 if authorization is None:
                     result.dropped += 1
                     continue
                 followed = self._followed(authorization.workspace_id)
                 if followed is not None:
-                    # Its evidence is read in this pass.
-                    self._wait_for(followed, authorization_id, noted_at, now)
+                    self._wait_for(followed, authorization_id, entry.noted_at, now)
 
     def _follow(
         self, workspace_id: str, followed: _Followed, now: float, settings: Settings, result: PassResult,
+        share: _Share,
     ) -> None:
         with self._lock:
             due = [(a, u) for a, u in followed.unbooked.items() if u.next_poll <= now]
             check_due = bool(followed.booked) and (followed.retry_at is None or followed.retry_at <= now)
         if not due and not check_due:
             return
-        setting = self._setting(workspace_id, now, result)
+        setting = self._setting(workspace_id, now, result, share)
         if setting is None:
             return
         if not setting.enabled:
             self._drop_noted_before(followed, setting.read_at, result)
             return
+        # A due check first: a backlog of polls never holds it back. One
+        # check a pass: with none due before them, a settle the polls find
+        # booked is checked after them, if the share still affords it.
+        checked = self._check(workspace_id, followed, now, settings, result, share)
         for authorization_id, entry in due:
-            self._poll(authorization_id, entry, followed, now, settings, result)
-        self._check(workspace_id, followed, now, settings, result)
+            self._poll(authorization_id, entry, followed, now, settings, result, share)
+        if not checked:
+            self._check(workspace_id, followed, now, settings, result, share)
 
-    def _setting(self, workspace_id: str, now: float, result: PassResult) -> _Setting | None:
+    def _setting(self, workspace_id: str, now: float, result: PassResult, share: _Share) -> _Setting | None:
         with self._lock:
             cached = self._settings.get(workspace_id)
         if cached is not None and now - cached.read_at < SETTING_TTL_SECONDS:
             return cached
         from trusted_router.storage import STORE
 
-        self._reserve(result, SETTING_READS)
+        self._reserve(result, share, SETTING_READS)
         try:
             account = STORE.get_credit_account(workspace_id)
         except Exception as exc:  # noqa: BLE001 - read again next pass
@@ -370,56 +486,39 @@ class RefillFollowUps:
         now: float,
         settings: Settings,
         result: PassResult,
+        share: _Share,
     ) -> None:
-        authorization = self._read_authorization(authorization_id, result)
-        verdict = _DROP if authorization is None else self._evidence(authorization_id, authorization, settings, result)
+        authorization = self._read_authorization(authorization_id, result, share)
+        if authorization is None:
+            verdict = DROP
+        elif authorization is _UNREAD:
+            verdict = WAIT
+        else:
+            verdict = booking_evidence(
+                authorization, settings, before_disposition=lambda: self._reserve(result, share, DISPOSITION_READS),
+            )
+            if verdict == UNANSWERED:
+                result.errors += 1
+                verdict = WAIT
         with self._lock:
             if followed.unbooked.get(authorization_id) is not entry:
                 # Dropped while it was read: a newer settle took its place.
                 return
-            if verdict == _WAIT:
-                if now - entry.noted_at >= UNBOOKED_GIVE_UP_SECONDS:
+            if verdict == WAIT:
+                if not self._waits_on(entry, authorization_id, now, result):
                     del followed.unbooked[authorization_id]
-                    result.dropped += 1
-                    log.warning("auto_refill.follow_up_gave_up authorization_id=%s", authorization_id)
-                    return
-                entry.polls += 1
-                entry.next_poll = now + UNBOOKED_POLL_SECONDS[min(entry.polls, len(UNBOOKED_POLL_SECONDS) - 1)]
                 return
             del followed.unbooked[authorization_id]
-            if verdict == _DROP:
+            if verdict == DROP:
                 result.dropped += 1
                 return
             self._book(followed, authorization_id, entry.noted_at)
 
-    def _evidence(self, authorization_id: str, authorization: Any, settings: Settings, result: PassResult) -> str:
-        """Whether the settle's charge is booked: _BOOKED, _DROP (it ended
-        with no charge) or _WAIT."""
-        if authorization is _UNREAD or not authorization.settled:
-            return _WAIT
-        if settled_without_charge(authorization):
-            return _DROP
-        envelope = authorization.fastpath_envelope
-        if envelope is None:
-            return _BOOKED
-        from trusted_router.routes.internal.gateway import _fastpath_front_door
-        from trusted_router.services import fastpath_frontdoor as frontdoor
-
-        self._reserve(result, DISPOSITION_READS)
-        client = _fastpath_front_door(settings)
-        try:
-            if client is None:
-                raise frontdoor.FrontDoorUnavailable("no front door")
-            answer = client.disposition(envelope=str(envelope))
-        except frontdoor.FrontDoorUnavailable as exc:
-            result.errors += 1
-            log.warning("auto_refill.follow_up_disposition_unread authorization_id=%s why=%s", authorization_id, exc)
-            return _WAIT
-        if answer.status != frontdoor.SETTLED:
-            return _WAIT
-        return _BOOKED if answer.outcome in BOOKED_OUTCOMES else _DROP
-
-    def _check(self, workspace_id: str, followed: _Followed, now: float, settings: Settings, result: PassResult) -> None:
+    def _check(
+        self, workspace_id: str, followed: _Followed, now: float, settings: Settings, result: PassResult,
+        share: _Share,
+    ) -> bool:
+        """Checks the workspace if a check is due; whether one was made."""
         from trusted_router.services.auto_refill import (
             maybe_charge_after_settle,
             settlement_auto_refill_idempotency_key,
@@ -427,9 +526,9 @@ class RefillFollowUps:
 
         with self._lock:
             if not followed.booked or (followed.retry_at is not None and followed.retry_at > now):
-                return
+                return False
             authorization_id = next(reversed(followed.booked))
-        self._reserve(result, CHECK_READS)
+        self._reserve(result, share, CHECK_READS)
         result.checks += 1
         try:
             outcome = maybe_charge_after_settle(
@@ -449,18 +548,19 @@ class RefillFollowUps:
             if reason == "already_attempted":
                 # A settle noted twice: its key is spent, the others' are not.
                 del followed.booked[authorization_id]
-                return
+                return True
             if retryable:
                 if followed.retries < len(CHARGE_RETRY_SECONDS):
                     followed.retry_at = now + CHARGE_RETRY_SECONDS[followed.retries]
                     followed.retries += 1
                     result.retries += 1
-                    return
+                    return True
                 log.warning(
                     "auto_refill.follow_up_retries_exhausted workspace=%s authorization_id=%s",
                     workspace_id, authorization_id,
                 )
             self._done(followed)
+        return True
 
 
 def _wants_refill(account: Any) -> bool:

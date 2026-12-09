@@ -6949,18 +6949,21 @@ class SpannerStore(OperationalAnalyticsReads):
 
         The first is credits less usage less what is reserved, as
         typed_credit_snapshot's counters give it. The second is what the
-        workspace's open and draining fast-path leases still hold of what
-        is reserved: a lease reserves headroom it has not spent
+        workspace's open and draining fast-path leases still hold of what is
+        reserved: a lease reserves headroom it has not spent
         (fastpath/internal/store/grant.go). The balance the threshold is
         compared with is their sum, so a busy workspace's card is not
         charged while most of its balance sits unspent in a lease;
-        claim_auto_refill decides on the same sum in its transaction. The
-        first alone counts every lease's headroom as spent, a floor under
-        the balance that a charge the lease has decided but its auditor has
-        not yet booked cannot cross (services/refill_followups).
-        One snapshot, so a booking, grant or return between the reads is
-        neither counted twice nor missed. A workspace without a metadata
-        account returns None.
+        claim_auto_refill decides on the same sum in its transaction. A
+        charge a lease's owner has decided and its auditor has not booked
+        still counts in the sum as unspent, and may pass what the lease
+        holds (the owner stores that shortfall later), so a check waits for
+        its booking first: services/refill_followups.booking_evidence reads
+        the front door's disposition, which answers settled once the
+        auditor's commit that books the charge has landed. One snapshot, so
+        a booking, grant or return between the reads is neither counted
+        twice nor missed. A workspace without a metadata account returns
+        None.
         """
         with self._database.snapshot(multi_use=True) as snapshot:
             account = self._read_entity_from(snapshot, "credit", workspace_id, CreditAccount)

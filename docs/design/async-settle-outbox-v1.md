@@ -788,9 +788,13 @@ and no write on the answer's clock). Where payments are owned,
 commit has settled it, asks a front door for the disposition of a leased one
 until its auditor has booked the charge, drops one that ended with no charge,
 and then checks the workspace once with the newest booked settle's idempotency
-key, retrying a retryable charge for about an hour. The note is lost with the
-process, as an accepted settle in memory mode is. No Bigtable work is added;
-typed activity uses its existing atomic operational-analytics delivery intent.
+key, retrying a retryable charge for about an hour. The drain notes a settle
+right after its apply books the charge, before it resolves the row, so a
+resolve that fails loses nothing. A pass spends at most 50 of its 200 reads on
+one workspace, makes a workspace's due check before its polls, and sends a
+workspace that did any work to the back. The note is lost with the process, as
+an accepted settle in memory mode is. No Bigtable work is added; typed
+activity uses its existing atomic operational-analytics delivery intent.
 
 ## 6. Exposure bound
 

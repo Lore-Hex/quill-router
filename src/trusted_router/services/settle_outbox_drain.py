@@ -285,6 +285,8 @@ def drain_settle_outbox(
                 row.authorization_id,
                 row.intent_kind,
             )
+        # Before the resolve, which may fail after the charge is booked.
+        note_refill_after_apply(row, outcome)
         outcomes[outcome] += 1
         try:
             _resolve_row(outbox, row, outcome, error_note=error_note, apply_error=apply_error)
@@ -300,7 +302,6 @@ def drain_settle_outbox(
             continue
         if outcome == ApplyOutcome.SETTLED_NOW and row.intent_kind == "settle":
             recovered_micro += int(row.actual_cost_micro)
-            _note_refill(row)
     purged = outbox.purge_done()
     # §3/§4: free-release only expired settled=false holds whose authorization
     # has no pending/dead outbox row. Running after row resolution means a just-
@@ -411,8 +412,31 @@ def _log_not_parked(row: SettleOutboxRow, what: str) -> None:
     )
 
 
+# Apply outcomes after which a settle's charge may be booked: this apply
+# booked it (its activity may still be pending), or a retry finds an earlier
+# apply booked it.
+_REFILL_OUTCOMES = frozenset({
+    ApplyOutcome.SETTLED_NOW, ApplyOutcome.ACTIVITY_PENDING, ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE,
+})
+
+
+def note_refill_after_apply(row: SettleOutboxRow, outcome: str) -> None:
+    """Right after the apply, before its row is resolved: a resolve that
+    fails leaves the row to a retry, which finds the settle already settled
+    and notes it again (the notes dedupe by authorization). A note that
+    fails is logged; the row goes on to its resolve."""
+    if row.intent_kind != "settle" or outcome not in _REFILL_OUTCOMES:
+        return
+    try:
+        _note_refill(row)
+    except Exception as exc:  # noqa: BLE001 - the row's resolve comes first
+        logger.warning(
+            "settle outbox refill note failed authorization_id=%s error=%s", row.authorization_id, type(exc).__name__,
+        )
+
+
 def _note_refill(row: SettleOutboxRow) -> None:
-    """A credit settle this pass resolved gets the auto-refill check its
+    """A credit settle this pass applied gets the auto-refill check its
     request did not make: the request answered before the booking, or did
     not finish. In memory, for services/refill_followups, which waits for
     the authorization's evidence before any check: the row's amount is what
