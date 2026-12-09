@@ -14,6 +14,10 @@ from scripts.pricing.providers import openai
 from tests.pinned_manifests import OPENAI_GPT_IMAGE_2_5, serve_manifest_rows
 from trusted_router.catalog import MODEL_ENDPOINTS, MODELS
 from trusted_router.image_generation import OPENAI_IMAGE_MODEL_IDS
+from trusted_router.provider_contracts import (
+    OPENAI_IMAGE_26,
+    provider_model_available_from_gateway_region,
+)
 from trusted_router.routes.internal.gateway import _endpoint_cost_microdollars
 from trusted_router.storage import STORE
 
@@ -23,6 +27,10 @@ Standard
 | gpt-image-2.5-flare | Text | $5 | $1.25 | - |
 | gpt-image-2.5-sunburst | Image | $8 | $2 | $30 |
 | gpt-image-2.5-sunburst | Text | $5 | $1.25 | - |
+| gpt-image-2.6-flare | Image | $8 | $2 | $30 |
+| gpt-image-2.6-flare | Text | $5 | $1.25 | - |
+| gpt-image-2.6-sunburst | Image | $8 | $2 | $30 |
+| gpt-image-2.6-sunburst | Text | $5 | $1.25 | - |
 Batch
 | gpt-image-2.5-flare | Image | $4 | $1 | $15 |
 | gpt-image-2.5-flare | Text | $2.5 | $0.625 | - |
@@ -33,7 +41,9 @@ Batch
 def image_routes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """OpenAI's image routes, built from their pinned manifest rows: image
     billing is a rule of OpenAI's routes whatever OpenAI lists today."""
-    serve_manifest_rows(monkeypatch, tmp_path, "openai", OPENAI_GPT_IMAGE_2_5)
+    rows = tuple({k: v.replace("2.5", "2.6") if isinstance(v, str) else v
+                  for k, v in row.items()} for row in OPENAI_GPT_IMAGE_2_5)
+    serve_manifest_rows(monkeypatch, tmp_path, "openai", (*OPENAI_GPT_IMAGE_2_5, *rows))
 
 
 @pytest.mark.parametrize("invalid", ["empty", "bad-total", "fractional", "boolean"])
@@ -96,6 +106,7 @@ def test_image_discovery_uses_native_image_canary_not_chat(
     monkeypatch.setattr(base, "fetch_html", lambda *_a, **_k: IMAGE_PRICES)
     monkeypatch.setattr(openai, "fetch_json", lambda *_a, **_k: {"data": ([] if image_only else [{"id": "gpt-4.1"}]) + [
         {"id": "gpt-image-2.5-flare"}, {"id": "gpt-image-2.5-sunburst"},
+        {"id": "gpt-image-2.6-flare"}, {"id": "gpt-image-2.6-sunburst"},
         {"id": "gpt-image-99-unknown"},
     ]})
     chat_calls: list[str] = []
@@ -137,8 +148,19 @@ def test_image_catalog_and_exact_cached_billing(client: TestClient, model: str) 
     assert all(price["unit"] == "token" for price in row["pricing"])
     assert {price["billable"] for price in row["pricing"]} == {"input_text", "input_text_cache_read", "output_image"}
     assert row["supported_parameters"]["input_references"]["max"] == 0
-    assert row["supported_parameters"]["aspect_ratio"]["default"] == "auto"
-    assert row["allowed_passthrough_parameters"] == ["moderation"]
+    if model in OPENAI_IMAGE_26:
+        assert row["supported_parameters"]["size"]["values"] == ["1024x1024"]
+        assert row["supported_parameters"]["quality"]["values"] == ["low"]
+        assert row["supported_parameters"]["aspect_ratio"]["default"] == "1:1"
+        assert row["supported_parameters"]["output_format"]["values"] == ["png"]
+        assert "output_compression" not in row["supported_parameters"]
+        assert row["allowed_passthrough_parameters"] == []
+        assert f"{model}@openai/byok" not in MODEL_ENDPOINTS
+        for region in ("", "aws-eu-west-1", "azure-uaenorth"):
+            assert not provider_model_available_from_gateway_region("openai", model, region)
+    else:
+        assert row["supported_parameters"]["aspect_ratio"]["default"] == "auto"
+        assert row["allowed_passthrough_parameters"] == ["moderation"]
     assert row["supports_streaming"] is False  # completion-only, not native partial renders
 
 

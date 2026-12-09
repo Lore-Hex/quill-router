@@ -105,7 +105,7 @@ def media_discovery(
         if trans.provider == "mistral":
             controls["diarize"] = {"type": "boolean", "requires_response_format": "verbose_json"}
             controls["keyterms"] = {"type": "array", "max_items": 100, "max_item_bytes": 100}
-        else:
+        elif not trans.basic_batch:
             controls["prompt"] = {"type": "string", "max_bytes": 2048}
             controls["temperature"] = {"min": 0, "max": 1}
         return {
@@ -114,7 +114,7 @@ def media_discovery(
                 "file": {"encoding": "multipart", "formats": ["mp3", "wav"], "max_bytes": 7 * 1024 * 1024},
                 "input_audio": {"encoding": "base64", "alternative_to": "file", "formats": ["mp3", "wav"]},
                 "response_format": {"values": list(trans.response_formats), "default": "json"},
-                "language": {"format": "two_lowercase_letters"},
+                **({} if trans.basic_batch else {"language": {"format": "two_lowercase_letters"}}),
             }, "pricing": {"currency": "USD", "rates": prices},
         }
     return None

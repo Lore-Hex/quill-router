@@ -140,6 +140,7 @@ _OPENAI_REVIEWED_IDS = frozenset({
     "gpt-5.2", "gpt-5.2-pro", "gpt-5.3-codex",
     "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.4-pro",
     "gpt-image-2.5-flare", "gpt-image-2.5-sunburst",
+    "gpt-image-2.6-flare", "gpt-image-2.6-sunburst",
     "o1", "o1-pro", "o3", "o3-mini", "o3-pro", "o4-mini",
     "text-embedding-3-small", "text-embedding-3-large", "text-embedding-ada-002",
 })

@@ -60,6 +60,8 @@ EXPECTED_GEMINI_VOICES = (
 @pytest.mark.parametrize("path", ["/v1/models", "/v1/models?output_modalities=speech"])
 def test_speech_catalog_voice_lists(client: TestClient, path: str) -> None:
     expected = {
+        "minimax/speech-2.8-hd": ["English_expressive_narrator"],
+        "minimax/speech-2.8-turbo": ["English_expressive_narrator"],
         "hexgrad/kokoro-82m": ["default"],
         "canopylabs/orpheus-3b-0.1-ft": ["default"],
         "sesame/csm-1b": ["default"],

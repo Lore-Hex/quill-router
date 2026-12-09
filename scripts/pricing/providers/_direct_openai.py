@@ -315,7 +315,10 @@ class DirectOpenAIProvider:
         )
         return result
 
-    def write_provider_manifest(self, result: ProviderPricingResult, *, pricing_source_url: str | None = None) -> list[str]:
+    def write_provider_manifest(
+        self, result: ProviderPricingResult, *, pricing_source_url: str | None = None,
+        qualified_fixed_image_prices: dict[str, dict[str, int]] | None = None,
+    ) -> list[str]:
         if not self._fetched:
             raise RuntimeError(f"{self.spec.slug}: fetch must succeed before writing manifest")
         return write_discovered_chat_manifest(
@@ -326,4 +329,5 @@ class DirectOpenAIProvider:
             pricing_source_url=pricing_source_url or self.spec.pricing_source_url,
             operator_hold_reasons=self._operator_holds(result.prices),
             confirmed_disabled_ids=self.spec.confirmed_disabled_model_ids,
+            qualified_fixed_image_prices=qualified_fixed_image_prices,
         )
