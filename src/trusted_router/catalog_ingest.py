@@ -64,6 +64,7 @@ from trusted_router.provider_contract import (
 from trusted_router.provider_contracts import (
     BASETEN_SYSTEMONE_PREFIX,
     COHERE_COMMAND_NATIVE,
+    DREX_DECISIONS,
     INPUT_ONLY_PROVIDER_MODELS,
     PREPAID_PROVIDER_HOLD_REASONS,
     baseten_systemone_model_reviewed,
@@ -76,6 +77,7 @@ from trusted_router.provider_manifest_policy import (
 )
 from trusted_router.provider_manifest_policy import (
     EXPIRING_PROVIDER_MANIFEST_SLUGS,
+    ROW_ONLY_PRICE_DEADLINES,
     decision_manifest_price_is_valid,
     provider_manifest_row_price_is_valid,
     provider_manifest_row_pricing_deadlines,
@@ -276,7 +278,7 @@ def provider_manifest_model_deadlines() -> dict[tuple[str, str], datetime]:
     alone: the routing snapshot's publisher places windows at these too.
     """
     deadlines: dict[tuple[str, str], datetime] = {}
-    for provider_slug in _EXPIRING_PROVIDER_MANIFEST_SLUGS:
+    for provider_slug in _EXPIRING_PROVIDER_MANIFEST_SLUGS.union(ROW_ONLY_PRICE_DEADLINES):
         path = _PROVIDER_MODELS_DIR / f"{provider_slug}.json"
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
@@ -308,6 +310,8 @@ def _apply_provider_manifest_expiry(
     model_deadlines = provider_manifest_model_deadlines()
 
     def deadline_for(endpoint: ModelEndpoint) -> datetime:
+        if endpoint.model_id in ROW_ONLY_PRICE_DEADLINES.get(endpoint.provider, ()):
+            return model_deadlines.get((endpoint.provider, endpoint.model_id), _EXPIRED_PROVIDER_MANIFEST)
         deadline = deadlines[endpoint.provider]
         model_deadline = model_deadlines.get((endpoint.provider, endpoint.model_id))
         if (endpoint.provider, endpoint.model_id) == ("scaledown", _TOOLCALL):
@@ -317,7 +321,7 @@ def _apply_provider_manifest_expiry(
     return {
         endpoint_id: (
             replace(endpoint, catalog_valid_until=deadline_for(endpoint))
-            if endpoint.provider in deadlines
+            if endpoint.provider in deadlines or endpoint.model_id in ROW_ONLY_PRICE_DEADLINES.get(endpoint.provider, ())
             else endpoint
         )
         for endpoint_id, endpoint in endpoints.items()
@@ -1329,6 +1333,9 @@ def _supplemental_provider_models_and_endpoints(
                 continue
             embedding = raw_model.get("model_type") == "embedding"
             decision = raw_model.get("model_type") == "decision"
+            drex = provider_slug == "deepinfra" and model_id in DREX_DECISIONS and model_id == upstream_id
+            if (model_id in DREX_DECISIONS or upstream_id in DREX_DECISIONS) and not (decision and drex):
+                continue
             if model_id == "google/gemini-decision-1" and not (decision and provider_slug == "google-ai-studio"):
                 continue
             # Clef's hosted decision protocol is not chat. A generic /models
@@ -1347,6 +1354,7 @@ def _supplemental_provider_models_and_endpoints(
                     or (provider_slug == "regolo" and model_id == "cloudflare/clef-flash" and upstream_id == "clef-flash")
                     or (provider_slug == "google-ai-studio" and model_id == "google/gemini-decision-1" and upstream_id == "gemini-decision-1")
                     or (provider_slug == "baseten" and baseten_systemone_model_reviewed(model_id, upstream_id))
+                    or drex
                 )
                 or not decision_manifest_price_is_valid(raw_model)
             ):
@@ -1573,7 +1581,7 @@ def _supplemental_provider_models_and_endpoints(
                     catalog_valid_until=catalog_valid_until,
                     output_token_price_per_m_by_resolution=resolution_prices,
                 )
-            if provider.supports_byok and model_id != "google/gemini-decision-1":
+            if provider.supports_byok and model_id != "google/gemini-decision-1" and not drex:
                 byok_id = f"{model_id}@{provider_slug}/byok"
                 endpoints[byok_id] = ModelEndpoint(
                     id=byok_id,

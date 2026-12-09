@@ -297,6 +297,7 @@ BASETEN_SYSTEMONE_MODEL_IDS: frozenset[str] = frozenset({
 # to a fleet before it can serve these. Older gateways send hosted decisions to
 # /evaluate, which Baseten does not serve.
 BASETEN_SYSTEMONE_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+DREX_DECISIONS = frozenset({"nace-ai/drex-max", "nace-ai/drex-max-finance"})
 COHERE_COMMAND_NATIVE = frozenset({"command-r7b-12-2024", "command-r-08-2024", "command-r-plus-08-2024"})
 # QCP #1044 runs these exact new or repaired native routes on GCP only.
 QCP_1044_GCP_ROUTES = frozenset({
@@ -331,6 +332,8 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
 # Regolo's decision adapter also requires a cloud-local credential. The Azure
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
+    **{("deepinfra", mid): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+       for mid in DREX_DECISIONS},
     ("grok", "x-ai/grok-imagine-image-2.0"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     **{("alibaba", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in ("qwen/qwen-image-3", "qwen/qwen-image-3-pro", "qwen/qwen-image-2.1-pro")},
