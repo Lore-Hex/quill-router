@@ -33,6 +33,7 @@ SOURCES = {
 SNAPSHOT = Path(__file__).resolve().parents[2] / "src/trusted_router/data/speech_pricing.json"
 GEMINI_URL = "https://ai.google.dev/gemini-api/docs/pricing"
 ELEVENLABS_URL = "https://elevenlabs.io/pricing/api"
+MINIMAX_URL = "https://platform.minimax.io/docs/pricing/overview.md"
 MICROSOFT_URL = "https://microsoft.ai/news/our-first-streaming-transcription-model/"
 TINFOIL_URL = "https://inference.tinfoil.sh/v1/models"
 MISTRAL_MODELS_URL = "https://docs.mistral.ai/models"
@@ -96,6 +97,28 @@ def parse_tinfoil_request_prices(raw: str) -> dict[str, int]:
         prices[model] = int(micro)
     if set(prices) != set(names.values()):
         raise ValueError("Incomplete Tinfoil speech tariffs")
+    return prices
+
+
+def parse_minimax_prices(markdown: str) -> dict[str, int]:
+    wanted = {"speech-2.8-hd", "speech-2.8-turbo"}
+    prices: dict[str, int] = {}
+    for line in markdown.splitlines():
+        if not line.startswith("|") or not line.rstrip().endswith("|"):
+            continue
+        cells = [s.strip() for s in line.strip().strip("|").split("|")]
+        if len(cells) != 4 or cells[0] != "**T2A** (Sync)" or cells[1] not in wanted:
+            continue
+        model = "minimax/" + cells[1]
+        match = re.fullmatch(r"\\?\$(\d+(?:\.\d+)?)\s*/\s*M characters", cells[3])
+        if model in prices or not match:
+            raise ValueError(f"Ambiguous MiniMax sync speech character tariff: {model}")
+        micro = Decimal(match[1]) * 1_000_000
+        if micro <= 0 or micro != int(micro):
+            raise ValueError(f"Invalid MiniMax character tariff: {model}")
+        prices[model] = int(micro)
+    if len(prices) != len(wanted):
+        raise ValueError("Missing MiniMax sync speech tariffs")
     return prices
 
 
@@ -445,6 +468,7 @@ def _sources(today: date) -> list[tuple[str, Callable[[], Updates]]]:
         ("mistral", lambda: _mistral_source(today)),
         ("xai", lambda: _character_source("x-ai/grok-voice-tts-1.0")),
         ("elevenlabs", lambda: {"prices": parse_elevenlabs_prices(_fetch_text(ELEVENLABS_URL))}),
+        ("minimax", lambda: {"prices": parse_minimax_prices(_fetch_text(MINIMAX_URL))}),
         ("microsoft", lambda: {"prices": parse_microsoft_prices(_fetch_text(MICROSOFT_URL))}),
         ("gemini", lambda: {
             "token_prices": parse_gemini_token_prices(_fetch_text(GEMINI_URL), today=today),

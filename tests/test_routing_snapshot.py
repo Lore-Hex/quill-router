@@ -441,6 +441,8 @@ _MISTRAL_EXPLICIT_ORIGIN = {
 }
 
 _QCP_1044_NEW_EXPLICIT_ORIGIN = {
+    ("minimax", "minimax/speech-2.8-hd"),
+    ("minimax", "minimax/speech-2.8-turbo"),
     ("google-ai-studio", "google/gemini-decision-1"),
     ("bfl", "black-forest-labs/flux-3-image-klein"),
     ("alibaba", "qwen/qwen-image-3"),

@@ -11,6 +11,7 @@ from trusted_router.provider_contracts import (
     BEDROCK_RUNTIME_PROFILES,
     COHERE_COMMAND_NATIVE,
     DEEPINFRA_ADDITIONAL_AUDIO,
+    MINIMAX_SPEECH_28,
     MISTRAL_TYPED_MODELS,
     QCP_1044_GCP_ROUTES,
     QCP_1066_ASR_ROUTES,
@@ -64,6 +65,11 @@ _QUALIFIED_IMAGE_ORIGINS = {
 
 
 def _runtime_catalog_available(endpoint: ModelEndpoint, control_plane_region: str) -> bool:
+    if endpoint.model_id in MINIMAX_SPEECH_28 and (
+        endpoint.provider != "minimax" or endpoint.usage_type != "Credits"
+        or endpoint.upstream_id != endpoint.model_id.removeprefix("minimax/")
+    ):
+        return False
     if endpoint.provider == "alibaba" and endpoint.model_id in ALIBABA_IMAGES:
         if endpoint.usage_type != "Credits" or endpoint.upstream_id != ALIBABA_IMAGES[endpoint.model_id][0]:
             return False
@@ -122,7 +128,7 @@ def apply_gateway_admission_holds(
         alibaba_image = endpoint.provider == "alibaba" and endpoint.model_id in ALIBABA_IMAGES
         deepinfra_audio = endpoint.provider == "deepinfra" and endpoint.model_id in DEEPINFRA_ADDITIONAL_AUDIO
         runtime_unavailable = (
-            (endpoint.provider == "maple" or bedrock_runtime or google_decision or tinfoil_inkling or mistral_typed or gcp_native or alibaba_image or deepinfra_audio)
+            (endpoint.provider == "maple" or bedrock_runtime or google_decision or tinfoil_inkling or mistral_typed or gcp_native or alibaba_image or deepinfra_audio or endpoint.model_id in MINIMAX_SPEECH_28)
             and not _runtime_catalog_available(endpoint, region)
         )
         mantle_unavailable = endpoint.provider == "amazon-bedrock" and not bedrock_runtime and legacy_bedrock_unavailable
