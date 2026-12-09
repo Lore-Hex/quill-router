@@ -3,7 +3,7 @@ const { expect, test } = require("@playwright/test");
 test("models explorer prioritizes frontier models and searches immediately", async ({ page }) => {
   await page.goto("/models");
 
-  const search = page.getByRole("searchbox", { name: "Search models" });
+  const search = page.locator(".trnav").getByRole("searchbox", { name: "Search models" });
   await expect(search).toBeVisible();
   const visibleCards = page.locator("[data-model-card]:visible");
   await expect(visibleCards.first()).toHaveAttribute("data-model-id", "z-ai/glm-5.3-flash");
@@ -89,9 +89,21 @@ for (const width of [1440, 390, 320]) {
   test(`catalog uses one sticky search with shortcuts and URL state at ${width}px`, async ({ page }, testInfo) => {
     await page.setViewportSize({ width, height: 844 });
     await page.goto("/models?q=kimi&sort=name");
-    const search = page.getByRole("searchbox", { name: "Search models" });
-    await expect(page.getByRole("searchbox")).toHaveCount(1);
+    // The sticky header always has the search box; desktop also shows one beside the filters with the same text.
+    const search = page.locator(".trnav").getByRole("searchbox", { name: "Search models" });
+    const filterSearch = page.locator(".models-search-box input");
+    await expect(page.locator(".trnav").getByRole("searchbox")).toHaveCount(1);
     await expect(search).toHaveValue("kimi");
+    if (width >= 1120) {
+      await expect(filterSearch).toBeVisible();
+      await expect(filterSearch).toHaveValue("kimi");
+      await filterSearch.fill("kimi k3");
+      await expect(search).toHaveValue("kimi k3");
+      await search.fill("kimi");
+      await expect(filterSearch).toHaveValue("kimi");
+    } else {
+      await expect(filterSearch).toBeHidden();
+    }
     await expect(page.locator("[data-model-sort]")).toHaveValue("name");
     await expect(page.locator("#model-search")).toHaveCount(0);
     for (const shortcut of ["Control+k", "Meta+k"]) {

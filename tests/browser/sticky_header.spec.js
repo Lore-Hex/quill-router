@@ -18,26 +18,20 @@ for (const width of [1440, 1280, 881, 880, 601, 600, 390, 320]) {
       const mark = page.locator(".trnav .brand-mark");
       await expect(mark).toHaveCSS("width", "27px");
       await expect(mark).toHaveCSS("height", "27px");
+      const search = await page.locator(".trnav .search").boundingBox();
       expect(brand.y).toBeGreaterThanOrEqual(header.y);
       expect(brand.y + brand.height).toBeLessThanOrEqual(header.y + header.height);
-      // On desktop /models searches beside its filters instead, so its header has no search box.
-      const pageSearch = path === "/models" && width >= 1120;
-      if (pageSearch) {
-        await expect(page.locator(".trnav .search")).toBeHidden();
-      } else {
-        // Every other page, and /models on smaller screens, keeps the search box in the header row beside the brand.
-        const search = await page.locator(".trnav .search").boundingBox();
-        expect(search.x).toBeGreaterThan(brand.x + brand.width);
-        expect(Math.abs(brand.y + brand.height / 2 - search.y - search.height / 2)).toBeLessThan(1);
-      }
+      // Every page, /models included, keeps the search box in the header row beside the brand.
+      expect(search.x).toBeGreaterThan(brand.x + brand.width);
+      expect(Math.abs(brand.y + brand.height / 2 - search.y - search.height / 2)).toBeLessThan(1);
       await page.screenshot({ path: testInfo.outputPath(`${path.slice(1) || "homepage"}.png`) });
       // A real click also checks that other positioned controls do not intercept the CTA.
       await page.locator(".trnav .signin").click();
       await expect(page.locator("#signinModal")).toBeVisible();
       await page.keyboard.press("Escape");
       if (path === "/models") {
-        const input = page.getByRole("searchbox", { name: "Search models" });
-        await expect(input).toHaveAttribute("placeholder", pageSearch ? "Name, family or provider" : width <= 360 ? "Models" : "Search models");
+        const input = page.locator(".trnav").getByRole("searchbox", { name: "Search models" });
+        await expect(input).toHaveAttribute("placeholder", width <= 360 ? "Models" : "Search models");
         await input.fill("kimi");
         await expect(input).toBeFocused();
         await expect(page.locator("#model-search")).toHaveCount(0);

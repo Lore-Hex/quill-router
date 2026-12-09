@@ -13,8 +13,8 @@
   }
 
   const results = explorer.querySelector("[data-model-results]");
-  // Two search boxes: beside the filters on desktop, in the sticky header on smaller screens.
-  // CSS shows one at a time; both hold the same text, and `search` is the one read.
+  // Two search boxes: the sticky header's, and on desktop one beside the filters. Both hold the same text;
+  // `search` is the one read.
   const searchBoxes = [...document.querySelectorAll("[data-model-search]")];
   const search = searchBoxes[0];
   const setSearch = (value) => searchBoxes.forEach((box) => { box.value = value; });

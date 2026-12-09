@@ -371,9 +371,8 @@ html:has(.tbar--catalog){scroll-padding-top:0}
 @media (prefers-reduced-motion:reduce){.models-filter-sheet[data-open],.models-sheet-dim:not([hidden]){animation:none}}
 /* Phones: each label sits above its definition so the text keeps the full width. */
 @media (max-width:600px){.models-dev-notes .catalog-privacy-legend{grid-template-columns:minmax(0,1fr);gap:0}.models-dev-notes .catalog-privacy-legend dd{margin-bottom:8px}}
-/* One search box at a time: beside the filters on desktop (as in the design), in the sticky header on smaller screens,
-   where the filter row has no room for it. */
-@media (min-width:1120px){.trnav .tbar--catalog .search{display:none}}
+/* The sticky header always has the search box. Desktop also shows one beside the filters, as in the design;
+   below 1120px the filter row has no room for it. Both boxes hold the same text. */
 /* Wide screens: search and every filter on one row; the boxes narrow a little before anything wraps. */
 @media (min-width:901px){
   .models-filters{flex-wrap:nowrap}
