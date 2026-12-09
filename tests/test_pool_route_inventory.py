@@ -7,7 +7,7 @@ import inspect
 import pytest
 from fastapi import FastAPI
 
-from tests.route_inventory import effective_routes, route_methods, route_paths
+from tests.route_inventory import effective_routes, route_methods
 from tests.test_service_surface_routing import (
     URL_MAP,
     _concrete,
@@ -16,6 +16,13 @@ from tests.test_service_surface_routing import (
 )
 from trusted_router.config import Settings
 from trusted_router.main import create_app
+
+EXPECTED_API_POOL_ROUTE_METHODS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("/pool/orders", "GET"),
+        ("/v1/pool/orders", "GET"),
+    }
+)
 
 EXPECTED_CONSOLE_POOL_ROUTE_METHODS: frozenset[tuple[str, str]] = frozenset(
     {
@@ -46,6 +53,9 @@ EXPECTED_PUBLIC_POOL_ROUTE_METHODS: frozenset[tuple[str, str]] = frozenset(
     }
 )
 
+EXPECTED_API_POOL_PATHS: frozenset[str] = frozenset(
+    path for path, _ in EXPECTED_API_POOL_ROUTE_METHODS
+)
 EXPECTED_CONSOLE_POOL_PATHS: frozenset[str] = frozenset(
     path for path, _ in EXPECTED_CONSOLE_POOL_ROUTE_METHODS
 )
@@ -106,15 +116,19 @@ def _assert_sync_pool_handlers(
 
 
 @pytest.mark.parametrize("surface", ALL_SURFACES)
-def test_both_switches_off_mount_no_pool_routes_on_any_surface(surface: str) -> None:
+def test_both_switches_off_mount_only_api_routes_on_control_surfaces(surface: str) -> None:
+    """With both switches off, mount only the two Pool orders API routes on control and combined surfaces."""
     app_off = _build_app(surface, auction_enabled=False, auction_docs_enabled=False)
-    paths_off = route_paths(app_off)
     methods_off = route_methods(app_off)
+    expected_api = (
+        EXPECTED_API_POOL_ROUTE_METHODS if surface in CONSOLE_SURFACES else frozenset()
+    )
 
-    assert not any("pool" in path.lower() for path in paths_off)
-    assert not any(_is_pool_path(path) for path in paths_off)
+    pool_methods = {(path, method) for path, method in methods_off if _is_pool_path(path)}
+    assert pool_methods == expected_api
     assert methods_off.isdisjoint(EXPECTED_CONSOLE_POOL_ROUTE_METHODS)
     assert methods_off.isdisjoint(EXPECTED_PUBLIC_POOL_ROUTE_METHODS)
+    _assert_sync_pool_handlers(app_off, expected_api)
 
 
 @pytest.mark.parametrize("surface", ALL_SURFACES)
@@ -124,17 +138,20 @@ def test_docs_switch_only_mounts_public_pool_docs_on_public_surfaces(surface: st
 
     methods_off = route_methods(app_off)
     methods_docs = route_methods(app_docs)
-    expected = (
+    expected_added = (
         EXPECTED_PUBLIC_POOL_ROUTE_METHODS
         if surface in PUBLIC_SURFACES
         else frozenset()
     )
+    expected_total = expected_added | (
+        EXPECTED_API_POOL_ROUTE_METHODS if surface in CONSOLE_SURFACES else frozenset()
+    )
 
     assert methods_docs.isdisjoint(EXPECTED_CONSOLE_POOL_ROUTE_METHODS)
-    assert methods_docs - methods_off == expected
+    assert methods_docs - methods_off == expected_added
     pool_methods = {(path, method) for path, method in methods_docs if _is_pool_path(path)}
-    assert pool_methods == expected
-    _assert_sync_pool_handlers(app_docs, expected)
+    assert pool_methods == expected_total
+    _assert_sync_pool_handlers(app_docs, expected_total)
 
 
 @pytest.mark.parametrize("surface", ALL_SURFACES)
@@ -144,15 +161,18 @@ def test_auction_enabled_mounts_exact_pool_routes_per_surface(surface: str) -> N
 
     methods_off = route_methods(app_off)
     methods_on = route_methods(app_on)
-    expected: frozenset[tuple[str, str]] = (
+    expected_added: frozenset[tuple[str, str]] = (
         (EXPECTED_CONSOLE_POOL_ROUTE_METHODS if surface in CONSOLE_SURFACES else frozenset())
         | (EXPECTED_PUBLIC_POOL_ROUTE_METHODS if surface in PUBLIC_SURFACES else frozenset())
     )
+    expected_total = expected_added | (
+        EXPECTED_API_POOL_ROUTE_METHODS if surface in CONSOLE_SURFACES else frozenset()
+    )
 
-    assert methods_on - methods_off == expected
+    assert methods_on - methods_off == expected_added
     pool_methods = {(path, method) for path, method in methods_on if _is_pool_path(path)}
-    assert pool_methods == expected
-    _assert_sync_pool_handlers(app_on, expected)
+    assert pool_methods == expected_total
+    _assert_sync_pool_handlers(app_on, expected_total)
 
 
 def test_pool_paths_route_to_same_backend_as_console_and_provider() -> None:
@@ -165,7 +185,7 @@ def test_pool_paths_route_to_same_backend_as_console_and_provider() -> None:
     provider_backend = _emitted_backend(emitted, "/provider")
     assert console_backend == provider_backend
 
-    for path in sorted(EXPECTED_CONSOLE_POOL_PATHS):
+    for path in sorted(EXPECTED_CONSOLE_POOL_PATHS | EXPECTED_API_POOL_PATHS):
         concrete = _concrete(path)
         assert URL_MAP.route_surface(concrete) == console_surface, path
         assert _emitted_backend(emitted, concrete) == console_backend, path

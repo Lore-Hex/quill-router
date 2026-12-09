@@ -139,6 +139,16 @@ class Store(Protocol):
         """
         ...
     def close_user_account(self, user_id: str) -> User | None: ...
+    def set_user_blocked(
+        self, user_id: str, *, blocked: bool, operator_identity: str, reason: str
+    ) -> bool:
+        """Block a person's access or restore it, with an audit record.
+
+        Returns False if it already stood so. Raises ValueError
+        ``user_not_found`` or ``account_closed``, or for a blank operator or
+        reason. Sessions from before the block work again once it is lifted.
+        """
+        ...
     def set_user_identity_status(
         self,
         user_id: str,

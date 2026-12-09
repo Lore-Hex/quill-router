@@ -150,10 +150,40 @@
       "input_token_price_per_m": 600000,
       "output_token_price_per_m": 1800000,
       "cached_input_token_price_per_m": 18000
+    },
+    {
+      "display_name": "deepseek-v4.1-flash-abliterated",
+      "title": "deepseek-v4.1-flash-abliterated",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "coralbricks/deepseek-v4.1-flash-abliterated",
+      "upstream_id": "deepseek-v4.1-flash-abliterated",
+      "context_length": 1048576,
+      "supported_features": [
+        "streaming",
+        "prompt_caching",
+        "tools",
+        "reasoning",
+        "reasoning-effort"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 290000,
+      "output_token_price_per_m": 990000,
+      "cached_input_token_price_per_m": 29000
     }
   ],
   "source": "https://inference.coralbricks.ai/v1/models",
-  "generated_at": "2026-12-08T20:44:02Z",
+  "generated_at": "2026-12-09T07:28:46Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 5
+  "model_count": 6
 }

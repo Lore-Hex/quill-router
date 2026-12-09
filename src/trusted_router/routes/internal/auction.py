@@ -97,6 +97,7 @@ class _RegisterOrderBody(_Input):
     lifetime_seconds: int = Field(ge=60, le=2_678_400)
     on_deadline: Literal["spot", "cancel"]
     requests: list[_RequestPair] = Field(min_length=1, max_length=50_000)
+    instant: bool = False
 
 
 class _OrderKeyBody(_Input):
@@ -428,6 +429,7 @@ def register(router: APIRouter) -> None:
                 lifetime_seconds=body.lifetime_seconds,
                 on_deadline=body.on_deadline,
                 requests=request_pairs,
+                instant=body.instant,
             )
         order = result.order
         return {

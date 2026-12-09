@@ -7,11 +7,21 @@
       <h2>Orders</h2>
       <p>Newest orders first (20 per page) for {{ workspace.name }}.</p>
     </div>
+    <nav class="button-row" aria-label="Filter orders">
+      <a class="btn{{ ' primary' if not show_open else '' }}"{% if not show_open %} aria-current="page"{% endif %} href="/console/pool">All</a>
+      <a class="btn{{ ' primary' if show_open else '' }}"{% if show_open %} aria-current="page"{% endif %} href="/console/pool?show=open">Open</a>
+    </nav>
   </div>
   <div class="panel-body">
     {% if not orders %}
       {% if newest_href %}
-      <p class="empty">No older Pool orders for this workspace.</p>
+        {% if show_open %}
+        <p class="empty">No older open Pool orders for this workspace.</p>
+        {% else %}
+        <p class="empty">No older Pool orders for this workspace.</p>
+        {% endif %}
+      {% elif show_open %}
+      <p class="empty">No open orders.</p>
       {% else %}
       <p class="empty">No Pool orders for this workspace yet. Place batch orders through the API; see <code class="mono">/docs/pool</code> for instructions.</p>
       {% endif %}

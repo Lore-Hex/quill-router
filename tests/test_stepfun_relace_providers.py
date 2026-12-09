@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import httpx
 import pytest
 
 from scripts.pricing import refresh
@@ -68,6 +69,107 @@ def test_relace_pricing_parser_is_allowlisted_and_exact() -> None:
     assert deepseek.completion_micro_per_m == 280_000
     assert deepseek.tiers[0].prompt_cached_micro_per_m == 28_000
     assert rows["moonshotai/kimi-k3"]["context_length"] == 1_000_000
+
+
+def _native_relace(model: str) -> dict:
+    return {
+        "id": model,
+        "owned_by": "relace",
+        "name": model,
+        "input_modalities": [
+            {
+                "type": "text",
+                "pricing": [{"type": "prompt", "unit": "token", "cost_usd": "0.0000008"}],
+                "supported_inputs": {"max_context_length": {"unit": "token", "value": 256000}},
+            }
+        ],
+        "output_modalities": [
+            {
+                "type": "text",
+                "pricing": [{"type": "completion", "unit": "token", "cost_usd": "0.0000012"}],
+                "max_length": {"unit": "token", "value": 128000},
+                "supported_parameters": {"tools": {}},
+            }
+        ],
+    }
+
+
+def test_relace_native_rates_are_per_token_and_missing_cache_is_not_free():
+    p, rows = relace._specialized_catalog(
+        {
+            "data": [
+                _native_relace("relace-apply-3"),
+                _native_relace("relace-search"),
+                {"id": "other"},
+            ]
+        }
+    )
+    assert set(rows) == {"relace/relace-apply-3", "relace/relace-search"}
+    price = p["relace/relace-apply-3"]
+    assert (price.prompt_micro_per_m, price.completion_micro_per_m) == (800000, 1200000)
+    assert price.tiers[0].prompt_cached_micro_per_m is None
+    assert rows["relace/relace-apply-3"]["supported_features"] == ["chat"]
+    assert rows["relace/relace-search"]["supported_features"] == ["chat", "tools"]
+    assert rows["relace/relace-search"]["max_output_tokens"] == 128000
+
+
+@pytest.mark.parametrize(
+    "invalid", ["provider", "duplicate", "missing", "unit", "zero", "cache", "context", "no_tools"]
+)
+def test_relace_native_rates_fail_closed(invalid):
+    row = _native_relace("relace-search")
+    entries = [row]
+    rate = row["output_modalities"][0]["pricing"][0]
+    if invalid == "provider":
+        row["owned_by"] = "other"
+    if invalid == "duplicate":
+        entries.append(row)
+    if invalid == "missing":
+        row["output_modalities"][0]["pricing"] = []
+    if invalid == "unit":
+        rate["unit"] = "million_tokens"
+    if invalid == "zero":
+        rate["cost_usd"] = "0"
+    if invalid == "cache":
+        row["input_modalities"][0]["pricing"].append({"type": "cache"})
+    if invalid == "context":
+        row["output_modalities"][0]["max_length"]["value"] = 256001
+    if invalid == "no_tools":
+        row["output_modalities"][0]["supported_parameters"] = {}
+    with pytest.raises(ValueError):
+        relace._specialized_catalog({"data": entries})
+
+
+@pytest.mark.parametrize("native", ["relace-apply-3", "relace-search"])
+@pytest.mark.parametrize("bad", [None, "model", "empty", "usage"])
+def test_relace_specialized_probe_requires_the_promised_output(monkeypatch, native, bad):
+    def post(url, **kw):
+        assert (
+            url == "https://models.relace.ai/v1/chat/completions" and kw["json"]["model"] == native
+        )
+        assert kw["follow_redirects"] is False
+        msg = (
+            {"content": "def color(): return 'blue'"}
+            if native == "relace-apply-3"
+            else {
+                "tool_calls": [
+                    {"function": {"name": "report_back", "arguments": '{"path":"colors.py"}'}}
+                ]
+            }
+        )
+        d = {
+            "model": "other" if bad == "model" else native,
+            "choices": [{"message": {} if bad == "empty" else msg}],
+            "usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 3,
+                "total_tokens": 14 if bad == "usage" else 13,
+            },
+        }
+        return httpx.Response(200, json=d, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(relace.httpx, "post", post)
+    assert relace._specialized_canary("synthetic", native) is (bad is None)
 
 
 def test_stepfun_and_relace_are_fully_wired_provider_direct_routes() -> None:

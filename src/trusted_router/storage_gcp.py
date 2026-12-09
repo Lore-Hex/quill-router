@@ -269,6 +269,7 @@ from trusted_router.storage_pool_book_marks import (
     pool_book_mark_body,
     pool_rounds_pause_body,
 )
+from trusted_router.storage_user_access import apply_user_block
 from trusted_router.trust_ownership import (
     TRUST_OWNER_MUTATION_BUDGET,
     TRUST_REPLICATED_COLUMN_COUNT,
@@ -412,7 +413,7 @@ _SESSION_AUTH_CONTEXT_SQL = """
 
 _API_KEY_AUTH_CONTEXT_SQL = """
     /* api_key_auth_context */
-    SELECT key_record.body, workspace_record.body
+    SELECT key_record.body, workspace_record.body, creator_record.body
     FROM tr_entities AS lookup_record
     JOIN tr_entities AS key_record
       ON key_record.kind='api_key'
@@ -420,6 +421,9 @@ _API_KEY_AUTH_CONTEXT_SQL = """
     LEFT JOIN tr_entities AS workspace_record
       ON workspace_record.kind='workspace'
      AND workspace_record.id=JSON_VALUE(key_record.body, '$.workspace_id')
+    LEFT JOIN tr_entities AS creator_record
+      ON creator_record.kind='user'
+     AND creator_record.id=JSON_VALUE(key_record.body, '$.creator_user_id')
     WHERE lookup_record.kind='api_key_lookup'
       AND lookup_record.id=@lookup_hash
 """
@@ -2273,6 +2277,22 @@ class SpannerStore(OperationalAnalyticsReads):
         from trusted_router.storage_account_closure import close_spanner
         return close_spanner(self, user_id)
 
+    def set_user_blocked(
+        self, user_id: str, *, blocked: bool, operator_identity: str, reason: str
+    ) -> bool:
+        def txn(transaction: Any) -> bool:
+            return apply_user_block(
+                self._read_entity_tx(transaction, "user", user_id, User),
+                blocked=blocked,
+                operator_identity=operator_identity,
+                reason=reason,
+                write=lambda kind, key, value: self._write_entity_tx(
+                    transaction, kind, key, value
+                ),
+            )
+
+        return self._run_in_transaction(txn)
+
     def find_user_by_email(self, email: str) -> User | None:
         record = self._read_entity("email_user", _normalize_email(email), dict)
         if not record:
@@ -2995,7 +3015,7 @@ class SpannerStore(OperationalAnalyticsReads):
         )
 
     def api_key_auth_context(self, raw_key: str) -> ApiKeyAuthContext | None:
-        """Resolve and verify an API key with its workspace in one strong RPC."""
+        """Resolve and verify an API key with its workspace and creator in one strong RPC."""
         lookup_hash = lookup_hash_api_key(raw_key)
         with self._database.snapshot() as snapshot:
             rows = list(
@@ -3013,7 +3033,12 @@ class SpannerStore(OperationalAnalyticsReads):
         workspace = _auth_record(str(rows[0][1]), Workspace) if rows[0][1] is not None else None
         if workspace is not None and workspace.deleted:
             workspace = None
-        return ApiKeyAuthContext(api_key=api_key, workspace=workspace)
+        creator = _auth_record(str(rows[0][2]), User) if rows[0][2] is not None else None
+        return ApiKeyAuthContext(
+            api_key=api_key,
+            workspace=workspace,
+            creator_disabled=creator is not None and creator.disabled,
+        )
 
     def list_keys(self, workspace_id: str) -> list[ApiKey]:
         return self.api_keys.list_for_workspace(workspace_id)

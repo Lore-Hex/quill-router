@@ -37,10 +37,10 @@
   },
   "alibaba": {
     "card_version": 2,
-    "model_count": 43,
+    "model_count": 46,
     "name": "Alibaba Cloud Model Studio",
     "privacy": "Policy documented",
-    "route_count": 43,
+    "route_count": 46,
     "route_mode": "Prepaid",
     "slug": "alibaba"
   },
@@ -64,10 +64,10 @@
   },
   "arcee": {
     "card_version": 2,
-    "model_count": 6,
+    "model_count": 5,
     "name": "Arcee AI",
     "privacy": "Policy documented",
-    "route_count": 6,
+    "route_count": 5,
     "route_mode": "Prepaid",
     "slug": "arcee"
   },
@@ -181,10 +181,10 @@
   },
   "coralbricks": {
     "card_version": 2,
-    "model_count": 4,
+    "model_count": 5,
     "name": "CoralBricks",
     "privacy": "TR-funded ZDR",
-    "route_count": 4,
+    "route_count": 5,
     "route_mode": "Prepaid",
     "slug": "coralbricks"
   },
@@ -244,10 +244,10 @@
   },
   "deepinfra": {
     "card_version": 2,
-    "model_count": 98,
+    "model_count": 102,
     "name": "DeepInfra",
     "privacy": "Policy documented",
-    "route_count": 190,
+    "route_count": 194,
     "route_mode": "Prepaid + BYOK",
     "slug": "deepinfra"
   },
@@ -269,12 +269,21 @@
     "route_mode": "Prepaid + BYOK",
     "slug": "digitalocean"
   },
+  "doubleword": {
+    "card_version": 2,
+    "model_count": 1,
+    "name": "Doubleword",
+    "privacy": "TR-funded ZDR",
+    "route_count": 1,
+    "route_mode": "Prepaid",
+    "slug": "doubleword"
+  },
   "elevenlabs": {
     "card_version": 2,
-    "model_count": 4,
+    "model_count": 8,
     "name": "ElevenLabs",
     "privacy": "Policy documented",
-    "route_count": 4,
+    "route_count": 8,
     "route_mode": "Prepaid",
     "slug": "elevenlabs"
   },
@@ -298,10 +307,10 @@
   },
   "featherless": {
     "card_version": 2,
-    "model_count": 142,
+    "model_count": 146,
     "name": "Featherless AI",
     "privacy": "Zero retention",
-    "route_count": 142,
+    "route_count": 146,
     "route_mode": "Prepaid",
     "slug": "featherless"
   },
@@ -334,10 +343,10 @@
   },
   "gmi": {
     "card_version": 2,
-    "model_count": 44,
+    "model_count": 46,
     "name": "GMI Cloud",
     "privacy": "Policy documented",
-    "route_count": 51,
+    "route_count": 53,
     "route_mode": "Prepaid + BYOK",
     "slug": "gmi"
   },
@@ -370,10 +379,10 @@
   },
   "grok": {
     "card_version": 2,
-    "model_count": 7,
+    "model_count": 8,
     "name": "xAI Grok",
     "privacy": "TR-funded ZDR",
-    "route_count": 13,
+    "route_count": 14,
     "route_mode": "Prepaid + BYOK",
     "slug": "grok"
   },
@@ -514,10 +523,10 @@
   },
   "makora": {
     "card_version": 2,
-    "model_count": 10,
+    "model_count": 9,
     "name": "Makora",
     "privacy": "Policy documented",
-    "route_count": 19,
+    "route_count": 18,
     "route_mode": "Prepaid + BYOK",
     "slug": "makora"
   },
@@ -667,10 +676,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 11,
+    "model_count": 10,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 11,
+    "route_count": 10,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -784,19 +793,19 @@
   },
   "reka": {
     "card_version": 2,
-    "model_count": 1,
+    "model_count": 2,
     "name": "Reka AI",
     "privacy": "Policy documented",
-    "route_count": 1,
+    "route_count": 2,
     "route_mode": "Prepaid",
     "slug": "reka"
   },
   "relace": {
     "card_version": 2,
-    "model_count": 2,
+    "model_count": 4,
     "name": "Relace",
     "privacy": "Policy documented",
-    "route_count": 2,
+    "route_count": 4,
     "route_mode": "Prepaid",
     "slug": "relace"
   },
@@ -820,10 +829,10 @@
   },
   "sail-research": {
     "card_version": 2,
-    "model_count": 7,
+    "model_count": 8,
     "name": "Sail Research",
     "privacy": "Zero retention",
-    "route_count": 7,
+    "route_count": 8,
     "route_mode": "Prepaid",
     "slug": "sail-research"
   },
@@ -928,10 +937,10 @@
   },
   "tinfoil": {
     "card_version": 2,
-    "model_count": 14,
+    "model_count": 13,
     "name": "Tinfoil",
     "privacy": "Verified",
-    "route_count": 23,
+    "route_count": 22,
     "route_mode": "Prepaid + BYOK",
     "slug": "tinfoil"
   },

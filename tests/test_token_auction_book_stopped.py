@@ -304,6 +304,7 @@ def _seed_claimed_grant(
         "record_hold_result",
         "cancel_order",
         "run_round",
+        "fill_instant",
         "claim_grants",
         "renew_lease",
         "settle_grant",
@@ -489,6 +490,36 @@ def test_stopped_book_refuses_method(env: BookEnv, method_name: str) -> None:
             return book.run_round("advanced")
 
         def check_success(result: Any) -> None:
+            assert len(result.grants) == 1
+
+    elif method_name == "fill_instant":
+        book.place_offer(
+            offer_id="off-1",
+            grade="advanced",
+            owner="seller-1",
+            provider="prov-1",
+            model="m/1",
+            max_concurrency=4,
+            limit_price=40_000_000,
+        )
+        book.resume_offer("off-1")
+        book.place_order(
+            order_id="ord-1",
+            grade="advanced",
+            owner="buyer-1",
+            batch_id="batch-1",
+            limit_price=50_000_000,
+            quantity=2,
+            hold_microdollars=1_000_000,
+            lifetime_seconds=60,
+        )
+        book.record_hold_result("ord-1", refused=False)
+
+        def call() -> Any:
+            return book.fill_instant("ord-1")
+
+        def check_success(result: Any) -> None:
+            assert result.ran is True
             assert len(result.grants) == 1
 
     elif method_name == "claim_grants":
