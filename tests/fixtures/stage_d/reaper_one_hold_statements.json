@@ -5,7 +5,7 @@
  ],
  [
   "snapshot.execute_sql",
-  "SELECT reservation_id, authorization_id, credit_reserved_micro, key_reserved_micro FROM tr_reservation WHERE settled=false AND expires_at < @now AND NOT EXISTS (SELECT 1 FROM tr_settle_outbox o WHERE o.authorization_id = tr_reservation.authorization_id AND o.status IN ('pending', 'dead')) LIMIT @limit"
+  "SELECT reservation_id, authorization_id, credit_reserved_micro, key_reserved_micro FROM tr_reservation WHERE settled=false AND expires_at < @now AND NOT EXISTS (SELECT 1 FROM tr_settle_outbox o WHERE o.authorization_id = tr_reservation.authorization_id AND o.status IN ('pending', 'dead')) ORDER BY expires_at, reservation_id LIMIT @limit"
  ],
  [
   "transaction.execute_sql",
