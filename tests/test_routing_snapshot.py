@@ -443,6 +443,7 @@ _MISTRAL_EXPLICIT_ORIGIN = {
 _QCP_1044_NEW_EXPLICIT_ORIGIN = {
     ("grok", "x-ai/grok-imagine-image-2.0"),
     ("bfl", "black-forest-labs/flux-3-image-klein"),
+    ("tencent", "tencent/hy-image-v3.5-preview"),
     ("alibaba", "qwen/qwen-image-3"),
     ("alibaba", "qwen/qwen-image-3-pro"),
     ("alibaba", "qwen/qwen-image-2.1-pro"),

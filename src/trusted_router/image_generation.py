@@ -14,6 +14,10 @@ from typing import Final
 from trusted_router.pricing import customer_fixed_price_microdollars
 
 XAI_IMAGINE_2: Final = "x-ai/grok-imagine-image-2.0"
+HY_IMAGE_NATIVE: Final = "hy-image-v3.5-preview"
+HY_IMAGE: Final = f"tencent/{HY_IMAGE_NATIVE}"
+# Tencent international image table: 15,000 tokens at $1.60/M, 1K only.
+HY_IMAGE_PRICES: Final = {"1k": 24_000}
 # Variants implemented by the enclave. xAI's 1.5K and image-edit tariffs
 # are deliberately not advertised until both request validation and billing support them.
 XAI_IMAGE_PRICES: Final = {"low_1k": 40_000, "low_2k": 60_000, "medium_1k": 60_000, "medium_2k": 80_000}
@@ -27,6 +31,7 @@ ALIBABA_IMAGES: Final = {
 
 IMAGE_MODEL_IDS: Final[tuple[str, ...]] = (
     *ALIBABA_IMAGES,
+    HY_IMAGE,
     XAI_IMAGINE_2,
     "openai/gpt-image-2.5-flare",
     "openai/gpt-image-2.5-sunburst",
@@ -71,6 +76,7 @@ GEMINI_IMAGE_MODEL_IDS: Final[frozenset[str]] = frozenset(
 
 FIXED_IMAGE_PRICES_MICRODOLLARS: Final[dict[str, dict[str, int]]] = {
     XAI_IMAGINE_2: XAI_IMAGE_PRICES,
+    HY_IMAGE: HY_IMAGE_PRICES,
     **{model: {"1k": price} for model, (_, price) in ALIBABA_IMAGES.items()},
     "recraft/recraftv4_1_pro": {"2k": 210_000},
     "recraft/recraftv4_1_utility_pro": {"2k": 210_000},

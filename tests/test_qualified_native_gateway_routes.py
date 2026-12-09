@@ -7,6 +7,7 @@ from trusted_router.provider_contracts import provider_model_available_from_gate
 
 
 @pytest.mark.parametrize("provider,model", [
+    ("tencent", "tencent/hy-image-v3.5-preview"),
     ("alibaba", "qwen/qwen-image-3"),
     ("alibaba", "qwen/qwen-image-3-pro"),
     ("alibaba", "qwen/qwen-image-2.1-pro"),
@@ -32,6 +33,8 @@ def test_exact_native_routes_require_a_qualified_gateway(monkeypatch, provider, 
     monkeypatch.delenv("TR_PRIMARY_REGION", raising=False)
     monkeypatch.setenv("TR_SERVING_REGION", region)
     overrides = {"upstream_id": ALIBABA_IMAGES[model][0]} if provider == "alibaba" else {}
+    if provider == "tencent":
+        overrides["upstream_id"] = "hy-image-v3.5-preview"
     ep = serve_on_fixture_route(monkeypatch, model, provider, author=model.split("/", 1)[0], **overrides)
     endpoints = {ep.id: ep}
     apply_gateway_admission_holds({}, endpoints)

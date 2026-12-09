@@ -6,7 +6,7 @@ import os
 from dataclasses import replace
 
 from trusted_router.catalog_data import Model, ModelEndpoint
-from trusted_router.image_generation import ALIBABA_IMAGES, XAI_IMAGINE_2
+from trusted_router.image_generation import ALIBABA_IMAGES, HY_IMAGE, HY_IMAGE_NATIVE, XAI_IMAGINE_2
 from trusted_router.provider_contracts import (
     BEDROCK_RUNTIME_PROFILES,
     COHERE_COMMAND_NATIVE,
@@ -52,6 +52,10 @@ def unavailable_gateway_routes() -> frozenset[tuple[str, str]]:
 
 
 def _runtime_catalog_available(endpoint: ModelEndpoint, control_plane_region: str) -> bool:
+    if endpoint.model_id == HY_IMAGE and (
+        endpoint.provider != "tencent" or endpoint.usage_type != "Credits" or endpoint.upstream_id != HY_IMAGE_NATIVE
+    ):
+        return False
     if endpoint.provider == "grok" and endpoint.model_id == XAI_IMAGINE_2:
         if endpoint.usage_type != "Credits" or endpoint.upstream_id != "grok-imagine-image-2.0":
             return False
@@ -109,7 +113,8 @@ def apply_gateway_admission_holds(
         xai_image = (endpoint.provider, endpoint.model_id) == ("grok", XAI_IMAGINE_2)
         alibaba_image = endpoint.provider == "alibaba" and endpoint.model_id in ALIBABA_IMAGES
         runtime_unavailable = (
-            (endpoint.provider == "maple" or bedrock_runtime or google_decision or tinfoil_inkling or mistral_typed or gcp_1044 or alibaba_image or xai_image)
+            (endpoint.provider == "maple" or bedrock_runtime or google_decision or tinfoil_inkling or mistral_typed
+             or gcp_1044 or alibaba_image or xai_image or endpoint.model_id == HY_IMAGE)
             and not _runtime_catalog_available(endpoint, region)
         )
         mantle_unavailable = endpoint.provider == "amazon-bedrock" and not bedrock_runtime and legacy_bedrock_unavailable
