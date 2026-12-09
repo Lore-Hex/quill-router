@@ -413,8 +413,9 @@ func (p *Pending) readStaged(ctx context.Context, winners []winnerWork) (bool, e
 	return true, nil
 }
 
-// bootOf is the boot binding a full record states (§4.9): a gateway's, an
-// owner's reap's and an auditor's reap's each carry it, as "boot".
+// bootOf is the boot binding a full record or a refund's money fields state
+// (§4.9): a gateway's, an owner's reap's and an auditor's reap's record, and
+// the control plane's and the edge's refunds, each carry it, as "boot".
 func bootOf(body []byte) []byte {
 	var full struct {
 		Boot []byte `json:"boot"`
@@ -428,7 +429,8 @@ func bootOf(body []byte) []byte {
 // Do does a pack's work, and reports whether the pack is done. A settle's or
 // a reap's staged full record is read first, for its records and its boot
 // binding, which a refund's or a release's work carries itself: the pack's
-// in as few reads as readBatch allows. Then every
+// in as few reads as readBatch allows. A winner with no boot binding is told
+// and has its records written without one. Then every
 // outcome is published, so a record written can be rebuilt from the topic's
 // export once the pack is gone; once every one is acknowledged the records
 // are written, in batches; once every one is written the pack is marked
@@ -455,8 +457,10 @@ func (p *Pending) Do(ctx context.Context, ref store.LeaseRef, pack store.Pack) (
 	}
 	for _, w := range winners {
 		if len(w.boot) == 0 {
+			// No record will state one later, so waiting would hold up the
+			// pack's other winners and keep the lease from retiring for
+			// good. Its records state none, which no boot matches.
 			p.cfg.Alert(w.AuthorizationID, AlertNoBootBinding)
-			return false, errors.New("auditor: a winner with no boot binding")
 		}
 	}
 	waits := make([]Waiter, len(winners))

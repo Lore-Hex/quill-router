@@ -374,6 +374,7 @@ CREATE TABLE tr_lease_record (
   -- NULL when the cost is not known; never zero in its place.
   cost INT64,
   winner_digest BYTES(32),
+  -- NULL or empty when no record stated one: it matches no boot.
   boot_binding BYTES(MAX),
   body BYTES(MAX) NOT NULL,
   CONSTRAINT tr_lease_record_kind CHECK (kind IN ('generation', 'activity', 'disposition')),
