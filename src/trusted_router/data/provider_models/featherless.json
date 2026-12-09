@@ -594,7 +594,7 @@
       "input_token_price_per_m": 300000,
       "output_token_price_per_m": 1200000,
       "supported_features": [],
-      "routable_reason": "provider-canary-failed"
+      "routable_reason": "awaiting-canary"
     },
     {
       "display_name": "Qwen/Qwen3.5-27B",
@@ -4540,7 +4540,8 @@
       "title": "google/gemma-4-31B-it",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -4581,8 +4582,7 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 80000,
       "output_token_price_per_m": 400000
     },
@@ -5187,8 +5187,7 @@
       "context_length": 4096,
       "max_output_tokens": 4096,
       "supported_features": [],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 431200,
       "output_token_price_per_m": 1120000
     },
@@ -5293,7 +5292,7 @@
   ],
   "source": "https://api.featherless.ai/v1/models",
   "pricing_source": "https://featherless.ai/docs/request-pricing-and-credits",
-  "generated_at": "2026-12-09T07:28:46Z",
+  "generated_at": "2026-12-09T10:24:50Z",
   "price_scale": "microdollars_per_million",
   "model_count": 216
 }
