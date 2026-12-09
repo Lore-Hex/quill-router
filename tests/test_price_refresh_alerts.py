@@ -10,6 +10,7 @@ import urllib.request
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs
 
 import pytest
 import yaml
@@ -158,12 +159,15 @@ def observer(monkeypatch, emitted):
                 raise RuntimeError("GitHub monitoring API request failed")
             return None
         if path.startswith("actions/workflows/") and "status=completed" not in path:
-            wanted = path.split("&status=", 1)[1] if "&status=" in path else None
+            query = parse_qs(path.split("?", 1)[1])
+            wanted = query.get("status", [None])[0]
+            branch = query.get("branch", [None])[0]
             # "beyond_page" marks a run older than the 20 newest: only a
-            # status-filtered query returns it.
+            # status-filtered query returns it. "branch" defaults to main.
             return {"workflow_runs": [item for item in data.get("recent", [])
-                                      if (wanted is None and not item.get("beyond_page"))
-                                      or wanted == item["status"]]}
+                                      if branch in (None, item.get("branch", "main"))
+                                      and ((wanted is None and not item.get("beyond_page"))
+                                           or wanted == item["status"])]}
         if path.startswith("actions/workflows/"):
             return {"workflow_runs": data["runs"]}
         if path.endswith("/jobs?per_page=100"):
@@ -221,6 +225,104 @@ def test_no_dispatch_while_a_refresh_is_active(observer, status, beyond_page):
     data["recent"] = [{**recent(status, created=NOW - timedelta(days=2)), "beyond_page": beyond_page}]
     alerts.main(dispatch=True)
     assert not dispatches(calls)
+
+
+def refresh(status, queued, conclusion=None, run_id=200, branch="main"):
+    return {**recent(status, created=queued, run_id=run_id), "conclusion": conclusion, "head_branch": branch,
+            "branch": branch}
+
+
+@pytest.mark.parametrize("status", ["queued", "waiting", "requested", "pending"])
+def test_a_pending_run_suppresses_however_old(status):
+    # It may be waiting behind a run the listing no longer shows (an old run's
+    # rerun) and start the moment that one ends.
+    assert alerts.dispatch_decision([refresh(status, NOW - timedelta(days=3))], {"sent": {}}, NOW) == "active"
+
+
+@pytest.mark.parametrize("age", [timedelta(minutes=1), timedelta(hours=100)])
+@pytest.mark.parametrize("branch", ["main", "other"])
+def test_a_running_refresh_of_any_branch_always_suppresses(age, branch):
+    stuck = refresh("queued", NOW - timedelta(days=1))
+    newer = refresh("completed", NOW - timedelta(hours=20), "success", run_id=201)
+    assert alerts.dispatch_decision([stuck, newer, refresh("in_progress", NOW - age, run_id=202, branch=branch)],
+                                    {"sent": {}}, NOW) == "active"
+
+
+@pytest.mark.parametrize("status,conclusion,overtaken", [
+    ("completed", "success", True), ("completed", "failure", True), ("completed", "timed_out", True),
+    # May have been cancelled, or failed, before it started.
+    ("completed", "cancelled", False), ("completed", "startup_failure", False), ("pending", None, False),
+])
+def test_a_pending_run_that_a_newer_run_of_main_overtook_is_stuck(status, conclusion, overtaken):
+    pending = refresh("queued", NOW - timedelta(minutes=150))
+    newer = refresh(status, NOW - timedelta(minutes=100), conclusion, run_id=201)
+    older = refresh("completed", NOW - timedelta(minutes=151), "success", run_id=202)
+    assert alerts.dispatch_decision([pending, newer], {"sent": {}}, NOW) == ("dispatch" if overtaken else "active")
+    # The run before it, one queued in the same second, or another branch's run proves nothing.
+    assert alerts.dispatch_decision([pending, older], {"sent": {}}, NOW) == "active"
+    same = {**newer, "created_at": pending["created_at"], "run_started_at": pending["run_started_at"]}
+    assert alerts.dispatch_decision([pending, same], {"sent": {}}, NOW) == "active"
+    branch = {**newer, "head_branch": "other", "branch": "other"}
+    assert alerts.dispatch_decision([pending, branch], {"sent": {}}, NOW) == "active"
+
+
+def test_a_pending_rerun_counts_from_its_latest_attempt():
+    rerun = recent("queued", created=NOW - timedelta(days=2), started=NOW - timedelta(minutes=100))
+    between = refresh("completed", NOW - timedelta(days=1), "success", run_id=201)
+    assert alerts.dispatch_decision([rerun, between], {"sent": {}}, NOW) == "active"
+
+
+def test_a_pending_run_of_unknown_age_suppresses():
+    newer = refresh("completed", NOW - timedelta(minutes=100), "success", run_id=201)
+    assert alerts.dispatch_decision([{"status": "queued"}, newer], {"sent": {}}, NOW) == "active"
+
+
+def test_a_stuck_run_leaves_the_recent_start_and_the_cooldown_in_force():
+    stuck = refresh("queued", NOW - timedelta(days=1))
+    newer = refresh("completed", NOW - timedelta(minutes=89), "success", run_id=201)
+    assert alerts.dispatch_decision([stuck, newer], {"sent": {}}, NOW) == "recent"
+    newer = refresh("completed", NOW - timedelta(minutes=91), "success", run_id=201)
+    sent = {"sent": {"refresh_dispatch": (NOW - timedelta(minutes=89)).isoformat()}}
+    assert alerts.dispatch_decision([stuck, newer], sent, NOW) == "cooldown"
+    assert alerts.dispatch_decision([stuck, newer], {"sent": {}}, NOW) == "dispatch"
+
+
+def test_another_branchs_recent_run_does_not_hold_mains_dispatch():
+    other = refresh("completed", NOW - timedelta(minutes=10), "failure", run_id=201, branch="other")
+    assert alerts.dispatch_decision([other], {"sent": {}}, NOW) == "dispatch"
+    assert alerts.dispatch_decision([{**other, "head_branch": "main"}], {"sent": {}}, NOW) == "recent"
+
+
+def test_the_run_stuck_since_december_7_no_longer_stops_dispatches(observer):
+    # Run 47900351751: queued with no jobs since 2026-12-07T19:23:49Z, beyond
+    # the newest page by now; the runs after it ran normally.
+    _, data, calls = observer
+    data["runs"] = []
+    data["recent"] = [
+        {**refresh("queued", NOW - timedelta(hours=31, minutes=47), run_id=199), "beyond_page": True},
+        refresh("completed", NOW - timedelta(hours=2), "success", run_id=201),
+    ]
+    alerts.main(dispatch=True)
+    assert len(dispatches(calls)) == 1
+    # Without the later run, it still holds dispatches back.
+    data["recent"] = data["recent"][:1]
+    alerts.main(dispatch=True)
+    assert len(dispatches(calls)) == 1
+
+
+def test_a_run_of_another_branch_in_progress_is_listed_and_holds_mains_pending_run(observer):
+    _, data, calls = observer
+    data["runs"] = []
+    other = {**refresh("in_progress", NOW - timedelta(hours=8), run_id=198, branch="other"), "beyond_page": True}
+    stuck = {**refresh("queued", NOW - timedelta(hours=7), run_id=199), "beyond_page": True}
+    newer = refresh("completed", NOW - timedelta(hours=2), "success", run_id=201)
+    data["recent"] = [other, stuck, newer]
+    alerts.main(dispatch=True)
+    assert not dispatches(calls)
+    assert "actions/workflows/refresh-prices.yml/runs?status=in_progress&per_page=20" in [p for p, _ in calls]
+    data["recent"] = [stuck, newer]
+    alerts.main(dispatch=True)
+    assert len(dispatches(calls)) == 1
 
 
 def test_no_dispatch_after_a_recent_start_or_rerun(observer):

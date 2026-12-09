@@ -21,15 +21,40 @@ which is itself a listed path, so the comparison cannot miss a new edge.
 
 Every import statement anywhere in a module counts, including imports inside
 functions and `if TYPE_CHECKING:` blocks: over-inclusion only costs a
-recomputation, never a stale publication.
+recomputation, never a stale publication. The exceptions are CHECKED_EDGES.
 
-Stdlib only. Usage: python -m scripts.pricing.refresh_inputs [--workflow PATH]
+Checked inputs (--checked). Over-inclusion was not cheap: most of the 219 paths
+came in through the route probes (stores, schemas, request handling), and 22
+more through the two CHECKED_EDGES, so an ordinary control-plane merge
+discarded a snapshot it could not have changed (run 48206165910, 2026-12-09).
+The probes' edge is cut (trusted_router.probed_routes). The modules behind the
+CHECKED_EDGES do run in a refresh, but in one place only: the model-change
+record's catalog reader (scripts/model_change_snapshot.py) asks routing what
+each routing pool supports. So their whole effect on a snapshot is in
+model_changes.jsonl and model_changes_state.json, and
+`scripts/update_model_changes.py --check`, the check CI's lint job makes,
+recomputes exactly that. A merge that changes only checked inputs lets the
+snapshot be carried after that check passes on the carried commit, with the
+new main's code; a failed check recomputes.
+tests/test_refresh_inputs.py runs every other refresh entry point that loads
+the catalog with the checked modules unimportable.
+
+A quarantined provider breaks both lists. The refresh re-runs the tests that
+quarantined it (scripts/pricing/quarantine.py recheck) to decide whether its
+fresh data goes in, and those tests may load any module, tests included. So a
+run that began with a quarantine in force (TR_PRICE_QUARANTINE, judged at
+TR_PRICE_QUARANTINE_AT; one that cannot be read counts) lists QUARANTINE_INPUTS
+as its inputs and checks nothing.
+
+Stdlib (and scripts.pricing.quarantine, itself stdlib) only. Usage: python -m scripts.pricing.refresh_inputs [--checked] [--workflow PATH]
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
+import json
+import os
 import re
 import sys
 from collections.abc import Iterable
@@ -50,9 +75,9 @@ IMPORT_ROOTS: tuple[str, ...] = ("", "src")
 #   * src/trusted_router/data/: every catalog file the refresh reads,
 #     carries forward or rewrites (snapshot, manifests, model changes,
 #     routing evidence, lifecycle data).
-#   * src/trusted_router/static/{og/providers,provider-logos,fonts}/: the
-#     social cards and the logos and fonts scripts/generate_provider_og.py
-#     renders them from, the only static files any refresh step reads or
+#   * src/trusted_router/static/{og/providers,provider-logos}/ and
+#     fonts/archivo-latin.woff2: the social cards and the logos and font
+#     scripts/generate_provider_og.py renders them from, the only static files any refresh step reads or
 #     writes. The rest of static/ (pages, CSS, JS, the public OpenAPI
 #     document) changes on most busy days and never reaches a snapshot;
 #     listing the whole directory made every such merge force a
@@ -67,12 +92,28 @@ STATIC_INPUTS: tuple[str, ...] = (
     "src/trusted_router/data/",
     "src/trusted_router/static/og/providers/",
     "src/trusted_router/static/provider-logos/",
-    "src/trusted_router/static/fonts/",
+    "src/trusted_router/static/fonts/archivo-latin.woff2",
     "fastpath/testdata/model_alias_vectors_v1.json",
     "pyproject.toml",
     "uv.lock",
     ".github/workflows/refresh-prices.yml",
 )
+
+# A run with a quarantine in force: every path its rechecked tests can load.
+QUARANTINE_INPUTS: tuple[str, ...] = (
+    *STATIC_INPUTS, "src/", "scripts/", "tests/", "conftest.py", "pytest.ini", "setup.cfg",
+)
+
+# Imports whose target modules are checked inputs, not inputs (see above), by
+# the module that makes them. Each must stay inside a function or an
+# `if TYPE_CHECKING:` block: closure() follows one made at import time.
+CHECKED_EDGES: dict[str, str] = {
+    # _routing_pool_discovery and published_context_length, for the public
+    # rows of routing pools (model_to_openrouter_shape).
+    "trusted_router.catalog": "trusted_router.routing",
+    # A type annotation.
+    "trusted_router.regions": "trusted_router.config",
+}
 
 # A repository script named by a string literal in a closure module, such as
 # scripts/update_model_changes.py running scripts/model_change_snapshot.py in
@@ -146,13 +187,28 @@ def script_literals(path: Path) -> set[Path]:
     }
 
 
-def imported_modules(path: Path) -> set[str]:
-    """Dotted names every import statement in the file may load."""
+def runs_at_import(tree: ast.Module) -> Iterable[ast.AST]:
+    """Every node of a module outside function bodies and `if TYPE_CHECKING:` blocks."""
+    pending: list[ast.AST] = [tree]
+    while pending:
+        node = pending.pop()
+        yield node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            continue
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING":
+            pending.extend(node.orelse)
+            continue
+        pending.extend(ast.iter_child_nodes(node))
+
+
+def imported_modules(path: Path, *, at_import: bool = False) -> set[str]:
+    """Dotted names every import statement in the file may load (at_import:
+    only those that run when the module is imported)."""
     tree = ast.parse((ROOT / path).read_text(encoding="utf-8"), filename=str(path))
     is_package = path.name == "__init__.py"
     package = module_name(path) if is_package else module_name(path).rpartition(".")[0]
     names: set[str] = set()
-    for node in ast.walk(tree):
+    for node in runs_at_import(tree) if at_import else ast.walk(tree):
         if isinstance(node, ast.Import):
             names.update(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
@@ -171,7 +227,19 @@ def imported_modules(path: Path) -> set[str]:
     return names
 
 
-def closure(entries: Iterable[Path]) -> set[Path]:
+def unchecked_modules(path: Path) -> set[str]:
+    """imported_modules, less a checked edge that is not taken at import time."""
+    names = imported_modules(path)
+    target = CHECKED_EDGES.get(module_name(path))
+    if target is None:
+        return names
+    edge = {name for name in names if name == target or name.startswith(f"{target}.")}
+    return names if edge & imported_modules(path, at_import=True) else names - edge
+
+
+def closure(entries: Iterable[Path], *, checked: bool = True) -> set[Path]:
+    """Every module the entries may load; without `checked`, leaving out those
+    reached only over CHECKED_EDGES."""
     seen: set[Path] = set()
     pending = list(entries)
     while pending:
@@ -179,7 +247,7 @@ def closure(entries: Iterable[Path]) -> set[Path]:
         if path in seen:
             continue
         seen.add(path)
-        for name in imported_modules(path):
+        for name in imported_modules(path) if checked else unchecked_modules(path):
             resolved = resolve_module(name)
             if resolved is None:
                 continue
@@ -193,19 +261,59 @@ def covered(path: str, prefixes: Iterable[str]) -> bool:
                for prefix in prefixes)
 
 
+def quarantine_in_force() -> bool:
+    """Whether this run began with a provider quarantined, so its refresh
+    re-ran that provider's recorded tests. Outside a refresh run (no
+    TR_PRICE_QUARANTINE) no. A state or time that cannot be read counts as yes.
+    """
+    path = os.environ.get("TR_PRICE_QUARANTINE", "")
+    if not path:
+        return False
+    from datetime import datetime
+
+    from scripts.pricing.quarantine import active, load_state
+
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        at = datetime.fromisoformat(os.environ["TR_PRICE_QUARANTINE_AT"])
+    except (OSError, ValueError, KeyError):
+        return True
+    if not isinstance(raw, dict) or not isinstance(raw.get("quarantined"), list) or at.tzinfo is None:
+        return True
+    entries = load_state(Path(path))
+    # An entry load_state could not read is counted, not skipped.
+    return len(entries) != len(raw["quarantined"]) or bool(active(entries, at))
+
+
 def refresh_inputs(workflow: Path = WORKFLOW) -> list[str]:
     """Sorted pathspecs: the static inputs, then closure files they do not cover."""
+    if quarantine_in_force():
+        return list(QUARANTINE_INPUTS)
     text = (ROOT / workflow).read_text(encoding="utf-8")
-    modules = sorted(path.as_posix() for path in closure(entry_points(text)))
+    modules = sorted(path.as_posix() for path in closure(entry_points(text), checked=False))
     extra = [path for path in modules if not covered(path, STATIC_INPUTS)]
     return [*STATIC_INPUTS, *extra]
+
+
+def checked_inputs(workflow: Path = WORKFLOW) -> list[str]:
+    """Sorted modules a refresh loads only over CHECKED_EDGES (none while a
+    quarantine is in force)."""
+    if quarantine_in_force():
+        return []
+    text = (ROOT / workflow).read_text(encoding="utf-8")
+    inputs = refresh_inputs(workflow)
+    return sorted(path for path in (found.as_posix() for found in closure(entry_points(text)))
+                  if not covered(path, inputs))
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--workflow", type=Path, default=WORKFLOW)
+    parser.add_argument("--checked", action="store_true",
+                        help="the inputs update_model_changes.py --check vouches for, instead")
     args = parser.parse_args(argv)
-    sys.stdout.write("".join(f"{path}\n" for path in refresh_inputs(args.workflow)))
+    listing = checked_inputs if args.checked else refresh_inputs
+    sys.stdout.write("".join(f"{path}\n" for path in listing(args.workflow)))
     return 0
 
 
