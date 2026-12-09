@@ -530,11 +530,11 @@ the row arbitrarily late, and the lease retired only by the sweep, once no
 open row names it, a backfilled row included. It must model a winner
 quarantined for want of its record, its lease kept by its open row, written
 by the repair worker, two auditor nodes working one pack at once, and a
-settle on either side of a zero reap. It claims too that a settle answered finished is the lease's winner, with the
-winner's facts. Every charge the lease made, for a
-settle or a reap, is recorded and counted on its key exactly once (or never,
-as today, on a key since deleted); a refund or a release is neither; and every
-request ends with its outcome recorded.
+settle on either side of a zero reap. It claims too that a settle answered
+finished is the lease's winner, with the winner's facts. Every charge the
+lease made, for a settle or a reap, is recorded and counted on its key exactly
+once (or never, as today, on a key since deleted); a refund or a release is
+neither; and every request ends with its outcome recorded.
 
 ### 4.5 What follows a settle
 
