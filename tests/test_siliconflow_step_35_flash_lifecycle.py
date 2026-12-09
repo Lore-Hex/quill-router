@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
+import pytest
+
+from tests.pinned_manifests import serve_manifest_rows
 from trusted_router import provider_lifecycle
 from trusted_router.catalog_registry import MODEL_ENDPOINTS
 
@@ -48,14 +52,21 @@ def test_siliconflow_route_serves_before_the_cutoff_and_retires_at_it() -> None:
     assert retired("siliconflow", _MODEL_ID, _NATIVE_ID, at=_CUTOFF + timedelta(days=30))
 
 
-def test_only_siliconflows_route_retires() -> None:
+def test_only_siliconflows_route_retires(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     # Clock-independent: the catalog drops SiliconFlow's routes itself once the
     # cutoff has passed, so compare the other hosts on either side of it.
+    # Featherless served it at the November cutoff. Its December delisting
+    # is independent of SiliconFlow's retirement.
+    serve_manifest_rows(monkeypatch, tmp_path, "featherless", [{
+        "id": _MODEL_ID, "upstream_id": _NATIVE_ID, "model_type": "chat",
+        "endpoints": ["chat/completions"], "input_modalities": ["text"], "output_modalities": ["text"],
+        "context_length": 262144, "input_token_price_per_m": 100000, "output_token_price_per_m": 300000,
+        "routable": True, "status": 1,
+    }])
     before = _live_providers(_MODEL_ID, _CUTOFF - timedelta(minutes=1))
     after = _live_providers(_MODEL_ID, _CUTOFF + timedelta(days=1))
     assert "siliconflow" not in after
     assert after == before - {"siliconflow"}
-    # Featherless hosts the same weights and keeps serving them.
     assert "featherless" in after
 
 

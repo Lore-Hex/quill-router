@@ -108,6 +108,11 @@ PROVIDER_BRANDS: dict[str, ProviderBrand] = {
     "lyceum": ProviderBrand("https://lyceum.technology/"),
     "hixtube": ProviderBrand("https://hixtube.com/"),
     "greenference": ProviderBrand("https://greenference.com/"),
+    "doubleword": ProviderBrand(
+        "https://doubleword.ai/",
+        resources=(("Realtime API", "https://docs.doubleword.ai/inference-api/realtime-inference"),
+                   ("Terms of service", "https://doubleword.ai/terms-of-service/")),
+    ),
     "lyber": ProviderBrand(
         "https://www.lyber.ai/",
         resources=(("API documentation", "https://www.lyber.ai/docs/"),
