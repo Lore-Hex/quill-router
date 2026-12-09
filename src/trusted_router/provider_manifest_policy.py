@@ -7,7 +7,13 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from trusted_router.pricing import provider_manifest_price_profile_is_valid
-from trusted_router.provider_contracts import DREX_DECISIONS, baseten_systemone_model_reviewed
+from trusted_router.provider_contracts import (
+    DREX_DECISIONS,
+    KEV_DECISION,
+    KEV_NATIVE,
+    SOLAR_DECISIONS,
+    baseten_systemone_model_reviewed,
+)
 
 # Every provider whose live scraper can fall back to a committed manifest is
 # quarantined independently when that manifest ages out. All of them have CI
@@ -72,7 +78,7 @@ EXPIRING_PROVIDER_MANIFEST_SLUGS = frozenset(
 )
 # These providers do not expire as a whole. Only the specified promotional
 # offers need a row deadline, and a missing deadline cannot extend an offer.
-ROW_ONLY_PRICE_DEADLINES = {"deepinfra": DREX_DECISIONS}
+ROW_ONLY_PRICE_DEADLINES = {"deepinfra": DREX_DECISIONS, "siliconflow": frozenset({KEV_DECISION})}
 PROVIDER_MANIFEST_MAX_AGE_DAYS = 14
 EXPIRED_PROVIDER_MANIFEST = datetime.min.replace(tzinfo=UTC)
 # The price refresh holds one listed route the provider has refused to serve
@@ -122,6 +128,11 @@ def decision_manifest_price_is_valid(row: dict[str, Any]) -> bool:
             or (row.get("upstream_id") == model_id and baseten_systemone_model_reviewed(model_id, model_id))
             or (model_id in DREX_DECISIONS and row.get("upstream_id") == model_id
                 and isinstance(row.get("pricing_valid_until"), str))
+            or (model_id in SOLAR_DECISIONS and row.get("upstream_id") == model_id.removeprefix("upstage/")
+                and row.get("pricing_source") == f"https://console.upstage.ai/docs/models/{row['upstream_id']}")
+            or (model_id == KEV_DECISION and row.get("upstream_id") == KEV_NATIVE
+                and isinstance(row.get("pricing_valid_until"), str)
+                and row.get("pricing_source") == "https://www.siliconflow.com/models/kev-4b")
         )
         and (
             hold is None

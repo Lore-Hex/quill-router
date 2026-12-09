@@ -2,8 +2,8 @@
   "_about": "Provider-native supplement for SiliconFlow models whose live /v1/models feed is ahead of the shared snapshot. Verified against https://api.siliconflow.com/v1/models on 2026-06-22.",
   "provider": "siliconflow",
   "source": "https://api.siliconflow.com/v1/models",
-  "generated_at": "2026-12-09T10:24:50Z",
-  "model_count": 87,
+  "generated_at": "2026-12-09T13:37:35Z",
+  "model_count": 88,
   "models": [
     {
       "id": "z-ai/glm-5.2",
@@ -1770,6 +1770,31 @@
       "routable": false,
       "routable_reason": "awaiting-price",
       "unresolved_since": "2026-12-07"
+    },
+    {
+      "display_name": "Kev-4B",
+      "title": "Kev-4B",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "jaredpalmer/kev-4b",
+      "upstream_id": "Kev-4B",
+      "context_length": 8192,
+      "routable": true,
+      "supported_features": [],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://www.siliconflow.com/models/kev-4b",
+      "pricing_valid_until": "2026-12-10T12:00:00+00:00",
+      "input_token_price_per_m": 42000,
+      "output_token_price_per_m": 0
     }
   ],
   "price_scale": "microdollars_per_million"
