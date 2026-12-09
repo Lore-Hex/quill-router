@@ -27,6 +27,7 @@ EXPLICIT_MODEL_MAP = {
     "reka-edge": "reka/reka-edge",
     "reka-edge-2603": "reka/reka-edge-2603",
     "reka-flash": "reka/reka-flash",
+    "reka-flash-3": "rekaai/reka-flash-3",
     "reka-core": "reka/reka-core",
 }
 
@@ -114,6 +115,12 @@ CATALOG = DirectOpenAIProvider(
         # Reka moved authoritative per-token prices to GET /v1/models.
         # Only already-reviewed native identities are admitted here.
         include=lambda row: row.get("id") in EXPLICIT_MODEL_MAP,
+        # Flash 3 reasons before producing text; 16 tokens can yield a 200
+        # with no answer. The paid canary used 218 output tokens.
+        canary_max_tokens=512,
+        canary_prompt="What is the capital of France? Give only the city name.",
+        canary_require_visible_content=True,
+        canary_require_usage=True,
         expected_models=("reka/reka-edge-2603",),
         pricing_source_url=URL,
     ),
