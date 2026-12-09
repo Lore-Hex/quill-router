@@ -197,6 +197,7 @@ PROVIDER_SLUGS = [
     "muna",
     "negbeta",
     "lyber",
+    "doubleword",
     "coralbricks",
     "boundless",
     "zro",

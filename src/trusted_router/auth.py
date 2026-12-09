@@ -245,6 +245,8 @@ def _principal_for_api_key(context: ApiKeyAuthContext) -> Principal:
         raise api_error(401, "Invalid API key", "unauthorized")
     if is_api_key_expired(api_key.expires_at):
         raise api_error(401, "API key expired", "unauthorized")
+    if context.barred:
+        raise api_error(401, "Invalid API key", "unauthorized")
     workspace = context.workspace
     if workspace is None:
         raise api_error(403, "Workspace is unavailable", "forbidden")

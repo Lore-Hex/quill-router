@@ -60,6 +60,26 @@ def _normalize(monkeypatch: pytest.MonkeyPatch, rows: list[dict[str, Any]], html
     return featherless._normalize_rows(rows)
 
 
+def test_reviewed_card_cache_requires_exact_model_and_matching_uncached_prices(monkeypatch):
+    native = "tngtech/DeepSeek-TNG-R1T2-Chimera"
+    card = f"<h1>{native}</h1><span><span>Pricing:</span>Input $1 / Cached $0.02 / Output $2.625</span>"
+    def fetch(url):
+        assert url in {featherless.PRICING_URL, f"https://featherless.ai/models/{native}"}
+        return NO_TABLE_PRICES if url == featherless.PRICING_URL else card
+
+    monkeypatch.setattr(featherless, "fetch_html", fetch)
+    row = _row(native, prompt="0.000001", completion="0.000002625")
+    price = openai_model_price(featherless._normalize_rows([row])[0])
+    assert price.tiers[0].prompt_cached_micro_per_m == 20_000
+    with pytest.raises(RuntimeError, match="authenticated/published price mismatch"):
+        featherless._normalize_rows([_row(native, prompt="0.000001", completion="0.000003")])
+    with pytest.raises(RuntimeError, match="wrong price card"):
+        featherless._card_price(native, card.replace(native, "other/Model"))
+    with pytest.raises(RuntimeError, match="invalid cache price"):
+        featherless._card_price(native, card.replace("$0.02", "$2"))
+    assert featherless.CATALOG.spec.canary_model_max_tokens == {"tngtech/deepseek-r1t2-chimera": 256}
+
+
 @pytest.mark.parametrize(
     ("row", "cached"),
     [

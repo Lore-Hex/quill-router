@@ -29,6 +29,7 @@ from scripts.pricing.base import (
 )
 from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.model_ids import remember_upstream_id
+from trusted_router.image_generation import ALIBABA_IMAGES
 from trusted_router.provider_lifecycle import (
     ALIBABA_OCTOBER_2026_RETIREMENT_AT,
     provider_model_retired,
@@ -80,6 +81,9 @@ def _canonical_model_id(native_id: str) -> str | None:
     if not value:
         return None
     lowered = value.lower()
+    for public, (native, _) in ALIBABA_IMAGES.items():
+        if lowered == native:
+            return public
     if lowered.startswith("glm-"):
         return f"z-ai/{lowered}"
     if lowered.startswith("kimi-"):
@@ -399,6 +403,11 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
             row["upstream_id"] = discovered["upstream_id"]
             if "created" in discovered:
                 row["created"] = discovered["created"]
+        if model_id in ALIBABA_IMAGES and discovered["upstream_id"] == ALIBABA_IMAGES[model_id][0]:
+            row.update(model_type="image", endpoints=["images"], input_modalities=["text"],
+                       output_modalities=["image"], supported_features=["image-generation"],
+                       fixed_output_price_microdollars={"1k": ALIBABA_IMAGES[model_id][1]},
+                       input_token_price_per_m=0, output_token_price_per_m=0)
         price = result.prices.get(model_id)
         if price is not None:
             _apply_price(row, price)
@@ -408,7 +417,8 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
     refreshed_rows = reconcile_manifest_tombstones(
         rows,
         present_rows,
-        priced_ids=set(result.prices),
+        priced_ids=set(result.prices) | {mid for mid in ALIBABA_IMAGES if mid in present_rows
+                                         and present_rows[mid].get("upstream_id") == ALIBABA_IMAGES[mid][0]},
         source=result.source,
     )
     guarded = guard_manifest_prune(rows, refreshed_rows, provider_slug=SLUG)

@@ -2,8 +2,8 @@
   "_about": "Provider-native supplement for Google AI Studio chat and image models that are available from the Gemini API before the OpenRouter snapshot catches up. Verified against Google Gemini /v1beta/models and direct countTokens/generateContent smoke.",
   "provider": "google-ai-studio",
   "source": "https://generativelanguage.googleapis.com/v1beta/models",
-  "generated_at": "2026-12-08T14:15:22Z",
-  "model_count": 48,
+  "generated_at": "2026-12-08T20:44:02Z",
+  "model_count": 49,
   "models": [
     {
       "id": "google/gemini-decision-1",
@@ -1210,6 +1210,29 @@
       "input_token_price_per_m": 3000000,
       "output_token_price_per_m": 15000000,
       "cached_input_token_price_per_m": 150000
+    },
+    {
+      "display_name": "Nano Banana 3",
+      "title": "google/gemini-nano-banana-3",
+      "model_type": "chat",
+      "features": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "google/gemini-nano-banana-3",
+      "upstream_id": "gemini-nano-banana-3",
+      "context_length": 131072,
+      "max_output_tokens": 65536,
+      "routable": false,
+      "routable_reason": "awaiting-price",
+      "unresolved_since": "2026-12-08"
     }
   ],
   "pricing_source": "https://ai.google.dev/gemini-api/docs/pricing"

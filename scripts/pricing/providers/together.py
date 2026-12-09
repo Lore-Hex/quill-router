@@ -73,6 +73,7 @@ EXPECTED_MODELS = [
 # Together native model id → OR-canonical id. Add/extend as new models
 # get keyed providers in catalog.py.
 _NATIVE_TO_OR_ID = {
+    "elorian-labs/glimpse-1.0": "elorian/glimpse",
     "meta-llama/Llama-3-8b-chat-hf": "meta-llama/llama-3-8b-chat",
     "meta-llama/Llama-3.1-8B-Instruct-Turbo": "meta-llama/llama-3.1-8b-instruct",
     "meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo": "meta-llama/llama-3.1-8b-instruct",
@@ -213,7 +214,9 @@ def fetch() -> ProviderPricingResult:
             and row.get("type") == "chat"
             and isinstance(row.get("id"), str)
         }
-        for model_id in EXPECTED_MODELS:
+        # This model is callable and priced, but sometimes omitted from the
+        # serverless feed. A definitive unavailability must still retire it.
+        for model_id in (*EXPECTED_MODELS, "elorian/glimpse"):
             native_id = UPSTREAM_ID_MAP.get(model_id)
             if (
                 native_id is None

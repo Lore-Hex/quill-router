@@ -193,6 +193,7 @@ jobs:
                       CHUTES_API_KEY:trustedrouter-chutes-api-key \
                       NEAR_API_KEY:trustedrouter-near-ai-api-key \
                       DIGITAL_OCEAN_API_KEY:trustedrouter-digitalocean-api-key \
+                      DOUBLEWORD_API_KEY:trustedrouter-doubleword-api-key \
                       CLOUDFLARE_WORKERS_AI_API_TOKEN:trustedrouter-cloudflare-workers-ai-api-token \
                       INCEPTRON_API_KEY:trustedrouter-inceptron-api-key \
                       MORPH_API_KEY:trustedrouter-morph-api-key \

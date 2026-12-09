@@ -13,7 +13,21 @@ from typing import Final
 
 from trusted_router.pricing import customer_fixed_price_microdollars
 
+XAI_IMAGINE_2: Final = "x-ai/grok-imagine-image-2.0"
+# Variants implemented by the enclave. xAI's 1.5K and image-edit tariffs
+# are deliberately not advertised until both request validation and billing support them.
+XAI_IMAGE_PRICES: Final = {"low_1k": 40_000, "low_2k": 60_000, "medium_1k": 60_000, "medium_2k": 80_000}
+# Frankfurt workspace (Global serving scope), single square 1024px output.
+# Native IDs retain the provider's ".0"; public IDs follow the model family.
+ALIBABA_IMAGES: Final = {
+    "qwen/qwen-image-3": ("qwen-image-3.0", 24_754),
+    "qwen/qwen-image-3-pro": ("qwen-image-3.0-pro", 34_380),
+    "qwen/qwen-image-2.1-pro": ("qwen-image-2.1-pro", 35_333),
+}
+
 IMAGE_MODEL_IDS: Final[tuple[str, ...]] = (
+    *ALIBABA_IMAGES,
+    XAI_IMAGINE_2,
     "openai/gpt-image-2.5-flare",
     "openai/gpt-image-2.5-sunburst",
     "google/gemini-3.1-flash-image",
@@ -56,6 +70,8 @@ GEMINI_IMAGE_MODEL_IDS: Final[frozenset[str]] = frozenset(
 )
 
 FIXED_IMAGE_PRICES_MICRODOLLARS: Final[dict[str, dict[str, int]]] = {
+    XAI_IMAGINE_2: XAI_IMAGE_PRICES,
+    **{model: {"1k": price} for model, (_, price) in ALIBABA_IMAGES.items()},
     "recraft/recraftv4_1_pro": {"2k": 210_000},
     "recraft/recraftv4_1_utility_pro": {"2k": 210_000},
     "recraft/recraftv4_1": {"1k": 35_000},
@@ -182,6 +198,13 @@ def image_supported_parameters(model_id: str) -> dict[str, dict[str, object]]:
             "background": {"type": "enum", "values": ["auto", "transparent", "opaque"], "default": "auto"},
             "output_format": {"type": "enum", "values": ["png", "jpeg", "webp"], "default": "png"},
             "output_compression": {"type": "range", "min": 0, "max": 100, "default": 100},
+            "input_references": {"type": "range", "min": 0, "max": 0},
+        })
+    elif model_id == XAI_IMAGINE_2:
+        parameters.update({
+            "resolution": {"type": "enum", "values": ["1K", "2K"], "default": "1K"},
+            "quality": {"type": "enum", "values": ["low", "medium"], "default": "medium"},
+            "aspect_ratio": {"type": "enum", "values": ["1:1", "3:4", "4:3", "9:16", "16:9", "2:3", "3:2", "9:19.5", "19.5:9", "9:20", "20:9", "1:2", "2:1", "auto"], "default": "auto"},
             "input_references": {"type": "range", "min": 0, "max": 0},
         })
     elif model_id in GEMINI_IMAGE_MODEL_IDS:

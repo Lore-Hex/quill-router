@@ -607,6 +607,11 @@ def _inquiry_client_identity(request: Request, settings: Settings) -> str:
     return normalized_client_identity(request, settings)
 
 
+def _send_email(settings: Settings, message: EmailMessage) -> bool:
+    """Build the SES client and send. Both block, so call this on a worker thread."""
+    return get_email_service(settings).send(message)
+
+
 async def _handle_trustedos_inquiry(settings: Settings, request: Request) -> JSONResponse:
     """Receive a TrustedOS partner-inquiry submission and email it to the
     configured recipient. Returns an opaque {"ok": true} on accept so the
@@ -658,16 +663,15 @@ async def _handle_trustedos_inquiry(settings: Settings, request: Request) -> JSO
         f"Message:\n{message}\n"
     )
     subject = f"TrustedOS inquiry: {company or name}"
+    inquiry = EmailMessage(
+        to=recipient,
+        reply_to=email,
+        subject=subject,
+        text_body=text_body,
+        mail_class="partner_inquiry",
+    )
     try:
-        sent = get_email_service(settings).send(
-            EmailMessage(
-                to=recipient,
-                reply_to=email,
-                subject=subject,
-                text_body=text_body,
-                mail_class="partner_inquiry",
-            )
-        )
+        sent = await run_in_threadpool(_send_email, settings, inquiry)
     except Exception:  # noqa: BLE001 - never surface mailer errors to the form
         sent = False
         log.exception(
@@ -762,10 +766,7 @@ async def _handle_support_inquiry(
         mail_class="support_inquiry",
     )
     try:
-        sent = await run_in_threadpool(
-            get_email_service(settings).send,
-            support_message,
-        )
+        sent = await run_in_threadpool(_send_email, settings, support_message)
     except Exception:  # noqa: BLE001 - return a stable support fallback
         sent = False
         log.exception(
@@ -961,7 +962,7 @@ async def _handle_enterprise_brief(settings: Settings, request: Request) -> Resp
         mail_class="enterprise_brief",
     )
     try:
-        sent = await run_in_threadpool(get_email_service(settings).send, message)
+        sent = await run_in_threadpool(_send_email, settings, message)
     except Exception:  # noqa: BLE001 - never expose submitted identity in exception logs
         sent = False
     if not sent:

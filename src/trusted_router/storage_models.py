@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import json
+import math
 import re
 import uuid
 from collections.abc import Iterable
@@ -211,8 +212,8 @@ class User:
     # a cached display count: every ownership-changing transaction rewrites it.
     owner_workspace_count: int = 0
     # Operator safety states. Either one blocks user-to-user money movement in
-    # both directions; they stay separate because suspension is reversible
-    # while disabling is an account lifecycle decision.
+    # both directions. Disabling also ends every sign-in: an operator's block
+    # sets it and can clear it, and closing an account sets it for good.
     suspended: bool = False
     disabled: bool = False
 
@@ -1332,7 +1333,11 @@ class Generation:
         operator_cost_microdollars: int | None = None,
         rampart_byok_reference_microdollars: int | None = None,
     ) -> Generation:
-        elapsed = max(float(body.get("elapsed_seconds") or 0.001), 0.001)
+        # An async-v1 settle's body carries no timing. Unknown is not a
+        # millisecond: that would record a thousand times its output tokens
+        # as its speed.
+        stated = float(body.get("elapsed_seconds") or 0)
+        elapsed = max(stated, 0.001) if 0 < stated < math.inf else None
         first_token_raw = body.get("first_token_seconds") or body.get("time_to_first_token_seconds")
         first_token = max(float(first_token_raw), 0.001) if first_token_raw is not None else None
         first_byte_raw = body.get("first_byte_seconds") or body.get("time_to_first_byte_seconds")
@@ -1362,7 +1367,7 @@ class Generation:
             tokens_completion=output_tokens,
             total_cost_microdollars=actual_cost_microdollars,
             usage_type=UsageType.coerce(usage_type or authorization.usage_type),
-            speed_tokens_per_second=output_tokens / elapsed,
+            speed_tokens_per_second=output_tokens / elapsed if elapsed is not None else 0.0,
             finish_reason=str(body.get("finish_reason") or "stop"),
             status=str(body.get("status") or "success"),
             streamed=bool(body.get("streamed", False)),
@@ -1386,7 +1391,9 @@ class Generation:
             # control-plane activity index never persists them.
             tool_calls=None,
             provider=provider,
-            elapsed_milliseconds=_seconds_to_milliseconds(elapsed),
+            elapsed_milliseconds=(
+                _seconds_to_milliseconds(elapsed) if elapsed is not None else None
+            ),
             first_token_milliseconds=(
                 _seconds_to_milliseconds(first_token) if first_token is not None else None
             ),
@@ -1607,7 +1614,13 @@ class ProviderBenchmarkSample:
             input_tokens=generation.tokens_prompt,
             output_tokens=generation.tokens_completion,
             total_cost_microdollars=generation.total_cost_microdollars,
-            speed_tokens_per_second=generation.speed_tokens_per_second,
+            # A generation with no time says 0 for its speed; a sample can say
+            # it does not know, so no median counts it.
+            speed_tokens_per_second=(
+                None
+                if generation.elapsed_milliseconds is None and not generation.speed_tokens_per_second
+                else generation.speed_tokens_per_second
+            ),
             elapsed_milliseconds=generation.elapsed_milliseconds,
             first_token_milliseconds=generation.first_token_milliseconds,
             ttfb_milliseconds=generation.ttfb_milliseconds,
@@ -2082,6 +2095,17 @@ class ApiKeyAuthContext:
     boot_record_body: str | None = None
     # Distinguish a completed missing-row lookup from an unfetched boot.
     boot_record_loaded: bool = False
+    # An operator blocked, or they closed, the account of the key's creator.
+    creator_disabled: bool = False
+
+    @property
+    def barred(self) -> bool:
+        """Whether the key would let a blocked person carry on without signing in.
+
+        A management key made with another names the same creator. Inference
+        keys are for the workspace's own pause to stop.
+        """
+        return self.api_key.management and self.creator_disabled
 
 
 @dataclass
