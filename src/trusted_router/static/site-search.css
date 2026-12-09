@@ -1,0 +1,132 @@
+/* Search dialog shared by the public header and the console header
+   (templates/_site_search_dialog.html, behaviour in site-chrome.js). */
+
+#model-search {
+  width: min(560px, calc(100% - 32px));
+  max-height: 80vh;
+  padding: 28px;
+  border: 1px solid var(--tr-color-line-control);
+  border-radius: var(--tr-radius-dialog);
+  background: var(--tr-color-surface-control);
+  color: var(--tr-color-text-primary);
+}
+
+#model-search::backdrop {
+  background: var(--tr-legacy-000000-ba, rgb(0 0 0 / 73%));
+  backdrop-filter: blur(4px);
+}
+
+.search-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  margin-bottom: 24px;
+}
+
+.search-head h2 {
+  margin: 0;
+  font-size: 26px;
+}
+
+.search-head button {
+  min-width: 44px;
+  min-height: 44px;
+  border: 1px solid var(--tr-color-line-control);
+  border-radius: var(--tr-radius-control);
+  background: none;
+  color: var(--tr-color-text-primary);
+  font-size: 24px;
+}
+
+#model-search label {
+  display: block;
+  margin-bottom: 8px;
+  color: var(--tr-color-text-secondary);
+  font-size: 13px;
+}
+
+#model-search input {
+  width: 100%;
+  padding: 12px;
+  border: 1px solid var(--tr-color-line-control);
+  border-radius: var(--tr-radius-control);
+  background: var(--tr-color-surface-bg);
+  color: var(--tr-color-text-primary);
+}
+
+.search-note,
+#search-count {
+  color: var(--tr-color-text-tertiary);
+  font-size: 12px;
+}
+
+.search-note a {
+  color: var(--tr-color-link-base);
+}
+
+#search-results a {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-height: 64px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--tr-color-line-rule);
+  color: var(--tr-color-text-primary);
+  font-size: 15px;
+}
+
+#search-results a:hover {
+  background: var(--tr-color-surface-hover);
+}
+
+#search-results a:focus-visible {
+  outline-offset: -3px !important;
+}
+
+#search-results .model-lab-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: var(--tr-radius-image);
+  object-fit: contain;
+}
+
+#search-results .model-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+#search-results small {
+  display: block;
+  color: var(--tr-color-text-tertiary);
+  font: 11px/1.6 var(--tr-font-family-mono);
+}
+
+#search-retry {
+  padding: 10px 14px;
+  border: 1px solid var(--tr-color-line-control);
+  border-radius: var(--tr-radius-control);
+  background: var(--tr-color-surface-hover);
+  color: var(--tr-color-text-primary);
+}
+
+/* Grouped results (console search: pages, actions, API keys, models, docs). */
+#search-results .search-group + .search-group {
+  margin-top: 18px;
+}
+
+#search-results .search-group-title {
+  margin: 0 0 2px;
+  color: var(--tr-color-text-tertiary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+#search-results .search-group a {
+  min-height: 48px;
+  padding: 8px 6px;
+}
+
+#search-results a:focus-visible {
+  background: var(--tr-color-surface-hover);
+}
