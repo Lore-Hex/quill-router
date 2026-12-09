@@ -66,6 +66,56 @@ def test_a_row_deadline_alert_names_only_the_expiring_models(monkeypatch):
     assert "Repair discovery" in events[0][0]
 
 
+def test_routes_without_a_deadline_keep_the_provider_serving(monkeypatch):
+    # A provider that does not expire as a whole (its ordinary routes carry no
+    # deadline) is never reported as expiring because of a few dated rows.
+    now = datetime(2026, 12, 9, 16, tzinfo=UTC)
+    promo_end = now + timedelta(hours=20)
+
+    def route(model, deadline):
+        return SimpleNamespace(provider="promo-host", model_id=model, catalog_valid_until=deadline)
+
+    endpoints = [route("promo/a", promo_end), route("promo/b", promo_end), route("chat/x", None), route("chat/y", None)]
+    events = []
+    monkeypatch.setattr("trusted_router.synthetic.alerts.ops_alert", lambda message, **kw: events.append((message, kw)))
+    assert route_health.report_catalog_freshness(endpoints=endpoints, now=now) == ["promo-host"]
+    (message, kw), = events
+    assert message.startswith("catalog-freshness: promo-host models promo/a, promo/b expire within 48 hours;")
+    assert "Repair discovery" not in message and "chat/" not in message
+    assert kw["fingerprint"] == ["catalog-freshness", "promo-host"]
+
+
+@pytest.mark.parametrize(
+    ("provider", "rolling_ids"),
+    [(provider, ids) for provider, ids in sorted(route_health.ROW_ONLY_PRICE_DEADLINES.items())],
+)
+def test_rolling_row_ceilings_page_only_when_refresh_stops_renewing_them(monkeypatch, provider, rolling_ids):
+    # Each published refresh moves these ceilings to the most recent 12-hour boundary
+    # plus a day, so they always sit 12-24 hours out; that is not an alert, and
+    # it is never a provider-wide one while the provider's other routes serve.
+    now = datetime(2026, 12, 9, 16, tzinfo=UTC)
+    rolling = sorted(rolling_ids)
+
+    def endpoints(deadline):
+        return [
+            SimpleNamespace(provider=provider, model_id=model, catalog_valid_until=deadline) for model in rolling
+        ] + [SimpleNamespace(provider=provider, model_id="other/chat", catalog_valid_until=None)]
+
+    events = []
+    monkeypatch.setattr("trusted_router.synthetic.alerts.ops_alert", lambda message, **kw: events.append((message, kw)))
+    assert route_health.report_catalog_freshness(endpoints=endpoints(now + timedelta(hours=20)), now=now) == []
+    assert events == []
+    stale = now + timedelta(hours=route_health.ROLLING_ROW_DEADLINE_WARNING_HOURS) - timedelta(minutes=1)
+    assert route_health.report_catalog_freshness(endpoints=endpoints(stale), now=now) == [provider]
+    (message, _kw), = events
+    assert message.startswith(f"catalog-freshness: {provider} models {', '.join(rolling)} expire within "
+        f"{route_health.ROLLING_ROW_DEADLINE_WARNING_HOURS} hours;")
+    assert "Repair discovery" not in message
+    events.clear()
+    assert route_health.report_catalog_freshness(endpoints=endpoints(now), now=now) == [provider]
+    assert f"{provider} models" in events[0][0] and " expired; " in events[0][0]
+
+
 @pytest.mark.parametrize("kind", ["availability", "degradation"])
 def test_sustained_availability_alert_does_not_include_provider_text(monkeypatch, kind):
     events = []
