@@ -39,7 +39,11 @@ in either order, and a switch can move between them at any time.
 1. **Price:** the charge uses the prices from when the request started.
 2. **Durability:** a charge is safe once the gateway has its own copy and the
    billing log has confirmed it. The per-request database write goes only
-   after the new way has run beside today's and matched it.
+   after the new way has run beside today's and matched it. A confirmed
+   settle's records ride the record topic: its generation record and key
+   usage are lost only if both the stager and the archive stay down for 31
+   days, through both pages (§4.3). The charge itself stays in the lease's
+   books.
 3. **Records:** Spanner in batches now, ClickHouse later.
 4. **Heartbeats:** no database write; Go keeps track.
 5. **Client retry keys:** keep one database write, for those requests only.
@@ -187,16 +191,29 @@ finish, and the overdue page names that row.
 Step 4 adds the columns, their indexes and the sweep, before its reaper asks
 the lease about every leased row: from then every open leased row needs its
 lease's answer and its envelope's key, however long it stays open. Rows
-admitted before the column existed get no exception. Before the reaper
-changes, a backfill walks every open reservation, through the reservation
-table's index on `(settled, expires_at)` with `settled = false`, which counts
-every open row and stops at no limit. For each leased row with no `lease_id`,
-it opens the row's envelope with the front door's keys and writes the lease's
-id, and in the same transaction clears the retirement of a lease that was
-retired but not yet deleted. A row whose lease is already gone is listed for a
-person. The reaper changes only once a pass of the backfill finds nothing
-left to write and that list is empty. The tests start the reaper arbitrarily
-late after a backfilled lease closed.
+admitted before the column existed get no exception. The order is:
+
+1. The DDL, then the edge and then both of Python's admission paths (its lease
+   admission and its request-records insert) write `lease_id` on every leased
+   row they admit.
+2. Wait until no old writer is left. The check: the deploy's active-revision
+   read (`_active_revision.sh`) shows every region's serving revisions at or
+   past the writer's release, Cloud Run's request count shows no request
+   served by an older revision for an hour, and the fleet audit shows every
+   node on the writer's release.
+3. The final backfill pass walks every open reservation, through the
+   reservation table's index on `(settled, expires_at)` with
+   `settled = false`, which counts every open row and stops at no limit. For
+   each leased row with no `lease_id`, it opens the row's envelope with the
+   front door's keys and writes the lease's id, and in the same transaction
+   clears the retirement of a lease that was retired but not yet deleted. A
+   row whose lease is already gone is listed for a person. A row admitted
+   after step 2's check that the pass has to write means an old writer was
+   still alive: the wait starts again.
+4. Only once that pass writes nothing admitted after the check, and the list
+   is empty, does the reaper change.
+
+The tests start the reaper arbitrarily late after a backfilled lease closed.
 
 Every reader of the mark is live before the first one is set, the settle
 drain's service included: it deploys after the others and copies only the
@@ -347,8 +364,16 @@ whose charge is not the winner's, or that cannot be read, is never written: it
 moves to §4.4's table and pages, and does not hold up its batch. So does a
 winner whose record is not staged ten minutes after its pack was committed, a
 time step 8 adds to the pack, which has none today; until then it waits, and
-the pack's other winners are written. The record topic keeps 7 days, as
-today, and the archive keeps every record.
+the pack's other winners are written. The record topic, the stager's
+subscription and the archive's subscription keep messages 31 days, Pub/Sub's
+most, set in Terraform in step 6 (7 days today), and the archive keeps every
+record it has written. Two pages watch the two subscriptions that keep a
+record until it is safe: when the oldest unacknowledged message on the
+stager's or the archive's subscription is older than one hour, and a louder
+one at seven days. Each names its runbook step. A confirmed settle's
+generation record and key usage are then lost only if both the stager and the
+archive stay down for 31 days, through both pages. The charge itself stays in
+the lease's books, and the daily check (§9) finds a charge with no record.
 
 A winner moved to that table for want of its record is not lost. Its row is
 open, so its lease is not retired (§4.1), and the stager still stages a late
@@ -356,11 +381,11 @@ record. A repair worker, not the pack, then writes each such winner from the
 staged record once it arrives, with the auditor's writes and guards (§4.4), in
 a transaction that also clears it from the table, and pages until then.
 
-Once the stager's subscription has dropped the message, after its seven days,
+Once the stager's subscription has dropped the message, after its 31 days,
 the worker searches the archive, whose files are named by the minute they were
 written. The archive's own subscription keeps a message it has not yet
-written for seven days and then drops it, so a record published at a time T is
-in a file written between T and seven days after T, or nowhere; the lag alert
+written for 31 days and then drops it, so a record published at a time T is
+in a file written between T and 31 days after T, or nowhere; the lag alert
 bounds nothing. When the terminal was logged bounds nothing either: an owner
 holds a terminal back behind records it failed to publish, and logs it later.
 So the front door carries the full record's publish interval, from when it
@@ -370,7 +395,7 @@ entry. The message's own publish time lies inside it. The worker reads the
 files in name order from a minute before the interval begins, for clock skew,
 matching each message's authorization attribute and the digest of its bytes,
 and stores how far it has read, so it resumes. It stops at the record, or at
-seven days and a minute after the interval ends, when a record found nowhere
+31 days and a minute after the interval ends, when a record found nowhere
 pages for a person. The owner's terminal record gains the interval as it
 gains heartbeat fields (§5.2): every reader takes the new fields in one
 release, and the owner writes them in the next. Step 8 gives
@@ -707,7 +732,9 @@ It starts when stage B has answered every workspace it can for 30 days.
 
 ## 7. The gateway
 
-Nothing above needs a gateway release. Two make it better:
+Stage A needs one gateway release, the safer copy, before any workspace is
+marked: a marked settle writes no intent (§4.2), so until the lease decides
+the gateway's copy is the only one. The second release makes things better:
 
 - **A safer copy (decision 2).** A settle that fails once goes to the
   gateway's bucket, not after six tries. So does one in flight at shutdown,
@@ -718,7 +745,8 @@ Nothing above needs a gateway release. Two make it better:
   streams, tickets and usage first, behind a capability the new gateway
   declares, so an old gateway's streams stay on Python.
 
-Decision 2 needs the first before any workspace is marked.
+Decision 2 needs the first before any workspace is marked; step 8 waits for
+it (step 5).
 
 ## 8. Steps
 
@@ -727,9 +755,9 @@ Decision 2 needs the first before any workspace is marked.
 | 1 | Count leased settles by wire, and why one has no ticket | router, Go | - |
 | 2 | A drain-log refund whose hold row had no boot binding no longer holds up its batch; its record keeps none | Go | the pin, once no such batch is pending |
 | 3 | `RecordHandover` | proofs | - |
-| 4 | The reaper asks the lease about every leased row, and it and a late terminal record what the lease decided when it ended the hold uncharged or with a snapshot, a zero reap told by the row's snapshot; a settle that won with no intent is left, as today (§4.4); a writer with no intent starts both rows' retention; the router accepts times. First, every leased row keeps its lease's id, written by the edge and by Python, with the two generated open columns and their indexes; a lease is retired only when no open row names it, by the auditor's retirement sweep; the key rotation runbook retires a key only when no open leased row was admitted before it last sealed; and the backfill of open rows admitted before the column, which must find nothing left before the reaper changes (§4.1) | DDL, then Go, then backfill, then router | revert the router; the columns, sweep and backfill stay |
+| 4 | The reaper asks the lease about every leased row, and it and a late terminal record what the lease decided when it ended the hold uncharged or with a snapshot, a zero reap told by the row's snapshot; a settle that won with no intent is left, as today (§4.4); a writer with no intent starts both rows' retention; the router accepts times. First, every leased row keeps its lease's id, written by the edge and by Python, with the two generated open columns and their indexes; a lease is retired only when no open row names it, by the auditor's retirement sweep; the key rotation runbook retires a key only when no open leased row was admitted before it last sealed; and the backfill of open rows admitted before the column, run once no old writer is left, which must write nothing admitted after that check before the reaper changes (§4.1) | DDL, then Go, then router (both admission paths write `lease_id`), then the wait for old writers, then the final backfill, then router (the reaper) | revert the reaper; the columns, sweep and backfill stay |
 | 5 | The gateway's safer copy (§7), after 4 | gateway | roll back |
-| 6 | The drain log raises an authorization's allocation on its first row only, and answers an append from the disposition once a winner is stored; the owner's answer carries the winning record's digest; the full record's publish interval travels beside its digest, on the owner's terminal (readers first, then writers), the drain-log row and the pack (§4.3); the owner's terminal and the drain log carry where a settle came from; Python's route and its drain send the full record, with its origin beside it, and the drain's service copies that setting; each wire's record carries what today's settle on that wire writes (§4.3); the mark's columns and index, in the authorization table's own script and the edge's read-back, the origins column and §4.4's table | DDL, then Go, then router | a setting |
+| 6 | The drain log raises an authorization's allocation on its first row only, and answers an append from the disposition once a winner is stored; the owner's answer carries the winning record's digest; the full record's publish interval travels beside its digest, on the owner's terminal (readers first, then writers), the drain-log row and the pack (§4.3); the record topic and the stager's and archive's subscriptions keep 31 days, and the one-hour and seven-day pages on those subscriptions (§4.3); the owner's terminal and the drain log carry where a settle came from; Python's route and its drain send the full record, with its origin beside it, and the drain's service copies that setting; each wire's record carries what today's settle on that wire writes (§4.3); the mark's columns and index, in the authorization table's own script and the edge's read-back, the origins column and §4.4's table | DDL, then Go, then router, infra | a setting |
 | 7 | The auditor compares that record with Python's rows, writing none | Go | a flag |
 | 7a | The prerequisites in §3: leased and `async-v1` settles check the refill once booked, lease-aware in the check and the claim; `async-v1` settles send budget emails and record milestones | router | revert |
 | | **Gate: match** | | |
