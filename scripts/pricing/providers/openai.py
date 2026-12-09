@@ -178,7 +178,7 @@ def fetch() -> ProviderPricingResult:
         UPSTREAM_ID_MAP[model_id] = native_id
         discovered[model_id] = {
             "id": model_id, "upstream_id": native_id,
-            "display_name": "GPT Image 2.5 " + native_id.rsplit("-", 1)[1].title(),
+            "display_name": "GPT Image " + native_id.removeprefix("gpt-image-").replace("-", " ").title(),
             "model_type": "image", "endpoints": ["images"],
             "input_modalities": ["text"], "output_modalities": ["image"],
         }

@@ -6,6 +6,8 @@ import pytest
 import requests
 
 from scripts.pricing import transcription
+from trusted_router.media_discovery import media_discovery
+from trusted_router.pricing import customer_fixed_price_microdollars
 
 
 @pytest.fixture
@@ -19,8 +21,14 @@ def sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         transcription.ECB_FX_URL: '<Envelope><Cube><Cube time="2026-10-30"><Cube currency="USD" rate="1.1"/></Cube></Cube></Envelope>',
     }
     for spec in transcription.TRANSCRIPTION_MODELS.values():
-        if spec.provider == "openai":
+        if spec.id == "openai/gpt-transcribe":
+            pages[spec.pricing_source] = "gpt-transcribe Transcription audio duration Per minute Price $0.0045"
+        elif spec.provider == "openai":
             pages[spec.pricing_source] = "Transcription Cost / minute $0.0065"
+        elif spec.provider == "together":
+            pages[spec.pricing_source] = "| NVIDIA | Speech-to-Text | Parakeet | nvidia/parakeet-tdt-0.6b-v3 | $0.0015 per audio min (standard), $0.0035 per audio min (realtime) |"
+        elif spec.provider == "elevenlabs":
+            pages[spec.pricing_source] = "".join(f"<div><h3>{name}</h3>Speech to Text $0.20 Price per hour</div>" for name in ("Scribe v2", "Scribe v2 Medical"))
         elif spec.provider == "deepinfra":
             pages[spec.pricing_source] = json.dumps([
                 {"model_name": native, "type": "automatic-speech-recognition",
@@ -67,6 +75,35 @@ def sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 def url(model):
     return transcription.TRANSCRIPTION_MODELS[model].pricing_source
+
+
+def test_gpt_transcribe_seconds_and_exact_native_tariff(sources):
+    spec = transcription.TRANSCRIPTION_MODELS["openai/gpt-transcribe"]
+    raw = sources[1][spec.pricing_source]
+    assert transcription.parse_price(spec.id, raw) == 4500
+    for wrong in (raw + " " + raw, raw.replace("Per minute", "Per hour"), raw.replace("gpt-transcribe", "another model")):
+        with pytest.raises(ValueError):
+            transcription.parse_price(spec.id, wrong)
+    assert spec.basic_batch and spec.pricing == {"input_audio_minute": "0.004748"}
+    assert [spec.quote(ms) for ms in (2440, 3000, 3001, 3750)] == [238, 238, 317, 317]
+    discovery = media_discovery(spec.id, [], spec.pricing)
+    assert discovery is not None
+    assert set(discovery["parameters"]) == {"file", "input_audio", "response_format"}
+
+
+@pytest.mark.parametrize("model,minute", [
+    ("nvidia/parakeet-tdt-0.6b-v3", 1500), ("elevenlabs/scribe-v2", 3333), ("elevenlabs/scribe-v2-medical", 3333),
+])
+def test_batch_tariff_excludes_live_and_paid_extras(sources, model, minute):
+    _, pages, _ = sources
+    spec = transcription.TRANSCRIPTION_MODELS[model]
+    raw = pages[spec.pricing_source]
+    assert transcription.parse_price(model, raw) == minute
+    assert spec.response_formats == ("json",)
+    assert spec.quote(60_000) == customer_fixed_price_microdollars(minute)
+    assert spec.quote(3_457) == (4 * customer_fixed_price_microdollars(minute) + 59) // 60
+    with pytest.raises(ValueError):
+        transcription.parse_price(model, raw.replace("(standard)", "(realtime)").replace("Price per hour", "Price per minute"))
 
 
 MISTRAL_DEPRECATED_MODELS = Path(__file__).parent / "fixtures/pricing/mistral_deprecated_models_2026-11-07.html"
@@ -170,15 +207,17 @@ def test_fx_failure_holds_only_euro_source_and_redacts_transport_error(sources, 
     assert "secret-in-transport-url" not in output
 
 
-@pytest.mark.parametrize("count,expected", [(2, 0), (3, 1), (4, 1)])
-def test_strict_majority_source_failures_publish_nothing(sources, count, expected, capsys):
+@pytest.mark.parametrize("majority", [False, True])
+def test_strict_majority_source_failures_publish_nothing(sources, majority, capsys):
     path, pages, _ = sources
     previous = path.read_bytes()
-    models = ["openai/whisper-1", "mistralai/voxtral-mini-2602", "openai/whisper-large-v3-turbo", "openai/whisper-large-v3"]
-    for model in models[:count]:
-        pages[url(model)] = requests.Timeout("private transport data")
-    assert transcription.refresh() == expected
-    if expected:
+    providers = sorted({spec.provider for spec in transcription.TRANSCRIPTION_MODELS.values()})
+    failing = set(providers[:len(providers) // 2 + int(majority)])
+    for spec in transcription.TRANSCRIPTION_MODELS.values():
+        if spec.provider in failing:
+            pages[spec.pricing_source] = requests.Timeout("private transport data")
+    assert transcription.refresh() == int(majority)
+    if majority:
         assert path.read_bytes() == previous
         assert "nothing published" in capsys.readouterr().out
 
