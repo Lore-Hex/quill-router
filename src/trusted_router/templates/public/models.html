@@ -51,13 +51,14 @@
     </div>
     <div class="models-filter models-filter-privacy">
       <span class="models-filter-label" id="models-privacy-label">Privacy</span>
+      {%- set server_privacy = active_filter if active_filter in ('trusted', 'confidential', 'zdr') else 'open' %}
       <details class="models-dd" data-models-dd>
-        <summary aria-describedby="models-privacy-label"><span data-privacy-summary>Open</span></summary>
+        <summary aria-describedby="models-privacy-label"><span data-privacy-summary>{% for option in privacy_options if option.id == server_privacy %}{{ option.label }}{% endfor %}</span></summary>
         <fieldset class="models-dd-panel">
           <legend class="models-dd-legend">Privacy</legend>
           {% for option in privacy_options %}
           <label class="models-dd-option">
-            <input type="radio" name="models-privacy" value="{{ option.id }}" data-privacy-option{% if option.id == 'open' %} checked{% endif %}>
+            <input type="radio" name="models-privacy" value="{{ option.id }}" data-privacy-option{% if option.id == server_privacy %} checked{% endif %}>
             <span class="models-dd-text">
               {% if option.id == 'open' %}<span class="models-dd-plain" data-option-label>{{ option.label }}</span>{% else %}<span class="models-badge models-badge-{{ option.id }}" data-option-label>{{ option.label }}</span>{% endif %}
               <span class="models-dd-use">{{ option.use }}</span>
@@ -106,7 +107,7 @@
       </details>
     </div>
     <label class="models-open-weights">
-      <input type="checkbox" data-open-weights-filter>
+      <input type="checkbox" data-open-weights-filter{% if active_filter == 'open' %} checked{% endif %}>
       <span>Open weights</span>
     </label>
     <div class="models-sheet-foot">

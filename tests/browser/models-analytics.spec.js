@@ -10,6 +10,12 @@ async function capture(page) {
   return sent;
 }
 
+// Sort and Privacy are dropdowns of radio options above the list.
+async function choose(page, summary, option) {
+  await page.locator(summary).click();
+  await page.locator(option).check();
+}
+
 test('catalog events debounce search and preserve privacy without duplicate renders', async ({ page }) => {
   const sent = await capture(page);
   // These edits represent one burst. Slow browser workers must not accidentally
@@ -30,21 +36,18 @@ test('catalog events debounce search and preserve privacy without duplicate rend
   await expect.poll(() => sent.length).toBe(2);
   expect(sent.map(x => x.body)).toEqual([{event:'models.search_used'}, {event:'models.search_zero_results'}]);
   await search.blur();
-  await page.locator('[data-model-sort]').selectOption('cached');
+  await choose(page, '[data-sort-summary]', '[data-sort-option][value="output"]');
   await expect.poll(() => sent.length).toBe(3);
-  expect(sent[2].body).toEqual({event:'models.sort_changed',catalog:{sort:'cached'}});
-  await page.locator('[data-model-query="deepseek"]').click();
-  await expect.poll(() => sent.length).toBe(4);
-  expect(sent[3].body).toEqual({event:'models.popular_pick_clicked',catalog:{pick:'deepseek'}});
+  expect(sent[2].body).toEqual({event:'models.sort_changed',catalog:{sort:'output'}});
   await page.waitForTimeout(600);
-  expect(sent).toHaveLength(4);
+  expect(sent).toHaveLength(3);
   for (const entry of sent) {
     expect(entry.headers.referer).toBeUndefined();
     expect(JSON.stringify(entry.body)).not.toContain('private-query');
   }
-  await page.locator('.model-filter-row a[href="/models?filter=zdr"]').click();
-  await expect.poll(() => sent.length).toBe(5);
-  expect(sent[4].body).toEqual({event:'models.filter_changed',catalog:{filter:'zdr'}});
+  await choose(page, '[data-privacy-summary]', '[data-privacy-option][value="zdr"]');
+  await expect.poll(() => sent.length).toBe(4);
+  expect(sent[3].body).toEqual({event:'models.filter_changed',catalog:{filter:'zdr'}});
 });
 
 test('comparison reopening and static/dynamic model/provider links each emit once', async ({ page }) => {
@@ -53,23 +56,24 @@ test('comparison reopening and static/dynamic model/provider links each emit onc
     provider:'openai',provider_name:'OpenAI',usage_type:'Credits',pricing:{prompt:'0.000001',completion:'0.000002'},
   }]}}));
   await page.goto('/models?q=glm-5.3-flash');
-  const card = page.locator('[data-model-id="z-ai/glm-5.3-flash"]');
-  await card.locator('summary').click();
-  await expect(card.locator('.model-route-row')).toHaveCount(1);
-  await card.locator('summary').click();
-  await card.locator('summary').click();
+  const card = page.locator('[data-model-card][data-model-id="z-ai/glm-5.3-flash"]');
+  const toggle = card.locator('[data-route-toggle]');
+  await toggle.click();
+  await expect(card.locator('.models-routes-table tbody tr')).toHaveCount(1);
+  await toggle.click();
+  await toggle.click();
   await expect.poll(() => sent.length).toBe(2);
   // Prevent navigation only after the real delegated listener runs.
   await page.evaluate(() => document.addEventListener('click', e => {
     if (e.target.closest('[data-model-card] a')) e.preventDefault();
   }));
-  await card.locator('.model-route-provider a').click();
-  await card.locator('.model-card-title a').click();
-  await card.locator('.model-publisher-logo').click();
+  await card.locator('.models-routes-table tbody a[href^="/providers/"]').click();
+  await card.locator('.models-name-title a').click();
+  await card.locator('.models-routes-foot a').click();
   await expect.poll(() => sent.length).toBe(5);
   expect(sent.map(x => x.body.event)).toEqual([
     'models.comparison_expanded','models.comparison_expanded','models.provider_clicked',
-    'models.model_clicked','models.provider_clicked',
+    'models.model_clicked','models.model_clicked',
   ]);
   expect(sent[2].body.catalog).toEqual({model_id:'z-ai/glm-5.3-flash',provider_id:'openai'});
 });
@@ -82,8 +86,8 @@ for (const signal of ['globalPrivacyControl', 'doNotTrack']) {
     const sent = await capture(page);
     await page.goto('/models');
     await page.locator('[data-model-search]').fill('private-query-canary');
-    await page.locator('[data-model-sort]').selectOption('name');
-    await page.locator('[data-model-query="deepseek"]').click();
+    await choose(page, '[data-sort-summary]', '[data-sort-option][value="name"]');
+    await choose(page, '[data-privacy-summary]', '[data-privacy-option][value="zdr"]');
     await page.waitForTimeout(600);
     expect(sent).toHaveLength(0);
   });
@@ -97,8 +101,8 @@ test('failed telemetry leaves search and sorting usable', async ({ page }) => {
   await page.locator('[data-model-search]').fill('private-query-canary');
   await page.waitForTimeout(600);
   await expect(page.locator('[data-model-empty]')).toBeVisible();
-  await page.locator('[data-model-query="deepseek"]').click();
-  await page.locator('[data-model-sort]').selectOption('name');
+  await page.locator('[data-model-search]').fill('deepseek');
+  await choose(page, '[data-sort-summary]', '[data-sort-option][value="name"]');
   await expect(page.locator('[data-model-empty]')).toBeHidden();
   expect(errors).toEqual([]);
 });
@@ -139,7 +143,7 @@ test('backgrounding flushes a pending search once even when pagehide follows', a
 test('middle clicks count once and context-menu clicks are ignored', async ({ page }) => {
   const sent = await capture(page);
   await page.goto('/models');
-  const link = page.locator('[data-model-card] .model-card-title a').first();
+  const link = page.locator('[data-model-card] .models-name-title a').first();
   await link.dispatchEvent('auxclick', {button:2});
   await link.dispatchEvent('auxclick', {button:1});
   await expect.poll(() => sent.length).toBe(1);

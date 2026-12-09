@@ -238,4 +238,4 @@ def test_models_page_server_render_has_no_exact_catalog_total() -> None:
     template = (TEMPLATES / "public/models.html").read_text()
     assert "{{ models|length }} models" not in template
     assert not re.search(r"\{\{[^}]*\}\}\s*models</strong><span[^>]*>\s*in the public catalog", template)
-    assert '{{ public_catalog_claim() }}</strong><span data-model-result-detail> in the public catalog' in template
+    assert '<span data-model-result-count role="status">{{ public_catalog_claim() }}</span>' in template

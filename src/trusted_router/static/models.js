@@ -366,7 +366,7 @@
     const model_id = card.dataset.modelId;
     if (href.startsWith("/providers/")) {
       track("models.provider_clicked", { model_id, provider_id: decodeURIComponent(href.slice(11)) });
-    } else if (link.closest(".models-name-title, .models-routes-link")) {
+    } else if (link.closest(".models-name-title, .models-routes-link, .models-routes-foot")) {
       track("models.model_clicked", { model_id });
     }
   }

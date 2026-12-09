@@ -24,6 +24,7 @@ html:has(.tbar--catalog){scroll-padding-top:0}
 .models-filter-sort{flex:0 1 200px}
 .models-select[hidden]{display:none}
 .models-filter-label{font:600 13px/1 var(--mt-mono);letter-spacing:.12em;text-transform:uppercase;color:var(--mt-ink)}
+.models-dd>summary,.models-select{box-sizing:border-box;display:flex;align-items:center;min-height:40px;border:1px solid var(--mt-ink);border-radius:0;background:var(--mt-box);color:var(--mt-ink);font:400 15px/1 var(--mt-sans)}
 .models-dd>summary{cursor:pointer;justify-content:space-between;gap:12px;padding:0 14px;list-style:none}
 .models-dd>summary::-webkit-details-marker{display:none}
 .models-dd>summary::after{content:"";flex:none;width:7px;height:7px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:translateY(-2px) rotate(45deg)}
@@ -166,9 +167,9 @@ html:has(.tbar--catalog){scroll-padding-top:0}
   .models-kind-tabs{flex-wrap:nowrap;gap:0 24px;margin:0 -20px 20px;padding:0 20px;border-bottom:0;box-shadow:inset 0 -1px 0 var(--mt-rule);overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;scrollbar-width:none;-webkit-overflow-scrolling:touch}
   .models-kind-tabs::-webkit-scrollbar{display:none}
   .models-kind-tabs a{flex:none;font-size:16px;margin-bottom:0}
-  .models-kind-tabs.has-more-right{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 48px),transparent);mask-image:linear-gradient(to right,#000 calc(100% - 48px),transparent)}
-  .models-kind-tabs.has-more-left{-webkit-mask-image:linear-gradient(to right,transparent,#000 48px);mask-image:linear-gradient(to right,transparent,#000 48px)}
-  .models-kind-tabs.has-more-left.has-more-right{-webkit-mask-image:linear-gradient(to right,transparent,#000 48px,#000 calc(100% - 48px),transparent);mask-image:linear-gradient(to right,transparent,#000 48px,#000 calc(100% - 48px),transparent)}
+  .models-kind-tabs.has-more-right{mask-image:linear-gradient(to right,#000 calc(100% - 48px),transparent)}
+  .models-kind-tabs.has-more-left{mask-image:linear-gradient(to right,transparent,#000 48px)}
+  .models-kind-tabs.has-more-left.has-more-right{mask-image:linear-gradient(to right,transparent,#000 48px,#000 calc(100% - 48px),transparent)}
   .models-kind-n{display:none}
 }
 /* The narrowest phones: tighter number labels so "Output /1M" stays on one line. */
@@ -229,6 +230,7 @@ html:has(.tbar--catalog){scroll-padding-top:0}
   /* Privacy | Input | Output first, then Cached input | Context. */
   .models-routes-table td[data-label="Cached input"],.models-routes-table td[data-label="Context"]{order:1}
 }
+
 @media (min-width:740px) and (max-width:900px){
   .models-routes-table tbody>tr{grid-template-columns:repeat(6,minmax(0,1fr))}
   .models-routes-table .models-route-provider{grid-column:auto;align-self:end}
@@ -263,8 +265,8 @@ html:has(.tbar--catalog){scroll-padding-top:0}
   .models-filters-n[hidden]{display:none}
 
   .models-filter-sheet{display:none}
-  .models-filter-sheet[data-open]{display:block;position:fixed;left:0;right:0;bottom:0;z-index:1001;max-height:min(80vh,640px);overflow-y:auto;overscroll-behavior:contain;box-sizing:border-box;padding:0 20px;background:var(--mt-box);border-top:1px solid var(--mt-ink);box-shadow:0 -12px 32px rgba(0,0,0,.14);animation:models-sheet-in .18s ease-out}
-  .models-sheet-dim:not([hidden]){display:block;position:fixed;inset:0;z-index:1000;background:rgba(20,18,15,.42);animation:models-dim-in .18s ease-out}
+  .models-filter-sheet[data-open]{display:block;position:fixed;left:0;right:0;bottom:0;z-index:1001;max-height:min(80vh,640px);overflow-y:auto;overscroll-behavior:contain;box-sizing:border-box;padding:0 20px;background:var(--mt-box);border-top:1px solid var(--mt-ink);box-shadow:0 -12px 32px rgb(0,0,0,.14);animation:models-sheet-in .18s ease-out}
+  .models-sheet-dim:not([hidden]){display:block;position:fixed;inset:0;z-index:1000;background:rgb(20,18,15,.42);animation:models-dim-in .18s ease-out}
   html.models-sheet-open{overflow:hidden}
   .models-sheet-head{display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:1;margin:0 -20px;padding:4px 6px 4px 20px;background:var(--mt-box);border-bottom:1px solid var(--mt-rule)}
   #models-filter-sheet-title{margin:0;font:600 18px/1.2 var(--mt-sans);letter-spacing:normal;text-transform:none;color:var(--mt-ink)}
@@ -326,6 +328,7 @@ html:has(.tbar--catalog){scroll-padding-top:0}
 .models-tools-group h3{margin:0 0 12px;font:600 12px/1.4 var(--mt-mono);letter-spacing:.1em;text-transform:uppercase;color:var(--mt-ink-2)}
 :root[data-brand] .models-table-explorer .models-tools-links a{display:table;margin:0 0 12px;padding:0;border:0;box-shadow:none;background:none;font-size:16px;text-decoration:underline;text-decoration-color:var(--mt-rule);text-decoration-thickness:1px;text-underline-offset:6px}
 :root[data-brand] .models-table-explorer .models-tools-links a:hover{text-decoration-color:currentColor}
+
 @media (max-width:600px){
   :root[data-brand] .models-table-explorer .models-tools{margin-top:32px;margin-bottom:0}
   :root[data-brand] .models-table-explorer .models-tools-links{grid-template-columns:minmax(0,1fr);gap:20px}
@@ -338,15 +341,19 @@ html:has(.tbar--catalog){scroll-padding-top:0}
   :root[data-brand] .models-table-explorer .models-status{margin:8px 0 12px}
   /* Phones: the row holds the count and Filters only; Clear lives in the filters panel and the number on Filters shows what is on. */
   .models-status .model-clear-button{display:none}
-  .models-status .models-kind-count{white-space:nowrap}
+  .models-status .models-kind-count{min-width:0;flex:1 1 auto}
 }
 /* Show more: dark border like the cards and Filters (the theme's grey secondary border is for standalone buttons). Fits its label on wide screens, full width only on phones. */
 :root[data-brand] .models-table-explorer .model-show-more-wrap .btn:not([hidden]){min-height:48px;padding:0 28px;border:1px solid var(--mt-ink);font-size:16px}
+
 @media (max-width:600px){:root[data-brand] .models-table-explorer .model-show-more-wrap .btn:not([hidden]){width:100%}}
 .models-table-explorer :is(.model-explorer-empty,.model-show-more-wrap) .btn:not([hidden]){display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;min-height:44px;padding:0 18px;border:1px solid var(--mt-ink);border-radius:0;background:var(--mt-box);font:500 15px/1 var(--mt-sans);color:var(--mt-ink);box-shadow:none}
 .models-table-explorer .model-explorer-empty .btn.primary{border-color:var(--nyte-orange,#FF6B35);background:var(--nyte-orange,#FF6B35);color:var(--mt-ink)}
+
 @keyframes models-sheet-in{from{transform:translateY(24px);opacity:.6}to{transform:none;opacity:1}}
+
 @keyframes models-dim-in{from{opacity:0}to{opacity:1}}
+
 @media (prefers-reduced-motion:reduce){.models-filter-sheet[data-open],.models-sheet-dim:not([hidden]){animation:none}}
 /* Phones: each label sits above its definition so the text keeps the full width. */
 @media (max-width:600px){.models-dev-notes .catalog-privacy-legend{grid-template-columns:minmax(0,1fr);gap:0}.models-dev-notes .catalog-privacy-legend dd{margin-bottom:8px}}

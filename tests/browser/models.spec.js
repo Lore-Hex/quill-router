@@ -162,6 +162,8 @@ for (const width of [1440, 390]) {
 
 for (const width of [1440, 390]) {
   test(`privacy, origin and open-weights filters combine and live in the URL at ${width}px`, async ({ page }) => {
+    // Two full loads of the 900-model page plus every filter change.
+    test.slow();
     await page.setViewportSize({width, height: 844});
     await page.goto('/models?makes=text&q=glm&sort=name');
     const phone = width <= 900;
