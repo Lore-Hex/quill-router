@@ -489,7 +489,7 @@ def run_pytest(files: list[str], workers: int, log: Path) -> tuple[set[str], str
     """Run the release suite (or these files); return exact failed node ids and the summary."""
     failures_file = Path(tempfile.mkstemp(prefix="tombstone-failures-")[1])
     cmd = [
-        "uv", "run", "pytest", "-q", "-p", "no:cacheprovider", "-p", "tombstone_sweep_plugin",
+        "uv", "run", "python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "tombstone_sweep_plugin",
         "-m", "not provider_health", "--tb=line", "-W", "ignore::DeprecationWarning",
         "-n", str(workers), "--dist", "loadgroup", *files,
     ]
