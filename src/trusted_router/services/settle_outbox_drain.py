@@ -257,6 +257,9 @@ def drain_settle_outbox(
         from trusted_router.services.settle_outbox_worker import drain_pass
         return drain_pass(limit, settings=settings)
     limit = max(1, min(int(limit), 500))
+    from trusted_router.config import get_settings
+
+    surface = (settings or get_settings()).service_surface
     outbox = spanner_settle_outbox()
     rows = outbox.claim(limit=limit, lease_seconds=_DRAIN_LEASE_SECONDS)
     deadline = _monotonic() + _DRAIN_BUDGET_SECONDS
@@ -270,6 +273,10 @@ def drain_settle_outbox(
         if _monotonic() >= deadline:
             # Out of budget: leave the row leased and untouched. Its lease
             # outlives this request, so the next tick reclaims it cleanly.
+            deferred += 1
+            continue
+        if not attach_missing_refill(row, outbox, surface):
+            # Left leased and unapplied, as above: the next tick retries it.
             deferred += 1
             continue
         error_note: str | None = None
@@ -418,6 +425,38 @@ def _log_not_parked(row: SettleOutboxRow, what: str) -> None:
 _REFILL_OUTCOMES = frozenset({
     ApplyOutcome.SETTLED_NOW, ApplyOutcome.ACTIVITY_PENDING, ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE,
 })
+
+
+# Processes that own no payments and apply async-v1 settles: the internal
+# surface, which accepts them (only it and `combined` mount the gateway's
+# settle route) and drains them, and the dedicated drain worker. A note in
+# memory does nothing there.
+_DURABLE_REFILL_SURFACES = frozenset({"internal", "settle-drain"})
+# As the gateway's own settle attaches it to an older intent: the booking
+# lands first, and the refill drain waits for its evidence either way.
+_ATTACH_DELAY_SECONDS = 60
+
+
+def attach_missing_refill(row: SettleOutboxRow, outbox: SpannerSettleOutbox, surface: str) -> bool:
+    """Before an async-v1 settle is applied where payments are not owned:
+    an intent accepted before it carried its refill work
+    (async_settle_handler.intent) gets that work now, durably, for the
+    payment-owning refill drain. True when the row may be applied; False
+    when the attachment is not confirmed, and the caller leaves the row,
+    unapplied, for a retry."""
+    if (surface not in _DURABLE_REFILL_SURFACES or row.async_version != 1 or row.intent_kind != "settle"
+            or row.auto_refill_workspace_id is not None or not row.workspace_id):
+        return True
+    try:
+        return outbox.attach_auto_refill(
+            row.authorization_id, row.workspace_id, initial_delay_seconds=_ATTACH_DELAY_SECONDS,
+        )
+    except Exception as exc:  # noqa: BLE001 - the row waits for a retry
+        logger.warning(
+            "settle outbox refill attach failed authorization_id=%s error=%s",
+            row.authorization_id, type(exc).__name__,
+        )
+        return False
 
 
 def note_refill_after_apply(row: SettleOutboxRow, outcome: str) -> None:

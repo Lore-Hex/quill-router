@@ -282,9 +282,13 @@ def enqueue_failure(exc: Exception, outbox: SpannerSettleOutbox,
     return ("conflict" if conflicting(existing, row) else "duplicate"), existing
 
 
-def finish(row: SettleOutboxRow, outbox: SpannerSettleOutbox | None) -> JSONResponse:
+def finish(row: SettleOutboxRow, outbox: SpannerSettleOutbox | None, *, surface: str) -> JSONResponse:
     from trusted_router.services.settle_outbox_apply import apply_frozen_settle
-    from trusted_router.services.settle_outbox_drain import _resolve_row, note_refill_after_apply
+    from trusted_router.services.settle_outbox_drain import (
+        _resolve_row,
+        attach_missing_refill,
+        note_refill_after_apply,
+    )
 
     assert outbox is not None
     existing = outbox.get(row.authorization_id, row.intent_kind)
@@ -294,6 +298,11 @@ def finish(row: SettleOutboxRow, outbox: SpannerSettleOutbox | None) -> JSONResp
         row = replace(existing, lease_owner=None, leased_until=None)
         if row.status == "release_approved":
             raise api_error(409, "Settlement intent has been abandoned", "conflict")
+        # An intent accepted before it carried its refill work gets it
+        # before this retry answers; if that cannot be made durable, nothing
+        # is applied and the gateway keeps its copy.
+        if not attach_missing_refill(row, outbox, surface):
+            raise unavailable("refill_unattached")
         if row.status == "done":
             result = response(row, duplicate=True)
             if result.status_code == 200:
@@ -337,6 +346,11 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                 assert outbox is not None
                 return outbox.get(authorization_id, intent_kind)
 
+            def finish_here(row: SettleOutboxRow) -> JSONResponse:
+                # Every synchronous apply here, on this surface: an intent
+                # accepted before it carried its refill work gets it first.
+                return finish(row, outbox, surface=settings.service_surface)
+
             def find_duplicate(row: SettleOutboxRow) -> JSONResponse | None:
                 timing.stop_validation()
                 return duplicate_response(lookup(row.authorization_id, row.intent_kind), row,
@@ -353,7 +367,7 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                             or existing.payload_hash != billing.canonical_hash(value.terminal)):
                         raise api_error(409, "Settlement intent already exists with a different payload", "conflict")
                     metric("duplicate")
-                    return finish(existing, outbox) if synchronous else response(existing, duplicate=True, resolve=not memory_mode)
+                    return finish_here(existing) if synchronous else response(existing, duplicate=True, resolve=not memory_mode)
             if excluded:
                 return sync_required("unsupported_cohort")
             try:
@@ -366,7 +380,7 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                 if (existing is not None and existing.async_version == 1
                         and existing.payload_hash == billing.canonical_hash(value.terminal)):
                     metric("duplicate")
-                    return finish(existing, outbox) if synchronous else response(existing, duplicate=True, resolve=not memory_mode)
+                    return finish_here(existing) if synchronous else response(existing, duplicate=True, resolve=not memory_mode)
                 raise
             row = intent(value, claims, amount, refill=settings.service_surface == "internal")
             # Expired/disabled/admission-flipped retries still resolve accepted work.
@@ -376,7 +390,7 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                 if existing is not None:
                     result = duplicate_response(existing, row, resolve=not memory_mode)
                     if synchronous and result is not None and result.status_code == 202:
-                        return finish(existing, outbox)
+                        return finish_here(existing)
                     assert result is not None
                     return result
                 if not synchronous:
@@ -390,7 +404,7 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                     # one is not made: the gateway's older-wire copy settles
                     # it with the refill attached.
                     raise unavailable("refill_unattached")
-                return finish(row, outbox)
+                return finish_here(row)
             if not synchronous:
                 expected = claims.model_dump(mode="json")
                 expected.update(journal_region=runtime.effective_journal_region, epoch=runtime.epoch,
@@ -459,7 +473,7 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                         if synchronous:
                             existing = lookup(row.authorization_id, kind)
                             assert existing is not None
-                            return finish(existing, outbox)
+                            return finish_here(existing)
                         return result
                     raise unavailable("duplicate_unresolved") from exc
                 # The class only (e.g. DeadlineExceeded): never exception text,
@@ -483,7 +497,7 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
             timing.save_total(finished)
             metric("handoff_ms", value=(finished-started)*1000)
             metric("remaining_budget_ms", value=max(0, deadline-time.monotonic())*1000)
-            return finish(row, outbox) if synchronous else response(row)
+            return finish_here(row) if synchronous else response(row)
     except HTTPException:
         metric("rejected")
         raise

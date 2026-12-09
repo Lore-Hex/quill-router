@@ -20,14 +20,19 @@ MUTATIONS = [
        "TIMESTAMP '1970-01-01T00:00:00Z'), created_at)) STORED")],
      TEST + 'test_inserted_done_has_no_unresolved_index_entry'),
     ('publish-health-every-pass', DRAIN,
-     [('if claim_health_publish(outbox._database, settings.settle_outbox_health_publish_interval_seconds):',
+     [('if claim_health_publish(database, interval):',
        'if True:')], TEST + 'test_health_publish_cadence_across_workers'),
     ('remove-claim-lease-fence', 'src/trusted_router/storage_gcp_settle_outbox.py',
      [("AND status='pending' AND (leased_until IS NULL OR leased_until < @now)",
        "AND status='pending'")], TEST + 'test_concurrent_claims_and_owner_crash_fences'),
+    # Purge and reap moved to the scheduler's legacy pass; the worker's pass
+    # must never do them, however often it polls.
     ('housekeeping-every-poll', DRAIN,
-     [('if claim_housekeeping(outbox._database):', 'if True:')],
-     TEST + 'test_housekeeping_cadence_over_fast_polls'),
+     [('    outbox = drain.spanner_settle_outbox()\n    limit = max(1, min(int(limit), 500))\n',
+       '    outbox = drain.spanner_settle_outbox()\n'
+       '    drain.housekeeping(outbox, reap_snapshot_booking_enabled=False)\n'
+       '    limit = max(1, min(int(limit), 500))\n')],
+     TEST + 'test_housekeeping_only_on_legacy_watchdog'),
     ('publish-without-heartbeat', 'src/trusted_router/storage_gcp_async_admission.py',
      [('worker_heartbeat=time.time(), complete=complete,', 'complete=complete,')],
      TEST + 'test_publish_empty_has_heartbeat'),
@@ -41,12 +46,14 @@ MUTATIONS = [
      TEST + 'test_claims_never_exceed_running_slots'),
     ('consumer-read-with-admission-off', HEALTH,
      [('if settings.async_settle_admission_enabled:', 'if True:'),
-      ('return read_health(backend._database) if settings.async_settle_admission_enabled else None',
-       'return read_health(backend._database)')],
+      ('return timed_health_read(backend._database) if settings.async_settle_admission_enabled else None',
+       'return timed_health_read(backend._database)')],
      TEST + 'test_consumer_off_no_rpc_and_on_bounded_refresh'),
     ('drop-batch-tail-rule', DRAIN,
-     [("if (time.monotonic() >= deadline or row.leased_until is None\n"
-       "            or dt.datetime.fromisoformat(row.leased_until.replace('Z', '+00:00')) <= now):", 'if False:')],
+     [('        elif time.monotonic() >= deadline:\n            reason = "deadline"\n'
+       '        elif (row.leased_until is None\n'
+       "              or dt.datetime.fromisoformat(row.leased_until.replace('Z', '+00:00')) <= now):\n"
+       '            reason = "lease"\n', '')],
      TEST + 'test_batch_tail_expired_claim_never_applied'),
     ('retention-body-clear', 'src/trusted_router/storage_gcp_settle_outbox.py',
      [('terminal_at=@now, settle_body=NULL', 'terminal_at=@now, settle_body=settle_body')],
@@ -83,7 +90,8 @@ def run() -> None:
             for folder in ('src', 'tests', 'scripts'):
                 shutil.copytree(ROOT / folder, target / folder,
                                 ignore=shutil.ignore_patterns('__pycache__', '.pytest_cache'))
-            shutil.copy2(ROOT / 'pyproject.toml', target / 'pyproject.toml')
+            for file in ('pyproject.toml', '.python-version'):
+                shutil.copy2(ROOT / file, target / file)
             (target / '.github/workflows').mkdir(parents=True)
             shutil.copy2(ROOT / '.github/workflows/ci.yml', target / '.github/workflows/ci.yml')
             file = target / relative
@@ -95,7 +103,9 @@ def run() -> None:
             env = {**os.environ, 'PYTHONDONTWRITEBYTECODE': '1', 'PYTHONPATH': str(target / 'src'),
                    'UV_CACHE_DIR': '/tmp/uv', 'RUFF_CACHE_DIR': '/tmp/ruff', 'MYPY_CACHE_DIR': '/tmp/mypy'}
             completed = subprocess.run(  # noqa: S603 - fixed disposable repository/test args
-                [sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider', '--disable-warnings', test],
+                # -m '' lifts pyproject's marker filter: a selected
+                # proof_oracle test is otherwise deselected, not run.
+                [sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider', '-m', '', '--disable-warnings', test],
                 cwd=target, env=env, capture_output=True, text=True, timeout=300,
             )
             log = evidence / f'pr-d-mutation-{name}.log'

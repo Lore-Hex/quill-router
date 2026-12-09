@@ -30,7 +30,7 @@ MUTATIONS = [
      '            self.thread.join(timeout=SHUTDOWN_SECONDS)', '            pass',
      'test_shutdown_flushes_in_order_with_fresh_context'),
     ('drop-transient-error', MEMORY, '            outcome = "retry"', '            outcome = "lost"',
-     'test_transient_retry_or_budget_loss[True]'),
+     'test_transient_retry_or_budget_loss[True-None]'),
     ('spanner-duplicate-read', MEMORY,
      '            if duplicate is not None:\n                return duplicate',
      '            if duplicate is not None:\n'

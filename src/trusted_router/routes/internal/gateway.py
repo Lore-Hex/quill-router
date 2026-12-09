@@ -5205,7 +5205,7 @@ def _settle_gateway_authorization(
 
                 # A concurrent async INSERT won. Discard all newly priced inputs.
                 # Frozen apply uses the ordinary finalize and the original amount.
-                finish(durable_intent, settle_outbox)
+                finish(durable_intent, settle_outbox, surface=settings.service_surface)
                 winner = STORE.get_gateway_authorization(authorization.id)
                 if winner is None or not winner.settled:
                     raise api_error(503, "Settlement is pending", ErrorType.SERVICE_UNAVAILABLE)
@@ -5455,7 +5455,7 @@ def _settle_gateway_authorization(
             for existing_kind in (intent_kind, "refund" if success else "settle"):
                 existing_intent = existing_outbox.get(authorization.id, existing_kind)
                 if existing_intent is not None and existing_intent.async_version == 1:
-                    finish(existing_intent, existing_outbox)
+                    finish(existing_intent, existing_outbox, surface=settings.service_surface)
                     winner = STORE.get_gateway_authorization(authorization.id)
                     if winner is not None and winner.settled:
                         return {"data": _already_settled_gateway_data(winner)}

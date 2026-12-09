@@ -1077,15 +1077,16 @@ def test_drain_pass_threads_workspace_slots(fake_store, monkeypatch, slots):
     seen = []
     original = worker._apply_slot
 
-    def slot(outbox, shard, lease, deadline, stop=None, workspace_slots=1):
-        seen.append(workspace_slots)
-        return original(outbox, shard, lease, deadline, stop, workspace_slots)
+    def slot(outbox, shard, lease, deadline, stop=None, workspace_slots=1, surface=''):
+        seen.append((workspace_slots, surface))
+        return original(outbox, shard, lease, deadline, stop, workspace_slots, surface)
 
     monkeypatch.setattr(worker, '_apply_slot', slot)
     monkeypatch.setattr(drain, 'apply_frozen_settle', lambda row: ApplyOutcome.SETTLED_NOW)
     with injected_pass_time(monkeypatch):
         assert worker.drain_pass(1, settings=config(settle_outbox_workspace_slots=slots))['claimed'] == 1
-    assert seen == [slots]
+    # The surface too, which says whether a row's refill work is made durable.
+    assert seen == [(slots, 'settle-drain')]
 
 
 @pytest.mark.parametrize('elapsed', ['runner', 'injected'])

@@ -14,12 +14,14 @@ newest booked settle's key."""
 
 from __future__ import annotations
 
+import copy
 import logging
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from tests import test_async_settle_handler as async_tests
@@ -67,7 +69,7 @@ from trusted_router.services.refill_followups import (
 from trusted_router.services.settle_outbox_apply import ApplyOutcome
 from trusted_router.storage import STORE, InMemoryStore
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
-from trusted_router.storage_gcp_settle_outbox import ENQ_LEASED
+from trusted_router.storage_gcp_settle_outbox import ENQ_LEASED, SpannerSettleOutbox
 from trusted_router.storage_models import CreditAccount, GatewayAuthorization, SettleOutboxRow
 from trusted_router.typed_balance import refill_balance
 from trusted_router.types import UsageType
@@ -1535,6 +1537,205 @@ def test_the_warm_drain_notes_a_settle_right_after_its_apply(
     with injected_pass_time(monkeypatch):
         assert worker.drain_pass(1, settings=worker_tests.config())["claimed"] == 1
     assert noted == [(WORKSPACE, "fast-0")]
+
+
+# Round 7: an async-v1 intent accepted on the internal surface before its
+# intent carried its refill work (settle_outbox_drain.attach_missing_refill).
+
+
+class _AttachOutbox:
+    """The settle outbox's attach, answering as told."""
+
+    def __init__(self, answer: bool | Exception = True) -> None:
+        self.answer = answer
+        self.calls: list[tuple[str, str, int]] = []
+
+    def attach_auto_refill(self, authorization_id: str, workspace_id: str, *, initial_delay_seconds: int = 0) -> bool:
+        self.calls.append((authorization_id, workspace_id, initial_delay_seconds))
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+
+_OLDER_INTENT = SettleOutboxRow(
+    authorization_id="auth-refill", intent_kind="settle", settle_origin="typed", actual_cost_micro=306,
+    selected_usage_type="Credits", workspace_id=WORKSPACE, async_version=1,
+)
+
+
+@pytest.mark.parametrize(("surface", "changes", "attached"), [
+    ("internal", {}, True),
+    ("settle-drain", {}, True),
+    ("combined", {}, False),
+    ("control", {}, False),
+    ("", {}, False),
+    ("internal", {"async_version": None}, False),
+    ("internal", {"intent_kind": "refund"}, False),
+    ("internal", {"auto_refill_workspace_id": WORKSPACE}, False),
+    ("internal", {"workspace_id": None}, False),
+])
+def test_an_older_async_settle_gets_its_refill_work_where_payments_are_not_owned(
+    surface: str, changes: dict[str, Any], attached: bool,
+) -> None:
+    """Only an async-v1 settle without its refill work, applied where no
+    in-process pass runs, is given it, with the gateway's own delay."""
+    outbox = _AttachOutbox()
+    assert drain_mod.attach_missing_refill(replace(_OLDER_INTENT, **changes), outbox, surface) is True  # type: ignore[arg-type]
+    assert outbox.calls == ([("auth-refill", WORKSPACE, 60)] if attached else [])
+
+
+@pytest.mark.parametrize("answer", [False, RuntimeError("spanner")])
+def test_an_attachment_not_confirmed_holds_the_apply(answer: Any, caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING):
+        assert drain_mod.attach_missing_refill(_OLDER_INTENT, _AttachOutbox(answer), "internal") is False  # type: ignore[arg-type]
+    told = "settle outbox refill attach failed authorization_id=auth-refill error=RuntimeError" in caplog.text
+    assert told == isinstance(answer, Exception)
+
+
+@pytest.mark.parametrize(("surface", "attached"), [("settle-drain", True), ("combined", False)])
+def test_the_dedicated_worker_attaches_an_older_intents_refill_before_its_apply(
+    fake_store: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch, surface: str, attached: bool,
+) -> None:
+    worker_tests._workspace_rows(fake_store, [WORKSPACE])
+    fake_store[1].settle_outbox[("fast-0", "settle")]["async_version"] = 1
+    seen: list[str | None] = []
+
+    def apply(row: SettleOutboxRow) -> str:
+        seen.append(fake_store[1].settle_outbox[(row.authorization_id, "settle")]["auto_refill_status"])
+        return ApplyOutcome.SETTLED_NOW
+
+    monkeypatch.setattr(drain_mod, "apply_frozen_settle", apply)
+    with injected_pass_time(monkeypatch):
+        assert worker.drain_pass(1, settings=worker_tests.config(service_surface=surface))["claimed"] == 1
+    row = fake_store[1].settle_outbox[("fast-0", "settle")]
+    assert row["auto_refill_workspace_id"] == (WORKSPACE if attached else None)
+    # Durable before the apply books anything.
+    assert seen == ["pending" if attached else None]
+
+
+def test_the_dedicated_worker_leaves_a_row_whose_refill_is_not_attached(
+    fake_store: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker_tests._workspace_rows(fake_store, [WORKSPACE])
+    fake_store[1].settle_outbox[("fast-0", "settle")]["async_version"] = 1
+    applied: list[str] = []
+    monkeypatch.setattr(SpannerSettleOutbox, "attach_auto_refill", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(drain_mod, "apply_frozen_settle",
+                        lambda row: applied.append(row.authorization_id) or ApplyOutcome.SETTLED_NOW)
+    with injected_pass_time(monkeypatch):
+        result = worker.drain_pass(1, settings=worker_tests.config())
+    assert applied == [] and result["outcomes"] == {"deferred": 1}
+    row = fake_store[1].settle_outbox[("fast-0", "settle")]
+    assert row["status"] == "pending" and row["auto_refill_status"] is None
+
+
+@pytest.mark.parametrize(("surface", "attached"), [("internal", True), ("combined", False)])
+def test_the_drain_tick_attaches_an_older_intents_refill_before_its_apply(
+    env: Any, monkeypatch: pytest.MonkeyPatch, surface: str, attached: bool,
+) -> None:
+    body, auth, _ = prepare(env)
+    assert call(env, body).status_code == 202
+    env[1].settle_outbox[(auth.id, "settle")]["next_attempt_at"] = drain_tests.EXPIRED_AT
+    seen: list[str | None] = []
+    original = drain_mod.apply_frozen_settle
+
+    def apply(row: SettleOutboxRow) -> str:
+        seen.append(env[1].settle_outbox[(row.authorization_id, "settle")]["auto_refill_status"])
+        return original(row)
+
+    monkeypatch.setattr(drain_mod, "apply_frozen_settle", apply)
+    env[3].service_surface = surface
+    drain_mod.drain_settle_outbox(10, settings=env[3])
+    assert seen == ["pending" if attached else None]
+    assert env[1].reservations[auth.credit_reservation_id]["settled"]
+
+
+def test_the_drain_tick_leaves_a_row_whose_refill_is_not_attached(env: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    body, auth, _ = prepare(env)
+    assert call(env, body).status_code == 202
+    env[1].settle_outbox[(auth.id, "settle")]["next_attempt_at"] = drain_tests.EXPIRED_AT
+    env[3].service_surface = "internal"
+    monkeypatch.setattr(SpannerSettleOutbox, "attach_auto_refill", lambda *_args, **_kwargs: False)
+    result = drain_mod.drain_settle_outbox(10, settings=env[3])
+    assert result["deferred"] == 1 and not result["outcomes"]
+    assert not env[1].reservations[auth.credit_reservation_id]["settled"]
+    assert env[1].settle_outbox[(auth.id, "settle")]["status"] == "pending"
+
+
+@pytest.mark.parametrize(("surface", "attached"), [("internal", True), ("combined", False)])
+def test_a_synchronous_retry_attaches_the_refill_an_older_intent_lacks(env: Any, surface: str, attached: bool) -> None:
+    """An intent accepted with no refill work (as before the internal surface
+    attached it) gets it before a synchronous retry applies it there."""
+    body, auth, _ = prepare(env)
+    assert call(env, body).status_code == 202
+    assert env[1].settle_outbox[(auth.id, "settle")]["auto_refill_status"] is None
+    env[3].service_surface = surface
+    assert call(env, body, synchronous=True).status_code == 200
+    row = env[1].settle_outbox[(auth.id, "settle")]
+    assert row["auto_refill_workspace_id"] == ("ws-v1" if attached else None)
+    assert row["auto_refill_status"] == ("pending" if attached else None)
+    assert env[1].reservations[auth.credit_reservation_id]["settled"]
+
+
+# A settle with the outbox on finds the intent at its enqueue. With it off,
+# the internal surface refuses a settle that needs a refill before any
+# finalize, so a refund is what reaches the fence and finishes the settle.
+@pytest.mark.parametrize(("outbox_enabled", "success"), [(True, True), (False, False)])
+def test_an_older_wire_terminal_over_an_older_intent_attaches_its_refill(
+    env: Any, monkeypatch: pytest.MonkeyPatch, outbox_enabled: bool, success: bool,
+) -> None:
+    """The gateway's own terminal that finds an accepted async-v1 settle
+    finishes that intent (routes/internal/gateway.py); on the internal
+    surface an older intent gets its refill work first."""
+    from tests.test_async_settle_ticket import settings as ticket_settings
+    from tests.test_billing_snapshot import endpoint_from_candidate
+    from trusted_router.catalog_data import Model
+    from trusted_router.schemas import GatewaySettleRequest
+
+    body, auth, _ = prepare(env)
+    assert call(env, body).status_code == 202
+    assert env[1].settle_outbox[(auth.id, "settle")]["auto_refill_status"] is None
+    endpoint = endpoint_from_candidate(body["billing_snapshot"]["candidates"][0])
+    monkeypatch.setattr(gateway, "endpoint_for_id", lambda _: endpoint)
+    monkeypatch.setitem(gateway.MODELS, endpoint.model_id, Model(
+        id=endpoint.model_id, name="retry", provider=endpoint.provider,
+        context_length=1_000_000, prepaid_available=True))
+    cfg = ticket_settings(settle_outbox_enabled=outbox_enabled)
+    cfg.service_surface = "internal"
+    env[0].trust_settings = cfg
+    seen: list[str | None] = []
+    from trusted_router.services import settle_outbox_apply
+
+    applied = settle_outbox_apply.apply_frozen_settle
+
+    def apply(row: SettleOutboxRow) -> str:
+        seen.append(env[1].settle_outbox[(row.authorization_id, "settle")]["auto_refill_status"])
+        return applied(row)
+
+    monkeypatch.setattr(settle_outbox_apply, "apply_frozen_settle", apply)
+    gateway._settle_gateway_authorization(
+        GatewaySettleRequest(authorization_id=auth.id, selected_endpoint=endpoint.id,
+                             actual_input_tokens=100, actual_output_tokens=100),
+        success=success, settings=cfg)
+    row = env[1].settle_outbox[(auth.id, "settle")]
+    assert row["auto_refill_workspace_id"] == "ws-v1" and row["auto_refill_status"] == "pending"
+    assert seen == ["pending"]
+    assert env[1].reservations[auth.credit_reservation_id]["settled"]
+
+
+def test_a_synchronous_retry_whose_refill_is_not_attached_applies_nothing(
+    env: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    body, auth, _ = prepare(env)
+    assert call(env, body).status_code == 202
+    env[3].service_surface = "internal"
+    monkeypatch.setattr(SpannerSettleOutbox, "attach_auto_refill", lambda *_args, **_kwargs: False)
+    before = copy.deepcopy(env[1].typed)
+    with pytest.raises(HTTPException) as refused:
+        call(env, body, synchronous=True)
+    assert refused.value.status_code == 503
+    assert env[1].typed == before and not env[1].reservations[auth.credit_reservation_id]["settled"]
+    assert env[1].settle_outbox[(auth.id, "settle")]["status"] == "pending"
 
 
 # The internal surface's refill drain (services/auto_refill_outbox_drain):
