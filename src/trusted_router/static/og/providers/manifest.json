@@ -244,10 +244,10 @@
   },
   "deepinfra": {
     "card_version": 2,
-    "model_count": 104,
+    "model_count": 102,
     "name": "DeepInfra",
     "privacy": "Policy documented",
-    "route_count": 196,
+    "route_count": 192,
     "route_mode": "Prepaid + BYOK",
     "slug": "deepinfra"
   },
@@ -307,10 +307,10 @@
   },
   "featherless": {
     "card_version": 2,
-    "model_count": 154,
+    "model_count": 155,
     "name": "Featherless AI",
     "privacy": "Zero retention",
-    "route_count": 154,
+    "route_count": 155,
     "route_mode": "Prepaid",
     "slug": "featherless"
   },
@@ -640,10 +640,10 @@
   },
   "nextbit": {
     "card_version": 2,
-    "model_count": 6,
+    "model_count": 5,
     "name": "NextBit",
     "privacy": "Policy documented",
-    "route_count": 6,
+    "route_count": 5,
     "route_mode": "Prepaid",
     "slug": "nextbit"
   },
@@ -676,10 +676,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 8,
+    "model_count": 10,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 8,
+    "route_count": 10,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -874,10 +874,10 @@
   },
   "siliconflow": {
     "card_version": 2,
-    "model_count": 56,
+    "model_count": 54,
     "name": "SiliconFlow",
     "privacy": "Policy documented",
-    "route_count": 110,
+    "route_count": 106,
     "route_mode": "Prepaid + BYOK",
     "slug": "siliconflow"
   },

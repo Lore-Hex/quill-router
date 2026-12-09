@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for SiliconFlow models whose live /v1/models feed is ahead of the shared snapshot. Verified against https://api.siliconflow.com/v1/models on 2026-06-22.",
   "provider": "siliconflow",
   "source": "https://api.siliconflow.com/v1/models",
-  "generated_at": "2026-12-09T20:10:28Z",
+  "generated_at": "2026-12-09T21:42:31Z",
   "model_count": 88,
   "models": [
     {
@@ -549,7 +549,7 @@
       "id": "indexteam/indextts-2",
       "upstream_id": "IndexTeam/IndexTTS-2",
       "routable": false,
-      "routable_reason": "awaiting-price",
+      "routable_reason": "delisted-upstream",
       "unresolved_since": "2026-08-13",
       "missing_since": "2026-12-09"
     },
@@ -1361,7 +1361,9 @@
       "input_token_price_per_m": 132000,
       "output_token_price_per_m": 528000,
       "cached_input_token_price_per_m": 33000,
-      "missing_since": "2026-12-09"
+      "missing_since": "2026-12-09",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Tongyi-MAI/Z-Image-Turbo",
@@ -1624,11 +1626,12 @@
       "status": 1,
       "id": "tencent/hy4-preview",
       "upstream_id": "tencent/Hy4-preview",
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 834000,
       "output_token_price_per_m": 2501000,
       "cached_input_token_price_per_m": 42000,
-      "missing_since": "2026-12-09"
+      "missing_since": "2026-12-09",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Qwen/Qwen3.8-27B",
