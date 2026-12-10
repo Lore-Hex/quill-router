@@ -205,7 +205,7 @@ def test_public_labels_and_docs(client: TestClient) -> None:
     assert soup.select_one('select[data-provider-privacy] option[value="trusted"]')
     assert {card["data-provider-id"] for card in soup.select('[data-trusted="true"]')} == trusted
     filtered = BeautifulSoup(client.get("/models?filter=trusted").text, "html.parser")
-    assert filtered.select_one('a.good[href="/models?filter=trusted"]')
+    assert filtered.select_one('input[data-privacy-option][value="trusted"][checked]')
     assert filtered.select('[data-privacy="trusted"]')
     docs = client.get("/docs")
     assert docs.status_code == 200

@@ -30,7 +30,7 @@ for (const width of [1440, 1280, 881, 880, 601, 600, 390, 320]) {
       await expect(page.locator("#signinModal")).toBeVisible();
       await page.keyboard.press("Escape");
       if (path === "/models") {
-        const input = page.getByRole("searchbox", { name: "Search models" });
+        const input = page.locator(".trnav").getByRole("searchbox", { name: "Search models" });
         await expect(input).toHaveAttribute("placeholder", width <= 360 ? "Models" : "Search models");
         await input.fill("kimi");
         await expect(input).toBeFocused();

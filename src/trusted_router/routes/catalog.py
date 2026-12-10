@@ -105,6 +105,17 @@ class _PublicCatalogPayload:
     picker_gzip_etag: str
 
     @cached_property
+    def callable_flags(self) -> dict[str, tuple[bool, bool]]:
+        """Model ID to (usable with credits, usable with the customer's own key)."""
+        return {
+            str(row["id"]): (
+                bool(row["trustedrouter"].get("prepaid_available")),
+                bool(row["trustedrouter"].get("byok_available")),
+            )
+            for row in self.shapes
+        }
+
+    @cached_property
     def callable_counts(self) -> tuple[int, int]:
         models = ids = 0
         for row in self.shapes:

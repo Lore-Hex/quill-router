@@ -109,11 +109,15 @@ def test_model_cards_put_privacy_next_to_the_model_name(client: TestClient) -> N
     confidential_count = zdr_count = 0
     for card in soup.select("[data-model-card]"):
         view = _model_view(MODELS[str(card["data-model-id"])], test_mode=True)
-        heading = card.select_one(".model-card-heading")
-        assert bool(heading.select('[data-privacy="confidential"]')) is view["e2e_available"]
-        assert bool(heading.select('[data-privacy="zdr"]')) is view["zdr_available"]
-        if view["e2e_available"] or view["zdr_available"]:
-            assert ("Component routes" if view["is_meta"] else "Available routes") in heading.get_text()
+        # The row shows one badge: the strongest level any of the model's routes proves.
+        badge = card.select_one('[data-col="privacy"] [data-privacy]')
+        level = badge["data-privacy"] if badge else None
+        if view["e2e_available"]:
+            assert level in {"confidential", "trusted"}, card["data-model-id"]
+        elif view["zdr_available"]:
+            assert level == "zdr", card["data-model-id"]
+        else:
+            assert level is None, card["data-model-id"]
         confidential_count += bool(view["e2e_available"])
         zdr_count += bool(view["zdr_available"])
     assert confidential_count > 0
