@@ -356,8 +356,10 @@ def _offer_view(
     # The grades follow the index every day, so a live offer's model can leave
     # its grade. The book then leaves the offer out of matching (AuctionBook
     # offerable_now) but keeps it, and it sells again if the model returns.
-    not_selling = offer.status is OfferStatus.LIVE and not pool_portal.can_be_offered(
-        settings, offer.grade, offer.provider, offer.model
+    # The same test the book's matching applies (AuctionBook offerable_now), not
+    # can_be_offered: whether the grade is switched on is a separate matter.
+    not_selling = offer.status is OfferStatus.LIVE and not offerable.is_offerable(
+        offer.grade, offer.provider, offer.model
     )
     # Why: the model left the grade, or it is still in the grade but this
     # provider's route for it no longer qualifies (expired, retired, or not

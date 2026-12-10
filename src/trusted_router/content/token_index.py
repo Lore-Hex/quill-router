@@ -39,9 +39,10 @@ GRADES: list[dict[str, object]] = [
         "name": "Frontier",
         "use": "Frontier research, the hardest reasoning, strategic synthesis. The leading labs' current flagships.",
         "examples": [
+            "Gemini 4 Neon",
             "Claude Opus 5.5",
-            "GPT-6 Astra",
-            "Claude Fable 5.1"
+            "Claude Fable 5.2",
+            "GPT-6.2 Astra"
         ]
     },
     {
@@ -51,9 +52,9 @@ GRADES: list[dict[str, object]] = [
         "examples": [
             "GPT-6.1 Sol",
             "Claude Sonnet 5.5",
-            "Kimi K3",
+            "Kimi K3.1 Pro",
             "Gemini 4 Argon",
-            "Claude Opus 5"
+            "GPT-6 Astra"
         ]
     },
     {
@@ -62,11 +63,11 @@ GRADES: list[dict[str, object]] = [
         "use": "Production assistants, structured analysis, code review, document work at scale.",
         "examples": [
             "DeepSeek V4.1 Flash 1017",
+            "GLM-5.3 Flash",
+            "Kimi K3",
             "GLM-5.3",
             "Grok 4.7",
-            "Claude Haiku 5.5",
-            "Muse Spark Open",
-            "Gemini 3.8 Flash"
+            "Claude Haiku 5.5"
         ]
     },
     {
@@ -74,10 +75,10 @@ GRADES: list[dict[str, object]] = [
         "name": "Efficient",
         "use": "Extraction, summarization, classification, routing, high-volume support.",
         "examples": [
-            "DeepSeek V4 Flash",
             "GPT-6 Luna",
-            "Beam 1.0",
-            "Nemotron 3.5 Super",
+            "Gemini 3.8 Flash",
+            "DeepSeek V4 Pro 0423",
+            "Qwen4 35B A3B",
             "gpt-oss-120b"
         ]
     }
