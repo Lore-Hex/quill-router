@@ -1,5 +1,6 @@
 /* NYTE Confidential API, brand v3 design pass (HANDOFF-nyte-confidential-v3-2026-11-06).
-   Loads after brand-v3.css, only when api is switched on in nyte-brand-v3.json. */
+   Loads after brand-v3.css, only when api is switched on in nyte-brand-v3.json.
+   The Pool page (pool-v3.html) shares it through nyte_v2.V3_SHEETS. */
 
 /* Hero: lime field, copy left, the fails-closed illustration right. */
 .hero-api{display:block;min-height:0;padding:96px 0 80px;text-align:left}
@@ -103,6 +104,9 @@
 .v3-faq summary::after{content:"";flex:none;width:20px;height:20px;background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23151311' stroke-width='1.5'%3E%3Cpath d='M5.5 8.5 L12 15 L18.5 8.5'/%3E%3C/svg%3E") center/contain no-repeat;transition:transform .15s}
 .v3-faq details[open] summary::after{transform:rotate(180deg)}
 .v3-faq details p{max-width:none;padding:0 40px 24px 0;font-size:17px;line-height:1.55;color:var(--ink)}
+
+/* Field names in running text (the Pool page shares this sheet). */
+.v3-start-copy code,.v3-faq code{font:400 .94em/1 var(--font-mono)}
 
 /* Closing CTA: yellow field (layout shared in brand-v3.css). */
 .v3-cta{background:var(--yellow)}

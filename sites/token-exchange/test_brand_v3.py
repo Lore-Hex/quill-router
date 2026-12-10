@@ -120,6 +120,39 @@ class BrandV3Tests(unittest.TestCase):
         for markup in (main(page), main(legacy)):
             self.assertNotRegex(markup, r'class="hero|class="[^"]*\b(hero|closing|closing-copy|close-photo|cw-download)\b')
 
+    def test_pool_page_shares_the_confidential_sheet_and_states_the_api_reference(self):
+        with mock.patch.dict(os.environ, {"NYTE_BRAND_V3_PREVIEW": ""}):
+            page = render_nyte("pool")
+        # Its own body, laid out by the Confidential page's sheet, which loads after brand-v3.css.
+        self.assertGreater(page.index('/assets/nyte-v2/api-v3.css?v='), page.index(SHEET))
+        self.assertNotIn('pool-v3.css', page)
+        self.assertNotIn('{{', page)
+        self.assertEqual(page.count('class="v3-band" preserveAspectRatio="none"'), 1)
+        self.assertIn('aria-label="Demand and supply lines meet at the exchange square"', page)
+        self.assertIn('data-nyte-page="pool"', page)
+        # brand-v3.css gives it every page rule the other rebuilt pages get (grid, type, buttons, header,
+        # footer); without them its container is narrower than the sheet's full-bleed hero art expects.
+        css = (nyte_v2.SOURCE / "brand-v3.css").read_text()
+        rebuilt = [line for line in css.splitlines() if '[data-nyte-page="maple"]' in line]
+        self.assertGreater(len(rebuilt), 10)
+        for line in rebuilt:
+            self.assertIn('[data-nyte-page="pool"]', line)
+        # analytics.js names CTA positions from a class starting "hero" and from .closing.
+        self.assertIn('<section class="hero-api">', page)
+        self.assertIn('<section class="v3-cta closing">', page)
+        for hook in ('id="start"', 'id="instant"', 'class="v3-code-copy"',
+                     '"https://api.trustedrouter.com/api/beta/batches"'):
+            self.assertIn(hook, page)
+        self.assertEqual(page.count('href="/pool#start"'), 2)
+        for path in ("/docs/pool", "/docs/pool/providers", "/console/pool", "/console/api-keys"):
+            self.assertRegex(page, rf'href="https://trustedrouter\.com{re.escape(path)}\?')
+        # The figures it states are the API reference's.
+        reference = (nyte_v2.HERE.parents[1] / "src/trusted_router/templates/public/pool_docs.html").read_text()
+        for figure in ("From 60 seconds to 28 days", "At most 50,000 requests per batch", "at least 10% above the cheapest offer"):
+            self.assertIn(figure, reference)
+        for figure in ("a wait from 60 seconds to 28 days", "up to 50,000 per batch", "at least 10% above both the cheapest offer"):
+            self.assertIn(figure, page)
+
     def test_listed_pages_exist(self):
         self.assertLessEqual(nyte_v2.OLD_BRAND_PAGES, set(PAGES))
 
