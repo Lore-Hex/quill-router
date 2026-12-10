@@ -138,6 +138,10 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
         assert routes.count(pool_orders_route) == int(pool_orders)
         if pool_orders:
             routes.remove(pool_orders_route)
+    tape_route = ["/v1/pool/prices", ["GET"], "register_pool_prices.<locals>.pool_prices"]
+    assert routes.count(tape_route) == int(pool_orders)
+    if pool_orders:
+        routes.remove(tape_route)
     # The BYOK documentation page and its slash alias are public HTML only.
     # Pin their identities and absence on other surfaces; retain every frozen
     # API, lifecycle, and state assertion below.
@@ -580,6 +584,8 @@ def test_existing_factory_code_matches_frozen_main_below_worker_branch():
     console, = [s for s in node.body if isinstance(s, ast.If)
                 and ast.unparse(s.test) == "surface in {'combined', 'control'}"
                 and ast.unparse(s.body[0]) == "register_oauth_routes(app, api)"]
+    tape, = [s for s in console.body if ast.unparse(s) == "register_pool_prices(app, settings)"]
+    console.body.remove(tape)
     pool, = [s for s in console.body if isinstance(s, ast.If)
              and ast.unparse(s.test) == "settings.auction_enabled"]
     assert ast.dump(pool) == ast.dump(ast.parse(

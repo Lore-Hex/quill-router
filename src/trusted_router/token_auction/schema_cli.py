@@ -62,7 +62,30 @@ class _UnusedCreditStore:
 
 
 def _parser() -> argparse.ArgumentParser:
-    return argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--minute-tape-index-only", action="store_true",
+                        help="Build only the public history index, without blocking auction writes.")
+    return parser
+
+
+def _build_minute_tape_index(service: Any) -> None:
+    # This one-shot job owns its pool; the session is discarded at exit. A
+    # concurrent index build cannot run inside a PostgreSQL transaction.
+    with service.book_pool.connection() as conn:
+        conn.autocommit = True
+        conn.execute("SET lock_timeout = '2s'")
+        conn.execute("SET statement_timeout = '180s'")
+        conn.execute(
+            """CREATE INDEX CONCURRENTLY IF NOT EXISTS auction_events_minute_tape
+               ON auction_events (grade, at DESC) INCLUDE (clear_id)
+               WHERE kind = 'round_cleared' AND NOT (detail ? 'solo')"""
+        )
+        ready = conn.execute(
+            """SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('auction_events_minute_tape')
+               AND indrelid = to_regclass('auction_events')"""
+        ).fetchone()
+        if not ready or not ready[0]:
+            raise RuntimeError("minute tape index is invalid")
 
 
 def main(
@@ -74,7 +97,7 @@ def main(
     service_factory: Callable[..., Any] = build_auction_service,
 ) -> int:
     logging.basicConfig(level=logging.INFO)
-    _parser().parse_args(argv)
+    args = _parser().parse_args(argv)
 
     if settings is None:
         try:
@@ -118,19 +141,23 @@ def main(
 
     exit_code = 0
     try:
-        result = active_service.apply_schema()
-        payload = json.dumps(
-            {
-                "added_grades": list(result.added_grades),
-                "book_id": result.book_id,
-                "configured_grades": list(active_service.grades),
-                "schema": result.schema,
-                "schema_created": result.schema_created,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        logger.info("auction_schema.applied %s", payload)
+        if args.minute_tape_index_only:
+            _build_minute_tape_index(active_service)
+            logger.info("auction_schema.minute_tape_index_ready")
+        else:
+            result = active_service.apply_schema()
+            payload = json.dumps(
+                {
+                    "added_grades": list(result.added_grades),
+                    "book_id": result.book_id,
+                    "configured_grades": list(active_service.grades),
+                    "schema": result.schema,
+                    "schema_created": result.schema_created,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            logger.info("auction_schema.applied %s", payload)
     except Exception as exc:
         logger.error(
             "auction_schema.failed error_type=%s where=%s",

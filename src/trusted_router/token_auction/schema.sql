@@ -535,6 +535,12 @@ CREATE INDEX IF NOT EXISTS auction_events_by_order
     ON auction_events (order_id, event_id)
     WHERE order_id IS NOT NULL;
 
+-- Scheduled clears only. An Instant fill also writes auction_clears, but
+-- its pay-as-bid price is not the minute auction's clearing price.
+CREATE INDEX IF NOT EXISTS auction_events_minute_tape
+    ON auction_events (grade, at DESC) INCLUDE (clear_id)
+    WHERE kind = 'round_cleared' AND NOT (detail ? 'solo');
+
 CREATE OR REPLACE FUNCTION auction_events_refuse_change() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN

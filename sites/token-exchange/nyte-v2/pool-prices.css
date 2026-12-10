@@ -1,0 +1,22 @@
+.pool-prices { padding: 48px 0 72px; }
+.pool-prices p { max-width: 72ch; margin: 16px 0; }
+.pool-prices label, .pool-prices figcaption, .pool-prices caption { font-weight: 500; }
+.pool-prices label { display: block; margin: 24px 0 6px; }
+.pool-prices select { max-width: 100%; min-height: 44px; padding: 5px 12px; font: inherit; background: white; color: var(--ink); border: 1px solid currentColor; }
+.pool-prices #price-status { font-size: 22px; font-variant-numeric: tabular-nums; }
+.pool-prices figure { margin: 20px 0 32px; }
+.pool-prices svg { display: block; width: 100%; height: 140px; margin-top: 10px; border-block: 1px solid var(--ink); }
+.pool-prices svg line { stroke: var(--ink); stroke-dasharray: 5 5; vector-effect: non-scaling-stroke; }
+.pool-prices svg circle { fill: var(--ink); }
+.price-axis { display: flex; justify-content: space-between; }
+.pool-prices caption { text-align: left; margin-bottom: 10px; }
+.pool-prices table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.pool-prices td, .pool-prices th { text-align: right; padding: 10px 4px; border-bottom: 1px solid var(--ink); overflow-wrap: anywhere; }
+.pool-prices td:first-child, .pool-prices th:first-child { text-align: left; }
+.pool-prices td small { display: block; color: var(--ink-2); }
+.pool-prices button { margin-top: 16px; }
+.pool-prices [hidden] { display: none; }
+.pool-prices .price-note, .price-axis { font-size: 14px; }
+@media (max-width: 600px) {
+  .pool-prices table { font-size: 14px; table-layout: fixed; }
+}

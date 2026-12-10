@@ -98,6 +98,7 @@ from trusted_router.routes.oauth_authorized_apps import register_oauth_authorize
 from trusted_router.routes.oauth_keys import register_oauth_key_routes
 from trusted_router.routes.payouts import register_payout_routes
 from trusted_router.routes.pool_orders import register_pool_orders_routes
+from trusted_router.routes.pool_prices import register_pool_prices
 from trusted_router.routes.provider_portal import register_provider_portal_routes
 from trusted_router.routes.public import (
     register_control_plane_evidence,
@@ -850,6 +851,7 @@ def create_app(
     api = _make_api_router(settings, surface)
     if surface in {"combined", "control"}:
         register_oauth_routes(app, api)
+        register_pool_prices(app, settings)
         register_console_routes(app)
         register_provider_portal_routes(app)
         if settings.auction_enabled:
