@@ -30,7 +30,7 @@ def test_prompt_caching_docs_explain_usage_cache(client: TestClient) -> None:
     for value in ("hit_and_write", "explicit", "implicit"):
         assert f"<code>{value}</code>" in response.text
     assert "left out on routes that hide the serving provider" in response.text
-    assert "usage.prompt_tokens_details.cache_write_tokens" in response.text
+    assert "<code>cache_write_tokens</code> to <code>prompt_tokens_details</code>" in response.text
 
 
 def test_prompt_caching_docs_state_routing_and_retention_limits(client: TestClient) -> None:
