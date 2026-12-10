@@ -4,7 +4,7 @@
       <div class="inner">
         <i class="v3-bar" aria-hidden="true"></i>
         <h1>Pool. Batch inference, priced every minute.</h1>
-        <p class="lede">Name a capability grade, the most you will pay and how long you can wait. <span class="d">Each minute Pool sets one price per grade. Your requests run when that price is at or below your limit, and you pay the price, never more.</span></p>
+        <p class="lede">Name a capability grade, the most you will pay and how long you can wait. <span class="d">Each minute an auction sets one price for everyone it matches, never above their limits. What no round reaches by your deadline runs at the ordinary price, or not at all if you choose “cancel”.</span></p>
         <div class="btns">
           <a class="btn btn-primary" href="/pool#start">Send a batch</a>
           <a class="btn btn-secondary" href="https://trustedrouter.com/docs/pool" target="_blank" rel="noopener">API reference{{arrow}}</a>
@@ -18,12 +18,12 @@
   <section class="v3-prot">
     <div class="wrap">
       <i class="v3-bar" aria-hidden="true"></i>
-      <h2>One auction a minute. <em>One price per grade.</em></h2>
+      <h2>An auction every minute. <em>One price for everyone matched.</em></h2>
       <ol class="v3-prot-list">
         <li><span class="n" aria-hidden="true">01</span><div><h3>Place a batch</h3><p>Pick a grade: Advanced, Professional or Efficient. Set your max price as a percent of the grade’s index, and a wait from 60 seconds to 28 days.</p></div></li>
-        <li><span class="n" aria-hidden="true">02</span><div><h3>Each minute, one price</h3><p>Buyers’ limits meet providers’ asks. Every buyer matched in that minute’s auction pays the same price.</p></div></li>
-        <li><span class="n" aria-hidden="true">03</span><div><h3>Your requests run</h3><p>At the round’s price, never above your limit. Each result names the model that ran it.</p></div></li>
-        <li><span class="n" aria-hidden="true">04</span><div><h3>Then the deadline</h3><p>What no round reached by your deadline runs at the ordinary price. Or choose “cancel”: it does not run and costs nothing.</p></div></li>
+        <li><span class="n" aria-hidden="true">02</span><div><h3>Each minute, one price</h3><p>Buyers’ limits meet providers’ asks for the capacity on offer. Everyone matched in that minute’s auction pays the same price, at or below their limit.</p></div></li>
+        <li><span class="n" aria-hidden="true">03</span><div><h3>Your requests run</h3><p>When the price reaches your limit and there is capacity. Higher bids are filled first, so a batch may fill over several rounds. Each result names the model that ran it.</p></div></li>
+        <li><span class="n" aria-hidden="true">04</span><div><h3>Then the deadline</h3><p>What no round reached by your deadline runs at the ordinary price, which can be above your bid. With <code>"on_deadline": "cancel"</code> it does not run and costs nothing.</p></div></li>
       </ol>
     </div>
   </section>
@@ -32,8 +32,9 @@
     <div class="wrap">
       <div class="v3-start-copy">
         <i class="v3-bar" aria-hidden="true"></i>
-        <h2>Keep your API key. <em>Add a pool block.</em></h2>
-        <p>Send the batch to TrustedRouter’s batch API with a grade as the model and a pool block. Need it now? Set <code>finish_within</code> to <code>"instant"</code> for a match at once, at your own max price.</p>
+        <h2>Same account and credits. <em>Add a pool block.</em></h2>
+        <p>Send the batch to TrustedRouter’s batch API with a grade as the model and a pool block. Batches are text only, and some request fields are refused: the <a href="https://trustedrouter.com/docs/pool" target="_blank" rel="noopener">API reference</a> lists them.</p>
+        <p>Need it now? Set <code>finish_within</code> to <code>"instant"</code>. Your batch is matched at once at your own max price, and what it does not match runs at the ordinary price.</p>
       </div>
       <div class="code-scroll v3-code">
         <div class="v3-code-head"><span class="v3-label">Python</span><span class="v3-code-tools"><button class="code-next" type="button" aria-label="Scroll code right" hidden><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m9 5 7 7-7 7"/></svg></button><button class="v3-code-copy" type="button" aria-label="Copy Python"><svg class="v3-code-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M9 9 L20 9 L20 20 L9 20 L9 9"/><path d="M15 7.25 L15 4 L4 4 L4 15 L7.25 15"/></svg><svg class="v3-code-done" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4.5 12.5 L9.5 17.5 L19.5 7"/></svg></button></span></div>
@@ -51,12 +52,12 @@
       <div class="v3-faq-list">
         <details><summary>What is a grade?</summary><p>A floor on capability: Advanced, Professional or Efficient. Any model on the grade’s list may run a request, and each result names the model that ran it.</p></details>
         <details><summary>Where does the index come from?</summary><p>It is updated once a day from real usage on TrustedRouter at ordinary (spot) prices. Pool trades are left out, so Pool prices never move the index.</p></details>
-        <details id="instant"><summary>What is Pool Instant?</summary><p>Send <code>"finish_within": "instant"</code> and your batch is matched at once against providers with free capacity, in a match of its own. You pay your own max price, which must be at least 10% above both the cheapest offer and the best bid other buyers have waiting for the minute’s auction. What is not matched runs at once at the ordinary price.</p></details>
-        <details><summary>Are my prompts kept confidential?</summary><p>By default every request runs on a confidential-compute route that TrustedRouter has verified. Choose <code>"min_privacy": "open"</code> for more capacity and often a lower price, with no confidentiality promise.</p></details>
-        <details><summary>How am I charged?</summary><p>When the batch is accepted, its worst case at your limit is held from your credits. You pay for the tokens that ran, at the price of the round that ran them; the rest of the hold is released when the order is final.</p></details>
-        <details><summary>What can a batch contain?</summary><p>Text requests to chat completions, responses or messages, up to 50,000 per batch.</p></details>
+        <details id="instant"><summary>What is Pool Instant?</summary><p>Send <code>"finish_within": "instant"</code> and your batch is matched at once against providers with free capacity, in a match of its own. You pay your own max price, which must be at least 10% above both the cheapest offer and the best bid other buyers have waiting for the minute’s auction. What is not matched runs at once at the ordinary price, so an Instant batch must use <code>"on_deadline": "spot"</code>. If the match cannot run at that moment, the batch is handled as an ordinary 60-second order.</p></details>
+        <details><summary>Are my prompts kept confidential?</summary><p>By default every request runs on a confidential-compute route that TrustedRouter has verified. Choose <code>"min_privacy": "open"</code> to join a second auction for the grade, with its own price each minute: more capacity and often a lower price, with no confidentiality promise.</p></details>
+        <details><summary>How am I charged?</summary><p>When the batch is accepted, its worst case at your limit is held from your credits. You pay for the tokens that ran: at the round’s price in the auction, at your max price with Pool Instant, and at the ordinary price for what runs after a missed deadline. The rest of the hold is released when the order is final.</p></details>
+        <details><summary>What can a batch contain?</summary><p>Text requests to chat completions, responses or messages, up to 50,000 per batch, with no provider, models, web search, orchestration tools or n above 1. API keys with a spend cap are refused for now, and an “open” batch refuses thinking and reasoning settings. The <a href="https://trustedrouter.com/docs/pool" target="_blank" rel="noopener">API reference</a> lists every rule.</p></details>
         <details><summary>Where do I see my orders?</summary><p>On the <a href="https://trustedrouter.com/console/pool" target="_blank" rel="noopener">Pool page</a> of the TrustedRouter console, or with <code>GET /pool/orders</code> and a management key.</p></details>
-        <details><summary>Can I sell capacity in Pool?</summary><p>Yes. Set your lowest price and how many requests you run at once; every provider that gets work in a minute is paid that minute’s price, never below its own. Selling is turned on one provider at a time. See <a href="https://trustedrouter.com/docs/pool/providers" target="_blank" rel="noopener">Pool for providers</a>.</p></details>
+        <details><summary>Can I sell capacity in Pool?</summary><p>Yes. Set your lowest price and how many requests you run at once. Your work is priced at or above your price: the minute’s price, or an Instant buyer’s max price. Pool’s fee comes out of your side, and you are paid for the requests you finish. Selling is turned on one provider at a time. See <a href="https://trustedrouter.com/docs/pool/providers" target="_blank" rel="noopener">Pool for providers</a>.</p></details>
         <details><summary>Is this a securities or crypto exchange?</summary><p>No. NYTE sells AI inference, billed by the token.</p></details>
       </div>
     </div>

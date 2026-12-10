@@ -99,12 +99,12 @@ PAGES = {
         "builder": "index",
         "body": "index-page.html",
     },
-    # Built for brand v3 only: it has no pre-v3 body to fall back to.
+    # Built for brand v3 only (V3_ONLY_PAGES): it has no pre-v3 body to fall back to.
     "pool": {
         "route": "/pool",
         "label": "Pool",
         "title": "Pool: batch inference at auction | New York Token Exchange",
-        "description": "Name a grade, your max price and how long you can wait. Pool sets one price per grade every minute; your requests run at that price, never above your limit.",
+        "description": "A batch auction for AI inference. Name a grade, your max price and how long you can wait; each minute’s auction sets one price, never above a matched buyer’s limit.",
         "group": "exchange",
         "menu_description": "Batch inference, priced every minute",
         "body": "nyte-v2/pool-v3.html",
@@ -357,10 +357,13 @@ CITIES = json.loads((HERE / "nyte-cities.json").read_text())
 # that keep the old look. NYTE_BRAND_V3_PREVIEW=1 repaints every page in a local build.
 OLD_BRAND_PAGES = set(json.loads((HERE / "nyte-brand-v3.json").read_text())["old_brand_pages"])
 BRAND_V3_PAGES = set(PAGES) - OLD_BRAND_PAGES
+# Pages that exist only in brand v3: with no old look to restore, listing one in
+# nyte-brand-v3.json leaves it on v3.
+V3_ONLY_PAGES = {"pool"}
 
 
 def uses_brand_v3(page: str) -> bool:
-    return os.environ.get("NYTE_BRAND_V3_PREVIEW") == "1" or page in BRAND_V3_PAGES
+    return os.environ.get("NYTE_BRAND_V3_PREVIEW") == "1" or page in BRAND_V3_PAGES or page in V3_ONLY_PAGES
 
 
 def legacy_share_image_used(market: dict) -> bool:

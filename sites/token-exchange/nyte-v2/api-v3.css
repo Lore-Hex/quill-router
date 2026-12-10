@@ -106,7 +106,7 @@
 .v3-faq details p{max-width:none;padding:0 40px 24px 0;font-size:17px;line-height:1.55;color:var(--ink)}
 
 /* Field names in running text (the Pool page shares this sheet). */
-.v3-start-copy code,.v3-faq code{font:400 .94em/1 var(--font-mono)}
+.v3-prot-list code,.v3-start-copy code,.v3-faq code{font:400 .94em/1 var(--font-mono)}
 
 /* Closing CTA: yellow field (layout shared in brand-v3.css). */
 .v3-cta{background:var(--yellow)}
