@@ -1,12 +1,12 @@
 # Every guard of every action, and what breaks when it alone is removed.
 # Written by proofs/guard_sweep.py. Each `why` is written by hand and kept.
 
-inputs_sha256 = "a8f7f7388b43753da2a42167be3097265b6dae17cc3a83f326cdf26d8f50cf02"
+inputs_sha256 = "efd7802e89178d3872a89aae71d182610b21bd096379b6f4477fbc72fbf67370"
 
 # The distinct states each configuration reaches with every guard in place.
 [states]
-"SettleAnswers.cfg" = 165160
-"SettleAnswers.live.cfg" = 23299
+"SettleAnswers.cfg" = 185992
+"SettleAnswers.live.cfg" = 24197
 "SettleAnswers.three.cfg" = 15843
 
 [[guard]]
@@ -34,11 +34,7 @@ Without it the gateway sends a new terminal after the row is written, and Python
 [[guard]]
 action = "Send"
 text = '''/\ t = "settle" => wire # "refused"'''
-breaks = "nothing"
-reaches = "new states"
-why = '''
-A wire that refused the settle ends each call of it with an error until the gateway parks the copy and its sweeper replays the older-wire body (Park). Without it a new send of the refused settle reaches Python before it is parked, which is where Park leads one step later, since a parked wire differs from a live one only in that it is not refused again: new states, none a claim reads differently. With this guard and its four like it (Send, EdgeSend, Retake, Settled, Missing) only the parked copy reaches the lease, which C3's mutant the-gateway-never-parks relies on.
-'''
+breaks = "RefusedIsNotAsked"
 
 [[guard]]
 action = "EdgeSend"
@@ -66,7 +62,7 @@ Without it the edge takes a settle after the row is written and asks the owner. 
 action = "EdgeSend"
 text = '''/\ wire # "refused"'''
 breaks = "nothing"
-reaches = "new states"
+reaches = "no new state"
 why = '''
 A wire that refused the settle ends each call of it with an error until the gateway parks the copy and its sweeper replays the older-wire body (Park). Without it the edge takes the refused settle before it is parked, which is where Park leads one step later, since a parked wire differs from a live one only in that it is not refused again: new states, none a claim reads differently. With this guard and its four like it (Send, EdgeSend, Retake, Settled, Missing) only the parked copy reaches the lease, which C3's mutant the-gateway-never-parks relies on.
 '''
@@ -103,11 +99,7 @@ The gateway retries a body it sent. Without it a retry carries the settle's othe
 [[guard]]
 action = "Retake"
 text = '''/\ t = "settle" => wire # "refused"'''
-breaks = "nothing"
-reaches = "new states"
-why = '''
-A wire that refused the settle ends each call of it with an error until the gateway parks the copy and its sweeper replays the older-wire body (Park). Without it a retry of the refused settle reaches Python before it is parked, which is where Park leads one step later, since a parked wire differs from a live one only in that it is not refused again: new states, none a claim reads differently. With this guard and its four like it (Send, EdgeSend, Retake, Settled, Missing) only the parked copy reaches the lease, which C3's mutant the-gateway-never-parks relies on.
-'''
+breaks = "RefusedIsNotAsked"
 
 [[guard]]
 action = "Retake"
@@ -141,7 +133,7 @@ text = '''/\ ~gone'''
 breaks = "nothing"
 reaches = "new states"
 why = '''
-Rows that retention deleted cannot answer: the call gets a 404 instead (Missing). Without it a terminal is answered from deleted rows as it was before they went: the states are those of an answer from the rows with retention after, which nothing forbids: no new state.
+Rows that retention deleted cannot answer: the call gets a 404 instead (Missing). Without it a terminal is answered from deleted rows as it was before they went. The states are new, since the answer from the rows now comes after retention set gone, but each matches one where the answer came first and retention after: the same told, toldcopy and rows, which are all the claims read: new states, none a claim reads differently.
 '''
 
 [[guard]]
@@ -252,6 +244,41 @@ Staging a staged record again is a step to the same state.
 '''
 
 [[guard]]
+action = "Spoil"
+text = '''/\ decided = "settle"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Only a won settle's record is staged, and only a staged record is read (Readable, Facts). Without it a record turns bad before the lease decides, or once it decided otherwise: nothing reads it then, and a settle that wins later is in the state a record turning bad just after the win reaches: new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "Spoil"
+text = '''/\ row = "open"'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+The defect is in the record, and matters only before the rows are written. Without it the record turns bad after the write; each such state is the one where it turned bad just before, since writing the rows does not look at the record (C2): no new state.
+'''
+
+[[guard]]
+action = "Spoil"
+text = '''/\ ~bad'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Without it a record already bad turns bad again, which changes nothing but one more fault spent, and leaves fewer for the rest: new states, since faults count, and none a claim reads differently.
+'''
+
+[[guard]]
+action = "Spoil"
+text = '''/\ faults < MaxFaults'''
+breaks = "TypeOK"
+why = '''
+A bound of the model: the faults of every actor together. A winner's record that does not match its row, or cannot be read, is one: a defect.
+'''
+
+[[guard]]
 action = "WriteRow"
 text = '''/\ decided # "none"'''
 breaks = "TypeOK"
@@ -302,7 +329,7 @@ text = '''/\ p = "edge" => up'''
 breaks = "nothing"
 reaches = "new states"
 why = '''
-The edge asks only the owner. Without it the edge is told the decision with the owner gone, as it would have been just before the owner left: no new state.
+The edge asks only the owner. Without it the edge is told the decision with the owner gone. The states are new, since the edge now holds an answer beside an owner that is down, but the answer is the decision, as it was just before the owner left, and the claims read only what the edge then tells the gateway, which is the same: new states, none a claim reads differently.
 '''
 
 [[guard]]
@@ -458,9 +485,32 @@ breaks = "CallsKeepTheirBodies"
 
 [[guard]]
 action = "PassThrough"
-text = '''/\ \/ pc["edge"] = "ask" /\ ~up \/ pc["edge"] = "asked" /\ (ans["edge"] # "settle" \/ ~Readable("edge"))'''
+text = '''/\ EdgeLets("edge")'''
 breaks = "AnsweredAtLast"
 cfg = "live"
+
+[[guard]]
+action = "PassThrough"
+text = '''/\ wire = "live"'''
+breaks = "RefusedIsNotAsked"
+
+[[guard]]
+action = "PassRefused"
+text = '''/\ EdgeLets("edge")'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Without it, once the wire refused the settle, the edge's call may end in the error when the edge would answer it itself, or while it still waits for the owner: as if the edge stopped answering, a crash at no fault. The gateway still holds its copy, parked or about to be, and its replays reach Python (Retake): new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "PassRefused"
+text = '''/\ wire # "live"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Python ends a passed-through request in the error only once the wire refused its ticket. Without it the edge's call may end so on a live wire too: as if the edge stopped answering, a crash at no fault, and the gateway still holds its copy and retries it (Retake): new states, none a claim reads differently.
+'''
 
 [[guard]]
 action = "Refuse"

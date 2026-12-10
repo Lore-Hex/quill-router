@@ -3029,6 +3029,32 @@ new = '''
     /\ UNCHANGED << lease, records, procs, told, toldcopy, sent, sends, faults >>
 '''
 
+# A retry of a settle its wire refused asks the lease again on that wire,
+# though Python ends it in the error first.
+[[SettleAnswers.mutants]]
+name = "a-retry-asks-on-a-refused-wire"
+violates_property = "RefusedIsNotAsked"
+old = '''
+    /\ IF row = "open" /\ wire # "refused"
+'''
+new = '''
+    /\ IF row = "open"
+'''
+
+# Once the copy is parked, the edge hands Python a request whose ticket
+# the wire refused, and Python asks the lease for it.
+[[SettleAnswers.mutants]]
+name = "the-edge-hands-on-a-refused-ticket"
+violates_property = "RefusedIsNotAsked"
+old = '''
+    /\ EdgeLets("edge")
+    /\ wire = "live"
+'''
+new = '''
+    /\ EdgeLets("edge")
+    /\ wire # "refused"
+'''
+
 # A settle told to retry is dropped: nothing else keeps it.
 [[SettleAnswers.mutants]]
 name = "the-gateway-drops-its-copy"
@@ -3036,7 +3062,7 @@ violates = "HeldUntilAnswered"
 old = '''
     /\ job[h] = "settle"
     /\ ans[h] \notin Decisions \/ (ans[h] = "settle" /\ ~Readable(h))
-    /\ IF row = "open"
+    /\ IF row = "open" /\ wire # "refused"
        THEN /\ pc' = [pc EXCEPT ![h] = "ask"]
             /\ ans' = [ans EXCEPT ![h] = "none"]
             /\ UNCHANGED << job, copy >>
@@ -3080,12 +3106,12 @@ violates = "ToldTheTruth"
 old = '''
     /\ ans[p] = "settle"
     /\ job[p] = "settle" => Readable(p)
-    /\ toldcopy' = IF job[p] # "settle" THEN toldcopy ELSE IF Readable(p) THEN wincopy ELSE copy[p]
+    /\ toldcopy' = IF job[p] # "settle" THEN toldcopy ELSE Facts(p)
 '''
 new = '''
     /\ ans[p] = "settle" \/ (job[p] = "settle" /\ ans[p] = "recorded")
     /\ job[p] = "settle" /\ ans[p] = "settle" => Readable(p)
-    /\ toldcopy' = IF job[p] # "settle" THEN toldcopy ELSE IF ans[p] = "settle" /\ Readable(p) THEN wincopy ELSE copy[p]
+    /\ toldcopy' = IF job[p] # "settle" THEN toldcopy ELSE IF ans[p] = "settle" THEN Facts(p) ELSE copy[p]
 '''
 
 # A settle that finds the row written is told finished whatever it records.
@@ -3104,7 +3130,7 @@ new = '''
 name = "a-finished-answer-from-its-own-body"
 violates = "WinnersFacts"
 old = '''
-    /\ toldcopy' = IF job[p] # "settle" THEN toldcopy ELSE IF Readable(p) THEN wincopy ELSE copy[p]
+    /\ toldcopy' = IF job[p] # "settle" THEN toldcopy ELSE Facts(p)
 '''
 new = '''
     /\ toldcopy' = IF job[p] # "settle" THEN toldcopy ELSE copy[p]
@@ -3123,6 +3149,18 @@ new = '''
     /\ ans[p] = "settle"
 '''
 
+# A settle with another body is answered finished from the winner's staged
+# record, though the record does not match its row.
+[[SettleAnswers.mutants]]
+name = "a-settle-answered-from-a-bad-record"
+violates = "WinnersFacts"
+old = '''
+Readable(p) == copy[p] = wincopy \/ (p # "edge" /\ ((staged /\ ~bad) \/ (row = "settle" /\ ~gone)))
+'''
+new = '''
+Readable(p) == copy[p] = wincopy \/ (p # "edge" /\ (staged \/ (row = "settle" /\ ~gone)))
+'''
+
 # A settle told anything but a decision is told kept, and the gateway
 # forgets the only copy.
 [[SettleAnswers.mutants]]
@@ -3131,7 +3169,7 @@ violates = "OnlyARefundIsKept"
 old = '''
     /\ job[h] = "settle"
     /\ ans[h] \notin Decisions \/ (ans[h] = "settle" /\ ~Readable(h))
-    /\ IF row = "open"
+    /\ IF row = "open" /\ wire # "refused"
        THEN /\ pc' = [pc EXCEPT ![h] = "ask"]
             /\ ans' = [ans EXCEPT ![h] = "none"]
             /\ UNCHANGED << job, copy >>
@@ -3156,7 +3194,7 @@ violates = "OnlyARefundIsKept"
 old = '''
     /\ job[h] = "settle"
     /\ ans[h] \notin Decisions \/ (ans[h] = "settle" /\ ~Readable(h))
-    /\ IF row = "open"
+    /\ IF row = "open" /\ wire # "refused"
        THEN /\ pc' = [pc EXCEPT ![h] = "ask"]
             /\ ans' = [ans EXCEPT ![h] = "none"]
             /\ UNCHANGED << job, copy >>
@@ -3166,7 +3204,7 @@ old = '''
 new = '''
     /\ job[h] = "settle"
     /\ \/ /\ ans[h] \notin Decisions
-          /\ IF row = "open"
+          /\ IF row = "open" /\ wire # "refused"
              THEN /\ pc' = [pc EXCEPT ![h] = "ask"]
                   /\ ans' = [ans EXCEPT ![h] = "none"]
                   /\ UNCHANGED << job, copy >>

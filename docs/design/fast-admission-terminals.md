@@ -471,9 +471,11 @@ settle at the lease as it does today.
 A finished answer, on either wire, states the winner's facts, never a losing
 body's. The owner's answer carries the winning record's digest (step 6). When
 it is the digest of the record Python sent, the answer is built from that
-record and the row Python read. When it is not, a retry whose body differs,
-it is built from the winner's record, read from the staged records or, once
-the auditor has written it, the row; a winner not yet readable answers retry.
+record and the row Python read. When it is not, a retry whose body differs, it
+is built from the winner's record, read from the staged records or, once the
+auditor has written it, the row; a winner not yet readable answers retry. A
+staged record that does not match its row, or cannot be read, is not readable:
+it is never written (§4.3), and the retry waits until a person writes the row.
 Python does not read the row again for a winner it sent, as today's
 already-settled reply does, since the auditor may not have written it.
 
@@ -911,14 +913,16 @@ its outcome recorded. `SettleAnswers` models what the gateway is told: every
 answer the lease's decision or a retry, the edge's owner-only settle beside
 Python's, a settle answered finished only as the lease's winner and with the
 winner's facts, only a refund told it is kept, and the gateway's copy held
-until it has a final answer, which it has at last, a 404 for rows retention
-deleted ending only a terminal whose request was recorded. `WinnerRepair`
-models how a won settle comes to be written: a winner quarantined for want of
-its record, its lease kept by its open row, written by the repair worker, two
-auditor nodes working one pack at once, and the lease retired only by the
-sweep, once no open row names it, a backfilled row included; and a winner whose
-rows retention deleted before a pack worked again reached them, or whose record
-does not match its row, quarantined for a person.
+until it has a final answer, which it has at last, a retry or a passed-through
+request on a wire that refused the settle ending in the error before it asks
+the lease, a 404 for rows retention deleted ending only a terminal whose
+request was recorded. `WinnerRepair` models how a won settle comes to be
+written: a winner quarantined for want of its record, its lease kept by its
+open row, written by the repair worker, two auditor nodes working one pack at
+once, and the lease retired only by the sweep, once no open row names it, a
+backfilled row included; and a winner whose rows retention deleted before a
+pack worked again reached them, or whose record does not match its row,
+quarantined for a person.
 
 ### 4.5 What follows a settle
 

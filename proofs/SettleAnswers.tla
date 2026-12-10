@@ -28,22 +28,25 @@
 (*   final answer, and retries what it holds once no call of it is in       *)
 (*   flight: a settle is kept nowhere else. A wire that refuses the settle  *)
 (*   for good (a ticket signed with a key Python no longer trusts, or bound *)
-(*   to other terms) ends the call with an error; the gateway parks the     *)
-(*   settle, and its sweeper replays the older-wire body, which carries no  *)
-(*   ticket, with no age limit (section 4.2). A call that finds the rows    *)
-(*   gone gets a 404, which ends the gateway's hold: the sweeper files a    *)
-(*   replay so answered as dead and replays it no more (classify,           *)
+(*   to other terms) ends the call with an error, and so does every later   *)
+(*   call that carries it, a retry or the edge's request passed through,    *)
+(*   before Python asks the lease; the gateway parks the settle, and its    *)
+(*   sweeper replays the older-wire body, which carries no ticket, with no  *)
+(*   age limit (section 4.2). A call that finds the rows gone gets a 404,   *)
+(*   which ends the gateway's hold: the sweeper files a replay so answered  *)
+(*   as dead and replays it no more (classify,                              *)
 (*   qcp:enclave-go/internal/settleoutbox/sweeper.go:584).                  *)
 (*                                                                          *)
 (*   Handlers: Python's routes. A handler asks the lease and follows the    *)
 (*   table in section 4.2. A settle that won is answered finished, with the *)
 (*   winner's facts: from its own body if that is the winner's, else from   *)
-(*   the winner's record, staged or written; with neither readable it       *)
-(*   answers retry. A refund told that the settle won is told only the      *)
-(*   outcome. Any other decision is said. Anything else answers retry for a *)
-(*   settle and kept for a refund, whose intent RecordHandover keeps. A     *)
-(*   terminal that finds its row written is answered from the row, and one  *)
-(*   that finds it gone, deleted by retention, with a 404                   *)
+(*   the winner's rows once written, or its record once staged if the       *)
+(*   record matches its row; with none of these readable it answers retry.  *)
+(*   A refund told that the settle won is told only the outcome. Any other  *)
+(*   decision is said. Anything else answers retry for a settle and kept    *)
+(*   for a refund, whose intent RecordHandover keeps. A terminal that finds *)
+(*   its row written is answered from the row, and one that finds it gone,  *)
+(*   deleted by retention, with a 404                                       *)
 (*   (src/trusted_router/routes/internal/gateway.py:4433).                  *)
 (*                                                                          *)
 (*   The edge. It answers a settle the lease's owner says won, asking only  *)
@@ -69,6 +72,12 @@
 (*     the lease decides. The winner's record may be staged first, or never *)
 (*     (its subscription may drop it). Retention may delete the written     *)
 (*     rows at any moment after (C4).                                       *)
+(*                                                                          *)
+(*   - A winner's record that does not match its row: its lease,            *)
+(*     authorization, workspace, key or charge is not that row's, or it     *)
+(*     cannot be read (section 4.3). It is one fault; a settle with another *)
+(*     body answers retry until a person writes the rows (WinnerRepair's    *)
+(*     B6, here C2).                                                        *)
 (*                                                                          *)
 (*   - The wires. Both, and the mode that finishes before it answers,       *)
 (*     follow one table. A retry prices as its first try did, from the      *)
@@ -126,6 +135,11 @@
 (*   CallsKeepTheirBodies. A call keeps the terminal and body the gateway   *)
 (*   sent it, the edge's handed to Python included.                         *)
 (*                                                                          *)
+(*   RefusedIsNotAsked. A wire that refused the settle never asks the lease *)
+(*   for it again: no handler starts a settle's call while the refused copy *)
+(*   waits to be parked, and the edge hands Python a request only while the *)
+(*   wire takes its ticket. Once parked, only the sweeper's replays ask.    *)
+(*                                                                          *)
 (*   GoneIsRecorded. A terminal whose hold a 404 ended had its request      *)
 (*   recorded first: the rows were written before retention deleted them.   *)
 (*                                                                          *)
@@ -159,6 +173,7 @@ VARIABLES
     wincopy,    \* the body of the settle that won, or "none"
     up,         \* the lease's owner can be reached
     staged,     \* the winner's record is staged
+    bad,        \* the winner's record does not match its row, or cannot be read
     row,        \* what the request's rows record, or "open"
     rowcopy,    \* the body of a settle the rows record, or "none"
     gone,       \* retention deleted the written rows
@@ -174,7 +189,7 @@ VARIABLES
     wire,       \* the settle's wire: "live", "refused", or "parked" for the sweeper
     faults      \* faults so far
 
-lease == << decided, wincopy, up, staged >>
+lease == << decided, wincopy, up, staged, bad >>
 records == << row, rowcopy, gone >>
 procs == << pc, job, copy, ans >>
 gateway == << told, toldcopy, held, sent, sends, wire >>
@@ -200,9 +215,18 @@ Take(p, j, c) ==
     /\ copy' = [copy EXCEPT ![p] = c]
 
 \* The winner's facts are readable to a process: its own body is the
-\* winner's, or, for Python, the winner's record is staged or written. The
-\* edge reads only the owner.
-Readable(p) == copy[p] = wincopy \/ (p # "edge" /\ (staged \/ (row = "settle" /\ ~gone)))
+\* winner's, or, for Python, the winner's rows are written, or its record
+\* is staged and matches its row. The edge reads only the owner.
+Readable(p) == copy[p] = wincopy \/ (p # "edge" /\ ((staged /\ ~bad) \/ (row = "settle" /\ ~gone)))
+
+\* The facts a process states for a settle that won, from what it reads: its
+\* own body, the written row, or the staged record, which states none of
+\* the winner's facts if it does not match its row; else its own body's.
+Facts(p) ==
+    IF copy[p] = wincopy THEN copy[p]
+    ELSE IF p # "edge" /\ row = "settle" /\ ~gone THEN rowcopy
+    ELSE IF p # "edge" /\ staged THEN (IF bad THEN "none" ELSE wincopy)
+    ELSE copy[p]
 
 ----------------------------------------------------------------------------
 (* The gateway's calls. A written row answers by itself.                    *)
@@ -288,20 +312,33 @@ Decide(d, c) ==
     /\ d \in Terminals => << d, c >> \in sent
     /\ decided' = d
     /\ wincopy' = IF d = "settle" THEN c ELSE "none"
-    /\ UNCHANGED << up, staged, records, procs, gateway, faults >>
+    /\ UNCHANGED << up, staged, bad, records, procs, gateway, faults >>
 
 \* The owner fails, abruptly.
 OwnerGone ==
     /\ up
     /\ up' = FALSE
-    /\ UNCHANGED << decided, wincopy, staged, records, procs, gateway, faults >>
+    /\ UNCHANGED << decided, wincopy, staged, bad, records, procs, gateway, faults >>
 
 \* The stager stages the winner's record.
 Stage ==
     /\ decided = "settle"
     /\ ~staged
     /\ staged' = TRUE
-    /\ UNCHANGED << decided, wincopy, up, records, procs, gateway, faults >>
+    /\ UNCHANGED << decided, wincopy, up, bad, records, procs, gateway, faults >>
+
+\* The winner's record does not match its row (its lease, authorization,
+\* workspace, key or charge is not that row's) or cannot be read: a defect,
+\* which costs a fault, before the rows are written. WinnerRepair leaves
+\* such a winner for a person, who writes its rows (C2).
+Spoil ==
+    /\ decided = "settle"
+    /\ row = "open"
+    /\ ~bad
+    /\ faults < MaxFaults
+    /\ bad' = TRUE
+    /\ faults' = faults + 1
+    /\ UNCHANGED << decided, wincopy, up, staged, records, procs, gateway >>
 
 \* The rows record the lease's decision, a settle with the winner's body
 \* (C2).
@@ -366,15 +403,15 @@ Crash(p) ==
 (* Acting on the answer: section 4.2's table. A final answer ends the       *)
 (* gateway's hold on its terminal.                                          *)
 
-\* The settle won. A settle's answer states the facts the handler can read:
-\* the winner's when they are readable (Readable), else only its own body's.
-\* So it is given only once they are readable; until then the settle
-\* answers retry. A refund is told only the settle's outcome.
+\* The settle won. A settle's answer states the facts the handler can read
+\* (Facts): the winner's when they are readable (Readable), else its own
+\* body's or none. So it is given only once they are readable; until then
+\* the settle answers retry. A refund is told only the settle's outcome.
 Won(p) ==
     /\ pc[p] = "asked"
     /\ ans[p] = "settle"
     /\ job[p] = "settle" => Readable(p)
-    /\ toldcopy' = IF job[p] # "settle" THEN toldcopy ELSE IF Readable(p) THEN wincopy ELSE copy[p]
+    /\ toldcopy' = IF job[p] # "settle" THEN toldcopy ELSE Facts(p)
     /\ told' = [told EXCEPT ![job[p]] = "settle"]
     /\ held' = [held EXCEPT ![job[p]] = FALSE]
     /\ Idle(p)
@@ -391,13 +428,16 @@ Otherwise(h) ==
 
 \* Anything else, for a settle, or a win whose facts are not readable yet:
 \* the gateway keeps its copy and retries. Its retry reaches Python again,
-\* the same body on the same wire, while the row is open; once the row is
-\* written, it is answered from the row (Settled).
+\* the same body on the same wire, while the row is open and the wire takes
+\* it, and once the copy is parked, as the sweeper's replay. On a wire that
+\* refused it, the retry ends in the error before it asks the lease: the
+\* gateway parks the copy, and its replays come later (Retake). Once the
+\* row is written, it is answered from the row (Settled).
 Retry(h) ==
     /\ pc[h] = "asked"
     /\ job[h] = "settle"
     /\ ans[h] \notin Decisions \/ (ans[h] = "settle" /\ ~Readable(h))
-    /\ IF row = "open"
+    /\ IF row = "open" /\ wire # "refused"
        THEN /\ pc' = [pc EXCEPT ![h] = "ask"]
             /\ ans' = [ans EXCEPT ![h] = "none"]
             /\ UNCHANGED << job, copy >>
@@ -416,15 +456,31 @@ Keep(h) ==
 
 \* The edge passes through what it does not answer: an owner it cannot
 \* reach, no answer, a lease that decided otherwise, or a winner whose body
-\* is not the edge's. Python takes the same request, with the same body.
+\* is not the edge's.
+EdgeLets(p) ==
+    \/ pc[p] = "ask" /\ ~up
+    \/ pc[p] = "asked" /\ (ans[p] # "settle" \/ ~Readable(p))
+
+\* Python takes the same request, with the same body, while the wire takes
+\* its ticket.
 PassThrough(h) ==
     /\ pc[h] = "idle"
-    /\ \/ pc["edge"] = "ask" /\ ~up
-       \/ pc["edge"] = "asked" /\ (ans["edge"] # "settle" \/ ~Readable("edge"))
+    /\ EdgeLets("edge")
+    /\ wire = "live"
     /\ pc' = [pc EXCEPT ![h] = "ask", !["edge"] = "idle"]
     /\ job' = [job EXCEPT ![h] = "settle", !["edge"] = "look"]
     /\ copy' = [copy EXCEPT ![h] = copy["edge"], !["edge"] = "none"]
     /\ ans' = [ans EXCEPT !["edge"] = "none"]
+    /\ UNCHANGED << lease, records, gateway, faults >>
+
+\* Once the wire refuses the settle, Python checks the passed-through
+\* request's ticket first and ends it in the error, without asking the
+\* lease: the edge's call ends, and the gateway still holds its copy, parked
+\* or about to be.
+PassRefused ==
+    /\ EdgeLets("edge")
+    /\ wire # "live"
+    /\ Idle("edge")
     /\ UNCHANGED << lease, records, gateway, faults >>
 
 \* A handler's call of the settle that has not yet asked the lease.
@@ -462,6 +518,7 @@ Init ==
     /\ wincopy = "none"
     /\ up = TRUE
     /\ staged = FALSE
+    /\ bad = FALSE
     /\ row = "open"
     /\ rowcopy = "none"
     /\ gone = FALSE
@@ -499,14 +556,16 @@ Next ==
     \/ Decides
     \/ OwnerGone
     \/ Stage
+    \/ Spoil
     \/ WriteRow
     \/ Expire
     \/ Refuse
     \/ Park
+    \/ PassRefused
 
 \* The gateway may stop sending new terminals, the owner stay up, the
-\* stager never stage the record, retention never delete the rows, and no
-\* fault has to happen. The lease, Python's handlers, the edge and the
+\* stager never stage the record, retention never delete the rows, no
+\* record fail to match its row, and no fault has to happen. The lease, Python's handlers, the edge and the
 \* gateway's retries and parking of what it holds keep doing what they can;
 \* an edge that stops answering is a crash. Three of these stand for things
 \* outside this model: the lease decides (C1), the rows record the decision
@@ -520,7 +579,7 @@ Fairness ==
     /\ WF_vars(WriteRow)
     /\ WF_vars(Park)
     /\ WF_vars(Won("edge"))
-    /\ WF_vars(\E h \in Handlers : PassThrough(h))
+    /\ WF_vars(PassRefused \/ \E h \in Handlers : PassThrough(h))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -531,6 +590,7 @@ TypeOK ==
     /\ wincopy \in Copies \cup {"none"}
     /\ up \in BOOLEAN
     /\ staged \in BOOLEAN
+    /\ bad \in BOOLEAN
     /\ row \in Decisions \cup {"open"}
     /\ rowcopy \in Copies \cup {"none"}
     /\ gone \in BOOLEAN
@@ -567,6 +627,12 @@ HeldUntilAnswered ==
         (\E c \in Carries(t) : << t, c >> \in sent) /\ ~held[t] => told[t] # "none"
 
 GoneIsRecorded == \A t \in Terminals : told[t] = "gone" => row # "open"
+
+RefusedIsNotAsked ==
+    [][\A h \in Handlers :
+          /\ pc[h] # "ask" /\ pc'[h] = "ask" /\ job'[h] = "settle" => wire # "refused"
+          /\ pc[h] = "idle" /\ pc'[h] = "ask" /\ pc["edge"] # "idle" /\ pc'["edge"] = "idle"
+                 => wire = "live"]_vars
 
 CallsKeepTheirBodies ==
     [][ /\ \A p \in Procs :
