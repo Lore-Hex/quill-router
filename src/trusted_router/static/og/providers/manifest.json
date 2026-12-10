@@ -323,6 +323,15 @@
     "route_mode": "Prepaid + BYOK",
     "slug": "fireworks"
   },
+  "fish-audio": {
+    "card_version": 2,
+    "model_count": 2,
+    "name": "Fish Audio",
+    "privacy": "Policy documented",
+    "route_count": 2,
+    "route_mode": "Prepaid",
+    "slug": "fish-audio"
+  },
   "fortanix": {
     "card_version": 2,
     "model_count": 0,
@@ -352,12 +361,21 @@
   },
   "google-ai-studio": {
     "card_version": 2,
-    "model_count": 21,
+    "model_count": 22,
     "name": "Google AI Studio",
     "privacy": "Policy documented",
-    "route_count": 38,
+    "route_count": 39,
     "route_mode": "Prepaid + BYOK",
     "slug": "google-ai-studio"
+  },
+  "google-cloud-speech": {
+    "card_version": 2,
+    "model_count": 1,
+    "name": "Google Cloud Speech-to-Text",
+    "privacy": "Policy documented",
+    "route_count": 1,
+    "route_mode": "Prepaid",
+    "slug": "google-cloud-speech"
   },
   "google-vertex": {
     "card_version": 2,
@@ -379,10 +397,10 @@
   },
   "grok": {
     "card_version": 2,
-    "model_count": 8,
+    "model_count": 9,
     "name": "xAI Grok",
     "privacy": "TR-funded ZDR",
-    "route_count": 14,
+    "route_count": 15,
     "route_mode": "Prepaid + BYOK",
     "slug": "grok"
   },
@@ -550,10 +568,10 @@
   },
   "meta": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 6,
     "name": "Meta",
     "privacy": "Policy documented",
-    "route_count": 5,
+    "route_count": 6,
     "route_mode": "Prepaid",
     "slug": "meta"
   },

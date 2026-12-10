@@ -42,7 +42,7 @@ def test_muse_spark_routes_use_direct_meta_without_claiming_zdr(monkeypatch, tmp
 
     assert "meta" in GATEWAY_PREPAID_PROVIDER_SLUGS
     assert {endpoint.model_id for endpoint in MODEL_ENDPOINTS.values() if endpoint.provider == "meta"} == {
-        f"meta/{slug}" for slug in native_ids
+        *(f"meta/{slug}" for slug in native_ids), "meta/muse-voice-transcribe-1.0",
     }
     for slug, native_id in native_ids.items():
         model_id = f"meta/{slug}"
