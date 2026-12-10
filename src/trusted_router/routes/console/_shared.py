@@ -20,6 +20,7 @@ from fastapi import Depends, HTTPException, Request
 
 from trusted_router.auth import SESSION_COOKIE_NAME, SettingsDep
 from trusted_router.config import Settings
+from trusted_router.console_search import console_search_payload
 from trusted_router.dashboard import _static_version
 from trusted_router.domains import request_api_base_url
 from trusted_router.money import format_money_display
@@ -126,6 +127,12 @@ def render(
             context["credits_available"] = format_money_display(available)
             context["credits_empty"] = available <= 0
     context.setdefault("pool_enabled", settings.auction_enabled)
+    if "console_search" not in context:
+        context["console_search"] = console_search_payload(
+            can_manage=ctx.can_manage,
+            pool_enabled=bool(context["pool_enabled"]),
+            provider_mode=bool(context.get("provider_mode")),
+        )
     return render_template(
         template,
         # Every console stylesheet and script must change URL with the release.
