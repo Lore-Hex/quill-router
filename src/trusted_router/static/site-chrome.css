@@ -106,6 +106,28 @@ html {
   background: var(--tr-color-surface-bg);
 }
 
+/* "from NY Token Exchange" beside the header name: plain text after a thin
+   rule, wide screens only, so it never crowds the search box or Sign up. */
+.trnav .brand-parent { display: none; }
+
+@media (min-width: 1201px) {
+  .trnav .brand-parent {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    height: 24px;
+    margin-left: -14px;
+    padding-left: 14px;
+    border-left: 1px solid var(--tr-color-line-control);
+    color: var(--tr-color-text-secondary);
+    font: 400 14px/1 var(--tr-font-family-sans);
+    text-decoration: none;
+    white-space: nowrap;
+  }
+
+  .trnav .brand-parent:hover { color: var(--tr-color-text-primary); }
+}
+
 .trnav .search {
   display: flex;
   flex: none;
@@ -342,7 +364,7 @@ html {
 
 @media (max-width: 600px) {
   .trnav .tbar { gap: 14px; padding-inline: 20px; }
-  .brand-link .brand-word { display: none; }
+  .trnav .brand-link .brand-word { display: none; }
   .trnav .menu { width: 44px; padding: 0; }
   .trnav .menu > span { display: none; }
   .trnav .signin.button-primary { min-height: 44px; padding: 0 12px; font-size: 14px; }
@@ -444,12 +466,29 @@ html {
   padding: 32px 0 28px;
 }
 
-.trft .cols > .brand {
+/* Footer name with the parent-company line under it at every size. The
+   .site-footer prefix outranks the homepage sheets' footer rules. The line is
+   text only, so no second logo sits beside the router mark, and it opens the
+   exchange in a new tab. */
+.site-footer .trft .cols > .brand {
   grid-column: 1 / -1;
   display: flex;
-  align-items: center;
-  gap: 36px;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
 }
+
+.trft .brand-parent {
+  color: var(--tr-color-text-secondary);
+  font-size: 15px;
+  font-weight: 400;
+  letter-spacing: normal;
+  text-decoration: none;
+}
+
+.trft .brand-parent strong { font-weight: 600; }
+
+.trft .brand-parent:hover { color: var(--tr-color-text-primary); }
 
 .trft .brand-link {
   font-size: 18px;
@@ -588,13 +627,12 @@ html {
 
 @media (max-width: 880px) {
   .trft .cols { grid-template-columns: repeat(3, 1fr); }
-  .trft .cols > .brand { flex-wrap: wrap; gap: 24px; }
 }
 
 @media (max-width: 700px) {
   .trft { padding-top: 24px; padding-bottom: 16px; }
   .trft .cols { gap: 0; padding: 0 0 12px; }
-  .trft .cols > .brand { align-items: flex-start; margin-bottom: 16px; }
+  .trft .cols > .brand { margin-bottom: 16px; }
   .trft .col h3 { font-size: 13px; }
   .trft .footer-links { gap: 0; }
   .trft .footer-links a { min-height: 44px; line-height: 1.5; }
@@ -607,7 +645,6 @@ html {
 @media (max-width: 600px) {
   .trft { padding-inline: 20px; }
   .trft .cols { grid-template-columns: 1fr; }
-  .trft .cols > .brand { display: block; }
   .trft .footer-disclosure { border-top: 1px solid var(--tr-color-line-rule); }
   .trft .footer-disclosure:last-child { border-bottom: 1px solid var(--tr-color-line-rule); }
   .trft .footer-disclosure h3 { margin: 0; color: var(--tr-color-text-primary); font-size: 12px; }
