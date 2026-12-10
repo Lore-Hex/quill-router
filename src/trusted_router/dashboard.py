@@ -641,7 +641,7 @@ OPENROUTER_PAID_LANDING_VARIANTS: dict[str, OpenRouterLandingVariant] = {
         slug="privacy-with-proof",
         title="Private LLM Routing With Live Attestation",
         description=(
-            "Verify the source-available gateway handling your prompts, then restrict "
+            "Verify the open-source gateway handling your prompts, then restrict "
             "downstream routing to documented zero-data-retention providers."
         ),
         kicker="Privacy with proof",

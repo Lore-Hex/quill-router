@@ -8,33 +8,29 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "src/trusted_router"
 TEMPLATES = PACKAGE / "templates"
-OPEN_SOURCE = re.compile(r"open[- ]source", re.IGNORECASE)
+OPEN_SOURCE = re.compile(r"open[-\s]+source", re.IGNORECASE)
 
-# Files where the phrase describes something else: competitors, partner
-# projects, our Apache-2.0 tools, or the licenses named in the terms.
-OTHER_PROJECTS = {
-    "agentrun_docs.html",
-    "evals.html",
-    "gomodel_docs.html",
-    "llm_gateway_pricing.html",
-    "mcp.html",
-    "provider_conformance.html",
-    "provider_marketplace.html",
-    "seo_best_llm_router.html",
-    "seo_openrouter_alternative.html",
-    "terms.html",
+# How often each file may use the phrase. Everything else must not use it.
+ALLOWED = {
+    # Other companies' projects, our Apache-2.0 tools, and license terms.
+    "src/trusted_router/templates/public/agentrun_docs.html": 1,
+    "src/trusted_router/templates/public/evals.html": 1,
+    "src/trusted_router/templates/public/gomodel_docs.html": 1,
+    "src/trusted_router/templates/public/llm_gateway_pricing.html": 2,
+    "src/trusted_router/templates/public/mcp.html": 1,
+    "src/trusted_router/templates/public/provider_conformance.html": 1,
+    "src/trusted_router/templates/public/provider_marketplace.html": 3,
+    "src/trusted_router/templates/public/seo_best_llm_router.html": 1,
+    "src/trusted_router/templates/public/seo_litellm_alternative.html": 2,
+    "src/trusted_router/templates/public/seo_openrouter_alternative.html": 1,
+    "src/trusted_router/templates/public/seo_tinfoil_alternative.html": 1,
+    "src/trusted_router/templates/public/terms.html": 2,
+    # Paid-ad landing copy, which changes with its experiment. dashboard.py also
+    # has a MiniMax M3 question and a LiteLLM comparison.
+    "src/trusted_router/dashboard.py": 3,
+    "src/trusted_router/templates/public/experiment_openrouter_quickstart.html": 1,
+    "src/trusted_router/templates/public/experiment_private_llm_quickstart.html": 1,
 }
-# Landing pages in a running ad experiment. Change their copy with the experiment.
-EXPERIMENTS = {
-    "experiment_openrouter_quickstart.html",
-    "experiment_private_llm_quickstart.html",
-}
-OTHER_PROJECT_LINES = (
-    "Is MiniMax M3 open source?",
-    "LiteLLM's open-source proxy",
-    "LiteLLM is a strong open-source control layer",
-    "<span>Source code</span><span>Open source</span><span>Source-available (BUSL-1.1)</span>",
-)
 
 
 def test_our_copy_does_not_call_the_busl_router_open_source() -> None:
@@ -43,18 +39,12 @@ def test_our_copy_does_not_call_the_busl_router_open_source() -> None:
         PACKAGE / "dashboard.py",
         PACKAGE / "page_headers.py",
         TEMPLATES / "homepage/content.json",
-        *(TEMPLATES / "homepage").glob("*.html"),
-        *(
-            path
-            for path in (TEMPLATES / "public").glob("*.html")
-            if path.name not in OTHER_PROJECTS | EXPERIMENTS
-        ),
+        *(TEMPLATES / "homepage").rglob("*.html"),
+        *(TEMPLATES / "public").rglob("*.html"),
     ]
-    found = []
-    for path in paths:
-        for number, line in enumerate(path.read_text().splitlines(), 1):
-            for allowed in OTHER_PROJECT_LINES:
-                line = line.replace(allowed, "")
-            if OPEN_SOURCE.search(line):
-                found.append(f"{path.relative_to(ROOT)}:{number}")
-    assert not found, f"BUSL-1.1 is source-available, not open source: {found}"
+    counts = {
+        path.relative_to(ROOT).as_posix(): len(OPEN_SOURCE.findall(path.read_text()))
+        for path in paths
+    }
+    found = {path: count for path, count in counts.items() if count}
+    assert found == ALLOWED, "Our gateway and router are source-available (BUSL-1.1)"
