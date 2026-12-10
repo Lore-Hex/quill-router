@@ -180,6 +180,14 @@
 (*   WinnerRepair's AuditorFinishes, RecordsTheWinner and RetiredIsWritten. *)
 (*   Mutant the-auditor-never-writes.                                       *)
 (*                                                                          *)
+(*   A7. The lease ends the request and closes at last. AuditorCommit shows *)
+(*   that a draining lease closes unless a gap in its log stops it          *)
+(*   (DrainingLeaseCloses), and a lease a gap stops pages (the gap alert,   *)
+(*   docs/runbooks/fastpath-alerts.md), and a person rebuilds it from the   *)
+(*   settle log's archive                                                   *)
+(*   (docs/design/fast-admission-and-batched-settlement.md section 4.8),    *)
+(*   which decides it and closes it. Mutant the-lease-never-closes.         *)
+(*                                                                          *)
 (* THE CLAIMS                                                               *)
 (*                                                                          *)
 (*   RecordsTheDecision. What the rows record is what the lease decided,    *)
@@ -759,14 +767,13 @@ Next ==
     \/ Forward
     \/ GenGone
 
-\* The gateway may stop sending, the router keep the zero-reap
-\* handlers, Python commit no heartbeat and the owner log none, retention
-\* keep the generation, and no fault has to happen. The lease, Python's
-\* handlers, the drain, the person, the reaper and the auditor keep doing
-\* what they can. Three of these stand for things outside this model: the
-\* lease ends and closes, so no unrecovered gap in its log stops it
-\* (AuditorCommit); a person resolves a dead intent (A5); and the auditor
-\* writes a won settle (A6).
+\* The gateway may stop sending, the router keep the zero-reap handlers,
+\* Python commit no heartbeat and the owner log none, retention keep the
+\* generation, and no fault has to happen. The lease, Python's handlers,
+\* the drain, the person, the reaper and the auditor keep doing what they
+\* can. Three of these stand for things outside this model: the lease ends
+\* and closes, a person rebuilding one a gap stops (A7); a person resolves
+\* a dead intent (A5); and the auditor writes a won settle (A6).
 Fairness ==
     /\ \A p \in Procs : WF_vars(Asks(p))
     /\ \A h \in Handlers : WF_vars(Acts(h))

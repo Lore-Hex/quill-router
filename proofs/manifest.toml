@@ -1383,7 +1383,8 @@ new = '''
     /\ ~up \/ faults < MaxFaults
 '''
 
-# The same, with a lease that never closes.
+# Assumption A7: a lease that never closes, as one a gap stops and nobody
+# rebuilds, leaves its drain's intent and its row open.
 [[RecordHandover.mutants]]
 name = "the-lease-never-closes"
 violates_property = "Recorded"
@@ -2852,6 +2853,16 @@ old = '''
 new = '''
 '''
 
+# Assumption B7: a lease that never decides, as one a gap stops and nobody
+# rebuilds, leaves the request's row open.
+[[WinnerRepair.mutants]]
+name = "the-lease-never-decides"
+violates_property = "Recorded"
+old = '''
+    /\ WF_vars(Decides)
+'''
+new = ""
+
 # The repair worker writes the winner and leaves its entry in the table.
 [[WinnerRepair.mutants]]
 name = "the-repair-leaves-it-listed"
@@ -2982,7 +2993,8 @@ new = '''
 state = "planned"
 code = ["src/trusted_router/services/marked_settle.py"]
 
-# Assumption C1: a lease that never decides leaves every call waiting.
+# Assumption C1: a lease that never decides, as one a gap stops and nobody
+# rebuilds, leaves every call waiting.
 [[SettleAnswers.mutants]]
 name = "the-lease-never-decides"
 violates_property = "AnsweredAtLast"

@@ -1,7 +1,7 @@
 # Every guard of every action, and what breaks when it alone is removed.
 # Written by proofs/guard_sweep.py. Each `why` is written by hand and kept.
 
-inputs_sha256 = "33ad0cec888da0491c1708e946b6d2d73b716c319365d825db66d0966c4136ff"
+inputs_sha256 = "42edd3c8c3b0281063bbb4a8204b4e0cfa0559c52745702982039322a44bd846"
 
 # The distinct states each configuration reaches with every guard in place.
 [states]
@@ -318,7 +318,7 @@ text = '''/\ row = "open"'''
 breaks = "nothing"
 reaches = "no new state"
 why = '''
-The reaper lists open rows. Without it it writes a written row, which the write's claim on open rows leaves as it is: a step to the same state.
+The reaper lists open rows. Without it it may write a row already written, which records the lease's "other", so the step leaves it as it is; or a row the edge has not inserted yet, which then records "other", the state Insert and then Reap reach: no new state.
 '''
 
 [[guard]]

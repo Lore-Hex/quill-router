@@ -94,8 +94,14 @@
 (*                                                                          *)
 (* ASSUMPTIONS, each with a mutant that widens it (proofs/manifest.toml)    *)
 (*                                                                          *)
-(*   C1. The lease decides at last (TerminalOrder, LeaseLifecycle). Mutant  *)
-(*   the-lease-never-decides.                                               *)
+(*   C1. The lease decides at last: TerminalOrder and LeaseLifecycle, and   *)
+(*   for a lease a gap stops, a person. AuditorCommit shows that a draining *)
+(*   lease closes unless a gap in its log stops it (DrainingLeaseCloses),   *)
+(*   and a lease a gap stops pages (the gap alert,                          *)
+(*   docs/runbooks/fastpath-alerts.md), and a person rebuilds it from the   *)
+(*   settle log's archive                                                   *)
+(*   (docs/design/fast-admission-and-batched-settlement.md section 4.8),    *)
+(*   which decides it. Mutant the-lease-never-decides.                      *)
 (*                                                                          *)
 (*   C2. The rows record the lease's decision at last, a settle with the    *)
 (*   winner's body: RecordHandover's Recorded, RecordsTheDecision and       *)
@@ -568,12 +574,13 @@ Next ==
 
 \* The gateway may stop sending new terminals, the owner stay up, the
 \* stager never stage the record, retention never delete the rows, no
-\* record fail to match its row, and no fault has to happen. The lease, Python's handlers, the edge and the
-\* gateway's retries and parking of what it holds keep doing what they can;
-\* an edge that stops answering is a crash. Three of these stand for things
-\* outside this model: the lease decides (C1), the rows record the decision
-\* (C2), and the gateway retries, parking a refused settle for its sweeper
-\* (C3).
+\* record fail to match its row, and no fault has to happen. The lease,
+\* Python's handlers, the edge and the gateway's retries and parking of
+\* what it holds keep doing what they can; an edge that stops answering is
+\* a crash. Three of these stand for things outside this model: the lease
+\* decides, a person rebuilding one a gap stops (C1), the rows record the
+\* decision (C2), and the gateway retries, parking a refused settle for its
+\* sweeper (C3).
 Fairness ==
     /\ \A p \in Procs : WF_vars(Asks(p))
     /\ \A h \in Handlers : WF_vars(Acts(h))

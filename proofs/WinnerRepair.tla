@@ -138,6 +138,15 @@
 (*   which they write. Mutants nobody-resolves-a-gone-row and               *)
 (*   nobody-resolves-a-bad-record.                                          *)
 (*                                                                          *)
+(*   B7. The lease decides at last: TerminalOrder and LeaseLifecycle, and   *)
+(*   for a lease a gap stops, a person. AuditorCommit shows that a draining *)
+(*   lease closes unless a gap in its log stops it (DrainingLeaseCloses),   *)
+(*   and a lease a gap stops pages (the gap alert,                          *)
+(*   docs/runbooks/fastpath-alerts.md), and a person rebuilds it from the   *)
+(*   settle log's archive                                                   *)
+(*   (docs/design/fast-admission-and-batched-settlement.md section 4.8),    *)
+(*   which decides it. Mutant the-lease-never-decides.                      *)
+(*                                                                          *)
 (* THE CLAIMS                                                               *)
 (*                                                                          *)
 (*   RecordsTheDecision. What the rows record is what the lease decided.    *)
@@ -451,17 +460,17 @@ Next ==
 
 \* A closed lease may never retire, a second node never take the pack,
 \* retention never delete the rows, no record fail to match its row, and no
-\* fault has to happen. The lease decides and closes, the edge's insert, the
-\* stager, the auditor's nodes, the repair worker, the person, the reaper and the
-\* backfill keep doing what they can: a pack not marked done is taken, by
-\* one node or the other, and a node's batch in flight lands. Five of these
-\* stand for things outside this model: the lease decides and closes
-\* (TerminalOrder, LeaseLifecycle); the stager stages the winner's record,
-\* which the record topic's consumer receives in time, unless its
-\* subscription drops it first (Drop, which nothing forces and nothing
-\* rules out); the repair worker finds a record (B2); a decision that is
-\* not a settle has a writer (B3); and a person resolves a winner the
-\* repair worker leaves (B6).
+\* fault has to happen. The lease decides and closes, the edge's insert,
+\* the stager, the auditor's nodes, the repair worker, the person, the
+\* reaper and the backfill keep doing what they can: a pack not marked done
+\* is taken, by one node or the other, and a node's batch in flight lands.
+\* Five of these stand for things outside this model: the lease decides and
+\* closes, a person rebuilding one a gap stops (B7); the stager stages the
+\* winner's record, which the record topic's consumer receives in time,
+\* unless its subscription drops it first (Drop, which nothing forces and
+\* nothing rules out); the repair worker finds a record (B2); a decision
+\* that is not a settle has a writer (B3); and a person resolves a winner
+\* the repair worker leaves (B6).
 Fairness ==
     /\ WF_vars(Decides)
     /\ WF_vars(Insert)

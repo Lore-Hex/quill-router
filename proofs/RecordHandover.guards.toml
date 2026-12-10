@@ -1,7 +1,7 @@
 # Every guard of every action, and what breaks when it alone is removed.
 # Written by proofs/guard_sweep.py. Each `why` is written by hand and kept.
 
-inputs_sha256 = "ce53c02e18c05fc70a31f5b9a96859c1353122c09a70ec81afa9cf9ff6d04b53"
+inputs_sha256 = "2901a5b409e5d0bdd42fdf6b008e725d68c2844b6428eab95bc16f9bb3cdec0d"
 
 # The distinct states each configuration reaches with every guard in place.
 [states]
