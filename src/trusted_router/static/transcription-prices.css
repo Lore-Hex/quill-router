@@ -16,6 +16,7 @@
 .asr-prices li > span, .asr-prices dd { text-align: right; font-variant-numeric: tabular-nums; }
 .asr-prices dl > div { grid-template-columns: 1fr 1fr; }
 .asr-prices dd { margin: 0; }
+
 @media (max-width: 38rem) {
   .asr-prices li { grid-template-columns: minmax(0, 1fr) auto; gap: .3rem .8rem; }
   .asr-prices li > meter { grid-column: 1 / -1; grid-row: 2; }
