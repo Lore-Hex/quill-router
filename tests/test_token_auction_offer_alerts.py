@@ -186,7 +186,7 @@ def test_without_anywhere_to_send_the_turn_off_is_logged_at_info_and_not_counted
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, kind: str
 ) -> None:
     monkeypatch.delenv("SENTRY_DSN", raising=False)
-    client = NonRecordingClient() if kind == "no client" else sentry_sdk.Client(dsn="")
+    client = NonRecordingClient() if kind == "no client" else sentry_sdk.Client(dsn="", default_integrations=False)
 
     with _global_client(client), caplog.at_level(logging.INFO, logger=alerts.log.name):
         # Either way the SDK has no transport to send through.
