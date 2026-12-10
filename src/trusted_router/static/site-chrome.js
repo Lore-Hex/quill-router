@@ -84,7 +84,8 @@
     narrow.addEventListener("change", setHint);
   }
   // The shortcut hint reads ⌘K in the markup; elsewhere than Apple platforms the key is Ctrl.
-  if (!/Mac|iPhone|iPad/.test(navigator.userAgentData?.platform || navigator.platform || "")) {
+  // Chrome reports "macOS", Safari and Firefox "MacIntel": match either case.
+  if (!/mac|iphone|ipad/i.test(navigator.userAgentData?.platform || navigator.platform || "")) {
     $$("kbd").forEach((kbd) => { if (kbd.textContent.trim() === "⌘K") kbd.textContent = "Ctrl K"; });
   }
   document.addEventListener("keydown", (event) => {
