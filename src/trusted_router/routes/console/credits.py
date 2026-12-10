@@ -645,6 +645,11 @@ def register(app: FastAPI) -> None:
                 threshold_microdollars=threshold_microdollars,
                 amount_microdollars=amount_microdollars,
             )
+            # This process's auto-refill checks read the new setting at
+            # once; other processes read it within half a minute.
+            from trusted_router.services.refill_followups import FOLLOW_UPS
+
+            FOLLOW_UPS.setting_changed(ctx.workspace.id)
         except AutoRefillSettingsError:
             return RedirectResponse(
                 url="/console/credits?error=auto_refill_threshold", status_code=303

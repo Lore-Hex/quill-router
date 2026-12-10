@@ -41,13 +41,23 @@ MUTATIONS = [
         ('[*intent_insert_counts(statements), (1,)]', '[*intent_insert_counts(statements), (0, 1)]'),
         ('if len(actual) == len(statements) and actual[-1] == 0:', 'if False:'),
     ])], 'test_admission_miss_rolls_back'),
+    # finish()'s read of the stored intent before it applies; its callers
+    # hand it the row they read, so only a write between the two reads
+    # reaches this check, which the witness makes directly.
     ('refresh-conflicting-payload', [(HANDLER, [
-        ('    if existing.async_version != 1 or existing.payload_hash != row.payload_hash:\n'
-         '        raise api_error(409, "Settlement intent already exists with a different payload", "conflict")',
-         '    if existing.payload_hash != row.payload_hash:\n'
-         '        outbox.enqueue(row)\n'
-         '        existing = outbox.get(row.authorization_id, row.intent_kind)'),
-    ]), ('src/trusted_router/storage_gcp_settle_outbox.py', [
+        ('        if existing.async_version != 1 or existing.payload_hash != row.payload_hash:\n'
+         '            raise api_error(409, "Settlement intent already exists with a different payload", "conflict")',
+         '        if existing.payload_hash != row.payload_hash:\n'
+         '            outbox.enqueue(row)\n'
+         '            existing = outbox.get(row.authorization_id, row.intent_kind)'),
+    ])], 'test_finish_refuses_a_row_its_stored_intent_no_longer_matches'),
+    # The async path's duplicate check, and the storage fence that keeps an
+    # accepted async intent from being overwritten.
+    ('accept-conflicting-duplicate', [(HANDLER, [
+        ('    return existing.async_version != 1 or existing.payload_hash != row.payload_hash\n',
+         '    return existing.async_version != 1\n'),
+    ])], 'test_duplicate_conflict_expired_and_immutable'),
+    ('overwrite-async-intent', [('src/trusted_router/storage_gcp_settle_outbox.py', [
         ('("AND async_version IS NULL " if self._async_fence else "")', '""'),
     ])], 'test_duplicate_conflict_expired_and_immutable'),
     ('drop-hash-comparisons', [(HANDLER, [
@@ -56,10 +66,10 @@ MUTATIONS = [
         ('if envelope.snapshot_hash != canonical_hash(snapshot):', 'if False:'),
     ])], 'test_handler_matrix[hash-400-None]'),
     ('skip-admission-recheck', [(HANDLER, [
-        ('if runtime.admission is None or not runtime.admission.eligible(',
-         'if False and (runtime.admission is None or not runtime.admission.eligible('),
-        ('claims.workspace_id, settings.async_settle_pilot_cap_micro):',
-         'claims.workspace_id, settings.async_settle_pilot_cap_micro)):'),
+        ('if runtime.admission is None or not timing.eligible(',
+         'if False and (runtime.admission is None or not timing.eligible('),
+        ('cached_only=memory_mode):',
+         'cached_only=memory_mode)):'),
     ])], 'test_handler_matrix[health-200-drain_unhealthy]'),
     ('credit-release-in-enqueue', [(STORAGE, [
         ('    opened: list[Any] = []',
@@ -165,7 +175,8 @@ MUTATIONS = [
 # Round-4 independent seed-4 mutations, plus the two money-changing guard
 # escapes and reverse import witness. Exact edits retained for reproducibility.
 MUTATIONS += [
-    ('review-generation-json-spacing', [('src/trusted_router/storage_gcp_generation_records.py', [('separators=(",", ":")', 'separators=(", ", ": ")')])], 'tests/test_async_settle_proof_oracle.py::test_frozen_main_complete_entry[inline-no_header_off-settle-component_half_up]'),
+    # The oracle runs this serializer on both sides, so the bytes are pinned on their own.
+    ('review-generation-json-spacing', [('src/trusted_router/storage_gcp_generation_records.py', [('separators=(",", ":")', 'separators=(", ", ": ")')])], 'tests/test_settle_speculative_batch.py::test_the_generation_body_keeps_the_compact_sorted_bytes'),
     ('review-generation-retention-null', [('src/trusted_router/storage_gcp_generation_records.py', [('"terminal_at": terminal_at,', '"terminal_at": None,')])], 'tests/test_async_settle_proof_oracle.py::test_frozen_main_complete_entry[inline-no_header_off-settle-component_half_up]'),
     ('review-wire-dollar-conversion', [('src/trusted_router/money.py', [('return float(microdollars) / MICRODOLLARS_PER_DOLLAR', 'return float(microdollars + 1) / MICRODOLLARS_PER_DOLLAR')])], 'tests/test_async_settle_proof_oracle.py::test_frozen_main_complete_entry[inline-no_header_off-settle-component_half_up]'),
     ('review-reservation-amount', [('src/trusted_router/storage_gcp_counter_dml.py', [('"actual": int(actual_micro),', '"actual": int(actual_micro) + 1,')])], 'tests/test_async_settle_proof_oracle.py::test_frozen_main_complete_entry[inline-no_header_off-settle-component_half_up]'),
@@ -356,9 +367,9 @@ MUTATIONS += [
 # and prove proxy keys even when the interpreter omits the redundant GC edge.
 MUTATIONS += [
     ('reference-continue-past-frame-gc', [('tests/fakes/frozen_package.py', [
-        ('        pending.extend(gc.get_referents(value))',
+        ('        pending.extend(edges)\n',
          '        if value_type is FrameType:\n            continue\n'
-         '        pending.extend(gc.get_referents(value))'),
+         '        pending.extend(edges)\n'),
     ])], 'tests/test_async_settle_proof_oracle.py::test_guard_frame_mapping_edges[exec_mapping]'),
     ('reference-proxy-values-only', [('tests/fakes/frozen_package.py', [
         (('pending.extend((key, held))', 'pending.append(held)') if sys.version_info >= (3, 13)
@@ -413,8 +424,8 @@ MUTATIONS += [
 # The scalar fast path must preserve native edges and subclass provenance.
 MUTATIONS += [
     ('reference-scalar-fast-path-skips-gc', [('tests/fakes/frozen_package.py', [
-        ('        pending.extend(gc.get_referents(value))',
-         '        if value_type is not str:\n            pending.extend(gc.get_referents(value))'),
+        ('        pending.extend(edges)\n',
+         '        if value_type is not str:\n            pending.extend(edges)\n'),
     ])], 'tests/test_async_settle_proof_oracle.py::test_reference_scalar_fast_path_retains_gc_edges[str]'),
     ('reference-scalar-subclass-provenance', [('tests/fakes/frozen_package.py', [
         ('    if (value_type is str or value_type is int or value_type is float',
@@ -546,7 +557,8 @@ MUTATIONS += [
          'workspace_id[:-1] in self._async_settle_pilot_workspace_ids'),
     ])], 'test_pilot_workspace_settle[ws-v1-202]'),
     ('cap-override-ignored', [(HANDLER, [
-        ('claims.workspace_id, settings.async_settle_pilot_cap_micro):', 'claims.workspace_id, 0):'),
+        ('runtime.admission, claims.workspace_id, settings.async_settle_pilot_cap_micro,',
+         'runtime.admission, claims.workspace_id, 0,'),
     ])], 'test_pilot_settle_cap_override[5000001-3]'),
 ]
 
@@ -560,7 +572,8 @@ def main() -> None:
         for folder in ('src', 'tests', 'scripts'):
             shutil.copytree(ROOT/folder, target/folder,
                             ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '.pytest_cache'))
-        shutil.copy2(ROOT/'pyproject.toml', target/'pyproject.toml')
+        for file in ('pyproject.toml', '.python-version'):
+            shutil.copy2(ROOT/file, target/file)
         (target / '.github/workflows').mkdir(parents=True)
         shutil.copy2(ROOT / '.github/workflows/ci.yml', target / '.github/workflows/ci.yml')
         for name, files, selection in MUTATIONS:
@@ -575,7 +588,9 @@ def main() -> None:
                 path.write_text(text)
             try:
                 result = subprocess.run(  # noqa: S603 - fixed executable and test selection
-                    [sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider',
+                    # -m '' lifts pyproject's marker filter: a selected
+                    # proof_oracle test is otherwise deselected, not run.
+                    [sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider', '-m', '',
                      '--disable-warnings', '--tb=short', '-x', selected_test],
                     cwd=target, capture_output=True, text=True, timeout=300,
                     env={**os.environ, 'PYTHONPATH': str(target/'src'), 'PYTHONDONTWRITEBYTECODE': '1'},

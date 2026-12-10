@@ -89,8 +89,16 @@ _NATIVE_TO_OR_ID = {
     "voxtral-tts": "mistralai/voxtral-4b-tts-2603",
     "voxtral-mini-4b-realtime": "mistralai/voxtral-mini-4b-realtime-2602",
     "nomic-embed-text": "nomic-ai/nomic-embed-text",
+    # Qwen3-Embedding-0.6B in Tinfoil's attested enclave. It gets its own ID,
+    # not qwen/qwen3-embedding-0.6b: that ID routes to non-confidential hosts
+    # whose serving stack is not verifiably the same, and embedding routing
+    # falls back across every host of one ID unless a request sets a privacy
+    # floor, so a single index could silently mix vectors from both.
+    "qwen-embed-text": "qwen/qwen3-embedding-0.6b-tinfoil",
 }
 UPSTREAM_ID_MAP = {or_id: native_id for native_id, or_id in _NATIVE_TO_OR_ID.items()}
+# Tinfoil's own name for this model matches the non-confidential route's.
+_DISPLAY_NAMES = {"qwen-embed-text": "Qwen3 Embedding 0.6B (Tinfoil)"}
 _DISCOVERED_MANIFEST_ROWS: dict[str, dict[str, Any]] = {}
 
 # Tinfoil upgraded this stable native ID in place. Publish the dated model
@@ -252,7 +260,7 @@ def _chat_manifest_row(
     row: dict[str, Any] = {
         "id": model_id,
         "upstream_id": upstream_id,
-        "display_name": str(source.get("name") or upstream_id),
+        "display_name": _DISPLAY_NAMES.get(upstream_id) or str(source.get("name") or upstream_id),
         "title": model_id,
         "model_type": "embedding" if embedding else "chat",
         "features": features,

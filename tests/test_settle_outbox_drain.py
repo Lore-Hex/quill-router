@@ -1290,7 +1290,15 @@ def test_auto_refill_drain_is_idempotent_after_duplicate_enqueue(
     row.auto_refill_workspace_id = ws
     assert outbox.enqueue(row) == "refreshed"
     db.settle_outbox[(auth.id, "settle")]["auto_refill_next_attempt_at"] = EXPIRED_AT
-    settled_auth = GatewayAuthorization(**{**auth.__dict__, "settled": True})
+    # Settled with its charge, as the finalize records it: the refill drain
+    # checks only once a settle's charge is booked
+    # (refill_followups.booking_evidence).
+    settled_auth = GatewayAuthorization(**{
+        **auth.__dict__,
+        "settled": True,
+        "finalization_outcome": "settled",
+        "finalized_cost_microdollars": row.actual_cost_micro,
+    })
     monkeypatch.setattr(
         type(store),
         "get_gateway_authorization",

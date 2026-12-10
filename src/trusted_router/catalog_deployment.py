@@ -61,6 +61,8 @@ def unavailable_gateway_routes() -> frozenset[tuple[str, str]]:
         ("openai/whisper-large-v3", "privatemode"),
         ("mistralai/voxtral-mini-3b-2507", "privatemode"),
         ("mistralai/voxtral-small-24b", "tinfoil"),
+        # Admitted by a later QCP release that only the GCP fleet runs.
+        ("qwen/qwen3-embedding-0.6b-tinfoil", "tinfoil"),
     })
 
 
