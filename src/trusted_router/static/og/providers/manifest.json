@@ -307,10 +307,10 @@
   },
   "featherless": {
     "card_version": 2,
-    "model_count": 163,
+    "model_count": 165,
     "name": "Featherless AI",
     "privacy": "Zero retention",
-    "route_count": 163,
+    "route_count": 165,
     "route_mode": "Prepaid",
     "slug": "featherless"
   },
@@ -676,10 +676,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 9,
+    "model_count": 11,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 9,
+    "route_count": 11,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
