@@ -153,6 +153,21 @@ the collector and the separately dispatched marketing-worker/source-filter
 update in `.github/workflows/deploy-growth-sync.yml`. Local preview success
 does not verify an authenticated confidential inference request or its attestation.
 
+### Pool (`/pool`)
+
+`https://nytex.com/pool` is Pool's market page; `https://trustedrouter.com/docs/pool`
+stays the API reference and links to it. The page is `nyte_v2.PAGES["pool"]` (Market
+menu), body `nyte-v2/pool-v3.html`, laid out by the Confidential API sheet `api-v3.css`
+(`V3_SHEETS`). It exists only in brand v3 (`V3_ONLY_PAGES`): listing it in
+`old_brand_pages` leaves it on v3. `test_brand_v3.py` checks the figures it states
+against the API reference and runs its Python example's payload through the
+documented field rules; change the page whenever the reference changes.
+
+A Pool-only release uploads `pool` and `pool.html` (content type `text/html`),
+`assets/nyte-v2/brand-v3.css`, `assets/nyte-v2/api-v3.css` and
+`new-york/sitemap.xml`, after checking that the live copies of the sheets match
+main's. The other pages show Pool in their menus from the next full release.
+
 ### Trusted Cowork and shared navigation
 
 `/trusted-cowork` and `/trusted-cowork.html` use the shared NYTE shell and

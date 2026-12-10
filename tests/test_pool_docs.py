@@ -258,6 +258,9 @@ def test_pool_docs_content_examples_wording_and_hygiene(
     main = soup.find("main")
     assert main is not None
 
+    # This page is the API reference; Pool's market page is on the New York Token Exchange.
+    assert main.find("a", href="https://nytokenexchange.com/pool") is not None
+
     # Security / template hygiene in the page's own content block.
     for script in main.find_all("script"):
         assert script.get("src"), "inline <script> found in <main>"

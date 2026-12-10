@@ -99,6 +99,16 @@ PAGES = {
         "builder": "index",
         "body": "index-page.html",
     },
+    # Built for brand v3 only (V3_ONLY_PAGES): it has no pre-v3 body to fall back to.
+    "pool": {
+        "route": "/pool",
+        "label": "Pool",
+        "title": "Pool: batch inference at auction | New York Token Exchange",
+        "description": "A batch auction for AI inference. Name a grade, your max price and how long you can wait; each minute’s auction sets one price, never above a matched buyer’s limit.",
+        "group": "exchange",
+        "menu_description": "Batch inference, priced every minute",
+        "body": "nyte-v2/pool-v3.html",
+    },
     "reserved-terms": {
         "route": "/reserved-tokens-terms",
         "label": None,
@@ -194,7 +204,7 @@ def page_added(source: str) -> str:
 HEADER_MENUS = {"buy": "Products", "exchange": "Market"}
 FOOTER_GROUPS = {"buy": "Products", "exchange": "Market", "sell": "For providers"}
 # Kit colour for each menu item's bar, by page key; the group's colour otherwise.
-MENU_COLOURS = {"api": "sky", "cowork": "lime", "buy": "yellow", "index": "yellow", "models": "purple", "deck": "sky"}
+MENU_COLOURS = {"api": "sky", "cowork": "lime", "buy": "yellow", "index": "yellow", "pool": "lime", "models": "purple", "deck": "sky"}
 GROUP_COLOURS = {"buy": "lime", "exchange": "purple", "sell": "sky", "trust": "yellow"}
 TR = "https://trustedrouter.com"
 # TrustedRouter pages shown beside NYTE's own, each placed before the page key it names;
@@ -347,10 +357,13 @@ CITIES = json.loads((HERE / "nyte-cities.json").read_text())
 # that keep the old look. NYTE_BRAND_V3_PREVIEW=1 repaints every page in a local build.
 OLD_BRAND_PAGES = set(json.loads((HERE / "nyte-brand-v3.json").read_text())["old_brand_pages"])
 BRAND_V3_PAGES = set(PAGES) - OLD_BRAND_PAGES
+# Pages that exist only in brand v3: with no old look to restore, listing one in
+# nyte-brand-v3.json leaves it on v3.
+V3_ONLY_PAGES = {"pool"}
 
 
 def uses_brand_v3(page: str) -> bool:
-    return os.environ.get("NYTE_BRAND_V3_PREVIEW") == "1" or page in BRAND_V3_PAGES
+    return os.environ.get("NYTE_BRAND_V3_PREVIEW") == "1" or page in BRAND_V3_PAGES or page in V3_ONLY_PAGES
 
 
 def legacy_share_image_used(market: dict) -> bool:
@@ -572,9 +585,9 @@ MARKET_RAIL = '<div class="geo-scroll footer-markets"><svg class="market-pin" vi
 # Pages with a body rebuilt for brand v3: page key -> body and sheet name in nyte-v2/.
 V3_BODIES = {"home": "home-v3", "api": "api-v3", "cowork": "cowork-v3",
              "sup": "sup-v3", "providers": "providers-v3", "accelerator": "accelerator-v3",
-             "badge": "badge-v3", "maple": "maple-v3"}
+             "badge": "badge-v3", "maple": "maple-v3", "pool": "pool-v3"}
 # Rebuilt pages that share one sheet instead of <body>.css.
-V3_SHEETS = {"sup": "sell-v3", "providers": "sell-v3", "accelerator": "sell-v3"}
+V3_SHEETS = {"sup": "sell-v3", "providers": "sell-v3", "accelerator": "sell-v3", "pool": "api-v3"}
 # Kit icon arrow-up-right, drawn in the text colour.
 ARROW_UP_RIGHT = '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5 19 L15.5 8.5"/><path d="M8 5 L19 5 L19 16"/></svg>'
 
