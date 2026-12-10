@@ -125,6 +125,9 @@ def decision_manifest_price_is_valid(row: dict[str, Any]) -> bool:
             re.fullmatch(r"decisionmodelsio(?:-eu)?/[a-z0-9]+(?:-[a-z0-9]+)*", model_id) is not None
             or (model_id == "cloudflare/clef-flash" and row.get("upstream_id") == "clef-flash")
             or (model_id == "google/gemini-decision-1" and row.get("upstream_id") == "gemini-decision-1")
+            or (model_id == "microsoft/microsoft-decision-1.1" and row.get("upstream_id") == "tr-decision-1-1"
+                and row.get("azure_model_name") == "Microsoft-Decision-1.1" and row.get("azure_model_version") == "1"
+                and row.get("azure_model_format") == "Microsoft" and row.get("azure_deployment_sku") == "GlobalStandard")
             or (row.get("upstream_id") == model_id and baseten_systemone_model_reviewed(model_id, model_id))
             or (model_id in DREX_DECISIONS and row.get("upstream_id") == model_id
                 and isinstance(row.get("pricing_valid_until"), str))

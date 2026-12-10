@@ -118,6 +118,51 @@ print(response.usage.cache_read_input_tokens)</code></pre>
   </div>
 </section>
 
+<section class="marketing-split" style="margin-top:48px" id="usage-cache">
+  <div class="marketing-copy">
+    <h2>See whether each request hit the cache.</h2>
+    <p>Responses on public routes also carry <code>usage.cache</code>, in the same shape for Chat Completions, Responses, and Anthropic Messages. In a stream it arrives with the final usage; for Chat Completions, set <code>stream_options.include_usage</code> to <code>true</code>. It is built from the counts the provider reported, and it is display only: it does not change price or routing.</p>
+    <ul class="check-list">
+      <li><code>status</code> is <code>hit</code>, <code>hit_and_write</code>, <code>write</code>, or <code>none</code>.</li>
+      <li><code>cached_tokens</code> and <code>cache_write_tokens</code> are the tokens read from and written to the provider cache.</li>
+      <li><code>mode</code> is <code>explicit</code> when <code>cache_control</code> markers reached the provider, <code>implicit</code> when the provider caches on its own (Gemini, for example), <code>none</code> when the provider caches only marked content and nothing was marked, or <code>null</code> when content was cached but not by this request's markers.</li>
+      <li><code>ttl_seconds</code> (300 or 3600), <code>ttl_source</code> (<code>provider</code> or <code>request</code>), and <code>estimated_expires_at</code> describe what this request wrote. They are filled in only when a request with markers wrote to the cache and the lifetime is known. 3600 appears only when the provider itself reports one hour writes. The expiry is an estimate counted from when the gateway read the request. The provider can still drop an entry sooner.</li>
+    </ul>
+    <p>Every key is always present, and <code>null</code> means unknown or not applicable. A plain hit shows no expiry, because a read cannot tell when its entry was written, and implicit caches publish no lifetime. <code>usage.cache</code> is left out on routes that hide the serving provider and when the provider reported no token counts. When the provider wrote to its cache, Chat Completions responses also add <code>cache_write_tokens</code> to <code>prompt_tokens_details</code>.</p>
+  </div>
+  <div style="display:grid;gap:16px;min-width:0">
+  <div class="copy-terminal">
+    <div class="code-head"><span>Gemini implicit cache hit</span><span>JSON</span></div>
+    <pre><code>"usage": {
+  "prompt_tokens": 6120,
+  "completion_tokens": 48,
+  "prompt_tokens_details": {"cached_tokens": 4096},
+  "cache": {
+    "status": "hit",
+    "cached_tokens": 4096,
+    "cache_write_tokens": 0,
+    "mode": "implicit",
+    "ttl_seconds": null,
+    "ttl_source": null,
+    "estimated_expires_at": null
+  }
+}</code></pre>
+  </div>
+  <div class="copy-terminal">
+    <div class="code-head"><span>Claude write with a five minute marker</span><span>JSON</span></div>
+    <pre><code>"cache": {
+  "status": "write",
+  "cached_tokens": 0,
+  "cache_write_tokens": 5210,
+  "mode": "explicit",
+  "ttl_seconds": 300,
+  "ttl_source": "provider",
+  "estimated_expires_at": "2026-12-10T18:05:00Z"
+}</code></pre>
+  </div>
+  </div>
+</section>
+
 <section class="marketing-split" style="margin-top:48px" id="session-affinity">
   <div class="marketing-copy">
     <span class="eyebrow">Routing choice</span>

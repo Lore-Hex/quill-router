@@ -8,7 +8,7 @@
     <div class="panel-body">
       <p>Pool is an auction for batch inference that runs once a minute. Buyers name a capability grade, such as Professional, and the most they will pay. You set the lowest price you accept and how many requests you can run at once. When a buyer's limit meets your price, the work is sent to you.</p>
       <p>Each minute has one price per grade. Every provider that gets work in that minute is paid that price. It is never below the price you set, and it can be higher.</p>
-    <p>Some buyers do not wait for the minute. A Pool Instant order is matched at once against the offers that have free capacity, cheapest first, and pays its own max price for the work you take, which is at or above the price you set.</p>
+    <p>Some buyers do not wait for the minute. A Pool Instant order is matched at once against the offers that have free capacity, cheapest first, and pays its own max price for the work you take, which is at or above the price you set. That price is at least 10% above the cheapest offer, and at least 10% above the highest max price among the other buyers' orders waiting in the grade for the minute auction, as the match reads them (other Instant orders are not counted, an order funded after that read is not counted, and neither is one past its deadline by then, even if a minute auction already under way can still match it).</p>
       <ul class="check-list">
         <li><strong>You choose the price.</strong> A percent of the grade's index, or a fixed price. Change it whenever you like.</li>
         <li><strong>You choose the capacity.</strong> Pool never runs more of its requests at once than you allow.</li>

@@ -332,7 +332,7 @@ print(response.choices[0].message.content)
   {% endif %}
   {% set columns = 3 if model.supports_rerank else (6 if page.token_priced else 4) %}
   <table class="md-provider-table{% if not page.token_priced %} md-providers-flat{% endif %}{% if page.rows|length > 10 %} md-provider-table--sticky{% endif %}" aria-label="Provider comparison" data-md-providers>
-    <caption class="md-sr">{{ name }} providers and prices per 1M tokens</caption>
+    <caption class="md-sr">{{ name }} providers and prices{% if page.token_priced %} per 1M tokens{% endif %}</caption>
     <thead>
       <tr>
         <th scope="col" class="md-col-provider">Provider</th>
@@ -411,7 +411,7 @@ print(response.choices[0].message.content)
           </div>
           <div>
             <p class="md-detail-label">Price and speed</p>
-            <p>Input {{ endpoint.prompt_price }}{% if not model.supports_rerank %} · Cached input {{ endpoint.cached_prompt_price }} · Output {{ endpoint.completion_price }}{% endif %}</p>
+            <p>{% if page.token_priced %}Input {{ endpoint.prompt_price }}{% if not model.supports_rerank %} · Cached input {{ endpoint.cached_prompt_price }} · Output {{ endpoint.completion_price }}{% endif %}{% else %}Price {{ row.input }}{% endif %}</p>
             {% set measured = endpoint.measured %}
             {% if measured and measured.p50_ttft_ms is not none and measured.ttft_sample_count|default(0) >= 2 %}
             <p>TTFT: {{ '%.2f'|format(measured.p50_ttft_ms / 1000) }} s</p>
@@ -438,7 +438,8 @@ print(response.choices[0].message.content)
 </section>
 
 {% if model.id == 'dealignai/deepseek-v4.1-flash-1017-uncensored' and model.providers|selectattr('slug', 'equalto', 'maple')|selectattr('confidential_available')|list %}
-<div class="md-section md-legacy">{% include "public/_maple_api.html" %}</div>
+<div class="md-section md-legacy">{% include "public/_maple_api.html" %}
+{% include "public/_app_security_guides.html" %}</div>
 {% endif %}
 
 {% include "public/_history_comparison_links.html" %}

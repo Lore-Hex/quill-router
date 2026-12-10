@@ -72,15 +72,26 @@ def live_model_count() -> int:
     return len(catalog.shapes) if catalog is not None else 0
 
 
-def public_catalog_claim() -> str:
-    """Stable hundred-model milestones; never count routers as inference models."""
+def callable_catalog_counts() -> tuple[int, int]:
+    """Return direct and total callable model IDs from the same API snapshot."""
     payload = _catalog_for_copy()
-    if payload is None:
-        return "the model catalog"
-    models, listed = (value // 100 * 100 for value in payload.callable_counts)
-    if models < 700 <= listed:
-        return f"{listed}+ model and routing IDs"
-    return f"{models}+ models" if models else "the model catalog"
+    return payload.callable_counts if payload is not None else (0, 0)
+
+
+def callable_catalog_flags() -> dict[str, tuple[bool, bool]]:
+    """Model ID to (usable with credits, usable with the customer's own key).
+
+    Empty when the catalog cannot be read; /models then lists every model rather than failing.
+    """
+    payload = _catalog_for_copy()
+    return payload.callable_flags if payload is not None else {}
+
+
+def public_catalog_claim() -> str:
+    """Count callable IDs accepted in the API's model field, rounded down."""
+    _, listed = callable_catalog_counts()
+    milestone = listed // 100 * 100
+    return f"{milestone}+ models" if milestone else "the model catalog"
 
 
 @lru_cache(maxsize=1)

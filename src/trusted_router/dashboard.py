@@ -84,7 +84,13 @@ from trusted_router.catalog_aliases import (
     model_display_name,
     model_search_aliases,
 )
-from trusted_router.catalog_data import AUTHORS_NAMING_NO_MAKER, maker_provider_slug
+from trusted_router.catalog_data import (
+    ADVANCED_MODEL_ID,
+    AUTHORS_NAMING_NO_MAKER,
+    PROFESSIONAL_MODEL_ID,
+    maker_provider_slug,
+    model_origin_for_model_id,
+)
 from trusted_router.catalog_usage_policy import provider_usage_estimation_policy
 from trusted_router.competitor_comparisons import (
     COMPETITOR_COMPARISONS,
@@ -128,7 +134,12 @@ from trusted_router.gateway_processing import GATEWAY_HOP_CLAIM, gateway_process
 from trusted_router.marketing_experiments import GoogleSearchExperimentCell
 from trusted_router.measured import measured_for_model, measured_for_provider
 from trusted_router.middleware import current_csp_nonce
-from trusted_router.model_regions import MODEL_REGION_SLUGS, model_region_evidence
+from trusted_router.model_kinds import MODEL_KINDS, media_price, model_kind, model_kind_view
+from trusted_router.model_regions import (
+    EU_MEMBER_COUNTRIES,
+    MODEL_REGION_SLUGS,
+    model_region_evidence,
+)
 from trusted_router.money import MICRODOLLARS_PER_DOLLAR, format_money_precise
 from trusted_router.page_headers import (
     page_header_icon,
@@ -844,7 +855,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     ),
     "spend-controls": PublicPage(
         template="public/spend_controls_landing.html",
-        title="Programmable LLM API Spend Controls & Budgets",
+        title="LLM API Spend Controls Compared: TrustedRouter, OpenRouter and LiteLLM",
         description="Compare programmable API key budgets in TrustedRouter, OpenRouter and LiteLLM. See reset windows and how TrustedRouter counts concurrent requests.",
     ),
     "prompt-caching": PublicPage(
@@ -1319,8 +1330,8 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     ),
     "aws-bedrock-alternative": PublicPage(
         template="public/seo_aws_bedrock_alternative.html",
-        title="AWS Bedrock Alternative \u2014 Attested Confidential LLM API",
-        description="Hitting Bedrock throttling and quota limits? TrustedRouter routes Claude and 600+ models through a hardware-attested TEE gateway you can verify live.",
+        title="AWS Bedrock Alternatives for LLM Inference",
+        description="Compare Vertex AI, Azure OpenAI, direct model APIs and TrustedRouter for LLM inference. Choose by model availability, cloud identity, quotas and routing.",
         faq_items=(
             (
                 "Does TrustedRouter run the same Claude models as AWS Bedrock?",
@@ -2856,6 +2867,10 @@ def _launch_offer_lede(offer: LaunchOfferFacts) -> dict[str, object]:
 def _model_kind_phrase(model: Model, view: Mapping[str, object]) -> str:
     if view["is_meta"]:
         return "orchestration preset"
+    if view.get("kind") == "image":
+        return "image model"
+    if view.get("kind") == "video":
+        return "video model"
     if view["speech"]:
         return "text-to-speech model"
     if view["transcription"]:
@@ -2885,8 +2900,24 @@ def _model_page(
     # An orchestration's endpoint is its internal selector; the page lists
     # its component models instead of provider rows.
     endpoints = [] if view["is_meta"] else cast(list[dict[str, object]], view["endpoints"])
+    # Image and video models billed per image or per second rather than per
+    # token: a published media price, or no token price at all.
+    listed_media_price = (
+        media_price(model, [str(row["provider_slug"]) for row in endpoints])
+        if view.get("kind") in ("image", "video")
+        else None
+    )
+    media = view.get("kind") in ("image", "video") and (
+        listed_media_price is not None
+        or not any(
+            cast(int, row["prompt_microdollars_per_million_tokens"])
+            or cast(int, row["completion_microdollars_per_million_tokens"])
+            for row in endpoints
+        )
+    )
     token_priced = not (
-        view["transcription"]
+        media
+        or view["transcription"]
         or view["fetch"]
         or (view["speech"] and not SPEECH_MODELS[model.id].token_billed)
     )
@@ -2918,8 +2949,16 @@ def _model_page(
                 "cheapest": total == min_total and min_total != max_total,
                 "zdr": zdr,
                 "confidential": confidential,
-                "input": _short_dollars(prompt, digits=3) if token_priced else row["prompt_price"],
-                "output": _short_dollars(completion, digits=3) if token_priced else row["completion_price"],
+                "input": (
+                    _short_dollars(prompt, digits=3) if token_priced
+                    else (media_price(model, [str(row["provider_slug"])]) or "Not published") if media
+                    else row["prompt_price"]
+                ),
+                "output": (
+                    _short_dollars(completion, digits=3) if token_priced
+                    else "Included" if media
+                    else row["completion_price"]
+                ),
                 "cached": (
                     _short_dollars(min(cached), digits=3) if cached and token_priced else "—"
                 ),
@@ -2995,10 +3034,14 @@ def _model_page(
             if endpoints and token_priced
             else None
         ),
-        "price_label": None if token_priced or not endpoints else route_evidence["lowest_prompt_price"],
+        "price_label": (
+            None
+            if token_priced or not endpoints or (media and listed_media_price is None)
+            else route_evidence["lowest_prompt_price"]
+        ),
         "context": (
             _compact_token_count(cast(int, view["context_length_int"]))
-            if cast(int, view["context_length_int"]) > 0 and not (view["speech"] or view["transcription"] or view["fetch"])
+            if cast(int, view["context_length_int"]) > 0 and not (media or view["speech"] or view["transcription"] or view["fetch"])
             else None
         ),
         "token_priced": token_priced,
@@ -4907,31 +4950,195 @@ def _popular_price_bars(*, test_mode: bool) -> list[dict[str, Any]]:
     )
 
 
+# Strongest level first. "open" is every model; each other level keeps the
+# models with at least one route at that level, matching the row badges.
+_CATALOG_PRIVACY_OPTIONS: tuple[dict[str, str], ...] = (
+    {
+        "id": "trusted",
+        "label": "Trusted",
+        "use": "For the most sensitive work.",
+        "detail": "Verified routes only from operators selected for physical security and reliability history.",
+    },
+    {
+        "id": "confidential",
+        "label": "Verified",
+        "use": "For client material, regulated records and source code.",
+        "detail": "Attested hardware, end-to-end encryption, zero retention.",
+    },
+    {
+        "id": "zdr",
+        "label": "Zero data retention",
+        "use": "For internal business content that isn't regulated.",
+        "detail": "Providers with a documented zero-retention commitment.",
+    },
+    {
+        "id": "open",
+        "label": "Open",
+        "use": "For public data, testing and evaluations.",
+        "detail": "Any provider. TrustedRouter doesn't log prompts or outputs; provider policies apply.",
+    },
+)
+
+_CATALOG_ORIGIN_OPTIONS: tuple[dict[str, str], ...] = (
+    {"id": "us", "label": "United States"},
+    {"id": "cn", "label": "China"},
+    {"id": "eu", "label": "Europe"},
+    {"id": "ca", "label": "Canada"},
+)
+
+_EUROPE_ORIGIN_COUNTRIES = EU_MEMBER_COUNTRIES | {"GB", "CH", "NO"}
+
+
+def _catalog_row_facts(model: Mapping[str, object]) -> dict[str, object]:
+    """Origin and strongest privacy level for one /models table row."""
+    origin = model_origin_for_model_id(str(model["id"]))
+    country = origin.country if origin is not None else None
+    if country in {"US", "CN", "CA"}:
+        origin_group = country.lower()
+    elif country in _EUROPE_ORIGIN_COUNTRIES:
+        origin_group = "eu"
+    else:
+        origin_group = "other" if country else ""
+    confidential = bool(model.get("e2e_available")) and bool(model.get("zdr_available"))
+    if confidential and model.get("trusted_available"):
+        privacy_level = "trusted"
+    elif confidential:
+        privacy_level = "confidential"
+    elif model.get("zdr_available"):
+        privacy_level = "zdr"
+    else:
+        privacy_level = "open"
+    maker = str(model.get("provider") or "")
+    name = str(model.get("name") or "")
+    # Lead with the maker for search: catalog names often read "Maker: Model"
+    # already; otherwise prefix the publisher unless the name starts with it.
+    model_id = str(model["id"])
+    prefix, separator, rest = name.partition(": ")
+    if separator and prefix and rest:
+        # "DeepSeek: DeepSeek V4" shows as "DeepSeek V4", not "DeepSeek DeepSeek V4".
+        maker_label = "" if rest.lower().startswith(prefix.lower()) else prefix
+        short_name = rest
+    elif name == model_id and "/" in name:
+        # No display name in the catalog: show the slug after the maker.
+        maker_label = origin.lab_name if origin is not None else maker
+        short_name = name.split("/", 1)[1]
+    elif maker and not name.lower().startswith(maker.lower()):
+        maker_label, short_name = maker, name
+    else:
+        maker_label, short_name = "", name
+    return {
+        "origin_country": country or "",
+        "origin_group": origin_group,
+        "origin_lab": origin.lab_name if origin is not None else "",
+        "privacy_level": privacy_level,
+        "maker_label": maker_label,
+        "short_name": short_name,
+        "input_price_short": _short_price(model.get("prompt_price_sort")),
+        "output_price_short": _short_price(model.get("completion_price_sort")),
+        "cached_price_short": _short_price(model.get("cached_price_sort")),
+    }
+
+
+def _short_price(micro_dollars: object) -> str:
+    """$ per 1M tokens to three significant figures, as the catalog table shows it."""
+    if not isinstance(micro_dollars, int | float) or micro_dollars <= 0:
+        return ""
+    dollars = micro_dollars / 1_000_000
+    if dollars >= 1000:
+        return f"${dollars:,.0f}"
+    short = f"{dollars:.3g}"
+    if "e" in short:
+        short = f"{float(short):.8f}".rstrip("0").rstrip(".")
+    return f"${short}"
+
+
+# TrustedRouter routes pinned above the model list on /models. They are the
+# routes customers call to use Pool's Advanced and Professional grades.
+PINNED_CATALOG_ROUTE_IDS: tuple[str, ...] = (ADVANCED_MODEL_ID, PROFESSIONAL_MODEL_ID)
+
+
+def _pinned_catalog_routes(all_models: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
+    """The pinned routes, each with the models it sends requests to, first choice first."""
+    by_id = {str(model["id"]): model for model in all_models}
+    routes: list[dict[str, object]] = []
+    for route_id in PINNED_CATALOG_ROUTE_IDS:
+        view = by_id.get(route_id)
+        if view is None:
+            continue
+        members = [
+            by_id[member.id] for member in meta_candidate_models(route_id) if member.id in by_id
+        ]
+        if not members:
+            continue
+        member_names = " ".join(
+            f"{member['id']} {member.get('name') or ''} {member.get('maker_label') or ''}".lower()
+            for member in members
+        )
+        input_prices = [
+            price for m in members if isinstance(price := m.get("prompt_price_sort"), int | float)
+        ]
+        output_prices = [
+            price
+            for m in members
+            if isinstance(price := m.get("completion_price_sort"), int | float)
+        ]
+        routes.append(
+            {
+                **view,
+                "members": members,
+                "member_search_text": member_names,
+                "input_from": _short_price(min(input_prices, default=None)),
+                "output_from": _short_price(min(output_prices, default=None)),
+            }
+        )
+    return routes
+
+
 def public_models_html(settings: Settings, *, model_filter: str = "all") -> str:
+    from trusted_router.homepage import (
+        callable_catalog_counts,
+        callable_catalog_flags,
+        public_catalog_claim,
+    )
+
+    direct, callable_ids = callable_catalog_counts()
     test_mode = settings.environment == "test"
     all_models = [_model_view(model, test_mode=test_mode) for model in MODELS.values()
                   if is_publicly_listed(model) and not is_listing_alias(model.id, MODELS)]
+    # Only models a request can use: the same test as the API's callable count. A model only
+    # usable with the customer's own key says so instead of "0 providers"; a router with no
+    # provider routes of its own links to its details, as the other routers do.
+    callable_flags = callable_catalog_flags()
+    if callable_flags:
+        all_models = [m for m in all_models if any(callable_flags.get(str(m["id"]), ()))]
+        for model in all_models:
+            credits, own_key = callable_flags[str(model["id"])]
+            if own_key and not credits:
+                model.update(own_key_only=True, endpoints_url=None)
+            elif model.get("endpoints_url") and not model.get("provider_count"):
+                model["endpoints_url"] = None
     all_models.sort(key=_model_discovery_sort_key)
-    models = all_models
+    for model in all_models:
+        model.update(_catalog_row_facts(model))
+    pinned_routes = _pinned_catalog_routes(all_models)
+    pinned_ids = {route["id"] for route in pinned_routes}
+    models = [model for model in all_models if model["id"] not in pinned_ids]
+    # Privacy and open weights are filtered in the browser so the controls can be
+    # combined; the old ?filter= links preselect those controls. US and EU route
+    # filters have no control on the page and stay server-side for old links.
     normalized_filter = model_filter.strip().lower()
     if normalized_filter in {"open", "open-weight"}:
         normalized_filter = "open"
-        models = [model for model in models if model.get("open_weights")]
     elif normalized_filter == "us":
         models = [model for model in models if model.get("us_provider_available")]
     elif normalized_filter == "eu":
         models = [model for model in models if model.get("eu_focused_provider_available")]
-    elif normalized_filter == "zdr":
-        models = [model for model in models if model.get("zdr_available")]
-    elif normalized_filter == "trusted":
-        models = [model for model in models if model.get("trusted_available")]
     elif normalized_filter in {"e2e", "e2ee", "verified", "confidential"}:
-        normalized_filter = "e2e"
-        models = [model for model in models if model.get("e2e_available")]
-    else:
+        normalized_filter = "confidential"
+    elif normalized_filter not in {"zdr", "trusted"}:
         normalized_filter = "all"
     item_list_rows: list[dict[str, object]] = []
-    for model in models:
+    for model in [*pinned_routes, *models]:
         if not model.get("detail_href"):
             continue
         item_list_row: dict[str, object] = {
@@ -4949,10 +5156,13 @@ def public_models_html(settings: Settings, *, model_filter: str = "all") -> str:
             title="AI Models: Prices, Providers & API Routes | TrustedRouter",
             heading="Models",
             description=(
-                "Compare 600+ models by price, context window, provider, "
+                f"Compare {public_catalog_claim()} by price, context window, provider, "
                 "privacy policy, and live API routes. Filter open-weight, US, and EU options."
             ),
             models=models,
+            pinned_routes=pinned_routes,
+            direct_model_count=direct,
+            routing_model_count=callable_ids - direct,
             hero_price_bars=_models_hero_price_bars(all_models),
             total_model_count=len(all_models),
             # Count the complete public provider catalog, not only providers with
@@ -4961,15 +5171,9 @@ def public_models_html(settings: Settings, *, model_filter: str = "all") -> str:
             total_provider_count=sum(provider.slug != "trustedrouter" for provider in providers_for_display()),
             initial_page_size=MODEL_DISCOVERY_PAGE_SIZE,
             active_filter=normalized_filter,
-            model_filters=[
-                {"id": "all", "label": "All", "href": "/models"},
-                {"id": "trusted", "label": "Trusted", "href": "/models?filter=trusted"},
-                {"id": "e2e", "label": "Verified", "href": "/models?filter=verified"},
-                {"id": "zdr", "label": "ZDR", "href": "/models?filter=zdr"},
-                {"id": "open", "label": "Open weights", "href": "/models?filter=open"},
-                {"id": "us", "label": "US providers", "href": "/models?filter=us"},
-                {"id": "eu", "label": "EU-focused", "href": "/models?filter=eu"},
-            ],
+            model_kinds=MODEL_KINDS,
+            privacy_options=_CATALOG_PRIVACY_OPTIONS,
+            origin_options=_CATALOG_ORIGIN_OPTIONS,
             json_ld_blob=_json_ld_graph(
                 settings,
                 _breadcrumb_node(settings, (("Home", "/"), ("Models", "/models"))),
@@ -5590,7 +5794,7 @@ def public_model_detail_html(settings: Settings, model_id: str) -> str | None:
     snippet_name = seo_name
     if search_aliases and "uncensored" not in seo_name.casefold():
         snippet_name = f"{seo_name} (uncensored)"
-    description = _model_detail_description(snippet_name)
+    description = _model_detail_description(snippet_name, kind=str(model_view["kind"]))
     offer = launch_offer_facts() if model.id == LAUNCH_OFFER_MODEL_ID else None
     # Passed only when set: the base template's `default` filter keeps None.
     social_card: dict[str, str] = {}
@@ -5652,8 +5856,15 @@ def public_model_detail_html(settings: Settings, model_id: str) -> str | None:
     )
 
 
-def _model_detail_description(name: str) -> str:
+def _model_detail_description(name: str, *, kind: str = "text") -> str:
     name = _snippet_name(name)
+    # Image and video models are priced per image or per second and have no token context.
+    pricing = (
+        "per-image pricing" if kind == "image"
+        else "per-second pricing" if kind == "video"
+        else "token pricing"
+    )
+    limits = "" if kind in {"image", "video"} else ", context limits"
 
     # Longer names drop list items, at most 40 characters at a time, so the
     # snippet stays a whole sentence in range instead of ending in "...". A name
@@ -5661,11 +5872,11 @@ def _model_detail_description(name: str) -> str:
     def ladder(subject: str) -> tuple[str, ...]:
         compare = f"Compare every TrustedRouter route for {subject}"
         return (
-            f"{compare}, including token pricing, context limits, privacy policy, regional "
+            f"{compare}, including {pricing}{limits}, privacy policy, regional "
             "availability, measured uptime, and API support.",
-            f"{compare}, including token pricing, context limits, privacy policy, and regional availability.",
-            f"{compare}, including token pricing, context limits, and privacy policy.",
-            f"{compare}, including token pricing.",
+            f"{compare}, including {pricing}{limits}, privacy policy, and regional availability.",
+            f"{compare}, including {pricing}{limits}{',' if limits else ''} and privacy policy.",
+            f"{compare}, including {pricing}.",
             f"{compare}.",
         )
 
@@ -6212,6 +6423,7 @@ def llms_txt(settings: Settings) -> str:
         f"- [Synth guide](https://{domain}/docs/synth)",
         f"- [Responses web search](https://{domain}/docs/web-search)",
         f"- [context.dev search](https://{domain}/docs/web-search#context-dev)",
+        f"- [Nimbleway search](https://{domain}/docs/web-search#nimbleway)",
         f"- [Prompt caching](https://{domain}/docs/prompt-caching)",
         f"- [Performance routing](https://{domain}/docs/performance-routing)",
         f"- [API key spend controls](https://{domain}/docs/spend-controls)",
@@ -6464,6 +6676,7 @@ def docs_llms_txt(settings: Settings) -> str:
             f"- Synth guide: https://{domain}/docs/synth",
             f"- Responses web search: https://{domain}/docs/web-search",
             f"- context.dev search: https://{domain}/docs/web-search#context-dev",
+            f"- Nimbleway search: https://{domain}/docs/web-search#nimbleway",
             f"- Prompt caching: https://{domain}/docs/prompt-caching",
             f"- Performance routing: https://{domain}/docs/performance-routing",
             f"- API key spend controls: https://{domain}/docs/spend-controls",
@@ -6611,6 +6824,7 @@ def docs_llms_full_txt(settings: Settings) -> str:
         f"- Synth guide: https://{domain}/docs/synth",
         f"- Responses web search: https://{domain}/docs/web-search",
         f"- context.dev search: https://{domain}/docs/web-search#context-dev",
+        f"- Nimbleway search: https://{domain}/docs/web-search#nimbleway",
         f"- Prompt caching: https://{domain}/docs/prompt-caching",
         f"- Performance routing: https://{domain}/docs/performance-routing",
         f"- API key spend controls: https://{domain}/docs/spend-controls",
@@ -6915,6 +7129,7 @@ def _model_view(model: Model, *, test_mode: bool = False) -> dict[str, object]:
         ).casefold(),
         "endpoints_url": None if is_meta else f"/v1/models/{model.id}/endpoints",
         "detail_href": f"/models/{model.id}",
+        **model_kind_view(model, endpoints),
         "benchmarks_href": (
             f"/models/{model.id}/benchmarks"
             if model.id not in META_MODEL_IDS and scores_for_model(model.id)
@@ -7301,7 +7516,7 @@ def _model_detail_view(
                 "provider_slug": endpoint.provider,
                 "provider_href": f"/providers/{endpoint.provider}",
                 "provider_logo_url": provider_logo_url(endpoint.provider),
-                "prompt_price": fetch_price_label() if model.id == FETCH_MODEL_ID else transcription.price_label if transcription else speech.non_token_price_label if speech and not speech.token_billed else _price(endpoint.prompt_price_microdollars_per_million_tokens),
+                "prompt_price": fetch_price_label() if model.id == FETCH_MODEL_ID else transcription.price_label if transcription else speech.non_token_price_label if speech and not speech.token_billed else _price(endpoint.prompt_price_microdollars_per_million_tokens, include_zero=model_kind(model) in ("image", "video")),
                 "cached_prompt_price": "Not applicable" if speech or transcription or model.id == FETCH_MODEL_ID else _cached_prompt_price_range((endpoint,)),
                 "completion_price": "Included" if transcription or (speech and not speech.token_billed) or model.id == FETCH_MODEL_ID else _endpoint_price_range(
                     (endpoint,), "completion_price_microdollars_per_million_tokens"
@@ -7351,6 +7566,7 @@ def _model_detail_view(
     return {
         "id": model.id,
         "name": model_display_name(model),
+        "kind": model_kind(model),
         "provider": publisher.name,
         "publisher_slug": publisher.slug,
         "context_length": f"{context_length:,}",
@@ -7790,6 +8006,16 @@ def _model_route_evidence(
     audio_price = transcription.price_label if transcription else speech.non_token_price_label if speech and not speech.token_billed else None
     if model.id == FETCH_MODEL_ID:
         audio_price = fetch_price_label()
+    # Set for image and video models billed per image or per second: those
+    # with a published media price, or with no token price at all.
+    media_kind = None
+    if (kind := model_kind(model)) in ("image", "video"):
+        listed = media_price(model, [endpoint.provider for endpoint in endpoints])
+        if listed:
+            audio_price = listed
+            media_kind = kind
+        elif not lowest_prompt and not lowest_completion:
+            media_kind = kind
 
     ttft_rows = [
         row
@@ -7836,7 +8062,14 @@ def _model_route_evidence(
         else None
     )
     return {
-        "lowest_prompt_price": (audio_price or _price(lowest_prompt)) if lowest_prompt is not None else None,
+        "media_kind": media_kind,
+        "media_price_listed": media_kind is not None and audio_price is not None,
+        # Some video models bill output tokens only; their input price is a real $0.
+        "lowest_prompt_price": (
+            (audio_price or _price(lowest_prompt, include_zero=kind in ("image", "video")))
+            if lowest_prompt is not None
+            else None
+        ),
         "lowest_completion_price": (
             "Included" if audio_price and endpoints else _price(
                 lowest_completion,
@@ -7909,9 +8142,17 @@ def _model_faq_items(
         speech = SPEECH_MODELS.get(model.id)
         transcription = TRANSCRIPTION_MODELS.get(model.id)
         non_token_audio = (transcription is not None and not transcription.token_billed) or (speech is not None and not speech.token_billed)
+        media_unit = {"image": "per image", "video": "per second of video"}.get(
+            str(route_evidence.get("media_kind") or "")
+        )
+        media_lowest = route_evidence["lowest_prompt_price"]
         price_answer = (
             f"The current Credits price is {fetch_price_label()}. No token charge applies."
             if model.id == FETCH_MODEL_ID else
+            f"The current lowest Credits price is {media_lowest}. {name} is billed {media_unit}, not per token."
+            if media_unit and route_evidence.get("media_price_listed") else
+            f"{name} is billed {media_unit}, not per token. The price for a request depends on its settings."
+            if media_unit else
             f"The current Credits price is {route_evidence['lowest_prompt_price']}. "
             "Output is included; these are audio prices, not text-token prices."
             if non_token_audio else
@@ -8625,10 +8866,19 @@ def _provider_model_rows(provider_slug: str, *, test_mode: bool = False) -> list
             continue
         speech = SPEECH_MODELS.get(model.id)
         transcription = TRANSCRIPTION_MODELS.get(model.id)
+        media = model_kind(model) in ("image", "video") and (
+            media_price(model, [provider_slug]) is not None
+            or not any(
+                endpoint.prompt_price_microdollars_per_million_tokens
+                or endpoint.completion_price_microdollars_per_million_tokens
+                for endpoint in endpoints
+            )
+        )
         rows.append(
             {
                 "id": model.id,
                 "name": model_display_name(model),
+                "media": media,
                 "detail_href": f"/models/{model.id}",
                 "benchmarks_href": (
                     f"/models/{model.id}/benchmarks" if scores_for_model(model.id) else None
@@ -8648,22 +8898,23 @@ def _provider_model_rows(provider_slug: str, *, test_mode: bool = False) -> list
                     if (retention := endpoint_retention_metadata(endpoint)) is not None
                 ],
                 "fetch": fetch_metadata() if model.id == FETCH_MODEL_ID else None,
-                "prompt_price": fetch_price_label() if model.id == FETCH_MODEL_ID else transcription.price_label if transcription else speech.non_token_price_label if speech and not speech.token_billed else _endpoint_price_range(
+                "prompt_price": (media_price(model, [provider_slug]) or "Not published") if media else fetch_price_label() if model.id == FETCH_MODEL_ID else transcription.price_label if transcription else speech.non_token_price_label if speech and not speech.token_billed else _endpoint_price_range(
                     endpoints,
                     "prompt_price_microdollars_per_million_tokens",
                 ),
-                "cached_prompt_price": "Not applicable" if speech or transcription or model.id == FETCH_MODEL_ID else _cached_prompt_price_range(endpoints),
+                "cached_prompt_price": "Not applicable" if media or speech or transcription or model.id == FETCH_MODEL_ID else _cached_prompt_price_range(endpoints),
                 # Token-priced chat rows only: the provider hero's "from" price.
                 "min_prompt_microdollars": (
                     None
                     if model.id == FETCH_MODEL_ID
+                    or media
                     or model.supports_embeddings
                     or model.supports_rerank
                     or transcription
                     or (speech and not speech.token_billed)
                     else min(endpoint.prompt_price_microdollars_per_million_tokens for endpoint in endpoints)
                 ),
-                "completion_price": "Included" if transcription or (speech and not speech.token_billed) or model.id == FETCH_MODEL_ID else _endpoint_price_range(
+                "completion_price": "Included" if media or transcription or (speech and not speech.token_billed) or model.id == FETCH_MODEL_ID else _endpoint_price_range(
                     endpoints,
                     "completion_price_microdollars_per_million_tokens",
                 ),

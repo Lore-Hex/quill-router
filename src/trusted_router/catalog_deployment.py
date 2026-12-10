@@ -6,7 +6,13 @@ import os
 from dataclasses import replace
 
 from trusted_router.catalog_data import Model, ModelEndpoint
-from trusted_router.image_generation import ALIBABA_IMAGES, HY_IMAGE, HY_IMAGE_NATIVE, XAI_IMAGINE_2
+from trusted_router.image_generation import (
+    ALIBABA_IMAGES,
+    HY_IMAGE,
+    HY_IMAGE_NATIVE,
+    NANO_BANANA_3,
+    XAI_IMAGINE_2,
+)
 from trusted_router.provider_contracts import (
     BEDROCK_RUNTIME_PROFILES,
     COHERE_COMMAND_NATIVE,
@@ -55,6 +61,8 @@ def unavailable_gateway_routes() -> frozenset[tuple[str, str]]:
         ("openai/whisper-large-v3", "privatemode"),
         ("mistralai/voxtral-mini-3b-2507", "privatemode"),
         ("mistralai/voxtral-small-24b", "tinfoil"),
+        # Admitted by a later QCP release that only the GCP fleet runs.
+        ("qwen/qwen3-embedding-0.6b-tinfoil", "tinfoil"),
     })
 
 
@@ -76,6 +84,11 @@ def _runtime_catalog_available(endpoint: ModelEndpoint, control_plane_region: st
         return False
     if endpoint.model_id in DREX_DECISIONS and (
         endpoint.provider != "deepinfra" or endpoint.usage_type != "Credits" or endpoint.upstream_id != endpoint.model_id
+    ):
+        return False
+    if endpoint.model_id == NANO_BANANA_3 and (
+        endpoint.provider != "google-ai-studio" or endpoint.usage_type != "Credits"
+        or endpoint.upstream_id != NANO_BANANA_3.removeprefix("google/")
     ):
         return False
     if endpoint.model_id == HY_IMAGE and (
@@ -157,7 +170,7 @@ def apply_gateway_admission_holds(
             (endpoint.provider == "maple" or bedrock_runtime or google_decision or tinfoil_inkling or xai_image
              or mistral_typed or gcp_native or alibaba_image or deepinfra_audio
              or endpoint.model_id in DREX_DECISIONS or endpoint.model_id in SYSTEM_ONE_ROUTES
-             or endpoint.model_id == HY_IMAGE
+             or endpoint.model_id in {HY_IMAGE, NANO_BANANA_3}
              or endpoint.model_id in MINIMAX_SPEECH_28 or endpoint.model_id in OPENAI_IMAGE_26)
             and not _runtime_catalog_available(endpoint, region)
         )

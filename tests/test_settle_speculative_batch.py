@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import logging
 from datetime import UTC, datetime
 from typing import Any
@@ -82,6 +83,15 @@ SCENARIOS = [
     'leased', 'done', 'dead', 'absent', 'foreign', 'foreign_guarded', 'empty', 'null',
     'missing_target', 'wrong_identity', 'refund', 'no_done', 'no_outbox',
 ]
+
+
+def test_the_generation_body_keeps_the_compact_sorted_bytes() -> None:
+    # The frozen-main differentials run this serializer on both sides, so
+    # they cannot see a change to it; this pins the bytes tr_generation's
+    # body holds: compact separators, keys sorted.
+    _, case = fixture()
+    body = case["generation_writes"][0][2]
+    assert body == json.dumps(json.loads(body), separators=(",", ":"), sort_keys=True)
 
 
 @pytest.mark.parametrize('scenario', SCENARIOS)

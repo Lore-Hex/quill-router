@@ -2472,20 +2472,6 @@
       ],
       "default_effort": "high"
     },
-    "particle-ai/particle-1:free": {
-      "mandatory": false,
-      "default_enabled": true,
-      "supported_efforts": [
-        "max",
-        "xhigh",
-        "high",
-        "medium",
-        "low",
-        "minimal",
-        "none"
-      ],
-      "default_effort": "high"
-    },
     "perceptron/perceptron-mk1": {
       "mandatory": false,
       "default_enabled": false,
@@ -2921,16 +2907,6 @@
       "default_enabled": true,
       "supported_efforts": [],
       "default_effort": null
-    },
-    "tencent/hy4-preview": {
-      "mandatory": false,
-      "default_enabled": true,
-      "supported_efforts": [
-        "high",
-        "low",
-        "none"
-      ],
-      "default_effort": "high"
     },
     "thinkingmachines/inkling": {
       "mandatory": false,

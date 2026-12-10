@@ -589,6 +589,15 @@ def test_existing_factory_code_matches_frozen_main_below_worker_branch():
         "    register_provider_pool_routes(app)\n"
         "    register_console_pool_routes(app)\n").body[0])
     console.body.remove(pool)
+    # And the auto-refill follow-up pass (services/refill_followups), started
+    # only where payments are owned.
+    follow_ups, = [s for s in node.body if isinstance(s, ast.If)
+                   and ast.unparse(s.test) == "surface in {'combined', 'control'} and settings.stripe_secret_key"]
+    started, = follow_ups.body
+    assert isinstance(started, ast.AsyncFunctionDef) and started.name == "_start_refill_follow_ups"
+    assert [ast.unparse(d) for d in started.decorator_list] == ["app.on_event('startup')"]
+    assert not follow_ups.orelse
+    node.body.remove(follow_ups)
     assert hashlib.sha256(ast.dump(node).encode()).hexdigest() == frozen["factory_ast_sha256"]
 
 
@@ -1075,15 +1084,16 @@ def test_drain_pass_threads_workspace_slots(fake_store, monkeypatch, slots):
     seen = []
     original = worker._apply_slot
 
-    def slot(outbox, shard, lease, deadline, stop=None, workspace_slots=1):
-        seen.append(workspace_slots)
-        return original(outbox, shard, lease, deadline, stop, workspace_slots)
+    def slot(outbox, shard, lease, deadline, stop=None, workspace_slots=1, surface=''):
+        seen.append((workspace_slots, surface))
+        return original(outbox, shard, lease, deadline, stop, workspace_slots, surface)
 
     monkeypatch.setattr(worker, '_apply_slot', slot)
     monkeypatch.setattr(drain, 'apply_frozen_settle', lambda row: ApplyOutcome.SETTLED_NOW)
     with injected_pass_time(monkeypatch):
         assert worker.drain_pass(1, settings=config(settle_outbox_workspace_slots=slots))['claimed'] == 1
-    assert seen == [slots]
+    # The surface too, which says whether a row's refill work is made durable.
+    assert seen == [(slots, 'settle-drain')]
 
 
 @pytest.mark.parametrize('elapsed', ['runner', 'injected'])

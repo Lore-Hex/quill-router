@@ -857,3 +857,15 @@ def test_unattempted_budget_loss_records_queue_wait(env, ram, monkeypatch, caplo
         assert writer.write_once()
     assert writer.lost == 1 and not writer.index
     assert 'queue_wait_ms=120000.000 enqueue_ms=0.000 attempts=0 outcome=lost' in caplog.text
+
+
+def test_a_memory_handoff_on_the_internal_surface_commits_the_settles_refill(env, ram):
+    """The memory handoff inserts the same intent the direct mode does, so
+    on the internal surface the settle's refill work is committed with it."""
+    body, writer, clock = ram
+    env[3].service_surface = 'internal'
+    assert call(env, body).status_code == 202
+    clock.value += .003
+    assert writer.write_once()
+    [row] = env[1].settle_outbox.values()
+    assert row['auto_refill_workspace_id'] == 'ws-v1' and row['auto_refill_status'] == 'pending'

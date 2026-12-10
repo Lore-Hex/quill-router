@@ -166,6 +166,13 @@ def test_agent_text_builders_use_consistent_totals(builder) -> None:
     assert not invalid_claims(builder(Settings(environment="test", _env_file=None)))
 
 
+def test_models_page_explains_callable_api_ids(client: TestClient, monkeypatch) -> None:
+    monkeypatch.setattr("trusted_router.homepage.callable_catalog_counts", lambda: (711, 800))
+    text = client.get("/models").text
+    assert "800+ models" in text
+    assert "711 direct models and 89 routers" in text
+
+
 def test_rendered_catalog_headings_do_not_use_live_totals(client: TestClient) -> None:
     for path in ("/", "/models", "/openrouter-alternative"):
         text = client.get(path).text
@@ -231,4 +238,4 @@ def test_models_page_server_render_has_no_exact_catalog_total() -> None:
     template = (TEMPLATES / "public/models.html").read_text()
     assert "{{ models|length }} models" not in template
     assert not re.search(r"\{\{[^}]*\}\}\s*models</strong><span[^>]*>\s*in the public catalog", template)
-    assert '{{ public_catalog_claim() }}</strong><span data-model-result-detail> in the public catalog' in template
+    assert '<span data-model-result-count role="status">{{ public_catalog_claim() }}</span>' in template

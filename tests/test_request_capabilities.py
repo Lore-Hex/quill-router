@@ -488,6 +488,7 @@ def test_zdr_does_not_imply_confidential(monkeypatch):
     ("mistralai/voxtral-small-24b", "tinfoil"),
     ("nomic-ai/nomic-embed-text", "tinfoil"),
     ("qwen/qwen3-embedding-4b", "privatemode"),
+    ("qwen/qwen3-embedding-0.6b-tinfoil", "tinfoil"),
 ])
 def test_reviewed_confidential_media_capability_matches_routing(model_id, provider, monkeypatch, tmp_path):
     endpoint_id = f"{model_id}@{provider}/prepaid"

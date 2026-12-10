@@ -2475,10 +2475,10 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 40000,
-      "output_token_price_per_m": 80000
+      "output_token_price_per_m": 80000,
+      "cached_input_token_price_per_m": 8000
     },
     {
       "display_name": "Qwen/Qwen2-Math-72B",
@@ -3404,7 +3404,8 @@
       "title": "Qwen/Qwen2.5-VL-3B-Instruct",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -4106,8 +4107,7 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 400000,
       "output_token_price_per_m": 800000
     },
@@ -4530,8 +4530,7 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 70000,
       "output_token_price_per_m": 340000
     },
@@ -4566,7 +4565,8 @@
       "title": "google/gemma-4-E2B-it",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -5040,8 +5040,7 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 200000,
       "output_token_price_per_m": 320000
     },
@@ -5065,8 +5064,7 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 200000,
       "output_token_price_per_m": 320000
     },
@@ -5258,8 +5256,7 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 200000,
       "output_token_price_per_m": 320000
     },
@@ -5292,7 +5289,7 @@
   ],
   "source": "https://api.featherless.ai/v1/models",
   "pricing_source": "https://featherless.ai/docs/request-pricing-and-credits",
-  "generated_at": "2026-12-09T10:24:50Z",
+  "generated_at": "2026-12-10T07:04:51Z",
   "price_scale": "microdollars_per_million",
   "model_count": 216
 }

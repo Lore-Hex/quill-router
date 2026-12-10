@@ -14,6 +14,7 @@ from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from itertools import product
 from pathlib import Path
+from typing import Any
 
 import psycopg
 import pytest
@@ -21,6 +22,7 @@ from psycopg import errors
 from psycopg_pool import ConnectionPool
 
 import trusted_router.token_auction as token_auction
+import trusted_router.token_auction.book as book_mod
 from tests.test_token_auction_lifecycle import reachable_order_states
 from trusted_router.token_auction.book import AuctionBook, NotFoundError
 from trusted_router.token_auction.clearing import Ask, Bid, Fill, clear
@@ -30,6 +32,7 @@ from trusted_router.token_auction.lifecycle import (
     MAX_ORDER_DEADLINE_SECONDS,
     MAX_ORDER_REQUESTS,
     OFFER_PAUSED_FOR_ERRORS,
+    OPEN_ORDER_STATUSES,
     GrantStatus,
     OfferStatus,
     OnDeadline,
@@ -76,12 +79,16 @@ def test_each_partial_index_covers_only_the_rows_its_reader_asks_for() -> None:
     the withdrawn ones, so a model can be offered again."""
     predicates = dict(re.findall(r"INDEX IF NOT EXISTS (\w+)\n[^;]*\n\s+WHERE ([^;]*);", SCHEMA))
     book = ", ".join(sorted(f"'{status.value}'" for status in BOOK_STATUSES))
+    open_ = ", ".join(sorted(f"'{status.value}'" for status in OPEN_ORDER_STATUSES))
 
     assert predicates == {
         "auction_offers_book": f"status = '{OfferStatus.LIVE.value}'",
         "auction_offers_one_per_model": f"status <> '{OfferStatus.WITHDRAWN.value}'",
         "auction_orders_book": f"status IN ({book})",
+        "auction_orders_open_by_grade_price": f"status IN ({book}) AND limit_price > 0",
+        "auction_orders_instant_open": f"instant AND status IN ({book})",
         "auction_orders_pending": f"status = '{OrderStatus.PENDING_NEW.value}'",
+        "auction_orders_open_by_owner": f"status IN ({open_})",
         "auction_grants_to_claim": f"status = '{GrantStatus.OFFERED.value}'",
         "auction_grants_to_claim_by_grade": f"status = '{GrantStatus.OFFERED.value}'",
         "auction_grants_offered_by_order": f"status = '{GrantStatus.OFFERED.value}'",
@@ -134,6 +141,131 @@ def test_every_statement_can_be_applied_again() -> None:
     for line in creates:
         assert "IF NOT EXISTS" in line or line.startswith("CREATE OR REPLACE"), line
     assert not re.search(r"^\s*(DROP|ALTER|TRUNCATE|DELETE)\b", SCHEMA, flags=re.MULTILINE)
+
+
+def _scratch_book_schema(admin: psycopg.Connection) -> str:
+    name = f"auction_upgrade_{uuid.uuid4().hex}"
+    admin.execute(f'CREATE SCHEMA "{name}"')
+    return name
+
+
+def _book_before_the_instant_column(dsn: str, name: str) -> None:
+    """A book as the schema made it before ``auction_orders.instant``, with
+    one order."""
+    with psycopg.connect(dsn, options=f"-c search_path={name}") as conn:
+        conn.execute(SCHEMA)
+        conn.execute("ALTER TABLE auction_orders DROP COLUMN instant")
+        conn.execute("INSERT INTO auction_grades (grade) VALUES ('B')")
+        conn.execute(
+            "INSERT INTO auction_orders (order_id, grade, owner, batch_id, limit_price, "
+            "deadline, quantity, open_quantity, hold_microdollars) "
+            "VALUES ('o1', 'B', 'buyer', 'b1', 10, now() + interval '1 minute', 1, 1, 1)"
+        )
+
+
+def _book_pool(dsn: str, name: str, *, lock_timeout: str) -> ConnectionPool[Any]:
+    return ConnectionPool(
+        conninfo=dsn,
+        kwargs={"options": f"-c search_path={name} -c lock_timeout={lock_timeout}"},
+        min_size=1,
+        max_size=1,
+        open=True,
+    )
+
+
+def _has_instant_column(conn: psycopg.Connection) -> bool:
+    row = conn.execute(
+        "SELECT count(*) FROM pg_attribute WHERE attrelid = 'auction_orders'::regclass "
+        "AND attname = 'instant' AND NOT attisdropped"
+    ).fetchone()
+    return row == (1,)
+
+
+def test_apply_schema_adds_the_instant_column_in_a_transaction_of_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A book made before the instant column gains it, false for the orders it
+    holds. The column is committed before the file runs, so while the file
+    runs (and builds the column's index) a reader with a short lock timeout
+    reads the table and sees the column. The session's own lock timeout is as
+    it was afterwards. A second run, with a reader holding the table, does not
+    wait for it: it takes no exclusive lock once the column exists."""
+    dsn = os.environ.get("TR_CONFORMANCE_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("set TR_CONFORMANCE_POSTGRES_DSN to check the schema against PostgreSQL")
+    with psycopg.connect(dsn, autocommit=True) as admin:
+        name = _scratch_book_schema(admin)
+        try:
+            _book_before_the_instant_column(dsn, name)
+            pool = _book_pool(dsn, name, lock_timeout="1s")
+            reads_while_the_file_ran: list[object] = []
+            real_execute = psycopg.Connection.execute
+            try:
+                with psycopg.connect(
+                    dsn, autocommit=True, options=f"-c search_path={name} -c lock_timeout=300"
+                ) as reader:
+
+                    def _spy(self: psycopg.Connection, query: Any, *args: Any, **kwargs: Any) -> Any:
+                        if query is book_mod._SCHEMA_SQL:
+                            row = real_execute(
+                                reader, "SELECT instant FROM auction_orders WHERE order_id = 'o1'"
+                            ).fetchone()
+                            reads_while_the_file_ran.append(row)
+                        return real_execute(self, query, *args, **kwargs)
+
+                    with monkeypatch.context() as mp:
+                        mp.setattr(psycopg.Connection, "execute", _spy)
+                        AuctionBook(pool).apply_schema()
+                assert reads_while_the_file_ran == [(False,)]
+                with pool.connection() as conn:
+                    assert conn.execute("SHOW lock_timeout").fetchone() == ("1s",)
+                    index = conn.execute(
+                        "SELECT 1 FROM pg_indexes WHERE schemaname = %s "
+                        "AND indexname = 'auction_orders_instant_open'",
+                        [name],
+                    ).fetchone()
+                    assert index == (1,)
+
+                with psycopg.connect(dsn, options=f"-c search_path={name}") as holder:
+                    holder.execute("SELECT count(*) FROM auction_orders").fetchone()
+                    started = datetime.now(UTC)
+                    AuctionBook(pool).apply_schema()
+                    assert datetime.now(UTC) - started < timedelta(seconds=1)
+                    holder.rollback()
+            finally:
+                pool.close()
+        finally:
+            admin.execute(f'DROP SCHEMA "{name}" CASCADE')
+
+
+def test_apply_schema_gives_up_on_the_instant_column_after_two_seconds_and_changes_nothing() -> None:
+    """Adding the column needs the table's exclusive lock. While a reader holds
+    the table, apply_schema waits two seconds for it, then fails, leaving the
+    book and the session's lock timeout as they were."""
+    dsn = os.environ.get("TR_CONFORMANCE_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("set TR_CONFORMANCE_POSTGRES_DSN to check the schema against PostgreSQL")
+    with psycopg.connect(dsn, autocommit=True) as admin:
+        name = _scratch_book_schema(admin)
+        try:
+            _book_before_the_instant_column(dsn, name)
+            pool = _book_pool(dsn, name, lock_timeout="0")
+            try:
+                with psycopg.connect(dsn, options=f"-c search_path={name}") as holder:
+                    holder.execute("SELECT count(*) FROM auction_orders").fetchone()
+                    started = datetime.now(UTC)
+                    with pytest.raises(errors.LockNotAvailable):
+                        AuctionBook(pool).apply_schema()
+                    waited = datetime.now(UTC) - started
+                    holder.rollback()
+                assert timedelta(seconds=1.5) <= waited < timedelta(seconds=10), waited
+                with pool.connection() as conn:
+                    assert not _has_instant_column(conn)
+                    assert conn.execute("SHOW lock_timeout").fetchone() == ("0",)
+            finally:
+                pool.close()
+        finally:
+            admin.execute(f'DROP SCHEMA "{name}" CASCADE')
 
 
 # --- Against PostgreSQL -------------------------------------------------------
@@ -355,6 +487,7 @@ COLUMN_TYPES = {
     },
     "boolean": {
         "auction_grades": "halted",
+        "auction_orders": "instant",
         "auction_offers": "reveal_provider",
         "auction_ledger_outbox": "refused",
         "auction_book_identity": "singleton",
@@ -578,8 +711,11 @@ INDEXES = {
     "auction_offers_one_per_model": (True, ["provider", "model", "grade"]),
     "auction_offers_by_owner": (False, ["owner", "sequence"]),
     "auction_orders_book": (False, ["grade", "deadline"]),
+    "auction_orders_open_by_grade_price": (False, ["grade", "limit_price DESC"]),
+    "auction_orders_instant_open": (False, ["grade", "order_id"]),
     "auction_orders_pending": (False, ["grade"]),
     "auction_orders_by_owner": (False, ["owner", "created_at DESC", "order_id DESC"]),
+    "auction_orders_open_by_owner": (False, ["owner", "created_at DESC", "order_id DESC"]),
     "auction_grants_to_claim": (False, ["created_at", "grant_id"]),
     "auction_grants_to_claim_by_grade": (False, ["grade", "created_at", "grant_id"]),
     "auction_grants_offered_by_order": (False, ["order_id", "created_at", "grant_id"]),

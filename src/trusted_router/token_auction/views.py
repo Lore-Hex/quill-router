@@ -47,6 +47,7 @@ from trusted_router.token_auction.book import (
     RuleError,
 )
 from trusted_router.token_auction.lifecycle import (
+    OPEN_ORDER_STATUSES,
     GrantStatus,
     OfferStatus,
     OnDeadline,
@@ -763,6 +764,43 @@ class AuctionViews:
                     LIMIT %s
                     """,
                     [owner, statuses[0].value, before_ts, before_order_id, limit],
+                ).fetchall()
+            elif frozenset(statuses) == OPEN_ORDER_STATUSES and cursor is None:
+                # The open set is written out, not bound: a generic plan
+                # cannot see a bound array, and auction_orders_open_by_owner
+                # is partial on exactly this set. The test of this branch
+                # checks the list against OPEN_ORDER_STATUSES and the index.
+                rows = conn.execute(
+                    """
+                    SELECT order_id, grade, owner, batch_id, status, limit_price, limit_bps,
+                           deadline, on_deadline, quantity, open_quantity, granted_quantity,
+                           done_quantity, hold_microdollars, charged_microdollars, sequence,
+                           created_at, updated_at, api_key_hash
+                    FROM auction_orders
+                    WHERE owner = %s
+                      AND status IN ('new', 'partially_filled', 'pending_new')
+                    ORDER BY created_at DESC, order_id DESC
+                    LIMIT %s
+                    """,
+                    [owner, limit],
+                ).fetchall()
+            elif frozenset(statuses) == OPEN_ORDER_STATUSES:
+                assert cursor is not None
+                before_ts, before_order_id = cursor
+                rows = conn.execute(
+                    """
+                    SELECT order_id, grade, owner, batch_id, status, limit_price, limit_bps,
+                           deadline, on_deadline, quantity, open_quantity, granted_quantity,
+                           done_quantity, hold_microdollars, charged_microdollars, sequence,
+                           created_at, updated_at, api_key_hash
+                    FROM auction_orders
+                    WHERE owner = %s
+                      AND status IN ('new', 'partially_filled', 'pending_new')
+                      AND (created_at, order_id) < (%s, %s)
+                    ORDER BY created_at DESC, order_id DESC
+                    LIMIT %s
+                    """,
+                    [owner, before_ts, before_order_id, limit],
                 ).fetchall()
             elif cursor is None:
                 status_values = [item.value for item in statuses]

@@ -81,7 +81,8 @@ def test_catalog_no_cookie_no_new_identity(client, caplog):
 def test_catalog_names_all_exported():
     source = (Path(__file__).parents[1] / "src/trusted_router/static/models.js").read_text()
     sent = set(re.findall(r'track\("(models\.[a-z_]+)"', source))
-    assert sent == {event for event, _ in EVENTS}
+    # The popular-search row was removed; the server still accepts the event from cached pages.
+    assert sent == {event for event, _ in EVENTS} - {"models.popular_pick_clicked"}
     assert {f"acquisition.{event}" for event in sent} <= model.BROWSER_EVENTS
 
 
@@ -102,7 +103,6 @@ def test_catalog_fingerprint_joins_existing_signup_and_activation(client, caplog
 
 def test_catalog_controls_match_accepted_metadata(client):
     from typing import get_args
-    from urllib.parse import parse_qs, urlsplit
 
     from bs4 import BeautifulSoup
 
@@ -111,18 +111,20 @@ def test_catalog_controls_match_accepted_metadata(client):
     assert CatalogEventDetails.model_validate({"filter": "e2e"}).filter == "verified"
 
     page = BeautifulSoup(client.get("/models").text, "html.parser")
+    # models.js reports Open privacy as "all", Verified as "verified", and the open-weights box as "open".
+    privacy = {control["value"] for control in page.select("[data-privacy-option]")}
+    filters = {{"open": "all", "confidential": "verified"}.get(value, value) for value in privacy}
+    assert page.select_one("[data-open-weights-filter]")
+    sorts = {control["value"] for control in page.select("[data-model-sort] option")}
     controls = {
-        "pick": ("[data-model-query]", "data-model-query", "models.popular_pick_clicked"),
-        "filter": (".model-filter-row a", "href", "models.filter_changed"),
-        "sort": ("[data-model-sort] option", "value", "models.sort_changed"),
+        "filter": (filters | {"open"}, "models.filter_changed", {"us", "eu"}),
+        "sort": ({"input" if value == "price" else value for value in sorts}, "models.sort_changed", {"cached"}),
     }
-    for field, (selector, attribute, event) in controls.items():
-        values = {control[attribute] for control in page.select(selector)}
-        if field == "filter":
-            values = {parse_qs(urlsplit(value).query).get("filter", ["all"])[0] for value in values}
+    for field, (values, event, legacy) in controls.items():
         annotation = CatalogEventDetails.model_fields[field].annotation
         literal = next(arg for arg in get_args(annotation) if arg is not type(None))
-        assert values == set(get_args(literal))
+        # Values only older links or cached pages still send.
+        assert values == set(get_args(literal)) - legacy
         for value in values:
             MarketingEventRequest.model_validate({"event": event, "catalog": {field: value}})
 

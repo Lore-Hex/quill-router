@@ -258,6 +258,9 @@ def test_pool_docs_content_examples_wording_and_hygiene(
     main = soup.find("main")
     assert main is not None
 
+    # This page is the API reference; Pool's market page is on the New York Token Exchange.
+    assert main.find("a", href="https://nytokenexchange.com/pool") is not None
+
     # Security / template hygiene in the page's own content block.
     for script in main.find_all("script"):
         assert script.get("src"), "inline <script> found in <main>"
@@ -355,13 +358,31 @@ def test_pool_docs_content_examples_wording_and_hygiene(
     main_text = _collapsed_text(main)
     for phrase in (
         'In the auction every request runs on a confidential-compute route unless you choose "open"',
-        # Pool Instant: alone, at once, at the buyer's own max price.
-        "It is matched at once, alone, against the providers that have free capacity right now",
-        "No other buyer's order takes part.",
+        # Pool Instant: at once, in a match of its own, at the buyer's own max price.
+        "It is matched at once against the providers that have free capacity right now, cheapest "
+        "first, in a match of its own.",
+        "A match also takes up other Instant batches open in the grade as it starts, up to 256 "
+        "of them, and matches the batches it takes up one after another, the highest max price "
+        "first and, at the same max price, the one placed first.",
+        "No order waiting for the minute's auction takes part.",
         "You pay your own max price.",
         "A buyer who waits with the others pays the round's one price, which is usually lower.",
-        "What is not matched runs at once at the ordinary price",
+        "Your max price must clear the Instant floor.",
+        "is matched only if your max_price is at least 10% above the cheapest offer, and at least "
+        "10% above the highest max price among the other buyers' orders waiting in the grade for "
+        "the minute's auction, as the match reads them.",
+        "Other Instant batches are not counted.",
+        "It reads the waiting orders once, as your batch is matched: an order funded after that "
+        "read is not counted, and neither is one past its deadline by then, even if a minute "
+        "auction already under way can still match it.",
+        "Below the floor nothing is matched, and everything in the batch not yet matched runs at "
+        "once at the ordinary price.",
+        "What is not matched runs at once at the ordinary price, so an Instant batch must use "
+        '"on_deadline": "spot" (the default) and cannot use "cancel".',
+        'A batch with "finish_within": "instant" must use "spot" and cannot use "cancel".',
         "(for Pool Instant, at your max price)",
+        "If the instant match cannot run at that moment, the batch is handled as an ordinary 60 "
+        "second order, which the match of the next Instant batch in the grade can still take up.",
         # The list of a buyer's orders is on the account API host, not the inference host.
         "GET https://trustedrouter.com/v1/pool/orders",
         "open orders by default, newest first, or every order with ?status=all",
@@ -718,7 +739,11 @@ def test_pool_providers_page_states_the_fee_and_the_rate_card(
     assert (
         "A Pool Instant order is matched at once against the offers that have free capacity, "
         "cheapest first, and pays its own max price for the work you take, which is at or "
-        "above the price you set."
+        "above the price you set. That price is at least 10% above the cheapest offer, and at "
+        "least 10% above the highest max price among the other buyers' orders waiting in the "
+        "grade for the minute auction, as the match reads them (other Instant orders are not "
+        "counted, an order funded after that read is not counted, and neither is one past its "
+        "deadline by then, even if a minute auction already under way can still match it)."
     ) in text
     assert (
         "The index is updated once a day from real usage on TrustedRouter at ordinary (spot) "

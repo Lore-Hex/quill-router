@@ -433,14 +433,16 @@
         "logprobs",
         "top_logprobs"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 80000,
       "output_token_price_per_m": 350000,
-      "cached_input_token_price_per_m": 40000
+      "cached_input_token_price_per_m": 40000,
+      "missing_since": "2026-12-09",
+      "routable_reason": "delisted-upstream"
     }
   ],
   "source": "https://api.nextbit256.com/v1/models",
-  "generated_at": "2026-12-09T10:24:50Z",
+  "generated_at": "2026-12-10T07:04:51Z",
   "price_scale": "microdollars_per_million",
   "model_count": 11
 }

@@ -835,7 +835,7 @@ def _pytest(tests: list[str], timeout: float = PROBE_TIMEOUT_SECONDS) -> ProbeRu
     # test can print anything into. --junit-prefix= undoes any configured
     # prefix, so each testcase is named as _junit_key expects.
     report = Path(home) / "probe-junit.xml"
-    command = ["uv", "run", "--frozen", "pytest", "-q", "-p", "no:cacheprovider", "-m", PROBE_MARKERS,
+    command = ["uv", "run", "--frozen", "python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-m", PROBE_MARKERS,
                f"--junitxml={report}", "--junit-prefix=", "--", *tests]
     try:
         result = _run_group(command, cwd=ROOT, env=env, timeout=timeout)

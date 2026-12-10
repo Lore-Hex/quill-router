@@ -13,6 +13,7 @@ from trusted_router.services.auto_refill import (
     maybe_charge_after_settle,
     settlement_auto_refill_idempotency_key,
 )
+from trusted_router.services.refill_followups import BOOKED, DROP, UNANSWERED, booking_evidence
 from trusted_router.services.settle_outbox_drain import spanner_settle_outbox
 from trusted_router.storage import STORE
 from trusted_router.storage_errors import is_transient_store_error
@@ -22,6 +23,9 @@ logger = logging.getLogger(__name__)
 
 STALE_AFTER_SECONDS = 5 * 60
 RETRY_AFTER_SECONDS = 5 * 60
+# A settle whose charge is not booked yet is read again after this, with no
+# attempt spent; the stale alert tells one that never is.
+UNBOOKED_RETRY_AFTER_SECONDS = 60
 TRANSIENT_FAILURE_ALERT_THRESHOLD = 3
 TRANSIENT_FAILURE_REMINDER_INTERVAL = 20
 
@@ -94,10 +98,41 @@ def drain_auto_refill_outbox(settings: Settings, *, limit: int = 100) -> dict[st
                 lease_owner=str(row.lease_owner),
                 done=False,
                 error="settlement_not_finalized",
-                retry_after_seconds=60,
+                retry_after_seconds=UNBOOKED_RETRY_AFTER_SECONDS,
                 count_attempt=False,
             )
             outcomes["settlement_pending"] += 1
+            continue
+        # A leased settle reads settled once its lease's owner has decided
+        # the charge, before the lease's auditor books it: the check waits
+        # for the booking, as the in-process follow-ups do
+        # (services/refill_followups.booking_evidence).
+        try:
+            evidence = booking_evidence(authorization, settings)
+        except Exception:  # noqa: BLE001 - read again; the row must survive
+            logger.exception("auto-refill outbox evidence unread authorization_id=%s", row.authorization_id)
+            evidence = UNANSWERED
+        if evidence == DROP:
+            # It ended with no charge: nothing to refill after.
+            outbox.resolve_auto_refill(
+                row.authorization_id,
+                lease_owner=str(row.lease_owner),
+                done=True,
+                count_attempt=False,
+            )
+            outcomes["settled_without_charge"] += 1
+            continue
+        if evidence != BOOKED:
+            reason = "booking_unconfirmed" if evidence == UNANSWERED else "booking_pending"
+            outbox.resolve_auto_refill(
+                row.authorization_id,
+                lease_owner=str(row.lease_owner),
+                done=False,
+                error=reason,
+                retry_after_seconds=UNBOOKED_RETRY_AFTER_SECONDS,
+                count_attempt=False,
+            )
+            outcomes[reason] += 1
             continue
         try:
             outcome = maybe_charge_after_settle(

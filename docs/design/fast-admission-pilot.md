@@ -30,16 +30,16 @@ unchanged.
 
 ## What it enables
 
-For an authorize in the cohort, the control plane asks a front door
-(`POST /v1/authorize` with the workspace, the authorization id as the
-request's hash, the estimate, the stream flag and the enclave boot's binding)
-and, if admitted, writes the authorization row with the sealed envelope in
-its payload and reserves nothing: no credit hold, no key hold; the
+For an authorize in the cohort, the control plane asks a front door (`POST
+/v1/authorize` with the workspace, the authorization id as the request's
+hash, the estimate, the stream flag and the enclave boot's binding) and,
+if admitted, writes the authorization row with the sealed envelope in its
+payload and reserves nothing: no credit hold, no key hold; the
 `tr_reservation` row it writes holds nothing and carries only the
-idempotency scope. The hold is the lease's. At settle or refund the control
-plane prices the actual charge as today, forwards the terminal to a front
-door (`/v1/settle` with the charge, the full record and the money fields;
-`/v1/refund`), and then writes the terminal's records alone: the
+idempotency scope. The hold is the lease's. At settle or refund the
+control plane prices the actual charge as today, forwards the terminal to
+a front door (`/v1/settle` with the charge, the full record and the money
+fields; `/v1/refund`), and then writes the terminal's records alone: the
 authorization marked settled with its finalization facts, the generation
 record, the activity row and the benchmark row. It claims no reservation,
 releases no hold, books no credit usage and pays no markup; the lease
@@ -47,11 +47,11 @@ booked the usage, and the audit (`fastpathctl audit`) holds it. It books
 the charge to the key's usage and window counters (`tr_key_limit`), as
 today's settle does for a key that held nothing, so a cap or window set
 later sees the pilot's spend; the design has the auditor do this (§4.6)
-once the control plane leaves the hot path. The records say what
-the fast path decided, never what the route asked: the owner's winner (its
-kind and charge), or the closed lease's disposition, and the generation
-and activity rows carry that charge too. The terminal is durable before
-the front door is asked, as today's two-commit settle makes it: the
+once the control plane leaves the hot path. The records say what the fast
+path decided, never what the route asked: the owner's winner (its kind and
+charge), or the closed lease's disposition, and the generation and
+activity rows carry that charge too. The terminal is durable before the
+front door is asked, as today's two-commit settle makes it: the
 settle-outbox intent is pending first, with the charge frozen. A terminal
 the fast path has not decided (`recorded`, durable in the drain log with
 the lease's order still to decide; `failed`; `invalid`; a winner of
@@ -60,29 +60,69 @@ record; no front door in reach) is answered as today's `intent_durable`,
 and the drain asks the front door again later (`_apply_leased` in
 `services/settle_outbox_apply.py`), since the enclave does not retry a
 non-streaming terminal itself. Decided, the records commit in one commit
-with the intent resolved, so the refill attachment and the row's
-retention clock are as today's (the outbox's own rule: armed only once no
-sibling intent is outstanding); a record commit that fails after the
-front door decided is answered `intent_durable` too, and the drain writes
-the records. The drain marks a row done without asking the front door
-once the authorization is settled, and parks a row, spending no attempt,
-when the store is away or the fast path has not decided the terminal: the
-lease's order decides it by the time the lease closes, up to the hold's
-longest life and the grace after an owner crash, so an intent younger than
-three hours is asked again after as long as it has already waited (one
-second at the soonest, five minutes at the longest), and an older one
-spends its attempts as today, toward `dead` and its alert. While such a
-row is parked, its age is the fast path's time and not drain lag, so the
-drain's health (whose p95 age closes async admission for every workspace
-past five seconds) leaves it out of its percentiles until the park falls
-due and counts it from then. That holds while at most 100 unresolved rows
-of any kind are between five seconds and about three hours old; with more,
-every row's age counts and admission closes. The row stays in the
-backlog count, the frozen amount and the oldest age, and its workspace's
-own admission still counts its amount. A BYOK terminal (the key's own provider
-paid) charges the lease nothing, as today's path books nothing. A hold
-admitted whose authorization row then could not be written is refunded
-at once, best effort, so it does not wait for the lease to drain.
+with the intent resolved, so the row's retention clock is as today's (the
+outbox's own rule: armed only once no sibling intent is outstanding), and
+so is the refill attachment on the internal surface; a record commit that
+fails after the front door decided is answered `intent_durable` too, and
+the drain writes the records. The drain marks a row done without asking
+the front door once the authorization is settled, and parks a row,
+spending no attempt, when the store is away or the fast path has not
+decided the terminal: the lease's order decides it by the time the lease
+closes, up to the hold's longest life and the grace after an owner crash,
+so an intent younger than three hours is asked again after as long as it
+has already waited (one second at the soonest, five minutes at the
+longest), and an older one spends its attempts as today, toward `dead` and
+its alert. While such a row is parked, its age is the fast path's time and
+not drain lag, so the drain's health (whose p95 age closes async admission
+for every workspace past five seconds) leaves it out of its percentiles
+until the park falls due and counts it from then. That holds while at most
+100 unresolved rows of any kind are between five seconds and about three
+hours old; with more, every row's age counts and admission closes. The row
+stays in the backlog count, the frozen amount and the oldest age, and its
+workspace's own admission still counts its amount. A BYOK terminal (the
+key's own provider paid) charges the lease nothing, as today's path books
+nothing. A hold admitted whose authorization row then could not be written
+is refunded at once, best effort, so it does not wait for the lease to
+drain.
+
+The auto-refill check of a customer credit settle waits for evidence of
+its booking. The lease's owner decides the charge and the lease's auditor
+books it on the credit rows later; the owner may decide a charge past what
+the lease holds and store that shortfall after it answers, so until the
+auditor books it nothing on the credit rows bounds it. Where payments are
+owned, the settle is noted in memory (`services/refill_followups.py`): one
+decided here, and one left to the drain (a drain holding the row, the
+terminal unread, undecided, its records not written, or written first by
+another finalizer). A pass every second reads the authorization by key
+until it reads settled, then asks a front door for the authorization's
+disposition (`POST /v1/disposition`, a read that writes nothing and asks
+no owner), which answers pending until the auditor has stored the winner,
+in the one commit that also books its charge. Settled or reaped_snapshot
+is booked; refunded or released, or an authorization settled with no
+charge, is dropped; pending or no answer is read again after 5 s, then 10,
+30 and every 60, for up to four hours. A workspace then gets one check
+(`auto_refill.maybe_charge_after_settle`) with the newest booked settle's
+idempotency key, which answers for every settle booked before it; a key
+already used (a settle noted twice) drops only that settle, and the next
+newest is checked. A charge that answers retryable is made again after 30
+s, then 1, 2, 5, 10, 20 and 30 minutes, past the claim's own waits. The
+settle drain notes each settle right after its apply books the charge,
+before it resolves the row, and again when a retry finds the settle
+already settled. The internal surface's refill drain
+(`services/auto_refill_outbox_drain.py`) checks only on the same evidence:
+pending or no answer is read again in a minute with no attempt spent, and
+refunded or released resolves the row with no charge. A pass makes at most
+200 reads, one workspace (or the settles still to be placed) at most 50 of
+them, each step's reserved at its worst case before it is made: two for
+the authorization (its typed row, then the legacy entity), seven for a
+disposition (the front doors' membership, then two doors' three reads
+each), one for the setting and thirteen for the check. A transaction the
+store retries can repeat its reads past that, bounded by the store's own
+retry. A workspace's due check comes before its polls; a workspace that
+did any work goes to the back of the pass, and only one that could afford
+nothing stays in front. A restart loses settles noted and not yet checked,
+as today's in-process check loses one; the workspace's next settle notes
+it again.
 
 The cohort, `pilot_reason` in `services/fastpath_frontdoor.py`, is the
 design's §4.11 at its narrowest: a credit-funded key on a standard route,
@@ -237,10 +277,10 @@ The pilot's first minutes, from 04:55Z, ran with them:
   authorization row is not written and the best-effort refund is not
   taken (logged at error), or when a durable intent is never decided. The
   audit shows such holds; W2's turn-off drains them.
-- A refund that reaches the drain log (the owner out of reach) becomes a
-  winner with no boot binding, so the auditor's pending work alerts
-  `no_boot_binding` on every sweep and that pack is never marked done;
-  the lease does not retire. Money is unaffected.
+- A refund that reached the drain log (the owner out of reach) became a
+  winner with no boot binding, whose pack was never marked done, so the
+  lease did not retire. Money was unaffected. Refunds now state their boot,
+  and a winner with none no longer holds up its pack.
 
 ## What is not in the pilot
 

@@ -69,7 +69,7 @@
       <thead><tr><th>Name</th><th>Label</th><th>Budgets</th><th>Status</th><th>Actions</th></tr></thead>
       <tbody>
         {% for k in keys %}
-        <tr class="key-row{% if k.disabled %} key-row-disabled{% endif %}">
+        <tr class="key-row{% if k.disabled %} key-row-disabled{% endif %}" id="key-{{ k.hash }}">
           <td data-col="Name"><span class="key-name">{{ k.name }}</span><span class="pill{% if k.management %} warn{% endif %}">{{ 'Management' if k.management else 'Standard' }}</span></td>
           <td data-col="Label"><code>{{ k.label }}</code></td>
           <td data-col="Budgets">
