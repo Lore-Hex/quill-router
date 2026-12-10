@@ -25,10 +25,6 @@
   const showMore = explorer.querySelector("[data-model-show-more]");
   const clearButtons = [...explorer.querySelectorAll("[data-model-clear]")];
   const requestLinks = [...document.querySelectorAll("[data-model-request]")];
-  // The search shortcut is ⌘K on Apple keyboards and Ctrl K everywhere else.
-  if (!/Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent)) {
-    document.querySelectorAll(".tbar--catalog .search kbd, .models-search-box kbd").forEach((hint) => { hint.textContent = "Ctrl K"; });
-  }
   const cards = [...explorer.querySelectorAll("[data-model-card]")];
   // TrustedRouter routes pinned above the list (models.html): outside the counts, the sort and "Show more".
   const pinnedRows = [...explorer.querySelectorAll("[data-pinned-route]")];

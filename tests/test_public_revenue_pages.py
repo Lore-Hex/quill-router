@@ -989,20 +989,29 @@ def test_media_catalog_prices_match_provider_and_model_pages(client: TestClient)
     from trusted_router.model_kinds import media_price
 
     catalog = BeautifulSoup(client.get("/models?makes=image").text, "html.parser")
-    for model_id in ("recraft/recraftv4", "alibaba/wan-2.7"):
+    # The first priced image model and the first priced video model in the list. Not fixed IDs:
+    # a scheduled provider cutover can leave a given model with no per-image or per-second price.
+    checked: dict[str, str] = {}
+    for row in catalog.select('[data-model-card][data-kind="image"], [data-model-card][data-kind="video"]'):
+        model_id = row["data-model-id"]
+        if row["data-kind"] in checked or model_id not in MODELS:
+            continue
         model = MODELS[model_id]
-        endpoints = [ep for ep in endpoints_for_model(model_id) if ep.usage_type == "Credits"]
-        assert endpoints
-        price = media_price(model, [ep.provider for ep in endpoints])
-        assert price and ("/image" in price or "/sec" in price)
-        row = catalog.select_one(f'[data-model-id="{model_id}"]')
-        assert row is not None
+        providers = [
+            ep.provider for ep in endpoints_for_model(model_id) if ep.usage_type == "Credits"
+        ]
+        price = media_price(model, providers)
+        if not price:
+            continue
+        assert "/image" in price or "/sec" in price
         assert price in row.select_one('[data-col="price"]').get_text()
         assert row.select_one("h2 a")["href"] == f"/models/{model_id}"
         detail = client.get(f"/models/{model_id}")
         assert detail.status_code == 200
         assert price in detail.text
-        provider = endpoints[0].provider
+        provider = next(p for p in providers if media_price(model, [p]))
         provider_page = client.get(f"/providers/{provider}")
         assert provider_page.status_code == 200
         assert media_price(model, [provider]) in provider_page.text
+        checked[row["data-kind"]] = model_id
+    assert set(checked) == {"image", "video"}, checked
