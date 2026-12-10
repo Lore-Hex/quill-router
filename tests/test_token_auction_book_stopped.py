@@ -67,6 +67,9 @@ from trusted_router.token_auction.service import (
 from trusted_router.typed_balance import live_credit_summary
 from trusted_router.types import ErrorType
 
+# Portal behaviour, not grade data: see FROZEN_POOL_GRADES in tests/conftest.py.
+pytestmark = pytest.mark.usefixtures("frozen_pool_grades")
+
 _INTERNAL_TOKEN = "test-stopped-book-internal-secret"  # noqa: S105
 _ORIGIN = {"Origin": "http://testserver"}
 
