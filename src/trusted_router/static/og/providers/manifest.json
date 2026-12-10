@@ -37,10 +37,10 @@
   },
   "alibaba": {
     "card_version": 2,
-    "model_count": 46,
+    "model_count": 48,
     "name": "Alibaba Cloud Model Studio",
     "privacy": "Policy documented",
-    "route_count": 46,
+    "route_count": 48,
     "route_mode": "Prepaid",
     "slug": "alibaba"
   },
@@ -82,10 +82,10 @@
   },
   "azure": {
     "card_version": 2,
-    "model_count": 12,
+    "model_count": 13,
     "name": "Microsoft Azure AI Foundry",
     "privacy": "TR-funded ZDR",
-    "route_count": 21,
+    "route_count": 22,
     "route_mode": "Prepaid + BYOK",
     "slug": "azure"
   },
@@ -307,10 +307,10 @@
   },
   "featherless": {
     "card_version": 2,
-    "model_count": 155,
+    "model_count": 157,
     "name": "Featherless AI",
     "privacy": "Zero retention",
-    "route_count": 155,
+    "route_count": 157,
     "route_mode": "Prepaid",
     "slug": "featherless"
   },
@@ -343,19 +343,19 @@
   },
   "gmi": {
     "card_version": 2,
-    "model_count": 46,
+    "model_count": 47,
     "name": "GMI Cloud",
     "privacy": "Policy documented",
-    "route_count": 53,
+    "route_count": 54,
     "route_mode": "Prepaid + BYOK",
     "slug": "gmi"
   },
   "google-ai-studio": {
     "card_version": 2,
-    "model_count": 20,
+    "model_count": 21,
     "name": "Google AI Studio",
     "privacy": "Policy documented",
-    "route_count": 37,
+    "route_count": 38,
     "route_mode": "Prepaid + BYOK",
     "slug": "google-ai-studio"
   },
@@ -523,10 +523,10 @@
   },
   "makora": {
     "card_version": 2,
-    "model_count": 9,
+    "model_count": 11,
     "name": "Makora",
     "privacy": "Policy documented",
-    "route_count": 18,
+    "route_count": 21,
     "route_mode": "Prepaid + BYOK",
     "slug": "makora"
   },
@@ -658,10 +658,10 @@
   },
   "novita": {
     "card_version": 2,
-    "model_count": 49,
+    "model_count": 48,
     "name": "Novita AI",
     "privacy": "Policy documented",
-    "route_count": 98,
+    "route_count": 96,
     "route_mode": "Prepaid + BYOK",
     "slug": "novita"
   },
@@ -676,10 +676,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 11,
+    "model_count": 10,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 11,
+    "route_count": 10,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -748,10 +748,10 @@
   },
   "phala": {
     "card_version": 2,
-    "model_count": 2,
+    "model_count": 1,
     "name": "Phala",
     "privacy": "Zero retention",
-    "route_count": 4,
+    "route_count": 2,
     "route_mode": "Prepaid + BYOK",
     "slug": "phala"
   },
