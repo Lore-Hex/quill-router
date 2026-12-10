@@ -5106,6 +5106,26 @@ def _lowest_short_price(label: object) -> str:
     return _short_price(float(match.group(1).replace(",", "")) * 1_000_000) if match else ""
 
 
+def _catalog_callable_flags() -> dict[str, tuple[bool, bool]]:
+    """Model ID to (usable with credits, usable with the customer's own key), from the API catalog.
+
+    Empty when the catalog cannot be read: the page then lists every model rather than failing.
+    """
+    from trusted_router.routes.catalog import _current_catalog_payload
+
+    try:
+        payload = _current_catalog_payload()
+    except Exception:  # noqa: BLE001 - the list still renders without the flags
+        return {}
+    flags: dict[str, tuple[bool, bool]] = {}
+    for row in payload.shapes:
+        tr = row.get("trustedrouter")
+        if isinstance(tr, Mapping):
+            credits, own_key = bool(tr.get("prepaid_available")), bool(tr.get("byok_available"))
+            flags[str(row["id"])] = (credits, own_key)
+    return flags
+
+
 def public_models_html(settings: Settings, *, model_filter: str = "all") -> str:
     from trusted_router.homepage import callable_catalog_counts, public_catalog_claim
 
@@ -5113,6 +5133,18 @@ def public_models_html(settings: Settings, *, model_filter: str = "all") -> str:
     test_mode = settings.environment == "test"
     all_models = [_model_view(model, test_mode=test_mode) for model in MODELS.values()
                   if is_publicly_listed(model) and not is_listing_alias(model.id, MODELS)]
+    # Only models a request can use: the same test as the API's callable count. A model only
+    # usable with the customer's own key says so instead of "0 providers"; a router with no
+    # provider routes of its own links to its details, as the other routers do.
+    callable_flags = _catalog_callable_flags()
+    if callable_flags:
+        all_models = [m for m in all_models if any(callable_flags.get(str(m["id"]), ()))]
+        for model in all_models:
+            credits, own_key = callable_flags[str(model["id"])]
+            if own_key and not credits:
+                model.update(own_key_only=True, endpoints_url=None)
+            elif model.get("endpoints_url") and not model.get("provider_count"):
+                model["endpoints_url"] = None
     all_models.sort(key=_model_discovery_sort_key)
     for model in all_models:
         model.update(_catalog_row_facts(model))
