@@ -119,9 +119,10 @@ class _PublicCatalogPayload:
     def callable_counts(self) -> tuple[int, int]:
         models = ids = 0
         for row in self.shapes:
-            if any(self.callable_flags[str(row["id"])]):
+            tr = row["trustedrouter"]
+            if tr.get("prepaid_available") or tr.get("byok_available"):
                 ids += 1
-                models += row["trustedrouter"].get("route_kind") == "model"
+                models += tr.get("route_kind") == "model"
         return models, ids
 
 

@@ -197,7 +197,7 @@
             <thead><tr><th scope="col">Model</th><th scope="col" class="models-route-num">Input · per 1M</th><th scope="col" class="models-route-num">Cached input · per 1M</th><th scope="col" class="models-route-num">Output · per 1M</th></tr></thead>
             <tbody>
             {%- for member in route.members %}
-              <tr data-model-id="{{ member.id }}">
+              <tr data-route-member="{{ member.id }}">
                 <th scope="row" class="models-route-provider"><a href="{{ member.detail_href }}">{% if member.maker_label %}<span class="models-maker">{{ member.maker_label }}</span> {% endif %}{{ member.short_name }}</a></th>
                 <td class="models-route-num" data-label="Input">{{ member.input_price_short or '—' }}</td>
                 <td class="models-route-num" data-label="Cached input">{{ member.cached_price_short or '—' }}</td>

@@ -382,10 +382,10 @@
     const link = event.target.closest("a[href]");
     if (!link) return;
     // A model row, a pinned route, or one of the models listed under a pinned route.
-    const card = link.closest("[data-model-id]");
+    const card = link.closest("[data-route-member], [data-model-id]");
     if (!card) return;
     const href = link.getAttribute("href");
-    const model_id = card.dataset.modelId;
+    const model_id = card.dataset.routeMember || card.dataset.modelId;
     if (href.startsWith("/providers/")) {
       track("models.provider_clicked", { model_id, provider_id: decodeURIComponent(href.slice(11)) });
     } else if (link.closest(".models-name-title, .models-routes-link, .models-routes-foot, .models-pinned-row .models-route-provider")) {

@@ -6,6 +6,8 @@ customer's own provider key says so instead of showing "0 providers".
 
 from __future__ import annotations
 
+import re
+
 import pytest
 from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
@@ -40,7 +42,7 @@ def test_no_model_shows_zero_providers(page: BeautifulSoup) -> None:
         cell = row.select_one('[data-col="providers"]')
         assert cell is not None
         assert cell.get_text(strip=True) != "0", row["data-model-id"]
-        assert "0 providers" not in row.get_text(" ", strip=True), row["data-model-id"]
+        assert not re.search(r"\b0 providers", row.get_text(" ", strip=True)), row["data-model-id"]
 
 
 def test_own_key_models_say_so(page: BeautifulSoup) -> None:
