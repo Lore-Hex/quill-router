@@ -224,6 +224,8 @@ AZURE_COMMAND_A_PLUS_RETIREMENT_AT = datetime(2026, 10, 16, 0, 0, tzinfo=UTC)
 AZURE_COMMAND_A_RETIREMENT_AT = datetime(2027, 2, 15, 0, 0, tzinfo=UTC)
 # Nebius Token Factory Serverless: 21 Dec 2026 (date only, so 00:00 UTC).
 NEBIUS_DECEMBER_21_RETIREMENT_AT = datetime(2026, 12, 21, 0, 0, tzinfo=UTC)
+# Crusoe serverless GLM 5.3: Thursday 24 Dec 2026 at 9:00 AM PT (PST, UTC-8).
+CRUSOE_GLM_53_RETIREMENT_AT = datetime(2026, 12, 24, 17, 0, tzinfo=UTC)
 WANDB_OCTOBER_2026_RETIREMENT_AT = datetime(2026, 10, 5, 0, 0, tzinfo=UTC)
 NSCALE_NOVEMBER_2026_RETIREMENT_AT = datetime(2026, 11, 2, 0, 0, tzinfo=UTC)
 # https://docs.nscale.com/docs/ai-services/models (read 2026-11-16): "These
@@ -748,6 +750,18 @@ _RETIREMENTS = (
             "MiniMaxAI/MiniMax-M3",
         }),
         effective_at=NEBIUS_DECEMBER_21_RETIREMENT_AT,
+    ),
+    # Crusoe's December 10 notice deprecates serverless Z.ai GLM 5.3 at 9:00 AM
+    # PT on 24 December 2026 and then routes its requests to GLM 5.4 at GLM
+    # 5.4's price. Retire Crusoe's route instead of accepting the
+    # substitution. Its GLM 5.3 Flash is not named and stays, as do other
+    # providers' GLM 5.3 routes.
+    _Retirement(
+        provider="crusoe",
+        model_ids=frozenset({"z-ai/glm-5.3"}),
+        upstream_ids=frozenset({"zai-org/GLM-5.3"}),
+        effective_at=CRUSOE_GLM_53_RETIREMENT_AT,
+        replacement_model_ids=("z-ai/glm-5.4",),
     ),
     # Account-scoped ARM model catalog, Microsoft-Decision-1 version 1,
     # deprecation.inference, verified 2026-10-12. Do not silently upgrade.
