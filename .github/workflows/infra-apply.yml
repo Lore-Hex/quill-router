@@ -131,7 +131,7 @@ jobs:
           # condition, so a guard's refusal would no longer stop the apply.
           guard_plan() {
             terraform -chdir=src/infra show -json tfplan | python3 src/scripts/deploy/check_terraform_plan.py
-            if [[ "$STANDBY_WIF_ONLY" == true ]]; then
+            if [[ "${STANDBY_WIF_ONLY:-false}" == true ]]; then
               terraform -chdir=src/infra show -json tfplan | python3 src/infra/tools/check_standby_wif_plan.py
             fi
             if [[ "$WEBFONTS_ONLY" == true ]]; then
