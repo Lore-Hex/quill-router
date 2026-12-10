@@ -19,27 +19,48 @@ assert.equal(new URL(base).hostname, '127.0.0.1', 'fixture test runs only on loc
         const trade = (n, price, index) => ({at: new Date(end - 60000 * n).toISOString(), price, index});
         const trades = book === 'advanced' ? [
           trade(1, 25000000, 100000000), trade(4, 125000000, 100000000), trade(5, 1, null),
-          ...Array.from({length: 8}, (_, i) => trade(6 + i, 100000000, 100000000))
+          trade(6, 100000000, 100000000),
+          ...Array.from({length: 1428}, (_, i) => i + 7).filter(n => n % 171 > 18).map(n =>
+            trade(n, Math.round(44000000 + 10000000 * Math.sin(n / 23) + 3000000 * Math.cos(n / 7)), n < 460 ? 90000000 : 85000000))
         ] : [];
         return route.fulfill({json: {book, end_exclusive: new Date(end).toISOString(), window_minutes: 1440,
-          price_unit: 'microdollars_per_billion_weighted_tokens', rounds_recorded: book === 'efficient' ? 0 : 22, trades}});
+          price_unit: 'microdollars_per_billion_weighted_tokens', rounds_recorded: book === 'advanced' ? 1440 : book === 'efficient' ? 0 : 22, trades}});
       });
       await page.goto(base + '/pool.html#clearing-prices');
       const status = page.locator('#price-status');
-      await page.getByRole('status').filter({hasText: '75% below'}).waitFor();
-      assert.match(await status.innerText(), /\$0\.25\/M input/);
+      await status.filter({hasText: '75% below'}).waitFor();
+      assert.match(await status.textContent(), /\$0\.25\/M input/);
+      const graph = page.getByRole('slider', {name:'Inspect a matched auction minute'});
+      assert.ok(await graph.isVisible());
+      const box = await graph.boundingBox();
+      assert.ok(box.height >= 170 && box.width > 250);
+      assert.ok((await graph.locator('path.price-series.series-price').getAttribute('d')).includes('L'));
+      assert.ok((await graph.locator('path.price-series.series-price').getAttribute('d')).split('M').length > 3, 'gaps must break the line');
+      assert.ok((await graph.locator('path.price-series.series-index').getAttribute('d')).includes('L'));
+      assert.ok((await graph.locator('text').allTextContents()).some(t => t.startsWith('$')));
+      assert.ok((await graph.locator('text').allTextContents()).some(t => t.endsWith('UTC')));
+      await graph.focus();
+      await graph.press('ArrowLeft');
+      assert.match(await page.locator('#price-readout').innerText(), /25% above/);
+      await graph.press('ArrowLeft');
+      assert.match(await page.locator('#price-readout').innerText(), /No index published/);
+      await graph.press('End');
+      const range = page.getByRole('button', {name:'1h', exact:true});
+      await range.click();
+      assert.equal(await range.getAttribute('aria-pressed'), 'true');
+      await page.getByRole('button', {name:'24h',exact:true}).click();
+      if (process.env.NYTE_PREVIEW_DIR) await page.locator('#clearing-prices').screenshot({
+        path: require('node:path').join(process.env.NYTE_PREVIEW_DIR, 'pool-prices-' + width + '.png')
+      });
+      await page.getByText('Minute-by-minute history', {exact:true}).click();
       const data = page.locator('#price-rows tr');
       assert.equal(await data.count(), 8);
       assert.match(await data.nth(1).innerText(), /25% above/);
       assert.match(await data.nth(2).innerText(), /No index/);
       assert.match(await data.nth(3).innerText(), /At index/);
-      assert.equal(await page.locator('#price-chart circle').count(), 10);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-      if (process.env.NYTE_PREVIEW_DIR) await page.locator('#clearing-prices').screenshot({
-        path: require('node:path').join(process.env.NYTE_PREVIEW_DIR, 'pool-prices-' + width + '.png')
-      });
       await page.getByRole('button', {name:'Show older minutes'}).click();
-      assert.equal(await data.count(), 11);
+      assert.equal(await data.count(), 32);
       for (const [book, message] of [['advanced-open', 'No matches in 22'], ['efficient', 'No scheduled rounds'], ['efficient-open', 'temporarily unavailable']]) {
         await page.getByLabel('Auction book').selectOption(book);
         await status.filter({hasText: message}).waitFor();
