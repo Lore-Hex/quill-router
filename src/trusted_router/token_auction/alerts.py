@@ -45,9 +45,10 @@ def offer_off_cause(offer: Offer) -> str:
 def report_offer_turned_off(before: Offer, after: Offer) -> bool:
     """Send one Sentry error when ``before`` was live and ``after`` is not.
 
-    Call only after the change has committed. Returns True only when Sentry
-    accepted the error. Never raises: a missing or failing Sentry, or a
-    failing log handler, must not fail the change, which has already happened.
+    Call only after the change has committed. Returns True only when the
+    Sentry SDK took the error for sending (an event id); delivery after that
+    is the SDK's. Never raises: a missing or failing Sentry, or a failing log
+    handler, must not fail the change, which has already happened.
     """
     if before.status is not OfferStatus.LIVE or after.status is OfferStatus.LIVE:
         return False
@@ -90,16 +91,18 @@ def _send(after: Offer) -> bool:
         after.paused_for,
     )
     if event_id is None:
-        # WARNING when a running Sentry dropped the error (its budget);
-        # INFO when Sentry is not set up in this process (tests, local runs).
+        # WARNING when Sentry can send but did not take the error (its budget
+        # or another filter); INFO when this process has nowhere to send it
+        # (no client or no DSN: tests, local runs).
+        can_send = getattr(sentry_sdk.get_client(), "transport", None) is not None
         log.log(
-            logging.WARNING if sentry_sdk.get_client().is_active() else logging.INFO,
+            logging.WARNING if can_send else logging.INFO,
             "pool.offer_turned_off not sent to Sentry offer_id=%s provider=%s model=%s "
             "grade=%s status=%s paused_for=%s",
             *fields,
         )
         return False
-    # INFO: the Sentry error is the alert; this line is the record of it.
+    # INFO: the Sentry error is the alert; this line records its handoff.
     log.info(
         "pool.offer_turned_off offer_id=%s provider=%s model=%s grade=%s status=%s "
         "paused_for=%s sentry_event=%s",

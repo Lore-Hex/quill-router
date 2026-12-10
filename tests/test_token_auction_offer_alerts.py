@@ -18,6 +18,7 @@ from typing import Any
 import psycopg
 import pytest
 import sentry_sdk
+from sentry_sdk.client import NonRecordingClient
 from sentry_sdk.transport import Transport
 
 from tests.test_token_auction_book import BookEnv, _create_env, _destroy_env
@@ -168,12 +169,29 @@ def test_a_failing_sentry_never_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     assert sent is False
 
 
-def test_without_sentry_the_turn_off_is_logged_at_info_and_not_counted_as_sent(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    assert not sentry_sdk.get_client().is_active()
+@contextmanager
+def _global_client(client: Any) -> Iterator[None]:
+    """Bind ``client`` for the test and put the previous one back after."""
+    scope = sentry_sdk.get_global_scope()
+    previous = scope.client
+    scope.set_client(client)
+    try:
+        yield
+    finally:
+        scope.set_client(previous)
 
-    with caplog.at_level(logging.INFO, logger=alerts.log.name):
+
+@pytest.mark.parametrize("kind", ["no client", "client without a DSN"])
+def test_without_anywhere_to_send_the_turn_off_is_logged_at_info_and_not_counted_as_sent(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, kind: str
+) -> None:
+    monkeypatch.delenv("SENTRY_DSN", raising=False)
+    client = NonRecordingClient() if kind == "no client" else sentry_sdk.Client(dsn="")
+
+    with _global_client(client), caplog.at_level(logging.INFO, logger=alerts.log.name):
+        # Either way the SDK has no transport to send through.
+        assert sentry_sdk.get_client().transport is None
+        assert sentry_sdk.get_client().is_active() is (kind == "client without a DSN")
         sent = alerts.report_offer_turned_off(_offer(OfferStatus.LIVE), _offer(OfferStatus.PAUSED))
 
     assert sent is False
@@ -225,20 +243,22 @@ class _Transport(Transport):
 
 @pytest.fixture()
 def real_sentry() -> Iterator[_Transport]:
+    """A test-owned client with the production before_send and no network."""
     sentry_config.reset_sentry_floodgate_for_tests()
     transport = _Transport()
-    sentry_sdk.init(
+    client = sentry_sdk.Client(
         dsn="https://public@sentry.invalid/1",
         transport=transport,
         default_integrations=False,
-        before_send=sentry_config.before_send,  # type: ignore[arg-type]
+        before_send=sentry_config.before_send,
     )
     try:
-        yield transport
+        with _global_client(client):
+            assert sentry_sdk.get_client() is client
+            yield transport
+            client.flush()
     finally:
-        sentry_sdk.flush()
-        sentry_sdk.get_client().close()
-        sentry_sdk.init()  # a disabled client for the rest of the session
+        client.close()
         sentry_config.reset_sentry_floodgate_for_tests()
 
 
@@ -262,7 +282,7 @@ def test_real_sdk_delivers_the_alert_after_other_errors_spent_the_shared_budget(
 
     assert _turn_off(1) is True
 
-    sentry_sdk.flush()
+    sentry_sdk.get_client().flush()
     [alert] = [e for e in real_sentry.events if e.get("fingerprint", [None])[0] == "pool-offer-turned-off"]
     assert alert["level"] == "error"
     assert alert["message"] == (
@@ -285,7 +305,7 @@ def test_real_sdk_alerts_have_a_bounded_budget_that_leaves_the_shared_one_alone(
         sentry_sdk.capture_message(f"unrelated failure {n}", level="error") is not None
         for n in range(50)
     )
-    sentry_sdk.flush()
+    sentry_sdk.get_client().flush()
     assert len(real_sentry.events) == sentry_config.OPERATOR_ALERTS_PER_WINDOW + 50
 
 
