@@ -126,3 +126,9 @@ def offerable_for_provider(provider: str) -> tuple[OfferablePair, ...]:
 def is_offerable(grade: str, provider: str, model: str) -> bool:
     """Return True iff ``(grade, provider, model)`` is currently offerable."""
     return OfferablePair(grade=grade, provider=provider, model=model) in offerable_pairs()
+
+
+def in_grade(grade: str, model: str) -> bool:
+    """Whether ``model`` is a member of ``grade`` in today's index lists,
+    whatever its routes (``is_offerable`` also needs a qualifying route)."""
+    return model in GRADE_MEMBERS.get(f"trustedrouter/{plain_grade(grade)}", ())
