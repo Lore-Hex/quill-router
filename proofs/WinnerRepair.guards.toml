@@ -1,7 +1,7 @@
 # Every guard of every action, and what breaks when it alone is removed.
 # Written by proofs/guard_sweep.py. Each `why` is written by hand and kept.
 
-inputs_sha256 = "784aadad4e297e72eb00659235e37eb0de8163d7004575fbfba6e8a6663e0c55"
+inputs_sha256 = "8f78133de2554ab37b79c55cc65646a712f7476f6a4d53159c19010c2394169b"
 
 # The distinct states each configuration reaches with every guard in place.
 [states]
@@ -146,7 +146,7 @@ breaks = "DoneIsWritten"
 [[guard]]
 action = "AuditorCrash"
 text = '''/\ aud = "wrote"'''
-breaks = "DoneStaysDone"
+breaks = "RetiredIsDone"
 
 [[guard]]
 action = "AuditorCrash"
@@ -200,11 +200,7 @@ A retired lease's record is gone and tells the reaper pending. In the main confi
 [[guard]]
 action = "Retire"
 text = '''/\ closed'''
-breaks = "nothing"
-reaches = "new states"
-why = '''
-The sweep retires only a closed lease. Without it it retires one still open, which it can do only once no open row names it (Retire's own check): with one request, once the row is written, after which nothing reads the lease. In the backfill variant it may retire one whose unnamed row is open, as it may once closed, and the backfill clears it: new states, none a claim reads differently.
-'''
+breaks = "RetiredIsDone"
 
 [[guard]]
 action = "Retire"
@@ -218,11 +214,7 @@ Retiring a retired lease again is a step to the same state.
 [[guard]]
 action = "Retire"
 text = '''/\ decided = "settle" => aud = "done"'''
-breaks = "nothing"
-reaches = "new states"
-why = '''
-The sweep waits for the lease's packs, for the lease's other requests too (WHAT IS ABSTRACTED leaves those out). Without it a lease whose settle the auditor wrote retires before the pack is marked done; with one request the row it wrote is already settled, the open-row check holds a quarantined winner's lease, and nothing reads the lease after: new states, none a claim reads differently.
-'''
+breaks = "RetiredIsDone"
 
 [[guard]]
 action = "Retire"

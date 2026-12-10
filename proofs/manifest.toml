@@ -1260,6 +1260,24 @@ new = '''
     /\ intent' = intent
 '''
 
+# The drain, still asking for a refund's intent, gives up on it after a
+# refund sent again was told that the settle won and ended it: the intent
+# goes dead beside a settle the auditor has yet to write, and keeps the
+# reaper off. The drain's give-up must find its intent still pending.
+[[RecordHandover.mutants]]
+name = "a-stale-drain-gives-up-a-done-intent"
+violates = "WonEndsTheIntent"
+cfg = "three"
+old = '''
+    /\ pc["drain"] = "ask"
+    /\ intent = "pending"
+    /\ faults < MaxFaults
+'''
+new = '''
+    /\ pc["drain"] = "ask"
+    /\ faults < MaxFaults
+'''
+
 # An intent ends with the request, whichever terminal won.
 [[RecordHandover.mutants]]
 name = "an-intent-that-lost-waits"
@@ -2775,6 +2793,34 @@ old = '''
 '''
 new = '''
     /\ decided = "settle" => aud = "done"
+'''
+
+# The sweep retires a lease whose won settle's pack is not done: the pack
+# loses its lease with its work outstanding.
+[[WinnerRepair.mutants]]
+name = "the-lease-retires-before-its-pack"
+violates = "RetiredIsDone"
+old = '''
+    /\ ~retired
+    /\ decided = "settle" => aud = "done"
+    /\ named => row # "open"
+'''
+new = '''
+    /\ ~retired
+    /\ named => row # "open"
+'''
+
+# A node whose transaction lands after the winner was written quarantines it
+# anyway. The repair worker writes nothing and clears it, the node may land
+# again, and the winner goes in and out of the table for good.
+[[WinnerRepair.mutants]]
+name = "a-late-node-quarantines-a-written-winner"
+violates_property = "AuditorFinishes"
+old = '''
+          /\ quar' = IF row = "settle" THEN quar ELSE TRUE
+'''
+new = '''
+          /\ quar' = TRUE
 '''
 
 # The backfill names the row and leaves its lease retired.

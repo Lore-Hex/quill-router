@@ -110,11 +110,15 @@
 (*   RetiredIsWritten. A retired lease has no open row that names it, so    *)
 (*   no writer that would ask it is told pending.                           *)
 (*                                                                          *)
+(*   RetiredIsDone. A retired lease is closed, and its pack is done if it   *)
+(*   decided a settle, so nothing the lease still had to do goes with it.   *)
+(*                                                                          *)
 (*   DoneStaysDone. The auditor never undoes the mark on its pack.          *)
 (*                                                                          *)
 (*   Recorded and AuditorFinishes. The request's outcome is recorded at     *)
 (*   last; and a won settle's pack is done at last, which lets its lease    *)
-(*   retire, and a quarantined winner leaves the table.                     *)
+(*   retire, and stays done with the winner out of the quarantine table for *)
+(*   good: a late node skips a winner already written.                      *)
 (***************************************************************************)
 
 EXTENDS Naturals
@@ -352,10 +356,12 @@ QuarantinedIsWon == quar => decided = "settle"
 
 RetiredIsWritten == retired /\ named => row # "open"
 
+RetiredIsDone == retired => closed /\ (decided = "settle" => aud = "done")
+
 DoneStaysDone == [][aud = "done" => aud' = "done"]_vars
 
 Recorded == <>(row # "open")
 
-AuditorFinishes == decided = "settle" ~> aud = "done" /\ ~quar
+AuditorFinishes == decided = "settle" ~> [](aud = "done" /\ ~quar)
 
 =============================================================================

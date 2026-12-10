@@ -1,14 +1,14 @@
 # Every guard of every action, and what breaks when it alone is removed.
 # Written by proofs/guard_sweep.py. Each `why` is written by hand and kept.
 
-inputs_sha256 = "43d284f877bd6ff057c90d458434449416e9986f978c3c0862edadb026e82b10"
+inputs_sha256 = "a739cbeb4d36399a9f4cfaf35ce3981403f9be123504afab3a0e2b8b1f27d9cd"
 
 # The distinct states each configuration reaches with every guard in place.
 [states]
 "RecordHandover.cfg" = 326244
 "RecordHandover.live.cfg" = 62126
 "RecordHandover.snapshot.cfg" = 241229
-"RecordHandover.three.cfg" = 60566
+"RecordHandover.three.cfg" = 224967
 
 [[guard]]
 action = "Send"
@@ -364,11 +364,8 @@ Without it the drain gives up on a pending intent while it is idle or already an
 [[guard]]
 action = "GiveUp"
 text = '''/\ intent = "pending"'''
-breaks = "nothing"
-reaches = "no new state"
-why = '''
-While the drain asks, its intent can only end: DrainDone marks it done once the row is written, and a refund handler told that the settle won marks it done. Without the guard the drain gives up on that done intent, which goes dead, a state also reached when the intent goes dead first and the row is written, or the settle decided, after: no new state. A person puts it back, and it ends again.
-'''
+breaks = "WonEndsTheIntent"
+cfg = "three"
 
 [[guard]]
 action = "GiveUp"
@@ -429,7 +426,7 @@ text = '''/\ up'''
 breaks = "nothing"
 reaches = "no new state"
 why = '''
-A lease whose owner is gone ending itself, with no drain-log rows, is the lease ending just before its owner left, whose drain log can still take rows after: no new state.
+Implied by seen = "empty": only a live owner's read sets it (OwnerRead), and OwnerGone sets it back to "none", so an owner that is gone never ends a request here. Kept as the code's own check: no new state.
 '''
 
 [[guard]]
