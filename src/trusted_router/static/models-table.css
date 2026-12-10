@@ -33,7 +33,6 @@ html:has(.tbar--catalog){scroll-padding-top:0}
 .models-search-box input::-webkit-search-cancel-button:hover{background:var(--mt-ink)}
 /* The shortcut hint shows only while the box is empty and not in use, and never on touch screens. */
 .models-search-box:focus-within kbd,.models-search-box:has(input:not(:placeholder-shown)) kbd{display:none}
-
 @media (hover:none){.models-search-box kbd{display:none}}
 .models-search-box input::placeholder{color:var(--mt-ink-2)}
 .models-search-box kbd{font:400 11px/1 var(--mt-mono);color:var(--mt-ink-2)}
@@ -206,7 +205,6 @@ html:has(.tbar--catalog){scroll-padding-top:0}
   .models-table .models-cell-toggle .models-caret{border-left-width:7px;border-top-width:5px;border-bottom-width:5px}
 }
 
-
 /* Provider routes panel (opened by the caret), to the catalog design's expanded row. */
 .models-routes-box{padding:18px 20px 20px 44px}
 .models-routes-panel .model-route-results{border:0;background:none}
@@ -255,14 +253,13 @@ html:has(.tbar--catalog){scroll-padding-top:0}
   .models-routes-table .models-route-provider{grid-column:auto;align-self:end}
 }
 
-/* Pinned routes: "from $0.633" stays on one line (narrow phones put "from" above the price); the route's model list (name and three prices) has
-   room for the whole name beside the prices on tablets. */
+/* Pinned routes: "from $0.633" stays on one line (narrow phones put "from" above the price).
+   On tablets the route's model list gives the model name room beside its three prices. */
 .models-pinned-row .models-price{white-space:nowrap}
 @media (max-width:520px){.models-pinned-row .models-price small{display:block;margin:0 0 2px}}
 @media (min-width:740px) and (max-width:900px){
   .models-pinned-row .models-routes-table tbody>tr{grid-template-columns:2fr repeat(3,minmax(0,1fr))}
 }
-
 
 /* Clipboard icon beside the model ID (shared .tr-code-copy button, sized for the row). */
 .models-table .models-name-meta .models-id-copy{display:inline-flex;vertical-align:middle;width:26px;height:32px;min-height:32px;margin:-6px -4px -6px 0;color:var(--mt-ink-2)}
@@ -384,8 +381,6 @@ html:has(.tbar--catalog){scroll-padding-top:0}
 @media (prefers-reduced-motion:reduce){.models-filter-sheet[data-open],.models-sheet-dim:not([hidden]){animation:none}}
 /* Phones: each label sits above its definition so the text keeps the full width. */
 @media (max-width:600px){.models-dev-notes .catalog-privacy-legend{grid-template-columns:minmax(0,1fr);gap:0}.models-dev-notes .catalog-privacy-legend dd{margin-bottom:8px}}
-/* The sticky header always has the search box. Desktop also shows one beside the filters, as in the design;
-   below 1120px the filter row has no room for it. Both boxes hold the same text. */
 /* Wide screens: search and every filter on one row; the boxes narrow a little before anything wraps. */
 @media (min-width:901px){
   .models-filters{flex-wrap:nowrap}
@@ -394,4 +389,6 @@ html:has(.tbar--catalog){scroll-padding-top:0}
   .models-open-weights{flex:none;white-space:nowrap}
 }
 
+/* The sticky header always has the search box. Desktop also shows one beside the filters, as in the design;
+   below 1120px the filter row has no room for it. Both boxes hold the same text. */
 @media (max-width:1119px){.models-filters .models-filter-search{display:none}}

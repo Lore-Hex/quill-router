@@ -24,13 +24,7 @@ def page(test_settings: Settings) -> BeautifulSoup:
 
 
 def _flags() -> dict[str, tuple[bool, bool]]:
-    return {
-        str(row["id"]): (
-            bool(row["trustedrouter"].get("prepaid_available")),
-            bool(row["trustedrouter"].get("byok_available")),
-        )
-        for row in _current_catalog_payload().shapes
-    }
+    return _current_catalog_payload().callable_flags
 
 
 def test_every_listed_model_is_callable(page: BeautifulSoup) -> None:

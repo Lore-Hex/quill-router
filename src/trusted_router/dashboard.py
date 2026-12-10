@@ -5035,6 +5035,7 @@ def _catalog_row_facts(model: Mapping[str, object]) -> dict[str, object]:
         "short_name": short_name,
         "input_price_short": _short_price(model.get("prompt_price_sort")),
         "output_price_short": _short_price(model.get("completion_price_sort")),
+        "cached_price_short": _short_price(model.get("cached_price_sort")),
     }
 
 
@@ -5065,14 +5066,7 @@ def _pinned_catalog_routes(all_models: Sequence[Mapping[str, object]]) -> list[d
         if view is None:
             continue
         members = [
-            {
-                **by_id[member.id],
-                "cached_input_short": _lowest_short_price(
-                    by_id[member.id].get("cached_prompt_price")
-                ),
-            }
-            for member in meta_candidate_models(route_id)
-            if member.id in by_id
+            by_id[member.id] for member in meta_candidate_models(route_id) if member.id in by_id
         ]
         if not members:
             continue
@@ -5100,34 +5094,12 @@ def _pinned_catalog_routes(all_models: Sequence[Mapping[str, object]]) -> list[d
     return routes
 
 
-def _lowest_short_price(label: object) -> str:
-    """The lowest "$x" in a label such as "$0.0158 to $0.03/1M", shortened as the table shows it."""
-    match = re.search(r"\$([0-9][0-9,]*(?:\.[0-9]+)?)", str(label or ""))
-    return _short_price(float(match.group(1).replace(",", "")) * 1_000_000) if match else ""
-
-
-def _catalog_callable_flags() -> dict[str, tuple[bool, bool]]:
-    """Model ID to (usable with credits, usable with the customer's own key), from the API catalog.
-
-    Empty when the catalog cannot be read: the page then lists every model rather than failing.
-    """
-    from trusted_router.routes.catalog import _current_catalog_payload
-
-    try:
-        payload = _current_catalog_payload()
-    except Exception:  # noqa: BLE001 - the list still renders without the flags
-        return {}
-    flags: dict[str, tuple[bool, bool]] = {}
-    for row in payload.shapes:
-        tr = row.get("trustedrouter")
-        if isinstance(tr, Mapping):
-            credits, own_key = bool(tr.get("prepaid_available")), bool(tr.get("byok_available"))
-            flags[str(row["id"])] = (credits, own_key)
-    return flags
-
-
 def public_models_html(settings: Settings, *, model_filter: str = "all") -> str:
-    from trusted_router.homepage import callable_catalog_counts, public_catalog_claim
+    from trusted_router.homepage import (
+        callable_catalog_counts,
+        callable_catalog_flags,
+        public_catalog_claim,
+    )
 
     direct, callable_ids = callable_catalog_counts()
     test_mode = settings.environment == "test"
@@ -5136,7 +5108,7 @@ def public_models_html(settings: Settings, *, model_filter: str = "all") -> str:
     # Only models a request can use: the same test as the API's callable count. A model only
     # usable with the customer's own key says so instead of "0 providers"; a router with no
     # provider routes of its own links to its details, as the other routers do.
-    callable_flags = _catalog_callable_flags()
+    callable_flags = callable_catalog_flags()
     if callable_flags:
         all_models = [m for m in all_models if any(callable_flags.get(str(m["id"]), ()))]
         for model in all_models:

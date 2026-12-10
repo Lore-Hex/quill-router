@@ -16,6 +16,15 @@
 {{ low }}
 {%- endif -%}
 {%- endmacro %}
+{% set privacy_badge_label = {'trusted': 'Trusted', 'confidential': 'Verified', 'zdr': 'ZDR'} %}
+{#- Shared by model rows and the pinned TrustedRouter routes. #}
+{% macro model_name_lines(model) -%}
+<div class="models-name-row"><h2 class="models-name-title"><a href="{{ model.detail_href }}">{% if model.maker_label %}<span class="models-maker">{{ model.maker_label }}</span> {% endif %}{{ model.short_name }}</a></h2>{% if model.privacy_level != 'open' %}<span class="models-badge models-badge-{{ model.privacy_level }} models-card-badge">{{ privacy_badge_label[model.privacy_level] }}</span>{% endif %}</div>
+<div class="models-name-meta"><code>{{ model.id }}</code><button type="button" class="tr-code-copy models-id-copy" data-copy-model-id="{{ model.id }}" aria-label="Copy model ID {{ model.id }}" title="Copy model ID" hidden></button>{% if model.open_weights %}<span class="models-ow-tag"> · Open weights</span>{% endif %}</div>
+{%- endmacro %}
+{% macro privacy_cell(model) -%}
+<td class="models-cell-privacy" data-col="privacy" data-label="Privacy">{% if model.privacy_level != 'open' %}<span class="models-badge models-badge-{{ model.privacy_level }}" data-privacy="{{ model.privacy_level }}" title="{{ {'trusted': 'Verified route from an operator selected by TrustedRouter for operator physical security and reliability history.', 'confidential': 'Attested provider compute, end-to-end encryption (E2EE), and explicit zero data retention (ZDR).', 'zdr': 'Zero data retention is a provider retention commitment, separate from confidential compute.'}[model.privacy_level] }}">{{ privacy_badge_label[model.privacy_level] }}</span>{% endif %}</td>
+{%- endmacro %}
 {% block head_extra %}<link rel="stylesheet" href="/static/models-table.css?v={{ static_version|default('local') }}"><link rel="alternate" type="application/atom+xml" title="TrustedRouter model route changes" href="/v1/models/changes.atom">{% endblock %}
 {% block hero %}
 <section class="models-page-hero">
@@ -32,7 +41,6 @@
 </section>
 {% endblock %}
 {% block body %}
-{% set privacy_badge_label = {'trusted': 'Trusted', 'confidential': 'Verified', 'zdr': 'ZDR'} %}
 <section class="model-explorer models-table-explorer" data-model-explorer data-page-size="{{ initial_page_size }}" data-active-kind="all" data-initial-filter="{{ active_filter }}">
   <div class="models-kind-tabs" role="toolbar" aria-label="What the model makes" data-model-kind-row>
     <a href="/models" data-model-kind-tab="all" aria-current="page">All <span class="models-kind-n" data-kind-count="all"></span></a>
@@ -168,12 +176,11 @@
           <button type="button" class="models-routes-toggle" aria-expanded="false" aria-controls="pinned-route-{{ loop.index }}" aria-label="Show the {{ route.members|length }} models {{ route.short_name }} uses" data-route-toggle><span class="models-caret" aria-hidden="true"></span></button>
         </td>
         <td class="models-cell-model">
-          <div class="models-name-row"><h2 class="models-name-title"><a href="{{ route.detail_href }}">{% if route.maker_label %}<span class="models-maker">{{ route.maker_label }}</span> {% endif %}{{ route.short_name }}</a></h2>{% if route.privacy_level != 'open' %}<span class="models-badge models-badge-{{ route.privacy_level }} models-card-badge">{{ privacy_badge_label[route.privacy_level] }}</span>{% endif %}</div>
-          <div class="models-name-meta"><code>{{ route.id }}</code><button type="button" class="tr-code-copy models-id-copy" data-copy-model-id="{{ route.id }}" aria-label="Copy model ID {{ route.id }}" title="Copy model ID" hidden></button></div>
+          {{ model_name_lines(route) }}
           <p class="models-card-facts"><span>{{ route.members|length }} models</span></p>
         </td>
         <td class="models-cell-origin" data-col="origin" data-label="Origin"><span title="The model that answers decides the origin">—</span></td>
-        <td class="models-cell-privacy" data-col="privacy" data-label="Privacy">{% if route.privacy_level != 'open' %}<span class="models-badge models-badge-{{ route.privacy_level }}" data-privacy="{{ route.privacy_level }}">{{ privacy_badge_label[route.privacy_level] }}</span>{% endif %}</td>
+        {{ privacy_cell(route) }}
         <td class="models-num" data-col="providers" data-label="Providers">{{ route.members|length }} models</td>
         <td class="models-num" data-col="in" data-label="Input" data-card-label="Input /1M"><span class="models-price"><small>from</small> {{ route.input_from }}</span><span class="models-unit">/ 1M tokens</span></td>
         <td class="models-num" data-col="out" data-label="Output" data-card-label="Output /1M"><span class="models-price"><small>from</small> {{ route.output_from }}</span><span class="models-unit">/ 1M tokens</span></td>
@@ -190,10 +197,10 @@
             <thead><tr><th scope="col">Model</th><th scope="col" class="models-route-num">Input · per 1M</th><th scope="col" class="models-route-num">Cached input · per 1M</th><th scope="col" class="models-route-num">Output · per 1M</th></tr></thead>
             <tbody>
             {%- for member in route.members %}
-              <tr>
+              <tr data-model-id="{{ member.id }}">
                 <th scope="row" class="models-route-provider"><a href="{{ member.detail_href }}">{% if member.maker_label %}<span class="models-maker">{{ member.maker_label }}</span> {% endif %}{{ member.short_name }}</a></th>
                 <td class="models-route-num" data-label="Input">{{ member.input_price_short or '—' }}</td>
-                <td class="models-route-num" data-label="Cached input">{{ member.cached_input_short or '—' }}</td>
+                <td class="models-route-num" data-label="Cached input">{{ member.cached_price_short or '—' }}</td>
                 <td class="models-route-num" data-label="Output">{{ member.output_price_short or '—' }}</td>
               </tr>
             {%- endfor %}
@@ -234,8 +241,7 @@
           {% endif %}
         </td>
         <td class="models-cell-model">
-          <div class="models-name-row"><h2 class="models-name-title"><a href="{{ model.detail_href }}">{% if model.maker_label %}<span class="models-maker">{{ model.maker_label }}</span> {% endif %}{{ model.short_name }}</a></h2>{% if model.privacy_level != 'open' %}<span class="models-badge models-badge-{{ model.privacy_level }} models-card-badge">{{ privacy_badge_label[model.privacy_level] }}</span>{% endif %}</div>
-          <div class="models-name-meta"><code>{{ model.id }}</code><button type="button" class="tr-code-copy models-id-copy" data-copy-model-id="{{ model.id }}" aria-label="Copy model ID {{ model.id }}" title="Copy model ID" hidden></button>{% if model.open_weights %}<span class="models-ow-tag"> · Open weights</span>{% endif %}</div>
+          {{ model_name_lines(model) }}
           {#- Cards (phones and tablets) show origin, open weights and providers as one grey line instead of labelled boxes. #}
           {%- set card_facts = [] %}
           {%- if model.origin_country %}{% set _ = card_facts.append(model.origin_country) %}{% endif %}
@@ -247,7 +253,7 @@
           {%- endif %}
         </td>
         <td class="models-cell-origin" data-col="origin" data-label="Origin">{% if model.origin_country %}<span title="{{ model.origin_lab }}">{{ model.origin_country }}</span>{% else %}<span title="Origin not recorded">—</span>{% endif %}</td>
-        <td class="models-cell-privacy" data-col="privacy" data-label="Privacy">{% if model.privacy_level != 'open' %}<span class="models-badge models-badge-{{ model.privacy_level }}" data-privacy="{{ model.privacy_level }}" title="{{ {'trusted': 'Verified route from an operator selected by TrustedRouter for operator physical security and reliability history.', 'confidential': 'Attested provider compute, end-to-end encryption (E2EE), and explicit zero data retention (ZDR).', 'zdr': 'Zero data retention is a provider retention commitment, separate from confidential compute.'}[model.privacy_level] }}">{{ privacy_badge_label[model.privacy_level] }}</span>{% endif %}</td>
+        {{ privacy_cell(model) }}
         <td class="models-num" data-col="providers" data-label="Providers">{% if model.own_key_only %}<span title="Works with your own provider key">Own key</span>{% elif model.endpoints_url %}{{ model.provider_count }}{% else %}<a class="models-routes-link" href="{{ model.detail_href }}">Details</a>{% endif %}</td>
         <td class="models-num" data-col="in" data-label="Input"{% if not (is_media and model.media_price) and model.input_price_short and not model.speech and not model.transcription %} data-card-label="Input /1M"{% endif %}>{% if is_media and model.media_price %}{% if model.media_price_from %}<small>from</small> {% endif %}{{ model.media_price }}{% elif model.input_price_short and not model.speech and not model.transcription %}<span class="models-price">{{ model.input_price_short }}</span><span class="models-unit">/ 1M tokens</span>{% else %}{{ from_price(model.prompt_price) }}{% endif %}</td>
         <td class="models-num" data-col="out" data-label="Output"{% if not (is_media and model.media_price) and model.output_price_short and not model.speech and not model.transcription %} data-card-label="Output /1M"{% endif %}>{% if is_media and model.media_price %}—{% elif model.output_price_short and not model.speech and not model.transcription %}<span class="models-price">{{ model.output_price_short }}</span><span class="models-unit">/ 1M tokens</span>{% else %}{{ from_price(model.completion_price) }}{% endif %}</td>
