@@ -125,7 +125,7 @@ def test_provisioning_ceiling_is_scoped_to_schema_setup():
     # left, so a slow runner can see 2.998 s. Milliseconds still tell the ceilings apart.
     expected = [PROVISIONING_RPC_SECONDS, PROVISIONING_RPC_SECONDS, NATIVE_RPC_SECONDS]
     assert [c["timeout"] for c in calls] == pytest.approx(expected, abs=0.5)
-    assert all(c["timeout"] <= e for c, e in zip(calls, expected))
+    assert all(c["timeout"] <= e for c, e in zip(calls, expected, strict=True))
     assert NATIVE_RPC_SECONDS < PROVISIONING_RPC_SECONDS < 30  # Below the native module's test watchdog.
 
 
