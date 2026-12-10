@@ -64,10 +64,10 @@
   },
   "arcee": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 6,
     "name": "Arcee AI",
     "privacy": "Policy documented",
-    "route_count": 5,
+    "route_count": 6,
     "route_mode": "Prepaid",
     "slug": "arcee"
   },
@@ -307,19 +307,19 @@
   },
   "featherless": {
     "card_version": 2,
-    "model_count": 158,
+    "model_count": 165,
     "name": "Featherless AI",
     "privacy": "Zero retention",
-    "route_count": 158,
+    "route_count": 165,
     "route_mode": "Prepaid",
     "slug": "featherless"
   },
   "fireworks": {
     "card_version": 2,
-    "model_count": 18,
+    "model_count": 17,
     "name": "Fireworks AI",
     "privacy": "Policy documented",
-    "route_count": 36,
+    "route_count": 34,
     "route_mode": "Prepaid + BYOK",
     "slug": "fireworks"
   },

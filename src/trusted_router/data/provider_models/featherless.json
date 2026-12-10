@@ -2064,8 +2064,7 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000
     },
@@ -2526,7 +2525,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable_reason": "provider-canary-failed",
       "input_token_price_per_m": 12000000,
       "output_token_price_per_m": 20000000
     },
@@ -3273,8 +3272,7 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000
     },
@@ -3322,8 +3320,7 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 1480000,
       "output_token_price_per_m": 1600000
     },
@@ -3617,7 +3614,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable_reason": "provider-canary-failed",
       "input_token_price_per_m": 320000,
       "output_token_price_per_m": 1600000
     },
@@ -3665,8 +3662,7 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 480000,
       "output_token_price_per_m": 960000
     },
@@ -3788,7 +3784,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable_reason": "provider-canary-failed",
       "input_token_price_per_m": 400000,
       "output_token_price_per_m": 800000
     },
@@ -4482,7 +4478,7 @@
       "context_length": 32768,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable_reason": "provider-canary-failed",
       "input_token_price_per_m": 100000,
       "output_token_price_per_m": 300000
     },
@@ -4514,7 +4510,8 @@
       "title": "google/gemma-4-26B-A4B-it",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -4631,7 +4628,7 @@
       "context_length": 8192,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable_reason": "provider-canary-failed",
       "input_token_price_per_m": 431200,
       "output_token_price_per_m": 1120000
     },
@@ -4677,7 +4674,7 @@
       "context_length": 32768,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable_reason": "provider-canary-failed",
       "input_token_price_per_m": 400000,
       "output_token_price_per_m": 1200000
     },
@@ -4772,8 +4769,7 @@
       "context_length": 4096,
       "max_output_tokens": 4096,
       "supported_features": [],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 400000,
       "output_token_price_per_m": 800000
     },
@@ -4796,8 +4792,7 @@
       "context_length": 4096,
       "max_output_tokens": 4096,
       "supported_features": [],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 400000,
       "output_token_price_per_m": 800000
     },
@@ -4845,8 +4840,7 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 400000,
       "output_token_price_per_m": 800000
     },
@@ -5289,7 +5283,7 @@
   ],
   "source": "https://api.featherless.ai/v1/models",
   "pricing_source": "https://featherless.ai/docs/request-pricing-and-credits",
-  "generated_at": "2026-12-10T07:04:51Z",
+  "generated_at": "2026-12-10T16:31:53Z",
   "price_scale": "microdollars_per_million",
   "model_count": 216
 }

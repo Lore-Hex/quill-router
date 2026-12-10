@@ -1,575 +1,575 @@
 {
   "source": "https://trustedrouter.com/leaderboard?window=7d",
   "window": "7d",
-  "generated_at": "2026-12-09T07:33:40.313Z",
+  "generated_at": "2026-12-10T09:33:10.759Z",
   "providers": [
     {
       "provider": "cerebras",
       "completion_rate": 1.0,
-      "p50_ttft_ms": 729,
-      "tokens_per_second": 560.02,
-      "samples": 120,
+      "p50_ttft_ms": 782,
+      "tokens_per_second": 583.23,
+      "samples": 115,
       "throughput_samples": 10
     },
     {
-      "provider": "inception",
+      "provider": "cohere",
       "completion_rate": 1.0,
-      "p50_ttft_ms": 792,
-      "tokens_per_second": 451.31,
-      "samples": 60,
-      "throughput_samples": 10
+      "p50_ttft_ms": 817,
+      "tokens_per_second": 164.85,
+      "samples": 39,
+      "throughput_samples": 3
     },
     {
       "provider": "inceptron",
-      "completion_rate": 0.99,
-      "p50_ttft_ms": 856,
-      "tokens_per_second": 98.46,
-      "samples": 100,
-      "throughput_samples": 30
-    },
-    {
-      "provider": "makora",
       "completion_rate": 1.0,
-      "p50_ttft_ms": 880,
-      "tokens_per_second": 172.15,
-      "samples": 88,
-      "throughput_samples": 40
-    },
-    {
-      "provider": "friendli",
-      "completion_rate": 0.9697,
-      "p50_ttft_ms": 910,
-      "tokens_per_second": 241.82,
-      "samples": 97,
-      "throughput_samples": 31
-    },
-    {
-      "provider": "wafer",
-      "completion_rate": 0.9818,
-      "p50_ttft_ms": 924,
-      "tokens_per_second": 255.2,
-      "samples": 110,
-      "throughput_samples": 20
-    },
-    {
-      "provider": "nvidia-nim",
-      "completion_rate": 0.8793,
-      "p50_ttft_ms": 925,
-      "tokens_per_second": 39.8,
-      "samples": 116,
-      "throughput_samples": 9
+      "p50_ttft_ms": 823,
+      "tokens_per_second": 113.81,
+      "samples": 98,
+      "throughput_samples": 30
     },
     {
       "provider": "telnyx",
       "completion_rate": 1.0,
-      "p50_ttft_ms": 947,
-      "tokens_per_second": 281.65,
+      "p50_ttft_ms": 874,
+      "tokens_per_second": 267.75,
+      "samples": 94,
+      "throughput_samples": 33
+    },
+    {
+      "provider": "nvidia-nim",
+      "completion_rate": 0.8509,
+      "p50_ttft_ms": 916,
+      "tokens_per_second": 39.8,
+      "samples": 114,
+      "throughput_samples": 9
+    },
+    {
+      "provider": "wafer",
+      "completion_rate": 0.9908,
+      "p50_ttft_ms": 931,
+      "tokens_per_second": 279.06,
+      "samples": 109,
+      "throughput_samples": 19
+    },
+    {
+      "provider": "friendli",
+      "completion_rate": 0.9694,
+      "p50_ttft_ms": 932,
+      "tokens_per_second": 258.13,
       "samples": 96,
-      "throughput_samples": 34
+      "throughput_samples": 30
+    },
+    {
+      "provider": "makora",
+      "completion_rate": 0.9889,
+      "p50_ttft_ms": 935,
+      "tokens_per_second": 162.88,
+      "samples": 90,
+      "throughput_samples": 38
     },
     {
       "provider": "fireworks",
-      "completion_rate": 0.9455,
+      "completion_rate": 0.9444,
       "p50_ttft_ms": 947,
-      "tokens_per_second": 213.76,
-      "samples": 110,
+      "tokens_per_second": 217.61,
+      "samples": 108,
       "throughput_samples": 20
     },
     {
+      "provider": "inception",
+      "completion_rate": 1.0,
+      "p50_ttft_ms": 948,
+      "tokens_per_second": 463.84,
+      "samples": 60,
+      "throughput_samples": 10
+    },
+    {
       "provider": "mistral",
-      "completion_rate": 0.9333,
+      "completion_rate": 0.9439,
       "p50_ttft_ms": 949,
-      "tokens_per_second": 258.71,
-      "samples": 105,
-      "throughput_samples": 4
+      "tokens_per_second": 287.62,
+      "samples": 107,
+      "throughput_samples": 6
     },
     {
       "provider": "privatemode",
       "completion_rate": 1.0,
       "p50_ttft_ms": 952,
-      "tokens_per_second": 70.02,
+      "tokens_per_second": 67.58,
       "samples": 119,
-      "throughput_samples": 9
+      "throughput_samples": 10
     },
     {
       "provider": "nebius",
-      "completion_rate": 0.9825,
-      "p50_ttft_ms": 962,
+      "completion_rate": 0.9732,
+      "p50_ttft_ms": 952,
       "tokens_per_second": 160.7,
-      "samples": 114,
-      "throughput_samples": 15
-    },
-    {
-      "provider": "akashml",
-      "completion_rate": 0.964,
-      "p50_ttft_ms": 965,
-      "tokens_per_second": 224.96,
-      "samples": 111,
-      "throughput_samples": 19
-    },
-    {
-      "provider": "lyceum",
-      "completion_rate": 0.9649,
-      "p50_ttft_ms": 990,
-      "tokens_per_second": 350.0,
-      "samples": 114,
+      "samples": 112,
       "throughput_samples": 16
     },
     {
       "provider": "greenference",
-      "completion_rate": 0.9244,
-      "p50_ttft_ms": 998,
-      "tokens_per_second": 85.1,
-      "samples": 119,
+      "completion_rate": 0.9322,
+      "p50_ttft_ms": 956,
+      "tokens_per_second": 93.89,
+      "samples": 118,
       "throughput_samples": 8
     },
     {
-      "provider": "morph",
+      "provider": "regolo",
       "completion_rate": 1.0,
-      "p50_ttft_ms": 1002,
-      "tokens_per_second": 161.05,
-      "samples": 120,
-      "throughput_samples": 10
+      "p50_ttft_ms": 985,
+      "tokens_per_second": 118.45,
+      "samples": 108,
+      "throughput_samples": 21
     },
     {
       "provider": "scaledown",
       "completion_rate": 1.0,
-      "p50_ttft_ms": 1014,
+      "p50_ttft_ms": 998,
       "tokens_per_second": null,
       "samples": 108,
       "throughput_samples": 0
     },
     {
-      "provider": "nextbit-eu",
+      "provider": "morph",
       "completion_rate": 1.0,
-      "p50_ttft_ms": 1016,
-      "tokens_per_second": 322.91,
-      "samples": 94,
-      "throughput_samples": 10
-    },
-    {
-      "provider": "deepinfra",
-      "completion_rate": 0.9649,
-      "p50_ttft_ms": 1016,
-      "tokens_per_second": 103.54,
-      "samples": 112,
-      "throughput_samples": 9
-    },
-    {
-      "provider": "nextbit",
-      "completion_rate": 1.0,
-      "p50_ttft_ms": 1038,
-      "tokens_per_second": 111.95,
-      "samples": 120,
-      "throughput_samples": 10
-    },
-    {
-      "provider": "regolo",
-      "completion_rate": 1.0,
-      "p50_ttft_ms": 1049,
-      "tokens_per_second": 118.45,
-      "samples": 107,
-      "throughput_samples": 21
+      "p50_ttft_ms": 1002,
+      "tokens_per_second": 163.95,
+      "samples": 117,
+      "throughput_samples": 11
     },
     {
       "provider": "together",
-      "completion_rate": 0.9906,
-      "p50_ttft_ms": 1050,
+      "completion_rate": 0.9905,
+      "p50_ttft_ms": 1017,
       "tokens_per_second": 188.15,
       "samples": 105,
       "throughput_samples": 24
     },
     {
-      "provider": "tinfoil",
-      "completion_rate": 0.9626,
-      "p50_ttft_ms": 1077,
-      "tokens_per_second": 204.34,
-      "samples": 107,
-      "throughput_samples": 20
-    },
-    {
-      "provider": "boundless",
-      "completion_rate": 0.9664,
-      "p50_ttft_ms": 1080,
-      "tokens_per_second": 89.81,
-      "samples": 119,
-      "throughput_samples": 10
+      "provider": "nextbit-eu",
+      "completion_rate": 1.0,
+      "p50_ttft_ms": 1025,
+      "tokens_per_second": 314.88,
+      "samples": 118,
+      "throughput_samples": 11
     },
     {
       "provider": "deepseek",
       "completion_rate": 1.0,
-      "p50_ttft_ms": 1098,
+      "p50_ttft_ms": 1027,
       "tokens_per_second": 158.14,
-      "samples": 115,
+      "samples": 112,
       "throughput_samples": 10
     },
     {
-      "provider": "neurometric",
-      "completion_rate": 0.8957,
-      "p50_ttft_ms": 1114,
-      "tokens_per_second": 95.8,
-      "samples": 115,
-      "throughput_samples": 7
+      "provider": "deepinfra",
+      "completion_rate": 0.9322,
+      "p50_ttft_ms": 1030,
+      "tokens_per_second": 83.5,
+      "samples": 113,
+      "throughput_samples": 9
     },
     {
-      "provider": "sail-research",
-      "completion_rate": 0.9623,
-      "p50_ttft_ms": 1121,
-      "tokens_per_second": 138.12,
-      "samples": 106,
-      "throughput_samples": 17
+      "provider": "nextbit",
+      "completion_rate": 1.0,
+      "p50_ttft_ms": 1037,
+      "tokens_per_second": 106.07,
+      "samples": 113,
+      "throughput_samples": 11
+    },
+    {
+      "provider": "lyceum",
+      "completion_rate": 0.9636,
+      "p50_ttft_ms": 1039,
+      "tokens_per_second": 332.9,
+      "samples": 110,
+      "throughput_samples": 19
     },
     {
       "provider": "parasail",
-      "completion_rate": 0.9813,
-      "p50_ttft_ms": 1153,
-      "tokens_per_second": 190.73,
-      "samples": 105,
-      "throughput_samples": 15
-    },
-    {
-      "provider": "scaleway",
-      "completion_rate": 1.0,
-      "p50_ttft_ms": 1155,
-      "tokens_per_second": 135.7,
-      "samples": 121,
-      "throughput_samples": 10
-    },
-    {
-      "provider": "amazon-bedrock",
-      "completion_rate": 0.9756,
-      "p50_ttft_ms": 1162,
-      "tokens_per_second": 80.91,
-      "samples": 123,
-      "throughput_samples": 3
+      "completion_rate": 0.9806,
+      "p50_ttft_ms": 1073,
+      "tokens_per_second": 195.98,
+      "samples": 101,
+      "throughput_samples": 14
     },
     {
       "provider": "perceptron-inc",
       "completion_rate": 1.0,
-      "p50_ttft_ms": 1167,
-      "tokens_per_second": 462.39,
+      "p50_ttft_ms": 1103,
+      "tokens_per_second": 441.76,
       "samples": 30,
-      "throughput_samples": 2
+      "throughput_samples": 3
+    },
+    {
+      "provider": "neurometric",
+      "completion_rate": 0.8696,
+      "p50_ttft_ms": 1104,
+      "tokens_per_second": 95.62,
+      "samples": 115,
+      "throughput_samples": 7
+    },
+    {
+      "provider": "nscale",
+      "completion_rate": 1.0,
+      "p50_ttft_ms": 1108,
+      "tokens_per_second": 235.5,
+      "samples": 117,
+      "throughput_samples": 10
+    },
+    {
+      "provider": "sail-research",
+      "completion_rate": 0.9619,
+      "p50_ttft_ms": 1113,
+      "tokens_per_second": 128.41,
+      "samples": 105,
+      "throughput_samples": 15
+    },
+    {
+      "provider": "akashml",
+      "completion_rate": 0.9633,
+      "p50_ttft_ms": 1124,
+      "tokens_per_second": 238.25,
+      "samples": 109,
+      "throughput_samples": 19
+    },
+    {
+      "provider": "tinfoil",
+      "completion_rate": 0.9528,
+      "p50_ttft_ms": 1151,
+      "tokens_per_second": 225.97,
+      "samples": 105,
+      "throughput_samples": 20
+    },
+    {
+      "provider": "amazon-bedrock",
+      "completion_rate": 0.9758,
+      "p50_ttft_ms": 1162,
+      "tokens_per_second": 82.43,
+      "samples": 124,
+      "throughput_samples": 3
+    },
+    {
+      "provider": "scaleway",
+      "completion_rate": 1.0,
+      "p50_ttft_ms": 1164,
+      "tokens_per_second": 120.59,
+      "samples": 118,
+      "throughput_samples": 10
+    },
+    {
+      "provider": "siliconflow",
+      "completion_rate": 0.9714,
+      "p50_ttft_ms": 1175,
+      "tokens_per_second": 55.49,
+      "samples": 105,
+      "throughput_samples": 19
+    },
+    {
+      "provider": "boundless",
+      "completion_rate": 0.9658,
+      "p50_ttft_ms": 1183,
+      "tokens_per_second": 97.38,
+      "samples": 117,
+      "throughput_samples": 9
+    },
+    {
+      "provider": "digitalocean",
+      "completion_rate": 1.0,
+      "p50_ttft_ms": 1184,
+      "tokens_per_second": 40.38,
+      "samples": 104,
+      "throughput_samples": 19
     },
     {
       "provider": "reka",
       "completion_rate": 1.0,
       "p50_ttft_ms": 1191,
       "tokens_per_second": null,
-      "samples": 31,
+      "samples": 41,
       "throughput_samples": 0
     },
     {
       "provider": "baseten",
-      "completion_rate": 0.9615,
-      "p50_ttft_ms": 1193,
-      "tokens_per_second": 159.2,
-      "samples": 102,
+      "completion_rate": 0.9429,
+      "p50_ttft_ms": 1210,
+      "tokens_per_second": 178.71,
+      "samples": 101,
       "throughput_samples": 21
     },
     {
-      "provider": "digitalocean",
-      "completion_rate": 0.972,
-      "p50_ttft_ms": 1195,
-      "tokens_per_second": 46.34,
-      "samples": 107,
-      "throughput_samples": 19
-    },
-    {
-      "provider": "openai",
-      "completion_rate": 0.9754,
-      "p50_ttft_ms": 1246,
-      "tokens_per_second": 67.95,
-      "samples": 122,
-      "throughput_samples": 1
-    },
-    {
-      "provider": "nscale",
-      "completion_rate": 1.0,
-      "p50_ttft_ms": 1248,
-      "tokens_per_second": 239.75,
-      "samples": 120,
-      "throughput_samples": 10
-    },
-    {
-      "provider": "relace",
-      "completion_rate": 0.9833,
-      "p50_ttft_ms": 1249,
-      "tokens_per_second": 138.27,
-      "samples": 60,
-      "throughput_samples": 10
-    },
-    {
-      "provider": "siliconflow",
-      "completion_rate": 0.972,
-      "p50_ttft_ms": 1263,
-      "tokens_per_second": 68.65,
-      "samples": 107,
-      "throughput_samples": 17
-    },
-    {
-      "provider": "abliteration",
-      "completion_rate": 1.0,
-      "p50_ttft_ms": 1273,
-      "tokens_per_second": 259.39,
-      "samples": 120,
-      "throughput_samples": 10
-    },
-    {
-      "provider": "wandb",
-      "completion_rate": 1.0,
-      "p50_ttft_ms": 1305,
-      "tokens_per_second": 198.43,
-      "samples": 103,
-      "throughput_samples": 28
-    },
-    {
-      "provider": "minimax",
-      "completion_rate": 0.9587,
-      "p50_ttft_ms": 1311,
-      "tokens_per_second": 120.54,
-      "samples": 117,
-      "throughput_samples": 10
-    },
-    {
-      "provider": "io-net",
-      "completion_rate": 0.9121,
-      "p50_ttft_ms": 1315,
-      "tokens_per_second": 104.91,
-      "samples": 90,
-      "throughput_samples": 20
-    },
-    {
-      "provider": "confidential-ai",
-      "completion_rate": 1.0,
-      "p50_ttft_ms": 1342,
-      "tokens_per_second": 215.04,
-      "samples": 30,
-      "throughput_samples": 10
-    },
-    {
-      "provider": "mancer",
-      "completion_rate": 1.0,
-      "p50_ttft_ms": 1364,
-      "tokens_per_second": 193.91,
-      "samples": 119,
-      "throughput_samples": 9
-    },
-    {
       "provider": "venice",
-      "completion_rate": 0.9919,
-      "p50_ttft_ms": 1400,
-      "tokens_per_second": 154.5,
-      "samples": 123,
+      "completion_rate": 1.0,
+      "p50_ttft_ms": 1220,
+      "tokens_per_second": 160.13,
+      "samples": 122,
       "throughput_samples": 6
-    },
-    {
-      "provider": "crusoe",
-      "completion_rate": 0.96,
-      "p50_ttft_ms": 1409,
-      "tokens_per_second": 220.4,
-      "samples": 96,
-      "throughput_samples": 30
-    },
-    {
-      "provider": "anthropic",
-      "completion_rate": 0.9619,
-      "p50_ttft_ms": 1417,
-      "tokens_per_second": 85.01,
-      "samples": 105,
-      "throughput_samples": 8
     },
     {
       "provider": "pearl",
       "completion_rate": 1.0,
-      "p50_ttft_ms": 1418,
-      "tokens_per_second": 208.67,
-      "samples": 111,
+      "p50_ttft_ms": 1254,
+      "tokens_per_second": 211.63,
+      "samples": 109,
       "throughput_samples": 19
     },
     {
-      "provider": "zai",
-      "completion_rate": 0.8624,
-      "p50_ttft_ms": 1424,
-      "tokens_per_second": 79.07,
-      "samples": 109,
-      "throughput_samples": 15
-    },
-    {
-      "provider": "alibaba",
+      "provider": "abliteration",
       "completion_rate": 1.0,
-      "p50_ttft_ms": 1443,
-      "tokens_per_second": 74.16,
-      "samples": 121,
-      "throughput_samples": 4
-    },
-    {
-      "provider": "engy",
-      "completion_rate": 1.0,
-      "p50_ttft_ms": 1521,
-      "tokens_per_second": 129.91,
-      "samples": 90,
-      "throughput_samples": 40
-    },
-    {
-      "provider": "upstage",
-      "completion_rate": 1.0,
-      "p50_ttft_ms": 1532,
-      "tokens_per_second": 45.67,
-      "samples": 47,
+      "p50_ttft_ms": 1281,
+      "tokens_per_second": 281.97,
+      "samples": 119,
       "throughput_samples": 10
     },
     {
-      "provider": "lyber",
+      "provider": "wandb",
+      "completion_rate": 0.99,
+      "p50_ttft_ms": 1305,
+      "tokens_per_second": 192.48,
+      "samples": 99,
+      "throughput_samples": 28
+    },
+    {
+      "provider": "openai",
+      "completion_rate": 0.9917,
+      "p50_ttft_ms": 1329,
+      "tokens_per_second": 67.95,
+      "samples": 121,
+      "throughput_samples": 1
+    },
+    {
+      "provider": "io-net",
+      "completion_rate": 0.9121,
+      "p50_ttft_ms": 1350,
+      "tokens_per_second": 118.07,
+      "samples": 90,
+      "throughput_samples": 18
+    },
+    {
+      "provider": "crusoe",
+      "completion_rate": 0.9592,
+      "p50_ttft_ms": 1384,
+      "tokens_per_second": 220.64,
+      "samples": 94,
+      "throughput_samples": 30
+    },
+    {
+      "provider": "minimax",
+      "completion_rate": 0.9576,
+      "p50_ttft_ms": 1409,
+      "tokens_per_second": 113.61,
+      "samples": 114,
+      "throughput_samples": 11
+    },
+    {
+      "provider": "anthropic",
       "completion_rate": 1.0,
-      "p50_ttft_ms": 1589,
-      "tokens_per_second": 255.38,
-      "samples": 122,
-      "throughput_samples": 7
+      "p50_ttft_ms": 1417,
+      "tokens_per_second": 87.37,
+      "samples": 109,
+      "throughput_samples": 8
+    },
+    {
+      "provider": "mancer",
+      "completion_rate": 1.0,
+      "p50_ttft_ms": 1423,
+      "tokens_per_second": 186.39,
+      "samples": 116,
+      "throughput_samples": 10
     },
     {
       "provider": "aion-labs",
       "completion_rate": 1.0,
-      "p50_ttft_ms": 1594,
-      "tokens_per_second": 78.74,
-      "samples": 121,
+      "p50_ttft_ms": 1445,
+      "tokens_per_second": 78.06,
+      "samples": 118,
       "throughput_samples": 10
+    },
+    {
+      "provider": "zai",
+      "completion_rate": 0.8889,
+      "p50_ttft_ms": 1475,
+      "tokens_per_second": 114.88,
+      "samples": 108,
+      "throughput_samples": 16
+    },
+    {
+      "provider": "upstage",
+      "completion_rate": 1.0,
+      "p50_ttft_ms": 1502,
+      "tokens_per_second": 46.42,
+      "samples": 63,
+      "throughput_samples": 10
+    },
+    {
+      "provider": "relace",
+      "completion_rate": 0.9714,
+      "p50_ttft_ms": 1535,
+      "tokens_per_second": 128.51,
+      "samples": 70,
+      "throughput_samples": 10
+    },
+    {
+      "provider": "engy",
+      "completion_rate": 1.0,
+      "p50_ttft_ms": 1543,
+      "tokens_per_second": 88.56,
+      "samples": 88,
+      "throughput_samples": 40
+    },
+    {
+      "provider": "grok",
+      "completion_rate": 0.885,
+      "p50_ttft_ms": 1579,
+      "tokens_per_second": 130.25,
+      "samples": 113,
+      "throughput_samples": 10
+    },
+    {
+      "provider": "alibaba",
+      "completion_rate": 0.9833,
+      "p50_ttft_ms": 1580,
+      "tokens_per_second": 69.57,
+      "samples": 120,
+      "throughput_samples": 4
     },
     {
       "provider": "meta",
       "completion_rate": 1.0,
       "p50_ttft_ms": 1617,
-      "tokens_per_second": 134.89,
-      "samples": 110,
+      "tokens_per_second": 133.95,
+      "samples": 117,
       "throughput_samples": 10
-    },
-    {
-      "provider": "grok",
-      "completion_rate": 0.9189,
-      "p50_ttft_ms": 1627,
-      "tokens_per_second": 121.26,
-      "samples": 111,
-      "throughput_samples": 10
-    },
-    {
-      "provider": "sambanova",
-      "completion_rate": 0.9667,
-      "p50_ttft_ms": 1649,
-      "tokens_per_second": 170.04,
-      "samples": 60,
-      "throughput_samples": 9
-    },
-    {
-      "provider": "kimi",
-      "completion_rate": 0.9505,
-      "p50_ttft_ms": 1665,
-      "tokens_per_second": 37.25,
-      "samples": 99,
-      "throughput_samples": 29
     },
     {
       "provider": "azure",
-      "completion_rate": 0.8846,
-      "p50_ttft_ms": 1671,
-      "tokens_per_second": 142.87,
-      "samples": 102,
+      "completion_rate": 0.8857,
+      "p50_ttft_ms": 1636,
+      "tokens_per_second": 146.81,
+      "samples": 103,
       "throughput_samples": 16
     },
     {
-      "provider": "maple",
-      "completion_rate": 0.886,
-      "p50_ttft_ms": 1695,
-      "tokens_per_second": 159.14,
-      "samples": 114,
+      "provider": "confidential-ai",
+      "completion_rate": 1.0,
+      "p50_ttft_ms": 1641,
+      "tokens_per_second": 216.08,
+      "samples": 30,
       "throughput_samples": 10
     },
     {
       "provider": "novita",
-      "completion_rate": 0.9554,
+      "completion_rate": 0.9558,
+      "p50_ttft_ms": 1650,
+      "tokens_per_second": 70.5,
+      "samples": 113,
+      "throughput_samples": 12
+    },
+    {
+      "provider": "sambanova",
+      "completion_rate": 0.9667,
+      "p50_ttft_ms": 1714,
+      "tokens_per_second": 222.32,
+      "samples": 60,
+      "throughput_samples": 9
+    },
+    {
+      "provider": "maple",
+      "completion_rate": 0.9009,
       "p50_ttft_ms": 1771,
-      "tokens_per_second": 78.64,
-      "samples": 110,
-      "throughput_samples": 14
-    },
-    {
-      "provider": "cloudflare-workers-ai",
-      "completion_rate": 0.9322,
-      "p50_ttft_ms": 1798,
-      "tokens_per_second": 159.78,
-      "samples": 116,
-      "throughput_samples": 10
-    },
-    {
-      "provider": "atlas-cloud",
-      "completion_rate": 0.9663,
-      "p50_ttft_ms": 1810,
-      "tokens_per_second": 90.0,
-      "samples": 89,
-      "throughput_samples": 20
-    },
-    {
-      "provider": "google-vertex",
-      "completion_rate": 0.9417,
-      "p50_ttft_ms": 1931,
-      "tokens_per_second": 70.52,
-      "samples": 120,
+      "tokens_per_second": 162.2,
+      "samples": 111,
       "throughput_samples": 11
     },
     {
       "provider": "byteplus",
       "completion_rate": 1.0,
-      "p50_ttft_ms": 1933,
-      "tokens_per_second": 46.56,
-      "samples": 121,
+      "p50_ttft_ms": 1779,
+      "tokens_per_second": 49.61,
+      "samples": 119,
       "throughput_samples": 9
     },
     {
-      "provider": "xiaomi",
-      "completion_rate": 0.9333,
-      "p50_ttft_ms": 1999,
-      "tokens_per_second": 110.59,
-      "samples": 115,
+      "provider": "kimi",
+      "completion_rate": 0.9588,
+      "p50_ttft_ms": 1795,
+      "tokens_per_second": 39.64,
+      "samples": 96,
+      "throughput_samples": 30
+    },
+    {
+      "provider": "atlas-cloud",
+      "completion_rate": 0.9432,
+      "p50_ttft_ms": 1824,
+      "tokens_per_second": 79.78,
+      "samples": 88,
+      "throughput_samples": 20
+    },
+    {
+      "provider": "google-vertex",
+      "completion_rate": 0.9412,
+      "p50_ttft_ms": 1956,
+      "tokens_per_second": 65.66,
+      "samples": 119,
       "throughput_samples": 10
     },
     {
-      "provider": "thinkingmachines",
-      "completion_rate": 1.0,
-      "p50_ttft_ms": 2054,
-      "tokens_per_second": 121.88,
-      "samples": 90,
+      "provider": "cloudflare-workers-ai",
+      "completion_rate": 0.8879,
+      "p50_ttft_ms": 2006,
+      "tokens_per_second": 136.71,
+      "samples": 109,
+      "throughput_samples": 11
+    },
+    {
+      "provider": "xiaomi",
+      "completion_rate": 0.9664,
+      "p50_ttft_ms": 2035,
+      "tokens_per_second": 110.59,
+      "samples": 118,
       "throughput_samples": 10
     },
     {
       "provider": "databricks",
-      "completion_rate": 0.9917,
-      "p50_ttft_ms": 2096,
-      "tokens_per_second": 155.67,
-      "samples": 120,
+      "completion_rate": 0.9915,
+      "p50_ttft_ms": 2066,
+      "tokens_per_second": 156.99,
+      "samples": 117,
       "throughput_samples": 10
+    },
+    {
+      "provider": "lyber",
+      "completion_rate": 0.9915,
+      "p50_ttft_ms": 2130,
+      "tokens_per_second": 234.56,
+      "samples": 118,
+      "throughput_samples": 9
     },
     {
       "provider": "stepfun",
       "completion_rate": 1.0,
-      "p50_ttft_ms": 2218,
-      "tokens_per_second": 169.2,
-      "samples": 96,
+      "p50_ttft_ms": 2242,
+      "tokens_per_second": 171.98,
+      "samples": 94,
       "throughput_samples": 10
-    },
-    {
-      "provider": "tencent",
-      "completion_rate": 0.9608,
-      "p50_ttft_ms": 2234,
-      "tokens_per_second": 95.5,
-      "samples": 102,
-      "throughput_samples": 25
     },
     {
       "provider": "streamlake",
       "completion_rate": 1.0,
       "p50_ttft_ms": 2268,
       "tokens_per_second": 76.23,
-      "samples": 101,
+      "samples": 99,
       "throughput_samples": 25
+    },
+    {
+      "provider": "tencent",
+      "completion_rate": 0.9604,
+      "p50_ttft_ms": 2268,
+      "tokens_per_second": 87.57,
+      "samples": 101,
+      "throughput_samples": 24
     },
     {
       "provider": "arcee",
@@ -577,86 +577,94 @@
       "p50_ttft_ms": 2285,
       "tokens_per_second": 142.7,
       "samples": 98,
-      "throughput_samples": 32
-    },
-    {
-      "provider": "google-ai-studio",
-      "completion_rate": 0.9913,
-      "p50_ttft_ms": 2306,
-      "tokens_per_second": 77.42,
-      "samples": 115,
-      "throughput_samples": 4
+      "throughput_samples": 30
     },
     {
       "provider": "phala",
-      "completion_rate": 0.8667,
-      "p50_ttft_ms": 2546,
+      "completion_rate": 0.6897,
+      "p50_ttft_ms": 2306,
       "tokens_per_second": 39.82,
-      "samples": 60,
-      "throughput_samples": 18
+      "samples": 58,
+      "throughput_samples": 19
+    },
+    {
+      "provider": "thinkingmachines",
+      "completion_rate": 1.0,
+      "p50_ttft_ms": 2334,
+      "tokens_per_second": 119.76,
+      "samples": 90,
+      "throughput_samples": 10
+    },
+    {
+      "provider": "google-ai-studio",
+      "completion_rate": 0.9823,
+      "p50_ttft_ms": 2481,
+      "tokens_per_second": 80.81,
+      "samples": 113,
+      "throughput_samples": 4
     },
     {
       "provider": "zero-g",
-      "completion_rate": 0.9831,
-      "p50_ttft_ms": 2563,
-      "tokens_per_second": 84.57,
-      "samples": 118,
+      "completion_rate": 0.9744,
+      "p50_ttft_ms": 2665,
+      "tokens_per_second": 85.96,
+      "samples": 117,
       "throughput_samples": 10
     },
     {
       "provider": "gmi",
       "completion_rate": 1.0,
-      "p50_ttft_ms": 2728,
-      "tokens_per_second": 78.29,
-      "samples": 110,
+      "p50_ttft_ms": 2857,
+      "tokens_per_second": 77.42,
+      "samples": 108,
       "throughput_samples": 20
     },
     {
       "provider": "coralbricks",
-      "completion_rate": 0.9833,
-      "p50_ttft_ms": 3550,
-      "tokens_per_second": 58.08,
-      "samples": 120,
+      "completion_rate": 0.9916,
+      "p50_ttft_ms": 3565,
+      "tokens_per_second": 54.01,
+      "samples": 119,
       "throughput_samples": 10
     },
     {
       "provider": "featherless",
-      "completion_rate": 0.8333,
+      "completion_rate": 0.8305,
       "p50_ttft_ms": 3869,
-      "tokens_per_second": 204.15,
-      "samples": 120,
+      "tokens_per_second": 203.66,
+      "samples": 118,
       "throughput_samples": 7
     },
     {
       "provider": "abliterate",
-      "completion_rate": 0.9358,
-      "p50_ttft_ms": 3977,
+      "completion_rate": 0.9352,
+      "p50_ttft_ms": 4299,
       "tokens_per_second": 11.91,
-      "samples": 106,
+      "samples": 108,
       "throughput_samples": 5
     },
     {
       "provider": "chutes",
-      "completion_rate": 0.4034,
-      "p50_ttft_ms": 8254,
-      "tokens_per_second": 19.38,
-      "samples": 119,
+      "completion_rate": 0.5345,
+      "p50_ttft_ms": 8153,
+      "tokens_per_second": 22.7,
+      "samples": 116,
       "throughput_samples": 7
     },
     {
-      "provider": "cohere",
+      "provider": "doubleword",
       "completion_rate": 1.0,
-      "p50_ttft_ms": 735,
-      "tokens_per_second": 164.85,
-      "samples": 12,
-      "throughput_samples": 1
+      "p50_ttft_ms": 1171,
+      "tokens_per_second": 91.37,
+      "samples": 24,
+      "throughput_samples": 6
     },
     {
       "provider": "sakana",
-      "completion_rate": 0.6129,
-      "p50_ttft_ms": 5853,
+      "completion_rate": 0.5806,
+      "p50_ttft_ms": 5889,
       "tokens_per_second": null,
-      "samples": 19,
+      "samples": 18,
       "throughput_samples": 0
     },
     {
@@ -676,11 +684,35 @@
       "throughput_samples": 0
     },
     {
+      "provider": "elevenlabs",
+      "completion_rate": 1.0,
+      "p50_ttft_ms": null,
+      "tokens_per_second": null,
+      "samples": 6,
+      "throughput_samples": 0
+    },
+    {
       "provider": "jina",
       "completion_rate": 1.0,
       "p50_ttft_ms": null,
       "tokens_per_second": null,
       "samples": 22,
+      "throughput_samples": 0
+    },
+    {
+      "provider": "krea",
+      "completion_rate": 1.0,
+      "p50_ttft_ms": null,
+      "tokens_per_second": null,
+      "samples": 2,
+      "throughput_samples": 0
+    },
+    {
+      "provider": "recraft",
+      "completion_rate": 1.0,
+      "p50_ttft_ms": null,
+      "tokens_per_second": null,
+      "samples": 1,
       "throughput_samples": 0
     },
     {
@@ -697,6 +729,14 @@
       "p50_ttft_ms": null,
       "tokens_per_second": null,
       "samples": 48,
+      "throughput_samples": 0
+    },
+    {
+      "provider": "decart",
+      "completion_rate": 0.0,
+      "p50_ttft_ms": null,
+      "tokens_per_second": null,
+      "samples": 5,
       "throughput_samples": 0
     }
   ]
