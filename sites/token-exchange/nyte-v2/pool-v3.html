@@ -26,7 +26,7 @@
       <p id="price-status" role="status"></p>
       <div id="price-results" hidden>
         <figure id="price-chart" hidden>
-          <figcaption><span>USD / 1M uncached input tokens</span><span class="price-legend"><b>Pool clear</b><b>Grade index</b></span>
+          <figcaption><span>USD / 1M uncached input tokens</span><span class="price-legend"><b>Pool clear</b><b id="price-index-label">Grade index</b></span>
             <span class="price-ranges" role="group" aria-label="Chart time range">
               <button type="button" data-hours="1" aria-pressed="false">1h</button><button type="button" data-hours="6" aria-pressed="false">6h</button><button type="button" data-hours="24" aria-pressed="true">24h</button>
             </span>
@@ -43,7 +43,7 @@
         <button type="button" id="price-more" class="btn btn-secondary" hidden>Show older minutes</button>
         </details>
       </div>
-      <p class="price-note">Matched auctions only. Gaps have no clearing price; Instant and deadline purchases are excluded. The grade’s spot index is a benchmark, not a quote or a guarantee of future savings.</p>
+      <p class="price-note">Each match is compared with its grade’s spot index when the auction cleared. Gaps have no clearing price; Instant and deadline purchases are excluded. Historical savings are not a quote.</p>
       <a id="price-source" href="https://trustedrouter.com/v1/pool/prices?book=advanced">View the price data (JSON)</a>
     </div>
   </section>

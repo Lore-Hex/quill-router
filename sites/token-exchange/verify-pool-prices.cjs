@@ -22,7 +22,7 @@ assert.equal(new URL(base).hostname, '127.0.0.1', 'fixture test runs only on loc
           trade(6, 100000000, 100000000),
           ...Array.from({length: 1428}, (_, i) => i + 7).filter(n => n % 171 > 18).map(n =>
             trade(n, Math.round(44000000 + 10000000 * Math.sin(n / 23) + 3000000 * Math.cos(n / 7)), n < 460 ? 90000000 : 85000000))
-        ] : [];
+        ] : book === 'professional-open' ? [trade(1, 25000000, 20000000)] : [];
         return route.fulfill({json: {book, end_exclusive: new Date(end).toISOString(), window_minutes: 1440,
           price_unit: 'microdollars_per_billion_weighted_tokens', rounds_recorded: book === 'advanced' ? 1440 : book === 'efficient' ? 0 : 22, trades}});
       });
@@ -30,6 +30,8 @@ assert.equal(new URL(base).hostname, '127.0.0.1', 'fixture test runs only on loc
       const status = page.locator('#price-status');
       await status.filter({hasText: '75% below'}).waitFor();
       assert.match(await status.textContent(), /\$0\.25\/M input/);
+      assert.match(await status.textContent(), /75% below Advanced index · \$0\.75 less per 1M input/);
+      assert.equal(await page.locator('#price-index-label').innerText(), 'Advanced index');
       const graph = page.getByRole('slider', {name:'Inspect a matched auction minute'});
       assert.ok(await graph.isVisible());
       const box = await graph.boundingBox();
@@ -41,7 +43,7 @@ assert.equal(new URL(base).hostname, '127.0.0.1', 'fixture test runs only on loc
       assert.ok((await graph.locator('text').allTextContents()).some(t => t.endsWith('UTC')));
       await graph.focus();
       await graph.press('ArrowLeft');
-      assert.match(await page.locator('#price-readout').innerText(), /25% above/);
+      assert.match(await page.locator('#price-readout').innerText(), /25% above Advanced index · \$0\.25 more per 1M input/);
       await graph.press('ArrowLeft');
       assert.match(await page.locator('#price-readout').innerText(), /No index published/);
       await graph.press('End');
@@ -57,10 +59,14 @@ assert.equal(new URL(base).hostname, '127.0.0.1', 'fixture test runs only on loc
       assert.equal(await data.count(), 8);
       assert.match(await data.nth(1).innerText(), /25% above/);
       assert.match(await data.nth(2).innerText(), /No index/);
-      assert.match(await data.nth(3).innerText(), /At index/);
+      assert.match(await data.nth(3).innerText(), /At Advanced index · \$0\.00 difference/);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
       await page.getByRole('button', {name:'Show older minutes'}).click();
       assert.equal(await data.count(), 32);
+      await page.getByLabel('Auction book').selectOption('professional-open');
+      await status.filter({hasText:'25% above Professional index · $0.05 more per 1M input'}).waitFor();
+      assert.equal(await page.locator('#price-index-label').innerText(), 'Professional index');
+      assert.match(await page.locator('#price-readout').innerText(), /Professional index \$0\.20/);
       for (const [book, message] of [['advanced-open', 'No matches in 22'], ['efficient', 'No scheduled rounds'], ['efficient-open', 'temporarily unavailable']]) {
         await page.getByLabel('Auction book').selectOption(book);
         await status.filter({hasText: message}).waitFor();

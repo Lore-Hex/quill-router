@@ -11,6 +11,7 @@
   endpoint.search = '';
   const chart = document.getElementById('price-chart');
   const svg = chart.querySelector('svg');
+  const indexLabel = document.getElementById('price-index-label');
   const dollars = new Intl.NumberFormat('en-US', {
     style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 8
   });
@@ -21,10 +22,11 @@
   const rate = p => dollars.format(p / 100000000);
   function difference(price, index) {
     if (index === null) return 'No index';
-    if (price === index) return 'At index';
+    if (price === index) return 'At ' + indexLabel.textContent + ' · $0.00 difference';
     const pct = Math.abs(price - index) * 100 / index;
     const amount = pct < 0.1 ? '<0.1%' : price < index && pct > 99.9 ? '>99.9%' : decimals.format(pct) + '%';
-    return amount + (price < index ? ' below' : ' above');
+    return amount + (price < index ? ' below ' : ' above ') + indexLabel.textContent +
+      ' · ' + rate(Math.abs(index - price)) + (price < index ? ' less' : ' more') + ' per 1M input';
   }
   function node(tag, attrs) {
     const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
@@ -88,7 +90,7 @@
       cursor.setAttribute('visibility', at !== undefined ? 'visible' : 'hidden');
       const message = !t ? (gap !== undefined ? minute(gap) + ' UTC · No published clearing price.' : 'No published match in this window.') :
         minute(t.at) + ' UTC · Pool ' + rate(t.price) + (t.index === null ? ' · No index published' :
-          ' · Index ' + rate(t.index) + ' · ' + difference(t.price, t.index));
+          ' · ' + indexLabel.textContent + ' ' + rate(t.index) + ' · ' + difference(t.price, t.index));
       readout.textContent = message;
       if (at !== undefined) {
         cursor.setAttribute('x1', x(at)); cursor.setAttribute('x2', x(at));
@@ -138,7 +140,7 @@
       comparison.textContent = difference(t.price, t.index);
       if (t.index !== null) {
         const benchmark = document.createElement('small');
-        benchmark.textContent = rate(t.index) + ' index';
+        benchmark.textContent = indexLabel.textContent + ': ' + rate(t.index);
         comparison.append(benchmark);
       }
       fragment.append(tr);
@@ -176,6 +178,8 @@
           !data.trades.every(t => positive(t.price) && (t.index === null || positive(t.index)) &&
             Date.parse(t.at) >= end - 86400000 && Date.parse(t.at) < end)) throw new Error('Invalid tape');
       trades = data.trades;
+      const grade = selected.split('-')[0];
+      indexLabel.textContent = grade[0].toUpperCase() + grade.slice(1) + ' index';
       results.hidden = !trades.length;
       const windowEnd = '24 hours ending ' + minute(end) + ' UTC.';
       if (trades.length) {
@@ -185,7 +189,7 @@
         const unit = document.createElement('span');
         unit.textContent = '/M input';
         const compare = document.createElement('b');
-        compare.textContent = last.index === null ? 'No index published' : last.price === last.index ? 'At index' : difference(last.price, last.index) + ' index';
+        compare.textContent = last.index === null ? 'No index published' : difference(last.price, last.index);
         const stamp = document.createElement('small');
         stamp.textContent = 'Latest match ' + minute(last.at) + ' UTC · ' + trades.length + ' of ' +
           data.rounds_recorded + ' recorded rounds matched · ' + windowEnd;
