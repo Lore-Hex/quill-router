@@ -5,14 +5,24 @@
   "use strict";
   // Search equivalence only. Never use this to select or rewrite an API model ID.
   const compact = value => String(value).normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+  // Words are runs of letters or of digits, so "kimi-k2.6" is kimi, k, 2, 6.
+  const words = value => String(value).normalize("NFKC").toLowerCase().match(/\p{L}+|\p{N}+/gu) || [];
   window.TRModelSearch = {
     matchesModel(model, query) {
       return this.matches([model.name, model.id, model.search_aliases].join(" "), query);
     },
+    // Each search term must start at the beginning of a word: "df" no longer finds "Cloudflare".
+    // A term may run across words, so "glm53" still finds "GLM 5.3" and "zai" finds "z.ai".
     matches(text, query) {
-      const haystack = compact(text);
-      return String(query).trim().split(/\s+/).map(compact).filter(Boolean)
-        .every(term => haystack.includes(term));
+      const parts = words(text);
+      const joined = parts.join("");
+      const starts = new Set();
+      let at = 0;
+      for (const part of parts) { starts.add(at); at += part.length; }
+      return String(query).trim().split(/\s+/).map(compact).filter(Boolean).every((term) => {
+        for (let i = joined.indexOf(term); i !== -1; i = joined.indexOf(term, i + 1)) if (starts.has(i)) return true;
+        return false;
+      });
     },
   };
   const $ = (selector, root = document) => root.querySelector(selector);
@@ -74,7 +84,8 @@
     narrow.addEventListener("change", setHint);
   }
   // The shortcut hint reads ⌘K in the markup; elsewhere than Apple platforms the key is Ctrl.
-  if (!/Mac|iPhone|iPad/.test(navigator.userAgentData?.platform || navigator.platform || "")) {
+  // Chrome reports "macOS", Safari and Firefox "MacIntel": match either case.
+  if (!/mac|iphone|ipad/i.test(navigator.userAgentData?.platform || navigator.platform || "")) {
     $$("kbd").forEach((kbd) => { if (kbd.textContent.trim() === "⌘K") kbd.textContent = "Ctrl K"; });
   }
   document.addEventListener("keydown", (event) => {

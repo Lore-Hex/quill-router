@@ -78,6 +78,15 @@ def callable_catalog_counts() -> tuple[int, int]:
     return payload.callable_counts if payload is not None else (0, 0)
 
 
+def callable_catalog_flags() -> dict[str, tuple[bool, bool]]:
+    """Model ID to (usable with credits, usable with the customer's own key).
+
+    Empty when the catalog cannot be read; /models then lists every model rather than failing.
+    """
+    payload = _catalog_for_copy()
+    return payload.callable_flags if payload is not None else {}
+
+
 def public_catalog_claim() -> str:
     """Count callable IDs accepted in the API's model field, rounded down."""
     _, listed = callable_catalog_counts()

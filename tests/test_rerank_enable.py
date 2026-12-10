@@ -68,7 +68,8 @@ def test_voyage_origin_public_output(client, monkeypatch):
     embeddings = {model.id for model in MODELS.values()
                   if model.id.startswith("voyage/") and model.supports_embeddings}
     assert embeddings
-    paths = ["/v1/models", "/v1/models/count", "/v1/embeddings/models", "/models",
+    # /models is checked below: its Origin column shows the maker's country.
+    paths = ["/v1/models", "/v1/models/count", "/v1/embeddings/models",
              "/v1/models?provider[jurisdiction]=us"]
     paths += [f"/models/{model_id}" for model_id in sorted(embeddings)]
     pairs = [(MODELS[endpoint.model_id], endpoint) for endpoint in MODEL_ENDPOINTS.values()
@@ -91,6 +92,12 @@ def test_voyage_origin_public_output(client, monkeypatch):
         before_pages, before_region, before_policy = observe()
     after_pages, after_region, after_policy = observe()
     assert after_pages == before_pages
+    from bs4 import BeautifulSoup
+
+    listing = BeautifulSoup(client.get("/models").text, "html.parser")
+    voyage_rows = listing.select('[data-model-card][data-model-id^="voyage/"]')
+    assert voyage_rows
+    assert {row["data-origin"] for row in voyage_rows} == {"us"}
     voyage_lab = next(row for row in after_region["labs"] if row["lab_name"] == "Voyage AI")
     public_voyage = {model.id for model in MODELS.values()
                      if model.provider == "voyage" and (model.supports_embeddings or model.supports_rerank)}

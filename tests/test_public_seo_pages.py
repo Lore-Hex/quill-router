@@ -683,15 +683,18 @@ def test_public_structured_data_covers_lists_datasets_and_faqs(client: TestClien
     models_payload = _json_ld(models.text)
     models_types = {item["@type"] for item in models_payload["@graph"]}
     assert {"BreadcrumbList", "ItemList"}.issubset(models_types)
-    assert 'href="/models?filter=open"' in models.text
-    assert 'href="/models?filter=us"' in models.text
-    assert 'href="/models?filter=eu"' in models.text
-    assert "open weights" in models.text
-    assert "US providers" in models.text
-    assert "EU-focused" in models.text
+    for kind in ("text", "image", "video", "speech", "transcription", "embeddings"):
+        assert f'href="/models?makes={kind}"' in models.text
+    assert "Open weights" in models.text
+    # Old ?filter=open links turn on the Open weights filter, which hides closed models such as Zeus.
     open_models = client.get("/models?filter=open")
     assert open_models.status_code == 200
-    assert "TrustedRouter Zeus 1.0" not in open_models.text
+    from bs4 import BeautifulSoup
+
+    open_page = BeautifulSoup(open_models.text, "html.parser")
+    assert open_page.select_one("input[data-open-weights-filter][checked]")
+    zeus = open_page.select_one('[data-model-card][data-model-id="trustedrouter/zeus-1.0"]')
+    assert zeus is not None and zeus["data-open-weights"] == "false"
 
     leaderboard = client.get("/leaderboard")
     assert leaderboard.status_code == 200
