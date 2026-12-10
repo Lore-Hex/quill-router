@@ -4181,6 +4181,204 @@ def test_pg_desk_replay_resting_order_with_instant_true_runs_solo_round_and_ends
         service.close()
 
 
+def test_pg_desk_marks_instant_orders_and_releases_one_another_calls_step_ended(
+    pg_dsn: str,
+    scratch_schema: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The desk places an Instant order with its mark and an ordinary one
+    without. Instant order "first" rests because its own step failed. Instant
+    order "second" is read open by its call, but before that call's step runs,
+    the step of "first" runs (a retry, say) and matches both: "first" outbids it
+    for the one slot, and "second" is ended unmatched. The step of "second" then
+    finds it ended (ran is false); the desk applies its release all the same."""
+    index_level = 133_000_000
+    monkeypatch.setattr(service_mod.AuctionService, "index_level", lambda _self, _g: index_level)
+    store = InMemoryStore()
+    buyer_user = store.ensure_user("u-mark-buyer", "mark-buyer@example.com")
+    buyer_ws = store.create_workspace(str(buyer_user.id), "mark-buyer-ws", trial_credit_microdollars=0)
+    buyer_id = str(buyer_ws.id)
+    assert store.credit_workspace_once(buyer_id, 50_000_000, "seed-mark-buyer") is True
+    seller_user = store.ensure_user("u-mark-seller", "mark-seller@example.com")
+    seller_ws = store.create_workspace(str(seller_user.id), "mark-seller-ws", trial_credit_microdollars=0)
+    cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_url=pg_dsn,
+        auction_database_schema=scratch_schema,
+        auction_grades="advanced",
+        auction_fee_bps=550,
+    )
+    service = build_auction_service(cfg, store=store)
+    try:
+        service.apply_schema()
+        assert service.tick(budget_seconds=40.0).error_count == 0
+        service.book.place_offer(
+            offer_id="off-mark",
+            grade="advanced",
+            owner=str(seller_ws.id),
+            provider="tinfoil",
+            model="m/mark",
+            limit_price=pricing.price_at(index_level, 5_000),
+            max_concurrency=1,
+        )
+        service.book.resume_offer("off-mark")
+        desk = desk_for(service)
+        real_fill_instant = service.book.fill_instant
+
+        def _register(order_id: str, *, instant: bool, limit_bps: int) -> Order:
+            return desk.register_order(
+                order_id=order_id,
+                batch_id=f"batch-{order_id}",
+                owner=buyer_id,
+                api_key_hash="k-mark",
+                grade="advanced",
+                limit_bps=limit_bps,
+                lifetime_seconds=60,
+                on_deadline=OnDeadline.SPOT,
+                requests=[(1_000, 100)],
+                instant=instant,
+            ).order
+
+        plain = _register("plain", instant=False, limit_bps=6_000)
+        assert plain.state.status is OrderStatus.NEW
+
+        def _fail(order_id: str, **_kwargs: Any) -> Any:
+            raise ConflictError(f"order {order_id!r} timed out waiting for a lock")
+
+        monkeypatch.setattr(service.book, "fill_instant", _fail)
+        first = _register("first", instant=True, limit_bps=10_000)
+        assert first.state.status is OrderStatus.NEW
+
+        def _first_step_runs_before(order_id: str, **kwargs: Any) -> Any:
+            assert order_id == "second"
+            retried = real_fill_instant("first", **kwargs)
+            assert [o.order_id for o in retried.others] == ["second"]
+            return real_fill_instant(order_id, **kwargs)
+
+        monkeypatch.setattr(service.book, "fill_instant", _first_step_runs_before)
+        second = _register("second", instant=True, limit_bps=9_000)
+        assert second.state == OrderState(OrderStatus.EXPIRED, 1, 0, 0, 0)
+        outbox = service.book.list_order_outbox("second")
+        assert [row.kind for row in outbox] == [OutboxKind.HOLD, OutboxKind.RELEASE]
+        assert all(row.applied_at is not None for row in outbox)
+
+        with psycopg.connect(pg_dsn, options=f"-c search_path={scratch_schema}") as conn:
+            marks = dict(
+                conn.execute("SELECT order_id, instant FROM auction_orders").fetchall()
+            )
+        assert marks == {"plain": False, "first": True, "second": True}
+        ended_first = service.book.get_order("first")
+        assert ended_first is not None and ended_first.state.status is OrderStatus.EXPIRED
+        assert [g.offer_id for g in service.book.list_order_grants("first")] == ["off-mark"]
+    finally:
+        service.close()
+
+
+def test_pg_desk_releases_an_instant_order_another_step_ended_right_after_its_hold(
+    pg_dsn: str,
+    scratch_schema: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Instant order "first" rests because its own step failed. Right after the
+    desk applies the hold of Instant order "second", and before it reads the
+    order again, the step of "first" runs and matches both: "first" takes the
+    one slot, and "second" is ended unmatched. The desk's read finds "second"
+    ended, so it runs no step for it, but applies its release at once."""
+    index_level = 133_000_000
+    monkeypatch.setattr(service_mod.AuctionService, "index_level", lambda _self, _g: index_level)
+    store = InMemoryStore()
+    buyer_user = store.ensure_user("u-gap-buyer", "gap-buyer@example.com")
+    buyer_ws = store.create_workspace(str(buyer_user.id), "gap-buyer-ws", trial_credit_microdollars=0)
+    buyer_id = str(buyer_ws.id)
+    assert store.credit_workspace_once(buyer_id, 50_000_000, "seed-gap-buyer") is True
+    seller_user = store.ensure_user("u-gap-seller", "gap-seller@example.com")
+    seller_ws = store.create_workspace(str(seller_user.id), "gap-seller-ws", trial_credit_microdollars=0)
+    cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_url=pg_dsn,
+        auction_database_schema=scratch_schema,
+        auction_grades="advanced",
+        auction_fee_bps=550,
+    )
+    service = build_auction_service(cfg, store=store)
+    try:
+        service.apply_schema()
+        assert service.tick(budget_seconds=40.0).error_count == 0
+        service.book.place_offer(
+            offer_id="off-gap",
+            grade="advanced",
+            owner=str(seller_ws.id),
+            provider="tinfoil",
+            model="m/gap",
+            limit_price=pricing.price_at(index_level, 5_000),
+            max_concurrency=1,
+        )
+        service.book.resume_offer("off-gap")
+        real_desk = desk_for(service)
+        real_fill_instant = service.book.fill_instant
+        applied: list[str] = []
+
+        def _apply(order_id: str) -> object:
+            applied.append(order_id)
+            result = real_desk._apply_ledger(order_id)
+            if applied == ["first", "second"]:
+                retried = real_fill_instant("first", index_level=index_level)
+                assert [o.order_id for o in retried.others] == ["second"]
+            return result
+
+        desk = GatewayDesk(
+            book=service.book,
+            pool=service.book_pool,
+            apply_ledger=_apply,
+            index_level=service.index_level,
+            grades=service.grades,
+            fee_bps=service.fee_bps,
+        )
+
+        def _register(order_id: str, *, limit_bps: int) -> Order:
+            return desk.register_order(
+                order_id=order_id,
+                batch_id=f"batch-{order_id}",
+                owner=buyer_id,
+                api_key_hash="k-gap",
+                grade="advanced",
+                limit_bps=limit_bps,
+                lifetime_seconds=60,
+                on_deadline=OnDeadline.SPOT,
+                requests=[(1_000, 100)],
+                instant=True,
+            ).order
+
+        def _fail(order_id: str, **_kwargs: Any) -> Any:
+            raise ConflictError(f"order {order_id!r} timed out waiting for a lock")
+
+        monkeypatch.setattr(service.book, "fill_instant", _fail)
+        first = _register("first", limit_bps=10_000)
+        assert first.state.status is OrderStatus.NEW
+
+        steps: list[str] = []
+
+        def _no_step_for_second(order_id: str, **_kwargs: Any) -> Any:
+            steps.append(order_id)
+            raise AssertionError("the desk ran a step for an order already ended")
+
+        monkeypatch.setattr(service.book, "fill_instant", _no_step_for_second)
+        second = _register("second", limit_bps=9_000)
+        assert steps == []
+        assert second.state == OrderState(OrderStatus.EXPIRED, 1, 0, 0, 0)
+        assert applied == ["first", "second", "second"]
+        outbox = service.book.list_order_outbox("second")
+        assert [row.kind for row in outbox] == [OutboxKind.HOLD, OutboxKind.RELEASE]
+        assert all(row.applied_at is not None for row in outbox)
+        assert [g.offer_id for g in service.book.list_order_grants("first")] == ["off-gap"]
+    finally:
+        service.close()
+
+
 def test_pg_desk_instant_needs_spot_new_order_refused_and_cancel_replay_gets_no_solo_round(
     pg_dsn: str,
     scratch_schema: str,

@@ -288,19 +288,32 @@ listed under Integrity.
 A buyer who does not want to wait for the minute's round can ask for an instant
 match. The gateway sends `"instant": true` in `orders/register` with
 `lifetime_seconds` 60. After the order is placed and funded, the control plane
-runs a solo round (`book.fill_instant`, `clearing.clear_solo`) in the same call.
-If the order is still `pending_new`, nothing special runs. If the solo step
+runs its solo step (`book.fill_instant`, `clearing.clear_solo`) in the same call.
+The step matches the other Instant orders open in the grade too, each in a
+solo round of its own (below). If the order is still `pending_new`, nothing
+special runs. If the solo step
 fails, the desk logs one sanitized error line (`auction_desk.instant_failed`)
 and returns the open order as it is, so it lives out its lifetime like any
 order.
 
 Rules:
 
-- **Solo.** Only this order takes part, against the live offers of its grade
-  that have free capacity. No other buyer's order is changed (the floor
-  below reads them). If a
-  scheduled round already filled the order in part, the solo round works on the
-  remaining open quantity only. Offers are eligible and ranked as in a
+- **Solo, together.** Each Instant order trades in a solo round of its own,
+  against the live offers of its grade that have free capacity. One step
+  matches the caller's order and up to `INSTANT_GROUP_MAX` (256) other
+  Instant orders open in the grade, one after another: the highest limit
+  first (for a pegged order, its resolved limit), the earlier arrival
+  (`sequence`) at the same limit, each against the capacity the ones before
+  it left, each at its own limit and above its own floor. The other orders
+  are those open in the grade when the step's lock statement starts; one
+  that arrives later is left for a later step. A call whose order an earlier
+  step already matched finds it ended and returns it, without a step of its
+  own. Another Instant order joins only if it
+  is open, before its deadline, can be priced (a pegged order needs the index
+  level), and fits `max_round_total`; the others are left for their own
+  calls. No ordinary order is changed (the floor below reads them). If a
+  scheduled round already filled an order in part, its solo round works on
+  the remaining open quantity only. Offers are eligible and ranked as in a
   scheduled round: status `live`, free capacity above zero, pegged limits
   resolved against the grade index the same way, cheapest first then earlier
   arrival. The self-match rule and report are the same as in `clear`: if the
@@ -316,9 +329,13 @@ Rules:
 - **Floor.** A solo round trades only if the buyer's limit is at least
   `clearing.instant_floor`: `INSTANT_PREMIUM_BPS` (10%) above the higher of the
   cheapest usable offer and the best waiting bid, rounded up. The best waiting
-  bid (`book._best_waiting_bid`) is the highest limit among other accounts'
+  bid (`book._read_waiting_bids`) is the highest limit among other accounts'
   orders in the grade that are `new` or `partially_filled` with their deadline
-  ahead; a pegged order counts at its ceiling, the most it can pay. Below the
+  ahead, not Instant orders and not the orders of this step; a pegged order
+  counts at its ceiling, the most it can pay. An open Instant order is left
+  out because the next solo step in its grade, its own call's or another's,
+  matches it, so it does not wait for the minute's round (the Instant orders
+  a step leaves out are under "Limits"). Below the
   floor nothing trades and the order ends as when no offer is usable. An order
   at or above the floor outbids, by 10%, every other account's order that the
   read finds waiting in the grade; the read runs after the offers are locked
@@ -326,11 +343,31 @@ Rules:
   The buyer's own orders do not count. Without a floor, a buyer could raise an
   Instant order's limit a step at a time until it met the cheapest offer, and
   take capacity that waiting buyers would have won, below what they bid. The
-  read is one SELECT, without row locks, that the partial index
-  `auction_orders_open_by_grade_price` supports. It reads the grade's open
-  orders from the highest limit down until one is another account's with its
-  deadline ahead, so it reads past the buyer's own orders and any past their
-  deadline that a round has not expired yet, while the offers stay locked.
+  read is one statement, without row locks, so every order of the step is
+  held to the same snapshot of the book. It finds the best waiting bid and its
+  account and, only when that account placed one of the step's orders (a
+  subquery in a CASE branch that runs only then), the best bid of every other
+  account. Both parts use the partial index
+  `auction_orders_open_by_grade_price`, reading the grade's open orders from
+  the highest limit down, past the rows they leave out (Instant orders, the
+  step's own, those past their deadline that a round has not expired yet),
+  while the offers stay locked.
+- **The instant mark.** An order placed with `instant` true is marked
+  (`auction_orders.instant`); the floor leaves marked orders out and the step
+  finds the others to match through the partial index
+  `auction_orders_instant_open`. The column came after the table: a new book
+  gets it from the table's definition, and `book.apply_schema` adds it to an
+  older book before running the file, in a transaction of its own. Adding a
+  column takes an `ACCESS EXCLUSIVE` lock on the table, which stops readers
+  too, so that transaction waits at most two seconds for the lock (then fails,
+  changing nothing) and commits before the file builds the column's index,
+  which then stops writes to the table but not reads, like the file's other
+  indexes. Once the column exists, `apply_schema` takes no lock on the table
+  that stops its readers. Releases do not run the schema job, so the code can
+  be serving before the column exists. Until then (`book._has_instant_column`,
+  which asks the catalog until it sees the column, then never again) orders
+  are placed unmarked, the floor counts every open order, and each step
+  matches only its own order. A replay does not compare the mark.
 - **Spot only.** A new Instant order must choose `on_deadline` "spot": the
   desk refuses "cancel" with `RuleError` (422 `pool_rule_refused`, which the
   gateway passes to the buyer as a 400) before anything is placed or held.
@@ -357,7 +394,19 @@ Rules:
   and the whole order ends `expired` with the same end state, hold release,
   and `order_expired` event as a deadline expiry in a scheduled round. When
   the solo round leaves the order final, the desk applies its hold release at
-  once. The cases in which the solo step does not run are under "Limits".
+  once, whichever step ended it: that is the registering call handling its
+  own order. When another transaction expired the order after this call read
+  it open (another call's step, which matched it, or a round at its
+  deadline), `fill_instant` writes nothing and returns the order as it finds
+  it, with `ran` false and `ended_elsewhere`; the desk applies the release of
+  a final order all the same. So it does when its own read, right after
+  applying the hold, already finds the order ended, and then it calls no
+  step. An order whose own call ended without a step (its step failed, say)
+  and that another call's step ends later has its release applied by the
+  round job's ledger pass, like a replay of an order already final. An order
+  not open at `fill_instant`'s first read is locked alone, waiting for no
+  other order.
+  The cases in which the solo step does not run are under "Limits".
 - **Pause and verification.** Before calling `fill_instant`, the desk runs the
   same verification check (`require_verified`) as new-order placement and grant
   claims, so a replay with `"instant": true` cannot trade on an unverified,
@@ -376,16 +425,25 @@ Rules:
   writes a row in `auction_clears` and a `round_cleared` event only when volume
   trades; when nothing trades, neither is written. A solo round's
   `round_cleared` event carries `"solo": true` in its `detail` JSON, while a
-  scheduled round's event omits `"solo"`. It uses the existing tables; its
-  floor reads the open book through `auction_orders_open_by_grade_price`.
+  scheduled round's event omits `"solo"`. A step that matches several orders
+  writes one `auction_clears` row and one `round_cleared` event for each that
+  traded, each at a timestamp of its own: 1 microsecond apart, unless a
+  timestamp is already taken, when that round moves past the others.
+- **One statement per kind of row.** A step, like a scheduled round, writes
+  each kind of row with one statement whatever the number of orders and
+  fills: the grants, their events, the orders' new states, the offers'
+  in-flight counts, the round events, the expiries and their releases. The
+  rounds take one statement per attempt, and another only for those whose
+  timestamp was taken.
 
 **Locks.** A scheduled round locks its grade row `FOR NO KEY UPDATE NOWAIT`. A
 solo round reads `auction_grades.halted` without locking the row, and inserting
 into `auction_clears` takes only the foreign-key `FOR KEY SHARE` lock, which
-does not conflict with `FOR NO KEY UPDATE`. The solo round then locks its
-single row in `auction_orders` (`FOR NO KEY UPDATE`) and the grade's live rows
-in `auction_offers` in `offer_id` ascending order (`FOR NO KEY UPDATE`). That
-matches a scheduled round's lock order, so a solo round and a scheduled round
+does not conflict with `FOR NO KEY UPDATE`. The solo step then locks, in one
+statement, its order and the other Instant orders open in the grade in
+`order_id` ascending order (`FOR NO KEY UPDATE`), and then the grade's live
+rows in `auction_offers` in `offer_id` ascending order (`FOR NO KEY UPDATE`).
+That matches a scheduled round's lock order, so a solo round and a scheduled round
 wait briefly on shared rows, cannot deadlock, and cannot grant an offer's
 capacity twice. At the start of its transaction, `fill_instant` sets a
 transaction-local `lock_timeout` of 3 seconds (`INSTANT_LOCK_TIMEOUT_MS`, via
@@ -403,15 +461,17 @@ it).
 - A solo round that trades appears among the rounds in `auction_clears`, so
   tape views (`latest_rounds`, `list_rounds`, `daily_summary`) list and
   aggregate it alongside scheduled rounds.
-- Only one solo round runs at a time per grade because each locks the grade's
-  live offers.
+- Only one solo step runs at a time per grade because each locks the grade's
+  live offers and the Instant orders open in it. The calls queued behind it
+  usually find their orders already matched by it, and return them.
 - The hold and the solo round are two transactions, so the minute's round can
   land between them and fill the order, in part or whole, at the round's
   price. The solo step then works on what is left, and ends the order either
   way.
 - The solo step does not run in three cases, and the order then rests for its
-  60 seconds like an ordinary order (a round can match it, and a round expires
-  it at its deadline): the step failed (`auction_desk.instant_failed`, for
+  60 seconds like an ordinary order (a round can match it, the step of the
+  next Instant order in its grade can match it, and a round expires it at its
+  deadline): the step failed (`auction_desk.instant_failed`, for
   example on the lock wait limit); the book stopped being verified between the
   start of the registering call and the solo step
   (`auction_desk.instant_skipped`); or the order is still `pending_new`.
@@ -423,7 +483,7 @@ it).
 - If a solo round and a scheduled round read the same microsecond, the
   scheduled round fails for that minute (`auction_clears_one_per_round`) and
   runs on the next minute (a solo round colliding with an existing clear
-  timestamp steps forward by 1 microsecond).
+  timestamp steps forward to a free one).
 - A halt can return while a solo round that already read the grade commits,
   because a solo round does not lock `auction_grades`.
 - Nothing ties `instant` to a lifetime of 60 seconds except the gateway.
@@ -443,22 +503,46 @@ it).
   moment and a solo round's read can still be matched by that round, if
   capacity is left, but does not count toward the solo round's floor, so the
   solo round can take the capacity first at a lower price.
-- Instant orders are in the open book while they are being matched (from
-  their hold to the end of their solo step), so an Instant order counts as a
-  waiting bid for another one. Solo rounds of one grade wait for each other
-  on the offer locks: the one that runs first counts an Instant order queued
-  behind it (that order is still open), and the queued one reads the book
-  after the first has ended. Under load this raises the first order's floor,
-  and an order that misses runs at the ordinary price.
+- Until the schema job adds the instant column, Instant orders count as
+  waiting bids for one another, and each step matches only its own order:
+  under load the first of two Instant orders racing in a grade counts the
+  second, which is still open, and misses unless its limit clears 10% over
+  the second's. Orders placed before the column
+  existed stay unmarked.
+- A step matches at most `INSTANT_GROUP_MAX` other Instant orders, those with
+  the lowest `order_id`; the rest wait for the next step. Price priority holds
+  within a step's group only: an order left out by the cap can find the
+  capacity taken by lower limits inside it.
+- An Instant order that a step leaves out (past its deadline, a pegged order
+  with no index level, or larger than `max_round_total`) waits for its own
+  call. It does not count toward the floor either.
 - A pegged order counts at its ceiling, which can be above the limit its peg
   resolves to in a round, and it counts even when there is no index level to
   price it, when it cannot trade at all. Either way the floor is higher, not
   lower, than the bid the order could make.
-- The `instant` flag is not stored on the order, so replay comparison cannot
-  check it. Replaying an ordinary resting order (registered without `instant`)
-  with `"instant": true` runs a solo round and ends the order, unless the
-  order chose "cancel". The gateway never sends that because a batch's
-  instant flag is fixed when it is created.
+- Replay comparison does not check the instant mark. Replaying an ordinary
+  resting order (registered without `instant`) with `"instant": true` runs a
+  solo step for it and ends it, unless the order chose "cancel"; the order
+  stays unmarked, so no other step takes it up. The gateway never sends that
+  because a batch's instant flag is fixed when it is created.
+
+**Scale.** A scheduled round's cost grows with the orders it reads and the
+fills it writes, but not by a database round trip per fill: each kind of row
+is written with one statement. Pool Instant's ceiling is one solo step at a
+time per grade, since each step locks the grade's offers. A step matches the
+Instant orders open in its grade when its lock statement starts, up to
+`INSTANT_GROUP_MAX` others, and a call whose order an earlier step matched
+returns without a step of its own. So under load there can be fewer steps than
+orders: a step whose group still holds several open orders when it gets its
+locks matches them all and shares its cost among them. (Calls that start one
+just after another can still each find only their own order open, when each
+step's predecessors ended the others.) Each call still takes a database
+connection while it waits for its step, so the connection pool bounds how many
+wait at once, and the one floor read holds every order of a step to the same
+snapshot. Beyond that, the path is a matcher process per grade that holds the
+grade's open book and offers in memory, matches as orders arrive, and writes
+each batch of results to PostgreSQL as its journal, with the same tables and
+the same reads.
 
 ## An order's life
 

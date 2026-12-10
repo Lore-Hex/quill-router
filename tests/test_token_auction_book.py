@@ -537,6 +537,17 @@ def test_every_bool_argument_of_every_public_method_is_validated_before_sql() ->
         ("record_hold_result", "refused"): lambda b, v: b.record_hold_result("o1", refused=v),
         ("run_round", "once_per_minute"): lambda b, v: b.run_round("pro", once_per_minute=v),
         ("fill_instant", "expire_only"): lambda b, v: b.fill_instant("o1", expire_only=v),
+        ("place_order", "instant"): lambda b, v: b.place_order(
+            order_id="o1",
+            grade="pro",
+            owner="buyer",
+            batch_id="b1",
+            limit_price=1,
+            quantity=1,
+            hold_microdollars=1,
+            lifetime_seconds=60,
+            instant=v,
+        ),
     }
 
     discovered: set[tuple[str, str]] = set()
@@ -15071,27 +15082,790 @@ def test_fill_instant_floor_reads_the_book_after_waiting_for_the_offers(
     assert [g.offer_id for g in out["second"].grants] == ["off-1"]
 
 
-def test_best_waiting_bid_read_uses_its_partial_index_under_a_generic_plan(env: BookEnv) -> None:
-    """psycopg prepares a statement after five runs, and a generic plan cannot
-    match a partial index through a bound status list. The read names its
-    statuses literally; with sequential scans off, the generic plan must use
-    auction_orders_open_by_grade_price."""
-    sql_text = inspect.getsource(book_mod._best_waiting_bid)
-    query = sql_text.split('"""')[3]
+def _generic_plan(env: BookEnv, query: str, args: str) -> str:
+    """EXPLAIN ``query`` as psycopg runs it once prepared: a generic plan, with
+    sequential scans off so that only a usable index can win."""
     numbered = iter(range(1, query.count("%s") + 1))
     prepared = re.sub(r"%s", lambda _m: f"${next(numbered)}", query)
     pool = env.make_pool(max_size=1)
     try:
         with pool.connection() as conn:
             conn.prepare_threshold = None
-            conn.execute(f"PREPARE best_waiting_bid_plan AS {prepared}")
+            conn.execute(f"PREPARE generic_plan_probe AS {prepared}")
             conn.execute("SET LOCAL plan_cache_mode = force_generic_plan")
             conn.execute("SET LOCAL enable_seqscan = off")
-            rows = conn.execute(
-                "EXPLAIN EXECUTE best_waiting_bid_plan('pro', 'buyer-x', clock_timestamp())"
-            ).fetchall()
-            conn.execute("DEALLOCATE best_waiting_bid_plan")
+            rows = conn.execute(f"EXPLAIN EXECUTE generic_plan_probe({args})").fetchall()
+            conn.execute("DEALLOCATE generic_plan_probe")
     finally:
         pool.close()
-    plan = "\n".join(str(row[0]) for row in rows)
-    assert "auction_orders_open_by_grade_price" in plan, plan
+    return "\n".join(str(row[0]) for row in rows)
+
+
+@pytest.mark.parametrize("instant_column", [False, True])
+def test_waiting_bid_reads_use_their_partial_index_under_a_generic_plan(
+    env: BookEnv, instant_column: bool
+) -> None:
+    """psycopg prepares a statement after five runs, and a generic plan cannot
+    match a partial index through a bound status list. Both parts of the read
+    name their statuses literally; with sequential scans off, the generic plan
+    must use auction_orders_open_by_grade_price for each."""
+    query = book_mod._WAITING_BID_SQL[instant_column]
+    part = "'pro', clock_timestamp(), ARRAY['ord-x']"
+    plan = _generic_plan(env, query, f"ARRAY['buyer-x'], {part}, {part}")
+    assert plan.count("auction_orders_open_by_grade_price") == 2, plan
+
+
+def test_waiting_bid_read_runs_its_second_part_only_for_an_account_of_the_step(
+    env: BookEnv,
+) -> None:
+    """The best bid of the other accounts is sought only when the best bid's
+    account placed one of the step's orders; both answers come from one
+    statement."""
+    book = env.book
+    book.add_grade("pro")
+    _funded_order(book, "w-40", limit_price=40_000_000, owner="alice")
+    _funded_order(book, "w-30", limit_price=30_000_000, owner="bob")
+    query = book_mod._WAITING_BID_SQL[True]
+    with env.pool.connection() as conn:
+        now = book_mod._clock_timestamp(conn)
+
+        def plan(owners: list[str]) -> str:
+            rows = conn.execute(
+                "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + query,
+                [owners, "pro", now, [], "pro", now, []],
+            ).fetchall()
+            return "\n".join(str(row[0]) for row in rows)
+
+        def read(owners: list[str]) -> Any:
+            return book_mod._read_waiting_bids(
+                conn, grade="pro", at=now, leave_out=[], owners=owners, instant_column=True
+            )
+
+        assert "never executed" in plan(["carol"])
+        assert "never executed" not in plan(["alice"])
+        assert read(["carol"]) == book_mod._WaitingBids(40_000_000, "alice", None)
+        assert read(["alice", "carol"]) == book_mod._WaitingBids(40_000_000, "alice", 30_000_000)
+
+
+def test_instant_group_lock_seeks_its_orders_under_a_generic_plan(env: BookEnv) -> None:
+    """The group lock finds the open Instant orders through
+    auction_orders_instant_open and fetches them by an index on order_id, under
+    a generic plan too: neither step reads the whole table."""
+    plan = _generic_plan(env, book_mod._LOCK_INSTANT_GROUP_SQL, "'ord-x', 'pro', 256")
+    assert "auction_orders_instant_open" in plan, plan
+    assert "Index Cond: (order_id = ANY" in plan, plan
+    assert "Seq Scan" not in plan, plan
+
+
+def _funded_instant(
+    book: AuctionBook,
+    order_id: str,
+    *,
+    limit_price: int,
+    quantity: int = 1,
+    owner: str | None = None,
+    limit_bps: int | None = None,
+) -> None:
+    book.place_order(
+        order_id=order_id,
+        grade="pro",
+        owner=owner or f"buyer-{order_id}",
+        batch_id=f"batch-{order_id}",
+        limit_price=limit_price,
+        limit_bps=limit_bps,
+        quantity=quantity,
+        hold_microdollars=order_hold_microdollars(limit_price, [(10_000, 2_000)] * quantity),
+        lifetime_seconds=60,
+        instant=True,
+    )
+    book.record_hold_result(order_id, refused=False)
+
+
+def _instant_mark(env: BookEnv, order_id: str) -> bool:
+    with env.pool.connection() as conn:
+        row = conn.execute(
+            "SELECT instant FROM auction_orders WHERE order_id = %s", [order_id]
+        ).fetchone()
+    assert row is not None
+    return bool(row[0])
+
+
+def test_place_order_marks_an_instant_order_and_a_replay_does_not_compare_the_mark(
+    env: BookEnv,
+) -> None:
+    book = env.book
+    book.add_grade("pro")
+    _funded_instant(book, "inst", limit_price=50_000_000)
+    _funded_order(book, "plain", limit_price=50_000_000)
+    assert (_instant_mark(env, "inst"), _instant_mark(env, "plain")) == (True, False)
+
+    counts = _table_row_counts(env.pool)
+    replay = book.place_order(
+        order_id="inst",
+        grade="pro",
+        owner="buyer-inst",
+        batch_id="batch-inst",
+        limit_price=50_000_000,
+        quantity=1,
+        hold_microdollars=order_hold_microdollars(50_000_000, [(10_000, 2_000)]),
+        lifetime_seconds=60,
+    )
+    assert replay == book.get_order("inst")
+    assert _instant_mark(env, "inst") is True
+    assert _table_row_counts(env.pool) == counts
+
+
+def test_fill_instant_matches_the_instant_orders_open_in_its_grade_highest_limit_first(
+    env: BookEnv,
+) -> None:
+    """Three Instant orders from three accounts are open at 50, 70 and 60, two
+    slots are offered at 30 and 40, and an ordinary order waits at 40. The step
+    of the order at 50 matches all three, highest first, each at its own limit
+    and over the floor of 44 (10% over the waiting 40): 70 takes the slot at 30,
+    60 the slot at 40, and 50 finds none. It ends all three, each traded order
+    in a round of its own; the ordinary order still waits."""
+    book = env.book
+    book.add_grade("pro")
+    _live_offer(book, "off-30", limit_price=30_000_000, capacity=1)
+    _live_offer(book, "off-40", limit_price=40_000_000, capacity=1)
+    _funded_order(book, "waits-40", limit_price=40_000_000)
+    _funded_instant(book, "i-50", limit_price=50_000_000)
+    _funded_instant(book, "i-70", limit_price=70_000_000)
+    _funded_instant(book, "i-60", limit_price=60_000_000)
+
+    res = book.fill_instant("i-50")
+    assert (res.ran, res.round, res.grants, res.ended_elsewhere) == (True, None, (), False)
+    assert res.order.state == OrderState(OrderStatus.EXPIRED, 1, 0, 0, 0)
+    others = {order.order_id: order for order in res.others}
+    assert set(others) == {"i-70", "i-60"}
+    for order_id in ("i-70", "i-60"):
+        assert others[order_id].state == OrderState(OrderStatus.EXPIRED, 1, 0, 1, 0)
+        assert book.get_order(order_id) == others[order_id]
+    assert [(g.offer_id, g.price) for g in book.list_order_grants("i-70")] == [
+        ("off-30", 70_000_000)
+    ]
+    assert [(g.offer_id, g.price) for g in book.list_order_grants("i-60")] == [
+        ("off-40", 60_000_000)
+    ]
+    with env.pool.connection() as conn:
+        clears = conn.execute(
+            "SELECT price, volume, cleared_at FROM auction_clears ORDER BY clear_id"
+        ).fetchall()
+        released = conn.execute(
+            "SELECT order_id FROM auction_ledger_outbox WHERE kind = 'release' ORDER BY outbox_id"
+        ).fetchall()
+    assert [(row[0], row[1]) for row in clears] == [(70_000_000, 1), (60_000_000, 1)]
+    assert clears[0][2] < clears[1][2]
+    assert released == [("i-50",)]
+    # Each grant is stamped with its own round's time.
+    for order_id, clear_at in (("i-70", clears[0][2]), ("i-60", clears[1][2])):
+        (grant,) = book.list_order_grants(order_id)
+        assert grant.created_at == clear_at
+    with env.pool.connection() as conn:
+        events = conn.execute(
+            "SELECT kind, order_id, detail FROM auction_events "
+            "WHERE kind IN ('round_cleared', 'order_expired') ORDER BY event_id"
+        ).fetchall()
+    assert [(kind, order_id) for kind, order_id, _detail in events] == [
+        ("round_cleared", None),
+        ("round_cleared", None),
+        ("order_expired", "i-70"),
+        ("order_expired", "i-60"),
+        ("order_expired", "i-50"),
+    ]
+    assert [
+        (d["price"], d["volume"], d["grants"], d["expired_orders"], d["solo"])
+        for _kind, _order_id, d in events[:2]
+    ] == [(70_000_000, 1, 1, 1, True), (60_000_000, 1, 1, 1, True)]
+    waits = book.get_order("waits-40")
+    assert waits is not None and waits.state.status is OrderStatus.NEW
+
+    # Each ended order's own call finds it ended and writes nothing.
+    counts = _table_row_counts(env.pool)
+    again = book.fill_instant("i-70")
+    assert (again.ran, again.ended_elsewhere, again.order) == (False, False, others["i-70"])
+    assert _table_row_counts(env.pool) == counts
+    env.assert_invariants()
+
+
+def test_fill_instant_matches_at_most_the_group_limit_of_other_orders(
+    env: BookEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With room for one other order, the step takes the open Instant order with
+    the lowest id besides its own, and leaves the rest for their own calls."""
+    monkeypatch.setattr(book_mod, "INSTANT_GROUP_MAX", 1)
+    book = env.book
+    book.add_grade("pro")
+    _live_offer(book, "off-1", limit_price=30_000_000, capacity=5)
+    for order_id in ("c-3", "a-1", "b-2", "z-own"):
+        _funded_instant(book, order_id, limit_price=50_000_000)
+
+    res = book.fill_instant("z-own")
+    assert res.round is not None
+    assert [order.order_id for order in res.others] == ["a-1"]
+    for order_id in ("b-2", "c-3"):
+        left = book.get_order(order_id)
+        assert left is not None and left.state.status is OrderStatus.NEW, order_id
+
+
+def test_fill_instant_ranks_a_pegged_order_by_its_resolved_limit(env: BookEnv) -> None:
+    """A pegged Instant order is held to the limit its peg resolves to, not its
+    ceiling: with a ceiling of 90 and a peg resolving near 45, it ranks after
+    orders at 60 and 50, and the two slots go to those."""
+    level = 100_000_000
+    pegged_limit = book_mod.pegged_bid_limit(level, 16_650, 90_000_000)
+    assert 40_000_000 < pegged_limit < 50_000_000
+    book = env.book
+    book.add_grade("pro")
+    _live_offer(book, "off-30", limit_price=30_000_000, capacity=1)
+    _live_offer(book, "off-31", limit_price=31_000_000, capacity=1)
+    _funded_instant(book, "i-60", limit_price=60_000_000)
+    _funded_instant(book, "i-50", limit_price=50_000_000)
+    _funded_instant(book, "i-pegged", limit_price=90_000_000, limit_bps=16_650)
+
+    res = book.fill_instant("i-pegged", index_level=level)
+    assert res.grants == ()
+    assert res.order.state == OrderState(OrderStatus.EXPIRED, 1, 0, 0, 0)
+    assert [(g.offer_id, g.price) for g in book.list_order_grants("i-60")] == [
+        ("off-30", 60_000_000)
+    ]
+    assert [(g.offer_id, g.price) for g in book.list_order_grants("i-50")] == [
+        ("off-31", 50_000_000)
+    ]
+
+
+def test_fill_instant_floor_follows_the_cheapest_slot_left(env: BookEnv) -> None:
+    """With nothing waiting, each order's floor is 10% over the cheapest slot
+    still free when its turn comes. The order at 60 takes the slot at 30; the
+    slot left is at 50, so the floor is 55, and the order at 54 is not matched,
+    though it would have cleared the floor of 33 the first slot set."""
+    book = env.book
+    book.add_grade("pro")
+    _live_offer(book, "off-30", limit_price=30_000_000, capacity=1)
+    _live_offer(book, "off-50", limit_price=50_000_000, capacity=1)
+    _funded_instant(book, "i-60", limit_price=60_000_000)
+    _funded_instant(book, "i-54", limit_price=54_000_000)
+
+    res = book.fill_instant("i-54")
+    assert res.grants == ()
+    assert res.order.state == OrderState(OrderStatus.EXPIRED, 1, 0, 0, 0)
+    assert [(g.offer_id, g.price) for g in book.list_order_grants("i-60")] == [
+        ("off-30", 60_000_000)
+    ]
+    off_50 = book.get_offer("off-50")
+    assert off_50 is not None and off_50.in_flight == 0
+
+
+def _probe_row_locks(probe: psycopg.Connection[Any], order_ids: Sequence[str]) -> dict[str, bool]:
+    """Which of ``order_ids`` another transaction holds now: each is tried
+    FOR NO KEY UPDATE NOWAIT and let go at once."""
+    held: dict[str, bool] = {}
+    for order_id in order_ids:
+        try:
+            probe.execute(
+                "SELECT 1 FROM auction_orders WHERE order_id = %s FOR NO KEY UPDATE NOWAIT",
+                [order_id],
+            )
+            held[order_id] = False
+        except psycopg.errors.LockNotAvailable:
+            held[order_id] = True
+        probe.rollback()
+    return held
+
+
+def _step_blocked_by_a_holder(
+    env: BookEnv,
+    book: AuctionBook,
+    order_id: str,
+    *,
+    held: str,
+    while_blocked: Callable[[psycopg.Connection[Any], psycopg.Connection[Any]], None],
+) -> InstantResult:
+    """Run ``fill_instant(order_id)`` while another transaction holds the row
+    of ``held``: once the step waits on it, call ``while_blocked(holder,
+    probe)``, then end the holder's transaction (``while_blocked`` may commit
+    it first)."""
+    out: dict[str, InstantResult] = {}
+    errors: list[BaseException] = []
+
+    def _run() -> None:
+        try:
+            out["res"] = book.fill_instant(order_id)
+        except BaseException as exc:
+            errors.append(exc)
+
+    with (
+        env.open_raw_connection() as holder,
+        env.open_raw_connection() as probe,
+        env.open_raw_connection(autocommit=True) as observer,
+    ):
+        holder.execute(
+            "SELECT 1 FROM auction_orders WHERE order_id = %s FOR NO KEY UPDATE", [held]
+        )
+        pid_row = holder.execute("SELECT pg_backend_pid()").fetchone()
+        assert pid_row is not None
+        worker = threading.Thread(target=_run, name="solo-blocked")
+        worker.start()
+        try:
+            assert _wait_until_blocked_or_exited(observer, int(pid_row[0]), worker)
+            while_blocked(holder, probe)
+        finally:
+            holder.rollback()
+            worker.join(timeout=30.0)
+    assert not worker.is_alive()
+    assert errors == [], errors
+    return out["res"]
+
+
+def test_fill_instant_locks_its_group_in_order_id_order_and_leaves_out_a_peer_ended_meanwhile(
+    env: BookEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With "m-2" held elsewhere, the step of "k-own" has locked "a-1" and its
+    own order, the ids before "m-2", and not "z-3", the one after: it locks in
+    order_id order. "m-2" is cancelled while the step waits for it; the step
+    then finds it no longer open and matches the others without it."""
+    monkeypatch.setattr(book_mod, "INSTANT_LOCK_TIMEOUT_MS", 60_000)
+    book = env.book
+    book.add_grade("pro")
+    _live_offer(book, "off-1", limit_price=30_000_000, capacity=5)
+    for order_id in ("a-1", "m-2", "z-3", "k-own"):
+        _funded_instant(book, order_id, limit_price=50_000_000)
+    seen_locks: list[dict[str, bool]] = []
+
+    def _while_blocked(holder: psycopg.Connection[Any], probe: psycopg.Connection[Any]) -> None:
+        seen_locks.append(_probe_row_locks(probe, ["a-1", "k-own", "z-3"]))
+        holder.execute(
+            "UPDATE auction_orders SET status = 'canceled', open_quantity = 0 "
+            "WHERE order_id = 'm-2'"
+        )
+        holder.commit()
+
+    res = _step_blocked_by_a_holder(env, book, "k-own", held="m-2", while_blocked=_while_blocked)
+    assert seen_locks == [{"a-1": True, "k-own": True, "z-3": False}]
+    assert res.ran is True
+    assert res.order.state == OrderState(OrderStatus.EXPIRED, 1, 0, 1, 0)
+    assert sorted(order.order_id for order in res.others) == ["a-1", "z-3"]
+    peer = book.get_order("m-2")
+    assert peer is not None and peer.state.status is OrderStatus.CANCELED
+    assert book.list_order_grants("m-2") == ()
+
+
+def test_fill_instant_finds_its_order_expired_by_another_transaction_while_it_waited(
+    env: BookEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The order was open when the call first read it; another transaction (a
+    round at the order's deadline, say) expires it while the call waits for its
+    lock. The call writes nothing, matches no other order, and says the order
+    was ended elsewhere."""
+    monkeypatch.setattr(book_mod, "INSTANT_LOCK_TIMEOUT_MS", 60_000)
+    book = env.book
+    book.add_grade("pro")
+    _live_offer(book, "off-1", limit_price=30_000_000, capacity=5)
+    _funded_instant(book, "k-own", limit_price=50_000_000)
+    _funded_instant(book, "peer", limit_price=50_000_000)
+    counts: list[dict[str, int]] = []
+
+    def _while_blocked(holder: psycopg.Connection[Any], _probe: psycopg.Connection[Any]) -> None:
+        holder.execute(
+            "UPDATE auction_orders SET status = 'expired', open_quantity = 0 "
+            "WHERE order_id = 'k-own'"
+        )
+        holder.commit()
+        counts.append(_table_row_counts(env.pool))
+
+    res = _step_blocked_by_a_holder(env, book, "k-own", held="k-own", while_blocked=_while_blocked)
+    assert (res.ran, res.ended_elsewhere, res.round, res.grants, res.others) == (
+        False,
+        True,
+        None,
+        (),
+        (),
+    )
+    assert res.order.state == OrderState(OrderStatus.EXPIRED, 1, 0, 0, 0)
+    assert _table_row_counts(env.pool) == counts[0]
+    peer = book.get_order("peer")
+    assert peer is not None and peer.state.status is OrderStatus.NEW
+
+
+def test_fill_instant_for_an_order_already_ended_waits_for_no_other_orders_lock(
+    env: BookEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An order already ended at the call's first read has nothing to match:
+    the call locks its own row alone, so an open Instant order that another
+    transaction holds does not hold it up."""
+    monkeypatch.setattr(book_mod, "INSTANT_LOCK_TIMEOUT_MS", 5_000)
+    book = env.book
+    book.add_grade("pro")
+    _live_offer(book, "off-1", limit_price=30_000_000, capacity=5)
+    _funded_instant(book, "done", limit_price=50_000_000)
+    assert book.fill_instant("done").order.state.status is OrderStatus.EXPIRED
+    _funded_instant(book, "busy", limit_price=50_000_000)
+
+    with env.open_raw_connection() as holder:
+        holder.execute("SELECT 1 FROM auction_orders WHERE order_id = 'busy' FOR NO KEY UPDATE")
+        started = time.monotonic()
+        res = book.fill_instant("done")
+        waited = time.monotonic() - started
+        holder.rollback()
+    assert (res.ran, res.ended_elsewhere) == (False, False)
+    assert waited < 2.5, waited
+
+
+@contextmanager
+def _statements_run(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
+    """The text of every statement run through ``psycopg.Connection.execute``
+    inside the block."""
+    seen: list[str] = []
+    real_execute = psycopg.Connection.execute
+
+    def _spy(self: psycopg.Connection[Any], query: Any, params: Any = None, **kwargs: Any) -> Any:
+        seen.append(query if isinstance(query, str) else repr(query))
+        return real_execute(self, query, params, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(psycopg.Connection, "execute", _spy)
+        yield seen
+
+
+def test_round_and_instant_step_statements_do_not_grow_with_their_orders(
+    env: BookEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A round that grants six orders and expires six others runs as many
+    statements as one that grants two and expires two; a solo step that
+    matches five orders runs as many as one that matches two, and so does one
+    that ends five orders unmatched, releasing their holds, against one that
+    ends two: each kind of row is written with one statement. The floor's read
+    is one statement."""
+    book = env.book
+    book.add_grade("pro")
+
+    def _round(n: int, tag: str) -> list[str]:
+        for i in range(n):
+            _live_offer(book, f"off-{tag}-{i}", limit_price=30_000_000, capacity=1)
+            _funded_order(book, f"ord-{tag}-{i}", limit_price=50_000_000)
+            _funded_order(book, f"late-{tag}-{i}", limit_price=50_000_000)
+            env.expire_order_deadline(f"late-{tag}-{i}")
+        with _statements_run(monkeypatch) as seen:
+            result = book.run_round("pro")
+        assert len(result.grants) == n
+        assert sorted(result.expired_order_ids) == sorted(f"late-{tag}-{i}" for i in range(n))
+        # One event per grant, in the order the grants were made.
+        with env.pool.connection() as conn:
+            events = conn.execute(
+                "SELECT grant_id FROM auction_events WHERE kind = 'grant_created' "
+                "AND grant_id = ANY(%s) ORDER BY event_id",
+                [[grant.grant_id for grant in result.grants]],
+            ).fetchall()
+        assert [row[0] for row in events] == [grant.grant_id for grant in result.grants]
+        return seen
+
+    small, large = _round(2, "a"), _round(6, "b")
+    assert len(small) == len(large), (small, large)
+    assert sum(q.lstrip().startswith("INSERT INTO auction_grants") for q in large) == 1
+
+    def _step(n: int, tag: str) -> list[str]:
+        _live_offer(book, f"off-{tag}", limit_price=30_000_000, capacity=n)
+        for i in range(n):
+            _funded_instant(book, f"i-{tag}-{i}", limit_price=50_000_000)
+        with _statements_run(monkeypatch) as seen:
+            result = book.fill_instant(f"i-{tag}-0")
+        assert len(result.others) == n - 1
+        assert all(order.state.granted == 1 for order in (result.order, *result.others))
+        return seen
+
+    small, large = _step(2, "c"), _step(5, "d")
+    assert len(small) == len(large), (small, large)
+
+    def _unmatched_step(n: int, tag: str) -> list[str]:
+        # Every offer is in use: nothing can be matched.
+        for i in range(n):
+            _funded_instant(book, f"u-{tag}-{i}", limit_price=50_000_000)
+        with _statements_run(monkeypatch) as seen:
+            result = book.fill_instant(f"u-{tag}-0")
+        ended = (result.order, *result.others)
+        assert len(ended) == n
+        assert all(order.state == OrderState(OrderStatus.EXPIRED, 1, 0, 0, 0) for order in ended)
+        return seen
+
+    small, large = _unmatched_step(2, "e"), _unmatched_step(5, "f")
+    assert len(small) == len(large), (small, large)
+    for order_id in ("u-f-0", "u-f-4"):
+        assert [row.kind for row in book.list_order_outbox(order_id)] == [
+            OutboxKind.HOLD,
+            OutboxKind.RELEASE,
+        ]
+
+    # Two bids wait, from two accounts; the best is the step's own account's,
+    # so the read also finds the other account's best, in the same statement.
+    _funded_order(book, "w-45", limit_price=45_000_000, owner="buyer-a")
+    _funded_order(book, "w-41", limit_price=41_000_000, owner="buyer-b")
+    with env.pool.connection() as conn:
+        now = book_mod._clock_timestamp(conn)
+        with _statements_run(monkeypatch) as seen:
+            waiting = book_mod._read_waiting_bids(
+                conn,
+                grade="pro",
+                at=now,
+                leave_out=[],
+                owners=["buyer-a", "buyer-c"],
+                instant_column=True,
+            )
+    assert waiting == book_mod._WaitingBids(45_000_000, "buyer-a", 41_000_000)
+    assert seen == [book_mod._WAITING_BID_SQL[True]]
+
+
+def test_has_instant_column_stops_asking_the_catalog_once_it_has_seen_the_column(
+    env: BookEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    book = AuctionBook(env.pool)
+    book.add_grade("pro")
+    _live_offer(book, "off-1", limit_price=30_000_000, capacity=5)
+    with _statements_run(monkeypatch) as seen:
+        _funded_instant(book, "i-1", limit_price=50_000_000)
+        _funded_instant(book, "i-2", limit_price=50_000_000)
+        book.fill_instant("i-1")
+    assert seen.count(book_mod._INSTANT_COLUMN_SQL) == 1
+
+
+def test_fill_instant_ties_go_to_the_earlier_order_and_ordinary_orders_never_join(
+    env: BookEnv,
+) -> None:
+    """Two Instant orders at the same limit and one slot: the one placed first
+    takes it, whichever call runs the step. An ordinary order at a higher
+    limit is not matched by the step, and it counts toward the floor."""
+    book = env.book
+    book.add_grade("pro")
+    _live_offer(book, "off-1", limit_price=30_000_000, capacity=1)
+    _funded_order(book, "plain-55", limit_price=55_000_000)
+    _funded_instant(book, "z-first", limit_price=61_000_000)
+    _funded_instant(book, "a-second", limit_price=61_000_000)
+
+    res = book.fill_instant("a-second")
+    assert res.round is None
+    assert [order.order_id for order in res.others] == ["z-first"]
+    assert [g.price for g in book.list_order_grants("z-first")] == [61_000_000]
+    plain = book.get_order("plain-55")
+    assert plain is not None and plain.state.status is OrderStatus.NEW
+
+    # The floor counted the ordinary order: 10% over 55 is 60.5, which 61 clears
+    # and 60 would not.
+    _live_offer(book, "off-2", limit_price=30_000_000, capacity=1)
+    _funded_instant(book, "i-60", limit_price=60_000_000)
+    assert book.fill_instant("i-60").round is None
+    env.assert_invariants()
+
+
+def test_fill_instant_leaves_out_instant_orders_it_cannot_match_now(env: BookEnv) -> None:
+    """Another Instant order joins only if it is open, before its deadline, can
+    be priced, and fits the round size; the others are left as they are, for
+    their own calls, and are not counted as waiting either."""
+    book = AuctionBook(env.pool, max_round_total=3)
+    book.add_grade("pro")
+    _live_offer(book, "off-1", limit_price=30_000_000, capacity=3)
+    _funded_instant(book, "own", limit_price=50_000_000)
+    _funded_instant(book, "too-big", limit_price=60_000_000, quantity=4)
+    _funded_instant(book, "pegged", limit_price=60_000_000, limit_bps=3_000)
+    _funded_instant(book, "overdue", limit_price=70_000_000)
+    _funded_instant(book, "not-funded", limit_price=80_000_000)
+    with env.pool.connection() as conn:
+        conn.execute(
+            "UPDATE auction_orders SET created_at = clock_timestamp() - interval '2 minutes', "
+            "deadline = clock_timestamp() - interval '1 minute' WHERE order_id = 'overdue'"
+        )
+        conn.execute(
+            "UPDATE auction_orders SET status = 'pending_new' WHERE order_id = 'not-funded'"
+        )
+
+    res = book.fill_instant("own")
+    assert res.round is not None and res.round.price == 50_000_000
+    assert res.others == ()
+    for order_id in ("too-big", "pegged", "overdue"):
+        left = book.get_order(order_id)
+        assert left is not None and left.state.status is OrderStatus.NEW, order_id
+        assert book.list_order_grants(order_id) == ()
+    pending = book.get_order("not-funded")
+    assert pending is not None and pending.state.status is OrderStatus.PENDING_NEW
+
+
+def test_read_waiting_bids_leaves_out_instant_orders_and_gives_each_account_the_best_of_the_others(
+    env: BookEnv,
+) -> None:
+    book = env.book
+    book.add_grade("pro")
+    _funded_order(book, "a-90", limit_price=90_000_000, owner="acct-a")
+    _funded_order(book, "a-80", limit_price=80_000_000, owner="acct-a")
+    _funded_order(book, "b-70", limit_price=70_000_000, owner="acct-b")
+    _funded_instant(book, "c-95", limit_price=95_000_000, owner="acct-c")
+    _funded_order(book, "d-99", limit_price=99_000_000, owner="acct-d")
+    read = book_mod._read_waiting_bids
+    with env.pool.connection() as conn:
+        now = book_mod._clock_timestamp(conn)
+        both = read(
+            conn, grade="pro", at=now, leave_out=["d-99"], owners=["acct-a", "acct-z"],
+            instant_column=True,
+        )
+        assert (both.best, both.best_owner, both.best_of_other_owners) == (
+            90_000_000, "acct-a", 70_000_000,
+        )
+        assert (both.for_owner("acct-a"), both.for_owner("acct-z")) == (70_000_000, 90_000_000)
+
+        # The second read runs only when the best bid's owner is asked about.
+        one = read(
+            conn, grade="pro", at=now, leave_out=["d-99"], owners=["acct-z"],
+            instant_column=True,
+        )
+        assert (one.best, one.best_of_other_owners) == (90_000_000, None)
+
+        # Without the column, an Instant order counts like any other.
+        without = read(
+            conn, grade="pro", at=now, leave_out=["d-99"], owners=["acct-c"],
+            instant_column=False,
+        )
+        assert (without.best, without.best_owner, without.best_of_other_owners) == (
+            95_000_000, "acct-c", 90_000_000,
+        )
+
+        empty = read(
+            conn, grade="other", at=now, leave_out=[], owners=["acct-a"], instant_column=True
+        )
+        assert (empty.best, empty.for_owner("acct-a")) == (None, None)
+
+
+def test_without_the_instant_column_each_step_matches_its_own_order_alone(env: BookEnv) -> None:
+    """Until the schema job adds the column, orders are placed without the mark,
+    each solo step matches only its own order, and the floor counts every open
+    order. The same book uses the column from its first call after it appears."""
+    with env.pool.connection() as conn:
+        conn.execute("ALTER TABLE auction_orders DROP COLUMN instant")
+    book = AuctionBook(env.pool)
+    book.add_grade("pro")
+    _live_offer(book, "off-1", limit_price=30_000_000, capacity=5)
+    _funded_instant(book, "other-70", limit_price=70_000_000)
+    _funded_instant(book, "own-60", limit_price=60_000_000)
+
+    res = book.fill_instant("own-60")
+    # The other Instant order counts as waiting: the floor is 77, so 60 misses.
+    assert (res.round, res.others) == (None, ())
+    other = book.get_order("other-70")
+    assert other is not None and other.state.status is OrderStatus.NEW
+
+    book.apply_schema()
+    _funded_instant(book, "own-80", limit_price=80_000_000)
+    assert _instant_mark(env, "own-80") is True
+    assert _instant_mark(env, "other-70") is False
+    res2 = book.fill_instant("own-80")
+    # other-70 was placed without the mark: it does not join, and still counts.
+    assert res2.round is not None and res2.round.price == 80_000_000
+    assert res2.others == ()
+    env.assert_invariants()
+
+
+def test_fill_instant_call_that_waits_finds_its_order_ended_by_the_step_it_waited_for(
+    env: BookEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first call's step locks both open Instant orders, then the offers,
+    and matches both. The second call read its order open, then waited for the
+    first's locks: it returns its order as the first left it, writes nothing
+    (ran is false), and says the order was ended elsewhere."""
+    monkeypatch.setattr(book_mod, "INSTANT_LOCK_TIMEOUT_MS", 120_000)
+    book = env.book
+    book.add_grade("pro")
+    _live_offer(book, "off-1", limit_price=30_000_000, capacity=2)
+    _funded_instant(book, "first", limit_price=50_000_000)
+    _funded_instant(book, "second", limit_price=60_000_000)
+
+    pool2 = env.make_pool(max_size=2, lock_timeout_ms=30_000)
+    book2 = AuctionBook(pool2)
+    first_holding = threading.Event()
+    release_first = threading.Event()
+    first_pid: list[int] = []
+    out: dict[str, InstantResult] = {}
+    errors: list[BaseException] = []
+    orig_clock = book_mod._clock_timestamp
+    orig_clear_solo = book_mod.clear_solo
+
+    def _clock(conn: psycopg.Connection[Any]) -> datetime:
+        if threading.current_thread().name == "solo-first" and not first_pid:
+            row = conn.execute("SELECT pg_backend_pid()").fetchone()
+            assert row is not None
+            first_pid.append(int(row[0]))
+        return orig_clock(conn)
+
+    def _clear(bid: Any, asks: Any, **kwargs: Any) -> Any:
+        if threading.current_thread().name == "solo-first":
+            first_holding.set()
+            assert release_first.wait(timeout=10.0), "timed out releasing the first step"
+        return orig_clear_solo(bid, asks, **kwargs)
+
+    def _run(name: str, target_book: AuctionBook, order_id: str) -> None:
+        try:
+            out[order_id] = target_book.fill_instant(order_id)
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            if name == "solo-first":
+                first_holding.set()
+
+    blocked = False
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(book_mod, "_clock_timestamp", _clock)
+            mp.setattr(book_mod, "clear_solo", _clear)
+            ta = threading.Thread(target=_run, args=("solo-first", book, "first"), name="solo-first")
+            tb = threading.Thread(
+                target=_run, args=("solo-second", book2, "second"), name="solo-second"
+            )
+            ta.start()
+            try:
+                assert first_holding.wait(timeout=10.0)
+                assert errors == [], errors
+                assert len(first_pid) == 1
+                tb.start()
+                with env.open_raw_connection(autocommit=True) as observer:
+                    blocked = _wait_until_blocked_or_exited(observer, first_pid[0], tb)
+            finally:
+                release_first.set()
+                ta.join(timeout=30.0)
+                if tb.ident is not None:
+                    tb.join(timeout=30.0)
+    finally:
+        pool2.close()
+
+    assert not ta.is_alive() and not tb.is_alive()
+    assert errors == [], errors
+    assert blocked, "the second call did not wait for the first call's locks"
+    first, second = out["first"], out["second"]
+    assert [order.order_id for order in first.others] == ["second"]
+    assert first.round is not None and first.round.price == 50_000_000
+    assert (second.ran, second.ended_elsewhere) == (False, True)
+    assert (second.round, second.grants, second.others) == (None, (), ())
+    assert second.order == first.others[0]
+    assert second.order.state == OrderState(OrderStatus.EXPIRED, 1, 0, 1, 0)
+    assert [g.price for g in book.list_order_grants("second")] == [60_000_000]
+    env.assert_invariants()
+
+
+def test_insert_solo_clears_steps_past_a_taken_timestamp(env: BookEnv) -> None:
+    """Three solo rounds at t take t, t+1us and t+2us, but a round already holds
+    t+1us: the second moves on past every timestamp tried, to t+3us."""
+    book = env.book
+    book.add_grade("pro")
+    t = datetime(2026, 12, 9, 12, 0, 0, tzinfo=UTC)
+    with env.pool.connection() as conn:
+        conn.execute(
+            "INSERT INTO auction_clears (grade, cleared_at) VALUES ('pro', %s)",
+            [t + timedelta(microseconds=1)],
+        )
+        clearing = book_mod.clear_solo(
+            Bid(order_id="o", owner="b", limit_price=50, quantity=1, deadline=1, sequence=1),
+            [Ask(offer_id="f", owner="s", limit_price=30, quantity=1, sequence=1)],
+        )
+        rounds = book_mod._insert_solo_clears(
+            conn, grade="pro", cleared_at=t, index_level=None, clearings=[clearing] * 3
+        )
+    assert [r.cleared_at - t for r in rounds] == [
+        timedelta(microseconds=0),
+        timedelta(microseconds=3),
+        timedelta(microseconds=2),
+    ]
+    assert [r.price for r in rounds] == [50, 50, 50]
