@@ -320,9 +320,9 @@
         "top_logprobs"
       ],
       "routable": true,
-      "input_token_price_per_m": 150000,
-      "output_token_price_per_m": 500000,
-      "cached_input_token_price_per_m": 45000
+      "input_token_price_per_m": 120000,
+      "output_token_price_per_m": 400000,
+      "cached_input_token_price_per_m": 30000
     },
     {
       "display_name": "DeepSeek V4.1 Flash 1017",
@@ -372,6 +372,6 @@
       "cached_input_token_price_per_m": 6000
     }
   ],
-  "generated_at": "2026-12-10T20:29:19Z",
+  "generated_at": "2026-12-10T23:00:15Z",
   "model_count": 8
 }

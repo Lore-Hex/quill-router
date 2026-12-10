@@ -265,7 +265,7 @@
   ],
   "source": "https://completions.near.ai/endpoints",
   "pricing_source": "https://cloud-api.near.ai/v1/models",
-  "generated_at": "2026-12-10T20:29:19Z",
+  "generated_at": "2026-12-10T23:00:15Z",
   "price_scale": "microdollars_per_million",
   "model_count": 11
 }
