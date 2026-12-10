@@ -1,0 +1,24 @@
+.asr-prices { scroll-margin-top: 5rem; }
+.asr-prices figure, .asr-prices dl { margin: 1.25rem 0; }
+.asr-prices figcaption, .asr-prices h3 { font-weight: 600; }
+.asr-prices ol { list-style: none; padding: 0; }
+.asr-prices li, .asr-prices dl > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr) 7rem;
+  align-items: center;
+  gap: 1rem;
+  border-bottom: 1px solid var(--border, #d7dcda);
+  padding: .65rem 0;
+}
+.asr-prices small { display: block; font-size: .8rem; color: var(--muted, #646d68); }
+.asr-prices a { overflow-wrap: anywhere; }
+.asr-prices meter { width: 100%; height: .85rem; }
+.asr-prices li > span, .asr-prices dd { text-align: right; font-variant-numeric: tabular-nums; }
+.asr-prices dl > div { grid-template-columns: 1fr 1fr; }
+.asr-prices dd { margin: 0; }
+@media (max-width: 38rem) {
+  .asr-prices li { grid-template-columns: minmax(0, 1fr) auto; gap: .3rem .8rem; }
+  .asr-prices li > meter { grid-column: 1 / -1; grid-row: 2; }
+  .asr-prices dl > div { grid-template-columns: minmax(0, 1fr); gap: .2rem; }
+  .asr-prices dd { text-align: left; }
+}

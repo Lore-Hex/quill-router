@@ -210,6 +210,7 @@ from trusted_router.synthetic.status import history_payload, status_snapshot
 from trusted_router.synthetic.video_leaderboard import aggregate_video_leaderboard
 from trusted_router.token_exchange import PROFILES as EXCHANGE_PROFILES
 from trusted_router.token_exchange import exchange_evidence
+from trusted_router.transcription_prices import public_transcription_prices
 from trusted_router.trust import aws_release, azure_release, gcp_release, trust_html
 from trusted_router.views import render_template
 
@@ -1931,6 +1932,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     @public_html_route("/pricing")
     def pricing() -> str:
         return public_page_html(settings, "pricing")
+
+    @app.api_route("/pricing/transcription.json", methods=["GET", "HEAD"], include_in_schema=False)
+    def transcription_price_feed() -> JSONResponse:
+        return JSONResponse(public_transcription_prices(), headers={"Cache-Control": "public, max-age=60"})
 
     @public_html_route("/choose")
     async def choose(background_tasks: BackgroundTasks) -> Response:

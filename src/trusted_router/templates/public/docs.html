@@ -407,6 +407,7 @@ with httpx.Client() as client:
   -F 'provider={"only":["tinfoil"],"min_privacy":"confidential"}' \
   -F file=@recording.wav</code></pre>
   <p>Tinfoil and Privatemode transcription routes use attestation-verified encrypted connections. OpenAI Whisper and direct Mistral Voxtral are separate routes, not confidential-compute routes. Discover current prices and supported formats at <a href="/v1/models?output_modalities=transcription">transcription models</a>. Limits: 7 MiB uploads, ten minutes, and 24 MB decoded MP3 audio. Voxtral Small and Privatemode Voxtral Mini return JSON without timestamps. Whisper also supports verbose JSON. URL inputs and realtime transcription are not supported.</p>
+  <p><a href="/pricing#transcription">Transcription price chart</a> &middot; <a href="/pricing/transcription.json">Prepaid price feed (JSON)</a>. Rates are USD decimal strings. A null <code>usd_per_audio_hour</code> means the route bills per request or per token, not that it is free.</p>
   <p><a href="https://github.com/Lore-Hex/quill-router/blob/main/docs/transcription.md">SDK examples, timestamps, privacy, and billing</a></p>
 </section>
 
