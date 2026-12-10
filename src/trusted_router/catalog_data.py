@@ -1995,6 +1995,11 @@ PROVIDERS: dict[str, Provider] = {
     # posture are explicit, but they are not admitted to the chat gateway. Their
     # credentials either address an asynchronous media/deployment API or their
     # account does not expose exact billable token prices yet.
+    "fish-audio": Provider(
+        slug="fish-audio", name="Fish Audio", supports_chat=False, supports_prepaid=True, supports_byok=False,
+        provider_policy="Native file transcription. Audio-specific retention commitments have not been verified.",
+        provider_policy_url="https://fish.audio/privacy/",
+    ),
     "elevenlabs": Provider(
         slug="elevenlabs", name="ElevenLabs", supports_chat=False,
         supports_prepaid=True, supports_byok=False,
@@ -2703,6 +2708,7 @@ GATEWAY_PREPAID_PROVIDER_SLUGS = frozenset(
         "perplexity",
         "krea",
         "elevenlabs",
+        "fish-audio",
         "fal",
         "nvidia-nim",
         "jina",

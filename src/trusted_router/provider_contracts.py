@@ -323,7 +323,11 @@ QCP_1066_ASR_ROUTES = frozenset({
     ("elevenlabs", "elevenlabs/scribe-v2"), ("elevenlabs", "elevenlabs/scribe-v2-medical"),
     ("together", "nvidia/parakeet-tdt-0.6b-v3"),
 })
-GCP_METERED_ASR_ROUTES = frozenset({("openai", "openai/gpt-transcribe")})
+GCP_METERED_ASR_ROUTES = frozenset({
+    ("openai", "openai/gpt-transcribe"), ("fish-audio", "fish-audio/transcribe-1-pro"),
+    ("fish-audio", "fish-audio/transcribe-2-pro"), ("grok", "x-ai/grok-stt-2.0"),
+    ("meta", "meta/muse-voice-transcribe-1.0"), ("google-ai-studio", "google/gemini-3.5-transcribe"),
+})
 # QCP #1044 runs these exact new or repaired native routes on GCP only.
 QCP_1044_GCP_ROUTES = frozenset({
     *(("cohere", "cohere/" + native) for native in COHERE_COMMAND_NATIVE),

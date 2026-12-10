@@ -43,6 +43,7 @@ from scripts.pricing.base import (
 from scripts.pricing.gemini_prices import current_price_source
 from scripts.pricing.manifest import apply_canary_results, models_requiring_canary
 from trusted_router.speech import SPEECH_MODELS
+from trusted_router.transcription import TRANSCRIPTION_MODELS
 
 SLUG = "gemini"
 URL = "https://ai.google.dev/gemini-api/docs/pricing"
@@ -266,6 +267,13 @@ def _probe_generate_content(*, api_key: str | None, native_id: str) -> bool:
 
 
 def _refresh_price(row: dict[str, Any], result: ProviderPricingResult, model_id: str) -> bool:
+    transcription = TRANSCRIPTION_MODELS.get(model_id)
+    if transcription is not None and transcription.provider == "google-ai-studio":
+        row.update(model_type="audio", input_modalities=["audio"], output_modalities=["transcription"],
+                   endpoints=["audio/transcriptions"], billing_unit="tokens",
+                   input_token_price_per_m=transcription.input_token_cost,
+                   output_token_price_per_m=transcription.output_token_cost)
+        return True
     speech = SPEECH_MODELS.get(model_id)
     if speech is not None and speech.provider == "google-ai-studio":
         # These live, explicitly implemented routes use the separate audio tariff
@@ -377,7 +385,7 @@ def fetch() -> ProviderPricingResult:
     )
     result.prices = {
         model_id: price for model_id, price in result.prices.items()
-        if model_id in live_rows and model_id not in SPEECH_MODELS and live_rows[model_id].get("model_type") != "decision"
+        if model_id in live_rows and model_id not in SPEECH_MODELS and model_id not in TRANSCRIPTION_MODELS and live_rows[model_id].get("model_type") != "decision"
     }
     if DECISION_ID in live_rows:
         result.prices[DECISION_ID] = _decision_price(fetch_html(DECISION_PRICE_URL))
@@ -489,6 +497,9 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         priced_ids=set(result.prices) | {
             mid for mid in present_rows if mid in SPEECH_MODELS
             and SPEECH_MODELS[mid].provider == "google-ai-studio"
+        } | {
+            mid for mid in present_rows if mid in TRANSCRIPTION_MODELS
+            and TRANSCRIPTION_MODELS[mid].provider == "google-ai-studio"
         },
         source=result.source,
     )
