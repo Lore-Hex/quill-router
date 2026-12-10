@@ -31,7 +31,7 @@ for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 
     await expect(heroLink).toHaveAttribute("href", "/support?category=model#support-inquiry");
 
     const model = 'ExampleLab/NewModel & "Preview"';
-    await page.getByRole("searchbox", { name: "Search models" }).fill(model);
+    await page.locator(".trnav").getByRole("searchbox", { name: "Search models" }).fill(model);
     const empty = page.locator("[data-model-empty]");
     await expect(empty).toBeVisible();
     await expect(page.locator("[data-model-show-more]")).toBeHidden();

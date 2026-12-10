@@ -33,6 +33,7 @@ html:has(.tbar--catalog){scroll-padding-top:0}
 .models-search-box input::-webkit-search-cancel-button:hover{background:var(--mt-ink)}
 /* The shortcut hint shows only while the box is empty and not in use, and never on touch screens. */
 .models-search-box:focus-within kbd,.models-search-box:has(input:not(:placeholder-shown)) kbd{display:none}
+
 @media (hover:none){.models-search-box kbd{display:none}}
 .models-search-box input::placeholder{color:var(--mt-ink-2)}
 .models-search-box kbd{font:400 11px/1 var(--mt-mono);color:var(--mt-ink-2)}
@@ -114,6 +115,7 @@ html:has(.tbar--catalog){scroll-padding-top:0}
 .models-group-head[hidden]{display:none}
 .models-group-head th{padding:28px 0 12px;border:0;text-align:left;font:600 13px/1.3 var(--mt-mono);letter-spacing:.12em;text-transform:uppercase;color:var(--mt-ink-2)}
 .models-group-head:first-of-type th{padding-top:20px}
+
 @media (max-width:900px){.models-group-head,.models-group-head tr,.models-group-head th{display:block}.models-group-head th{padding:18px 0 10px}}
 /* Card-only pieces (phones and tablets); the table shows these in their own columns. */
 .models-card-facts,.models-card-badge{display:none}
@@ -256,7 +258,9 @@ html:has(.tbar--catalog){scroll-padding-top:0}
 /* Pinned routes: "from $0.633" stays on one line (narrow phones put "from" above the price).
    On tablets the route's model list gives the model name room beside its three prices. */
 .models-pinned-row .models-price{white-space:nowrap}
+
 @media (max-width:520px){.models-pinned-row .models-price small{display:block;margin:0 0 2px}}
+
 @media (min-width:740px) and (max-width:900px){
   .models-pinned-row .models-routes-table tbody>tr{grid-template-columns:2fr repeat(3,minmax(0,1fr))}
 }
