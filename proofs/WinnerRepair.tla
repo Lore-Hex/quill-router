@@ -27,6 +27,16 @@
 (*   or anything else (a refund, a release or a reap), which Python, the    *)
 (*   drain or the reaper writes. Then it closes.                            *)
 (*                                                                          *)
+(*   The edge's insert. The edge admits the hold at the lease's owner, then *)
+(*   inserts the row naming the lease, a step a paused process may reach    *)
+(*   late (section 4.1). Its transaction reads the lease's retirement and   *)
+(*   writes the row only if the lease is not retired, so Spanner orders it  *)
+(*   with the retiring transaction, which writes that retirement; an insert *)
+(*   that finds the lease retired writes nothing, and the edge refunds the  *)
+(*   hold and passes the request to Python. A settle follows the insert,    *)
+(*   since the gateway is answered only after it. Mutant                    *)
+(*   a-late-insert-names-a-retired-lease.                                   *)
+(*                                                                          *)
 (*   The stager. It stages the winner's record from the record topic,       *)
 (*   unless its subscription drops the message first (after 31 days).       *)
 (*                                                                          *)
@@ -95,8 +105,8 @@
 (*                                                                          *)
 (*   - Time. The auditor may quarantine the winner as soon as it reaches    *)
 (*     it, not only ten minutes after its pack; a closed lease may retire   *)
-(*     at any moment once allowed; retention may delete the written rows at *)
-(*     any moment.                                                          *)
+(*     at any moment once allowed, before or after the edge's insert;       *)
+(*     retention may delete the written rows at any moment.                 *)
 (*                                                                          *)
 (* ASSUMPTIONS, each with a mutant that widens it (proofs/manifest.toml)    *)
 (*                                                                          *)
@@ -145,8 +155,9 @@
 (*   QuarantinedIsWon. Only a settle the lease decided is quarantined,      *)
 (*   since the repair worker writes what it finds there as the winner.      *)
 (*                                                                          *)
-(*   RetiredIsWritten. A retired lease has no open row that names it, so no *)
-(*   writer that would ask it is told pending.                              *)
+(*   RetiredIsWritten. A retired lease has no open row that names it, a row *)
+(*   the edge inserts late included, so no writer that would ask it is told *)
+(*   pending.                                                               *)
 (*                                                                          *)
 (*   RetiredIsDone. A retired lease is closed, and its pack is done if it   *)
 (*   decided a settle, so nothing the lease still had to do goes with it.   *)
@@ -160,10 +171,10 @@
 (*   DoneStaysDone. The auditor never undoes the mark on its pack.          *)
 (*                                                                          *)
 (*   Recorded and AuditorFinishes. The request's outcome is recorded at     *)
-(*   last; and a won settle's pack is done at last, which lets its lease    *)
-(*   retire, and stays done with the winner out of the quarantine table for *)
-(*   good, once every node's batch has landed: a person clears one          *)
-(*   quarantined with its rows gone.                                        *)
+(*   last, once the edge's insert wrote its row; and a won settle's pack is *)
+(*   done at last, which lets its lease retire, and stays done with the     *)
+(*   winner out of the quarantine table for good, once every node's batch   *)
+(*   has landed: a person clears one quarantined with its rows gone.        *)
 (***************************************************************************)
 
 EXTENDS Naturals
@@ -185,7 +196,7 @@ VARIABLES
     closed,     \* the lease is closed
     retired,    \* the closed lease's record is deleted
     named,      \* the row keeps its lease's id, so open_lease_id names the lease
-    row,        \* what the request's rows record, or "open"
+    row,        \* what the request's rows record, "open", or "none" before the edge's insert
     rowcopy,    \* the body of a settle the rows record, or "none"
     usage,      \* times the request was counted on its key
     gone,       \* retention deleted the written rows
@@ -209,6 +220,7 @@ vars == << lease, records, audit, faults >>
 Decide(d, c) ==
     /\ decided = "none"
     /\ Backfill => d = "other"
+    /\ d = "settle" => row # "none"
     /\ decided' = d
     /\ carried' = TRUE
     /\ wincopy' = c
@@ -328,7 +340,7 @@ Spoil ==
 
 \* Retention deletes the written rows, 30 days after they were written (B5).
 Expire ==
-    /\ row # "open"
+    /\ row \in {"settle", "other"}
     /\ ~gone
     /\ gone' = TRUE
     /\ UNCHANGED << lease, row, rowcopy, usage, audit, faults >>
@@ -365,6 +377,18 @@ Reap ==
     /\ row' = "other"
     /\ UNCHANGED << lease, rowcopy, usage, gone, audit, faults >>
 
+\* The edge's insert of the row, after the owner admitted its hold, which a
+\* paused process may reach at any moment. Its transaction reads the
+\* lease's retirement and writes the row only if the lease is not retired
+\* (section 4.1); one that finds it retired writes nothing, and the edge
+\* refunds the hold and passes the request to Python
+\* (fastpath/internal/edge/decide_path.go:650).
+Insert ==
+    /\ row = "none"
+    /\ ~retired
+    /\ row' = "open"
+    /\ UNCHANGED << lease, rowcopy, usage, gone, audit, faults >>
+
 \* The sweep retires a closed lease only when its pack is done and no open
 \* row names it, both checked again in the transaction that retires it. A
 \* row that keeps no lease id yet is one the sweep cannot see.
@@ -395,7 +419,7 @@ Init ==
     /\ closed = FALSE
     /\ retired = FALSE
     /\ named = ~Backfill
-    /\ row = "open"
+    /\ row = IF Backfill THEN "open" ELSE "none"
     /\ rowcopy = "none"
     /\ usage = 0
     /\ gone = FALSE
@@ -411,6 +435,7 @@ Decides == (\E c \in Copies : Decide("settle", c)) \/ Decide("other", "none")
 
 Next ==
     \/ Decides
+    \/ Insert
     \/ Close
     \/ Stage
     \/ Drop
@@ -426,8 +451,8 @@ Next ==
 
 \* A closed lease may never retire, a second node never take the pack,
 \* retention never delete the rows, no record fail to match its row, and no
-\* fault has to happen. The lease decides and closes, the stager, the
-\* auditor's nodes, the repair worker, the person, the reaper and the
+\* fault has to happen. The lease decides and closes, the edge's insert, the
+\* stager, the auditor's nodes, the repair worker, the person, the reaper and the
 \* backfill keep doing what they can: a pack not marked done is taken, by
 \* one node or the other, and a node's batch in flight lands. Five of these
 \* stand for things outside this model: the lease decides and closes
@@ -439,6 +464,7 @@ Next ==
 \* repair worker leaves (B6).
 Fairness ==
     /\ WF_vars(Decides)
+    /\ WF_vars(Insert)
     /\ WF_vars(Close)
     /\ WF_vars(Stage)
     /\ WF_vars(\E n \in Nodes : Take(n))
@@ -461,7 +487,7 @@ TypeOK ==
     /\ closed \in BOOLEAN
     /\ retired \in BOOLEAN
     /\ named \in BOOLEAN
-    /\ row \in {"open", "settle", "other"}
+    /\ row \in {"none", "open", "settle", "other"}
     /\ rowcopy \in Copies \cup {"none"}
     /\ usage \in 0..2
     /\ gone \in BOOLEAN
@@ -473,7 +499,7 @@ TypeOK ==
     /\ quar \in BOOLEAN
     /\ faults \in 0..MaxFaults
 
-RecordsTheDecision == row # "open" => row = decided
+RecordsTheDecision == row \in {"settle", "other"} => row = decided
 
 RecordsTheWinner == row = "settle" => rowcopy = wincopy
 
@@ -493,7 +519,7 @@ SkipsWrittenWinner == [][~quar /\ quar' => row # "settle" \/ gone]_vars
 
 DoneStaysDone == [][done => done']_vars
 
-Recorded == <>(row # "open")
+Recorded == <>[](row # "open")
 
 AuditorFinishes == decided = "settle" ~> [](done /\ ~quar)
 

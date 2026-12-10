@@ -1,11 +1,11 @@
 # Every guard of every action, and what breaks when it alone is removed.
 # Written by proofs/guard_sweep.py. Each `why` is written by hand and kept.
 
-inputs_sha256 = "c894d776bdb6b4f41409d151536f740cf9d66b63fb7098ee49742bcdfd278682"
+inputs_sha256 = "33ad0cec888da0491c1708e946b6d2d73b716c319365d825db66d0966c4136ff"
 
 # The distinct states each configuration reaches with every guard in place.
 [states]
-"WinnerRepair.cfg" = 2321
+"WinnerRepair.cfg" = 2325
 "WinnerRepair.backfill.cfg" = 19
 
 [[guard]]
@@ -21,6 +21,11 @@ reaches = "new states"
 why = '''
 The backfill variant's narrowing (WHAT IS ABSTRACTED): its row carries no mark, and Python owns its winners, so the auditor writes none of them. Without it the variant's lease decides a settle, which the auditor then writes as for a marked request: new states, none a claim reads differently, but not the code's. In the main configuration Backfill is FALSE and the guard always holds.
 '''
+
+[[guard]]
+action = "Decide"
+text = '''/\ d = "settle" => row # "none"'''
+breaks = "DoneIsWritten"
 
 [[guard]]
 action = "Close"
@@ -254,7 +259,7 @@ A bound of the model: the faults of every actor together. A record that does not
 
 [[guard]]
 action = "Expire"
-text = '''/\ row # "open"'''
+text = '''/\ row \in {"settle", "other"}'''
 breaks = "GoneWasWritten"
 
 [[guard]]
@@ -329,6 +334,16 @@ reaches = "no new state"
 why = '''
 A retired lease's record is gone and tells the reaper pending. In the main configuration a retired lease has no open row that names it (RetiredIsWritten), so the guard never stops the reaper there. In the backfill variant, without it the reaper learns the decision of a lease retired over an open row it could not see, and writes it: the row says "other", the lease is retired and the row keeps no lease id. The model reaches that state by the reaper writing first and the sweep retiring the lease after, which nothing forbids once the row is written: no new state. With the guard the backfill is what lets that row be recorded (the-backfill-never-runs).
 '''
+
+[[guard]]
+action = "Insert"
+text = '''/\ row = "none"'''
+breaks = "CountedOnce"
+
+[[guard]]
+action = "Insert"
+text = '''/\ ~retired'''
+breaks = "RetiredIsWritten"
 
 [[guard]]
 action = "Retire"

@@ -2895,6 +2895,20 @@ new = '''
     /\ named => row # "open"
 '''
 
+# The edge's insert, reached late by a paused process, writes the row
+# without reading the lease's retirement: an open row then names a lease
+# retired, and later deleted, and a writer that asks it is told pending.
+[[WinnerRepair.mutants]]
+name = "a-late-insert-names-a-retired-lease"
+violates = "RetiredIsWritten"
+old = '''
+    /\ row = "none"
+    /\ ~retired
+'''
+new = '''
+    /\ row = "none"
+'''
+
 # A node whose transaction finds the winner written, and the rows there,
 # quarantines it anyway, a late node's included.
 [[WinnerRepair.mutants]]
@@ -2915,7 +2929,7 @@ name = "retention-deletes-an-open-row"
 violates = "GoneWasWritten"
 old = '''
 Expire ==
-    /\ row # "open"
+    /\ row \in {"settle", "other"}
     /\ ~gone
 '''
 new = '''
@@ -3029,11 +3043,30 @@ new = '''
     /\ UNCHANGED << lease, records, procs, told, toldcopy, sent, sends, faults >>
 '''
 
+# The refusal leaves a handler's call of the settle that has not yet asked
+# the lease waiting to ask it, though Python checks the ticket first.
+[[SettleAnswers.mutants]]
+name = "the-refusal-leaves-calls-waiting"
+violates = "RefusedIsNotAsked"
+old = '''
+    /\ wire' = "refused"
+    /\ pc' = [g \in Procs |-> IF Unasked(g) THEN "idle" ELSE pc[g]]
+    /\ job' = [g \in Procs |-> IF Unasked(g) THEN "look" ELSE job[g]]
+    /\ copy' = [g \in Procs |-> IF Unasked(g) THEN "none" ELSE copy[g]]
+    /\ faults' = faults + 1
+    /\ UNCHANGED << lease, records, ans, told, toldcopy, held, sent, sends >>
+'''
+new = '''
+    /\ wire' = "refused"
+    /\ faults' = faults + 1
+    /\ UNCHANGED << lease, records, procs, told, toldcopy, held, sent, sends >>
+'''
+
 # A retry of a settle its wire refused asks the lease again on that wire,
 # though Python ends it in the error first.
 [[SettleAnswers.mutants]]
 name = "a-retry-asks-on-a-refused-wire"
-violates_property = "RefusedIsNotAsked"
+violates = "RefusedIsNotAsked"
 old = '''
     /\ IF row = "open" /\ wire # "refused"
 '''
@@ -3045,7 +3078,7 @@ new = '''
 # the wire refused, and Python asks the lease for it.
 [[SettleAnswers.mutants]]
 name = "the-edge-hands-on-a-refused-ticket"
-violates_property = "RefusedIsNotAsked"
+violates_property = "PassesALiveTicket"
 old = '''
     /\ EdgeLets("edge")
     /\ wire = "live"

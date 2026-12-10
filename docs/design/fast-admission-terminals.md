@@ -190,11 +190,23 @@ judged by time:
 
 Today a lease is retired at the auditor's close, when no pack is pending
 (`fastpath/internal/store/close.go:119`), or when its last pack is marked done
-(`close.go:324`), and neither looks at the rows. From step 4 each also
-requires that no open row names the lease, by the seek above, in the
-transaction that retires it. Neither comes again for a lease a row kept, so
-the auditor gains a retirement sweep: a third stored generated column on the
-lease, `IF(state = 'closed' AND retire_at IS NULL, closed_at, NULL)`, with a
+(`close.go:324`), and neither looks at the rows. From step 4 each also requires
+that no open row names the lease, by the seek above, in the transaction that
+retires it. A seek finds only rows already written, and the edge writes its row
+after the owner admits the hold, in a step a paused process may reach late
+(`fastpath/internal/edge/decide_path.go:602`, after the admit at `:579`), as
+Python's lease admission does after it asks the lease. So from step 4 every
+leased insert reads the lease's `retire_at` in its own transaction and writes
+the row only if the lease's row is there and not retired. The retiring
+transaction writes that cell after its seek, so Spanner's serializable
+transactions order the two: an insert that commits first is a row the seek
+finds, and one that commits after finds the lease retired, writes nothing, and
+fails as any insert may, which the edge answers by refunding the hold and
+passing the request to Python (`decide_path.go:650`). The read locks that one
+cell, which no renewal writes, and adds one read to an insert that today sends
+only its mutations. Neither comes again for a lease a row kept, so the auditor
+gains a retirement sweep: a third stored generated column on the lease,
+`IF(state = 'closed' AND retire_at IS NULL, closed_at, NULL)`, with a
 null-filtered index, lists the closed leases not yet retired. Every minute the
 sweep retires each one whose packs are done and that no open row names, both
 checked again in the transaction that sets its retirement. The workspace
@@ -229,7 +241,8 @@ admitted before the column existed get no exception. The order is:
 
 1. The DDL, then the edge and then both of Python's admission paths (its lease
    admission and its request-records insert) write `lease_id` on every leased
-   row they admit.
+   row they admit, each reading the lease's `retire_at` in the same
+   transaction (above).
 2. Wait until no old writer is left. The check: the deploy's active-revision
    read (`_active_revision.sh`) shows every region's serving revisions at or
    past the writer's release, and Cloud Run's request count shows no request
@@ -920,9 +933,10 @@ request was recorded. `WinnerRepair` models how a won settle comes to be
 written: a winner quarantined for want of its record, its lease kept by its
 open row, written by the repair worker, two auditor nodes working one pack at
 once, and the lease retired only by the sweep, once no open row names it, a
-backfilled row included; and a winner whose rows retention deleted before a
-pack worked again reached them, or whose record does not match its row,
-quarantined for a person.
+backfilled row included, and a row the edge inserts late fenced by the lease's
+retirement; and a winner whose rows retention deleted before a pack worked
+again reached them, or whose record does not match its row, quarantined for a
+person.
 
 ### 4.5 What follows a settle
 

@@ -1,7 +1,7 @@
 # Every guard of every action, and what breaks when it alone is removed.
 # Written by proofs/guard_sweep.py. Each `why` is written by hand and kept.
 
-inputs_sha256 = "efd7802e89178d3872a89aae71d182610b21bd096379b6f4477fbc72fbf67370"
+inputs_sha256 = "643ab571dfe62810e99264b204aaa245a81b80f11709aca46e43899335a6f41b"
 
 # The distinct states each configuration reaches with every guard in place.
 [states]
@@ -64,7 +64,7 @@ text = '''/\ wire # "refused"'''
 breaks = "nothing"
 reaches = "no new state"
 why = '''
-A wire that refused the settle ends each call of it with an error until the gateway parks the copy and its sweeper replays the older-wire body (Park). Without it the edge takes the refused settle before it is parked, which is where Park leads one step later, since a parked wire differs from a live one only in that it is not refused again: new states, none a claim reads differently. With this guard and its four like it (Send, EdgeSend, Retake, Settled, Missing) only the parked copy reaches the lease, which C3's mutant the-gateway-never-parks relies on.
+A wire that refused the settle ends each call of it with an error until the gateway parks the copy and its sweeper replays the older-wire body (Park). Without it the edge takes the refused settle before it is parked. Each such state is the one reached by the same EdgeSend just before the refusal: Refuse leaves the edge's call going, since the edge reads no ticket, and changes nothing EdgeSend reads or writes: no new state. With this guard and those like it in Send, EdgeSend, Retake, Settled and Missing, and the wire check on Retry's re-ask, no new call of the refused settle starts until it is parked, which C3's mutant the-gateway-never-parks relies on.
 '''
 
 [[guard]]
@@ -142,7 +142,7 @@ text = '''/\ t = "settle" => wire # "refused"'''
 breaks = "nothing"
 reaches = "new states"
 why = '''
-A wire that refused the settle ends each call of it with an error until the gateway parks the copy and its sweeper replays the older-wire body (Park). Without it a retry of the refused settle is answered from the written row before it is parked, which is where Park leads one step later, since a parked wire differs from a live one only in that it is not refused again: new states, none a claim reads differently. With this guard and its four like it (Send, EdgeSend, Retake, Settled, Missing) only the parked copy reaches the lease, which C3's mutant the-gateway-never-parks relies on.
+A wire that refused the settle ends each call of it with an error until the gateway parks the copy and its sweeper replays the older-wire body (Park). Without it a call of the refused settle is answered from the written row before the copy is parked. The states are new, since the wire is not yet parked, but the answer is the row's, the one the parked copy's replay gets once parked, and the claims read only the answers: new states, none a claim reads differently. With this guard and those like it in Send, EdgeSend, Retake, Settled and Missing, and the wire check on Retry's re-ask, no new call of the refused settle starts until it is parked, which C3's mutant the-gateway-never-parks relies on.
 '''
 
 [[guard]]
@@ -182,7 +182,7 @@ text = '''/\ t = "settle" => wire # "refused"'''
 breaks = "nothing"
 reaches = "new states"
 why = '''
-A wire that refused the settle ends each call of it with an error until the gateway parks the copy and its sweeper replays the older-wire body (Park). Without it a retry of the refused settle gets the 404 before it is parked, which is where Park leads one step later: new states, none a claim reads differently. With this guard and its four like it (Send, EdgeSend, Retake, Settled, Missing) only the parked copy reaches the lease, which C3's mutant the-gateway-never-parks relies on.
+A wire that refused the settle ends each call of it with an error until the gateway parks the copy and its sweeper replays the older-wire body (Park). Without it a call of the refused settle gets the 404 before the copy is parked, the answer its parked replay gets once parked: new states, none a claim reads differently. With this guard and those like it in Send, EdgeSend, Retake, Settled and Missing, and the wire check on Retry's re-ask, no new call of the refused settle starts until it is parked, which C3's mutant the-gateway-never-parks relies on.
 '''
 
 [[guard]]
@@ -544,5 +544,5 @@ text = '''/\ wire = "refused"'''
 breaks = "nothing"
 reaches = "new states"
 why = '''
-The gateway parks only what its wire refused. Without it a live settle is parked: the sweeper replays the older-wire body, which reaches the lease as any retry does, and a parked wire is the same as a live one except that it is not refused again: new states, none a claim reads differently.
+The gateway parks only what its wire refused. Without it a live settle is parked: the sweeper replays the older-wire body, which reaches the lease as any retry does, and the wire is not refused again. An edge's call passed through from then on ends in Python's error (PassRefused), as if the edge stopped answering, and the gateway still holds its copy: new states, none a claim reads differently.
 '''

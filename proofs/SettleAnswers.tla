@@ -135,10 +135,13 @@
 (*   CallsKeepTheirBodies. A call keeps the terminal and body the gateway   *)
 (*   sent it, the edge's handed to Python included.                         *)
 (*                                                                          *)
-(*   RefusedIsNotAsked. A wire that refused the settle never asks the lease *)
-(*   for it again: no handler starts a settle's call while the refused copy *)
-(*   waits to be parked, and the edge hands Python a request only while the *)
-(*   wire takes its ticket. Once parked, only the sweeper's replays ask.    *)
+(*   RefusedIsNotAsked. While the refused copy waits to be parked, no       *)
+(*   handler's call of the settle waits to ask the lease: the refusal ends  *)
+(*   every call that has not asked, and no retry or new call starts on that *)
+(*   wire. Once parked, only the sweeper's replays ask.                     *)
+(*                                                                          *)
+(*   PassesALiveTicket. The edge hands Python a request only while the wire *)
+(*   takes its ticket, parked or not.                                       *)
 (*                                                                          *)
 (*   GoneIsRecorded. A terminal whose hold a 404 ended had its request      *)
 (*   recorded first: the rows were written before retention deleted them.   *)
@@ -628,11 +631,12 @@ HeldUntilAnswered ==
 
 GoneIsRecorded == \A t \in Terminals : told[t] = "gone" => row # "open"
 
-RefusedIsNotAsked ==
+RefusedIsNotAsked == wire = "refused" => \A h \in Handlers : ~Unasked(h)
+
+PassesALiveTicket ==
     [][\A h \in Handlers :
-          /\ pc[h] # "ask" /\ pc'[h] = "ask" /\ job'[h] = "settle" => wire # "refused"
-          /\ pc[h] = "idle" /\ pc'[h] = "ask" /\ pc["edge"] # "idle" /\ pc'["edge"] = "idle"
-                 => wire = "live"]_vars
+          pc[h] = "idle" /\ pc'[h] = "ask" /\ pc["edge"] # "idle" /\ pc'["edge"] = "idle"
+              => wire = "live"]_vars
 
 CallsKeepTheirBodies ==
     [][ /\ \A p \in Procs :
