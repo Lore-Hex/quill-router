@@ -150,6 +150,62 @@
         <th scope="col" data-col="res">Up to</th>
       </tr>
     </thead>
+    {#- TrustedRouter routes pinned above the list. They follow the search, the tab (All and Text) and the Privacy
+        filter; Model origin and Open weights hide them, since the model that answers can come from any origin.
+        The arrow opens the models the route sends requests to, in the order it tries them. #}
+    {%- if pinned_routes %}
+    <tbody class="models-group-head" data-pinned-head hidden><tr><th scope="rowgroup" colspan="12">TrustedRouter routes</th></tr></tbody>
+    {%- for route in pinned_routes %}
+    <tbody
+      class="models-table-row models-pinned-row"
+      data-pinned-route
+      data-model-id="{{ route.id }}"
+      data-privacy="{{ route.privacy_level }}"
+      data-search-text="{{ route.search_text }} {{ privacy_badge_label.get(route.privacy_level, '')|lower }} {{ route.member_search_text }}"
+    >
+      <tr>
+        <td class="models-cell-toggle">
+          <button type="button" class="models-routes-toggle" aria-expanded="false" aria-controls="pinned-route-{{ loop.index }}" aria-label="Show the {{ route.members|length }} models {{ route.short_name }} uses" data-route-toggle><span class="models-caret" aria-hidden="true"></span></button>
+        </td>
+        <td class="models-cell-model">
+          <div class="models-name-row"><h2 class="models-name-title"><a href="{{ route.detail_href }}">{% if route.maker_label %}<span class="models-maker">{{ route.maker_label }}</span> {% endif %}{{ route.short_name }}</a></h2>{% if route.privacy_level != 'open' %}<span class="models-badge models-badge-{{ route.privacy_level }} models-card-badge">{{ privacy_badge_label[route.privacy_level] }}</span>{% endif %}</div>
+          <div class="models-name-meta"><code>{{ route.id }}</code><button type="button" class="tr-code-copy models-id-copy" data-copy-model-id="{{ route.id }}" aria-label="Copy model ID {{ route.id }}" title="Copy model ID" hidden></button></div>
+          <p class="models-card-facts"><span>{{ route.members|length }} models</span></p>
+        </td>
+        <td class="models-cell-origin" data-col="origin" data-label="Origin"><span title="The model that answers decides the origin">—</span></td>
+        <td class="models-cell-privacy" data-col="privacy" data-label="Privacy">{% if route.privacy_level != 'open' %}<span class="models-badge models-badge-{{ route.privacy_level }}" data-privacy="{{ route.privacy_level }}">{{ privacy_badge_label[route.privacy_level] }}</span>{% endif %}</td>
+        <td class="models-num" data-col="providers" data-label="Providers">{{ route.members|length }} models</td>
+        <td class="models-num" data-col="in" data-label="Input" data-card-label="Input /1M"><span class="models-price"><small>from</small> {{ route.input_from }}</span><span class="models-unit">/ 1M tokens</span></td>
+        <td class="models-num" data-col="out" data-label="Output" data-card-label="Output /1M"><span class="models-price"><small>from</small> {{ route.output_from }}</span><span class="models-unit">/ 1M tokens</span></td>
+        <td class="models-num" data-col="ctx" data-label="Context"><span title="{{ route.context_length }} tokens">{{ route.context_length_compact }}</span></td>
+        <td class="models-num" data-col="price" data-label="Price">—</td>
+        <td class="models-num" data-col="accepts" data-label="Accepts">—</td>
+        <td class="models-num" data-col="length" data-label="Length">—</td>
+        <td class="models-num" data-col="res" data-label="Up to">—</td>
+      </tr>
+      <tr class="models-routes-panel" id="pinned-route-{{ loop.index }}" hidden>
+        <td colspan="12"><div class="models-routes-box">
+          <div class="models-routes-head"><span class="models-routes-title">Models this route uses</span><span class="models-routes-count">Tried in this order</span></div>
+          <table class="models-routes-table">
+            <thead><tr><th scope="col">Model</th><th scope="col" class="models-route-num">Input · per 1M</th><th scope="col" class="models-route-num">Cached input · per 1M</th><th scope="col" class="models-route-num">Output · per 1M</th></tr></thead>
+            <tbody>
+            {%- for member in route.members %}
+              <tr>
+                <th scope="row" class="models-route-provider"><a href="{{ member.detail_href }}">{% if member.maker_label %}<span class="models-maker">{{ member.maker_label }}</span> {% endif %}{{ member.short_name }}</a></th>
+                <td class="models-route-num" data-label="Input">{{ member.input_price_short or '—' }}</td>
+                <td class="models-route-num" data-label="Cached input">{{ member.cached_input_short or '—' }}</td>
+                <td class="models-route-num" data-label="Output">{{ member.output_price_short or '—' }}</td>
+              </tr>
+            {%- endfor %}
+            </tbody>
+          </table>
+          <div class="models-routes-foot"><a href="{{ route.detail_href }}">See route details</a></div>
+        </div></td>
+      </tr>
+    </tbody>
+    {%- endfor %}
+    <tbody class="models-group-head" data-pinned-head hidden><tr><th scope="rowgroup" colspan="12">All models</th></tr></tbody>
+    {%- endif %}
     {% for model in models %}
     {% set is_media = model.kind in ('image', 'video') %}
     <tbody

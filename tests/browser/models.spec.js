@@ -225,3 +225,28 @@ for (const width of [1440, 390]) {
     }
   });
 }
+
+test("models page pins the Advanced and Professional routes and follows the filters", async ({ page }) => {
+  await page.goto("/models");
+  const pinned = page.locator("[data-pinned-route]:visible");
+  await expect(pinned).toHaveCount(2);
+  await expect(pinned.first()).toHaveAttribute("data-model-id", "trustedrouter/advanced");
+  await expect(page.locator("[data-pinned-head]:visible").first()).toHaveText("TrustedRouter routes");
+
+  const advanced = page.locator('[data-pinned-route][data-model-id="trustedrouter/advanced"]');
+  await advanced.locator("[data-route-toggle]").click();
+  await expect(advanced.locator(".models-routes-table tbody tr")).toHaveCount(4);
+  await expect(advanced.locator(".models-routes-table tbody tr").first()).toContainText("Kimi K3");
+
+  // A member model's name finds the route that uses it.
+  await page.goto("/models?q=kimi");
+  await expect(page.locator("[data-pinned-route]:visible")).toHaveCount(1);
+  await expect(page.locator("[data-pinned-route]:visible")).toHaveAttribute("data-model-id", "trustedrouter/advanced");
+
+  // A route answers with models of any origin, so Model origin and Open weights hide the routes.
+  await page.goto("/models?origin=us");
+  await expect(page.locator("[data-pinned-route]:visible")).toHaveCount(0);
+  await expect(page.locator("[data-pinned-head]:visible")).toHaveCount(0);
+  await page.goto("/models?makes=image");
+  await expect(page.locator("[data-pinned-route]:visible")).toHaveCount(0);
+});

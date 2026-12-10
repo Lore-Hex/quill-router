@@ -30,6 +30,9 @@
     document.querySelectorAll(".tbar--catalog .search kbd, .models-search-box kbd").forEach((hint) => { hint.textContent = "Ctrl K"; });
   }
   const cards = [...explorer.querySelectorAll("[data-model-card]")];
+  // TrustedRouter routes pinned above the list (models.html): outside the counts, the sort and "Show more".
+  const pinnedRows = [...explorer.querySelectorAll("[data-pinned-route]")];
+  const pinnedHeads = [...explorer.querySelectorAll("[data-pinned-head]")];
   const kindTabs = [...explorer.querySelectorAll("[data-model-kind-tab]")];
   const kindRow = explorer.querySelector("[data-model-kind-row]");
   const kindCounts = [...explorer.querySelectorAll("[data-kind-count]")];
@@ -217,9 +220,19 @@
     const visibleSet = new Set(visible);
     cards.forEach((card) => { card.hidden = !visibleSet.has(card); });
 
+    // Model origin and Open weights describe one model; a route can answer with models of any origin.
+    const pinnedFits = (kind === "all" || kind === "text") && originSet.size === 0 && !openWeights.checked;
+    let pinnedShown = 0;
+    pinnedRows.forEach((row) => {
+      row.hidden = !(pinnedFits && (privacyRank[row.dataset.privacy] || 0) >= minimum
+        && window.TRModelSearch.matches(row.dataset.searchText || "", query));
+      if (!row.hidden) pinnedShown += 1;
+    });
+    pinnedHeads.forEach((head, index) => { head.hidden = pinnedShown === 0 || (index > 0 && matches.length === 0); });
+
     const noun = kindNouns[kind] || "";
     count.textContent = `Showing ${visible.length} of ${matches.length} ${noun}${matches.length === 1 ? "model" : "models"}`;
-    empty.hidden = matches.length !== 0;
+    empty.hidden = matches.length !== 0 || pinnedShown > 0;
     showMore.hidden = matches.length <= visible.length;
     if (!showMore.hidden) {
       const remaining = matches.length - visible.length;
@@ -568,9 +581,11 @@
       const panel = document.getElementById(toggle.getAttribute("aria-controls"));
       if (!panel) return;
       const open = toggle.getAttribute("aria-expanded") !== "true";
-      if (open) track("models.comparison_expanded", { model_id: toggle.closest("[data-model-card]").dataset.modelId });
+      if (open) track("models.comparison_expanded", { model_id: toggle.closest("[data-model-id]").dataset.modelId });
       toggle.setAttribute("aria-expanded", String(open));
       panel.hidden = !open;
+      // Pinned routes list their models in the page; only model rows load provider routes.
+      if (!toggle.dataset.endpointsUrl) return;
       if (!open || toggle.dataset.loaded === "true" || toggle.dataset.loading === "true") return;
       const container = panel.querySelector("[data-route-results]");
       toggle.dataset.loading = "true";

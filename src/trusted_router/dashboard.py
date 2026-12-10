@@ -85,7 +85,9 @@ from trusted_router.catalog_aliases import (
     model_search_aliases,
 )
 from trusted_router.catalog_data import (
+    ADVANCED_MODEL_ID,
     AUTHORS_NAMING_NO_MAKER,
+    PROFESSIONAL_MODEL_ID,
     maker_provider_slug,
     model_origin_for_model_id,
 )
@@ -5049,6 +5051,61 @@ def _short_price(micro_dollars: object) -> str:
     return f"${short}"
 
 
+# TrustedRouter routes pinned above the model list on /models. They are the
+# routes customers call to use Pool's Advanced and Professional grades.
+PINNED_CATALOG_ROUTE_IDS: tuple[str, ...] = (ADVANCED_MODEL_ID, PROFESSIONAL_MODEL_ID)
+
+
+def _pinned_catalog_routes(all_models: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
+    """The pinned routes, each with the models it sends requests to, first choice first."""
+    by_id = {str(model["id"]): model for model in all_models}
+    routes: list[dict[str, object]] = []
+    for route_id in PINNED_CATALOG_ROUTE_IDS:
+        view = by_id.get(route_id)
+        if view is None:
+            continue
+        members = [
+            {
+                **by_id[member.id],
+                "cached_input_short": _lowest_short_price(
+                    by_id[member.id].get("cached_prompt_price")
+                ),
+            }
+            for member in meta_candidate_models(route_id)
+            if member.id in by_id
+        ]
+        if not members:
+            continue
+        member_names = " ".join(
+            f"{member['id']} {member.get('name') or ''} {member.get('maker_label') or ''}".lower()
+            for member in members
+        )
+        input_prices = [
+            price for m in members if isinstance(price := m.get("prompt_price_sort"), int | float)
+        ]
+        output_prices = [
+            price
+            for m in members
+            if isinstance(price := m.get("completion_price_sort"), int | float)
+        ]
+        routes.append(
+            {
+                **view,
+                "members": members,
+                "member_search_text": member_names,
+                "input_from": _short_price(min(input_prices, default=None)),
+                "output_from": _short_price(min(output_prices, default=None)),
+            }
+        )
+    return routes
+
+
+def _lowest_short_price(label: object) -> str:
+    """The lowest "$x" in a label such as "$0.0158 to $0.03/1M", shortened as the table shows it."""
+    match = re.search(r"\$([0-9][0-9,]*(?:\.[0-9]+)?)", str(label or ""))
+    return _short_price(float(match.group(1).replace(",", "")) * 1_000_000) if match else ""
+
+
 def public_models_html(settings: Settings, *, model_filter: str = "all") -> str:
     from trusted_router.homepage import callable_catalog_counts, public_catalog_claim
 
@@ -5059,7 +5116,9 @@ def public_models_html(settings: Settings, *, model_filter: str = "all") -> str:
     all_models.sort(key=_model_discovery_sort_key)
     for model in all_models:
         model.update(_catalog_row_facts(model))
-    models = all_models
+    pinned_routes = _pinned_catalog_routes(all_models)
+    pinned_ids = {route["id"] for route in pinned_routes}
+    models = [model for model in all_models if model["id"] not in pinned_ids]
     # Privacy and open weights are filtered in the browser so the controls can be
     # combined; the old ?filter= links preselect those controls. US and EU route
     # filters have no control on the page and stay server-side for old links.
@@ -5075,7 +5134,7 @@ def public_models_html(settings: Settings, *, model_filter: str = "all") -> str:
     elif normalized_filter not in {"zdr", "trusted"}:
         normalized_filter = "all"
     item_list_rows: list[dict[str, object]] = []
-    for model in models:
+    for model in [*pinned_routes, *models]:
         if not model.get("detail_href"):
             continue
         item_list_row: dict[str, object] = {
@@ -5097,6 +5156,7 @@ def public_models_html(settings: Settings, *, model_filter: str = "all") -> str:
                 "privacy policy, and live API routes. Filter open-weight, US, and EU options."
             ),
             models=models,
+            pinned_routes=pinned_routes,
             direct_model_count=direct,
             routing_model_count=callable_ids - direct,
             hero_price_bars=_models_hero_price_bars(all_models),
