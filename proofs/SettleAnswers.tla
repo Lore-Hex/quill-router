@@ -116,6 +116,10 @@
 (*   gateway's copy keeps a settle, so a settle is told the outcome and the *)
 (*   winner's facts, or it retries, even once the lease has decided.        *)
 (*                                                                          *)
+(*   TellsWhatItHeard. A handler the lease told its decision tells the      *)
+(*   gateway that decision, or nothing yet: a refund told that the settle   *)
+(*   won is told so, never kept.                                            *)
+(*                                                                          *)
 (*   HeldUntilAnswered. The gateway drops its copy of a terminal it sent    *)
 (*   only once it has a final answer.                                       *)
 (*                                                                          *)
@@ -547,6 +551,15 @@ ToldTheTruth == \A t \in Terminals : told[t] \in Decisions => told[t] = decided
 WinnersFacts == told["settle"] = "settle" => toldcopy = wincopy
 
 OnlyARefundIsKept == \A t \in Terminals : told[t] = "kept" => t = "refund"
+
+TellsWhatItHeard ==
+    [][\A h \in Handlers :
+          /\ pc[h] = "asked"
+          /\ job[h] \in Terminals
+          /\ ans[h] \in Decisions
+          /\ pc'[h] = "idle"
+          /\ faults' = faults
+          => told'[job[h]] \in {told[job[h]], ans[h]}]_vars
 
 HeldUntilAnswered ==
     \A t \in Terminals :

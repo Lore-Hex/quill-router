@@ -1,7 +1,7 @@
 # Every guard of every action, and what breaks when it alone is removed.
 # Written by proofs/guard_sweep.py. Each `why` is written by hand and kept.
 
-inputs_sha256 = "b9dcd92bfd6493889a1cd14fba6cd93d9fad7d68ffeaef0ad054d5a216aa8f14"
+inputs_sha256 = "fdd64a293459d8451f7c08a2f79754a772fa7d6749b428afb91592e5b7ef76a6"
 
 # The distinct states each configuration reaches with every guard in place.
 [states]
@@ -452,11 +452,7 @@ breaks = "OnlyARefundIsKept"
 [[guard]]
 action = "Keep"
 text = '''/\ ans[h] \notin Decisions'''
-breaks = "nothing"
-reaches = "new states"
-why = '''
-A refund told a decision is then told kept instead of the decision. Kept is final for a refund either way, and RecordHandover has the intent's drain act on the same decision; nothing here reads which final answer a refund got, beyond OnlyARefundIsKept: new states, none a claim reads differently.
-'''
+breaks = "TellsWhatItHeard"
 
 [[guard]]
 action = "PassThrough"

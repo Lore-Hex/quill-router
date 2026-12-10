@@ -1,17 +1,17 @@
 # Every guard of every action, and what breaks when it alone is removed.
 # Written by proofs/guard_sweep.py. Each `why` is written by hand and kept.
 
-inputs_sha256 = "69740c588bd1911b9cbc6ce12b05a5c2481731c9ecb91acba4e7c95ae4a65627"
+inputs_sha256 = "1687ca062531c07ce1959996fa2e2952ba50c5d514a8edb1cbe88739d9109f03"
 
 # The distinct states each configuration reaches with every guard in place.
 [states]
-"WinnerRepair.cfg" = 291
+"WinnerRepair.cfg" = 1279
 "WinnerRepair.backfill.cfg" = 19
 
 [[guard]]
 action = "Decide"
 text = '''/\ decided = "none"'''
-breaks = "QuarantinedIsWon"
+breaks = "RecordsTheDecision"
 
 [[guard]]
 action = "Decide"
@@ -89,7 +89,7 @@ The stager keeps a record it staged, whatever its subscription does after. Witho
 action = "Drop"
 text = '''/\ ~dropped'''
 breaks = "nothing"
-reaches = "new states"
+reaches = "no new state"
 why = '''
 Without it the subscription drops a record it already dropped, which only spends one more fault: new states, since faults count, and none a claim reads differently.
 '''
@@ -103,23 +103,33 @@ A bound of the model: the faults of every actor together. A record the stager's 
 '''
 
 [[guard]]
-action = "AuditorWrite"
+action = "Take"
 text = '''/\ decided = "settle"'''
 breaks = "QuarantinedIsWon"
 
 [[guard]]
-action = "AuditorWrite"
+action = "Take"
 text = '''/\ carried'''
 breaks = "nothing"
 reaches = "no new state"
 why = '''
-Every decision here comes with the rows to write, so `carried` holds whenever the lease decided. Assumption B1's mutant, a-settle-without-its-rows, decides one without them; there the guard keeps the auditor from writing or quarantining a record it does not have, and Recorded fails: no new state.
+Every decision here comes with the rows to write, so `carried` holds whenever the lease decided. Assumption B1's mutant, a-settle-without-its-rows, decides one without them; there the guard keeps a node from taking a pack whose winner has no rows to write, and Recorded fails: no new state.
 '''
 
 [[guard]]
-action = "AuditorWrite"
-text = '''/\ aud = "done" => ~gone'''
+action = "Take"
+text = '''/\ ~done'''
 breaks = "AuditorFinishes"
+
+[[guard]]
+action = "Take"
+text = '''/\ node[n] = "idle"'''
+breaks = "AuditorFinishes"
+
+[[guard]]
+action = "AuditorWrite"
+text = '''/\ node[n] = "busy"'''
+breaks = "QuarantinedIsWon"
 
 [[guard]]
 action = "AuditorWrite"
@@ -154,13 +164,17 @@ A bound of the model: the faults of every actor together. A winner whose record 
 
 [[guard]]
 action = "AuditorDone"
-text = '''/\ aud = "wrote"'''
+text = '''/\ node[n] = "wrote"'''
 breaks = "DoneIsWritten"
 
 [[guard]]
 action = "AuditorCrash"
-text = '''/\ aud = "wrote"'''
-breaks = "RetiredIsDone"
+text = '''/\ node[n] # "idle"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Without it a node with no batch in flight fails: nothing changes but a fault spent, which leaves fewer for the rest of the run: new states, none a claim reads differently.
+'''
 
 [[guard]]
 action = "AuditorCrash"
@@ -191,11 +205,7 @@ Without it the repair worker clears an entry whose rows are gone, writing nothin
 [[guard]]
 action = "Repair"
 text = '''/\ staged \/ dropped'''
-breaks = "nothing"
-reaches = "new states"
-why = '''
-Where the repair worker finds the winner's record: staged, or in the archive once the stager's subscription dropped it (B2). Without it the worker writes the winner from the lease's body before either has it, the same body, since only a decided settle is quarantined (QuarantinedIsWon): new states, none a claim reads differently. The guard is there for progress: a worker that reads only the stager never repairs a dropped record (the-repair-waits-for-the-stager).
-'''
+breaks = "RecordsTheWinner"
 
 [[guard]]
 action = "Expire"
@@ -264,7 +274,7 @@ Retiring a retired lease again is a step to the same state.
 
 [[guard]]
 action = "Retire"
-text = '''/\ decided = "settle" => aud = "done"'''
+text = '''/\ decided = "settle" => done'''
 breaks = "RetiredIsDone"
 
 [[guard]]

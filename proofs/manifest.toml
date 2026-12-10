@@ -1246,6 +1246,19 @@ new = '''
     /\ UNCHANGED << lease, records, zr, zerohandlers, gateway, faults >>
 '''
 
+# A handler the lease told that the settle won answers its refund kept: its
+# intent stays pending until the drain asks again, instead of ending then.
+[[RecordHandover.mutants]]
+name = "a-told-refund-is-kept"
+violates_property = "TellsWhatItHeard"
+old = '''
+    /\ job[h] = "refund"
+    /\ ans[h] \notin Decisions
+'''
+new = '''
+    /\ job[h] = "refund"
+'''
+
 # A refund told that the settle won leaves its intent pending, for the drain
 # to find later. Reaching it takes a third send: a refund kept, a settle that
 # wins, and the refund again.
@@ -2706,75 +2719,85 @@ new = '''
     /\ quar' = FALSE
 '''
 
-# The pack is marked done before any transaction of it landed.
+# A node marks the pack done before its transaction lands.
 [[WinnerRepair.mutants]]
 name = "done-before-writing"
 violates = "DoneIsWritten"
 old = '''
-    /\ aud = "wrote"
-    /\ aud' = "done"
+    /\ node[n] = "wrote"
+    /\ done' = TRUE
 '''
 new = '''
-    /\ decided = "settle"
-    /\ aud' = "done"
+    /\ node[n] # "idle"
+    /\ done' = TRUE
 '''
 
-# The auditor reaches a pack whose lease decided no settle and, with no
-# record staged, quarantines it: the repair worker would write a winner the
-# lease never chose.
+# A node takes a pack whose lease decided no settle and, with no record
+# staged, quarantines it: the repair worker would write a winner the lease
+# never chose.
 [[WinnerRepair.mutants]]
 name = "the-auditor-quarantines-without-a-win"
 violates = "QuarantinedIsWon"
 old = '''
-AuditorWrite ==
+Take(n) ==
     /\ decided = "settle"
     /\ carried
 '''
 new = '''
-AuditorWrite ==
+Take(n) ==
     /\ carried
 '''
 
-# A crash after the pack was marked done takes the mark back.
+# A node that fails after the other marked the pack done takes the mark back.
 [[WinnerRepair.mutants]]
 name = "a-crash-undoes-the-mark"
 violates_property = "DoneStaysDone"
 old = '''
-    /\ aud = "wrote"
-    /\ faults < MaxFaults
+    /\ faults' = faults + 1
+    /\ UNCHANGED << lease, records, staged, dropped, done, quar >>
 '''
 new = '''
-    /\ aud # "idle"
-    /\ faults < MaxFaults
+    /\ faults' = faults + 1
+    /\ done' = FALSE
+    /\ UNCHANGED << lease, records, staged, dropped, quar >>
 '''
 
-# The auditor never marks its pack done, so the lease never retires.
+# No node is sure to mark the pack done, so the lease never retires.
 [[WinnerRepair.mutants]]
 name = "the-auditor-never-marks"
 violates_property = "AuditorFinishes"
 old = '''
-    /\ WF_vars(AuditorDone)
+    /\ \A n \in Nodes : WF_vars(AuditorDone(n))
 '''
 new = '''
 '''
 
-# A node that finds the row already written stops before marking the pack:
-# after the first node wrote it and crashed, nobody marks it done.
+# A node's transaction for a row already written never lands: after the
+# node that wrote it failed before the mark, nobody marks the pack done.
 [[WinnerRepair.mutants]]
 name = "a-written-row-stops-the-batch"
 violates_property = "AuditorFinishes"
 old = '''
-    /\ decided = "settle"
-    /\ carried
-    /\ aud = "done" => ~gone
-    /\ \/ /\ staged
+AuditorWrite(n) ==
+    /\ node[n] = "busy"
 '''
 new = '''
-    /\ decided = "settle"
-    /\ carried
-    /\ aud = "done" => ~gone
+AuditorWrite(n) ==
+    /\ node[n] = "busy"
     /\ row = "open"
-    /\ \/ /\ staged
+'''
+
+# The repair worker writes a quarantined winner before the stager or the
+# archive gives it the record: it knows which body won, not its facts.
+[[WinnerRepair.mutants]]
+name = "the-repair-writes-without-its-record"
+violates = "RecordsTheWinner"
+old = '''
+    /\ ~gone
+    /\ staged \/ dropped
+'''
+new = '''
+    /\ ~gone
 '''
 
 # The repair worker writes the winner and leaves its entry in the table.
@@ -2783,11 +2806,11 @@ name = "the-repair-leaves-it-listed"
 violates_property = "AuditorFinishes"
 old = '''
     /\ quar' = FALSE
-    /\ UNCHANGED << lease, gone, staged, dropped, aud, faults >>
+    /\ UNCHANGED << lease, gone, staged, dropped, node, done, faults >>
 '''
 new = '''
     /\ quar' = quar
-    /\ UNCHANGED << lease, gone, staged, dropped, aud, faults >>
+    /\ UNCHANGED << lease, gone, staged, dropped, node, done, faults >>
 '''
 
 # The sweep retires a lease whose row is still open: whoever must record
@@ -2796,11 +2819,11 @@ new = '''
 name = "the-lease-retires-first"
 violates = "RetiredIsWritten"
 old = '''
-    /\ decided = "settle" => aud = "done"
+    /\ decided = "settle" => done
     /\ named => row # "open"
 '''
 new = '''
-    /\ decided = "settle" => aud = "done"
+    /\ decided = "settle" => done
 '''
 
 # The sweep retires a lease whose won settle's pack is not done: the pack
@@ -2810,7 +2833,7 @@ name = "the-lease-retires-before-its-pack"
 violates = "RetiredIsDone"
 old = '''
     /\ ~retired
-    /\ decided = "settle" => aud = "done"
+    /\ decided = "settle" => done
     /\ named => row # "open"
 '''
 new = '''
@@ -2818,12 +2841,11 @@ new = '''
     /\ named => row # "open"
 '''
 
-# A node whose transaction lands after the winner was written quarantines it
-# anyway. The repair worker writes nothing and clears it, the node may land
-# again, and the winner goes in and out of the table for good.
+# A node whose transaction finds the winner written, and the rows there,
+# quarantines it anyway, a late node's included.
 [[WinnerRepair.mutants]]
-name = "a-late-node-quarantines-a-written-winner"
-violates_property = "AuditorFinishes"
+name = "a-node-quarantines-a-written-winner"
+violates_property = "SkipsWrittenWinner"
 old = '''
           /\ quar' = IF row = "settle" /\ ~gone THEN quar ELSE TRUE
 '''
@@ -2845,17 +2867,6 @@ Expire ==
 new = '''
 Expire ==
     /\ ~gone
-'''
-
-# A node lands after its pack was marked done and after retention deleted
-# the rows, and quarantines the winner again each time a person clears it.
-[[WinnerRepair.mutants]]
-name = "a-late-node-lands-after-retention"
-violates_property = "AuditorFinishes"
-old = '''
-    /\ aud = "done" => ~gone
-'''
-new = '''
 '''
 
 # Nobody resolves a winner quarantined with its rows gone: written, its
@@ -2889,13 +2900,13 @@ new = '''
 name = "a-crash-without-bound"
 violates = "TypeOK"
 old = '''
-    /\ aud = "wrote"
+    /\ node[n] # "idle"
     /\ faults < MaxFaults
-    /\ aud' = "idle"
+    /\ node' = [node EXCEPT ![n] = "idle"]
 '''
 new = '''
-    /\ aud = "wrote"
-    /\ aud' = "idle"
+    /\ node[n] # "idle"
+    /\ node' = [node EXCEPT ![n] = "idle"]
 '''
 
 [SettleAnswers]
@@ -3125,7 +3136,6 @@ new = '''
     /\ \E r \in sent : r[1] = "settle" /\ copy' = [copy EXCEPT ![h] = r[2], !["edge"] = "none"]
 '''
 
-# A bound of the model: a refusal past MaxFaults leaves the model's types.
 # Retention deletes the rows of a request nobody has recorded: a call
 # finds them gone, and the gateway, told 404, drops a terminal that was
 # never recorded.
@@ -3142,6 +3152,20 @@ Expire ==
     /\ ~gone
 '''
 
+# A handler the lease told that the settle won answers its refund kept:
+# the gateway forgets the refund, told nothing of the outcome.
+[[SettleAnswers.mutants]]
+name = "a-told-refund-is-kept"
+violates_property = "TellsWhatItHeard"
+old = '''
+    /\ job[h] = "refund"
+    /\ ans[h] \notin Decisions
+'''
+new = '''
+    /\ job[h] = "refund"
+'''
+
+# A bound of the model: a refusal past MaxFaults leaves the model's types.
 [[SettleAnswers.mutants]]
 name = "a-refusal-without-bound"
 violates = "TypeOK"

@@ -209,6 +209,11 @@
 (*   IntentDoneIsWritten. The refund's intent is done only once the rows    *)
 (*   are written, or once a settle won, which the auditor writes.           *)
 (*                                                                          *)
+(*   TellsWhatItHeard. A handler the lease told its decision tells the      *)
+(*   gateway that decision, or nothing yet, never kept: so a refund told    *)
+(*   that the settle won ends its intent then (WonEndsTheIntent), not when  *)
+(*   the drain asks again.                                                  *)
+(*                                                                          *)
 (*   WonEndsTheIntent. A refund told that the settle won, before the        *)
 (*   auditor writes it, leaves no intent pending or dead.                   *)
 (*                                                                          *)
@@ -825,6 +830,11 @@ ZeroReapKeepsTheSettle == told["settle"] = "zero" => nocost = 1
 KeptIsKept == told["refund"] = "kept" => decided # "none" \/ intent \in Guarding
 
 IntentDoneIsWritten == intent = "done" => row # "open" \/ decided = "settle"
+
+TellsWhatItHeard ==
+    [][\A h \in Handlers :
+          pc[h] = "asked" /\ ans[h] \in Decisions /\ pc'[h] = "idle" /\ faults' = faults
+              => told'[job[h]] \in {told[job[h]], ans[h]}]_vars
 
 WonEndsTheIntent == told["refund"] = "settle" /\ row = "open" => intent \notin Guarding
 

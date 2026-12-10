@@ -1,7 +1,7 @@
 # Every guard of every action, and what breaks when it alone is removed.
 # Written by proofs/guard_sweep.py. Each `why` is written by hand and kept.
 
-inputs_sha256 = "a739cbeb4d36399a9f4cfaf35ce3981403f9be123504afab3a0e2b8b1f27d9cd"
+inputs_sha256 = "8d0bc9641e5a7ab75cdb307d24a2d649b5c4062a334ef7b5fca68a06af095dfe"
 
 # The distinct states each configuration reaches with every guard in place.
 [states]
@@ -306,11 +306,7 @@ breaks = "OnlySent"
 [[guard]]
 action = "Keep"
 text = '''/\ ans[h] \notin Decisions'''
-breaks = "nothing"
-reaches = "new states"
-why = '''
-A refund told a decision then keeps an intent instead of acting on it. The drain asks again and acts on the same decision: it writes a refund or a reap, or marks the intent done when the settle won (DrainWon), so the request is recorded a little later: new states, none a claim reads differently.
-'''
+breaks = "TellsWhatItHeard"
 
 [[guard]]
 action = "DrainWon"
