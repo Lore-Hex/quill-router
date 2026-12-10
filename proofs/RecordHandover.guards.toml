@@ -1,36 +1,26 @@
 # Every guard of every action, and what breaks when it alone is removed.
 # Written by proofs/guard_sweep.py. Each `why` is written by hand and kept.
 
-inputs_sha256 = "c0d12e89840de2d13bd09daab0b6a4bd076e9a60941567dd83877b640d523ced"
+inputs_sha256 = "43d284f877bd6ff057c90d458434449416e9986f978c3c0862edadb026e82b10"
 
 # The distinct states each configuration reaches with every guard in place.
 [states]
-"RecordHandover.cfg" = 1311003
-"RecordHandover.backfill.cfg" = 168
-"RecordHandover.live.cfg" = 154190
-"RecordHandover.snapshot.cfg" = 657405
-"RecordHandover.three.cfg" = 167915
+"RecordHandover.cfg" = 326244
+"RecordHandover.live.cfg" = 62126
+"RecordHandover.snapshot.cfg" = 241229
+"RecordHandover.three.cfg" = 60566
 
 [[guard]]
 action = "Send"
 text = '''/\ pc[h] = "idle"'''
 breaks = "CallsKeepTheirBodies"
-
-[[guard]]
-action = "Send"
-text = '''/\ ~Backfill'''
-breaks = "nothing"
-reaches = "new states"
-why = '''
-The backfill variant's narrowing (WHAT IS ABSTRACTED): its row was admitted before the column and carries no mark, and a settle of it writes today's intent, which is not this model's, so no terminal arrives there. Without it the variant takes terminals on that row as if the row were marked: new states, none a claim reads differently, since the model handles them as it handles the marked request, but they are not the code's. In every other configuration Backfill is FALSE and the guard always holds.
-'''
 
 [[guard]]
 action = "Send"
 text = '''/\ sends < MaxSends'''
 breaks = "TypeOK"
 why = '''
-A bound of the model: the terminals the gateway sends, retries with other bytes included.
+A bound of the model: the terminals the gateway sends, retries included.
 '''
 
 [[guard]]
@@ -39,117 +29,7 @@ text = '''/\ row = "open"'''
 breaks = "nothing"
 reaches = "new states"
 why = '''
-Without it the gateway sends a new terminal after the row is written, and Python asks the lease instead of answering from the row. The lease has decided: the handler is told the decision, which the row records, and acts on it, its write claiming nothing; while the lease drains, its terminal is recorded in the drain log and it answers retry, which the row then answers (Settled); once the lease has retired it is told pending, and the same. Either way the gateway holds its copy until an answer that is the lease's decision. New states, since a body may first be sent after the row is written, none a claim reads differently. OnlySent reads the winner's body, the intent and the drain log, and a row the drain log takes after the decision decides nothing.
-'''
-
-[[guard]]
-action = "Send"
-text = '''/\ t = "settle" => wire # "refused"'''
-breaks = "nothing"
-reaches = "new states"
-why = '''
-A wire that refused the settle ends each call of it with an error until the gateway parks the copy and its sweeper replays the older-wire body (Park). Without it a new send of the refused settle reaches Python before it is parked, which is where Park leads one step later, since a parked wire differs from a live one only in that it is not refused again: new states, none a claim reads differently. With this guard and its three like it (Send, EdgeSend, Retake, Settled) only the parked copy reaches the lease, which A7's mutant the-gateway-never-parks relies on.
-'''
-
-[[guard]]
-action = "EdgeSend"
-text = '''/\ pc["edge"] = "idle"'''
-breaks = "CallsKeepTheirBodies"
-
-[[guard]]
-action = "EdgeSend"
-text = '''/\ ~Backfill'''
-breaks = "nothing"
-reaches = "new states"
-why = '''
-The backfill variant's narrowing (WHAT IS ABSTRACTED): its row was admitted before the column and carries no mark, and a settle of it writes today's intent, which is not this model's, so no terminal arrives there. Without it the edge takes a settle of that row as if the row were marked: new states, none a claim reads differently, since the model handles them as it handles the marked request, but they are not the code's. In every other configuration Backfill is FALSE and the guard always holds.
-'''
-
-[[guard]]
-action = "EdgeSend"
-text = '''/\ sends < MaxSends'''
-breaks = "TypeOK"
-why = '''
-A bound of the model: the terminals the gateway sends, retries with other bytes included.
-'''
-
-[[guard]]
-action = "EdgeSend"
-text = '''/\ row = "open"'''
-breaks = "nothing"
-reaches = "new states"
-why = '''
-Without it the edge takes a settle after the row is written and asks the owner. The lease has decided: told the settle won, the edge answers with the winner's facts, which the row records; told anything else, or with the owner gone, it passes the settle through to Python, which asks the lease as for Send. New states, since a body may first be sent after the row is written, none a claim reads differently.
-'''
-
-[[guard]]
-action = "EdgeSend"
-text = '''/\ wire # "refused"'''
-breaks = "nothing"
-reaches = "new states"
-why = '''
-A wire that refused the settle ends each call of it with an error until the gateway parks the copy and its sweeper replays the older-wire body (Park). Without it the edge takes the refused settle before it is parked, which is where Park leads one step later, since a parked wire differs from a live one only in that it is not refused again: new states, none a claim reads differently. With this guard and its three like it (Send, EdgeSend, Retake, Settled) only the parked copy reaches the lease, which A7's mutant the-gateway-never-parks relies on.
-'''
-
-[[guard]]
-action = "Retake"
-text = '''/\ pc[h] = "idle"'''
-breaks = "CallsKeepTheirBodies"
-
-[[guard]]
-action = "Retake"
-text = '''/\ row = "open"'''
-breaks = "AnsweredAtLast"
-cfg = "live"
-
-[[guard]]
-action = "Retake"
-text = '''/\ held[t]'''
-breaks = "nothing"
-reaches = "new states"
-why = '''
-Without it the gateway resends a terminal it no longer holds: one it has a final answer for, or a refund told it is kept. That is a second send of a body it sent before, which Send allows within its bound; here it costs nothing against the bound. The handler asks the lease, which tells it the decision once there is one, so a second final answer is the first again (ToldTheTruth), and a refund kept again finds its intent there. New states, with more calls than the bound allows, none a claim reads differently. HeldUntilAnswered reads only a copy the gateway dropped, which was answered.
-'''
-
-[[guard]]
-action = "Retake"
-text = '''/\ << t, c >> \in sent'''
-breaks = "OnlySent"
-
-[[guard]]
-action = "Retake"
-text = '''/\ t = "settle" => wire # "refused"'''
-breaks = "nothing"
-reaches = "new states"
-why = '''
-A wire that refused the settle ends each call of it with an error until the gateway parks the copy and its sweeper replays the older-wire body (Park). Without it a retry of the refused settle reaches Python before it is parked, which is where Park leads one step later, since a parked wire differs from a live one only in that it is not refused again: new states, none a claim reads differently. With this guard and its three like it (Send, EdgeSend, Retake, Settled) only the parked copy reaches the lease, which A7's mutant the-gateway-never-parks relies on.
-'''
-
-[[guard]]
-action = "Retake"
-text = '''/\ \A g \in Handlers \cup {"edge"} : job[g] # t'''
-breaks = "nothing"
-reaches = "new states"
-why = '''
-Without it the gateway resends a terminal while a call for it is still in flight, as a gateway whose call timed out while Python was only slow does. Both calls ask the lease with bodies the gateway sent for that terminal, and each answer is the lease's decision or not final, so the two act as two sends of one terminal do. New states, none a claim reads differently. The guard only keeps the model small: here a retry follows a crash.
-'''
-
-[[guard]]
-action = "Settled"
-text = '''/\ pc[h] = "idle"'''
-breaks = "nothing"
-reaches = "new states"
-why = '''
-Without it a handler busy with one call answers another terminal from the written row. Settled moves no process, so the call in flight goes on as it was, and the answer is the row's outcome, as an idle handler's would be; with one handler, as in the variants, no other is free to give it. New states, none a claim reads differently.
-'''
-
-[[guard]]
-action = "Settled"
-text = '''/\ ~Backfill'''
-breaks = "nothing"
-reaches = "new states"
-why = '''
-The backfill variant's narrowing (WHAT IS ABSTRACTED): its row was admitted before the column and carries no mark, and a settle of it writes today's intent, which is not this model's, so no terminal arrives there. Without it a terminal of that row is answered from its record as if the row were marked: new states, none a claim reads differently, since the model handles them as it handles the marked request, but they are not the code's. In every other configuration Backfill is FALSE and the guard always holds.
+Without it the gateway sends a new terminal after the row is written, and Python asks the lease instead of answering from the row. The lease has decided: the handler is told the decision, which the row records, and acts on it, its write claiming nothing; while the lease drains, its terminal is recorded in the drain log and it answers retry, or for a refund keeps an intent, which the drain marks done at once (DrainDone). New states, since a body may first be sent after the row is written, none a claim reads differently. OnlySent reads the winner's body, the intent and the drain log, and a row the drain log takes after the decision decides nothing.
 '''
 
 [[guard]]
@@ -158,32 +38,6 @@ text = '''/\ row # "open"'''
 breaks = "TypeOK"
 why = '''
 With the row open there is no record to answer from: the gateway would be told "open", no answer at all, which TypeOK reports first. A terminal sent while the row is open asks the lease instead (Send).
-'''
-
-[[guard]]
-action = "Settled"
-text = '''/\ t = "settle" => wire # "refused"'''
-breaks = "nothing"
-reaches = "new states"
-why = '''
-A wire that refused the settle ends each call of it with an error until the gateway parks the copy and its sweeper replays the older-wire body (Park). Without it a retry of the refused settle is answered from the written row before it is parked, which is where Park leads one step later, since a parked wire differs from a live one only in that it is not refused again: new states, none a claim reads differently. With this guard and its three like it (Send, EdgeSend, Retake, Settled) only the parked copy reaches the lease, which A7's mutant the-gateway-never-parks relies on.
-'''
-
-[[guard]]
-action = "Settled"
-text = '''/\ sends < MaxSends'''
-breaks = "TypeOK"
-why = '''
-A bound of the model: the terminals the gateway sends, retries with other bytes included.
-'''
-
-[[guard]]
-action = "Settled"
-text = '''/\ held[t]'''
-breaks = "nothing"
-reaches = "new states"
-why = '''
-Without it a terminal the gateway does not hold is answered from the row without counting a send: one never sent, or one already answered. The answer is the row's outcome, which is the lease's decision (RecordsTheDecision), with the winner's facts for a settle (RecordsTheWinner); a settle that finds a zero reap's mark writes its records at no cost only if they are absent (NoCostOnce). New states, with answers past the bound, none a claim reads differently. HeldUntilAnswered reads only a copy the gateway dropped, and a terminal never sent has none.
 '''
 
 [[guard]]
@@ -203,7 +57,7 @@ text = '''/\ row = "open"'''
 breaks = "nothing"
 reaches = "new states"
 why = '''
-With the row written the lease has decided. The drain's ask is answered with the decision (Decided), recorded in the drain log while the lease drains, told pending once the lease has retired, or the drain gives up. An end is written again, claiming nothing, and the intent marked done, as DrainDone would; a settle that won marks it done too (DrainWon); anything else leaves it for DrainDone: new states, none a claim reads differently.
+With the row written the lease has decided. The drain's ask is answered with the decision (Decided), recorded in the drain log while the lease drains, or the drain gives up. An end is written again, claiming nothing, and the intent marked done, as DrainDone would; a settle that won marks it done too (DrainWon); anything else leaves it for DrainDone: new states, none a claim reads differently.
 '''
 
 [[guard]]
@@ -220,7 +74,7 @@ breaks = "KeptIsKept"
 action = "ReaperTake"
 text = '''/\ pc["reaper"] = "idle"'''
 breaks = "Recorded"
-cfg = "backfill"
+cfg = "live"
 
 [[guard]]
 action = "ReaperTake"
@@ -228,7 +82,7 @@ text = '''/\ row = "open"'''
 breaks = "nothing"
 reaches = "new states"
 why = '''
-With the row written the lease has decided: the reaper is answered with the decision, or pending once the lease has retired, and its write claims nothing: new states, none a claim reads differently.
+With the row written the lease has decided: the reaper is answered with the decision, and its write claims nothing: new states, none a claim reads differently.
 '''
 
 [[guard]]
@@ -265,7 +119,7 @@ Without it a lease whose owner is gone decides a terminal it is asked about dire
 [[guard]]
 action = "Decide"
 text = '''/\ decided = "none"'''
-breaks = "WinnersFacts"
+breaks = "RecordsTheWinner"
 
 [[guard]]
 action = "Decided"
@@ -283,35 +137,17 @@ Telling an undecided lease's state answers "none", the answer of a call that fai
 
 [[guard]]
 action = "Decided"
-text = '''/\ ~retired'''
+text = '''/\ job[p] = "look" \/ up \/ closed \/ Logged(p)'''
 breaks = "nothing"
 reaches = "new states"
 why = '''
-A lease retires only once its row is written, or, in the backfill variant, while its row keeps no lease id, and then the backfill clears the retirement before the row needs the lease. Here a retired lease tells pending, the harder case: the code keeps its record seven days, and it would tell its decision. Without the guard a process told after retirement gets the decision, which the row records or the lease tells again once the backfill brings it back: new states, none a claim reads differently.
-'''
-
-[[guard]]
-action = "Decided"
-text = '''/\ IF p = "edge" THEN up ELSE job[p] = "look" \/ up \/ closed \/ Logged(p)'''
-breaks = "nothing"
-reaches = "new states"
-why = '''
-While the lease drains, the front door records a terminal in the drain log and tells the decision only to the reaper's look and to a terminal the log already has, until the lease is closed; the edge asks only the owner. Without the guard any terminal, the edge's too, is told the decision then, and acted on as it would be once the lease is closed, only sooner: new states, none a claim reads differently.
+With the owner gone and the lease not closed, a terminal goes to the drain log, which does not know the decision, unless the log already has it (step 6). Without it such a terminal is told the decision anyway, as a closed lease or a live owner would tell it. It is the lease's decision, so the handler acts on it as on any answer: it writes an end, claiming open rows; a settle that won writes nothing; a refund told the settle won ends its intent. New states, none a claim reads differently. What the gateway may be told for a terminal the drain log took is SettleAnswers' (recorded-is-finished).
 '''
 
 [[guard]]
 action = "Record"
 text = '''/\ pc[p] = "ask"'''
 breaks = "CallsKeepTheirBodies"
-
-[[guard]]
-action = "Record"
-text = '''/\ p # "edge"'''
-breaks = "nothing"
-reaches = "new states"
-why = '''
-The edge never writes the drain log, so that one settle is never there twice. Here the log keeps each terminal and body once, so a row the edge appends is the row Python would append for the same body, and the edge, told "recorded", passes the settle through to Python: new states, none a claim reads differently. The rule is about the code's rows, which this model never counts twice.
-'''
 
 [[guard]]
 action = "Record"
@@ -345,23 +181,16 @@ An idle reaper told "none" is one that took the request and looked; one already 
 action = "Look"
 text = '''/\ decided = "none"'''
 breaks = "Recorded"
-cfg = "backfill"
-
-[[guard]]
-action = "Gone"
-text = '''/\ pc[p] = "ask"'''
-breaks = "CallsKeepTheirBodies"
-
-[[guard]]
-action = "Gone"
-text = '''/\ retired'''
-breaks = "Recorded"
-cfg = "backfill"
+cfg = "live"
 
 [[guard]]
 action = "Fail"
 text = '''/\ pc[p] = "ask"'''
-breaks = "OnlySent"
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Without it a process that is idle, or already answered, is answered "none" for a fault. One already answered loses its answer, as Lose does. An idle one is left answered with no terminal: the drain and the reaper leave (DrainLeave, ReaperLeave), and a handler acts on nothing, its call stuck until it crashes, which only keeps the zero-reap handlers' release waiting (DropHandlers, which nothing forces): new states, none a claim reads differently.
+'''
 
 [[guard]]
 action = "Fail"
@@ -407,7 +236,7 @@ A bound of the model: the faults of every actor together.
 
 [[guard]]
 action = "Won"
-text = '''/\ pc[p] = "asked"'''
+text = '''/\ pc[h] = "asked"'''
 breaks = "nothing"
 reaches = "no new state"
 why = '''
@@ -416,13 +245,8 @@ Only an answered process has an answer: an idle one has no job and none, and one
 
 [[guard]]
 action = "Won"
-text = '''/\ ans[p] = "settle"'''
-breaks = "ToldTheTruth"
-
-[[guard]]
-action = "Won"
-text = '''/\ job[p] = "settle" => Readable(p)'''
-breaks = "WinnersFacts"
+text = '''/\ ans[h] = "settle"'''
+breaks = "IntentDoneIsWritten"
 
 [[guard]]
 action = "Otherwise"
@@ -444,7 +268,7 @@ text = '''/\ pc[h] = "asked"'''
 breaks = "nothing"
 reaches = "new states"
 why = '''
-Without it a handler still asking for a settle takes the retry branch with no answer. While the row is open that leaves it asking, as it was; once the row is written it drops its call, as after a crash but without counting a fault, and the gateway, which still holds its copy, is answered from the row (Settled): new states, none a claim reads differently.
+Without it a handler still asking for a settle ends its call before the lease answers, writing nothing, as after a crash but without counting a fault; the gateway may send it again: new states, none a claim reads differently.
 '''
 
 [[guard]]
@@ -453,16 +277,16 @@ text = '''/\ job[h] = "settle"'''
 breaks = "nothing"
 reaches = "new states"
 why = '''
-A refund told anything but a decision is then asked again, or dropped for the gateway's retry once the row is written, instead of kept: no intent is written, and the gateway holds its copy until the lease's decision or the row answers it: new states, none a claim reads differently. Section 4.2 keeps today's intent for a refund, which Keep models.
+A refund told anything but a decision then ends its call instead of keeping an intent: nothing is written and the gateway is told nothing, and it may send the refund again. KeptIsKept reads only a refund told it is kept, and the lease still decides and its decision is recorded: new states, none a claim reads differently. Section 4.2 keeps today's intent for a refund, which Keep models.
 '''
 
 [[guard]]
 action = "Retry"
-text = '''/\ ans[h] \notin Decisions \/ (ans[h] = "settle" /\ ~Readable(h))'''
+text = '''/\ ans[h] \notin Decisions'''
 breaks = "nothing"
 reaches = "new states"
 why = '''
-Section 4.2's table: a settle answers retry only to an answer that is not a decision, or to a win whose facts it cannot read yet. Without it a handler may also answer retry to a decision it could act on. A retry writes nothing and the gateway keeps its copy, so this only delays: the row is still written, by the auditor, the reaper or another handler, and the held copy is then answered from it (Settled), so AnsweredAtLast holds: new states, none a claim reads differently.
+Section 4.2's table: a settle answers retry only to an answer that is not a decision. Without it a handler may also end its call, writing nothing, on a decision it could act on. The gateway may send it again, and the row is written by another writer, the reaper, the drain or the auditor, so Recorded holds; a settle told nothing is read by no claim (ZeroReapKeepsTheSettle reads only a settle told a zero reap): new states, none a claim reads differently. That the gateway keeps such a settle until it has a final answer is SettleAnswers'.
 '''
 
 [[guard]]
@@ -487,16 +311,6 @@ reaches = "new states"
 why = '''
 A refund told a decision then keeps an intent instead of acting on it. The drain asks again and acts on the same decision: it writes a refund or a reap, or marks the intent done when the settle won (DrainWon), so the request is recorded a little later: new states, none a claim reads differently.
 '''
-
-[[guard]]
-action = "PassThrough"
-text = '''/\ pc[h] = "idle"'''
-breaks = "CallsKeepTheirBodies"
-
-[[guard]]
-action = "PassThrough"
-text = '''/\ \/ pc["edge"] = "ask" /\ ~up \/ pc["edge"] = "asked" /\ (ans["edge"] # "settle" \/ ~Readable("edge"))'''
-breaks = "OnlySent"
 
 [[guard]]
 action = "DrainWon"
@@ -587,13 +401,27 @@ breaks = "CountedOnce"
 action = "ReaperLeave"
 text = '''/\ pc["reaper"] = "asked"'''
 breaks = "Recorded"
-cfg = "backfill"
+cfg = "live"
 
 [[guard]]
 action = "ReaperLeave"
 text = '''/\ ans["reaper"] \notin Ended'''
 breaks = "Recorded"
-cfg = "backfill"
+cfg = "live"
+
+[[guard]]
+action = "AuditorWrite"
+text = '''/\ decided = "settle"'''
+breaks = "RecordsTheDecision"
+
+[[guard]]
+action = "AuditorWrite"
+text = '''/\ carried'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Here a settle is decided only by a terminal (Decide, TakeRow), and every terminal carries the rows to write, so `carried` holds whenever the lease decided the settle. Assumption A2's mutant, a-settle-without-its-rows, decides one without them; there the guard keeps the auditor from writing a record it does not have, and Recorded fails.
+'''
 
 [[guard]]
 action = "OwnerEnds"
@@ -666,7 +494,7 @@ An owner already gone leaving again is a step to the same state.
 [[guard]]
 action = "TakeRow"
 text = '''/\ decided = "none"'''
-breaks = "WinnersFacts"
+breaks = "RecordsTheWinner"
 
 [[guard]]
 action = "TakeRow"
@@ -688,7 +516,7 @@ A lease that closes undecided while its owner is up, with no rows, decides an en
 [[guard]]
 action = "Close"
 text = '''/\ decided = "none"'''
-breaks = "ToldTheTruth"
+breaks = "RecordsTheDecision"
 
 [[guard]]
 action = "Close"
@@ -732,7 +560,7 @@ text = '''/\ decided # "none"'''
 breaks = "nothing"
 reaches = "new states"
 why = '''
-A lease that closes undecided refuses drain-log rows before it decides. It then decides by the first row it has (TakeRow) or, with none, by its owner (OwnerEnds) or by closing (Close), and until then answers no terminal: Decided needs a decision and Record refuses, so a terminal waits as it would for a recorded one. It retires with its row open only while the row keeps no lease id, and the backfill brings it back: new states, none a claim reads differently.
+A lease that closes undecided refuses drain-log rows before it decides. It then decides by the first row it has (TakeRow) or, with none, by closing (Close), and until then answers no terminal: Decided needs a decision and Record refuses, so a terminal waits as it would for a recorded one: new states, none a claim reads differently.
 '''
 
 [[guard]]
@@ -742,48 +570,6 @@ breaks = "nothing"
 reaches = "no new state"
 why = '''
 Closing a closed lease again is a step to the same state.
-'''
-
-[[guard]]
-action = "Retire"
-text = '''/\ closed'''
-breaks = "nothing"
-reaches = "new states"
-why = '''
-Without it a lease may retire before it closes, once its row is written. Its decision is recorded, so nothing needs the lease after that: a terminal is answered from the row (Settled), and one asked of the retired lease is told pending, or recorded in a drain log nothing reads. In the backfill variant it may also retire, unclosed, while its row keeps no lease id, and the backfill brings it back before the row needs it: new states, none a claim reads differently.
-'''
-
-[[guard]]
-action = "Retire"
-text = '''/\ decided = "settle" => aud = "done"'''
-breaks = "nothing"
-reaches = "new states"
-why = '''
-Without it the sweep retires a closed lease whose won settle the auditor has not marked done. Where the row names its lease, that is only once the row is written (the next guard). A settle that won is written only by the auditor or the repair worker, so the row records the winner, and nothing this request needs reads the lease after: a terminal is answered from the row (Settled), the auditor's nodes claim open rows only and read the pack, not the lease, and a late node writes nothing new. In the backfill variant no terminal arrives, so no settle wins and this guard never applies; a lease retired there over its unnamed, still-open row is the next guard's case, which the backfill undoes before the reaper needs the lease (BackfillRow). The plan checks the packs for the lease's other requests and its books, which this model does not have: new states, none a claim reads differently.
-'''
-
-[[guard]]
-action = "Retire"
-text = '''/\ named => row # "open"'''
-breaks = "Recorded"
-cfg = "backfill"
-
-[[guard]]
-action = "BackfillRow"
-text = '''/\ ~named'''
-breaks = "nothing"
-reaches = "no new state"
-why = '''
-Without it the backfill writes a lease id the row already has and clears a retirement. A lease whose open row names it is not retired (Retire), so the step changes nothing: no new state.
-'''
-
-[[guard]]
-action = "BackfillRow"
-text = '''/\ row = "open"'''
-breaks = "nothing"
-reaches = "no new state"
-why = '''
-Without it the backfill also names a written row and clears its lease's retirement. The plan's pass walks open reservations only. The variant reaches those states anyway, the backfill naming the row just before the reaper writes it, with the lease not yet retired: no new state.
 '''
 
 [[guard]]
@@ -846,16 +632,16 @@ action = "Beat"
 text = '''/\ hbrow < Heartbeats'''
 breaks = "TypeOK"
 why = '''
-A bound of the model: the heartbeats Python commits, two in the snapshot configuration, one in the backfill's and none elsewhere.
+A bound of the model: the heartbeats Python commits, two in the snapshot configuration and none elsewhere.
 '''
 
 [[guard]]
 action = "Forward"
 text = '''/\ up'''
 breaks = "nothing"
-reaches = "new states"
+reaches = "no new state"
 why = '''
-Only a live owner logs a heartbeat. Without it a gone owner logs one, and the lease's closure reaps at it (Close). Every writer records the lease's snapshot, whichever it is (RecordsTheSnapshot): new states, none a claim reads differently.
+Only a live owner logs a heartbeat. Without it a gone owner logs one, which is the state of the owner logging it just before it left: no new state.
 '''
 
 [[guard]]
@@ -877,68 +663,6 @@ Without it the owner logs the heartbeat it already has: a step to the same state
 '''
 
 [[guard]]
-action = "Refuse"
-text = '''/\ wire = "live"'''
-breaks = "nothing"
-reaches = "no new state"
-why = '''
-Without it a wire refuses a settle already refused or parked. The state that leaves, the wire refused at that fault count, is one the model reaches by refusing once, later: no new state.
-'''
-
-[[guard]]
-action = "Refuse"
-text = '''/\ held["settle"]'''
-breaks = "nothing"
-reaches = "new states"
-why = '''
-A wire refuses a call the gateway makes, so a settle the gateway holds. Without it the wire is refused before any settle is sent, or after the settle was answered. A refused wire only holds back calls of a settle until it is parked, so the first leaves a settle sent later to the parked copy, and the second changes nothing: new states, none a claim reads differently.
-'''
-
-[[guard]]
-action = "Refuse"
-text = '''/\ \A g \in Handlers \cup {"edge"} : job[g] # "settle"'''
-breaks = "nothing"
-reaches = "new states"
-why = '''
-A refusal between calls, with none in flight (WHAT IS ABSTRACTED). Without it the wire is refused while a call of the settle is in flight; the call goes on, since only taking a call reads the wire, and its answer is the lease's as any call's, while later calls wait for the parked copy: new states, none a claim reads differently. A call that the refusal ends in an error is a lost answer, which the model already has (Lose, Crash).
-'''
-
-[[guard]]
-action = "Refuse"
-text = '''/\ faults < MaxFaults'''
-breaks = "TypeOK"
-why = '''
-A bound of the model: a refusal is a fault, and faults are bounded.
-'''
-
-[[guard]]
-action = "Park"
-text = '''/\ wire = "refused"'''
-breaks = "nothing"
-reaches = "new states"
-why = '''
-The gateway parks only what its wire refused. Without it a live settle is parked: the sweeper replays the older-wire body, which reaches the lease as any retry does, and a parked wire is the same as a live one except that it is not refused again: new states, none a claim reads differently.
-'''
-
-[[guard]]
-action = "Stage"
-text = '''/\ decided = "settle"'''
-breaks = "nothing"
-reaches = "new states"
-why = '''
-The stager stages the record the owner publishes when it decides a settle. Without it a record is staged earlier, or for a lease that did not decide a settle. The auditor writes only a won settle (AuditorWrite), and a staged record lets a handler state the winner's facts only once the settle won (Won), when they are the winner's: new states, none a claim reads differently.
-'''
-
-[[guard]]
-action = "Stage"
-text = '''/\ ~staged'''
-breaks = "nothing"
-reaches = "no new state"
-why = '''
-Staging a staged record again is a step to the same state.
-'''
-
-[[guard]]
 action = "GenGone"
 text = '''/\ gen = "kept"'''
 breaks = "nothing"
@@ -946,62 +670,3 @@ reaches = "new states"
 why = '''
 Retention deletes only a generation that was written. Without it a generation never written is marked deleted. The no-cost write is guarded by the authorization's finalized_generation_id (fgid), not by the generation, so nothing reads this differently: new states. NoCostOnce holding with the generation gone is what GenGone shows.
 '''
-
-[[guard]]
-action = "AuditorWrite"
-text = '''/\ decided = "settle"'''
-breaks = "RecordsTheDecision"
-
-[[guard]]
-action = "AuditorWrite"
-text = '''/\ carried'''
-breaks = "nothing"
-reaches = "no new state"
-why = '''
-Here a settle is decided only by a terminal (Decide, TakeRow), and every terminal carries the rows to write, so `carried` holds whenever the lease decided the settle. Assumption A2's mutant, a-settle-without-its-rows, decides one without them; there the guard keeps the auditor from writing a record it does not have, and Recorded fails.
-'''
-
-[[guard]]
-action = "AuditorWrite"
-text = '''/\ staged'''
-breaks = "RecordsTheWinner"
-
-[[guard]]
-action = "AuditorWrite"
-text = '''/\ ~staged'''
-breaks = "nothing"
-reaches = "no new state"
-why = '''
-The auditor quarantines a winner only with no record staged. Without it it quarantines one whose record is staged, which leaves a state the model reaches by quarantining just before the stager staged the record: no new state.
-'''
-
-[[guard]]
-action = "AuditorWrite"
-text = '''/\ faults < MaxFaults'''
-breaks = "TypeOK"
-why = '''
-A bound of the model: the faults of every actor together. A winner whose record is not staged when the auditor reaches it is one: the stager or the topic is behind.
-'''
-
-[[guard]]
-action = "AuditorDone"
-text = '''/\ aud = "wrote"'''
-breaks = "DoneIsWritten"
-
-[[guard]]
-action = "AuditorCrash"
-text = '''/\ aud = "wrote"'''
-breaks = "DoneStaysDone"
-
-[[guard]]
-action = "AuditorCrash"
-text = '''/\ faults < MaxFaults'''
-breaks = "TypeOK"
-why = '''
-A bound of the model: the faults of every actor together.
-'''
-
-[[guard]]
-action = "Repair"
-text = '''/\ quar'''
-breaks = "RecordsTheDecision"

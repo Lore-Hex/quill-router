@@ -1,0 +1,442 @@
+# Every guard of every action, and what breaks when it alone is removed.
+# Written by proofs/guard_sweep.py. Each `why` is written by hand and kept.
+
+inputs_sha256 = "4ae5dd264a2c3c30142ae65101bf0a6d042cffc5d3f57339cee63ad41e3b5aef"
+
+# The distinct states each configuration reaches with every guard in place.
+[states]
+"SettleAnswers.cfg" = 76926
+"SettleAnswers.live.cfg" = 12862
+
+[[guard]]
+action = "Send"
+text = '''/\ pc[h] = "idle"'''
+breaks = "CallsKeepTheirBodies"
+
+[[guard]]
+action = "Send"
+text = '''/\ sends < MaxSends'''
+breaks = "TypeOK"
+why = '''
+A bound of the model: the terminals the gateway sends, retries with other bytes included.
+'''
+
+[[guard]]
+action = "Send"
+text = '''/\ row = "open"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Without it the gateway sends a new terminal after the row is written, and Python asks the lease instead of answering from the row. The lease has decided: the handler is told the decision, which the row records (C2), and says it; with the owner gone it may be told "recorded" and answer retry, which the row then answers (Settled). Either way the gateway holds its copy until an answer that is the lease's decision: new states, since a body may first be sent after the row is written, none a claim reads differently.
+'''
+
+[[guard]]
+action = "Send"
+text = '''/\ t = "settle" => wire # "refused"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+A wire that refused the settle ends each call of it with an error until the gateway parks the copy and its sweeper replays the older-wire body (Park). Without it a new send of the refused settle reaches Python before it is parked, which is where Park leads one step later, since a parked wire differs from a live one only in that it is not refused again: new states, none a claim reads differently. With this guard and its three like it (Send, EdgeSend, Retake, Settled) only the parked copy reaches the lease, which C3's mutant the-gateway-never-parks relies on.
+'''
+
+[[guard]]
+action = "EdgeSend"
+text = '''/\ pc["edge"] = "idle"'''
+breaks = "CallsKeepTheirBodies"
+
+[[guard]]
+action = "EdgeSend"
+text = '''/\ sends < MaxSends'''
+breaks = "TypeOK"
+why = '''
+A bound of the model: the terminals the gateway sends, retries with other bytes included.
+'''
+
+[[guard]]
+action = "EdgeSend"
+text = '''/\ row = "open"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Without it the edge takes a settle after the row is written and asks the owner. The lease has decided: told the settle won, the edge answers with the winner's facts if its body is the winner's; otherwise, or with the owner gone, it passes the settle through to Python, which asks the lease as for Send: new states, since a body may first be sent after the row is written, none a claim reads differently.
+'''
+
+[[guard]]
+action = "EdgeSend"
+text = '''/\ wire # "refused"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+A wire that refused the settle ends each call of it with an error until the gateway parks the copy and its sweeper replays the older-wire body (Park). Without it the edge takes the refused settle before it is parked, which is where Park leads one step later, since a parked wire differs from a live one only in that it is not refused again: new states, none a claim reads differently. With this guard and its three like it (Send, EdgeSend, Retake, Settled) only the parked copy reaches the lease, which C3's mutant the-gateway-never-parks relies on.
+'''
+
+[[guard]]
+action = "Retake"
+text = '''/\ pc[h] = "idle"'''
+breaks = "CallsKeepTheirBodies"
+
+[[guard]]
+action = "Retake"
+text = '''/\ row = "open"'''
+breaks = "AnsweredAtLast"
+cfg = "live"
+
+[[guard]]
+action = "Retake"
+text = '''/\ held[t]'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Without it the gateway resends a terminal it no longer holds: one it has a final answer for, or a refund told it is kept. That is a second send of a body it sent before, which Send allows within its bound; here it costs nothing against the bound. The handler asks the lease, which tells it the decision once there is one, so a second final answer is the first again (ToldTheTruth, WinnersFacts): new states, with more calls than the bound allows, none a claim reads differently. HeldUntilAnswered reads only a copy the gateway dropped, which was answered.
+'''
+
+[[guard]]
+action = "Retake"
+text = '''/\ << t, c >> \in sent'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+The gateway retries a body it sent. Without it a retry carries the settle's other body, never sent: the lease decides only a body that was sent (Decide), so that call's body never wins, and it is answered as any losing body is, the winner's facts once readable, or retry: new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "Retake"
+text = '''/\ t = "settle" => wire # "refused"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+A wire that refused the settle ends each call of it with an error until the gateway parks the copy and its sweeper replays the older-wire body (Park). Without it a retry of the refused settle reaches Python before it is parked, which is where Park leads one step later, since a parked wire differs from a live one only in that it is not refused again: new states, none a claim reads differently. With this guard and its three like it (Send, EdgeSend, Retake, Settled) only the parked copy reaches the lease, which C3's mutant the-gateway-never-parks relies on.
+'''
+
+[[guard]]
+action = "Retake"
+text = '''/\ \A g \in Procs : job[g] # t'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+The gateway retries a terminal once no call of it is in flight, after a crash or a timeout. Without it a second call of the same terminal runs beside the first: each asks the lease and is told its decision, or retries, so two final answers are the same answer (ToldTheTruth, WinnersFacts), and the copy is dropped only once one of them is final: new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "Settled"
+text = '''/\ pc[h] = "idle"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Without it a handler busy with one call answers another terminal from the written row. Settled moves no process, so the call in flight goes on as it was, and the answer is the row's outcome, as an idle handler's would be: new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "Settled"
+text = '''/\ row # "open"'''
+breaks = "TypeOK"
+why = '''
+With the row open there is no record to answer from: the gateway would be told "open", no answer at all, which TypeOK reports first. A terminal sent while the row is open asks the lease instead (Send).
+'''
+
+[[guard]]
+action = "Settled"
+text = '''/\ t = "settle" => wire # "refused"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+A wire that refused the settle ends each call of it with an error until the gateway parks the copy and its sweeper replays the older-wire body (Park). Without it a retry of the refused settle is answered from the written row before it is parked, which is where Park leads one step later, since a parked wire differs from a live one only in that it is not refused again: new states, none a claim reads differently. With this guard and its three like it (Send, EdgeSend, Retake, Settled) only the parked copy reaches the lease, which C3's mutant the-gateway-never-parks relies on.
+'''
+
+[[guard]]
+action = "Settled"
+text = '''/\ sends < MaxSends'''
+breaks = "TypeOK"
+why = '''
+A bound of the model: the terminals the gateway sends, retries with other bytes included.
+'''
+
+[[guard]]
+action = "Settled"
+text = '''/\ held[t]'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Without it a terminal the gateway does not hold is answered from the row without counting a send: one never sent, or one already answered. The answer is the row's outcome, which is the lease's decision with the winner's body (C2): new states, with answers past the bound, none a claim reads differently. HeldUntilAnswered reads only a copy the gateway dropped, and a terminal never sent has none.
+'''
+
+[[guard]]
+action = "Decide"
+text = '''/\ decided = "none"'''
+breaks = "ToldTheTruth"
+
+[[guard]]
+action = "Decide"
+text = '''/\ d \in Terminals => << d, c >> \in sent'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+The lease decides a terminal it heard: RecordHandover's OnlySent checks that. Without it the winning body, or a winning refund, is one the gateway never sent. A settle told it won is then told the winner's facts from the staged or written record, still the winner's (WinnersFacts), and every outcome told is the lease's decision: new states, none a claim reads differently here.
+'''
+
+[[guard]]
+action = "OwnerGone"
+text = '''/\ up'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+An owner already gone leaving again is a step to the same state.
+'''
+
+[[guard]]
+action = "Stage"
+text = '''/\ decided = "settle"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+The stager stages the record the owner publishes when it decides a settle. Without it a record is staged earlier, or for a lease that did not decide a settle; a staged record lets a handler state the winner's facts only once the settle won (Won), when they are the winner's: new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "Stage"
+text = '''/\ ~staged'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Staging a staged record again is a step to the same state.
+'''
+
+[[guard]]
+action = "WriteRow"
+text = '''/\ decided # "none"'''
+breaks = "TypeOK"
+why = '''
+The rows record a decision: with none, the row would record "none", which TypeOK reports first. C2 is that the rows record the lease's decision once it has one.
+'''
+
+[[guard]]
+action = "WriteRow"
+text = '''/\ row = "open"'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Without it the rows record the decision again, which they already record: a step to the same state.
+'''
+
+[[guard]]
+action = "Decided"
+text = '''/\ pc[p] = "ask"'''
+breaks = "CallsKeepTheirBodies"
+
+[[guard]]
+action = "Decided"
+text = '''/\ decided # "none"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Telling an undecided lease's state answers "none", the answer of a call that failed (Fail), only without counting a fault: new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "Decided"
+text = '''/\ p = "edge" => up'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+The edge asks only the owner. Without it the edge is told the decision with the owner gone, as it would have been just before the owner left: no new state.
+'''
+
+[[guard]]
+action = "Record"
+text = '''/\ pc[p] = "ask"'''
+breaks = "AnsweredAtLast"
+cfg = "live"
+
+[[guard]]
+action = "Record"
+text = '''/\ p # "edge"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+The edge never writes the drain log, so that one settle is never there twice. Without it the edge is told "recorded" and passes the settle through to Python, as it does with the owner gone: new states, none a claim reads differently. The rule is about the code's rows, which RecordHandover counts.
+'''
+
+[[guard]]
+action = "Record"
+text = '''/\ ~up'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+A terminal goes to the drain log while the owner is gone; a front door that cannot reach a live owner does the same, at a fault's cost in RecordHandover. Without it a handler may be told "recorded" with the owner up, for free: a settle then retries and a refund is kept, as with the owner gone: new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "Fail"
+text = '''/\ pc[p] = "ask"'''
+breaks = "CallsKeepTheirBodies"
+
+[[guard]]
+action = "Fail"
+text = '''/\ faults < MaxFaults'''
+breaks = "TypeOK"
+why = '''
+A bound of the model: the faults of every actor together.
+'''
+
+[[guard]]
+action = "Lose"
+text = '''/\ pc[p] = "asked"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+A process that is idle or still asking has no answer to lose: the step only spends a fault: new states, since faults count, none a claim reads differently.
+'''
+
+[[guard]]
+action = "Lose"
+text = '''/\ faults < MaxFaults'''
+breaks = "TypeOK"
+why = '''
+A bound of the model: the faults of every actor together.
+'''
+
+[[guard]]
+action = "Crash"
+text = '''/\ pc[p] # "idle"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+An idle process that crashes changes only the fault count: new states, since faults count, none a claim reads differently.
+'''
+
+[[guard]]
+action = "Crash"
+text = '''/\ faults < MaxFaults'''
+breaks = "TypeOK"
+why = '''
+A bound of the model: the faults of every actor together.
+'''
+
+[[guard]]
+action = "Won"
+text = '''/\ pc[p] = "asked"'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Only an answered process has an answer: an idle one has no job and none, and one still asking has none yet, so the step reaches nothing it does not reach from an answer.
+'''
+
+[[guard]]
+action = "Won"
+text = '''/\ ans[p] = "settle"'''
+breaks = "ToldTheTruth"
+
+[[guard]]
+action = "Won"
+text = '''/\ job[p] = "settle" => Readable(p)'''
+breaks = "WinnersFacts"
+
+[[guard]]
+action = "Otherwise"
+text = '''/\ pc[h] = "asked"'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Only an answered process has an answer: an idle one has no job and none, and one still asking has none yet, so the step reaches nothing it does not reach from an answer.
+'''
+
+[[guard]]
+action = "Otherwise"
+text = '''/\ ans[h] \in Ended'''
+breaks = "HeldUntilAnswered"
+
+[[guard]]
+action = "Retry"
+text = '''/\ pc[h] = "asked"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Without it a handler still asking for a settle takes the retry branch with no answer. While the row is open that leaves it asking, as it was; once the row is written it drops its call, as after a crash but without counting a fault, and the gateway, which still holds its copy, is answered from the row (Settled): new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "Retry"
+text = '''/\ job[h] = "settle"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+A refund told anything but a decision is then asked again, or dropped for the gateway's retry once the row is written, instead of kept: the gateway holds its copy until the lease's decision or the row answers it: new states, none a claim reads differently. Section 4.2 keeps today's intent for a refund, which Keep models and RecordHandover checks.
+'''
+
+[[guard]]
+action = "Retry"
+text = '''/\ ans[h] \notin Decisions \/ (ans[h] = "settle" /\ ~Readable(h))'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Section 4.2's table: a settle answers retry only to an answer that is not a decision, or to a win whose facts it cannot read yet. Without it a handler may also answer retry to a decision it could act on. A retry keeps the gateway's copy, so this only delays: the row is still written (C2), and the held copy is then answered from it (Settled), so AnsweredAtLast holds: new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "Keep"
+text = '''/\ pc[h] = "asked"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Without it a handler still asking for a refund is told kept before the lease answers, as today's refund handler is once it writes its intent first: the gateway drops its copy, and RecordHandover's KeptIsKept checks that the intent is there to make the refund: new states, none a claim reads differently here.
+'''
+
+[[guard]]
+action = "Keep"
+text = '''/\ job[h] = "refund"'''
+breaks = "OnlyARefundIsKept"
+
+[[guard]]
+action = "Keep"
+text = '''/\ ans[h] \notin Decisions'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+A refund told a decision is then told kept instead of the decision. Kept is final for a refund either way, and RecordHandover has the intent's drain act on the same decision; nothing here reads which final answer a refund got, beyond OnlyARefundIsKept: new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "PassThrough"
+text = '''/\ pc[h] = "idle"'''
+breaks = "CallsKeepTheirBodies"
+
+[[guard]]
+action = "PassThrough"
+text = '''/\ \/ pc["edge"] = "ask" /\ ~up \/ pc["edge"] = "asked" /\ (ans["edge"] # "settle" \/ ~Readable("edge"))'''
+breaks = "AnsweredAtLast"
+cfg = "live"
+
+[[guard]]
+action = "Refuse"
+text = '''/\ wire = "live"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Without it a wire refuses a settle already refused or parked, for another fault: a parked wire goes back to refused, the gateway parks it again, and any call that had not yet asked the lease ends in the error, as at the first refusal: new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "Refuse"
+text = '''/\ held["settle"]'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+A wire refuses a call the gateway makes, so a settle the gateway holds. Without it the wire is refused before any settle is sent, or after the settle was answered. A refused wire holds back calls of a settle until it is parked and ends one that has not yet asked the lease, so the first leaves a settle sent later to the parked copy, and the second ends at most a call whose answer the gateway no longer waits for: new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "Refuse"
+text = '''/\ faults < MaxFaults'''
+breaks = "TypeOK"
+why = '''
+A bound of the model: a refusal is a fault, and faults are bounded.
+'''
+
+[[guard]]
+action = "Park"
+text = '''/\ wire = "refused"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+The gateway parks only what its wire refused. Without it a live settle is parked: the sweeper replays the older-wire body, which reaches the lease as any retry does, and a parked wire is the same as a live one except that it is not refused again: new states, none a claim reads differently.
+'''
