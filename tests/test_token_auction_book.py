@@ -15925,3 +15925,90 @@ def test_live_offer_outside_todays_grade_is_left_out_of_matching(env: BookEnv) -
     assert "off-out" in {g.offer_id for g in second.grants}
     env.assert_invariants()
 
+
+
+def test_instant_steps_and_their_floor_leave_out_offers_outside_todays_grade(
+    env: BookEnv,
+) -> None:
+    """A grouped Instant step and its floor see only the offers that may sell
+    today. A cheap offer whose model left the grade neither fills an Instant
+    order nor lowers the floor: at 42 an order is under 10% over the 40 offer
+    that may sell, though far over 10% above the 10 one that may not."""
+    book = AuctionBook(env.pool, offerable_now=lambda: {("pro", "provider-off-in", "m1")})
+    book.add_grade("pro")
+    _live_offer(book, "off-out", limit_price=10_000_000, capacity=3)
+    _live_offer(book, "off-in", limit_price=40_000_000, capacity=1)
+
+    _funded_instant(book, "i-42", limit_price=42_000_000)
+    res = book.fill_instant("i-42")
+    assert res.ran and res.grants == ()
+    assert book.list_order_grants("i-42") == ()
+
+    _funded_instant(book, "i-50", limit_price=50_000_000)
+    _funded_instant(book, "i-60", limit_price=60_000_000)
+    res = book.fill_instant("i-50")
+    assert res.ran
+    granted = {
+        order_id: [g.offer_id for g in book.list_order_grants(order_id)]
+        for order_id in ("i-50", "i-60")
+    }
+    assert granted == {"i-50": [], "i-60": ["off-in"]}
+    assert book.get_offer("off-out").status is OfferStatus.LIVE
+    env.assert_invariants()
+
+
+def test_the_service_book_leaves_out_offers_the_catalog_does_not_allow(
+    env: BookEnv,
+) -> None:
+    """The service builds its book with today's grade lists (no test override):
+    a made-up model is left out of matching while a real offerable pair sells."""
+    from trusted_router.config import Settings
+    from trusted_router.storage import InMemoryStore
+    from trusted_router.token_auction import service as service_mod
+    from trusted_router.token_auction.offerable import offerable_pairs
+
+    cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_url="host=127.0.0.1 port=1 dbname=auction user=u password=pw",
+    )
+    service = service_mod.build_auction_service(cfg, store=InMemoryStore())
+    try:
+        allowed = service._book._offerable_now()
+    finally:
+        service.close()
+    real = next(iter(offerable_pairs()))
+    assert (real.grade, real.provider, real.model) in allowed
+    assert ("pro", "provider-off-x", "m1") not in allowed
+
+    book = AuctionBook(env.pool, offerable_now=service._book._offerable_now)
+    book.add_grade(real.grade)
+    for offer_id, provider, model, price in (
+        ("off-fake", "made-up", "made-up/model", 10_000_000),
+        ("off-real", real.provider, real.model, 30_000_000),
+    ):
+        book.place_offer(
+            offer_id=offer_id,
+            grade=real.grade,
+            owner=f"seller-{offer_id}",
+            provider=provider,
+            model=model,
+            limit_price=price,
+            max_concurrency=1,
+        )
+        book.resume_offer(offer_id)
+    book.place_order(
+        order_id="o1",
+        grade=real.grade,
+        owner="buyer",
+        batch_id="b-o1",
+        limit_price=50_000_000,
+        quantity=2,
+        hold_microdollars=1_000,
+        lifetime_seconds=3600,
+    )
+    book.record_hold_result("o1", refused=False)
+    result = book.run_round(real.grade)
+    assert {g.offer_id for g in result.grants} == {"off-real"}
+    env.assert_invariants()
