@@ -34,6 +34,8 @@ def test_openrouter_slug_is_a_request_alias_not_a_new_route(
     # A fixture route keeps the target published under any lifecycle clock: a
     # scheduled retirement can remove its last real host (Hermes 4 405B is only
     # on Nebius, which retires it on 2026-12-21), and the alias is what's tested.
+    # Normalization only builds preferences; it does not pick an eligible host,
+    # so the fixture host need not satisfy the confidential floor below.
     serve_on_fixture_route(monkeypatch, target, "phala", author="phala")
     assert canonical_model_id(alias) == target
     assert alias not in MODELS
