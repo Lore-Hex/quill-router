@@ -1,12 +1,12 @@
 # Every guard of every action, and what breaks when it alone is removed.
 # Written by proofs/guard_sweep.py. Each `why` is written by hand and kept.
 
-inputs_sha256 = "8f78133de2554ab37b79c55cc65646a712f7476f6a4d53159c19010c2394169b"
+inputs_sha256 = "69740c588bd1911b9cbc6ce12b05a5c2481731c9ecb91acba4e7c95ae4a65627"
 
 # The distinct states each configuration reaches with every guard in place.
 [states]
-"WinnerRepair.cfg" = 164
-"WinnerRepair.backfill.cfg" = 13
+"WinnerRepair.cfg" = 291
+"WinnerRepair.backfill.cfg" = 19
 
 [[guard]]
 action = "Decide"
@@ -118,24 +118,38 @@ Every decision here comes with the rows to write, so `carried` holds whenever th
 
 [[guard]]
 action = "AuditorWrite"
+text = '''/\ aud = "done" => ~gone'''
+breaks = "AuditorFinishes"
+
+[[guard]]
+action = "AuditorWrite"
 text = '''/\ staged'''
 breaks = "RecordsTheWinner"
 
 [[guard]]
 action = "AuditorWrite"
-text = '''/\ ~staged'''
+text = '''/\ ~gone'''
 breaks = "nothing"
 reaches = "no new state"
 why = '''
-The auditor quarantines a winner only with no record staged. Without it it quarantines one whose record is staged, a state the model reaches by quarantining just before the stager staged the record: no new state.
+A node with the record staged writes only rows that are there. Without it a node with the record staged finds the rows gone and skips them, as it skips rows already written, instead of quarantining the winner for a person. The rows were written before they went (GoneWasWritten), so the states it reaches are those of a node that wrote the winner, retention after: no new state. Kept as the code's rule that a missing row is quarantined whatever its state (section 4.4).
 '''
 
 [[guard]]
 action = "AuditorWrite"
-text = '''/\ dropped \/ faults < MaxFaults'''
+text = '''/\ ~staged \/ gone'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+The auditor quarantines a winner only with no record staged, or with the rows gone. Without it a node with the record staged and the rows there may quarantine the winner, at a fault's cost, as one without the record does: a state the model reaches by quarantining just before the stager staged the record: no new state. Repair then writes it from the staged record.
+'''
+
+[[guard]]
+action = "AuditorWrite"
+text = '''/\ dropped \/ gone \/ faults < MaxFaults'''
 breaks = "TypeOK"
 why = '''
-A bound of the model: the faults of every actor together. A winner whose record is not staged when the auditor reaches it is one, the stager or the topic being behind, unless the stager's subscription dropped the record, a fault Drop already counted.
+A bound of the model: the faults of every actor together. A winner whose record is not staged when the auditor reaches it is one, the stager or the topic being behind, unless the stager's subscription dropped the record, a fault Drop already counted, or the rows are gone: retention is not a fault, and the crash that let it come first already counted.
 '''
 
 [[guard]]
@@ -167,12 +181,49 @@ The repair worker takes its winners from the quarantine table. Without it it als
 
 [[guard]]
 action = "Repair"
+text = '''/\ ~gone'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Without it the repair worker clears an entry whose rows are gone, writing nothing, since the rows are not open: the same step as the person's (PersonClears): no new state. In the code the repair worker writes with the auditor's guards and finds no row; it leaves the entry for the person a missing row pages (section 4.4).
+'''
+
+[[guard]]
+action = "Repair"
 text = '''/\ staged \/ dropped'''
 breaks = "nothing"
 reaches = "new states"
 why = '''
 Where the repair worker finds the winner's record: staged, or in the archive once the stager's subscription dropped it (B2). Without it the worker writes the winner from the lease's body before either has it, the same body, since only a decided settle is quarantined (QuarantinedIsWon): new states, none a claim reads differently. The guard is there for progress: a worker that reads only the stager never repairs a dropped record (the-repair-waits-for-the-stager).
 '''
+
+[[guard]]
+action = "Expire"
+text = '''/\ row # "open"'''
+breaks = "GoneWasWritten"
+
+[[guard]]
+action = "Expire"
+text = '''/\ ~gone'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Without it retention deletes rows that are already gone: the step changes nothing, so no new state.
+'''
+
+[[guard]]
+action = "PersonClears"
+text = '''/\ quar'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Without it the person clears an entry that is not in the table: quar is already FALSE, so the step changes nothing: no new state.
+'''
+
+[[guard]]
+action = "PersonClears"
+text = '''/\ gone'''
+breaks = "DoneIsWritten"
 
 [[guard]]
 action = "Reap"
@@ -194,7 +245,7 @@ text = '''/\ ~retired'''
 breaks = "nothing"
 reaches = "no new state"
 why = '''
-A retired lease's record is gone and tells the reaper pending. In the main configuration a retired lease has no open row that names it (RetiredIsWritten), so the guard never stops the reaper there; in the backfill variant, without it the reaper learns the decision of a lease retired over an open row it could not see, and writes it, a state the model reaches by the backfill clearing the retirement first: no new state. With the guard the backfill is what lets that row be recorded (the-backfill-never-runs).
+A retired lease's record is gone and tells the reaper pending. In the main configuration a retired lease has no open row that names it (RetiredIsWritten), so the guard never stops the reaper there. In the backfill variant, without it the reaper learns the decision of a lease retired over an open row it could not see, and writes it: the row says "other", the lease is retired and the row keeps no lease id. The model reaches that state by the reaper writing first and the sweep retiring the lease after, which nothing forbids once the row is written: no new state. With the guard the backfill is what lets that row be recorded (the-backfill-never-runs).
 '''
 
 [[guard]]

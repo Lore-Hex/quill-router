@@ -2607,10 +2607,12 @@ name = "the-repair-waits-for-the-stager"
 violates_property = "AuditorFinishes"
 old = '''
     /\ quar
+    /\ ~gone
     /\ staged \/ dropped
 '''
 new = '''
     /\ quar
+    /\ ~gone
     /\ staged
 '''
 
@@ -2657,10 +2659,12 @@ name = "the-auditor-writes-before-its-record"
 violates = "RecordsTheWinner"
 old = '''
     /\ \/ /\ staged
+          /\ ~gone
           /\ row' = IF row = "open" THEN "settle" ELSE row
 '''
 new = '''
-    /\ \/ /\ row' = IF row = "open" THEN "settle" ELSE row
+    /\ \/ /\ ~gone
+          /\ row' = IF row = "open" THEN "settle" ELSE row
 '''
 
 # The auditor writes a body of the settle, not the one the lease remembers.
@@ -2681,11 +2685,11 @@ name = "the-auditor-counts-again"
 violates = "CountedOnce"
 old = '''
           /\ usage' = IF row = "open" THEN usage + 1 ELSE usage
-          /\ quar' = quar
+          /\ gone' = gone
 '''
 new = '''
           /\ usage' = usage + 1
-          /\ quar' = quar
+          /\ gone' = gone
 '''
 
 # The same, for the repair worker, after a node wrote the winner while it
@@ -2762,11 +2766,13 @@ violates_property = "AuditorFinishes"
 old = '''
     /\ decided = "settle"
     /\ carried
+    /\ aud = "done" => ~gone
     /\ \/ /\ staged
 '''
 new = '''
     /\ decided = "settle"
     /\ carried
+    /\ aud = "done" => ~gone
     /\ row = "open"
     /\ \/ /\ staged
 '''
@@ -2777,9 +2783,11 @@ name = "the-repair-leaves-it-listed"
 violates_property = "AuditorFinishes"
 old = '''
     /\ quar' = FALSE
+    /\ UNCHANGED << lease, gone, staged, dropped, aud, faults >>
 '''
 new = '''
     /\ quar' = quar
+    /\ UNCHANGED << lease, gone, staged, dropped, aud, faults >>
 '''
 
 # The sweep retires a lease whose row is still open: whoever must record
@@ -2817,10 +2825,49 @@ new = '''
 name = "a-late-node-quarantines-a-written-winner"
 violates_property = "AuditorFinishes"
 old = '''
-          /\ quar' = IF row = "settle" THEN quar ELSE TRUE
+          /\ quar' = IF row = "settle" /\ ~gone THEN quar ELSE TRUE
 '''
 new = '''
           /\ quar' = TRUE
+'''
+
+# Retention deletes the rows of a winner nobody has written yet: the
+# auditor quarantines it for a person, who clears it, and the winner is
+# never written.
+[[WinnerRepair.mutants]]
+name = "retention-deletes-an-open-row"
+violates = "GoneWasWritten"
+old = '''
+Expire ==
+    /\ row # "open"
+    /\ ~gone
+'''
+new = '''
+Expire ==
+    /\ ~gone
+'''
+
+# A node lands after its pack was marked done and after retention deleted
+# the rows, and quarantines the winner again each time a person clears it.
+[[WinnerRepair.mutants]]
+name = "a-late-node-lands-after-retention"
+violates_property = "AuditorFinishes"
+old = '''
+    /\ aud = "done" => ~gone
+'''
+new = '''
+'''
+
+# Nobody resolves a winner quarantined with its rows gone: written, its
+# auditor crashed before the mark, and worked again after retention, it
+# stays in the table for good.
+[[WinnerRepair.mutants]]
+name = "nobody-resolves-a-gone-row"
+violates_property = "AuditorFinishes"
+old = '''
+    /\ WF_vars(PersonClears)
+'''
+new = '''
 '''
 
 # The backfill names the row and leaves its lease retired.
@@ -2946,12 +2993,16 @@ name = "a-written-row-answers-no-retry"
 violates_property = "AnsweredAtLast"
 cfg = "live"
 old = '''
+    /\ ~gone
+    /\ t = "settle" => wire # "refused"
     /\ \/ /\ sends < MaxSends
           /\ sends' = sends + 1
        \/ /\ held[t]
           /\ sends' = sends
 '''
 new = '''
+    /\ ~gone
+    /\ t = "settle" => wire # "refused"
     /\ sends < MaxSends
     /\ sends' = sends + 1
 '''
@@ -3075,6 +3126,22 @@ new = '''
 '''
 
 # A bound of the model: a refusal past MaxFaults leaves the model's types.
+# Retention deletes the rows of a request nobody has recorded: a call
+# finds them gone, and the gateway, told 404, drops a terminal that was
+# never recorded.
+[[SettleAnswers.mutants]]
+name = "retention-deletes-an-open-row"
+violates = "GoneIsRecorded"
+old = '''
+Expire ==
+    /\ row # "open"
+    /\ ~gone
+'''
+new = '''
+Expire ==
+    /\ ~gone
+'''
+
 [[SettleAnswers.mutants]]
 name = "a-refusal-without-bound"
 violates = "TypeOK"

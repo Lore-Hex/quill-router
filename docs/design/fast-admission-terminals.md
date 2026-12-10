@@ -431,8 +431,11 @@ priced from the row's frozen facts (above), so the settle is final at the first
 replay after the decision, once the winner's facts are readable: a replay whose
 body is not the winner's is answered from the winner's record, and gets retry
 until that record is staged or written (below). If the lease decided otherwise
-first, the replay gets that decision (§4.4). Before step 5 the copy waits in
-the gateway's queue first (§4.3), and no workspace is marked then. The tests:
+first, the replay gets that decision (§4.4). A replay after retention deleted
+the rows, 30 days after they were written, gets a 404, which the sweeper files
+as dead (`sweeper.go:584`); the rows were recorded first, since only a writer
+of them starts their retention (§4.4). Before step 5 the copy waits in the
+gateway's queue first (§4.3), and no workspace is marked then. The tests:
 `test_marked_sync_settle_signature_refused_then_older_wire_replay_finishes` and
 `test_marked_sync_settle_binding_refused_then_older_wire_replay_finishes`, in
 which the `sync` answer is a 401, with nothing written and no lease asked, and
@@ -891,16 +894,16 @@ its last pack is marked done and the workspace is shut down; the lease stays
 unretired and the workspace not done until the row settles, and then the
 sweep retires the lease.
 
-Three TLA+ specs pass in CI before the code, each small enough to check on
-its own. `RecordHandover` models who records the request's outcome: retries,
+Three TLA+ specs pass in CI before the code, each small enough to check on its
+own. `RecordHandover` models who records the request's outcome: retries,
 refunds, reaps, the drain, the reaper and the auditor's write, and a crash at
 each step. It must model a marked settle as §4.2 has it: no intent, two bodies
 of one settle on either wire, a refund's intent, the owner out of reach while
 the drain log takes a row, and that owner, still alive, adopting the row at a
 renewal round, before or after another body reaches it. It must model an owner
 that crashes after admitting a hold it never logged, so that the hold has no
-winner and the lease closes, with the reaper reaching the row arbitrarily
-late, and a settle before or after a zero reap, a refund first among them, its
+winner and the lease closes, with the reaper reaching the row arbitrarily late,
+and a settle before or after a zero reap, a refund first among them, its
 records written once. Every charge the lease made, for a settle or a reap, is
 recorded and counted on its key exactly once (or never, as today, on a key
 since deleted); a refund or a release is neither; and every request ends with
@@ -908,11 +911,14 @@ its outcome recorded. `SettleAnswers` models what the gateway is told: every
 answer the lease's decision or a retry, the edge's owner-only settle beside
 Python's, a settle answered finished only as the lease's winner and with the
 winner's facts, only a refund told it is kept, and the gateway's copy held
-until it has a final answer, which it has at last. `WinnerRepair` models how a
-won settle comes to be written: a winner quarantined for want of its record,
-its lease kept by its open row, written by the repair worker, two auditor
-nodes working one pack at once, and the lease retired only by the sweep, once
-no open row names it, a backfilled row included.
+until it has a final answer, which it has at last, a 404 for rows retention
+deleted ending only a terminal whose request was recorded. `WinnerRepair`
+models how a won settle comes to be written: a winner quarantined for want of
+its record, its lease kept by its open row, written by the repair worker, two
+auditor nodes working one pack at once, and the lease retired only by the
+sweep, once no open row names it, a backfilled row included; and a winner whose
+rows retention deleted before a pack worked again reached them, quarantined for
+a person.
 
 ### 4.5 What follows a settle
 

@@ -5,14 +5,16 @@
 (* docs/design/fast-admission-terminals.md section 4.2 and step 5: section  *)
 (* 4.2's table of answers, from Python and from the edge, two bodies of one *)
 (* settle, the gateway's retries, and a wire that refuses the settle for    *)
-(* good, its copy parked and replayed.                                      *)
+(* good, its copy parked and replayed, and the rows that retention deletes  *)
+(* 30 days after they are written.                                          *)
 (*                                                                          *)
 (* This is written before the code. Nothing implements it yet.              *)
 (*                                                                          *)
 (* The rule being checked: every outcome the gateway is told is what the    *)
 (* lease decided, and a settle answered finished is told the winner's       *)
 (* facts; only a refund is told it is kept; and the gateway keeps every     *)
-(* terminal until it has a final answer, which it has at last.              *)
+(* terminal until it has a final answer, which it has at last; a 404 for    *)
+(* rows retention deleted ends only a terminal whose request was recorded.  *)
 (*                                                                          *)
 (* Two other specs cover the rest of the request. RecordHandover checks     *)
 (* that the rows record the lease's decision once, and WinnerRepair that a  *)
@@ -28,7 +30,10 @@
 (*   for good (a ticket signed with a key Python no longer trusts, or bound *)
 (*   to other terms) ends the call with an error; the gateway parks the     *)
 (*   settle, and its sweeper replays the older-wire body, which carries no  *)
-(*   ticket, with no age limit (section 4.2).                               *)
+(*   ticket, with no age limit (section 4.2). A call that finds the rows    *)
+(*   gone gets a 404, which ends the gateway's hold: the sweeper files a    *)
+(*   replay so answered as dead and replays it no more (classify,           *)
+(*   qcp:enclave-go/internal/settleoutbox/sweeper.go:584).                  *)
 (*                                                                          *)
 (*   Handlers: Python's routes. A handler asks the lease and follows the    *)
 (*   table in section 4.2. A settle that won is answered finished, with the *)
@@ -37,7 +42,9 @@
 (*   answers retry. A refund told that the settle won is told only the      *)
 (*   outcome. Any other decision is said. Anything else answers retry for a *)
 (*   settle and kept for a refund, whose intent RecordHandover keeps. A     *)
-(*   terminal that finds its row written is answered from the row.          *)
+(*   terminal that finds its row written is answered from the row, and one  *)
+(*   that finds it gone, deleted by retention, with a 404                   *)
+(*   (src/trusted_router/routes/internal/gateway.py:4433).                  *)
 (*                                                                          *)
 (*   The edge. It answers a settle the lease's owner says won, asking only  *)
 (*   the owner, when its own body is the winner's. Anything else passes     *)
@@ -51,16 +58,17 @@
 (* WHAT IS ABSTRACTED                                                       *)
 (*                                                                          *)
 (*   - How the lease decides, and which call's terminal wins: TerminalOrder *)
-(*     and RecordHandover. Here it decides any sent terminal, or a reap,    *)
-(*     at any moment, and a reap at a snapshot and one at zero are one.     *)
-(*     Its closure is not here: a closed lease's drain log takes no more    *)
-(*     rows, so it answers its decision, but here it may still answer       *)
-(*     "recorded" with its owner gone, the wider case.                      *)
+(*     and RecordHandover. Here it decides any sent terminal, or a reap, at *)
+(*     any moment, and a reap at a snapshot and one at zero are one. Its    *)
+(*     closure is not here: a closed lease's drain log takes no more rows,  *)
+(*     so it answers its decision, but here it may still answer "recorded"  *)
+(*     with its owner gone, the wider case.                                 *)
 (*                                                                          *)
 (*   - Who writes the rows: RecordHandover and WinnerRepair. Here the rows  *)
 (*     record the decision, with the winner's body, at some moment after    *)
 (*     the lease decides. The winner's record may be staged first, or never *)
-(*     (its subscription may drop it).                                      *)
+(*     (its subscription may drop it). Retention may delete the written     *)
+(*     rows at any moment after (C4).                                       *)
 (*                                                                          *)
 (*   - The wires. Both, and the mode that finishes before it answers,       *)
 (*     follow one table. A retry prices as its first try did, from the      *)
@@ -90,6 +98,12 @@
 (*   the sweeper. Mutants the-gateway-stops-retrying,                       *)
 (*   the-gateway-never-parks and the-sweeper-drops-a-parked-copy.           *)
 (*                                                                          *)
+(*   C4. Retention deletes the request's rows only once they are written:   *)
+(*   the table's deletion policy starts 30 days after a settled row's       *)
+(*   terminal time (scripts/deploy/migrate_request_retention.sh:81), and    *)
+(*   only a writer of the rows starts it (section 4.4). Mutant              *)
+(*   retention-deletes-an-open-row.                                         *)
+(*                                                                          *)
 (* THE CLAIMS                                                               *)
 (*                                                                          *)
 (*   ToldTheTruth. Every outcome the gateway is told is what the lease      *)
@@ -107,6 +121,9 @@
 (*                                                                          *)
 (*   CallsKeepTheirBodies. A call keeps the terminal and body the gateway   *)
 (*   sent it, the edge's handed to Python included.                         *)
+(*                                                                          *)
+(*   GoneIsRecorded. A terminal whose hold a 404 ended had its request      *)
+(*   recorded first: the rows were written before retention deleted them.   *)
 (*                                                                          *)
 (*   AnsweredAtLast. At last the gateway holds nothing, every terminal it   *)
 (*   sent answered.                                                         *)
@@ -140,6 +157,7 @@ VARIABLES
     staged,     \* the winner's record is staged
     row,        \* what the request's rows record, or "open"
     rowcopy,    \* the body of a settle the rows record, or "none"
+    gone,       \* retention deleted the written rows
     pc,         \* per process: "idle", "ask" or "asked"
     job,        \* per process: the terminal it asks for, or "look"
     copy,       \* per process: the body it asks with, or "none"
@@ -153,7 +171,7 @@ VARIABLES
     faults      \* faults so far
 
 lease == << decided, wincopy, up, staged >>
-records == << row, rowcopy >>
+records == << row, rowcopy, gone >>
 procs == << pc, job, copy, ans >>
 gateway == << told, toldcopy, held, sent, sends, wire >>
 
@@ -180,7 +198,7 @@ Take(p, j, c) ==
 \* The winner's facts are readable to a process: its own body is the
 \* winner's, or, for Python, the winner's record is staged or written. The
 \* edge reads only the owner.
-Readable(p) == copy[p] = wincopy \/ (p # "edge" /\ (staged \/ row = "settle"))
+Readable(p) == copy[p] = wincopy \/ (p # "edge" /\ (staged \/ (row = "settle" /\ ~gone)))
 
 ----------------------------------------------------------------------------
 (* The gateway's calls. A written row answers by itself.                    *)
@@ -230,6 +248,7 @@ Retake(h, t, c) ==
 Settled(h, t) ==
     /\ pc[h] = "idle"
     /\ row # "open"
+    /\ ~gone
     /\ t = "settle" => wire # "refused"
     /\ \/ /\ sends < MaxSends
           /\ sends' = sends + 1
@@ -239,6 +258,21 @@ Settled(h, t) ==
     /\ toldcopy' = IF row = "settle" THEN rowcopy ELSE toldcopy
     /\ held' = [held EXCEPT ![t] = FALSE]
     /\ UNCHANGED << lease, records, procs, sent, wire, faults >>
+
+\* A terminal whose rows retention deleted gets a 404, which ends the
+\* gateway's hold: the sweeper files a replay so answered as dead. It is a
+\* new send, or a retry of a held copy.
+Missing(h, t) ==
+    /\ pc[h] = "idle"
+    /\ gone
+    /\ t = "settle" => wire # "refused"
+    /\ \/ /\ sends < MaxSends
+          /\ sends' = sends + 1
+       \/ /\ held[t]
+          /\ sends' = sends
+    /\ told' = [told EXCEPT ![t] = "gone"]
+    /\ held' = [held EXCEPT ![t] = FALSE]
+    /\ UNCHANGED << lease, records, procs, toldcopy, sent, wire, faults >>
 
 ----------------------------------------------------------------------------
 (* The lease.                                                               *)
@@ -272,7 +306,15 @@ WriteRow ==
     /\ row = "open"
     /\ row' = decided
     /\ rowcopy' = wincopy
-    /\ UNCHANGED << lease, procs, gateway, faults >>
+    /\ UNCHANGED << lease, gone, procs, gateway, faults >>
+
+\* Retention deletes the written rows, 30 days after they were written
+\* (C4).
+Expire ==
+    /\ row # "open"
+    /\ ~gone
+    /\ gone' = TRUE
+    /\ UNCHANGED << lease, row, rowcopy, procs, gateway, faults >>
 
 \* The lease answers a call with its decision. The edge asks only the owner.
 Decided(p) ==
@@ -418,6 +460,7 @@ Init ==
     /\ staged = FALSE
     /\ row = "open"
     /\ rowcopy = "none"
+    /\ gone = FALSE
     /\ pc = [p \in Procs |-> "idle"]
     /\ job = [p \in Procs |-> "look"]
     /\ copy = [p \in Procs |-> "none"]
@@ -435,17 +478,17 @@ Asks(p) == Decided(p) \/ Record(p)
 Acts(h) == Won(h) \/ Otherwise(h) \/ Retry(h) \/ Keep(h)
 
 \* The gateway retries a terminal it holds: Python takes it, or answers it
-\* from the written row.
+\* from the written row, or with a 404 once retention deleted the rows.
 Retries(t) ==
     \E h \in Handlers :
         \/ \E c \in Carries(t) : Retake(h, t, c)
-        \/ held[t] /\ Settled(h, t)
+        \/ held[t] /\ (Settled(h, t) \/ Missing(h, t))
 
 Next ==
     \/ \E h \in Handlers :
         \/ Acts(h)
         \/ PassThrough(h)
-        \/ \E t \in Terminals : Settled(h, t) \/ \E c \in Carries(t) : Send(h, t, c) \/ Retake(h, t, c)
+        \/ \E t \in Terminals : Settled(h, t) \/ Missing(h, t) \/ \E c \in Carries(t) : Send(h, t, c) \/ Retake(h, t, c)
     \/ \E c \in Copies : EdgeSend(c)
     \/ Won("edge")
     \/ \E p \in Procs : Asks(p) \/ Fail(p) \/ Lose(p) \/ Crash(p)
@@ -453,16 +496,18 @@ Next ==
     \/ OwnerGone
     \/ Stage
     \/ WriteRow
+    \/ Expire
     \/ Refuse
     \/ Park
 
 \* The gateway may stop sending new terminals, the owner stay up, the
-\* stager never stage the record, and no fault has to happen. The lease,
-\* Python's handlers, the edge and the gateway's retries and parking of what
-\* it holds keep doing what they can; an edge that stops answering is a
-\* crash. Three of these stand for things outside this model: the lease
-\* decides (C1), the rows record the decision (C2), and the
-\* gateway retries, parking a refused settle for its sweeper (C3).
+\* stager never stage the record, retention never delete the rows, and no
+\* fault has to happen. The lease, Python's handlers, the edge and the
+\* gateway's retries and parking of what it holds keep doing what they can;
+\* an edge that stops answering is a crash. Three of these stand for things
+\* outside this model: the lease decides (C1), the rows record the decision
+\* (C2), and the gateway retries, parking a refused settle for its sweeper
+\* (C3).
 Fairness ==
     /\ \A p \in Procs : WF_vars(Asks(p))
     /\ \A h \in Handlers : WF_vars(Acts(h))
@@ -484,11 +529,12 @@ TypeOK ==
     /\ staged \in BOOLEAN
     /\ row \in Decisions \cup {"open"}
     /\ rowcopy \in Copies \cup {"none"}
+    /\ gone \in BOOLEAN
     /\ pc \in [Procs -> {"idle", "ask", "asked"}]
     /\ job \in [Procs -> Terminals \cup {"look"}]
     /\ copy \in [Procs -> Copies \cup {"none"}]
     /\ ans \in [Procs -> Decisions \cup {"none", "recorded"}]
-    /\ told \in [Terminals -> Decisions \cup {"none", "kept"}]
+    /\ told \in [Terminals -> Decisions \cup {"none", "kept", "gone"}]
     /\ toldcopy \in Copies \cup {"none"}
     /\ held \in [Terminals -> BOOLEAN]
     /\ sent \in SUBSET Rows
@@ -505,6 +551,8 @@ OnlyARefundIsKept == \A t \in Terminals : told[t] = "kept" => t = "refund"
 HeldUntilAnswered ==
     \A t \in Terminals :
         (\E c \in Carries(t) : << t, c >> \in sent) /\ ~held[t] => told[t] # "none"
+
+GoneIsRecorded == \A t \in Terminals : told[t] = "gone" => row # "open"
 
 CallsKeepTheirBodies ==
     [][ /\ \A p \in Procs :

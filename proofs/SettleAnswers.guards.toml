@@ -1,12 +1,12 @@
 # Every guard of every action, and what breaks when it alone is removed.
 # Written by proofs/guard_sweep.py. Each `why` is written by hand and kept.
 
-inputs_sha256 = "10cb165c6894108678004d06785ecdf2bb80aa5eca61531a737a1f7063e11a42"
+inputs_sha256 = "b9dcd92bfd6493889a1cd14fba6cd93d9fad7d68ffeaef0ad054d5a216aa8f14"
 
 # The distinct states each configuration reaches with every guard in place.
 [states]
-"SettleAnswers.cfg" = 76926
-"SettleAnswers.live.cfg" = 12862
+"SettleAnswers.cfg" = 165160
+"SettleAnswers.live.cfg" = 23299
 
 [[guard]]
 action = "Send"
@@ -36,7 +36,7 @@ text = '''/\ t = "settle" => wire # "refused"'''
 breaks = "nothing"
 reaches = "new states"
 why = '''
-A wire that refused the settle ends each call of it with an error until the gateway parks the copy and its sweeper replays the older-wire body (Park). Without it a new send of the refused settle reaches Python before it is parked, which is where Park leads one step later, since a parked wire differs from a live one only in that it is not refused again: new states, none a claim reads differently. With this guard and its three like it (Send, EdgeSend, Retake, Settled) only the parked copy reaches the lease, which C3's mutant the-gateway-never-parks relies on.
+A wire that refused the settle ends each call of it with an error until the gateway parks the copy and its sweeper replays the older-wire body (Park). Without it a new send of the refused settle reaches Python before it is parked, which is where Park leads one step later, since a parked wire differs from a live one only in that it is not refused again: new states, none a claim reads differently. With this guard and its four like it (Send, EdgeSend, Retake, Settled, Missing) only the parked copy reaches the lease, which C3's mutant the-gateway-never-parks relies on.
 '''
 
 [[guard]]
@@ -67,7 +67,7 @@ text = '''/\ wire # "refused"'''
 breaks = "nothing"
 reaches = "new states"
 why = '''
-A wire that refused the settle ends each call of it with an error until the gateway parks the copy and its sweeper replays the older-wire body (Park). Without it the edge takes the refused settle before it is parked, which is where Park leads one step later, since a parked wire differs from a live one only in that it is not refused again: new states, none a claim reads differently. With this guard and its three like it (Send, EdgeSend, Retake, Settled) only the parked copy reaches the lease, which C3's mutant the-gateway-never-parks relies on.
+A wire that refused the settle ends each call of it with an error until the gateway parks the copy and its sweeper replays the older-wire body (Park). Without it the edge takes the refused settle before it is parked, which is where Park leads one step later, since a parked wire differs from a live one only in that it is not refused again: new states, none a claim reads differently. With this guard and its four like it (Send, EdgeSend, Retake, Settled, Missing) only the parked copy reaches the lease, which C3's mutant the-gateway-never-parks relies on.
 '''
 
 [[guard]]
@@ -105,7 +105,7 @@ text = '''/\ t = "settle" => wire # "refused"'''
 breaks = "nothing"
 reaches = "new states"
 why = '''
-A wire that refused the settle ends each call of it with an error until the gateway parks the copy and its sweeper replays the older-wire body (Park). Without it a retry of the refused settle reaches Python before it is parked, which is where Park leads one step later, since a parked wire differs from a live one only in that it is not refused again: new states, none a claim reads differently. With this guard and its three like it (Send, EdgeSend, Retake, Settled) only the parked copy reaches the lease, which C3's mutant the-gateway-never-parks relies on.
+A wire that refused the settle ends each call of it with an error until the gateway parks the copy and its sweeper replays the older-wire body (Park). Without it a retry of the refused settle reaches Python before it is parked, which is where Park leads one step later, since a parked wire differs from a live one only in that it is not refused again: new states, none a claim reads differently. With this guard and its four like it (Send, EdgeSend, Retake, Settled, Missing) only the parked copy reaches the lease, which C3's mutant the-gateway-never-parks relies on.
 '''
 
 [[guard]]
@@ -136,11 +136,20 @@ With the row open there is no record to answer from: the gateway would be told "
 
 [[guard]]
 action = "Settled"
+text = '''/\ ~gone'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Rows that retention deleted cannot answer: the call gets a 404 instead (Missing). Without it a terminal is answered from deleted rows as it was before they went: the states are those of an answer from the rows with retention after, which nothing forbids: no new state.
+'''
+
+[[guard]]
+action = "Settled"
 text = '''/\ t = "settle" => wire # "refused"'''
 breaks = "nothing"
 reaches = "new states"
 why = '''
-A wire that refused the settle ends each call of it with an error until the gateway parks the copy and its sweeper replays the older-wire body (Park). Without it a retry of the refused settle is answered from the written row before it is parked, which is where Park leads one step later, since a parked wire differs from a live one only in that it is not refused again: new states, none a claim reads differently. With this guard and its three like it (Send, EdgeSend, Retake, Settled) only the parked copy reaches the lease, which C3's mutant the-gateway-never-parks relies on.
+A wire that refused the settle ends each call of it with an error until the gateway parks the copy and its sweeper replays the older-wire body (Park). Without it a retry of the refused settle is answered from the written row before it is parked, which is where Park leads one step later, since a parked wire differs from a live one only in that it is not refused again: new states, none a claim reads differently. With this guard and its four like it (Send, EdgeSend, Retake, Settled, Missing) only the parked copy reaches the lease, which C3's mutant the-gateway-never-parks relies on.
 '''
 
 [[guard]]
@@ -158,6 +167,46 @@ breaks = "nothing"
 reaches = "new states"
 why = '''
 Without it a terminal the gateway does not hold is answered from the row without counting a send: one never sent, or one already answered. The answer is the row's outcome, which is the lease's decision with the winner's body (C2): new states, with answers past the bound, none a claim reads differently. HeldUntilAnswered reads only a copy the gateway dropped, and a terminal never sent has none.
+'''
+
+[[guard]]
+action = "Missing"
+text = '''/\ pc[h] = "idle"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Without it a handler busy with one call answers another terminal with a 404. Missing moves no process, so the call in flight goes on as it was, and the answer is the 404 an idle handler's would be: new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "Missing"
+text = '''/\ gone'''
+breaks = "GoneIsRecorded"
+
+[[guard]]
+action = "Missing"
+text = '''/\ t = "settle" => wire # "refused"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+A wire that refused the settle ends each call of it with an error until the gateway parks the copy and its sweeper replays the older-wire body (Park). Without it a retry of the refused settle gets the 404 before it is parked, which is where Park leads one step later: new states, none a claim reads differently. With this guard and its four like it (Send, EdgeSend, Retake, Settled, Missing) only the parked copy reaches the lease, which C3's mutant the-gateway-never-parks relies on.
+'''
+
+[[guard]]
+action = "Missing"
+text = '''/\ sends < MaxSends'''
+breaks = "TypeOK"
+why = '''
+A bound of the model: the terminals the gateway sends, retries with other bytes included.
+'''
+
+[[guard]]
+action = "Missing"
+text = '''/\ held[t]'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Without it a terminal the gateway does not hold gets a 404 without counting a send: one never sent, or one already answered. Once the rows are gone a 404 is every call's answer: new states, with answers past the bound, none a claim reads differently. HeldUntilAnswered reads only a copy the gateway dropped, and a terminal never sent has none.
 '''
 
 [[guard]]
@@ -216,6 +265,20 @@ breaks = "nothing"
 reaches = "no new state"
 why = '''
 Without it the rows record the decision again, which they already record: a step to the same state.
+'''
+
+[[guard]]
+action = "Expire"
+text = '''/\ row # "open"'''
+breaks = "GoneIsRecorded"
+
+[[guard]]
+action = "Expire"
+text = '''/\ ~gone'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Without it retention deletes rows that are already gone: the step changes nothing, so no new state.
 '''
 
 [[guard]]
