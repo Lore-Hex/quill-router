@@ -135,6 +135,7 @@ _SHARED_LIVE_SCRAPER_OWNERS = {
 _DEDICATED_LIVE_SCRAPERS = {
     "elevenlabs": ROOT / "scripts" / "pricing" / "speech.py",
     "fish-audio": ROOT / "scripts" / "pricing" / "transcription.py",
+    "google-cloud-speech": ROOT / "scripts" / "pricing" / "transcription.py",
 }
 
 
