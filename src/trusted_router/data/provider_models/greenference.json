@@ -482,7 +482,7 @@
       "deprecation_at": null,
       "retirement_at": null,
       "replacement_model_id": null,
-      "routable": true,
+      "routable": false,
       "reliability": {
         "first_token_timeout_seconds": 30.0,
         "completion_timeout_seconds": 300.0,
@@ -501,11 +501,12 @@
       "input_token_price_per_m": 25000,
       "output_token_price_per_m": 70000,
       "cached_input_token_price_per_m": 25000,
-      "missing_since": "2026-12-10"
+      "missing_since": "2026-12-10",
+      "routable_reason": "delisted-upstream"
     }
   ],
   "source": "https://llm.eu.greenference.com/trustedrouter/v1/models",
-  "generated_at": "2026-12-10T16:31:53Z",
+  "generated_at": "2026-12-10T18:29:17Z",
   "price_scale": "microdollars_per_million",
   "model_count": 10
 }
