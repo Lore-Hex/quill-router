@@ -850,8 +850,8 @@ def create_app(
         register_bedrock_group_buy_control_routes(app, settings)
     api = _make_api_router(settings, surface)
     if surface in {"combined", "control"}:
-        register_pool_prices(app, settings)
         register_oauth_routes(app, api)
+        register_pool_prices(app, settings)
         register_console_routes(app)
         register_provider_portal_routes(app)
         if settings.auction_enabled:

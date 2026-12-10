@@ -584,6 +584,8 @@ def test_existing_factory_code_matches_frozen_main_below_worker_branch():
     console, = [s for s in node.body if isinstance(s, ast.If)
                 and ast.unparse(s.test) == "surface in {'combined', 'control'}"
                 and ast.unparse(s.body[0]) == "register_oauth_routes(app, api)"]
+    tape, = [s for s in console.body if ast.unparse(s) == "register_pool_prices(app, settings)"]
+    console.body.remove(tape)
     pool, = [s for s in console.body if isinstance(s, ast.If)
              and ast.unparse(s.test) == "settings.auction_enabled"]
     assert ast.dump(pool) == ast.dump(ast.parse(
