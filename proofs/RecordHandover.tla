@@ -20,12 +20,14 @@
 (*   The lease. It decides the request once: settled, refunded (or          *)
 (*   released), reaped at the last snapshot's charge, or reaped at zero.    *)
 (*   For a settle it remembers the body that won. Its owner decides the     *)
-(*   first terminal it hears, or ends the request itself once the drain log *)
-(*   has no terminal for it. At each renewal the owner adopts the drain     *)
-(*   log's first row, unless it has decided, and publishes it as its own    *)
-(*   record, so an adopted row is ordered with the owner's records and a    *)
-(*   row it has not adopted after them (section 4.5 of                      *)
-(*   fast-admission-and-batched-settlement.md). With the owner gone,        *)
+(*   first terminal it hears, or ends the request itself once its read of   *)
+(*   the drain log found no terminal for it. The read and the ending are    *)
+(*   separate steps, so a row logged after the read loses to the ending,    *)
+(*   which TerminalOrder permits, and is told the decision. At each renewal *)
+(*   the owner adopts the drain log's first row, unless it has decided, and *)
+(*   publishes it as its own record, so an adopted row is ordered with the  *)
+(*   owner's records and a row it has not adopted after them (section 4.5   *)
+(*   of fast-admission-and-batched-settlement.md). With the owner gone,     *)
 (*   terminals go to the drain log, one row per terminal and body, whose    *)
 (*   first row decides; if there is none, the lease closes and decides: an  *)
 (*   owner that crashed before it logged the hold leaves no winner, and the *)
@@ -42,21 +44,29 @@
 (*   The gateway. It sends a settle, with either of two bodies, or a        *)
 (*   refund. It holds its copy of each terminal it sent until it has a      *)
 (*   final answer, and retries what it holds: a settle is kept nowhere      *)
-(*   else.                                                                  *)
+(*   else. A wire that refuses a settle for good (a ticket signed with a    *)
+(*   key Python no longer trusts, or bound to other terms) ends the call    *)
+(*   with an error; the gateway parks the settle, and its sweeper replays   *)
+(*   the older-wire body, which carries no ticket, with no age limit        *)
+(*   (section 4.2).                                                         *)
 (*                                                                          *)
 (*   Handlers: Python's routes. A handler reads the row, asks the lease,    *)
 (*   and then follows the table in section 4.2. A settle that won is        *)
-(*   answered finished, with the winner's facts; a decision of anything     *)
-(*   else is written and said; anything else writes nothing and answers     *)
-(*   retry. A refund told anything but a decision keeps today's intent. A   *)
-(*   terminal that finds its row written is answered from the row; a settle *)
-(*   that finds it records a zero reap first writes its own records at no   *)
-(*   cost (step 4's zero-reap settle handlers).                             *)
+(*   answered finished, with the winner's facts: from its own body if that  *)
+(*   is the winner's, else from the winner's record, staged or written;     *)
+(*   with neither readable it answers retry. A refund told that the settle  *)
+(*   won is told only the outcome. A decision of anything else is written   *)
+(*   and said; anything else writes nothing and answers retry. A refund     *)
+(*   told anything but a decision keeps today's intent. A terminal that     *)
+(*   finds its row written is answered from the row; a settle that finds it *)
+(*   records a zero reap first writes its own records at no cost (step 4's  *)
+(*   zero-reap settle handlers).                                            *)
 (*                                                                          *)
 (*   The edge. It answers a settle the lease's owner says won, asking only  *)
-(*   the owner, and writes nothing. Anything else passes through to Python, *)
-(*   unchanged. An edge that stops answering fails: the gateway's call      *)
-(*   times out, and the gateway retries through Python.                     *)
+(*   the owner, when its own body is the winner's, and writes nothing.      *)
+(*   Anything else passes through to Python, unchanged. An edge that stops  *)
+(*   answering fails: the gateway's call times out, and the gateway retries *)
+(*   through Python.                                                        *)
 (*                                                                          *)
 (*   The drain. It asks the lease again for a refund's intent. After calls  *)
 (*   that keep failing it gives up: the intent is dead, as today.           *)
@@ -96,7 +106,9 @@
 (*                                                                          *)
 (*   - The wires. Both, and the mode that finishes before it answers,       *)
 (*     follow one table. A retry prices as its first try did, from the      *)
-(*     row's frozen facts (section 4.2).                                    *)
+(*     row's frozen facts (section 4.2). A wire that refuses the settle for *)
+(*     good does so between calls, at a fault's cost, and the parked copy's *)
+(*     replays are the gateway's retries.                                   *)
 (*                                                                          *)
 (*   - Amounts. A request is counted on its key or is not. The records a    *)
 (*     settle writes at no cost beside a zero reap (its generation,         *)
@@ -113,13 +125,16 @@
 (*   - The backfill (step 4). It writes the lease's id on open rows         *)
 (*     admitted before the column existed, and clears the retirement of a   *)
 (*     lease retired but not yet deleted. Such a row carries no mark, since *)
-(*     marks begin at step 8, and its writers are today's; but the sweep    *)
-(*     and the reaper read only its lease's id and the lease's answer, as   *)
-(*     for this one. So the variant with Backfill set keeps this request's  *)
-(*     writers and starts its row without the lease's id: it checks that a  *)
+(*     marks begin at step 8, and Python, not the auditor, owns its         *)
+(*     winners: a settle of it writes today's intent, which is not this     *)
+(*     model's. So the variant with Backfill set is narrowed to the case    *)
+(*     the backfill is for: the owner crashed with a hold it never logged,  *)
+(*     no terminal arrives, and only the stream's heartbeats, the lease's   *)
+(*     closure, the sweep, the backfill and the reaper act. It starts its   *)
+(*     row without the lease's id and its owner gone, and checks that a     *)
 (*     lease the sweep retired before the backfill named its row is back    *)
-(*     before the row needs it. A lease deleted first, seven days after its *)
-(*     retirement, is listed for a person by the backfill and is not        *)
+(*     before the reaper needs it. A lease deleted first, seven days after  *)
+(*     its retirement, is listed for a person by the backfill and is not    *)
 (*     modeled. The reaper changes only after the backfill; here it may     *)
 (*     look earlier, and a retired lease tells it pending.                  *)
 (*                                                                          *)
@@ -129,16 +144,25 @@
 (*     refund outcome with the zero-reap mark, zero_reap_at, which every    *)
 (*     writer of it stores in the same transaction.                         *)
 (*                                                                          *)
-(*   - The row's heartbeat fields. Python commits a heartbeat to the row    *)
-(*     before it forwards it, so the row can show one the owner never       *)
-(*     logged. Every writer here reads the lease's answer, whose owner      *)
-(*     sequence says whether a reap has a snapshot, never the row.          *)
+(*   - Heartbeats and snapshots. A snapshot is a heartbeat's number, up to  *)
+(*     Heartbeats. Python commits a heartbeat to the row before it forwards *)
+(*     it, so the row can show one the owner never logged (hbrow, the       *)
+(*     row's; hblease, the last the owner logged). A reap is at a snapshot  *)
+(*     only if the owner logged one, and every writer records the lease's   *)
+(*     snapshot (decsnap), from the answer's owner sequence, never the      *)
+(*     row's. The snapshot configuration has two heartbeats, which tell the *)
+(*     lease's snapshot from a newer one on the row, and the backfill's     *)
+(*     one; with none, in the main, live and three configurations,          *)
+(*     heartbeats are not tracked and a reap is at a snapshot or at zero as *)
+(*     the lease chooses, as before. A snapshot's charge is not modeled.    *)
 (*                                                                          *)
 (*   - Time. The reaper may look at any moment, not only once the row has   *)
 (*     expired, and a closed lease may retire at any moment once allowed.   *)
-(*     The auditor may find a winner's record not staged at any moment      *)
-(*     before it writes it, not only ten minutes after its pack; that costs *)
-(*     a fault, since the stager or the topic is behind.                    *)
+(*     The stager stages the winner's record at last; until it does, the    *)
+(*     auditor may move the winner to the quarantine table, not only ten    *)
+(*     minutes after its pack, at a fault's cost, since the stager or the   *)
+(*     topic is behind. Retention may delete the no-cost generation at any  *)
+(*     moment while the authorization stays.                                *)
 (*                                                                          *)
 (*   - A write's claims. The authorization's, the reservation's and the     *)
 (*     key's usage are one transaction here, as they are in the code; a     *)
@@ -147,8 +171,6 @@
 (*   - A lagging answer. The lease's answer to a look is "none" only before *)
 (*     it decides; an answer of pending after it has decided, before the    *)
 (*     auditor's batch commits, is a failed call here, which costs a fault. *)
-(*     So is a finished answer whose winner's record is not readable yet,   *)
-(*     which answers retry.                                                 *)
 (*                                                                          *)
 (*   - A front door that cannot reach a live owner, or is told it is past   *)
 (*     its cutoff. It records a terminal in the drain log as it would with  *)
@@ -207,7 +229,9 @@
 (*   pages watch them (section 4.3). Mutant the-record-is-never-found.      *)
 (*                                                                          *)
 (*   A7. The gateway retries what it holds until it has a final answer: the *)
-(*   safer copy (step 5). Mutant the-gateway-stops-retrying.                *)
+(*   safer copy (step 5), parked when its wire refuses it, and replayed by  *)
+(*   the sweeper. Mutants the-gateway-stops-retrying,                       *)
+(*   the-gateway-never-parks and the-sweeper-drops-a-parked-copy.           *)
 (*                                                                          *)
 (* THE CLAIMS                                                               *)
 (*                                                                          *)
@@ -221,7 +245,11 @@
 (*   request never.                                                         *)
 (*                                                                          *)
 (*   NoCostOnce. A settle's records at no cost are written at most once,    *)
-(*   and only beside a zero reap.                                           *)
+(*   and only beside a zero reap, even once retention deleted their         *)
+(*   generation.                                                            *)
+(*                                                                          *)
+(*   RecordsTheSnapshot. A reap the rows record states the lease's          *)
+(*   snapshot, never a newer heartbeat the row shows.                       *)
 (*                                                                          *)
 (*   ZeroReapKeepsTheSettle. A settle answered with a zero reap's refund    *)
 (*   has its records at no cost, whichever came first.                      *)
@@ -229,7 +257,7 @@
 (*   ToldTheTruth. Every outcome the gateway is told is what the lease      *)
 (*   decided: a settle is answered finished only if it won.                 *)
 (*                                                                          *)
-(*   WinnersFacts. An answer that the settle won states the winner's facts, *)
+(*   WinnersFacts. A settle answered finished states the winner's facts,    *)
 (*   never a losing body's.                                                 *)
 (*                                                                          *)
 (*   KeptIsKept. A gateway told that a terminal is kept can forget it: the  *)
@@ -257,7 +285,7 @@
 (*   AdoptsBeforeEnding. While its owner is up, a lease whose drain log has *)
 (*   a terminal decides by a terminal: the log's first row, adopted, or one *)
 (*   the owner hears. The owner never reaps or releases the request over a  *)
-(*   row.                                                                   *)
+(*   row its read of the drain log found.                                   *)
 (*                                                                          *)
 (*   CallsKeepTheirBodies. A call keeps the terminal and body the gateway   *)
 (*   sent it, the edge's handed to Python included, and a drain-log row is  *)
@@ -286,8 +314,9 @@ EXTENDS Naturals, Sequences
 CONSTANTS
     Handlers,   \* Python's routes, each with one of the gateway's terminals
     MaxSends,   \* terminals the gateway sends, retries with other bytes included
-    MaxFaults,  \* crashes, lost answers, calls that fail and drains that give up
-    Backfill    \* the row was admitted before it kept its lease's id
+    MaxFaults,  \* crashes, lost answers, calls that fail, drains that give up, refusals
+    Backfill,   \* the row was admitted before it kept its lease's id
+    Heartbeats  \* heartbeats Python commits to the row and forwards; 0: not tracked
 
 Terminals == {"settle", "refund"}
 Decisions == {"settle", "refund", "reap", "zero"}
@@ -316,12 +345,20 @@ VARIABLES
     retired,    \* the closed lease's record is deleted
     rows,       \* the lease's drain log: a terminal and its body per row
     named,      \* the row keeps its lease's id, so open_lease_id names the lease
+    seen,       \* the owner's last read of the drain log: "empty", "found" a row, or "none" since it decided or failed
+    hbrow,      \* heartbeats committed to the request's row
+    hblease,    \* the last heartbeat the owner logged: the lease's snapshot
+    decsnap,    \* the snapshot a reap was decided at
     row,        \* what the request's rows record, or "open"; "zero" has the mark
     rowcopy,    \* the body of a settle the rows record, or "none"
     usage,      \* times the request was counted on its key
+    recsnap,    \* the snapshot the rows record for a reap
     nocost,     \* times a settle's records were written at no cost
+    fgid,       \* the authorization's finalized_generation_id is set
+    gen,        \* the no-cost generation: "none", "kept" or "gone" (retention)
     aud,        \* the auditor's pack: "idle", "wrote" or "done"
     quar,       \* the winner is in the quarantine table
+    staged,     \* the winner's record is staged
     zerohandlers, \* the router still has step 4's zero-reap settle handlers
     intent,     \* the refund's intent: "none", "pending", "dead" or "done"
     pc,         \* per process: "idle", "ask" or "asked"
@@ -333,28 +370,45 @@ VARIABLES
     held,       \* per terminal: the gateway still holds its copy
     sent,       \* the terminals the gateway has sent, each with its body
     sends,      \* terminals sent, not counting retries of a held copy
+    wire,       \* the settle's wire: "live", "refused", or "parked" for the sweeper
     faults      \* faults so far
 
-lease == << decided, carried, wincopy, up, closed, retired, rows, named >>
-records == << row, rowcopy, usage >>
-audit == << aud, quar >>
+owner == << seen, hbrow, hblease, decsnap >>
+lease == << decided, carried, wincopy, up, closed, retired, rows, named, owner >>
+records == << row, rowcopy, usage, recsnap >>
+zr == << nocost, fgid, gen >>
+audit == << aud, quar, staged >>
 procs == << pc, job, copy, ans >>
-gateway == << told, toldcopy, held, sent, sends >>
+gateway == << told, toldcopy, held, sent, sends, wire >>
 
-vars == << lease, records, nocost, audit, zerohandlers, intent, procs, gateway, faults >>
+vars == << lease, records, zr, audit, zerohandlers, intent, procs, gateway, faults >>
 
 ----------------------------------------------------------------------------
 
-\* One transaction on the rows: it claims them only if they are open.
-Write(d, c) ==
+\* One transaction on the rows: it claims them only if they are open. A reap
+\* records snapshot s.
+WriteSnap(d, c, s) ==
     /\ row' = IF row = "open" THEN d ELSE row
     /\ rowcopy' = IF row = "open" THEN c ELSE rowcopy
     /\ usage' = IF row = "open" /\ d \notin Uncharged THEN usage + 1 ELSE usage
+    /\ recsnap' = IF row = "open" /\ d = "reap" THEN s ELSE recsnap
+
+\* A writer of the lease's decision records the lease's snapshot, from the
+\* answer's owner sequence.
+Write(d, c) == WriteSnap(d, c, decsnap)
 
 \* A settle around a zero reap adds its own records at no cost, under the
-\* generation id the authorization fixes, only if that generation is absent.
-\* It claims nothing and counts nothing on the key.
-NoCost == nocost' = IF nocost = 0 THEN nocost + 1 ELSE nocost
+\* generation id the authorization fixes, only if the authorization's
+\* finalized_generation_id is unset, and sets it in the same transaction
+\* (step 4). Not if the generation is absent: retention may delete it while
+\* the authorization stays (GenGone). It claims nothing and counts nothing on
+\* the key.
+NoCost ==
+    IF ~fgid
+    THEN /\ nocost' = nocost + 1
+         /\ fgid' = TRUE
+         /\ gen' = "kept"
+    ELSE UNCHANGED zr
 
 \* A process that is idle has no job, and no answer until the lease gives one.
 Idle(p) ==
@@ -375,31 +429,41 @@ Take(p, j, c) ==
 \* The drain log already has the terminal and body a process asks with.
 Logged(p) == \E i \in 1..Len(rows) : rows[i] = << job[p], copy[p] >>
 
+\* The winner's facts are readable to a process: its own body is the
+\* winner's, or, for Python, the winner's record is staged or written. The
+\* edge reads only the owner.
+Readable(p) == copy[p] = wincopy \/ (p # "edge" /\ (staged \/ row = "settle"))
+
 ----------------------------------------------------------------------------
 (* What starts a process. A written row answers by itself.                  *)
 
 \* Python takes a terminal, a settle with one of its bodies. The gateway now
-\* holds it.
+\* holds it. No terminal arrives in the backfill variant, and a settle its
+\* wire refused waits to be parked.
 Send(h, t, c) ==
     /\ pc[h] = "idle"
+    /\ ~Backfill
     /\ sends < MaxSends
     /\ row = "open"
+    /\ t = "settle" => wire # "refused"
     /\ Take(h, t, c)
     /\ sent' = sent \cup {<< t, c >>}
     /\ held' = [held EXCEPT ![t] = TRUE]
     /\ sends' = sends + 1
-    /\ UNCHANGED << lease, records, nocost, audit, zerohandlers, intent, ans, told, toldcopy, faults >>
+    /\ UNCHANGED << lease, records, zr, audit, zerohandlers, intent, ans, told, toldcopy, wire, faults >>
 
 \* The edge takes a settle.
 EdgeSend(c) ==
     /\ pc["edge"] = "idle"
+    /\ ~Backfill
     /\ sends < MaxSends
     /\ row = "open"
+    /\ wire # "refused"
     /\ Take("edge", "settle", c)
     /\ sent' = sent \cup {<< "settle", c >>}
     /\ held' = [held EXCEPT !["settle"] = TRUE]
     /\ sends' = sends + 1
-    /\ UNCHANGED << lease, records, nocost, audit, zerohandlers, intent, ans, told, toldcopy, faults >>
+    /\ UNCHANGED << lease, records, zr, audit, zerohandlers, intent, ans, told, toldcopy, wire, faults >>
 
 \* The gateway retries a terminal it holds, with a body it sent for it, once
 \* no process has it in flight: after a crash. A retry costs nothing against
@@ -409,9 +473,10 @@ Retake(h, t, c) ==
     /\ row = "open"
     /\ held[t]
     /\ << t, c >> \in sent
+    /\ t = "settle" => wire # "refused"
     /\ \A g \in Handlers \cup {"edge"} : job[g] # t
     /\ Take(h, t, c)
-    /\ UNCHANGED << lease, records, nocost, audit, zerohandlers, intent, ans, gateway, faults >>
+    /\ UNCHANGED << lease, records, zr, audit, zerohandlers, intent, ans, gateway, faults >>
 
 \* A terminal whose rows are written is answered from them, without the
 \* lease: with what was recorded, and for a settle recorded, its facts. A
@@ -421,7 +486,9 @@ Retake(h, t, c) ==
 \* retry of a held copy, and adds nothing to what was sent.
 Settled(h, t) ==
     /\ pc[h] = "idle"
+    /\ ~Backfill
     /\ row # "open"
+    /\ t = "settle" => wire # "refused"
     /\ \/ /\ sends < MaxSends
           /\ sends' = sends + 1
        \/ /\ held[t]
@@ -429,8 +496,8 @@ Settled(h, t) ==
     /\ told' = [told EXCEPT ![t] = row]
     /\ toldcopy' = IF row = "settle" THEN rowcopy ELSE toldcopy
     /\ held' = [held EXCEPT ![t] = FALSE]
-    /\ IF t = "settle" /\ row = "zero" /\ zerohandlers THEN NoCost ELSE UNCHANGED nocost
-    /\ UNCHANGED << lease, records, audit, zerohandlers, intent, procs, sent, faults >>
+    /\ IF t = "settle" /\ row = "zero" /\ zerohandlers THEN NoCost ELSE UNCHANGED zr
+    /\ UNCHANGED << lease, records, audit, zerohandlers, intent, procs, sent, wire, faults >>
 
 \* The drain asks for the refund's intent.
 DrainTake ==
@@ -438,13 +505,13 @@ DrainTake ==
     /\ intent = "pending"
     /\ row = "open"
     /\ Take("drain", "refund", "none")
-    /\ UNCHANGED << lease, records, nocost, audit, zerohandlers, intent, ans, gateway, faults >>
+    /\ UNCHANGED << lease, records, zr, audit, zerohandlers, intent, ans, gateway, faults >>
 
 DrainDone ==
     /\ intent = "pending"
     /\ row # "open"
     /\ intent' = "done"
-    /\ UNCHANGED << lease, records, nocost, audit, zerohandlers, procs, gateway, faults >>
+    /\ UNCHANGED << lease, records, zr, audit, zerohandlers, procs, gateway, faults >>
 
 \* A pending or dead intent keeps the reaper off the row: the drain, or a
 \* person, owns it.
@@ -453,7 +520,7 @@ ReaperTake ==
     /\ row = "open"
     /\ intent \notin Guarding
     /\ Take("reaper", "look", "none")
-    /\ UNCHANGED << lease, records, nocost, audit, zerohandlers, intent, ans, gateway, faults >>
+    /\ UNCHANGED << lease, records, zr, audit, zerohandlers, intent, ans, gateway, faults >>
 
 ----------------------------------------------------------------------------
 (* Asking the lease.                                                        *)
@@ -467,8 +534,9 @@ Decide(p) ==
     /\ decided' = job[p]
     /\ carried' = TRUE
     /\ wincopy' = copy[p]
+    /\ seen' = "none"
     /\ Answered(p, job[p])
-    /\ UNCHANGED << up, closed, retired, rows, named, records, nocost, audit, zerohandlers, intent, job, copy, gateway, faults >>
+    /\ UNCHANGED << up, closed, retired, rows, named, hbrow, hblease, decsnap, records, zr, audit, zerohandlers, intent, job, copy, gateway, faults >>
 
 \* The owner says what the lease decided, to whoever asks, with the winner's
 \* digest and a reap's owner sequence, which says whether it has a snapshot.
@@ -482,7 +550,7 @@ Decided(p) ==
     /\ ~retired
     /\ IF p = "edge" THEN up ELSE job[p] = "look" \/ up \/ closed \/ Logged(p)
     /\ Answered(p, decided)
-    /\ UNCHANGED << lease, records, nocost, audit, zerohandlers, intent, job, copy, gateway, faults >>
+    /\ UNCHANGED << lease, records, zr, audit, zerohandlers, intent, job, copy, gateway, faults >>
 
 \* With the owner gone, a terminal goes to the drain log, which does not know
 \* what the lease decided, until the lease closes. A front door that cannot
@@ -497,21 +565,21 @@ Record(p) ==
     /\ rows' = IF Len(rows) < 2 /\ ~Logged(p) THEN Append(rows, << job[p], copy[p] >>) ELSE rows
     /\ Answered(p, "recorded")
     /\ faults' = IF up THEN faults + 1 ELSE faults
-    /\ UNCHANGED << decided, carried, wincopy, up, closed, retired, named, records, nocost, audit, zerohandlers, intent, job, copy, gateway >>
+    /\ UNCHANGED << decided, carried, wincopy, up, closed, retired, named, owner, records, zr, audit, zerohandlers, intent, job, copy, gateway >>
 
 \* The reaper learns that the lease has not decided.
 Look ==
     /\ pc["reaper"] = "ask"
     /\ decided = "none"
     /\ Answered("reaper", "none")
-    /\ UNCHANGED << lease, records, nocost, audit, zerohandlers, intent, job, copy, gateway, faults >>
+    /\ UNCHANGED << lease, records, zr, audit, zerohandlers, intent, job, copy, gateway, faults >>
 
 \* A retired lease's record is gone: whoever asks is told pending.
 Gone(p) ==
     /\ pc[p] = "ask"
     /\ retired
     /\ Answered(p, "none")
-    /\ UNCHANGED << lease, records, nocost, audit, zerohandlers, intent, job, copy, gateway, faults >>
+    /\ UNCHANGED << lease, records, zr, audit, zerohandlers, intent, job, copy, gateway, faults >>
 
 \* No answer: the call never arrived.
 Fail(p) ==
@@ -519,7 +587,7 @@ Fail(p) ==
     /\ faults < MaxFaults
     /\ Answered(p, "none")
     /\ faults' = faults + 1
-    /\ UNCHANGED << lease, records, nocost, audit, zerohandlers, intent, job, copy, gateway >>
+    /\ UNCHANGED << lease, records, zr, audit, zerohandlers, intent, job, copy, gateway >>
 
 \* No answer: it arrived, and the answer was lost.
 Lose(p) ==
@@ -527,7 +595,7 @@ Lose(p) ==
     /\ faults < MaxFaults
     /\ ans' = [ans EXCEPT ![p] = "none"]
     /\ faults' = faults + 1
-    /\ UNCHANGED << lease, records, nocost, audit, zerohandlers, intent, pc, job, copy, gateway >>
+    /\ UNCHANGED << lease, records, zr, audit, zerohandlers, intent, pc, job, copy, gateway >>
 
 \* A process fails. The gateway still holds what it sent. An edge that stops
 \* answering fails here: the gateway's call times out.
@@ -536,24 +604,27 @@ Crash(p) ==
     /\ faults < MaxFaults
     /\ Idle(p)
     /\ faults' = faults + 1
-    /\ UNCHANGED << lease, records, nocost, audit, zerohandlers, intent, gateway >>
+    /\ UNCHANGED << lease, records, zr, audit, zerohandlers, intent, gateway >>
 
 ----------------------------------------------------------------------------
 (* Acting on the answer: section 4.2's table. A final answer ends the       *)
 (* gateway's hold on its terminal.                                          *)
 
-\* The settle won: the auditor will write it. The answer states the winner's
-\* facts, from the body sent if it is the winner, else from the winner's
-\* record. A refund is told the settle's outcome, and its intent is done.
+\* The settle won: the auditor will write it. A settle's answer states the
+\* facts the handler can read: the winner's when they are readable
+\* (Readable), else only its own body's. So it is given only once they are
+\* readable; until then the settle answers retry. A refund is told only the
+\* settle's outcome, and its intent is done.
 Won(p) ==
     /\ pc[p] = "asked"
     /\ ans[p] = "settle"
+    /\ job[p] = "settle" => Readable(p)
+    /\ toldcopy' = IF job[p] # "settle" THEN toldcopy ELSE IF Readable(p) THEN wincopy ELSE copy[p]
     /\ told' = [told EXCEPT ![job[p]] = "settle"]
-    /\ toldcopy' = wincopy
     /\ held' = [held EXCEPT ![job[p]] = FALSE]
     /\ intent' = IF job[p] = "refund" /\ intent \in Guarding THEN "done" ELSE intent
     /\ Idle(p)
-    /\ UNCHANGED << lease, records, nocost, audit, zerohandlers, sent, sends, faults >>
+    /\ UNCHANGED << lease, records, zr, audit, zerohandlers, sent, sends, wire, faults >>
 
 \* The lease decided otherwise: Python writes that, and says so. A settle
 \* told a zero reap records the refund with the mark and its own records at
@@ -562,26 +633,26 @@ Otherwise(h) ==
     /\ pc[h] = "asked"
     /\ ans[h] \in Ended
     /\ Write(ans[h], "none")
-    /\ IF job[h] = "settle" /\ ans[h] = "zero" THEN NoCost ELSE UNCHANGED nocost
+    /\ IF job[h] = "settle" /\ ans[h] = "zero" THEN NoCost ELSE UNCHANGED zr
     /\ told' = [told EXCEPT ![job[h]] = ans[h]]
     /\ held' = [held EXCEPT ![job[h]] = FALSE]
     /\ Idle(h)
-    /\ UNCHANGED << lease, audit, zerohandlers, intent, toldcopy, sent, sends, faults >>
+    /\ UNCHANGED << lease, audit, zerohandlers, intent, toldcopy, sent, sends, wire, faults >>
 
-\* Anything else, for a settle: nothing is written, and the gateway keeps
-\* its copy and retries. Its retry reaches Python again, the same body on
-\* the same wire, while the row is open; once the row is written, it is
-\* answered from the row (Settled).
+\* Anything else, for a settle, or a win whose facts are not readable yet:
+\* nothing is written, and the gateway keeps its copy and retries. Its retry
+\* reaches Python again, the same body on the same wire, while the row is
+\* open; once the row is written, it is answered from the row (Settled).
 Retry(h) ==
     /\ pc[h] = "asked"
     /\ job[h] = "settle"
-    /\ ans[h] \notin Decisions
+    /\ ans[h] \notin Decisions \/ (ans[h] = "settle" /\ ~Readable(h))
     /\ IF row = "open"
        THEN /\ pc' = [pc EXCEPT ![h] = "ask"]
             /\ ans' = [ans EXCEPT ![h] = "none"]
             /\ UNCHANGED << job, copy >>
        ELSE Idle(h)
-    /\ UNCHANGED << lease, records, nocost, audit, zerohandlers, intent, gateway, faults >>
+    /\ UNCHANGED << lease, records, zr, audit, zerohandlers, intent, gateway, faults >>
 
 \* Anything else, for a refund: today's intent, for the drain. An intent
 \* already there is left as it is.
@@ -593,20 +664,20 @@ Keep(h) ==
     /\ told' = [told EXCEPT !["refund"] = "kept"]
     /\ held' = [held EXCEPT !["refund"] = FALSE]
     /\ Idle(h)
-    /\ UNCHANGED << lease, records, nocost, audit, zerohandlers, toldcopy, sent, sends, faults >>
+    /\ UNCHANGED << lease, records, zr, audit, zerohandlers, toldcopy, sent, sends, wire, faults >>
 
 \* The edge passes through what it does not answer: an owner it cannot
-\* reach, no answer, or a lease that decided otherwise. Python takes the
-\* same request, with the same body.
+\* reach, no answer, a lease that decided otherwise, or a winner whose body
+\* is not the edge's. Python takes the same request, with the same body.
 PassThrough(h) ==
     /\ pc[h] = "idle"
     /\ \/ pc["edge"] = "ask" /\ ~up
-       \/ pc["edge"] = "asked" /\ ans["edge"] # "settle"
+       \/ pc["edge"] = "asked" /\ (ans["edge"] # "settle" \/ ~Readable("edge"))
     /\ pc' = [pc EXCEPT ![h] = "ask", !["edge"] = "idle"]
     /\ job' = [job EXCEPT ![h] = "settle", !["edge"] = "look"]
     /\ copy' = [copy EXCEPT ![h] = copy["edge"], !["edge"] = "none"]
     /\ ans' = [ans EXCEPT !["edge"] = "none"]
-    /\ UNCHANGED << lease, records, nocost, audit, zerohandlers, intent, gateway, faults >>
+    /\ UNCHANGED << lease, records, zr, audit, zerohandlers, intent, gateway, faults >>
 
 \* The refund lost to a settle: the auditor writes the winner.
 DrainWon ==
@@ -614,7 +685,7 @@ DrainWon ==
     /\ ans["drain"] = "settle"
     /\ intent' = "done"
     /\ Idle("drain")
-    /\ UNCHANGED << lease, records, nocost, audit, zerohandlers, gateway, faults >>
+    /\ UNCHANGED << lease, records, zr, audit, zerohandlers, gateway, faults >>
 
 DrainOtherwise ==
     /\ pc["drain"] = "asked"
@@ -622,14 +693,14 @@ DrainOtherwise ==
     /\ Write(ans["drain"], "none")
     /\ intent' = "done"
     /\ Idle("drain")
-    /\ UNCHANGED << lease, nocost, audit, zerohandlers, gateway, faults >>
+    /\ UNCHANGED << lease, zr, audit, zerohandlers, gateway, faults >>
 
 \* Not decided: the intent stays.
 DrainLeave ==
     /\ pc["drain"] = "asked"
     /\ ans["drain"] \notin Decisions
     /\ Idle("drain")
-    /\ UNCHANGED << lease, records, nocost, audit, zerohandlers, intent, gateway, faults >>
+    /\ UNCHANGED << lease, records, zr, audit, zerohandlers, intent, gateway, faults >>
 
 \* The drain's call fails once too often, and it gives up: the intent is
 \* dead, and still keeps the reaper off.
@@ -640,13 +711,13 @@ GiveUp ==
     /\ intent' = "dead"
     /\ faults' = faults + 1
     /\ Idle("drain")
-    /\ UNCHANGED << lease, records, nocost, audit, zerohandlers, gateway >>
+    /\ UNCHANGED << lease, records, zr, audit, zerohandlers, gateway >>
 
 \* A person puts a dead intent back for the drain (A5).
 Requeue ==
     /\ intent = "dead"
     /\ intent' = "pending"
-    /\ UNCHANGED << lease, records, nocost, audit, zerohandlers, procs, gateway, faults >>
+    /\ UNCHANGED << lease, records, zr, audit, zerohandlers, procs, gateway, faults >>
 
 \* The reaper writes what the answer says, a zero reap with its mark, never
 \* what the row's heartbeat fields show.
@@ -655,34 +726,53 @@ ReaperOtherwise ==
     /\ ans["reaper"] \in Ended
     /\ Write(ans["reaper"], "none")
     /\ Idle("reaper")
-    /\ UNCHANGED << lease, nocost, audit, zerohandlers, intent, gateway, faults >>
+    /\ UNCHANGED << lease, zr, audit, zerohandlers, intent, gateway, faults >>
 
 \* Not decided, or a settle the auditor will write: the reaper looks later.
 ReaperLeave ==
     /\ pc["reaper"] = "asked"
     /\ ans["reaper"] \notin Ended
     /\ Idle("reaper")
-    /\ UNCHANGED << lease, records, nocost, audit, zerohandlers, intent, gateway, faults >>
+    /\ UNCHANGED << lease, records, zr, audit, zerohandlers, intent, gateway, faults >>
 
 ----------------------------------------------------------------------------
 (* The lease by itself.                                                     *)
 
-\* The owner ends a request itself, reaping or releasing it, only once the
-\* drain log has no terminal for it: it reads the log first, and adopts a
-\* row it finds instead: the reaper's backstop (section 4.5 of
-\* fast-admission-and-batched-settlement.md).
+\* The owner ends a request itself, reaping or releasing it, only once its
+\* read of the drain log found no terminal for it, and adopts a row it finds
+\* instead (TakeRow): the reaper's backstop (section 4.5 of
+\* fast-admission-and-batched-settlement.md). The read is its own step
+\* (OwnerRead), so a row logged after it loses to the ending, as
+\* TerminalOrder permits. A reap is at the last heartbeat the owner logged;
+\* with none logged, at zero.
 OwnerEnds(d) ==
     /\ up
     /\ decided = "none"
-    /\ rows = << >>
+    /\ seen = "empty"
+    /\ d = "reap" => Heartbeats = 0 \/ hblease > 0
+    /\ d = "zero" => hblease = 0
     /\ decided' = d
-    /\ UNCHANGED << carried, wincopy, up, closed, retired, rows, named, records, nocost, audit, zerohandlers, intent, procs, gateway, faults >>
+    /\ decsnap' = IF d = "reap" THEN hblease ELSE decsnap
+    /\ seen' = "none"
+    /\ UNCHANGED << carried, wincopy, up, closed, retired, rows, named, hbrow, hblease, records, zr, audit, zerohandlers, intent, procs, gateway, faults >>
+
+\* The owner reads the drain log, at a renewal, and keeps what it found. It
+\* ends a request only over a read that found no row (OwnerEnds); a row it
+\* found it adopts (TakeRow). Keeping a read that found one lets
+\* AdoptsBeforeEnding tell an ending over a row the read found from one over
+\* a row logged after the read.
+OwnerRead ==
+    /\ up
+    /\ decided = "none"
+    /\ seen' = IF rows = << >> THEN "empty" ELSE "found"
+    /\ UNCHANGED << decided, carried, wincopy, up, closed, retired, rows, named, hbrow, hblease, decsnap, records, zr, audit, zerohandlers, intent, procs, gateway, faults >>
 
 \* The owner fails, abruptly: a hold it never logged has no winner.
 OwnerGone ==
     /\ up
     /\ up' = FALSE
-    /\ UNCHANGED << decided, carried, wincopy, closed, retired, rows, named, records, nocost, audit, zerohandlers, intent, procs, gateway, faults >>
+    /\ seen' = "none"
+    /\ UNCHANGED << decided, carried, wincopy, closed, retired, rows, named, hbrow, hblease, decsnap, records, zr, audit, zerohandlers, intent, procs, gateway, faults >>
 
 \* The drain log's first row decides, with its body, unless the lease has
 \* decided: a live owner adopts it at a renewal, as its own record, and with
@@ -694,17 +784,22 @@ TakeRow ==
     /\ decided' = Head(rows)[1]
     /\ carried' = TRUE
     /\ wincopy' = Head(rows)[2]
-    /\ UNCHANGED << up, closed, retired, rows, named, records, nocost, audit, zerohandlers, intent, procs, gateway, faults >>
+    /\ seen' = "none"
+    /\ UNCHANGED << up, closed, retired, rows, named, hbrow, hblease, decsnap, records, zr, audit, zerohandlers, intent, procs, gateway, faults >>
 
 \* With nothing in the drain log, the lease closes and decides: a release,
-\* or the auditor's reap, at a snapshot's charge or at zero.
+\* or the auditor's reap, at the last snapshot the owner logged, or at zero
+\* with none.
 Close(d) ==
     /\ ~up
     /\ decided = "none"
     /\ rows = << >>
+    /\ d = "reap" => Heartbeats = 0 \/ hblease > 0
+    /\ d = "zero" => hblease = 0
     /\ decided' = d
+    /\ decsnap' = IF d = "reap" THEN hblease ELSE decsnap
     /\ closed' = TRUE
-    /\ UNCHANGED << carried, wincopy, up, retired, rows, named, records, nocost, audit, zerohandlers, intent, procs, gateway, faults >>
+    /\ UNCHANGED << carried, wincopy, up, retired, rows, named, seen, hbrow, hblease, records, zr, audit, zerohandlers, intent, procs, gateway, faults >>
 
 \* A lease that has decided closes once its owner is gone.
 LeaseClose ==
@@ -712,7 +807,7 @@ LeaseClose ==
     /\ decided # "none"
     /\ ~closed
     /\ closed' = TRUE
-    /\ UNCHANGED << decided, carried, wincopy, up, retired, rows, named, records, nocost, audit, zerohandlers, intent, procs, gateway, faults >>
+    /\ UNCHANGED << decided, carried, wincopy, up, retired, rows, named, owner, records, zr, audit, zerohandlers, intent, procs, gateway, faults >>
 
 \* The auditor's sweep (section 4.1) retires a closed lease only when its
 \* packs are done and no open row names it, both checked again in the
@@ -726,7 +821,7 @@ Retire ==
     /\ decided = "settle" => aud = "done"
     /\ named => row # "open"
     /\ retired' = TRUE
-    /\ UNCHANGED << decided, carried, wincopy, up, closed, rows, named, records, nocost, audit, zerohandlers, intent, procs, gateway, faults >>
+    /\ UNCHANGED << decided, carried, wincopy, up, closed, rows, named, owner, records, zr, audit, zerohandlers, intent, procs, gateway, faults >>
 
 \* Step 4's final backfill pass writes the lease's id on an open row admitted
 \* before the column, and in the same transaction clears the retirement of
@@ -736,7 +831,7 @@ BackfillRow ==
     /\ row = "open"
     /\ named' = TRUE
     /\ retired' = FALSE
-    /\ UNCHANGED << decided, carried, wincopy, up, closed, rows, records, nocost, audit, zerohandlers, intent, procs, gateway, faults >>
+    /\ UNCHANGED << decided, carried, wincopy, up, closed, rows, owner, records, zr, audit, zerohandlers, intent, procs, gateway, faults >>
 
 \* A later router release deletes step 4's zero-reap settle handlers, once
 \* the zero-reap gate finds no row with the mark. The mark's writers go back
@@ -748,7 +843,59 @@ DropHandlers ==
     /\ row # "open"
     /\ row # "zero"
     /\ zerohandlers' = FALSE
-    /\ UNCHANGED << lease, records, nocost, audit, intent, procs, gateway, faults >>
+    /\ UNCHANGED << lease, records, zr, audit, intent, procs, gateway, faults >>
+
+\* Python commits a heartbeat to the row, then forwards it to the owner, who
+\* logs it, or never hears it. Each heartbeat is the next snapshot.
+Beat ==
+    /\ row = "open"
+    /\ decided = "none"
+    /\ hbrow = hblease
+    /\ hbrow < Heartbeats
+    /\ hbrow' = hbrow + 1
+    /\ UNCHANGED << decided, carried, wincopy, up, closed, retired, rows, named, seen, hblease, decsnap, records, zr, audit, zerohandlers, intent, procs, gateway, faults >>
+
+Forward ==
+    /\ up
+    /\ decided = "none"
+    /\ hblease < hbrow
+    /\ hblease' = hbrow
+    /\ UNCHANGED << decided, carried, wincopy, up, closed, retired, rows, named, seen, hbrow, decsnap, records, zr, audit, zerohandlers, intent, procs, gateway, faults >>
+
+\* The settle's wire refuses it for good (a ticket signed with a key Python
+\* no longer trusts, or bound to other terms), which costs a fault: its
+\* retries end in an error, and only its older-wire copy can reach the
+\* lease. It is refused between calls, with none in flight.
+Refuse ==
+    /\ wire = "live"
+    /\ held["settle"]
+    /\ \A g \in Handlers \cup {"edge"} : job[g] # "settle"
+    /\ faults < MaxFaults
+    /\ wire' = "refused"
+    /\ faults' = faults + 1
+    /\ UNCHANGED << lease, records, zr, audit, zerohandlers, intent, procs, told, toldcopy, held, sent, sends >>
+
+\* The gateway parks the refused settle in its bucket, still holding it, and
+\* the sweeper replays its older-wire body with no age limit (section 4.2):
+\* the gateway's retries from here on.
+Park ==
+    /\ wire = "refused"
+    /\ wire' = "parked"
+    /\ UNCHANGED << lease, records, zr, audit, zerohandlers, intent, procs, told, toldcopy, held, sent, sends, faults >>
+
+\* The stager stages the winner's record, from the record topic.
+Stage ==
+    /\ decided = "settle"
+    /\ ~staged
+    /\ staged' = TRUE
+    /\ UNCHANGED << lease, records, zr, aud, quar, zerohandlers, intent, procs, gateway, faults >>
+
+\* Retention deletes the no-cost generation, while an unfinished sibling
+\* intent keeps the authorization, its finalized_generation_id still set.
+GenGone ==
+    /\ gen = "kept"
+    /\ gen' = "gone"
+    /\ UNCHANGED << lease, records, nocost, fgid, audit, zerohandlers, intent, procs, gateway, faults >>
 
 ----------------------------------------------------------------------------
 (* The auditor. A redelivered record, or another node's crash, writes       *)
@@ -756,36 +903,40 @@ DropHandlers ==
 
 \* One transaction of a batch for the winner, on either of two nodes working
 \* the pack. With its record staged it claims the rows only if they are open
-\* and counts the key's usage if it did; with none staged, which costs a
+\* and counts the key's usage if it did, writing the staged record's facts
+\* (with none staged it would have no facts to write: "none"); with none staged, which costs a
 \* fault, it moves the winner to the quarantine table, unless the row already
 \* records it. A node's transaction may land after the other node marked the
 \* pack done.
 AuditorWrite ==
     /\ decided = "settle"
     /\ carried
-    /\ \/ /\ row' = IF row = "open" THEN "settle" ELSE row
-          /\ rowcopy' = IF row = "open" THEN wincopy ELSE rowcopy
+    /\ \/ /\ staged
+          /\ row' = IF row = "open" THEN "settle" ELSE row
+          /\ rowcopy' = IF row = "open" THEN (IF staged THEN wincopy ELSE "none") ELSE rowcopy
           /\ usage' = IF row = "open" THEN usage + 1 ELSE usage
+          /\ recsnap' = recsnap
           /\ quar' = quar
           /\ faults' = faults
-       \/ /\ faults < MaxFaults
+       \/ /\ ~staged
+          /\ faults < MaxFaults
           /\ quar' = IF row = "settle" THEN quar ELSE TRUE
           /\ faults' = faults + 1
           /\ UNCHANGED records
     /\ aud' = IF aud = "done" THEN "done" ELSE "wrote"
-    /\ UNCHANGED << lease, nocost, zerohandlers, intent, procs, gateway >>
+    /\ UNCHANGED << lease, zr, staged, zerohandlers, intent, procs, gateway >>
 
 AuditorDone ==
     /\ aud = "wrote"
     /\ aud' = "done"
-    /\ UNCHANGED << lease, records, nocost, quar, zerohandlers, intent, procs, gateway, faults >>
+    /\ UNCHANGED << lease, records, zr, quar, staged, zerohandlers, intent, procs, gateway, faults >>
 
 AuditorCrash ==
     /\ aud = "wrote"
     /\ faults < MaxFaults
     /\ aud' = "idle"
     /\ faults' = faults + 1
-    /\ UNCHANGED << lease, records, nocost, quar, zerohandlers, intent, procs, gateway >>
+    /\ UNCHANGED << lease, records, zr, quar, staged, zerohandlers, intent, procs, gateway >>
 
 \* The repair worker writes a quarantined winner from its record, with the
 \* auditor's guards, and clears it from the table in the same transaction.
@@ -794,8 +945,9 @@ Repair ==
     /\ row' = IF row = "open" THEN "settle" ELSE row
     /\ rowcopy' = IF row = "open" THEN wincopy ELSE rowcopy
     /\ usage' = IF row = "open" THEN usage + 1 ELSE usage
+    /\ recsnap' = recsnap
     /\ quar' = FALSE
-    /\ UNCHANGED << lease, nocost, aud, zerohandlers, intent, procs, gateway, faults >>
+    /\ UNCHANGED << lease, zr, aud, staged, zerohandlers, intent, procs, gateway, faults >>
 
 ----------------------------------------------------------------------------
 
@@ -803,17 +955,25 @@ Init ==
     /\ decided = "none"
     /\ carried = FALSE
     /\ wincopy = "none"
-    /\ up = TRUE
+    /\ up = ~Backfill
     /\ closed = FALSE
     /\ retired = FALSE
     /\ rows = << >>
     /\ named = ~Backfill
+    /\ seen = "none"
+    /\ hbrow = 0
+    /\ hblease = 0
+    /\ decsnap = 0
     /\ row = "open"
     /\ rowcopy = "none"
     /\ usage = 0
+    /\ recsnap = 0
     /\ nocost = 0
+    /\ fgid = FALSE
+    /\ gen = "none"
     /\ aud = "idle"
     /\ quar = FALSE
+    /\ staged = FALSE
     /\ zerohandlers = TRUE
     /\ intent = "none"
     /\ pc = [p \in Procs |-> "idle"]
@@ -825,13 +985,14 @@ Init ==
     /\ held = [t \in Terminals |-> FALSE]
     /\ sent = {}
     /\ sends = 0
+    /\ wire = "live"
     /\ faults = 0
 
 Asks(p) == Decide(p) \/ Decided(p) \/ Record(p) \/ Gone(p)
 Acts(h) == Won(h) \/ Otherwise(h) \/ Retry(h) \/ Keep(h)
 DrainActs == DrainWon \/ DrainOtherwise \/ DrainLeave
 ReaperActs == ReaperOtherwise \/ ReaperLeave
-LeaseEnds == TakeRow \/ \E d \in Ended : OwnerEnds(d) \/ Close(d)
+LeaseEnds == TakeRow \/ OwnerRead \/ \E d \in Ended : OwnerEnds(d) \/ Close(d)
 
 \* The gateway retries a terminal it holds: Python takes it, or answers it
 \* from the written row.
@@ -862,6 +1023,12 @@ Next ==
     \/ Retire
     \/ BackfillRow
     \/ DropHandlers
+    \/ Beat
+    \/ Forward
+    \/ Refuse
+    \/ Park
+    \/ Stage
+    \/ GenGone
     \/ AuditorWrite
     \/ AuditorDone
     \/ AuditorCrash
@@ -869,15 +1036,18 @@ Next ==
 
 \* The gateway may stop sending new terminals, a closed lease never retire,
 \* the router keep the zero-reap handlers, a second auditor node never land
-\* after the pack is done, and no fault has to happen. The lease, Python's
-\* handlers, the edge, the drain, the person, the reaper, the backfill, the
-\* auditor, the repair worker and the gateway's retries of what it holds
-\* keep doing what they can; an edge that stops answering is a crash. Five
-\* of these stand for things outside this model: the lease ends and closes,
-\* so no unrecovered gap in its log stops it (AuditorCommit); the auditor
-\* writes a won settle, so the record topic's consumer stages its full
-\* record in time; a person resolves a dead intent (A5); the repair worker
-\* finds a record (A6); and the gateway retries (A7).
+\* after the pack is done, Python commit no heartbeat and the owner log
+\* none, retention keep the generation, and no fault has to happen. The
+\* lease, Python's handlers, the edge, the drain, the person, the reaper,
+\* the backfill, the stager, the auditor, the repair worker and the
+\* gateway's retries and parking of what it holds keep doing what they can;
+\* an edge that stops answering is a crash. Six of these stand for things
+\* outside this model: the lease ends and closes, so no unrecovered gap in
+\* its log stops it (AuditorCommit); the stager stages the winner's record,
+\* which the record topic's consumer receives in time; the auditor writes a
+\* won settle; a person resolves a dead intent (A5); the repair worker finds
+\* a record (A6); and the gateway retries, parking a refused settle for its
+\* sweeper (A7).
 Fairness ==
     /\ \A p \in Procs : WF_vars(Asks(p))
     /\ \A h \in Handlers : WF_vars(Acts(h))
@@ -892,6 +1062,8 @@ Fairness ==
     /\ WF_vars(LeaseEnds)
     /\ WF_vars(LeaseClose)
     /\ WF_vars(BackfillRow)
+    /\ WF_vars(Park)
+    /\ WF_vars(Stage)
     /\ WF_vars(Won("edge"))
     /\ WF_vars(\E h \in Handlers : PassThrough(h))
     /\ WF_vars(aud # "done" /\ AuditorWrite)
@@ -912,12 +1084,20 @@ TypeOK ==
     /\ rows \in UNION {[1..n -> Rows] : n \in 0..2}
     /\ Len(rows) = 2 => rows[1] # rows[2]
     /\ named \in BOOLEAN
+    /\ seen \in {"none", "empty", "found"}
+    /\ hbrow \in 0..Heartbeats
+    /\ hblease \in 0..Heartbeats
+    /\ decsnap \in 0..Heartbeats
     /\ row \in Decisions \cup {"open"}
     /\ rowcopy \in Copies \cup {"none"}
     /\ usage \in 0..2
+    /\ recsnap \in 0..Heartbeats
     /\ nocost \in 0..2
+    /\ fgid \in BOOLEAN
+    /\ gen \in {"none", "kept", "gone"}
     /\ aud \in {"idle", "wrote", "done"}
     /\ quar \in BOOLEAN
+    /\ staged \in BOOLEAN
     /\ zerohandlers \in BOOLEAN
     /\ intent \in {"none", "pending", "dead", "done"}
     /\ pc \in [Procs -> {"idle", "ask", "asked"}]
@@ -929,6 +1109,7 @@ TypeOK ==
     /\ held \in [Terminals -> BOOLEAN]
     /\ sent \in SUBSET Rows
     /\ sends \in 0..MaxSends
+    /\ wire \in {"live", "refused", "parked"}
     /\ faults \in 0..MaxFaults
 
 RecordsTheDecision == row # "open" => row = decided
@@ -939,11 +1120,13 @@ CountedOnce == usage = IF row \in {"settle", "reap"} THEN 1 ELSE 0
 
 NoCostOnce == nocost <= 1 /\ (nocost = 1 => decided = "zero")
 
+RecordsTheSnapshot == row = "reap" => recsnap = decsnap
+
 ZeroReapKeepsTheSettle == told["settle"] = "zero" => nocost = 1
 
 ToldTheTruth == \A t \in Terminals : told[t] \in Decisions => told[t] = decided
 
-WinnersFacts == (\E t \in Terminals : told[t] = "settle") => toldcopy = wincopy
+WinnersFacts == told["settle"] = "settle" => toldcopy = wincopy
 
 KeptIsKept ==
     \A t \in Terminals :
@@ -971,7 +1154,8 @@ AdoptsBeforeEnding ==
           \/ decided' = Head(rows)[1] /\ wincopy' = Head(rows)[2]
           \/ \E p \in Procs :
                  /\ pc[p] = "ask" /\ pc'[p] = "asked"
-                 /\ job[p] = decided' /\ ans'[p] = decided' /\ wincopy' = copy[p] ]_vars
+                 /\ job[p] = decided' /\ ans'[p] = decided' /\ wincopy' = copy[p]
+          \/ seen = "empty" /\ ~carried' ]_vars
 
 CallsKeepTheirBodies ==
     [][ /\ \A p \in Procs :
