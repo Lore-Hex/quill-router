@@ -1,14 +1,41 @@
-.pool-prices { padding: 48px 0 72px; }
+[data-nyte-page="pool"] .hero-api { padding: 20px 0; }
+[data-nyte-page="pool"] .hero-api .inner { padding-top: 0; }
+[data-nyte-page="pool"] .hero-api h1 { margin: 0; font-size: 52px; letter-spacing: 0; }
+[data-nyte-page="pool"] .hero-api .v3-bar { display: none; }
+[data-nyte-page="pool"] .hero-api .lede { margin: 8px 0 0; font-size: 18px; }
+[data-nyte-page="pool"] .hero-api .btns { margin-top: 12px; }
+[data-nyte-page="pool"] .hero-api .v3-illustration { width: 148px; }
+.pool-prices { padding: 36px 0 48px; --pool-trace: #006c60; --index-trace: #804b76; }
+.price-heading-row { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 12px; }
+.pool-prices .price-heading-row h2 { margin: 0; font-size: 36px; letter-spacing: 0; }
 .pool-prices p { max-width: 72ch; margin: 16px 0; }
 .pool-prices label, .pool-prices figcaption, .pool-prices caption { font-weight: 500; }
-.pool-prices label { display: block; margin: 24px 0 6px; }
+.pool-prices label { display: grid; gap: 4px; font-size: 14px; }
 .pool-prices select { max-width: 100%; min-height: 44px; padding: 5px 12px; font: inherit; background: white; color: var(--ink); border: 1px solid currentColor; }
-.pool-prices #price-status { font-size: 22px; font-variant-numeric: tabular-nums; }
+.pool-prices #price-status { max-width: none; font-size: 18px; font-variant-numeric: tabular-nums; }
+.pool-prices #price-status strong { font-size: 36px; line-height: 1.2; font-weight: 500; color: var(--pool-trace); }
+.pool-prices #price-status b { display: inline-block; margin-left: 12px; font-weight: 500; }
+.pool-prices #price-status small { display: block; font-size: 13px; margin-top: 6px; }
 .pool-prices figure { margin: 20px 0 32px; }
-.pool-prices svg { display: block; width: 100%; height: 140px; margin-top: 10px; border-block: 1px solid var(--ink); }
-.pool-prices svg line { stroke: var(--ink); stroke-dasharray: 5 5; vector-effect: non-scaling-stroke; }
-.pool-prices svg circle { fill: var(--ink); }
-.price-axis { display: flex; justify-content: space-between; }
+.pool-prices figcaption, .price-legend, .price-ranges { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; }
+.pool-prices figcaption { font-size: 14px; }
+.price-legend b { font-weight: 500; }
+.price-legend b::before { content: ""; display: inline-block; width: 22px; border-top: 3px solid var(--pool-trace); margin-right: 6px; vertical-align: middle; }
+.price-legend b + b::before { border-color: var(--index-trace); border-top-style: dashed; }
+.price-ranges { gap: 0; margin-left: auto; border-bottom: 1px solid #b9b8b2; }
+.pool-prices .price-ranges button { background: transparent; color: var(--ink); border: 0; padding: 8px; margin: 0; min-width: 42px; min-height: 40px; cursor: pointer; font: inherit; }
+.price-ranges button[aria-pressed="true"] { box-shadow: inset 0 -3px var(--pool-trace); font-weight: 600; }
+.pool-prices svg { display: block; width: 100%; height: 234px; margin: 8px 0; touch-action: pan-y; cursor: crosshair; }
+.pool-prices svg text { font: 12px var(--font-mono, monospace); fill: var(--ink-2); }
+.price-grid { stroke: #cecfc9; }
+.price-cursor { stroke: #7b7c77; stroke-dasharray: 2 4; }
+.price-series, .price-marks { fill: none; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; }
+.price-marks { stroke-width: 3.5; }
+.series-price { stroke: var(--pool-trace); }
+.series-index { stroke: var(--index-trace); }
+.price-series.series-index { stroke-dasharray: 5 4; }
+.pool-prices output { display: block; padding: 10px 0; border-block: 1px solid #cecfc9; font: 14px/1.5 var(--font-mono, monospace); font-variant-numeric: tabular-nums; min-height: 44px; }
+.price-history summary { cursor: pointer; padding: 12px 0; font-weight: 500; }
 .pool-prices caption { text-align: left; margin-bottom: 10px; }
 .pool-prices table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 .pool-prices td, .pool-prices th { text-align: right; padding: 10px 4px; border-bottom: 1px solid var(--ink); overflow-wrap: anywhere; }
@@ -16,7 +43,14 @@
 .pool-prices td small { display: block; color: var(--ink-2); }
 .pool-prices button { margin-top: 16px; }
 .pool-prices [hidden] { display: none; }
-.pool-prices .price-note, .price-axis { font-size: 14px; }
+.pool-prices .price-note { font-size: 14px; }
 @media (max-width: 600px) {
+  [data-nyte-page="pool"] .hero-api .v3-api-art { display: none; }
+  [data-nyte-page="pool"] .hero-api .btns { display: flex; }
+  [data-nyte-page="pool"] .hero-api .btns .btn { height: 40px; min-height: 40px; }
+  .pool-prices { padding-top: 24px; }
+  .pool-prices .price-heading-row h2 { font-size: 28px; }
+  .pool-prices svg { height: 172px; }
+  .price-ranges { margin-left: 0; }
   .pool-prices table { font-size: 14px; table-layout: fixed; }
 }

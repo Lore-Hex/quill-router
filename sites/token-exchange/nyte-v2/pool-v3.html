@@ -3,46 +3,51 @@
     <div class="wrap">
       <div class="inner">
         <i class="v3-bar" aria-hidden="true"></i>
-        <h1>Pool. Batch inference, priced every minute.</h1>
-        <p class="lede">Name a capability grade, the most you will pay and how long you can wait. <span class="d">Each minute an auction sets one price for everyone it matches, never above their limits. What no round reaches by your deadline runs at the ordinary price, or not at all if you choose “cancel”.</span></p>
+        <h1>Pool</h1>
+        <p class="lede">Batch inference, priced every minute. Name your grade, maximum price and deadline.</p>
         <div class="btns">
           <a class="btn btn-primary" href="/pool#start">Send a batch</a>
-          <a class="btn btn-secondary" href="#clearing-prices">See clearing prices</a>
           <a class="btn btn-secondary" href="https://trustedrouter.com/docs/pool" target="_blank" rel="noopener">API reference{{arrow}}</a>
         </div>
       </div>
       <div class="v3-api-art">{{illustration:supply-demand}}</div>
     </div>
   </section>
-  {{band_ink}}
-
   <section class="pool-prices" id="clearing-prices" aria-labelledby="price-heading">
     <div class="wrap">
+      <div class="price-heading-row">
       <h2 id="price-heading">Minute clearing prices</h2>
-      <p>What matched in the last 24 hours, compared with the same grade’s spot index at the time of each auction. Instant matches and deadline purchases are excluded.</p>
-      <label for="price-book">Auction book</label>
+      <label for="price-book">Auction book
       <select id="price-book">
         <optgroup label="Confidential"><option value="advanced">Advanced · Confidential</option><option value="professional">Professional · Confidential</option><option value="efficient">Efficient · Confidential</option></optgroup>
         <optgroup label="Open"><option value="advanced-open">Advanced · Open</option><option value="professional-open">Professional · Open</option><option value="efficient-open">Efficient · Open</option></optgroup>
       </select>
+      </label></div>
       <p id="price-status" role="status"></p>
       <div id="price-results" hidden>
         <figure id="price-chart" hidden>
-          <figcaption>Clearing price as a share of the grade index · dashed line = 100%. Each dot is a matched minute with a published index.</figcaption>
-          <svg viewBox="0 0 600 140" preserveAspectRatio="none" aria-hidden="true"></svg>
-          <div class="price-axis"><span>24 hours ago</span><span>Window end</span></div>
+          <figcaption><span>USD / 1M uncached input tokens</span><span class="price-legend"><b>Pool clear</b><b id="price-index-label">Grade index</b></span>
+            <span class="price-ranges" role="group" aria-label="Chart time range">
+              <button type="button" data-hours="1" aria-pressed="false">1h</button><button type="button" data-hours="6" aria-pressed="false">6h</button><button type="button" data-hours="24" aria-pressed="true">24h</button>
+            </span>
+          </figcaption>
+          <svg tabindex="0" role="slider" aria-label="Inspect a matched auction minute" aria-orientation="horizontal"></svg>
+          <output id="price-readout" aria-live="off"></output>
         </figure>
+        <details class="price-history"><summary>Minute-by-minute history</summary>
         <table>
           <caption>Matched minutes, newest first. Rates in USD per million uncached input tokens.</caption>
           <thead><tr><th scope="col">Minute (UTC)</th><th scope="col">Pool price</th><th scope="col">Vs. index</th></tr></thead>
           <tbody id="price-rows"></tbody>
         </table>
         <button type="button" id="price-more" class="btn btn-secondary" hidden>Show older minutes</button>
+        </details>
       </div>
-      <p class="price-note">An unmatched minute has no clearing price. The index is a benchmark, not a quote for a specific model or a guarantee of future savings.</p>
+      <p class="price-note">Each match is compared with its grade’s spot index when the auction cleared. Gaps have no clearing price; Instant and deadline purchases are excluded. Historical savings are not a quote.</p>
       <a id="price-source" href="https://trustedrouter.com/v1/pool/prices?book=advanced">View the price data (JSON)</a>
     </div>
   </section>
+  {{band_ink}}
 
   <section class="v3-prot">
     <div class="wrap">
