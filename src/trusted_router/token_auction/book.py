@@ -58,7 +58,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import secrets
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -1531,11 +1531,35 @@ class AuctionBook:
         pool: ConnectionPool[Any],
         *,
         max_round_total: int = MAX_ROUND_TOTAL,
+        offerable_now: Callable[[], Collection[tuple[str, str, str]]] | None = None,
     ) -> None:
+        """``offerable_now``, when given, returns the ``(grade, provider, model)``
+        triples that may be sold right now (``token_auction.offerable``). A live
+        offer outside it is left out of matching, untouched: the grade lists
+        follow the index every day, so a model can leave a grade while its offer
+        is live, and it matches again if the model returns."""
         _require_bounded_int(max_round_total, "max_round_total", minimum=1, maximum=MAX_ROUND_TOTAL)
         self._pool = pool
         self._max_round_total = max_round_total
+        self._offerable_now = offerable_now
         self._instant_column_seen = False
+
+    def _matchable(self, live_offers: dict[str, Offer]) -> dict[str, Offer]:
+        """The live offers that may sell today (see ``offerable_now``)."""
+        if self._offerable_now is None:
+            return live_offers
+        allowed = self._offerable_now()
+        kept = {
+            offer_id: offer
+            for offer_id, offer in live_offers.items()
+            if (offer.grade, offer.provider, offer.model) in allowed
+        }
+        if len(kept) != len(live_offers):
+            logger.info(
+                "auction_book.offers_outside_grade left_out=%d",
+                len(live_offers) - len(kept),
+            )
+        return kept
 
     def _has_instant_column(self, conn: psycopg.Connection[Any]) -> bool:
         """Whether ``auction_orders`` has its ``instant`` column yet.
@@ -2501,7 +2525,7 @@ class AuctionBook:
                 )
 
             # Lock live offers in offer_id order.
-            live_offers = _lock_live_offers(conn, grade)
+            live_offers = self._matchable(_lock_live_offers(conn, grade))
 
             bids: list[Bid] = []
             for order in active_orders.values():
@@ -2725,7 +2749,7 @@ class AuctionBook:
                     ran=True,
                 )
 
-            live_offers = _lock_live_offers(conn, order.grade)
+            live_offers = self._matchable(_lock_live_offers(conn, order.grade))
             solo_now = _clock_timestamp(conn)
             if order.deadline <= solo_now:
                 expired = _expire_order(conn, order, at=solo_now)

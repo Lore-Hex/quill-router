@@ -105,6 +105,9 @@ from trusted_router.token_auction.service import (
 )
 from trusted_router.typed_balance import live_credit_summary
 
+# Pool's money path with made-up sellers: see pool_sells_any_model in tests/conftest.py.
+pytestmark = pytest.mark.usefixtures("pool_sells_any_model")
+
 
 def _production_control_kwargs(**overrides: object) -> dict[str, object]:
     values: dict[str, object] = {

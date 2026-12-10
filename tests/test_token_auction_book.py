@@ -15871,3 +15871,57 @@ def test_insert_solo_clears_steps_past_a_taken_timestamp(env: BookEnv) -> None:
         timedelta(microseconds=2),
     ]
     assert [r.price for r in rounds] == [50, 50, 50]
+
+
+def test_live_offer_outside_todays_grade_is_left_out_of_matching(env: BookEnv) -> None:
+    # The grade lists follow the index every day: a model can leave a grade while its
+    # offer is live. Such an offer must not sell in that grade, and must match again,
+    # untouched, once the model is back.
+    allowed = {("pro", "p1", "m1")}
+    book = AuctionBook(env.pool, offerable_now=lambda: allowed)
+    book.add_grade("pro")
+    for offer_id, model, price in (("off-out", "m2", 10), ("off-in", "m1", 30)):
+        book.place_offer(
+            offer_id=offer_id,
+            grade="pro",
+            owner="seller",
+            provider="p1",
+            model=model,
+            limit_price=price,
+            max_concurrency=5,
+        )
+        book.resume_offer(offer_id)
+    for oid in ("o1", "o2"):
+        book.place_order(
+            order_id=oid,
+            grade="pro",
+            owner="buyer",
+            batch_id=f"b-{oid}",
+            limit_price=50,
+            quantity=2,
+            hold_microdollars=1_000,
+            lifetime_seconds=3600,
+        )
+        book.record_hold_result(oid, refused=False)
+
+    first = book.run_round("pro")
+    assert first.grants, "the in-grade offer should fill"
+    assert {g.offer_id for g in first.grants} == {"off-in"}  # the cheaper off-out is left out
+    assert book.get_offer("off-out").status is OfferStatus.LIVE
+
+    allowed.add(("pro", "p1", "m2"))
+    book.place_order(
+        order_id="o3",
+        grade="pro",
+        owner="buyer",
+        batch_id="b-o3",
+        limit_price=50,
+        quantity=1,
+        hold_microdollars=1_000,
+        lifetime_seconds=3600,
+    )
+    book.record_hold_result("o3", refused=False)
+    second = book.run_round("pro")
+    assert "off-out" in {g.offer_id for g in second.grants}
+    env.assert_invariants()
+

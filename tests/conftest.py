@@ -678,3 +678,20 @@ def frozen_pool_grades(monkeypatch: pytest.MonkeyPatch) -> None:
     from trusted_router.token_auction import offerable
 
     monkeypatch.setattr(offerable, "GRADE_MEMBERS", FROZEN_POOL_GRADES)
+
+
+class _EveryTriple(frozenset):
+    """Contains every (grade, provider, model): Pool may sell anything."""
+
+    def __contains__(self, item: object) -> bool:
+        return True
+
+
+@pytest.fixture
+def pool_sells_any_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """For tests of Pool's money path that use made-up providers and models: the
+    service's book then matches every live offer, as it did before the grade lists
+    followed the index (AuctionBook offerable_now)."""
+    from trusted_router.token_auction import service
+
+    monkeypatch.setattr(service, "_offerable_triples", lambda: _EveryTriple())

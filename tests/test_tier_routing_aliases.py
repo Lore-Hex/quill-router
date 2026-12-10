@@ -153,8 +153,13 @@ def test_grade_members_file_feeds_pool_and_the_routing_pools() -> None:
         assert len(members) == len(set(members)), f"{alias} has duplicate members"
         assert not seen & set(members), f"{alias} shares a model with another grade"
         seen |= set(members)
-        # The routing pool is the grade's most-traded members, in the file's order.
-        assert TIER_MODEL_ORDERS[alias] == members[:ROUTING_POOL_SIZE]
+        # The routing pool is the grade's most-traded members, in the file's order,
+        # plus at most one more member that gives a plain Pool order's deadline
+        # fallback a confidential route (catalog_registry).
+        pool = TIER_MODEL_ORDERS[alias]
+        assert pool[:ROUTING_POOL_SIZE] == members[:ROUTING_POOL_SIZE]
+        assert len(pool) <= ROUTING_POOL_SIZE + 1
+        assert set(pool) <= set(members)
 
 
 def test_grade_members_loader_reads_any_refresh(tmp_path) -> None:
@@ -165,3 +170,17 @@ def test_grade_members_loader_reads_any_refresh(tmp_path) -> None:
     assert loaded["trustedrouter/professional"] == tuple(grades["professional"])
     assert set(loaded) == set(TIER_MODEL_ORDERS)
 
+
+
+@pytest.mark.parametrize("grade", ["advanced", "professional", "efficient"])
+def test_plain_pool_deadline_fallback_has_a_confidential_route(grade: str) -> None:
+    # A plain Pool order that misses its deadline buys through trustedrouter/<grade>
+    # with a confidential floor (the gateway's rewriteAuctionSpotBody). Whenever Pool
+    # can sell the grade confidentially at all, that request must have a route.
+    from trusted_router.token_auction.offerable import offerable_pairs
+
+    if not any(pair.grade == grade for pair in offerable_pairs()):
+        pytest.skip(f"no confidential {grade} seller in the catalog today")
+    body = {"model": f"trustedrouter/{grade}", "provider": {"min_privacy": "confidential"}}
+    routes = chat_route_endpoint_candidates(body, Settings(environment="test"))
+    assert routes, f"trustedrouter/{grade} has no confidential route for the Pool fallback"

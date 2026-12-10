@@ -28,6 +28,9 @@ from trusted_router.token_auction.lifecycle import GrantStatus, OnDeadline, Orde
 from trusted_router.token_auction.service import AuctionService, build_auction_service
 from trusted_router.typed_balance import live_credit_summary
 
+# Pool's money path with made-up sellers: see pool_sells_any_model in tests/conftest.py.
+pytestmark = pytest.mark.usefixtures("pool_sells_any_model")
+
 _TABLES_PARENT_FIRST: tuple[str, ...] = (
     "auction_book_identity",
     "auction_fence",
