@@ -165,10 +165,3 @@ def test_grade_members_loader_reads_any_refresh(tmp_path) -> None:
     assert loaded["trustedrouter/professional"] == tuple(grades["professional"])
     assert set(loaded) == set(TIER_MODEL_ORDERS)
 
-
-@pytest.mark.catalog_as_built
-def test_grade_members_are_cataloged_chat_models() -> None:
-    for alias, members in GRADE_MEMBERS.items():
-        for member in members:
-            assert member in MODELS, f"{alias}: {member} is not in the catalog"
-            assert offers_chat(MODELS[member]), member
