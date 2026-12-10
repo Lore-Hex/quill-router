@@ -3,8 +3,13 @@
 <section class="marketing-split" aria-label="AWS Bedrock alternative">
   <div class="marketing-copy">
     <span class="eyebrow">AWS Bedrock alternative</span>
-    <h2>Keep the privacy you chose Bedrock for, without the quota wall.</h2>
-    <p>Teams pick Amazon Bedrock for the data story: inference stays inside your AWS account, HIPAA-eligible under an AWS BAA. Then production traffic arrives. Default quotas on popular Claude models can throttle to a few requests per minute, output tokens draw down quota faster than input, and new models land on AWS's schedule. The workload that cleared the compliance review is now waiting on 429s.</p>
+    <h2>Which Bedrock alternative fits your inference workload?</h2>
+    <ul>
+      <li><a href="/vertex-ai-alternative">Google Vertex AI</a> fits teams that already manage application identity and infrastructure in Google Cloud. Check that the model and region you need are available together.</li>
+      <li><a href="/azure-openai-alternative">Azure OpenAI</a> fits teams deploying OpenAI models with Azure identity and regional deployments. Check quota for the specific deployment before moving traffic.</li>
+      <li>A model developer’s direct API is worth comparing when one model handles the workload. Check its rate limits against your busiest hour and decide how your app should handle an outage.</li>
+      <li>TrustedRouter fits teams that want one OpenAI-compatible client across providers. Compare eligible routes for your model, then test latency and fallback with your own requests.</li>
+    </ul>
     <p>TrustedRouter is an OpenAI-compatible API in front of <a href="/choose">{{ public_catalog_claim() }}</a> across 100+ providers: Claude, plus GPT, Gemini, DeepSeek, Kimi, Qwen, and GLM. When a provider is down, the gateway rolls traffic over automatically. The prompt path runs inside a hardware-attested confidential-compute gateway whose source is open and whose image digest is published, so you can verify what code touches your prompts.</p>
     <p><a class="btn primary" href="/chat">Open the playground</a> <a class="btn" href="/security">Check the attestation</a></p>
   </div>

@@ -844,7 +844,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     ),
     "spend-controls": PublicPage(
         template="public/spend_controls_landing.html",
-        title="Programmable LLM API Spend Controls & Budgets",
+        title="LLM API Spend Controls Compared: TrustedRouter, OpenRouter and LiteLLM",
         description="Compare programmable API key budgets in TrustedRouter, OpenRouter and LiteLLM. See reset windows and how TrustedRouter counts concurrent requests.",
     ),
     "prompt-caching": PublicPage(
@@ -1319,8 +1319,8 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     ),
     "aws-bedrock-alternative": PublicPage(
         template="public/seo_aws_bedrock_alternative.html",
-        title="AWS Bedrock Alternative \u2014 Attested Confidential LLM API",
-        description="Hitting Bedrock throttling and quota limits? TrustedRouter routes Claude and 600+ models through a hardware-attested TEE gateway you can verify live.",
+        title="AWS Bedrock Alternatives for LLM Inference",
+        description="Compare Vertex AI, Azure OpenAI, direct model APIs and TrustedRouter for LLM inference. Choose by model availability, cloud identity, quotas and routing.",
         faq_items=(
             (
                 "Does TrustedRouter run the same Claude models as AWS Bedrock?",
