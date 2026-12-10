@@ -168,17 +168,17 @@ def test_a_failing_sentry_never_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     assert sent is False
 
 
-def test_an_error_sentry_does_not_accept_is_not_counted_as_sent_and_is_logged(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+def test_without_sentry_the_turn_off_is_logged_at_info_and_not_counted_as_sent(
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    monkeypatch.setattr(sentry_sdk, "capture_message", lambda *_a, **_k: None)
+    assert not sentry_sdk.get_client().is_active()
 
     with caplog.at_level(logging.INFO, logger=alerts.log.name):
         sent = alerts.report_offer_turned_off(_offer(OfferStatus.LIVE), _offer(OfferStatus.PAUSED))
 
     assert sent is False
     [record] = [r for r in caplog.records if r.name == alerts.log.name]
-    assert record.levelno == logging.WARNING
+    assert record.levelno == logging.INFO
     assert "not sent to Sentry offer_id=offer_abc" in record.getMessage()
 
 
@@ -272,11 +272,14 @@ def test_real_sdk_delivers_the_alert_after_other_errors_spent_the_shared_budget(
 
 
 def test_real_sdk_alerts_have_a_bounded_budget_that_leaves_the_shared_one_alone(
-    real_sentry: _Transport,
+    real_sentry: _Transport, caplog: pytest.LogCaptureFixture
 ) -> None:
-    sent = [_turn_off(n) for n in range(sentry_config.OPERATOR_ALERTS_PER_WINDOW + 5)]
+    with caplog.at_level(logging.INFO, logger=alerts.log.name):
+        sent = [_turn_off(n) for n in range(sentry_config.OPERATOR_ALERTS_PER_WINDOW + 5)]
 
     assert sent == [True] * sentry_config.OPERATOR_ALERTS_PER_WINDOW + [False] * 5
+    dropped = [r for r in caplog.records if "not sent to Sentry" in r.getMessage()]
+    assert [r.levelno for r in dropped] == [logging.WARNING] * 5
     # The alerts spent none of the shared budget.
     assert all(
         sentry_sdk.capture_message(f"unrelated failure {n}", level="error") is not None

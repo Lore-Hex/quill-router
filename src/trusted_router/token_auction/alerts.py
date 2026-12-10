@@ -90,8 +90,10 @@ def _send(after: Offer) -> bool:
         after.paused_for,
     )
     if event_id is None:
-        # Sentry is off here, or its budget dropped the error.
-        log.warning(
+        # WARNING when a running Sentry dropped the error (its budget);
+        # INFO when Sentry is not set up in this process (tests, local runs).
+        log.log(
+            logging.WARNING if sentry_sdk.get_client().is_active() else logging.INFO,
             "pool.offer_turned_off not sent to Sentry offer_id=%s provider=%s model=%s "
             "grade=%s status=%s paused_for=%s",
             *fields,
