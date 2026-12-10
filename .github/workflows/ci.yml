@@ -9,8 +9,12 @@ on:
   # open pull request, add the label, then push or re-run every job of its
   # latest run (`gh run rerun <run-id>`, without --failed, so the scope job
   # runs again and reads the labels afresh).
+  # ready_for_review: a draft runs only the jobs every commit needs (the
+  # path-scoped jobs skip, see the scope step), so marking it ready must
+  # start the complete run that can merge it.
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
   # Bot-authored pricing branches use GITHUB_TOKEN, so GitHub suppresses their
   # normal push-triggered workflows. refresh-prices.yml dispatches CI for the
   # generated branch before advancing protected main with the checked SHA,
@@ -110,6 +114,7 @@ jobs:
       post_cutover_tests: ${{ steps.scope.outputs.post_cutover_tests }}
       run_proof_oracle: ${{ steps.scope.outputs.run_proof_oracle }}
       run_proofs: ${{ steps.scope.outputs.run_proofs }}
+      draft: ${{ steps.scope.outputs.draft }}
     env:
       GH_TOKEN: ${{ github.token }}
       EVENT_NAME: ${{ github.event_name }}
@@ -168,6 +173,7 @@ jobs:
           esac
           # Why every path-scoped job runs; empty while the paths decide.
           full=""
+          draft=false
           if [ "${EVENT_NAME}" = workflow_dispatch ] && [ "${DISPATCH_SCOPE}" != paths ]; then
             full="a dispatch runs the complete matrix unless it asks for scope=paths"
           elif [ "${EVENT_NAME}" = pull_request ]; then
@@ -179,6 +185,17 @@ jobs:
               full="the pull request's labels could not be read"
             elif grep -qxF 'ci:full' <<< "${labels}"; then
               full="the pull request is labeled ci:full"
+            # A draft cannot merge, and the ready_for_review event runs CI
+            # again, so its path-scoped jobs (about 60% of a run's minutes)
+            # wait for that. Read now, not from the event, like the labels;
+            # a state that cannot be read is not a draft. The summary job
+            # FAILS a draft's run (draft=true): its required CI check must
+            # never be green on a commit whose path-scoped jobs did not run,
+            # or the PR could merge on it once ready (auto-merge before the
+            # ready run reports, a ready run cancelled or not started by a
+            # GITHUB_TOKEN, a re-run of the draft run's failed jobs).
+            elif [ "$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.draft' || true)" = true ]; then
+              draft=true
             fi
           fi
           data_only=false
@@ -264,8 +281,13 @@ jobs:
             fi
           fi
           if [ -n "${full}" ]; then
+            # The complete matrix runs, so a draft's run may succeed too.
+            draft=false
             echo "::notice title=CI scope::${full}; every path-scoped job runs"
             python3 scripts/ci/commit_scope.py jobs --full < /dev/null | tee -a "$GITHUB_OUTPUT"
+          elif [ "${draft}" = true ]; then
+            echo "::notice title=CI scope::the pull request is a draft; the path-scoped jobs run when it is marked ready for review"
+            python3 scripts/ci/commit_scope.py jobs --none < /dev/null | tee -a "$GITHUB_OUTPUT"
           else
             git -c core.quotePath=true diff --no-renames --raw "${ref}" "${head}" > scoped-paths.txt
             git -c core.quotePath=true diff --no-renames --no-color --text --no-ext-diff --no-textconv \
@@ -275,6 +297,7 @@ jobs:
             python3 scripts/ci/commit_scope.py jobs --event "${EVENT_NAME}" --lines scoped-lines.patch \
               < scoped-paths.txt | tee -a "$GITHUB_OUTPUT"
           fi
+          echo "draft=${draft}" >> "$GITHUB_OUTPUT"
 
   base-ci:
     # Runs only when the scope job took the data-only skips over a base whose

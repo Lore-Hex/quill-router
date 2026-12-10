@@ -11,6 +11,7 @@ succeed.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -227,12 +228,19 @@ def test_owner_and_admin_can_use_billing(gates: Gates, billing_calls: list[str],
     ])
 
 
+def _without_search_data(html: str) -> str:
+    # The header search embeds the same docs titles (e.g. "Signed Inference Receipts") on every console page.
+    return re.sub(r'<script id="site-chrome-data".*?</script>', "", html, flags=re.S)
+
+
 def test_member_credits_page_shows_the_balance_only(gates: Gates, billing_calls: list[str]) -> None:
     page = gates.client("member").get("/console/credits")
     assert page.status_code == 200
     assert page.headers["cache-control"] == "private, no-store"
     assert "credits-balance-amount" in page.text
     assert "Only workspace owners and admins can manage billing." in page.text
+    member_text = _without_search_data(page.text)
+    assert "Signed Inference Receipts" in page.text  # the stripped data was there
     for hidden in (
         "/console/credits/checkout",
         "/console/credits/payment-methods",
@@ -246,7 +254,7 @@ def test_member_credits_page_shows_the_balance_only(gates: Gates, billing_calls:
         "Receipt",
         OWNER_CARD[-6:],
     ):
-        assert hidden not in page.text, hidden
+        assert hidden not in member_text, hidden
     assert billing_calls == []
 
     owner_page = gates.client("owner").get("/console/credits")

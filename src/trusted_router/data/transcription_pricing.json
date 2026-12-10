@@ -4,7 +4,7 @@
     "elevenlabs/scribe-v2": 3333,
     "elevenlabs/scribe-v2-medical": 3333,
     "mistralai/voxtral-mini-2602": 3000,
-    "mistralai/voxtral-mini-3b-2507": 4556,
+    "mistralai/voxtral-mini-3b-2507": 4570,
     "mistralai/voxtral-mini-transcribe-3": 3500,
     "mistralai/voxtral-small-transcribe-3": 4000,
     "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b": 200,
@@ -12,7 +12,7 @@
     "nvidia/parakeet-tdt-0.6b-v3": 1500,
     "openai/gpt-transcribe": 4500,
     "openai/whisper-1": 6000,
-    "openai/whisper-large-v3": 15944,
+    "openai/whisper-large-v3": 15994,
     "qwen/qwen3-asr-0.6b": 200,
     "qwen/qwen3-asr-1.7b": 450
   },

@@ -5147,8 +5147,15 @@ class SpannerStore(OperationalAnalyticsReads):
                 return "no_account", None
             current = self._read_entity_tx(transaction, "refill_claim", ws, RefillClaim)
             used = self._read_entity_tx(transaction, "refill_trigger", candidate, dict)
+            # The balance the check compared (typed_refill_balance): what
+            # open fast-path leases hold unspent is not counted as spent.
+            # The leases are read first, in the order the fast-path auditor's
+            # commit takes them, then the credit rows.
+            held = self._lease_held_from(transaction, ws)
+            credits, usage, reserved = self._refill_balance_from(transaction, ws, account)
+            reserved -= held
             reason, claim = decide_claim(
-                account, expected, self._refill_balance_from(transaction, ws, account), current,
+                account, expected, (credits, usage, reserved), current,
                 candidate=candidate, used=used is not None, payload_hash=payload_hash,
                 now=refill_now(),
             )
@@ -6936,6 +6943,54 @@ class SpannerStore(OperationalAnalyticsReads):
             if account is None:
                 return None
             return self._refill_balance_from(snapshot, workspace_id, account)
+
+    def typed_refill_balance(self, workspace_id: str) -> tuple[int, int] | None:
+        """An auto-refill's two balances, read in one snapshot.
+
+        The first is credits less usage less what is reserved, as
+        typed_credit_snapshot's counters give it. The second is what the
+        workspace's open and draining fast-path leases still hold of what is
+        reserved: a lease reserves headroom it has not spent
+        (fastpath/internal/store/grant.go). The balance the threshold is
+        compared with is their sum, so a busy workspace's card is not
+        charged while most of its balance sits unspent in a lease;
+        claim_auto_refill decides on the same sum in its transaction. A
+        charge a lease's owner has decided and its auditor has not booked
+        still counts in the sum as unspent, and may pass what the lease
+        holds (the owner stores that shortfall later), so a check waits for
+        its booking first: services/refill_followups.booking_evidence reads
+        the front door's disposition, which answers settled once the
+        auditor's commit that books the charge has landed. One snapshot, so
+        a booking, grant or return between the reads is neither counted
+        twice nor missed. A workspace without a metadata account returns
+        None.
+        """
+        with self._database.snapshot(multi_use=True) as snapshot:
+            account = self._read_entity_from(snapshot, "credit", workspace_id, CreditAccount)
+            if account is None:
+                return None
+            held = self._lease_held_from(snapshot, workspace_id)
+            credits, usage, reserved = self._refill_balance_from(snapshot, workspace_id, account)
+            return credits - usage - reserved, held
+
+    def _lease_held_from(self, reader: Any, workspace_id: str) -> int:
+        # The statement credit_exhaustion_precheck reads for the same term:
+        # each live lease's donors' remaining allocation, two index seeks
+        # bounded to the workspace's live leases, then their donors by key.
+        rows = list(
+            reader.execute_sql(
+                "/* fastpath_lease_held_of */ "
+                "SELECT COALESCE(SUM(d.allocation - d.consumed), 0) "
+                "FROM tr_lease@{FORCE_INDEX=tr_lease_by_state} AS l "
+                "JOIN tr_lease_donor AS d "
+                "ON d.workspace_id = l.workspace_id AND d.lease_id = l.lease_id "
+                "WHERE l.state IN ('open', 'draining') AND l.workspace_id=@ws",
+                params={"ws": workspace_id},
+                param_types={"ws": self._param_types.STRING},
+            )
+        )
+        # An aggregate with COALESCE: always one row, never NULL.
+        return max(0, int(rows[0][0]))
 
     def _refill_balance_from(
         self, reader: Any, workspace_id: str, account: CreditAccount,

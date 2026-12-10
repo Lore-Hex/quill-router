@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for SiliconFlow models whose live /v1/models feed is ahead of the shared snapshot. Verified against https://api.siliconflow.com/v1/models on 2026-06-22.",
   "provider": "siliconflow",
   "source": "https://api.siliconflow.com/v1/models",
-  "generated_at": "2026-12-09T13:37:35Z",
+  "generated_at": "2026-12-10T01:29:44Z",
   "model_count": 88,
   "models": [
     {
@@ -549,8 +549,9 @@
       "id": "indexteam/indextts-2",
       "upstream_id": "IndexTeam/IndexTTS-2",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-08-13"
+      "routable_reason": "delisted-upstream",
+      "unresolved_since": "2026-08-13",
+      "missing_since": "2026-12-09"
     },
     {
       "display_name": "meituan-longcat/LongCat-2.0",
@@ -1359,7 +1360,10 @@
       "upstream_id": "tencent/Hy3",
       "input_token_price_per_m": 132000,
       "output_token_price_per_m": 528000,
-      "cached_input_token_price_per_m": 33000
+      "cached_input_token_price_per_m": 33000,
+      "missing_since": "2026-12-09",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Tongyi-MAI/Z-Image-Turbo",
@@ -1622,10 +1626,12 @@
       "status": 1,
       "id": "tencent/hy4-preview",
       "upstream_id": "tencent/Hy4-preview",
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 834000,
       "output_token_price_per_m": 2501000,
-      "cached_input_token_price_per_m": 42000
+      "cached_input_token_price_per_m": 42000,
+      "missing_since": "2026-12-09",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Qwen/Qwen3.8-27B",
@@ -1792,7 +1798,7 @@
       "supported_features": [],
       "supported_sampling_parameters": [],
       "pricing_source": "https://www.siliconflow.com/models/kev-4b",
-      "pricing_valid_until": "2026-12-10T12:00:00+00:00",
+      "pricing_valid_until": "2026-12-11T00:00:00+00:00",
       "input_token_price_per_m": 42000,
       "output_token_price_per_m": 0
     }

@@ -35,7 +35,7 @@ def test_media_cloud_hold_fails_closed(
     monkeypatch.setenv("TR_PRIMARY_REGION", primary)
     monkeypatch.setenv("TR_SERVING_REGION", serving)
     monkeypatch.setenv("TR_ENVIRONMENT", environment)
-    assert len(unavailable_gateway_routes()) == (0 if allowed else 6)
+    assert len(unavailable_gateway_routes()) == (0 if allowed else 7)
 
 
 def _held_upstream(directory: Path) -> Path:
@@ -85,6 +85,7 @@ def test_media_discovery_and_authorization_follow_gateway_release(
                 ("openai/whisper-large-v3", "privatemode"),
                 ("mistralai/voxtral-mini-3b-2507", "privatemode"),
                 ("mistralai/voxtral-small-24b", "tinfoil"),
+                ("qwen/qwen3-embedding-0.6b-tinfoil", "tinfoil"),
             }
             # A retired route is gone on every cloud; the release rule is about the rest.
             retired = {(m, p) for m, p in routes if provider_model_retired(p, m)}

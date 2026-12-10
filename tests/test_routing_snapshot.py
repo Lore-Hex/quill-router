@@ -452,6 +452,9 @@ _QCP_1044_NEW_EXPLICIT_ORIGIN = {
     ("alibaba", "qwen/qwen-image-3"),
     ("alibaba", "qwen/qwen-image-3-pro"),
     ("alibaba", "qwen/qwen-image-2.1-pro"),
+    ("alibaba", "qwen/qwen-image-2.1-turbo"),
+    ("google-ai-studio", "google/gemini-nano-banana-3"),
+    ("azure", "microsoft/microsoft-decision-1.1"),
     ("krea", "krea/krea-2-large"),
     ("krea", "krea/krea-2-medium-turbo"),
     ("recraft", "recraft/recraft-v4.1-flash-v2"),
@@ -503,6 +506,7 @@ def test_gateway_regions_agree_with_the_provider_contract(live, settings) -> Non
             endpoint.provider in {"amazon-bedrock", "maple", "lyber", "doubleword"}
             or (endpoint.provider, endpoint.model_id) in {
                 ("tinfoil", "thinkingmachines/inkling-2-small"),
+                ("tinfoil", "qwen/qwen3-embedding-0.6b-tinfoil"),
                 ("scaledown", "scaledown/toolcall"),
                 ("cloudflare-workers-ai", "cloudflare/clairic"),
                 ("regolo", "cloudflare/clef-flash"),
@@ -573,6 +577,7 @@ def test_the_request_region_is_checked_even_when_it_is_not_configured(live) -> N
                 endpoint.provider, endpoint.model_id
             ) in {
                 ("tinfoil", "thinkingmachines/inkling-2-small"),
+                ("tinfoil", "qwen/qwen3-embedding-0.6b-tinfoil"),
                 ("scaledown", "scaledown/toolcall"),
                 ("cloudflare-workers-ai", "cloudflare/clairic"),
                 ("regolo", "cloudflare/clef-flash"),

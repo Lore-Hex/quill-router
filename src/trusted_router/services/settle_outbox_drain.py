@@ -23,6 +23,7 @@ from trusted_router.storage_gcp_authorize import ReapPassResult
 from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
 from trusted_router.storage_models import SettleOutboxRow, generation_id_for_authorization
 from trusted_router.synthetic.alerts import ops_alert
+from trusted_router.types import UsageType
 
 logger = logging.getLogger(__name__)
 
@@ -256,6 +257,9 @@ def drain_settle_outbox(
         from trusted_router.services.settle_outbox_worker import drain_pass
         return drain_pass(limit, settings=settings)
     limit = max(1, min(int(limit), 500))
+    from trusted_router.config import get_settings
+
+    surface = (settings or get_settings()).service_surface
     outbox = spanner_settle_outbox()
     rows = outbox.claim(limit=limit, lease_seconds=_DRAIN_LEASE_SECONDS)
     deadline = _monotonic() + _DRAIN_BUDGET_SECONDS
@@ -271,6 +275,14 @@ def drain_settle_outbox(
             # outlives this request, so the next tick reclaims it cleanly.
             deferred += 1
             continue
+        if (not attach_missing_refill(row, outbox, surface) or _monotonic() >= deadline
+                or lease_ran_out(row, dt.datetime.now(dt.UTC))):
+            # Left unapplied, as above: the next tick retries it. The
+            # attachment is a transaction of its own, so the budget and the
+            # row's lease (the watchdog's are short) are read after it, just
+            # before the apply.
+            deferred += 1
+            continue
         error_note: str | None = None
         apply_error: Exception | None = None
         try:
@@ -284,6 +296,8 @@ def drain_settle_outbox(
                 row.authorization_id,
                 row.intent_kind,
             )
+        # Before the resolve, which may fail after the charge is booked.
+        note_refill_after_apply(row, outcome)
         outcomes[outcome] += 1
         try:
             _resolve_row(outbox, row, outcome, error_note=error_note, apply_error=apply_error)
@@ -407,6 +421,91 @@ def _log_not_parked(row: SettleOutboxRow, what: str) -> None:
         row.authorization_id,
         row.intent_kind,
     )
+
+
+# Apply outcomes after which a settle's charge may be booked: this apply
+# booked it (its activity may still be pending), or a retry finds an earlier
+# apply booked it.
+_REFILL_OUTCOMES = frozenset({
+    ApplyOutcome.SETTLED_NOW, ApplyOutcome.ACTIVITY_PENDING, ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE,
+})
+
+
+# Processes that own no payments and apply async-v1 settles: the internal
+# surface, which accepts them (only it and `combined` mount the gateway's
+# settle route) and drains them, and the dedicated drain worker. A note in
+# memory does nothing there.
+_DURABLE_REFILL_SURFACES = frozenset({"internal", "settle-drain"})
+# As the gateway's own settle attaches it to an older intent: the booking
+# lands first, and the refill drain waits for its evidence either way.
+_ATTACH_DELAY_SECONDS = 60
+
+
+def lease_ran_out(row: SettleOutboxRow, now: dt.datetime) -> bool:
+    """Whether a claimed row is no longer held at `now`: its lease has
+    passed, so another drain may claim it, or it records none (every claim
+    sets one). The drain tick and the dedicated worker apply a row only while
+    held, each reading `now` from its own clock."""
+    if row.leased_until is None:
+        return True
+    return dt.datetime.fromisoformat(row.leased_until.replace("Z", "+00:00")) <= now
+
+
+def attach_missing_refill(row: SettleOutboxRow, outbox: SpannerSettleOutbox, surface: str) -> bool:
+    """Before an async-v1 settle is applied where payments are not owned:
+    an intent accepted before it carried its refill work
+    (async_settle_handler.intent) gets that work now, durably, for the
+    payment-owning refill drain. True when the row may be applied; False
+    when the attachment is not confirmed, and the caller leaves the row,
+    unapplied, for a retry."""
+    if (surface not in _DURABLE_REFILL_SURFACES or row.async_version != 1 or row.intent_kind != "settle"
+            or row.auto_refill_workspace_id is not None or not row.workspace_id):
+        return True
+    try:
+        return outbox.attach_auto_refill(
+            row.authorization_id, row.workspace_id, initial_delay_seconds=_ATTACH_DELAY_SECONDS,
+        )
+    except Exception as exc:  # noqa: BLE001 - the row waits for a retry
+        logger.warning(
+            "settle outbox refill attach failed authorization_id=%s error=%s",
+            row.authorization_id, type(exc).__name__,
+        )
+        return False
+
+
+def note_refill_after_apply(row: SettleOutboxRow, outcome: str) -> None:
+    """Right after the apply, before its row is resolved: a resolve that
+    fails leaves the row to a retry, which finds the settle already settled
+    and notes it again (the notes dedupe by authorization). A note that
+    fails is logged; the row goes on to its resolve."""
+    if row.intent_kind != "settle" or outcome not in _REFILL_OUTCOMES:
+        return
+    try:
+        _note_refill(row)
+    except Exception as exc:  # noqa: BLE001 - the row's resolve comes first
+        logger.warning(
+            "settle outbox refill note failed authorization_id=%s error=%s", row.authorization_id, type(exc).__name__,
+        )
+
+
+def _note_refill(row: SettleOutboxRow) -> None:
+    """A credit settle this pass applied gets the auto-refill check its
+    request did not make: the request answered before the booking, or did
+    not finish. In memory, for services/refill_followups, which waits for
+    the authorization's evidence before any check: the row's amount is what
+    was asked, and a leased row resolved here may have lost to a refund or
+    a reap at no charge. Nothing on a surface that owns no payments, where
+    an internal intent carries its own check."""
+    if row.selected_usage_type is None or int(row.actual_cost_micro) <= 0:
+        return
+    if UsageType.coerce(row.selected_usage_type) != UsageType.CREDITS:
+        return
+    from trusted_router.services.refill_followups import FOLLOW_UPS
+
+    if row.workspace_id:
+        FOLLOW_UPS.note(row.workspace_id, row.authorization_id)
+    else:
+        FOLLOW_UPS.note_unplaced(row.authorization_id)
 
 
 def _resolve_row(

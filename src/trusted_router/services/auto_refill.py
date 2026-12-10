@@ -27,7 +27,7 @@ from trusted_router.refill_claim import recent_block, refill_now
 from trusted_router.services.paused_topup import abuse_paused
 from trusted_router.services.stripe_fees import stripe_processing_fee
 from trusted_router.storage import STORE
-from trusted_router.typed_balance import live_credit_summary
+from trusted_router.typed_balance import refill_balance
 
 log = logging.getLogger(__name__)
 
@@ -78,14 +78,16 @@ def maybe_charge_after_settle(
         return AutoRefillOutcome(fired=False, reason="disabled")
     if account.auto_refill_amount_microdollars <= 0:
         return AutoRefillOutcome(fired=False, reason="disabled")
-    summary = live_credit_summary(workspace_id, store=STORE)
-    if summary is None:
+    balance = refill_balance(workspace_id, store=STORE)
+    if balance is None:
         return AutoRefillOutcome(fired=False, reason="no_account")
     # Unclamped available (may be negative for an overdrawn balance) so the
     # threshold comparison is byte-identical to the pre-C2b inline computation.
-    # summary["available"] is floored at 0 for display and must NOT be used here:
-    # at threshold 0 it would suppress a refill the overdraw was meant to cover.
-    available = summary["total_credits"] - summary["total_usage"] - summary["reserved"]
+    # The display summary's "available" is floored at 0 and must NOT be used
+    # here: at threshold 0 it would suppress a refill the overdraw was meant
+    # to cover. What open fast-path leases hold unspent counts as available
+    # (typed_balance.refill_balance); claim_auto_refill decides on the same.
+    available = balance[0] + balance[1]
     # The product promise is "when balance drops below the threshold".
     # Equal-to-threshold is still not below, so do not charge yet.
     if available >= account.auto_refill_threshold_microdollars:

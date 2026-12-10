@@ -48,6 +48,8 @@ SLUG = "gemini"
 URL = "https://ai.google.dev/gemini-api/docs/pricing"
 MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 DECISION_ID = "google/gemini-decision-1"
+NANO_ID = "google/gemini-nano-banana-3"
+NANO_PRICE_URL = "https://aistudio.google.com/docs/models/gemini-nano-banana-3.md"
 DECISION_PRICE_URL = "https://aistudio.google.com/docs/models/gemini-decision-1.md"
 MANIFEST_PATH = (
     Path(__file__).resolve().parents[3]
@@ -316,12 +318,37 @@ def _refresh_price(row: dict[str, Any], result: ProviderPricingResult, model_id:
     return True
 
 
-def _decision_price(source: str) -> ModelPrice:
+def _standard_table(source: str) -> str:
     section = re.search(r'(?ms)^## Pricing\b(?:(?!^## ).)*?{% tab title="Standard" %}\s*{% table %}(.*?){% /table %}', source)
     if section is None:
-        raise ValueError("gemini: missing Standard Decisions pricing")
+        raise ValueError("gemini: missing Standard pricing")
+    return section[1]
+
+
+def _nano_price(source: str) -> ModelPrice:
+    # The first output rate is for thoughts, not images. Check both sizes
+    # against the enclave meter before publishing any change to the tariff.
+    table = _standard_table(source)
+    if (not re.search(r"(?m)^# Gemini Nano Banana 3\s*$", source)
+            or "Paid Tier, per 1M tokens in USD" not in table):
+        raise ValueError("gemini: unexpected Nano Banana model or currency")
+    inputs = re.findall(r"\* Input price\s+\* Not available\s+\* \$([\d.]+) \(text/image/video\)", table)
+    outputs = re.findall(r"\$([\d.]+) \(images\)", table)
+    if len(inputs) != 1 or len(outputs) != 1:
+        raise ValueError("gemini: missing or ambiguous Nano Banana rates")
+    prompt, image = Decimal(inputs[0]), Decimal(outputs[0])
+    for size, tokens in (("1K", 1120), ("2K", 1680)):
+        rates = re.findall(rf"\$([\d.]+) per {size} image\b", table)
+        if len(rates) != 1 or Decimal(rates[0]) * 1_000_000 != image * tokens:
+            raise ValueError(f"gemini: Nano Banana {size} tariff disagrees with image meter")
+    if any(p <= 0 or p * 1_000_000 != int(p * 1_000_000) for p in (prompt, image)):
+        raise ValueError("gemini: invalid Nano Banana rates")
+    return ModelPrice(prompt_micro_per_m=int(prompt * 1_000_000), completion_micro_per_m=int(image * 1_000_000))
+
+
+def _decision_price(source: str) -> ModelPrice:
     cells = [[line.strip()[2:] for line in block.splitlines() if line.strip().startswith("* ")]
-             for block in re.split(r"(?m)^\s*---\s*$", section[1])]
+             for block in re.split(r"(?m)^\s*---\s*$", _standard_table(source))]
     if cells[0] != ["Feature", "Free Tier", "Paid Tier, per 1M tokens in USD"]:
         raise ValueError("gemini: unknown Decisions tariff units")
     inputs = [r[2] for r in cells if len(r) == 3 and r[0] == "Input price (text, image, video, audio, PDF)"]
@@ -354,6 +381,8 @@ def fetch() -> ProviderPricingResult:
     }
     if DECISION_ID in live_rows:
         result.prices[DECISION_ID] = _decision_price(fetch_html(DECISION_PRICE_URL))
+    if NANO_ID in live_rows:
+        result.prices[NANO_ID] = _nano_price(fetch_html(NANO_PRICE_URL))
     unreviewed = sorted(mid for mid, row in live_rows.items() if row.get("routable_reason") == "unreviewed-decision-model")
     if unreviewed:
         result.notes.append("Decisions models awaiting native pricing and adapter review: " + ", ".join(unreviewed))
@@ -368,7 +397,7 @@ def fetch() -> ProviderPricingResult:
     if errors:
         raise RuntimeError("; ".join(errors))
     api_key = os.environ.get("GEMINI_API_KEY")
-    checked = models_requiring_canary(MANIFEST_PATH, result.prices) - {DECISION_ID}
+    checked = models_requiring_canary(MANIFEST_PATH, result.prices) - {DECISION_ID, NANO_ID}
     healthy = {
         model_id
         for model_id in checked
@@ -431,6 +460,14 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
             # Preserve human annotations and routable:false on known rows.
             row = dict(existing)
         row.update(discovered)
+        if model_id == NANO_ID:
+            # Like the other Gemini image models this is token-priced, not fixed.
+            row.update(model_type="chat", features=["image-generation"], endpoints=["images"],
+                       input_modalities=["text"], output_modalities=["image"])
+            if (existing is None or existing.get("endpoints") != ["images"]
+                    or existing.get("routable") is False or model_id not in result.prices
+                    or row.get("upstream_id") != NANO_ID.removeprefix("google/")):
+                row.update(routable=False, routable_reason="image-native-probe-required")
         if model_id == DECISION_ID:
             # A chat canary is not a Decisions qualification. New or held
             # entries need their own native release evidence before activation.

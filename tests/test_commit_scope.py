@@ -1049,6 +1049,27 @@ def test_the_jobs_command_prints_the_selected_tests(monkeypatch, capsys, suite: 
     assert "post-cutover test: tests/test_b.py" in out.err
 
 
+def test_a_draft_run_never_succeeds() -> None:
+    skipped = {job: {"result": "skipped"} for job in PATH_SCOPED_JOBS}
+    outputs = dict.fromkeys(PATH_FLAGS, "false")
+    run = {"scope": {"result": "success", "outputs": outputs}, **skipped}
+    assert summarize(run, "false") == []
+    run["scope"]["outputs"] = outputs | {"draft": "true"}
+    assert summarize(run, "false") == [
+        "draft: the path-scoped jobs run when the pull request is marked ready for review"]
+    run["scope"]["outputs"] = outputs | {"draft": "false"}
+    assert summarize(run, "false") == []
+
+
+def test_the_jobs_command_runs_nothing_for_a_draft(monkeypatch, capsys) -> None:
+    monkeypatch.setattr("sys.stdin", io.StringIO("ignored\n"))
+    assert main(["jobs", "--none"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out == [*(f"{flag}=false" for flag in PATH_FLAGS), "post_cutover_tests="]
+    with pytest.raises(SystemExit):
+        main(["jobs", "--none", "--full"])
+
+
 def test_tests_reaching_against_this_repository() -> None:
     from scripts.ci.commit_scope import test_files, tests_reaching
 
