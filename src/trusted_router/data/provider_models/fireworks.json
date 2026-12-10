@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for the Fireworks AI serverless models enabled on the TrustedRouter Fireworks account. Verified against https://api.fireworks.ai/inference/v1/models, Fireworks' first-party pricing page, and direct chat completions. Kimi K3 is a verified launch route served before the account model-list feed caught up. Fireworks uses full accounts/fireworks/models/... upstream IDs, so the enclave preserves upstream_id verbatim for this provider.",
   "provider": "fireworks",
   "source": "https://api.fireworks.ai/inference/v1/models",
-  "generated_at": "2026-12-10T05:29:29Z",
+  "generated_at": "2026-12-10T07:04:51Z",
   "model_count": 33,
   "models": [
     {
@@ -832,7 +832,8 @@
       ],
       "input_token_price_per_m": 700000,
       "output_token_price_per_m": 2200000,
-      "cached_input_token_price_per_m": 130000
+      "cached_input_token_price_per_m": 130000,
+      "missing_since": "2026-12-10"
     },
     {
       "display_name": "DeepSeek V4.1 Flash 1017 Ultra-fast on Fireworks",
