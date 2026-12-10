@@ -30,7 +30,7 @@ reply = client.chat.completions.create(
 </section>
 <section class="compare-matrix" aria-label="Azure OpenAI vs TrustedRouter">
   <div class="matrix-row matrix-head"><span></span><strong>Azure OpenAI</strong><strong>TrustedRouter</strong></div>
-  <div class="matrix-row"><span>Privacy model</span><span>Contractual commitments backed by Microsoft's compliance program</span><span>Hardware attestation bound to the live TLS session; open-source gateway, published image digest</span></div>
+  <div class="matrix-row"><span>Privacy model</span><span>Contractual commitments backed by Microsoft's compliance program</span><span>Hardware attestation bound to the live TLS session; source-available gateway, published image digest</span></div>
   <div class="matrix-row"><span>Model catalog</span><span>OpenAI models, tightly integrated with Azure services</span><span>{{ public_catalog_claim() }} across 100+ providers: Claude, GPT, Gemini, DeepSeek, Kimi, Qwen, GLM, more</span></div>
   <div class="matrix-row"><span>Capacity</span><span>Reserved capacity if approved; quotas set per region and deployment</span><span>Automatic provider fallback; requests roll over when a provider goes down</span></div>
   <div class="matrix-row"><span>Model lifecycle</span><span>Models retire on Microsoft's schedule; migrations are your work</span><span>Multi-provider routes; no single vendor decides what stays available</span></div>

@@ -477,7 +477,7 @@ test("Charter design remains shared and responsive across public surfaces", asyn
   }
 });
 
-test("homepage exposes confidentiality, free-start, migration and open-source claims", async ({ page }) => {
+test("homepage exposes confidentiality, free-start, migration and SDK links", async ({ page }) => {
   await page.goto("/");
 
   await expect(page.locator("#top .hero .sub")).toContainText("confidentially");

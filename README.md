@@ -123,11 +123,11 @@ and measurements from [the trust site](https://trust.trustedrouter.com/).
 | OpenRouter, hosted providers | "We don't log." A policy you can't check. |
 | Portkey, Cloudflare AI Gateway | Log everything for observability. |
 | LiteLLM | Self-host, but the running proxy is unverified. |
-| **TrustedRouter** | **Open source + hardware attestation. Verify the code path; it logs nothing.** |
+| **TrustedRouter** | **Source-available (BUSL-1.1) + hardware attestation. Verify the code path; it logs nothing.** |
 
 Honest scope: attestation proves the running binary is the published binary on
 hardware you can challenge with a nonce. It does not defeat a nation-state with
-physical host access, and it does not prove the open-source binary is bug-free.
+physical host access, and it does not prove the published binary is bug-free.
 The trust anchor is Google Confidential Computing's hardware-backed attestation
 chain. Upstream providers handle prompts per
 their own policies — each provider's posture is published on the model pages.
@@ -354,7 +354,7 @@ remains available.
   Recognized OpenRouter controls that are not implemented return a stable
   `501 not_supported_in_alpha`; they are never accepted as router no-ops.
 - Billing: prepaid credits and BYOK first; no subscription is required.
-- Trust: hosted open source, with the running API's source commit, image
+- Trust: source-available (BUSL-1.1), with the running API's source commit, image
   reference, image digest, and attestation policy published at
   `trust.trustedrouter.com`.
 - Signup: email signup creates a one-time management key for the workspace.
