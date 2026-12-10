@@ -57,7 +57,9 @@
             <h3>{{ offer.display_name }} <code class="mono">{{ offer.model }}</code></h3>
             <span class="pill">{{ offer.grade_label }} grade</span>
           </div>
-          {% if offer.status == 'live' %}
+          {% if offer.outside_grade %}
+          <span class="pill warn">On, not selling: model left this grade</span>
+          {% elif offer.status == 'live' %}
           <span class="pill good">On</span>
           {% elif offer.paused_for_errors %}
           <span class="pill warn">Off: stopped after errors</span>

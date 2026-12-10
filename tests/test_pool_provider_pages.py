@@ -466,6 +466,49 @@ def test_c8_paused_offer_turn_on_replacement_and_index_unavailable(
     assert soup.find("form", attrs={"action": "/provider/chutes/offers"}) is None
 
 
+
+def test_live_offer_whose_model_left_the_grade_says_it_is_not_selling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The grades follow the index daily: a live offer's model can leave its grade.
+    # The book stops matching it (AuctionBook offerable_now), so the portal must not
+    # show it as a plain "On"; it stays live and can still be paused or withdrawn.
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    user, _session, ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="admin")
+    for offer_id, model in (("off-left", "moonshotai/kimi-k3"), ("off-in", "z-ai/glm-5.2")):
+        fake.book.place_offer(
+            offer_id=offer_id,
+            grade="professional",
+            owner=ws.id,
+            provider="chutes",
+            model=model,
+            limit_bps=8_500,
+            max_concurrency=5,
+        )
+        fake.book.resume_offer(offer_id)
+    monkeypatch.setattr(
+        offerable,
+        "offerable_pairs",
+        lambda: (OfferablePair("professional", "chutes", "z-ai/glm-5.2"),),
+    )
+
+    resp = client.get("/provider/chutes/offers")
+    assert resp.status_code == 200
+    soup = _assert_no_inline_script_style_or_handlers(resp.text)
+    by_id = {
+        article.find("form", action=lambda a: bool(a) and a.endswith("/withdraw"))["action"].split("/")[-2]: article
+        for article in soup.select("main article.panel")
+    }
+    left = by_id["off-left"].get_text(" ", strip=True)
+    assert "On, not selling: model left this grade" in left
+    assert "so this offer gets no work" in left
+    assert by_id["off-left"].find("form", attrs={"action": "/provider/chutes/offers/off-left/pause"}) is not None
+    kept = by_id["off-in"].get_text(" ", strip=True)
+    assert "not selling" not in kept and "gets no work" not in kept
+
 def _offers_without_neurometric(monkeypatch: pytest.MonkeyPatch) -> None:
     # A live catalog refresh can restore Neurometric's open-grade routes.
     # Exercise the empty seller state independently of that availability.

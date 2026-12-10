@@ -353,6 +353,12 @@ def _offer_view(
         offer.status is OfferStatus.PAUSED
         and offer.paused_for == OFFER_PAUSED_FOR_ERRORS
     )
+    # The grades follow the index every day, so a live offer's model can leave
+    # its grade. The book then leaves the offer out of matching (AuctionBook
+    # offerable_now) but keeps it, and it sells again if the model returns.
+    outside_grade = offer.status is OfferStatus.LIVE and not pool_portal.can_be_offered(
+        settings, offer.grade, offer.provider, offer.model
+    )
     can_turn_on = False
     turn_on_blocked_reason: str | None = None
     if offer.status is OfferStatus.PAUSED:
@@ -375,6 +381,7 @@ def _offer_view(
         "display_name": display_name,
         "status": offer.status.value,
         "paused_for_errors": paused_for_errors,
+        "outside_grade": outside_grade,
         "limit_primary": limit_primary,
         "limit_secondary": limit_secondary,
         "limit_kind": limit_kind,
