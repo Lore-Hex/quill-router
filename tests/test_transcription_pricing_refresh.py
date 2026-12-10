@@ -25,6 +25,17 @@ def sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             pages[spec.pricing_source] = "gpt-transcribe Transcription audio duration Per minute Price $0.0045"
         elif spec.provider == "openai":
             pages[spec.pricing_source] = "Transcription Cost / minute $0.0065"
+        elif spec.provider == "fish-audio":
+            pages[spec.pricing_source] = """| `transcribe-2-pro` (recommended) | $0.16 / audio hour |
+| `transcribe-1-pro` | $0.36 / audio hour |
+Through December 31, 2026 (until January 1, 2027, 00:00 PT / 08:00 UTC), `transcribe-2-pro` is billed at a launch promotion price of $0.06 / audio hour. From then on, it is billed at the list price of $0.16 / audio hour."""
+        elif spec.provider == "grok":
+            pages[spec.pricing_source] = "| Speech to Text | $0.10 / hr (REST), $0.20 / hr (Streaming) |"
+        elif spec.provider == "meta":
+            pages[spec.pricing_source] = "<h3>Muse Voice Transcribe</h3><p>Audio is metered in whole seconds.</p><table><tr><th>Usage</th><th>Price</th></tr><tr><td>Audio processed</td><td>$0.18 per hour</td></tr></table>"
+        elif spec.provider == "google-ai-studio":
+            pages[spec.pricing_source] = """<h2>Gemini 3.5 Transcribe</h2><h3>Standard</h3><table><tr><th>Feature</th><th>Free Tier</th><th>Paid Tier, per 1M tokens in USD</th></tr>
+<tr><td>Input price</td><td>Free</td><td>$2.00 or $0.003/min* (audio)</td></tr><tr><td>Output price (including thinking tokens)</td><td>Free</td><td>$12.00 or $0.002/min* (text)</td></tr></table>"""
         elif spec.provider == "together":
             pages[spec.pricing_source] = "| NVIDIA | Speech-to-Text | Parakeet | nvidia/parakeet-tdt-0.6b-v3 | $0.0015 per audio min (standard), $0.0035 per audio min (realtime) |"
         elif spec.provider == "elevenlabs":
@@ -75,6 +86,32 @@ def sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 def url(model):
     return transcription.TRANSCRIPTION_MODELS[model].pricing_source
+
+
+def test_file_transcription_hourly_billing(sources):
+    for mid, rate in (("meta/muse-voice-transcribe-1.0", 180000), ("x-ai/grok-stt-2.0", 100000), ("fish-audio/transcribe-1-pro", 360000)):
+        spec = transcription.TRANSCRIPTION_MODELS[mid]
+        assert transcription.parse_price(mid, sources[1][url(mid)]) == rate
+        assert [spec.quote(ms) for ms in (1, 1000, 1001, 600000)] == [
+            (seconds * customer_fixed_price_microdollars(rate) + 3599) // 3600 for seconds in (1, 1, 2, 600)
+        ]
+        assert set(spec.pricing) == {"input_audio_hour"}
+    promo = transcription.TRANSCRIPTION_MODELS["fish-audio/transcribe-2-pro"]
+    assert promo.hourly_rate(datetime(2027, 1, 1, 7, 59, 59, tzinfo=UTC)) == 60000
+    assert promo.hourly_rate(datetime(2027, 1, 1, 8, tzinfo=UTC)) == 160000
+
+
+def test_wrong_or_duplicate_rest_rates_fail_closed(sources):
+    mid = "x-ai/grok-stt-2.0"
+    page = sources[1][url(mid)]
+    for changed in (page.replace("(REST)", "(Live)"), page + "\n" + page, page.replace("/ hr", "/ min")):
+        with pytest.raises(ValueError):
+            transcription.parse_price(mid, changed)
+    page = sources[1][url("google/gemini-3.5-transcribe")]
+    assert transcription.gemini_file_prices(page) == {"input": 2000000, "output": 12000000}
+    for changed in (page.replace("3.5 Transcribe", "3.5 Transcribe Live"), page.replace("per 1M", "per 1K"), page.replace("(audio)", "(text)")):
+        with pytest.raises(ValueError):
+            transcription.gemini_file_prices(changed)
 
 
 def test_gpt_transcribe_seconds_and_exact_native_tariff(sources):
