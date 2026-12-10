@@ -222,6 +222,8 @@ ALIBABA_OCTOBER_2026_RETIREMENT_AT = datetime(2026, 10, 9, 16, 0, tzinfo=UTC)
 AZURE_COMMAND_A_PLUS_RETIREMENT_AT = datetime(2026, 10, 16, 0, 0, tzinfo=UTC)
 # Foundry's Cohere-command-a: 15 Feb 2027 (date only, so 00:00 UTC).
 AZURE_COMMAND_A_RETIREMENT_AT = datetime(2027, 2, 15, 0, 0, tzinfo=UTC)
+# Nebius Token Factory Serverless: 21 Dec 2026 (date only, so 00:00 UTC).
+NEBIUS_DECEMBER_21_RETIREMENT_AT = datetime(2026, 12, 21, 0, 0, tzinfo=UTC)
 WANDB_OCTOBER_2026_RETIREMENT_AT = datetime(2026, 10, 5, 0, 0, tzinfo=UTC)
 NSCALE_NOVEMBER_2026_RETIREMENT_AT = datetime(2026, 11, 2, 0, 0, tzinfo=UTC)
 # https://docs.nscale.com/docs/ai-services/models (read 2026-11-16): "These
@@ -722,6 +724,30 @@ _RETIREMENTS = (
         model_ids=frozenset({"cohere/command-a"}),
         upstream_ids=frozenset({"Cohere-command-a", "cohere-command-a"}),
         effective_at=AZURE_COMMAND_A_RETIREMENT_AT,
+    ),
+    # Nebius's December 10 notice retires these Token Factory Serverless models
+    # on 21 December 2026 (date only, so 00:00 UTC). Dedicated endpoints are
+    # unaffected and other providers' routes stay. The notice names no
+    # per-model replacement. Its three Nemotron models have no Nebius route
+    # today (nemotron-3-super already retired on 9 November), so they need
+    # no entry.
+    _Retirement(
+        provider="nebius",
+        model_ids=frozenset({
+            "google/gemma-3-27b-it",
+            "NousResearch/Hermes-4-405B",
+            "zai-org/GLM-5.2",
+            "z-ai/glm-5.2",
+            "MiniMaxAI/MiniMax-M3",
+            "minimax/minimax-m3",
+        }),
+        upstream_ids=frozenset({
+            "google/gemma-3-27b-it",
+            "NousResearch/Hermes-4-405B",
+            "zai-org/GLM-5.2",
+            "MiniMaxAI/MiniMax-M3",
+        }),
+        effective_at=NEBIUS_DECEMBER_21_RETIREMENT_AT,
     ),
     # Account-scoped ARM model catalog, Microsoft-Decision-1 version 1,
     # deprecation.inference, verified 2026-10-12. Do not silently upgrade.
