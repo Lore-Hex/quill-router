@@ -302,6 +302,7 @@ SOLAR_DECISIONS = frozenset({"upstage/solar-decide", "upstage/solar-decide-flash
 KEV_DECISION = "jaredpalmer/kev-4b"
 KEV_NATIVE = "Kev-4B"
 SYSTEM_ONE_ROUTES = {
+    "microsoft/microsoft-decision-1.1": ("azure", "tr-decision-1-1"),
     **{mid: ("upstage", mid.removeprefix("upstage/")) for mid in SOLAR_DECISIONS},
     KEV_DECISION: ("siliconflow", KEV_NATIVE),
 }
@@ -379,7 +380,8 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
        for model in OPENAI_IMAGE_26},
     ("tencent", "tencent/hy-image-v3.5-preview"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     **{("alibaba", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
-       for model in ("qwen/qwen-image-3", "qwen/qwen-image-3-pro", "qwen/qwen-image-2.1-pro")},
+       for model in ("qwen/qwen-image-3", "qwen/qwen-image-3-pro", "qwen/qwen-image-2.1-pro", "qwen/qwen-image-2.1-turbo")},
+    ("google-ai-studio", "google/gemini-nano-banana-3"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     **{("deepinfra", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in DEEPINFRA_ADDITIONAL_AUDIO},
     **{route: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})

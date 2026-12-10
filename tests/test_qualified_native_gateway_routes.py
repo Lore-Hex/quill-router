@@ -18,6 +18,9 @@ from trusted_router.provider_contracts import provider_model_available_from_gate
     ("alibaba", "qwen/qwen-image-3"),
     ("alibaba", "qwen/qwen-image-3-pro"),
     ("alibaba", "qwen/qwen-image-2.1-pro"),
+    ("alibaba", "qwen/qwen-image-2.1-turbo"),
+    ("google-ai-studio", "google/gemini-nano-banana-3"),
+    ("azure", "microsoft/microsoft-decision-1.1"),
     ("deepinfra", "qwen/qwen3-reranker-0.6b"),
     ("elevenlabs", "elevenlabs/eleven-v4"),
     ("elevenlabs", "elevenlabs/eleven-v4-turbo"),
@@ -58,6 +61,8 @@ def test_exact_native_routes_require_a_qualified_gateway(monkeypatch, provider, 
     monkeypatch.delenv("TR_PRIMARY_REGION", raising=False)
     monkeypatch.setenv("TR_SERVING_REGION", region)
     origins = {
+        "google/gemini-nano-banana-3": "gemini-nano-banana-3",
+        "microsoft/microsoft-decision-1.1": "tr-decision-1-1",
         "tencent/hy-image-v3.5-preview": "hy-image-v3.5-preview",
         "nace-ai/drex-max": "nace-ai/drex-max",
         "nace-ai/drex-max-finance": "nace-ai/drex-max-finance",

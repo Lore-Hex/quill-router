@@ -118,9 +118,21 @@ def test_decision_discovery_does_not_need_chat_or_tools(monkeypatch: pytest.Monk
     assert manifest["context_length"] == 32768
 
 
-def test_decision_canary_wire_and_usage(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_decision_11_exact_input_meter_only():
+    mid = azure.DECISION_11_MODEL_ID
+    rows = _minimum_retail_rows(mid)
+    assert rows[0]["meterName"] == "Decision 1.1 Gl 1M Tokens"
+    assert azure.deployment_name("Microsoft-Decision-1.1") == "tr-decision-1-1"
+    assert azure.parse_retail_prices(rows, model_versions={mid: "1"}) == {mid: azure.ModelPrice(42_000, 0)}
+    assert mid not in azure.parse_retail_prices(_minimum_retail_rows(MODEL))
+    assert mid not in azure.parse_retail_prices(rows, model_versions={mid: "2"})
+
+
+@pytest.mark.parametrize("model_id", [MODEL, azure.DECISION_11_MODEL_ID])
+def test_decision_canary_wire_and_usage(monkeypatch: pytest.MonkeyPatch, model_id: str) -> None:
+    native = model_id.split("/")[1]
     result = {
-        "model": "microsoft-decision-1",
+        "model": native,
         "answers": {
             "refund": {"type": "noul", "noul": 0.9},
             "team": {"type": "choice", "choice": "billing", "probabilities": {"billing": 0.9, "engineering": 0.1}},
@@ -130,11 +142,14 @@ def test_decision_canary_wire_and_usage(monkeypatch: pytest.MonkeyPatch) -> None
     }
     def post(url, *, headers, request):
         assert url.endswith("/providers/microsoft/v1/systemone")
+        assert request["model"] == azure.DECISION_DEPLOYMENTS[model_id]
         assert headers == {"api-key": "test"}
         assert request["questions"]["refund"]["type"] == "noul"
         return result
     monkeypatch.setattr(sync, "_post_json", post)
-    sync.canary(_canary_candidate(MODEL), account_key="test")
+    sync.canary(_canary_candidate(model_id), account_key="test")
+    with pytest.raises(RuntimeError, match="decision canary"):
+        sync._validate_decision_canary(result, expected_model="microsoft-decision-1" if model_id != MODEL else "microsoft-decision-1.1")
     for usage in ({}, {"input_tokens": 0, "output_tokens": 3}, {"input_tokens": 93, "output_tokens": -1}):
         with pytest.raises(RuntimeError, match="decision canary"):
-            sync._validate_decision_canary({**result, "usage": usage})
+            sync._validate_decision_canary({**result, "usage": usage}, expected_model=native)
