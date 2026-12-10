@@ -715,7 +715,7 @@ def test_a_price_only_snapshot_waits_for_the_limit(decide) -> None:
 
 
 def test_a_mixed_snapshot_dispatches_at_once(decide) -> None:
-    mixed = history_file(event("endpoint_added", "z-ai/glm-5.3", endpoint="z-ai/glm-5.3@crusoe/prepaid"),
+    mixed = history_file(event("endpoint_added", "z-ai/glm-5.4", endpoint="z-ai/glm-5.4@crusoe/prepaid"),
                          event("pricing_schedule_changed", endpoint=None),
                          event("privacy_tier_changed", endpoint=None), HOLD)
     assert_dispatches(decide(fast_world([PRICES_FILE, mixed])), FAST)
