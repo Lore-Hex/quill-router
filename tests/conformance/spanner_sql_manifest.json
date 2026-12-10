@@ -5555,6 +5555,10 @@
       "fingerprint": "8e91bbc69c32d225385c205ec0842a7c5c9f02daf9c34680fd10dcc749696996",
       "reason": "ClickHouse analytics SQL, sent to the HTTP analytics client"
     },
+    "token_auction.schema_cli:_build_minute_tape_index:1": {
+      "fingerprint": "df66a19ed9fb6b18615ac9811d7739fe3dff3317680169f67595a4eb6596f8b7",
+      "reason": "PostgreSQL pg_index readiness check on the exchange database after the concurrent minute-tape index build. The PostgreSQL minute-history test checks the exact definition and repeat execution."
+    },
     "token_auction.service:_ensure_schema_exists:1": {
       "fingerprint": "899daa8ab35ee2c03533d48b695adfe6c80f04f7906a91e928e6d447eeb93272",
       "reason": "PostgreSQL catalog query for the exchange database's schema (positional binding / PostgreSQL backend), exercised by the token auction service tests against PostgreSQL."

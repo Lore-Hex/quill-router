@@ -21,6 +21,7 @@ EXPECTED_API_POOL_ROUTE_METHODS: frozenset[tuple[str, str]] = frozenset(
     {
         ("/pool/orders", "GET"),
         ("/v1/pool/orders", "GET"),
+        ("/v1/pool/prices", "GET"),
     }
 )
 
@@ -117,7 +118,7 @@ def _assert_sync_pool_handlers(
 
 @pytest.mark.parametrize("surface", ALL_SURFACES)
 def test_both_switches_off_mount_only_api_routes_on_control_surfaces(surface: str) -> None:
-    """With both switches off, mount only the two Pool orders API routes on control and combined surfaces."""
+    """With both switches off, only the orders and tape APIs mount, both on control surfaces."""
     app_off = _build_app(surface, auction_enabled=False, auction_docs_enabled=False)
     methods_off = route_methods(app_off)
     expected_api = (

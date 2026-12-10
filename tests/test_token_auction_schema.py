@@ -101,6 +101,7 @@ def test_each_partial_index_covers_only_the_rows_its_reader_asks_for() -> None:
         "auction_ledger_outbox_pending": "applied_at IS NULL",
         "auction_ledger_outbox_pending_by_order": "applied_at IS NULL",
         "auction_events_by_order": "order_id IS NOT NULL",
+        "auction_events_minute_tape": "kind = 'round_cleared' AND NOT (detail ? 'solo')",
         "auction_overload_pauses_unsent": "emailed_at IS NULL",
         "auction_events_offer_resumed": "kind = 'offer_resumed'",
     }
@@ -732,6 +733,7 @@ INDEXES = {
     "auction_ledger_outbox_by_order": (False, ["order_id", "outbox_id"]),
     "auction_ledger_outbox_pending_by_order": (False, ["order_id", "outbox_id"]),
     "auction_events_by_order": (False, ["order_id", "event_id"]),
+    "auction_events_minute_tape": (False, ["grade", "at DESC"]),
     "auction_overload_reports_by_offer": (False, ["offer_id", "resume_event_id", "reported_at"]),
     "auction_overload_pauses_unsent": (False, ["created_at"]),
     "auction_events_offer_resumed": (False, ["offer_id", "event_id"]),
