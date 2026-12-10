@@ -6,6 +6,11 @@ it, or someone withdraws it. Each time an offer that was live stops being
 live, ``report_offer_turned_off`` sends one Sentry error, after the change has
 committed. Every turn-off gets its own Sentry issue, so each one notifies.
 
+These errors have their own budget in ``sentry_config`` (named by the
+fingerprint's first element, ``OFFER_TURNED_OFF_FINGERPRINT``), so a burst of
+unrelated errors cannot silence them. An error Sentry does not accept is
+logged at WARNING; the change itself is always in ``auction_events``.
+
 Kept free of heavy imports so the order book can call it.
 """
 
@@ -20,6 +25,8 @@ if TYPE_CHECKING:
     from trusted_router.token_auction.book import Offer
 
 log = logging.getLogger("trusted_router.token_auction.alerts")
+
+OFFER_TURNED_OFF_FINGERPRINT = "pool-offer-turned-off"
 
 
 def offer_off_cause(offer: Offer) -> str:
@@ -38,17 +45,43 @@ def offer_off_cause(offer: Offer) -> str:
 def report_offer_turned_off(before: Offer, after: Offer) -> bool:
     """Send one Sentry error when ``before`` was live and ``after`` is not.
 
-    Call only after the change has committed. Returns True when an error was
-    sent. Never raises: a missing or failing Sentry must not undo or fail the
-    change, which has already happened.
+    Call only after the change has committed. Returns True only when Sentry
+    accepted the error. Never raises: a missing or failing Sentry, or a
+    failing log handler, must not fail the change, which has already happened.
     """
     if before.status is not OfferStatus.LIVE or after.status is OfferStatus.LIVE:
         return False
+    try:
+        return _send(after)
+    except Exception:  # noqa: BLE001 - alerting must never fail a committed change
+        try:
+            log.exception("pool.offer_turned_off capture failed offer_id=%s", after.offer_id)
+        except Exception:  # noqa: BLE001,S110 - nothing left to tell
+            pass
+        return False
+
+
+def _send(after: Offer) -> bool:
+    import sentry_sdk
+
     cause = offer_off_cause(after)
     message = f"Pool offer turned off: {after.provider} {after.model} ({after.grade}) is {cause}"
-    # INFO: the Sentry error below is the alert; this line is the record of it.
-    log.info(
-        "pool.offer_turned_off offer_id=%s provider=%s model=%s grade=%s status=%s paused_for=%s",
+    with sentry_sdk.new_scope() as scope:
+        # One issue per turn-off, so each one notifies; the operator-alert
+        # budget in sentry_config still bounds a burst.
+        scope.fingerprint = [
+            OFFER_TURNED_OFF_FINGERPRINT,
+            after.offer_id,
+            after.status.value,
+            after.updated_at.isoformat(),
+        ]
+        scope.set_tag("pool_offer_id", after.offer_id)
+        scope.set_tag("pool_provider", after.provider)
+        scope.set_tag("pool_grade", after.grade)
+        scope.set_tag("pool_offer_status", after.status.value)
+        scope.set_tag("pool_paused_for", after.paused_for or "none")
+        event_id = sentry_sdk.capture_message(message, level="error")
+    fields = (
         after.offer_id,
         after.provider,
         after.model,
@@ -56,25 +89,19 @@ def report_offer_turned_off(before: Offer, after: Offer) -> bool:
         after.status.value,
         after.paused_for,
     )
-    try:
-        import sentry_sdk
-
-        with sentry_sdk.new_scope() as scope:
-            # One issue per turn-off, so each one notifies; the floodgate in
-            # sentry_config still bounds a burst.
-            scope.fingerprint = [
-                "pool-offer-turned-off",
-                after.offer_id,
-                after.status.value,
-                after.updated_at.isoformat(),
-            ]
-            scope.set_tag("pool_offer_id", after.offer_id)
-            scope.set_tag("pool_provider", after.provider)
-            scope.set_tag("pool_grade", after.grade)
-            scope.set_tag("pool_offer_status", after.status.value)
-            scope.set_tag("pool_paused_for", after.paused_for or "none")
-            sentry_sdk.capture_message(message, level="error")
-    except Exception:  # noqa: BLE001 - alerting must never fail a committed change
-        log.exception("pool.offer_turned_off capture failed offer_id=%s", after.offer_id)
+    if event_id is None:
+        # Sentry is off here, or its budget dropped the error.
+        log.warning(
+            "pool.offer_turned_off not sent to Sentry offer_id=%s provider=%s model=%s "
+            "grade=%s status=%s paused_for=%s",
+            *fields,
+        )
         return False
+    # INFO: the Sentry error is the alert; this line is the record of it.
+    log.info(
+        "pool.offer_turned_off offer_id=%s provider=%s model=%s grade=%s status=%s "
+        "paused_for=%s sentry_event=%s",
+        *fields,
+        event_id,
+    )
     return True

@@ -207,6 +207,38 @@ _floodgate = _SentryFloodgate(SentryFloodgateConfig())
 # Logs and error events are separate Sentry products. A noisy log stream must
 # not consume the error budget before an actual exception can be reported.
 _log_floodgate = _SentryFloodgate(SentryFloodgateConfig())
+
+# Operator alerts our own code raises on purpose, named by the first element of
+# the explicit fingerprint the code sets (request data cannot set an event's
+# fingerprint). They get their own, smaller budget: a burst of unrelated errors
+# that spends the shared budget must not silence them, and they cannot spend
+# it either. Each alert's text is fixed by code, not by a caller.
+# Each name must match the constant its alert uses (a test checks).
+OPERATOR_ALERT_FINGERPRINTS = frozenset({"pool-offer-turned-off"})
+OPERATOR_ALERTS_PER_WINDOW = 30
+
+
+def _operator_alert_config(settings: Settings | None = None) -> SentryFloodgateConfig:
+    base = SentryFloodgateConfig() if settings is None else _floodgate_config(settings)
+    return SentryFloodgateConfig(
+        enabled=base.enabled,
+        window_seconds=base.window_seconds,
+        max_events_per_fingerprint=base.max_events_per_fingerprint,
+        max_events_per_window=OPERATOR_ALERTS_PER_WINDOW,
+        max_fingerprints=base.max_fingerprints,
+    )
+
+
+_alert_floodgate = _SentryFloodgate(_operator_alert_config())
+
+
+def _is_operator_alert(event: dict[str, Any]) -> bool:
+    fingerprint = event.get("fingerprint")
+    return (
+        isinstance(fingerprint, list)
+        and bool(fingerprint)
+        and fingerprint[0] in OPERATOR_ALERT_FINGERPRINTS
+    )
 # Recovered provider failovers and gateway contract rejections (expected
 # customer 4xx/501) are deliberately NOT Sentry events. They go to structured
 # logs only; see routes/internal/gateway.py::_report_route_fallbacks and
@@ -307,7 +339,8 @@ def before_send(event: dict[str, Any], hint: dict[str, Any] | None = None) -> di
     if isinstance(request, MutableMapping):
         request.pop("data", None)
         request.pop("cookies", None)
-    if not _floodgate.allow(event):
+    gate = _alert_floodgate if _is_operator_alert(event) else _floodgate
+    if not gate.allow(event):
         return None
     return event
 
@@ -490,9 +523,10 @@ def _safe_route_identity(event: Mapping[str, Any]) -> str:
 
 
 def configure_sentry_floodgate(settings: Settings) -> None:
-    global _floodgate, _log_floodgate
+    global _floodgate, _log_floodgate, _alert_floodgate
     _floodgate = _SentryFloodgate(_floodgate_config(settings))
     _log_floodgate = _SentryFloodgate(_floodgate_config(settings))
+    _alert_floodgate = _SentryFloodgate(_operator_alert_config(settings))
 
 
 def reset_sentry_floodgate_for_tests(
@@ -500,7 +534,8 @@ def reset_sentry_floodgate_for_tests(
     settings: Settings | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> None:
-    global _floodgate, _log_floodgate
+    global _floodgate, _log_floodgate, _alert_floodgate
+    _alert_floodgate = _SentryFloodgate(_operator_alert_config(settings), clock=clock)
     if settings is None:
         _floodgate = _SentryFloodgate(SentryFloodgateConfig(), clock=clock)
         _log_floodgate = _SentryFloodgate(SentryFloodgateConfig(), clock=clock)

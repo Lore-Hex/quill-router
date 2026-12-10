@@ -8,6 +8,7 @@ The first tests need no database. Database tests follow
 from __future__ import annotations
 
 import dataclasses
+import logging
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -17,8 +18,10 @@ from typing import Any
 import psycopg
 import pytest
 import sentry_sdk
+from sentry_sdk.transport import Transport
 
 from tests.test_token_auction_book import BookEnv, _create_env, _destroy_env
+from trusted_router import sentry_config
 from trusted_router.token_auction import alerts
 from trusted_router.token_auction.book import AuctionBook, Offer, RuleError
 from trusted_router.token_auction.lifecycle import OFFER_PAUSED_FOR_ERRORS, OfferStatus
@@ -163,6 +166,124 @@ def test_a_failing_sentry_never_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     sent = alerts.report_offer_turned_off(_offer(OfferStatus.LIVE), _offer(OfferStatus.PAUSED))
 
     assert sent is False
+
+
+def test_an_error_sentry_does_not_accept_is_not_counted_as_sent_and_is_logged(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(sentry_sdk, "capture_message", lambda *_a, **_k: None)
+
+    with caplog.at_level(logging.INFO, logger=alerts.log.name):
+        sent = alerts.report_offer_turned_off(_offer(OfferStatus.LIVE), _offer(OfferStatus.PAUSED))
+
+    assert sent is False
+    [record] = [r for r in caplog.records if r.name == alerts.log.name]
+    assert record.levelno == logging.WARNING
+    assert "not sent to Sentry offer_id=offer_abc" in record.getMessage()
+
+
+class _RaisingHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        raise RuntimeError("log sink down")
+
+
+@pytest.mark.parametrize("event_id", ["event-id", None])
+def test_a_failing_log_handler_never_raises(
+    monkeypatch: pytest.MonkeyPatch, event_id: str | None
+) -> None:
+    monkeypatch.setattr(sentry_sdk, "capture_message", lambda *_a, **_k: event_id)
+    handler = _RaisingHandler(level=logging.DEBUG)
+    monkeypatch.setattr(alerts.log, "level", logging.DEBUG)
+    alerts.log.addHandler(handler)
+    try:
+        sent = alerts.report_offer_turned_off(
+            _offer(OfferStatus.LIVE), _offer(OfferStatus.WITHDRAWN)
+        )
+    finally:
+        alerts.log.removeHandler(handler)
+
+    assert sent is False
+
+
+def test_the_alert_name_has_its_own_budget_in_sentry_config() -> None:
+    assert alerts.OFFER_TURNED_OFF_FINGERPRINT in sentry_config.OPERATOR_ALERT_FINGERPRINTS
+
+
+# --- Through the real Sentry SDK and before_send (no network) ----------------
+
+
+class _Transport(Transport):
+    def __init__(self) -> None:
+        super().__init__()
+        self.events: list[dict[str, Any]] = []
+
+    def capture_envelope(self, envelope: Any) -> None:
+        for item in envelope.items:
+            if item.type == "event":
+                self.events.append(item.payload.json)
+
+
+@pytest.fixture()
+def real_sentry() -> Iterator[_Transport]:
+    sentry_config.reset_sentry_floodgate_for_tests()
+    transport = _Transport()
+    sentry_sdk.init(
+        dsn="https://public@sentry.invalid/1",
+        transport=transport,
+        default_integrations=False,
+        before_send=sentry_config.before_send,  # type: ignore[arg-type]
+    )
+    try:
+        yield transport
+    finally:
+        sentry_sdk.flush()
+        sentry_sdk.get_client().close()
+        sentry_sdk.init()  # a disabled client for the rest of the session
+        sentry_config.reset_sentry_floodgate_for_tests()
+
+
+def _turn_off(n: int) -> bool:
+    after = _offer(
+        OfferStatus.PAUSED,
+        offer_id=f"offer_{n}",
+        updated_at=datetime(2026, 12, 10, 17, 4, n % 60, tzinfo=UTC),
+    )
+    return alerts.report_offer_turned_off(_offer(OfferStatus.LIVE), after)
+
+
+def test_real_sdk_delivers_the_alert_after_other_errors_spent_the_shared_budget(
+    real_sentry: _Transport,
+) -> None:
+    accepted = [
+        sentry_sdk.capture_message(f"unrelated failure {n}", level="error") for n in range(60)
+    ]
+    assert sum(event_id is not None for event_id in accepted) == 50  # shared budget spent
+    assert sentry_sdk.capture_message("one more unrelated", level="error") is None
+
+    assert _turn_off(1) is True
+
+    sentry_sdk.flush()
+    [alert] = [e for e in real_sentry.events if e.get("fingerprint", [None])[0] == "pool-offer-turned-off"]
+    assert alert["level"] == "error"
+    assert alert["message"] == (
+        "Pool offer turned off: acme-gpu acme/model-1 (professional-open) is paused"
+    )
+    assert alert["tags"]["pool_offer_id"] == "offer_1"
+
+
+def test_real_sdk_alerts_have_a_bounded_budget_that_leaves_the_shared_one_alone(
+    real_sentry: _Transport,
+) -> None:
+    sent = [_turn_off(n) for n in range(sentry_config.OPERATOR_ALERTS_PER_WINDOW + 5)]
+
+    assert sent == [True] * sentry_config.OPERATOR_ALERTS_PER_WINDOW + [False] * 5
+    # The alerts spent none of the shared budget.
+    assert all(
+        sentry_sdk.capture_message(f"unrelated failure {n}", level="error") is not None
+        for n in range(50)
+    )
+    sentry_sdk.flush()
+    assert len(real_sentry.events) == sentry_config.OPERATOR_ALERTS_PER_WINDOW + 50
 
 
 # --- Through the order book (PostgreSQL) -------------------------------------
