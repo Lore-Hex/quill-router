@@ -72,7 +72,10 @@
         "frequency_penalty",
         "presence_penalty",
         "repetition_penalty",
-        "seed"
+        "seed",
+        "tool_choice",
+        "logprobs",
+        "top_logprobs"
       ],
       "routable": true,
       "input_token_price_per_m": 200000,
@@ -115,7 +118,11 @@
         "presence_penalty",
         "repetition_penalty",
         "logit_bias",
-        "response_format"
+        "response_format",
+        "tool_choice",
+        "logprobs",
+        "top_logprobs",
+        "include_reasoning"
       ],
       "routable": true,
       "input_token_price_per_m": 37000,
@@ -154,7 +161,11 @@
         "seed",
         "frequency_penalty",
         "presence_penalty",
-        "repetition_penalty"
+        "repetition_penalty",
+        "tool_choice",
+        "logprobs",
+        "top_logprobs",
+        "include_reasoning"
       ],
       "routable": true,
       "input_token_price_per_m": 18000,
@@ -167,7 +178,8 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "output_modalities": [
         "text"
@@ -194,7 +206,11 @@
         "frequency_penalty",
         "presence_penalty",
         "repetition_penalty",
-        "seed"
+        "seed",
+        "tool_choice",
+        "logprobs",
+        "top_logprobs",
+        "include_reasoning"
       ],
       "routable": true,
       "input_token_price_per_m": 100000,
@@ -207,7 +223,8 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "output_modalities": [
         "text"
@@ -234,7 +251,12 @@
         "frequency_penalty",
         "presence_penalty",
         "repetition_penalty",
-        "seed"
+        "seed",
+        "tool_choice",
+        "logprobs",
+        "top_logprobs",
+        "include_reasoning",
+        "strict_tool_schemas"
       ],
       "routable": true,
       "input_token_price_per_m": 225000,
@@ -313,7 +335,12 @@
         "frequency_penalty",
         "presence_penalty",
         "stop",
-        "seed"
+        "seed",
+        "tool_choice",
+        "logprobs",
+        "top_logprobs",
+        "include_reasoning",
+        "strict_tool_schemas"
       ],
       "routable": true,
       "input_token_price_per_m": 190000,
@@ -367,7 +394,8 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "output_modalities": [
         "text"
@@ -394,7 +422,11 @@
         "frequency_penalty",
         "presence_penalty",
         "stop",
-        "seed"
+        "seed",
+        "tool_choice",
+        "logprobs",
+        "top_logprobs",
+        "include_reasoning"
       ],
       "routable": true,
       "input_token_price_per_m": 1750000,
@@ -433,7 +465,11 @@
         "frequency_penalty",
         "presence_penalty",
         "stop",
-        "seed"
+        "seed",
+        "tool_choice",
+        "logprobs",
+        "top_logprobs",
+        "include_reasoning"
       ],
       "routable": true,
       "input_token_price_per_m": 1000000,
@@ -446,7 +482,8 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "output_modalities": [
         "text"
@@ -473,7 +510,11 @@
         "frequency_penalty",
         "presence_penalty",
         "repetition_penalty",
-        "seed"
+        "seed",
+        "tool_choice",
+        "logprobs",
+        "top_logprobs",
+        "include_reasoning"
       ],
       "routable": true,
       "input_token_price_per_m": 60000,
@@ -482,7 +523,7 @@
     }
   ],
   "source": "https://api.akashml.com/v1/models",
-  "generated_at": "2026-12-10T12:28:59Z",
+  "generated_at": "2026-12-10T14:28:42Z",
   "price_scale": "microdollars_per_million",
   "model_count": 12
 }

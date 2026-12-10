@@ -4342,7 +4342,7 @@
       "context_length": 32768,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 650000,
       "output_token_price_per_m": 650000
     },
@@ -4365,7 +4365,7 @@
       "context_length": 8192,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 320000,
       "output_token_price_per_m": 1600000
     },
@@ -4411,7 +4411,7 @@
       "context_length": 8192,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 320000,
       "output_token_price_per_m": 1600000
     },
@@ -4434,7 +4434,7 @@
       "context_length": 32768,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable_reason": "provider-canary-failed",
       "input_token_price_per_m": 50000,
       "output_token_price_per_m": 150000
     },
@@ -4457,7 +4457,7 @@
       "context_length": 32768,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000
     },
@@ -4653,7 +4653,7 @@
       "context_length": 32768,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable_reason": "provider-canary-failed",
       "input_token_price_per_m": 200000,
       "output_token_price_per_m": 600000
     },
@@ -4988,7 +4988,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 12000000,
       "output_token_price_per_m": 20000000
     },
@@ -5285,7 +5285,7 @@
   ],
   "source": "https://api.featherless.ai/v1/models",
   "pricing_source": "https://featherless.ai/docs/request-pricing-and-credits",
-  "generated_at": "2026-12-10T12:28:59Z",
+  "generated_at": "2026-12-10T14:28:42Z",
   "price_scale": "microdollars_per_million",
   "model_count": 216
 }
