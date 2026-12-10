@@ -33,7 +33,7 @@ from trusted_router.storage_models import (
     User,
     Workspace,
 )
-from trusted_router.token_auction import lifecycle, plain_grade, pricing
+from trusted_router.token_auction import lifecycle, offerable, plain_grade, pricing
 from trusted_router.token_auction.book import (
     ConflictError,
     NotFoundError,
@@ -356,9 +356,13 @@ def _offer_view(
     # The grades follow the index every day, so a live offer's model can leave
     # its grade. The book then leaves the offer out of matching (AuctionBook
     # offerable_now) but keeps it, and it sells again if the model returns.
-    outside_grade = offer.status is OfferStatus.LIVE and not pool_portal.can_be_offered(
+    not_selling = offer.status is OfferStatus.LIVE and not pool_portal.can_be_offered(
         settings, offer.grade, offer.provider, offer.model
     )
+    # Why: the model left the grade, or it is still in the grade but this
+    # provider's route for it no longer qualifies (expired, retired, or not
+    # confidential enough for a plain grade).
+    left_grade = not_selling and not offerable.in_grade(offer.grade, offer.model)
     can_turn_on = False
     turn_on_blocked_reason: str | None = None
     if offer.status is OfferStatus.PAUSED:
@@ -381,7 +385,8 @@ def _offer_view(
         "display_name": display_name,
         "status": offer.status.value,
         "paused_for_errors": paused_for_errors,
-        "outside_grade": outside_grade,
+        "not_selling": not_selling,
+        "left_grade": left_grade,
         "limit_primary": limit_primary,
         "limit_secondary": limit_secondary,
         "limit_kind": limit_kind,

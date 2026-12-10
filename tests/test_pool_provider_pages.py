@@ -509,6 +509,37 @@ def test_live_offer_whose_model_left_the_grade_says_it_is_not_selling(
     kept = by_id["off-in"].get_text(" ", strip=True)
     assert "not selling" not in kept and "gets no work" not in kept
 
+
+def test_live_offer_still_in_its_grade_whose_route_stopped_qualifying_says_so(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The model is still a member of the grade, but this provider's route no
+    # longer qualifies: the portal must not claim the model left the grade.
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    user, _session, ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="admin")
+    fake.book.place_offer(
+        offer_id="off-route",
+        grade="advanced",
+        owner=ws.id,
+        provider="chutes",
+        model="moonshotai/kimi-k3",
+        limit_bps=8_500,
+        max_concurrency=5,
+    )
+    fake.book.resume_offer("off-route")
+    monkeypatch.setattr(offerable, "offerable_pairs", lambda: ())
+    assert offerable.in_grade("advanced", "moonshotai/kimi-k3")
+
+    resp = client.get("/provider/chutes/offers")
+    assert resp.status_code == 200
+    text = _assert_no_inline_script_style_or_handlers(resp.text).get_text(" ", strip=True)
+    assert "On, not selling" in text
+    assert "model left this grade" not in text
+    assert "route for it no longer qualifies" in text
+
 def _offers_without_neurometric(monkeypatch: pytest.MonkeyPatch) -> None:
     # A live catalog refresh can restore Neurometric's open-grade routes.
     # Exercise the empty seller state independently of that availability.
