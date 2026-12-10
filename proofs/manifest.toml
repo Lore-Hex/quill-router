@@ -3273,6 +3273,18 @@ new = '''
     /\ \E r \in sent : r[1] = "settle" /\ copy' = [copy EXCEPT ![h] = r[2], !["edge"] = "none"]
 '''
 
+# A terminal whose rows are written is told they are gone, a 404 that ends
+# the gateway's hold without the winner's facts.
+[[SettleAnswers.mutants]]
+name = "a-written-row-answers-gone"
+violates = "GoneIsRecorded"
+old = '''
+    /\ told' = [told EXCEPT ![t] = row]
+'''
+new = '''
+    /\ told' = [told EXCEPT ![t] = "gone"]
+'''
+
 # Retention deletes the rows of a request nobody has recorded: a call
 # finds them gone, and the gateway, told 404, drops a terminal that was
 # never recorded.

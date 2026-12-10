@@ -149,8 +149,9 @@
 (*   PassesALiveTicket. The edge hands Python a request only while the wire *)
 (*   takes its ticket, parked or not.                                       *)
 (*                                                                          *)
-(*   GoneIsRecorded. A terminal whose hold a 404 ended had its request      *)
-(*   recorded first: the rows were written before retention deleted them.   *)
+(*   GoneIsRecorded. A terminal is told its rows are gone, a 404 that ends  *)
+(*   the gateway's hold, only once retention deleted them, and they were    *)
+(*   written first: a written row answers from the row, never with a 404.   *)
 (*                                                                          *)
 (*   AnsweredAtLast. At last the gateway holds nothing, every terminal it   *)
 (*   sent answered.                                                         *)
@@ -636,7 +637,7 @@ HeldUntilAnswered ==
     \A t \in Terminals :
         (\E c \in Carries(t) : << t, c >> \in sent) /\ ~held[t] => told[t] # "none"
 
-GoneIsRecorded == \A t \in Terminals : told[t] = "gone" => row # "open"
+GoneIsRecorded == \A t \in Terminals : told[t] = "gone" => gone /\ row # "open"
 
 RefusedIsNotAsked == wire = "refused" => \A h \in Handlers : ~Unasked(h)
 
