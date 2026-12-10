@@ -71,6 +71,7 @@ from psycopg import errors
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
+from trusted_router.token_auction.alerts import report_offer_turned_off
 from trusted_router.token_auction.clearing import Ask, Bid, Clearing, clear, clear_solo
 from trusted_router.token_auction.lifecycle import (
     BOOK_STATUSES,
@@ -1781,6 +1782,9 @@ class AuctionBook:
         proceeds as usual. If it raises, the transaction rolls back and the
         exception propagates. Whatever the callback writes through the connection
         commits or rolls back with the pause.
+
+        When a live offer becomes paused, one Sentry error is sent after the
+        pause commits (``alerts.report_offer_turned_off``).
         """
         _require_identifier(offer_id, "offer_id")
         _require_free_text(paused_for, "paused_for")
@@ -1838,10 +1842,16 @@ class AuctionBook:
                 offer_id=offer_id,
                 detail={"paused_for": paused_for},
             )
-            return _offer_from_row(row)
+            paused = _offer_from_row(row)
+        report_offer_turned_off(offer, paused)
+        return paused
 
     def suspend_offer(self, offer_id: str) -> Offer:
-        """Suspend an offer by exchange decision."""
+        """Suspend an offer by exchange decision.
+
+        When a live offer is suspended, one Sentry error is sent after the
+        suspension commits (``alerts.report_offer_turned_off``).
+        """
         _require_identifier(offer_id, "offer_id")
         with self._pool.connection() as conn, conn.transaction():
             offer = _lock_offer(conn, offer_id)
@@ -1862,7 +1872,9 @@ class AuctionBook:
             ).fetchone()
             assert row is not None
             _append_event(conn, kind="offer_suspended", grade=offer.grade, offer_id=offer_id)
-            return _offer_from_row(row)
+            suspended = _offer_from_row(row)
+        report_offer_turned_off(offer, suspended)
+        return suspended
 
     def lift_offer_suspension(self, offer_id: str) -> Offer:
         """Lift an exchange suspension, returning the offer to paused."""
@@ -1894,7 +1906,11 @@ class AuctionBook:
             return _offer_from_row(row)
 
     def withdraw_offer(self, offer_id: str) -> Offer:
-        """Permanently withdraw an offer; its row stays for existing grants."""
+        """Permanently withdraw an offer; its row stays for existing grants.
+
+        When a live offer is withdrawn, one Sentry error is sent after the
+        withdrawal commits (``alerts.report_offer_turned_off``).
+        """
         _require_identifier(offer_id, "offer_id")
         with self._pool.connection() as conn, conn.transaction():
             offer = _lock_offer(conn, offer_id)
@@ -1913,7 +1929,9 @@ class AuctionBook:
             ).fetchone()
             assert row is not None
             _append_event(conn, kind="offer_withdrawn", grade=offer.grade, offer_id=offer_id)
-            return _offer_from_row(row)
+            withdrawn = _offer_from_row(row)
+        report_offer_turned_off(offer, withdrawn)
+        return withdrawn
 
     def change_offer_limit(
         self,
