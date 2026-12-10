@@ -1424,7 +1424,9 @@ for _transcription in TRANSCRIPTION_MODELS.values():
         + (("timestamp_granularities",) if "verbose_json" in _transcription.response_formats else ()),
         documentation=ModelDocumentation(
             description="File transcription, billed from reported audio input and text output tokens." if _transcription.token_billed else "File transcription, billed per request or audio duration, not text tokens.",
-            input_format="POST /v1/audio/transcriptions with multipart file or base64 input_audio, and model. PCM WAV or MP3, at most 7 MiB and ten minutes.",
+            input_format=("POST /v1/audio/transcriptions with multipart file or base64 input_audio, and model. "
+                          + ("Mono PCM WAV or MP3, at most 7 MiB and 59 seconds." if _transcription.provider == "google-cloud-speech"
+                             else "PCM WAV or MP3, at most 7 MiB and ten minutes.")),
             output_format="JSON text and usage; verbose_json adds supported timestamps." if "verbose_json" in _transcription.response_formats else "JSON text and usage. Timestamps are not supported.",
             example_input='{"model":"' + _transcription.id + '","input_audio":{"data":"<base64>","format":"wav"}}',
             example_output='{"text":"Hello","usage":{"seconds":1,"cost":0.01}}',

@@ -9,6 +9,20 @@ from scripts.pricing import transcription
 from trusted_router.media_discovery import media_discovery
 from trusted_router.pricing import customer_fixed_price_microdollars
 
+CHIRP_TARIFF = "<tr><td>Recognition (sku:3099-B70F-0949)</td><td>Standard</td><td>0 minute to 500,000 minute $0.016 / 1 minute, per 1 month / account 500,000 minute to 1,000,000 minute $0.01</td></tr>"
+
+
+def test_chirp_price_and_limits():
+    spec = transcription.TRANSCRIPTION_MODELS["google/chirp-3"]
+    assert spec.quote(2_440) == 844
+    assert spec.quote(59_000) > 0
+    with pytest.raises(ValueError):
+        spec.quote(59_001)
+    assert spec.pricing == {"input_audio_minute": "0.01688"}
+    for invalid in (CHIRP_TARIFF * 2, CHIRP_TARIFF.replace("Standard", "Batch"), CHIRP_TARIFF.replace(" / 1 minute", " / 1 hour")):
+        with pytest.raises(transcription.MissingTranscriptionTariff):
+            transcription.parse_price(spec.id, invalid)
+
 
 @pytest.fixture
 def sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -29,6 +43,8 @@ def sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             pages[spec.pricing_source] = """| `transcribe-2-pro` (recommended) | $0.16 / audio hour |
 | `transcribe-1-pro` | $0.36 / audio hour |
 Through December 31, 2026 (until January 1, 2027, 00:00 PT / 08:00 UTC), `transcribe-2-pro` is billed at a launch promotion price of $0.06 / audio hour. From then on, it is billed at the list price of $0.16 / audio hour."""
+        elif spec.provider == "google-cloud-speech":
+            pages[spec.pricing_source] = CHIRP_TARIFF
         elif spec.provider == "grok":
             pages[spec.pricing_source] = "| Speech to Text | $0.10 / hr (REST), $0.20 / hr (Streaming) |"
         elif spec.provider == "meta":

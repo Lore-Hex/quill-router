@@ -91,6 +91,7 @@ PROVIDER_BRANDS: dict[str, ProviderBrand] = {
     "krea": ProviderBrand("https://www.krea.ai/"),
     "elevenlabs": ProviderBrand("https://elevenlabs.io/"),
     "fish-audio": ProviderBrand("https://fish.audio/"),
+    "google-cloud-speech": ProviderBrand("https://cloud.google.com/speech-to-text"),
     "liquid": ProviderBrand("https://www.liquid.ai/"),
     "mancer": ProviderBrand("https://mancer.tech/"),
     "modal": ProviderBrand("https://modal.com/"),

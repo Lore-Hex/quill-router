@@ -40,6 +40,7 @@ The router does not silently switch these models or providers. BYOK, signed infe
 ## Formats and limits
 
 - MP3 and PCM16 WAV only. WAV must have one or two channels at 8 to 48 kHz.
+- `google/chirp-3` uses synchronous Google Cloud Speech-to-Text V2 in the US. It accepts mono WAV or MP3 up to 59 seconds, automatically detects language, and returns JSON. Its standard per-minute rate is billed by whole seconds; the provider meter must agree with the gateway. This route is not marked ZDR or confidential.
 - At most 7 MiB uploaded audio, ten minutes, and 24 MB decoded MP3 PCM. MP3 is decoded to canonical mono WAV inside the enclave, so billing duration and the audio received by the provider agree.
 - JSON or verbose JSON responses. `word` and `segment` timestamps require verbose JSON and provider support.
 - Tinfoil Voxtral Small and Privatemode Voxtral Mini support JSON only, without timestamps. Privatemode Whisper supports verbose JSON with segment timestamps.

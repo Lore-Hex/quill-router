@@ -44,6 +44,13 @@ def parse_token_prices(raw: str) -> dict[str, int]:
 
 
 def parse_price(model: str, raw: str, *, usd_eur_rate: Decimal | None = None) -> int:
+    if model == "google/chirp-3":
+        rows = [[c.get_text(" ", strip=True) for c in r.find_all("td")] for r in BeautifulSoup(raw, "html.parser").find_all("tr")]
+        matches = [r for r in rows if len(r) >= 3 and r[:2] == ["Recognition (sku:3099-B70F-0949)", "Standard"]]
+        rate = re.match(r"^0 minute to 500,000 minute \$(\d+(?:\.\d+)?) / 1 minute, per 1 month / account(?: |$)", matches[0][2]) if len(matches) == 1 else None
+        if rate is None:
+            raise MissingTranscriptionTariff("Missing or ambiguous Speech V2 standard recognition base rate")
+        return _micro(rate[1])
     if model in {"fish-audio/transcribe-1-pro", "fish-audio/transcribe-2-pro", "x-ai/grok-stt-2.0", "meta/muse-voice-transcribe-1.0"}:
         source = raw.replace(r"\$", "$")
         if model.startswith("fish-audio/"):

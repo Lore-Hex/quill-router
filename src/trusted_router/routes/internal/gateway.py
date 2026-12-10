@@ -1429,6 +1429,8 @@ def _authorize_gateway_sync_impl(
         expected_output = TRANSCRIPTION_MAX_OUTPUT_TOKENS if transcription_spec.token_billed else 1
         if body.estimated_input_tokens != expected_input or body.output_estimate != expected_output:
             raise api_error(400, "Transcription requires its full usage limits reserved", ErrorType.BAD_REQUEST)
+        if body.transcription_duration_ms > transcription_spec.max_duration_seconds * 1000:
+            raise api_error(400, "Audio exceeds the duration limit for this model", ErrorType.BAD_REQUEST)
         transcription_quote = transcription_spec.quote(body.transcription_duration_ms)
     elif body.transcription_duration_ms is not None:
         raise api_error(400, "Audio duration requires the transcription endpoint", ErrorType.BAD_REQUEST)

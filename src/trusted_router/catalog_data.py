@@ -1995,6 +1995,12 @@ PROVIDERS: dict[str, Provider] = {
     # posture are explicit, but they are not admitted to the chat gateway. Their
     # credentials either address an asynchronous media/deployment API or their
     # account does not expose exact billable token prices yet.
+    "google-cloud-speech": Provider(
+        slug="google-cloud-speech", name="Google Cloud Speech-to-Text", supports_chat=False,
+        supports_prepaid=True, supports_byok=False, provider_headquarters_country=PROVIDER_JURISDICTION_US,
+        provider_policy="Synchronous Speech-to-Text V2 in the US. No provider-side ZDR or attestation claim.",
+        provider_policy_url="https://cloud.google.com/speech-to-text/docs/data-logging",
+    ),
     "fish-audio": Provider(
         slug="fish-audio", name="Fish Audio", supports_chat=False, supports_prepaid=True, supports_byok=False,
         provider_policy="Native file transcription. Audio-specific retention commitments have not been verified.",
@@ -2709,6 +2715,7 @@ GATEWAY_PREPAID_PROVIDER_SLUGS = frozenset(
         "krea",
         "elevenlabs",
         "fish-audio",
+        "google-cloud-speech",
         "fal",
         "nvidia-nim",
         "jina",

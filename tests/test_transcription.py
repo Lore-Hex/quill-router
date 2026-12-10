@@ -55,6 +55,17 @@ def settle(auth: dict[str, Any], **changes: Any) -> dict[str, Any]:
     }
 
 
+def test_chirp_admission_is_us_speech_only():
+    from trusted_router.closed_weight_routes import authorized_closed_weight_providers
+    from trusted_router.provider_contracts import provider_model_available_from_gateway_region
+
+    assert authorized_closed_weight_providers("google/chirp-3") == {"google-cloud-speech"}
+    for region in ("us-central1", "us-east4", "us-west1"):
+        assert provider_model_available_from_gateway_region("google-cloud-speech", "google/chirp-3", region)
+    for region in ("europe-west4", "eu-west-1", "eastus2"):
+        assert not provider_model_available_from_gateway_region("google-cloud-speech", "google/chirp-3", region)
+
+
 def test_audio_quotes_are_not_text_tokens() -> None:
     assert TRANSCRIPTION_MODELS["openai/whisper-1"].quote(60_000) == 6330
     assert TRANSCRIPTION_MODELS["mistralai/voxtral-mini-2602"].quote(60_000) == 3165
@@ -86,6 +97,7 @@ def test_audio_frozen_quote_exactly_once(client: TestClient, transcription_key: 
     {"provider": {"only": ["tinfoil"]}},
     {"model": "openai/whisper-1", "provider": {"min_privacy": "confidential"}},
     {"model": "mistralai/voxtral-mini-2602", "provider": {"min_privacy": "confidential"}},
+    {"model": "google/chirp-3", "transcription_duration_ms": 59_001},
     {"estimated_input_tokens": 10}, {"transcription_duration_ms": 0},
     {"transcription_duration_ms": 600_001}, {"request_fingerprint": ""},
     {"transcription_duration_ms": True}, {"transcription_duration_ms": "1250"},

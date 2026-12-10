@@ -12,6 +12,7 @@
   "minute_prices": {
     "elevenlabs/scribe-v2": 3333,
     "elevenlabs/scribe-v2-medical": 3333,
+    "google/chirp-3": 16000,
     "mistralai/voxtral-mini-2602": 3000,
     "mistralai/voxtral-mini-3b-2507": 4570,
     "mistralai/voxtral-mini-transcribe-3": 3500,
