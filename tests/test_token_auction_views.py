@@ -19,6 +19,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any
 
 import psycopg
@@ -405,6 +406,7 @@ def test_public_surface_docstrings_and_no_row_locks_in_module() -> None:
         "order_fills",
         "list_grades",
         "latest_rounds",
+        "minute_history",
         "list_rounds",
         "daily_summary",
     }
@@ -793,6 +795,12 @@ def _all_view_call_cases(
             method="list_grades",
             call=lambda v: v.list_grades(),
             expected_indexes=("auction_grades",),
+        ),
+        _ViewCallCase(
+            label="minute_history",
+            method="minute_history",
+            call=lambda v: v.minute_history(grade, end=before_ts),
+            expected_indexes=("auction_events_minute_tape",),
         ),
         _ViewCallCase(
             label="latest_rounds",
@@ -2732,6 +2740,47 @@ def _run_traded_round(
     # Withdraw offer so future rounds in this grade do not match it again.
     book.withdraw_offer(offer_id)
     return res.round
+
+
+def test_minute_history_excludes_solo_other_books_and_outside_window(env: ViewsEnv) -> None:
+    from trusted_router.token_auction import schema_cli
+
+    end = datetime(2026, 12, 10, 12, tzinfo=UTC)
+    with env.pool.connection() as conn, conn.transaction():
+        for grade in ("advanced", "advanced-open"):
+            conn.execute("INSERT INTO auction_grades (grade) VALUES (%s)", [grade])
+        for grade, age_minutes, price, solo in (
+            ("advanced", 1441, 11, False), ("advanced", 1440, 12, False),
+            ("advanced", 4, None, False), ("advanced", 2, 6, True),
+            ("advanced", 1, 20, False), ("advanced", 0, 15, False),
+            ("advanced-open", 1, 1, False),
+        ):
+            at = end - timedelta(minutes=age_minutes)
+            vol = int(price is not None)
+            conn.execute(
+                """
+                WITH c AS (
+                  INSERT INTO auction_clears
+                    (grade, cleared_at, price, index_level, volume, demand_at_price, supply_at_price)
+                  VALUES (%s, %s, %s, 15, %s, %s, %s) RETURNING clear_id
+                )
+                INSERT INTO auction_events (kind, grade, at, clear_id, detail)
+                SELECT 'round_cleared', %s, %s, clear_id, %s::jsonb FROM c
+                """,
+                [grade, at, price, vol, vol, vol, grade, at, '{"solo":true}' if solo else '{}'],
+            )
+    rows = env.views.minute_history("advanced", end=end)
+    assert [(r.price, r.volume, r.index_level) for r in rows] == [(20, 1, 15), (None, 0, 15), (12, 1, 15)]
+    with env.pool.connection() as conn:
+        definition = conn.execute("SELECT pg_get_indexdef('auction_events_minute_tape'::regclass)").fetchone()
+        conn.execute("DROP INDEX auction_events_minute_tape")
+    with pytest.raises(ViewUnavailable):
+        env.views.minute_history("advanced", end=end)
+    for _ in range(2):
+        schema_cli._build_minute_tape_index(SimpleNamespace(book_pool=env.pool))
+    with env.pool.connection() as conn:
+        assert conn.execute("SELECT pg_get_indexdef('auction_events_minute_tape'::regclass)").fetchone() == definition
+    assert env.views.minute_history("advanced", end=end) == rows
 
 
 def test_list_grades_and_latest_rounds_and_list_rounds(env: ViewsEnv) -> None:

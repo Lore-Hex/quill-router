@@ -2276,7 +2276,8 @@ then spends up to about 20 seconds on pause emails that are still owed.
   an index added to `schema.sql` (such as `auction_orders_open_by_owner`,
   for a buyer's open orders, or `auction_orders_open_by_grade_price`, for
   the Pool Instant floor, or `auction_orders_instant_open`, for the Instant
-  orders a solo step matches together): someone has to apply it, by running
+  orders a solo step matches together, or `auction_events_minute_tape` for
+  the public minute-price history): someone has to apply it, by running
   the job again with step 4's command or by hand with the same definition.
   Running the job again is safe, but not free: it applies the whole file in
   one transaction, and a lock it takes on a table is held until that
