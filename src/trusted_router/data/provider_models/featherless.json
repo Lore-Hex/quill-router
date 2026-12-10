@@ -1822,7 +1822,8 @@
       "routable": false,
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
-      "output_token_price_per_m": 80000
+      "output_token_price_per_m": 80000,
+      "missing_since": "2026-12-10"
     },
     {
       "display_name": "deepseek-ai/DeepSeek-R1-Distill-Qwen-14B",
@@ -2067,7 +2068,8 @@
       "routable": false,
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
-      "output_token_price_per_m": 80000
+      "output_token_price_per_m": 80000,
+      "missing_since": "2026-12-10"
     },
     {
       "display_name": "Qwen/Qwen1.5-0.5B-Chat",
@@ -2650,7 +2652,8 @@
       "routable": false,
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
-      "output_token_price_per_m": 80000
+      "output_token_price_per_m": 80000,
+      "missing_since": "2026-12-10"
     },
     {
       "display_name": "Qwen/Qwen2.5-1.5B-Instruct",
@@ -3276,7 +3279,8 @@
       "routable": false,
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
-      "output_token_price_per_m": 80000
+      "output_token_price_per_m": 80000,
+      "missing_since": "2026-12-10"
     },
     {
       "display_name": "Qwen/Qwen2.5-Math-1.5B-Instruct",
@@ -3520,7 +3524,8 @@
       "routable": false,
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
-      "output_token_price_per_m": 80000
+      "output_token_price_per_m": 80000,
+      "missing_since": "2026-12-10"
     },
     {
       "display_name": "Qwen/Qwen3-0.6B-MLX-bf16",
@@ -3545,7 +3550,8 @@
       "routable": false,
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
-      "output_token_price_per_m": 80000
+      "output_token_price_per_m": 80000,
+      "missing_since": "2026-12-10"
     },
     {
       "display_name": "Qwen/Qwen3-1.7B",
@@ -3594,7 +3600,8 @@
       "routable": false,
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 320000,
-      "output_token_price_per_m": 1600000
+      "output_token_price_per_m": 1600000,
+      "missing_since": "2026-12-10"
     },
     {
       "display_name": "Qwen/Qwen3-1.7B-MLX-bf16",
@@ -3619,7 +3626,8 @@
       "routable": false,
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 320000,
-      "output_token_price_per_m": 1600000
+      "output_token_price_per_m": 1600000,
+      "missing_since": "2026-12-10"
     },
     {
       "display_name": "Qwen/Qwen3-14B",
@@ -3765,7 +3773,8 @@
       "routable": false,
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 400000,
-      "output_token_price_per_m": 800000
+      "output_token_price_per_m": 800000,
+      "missing_since": "2026-12-10"
     },
     {
       "display_name": "Qwen/Qwen3-4B-SafeRL",
@@ -3790,7 +3799,8 @@
       "routable": false,
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 400000,
-      "output_token_price_per_m": 800000
+      "output_token_price_per_m": 800000,
+      "missing_since": "2026-12-10"
     },
     {
       "display_name": "Qwen/Qwen3-8B",
@@ -3987,7 +3997,8 @@
       "routable": false,
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 400000,
-      "output_token_price_per_m": 800000
+      "output_token_price_per_m": 800000,
+      "missing_since": "2026-12-10"
     },
     {
       "display_name": "Qwen/Qwen4-35B-A3B",
@@ -4415,7 +4426,8 @@
       "routable": false,
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 320000,
-      "output_token_price_per_m": 1600000
+      "output_token_price_per_m": 1600000,
+      "missing_since": "2026-12-10"
     },
     {
       "display_name": "google/gemma-3-12b-it",
@@ -5290,7 +5302,7 @@
   ],
   "source": "https://api.featherless.ai/v1/models",
   "pricing_source": "https://featherless.ai/docs/request-pricing-and-credits",
-  "generated_at": "2026-12-10T03:28:24Z",
+  "generated_at": "2026-12-10T05:29:29Z",
   "price_scale": "microdollars_per_million",
   "model_count": 216
 }
