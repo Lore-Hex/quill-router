@@ -61,7 +61,8 @@
       "max_output_tokens": 128000,
       "supported_features": [
         "tools",
-        "structured_outputs"
+        "structured_outputs",
+        "json_mode"
       ],
       "supported_sampling_parameters": [
         "temperature",
@@ -100,7 +101,8 @@
         "tools",
         "tool_choice",
         "reasoning",
-        "structured_outputs"
+        "structured_outputs",
+        "json_mode"
       ],
       "supported_sampling_parameters": [
         "temperature",
@@ -141,7 +143,8 @@
       "supported_features": [
         "tools",
         "reasoning",
-        "structured_outputs"
+        "structured_outputs",
+        "json_mode"
       ],
       "supported_sampling_parameters": [
         "temperature",
@@ -180,7 +183,8 @@
       "supported_features": [
         "structured_outputs",
         "tools",
-        "reasoning"
+        "reasoning",
+        "json_mode"
       ],
       "supported_sampling_parameters": [
         "temperature",
@@ -219,7 +223,8 @@
       "supported_features": [
         "structured_outputs",
         "tools",
-        "reasoning"
+        "reasoning",
+        "json_mode"
       ],
       "supported_sampling_parameters": [
         "temperature",
@@ -297,7 +302,8 @@
       "supported_features": [
         "tools",
         "reasoning",
-        "structured_outputs"
+        "structured_outputs",
+        "json_mode"
       ],
       "supported_sampling_parameters": [
         "temperature",
@@ -377,7 +383,8 @@
       "supported_features": [
         "tools",
         "reasoning",
-        "structured_outputs"
+        "structured_outputs",
+        "json_mode"
       ],
       "supported_sampling_parameters": [
         "temperature",
@@ -415,7 +422,8 @@
       "supported_features": [
         "tools",
         "reasoning",
-        "structured_outputs"
+        "structured_outputs",
+        "json_mode"
       ],
       "supported_sampling_parameters": [
         "temperature",
@@ -454,7 +462,8 @@
       "supported_features": [
         "structured_outputs",
         "tools",
-        "reasoning"
+        "reasoning",
+        "json_mode"
       ],
       "supported_sampling_parameters": [
         "temperature",
@@ -473,7 +482,7 @@
     }
   ],
   "source": "https://api.akashml.com/v1/models",
-  "generated_at": "2026-12-10T10:49:45Z",
+  "generated_at": "2026-12-10T12:28:59Z",
   "price_scale": "microdollars_per_million",
   "model_count": 12
 }
