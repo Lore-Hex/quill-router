@@ -486,6 +486,9 @@ def render_nyte(
     if page == "manage":
         manage_version = hashlib.sha256((SOURCE / "manage.js").read_bytes()).hexdigest()[:12]
         extra_head += f'<meta name="referrer" content="no-referrer"><meta name="robots" content="noindex"><script src="/assets/nyte-v2/manage.js?v={manage_version}" defer></script>'
+    if page == "pool":
+        price_version = hashlib.sha256((SOURCE / "pool-prices.js").read_bytes() + (SOURCE / "pool-prices.css").read_bytes()).hexdigest()[:12]
+        extra_head += f'<link rel="stylesheet" href="/assets/nyte-v2/pool-prices.css?v={price_version}"><script src="/assets/nyte-v2/pool-prices.js?v={price_version}" defer></script>'
     if page == "badge":
         badge_version = hashlib.sha256((SOURCE / "badge-v3.js").read_bytes()).hexdigest()[:12]
         extra_head += f'<script src="/assets/nyte-v2/badge-v3.js?v={badge_version}" defer></script>'
@@ -644,6 +647,8 @@ def build_nyte(output: Path) -> None:
                     ignore=shutil.ignore_patterns("pelikan-v1", "ABCPelikan*.woff2"))
     # NYTE can publish its approved evidence renderer without changing other markets.
     shutil.copyfile(HERE / "live-evidence.js", assets / "live-evidence.js")
+    for name in ("pool-prices.js", "pool-prices.css"):
+        shutil.copyfile(SOURCE / name, assets / name)
     for name in ("not-found.css", "styles.css", "app.js", "fonts.css", "legacy-fonts.css", "providers.css", "cowork.css", "buy.css", "buy.js", "manage.js", "accelerator.css", "brand-v3.css", "home-v3.css", "api-v3.css", "cowork-v3.css", "buy-v3.css", "sell-v3.css", "badge-v3.css", "badge-v3.js", "maple-v3.css", "maple-v3.js"):
         shutil.copyfile(SOURCE / name, assets / name)
     for page, entry in PAGES.items():

@@ -31,7 +31,7 @@ from collections.abc import Iterator
 from collections.abc import Set as AbstractSet
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import psycopg
@@ -928,6 +928,33 @@ class AuctionViews:
             return tuple(_buyer_fill_from_row(row[1:]) for row in rows)
 
     # --- Public tape ---------------------------------------------------------
+
+    def minute_history(self, grade: str, *, end: datetime) -> tuple[TapeRound, ...]:
+        """Scheduled rounds in the 24 hours before an exclusive UTC minute boundary.
+
+        Never includes Instant pay-as-bid fills or identities of either party.
+        """
+        _require_identifier(grade, "grade")
+        end = _require_aware_datetime(end, "end").replace(second=0, microsecond=0)
+        with self._read_tx(repeatable_read=True) as conn:
+            # During a rolling schema update never fall back to scanning the audit log.
+            ready = conn.execute(
+                "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('auction_events_minute_tape')"
+            ).fetchone()
+            if not ready or not ready[0]:
+                raise ViewUnavailable("minute tape index is not available")
+            rows = conn.execute(
+                """
+                SELECT c.grade, c.cleared_at, c.index_level, c.price, c.volume,
+                       c.demand_at_price, c.supply_at_price
+                FROM auction_events e JOIN auction_clears c ON c.clear_id = e.clear_id AND c.grade = e.grade
+                WHERE e.grade = %s AND e.at >= %s AND e.at < %s
+                  AND e.kind = 'round_cleared' AND NOT (e.detail ? 'solo')
+                ORDER BY e.at DESC LIMIT 1440
+                """,
+                [grade, end - timedelta(days=1), end],
+            ).fetchall()
+            return tuple(_tape_round_from_row(row) for row in rows)
 
     def list_grades(self) -> tuple[TapeGrade, ...]:
         """Return every registered grade ordered by grade name ascending.

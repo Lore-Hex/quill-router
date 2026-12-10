@@ -840,11 +840,9 @@
       },
       "input_token_price_per_m": 24000,
       "output_token_price_per_m": 96000,
-      "cached_input_token_price_per_m": 8000,
-      "unserved_hold_count": 1,
-      "unserved_lifted_at": "2026-12-09T20:10:41Z"
+      "cached_input_token_price_per_m": 8000
     }
   ],
-  "generated_at": "2026-12-10T18:29:17Z",
+  "generated_at": "2026-12-10T20:29:19Z",
   "model_count": 15
 }

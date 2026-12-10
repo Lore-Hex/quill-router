@@ -1163,7 +1163,11 @@ provider enclave ◀──requests── batch worker ◀──claim── grant
   `trusted-router-public` runs as another account and cannot reach the
   exchange database. So the rounds worker, the round job and the schema step
   have to run as the control surface's account, and the public service
-  cannot read the tape from the exchange database. How the public tape reaches it is open.
+  cannot read the tape from the exchange database. The NYTE Pool page reads
+  the anonymous, cached `GET /v1/pool/prices?book=advanced` on the control
+  surface. No database access is granted to the static site or public service.
+  The 24-hour view excludes Instant and uses each round's recorded index;
+  no match means no price, and no index means no comparison.
 
 ## The gateway contract
 
@@ -1904,7 +1908,7 @@ gateway repository's design.
    buyer's order screen (`routes/console/pool.py`) and the page of
    instructions for agents (`/docs/pool`) (done; hidden until
    `TR_AUCTION_ENABLED` is true, the page until that or
-   `TR_AUCTION_DOCS_ENABLED` is). The public tape (not built).
+   `TR_AUCTION_DOCS_ENABLED` is). The minute clearing history is on NYTE's Pool page.
 5. Sealed batches, for every kind of batch.
 
 ## Open problems
