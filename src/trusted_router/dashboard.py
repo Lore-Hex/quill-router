@@ -191,6 +191,7 @@ from trusted_router.storage_models import BedrockGroupBuyPledge
 from trusted_router.token_auction import GRADE_INDEX_CODES
 from trusted_router.token_auction.pricing import price_at
 from trusted_router.transcription import TRANSCRIPTION_MODELS, transcription_metadata
+from trusted_router.transcription_prices import transcription_chart
 from trusted_router.web_fetch import FETCH_MODEL_ID, fetch_metadata, fetch_price_label
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
@@ -3921,7 +3922,8 @@ def public_page_html(
             else _green_tokens_context() if page_key == "green-tokens"
             else token_index_context() if page_key == "index"
             else company_signin_context(page_key) if page_key in COMPANY_SIGNIN_PAGES
-            else {"hero_price_bars": _popular_price_bars(test_mode=settings.environment == "test")}
+            else {"hero_price_bars": _popular_price_bars(test_mode=settings.environment == "test"),
+                  "asr_chart": transcription_chart()}
             if page_key == "pricing"
             else free_api if free_api is not None
             else None

@@ -200,6 +200,12 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
     assert routes.count(unserved_route) == int(routing_evidence)
     if routing_evidence:
         routes.remove(unserved_route)
+    price_feed = ["/pricing/transcription.json", ["GET", "HEAD"],
+                  "register_public_routes.<locals>.transcription_price_feed"]
+    public_prices = evidence_surface in {"combined", "public", "observer"}
+    assert routes.count(price_feed) == int(public_prices)
+    if public_prices:
+        routes.remove(price_feed)
     # Pin the provider-neutral verifier and its wallet-only aliases to the control
     # surface. Map the two moved wallet form handlers back to the frozen names.
     for prefix in ("", "/v1"):

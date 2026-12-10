@@ -557,6 +557,10 @@ def _model_list(shapes: Any) -> dict[str, Any]:
     return {"object": "list", "data": shapes}
 
 
+def public_model_shapes() -> tuple[dict[str, Any], ...]:
+    return _current_catalog_payload().shapes
+
+
 def public_video_models() -> dict[str, Any]:
     return {"data": [
         dedicated_video_row(row) for row in _current_catalog_payload().shapes
