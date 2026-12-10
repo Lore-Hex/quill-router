@@ -95,8 +95,8 @@ FROZEN_GATEWAY = _load_frozen()
 
 # Independent reference: the measured gateway's table, verbatim, not the
 # control-plane implementation. A catalog refresh may not extend this ceiling.
-_GATEWAY_TABLE = (FROZEN.parent / "confidential_routes_5c72a18e.go.txt").read_bytes()
-assert hashlib.sha256(_GATEWAY_TABLE).hexdigest() == "2f3afe4b99b1ab7d7da033d92175cdeaebfbfbf99e948b2a5dea72f836177783"
+_GATEWAY_TABLE = (FROZEN.parent / "confidential_routes_05833d33.go.txt").read_bytes()
+assert hashlib.sha256(_GATEWAY_TABLE).hexdigest() == "bdb3392de0ba06f55030f945c0e0f6580da848ec8d5963e2d1595a192a28879b"
 _PRIVATE_IDENTITIES = {
     (provider, model, upstream, usage)
     for provider, model, upstream, byok in re.findall(
@@ -392,8 +392,7 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
                     }
                 # Independent release contract, not the production allowlist:
                 # these native adapters are deployed and credentialed on GCP only.
-                if provider == "lyber" or (provider, model) in {
-                    ("doubleword", "moonshotai/kimi-k3.1-pro"),
+                if provider in {"lyber", "doubleword"} or (provider, model) in {
                     # Toolcall's native adapter was admitted only on GCP (#3082).
                     ("scaledown", "scaledown/toolcall"),
                     ("google-ai-studio", "google/gemini-decision-1"),
@@ -401,6 +400,8 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
                     ("cloudflare-workers-ai", "cloudflare/clairic"),
                     # Release c50fb9d5: these exact new identities are GCP-only.
                     ("tinfoil", "thinkingmachines/inkling-2-small"),
+                    # QCP #1092: Tinfoil's Qwen3 embedding identity, GCP fleet only.
+                    ("tinfoil", "qwen/qwen3-embedding-0.6b-tinfoil"),
                     ("mistral", "mistralai/codestral-embed"),
                     ("mistral", "mistralai/mistral-embed"),
                     ("mistral", "mistralai/voxtral-mini-tts-3"),
@@ -419,6 +420,9 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
                     ("alibaba", "qwen/qwen-image-3"),
                     ("alibaba", "qwen/qwen-image-3-pro"),
                     ("alibaba", "qwen/qwen-image-2.1-pro"),
+                    ("alibaba", "qwen/qwen-image-2.1-turbo"),
+                    ("google-ai-studio", "google/gemini-nano-banana-3"),
+                    ("azure", "microsoft/microsoft-decision-1.1"),
                     ("krea", "krea/krea-2-large"),
                     ("krea", "krea/krea-2-medium-turbo"),
                     ("recraft", "recraft/recraft-v4.1-flash-v2"),
@@ -643,10 +647,13 @@ def test_native_decision_origin_contract_is_byte_identical(
 
 
 @pytest.mark.parametrize("region,expected", [(None, 400), ("eu-west-1", 400), ("us-central1", 200)])
-def test_doubleword_zdr_requires_a_qualified_origin(monkeypatch, caplog, tmp_path, region, expected):
-    model = "moonshotai/kimi-k3.1-pro"
+@pytest.mark.parametrize("model,route", [
+    ("moonshotai/kimi-k3.1-pro", "chat.completions"), ("amazon/ergo", "chat.completions"),
+    ("deepseek/deepseek-v4-pro-0813", "chat.completions"), ("qwen/qwen3-embedding-8b", "embeddings"),
+])
+def test_doubleword_zdr_requires_a_qualified_origin(monkeypatch, caplog, tmp_path, region, expected, model, route):
     serve_committed_route(monkeypatch, tmp_path, f"{model}@doubleword/prepaid")
-    case = {"model": model, "route_type": "chat.completions", "region": region,
+    case = {"model": model, "route_type": route, "region": region,
             "provider": {"only": ["doubleword"], "allow_fallbacks": False, "usage": "credits",
                          "min_privacy": "zdr", "data_collection": "deny"}}
     assert _compare([case], "memory", monkeypatch, caplog) == {expected: 1}

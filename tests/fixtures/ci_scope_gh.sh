@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Offline gh double for ci.yml's scope step. Answers the API reads the step
 # makes (a comparison of two commits, a commit's ci.yml runs, the latest
-# successful runs, and a pull request's labels) from the scenario and the
+# successful runs, a pull request's labels and draft state) from the scenario and the
 # fixture's origin repository; fails closed on anything else.
 set -euo pipefail
 
@@ -62,6 +62,14 @@ case "${endpoint}" in
       exit 1
     fi
     jq -r '[(.labels // [])[] | {name: .}] | '"${filter}" "${scenario}"
+    ;;
+  repos/*/pulls/[0-9]*)
+    # The pull request as it is when the step runs; draft_error fails the read.
+    if [ "$(jq -r '.draft_error // false' "${scenario}")" = true ]; then
+      echo "HTTP 502: Bad Gateway" >&2
+      exit 1
+    fi
+    jq -r '{draft: (.draft // false)} | '"${filter}" "${scenario}"
     ;;
   repos/*/actions/workflows/ci.yml/runs\?head_sha=*)
     query=${endpoint##*\?}

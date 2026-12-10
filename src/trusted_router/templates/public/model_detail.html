@@ -438,7 +438,8 @@ print(response.choices[0].message.content)
 </section>
 
 {% if model.id == 'dealignai/deepseek-v4.1-flash-1017-uncensored' and model.providers|selectattr('slug', 'equalto', 'maple')|selectattr('confidential_available')|list %}
-<div class="md-section md-legacy">{% include "public/_maple_api.html" %}</div>
+<div class="md-section md-legacy">{% include "public/_maple_api.html" %}
+{% include "public/_app_security_guides.html" %}</div>
 {% endif %}
 
 {% include "public/_history_comparison_links.html" %}

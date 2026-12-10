@@ -19,6 +19,20 @@ def test_prompt_caching_docs_publish_usage_billing_and_privacy_contract(
     assert 'provider.min_privacy = "zdr"' in response.text
 
 
+def test_prompt_caching_docs_explain_usage_cache(client: TestClient) -> None:
+    response = client.get("/docs/prompt-caching")
+
+    assert response.status_code == 200
+    assert 'id="usage-cache"' in response.text
+    assert "<code>usage.cache</code>" in response.text
+    for field in ("status", "cached_tokens", "cache_write_tokens", "mode", "ttl_seconds", "ttl_source", "estimated_expires_at"):
+        assert f'"{field}"' in response.text
+    for value in ("hit_and_write", "explicit", "implicit"):
+        assert f"<code>{value}</code>" in response.text
+    assert "left out on routes that hide the serving provider" in response.text
+    assert "<code>cache_write_tokens</code> to <code>prompt_tokens_details</code>" in response.text
+
+
 def test_prompt_caching_docs_state_routing_and_retention_limits(client: TestClient) -> None:
     response = client.get("/docs/prompt-caching")
 

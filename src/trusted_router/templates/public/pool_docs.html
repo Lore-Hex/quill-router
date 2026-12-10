@@ -117,7 +117,7 @@ print(batch["results"])</code></pre>
             </tr>
             <tr>
               <td><code>pool.on_deadline</code></td>
-              <td><code>"spot"</code> or <code>"cancel"</code>. <code>on_deadline</code> defaults to "spot". Requests still open at the deadline then run at the ordinary price: each is sent to the router's ordinary alias for the grade (<code>trustedrouter/&lt;grade&gt;</code>, for example <code>trustedrouter/professional</code>), with confidential providers only unless <code>min_privacy</code> is "open", and is charged at the ordinary price of the model that runs it, which can be above your bid. With "cancel" the open requests are not run and not charged.</td>
+              <td><code>"spot"</code> or <code>"cancel"</code>. <code>on_deadline</code> defaults to "spot". Requests still open at the deadline then run at the ordinary price: each is sent to the router's ordinary alias for the grade (<code>trustedrouter/&lt;grade&gt;</code>, for example <code>trustedrouter/professional</code>), with confidential providers only unless <code>min_privacy</code> is "open", and is charged at the ordinary price of the model that runs it, which can be above your bid. With "cancel" the open requests are not run and not charged. A batch with <code>"finish_within": "instant"</code> must use "spot" and cannot use "cancel".</td>
             </tr>
             <tr>
               <td><code>pool.min_privacy</code></td>
@@ -132,10 +132,11 @@ print(batch["results"])</code></pre>
   <div class="panel" id="pool-instant">
     <div class="panel-head"><h2>Pool Instant</h2></div>
     <div class="panel-body">
-      <p>Send <code>"finish_within": "instant"</code> and your batch does not wait for the minute's auction. It is matched at once, alone, against the providers that have free capacity right now, cheapest first. No other buyer's order takes part.</p>
+      <p>Send <code>"finish_within": "instant"</code> and your batch does not wait for the minute's auction. It is matched at once against the providers that have free capacity right now, cheapest first, in a match of its own. A match also takes up other Instant batches open in the grade as it starts, up to 256 of them, and matches the batches it takes up one after another, the highest max price first and, at the same max price, the one placed first. No order waiting for the minute's auction takes part.</p>
       <ul class="check-list">
         <li><strong>You pay your own max price.</strong> Every request that is matched is charged at your <code>max_price</code>, not at a round's price. A buyer who waits with the others pays the round's one price, which is usually lower. Instant costs more because it does not wait.</li>
-        <li><strong>Nothing waits.</strong> What is not matched runs at once at the ordinary price, or is not run if you chose <code>"cancel"</code>. If the instant match cannot run at that moment, the batch is handled as an ordinary 60 second order.</li>
+        <li><strong>Your max price must clear the Instant floor.</strong> An Instant batch is matched only if your <code>max_price</code> is at least 10% above the cheapest offer, and at least 10% above the highest max price among the other buyers' orders waiting in the grade for the minute's auction, as the match reads them. Other Instant batches are not counted. It reads the waiting orders once, as your batch is matched: an order funded after that read is not counted, and neither is one past its deadline by then, even if a minute auction already under way can still match it. Below the floor nothing is matched, and everything in the batch not yet matched runs at once at the ordinary price.</li>
+        <li><strong>Nothing waits.</strong> What is not matched runs at once at the ordinary price, so an Instant batch must use <code>"on_deadline": "spot"</code> (the default) and cannot use "cancel". If the instant match cannot run at that moment, the batch is handled as an ordinary 60 second order, which the match of the next Instant batch in the grade can still take up.</li>
         <li><strong>Everything else is the same.</strong> The hold, the batch id, polling, results, and <code>min_privacy</code> work as for any Pool batch.</li>
       </ul>
     </div>

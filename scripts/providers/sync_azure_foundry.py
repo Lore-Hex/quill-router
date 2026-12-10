@@ -36,7 +36,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.pricing.providers.azure import (  # noqa: E402, I001
-    DECISION_MODEL_ID,
+    DECISION_DEPLOYMENTS,
     DISCOVERY_URL,
     MANIFEST_PATH,
     URL as PRICING_URL,
@@ -310,7 +310,7 @@ def select_deployment_candidates(
             or not (
                 str(capabilities.get("chatCompletion", "")).lower() == "true"
                 or (
-                    canonical_model_id(str(model.get("name", ""))) == DECISION_MODEL_ID
+                    canonical_model_id(str(model.get("name", ""))) in DECISION_DEPLOYMENTS
                     and str(capabilities.get("decision", "")).lower() == "true"
                 )
             )
@@ -830,6 +830,9 @@ def _text_canary(candidate: DeploymentCandidate, *, account_key: str) -> None:
 
 
 def _decision_canary(candidate: DeploymentCandidate, *, account_key: str) -> None:
+    if (DECISION_DEPLOYMENTS.get(candidate.canonical_id) != candidate.deployment_name
+            or canonical_model_id(candidate.native_name) != candidate.canonical_id):
+        raise RuntimeError("Azure decision deployment identity mismatch")
     payload = _post_json(
         f"{DECISION_BASE_URL}/systemone",
         headers={"api-key": account_key},
@@ -850,10 +853,10 @@ def _decision_canary(candidate: DeploymentCandidate, *, account_key: str) -> Non
             },
         },
     )
-    _validate_decision_canary(payload)
+    _validate_decision_canary(payload, expected_model=candidate.native_name.lower())
 
 
-def _validate_decision_canary(payload: dict[str, Any]) -> None:
+def _validate_decision_canary(payload: dict[str, Any], *, expected_model: str = "microsoft-decision-1") -> None:
     def number(value: Any, low: float, high: float) -> bool:
         return type(value) in (int, float) and math.isfinite(value) and low <= value <= high
 
@@ -863,7 +866,7 @@ def _validate_decision_canary(payload: dict[str, Any]) -> None:
 
     try:
         answers, usage = payload["answers"], payload["usage"]
-        require(payload["model"] == "microsoft-decision-1")
+        require(payload["model"] == expected_model)
         require(set(answers) == {"refund", "team", "urgency"})
         require(answers["refund"]["type"] == "noul")
         require(number(answers["refund"]["noul"], 0.5, 1))
@@ -883,7 +886,7 @@ def _validate_decision_canary(payload: dict[str, Any]) -> None:
 
 
 def canary(candidate: DeploymentCandidate, *, account_key: str) -> None:
-    if candidate.canonical_id == DECISION_MODEL_ID:
+    if candidate.canonical_id in DECISION_DEPLOYMENTS:
         _decision_canary(candidate, account_key=account_key)
         return
     _text_canary(candidate, account_key=account_key)
@@ -947,7 +950,7 @@ def canary_with_retries(
 ) -> None:
     if max_attempts < 1:
         raise ValueError("max_attempts must be at least 1")
-    if candidate.canonical_id == DECISION_MODEL_ID:
+    if candidate.canonical_id in DECISION_DEPLOYMENTS:
         _canary_phase_with_retries(
             _decision_canary, candidate, account_key=account_key, max_attempts=max_attempts,
         )
@@ -998,7 +1001,7 @@ def manifest_row(candidate: DeploymentCandidate, price: Any) -> dict[str, Any]:
         "azure_model_format": candidate.model_format,
         "azure_deployment_sku": candidate.sku,
     }
-    if candidate.canonical_id == DECISION_MODEL_ID:
+    if candidate.canonical_id in DECISION_DEPLOYMENTS:
         row.update(
             model_type="decision", endpoints=["decide"], output_modalities=["decision"],
             context_length=32768,

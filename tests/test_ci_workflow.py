@@ -693,6 +693,7 @@ def test_path_scoped_jobs_skip_only_on_their_own_flag():
         "base": "${{ steps.scope.outputs.base }}",
         "base_pending": "${{ steps.scope.outputs.base_pending }}",
         "post_cutover_tests": "${{ steps.scope.outputs.post_cutover_tests }}",
+        "draft": "${{ steps.scope.outputs.draft }}",
         **{flag: f"${{{{ steps.scope.outputs.{flag} }}}}" for flag in PATH_FLAGS}}
     # Run unless the flag is exactly false: a missing output runs the job.
     for name, flag in PATH_SCOPED_JOBS.items():
@@ -711,8 +712,10 @@ def test_the_complete_matrix_is_one_dispatch_or_one_label_away():
     assert triggers["workflow_dispatch"] == {"inputs": {"scope": {
         "description": "full runs every job; paths skips a path-scoped job none of whose inputs changed",
         "type": "choice", "options": ["full", "paths"], "default": "full"}}}
-    # GitHub's default activity types: opened, synchronize, reopened.
-    assert triggers["pull_request"] == {"branches": ["main"]}
+    # GitHub's default activity types, and ready_for_review: a draft skips
+    # the path-scoped jobs, so marking it ready must run them.
+    assert triggers["pull_request"] == {
+        "branches": ["main"], "types": ["opened", "synchronize", "reopened", "ready_for_review"]}
     assert "labeled" not in json.dumps(triggers)
     scope = workflow["jobs"]["scope"]
     assert scope["env"]["DISPATCH_SCOPE"] == "${{ inputs.scope }}"
@@ -745,7 +748,7 @@ def test_scope_classifies_the_commit_against_the_commit_it_supersedes():
 
     jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
     scope = jobs["scope"]
-    assert set(scope["outputs"]) == {"data_only", "base", "base_pending", "post_cutover_tests", *PATH_FLAGS}
+    assert set(scope["outputs"]) == {"data_only", "base", "base_pending", "post_cutover_tests", "draft", *PATH_FLAGS}
     assert scope["permissions"] == {"contents": "read", "actions": "read", "pull-requests": "read"}
     assert "needs" not in scope
     step = next(step for step in scope["steps"] if step.get("id") == "scope")

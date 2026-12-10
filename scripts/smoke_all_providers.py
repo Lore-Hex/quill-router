@@ -59,7 +59,7 @@ PROBES: list[tuple[str, str]] = [
     ("telnyx", "moonshotai/kimi-k3"),
     ("wafer", "z-ai/glm-5.2"),
     ("crusoe", "deepseek/deepseek-v4-flash"),
-    ("azure", "cohere/command-a"),
+    ("azure", "x-ai/grok-4.1-fast-non-reasoning"),
 ]
 
 # Per-region enclave URLs the smoke targets. We deliberately use the

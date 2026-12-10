@@ -116,6 +116,7 @@ def endpoint_capabilities(model: Model, endpoint: ModelEndpoint) -> RequestCapab
     attested_embedding = (model.id, endpoint.provider, endpoint.upstream_id) in {
         ("nomic-ai/nomic-embed-text", "tinfoil", "nomic-embed-text"),
         ("qwen/qwen3-embedding-4b", "privatemode", "qwen3-embedding-4b"),
+        ("qwen/qwen3-embedding-0.6b-tinfoil", "tinfoil", "qwen-embed-text"),
     }
     return {
         "reasoning_effort": (

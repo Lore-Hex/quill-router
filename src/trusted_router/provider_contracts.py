@@ -302,6 +302,7 @@ SOLAR_DECISIONS = frozenset({"upstage/solar-decide", "upstage/solar-decide-flash
 KEV_DECISION = "jaredpalmer/kev-4b"
 KEV_NATIVE = "Kev-4B"
 SYSTEM_ONE_ROUTES = {
+    "microsoft/microsoft-decision-1.1": ("azure", "tr-decision-1-1"),
     **{mid: ("upstage", mid.removeprefix("upstage/")) for mid in SOLAR_DECISIONS},
     KEV_DECISION: ("siliconflow", KEV_NATIVE),
 }
@@ -358,6 +359,7 @@ MISTRAL_TYPED_MODELS = frozenset({
     "mistralai/voxtral-mini-transcribe-3", "mistralai/voxtral-small-transcribe-3",
 })
 TINFOIL_INKLING_SMALL = "thinkingmachines/inkling-2-small"
+TINFOIL_QWEN_EMBED_TEXT = "qwen/qwen3-embedding-0.6b-tinfoil"
 # Lyber requires both the new gateway adapter and a cloud-local credential.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
     slug: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
@@ -378,7 +380,8 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
        for model in OPENAI_IMAGE_26},
     ("tencent", "tencent/hy-image-v3.5-preview"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     **{("alibaba", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
-       for model in ("qwen/qwen-image-3", "qwen/qwen-image-3-pro", "qwen/qwen-image-2.1-pro")},
+       for model in ("qwen/qwen-image-3", "qwen/qwen-image-3-pro", "qwen/qwen-image-2.1-pro", "qwen/qwen-image-2.1-turbo")},
+    ("google-ai-studio", "google/gemini-nano-banana-3"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     **{("deepinfra", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in DEEPINFRA_ADDITIONAL_AUDIO},
     **{route: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
@@ -388,6 +391,9 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     # QCP #1025 admits this managed identity. A control-plane rollout
     # alone does not upgrade the AWS or Azure gateway.
     ("tinfoil", TINFOIL_INKLING_SMALL): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+    # QCP #1092 admits Tinfoil's Qwen3 embedding identity; only the GCP fleet
+    # runs it until the AWS/Azure gateways are rolled.
+    ("tinfoil", TINFOIL_QWEN_EMBED_TEXT): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     # Publish only after the normal QCP #968 rollout completes on these fleets.
     ("scaledown", "scaledown/toolcall"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     ("cloudflare-workers-ai", "cloudflare/clairic"): CLAIRIC_GATEWAY_REGIONS,

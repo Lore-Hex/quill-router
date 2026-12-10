@@ -10,6 +10,10 @@ if os.environ.get("TR_TESTMAP_OUT"):
 
     pytest_plugins = ["scripts.ci.testmap_recorder"]
 
+# Before anything slow (after the footprint recorder, which must see it run):
+# on macOS the `pytest` script leaks kernel memory.
+import tests.macos_launch_guard  # noqa: E402,F401 - import-time side effect
+
 # In GitHub Actions, the session records its failed test IDs for the shadow
 # selection's comparison (scripts/ci/failure_record.py; ci.yml's test job
 # uploads the record whatever the outcome).
@@ -163,6 +167,11 @@ def reset_store() -> None:
     if not isinstance(STORE.target, InMemoryStore):
         configure_store(InMemoryStore())
     STORE.reset()
+    # The auto-refill follow-ups are process memory: each test starts with
+    # none noted, turned off as on a surface that owns no payments.
+    from trusted_router.services import refill_followups
+
+    refill_followups.FOLLOW_UPS = refill_followups.RefillFollowUps()
 
 
 @pytest.fixture(autouse=True)

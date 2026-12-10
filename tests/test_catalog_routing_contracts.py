@@ -1055,11 +1055,18 @@ def test_deepseek_v4_pro_release_routes_are_keyed_and_credits_only() -> None:
     assert all(endpoint.usage_type == "Credits" for endpoint in current_routes)
     direct_is_pro = catalog_predates(DEEPSEEK_V4_PRO_REDIRECT_AT)
     fireworks_is_live = catalog_predates(FIREWORKS_SEPTEMBER_2026_RETIREMENT_AT)
+    doubleword_row = _listed_row("doubleword", DEEPSEEK_V4_PRO_0813_MODEL_ID)
+    doubleword_id = "deepseek-ai/DeepSeek-V4-Pro-0813"
+    doubleword_live = doubleword_row is not None and doubleword_row["upstream_id"] == doubleword_id
     assert {endpoint.provider for endpoint in current_routes} == (
         {"baseten"}
+        | ({"doubleword"} if doubleword_live else set())
         | ({"fireworks"} if fireworks_is_live else set())
         | ({"deepseek"} if direct_is_pro else set())
     )
+    assert [
+        endpoint.upstream_id for endpoint in current_routes if endpoint.provider == "doubleword"
+    ] == ([doubleword_id] if doubleword_live else [])
     assert {endpoint.provider for endpoint in current_routes} <= GATEWAY_PREPAID_PROVIDER_SLUGS
     assert [
         (endpoint.provider, endpoint.upstream_id)

@@ -186,6 +186,15 @@ CREATE TABLE IF NOT EXISTS auction_orders (
     sequence             bigint NOT NULL DEFAULT nextval('auction_arrival_seq'),
     created_at           timestamptz NOT NULL DEFAULT now(),
     updated_at           timestamptz NOT NULL DEFAULT now(),
+    -- Pool Instant: true for an order placed with "finish_within": "instant".
+    -- Such an order does not wait for the minute's round: the next solo step
+    -- in its grade matches it, or it runs at the ordinary price. So the
+    -- Instant price floor leaves Instant orders out of the bids it counts as
+    -- waiting, and a solo step matches the Instant orders open in its grade
+    -- together (book.fill_instant). The column came after the table: a book
+    -- made before it gains it in book.apply_schema, before this file runs,
+    -- and works without it until then (book._has_instant_column).
+    instant              boolean NOT NULL DEFAULT false,
     CONSTRAINT auction_orders_one_per_batch UNIQUE (batch_id),
     CONSTRAINT auction_orders_grade_and_owner UNIQUE (order_id, grade, owner),
     CONSTRAINT auction_orders_status CHECK (status IN (
@@ -224,6 +233,22 @@ CREATE TABLE IF NOT EXISTS auction_orders (
 CREATE INDEX IF NOT EXISTS auction_orders_book
     ON auction_orders (grade, deadline)
     WHERE status IN ('new', 'partially_filled');
+
+-- The best bid waiting in a grade, for Pool Instant's price floor
+-- (book._read_waiting_bids): the open book by price, highest first. The read
+-- names this predicate literally, so that a generic plan can use the index.
+-- limit_price > 0 always holds (auction_orders_limit_in_range); it is here so
+-- that only that read, which says it too, can use this index, and the book's
+-- other reads of open orders keep auction_orders_book.
+CREATE INDEX IF NOT EXISTS auction_orders_open_by_grade_price
+    ON auction_orders (grade, limit_price DESC)
+    WHERE status IN ('new', 'partially_filled') AND limit_price > 0;
+
+-- The Instant orders open in a grade, for the solo step that matches them
+-- together (book._lock_instant_group), in the order it locks them.
+CREATE INDEX IF NOT EXISTS auction_orders_instant_open
+    ON auction_orders (grade, order_id)
+    WHERE instant AND status IN ('new', 'partially_filled');
 
 -- Orders whose hold has no answer yet, for the minute's count of what rests.
 -- The other resting orders are in auction_orders_book.

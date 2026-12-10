@@ -126,6 +126,7 @@ class DeskBook(Protocol):
         limit_bps: int | None = None,
         on_deadline: OnDeadline = OnDeadline.SPOT,
         api_key_hash: str = "",
+        instant: bool = False,
     ) -> Order: ...
 
     def cancel_order(self, order_id: str) -> Order: ...
@@ -231,6 +232,16 @@ def order_hold(ceiling: int, requests: Iterable[tuple[int, int]]) -> int:
         return pricing.order_hold_microdollars(ceiling, requests)
     except ValueError as exc:
         raise RuleError(str(exc)) from exc
+
+
+# Pool Instant needs the work now, so what its solo round does not match runs
+# at once at the ordinary price: an Instant order cannot choose "cancel". With
+# "cancel", a missed solo round would run and charge nothing, so a buyer could
+# probe the book's prices (the Instant floor, clearing.instant_floor) for free.
+INSTANT_NEEDS_SPOT_MESSAGE = (
+    'an Instant batch must use on_deadline "spot": what it does not match '
+    "runs at once at the ordinary price"
+)
 
 
 def _coerce_on_deadline(value: OnDeadline | str) -> OnDeadline:
@@ -379,9 +390,13 @@ class GatewayDesk:
         with the same length and the same hold are indistinguishable to replay
         comparison and are treated as the same order.
 
-        When ``instant`` is true and the order is open after the hold step,
-        runs a solo round via ``book.fill_instant`` with the grade's current
-        index level. Any failure in the solo step is logged without error text
+        A new order with ``instant`` true must have ``on_deadline`` "spot"
+        (``RuleError`` otherwise, before anything is placed), and is placed as
+        an Instant order, which another call's solo step may match. When ``instant``
+        is true, the order's ``on_deadline`` is "spot", and the order is open
+        after the hold step, runs a solo round via ``book.fill_instant`` with
+        the grade's current index level; a replayed order placed with
+        "cancel" gets no solo round. Any failure in the solo step is logged without error text
         and swallowed so registration still returns the open order as it is.
         """
         if not isinstance(instant, bool):
@@ -393,6 +408,8 @@ class GatewayDesk:
         if existing is not None and existing.owner != owner:
             raise NotFoundError(f"order {order_id!r} does not exist")
         if existing is None:
+            if instant and deadline_rule is OnDeadline.CANCEL:
+                raise RuleError(INSTANT_NEEDS_SPOT_MESSAGE)
             if self._require_verified is not None:
                 try:
                     self._require_verified()
@@ -418,6 +435,7 @@ class GatewayDesk:
                     lifetime_seconds=lifetime_seconds,
                     on_deadline=deadline_rule,
                     api_key_hash=api_key_hash,
+                    instant=instant,
                 )
             except NotFoundError as exc:
                 raise RuleError(str(exc)) from exc
@@ -471,6 +489,7 @@ class GatewayDesk:
         except Exception as exc:
             _raise_outcome_unknown(order.order_id, "registration", exc)
 
+        refreshed_final = False
         if order.state.status is OrderStatus.PENDING_NEW:
             self._apply_ledger_now(order.order_id)
             try:
@@ -484,8 +503,14 @@ class GatewayDesk:
             else:
                 if refreshed is not None:
                     order = refreshed
+                    refreshed_final = refreshed.state.is_final
 
-        if instant and _instant_step_applies(order):
+        if instant and order.on_deadline is OnDeadline.SPOT and refreshed_final:
+            # Another call's solo step matched and ended the order between its
+            # hold, applied just above, and the read after it. Its release
+            # waits in the book.
+            self._apply_ledger_now(order.order_id)
+        elif instant and order.on_deadline is OnDeadline.SPOT and _instant_step_applies(order):
             skip_solo = False
             expire_only = False
             if self._require_verified is not None:
@@ -541,7 +566,10 @@ class GatewayDesk:
                     )
                 else:
                     order = instant_result.order
-                    if instant_result.ran and order.state.is_final:
+                    # The step ended the order, in this call or in another
+                    # call's step since the order was read above: either way a
+                    # final order's release waits in the book.
+                    if order.state.is_final:
                         self._apply_ledger_now(order.order_id)
 
         return RegisteredOrder(order=order, created=created)

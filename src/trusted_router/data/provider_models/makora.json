@@ -3,9 +3,9 @@
   "provider": "makora",
   "source": "https://inference.makora.com/v1/models",
   "pricing_source": "https://inference.makora.com/v1/models",
-  "generated_at": "2026-12-08T20:44:02Z",
+  "generated_at": "2026-12-10T03:28:24Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 25,
+  "model_count": 26,
   "models": [
     {
       "id": "deepseek/deepseek-v4-flash",
@@ -483,9 +483,9 @@
         "seed",
         "max_tokens"
       ],
-      "input_token_price_per_m": 800000,
-      "output_token_price_per_m": 18000000,
-      "cached_input_token_price_per_m": 400000
+      "input_token_price_per_m": 1000000,
+      "output_token_price_per_m": 15000000,
+      "cached_input_token_price_per_m": 300000
     },
     {
       "id": "z-ai/glm-5.3-flash",
@@ -565,8 +565,8 @@
         "max_tokens",
         "seed"
       ],
-      "input_token_price_per_m": 1500000,
-      "output_token_price_per_m": 4400000,
+      "input_token_price_per_m": 1000000,
+      "output_token_price_per_m": 1800000,
       "cached_input_token_price_per_m": 260000
     },
     {
@@ -693,7 +693,7 @@
       ],
       "input_token_price_per_m": 140000,
       "output_token_price_per_m": 270000,
-      "cached_input_token_price_per_m": 2700
+      "cached_input_token_price_per_m": 3000
     },
     {
       "display_name": "tencent/Hy4-preview",
@@ -942,7 +942,7 @@
         "presence_penalty"
       ],
       "input_token_price_per_m": 60000,
-      "output_token_price_per_m": 360000,
+      "output_token_price_per_m": 350000,
       "cached_input_token_price_per_m": 3000
     },
     {
@@ -987,6 +987,50 @@
       "input_token_price_per_m": 120000,
       "output_token_price_per_m": 340000,
       "cached_input_token_price_per_m": 75000
+    },
+    {
+      "display_name": "inclusionAI/Ling-3.2-flash",
+      "title": "inclusionAI/Ling-3.2-flash",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "inclusionai/ling-3.2-flash",
+      "upstream_id": "inclusionAI/Ling-3.2-flash",
+      "context_length": 1048576,
+      "max_output_tokens": 262144,
+      "features": [
+        "tools",
+        "json_mode",
+        "structured_outputs",
+        "logprobs",
+        "reasoning"
+      ],
+      "supported_parameters": [
+        "temperature",
+        "top_p",
+        "top_k",
+        "min_p",
+        "frequency_penalty",
+        "presence_penalty",
+        "repetition_penalty",
+        "stop",
+        "seed",
+        "max_tokens",
+        "logit_bias"
+      ],
+      "input_token_price_per_m": 300000,
+      "output_token_price_per_m": 900000,
+      "cached_input_token_price_per_m": 60000
     }
   ]
 }
