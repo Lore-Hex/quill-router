@@ -728,9 +728,9 @@ _RETIREMENTS = (
     # Nebius's December 10 notice retires these Token Factory Serverless models
     # on 21 December 2026 (date only, so 00:00 UTC). Dedicated endpoints are
     # unaffected and other providers' routes stay. The notice names no
-    # per-model replacement. Its three Nemotron models have no Nebius route
-    # today (nemotron-3-super already retired on 9 November), so they need
-    # no entry.
+    # per-model replacement. Its three Nemotron models need no entry: earlier
+    # entries already removed their Nebius routes (Ultra and Nano on 31
+    # August, Super on 9 November).
     _Retirement(
         provider="nebius",
         model_ids=frozenset({
