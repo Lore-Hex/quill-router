@@ -250,7 +250,7 @@ def real_sentry() -> Iterator[_Transport]:
         dsn="https://public@sentry.invalid/1",
         transport=transport,
         default_integrations=False,
-        before_send=sentry_config.before_send,
+        before_send=sentry_config.before_send,  # type: ignore[arg-type]
     )
     try:
         with _global_client(client):
