@@ -527,6 +527,32 @@ def create_app(
 
             _asyncio.create_task(loop())  # noqa: RUF006 - lifetime is the process
 
+    # Auto-refill checks for settles booked after their answer (leased and
+    # async-v1 settles, services/refill_followups): the settle path notes
+    # them in memory and this pass checks each once its charge is booked.
+    # Only where payments are owned, with the Stripe credential; elsewhere
+    # a note does nothing.
+    if surface in {"combined", "control"} and settings.stripe_secret_key:
+
+        @app.on_event("startup")
+        async def _start_refill_follow_ups() -> None:
+            import asyncio as _asyncio
+            import logging as _logging
+
+            from trusted_router.services.refill_followups import FOLLOW_UPS, PASS_INTERVAL_SECONDS
+
+            FOLLOW_UPS.enable()
+
+            async def loop() -> None:
+                while True:
+                    try:
+                        await _asyncio.to_thread(FOLLOW_UPS.run_pass, settings)
+                    except Exception:
+                        _logging.getLogger(__name__).exception("auto-refill follow-up pass failed")
+                    await _asyncio.sleep(PASS_INTERVAL_SECONDS)
+
+            _asyncio.create_task(loop())  # noqa: RUF006 - lifetime is the process
+
     if (
         surface in {"combined", "control"}
         and settings.activation_reminder_interval_seconds > 0
