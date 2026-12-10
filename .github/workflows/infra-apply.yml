@@ -120,6 +120,7 @@ jobs:
         env:
           NYTE_404_ONLY: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[nyte-404-only]') }}
           WEBFONTS_ONLY: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[webfonts-only]') }}
+          STANDBY_WIF_ONLY: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[standby-wif-only]') }}
           # Read only: the gateway repository's public workflow runs, for the
           # autoscaler guard below.
           GH_TOKEN: ${{ github.token }}
@@ -130,6 +131,9 @@ jobs:
           # condition, so a guard's refusal would no longer stop the apply.
           guard_plan() {
             terraform -chdir=src/infra show -json tfplan | python3 src/scripts/deploy/check_terraform_plan.py
+            if [[ "${STANDBY_WIF_ONLY:-false}" == true ]]; then
+              terraform -chdir=src/infra show -json tfplan | python3 src/infra/tools/check_standby_wif_plan.py
+            fi
             if [[ "$WEBFONTS_ONLY" == true ]]; then
               terraform -chdir=src/infra show -json tfplan | python3 src/infra/tools/check_webfont_plan.py
             fi
