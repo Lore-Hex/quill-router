@@ -1259,6 +1259,22 @@ new = '''
     /\ job[h] = "refund"
 '''
 
+# A refund kept before, sent again and told that the settle won, is
+# answered kept again: told nothing new, its intent stays pending until the
+# drain asks.
+[[RecordHandover.mutants]]
+name = "a-kept-refund-is-kept-again"
+violates_property = "TellsWhatItHeard"
+cfg = "three"
+old = '''
+    /\ job[h] = "refund"
+    /\ ans[h] \notin Decisions
+'''
+new = '''
+    /\ job[h] = "refund"
+    /\ ans[h] \notin Decisions \/ (ans[h] = "settle" /\ told["refund"] = "kept")
+'''
+
 # A refund told that the settle won leaves its intent pending, for the drain
 # to find later. Reaching it takes a third send: a refund kept, a settle that
 # wins, and the refund again.
@@ -2619,13 +2635,11 @@ new = '''
 name = "the-repair-waits-for-the-stager"
 violates_property = "AuditorFinishes"
 old = '''
-    /\ quar
-    /\ ~gone
+    /\ ~bad
     /\ staged \/ dropped
 '''
 new = '''
-    /\ quar
-    /\ ~gone
+    /\ ~bad
     /\ staged
 '''
 
@@ -2673,11 +2687,11 @@ violates = "RecordsTheWinner"
 old = '''
     /\ \/ /\ staged
           /\ ~gone
-          /\ row' = IF row = "open" THEN "settle" ELSE row
+          /\ ~bad
 '''
 new = '''
     /\ \/ /\ ~gone
-          /\ row' = IF row = "open" THEN "settle" ELSE row
+          /\ ~bad
 '''
 
 # The auditor writes a body of the settle, not the one the lease remembers.
@@ -2685,10 +2699,10 @@ new = '''
 name = "the-auditor-writes-any-copy"
 violates = "RecordsTheWinner"
 old = '''
-          /\ rowcopy' = IF row = "open" THEN (IF staged THEN wincopy ELSE "none") ELSE rowcopy
+          /\ rowcopy' = IF row = "open" THEN (IF staged /\ ~bad THEN wincopy ELSE "none") ELSE rowcopy
 '''
 new = '''
-          /\ \E c \in Copies : rowcopy' = IF row = "open" THEN (IF staged THEN c ELSE "none") ELSE rowcopy
+          /\ \E c \in Copies : rowcopy' = IF row = "open" THEN (IF staged /\ ~bad THEN c ELSE "none") ELSE rowcopy
 '''
 
 # The second node's transaction, landing after the first wrote the winner,
@@ -2711,12 +2725,12 @@ new = '''
 name = "the-repair-counts-again"
 violates = "CountedOnce"
 old = '''
+    /\ rowcopy' = IF row = "open" THEN (IF (staged \/ dropped) /\ ~bad THEN wincopy ELSE "none") ELSE rowcopy
     /\ usage' = IF row = "open" THEN usage + 1 ELSE usage
-    /\ quar' = FALSE
 '''
 new = '''
+    /\ rowcopy' = IF row = "open" THEN (IF (staged \/ dropped) /\ ~bad THEN wincopy ELSE "none") ELSE rowcopy
     /\ usage' = usage + 1
-    /\ quar' = FALSE
 '''
 
 # A node marks the pack done before its transaction lands.
@@ -2754,12 +2768,12 @@ name = "a-crash-undoes-the-mark"
 violates_property = "DoneStaysDone"
 old = '''
     /\ faults' = faults + 1
-    /\ UNCHANGED << lease, records, staged, dropped, done, quar >>
+    /\ UNCHANGED << lease, records, staged, dropped, bad, done, quar >>
 '''
 new = '''
     /\ faults' = faults + 1
     /\ done' = FALSE
-    /\ UNCHANGED << lease, records, staged, dropped, quar >>
+    /\ UNCHANGED << lease, records, staged, dropped, bad, quar >>
 '''
 
 # No node is sure to mark the pack done, so the lease never retires.
@@ -2793,11 +2807,49 @@ AuditorWrite(n) ==
 name = "the-repair-writes-without-its-record"
 violates = "RecordsTheWinner"
 old = '''
+    /\ ~bad
+    /\ staged \/ dropped
+'''
+new = '''
+    /\ ~bad
+'''
+
+# A node writes the winner from a record that does not match its row.
+[[WinnerRepair.mutants]]
+name = "the-auditor-writes-a-bad-record"
+violates = "RecordsTheWinner"
+old = '''
+          /\ ~gone
+          /\ ~bad
+'''
+new = '''
+          /\ ~gone
+'''
+
+# The repair worker writes the winner from a record that does not match its
+# row.
+[[WinnerRepair.mutants]]
+name = "the-repair-writes-a-bad-record"
+violates = "RecordsTheWinner"
+old = '''
     /\ ~gone
+    /\ ~bad
     /\ staged \/ dropped
 '''
 new = '''
     /\ ~gone
+    /\ staged \/ dropped
+'''
+
+# Assumption B6: nobody resolves a winner whose record does not match its
+# row, and it stays in the quarantine table for good.
+[[WinnerRepair.mutants]]
+name = "nobody-resolves-a-bad-record"
+violates_property = "AuditorFinishes"
+old = '''
+    /\ WF_vars(PersonWrites)
+'''
+new = '''
 '''
 
 # The repair worker writes the winner and leaves its entry in the table.
@@ -2805,12 +2857,14 @@ new = '''
 name = "the-repair-leaves-it-listed"
 violates_property = "AuditorFinishes"
 old = '''
+    /\ rowcopy' = IF row = "open" THEN (IF (staged \/ dropped) /\ ~bad THEN wincopy ELSE "none") ELSE rowcopy
+    /\ usage' = IF row = "open" THEN usage + 1 ELSE usage
     /\ quar' = FALSE
-    /\ UNCHANGED << lease, gone, staged, dropped, node, done, faults >>
 '''
 new = '''
+    /\ rowcopy' = IF row = "open" THEN (IF (staged \/ dropped) /\ ~bad THEN wincopy ELSE "none") ELSE rowcopy
+    /\ usage' = IF row = "open" THEN usage + 1 ELSE usage
     /\ quar' = quar
-    /\ UNCHANGED << lease, gone, staged, dropped, node, done, faults >>
 '''
 
 # The sweep retires a lease whose row is still open: whoever must record
@@ -3163,6 +3217,22 @@ old = '''
 '''
 new = '''
     /\ job[h] = "refund"
+'''
+
+# A refund kept before, sent again and told that the settle won, is
+# answered kept again: told nothing new, its intent stays pending until the
+# drain asks.
+[[SettleAnswers.mutants]]
+name = "a-kept-refund-is-kept-again"
+violates_property = "TellsWhatItHeard"
+cfg = "three"
+old = '''
+    /\ job[h] = "refund"
+    /\ ans[h] \notin Decisions
+'''
+new = '''
+    /\ job[h] = "refund"
+    /\ ans[h] \notin Decisions \/ (ans[h] = "settle" /\ told["refund"] = "kept")
 '''
 
 # A bound of the model: a refusal past MaxFaults leaves the model's types.

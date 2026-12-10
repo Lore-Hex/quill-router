@@ -833,8 +833,13 @@ IntentDoneIsWritten == intent = "done" => row # "open" \/ decided = "settle"
 
 TellsWhatItHeard ==
     [][\A h \in Handlers :
-          pc[h] = "asked" /\ ans[h] \in Decisions /\ pc'[h] = "idle" /\ faults' = faults
-              => told'[job[h]] \in {told[job[h]], ans[h]}]_vars
+          /\ pc[h] = "asked"
+          /\ job[h] \in Terminals
+          /\ ans[h] \in Decisions
+          /\ pc'[h] = "idle"
+          /\ faults' = faults
+          => \/ told'[job[h]] = ans[h]
+             \/ job[h] = "settle" /\ told'[job[h]] = told[job[h]]]_vars
 
 WonEndsTheIntent == told["refund"] = "settle" /\ row = "open" => intent \notin Guarding
 

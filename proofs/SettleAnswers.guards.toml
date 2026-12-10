@@ -1,12 +1,13 @@
 # Every guard of every action, and what breaks when it alone is removed.
 # Written by proofs/guard_sweep.py. Each `why` is written by hand and kept.
 
-inputs_sha256 = "fdd64a293459d8451f7c08a2f79754a772fa7d6749b428afb91592e5b7ef76a6"
+inputs_sha256 = "a8f7f7388b43753da2a42167be3097265b6dae17cc3a83f326cdf26d8f50cf02"
 
 # The distinct states each configuration reaches with every guard in place.
 [states]
 "SettleAnswers.cfg" = 165160
 "SettleAnswers.live.cfg" = 23299
+"SettleAnswers.three.cfg" = 15843
 
 [[guard]]
 action = "Send"
@@ -138,7 +139,7 @@ With the row open there is no record to answer from: the gateway would be told "
 action = "Settled"
 text = '''/\ ~gone'''
 breaks = "nothing"
-reaches = "no new state"
+reaches = "new states"
 why = '''
 Rows that retention deleted cannot answer: the call gets a 404 instead (Missing). Without it a terminal is answered from deleted rows as it was before they went: the states are those of an answer from the rows with retention after, which nothing forbids: no new state.
 '''
@@ -299,7 +300,7 @@ Telling an undecided lease's state answers "none", the answer of a call that fai
 action = "Decided"
 text = '''/\ p = "edge" => up'''
 breaks = "nothing"
-reaches = "no new state"
+reaches = "new states"
 why = '''
 The edge asks only the owner. Without it the edge is told the decision with the owner gone, as it would have been just before the owner left: no new state.
 '''
@@ -420,11 +421,7 @@ Without it a handler still asking for a settle takes the retry branch with no an
 [[guard]]
 action = "Retry"
 text = '''/\ job[h] = "settle"'''
-breaks = "nothing"
-reaches = "new states"
-why = '''
-A refund told anything but a decision is then asked again, or dropped for the gateway's retry once the row is written, instead of kept: the gateway holds its copy until the lease's decision or the row answers it: new states, none a claim reads differently. Section 4.2 keeps today's intent for a refund, which Keep models and RecordHandover checks.
-'''
+breaks = "TellsWhatItHeard"
 
 [[guard]]
 action = "Retry"

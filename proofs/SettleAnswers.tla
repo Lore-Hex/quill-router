@@ -559,7 +559,8 @@ TellsWhatItHeard ==
           /\ ans[h] \in Decisions
           /\ pc'[h] = "idle"
           /\ faults' = faults
-          => told'[job[h]] \in {told[job[h]], ans[h]}]_vars
+          => \/ told'[job[h]] = ans[h]
+             \/ job[h] = "settle" /\ told'[job[h]] = told[job[h]]]_vars
 
 HeldUntilAnswered ==
     \A t \in Terminals :

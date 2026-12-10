@@ -917,8 +917,8 @@ models how a won settle comes to be written: a winner quarantined for want of
 its record, its lease kept by its open row, written by the repair worker, two
 auditor nodes working one pack at once, and the lease retired only by the
 sweep, once no open row names it, a backfilled row included; and a winner whose
-rows retention deleted before a pack worked again reached them, quarantined for
-a person.
+rows retention deleted before a pack worked again reached them, or whose record
+does not match its row, quarantined for a person.
 
 ### 4.5 What follows a settle
 
