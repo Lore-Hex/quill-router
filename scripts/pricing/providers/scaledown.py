@@ -91,67 +91,16 @@ _ALL_FOUR_MODELS_LINE = (
     "- 1M-token context window on Summarize, Extract, and Classify; Compress has no limit"
 )
 _USD = r"\$([0-9]+(?:\.[0-9]+)?)"
-# The site's own statement that output tokens are free. Until 2026-12-10 it
-# was this FAQ answer.
+# The legacy llms.txt layout has no output line, so the site's FAQ answer is
+# its only statement that output is free. The current layout states it in its
+# own Pricing section ("- Output tokens are never billed", required by
+# _public_api_rate), which is parsed line by line against pinned lines. The
+# site dropped the FAQ on 2026-12-10, and its minified JavaScript is not a
+# reliable second source to parse.
 _OUTPUT_FREE_FAQ = "ScaleDown does not charge for output tokens. We exclusively charge for input tokens"
-# Since 2026-12-10 the FAQ is gone and the public pricing table carries the
-# commitment: headed "One flat price" / "Output is free", columns Model, Text
-# input, Image input and Output, and every row's Output cell the word "Free".
-# The whole table component is pinned, from the headline to the table's close,
-# after replacing each identifier outside string literals with "_" (minified
-# names change between builds; nothing else may). Any other change to it,
-# such as a conditional or extra cell, a price in the Output column or another
-# row, fails closed for review.
-_JS_STRING = re.compile(r'"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'|`(?:[^`\\]|\\.)*`')
-_JS_IDENTIFIER = re.compile(r"[A-Za-z_$][\w$]*")
-_PRICING_TABLE_HEADER = '["Model","Text input","Image input","Output"]'
-_PRICING_TABLE = (
-    '{_:_._(_._,{_:"One flat price"}),_:_._(_._,{_:"Output is free"})})})}),_._(_,{_:"pb-16",'
-    '_:_._("div",{_:"overflow-x-auto",_:_._("table",{_:"w-full text-left border-collapse",_:['
-    '_._("thead",{_:_._("tr",{_:"border-y-2",_:{_:_},_:["Model","Text input","Image input","O'
-    'utput"]._(_=>_._("th",{_:"py-3 pr-6 sd2-label whitespace-nowrap",_:_},_))})}),_._("tbody'
-    '",{_:[..._]._((_,_)=>_._(_._)-_._(_._))._(_=>_._("tr",{_:"border-b sd2-rule",_:[_._("td"'
-    ',{_:"py-5 pr-6",_:_._(_,{_:_._,_:"inline-flex items-baseline gap-3 group",_:_._("span",{'
-    '_:[_._("span",{_:"block text-lg font-bold tracking-[-0.02em] group-hover:opacity-70",_:{'
-    '_:_},_:_._}),_._("span",{_:"block text-sm sd2-muted",_:_._})]})})}),_._("td",{_:"py-5 pr'
-    '-6 whitespace-nowrap",_:[_._("span",{_:"sd2-stat text-lg line-through decoration-[3px] m'
-    'r-2",_:{_:_},_:_}),_._("span",{_:"sd2-stat text-lg",_:{_:_},_:"$0.00"})," ",_._("span",{'
-    '_:"sd2-muted text-sm",_:"/ 1M"})]}),_._("td",{_:"py-5 pr-6 whitespace-nowrap",_:_[_._]?_'
-    '._(_._,{_:[_._("span",{_:"sd2-stat text-lg line-through decoration-[3px] mr-2",_:{_:_},_'
-    ':_}),_._("span",{_:"sd2-stat text-lg",_:{_:_},_:"$0.00"})," ",_._("span",{_:"sd2-muted t'
-    'ext-sm",_:"/ 1M"})]}):_._("span",{_:"sd2-muted",_:"—"})}),_._("td",{_:"py-5 pr-6 sd2-sta'
-    't text-lg",_:{_:_},_:"Free"})]},_._))})]})})})'
-)
-
-
-def _normalise_identifiers(code: str) -> str:
-    parts: list[str] = []
-    position = 0
-    for literal in _JS_STRING.finditer(code):
-        parts.append(_JS_IDENTIFIER.sub("_", code[position:literal.start()]))
-        parts.append(literal.group())
-        position = literal.end()
-    parts.append(_JS_IDENTIFIER.sub("_", code[position:]))
-    return "".join(parts)
-
-
-def _site_says_output_is_free(website_code: str) -> bool:
-    if _PRICING_TABLE_HEADER not in website_code and "Output is free" not in website_code:
-        return _OUTPUT_FREE_FAQ in website_code
-    # A pricing table is present, so it alone decides; a leftover FAQ
-    # sentence cannot outvote it. Compare from the headline's opening brace,
-    # so the normalised text starts in code, never inside a string.
-    if (
-        website_code.count(_PRICING_TABLE_HEADER) != 1
-        or website_code.count('"Output is free"') != 1
-        or website_code.count('{children:"One flat price"}') != 1
-    ):
-        return False
-    start = website_code.rfind("{dark:", 0, website_code.index('{children:"One flat price"}'))
-    if start < 0:
-        return False
-    window = website_code[start : start + 2 * len(_PRICING_TABLE)]
-    return _normalise_identifiers(window).startswith(_PRICING_TABLE)
+# While the site still asks this question, whatever it answers must be the
+# free-output answer, whichever llms.txt layout is live.
+_OUTPUT_FAQ_QUESTION = "Do you charge for output tokens?"
 _BLOCK_LINES = {
     _PUBLIC_API_HEADING: {
         # The routes are text only, so the Text rate is the tariff; the
@@ -519,7 +468,7 @@ def _input_price(markdown: str, website_code: str) -> ModelPrice:
     rate = _legacy_rate(markdown) if legacy else _public_api_rate(section)
     _check_whole_document(markdown, legacy=legacy)
     # Read the live site, rather than assuming an omitted output rate is free.
-    if not _site_says_output_is_free(website_code):
+    if (legacy or _OUTPUT_FAQ_QUESTION in website_code) and _OUTPUT_FREE_FAQ not in website_code:
         raise RuntimeError("scaledown: input-only billing commitment missing")
     amount = Decimal(rate) * 1_000_000
     if amount != amount.to_integral_value() or not 0 < amount <= 1_000_000_000:
