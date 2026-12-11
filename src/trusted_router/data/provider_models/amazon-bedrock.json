@@ -179,10 +179,11 @@
       "supported_features": [
         "streaming"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 2200000,
       "output_token_price_per_m": 11000000,
-      "cached_input_token_price_per_m": 220000
+      "cached_input_token_price_per_m": 220000,
+      "routable_reason": "provider-canary-failed"
     },
     {
       "display_name": "v3.1",
@@ -1760,11 +1761,37 @@
       "routable": false,
       "routable_reason": "price-unavailable",
       "unresolved_since": "2026-11-30"
+    },
+    {
+      "display_name": "gpt-6.3-astra",
+      "title": "openai.gpt-6.3-astra",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-6.3-astra",
+      "upstream_id": "openai.gpt-6.3-astra",
+      "context_length": 4096,
+      "max_output_tokens": 1024,
+      "limits_source": "placeholder",
+      "supported_features": [
+        "streaming"
+      ],
+      "routable": false,
+      "routable_reason": "price-unavailable",
+      "unresolved_since": "2026-12-11"
     }
   ],
   "source": "https://bedrock-mantle.us-east-1.api.aws/v1/models",
   "pricing_source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/current/us-east-1/index.json",
-  "generated_at": "2026-12-11T18:11:35Z",
+  "generated_at": "2026-12-11T21:08:21Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 67
+  "model_count": 68
 }
