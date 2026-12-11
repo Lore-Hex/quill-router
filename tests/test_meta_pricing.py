@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -167,3 +168,24 @@ def test_committed_ember_prepaid_tier_changes_after_200k() -> None:
     short, long = (select_price_tier(endpoint.price_tiers, n) for n in (200_000, 200_001))
     assert (short.prompt_price_microdollars_per_million_tokens, short.completion_price_microdollars_per_million_tokens) == (105_500, 527_500)
     assert (long.prompt_price_microdollars_per_million_tokens, long.completion_price_microdollars_per_million_tokens) == (316_500, 1_582_500)
+
+
+def test_two_ember_tables_are_bound_to_versions_not_position() -> None:
+    v11 = """<p>Muse Ember 1.1 (<code>muse-ember-1.1</code>) rates:</p><div><table>
+    <tr><th>Usage</th><th>Standard mode (per 1M tokens)</th></tr>
+    <tr><td>Input</td><td>$0.07</td></tr><tr><td>Output</td><td>$0.35</td></tr>
+    <tr><td>Cached input</td><td>$0.002</td></tr></table></div>"""
+    v10 = """<p><code>muse-ember-1.0</code> has two price tiers.</p><div><table>
+    <tr><th>Usage</th><th>Over 200K input tokens (per 1M tokens)</th><th>Up to 200K input tokens (per 1M tokens)</th></tr>
+    <tr><td>Input</td><td>$0.30</td><td>$0.10</td></tr><tr><td>Output</td><td>$1.50</td><td>$0.50</td></tr>
+    <tr><td>Cached input</td><td>$0.012</td><td>$0.004</td></tr></table></div>"""
+    prefix = pricing_html() + "<h3>Muse Ember</h3>"
+    for tables in (v11 + v10, v10 + v11):
+        prices = meta._parse_prices(prefix + tables, now=meta.EMBER_PAID_FROM)
+        assert prices[meta.EMBER_11].tiers == [meta.PriceTier(None, 70_000, 350_000, 2_000)]
+        assert len(prices["meta/muse-ember"].tiers) == 2
+        assert meta.EMBER_11 not in meta._parse_prices(prefix + tables, now=datetime(2026, 12, 15, tzinfo=UTC))
+        assert meta.EMBER_11 not in meta._parse_prices(prefix + "<p>1.1 is free for launch</p>" + tables, now=meta.EMBER_PAID_FROM)
+    for bad in (v10 + v11 + v11, v10 + v11.replace("muse-ember-1.1", "muse-ember-1.0"), v11):
+        with pytest.raises(RuntimeError):
+            meta._parse_prices(prefix + bad, now=meta.EMBER_PAID_FROM)
