@@ -2,8 +2,8 @@
   "_about": "Provider-native supplement for the Fireworks AI serverless models enabled on the TrustedRouter Fireworks account. Verified against https://api.fireworks.ai/inference/v1/models, Fireworks' first-party pricing page, and direct chat completions. Kimi K3 is a verified launch route served before the account model-list feed caught up. Fireworks uses full accounts/fireworks/models/... upstream IDs, so the enclave preserves upstream_id verbatim for this provider.",
   "provider": "fireworks",
   "source": "https://api.fireworks.ai/inference/v1/models",
-  "generated_at": "2026-12-11T18:11:35Z",
-  "model_count": 33,
+  "generated_at": "2026-12-11T20:29:12Z",
+  "model_count": 60,
   "models": [
     {
       "id": "moonshotai/kimi-k3",
@@ -560,7 +560,8 @@
       "title": "accounts/fireworks/models/glm-5p3-flash",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -664,7 +665,8 @@
       "title": "accounts/fireworks/models/deepseek-v4p1-flash",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -689,7 +691,8 @@
       "title": "accounts/fireworks/models/deepseek-v4p1-flash-1017",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -714,7 +717,8 @@
       "title": "accounts/fireworks/models/kimi-k3p1-pro",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -739,7 +743,8 @@
       "title": "accounts/fireworks/models/qwen4-max",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -764,7 +769,8 @@
       "title": "accounts/fireworks/routers/glm-5p3-flash-flex",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -833,9 +839,7 @@
       "input_token_price_per_m": 700000,
       "output_token_price_per_m": 2200000,
       "cached_input_token_price_per_m": 130000,
-      "missing_since": "2026-12-10",
-      "routable": false,
-      "routable_reason": "delisted-upstream"
+      "routable": true
     },
     {
       "display_name": "DeepSeek V4.1 Flash 1017 Ultra-fast on Fireworks",
@@ -888,6 +892,704 @@
       "input_token_price_per_m": 3000000,
       "output_token_price_per_m": 15000000,
       "cached_input_token_price_per_m": 300000
+    },
+    {
+      "display_name": "Deepseek V4P1 Flash 1017 Flex on Fireworks",
+      "title": "accounts/fireworks/routers/deepseek-v4p1-flash-1017-flex",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4p1-flash-1017-flex",
+      "upstream_id": "accounts/fireworks/routers/deepseek-v4p1-flash-1017-flex",
+      "context_length": 1048576,
+      "created": 1792249307,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 150000,
+      "output_token_price_per_m": 600000,
+      "cached_input_token_price_per_m": 3000
+    },
+    {
+      "display_name": "Deepseek V4P1 Flash 1017 Flex Spot on Fireworks",
+      "title": "accounts/fireworks/routers/deepseek-v4p1-flash-1017-flex-spot",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4p1-flash-1017-flex-spot",
+      "upstream_id": "accounts/fireworks/routers/deepseek-v4p1-flash-1017-flex-spot",
+      "context_length": 1048576,
+      "created": 1792249307,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 75000,
+      "output_token_price_per_m": 300000,
+      "cached_input_token_price_per_m": 1500
+    },
+    {
+      "display_name": "Deepseek V4P1 Flash 1017 Spot on Fireworks",
+      "title": "accounts/fireworks/routers/deepseek-v4p1-flash-1017-spot",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4p1-flash-1017-spot",
+      "upstream_id": "accounts/fireworks/routers/deepseek-v4p1-flash-1017-spot",
+      "context_length": 1048576,
+      "created": 1792249307,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 150000,
+      "output_token_price_per_m": 600000,
+      "cached_input_token_price_per_m": 3000
+    },
+    {
+      "display_name": "Deepseek V4P1 Flash 1017 Us Spot on Fireworks",
+      "title": "accounts/fireworks/routers/deepseek-v4p1-flash-1017-us-spot",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4p1-flash-1017-us-spot",
+      "upstream_id": "accounts/fireworks/routers/deepseek-v4p1-flash-1017-us-spot",
+      "context_length": 1048576,
+      "created": 1792249307,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 225000,
+      "output_token_price_per_m": 900000,
+      "cached_input_token_price_per_m": 4500
+    },
+    {
+      "display_name": "Deepseek V4P1 Flash Spot on Fireworks",
+      "title": "accounts/fireworks/routers/deepseek-v4p1-flash-spot",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4p1-flash-spot",
+      "upstream_id": "accounts/fireworks/routers/deepseek-v4p1-flash-spot",
+      "context_length": 1048576,
+      "created": 1789019014,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 150000,
+      "output_token_price_per_m": 600000,
+      "cached_input_token_price_per_m": 3000
+    },
+    {
+      "display_name": "Deepseek V4P1 Flash Us Spot on Fireworks",
+      "title": "accounts/fireworks/routers/deepseek-v4p1-flash-us-spot",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4p1-flash-us-spot",
+      "upstream_id": "accounts/fireworks/routers/deepseek-v4p1-flash-us-spot",
+      "context_length": 1048576,
+      "created": 1789019014,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 225000,
+      "output_token_price_per_m": 900000,
+      "cached_input_token_price_per_m": 4500
+    },
+    {
+      "display_name": "Ember 1 Spot on Fireworks",
+      "title": "accounts/fireworks/routers/ember-1-spot",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "fireworks/ember-1-spot",
+      "upstream_id": "accounts/fireworks/routers/ember-1-spot",
+      "context_length": 1048576,
+      "created": 1790110339,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 1500000,
+      "output_token_price_per_m": 7500000,
+      "cached_input_token_price_per_m": 150000
+    },
+    {
+      "display_name": "Muse Spark Open on Fireworks",
+      "title": "accounts/fireworks/models/muse-spark-open",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "meta-models/muse-spark-open",
+      "upstream_id": "accounts/fireworks/models/muse-spark-open",
+      "context_length": 1048576,
+      "created": 1791995050,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 1250000,
+      "output_token_price_per_m": 4250000,
+      "cached_input_token_price_per_m": 150000
+    },
+    {
+      "display_name": "Muse Spark Open Spot on Fireworks",
+      "title": "accounts/fireworks/routers/muse-spark-open-spot",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "meta-models/muse-spark-open-spot",
+      "upstream_id": "accounts/fireworks/routers/muse-spark-open-spot",
+      "context_length": 1048576,
+      "created": 1791995050,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 625000,
+      "output_token_price_per_m": 2125000,
+      "cached_input_token_price_per_m": 75000
+    },
+    {
+      "display_name": "Kimi K3 Spot on Fireworks",
+      "title": "accounts/fireworks/routers/kimi-k3-spot",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "moonshotai/kimi-k3-spot",
+      "upstream_id": "accounts/fireworks/routers/kimi-k3-spot",
+      "context_length": 1048576,
+      "created": 1784483409,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 1500000,
+      "output_token_price_per_m": 7500000,
+      "cached_input_token_price_per_m": 150000
+    },
+    {
+      "display_name": "Kimi K3 Us Spot on Fireworks",
+      "title": "accounts/fireworks/routers/kimi-k3-us-spot",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "moonshotai/kimi-k3-us-spot",
+      "upstream_id": "accounts/fireworks/routers/kimi-k3-us-spot",
+      "context_length": 1048576,
+      "created": 1784483409,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 2250000,
+      "output_token_price_per_m": 11250000,
+      "cached_input_token_price_per_m": 225000
+    },
+    {
+      "display_name": "Kimi K3.1 Pro Spot on Fireworks",
+      "title": "accounts/fireworks/routers/kimi-k3p1-pro-spot",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "moonshotai/kimi-k3.1-pro-spot",
+      "upstream_id": "accounts/fireworks/routers/kimi-k3p1-pro-spot",
+      "context_length": 1048576,
+      "created": 1793662116,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 1000000,
+      "output_token_price_per_m": 5000000,
+      "cached_input_token_price_per_m": 100000
+    },
+    {
+      "display_name": "Kimi K3.1 Pro Ultrafast on Fireworks",
+      "title": "accounts/fireworks/routers/kimi-k3p1-pro-ultrafast",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "moonshotai/kimi-k3.1-pro-ultrafast",
+      "upstream_id": "accounts/fireworks/routers/kimi-k3p1-pro-ultrafast",
+      "context_length": 1048576,
+      "created": 1793662116,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 5000000,
+      "output_token_price_per_m": 25000000,
+      "cached_input_token_price_per_m": 500000
+    },
+    {
+      "display_name": "Kimi K3.1 Pro Us Spot on Fireworks",
+      "title": "accounts/fireworks/routers/kimi-k3p1-pro-us-spot",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "moonshotai/kimi-k3.1-pro-us-spot",
+      "upstream_id": "accounts/fireworks/routers/kimi-k3p1-pro-us-spot",
+      "context_length": 1048576,
+      "created": 1793662116,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 1250000,
+      "output_token_price_per_m": 6250000,
+      "cached_input_token_price_per_m": 125000
+    },
+    {
+      "display_name": "Nemotron 3 Ultra 550B A55B Spot on Fireworks",
+      "title": "accounts/fireworks/routers/nemotron-3-ultra-nvfp4-spot",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "nvidia/nemotron-3-ultra-550b-a55b-spot",
+      "upstream_id": "accounts/fireworks/routers/nemotron-3-ultra-nvfp4-spot",
+      "context_length": 262144,
+      "created": 1780415326,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 300000,
+      "output_token_price_per_m": 1200000,
+      "cached_input_token_price_per_m": 60000
+    },
+    {
+      "display_name": "Nemotron 3.5 Lightning Spot on Fireworks",
+      "title": "accounts/fireworks/routers/nemotron-lightning-3p5-30b-a3b-spot",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "nvidia/nemotron-3.5-lightning-spot",
+      "upstream_id": "accounts/fireworks/routers/nemotron-lightning-3p5-30b-a3b-spot",
+      "context_length": 262144,
+      "created": 1786139705,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 25000,
+      "output_token_price_per_m": 100000,
+      "cached_input_token_price_per_m": 5000
+    },
+    {
+      "display_name": "Qwen4 Max Spot on Fireworks",
+      "title": "accounts/fireworks/routers/qwen4-max-spot",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen4-max-spot",
+      "upstream_id": "accounts/fireworks/routers/qwen4-max-spot",
+      "context_length": 262144,
+      "created": 1795476305,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 750000,
+      "output_token_price_per_m": 2250000,
+      "cached_input_token_price_per_m": 37500
+    },
+    {
+      "display_name": "Hy4 Flash on Fireworks",
+      "title": "accounts/fireworks/models/hy4-flash",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "tencent/hy4-flash",
+      "upstream_id": "accounts/fireworks/models/hy4-flash",
+      "context_length": 524288,
+      "created": 1795155305,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 70000,
+      "output_token_price_per_m": 281000,
+      "cached_input_token_price_per_m": 3000
+    },
+    {
+      "display_name": "Hy4 Flash Spot on Fireworks",
+      "title": "accounts/fireworks/routers/hy4-flash-spot",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "tencent/hy4-flash-spot",
+      "upstream_id": "accounts/fireworks/routers/hy4-flash-spot",
+      "context_length": 524288,
+      "created": 1795155305,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 35000,
+      "output_token_price_per_m": 140500,
+      "cached_input_token_price_per_m": 1500
+    },
+    {
+      "display_name": "Inkling 2 Mini on Fireworks",
+      "title": "accounts/fireworks/models/inkling-2-mini",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "thinkingmachines/inkling-2-mini",
+      "upstream_id": "accounts/fireworks/models/inkling-2-mini",
+      "context_length": 1048576,
+      "created": 1795477109,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 150000,
+      "output_token_price_per_m": 500000,
+      "cached_input_token_price_per_m": 15000
+    },
+    {
+      "display_name": "Inkling 2 Mini Spot on Fireworks",
+      "title": "accounts/fireworks/routers/inkling-2-mini-spot",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "thinkingmachines/inkling-2-mini-spot",
+      "upstream_id": "accounts/fireworks/routers/inkling-2-mini-spot",
+      "context_length": 1048576,
+      "created": 1795477109,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 75000,
+      "output_token_price_per_m": 250000,
+      "cached_input_token_price_per_m": 7500
+    },
+    {
+      "display_name": "Inkling 2 Small on Fireworks",
+      "title": "accounts/fireworks/models/inkling-2-small",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "thinkingmachines/inkling-2-small",
+      "upstream_id": "accounts/fireworks/models/inkling-2-small",
+      "context_length": 1048576,
+      "created": 1794071545,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 300000,
+      "output_token_price_per_m": 1000000,
+      "cached_input_token_price_per_m": 30000
+    },
+    {
+      "display_name": "Glm 5.3 Flash Flex Spot on Fireworks",
+      "title": "accounts/fireworks/routers/glm-5p3-flash-flex-spot",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-5.3-flash-flex-spot",
+      "upstream_id": "accounts/fireworks/routers/glm-5p3-flash-flex-spot",
+      "context_length": 1048576,
+      "created": 1787754936,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 37500,
+      "output_token_price_per_m": 125000,
+      "cached_input_token_price_per_m": 7500
+    },
+    {
+      "display_name": "Glm 5.3 Flash Spot on Fireworks",
+      "title": "accounts/fireworks/routers/glm-5p3-flash-spot",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-5.3-flash-spot",
+      "upstream_id": "accounts/fireworks/routers/glm-5p3-flash-spot",
+      "context_length": 1048576,
+      "created": 1787754936,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 75000,
+      "output_token_price_per_m": 250000,
+      "cached_input_token_price_per_m": 15000
+    },
+    {
+      "display_name": "Glm 5.3 Flash Us Spot on Fireworks",
+      "title": "accounts/fireworks/routers/glm-5p3-flash-us-spot",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-5.3-flash-us-spot",
+      "upstream_id": "accounts/fireworks/routers/glm-5p3-flash-us-spot",
+      "context_length": 1048576,
+      "created": 1787754936,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 112500,
+      "output_token_price_per_m": 375000,
+      "cached_input_token_price_per_m": 22500
+    },
+    {
+      "display_name": "Glm 5.3 Flex Spot on Fireworks",
+      "title": "accounts/fireworks/routers/glm-5p3-flex-spot",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-5.3-flex-spot",
+      "upstream_id": "accounts/fireworks/routers/glm-5p3-flex-spot",
+      "context_length": 1048576,
+      "created": 1787895551,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 350000,
+      "output_token_price_per_m": 1100000,
+      "cached_input_token_price_per_m": 65000
+    },
+    {
+      "display_name": "Glm 5.3 Us Spot on Fireworks",
+      "title": "accounts/fireworks/routers/glm-5p3-us-spot",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-5.3-us-spot",
+      "upstream_id": "accounts/fireworks/routers/glm-5p3-us-spot",
+      "context_length": 1048576,
+      "created": 1787895551,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 1050000,
+      "output_token_price_per_m": 3300000,
+      "cached_input_token_price_per_m": 195000
     }
   ],
   "pricing_source": "https://docs.fireworks.ai/serverless/pricing.md",

@@ -31,7 +31,6 @@ from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.model_ids import (
     canonicalize_unqualified_model_id,
     price_aliases_for_versioned_families,
-    remember_upstream_id,
 )
 from scripts.pricing.openai_catalog import discover_available_priced_chat_catalog
 from trusted_router.provider_lifecycle import provider_model_retired
@@ -100,6 +99,10 @@ _DISPLAY_NAMES = {
 }
 
 _NATIVE_TO_CANONICAL = {
+    "accounts/fireworks/models/inkling-2-small": "thinkingmachines/inkling-2-small",
+    "accounts/fireworks/models/inkling-2-mini": "thinkingmachines/inkling-2-mini",
+    "accounts/fireworks/models/muse-spark-open": "meta-models/muse-spark-open",
+    "accounts/fireworks/models/hy4-flash": "tencent/hy4-flash",
     "accounts/fireworks/models/ember-1": "fireworks/ember-1",
     "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast": "deepseek/deepseek-v4-1-flash-1017-ultrafast",
     "accounts/fireworks/models/kimi-k3": "moonshotai/kimi-k3",
@@ -140,6 +143,20 @@ _NATIVE_TO_CANONICAL = {
     "accounts/fireworks/models/muse-glimmer-30b": "meta-models/muse-glimmer-30b",
 }
 UPSTREAM_ID_MAP = {canonical: native for native, canonical in _NATIVE_TO_CANONICAL.items()}
+
+
+def _canonical_chat_id(native_id: str) -> str | None:
+    if canonical := _NATIVE_TO_CANONICAL.get(native_id):
+        return canonical
+    if native_id.startswith("accounts/fireworks/routers/"):
+        slug = native_id.rsplit("/", 1)[-1]
+        for suffix in ("-us-spot", "-flex-spot", "-spot"):
+            if slug.endswith(suffix):
+                base_id = slug.removesuffix(suffix)
+                canonical = _NATIVE_TO_CANONICAL.get("accounts/fireworks/models/" + base_id)
+                if canonical:
+                    return canonical + suffix
+    return canonicalize_unqualified_model_id(native_id)
 # Fireworks can publish and serve a launch model before its authenticated
 # /v1/models response catches up. Keep only explicitly verified exceptions,
 # and only while the first-party pricing page still contains the model.
@@ -207,17 +224,14 @@ def fetch() -> ProviderPricingResult:
     resolved_native_map = dict(_NATIVE_TO_CANONICAL)
     for row in source_rows:
         native_id = row.get("id")
-        if not isinstance(native_id, str):
+        if not isinstance(native_id, str) or row.get("kind") == "EMBEDDING_MODEL":
             continue
-        canonical = resolved_native_map.get(native_id) or canonicalize_unqualified_model_id(
-            native_id
-        )
+        canonical = _canonical_chat_id(native_id)
         if canonical is None or provider_model_retired(SLUG, canonical, native_id):
             continue
         resolved_native_map[native_id] = canonical
         live_model_ids.add(canonical)
         live_rows.append(row)
-        remember_upstream_id(UPSTREAM_ID_MAP, canonical, native_id)
 
     price_aliases = price_aliases_for_versioned_families(
         live_model_ids,
@@ -254,6 +268,10 @@ def fetch() -> ProviderPricingResult:
         row = discovered.get(resolved_native_map[source["id"]])
         if row is not None:
             row["supported_features"] = ["tools"] if source.get("supports_tools") is True else []
+            if source.get("supports_image_input") is True:
+                row["input_modalities"] = ["text", "image"]
+            # A serverless variant can move from /models/ to /routers/.
+            UPSTREAM_ID_MAP[row["id"]] = row["upstream_id"]
     if fast_model_id in discovered:
         discovered[fast_model_id]["pricing_source"] = GLM53_PRICING_URL if used_fast_price_card else URL
     # A verified launch exception is allowed to precede the account model-list
