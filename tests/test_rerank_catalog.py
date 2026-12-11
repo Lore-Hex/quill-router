@@ -69,12 +69,21 @@ def _manifest(path: Path, rows: list[dict]) -> None:
 
 
 def test_rerank_flags_only_qualified_providers_enabled(monkeypatch, tmp_path) -> None:
+    model_id = "fireworks/qwen3-reranker-8b"
+    native_id = "accounts/fireworks/models/qwen3-reranker-8b"
+    (tmp_path / "fireworks.json").write_text(json.dumps({
+        "provider": "fireworks", "price_scale": "microdollars_per_million",
+        "models": [{**ROW, "id": model_id, "upstream_id": native_id,
+                    "display_name": "Qwen3 Reranker 8B", "input_token_price_per_m": 200_000}],
+    }))
     install_public_rerank_models(monkeypatch, tmp_path)
-    qualified = {"voyage", "cohere", "deepinfra"}
+    qualified = {"voyage", "cohere", "deepinfra", "fireworks"}
     assert {p.slug for p in catalog_data.PROVIDERS.values() if p.supports_rerank} == qualified
     assert not Model("example/model", "Model", "voyage", 8192).supports_rerank
     published = {model.provider for model in catalog_registry.MODELS.values() if model.supports_rerank}
     assert published == qualified
+    routes = [ep for ep in catalog_registry.MODEL_ENDPOINTS.values() if ep.model_id == model_id]
+    assert [(ep.id, ep.upstream_id) for ep in routes] == [(model_id + "@fireworks/prepaid", native_id)]
 
 
 def test_rerank_manifest_requires_provider_opt_in(tmp_path, monkeypatch) -> None:
