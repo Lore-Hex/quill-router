@@ -13,13 +13,16 @@
   const svg = chart.querySelector('svg');
   const indexLabel = document.getElementById('price-index-label');
   const dollars = new Intl.NumberFormat('en-US', {
-    style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 8
+    style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 2
   });
   const decimals = new Intl.NumberFormat('en-US', {maximumFractionDigits: 1});
   const minute = at => new Date(at).toISOString().slice(0, 16).replace('T', ' ');
   // Ten weighted units per uncached input token; the wire price is in
   // microdollars per billion weighted tokens.
-  const rate = p => dollars.format(p / 100000000);
+  function rate(p) {
+    const perMillion = p / 100000000;
+    return perMillion > 0 && perMillion < 0.005 ? '<$0.01' : dollars.format(perMillion);
+  }
   function difference(price, index) {
     if (index === null) return 'No index';
     if (price === index) return 'At ' + indexLabel.textContent + ' · $0.00 difference';

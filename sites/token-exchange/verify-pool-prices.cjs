@@ -22,9 +22,9 @@ assert.equal(new URL(base).hostname, '127.0.0.1', 'fixture test runs only on loc
           trade(6, 100000000, 100000000),
           ...Array.from({length: 1428}, (_, i) => i + 7).filter(n => n % 171 > 18).map(n =>
             trade(n, Math.round(44000000 + 10000000 * Math.sin(n / 23) + 3000000 * Math.cos(n / 7)), n < 460 ? 90000000 : 85000000))
-        ] : book === 'professional-open' ? [trade(121, 25000000, 20000000)] : [];
+        ] : book === 'professional-open' ? [trade(121, 19324324, 143000000)] : [];
         const rounds = ['advanced','professional-open'].includes(book) ? 1440 : book === 'efficient' ? 0 : 22;
-        const indexes = Array.from({length:1440}, (_,i) => i < 1440 - rounds ? null : book === 'professional-open' ? 20000000 : 100000000);
+        const indexes = Array.from({length:1440}, (_,i) => i < 1440 - rounds ? null : book === 'professional-open' ? 143000000 : 100000000);
         for (const t of trades) indexes[(Date.parse(t.at) - end) / 60000 + 1440] = t.index;
         return route.fulfill({json: {book, end_exclusive: new Date(end).toISOString(), window_minutes: 1440,
           price_unit: 'microdollars_per_billion_weighted_tokens', rounds_recorded: rounds, index_by_minute: indexes, trades}});
@@ -65,14 +65,23 @@ assert.equal(new URL(base).hostname, '127.0.0.1', 'fixture test runs only on loc
       assert.equal(await data.count(), 8);
       assert.match(await data.nth(1).innerText(), /25% above/);
       assert.match(await data.nth(2).innerText(), /No index/);
+      assert.match(await data.nth(2).innerText(), /<\$0\.01/);
       assert.match(await data.nth(3).innerText(), /At Advanced index · \$0\.00 difference/);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
       await page.getByRole('button', {name:'Show older minutes'}).click();
       assert.equal(await data.count(), 32);
       await page.getByLabel('Auction book').selectOption('professional-open');
-      await status.filter({hasText:'25% above Professional index · $0.05 more per 1M input'}).waitFor();
+      await status.filter({hasText:'86.5% below Professional index · $1.24 less per 1M input'}).waitFor();
+      assert.match(await status.textContent(), /\$0\.19\/M input/);
+      const labels = await page.locator('#clearing-prices').evaluate(el => {
+        const text = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+        const labels = [];
+        while (text.nextNode()) labels.push(text.currentNode.textContent);
+        return labels.join('\n');
+      });
+      assert.doesNotMatch(labels, /\$[\d,]+\.\d{3}/);
       assert.equal(await page.locator('#price-index-label').innerText(), 'Professional index');
-      assert.match(await page.locator('#price-readout').innerText(), /Professional index \$0\.20/);
+      assert.match(await page.locator('#price-readout').innerText(), /Professional index \$1\.43/);
       assert.equal((await path('price-marks.series-price')).split('M').length - 1, 1);
       const single = await path('price-series.series-price');
       assert.match(single, /^M[\d.]+ [\d.]+H[\d.]+$/);
@@ -82,7 +91,7 @@ assert.equal(new URL(base).hostname, '127.0.0.1', 'fixture test runs only on loc
       await range.click();
       assert.equal(await path('price-marks.series-price'), '', 'no invented dots in the last hour');
       assert.match(await path('price-series.series-price'), /^M[\d.]+ [\d.]+H[\d.]+$/);
-      assert.match(await page.locator('#price-readout').innerText(), /No recorded trade · Last clear \$0\.25 at/);
+      assert.match(await page.locator('#price-readout').innerText(), /No recorded trade · Last clear \$0\.19 at/);
       assert.doesNotMatch(await page.locator('#price-readout').innerText(), /below|above/);
       for (const [book, message] of [['advanced-open', 'No matches in 22'], ['efficient', 'No scheduled rounds'], ['efficient-open', 'temporarily unavailable']]) {
         await page.getByLabel('Auction book').selectOption(book);
