@@ -22,7 +22,13 @@ from trusted_router.services.inference_errors import default_provider_secret_ref
 from trusted_router.storage import STORE
 
 PRICE = "## Pricing\nPublic API: $0.05 per 1M tokens\n- All four models included\n- Flat pricing, no tiers\n"
-FAQ = "ScaleDown does not charge for output tokens. We exclusively charge for input tokens"
+# The pinned FAQ entry, exactly as the 2026-11-19 site bundle served it.
+FAQ = (
+    '{q:"Do you charge for output tokens?",a:"No. ScaleDown does not charge for output tokens. '
+    "We exclusively charge for input tokens because most of our models (Compress, Extract, and "
+    "Classify) are encoder-only architectures. Summarize has a decoder/generative step, but for "
+    'our customers we will eat that cost."}'
+)
 RESULTS = {
     "compress": {
         "input_tokens": 30,
@@ -1032,3 +1038,22 @@ def test_a_remaining_faq_question_must_keep_the_free_output_answer():
     paid = '{q:"Do you charge for output tokens?",a:"Yes, $0.25 per 1M output tokens."}'
     with pytest.raises(RuntimeError, match="input-only billing commitment missing"):
         scaledown._input_price(LLMS_2026_12_10, paid)
+
+
+@pytest.mark.parametrize(
+    "site",
+    [
+        pytest.param(
+            FAQ.replace(
+                "but for our customers we will eat that cost.", "and costs $0.25 per 1M output tokens.",
+            ),
+            id="charge-added-to-the-answer",
+        ),
+        pytest.param(FAQ + FAQ, id="asked-twice"),
+        pytest.param(FAQ.replace('a:"No. ', 'a:"'), id="answer-reworded"),
+    ],
+)
+def test_the_faq_answer_must_be_exactly_the_pinned_one(site):
+    for source in (PRICE, LLMS_2026_12_10):
+        with pytest.raises(RuntimeError, match="input-only billing commitment missing"):
+            scaledown._input_price(source, site)

@@ -97,10 +97,15 @@ _USD = r"\$([0-9]+(?:\.[0-9]+)?)"
 # _public_api_rate), which is parsed line by line against pinned lines. The
 # site dropped the FAQ on 2026-12-10, and its minified JavaScript is not a
 # reliable second source to parse.
-_OUTPUT_FREE_FAQ = "ScaleDown does not charge for output tokens. We exclusively charge for input tokens"
-# While the site still asks this question, whatever it answers must be the
-# free-output answer, whichever llms.txt layout is live.
+# The whole FAQ entry is pinned, question and complete answer, so an answer
+# that keeps the free-output sentence but adds a charge elsewhere fails.
 _OUTPUT_FAQ_QUESTION = "Do you charge for output tokens?"
+_OUTPUT_FREE_FAQ = (
+    '{q:"Do you charge for output tokens?",a:"No. ScaleDown does not charge for output tokens. '
+    "We exclusively charge for input tokens because most of our models (Compress, Extract, and "
+    "Classify) are encoder-only architectures. Summarize has a decoder/generative step, but for "
+    'our customers we will eat that cost."}'
+)
 _BLOCK_LINES = {
     _PUBLIC_API_HEADING: {
         # The routes are text only, so the Text rate is the tariff; the
@@ -468,7 +473,10 @@ def _input_price(markdown: str, website_code: str) -> ModelPrice:
     rate = _legacy_rate(markdown) if legacy else _public_api_rate(section)
     _check_whole_document(markdown, legacy=legacy)
     # Read the live site, rather than assuming an omitted output rate is free.
-    if (legacy or _OUTPUT_FAQ_QUESTION in website_code) and _OUTPUT_FREE_FAQ not in website_code:
+    # While the site still asks the question, whichever llms.txt layout is
+    # live, it must give exactly the pinned answer, once.
+    asked = website_code.count(_OUTPUT_FAQ_QUESTION)
+    if (legacy or asked) and not (asked == 1 and website_code.count(_OUTPUT_FREE_FAQ) == 1):
         raise RuntimeError("scaledown: input-only billing commitment missing")
     amount = Decimal(rate) * 1_000_000
     if amount != amount.to_integral_value() or not 0 < amount <= 1_000_000_000:
