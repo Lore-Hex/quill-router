@@ -541,6 +541,12 @@ CREATE INDEX IF NOT EXISTS auction_events_minute_tape
     ON auction_events (grade, at DESC) INCLUDE (clear_id)
     WHERE kind = 'round_cleared' AND NOT (detail ? 'solo');
 
+-- Seek the last match without walking every empty minute of a quiet book.
+-- Older events without a volume field are checked against auction_clears.
+CREATE INDEX IF NOT EXISTS auction_events_matched_minute
+    ON auction_events (grade, at DESC) INCLUDE (clear_id)
+    WHERE kind = 'round_cleared' AND NOT (detail ? 'solo') AND NOT (detail @> '{"volume":0}');
+
 CREATE OR REPLACE FUNCTION auction_events_refuse_change() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN

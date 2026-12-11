@@ -167,6 +167,7 @@
       const data = await response.json();
       if (pending !== request) return;
       const end = Date.parse(data.end_exclusive);
+      const prior = data.prior_trade ?? null;
       const positive = n => Number.isSafeInteger(n) && n > 0;
       if (data.book !== selected || data.window_minutes !== 1440 ||
           data.price_unit !== 'microdollars_per_billion_weighted_tokens' ||
@@ -174,12 +175,13 @@
           data.rounds_recorded < 0 || data.rounds_recorded > 1440 ||
           !Array.isArray(data.index_by_minute) || data.index_by_minute.length !== data.window_minutes ||
           !data.index_by_minute.every(n => n === null || positive(n)) ||
+          (prior !== null && (!positive(prior.price) || !(Date.parse(prior.at) < end - 86400000))) ||
           !Array.isArray(data.trades) || data.trades.length > data.rounds_recorded ||
           !data.trades.every(t => positive(t.price) && (t.index === null || positive(t.index)) &&
             Date.parse(t.at) >= end - 86400000 && Date.parse(t.at) < end)) throw new Error('Invalid tape');
       trades = data.trades;
       const byMinute = new Map(trades.map(t => [Math.floor(Date.parse(t.at) / 60000) * 60000, t]));
-      let last = null;
+      let last = prior;
       minutes = data.index_by_minute.map((index, i) => {
         const ms = end - (data.window_minutes - i) * 60000;
         const trade = byMinute.get(ms);
@@ -188,21 +190,25 @@
       });
       const grade = selected.split('-')[0];
       indexLabel.textContent = grade[0].toUpperCase() + grade.slice(1) + ' index';
-      results.hidden = !trades.length && !data.index_by_minute.some(positive);
+      results.hidden = !last && !data.index_by_minute.some(positive);
       rows.closest('details').hidden = !trades.length;
       const windowEnd = '24 hours ending ' + minute(end) + ' UTC.';
-      if (trades.length) {
-        const last = trades[0];
+      if (last) {
         const latest = document.createElement('strong');
         latest.textContent = rate(last.price);
         const unit = document.createElement('span');
         unit.textContent = '/M input';
-        const compare = document.createElement('b');
-        compare.textContent = last.index === null ? 'No index published' : difference(last.price, last.index);
         const stamp = document.createElement('small');
-        stamp.textContent = 'Latest match ' + minute(last.at) + ' UTC · ' + trades.length + ' of ' +
-          data.rounds_recorded + ' recorded rounds matched · ' + windowEnd;
-        status.replaceChildren(latest, unit, compare, stamp);
+        stamp.textContent = 'Last clear ' + minute(last.at) + ' UTC · ' + (trades.length ?
+          trades.length + ' of ' + data.rounds_recorded + ' recorded rounds matched' : 'No matches in window') +
+          ' · ' + windowEnd;
+        status.replaceChildren(latest, unit);
+        if (trades.length) {
+          const compare = document.createElement('b');
+          compare.textContent = last.index === null ? 'No index published' : difference(last.price, last.index);
+          status.append(compare);
+        }
+        status.append(stamp);
       } else {
         status.textContent = (data.rounds_recorded ? 'No matches in ' + data.rounds_recorded + ' recorded rounds. ' :
           'No scheduled rounds recorded for this book. ') + windowEnd;

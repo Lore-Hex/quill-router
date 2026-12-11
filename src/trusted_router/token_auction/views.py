@@ -168,6 +168,13 @@ class TapeRound:
 
 
 @dataclass(frozen=True, slots=True)
+class MinuteHistory:
+    rounds: tuple[TapeRound, ...]
+    prior_trade: TapeRound | None
+    prior_lookup_ready: bool
+
+
+@dataclass(frozen=True, slots=True)
 class TapeDay:
     """Public UTC-day summary of one grade's rounds."""
 
@@ -929,17 +936,21 @@ class AuctionViews:
 
     # --- Public tape ---------------------------------------------------------
 
-    def minute_history(self, grade: str, *, end: datetime) -> tuple[TapeRound, ...]:
-        """Scheduled rounds in the 24 hours before an exclusive UTC minute boundary.
+    def minute_history(self, grade: str, *, end: datetime) -> MinuteHistory:
+        """Scheduled rounds in a 24h window, plus the preceding match if available.
 
         Never includes Instant pay-as-bid fills or identities of either party.
         """
         _require_identifier(grade, "grade")
         end = _require_aware_datetime(end, "end").replace(second=0, microsecond=0)
+        start = end - timedelta(days=1)
         with self._read_tx(repeatable_read=True) as conn:
             # During a rolling schema update never fall back to scanning the audit log.
             ready = conn.execute(
-                "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('auction_events_minute_tape')"
+                """SELECT EXISTS(SELECT FROM pg_index WHERE indisvalid AND indrelid = to_regclass('auction_events')
+                                 AND indexrelid = to_regclass('auction_events_minute_tape')),
+                          EXISTS(SELECT FROM pg_index WHERE indisvalid AND indrelid = to_regclass('auction_events')
+                                 AND indexrelid = to_regclass('auction_events_matched_minute'))"""
             ).fetchone()
             if not ready or not ready[0]:
                 raise ViewUnavailable("minute tape index is not available")
@@ -952,9 +963,23 @@ class AuctionViews:
                   AND e.kind = 'round_cleared' AND NOT (e.detail ? 'solo')
                 ORDER BY e.at DESC LIMIT 1440
                 """,
-                [grade, end - timedelta(days=1), end],
+                [grade, start, end],
             ).fetchall()
-            return tuple(_tape_round_from_row(row) for row in rows)
+            prior = None
+            if ready[1]:
+                prior = conn.execute(
+                    """
+                    SELECT c.grade, c.cleared_at, c.index_level, c.price, c.volume,
+                           c.demand_at_price, c.supply_at_price
+                    FROM auction_events e JOIN auction_clears c ON c.clear_id = e.clear_id AND c.grade = e.grade
+                    WHERE e.grade = %s AND e.at < %s AND c.volume > 0 AND c.price IS NOT NULL
+                      AND e.kind = 'round_cleared' AND NOT (e.detail ? 'solo') AND NOT (e.detail @> '{"volume":0}')
+                    ORDER BY e.at DESC LIMIT 1
+                    """,
+                    [grade, start],
+                ).fetchone()
+            return MinuteHistory(tuple(_tape_round_from_row(row) for row in rows),
+                                 _tape_round_from_row(prior) if prior else None, ready[1])
 
     def list_grades(self) -> tuple[TapeGrade, ...]:
         """Return every registered grade ordered by grade name ascending.
