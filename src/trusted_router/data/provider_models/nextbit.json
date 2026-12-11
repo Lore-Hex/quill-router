@@ -442,7 +442,7 @@
     }
   ],
   "source": "https://api.nextbit256.com/v1/models",
-  "generated_at": "2026-12-11T13:29:36Z",
+  "generated_at": "2026-12-11T17:20:39Z",
   "price_scale": "microdollars_per_million",
   "model_count": 11
 }
