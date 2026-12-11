@@ -71,6 +71,15 @@ def test_cached_snapshot_survives_gzip_then_identity(monkeypatch):
         return [TapeRound(book, end - timedelta(minutes=i), 100 + i, 125, 3, 120, 130) for i in range(1, 200)]
 
     monkeypatch.setattr(pool_portal, "pool_exchange", lambda _: SimpleNamespace(views=SimpleNamespace(minute_history=read)))
+    # One minute throughout, so every request is served from the same cache entry.
+    from trusted_router.routes import pool_prices
+
+    class _Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 11, 3, 0, 30, tzinfo=UTC)
+
+    monkeypatch.setattr(pool_prices, "datetime", _Frozen)
     app = FastAPI()
     register_pool_prices(app, Settings(auction_enabled=True, auction_database_url="postgresql://unused@127.0.0.1:9/unused"))
     app.add_middleware(GZipMiddleware, minimum_size=1_000)
