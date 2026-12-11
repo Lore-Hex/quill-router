@@ -65,6 +65,10 @@ class Reference:
         self.committed = committed
         return committed
 
+    def preflight_checkpoint(self, value):
+        if prepare := getattr(self.source, 'preflight_checkpoint', None):
+            prepare(value)
+
     def ingest(self, rows):
         self.source.ingest(rows)
         if len(rows) == 1 and rows[0]['event'] == 'growth.sync_completed':

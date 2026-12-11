@@ -73,17 +73,54 @@ def compact(state):
                      'values': values, 'pairs': pairs, 'sha256': checksum.hexdigest()}}
 
 
+def compact_rows(state):
+    """Keep source row order and field presence; store repeated field names only once."""
+    result = compact(state)
+    layouts = {}
+    for field in ('events', 'daily'):
+        rows = []
+        for row in result[field]:
+            keys = tuple(row)
+            index = layouts.setdefault(keys, len(layouts))
+            rows.append([index, *row.values()])
+        result[field] = rows
+    result[MARKER].update(version=3, layouts=[list(keys) for keys in layouts])
+    return result
+
+
+def restore_rows(state, header):
+    layouts = header.get('layouts')
+    if not isinstance(layouts, list) or len(layouts) > MAX_HASHES:
+        raise ValueError('invalid checkpoint row layouts')
+    for keys in layouts:
+        if (not isinstance(keys, list) or 'event_id' not in keys or
+                not all(type(k) is str for k in keys) or len(set(keys)) != len(keys)):
+            raise ValueError('invalid checkpoint row keys')
+    result = dict(state)
+    for field in ('events', 'daily'):
+        rows = []
+        for row in state[field]:
+            if (not isinstance(row, list) or not row or type(row[0]) is not int or
+                    not 0 <= row[0] < len(layouts) or len(row) != 1 + len(layouts[row[0]])):
+                raise ValueError('invalid checkpoint row shape')
+            rows.append(dict(zip(layouts[row[0]], islice(row, 1, None), strict=True)))
+        result[field] = rows
+    return result
+
+
 def expand(state):
     if MARKER not in state:
         return state
     header = state[MARKER]
-    if (not isinstance(header, dict) or header.get('version') != 2 or
+    if (not isinstance(header, dict) or header.get('version') not in (2, 3) or
             'watermark' in state or 'hashes' in state):
         raise ValueError('ambiguous or unknown growth checkpoint format')
     known = len(state['events']) + len(state['daily'])
     count = header['count']
     if type(count) is not int or not known <= count <= MAX_HASHES:
         raise ValueError('invalid checkpoint index count')
+    if header['version'] == 3:
+        state = restore_rows(state, header)
     hashes = {}
     checksum = hashlib.sha256()
     for key, value in zip(known_keys(state), unpack_blocks(header['values'], known, 32), strict=True):
