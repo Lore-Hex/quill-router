@@ -4548,6 +4548,33 @@ def _settle_gateway_authorization(
     user_model_pair = _authorized_user_model_pair(authorization)
     selected_endpoint = _select_authorized_endpoint(authorization, body)
     if selected_endpoint is None:
+        missing_here = _authorized_endpoint_missing_here(authorization, body)
+        if missing_here is not None:
+            # Authorized, but this revision's catalog does not list the
+            # endpoint: during a rollout the authorize ran on a revision
+            # whose hourly manifest admitted a route this older one still
+            # leaves out. A 400 here is a terminal refusal (the gateway's
+            # outbox files it as dead and the charge is lost); a 503 is
+            # retried, and the retry reaches a revision that can price it.
+            # The snapshot settle's designed 503 writes the line the
+            # "settle 503 not marked retryable" policy pairs with each settle
+            # or refund 503, and is not a Sentry error event.
+            from trusted_router.services.async_settle_handler import unavailable
+
+            logger.warning(
+                "billing.settle_endpoint_not_in_this_catalog authorization_id=%s "
+                "endpoint_id=%s kind=%s",
+                _log_value(authorization.id),
+                _log_value(missing_here),
+                "settle" if success else "refund",
+            )
+            raise unavailable(SETTLE_ENDPOINT_NOT_IN_THIS_CATALOG)
+        logger.warning(
+            "billing.settle_endpoint_not_authorized authorization_id=%s endpoint_id=%s kind=%s",
+            _log_value(authorization.id),
+            _log_value(body.selected_endpoint_id or "-"),
+            "settle" if success else "refund",
+        )
         raise api_error(
             400,
             "selected endpoint was not authorized for this gateway request",
@@ -6562,6 +6589,42 @@ def _select_authorized_endpoint(
         return None
     model = MODELS.get(selected_model_id)
     return default_endpoint_for_model(model) if model is not None else None
+
+
+# The reason= of the designed 503 a settle or refund answers when its
+# authorized endpoint is missing from this process's catalog.
+SETTLE_ENDPOINT_NOT_IN_THIS_CATALOG = "endpoint_not_in_this_catalog"
+
+
+def _authorized_endpoint_missing_here(
+    authorization: Any, body: GatewaySettleRequest
+) -> str | None:
+    """The endpoint id _select_authorized_endpoint found authorized but could
+    not resolve in this process's catalog, or None when its None meant the
+    selection itself was not authorized.
+
+    The catalog is built when the process starts, from the provider manifests
+    of its own release, so two revisions serving one rollout can disagree
+    about which routes exist. The authorization is the authority on what was
+    authorized; the local catalog only says whether this revision can price
+    it."""
+    if _authorized_user_model_pair(authorization) is not None:
+        return None
+    selected_endpoint_id = body.selected_endpoint_id
+    if selected_endpoint_id is not None:
+        authorized_endpoint_ids = authorization.candidate_endpoint_ids or []
+        if not authorized_endpoint_ids and authorization.endpoint_id:
+            authorized_endpoint_ids = [authorization.endpoint_id]
+        if selected_endpoint_id not in authorized_endpoint_ids:
+            return None
+    else:
+        selected_model_id = body.selected_model_id or authorization.model_id
+        if selected_model_id != authorization.model_id or not authorization.endpoint_id:
+            return None
+        selected_endpoint_id = authorization.endpoint_id
+    if _endpoint_for_id_compat(selected_endpoint_id) is not None:
+        return None
+    return str(selected_endpoint_id)
 
 
 _PRE_RENAME_ERGO_ENDPOINTS = {
