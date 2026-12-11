@@ -5,8 +5,9 @@
 /* Desktop and tablet follow the design: 96px above the hero plus the headline's 32px, 64px below it. Phones fill the first screen (below). */
 .v3-hero{padding:96px 0 64px;text-align:center}
 .v3-hero .wrap{display:flex;flex-direction:column;align-items:center}
-.v3-hero h1{max-width:1100px;margin-top:32px;font-size:clamp(48px,calc(3.4rem + 4.6vw),104px);line-height:.96;font-weight:300;letter-spacing:-.02em;text-wrap:balance}
-.v3-paths{max-width:1100px;margin-top:32px;color:var(--ink);font:450 clamp(22px,calc(1rem + .9vw),32px)/1.6 var(--font-sans);letter-spacing:-.005em;text-wrap:pretty}
+/* Headline at the kit's Display 2 size (72px), one step under the design's Display 1, with a 22px sentence. Phones set their own below. */
+.v3-hero h1{max-width:1100px;margin-top:32px;font-size:clamp(40px,calc(2rem + 3.5vw),72px);line-height:.96;font-weight:300;letter-spacing:-.02em;text-wrap:balance}
+.v3-paths{max-width:860px;margin-top:32px;color:var(--ink);font:450 22px/1.6 var(--font-sans);letter-spacing:-.005em;text-wrap:pretty}
 .v3-paths a{color:inherit;text-decoration:underline;text-decoration-thickness:2px;text-underline-offset:.18em;text-decoration-color:var(--purple);transition:text-decoration-color .15s}
 .v3-paths a:hover{text-decoration-color:var(--ink)}
 .v3-paths a:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
