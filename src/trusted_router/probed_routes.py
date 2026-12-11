@@ -9,10 +9,10 @@ snapshot (scripts/pricing/refresh_inputs.py). Import catalog modules only.
 
 from __future__ import annotations
 
-from trusted_router.provider_contracts import INPUT_ONLY_PROVIDER_MODELS
+from trusted_router.provider_contracts import TASK_INPUT_PROVIDER_MODELS
 
 
-def rotation_candidates(*, include_input_only: bool = True) -> dict[str, list[str]]:
+def rotation_candidates(*, include_task_input: bool = True) -> dict[str, list[str]]:
     """Map each provider to the model IDs it serves via a prepaid (Credits)
     endpoint. Iterates ENDPOINTS rather than Model.prepaid_available (a catalog
     dedup marker) so supplemental provider-native models are covered too."""
@@ -32,8 +32,8 @@ def rotation_candidates(*, include_input_only: bool = True) -> dict[str, list[st
             # This probe streams text. Toolcall needs functions and cannot stream.
             continue
         if (
-            not include_input_only
-            and (endpoint.provider, endpoint.model_id) in INPUT_ONLY_PROVIDER_MODELS
+            not include_task_input
+            and (endpoint.provider, endpoint.model_id) in TASK_INPUT_PROVIDER_MODELS
         ):
             continue
         if provider_model_retired(

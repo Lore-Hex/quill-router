@@ -248,6 +248,12 @@ INPUT_ONLY_PROVIDER_MODELS = frozenset(
 )
 INPUT_ONLY_PROVIDER_MODELS |= {("cloudflare-workers-ai", "cloudflare/clairic")}
 EXACT_GLOBAL_SETTLEMENT_PROVIDER_MODELS |= INPUT_ONLY_PROVIDER_MODELS
+# Chat routes that answer only their own task input, never a free-form prompt.
+# The route probes send them the catalog's documented example input, and the
+# tokens/second benchmark leaves them out. This is not a pricing class: Relace's
+# apply model bills input and output tokens, but rejects anything that is not
+# <code>...</code> and <update>...</update>.
+TASK_INPUT_PROVIDER_MODELS = INPUT_ONLY_PROVIDER_MODELS | {("relace", "relace/relace-apply-3")}
 PASSTHROUGH_RETAIL_PROVIDER_MODELS = frozenset(
     {
         ("scaledown", "scaledown/toolcall"),

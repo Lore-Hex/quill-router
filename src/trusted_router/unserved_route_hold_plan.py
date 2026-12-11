@@ -41,9 +41,13 @@ HOLD_HOURS = 24
 # A route that re-qualifies within this long after its hold lifted is the same
 # problem again, so its next hold doubles, up to MAX_HOLD_HOURS. The window
 # must cover a lift reaching production (a refresh plus a snapshot rollout,
-# see route_health.ROUTE_HOLD_APPLY_DEADLINE) plus the six-hour outage rule
-# and its re-hold; a test pins that.
-REQUALIFY_WINDOW = timedelta(hours=24)
+# see route_health.ROUTE_HOLD_APPLY_DEADLINE), the route's return to the probe
+# rotation, the six-hour outage rule and its re-hold. Routes that stayed down
+# in December 2026 re-qualified 31 to 67 hours after their lifts, so a 24-hour
+# window made every one of those a first 24-hour hold: the escalation and its
+# route-hold-repeat alert never fired, and each lift sent customers back to a
+# broken route for a day. A test pins that.
+REQUALIFY_WINDOW = timedelta(hours=96)
 MAX_HOLD_HOURS = 7 * 24
 # Hold stamps and evidence timestamps tolerate this much clock skew.
 MAX_CLOCK_SKEW = timedelta(minutes=5)

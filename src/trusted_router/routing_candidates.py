@@ -109,7 +109,7 @@ from trusted_router.catalog_privacy import (
 )
 from trusted_router.catalog_registry import MODEL_ENDPOINTS, MODELS
 from trusted_router.gateway_confidential_routes import gateway_supports_floor
-from trusted_router.provider_contracts import INPUT_ONLY_PROVIDER_MODELS
+from trusted_router.provider_contracts import TASK_INPUT_PROVIDER_MODELS
 
 # Compatibility re-export. Privacy remains the leaf implementation; older
 # callers import this symbol from routing_candidates and rely on object identity.
@@ -136,7 +136,7 @@ def validate_auto_model_order(order: str | None = None) -> None:
     task_ids = [
         model_id
         for model_id in raw_ids
-        if any(model_id == task_id for _, task_id in INPUT_ONLY_PROVIDER_MODELS)
+        if any(model_id == task_id for _, task_id in TASK_INPUT_PROVIDER_MODELS)
     ]
     if task_ids:
         raise InvalidAutoModelOrder(
@@ -602,7 +602,7 @@ def _is_regular_chat_model(model: Model) -> bool:
         model.id not in META_MODEL_IDS
         and not model.internal_only
         and offers_chat(model)
-        and (model.provider, model.id) not in INPUT_ONLY_PROVIDER_MODELS
+        and (model.provider, model.id) not in TASK_INPUT_PROVIDER_MODELS
     )
 
 

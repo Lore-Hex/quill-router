@@ -40,9 +40,9 @@ def throughput_candidates(*, limit: int = 200) -> list[tuple[str, str]]:
 
     from trusted_router.provider_ranking import measured_provider_rank
 
-    # Input-only task APIs have no metered output-token stream to benchmark.
-    # They remain covered by the normal availability rotation.
-    pool = rotation_candidates(include_input_only=False)
+    # Task APIs answer only their own input, so they have no free-form token
+    # stream to benchmark. They remain covered by the availability rotation.
+    pool = rotation_candidates(include_task_input=False)
     routes = [(provider, model) for provider, models in pool.items() for model in models]
     if not routes:
         return []
