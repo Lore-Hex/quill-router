@@ -3,7 +3,7 @@
   "source": "https://api.cloudflare.com/client/v4/accounts/2698c706fd4793c818af14adad4e1a39/ai/models/search?per_page=100",
   "generated_at": "2026-12-06T01:12:27Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 42,
+  "model_count": 43,
   "models": [
     {
       "display_name": "@cf/aisingapore/gemma-sea-lion-v4-27b-it",
@@ -974,6 +974,35 @@
       "routable": false,
       "routable_reason": "awaiting-price",
       "unresolved_since": "2026-11-18"
+    },
+    {
+      "display_name": "Cloudflare Clef 2",
+      "title": "@cf/cloudflare/clef-2",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "supported_features": [],
+      "supported_sampling_parameters": [],
+      "documentation": {
+        "description": "Cloudflare-hosted model for typed decisions, not open-ended chat.",
+        "input_format": "POST /v1/decide with text or JSON state and 1-64 boolean, choice or score questions. This route does not accept images.",
+        "output_format": "Typed answers and probabilities. Only reported input tokens are billed.",
+        "example_input": "{\"model\": \"cloudflare/clef-2\", \"state\": \"The light is on.\", \"questions\": {\"on\": {\"type\": \"noul\", \"instructions\": \"Is the light on?\"}}}"
+      },
+      "id": "cloudflare/clef-2",
+      "upstream_id": "@cf/cloudflare/clef-2",
+      "routable": true,
+      "context_length": 65536,
+      "input_token_price_per_m": 240000,
+      "output_token_price_per_m": 0
     }
   ]
 }

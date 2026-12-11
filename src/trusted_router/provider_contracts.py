@@ -313,6 +313,7 @@ FIREWORKS_NATIVE_PROTOCOLS = {
     "fireworks/rune": ("accounts/fireworks/models/rune", "decide"),
 }
 SYSTEM_ONE_ROUTES = {
+    "cloudflare/clef-2": ("cloudflare-workers-ai", "@cf/cloudflare/clef-2"),
     "fireworks/rune": ("fireworks", "accounts/fireworks/models/rune"),
     "microsoft/microsoft-decision-1.1": ("azure", "tr-decision-1-1"),
     **{mid: ("upstage", mid.removeprefix("upstage/")) for mid in SOLAR_DECISIONS},

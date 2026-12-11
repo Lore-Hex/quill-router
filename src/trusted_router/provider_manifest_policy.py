@@ -127,6 +127,7 @@ def decision_manifest_price_is_valid(row: dict[str, Any]) -> bool:
             re.fullmatch(r"decisionmodelsio(?:-eu)?/[a-z0-9]+(?:-[a-z0-9]+)*", model_id) is not None
             or rune
             or (model_id == "cloudflare/clef-flash" and row.get("upstream_id") == "clef-flash")
+            or (model_id == "cloudflare/clef-2" and row.get("upstream_id") == "@cf/cloudflare/clef-2")
             or (model_id == "google/gemini-decision-1" and row.get("upstream_id") == "gemini-decision-1")
             or (model_id == "microsoft/microsoft-decision-1.1" and row.get("upstream_id") == "tr-decision-1-1"
                 and row.get("azure_model_name") == "Microsoft-Decision-1.1" and row.get("azure_model_version") == "1"
