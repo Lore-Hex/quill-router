@@ -1,12 +1,29 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
 import pytest
 
 from scripts.pricing.providers import bfl
+from trusted_router.provider_manifest_policy import provider_manifest_row_pricing_deadlines
+
+
+def test_quality_promo_is_exact_time_bounded_and_isolated() -> None:
+    before = datetime(2026, 12, 11, tzinfo=UTC)
+    html = ('<h3><a>FLUX 3.1 Image Quality</a><span class="pricing-badge--promo">50% off until 17 Dec</span></h3>'
+            '<dl><dt>1K</dt><dd><s>$0.03</s><span class="pricing-price--promo">$0.015/img</span></dd></dl>')
+    assert bfl._quality_promo(html, before)
+    assert not bfl._quality_promo(html, bfl.QUALITY_PROMO_END)
+    for invalid in (html + html, html.replace("17 Dec", "7 Jan"), html.replace("Quality", "Fast"),
+                    html.replace("$0.015", "$0.03"), html.replace("1K", "2K"), html.replace("$0.03", "$0.30")):
+        assert not bfl._quality_promo(invalid, before)
+    deadlines = provider_manifest_row_pricing_deadlines('bfl', {'models': [
+        {'id': bfl.FLUX3}, {'id': bfl.FLUX31, 'pricing_valid_until': bfl.QUALITY_PROMO_END.isoformat()}]})
+    assert deadlines == {bfl.FLUX31: bfl.QUALITY_PROMO_END}
+    assert provider_manifest_row_pricing_deadlines('bfl', {'models':[{'id':bfl.FLUX31}]})[bfl.FLUX31] < before
 
 
 def calculator_html(cards: list[dict[str, Any]]) -> str:

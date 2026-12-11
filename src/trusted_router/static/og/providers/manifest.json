@@ -109,10 +109,10 @@
   },
   "bfl": {
     "card_version": 2,
-    "model_count": 7,
+    "model_count": 8,
     "name": "Black Forest Labs",
     "privacy": "Policy documented",
-    "route_count": 7,
+    "route_count": 8,
     "route_mode": "Prepaid",
     "slug": "bfl"
   },

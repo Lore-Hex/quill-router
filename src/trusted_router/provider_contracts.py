@@ -350,6 +350,7 @@ QCP_1044_GCP_ROUTES = frozenset({
     ("perceptron-inc", "perceptron/perceptron-mk1.5"),
     ("bfl", "black-forest-labs/flux-3-image-klein"),
     ("bfl", "black-forest-labs/flux-3-image"),
+    ("bfl", "black-forest-labs/flux-3-1-image"),
     ("krea", "krea/krea-2-large"),
     ("krea", "krea/krea-2-medium-turbo"),
     ("recraft", "recraft/recraft-v4.1-flash-v2"),

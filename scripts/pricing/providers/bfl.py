@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,9 @@ PRICING_URL = "https://docs.bfl.ml/quick_start/pricing"
 CALCULATOR_URL = "https://bfl.ai/pricing"
 KLEIN3 = "black-forest-labs/flux-3-image-klein"
 FLUX3 = "black-forest-labs/flux-3-image"
+FLUX31 = "black-forest-labs/flux-3-1-image"
+# BFL says "until 17 Dec" without a timezone. Stop selling the discount early.
+QUALITY_PROMO_END = datetime(2026, 12, 16, 0, tzinfo=UTC)
 GRID_MODELS = {"/models/flux-3-image-klein": KLEIN3, "/models/flux-3-image": FLUX3}
 MANIFEST_PATH = (
     Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/bfl.json"
@@ -127,6 +131,25 @@ def _parse_calculator_pricing(html: str) -> dict[str, int]:
     return prices
 
 
+def _quality_promo(html: str, now: datetime) -> bool:
+    if now >= QUALITY_PROMO_END:
+        return False
+    headings = [h for h in BeautifulSoup(html, "html.parser").select("h3")
+                if h.a and h.a.get_text(strip=True) == "FLUX 3.1 Image Quality"]
+    if len(headings) != 1:
+        return False
+    badge = headings[0].select_one(".pricing-badge--promo")
+    grid = headings[0].find_next_sibling()
+    if not badge or badge.get_text(strip=True) != "50% off until 17 Dec" or grid is None or grid.name != "dl":
+        return False
+    cells = [t.find_next_sibling() for t in grid.select("dt") if t.get_text(strip=True) == "1K"]
+    if len(cells) != 1 or cells[0] is None or cells[0].name != "dd":
+        return False
+    was, active = cells[0].select("s"), cells[0].select(".pricing-price--promo")
+    return (len(was) == len(active) == 1 and was[0].get_text(strip=True) == "$0.03"
+            and active[0].get_text(strip=True) == "$0.015/img")
+
+
 def fetch() -> ProviderPricingResult:
     global _DISCOVERED_ROWS  # noqa: PLW0603
     key = os.environ.get("BFL_API_KEY", "").strip()
@@ -135,8 +158,13 @@ def fetch() -> ProviderPricingResult:
     html = fetch_html(PRICING_URL)
     fixed_prices = _parse_pricing(html)
     pricing_source = PRICING_URL
+    offers = dict(MODELS)
     if any(model_id not in fixed_prices for model_id, _ in MODELS.values()):
-        fixed_prices = _parse_calculator_pricing(fetch_html(CALCULATOR_URL))
+        calculator = fetch_html(CALCULATOR_URL)
+        fixed_prices = _parse_calculator_pricing(calculator)
+        if _quality_promo(calculator, datetime.now(UTC)):
+            offers["FLUX 3.1 Image (Quality, 1K)"] = (FLUX31, "flux-3.1-image")
+            fixed_prices[FLUX31] = 15_000
         pricing_source = CALCULATOR_URL
     with httpx.Client(timeout=20, follow_redirects=False) as client:
         catalog = client.get(OPENAPI_URL)
@@ -145,7 +173,7 @@ def fetch() -> ProviderPricingResult:
         credits = client.get("https://api.bfl.ai/v1/credits", headers={"x-key": key})
         credits.raise_for_status()
     rows: dict[str, dict[str, Any]] = {}
-    for name, (model_id, upstream_id) in MODELS.items():
+    for name, (model_id, upstream_id) in offers.items():
         fixed = fixed_prices.get(model_id)
         if fixed is None or f"/v1/{upstream_id}" not in paths:
             continue
@@ -162,6 +190,8 @@ def fetch() -> ProviderPricingResult:
             "routable": True,
             "status": 1,
         }
+        if model_id == FLUX31:
+            rows[model_id]["pricing_valid_until"] = QUALITY_PROMO_END.isoformat()
     guard_fixed_output_prices(MANIFEST_PATH, rows)
     prices = {model_id: ModelPrice(0, 0) for model_id in rows}
     errors = validate(prices, [model_id for model_id, _ in MODELS.values()], allow_all_zero=True)
@@ -184,4 +214,5 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         discovered_rows=_DISCOVERED_ROWS,
         source_url=OPENAPI_URL,
         pricing_source_url=result.fetched_url,
+        operator_hold_reasons={FLUX31: "unqualified-tariff"} if FLUX31 not in _DISCOVERED_ROWS else {},
     )
