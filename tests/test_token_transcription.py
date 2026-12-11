@@ -32,21 +32,23 @@ def token_authorize(client: TestClient, key: str, **changes: Any) -> Any:
     })
 
 
-def test_token_audio_reserves_and_settles_exactly_once(client: TestClient, transcription_key: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    response = token_authorize(client, transcription_key)
+@pytest.mark.parametrize("model,provider,expected", [(MODEL, "tinfoil", 844), ("google/gemini-3.5-transcribe", "google-ai-studio", 14770)])
+def test_token_audio_reserves_and_settles_exactly_once(client: TestClient, transcription_key: str, monkeypatch: pytest.MonkeyPatch, model: str, provider: str, expected: int) -> None:
+    response = authorize(client, transcription_key, model=model, provider={"only": [provider], "allow_fallbacks": False},
+                         estimated_input_tokens=MAX_INPUT_TOKENS, max_output_tokens=MAX_OUTPUT_TOKENS)
     assert response.status_code == 200, response.text
     auth = response.json()["data"]
     assert auth["additional_cost_reservation_microdollars"] == 0
     assert auth["estimated_cost_microdollars"] > 0
     from dataclasses import replace
-    endpoint = catalog.endpoints_for_model(MODEL)[0]
+    endpoint = catalog.endpoints_for_model(model)[0]
     monkeypatch.setitem(catalog.MODEL_ENDPOINTS, endpoint.id, replace(endpoint,
         prompt_price_microdollars_per_million_tokens=90_000_000,
         completion_price_microdollars_per_million_tokens=90_000_000))
     body = settle(auth, actual_input_tokens=1000, actual_output_tokens=1000)
     result = client.post("/v1/internal/gateway/settle", json=body)
     assert result.status_code == 200, result.text
-    assert result.json()["data"]["cost_microdollars"] == 844
+    assert result.json()["data"]["cost_microdollars"] == expected
     replay = client.post("/v1/internal/gateway/settle", json=body)
     assert replay.status_code == 200, replay.text
     assert replay.json()["data"]["generation_id"] == result.json()["data"]["generation_id"]

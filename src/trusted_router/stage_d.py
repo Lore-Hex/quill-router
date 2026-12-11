@@ -25,7 +25,10 @@ ESTIMATED_USAGE_SNAPSHOT_REASON = "abliterate_estimated_usage"
 SPEECH_SNAPSHOT_REASON = "speech_token_usage"
 TRANSCRIPTION_SNAPSHOT_REASON = "transcription_token_usage"
 FETCH_SNAPSHOT_REASON = "fetch_request_fee"
-TRANSCRIPTION_SNAPSHOT_MODELS = frozenset({"mistralai/voxtral-small-24b"})
+TRANSCRIPTION_SNAPSHOT_ROUTES = frozenset({
+    ("tinfoil", "mistralai/voxtral-small-24b"),
+    ("google-ai-studio", "google/gemini-3.5-transcribe"),
+})
 SPEECH_SNAPSHOT_MODELS = frozenset({
     "google/gemini-3.8-flash-tts", "google/gemini-3.8-flash-lite-tts",
 })
@@ -66,9 +69,10 @@ def billing_pricing_snapshot(authorization: GatewayAuthorization) -> dict[str, A
     ):
         return None
     if authorization.stage_d_reason == TRANSCRIPTION_SNAPSHOT_REASON and (
-        authorization.provider != "tinfoil"
-        or authorization.model_id not in TRANSCRIPTION_SNAPSHOT_MODELS
-        or any(model not in TRANSCRIPTION_SNAPSHOT_MODELS for model in authorization.candidate_model_ids)
+        (authorization.provider, authorization.model_id) not in TRANSCRIPTION_SNAPSHOT_ROUTES
+        or any(model != authorization.model_id for model in authorization.candidate_model_ids)
+        or any(endpoint != f"{authorization.model_id}@{authorization.provider}/prepaid"
+               for endpoint in authorization.candidate_endpoint_ids)
     ):
         return None
     if authorization.stage_d_reason == SPEECH_SNAPSHOT_REASON and (

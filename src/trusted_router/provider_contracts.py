@@ -323,7 +323,12 @@ QCP_1066_ASR_ROUTES = frozenset({
     ("elevenlabs", "elevenlabs/scribe-v2"), ("elevenlabs", "elevenlabs/scribe-v2-medical"),
     ("together", "nvidia/parakeet-tdt-0.6b-v3"),
 })
-GCP_METERED_ASR_ROUTES = frozenset({("openai", "openai/gpt-transcribe")})
+GCP_METERED_ASR_ROUTES = frozenset({
+    ("google-cloud-speech", "google/chirp-3"),
+    ("openai", "openai/gpt-transcribe"), ("fish-audio", "fish-audio/transcribe-1-pro"),
+    ("fish-audio", "fish-audio/transcribe-2-pro"), ("grok", "x-ai/grok-stt-2.0"),
+    ("meta", "meta/muse-voice-transcribe-1.0"), ("google-ai-studio", "google/gemini-3.5-transcribe"),
+})
 # QCP #1044 runs these exact new or repaired native routes on GCP only.
 QCP_1044_GCP_ROUTES = frozenset({
     *(("cohere", "cohere/" + native) for native in COHERE_COMMAND_NATIVE),
@@ -385,7 +390,8 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     **{("deepinfra", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in DEEPINFRA_ADDITIONAL_AUDIO},
     **{route: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
-       for route in QCP_1044_GCP_ROUTES | QCP_1066_ASR_ROUTES | GCP_METERED_ASR_ROUTES},
+       for route in QCP_1044_GCP_ROUTES | QCP_1066_ASR_ROUTES | GCP_METERED_ASR_ROUTES if route[0] != "google-cloud-speech"},
+    ("google-cloud-speech", "google/chirp-3"): frozenset({"us-central1", "us-east4", "us-west1"}),
     **{("mistral", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in MISTRAL_TYPED_MODELS},
     # QCP #1025 admits this managed identity. A control-plane rollout

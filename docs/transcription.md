@@ -27,14 +27,7 @@ JSON requests accept `input_audio: {"data": "<base64>", "format": "wav"}` instea
 
 ## Models and billing
 
-| Model | Provider | Upstream billing unit |
-| --- | --- | --- |
-| `openai/whisper-large-v3-turbo` | Tinfoil | Request |
-| `openai/whisper-1` | OpenAI | Audio duration |
-| `mistralai/voxtral-mini-2602` | Mistral | Audio duration |
-| `openai/whisper-large-v3` | Privatemode | Audio duration |
-| `mistralai/voxtral-mini-3b-2507` | Privatemode | Audio duration |
-| `mistralai/voxtral-small-24b` | Tinfoil | Reported input and output tokens |
+Use the [live file-transcription catalog](https://api.trustedrouter.com/v1/models?output_modalities=transcription) for model IDs, supported options and customer rates. Duration-priced models publish a rate per audio minute or audio hour; both bill by whole seconds. Other models bill per request or by reported tokens. A realtime speech model is not necessarily available for file uploads.
 
 Read current customer prices and limits from `/v1/models?output_modalities=transcription`. Duration is measured inside the enclave, rounded up to whole seconds, and reserved before invoking the provider. The reserved rate is frozen through settlement. A successful response includes `usage.cost` in USD and `usage.seconds`, plus an `X-Generation-Id` header. Silence can legitimately return empty text and is billed as a successful transcription. Provider failures refund the hold. Settlement must succeed before the transcript is returned.
 
@@ -47,6 +40,7 @@ The router does not silently switch these models or providers. BYOK, signed infe
 ## Formats and limits
 
 - MP3 and PCM16 WAV only. WAV must have one or two channels at 8 to 48 kHz.
+- `google/chirp-3` uses synchronous Google Cloud Speech-to-Text V2 in the US. It accepts mono WAV or MP3 up to 59 seconds, automatically detects language, and returns JSON. Its standard per-minute rate is billed by whole seconds; the provider meter must agree with the gateway. This route is not marked ZDR or confidential.
 - At most 7 MiB uploaded audio, ten minutes, and 24 MB decoded MP3 PCM. MP3 is decoded to canonical mono WAV inside the enclave, so billing duration and the audio received by the provider agree.
 - JSON or verbose JSON responses. `word` and `segment` timestamps require verbose JSON and provider support.
 - Tinfoil Voxtral Small and Privatemode Voxtral Mini support JSON only, without timestamps. Privatemode Whisper supports verbose JSON with segment timestamps.

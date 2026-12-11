@@ -44,6 +44,35 @@ def parse_token_prices(raw: str) -> dict[str, int]:
 
 
 def parse_price(model: str, raw: str, *, usd_eur_rate: Decimal | None = None) -> int:
+    if model == "google/chirp-3":
+        rows = [[c.get_text(" ", strip=True) for c in r.find_all("td")] for r in BeautifulSoup(raw, "html.parser").find_all("tr")]
+        matches = [r for r in rows if len(r) >= 3 and r[:2] == ["Recognition (sku:3099-B70F-0949)", "Standard"]]
+        rate = re.match(r"^0 minute to 500,000 minute \$(\d+(?:\.\d+)?) / 1 minute, per 1 month / account(?: |$)", matches[0][2]) if len(matches) == 1 else None
+        if rate is None:
+            raise MissingTranscriptionTariff("Missing or ambiguous Speech V2 standard recognition base rate")
+        return _micro(rate[1])
+    if model in {"fish-audio/transcribe-1-pro", "fish-audio/transcribe-2-pro", "x-ai/grok-stt-2.0", "meta/muse-voice-transcribe-1.0"}:
+        source = raw.replace(r"\$", "$")
+        if model.startswith("fish-audio/"):
+            pattern = r"^\| \x60"+re.escape(model.split("/")[1])+r"\x60(?: \(recommended\))? \| \$(\d+(?:\.\d+)?) / audio hour \|$"
+        elif model.startswith("x-ai/"):
+            pattern = r"^\| Speech to Text \| \$(\d+(?:\.\d+)?) / hr \(REST\), \$[\d.]+ / hr \(Streaming\) \|$"
+        else:
+            from scripts.pricing.providers.meta import _price_section
+
+            soup = BeautifulSoup(raw, "html.parser")
+            headings = soup.find_all("h3", string="Muse Voice Transcribe")
+            if len(headings) != 1:
+                raise MissingTranscriptionTariff("Missing exact Muse Voice Transcribe section")
+            info, table = _price_section(headings[0])
+            if "metered in whole seconds" not in info or [c.get_text(strip=True) for c in table.find_all("th")] != ["Usage", "Price"]:
+                raise ValueError("Changed Meta transcription meter")
+            source = "\n".join(" ".join(c.get_text(" ", strip=True) for c in row.find_all("td")) for row in table.find_all("tr"))
+            pattern = r"^Audio processed \$(\d+(?:\.\d+)?) per hour$"
+        amounts = re.findall(pattern, source, re.M)
+        if len(amounts) != 1:
+            raise MissingTranscriptionTariff("Missing or ambiguous file transcription rate")
+        return _micro(amounts[0])
     if model == "nvidia/parakeet-tdt-0.6b-v3":
         rows = [[cell.strip() for cell in line.strip().strip("|").split("|")]
                 for line in raw.replace(r"\$", "$").splitlines() if line.startswith("|")]
@@ -144,6 +173,30 @@ def parse_price(model: str, raw: str, *, usd_eur_rate: Decimal | None = None) ->
     return int(micro)
 
 
+def _micro(amount: str) -> int:
+    micro = Decimal(amount) * 1_000_000
+    if not micro.is_finite() or micro <= 0 or micro != micro.to_integral_value():
+        raise ValueError("Invalid audio rate")
+    return int(micro)
+
+
+def gemini_file_prices(source: str) -> dict[str, int]:
+    from scripts.pricing.speech import _gemini_html_standard_rows, _gemini_markdoc_standard_rows
+
+    rows_fn = _gemini_markdoc_standard_rows if "{% table %}" in source else _gemini_html_standard_rows
+    text, rows = rows_fn(source, "Gemini 3.5 Transcribe", "gemini-3.5-transcribe")
+    if "per 1M tokens in USD" not in text:
+        raise ValueError("Missing Gemini Standard token unit")
+    out = {}
+    for kind, label, modality in (("input", "Input price", "audio"), ("output", "Output price (including thinking tokens)", "text")):
+        amounts = [c[2] for c in rows if len(c) == 3 and c[0] == label]
+        match = re.fullmatch(r"\$(\d+(?:\.\d+)?) or \$[\d.]+/min\s*\*?\s*\("+modality+r"\)", amounts[0]) if len(amounts) == 1 else None
+        if not match:
+            raise ValueError("Missing exact Gemini file token tariff")
+        out[kind] = _micro(match[1])
+    return out
+
+
 def _fetch_text(url: str) -> str:
     response = requests.get(url, timeout=30)
     response.raise_for_status()
@@ -179,7 +232,7 @@ def _today() -> date:
 
 
 def _source_prices(provider: str, before: dict[str, Any]) -> dict[str, Any]:
-    updates: dict[str, Any] = {"minute_prices": {}, "request_prices": {}, "token_prices": {}}
+    updates: dict[str, Any] = {"minute_prices": {}, "request_prices": {}, "token_prices": {}, "hour_prices": {}}
     rate = usd_per_eur(_fetch_text(ECB_FX_URL)) if provider == "privatemode" else None
     pages: dict[str, str] = {}
     for model, spec in TRANSCRIPTION_MODELS.items():
@@ -189,7 +242,7 @@ def _source_prices(provider: str, before: dict[str, Any]) -> dict[str, Any]:
             pages[spec.pricing_source] = _fetch_text(spec.pricing_source)
         raw = pages[spec.pricing_source]
         if spec.token_billed:
-            token_prices = parse_token_prices(raw)
+            token_prices = gemini_file_prices(raw) if provider == "google-ai-studio" else parse_token_prices(raw)
             for kind, price in token_prices.items():
                 previous = before["token_prices"][model][kind]
                 if price >= previous * 2 or price * 2 <= previous:
@@ -203,7 +256,15 @@ def _source_prices(provider: str, before: dict[str, Any]) -> dict[str, Any]:
                 raise
             _require_scheduled_mistral_retirement(_today())
             continue
-        kind = "request_prices" if spec.request_cost_microdollars else "minute_prices"
+        kind = "request_prices" if spec.request_cost_microdollars else "hour_prices" if spec.hour_cost_microdollars else "minute_prices"
+        if model == "fish-audio/transcribe-2-pro":
+            promo = before["hour_promotion"][model]
+            schedule = re.findall(r"until January 1, 2027, 00:00 PT / 08:00 UTC\), \x60transcribe-2-pro\x60 is billed at a launch promotion price of \$(\d+(?:\.\d+)?) / audio hour\. From then on, it is billed at the list price of \$(\d+(?:\.\d+)?) / audio hour\.", raw.replace(r"\$", "$"))
+            if datetime.now(UTC) < datetime.fromisoformat(promo["until"]) or schedule:
+                if len(schedule) != 1 or _micro(schedule[0][0]) != promo["rate"] or _micro(schedule[0][1]) != price or promo["until"] != "2027-01-01T08:00:00+00:00":
+                    raise ValueError("Fish Audio launch promotion changed; review before publishing")
+            elif re.search(r"(?i)transcribe-2-pro.{0,100}promotion", raw):
+                raise ValueError("Unreviewed Fish Audio promotion")
         previous = before[kind][model]
         if price >= previous * 2 or price * 2 <= previous:
             raise ValueError(f"Transcription price change requires review: {model}")

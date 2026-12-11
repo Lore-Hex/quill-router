@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from decimal import Decimal
 
 from fastapi.testclient import TestClient
@@ -8,7 +9,9 @@ from tests.fakes.production_storage import PRODUCTION_SPANNER_STORAGE
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.openrouter_coverage import ROUTE_COVERAGE
+from trusted_router.pricing import customer_fixed_price_microdollars
 from trusted_router.storage import STORE
+from trusted_router.transcription import TRANSCRIPTION_MODELS
 from trusted_router.typed_balance import live_credit_summary
 
 TEST_BYOK_KMS_KEY_NAME = (
@@ -63,7 +66,13 @@ def test_catalog_prices_use_uniform_markup_and_exact_openrouter_decimal(client: 
                 assert Decimal(pricing["prompt"]) == Decimal(_per_token_decimal(trusted["prompt_price_microdollars_per_million_tokens"]))
                 assert Decimal(pricing["completion"]) == Decimal(_per_token_decimal(trusted["completion_price_microdollars_per_million_tokens"]))
             else:
-                assert set(pricing) in ({"request"}, {"input_audio_minute"})
+                spec = TRANSCRIPTION_MODELS[model["id"]]
+                if spec.hour_cost_microdollars:
+                    assert transcription["billing_unit"] == "audio_seconds"
+                    assert set(pricing) == {"input_audio_hour"}
+                    assert Decimal(pricing["input_audio_hour"]) * 1_000_000 == customer_fixed_price_microdollars(spec.hourly_rate(datetime.now(UTC)))
+                else:
+                    assert set(pricing) == ({"request"} if spec.request_cost_microdollars else {"input_audio_minute"})
             assert all(Decimal(value) > 0 for value in pricing.values())
             continue
         if "input_character_price_per_million" in speech:

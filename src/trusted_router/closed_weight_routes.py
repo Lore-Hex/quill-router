@@ -77,6 +77,7 @@ _OPEN_WEIGHT_EXACT: frozenset[str] = frozenset({"x-ai/grok-1", "x-ai/grok-2"})
 # end to end on these providers only (docs/providers/2026-11-10-gemini-carbon.md);
 # adding a provider is a reviewed admission, never something discovery does.
 FIRST_PARTY_ONLY_MODEL_PROVIDERS: dict[str, frozenset[str]] = {
+    "google/chirp-3": frozenset({"google-cloud-speech"}),
     "google/gemini-4-carbon": frozenset({"google-ai-studio", "google-vertex"}),
 }
 
