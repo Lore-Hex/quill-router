@@ -89,7 +89,7 @@
           host.dataset.label = 'Provider';
           col.append(choice, host, provider);
         } else col.append(choice, provider);
-        for (const [label, value] of [['Input / 1M', row.input], ['Output / 1M', row.output]]) {
+        for (const [label, value] of [[v3 ? 'Input · per 1M' : 'Input / 1M', row.input], [v3 ? 'Output · per 1M' : 'Output / 1M', row.output]]) {
           const price = node('div', `$${value}`, 'privacy-price');
           price.dataset.label = label;
           price.setAttribute('aria-label', `${label}: $${value}`);

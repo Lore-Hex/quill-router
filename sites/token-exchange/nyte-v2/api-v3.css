@@ -94,7 +94,7 @@
 @media (max-width:374px){
   .hero-api .btns{grid-template-columns:1fr}
 }
-/* Phones (Pool): the actions follow the copy and the code panel comes after them. */
+/* Phones: #start lands just under the sticky header (both pages); on Pool the actions follow the copy and the code panel comes after them. */
 @media (max-width:600px){
   #start{scroll-margin-top:calc(var(--header) - 96px)}
   .v3-start .wrap{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:none;align-items:start}
@@ -123,10 +123,12 @@
 .cf-trail a{padding:13px 0;margin:-13px 0;color:var(--ink);text-decoration:underline;text-decoration-thickness:1.5px;text-underline-offset:4px}
 .cf-trail a:hover{text-decoration-color:var(--ink-2)}
 
+/* Pool's section bars stay lime. */
+.v3-prot .v3-bar,.v3-start .v3-bar,.v3-faq .v3-bar{background:var(--lime)}
 /* Section headings below the hero: one size (class selectors so they beat brand-v3.css main h2), yellow bar above. */
-.v3-eyebrow .v3-bar,.v3-prot .v3-bar,.v3-start .v3-bar,.v3-faq .v3-bar{background:var(--lime)}
 .cf-layers .v3-bar,.cf-evidence .v3-bar,.cf-models .v3-bar,.cf-start .v3-bar,.cf-faq .v3-bar{background:var(--yellow)}
-.cf-evidence h2,.cf-models h2,.cf-start h2,.cf-faq h2{margin-top:24px;font-size:36px;line-height:1.15;font-weight:500;letter-spacing:-.01em}
+.cf-evidence h2,.cf-models h2,.cf-faq h2{margin-top:24px}
+.cf-evidence h2,.cf-models h2,.cf-start h2,.cf-faq h2{font-size:36px;line-height:1.15;font-weight:500;letter-spacing:-.01em}
 
 /* Three layers: Ink field, three ruled columns, then the refusal on its own row. */
 /* Section spacing as in the design: 96px desktop, 72px tablet, 56px phone. */
@@ -215,7 +217,7 @@
   /* Models: one card per route, each value under its label. */
   .cf-models .model-head{display:none}
   .cf-models .live-models{margin-top:28px;border-top:2.5px solid var(--ink)}
-  .cf-models .privacy-column{grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 16px;padding:18px 0}
+  .cf-models .privacy-column{grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 16px}
   .cf-models .privacy-choice{grid-column:1/-1}
   .cf-models .privacy-provider{grid-column:auto}
   .cf-models .privacy-host::before,.cf-models .privacy-provider::before,.cf-models .privacy-price::before{content:attr(data-label);display:block;flex-basis:100%;margin-bottom:6px;font:500 15px/1.2 var(--font-condensed);letter-spacing:.1em;text-transform:uppercase;color:var(--ink)}
@@ -224,8 +226,8 @@
 @media (max-width:900px){
   .cf-hero{padding:56px 0 48px}
   .cf-hero .inner{padding-top:0}
-  .cf-layer-list{grid-template-columns:1fr;gap:32px;margin-top:48px}
-  .cf-refused{display:block;margin-top:56px;padding-top:40px}
+  .cf-layer-list{grid-template-columns:1fr;gap:32px}
+  .cf-refused{display:block}
   .cf-refused p{margin-top:20px;max-width:560px}
   .cf-evidence .ev{display:block}
   .cf-evidence .ev-sec+.ev-sec{margin-top:64px}
@@ -247,8 +249,8 @@
   .cf-refused{margin-top:40px;padding-top:32px}
   .cf-refused h3{font-size:36px}
   .cf-refused p{margin-top:16px;font-size:19px}
-  .cf-evidence h2,.cf-models h2,.cf-start h2,.cf-faq h2{margin-top:20px;font-size:28px}
-  .cf-start-copy h2{margin-top:12px}
+  .cf-evidence h2,.cf-models h2,.cf-faq h2{margin-top:20px}
+  .cf-evidence h2,.cf-models h2,.cf-start h2,.cf-faq h2{font-size:28px}
   .cf-evidence .ev-sec{grid-template-areas:"bar bar" "h h" "link link" "rows rows"}
   .cf-evidence .ev-link{margin-top:8px}
   .cf-evidence .ev-sec+.ev-sec{margin-top:48px}

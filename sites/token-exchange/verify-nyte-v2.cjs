@@ -85,7 +85,7 @@ await page.locator('input[name=email]').fill('preview@example.com');await page.g
 success=true;const download=page.waitForEvent('download');await page.getByRole('button',{name:'Download the deck',exact:true}).click();assert.equal((await download).suggestedFilename(),'NYTE-Buyer-Deck.pdf');await page.waitForFunction(()=>document.getElementById('brochure-status').dataset.state==='success');
 await page.keyboard.press('Escape');assert(!(await page.locator('dialog').isVisible()));
 await page.waitForTimeout(200);assert(events.some(e=>e.event==='nyte.form_submitted'&&e.form==='buyer_deck'));assert(events.some(e=>e.event==='nyte.cta_clicked'&&e.cta==='api_quick_start'));assert(events.every(e=>!('email' in e)));
-evidence={...evidence,generated_at:'2000-01-01T00:00:00Z'};await page.reload();await page.waitForTimeout(200);assert.equal(await page.locator('.build-digest').count(),0);assert.equal(await page.locator('.uptime-figure').count(),0);assert(await page.getByRole('link',{name:'Published release'}).isVisible());assert(await page.getByRole('link',{name:'Live status'}).isVisible());
+evidence={...evidence,generated_at:'2000-01-01T00:00:00Z'};await page.reload();for(const name of ['Published release','Live status'])await page.getByRole('link',{name}).waitFor({state:'visible'});assert.equal(await page.locator('.build-digest').count(),0);assert.equal(await page.locator('.uptime-figure').count(),0);
 
 await page.setViewportSize({width:1440,height:900});
 await page.goto(base+'/index');

@@ -140,15 +140,15 @@ const site = http.createServer((req,res) => {
       const data=evidence();
       const checked=new Date(base.getTime()+(timedRequests===1?-270000:60000)).toISOString();
       data.generated_at=new Date(base.getTime()+(timedRequests===1?-50000:60000)).toISOString();
-      data.components.forEach(c=>{c.last_checked_at=checked;});
+      data.components.forEach(c=>{c.last_checked_at=checked;if(timedRequests>1)c.uptime_24h_percent=99.5;});
       data.attestation_check.last_checked_at=checked;
       return route.fulfill({json:data});
     });
     await timed.goto('http://nytokenexchange.com:8091/');
     await timed.waitForFunction(loaded);
     await timed.clock.runFor(61000);
-    // The page refetches once a minute.
-    for(let i=0;i<100&&timedRequests<2;i++) await new Promise(r=>setTimeout(r,50));
+    // The page refetches once a minute and shows the new figures.
+    await timed.waitForFunction(()=>document.querySelector('[data-live-services]').textContent.includes('99.50%'));
     assert.equal(timedRequests,2);
     assert.equal(await timed.locator('.service-history').count(),2);
     await timedContext.close();
