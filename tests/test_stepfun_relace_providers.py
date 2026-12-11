@@ -220,3 +220,40 @@ def test_stepfun_and_relace_refresh_credentials_are_narrowly_wired() -> None:
         assert f"{env_name}:{secret_name}" in workflow
         assert f'ensure_secret_from_env_file "{env_name}" "{secret_name}"' in secrets
         assert f'grant_tr_deploy_secret_access "{secret_name}"' in secrets
+
+
+def test_relace_apply_probe_sends_its_documented_task_input() -> None:
+    """Sentry QUILL-ROUTER-N4: the apply model rejects anything but
+    <code>...</code> and <update>...</update>, so a PONG probe always failed
+    as a probe configuration error and the route's health was never measured."""
+    from trusted_router.catalog import MODELS
+    from trusted_router.provider_contracts import TASK_INPUT_PROVIDER_MODELS
+    from trusted_router.synthetic.probes import PONG_PROMPT, _rotation_prompt, rotation_candidates
+
+    route = ("relace", "relace/relace-apply-3")
+    assert route in TASK_INPUT_PROVIDER_MODELS
+    documentation = MODELS["relace/relace-apply-3"].documentation
+    assert documentation is not None
+    prompt = _rotation_prompt(*route)
+    assert prompt == documentation.example_input
+    assert prompt.index("<code>") < prompt.index("</code>") < prompt.index("<update>") < prompt.index("</update>")
+    # The search agent answers ordinary questions and keeps the ordinary probe.
+    assert _rotation_prompt("relace", "relace/relace-search") == PONG_PROMPT
+    # Availability still probes the apply model; the tokens/second benchmark,
+    # which sends a free-form prompt, does not.
+    assert "relace/relace-apply-3" in rotation_candidates().get("relace", [])
+    assert "relace/relace-apply-3" not in rotation_candidates(include_task_input=False).get("relace", [])
+
+
+def test_every_probed_task_input_route_documents_its_input() -> None:
+    """A task-input route the rotation probes must have the input its probe sends."""
+    from trusted_router.catalog import MODELS
+    from trusted_router.provider_contracts import TASK_INPUT_PROVIDER_MODELS
+    from trusted_router.synthetic.probes import _rotation_prompt, rotation_candidates
+
+    probed = {(provider, model) for provider, models in rotation_candidates().items() for model in models}
+    for provider, model in sorted(TASK_INPUT_PROVIDER_MODELS & probed):
+        documentation = MODELS[model].documentation
+        assert documentation is not None and documentation.example_input, (provider, model)
+        assert _rotation_prompt(provider, model) == documentation.example_input
+

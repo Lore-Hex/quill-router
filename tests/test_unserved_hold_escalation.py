@@ -272,6 +272,14 @@ def test_requalify_window_covers_a_lift_deploy_and_the_outage_rule() -> None:
     # next refresh places the hold.
     refresh = dt.timedelta(hours=2)
     assert plan.REQUALIFY_WINDOW >= ROUTE_HOLD_APPLY_DEADLINE + UNAVAILABLE_MIN_SPAN + refresh
+    # That model is a floor, not the real latency. Routes that stayed down in
+    # December 2026 re-qualified 31, 35, 49 and 67 hours after their lifts; with
+    # a 24-hour window each became a new first hold and never escalated.
+    observed_requalify_gaps = [dt.timedelta(hours=h) for h in (31, 35, 49, 67)]
+    assert all(gap <= plan.REQUALIFY_WINDOW for gap in observed_requalify_gaps)
+    # The window stays within the longest hold, so an escalated route whose
+    # hold lifts still counts its next failure as a repeat.
+    assert plan.REQUALIFY_WINDOW <= dt.timedelta(hours=plan.MAX_HOLD_HOURS)
     # Escalated holds are longer, never shorter, so a held route's probe gap
     # still separates episodes.
     assert route_health.UNSERVED_MAX_PROBE_GAP < dt.timedelta(hours=plan.HOLD_HOURS)

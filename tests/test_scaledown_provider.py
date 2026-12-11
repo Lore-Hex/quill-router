@@ -772,7 +772,7 @@ def test_task_health_probes_use_catalog_examples_and_skip_throughput():
     assert set(pool["scaledown"]) == {f"scaledown/{task}" for task in scaledown.TASKS}
     for task, spec in scaledown.TASKS.items():
         assert json.loads(_rotation_prompt("scaledown", f"scaledown/{task}")) == spec["input"]
-    assert "scaledown" not in rotation_candidates(include_input_only=False)
+    assert "scaledown" not in rotation_candidates(include_task_input=False)
     assert all(provider != "scaledown" for provider, _ in throughput_candidates())
 
 

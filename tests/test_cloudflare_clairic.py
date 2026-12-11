@@ -106,7 +106,7 @@ def test_discovery_native_canary_and_exact_catalog(monkeypatch, tmp_path):
     # Availability checks exercise extraction, never a PONG chat. This model
     # produces no tokens and must not enter tokens/second benchmarks.
     assert json.loads(_rotation_prompt(cf.SLUG, cf.CLAIRIC_MODEL))["fields"] == cf.CLAIRIC_PROBE["fields"]
-    assert cf.CLAIRIC_MODEL not in rotation_candidates(include_input_only=False).get(cf.SLUG, [])
+    assert cf.CLAIRIC_MODEL not in rotation_candidates(include_task_input=False).get(cf.SLUG, [])
 
 
 @pytest.mark.parametrize("usage", [None, {}, {"input_tokens": True, "output_tokens": 0},

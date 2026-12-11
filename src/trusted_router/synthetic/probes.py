@@ -33,7 +33,7 @@ from trusted_router.config import Settings, parse_gateway_region_targets
 from trusted_router.enclave_regions import ENCLAVE_REGIONS
 from trusted_router.gateway_confidential_routes import gateway_supports_floor
 from trusted_router.probed_routes import rotation_candidates as rotation_candidates
-from trusted_router.provider_contracts import INPUT_ONLY_PROVIDER_MODELS
+from trusted_router.provider_contracts import TASK_INPUT_PROVIDER_MODELS
 from trusted_router.provider_error_detail import (
     ProviderErrorDetail,
     detail_from_error,
@@ -2479,7 +2479,7 @@ class _StreamErrorTap:
 
 
 def _rotation_prompt(provider: str, model: str) -> str:
-    if (provider, model) not in INPUT_ONLY_PROVIDER_MODELS:
+    if (provider, model) not in TASK_INPUT_PROVIDER_MODELS:
         return PONG_PROMPT
     from trusted_router.catalog import MODELS
 
