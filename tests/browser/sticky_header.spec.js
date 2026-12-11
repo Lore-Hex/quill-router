@@ -1,6 +1,6 @@
 const { expect, test } = require("@playwright/test");
 
-for (const width of [1440, 1280, 881, 880, 601, 600, 390, 320]) {
+for (const width of [1440, 1280, 1201, 1200, 881, 880, 601, 600, 390, 320]) {
   test(`header controls remain reachable after scrolling at ${width}px`, async ({ page }, testInfo) => {
     await page.setViewportSize({ width, height: 844 });
     await page.route("**/v1/models/picker", route => route.fulfill({ json: { data: [] } }));
@@ -26,7 +26,7 @@ for (const width of [1440, 1280, 881, 880, 601, 600, 390, 320]) {
       const byline = page.locator(".trnav .brand-parent");
       if (width > 600) {
         await expect(byline).toBeVisible();
-        await expect(byline).toHaveText("from NY Token Exchange");
+        await expect(byline).toHaveAccessibleName("from NY Token Exchange (opens nytokenexchange.com in a new tab)");
         const bylineBox = await byline.boundingBox();
         if (width <= 1200) expect(bylineBox.y).toBeGreaterThanOrEqual(brand.y + brand.height / 2);
         else expect(Math.abs(bylineBox.y + bylineBox.height / 2 - brand.y - brand.height / 2)).toBeLessThan(1);
@@ -133,7 +133,7 @@ for (const width of [600, 390, 320]) {
     await expect(menuByline).toBeHidden();
     await page.locator(".trnav .menu").click();
     await expect(menuByline).toBeVisible();
-    await expect(menuByline).toHaveText("from NY Token Exchange");
+    await expect(menuByline).toHaveAccessibleName("from NY Token Exchange (opens nytokenexchange.com in a new tab)");
     await expect(menuByline).toHaveAttribute("href", /utm_content=menu-byline/);
     await expect(menuByline).toHaveAttribute("target", "_blank");
   });

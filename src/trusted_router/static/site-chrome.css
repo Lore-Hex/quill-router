@@ -148,8 +148,11 @@ html {
      the space under the mark still belongs to the home link. Pulled up into
      the name's empty line spacing so the pair stays centred in the header
      row; the 24px height keeps a usable tap target on tablets. */
+  /* The home link sits above the byline where the two boxes overlap, so a tap
+     on the name always goes home. */
+  .trnav .brand-lockup .brand-link { position: relative; z-index: 1; }
+
   .trnav .brand-parent {
-    height: 24px;
     margin-top: -9px;
     margin-left: 39px;
     padding-left: 0;
@@ -539,7 +542,7 @@ html {
   vertical-align: -1px;
 }
 
-.trft .brand-parent .visually-hidden {
+:is(.trnav, .trft) :is(.brand-parent, .nav-parent) .visually-hidden {
   position: absolute;
   width: 1px;
   height: 1px;
