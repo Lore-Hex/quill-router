@@ -531,7 +531,6 @@ def render_nyte(
     if v3_body:
         content = (content.replace("{{band_purple}}", band_svg("band-purple.svg"))
                    .replace("{{band_ink}}", band_svg("band-ink.svg"))
-                   .replace("{{fails_closed}}", illustration_svg("fails-closed.svg"))
                    .replace("{{arrow}}", ARROW_UP_RIGHT)
                    .replace("{{band_sky}}", band_svg("band-sky.svg"))
                    .replace("{{band_lime}}", band_svg("band-lime.svg"))

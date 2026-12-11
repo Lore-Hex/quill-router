@@ -2,7 +2,7 @@
    Loads after brand-v3.css. The hero-api, v3-prot, v3-start, v3-faq and v3-cta rules lay out Pool and
    the parts Confidential shares with it; the cf- rules at the end are the Confidential page's own. */
 
-/* Hero: lime field, copy left, the fails-closed illustration right. */
+/* Hero: copy left, art right (Pool); the Confidential hero overrides below. */
 .hero-api{display:block;min-height:0;padding:96px 0 80px;text-align:left}
 .hero-api .wrap{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));column-gap:24px;align-items:center}
 .hero-api .inner{grid-column:span 7;width:auto;max-width:none;margin:0;padding:0;display:flex;flex-direction:column;align-items:flex-start}
@@ -94,9 +94,7 @@
 @media (max-width:374px){
   .hero-api .btns{grid-template-columns:1fr}
 }
-/* Phones: the header's "Start building" (/confidential#start) lands with the
-   section top just under the sticky header, and the actions follow the copy so
-   "Get your API key" is on that first screen; the code panel comes after them. */
+/* Phones (Pool): the actions follow the copy and the code panel comes after them. */
 @media (max-width:600px){
   #start{scroll-margin-top:calc(var(--header) - 96px)}
   .v3-start .wrap{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:none;align-items:start}
@@ -113,10 +111,11 @@
 .cf-hero{background:var(--cream)}
 .cf-hero .inner{grid-column:span 9}
 .cf-trail{display:flex;flex-wrap:wrap;align-items:baseline;gap:10px;font:500 15px/1.2 var(--font-condensed);letter-spacing:.1em;text-transform:uppercase;color:var(--ink)}
-.cf-trail a{color:var(--ink);text-decoration:underline;text-decoration-thickness:1.5px;text-underline-offset:4px}
+.cf-trail a{padding:13px 0;margin:-13px 0;color:var(--ink);text-decoration:underline;text-decoration-thickness:1.5px;text-underline-offset:4px}
 .cf-trail a:hover{text-decoration-color:var(--ink-2)}
 
 /* Section headings below the hero: one size (class selectors so they beat brand-v3.css main h2), yellow bar above. */
+.v3-eyebrow .v3-bar,.v3-prot .v3-bar,.v3-start .v3-bar,.v3-faq .v3-bar{background:var(--lime)}
 .cf-layers .v3-bar,.cf-evidence .v3-bar,.cf-models .v3-bar,.cf-start .v3-bar,.cf-faq .v3-bar{background:var(--yellow)}
 .cf-evidence h2,.cf-models h2,.cf-start h2,.cf-faq h2{margin-top:24px;font-size:36px;line-height:1.15;font-weight:500;letter-spacing:-.01em}
 
@@ -159,9 +158,9 @@
 
 /* Models on Verified routes: cream field, five-column ruled table, filled by live-evidence.js. */
 .cf-models{background:var(--cream)}
-.cf-models .model-head,.cf-models .privacy-column{grid-template-columns:minmax(0,2fr) minmax(0,1fr) minmax(0,1.5fr) minmax(0,1fr) minmax(0,1fr);column-gap:24px}
+.cf-models .model-head,.cf-models .privacy-column{grid-template-columns:minmax(0,1.4fr) minmax(0,.9fr) minmax(0,1.5fr) minmax(0,1.2fr) minmax(0,1.2fr);column-gap:24px}
 .cf-models .model-head{display:grid;margin-top:40px;padding:14px 0;border-top:2.5px solid var(--ink);border-bottom:1.5px solid var(--stone);font:500 15px/1.2 var(--font-condensed);letter-spacing:.1em;text-transform:uppercase;color:var(--ink)}
-.cf-models .model-head span:nth-last-child(-n+2){text-align:left}
+.cf-models .model-head span{text-align:left;white-space:nowrap}
 .cf-models .live-models{margin:0;border:0}
 .cf-models .live-models>a:not(.privacy-column){display:inline-block;padding:20px 0;color:var(--ink);font-size:17px;text-decoration:underline;text-underline-offset:4px}
 .cf-models .privacy-column{display:grid;align-items:baseline;padding:18px 0;border:0;border-bottom:1.5px solid var(--stone);color:var(--ink)}
@@ -182,7 +181,7 @@
 .cf-start-copy{grid-column:1/span 5;display:flex;flex-direction:column;align-items:flex-start;padding-right:24px}
 .cf-start-copy .v3-label{margin-top:24px;color:var(--ink)}
 .cf-start-copy h2{margin-top:12px}
-.cf-start-copy>p:not(.v3-label){margin-top:20px;max-width:480px;font-size:17px;line-height:1.55;font-weight:450;color:var(--ink)}
+.cf-start-copy>p:not(.v3-label,.cf-links){margin-top:20px;max-width:480px;font-size:17px;line-height:1.55;font-weight:450;color:var(--ink)}
 .cf-start-copy .cf-links{display:flex;flex-wrap:wrap;gap:12px 32px;margin-top:28px}
 .cf-links a{display:inline-flex;align-items:center;gap:6px;min-height:44px;color:var(--ink);font-size:17px;font-weight:500;text-decoration:underline;text-decoration-thickness:1.5px;text-underline-offset:5px}
 .cf-links a:hover{text-decoration-color:var(--ink-2)}
@@ -191,12 +190,25 @@
 /* Questions: cream field, heading above one ruled list. */
 .cf-faq{background:var(--cream)}
 .cf-faq .v3-faq-list{max-width:880px;margin-top:40px}
+/* Plus to open, minus when open. */
+.cf-faq summary::after{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23151311' stroke-width='1.5'%3E%3Cpath d='M12 5v14M5 12h14'/%3E%3C/svg%3E")}
+.cf-faq details[open] summary::after{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23151311' stroke-width='1.5'%3E%3Cpath d='M5 12h14'/%3E%3C/svg%3E");transform:none}
 
 @media (max-width:1100px){
   .cf-evidence .ev{column-gap:40px}
   .cf-start .wrap{display:block}
   .cf-start-copy{padding-right:0}
   .cf-start .code-scroll{margin-top:40px}
+}
+@media (max-width:1000px){
+  /* Models: one card per route, each value under its label. */
+  .cf-models .model-head{display:none}
+  .cf-models .live-models{margin-top:28px;border-top:2.5px solid var(--ink)}
+  .cf-models .privacy-column{grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 16px;padding:18px 0}
+  .cf-models .privacy-choice{grid-column:1/-1}
+  .cf-models .privacy-provider{grid-column:auto}
+  .cf-models .privacy-host::before,.cf-models .privacy-provider::before,.cf-models .privacy-price::before{content:attr(data-label);display:block;flex-basis:100%;margin-bottom:6px;font:500 15px/1.2 var(--font-condensed);letter-spacing:.1em;text-transform:uppercase;color:var(--ink)}
+  .cf-models .privacy-provider::before{content:"Protection";margin-bottom:0}
 }
 @media (max-width:900px){
   .cf-hero{padding:56px 0 48px}
@@ -206,10 +218,11 @@
   .cf-refused p{margin-top:20px;max-width:560px}
   .cf-evidence .ev{display:block}
   .cf-evidence .ev-sec+.ev-sec{margin-top:64px}
+  .cf-layers,.cf-models,.cf-start,.cf-faq{padding:88px 0}
+  .cf-evidence{padding:88px 0 0}
 }
 @media (max-width:600px){
   .cf-hero{padding:40px 0 56px}
-  .cf-hero .inner{padding-top:0}
   .cf-hero h1{margin-top:20px}
   .cf-hero .btns{display:flex;margin-top:28px}
   .cf-faq+.v3-band{height:72px}
@@ -224,6 +237,7 @@
   .cf-refused h3{font-size:36px}
   .cf-refused p{margin-top:16px;font-size:19px}
   .cf-evidence h2,.cf-models h2,.cf-start h2,.cf-faq h2{margin-top:20px;font-size:28px}
+  .cf-start-copy h2{margin-top:12px}
   .cf-evidence .ev-sec{grid-template-areas:"bar bar" "h h" "link link" "rows rows"}
   .cf-evidence .ev-link{margin-top:8px}
   .cf-evidence .ev-sec+.ev-sec{margin-top:48px}
@@ -231,19 +245,8 @@
   .cf-evidence .att-row{grid-template-columns:minmax(0,1fr);gap:4px;padding:14px 0}
   .cf-evidence .att-row dd{text-align:left}
   .cf-evidence .service-history{padding:14px 0}
-  .cf-models .model-head{display:none}
-  .cf-models .live-models{margin-top:28px;border-top:2.5px solid var(--ink)}
-  .cf-models .privacy-column{grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 16px;padding:18px 0}
-  .cf-models .privacy-choice{grid-column:1/-1}
-  .cf-models .privacy-provider{grid-column:auto}
-  .cf-models .privacy-host::before,.cf-models .privacy-provider::before,.cf-models .privacy-price::before{content:attr(data-label);display:block;flex-basis:100%;margin-bottom:6px;font:500 15px/1.2 var(--font-condensed);letter-spacing:.1em;text-transform:uppercase;color:var(--ink)}
-  .cf-models .privacy-provider::before{content:"Protection";margin-bottom:0}
   .cf-start-copy .cf-links{gap:4px 28px;margin-top:20px}
   .cf-start .code-scroll{margin:28px -20px 0}
   .cf-start{padding-bottom:0}
   .cf-faq .v3-faq-list{margin-top:28px}
 }
-
-/* Questions: plus to open, minus when open. */
-.cf-faq summary::after{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23151311' stroke-width='1.5'%3E%3Cpath d='M12 5v14M5 12h14'/%3E%3C/svg%3E")}
-.cf-faq details[open] summary::after{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23151311' stroke-width='1.5'%3E%3Cpath d='M5 12h14'/%3E%3C/svg%3E");transform:none}

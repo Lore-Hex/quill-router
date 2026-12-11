@@ -13,15 +13,6 @@
   const UNPROVEN = 'Not proven by attestation';
   // Loading placeholders only: the evidence feed's component names (live rows use the feed's own names).
   const SERVICE_NAMES = ['Canonical API', 'US East Regional API', 'Model Inference'];
-  // v3: one 'Last checked' line under both columns (the oldest check shown).
-  const checked = root.parentElement?.querySelector('[data-live-checked]');
-  const setChecked = value => {
-    if (!checked) return;
-    const shown = checked.dataset.at;
-    if (value && (!shown || Date.parse(value) < Date.parse(shown))) checked.dataset.at = value;
-    checked.hidden = !checked.dataset.at;
-    if (checked.dataset.at) checked.textContent = lastCheck(checked.dataset.at);
-  };
   // The brand v3 Confidential page asks for labelled rows and uptime figures; other pages keep the original output.
   const v3 = root.dataset.evidenceStyle === 'v3';
   const statusCaption = caption?.textContent;
@@ -61,7 +52,6 @@
     services.replaceChildren();
     if (caption) caption.textContent = statusCaption;
     if (priceUnit) priceUnit.hidden = true;
-    if (checked) { delete checked.dataset.at; checked.hidden = true; }
     attestation.replaceChildren();
   };
   const presentable = c => c && typeof c.id === 'string' && typeof c.name === 'string'
@@ -119,7 +109,6 @@
         : `USD / 1M tokens · input / output · ${lastCheck(payload.generated_at)}`;
     }
     if (!prices.childElementCount) prices.append(link('Browse Tinfoil model routes', 'https://trustedrouter.com/models?filter=e2e'));
-    if (checked) { delete checked.dataset.at; checked.hidden = true; }
     services.replaceChildren();
     const components = Array.isArray(payload.components) ? payload.components : [];
     // A landing page is not an incident dashboard. If any source is unhealthy
@@ -130,11 +119,6 @@
       const row = node('div', undefined, 'service-history');
       row.append(node('span', c.name, 'uptime-name'), node('strong', `${c.uptime_24h_percent.toFixed(2)}%`, 'uptime-figure'));
       services.append(row);
-    }
-    if (v3 && showServices) {
-      // One line for the set: the oldest check, so no row looks fresher than it is.
-      const oldest = components.reduce((a, c) => (Date.parse(c.last_checked_at) < Date.parse(a) ? c.last_checked_at : a), components[0].last_checked_at);
-      setChecked(oldest);
     }
     for (const c of !v3 && showServices ? components : []) {
       const row = node('div', undefined, 'service-history');
@@ -179,7 +163,6 @@
       row(LABELS.build, digest);
       if (typeof release.source_commit === 'string') row(LABELS.source, release.source_commit.slice(0, 8));
       row(LABELS.place, UNPROVEN, 'att-unproven');
-      setChecked(check.last_checked_at);
       attestation.append(rows);
       return;
     }
@@ -225,7 +208,6 @@
       return row;
     }));
     if (caption) caption.textContent = caption.dataset.uptimeLabel;
-    if (checked) { checked.textContent = 'Checking now…'; checked.hidden = false; }
   }
   refresh();
   setInterval(render, 1000);
