@@ -2931,13 +2931,14 @@ class AuctionBook:
                     SELECT grant_id
                     FROM auction_grants
                     WHERE status = 'offered'
-                      AND NOT EXISTS (SELECT 1 FROM auction_offers o WHERE o.offer_id = auction_grants.offer_id
-                                      AND o.provider = ANY(%s::text[]))
+                      AND (NOT %s OR offer_id NOT IN (
+                          SELECT o.offer_id FROM auction_offers o WHERE o.provider = ANY(%s::text[])
+                      ))
                     ORDER BY created_at, grant_id
                     FOR UPDATE SKIP LOCKED
                     LIMIT %s
                     """,
-                    [blocked, effective_limit],
+                    [bool(blocked), blocked, effective_limit],
                 ).fetchall()
             elif grade is not None:
                 # `grade >= x AND grade <= x` selects exactly the rows that
@@ -2952,13 +2953,14 @@ class AuctionBook:
                     SELECT grant_id
                     FROM auction_grants
                     WHERE status = 'offered' AND grade >= %s AND grade <= %s
-                      AND NOT EXISTS (SELECT 1 FROM auction_offers o WHERE o.offer_id = auction_grants.offer_id
-                                      AND o.provider = ANY(%s::text[]))
+                      AND (NOT %s OR offer_id NOT IN (
+                          SELECT o.offer_id FROM auction_offers o WHERE o.provider = ANY(%s::text[])
+                      ))
                     ORDER BY grade, created_at, grant_id
                     FOR UPDATE SKIP LOCKED
                     LIMIT %s
                     """,
-                    [grade, grade, blocked, effective_limit],
+                    [grade, grade, bool(blocked), blocked, effective_limit],
                 ).fetchall()
             else:
                 assert order_id is not None
@@ -2974,13 +2976,14 @@ class AuctionBook:
                     SELECT grant_id
                     FROM auction_grants
                     WHERE status = 'offered' AND order_id >= %s AND order_id <= %s
-                      AND NOT EXISTS (SELECT 1 FROM auction_offers o WHERE o.offer_id = auction_grants.offer_id
-                                      AND o.provider = ANY(%s::text[]))
+                      AND (NOT %s OR offer_id NOT IN (
+                          SELECT o.offer_id FROM auction_offers o WHERE o.provider = ANY(%s::text[])
+                      ))
                     ORDER BY order_id, created_at, grant_id
                     FOR UPDATE SKIP LOCKED
                     LIMIT %s
                     """,
-                    [order_id, order_id, blocked, effective_limit],
+                    [order_id, order_id, bool(blocked), blocked, effective_limit],
                 ).fetchall()
             if not picked:
                 return ()
