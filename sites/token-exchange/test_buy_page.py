@@ -35,7 +35,7 @@ def assert_facility_cards(test: unittest.TestCase, markup: str) -> None:
         test.assertIn(f'{power} · Planned on NVIDIA B200/B300-class GPUs.', card)
         test.assertIn(f'Targeted launch: {launch}.', card)
         test.assertIn(f'First offering: {lots} lots.', card)
-        test.assertIn('<a href="/index">Grade B · Professional (DeepSeek-class models)</a>', card)
+        test.assertIn('<a data-cta="facility_grade" href="/index">Grade B · Professional (DeepSeek-class models)</a>', card)
         test.assertIn('Each lot is 1 billion tokens delivered over the facility’s first twelve months of operation, not per month.', card)
         test.assertNotIn('$', card)
 
@@ -94,7 +94,7 @@ class BuyPageTests(unittest.TestCase):
         for label in ['1 billion tokens (a block to draw on over a term)',
                       '300 tokens per second (a reserved rate)', 'Not sure yet']:
             self.assertIn(label, first)
-        self.assertIn('Selling capacity? <span><a href="/suppliers">Suppliers</a> · <a href="/providers">Providers</a> · <a href="/neocloud-accelerator">Accelerator</a></span>', first)
+        self.assertIn('Selling capacity? <span><a data-cta="buy_suppliers" href="/suppliers">Suppliers</a> · <a data-cta="buy_providers" href="/providers">Providers</a> · <a data-cta="buy_accelerator" href="/neocloud-accelerator">Accelerator</a></span>', first)
         self.assertRegex(self.page, r'id="buy-blocks"[^>]*value="1"')
         self.assertRegex(self.page, r'id="buy-rate"[^>]*value="300"')
         self.assertIn('300 tok/s', self.page)
@@ -164,9 +164,9 @@ for (unit of ['blocks', 'throughput']) {
         self.assertEqual(links[0].query, '')
         self.assertIn('<noscript>', self.page)
         fallback = self.page.split('<div class="buy-fallback">', 1)[1].split('</div>', 1)[0]
-        self.assertIn('Prefer to book directly? <a id="buy-calendly-link"', fallback)
+        self.assertIn('Prefer to book directly? <a data-cta="buy_calendly" id="buy-calendly-link"', fallback)
         self.assertIn('aria-label="Open Calendly (opens in a new tab)">Open Calendly</a>', fallback)
-        self.assertIn('Already reserved? <a href="/manage-reservation">Manage it</a>', fallback)
+        self.assertIn('Already reserved? <a data-cta="buy_manage" href="/manage-reservation">Manage it</a>', fallback)
         self.assertNotIn('→', fallback)
         script = (HERE / 'nyte-v2/buy.js').read_text()
         self.assertNotIn('Storage', script)

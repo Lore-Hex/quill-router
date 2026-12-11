@@ -14,6 +14,10 @@ For NY Token Exchange design work, the brand kits (V1 and V2) are in
 [`docs/brand/nyte/`](docs/brand/nyte/README.md). The live site is the best
 example; use your judgement where they differ.
 
+Before adding a link or button to a NY Token Exchange page, or pulling NYTE
+numbers from Axiom, read [`docs/analytics/nyte-site.md`](docs/analytics/nyte-site.md).
+Every link and button needs a `data-cta` name, and counts go by event ID, never by rows.
+
 ## Read first
 
 **[`docs/storage-portability/HANDOFF.md`](docs/storage-portability/HANDOFF.md)** — current

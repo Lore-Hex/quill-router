@@ -274,7 +274,7 @@ class NavigationRegistryTests(unittest.TestCase):
             self.assertIn('href="https://encrypteveryprompt.org/">Encrypt Every Prompt</a>', column["Trust"])
             self.assertNotIn('footer-related', footer)
             credit = re.search(r'<p class="footer-credit">(.*?)</p>', footer, re.S).group(1)
-            self.assertIn('Powered by <a href="https://trustedrouter.com/?', credit)
+            self.assertIn('Powered by <a data-cta="footer_trustedrouter" href="https://trustedrouter.com/?', credit)
             self.assertLess(footer.index('class="footer-credit"'), footer.index('class="footer-links"'))
 
     def test_added_page_gets_automatic_date_without_changing_test_lists(self):

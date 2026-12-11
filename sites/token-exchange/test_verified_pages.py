@@ -137,7 +137,7 @@ class VerifiedPageTests(unittest.TestCase):
         self.assertNotIn("Privacy Secured", self.page)
         self.assertIn('<p class="v3-label">Evidence for Maple</p>', self.page)
         self.assertIn("<title>Maple attestation evidence | NYTE Verified Secure</title>", self.page)
-        self.assertIn('<a class="mv3-badge" href="/badge"><img src="/assets/badges/nyte-verified-secure-black.svg" width="221" height="96" alt="NYTE Verified Secure"></a>', self.page)
+        self.assertIn('<a data-cta="maple_badge" class="mv3-badge" href="/badge"><img src="/assets/badges/nyte-verified-secure-black.svg" width="221" height="96" alt="NYTE Verified Secure"></a>', self.page)
 
     def test_page_renders_in_the_nyte_shell_with_a_one_line_rollback(self):
         self.assertIn('data-nyte-page="maple"', self.page)
