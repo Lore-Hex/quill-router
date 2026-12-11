@@ -1130,3 +1130,30 @@ def test_agentrun_examples_match_catalog(client: TestClient) -> None:
     assert "https://api.trustedrouter.com/v1/responses" in curl
     body = json.loads(curl.split("-d '", 1)[1].rsplit("'", 1)[0])
     assert body["model"] in catalog
+
+
+def test_private_meeting_notes_guide(client: TestClient) -> None:
+    path = "/docs/private-meeting-notes"
+    response = client.get(path)
+    assert response.status_code == 200
+    soup = BeautifulSoup(response.text, "html.parser")
+    assert soup.find("link", rel="canonical")["href"] == f"https://trustedrouter.com{path}"
+    assert len(soup.find_all("h1")) == 1
+    assert not invalid_rendered_claims(response.text)
+    assert soup.find("time", datetime="2026-12-10")
+    assert f"<loc>https://trustedrouter.com{path}</loc>" in client.get("/sitemap-core.xml").text
+    for index in ("/llms.txt", "/llms-full.txt", "/docs/llms.txt", "/docs/llms-full.txt"):
+        assert path in client.get(index).text
+    catalog = {model["id"] for model in client.get("/v1/models").json()["data"]}
+    model_ids = {code.get_text() for code in soup.select("code[data-model-id]")}
+    assert model_ids == {"trustedrouter/e2e"} and model_ids <= catalog
+    curl = soup.select_one('pre[data-example="curl"]').get_text()
+    assert "https://api.trustedrouter.com/v1/chat/completions" in curl
+    body = json.loads(curl.split("-d '", 1)[1].rsplit("'", 1)[0])
+    assert body["model"] == "trustedrouter/e2e"
+    for table in soup.select(".content-document table"):
+        assert "reference-mobile-table" in table["class"]
+        assert all(td.select_one(".reference-cell-label") for td in table.select("tbody td"))
+    graphs = [json.loads(script.string) for script in soup.select('script[type="application/ld+json"]')]
+    faqs = [node for graph in graphs for node in graph["@graph"] if node["@type"] == "FAQPage"]
+    assert faqs and len(faqs[0]["mainEntity"]) == 3

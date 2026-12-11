@@ -1520,6 +1520,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def agentrun_docs() -> str:
         return public_page_html(settings, "docs/agentrun")
 
+    @public_html_route("/docs/private-meeting-notes")
+    def private_meeting_notes_docs() -> str:
+        return public_page_html(settings, "docs/private-meeting-notes")
+
     @public_html_route("/docs/cut-llm-api-costs")
     def cut_llm_api_costs_docs() -> str:
         return public_page_html(settings, "docs/cut-llm-api-costs")
