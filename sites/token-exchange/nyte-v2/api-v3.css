@@ -7,6 +7,8 @@
 .hero-api .wrap{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));column-gap:24px;align-items:center}
 .hero-api .inner{grid-column:span 7;width:auto;max-width:none;margin:0;padding:0;display:flex;flex-direction:column;align-items:flex-start}
 .hero-api h1{margin:32px 0 0;font-size:clamp(56px,7.2vw,104px);line-height:.96;font-weight:300;letter-spacing:-.02em;color:var(--ink);text-shadow:none}
+/* The full intro shows at every width, as in the design (the shared phone rule hides its second sentence). */
+.cf-hero.hero-api .lede .d{display:inline}
 .hero-api .lede{margin:32px 0 0;max-width:600px;font-size:22px;line-height:1.45;color:var(--ink);text-shadow:none}
 .hero-api .btns{margin-top:36px;flex-wrap:wrap}
 .hero-api .btn{min-height:48px}
@@ -128,13 +130,13 @@
 /* Section headings below the hero: one size (class selectors so they beat brand-v3.css main h2), yellow bar above. */
 .cf-layers .v3-bar,.cf-evidence .v3-bar,.cf-models .v3-bar,.cf-start .v3-bar,.cf-faq .v3-bar{background:var(--yellow)}
 .cf-evidence h2,.cf-models h2,.cf-faq h2{margin-top:24px}
-.cf-evidence h2,.cf-models h2,.cf-start h2,.cf-faq h2{font-size:36px;line-height:1.15;font-weight:500;letter-spacing:-.01em}
+.cf-evidence h2,.cf-models h2,.cf-start h2,.cf-faq h2{font-size:32px;line-height:1.15;font-weight:500;letter-spacing:-.01em}
 
 /* Three layers: Ink field, three ruled columns, then the refusal on its own row. */
 /* Section spacing as in the design: 96px desktop, 72px tablet, 56px phone. */
 .cf-layers,.cf-models,.cf-start,.cf-faq{padding:96px 0}
 .cf-layers{background:var(--ink);color:var(--cream)}
-.cf-layers h2{margin-top:32px;color:var(--cream)}
+.cf-layers h2{margin-top:32px;font-size:clamp(36px,3.4vw,48px);line-height:1.1;color:var(--cream)}
 .cf-layer-list{list-style:none;margin:48px 0 0;padding:0;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:24px}
 .cf-layer-list li{padding-top:24px;border-top:6px solid var(--lime)}
 .cf-layer-list li:nth-child(2){border-top-color:var(--sky)}
@@ -144,7 +146,7 @@
 .cf-layer-list li:nth-child(3) h3{color:var(--purple)}
 .cf-layer-list p{margin-top:12px;max-width:400px;font-size:17px;line-height:1.55;font-weight:450;color:var(--cream)}
 .cf-refused{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));column-gap:24px;align-items:center;margin-top:56px;padding-top:40px;border-top:1.5px solid var(--dark-rule)}
-.cf-refused h3{grid-column:span 6;font-size:clamp(36px,4vw,56px);line-height:1.05;font-weight:300;letter-spacing:-.015em;color:var(--yellow)}
+.cf-refused h3{grid-column:span 7;font-size:clamp(36px,3.6vw,52px);line-height:1.05;font-weight:300;letter-spacing:-.015em;color:var(--yellow)}
 .cf-refused p{grid-column:8/span 5;font-size:22px;line-height:1.45;font-weight:450;color:var(--cream)}
 
 /* Check the build yourself / Uptime, last 24 hours: two ruled tables side by side, filled by live-evidence.js. */
@@ -245,7 +247,7 @@
   .cf-faq+.v3-band{height:72px}
   .cf-layers,.cf-models,.cf-start,.cf-faq{padding:56px 0}
   .cf-evidence{padding:56px 0 0}
-  .cf-layers h2{margin-top:24px;font-size:36px;line-height:1.1}
+  .cf-layers h2{margin-top:24px;font-size:32px;line-height:1.1}
   .cf-layer-list{gap:28px;margin-top:36px}
   .cf-layer-list li{padding-top:16px}
   .cf-layer-list h3{font-size:22px}
