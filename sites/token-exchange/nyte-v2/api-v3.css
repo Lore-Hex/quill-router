@@ -178,7 +178,7 @@
 
 /* Quick start: sky field, copy and links left, the shared code block right. */
 .cf-start{background:var(--sky)}
-.cf-start .wrap{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));column-gap:24px;align-items:center}
+.cf-start .wrap{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));column-gap:24px;align-items:start}
 .cf-start-copy{grid-column:1/span 5;display:flex;flex-direction:column;align-items:flex-start;padding-right:24px}
 .cf-start-copy .v3-label{margin-top:24px;color:var(--ink)}
 .cf-start-copy h2{margin-top:12px}
