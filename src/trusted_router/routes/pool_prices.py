@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 from fastapi import FastAPI
@@ -19,11 +19,20 @@ def _snapshot(settings: Settings, book: Book, end: datetime) -> JSONResponse:
     from trusted_router import pool_portal
 
     rows = pool_portal.pool_exchange(settings).views.minute_history(book, end=end)
+    # One slot per completed UTC minute, oldest first. Never fill a missing
+    # round with today's index (or with the index of a neighbouring round).
+    start = end - timedelta(days=1)
+    indexes: list[int | None] = [None] * 1440
+    for row in rows:
+        slot = (row.cleared_at - start) // timedelta(minutes=1)
+        if 0 <= slot < len(indexes):
+            indexes[slot] = row.index_level
     return JSONResponse(
         {
             "book": book,
             "end_exclusive": pool_portal.format_iso_utc(end),
             "window_minutes": 1440,
+            "index_by_minute": indexes,
             "price_unit": "microdollars_per_billion_weighted_tokens",
             "rounds_recorded": len(rows),
             "latest_round_at": pool_portal.format_iso_utc(rows[0].cleared_at) if rows else None,
