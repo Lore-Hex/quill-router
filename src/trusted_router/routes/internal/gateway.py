@@ -6599,9 +6599,10 @@ SETTLE_ENDPOINT_NOT_IN_THIS_CATALOG = "endpoint_not_in_this_catalog"
 def _authorized_endpoint_missing_here(
     authorization: Any, body: GatewaySettleRequest
 ) -> str | None:
-    """The endpoint id _select_authorized_endpoint found authorized but could
-    not resolve in this process's catalog, or None when its None meant the
-    selection itself was not authorized.
+    """Called only after _select_authorized_endpoint returned None: what it
+    found authorized but could not resolve in this process's catalog (the
+    endpoint id, or the model when no authorized endpoint names it), or None
+    when its None meant the selection itself was not authorized.
 
     The catalog is built when the process starts, from the provider manifests
     of its own release, so two revisions serving one rollout can disagree
@@ -6610,21 +6611,48 @@ def _authorized_endpoint_missing_here(
     it."""
     if _authorized_user_model_pair(authorization) is not None:
         return None
+    # Each branch below is the selector's, with its authorization test kept
+    # and its catalog lookup asked only whether this process can resolve.
+    authorized_endpoint_ids = authorization.candidate_endpoint_ids or []
+    if not authorized_endpoint_ids and authorization.endpoint_id:
+        authorized_endpoint_ids = [authorization.endpoint_id]
     selected_endpoint_id = body.selected_endpoint_id
     if selected_endpoint_id is not None:
-        authorized_endpoint_ids = authorization.candidate_endpoint_ids or []
-        if not authorized_endpoint_ids and authorization.endpoint_id:
-            authorized_endpoint_ids = [authorization.endpoint_id]
         if selected_endpoint_id not in authorized_endpoint_ids:
             return None
-    else:
-        selected_model_id = body.selected_model_id or authorization.model_id
-        if selected_model_id != authorization.model_id or not authorization.endpoint_id:
-            return None
-        selected_endpoint_id = authorization.endpoint_id
-    if _endpoint_for_id_compat(selected_endpoint_id) is not None:
+        return _unresolved_here(selected_endpoint_id)
+
+    selected_model_id = body.selected_model_id or authorization.model_id
+    if selected_model_id == authorization.model_id and authorization.endpoint_id:
+        return _unresolved_here(authorization.endpoint_id)
+
+    # The selector then takes a candidate endpoint serving the model, else
+    # the model's default endpoint when the model is authorized. Authorize
+    # records each candidate's model beside it (the two lists are parallel),
+    # so a candidate this catalog lacks is still known to serve its model. A
+    # row without that list names the model in each endpoint id
+    # ("<model>@<provider>/<kind>"), which is what the selector would find.
+    candidate_endpoint_ids = authorization.candidate_endpoint_ids or []
+    candidate_model_ids = authorization.candidate_model_ids or []
+    models_served = (
+        candidate_model_ids
+        if len(candidate_model_ids) == len(candidate_endpoint_ids)
+        else [str(endpoint_id).split("@", 1)[0] for endpoint_id in candidate_endpoint_ids]
+    )
+    serving = [
+        endpoint_id
+        for endpoint_id, model_id in zip(candidate_endpoint_ids, models_served, strict=True)
+        if model_id == selected_model_id
+    ]
+    authorized_model_ids = candidate_model_ids or [authorization.model_id]
+    if not serving and selected_model_id not in authorized_model_ids:
         return None
-    return str(selected_endpoint_id)
+    missing = [endpoint_id for endpoint_id in serving if _endpoint_for_id_compat(endpoint_id) is None]
+    return str(missing[0]) if missing else f"{selected_model_id} (default endpoint)"
+
+
+def _unresolved_here(endpoint_id: str) -> str | None:
+    return None if _endpoint_for_id_compat(endpoint_id) is not None else str(endpoint_id)
 
 
 _PRE_RENAME_ERGO_ENDPOINTS = {
