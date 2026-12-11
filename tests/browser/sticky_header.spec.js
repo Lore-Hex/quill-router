@@ -149,3 +149,11 @@ for (const width of [880, 601]) {
     await expect(page.locator(".trnav .brand-parent")).toBeVisible();
   });
 }
+
+test("footer byline marks the exchange link as leaving the site", async ({ page }) => {
+  await page.goto("/pricing");
+  const footerByline = page.locator(".trft .brand-parent");
+  await expect(footerByline).toHaveAccessibleName("from NY Token Exchange (opens nytokenexchange.com in a new tab)");
+  await expect(footerByline.locator(".brand-parent-out")).toBeVisible();
+  await expect(page.locator(".trnav .brand-parent-out")).toHaveCount(0);
+});

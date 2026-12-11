@@ -531,6 +531,23 @@ html {
 
 .trft .brand-parent:hover { color: var(--tr-color-text-primary); }
 
+/* Arrow-out, as on nytokenexchange.com: this link leaves the site. Footer only;
+   the header byline stays quiet so visitors stay and build. */
+.trft .brand-parent-out {
+  display: inline-block;
+  margin-left: 6px;
+  vertical-align: -1px;
+}
+
+.trft .brand-parent .visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 .trft .brand-link {
   font-size: 18px;
 }
