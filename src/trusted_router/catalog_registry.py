@@ -1931,12 +1931,13 @@ consolidate_model_routes(MODELS, MODEL_ENDPOINTS)
 
 def _has_confidential_route(model_id: str) -> bool:
     """A current Credits route at the confidential floor the gateway admits:
-    what a plain Pool grade needs (token_auction.offerable applies the same rule)."""
+    what a plain Pool grade needs (token_auction.offerable applies the same rule).
+    Judged at the build instant: the registry reads the clock once."""
     return any(
         ep.model_id == model_id
         and ep.usage_type == "Credits"
-        and ep.catalog_is_current()
-        and not provider_model_retired(ep.provider, ep.model_id, ep.upstream_id)
+        and ep.catalog_is_current(at=CATALOG_RESOLVED_AT)
+        and not provider_model_retired(ep.provider, ep.model_id, ep.upstream_id, at=CATALOG_RESOLVED_AT)
         and endpoint_meets_privacy_requirement(ep, PRIVACY_TIER_CONFIDENTIAL)
         and gateway_supports_floor(ep, (PRIVACY_TIER_CONFIDENTIAL,))
         for ep in MODEL_ENDPOINTS.values()

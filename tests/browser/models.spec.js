@@ -243,13 +243,18 @@ test("models page pins the Advanced and Professional routes and follows the filt
 
   const advanced = page.locator('[data-pinned-route][data-model-id="trustedrouter/advanced"]');
   await advanced.locator("[data-route-toggle]").click();
-  await expect(advanced.locator(".models-routes-table tbody tr")).toHaveCount(4);
-  await expect(advanced.locator(".models-routes-table tbody tr").first()).toContainText("Kimi K3");
+  // The members follow the index every day (data/grade_members.json): four most
+  // traded, plus at most one that gives a confidential route.
+  const rows = advanced.locator(".models-routes-table tbody tr");
+  const count = await rows.count();
+  expect(count).toBeGreaterThanOrEqual(4);
+  expect(count).toBeLessThanOrEqual(5);
+  const member = await rows.first().getAttribute("data-route-member");
+  expect(member).toBeTruthy();
 
-  // A member model's name finds the route that uses it.
-  await page.goto("/models?q=kimi");
-  await expect(page.locator("[data-pinned-route]:visible")).toHaveCount(1);
-  await expect(page.locator("[data-pinned-route]:visible")).toHaveAttribute("data-model-id", "trustedrouter/advanced");
+  // A member model's id finds the route that uses it.
+  await page.goto(`/models?q=${encodeURIComponent(member)}`);
+  await expect(page.locator('[data-pinned-route][data-model-id="trustedrouter/advanced"]:visible')).toHaveCount(1);
 
   // A route answers with models of any origin, so Model origin and Open weights hide the routes.
   await page.goto("/models?origin=us");
