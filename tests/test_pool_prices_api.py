@@ -58,3 +58,28 @@ def test_missing_exchange_and_failure_do_not_report_no_trades(monkeypatch):
         result = client.get("/v1/pool/prices")
         assert result.status_code == 503 and "trades" not in result.json()
     assert calls == [1]
+
+
+def test_cached_snapshot_survives_gzip_then_identity(monkeypatch):
+    # GZipMiddleware rewrites the headers of the Response it sends in place. A
+    # Response object reused from the cache then carried the gzip
+    # Content-Length and Content-Encoding into the next request (Sentry: "Response
+    # content longer than Content-Length"). Each request must get its own.
+    from starlette.middleware.gzip import GZipMiddleware
+
+    def read(book: str, *, end: datetime):
+        return [TapeRound(book, end - timedelta(minutes=i), 100 + i, 125, 3, 120, 130) for i in range(1, 200)]
+
+    monkeypatch.setattr(pool_portal, "pool_exchange", lambda _: SimpleNamespace(views=SimpleNamespace(minute_history=read)))
+    app = FastAPI()
+    register_pool_prices(app, Settings(auction_enabled=True, auction_database_url="postgresql://unused@127.0.0.1:9/unused"))
+    app.add_middleware(GZipMiddleware, minimum_size=1_000)
+    client = TestClient(app)
+    zipped = client.get("/v1/pool/prices", headers={"Accept-Encoding": "gzip"})
+    assert zipped.headers["content-encoding"] == "gzip"
+    for encoding in ("identity", "gzip", "identity"):
+        again = client.get("/v1/pool/prices", headers={"Accept-Encoding": encoding})
+        assert again.status_code == 200 and again.json() == zipped.json()
+        if encoding == "identity":
+            assert "content-encoding" not in again.headers
+            assert int(again.headers["content-length"]) == len(again.content)
