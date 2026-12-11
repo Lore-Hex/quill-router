@@ -535,6 +535,7 @@ def render_nyte(
                    .replace("{{arrow}}", ARROW_UP_RIGHT)
                    .replace("{{band_sky}}", band_svg("band-sky.svg"))
                    .replace("{{band_lime}}", band_svg("band-lime.svg"))
+                   .replace("{{band_yellow}}", band_svg("band-yellow.svg"))
                    .replace("{{index_panel_v3}}", index_panel_v3()))
         content = re.sub(r"\{\{illustration:([a-z-]+)\}\}", lambda m: illustration_svg(m[1] + ".svg"), content)
         sheet = V3_SHEETS.get(page, V3_BODIES[page]) + ".css"

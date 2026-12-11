@@ -64,7 +64,6 @@ const site = http.createServer((req,res) => {
         assert.match(await page.locator('[data-live-services]').textContent(),/––\.––%/);
         assert.equal(await page.locator('[data-live-attestation] dd.is-pending').count(),2);
         assert.equal(await page.locator('[data-live-caption]').textContent(),'Uptime, last 24 hours');
-        assert.equal(await page.locator('[data-live-checked]').textContent(),'Checking now…');
         releaseFeed();
       }
       await page.waitForFunction(()=>document.querySelector('[data-live-services]').textContent.includes('99.95%'));
@@ -72,9 +71,7 @@ const site = http.createServer((req,res) => {
         assert.equal(await page.locator('.trust-evidence .is-pending').count(),0);
         assert.deepEqual(await page.locator('[data-live-attestation] dt').allTextContents(),['Published build digest','Published source','Location']);
         assert.equal(await page.locator('[data-live-attestation] .att-unproven dd').textContent(),'Not proven by attestation');
-        assert.equal(await page.locator('.trust-evidence .last-check').count(),0,'one shared Last checked line, not one per column');
-        assert(await page.locator('[data-live-checked]').isVisible());
-        assert.match(await page.locator('[data-live-checked]').textContent(),/^Last checked \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC$/);
+        assert.equal(await page.locator('.trust-evidence .last-check,[data-live-checked]').count(),0,'no time stamps on the page');
         assert.equal(await page.locator('[data-live-prices] .v3-chip.cc').count(),3);
         assert.equal(await page.locator('[data-live-prices] .v3-chip.e2ee').count(),3);
         assert.equal(await page.locator('[data-live-prices] .privacy-provider').first().textContent(),'Verified + E2EE');
@@ -150,8 +147,8 @@ const site = http.createServer((req,res) => {
     await timed.goto('http://nytokenexchange.com:8091/');
     await timed.waitForFunction(loaded);
     await timed.clock.runFor(61000);
-    // v3 shows the oldest check once, under both columns.
-    await timed.waitForFunction(stamp=>document.querySelector('[data-live-checked]').textContent.includes(stamp),new Date(base.getTime()+60000).toISOString().replace('T',' ').replace(/\.\d+Z$/,' UTC'));
+    // The page refetches once a minute.
+    for(let i=0;i<100&&timedRequests<2;i++) await new Promise(r=>setTimeout(r,50));
     assert.equal(timedRequests,2);
     assert.equal(await timed.locator('.service-history').count(),2);
     await timedContext.close();
@@ -175,8 +172,6 @@ const site = http.createServer((req,res) => {
     await retained.goto('http://nytokenexchange.com:8091/');
     await retained.waitForFunction(loaded);
     assert.equal(await retained.locator('.build-digest').count(),1);
-    assert.equal(await retained.locator('[data-live-price-unit]').textContent(),
-      `Updated ${retainedBase.toISOString().replace('T',' ').replace(/\.\d+Z$/,' UTC')}`);
     await retained.clock.runFor(61000);
     await quiet(retained);
     assert.equal(await retained.locator('.build-digest').count(),0);

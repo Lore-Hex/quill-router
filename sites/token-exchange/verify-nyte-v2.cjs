@@ -73,7 +73,7 @@ modelCount=813;providerRows=[{id:'restored',routing_status:'active'}];await page
 await page.waitForFunction(()=>document.querySelector('[data-catalog-models]').textContent==='813');
 await page.clock.resume();
 await page.getByRole('button',{name:'Menu',exact:true}).click();await page.locator('#nav').getByRole('link',{name:'Confidential API',exact:true}).click();await page.waitForURL('**/confidential');
-await page.locator('.privacy-price').first().waitFor();assert.match(await page.locator('[data-live-price-unit]').textContent(),/^Updated .* UTC$/);assert.equal(await page.locator('.tbl-foot').count(),0);assert.equal(await page.locator('.health-bar').count(),0);assert.equal(await page.locator('.uptime-figure').count(),1);assert.equal(await page.locator('.uptime-figure').textContent(),'100.00%');assert.equal(await page.locator('.build-digest').count(),1);assert.equal(await page.locator('.att-unproven dd').textContent(),'Not proven by attestation');assert.equal(await page.locator('.privacy-provider').first().textContent(),'Verified + E2EE');assert.equal(await page.locator('.privacy-host').first().textContent(),'Tinfoil');
+await page.locator('.privacy-price').first().waitFor();assert.equal(await page.locator('[data-live-price-unit],[data-live-checked]').count(),0);assert(!(await page.getByRole('link',{name:'Published release'}).isVisible()));assert(!(await page.getByRole('link',{name:'Live status'}).isVisible()));assert.equal(await page.locator('.tbl-foot').count(),0);assert.equal(await page.locator('.health-bar').count(),0);assert.equal(await page.locator('.uptime-figure').count(),1);assert.equal(await page.locator('.uptime-figure').textContent(),'100.00%');assert.equal(await page.locator('.build-digest').count(),1);assert.equal(await page.locator('.att-unproven dd').textContent(),'Not proven by attestation');assert.equal(await page.locator('.privacy-provider').first().textContent(),'Verified + E2EE');assert.equal(await page.locator('.privacy-host').first().textContent(),'Tinfoil');
 assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
 // One action in the hero: Get your API key, to TrustedRouter's API keys page.
 assert.deepEqual(await page.locator('.hero-api .btn').allTextContents(),['Get your API key']);assert.match(await page.locator('.hero-api .btn').getAttribute('href'),/^https:\/\/trustedrouter\.com\/console\/api-keys\?/);
@@ -117,14 +117,13 @@ for (const width of [320, 360, 390, 430, 768, 880]) {
   const header=document.querySelector('.hdr'),hero=document.querySelector('.hero-api');
   return {overflow:document.documentElement.scrollWidth>innerWidth || header.scrollWidth>header.clientWidth,
    brandGap:document.querySelector('.hdr>.btn-sm').getBoundingClientRect().left-header.querySelector('.brand').getBoundingClientRect().right,
-   gap:hero.getBoundingClientRect().bottom-hero.querySelector('.btns').getBoundingClientRect().bottom,
-   bandBottom:document.querySelector('.hero-api+.v3-band').getBoundingClientRect().bottom};
+   gap:hero.getBoundingClientRect().bottom-hero.querySelector('.btns').getBoundingClientRect().bottom};
  });
  assert(!layout.overflow,`header must fit at ${width}px`);
  if(width<=600)assert(layout.brandGap>=24,`wordmark needs breathing room at ${width}px`);
- // Phones: the hero and its Band fill the first screen. Wider: the hero follows its content.
- if(width<=600)assert(Math.abs(layout.bandBottom-844)<=1,`API hero and Band must fill the first screen at ${width}px`);
- else assert(layout.gap<=81,`API hero must follow its content at ${width}px`);
+ // The hero follows its content; its Band sits at the foot of the page, above the footer.
+ assert(layout.gap<=81,`API hero must follow its content at ${width}px`);
+ assert.equal(await page.locator('.hero-api+.v3-band').count(),0);assert.equal(await page.locator('.cf-faq+.v3-band').count(),1);
 }
 // Published index dates and movements remain readable on phones and desktop.
 for (const width of [320,390,768,1440]) {

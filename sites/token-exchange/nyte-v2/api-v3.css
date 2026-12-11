@@ -144,6 +144,8 @@
 .cf-evidence .ev-link{grid-area:link;display:inline-flex;align-items:center;gap:6px;color:var(--ink);font-size:16px;font-weight:500;text-decoration:underline;text-decoration-thickness:1.5px;text-underline-offset:4px;white-space:nowrap}
 .cf-evidence .ev-link:hover{text-decoration-color:var(--ink-2)}
 .cf-evidence .ev-link svg{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:1.5}
+/* The source links show only when the live data is missing; with data loaded the tables stand alone, as in the design. */
+.cf-evidence .ev-sec:has(>[data-live-attestation]:not(:empty)) .ev-link,.cf-evidence .ev-sec:has(>[data-live-services]:not(:empty)) .ev-link{display:none}
 .cf-evidence [data-live-attestation],.cf-evidence [data-live-services]{grid-area:rows;min-width:0;margin-top:24px;font:inherit}
 .cf-evidence .att-rows{margin:0;border-top:2.5px solid var(--ink)}
 .cf-evidence [data-live-services]:not(:empty){border-top:2.5px solid var(--ink)}
@@ -155,7 +157,6 @@
 .cf-evidence .uptime-figure{font:400 15px/1.5 var(--font-mono);color:var(--ink);font-variant-numeric:tabular-nums;white-space:nowrap}
 /* Loading placeholders until live figures arrive (no animation: only data moves). */
 .cf-evidence .is-pending,.cf-evidence .att-row dd.is-pending{color:var(--ink-2)}
-.cf-evidence .last-check{margin-top:24px;font:400 15px/1.5 var(--font-mono);color:var(--ink)}
 
 /* Models on Verified routes: cream field, five-column ruled table, filled by live-evidence.js. */
 .cf-models{background:var(--cream)}
@@ -175,7 +176,6 @@
 .cf-models .v3-chip.cc{background:var(--lime)}
 .cf-models .v3-chip.e2ee{background:transparent}
 .cf-models .v3-plus{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
-.cf-models .pricing-unit{margin-top:16px;font:400 15px/1.5 var(--font-mono);color:var(--ink)}
 
 /* Quick start: sky field, copy and links left, the shared code block right. */
 .cf-start{background:var(--sky)}
@@ -210,14 +210,12 @@
   .cf-evidence .ev-sec+.ev-sec{margin-top:64px}
 }
 @media (max-width:600px){
-  /* The hero and the Band fill the first screen; the copy sits in the middle of what is left. */
-  .cf-hero{display:flex;align-items:center;box-sizing:border-box;min-height:calc(100svh - var(--header) - 96px);padding:24px 0}
-  .cf-hero .wrap{width:100%}
+  .cf-hero{padding:40px 0 56px}
   .cf-hero .inner{padding-top:0}
   .cf-hero h1{margin-top:20px}
   .cf-hero .btns{display:flex;margin-top:28px}
   .cf-hero .btn svg{display:block}
-  .cf-hero+.v3-band{height:96px}
+  .cf-faq+.v3-band{height:72px}
   .cf-layers,.cf-models,.cf-start,.cf-faq{padding:56px 0}
   .cf-evidence{padding:56px 0 0}
   .cf-layers h2{margin-top:24px;font-size:36px;line-height:1.1}
