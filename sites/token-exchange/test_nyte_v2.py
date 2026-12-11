@@ -396,8 +396,10 @@ class NavigationRegistryTests(unittest.TestCase):
             self.assertNotIn('class="tag us"', page)
             self.assertNotIn('New York', page.split('class="market-links"')[0])
             self.assertNotIn('by NYTE', page)
+            # The home page has no teams section, so a city's workload cards are not shown.
             for card in market["workloads"]:
-                self.assertIn(f'<h3>{card["title"]}</h3>', page)
+                self.assertNotIn(f'<h3>{card["title"]}</h3>', page)
+            self.assertNotIn('{{', page)
 
     def test_new_york_pages_link_no_other_market(self):
         from nyte_v2 import PAGES, load_markets, nyte_markets
