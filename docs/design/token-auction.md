@@ -101,14 +101,12 @@ and the model can be offered again as a new offer. An offer belongs to the
 account of the provider user who posts it, and that account is paid for the
 work the offer runs (see Money).
 
-**Overload switches an offer off.** When a provider answers the auction's
-requests with overload errors (HTTP 529, or another status it uses for the
-same thing), the exchange pauses the offer itself, records why, and emails
-the provider. The work goes back to the book at no cost while its order is
-still working; if the order was canceled or expired meanwhile, the work
-closes instead, as handed-back work always does (see An order's life). The
-offer stays off until the provider turns it on again, after fixing what was
-wrong; the exchange does not try it again on a timer (planned).
+**Provider cooldown.** The first qualifying upstream error pauses new Pool
+work for that provider across models and grades for 15 minutes. Pool sends a
+Sentry error and emails the provider contacts. Failures during the same pause
+do not extend it. At expiry, otherwise eligible offers can receive work again.
+Manual pauses, suspensions and withdrawals are not lifted. This changes
+neither ordinary routing nor the existing rules for handing back failed work.
 
 Bids and offers pegged to the index resolve through the same function, so
 equal percentages meet unless the bid's ceiling binds. An offer whose price
@@ -1591,12 +1589,17 @@ status is in `TR_AUCTION_OVERLOAD_STATUSES` (401, 402, 403, 404, 408, 429
 and 500 to 599 unless set otherwise) or its `detail` begins with
 `provider_account:`; a report with neither is stored, logged and not counted,
 and a report filed while the offer is not live is stored uncounted. When an
-offer that is live has `TR_AUCTION_OVERLOAD_REPORTS` counted reports (3)
-within `TR_AUCTION_OVERLOAD_WINDOW_SECONDS` (300), the control plane pauses
-it. The decision and the pause are one step under the offer's lock, so an
-offer the provider turned back on is not switched off again by reports from
-before. Turning the offer back on starts the count again from zero; reports
-that arrived while the offer was off are never counted.
+eligible live offer receives its first counted failure, the control plane
+starts the provider cooldown. Concurrent reports for other offers of that
+provider cannot open a second cooldown or extend its deadline. Matching and
+claiming previously offered grants both honor the pause. Already claimed work
+can settle. Before timed holds are enabled, the existing per-offer threshold
+continues to apply and its undated holds still require manual resumption.
+
+For an existing book, deploy all compatible readers and workers first. Then
+run the Pool schema job with `--provider-cooldowns-only` before any general
+schema application. It adds the nullable deadline and builds its index
+concurrently. The column activates the new policy; only dated holds expire.
 
 The gateway reports only failures of a provider call. A refusal the gateway
 makes itself before any provider call (400, 413, 415, 422, and 501 for a
@@ -1606,8 +1609,9 @@ charged, and it is never reported through grants/overload. A 501 that a
 provider answers is a provider failure and is reported; the control plane's
 counted set is unchanged.
 
-A provider's own account problem (out of credit, a provider key that was
-refused) can arrive as HTTP 400 or 422. The gateway treats it as a provider
+Pool providers are postpaid. An upstream status, including HTTP 402, does
+not establish that anyone ran out of credit. A provider-side account or
+credential rejection can also arrive as HTTP 400 or 422. The gateway treats it as a provider
 failure, leaves the request open for a later grant, and reports it once
 through grants/overload with that status and a `detail` that begins with
 `provider_account:`. The control plane counts every report whose `detail`
@@ -1620,11 +1624,9 @@ When the rule pauses an offer, the control plane sends one email to each
 person who has access to the provider's portal, the view-only role included,
 whose address is verified and not suppressed and whose account is active
 (one email per lower-cased address; a suppressed address is not written
-to). The email says that the offer was turned off because requests to it
-failed; it names the offer, its model and grade, how many requests failed
-in what time, the statuses seen and the status of the most recent one, and
-says that the offer stays off until someone turns it back on from the
-provider's portal.
+to). The cooldown notice names the provider, model, grade, observed upstream
+status and UTC deadline; it does not speculate about billing. Both overload
+and provider-side account rejections follow this notification path.
 
 The email is sent by a process that holds the email credentials, and
 delivery is recorded per person so each person gets the email once. The
@@ -1643,11 +1645,9 @@ that paused the offer, and with orders/ready at most once a minute. Where the
 routes cannot send, the email follows the pause by up to about a minute. If a person's message fails (the mail service
 fails, the attempt runs out of time, or the process stops), that person is
 tried again for up to a day, and the others are not written to twice. The
-offer is checked again before every recipient: once the provider turns it
-back on, nothing more is sent (its text, "the offer stays off until someone
-turns it back on", would no longer be true); an email already being sent at
-that moment still goes out, and the people who already got it are not
-written to again. A provider that has nobody to write to (including when
+timed notice records an incident and its original deadline: delivery can
+finish after the cooldown ends. Legacy manual-resume notices stop after
+the offer is resumed. A provider that has nobody to write to (including when
 every address is suppressed) gets none, and that is logged as an error.
 
 A run that leaves a due announcement unsent says so at ERROR. Every log line

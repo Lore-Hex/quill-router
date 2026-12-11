@@ -8399,6 +8399,8 @@ def _rows_removed_by_filter(plan_root: dict[str, Any]) -> int:
 
 
 def _pg_param_type(value: Any) -> str:
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return "text[]"
     if isinstance(value, bool):
         return "boolean"
     if isinstance(value, int):

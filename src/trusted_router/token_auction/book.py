@@ -71,6 +71,7 @@ from psycopg import errors
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
+from trusted_router.token_auction import cooldown
 from trusted_router.token_auction.alerts import report_offer_turned_off
 from trusted_router.token_auction.clearing import Ask, Bid, Clearing, clear, clear_solo
 from trusted_router.token_auction.lifecycle import (
@@ -968,17 +969,43 @@ def _select_order(conn: psycopg.Connection[Any], order_id: str) -> Order | None:
 
 def _lock_live_offers(conn: psycopg.Connection[Any], grade: str) -> dict[str, Offer]:
     """Lock all live offers for ``grade`` in ``offer_id`` ascending order."""
+    blocked: list[str] = []
+    if cooldown.ready(conn):
+        # Only the automatic pause from the *current* live period can expire.
+        # A manual pause, withdrawal, suspension or newer pause wins.
+        due = conn.execute(
+            """SELECT o.offer_id, p.pause_id FROM auction_offers o
+               JOIN auction_overload_pauses p ON p.offer_id = o.offer_id
+               WHERE o.grade = %s AND o.status = 'paused' AND o.paused_for = 'errors'
+                 AND p.cooldown_until <= statement_timestamp()
+                 AND p.resume_event_id = (SELECT COALESCE(max(event_id), 0) FROM auction_events
+                                          WHERE kind = 'offer_resumed' AND offer_id = o.offer_id)
+               ORDER BY o.offer_id FOR NO KEY UPDATE OF o SKIP LOCKED""", [grade]
+        ).fetchall()
+        for offer_id, pause_id in due:
+            changed = conn.execute(
+                """UPDATE auction_offers o SET status = 'live', paused_for = '', updated_at = clock_timestamp()
+                   WHERE o.offer_id = %s AND o.status = 'paused' AND o.paused_for = 'errors'
+                     AND EXISTS (SELECT 1 FROM auction_overload_pauses p WHERE p.pause_id = %s
+                       AND p.resume_event_id = (SELECT COALESCE(max(event_id), 0) FROM auction_events
+                                                WHERE kind = 'offer_resumed' AND offer_id = o.offer_id))""",
+                [offer_id, pause_id],
+            )
+            if changed.rowcount:
+                _append_event(conn, kind="offer_resumed", grade=grade, offer_id=offer_id,
+                              detail={"reason": "cooldown_expired", "pause_id": pause_id})
+        blocked = cooldown.held_providers(conn)
     offer_rows = conn.execute(
         """
         SELECT offer_id, grade, owner, provider, model, status, paused_for,
                limit_price, limit_bps, max_concurrency, in_flight, reveal_provider,
                sequence, created_at, updated_at
         FROM auction_offers
-        WHERE grade = %s AND status = 'live'
+        WHERE grade = %s AND status = 'live' AND provider <> ALL(%s::text[])
         ORDER BY offer_id ASC
         FOR NO KEY UPDATE
         """,
-        [grade],
+        [grade, blocked],
     ).fetchall()
     return {row[0]: _offer_from_row(row) for row in offer_rows}
 
@@ -1801,7 +1828,9 @@ class AuctionBook:
             if offer.status is OfferStatus.SUSPENDED:
                 raise RuleError(f"suspended offer {offer_id!r} cannot be paused")
             if offer.status is OfferStatus.PAUSED:
-                if paused_for == OFFER_PAUSED_FOR_ERRORS and offer.paused_for != OFFER_PAUSED_FOR_ERRORS:
+                if paused_for != offer.paused_for and (
+                    paused_for == OFFER_PAUSED_FOR_ERRORS or cooldown.has_timed_pause(conn, offer_id)
+                ):
                     row = conn.execute(
                         """
                         UPDATE auction_offers
@@ -2893,17 +2922,23 @@ class AuctionBook:
                 if effective_limit <= 0:
                     return ()
 
+            # A pre-existing, unclaimed grant must not bypass the provider
+            # cooldown. Already claimed work is allowed to settle normally.
+            blocked = cooldown.held_providers(conn) if cooldown.ready(conn) else []
             if grade is None and order_id is None:
                 picked = conn.execute(
                     """
                     SELECT grant_id
                     FROM auction_grants
                     WHERE status = 'offered'
+                      AND (NOT %s OR offer_id NOT IN (
+                          SELECT o.offer_id FROM auction_offers o WHERE o.provider = ANY(%s::text[])
+                      ))
                     ORDER BY created_at, grant_id
                     FOR UPDATE SKIP LOCKED
                     LIMIT %s
                     """,
-                    [effective_limit],
+                    [bool(blocked), blocked, effective_limit],
                 ).fetchall()
             elif grade is not None:
                 # `grade >= x AND grade <= x` selects exactly the rows that
@@ -2918,11 +2953,14 @@ class AuctionBook:
                     SELECT grant_id
                     FROM auction_grants
                     WHERE status = 'offered' AND grade >= %s AND grade <= %s
+                      AND (NOT %s OR offer_id NOT IN (
+                          SELECT o.offer_id FROM auction_offers o WHERE o.provider = ANY(%s::text[])
+                      ))
                     ORDER BY grade, created_at, grant_id
                     FOR UPDATE SKIP LOCKED
                     LIMIT %s
                     """,
-                    [grade, grade, effective_limit],
+                    [grade, grade, bool(blocked), blocked, effective_limit],
                 ).fetchall()
             else:
                 assert order_id is not None
@@ -2938,11 +2976,14 @@ class AuctionBook:
                     SELECT grant_id
                     FROM auction_grants
                     WHERE status = 'offered' AND order_id >= %s AND order_id <= %s
+                      AND (NOT %s OR offer_id NOT IN (
+                          SELECT o.offer_id FROM auction_offers o WHERE o.provider = ANY(%s::text[])
+                      ))
                     ORDER BY order_id, created_at, grant_id
                     FOR UPDATE SKIP LOCKED
                     LIMIT %s
                     """,
-                    [order_id, order_id, effective_limit],
+                    [order_id, order_id, bool(blocked), blocked, effective_limit],
                 ).fetchall()
             if not picked:
                 return ()

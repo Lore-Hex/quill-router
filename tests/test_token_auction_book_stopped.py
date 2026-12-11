@@ -1946,7 +1946,7 @@ def test_internal_routes_all_eight_against_stopped_real_book(
     assert settled_after is not None and settled_after.status is GrantStatus.CLAIMED
 
     # 8. grants/overload -> 200 (recording failure reports and pausing an offer still work while stopped).
-    for expected_paused in (False, True):
+    for _ in range(2):
         resp_overload = client.post(
             "/internal/gateway/auction/grants/overload",
             headers=_headers(),
@@ -1958,7 +1958,7 @@ def test_internal_routes_all_eight_against_stopped_real_book(
             },
         )
         assert resp_overload.status_code == 200, resp_overload.text
-        assert resp_overload.json()["data"]["offer_paused"] is expected_paused
+        assert resp_overload.json()["data"]["offer_paused"] is True
     offer_after = service.book.get_offer("off-r8")
     assert offer_after is not None and offer_after.status is OfferStatus.PAUSED
 

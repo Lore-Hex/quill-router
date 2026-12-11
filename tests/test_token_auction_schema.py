@@ -103,6 +103,7 @@ def test_each_partial_index_covers_only_the_rows_its_reader_asks_for() -> None:
         "auction_events_by_order": "order_id IS NOT NULL",
         "auction_events_minute_tape": "kind = 'round_cleared' AND NOT (detail ? 'solo')",
         "auction_overload_pauses_unsent": "emailed_at IS NULL",
+        "auction_pool_cooldown_until": "cooldown_until IS NOT NULL",
         "auction_events_offer_resumed": "kind = 'offer_resumed'",
     }
 
@@ -383,6 +384,7 @@ MAY_BE_EMPTY = {
     "auction_grant_usage": set(),
     "auction_overload_reports": set(),
     "auction_overload_pauses": {
+        "cooldown_until",
         "emailed_at",
         "announce_claimed_at",
         "announce_claim_token",
@@ -435,6 +437,7 @@ def test_every_time_is_stored_as_an_instant(db: psycopg.Connection) -> None:
             "auction_grant_usage.recorded_at",
             "auction_overload_reports.reported_at",
             "auction_overload_pauses.created_at",
+            "auction_overload_pauses.cooldown_until",
             "auction_overload_pauses.emailed_at",
             "auction_overload_pauses.announce_claimed_at",
             "auction_overload_pauses.announce_attempted_at",
@@ -736,6 +739,7 @@ INDEXES = {
     "auction_events_minute_tape": (False, ["grade", "at DESC"]),
     "auction_overload_reports_by_offer": (False, ["offer_id", "resume_event_id", "reported_at"]),
     "auction_overload_pauses_unsent": (False, ["created_at"]),
+    "auction_pool_cooldown_until": (False, ["cooldown_until"]),
     "auction_events_offer_resumed": (False, ["offer_id", "event_id"]),
 }
 
