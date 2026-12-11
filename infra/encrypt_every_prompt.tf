@@ -1,6 +1,8 @@
 # The public site encrypteveryprompt.org, and letsencrypt.ai which redirects to
-# it: a public bucket behind a CDN backend bucket, on a load balancer of its
-# own. Made by hand on 2026-11-17 and adopted here unchanged.
+# it: a private bucket behind a CDN backend bucket, on a load balancer of its
+# own. Made by hand on 2026-11-17 and adopted here. The bucket is on its way
+# from public to private, read only by the load balancer like the licensed
+# fonts (webfonts.tf); see the reader binding below.
 #
 # The site is published by its own script, which uploads a release to the
 # bucket and rewrites both URL maps to point at it (paths under
@@ -22,7 +24,6 @@ locals {
   }
 }
 
-# Public on purpose, read and list: the objects are the site's pages.
 resource "google_storage_bucket" "encrypt_every_prompt" {
   name                        = "quill-encrypt-every-prompt-public"
   location                    = "US"
@@ -34,10 +35,19 @@ resource "google_storage_bucket" "encrypt_every_prompt" {
   }
 }
 
-resource "google_storage_bucket_iam_member" "encrypt_every_prompt_public" {
+# Every reader of the bucket's objects. Going private takes two applies, so the
+# site never loses its origin: first the load balancer's service agent reads
+# alongside allUsers; once that permission has propagated and the site is
+# checked, a second change removes allUsers here and sets
+# public_access_prevention to "enforced" above. Authoritative for this role,
+# so that second change is an update, not a deletion.
+resource "google_storage_bucket_iam_binding" "encrypt_every_prompt_reader" {
   bucket = google_storage_bucket.encrypt_every_prompt.name
   role   = "roles/storage.objectViewer"
-  member = "allUsers"
+  members = [
+    "allUsers",
+    "serviceAccount:service-${local.gcp_project_number}@https-lb.iam.gserviceaccount.com",
+  ]
 }
 
 resource "google_compute_backend_bucket" "encrypt_every_prompt" {
@@ -50,11 +60,15 @@ resource "google_compute_backend_bucket" "encrypt_every_prompt" {
     "Referrer-Policy:strict-origin-when-cross-origin",
   ]
 
+  # A private bucket's content is cached only in FORCE_CACHE_ALL, which ignores
+  # the objects' Cache-Control (Google: cdn/docs/caching). The five minutes
+  # here are what the publisher sets on every object (public,max-age=300).
+  # Every object is a public page or asset.
   cdn_policy {
-    cache_mode         = "CACHE_ALL_STATIC"
-    client_ttl         = 3600
-    default_ttl        = 3600
-    max_ttl            = 86400
+    cache_mode         = "FORCE_CACHE_ALL"
+    client_ttl         = 300
+    default_ttl        = 300
+    max_ttl            = 0 # this mode takes no max TTL (cdn/docs/using-ttl-overrides); 0 clears the old one
     negative_caching   = true
     request_coalescing = true
     serve_while_stale  = 86400
@@ -208,8 +222,8 @@ import {
 }
 
 import {
-  to = google_storage_bucket_iam_member.encrypt_every_prompt_public
-  id = "b/quill-encrypt-every-prompt-public roles/storage.objectViewer allUsers"
+  to = google_storage_bucket_iam_binding.encrypt_every_prompt_reader
+  id = "b/quill-encrypt-every-prompt-public roles/storage.objectViewer"
 }
 
 import {

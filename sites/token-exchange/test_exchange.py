@@ -87,8 +87,7 @@ class PublishCloud(FakeCloud):
             ("compute", "backend-buckets", "list"): [{"name": deploy.BACKEND}],
             ("compute", "url-maps", "describe"): routed_map(getattr(self, "unrouted", ())),
         }
-        writes = {("compute", "backend-buckets", "update")}
-        if args[:3] in replies or args[:3] in writes or args[:2] == ("storage", "rsync"):
+        if args[:3] in replies or args[:2] == ("storage", "rsync"):
             self.calls.append(args)
             return copy.deepcopy(replies.get(args[:3]))
         return super().__call__(*args, read=read)
@@ -426,6 +425,34 @@ class ExchangeTests(unittest.TestCase):
         other["hostRules"].append({"hosts": ["nytokenexchange.com"], "pathMatcher": "someone-else"})
         self.assertEqual(unrouted_hosts(other), ["nytokenexchange.com"])
         self.assertEqual(len({h for r in routed_map()["hostRules"][1:] for h in r["hosts"]}), 62)
+
+    def test_publish_leaves_the_origin_to_terraform(self) -> None:
+        # Rule: the bucket and backend bucket are Terraform's, private and read
+        # only by the load balancer. Publish uploads, and makes and grants
+        # nothing; with either missing it stops before uploading.
+        cloud = with_certificate_map(production_before_riyadh(PublishCloud))
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(deploy, "gcloud", cloud):
+            deploy.publish(built_output(Path(directory) / "out"), Path(directory) / "state")
+        self.assertIn(("storage", "rsync"), [c[:2] for c in cloud.calls])
+        self.assertEqual(
+            [c for c in cloud.calls if c[0] in {"storage", "compute"} and c[2] not in {"list", "describe"}
+             and c[:2] != ("storage", "rsync")],
+            [],
+        )
+        for missing in ("storage", "compute"):
+            cloud = with_certificate_map(production_before_riyadh(PublishCloud))
+            real = cloud.__call__
+
+            def without(*args: str, read: bool = False, real=real, missing=missing, calls=cloud.calls) -> Any:
+                if args[0] == missing and args[2] == "list" and args[1] in {"buckets", "backend-buckets"}:
+                    calls.append(args)
+                    return []
+                return real(*args, read=read)
+
+            with tempfile.TemporaryDirectory() as directory, mock.patch.object(deploy, "gcloud", without):
+                with self.assertRaisesRegex(RuntimeError, "Terraform's .*apply infra first"):
+                    deploy.publish(built_output(Path(directory) / "out"), Path(directory) / "state")
+            self.assertNotIn(("storage", "rsync"), [c[:2] for c in cloud.calls])
 
     def test_publish_refuses_an_unrouted_host(self) -> None:
         cloud = with_certificate_map(production_before_riyadh(PublishCloud))

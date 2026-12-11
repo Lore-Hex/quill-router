@@ -238,23 +238,15 @@ def publish(output: Path, state: Path) -> None:
                 + ". Add the domain to infra/token_exchange_certificate_domains.json "
                 "and apply infra first."
             )
+    # The bucket and its backend bucket are Terraform's
+    # (infra/token_exchange_static.tf): the bucket is private and only the
+    # load balancer reads it. Publish makes neither and grants nothing.
     buckets = gcloud("storage", "buckets", "list", read=True)
-    if not any(b.get("name") == BUCKET for b in buckets):
-        gcloud(
-            "storage",
-            "buckets",
-            "create",
-            f"gs://{BUCKET}",
-            "--location=US",
-            "--uniform-bucket-level-access",
-        )
-        gcloud(
-            "storage",
-            "buckets",
-            "add-iam-policy-binding",
-            f"gs://{BUCKET}",
-            "--member=allUsers",
-            "--role=roles/storage.objectViewer",
+    backends = gcloud("compute", "backend-buckets", "list", read=True)
+    if not any(b.get("name") == BUCKET for b in buckets) or not any(b["name"] == BACKEND for b in backends):
+        raise RuntimeError(
+            f"No bucket {BUCKET} or backend bucket {BACKEND}. Both are Terraform's "
+            "(infra/token_exchange_static.tf): apply infra first."
         )
     gcloud(
         "storage",
@@ -263,26 +255,6 @@ def publish(output: Path, state: Path) -> None:
         f"gs://{BUCKET}",
         "--recursive",
         "--cache-control=public,max-age=300",
-    )
-    backends = gcloud("compute", "backend-buckets", "list", read=True)
-    if not any(b["name"] == BACKEND for b in backends):
-        gcloud(
-            "compute",
-            "backend-buckets",
-            "create",
-            BACKEND,
-            f"--gcs-bucket-name={BUCKET}",
-            "--enable-cdn",
-        )
-    gcloud(
-        "compute",
-        "backend-buckets",
-        "update",
-        BACKEND,
-        "--compression-mode=AUTOMATIC",
-        "--custom-response-header=X-Content-Type-Options:nosniff",
-        "--custom-response-header=X-Frame-Options:DENY",
-        "--custom-response-header=Referrer-Policy:strict-origin-when-cross-origin",
     )
     current = gcloud("compute", "url-maps", "describe", MAP, "--global", read=True)
     missing = unrouted_hosts(current)

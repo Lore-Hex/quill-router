@@ -17,7 +17,10 @@ picker and footer share one ordered directory and highlight the current market.
 ## Architecture
 
 - Public GCS bucket `quill-token-exchange-public`, containing only generated site assets.
-- Cloud CDN backend bucket `token-exchange-static`.
+  It stays public while it serves New York's custom 404: Google serves custom error
+  responses only from publicly readable buckets (see `infra/token_exchange_static.tf`).
+- Cloud CDN backend bucket `token-exchange-static`. Both are Terraform's
+  (`infra/token_exchange_static.tf`); `deploy.py publish` uploads to the bucket and makes neither.
 - Existing global HTTPS load balancer, address `35.241.14.18`.
 - URL map matchers prefixed `exchange-`. Other host rules, services, gateway
   routes and certificates are preserved. Normal four-service deploys preserve
