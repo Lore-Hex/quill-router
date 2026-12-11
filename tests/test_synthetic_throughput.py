@@ -14,6 +14,7 @@ from trusted_router.config import Settings
 from trusted_router.money import token_cost_microdollars
 from trusted_router.storage_models import ProviderBenchmarkSample
 from trusted_router.synthetic import cli as cli_module
+from trusted_router.synthetic import throughput as throughput_module
 from trusted_router.synthetic.probes import (
     SyntheticTarget,
     provider_throughput_probe,
@@ -21,6 +22,7 @@ from trusted_router.synthetic.probes import (
 )
 from trusted_router.synthetic.throughput import (
     THROUGHPUT_ANCHOR_MODELS,
+    THROUGHPUT_ANCHOR_ROUTES,
     THROUGHPUT_INTERVAL_SECONDS,
     choose_throughput_target,
     projected_monthly_cost_microdollars,
@@ -46,11 +48,67 @@ def test_top_200_throughput_routes_are_deterministic_and_provider_complete() -> 
     assert len(first) == min(200, sum(len(models) for models in pool.values()))
     assert len(first) == len(set(first))
     assert {provider for provider, _ in first} == set(pool)
+    for route in THROUGHPUT_ANCHOR_ROUTES:
+        if route[1] in pool.get(route[0], []):
+            assert route in first
     available_models = {model for models in pool.values() for model in models}
     for anchor in THROUGHPUT_ANCHOR_MODELS:
         if anchor in available_models:
             assert any(model == anchor for _, model in first)
     assert all(model in pool[provider] for provider, model in first)
+
+
+def test_throughput_route_anchors_pin_hosts_and_skip_missing_routes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from trusted_router import provider_ranking
+
+    pool = {
+        "preferred": ["fixture/target", "fixture/comparison", "fixture/filler"],
+        "pinned": ["fixture/breadth", "fixture/target"],
+    }
+    monkeypatch.setattr(
+        throughput_module, "rotation_candidates", lambda *, include_task_input: pool
+    )
+    monkeypatch.setattr(
+        throughput_module,
+        "_model_importance",
+        lambda _routes: {"fixture/breadth": 20, "fixture/comparison": 10, "fixture/filler": 5},
+    )
+    monkeypatch.setattr(throughput_module, "_model_release_epochs", lambda: {})
+    monkeypatch.setattr(throughput_module, "credits_endpoint_prices", lambda *_args: (1, 1))
+    monkeypatch.setattr(
+        provider_ranking,
+        "measured_provider_rank",
+        lambda provider, _metric: 0 if provider == "preferred" else 1,
+    )
+    monkeypatch.setattr(throughput_module, "THROUGHPUT_ANCHOR_MODELS", ("fixture/target",))
+    monkeypatch.setattr(
+        throughput_module,
+        "THROUGHPUT_ANCHOR_ROUTES",
+        (
+            ("missing", "fixture/target"),
+            ("pinned", "fixture/missing"),
+            ("pinned", "fixture/breadth"),
+            ("pinned", "fixture/target"),
+            ("pinned", "fixture/target"),
+        ),
+    )
+
+    # Breadth uses higher-scored models. The pinned host comes next, even
+    # though the model anchor's route_key still prefers the other provider.
+    expected = [
+        ("pinned", "fixture/breadth"),
+        ("preferred", "fixture/comparison"),
+        ("pinned", "fixture/target"),
+        ("preferred", "fixture/target"),
+        ("preferred", "fixture/filler"),
+    ]
+    for limit in (0, 1, 2, 3, 4, 5, 200):
+        selected = throughput_candidates(limit=limit)
+        assert selected == expected[:limit]
+        assert len(selected) == min(limit, 5)
+        assert len(selected) == len(set(selected))
 
 
 def test_throughput_round_robin_visits_every_route_once_per_cycle() -> None:
@@ -457,10 +515,7 @@ async def test_throughput_only_cli_skips_every_health_path(
 
         async def post(self, url: str, **kwargs: Any) -> _Response:
             assert url.endswith("/v1/internal/synthetic/benchmark")
-            assert (
-                kwargs["headers"]["x-trustedrouter-internal-token"]
-                == "observer-only"
-            )
+            assert kwargs["headers"]["x-trustedrouter-internal-token"] == "observer-only"
             benchmark_posts.append(kwargs["json"])
             return _Response()
 
