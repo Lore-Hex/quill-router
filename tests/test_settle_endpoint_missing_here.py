@@ -124,6 +124,24 @@ def _marked(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
     ]
 
 
+def _billing_state(raw_key: str, authorization: dict[str, Any]) -> tuple[Any, ...]:
+    """Everything a terminal can move: the workspace's credit book, the key's
+    usage and holds, the authorization row, the generations and the provider
+    benchmark samples a refund records."""
+    key = STORE.get_key_by_raw(raw_key)
+    assert key is not None
+    stored = STORE.get_gateway_authorization(authorization["authorization_id"])
+    assert stored is not None
+    money = STORE.credit_money.get(key.workspace_id)
+    return (
+        dataclasses.asdict(money) if money is not None else None,
+        dataclasses.asdict(key),
+        dataclasses.asdict(stored),
+        sorted(STORE.generation_store.generations),
+        len(STORE.generation_store.provider_benchmarks),
+    )
+
+
 def _unsettled(authorization: dict[str, Any]) -> bool:
     stored = STORE.get_gateway_authorization(authorization["authorization_id"])
     assert stored is not None
@@ -148,9 +166,11 @@ def test_a_settle_on_a_revision_without_the_endpoint_is_retried_and_then_charges
 
     skewed = _authorize(client, inference_key, "skew-retried")
     assert skewed["endpoint_id"] == endpoint_id
+    before = _billing_state(inference_key, skewed)
     with _without(monkeypatch, endpoint_ids=(endpoint_id,)), caplog.at_level(logging.WARNING):
         refused_here = _terminal(client, skewed, endpoint_id=selected, prefix=prefix)
     assert refused_here.status_code == 503, refused_here.text
+    assert _billing_state(inference_key, skewed) == before
     assert refused_here.headers["retry-after"] == "1"
     assert _unsettled(skewed)
     assert any(
@@ -169,27 +189,34 @@ def test_a_settle_on_a_revision_without_the_endpoint_is_retried_and_then_charges
     assert data["endpoint_id"] == endpoint_id
     assert data["cost_microdollars"] == undisturbed.json()["data"]["cost_microdollars"] > 0
     assert not _unsettled(skewed)
+    # The snapshot sees a terminal's writes, so its equality above means something.
+    assert _billing_state(inference_key, skewed) != before
 
 
+@pytest.mark.parametrize("prefix", ["", "/v1"])
 def test_a_refund_on_a_revision_without_the_endpoint_is_retried_too(
     client: TestClient,
     inference_key: str,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    prefix: str,
 ) -> None:
     authorization = _authorize(client, inference_key, "skew-refund")
     endpoint_id = authorization["endpoint_id"]
+    before = _billing_state(inference_key, authorization)
     with _without(monkeypatch, endpoint_ids=(endpoint_id,)), caplog.at_level(logging.WARNING):
-        refused_here = _terminal(client, authorization, endpoint_id=endpoint_id, path="refund")
+        refused_here = _terminal(client, authorization, endpoint_id=endpoint_id, path="refund", prefix=prefix)
     assert refused_here.status_code == 503, refused_here.text
     assert refused_here.headers["retry-after"] == "1"
     assert len(_marked(caplog)) == 1
-    assert _unsettled(authorization)
+    # Nothing moved: no hold released, no usage, no row, no sample.
+    assert _billing_state(inference_key, authorization) == before
 
-    refunded = _terminal(client, authorization, endpoint_id=endpoint_id, path="refund")
+    refunded = _terminal(client, authorization, endpoint_id=endpoint_id, path="refund", prefix=prefix)
     assert refunded.status_code == 200, refunded.text
     assert refunded.json()["data"]["cost_microdollars"] == 0
     assert not _unsettled(authorization)
+    assert _billing_state(inference_key, authorization) != before
 
 
 @pytest.mark.parametrize("path", ["settle", "refund"])
@@ -208,11 +235,12 @@ def test_a_fallback_model_named_alone_is_retried_when_its_endpoints_are_missing(
     assert undisturbed.status_code == 200, undisturbed.text
 
     skewed = _authorize(client, inference_key, f"fallback-retried-{path}", model=PRIMARY, models=[MODEL])
+    before = _billing_state(inference_key, skewed)
     with _without(monkeypatch, model_id=MODEL), caplog.at_level(logging.WARNING):
         refused_here = _terminal(client, skewed, endpoint_id=None, model_id=MODEL, path=path)
     assert refused_here.status_code == 503, refused_here.text
     assert len(_marked(caplog)) == 1
-    assert _unsettled(skewed)
+    assert _billing_state(inference_key, skewed) == before
 
     retried = _terminal(client, skewed, endpoint_id=None, model_id=MODEL, path=path)
     assert retried.status_code == 200, retried.text
@@ -236,9 +264,11 @@ def test_an_endpoint_the_authorization_does_not_name_is_still_refused(
         for endpoint in catalog.MODEL_ENDPOINTS.values()
         if endpoint.model_id == MODEL and endpoint.id not in stored.candidate_endpoint_ids
     ) if listed_here else f"{MODEL}@nonesuch/prepaid"
+    before = _billing_state(inference_key, authorization)
     with caplog.at_level(logging.WARNING):
         refused = _terminal(client, authorization, endpoint_id=other)
     assert refused.status_code == 400, refused.text
+    assert _billing_state(inference_key, authorization) == before
     assert refused.json()["error"]["message"] == (
         "selected endpoint was not authorized for this gateway request"
     )
