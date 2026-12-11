@@ -1,7 +1,7 @@
 """Tell operators when a Pool offer stops taking work.
 
 A provider's live offer can stop in three ways: the provider (or an operator)
-pauses it, the exchange pauses it after repeated failed requests or suspends
+pauses it, the exchange pauses it after an upstream failure or suspends
 it, or someone withdraws it. Each time an offer that was live stops being
 live, ``report_offer_turned_off`` sends one Sentry error, after the change has
 committed. Every turn-off gets its own Sentry issue, so each one notifies.
@@ -33,7 +33,7 @@ def offer_off_cause(offer: Offer) -> str:
     """Return the words for why ``offer`` is not live."""
     if offer.status is OfferStatus.PAUSED:
         if offer.paused_for == OFFER_PAUSED_FOR_ERRORS:
-            return "paused by Pool after repeated failed requests"
+            return "paused by Pool after an upstream error"
         return "paused"
     if offer.status is OfferStatus.SUSPENDED:
         return "suspended by the exchange"

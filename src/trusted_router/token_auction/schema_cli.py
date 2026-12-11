@@ -63,8 +63,11 @@ class _UnusedCreditStore:
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--minute-tape-index-only", action="store_true",
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--minute-tape-index-only", action="store_true",
                         help="Build only the public history index, without blocking auction writes.")
+    modes.add_argument("--provider-cooldowns-only", action="store_true",
+                       help="Enable timed Pool holds after the compatible readers are deployed.")
     return parser
 
 
@@ -144,6 +147,23 @@ def main(
         if args.minute_tape_index_only:
             _build_minute_tape_index(active_service)
             logger.info("auction_schema.minute_tape_index_ready")
+        elif args.provider_cooldowns_only:
+            with active_service.book_pool.connection() as conn:
+                conn.autocommit = True
+                conn.execute("SET lock_timeout = '2s'")
+                conn.execute("SET statement_timeout = '180s'")
+                conn.execute("ALTER TABLE auction_overload_pauses ADD COLUMN IF NOT EXISTS cooldown_until timestamptz")
+                conn.execute(
+                    "CREATE INDEX CONCURRENTLY IF NOT EXISTS auction_pool_cooldown_until "
+                    "ON auction_overload_pauses (cooldown_until) WHERE cooldown_until IS NOT NULL"
+                )
+                valid = conn.execute(
+                    """SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('auction_pool_cooldown_until')
+                       AND indrelid = to_regclass('auction_overload_pauses')"""
+                ).fetchone()
+                if not valid or not valid[0]:
+                    raise RuntimeError("provider cooldown index is invalid")
+            logger.info("auction_schema.provider_cooldowns_ready")
         else:
             result = active_service.apply_schema()
             payload = json.dumps(

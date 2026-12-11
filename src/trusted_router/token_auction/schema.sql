@@ -666,6 +666,7 @@ CREATE TABLE IF NOT EXISTS auction_overload_pauses (
     last_status_code integer NOT NULL,
     created_at       timestamptz NOT NULL DEFAULT now(),
     emailed_at       timestamptz,
+    cooldown_until   timestamptz,
     announce_claimed_at timestamptz,
     announce_claim_token text,
     announce_attempted_at timestamptz,
@@ -689,6 +690,11 @@ CREATE TABLE IF NOT EXISTS auction_overload_pauses (
 CREATE INDEX IF NOT EXISTS auction_overload_pauses_unsent
     ON auction_overload_pauses (created_at)
     WHERE emailed_at IS NULL;
+
+-- Timed pauses only. A NULL deadline is a legacy hold, never auto-resumed.
+CREATE INDEX IF NOT EXISTS auction_pool_cooldown_until
+    ON auction_overload_pauses (cooldown_until)
+    WHERE cooldown_until IS NOT NULL;
 
 -- One row for each person the email of a pause went to, so a partial send
 -- tries only the remaining people again and never writes to anyone twice.

@@ -5555,6 +5555,22 @@
       "fingerprint": "8e91bbc69c32d225385c205ec0842a7c5c9f02daf9c34680fd10dcc749696996",
       "reason": "ClickHouse analytics SQL, sent to the HTTP analytics client"
     },
+    "token_auction.cooldown:has_timed_pause:1": {
+      "fingerprint": "1ff4d659af2514c412d64c4ed120f9b6cac870829ba1431d5f69819918e66d58",
+      "reason": "PostgreSQL exchange-book read of the current pause under the offer lock; the manual-override and legacy pause tests exercise it."
+    },
+    "token_auction.cooldown:held_providers:1": {
+      "fingerprint": "5689a8a5d9a755435519d08b42281f50371093a7ec0b3c9d625061457729a9ff",
+      "reason": "PostgreSQL exchange-book deadline lookup, exercised by the cross-grade matching and all three grant claim paths."
+    },
+    "token_auction.cooldown:ready:1": {
+      "fingerprint": "a93c55e1d69492431b12f8a313b1bf3235b4cc9bbb3b4b22e187574c46c9e439",
+      "reason": "PostgreSQL schema capability lookup, exercised before and after adding the cooldown deadline column."
+    },
+    "token_auction.schema_cli:main:1": {
+      "fingerprint": "1606577627cfc8e31b05d6da982bbb12ff05709a10cbb94eb327728a20e0b8bf",
+      "reason": "PostgreSQL pg_index readiness check for the concurrently built timed-pause index on the Pool exchange database."
+    },
     "token_auction.schema_cli:_build_minute_tape_index:1": {
       "fingerprint": "df66a19ed9fb6b18615ac9811d7739fe3dff3317680169f67595a4eb6596f8b7",
       "reason": "PostgreSQL pg_index readiness check on the exchange database after the concurrent minute-tape index build. The PostgreSQL minute-history test checks the exact definition and repeat execution."
