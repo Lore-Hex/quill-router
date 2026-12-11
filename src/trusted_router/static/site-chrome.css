@@ -172,9 +172,13 @@ html {
   }
 }
 
+/* Just above 1200px the one-line byline, the nav and Sign up leave little
+   room with the licensed webfont, so the box gives up to 60px before the
+   header would overflow. */
 .trnav .search {
   display: flex;
-  flex: none;
+  flex: 0 1 220px;
+  min-width: 160px;
   align-items: center;
   justify-content: flex-start;
   gap: 10px;
