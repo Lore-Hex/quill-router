@@ -91,6 +91,14 @@ _ALL_FOUR_MODELS_LINE = (
     "- 1M-token context window on Summarize, Extract, and Classify; Compress has no limit"
 )
 _USD = r"\$([0-9]+(?:\.[0-9]+)?)"
+# The site's own statement that output tokens are free. The FAQ sentence was
+# the commitment until 2026-12-10, when ScaleDown removed that FAQ and headed
+# its pricing table "Output is free" (with "Free" in its Output column).
+# llms.txt's "Output tokens are never billed" line is checked separately.
+_OUTPUT_FREE_COMMITMENTS = (
+    "ScaleDown does not charge for output tokens. We exclusively charge for input tokens",
+    '{children:"Output is free"}',
+)
 _BLOCK_LINES = {
     _PUBLIC_API_HEADING: {
         # The routes are text only, so the Text rate is the tariff; the
@@ -457,11 +465,8 @@ def _input_price(markdown: str, website_code: str) -> ModelPrice:
     legacy = _PUBLIC_API_HEADING not in section
     rate = _legacy_rate(markdown) if legacy else _public_api_rate(section)
     _check_whole_document(markdown, legacy=legacy)
-    # Read the live FAQ, rather than assuming an omitted output rate is free.
-    if (
-        "ScaleDown does not charge for output tokens. We exclusively charge for input tokens"
-        not in website_code
-    ):
+    # Read the live site, rather than assuming an omitted output rate is free.
+    if not any(commitment in website_code for commitment in _OUTPUT_FREE_COMMITMENTS):
         raise RuntimeError("scaledown: input-only billing commitment missing")
     amount = Decimal(rate) * 1_000_000
     if amount != amount.to_integral_value() or not 0 < amount <= 1_000_000_000:

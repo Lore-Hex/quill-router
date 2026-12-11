@@ -990,3 +990,27 @@ def test_unknown_zero_prices_still_mean_selected_route():
         )
         == "$0/1M to $1/1M"
     )
+
+
+# The 2026-12-10 site bundle dropped the FAQ and headed the pricing table
+# "Output is free" instead (minified JSX, as served).
+SITE_2026_12_10 = 'blue:i.jsx(i.Fragment,{children:"Output is free"})'
+
+
+def test_reworded_output_free_commitment_still_prices():
+    assert scaledown._input_price(PRICE, SITE_2026_12_10) == ModelPrice(50_000, 0)
+
+
+@pytest.mark.parametrize(
+    "site",
+    [
+        "",
+        # Mentions elsewhere in the bundle are not the pricing headline.
+        "output is free",
+        '{children:"Output is free?"}',
+        "Output tokens are free for Enterprise plans",
+    ],
+)
+def test_output_free_commitment_must_be_the_pricing_headline(site):
+    with pytest.raises(RuntimeError, match="input-only billing commitment missing"):
+        scaledown._input_price(PRICE, site)
