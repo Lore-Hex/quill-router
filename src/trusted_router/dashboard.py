@@ -7737,6 +7737,19 @@ def _model_speed_summary(model: Model, measured: Sequence[dict[str, Any]]) -> st
     if len(ttft) >= 2:
         lowest = min(ttft, key=lambda row: float(row["p50_ttft_ms"]))
         summary += f"; lowest p50 TTFT: {host(lowest)} at {float(lowest['p50_ttft_ms']):.0f} ms"
+    completion = [
+        row for row in throughput
+        if row.get("p50_completion_ms") is not None
+        and row.get("p50_completion_output_tokens") is not None
+    ]
+    if len({row["provider"] for row in completion}) >= 2:
+        first_finished = min(completion, key=lambda row: float(row["p50_completion_ms"]))
+        tokens = round(float(first_finished["p50_completion_output_tokens"]))
+        seconds = float(first_finished["p50_completion_ms"]) / 1000
+        summary += (
+            f"; fastest to finish a ~{tokens}-token answer: "
+            f"{host(first_finished)} at {seconds:.1f} s"
+        )
     return summary + "."
 
 

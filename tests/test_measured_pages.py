@@ -100,9 +100,12 @@ def test_performance_comparison_sort_summary_and_metadata(monkeypatch: pytest.Mo
     model = dashboard.MODELS["deepseek/deepseek-v4.1-flash-1017"]
     rows = [
         {"provider": "wafer", "p50_tokens_per_second": None, "throughput_sample_count": 0},
-        {"provider": "inceptron", "p50_tokens_per_second": 200.0, "throughput_sample_count": 3, "p50_ttft_ms": 378},
-        {"provider": "pearl", "p50_tokens_per_second": 9999.0, "throughput_sample_count": 1, "p50_ttft_ms": 1, "p95_ttft_ms": 2, "ttft_sample_count": 1},
-        {"provider": "lyceum", "p50_tokens_per_second": 315.0, "throughput_sample_count": 4, "p50_ttft_ms": 600},
+        {"provider": "inceptron", "p50_tokens_per_second": 200.0, "throughput_sample_count": 3, "p50_ttft_ms": 378,
+         "p50_completion_ms": 1234, "p95_completion_ms": 2345, "p50_completion_output_tokens": 246.8},
+        {"provider": "pearl", "p50_tokens_per_second": 9999.0, "throughput_sample_count": 1, "p50_ttft_ms": 1, "p95_ttft_ms": 2, "ttft_sample_count": 1,
+         "p50_completion_ms": 10, "p95_completion_ms": 20, "p50_completion_output_tokens": 100},
+        {"provider": "lyceum", "p50_tokens_per_second": 315.0, "throughput_sample_count": 4, "p50_ttft_ms": 600,
+         "p50_completion_ms": 1600, "p95_completion_ms": 2500, "p50_completion_output_tokens": 504},
         {"provider": "engy", "p50_tokens_per_second": None, "throughput_sample_count": 0},
     ]
     measured = [dict(model=model.id, sample_count=24, uptime=1, p50_ttft_ms=None, p95_ttft_ms=None, ttft_sample_count=4, excluded_count=0) | row for row in rows]
@@ -113,12 +116,23 @@ def test_performance_comparison_sort_summary_and_metadata(monkeypatch: pytest.Mo
     positions = [table.index(f'/providers/{slug}"') for slug in ("lyceum", "inceptron", "wafer", "pearl", "engy")]
     assert positions == sorted(positions)
     assert '315 tok/s <span class="lb-sample-count">n=4</span>' in table
+    assert '<th>Effective throughput</th><th>Time to last token ' in table
+    assert 'One answer · token count below' in table
+    assert '1.23 s <span class="lb-sample-count">p95 2.35 s · ~247 tok</span>' in table
+    assert '1.60 s <span class="lb-sample-count">p95 2.50 s · ~504 tok</span>' in table
     assert '9999' not in table
     pearl_row = next(row for row in table.split('<tr>') if '/providers/pearl"' in row)
-    assert pearl_row.count('<td>—</td>') >= 3
+    assert pearl_row.count('<td>—</td>') >= 4
     assert '1 ms' not in pearl_row
     assert '2 ms' not in pearl_row
-    assert f"Fastest measured host for {model.name}: Lyceum at 315 tok/s; lowest p50 TTFT: Inceptron at 378 ms." in body
+    assert '0.01 s' not in pearl_row
+    assert '0.02 s' not in pearl_row
+    assert '~100 tok' not in pearl_row
+    assert (
+        f"Fastest measured host for {model.name}: Lyceum at 315 tok/s; "
+        "lowest p50 TTFT: Inceptron at 378 ms; "
+        "fastest to finish a ~247-token answer: Inceptron at 1.2 s."
+    ) in body
     parser = _SeoParser()
     parser.feed(body)
     assert 0 < len(parser.title) <= 60
@@ -129,9 +143,15 @@ def test_performance_comparison_sort_summary_and_metadata(monkeypatch: pytest.Mo
     assert "Artificial Analysis" not in body
     # Rendering must not reorder the cached rows used by other pages.
     assert measured[0]["provider"] == "wafer"
+    # An older snapshot may have throughput but no completion metrics.
+    measured[1]["p50_completion_ms"] = None
+    body = dashboard.public_model_section_html(_settings(), model.id, "performance")
+    assert body and "Fastest measured host" in body
+    assert "fastest to finish" not in body
     measured[1]["throughput_sample_count"] = 1
     body = dashboard.public_model_section_html(_settings(), model.id, "performance")
     assert body and "Fastest measured host" not in body
+    assert "fastest to finish" not in body
 
 
 def test_all_hosts_models_enter_sitemap_only_with_measurements(monkeypatch: pytest.MonkeyPatch) -> None:
