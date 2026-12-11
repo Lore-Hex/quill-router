@@ -6119,10 +6119,9 @@ def public_model_section_html(settings: Settings, model_id: str, section: str) -
             site_url=section_url if section_indexable else base_model_url,
             robots_meta=None if section_indexable else "noindex,follow",
             title=(
-                f"{model.name} speed by provider: tokens/sec and latency | TrustedRouter"
+                f"{seo_name} speed by provider | TrustedRouter"
                 if section == "performance" else f"{seo_name} {label} | TrustedRouter"
             ),
-            preserve_title=section == "performance",
             heading=f"{model.name} {label}",
             hero_label=hero_label,
             hero_pitch=hero_pitch,
@@ -7713,9 +7712,15 @@ def _measured_throughput(row: Mapping[str, Any]) -> float | None:
     return float(value) if value is not None and int(row.get("throughput_sample_count") or 0) >= 2 else None
 
 
+def _has_throughput_comparison(measured: Sequence[Mapping[str, Any]]) -> bool:
+    return len({
+        row["provider"] for row in measured if _measured_throughput(row) is not None
+    }) >= 2
+
+
 def _model_speed_summary(model: Model, measured: Sequence[dict[str, Any]]) -> str | None:
     throughput = [row for row in measured if _measured_throughput(row) is not None]
-    if len(throughput) < 2:
+    if not _has_throughput_comparison(throughput):
         return None
 
     def host(row: Mapping[str, Any]) -> str:
@@ -7838,9 +7843,7 @@ def _model_section_indexable(
         sample_count = sum(_sample_count(row) for row in measured)
         # Sustained probes intentionally do not count as availability samples.
         # A measured speed comparison can therefore qualify independently.
-        return sample_count >= MODEL_PERFORMANCE_INDEX_MIN_SAMPLES or any(
-            _measured_throughput(row) is not None for row in measured
-        )
+        return sample_count >= MODEL_PERFORMANCE_INDEX_MIN_SAMPLES or _has_throughput_comparison(measured)
     if section in {"providers", "pricing"}:
         return len(_credits_endpoints(endpoints_for_model(model.id))) >= 2
     if section == "benchmarks":

@@ -318,6 +318,7 @@ async def _probe_and_rotation_pass(
     throughput_timeout_ceiling_seconds: float = _DEFAULT_THROUGHPUT_TIMEOUT_CEILING_SECONDS,
     throughput_interval_seconds: int = _DEFAULT_THROUGHPUT_INTERVAL_SECONDS,
     billing_concurrency: int = DEFAULT_SYNTHETIC_BILLING_CONCURRENCY,
+    throughput_errors: list[BaseException] | None = None,
 ) -> tuple[list[SyntheticProbeSample], list[ProviderBenchmarkSample]]:
     billing_semaphore = asyncio.Semaphore(max(1, billing_concurrency))
     probe_task = asyncio.create_task(
@@ -361,6 +362,7 @@ async def _probe_and_rotation_pass(
                     timeout_seconds=throughput_timeout_seconds,
                     timeout_ceiling_seconds=throughput_timeout_ceiling_seconds,
                     interval_seconds=throughput_interval_seconds,
+                    errors=throughput_errors,
                 )
             )
         )
@@ -474,6 +476,7 @@ async def _throughput_pass(
     interval_seconds: int,
     routes_per_run: int = _DEFAULT_THROUGHPUT_ROUTES_PER_RUN,
     hot_per_run: int = _DEFAULT_THROUGHPUT_HOT_PER_RUN,
+    errors: list[BaseException] | None = None,
 ) -> list[ProviderBenchmarkSample]:
     picked = choose_throughput_targets(
         throughput_candidates(limit=route_limit),
@@ -509,13 +512,20 @@ async def _throughput_pass(
 
     results = await asyncio.gather(*(probe(*route) for route in picked), return_exceptions=True)
     samples = []
+    failures: list[BaseException] = []
     for route, result in zip(picked, results, strict=True):
         if isinstance(result, BaseException):
             # Normal provider failures already return a benchmark sample. An
             # unexpected probe failure must not discard successful siblings.
             print(f"Throughput probe failed for {route}: {type(result).__name__}", file=sys.stderr)
+            failures.append(result)
         else:
             samples.append(result)
+    if errors is not None:
+        # The CLI defers failure until successful siblings have been ingested.
+        errors.extend(failures)
+    elif failures:
+        raise failures[0]
     return samples
 
 
@@ -817,6 +827,7 @@ async def run(*, expect_stage_d: bool = False) -> int:
 
     all_samples: list[SyntheticProbeSample] = []
     benchmark_samples: list[ProviderBenchmarkSample] = []
+    throughput_errors: list[BaseException] = []
     if start_delay_seconds:
         await asyncio.sleep(start_delay_seconds)
     stream_probe_ok = True
@@ -920,6 +931,7 @@ async def run(*, expect_stage_d: bool = False) -> int:
                 timeout_seconds=throughput_timeout_seconds,
                 timeout_ceiling_seconds=throughput_timeout_ceiling_seconds,
                 interval_seconds=throughput_interval_seconds,
+                errors=throughput_errors,
             )
         )
     else:
@@ -950,6 +962,7 @@ async def run(*, expect_stage_d: bool = False) -> int:
                 throughput_timeout_ceiling_seconds=throughput_timeout_ceiling_seconds,
                 throughput_interval_seconds=throughput_interval_seconds,
                 billing_concurrency=billing_concurrency,
+                throughput_errors=throughput_errors,
             )
             all_samples.extend(pass_samples)
             benchmark_samples.extend(pass_benchmark_samples)
@@ -1010,7 +1023,7 @@ async def run(*, expect_stage_d: bool = False) -> int:
                 )
     if remediator_task is not None:
         ok = (await remediator_task) and ok
-    return 0 if ok else 1
+    return 0 if ok and not throughput_errors else 1
 
 
 def main(argv: list[str] | None = None) -> int:

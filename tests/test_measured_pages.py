@@ -101,7 +101,7 @@ def test_performance_comparison_sort_summary_and_metadata(monkeypatch: pytest.Mo
     rows = [
         {"provider": "wafer", "p50_tokens_per_second": None, "throughput_sample_count": 0},
         {"provider": "inceptron", "p50_tokens_per_second": 200.0, "throughput_sample_count": 3, "p50_ttft_ms": 378},
-        {"provider": "pearl", "p50_tokens_per_second": 9999.0, "throughput_sample_count": 1, "p50_ttft_ms": 1, "ttft_sample_count": 1},
+        {"provider": "pearl", "p50_tokens_per_second": 9999.0, "throughput_sample_count": 1, "p50_ttft_ms": 1, "p95_ttft_ms": 2, "ttft_sample_count": 1},
         {"provider": "lyceum", "p50_tokens_per_second": 315.0, "throughput_sample_count": 4, "p50_ttft_ms": 600},
         {"provider": "engy", "p50_tokens_per_second": None, "throughput_sample_count": 0},
     ]
@@ -114,10 +114,15 @@ def test_performance_comparison_sort_summary_and_metadata(monkeypatch: pytest.Mo
     assert positions == sorted(positions)
     assert '315 tok/s <span class="lb-sample-count">n=4</span>' in table
     assert '9999' not in table
+    pearl_row = next(row for row in table.split('<tr>') if '/providers/pearl"' in row)
+    assert pearl_row.count('<td>—</td>') >= 3
+    assert '1 ms' not in pearl_row
+    assert '2 ms' not in pearl_row
     assert f"Fastest measured host for {model.name}: Lyceum at 315 tok/s; lowest p50 TTFT: Inceptron at 378 ms." in body
     parser = _SeoParser()
     parser.feed(body)
-    assert parser.title == f"{model.name} speed by provider: tokens/sec and latency | TrustedRouter"
+    assert 0 < len(parser.title) <= 60
+    assert "speed" in parser.title
     assert parser.description and '5 measured hosts' in parser.description
     assert 120 <= len(parser.description) <= 160
     assert parser.canonical == f"https://trustedrouter.com/models/{model.id}/performance"
@@ -140,8 +145,21 @@ def test_all_hosts_models_enter_sitemap_only_with_measurements(monkeypatch: pyte
     monkeypatch.setattr(dashboard, "_public_models_for_seo", lambda: models)
     rows: list[dict[str, object]] = []
     monkeypatch.setattr(dashboard, "measured_for_model", lambda *_args, **_kwargs: rows)
-    for count in (0, 1, 2):
-        rows[:] = [{"sample_count": 0, "p50_tokens_per_second": 100.0, "throughput_sample_count": count}]
+    from tests.test_sitemap_seo_hygiene import _SeoParser
+
+    for hosts, count, indexable in ((1, 0, False), (1, 1, False), (1, 2, False), (2, 1, False), (2, 2, True)):
+        rows[:] = [
+            {"provider": provider, "sample_count": 0, "p50_tokens_per_second": 100.0,
+             "throughput_sample_count": count, "p50_ttft_ms": None, "p95_ttft_ms": None}
+            for provider in ("inceptron", "lyceum")[:hosts]
+        ]
         sitemap = dashboard.sitemap_models_xml(_settings())
         for model in models:
-            assert (f"/models/{model.id}/performance</loc>" in sitemap) == (count >= 2)
+            assert (f"/models/{model.id}/performance</loc>" in sitemap) == indexable
+            body = dashboard.public_model_section_html(_settings(), model.id, "performance")
+            assert body is not None
+            parser = _SeoParser()
+            parser.feed(body)
+            assert parser.robots == (None if indexable else "noindex,follow")
+            base_url = f"https://trustedrouter.com/models/{model.id}"
+            assert parser.canonical == (f"{base_url}/performance" if indexable else base_url)

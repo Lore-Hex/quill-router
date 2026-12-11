@@ -115,8 +115,8 @@
           {% for r in measured %}
           <tr>
             <td>{{ provider_identity(r.provider, r.provider, "/providers/" ~ r.provider) }}</td>
-            <td>{% if r.p50_ttft_ms is not none %}{{ r.p50_ttft_ms }} ms{% else %}—{% endif %}</td>
-            <td>{% if r.p95_ttft_ms is not none %}{{ r.p95_ttft_ms }} ms{% else %}—{% endif %}</td>
+            <td>{% if r.p50_ttft_ms is not none and r.ttft_sample_count|default(0) >= 2 %}{{ r.p50_ttft_ms }} ms{% else %}—{% endif %}</td>
+            <td>{% if r.p95_ttft_ms is not none and r.ttft_sample_count|default(0) >= 2 %}{{ r.p95_ttft_ms }} ms{% else %}—{% endif %}</td>
             <td>{% if r.p50_tokens_per_second is not none and r.throughput_sample_count|default(0) >= 2 %}{{ '%.0f'|format(r.p50_tokens_per_second) }} tok/s <span class="lb-sample-count">n={{ r.throughput_sample_count }}</span>{% else %}—{% endif %}</td>
             <td>{% if r.sample_count %}{{ '%.2f'|format(r.uptime * 100) }}%{% else %}—{% endif %}</td>
             <td>{% if r.excluded_count %}{{ r.excluded_count }}{% if r.top_excluded %} <code>{{ r.top_excluded }}</code>{% endif %}{% else %}—{% endif %}</td>

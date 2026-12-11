@@ -660,11 +660,96 @@ async def test_concurrent_throughput_failure_preserves_other_samples(monkeypatch
         return replace(_benchmark_sample(), model=model, status="error" if model == "1" else "success")
 
     monkeypatch.setattr(cli_module, "provider_throughput_probe", probe)
+    errors: list[BaseException] = []
     samples = await cli_module._throughput_pass(
         settings=Settings(environment="test", sentry_dsn=None), monitor_region="us-central1",
         api_key="fixture", route_limit=200, max_tokens=512, minimum_output_tokens=128,
         timeout_seconds=90, timeout_ceiling_seconds=210, interval_seconds=300,
-        routes_per_run=4, hot_per_run=3,
+        routes_per_run=4, hot_per_run=3, errors=errors,
     )
+    assert len(errors) == 1
+    assert isinstance(errors[0], RuntimeError)
     assert [sample.model for sample in samples] == ["1", "2", "3"]
     assert [sample.status for sample in samples] == ["error", "success", "success"]
+
+
+@pytest.mark.parametrize("throughput_only", [True, False])
+@pytest.mark.parametrize("failure_count", [0, 1, 4])
+def test_throughput_cli_ingests_siblings_before_failing(
+    monkeypatch: pytest.MonkeyPatch, throughput_only: bool, failure_count: int,
+) -> None:
+    from dataclasses import replace
+
+    routes = [("fixture", str(i)) for i in range(4)]
+    posts: list[dict[str, Any]] = []
+
+    async def probe(_client: Any, _target: Any, **kwargs: Any) -> ProviderBenchmarkSample:
+        if int(kwargs["model"]) < failure_count:
+            raise ValueError("fixture failure")
+        return replace(_benchmark_sample(), model=kwargs["model"])
+
+    async def empty_health(**_kwargs: Any) -> list[Any]:
+        return []
+
+    async def stream_probe(*_args: Any, **_kwargs: Any) -> str:
+        return "fixture"
+
+    async def route_health(*_args: Any, **_kwargs: Any) -> None:
+        pass
+
+    def ingest(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/internal/synthetic/benchmark"
+        posts.append(json.loads(request.content))
+        return httpx.Response(200, json={"data": {"recorded": 4 - failure_count}})
+
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(cli_module.httpx, "AsyncClient", lambda **kwargs: original_client(
+        transport=httpx.MockTransport(ingest), **kwargs,
+    ))
+    monkeypatch.setattr(cli_module, "get_settings", lambda: Settings(
+        environment="test", sentry_dsn=None,
+        observer_internal_token="fixture", synthetic_monitor_api_key="fixture",  # noqa: S106 - test placeholders.
+    ))
+    monkeypatch.setattr(cli_module, "choose_throughput_targets", lambda *_args, **_kwargs: routes)
+    monkeypatch.setattr(cli_module, "throughput_candidates", lambda **_: routes)
+    monkeypatch.setattr(cli_module, "throughput_hot_candidates", lambda: routes)
+    monkeypatch.setattr(cli_module, "provider_throughput_probe", probe)
+    monkeypatch.setattr(cli_module, "_one_probe_pass", empty_health)
+    monkeypatch.setattr(cli_module, "streaming_chat_completion_probe", stream_probe)
+    monkeypatch.setattr(cli_module, "_post_route_health_if_due", route_health)
+    monkeypatch.setenv("TR_SYNTHETIC_MONITOR_REGION", "us-central1")
+    monkeypatch.setenv("TR_SYNTHETIC_THROUGHPUT_REGION", "us-central1")
+    monkeypatch.setenv("TR_SYNTHETIC_THROUGHPUT_ENABLED", "true")
+    monkeypatch.setenv("TR_SYNTHETIC_THROUGHPUT_ONLY", str(throughput_only).lower())
+    monkeypatch.setenv("TR_SYNTHETIC_THROUGHPUT_ROUTES_PER_RUN", "4")
+    monkeypatch.setenv("TR_SYNTHETIC_THROUGHPUT_HOT_PER_RUN", "3")
+    monkeypatch.setenv("TR_SYNTHETIC_ROTATION_ENABLED", "false")
+    monkeypatch.setenv("TR_SYNTHETIC_RUNS_PER_INVOCATION", "1")
+    monkeypatch.delenv("TR_SYNTHETIC_REMEDIATOR_URL", raising=False)
+
+    assert cli_module.main([]) == (1 if failure_count else 0)
+    if failure_count == 4:
+        assert posts == []
+    else:
+        assert len(posts) == 1
+        assert {sample["model"] for sample in posts[0]["samples"]} == {
+            str(i) for i in range(failure_count, 4)
+        }
+
+
+def test_single_route_cli_invalid_token_configuration_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli_module, "get_settings", lambda: Settings(
+        environment="test", sentry_dsn=None,
+        observer_internal_token="fixture", synthetic_monitor_api_key="fixture",  # noqa: S106 - test placeholders.
+    ))
+    monkeypatch.setattr(cli_module, "throughput_candidates", lambda **_: [("fixture", "model")])
+    monkeypatch.setenv("TR_SYNTHETIC_MONITOR_REGION", "us-central1")
+    monkeypatch.setenv("TR_SYNTHETIC_THROUGHPUT_REGION", "us-central1")
+    monkeypatch.setenv("TR_SYNTHETIC_THROUGHPUT_ENABLED", "true")
+    monkeypatch.setenv("TR_SYNTHETIC_THROUGHPUT_ONLY", "true")
+    monkeypatch.setenv("TR_SYNTHETIC_THROUGHPUT_MAX_TOKENS", "64")
+    monkeypatch.setenv("TR_SYNTHETIC_THROUGHPUT_MINIMUM_OUTPUT_TOKENS", "128")
+    monkeypatch.delenv("TR_SYNTHETIC_THROUGHPUT_ROUTES_PER_RUN", raising=False)
+    monkeypatch.delenv("TR_SYNTHETIC_THROUGHPUT_HOT_PER_RUN", raising=False)
+
+    assert cli_module.main([]) == 1
