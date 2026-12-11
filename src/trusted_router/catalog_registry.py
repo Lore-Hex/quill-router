@@ -15,7 +15,7 @@ import json
 from dataclasses import replace
 from datetime import datetime
 
-from trusted_router import fortanix_launch, provider_lifecycle
+from trusted_router import design_billing, fortanix_launch, provider_lifecycle
 from trusted_router.catalog_aliases import consolidate_model_routes
 from trusted_router.catalog_data import (  # noqa: F401 - re-exported for back-compat
     _EMBEDDING_SPECS,
@@ -144,6 +144,7 @@ from trusted_router.catalog_data import (  # noqa: F401 - re-exported for back-c
     TIER_MODEL_ORDERS,
     TRUSTED_MODEL_ID,
     US_PROVIDER_ONLY_MODEL_IDS,
+    VERIFIED_MODEL_ID,
     ZDR_MODEL_ID,
     ZEUS_1_0_MINI_MODEL_ID,
     ZEUS_1_0_MODEL_ID,
@@ -177,8 +178,10 @@ from trusted_router.catalog_ingest import (  # noqa: F401 - used by import-time 
     _filter_unserved_provider_endpoints,
     _ingested_models_and_endpoints,
     _is_provider_deprecated_model,
+    _rerank_models,
     _supplemental_provider_models_and_endpoints,
 )
+from trusted_router.closed_weight_routes import closed_weight_route_disallowed
 from trusted_router.partner_billing import (
     PARASAIL_LIBERTY_2_0_INPUT_MICRODOLLARS_PER_MILLION,
     PARASAIL_LIBERTY_2_0_MINIMUM_CHARGE_MICRODOLLARS,
@@ -291,7 +294,7 @@ MODELS: dict[str, Model] = {
     ),
     E2E_MODEL_ID: Model(
         id=E2E_MODEL_ID,
-        name="TrustedRouter E2E",
+        name="TrustedRouter Verified (E2EE)",
         provider="trustedrouter",
         context_length=128_000,
         supports_messages=False,
@@ -309,7 +312,16 @@ MODELS: dict[str, Model] = {
     ),
     CONFIDENTIAL_MODEL_ID: Model(
         id=CONFIDENTIAL_MODEL_ID,
-        name="TrustedRouter Confidential",
+        name="TrustedRouter Verified (Confidential alias)",
+        provider="trustedrouter",
+        context_length=128_000,
+        supports_messages=False,
+        prepaid_available=True,
+        byok_available=True,
+    ),
+    VERIFIED_MODEL_ID: Model(
+        id=VERIFIED_MODEL_ID,
+        name="TrustedRouter Verified",
         provider="trustedrouter",
         context_length=128_000,
         supports_messages=False,
@@ -1374,6 +1386,12 @@ for _speech in SPEECH_MODELS.values():
             provider_policy="Azure Speech MAI preview; no route-specific ZDR commitment verified.",
             provider_policy_url="https://learn.microsoft.com/en-us/azure/ai-services/speech-service/mai-voices",
         )
+    if _speech.provider in {"deepinfra", "minimax"}:
+        _MODEL_PROVIDER_PRIVACY_OVERRIDES[(_speech.id, _speech.provider)] = ModelProviderPrivacyOverride(
+            privacy_tier=0, provider_zero_data_retention=False,
+            provider_confidential_compute=False, provider_e2ee=False,
+            provider_policy="No verified audio-specific retention commitment.", provider_policy_url=_speech.pricing_source,
+        )
     MODELS[_speech.id] = Model(
         id=_speech.id, name=_speech.name, provider=_speech.provider,
         upstream_id=_speech.upstream_id, context_length=8192 if _speech.token_billed else 0,
@@ -1412,7 +1430,8 @@ for _transcription in TRANSCRIPTION_MODELS.values():
         completion_price_microdollars_per_million_tokens=customer_fixed_price_microdollars(_transcription.output_token_cost),
         published_prompt_price_microdollars_per_million_tokens=customer_fixed_price_microdollars(_transcription.input_token_cost),
         published_completion_price_microdollars_per_million_tokens=customer_fixed_price_microdollars(_transcription.output_token_cost),
-        supported_parameters=("language", "response_format") + (("timestamp_granularities",) if "verbose_json" in _transcription.response_formats else ()),
+        supported_parameters=(("response_format",) if _transcription.basic_batch else ("language", "response_format"))
+        + (("timestamp_granularities",) if "verbose_json" in _transcription.response_formats else ()),
         documentation=ModelDocumentation(
             description="File transcription, billed from reported audio input and text output tokens." if _transcription.token_billed else "File transcription, billed per request or audio duration, not text tokens.",
             input_format="POST /v1/audio/transcriptions with multipart file or base64 input_audio, and model. PCM WAV or MP3, at most 7 MiB and ten minutes.",
@@ -1443,6 +1462,41 @@ _MODEL_PROVIDER_PRIVACY_OVERRIDES[(FETCH_MODEL_ID, "deepseek")] = ModelProviderP
 )
 
 MODEL_ENDPOINTS: dict[str, ModelEndpoint] = _build_endpoints(MODELS)
+_juice_visible = design_billing.purchases_enabled()
+_juice_prompt_per_million = design_billing.JUICE_V1.prompt_microdollars * 1_000_000
+_juice_completion_per_million = design_billing.JUICE_V1.completion_microdollars * 1_000_000
+PROVIDERS[design_billing.PROVIDER] = Provider(
+    slug=design_billing.PROVIDER, name="Juice by MagicPath", supports_chat=False,
+    supports_prepaid=True, supports_byok=False, internal_only=not _juice_visible,
+    provider_zero_data_retention=False, provider_confidential_compute=False, provider_e2ee=False,
+    provider_policy="Juice stores design jobs and hosted assets until deletion.",
+    provider_policy_url="https://tryjuice.ai/platform/docs/errors-and-limits",
+)
+JUICE_MODEL = Model(
+    id=design_billing.MODEL, name="Juice 1", upstream_id="juice-1", provider=design_billing.PROVIDER,
+    context_length=0, supports_chat=False, supports_messages=False, prepaid_available=True,
+    byok_available=False, input_modalities=("text",), output_modalities=("html",),
+    prompt_price_microdollars_per_million_tokens=_juice_prompt_per_million,
+    published_prompt_price_microdollars_per_million_tokens=_juice_prompt_per_million,
+    completion_price_microdollars_per_million_tokens=_juice_completion_per_million,
+    published_completion_price_microdollars_per_million_tokens=_juice_completion_per_million,
+    documentation=ModelDocumentation(
+        description="Asynchronous HTML design generation. Generated images are billed separately; hosted assets and designs are retained by Juice.",
+        input_format="POST /v1/designs with an Idempotency-Key header, model and prompt.",
+        output_format="Poll the returned job URL. Retrieve completed HTML and assets as untrusted JSON from the artifacts URL.",
+        example_input='{"model":"magicpath/juice-1","prompt":"A minimal blue business card"}',
+        example_output='{"id":"design_...","status":"pending","polling_url":"/v1/designs/design_..."}',
+    ),
+)
+JUICE_ENDPOINT = ModelEndpoint(
+    id=design_billing.ENDPOINT, model_id=design_billing.MODEL, provider=design_billing.PROVIDER,
+    upstream_id="juice-1", usage_type="Credits", input_modalities=("text",),
+    prompt_price_microdollars_per_million_tokens=_juice_prompt_per_million,
+    completion_price_microdollars_per_million_tokens=_juice_completion_per_million,
+)
+if _juice_visible:
+    MODELS[JUICE_MODEL.id] = JUICE_MODEL
+    MODEL_ENDPOINTS[JUICE_ENDPOINT.id] = JUICE_ENDPOINT
 MODELS[POLYPHEMUS_MODEL_ID] = Model(
     id=POLYPHEMUS_MODEL_ID,
     name="Polyphemus 1.0",
@@ -1458,7 +1512,7 @@ MODELS[POLYPHEMUS_MODEL_ID] = Model(
     documentation=ModelDocumentation(
         description=(
             "TrustedRouter selects a model for your task, then runs it. "
-            "Responses API only. Standard privacy, not ZDR or confidential. "
+            "Responses API only. Open privacy tier, not ZDR or Verified. "
             "$0.05 per million selector prompt tokens plus the selected model's "
             "normal token charges; generation is not free. Selector tokens are "
             "estimated from the serialized conversation and tools (UTF-8 bytes / 4, "
@@ -1549,6 +1603,9 @@ def _install_deepseek_v4_pro_release_routes() -> dict[str, int]:
         fireworks_current = MODEL_ENDPOINTS.get(
             f"{DEEPSEEK_V4_PRO_0813_MODEL_ID}@fireworks/prepaid"
         )
+        doubleword_current = MODEL_ENDPOINTS.get(
+            f"{DEEPSEEK_V4_PRO_0813_MODEL_ID}@doubleword/prepaid"
+        )
 
     # Versioned release IDs are immutable Credits-only products. The hourly
     # provider manifests may discover matching native IDs later, but those
@@ -1618,7 +1675,11 @@ def _install_deepseek_v4_pro_release_routes() -> dict[str, int]:
             DEEPSEEK_V4_PRO_0813_MODEL_ID,
             "DeepSeek V4 Pro 0813",
             [current, baseten_current]
-            + ([fireworks_current] if fireworks_current is not None else []),
+            + ([fireworks_current] if fireworks_current is not None else [])
+            + ([doubleword_current] if doubleword_current is not None
+               and doubleword_current.provider == "doubleword"
+               and doubleword_current.usage_type == "Credits"
+               and doubleword_current.upstream_id == "deepseek-ai/DeepSeek-V4-Pro-0813" else []),
         )
     return historical_windows
 
@@ -1782,12 +1843,41 @@ HELD_PREPAID_SETTLEMENT_ENDPOINTS = {
     if endpoint.usage_type == "Credits" and endpoint.provider in PREPAID_PROVIDER_HOLD_REASONS
 }
 HELD_PREPAID_SETTLEMENT_ENDPOINTS.update(_HELD_DECISION_ENDPOINTS)
+# Closed-weight reseller routes are refused at admission for every usage type.
+# Requests authorized by a control plane that still listed one must settle or
+# refund at the tariff they were quoted, so archive them settlement-only. This
+# is never read by admission, public model lists or routing snapshots.
+CLOSED_WEIGHT_SETTLEMENT_ENDPOINTS = {
+    identity: endpoint for identity, endpoint in MODEL_ENDPOINTS.items()
+    if closed_weight_route_disallowed(endpoint.provider, endpoint.model_id)
+}
 MODEL_ENDPOINTS = _filter_unserved_provider_endpoints(
     MODEL_ENDPOINTS,
-    explicit_model_ids=frozenset(_VIDEO_MODELS) | frozenset(SPEECH_MODELS) | frozenset(TRANSCRIPTION_MODELS) | {FETCH_MODEL_ID},
+    explicit_model_ids=frozenset(_VIDEO_MODELS) | frozenset(SPEECH_MODELS) | frozenset(TRANSCRIPTION_MODELS) | {FETCH_MODEL_ID, design_billing.MODEL},
     at=CATALOG_RESOLVED_AT,
 )
+# A model whose only routes were closed-weight reseller routes stays known (so
+# archived settlements still resolve it) but must not advertise availability.
+_routed_model_ids = {endpoint.model_id for endpoint in MODEL_ENDPOINTS.values()}
+for _closed_model_id in {
+    endpoint.model_id for endpoint in CLOSED_WEIGHT_SETTLEMENT_ENDPOINTS.values()
+} - _routed_model_ids:
+    if _closed_model_id in MODELS:
+        MODELS[_closed_model_id] = replace(
+            MODELS[_closed_model_id], prepaid_available=False, byok_available=False,
+        )
+# Likewise a launch video model whose every route is held (x-ai/grok-imagine-
+# video under xAI ZDR) stays known but claims no availability.
+for _video_model_id in frozenset(_VIDEO_MODELS) - _routed_model_ids:
+    if _video_model_id in MODELS:
+        MODELS[_video_model_id] = replace(
+            MODELS[_video_model_id], prepaid_available=False, byok_available=False,
+        )
 _settle_deepseek_v4_pro_0423_leaf(_DEEPSEEK_V4_PRO_0423_HOST_WINDOWS)
+
+# Stock Ergo's public name must not depend on which native manifest was read first.
+if "amazon/ergo" in MODELS:
+    MODELS["amazon/ergo"] = replace(MODELS["amazon/ergo"], name="Amazon Ergo")
 
 # Apply gateway rollout holds after every catalog source has merged and before
 # capabilities are derived. An hourly refresh must not reintroduce held routes.
@@ -1932,7 +2022,13 @@ _fortanix_endpoint = ModelEndpoint(
     price_tiers=_fortanix_tiers,
     published_price_tiers=_fortanix_tiers,
 )
-MODEL_ENDPOINTS[_fortanix_endpoint.id] = _fortanix_endpoint
+# Like video and speech routes, these honor scheduled lifecycle entries at
+# import (Fortanix's temporary GLM-5.3-Flash suspension from 2026-11-27);
+# endpoints_for_model applies the same entry at request time.
+if not provider_model_retired(
+    "fortanix", _fortanix_endpoint.model_id, _fortanix_endpoint.upstream_id, at=CATALOG_RESOLVED_AT
+):
+    MODEL_ENDPOINTS[_fortanix_endpoint.id] = _fortanix_endpoint
 
 # A separate public ID keeps historical operator-only requests and benchmarks private.
 _fortanix_public_model = replace(
@@ -1951,10 +2047,10 @@ _fortanix_public_model = replace(
     documentation=ModelDocumentation(
         description=(
             "GLM 5.3 Flash hosted by Fortanix in Santa Clara, California "
-            "(operator-declared location). Managed-route ZDR. Introductory pricing: "
+            "(operator-declared location). Managed-route ZDR. "
+            f"Introductory pricing through {fortanix_launch.OFFER_END_LABEL}: "
             "$0.01 per million input tokens and $0.01 per million output tokens. "
-            "The standard $0.000001 minimum per billed request and rounding apply. "
-            "Limited-time offer; no end date announced. Pricing may change."
+            "The standard $0.000001 minimum per billed request and rounding apply."
         ),
         input_format="OpenAI-compatible chat completions with text messages; JSON or streaming.",
         output_format="Chat completion or server-sent events with token usage.",
@@ -1975,4 +2071,18 @@ _fortanix_public_endpoint = replace(
     price_tiers=fortanix_launch.TIERS,
     published_price_tiers=fortanix_launch.TIERS,
 )
-MODEL_ENDPOINTS[_fortanix_public_endpoint.id] = _fortanix_public_endpoint
+if not provider_model_retired(
+    "fortanix",
+    _fortanix_public_endpoint.model_id,
+    _fortanix_public_endpoint.upstream_id,
+    at=CATALOG_RESOLVED_AT,
+):
+    MODEL_ENDPOINTS[_fortanix_public_endpoint.id] = _fortanix_public_endpoint
+
+# Rerank inference uses its dedicated authorization resolver.
+_RERANK_MODELS = {key: model for key, model in _rerank_models().items() if key not in MODELS}
+if _RERANK_MODELS:
+    _rerank_endpoints = _apply_provider_manifest_expiry(_build_endpoints(_RERANK_MODELS))
+    apply_gateway_admission_holds(_RERANK_MODELS, _rerank_endpoints)
+    MODELS.update(_RERANK_MODELS)
+    MODEL_ENDPOINTS.update(_rerank_endpoints)

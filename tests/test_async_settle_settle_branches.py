@@ -25,6 +25,7 @@ Three things are held here:
 from __future__ import annotations
 
 import ast
+import json
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -66,11 +67,22 @@ from trusted_router.types import UsageType
 from trusted_router.web_fetch import FETCH_MODEL_ID
 
 FALSE_ONLY = {"async_eligible": False}
-ASYNC_ROUTES = ("chat.completions", "responses")
+ASYNC_ROUTES = ("chat.completions", "responses", "decide")
 
 # How a pricing statement or an input is covered, when not by a requested fact.
 PLAIN = "the plain endpoint formula, or an input every ordinary request has"
 REFUND = "a refund is free in both paths"
+# An input no async-v1 settlement body can carry: the async usage contract
+# (billing_snapshot.RawUsage) refuses any field it does not name. That is a
+# fact about a settle body, not about a request. A gateway that settles a
+# request with one-hour cache writes asynchronously, leaving the count out,
+# is booked at the five-minute rate: an undercharge, as before this input
+# existed, and never an overcharge or a refusal. Nothing in this repository
+# enforces that the gateway settles such a request synchronously; the gateway
+# does once it sends the count at all (quill-cloud-proxy#904,
+# buildAsyncSettlement). With the input absent or zero the statement is the
+# plain formula.
+SYNC_ONLY = "an input the async usage contract has no field for"
 IDENTITY = "identity or bookkeeping, never a price"
 
 # The facts a request's exclusion reads (billing_snapshot.exclusion).
@@ -91,7 +103,7 @@ class Statement(NamedTuple):
 PRICING_NAMES = frozenset({
     "actual_cost", "selected_endpoint", "price_tier_input_tokens", "service_tier", "video_cost",
     "user_model_pair", "partner_mode", "billing_snapshot", "additional_cost", "uncached_input",
-    "total_input", "cache_read", "cache_creation", "output_tokens",
+    "total_input", "cache_read", "cache_creation", "cache_creation_1h", "output_tokens",
 })
 
 
@@ -175,6 +187,9 @@ COVERED: list[tuple[Statement, str]] = [
      "service_tier"),
     (Statement(("uncached_input", "total_input", "cache_read", "cache_creation"), (),
                "normalized_prompt_accounting(selected_endpoint.provider, body, model_id=selected_endpoint.model_id)"), PLAIN),
+    # One-hour cache writes, a subset of cache_creation priced at twice the
+    # input rate. See SYNC_ONLY and test_the_one_hour_count_cannot_ride_an_async_settlement.
+    (Statement(("cache_creation_1h",), (), "body.cache_creation_1h_count"), SYNC_ONLY),
     (Statement(("uncached_input",), ("user_model_pair is not None",), "total_input"), "user_model"),
     (Statement(("partner_mode",), (),
                "_partner_billing_mode_or_error(requested_model_id=authorization.requested_model_id, "
@@ -196,11 +211,13 @@ COVERED: list[tuple[Statement, str]] = [
     (Statement(("actual_cost",), ("billing_snapshot is not None",),
                "_endpoint_cost_microdollars_from_document(billing_snapshot, selected_endpoint.id, "
                "uncached_input, output_tokens, cache_read_tokens=cache_read, "
-               "cache_creation_tokens=cache_creation, price_tier_input_tokens=price_tier_input_tokens)"),
+               "cache_creation_tokens=cache_creation, cache_creation_1h_tokens=cache_creation_1h, "
+               "price_tier_input_tokens=price_tier_input_tokens)"),
      PLAIN),
     (Statement(("actual_cost",), ("otherwise",),
                "_endpoint_cost_microdollars(selected_endpoint, uncached_input, output_tokens, "
                "cache_read_tokens=cache_read, cache_creation_tokens=cache_creation, "
+               "cache_creation_1h_tokens=cache_creation_1h, "
                "price_tier_input_tokens=price_tier_input_tokens, effective_at=authorization.created_at, "
                "service_tier=service_tier)"), PLAIN),
     (Statement(("actual_cost",), ("not success",), "0"), REFUND),
@@ -210,8 +227,12 @@ COVERED: list[tuple[Statement, str]] = [
     # The identity for a route that is not a native Batch one, which no async route is.
     (Statement(("actual_cost",), ("not (not success)", "not (user_model_pair is not None)"),
                "_native_batch_cost_or_error(actual_cost, route_type=body.route_type, "), "native_batch"),
+    (Statement(("actual_cost",), ("success and authorization.rampart_fee_basis_points",),
+               "rampart_charge_microdollars(actual_cost, "),
+     "receipt_fee"),
     (Statement(("actual_cost",),
-               ("success and authorization.receipt_fee_basis_points > 0 and "
+               ("not (success and authorization.rampart_fee_basis_points)",
+                "success and authorization.receipt_fee_basis_points > 0 and "
                 "(UsageType.for_endpoint(selected_endpoint) == UsageType.CREDITS) and "
                 "(user_model_pair is None) and (partner_mode is None)",),
                "signed_receipt_price_microdollars(actual_cost, authorization.receipt_fee_basis_points)"),
@@ -219,6 +240,7 @@ COVERED: list[tuple[Statement, str]] = [
     (Statement(("actual_cost",), ("success and authorization.custom_model_markup_basis_points > 0",),
                "+= custom_model_markup_micro"), "custom_markup"),
     (Statement(("additional_cost",), (), "body.additional_cost_microdollars"), "tool_cost"),
+    (Statement(("actual_cost",), ("authorization.model_id == design_billing.MODEL",), "job.cost"), "tool_cost"),
     (Statement(("actual_cost",), ("authorization.model_id in TRANSCRIPTION_MODELS",
                                   "not transcription_spec.token_billed"), "0"), "tool_cost"),
     (Statement(("actual_cost",), ("authorization.model_id in SPEECH_MODELS", "not speech_spec.token_billed"),
@@ -246,6 +268,7 @@ AUTHORIZATION_READS: dict[str, str] = {
     "idempotency_key": "partner",
     "native_batch_eligible": "native_batch",
     "receipt_fee_basis_points": "receipt_fee",
+    "rampart_fee_basis_points": "receipt_fee",
     "additional_cost_reservation_microdollars": "tool_cost",
     # Fetch, transcription and speech are keyed on the authorized model.
     "model_id": "tool_cost",
@@ -286,7 +309,7 @@ def test_every_pricing_statement_of_the_settle_path_is_assigned_a_fact() -> None
     for seen, (want, covered) in zip(found, COVERED, strict=True):
         assert (seen.names, seen.guards) == (want.names, want.guards), (seen, want)
         assert seen.value.startswith(want.value), (seen, want)
-        assert covered in FACTS or covered in (PLAIN, REFUND), covered
+        assert covered in FACTS or covered in (PLAIN, REFUND, SYNC_ONLY), covered
     # The two plain-formula calls take exactly these keywords: a new pricing
     # input needs a fact of its own.
     keywords = {
@@ -295,11 +318,40 @@ def test_every_pricing_statement_of_the_settle_path_is_assigned_a_fact() -> None
         and ast.unparse(node.func) in ("_endpoint_cost_microdollars", "_endpoint_cost_microdollars_from_document")
     }
     assert keywords == {
-        "_endpoint_cost_microdollars": ["cache_creation_tokens", "cache_read_tokens", "effective_at",
+        "_endpoint_cost_microdollars": ["cache_creation_1h_tokens", "cache_creation_tokens",
+                                        "cache_read_tokens", "effective_at",
                                         "price_tier_input_tokens", "service_tier"],
-        "_endpoint_cost_microdollars_from_document": ["cache_creation_tokens", "cache_read_tokens",
-                                                      "price_tier_input_tokens"],
+        "_endpoint_cost_microdollars_from_document": ["cache_creation_1h_tokens", "cache_creation_tokens",
+                                                      "cache_read_tokens", "price_tier_input_tokens"],
     }
+    # Exactly one statement is covered by SYNC_ONLY: the category is not a
+    # general way to add a pricing input without a fact.
+    assert [statement.names for statement, covered in COVERED if covered == SYNC_ONLY] == [
+        ("cache_creation_1h",)]
+
+
+def test_the_one_hour_count_cannot_ride_an_async_settlement() -> None:
+    """What SYNC_ONLY rests on: the async usage contract has no field for the
+    one-hour count and refuses unknown fields, and with the count absent or
+    zero the settle formula is the plain one a billing snapshot reproduces."""
+    from pydantic import ValidationError
+
+    from trusted_router.stage_d import endpoint_cost_microdollars_from_candidate
+
+    assert not any("1h" in name for name in billing.RawUsage.model_fields)
+    assert not any("1h" in name for name in billing.Eligibility.model_fields)
+    for name in ("cache_creation_1h_input_tokens", "cache_creation_1h_tokens"):
+        with pytest.raises(ValidationError):
+            billing.RawUsage(input_tokens=1, output_tokens=1, cache_creation_tokens=1, **{name: 1})
+    cases = {case["name"]: case for case in json.loads(
+        (Path(__file__).parent / "fixtures" / "usage_cost_vectors.json").read_text())}
+    mixed = cases["cache-1h-mixed"]
+    usage = {key: value for key, value in mixed["usage"].items() if key != "cache_creation_1h_input_tokens"}
+    plain = endpoint_cost_microdollars_from_candidate(mixed["candidate"], **usage)
+    assert endpoint_cost_microdollars_from_candidate(
+        mixed["candidate"], cache_creation_1h_tokens=0, **usage) == plain == cases["cache-1h-zero"]["expected_microdollars"]
+    assert mixed["usage"]["cache_creation_1h_input_tokens"] > 0
+    assert mixed["expected_microdollars"] > plain
 
 
 def test_every_input_of_the_settle_path_is_assigned_a_fact() -> None:
@@ -319,7 +371,7 @@ def _covering_facts() -> set[str]:
 
 # ------------------------------------------- each fact, where the settle path's is --
 
-SETTINGS = settings()
+SETTINGS = settings(async_settle_decide_route=True)
 RUNTIME = runtime()
 
 
@@ -398,10 +450,14 @@ def _witnesses() -> dict[str, list[Witness]]:
                     partner(_body(model, route_type=internal_route), internal)),
         ],
         "native_batch": [Witness(plain_body, replace(plain, native_batch_eligible=True), [ORDINARY], True)],
-        "receipt_fee": [Witness(plain_body, replace(plain, receipt_fee_basis_points=1), [ORDINARY], True)],
+        "receipt_fee": [
+            Witness(plain_body, replace(plain, receipt_fee_basis_points=1), [ORDINARY], True),
+            Witness(plain_body, replace(plain, rampart_fee_basis_points=550), [ORDINARY], True),
+        ],
         "tool_cost": [
             Witness(plain_body, replace(plain, additional_cost_reservation_microdollars=1), [ORDINARY], True),
             Witness(plain_body, replace(plain, model_id=FETCH_MODEL_ID), [ORDINARY], True),
+            Witness(plain_body, replace(plain, model_id=gateway.design_billing.MODEL), [ORDINARY], True),
             Witness(plain_body, replace(plain, model_id=speech), [ORDINARY], speech in gateway.SPEECH_MODELS),
             Witness(plain_body, replace(plain, model_id=transcription), [ORDINARY],
                     transcription in gateway.TRANSCRIPTION_MODELS),
@@ -418,9 +474,10 @@ def _witnesses() -> dict[str, list[Witness]]:
     }
 
 
-def test_the_witnesses_start_from_an_eligible_authorization() -> None:
+@pytest.mark.parametrize("route", ASYNC_ROUTES)
+def test_the_witnesses_start_from_an_eligible_authorization(route: str) -> None:
     model = ORDINARY.model_id
-    answer = _answer(_body(model), _authorization(model), [ORDINARY])
+    answer = _answer(_body(model, route_type=route), _authorization(model), [ORDINARY])
     assert answer["async_eligible"] is True and "settlement_ticket" in answer
     assert billing.exclusion(_facts(_body(model), _authorization(model), [ORDINARY])) is None
     assert gateway._provider_price_tier_input_tokens(ORDINARY, 7) is None
@@ -430,9 +487,14 @@ def test_every_covering_fact_has_a_witness() -> None:
     assert _covering_facts() == set(_witnesses())
 
 
+@pytest.mark.parametrize("route", ASYNC_ROUTES)
 @pytest.mark.parametrize("fact", sorted(_witnesses()))
-def test_a_fact_is_true_where_the_settle_paths_predicate_is_and_answers_false_only(fact: str) -> None:
+def test_a_fact_is_true_where_the_settle_paths_predicate_is_and_answers_false_only(fact: str, route: str) -> None:
+    assert _answer(_body(ORDINARY.model_id, route_type=route),
+                   _authorization(ORDINARY.model_id), [ORDINARY])["async_eligible"] is True
     for witness in _witnesses()[fact]:
+        if witness.body.route_type == "chat.completions":
+            witness = witness._replace(body=witness.body.model_copy(update={"route_type": route}))
         assert witness.settle_predicate is True, fact
         facts = _facts(witness.body, witness.authorization, witness.routes)
         value = getattr(facts, fact)
@@ -441,7 +503,7 @@ def test_a_fact_is_true_where_the_settle_paths_predicate_is_and_answers_false_on
         # The fact alone excludes: every other is at its ordinary value, bar
         # the route of a partner request, which is not an async route either.
         others = {name for name in FACTS - {fact, "streamed"} if getattr(facts, name) != getattr(
-            billing.Eligibility(), name)}
+            billing.Eligibility(route_type=route), name)}
         assert others <= ({"route_type"} if fact == "partner" else set()), (fact, others)
         assert billing.exclusion(facts.model_copy(update={"route_type": "chat.completions"})) == REASONS.get(
             fact, fact)
@@ -530,7 +592,7 @@ def test_every_program_routing_knows_is_a_program_name() -> None:
 
 def test_no_requestable_name_the_settle_path_prices_specially_is_async_eligible() -> None:
     """For every spelling, as the model and as a fallback of an ordinary one,
-    on both async routes: when the settle path's partner classifier answers
+    on all async routes: when the settle path's partner classifier answers
     for it (or refuses its markers), or it is a program, the answer is false
     only. An ordinary name stays eligible, so this cannot pass by excluding
     everything."""
@@ -590,7 +652,8 @@ def test_a_partner_marker_never_reaches_an_async_answer(key: str | None) -> None
                 assert answer["async_eligible"] is True, (name, route, key)
 
 
-def test_no_endpoint_the_settle_path_prices_specially_is_async_eligible() -> None:
+@pytest.mark.parametrize("route_type", ASYNC_ROUTES)
+def test_no_endpoint_the_settle_path_prices_specially_is_async_eligible(route_type: str) -> None:
     """For every Credits endpoint in the catalog, authorized as its own
     model's request: when the settle path would read a private tier basis for
     it, treat it as the selector, meter its model as a tool or media request,
@@ -606,13 +669,14 @@ def test_no_endpoint_the_settle_path_prices_specially_is_async_eligible() -> Non
             gateway._provider_price_tier_input_tokens(route, 1) is not None
             or route.model_id == gateway.POLYPHEMUS_MODEL_ID
             or route.model_id == gateway.FETCH_MODEL_ID
+            or route.model_id == gateway.design_billing.MODEL
             or route.model_id in gateway.TRANSCRIPTION_MODELS or route.model_id in gateway.SPEECH_MODELS
             or route.request_price_microdollars != 0
             or route.model_id in programs or names_router_model(route.model_id)
         )
-        answer = _answer(_body(route.model_id), _authorization(route.model_id, model_id=route.model_id), [route])
+        answer = _answer(_body(route.model_id, route_type=route_type), _authorization(route.model_id, model_id=route.model_id), [route])
         # Among an ordinary request's candidates too.
-        beside = _answer(_body(ORDINARY.model_id),
+        beside = _answer(_body(ORDINARY.model_id, route_type=route_type),
                          _authorization(ORDINARY.model_id, model_id=ORDINARY.model_id), [ORDINARY, route])
         if special:
             assert answer == FALSE_ONLY, route.id
@@ -630,6 +694,28 @@ def test_a_tool_or_media_model_is_not_a_chat_model() -> None:
     """Why the edge composes no such request: the models the settle path
     meters as tool or media requests are served on their own routes, and
     the chat resolver refuses each."""
-    for model_id in (FETCH_MODEL_ID, *TRANSCRIPTION_MODELS, *SPEECH_MODELS):
+    for model_id in (FETCH_MODEL_ID, gateway.design_billing.MODEL, *TRANSCRIPTION_MODELS, *SPEECH_MODELS):
         model = MODELS.get(model_id)
         assert model is None or not model.supports_chat, model_id
+
+
+@pytest.mark.parametrize("tokens", [0, 1, 11, 12, 1234, 32000])
+def test_decide_catalog_input_only_price_matches_settle(tokens: int) -> None:
+    hosted = [e for e in MODEL_ENDPOINTS.values() if MODELS[e.model_id].supports_decide
+              and not MODELS[e.model_id].supports_chat]
+    assert hosted
+    for candidate in hosted:
+        if UsageType.for_endpoint(candidate) != UsageType.CREDITS:
+            auth = _authorization(candidate.model_id, usage_type=UsageType.BYOK)
+            assert _answer(_body(candidate.model_id, route_type="decide"), auth, [candidate]) == FALSE_ONLY
+            continue
+        assert candidate.completion_price_microdollars_per_million_tokens == 0
+        auth = _authorization(candidate.model_id, model_id=candidate.model_id)
+        reply = _answer(_body(candidate.model_id, route_type="decide", max_output_tokens=1), auth, [candidate])
+        assert reply["async_eligible"] is True
+        snapshot = billing.parse_snapshot(json.dumps(reply["billing_snapshot"]))
+        raw = billing.RawUsage(input_tokens=tokens, output_tokens=0)
+        frozen = billing.evaluate(snapshot, candidate.id, raw, billing.Eligibility(route_type="decide"))
+        assert frozen.charge_micro == gateway._endpoint_cost_microdollars(candidate, tokens, 0)
+        # The vendor does not meter output; its zero rate remains zero.
+        assert frozen.charge_micro == gateway._endpoint_cost_microdollars(candidate, tokens, 1)

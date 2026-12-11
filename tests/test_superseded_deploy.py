@@ -164,7 +164,7 @@ READY = {
     "--workflow deploy.yml": (WAITING_RUN, 0),
     "compare/aaa...bbb": (DESCENDS, 0),
     "compare/bbb...ccc": (ON_MAIN, 0),
-    "--workflow ci.yml --commit bbb": ('[{"status": "completed", "conclusion": "success"}]', 0),
+    "--workflow ci.yml --commit bbb": ('[{"status": "completed", "conclusion": "success", "event": "push"}]', 0),
     "run view 2": (json.dumps({"jobs": [
         {"name": name, "conclusion": "success"} for name in ("gate-on-ci", "build-image")
     ]}), 0),
@@ -176,7 +176,7 @@ HANG_TIMEOUT = 2.0
 
 
 def _ci(status: str, conclusion: str = "") -> str:
-    return json.dumps([{"status": status, "conclusion": conclusion}])
+    return json.dumps([{"status": status, "conclusion": conclusion, "event": "push"}])
 
 
 def test_main_deploys_when_only_docs_moved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -327,6 +327,203 @@ def test_ancestry_mode_never_deploys_on_an_unknown_answer(
     assert superseded.main(["--mode", "ancestry", *ARGS]) == 1
 
 
+SERVER_ERROR = "gh: Server Error (HTTP 502)\n"
+
+
+def _scripted_gh(
+    monkeypatch: pytest.MonkeyPatch, *answers: tuple[int, str, str] | Exception
+) -> tuple[list[list[str]], list[float]]:
+    """Answer each gh call with the next (exit code, stdout, stderr), or raise it; return the calls and waits.
+
+    The deadline's clock starts at 0 and moves only with the retry waits.
+    """
+    calls: list[list[str]] = []
+    waits: list[float] = []
+    queue = list(answers)
+
+    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        answer = queue.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        code, stdout, stderr = answer
+        return subprocess.CompletedProcess(argv, code, stdout, stderr)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(superseded, "_monotonic", lambda: sum(waits))
+    monkeypatch.setattr(superseded, "_sleep", waits.append)
+    return calls, waits
+
+
+@pytest.mark.parametrize("deadline", [None, 600.0], ids=["no-deadline", "deadline"])
+def test_a_transient_server_error_is_retried_once_then_answers(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], deadline: float | None
+) -> None:
+    calls, waits = _scripted_gh(monkeypatch, (1, "", SERVER_ERROR), (0, '{"status": "ahead"}', ""))
+    assert superseded._gh_json(["api", "repos/o/r/compare/a...b"], deadline) == {"status": "ahead"}
+    assert calls == [["gh", "api", "repos/o/r/compare/a...b"]] * 2 and waits == [1.0]
+    assert "retrying gh api in 1 s (retry 1)" in capsys.readouterr().err
+
+
+def test_a_truncated_github_response_is_retried_then_answers(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The 2026-11-25 deploy failure: a 504, then a retry whose body GitHub cut short.
+    calls, waits = _scripted_gh(
+        monkeypatch,
+        (1, "", "gh: We couldn't respond to your request in time. (HTTP 504)"),
+        (1, "", "unexpected end of JSON input"),
+        (0, '{"status": "ahead"}', ""),
+    )
+    assert superseded._gh_json(["api", "repos/o/r/compare/a...b"], 600.0) == {"status": "ahead"}
+    assert len(calls) == 3 and waits == [1.0, 2.0]
+    assert "retrying gh api in 2 s (retry 2)" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("stderr", [
+    SERVER_ERROR,
+    "HTTP 500: Internal Server Error (https://api.github.com/repos/o/r/actions/runs)",
+    "HTTP 502: Bad Gateway (https://api.github.com/repos/o/r/actions/runs)",
+    "gh: Service Unavailable (HTTP 503)",
+    "HTTP 504: Gateway Timeout (https://api.github.com/repos/o/r/compare/a...b)",
+    "gh: HTTP 502",
+    "unexpected end of JSON input",
+])
+def test_a_persistent_server_error_fails_closed_after_bounded_retries(
+    monkeypatch: pytest.MonkeyPatch, stderr: str
+) -> None:
+    # A fourth answer would succeed: only the bound stops the retries.
+    calls, waits = _scripted_gh(monkeypatch, *[(1, "", stderr)] * 3, (0, "{}", ""))
+    assert superseded._gh_json(["run", "list"], 600.0) is None
+    assert len(calls) == 3 and waits == [1.0, 2.0]
+
+
+@pytest.mark.parametrize("failure", [
+    (1, "", "gh: API rate limit exceeded for installation ID 1. (HTTP 403)"),
+    (1, "", "gh: You have exceeded a secondary rate limit. (HTTP 403)"),
+    (1, "", "gh: Too Many Requests (HTTP 429)"),
+    (1, "", "gh: Not Found (HTTP 404)"),
+    (1, "", "gh: Server Error (HTTP 403)"),
+    (1, "", ""),
+    (0, "<html>502 Bad Gateway</html>", ""),
+    subprocess.TimeoutExpired(["gh"], 60),
+], ids=["rate-limit", "secondary-rate-limit", "429", "404", "4xx-wins-over-5xx-wording", "silent-failure",
+        "not-json", "timeout"])
+def test_anything_but_a_transient_server_error_is_never_retried(
+    monkeypatch: pytest.MonkeyPatch, failure: tuple[int, str, str] | Exception
+) -> None:
+    # A second answer would succeed: only the classification stops a retry.
+    calls, waits = _scripted_gh(monkeypatch, failure, (0, "{}", ""))
+    assert superseded._gh_json(["api", "repos/o/r/compare/a...b"], 600.0) is None
+    assert len(calls) == 1 and waits == []
+
+
+@pytest.mark.parametrize(("spare", "attempts"), [(0.5, 1), (2.5, 2)], ids=["no-room-for-a-retry", "room-for-one"])
+def test_a_retry_needs_time_for_its_wait_and_a_whole_call_before_the_deadline(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], spare: float, attempts: int
+) -> None:
+    # The first wait (1 s) and a call fit only when the spare exceeds 1 s; the second (2 s) never fits.
+    calls, waits = _scripted_gh(monkeypatch, *[(1, "", SERVER_ERROR)] * 3, (0, "{}", ""))
+    assert superseded._gh_json(["api", "x"], superseded.GH_TIMEOUT_SECONDS + spare) is None
+    assert len(calls) == attempts and waits == [1.0] * (attempts - 1)
+    assert "no time left to retry gh api" in capsys.readouterr().err
+
+
+MAIN_SHA = "0123456789abcdef0123456789abcdef01234567"
+MAIN_REF = json.dumps({"ref": "refs/heads/main", "object": {"type": "commit", "sha": MAIN_SHA}})
+
+
+def test_main_head_prints_only_mains_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    log = _fake_gh(tmp_path, monkeypatch, stdout=MAIN_REF)
+    assert superseded.main(["--mode", "main-head", "--repo", "o/r"]) == 0
+    assert capsys.readouterr().out == MAIN_SHA + "\n"
+    assert log.read_text().strip() == "api repos/o/r/git/ref/heads/main"
+
+
+def test_main_head_rides_out_a_transient_server_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The 2026-11-18 failure mode: one GitHub 502 on this read failed the whole job.
+    calls, waits = _scripted_gh(monkeypatch, (1, "", SERVER_ERROR), (0, MAIN_REF, ""))
+    assert superseded.main(["--mode", "main-head", "--repo", "o/r"]) == 0
+    assert capsys.readouterr().out == MAIN_SHA + "\n"
+    assert len(calls) == 2 and waits == [1.0]
+
+
+@pytest.mark.parametrize("answers", [
+    [(1, "", SERVER_ERROR)] * 3,
+    [(1, "", "gh: Not Found (HTTP 404)")],
+    [(0, "<html>502 Bad Gateway</html>", "")],
+    [(0, json.dumps({"object": {"type": "commit"}}), "")],
+    [(0, json.dumps({"object": {"sha": MAIN_SHA[:9]}}), "")],
+    [(0, json.dumps({"object": {"sha": MAIN_SHA.upper()}}), "")],
+    [(0, json.dumps({"object": {"sha": MAIN_SHA + "\nproceed=true"}}), "")],
+    [(0, json.dumps({"object": MAIN_SHA}), "")],
+    [(0, json.dumps([MAIN_REF]), "")],
+], ids=["persistent-5xx", "404", "not-json", "no-sha", "short-sha", "not-lowercase-hex", "trailing-junk",
+        "object-not-a-dict", "not-a-dict"])
+def test_main_head_prints_nothing_and_fails_when_it_cannot_read_a_commit(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], answers: list[tuple[int, str, str]]
+) -> None:
+    # A spare success after each script shows the failure is the answer, not a short queue.
+    _scripted_gh(monkeypatch, *answers, (0, MAIN_REF, ""))
+    assert superseded.main(["--mode", "main-head", "--repo", "o/r"]) == 1
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("mode", ["supersede", "ancestry", "cancel-older"])
+def test_every_other_mode_still_requires_a_base(mode: str) -> None:
+    with pytest.raises(SystemExit) as exit_info:
+        superseded.main(["--mode", mode, "--repo", "o/r", "--head", "ccc"])
+    assert exit_info.value.code == 2
+
+
+def _main_head_step(job: str) -> str:
+    run = _workflow()["jobs"][job]["steps"][1]["run"]
+    assert run.startswith("set -euo pipefail\n")
+    assert "gh api" not in run
+    return run
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="the step needs bash")
+@pytest.mark.parametrize(("job", "release_env"), [
+    ("confirm-current-main", "GITHUB_SHA"), ("confirm-still-on-main", "RELEASE_COMMIT"),
+])
+def test_an_unreadable_main_head_fails_the_step_without_writing_a_decision(
+    tmp_path: Path, job: str, release_env: str
+) -> None:
+    # Both jobs read main's head through the retrying script; when even that fails, the step must
+    # stop there (finalize-cloud then decides the lease) and never fall through to a decision.
+    lookup = 'python3 scripts/deploy/superseded_deploy.py --mode main-head --repo "${GITHUB_REPOSITORY}"'
+    run = _main_head_step(job)
+    assert run.count(lookup) == 1 and run.index(lookup) < run.index('--head "${latest_sha}"')
+    bash = shutil.which("bash")
+    assert bash is not None
+
+    def step(stub: str) -> tuple[int, str]:
+        script = (run.replace(lookup, stub)
+                  .replace('python3 -m scripts.deploy.release_train yield-to-incident --head "$latest_sha"', "false")
+                  .replace("${{ github.event_name }}", "push").replace("${{ inputs.track_main }}", "true"))
+        assert "${{" not in script
+        output = tmp_path / "github_output"
+        output.write_text("")
+        result = subprocess.run(  # noqa: S603 - the workflow's own step, lookup stubbed
+            [bash, "-c", script],
+            env={**os.environ, "GITHUB_OUTPUT": str(output), "GITHUB_REPOSITORY": "o/r", release_env: MAIN_SHA},
+            capture_output=True, text=True,
+        )
+        return result.returncode, output.read_text()
+
+    # Control: when the lookup answers with the release itself, the step decides at once.
+    code, decided = step(f"echo {MAIN_SHA}")
+    assert code == 0 and decided.endswith("=true\n")
+    code, decided = step("false")
+    assert code != 0
+    assert decided == ""
+
+
 def _finalize_outcome(needs: dict) -> tuple[str, int]:
     """Run finalize-cloud's step with these `needs` results; return (outcome handed to release, exit code)."""
 
@@ -347,7 +544,7 @@ def _finalize_outcome(needs: dict) -> tuple[str, int]:
 
 
 def _needs(**overrides: dict) -> dict:
-    names = ("admit-cloud", "confirm-regions-ready", "migrate-schema", "sync-runtime-secrets",
+    names = ("admit-cloud", "confirm-regions-ready", "migrate-schema", "sync-runtime-secrets", "sync-public-snapshots",
              "confirm-current-main", "confirm-still-on-main", "deploy", "rollout-secondaries",
              "public-surface-companion", "settle-drain-worker", "verify-cloud-complete", "select-release")
     assert set(names) == set(_workflow()["jobs"]["finalize-cloud"]["needs"])
@@ -366,9 +563,11 @@ def test_finalize_releases_cleanly_after_an_ancestry_refusal() -> None:
     needs = _needs(**{
         "confirm-still-on-main": {"result": "success", "outputs": {"on_main": "false"}},
         "deploy": skipped, "rollout-secondaries": skipped, "public-surface-companion": skipped,
-        "verify-cloud-complete": skipped, "settle-drain-worker": skipped,
+        "verify-cloud-complete": skipped, "settle-drain-worker": skipped, "sync-public-snapshots": skipped,
     })
     assert _finalize_outcome(needs) == ("success", 0)
+    needs["sync-public-snapshots"] = {"result": "success", "outputs": {}}
+    assert _finalize_outcome(needs) == ("failure", 1)
 
 
 @pytest.mark.skipif(shutil.which("jq") is None or shutil.which("bash") is None, reason="the step needs bash and jq")
@@ -378,6 +577,7 @@ def test_finalize_blocks_the_lease_on_any_other_failure() -> None:
     cases = {
         "worker failed": _needs(**{"settle-drain-worker": {"result": "failure", "outputs": {}}}),
         "worker skipped": _needs(**{"settle-drain-worker": skipped}),
+        "snapshot job cancelled": _needs(**{"sync-public-snapshots": {"result": "cancelled", "outputs": {}}}),
         "deploy failed": _needs(**{"deploy": {"result": "failure", "outputs": {}}, "rollout-secondaries": skipped,
                                    "public-surface-companion": skipped, "verify-cloud-complete": skipped}),
         "ancestry job failed": _needs(**{"confirm-still-on-main": {"result": "failure", "outputs": {}},
@@ -395,15 +595,15 @@ def test_finalize_blocks_the_lease_on_any_other_failure() -> None:
         assert _finalize_outcome(needs) == ("failure", 1), name
 
 
-AFTER_DEPLOY = ("deploy", "rollout-secondaries", "public-surface-companion", "settle-drain-worker",
-                "verify-cloud-complete")
+SERVING_OR_SNAPSHOT_JOBS = ("deploy", "rollout-secondaries", "public-surface-companion", "settle-drain-worker",
+                            "verify-cloud-complete", "sync-public-snapshots")
 
 
 def _unstarted_train(selection: str = "success") -> dict:
     skipped = {"result": "skipped", "outputs": {}}
     return _needs(**{
         "select-release": {"result": selection, "outputs": {"proceed": "false"}},
-        **{name: skipped for name in (*AFTER_DEPLOY, "confirm-regions-ready", "confirm-still-on-main",
+        **{name: skipped for name in (*SERVING_OR_SNAPSHOT_JOBS, "confirm-regions-ready", "confirm-still-on-main",
                                       "migrate-schema", "sync-runtime-secrets")},
     })
 
@@ -418,7 +618,7 @@ def test_unstarted_or_already_delivered_train_releases_lease(selection):
 
 @pytest.mark.skipif(shutil.which("jq") is None or shutil.which("bash") is None, reason="the step needs bash and jq")
 @pytest.mark.parametrize("selection", ["success", "failure", "cancelled"])
-@pytest.mark.parametrize("mutation", [*AFTER_DEPLOY, "migrate-schema", "sync-runtime-secrets"])
+@pytest.mark.parametrize("mutation", [*SERVING_OR_SNAPSHOT_JOBS, "migrate-schema", "sync-runtime-secrets"])
 def test_unstarted_train_never_releases_after_an_unexpected_mutation(selection, mutation):
     needs = _unstarted_train(selection)
     needs[mutation] = {"result": "success", "outputs": {}}
@@ -432,7 +632,7 @@ def test_skipped_selector_is_not_evidence_of_safe_coalescing():
 def _regions_refused(**overrides: dict) -> dict:
     skipped = {"result": "skipped", "outputs": {}}
     return _needs(**{"confirm-regions-ready": {"result": "failure", "outputs": {}},
-                     **{name: skipped for name in AFTER_DEPLOY}, **overrides})
+                     **{name: skipped for name in SERVING_OR_SNAPSHOT_JOBS}, **overrides})
 
 
 @pytest.mark.skipif(shutil.which("jq") is None or shutil.which("bash") is None, reason="the step needs bash and jq")
@@ -460,8 +660,8 @@ def test_finalize_blocks_the_lease_when_a_refused_region_is_not_the_whole_story(
             **{"sync-runtime-secrets": {"result": "cancelled", "outputs": {}}}),
         "the check was skipped, not failed": _regions_refused(**{"confirm-regions-ready": skipped}),
         "the check was cancelled": _regions_refused(**{"confirm-regions-ready": {"result": "cancelled", "outputs": {}}}),
-        **{f"{name} ran anyway": _regions_refused(**{name: success}) for name in AFTER_DEPLOY},
-        **{f"{name} failed": _regions_refused(**{name: failure}) for name in AFTER_DEPLOY},
+        **{f"{name} ran anyway": _regions_refused(**{name: success}) for name in SERVING_OR_SNAPSHOT_JOBS},
+        **{f"{name} failed": _regions_refused(**{name: failure}) for name in SERVING_OR_SNAPSHOT_JOBS},
     }
     for name, needs in cases.items():
         assert _finalize_outcome(needs) == ("failure", 1), name
@@ -491,6 +691,15 @@ def test_pending_successor_is_the_newest_waiting_main_push_other_than_this_run()
     assert superseded.pending_successor({"not": "a list"}, base="aaa") is None
 
 
+def test_gate_runs_keep_push_and_dispatch_runs_newest_first() -> None:
+    runs = [{"event": "pull_request", "conclusion": "success"}, {"event": "push", "conclusion": "failure"},
+            {"event": "workflow_dispatch", "conclusion": "success"}, "x"]
+    assert superseded.gate_runs(runs) == [{"event": "push", "conclusion": "failure"},
+                                         {"event": "workflow_dispatch", "conclusion": "success"}]
+    assert superseded.gate_runs(None) is None
+    assert superseded.ci_green(superseded.gate_runs(runs)) is False
+
+
 def test_ci_green_needs_a_completed_successful_run() -> None:
     assert superseded.ci_green([{"status": "completed", "conclusion": "success"}]) is True
     for runs in ([], [{"status": "in_progress", "conclusion": ""}], [{"status": "completed", "conclusion": "failure"}], "x"):
@@ -509,12 +718,15 @@ def test_the_workflow_asks_the_script_before_skipping() -> None:
     job = _workflow()["jobs"]["confirm-current-main"]
     checkout = job["steps"][0]
     assert checkout["uses"] == "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
-    assert checkout["with"]["sparse-checkout"] == "scripts/deploy/superseded_deploy.py"
+    assert set(checkout["with"]["sparse-checkout"].splitlines()) == {
+        "scripts/deploy/superseded_deploy.py", "scripts/deploy/release_train.py"}
     run = job["steps"][1]["run"]
+    head = run.index("python3 scripts/deploy/superseded_deploy.py --mode main-head")
     current = run.index('if [ "${latest_sha}" = "${GITHUB_SHA}" ]')
-    script = run.index("python3 scripts/deploy/superseded_deploy.py")
-    skip = run.index('echo "proceed=false" >> "$GITHUB_OUTPUT"')
-    assert current < script < skip
+    script = run.index("python3 scripts/deploy/superseded_deploy.py", current)
+    skip = run.index('echo "proceed=false" >> "$GITHUB_OUTPUT"', script)
+    assert head < run.index("yield-to-incident") < current
+    assert head < current < script < skip
     assert '--base "${GITHUB_SHA}" --head "${latest_sha}"' in run
 
 
@@ -590,14 +802,13 @@ def test_every_workflow_wait_passes_the_coordinators_own_check(workflow: str) ->
 
 
 def test_no_other_workflow_can_evict_a_pending_deploy() -> None:
-    # GitHub keeps one pending run per concurrency group and cancels the older
-    # one when another arrives. Only deploys may queue behind a deploy, so the
-    # pending one is always the newest deploy.
+    # Both serving lanes retain every pending run and never cancel an active
+    # deployment. Unrelated workflows cannot join their production queue.
     for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
         text = yaml.safe_load(path.read_text())
         groups = [text.get("concurrency")] + [job.get("concurrency") for job in text["jobs"].values()]
         names = [g["group"] if isinstance(g, dict) else g for g in groups if g]
-        if path.name == "deploy-production.yml":
+        if path.name in {"deploy-production.yml", "deploy-public-docs.yml"}:
             assert names == ["deploy-trusted-router"]
             assert text["concurrency"]["queue"] == "max"
             assert text["concurrency"]["cancel-in-progress"] is False
@@ -635,7 +846,7 @@ def test_build_and_ci_prepare_outside_the_serialized_rollout():
     production = yaml.safe_load((ROOT / ".github/workflows/deploy-production.yml").read_text())
     assert "concurrency" not in entry
     call = entry["jobs"]["rollout"]
-    assert set(call["needs"]) == {"gate-on-ci", "build-image"}
+    assert set(call["needs"]) == {"gate-on-ci", "build-image", "scope", "public-docs"}
     assert call["uses"] == "./.github/workflows/deploy-production.yml"
     assert call["with"]["sha"] == "${{ needs.build-image.outputs.sha }}"
     assert call["with"]["image"] == "${{ needs.build-image.outputs.image }}"
@@ -666,7 +877,9 @@ def test_follow_main_dispatch_executes_both_workflow_guards(tmp_path, monkeypatc
     script = _workflow()["jobs"][job]["steps"][1]["run"]
     script = script.replace("${{ github.event_name }}", event).replace("${{ inputs.track_main }}", track_main)
     assert "${{" not in script
-    responses = {**READY, "git/ref/heads/main": ("ccc", 0)}
+    # main-head reads the ref as JSON and needs a full SHA; starting it with "ccc" keeps READY's
+    # "compare/...ccc" keys matching (the fake answers by argv substring).
+    responses = {**READY, "git/ref/heads/main": (json.dumps({"object": {"sha": "ccc" + "0" * 37}}), 0)}
     if output == "on_main":
         responses["compare/aaa...ccc"] = (json.dumps({"status": "diverged"}), 0)
     log = _fake_gh(tmp_path, monkeypatch, responses=responses)
@@ -710,7 +923,8 @@ def test_follow_main_dispatch_is_explicit_and_defaults_to_pinned_manual():
         assert setting["type"] == "boolean" and setting["default"] is False
     assert entry["jobs"]["rollout"]["with"]["track_main"] == "${{ inputs.track_main == true }}"
     assert entry["run-name"] == (
-        "${{ inputs.track_main == true && format('Deploy latest main {0}', github.sha) "
+        "${{ inputs.emergency_incident != '' && format('Emergency main {0}', github.sha) "
+        "|| inputs.track_main == true && format('Deploy latest main {0}', github.sha) "
         "|| format('Deploy revision {0}', github.sha) }}"
     )
 
@@ -735,8 +949,10 @@ def test_follow_main_dispatch_successor_requires_exact_mode_marker(tmp_path, mon
 @pytest.mark.parametrize("lookup,response", [
     ("compare/aaa...bbb", {"status": "diverged"}),
     ("compare/bbb...ccc", {"status": "diverged"}),
-    ("--workflow ci.yml --commit bbb", [{"status": "completed", "conclusion": "failure"}]),
+    ("--workflow ci.yml --commit bbb", [{"status": "completed", "conclusion": "failure", "event": "push"}]),
     ("--workflow ci.yml --commit bbb", [{"status": "in_progress", "conclusion": ""}]),
+    # A green pull_request run is no evidence that the successor's CI passed.
+    ("--workflow ci.yml --commit bbb", [{"status": "completed", "conclusion": "success", "event": "pull_request"}]),
     ("run view 2", {"jobs": [{"name": "gate-on-ci", "conclusion": "success"}]}),
     ("run view 2", {"jobs": [{"name": "build-image", "conclusion": "success"}]}),
 ])
@@ -1060,4 +1276,6 @@ def test_ci_names_its_test_shards_as_cancel_older_reads_them():
 
     assert superseded._DELIVERY_JOBS == REQUIRED_JOBS
     # Every job deploy.yml runs before the reusable rollout, its own canceller included.
-    assert superseded._PREPARATION_JOBS == set(yaml.safe_load(WORKFLOW.read_text())["jobs"]) - {"rollout"}
+    assert superseded._PREPARATION_JOBS == set(yaml.safe_load(WORKFLOW.read_text())["jobs"]) - {"rollout", "public-docs"}
+    # A public publisher can mutate production; never cancel it as preparation.
+    assert not superseded.preparing([{"name": "public-docs / deploy-public-docs", "conclusion": None}])

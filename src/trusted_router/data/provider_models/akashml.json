@@ -61,7 +61,8 @@
       "max_output_tokens": 128000,
       "supported_features": [
         "tools",
-        "structured_outputs"
+        "structured_outputs",
+        "json_mode"
       ],
       "supported_sampling_parameters": [
         "temperature",
@@ -71,7 +72,10 @@
         "frequency_penalty",
         "presence_penalty",
         "repetition_penalty",
-        "seed"
+        "seed",
+        "tool_choice",
+        "logprobs",
+        "top_logprobs"
       ],
       "routable": true,
       "input_token_price_per_m": 200000,
@@ -100,7 +104,8 @@
         "tools",
         "tool_choice",
         "reasoning",
-        "structured_outputs"
+        "structured_outputs",
+        "json_mode"
       ],
       "supported_sampling_parameters": [
         "temperature",
@@ -113,7 +118,11 @@
         "presence_penalty",
         "repetition_penalty",
         "logit_bias",
-        "response_format"
+        "response_format",
+        "tool_choice",
+        "logprobs",
+        "top_logprobs",
+        "include_reasoning"
       ],
       "routable": true,
       "input_token_price_per_m": 37000,
@@ -141,7 +150,8 @@
       "supported_features": [
         "tools",
         "reasoning",
-        "structured_outputs"
+        "structured_outputs",
+        "json_mode"
       ],
       "supported_sampling_parameters": [
         "temperature",
@@ -151,7 +161,11 @@
         "seed",
         "frequency_penalty",
         "presence_penalty",
-        "repetition_penalty"
+        "repetition_penalty",
+        "tool_choice",
+        "logprobs",
+        "top_logprobs",
+        "include_reasoning"
       ],
       "routable": true,
       "input_token_price_per_m": 18000,
@@ -164,7 +178,8 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "output_modalities": [
         "text"
@@ -180,7 +195,8 @@
       "supported_features": [
         "structured_outputs",
         "tools",
-        "reasoning"
+        "reasoning",
+        "json_mode"
       ],
       "supported_sampling_parameters": [
         "temperature",
@@ -190,7 +206,11 @@
         "frequency_penalty",
         "presence_penalty",
         "repetition_penalty",
-        "seed"
+        "seed",
+        "tool_choice",
+        "logprobs",
+        "top_logprobs",
+        "include_reasoning"
       ],
       "routable": true,
       "input_token_price_per_m": 100000,
@@ -203,7 +223,8 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "output_modalities": [
         "text"
@@ -219,7 +240,8 @@
       "supported_features": [
         "structured_outputs",
         "tools",
-        "reasoning"
+        "reasoning",
+        "json_mode"
       ],
       "supported_sampling_parameters": [
         "temperature",
@@ -229,7 +251,12 @@
         "frequency_penalty",
         "presence_penalty",
         "repetition_penalty",
-        "seed"
+        "seed",
+        "tool_choice",
+        "logprobs",
+        "top_logprobs",
+        "include_reasoning",
+        "strict_tool_schemas"
       ],
       "routable": true,
       "input_token_price_per_m": 225000,
@@ -297,7 +324,8 @@
       "supported_features": [
         "tools",
         "reasoning",
-        "structured_outputs"
+        "structured_outputs",
+        "json_mode"
       ],
       "supported_sampling_parameters": [
         "temperature",
@@ -307,7 +335,12 @@
         "frequency_penalty",
         "presence_penalty",
         "stop",
-        "seed"
+        "seed",
+        "tool_choice",
+        "logprobs",
+        "top_logprobs",
+        "include_reasoning",
+        "strict_tool_schemas"
       ],
       "routable": true,
       "input_token_price_per_m": 190000,
@@ -361,7 +394,8 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "output_modalities": [
         "text"
@@ -377,7 +411,8 @@
       "supported_features": [
         "tools",
         "reasoning",
-        "structured_outputs"
+        "structured_outputs",
+        "json_mode"
       ],
       "supported_sampling_parameters": [
         "temperature",
@@ -387,16 +422,108 @@
         "frequency_penalty",
         "presence_penalty",
         "stop",
-        "seed"
+        "seed",
+        "tool_choice",
+        "logprobs",
+        "top_logprobs",
+        "include_reasoning"
       ],
       "routable": true,
       "input_token_price_per_m": 1750000,
       "output_token_price_per_m": 10000000,
       "cached_input_token_price_per_m": 180000
+    },
+    {
+      "display_name": "Amazon Ergo",
+      "title": "Amazon-FMR/Ergo",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "amazon/ergo",
+      "upstream_id": "Amazon-FMR/Ergo",
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "supported_features": [
+        "tools",
+        "reasoning",
+        "structured_outputs",
+        "json_mode"
+      ],
+      "supported_sampling_parameters": [
+        "temperature",
+        "top_p",
+        "top_k",
+        "repetition_penalty",
+        "frequency_penalty",
+        "presence_penalty",
+        "stop",
+        "seed",
+        "tool_choice",
+        "logprobs",
+        "top_logprobs",
+        "include_reasoning"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 1000000,
+      "output_token_price_per_m": 3000000,
+      "cached_input_token_price_per_m": 30000
+    },
+    {
+      "display_name": "Qwen4 35B A3B",
+      "title": "Qwen/Qwen4-35B-A3B",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen4-35b-a3b",
+      "upstream_id": "Qwen/Qwen4-35B-A3B",
+      "context_length": 1048576,
+      "max_output_tokens": 262144,
+      "supported_features": [
+        "structured_outputs",
+        "tools",
+        "reasoning",
+        "json_mode"
+      ],
+      "supported_sampling_parameters": [
+        "temperature",
+        "top_p",
+        "top_k",
+        "stop",
+        "frequency_penalty",
+        "presence_penalty",
+        "repetition_penalty",
+        "seed",
+        "tool_choice",
+        "logprobs",
+        "top_logprobs",
+        "include_reasoning"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 60000,
+      "output_token_price_per_m": 360000,
+      "cached_input_token_price_per_m": 3000
     }
   ],
   "source": "https://api.akashml.com/v1/models",
-  "generated_at": "2026-11-16T09:21:39Z",
+  "generated_at": "2026-12-11T01:29:23Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 10
+  "model_count": 12
 }

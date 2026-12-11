@@ -2,8 +2,8 @@
   "_about": "Provider-native supplement for Tinfoil models whose live API is ahead of the snapshot. Tinfoil launched Kimi K3 and DeepSeek V4 Flash on 2026-08-20, then GLM 5.3 and multimodal GLM 5.3 Flash on 2026-09-03. Tinfoil supports confidential prompt caching where published by its live feed. Deprecated Tinfoil routes are filtered in catalog.py.",
   "provider": "tinfoil",
   "source": "https://inference.tinfoil.sh/v1/models",
-  "generated_at": "2026-11-16T09:21:39Z",
-  "model_count": 18,
+  "generated_at": "2026-12-11T01:29:23Z",
+  "model_count": 20,
   "models": [
     {
       "id": "deepseek/deepseek-v4-flash",
@@ -223,7 +223,8 @@
         "text"
       ],
       "endpoints": [
-        "chat/completions"
+        "chat/completions",
+        "responses"
       ],
       "status": 1,
       "id": "meta-llama/llama-3.3-70b-instruct",
@@ -290,10 +291,9 @@
       "status": 1,
       "id": "mistralai/voxtral-small-24b",
       "upstream_id": "voxtral-small-24b",
-      "routable": true,
+      "routable": false,
       "billing_unit": "tokens",
-      "input_token_price_per_m": 200000,
-      "output_token_price_per_m": 600000
+      "routable_reason": "tinfoil-unsupported-transcription-tariff"
     },
     {
       "display_name": "Nomic Embed Text",
@@ -311,6 +311,7 @@
       "status": 1,
       "id": "nomic-ai/nomic-embed-text",
       "upstream_id": "nomic-embed-text",
+      "retirement_at": "2026-12-15T00:00:00Z",
       "features": [],
       "context_length": 8192,
       "input_token_price_per_m": 16000,
@@ -458,10 +459,59 @@
         "function-calling",
         "multimodal"
       ],
-      "context_length": 262144,
+      "context_length": 1048576,
       "input_token_price_per_m": 4000000,
       "output_token_price_per_m": 20000000,
       "cached_input_token_price_per_m": 400000
+    },
+    {
+      "display_name": "Inkling 2 Small",
+      "title": "thinkingmachines/inkling-2-small",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "responses"
+      ],
+      "status": 1,
+      "id": "thinkingmachines/inkling-2-small",
+      "upstream_id": "inkling-2-small",
+      "features": [
+        "reasoning",
+        "function-calling",
+        "multimodal"
+      ],
+      "context_length": 524288,
+      "input_token_price_per_m": 300000,
+      "output_token_price_per_m": 1000000,
+      "cached_input_token_price_per_m": 30000
+    },
+    {
+      "display_name": "Qwen3 Embedding 0.6B (Tinfoil)",
+      "title": "qwen/qwen3-embedding-0.6b-tinfoil",
+      "model_type": "embedding",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "embeddings"
+      ],
+      "endpoints": [
+        "embeddings"
+      ],
+      "status": 1,
+      "id": "qwen/qwen3-embedding-0.6b-tinfoil",
+      "upstream_id": "qwen-embed-text",
+      "features": [],
+      "context_length": 4096,
+      "input_token_price_per_m": 20000,
+      "output_token_price_per_m": 0
     }
   ],
   "price_scale": "microdollars_per_million"

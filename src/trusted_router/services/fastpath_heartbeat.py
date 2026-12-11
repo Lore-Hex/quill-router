@@ -49,10 +49,22 @@ DIVERGENCES = frozenset({frontdoor.REJECTED, frontdoor.INVALID})
 @dataclass(frozen=True)
 class Forwarded:
     """What the route answers: the deadline of an accepted heartbeat, or the
-    reason of a rejection, or neither (retry, a 503)."""
+    reason of a rejection, or neither (retry, a 503).
+
+    owner_retry is set only when a front door answered `retry` to the send
+    and to its resend (answer.resent): the lease's owner did not take the
+    heartbeat (unreached, past its cutoff, its lease not yet adopted, or its
+    record not acknowledged within the owner wait). An owner refuses a
+    heartbeat whose content it cannot take as `rejected` or `stale` before
+    it can answer `retry`, so that answer is the owner's state, not this
+    request's content. A `retry` with no resend (a budget too short for
+    one, which a revision's own setting can cause) leaves it unset, as does
+    every other 503: no front door client, no answer in the budget, a basis
+    that failed, an unknown status."""
 
     deadline: datetime | None = None
     reason: str | None = None
+    owner_retry: bool = False
 
     @property
     def accepted(self) -> bool:
@@ -128,7 +140,10 @@ def forward(
 ) -> Forwarded:
     """Send an accepted heartbeat (a replay too: the owner may not have its
     first attempt) and read the answer. No client, no answer in the budget,
-    or `retry` is a retry."""
+    or `retry` is a retry. The client sends a heartbeat answered `retry` once
+    more within the same budget, which the owner takes as a replay
+    (FrontDoorClient.heartbeat); an answer to that resend is logged, so the
+    streams it kept are counted beside those it did not."""
     if client is None:
         logger.warning("fastpath heartbeat without a front door authorization_id=%s", authorization.id)
         return Forwarded()
@@ -151,6 +166,10 @@ def forward(
             "fastpath heartbeat unanswered authorization_id=%s seq=%d why=%s", authorization.id, seq, exc,
         )
         return Forwarded()
+    if answer.resent:
+        logger.warning(
+            "fastpath heartbeat resent authorization_id=%s seq=%d status=%s", authorization.id, seq, answer.status,
+        )
     if answer.status == frontdoor.ACCEPTED and answer.deadline is not None:
         return Forwarded(deadline=answer.deadline)
     reason = REJECTION_REASONS.get(answer.status)
@@ -165,4 +184,4 @@ def forward(
         logger.warning(
             "fastpath heartbeat %s authorization_id=%s seq=%d", answer.status, authorization.id, seq,
         )
-    return Forwarded(reason=reason)
+    return Forwarded(reason=reason, owner_retry=answer.status == frontdoor.RETRY and answer.resent)

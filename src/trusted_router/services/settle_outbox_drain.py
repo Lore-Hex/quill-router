@@ -13,6 +13,7 @@ from trusted_router.config import Settings
 from trusted_router.services.settle_outbox_apply import (
     _ACTIVITY_PARK_NOTE,
     ApplyOutcome,
+    _row_age_seconds,
     apply_frozen_settle,
 )
 from trusted_router.services.settle_outbox_audit import row_ref as _row_ref
@@ -22,6 +23,7 @@ from trusted_router.storage_gcp_authorize import ReapPassResult
 from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
 from trusted_router.storage_models import SettleOutboxRow, generation_id_for_authorization
 from trusted_router.synthetic.alerts import ops_alert
+from trusted_router.types import UsageType
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +41,13 @@ def _audit_log(level: int, message: str, *args: Any) -> None:
 # forever before an operator takes over.
 _ACTIVITY_REPAIR_MAX_AGE_SECONDS = 6 * 60 * 60
 _REAP_BURST_ALERT_THRESHOLD = 20
+# The counter of holds the reaper gave back at their expiry with nothing
+# booked: no settle and no refund came from the gateway for two hours. Those
+# tagged as our synthetic monitor's go under the second name, which no policy
+# reads. infra/hold_release_alerts.tf reads these names, and a test holds the
+# places they are written equal.
+_RELEASED_EXPIRED_METRIC = "gateway_hold_released_expired_total"
+_RELEASED_EXPIRED_SYNTHETIC_METRIC = "gateway_hold_released_expired_synthetic_total"
 
 # Wall-clock budget for the row loop, below the 300s Cloud Run / Cloud
 # Scheduler request deadline so a slow batch returns a partial result instead
@@ -55,10 +64,27 @@ _DRAIN_LEASE_SECONDS = 300
 # burn attempts toward dead, and retries after a fix lands without operator
 # SQL. Transient errors keep the attempts-counted exponential backoff.
 _DETERMINISTIC_PARK_SECONDS = 3600
-# A leased intent the fast path has not decided: asked again at the drain's
-# next pass, no attempt spent (settle_outbox_apply bounds this by the row's
-# age).
+# A leased intent the fast path has not decided: asked again after as long
+# as the row has already waited, in whole seconds from one to five minutes'
+# worth, no attempt spent (settle_outbox_apply bounds this by the row's
+# age). The park's due time is stamped from a clock in whole seconds, so a
+# wait of n falls due between n-1 and n seconds on, a wait of one within the
+# second: a row is asked at most once in a clock second. An
+# owner that is only slow decides within a second or two, so the row is
+# settled about as soon as it can be (2026-11-16: one such row, parked five
+# minutes at one second old, kept its age in the drain's published health
+# for those five minutes and closed async admission for every workspace).
+# An owner that is gone decides when its lease closes, hours later: the
+# wait doubles to the five minutes, so that row is asked a few dozen times.
+# While it is parked with this note its age is the fast path's time, and
+# the published health leaves it out of its percentiles until the park
+# falls due (storage_gcp_async_admission._ages_past_leased_waits). That
+# module keeps its own copy of this note and of the bounds, which a test
+# holds equal to these, so that this module, which the app imports
+# everywhere, does not load the Spanner SDK for a constant.
+_LEASED_UNDECIDED_PARK_FLOOR_SECONDS = 1
 _LEASED_UNDECIDED_PARK_SECONDS = 300
+_LEASED_UNDECIDED_PARK_NOTE = "fast path undecided"
 
 _monotonic = time.monotonic
 
@@ -185,6 +211,42 @@ def _reconcile_leased(reap_result: ReapPassResult) -> dict[str, int]:
     return counts
 
 
+def _count_released_holds(metric: str, count: int) -> None:
+    """One line for each hold released with no terminal from the gateway,
+    naming nothing but the counter: no workspace, key, authorization or
+    amount. infra/hold_release_alerts.tf counts the lines and notifies on
+    customers', and the settle drain worker's output boundary keeps a listed
+    counter's name (settle_drain_observability._COUNTED_METRICS). Each is
+    nearly always a gateway that authorized and then sent no terminal.
+
+    Best effort: the pass has already committed when this runs, so a handler
+    that raises must not turn a finished pass into a failed one and lose its
+    answer and the scheduler's heartbeat."""
+    try:
+        for _ in range(max(0, int(count))):
+            logger.warning("metric=%s value=1", metric, extra={"metric": metric, "value": 1})
+    except Exception:  # noqa: BLE001
+        return
+
+
+def _released_at_expiry(reap_result: ReapPassResult) -> dict[str, int]:
+    """The holds a reaper pass gave back with nothing booked, by counter: those
+    tagged as our monitor's, and all others as customers'. A stream the reaper
+    ended at its last heartbeat's snapshot is charged that snapshot: it is not
+    a release, and the reaper's own line counts it (snapshot_bookings).
+
+    A count of the monitor's that is missing, not a whole number, or outside
+    the holds released reads as none, so every hold notifies."""
+    released = max(0, int(reap_result.count) - int(reap_result.snapshot_bookings))
+    synthetic = getattr(reap_result, "synthetic_refunded", 0)
+    if type(synthetic) is not int or not 0 <= synthetic <= released:
+        synthetic = 0
+    return {
+        _RELEASED_EXPIRED_METRIC: released - synthetic,
+        _RELEASED_EXPIRED_SYNTHETIC_METRIC: synthetic,
+    }
+
+
 def drain_settle_outbox(
     limit: int,
     *,
@@ -195,6 +257,9 @@ def drain_settle_outbox(
         from trusted_router.services.settle_outbox_worker import drain_pass
         return drain_pass(limit, settings=settings)
     limit = max(1, min(int(limit), 500))
+    from trusted_router.config import get_settings
+
+    surface = (settings or get_settings()).service_surface
     outbox = spanner_settle_outbox()
     rows = outbox.claim(limit=limit, lease_seconds=_DRAIN_LEASE_SECONDS)
     deadline = _monotonic() + _DRAIN_BUDGET_SECONDS
@@ -210,6 +275,14 @@ def drain_settle_outbox(
             # outlives this request, so the next tick reclaims it cleanly.
             deferred += 1
             continue
+        if (not attach_missing_refill(row, outbox, surface) or _monotonic() >= deadline
+                or lease_ran_out(row, dt.datetime.now(dt.UTC))):
+            # Left unapplied, as above: the next tick retries it. The
+            # attachment is a transaction of its own, so the budget and the
+            # row's lease (the watchdog's are short) are read after it, just
+            # before the apply.
+            deferred += 1
+            continue
         error_note: str | None = None
         apply_error: Exception | None = None
         try:
@@ -223,6 +296,8 @@ def drain_settle_outbox(
                 row.authorization_id,
                 row.intent_kind,
             )
+        # Before the resolve, which may fail after the charge is booked.
+        note_refill_after_apply(row, outcome)
         outcomes[outcome] += 1
         try:
             _resolve_row(outbox, row, outcome, error_note=error_note, apply_error=apply_error)
@@ -293,6 +368,13 @@ def drain_settle_outbox(
             fingerprint=["gateway", "reaped-burst"],
             tags={"reaped_count": str(reap_result.count)},
         )
+    # Lines only: the drain's statements and what it books are unchanged.
+    try:
+        released_at_expiry = _released_at_expiry(reap_result)
+    except Exception:  # noqa: BLE001
+        released_at_expiry = {}
+    for metric, count in released_at_expiry.items():
+        _count_released_holds(metric, count)
 
     if deferred:
         logger.warning(
@@ -310,6 +392,120 @@ def drain_settle_outbox(
         "reaped": reap_result.count,
         "deferred": deferred,
     }
+
+
+def _leased_undecided_park_seconds(row: SettleOutboxRow) -> int:
+    """The seconds an undecided leased intent is parked before the fast path
+    is asked again: the row's age in whole seconds, within the floor and the
+    cap. A row with no readable creation time waits the cap; the drain parks
+    none such (settle_outbox_apply counts its attempt instead)."""
+    age = _row_age_seconds(row)
+    if age is None:
+        return _LEASED_UNDECIDED_PARK_SECONDS
+    return max(_LEASED_UNDECIDED_PARK_FLOOR_SECONDS, min(_LEASED_UNDECIDED_PARK_SECONDS, int(age)))
+
+
+def _log_not_parked(row: SettleOutboxRow, what: str) -> None:
+    """A park that found no pending row this caller holds changed nothing.
+
+    The drain's lease was lost (the new holder resolves the row), or the row
+    was never written: a synchronous settle applies its frozen intent without
+    an outbox row (async_settle_handler.finish), so its caller's retry is what
+    decides it, and the drain has nothing to pick up. Saying "parked" there
+    would claim a durable intent that does not exist.
+    """
+    logger.warning(
+        "settle outbox did not park %s: no pending row held by this caller "
+        "authorization_id=%s intent_kind=%s",
+        what,
+        row.authorization_id,
+        row.intent_kind,
+    )
+
+
+# Apply outcomes after which a settle's charge may be booked: this apply
+# booked it (its activity may still be pending), or a retry finds an earlier
+# apply booked it.
+_REFILL_OUTCOMES = frozenset({
+    ApplyOutcome.SETTLED_NOW, ApplyOutcome.ACTIVITY_PENDING, ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE,
+})
+
+
+# Processes that own no payments and apply async-v1 settles: the internal
+# surface, which accepts them (only it and `combined` mount the gateway's
+# settle route) and drains them, and the dedicated drain worker. A note in
+# memory does nothing there.
+_DURABLE_REFILL_SURFACES = frozenset({"internal", "settle-drain"})
+# As the gateway's own settle attaches it to an older intent: the booking
+# lands first, and the refill drain waits for its evidence either way.
+_ATTACH_DELAY_SECONDS = 60
+
+
+def lease_ran_out(row: SettleOutboxRow, now: dt.datetime) -> bool:
+    """Whether a claimed row is no longer held at `now`: its lease has
+    passed, so another drain may claim it, or it records none (every claim
+    sets one). The drain tick and the dedicated worker apply a row only while
+    held, each reading `now` from its own clock."""
+    if row.leased_until is None:
+        return True
+    return dt.datetime.fromisoformat(row.leased_until.replace("Z", "+00:00")) <= now
+
+
+def attach_missing_refill(row: SettleOutboxRow, outbox: SpannerSettleOutbox, surface: str) -> bool:
+    """Before an async-v1 settle is applied where payments are not owned:
+    an intent accepted before it carried its refill work
+    (async_settle_handler.intent) gets that work now, durably, for the
+    payment-owning refill drain. True when the row may be applied; False
+    when the attachment is not confirmed, and the caller leaves the row,
+    unapplied, for a retry."""
+    if (surface not in _DURABLE_REFILL_SURFACES or row.async_version != 1 or row.intent_kind != "settle"
+            or row.auto_refill_workspace_id is not None or not row.workspace_id):
+        return True
+    try:
+        return outbox.attach_auto_refill(
+            row.authorization_id, row.workspace_id, initial_delay_seconds=_ATTACH_DELAY_SECONDS,
+        )
+    except Exception as exc:  # noqa: BLE001 - the row waits for a retry
+        logger.warning(
+            "settle outbox refill attach failed authorization_id=%s error=%s",
+            row.authorization_id, type(exc).__name__,
+        )
+        return False
+
+
+def note_refill_after_apply(row: SettleOutboxRow, outcome: str) -> None:
+    """Right after the apply, before its row is resolved: a resolve that
+    fails leaves the row to a retry, which finds the settle already settled
+    and notes it again (the notes dedupe by authorization). A note that
+    fails is logged; the row goes on to its resolve."""
+    if row.intent_kind != "settle" or outcome not in _REFILL_OUTCOMES:
+        return
+    try:
+        _note_refill(row)
+    except Exception as exc:  # noqa: BLE001 - the row's resolve comes first
+        logger.warning(
+            "settle outbox refill note failed authorization_id=%s error=%s", row.authorization_id, type(exc).__name__,
+        )
+
+
+def _note_refill(row: SettleOutboxRow) -> None:
+    """A credit settle this pass applied gets the auto-refill check its
+    request did not make: the request answered before the booking, or did
+    not finish. In memory, for services/refill_followups, which waits for
+    the authorization's evidence before any check: the row's amount is what
+    was asked, and a leased row resolved here may have lost to a refund or
+    a reap at no charge. Nothing on a surface that owns no payments, where
+    an internal intent carries its own check."""
+    if row.selected_usage_type is None or int(row.actual_cost_micro) <= 0:
+        return
+    if UsageType.coerce(row.selected_usage_type) != UsageType.CREDITS:
+        return
+    from trusted_router.services.refill_followups import FOLLOW_UPS
+
+    if row.workspace_id:
+        FOLLOW_UPS.note(row.workspace_id, row.authorization_id)
+    else:
+        FOLLOW_UPS.note_unplaced(row.authorization_id)
 
 
 def _resolve_row(
@@ -565,12 +761,14 @@ def _resolve_row(
         activity_since_text = _activity_since_text(row.last_error)
         if activity_since_text is not None:
             note = f"{_ACTIVITY_PARK_NOTE} since={activity_since_text}"
-        outbox.park(
+        if not outbox.park(
             row.authorization_id,
             row.intent_kind,
             lease_owner=lease_owner,
             note=note,
-        )
+        ):
+            _log_not_parked(row, "typed row")
+            return
         logger.warning(
             "settle outbox parked typed row authorization_id=%s intent_kind=%s",
             row.authorization_id,
@@ -579,13 +777,15 @@ def _resolve_row(
         return
 
     if outcome == ApplyOutcome.PARK_LEASED_UNDECIDED:
-        outbox.park(
+        if not outbox.park(
             row.authorization_id,
             row.intent_kind,
             lease_owner=lease_owner,
-            retry_after_seconds=_LEASED_UNDECIDED_PARK_SECONDS,
-            note="fast path undecided",
-        )
+            retry_after_seconds=_leased_undecided_park_seconds(row),
+            note=_LEASED_UNDECIDED_PARK_NOTE,
+        ):
+            _log_not_parked(row, "undecided leased intent")
+            return
         logger.warning(
             "settle outbox parked undecided leased intent authorization_id=%s intent_kind=%s",
             row.authorization_id,
@@ -599,13 +799,15 @@ def _resolve_row(
             # burns the drain's budget (each replay re-takes and re-orphans
             # the same locks) and walks the row toward dead in 8 ticks. Park
             # it: status stays 'pending' (hold frozen), attempts unchanged.
-            outbox.park(
+            if not outbox.park(
                 row.authorization_id,
                 row.intent_kind,
                 lease_owner=lease_owner,
                 retry_after_seconds=_DETERMINISTIC_PARK_SECONDS,
                 note=error_note or "apply_frozen_settle error",
-            )
+            ):
+                _log_not_parked(row, "deterministic apply error")
+                return
             logger.warning(
                 "settle outbox parked deterministic apply error authorization_id=%s "
                 "intent_kind=%s error=%s",

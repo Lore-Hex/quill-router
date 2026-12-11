@@ -56,7 +56,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: Lore-Hex/quill-router/.github/actions/setup-terraform@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+      - uses: Lore-Hex/quill-router/.github/actions/setup-terraform@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
 
       - name: Check Terraform formatting
         run: terraform -chdir=infra fmt -check
@@ -81,31 +81,95 @@ jobs:
           path: src
 
       - name: Authenticate to AWS via GitHub OIDC
-        uses: Lore-Hex/quill-router/.github/actions/aws-credentials@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+        uses: Lore-Hex/quill-router/.github/actions/aws-credentials@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
         with:
           role-to-assume: arn:aws:iam::330422590279:role/tr-router-github-deploy
           aws-region: eu-west-3
 
       - name: Authenticate to GCP via WIF
-        uses: Lore-Hex/quill-router/.github/actions/gcp-auth@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+        uses: Lore-Hex/quill-router/.github/actions/gcp-auth@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
         with:
           workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
           service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
 
       - name: Setup gcloud
-        uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+        uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
 
-      - uses: Lore-Hex/quill-router/.github/actions/setup-terraform@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+      - uses: Lore-Hex/quill-router/.github/actions/setup-terraform@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+
+      - name: Initialize static infrastructure
+        run: terraform -chdir=src/infra init
+
+      # After init, before anything that reads or prints a value. The plan
+      # can print the quota contact address (infra/gateway_attestation_quotas.tf):
+      # the secret version that file pins, read while its switch is on, and
+      # the address in every quota preference already in state. Google's
+      # refusal of a preference at apply can quote it too. This registers
+      # each such address as a mask for the rest of the job's log, reading
+      # the same pinned version as the plan, and stops the job if it cannot.
+      # With the switch off and no preference in state it reads no secret
+      # and prints nothing.
+      - name: Mask the quota contact address
+        run: python3 src/infra/tools/mask_quota_contact.py src/infra
 
       - name: Plan static infrastructure
-        run: terraform -chdir=src/infra init && terraform -chdir=src/infra plan -out=tfplan
+        run: terraform -chdir=src/infra plan -out=tfplan
 
       - name: Apply reviewed plan
         shell: bash
+        env:
+          NYTE_404_ONLY: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[nyte-404-only]') }}
+          WEBFONTS_ONLY: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[webfonts-only]') }}
+          STANDBY_WIF_ONLY: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[standby-wif-only]') }}
+          # Read only: the gateway repository's public workflow runs, for the
+          # autoscaler guard below.
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          terraform -chdir=src/infra show -json tfplan | python3 src/scripts/deploy/check_terraform_plan.py
-          terraform -chdir=src/infra apply tfplan
+          # The guards every plan passes before it is applied. Call it only as
+          # a plain command: bash ignores set -e inside a function called as a
+          # condition, so a guard's refusal would no longer stop the apply.
+          guard_plan() {
+            terraform -chdir=src/infra show -json tfplan | python3 src/scripts/deploy/check_terraform_plan.py
+            if [[ "${STANDBY_WIF_ONLY:-false}" == true ]]; then
+              terraform -chdir=src/infra show -json tfplan | python3 src/infra/tools/check_standby_wif_plan.py
+            fi
+            if [[ "$WEBFONTS_ONLY" == true ]]; then
+              terraform -chdir=src/infra show -json tfplan | python3 src/infra/tools/check_webfont_plan.py
+            fi
+            if [[ "$NYTE_404_ONLY" == true ]]; then
+              terraform -chdir=src/infra show -json tfplan | python3 src/infra/tools/check_nyte_404_plan.py
+            fi
+            # No autoscaler change while a GCP gateway rollout runs
+            # (docs/design/gateway-load-balancer.md, step 5). Last, so the read
+            # of the deploy journal is as close to the apply as it can be.
+            terraform -chdir=src/infra show -json tfplan | (cd src && python3 -m scripts.deploy.check_gateway_autoscaler_plan)
+          }
+          # The apply's status and tee's, each on its own: the pipeline's
+          # status alone cannot tell a failed apply from a failed tee, and a
+          # failed tee leaves the log short, perhaps of the very error that
+          # rules a retry out.
+          codes=(0 0)
+          guard_plan
+          terraform -chdir=src/infra apply tfplan 2>&1 | tee "$RUNNER_TEMP/terraform-apply.log" || codes=("${PIPESTATUS[@]}")
+          if (( codes[1] != 0 )); then
+            echo "The apply's output was not kept whole (tee exited ${codes[1]}, the apply ${codes[0]}): no retry." >&2
+            exit 1
+          fi
+          if (( codes[0] != 0 )); then
+            # An alert policy over a log-based metric created in the same
+            # apply is refused with a 404 until the metric reaches Cloud
+            # Monitoring, up to ten minutes later (the apply of #3203). On
+            # that failure alone: wait, plan again (a saved plan is stale once
+            # part of it is applied), guard the new plan and apply it, once.
+            # Any other failure fails the job here, as it always did
+            # (infra/tools/check_metric_propagation_failure.py).
+            python3 src/infra/tools/check_metric_propagation_failure.py < "$RUNNER_TEMP/terraform-apply.log"
+            sleep 600
+            terraform -chdir=src/infra plan -out=tfplan
+            guard_plan
+            terraform -chdir=src/infra apply tfplan
+          fi
 
   release-coordinator:
     if: ${{ github.repository == 'Lore-Hex/quill-router' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.operation != 'terraform' }}
@@ -117,11 +181,11 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Lore-Hex/quill-router/.github/actions/gcp-auth@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+      - uses: Lore-Hex/quill-router/.github/actions/gcp-auth@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
         with:
           workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
           service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
-      - uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+      - uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Inspect or reconcile only the deployment journal
         env:
           GH_TOKEN: ${{ github.token }}

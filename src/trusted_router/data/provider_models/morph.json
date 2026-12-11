@@ -4,6 +4,63 @@
   "price_scale": "microdollars_per_million",
   "models": [
     {
+      "id": "qwen/qwen4-35b-a3b",
+      "upstream_id": "morph-qwen4-35b-a3b",
+      "display_name": "Qwen4 35B A3B",
+      "model_type": "chat",
+      "endpoints": [
+        "chat/completions"
+      ],
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "input_token_price_per_m": 60000,
+      "output_token_price_per_m": 360000,
+      "cached_input_token_price_per_m": 3000,
+      "routable": true
+    },
+    {
+      "display_name": "Amazon Ergo",
+      "title": "Amazon Ergo",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "amazon/ergo",
+      "upstream_id": "morph-ergo",
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "supported_parameters": [
+        "max_tokens",
+        "temperature",
+        "top_p",
+        "top_k",
+        "min_p",
+        "stop",
+        "frequency_penalty",
+        "presence_penalty",
+        "repetition_penalty",
+        "seed",
+        "logprobs",
+        "top_logprobs",
+        "prompt_logprobs",
+        "tools",
+        "tool_choice",
+        "reasoning",
+        "include_reasoning",
+        "reasoning_effort"
+      ],
+      "input_token_price_per_m": 1000000,
+      "output_token_price_per_m": 3000000,
+      "cached_input_token_price_per_m": 30000
+    },
+    {
       "display_name": "morph-dsv4flash",
       "title": "morph-dsv4flash",
       "model_type": "chat",
@@ -186,6 +243,6 @@
       "cached_input_token_price_per_m": 8000
     }
   ],
-  "generated_at": "2026-11-16T09:21:39Z",
-  "model_count": 9
+  "generated_at": "2026-12-11T01:29:23Z",
+  "model_count": 11
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -205,6 +206,7 @@ func (h *decideEdge) send(t *testing.T, c authorizeCase) *httptest.ResponseRecor
 	h.edge.ServeHTTP(rec, request(c, context.Background()))
 	h.edge.decider.refunds.Wait()
 	h.edge.decider.mixPending.Wait()
+	h.edge.decider.choices.pending.Wait()
 	return rec
 }
 
@@ -319,6 +321,9 @@ func TestEveryGoldenCaseThroughTheDecidePath(t *testing.T) {
 		reached := py.hits.Load() - hits
 		asked, refunds, live := h.admitter.seen()
 		counts := h.edge.DecideCounts()
+		if got := strings.Count(h.logs.all(), "gateway.provider_choice "); got != int(counts.Answered) {
+			t.Errorf("%s: %d provider-choice observations for %d edge answers", c.Name, got, counts.Answered)
+		}
 		_, evaluatorPassed := evaluatorPasses[c.Name]
 		switch {
 		case c.Expect.Outcome == "answer" && !evaluatorPassed:
@@ -399,7 +404,8 @@ func TestEveryGoldenCaseThroughTheDecidePath(t *testing.T) {
 			}
 			if strings.HasPrefix(reason, "insert.") {
 				if len(refunds) != 1 || refunds[0].Envelope != c.Admitted.Envelope ||
-					string(refunds[0].Money) != `{"charge":0,"estimate":0}` || !live[0] || counts.Refunded != 1 {
+					string(refunds[0].Money) != fmt.Sprintf(`{"boot":%q,"charge":0,"estimate":0}`,
+						base64.StdEncoding.EncodeToString([]byte(c.Boot.Kid))) || !live[0] || counts.Refunded != 1 {
 					t.Errorf("%s: refunds %+v (live %v)", c.Name, refunds, live)
 				}
 				refunded++
@@ -419,7 +425,7 @@ func TestEveryGoldenCaseThroughTheDecidePath(t *testing.T) {
 	// pass as stream.hold. With fastpath_stream_ceiling (streams section
 	// 12.4, PR 4) the same two are answered with their ceilings, and one at
 	// the bound and one request that does not stream with none.
-	if answered != 195+31 || streams != 31 || ceilings != 2 || affinity != 18 || unavailable != 3+1 || refunded != 7+1 {
+	if answered != 203+31 || streams != 31 || ceilings != 2 || affinity != 18 || unavailable != 3+1 || refunded != 7+1 {
 		t.Fatalf("answered %d (%d streams, %d with a ceiling, %d with a cache affinity key), unavailable %d, refunded %d: "+
 			"not the goldens' counts", answered, streams, ceilings, affinity, unavailable, refunded)
 	}
@@ -544,12 +550,13 @@ type orderedShadowCache struct {
 	KeyCache
 	allow <-chan struct{}
 	read  chan struct{}
+	once  sync.Once
 }
 
 func (c *orderedShadowCache) Lookup(hash string, at time.Time) gwstate.Read {
 	<-c.allow
 	r := c.KeyCache.Lookup(hash, at)
-	close(c.read)
+	c.once.Do(func() { close(c.read) })
 	return r
 }
 
@@ -789,39 +796,697 @@ func TestAnEnclaveThatHangsUpDoesNotCancelTheAdmitOrTheInsert(t *testing.T) {
 // TestAPassThatPythonRefusesEvictsTheKey (decision 2): a request the decide
 // path passed after it read the key (the owner busy) that Python answers
 // 401, 402, 403 or its pause 503 evicts the lookup hash and its workspace;
-// Python's other 503s and its 409 evict nothing; and the enclave gets
-// Python's bytes whole, the ones read to tell a pause apart included.
+// Python's 402 for the key's own lifetime limit (key_limit_exceeded) evicts
+// the key alone, its workspace's other keys and credit entry kept; a 402
+// whose type is not read (an encoded body, or one past the bytes read) is
+// taken for a credit refusal and evicts both; Python's other 503s and its
+// 409 evict nothing; and the enclave gets Python's bytes whole, the ones read
+// to tell a pause or a cap apart included, under Python's Content-Length or
+// chunked as Python sent them. The bound is exact, with a declared length
+// (a body declaring more is not read at all) or chunked: a cap refusal or a
+// pause of maxRefusalHead bytes is read, one a byte longer is not, and
+// neither is a whole one followed by anything.
 func TestAPassThatPythonRefusesEvictsTheKey(t *testing.T) {
+	pause := errorBody(503, "workspace_paused", pauseMessage)
+	capped := errorBody(402, capRefusal, "API key spend limit exceeded")
+	// The same refusal with its type after more than the bytes read.
+	padded := append([]byte(`{"pad":"`+strings.Repeat("x", 5<<10)+`",`), errorBody(402, capRefusal, "x")[1:]...)
+	atBound := capBodyOf(t, maxRefusalHead)
+	const none, all, key = "", "all", "key"
+	for _, tc := range []struct {
+		name    string
+		status  int
+		body    []byte
+		headers []string
+		evicts  string
+	}{
+		{"401", 401, errorBody(401, "invalid_api_key", "Invalid API key"), nil, all},
+		{"402", 402, errorBody(402, "payment_required", "x"), nil, all},
+		{"402 credit", 402, errorBody(402, creditRefusal, "Insufficient credits"), nil, all},
+		{"402 the key's cap", 402, capped, nil, key},
+		{"402 the key's cap, encoded", 402, capped, []string{"Content-Encoding", "identity"}, all},
+		{"402 the key's cap past the bytes read", 402, padded, nil, all},
+		{"402 the key's cap at the bound", 402, atBound, nil, key},
+		{"402 the key's cap a byte past the bound", 402, capBodyOf(t, maxRefusalHead+1), nil, all},
+		{"402 the key's cap at the bound, then more", 402, append(slices.Clone(atBound), 'x'), nil, all},
+		{"503 pause at the bound", 503, pauseBodyOf(t, maxRefusalHead), nil, all},
+		{"503 pause a byte past the bound", 503, pauseBodyOf(t, maxRefusalHead+1), nil, none},
+		{"403", 403, errorBody(403, "forbidden", "x"), nil, all},
+		{"503 pause", 503, pause, nil, all},
+		{"503", 503, errorBody(503, "service_unavailable", unavailableMessage), nil, none},
+		{"409", 409, errorBody(409, "conflict", "x"), nil, none},
+	} {
+		for _, chunked := range []bool{false, true} {
+			name := tc.name
+			if chunked {
+				name += ", chunked"
+			}
+			h, c := baseDecide(t)
+			h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
+				return frontdoor.Authorized{Status: frontdoor.Busy}
+			}
+			length := strconv.Itoa(len(tc.body))
+			if chunked {
+				length = ""
+			}
+			respond := func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "application/json")
+				for i := 0; i+1 < len(tc.headers); i += 2 {
+					w.Header().Set(tc.headers[i], tc.headers[i+1])
+				}
+				if !chunked {
+					w.Header().Set("Content-Length", length)
+				}
+				w.WriteHeader(tc.status)
+				if chunked {
+					w.(http.Flusher).Flush()
+				}
+				_, _ = w.Write(tc.body)
+			}
+			h.python.respond.Store(&respond)
+			rec := h.send(t, c)
+			h.cache.mu.Lock()
+			evicted, keys, workspaces := slices.Clone(h.cache.evicted), slices.Clone(h.cache.keys),
+				slices.Clone(h.cache.workspaces)
+			h.cache.mu.Unlock()
+			if rec.Code != tc.status || !bytes.Equal(rec.Body.Bytes(), tc.body) ||
+				rec.Header().Get("Content-Length") != length {
+				t.Errorf("%s: the enclave got %d, Content-Length %q, %s", name, rec.Code,
+					rec.Header().Get("Content-Length"), rec.Body.Bytes())
+			}
+			evictedAs(t, name, tc.evicts, c, evicted, keys, workspaces)
+		}
+	}
+}
+
+// evictedAs checks what a request's refusal evicted: "all" its lookup hash
+// with its workspace, "key" its lookup hash alone, "" nothing.
+func evictedAs(t *testing.T, name, evicts string, c authorizeCase, evicted, keys, workspaces []string) {
+	t.Helper()
+	var want bool
+	switch evicts {
+	case "all":
+		want = slices.Equal(evicted, []string{c.Facts.Key.LookupHash}) &&
+			slices.Equal(workspaces, []string{c.Facts.Key.WorkspaceID}) && len(keys) == 0
+	case "key":
+		want = slices.Equal(keys, []string{c.Facts.Key.LookupHash}) && len(evicted)+len(workspaces) == 0
+	default:
+		want = len(evicted)+len(keys)+len(workspaces) == 0
+	}
+	if !want {
+		t.Errorf("%s: evicted %v with the workspace, %v alone, workspaces %v; want %q", name, evicted, keys,
+			workspaces, evicts)
+	}
+}
+
+// capBodyOf is Python's cap refusal at exactly n bytes, its message padded.
+func capBodyOf(t *testing.T, n int) []byte {
+	t.Helper()
+	return errorBodyOf(t, http.StatusPaymentRequired, capRefusal, n)
+}
+
+// pauseBodyOf is Python's pause 503 at exactly n bytes, its type padded so
+// its message stays the pause's.
+func pauseBodyOf(t *testing.T, n int) []byte {
+	t.Helper()
+	pad := n - len(errorBody(503, "workspace_paused", pauseMessage)) - len(`,"pad":""`)
+	b, _ := json.Marshal(map[string]any{"error": map[string]any{"code": 503, "message": pauseMessage,
+		"type": "workspace_paused", "source": "router", "pad": strings.Repeat("x", pad)}})
+	if len(b) != n {
+		t.Fatalf("a pause of %d bytes, not %d", len(b), n)
+	}
+	return b
+}
+
+func errorBodyOf(t *testing.T, status int, kind string, n int) []byte {
+	t.Helper()
+	b := errorBody(status, kind, strings.Repeat("x", n-len(errorBody(status, kind, ""))))
+	if len(b) != n {
+		t.Fatalf("a refusal of %d bytes, not %d", len(b), n)
+	}
+	return b
+}
+
+// cutBody is a body that gives left bytes, then fails once with err, and
+// then answers io.EOF: a failure that does not repeat.
+type cutBody struct {
+	io.ReadCloser
+	left   int
+	err    error
+	failed bool
+}
+
+func (b *cutBody) Read(p []byte) (int, error) {
+	if b.left == 0 {
+		if !b.failed {
+			b.failed = true
+			return 0, b.err
+		}
+		return 0, io.EOF
+	}
+	p = p[:min(len(p), b.left)]
+	n, err := b.ReadCloser.Read(p)
+	b.left -= n
+	return n, err
+}
+
+// cutTransport cuts an authorize's answer short after keep bytes (cutBody),
+// with no length declared, so the edge passes it on chunked.
+type cutTransport struct {
+	base http.RoundTripper
+	keep int
+	err  error
+}
+
+func (c cutTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := c.base.RoundTrip(r)
+	if err != nil || !authorizeRoutes[r.URL.Path] {
+		return resp, err
+	}
+	resp.Body = &cutBody{ReadCloser: resp.Body, left: c.keep, err: c.err}
+	resp.ContentLength = -1
+	resp.Header.Del("Content-Length")
+	return resp, nil
+}
+
+// TestARefusalCutShortIsNotPassedOnWhole: a 402 or a 503 whose body fails
+// before its end is not read (a 402 evicts the key with its workspace, a
+// 503 nothing), and the failure passes on as it came, even from a body that
+// would answer io.EOF to the next read: the proxy breaks the answer off, and
+// the enclave never gets the bytes before the failure as a whole answer.
+func TestARefusalCutShortIsNotPassedOnWhole(t *testing.T) {
+	cut := errors.New("the answer was cut short")
+	capped := errorBody(402, capRefusal, "API key spend limit exceeded")
 	pause := errorBody(503, "workspace_paused", pauseMessage)
 	for _, tc := range []struct {
 		status int
 		body   []byte
 		evicts bool
-	}{
-		{401, errorBody(401, "invalid_api_key", "Invalid API key"), true},
-		{402, errorBody(402, "payment_required", "x"), true},
-		{403, errorBody(403, "forbidden", "x"), true},
-		{503, pause, true},
-		{503, errorBody(503, "service_unavailable", unavailableMessage), false},
-		{409, errorBody(409, "conflict", "x"), false},
-	} {
+	}{{402, capped, true}, {503, pause, false}} {
+		keep := len(tc.body) / 2
+		resp := &http.Response{StatusCode: tc.status, ContentLength: -1, Header: http.Header{},
+			Body: &cutBody{ReadCloser: io.NopCloser(bytes.NewReader(tc.body)), left: keep, err: cut}}
+		want := evictNone
+		if tc.evicts {
+			want = evictAll
+		}
+		scope := readAnswerScope(resp, nil)
+		if got, err := io.ReadAll(resp.Body); !errors.Is(err, cut) || !bytes.Equal(got, tc.body[:keep]) {
+			t.Errorf("%d cut short: the body passed on gave %q, %v; want its first %d bytes, then the failure",
+				tc.status, got, err, keep)
+		}
+		if got := scope.result(); got != want {
+			t.Errorf("%d cut short: scope %d, want %d", tc.status, got, want)
+		}
+
 		h, c := baseDecide(t)
 		h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
 			return frontdoor.Authorized{Status: frontdoor.Busy}
 		}
 		answer := answerWith(tc.status, tc.body)
 		h.python.respond.Store(&answer)
-		rec := h.send(t, c)
-		h.cache.mu.Lock()
-		evicted, workspaces := slices.Clone(h.cache.evicted), slices.Clone(h.cache.workspaces)
-		h.cache.mu.Unlock()
-		if rec.Code != tc.status || !bytes.Equal(rec.Body.Bytes(), tc.body) {
-			t.Errorf("%d: the enclave got %d %s", tc.status, rec.Code, rec.Body.Bytes())
+		h.edge.proxy.Transport = cutTransport{base: h.edge.proxy.Transport, keep: keep, err: cut}
+		server := httptest.NewServer(h.edge)
+		req, err := http.NewRequest(http.MethodPost, server.URL+c.Request.Path, bytes.NewReader(c.body()))
+		if err != nil {
+			t.Fatal(err)
 		}
-		want := tc.evicts && slices.Equal(evicted, []string{c.Facts.Key.LookupHash}) &&
-			slices.Equal(workspaces, []string{c.Facts.Key.WorkspaceID})
-		if tc.evicts != want || (!tc.evicts && len(evicted)+len(workspaces) != 0) {
-			t.Errorf("%d %s: evicted %v %v", tc.status, tc.body, evicted, workspaces)
+		req.Header = c.header()
+		got, readErr := func() ([]byte, error) {
+			r, err := server.Client().Do(req)
+			if err != nil {
+				return nil, err
+			}
+			defer func() { _ = r.Body.Close() }()
+			if r.StatusCode != tc.status {
+				t.Errorf("%d cut short: the enclave got %d", tc.status, r.StatusCode)
+			}
+			return io.ReadAll(r.Body)
+		}()
+		server.Close()
+		h.edge.decider.refunds.Wait()
+		h.edge.decider.mixPending.Wait()
+		if readErr == nil || !bytes.Equal(got, tc.body[:keep]) {
+			t.Errorf("%d cut short: the enclave read %q, %v; want the answer broken off after %d bytes",
+				tc.status, got, readErr, keep)
+		}
+		h.cache.mu.Lock()
+		evicted, keys, workspaces := slices.Clone(h.cache.evicted), slices.Clone(h.cache.keys),
+			slices.Clone(h.cache.workspaces)
+		h.cache.mu.Unlock()
+		evicts := ""
+		if tc.evicts {
+			evicts = "all"
+		}
+		evictedAs(t, fmt.Sprintf("%d cut short", tc.status), evicts, c, evicted, keys, workspaces)
+	}
+}
+
+// TestAnAnswerPassesOnAsItComes: reading what Python's answer says the
+// cache holds stale holds nothing back. A 402 or a 503 whose body Python
+// sends in two parts, the second only once the enclave has the first,
+// reaches the enclave as it comes: its status, its headers and its first
+// bytes before Python has finished, with a declared length or chunked, with
+// the decide path on or with the decide shadow alone. Nothing is evicted
+// before the body ends, and once it has, the eviction is the one the whole
+// body calls for.
+func TestAnAnswerPassesOnAsItComes(t *testing.T) {
+	capped := errorBody(402, capRefusal, "API key spend limit exceeded")
+	pause := errorBody(503, "workspace_paused", pauseMessage)
+	for _, tc := range []struct {
+		name     string
+		shadow   bool // the decide shadow alone, not the decide path
+		status   int
+		body     []byte
+		declared bool
+		evicts   string
+	}{
+		{"the decide path, a cap 402 of a declared length", false, 402, capped, true, "key"},
+		{"the decide path, a cap 402 chunked", false, 402, capped, false, "key"},
+		{"the decide path, a pause 503 of a declared length", false, 503, pause, true, "all"},
+		{"the decide path, a pause 503 chunked", false, 503, pause, false, "all"},
+		{"the shadow alone, a cap 402 of a declared length", true, 402, capped, true, "key"},
+		{"the shadow alone, a pause 503 chunked", true, 503, pause, false, "all"},
+	} {
+		f := authorizeGoldens(t)
+		c := authorizeCaseNamed(t, "answer:app_categories_empty")
+		var edge *Edge
+		var python *fakePython
+		var cache *recordingCache
+		var settle func()
+		if tc.shadow {
+			h := newFullEdge(t, f, c, nil, nil)
+			edge, python, cache, settle = h.edge, h.python, h.cache, h.edge.WaitDecideShadow
+		} else {
+			h := newDecideEdge(t, f, c, nil)
+			h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
+				return frontdoor.Authorized{Status: frontdoor.Busy}
+			}
+			edge, python, cache = h.edge, h.python, h.cache
+			settle = func() {
+				h.edge.decider.refunds.Wait()
+				h.edge.decider.mixPending.Wait()
+			}
+		}
+		half := len(tc.body) / 2
+		release := make(chan struct{})
+		var once sync.Once
+		let := func() { once.Do(func() { close(release) }) }
+		t.Cleanup(let)
+		respond := func(w http.ResponseWriter) {
+			w.Header().Set("Content-Type", "application/json")
+			if tc.declared {
+				w.Header().Set("Content-Length", strconv.Itoa(len(tc.body)))
+			}
+			w.WriteHeader(tc.status)
+			_, _ = w.Write(tc.body[:half])
+			w.(http.Flusher).Flush()
+			<-release
+			_, _ = w.Write(tc.body[half:])
+		}
+		python.respond.Store(&respond)
+		server := httptest.NewServer(edge)
+		req, err := http.NewRequest(http.MethodPost, server.URL+c.Request.Path, bytes.NewReader(c.body()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header = c.header()
+		type part struct {
+			status int
+			b      []byte
+			err    error
+		}
+		first, rest := make(chan part, 1), make(chan part, 1)
+		go func() {
+			r, err := server.Client().Do(req)
+			if err != nil {
+				first <- part{err: err}
+				rest <- part{err: err}
+				return
+			}
+			defer func() { _ = r.Body.Close() }()
+			b := make([]byte, half)
+			_, err = io.ReadFull(r.Body, b)
+			first <- part{status: r.StatusCode, b: b, err: err}
+			b, err = io.ReadAll(r.Body)
+			rest <- part{b: b, err: err}
+		}()
+		select {
+		case p := <-first:
+			if p.err != nil || p.status != tc.status || !bytes.Equal(p.b, tc.body[:half]) {
+				t.Errorf("%s: before Python finished, the enclave got %d %q, %v", tc.name, p.status, p.b, p.err)
+			}
+			cache.mu.Lock()
+			early := len(cache.evicted) + len(cache.keys) + len(cache.workspaces)
+			cache.mu.Unlock()
+			if early != 0 {
+				t.Errorf("%s: evicted before the body ended", tc.name)
+			}
+		case <-time.After(10 * time.Second):
+			t.Errorf("%s: the enclave had no status or first bytes before Python finished", tc.name)
+		}
+		let()
+		p := <-rest
+		server.Close()
+		settle()
+		if p.err != nil || !bytes.Equal(p.b, tc.body[half:]) {
+			t.Errorf("%s: the rest of the answer came as %q, %v", tc.name, p.b, p.err)
+		}
+		cache.mu.Lock()
+		evicted, keys, workspaces := slices.Clone(cache.evicted), slices.Clone(cache.keys),
+			slices.Clone(cache.workspaces)
+		cache.mu.Unlock()
+		evictedAs(t, tc.name, tc.evicts, c, evicted, keys, workspaces)
+	}
+}
+
+// TestAnAnswersTrailersPassAsPythonSentThem: reading a refusal's body
+// takes nothing ahead of the proxy, so a trailer Python sends without
+// announcing it (a chunked 402 or 503 of a few bytes) reaches the enclave
+// unannounced, as a trailer, and no Trailer header appears that Python did
+// not send; the eviction is the one the body calls for.
+func TestAnAnswersTrailersPassAsPythonSentThem(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   []byte
+		evicts string
+	}{
+		{402, errorBody(402, capRefusal, "API key spend limit exceeded"), "key"},
+		{503, errorBody(503, "workspace_paused", pauseMessage), "all"},
+	} {
+		h, c := baseDecide(t)
+		h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
+			return frontdoor.Authorized{Status: frontdoor.Busy}
+		}
+		respond := func(w http.ResponseWriter) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(tc.status)
+			w.(http.Flusher).Flush()
+			_, _ = w.Write(tc.body)
+			w.Header().Set(http.TrailerPrefix+"X-Late", "after")
+		}
+		h.python.respond.Store(&respond)
+		rec := h.send(t, c)
+		got := rec.Result()
+		if rec.Code != tc.status || !bytes.Equal(rec.Body.Bytes(), tc.body) || got.Header.Get("Trailer") != "" ||
+			got.Trailer.Get("X-Late") != "after" {
+			t.Errorf("%d: the enclave got %d, Trailer header %q, trailers %v, %s", tc.status, rec.Code,
+				got.Header.Get("Trailer"), got.Trailer, rec.Body.Bytes())
+		}
+		h.cache.mu.Lock()
+		evicted, keys, workspaces := slices.Clone(h.cache.evicted), slices.Clone(h.cache.keys),
+			slices.Clone(h.cache.workspaces)
+		h.cache.mu.Unlock()
+		evictedAs(t, fmt.Sprintf("%d with a trailer", tc.status), tc.evicts, c, evicted, keys, workspaces)
+	}
+}
+
+// TestAChunkedRefusalPastTheBoundIsSettledAtOnce: a chunked 402 is known
+// not to be read as soon as maxRefusalHead+1 of its bytes have passed, as
+// one declaring more is at once: the decide path evicts the key with its
+// workspace before the enclave has those bytes, while Python has yet to send
+// the rest, and nothing more is evicted when the body ends.
+func TestAChunkedRefusalPastTheBoundIsSettledAtOnce(t *testing.T) {
+	body := capBodyOf(t, 2*maxRefusalHead)
+	var told []evictScope
+	resp := &http.Response{StatusCode: 402, ContentLength: -1, Header: http.Header{},
+		Body: io.NopCloser(bytes.NewReader(body))}
+	s := readAnswerScope(resp, func(scope evictScope) { told = append(told, scope) })
+	if _, err := io.ReadFull(resp.Body, make([]byte, maxRefusalHead)); err != nil || len(told) != 0 ||
+		s.result() != evictNone {
+		t.Errorf("at the bound: %v, scope %d, told %v; want nothing known yet", err, s.result(), told)
+	}
+	if _, err := io.ReadFull(resp.Body, make([]byte, 1)); err != nil || !slices.Equal(told, []evictScope{evictAll}) ||
+		s.result() != evictAll {
+		t.Errorf("a byte past the bound: %v, scope %d, told %v; want the key and its workspace, at once",
+			err, s.result(), told)
+	}
+	if _, err := io.ReadAll(resp.Body); err != nil || len(told) != 1 {
+		t.Errorf("to its end: %v, told %v", err, told)
+	}
+
+	h, c := baseDecide(t)
+	h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
+		return frontdoor.Authorized{Status: frontdoor.Busy}
+	}
+	release := make(chan struct{})
+	var once sync.Once
+	let := func() { once.Do(func() { close(release) }) }
+	past := maxRefusalHead + 1
+	respond := func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(402)
+		w.(http.Flusher).Flush()
+		_, _ = w.Write(body[:past])
+		w.(http.Flusher).Flush()
+		<-release
+		_, _ = w.Write(body[past:])
+	}
+	h.python.respond.Store(&respond)
+	server := httptest.NewServer(h.edge)
+	// Deferred after the close, so on any early return Python is let go
+	// first and the close does not wait on a handler held at release.
+	defer server.Close()
+	defer let()
+	req, err := http.NewRequest(http.MethodPost, server.URL+c.Request.Path, bytes.NewReader(c.body()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header = c.header()
+	type part struct {
+		b   []byte
+		err error
+	}
+	first, rest := make(chan part, 1), make(chan part, 1)
+	go func() {
+		r, err := server.Client().Do(req)
+		if err != nil {
+			first <- part{err: err}
+			rest <- part{err: err}
+			return
+		}
+		defer func() { _ = r.Body.Close() }()
+		b := make([]byte, past)
+		_, err = io.ReadFull(r.Body, b)
+		first <- part{b: b, err: err}
+		b, err = io.ReadAll(r.Body)
+		rest <- part{b: b, err: err}
+	}()
+	select {
+	case p := <-first:
+		h.cache.mu.Lock()
+		evicted, keys, workspaces := slices.Clone(h.cache.evicted), slices.Clone(h.cache.keys),
+			slices.Clone(h.cache.workspaces)
+		h.cache.mu.Unlock()
+		if p.err != nil || !bytes.Equal(p.b, body[:past]) {
+			t.Errorf("the enclave's first %d bytes: %d bytes, %v; want Python's", past, len(p.b), p.err)
+		}
+		evictedAs(t, "a chunked 402 past the bound, before its end", "all", c, evicted, keys, workspaces)
+	case <-time.After(10 * time.Second):
+		t.Error("the enclave did not have the first bytes before Python finished")
+	}
+	let()
+	if p := <-rest; p.err != nil || !bytes.Equal(p.b, body[past:]) {
+		t.Errorf("the rest of the answer came as %d bytes, %v; want %d bytes", len(p.b), p.err, len(body)-past)
+	}
+	// The server's close waits for the handler, so the decide path's
+	// hand-off (it adds to mixPending) happens before the waits below.
+	server.Close()
+	h.edge.decider.refunds.Wait()
+	h.edge.decider.mixPending.Wait()
+	h.cache.mu.Lock()
+	evicted, keys, workspaces := slices.Clone(h.cache.evicted), slices.Clone(h.cache.keys),
+		slices.Clone(h.cache.workspaces)
+	h.cache.mu.Unlock()
+	evictedAs(t, "a chunked 402 past the bound, after its end", "all", c, evicted, keys, workspaces)
+}
+
+// closingBody gives its bytes, then holds a read until it is closed: that
+// read then answers io.EOF, as a body whose close cuts a read short might,
+// and Close returns only once the read it cut short has returned to its
+// caller (returned).
+type closingBody struct {
+	r        io.Reader
+	closed   chan struct{}
+	returned chan struct{}
+}
+
+func (b *closingBody) Read(p []byte) (int, error) {
+	if n, _ := b.r.Read(p); n > 0 {
+		return n, nil
+	}
+	<-b.closed
+	return 0, io.EOF
+}
+
+func (b *closingBody) Close() error {
+	close(b.closed)
+	<-b.returned
+	return nil
+}
+
+// TestAScopeClosedDuringAReadIsNotReadWhole: a chunked 402 whose bytes so
+// far are a whole cap refusal, closed while a read of what follows is held:
+// the close ends the scope first, as not read (the key and its workspace),
+// so the io.EOF the cut-short read then answers cannot make the body whole
+// and the key alone. The read and the close run on two goroutines.
+func TestAScopeClosedDuringAReadIsNotReadWhole(t *testing.T) {
+	capped := errorBody(402, capRefusal, "API key spend limit exceeded")
+	body := &closingBody{r: bytes.NewReader(capped), closed: make(chan struct{}), returned: make(chan struct{})}
+	resp := &http.Response{StatusCode: 402, ContentLength: -1, Header: http.Header{}, Body: body}
+	var mu sync.Mutex
+	var told []evictScope
+	s := readAnswerScope(resp, func(scope evictScope) {
+		mu.Lock()
+		defer mu.Unlock()
+		told = append(told, scope)
+	})
+	if n, err := resp.Body.Read(make([]byte, 2*len(capped))); n != len(capped) || err != nil {
+		t.Fatalf("the refusal's bytes: %d, %v", n, err)
+	}
+	read := make(chan error, 1)
+	go func() {
+		defer close(body.returned)
+		_, err := resp.Body.Read(make([]byte, 16))
+		read <- err
+	}()
+	if err := resp.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-read; err != io.EOF {
+		t.Errorf("the cut-short read answered %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if s.result() != evictAll || !slices.Equal(told, []evictScope{evictAll}) {
+		t.Errorf("scope %d, told %v; want the key and its workspace, once", s.result(), told)
+	}
+}
+
+// TestARefusalThatFailsAfterItsBytesIsNotReadWhole: a chunked 402 whose
+// bytes are a whole cap refusal, and a chunked 503 whose bytes are Python's
+// pause, each failing where it should end: a body that failed is not read,
+// however whole its bytes look, so the 402 evicts the key with its
+// workspace and the 503 nothing.
+func TestARefusalThatFailsAfterItsBytesIsNotReadWhole(t *testing.T) {
+	cut := errors.New("the answer was cut short")
+	for _, tc := range []struct {
+		status int
+		body   []byte
+		want   evictScope
+	}{
+		{402, errorBody(402, capRefusal, "API key spend limit exceeded"), evictAll},
+		{503, errorBody(503, "workspace_paused", pauseMessage), evictNone},
+	} {
+		resp := &http.Response{StatusCode: tc.status, ContentLength: -1, Header: http.Header{},
+			Body: &cutBody{ReadCloser: io.NopCloser(bytes.NewReader(tc.body)), left: len(tc.body), err: cut}}
+		var told []evictScope
+		s := readAnswerScope(resp, func(scope evictScope) { told = append(told, scope) })
+		if got, err := io.ReadAll(resp.Body); !errors.Is(err, cut) || !bytes.Equal(got, tc.body) {
+			t.Errorf("%d failing after its bytes: the body passed on gave %q, %v; want its bytes, then the failure",
+				tc.status, got, err)
+		}
+		if s.result() != tc.want || !slices.Equal(told, []evictScope{tc.want}) {
+			t.Errorf("%d failing after its bytes: scope %d, told %v; want %d, once", tc.status, s.result(), told, tc.want)
+		}
+	}
+}
+
+// TestAnAnswerScopeReadsOnlyWhatItMust: a status that says what is stale
+// alone (401, 403, 409, 200), and a 402 or a 503 whose body is not to be read
+// (encoded, declaring more than maxRefusalHead bytes, or absent: nil or
+// http.NoBody), is known at once, its body left as it is; any other 402 or
+// 503 is watched as it passes, and
+// known when its body ends: with a declared length, in the read that brings
+// its last bytes, before they are passed on; closed before its end, as not
+// read. The edge reads an answer for the decide shadow alone only while the
+// shadow follows the request, not for a job it has given up.
+func TestAnAnswerScopeReadsOnlyWhatItMust(t *testing.T) {
+	for _, tc := range []struct {
+		status   int
+		length   int64
+		encoding string
+		watched  bool
+		want     evictScope
+	}{
+		{401, 10, "", false, evictAll},
+		{403, -1, "", false, evictAll},
+		{409, 10, "", false, evictNone},
+		{200, -1, "", false, evictNone},
+		{402, maxRefusalHead + 1, "", false, evictAll},
+		{503, maxRefusalHead + 1, "", false, evictNone},
+		{402, 10, "gzip", false, evictAll},
+		{503, 10, "identity", false, evictNone},
+		{402, maxRefusalHead, "", true, evictNone},
+		{402, -1, "", true, evictNone},
+		{503, 10, "", true, evictNone},
+	} {
+		body := io.NopCloser(strings.NewReader("x"))
+		resp := &http.Response{StatusCode: tc.status, ContentLength: tc.length, Header: http.Header{}, Body: body}
+		if tc.encoding != "" {
+			resp.Header.Set("Content-Encoding", tc.encoding)
+		}
+		var told []evictScope
+		s := readAnswerScope(resp, func(scope evictScope) { told = append(told, scope) })
+		if watched := resp.Body != body; watched != tc.watched || s.result() != tc.want ||
+			(len(told) == 1) == tc.watched {
+			t.Errorf("%d of %d bytes, encoding %q: watched %v, scope %d, told %v; want watched %v, scope %d",
+				tc.status, tc.length, tc.encoding, watched, s.result(), told, tc.watched, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		status int
+		body   io.ReadCloser
+		want   evictScope
+	}{
+		{402, nil, evictAll},
+		{503, nil, evictNone},
+		{402, http.NoBody, evictAll},
+		{503, http.NoBody, evictNone},
+	} {
+		resp := &http.Response{StatusCode: tc.status, Header: http.Header{}, Body: tc.body}
+		var told []evictScope
+		s := readAnswerScope(resp, func(scope evictScope) { told = append(told, scope) })
+		if resp.Body != tc.body || s.result() != tc.want || !slices.Equal(told, []evictScope{tc.want}) {
+			t.Errorf("%d with body %v: left as it was %v, scope %d, told %v; want left, scope %d, told once",
+				tc.status, tc.body, resp.Body == tc.body, s.result(), told, tc.want)
+		}
+	}
+
+	capped := errorBody(402, capRefusal, "API key spend limit exceeded")
+	var told []evictScope
+	resp := &http.Response{StatusCode: 402, ContentLength: int64(len(capped)), Header: http.Header{},
+		Body: io.NopCloser(bytes.NewReader(capped))}
+	readAnswerScope(resp, func(scope evictScope) { told = append(told, scope) })
+	if n, err := resp.Body.Read(make([]byte, 2*len(capped))); n != len(capped) || err != nil ||
+		!slices.Equal(told, []evictScope{evictKey}) {
+		t.Errorf("the read that brought a declared body's last bytes (%d, %v) told %v; want the key alone, once",
+			n, err, told)
+	}
+	if _, err := resp.Body.Read(make([]byte, 1)); err != io.EOF || len(told) != 1 {
+		t.Errorf("after its end: %v, told %v", err, told)
+	}
+	told = nil
+	resp = &http.Response{StatusCode: 402, ContentLength: -1, Header: http.Header{},
+		Body: io.NopCloser(bytes.NewReader(capped))}
+	readAnswerScope(resp, func(scope evictScope) { told = append(told, scope) })
+	if _, err := resp.Body.Read(make([]byte, 4)); err != nil || len(told) != 0 {
+		t.Errorf("a body begun: %v, told %v", err, told)
+	}
+	if err := resp.Body.Close(); err != nil || !slices.Equal(told, []evictScope{evictAll}) {
+		t.Errorf("a body closed before its end: %v, told %v; want the key and its workspace", err, told)
+	}
+
+	e := &Edge{}
+	for _, abandoned := range []bool{false, true} {
+		job := &fullJob{abandoned: abandoned}
+		req := httptest.NewRequest(http.MethodPost, "/internal/gateway/authorize", nil)
+		req = req.WithContext(context.WithValue(req.Context(), fullKey{}, job))
+		body := io.NopCloser(bytes.NewReader(capped))
+		resp := &http.Response{StatusCode: 402, ContentLength: -1, Header: http.Header{}, Body: body, Request: req}
+		scope, followed := e.evictionFor(resp)
+		if read := scope != nil || followed != nil || resp.Body != body; read == abandoned {
+			t.Errorf("a job the shadow gave up %v: read %v (scope %v, job %v)", abandoned, read, scope, followed)
 		}
 	}
 }
@@ -1026,6 +1691,42 @@ func TestUnavailableAnswersAreCountedByCodeAndAlerted(t *testing.T) {
 	h.edge.decider.flush()
 	if got := raised.taken(); len(got) != 1 || len(got[AlertUnavailable]) != 1 {
 		t.Fatalf("after a quiet period: %v", got)
+	}
+}
+
+// TestUnavailableAmongAnswersStaysSustained: a period with 200s and an
+// unavailable answer both adds to the run, so a fault that loses some of a
+// busy node's inserts every minute is sustained by the third such period,
+// however many inserts it answers. AlertUnavailable notifies no one
+// (infra/fastpath_alerts.tf, fastpath_alert_kinds_unnotified), so under dense
+// traffic only this rule makes a persistent partial fault page.
+func TestUnavailableAmongAnswersStaysSustained(t *testing.T) {
+	h, c := baseDecide(t)
+	var raised alerts
+	h.edge.decider.cfg.Alert = raised.raise
+	period := func() map[string][]string {
+		for range 3 {
+			h.rows.insert, h.rows.code = func(context.Context) store.InsertOutcome { return store.Inserted }, codes.OK
+			if rec := h.send(t, c); rec.Code != http.StatusOK {
+				t.Fatalf("an insert: %d", rec.Code)
+			}
+		}
+		h.rows.insert, h.rows.code = func(context.Context) store.InsertOutcome { return store.Unknown }, codes.DeadlineExceeded
+		if rec := h.send(t, c); rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("an unknown insert: %d", rec.Code)
+		}
+		h.edge.decider.flush()
+		return raised.taken()
+	}
+	for i := 1; i < SustainedPeriods; i++ {
+		if got := period(); len(got) != 1 || len(got[AlertUnavailable]) != 1 {
+			t.Fatalf("period %d's alerts: %v", i, got)
+		}
+	}
+	got := period()
+	if len(got) != 2 || len(got[AlertUnavailable]) != 1 || len(got[AlertUnavailableSustained]) != 1 ||
+		!strings.Contains(got[AlertUnavailableSustained][0], `in 3 periods with no 200 between them`) {
+		t.Fatalf("the third mixed period's alerts: %v", got)
 	}
 }
 

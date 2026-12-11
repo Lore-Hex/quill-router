@@ -16,9 +16,18 @@
       <span class="signin-logo" aria-hidden="true"><img src="/static/provider-logos/github-mark.png" alt="GitHub" width="18" height="18"></span> Continue with GitHub
     </a>
     {% endif %}
+    {% if wallet_signin_href %}
+    {# This origin serves no wallet endpoint (AWS and Azure): sign in on the canonical site. No data-provider, so the next= rewrite keeps the absolute URL. #}
+    <a class="signin-btn signin-metamask" href="{{ wallet_signin_href }}">
+      <span class="signin-logo" aria-hidden="true"><img src="/static/provider-logos/metamask-fox.svg" alt="MetaMask" width="19" height="18"></span> Continue with MetaMask
+    </a>
+    {% else %}
     <button class="signin-btn signin-metamask" type="button" data-action="metamask-signin">
       <span class="signin-logo" aria-hidden="true"><img src="/static/provider-logos/metamask-fox.svg" alt="MetaMask" width="19" height="18"></span> Continue with MetaMask
     </button>
+    {% endif %}
+    {# Where the Turnstile widget renders when a wallet challenge asks for a human check (dashboard.ts). #}
+    <div id="signinHumanCheck" class="signin-human-check" hidden></div>
     <div id="signinError" class="signup-error" hidden></div>
   </div>
   <p class="signin-switch"><span id="signinSwitchAsk">New to TrustedRouter?</span> <button type="button" class="signin-switch-btn" data-switch-mode="signup">Create an account</button></p>

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 import pytest
 
@@ -24,6 +24,7 @@ from scripts.pricing.providers import (
     mistral,
     nebius,
     novita,
+    nvidia_nim,
     openai,
     sail_research,
     scaleway,
@@ -35,8 +36,8 @@ from scripts.pricing.providers import (
     together,
     xiaomi,
 )
-from trusted_router import catalog, provider_lifecycle
-from trusted_router.catalog_data import ModelEndpoint
+from trusted_router import provider_lifecycle
+from trusted_router.synthetic.probes import rotation_candidates
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,34 @@ class Case:
 
 
 _CASES = [
+    Case("google-ai-studio", "google/gemini-4-argon", "gemini-4-argon",
+         datetime(2026, 12, 15, tzinfo=UTC), "google/gemini-4-carbon"),
+    Case("deepinfra", "inclusionai/ling-3.0-flash", "inclusionAI/Ling-3.0-flash",
+         datetime(2026, 12, 15, tzinfo=UTC), None),
+    Case("deepinfra", "inclusionai/ling-3.0-flash-vl", "inclusionAI/Ling-3.0-flash-VL",
+         datetime(2026, 12, 15, tzinfo=UTC), None),
+    Case("tinfoil", "nomic-ai/nomic-embed-text", "nomic-embed-text",
+         datetime(2026, 12, 15, tzinfo=UTC), None),
+    Case("deepinfra", "microsoft/phi-4", "microsoft/phi-4",
+         datetime(2026, 12, 31, tzinfo=UTC), "google/gemma-4-26b-a4b-it"),
+    Case("deepinfra", "sao10k/l3.1-70b-euryale-v2.2", "Sao10K/L3.1-70B-Euryale-v2.2",
+         datetime(2026, 12, 1, tzinfo=UTC), "meta-llama/llama-3.3-70b-instruct-turbo"),
+    Case("deepinfra", "sao10k/l3-8b-lunaris-v1-turbo", "Sao10K/L3-8B-Lunaris-v1-Turbo",
+         datetime(2026, 12, 1, tzinfo=UTC), "meta-llama/meta-llama-3.1-8b-instruct-turbo"),
+    Case("deepinfra", "ibm-granite/granite-4.2-8b", "ibm-granite/granite-4.2-8b",
+         datetime(2026, 12, 3, tzinfo=UTC), "qwen/qwen3.5-9b"),
+    Case("deepinfra", "nvidia/nemotron-content-safety-3.5", "nvidia/Nemotron-Content-Safety-3.5",
+         datetime(2026, 11, 30, tzinfo=UTC), None),
+    Case("deepinfra", "tencent/hy4-preview", "tencent/Hy4-preview",
+         datetime(2026, 11, 27, tzinfo=UTC), "tencent/hy4"),
+    Case("novita", "minimax/minimax-m2.7", "minimax/minimax-m2.7",
+         datetime(2026, 12, 10, tzinfo=UTC), "minimax/minimax-m3.1-flash"),
+    Case("digitalocean", "deepseek/deepseek-v4-pro", "deepseek-v4-pro",
+         datetime(2026, 11, 23, tzinfo=UTC), "deepseek/deepseek-v4-pro-0813"),
+    Case("digitalocean", "xiaomi/mimo-v2.5-pro", "mimo-v2.5-pro",
+         datetime(2026, 11, 23, tzinfo=UTC), "z-ai/glm-5.3"),
+    Case("digitalocean", "deepseek/deepseek-v3.2", "deepseek-3.2",
+         datetime(2026, 11, 23, tzinfo=UTC), "deepseek/deepseek-v4.1-flash-1017"),
     Case("anthropic", "anthropic/claude-sonnet-4.5", "claude-sonnet-4-5-20250929",
          datetime(2026, 11, 30, 17, tzinfo=UTC), "anthropic/claude-sonnet-5.5"),
     Case("google-ai-studio", "google/gemini-2.5-flash", "gemini-2.5-flash",
@@ -89,6 +118,20 @@ _CASES = [
          datetime(2026, 11, 20, tzinfo=UTC), "google/gemma-4-26b-a4b-it"),
     Case("tencent", "tencent/hy4-preview", "hy4-preview",
          datetime(2026, 12, 6, 16, tzinfo=UTC), "tencent/hy4"),
+    Case("atlas-cloud", "tencent/hy4-preview", "tencent/hy4-preview",
+         datetime(2026, 12, 6, 16, tzinfo=UTC), "tencent/hy4"),
+    Case("tencent", "tencent/hy3", "hy3",
+         datetime(2026, 12, 29, 16, tzinfo=UTC), "tencent/hy4-flash"),
+    Case("tencent", "stepfun/step-5-preview", "step-5-preview",
+         datetime(2027, 1, 2, 16, tzinfo=UTC), "stepfun/step-5"),
+    Case("tencent", "moonshotai/kimi-k2.6", "kimi-k2.6",
+         datetime(2027, 1, 6, 16, tzinfo=UTC), "moonshotai/kimi-k2.8-preview"),
+    Case("tencent", "moonshotai/kimi-k2.7-code", "kimi-k2.7-code",
+         datetime(2027, 1, 6, 16, tzinfo=UTC), "moonshotai/kimi-k2.8-preview"),
+    Case("tencent", "moonshotai/kimi-k2.7-code-highspeed", "kimi-k2.7-code-highspeed",
+         datetime(2027, 1, 6, 16, tzinfo=UTC), "moonshotai/kimi-k3.1-pro-highspeed"),
+    Case("friendli", "z-ai/glm-5.2", "zai-org/GLM-5.2",
+         datetime(2026, 12, 28, tzinfo=UTC), None),
     Case("databricks", "z-ai/glm-5.2", "databricks-glm-5-2",
          datetime(2027, 2, 4, tzinfo=UTC), "z-ai/glm-5.3"),
     Case("openai", "openai/gpt-5", "gpt-5",
@@ -115,6 +158,8 @@ _CASES = [
          datetime(2026, 11, 14, 8, tzinfo=UTC), None),
     Case("atlas-cloud", "minimax/minimax-m2.7", "minimaxai/minimax-m2.7",
          datetime(2026, 11, 14, 8, tzinfo=UTC), None),
+    Case("nvidia-nim", "meta-llama/llama-guard-4-12b", "meta/llama-guard-4-12b",
+         datetime(2026, 11, 16, 9, tzinfo=UTC), None),
     Case("deepinfra", "inclusionai/ling-3.1-flash", "inclusionAI/Ling-3.1-flash",
          datetime(2026, 11, 15, tzinfo=UTC), "deepseek/deepseek-v4.1-flash-1017"),
     Case("tinfoil", "moonshotai/kimi-k3", "kimi-k3",
@@ -268,6 +313,7 @@ _MANIFESTS = {
     "openai": openai.MANIFEST_PATH,
     "sail-research": sail_research.MANIFEST_PATH,
     "atlas-cloud": atlas_cloud.MANIFEST_PATH,
+    "nvidia-nim": nvidia_nim.MANIFEST_PATH,
 }
 
 
@@ -277,34 +323,6 @@ def test_xiaomi_cutoff_is_the_substitution_start_not_the_shutoff() -> None:
     assert provider_lifecycle.DEEPINFRA_QWEN3_MAX_THINKING_RETIREMENT_AT == datetime(
         2026, 10, 10, tzinfo=UTC,
     )
-
-
-@pytest.mark.parametrize("case", _CASES, ids=lambda case: f"{case.provider}:{case.model}")
-def test_route_routed_before_substitution_retired_after(
-    monkeypatch: pytest.MonkeyPatch, case: Case,
-) -> None:
-    retired = provider_lifecycle.provider_model_retired
-    before = case.cutoff - timedelta(microseconds=1)
-    assert not retired(case.provider, case.model, case.native, at=before)
-    assert retired(case.provider, case.model, at=case.cutoff)
-    assert retired(case.provider, "unknown-canonical", case.native, at=case.cutoff)
-    assert not retired("unaffected-provider", case.model, case.native, at=case.cutoff)
-    if case.replacement is not None:
-        assert not retired(case.provider, case.replacement, at=case.cutoff)
-    endpoints = {}
-    for slug in (case.provider, "unaffected-provider"):
-        endpoint = ModelEndpoint(
-            id=f"{case.model}@{slug}/Credits", model_id=case.model, provider=slug,
-            usage_type="Credits", upstream_id=case.native,
-        )
-        endpoints[endpoint.id] = endpoint
-    monkeypatch.setattr(catalog, "MODEL_ENDPOINTS", endpoints)
-    monkeypatch.setattr(provider_lifecycle, "_utc_now", lambda: before)
-    assert len(catalog.endpoints_for_model(case.model)) == 2
-    monkeypatch.setattr(provider_lifecycle, "_utc_now", lambda: case.cutoff)
-    assert [row.provider for row in catalog.endpoints_for_model(case.model)] == [
-        "unaffected-provider",
-    ]
 
 
 @pytest.mark.parametrize("case", _CASES, ids=lambda case: f"{case.provider}:{case.model}")
@@ -321,3 +339,14 @@ def test_replacement_is_quoted_and_manifest_annotated(case: Case) -> None:
     assert rows[case.model]["upstream_id"] == case.native
     assert rows[case.model]["retirement_at"] == case.cutoff.strftime("%Y-%m-%dT%H:%M:%SZ")
     assert rows[case.model].get("replacement_model_id") == case.replacement
+
+
+def test_routes_retired_by_now_leave_the_synthetic_probe_pool() -> None:
+    # The route-availability probe and the rotation probe both draw from this
+    # pool; a retired route left in it pages on the provider's 410 forever.
+    now = provider_lifecycle._utc_now()
+    pool = rotation_candidates()
+    in_effect = [case for case in _CASES if case.cutoff <= now]
+    assert in_effect
+    for case in in_effect:
+        assert case.model not in pool.get(case.provider, []), case

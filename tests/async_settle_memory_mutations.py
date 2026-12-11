@@ -16,8 +16,8 @@ ADMISSION = 'src/trusted_router/services/async_settle.py'
 REFRESH = 'src/trusted_router/services/async_settle_admission_refresh.py'
 MUTATIONS = [
     ('accept-before-eligibility', HANDLER,
-     '            row = intent(value, claims, amount)',
-     '            row = intent(value, claims, amount)\n'
+     '            row = intent(value, claims, amount, refill=settings.service_surface == "internal")',
+     '            row = intent(value, claims, amount, refill=settings.service_surface == "internal")\n'
      '            if memory_mode and memory is not None:\n'
      '                return memory.accept(row)',
      'test_checks_before_acceptance[region]'),
@@ -30,7 +30,7 @@ MUTATIONS = [
      '            self.thread.join(timeout=SHUTDOWN_SECONDS)', '            pass',
      'test_shutdown_flushes_in_order_with_fresh_context'),
     ('drop-transient-error', MEMORY, '            outcome = "retry"', '            outcome = "lost"',
-     'test_transient_retry_or_budget_loss[True]'),
+     'test_transient_retry_or_budget_loss[True-None]'),
     ('spanner-duplicate-read', MEMORY,
      '            if duplicate is not None:\n                return duplicate',
      '            if duplicate is not None:\n'

@@ -1,0 +1,398 @@
+/* /models: type tabs, filter row and model table, built to the catalog design spec. */
+.models-table-explorer{--mt-mono:var(--tr-font-family-mono, ui-monospace, "SF Mono", Menlo, monospace);--mt-sans:var(--tr-font-family-sans, inherit);--mt-ink:var(--nyte-ink, var(--tr-color-text-primary));--mt-ink-2:var(--nyte-ink-2, var(--tr-color-text-tertiary));--mt-rule:var(--nyte-stone, var(--tr-color-line-rule-soft));--mt-box:var(--nyte-white, #fff);--mt-hover:var(--nyte-gray, var(--tr-color-surface-panel-inset));display:flex;flex-direction:column;gap:0}
+.models-sr,.models-dd-legend{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+
+/* Type tabs */
+.models-kind-tabs{display:flex;flex-wrap:wrap;align-items:center;gap:0 28px;border-bottom:1px solid var(--mt-rule);margin-bottom:28px}
+.models-kind-tabs a{all:unset;box-sizing:border-box;cursor:pointer;display:inline-flex;align-items:baseline;min-height:48px;padding-top:14px;font:400 17px/1 var(--mt-sans);color:var(--mt-ink);border-bottom:2px solid transparent;margin-bottom:-1px}
+.models-kind-tabs a:hover{border-bottom-color:var(--mt-rule)}
+.models-kind-tabs a[aria-current="page"]{font-weight:600;border-bottom-color:var(--nyte-purple, var(--tr-color-accent-base))}
+.models-kind-n{margin-left:7px;font:400 13px/1 var(--mt-mono);color:var(--mt-ink-2)}
+.models-kind-tabs a:focus-visible,.models-table th button:focus-visible,.models-routes-toggle:focus-visible,.models-info:focus-visible{outline:1px solid var(--tr-color-focus);outline-offset:3px}
+
+/* The search box lives in the sticky header. With the site's scroll-padding-top the browser treats a focused
+   header field as hidden under the header and scrolls up on every keystroke, so this page clears it and
+   anchor targets keep their own offset instead. */
+html:has(.tbar--catalog){scroll-padding-top:0}
+.models-table-explorer [id]{scroll-margin-top:var(--sticky-header-height,88px)}
+
+/* Filter row */
+.models-filters{display:flex;flex-wrap:wrap;align-items:flex-end;gap:16px}
+.models-filter{position:relative;display:flex;flex-direction:column;gap:10px}
+.models-filter-privacy{flex:0 1 224px}
+.models-filter-origin{flex:0 1 200px}
+.models-filter-sort{flex:0 1 200px}
+.models-select[hidden]{display:none}
+.models-filter-label{font:600 13px/1 var(--mt-mono);letter-spacing:.12em;text-transform:uppercase;color:var(--mt-ink)}
+.models-filter-search{flex:0 1 232px}
+.models-search-box{gap:8px;padding:0 10px 0 12px}
+.models-search-box input{all:unset;flex:1;min-width:0;font:inherit;color:inherit}
+/* One focus outline, on the box: the field inside draws none of its own. */
+.models-table-explorer .models-search-box input:is(:focus,:focus-visible){outline:none;box-shadow:none}
+.models-search-box input::-webkit-search-cancel-button{appearance:none;width:16px;height:16px;margin:0;cursor:pointer;background:var(--mt-ink-2);mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 4l8 8M12 4l-8 8' stroke='black' stroke-width='1.5'/%3E%3C/svg%3E") center/16px no-repeat}
+.models-search-box input::-webkit-search-cancel-button:hover{background:var(--mt-ink)}
+/* The shortcut hint shows only while the box is empty and not in use, and never on touch screens. */
+.models-search-box:focus-within kbd,.models-search-box:has(input:not(:placeholder-shown)) kbd{display:none}
+
+@media (hover:none){.models-search-box kbd{display:none}}
+.models-search-box input::placeholder{color:var(--mt-ink-2)}
+.models-search-box kbd{font:400 11px/1 var(--mt-mono);color:var(--mt-ink-2)}
+.models-search-box:focus-within{outline:none;box-shadow:inset 0 0 0 1px var(--mt-ink)}
+.models-search-box,.models-dd>summary,.models-select{box-sizing:border-box;display:flex;align-items:center;min-height:40px;border:1px solid var(--mt-ink);border-radius:0;background:var(--mt-box);color:var(--mt-ink);font:400 15px/1 var(--mt-sans)}
+.models-dd>summary{cursor:pointer;justify-content:space-between;gap:12px;padding:0 14px;list-style:none}
+.models-dd>summary::-webkit-details-marker{display:none}
+.models-dd>summary::after{content:"";flex:none;width:7px;height:7px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:translateY(-2px) rotate(45deg)}
+.models-dd[open]>summary::after{transform:translateY(2px) rotate(-135deg)}
+.models-select{appearance:none;width:100%;padding:0 36px 0 14px;cursor:pointer;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1.5 1.5 6 6l4.5-4.5' fill='none' stroke='%2314120F' stroke-width='1.5'/%3E%3C/svg%3E");background-position:calc(100% - 13px) 50%;background-size:11px 7px;background-repeat:no-repeat}
+.models-dd>summary:focus-visible,.models-select:focus-visible,.models-open-weights input:focus-visible,.models-dd-option input:focus-visible{outline:1px solid var(--tr-color-focus);outline-offset:2px}
+.models-open-weights{display:inline-flex;align-items:center;gap:10px;min-height:40px;font:400 15px/1 var(--mt-sans);color:var(--mt-ink);cursor:pointer}
+.models-open-weights input{width:18px;height:18px;margin:0;accent-color:var(--mt-ink)}
+
+/* Dropdown panels */
+.models-dd-panel{position:absolute;z-index:20;top:calc(100% + 8px);left:0;width:min(360px,calc(100vw - 32px));box-sizing:border-box;margin:0;padding:6px;border:1px solid var(--mt-ink);background:var(--mt-box)}
+.models-filter-origin .models-dd-panel{width:min(280px,calc(100vw - 32px))}
+.models-filter-sort .models-dd-panel{width:min(240px,calc(100vw - 32px))}
+.models-dd-option:has([data-sort-option]:checked) .models-dd-tag{font-weight:600}
+.models-dd-intro{float:left;width:100%;box-sizing:border-box;padding:8px 10px 8px;font:400 15px/1.4 var(--mt-sans);color:var(--mt-ink-2)}
+.models-dd-intro span{display:inline}
+.models-dd-option{clear:both;display:flex;gap:12px;align-items:flex-start;padding:10px;border-top:1px solid var(--mt-rule);cursor:pointer}
+.models-dd-option:first-of-type{border-top:0}
+.models-dd-check{align-items:center;padding:8px 10px;border-top:0}
+.models-dd-option:hover,.models-dd-option:has(input:checked){background:var(--mt-hover)}
+.models-dd-option input{flex:none;width:18px;height:18px;min-height:0;padding:0;margin:1px 0 0;accent-color:var(--mt-ink)}
+.models-dd-check input{width:18px;height:18px;margin:0}
+.models-dd-text{display:flex;flex-direction:column;align-items:flex-start;gap:5px}
+.models-dd-plain{padding:2px 0;font:600 13px/1.2 var(--mt-mono);letter-spacing:.12em;text-transform:uppercase;color:var(--mt-ink)}
+.models-dd-tag{font:400 15px/1.2 var(--mt-sans);color:var(--mt-ink)}
+.models-dd-use{font:450 15px/1.35 var(--mt-sans);color:var(--mt-ink)}
+.models-dd-detail{display:none}
+
+/* Badges, shared by the table and the privacy dropdown */
+.models-badge{display:inline-block;padding:5px 8px;border:1px solid var(--mt-ink);font:600 12px/1 var(--mt-mono);letter-spacing:.14em;text-transform:uppercase;white-space:nowrap;color:var(--mt-ink);background:var(--mt-box)}
+.models-badge-confidential{background:var(--nyte-lime, #C9E265)}
+.models-badge-zdr{background:var(--nyte-purple, #9B93F5)}
+.models-badge-trusted{background:var(--nyte-ink-2, #57514A);border-color:var(--nyte-ink-2, #57514A);color:var(--nyte-white, #fff)}
+.models-dd-text .models-badge{padding:4px 7px;font-size:11px}
+
+/* Count line */
+.models-status{display:flex;align-items:center;gap:16px;min-height:24px;margin:20px 0 16px}
+.models-kind-count{margin:0;font:400 15px/1.4 var(--mt-sans);color:var(--mt-ink)}
+.model-clear-button{font:400 14px/1 var(--mt-sans)}
+
+/* Table */
+.models-table{width:100%;border-collapse:collapse;background:none;border-top:2px solid var(--mt-ink)}
+.models-table thead,.models-table thead tr,.models-table th{background:none}
+.models-table th{text-align:left;font:600 13px/1.2 var(--mt-mono);letter-spacing:.12em;text-transform:uppercase;color:var(--mt-ink);padding:16px 12px;border-bottom:1px solid var(--mt-rule);white-space:nowrap}
+.models-table th button{all:unset;cursor:pointer;font:inherit;letter-spacing:inherit;text-transform:inherit;color:inherit}
+.models-table th button:hover{text-decoration:underline}
+.models-table th[aria-sort="ascending"] button::after{content:" ↑"}
+.models-table th[aria-sort="descending"] button::after{content:" ↓"}
+.models-info{display:inline-grid;place-items:center;width:14px;height:14px;margin-left:4px;border:1px solid currentColor;border-radius:50%;font:600 9px/1 var(--mt-sans);letter-spacing:0;text-transform:none;vertical-align:1px;cursor:help}
+.models-table td{padding:12px;border-bottom:1px solid var(--mt-rule);vertical-align:middle}
+.models-table-row>tr:first-child{transition:background .15s}
+.models-table-row>tr:first-child:hover{background:var(--mt-hover)}
+.models-table .models-col-toggle,.models-table .models-cell-toggle{width:32px;padding-left:0;padding-right:0}
+.models-routes-toggle{all:unset;box-sizing:border-box;cursor:pointer;display:inline-grid;place-items:center;width:32px;height:44px;color:var(--mt-ink)}
+.models-caret{width:0;height:0;border-left:5px solid currentColor;border-top:3.5px solid transparent;border-bottom:3.5px solid transparent;transition:transform .15s}
+.models-routes-toggle[aria-expanded="true"] .models-caret{transform:rotate(90deg)}
+.models-name-title{margin:0;font:inherit;letter-spacing:normal;text-transform:none}
+.models-name-title a{font:600 16px/1.3 var(--mt-sans);color:var(--mt-ink);text-decoration:none}
+.models-name-title a:hover{text-decoration:underline}
+.models-maker{font-weight:400;color:var(--mt-ink-2)}
+.models-name-meta{margin:4px 0 0;font:400 15px/1.35 var(--mt-mono);color:var(--mt-ink-2)}
+.models-name-meta code{font:inherit;letter-spacing:inherit;color:inherit;background:none;padding:0;overflow-wrap:anywhere}
+.models-cell-origin{font:400 15px/1.4 var(--mt-sans);color:var(--mt-ink)}
+.models-num{font:400 15px/1.3 var(--mt-mono);color:var(--mt-ink);white-space:nowrap}
+.models-th-num,.models-table td.models-num{text-align:right}
+.models-price,.models-unit{display:block}
+.models-price-note{display:inline-block;max-width:15ch;white-space:normal;text-align:inherit}
+.models-unit{margin-top:3px;font:400 14px/1.2 var(--mt-mono);letter-spacing:.04em;color:var(--mt-ink-2)}
+.models-num small{margin-right:4px;font:400 14px/1 var(--mt-mono);letter-spacing:.06em;text-transform:uppercase;color:var(--mt-ink-2)}
+.models-routes-link{font:400 14px/1 var(--mt-mono)}
+.models-routes-panel>td{padding:0;background:var(--mt-hover);border-bottom:1px solid var(--mt-rule)}
+.models-table-row[hidden],.models-routes-panel[hidden]{display:none}
+/* "TrustedRouter routes" and "All models": labels above the pinned routes and above the list. */
+.models-group-head[hidden]{display:none}
+.models-group-head th{padding:28px 0 12px;border:0;text-align:left;font:600 13px/1.3 var(--mt-mono);letter-spacing:.12em;text-transform:uppercase;color:var(--mt-ink-2)}
+.models-group-head:first-of-type th{padding-top:20px}
+
+@media (max-width:900px){.models-group-head,.models-group-head tr,.models-group-head th{display:block}.models-group-head th{padding:18px 0 10px}}
+/* Card-only pieces (phones and tablets); the table shows these in their own columns. */
+.models-card-facts,.models-card-badge{display:none}
+
+@media (min-width:901px){
+  .models-table td.models-cell-model{min-width:380px}
+}
+
+/* Columns follow the chosen tab. */
+.models-table [data-col="price"],.models-table [data-col="accepts"],.models-table [data-col="length"],.models-table [data-col="res"]{display:none}
+[data-active-kind="image"] .models-table [data-col="in"],[data-active-kind="image"] .models-table [data-col="out"],[data-active-kind="image"] .models-table [data-col="ctx"],
+[data-active-kind="video"] .models-table [data-col="in"],[data-active-kind="video"] .models-table [data-col="out"],[data-active-kind="video"] .models-table [data-col="ctx"]{display:none}
+[data-active-kind="image"] .models-table [data-col="price"],[data-active-kind="image"] .models-table [data-col="accepts"],
+[data-active-kind="video"] .models-table [data-col="price"],[data-active-kind="video"] .models-table [data-col="length"],[data-active-kind="video"] .models-table [data-col="res"]{display:table-cell}
+
+@media (max-width:900px){
+  .models-open-weights{align-self:end}
+  .models-status{justify-content:space-between;margin:18px 0 12px}
+  .models-table{border-top:0}
+  .models-table thead{display:none}
+  .models-table,.models-table tbody{display:block}
+  .models-table-row{margin-bottom:10px}
+  .models-table-row>tr:first-child{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0;padding:14px 16px;background:var(--mt-box);border:1px solid var(--mt-ink)}
+  .models-table-row>tr:first-child:hover{background:var(--mt-box)}
+  .models-table td{display:block;padding:0;border:0;white-space:normal}
+  .models-table td.models-cell-toggle{grid-column:3;grid-row:1;justify-self:end;align-self:start;width:auto}
+  /* Image cards show two numbers (price, accepts), so two columns; video cards show three. */
+  [data-active-kind="image"] .models-table-row>tr:first-child{grid-template-columns:repeat(2,minmax(0,1fr))}
+  [data-active-kind="image"] .models-table td.models-cell-toggle{grid-column:2}
+  .models-table td.models-cell-model{grid-column:1/-1;grid-row:1;padding-right:36px}
+  /* Card: maker, name and privacy tag; the ID; one grey line of facts; then the prices with small labels. */
+  .models-name-row{display:flex;align-items:center;justify-content:space-between;gap:12px}
+  .models-table .models-name-title{min-width:0}
+  .models-table .models-name-title a{font:600 19px/1.2 var(--mt-sans)}
+  .models-table .models-maker{display:block;font-size:14px;line-height:1.2}
+  .models-table .models-card-badge{display:inline-block;flex:none}
+  .models-table .models-name-meta{margin-top:4px;font-size:13px}
+  .models-table .models-name-meta .models-ow-tag{display:none}
+  .models-card-facts{display:block;margin:6px 0 0;font:400 15px/1.4 var(--mt-sans);color:var(--mt-ink-2)}
+  .models-card-facts span{white-space:nowrap}
+  .models-table td.models-cell-origin,.models-table td.models-cell-privacy,.models-table td[data-col="providers"]{display:none}
+  .models-table td.models-num{margin-top:10px;padding:10px 8px 0 0;border-top:1px solid var(--mt-rule);text-align:left;font:400 16px/1.3 var(--mt-sans)}
+  .models-table td.models-num[data-card-label] .models-unit{display:none}
+  .models-table td.models-num{overflow-wrap:anywhere}
+  .models-table td.models-num small{font:inherit;letter-spacing:0;text-transform:none;color:var(--mt-ink-2)}
+  .models-table .models-unit{font-size:12px;letter-spacing:0}
+  .models-table .models-badge{font-size:11px;letter-spacing:.08em;padding:4px 6px}
+  .models-table .models-num::before{content:attr(data-label);display:block;margin-bottom:3px;font:600 11px/1.4 var(--mt-mono);letter-spacing:.1em;text-transform:uppercase;color:var(--mt-ink-2)}
+  .models-table .models-num[data-card-label]::before{content:attr(data-card-label)}
+  .models-table [data-col="price"],.models-table [data-col="accepts"],.models-table [data-col="length"],.models-table [data-col="res"]{display:none}
+  [data-active-kind="image"] .models-table [data-col="price"],[data-active-kind="image"] .models-table [data-col="accepts"],
+  [data-active-kind="video"] .models-table [data-col="price"],[data-active-kind="video"] .models-table [data-col="length"],[data-active-kind="video"] .models-table [data-col="res"]{display:block}
+  .models-routes-panel{display:block}
+  .models-routes-panel[hidden]{display:none}
+  .models-routes-panel>td{border:1px solid var(--mt-ink);border-top:0}
+}
+
+/* Small laptops and large tablets: tighter table so all columns fit without sideways scrolling. */
+@media (min-width:901px) and (max-width:1179px){
+  .models-table td.models-cell-model{min-width:200px}
+  .models-table th,.models-table td{padding-left:8px;padding-right:8px}
+  .models-table th{letter-spacing:.06em}
+  .models-table .models-badge{letter-spacing:.06em;padding:5px 6px}
+}
+
+/* Phones and tablets: all eight type tabs stay on one line and the row swipes sideways (they fit without swiping from 880px).
+   The rule under the tabs is an inset shadow so the active underline can sit on it inside the scrolling row. */
+@media (max-width:879px){
+  .models-kind-tabs{flex-wrap:nowrap;gap:0 24px;margin:0 -20px 20px;padding:0 20px;border-bottom:0;box-shadow:inset 0 -1px 0 var(--mt-rule);overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;scrollbar-width:none;-webkit-overflow-scrolling:touch}
+  .models-kind-tabs::-webkit-scrollbar{display:none}
+  .models-kind-tabs a{flex:none;font-size:16px;margin-bottom:0}
+  .models-kind-tabs.has-more-right{mask-image:linear-gradient(to right,#000 calc(100% - 48px),transparent)}
+  .models-kind-tabs.has-more-left{mask-image:linear-gradient(to right,transparent,#000 48px)}
+  .models-kind-tabs.has-more-left.has-more-right{mask-image:linear-gradient(to right,transparent,#000 48px,#000 calc(100% - 48px),transparent)}
+  .models-kind-n{display:none}
+}
+/* The narrowest phones: tighter number labels so "Output /1M" stays on one line. */
+@media (max-width:359px){
+  .models-table .models-num::before{letter-spacing:.02em}
+}
+/* Cards (900px and below): the model name block overlapped the row arrow and swallowed taps. */
+@media (max-width:900px){
+  .models-table td.models-cell-toggle{position:relative;z-index:1}
+  /* The whole card opens its providers (models.js), and a quick second tap never zooms the page. */
+  .models-table-row{touch-action:manipulation}
+  .models-table-row>tr:first-child{cursor:pointer}
+  /* A bigger arrow with a 48px tap area tucked into the card's corner. */
+  .models-table .models-cell-toggle .models-routes-toggle{width:48px;height:48px;margin:-12px -16px 0 0}
+  .models-table .models-cell-toggle .models-caret{border-left-width:7px;border-top-width:5px;border-bottom-width:5px}
+}
+
+/* Provider routes panel (opened by the caret), to the catalog design's expanded row. */
+.models-routes-box{padding:18px 20px 20px 44px}
+.models-routes-panel .model-route-results{border:0;background:none}
+.models-routes-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 14px;padding-bottom:10px;border-bottom:2px solid var(--mt-ink)}
+.models-routes-title{font:600 13px/1.3 var(--mt-mono);letter-spacing:.12em;text-transform:uppercase;color:var(--mt-ink)}
+.models-routes-count{font:400 16px/1.3 var(--mt-sans);color:var(--mt-ink-2)}
+.models-routes-table{width:100%;border-collapse:collapse}
+.models-routes-table thead th{padding:12px 12px 10px 0;border-bottom:1px solid var(--mt-rule);text-align:left;font:600 13px/1.2 var(--mt-mono);letter-spacing:.12em;text-transform:uppercase;color:var(--mt-ink);white-space:nowrap}
+.models-routes-table tbody>tr>*{padding:16px 12px 16px 0;border-bottom:1px solid var(--mt-rule);vertical-align:middle;text-align:left}
+.models-routes-table .models-route-num{text-align:right;font:400 17px/1.3 var(--mt-mono);color:var(--mt-ink);white-space:nowrap}
+.models-routes-table thead th.models-route-num{font:600 13px/1.2 var(--mt-mono)}
+.models-routes-table>*>tr>:last-child{padding-right:0}
+.models-routes-table .models-route-provider{font:600 18px/1.3 var(--mt-sans);letter-spacing:normal;text-transform:none;white-space:normal}
+.models-route-provider a{color:var(--mt-ink);text-decoration:none}
+.models-route-provider a:hover,.models-route-provider a:focus-visible{text-decoration:underline;text-underline-offset:3px}
+.models-route-policy{font:400 17px/1.3 var(--mt-sans);color:var(--mt-ink-2);text-decoration:underline dotted;text-underline-offset:4px;cursor:help}
+.models-routes-table .models-badge{font-size:13px;padding:6px 8px}
+.models-routes-foot{margin-top:18px}
+.models-routes-foot a{font:400 16px/1.4 var(--mt-sans);color:var(--mt-ink);text-decoration:underline;text-underline-offset:4px}
+.models-routes-more{all:unset;box-sizing:border-box;cursor:pointer;display:inline-flex;align-items:center;min-height:44px;margin-top:16px;padding:0 18px;border:1px solid var(--mt-ink);background:var(--mt-box);font:500 16px/1.2 var(--mt-sans);color:var(--mt-ink)}
+.models-routes-more:hover{background:var(--mt-ink);color:var(--mt-box)}
+.models-routes-more:focus-visible{outline:2px solid var(--mt-ink);outline-offset:2px}
+.models-routes-table tbody>tr[hidden]{display:none}
+.models-routes-foot a:focus-visible{outline:2px solid var(--mt-ink);outline-offset:2px}
+.models-routes-panel .model-route-loading,.models-routes-panel .model-route-error{padding:4px 0;font:400 15px/1.4 var(--mt-sans);color:var(--mt-ink-2)}
+
+/* Phones and tablets: each provider becomes a small block of labelled values. */
+@media (max-width:900px){
+  .models-routes-box{padding:14px 15px 16px}
+  .models-routes-table thead{display:none}
+  .models-routes-table,.models-routes-table tbody{display:block}
+  .models-routes-table tbody>tr{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px 12px;padding:12px 0;border-bottom:1px solid var(--mt-rule)}
+  .models-routes-table tbody>tr>*{display:block;padding:0;border:0}
+  .models-routes-table .models-route-provider{grid-column:1/-1}
+  .models-routes-table .models-route-num{text-align:left;font-size:15px}
+  .models-routes-table .models-route-provider{font-size:17px}
+  .models-routes-table .models-badge{font-size:12px;padding:5px 6px}
+  .models-routes-table tbody td::before{content:attr(data-label);display:block;margin-bottom:4px;font:600 11px/1.4 var(--mt-mono);letter-spacing:.12em;text-transform:uppercase;color:var(--mt-ink-2)}
+  .models-routes-foot{margin-top:12px}
+  /* Privacy | Input | Output first, then Cached input | Context. */
+  .models-routes-table td[data-label="Cached input"],.models-routes-table td[data-label="Context"]{order:1}
+}
+
+@media (min-width:740px) and (max-width:900px){
+  .models-routes-table tbody>tr{grid-template-columns:repeat(6,minmax(0,1fr))}
+  .models-routes-table .models-route-provider{grid-column:auto;align-self:end}
+}
+
+/* Pinned routes: "from $0.633" stays on one line (narrow phones put "from" above the price).
+   On tablets the route's model list gives the model name room beside its three prices. */
+.models-pinned-row .models-price{white-space:nowrap}
+
+@media (max-width:520px){.models-pinned-row .models-price small{display:block;margin:0 0 2px}}
+
+@media (min-width:740px) and (max-width:900px){
+  .models-pinned-row .models-routes-table tbody>tr{grid-template-columns:2fr repeat(3,minmax(0,1fr))}
+}
+
+/* Clipboard icon beside the model ID (shared .tr-code-copy button, sized for the row). */
+.models-table .models-name-meta .models-id-copy{display:inline-flex;vertical-align:middle;width:26px;height:32px;min-height:32px;margin:-6px -4px -6px 0;color:var(--mt-ink-2)}
+.models-table .models-name-meta .models-id-copy[hidden]{display:none}
+.models-table .models-name-meta .models-id-copy svg{width:16px;height:16px}
+.models-table .models-name-meta .models-id-copy:hover{background:none;color:var(--mt-ink)}
+.models-table .models-name-meta .models-id-copy:focus-visible{outline:1px solid var(--tr-color-focus);outline-offset:-2px}
+
+/* Wider page on desktop so long model IDs keep their tag on one line (the Figma table is ~1310px wide). */
+@media (min-width:1180px){.public-wrap:has(.models-table-explorer){--page-max:clamp(var(--tr-space-content),calc(100vw - 112px),1260px)}}
+/* When an ID is still too long, "· Open weights" moves down as one piece. */
+.models-name-meta .models-ow-tag{white-space:nowrap}
+
+/* Filters panel and developer notes: wide screens show the designed filter row and the notes as before. */
+.models-filters-open,.models-sheet-head,.models-sheet-foot,.models-sheet-dim{display:none}
+.models-filter-sheet{display:contents}
+
+/* Phones and tablets: a Filters button; the filters open in a panel from the bottom of the screen.
+   The panel stops short of the top, the page behind is dimmed, and a tap on it closes the panel. */
+@media (max-width:900px){
+  .models-filters{display:flex;gap:10px;align-items:stretch}
+  .models-filters-open{all:unset;box-sizing:border-box;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:8px;height:44px;margin-left:auto;padding:0 16px;flex:none;border:1px solid var(--mt-ink);background:var(--mt-box);font:500 16px/1 var(--mt-sans);color:var(--mt-ink);touch-action:manipulation}
+  .models-filters-open:focus-visible,.models-sheet-close:focus-visible,.models-sheet-foot button:focus-visible{outline:1px solid var(--tr-color-focus);outline-offset:2px}
+  .models-filters-icon{flex:none}
+  .models-filters-icon circle{fill:var(--mt-box)}
+  .models-filters-n{display:inline-grid;place-items:center;min-width:20px;height:20px;padding:0 5px;box-sizing:border-box;background:var(--mt-ink);color:var(--mt-box);font:600 12px/1 var(--mt-mono)}
+  .models-filters-n[hidden]{display:none}
+
+  .models-filter-sheet{display:none}
+  .models-filter-sheet[data-open]{display:block;position:fixed;left:0;right:0;bottom:0;z-index:1001;max-height:min(80vh,640px);overflow-y:auto;overscroll-behavior:contain;box-sizing:border-box;padding:0 20px;background:var(--mt-box);border-top:1px solid var(--mt-ink);box-shadow:0 -12px 32px rgb(0,0,0,.14);animation:models-sheet-in .18s ease-out}
+  .models-sheet-dim:not([hidden]){display:block;position:fixed;inset:0;z-index:1000;background:rgb(20,18,15,.42);animation:models-dim-in .18s ease-out}
+  html.models-sheet-open{overflow:hidden}
+  .models-sheet-head{display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:1;margin:0 -20px;padding:4px 6px 4px 20px;background:var(--mt-box);border-bottom:1px solid var(--mt-rule)}
+  #models-filter-sheet-title{margin:0;font:600 18px/1.2 var(--mt-sans);letter-spacing:normal;text-transform:none;color:var(--mt-ink)}
+  .models-sheet-title:focus{outline:none}
+  .models-sheet-close{all:unset;box-sizing:border-box;cursor:pointer;display:grid;place-items:center;width:48px;height:48px;font:300 30px/1 var(--mt-sans);color:var(--mt-ink)}
+
+  .models-filter-sheet .models-filter{display:block;margin-top:14px}
+  .models-filter-sheet .models-filter-label{display:block;margin-bottom:4px;font-size:12px}
+  /* Privacy: one short row per level; only the chosen level shows its line of help. */
+  .models-filter-sheet .models-dd:not([data-sort-dd])>summary{display:none}
+  .models-filter-sheet [data-sort-dd]>summary{min-height:44px;font-size:16px}
+  .models-filter-sheet [data-sort-dd] .models-dd-panel{margin-top:8px}
+  .models-filter-sheet [data-sort-dd]{scroll-margin-bottom:88px}
+  .models-filter-sheet .models-filter-sort:has(details[open]){display:block;width:100%;margin-right:0}
+  .models-filter-sheet .models-dd-panel{position:static;width:auto;max-height:none;overflow:visible;margin:0;padding:0;border:0;background:none}
+  .models-filter-sheet .models-dd-option{gap:12px;align-items:flex-start;min-height:38px;box-sizing:border-box;padding:9px 0 0;border-top:0;background:none}
+  .models-filter-sheet .models-dd-option:hover,.models-filter-sheet .models-dd-option:has(input:checked){background:none}
+  .models-filter-sheet .models-dd-option input{width:20px;height:20px;min-height:0;margin:0;padding:0;flex:none}
+  .models-filter-sheet .models-dd-text{gap:3px}
+  .models-filter-sheet .models-dd-detail{display:none}
+  .models-filter-sheet .models-dd-use{display:none;font-size:15px;line-height:1.35;color:var(--mt-ink)}
+  .models-filter-sheet .models-dd-option:has(input:checked) .models-dd-use{display:block}
+  .models-filter-sheet .models-dd-option:has(input:checked){padding-bottom:4px}
+  .models-filter-sheet .models-dd-text .models-badge{padding:4px 7px;font-size:11px}
+  .models-filter-sheet .models-dd-plain{padding:0;font-size:12px}
+  /* Origin: tap-to-toggle chips. */
+  .models-filter-sheet :is(.models-filter-origin,.models-filter-sort) fieldset{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+  .models-filter-sheet .models-dd-intro{position:absolute;width:1px;height:1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+  .models-filter-sheet .models-dd-intro span{display:inline;color:inherit}
+  .models-filter-sheet .models-dd-check{position:relative;padding:0;border:0;background:none}
+  .models-filter-sheet .models-dd-check input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer}
+  .models-filter-sheet .models-dd-tag{display:block;padding:11px 11px;border:1px solid var(--mt-ink);background:var(--mt-box);font:400 15px/1 var(--mt-sans);letter-spacing:0;text-transform:none;color:var(--mt-ink)}
+  .models-filter-sheet .models-dd-check:has(input:checked) .models-dd-tag{background:var(--mt-ink);color:var(--mt-box);font-weight:400}
+  .models-filter-sheet .models-dd-check:has(input:focus-visible) .models-dd-tag{outline:1px solid var(--tr-color-focus);outline-offset:2px}
+  .models-filter-sheet .models-select{min-height:44px;font-size:16px}
+  /* Sort and Open weights share one row. */
+  .models-filter-sheet .models-filter-sort{display:inline-flex;vertical-align:bottom;width:56%;margin-right:4%}
+  .models-filter-sheet .models-open-weights{display:inline-flex;vertical-align:bottom;width:calc(40% - 12px);min-height:44px;font-size:16px}
+  .models-sheet-foot{display:flex;gap:10px;position:sticky;bottom:0;margin:14px -20px 0;padding:12px 20px calc(12px + env(safe-area-inset-bottom,0px));background:var(--mt-box);border-top:1px solid var(--mt-rule)}
+  .models-sheet-foot button{all:unset;box-sizing:border-box;cursor:pointer;flex:1;display:grid;place-items:center;min-height:48px;padding:0 12px;border:1px solid var(--mt-ink);font:500 16px/1 var(--mt-sans);color:var(--mt-ink);text-align:center;touch-action:manipulation}
+  .models-sheet-foot .models-sheet-done{flex:1.6;background:var(--mt-ink);color:var(--mt-box)}
+
+}
+
+/* Below the list: label definitions and API notes fold into For developers; the tool links wrap as plain links. */
+.models-dev-notes{margin-top:48px;border-top:1px solid var(--mt-rule);border-bottom:1px solid var(--mt-rule)}
+.models-dev-notes>summary{display:flex;justify-content:space-between;align-items:center;min-height:52px;cursor:pointer;list-style:none;font:500 16px/1 var(--mt-sans);color:var(--mt-ink)}
+.models-dev-notes>summary::-webkit-details-marker{display:none}
+.models-dev-notes>summary::after{content:"+";font:300 26px/1 var(--mt-sans)}
+.models-dev-notes[open]>summary::after{content:"\2212"}
+.models-dev-notes>summary:focus-visible{outline:1px solid var(--tr-color-focus);outline-offset:2px}
+.models-dev-notes .catalog-privacy-legend{margin:0 0 16px}
+.models-dev-notes .catalog-privacy-legend p{grid-column:1/-1;margin-top:8px}
+.models-dev-notes .model-catalog-note{border-top:0;padding-top:0}
+.models-dev-notes .model-catalog-note p{font-size:15px;color:var(--mt-ink)}
+:root[data-brand] .models-table-explorer .models-tools{margin-top:64px;padding-top:0;border-top:0}
+:root[data-brand] .models-table-explorer .models-tools-links{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:24px 32px}
+:root[data-brand] .models-table-explorer .models-tools h2{margin:0 0 20px;font:600 20px/1.25 var(--mt-sans);letter-spacing:normal;text-transform:none;color:var(--mt-ink)}
+.models-tools-group h3{margin:0 0 12px;font:600 12px/1.4 var(--mt-mono);letter-spacing:.1em;text-transform:uppercase;color:var(--mt-ink-2)}
+:root[data-brand] .models-table-explorer .models-tools-links a{display:table;margin:0 0 12px;padding:0;border:0;box-shadow:none;background:none;font-size:16px;text-decoration:underline;text-decoration-color:var(--mt-rule);text-decoration-thickness:1px;text-underline-offset:6px}
+:root[data-brand] .models-table-explorer .models-tools-links a:hover{text-decoration-color:currentColor}
+
+@media (max-width:600px){
+  :root[data-brand] .models-table-explorer .models-tools{margin-top:32px;margin-bottom:0}
+  :root[data-brand] .models-table-explorer .models-tools-links{grid-template-columns:minmax(0,1fr);gap:20px}
+  :root[data-brand] .models-table-explorer .models-tools-links a{margin-bottom:8px}
+  :root[data-brand] .models-table-explorer .models-dev-notes{margin-top:32px}
+  main.wrap:has(>.models-table-explorer){padding-bottom:0}
+  /* Phones: less empty space around the type tabs. */
+  :root[data-brand] main.wrap>.models-table-explorer.model-explorer{margin-top:0;padding-top:0}
+  :root[data-brand] .models-table-explorer .models-kind-tabs{margin-bottom:4px}
+  :root[data-brand] .models-table-explorer .models-status{margin:8px 0 12px}
+  /* Phones: the row holds the count and Filters only; Clear lives in the filters panel and the number on Filters shows what is on. */
+  .models-status .model-clear-button{display:none}
+  .models-status .models-kind-count{min-width:0;flex:1 1 auto}
+}
+/* Show more: dark border like the cards and Filters (the theme's grey secondary border is for standalone buttons). Fits its label on wide screens, full width only on phones. */
+:root[data-brand] .models-table-explorer .model-show-more-wrap .btn:not([hidden]){min-height:48px;padding:0 28px;border:1px solid var(--mt-ink);font-size:16px}
+
+@media (max-width:600px){:root[data-brand] .models-table-explorer .model-show-more-wrap .btn:not([hidden]){width:100%}}
+.models-table-explorer :is(.model-explorer-empty,.model-show-more-wrap) .btn:not([hidden]){display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;min-height:44px;padding:0 18px;border:1px solid var(--mt-ink);border-radius:0;background:var(--mt-box);font:500 15px/1 var(--mt-sans);color:var(--mt-ink);box-shadow:none}
+.models-table-explorer .model-explorer-empty .btn.primary{border-color:var(--nyte-orange,#FF6B35);background:var(--nyte-orange,#FF6B35);color:var(--mt-ink)}
+
+@keyframes models-sheet-in{from{transform:translateY(24px);opacity:.6}to{transform:none;opacity:1}}
+
+@keyframes models-dim-in{from{opacity:0}to{opacity:1}}
+
+@media (prefers-reduced-motion:reduce){.models-filter-sheet[data-open],.models-sheet-dim:not([hidden]){animation:none}}
+/* Phones: each label sits above its definition so the text keeps the full width. */
+@media (max-width:600px){.models-dev-notes .catalog-privacy-legend{grid-template-columns:minmax(0,1fr);gap:0}.models-dev-notes .catalog-privacy-legend dd{margin-bottom:8px}}
+/* Wide screens: search and every filter on one row; the boxes narrow a little before anything wraps. */
+@media (min-width:901px){
+  .models-filters{flex-wrap:nowrap}
+  .models-filters .models-filter{min-width:0}
+  .models-dd>summary>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .models-open-weights{flex:none;white-space:nowrap}
+}
+
+/* The sticky header always has the search box. Desktop also shows one beside the filters, as in the design;
+   below 1120px the filter row has no room for it. Both boxes hold the same text. */
+@media (max-width:1119px){.models-filters .models-filter-search{display:none}}

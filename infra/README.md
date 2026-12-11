@@ -19,7 +19,41 @@ certificates with their DNS authorizations and `_acme-challenge` records
 (`control_lb_certificates.tf`), plus the deploy account's Certificate Manager
 role that lets this root manage them, and the Cloud Armor security policies of
 the global HTTPS load balancer and the Lightning funding site
-(`cloud_armor.tf`).
+(`cloud_armor.tf`), and the GCP gateway fleet's load balancer
+(`gateway_lb.tf`: an address, a TCP listener and proxy, a backend service over
+the four gateway groups, its health check and the firewall rule for the
+gateways' liveness port). That balancer is live: since 2026-12-06 the setting
+of quill-cloud-proxy's DNS reconciler is `only`, so the canonical API name and
+the names derived from it (its mirror, the plain NYTE name and the backup
+domains' copies) resolve to the balancer alone. The per-region names and the
+policy names (the confidential and trusted names) keep the attested
+instances' own addresses in every setting. The setting is the reconciler's,
+not this root's: `off` puts the instance addresses back within about three
+minutes while two or more instances attest, and below that floor needs a
+hand publish (`docs/runbooks/gateway-balancer.md` in
+Lore-Hex/quill-cloud-proxy, "The way back"); see
+`docs/design/gateway-load-balancer.md`. Terraform creates the backend service
+with the four groups and then ignores its backend set: which groups are
+backends, and each one's capacity, are the gateway rollout's and the
+operator's (the note's step 3). `gateway_balancer_alerts.tf` watches what the
+gateway's DNS reconciler says about the balancer, `dns_reconciler_alerts.tf`
+notifies when a reconciler pass stops on a `[FAIL]` guard or none finishes for
+ten minutes (its stall policy needs the check under "After an apply"), and
+`gateway_uptime_checks.tf` checks `/health` on the API names every minute from
+four Cloud Monitoring locations (its first apply needs the uptime-check
+permissions in `scripts/deploy/gateway_reliability_iam.sh`).
+`gateway_attestation_quotas.tf` asks Google for more Confidential Computing
+attestation quota (CreateChallenge and VerifyConfidentialSpace) in each
+gateway region. It is off until an owner has done three steps and a pull
+request turns it on; see "Gateway attestation quotas" below. Google decides
+how much of each request to approve.
+
+This root also owns the SES sending subdomains `notices.trustedrouter.com`
+(`ses_notices.tf`) and `auth.trustedrouter.com` and `account.trustedrouter.com`
+(`ses_auth.tf`): their identities, configuration sets with feedback and
+reputation destinations, and DKIM, MAIL FROM and DMARC records. The send-only
+IAM user's permission to send from them is operator-managed (see
+`docs/runbooks/ses-notices.md`).
 
 The Token Exchange certificate domains are listed in
 `token_exchange_certificate_domains.json`; see "Control load balancer
@@ -32,6 +66,13 @@ The following remain outside Terraform:
   re-authentication.
 - App Runner, ECR, DSQL, and the enclave NLBs. They are deploy-owned or
   data-plane resources.
+- The GCP gateway groups themselves, their instance templates and their named
+  port `tls:443`. quill-cloud-proxy's deploy tooling owns the groups;
+  `gateway_lb.tf` only looks them up.
+- The gateway load balancer's backends after their creation: membership and
+  capacity. A gateway rollout drains a region by its backend's capacity, so
+  an apply must not put it back. A `check` block in `gateway_lb.tf` warns
+  while the live backends are not the groups of its map.
 - The dead IAM user and access keys formerly used by the deleted `TR_AWS_*`
   secrets. Key-based CI authentication is retired and must not be recreated.
 
@@ -94,6 +135,33 @@ For credential-free structural validation, initialize without the backend:
 terraform -chdir=infra init -backend=false
 terraform -chdir=infra validate
 ```
+
+## After an apply
+
+A metric-absence condition watches only a series it has seen since its policy
+was created or last changed. `google_monitoring_alert_policy.dns_reconciler_stalled`
+(`dns_reconciler_alerts.tf`) is one: if the DNS reconciler job is already
+stalled when an apply creates or edits it, it stays silent until the job writes
+its first completion line. After any apply that creates or changes that policy
+or its metric, confirm the metric has a point newer than the apply, and do not
+count on the stall alert until it does. In Metrics Explorer, look at
+`logging.googleapis.com/user/dns_reconciler_pass_completed`. Or, read-only,
+with `APPLY_TIME` set to the apply's finish in UTC (for example
+`2026-01-01T00:00:00Z`):
+
+```bash
+curl -sG -H "Authorization: Bearer $(gcloud auth print-access-token)" \
+  https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
+  --data-urlencode 'filter=metric.type="logging.googleapis.com/user/dns_reconciler_pass_completed"' \
+  --data-urlencode "interval.startTime=${APPLY_TIME}" \
+  --data-urlencode "interval.endTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  --data-urlencode view=HEADERS
+```
+
+A `timeSeries` entry in the answer means the policy is armed. An empty answer,
+or a 404 for a metric made in the last ten minutes, means wait a few minutes and
+look again; still nothing means the job is not finishing passes, which is
+itself the incident the policy exists for.
 
 ## Existing-resource imports (the 2026 adoption apply)
 
@@ -194,6 +262,130 @@ Google limits the attribute condition to 4,096 characters and a mapping
 expression to 2,048. In November 2026 they render to 1,975 and 660, and each
 workflow adds about 84 to the condition, and to the expression if it is in a
 small tier. A plan that would pass a limit fails with that reason.
+
+## Gateway attestation quotas
+
+`gateway_attestation_quotas.tf` files eight quota preferences in project
+`quill-cloud-proxy` for `confidentialcomputing.googleapis.com`:
+`CreateChallengePerRegionPerProject` and
+`VerifyConfidentialSpacePerRegionPerProject` at 1,200 a minute, in each
+gateway region. Its switch, `local.gateway_attestation_quotas_enabled`, is
+`false`: while it is, the file declares nothing live and a plan shows no
+change from it. The deploy identity cannot do the three steps an apply with
+it on needs, so an owner does them first.
+
+1. Enable the Cloud Quotas API:
+
+   ```bash
+   gcloud services enable cloudquotas.googleapis.com --project=quill-cloud-proxy
+   ```
+
+2. Let `tr-deploy` file quota preferences. Creating and updating one needs
+   `cloudquotas.quotas.update` on the project; reading one needs
+   `cloudquotas.quotas.get`, which `tr-deploy`'s `roles/viewer` already
+   carries. No predefined role carries `cloudquotas.quotas.update` with less
+   than `roles/cloudquotas.admin`, which adds only that permission to what
+   `roles/viewer` gives. The narrowest grant is a custom role with the two
+   permissions. `cloudquotas.quotas.update` is not limited to these quotas:
+   it also covers the project's other quota preferences, for any service,
+   and its quota adjuster settings, all within Cloud Quotas.
+
+   ```bash
+   gcloud iam roles create trustedRouterQuotaRequester \
+     --project=quill-cloud-proxy \
+     --title="TrustedRouter Quota Requester" \
+     --description="Reads and updates Cloud Quotas preferences and adjuster settings; nothing outside Cloud Quotas." \
+     --permissions=cloudquotas.quotas.get,cloudquotas.quotas.update \
+     --stage=GA
+   gcloud projects add-iam-policy-binding quill-cloud-proxy \
+     --member=serviceAccount:tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com \
+     --role=projects/quill-cloud-proxy/roles/trustedRouterQuotaRequester \
+     --condition=None
+   ```
+
+3. Store the contact address in the secret `tr-quota-contact-email`. Google
+   requires one for an increase and may write to it before it decides, so it
+   must be a mailbox someone reads: a Google account, not a group, with quota
+   update permission on the project (an owner has it). Not a service account,
+   which has no mailbox. Store the bare address, in lower case, with no
+   spaces or newline around it: no `user:` or `mailto:` prefix, no name or
+   angle brackets. IAM keeps members in lower case, and the check below
+   compares exactly. This repository is public, so the address is not in
+   it; Terraform reads the secret and keeps the value hidden in plans.
+
+   ```bash
+   printf '%s' 'mailbox' | gcloud secrets create tr-quota-contact-email \
+     --project=quill-cloud-proxy --replication-policy=automatic --data-file=-
+   ```
+
+   That is the secret's version 1, the version
+   `local.gateway_attestation_quota_contact_version` pins. The file reads
+   that version, never `latest`, and so does the apply job's mask
+   (`infra/tools/mask_quota_contact.py`), so both always see the same value.
+
+Before turning it on, check the stored address yourself, in your own
+terminal: what the plan can check is only its shape. The plan stops, without
+quoting it, on anything but one plain address, and on a googlegroups.com
+group or a service account. A well-formed address with a typo, a group on a
+company domain, or an account without quota update permission passes the
+plan. Then the apply fails when Google refuses the preferences, after the
+rest of that apply's changes have gone out, and every later apply of this
+root fails the same way until the secret or the switch is fixed; or Google
+accepts them and writes to the wrong mailbox. The apply job masks the
+address in its log, but a refusal still wedges it.
+
+```bash
+contact="$(gcloud secrets versions access 1 --secret=tr-quota-contact-email --project=quill-cloud-proxy)"
+printf '%q\n' "$contact"
+gcloud projects get-iam-policy quill-cloud-proxy \
+  --flatten="bindings[].members" \
+  --filter="bindings.members=user:${contact}" \
+  --format="value(bindings.role)"
+```
+
+Read the version the file pins (1 until it is raised). The first command
+prints the address, quoted so that a stray space or newline shows: it must
+be the one you meant, spelled right, in lower case with nothing around it,
+and a mailbox someone reads. The second lists the roles bound to it as
+a `user:` member, which a group or a service account never is. One of them
+must carry `cloudquotas.quotas.update`: `roles/owner`, `roles/editor`,
+`roles/cloudquotas.admin` or the custom role above. An empty list means the
+address is not a Google account with its own binding in this project; fix
+that, or store another address, before turning the switch on.
+
+Check too that no preference exists yet for these quotas (one filed by hand
+in the console would make the creation fail; adopt it with an import block
+instead, as the file explains):
+
+```bash
+gcloud beta quotas preferences list --project=quill-cloud-proxy
+```
+
+Then open a pull request that sets the switch to `true` and `ENABLED` in
+`tests/test_gateway_attestation_quotas_terraform.py` to `True` with it. The
+pull request's checks validate the root but do not plan it; the post-merge
+apply job masks the address, then plans (eight preferences and one read of
+the secret) and files the requests. Afterwards, the same `gcloud beta quotas preferences list`
+shows each request's `reconciling`, `grantedValue` and `stateDetail`, and the
+plan of this root warns while a decided request was approved below 1,200.
+
+Turned on before the three steps, the apply fails, and so does every later
+apply of this root until the switch is off again or the steps are done.
+
+To change the address later, add a version to the secret, check it as above
+(reading that version), and raise
+`local.gateway_attestation_quota_contact_version` to it in a pull request;
+its apply sends the new address. Disable the old version only after that
+apply, since until then the plan still reads it.
+
+To turn the requests off after they were filed, an operator plans and
+applies the switch set to `false` by hand, before or with the pull request
+that sets it. That plan deletes eight preferences (the provider only
+forgets them; the approved quotas stay), and infra-apply's plan guard
+refuses any deletion, so a pull request merged alone stops every
+post-merge apply until the operator's apply is done. The job's log stays
+masked throughout: the mask reads the address in every preference in
+state, whatever the switch says.
 
 ## Cloud Armor policies
 

@@ -69,13 +69,14 @@ def settings(**kwargs):
     return Settings(environment='test', **{'async_settle_enabled': True, 'async_settle_protection': True, **kwargs})
 
 
-def test_literal_wire_and_fixture_signature():
+@pytest.mark.parametrize("decide_enabled", [False, True])
+def test_literal_wire_and_fixture_signature(decide_enabled):
     assert hashlib.sha256((Path(__file__).parent / 'fixtures/async_settlement/authorize_v1.json').read_bytes()).hexdigest() == '3f8f7b08aeb89e35bdcecd85848fc5bb95b181e103f8473459af7065a79458e0'
     # Keep the frozen wire fixture byte-identical; issue 60s into its window.
     rt = runtime()
     snapshot = BillingSnapshot.model_validate(FIXTURE['response']['data']['billing_snapshot'])
     additions = snapshot_projection(authorization=authorization(), snapshot=snapshot,
-                                   requested=Eligibility(), runtime=rt, settings=settings(),
+                                   requested=Eligibility(), runtime=rt, settings=settings(async_settle_decide_route=decide_enabled),
                                    now=CLAIMS['iat'] + 60)
     response = {'data': {'authorization_id': 'auth-v1', 'generation_id': CLAIMS['generation_id'], **additions}}
     assert canonical(response) == canonical(FIXTURE['response'])  # signature also deterministic
@@ -187,13 +188,14 @@ def test_rollout_never_inherits_key_file():
     assert mounts == {pins['TR_ASYNC_SETTLE_TICKET_PRIVATE_KEY_FILE']: 'trustedrouter-async-settle-ticket-key:latest'}
     assert 'add_secret_env_if_exists' not in source.split('trustedrouter-async-settle-ticket-key')[0].rsplit('\n', 2)[-2]
     # Public identity of the purpose key: distinct from the speculation shadow kid, enclave-checked audience,
-    # provisioned (positive) epoch; rollout pins follow the reviewed pilot stage.
+    # provisioned (positive) epoch.
     assert pins['TR_ASYNC_SETTLE_TICKET_KID'] == 'tr-async-settle-2026-10a'
     assert pins['TR_ASYNC_SETTLE_TICKET_KID'] != Settings().speculation_shadow_kid
     assert pins['TR_ASYNC_SETTLE_TICKET_ISSUER'] == 'https://api.trustedrouter.com'
     assert pins['TR_ASYNC_SETTLE_TICKET_AUDIENCE'] == 'router-settlement'
     assert pins['TR_ASYNC_SETTLE_AUTHORITY_EPOCH'] == '1'
-    assert pins['TR_ASYNC_SETTLE_ENABLED'] == 'true'
+    # Accepted-work protection stays on in every stage while async work can
+    # exist: admission toggles, protection does not.
     assert pins['TR_ASYNC_SETTLE_PROTECTION'] == 'true'
     assert Settings().async_settle_enabled is False
     assert Settings().async_settle_protection is False
@@ -207,16 +209,11 @@ def test_rollout_never_inherits_key_file():
                       fastpath_pilot_exclude=resolved_lists()['TR_FASTPATH_PILOT_EXCLUDE'], **{
         key.removeprefix('TR_').lower(): value for key, value in pins.items()
     })
-    assert config.async_settle_admission_enabled is True
-    # Every workspace since 2026-11-10: the pilot set is empty and the
-    # reserved list is the only one admission leaves out.
-    assert pins['TR_ASYNC_SETTLE_PILOT_WORKSPACES'] == ''
-    assert config.async_settle_pilot_workspace_ids == frozenset()
+    # Whatever stage the rollout pins are at, admission leaves out every
+    # reserved workspace.
     reserved = config.async_settle_fastpath_reserved_workspace_ids
     assert reserved == frozenset(pins['TR_ASYNC_SETTLE_FASTPATH_RESERVED_WORKSPACES'].split(',')) and reserved
-    assert config.async_settle_pilot_allows('ws-synthetic-anyone')
     assert not any(config.async_settle_pilot_allows(workspace) for workspace in reserved)
-    assert config.async_settle_pilot_cap_micro == 5000000
 
 
 

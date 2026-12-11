@@ -83,15 +83,20 @@ def charge_for(*, success: bool, actual_cost: int, selected_usage_type: UsageTyp
     return int(actual_cost) if success and credit else 0
 
 
+def boot_binding(boot_kid: str | None, *, authorization_id: str) -> str:
+    """The authorizing boot as the auditor reads it, under "boot", from a
+    settle's full record or a refund's money fields."""
+    if not boot_kid:
+        logger.error("fastpath pilot terminal without a boot binding authorization_id=%s", authorization_id)
+    return base64.b64encode((boot_kid or "").encode("utf-8")).decode("ascii")
+
+
 def full_record(authorization: GatewayAuthorization, *, generation: Generation | None, charge: int) -> bytes:
     """The full record the front door publishes for the auditor's pending
     work: the boot binding under "boot", as the pending worker reads it."""
-    boot_kid = authorization.stage_d_boot_kid or ""
-    if not boot_kid:
-        logger.error("fastpath pilot terminal without a boot binding authorization_id=%s", authorization.id)
     return json.dumps(
         {
-            "boot": base64.b64encode(boot_kid.encode("utf-8")).decode("ascii"),
+            "boot": boot_binding(authorization.stage_d_boot_kid, authorization_id=authorization.id),
             "kind": "settle",
             "authorization_id": authorization.id,
             "workspace_id": authorization.workspace_id,
@@ -126,7 +131,9 @@ def forward_terminal(
                 money=money,
             )
         else:
-            terminal = client.refund(envelope=envelope, money=money)
+            # The drain log may have nothing else to read the boot from.
+            boot = boot_binding(authorization.stage_d_boot_kid, authorization_id=authorization.id)
+            terminal = client.refund(envelope=envelope, money={**money, "boot": boot})
     except frontdoor.FrontDoorUnavailable as exc:
         raise Undecided(f"{kind}: no front door answered") from exc
     logger.info(

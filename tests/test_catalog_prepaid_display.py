@@ -171,7 +171,12 @@ def test_together_credits_follow_started_serverless_manifest() -> None:
     # retire. The generated manifest is the availability contract; freezing a
     # transient model ID here blocks every later catalog refresh after its
     # provider-confirmed retirement.
-    assert together_credits == allow
+    # File ASR has a separate, per-minute route contract, not a chat manifest row.
+    from trusted_router.transcription import TRANSCRIPTION_MODELS
+
+    file_asr = {mid for mid, spec in TRANSCRIPTION_MODELS.items() if spec.provider == "together"}
+    assert allow.isdisjoint(file_asr)
+    assert together_credits == allow | file_asr
     assert "meta-llama/llama-3.1-70b-instruct" not in together_credits
 
 
@@ -245,8 +250,7 @@ def test_gmi_only_credits_serves_allowlisted_models() -> None:
 def test_anthropic_models_credits_use_approved_hosts_only(reseller: str) -> None:
     # Anthropic-direct, verified Vertex and exact Bedrock Runtime profiles
     # are approved for Credits;
-    # unverified resellers remain blocked. BYOK survives unless the provider
-    # has an all-usage hold, as Lightning and Cloudflare passthroughs do.
+    # resellers are blocked for Credits and BYOK alike.
     built = catalog_vehicles.registry_endpoints()
     credits_providers = {
         e.provider
@@ -274,7 +278,7 @@ def test_anthropic_models_credits_use_approved_hosts_only(reseller: str) -> None
     # Anthropic-direct Credits lineup stays fully routable.
     for model_id in _authoritative_provider_model_ids("anthropic"):
         assert f"{model_id}@anthropic/prepaid" in built, model_id
-    # Unrelated reseller BYOK behavior stays unchanged.
+    # Resellers carry no Claude route at all, BYOK included (closed_weight_routes).
     claude = "anthropic/claude-fixture"
     routes = {
         f"{claude}@{reseller}/{suffix}": ModelEndpoint(
@@ -283,8 +287,7 @@ def test_anthropic_models_credits_use_approved_hosts_only(reseller: str) -> None
         )
         for suffix, usage in (("prepaid", "Credits"), ("byok", "BYOK"))
     }
-    expected = {f"{claude}@{reseller}/byok"} if reseller == "gmi" else set()
-    assert set(_filter_unserved_provider_endpoints(routes)) == expected
+    assert set(_filter_unserved_provider_endpoints(routes)) == set()
 
 
 def test_cerebras_native_routes_use_verified_upstream_ids() -> None:
@@ -396,7 +399,7 @@ def test_novita_july_2026_retirements_and_replacements_are_routable() -> None:
             assert endpoint_id in built or _delisted(endpoint_id), endpoint_id
 
 
-def test_friendli_july_2026_glm_5_deprecation_does_not_remove_glm_52() -> None:
+def test_friendli_july_2026_glm_5_deprecation_does_not_remove_glm_53() -> None:
     deprecated = _PROVIDER_DEPRECATED_UPSTREAM_MODELS["friendli"]
     built = catalog_vehicles.registry_endpoints()
     friendli_endpoints = [
@@ -409,11 +412,11 @@ def test_friendli_july_2026_glm_5_deprecation_does_not_remove_glm_52() -> None:
 
     assert "z-ai/glm-5@friendli/prepaid" not in built
     assert "z-ai/glm-5@friendli/byok" not in built
-    # Provider-scoped deprecation: GLM 5.2 on Friendli and other GLM-5 routes
+    # Provider-scoped deprecation: GLM 5.3 on Friendli and other GLM-5 routes
     # remain available if their providers still serve them.
     for endpoint_id in (
-        "z-ai/glm-5.2@friendli/prepaid",
-        "z-ai/glm-5.2@friendli/byok",
+        "z-ai/glm-5.3@friendli/prepaid",
+        "z-ai/glm-5.3@friendli/byok",
         "z-ai/glm-5@zai/prepaid",
     ):
         assert endpoint_id in built or _delisted(endpoint_id), endpoint_id
@@ -435,12 +438,10 @@ def test_route_health_first_sweep_dead_routes_are_not_routable() -> None:
             if endpoint.provider == provider
         ]
 
-    # Together's generated authoritative manifest supersedes the July 18
-    # route-health quarantine: GPT OSS 120B is routable while Together's
-    # serverless feed lists it. Quarantine is also provider-scoped: sibling
-    # routes survive while their providers list them.
+    # Quarantine is provider-scoped: sibling routes survive while their
+    # providers list them. (Together's GPT OSS 120B route, once checked here
+    # against the July 18 route-health quarantine, retires on 2026-12-09.)
     for endpoint_id in (
-        "openai/gpt-oss-120b@together/prepaid",
         "openai/gpt-oss-120b@cerebras/prepaid",
         "mistralai/mistral-small-24b-instruct-2501@deepinfra/prepaid",
     ):
@@ -494,13 +495,13 @@ def test_gemini_native_supplement_publishes_missing_text_models() -> None:
 
 
 def test_google_products_have_distinct_capabilities() -> None:
-    # Vertex routes are prepaid-only; AI Studio routes offer prepaid and BYOK,
-    # while each product lists the model.
+    # Both products offer prepaid and BYOK routes (Vertex BYOK takes a native
+    # service-account credential), while each product lists the model.
     built = catalog_vehicles.registry_endpoints()
     for model_id in ("google/gemini-2.5-flash", "google/gemini-3.6-flash"):
-        assert f"{model_id}@google-vertex/byok" not in built
         for endpoint_id in (
             f"{model_id}@google-vertex/prepaid",
+            f"{model_id}@google-vertex/byok",
             f"{model_id}@google-ai-studio/prepaid",
             f"{model_id}@google-ai-studio/byok",
         ):
@@ -592,8 +593,8 @@ def test_novita_supplemental_prices_apply_manifest_scale(
         "anthropic/claude-fable-5@anthropic/prepaid",
         "z-ai/glm-5.3-flash@fireworks/prepaid",
         "z-ai/glm-5.3-fast@fireworks/prepaid",
-        "z-ai/glm-5.2@friendli/prepaid",
-        "z-ai/glm-5.2@friendli/byok",
+        "z-ai/glm-5.3@friendli/prepaid",
+        "z-ai/glm-5.3@friendli/byok",
         "z-ai/glm-5@zai/prepaid",
         "google/gemini-3.6-flash@google-ai-studio/prepaid",
         "google/gemini-3.6-flash@google-ai-studio/byok",
@@ -607,7 +608,6 @@ def test_novita_supplemental_prices_apply_manifest_scale(
         "minimax/minimax-m3.1-flash@minimax/byok",
         "moonshotai/kimi-k2.6@kimi/prepaid",
         "openai/gpt-oss-120b@cerebras/prepaid",
-        "openai/gpt-oss-120b@together/prepaid",
         "mistralai/mistral-small-24b-instruct-2501@deepinfra/prepaid",
         "z-ai/glm-5.3-flash@wandb/prepaid",
         "z-ai/glm-5.3@tinfoil/prepaid",

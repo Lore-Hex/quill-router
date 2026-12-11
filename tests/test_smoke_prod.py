@@ -18,8 +18,8 @@ from typing import Any
 
 import httpx
 import pytest
+from bs4 import BeautifulSoup
 
-from tests.homepage_copy import LANDSCAPE_MULTICLOUD_HEADING
 from tests.private_repository import mentions as private_repository_mentions
 from trusted_router.routing_candidates import auto_candidate_models
 
@@ -322,13 +322,15 @@ def test_marketing_page_advertises_production_not_alpha(client: httpx.Client) ->
     """Belt-and-suspenders for the alpha-removal: if a future deploy
     accidentally restores 'Public Alpha' framing, this test fails. The cloud
     check looks for the landscape homepage's verification section and its
-    multi-cloud proof point; the local landscape test pins the same string."""
+    links to live evidence (structure, not copy or exact markup: #2705 added
+    a class to the section tag and turned a raw-string check red)."""
     response = client.get("/")
     assert response.status_code == 200
     body = response.text
     assert "Public Alpha" not in body
-    assert '<section id="verify">' in body
-    assert LANDSCAPE_MULTICLOUD_HEADING in body
+    verify = BeautifulSoup(body, "html.parser").select_one("section#verify")
+    assert verify is not None
+    assert {"/trust", "/status"} <= {anchor["href"] for anchor in verify.select("a[href]")}
     assert "world-map.svg" not in body
 
 
@@ -468,7 +470,7 @@ def test_http_redirects_to_https(client: httpx.Client) -> None:
 def test_plain_email_signup_is_closed(client: httpx.Client) -> None:
     """Plain-email /v1/signup is closed in prod (TR_EMAIL_SIGNUP_ENABLED
     is false) to stop credit-farming via disposable addresses — it was
-    an open endpoint minting a management key + $0.30 trial credit for
+    an open endpoint minting a management key and starter credit for
     any email. Real signups go through Google or GitHub.
     Smoke-verify the abuse endpoint stays closed; a deploy that reopens
     it (flips the flag on) trips this. The request is rejected before any

@@ -20,8 +20,10 @@ from trusted_router.catalog import (
     FUSION_MODEL_ID,
     MAPREDUCE_MODEL_ID,
     META_MODEL_IDS,
+    MODEL_ENDPOINTS,
     MODELS,
     PRIVACY_TIER_ALIASES,
+    PRIVACY_TIER_CONFIDENTIAL,
     PRIVACY_TIER_TRUSTED,
     PRIVACY_TIER_ZERO_RETENTION,
     PRIVATE_PROXY_MODEL_TARGETS,
@@ -41,6 +43,7 @@ from trusted_router.catalog import (
     endpoint_meets_privacy_requirement,
     endpoint_stores_content,
     endpoints_for_model,
+    is_publicly_listed,
     meta_candidate_models,
 )
 from trusted_router.catalog_capabilities import union_supported_parameters
@@ -49,7 +52,7 @@ from trusted_router.catalog_energy import GREEN_MODEL_ID, renewable_provider_slu
 from trusted_router.config import Settings, get_settings
 from trusted_router.errors import api_error
 from trusted_router.image_generation import IMAGE_MODEL_ID_SET
-from trusted_router.model_aliases import canonical_router_model_id
+from trusted_router.model_aliases import canonical_router_model_id, names_router_model
 from trusted_router.model_ranking import workload_ranks
 from trusted_router.provider_ranking import measured_provider_rank
 from trusted_router.routing_state import Thresholds, parse_thresholds
@@ -93,6 +96,8 @@ class RoutePreferences:
     # Gateway estimates, never accepted as provider options from a caller.
     estimated_input_tokens: int | None = None
     estimated_output_tokens: int = 512
+    # Set by pool expansion, never by a caller's provider.min_privacy.
+    measured_privacy_pool: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -279,7 +284,7 @@ def chat_route_candidates(
     seen: set[str] = set()
     for model_id in raw_ids:
         model = MODELS.get(model_id)
-        if model is None or not model.supports_chat:
+        if model is None or not model.supports_chat or model.supports_rerank:
             raise api_error(
                 400,
                 f"Model does not support chat completions: {model_id}",
@@ -340,7 +345,7 @@ def chat_route_endpoint_candidates(
     seen: set[str] = set()
     for model_id in raw_ids:
         model = MODELS.get(model_id)
-        if model is None or not model.supports_chat:
+        if model is None or not model.supports_chat or model.supports_rerank:
             raise _unsupported_model_error(model_id, model, decide=decide)
         for endpoint in endpoints_for_model(model.id):
             if endpoint.id in seen:
@@ -410,7 +415,7 @@ def catalog_endpoint_candidates(
     `supports_chat`; the OpenRouter-compatible endpoint catalog should be able
     to describe any served model while still honoring provider filters.
     """
-    if model.internal_only:
+    if not is_publicly_listed(model):
         return []
     candidates = [(model, endpoint) for endpoint in endpoints_for_model(model.id)]
     candidates = _filter_candidates_soft_data_collection(
@@ -717,13 +722,60 @@ def embeddings_route_endpoint_candidates(
     seen: set[str] = set()
     for model_id in raw_ids:
         model = MODELS.get(model_id)
-        if model is None or not model.supports_embeddings:
+        if model is None or not model.supports_embeddings or model.supports_rerank:
             raise api_error(
                 400,
                 f"Model does not support embeddings: {model_id}",
                 ErrorType.MODEL_NOT_SUPPORTED,
             )
         for endpoint in endpoints_for_model(model.id):
+            if endpoint.id in seen:
+                continue
+            candidates.append((model, endpoint))
+            seen.add(endpoint.id)
+
+    candidates = _filter_candidates_soft_data_collection(
+        candidates, prefs, _apply_endpoint_provider_filters
+    )
+    if not candidates:
+        raise api_error(
+            400,
+            "No route candidates match the requested provider filters",
+            ErrorType.MODEL_NOT_SUPPORTED,
+        )
+    candidates = _sort_endpoint_candidates(candidates, prefs)
+    if not prefs.allow_fallbacks and not defer_no_fallback_selection:
+        return candidates[:1]
+    return candidates
+
+
+def rerank_route_endpoint_candidates(
+    inputs: NormalizedRoutingInputs | dict[str, Any],
+    settings: Settings | None = None,
+    *,
+    defer_no_fallback_selection: bool = False,
+) -> list[tuple[Model, ModelEndpoint]]:
+    """Prepaid input-token routes for enabled rerank providers."""
+    inputs = _coerce_routing_inputs(inputs, settings)
+    raw_ids, prefs = list(inputs.model_ids), inputs.preferences
+    candidates: list[tuple[Model, ModelEndpoint]] = []
+    seen: set[str] = set()
+    for model_id in raw_ids:
+        model = MODELS.get(model_id)
+        if model is None or not model.supports_rerank:
+            raise api_error(
+                400,
+                f"Model does not support rerank: {model_id}",
+                ErrorType.MODEL_NOT_SUPPORTED,
+            )
+        provider = PROVIDERS.get(model.provider)
+        if provider is None or not provider.supports_rerank:
+            raise api_error(
+                400, f"Model does not support rerank: {model_id}", ErrorType.MODEL_NOT_SUPPORTED,
+            )
+        for endpoint in endpoints_for_model(model.id):
+            if endpoint.provider != model.provider or endpoint.usage_type != "Credits":
+                continue
             if endpoint.id in seen:
                 continue
             candidates.append((model, endpoint))
@@ -870,7 +922,7 @@ def provider_route_preferences(body: dict[str, Any]) -> RoutePreferences:
         if key not in PRIVACY_TIER_ALIASES:
             raise api_error(
                 400,
-                "provider.min_privacy must be one of: any, no_store, zdr, confidential, trusted (aliases: e2e, e2ee)",
+                "provider.min_privacy must be one of: open, no_store, zdr, verified, trusted (open aliases: standard, any; verified aliases: confidential, e2e, e2ee)",
                 ErrorType.BAD_REQUEST,
             )
         min_privacy_rank = PRIVACY_TIER_ALIASES[key]
@@ -1066,6 +1118,7 @@ def _routing_for_body(
             prefs,
             min_privacy_rank=max(requirements),
             privacy_requirements=requirements,
+            measured_privacy_pool=bool(override_requirements & {PRIVACY_TIER_CONFIDENTIAL, PRIVACY_TIER_TRUSTED}),
         )
     if overrides.get("usage") == "Credits":
         if prefs.usage_type == "BYOK":
@@ -1167,6 +1220,13 @@ def resolve_model_alias(model_id: str) -> str:
         return ROUTING_MODEL_ALIAS_TARGETS[model_id]
     if model_id in MODELS:
         return model_id
+    resolved = _resolve_bare_or_dated(model_id)
+    if resolved != model_id or "/" in model_id:
+        return resolved
+    return native_model_id_targets().get(model_id, model_id)
+
+
+def _resolve_bare_or_dated(model_id: str) -> str:
     base = _DATED_SNAPSHOT_RE.sub("", model_id)
     for candidate in (model_id, base):
         if candidate in MODELS:
@@ -1175,6 +1235,71 @@ def resolve_model_alias(model_id: str) -> str:
         if prefixed in MODELS:
             return prefixed
     return model_id
+
+
+def native_model_id_target(model_id: str) -> str | None:
+    """The catalog model a request's id names through the native id map, or
+    None when it resolves any other way (or not at all)."""
+    stripped, _overrides = _strip_variant_suffix(model_id)
+    resolved = resolve_model_alias(stripped)
+    if resolved == stripped or native_model_id_targets().get(stripped) != resolved:
+        return None
+    return resolved
+
+
+# The provider whose own model ids are accepted as written, and the undashed
+# date its ids may end with ("claude-haiku-4-5-20251001").
+NATIVE_ID_PROVIDER = "anthropic"
+_NATIVE_DATE_SUFFIX_RE = re.compile(r"-\d{8}$")
+
+
+def native_model_id_targets() -> dict[str, str]:
+    """Anthropic's own model ids, each mapped to the catalog model it names.
+
+    Claude Code and the Anthropic SDKs send Anthropic's ids (`claude-opus-5-5`);
+    catalog ids are vendor-prefixed and dotted (`anthropic/claude-opus-5.5`).
+    The map is read from the catalog, not derived by spelling: a key is the
+    upstream id of a model's direct Anthropic route, so the id the client
+    typed is the id that route sends upstream. A dated upstream id is also
+    reachable by its undated form.
+
+    A closed set by design. The routing snapshot lists these keys beside the
+    alias targets, so the Go evaluator hands such a request to this resolver
+    instead of answering for an id it does not know. A spelling an older rule
+    already resolves is left to that rule, and one that two models claim is
+    left out, as is an internal-only model.
+    """
+    exact: dict[str, set[str]] = {}
+    undated: dict[str, set[str]] = {}
+    for endpoint in MODEL_ENDPOINTS.values():
+        if endpoint.provider != NATIVE_ID_PROVIDER:
+            continue
+        model = MODELS.get(endpoint.model_id)
+        native = endpoint.upstream_id
+        if model is None or not model.supports_messages or not native or "/" in native:
+            continue
+        # A model with its own admission rule is asked for by its catalog id,
+        # which is the spelling that rule reads.
+        if model.internal_only or names_router_model(model.id):
+            continue
+        exact.setdefault(native, set()).add(endpoint.model_id)
+        base = _NATIVE_DATE_SUFFIX_RE.sub("", native)
+        if base != native:
+            undated.setdefault(base, set()).add(endpoint.model_id)
+    out: dict[str, str] = {}
+    for spellings in (undated, exact):  # an exact id outranks an undated form
+        for spelling, model_ids in spellings.items():
+            if len(model_ids) != 1:
+                out.pop(spelling, None)
+                continue
+            out[spelling] = next(iter(model_ids))
+    return {
+        spelling: model_id
+        for spelling, model_id in sorted(out.items())
+        if canonical_router_model_id(spelling) == spelling
+        and spelling not in ROUTING_MODEL_ALIAS_TARGETS
+        and _resolve_bare_or_dated(spelling) == spelling
+    }
 
 
 def _requested_model_ids(

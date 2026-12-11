@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import json
+import math
 import re
 import uuid
 from collections.abc import Iterable
@@ -11,6 +12,7 @@ from typing import Any, TypeVar, cast
 
 from trusted_router.client_context import parse_client_context, parse_gateway_request_id
 from trusted_router.money import microdollars_to_float
+from trusted_router.openai_safety import valid_digest
 from trusted_router.types import UsageType
 
 T = TypeVar("T")
@@ -188,6 +190,10 @@ class User:
     # GitHub account the user signed up with, kept for abuse review.
     github_login: str | None = None
     github_account_created_at: str | None = None
+    # Whether the payer email PayPal reported on this user's latest captured
+    # top-up equals the account email. Only the boolean is kept, never the
+    # payer's address; None until a capture that reports a payer email.
+    paypal_payer_email_matches: bool | None = None
     identity_verified_at: str | None = None
     identity_verified_name: str | None = None
     veriff_session_id: str | None = None
@@ -206,8 +212,8 @@ class User:
     # a cached display count: every ownership-changing transaction rewrites it.
     owner_workspace_count: int = 0
     # Operator safety states. Either one blocks user-to-user money movement in
-    # both directions; they stay separate because suspension is reversible
-    # while disabling is an account lifecycle decision.
+    # both directions. Disabling also ends every sign-in: an operator's block
+    # sets it and can clear it, and closing an account sets it for good.
     suspended: bool = False
     disabled: bool = False
 
@@ -271,6 +277,9 @@ class Workspace:
     # later reconciliation needs to tell shadows from locally-issued
     # workspaces, and a boolean would not say WHICH home to reconcile against.
     federated_home: str = ""
+
+    # Missing on historical workspace documents; restrictions are opt-in.
+    origin_policy: str = "unrestricted"
 
     def __post_init__(self) -> None:
         # A pre-cause workspace document can still carry the old migration
@@ -362,6 +371,13 @@ def document_pause_causes(
     )
 
 
+# The roles that manage a workspace. A store's add_members never rewrites
+# one, so adding a user by email never demotes an owner or admin. Ownership
+# moves only through transfer_workspace_ownership, which leaves both users
+# managers.
+MANAGER_ROLES = frozenset({"owner", "admin"})
+
+
 @dataclass
 class Member:
     workspace_id: str
@@ -393,6 +409,7 @@ class ApiKey:
     # A peer must never substitute an app row from its own slug namespace.
     federated_app_markup_basis_points: int = 0
     federated_app_owner_user_id: str = ""
+    federated_openai_safety_identifier: str = ""
     disabled: bool = False
     management: bool = False
     limit_microdollars: int | None = None
@@ -412,8 +429,20 @@ class ApiKey:
     # Creation-time admission policy. Strict keys keep one counter shard and
     # count every in-flight hold against each configured UTC window.
     budget_strict: bool = False
+    # Creation-time admission policy: Python admits every request on the key.
+    # The fast path edge answers none of them (gwstate.ParseKey reads the key
+    # as key_limit, with a cap or without) and Python's pilot keeps the key
+    # off a lease (fastpath_frontdoor.pilot_key_capped), so each request's
+    # estimate is in the key's rows (`reserved`) from the moment it is
+    # admitted. Set on every chat page key, from whose rows a member's
+    # reissue counts their allowance (routes/internal/chat_browser_key.py).
+    python_admission_only: bool = False
     budget_alerted: dict[str, str] = field(default_factory=dict)
     include_byok_in_limit: bool = True
+    # Lenient request parsing: the gateway drops unknown and unsupported
+    # request parameters (naming them in a response header) instead of
+    # refusing the request. False keeps the strict contract.
+    lenient: bool = False
     usage_microdollars: int = 0
     byok_usage_microdollars: int = 0
     expires_at: str | None = None
@@ -925,6 +954,7 @@ class GatewayAuthorization:
     # Total TrustedRouter fee, not an additive surcharge. Zero means standard
     # catalog pricing. Signed receipts currently freeze 1,200 (12%).
     receipt_fee_basis_points: int = 0
+    rampart_fee_basis_points: int | None = None
     custom_model_id: str | None = None
     custom_model_revision: int | None = None
     custom_model_markup_basis_points: int = 0
@@ -1015,6 +1045,17 @@ class GatewayAuthorization:
             return 0
         return max(0, int(self.key_reserved_microdollars))
 
+    def rampart_external_usage(
+        self, success: bool, selected_usage_type: UsageType | str, generation: Generation | None,
+    ) -> int | None:
+        """None is ordinary billing; zero is a scanned BYOK generation with no external usage."""
+        if not (success and self.rampart_fee_basis_points and UsageType.coerce(selected_usage_type).is_byok()):
+            return None
+        value = generation.rampart_byok_reference_microdollars if generation is not None else None
+        if type(value) is not int or value < 0:
+            raise ValueError("scanned BYOK settlement is missing its frozen external usage")
+        return value
+
     def record_finalization(
         self,
         *,
@@ -1050,6 +1091,13 @@ class GatewayAuthorization:
         )
         if self.gateway_request_id is None and generation is not None:
             self.gateway_request_id = generation.gateway_request_id
+
+
+def authorization_is_synthetic(authorization: Any) -> bool:
+    """Whether our own synthetic monitor made the request: authorize puts this
+    tag on the monitor key's. A customer may set the same tag on their own."""
+    tags = getattr(authorization, "tags", None)
+    return isinstance(tags, dict) and tags.get("purpose") == "synthetic_monitoring"
 
 
 @dataclass(frozen=True)
@@ -1107,6 +1155,8 @@ class Generation:
     # Registered OAuth app attribution, distinct from the free-form `app`
     # request metadata above.
     app_id: str = ""
+    # Only populated for scanned BYOK. External usage is never a workspace debit.
+    rampart_byok_reference_microdollars: int | None = None
     app_markup_microdollars: int = 0
     custom_model_markup_microdollars: int = 0
     usage_estimated: bool = True
@@ -1281,8 +1331,13 @@ class Generation:
         app_markup_microdollars: int = 0,
         custom_model_markup_microdollars: int = 0,
         operator_cost_microdollars: int | None = None,
+        rampart_byok_reference_microdollars: int | None = None,
     ) -> Generation:
-        elapsed = max(float(body.get("elapsed_seconds") or 0.001), 0.001)
+        # An async-v1 settle's body carries no timing. Unknown is not a
+        # millisecond: that would record a thousand times its output tokens
+        # as its speed.
+        stated = float(body.get("elapsed_seconds") or 0)
+        elapsed = max(stated, 0.001) if 0 < stated < math.inf else None
         first_token_raw = body.get("first_token_seconds") or body.get("time_to_first_token_seconds")
         first_token = max(float(first_token_raw), 0.001) if first_token_raw is not None else None
         first_byte_raw = body.get("first_byte_seconds") or body.get("time_to_first_byte_seconds")
@@ -1305,13 +1360,14 @@ class Generation:
             provider_name=provider_name,
             app=app,
             app_id=authorization.app_id,
+            rampart_byok_reference_microdollars=rampart_byok_reference_microdollars,
             app_markup_microdollars=app_markup_microdollars,
             custom_model_markup_microdollars=custom_model_markup_microdollars,
             tokens_prompt=input_tokens,
             tokens_completion=output_tokens,
             total_cost_microdollars=actual_cost_microdollars,
             usage_type=UsageType.coerce(usage_type or authorization.usage_type),
-            speed_tokens_per_second=output_tokens / elapsed,
+            speed_tokens_per_second=output_tokens / elapsed if elapsed is not None else 0.0,
             finish_reason=str(body.get("finish_reason") or "stop"),
             status=str(body.get("status") or "success"),
             streamed=bool(body.get("streamed", False)),
@@ -1335,7 +1391,9 @@ class Generation:
             # control-plane activity index never persists them.
             tool_calls=None,
             provider=provider,
-            elapsed_milliseconds=_seconds_to_milliseconds(elapsed),
+            elapsed_milliseconds=(
+                _seconds_to_milliseconds(elapsed) if elapsed is not None else None
+            ),
             first_token_milliseconds=(
                 _seconds_to_milliseconds(first_token) if first_token is not None else None
             ),
@@ -1514,7 +1572,9 @@ class ProviderBenchmarkSample:
     error_status: int | None = None
     # Truncated upstream/provider error detail from synthetic probes. Organic
     # samples leave it None; privacy-safe because this is a provider error
-    # string, never tenant content.
+    # string, never tenant content. A synthetic success that needed the probe's
+    # budget retry carries "probe_budget_escalated max_tokens=N->2048" here;
+    # readers classify a sample by status first.
     error_message: str | None = None
     region: str | None = None
     # Internal-only provenance: "organic" (real production traffic),
@@ -1554,7 +1614,13 @@ class ProviderBenchmarkSample:
             input_tokens=generation.tokens_prompt,
             output_tokens=generation.tokens_completion,
             total_cost_microdollars=generation.total_cost_microdollars,
-            speed_tokens_per_second=generation.speed_tokens_per_second,
+            # A generation with no time says 0 for its speed; a sample can say
+            # it does not know, so no median counts it.
+            speed_tokens_per_second=(
+                None
+                if generation.elapsed_milliseconds is None and not generation.speed_tokens_per_second
+                else generation.speed_tokens_per_second
+            ),
             elapsed_milliseconds=generation.elapsed_milliseconds,
             first_token_milliseconds=generation.first_token_milliseconds,
             ttfb_milliseconds=generation.ttfb_milliseconds,
@@ -2029,6 +2095,17 @@ class ApiKeyAuthContext:
     boot_record_body: str | None = None
     # Distinguish a completed missing-row lookup from an unfetched boot.
     boot_record_loaded: bool = False
+    # An operator blocked, or they closed, the account of the key's creator.
+    creator_disabled: bool = False
+
+    @property
+    def barred(self) -> bool:
+        """Whether the key would let a blocked person carry on without signing in.
+
+        A management key made with another names the same creator. Inference
+        keys are for the workspace's own pause to stop.
+        """
+        return self.api_key.management and self.creator_disabled
 
 
 @dataclass
@@ -2223,6 +2300,7 @@ def federated_workspace_from_record(record: dict[str, Any]) -> Workspace:
     return Workspace(
         id=str(record.get("workspace_id") or ""),
         name=FEDERATED_WORKSPACE_NAME,
+        origin_policy=str(record.get("workspace_origin_policy", "unrestricted")),
         owner_user_id="",
         deleted=False,
         content_storage_enabled=False,
@@ -2286,6 +2364,7 @@ def federated_api_key_from_record(record: dict[str, Any]) -> ApiKey:
         federated_app_suspended=bool(record.get("app_suspended", False)),
         federated_app_markup_basis_points=int(record.get("app_markup_basis_points") or 0),
         federated_app_owner_user_id=str(record.get("app_owner_user_id") or ""),
+        federated_openai_safety_identifier=valid_digest(record.get("openai_safety_identifier")),
         disabled=bool(record.get("disabled", False)),
         management=False,  # never federated; the home plane refuses to serve them
         limit_microdollars=record.get("limit_microdollars"),
@@ -2294,6 +2373,8 @@ def federated_api_key_from_record(record: dict[str, Any]) -> ApiKey:
         limit_monthly_microdollars=record.get("limit_monthly_microdollars"),
         budget_alert_only=bool(record.get("budget_alert_only", False)),
         budget_strict=bool(record.get("budget_strict", False)),
+        # A peer plane's gateway asks its own control plane for the setting.
+        lenient=bool(record.get("lenient", False)),
         include_byok_in_limit=bool(record.get("include_byok_in_limit", True)),
         expires_at=record.get("expires_at"),
         federated_home=str(record.get("revision") or "") or "federated",

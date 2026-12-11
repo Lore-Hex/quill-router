@@ -6,18 +6,22 @@ request or a social action is not required for access.
 
 ## Credit and eligibility
 
-Enrolled accounts receive 150,000 microdollars at signup and can earn 30,000 per
-available action. The four available actions are starring the repository on
+Enrollment does not increase starter credit. Eligible signups receive the ordinary
+$0.30 by default; there is no separate social signup grant. The popup, Credits
+invitation and claims unlock only after the enrolled account has a recorded paid
+top-up. Promotional grants, transfers and spending free credit do not count.
+After that, each available action earns $0.03. The four available actions are starring the repository on
 GitHub, following TrustedRouter and its founder on X, and following TrustedRouter
-on LinkedIn. Completing all four brings the campaign total to 270,000 microdollars.
+on LinkedIn. Completing all four earns $0.12 in addition to starter credit.
 A configured official YouTube channel adds a fifth action, bringing the maximum
-to 300,000 microdollars ($0.30). These are dollar credits, not a guaranteed number
+earned from actions to $0.15. These are dollar credits, not a guaranteed number
 of tokens; token usage depends on model pricing.
 
 Existing accounts are not enrolled retroactively. Existing signup exclusions
 continue to apply, including delegated signups and accounts that do not qualify
 for starter credit. Accounts created while rewards are disabled retain the normal
-signup-credit behavior and are not retroactively enrolled when rewards return.
+signup-credit behavior ($0.30 by default for eligible new accounts) and are not
+retroactively enrolled when rewards return. This does not change existing balances.
 
 The allowance belongs to the account and its original signup workspace. Switching
 workspaces, spending credit, or repeating an action does not reset it. Losing
@@ -27,9 +31,13 @@ expiration date.
 
 ## User experience
 
-Rewards are available immediately during onboarding and later from Credits. Users
-can dismiss the offer and return without repeated automatic popups. The offer must
-not cover the one-time API-key reveal.
+Eligible customers can open rewards from Credits. On a Credits checkout success
+return, the offer can open once the account is eligible, even before its first
+API call. A pending return only opens the offer if the account becomes eligible
+while that page is open. The page checks again after 2, 5 and 10 seconds and
+when the customer returns to the tab. These checks use account-level eligibility.
+They do not verify an individual payment. Onboarding and ordinary console
+visits keep the offer available through its manual invitation.
 
 Each action opens its social destination and requests the credit. This does not
 verify a follow or star, require account linking, or prove social engagement.

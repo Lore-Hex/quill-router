@@ -33,6 +33,7 @@ from scripts.pricing.base import (
     ProviderPricingResult,
     validate,
 )
+from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.model_ids import mapped_or_canonical_model_id, remember_upstream_id
 from scripts.pricing.openai_catalog import positive_int
@@ -72,6 +73,7 @@ EXPECTED_MODELS = [
 # Together native model id → OR-canonical id. Add/extend as new models
 # get keyed providers in catalog.py.
 _NATIVE_TO_OR_ID = {
+    "elorian-labs/glimpse-1.0": "elorian/glimpse",
     "meta-llama/Llama-3-8b-chat-hf": "meta-llama/llama-3-8b-chat",
     "meta-llama/Llama-3.1-8B-Instruct-Turbo": "meta-llama/llama-3.1-8b-instruct",
     "meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo": "meta-llama/llama-3.1-8b-instruct",
@@ -182,10 +184,10 @@ def fetch() -> ProviderPricingResult:
         follow_redirects=True,
         transport=transport,
     ) as client:
-        models_response = client.get(URL, headers=headers)
+        models_response = catalog_get(client, URL, headers=headers)
         models_response.raise_for_status()
         payload = models_response.json()
-        endpoints_response = client.get(SERVERLESS_ENDPOINTS_URL, headers=headers)
+        endpoints_response = catalog_get(client, SERVERLESS_ENDPOINTS_URL, headers=headers)
         endpoints_response.raise_for_status()
         endpoints_payload = endpoints_response.json()
         endpoint_rows = (
@@ -212,7 +214,9 @@ def fetch() -> ProviderPricingResult:
             and row.get("type") == "chat"
             and isinstance(row.get("id"), str)
         }
-        for model_id in EXPECTED_MODELS:
+        # This model is callable and priced, but sometimes omitted from the
+        # serverless feed. A definitive unavailability must still retire it.
+        for model_id in (*EXPECTED_MODELS, "elorian/glimpse"):
             native_id = UPSTREAM_ID_MAP.get(model_id)
             if (
                 native_id is None

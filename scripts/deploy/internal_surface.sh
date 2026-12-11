@@ -375,6 +375,7 @@ fi
 ENV_VARS=(
   "TR_ENVIRONMENT=production"
   "TR_SERVICE_SURFACE=internal"
+  "TR_WORKSPACE_ORIGIN_PEER_CHECKS_ENABLED=true"
   "TR_RELEASE=$(legacy_env_required TR_RELEASE)"
   "TR_TRUSTED_DOMAIN=$(legacy_env_required TR_TRUSTED_DOMAIN)"
   "TR_TRUSTED_DOMAIN_ALIASES=$(legacy_env_required TR_TRUSTED_DOMAIN_ALIASES)"
@@ -416,6 +417,7 @@ ENV_VARS=(
 # Preserve the federation and synthetic switches exactly as the legacy
 # revision carries them; an absent optional value is simply not rendered.
 for optional_plain_name in \
+  TR_JUICE_DESIGNS_ENABLED \
   TR_FEDERATION_HOME_BASE_URL \
   TR_FEDERATION_CREDIT_PEER_BASE_URL \
   TR_FEDERATION_DEFERRED_SETTLEMENT_ENABLED \

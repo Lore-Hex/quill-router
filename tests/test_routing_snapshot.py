@@ -142,6 +142,21 @@ def test_the_snapshot_lists_the_catalog_in_catalog_order(live) -> None:
     assert [p.slug for p in snapshot.providers] == sorted(catalog_data.PROVIDERS)
 
 
+def test_live_inputs_exclude_rerank_and_compiler_also_filters_it(live, settings) -> None:
+    snapshot, inputs = live
+    rerank_models = tuple(model for model in catalog_registry.MODELS.values() if model.supports_rerank)
+    assert rerank_models
+    rerank_ids = {model.id for model in rerank_models}
+    rerank_endpoints = tuple(endpoint for endpoint in catalog_registry.MODEL_ENDPOINTS.values()
+                             if endpoint.model_id in rerank_ids)
+    assert rerank_endpoints
+    assert not any(model.supports_rerank for model in inputs.models)
+    assert not any(endpoint.model_id in rerank_ids for endpoint in inputs.endpoints)
+    unfiltered = replace(inputs, models=(*inputs.models, *rerank_models),
+                         endpoints=(*inputs.endpoints, *rerank_endpoints))
+    assert canonical_snapshot_bytes(_compile(settings, unfiltered)) == canonical_snapshot_bytes(snapshot)
+
+
 def test_every_epoch_price_is_the_effective_endpoint_price_at_that_instant(live) -> None:
     snapshot, inputs = live
     raw = {e.id: e for e in inputs.endpoints}
@@ -419,6 +434,64 @@ def test_min_privacy_and_require_parameters_spellings_are_what_routing_parses(li
             assert mine == python, body
 
 
+_MISTRAL_EXPLICIT_ORIGIN = {
+    ("mistral", "mistralai/mistral-embed"), ("mistral", "mistralai/codestral-embed"),
+    ("mistral", "mistralai/voxtral-mini-tts-3"), ("mistral", "mistralai/voxtral-mini-transcribe-3"),
+    ("mistral", "mistralai/voxtral-small-transcribe-3"),
+}
+
+_QCP_1044_NEW_EXPLICIT_ORIGIN = {
+    ("grok", "x-ai/grok-imagine-image-2.0"),
+    ("minimax", "minimax/speech-2.8-hd"),
+    ("minimax", "minimax/speech-2.8-turbo"),
+    ("google-ai-studio", "google/gemini-decision-1"),
+    ("openai", "openai/gpt-image-2.6-flare"),
+    ("openai", "openai/gpt-image-2.6-sunburst"),
+    ("bfl", "black-forest-labs/flux-3-image-klein"),
+    ("tencent", "tencent/hy-image-v3.5-preview"),
+    ("alibaba", "qwen/qwen-image-3"),
+    ("alibaba", "qwen/qwen-image-3-pro"),
+    ("alibaba", "qwen/qwen-image-2.1-pro"),
+    ("alibaba", "qwen/qwen-image-2.1-turbo"),
+    ("google-ai-studio", "google/gemini-nano-banana-3"),
+    ("azure", "microsoft/microsoft-decision-1.1"),
+    ("krea", "krea/krea-2-large"),
+    ("krea", "krea/krea-2-medium-turbo"),
+    ("recraft", "recraft/recraft-v4.1-flash-v2"),
+    ("byteplus", "bytedance-seed/seedream-4.5"),
+    ("byteplus", "bytedance-seed/seedream-5-0-flash"),
+    ("byteplus", "bytedance-seed/seedream-5-0-pro"),
+    ("deepinfra", "qwen/qwen3-reranker-0.6b"),
+    ("elevenlabs", "elevenlabs/eleven-v4"),
+    ("elevenlabs", "elevenlabs/eleven-v4-turbo"),
+    ("elevenlabs", "elevenlabs/eleven-v3-conversational"),
+    ("elevenlabs", "elevenlabs/eleven-flash-v2"),
+    ("deepinfra", "qwen/qwen3-reranker-8b"),
+    ("deepinfra", "hexgrad/kokoro-82m"),
+    ("deepinfra", "canopylabs/orpheus-3b-0.1-ft"),
+    ("deepinfra", "sesame/csm-1b"),
+    ("deepinfra", "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b"),
+    ("deepinfra", "nace-ai/drex-max"),
+    ("deepinfra", "nace-ai/drex-max-finance"),
+    ("upstage", "upstage/solar-decide"),
+    ("upstage", "upstage/solar-decide-flash"),
+    ("siliconflow", "jaredpalmer/kev-4b"),
+    ("deepinfra", "qwen/qwen3-asr-0.6b"),
+    ("together", "nvidia/parakeet-tdt-0.6b-v3"),
+    ("openai", "openai/gpt-transcribe"),
+    ("elevenlabs", "elevenlabs/scribe-v2"),
+    ("elevenlabs", "elevenlabs/scribe-v2-medical"),
+    ("deepinfra", "qwen/qwen3-asr-1.7b"),
+    ("deepinfra", "nvidia/nemotron-3.5-transcribe"),
+    ("cohere", "cohere/command-r7b-12-2024"),
+    ("cohere", "cohere/command-r-08-2024"),
+    ("cohere", "cohere/command-r-plus-08-2024"),
+    ("perceptron-inc", "perceptron/perceptron-mk1.5"),
+    ("baseten", "decision-models/baseten-bison-latest"),
+    ("baseten", "decision-models/baseten-groundhog-latest"),
+}
+
+
 def test_gateway_regions_agree_with_the_provider_contract(live, settings) -> None:
     snapshot, inputs = live
     raw = {e.id: e for e in inputs.endpoints}
@@ -430,14 +503,19 @@ def test_gateway_regions_agree_with_the_provider_contract(live, settings) -> Non
         endpoint = raw[entry.id]
         rule = entry.gateway_regions
         assert rule.requires_explicit_origin == (
-            endpoint.provider in {"amazon-bedrock", "maple"}
+            endpoint.provider in {"amazon-bedrock", "maple", "lyber", "doubleword"}
             or (endpoint.provider, endpoint.model_id) in {
+                ("tinfoil", "thinkingmachines/inkling-2-small"),
+                ("tinfoil", "qwen/qwen3-embedding-0.6b-tinfoil"),
+                ("scaledown", "scaledown/toolcall"),
                 ("cloudflare-workers-ai", "cloudflare/clairic"),
                 ("regolo", "cloudflare/clef-flash"),
                 ("baseten", "decision-models/baseten-elephant-9b-latest"),
                 ("baseten", "decision-models/baseten-mammoth-27b-latest"),
                 ("baseten", "decision-models/baseten-joey-2b-latest"),
                 ("near-ai", "z-ai/glm-5.3-flash"),
+                *_MISTRAL_EXPLICIT_ORIGIN,
+                *_QCP_1044_NEW_EXPLICIT_ORIGIN,
             }
         )
         for region in sorted(regions):
@@ -470,6 +548,7 @@ def test_the_request_region_is_checked_even_when_it_is_not_configured(live) -> N
     pipeline = inspect.getsource(authorize_candidates.resolve_candidates)
     assert " ".join('''request.body_region or (
         "" if candidate_endpoint.provider in {"amazon-bedrock", "maple"}
+        or candidate_endpoint.provider in EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER
         or (candidate_endpoint.provider, candidate_endpoint.model_id)
         in EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL else region
     )'''.split()) in " ".join(pipeline.split())
@@ -494,15 +573,20 @@ def test_the_request_region_is_checked_even_when_it_is_not_configured(live) -> N
         rule = entry.gateway_regions
         for body_region in (None, "", "europe-west4", "us-east4", "unknown-region"):
             checked = _gateway_region(settings, rule, body_region)
-            explicit_origin = endpoint.provider in {"amazon-bedrock", "maple"} or (
+            explicit_origin = endpoint.provider in {"amazon-bedrock", "maple", "lyber", "doubleword"} or (
                 endpoint.provider, endpoint.model_id
             ) in {
+                ("tinfoil", "thinkingmachines/inkling-2-small"),
+                ("tinfoil", "qwen/qwen3-embedding-0.6b-tinfoil"),
+                ("scaledown", "scaledown/toolcall"),
                 ("cloudflare-workers-ai", "cloudflare/clairic"),
                 ("regolo", "cloudflare/clef-flash"),
                 ("baseten", "decision-models/baseten-elephant-9b-latest"),
                 ("baseten", "decision-models/baseten-mammoth-27b-latest"),
                 ("baseten", "decision-models/baseten-joey-2b-latest"),
                 ("near-ai", "z-ai/glm-5.3-flash"),
+                *_MISTRAL_EXPLICIT_ORIGIN,
+                *_QCP_1044_NEW_EXPLICIT_ORIGIN,
             }
             python = body_region or ("" if explicit_origin else choose_region(us_only, body_region or None))
             assert checked == python

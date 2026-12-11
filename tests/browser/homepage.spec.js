@@ -1,5 +1,6 @@
 const { test, expect } = require("@playwright/test");
 const { devices } = require("@playwright/test");
+const { lifecycleNow } = require("./lifecycle_clock");
 
 // The default project is Desktop Chrome. The same scenarios run again as an
 // iPhone 13 (Chromium with the phone's viewport, touch and user agent).
@@ -8,19 +9,23 @@ delete phone.defaultBrowserType;
 
 const scenarios = () => {
 
-  test("exchange banner is visible, fits and records the outbound click", async ({ page }, testInfo) => {
+  test("homepage banner fits and links to the active promotion", async ({ page }, testInfo) => {
     await page.goto("/?utm_source=homepage-browser-test");
-    const banner = page.locator('[data-token-exchange-banner]');
+    // The route suspension takes effect before the advertised promotion ends.
+    const suspended = lifecycleNow() >= Date.parse("2026-11-27T00:00:00Z");
+    const banner = page.locator(suspended ? '[data-token-exchange-banner]' : '[data-glm-offer-banner]');
     await expect(banner).toBeVisible();
     expect(await banner.boundingBox()).toMatchObject({x:0});
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-    await page.screenshot({path:testInfo.outputPath('exchange-banner.png')});
-    await page.route('https://nytokenexchange.com/**', route => route.fulfill({body:'Exchange destination'}));
-    const event = page.waitForRequest(request => request.url().endsWith('/analytics/events')
-      && request.postDataJSON()?.event === 'home.token_exchange_clicked');
+    await page.screenshot({path:testInfo.outputPath('offer-banner.png')});
+    if (suspended) {
+      await expect(banner).toHaveAttribute("href", /^https:\/\/nytokenexchange\.com\//);
+      await expect(page.locator('[data-glm-offer-banner]')).toHaveCount(0);
+      return;
+    }
+    await expect(banner).toContainText("Ends Nov 27, 2026");
     await banner.click();
-    expect((await event).postDataJSON()).toEqual({event:'home.token_exchange_clicked'});
-    await expect(page).toHaveURL(/nytokenexchange\.com\/\?utm_source=trustedrouter.com/);
+    await expect(page).toHaveURL(/\/models\/fortanix\/glm-5\.3-flash$/);
   });
 
   test("new homepage searches models and opens the existing sign-in dialog", async ({ page }, testInfo) => {
@@ -66,7 +71,7 @@ const scenarios = () => {
       await expect(page.locator("#homepage-nav")).not.toBeVisible();
       await expect(page.locator(".trnav .signin")).toBeVisible();
       await expect(page.locator(".trnav .search span[aria-hidden='true']")).toHaveText("Search models", { useInnerText: true });
-      await expect(page.locator(".trnav .search")).toHaveAccessibleName(/^Search \d+ models/);
+      await expect(page.locator(".trnav .search")).toHaveAccessibleName(/^Search the model catalog/);
       await page.locator(".trnav .search").click();
       await expect(page.getByRole("dialog", { name: "Find a model" })).toBeVisible();
       await page.getByRole("searchbox").press("Escape");
@@ -98,11 +103,11 @@ test.describe("iPhone 13", () => {
 
 test.describe("smallest phones", () => {
   test.use({ viewport: { width: 320, height: 700 } });
-  test("header keeps Sign in and a short search label at 320px", async ({ page }) => {
+  test("header keeps Sign up and a short search label at 320px", async ({ page }) => {
     await page.goto("/");
     await expect(page.locator(".trnav .signin")).toBeVisible();
-    await expect(page.locator(".trnav .search span[aria-hidden='true']")).toHaveText(/^models$/i, { useInnerText: true }); // capitalised by CSS
-    await expect(page.locator(".trnav .search")).toHaveAccessibleName(/^Search \d+ models/);
+    await expect(page.locator(".trnav .search span[aria-hidden='true']")).toHaveText("Models", { useInnerText: true }); // capitalised by CSS, as on /models
+    await expect(page.locator(".trnav .search")).toHaveAccessibleName(/^Search the model catalog/);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   });
 });

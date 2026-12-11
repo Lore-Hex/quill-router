@@ -33,6 +33,8 @@ from trusted_router.provider_lifecycle import provider_model_retired
 
 SLUG = "azure"
 DECISION_MODEL_ID = "microsoft/microsoft-decision-1"
+DECISION_11_MODEL_ID = "microsoft/microsoft-decision-1.1"
+DECISION_DEPLOYMENTS = {DECISION_MODEL_ID: "tr-decision-1", DECISION_11_MODEL_ID: "tr-decision-1-1"}
 URL = (
     "https://prices.azure.com/api/retail/prices"
     "?$filter=serviceName%20eq%20%27Foundry%20Models%27"
@@ -74,6 +76,7 @@ class RetailRule:
 
 _CANONICAL_IDS: dict[str, str] = {
     "microsoft-decision-1": DECISION_MODEL_ID,
+    "microsoft-decision-1.1": DECISION_11_MODEL_ID,
     "claude-haiku-4-5": "anthropic/claude-haiku-4.5",
     "claude-opus-4-1": "anthropic/claude-opus-4.1",
     "claude-opus-4-5": "anthropic/claude-opus-4.5",
@@ -117,6 +120,11 @@ _RETAIL_RULES: dict[str, RetailRule] = {
         ("Microsoft Decision 1",),
         # Microsoft's single meter bills input; decision outputs are free.
         input_only_meter="Microsoft Decision 1 1M Tokens",
+    ),
+    DECISION_11_MODEL_ID: RetailRule(
+        "Microsoft Decision Models",
+        ("Decision 1.1",),
+        input_only_meter="Decision 1.1 Gl 1M Tokens",
     ),
     "cohere/command-a": RetailRule("Cohere Models", ("command a",), ("command a plus",)),
     "cohere/command-a-plus-05-2026": RetailRule(
@@ -283,6 +291,7 @@ _RETAIL_RULES: dict[str, RetailRule] = {
 # is reviewed, updated, deployed with NoAutoUpgrade, and canaried.
 _ALLOWED_MODEL_VERSIONS: dict[str, tuple[str, ...]] = {
     DECISION_MODEL_ID: ("1",),
+    DECISION_11_MODEL_ID: ("1",),
     "cohere/command-a": ("1",),
     "cohere/command-a-plus-05-2026": ("1",),
     "deepseek/deepseek-v3.2": ("1",),
@@ -322,9 +331,10 @@ def canonical_model_id(native_name: str) -> str | None:
 
 
 def deployment_name(native_name: str) -> str:
-    if canonical_model_id(native_name) == DECISION_MODEL_ID:
+    model_id = canonical_model_id(native_name)
+    if model_id and model_id in DECISION_DEPLOYMENTS:
         # Azure reserves 'microsoft' in customer deployment names.
-        return "tr-decision-1"
+        return DECISION_DEPLOYMENTS[model_id]
     value = re.sub(r"[^a-z0-9-]+", "-", native_name.strip().lower()).strip("-")
     return value[:64]
 

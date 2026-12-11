@@ -96,6 +96,7 @@ PROVIDER_BRANDS: dict[str, ProviderBrand] = {
     "nextbit": ProviderBrand("https://nextbit256.com/"),
     "nextbit-eu": ProviderBrand("https://nextbit256.com/"),
     "perceptron": ProviderBrand("https://perceptron.cloud/"),
+    "perceptron-inc": ProviderBrand("https://www.perceptron.inc/"),
     "perplexity": ProviderBrand("https://www.perplexity.ai/"),
     "reka": ProviderBrand("https://www.reka.ai/"),
     "riverflow": ProviderBrand("https://www.riverflow.ai/"),
@@ -107,6 +108,16 @@ PROVIDER_BRANDS: dict[str, ProviderBrand] = {
     "lyceum": ProviderBrand("https://lyceum.technology/"),
     "hixtube": ProviderBrand("https://hixtube.com/"),
     "greenference": ProviderBrand("https://greenference.com/"),
+    "doubleword": ProviderBrand(
+        "https://doubleword.ai/",
+        resources=(("Realtime API", "https://docs.doubleword.ai/inference-api/realtime-inference"),
+                   ("Terms of service", "https://doubleword.ai/terms-of-service/")),
+    ),
+    "lyber": ProviderBrand(
+        "https://www.lyber.ai/",
+        resources=(("API documentation", "https://www.lyber.ai/docs/"),
+                   ("Terms of service", "https://www.lyber.ai/terms/")),
+    ),
     "negbeta": ProviderBrand(
         "https://negbeta.com/",
         description=(
@@ -211,7 +222,6 @@ PROVIDER_BRANDS: dict[str, ProviderBrand] = {
     "ltx": ProviderBrand("https://ltx.io/"),
     "makora": ProviderBrand("https://www.makora.com/"),
     "meta": ProviderBrand("https://www.meta.com/"),
-    "openrouter": ProviderBrand("https://openrouter.ai"),
     "minimax": ProviderBrand("https://www.minimax.io/"),
     "mistral": ProviderBrand("https://mistral.ai/"),
     "morph": ProviderBrand("https://www.morphllm.com/"),

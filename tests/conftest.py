@@ -1,7 +1,27 @@
 from __future__ import annotations
 
-import functools
 import os
+
+# The per-test footprint recorder, opt-in (the Test map workflow's shards set
+# TR_TESTMAP_OUT). Imported before anything else so the application's
+# import-time reads and memoized functions are recorded; see the module.
+if os.environ.get("TR_TESTMAP_OUT"):
+    import scripts.ci.testmap_recorder  # noqa: F401
+
+    pytest_plugins = ["scripts.ci.testmap_recorder"]
+
+# Before anything slow (after the footprint recorder, which must see it run):
+# on macOS the `pytest` script leaks kernel memory.
+import tests.macos_launch_guard  # noqa: E402,F401 - import-time side effect
+
+# In GitHub Actions, the session records its failed test IDs for the shadow
+# selection's comparison (scripts/ci/failure_record.py; ci.yml's test job
+# uploads the record whatever the outcome).
+if os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_TEMP"):
+    pytest_plugins = [*globals().get("pytest_plugins", []), "scripts.ci.failure_record"]
+
+import functools
+import threading
 from collections.abc import Callable, Iterator
 
 import pytest
@@ -33,12 +53,14 @@ from tests.fixture_routes import (
     record_the_session_catalog,
     start_from_the_session_catalog,
 )
+
+# Fortanix's 2026-11-27 suspension: live-route tests opt in by name.
+from tests.fortanix_live import fortanix_route_live  # noqa: F401 - shared fixture
 from trusted_router import catalog_data, catalog_registry, post_commit
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.money import MICRODOLLARS_PER_DOLLAR
 from trusted_router.routes import catalog as catalog_routes
-from trusted_router.routes.wallet_oauth import reset_attach_send_limits
 from trusted_router.storage import STORE, InMemoryStore, configure_store
 
 
@@ -84,6 +106,29 @@ def optional_executor(monkeypatch: pytest.MonkeyPatch, reset_store: None):
     assert executor.in_flight == 0
 
 
+def _sentry_threads() -> dict[int | None, str]:
+    return {t.ident: t.name for t in threading.enumerate() if t.name.startswith("sentry")}
+
+
+@pytest.fixture(autouse=True)
+def no_sentry_thread_outlives_its_test() -> Iterator[None]:
+    """A Sentry SDK thread a test starts must be gone when the test ends.
+
+    The SDK's threads (sentry.monitor, the transport's BackgroundWorker) are
+    process-wide. One left running lands in whichever test the xdist worker
+    runs next: the async-settle oracle's execution guard rightly refuses any
+    pre-existing worker thread, so a leak here showed up there as unrelated,
+    order-dependent failures. Fail the test that started the thread instead.
+    A real client in a test should pass enable_backpressure_handling=False
+    (Client.close() only flags the monitor thread, which then sleeps for up to
+    its 10 s interval) and a transport that runs no worker, and close() it.
+    """
+    before = _sentry_threads()
+    yield
+    leaked = {ident: name for ident, name in _sentry_threads().items() if ident not in before}
+    assert not leaked, f"Sentry SDK thread(s) outlived the test: {sorted(leaked.values())}"
+
+
 @pytest.fixture(autouse=True)
 def lock_order_guard(request: pytest.FixtureRequest):
     """Check read-write transactions reaching the two instrumented funnels.
@@ -104,12 +149,29 @@ def lock_order_guard(request: pytest.FixtureRequest):
 
 
 @pytest.fixture(autouse=True)
+def clear_agent_cost_guide_caches() -> Iterator[None]:
+    """No guide context or expiry schedule may outlive a test's catalog inputs."""
+    from trusted_router import agent_cost_guides
+
+    caches = (agent_cost_guides._opencode_context, agent_cost_guides._gateway_cost_context,
+              agent_cost_guides._claude_code_context, agent_cost_guides._catalog_expiries)
+    for cache in caches:
+        cache.cache_clear()
+    yield
+    for cache in caches:
+        cache.cache_clear()
+
+
+@pytest.fixture(autouse=True)
 def reset_store() -> None:
     if not isinstance(STORE.target, InMemoryStore):
         configure_store(InMemoryStore())
     STORE.reset()
-    # Per-process send counters key on user ids, which repeat after a reset.
-    reset_attach_send_limits()
+    # The auto-refill follow-ups are process memory: each test starts with
+    # none noted, turned off as on a surface that owns no payments.
+    from trusted_router.services import refill_followups
+
+    refill_followups.FOLLOW_UPS = refill_followups.RefillFollowUps()
 
 
 @pytest.fixture(autouse=True)
@@ -164,6 +226,32 @@ def reset_analytics_status_cache(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def fresh_routing_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Process-local routing hints (provider funding holds, affinity) never
+    outlive the test that created them."""
+    from trusted_router.routes.internal import gateway
+    from trusted_router.routing_state import RoutingState
+
+    monkeypatch.setattr(gateway, "ROUTING_STATE", RoutingState())
+
+
+@pytest.fixture(autouse=True)
+def offline_mail_domains() -> Iterator[None]:
+    """No test asks real DNS whether a domain takes mail: every domain has an
+    MX record, and the cache starts empty. Tests of the check itself install
+    their own lookup (tests/test_mail_domain.py)."""
+    from trusted_router.services import mail_domain
+
+    mail_domain.set_mail_domain_checker(
+        mail_domain.MailDomainChecker(
+            lambda _name, rdtype, _timeout: ("10 mx.mail.test.",) if rdtype == "MX" else (),
+        )
+    )
+    yield
+    mail_domain.set_mail_domain_checker(None)
+
+
+@pytest.fixture(autouse=True)
 def auto_credit_test_workspaces(monkeypatch: pytest.MonkeyPatch) -> None:
     """Pre-credit every workspace created during a test with starter credit.
 
@@ -206,7 +294,7 @@ def auto_credit_test_workspaces(monkeypatch: pytest.MonkeyPatch) -> None:
         if trial_credit_microdollars is None:
             self.credit_workspace_once(
                 ws.id,
-                # This is test execution budget, not the product's $0.30
+                # This is test execution budget, not the product's ordinary
                 # signup grant. Some billing tests reserve more than ten
                 # cents to exercise large-request and tool-cost paths.
                 10 * MICRODOLLARS_PER_DOLLAR,

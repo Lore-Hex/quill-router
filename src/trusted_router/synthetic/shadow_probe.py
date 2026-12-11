@@ -16,6 +16,14 @@ not proven. A missing and extra same-shape sample can cancel within the pass;
 buffered requests still require identity. Exit 0 does not certify settlement:
 run probe_cohort_check with this pass file after settlement, using a ten-minute
 window containing exactly this pass and no other traffic.
+
+A buffered response carries its identity one of two ways. A synchronous settle
+reports it as ``usage.provider_usage.generation_id``. An async-v1 settle the
+router accepted as pending does not: the gateway reports no generation before
+the ledger books it, and instead copies the router's pending block to the top
+level as ``trusted_router_settlement``. Its ``settlement_id`` is
+``<authorization_id>.settle``, from which the router derives the generation ID
+the same way at booking (``storage_models.generation_id_for_authorization``).
 """
 from __future__ import annotations
 
@@ -27,11 +35,13 @@ import uuid
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
 from trusted_router.config import Settings, validate_shadow_probe_key
 from trusted_router.enclave_regions import ENCLAVE_REGIONS
+from trusted_router.storage_models import generation_id_for_authorization
 from trusted_router.synthetic.probes import SyntheticTarget, configured_targets
 from trusted_router.synthetic.shadow_probe_contract import SHAPES, Shape
 
@@ -44,6 +54,10 @@ class ProbeResult:
     shape_name: str
     request_sent_at_us: int | None = None
     response_finished_at_us: int | None = None
+
+
+class MissingUsageIdentity(ValueError):
+    """A buffered 2xx response named no router generation."""
 
 
 DENOMINATOR_PREFIX = "# shadow-probe-pass-v1 "
@@ -96,7 +110,7 @@ def _terminal(payload: dict[str, Any], shape: Shape) -> bool:
                for choice in payload.get("choices", []))
 
 
-def _generation_id(payload: dict[str, Any]) -> str | None:
+def _usage(payload: dict[str, Any]) -> dict[str, Any] | None:
     response = payload.get("response", payload)
     if not isinstance(response, dict):
         return None
@@ -108,11 +122,45 @@ def _generation_id(payload: dict[str, Any]) -> str | None:
         )
     ):
         return None
-    provider_usage = usage.get("provider_usage") if isinstance(usage, dict) else None
+    return usage
+
+
+def _generation_id(payload: dict[str, Any]) -> str | None:
+    usage = _usage(payload)
+    provider_usage = usage.get("provider_usage") if usage is not None else None
     # storage_models.generation_id_for_authorization: gen- + uuid5.hex.
-    # Only usage.provider_usage.generation_id is router-owned wire metadata.
+    # Of the usage fields, only provider_usage.generation_id is router-owned.
     identity = provider_usage.get("generation_id") if isinstance(provider_usage, dict) else None
     return identity if isinstance(identity, str) and re.fullmatch(r"gen-[0-9a-f]{32}", identity) else None
+
+
+def _pending_settlement_generation_id(payload: dict[str, Any]) -> str | None:
+    # The router's 202 view (services/async_settle_handler.settlement), which
+    # the gateway verifies against its authorization before copying it here.
+    response = payload.get("response", payload)
+    block = response.get("trusted_router_settlement") if isinstance(response, dict) else None
+    if not isinstance(block, dict) or _usage(payload) is None:
+        return None
+    settlement_id = block.get("settlement_id")
+    if not isinstance(settlement_id, str):
+        return None
+    # Same split and bound as the router's settlement status route.
+    authorization_id, separator, kind = settlement_id.rpartition(".")
+    if (not separator or kind != "settle" or not 1 <= len(authorization_id) <= 64
+            or type(block.get("v")) is not int or block["v"] != 1
+            or block.get("settlement_status") != "pending"
+            or block.get("status_url") != "/v1/settlements/" + quote(settlement_id, safe="")
+            or not all(type(block.get(name)) is int and block[name] >= 0
+                       for name in ("cost_microdollars", "poll_after_ms"))):
+        return None
+    return generation_id_for_authorization(authorization_id)
+
+
+def _buffered_generation_id(payload: dict[str, Any]) -> str | None:
+    reported, pending = _generation_id(payload), _pending_settlement_generation_id(payload)
+    if reported is not None and pending is not None and reported != pending:
+        return None  # Two router identities for one response: trust neither.
+    return reported or pending
 
 
 def _verify_payload(payload: Any, key: str) -> None:
@@ -211,11 +259,11 @@ async def probe(
                     await response.aread()
                     payload = response.json()
                     _verify_payload(payload, api_key)
-                    generation_id = _generation_id(payload)
+                    generation_id = _buffered_generation_id(payload)
                     if not _terminal(payload, shape):
                         raise ValueError("missing terminal")
                 if not shape.stream and generation_id is None:
-                    raise ValueError("missing router usage identity")
+                    raise MissingUsageIdentity("missing router usage identity")
     except Exception as exc:  # Sample only the class; never provider text or request headers.
         error = type(exc).__name__
         generation_id = None
@@ -224,7 +272,8 @@ async def probe(
     if report is not None:
         status_class = f"{status // 100}xx" if status is not None else "none"
         report(f"{target.name} {shape.name} {status_class} {elapsed}ms"
-               + (f" generation_id={generation_id}" if generation_id else ""))
+               + (f" generation_id={generation_id}" if generation_id else "")
+               + (f" down={error}" if error else ""))
     return ProbeResult("up" if error is None else "down", generation_id, error, shape.name,
                        request_sent_at_us, response_finished_at_us)
 

@@ -19,6 +19,11 @@ from trusted_router.storage import STORE
 # Image routes the tests below ride, priced as their hosts publish them today.
 # Fixed-price models bill per image from FIXED_IMAGE_PRICES_MICRODOLLARS.
 _IMAGE_ROUTES: dict[str, tuple[str, dict[str, Any]]] = {
+    "x-ai/grok-imagine-image-2.0": ("grok", {"upstream_id": "grok-imagine-image-2.0"}),
+    "tencent/hy-image-v3.5-preview": ("tencent", {"upstream_id": "hy-image-v3.5-preview"}),
+    "qwen/qwen-image-3": ("alibaba", {"upstream_id": "qwen-image-3.0"}),
+    "qwen/qwen-image-3-pro": ("alibaba", {"upstream_id": "qwen-image-3.0-pro"}),
+    "qwen/qwen-image-2.1-pro": ("alibaba", {"upstream_id": "qwen-image-2.1-pro"}),
     "google/gemini-3.1-flash-image": (
         "google-ai-studio",
         {
@@ -31,6 +36,7 @@ _IMAGE_ROUTES: dict[str, tuple[str, dict[str, Any]]] = {
     "recraft/recraftv4_1_pro": ("recraft", {"upstream_id": "recraftv4_1_pro"}),
     "decart/lucy-image-2": ("decart", {"upstream_id": "lucy-image-2"}),
     "black-forest-labs/flux-2-klein-4b": ("bfl", {"upstream_id": "flux-2-klein-4b"}),
+    "black-forest-labs/flux-3-image-klein": ("bfl", {"upstream_id": "flux-3-image-klein"}),
     "krea/krea-2-medium": ("krea", {"upstream_id": "krea/krea-2/medium"}),
 }
 
@@ -265,7 +271,14 @@ def test_gateway_authorizes_and_settles_only_image_models(
 
 
 @pytest.mark.parametrize("model_id,provider,quote", [
+    ("x-ai/grok-imagine-image-2.0", "grok", 42_200),
+    ("x-ai/grok-imagine-image-2.0", "grok", 84_400),
+    ("tencent/hy-image-v3.5-preview", "tencent", 25320),
+    ("qwen/qwen-image-3", "alibaba", 26116),
+    ("qwen/qwen-image-3-pro", "alibaba", 36271),
+    ("qwen/qwen-image-2.1-pro", "alibaba", 37277),
     ("black-forest-labs/flux-2-klein-4b", "bfl", 14_770),
+    ("black-forest-labs/flux-3-image-klein", "bfl", 9_495),
     ("krea/krea-2-medium", "krea", 31_650),
 ])
 def test_fixed_price_image_hold_settles_exactly_once(
@@ -289,6 +302,7 @@ def test_fixed_price_image_hold_settles_exactly_once(
             "max_output_tokens": 1,
             "route_type": "images",
             "idempotency_key": "fixed-image-one",
+            "region": "us-central1",
             "request_fingerprint": "b" * 64,
             "additional_cost_reservation_microdollars": quote,
         },

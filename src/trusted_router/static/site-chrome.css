@@ -106,6 +106,28 @@ html {
   background: var(--tr-color-surface-bg);
 }
 
+/* "from NY Token Exchange" beside the header name: plain text after a thin
+   rule, wide screens only, so it never crowds the search box or Sign up. */
+.trnav .brand-parent { display: none; }
+
+@media (min-width: 1201px) {
+  .trnav .brand-parent {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    height: 24px;
+    margin-left: -14px;
+    padding-left: 14px;
+    border-left: 1px solid var(--tr-color-line-control);
+    color: var(--tr-color-text-secondary);
+    font: 400 14px/1 var(--tr-font-family-sans);
+    text-decoration: none;
+    white-space: nowrap;
+  }
+
+  .trnav .brand-parent:hover { color: var(--tr-color-text-primary); }
+}
+
 .trnav .search {
   display: flex;
   flex: none;
@@ -342,10 +364,10 @@ html {
 
 @media (max-width: 600px) {
   .trnav .tbar { gap: 14px; padding-inline: 20px; }
-  .brand-link .brand-word { display: none; }
+  .trnav .brand-link .brand-word { display: none; }
   .trnav .menu { width: 44px; padding: 0; }
   .trnav .menu > span { display: none; }
-  .trnav .signin.button-primary { min-height: 44px; padding: 0 14px; font-size: 14px; }
+  .trnav .signin.button-primary { min-height: 44px; padding: 0 12px; font-size: 14px; }
 }
 
 @media (max-width: 480px) {
@@ -357,26 +379,27 @@ html {
   .trnav .menu { margin-left: auto; }
   .trnav .search { gap: 8px; padding: 0 10px; font-size: 13px; }
   .trnav .search-verb { display: none; }
-  .trnav .search-noun { text-transform: capitalize; }
+  /* inline-block starts a new word for capitalize; inline, Chrome treats the hidden words before it as the start. */
+  .trnav .search-noun { display: inline-block; text-transform: capitalize; }
 }
 
-/* A real catalog input needs editing room on phones, unlike the dialog trigger. */
+/* The catalog's real input stays in the header row, like the search on every other page.
+   The input keeps 16px text (no iOS zoom); only the hint is smaller so it fits. */
+.trnav .tbar--catalog .search input { text-overflow: ellipsis; }
+
 @media (max-width: 600px) {
-  html:has(.tbar--catalog) { --sticky-header-height: 122px; }
-  .trnav .tbar--catalog {
-    height: 122px;
-    flex-wrap: wrap;
-    gap: 10px;
-    padding-block: 12px;
-  }
-  .trnav .tbar--catalog .brand { margin-right: auto; }
-  .trnav .tbar--catalog .menu { margin-left: 0; }
-  .trnav .tbar--catalog .search {
-    order: 4;
-    flex: none;
-    width: 100%;
-    height: 44px;
-  }
+  .trnav .tbar--catalog .search { gap: 8px; padding: 0 10px; }
+  .trnav .tbar--catalog .search input::placeholder { font-size: 14px; }
+}
+
+@media (max-width: 360px) {
+  .trnav .tbar--catalog .search { gap: 6px; padding: 0 8px; }
+  .trnav .tbar--catalog .search input::placeholder { font-size: 13px; }
+}
+
+/* The smallest phones: tighter header gaps so the box still reads "Models" in full. */
+@media (max-width: 340px) {
+  .trnav .tbar--catalog { gap: 8px; padding-inline: 16px; }
 }
 
 /* Buttons shared with the homepage */
@@ -419,116 +442,7 @@ html {
   border-color: var(--tr-color-line-strong);
 }
 
-/* Model search dialog */
-
-#model-search {
-  width: min(560px, calc(100% - 32px));
-  max-height: 80vh;
-  padding: 28px;
-  border: 1px solid var(--tr-color-line-control);
-  border-radius: var(--tr-radius-dialog);
-  background: var(--tr-color-surface-control);
-  color: var(--tr-color-text-primary);
-}
-
-#model-search::backdrop {
-  background: var(--tr-legacy-000000-ba, rgb(0 0 0 / 73%));
-  backdrop-filter: blur(4px);
-}
-
-.search-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 24px;
-  margin-bottom: 24px;
-}
-
-.search-head h2 {
-  margin: 0;
-  font-size: 26px;
-}
-
-.search-head button {
-  min-width: 44px;
-  min-height: 44px;
-  border: 1px solid var(--tr-color-line-control);
-  border-radius: var(--tr-radius-control);
-  background: none;
-  color: var(--tr-color-text-primary);
-  font-size: 24px;
-}
-
-#model-search label {
-  display: block;
-  margin-bottom: 8px;
-  color: var(--tr-color-text-secondary);
-  font-size: 13px;
-}
-
-#model-search input {
-  width: 100%;
-  padding: 12px;
-  border: 1px solid var(--tr-color-line-control);
-  border-radius: var(--tr-radius-control);
-  background: var(--tr-color-surface-bg);
-  color: var(--tr-color-text-primary);
-}
-
-.search-note,
-#search-count {
-  color: var(--tr-color-text-tertiary);
-  font-size: 12px;
-}
-
-.search-note a {
-  color: var(--tr-color-link-base);
-}
-
-#search-results a {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  min-height: 64px;
-  padding: 12px 0;
-  border-bottom: 1px solid var(--tr-color-line-rule);
-  color: var(--tr-color-text-primary);
-  font-size: 15px;
-}
-
-#search-results a:hover {
-  background: var(--tr-color-surface-hover);
-}
-
-#search-results a:focus-visible {
-  outline-offset: -3px !important;
-}
-
-#search-results .model-lab-icon {
-  width: 30px;
-  height: 30px;
-  border-radius: var(--tr-radius-image);
-  object-fit: contain;
-}
-
-#search-results .model-label {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
-#search-results small {
-  display: block;
-  color: var(--tr-color-text-tertiary);
-  font: 11px/1.6 var(--tr-font-family-mono);
-}
-
-#search-retry {
-  padding: 10px 14px;
-  border: 1px solid var(--tr-color-line-control);
-  border-radius: var(--tr-radius-control);
-  background: var(--tr-color-surface-hover);
-  color: var(--tr-color-text-primary);
-}
+/* The search dialog's styles live in site-search.css, shared with the console. */
 
 /* Footer */
 
@@ -552,12 +466,29 @@ html {
   padding: 32px 0 28px;
 }
 
-.trft .cols > .brand {
+/* Footer name with the parent-company line under it at every size. The
+   .site-footer prefix outranks the homepage sheets' footer rules. The line is
+   text only, so no second logo sits beside the router mark, and it opens the
+   exchange in a new tab. */
+.site-footer .trft .cols > .brand {
   grid-column: 1 / -1;
   display: flex;
-  align-items: center;
-  gap: 36px;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
 }
+
+.trft .brand-parent {
+  color: var(--tr-color-text-secondary);
+  font-size: 15px;
+  font-weight: 400;
+  letter-spacing: normal;
+  text-decoration: none;
+}
+
+.trft .brand-parent strong { font-weight: 600; }
+
+.trft .brand-parent:hover { color: var(--tr-color-text-primary); }
 
 .trft .brand-link {
   font-size: 18px;
@@ -696,13 +627,12 @@ html {
 
 @media (max-width: 880px) {
   .trft .cols { grid-template-columns: repeat(3, 1fr); }
-  .trft .cols > .brand { flex-wrap: wrap; gap: 24px; }
 }
 
 @media (max-width: 700px) {
   .trft { padding-top: 24px; padding-bottom: 16px; }
   .trft .cols { gap: 0; padding: 0 0 12px; }
-  .trft .cols > .brand { align-items: flex-start; margin-bottom: 16px; }
+  .trft .cols > .brand { margin-bottom: 16px; }
   .trft .col h3 { font-size: 13px; }
   .trft .footer-links { gap: 0; }
   .trft .footer-links a { min-height: 44px; line-height: 1.5; }
@@ -715,7 +645,6 @@ html {
 @media (max-width: 600px) {
   .trft { padding-inline: 20px; }
   .trft .cols { grid-template-columns: 1fr; }
-  .trft .cols > .brand { display: block; }
   .trft .footer-disclosure { border-top: 1px solid var(--tr-color-line-rule); }
   .trft .footer-disclosure:last-child { border-bottom: 1px solid var(--tr-color-line-rule); }
   .trft .footer-disclosure h3 { margin: 0; color: var(--tr-color-text-primary); font-size: 12px; }
@@ -734,7 +663,8 @@ html {
    mode switch. The dialog box itself is styled by dashboard.css (public
    pages) and homepage/application.css (homepage); these rules apply on both. */
 .signin-modal .signin-btn { width: 100%; font: inherit; font-size: 15px; text-align: left; text-decoration: none; cursor: pointer; }
-.signin-modal .signin-btn .signin-logo { display: inline-grid; place-items: center; flex-shrink: 0; width: 28px; height: 28px; border: 0; border-radius: var(--tr-square, 6px); background: var(--tr-legacy-ffffff, #fff); }
+/* A literal white tile: the brand theme remaps the white token to ink, which hid the dark GitHub mark. */
+.signin-modal .signin-btn .signin-logo { display: inline-grid; place-items: center; flex-shrink: 0; width: 28px; height: 28px; border: 0; border-radius: var(--tr-square, 6px); background: #fff; }
 .signin-modal .signin-btn .signin-logo img { display: block; width: 18px; height: 18px; object-fit: contain; }
 .signin-modal .signin-switch { margin: 18px 0 0; color: var(--tr-color-text-secondary); font-size: 14px; }
 .signin-modal .signin-switch-btn { padding: 0; border: 0; background: none; color: var(--tr-color-text-primary); font: inherit; font-weight: var(--tr-font-weight-semibold); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }

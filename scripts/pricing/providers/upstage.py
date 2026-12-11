@@ -5,11 +5,13 @@ import re
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 from bs4 import BeautifulSoup
 
 from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_html
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
+from trusted_router.provider_contracts import SOLAR_DECISIONS
 
 SLUG = "upstage"
 BASE_URL = "https://api.upstage.ai/v1"
@@ -20,12 +22,15 @@ MANIFEST_PATH = (
 )
 MANIFEST_STALE_FALLBACK = True
 EXPLICIT_MODEL_MAP = {
+    **{mid.removeprefix("upstage/"): mid for mid in SOLAR_DECISIONS},
+    "solar-mini-4-5": "upstage/solar-mini-4-5",
     "solar-pro2": "upstage/solar-pro2",
     "solar-pro3": "upstage/solar-pro3",
     "solar-pro4": "upstage/solar-pro4",
 }
 
 _DISPLAY_MODEL_MAP = {
+    "Solar Mini 4.5": "upstage/solar-mini-4-5",
     "Solar Pro 2": "upstage/solar-pro2",
     "Solar Pro 3": "upstage/solar-pro3",
     "Solar Pro 4": "upstage/solar-pro4",
@@ -39,54 +44,93 @@ def _micro_per_m(raw: str) -> int:
     return int(Decimal(raw) * Decimal(1_000_000))
 
 
+_PRICE_AXES = frozenset({"input", "cached", "output"})
+# Contributor mode is a separate model, `<model>-contributor`, whose prompts and
+# responses Upstage stores and trains on (console.upstage.ai/docs/guides/
+# contributor-mode). TrustedRouter never routes it, so its prices (and the link
+# that explains them) are shape-checked and never price the standard model.
+_CONTRIBUTOR_PRICE_KEYS = frozenset({"c-input", "c-cached", "c-output"})
+_CONTRIBUTOR_DOC_KEY = "c-doc"
+
+_Window = tuple[datetime, datetime | None, dict[str, int]]
+
+
+def _promotion_window(line: str) -> _Window:
+    parts = line.strip().split("|")
+    if len(parts) < 3:
+        raise RuntimeError("upstage: malformed promotion schedule")
+    try:
+        start = datetime.fromisoformat(parts[0].replace("Z", "+00:00"))
+        end = datetime.fromisoformat(parts[1].replace("Z", "+00:00")) if parts[1] else None
+    except ValueError as exc:
+        raise RuntimeError("upstage: malformed promotion dates") from exc
+    if start.tzinfo is None or (end is not None and (end.tzinfo is None or start >= end)):
+        raise RuntimeError("upstage: invalid promotion dates")
+    if parts[2:] == ["free"]:
+        return start, end, dict.fromkeys(_PRICE_AXES, 0)
+    axes: dict[str, int] = {}
+    seen: set[str] = set()
+    for part in parts[2:]:
+        key, sep, value = part.partition("=")
+        if not sep or not value or key in seen:
+            raise RuntimeError("upstage: invalid promotion prices")
+        seen.add(key)
+        if key == "note":
+            # Display hint (`note=short` hides the next window's announcement).
+            continue
+        if key in _CONTRIBUTOR_PRICE_KEYS:
+            _micro_per_m(value)
+            continue
+        if key == _CONTRIBUTOR_DOC_KEY:
+            if not value.startswith("https://"):
+                raise RuntimeError("upstage: invalid contributor-mode link")
+            continue
+        if key not in _PRICE_AXES:
+            # An unknown axis may be a surcharge this parser cannot bill.
+            raise RuntimeError("upstage: invalid promotion prices")
+        axes[key] = _micro_per_m(value)
+    if set(axes) != _PRICE_AXES:
+        raise RuntimeError("upstage: incomplete promotion prices")
+    if axes["cached"] > axes["input"]:
+        raise RuntimeError("upstage: cached price exceeds input price")
+    return start, end, axes
+
+
 def _promotion(
-    source: str, now: datetime
+    source: str, now: datetime, model_id: str
 ) -> tuple[dict[str, int] | None, datetime | None]:
-    if not source.strip():
-        return None, None
+    """Return the promotional rates in force at ``now`` and the next change.
+
+    Windows may overlap. The page's own promotion script decides which one a
+    visitor sees: among the windows open at an instant, the one that started
+    later wins. So an open-ended window runs until a later window starts and
+    resumes if that later window has an end date. Two open windows with the
+    same start and different prices have no winner. That fails the whole page,
+    which keeps the last manifest and its deadline. Withholding one model
+    instead would leave its old row routable at the old price.
+    """
+
+    windows = [_promotion_window(line) for line in source.splitlines() if line.strip()]
+    open_now = [
+        (start, axes) for start, end, axes in windows if start <= now and (end is None or now < end)
+    ]
     active = None
-    deadline = None
-    previous_end = None
-    open_ended = False
-    for line in source.strip().splitlines():
-        parts = line.strip().split("|")
-        if len(parts) < 3:
-            raise RuntimeError("upstage: malformed promotion schedule")
-        try:
-            start = datetime.fromisoformat(parts[0].replace("Z", "+00:00"))
-            end = datetime.fromisoformat(parts[1].replace("Z", "+00:00")) if parts[1] else None
-        except ValueError as exc:
-            raise RuntimeError("upstage: malformed promotion dates") from exc
-        if start.tzinfo is None or (end is not None and (end.tzinfo is None or start >= end)):
-            raise RuntimeError("upstage: invalid promotion dates")
-        if open_ended or (previous_end is not None and start < previous_end):
-            raise RuntimeError("upstage: overlapping promotion schedules")
-        previous_end = end
-        open_ended = end is None
-        if parts[2:] == ["free"]:
-            axes = dict.fromkeys(("input", "cached", "output"), 0)
-        else:
-            axes = {}
-            note_seen = False
-            for part in parts[2:]:
-                key, sep, value = part.partition("=")
-                if key == "note" and sep and value and not note_seen:
-                    # Non-price annotation in the published October schedule.
-                    note_seen = True
-                    continue
-                if not sep or key not in {"input", "cached", "output"} or key in axes:
-                    raise RuntimeError("upstage: invalid promotion prices")
-                axes[key] = _micro_per_m(value)
-            if set(axes) != {"input", "cached", "output"}:
-                raise RuntimeError("upstage: incomplete promotion prices")
-        if axes["cached"] > axes["input"]:
-            raise RuntimeError("upstage: cached price exceeds input price")
-        if start <= now and (end is None or now < end):
-            active = axes
-        for transition in (start, end):
-            if transition is not None and transition > now and (deadline is None or transition < deadline):
-                deadline = transition
-    return active, deadline
+    if open_now:
+        latest = max(start for start, _ in open_now)
+        tied = [axes for start, axes in open_now if start == latest]
+        if any(axes != tied[0] for axes in tied[1:]):
+            raise RuntimeError(
+                f"upstage: promotion windows starting {latest.isoformat()} "
+                f"disagree on price for {model_id}"
+            )
+        active = tied[0]
+    # Every start or end is a possible price change, so a tie that has not
+    # begun yet still cuts the deadline to its start. An end that a later
+    # window already covers changes nothing, and only shortens the deadline.
+    transitions = [
+        moment for start, end, _ in windows for moment in (start, end) if moment is not None and moment > now
+    ]
+    return active, min(transitions, default=None)
 
 
 def _parse_pricing_document(
@@ -130,7 +174,7 @@ def _parse_pricing_document(
         if len(schedules) > 1:
             raise RuntimeError(f"upstage: duplicate promotion schedules for {model_id}")
         if schedules:
-            promoted, next_change = _promotion(schedules[0].get_text(), now)
+            promoted, next_change = _promotion(schedules[0].get_text(), now, model_id)
             if promoted is not None:
                 axes = promoted
             if next_change is not None and (deadline is None or next_change < deadline):
@@ -163,6 +207,58 @@ def _load_prices() -> dict[str, ModelPrice]:
     return prices
 
 
+_decisions: set[str] = set()
+
+
+def _split_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    _decisions.clear()
+    chat = []
+    for row in rows:
+        mid = f"upstage/{row.get('id')}"
+        if mid in SOLAR_DECISIONS:
+            _decisions.add(mid)
+        else:
+            chat.append(row)
+    return chat
+
+
+def _decision_input_rate(mid: str, source: str) -> int:
+    """Only a uniform token meter can be represented by the Decide adapter."""
+    page = BeautifulSoup(source, "html.parser")
+    title = mid.removeprefix("upstage/").replace("-", " ").title()
+    if not page.title or page.title.get_text(strip=True).partition("|")[0].strip() != title:
+        raise ValueError(f"upstage: wrong decision price card for {mid}")
+    axes: dict[str, str] = {}
+    for label in page.select("span.detail"):
+        name = label.get_text(strip=True)
+        if not name.endswith(" Token"):
+            continue
+        if name in axes or label.parent is None:
+            raise ValueError(f"upstage: ambiguous decision price for {mid}")
+        axes[name] = label.parent.get_text(strip=True).removesuffix(name)
+    if set(axes) != {"Input Token", "Cached Token", "Output Token"} or axes["Output Token"] != "Free":
+        raise ValueError(f"upstage: unsupported decision meter for {mid}")
+    match = re.fullmatch(r"\$(\d+(?:\.\d+)?)/1M tokens", axes["Input Token"])
+    if not match or axes["Input Token"] != axes["Cached Token"] or not (rate := _micro_per_m(match[1])):
+        raise ValueError(f"upstage: unsupported decision input price for {mid}")
+    return rate
+
+
+def decision_row(mid: str) -> dict[str, Any]:
+    if mid not in SOLAR_DECISIONS:
+        raise ValueError("unreviewed Upstage decision model")
+    native = mid.removeprefix("upstage/")
+    url = f"https://console.upstage.ai/docs/models/{native}"
+    rate = _decision_input_rate(mid, fetch_html(url))
+    return {
+        "id": mid, "upstream_id": native, "title": native, "display_name": native.replace("-", " ").title(),
+        "model_type": "decision", "input_modalities": ["text"], "output_modalities": ["decision"],
+        "endpoints": ["decide"], "context_length": 512000, "status": 1, "routable": True,
+        "supported_features": [], "supported_sampling_parameters": [],
+        "pricing_source": url, "input_token_price_per_m": rate, "output_token_price_per_m": 0,
+    }
+
+
 CATALOG = DirectOpenAIProvider(
     DirectOpenAIProviderSpec(
         slug=SLUG,
@@ -170,13 +266,27 @@ CATALOG = DirectOpenAIProvider(
         api_key_env="UPSTAGE_API_KEY",
         explicit_model_map=EXPLICIT_MODEL_MAP,
         price_loader=_load_prices,
+        normalize_rows=_split_rows,
+        canary_max_tokens=96,
+        canary_require_visible_content=True,
+        canary_require_usage=True,
         expected_models=("upstage/solar-pro4",),
         pricing_source_url=PRICING_URL,
     ),
     manifest_path=MANIFEST_PATH,
 )
 UPSTREAM_ID_MAP = CATALOG.upstream_id_map
-fetch = CATALOG.fetch
+
+
+def fetch() -> ProviderPricingResult:
+    # Include typed prices before validation and spike checks, never at write time.
+    result = CATALOG.fetch()
+    for mid in sorted(_decisions):
+        row = decision_row(mid)
+        CATALOG.discovered_rows[mid] = row
+        CATALOG.upstream_id_map[mid] = row["upstream_id"]
+        result.prices[mid] = ModelPrice(row["input_token_price_per_m"], 0)
+    return result
 
 
 def write_provider_manifest(result: ProviderPricingResult) -> list[str]:

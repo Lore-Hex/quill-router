@@ -293,6 +293,12 @@ func New(cfg Config) (*Edge, error) {
 		if d.Cache == nil || d.Decides == nil || d.Rows == nil {
 			return nil, errors.New("edge: the decide path needs its cache, the decide table and the rows")
 		}
+		if d.CacheWait < 0 || d.CacheWait > MaxCacheWait {
+			return nil, fmt.Errorf("edge: the decide path's cache wait is 0 to %v, not %v", MaxCacheWait, d.CacheWait)
+		}
+		if _, ok := d.Cache.(KeyCacheWaiter); d.CacheWait > 0 && !ok {
+			return nil, errors.New("edge: the decide path's cache wait needs a cache that can wait for a read")
+		}
 		e.decider = newDecider(*d, cfg.Logf, cfg.Clock, cfg.ShadowEvery)
 		e.decider.ticketGrace = cfg.AsyncTicketGrace
 		u := *cfg.Upstream
@@ -344,15 +350,15 @@ func New(cfg Config) (*Edge, error) {
 			if resp.Request != nil {
 				if p, ok := resp.Request.Context().Value(decidePassedKey{}).(decidePassed); ok {
 					e.decider.answeredUpstream(p)
-					e.decider.evict(resp, p)
 				}
+				scope, job := e.evictionFor(resp)
 				// The comparator reads a copy of the bytes as they pass;
 				// the status, the headers and the bytes are Python's.
 				if call, ok := resp.Request.Context().Value(shadowKey{}).(*shadowCall); ok {
 					e.shadow.tapResponse(resp, call)
 				}
-				if job, ok := resp.Request.Context().Value(fullKey{}).(*fullJob); ok {
-					e.full.tapFull(resp, job)
+				if job != nil {
+					e.full.tapFull(resp, job, scope)
 				}
 			}
 			location := resp.Header.Get("Location")
@@ -510,6 +516,31 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	out = e.beginFull(out, at, body, seen)
 	e.forward(w, out, pass)
+}
+
+// evictionFor starts reading what Python's answer says the cache holds
+// stale (readAnswerScope), once, for the decide path when it passed the
+// request and for the decide shadow when it follows it (job, nil when it
+// does not; a job the shadow has given up on is not followed): the decide
+// path evicts when the scope is known, and the shadow's job is handed it
+// with the answer. The body passes on as it comes; nil when neither reads.
+func (e *Edge) evictionFor(resp *http.Response) (*answerScope, *fullJob) {
+	ctx := resp.Request.Context()
+	p, passed := ctx.Value(decidePassedKey{}).(decidePassed)
+	job, followed := ctx.Value(fullKey{}).(*fullJob)
+	followed = followed && !job.isAbandoned()
+	if !passed && !followed {
+		return nil, nil
+	}
+	var onDone func(evictScope)
+	if passed {
+		onDone = func(s evictScope) { e.decider.evict(s, p) }
+	}
+	scope := readAnswerScope(resp, onDone)
+	if !followed {
+		job = nil
+	}
+	return scope, job
 }
 
 // endAtLength is a request body of a declared length that ends there for

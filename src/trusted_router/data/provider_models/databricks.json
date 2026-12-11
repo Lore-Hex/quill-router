@@ -140,7 +140,8 @@
       "input_token_price_per_m": 3000000,
       "output_token_price_per_m": 15000000,
       "cached_input_token_price_per_m": 300000,
-      "routable": true
+      "routable": false,
+      "routable_reason": "provider-access-unavailable"
     },
     {
       "display_name": "GPT OSS 120B",
@@ -322,6 +323,6 @@
       "cached_input_token_price_per_m": 260000
     }
   ],
-  "generated_at": "2026-11-16T09:21:39Z",
+  "generated_at": "2026-12-11T01:29:23Z",
   "model_count": 11
 }

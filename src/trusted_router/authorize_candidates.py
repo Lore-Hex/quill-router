@@ -37,6 +37,7 @@ from typing import Any
 from fastapi import HTTPException
 
 from trusted_router import catalog as model_catalog
+from trusted_router import design_billing
 from trusted_router.catalog import (
     DECIDE_PATH,
     MODELS,
@@ -45,9 +46,11 @@ from trusted_router.catalog import (
     ModelEndpoint,
     effective_endpoint,
 )
+from trusted_router.catalog_data import PROVIDERS
 from trusted_router.config import Settings
 from trusted_router.custom_model_billing import custom_model_cost_microdollars
 from trusted_router.errors import api_error
+from trusted_router.gateway_confidential_routes import gateway_supports_floor
 from trusted_router.openai_service_tiers import (
     OPENAI_PRIORITY_MAX_PROMPT_TOKENS,
     OPENAI_SERVICE_TIERS,
@@ -55,14 +58,18 @@ from trusted_router.openai_service_tiers import (
     openai_priority_pricing,
 )
 from trusted_router.partner_billing import PartnerBillingMode, partner_cost_microdollars
+from trusted_router.pricing import rampart_charge_microdollars
 from trusted_router.provider_contracts import (
+    EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER,
     EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL,
     provider_model_available_from_gateway_region,
+    provider_model_uses_passthrough_retail_price,
 )
 from trusted_router.routing import (
     NormalizedRoutingInputs,
     RoutePreferences,
     _apply_endpoint_provider_filters,
+    _required_privacy_postures,
     candidates_fitting_context,
     chat_route_endpoint_candidates,
     decide_route_endpoint_candidates,
@@ -70,6 +77,7 @@ from trusted_router.routing import (
     fetch_route_endpoint_candidates,
     image_route_endpoint_candidates,
     normalize_routing_inputs,
+    rerank_route_endpoint_candidates,
     speech_route_endpoint_candidates,
     transcription_route_endpoint_candidates,
     video_route_endpoint_candidates,
@@ -90,6 +98,7 @@ ADDITIONAL_COST_ROUTE_TYPES = frozenset(
         "responses.web_search.planner",
         "chat.completions.web_search.planner",
         "images",
+        design_billing.ROUTE,
         "audio.speech",
         "audio.transcriptions",
         "videos",
@@ -143,6 +152,7 @@ class RoutePlan:
     is_transcription: bool
     is_fetch: bool
     is_embeddings: bool
+    is_rerank: bool
     is_decide: bool
 
     @property
@@ -179,6 +189,18 @@ class CandidateOutcome:
         return self.candidates[0][1]
 
 
+def require_rerank_route(route_type: str | None, model_ids: Sequence[str]) -> None:
+    """Rerank-only models cannot enter another route's metering path."""
+    if route_type != "rerank":
+        for model_id in model_ids:
+            model = MODELS.get(model_id)
+            if model is not None and model.supports_rerank:
+                raise api_error(
+                    400, f"Model does not support chat completions: {model_id}",
+                    ErrorType.MODEL_NOT_SUPPORTED,
+                )
+
+
 def plan_route(request: CandidateRequest, settings: Settings, *, region: str) -> RoutePlan:
     """Normalize routing and refuse what the request makes impossible."""
     route_type = request.route_type
@@ -192,6 +214,12 @@ def plan_route(request: CandidateRequest, settings: Settings, *, region: str) ->
     )
     route_preferences = normalized.preferences
     requested_model = MODELS.get(route_model_id) if route_model_id else None
+    # Keep the dormant route's legacy behavior until a provider opts in.
+    is_rerank = route_type == "rerank" and (
+        any(provider.supports_rerank for provider in PROVIDERS.values())
+        or bool(requested_model and requested_model.supports_rerank)
+    )
+    require_rerank_route(route_type, (route_model_id, *normalized.model_ids))
     is_embeddings = (
         requested_model is not None
         and requested_model.supports_embeddings
@@ -208,7 +236,7 @@ def plan_route(request: CandidateRequest, settings: Settings, *, region: str) ->
     supports_live_routing = (
         route_type in {"chat.completions", "responses", "messages"}
         and named_decision_chain is None
-        and not (is_image or is_video or is_embeddings or is_decide)
+        and not (is_image or is_video or is_embeddings or is_rerank or is_decide)
     )
     if not supports_live_routing and (
         route_preferences.preferred_max_latency or route_preferences.preferred_min_throughput
@@ -253,6 +281,7 @@ def plan_route(request: CandidateRequest, settings: Settings, *, region: str) ->
         is_transcription=route_type == "audio.transcriptions",
         is_fetch=route_type == FETCH_ROUTE_TYPE,
         is_embeddings=is_embeddings,
+        is_rerank=is_rerank,
         is_decide=is_decide,
     )
 
@@ -280,7 +309,11 @@ def resolve_candidates(
     ))
     effective_preferences = normalized.preferences
     endpoint_candidates: Sequence[Candidate]
-    if user_model_candidate is not None:
+    if plan.is_rerank:
+        endpoint_candidates = rerank_route_endpoint_candidates(
+            normalized, defer_no_fallback_selection=True,
+        )
+    elif user_model_candidate is not None:
         endpoint_candidates = [user_model_candidate]
     elif plan.is_video:
         endpoint_candidates = video_route_endpoint_candidates(
@@ -290,6 +323,17 @@ def resolve_candidates(
             pricing_effective_at=at,
             allowed_providers=request.video_allowed_providers,
         )
+    elif request.route_type == design_billing.ROUTE:
+        if not design_billing.purchases_enabled() or normalized.model_ids != (design_billing.MODEL,):
+            raise api_error(400, "Design purchases are unavailable", ErrorType.MODEL_NOT_SUPPORTED)
+        from trusted_router.routing import catalog_endpoint_candidates
+
+        endpoint_candidates = [
+            candidate for candidate in catalog_endpoint_candidates(MODELS[design_billing.MODEL], normalized.preferences)
+            if candidate[1].id == design_billing.ENDPOINT and not candidate[1].is_byok
+        ]
+        if not endpoint_candidates:
+            raise api_error(400, "No design route satisfies this key's policies", ErrorType.MODEL_NOT_SUPPORTED)
     elif plan.is_fetch:
         endpoint_candidates = fetch_route_endpoint_candidates(normalized)
     elif plan.is_transcription:
@@ -339,9 +383,15 @@ def resolve_candidates(
             raise api_error(
                 400, "Model does not support chat completions", ErrorType.MODEL_NOT_SUPPORTED
             )
+    requirements = _required_privacy_postures(effective_preferences)
+    admitted = [
+        pair for pair in endpoint_candidates if gateway_supports_floor(pair[1], requirements)
+    ] if effective_preferences.measured_privacy_pool else endpoint_candidates
+    if endpoint_candidates and not admitted:
+        raise api_error(503, "No verified route is available for the requested privacy floor.", ErrorType.SERVICE_UNAVAILABLE)
     candidates = [
         (candidate_model, candidate_endpoint)
-        for candidate_model, candidate_endpoint in endpoint_candidates
+        for candidate_model, candidate_endpoint in admitted
         if provider_model_available_from_gateway_region(
             candidate_endpoint.provider,
             candidate_endpoint.model_id,
@@ -350,6 +400,7 @@ def resolve_candidates(
             # Preserve legacy region fallback for already-deployed providers.
             request.body_region or (
                 "" if candidate_endpoint.provider in {"amazon-bedrock", "maple"}
+                or candidate_endpoint.provider in EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER
                 or (candidate_endpoint.provider, candidate_endpoint.model_id)
                 in EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL else region
             ),
@@ -373,6 +424,9 @@ def finish_candidates(
     user_model_prices: tuple[int, int] | None = None,
     partner_mode: PartnerBillingMode | None = None,
     rerank: Rerank | None = None,
+    rampart_bps: int = 0,
+    receipt_total_bps: int = 0,
+    include_byok_in_limit: bool = False,
 ) -> CandidateOutcome:
     """Admit, order and price the candidates.
 
@@ -455,20 +509,27 @@ def finish_candidates(
         )
         model_reservation = model_estimate
     else:
-        def priciest(priced_output_tokens: int) -> int:
+        def candidate_charge(endpoint: ModelEndpoint, priced_output_tokens: int, key_ceiling: bool) -> int:
+            retail = endpoint_cost_microdollars(
+                endpoint, input_tokens, priced_output_tokens,
+                effective_at=at, service_tier=service_tier, reserve_auto=True,
+            )
+            if not rampart_bps:
+                return retail
+            byok = UsageType.for_endpoint(endpoint).is_byok()
+            wallet = rampart_charge_microdollars(
+                retail, byok=byok, receipt_total_bps=receipt_total_bps, rampart_bps=rampart_bps,
+                passthrough=provider_model_uses_passthrough_retail_price(endpoint.provider, endpoint.model_id),
+            )
+            return wallet + (retail if byok and key_ceiling and include_byok_in_limit else 0)
+
+        def priciest(priced_output_tokens: int, *, key_ceiling: bool = False) -> int:
             return max(
-                endpoint_cost_microdollars(
-                    candidate_endpoint,
-                    input_tokens,
-                    priced_output_tokens,
-                    effective_at=at,
-                    service_tier=service_tier,
-                    reserve_auto=True,
-                )
+                candidate_charge(candidate_endpoint, priced_output_tokens, key_ceiling)
                 for _candidate_model, candidate_endpoint in endpoint_candidates
             )
 
-        model_estimate = priciest(output_tokens)
+        model_estimate = priciest(output_tokens, key_ceiling=True)
         # A video's output tokens are video tokens and its settle is held to
         # the ceiling: its reservation is the ceiling. A stream's is not: Stage
         # D cuts a stream at the estimate (storage_gcp_stage_d._cap_micro),
@@ -480,7 +541,8 @@ def finish_candidates(
             output_tokens if route_type == "videos" else hold_output_tokens(output_tokens)
         )
         model_reservation = (
-            model_estimate if reserved_output_tokens == output_tokens else priciest(reserved_output_tokens)
+            model_estimate if reserved_output_tokens == output_tokens and not (rampart_bps and include_byok_in_limit)
+            else priciest(reserved_output_tokens)
         )
     return CandidateOutcome(endpoint_candidates, service_tier, model_estimate, model_reservation)
 
@@ -503,7 +565,9 @@ def hold_output_tokens(output_tokens: int) -> int:
     of the prompt plus the client's whole output budget (``max_tokens``,
     ``max_completion_tokens`` or ``max_output_tokens``, else 512). Stage D
     exports it as ``cap_micro`` and cuts a stream whose running charge passes
-    it, the heartbeat refuses usage above it, a video's settle and a
+    it, the heartbeat refuses usage above it (both raise it by what the
+    delivered prompt costs above the prompt estimate, so it bounds the
+    output: storage_gcp_stage_d.stage_d_ceiling_microdollars), a video's settle and a
     user-provided model's settle are held to it, and the Go reaper charges an
     abandoned hold at most its hold. Key admission (the lifetime cap, the
     spend windows, the strict windows) compares it too, and the reservation
@@ -643,6 +707,7 @@ def endpoint_cost_microdollars(
     *,
     cache_read_tokens: int = 0,
     cache_creation_tokens: int = 0,
+    cache_creation_1h_tokens: int = 0,
     price_tier_input_tokens: int | None = None,
     effective_at: datetime | str | None = None,
     service_tier: str | None = None,
@@ -664,6 +729,8 @@ def endpoint_cost_microdollars(
             output_tokens,
             cache_read_tokens=cache_read_tokens,
             cache_creation_tokens=cache_creation_tokens,
+            cache_creation_1h_tokens=cache_creation_1h_tokens,
+            effective_at=effective_at,
         )
     document = endpoint_pricing_document((endpoint,))
     return endpoint_cost_microdollars_from_document(
@@ -673,6 +740,7 @@ def endpoint_cost_microdollars(
         output_tokens,
         cache_read_tokens=cache_read_tokens,
         cache_creation_tokens=cache_creation_tokens,
+        cache_creation_1h_tokens=cache_creation_1h_tokens,
         price_tier_input_tokens=price_tier_input_tokens,
     )
 
@@ -685,6 +753,7 @@ def endpoint_cost_microdollars_from_document(
     *,
     cache_read_tokens: int = 0,
     cache_creation_tokens: int = 0,
+    cache_creation_1h_tokens: int = 0,
     price_tier_input_tokens: int | None = None,
 ) -> int:
     """The Stage D cost path, with the frozen document as its sole price input."""
@@ -695,5 +764,6 @@ def endpoint_cost_microdollars_from_document(
         output_tokens,
         cache_read_tokens=cache_read_tokens,
         cache_creation_tokens=cache_creation_tokens,
+        cache_creation_1h_tokens=cache_creation_1h_tokens,
         price_tier_input_tokens=price_tier_input_tokens,
     )

@@ -26,7 +26,12 @@ from trusted_router.catalog import (
     provider_to_openrouter_shape,
 )
 from trusted_router.config import Settings
-from trusted_router.routing import chat_route_endpoint_candidates, resolve_model_alias
+from trusted_router.provider_contracts import MAPLE_MODEL_ID, MAPLE_NATIVE_ID
+from trusted_router.routing import (
+    chat_route_endpoint_candidates,
+    provider_route_preferences,
+    resolve_model_alias,
+)
 from trusted_router.routing_snapshot import live_requested_models
 
 
@@ -53,8 +58,13 @@ def pinned_model(monkeypatch: pytest.MonkeyPatch) -> str:
     return model_id
 
 
+@pytest.mark.parametrize("spelling", ["open", "Open", "standard", "any"])
+def test_open_is_the_unchanged_baseline(spelling) -> None:
+    assert provider_route_preferences({"provider": {"min_privacy": spelling}}) == provider_route_preferences({})
+
+
 @pytest.mark.parametrize("alias", [TRUSTED_MODEL_ID, "nyte/trusted"])
-@pytest.mark.parametrize("preferences", [{}, {"min_privacy": "any"}, {"order": ["openai", "phala"]}])
+@pytest.mark.parametrize("preferences", [{}, {"min_privacy": "any"}, {"min_privacy": "open"}, {"order": ["openai", "phala"]}])
 def test_alias_never_routes_outside_trusted(alias, preferences) -> None:
     candidates = chat_route_endpoint_candidates({"model": alias, "provider": preferences}, Settings())
     assert candidates
@@ -76,10 +86,31 @@ def test_specific_model_can_require_trusted(pinned_model) -> None:
     assert {e.provider for _, e in candidates} == {"tinfoil", "privatemode"}
 
 
+@pytest.mark.parametrize("alias", ["verified", "confidential", "e2e", "e2ee"])
+def test_confidential_with_maple_only_selects_only_the_reviewed_workload(alias) -> None:
+    candidates = chat_route_endpoint_candidates({
+        "model": MAPLE_MODEL_ID,
+        "provider": {"only": ["maple"], "min_privacy": alias, "allow_fallbacks": False},
+    }, Settings())
+    assert {(e.provider, e.model_id, e.upstream_id, e.usage_type) for _, e in candidates} == {
+        ("maple", MAPLE_MODEL_ID, MAPLE_NATIVE_ID, "Credits"),
+    }
+
+
+@pytest.mark.parametrize("alias", ["verified", "confidential", "e2e", "e2ee"])
+def test_unverified_endpoint_never_satisfies_alias(alias, pinned_model, monkeypatch) -> None:
+    monkeypatch.setitem(PROVIDERS, "tinfoil", replace(PROVIDERS["tinfoil"], provider_e2ee=False))
+    with pytest.raises(HTTPException):
+        chat_route_endpoint_candidates({
+            "model": pinned_model,
+            "provider": {"only": ["tinfoil"], "min_privacy": alias, "allow_fallbacks": False},
+        }, Settings())
+
+
 @pytest.mark.parametrize("provider", [
     {"only": ["openai"]}, {"only": ["phala"]},
     {"order": ["openai"], "allow_fallbacks": False},
-    {"ignore": ["tinfoil", "privatemode"]},
+    {"only": ["maple"]}, {"ignore": ["tinfoil", "privatemode"]},
 ])
 def test_conflicting_provider_filter_fails_closed(provider) -> None:
     with pytest.raises(HTTPException):
@@ -136,6 +167,22 @@ def test_all_catalog_trusted_endpoints_are_also_confidential() -> None:
         assert endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_TRUSTED) is expected
 
 
+def test_catalog_does_not_promise_best_route_by_default(pinned_model) -> None:
+    tr = model_to_openrouter_shape(MODELS[pinned_model])["trustedrouter"]
+    assert tr["available_privacy_tier"] == PRIVACY_TIER_TRUSTED
+    assert tr["default_min_privacy_tier"] == 0
+    assert tr["privacy_tier_scope"] == "available_route"
+    trusted = model_to_openrouter_shape(MODELS[TRUSTED_MODEL_ID])["trustedrouter"]
+    assert trusted["default_min_privacy_tier"] == PRIVACY_TIER_TRUSTED
+
+
+def test_catalog_does_not_promote_unreviewed_advisor_to_trusted() -> None:
+    tr = model_to_openrouter_shape(MODELS["parasail/liberty-2.0"])["trustedrouter"]
+    assert tr["available_privacy_tier"] is None
+    assert tr["privacy_tier_scope"] == "not_established"
+    assert tr["privacy_tier"] == tr["default_min_privacy_tier"] == 0
+
+
 def test_a_declared_tier_cannot_replace_missing_technical_evidence(monkeypatch) -> None:
     from trusted_router.catalog_data import (
         _MODEL_PROVIDER_PRIVACY_OVERRIDES,
@@ -158,7 +205,7 @@ def test_public_labels_and_docs(client: TestClient) -> None:
     assert soup.select_one('select[data-provider-privacy] option[value="trusted"]')
     assert {card["data-provider-id"] for card in soup.select('[data-trusted="true"]')} == trusted
     filtered = BeautifulSoup(client.get("/models?filter=trusted").text, "html.parser")
-    assert filtered.select_one('a.good[href="/models?filter=trusted"]')
+    assert filtered.select_one('input[data-privacy-option][value="trusted"][checked]')
     assert filtered.select('[data-privacy="trusted"]')
     docs = client.get("/docs")
     assert docs.status_code == 200

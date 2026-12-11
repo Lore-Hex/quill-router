@@ -15,7 +15,7 @@ from trusted_router import async_settle_timing as timing
 from trusted_router import billing_snapshot as billing
 from trusted_router.async_settle_ticket import TicketClaims, verify_lookup_ticket, verify_ticket
 from trusted_router.config import Settings
-from trusted_router.errors import api_error
+from trusted_router.errors import api_error, expected_api_error
 from trusted_router.provider_contracts import provider_input_excludes_cache
 from trusted_router.services.async_settle import CACHE_SECONDS, Runtime, admission_cap
 from trusted_router.services.settle_outbox_drain import spanner_settle_outbox
@@ -73,9 +73,17 @@ def admission_reason(runtime: Runtime, workspace_id: str, pilot_cap: int, *,
         cache.lock.release()
 
 
-def unavailable() -> HTTPException:
-    return api_error(503, "Persistent storage is temporarily unavailable; retry.",
-                     "service_unavailable", headers={"Retry-After": "1"})
+def unavailable(reason: str) -> HTTPException:
+    """503 + Retry-After: the gateway retries the same settlement identity.
+
+    Its intent stays with the gateway (and the outbox, once written) until a
+    200, so this is backpressure, not a lost settlement. The counted warning
+    is the signal; Sentry skips the response (errors.ExpectedHTTPException).
+    """
+    metric("unavailable", reason=reason)
+    logger.warning("async_settle.unavailable reason=%s", reason)
+    return expected_api_error(503, "Persistent storage is temporarily unavailable; retry.",
+                              "service_unavailable", headers={"Retry-After": "1"})
 
 
 @dataclass(frozen=True)
@@ -140,7 +148,11 @@ def price(value: Input) -> int:
         raise api_error(400, "Invalid async settlement snapshot", "bad_request") from exc
 
 
-def intent(value: Input, claims: TicketClaims, amount: int) -> SettleOutboxRow:
+def intent(value: Input, claims: TicketClaims, amount: int, *, refill: bool = False) -> SettleOutboxRow:
+    """The settle's intent. With refill (the internal surface, which owns no
+    payments), a settle's intent carries its auto-refill work for the
+    payment-owning refill drain, as the gateway's own settle intent does on
+    that surface (auto_refill_workspace_id); both handoff modes insert it."""
     terminal = value.terminal
     candidate = next(c for c in value.snapshot.candidates if c.endpoint_id == terminal.selected_endpoint)
     if len(candidate.endpoint_id) > 128 or len(candidate.model_id) > 128:
@@ -165,6 +177,9 @@ def intent(value: Input, claims: TicketClaims, amount: int) -> SettleOutboxRow:
         selected_usage_type="Credits", settle_body=json.dumps(repair, separators=(",", ":")),
         async_version=1, workspace_id=claims.workspace_id, snapshot_hash=claims.snapshot_hash,
         payload_hash=billing.canonical_hash(terminal),
+        auto_refill_workspace_id=(
+            claims.workspace_id if refill and terminal.terminal_kind == "settle" else None
+        ),
     )
 
 
@@ -186,13 +201,42 @@ def settlement(row: SettleOutboxRow, *, resolve: bool = True) -> dict[str, Any]:
     return view
 
 
+class SettlementResponse(JSONResponse):
+    """An accepted or duplicate settlement's answer, with the intent it
+    answers for and its settlement view, for note_refill."""
+
+    def __init__(self, content: Any, *, status_code: int, row: SettleOutboxRow, view: dict[str, Any]) -> None:
+        super().__init__(content, status_code=status_code)
+        self.row = row
+        self.view = view
+
+
 def response(row: SettleOutboxRow, *, duplicate: bool = False, resolve: bool = True) -> JSONResponse:
     timing.outcome("duplicate" if duplicate else "accepted")
     view = settlement(row, resolve=duplicate and resolve)
-    return JSONResponse({"data": {"acceptance": {
+    return SettlementResponse({"data": {"acceptance": {
         "status": "duplicate" if duplicate else "accepted", "payload_hash": row.payload_hash,
         "settlement_status": view["settlement_status"]}, "trusted_router_settlement": view}},
-        status_code=202 if view["settlement_status"] == "pending" else 200)
+        status_code=202 if view["settlement_status"] == "pending" else 200, row=row, view=view)
+
+
+def note_refill(result: JSONResponse) -> None:
+    """Hand a settle's auto-refill check to services/refill_followups, which
+    makes it once the charge is booked: an accepted settle, and one answered
+    settled with a charge (finish books it in the commit that settles it, or
+    its lease decided it and the lease's auditor books it). No read and no
+    write: the note is in memory, and does nothing on a surface that owns no
+    payments. An async settle is a customer's credit settle
+    (services/async_settle.Eligibility leaves out partner billing and every
+    usage type but credits)."""
+    if not isinstance(result, SettlementResponse) or result.row.intent_kind != "settle":
+        return
+    status = result.view["settlement_status"]
+    if status != "pending" and not (status == "settled" and int(result.view["cost_microdollars"] or 0) > 0):
+        return
+    from trusted_router.services.refill_followups import FOLLOW_UPS
+
+    FOLLOW_UPS.note(result.row.workspace_id, result.row.authorization_id)
 
 
 def duplicate(outbox: SpannerSettleOutbox, row: SettleOutboxRow) -> JSONResponse | None:
@@ -238,9 +282,13 @@ def enqueue_failure(exc: Exception, outbox: SpannerSettleOutbox,
     return ("conflict" if conflicting(existing, row) else "duplicate"), existing
 
 
-def finish(row: SettleOutboxRow, outbox: SpannerSettleOutbox | None) -> JSONResponse:
+def finish(row: SettleOutboxRow, outbox: SpannerSettleOutbox | None, *, surface: str) -> JSONResponse:
     from trusted_router.services.settle_outbox_apply import apply_frozen_settle
-    from trusted_router.services.settle_outbox_drain import _resolve_row
+    from trusted_router.services.settle_outbox_drain import (
+        _resolve_row,
+        attach_missing_refill,
+        note_refill_after_apply,
+    )
 
     assert outbox is not None
     existing = outbox.get(row.authorization_id, row.intent_kind)
@@ -250,12 +298,20 @@ def finish(row: SettleOutboxRow, outbox: SpannerSettleOutbox | None) -> JSONResp
         row = replace(existing, lease_owner=None, leased_until=None)
         if row.status == "release_approved":
             raise api_error(409, "Settlement intent has been abandoned", "conflict")
+        # An intent accepted before it carried its refill work gets it
+        # before this retry answers; if that cannot be made durable, nothing
+        # is applied and the gateway keeps its copy.
+        if not attach_missing_refill(row, outbox, surface):
+            raise unavailable("refill_unattached")
         if row.status == "done":
             result = response(row, duplicate=True)
             if result.status_code == 200:
                 return result
-            raise unavailable()
+            raise unavailable("done_row_unreadable")
     outcome = apply_frozen_settle(row)
+    # Before anything can fail after the booking: a resolve that raises
+    # leaves no row a later pass would note.
+    note_refill_after_apply(row, outcome)
     # A direct synchronous fallback can race a new INSERT after its first read.
     # Never let its resolution mark/park a different accepted payload.
     existing = outbox.get(row.authorization_id, row.intent_kind)
@@ -264,7 +320,7 @@ def finish(row: SettleOutboxRow, outbox: SpannerSettleOutbox | None) -> JSONResp
     _resolve_row(outbox, row, outcome, error_note=None)
     result = response(row, duplicate=True)
     if result.status_code != 200:
-        raise unavailable()
+        raise unavailable("finish_unconfirmed")
     return result
 
 
@@ -290,12 +346,19 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                 assert outbox is not None
                 return outbox.get(authorization_id, intent_kind)
 
+            def finish_here(row: SettleOutboxRow) -> JSONResponse:
+                # Every synchronous apply here, on this surface: an intent
+                # accepted before it carried its refill work gets it first.
+                return finish(row, outbox, surface=settings.service_surface)
+
             def find_duplicate(row: SettleOutboxRow) -> JSONResponse | None:
                 timing.stop_validation()
                 return duplicate_response(lookup(row.authorization_id, row.intent_kind), row,
                                           resolve=not memory_mode)
 
             excluded = billing.exclusion(value.observed)
+            if not synchronous and claims.route_type == "decide" and not settings.async_settle_decide_route:
+                excluded = "unsupported_route"
             if synchronous or excluded:
                 timing.stop_validation()
                 existing = lookup(claims.authorization_id, kind)
@@ -304,7 +367,7 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                             or existing.payload_hash != billing.canonical_hash(value.terminal)):
                         raise api_error(409, "Settlement intent already exists with a different payload", "conflict")
                     metric("duplicate")
-                    return finish(existing, outbox) if synchronous else response(existing, duplicate=True, resolve=not memory_mode)
+                    return finish_here(existing) if synchronous else response(existing, duplicate=True, resolve=not memory_mode)
             if excluded:
                 return sync_required("unsupported_cohort")
             try:
@@ -317,9 +380,9 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                 if (existing is not None and existing.async_version == 1
                         and existing.payload_hash == billing.canonical_hash(value.terminal)):
                     metric("duplicate")
-                    return finish(existing, outbox) if synchronous else response(existing, duplicate=True, resolve=not memory_mode)
+                    return finish_here(existing) if synchronous else response(existing, duplicate=True, resolve=not memory_mode)
                 raise
-            row = intent(value, claims, amount)
+            row = intent(value, claims, amount, refill=settings.service_surface == "internal")
             # Expired/disabled/admission-flipped retries still resolve accepted work.
             if synchronous or now >= claims.exp or not settings.async_settle_admission_enabled:
                 timing.stop_validation()
@@ -327,13 +390,21 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                 if existing is not None:
                     result = duplicate_response(existing, row, resolve=not memory_mode)
                     if synchronous and result is not None and result.status_code == 202:
-                        return finish(existing, outbox)
+                        return finish_here(existing)
                     assert result is not None
                     return result
                 if not synchronous:
                     return sync_required("ticket_expired" if now >= claims.exp else "disabled")
             if synchronous:
-                return finish(row, outbox)
+                if row.auto_refill_workspace_id is not None:
+                    # The internal surface owns no payments: a settle's
+                    # refill rides its intent row, and a fresh synchronous
+                    # apply writes none. As the gateway's own settle there
+                    # refuses when it cannot make the refill durable, this
+                    # one is not made: the gateway's older-wire copy settles
+                    # it with the refill attached.
+                    raise unavailable("refill_unattached")
+                return finish_here(row)
             if not synchronous:
                 expected = claims.model_dump(mode="json")
                 expected.update(journal_region=runtime.effective_journal_region, epoch=runtime.epoch,
@@ -378,7 +449,7 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                     return result
                 typed = typed_billing_store()
                 if typed is None or row.reservation_id is None:
-                    raise unavailable() from None
+                    raise unavailable("reservation_unreadable") from None
                 winner = typed.read_typed_reservation(row.reservation_id)
                 authorization = STORE.get_gateway_authorization(row.authorization_id)
                 if winner is not None:
@@ -386,7 +457,7 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                         raise api_error(401, "Invalid settlement ticket", "unauthorized") from None
                     if not winner.get("settled"):
                         # Do not turn an inconsistent observation into admission.
-                        raise unavailable() from None
+                        raise unavailable("reservation_unsettled") from None
                 if authorization is not None and (authorization.workspace_id != claims.workspace_id
                                                   or authorization.key_hash != claims.key_id):
                     raise api_error(401, "Invalid settlement ticket", "unauthorized") from None
@@ -402,9 +473,9 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                         if synchronous:
                             existing = lookup(row.authorization_id, kind)
                             assert existing is not None
-                            return finish(existing, outbox)
+                            return finish_here(existing)
                         return result
-                    raise unavailable() from exc
+                    raise unavailable("duplicate_unresolved") from exc
                 # The class only (e.g. DeadlineExceeded): never exception text,
                 # which can carry request or row identifiers.
                 timing.outcome("unknown")
@@ -420,13 +491,13 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                 result = find_duplicate(row)
                 if result is not None and time.monotonic() < deadline:
                     return result
-                raise unavailable() from exc
+                raise unavailable("enqueue_unconfirmed") from exc
             metric("accepted")
             finished = time.monotonic()
             timing.save_total(finished)
             metric("handoff_ms", value=(finished-started)*1000)
             metric("remaining_budget_ms", value=max(0, deadline-time.monotonic())*1000)
-            return finish(row, outbox) if synchronous else response(row)
+            return finish_here(row) if synchronous else response(row)
     except HTTPException:
         metric("rejected")
         raise
@@ -443,7 +514,8 @@ def handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Settings
             result = _handle(raw, kind=kind, runtime=runtime, settings=settings,
                              started=started, synchronous=synchronous)
             if time.monotonic() >= started + 2:
-                raise unavailable()
+                raise unavailable("deadline_exceeded")
+            note_refill(result)
             return result
         except transient_store_error_types() as exc:
-            raise unavailable() from exc
+            raise unavailable("transient_store_error") from exc

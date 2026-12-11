@@ -1,4 +1,4 @@
-@import url("fonts.css");
+@import url("legacy-fonts.css");
 :root{
   --bg:#050706; --bg-alt:#0A100D; --bg-deep:#070A08; --photo:#07100E;
   --panel:#0F1411; --inset:#121915; --raised:#141C18; --hover:#14251C; --selected:#18211C;
@@ -426,14 +426,14 @@ html{scroll-padding-top:96px} body>.skip{position:absolute;top:-80px;z-index:100
 @media(max-width:359px){.hdr{padding-inline:12px}.hdr>.btn-sm{font-size:12px;padding-inline:8px}.hdr .brand{gap:6px;font-size:12px}.hdr .brand svg{width:20px;min-width:20px}}
 
 /* Shared NYTE footer: approved Direction A. */
-.site-footer{max-width:1280px;margin:auto;padding:88px 60px 32px;background:#050706;color:#edf8f5;font:400 17px/1.65 Archivo,Arial,sans-serif}
+.site-footer{max-width:1280px;margin:auto;padding:88px 60px 32px;background:#050706;color:#edf8f5;font:400 17px/1.65 var(--sans)}
 .site-footer *{letter-spacing:0}
 .site-footer a{color:#c3c9c3;text-decoration:none}
 .site-footer a:hover{color:#cce8d7;text-decoration:underline;text-underline-offset:4px}
 .site-footer .footer-top{display:flex;justify-content:space-between;align-items:center;gap:30px}
 .site-footer .brand{display:flex;align-items:center;gap:13px;margin:0;color:#edf8f5;font-size:18px;font-weight:500;line-height:1.3}
 .site-footer .brand img{flex:none;width:30px;height:30px}
-.site-footer .brand small{display:block;margin-top:6px;font:400 13px/1.6 Archivo,Arial,sans-serif;color:#adbbb2}
+.site-footer .brand small{display:block;margin-top:6px;font:400 13px/1.6 var(--sans);color:#adbbb2}
 .site-footer .brand small a{color:inherit;text-decoration:underline;text-decoration-color:#526859;text-underline-offset:4px}
 .site-footer .brand small a:hover{color:#cce8d7}
 .site-footer .footer-contact a{display:inline-flex;align-items:center;gap:9px;min-height:44px;font-size:15px;font-weight:500}

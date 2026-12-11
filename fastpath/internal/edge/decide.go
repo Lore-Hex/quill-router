@@ -1,6 +1,7 @@
 package edge
 
 import (
+	"cmp"
 	"context"
 	"net/http"
 	"slices"
@@ -57,15 +58,44 @@ const (
 	PassKeyScope     = "key.scope"
 	PassKeyFederated = "key.federated"
 	PassKeyApp       = "key.app"
-	PassKeyCap       = "key.key_cap"
+	// PassKeyCap is a key with a lifetime cap: a budget_strict one, or one
+	// whose cap or windows Go does not read exactly, under every mode; and
+	// any other (gwstate's Cap) under the edge policy's
+	// fastpath_pilot_soft_caps off or shadow, whatever gate after the key's
+	// facts passes it, as before the mode existed. Under enforce such a key
+	// goes on, and the cap check after the decision passes it with a
+	// key_cap.* reason of its own when it is near its cap, when the node's
+	// own recent answers on it leave too little room or cannot be counted,
+	// or when its rows are in doubt (keycap.PassNear and the rest;
+	// docs/design/fast-admission-e2-soft-caps.md sections 4.4 and 5).
+	PassKeyCap = "key.key_cap"
 	// PassKeyWindow and PassKeyWindowAlert are the edge policy's
 	// fastpath_pilot_key_windows as a decision gate
 	// (docs/design/fast-admission-e2-key-windows.md section 4.7): a key whose
 	// spend windows Python's authorize enforces, under mode off or alert; an
 	// alert-only one, under mode off.
-	PassKeyWindow       = "key.key_window"
-	PassKeyWindowAlert  = "key.key_window_alert"
+	PassKeyWindow      = "key.key_window"
+	PassKeyWindowAlert = "key.key_window_alert"
+	// PassKeyBudgetStrict is a budget_strict key: one with a window (its
+	// reason under mode enforce of the key windows' policy; key.key_window
+	// or key.key_window_alert under the others), or a limitless one
+	// (gwstate's StrictLimitless) under the edge policy's
+	// fastpath_pilot_strict_keys off or shadow, whatever gate after the
+	// key's facts passes it, as before the mode existed
+	// (docs/design/fast-admission-e2-strict-keys.md section 5).
 	PassKeyBudgetStrict = "key.budget_strict"
+	// PassKeyBudgetStrictRow is a limitless strict key, under mode enforce,
+	// whose tr_key_limit shard 0 Python's strict reserve would not match as
+	// limitless: PassKeyBudgetStrictRow + gwstate.StrictRowMissing (its
+	// KEY_MISSING 402), + gwstate.StrictRowLimited (a mirrored limit the
+	// cached body does not carry), or + gwstate.StrictRowUnread (no row was
+	// read for it).
+	PassKeyBudgetStrictRow = "key.budget_strict_row."
+	// PassKeyBudgetStrictShards is a limitless strict key, under mode
+	// enforce, whose usage_shard_count is not 1: Python's authorize answers
+	// it 500 (key_usage_shard_count requires one shard for a strict key), a
+	// state only a reshard that failed after its commit could leave.
+	PassKeyBudgetStrictShards = "key.budget_strict_shards"
 	// PassKeyShape: the key's stored body is not one Go reads exactly
 	// (gwstate's key_shape:<field>), such as a usage_shard_count Python's
 	// re-validation would refuse.
@@ -127,9 +157,11 @@ const (
 	// decision gate after the compose, beside the decide row's: the policy's
 	// edge_decide is false, so the request is composed (and compared by the
 	// shadow) but never answered.
-	PassAsyncUnpublished = "async.unpublished"
-	PassAsyncAdmission   = "policy.async_admission"
-	PassAsyncOff         = "async.off"
+	PassAsyncUnpublished         = "async.unpublished"
+	PassAsyncAdmission           = "policy.async_admission"
+	PassAsyncOff                 = "async.off"
+	PassHostedDecideOff          = "hosted_decide.off"
+	PassHostedDecideAsyncUnknown = "hosted_decide.async_unknown"
 	// PassSettlementHeader is gwauth's request reason for any other present
 	// X-TR-Settlement-Mode, named here for the watch's settlement-header
 	// pass share (only the edge uses gwauth's request side).
@@ -138,9 +170,22 @@ const (
 	// PassEvaluate is any evaluator pass not named below (the request's
 	// shape or a snapshot input Go does not reproduce); PassEvaluateRefused
 	// any refusal, which Python makes itself.
-	PassEvaluate            = "evaluate.pass"
-	PassEvaluateRefused     = "evaluate.refused"
-	PassEstimateOverflow    = "evaluate.estimate_overflow"
+	PassEvaluate         = "evaluate.pass"
+	PassEvaluateRefused  = "evaluate.refused"
+	PassEstimateOverflow = "evaluate.estimate_overflow"
+	// The evaluator's passes for a provider.max_price it does not read
+	// (routingsnapshot.MaxPrice*, max_price.go), each its own reason so the
+	// pass mix shows which spellings of the limit still reach Python: not
+	// an object, a member other than prompt and completion, a limit that is
+	// not a number (a string, which Python answers, or a boolean), a
+	// negative limit, one with an exponent, or one with more than nine
+	// digits before the point or six after it.
+	PassMaxPriceNotObject   = "evaluate.max_price.not_object"
+	PassMaxPriceOption      = "evaluate.max_price.option"
+	PassMaxPriceType        = "evaluate.max_price.type"
+	PassMaxPriceNegative    = "evaluate.max_price.negative"
+	PassMaxPriceExponent    = "evaluate.max_price.exponent"
+	PassMaxPriceDigits      = "evaluate.max_price.digits"
 	PassCandidatesBYOK      = "candidates.byok"
 	PassCandidatesEstimated = "candidates.estimated_usage"
 	PassCandidatesPrivate   = "candidates.private_proxy"
@@ -166,6 +211,16 @@ const (
 	evaluatorWindowReason     = "the instant is outside the snapshot's window"
 	evaluatorEstimateOverflow = "the estimate exceeds int64"
 )
+
+// maxPricePasses names each of the evaluator's provider.max_price passes.
+var maxPricePasses = map[string]string{
+	routingsnapshot.MaxPriceNotObject: PassMaxPriceNotObject,
+	routingsnapshot.MaxPriceOption:    PassMaxPriceOption,
+	routingsnapshot.MaxPriceType:      PassMaxPriceType,
+	routingsnapshot.MaxPriceNegative:  PassMaxPriceNegative,
+	routingsnapshot.MaxPriceExponent:  PassMaxPriceExponent,
+	routingsnapshot.MaxPriceDigits:    PassMaxPriceDigits,
+}
 
 // EstimatedUsageModels is ESTIMATED_USAGE_SNAPSHOT_MODELS (stage_d.py,
 // decision 7): a candidate of one of these models passes. A test holds it
@@ -308,6 +363,29 @@ type Decision struct {
 	// request unleased carries a ticket (shape C), which the shadow does not
 	// count as a difference (leasedUnleased).
 	LeasedAnswer bool
+	// StrictLimitless: the decision of a budget_strict key with no limit
+	// (gwstate.KeyFacts.StrictLimitless), composed as an uncapped key's,
+	// no key hold and Stage D disabled. The shadow counts its classes apart
+	// (its strict map), the gate of fastpath_pilot_strict_keys
+	// (docs/design/fast-admission-e2-strict-keys.md section 6).
+	StrictLimitless bool
+	// Cap is the cap check a key with a lifetime cap needs before the edge
+	// may admit (docs/design/fast-admission-e2-soft-caps.md section 4.3): nil
+	// for a key with none. Its rows are read for each request, and the edge
+	// admits only with room on each for ten of the request's holds and what
+	// the process answered on the key lately (section 4.5); the shadow
+	// counts such a decision's classes apart (its soft_cap map), the gate
+	// of fastpath_pilot_soft_caps (section 6).
+	Cap *CapCheck
+}
+
+// CapCheck is what the edge checks a capped key against: the cached cap,
+// which the rows' limits must add up to, and the key's tr_key_limit shard
+// count. The hold checked is the Decision's estimate (Python's key hold is
+// the estimate, never the reservation).
+type CapCheck struct {
+	Limit  int64
+	Shards int
 }
 
 // WindowCheck is what the edge checks an enforcing windowed key against: the
@@ -345,7 +423,11 @@ func (d *Decision) Restage(authorizationID, reservationID, idempotencyKey string
 // compares what the edge would answer for a workspace it does not yet
 // decide; DecideGate is then the decision gate's reason ("" for on; for a
 // windowed key the policy's mode does not cover, PassKeyWindow or
-// PassKeyWindowAlert; else the decide row's PassDecideOff or
+// PassKeyWindowAlert; for a limitless strict key under the policy's
+// fastpath_pilot_strict_keys shadow, PassKeyBudgetStrict; for a capped key
+// under the policy's fastpath_pilot_soft_caps shadow, PassKeyCap, before
+// its windows' gate; else the decide
+// row's PassDecideOff or
 // PassCacheDecide; else, for a workspace the switch copy does not enable,
 // PassWorkspaceNotEnabled; else, for an async-v1 request while the
 // policy's edge_decide is false, PassAsyncOff), and Pass is it. A windowed
@@ -430,6 +512,19 @@ func Decide(in DecideInputs) Decided {
 	// any gate passes with, as the windows' place in the key's fact order
 	// made it before they joined the cohort.
 	var windowGate string
+	// strictGate is PassKeyBudgetStrict for a limitless strict key under
+	// the policy's fastpath_pilot_strict_keys shadow, once the key's facts
+	// are read: like windowGate, the reason any later gate passes with, and
+	// the decision gate, so the shadow compares the answer the edge does
+	// not give (docs/design/fast-admission-e2-strict-keys.md section 5).
+	var strictGate string
+	// capGate is PassKeyCap for a key with a lifetime cap (gwstate's Cap)
+	// under the policy's fastpath_pilot_soft_caps shadow, once the key's
+	// facts are read: the reason any later gate passes with, its windows'
+	// included (the cap comes first in the key's fact order), and the
+	// decision gate, so the shadow checks and compares the answer the edge
+	// does not give (docs/design/fast-admission-e2-soft-caps.md section 5).
+	var capGate string
 	// darkStream is a stream the policy does not let the edge decide (no
 	// fastpath_edge_streams, docs/design/fast-admission-streams.md section
 	// 8.4): it passes as body.stream, as it did at the request cohort before
@@ -439,6 +534,12 @@ func Decide(in DecideInputs) Decided {
 	pass := func(reason string) Decided {
 		if windowGate != "" {
 			reason = windowGate
+		}
+		if strictGate != "" {
+			reason = strictGate
+		}
+		if capGate != "" {
+			reason = capGate
 		}
 		if darkStream {
 			reason = gwauth.ReasonStream
@@ -508,7 +609,9 @@ func Decide(in DecideInputs) Decided {
 	}
 	read := in.Lookup(r.APIKeyLookupHash, at)
 	out.Read = read
-	if read.Key != gwstate.Fresh {
+	// A read-through wait that timed out (gwstate.WaitTimedOut) vouches for
+	// nothing it holds, fresh or not: none of its facts is read.
+	if read.Key != gwstate.Fresh || read.Wait == gwstate.WaitTimedOut {
 		return pass(PassCacheKey)
 	}
 	if !read.Found {
@@ -525,11 +628,34 @@ func Decide(in DecideInputs) Decided {
 		return pass(admission)
 	}
 	eligible, reason := key.At(at)
+	if eligible && key.Cap != nil {
+		// The cap's place in the key's fact order, before its windows:
+		// under the policy's fastpath_pilot_soft_caps off, or any mode Go
+		// does not know, today's pass with today's reason, composed for no
+		// shadow. Under shadow every later pass reads the same; under
+		// enforce the key goes on as an uncapped one, its cap check after
+		// the decision (Decision.Cap).
+		switch policy.SoftCapsMode() {
+		case routingsnapshot.SoftCapsEnforce:
+		case routingsnapshot.SoftCapsShadow:
+			capGate = PassKeyCap
+		default:
+			return pass(PassKeyCap)
+		}
+	}
 	if w := key.Windows; w != nil && (eligible || reason == gwstate.ReasonKeyBudgetStrict) {
 		windowGate = keyWindowsGate(policy.KeyWindowsMode(), *w)
 	}
 	if !eligible {
 		return pass(keyPass(reason))
+	}
+	if key.StrictLimitless {
+		if reason := strictKeyPass(policy.StrictKeysMode(), read.Facts); reason != "" {
+			return pass(reason)
+		}
+		if policy.StrictKeysMode() == routingsnapshot.StrictKeysShadow {
+			strictGate = PassKeyBudgetStrict
+		}
 	}
 	if !ws.Eligible {
 		return pass(workspacePass(ws))
@@ -578,9 +704,10 @@ func Decide(in DecideInputs) Decided {
 	}
 
 	req := r.Routing
+	req.HostedDecide = true
 	req.At = at
 	req.BYOKProviders = snap.BYOKProviders(read.Facts.BYOKProviders)
-	res := snap.Evaluate(req)
+	res := evaluateRouting(snap, req)
 	switch res.Outcome {
 	case routingsnapshot.Refused:
 		return pass(PassEvaluateRefused)
@@ -591,7 +718,13 @@ func Decide(in DecideInputs) Decided {
 		case evaluatorEstimateOverflow:
 			return pass(PassEstimateOverflow)
 		}
+		if reason, ok := maxPricePasses[res.Reason]; ok {
+			return pass(reason)
+		}
 		return pass(PassEvaluate)
+	}
+	if res.HostedDecide && r.Async.V1 && !policy.HostedDecide() && !policy.AsyncSettle.SupportsDecide() {
+		return pass(PassHostedDecideAsyncUnknown)
 	}
 	if !snap.CreditsOnly(res.Candidates) {
 		return pass(PassCandidatesBYOK)
@@ -618,10 +751,12 @@ func Decide(in DecideInputs) Decided {
 	sd := policy.StageD
 	stageD := gwauth.StageDReasonOf(gwauth.StageDSettings{
 		// Python ANDs the switch with not budget_strict (gateway.py,
-		// _stage_d_eligibility_reason's caller); a budget-strict key
-		// passed above (key.budget_strict), so the switch is the whole
-		// of it.
-		EligibilityEnabled:          sd.EligibilityEnabled,
+		// _stage_d_eligibility_reason's caller): a strict key with a limit
+		// passed above (key.budget_strict, key.key_cap or a window's
+		// reason), and a limitless one reaching here is stage_d_disabled
+		// whatever the switch, as Python answers it (e2-strict-keys
+		// section 4.3).
+		EligibilityEnabled:          sd.EligibilityEnabled && !key.StrictLimitless,
 		HeartbeatEnabled:            sd.HeartbeatEnabled,
 		RequireHeartbeatDeclaration: sd.RequireHeartbeatDeclaration, PilotWorkspaces: sd.PilotWorkspaces,
 	}, gwauth.StageDRequest{
@@ -649,6 +784,8 @@ func Decide(in DecideInputs) Decided {
 		IdempotencyFingerprint: identity.Fingerprint,
 		IdempotencyScope:       identity.Scope,
 		WorkspaceID:            key.WorkspaceID,
+		KeyOwnerID:             cmp.Or(key.CreatorUserID, ws.OwnerUserID),
+		OpenAISafety:           slices.Equal(in.Request.Header.Values("X-TR-OpenAI-Safety"), []string{"v1"}),
 		KeyHash:                key.Hash,
 		KeyTags:                composeTags(keyTags),
 		RequestedModel:         r.Model,
@@ -681,26 +818,41 @@ func Decide(in DecideInputs) Decided {
 		Workspace: key.WorkspaceID, KeyHash: key.Hash, LookupHash: r.APIKeyLookupHash, Kid: in.Request.Boot.Kid,
 		Region: region, Candidates: slices.Clone(res.Candidates),
 		Affinity: r.CacheAffinity, Routing: req, Snapshot: snap, Stream: r.Streamed(),
-		Ceiling:      streamCeiling(r.Streamed(), res, policy.StreamCeiling()),
-		LeasedAnswer: leased,
+		Ceiling:         streamCeiling(r.Streamed(), res, policy.StreamCeiling()),
+		LeasedAnswer:    leased,
+		StrictLimitless: key.StrictLimitless,
 	}
 	if w := key.Windows; w != nil && !w.AlertOnly {
 		// An alert-only key is decided as an uncapped one: Python's
 		// authorize never checks its windows.
 		decision.Windows = &WindowCheck{Limits: w.Limits, Shards: w.Shards}
 	}
+	if c := key.Cap; c != nil {
+		// Composed as an uncapped key's: no key hold, the same rows and 200.
+		// The check is the decide path's, and the shadow's, after this.
+		decision.Cap = &CapCheck{Limit: c.Limit, Shards: c.Shards}
+	}
 	out.shadowOnly = decision
-	// The decision gates, in order: a stream without the policy's
-	// fastpath_edge_streams, the policy's mode for a windowed key, the
+	// The decision gates, in order: hosted decide without permission,
+	// a stream without fastpath_edge_streams, the policy's mode for a
+	// capped key, for a windowed key and for a limitless strict key, the
 	// decide row, the switch copy, and async-v1's edge_decide.
 	switch {
+	case res.HostedDecide && !policy.HostedDecide():
+		// Composed for the shadow even with an older policy; only this
+		// explicit member permits answering the hosted model arm.
+		out.DecideGate = PassHostedDecideOff
 	case darkStream:
 		// Composed for the shadow, answered by Python, even for a workspace
 		// whose decide row is on (docs/design/fast-admission-streams.md
 		// section 8.4).
 		out.DecideGate = gwauth.ReasonStream
+	case capGate != "":
+		out.DecideGate = capGate
 	case windowGate != "":
 		out.DecideGate = windowGate
+	case strictGate != "":
+		out.DecideGate = strictGate
 	default:
 		out.DecideGate, out.Via = in.Decide.decides(key.WorkspaceID, policy.Plane.Cloud, region, at)
 	}
@@ -956,6 +1108,36 @@ func keyWindowsGate(mode string, w gwstate.KeyWindows) string {
 		return ""
 	}
 	return keyPass(w.Reason())
+}
+
+// strictKeyPass is a limitless strict key's pass at its place in the key's
+// fact order (key_budget_strict's), "" when the edge goes on with it
+// (docs/design/fast-admission-e2-strict-keys.md section 5): under the
+// policy's fastpath_pilot_strict_keys off, or any mode Go does not know,
+// PassKeyBudgetStrict, today's reason; under shadow or enforce, a counter
+// row Python's strict reserve would not match as limitless
+// (gwstate.Facts.StrictRowReason) passes too, as PassKeyBudgetStrict under
+// shadow (every pass of a strict key reads as before the mode) and as
+// PassKeyBudgetStrictRow and its reason under enforce; so does a
+// usage_shard_count other than 1, PassKeyBudgetStrictShards under enforce.
+func strictKeyPass(mode string, facts gwstate.Facts) string {
+	switch mode {
+	case routingsnapshot.StrictKeysShadow, routingsnapshot.StrictKeysEnforce:
+	default:
+		return PassKeyBudgetStrict
+	}
+	// Python reads the shard count before the reserve reads the row.
+	pass := ""
+	if why := facts.StrictRowReason(); why != "" {
+		pass = PassKeyBudgetStrictRow + why
+	}
+	if facts.Key.Shards != 1 {
+		pass = PassKeyBudgetStrictShards
+	}
+	if pass != "" && mode == routingsnapshot.StrictKeysShadow {
+		return PassKeyBudgetStrict
+	}
+	return pass
 }
 
 // workspacePass is an ineligible workspace's §3 reason.

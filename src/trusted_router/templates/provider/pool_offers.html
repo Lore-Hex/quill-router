@@ -1,0 +1,267 @@
+{% extends "console/_layout.html" %}
+
+{% block body %}
+{% if flash %}
+<div class="console-flash {{ flash[0] }}" role="status">{{ flash[1] }}</div>
+{% endif %}
+
+<section class="panel">
+  <div class="panel-head pool-wrap">
+    <div>
+      <h2>{{ selected_provider }}</h2>
+      <p>Pool is an auction that runs once a minute for work on a capability grade. You set the lowest price you accept and how many requests you run at once, and you are paid the round's price for what you deliver. Pool keeps a fee of {{ fee_percent }} of each fill, taken from the provider's side; the rest is added to the credit balance of the account the offer is paid to. Open grades accept any provider on a grade's list; the other grades are for confidential routes only. One price covers every token: an output token is paid four times an input token, and a cached input token one tenth of one.</p>
+    </div>
+    {% if grants|length > 1 %}
+    <nav class="button-row" aria-label="Switch provider">
+      {% for grant in grants %}
+      <a class="btn{{ ' primary' if grant.provider == selected_provider else '' }}" href="{{ grant.href }}">{{ grant.provider }}</a>
+      {% endfor %}
+    </nav>
+    {% endif %}
+  </div>
+  <div class="panel-body">
+    <div class="metrics">
+      {% for ref in grade_references %}
+      <div class="metric">
+        <div class="label">{{ ref.label }} index today</div>
+        <div class="value">{% if ref.rate_text %}{{ ref.rate_text }}{% else %}Not available right now{% endif %}</div>
+        <div class="sub">{% if ref.rate_text %}100% of the index{% else %}Offers set as a percent of the index wait until it is published.{% endif %}</div>
+      </div>
+      {% endfor %}
+      <div class="metric">
+        <div class="label">Pool fee</div>
+        <div class="value">{{ fee_percent }}</div>
+        <div class="sub">of each fill, from the provider's side</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-head pool-wrap">
+    <div>
+      <h2>Offers</h2>
+      <p>Everyone with access to {{ selected_provider }} on this site can see and change these offers.</p>
+    </div>
+    <span class="pill">{{ offers|length }} offer{{ '' if offers|length == 1 else 's' }}</span>
+  </div>
+  <div class="panel-body">
+    {% if not offers %}
+    <p class="empty">{{ selected_provider }} has no offers yet.</p>
+    {% else %}
+    <div class="console-page-body">
+      {% for offer in offers %}
+      <article class="panel">
+        <div class="panel-head pool-wrap">
+          <div>
+            <h3>{{ offer.display_name }} <code class="mono">{{ offer.model }}</code></h3>
+            <span class="pill">{{ offer.grade_label }} grade</span>
+          </div>
+          {% if offer.status == 'live' %}
+          <span class="pill good">On</span>
+          {% elif offer.paused_for_errors %}
+          <span class="pill warn">Off: stopped after errors</span>
+          {% elif offer.status == 'suspended' %}
+          <span class="pill warn">Suspended</span>
+          {% else %}
+          <span class="pill">Off</span>
+          {% endif %}
+        </div>
+        <div class="panel-body">
+          {% if offer.paused_for_errors %}
+          <p class="warning-note">Pool recorded an upstream error. New automatic cooldowns stop Pool work across this provider for 15 minutes; the alert email gives the end time. Older indefinite holds still need a manual restart.</p>
+          {% elif offer.status == 'suspended' %}
+          <p class="warning-note">Suspended by the exchange: it cannot be turned on or paused until the suspension is lifted. Contact support. You can still withdraw it.</p>
+          {% endif %}
+          <div class="metrics">
+            <div class="metric">
+              <div class="label">Lowest price accepted</div>
+              <div class="value">{{ offer.limit_primary }}</div>
+              <div class="sub">{{ offer.limit_secondary }}</div>
+            </div>
+            <div class="metric">
+              <div class="label">Capacity</div>
+              <div class="value">Runs at most {{ offer.max_concurrency }} at once</div>
+              <div class="sub">{{ offer.in_flight }} running now</div>
+            </div>
+            <div class="metric">
+              <div class="label">Paid to</div>
+              <div class="value">{{ offer.paid_to }}</div>
+              <div class="sub">Earnings are added to this account's credit balance.</div>
+            </div>
+            <div class="metric">
+              <div class="label">Name on results</div>
+              <div class="value">{{ 'Named on results' if offer.reveal_provider else 'Not named' }}</div>
+              <div class="sub">Buyers always see the model.</div>
+            </div>
+            <div class="metric">
+              <div class="label">Last changed</div>
+              <div class="value"><time datetime="{{ offer.updated_at_iso }}">{{ offer.updated_at }}</time></div>
+            </div>
+          </div>
+
+          <div class="key-actions statusline">
+            {% if offer.status == 'live' %}
+            <form method="post" action="/provider/{{ selected_provider_url }}/offers/{{ offer.offer_id_url }}/pause">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button class="btn" type="submit">Pause</button>
+            </form>
+            {% elif offer.status == 'paused' %}
+              {% if offer.can_turn_on %}
+              <form method="post" action="/provider/{{ selected_provider_url }}/offers/{{ offer.offer_id_url }}/turn-on">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button class="btn primary" type="submit">{{ 'Turn back on' if offer.paused_for_errors else 'Turn on' }}</button>
+              </form>
+              {% else %}
+              <p class="warning-note">{{ offer.turn_on_blocked_reason }}</p>
+              {% endif %}
+            {% endif %}
+            <form method="post" action="/provider/{{ selected_provider_url }}/offers/{{ offer.offer_id_url }}/withdraw">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button class="btn danger" type="submit">Withdraw offer</button>
+            </form>
+          </div>
+          <p class="field-help">Withdrawing ends this offer for good. The model can be offered again as a new offer.</p>
+
+          <details class="key-limit-editor">
+            <summary>Change price</summary>
+            <form class="form pool-wrap" method="post" action="/provider/{{ selected_provider_url }}/offers/{{ offer.offer_id_url }}/limit">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <label>
+                The price is
+                <select name="limit_kind">
+                  <option value="percent"{{ ' selected' if offer.limit_kind == 'percent' else '' }}>A percent of the grade's index</option>
+                  <option value="price"{{ ' selected' if offer.limit_kind == 'price' else '' }}>A fixed price</option>
+                </select>
+              </label>
+              <div class="row">
+                <label>
+                  Percent of the index
+                  <input name="limit_percent" type="text" inputmode="decimal" value="{{ offer.limit_percent_input }}" placeholder="e.g. 85">
+                  <span class="field-help">For example 85 for 85%. Above 100 is allowed.</span>
+                </label>
+                <label>
+                  Fixed price, in dollars per million input tokens
+                  <input name="limit_price" type="text" inputmode="decimal" value="{{ offer.limit_price_input }}" placeholder="e.g. 0.35">
+                  <span class="field-help">For example 0.36. An output token is paid four times this, a cached input token one tenth of it.</span>
+                </label>
+              </div>
+              <p class="field-help">Changing the price sends this offer to the back of the line among offers at the same price.</p>
+              <button class="btn" type="submit">Change price</button>
+            </form>
+          </details>
+
+          <details class="key-limit-editor">
+            <summary>Change capacity</summary>
+            <form class="form pool-wrap" method="post" action="/provider/{{ selected_provider_url }}/offers/{{ offer.offer_id_url }}/capacity">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <label>
+                Requests to run at once
+                <input name="max_concurrency" type="text" inputmode="numeric" value="{{ offer.max_concurrency }}" placeholder="e.g. 16">
+                <span class="field-help">A whole number from 0 to 1,000,000. Changing it keeps the offer's place in line.</span>
+              </label>
+              <button class="btn" type="submit">Change capacity</button>
+            </form>
+          </details>
+        </div>
+      </article>
+      {% endfor %}
+    </div>
+    {% endif %}
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-head pool-wrap">
+    <div>
+      <h2>Offer a model</h2>
+      <p>Pick a model, set the lowest price you accept and how many requests you run at once.</p>
+    </div>
+  </div>
+  <div class="panel-body">
+    {% if create_state == 'no_models' %}
+    <p>{{ selected_provider }} has no model that can be offered in Pool today. A model can be offered only if it is on a grade's list at the router and this provider serves it for TrustedRouter credits. Open grades accept any provider; the others require a confidential route.</p>
+    {% if qualifying_grades %}
+    <p>Models that qualify today:</p>
+    <ul class="plain-list">
+      {% for _grade, grade_label, models in qualifying_grades %}
+      <li><strong>{{ grade_label }}:</strong> {% for m in models %}<code class="mono">{{ m }}</code>{% if not loop.last %}, {% endif %}{% endfor %}</li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <p>No model qualifies today.</p>
+    {% endif %}
+    {% elif create_state == 'not_allowed' %}
+    <p class="warning-note">Pool is not open to this account yet.</p>
+    {% elif create_state == 'no_managed_account' %}
+    <p class="warning-note">An offer pays an account you manage as owner or admin. You do not manage one.</p>
+    {% else %}
+    <form class="form pool-wrap" method="post" action="/provider/{{ selected_provider_url }}/offers">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <label>
+        Model
+        <select name="choice">
+          {% for c in choices %}
+          <option value="{{ c.value }}">{{ c.display_name }} ({{ c.model }}), {{ c.grade_label }} grade</option>
+          {% endfor %}
+        </select>
+        <span class="field-help">Open grades are for buyers who accept any provider. The others are for confidential providers only.</span>
+      </label>
+      <label>
+        The price is
+        <select name="limit_kind">
+          <option value="percent" selected>A percent of the grade's index</option>
+          <option value="price">A fixed price</option>
+        </select>
+      </label>
+      <div class="row">
+        <label>
+          Percent of the index
+          <input name="limit_percent" type="text" inputmode="decimal" placeholder="e.g. 85">
+          <span class="field-help">For example 85 for 85%. Above 100 is allowed.</span>
+        </label>
+        <label>
+          Fixed price, in dollars per million input tokens
+          <input name="limit_price" type="text" inputmode="decimal" placeholder="e.g. 0.35">
+          <span class="field-help">For example 0.36. An output token is paid four times this, a cached input token one tenth of it.</span>
+        </label>
+      </div>
+      <div class="row pool-wrap">
+        <label>
+          Requests to run at once
+          <input name="max_concurrency" type="text" inputmode="numeric" value="10" placeholder="e.g. 16">
+          <span class="field-help">A whole number from 0 to 1,000,000.</span>
+        </label>
+        {% if allowed_managed_workspaces|length == 1 %}
+        <div>
+          <input type="hidden" name="workspace_id" value="{{ allowed_managed_workspaces[0].id }}">
+          <span class="field-help">Account that is paid</span>
+          <strong>{{ allowed_managed_workspaces[0].name }}</strong>
+          <span class="field-help">Earnings from this offer are added to the credit balance of the account you choose here.</span>
+        </div>
+        {% else %}
+        <label>
+          Account that is paid
+          <select name="workspace_id">
+            {% for ws in allowed_managed_workspaces %}
+            <option value="{{ ws.id }}">{{ ws.name }}</option>
+            {% endfor %}
+          </select>
+          <span class="field-help">Earnings from this offer are added to the credit balance of the account you choose here.</span>
+        </label>
+        {% endif %}
+      </div>
+      <div>
+        <label class="checkbox-row">
+          <input type="checkbox" name="reveal_provider" value="yes">
+          <span>Show our name on results</span>
+        </label>
+        <span class="field-help">Leave this off to stay unnamed: buyers then see only the model that ran. This is fixed when the offer is created.</span>
+      </div>
+      <button class="btn primary" type="submit">Create offer</button>
+      <p class="field-help">A new offer starts off. Turn it on when you are ready to take work.</p>
+    </form>
+    {% endif %}
+  </div>
+</section>
+{% endblock %}

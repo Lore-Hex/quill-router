@@ -34,7 +34,8 @@ PROJECT="${PROJECT:-quill-cloud-proxy}"
 ORG_ID="${ORG_ID:-256036015125}"
 ACME_BUCKET="${ACME_BUCKET:-quill-acme-cache}"
 ARCHIVE_BUCKET="${ARCHIVE_BUCKET:-quill-cloud-proxy-tr-clickhouse-archive}"
-INGEST_THRESHOLD_BYTES="${INGEST_THRESHOLD_BYTES:-8589934592}"   # 8 GiB/day.
+# 16 GiB/day; must equal log_ingestion_ceiling_bytes in infra/log_ingestion_cost_guard.tf.
+INGEST_THRESHOLD_BYTES="${INGEST_THRESHOLD_BYTES:-17179869184}"
 
 FAIL=0
 ok(){    printf '  ok    %s\n' "$*"; }
@@ -104,7 +105,7 @@ else
     *)  drift "auditConfigs = $TYPES (want ADMIN_READ)" ;;
   esac
   # Spanner DATA_READ (infra/spanner_audit.tf, INC-2026-003 corrective action
-  # 6) is one of the two service-level configs (Secret Manager's is below),
+  # 6) is one of the service-level configs (the others are below),
   # and its serving-fleet exemption list is the one allowed exemption. allServices DATA_READ above stays a regression:
   # this config records operators, CI, the vendor and tr-clickhouse, not the
   # metering reads that made the allServices version cost ~$236/month.
@@ -130,8 +131,24 @@ else
   else
     ok "secret reads recorded (secretmanager DATA_READ)"
   fi
+  # IAM DATA_READ (infra/iam_audit.tf) records reads of service accounts, keys
+  # and IAM policies, so a stolen credential's reconnaissance is attributable.
+  IAM_TYPES="$(jq -r '[.auditConfigs[]? | select(.service=="iam.googleapis.com") | .auditLogConfigs[].logType] | sort | join(",")' <<<"$POLICY")"
+  if [ "$IAM_TYPES" != "DATA_READ" ]; then
+    drift "iam.googleapis.com auditConfigs = '${IAM_TYPES}' (want DATA_READ; infra/iam_audit.tf)"
+  else
+    ok "IAM reads recorded (iam DATA_READ)"
+  fi
+  # Cloud KMS DATA_READ (infra/kms_audit.tf) records every use of a key
+  # (Decrypt, Encrypt), for every caller.
+  KMS_TYPES="$(jq -r '[.auditConfigs[]? | select(.service=="cloudkms.googleapis.com") | .auditLogConfigs[].logType] | sort | join(",")' <<<"$POLICY")"
+  if [ "$KMS_TYPES" != "DATA_READ" ]; then
+    drift "cloudkms.googleapis.com auditConfigs = '${KMS_TYPES}' (want DATA_READ; infra/kms_audit.tf)"
+  else
+    ok "key uses recorded (cloudkms DATA_READ)"
+  fi
   OTHER_EXEMPT="$(jq -r '[.auditConfigs[]? | select(.service!="spanner.googleapis.com") | .auditLogConfigs[]?.exemptedMembers[]?] | length' <<<"$POLICY")"
-  OTHER_SERVICES="$(jq -r '[.auditConfigs[]? | .service | select(.!="allServices" and .!="spanner.googleapis.com" and .!="secretmanager.googleapis.com")] | join(",")' <<<"$POLICY")"
+  OTHER_SERVICES="$(jq -r '[.auditConfigs[]? | .service | select(.!="allServices" and .!="spanner.googleapis.com" and .!="secretmanager.googleapis.com" and .!="iam.googleapis.com" and .!="cloudkms.googleapis.com")] | join(",")' <<<"$POLICY")"
   [ "$OTHER_EXEMPT" = "0" ] \
     && ok "no audit exemptions outside spanner DATA_READ" \
     || drift "an auditLogConfig outside spanner DATA_READ has exemptedMembers — some principal is exempt from audit logging"
@@ -192,7 +209,8 @@ POLICIES='[]'
 if read_project_json POLICIES "Monitoring alert policies" \
     alpha monitoring policies list; then
   for want in "CIS: IAM configuration changes" "CIS: VPC firewall rule changes" \
-              "CIS: VPC network route changes" "CIS: Cloud SQL instance configuration changes"; do
+              "CIS: VPC network route changes" "CIS: Cloud SQL instance configuration changes" \
+              "TR Logging: ingestion step change (day over day)"; do
     if jq -e --arg d "$want" '[.[] | select(.displayName==$d and .enabled==true)] | length > 0' <<<"$POLICIES" >/dev/null 2>&1; then
       if jq -e --arg d "$want" '[.[] | select(.displayName==$d) | select((.notificationChannels // []) | length > 0)] | length > 0' <<<"$POLICIES" >/dev/null 2>&1; then
         ok "policy \"$want\""
@@ -212,10 +230,11 @@ if read_project_json POLICIES "Monitoring alert policies" \
   elif [ "${THRESH%.*}" = "$INGEST_THRESHOLD_BYTES" ]; then
     ok "ingestion cost guard at $((INGEST_THRESHOLD_BYTES/1073741824)) GiB/day"
   else
-    # Raised 5 -> 8 GiB on 2026-08-17 because steady state is ~4.1 GiB/day and
-    # 5 GiB sat only 20% above baseline. Anything that resets it to 5 has
-    # re-applied a stale snapshot.
-    note "ingestion threshold is $(( ${THRESH%.*} / 1073741824 )) GiB/day, expected $((INGEST_THRESHOLD_BYTES/1073741824)) GiB; raised 5 -> 8 on 2026-08-17 because steady state is ~4.1"
+    # The ceiling is managed in infra/log_ingestion_cost_guard.tf (raised 8 ->
+    # 16 GiB/day on 2026-11-23, when the day-over-day step-change policy took
+    # over catching sudden jumps). A different value means a hand edit or a
+    # stale apply.
+    note "ingestion threshold is $(( ${THRESH%.*} / 1073741824 )) GiB/day, expected $((INGEST_THRESHOLD_BYTES/1073741824)) GiB; managed in infra/log_ingestion_cost_guard.tf"
   fi
 fi
 
@@ -304,13 +323,24 @@ fi
 # CI, on the workstation, and in Azure — so deleting them from here breaks the
 # holder. That makes this a reporting-only control by construction.
 sec "service-account user-managed keys"
+# Epoch seconds of an RFC 3339 UTC time with GNU date (CI) or BSD date
+# (macOS); empty when neither reads it. Never "now": that made every key read
+# 0 days old on GNU systems, where the BSD-only form always failed.
+epoch_of() {
+  date -u -d "$1" +%s 2>/dev/null || date -u -j -f "%Y-%m-%dT%H:%M:%SZ" "$1" +%s 2>/dev/null || true
+}
 for sa in tr-deploy tr-ops-local tr-azure-acme-cache tr-clickhouse quill-workload enclave-dns-reconciler; do
   email="$sa@$PROJECT.iam.gserviceaccount.com"
   keys="$(g iam service-accounts keys list --iam-account="$email" --managed-by=user --format='value(name,validAfterTime)')"
   [ -z "$keys" ] && continue
   while read -r _ after; do
     [ -z "$after" ] && continue
-    age=$(( ( $(date -u +%s) - $(date -u -j -f "%Y-%m-%dT%H:%M:%SZ" "$after" +%s 2>/dev/null || echo "$(date -u +%s)") ) / 86400 ))
+    created="$(epoch_of "$after")"
+    if [ -z "$created" ]; then
+      note "$sa user-managed key has an unreadable creation time ($after), so its age is unknown"
+      continue
+    fi
+    age=$(( ( $(date -u +%s) - created ) / 86400 ))
     if [ "$age" -gt 90 ]; then
       note "$sa user-managed key is ${age}d old (CIS wants <90d; key is held outside GCP so rotation is a coordinated change)"
     else

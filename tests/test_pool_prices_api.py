@@ -1,0 +1,60 @@
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from trusted_router import pool_portal
+from trusted_router.config import Settings
+from trusted_router.routes.pool_prices import register_pool_prices
+from trusted_router.token_auction.views import TapeRound, ViewTimeout
+
+
+def _client(*, enabled=True):
+    app = FastAPI()
+    register_pool_prices(app, Settings(auction_enabled=enabled, auction_database_url="postgresql://unused@127.0.0.1:9/unused"))
+    return TestClient(app)
+
+
+def test_public_market_data_only_and_per_book_cache(monkeypatch):
+    calls = []
+
+    def read(book: str, *, end: datetime):
+        calls.append(book)
+        assert end.tzinfo == UTC and end.second == end.microsecond == 0
+        return [
+            TapeRound(book, end - timedelta(minutes=i), index, price, volume, 120, 130)
+            for i, index, price, volume in ((1, 101, None, 0), (2, 100, 125, 3), (3, None, 50, 2), (1440, 80, None, 0))
+        ]
+
+    monkeypatch.setattr(pool_portal, "pool_exchange", lambda _: SimpleNamespace(views=SimpleNamespace(minute_history=read)))
+    client = _client()
+    response = client.get("/v1/pool/prices")
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == "*"
+    data = response.json()
+    assert data["rounds_recorded"] == 4 and data["book"] == "advanced"
+    assert data["index_by_minute"] == [80] + [None] * 1437 + [100, 101]
+    assert data["latest_round_at"] > data["trades"][0]["at"]
+    assert [(r["price"], r["index"]) for r in data["trades"]] == [(125, 100), (50, None)]
+    assert all(set(row) == {"at", "price", "index"} for row in data["trades"])
+    assert client.get("/v1/pool/prices").content == response.content
+    assert client.get("/v1/pool/prices?book=advanced-open").json()["book"] == "advanced-open"
+    assert client.get("/v1/pool/prices?book=internal").status_code == 422
+    assert calls == ["advanced", "advanced-open"]
+
+
+def test_missing_exchange_and_failure_do_not_report_no_trades(monkeypatch):
+    calls = []
+
+    def fail(_settings):
+        calls.append(1)
+        raise ViewTimeout()
+
+    monkeypatch.setattr(pool_portal, "pool_exchange", fail)
+    assert _client(enabled=False).get("/v1/pool/prices").status_code == 503
+    client = _client()
+    for _ in range(2):
+        result = client.get("/v1/pool/prices")
+        assert result.status_code == 503 and "trades" not in result.json()
+    assert calls == [1]

@@ -90,7 +90,6 @@ def test_a_maker_without_its_own_provider_entry_is_named_without_one(
         ("cerebras/fixture-model", "cerebras"),
         ("fal/fixture-model", "fal"),
         ("phala/fixture-model", "phala"),
-        ("stealth/fixture-model", "openrouter"),
     ],
 )
 def test_a_host_namespace_names_no_publisher(model_id: str, default_route: str) -> None:
@@ -240,19 +239,16 @@ def test_the_seo_listings_name_each_maker(client: TestClient) -> None:
 
 
 @pytest.mark.usefixtures("fixture_models")
-def test_the_model_listing_shows_a_publisher_logo_only_for_a_maker_entry(
+def test_the_model_listing_links_each_model_without_publisher_logos(
     client: TestClient,
 ) -> None:
+    # The catalog table names models in text; publisher logos and links stay on the model page.
     soup = _soup(client, "/models")
-    for model_id, (_name, link, logo) in SHOWN_PUBLISHER.items():
+    for model_id in SHOWN_PUBLISHER:
         card = soup.select_one(f'[data-model-card][data-model-id="{model_id}"]')
         assert card is not None, model_id
-        publisher_logo = card.select_one(".model-publisher-logo")
-        if link is None:
-            assert publisher_logo is None, model_id
-        else:
-            assert publisher_logo is not None, model_id
-            assert _shown(publisher_logo)[1:] == (link, logo), model_id
+        assert card.select_one(".model-publisher-logo") is None, model_id
+        assert card.select_one(f'.models-name-title a[href="/models/{model_id}"]') is not None, model_id
     # Searching the listing for the publisher it shows finds the model.
     card = soup.select_one(f'[data-model-card][data-model-id="{QWEN_ON_A_RESELLER}"]')
     assert card is not None

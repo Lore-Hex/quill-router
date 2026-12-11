@@ -4,27 +4,32 @@
 <link rel="stylesheet" href="/static/docs-hub.css?v={{ static_version|default('local') }}">
 {% endblock %}
 {% block body %}
-<div class="docs-main-reader" data-content-toc>
+{% set docs_index_topics = true %}
+{% from "public/_docs_topic.html" import topic with context %}
+<div class="docs-main-reader has-content-toc" data-content-toc>
+{% include "public/_docs_contents.html" %}
 <div class="content-document">
+{% include "public/_sdk_choice.html" %}
 
 <section class="marketing-split" aria-label="Quickstart">
   <div class="marketing-copy">
-    <h2>Quickstart: one base_url change.</h2>
+    <h2 id="quickstart-one-base-url-change">{{ topic("quickstart-one-base-url-change", "Quickstart: one base_url change.") }}</h2>
+    <p><a href="/docs/simple-start">Call one model, nothing else</a>: pin one provider with curl or the OpenAI Python SDK and disable fallback.</p>
     <ul class="check-list">
-      <li>✓ OpenAI-compatible — point any OpenAI/Anthropic SDK at TrustedRouter</li>
-      <li>✓ Read your key from <code>TRUSTEDROUTER_API_KEY</code></li>
-      <li>✓ Use <code>trustedrouter/auto</code> for provider failover</li>
-      <li>✓ Use <code>trustedrouter/eu</code> with the EU regional API for Europe-focused routing</li>
-      <li>✓ Use <code>trustedrouter/socrates</code> for the rolling advisor preset, or <code>trustedrouter/socrates-1.1</code> for the pinned current version</li>
-      <li>✓ Use <code>trustedrouter/iris-2.0</code>, <code>trustedrouter/prometheus-2.0</code>, or <code>trustedrouter/zeus-1.0</code> for versioned Synth presets</li>
-      <li>✓ Use <code>trustedrouter/openpatcher-s2</code> for Kimi K3 plus GLM 5.2 synthesis</li>
-      <li>✓ Use <code>trustedrouter/openpatcher-g2</code> for a Kimi K3 worker with parallel Gemma 4 and Prometheus 2.0 advisors</li>
-      <li>✓ Use <code>trustedrouter/plato-pro-2.0</code> for GLM 5.2 advised by Prometheus 2.0</li>
-      <li>✓ Use <code>trustedrouter/iris-code-1.0</code>, <code>trustedrouter/prometheus-code-1.0</code>, or <code>trustedrouter/zeus-code-1.0</code> for code-tuned Synth presets</li>
-      <li>✓ Add <code>provider.min_privacy = "zdr"</code> for a hard zero-retention floor</li>
-      <li>✓ Add <code>provider.min_privacy = "confidential"</code> to require verified provider compute + E2EE + ZDR</li>
+      <li>OpenAI-compatible — point any OpenAI/Anthropic SDK at TrustedRouter</li>
+      <li>Read your key from <code>TRUSTEDROUTER_API_KEY</code></li>
+      <li>Use <code>trustedrouter/auto</code> for provider failover</li>
+      <li>Use <code>trustedrouter/eu</code> with the EU regional API for Europe-focused routing</li>
+      <li>Use <code>trustedrouter/socrates</code> for the rolling advisor preset, or <code>trustedrouter/socrates-1.1</code> for the pinned current version</li>
+      <li>Use <code>trustedrouter/iris-2.0</code>, <code>trustedrouter/prometheus-2.0</code>, or <code>trustedrouter/zeus-1.0</code> for versioned Synth presets</li>
+      <li>Use <code>trustedrouter/openpatcher-s2</code> for Kimi K3 plus GLM 5.2 synthesis</li>
+      <li>Use <code>trustedrouter/openpatcher-g2</code> for a Kimi K3 worker with parallel Gemma 4 and Prometheus 2.0 advisors</li>
+      <li>Use <code>trustedrouter/plato-pro-2.0</code> for GLM 5.2 advised by Prometheus 2.0</li>
+      <li>Use <code>trustedrouter/iris-code-1.0</code>, <code>trustedrouter/prometheus-code-1.0</code>, or <code>trustedrouter/zeus-code-1.0</code> for code-tuned Synth presets</li>
+      <li>Add <code>provider.min_privacy = "zdr"</code> for a hard zero-retention floor</li>
+      <li>Add <code>provider.min_privacy = "confidential"</code> to require verified provider compute + E2EE + ZDR</li>
     </ul>
-    <a class="btn" href="/docs/migrate-from-openrouter">Migration guide →</a>
+    <a class="btn" href="/docs/migrate-from-openrouter">Migration guide</a>
   </div>
   <div class="copy-terminal">
     <div class="code-head"><span>Drop-in</span><span>TypeScript</span></div>
@@ -43,10 +48,10 @@ const r = await client.chat.completions.create({
 {% include "public/_api_hosts.html" %}
 
 <section style="margin-top:48px" id="privacy-filters">
-  <h2 class="section-center">Fail-closed privacy filters</h2>
+  <h2 class="section-center" id="fail-closed-privacy-filters">{{ topic("privacy-filters", "Fail-closed privacy filters") }}</h2>
   <div class="marketing-grid two">
     <div class="marketing-card">
-      <h3>Require zero retention</h3>
+      <h3 id="require-zero-retention">{{ topic("require-zero-retention", "Require zero retention") }}</h3>
       <pre><code>{
   "model": "your/model",
   "provider": {"min_privacy": "zdr"}
@@ -54,34 +59,36 @@ const r = await client.chat.completions.create({
       <p>This is a hard minimum. If no endpoint for the selected model and provider filters has a tracked ZDR guarantee, the request fails before inference.</p>
     </div>
     <div class="marketing-card">
-      <h3>Require Confidential: verified compute + E2EE + ZDR</h3>
+      <h3 id="require-confidential-verified-compute-e2ee-zdr">{{ topic("require-confidential-verified-compute-e2ee-zdr", "Require Verified: attested compute + E2EE + ZDR") }}</h3>
       <pre><code>{
   "model": "your/model",
   "provider": {"min_privacy": "confidential"}
 }</code></pre>
-      <p>Confidential requires all three on the same route: verified provider-side confidential compute, end-to-end encryption and explicit zero data retention. Missing or false ZDR makes a route ineligible even when its compute and encryption are verified. The model's own vendor never qualifies, so a Confidential request never reaches it. <code>e2e</code> and <code>e2ee</code> are accepted value aliases. Unsupported model/provider combinations fail closed.</p>
-      <p>Catalog fields <code>provider_confidential_compute</code> and <code>provider_e2ee</code> report individual technical properties. The Confidential label and endpoint <code>privacy_tier: 3</code> additionally require <code>provider_zero_data_retention: true</code> for that exact route.</p>
+      <p>Verified requires all three on the same route: verified provider-side confidential compute, end-to-end encryption and explicit zero data retention. Missing or false ZDR makes a route ineligible even when its compute and encryption are verified. The model's own vendor never qualifies, so a Verified request never reaches it. On the ordinary API, <code>verified</code>, <code>confidential</code>, <code>e2e</code> and <code>e2ee</code> all request tier 3. Unsupported model/provider combinations fail closed.</p>
+      <p>Catalog fields <code>provider_confidential_compute</code> and <code>provider_e2ee</code> report individual technical properties. The Verified label and endpoint <code>privacy_tier: 3</code> additionally require <code>provider_zero_data_retention: true</code> for that exact route.</p>
+      <p>Attestation can also establish which model and quantization served a request when its evidence binds those details. A Verified badge alone does not establish either one. Trusted adds a separate review of the operator, including physical security.</p>
     </div>
   </div>
   <p class="muted" style="margin-top:14px"><code>trustedrouter/e2e</code> and <code>trustedrouter/confidential</code> select the same verified compute + E2EE + ZDR pool. A TR-funded ZDR agreement qualifies only the funded route, not BYOK. <code>provider.data_collection = "deny"</code> remains an OpenRouter-compatible routing preference; use <code>min_privacy</code> when the privacy floor must never be relaxed.</p>
 </section>
 
 <section style="margin-top:48px" id="trusted-tier">
-  <h2>Trusted: selected operators, confidential inference</h2>
-  <p><a href="/models/trustedrouter/trusted"><code>trustedrouter/trusted</code></a> and <code>nyte/trusted</code> route only through <a href="/providers/tinfoil">Tinfoil</a> and <a href="/providers/privatemode">Privatemode</a>. TrustedRouter selects these operators for their physical-security posture and history of reliability. This is our operator assessment, separate from hardware attestation or an independent certification.</p>
-  <p>Every eligible endpoint must also meet the Confidential requirements: verified confidential compute, provider-side E2EE and explicit ZDR. Every fallback keeps those requirements and the same two-provider restriction. When no qualifying route remains, the request fails before inference.</p>
+  <h2 id="trusted-selected-operators-confidential-inference">{{ topic("trusted-tier", "Trusted: selected operators, confidential inference") }}</h2>
+  <p><a href="/models/trustedrouter/trusted"><code>trustedrouter/trusted</code></a> and <code>nyte/trusted</code> route only through eligible Verified endpoints from <a href="/providers/tinfoil">Tinfoil</a> and <a href="/providers/privatemode">Privatemode</a>. Maple's managed <a href="/models/dealignai/deepseek-v4.1-flash-1017-uncensored">DeepSeek V4.1 Flash Uncensored</a> route qualifies for Verified, not Trusted. TrustedRouter selects Trusted operators for their physical-security posture and history of reliability. This is our operator assessment, separate from hardware attestation or an independent certification.</p>
+  <p>Every eligible endpoint must also meet the Verified requirements: verified confidential compute, provider-side E2EE and explicit ZDR. Every fallback keeps those requirements and the same two-provider restriction. When no qualifying route remains, the request fails before inference.</p>
   <pre><code>{
   "model": "trustedrouter/trusted",
   "messages": [{"role": "user", "content": "Hello"}],
   "stream": true
 }</code></pre>
   <p>To choose a specific model instead, send <code>provider.min_privacy: "trusted"</code> on the ordinary API. Catalog endpoints in this tier report <code>privacy_tier: 4</code> and <code>privacy_tier_label: "Trusted"</code>. Provider filters can narrow the tier, never expand it.</p>
+  <p>In <code>/v1/models</code>, a model's <code>available_privacy_tier</code> describes a route you can select, not a promise about the default route. <code>default_min_privacy_tier</code> is the floor required by the model ID itself. A null available tier means the catalog cannot establish the tier across all required hops.</p>
   <p>On <code>api.confidential.nytokenexchange.com</code> or <code>api.confidential.trustedrouter.com</code>, use <code>model: "nyte/trusted"</code> with the host's required <code>provider.min_privacy: "confidential"</code>. The model's stronger Trusted restriction still applies. These aliases use your TrustedRouter credits; pricing follows the selected eligible route.</p>
 </section>
 
 <section style="margin-top:48px" id="confidential-api">
-  <h2>Confidential-only API hostname</h2>
-  <p>Use <code>https://api.confidential.trustedrouter.com/v1</code> and explicitly include <code>"provider": {"min_privacy": "confidential"}</code> in every inference request. The hostname is an additional guard, not an implicit default: missing, weaker, or alias values such as <code>e2e</code> return <code>400 confidential_privacy_required</code> before inference.</p>
+  <h2 id="confidential-only-api-hostname">{{ topic("confidential-api", "Verified-only API hostname") }}</h2>
+  <p>Use <code>https://api.confidential.trustedrouter.com/v1</code> with <code>"provider": {"min_privacy": "confidential"}</code> in every inference request to require Verified routes. The hostname is an additional guard, not an implicit default: missing or weaker values, including Open, return <code>400 confidential_privacy_required</code> before inference.</p>
   <pre><code>from openai import OpenAI
 import os
 
@@ -94,20 +101,26 @@ response = client.chat.completions.create(
     messages=[{"role": "user", "content": "Hello"}],
     extra_body={"provider": {"min_privacy": "confidential"}},
 )</code></pre>
-  <p>Chat Completions, Responses, and Anthropic Messages use the same hard confidential filter, including internal orchestration calls and fallback candidates. If no eligible endpoint remains, the request fails instead of using an ordinary provider. Hosted web search, batch/files, embeddings, and media APIs are not supported on this hostname.</p>
+  <p>Chat Completions, Responses, and Anthropic Messages use the same hard confidential filter, including internal orchestration calls and fallback candidates. If no eligible endpoint remains, the request fails instead of using an ordinary provider. Hosted web search, batch/files, embeddings, rerank, and media APIs are not supported on this hostname.</p>
   <p>The equivalent mirror base URLs are <code>https://api.confidential.quillrouter.com/v1</code>, <code>https://api.confidential.allyrouter.com/v1</code>, and <code>https://api.confidential.uptimerouter.com/v1</code>. They require the same explicit setting. Health, attestation, and public catalog discovery remain available without it; the catalog is not a filtered list of eligible endpoints.</p>
   <p>The ordinary API hostname is unchanged. A hostname and HTTPS alone are not independent proof of confidential execution: clients that verify hardware attestation should still follow the <a href="/security">attestation verification guide</a>.</p>
 </section>
 
 <section style="margin-top:48px">
-  <h2 class="section-center">Guides</h2>
+  <h2 class="section-center" id="guides">{{ topic("guides", "Guides") }}</h2>
   <div class="marketing-grid three">
+    <a class="marketing-card card-as-link" href="#deidentification"><h3>Deidentify</h3><p>Mask detected personal information before a provider receives your request.</p><span class="card-link">Open →</span></a>
     <a class="marketing-card card-as-link" href="/for-developers"><h3>60-second quickstart</h3><p>Make one request, inspect the catalog, and verify the live prompt path.</p><span class="card-link">Open →</span></a>
-    <a class="marketing-card card-as-link" href="/docs/agent-setup"><h3>Agent setup</h3><p>Point Codex, Claude Code, Hermes, Cursor, or any OpenAI-compatible client at TrustedRouter.</p><span class="card-link">Open →</span></a>
+    <a class="marketing-card card-as-link" href="/docs/agent-setup"><h3>Agent setup</h3><p>Use the OpenAI-compatible base URL for Codex, Cursor, Hermes, and other OpenAI clients; use the Anthropic-compatible base URL for Claude Code and Anthropic SDKs.</p><span class="card-link">Open →</span></a>
+    <a class="marketing-card card-as-link" href="/docs/claude-code"><h3>Claude Code</h3><p>Connect with two environment variables, choose a Claude model and see what a session costs.</p><span class="card-link">Open →</span></a>
+    <a class="marketing-card card-as-link" href="/docs/opencode"><h3>OpenCode</h3><p>Connect your key with /connect, pick from built-in aliases or add any catalog model.</p><span class="card-link">Open →</span></a>
+    <a class="marketing-card card-as-link" href="/coding-agent-api-keys"><h3>Codex and Cursor</h3><p>Add TrustedRouter as a custom provider and test a tool call before moving a project.</p><span class="card-link">Open →</span></a>
     <a class="marketing-card card-as-link" href="/docs/mcp"><h3>MCP server</h3><p>Let agents inspect live models, pricing, provider posture, credits, docs, and quick test messages.</p><span class="card-link">Open →</span></a>
     <a class="marketing-card card-as-link" href="/docs/agent-setup#codex-skill"><h3>Agent skill</h3><p>Help Codex, Claude Code, Hermes, and other agents choose models using speed, cost, AI IQ, privacy, context length, and prompt-cache fit.</p><span class="card-link">Open →</span></a>
+    <a class="marketing-card card-as-link" href="/docs/migrate-from-openai"><h3>Migrate from OpenAI</h3><p>Change the base URL and key. Keep the OpenAI SDK and your model names.</p><span class="card-link">Open →</span></a>
     <a class="marketing-card card-as-link" href="/docs/migrate-from-openrouter"><h3>Migrate from OpenRouter</h3><p>Swap one base_url and keep your existing calls working.</p><span class="card-link">Open →</span></a>
     <a class="marketing-card card-as-link" href="/docs/tagging"><h3>Request tagging</h3><p>Allocate cost and usage with AWS style tags while keeping metadata out of model prompts.</p><span class="card-link">Open →</span></a>
+    <a class="marketing-card card-as-link" href="/docs/byok"><h3>Bring your own key (BYOK)</h3><p>Manage upstream keys and use them for inference.</p><span class="card-link">Open →</span></a>
     <a class="marketing-card card-as-link" href="/docs/provider-routing"><h3>Provider routing &amp; pinning</h3><p>Pin, prefer, or exclude providers per request — filters that fail closed, never silently relax.</p><span class="card-link">Open →</span></a>
     <a class="marketing-card card-as-link" href="/docs/performance-routing"><h3>Performance routing</h3><p>Set latency and throughput preferences while preserving hard provider and privacy requirements.</p><span class="card-link">Open →</span></a>
     <a class="marketing-card card-as-link" href="/docs/spend-controls"><h3>Spend controls</h3><p>Choose key budgets and opt into strict estimated-cost admission for concurrent requests.</p><span class="card-link">Open →</span></a>
@@ -135,7 +148,7 @@ response = client.chat.completions.create(
 </section>
 
 <section style="margin-top:48px">
-  <h2 class="section-center" id="sdks">SDKs</h2>
+  <h2 class="section-center" id="sdks">{{ topic("sdks", "SDKs") }}</h2>
   <div class="repo-grid">
     <a class="repo-card" href="https://github.com/Lore-Hex/trusted-router-py"><span class="mono">trusted-router-py</span><span class="repo-sub">Python SDK</span></a>
     <a class="repo-card" href="https://github.com/Lore-Hex/trusted-router-js"><span class="mono">trusted-router-js</span><span class="repo-sub">TypeScript SDK</span></a>
@@ -148,7 +161,7 @@ response = client.chat.completions.create(
     <a class="repo-card" href="https://github.com/Lore-Hex/quill-router"><span class="mono">quill-router</span><span class="repo-sub">Open-source router</span></a>
   </div>
   <div class="public-proof-strip" style="margin-top:18px">
-    <div><strong>PyPI</strong><span><a href="https://pypi.org/project/trusted-router-py/">trusted-router-py</a></span></div>
+    <div><strong>PyPI</strong><span><a href="https://pypi.org/project/trustedrouter/">trustedrouter</a></span></div>
     <div><strong>npm</strong><span><a href="https://www.npmjs.com/package/@lore-hex%2Ftrusted-router">@lore-hex/trusted-router</a></span></div>
     <div><strong>Source</strong><span><a href="https://github.com/Lore-Hex/quill-router">quill-router</a></span></div>
     <div><strong>Trust</strong><span><a href="https://trust.trustedrouter.com">attestation record</a></span></div>
@@ -156,7 +169,7 @@ response = client.chat.completions.create(
 </section>
 
 <section id="model-changes" style="margin-top:48px">
-  <h2 class="section-center">Model route changes</h2>
+  <h2 class="section-center" id="model-route-changes">{{ topic("model-changes", "Model route changes") }}</h2>
   <p>Poll <a href="https://trustedrouter.com/v1/models/changes"><code>GET https://trustedrouter.com/v1/models/changes</code></a> or subscribe to the <a href="https://trustedrouter.com/v1/models/changes.atom">Atom feed</a>. Both are public and need no API key. They report model and provider-route additions and removals, route metadata changes, confidential route gains and losses, best privacy tier changes, and upcoming provider retirements.</p>
   <pre><code>GET /v1/models/changes?model=deepseek/deepseek-v4-flash&amp;since=2026-09-01T00:00:00Z
 GET /v1/models/changes.atom?type=confidential_route_lost
@@ -167,8 +180,9 @@ GET /v1/models/changes?upcoming=true</code></pre>
 </section>
 
 <section id="deidentification" style="margin-top:48px">
-  <h2 class="section-center">Optional de-identification</h2>
-  <p>Send <code>"deidentify": true</code> to replace detected personal information with placeholders before a provider receives it. TrustedRouter runs <a href="https://huggingface.co/nationaldesignstudio/rampart">National Design Studio's Rampart</a> locally inside the confidential gateway, then restores the original values for you in JSON and streaming replies. The mapping stays inside the gateway for that request. The flag works with text and function tools on Chat Completions, Responses, and native Anthropic Messages.</p>
+  <h2 class="section-center" id="optional-de-identification">{{ topic("deidentification", "Optional de-identification") }}</h2>
+  <p>Send <code>"deidentify": true</code> to replace detected personal information with placeholders before a provider receives it. TrustedRouter runs <a href="https://huggingface.co/nationaldesignstudio/rampart" rel="nofollow">National Design Studio's Rampart</a> locally inside the confidential gateway, then restores the original values for you in JSON and streaming replies. The mapping stays inside the gateway for that request. The flag works with text and function tools on Chat Completions, Responses, and native Anthropic Messages.</p>
+  <p>Rampart adds 5.5% of the underlying inference price on successful requests. For $1.00 of inference, prepaid usage with Rampart costs $1.11: $1.00 plus the standard $0.055 fee and the $0.055 Rampart fee. With your own provider key (BYOK), your provider bills for inference; TrustedRouter debits your credits only for Rampart, using the equivalent catalog price. The fee does not apply to credit purchases or failed requests.</p>
   <pre><code>response = client.chat.completions.create(
     model="anthropic/claude-opus-5.5",
     messages=[{"role": "user", "content": "Write a greeting to Alice Smith."}],
@@ -179,7 +193,16 @@ GET /v1/models/changes?upcoming=true</code></pre>
 </section>
 
 <section id="model-capabilities" style="margin-top:48px">
-  <h2 class="section-center">Model request capabilities</h2>
+  <h2 class="section-center" id="model-request-capabilities">{{ topic("model-capabilities", "Model request capabilities") }}</h2>
+  <p>Some models price long prompts higher. In the models API, <code>pricing.tiers</code> lists each tier's prompt, completion, and available cache-read prices. The tier is chosen by the request's total prompt tokens, counting cached tokens, including cache reads and cache creation.</p>
+  <h3 id="media-discovery">{{ topic("media-discovery", "Media options and prices") }}</h3>
+  <p>To budget a video, use <code>pricing</code> on <code>/v1/videos/models</code> or <code>trustedrouter.media.pricing</code> on <code>/v1/models</code>. The general catalog's <code>pricing.prompt</code> and <code>pricing.completion</code> are token prices, not the cost of a video.</p>
+  <p>Match the provider, resolution, audio and input mode. Multiply <code>usd_per_second</code> by a duration in <code>priced_durations</code>, or look up the exact total in <code>usd_by_duration</code> where rounding or a minimum applies.</p>
+  <p>Use <code>GET /v1/videos/models</code> to build a video picker. Each row lists durations in seconds, resolutions and aspect ratios. Read <code>trustedrouter.media.parameters</code> for defaults and combination rules: for example, Veo 3.1 requires an 8-second duration at 1080p. The same media details are on <code>GET /v1/models</code> for video, image generation, speech and transcription.</p>
+  <pre><code>curl -fsS '{{ api_base_url }}/models?output_modalities=video' |
+  jq '.data[] | select(.id == "lightricks/ltx-2.3-fast") |
+      {supported_durations, supported_resolutions, budget: .trustedrouter.media.pricing}'</code></pre>
+  <p>Video prices are in USD, by prepaid provider route. A job example is the total for the exact settings shown. Token rates are per million output tokens at the indicated resolution, not per second. <code>live_quote</code> means the route quotes each job; an empty route map means no prepaid price is available. Neither means free. For images, rates identify the input or output billed, the unit and any resolution variant. Audio rates distinguish tokens, characters, audio minutes and flat requests.</p>
   <p><code>GET /v1/models</code> includes <code>trustedrouter.capabilities</code> on concrete model rows. For example, GPT-5.5 reports:</p>
   <pre><code>"capabilities": {
   "reasoning_effort": ["none", "low", "medium", "high", "xhigh"],
@@ -195,16 +218,36 @@ GET /v1/models/changes?upcoming=true</code></pre>
   <p>Routing aliases such as <code>trustedrouter/auto</code>, orchestration models, and hidden routes omit the object because their selected models and internal calls can vary. Absence is not a declaration of no support. A routing pool (<code>trustedrouter/auto</code>, <code>cheap</code>, <code>fast</code>, <code>frontier</code>, <code>advanced</code>, <code>professional</code>, <code>efficient</code>, <code>eu</code>, <code>zdr</code>, <code>e2e</code>, <code>green</code>) lists a parameter in <code>supported_parameters</code> only when every model it can route to has one of the pool's routes that accepts it, so a request that sends it with <code>provider.require_parameters: true</code> keeps every model in the pool. Its <code>architecture.input_modalities</code> lists what any of its routes accepts; routing sends image input only to routes that accept images. Its <code>context_length</code> is the largest window among the models it routes to: chat routing sends a request only to models whose window holds its estimated prompt plus <code>max_tokens</code>, and answers <code>400</code> <code>context_length_exceeded</code> when none does. Otherwise the legacy <code>supported_parameters</code> union and <code>architecture.input_modalities</code> remain discovery fields; they need not describe every endpoint.</p>
 </section>
 
+<section class="marketing-section" id="embeddings">
+  <h2>{{ topic("embeddings", "Embeddings") }}</h2>
+  <p>Use <code>POST /v1/embeddings</code> with an embedding model from <code>GET /v1/embeddings/models</code>.</p>
+</section>
+
+<section class="marketing-section" id="rerank">
+  <h2>{{ topic("rerank", "Rerank") }}</h2>
+  <p>Use <code>POST /v1/rerank</code> with a model from <code>GET /v1/rerank/models</code> to rank text documents for a query.</p>
+  <p>Rerank is served on the GCP API hosts: the default <code>{{ api_base_url }}</code> and EU regional <code>https://api-europe-west4.quillrouter.com/v1</code>. It is not yet served on the AWS API host <code>https://api-aws.trustedrouter.com/v1</code> or Azure API host <code>https://api-azure.trustedrouter.com/v1</code>.</p>
+  <p>Send a non-empty <code>query</code> and 1 to 1,000 <code>documents</code>, each a string or an object containing only a string <code>text</code>; image documents are refused. Optional <code>top_n</code> is a positive integer capped at the document count, and <code>return_documents</code> is a boolean defaulting to <code>true</code>. Optional <code>user</code>, <code>session_id</code>, and <code>provider</code> preferences work as for embeddings, limited to prepaid.</p>
+  {% if rerank_example_model %}<pre><code>curl {{ api_base_url }}/rerank \
+  -H "Authorization: Bearer $TRUSTEDROUTER_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"{{ rerank_example_model }}","query":"Which city is in France?","documents":["Paris is in France.",{"text":"Tokyo is in Japan."}],"top_n":2}'</code></pre>{% endif %}
+  <p>The response contains <code>id</code>, <code>model</code>, <code>provider</code>, <code>results</code>, and <code>usage</code>. Results are sorted by <code>relevance_score</code> descending, ties by <code>index</code>, and cut to <code>top_n</code>; each contains <code>index</code>, <code>relevance_score</code>, and a <code>document</code> object with the request's <code>text</code>, omitted when <code>return_documents</code> is false. Usage contains <code>total_tokens</code> and the same cost fields as the embeddings response.</p>
+  <p>Billing uses prepaid credits only at the model's listed price per input token, counting the query once per document plus every document.</p>
+  <p>Rerank is synchronous and is not available through Batch, the confidential-only hostname, or a customer's own provider key.</p>
+</section>
+
 <section style="margin-top:48px">
-  <h2 class="section-center">API reference</h2>
+  <h2 class="section-center" id="api-reference">{{ topic("api-reference", "API reference") }}</h2>
   <div class="marketing-grid two">
-    <div class="marketing-card">
-      <h3>OpenAI-compatible endpoints</h3>
+    <div class="marketing-card" id="authentication">
+      <h3 id="openai-compatible-endpoints">{{ topic("openai-compatible-endpoints", "OpenAI-compatible endpoints") }}</h3>
       <p>Base URL <code>{{ api_base_url }}</code>. Authenticate inference calls with a <code>Bearer sk-tr-…</code> key.</p>
       <ul class="check-list">
         <li><code>POST /v1/chat/completions</code></li>
         <li><code>POST /v1/responses</code></li>
-        <li><code>POST /v1/embeddings</code></li>
+        <li><a href="#embeddings"><code>POST /v1/embeddings</code></a></li>
+        <li><a href="#rerank"><code>POST /v1/rerank</code></a> — GCP API hosts, prepaid</li>
         <li><a href="#text-to-speech"><code>POST /v1/audio/speech</code></a></li>
         <li><a href="#transcription"><code>POST /v1/audio/transcriptions</code></a></li>
             <li><code>POST {{ decide_path }}</code> — decision models: shared <code>state</code> plus typed <code>questions</code> (boolean, choice, score) in, verified answers with probabilities out. Like chat completions, <code>trustedrouter.routing</code> identifies the model and provider that served the decision, omitting fields the gateway cannot establish. It also answers to the paths Vercel AI Gateway (<code>/v1/evaluate</code>) and OpenRouter (<code>/api/alpha/decisions</code>) use for the same request. Use <code>trustedrouter/trev-1.0</code>, <code>typesafe-ai/jev</code>, or any chat model. See <a href="/docs/decide">/docs/decide</a>.</li>
@@ -214,7 +257,7 @@ GET /v1/models/changes?upcoming=true</code></pre>
       <p style="margin-top:14px"><a class="card-link" href="/api/reference">Interactive API reference →</a></p>
     </div>
     <div class="marketing-card">
-      <h3>Agent-readable docs</h3>
+      <h3 id="agent-readable-docs">{{ topic("agent-readable-docs", "Agent-readable docs") }}</h3>
       <p>Point your coding agent at the machine-readable docs for the full surface:</p>
       <ul class="check-list">
         <li><a href="/docs/llms.txt">/docs/llms.txt</a> — concise index</li>
@@ -228,6 +271,8 @@ GET /v1/models/changes?upcoming=true</code></pre>
         <li><a href="/docs/decide">/docs/decide</a> — decision models: typed questions, verified answers with probabilities, trev-1.0 and Jev, reasoning and routing options</li>
         <li><a href="/docs/batch">/docs/batch</a> — inline Batch API quickstart, response contract, limits, and encrypted retention</li>
         <li><a href="/docs/web-search">/docs/web-search</a> — Responses API web search, citations, controls, and privacy boundaries</li>
+        <li><a href="/docs/web-search#context-dev">context.dev search</a> — Engine selection, credit pricing, and privacy boundaries</li>
+        <li><a href="/docs/web-search#nimbleway">Nimbleway search</a> (Google Cloud) for links and snippets</li>
         <li><a href="/docs/provider-conformance">/docs/provider-conformance</a> — public provider contract checks, result meanings, and production parity</li>
         <li><a href="/docs/video">/docs/video</a> — asynchronous video generation, models, billing, and retention boundaries</li>
         <li><a href="https://github.com/Lore-Hex/quill-router">GitHub</a> — source + issues</li>
@@ -239,15 +284,15 @@ GET /v1/models/changes?upcoming=true</code></pre>
 </section>
 
 <section style="margin-top:48px" id="key-management">
-  <h2>Manage keys at scale</h2>
+  <h2 id="manage-keys-at-scale">{{ topic("key-management", "Manage keys at scale") }}</h2>
   <p>Key management runs on the control plane, <code>{{ control_plane_api_base_url }}</code>, with a management key. Every operation is limited to the caller's workspace. Keep management keys on your server.</p>
   <p>To create or replace a management key, sign in and open <a href="/console/api-keys#management-keys">API Keys &rarr; Management keys</a>. Workspace owners and admins can create a new key after acknowledging its administrative permissions; the old key is not required. The original <strong>Signup key</strong> is also a management key. Secrets are shown only once and cannot be retrieved later. Creating a replacement does not revoke old keys: update your integrations, then disable the old key. Never put management keys in client-side code, public repositories, or agent chats.</p>
   <p>For balance alerts alone, use an ordinary API key with <code>GET {{ control_plane_api_base_url }}/credits/summary</code>; explicitly scoped keys need <code>balance:read</code>. It returns the workspace's spendable balance as <code>remaining</code> (a USD decimal string) and <code>remaining_microdollars</code> (an integer). Individual key budgets are not separate account balances.</p>
-  <h3>List and page through keys</h3>
+  <h3 id="list-and-page-through-keys">{{ topic("list-and-page-through-keys", "List and page through keys") }}</h3>
   <p><code>GET /v1/keys?limit=100&amp;offset=0</code> returns <code>{"data": [...], "next_offset": 100}</code>. Pass <code>next_offset</code> as the next request's <code>offset</code> with the same <code>limit</code> and filter. A <code>null</code> <code>next_offset</code> marks the last page. <code>limit</code> accepts 1–1000 and <code>offset</code> accepts any non-negative integer. Other values return HTTP 400 with <code>error.type: "bad_request"</code>.</p>
   <p>Keys sort newest first, with ascending hash as the tie-breaker. Disabled keys are included unless you pass <code>include_disabled=false</code>, which filters before paging. Without <code>limit</code>, the response keeps its original <code>{"data": [...]}</code> shape and lists every key after the offset. <code>offset</code> and <code>include_disabled</code> match OpenRouter's parameters; <code>limit</code> and <code>next_offset</code> are TrustedRouter additions.</p>
   <p>Each page reads keys and their usage together in one database query. Creating or deleting keys between requests shifts later offsets. To delete every key, collect the hashes first, or keep reading page zero while you delete.</p>
-  <h3>Delete many keys in one request</h3>
+  <h3 id="delete-many-keys-in-one-request">{{ topic("delete-many-keys-in-one-request", "Delete many keys in one request") }}</h3>
   <pre><code>POST /v1/keys/bulk-delete
 Authorization: Bearer $TR_MANAGEMENT_KEY
 Content-Type: application/json
@@ -258,7 +303,7 @@ HTTP 200
 {"data": [{"hash": "key_first", "status": "deleted"},
           {"hash": "key_second", "status": "not_found"}]}</code></pre>
   <p>Send 1–1000 hashes per request. Results follow the input order, and a repeated hash repeats its first result. Missing keys and keys in another workspace both report <code>not_found</code>. Each group of up to 100 distinct hashes is deleted atomically, together with its lookup indexes. Groups commit independently, so after a failure you can retry the whole request; keys already deleted then report <code>not_found</code>. <code>DELETE /v1/keys/{hash}</code> also deletes atomically and returns <code>{"data": {"deleted": true, "hash": "..."}}</code>, or 404 when the key does not exist.</p>
-  <h3 id="management-rate-limits">Request rate limits and retries</h3>
+  <h3 id="management-rate-limits">{{ topic("management-rate-limits", "Request rate limits and retries") }}</h3>
   <p>The control plane limits each source IP address, across every credential behind it:</p>
   <ul>
     <li><strong>300 state-changing requests per 60 seconds</strong>: <code>POST</code>, <code>PUT</code>, <code>PATCH</code>, and <code>DELETE</code>. Each <code>DELETE /v1/keys/{hash}</code> counts once.</li>
@@ -266,23 +311,23 @@ HTTP 200
   </ul>
   <p>A request over either limit gets HTTP 429 from the edge, before it reaches the API. That response may be HTML or plain text and need not carry <code>Retry-After</code>. Management calls have no separate per-key request quota. A bulk delete counts as one write, so revoking 1,000 keys takes one request instead of more than three minutes of single deletes.</p>
   <p>Back off on every 429. Honor <code>Retry-After</code> when present; otherwise use capped exponential backoff with jitter. Database contention returns 503 with <code>error.type: "service_unavailable"</code> and <code>Retry-After: 1</code>; retry it the same way. Inference spend-window limits use the separate <code>RateLimit-*</code> headers below.</p>
-  <h3 id="key-usage-freshness">Usage freshness</h3>
+  <h3 id="key-usage-freshness">{{ topic("key-usage-freshness", "Usage freshness") }}</h3>
   <p>Key usage counters advance when a request settles. <code>GET /v1/key</code> reads them from a snapshot up to five seconds old. <code>GET /v1/keys</code> reads them with a strong read.</p>
   <p>Activity comes from a separate analytics pipeline. It can show a request before <code>GET /v1/key</code> does, or after it, and it trails further when the pipeline has a backlog. <code>data.analytics.drain_lag_seconds</code> in <a href="/status.json">status.json</a> reports that backlog. A key's <code>updated_at</code> changes with its settings, not with usage.</p>
 </section>
 
 <section style="margin-top:48px" id="billing-usage">
-  <h2>Billing and usage</h2>
+  <h2 id="billing-and-usage">{{ topic("billing-usage", "Billing and usage") }}</h2>
   <p>Token counts and token list prices are the starting point for billing. Review the rounding rules below, then inspect credits and activity at <code>{{ control_plane_api_base_url }}</code> to reconcile charges.</p>
   {% include "public/_minimum_charges.html" %}
 </section>
 
 <section style="margin-top:48px" id="rate-limit-headers">
-  <h2 class="section-center">Spend-window rate limits</h2>
+  <h2 class="section-center" id="spend-window-rate-limits">{{ topic("rate-limit-headers", "Spend-window rate limits") }}</h2>
   <p>A key with a hard daily, weekly, or monthly spend limit gets the governing window on every response. Values are integer microdollars, the same unit used by the key-limit API. Keys without a hard spend window do not get fabricated rate-limit headers.</p>
   <div class="marketing-grid two">
     <div class="marketing-card">
-      <h3>Response headers</h3>
+      <h3 id="response-headers">{{ topic("response-headers", "Response headers") }}</h3>
       <ul class="check-list">
         <li><code>RateLimit-Limit</code> — configured spend limit for the governing window</li>
         <li><code>RateLimit-Remaining</code> — settled spend headroom observed by this request</li>
@@ -290,12 +335,13 @@ HTTP 200
         <li><code>Retry-After</code> — also present on <code>429</code>; the reset delay rounded up, with a minimum of one second</li>
       </ul>
       <p>By default, window checks are approximate: in-flight holds are not included. Use <code>RateLimit-Remaining</code> to slow down before rejection, and treat <code>Retry-After</code> as authoritative after a <code>429</code>.</p>
-      <h3 id="strict-budgets">Strict budget admission</h3>
+      <h3 id="strict-budgets">{{ topic("strict-budgets", "Strict budget admission") }}</h3>
       <p><a href="/docs/spend-controls">Full spend-controls guide</a>: key creation, mode selection, and retry handling. Strict mode is off by default.</p>
-      <p>Set <code>budget_strict: true</code> when creating an API key to count outstanding reservations against daily, weekly, and monthly limits atomically. This mode is fixed at creation; create a new key to switch. It can be much slower because authorization uses a shared database counter instead of approximate snapshots or local spend leases.</p>
+      <p>Set <code>budget_strict: true</code> when creating an API key to count outstanding reservations against daily, weekly, and monthly limits atomically. This mode is fixed at creation; create a new key to switch. It can be much slower because authorization uses a shared database counter instead of approximate snapshots or local spend leases (a strict key with no limit may skip the counter).</p>
       <pre><code>{"name":"Strict project budget","limit_daily":5,"limit_monthly":100,"budget_strict":true}</code></pre>
+      <p>Set a strict key's limits when you create it. A strict key with no limit (no <code>limit</code>, <code>limit_daily</code>, <code>limit_weekly</code> or <code>limit_monthly</code>) cannot gain one: <code>PATCH /v1/keys/{hash}</code> answers <code>400</code> and leaves the key unchanged. Create a new strict key with the limits instead. A strict key's existing limits can still be changed, and removed in the console; once its last limit is removed, it can never have a limit again.</p>
       <p>Strict mode bounds admission using estimated cost, not final provider usage. Actual charges can exceed estimates. Outstanding holds continue to count across UTC window resets until settlement or refund. <code>budget_alert_only: true</code> still means notify without blocking; use its default <code>false</code> for enforced limits.</p>
-      <p>Strict authorization has a five-second database-work budget and bounded concurrency without an in-memory waiting queue. Busy requests return a retryable <code>503</code>; use exponential backoff with jitter. Window exhaustion returns <code>429</code> with <code>Retry-After</code>. Successful authorizations release the admission slot before generation, so long model responses do not hold it.</p>
+      <p>Strict authorization has a five-second database-work budget and bounded concurrency: a request that cannot get an admission slot waits up to one second for one. A request still waiting then, or arriving when too many are already waiting, returns a retryable <code>503</code>; use exponential backoff with jitter. Window exhaustion returns <code>429</code> with <code>Retry-After</code>. Successful authorizations release the admission slot before generation, so long model responses do not hold it.</p>
     </div>
     <div class="copy-terminal">
       <div class="code-head"><span>Agent backoff loop</span><span>Python</span></div>
@@ -329,7 +375,7 @@ with httpx.Client() as client:
 </section>
 
 <section class="marketing-section" id="web-fetch">
-  <h2>Web Fetch</h2>
+  <h2 id="web-fetch-2">{{ topic("web-fetch", "Web Fetch") }}</h2>
   <p><code>POST https://api.trustedrouter.com/v1/tools/fetch</code> forwards an explicitly submitted public URL to DeepSeek and returns <code>{"title":"...","content":"..."}</code>, with Markdown content.</p>
   <pre><code>curl https://api.trustedrouter.com/v1/tools/fetch \
   -H "Authorization: Bearer $TRUSTEDROUTER_API_KEY" \
@@ -341,19 +387,19 @@ with httpx.Client() as client:
 </section>
 
 <section class="marketing-section" id="text-to-speech">
-  <h2>Text to speech</h2>
+  <h2 id="text-to-speech-2">{{ topic("text-to-speech", "Text to speech") }}</h2>
   <p><code>POST https://api.trustedrouter.com/v1/audio/speech</code> accepts the OpenRouter speech format and returns raw audio. Use your existing TrustedRouter key and credits. Discover models, voices, formats, billing units, and prices at <a href="/v1/models?output_modalities=speech"><code>/v1/models?output_modalities=speech</code></a>.</p>
   <pre><code>curl --fail-with-body https://api.trustedrouter.com/v1/audio/speech \
   -H "Authorization: Bearer $TRUSTEDROUTER_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"model":"x-ai/grok-voice-tts-1.0","input":"Hello from TrustedRouter.","voice":"eve","response_format":"mp3"}' \
   --output speech.mp3</code></pre>
-  <p>xAI, Mistral, ElevenLabs, and Microsoft charge by input characters, including spaces and punctuation. Gemini charges by text-input and audio-output tokens: it reserves a maximum-token hold for 8,192 text-input and 16,384 audio-output tokens before synthesis, then charges only provider-reported usage and releases the unused hold. Token rates are frozen at authorization.</p>
+  <p>xAI, Mistral, ElevenLabs, and Microsoft charge by input characters, including spaces and punctuation. MiniMax Speech 2.8 also bills by character. It accepts up to 256 printable ASCII characters without angle brackets, and returns a mono MP3. Gemini charges by text-input and audio-output tokens: it reserves a maximum-token hold for 8,192 text-input and 16,384 audio-output tokens before synthesis, then charges only provider-reported usage and releases the unused hold. Token rates are frozen at authorization.</p>
   <p>Audio is buffered before settlement and delivery; this is not incremental synthesis streaming. Errors return JSON. <code>X-Generation-Id</code> identifies the billing record and <code>X-Usage-Cost</code> reports the charge in USD. Reusing an <code>Idempotency-Key</code> returns 409 without generating or charging again; audio is not stored for replay.</p>
   <p><a href="https://github.com/Lore-Hex/quill-router/blob/main/docs/text-to-speech.md">Speech models, parameters, SDK examples, privacy, and billing</a></p>
 </section>
 <section class="marketing-section" id="transcription">
-  <h2>Audio transcription</h2>
+  <h2 id="audio-transcription">{{ topic("transcription", "Audio transcription") }}</h2>
   <p>Upload PCM WAV or MP3 to <code>POST https://api.trustedrouter.com/v1/audio/transcriptions</code>. Use multipart with the OpenAI SDK, or JSON with base64 <code>input_audio</code>. Audio and transcripts stay out of the control plane and durable router logs.</p>
   <pre><code>curl --fail-with-body https://api.trustedrouter.com/v1/audio/transcriptions \
   -H "Authorization: Bearer $TRUSTEDROUTER_API_KEY" \
@@ -361,11 +407,12 @@ with httpx.Client() as client:
   -F 'provider={"only":["tinfoil"],"min_privacy":"confidential"}' \
   -F file=@recording.wav</code></pre>
   <p>Tinfoil and Privatemode transcription routes use attestation-verified encrypted connections. OpenAI Whisper and direct Mistral Voxtral are separate routes, not confidential-compute routes. Discover current prices and supported formats at <a href="/v1/models?output_modalities=transcription">transcription models</a>. Limits: 7 MiB uploads, ten minutes, and 24 MB decoded MP3 audio. Voxtral Small and Privatemode Voxtral Mini return JSON without timestamps. Whisper also supports verbose JSON. URL inputs and realtime transcription are not supported.</p>
+  <p><a href="/pricing#transcription">Transcription price chart</a> &middot; <a href="/pricing/transcription.json">Prepaid price feed (JSON)</a>. Rates are USD decimal strings. A null <code>usd_per_audio_hour</code> means the route bills per request or per token, not that it is free.</p>
   <p><a href="https://github.com/Lore-Hex/quill-router/blob/main/docs/transcription.md">SDK examples, timestamps, privacy, and billing</a></p>
 </section>
 
 <section class="marketing-section" id="usage-cost">
-  <h2>Cost in response usage</h2>
+  <h2 id="cost-in-response-usage">{{ topic("usage-cost", "Cost in response usage") }}</h2>
   <p>Single-endpoint Chat Completions, Responses, and Anthropic Messages requests return <code>usage.cost_microdollars</code> and <code>usage.total_cost_microdollars</code> when the request's charge is known. Both are integer microdollars: 1,000,000 equals $1. A known free request reports 0; an unknown cost is omitted.</p>
   <p>For streaming chat, request <code>stream_options.include_usage: true</code> to receive the terminal usage chunk. Responses includes cost in <code>response.completed.response.usage</code>; Messages includes it in <code>message_delta.usage</code>. Answer deltas continue streaming while the terminal event waits briefly for settlement.</p>
   <p>Eligible standard routes are billed at the prices in effect when the request was authorized. Their streamed usage carries <code>cost_microdollars</code> and <code>total_cost_microdollars</code>, even if settlement is delayed.</p>

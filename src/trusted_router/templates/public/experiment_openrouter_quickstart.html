@@ -8,7 +8,7 @@
     <p class="lead">Create a key and run your existing OpenAI client through TrustedRouter. The first request takes one changed URL.</p>
     <div class="hero-actions">
       <button class="btn primary" type="button" data-action="open-signin">Create my API key</button>
-      <a class="btn" href="/compare/openrouter">Compare the routers <span aria-hidden="true">→</span></a>
+      <a class="btn" href="/compare/openrouter">Compare the routers</a>
     </div>
     <p class="microcopy">No card required. Keep your current SDK and request format.</p>
   </div>
@@ -38,7 +38,7 @@ print(response.choices[0].message.content)</code></pre>
 {% block body %}
 <section class="public-proof-strip" aria-label="Migration facts">
   <div><strong>One URL</strong><span>Keep the OpenAI client.</span></div>
-  <div><strong>Hundreds</strong><span>Models behind one API.</span></div>
+  <div><strong>{{ public_catalog_claim() }}</strong><span>Behind one API.</span></div>
   <div><strong>5.5%</strong><span>Prepaid text and embedding markup.</span></div>
   <div><strong>Always</strong><span>No prompt or output logs.</span></div>
 </section>

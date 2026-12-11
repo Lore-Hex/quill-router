@@ -46,7 +46,7 @@
   const PRIVACY_COPY = {
     4: {
       title: "Trusted operators only",
-      body: "Confidential inference from Tinfoil and Privatemode, selected by TrustedRouter for operator physical security and reliability history.",
+      body: "Verified inference from operators selected by TrustedRouter for operator physical security and reliability history.",
     },
     0: {
       title: "Open upstream routing",
@@ -57,7 +57,7 @@
       body: "Every displayed endpoint has an explicit zero-retention commitment in its provider-specific catalog policy.",
     },
     3: {
-      title: "Confidential provider compute only",
+      title: "Verified provider compute only",
       body: "Every displayed endpoint requires verified provider confidential compute, end-to-end encryption and explicit zero data retention.",
     },
   };
@@ -317,8 +317,9 @@
 
   function tierShortLabel(tier) {
     if (tier === 4) return "Trusted";
-    if (tier >= 3) return "TEE";
+    if (tier >= 3) return "Verified";
     if (tier >= 2) return "ZDR";
+    if (tier === 1) return "No-store";
     return "Open";
   }
 
@@ -458,7 +459,7 @@
     if (url) {
       node.href = url;
       node.target = "_blank";
-      node.rel = "noopener";
+      node.rel = endpoint.provider_policy_rel || "nofollow noopener";
       node.title = `${endpoint.provider_name} provider policy`;
     }
     return node;
@@ -502,7 +503,7 @@
       "div",
       "route-guard",
       state.privacy === 4
-        ? "Filtered to Trusted confidential routes from Tinfoil and Privatemode."
+        ? "Filtered to confidential routes from Trusted operators."
         : state.privacy >= 3
         ? "Filtered to verified confidential compute + E2EE + ZDR provider routes."
         : state.privacy >= 2
@@ -574,7 +575,7 @@
       "",
       state.privacy
         ? "These aliases enforce the selected upstream privacy level in the gateway before provider authorization."
-        : "These aliases optimize routes without claiming an upstream privacy guarantee. Select ZDR or TEE when that guarantee is required.",
+        : "These aliases optimize routes without claiming an upstream privacy guarantee. Select ZDR or Verified when that guarantee is required.",
     ));
     for (const [index, route] of routes.entries()) {
       const card = htmlElement("div", `alias-card${index === 0 ? " primary" : ""}`);
@@ -826,10 +827,11 @@
       const response = await fetch(CATALOG_URL, { headers: { accept: "application/json" } });
       if (!response.ok) throw new Error(`Catalog request failed with HTTP ${response.status}.`);
       state.catalog = normalizeCatalog(await response.json());
-      dom.liveCount.textContent = String(state.catalog.catalog_model_count);
-      dom.providerCount.textContent = String(state.catalog.catalog_provider_count);
+      const breadth = state.catalog.catalog_breadth_label || "the model catalog";
+      dom.liveCount.textContent = breadth;
+      dom.providerCount.textContent = "100+";
       dom.evaluatedCount.textContent = String(state.catalog.evaluated_model_count);
-      setLoadState(`${state.catalog.evaluated_model_count} independently scored models matched against ${state.catalog.catalog_route_count} live routes across ${state.catalog.catalog_provider_count} providers.`);
+      setLoadState(`${state.catalog.evaluated_model_count} independently scored models matched against ${breadth} across 100+ providers.`);
       render();
     } catch (error) {
       state.catalog = null;

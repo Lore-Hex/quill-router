@@ -7,6 +7,7 @@ from bs4 import BeautifulSoup
 from fastapi import HTTPException
 from PIL import Image
 
+from trusted_router import fortanix_launch
 from trusted_router.catalog import (
     MODEL_ENDPOINTS,
     MODELS,
@@ -14,11 +15,14 @@ from trusted_router.catalog import (
     endpoint_e2ee,
     endpoint_zero_data_retention,
     endpoints_for_model,
+    is_publicly_listed,
 )
 from trusted_router.config import Settings
 from trusted_router.dashboard import (
+    _MODEL_PAGE_DESCRIPTION_TAILS,
     STATIC_DIR,
     _credits_endpoints,
+    _price_label,
     _short_dollars,
     docs_llms_full_txt,
     llms_txt,
@@ -44,6 +48,32 @@ from trusted_router.provider_og import provider_og_facts
 from trusted_router.routes.internal.gateway import _endpoint_cost_microdollars
 from trusted_router.routing import candidates_fitting_context, chat_route_endpoint_candidates
 from trusted_router.storage import STORE
+
+
+@pytest.fixture(autouse=True)
+def campaign_clock(monkeypatch):
+    within_window = fortanix_launch._offer_window_open
+    instant = datetime(2026, 11, 28, 7, 59, 59, tzinfo=UTC)
+    monkeypatch.setattr(fortanix_launch, "_offer_window_open", lambda: within_window(instant))
+    return within_window
+
+
+def test_deadline_removes_public_promotion_without_changing_route(client, monkeypatch, campaign_clock):
+    assert fortanix_launch_offer()  # 23:59:59 Pacific on the 27th
+    midnight = datetime(2026, 11, 28, 8, tzinfo=UTC)
+    monkeypatch.setattr(fortanix_launch, "_offer_window_open", lambda: campaign_clock(midnight))
+    assert launch_offer_facts() is None
+    assert "data-token-exchange-banner" in client.get("/").text
+    for path in ("/models", "/pricing"):
+        assert "data-fortanix-promo" not in client.get(path).text
+    assert "data-launch-offer" not in client.get(f"/models/{MODEL_ID}").text
+    llms, full = _llms_texts()
+    assert "Introductory offer" not in llms and "offer=introductory" not in full
+    assert launch_tariff_matches(MODELS[MODEL_ID], endpoints_for_model(MODEL_ID)[0])
+
+
+# Live-route tests; see tests/fortanix_live.py for the 2026-11-27 suspension.
+pytestmark = pytest.mark.usefixtures("fortanix_route_live")
 
 
 def test_public_route_is_exact_zero_supplier_cost_at_existing_customer_floor():
@@ -210,7 +240,7 @@ def test_customer_authorization_locks_introductory_rate_and_bills_once(
     assert STORE.credit_money[workspace_id].total_usage_microdollars - before == 20
 
 
-@pytest.mark.parametrize("path", ["/models"])
+@pytest.mark.parametrize("path", ["/models", "/pricing"])
 def test_public_pages_show_honest_offer_and_keep_legacy_id_private(client, path):
     response = client.get(path)
     assert response.status_code == 200
@@ -218,8 +248,9 @@ def test_public_pages_show_honest_offer_and_keep_legacy_id_private(client, path)
     banner = page.select_one("[data-fortanix-promo]")
     assert banner is not None
     assert banner.select_one("a")["href"] == f"/models/{MODEL_ID}"
-    assert "$0.01 / 1M tokens" in banner.get_text()
-    assert "Limited time, price may change" in banner.get_text()
+    assert "basically free" in banner.get_text()
+    assert "1¢ per million tokens" in banner.get_text()
+    assert "Ends Nov 27, 2026" in banner.get_text()
     assert "trustedrouter/fortanix-test" not in response.text
 
 
@@ -240,7 +271,7 @@ def _other_credit_routes():
         route
         for model in MODELS.values()
         if model.id != MODEL_ID
-        and not model.internal_only
+        and is_publicly_listed(model)
         and model.id.casefold().endswith("/glm-5.3-flash")
         for route in endpoints_for_model(model.id)
         if route.usage_type == "Credits"
@@ -265,8 +296,8 @@ def test_model_page_shows_launch_offer_lede_from_live_prices(client):
     low_out = min(route.completion_price_microdollars_per_million_tokens for route in others)
     compare = " ".join(hero.select_one("[data-launch-offer-compare]").get_text().split())
     assert compare == (
-        f"Other GLM 5.3 Flash routes start at {_short_dollars(low_in, digits=2)} in \u00b7 "
-        f"{_short_dollars(low_out, digits=2)} out. Intro price; it may change."
+        "Offer ends Nov 27, 2026. Other GLM 5.3 Flash routes start at "
+        f"{_short_dollars(low_in, digits=2)} in \u00b7 {_short_dollars(low_out, digits=2)} out."
     )
 
 
@@ -299,6 +330,31 @@ def test_lowest_price_claim_needs_a_cheaper_route_than_every_alternative(client,
     assert page.select_one("[data-launch-offer]") is not None
     assert page.select_one("[data-launch-offer-lead]") is None
     assert "lowest-price" not in page.text
+
+
+def test_launch_offer_snippet_tails_are_true_on_the_model_page(client, monkeypatch):
+    # Without the lowest-price claim the snippet is short, so it is padded with
+    # sentences about the page; each must describe what the page shows.
+    route = _other_credit_routes()[0]
+    monkeypatch.setitem(
+        MODEL_ENDPOINTS,
+        route.id,
+        replace(route, prompt_price_microdollars_per_million_tokens=RETAIL_MICRO_PER_M),
+    )
+    page = BeautifulSoup(client.get(f"/models/{MODEL_ID}").text, "html.parser")
+    description = page.find("meta", attrs={"name": "description"})["content"]
+    tails = _MODEL_PAGE_DESCRIPTION_TAILS
+    assert description.endswith(f" {tails[0]}") and 120 <= len(description) <= 160
+    stats = {node.get_text(strip=True) for node in page.select(".md-stat .md-label")}
+    route_details = {node.get_text(strip=True) for node in page.select(".md-detail-label")}
+    facts = {node.get_text(strip=True) for node in page.select(".md-facts dt")}
+    checks = {
+        "See token pricing and context limits.": {"Input / 1M", "Output / 1M", "Context"} <= stats,
+        "Check privacy policy and API support.": "Retention" in route_details and "Modes" in facts,
+        "Call it with an OpenAI-compatible API.": "from openai import OpenAI" in page.get_text(),
+    }
+    assert set(checks) == set(tails)
+    assert all(checks.values()), checks
 
 
 def test_launch_offer_lede_disappears_with_the_offer(client, monkeypatch):
@@ -441,7 +497,7 @@ def test_offer_seo_copy_uses_live_route_price_while_gate_is_on():
     assert page["title"] == page["og_title"] == "GLM 5.3 Flash for 1¢ per million tokens (Fortanix)"
     assert page["description"] == page["og_description"] == (
         "GLM 5.3 Flash on Fortanix: 1¢ per million tokens in and out, the lowest GLM 5.3 "
-        "Flash price on TrustedRouter. Zero data retention. Intro price, may change."
+        "Flash price on TrustedRouter. Zero data retention. Ends Nov 27, 2026."
     )
     assert len(page["description"]) <= 155
 
@@ -452,20 +508,19 @@ def test_offer_seo_copy_uses_live_route_price_while_gate_is_on():
     cost = base["faq_json"]["How much does GLM 5.3 Flash cost through TrustedRouter?"]
     assert providers.endswith(
         "Fortanix also serves GLM 5.3 Flash under the separate model ID "
-        f"fortanix/glm-5.3-flash at an introductory 1¢ per million tokens: {url}"
+        f"fortanix/glm-5.3-flash at an introductory 1¢ per million tokens through Nov 27, 2026: {url}"
     )
     assert cost.endswith(
         "The separate Fortanix route, fortanix/glm-5.3-flash, costs 1¢ per million tokens "
-        "in and out, the lowest GLM 5.3 Flash price on TrustedRouter, as an introductory "
-        f"price that may change: {url}"
+        f"in and out, the lowest GLM 5.3 Flash price on TrustedRouter, through Nov 27, 2026: {url}"
     )
     llms, full = _llms_texts()
     assert (
         "- Introductory offer: fortanix/glm-5.3-flash (GLM 5.3 Flash on Fortanix, zero data "
-        "retention) costs 1¢ per million tokens in and out; pricing may change. "
+        "retention) costs 1¢ per million tokens in and out through Nov 27, 2026. "
         f"[Model page]({url})"
     ) in llms.splitlines()
-    assert f"url={url}; offer=introductory price, may change" in full
+    assert f"url={url}; offer=introductory price through Nov 27, 2026" in full
     for text in (providers, cost, page["description"], page["title"]):
         assert "free" not in text.casefold()
 
@@ -494,7 +549,7 @@ def test_offer_seo_drops_lowest_claim_when_another_glm_flash_route_is_cheaper(mo
     cost = _model_page_seo("z-ai/glm-5.3-flash")["faq_json"][
         "How much does GLM 5.3 Flash cost through TrustedRouter?"
     ]
-    assert "fortanix/glm-5.3-flash, costs 1¢ per million tokens in and out as an" in cost
+    assert "fortanix/glm-5.3-flash, costs 1¢ per million tokens in and out through Nov 27, 2026" in cost
     assert "lowest GLM 5.3 Flash price" not in cost
 
 
@@ -521,24 +576,39 @@ def test_offer_seo_reverts_when_gate_turns_off(monkeypatch, previous_theme):
     assert "offer=introductory" not in full
 
 
-def test_pricing_page_leads_its_hero_facts_with_the_live_offer_price(client):
-    page = BeautifulSoup(client.get("/pricing").text, "html.parser")
-    rows = page.select(".public-hero-metrics > div")
-    assert rows[0].has_attr("data-launch-offer-metric")
-    assert rows[0].strong.get_text() == "1¢"
-    assert rows[0].a["href"] == f"/models/{MODEL_ID}"
-    assert rows[1].strong.get_text() == "One"
+def _hero_price_rows(client, path):
+    page = BeautifulSoup(client.get(path).text, "html.parser")
+    return page.select(".models-hero-bars li")
 
 
-def test_offer_metric_stays_on_the_pricing_page(client):
-    assert "data-launch-offer-metric" not in client.get("/docs").text
+@pytest.mark.parametrize("path", ["/models", "/pricing"])
+def test_hero_price_bars_show_the_live_offer_price(client, path):
+    offer = launch_offer_facts()
+    assert offer is not None
+    rows = _hero_price_rows(client, path)
+    assert 1 <= len(rows) <= 6
+    offer_rows = [row for row in rows if "is-offer" in (row.get("class") or [])]
+    assert len(offer_rows) == 1
+    assert offer_rows[0].a["href"] == f"/models/{MODEL_ID}"
+    assert offer_rows[0].select_one(".models-hero-bar-price").get_text() == _price_label(offer.output_microdollars)
+    hrefs = [row.a["href"] for row in rows]
+    assert len(hrefs) == len(set(hrefs))
 
 
-def test_pricing_offer_metric_disappears_with_the_offer(client, monkeypatch):
+@pytest.mark.parametrize("path", ["/models", "/pricing"])
+def test_hero_price_bars_fall_back_when_the_offer_ends(client, monkeypatch, path):
     route = endpoints_for_model(MODEL_ID)[0]
     monkeypatch.setitem(
         MODEL_ENDPOINTS,
         route.id,
-        replace(route, completion_price_microdollars_per_million_tokens=20_000),
+        replace(route, completion_price_microdollars_per_million_tokens=route.completion_price_microdollars_per_million_tokens + 1),
     )
-    assert "data-launch-offer-metric" not in client.get("/pricing").text
+    assert launch_offer_facts() is None
+    rows = _hero_price_rows(client, path)
+    assert rows
+    assert not [row for row in rows if "is-offer" in (row.get("class") or [])]
+    assert all(row.a["href"] != f"/models/{MODEL_ID}" for row in rows)
+
+
+def test_pricing_hero_has_no_example_bill(client):
+    assert "pricing-bill" not in client.get("/pricing").text

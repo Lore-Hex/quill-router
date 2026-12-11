@@ -56,14 +56,19 @@ jobs:
     # Same rule as prod-smoke: never fail a PR on the state of production. PRs
     # get the offline proofs (tests/test_trust_measurement_drift.py) via ci.yml,
     # which is what keeps this script honest without depending on prod being up.
+    # workflow_run matches the triggering workflow by name, and a fork pull
+    # request can add a workflow with any name, so a workflow_run trigger
+    # counts only when it came from this repository's own push or dispatch
+    # deploy (tests/test_workflow_run_guard.py).
     if: >-
       github.repository == 'Lore-Hex/quill-router'
       && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
+      && (github.event_name != 'workflow_run' || (github.event.workflow_run.head_repository.full_name == github.repository && (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch')))
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.ref }}
-      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Sync
         run: uv sync --frozen
       # --strict is the whole reason this runs here rather than only on a

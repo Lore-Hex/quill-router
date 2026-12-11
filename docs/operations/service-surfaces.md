@@ -27,6 +27,11 @@ signed-webhook and browser-key control exceptions. Both unprefixed and `/v1`
 API forms are tested against the actual FastAPI route inventory. This preserves
 the `https://trustedrouter.com(/v1)` URL measured into attested gateway images.
 
+The support page itself is public and cacheable. Signed-in browsers submit to
+`POST /console/support/inquiry` on control, which reads the verified email from
+the session's account. Guest submissions use the anonymous actions endpoint.
+On both paths the submitted contact email is the reply address, not proof of identity.
+
 Cloud Run default service URLs are not an alternate route: each service uses
 `internal-and-cloud-load-balancing` ingress. The load balancer is still
 Internet-facing, so internal paths continue to require the internal gateway or
@@ -50,6 +55,15 @@ The rollout also sets the non-secret
 render the control-owned login links without copying either OAuth client secret
 into the public process; a deployed public process rejects an omitted flag and
 control rejects any supplied value that disagrees with its credentials.
+
+Wallet (MetaMask) sign-in and sign-up run only on the canonical GCP site. The
+`/auth/wallet/*` endpoints are registered on `control` and `combined` only, and
+the GCP load balancer routes them for the public pages on the same origin. An
+`observer` (the AWS and Azure planes) has no wallet endpoint, so its MetaMask
+button is a link to `https://<TR_TRUSTED_DOMAIN>/?reason=signin`, which opens
+the sign-in dialog there. A public process with no control service behind it
+sets `TR_WALLET_LOGIN_AVAILABLE=false` for the same link (the Azure public
+canary does); left unset, a public process keeps the button.
 The public `/openapi.json` is a deterministic, pre-serialized build asset made
 from a credential-free combined route inventory, with all `/internal/*` RPCs
 and unreachable components removed. Its drift test runs the generator in an
@@ -93,9 +107,14 @@ which is off unless set. A wallet signature costs nothing and needs no mailbox,
 so it is the cheapest account to create in bulk. With the switch off, an
 unknown wallet is refused before a challenge is stored and again at verify;
 wallets that already have an account still sign in. Both switches must be on
-for a wallet to create an account. No deploy script sets the wallet switch and
-the rollout replaces the whole environment, so a value set by hand is dropped
-at the next rollout; reopening wallet sign-up means adding it to the rollout.
+for a wallet to create an account. The GCP issuer rollout opts into wallet
+registration when the wallet flag is absent and preserves an explicit brake.
+New wallets receive zero starter credit. Before creating a challenge for a new
+wallet, each process caps writes at 30 per minute (6 per trusted source when
+available). Only a valid, unexpired signature for the issuing domain can spend
+the nonce. New accounts share a fleet cap of 12 per ten-minute window, plus
+three per hour per trusted source where available. Existing wallets do not
+use either enrollment quota. Quota-store failures do not admit new accounts.
 
 For `TR_NEW_SIGNUPS_ENABLED`, use the checked operator command; do not edit a
 Cloud Run service by hand:
@@ -105,11 +124,32 @@ bash scripts/deploy/set_new_signups.sh disable
 bash scripts/deploy/set_new_signups.sh enable
 ```
 
-The command preflights every region as a `control` service, creates a
-no-traffic revision, explicitly moves 100% traffic to it, and verifies the
-value on the serving revision. Normal rollouts read and preserve that live
-value, so deploying code cannot accidentally reopen registration. AWS/Azure
-observer deployments pin signups off and do not register account routes.
+The command preflights every region as the signup authority (a `control`
+service, or the `combined` service while `TR_ALLOW_DEPLOYED_COMBINED_SURFACE`
+is on), creates a no-traffic revision, explicitly moves 100% traffic to it, and
+verifies the value on the serving revision. Normal rollouts read and preserve
+that live value, so deploying code cannot accidentally reopen registration.
+AWS/Azure observer deployments pin signups off and do not register account
+routes.
+
+Because `gcloud run services update` builds from the service template, the
+command refuses when a region's template differs from its serving revision
+(a deploy is staged, running, or was rejected): promoting that template would
+ship the deploy's image to 100% with no canary. It also checks every staged
+revision against the serving one before moving traffic. Let the deploy finish,
+or roll forward, then rerun.
+
+It changes revisions and traffic only under the production deploy lease, so it
+cannot race a rollout (which copies the live value when it starts). If a
+control-plane deploy holds or is queued for the lease, the command changes
+nothing and says so. Then wait for the deploy, rerun with
+`TR_DEPLOY_WAIT_SECONDS=<seconds>` to queue behind it, or, in an emergency,
+cancel the running deploy and any queued deploy runs (a waiting deploy takes
+the lease first), recover the lease
+(`gh workflow run infra-apply.yml -f operation=recover -f cloud=gcp
+-f operation_id=<lease op id> -f confirmation=APPLY`), and rerun. A failure
+before the first revision is created releases the lease normally; a failure
+after it leaves the lease blocked for recovery, as a failed deploy does.
 
 ## Deployment and failure behavior
 

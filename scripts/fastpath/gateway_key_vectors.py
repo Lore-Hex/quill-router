@@ -75,7 +75,10 @@ from trusted_router.routes.internal.gateway import (  # noqa: E402
     _assert_gateway_key_scope,
     _oauth_app_terms_for_key,
 )
-from trusted_router.services.fastpath_frontdoor import pilot_key_capped  # noqa: E402
+from trusted_router.services.fastpath_frontdoor import (  # noqa: E402
+    pilot_key_capped,
+    pilot_key_python_only,
+)
 from trusted_router.spend_windows import enforced_window_limits  # noqa: E402
 from trusted_router.storage_codec import json_body  # noqa: E402
 from trusted_router.storage_gcp_counters import key_usage_shard_count  # noqa: E402
@@ -92,7 +95,7 @@ FACT_ORDER = (
     "key_disabled", "key_expired", "key_scope", "key_federated", "key_tags", "key_app",
     "key_limit", "key_window_limit", "key_window_alert", "key_budget_strict",
 )
-WORKSPACE_ORDER = ("workspace_unavailable", "workspace_paused", "workspace_federated")
+WORKSPACE_ORDER = ("workspace_unavailable", "workspace_paused", "workspace_federated", "workspace_origin")
 
 # Every read of the key or the workspace that gateway._authorize_gateway_sync_impl
 # makes from the key read to its _fastpath_admission call: an attribute read
@@ -122,7 +125,17 @@ ROUTE_READS: dict[str, str] = {
     ),
     "api_key.hash": "returned (the authorization's key_hash)",
     "workspace.federated_home": "workspace_federated",
+    "_workspace_origin_candidates": "workspace_origin: restricted workspaces need authoritative route filtering",
+    "_openai_response_fields": (
+        "response only: compare creator_user_id and workspace owner_user_id for local keys; "
+        "federated keys are delegated to Python before composition"
+    ),
     "speculation_shadow.resolved": "not a check: an isolated shadow observation",
+    "_starter_session_gate": (
+        "Python only, not an edge fact: a never-funded workspace under 14 days old "
+        "reusing another such workspace's client session gets a 402. The edge never "
+        "decides for one: trust tier 0 takes no lease; see services/starter_session_gate.py"
+    ),
 }
 
 AT = dt.datetime(2026, 10, 23, 12, 0, 0, 250000, tzinfo=dt.UTC)
@@ -235,11 +248,11 @@ def key_facts(body: str, at: dt.datetime) -> dict[str, Any]:
         (None, lambda: _read(not key.include_byok_in_limit)),
         (None, lambda: _read(enforced_window_limits(key))),
         (None, lambda: _read(key_usage_shard_count(key))),
-        # The pilot's key_capped (pilot_key_capped at mode off: a lifetime
-        # cap, then any configured window) and budget_strict. The windows the
-        # authorize enforces are enforced_window_limits, {} for an alert-only
-        # key.
-        ("key_limit", lambda: key.limit_microdollars is not None),
+        # The pilot's key_capped (pilot_key_capped at mode off: a key Python
+        # admits alone or a lifetime cap, then any configured window) and
+        # budget_strict. The windows the authorize enforces are
+        # enforced_window_limits, {} for an alert-only key.
+        ("key_limit", lambda: pilot_key_python_only(key) or key.limit_microdollars is not None),
         ("key_window_limit", lambda: bool(enforced_window_limits(key))),
         ("key_window_alert", lambda: pilot_key_capped("off", key)),
         ("key_budget_strict", lambda: bool(key.budget_strict)),
@@ -259,7 +272,8 @@ def key_facts(body: str, at: dt.datetime) -> dict[str, Any]:
         return value if isinstance(value, str) else None
 
     return {"error": None, "reason": None, "tags": [[k, v] for k, v in tags.items()], "hash": text(key.hash),
-            "workspace_id": text(key.workspace_id), "lookup_hash": text(key.lookup_hash)}
+            "workspace_id": text(key.workspace_id), "lookup_hash": text(key.lookup_hash),
+            "creator_user_id": text(key.creator_user_id)}
 
 
 def workspace_facts(body: str | None) -> dict[str, Any]:
@@ -285,8 +299,11 @@ def workspace_facts(body: str | None) -> dict[str, Any]:
     except Exception as exc:
         return {**failure, "error": type(exc).__name__}
     reason = "workspace_paused" if paused else "workspace_federated" if federated else None
+    if reason is None and workspace.origin_policy != "unrestricted":
+        reason = "workspace_origin"
     return {"error": None, "reason": reason, "pause_causes": causes,
-            "billed_workspace_id": billed if isinstance(billed, str) else None}
+            "billed_workspace_id": billed if isinstance(billed, str) else None,
+            "owner_user_id": workspace.owner_user_id if reason is None else None}
 
 
 def _iso(at: dt.datetime) -> str:
@@ -420,6 +437,21 @@ def key_cases() -> list[dict[str, Any]]:
         add(f"alert_only_type_{json.dumps(value)}_no_window", _raw(budget_alert_only=value), exact=False)
     add("budget_strict", _stored(budget_strict=True))
     add("budget_strict_false", _raw(budget_strict=False))
+    # python_admission_only: true keeps the key on Python at the cap's place,
+    # with a cap or without, whatever else would admit it; false or absent
+    # (a key stored before the field) changes nothing. Python keeps a key off
+    # its lease for anything but false; Go passes a value it does not read as
+    # a JSON bool (key_shape:python_admission_only).
+    add("python_only", _stored(python_admission_only=True))
+    add("python_only_capped", _stored(python_admission_only=True, limit_microdollars=5_000_000))
+    add("python_only_windowed", _stored(python_admission_only=True, limit_daily_microdollars=500))
+    add("python_only_strict", _stored(python_admission_only=True, budget_strict=True))
+    add("python_only_disabled", _stored(python_admission_only=True, disabled=True))
+    add("python_only_app", _stored(python_admission_only=True, app_id="app_synthetic"))
+    add("python_only_false", _stored(python_admission_only=False))
+    add("python_only_absent", _raw(drop=("python_admission_only",)))
+    for value in [None, "true", "false", "", "yes", 1, 0, [], {}]:
+        add(f"python_only_type_{json.dumps(value)}", _raw(python_admission_only=value), exact=False)
     add("usage_counters_not_consulted", _stored(usage_microdollars=99, byok_usage_microdollars=4, reserved_microdollars=3))
     # key_usage_shard_count(api_key): absent is 1; 1 to 64 pass, anything it
     # cannot read as that raises (the route's 500).
@@ -577,6 +609,11 @@ def workspace_cases() -> list[dict[str, Any]]:
         ("paused_flag_and_causes", _workspace_raw(billing_paused=True, billing_pause_causes=["abuse"]), True),
         ("not_paused_flag_false", _workspace_raw(billing_paused=False, billing_pause_causes=[]), True),
         ("federated", _workspace(federated_home="aws"), True),
+        ("origin_us", _workspace(origin_policy="us"), True),
+        ("origin_western", _workspace(origin_policy="western"), True),
+        ("origin_unknown", _workspace_raw(origin_policy="unknown"), True),
+        ("origin_null", _workspace_raw(origin_policy=None), True),
+        ("origin_legacy", _workspace_raw(drop=("origin_policy",)), True),
         ("federated_and_paused", _workspace(federated_home="aws", billing_pause_causes=["federation"]), True),
         ("content_storage_irrelevant", _workspace(content_storage_enabled=True), True),
         ("unknown_fields_ignored", _workspace_raw(future={"x": 1}), True),

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
@@ -16,6 +17,8 @@ from starlette.requests import Request
 from tests.fakes.spanner import (
     FakeSpannerDatabase,
     _evaluate_authorization_json,
+    _FakeSnapshot,
+    _FakeTransaction,
     _ParamTypes,
     _validate_json_arguments,
     make_fake_store,
@@ -37,6 +40,7 @@ from trusted_router.pricing import signed_receipt_price_microdollars
 from trusted_router.receipt_keys import b64url_encode
 from trusted_router.routes.internal import gateway
 from trusted_router.schemas import GatewayHeartbeatRequest
+from trusted_router.services import settle_outbox_drain
 from trusted_router.stage_d import endpoint_cost_microdollars_from_document
 from trusted_router.storage import configure_store
 from trusted_router.storage_gcp import SpannerStore
@@ -59,6 +63,7 @@ from trusted_router.types import UsageType
 
 FIXTURES = Path(__file__).parent / "fixtures" / "stage_d"
 NOW = datetime(2026, 9, 2, tzinfo=UTC)
+MONITOR_TAGS = {"purpose": "synthetic_monitoring"}
 
 
 def _literal(name: str) -> bytes:
@@ -94,19 +99,26 @@ def _seed(
     estimated_microdollars: int = 300,
     credit_reserved_micro: int = 300,
     stage_d_max_output_tokens: int = 100,
+    stage_d_prompt_tokens: int = 100,
+    pricing_snapshot: str | None = None,
+    tags: dict[str, str] | None = None,
+    suffix: str = "",
 ) -> tuple[FakeSpannerDatabase, GatewayAuthorization]:
     authorization = GatewayAuthorization(
-        id="gwa-stage-d-fixture",
+        id=f"gwa-stage-d-fixture{suffix}",
+        tags=dict(tags or {}),
         workspace_id="workspace",
         key_hash="key",
         model_id="model",
         provider="anthropic",
         usage_type=UsageType.CREDITS,
         estimated_microdollars=estimated_microdollars,
-        credit_reservation_id="reservation",
+        credit_reservation_id=f"reservation{suffix}",
         settled=settled,
         pricing_snapshot=(
-            _literal("pricing_document.json").decode().strip() if cohort else None
+            (pricing_snapshot or _literal("pricing_document.json").decode().strip())
+            if cohort
+            else None
         ),
         heartbeat_seq=heartbeat_seq if cohort else None,
         heartbeat_hash=heartbeat_hash,
@@ -117,7 +129,7 @@ def _seed(
             else None
         ),
         stage_d_reason="ok" if cohort else "not_streaming",
-        stage_d_prompt_tokens=100,
+        stage_d_prompt_tokens=stage_d_prompt_tokens,
         stage_d_max_output_tokens=stage_d_max_output_tokens,
         stage_d_boot_kid=stage_d_boot_kid,
         app_id="app-stage-d" if app_markup_basis_points else "",
@@ -131,7 +143,7 @@ def _seed(
         insert_reservation(
             transaction,
             _ParamTypes,
-            reservation_id="reservation",
+            reservation_id=f"reservation{suffix}",
             workspace_id="workspace",
             key_hash="key",
             ws_shard=0,
@@ -154,7 +166,7 @@ def _seed(
 
     db.run_in_transaction(seed)
     if settled:
-        db.reservations["reservation"]["settled"] = True
+        db.reservations[f"reservation{suffix}"]["settled"] = True
     return db, authorization
 
 
@@ -304,6 +316,163 @@ def test_heartbeat_cap_is_the_estimate_not_the_reservation() -> None:
     past_the_estimate = _heartbeat(db, seq=2, usage=_usage(output_tokens=131_073), payload_hash="b" * 64)
     assert past_the_estimate.accepted is False
     assert past_the_estimate.reason == "usage_exceeds_cap"
+
+
+def _flat_candidate(endpoint_id: str, input_rate: int, output_rate: int) -> dict[str, Any]:
+    rates = {
+        "input_micro_per_million": input_rate,
+        "output_micro_per_million": output_rate,
+        "cached_input_micro_per_million": input_rate // 10,
+        "cache_creation_micro_per_million": input_rate * 5 // 4,
+    }
+    return {
+        "endpoint_id": endpoint_id,
+        "price_history_version": 1,
+        "rates": rates,
+        "tiers": [{"max_prompt_tokens": None, "rates": rates}],
+        "request_fee_micro": 0,
+        "rounding": "half_up_per_million",
+    }
+
+
+# claude-haiku-5.5's two routes as the catalog priced them on 2026-11-19:
+# Anthropic direct 105,500/527,500 and Bedrock 116,050/580,250 microdollars
+# a million prompt/output tokens. Both are Anthropic tokenizers, so the
+# candidates' spread gives the cap almost no slack.
+HAIKU_DIRECT = "anthropic/haiku-direct"
+HAIKU_BEDROCK = "anthropic/haiku-bedrock"
+HAIKU_DOCUMENT: dict[str, Any] = {
+    "v": 1,
+    "kind": "endpoint",
+    "candidates": [
+        _flat_candidate(HAIKU_DIRECT, 105_500, 527_500),
+        _flat_candidate(HAIKU_BEDROCK, 116_050, 580_250),
+    ],
+}
+# The enclave's default output budget (outputTokenEstimate) with no max_tokens.
+DEFAULT_OUTPUT_BUDGET = 512
+
+
+def _haiku_estimate(prompt_estimate: int, output_budget: int = DEFAULT_OUTPUT_BUDGET) -> int:
+    """The authorization's estimate, Stage D's cap: the priciest
+    candidate's price of the prompt estimate plus the output budget
+    (authorize_candidates)."""
+    return max(
+        endpoint_cost_microdollars_from_document(
+            HAIKU_DOCUMENT, candidate["endpoint_id"], prompt_estimate, output_budget
+        )
+        for candidate in HAIKU_DOCUMENT["candidates"]
+    )
+
+
+def _seed_haiku(prompt_estimate: int, **kwargs: Any) -> FakeSpannerDatabase:
+    estimate = _haiku_estimate(prompt_estimate)
+    db, _authorization = _seed(
+        estimated_microdollars=estimate,
+        credit_reserved_micro=estimate,
+        stage_d_prompt_tokens=prompt_estimate,
+        stage_d_max_output_tokens=DEFAULT_OUTPUT_BUDGET,
+        pricing_snapshot=json.dumps(HAIKU_DOCUMENT, sort_keys=True, separators=(",", ":")),
+        **kwargs,
+    )
+    return db
+
+
+# The 2026-11-19 report's matrix on claude-haiku-5.5, as the heartbeat sees
+# it. The prompt estimate is the enclave's EstimateInputTokens: len/4 of
+# each message's content plus 4, with no tools. "Say hello in five words."
+# is 24 characters: 6 + 4 = 10. The delivered prompt is the provider's
+# count: the tool JSON, Anthropic's tool-use system prompt and a tokenizer
+# finer than four characters a token. The cap is
+# 116,050 x estimate + 580,250 x 512 per million, so a stream served by
+# Anthropic direct was cut once 105,500 x delivered passed it: delivered >
+# about 1.1 x estimate + 2,816 tokens, before the first output token. The
+# heartbeat refused all five once a heartbeat carried the provider's prompt
+# (a reply past 10 s or 256 tokens): its token check held the delivered
+# prompt plus output to the estimate plus the budget.
+REPORTED_PROMPTS = [
+    # (case, prompt estimate, delivered prompt, cut before this change)
+    ("one tool, 6,000-char description", 10, 1_900, False),
+    ("one tool, 9,000-char description", 10, 2_900, True),
+    ("13 tools, 27 KB of tool JSON", 10, 9_500, True),
+    ("no tools, 24,000-char message", 6_004, 8_400, False),
+    ("no tools, 40,000-char message", 10_004, 14_000, True),
+]
+
+
+@pytest.mark.parametrize(
+    ("case", "prompt_estimate", "delivered_prompt", "was_cut"),
+    REPORTED_PROMPTS,
+    ids=[case for case, *_ in REPORTED_PROMPTS],
+)
+@pytest.mark.parametrize("endpoint_id", [HAIKU_DIRECT, HAIKU_BEDROCK])
+def test_a_prompt_above_its_estimate_does_not_spend_the_output_budget(
+    case: str, prompt_estimate: int, delivered_prompt: int, was_cut: bool, endpoint_id: str
+) -> None:
+    db = _seed_haiku(prompt_estimate)
+    cap = _haiku_estimate(prompt_estimate)
+    usage = _usage(input_tokens=delivered_prompt, output_tokens=3)
+    running = endpoint_cost_microdollars_from_document(HAIKU_DOCUMENT, endpoint_id, delivered_prompt, 3)
+    if endpoint_id == HAIKU_DIRECT:
+        # The threshold the report measured: these are exactly the cases
+        # whose running charge passed the cap on their first tokens.
+        assert (running > cap) is was_cut, case
+
+    result = _heartbeat(db, endpoint_id=endpoint_id, usage=usage)
+
+    assert result.accepted is True, (case, result)
+    assert result.cap_micro == cap
+    assert result.running_micro == running
+
+
+@pytest.mark.parametrize("endpoint_id", [HAIKU_DIRECT, HAIKU_BEDROCK])
+def test_a_prompt_above_its_estimate_still_leaves_the_output_bounded(endpoint_id: str) -> None:
+    """The allowance is the prompt's excess, never more output: past the
+    budget a stream is still cut, whatever its prompt."""
+    db = _seed_haiku(10)
+    within = _heartbeat(
+        db, endpoint_id=endpoint_id, usage=_usage(input_tokens=9_500, output_tokens=DEFAULT_OUTPUT_BUDGET)
+    )
+    assert within.accepted is True, within
+
+    past = _heartbeat(
+        db,
+        seq=2,
+        endpoint_id=endpoint_id,
+        usage=_usage(input_tokens=9_500, output_tokens=DEFAULT_OUTPUT_BUDGET + 1),
+        payload_hash="b" * 64,
+    )
+    assert past.accepted is False
+    assert past.reason == "usage_exceeds_cap"
+
+
+def test_the_prompt_allowance_is_priced_through_the_frozen_fee_layers() -> None:
+    """The fixture's estimate, 300, prices a 100-token prompt and 100 output
+    tokens. A 400-token prompt with 10 output tokens runs to 420 before
+    fees: past the cap, within the cap plus the prompt's 300 excess. With a
+    receipt fee and an app markup the running charge and the excess carry
+    the same fees, so the stream is still within its ceiling."""
+    db, _authorization = _seed(app_markup_basis_points=1_250, receipt_fee_basis_points=1_200)
+
+    result = _heartbeat(db, usage=_usage(input_tokens=400, output_tokens=10))
+
+    receipt_charge = signed_receipt_price_microdollars(420, 1_200)
+    assert result.accepted is True, result
+    assert result.cap_micro == 300
+    assert result.running_micro == receipt_charge + app_markup_microdollars(receipt_charge, 1_250)
+
+
+def test_a_cache_write_above_the_estimate_is_part_of_the_prompts_excess() -> None:
+    """A cache write bills 1.25 times the input rate (the fixture's
+    1,250,000): 300 cache-written tokens over the estimated 100 run past the
+    300 cap at once, and stay within it plus the prompt's excess."""
+    db, _authorization = _seed()
+    usage = {**_usage(input_tokens=100, output_tokens=10), "cache_creation_input_tokens": 300}
+
+    result = _heartbeat(db, usage=usage)
+
+    assert result.accepted is True, result
+    assert result.running_micro == 100 + 375 + 20
 
 
 def test_exact_duplicate_replay_is_read_only_and_returns_same_response() -> None:
@@ -1068,6 +1237,199 @@ def test_reaper_flag_off_refunds_started_request_without_nulling_payload() -> No
     assert payload["pricing_snapshot"] == _literal("pricing_document.json").decode().strip()
     assert payload["selected_endpoint_id"] == "anthropic/test"
     assert payload["delivered_usage"] is not None
+
+
+def test_reaper_counts_the_monitors_released_hold_apart_from_a_customers() -> None:
+    """Three expired holds in one pass. The monitor's and a customer's are each
+    released, and counted once under their own counter; a monitor's stream
+    ended at its snapshot is charged it, and counted under neither."""
+    db, _started = _seed(tags=MONITOR_TAGS)
+    _seed(database=db, suffix="-monitor", tags=MONITOR_TAGS)
+    _seed(database=db, suffix="-customer", tags={"purpose": "checkout"})
+    _seed_reaper_counters(db, hold=900)
+    assert _heartbeat(db).accepted
+
+    result = reap_expired_reservations_result(
+        db,
+        _ParamTypes,
+        now=NOW + timedelta(seconds=301),
+        snapshot_booking_enabled=True,
+    )
+
+    assert (result.count, result.snapshot_bookings, result.refunded) == (3, 1, 2)
+    assert result.synthetic_refunded == 1
+    assert settle_outbox_drain._released_at_expiry(result) == {
+        "gateway_hold_released_expired_total": 1,
+        "gateway_hold_released_expired_synthetic_total": 1,
+    }
+
+
+@pytest.mark.parametrize(
+    "row",
+    ["no tags", "empty tags", "another purpose", "a list", "a string", "null", "no payload", "no typed row"],
+)
+def test_reaper_counts_a_hold_it_cannot_tell_is_the_monitors_as_a_customers(row: str) -> None:
+    db, authorization = _seed(tags=MONITOR_TAGS)
+    _seed_reaper_counters(db)
+    stored = db.gateway_authorizations[authorization.id]
+    if row == "no typed row":
+        # A legacy authorization: the reaper has no typed row to read.
+        del db.gateway_authorizations[authorization.id]
+    elif row == "no payload":
+        stored["payload"] = None
+    elif row == "no tags":
+        payload = json.loads(stored["payload"])
+        del payload["tags"]
+        stored["payload"] = json.dumps(payload)
+    else:
+        tags = {
+            "empty tags": {},
+            "another purpose": {"purpose": "synthetic"},
+            "a list": ["purpose", "synthetic_monitoring"],
+            "a string": "synthetic_monitoring",
+            "null": None,
+        }[row]
+        stored["payload"] = json.dumps({**json.loads(stored["payload"]), "tags": tags})
+
+    result = reap_expired_reservations_result(db, _ParamTypes, now=NOW + timedelta(seconds=31))
+
+    assert (result.count, result.errors) == (1, 0)
+    assert result.synthetic_refunded == 0
+    assert settle_outbox_drain._released_at_expiry(result) == {
+        "gateway_hold_released_expired_total": 1,
+        "gateway_hold_released_expired_synthetic_total": 0,
+    }
+
+
+@pytest.mark.parametrize("tags", [MONITOR_TAGS, {"purpose": "checkout"}], ids=["monitor", "customer"])
+@pytest.mark.parametrize(
+    ("started", "charge", "outcome"),
+    [(False, 0, "refunded"), (True, 120, "reaped_snapshot")],
+    ids=["released", "snapshot"],
+)
+def test_reaper_runs_and_books_for_either_kind_what_it_did_before_it_told_them_apart(
+    monkeypatch: pytest.MonkeyPatch, tags: dict[str, str], started: bool, charge: int, outcome: str,
+) -> None:
+    """Telling the monitor's hold adds no read and no write, and moves no money.
+    reaper_one_hold_statements.json is every statement of a pass over one
+    started hold, recorded on main before the reaper told the kinds apart; a
+    hold with nothing booked runs the same less the generation's insert."""
+    db, authorization = _seed(tags=tags)
+    _seed_reaper_counters(db)
+    if started:
+        assert _heartbeat(db).accepted
+    statements: list[Any] = []
+    for owner, call in (
+        (_FakeSnapshot, "snapshot.execute_sql"),
+        (_FakeTransaction, "transaction.execute_sql"),
+        (_FakeTransaction, "transaction.execute_update"),
+        (_FakeTransaction, "transaction.batch_update"),
+    ):
+        name = call.split(".")[1]
+
+        def record(
+            self: Any, sql: Any, *args: Any,
+            _call: str = call, _real: Any = getattr(owner, name), **kwargs: Any,
+        ) -> Any:
+            # The fake runs execute_sql's THEN RETURN by its own execute_update.
+            if _call != "transaction.execute_update" or "THEN RETURN" not in sql:
+                statements.append([_call, sql if isinstance(sql, str) else [entry[0] for entry in sql]])
+            return _real(self, sql, *args, **kwargs)
+
+        monkeypatch.setattr(owner, name, record)
+    transactions = len(db.transaction_tags)
+    reap_now = NOW + timedelta(seconds=301)
+
+    result = reap_expired_reservations_result(
+        db, _ParamTypes, now=reap_now, snapshot_booking_enabled=True
+    )
+
+    assert statements == [
+        entry for entry in _json("reaper_one_hold_statements.json")
+        if started or not entry[1].startswith("INSERT INTO tr_generation ")
+    ]
+    assert db.transaction_tags[transactions:] == ["tr_reap_snapshot_finalize"]
+    assert (result.count, result.released_hold_micro, result.errors) == (1, 300, 0)
+    reservation = db.reservations["reservation"]
+    assert {name: reservation[name] for name in (
+        "settled", "settled_usage_type", "actual_micro", "terminal_at",
+        "credit_reserved_micro", "key_reserved_micro",
+    )} == {
+        "settled": True, "settled_usage_type": "Credits", "actual_micro": charge, "terminal_at": reap_now,
+        "credit_reserved_micro": 300, "key_reserved_micro": 300,
+    }
+    credit = db.typed[CREDIT_BALANCE_TABLE][("workspace", 0)]
+    assert (credit["total_credits"], credit["total_usage"], credit["reserved"]) == (1_000, charge, 0)
+    key = db.typed[KEY_LIMIT_TABLE][("key", 0)]
+    assert [key[name] for name in ("usage", "day_usage", "week_usage", "month_usage")] == [charge] * 4
+    assert (key["byok_usage"], key["reserved"]) == (0, 0)
+    stored = db.gateway_authorizations[authorization.id]
+    assert (stored["settled"], stored["finalization_outcome"], stored["finalized_cost_microdollars"]) == (
+        True, outcome, charge)
+    assert stored["terminal_at"] == reap_now
+    booked = [json.loads(record["payload"]) for record in db.generation_records.values()]
+    assert [(g["total_cost_microdollars"], g["settled_from"], g["synthetic"]) for g in booked] == (
+        [(charge, "heartbeat", False)] if started else [])
+    assert (db.settle_outbox, db.analytics_outbox, db.operational_analytics_outbox) == ({}, [], [])
+
+
+def test_the_drain_counts_each_hold_once_through_a_retry_and_a_row_that_fails_part_way(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """One pass over both kinds. A transaction aborted at its commit runs again
+    and its hold is counted once; a row that fails with writes pending is
+    rolled back and counted only by the later pass that releases it."""
+    store, db = make_fake_store()
+    configure_store(store)
+    for suffix, tags in (
+        ("-monitor-failed", MONITOR_TAGS),
+        ("-customer-failed", {}),
+        ("-monitor-retried", MONITOR_TAGS),
+        ("-customer-retried", {}),
+        ("-customer", {}),
+    ):
+        _seed(database=db, suffix=suffix, tags=tags)
+    _seed_reaper_counters(db, hold=1_500)
+    real_commit, real_retention = FakeSpannerDatabase._try_commit, authorize_mod.complete_gateway_authorization_retention
+    aborted: list[str] = []
+    failed: list[str] = []
+
+    def abort_once(self: Any, transaction: Any) -> bool:
+        for write in transaction.pending_writes:
+            if write[0] == "update_reservation" and write[1].endswith("-retried") and write[1] not in aborted:
+                aborted.append(write[1])
+                return False
+        return real_commit(self, transaction)
+
+    def fail_part_way(transaction: Any, param_types: Any, authorization_id: str, **kwargs: Any) -> int:
+        if authorization_id.endswith("-failed"):
+            # The claim and the finalization are already pending.
+            assert transaction.pending_writes
+            failed.append(authorization_id)
+            raise RuntimeError("the row fails part way")
+        return real_retention(transaction, param_types, authorization_id, **kwargs)
+
+    def drained() -> tuple[int, list[str]]:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger=settle_outbox_drain.__name__):
+            reaped = settle_outbox_drain.drain_settle_outbox(10)["reaped"]
+        return reaped, [line for line in caplog.messages if line.startswith("metric=gateway_hold_released")]
+
+    customers = "metric=gateway_hold_released_expired_total value=1"
+    monitors = "metric=gateway_hold_released_expired_synthetic_total value=1"
+    monkeypatch.setattr(FakeSpannerDatabase, "_try_commit", abort_once)
+    with monkeypatch.context() as patch:
+        patch.setattr(authorize_mod, "complete_gateway_authorization_retention", fail_part_way)
+        assert drained() == (3, [customers, customers, monitors])
+    assert sorted(aborted) == ["reservation-customer-retried", "reservation-monitor-retried"]
+    assert sorted(failed) == ["gwa-stage-d-fixture-customer-failed", "gwa-stage-d-fixture-monitor-failed"]
+    assert [rid for rid, row in db.reservations.items() if not row["settled"]] == [
+        "reservation-monitor-failed", "reservation-customer-failed"]
+    assert db.typed[CREDIT_BALANCE_TABLE][("workspace", 0)]["reserved"] == 600
+
+    assert drained() == (2, [customers, monitors])
+    assert drained() == (0, [])
+    assert db.typed[CREDIT_BALANCE_TABLE][("workspace", 0)]["reserved"] == 0
 
 
 @pytest.mark.parametrize(

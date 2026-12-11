@@ -418,6 +418,111 @@ func TestTheEdgeReportPrintsTheWindowRaceFigures(t *testing.T) {
 	}
 }
 
+// TestTheEdgeReportPrintsTheStrictKeyFigures
+// (docs/design/fast-admission-e2-strict-keys.md section 6): the shadow's
+// strict map summed over the span's lines, from a line without one too (a
+// node from before the map): the limitless strict keys' comparable
+// requests and their agreements, Python's refusals of one Go would admit
+// (the gate's zero), and Python's strict-budget-busy 503s, neither.
+func TestTheEdgeReportPrintsTheStrictKeyFigures(t *testing.T) {
+	entries := []logEntry{
+		{"1", "tr-fastpath-5", `2026/10/24 12:00:00 fastpath edge decide shadow: snapshot=s1 policy=p1 agree_full=10 ` +
+			`differ=1 would_admit_python_refused=1 read_back=0 classes={"agree_full":10,"differ":1,` +
+			`"strict.python_busy":2,"would_admit_python_refused.402.key_limit_exceeded":1} fields={} rows={} ` +
+			`decide={"key.budget_strict":14} cohort={} windows={} ` +
+			`strict={"agree_full":9,"differ":1,"strict.python_busy":2,` +
+			`"would_admit_python_refused.402.key_limit_exceeded":1,"python_error.503":1}`},
+		{"2", "tr-fastpath-6", `2026/10/24 12:01:00 fastpath edge decide shadow: snapshot=s1 policy=p1 agree_full=7 ` +
+			`differ=0 would_admit_python_refused=0 read_back=0 classes={"agree_full":7} fields={} rows={} ` +
+			`decide={"key.budget_strict":7} cohort={} windows={} strict={"agree_full":7}`},
+		{"3", "tr-fastpath-6", `2026/10/24 12:02:00 fastpath edge decide shadow: snapshot=s1 policy=p1 agree_full=3 ` +
+			`differ=0 would_admit_python_refused=0 read_back=0 classes={"agree_full":3} fields={} rows={} ` +
+			`decide={"on":3} cohort={} windows={}`},
+	}
+	d, _ := edgeDeps(entries, nil)
+	var out bytes.Buffer
+	if code, err := run(context.Background(), []string{"edge", "-project", "p", "-since", "2026-10-22T13:00:00Z"},
+		&out, d); code != 0 || err != nil {
+		t.Fatalf("%d %v", code, err)
+	}
+	var r edgeReport
+	if err := json.Unmarshal(out.Bytes(), &r); err != nil {
+		t.Fatalf("%v: %s", err, out.Bytes())
+	}
+	g := r.I2
+	if g.StrictCompared != 17 || g.StrictAgreeFull != 16 || g.StrictWouldAdmit != 1 || g.StrictPythonBusy != 2 {
+		t.Errorf("the strict figures: compared %d agree %d would-admit %d busy %d: %s", g.StrictCompared,
+			g.StrictAgreeFull, g.StrictWouldAdmit, g.StrictPythonBusy, out.Bytes())
+	}
+}
+
+// TestTheEdgeReportPrintsTheSoftCapFigures
+// (docs/design/fast-admission-e2-soft-caps.md section 6): the shadow's
+// soft_cap and caps maps summed over the span's lines, from a line without
+// them too (a node from before the maps): the capped keys' comparable
+// requests and their agreements, Python's refusals of one Go would admit
+// (the gate's zero), the cap races a re-read confirmed and those none
+// settled, the requests Go would pass near the cap or for any other doubt,
+// the cap refusals it had no verdict for, and the cap checks' reads, the
+// admits whose answer from Python arrived (the gate's count, not every
+// check that admits), the near checks that met Python's cap refusal (the
+// gate's floor) and the unread.
+func TestTheEdgeReportPrintsTheSoftCapFigures(t *testing.T) {
+	entries := []logEntry{
+		{"1", "tr-fastpath-5", `2026/10/24 12:00:00 fastpath edge decide shadow: snapshot=s1 policy=p1 agree_full=10 ` +
+			`differ=1 would_admit_python_refused=1 read_back=0 classes={"agree_full":10,"differ":1,` +
+			`"would_admit_python_refused.402.key_limit_exceeded":1} fields={} rows={} ` +
+			`decide={"key.key_cap":20} cohort={} windows={} strict={} ` +
+			`soft_cap={"agree_full":9,"differ":1,"would_admit_python_refused.402.key_limit_exceeded":1,` +
+			`"python_answered_go_passed.key_cap.near":4,"passed.key_cap.near":2,` +
+			`"python_answered_go_passed.key_cap.unread":1,"passed.key_cap.rows":1,` +
+			`"cap_unchecked.402.key_limit_exceeded":1,"python_error.503":1,` +
+			`"cap_race.402.key_limit_exceeded":2,"cap_race_unconfirmed.402.key_limit_exceeded":1} ` +
+			`caps={"read.made":19,"read.none":2,"verdict.admit":11,"verdict.key_cap.near":6,` +
+			`"verdict.key_cap.unread":1,"verdict.key_cap.rows":1,"latency.le_10ms":19,"admit.answered":10,` +
+			`"near.cap_refused":2,"race.confirmed":2,"race.unconfirmed.unread":1}`},
+		{"2", "tr-fastpath-6", `2026/10/24 12:01:00 fastpath edge decide shadow: snapshot=s1 policy=p1 agree_full=7 ` +
+			`differ=0 would_admit_python_refused=0 read_back=0 classes={"agree_full":7} fields={} rows={} ` +
+			`decide={"key.key_cap":7} cohort={} windows={} strict={} soft_cap={"agree_full":7} ` +
+			`caps={"read.made":7,"verdict.admit":7,"admit.answered":7,"near.cap_refused":3}`},
+		{"3", "tr-fastpath-6", `2026/10/24 12:02:00 fastpath edge decide shadow: snapshot=s1 policy=p1 agree_full=3 ` +
+			`differ=0 would_admit_python_refused=0 read_back=0 classes={"agree_full":3} fields={} rows={} ` +
+			`decide={"on":3} cohort={} windows={} strict={"agree_full":3}`},
+	}
+	d, _ := edgeDeps(entries, nil)
+	var out bytes.Buffer
+	if code, err := run(context.Background(), []string{"edge", "-project", "p", "-since", "2026-10-22T13:00:00Z"},
+		&out, d); code != 0 || err != nil {
+		t.Fatalf("%d %v", code, err)
+	}
+	var r edgeReport
+	if err := json.Unmarshal(out.Bytes(), &r); err != nil {
+		t.Fatalf("%v: %s", err, out.Bytes())
+	}
+	g := r.I2
+	if g.SoftCapCompared != 17 || g.SoftCapAgreeFull != 16 || g.SoftCapWouldAdmit != 1 || g.SoftCapNear != 6 ||
+		g.SoftCapWouldPass != 8 || g.SoftCapUnchecked != 1 {
+		t.Errorf("the soft cap figures: compared %d agree %d would-admit %d near %d would-pass %d unchecked %d: %s",
+			g.SoftCapCompared, g.SoftCapAgreeFull, g.SoftCapWouldAdmit, g.SoftCapNear, g.SoftCapWouldPass,
+			g.SoftCapUnchecked, out.Bytes())
+	}
+	// The admits are the ones Python answered (17), not every check that
+	// admitted (18).
+	if g.SoftCapReads != 26 || g.SoftCapAdmits != 17 || g.SoftCapUnread != 1 || g.SoftCapNearPythonRefused != 5 {
+		t.Errorf("the cap checks: reads %d admits %d unread %d near refused %d: %s", g.SoftCapReads, g.SoftCapAdmits,
+			g.SoftCapUnread, g.SoftCapNearPythonRefused, out.Bytes())
+	}
+	// The races are counted apart from the would-admits.
+	if g.SoftCapRace != 2 || g.SoftCapRaceUnconfirmed != 1 {
+		t.Errorf("the cap races: %d confirmed, %d unconfirmed: %s", g.SoftCapRace, g.SoftCapRaceUnconfirmed,
+			out.Bytes())
+	}
+	// The strict keys' figures are their own map's.
+	if g.StrictCompared != 3 || g.StrictAgreeFull != 3 {
+		t.Errorf("the strict figures moved: %d %d", g.StrictCompared, g.StrictAgreeFull)
+	}
+}
+
 // TestTheEdgeReportTakesTheLargestDistinctKeys: distinct_keys is a node's
 // figure since its set began (distinct_keys_since), not a period's, so the
 // report's is the largest any line carries, never a sum over periods or
@@ -456,6 +561,40 @@ func TestTheEdgeReportTakesTheLargestDistinctKeys(t *testing.T) {
 		if _, summed := r.DecideShadow.Counts[name]; summed {
 			t.Errorf("%s was summed: %v", name, r.DecideShadow.Counts)
 		}
+	}
+	// The soft caps' floor counts keys the same way
+	// (docs/design/fast-admission-e2-soft-caps.md section 6):
+	// soft_cap_near_refused_keys is the node's figure since the same
+	// instant, so the report's is the largest of a set begun at or after
+	// the span's start, never a sum, and a larger one from an older set or
+	// a line with no start is not taken.
+	refused := func(id, node string, keys int, since string) logEntry {
+		return logEntry{id, node, `2026/10/24 12:00:00 fastpath edge decide shadow: dropped=1 evictions=0 distinct_keys=40` +
+			since + ` cache_unrefreshed=0 cache_dropped=0 cache_read_failures=0 cache_read_timeouts=0 ` +
+			`soft_cap_near_refused_keys=` + strconv.Itoa(keys)}
+	}
+	d, _ = edgeDeps([]logEntry{
+		refused("1", "tr-fastpath-5", 7, at(spanStart)), refused("2", "tr-fastpath-6", 12, at(spanStart+600)),
+		refused("3", "tr-fastpath-5", 9, at(spanStart)), refused("4", "tr-fastpath-6", 12, at(spanStart+600)),
+		refused("5", "tr-fastpath-7", 300, at(spanStart-1)), refused("6", "tr-fastpath-8", 400, ""),
+		// A line from before the figure: none to take.
+		line("7", "tr-fastpath-5", 40, at(spanStart)),
+	}, nil)
+	out.Reset()
+	if code, err := run(context.Background(), []string{"edge", "-project", "p", "-since", "2026-10-24T11:00:00Z"}, &out,
+		d); code != 0 || err != nil {
+		t.Fatalf("%d %v", code, err)
+	}
+	r = edgeReport{}
+	if err := json.Unmarshal(out.Bytes(), &r); err != nil {
+		t.Fatalf("%v: %s", err, out.Bytes())
+	}
+	if r.I2.SoftCapNearPythonRefusedKeys != 12 || r.I2.DistinctKeys != 40 || r.I2.DistinctKeysExcludedLines != 2 {
+		t.Fatalf("soft_cap_near_python_refused_keys %d (distinct_keys %d, %d lines excluded), want 12: %s",
+			r.I2.SoftCapNearPythonRefusedKeys, r.I2.DistinctKeys, r.I2.DistinctKeysExcludedLines, out.Bytes())
+	}
+	if _, summed := r.DecideShadow.Counts["soft_cap_near_refused_keys"]; summed || r.DecideShadow.Counts["dropped"] != 7 {
+		t.Errorf("soft_cap_near_refused_keys was summed, or the period's counts were not: %v", r.DecideShadow.Counts)
 	}
 	// Every set begun before the span: the bar cannot be read, and says so.
 	d, _ = edgeDeps([]logEntry{line("1", "tr-fastpath-5", 400, at(spanStart-3600))}, nil)

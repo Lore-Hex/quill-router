@@ -13,7 +13,13 @@ from tests.conformance import spanner_ddl
 from tests.conformance import spanner_schema_source as schema
 from tests.conformance.spanner_emulator import require_emulators
 from tests.conformance.spanner_schema_source import ROOT, assert_schema_matches, migration_ddl
-from tests.conformance.spanner_sql_inventory import SRC, assert_complete
+from tests.conformance.spanner_sql_inventory import (
+    EXCLUSIONS,
+    SPANNER_SQL_METHODS,
+    SRC,
+    assert_complete,
+    assert_exclusions_reviewed,
+)
 
 
 def _fixture_git(*args: str, **kwargs):
@@ -53,6 +59,91 @@ def test_new_builder_fails_in_a_copy(tmp_path):
     path = source / "storage_gcp.py"
     path.write_text(path.read_text() + '\ndef unregistered_statement():\n    return _API_KEY_AUTH_CONTEXT_SQL\n')
     with pytest.raises(AssertionError, match="builder inventory changed"):
+        assert_complete(source)
+
+
+@pytest.mark.parametrize("relative", sorted(EXCLUSIONS))
+def test_spanner_call_in_an_excluded_file_fails_in_a_copy(tmp_path, relative):
+    source = tmp_path / "src"
+    shutil.copytree(SRC, source)
+    assert_complete(source)
+    path = source / relative
+    original = path.read_text()
+    # A deliberate mutation in a copy: a Spanner call appended to an excluded
+    # file, once for every SDK method that carries SQL and once for every way
+    # of reaching it: a direct call, the method bound to another name first,
+    # the method's name as a string, and a bare function of that name.
+    templates = (
+        '\ndef _unreviewed(handle):\n    return handle.METHOD("SELECT id FROM tr_entities")\n',
+        '\ndef _unreviewed(handle):\n    run = handle.METHOD\n    return run("SELECT id FROM tr_entities")\n',
+        '\ndef _unreviewed(handle):\n    return getattr(handle, "METHOD")("SELECT id FROM tr_entities")\n',
+        '\ndef _unreviewed(handle):\n    return METHOD(handle, "SELECT id FROM tr_entities")\n',
+    )
+    for method in sorted(SPANNER_SQL_METHODS):
+        for template in templates:
+            path.write_text(original + template.replace("METHOD", method))
+            with pytest.raises(AssertionError, match=rf"dialect exclusion broken: .* names {method} "):
+                assert_exclusions_reviewed(source)
+    with pytest.raises(AssertionError, match="dialect exclusion broken"):
+        assert_complete(source)
+    path.write_text(original)
+    assert_complete(source)
+
+
+def test_exclusion_guard_names_every_sql_method_of_the_installed_spanner_sdk():
+    """A method the SDK adds that takes SQL must be added to the guarded set."""
+    import inspect
+
+    from google.cloud.spanner_v1 import batch, database, snapshot, transaction
+
+    found = set()
+    for module in (batch, database, snapshot, transaction):
+        for _, cls in inspect.getmembers(module, inspect.isclass):
+            if not cls.__module__.startswith("google.cloud.spanner_v1"):
+                continue
+            for name, member in inspect.getmembers(cls, callable):
+                if name.startswith("_"):
+                    continue
+                try:
+                    parameters = set(inspect.signature(member).parameters)
+                except (TypeError, ValueError):
+                    continue
+                if parameters & {"sql", "dml", "statements", "query"}:
+                    found.add(name)
+    assert {"execute_sql", "execute_update", "run_partitioned_query"} <= found, sorted(found)
+    assert found <= SPANNER_SQL_METHODS, f"SDK methods that take SQL and are not guarded: {sorted(found - SPANNER_SQL_METHODS)}"
+
+
+@pytest.mark.parametrize("relative", sorted(EXCLUSIONS))
+def test_spanner_import_in_an_excluded_file_fails_in_a_copy(tmp_path, relative):
+    source = tmp_path / "src"
+    shutil.copytree(SRC, source)
+    path = source / relative
+    original = path.read_text()
+    # Every spelling of an import that reaches the Google Cloud SDK.
+    for line in (
+        "from google.cloud import spanner",
+        "import google.cloud.spanner",
+        "import google.cloud.spanner_v1 as spanner_v1",
+        "from google import cloud",
+        "from google import cloud as gcloud",
+    ):
+        path.write_text(original + f"\n{line}  # noqa: F401\n")
+        with pytest.raises(AssertionError, match=r"dialect exclusion broken: .* imports google\.cloud"):
+            assert_exclusions_reviewed(source)
+    with pytest.raises(AssertionError, match=r"dialect exclusion broken: .* imports google\.cloud"):
+        assert_complete(source)
+    # An import of another google package is not a Spanner import.
+    path.write_text(original + "\nfrom google import auth  # noqa: F401\n")
+    assert_exclusions_reviewed(source)
+
+
+@pytest.mark.parametrize("relative", sorted(EXCLUSIONS))
+def test_removed_excluded_file_fails_in_a_copy(tmp_path, relative):
+    source = tmp_path / "src"
+    shutil.copytree(SRC, source)
+    (source / relative).unlink()
+    with pytest.raises(AssertionError, match="stale dialect exclusion"):
         assert_complete(source)
 
 
@@ -482,6 +573,233 @@ def test_all_gap_registrations_match_collected_items_for_every_backend(tmp_path)
     ''')
     result = subprocess.run([sys.executable, "-c", probe, str(unrelated)], cwd=ROOT, capture_output=True, text=True, timeout=60)  # noqa: S603
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_xdist_loadgroup_with_conformance_path_xfails_known_gap(tmp_path):
+    import sys
+
+    from tests.conformance.conftest import _BACKEND_KNOWN_GAPS
+
+    # Drop outer xdist state and server-backed backend settings so this runs
+    # deterministically even inside a CI `-n 4 --dist loadgroup` worker.
+    stripped = {
+        "TR_CONFORMANCE_POSTGRES_DSN",
+        "TR_POSTGRES_IAM_AUTH",
+        "TR_POSTGRES_IAM_REGION",
+        "TR_CONFORMANCE_SPANNER_PG_DSN",
+        "TR_CONFORMANCE_EMULATOR_SCHEMA",
+        "SPANNER_EMULATOR_HOST",
+        "PYTEST_ADDOPTS",
+        "PYTEST_CURRENT_TEST",
+        "TR_TESTMAP_OUT",
+    }
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in stripped and not key.startswith("PYTEST_XDIST_")
+    }
+    # Pick a test registered as a known gap on BOTH spanner-emulator (whose
+    # parameter carries an xdist_group mark, reproducing the loadgroup rewrite
+    # at collection) and spanner-fake (in-process, so its strict xfail is
+    # observable offline).
+    shared_ids = {
+        test_id.removesuffix("[backend=spanner-fake]")
+        for fixture, test_id in _BACKEND_KNOWN_GAPS["spanner-fake"]
+        if test_id.endswith("[backend=spanner-fake]")
+        and (
+            fixture,
+            test_id.removesuffix("[backend=spanner-fake]") + "[backend=spanner-emulator]",
+        ) in _BACKEND_KNOWN_GAPS["spanner-emulator"]
+    }
+    assert shared_ids, (
+        "Expected at least one gap registered for both spanner-fake and spanner-emulator"
+    )
+    base_id = min(shared_ids)
+    gap_id = f"{base_id}[backend=spanner-fake]"
+    target = f"tests/conformance/{base_id}"
+    result = subprocess.run(  # noqa: S603 - fixed interpreter and test nodeid
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-rx",
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "xdist",
+            # One worker is enough: every worker rewrites its node ids.
+            "-n",
+            "1",
+            "--dist",
+            "loadgroup",
+            f"--basetemp={tmp_path / 'basetemp'}",
+            target,
+        ],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert f"XFAIL tests/conformance/{gap_id}" in output, output
+
+
+def test_gap_test_id_uses_the_id_recorded_at_collection():
+    from types import SimpleNamespace
+
+    from tests.conformance import conftest
+
+    emulator_gaps = conftest._BACKEND_KNOWN_GAPS["spanner-emulator"]
+    assert emulator_gaps, "Expected at least one registered gap for spanner-emulator"
+    fixture, registered_id = min(emulator_gaps, key=lambda key: key[1])
+    reason = emulator_gaps[(fixture, registered_id)]
+    parent_rel_nodeid, item_name = registered_id.rsplit("::", 1)
+    assert item_name.endswith("]"), item_name
+    parent_nodeid = f"tests/conformance/{parent_rel_nodeid}"
+    originalname = item_name.split("[", 1)[0]
+    base_nodeid = f"{parent_nodeid}::{item_name}"
+    emulator_marks = [pytest.mark.xdist_group("conformance-spanner-emulator").mark]
+    extra_marks = [pytest.mark.xdist_group("extra]").mark]
+
+    def make_item(
+        nodeid,
+        recorded,
+        *,
+        name=item_name,
+        parent_id=parent_nodeid,
+        marks_list=emulator_marks,
+        params=None,
+        with_stash=True,
+    ):
+        attrs = {
+            "callspec": SimpleNamespace(
+                params={fixture: "spanner-emulator"} if params is None else params
+            ),
+            "nodeid": nodeid,
+            "originalname": originalname,
+            "add_marker": recorded.append,
+            "iter_markers": lambda marker_name=None: (
+                m for m in marks_list if marker_name is None or m.name == marker_name
+            ),
+        }
+        if parent_id is not None:
+            attrs["parent"] = SimpleNamespace(nodeid=parent_id)
+        if name is not None:
+            attrs["name"] = name
+        if with_stash:
+            attrs["stash"] = pytest.Stash()
+        item = SimpleNamespace(**attrs)
+        if with_stash:
+            # Dispatch the conftest's collection hook when present, matching pytest.
+            hook = getattr(conftest, "pytest_itemcollected", None)
+            if hook is not None:
+                hook(item)
+        return item
+
+    # a. Recorded registered id, then rewritten by xdist under --dist loadgroup.
+    rewritten_marks = []
+    rewritten = make_item(base_nodeid, rewritten_marks)
+    rewritten.nodeid = f"{base_nodeid}@conformance-spanner-emulator"
+    assert conftest.gap_test_id(rewritten) == registered_id
+    conftest.pytest_collection_modifyitems([rewritten])
+    assert len(rewritten_marks) == 1
+    assert rewritten_marks[0].name == "xfail"
+    assert rewritten_marks[0].kwargs == {"strict": True, "reason": reason}
+
+    # b. Recorded registered id, not rewritten.
+    plain_marks = []
+    plain = make_item(base_nodeid, plain_marks)
+    assert conftest.gap_test_id(plain) == registered_id
+    conftest.pytest_collection_modifyitems([plain])
+    assert len(plain_marks) == 1
+    assert plain_marks[0].name == "xfail"
+    assert plain_marks[0].kwargs == {"strict": True, "reason": reason}
+
+    # c. Collision: real parameter id ends with the xdist_group mark text (not rewritten).
+    collision_name = f"{item_name}@extra]"
+    collision_id = f"{registered_id}@extra]"
+    collision_nodeid = f"{base_nodeid}@extra]"
+    collision_marks = []
+    collision = make_item(
+        collision_nodeid,
+        collision_marks,
+        name=collision_name,
+        marks_list=extra_marks,
+    )
+    assert conftest.gap_test_id(collision) == collision_id
+    with pytest.raises(AssertionError, match="Unregistered gap variant"):
+        conftest.pytest_collection_modifyitems([collision])
+    assert not collision_marks
+
+    # d. Same collision item after xdist appends its group suffix to nodeid.
+    rewritten_collision_marks = []
+    rewritten_collision = make_item(
+        collision_nodeid,
+        rewritten_collision_marks,
+        name=collision_name,
+        marks_list=extra_marks,
+    )
+    rewritten_collision.nodeid = f"{collision_nodeid}@extra]"
+    assert conftest.gap_test_id(rewritten_collision) == collision_id
+    with pytest.raises(AssertionError, match="Unregistered gap variant") as refused_collision:
+        conftest.pytest_collection_modifyitems([rewritten_collision])
+    assert not rewritten_collision_marks
+
+    # e. Explicit unregistered nodeid whose parent/name reconstruct to the registered id.
+    extra_param_name = f"{item_name[:-1]}-mode=extra]"
+    extra_param_id = f"{parent_rel_nodeid}::{extra_param_name}"
+    extra_param_nodeid = f"{parent_nodeid}::{extra_param_name}"
+    explicit_unregistered_marks = []
+    explicit_unregistered = make_item(
+        extra_param_nodeid,
+        explicit_unregistered_marks,
+        name=item_name,
+        parent_id=parent_nodeid,
+        params={fixture: "spanner-emulator", "mode": "extra"},
+    )
+    assert f"{explicit_unregistered.parent.nodeid}::{explicit_unregistered.name}" == base_nodeid
+    assert conftest.gap_test_id(explicit_unregistered) == extra_param_id
+    with pytest.raises(AssertionError, match="Unregistered gap variant"):
+        conftest.pytest_collection_modifyitems([explicit_unregistered])
+    assert not explicit_unregistered_marks
+
+    # f. Converse: explicit registered nodeid while parent/name say something else.
+    explicit_registered_marks = []
+    explicit_registered = make_item(
+        base_nodeid,
+        explicit_registered_marks,
+        name="other_name",
+        parent_id="tests/conformance/other_module.py",
+    )
+    assert f"{explicit_registered.parent.nodeid}::{explicit_registered.name}" != base_nodeid
+    assert conftest.gap_test_id(explicit_registered) == registered_id
+    conftest.pytest_collection_modifyitems([explicit_registered])
+    assert len(explicit_registered_marks) == 1
+    assert explicit_registered_marks[0].name == "xfail"
+    assert explicit_registered_marks[0].kwargs == {"strict": True, "reason": reason}
+
+    # g. Bare double with no stash gets no suffix stripping and is refused.
+    bare_marks = []
+    bare = make_item(
+        f"{base_nodeid}@conformance-spanner-emulator",
+        bare_marks,
+        name=None,
+        parent_id=None,
+        with_stash=False,
+    )
+    assert not hasattr(bare, "stash")
+    assert conftest.gap_test_id(bare) == f"{registered_id}@conformance-spanner-emulator"
+    with pytest.raises(AssertionError, match="Unregistered gap variant"):
+        conftest.pytest_collection_modifyitems([bare])
+    assert not bare_marks
+
+    # A refusal names the id as collected, the one a registration is keyed on,
+    # not the id xdist rewrote (checked last, so every case above is reached).
+    assert f"Unregistered gap variant: {collision_nodeid}" in str(refused_collision.value)
+    assert rewritten_collision.nodeid not in str(refused_collision.value)
 
 
 @pytest.mark.parametrize("escape", ["renamed-helper", "eval", "printf-eval", "sourced-file"])

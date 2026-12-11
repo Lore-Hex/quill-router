@@ -45,6 +45,7 @@ import httpx
 
 from trusted_router.config import Settings
 from trusted_router.storage_models import SyntheticProbeSample, utcnow
+from trusted_router.synthetic.threads import map_concurrently
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +65,7 @@ HEARTBEAT_STALE_SECONDS = 11 * 60
 # name here; ``record_heartbeat`` also registers local extension names.
 BUILTIN_HEARTBEAT_TARGETS = frozenset(
     {
+        "job:auction-tick",
         "job:settle-outbox-drain",
         "job:receipt-key-collector",
         "scheduler:auto-refill-outbox",
@@ -260,33 +262,38 @@ def _heartbeat_bucket_start(bucket: int) -> str:
     )
 
 
+def write_heartbeat(name: str, *, settings: Settings) -> None:
+    """Record one liveness sample for a background job, raising on store failure."""
+    bucket = int(time.time() // HEARTBEAT_BUCKET_SECONDS)
+    with _HEARTBEAT_LOCK:
+        _REGISTERED_HEARTBEAT_TARGETS.add(name)
+        if _HEARTBEAT_MARKS.get(name) == bucket:
+            return
+        from trusted_router.storage import STORE
+
+        bucket_start = _heartbeat_bucket_start(bucket)
+        STORE.record_synthetic_probe_sample(
+            SyntheticProbeSample(
+                id=f"syn_hb_{name.replace(':', '_')}_{bucket}",
+                probe_type=HEARTBEAT_PROBE,
+                target=name,
+                target_url="",
+                monitor_region=(settings.synthetic_monitor_region or settings.primary_region),
+                status="up",
+                created_at=bucket_start,
+            )
+        )
+        # Publish the read-your-write mark only after the store accepted
+        # the sample. The lock also collapses concurrent gateway calls
+        # into one heartbeat row for this five-minute bucket.
+        _HEARTBEAT_MARKS[name] = bucket
+
+
 def record_heartbeat(name: str, *, settings: Settings) -> None:
     """Record one liveness sample for a background job. Never raises: a
     heartbeat that can kill its own loop would be worse than no heartbeat."""
     try:
-        bucket = int(time.time() // HEARTBEAT_BUCKET_SECONDS)
-        with _HEARTBEAT_LOCK:
-            _REGISTERED_HEARTBEAT_TARGETS.add(name)
-            if _HEARTBEAT_MARKS.get(name) == bucket:
-                return
-            from trusted_router.storage import STORE
-
-            bucket_start = _heartbeat_bucket_start(bucket)
-            STORE.record_synthetic_probe_sample(
-                SyntheticProbeSample(
-                    id=f"syn_hb_{name.replace(':', '_')}_{bucket}",
-                    probe_type=HEARTBEAT_PROBE,
-                    target=name,
-                    target_url="",
-                    monitor_region=(settings.synthetic_monitor_region or settings.primary_region),
-                    status="up",
-                    created_at=bucket_start,
-                )
-            )
-            # Publish the read-your-write mark only after the store accepted
-            # the sample. The lock also collapses concurrent gateway calls
-            # into one heartbeat row for this five-minute bucket.
-            _HEARTBEAT_MARKS[name] = bucket
+        write_heartbeat(name, settings=settings)
     except Exception:  # noqa: BLE001 - liveness reporting must not break the job
         logger.exception("heartbeat record failed for %s", name)
 
@@ -318,12 +325,20 @@ def _heartbeat_rows() -> list[dict[str, Any]]:
     with _HEARTBEAT_LOCK:
         targets = BUILTIN_HEARTBEAT_TARGETS | _REGISTERED_HEARTBEAT_TARGETS
         local_marks = dict(_HEARTBEAT_MARKS)
-    for name in sorted(targets):
-        samples = STORE.synthetic_probe_samples(
+    # One small read per target, all at once: a slow analytics answer costs
+    # this table one read, not one read per scheduler.
+    names = sorted(targets)
+    reads = map_concurrently(
+        lambda name: STORE.synthetic_probe_samples(
             target=name,
             probe_type=HEARTBEAT_PROBE,
             limit=1,
-        )
+        ),
+        names,
+        thread_name_prefix="heartbeat-read",
+    )
+    for name, read in zip(names, reads, strict=True):
+        samples = read.result()
         if samples:
             latest[name] = samples[0].created_at
     for name, bucket in local_marks.items():

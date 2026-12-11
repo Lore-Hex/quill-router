@@ -42,6 +42,9 @@ source "${SCRIPT_DIR}/_cloud_run_revision_probe.sh"
 # script.
 # shellcheck source=scripts/deploy/fastpath_lists.sh
 source "${SCRIPT_DIR}/fastpath_lists.sh"
+# Pool (token auction) opt-in mode, Cloud SQL lookup, and workspace allow-list.
+# shellcheck source=scripts/deploy/pool_settings.sh
+source "${SCRIPT_DIR}/pool_settings.sh"
 
 # Every deploy leaves the service at this ingress in each region it touches:
 # the deploy call below carries it. Ingress is a setting of the service, not
@@ -58,6 +61,23 @@ case "$TR_CLOUD_RUN_INGRESS" in
     exit 1
     ;;
 esac
+
+# Pool (the token auction) is switched by TR_POOL_DEPLOY alone, read afresh on
+# every release and never inherited from the serving revision. Unset or 0 is
+# the release as it was before Pool: no Pool setting and no cloud call from
+# here. Otherwise the allow-list and the exchange database's address and
+# certificate authority are resolved now, before the deploy mutex and before
+# any cloud mutation, so a value that cannot be used stops the release with
+# nothing changed.
+if ! POOL_DEPLOY_MODE="$(pool_deploy_mode)"; then
+  exit 1
+fi
+if [ "$POOL_DEPLOY_MODE" != "off" ]; then
+  pool_disable_gcloud_http_logging
+  pool_resolve_allow_list "$POOL_DEPLOY_MODE" || exit 1
+  pool_resolve_selling_list || exit 1
+  pool_resolve_database || exit 1
+fi
 
 WARM_PROBE_TAG="staged-probe"
 WARM_PROBE_REGIONS=()
@@ -134,6 +154,7 @@ SECRET_ENVS=(
 REMOVE_SECRET_ENVS=(
   "TR_GOOGLE_ADS_CONVERSION_FEED_PASSWORD"
   "TR_OPS_CHAT_WEBHOOK_SECRET"
+  "TR_LIGHTNING_FUNDING_TOKEN"
 )
 
 # E2 routing snapshot publication, dark (docs/design/routing-snapshot-v1.md,
@@ -237,6 +258,12 @@ add_secret_env_if_exists "TR_VERIFF_API_KEY" "trustedrouter-veriff-api-key"
 add_secret_env_if_exists \
   "TR_VERIFF_SHARED_SECRET_KEY" \
   "trustedrouter-veriff-shared-secret-key"
+# Cloudflare Turnstile secret for the wallet email-verification human check.
+# Bound through the optional helper, so a deploy never fails on it; read
+# through the runtime account's project-level secret accessor role. Needed
+# while TR_TURNSTILE_MODE below is enforce: without it the service refuses
+# to start, so the deploy's readiness gate catches a missing secret.
+add_secret_env_if_exists "TR_TURNSTILE_SECRET_KEY" "trustedrouter-turnstile-secret"
 add_secret_env_if_exists "TR_TWILIO_ACCOUNT_SID" "trustedrouter-twilio-account-sid"
 add_secret_env_if_exists "TR_TWILIO_API_KEY_SID" "trustedrouter-twilio-api-key-sid"
 add_secret_env_if_exists "TR_TWILIO_API_KEY_SECRET" "trustedrouter-twilio-api-key-secret"
@@ -487,11 +514,22 @@ if [ "${TR_TRUST_JOBS_DEPLOY}" = "1" ]; then
   require_trust_stripe_account_id
 fi
 
+# Preserve a live registration brake. Only the GCP issuer opts into new
+# wallet accounts; a previously explicit false must survive later releases.
+NEW_SIGNUPS_ENABLED="$(read_primary_revision_env TR_NEW_SIGNUPS_ENABLED true)"
+WALLET_SIGNUP_ENABLED="$(read_primary_revision_env TR_WALLET_SIGNUP_ENABLED true)"
+for gate in "$NEW_SIGNUPS_ENABLED" "$WALLET_SIGNUP_ENABLED"; do
+  case "$gate" in true|false) ;; *) echo "Invalid registration gate" >&2; exit 1 ;; esac
+done
+
 ENV_VARS=(
   "TR_RESALE_ENABLED=false"
   "TR_RESALE_FEE_BPS=500"
   "TR_RESERVED_TOKENS_CHECKOUT_ENABLED=true"
+  "TR_JUICE_DESIGNS_ENABLED=1"
   "TR_RESERVED_TOKENS_MAX_LOTS_PER_CHECKOUT=100"
+  # The approved customer discount: must equal APPROVED_DISCOUNT_BPS in
+  # src/trusted_router/services/reserved_tokens.py (tests hold them equal).
   "TR_RESERVED_TOKENS_DISCOUNT_BPS=1000"
   "TR_RESERVED_TOKENS_EXCHANGE_FEE_BPS=10"
   # PR3 binary deploys OFF. Migration and reviewed cohort evidence precede enable.
@@ -501,6 +539,10 @@ ENV_VARS=(
   'TR_SPECULATION_SHADOW_IMAGES=[]'
   "TR_ENVIRONMENT=production"
   "TR_SERVICE_SURFACE=combined"
+  "TR_NEW_SIGNUPS_ENABLED=${NEW_SIGNUPS_ENABLED}"
+  "TR_WALLET_SIGNUP_ENABLED=${WALLET_SIGNUP_ENABLED}"
+  "TR_WORKSPACE_ORIGIN_PEER_CHECKS_ENABLED=true"
+  "TR_WORKSPACE_ORIGIN_CONTROLS_ENABLED=true"
   "TR_OPERATOR_IDENTITIES=${TR_OPERATOR_IDENTITIES:-joseph@jperla.com}"
   "TR_ALLOW_DEPLOYED_COMBINED_SURFACE=${ALLOW_DEPLOYED_COMBINED_SURFACE}"
   # The legacy backend does not yet receive a trusted, edge-overwritten client
@@ -509,6 +551,15 @@ ENV_VARS=(
   # split service's edge identity and independent capacity policy.
   "TR_RATE_LIMIT_ENABLED=false"
   "TR_SETTLE_PER_KEY_INFLIGHT_LIMIT=16"
+  # One workspace's synchronous authorizes, settles and refunds on its single
+  # credit row take turns inside each process, settles first, instead of
+  # piling up in Spanner and aborting each other (docs/spanner-reliability.md,
+  # "One workspace on one credit row"). It delays when a transaction starts,
+  # by at most a quarter of the deadline the transaction already has and
+  # inside it, and nothing else. A literal, so no revision inherits it; 0 is
+  # the way back.
+  "TR_WORKSPACE_BILLING_GATE_WIDTH=1"
+  "TR_GATEWAY_AUTHORIZE_RESERVE_BACKPRESSURE=true"
   "TR_RELEASE=${RELEASE_ID}"
   "TR_SOURCE_REVISION=${SOURCE_REVISION}"
   # Request-based Cloud Run CPU can pause background coroutines. The scheduled
@@ -519,13 +570,16 @@ ENV_VARS=(
   "TR_TRUSTED_DOMAIN=trustedrouter.com"
   "TR_TRUSTED_DOMAIN_ALIASES=allyrouter.com,uptimerouter.com"
   "TR_STORAGE_BACKEND=${STORAGE_BACKEND}"
-  # Base signup allowance when rewards do not apply. Enrolled accounts receive
-  # $0.15 plus fixed rewards, at most $0.30 total. Wallet-only accounts stay at $0.
-  "TR_SIGNUP_TRIAL_CREDIT_MICRODOLLARS=300000"
+  # The signup credit and the Stripe/PayPal fee uplift are not set here: every
+  # cloud and surface runs the Settings defaults in src/trusted_router/config.py
+  # (signup_trial_credit_microdollars, from money.py's
+  # DEFAULT_SIGNUP_CREDIT_MICRODOLLARS, and
+  # stripe_paypal_fee_multiplier_basis_points). Change a money value there, once.
   # Primary issuer campaign is enabled; disable through a code rollout if needed.
   "TR_SOCIAL_REWARDS_ENABLED=true"
   "TR_SOCIAL_REWARDS_PLANE_ID=gcp-primary"
   "TR_SOCIAL_REWARDS_ISSUER_ID=gcp-primary"
+  "TR_SOCIAL_REWARDS_YOUTUBE_URL=https://www.youtube.com/@NYTokenExchange"
   "TR_GCP_PROJECT_ID=${PROJECT_ID}"
   # Owner notifications. The identifiers here are not secrets — the numbers are
   # public and the ids name resources, not authorise them — so they live in
@@ -558,6 +612,14 @@ ENV_VARS=(
   # holds still settle, because settle does not read this flag.
   "TR_USER_MODELS_DISPATCH_ENABLED=false"
   "TR_VERIFF_BASE_URL=https://stationapi.veriff.com"
+  # Turnstile human check on wallet email-verification requests. The widget
+  # (managed mode) and its secret, trustedrouter-turnstile-secret, exist; the
+  # site key is public. Enforced: scripted wallet accounts were using the
+  # code-request routes to probe which disposable domains receive mail.
+  # Setting this back to off removes the widget and the check.
+  # Enforce without both keys refuses to start.
+  "TR_TURNSTILE_MODE=enforce"
+  "TR_TURNSTILE_SITE_KEY=0x4AAAAAAGdYmybjI4WSNJeh"
   "TR_TELNYX_FROM_NUMBER=+17869471547"
   "TR_TELNYX_TEXML_ACCOUNT_ID=1eea716a-02e0-4d4f-96fa-36d1f556edca"
   "TR_TELNYX_TEXML_APPLICATION_ID=3026758434193146987"
@@ -592,8 +654,16 @@ ENV_VARS=(
   "TR_GITHUB_OAUTH_REDIRECT_URL=https://trustedrouter.com/github_oauth_callback"
   "TR_SIWE_DOMAIN=trustedrouter.com"
   "TR_AWS_REGION=us-east-1" # SES region only; hosted compute is GCP-only.
-  "TR_SES_FROM_EMAIL=noreply@trustedrouter.com"
+  # Each sender profile sends from its own authenticated subdomain
+  # (infra/ses_auth.tf, infra/ses_notices.tf), never the bare domain. Account
+  # and form mail carries a Reply-To of TR_SUPPORT_EMAIL; verification codes
+  # and address-in-use notices send from auth, apart from everything else.
+  "TR_SES_FROM_EMAIL=hello@account.trustedrouter.com"
   "TR_SES_FROM_NAME=TrustedRouter"
+  "TR_SES_CONFIGURATION_SET=trustedrouter-account"
+  "TR_SES_AUTH_FROM_EMAIL=verify@auth.trustedrouter.com"
+  "TR_SES_AUTH_FROM_NAME=TrustedRouter"
+  "TR_SES_AUTH_CONFIGURATION_SET=trustedrouter-auth"
   "TR_SES_ALERT_FROM_EMAIL=alerts@alerts.trustedrouter.com"
   "TR_SES_ALERT_FROM_NAME=TrustedRouter Alerts"
   "TR_SES_ALERT_CONFIGURATION_SET=trustedrouter-alerts"
@@ -625,10 +695,8 @@ ENV_VARS=(
   "TR_ROUTABLE_ENABLED=false"
   "TR_ROUTABLE_API_BASE_URL=https://api.routable.com"
   "TR_CHECKOUT_CARD_FEE_MINIMUM_CENTS=80"
-  "TR_STRIPE_PAYPAL_FEE_MULTIPLIER_BASIS_POINTS=15000"
   # /trustedos partner-inquiry form leads. Plain env (an address, not a
-  # secret); without it the handler falls back to TR_SES_FROM_EMAIL, which
-  # is send-only and effectively a black hole.
+  # secret); without it the handler falls back to the enterprise inbox.
   "TR_PARTNER_INQUIRY_EMAIL=joseph@jperla.com"
   # Axiom log shipping. Token comes from Secret Manager via the
   # add_secret_env_if_exists block above; dataset name is plain config.
@@ -640,7 +708,7 @@ ENV_VARS=(
   # inline finalize, and /internal/gateway/settle-outbox/drain recovers any
   # that were lost so the reaper never free-releases a completed request.
   # DDL applied 2026-07-04 (migrate_typed_counters.sh); reaper guard armed.
-  # Flipped 2026-07-04 with Joseph's authorization. Remove to revert — the
+  # Flipped 2026-07-04 with the operator's authorization. Remove to revert: the
   # flag-off settle path is byte-identical.
   "TR_SETTLE_OUTBOX_ENABLED=true"
   # A contended one-commit settle defers to the drain instead of finalizing
@@ -743,15 +811,47 @@ ENV_VARS=(
   # the fast path's leases does not is answered 503 with Retry-After, not
   # 402. A literal, so no revision inherits it; false is the way back. On
   # since 2026-11-13, before the enabler admits balances near the floor
-  # (section 8.2: Joseph's $30 join balance), so a hold that meets a lease
+  # (section 8.2: the operator's $30 join balance), so a hold that meets a lease
   # holding the rest is retried, never refused.
   "TR_FASTPATH_LEASE_HEADROOM_503=true"
+  # The fast path nodes' floor, in microdollars, for the 503 above: the
+  # value of fastpath_floor in infra/fastpath.tf, and
+  # tests/test_fastpath_lease_headroom_floor.py holds the two equal, so a
+  # change of the nodes' floor changes this line with it. The 503 is
+  # answered only for a workspace whose headroom, counting what its leases
+  # hold, is at least this. Under it a node tops no lease up, a lease gives
+  # back what it holds only when it closes, and the workspace can spend the
+  # rest first, so a retry cannot help: the answer is the
+  # insufficient-credits 402, as before the 503 existed. On 2026-11-21,
+  # the day after the floor went from $20 to $2, a workspace within cents
+  # of empty was answered the 503 for three minutes, until it bought
+  # credit. Only which refusal is returned changes, never whether a
+  # request is refused, so a node still on another floor is safe. A
+  # literal, so no revision inherits it; 0 is the way back (every such
+  # refusal the 503 again).
+  "TR_FASTPATH_LEASE_HEADROOM_503_FLOOR_MICRO=2000000"
   # Which keys with spend windows the pilot covers, here and on the edge
   # through the edge policy (docs/design/fast-admission-e2-key-windows.md
-  # section 5): off, alert, enforce. Off until Go reads the policy member and
-  # section 8.3's gate passes for the mode. A literal, so no revision
+  # section 5): off, alert, enforce. Enforce since 2026-11-28, on the operator's
+  # decision to take section 8.3's gate before its count (section 8.3
+  # records it). A literal, so no revision inherits it; off is the way
+  # back.
+  "TR_FASTPATH_PILOT_KEY_WINDOWS=enforce"
+  # Whether the Go edge decides a budget_strict key with no limit
+  # (docs/design/fast-admission-e2-strict-keys.md section 5): off, shadow,
+  # enforce. Shadow from 2026-11-28; enforce since 2026-11-30, after the
+  # product rule (#2902) deployed, on the operator's decision to take section
+  # 6's gate before its count (section 6 records it). A literal, so no revision
   # inherits it; off is the way back.
-  "TR_FASTPATH_PILOT_KEY_WINDOWS=off"
+  "TR_FASTPATH_PILOT_STRICT_KEYS=enforce"
+  # Whether the Go edge answers a key with a lifetime cap that is not
+  # budget_strict while it is far from the cap
+  # (docs/design/fast-admission-e2-soft-caps.md section 5): off, shadow,
+  # enforce. Shadow from 2026-12-04, once every node ran an edge release
+  # that reads the member (98a89d9e, each node's running binary checked
+  # against the pin); enforce waits for section 6's gate. A literal, so no
+  # revision inherits it; off is the way back.
+  "TR_FASTPATH_PILOT_SOFT_CAPS=shadow"
   # Streams on the lease (docs/design/fast-admission-streams.md section
   # 5.4): the pilot's switch, which moves only once increment 2b is pinned on
   # every owner and front door (docs/runbooks/fastpath-streams.md), and the
@@ -764,6 +864,24 @@ ENV_VARS=(
   # on the decide shadow, all agree_full), both nodes on b2d12a046
   # (increments 5 and 6, #2242).
   "TR_FASTPATH_PILOT_STREAMS=true"
+  # "off" until every fast-path node runs a release that reads the members;
+  # then "shadow" until the shadow shows agreement; then "on".
+  # 2026-11-20 (the operator): "shadow". Both nodes run 5e3ebc8b7 since 23:40Z
+  # (pinned by #2810), which reads the members. The policy now carries
+  # async_settle.decide_route, so a node composes a hosted decide
+  # authorize, async-v1 shape included, for the shadow to compare, and
+  # still passes it to Python (hosted_decide.off).
+  # A chat model on route decide that asks for async-v1 is answered with
+  # the additions Python gives, where the edge answered false-only.
+  # Way back: "off".
+  # 2026-11-21 (the operator): "on". The policy also carries
+  # fastpath_edge_hosted_decide, so a node answers a hosted decide
+  # authorize itself, with Python's rows, hold and answer, and with the
+  # async-v1 additions when the call asks for them. Every other gate at the
+  # edge still applies, and anything outside the exact hosted shape (another
+  # spelling of the model, another route, a models list) still passes to
+  # Python. Way back: "shadow" (compose and pass) or "off".
+  "TR_FASTPATH_EDGE_HOSTED_DECIDE=on"
   "TR_FASTPATH_EDGE_STREAMS=true"
   # A stream's ceiling beside its hold (docs/design/fast-admission-streams.md
   # section 12.4, PR 4): a stream whose reservation is below its estimate is
@@ -843,9 +961,9 @@ ENV_VARS=(
   "TR_ASYNC_SETTLE_PROTECTION=true"
   # 2026-11-02: read ahead; preserve synchronous admission freshness limits.
   "TR_ASYNC_SETTLE_ADMISSION_REFRESH_ENABLED=true"
-  # 2026-11-03: accept async handoffs in memory; a crash may lose queued settles (Joseph)
+  # 2026-11-03: accept async handoffs in memory; a crash may lose queued settles (the operator)
   "TR_ASYNC_SETTLE_HANDOFF_MODE=memory"
-  # 2026-11-10: every workspace (Joseph; docs/design/fast-admission-widening.md
+  # 2026-11-10: every workspace (the operator; docs/design/fast-admission-widening.md
   # section 9.1). The async pilot set is empty, which in all mode admits each
   # workspace but the reserved list below. The pilot cap stays per workspace.
   # The way back is this one pin: name the R3 pilot set again (the operator
@@ -879,7 +997,7 @@ ENV_VARS=(
   # edge_tickets member only with this set, and a node release before
   # d23591a1f refuses a policy carrying it, so this is set only once every
   # node runs that release or a later one (infra/fastpath.tf). The operator
-  # workspace from 2026-11-13; every workspace from 2026-11-14 (Joseph): "*"
+  # workspace from 2026-11-13; every workspace from 2026-11-14 (the operator): "*"
   # covers each workspace async admission takes, so the reserved list above
   # keeps the edge's own answers without a ticket. A ticket that is late or
   # fails is not spliced, and the enclave settles that request synchronously.
@@ -897,6 +1015,14 @@ ENV_VARS=(
   # sync_required("unsupported_cohort") before opening a transaction. Add a
   # region only with measured handoff percentiles.
   "TR_ASYNC_SETTLE_ACCEPT_REGIONS=us-central1,us-east4"
+  # 2026-11-20 (the operator): hosted typed-decision calls negotiate async
+  # settlement as chat does. On only now that every region runs a release
+  # with decide async support: an older release answers 400 to a decide
+  # envelope, and the enclave does not fall back from that answer. The way
+  # back is this one pin, set to false: accepted rows keep draining and the
+  # snapshot-sync retry keeps its frozen price (docs/runbook.md, "Decide
+  # async settlement").
+  "TR_ASYNC_SETTLE_DECIDE_ROUTE=true"
   # Purpose signer, design runbook step 2 and the 2026-10-09 decisions: the key
   # file is the Secret Manager mount declared in SECRET_ENVS, pinned as a literal
   # so no revision inherits a path. kid/issuer/audience are the public identity
@@ -908,7 +1034,7 @@ ENV_VARS=(
   "TR_ASYNC_SETTLE_TICKET_ISSUER=https://api.trustedrouter.com"
   "TR_ASYNC_SETTLE_TICKET_AUDIENCE=router-settlement"
   "TR_ASYNC_SETTLE_AUTHORITY_EPOCH=1"
-  "TR_ASYNC_SETTLE_NEGOTIATION_REGIONS=us-central1,us-west1,us-east4"
+  "TR_ASYNC_SETTLE_NEGOTIATION_REGIONS=us-central1,us-west1,us-east4,europe-west4"
   # Gate at authorize: 500 ms handoff budget; central p50/p99 64/103 ms,
   # east p50/p90/p99 257/308/487 ms. Europe: 139 unknown, 93 rejected,
   # 126 settle 503s tripping the deploy billing gate. West settles via central.
@@ -917,6 +1043,18 @@ ENV_VARS=(
   # us-central1 (terminal route, #2293), and the memory handoff (#2296)
   # answers before any Spanner work (router p50/p99 7/11 ms). us-east4 joins
   # first; Europe follows after an hour of measured us-east4 handoffs.
+  # 2026-11-21 (the operator): Europe joins. us-east4 has negotiated since
+  # 2026-11-04 with its settles accepted in us-central1. A europe-west4
+  # enclave's handoff is one round trip to us-central1 in place of the
+  # synchronous settle it makes there today. europe-west4's own router is
+  # not in TR_ASYNC_SETTLE_ACCEPT_REGIONS above, so this value holds only
+  # while the terminal route sends every settle to us-central1: before that
+  # route is turned off, europe-west4 leaves this list and its tickets run
+  # out (docs/runbooks/control-terminals-us-central1.md gives the order;
+  # tests/test_async_settle_negotiation_regions.py fails with the route off
+  # and europe-west4 still here). The way back is this one pin without
+  # europe-west4: tickets already issued keep settling, and new Europe
+  # authorizations get the synchronous answer.
   # E2 routing snapshot publication: the literals of the key block above.
   "TR_ROUTING_SNAPSHOT_PUBLISH_ENABLED=${ROUTING_SNAPSHOT_PUBLISH_ENABLED}"
   "TR_ROUTING_SNAPSHOT_PRIVATE_KEY_FILE=${ROUTING_SNAPSHOT_KEY_FILE}"
@@ -945,6 +1083,33 @@ ENV_VARS=(
   # (--no-cpu-throttling); a throttled idle instance would see no ticks.
   "TR_LOOP_STALL_EXIT_SECONDS=30"
 )
+if [ "$POOL_DEPLOY_MODE" != "off" ]; then
+  if [ "$POOL_DEPLOY_MODE" = "live" ]; then
+    POOL_AUCTION_ENABLED="true"
+  else
+    POOL_AUCTION_ENABLED="false"
+  fi
+  ENV_VARS+=(
+    "TR_AUCTION_ENABLED=${POOL_AUCTION_ENABLED}"
+    "TR_AUCTION_DATABASE_URL=${POOL_DATABASE_URL}"
+    "TR_AUCTION_DATABASE_AUTH=gcp-iam"
+    "TR_AUCTION_DATABASE_CA_PEM=${POOL_DATABASE_CA_PEM}"
+  )
+  if [ -n "$POOL_SELLING_PROVIDERS" ]; then
+    ENV_VARS+=("TR_AUCTION_SELLING_PROVIDERS=${POOL_SELLING_PROVIDERS}")
+  fi
+  if [ -n "$POOL_ALLOWED_WORKSPACES" ]; then
+    ENV_VARS+=("TR_AUCTION_ALLOWED_WORKSPACES=${POOL_ALLOWED_WORKSPACES}")
+  fi
+  if [ "$POOL_DEPLOY_MODE" = "dark" ]; then
+    log "Pool deploy: dark (settings passed, Pool closed)"
+  elif [ -n "$POOL_ALLOWED_WORKSPACES" ]; then
+    log "Pool deploy: live for ${POOL_ALLOWED_SUMMARY}"
+  else
+    log "Pool deploy: live for EVERY workspace"
+  fi
+  log "Pool deploy: selling on for ${POOL_SELLING_SUMMARY}"
+fi
 SET_ENV_VARS="$(IFS='|'; echo "^|^${ENV_VARS[*]}")"
 
 prune_failed_revisions() {
@@ -1200,7 +1365,15 @@ for idx in "${!TARGETS[@]}"; do
   if ! wait "$pid"; then
     deploy_failed=1
     log "deploy log for failed region ${fanout_region}:"
-    tail -20 "${REGION_LOGS[$idx]}" >&2 || true
+    if [ "$POOL_DEPLOY_MODE" = "off" ]; then
+      tail -20 "${REGION_LOGS[$idx]}" >&2 || true
+    else
+      # This deploy carried Pool's database settings, and gcloud's error
+      # text can repeat an argument: replace them in the whole log before
+      # its last lines are shown.
+      { pool_redact_text "$(cat "${REGION_LOGS[$idx]}" 2>/dev/null || true)" "$SET_ENV_VARS"; echo; } |
+        tail -20 >&2 || true
+    fi
   fi
 done
 

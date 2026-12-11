@@ -18,6 +18,7 @@ from scripts.pricing.base import (
     ProviderPricingResult,
     validate,
 )
+from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.model_ids import remember_upstream_id
 
@@ -144,7 +145,7 @@ def fetch() -> ProviderPricingResult:
         transport=transport,
         headers={"User-Agent": PROVIDER_FETCH_UA},
     ) as client:
-        models_response = client.get(
+        models_response = catalog_get(client,
             URL,
             headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
         )

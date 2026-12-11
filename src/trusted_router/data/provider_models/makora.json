@@ -3,9 +3,9 @@
   "provider": "makora",
   "source": "https://inference.makora.com/v1/models",
   "pricing_source": "https://inference.makora.com/v1/models",
-  "generated_at": "2026-11-05T11:29:32Z",
+  "generated_at": "2026-12-10T23:00:15Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 22,
+  "model_count": 26,
   "models": [
     {
       "id": "deepseek/deepseek-v4-flash",
@@ -98,12 +98,12 @@
       "id": "google/gemma-4-26b-a4b-it",
       "upstream_id": "google/gemma-4-26B-A4B",
       "display_name": "google/gemma-4-26B-A4B",
-      "context_length": 256000,
+      "context_length": 262144,
       "endpoints": [
         "chat/completions"
       ],
-      "input_token_price_per_m": 80000,
-      "output_token_price_per_m": 100000,
+      "input_token_price_per_m": 90000,
+      "output_token_price_per_m": 270000,
       "input_modalities": [
         "text",
         "image",
@@ -134,7 +134,7 @@
         "reasoning",
         "json_mode"
       ],
-      "cached_input_token_price_per_m": 46000,
+      "cached_input_token_price_per_m": 49000,
       "routable": false,
       "routable_reason": "provider-billing-unavailable"
     },
@@ -483,9 +483,9 @@
         "seed",
         "max_tokens"
       ],
-      "input_token_price_per_m": 360000,
-      "output_token_price_per_m": 12000000,
-      "cached_input_token_price_per_m": 160000
+      "input_token_price_per_m": 1000000,
+      "output_token_price_per_m": 15000000,
+      "cached_input_token_price_per_m": 300000
     },
     {
       "id": "z-ai/glm-5.3-flash",
@@ -524,8 +524,8 @@
         "presence_penalty"
       ],
       "input_token_price_per_m": 140000,
-      "output_token_price_per_m": 240000,
-      "cached_input_token_price_per_m": 30000,
+      "output_token_price_per_m": 290000,
+      "cached_input_token_price_per_m": 24000,
       "routable": true,
       "max_output_tokens": 131072
     },
@@ -565,9 +565,9 @@
         "max_tokens",
         "seed"
       ],
-      "input_token_price_per_m": 180000,
-      "output_token_price_per_m": 3000000,
-      "cached_input_token_price_per_m": 125000
+      "input_token_price_per_m": 1000000,
+      "output_token_price_per_m": 1800000,
+      "cached_input_token_price_per_m": 260000
     },
     {
       "id": "qwen/qwen3.8-flash-next",
@@ -692,7 +692,7 @@
         "max_tokens"
       ],
       "input_token_price_per_m": 140000,
-      "output_token_price_per_m": 280000,
+      "output_token_price_per_m": 270000,
       "cached_input_token_price_per_m": 3000
     },
     {
@@ -776,7 +776,10 @@
         "repetition_penalty",
         "stop",
         "max_tokens"
-      ]
+      ],
+      "routable": false,
+      "routable_reason": "provider-model-not-found",
+      "missing_since": "2026-11-28"
     },
     {
       "display_name": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
@@ -799,10 +802,10 @@
       "max_output_tokens": 943718,
       "features": [
         "tools",
-        "logprobs",
         "json_mode",
         "reasoning",
-        "structured_outputs"
+        "structured_outputs",
+        "logprobs"
       ],
       "supported_parameters": [
         "temperature",
@@ -812,7 +815,7 @@
         "stop"
       ],
       "input_token_price_per_m": 150000,
-      "output_token_price_per_m": 1200000,
+      "output_token_price_per_m": 800000,
       "cached_input_token_price_per_m": 6000,
       "routable": true
     },
@@ -834,7 +837,8 @@
       "context_length": 16384,
       "input_token_price_per_m": 18000,
       "output_token_price_per_m": 0,
-      "cached_input_token_price_per_m": 0
+      "cached_input_token_price_per_m": 0,
+      "missing_since": "2026-11-28"
     },
     {
       "display_name": "perplexity-ai/pplx-decider-v1.2",
@@ -854,7 +858,179 @@
       "context_length": 262144,
       "input_token_price_per_m": 20000,
       "output_token_price_per_m": 0,
-      "cached_input_token_price_per_m": 0
+      "cached_input_token_price_per_m": 0,
+      "missing_since": "2026-11-28"
+    },
+    {
+      "display_name": "moonshotai/Kimi-K3.1-Pro",
+      "title": "moonshotai/Kimi-K3.1-Pro",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "moonshotai/kimi-k3.1-pro",
+      "upstream_id": "moonshotai/Kimi-K3.1-Pro",
+      "context_length": 1048576,
+      "features": [
+        "tools",
+        "json_mode",
+        "structured_outputs",
+        "logprobs",
+        "reasoning"
+      ],
+      "supported_parameters": [
+        "temperature",
+        "top_p",
+        "top_k",
+        "frequency_penalty",
+        "presence_penalty",
+        "repetition_penalty",
+        "stop",
+        "seed",
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 2000000,
+      "output_token_price_per_m": 9490000,
+      "cached_input_token_price_per_m": 200000
+    },
+    {
+      "display_name": "Qwen/Qwen4-35B-A3B",
+      "title": "Qwen/Qwen4-35B-A3B",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen4-35b-a3b",
+      "upstream_id": "Qwen/Qwen4-35B-A3B",
+      "context_length": 1048576,
+      "max_output_tokens": 262144,
+      "features": [
+        "tools",
+        "json_mode",
+        "structured_outputs",
+        "logprobs",
+        "reasoning"
+      ],
+      "supported_parameters": [
+        "temperature",
+        "top_p",
+        "top_k",
+        "min_p",
+        "frequency_penalty",
+        "repetition_penalty",
+        "stop",
+        "seed",
+        "max_tokens",
+        "logit_bias",
+        "presence_penalty"
+      ],
+      "input_token_price_per_m": 60000,
+      "output_token_price_per_m": 350000,
+      "cached_input_token_price_per_m": 3000
+    },
+    {
+      "display_name": "google/gemma-4-31B-it",
+      "title": "google/gemma-4-31B-it",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "google/gemma-4-31b-it",
+      "upstream_id": "google/gemma-4-31B-it",
+      "context_length": 262144,
+      "max_output_tokens": 128000,
+      "features": [
+        "tools",
+        "json_mode",
+        "structured_outputs",
+        "reasoning",
+        "logprobs"
+      ],
+      "supported_parameters": [
+        "temperature",
+        "top_p",
+        "top_k",
+        "min_p",
+        "frequency_penalty",
+        "presence_penalty",
+        "repetition_penalty",
+        "stop",
+        "seed",
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 120000,
+      "output_token_price_per_m": 340000,
+      "cached_input_token_price_per_m": 75000
+    },
+    {
+      "display_name": "inclusionAI/Ling-3.2-flash",
+      "title": "inclusionAI/Ling-3.2-flash",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "inclusionai/ling-3.2-flash",
+      "upstream_id": "inclusionAI/Ling-3.2-flash",
+      "context_length": 1048576,
+      "max_output_tokens": 262144,
+      "features": [
+        "tools",
+        "json_mode",
+        "structured_outputs",
+        "logprobs",
+        "reasoning"
+      ],
+      "supported_parameters": [
+        "temperature",
+        "top_p",
+        "top_k",
+        "min_p",
+        "frequency_penalty",
+        "presence_penalty",
+        "repetition_penalty",
+        "stop",
+        "seed",
+        "max_tokens",
+        "logit_bias"
+      ],
+      "input_token_price_per_m": 300000,
+      "output_token_price_per_m": 900000,
+      "cached_input_token_price_per_m": 60000
     }
   ]
 }

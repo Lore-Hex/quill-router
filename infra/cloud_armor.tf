@@ -301,10 +301,14 @@ check "public_backend_uses_public_edge" {
 }
 
 # The direct terminal backend is Terraform-owned; checking the resource avoids
-# a data-source read before its first creation.
+# a data-source read before its first creation. Compared by the policy's name,
+# as the two checks above are: the configuration sets the policy's id
+# (projects/.../securityPolicies/<name>), but once refreshed the attribute
+# holds the API's self link (https://www.googleapis.com/compute/v1/projects/...),
+# so comparing it to the id warned on every plan and apply for the same policy.
 check "terminal_backend_uses_legacy_edge" {
   assert {
-    condition     = google_compute_backend_service.control_terminal_c1.security_policy == google_compute_security_policy.legacy_edge.id
+    condition     = endswith(coalesce(google_compute_backend_service.control_terminal_c1.security_policy, "-"), "/securityPolicies/${google_compute_security_policy.legacy_edge.name}")
     error_message = "The terminal backend must use the control backend's legacy edge policy."
   }
 }

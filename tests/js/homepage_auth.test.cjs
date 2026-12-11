@@ -21,9 +21,9 @@ function setup(cookie) {
   }
  }
  const classes = links.map(a => a.className);
- const note = {style: {}};
+ const note = {style: {}, textContent: 'No card required.', matches: selector => selector.includes('.cta-note')};
  const context = vm.createContext({document: {cookie,
-  querySelectorAll: selector => selector === '.cta-note' ? [note] : links,
+  querySelectorAll: selector => selector.includes('.cta-note') ? [note] : links,
   createElement: () => ({attrs: {}, setAttribute(name, value) {this.attrs[name] = value;}}),
  }});
  vm.runInContext(auth, context);
@@ -35,7 +35,7 @@ function setup(cookie) {
 test('signed-out homepage keeps its API key links with a normal navigation fallback', () => {
  const links = setup('');
  assert.equal(links.length, 3);
- assert.deepEqual(links.map(a => a.textContent), ['Create my API key', 'Create my API key', 'Create my API key']);
+ assert.deepEqual(links.map(a => a.textContent), ['Start building', 'Start building', 'Start building']);
  assert.equal(links.note.style.visibility, undefined);
 });
 test('returning visitors get API key links, retain button styles, and lose the visitor note', () => {

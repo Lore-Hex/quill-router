@@ -24,7 +24,12 @@ from trusted_router.services import async_settle_shadow_health as shell
 from trusted_router.storage_gcp_shadow_io import Sessions, configure
 
 
-async def until(predicate, seconds=2.):
+async def until(predicate, seconds=10.):
+    # A hang guard, not a latency bound: every caller waits for progress while
+    # the logical clock is held, and budgets run on that clock. At 2 s a loaded
+    # CI runner timed out waiting for the owner's first checkpoint. Callers keep
+    # this default rather than a shorter one, even where the product paces
+    # itself in real time.
     async with asyncio.timeout(seconds):
         while not predicate():
             await asyncio.sleep(.005)
@@ -56,6 +61,10 @@ class NativeLane:
         if (self.lane == 'publisher' and not self.fault.used
                 and any(row[2] == self.fault.kind for row in txn.pending_writes)):
             self.fault.used = True
+            self.fault.local.parked = True  # Deliberately expired: advance() does not wait for it.
+            with self.fault.idle:
+                self.fault.inflight -= 1
+                self.fault.idle.notify_all()
             self.fault.entered.set()
             if self.fault.mode == 'lands':
                 assert self.fault.commit(txn)
@@ -90,10 +99,27 @@ def harness(monkeypatch, mode='lands', *, unfixed=False, kind=CLAIM_KIND):
     store.clock = lambda: 100.+at[0]
     store.wall = lambda: NOW_US/1e6+at[0]
     fault = SimpleNamespace(mode=mode, kind=kind, used=False, entered=threading.Event(),
-        release=threading.Event(), commit=db._try_commit, local=threading.local())
+        release=threading.Event(), commit=db._try_commit, local=threading.local(),
+        idle=threading.Condition(), inflight=0)
     def commit(txn):
         lane = getattr(fault.local, 'lane', None)
-        return lane.spanner_api.commit(txn) if lane else fault.commit(txn)
+        if not lane:
+            return fault.commit(txn)
+        # The bounded wrapper checks its deadline again after the RPC returns
+        # and retires the lane's session on a miss. A logical clock jump inside
+        # that window expires a commit the test never meant to fault, and the
+        # lane stays unready until its 60 s recovery window (runs 44954881735
+        # and 45061142273). advance() waits until these commits have returned.
+        with fault.idle:
+            fault.inflight += 1
+        fault.local.parked = False
+        try:
+            return lane.spanner_api.commit(txn)
+        finally:
+            if not fault.local.parked:
+                with fault.idle:
+                    fault.inflight -= 1
+                    fault.idle.notify_all()
     monkeypatch.setattr(db, '_try_commit', commit)
     lanes = []
     def lane(name):
@@ -170,8 +196,13 @@ def harness(monkeypatch, mode='lands', *, unfixed=False, kind=CLAIM_KIND):
         svc.stopped.set()
     monkeypatch.setattr(svc, 'close', close)
     def advance(seconds):
-        at[0] = seconds
-        db.server_ns = int(store.wall()*1e9)
+        # Only the faulted commit is expired by a jump. Every other commit
+        # finishes on the clock it started under, as a fast RPC would in real
+        # time; commits that start after the jump see the new clock throughout.
+        with fault.idle:
+            assert fault.idle.wait_for(lambda: fault.inflight == 0, timeout=10.), 'commit never returned'
+            at[0] = seconds
+            db.server_ns = int(store.wall()*1e9)
     return svc, db, fault, ticks, reasons, advance
 
 
@@ -189,8 +220,15 @@ async def cleanup(svc, fault):
     await asyncio.sleep(.01)  # Drain abandoned worker's stale callback.
 
 
+def publisher_idle(svc):
+    # The reply clears the job; the worker flag clears just before delivery.
+    return svc.state.job is None and not svc.publisher_worker_active.is_set()
+
+
 def checkpoint(db):
-    return sum(row.version for (kind, _), row in db.rows.items() if kind == COUNTER_KIND)
+    # The publisher and observer can commit from other threads during this poll.
+    with db._commit_lock:
+        return sum(row.version for (kind, _), row in db.rows.items() if kind == COUNTER_KIND)
 
 
 @pytest.mark.parametrize('stage', ['claim', 'publication'])
@@ -202,7 +240,11 @@ async def test_owner_progress_after_commit_deadline(monkeypatch, mode, unfixed, 
     try:
         fault.used = True
         svc.start()
-        await until(lambda: checkpoint(db) > 0 and (HEALTH_KIND, 'local/fleet') in db.rows)
+        # The health row lands before its worker returns and delivers the
+        # reply. A jump to slot two while that cycle is still pending consumes
+        # the slot (no in-slot retry), so the faulted commit never starts.
+        await until(lambda: checkpoint(db) > 0 and (HEALTH_KIND, 'local/fleet') in db.rows
+                    and publisher_idle(svc))
         before = checkpoint(db)
         fault.used = False
         advance(2.)
@@ -238,7 +280,7 @@ async def test_owner_progress_after_commit_deadline(monkeypatch, mode, unfixed, 
                 # Expiring it with a second clock jump can consume slot six
                 # while it is pending; there is deliberately no in-slot retry.
                 await until(lambda: svc.state.days[0].cursor == (NOW_US+4_000_000)//2_000_000
-                            and svc.state.job is None)
+                            and publisher_idle(svc))
             # A completed unknown cycle recovers its lane; an unreturned worker
             # is quarantined by the watchdog. Neither can obstruct other lanes.
             advance(6.)
@@ -310,7 +352,8 @@ async def test_start_failure_retries_without_cohort_admission(monkeypatch, failu
         assert svc.port.reserve(NOW_US) is None
         assert not ticks.call_count
         advance(4.)
-        await until(lambda: len(calls) >= 2 and ticks.call_count, seconds=3.)
+        # The retry waits out the supervisor's real 1 s pause, then the start.
+        await until(lambda: len(calls) >= 2 and ticks.call_count)
         await until(lambda: (HEALTH_KIND, 'local/fleet') in db.rows)
         assert svc.runtime_stop.available and not reasons
     finally:
@@ -338,7 +381,11 @@ async def test_owner_backstop_recovers_suspended_owner_once(monkeypatch, caplog,
         svc.start()
         await started.wait()
         advance(shell.OWNER_PROGRESS_SECONDS+1)
-        await until(lambda: len(calls) == 2, seconds=3.)
+        # Recovery takes up to 2 s of real time on its own: the supervisor polls
+        # the owner every real second and pauses a real second before the
+        # restart. A 3 s guard here timed out on a loaded CI runner after the
+        # recovery was logged.
+        await until(lambda: len(calls) == 2)
         await until(lambda: (HEALTH_KIND, 'local/fleet') in db.rows)
         await until(lambda: checkpoint(db) > 0)
         assert svc.counters[next(iter(svc.counters))]['diagnostics']['owner_recoveries'] == 1

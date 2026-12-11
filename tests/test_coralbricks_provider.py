@@ -10,6 +10,14 @@ import pytest
 from scripts.pricing.providers import _direct_openai
 from scripts.pricing.providers import coralbricks as p
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider
+from tests.pinned_manifests import serve_committed_route
+
+
+@pytest.fixture(autouse=True)
+def _committed_coralbricks_route(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The route these rules check is CoralBricks's committed V4.1 Flash row,
+    whether or not the hourly refresh has it down this hour."""
+    serve_committed_route(monkeypatch, tmp_path / "committed", "deepseek/deepseek-v4.1-flash@coralbricks/prepaid")
 
 
 def row(native="deepseek-v4.1-flash-fast"):
@@ -115,7 +123,7 @@ def test_publication_privacy_prices_and_hourly_refresh(client):
     assert "TR-funded routes" in response.text
     assert "ZDR" in response.text
     assert "Operational counters and billing records remain" in response.text
-    assert "routes remain Standard" not in response.text
+    assert "routes remain Open" not in response.text
     assert "divy@" not in response.text and "hitesh@" not in response.text
     root = Path(__file__).resolve().parents[1]
     assert "CORALBRICKS_API_KEY:trustedrouter-coralbricks-api-key" in (root / ".github/workflows/refresh-prices.yml").read_text()

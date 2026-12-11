@@ -40,6 +40,11 @@ _CONTROL_SECRETS = {
 _ACTION_FORBIDDEN_CONFIG: tuple[tuple[str, object, str], ...] = (
     ("postgres_dsn", "postgresql://actions:secret@db/actions", "TR_POSTGRES_DSN"),
     ("postgres_iam_auth", "aws-dsql", "TR_POSTGRES_IAM_AUTH"),
+    (
+        "auction_database_url",
+        "postgresql://auction:secret@db.example/auction?sslmode=verify-full&sslrootcert=/etc/ssl/certs/ca-certificates.crt",
+        "TR_AUCTION_DATABASE_URL",
+    ),
     ("clickhouse_url", "https://clickhouse.example", "TR_CLICKHOUSE_URL"),
     ("clickhouse_password", "clickhouse-secret", "TR_CLICKHOUSE_PASSWORD"),
     (
@@ -125,6 +130,7 @@ _ACTION_FORBIDDEN_CONFIG: tuple[tuple[str, object, str], ...] = (
     ("twilio_account_sid", "twilio-account", "TR_TWILIO_ACCOUNT_SID"),
     ("twilio_auth_token", "twilio-secret", "TR_TWILIO_AUTH_TOKEN"),
     ("twilio_api_key_secret", "twilio-api-secret", "TR_TWILIO_API_KEY_SECRET"),
+    ("turnstile_secret_key", "turnstile-secret", "TR_TURNSTILE_SECRET_KEY"),
     (
         "synthetic_monitor_api_key",
         "synthetic-secret",
@@ -160,6 +166,7 @@ _ACTION_FORBIDDEN_CONFIG: tuple[tuple[str, object, str], ...] = (
 _SENSITIVE_TEST_VALUES: dict[str, object] = {
     "postgres_dsn": "postgresql://surface:secret@db.example/surface",
     "postgres_iam_auth": "aws-dsql",
+    "auction_database_url": "postgresql://auction:secret@db.example/auction?sslmode=verify-full&sslrootcert=/etc/ssl/certs/ca-certificates.crt",
     "clickhouse_url": "https://clickhouse.example",
     "clickhouse_password": "clickhouse-secret",
     "provider_analytics_clickhouse_url": "https://provider-clickhouse.example",
@@ -172,8 +179,8 @@ _SENSITIVE_TEST_VALUES: dict[str, object] = {
     "attribution_cookie_key": _ATTRIBUTION_KEY,
     "attribution_cookie_secret": _ATTRIBUTION_SECRET,
     "internal_gateway_token": _GATEWAY_SECRET,
+    "managed_key_funding_token": "test-funding-reader-only",
     "operator_token": _OPERATOR_SECRET,
-    "lightning_funding_token": "lightning-only-" + "l" * 32,
     "observer_internal_token": "observer-only-" + "o" * 32,
     "stripe_webhook_secret": "whsec-test",
     "stripe_secret_key": "sk-test",
@@ -208,6 +215,7 @@ _SENSITIVE_TEST_VALUES: dict[str, object] = {
     "twilio_account_sid": "twilio-account",
     "twilio_auth_token": "twilio-secret",
     "twilio_api_key_secret": "twilio-api-secret",
+    "turnstile_secret_key": "turnstile-secret",
     "aws_access_key_id": "ses-access",
     "aws_secret_access_key": "ses-secret",
     "synthetic_monitor_api_key": "synthetic-secret",
@@ -235,6 +243,7 @@ _EXPECTED_OWNER_GROUPS: tuple[tuple[frozenset[str], tuple[str, ...]], ...] = (
     (
         frozenset({"control", "internal"}),
         (
+            "auction_database_url",
             "clickhouse_url",
             "clickhouse_password",
             "operational_analytics_clickhouse_write_password",
@@ -278,6 +287,7 @@ _EXPECTED_OWNER_GROUPS: tuple[tuple[frozenset[str], tuple[str, ...]], ...] = (
             "twilio_account_sid",
             "twilio_auth_token",
             "twilio_api_key_secret",
+            "turnstile_secret_key",
         ),
     ),
     (frozenset({"public", "control", "internal", "observer", "settle-drain"}), ("sentry_dsn",)),
@@ -287,7 +297,7 @@ _EXPECTED_OWNER_GROUPS: tuple[tuple[frozenset[str], tuple[str, ...]], ...] = (
     ),
     (
         frozenset({"internal"}),
-        ("internal_gateway_token", "operator_token", "stage_d_probe_api_key", "async_settle_shadow_probe_api_key", "lightning_funding_token"),
+        ("internal_gateway_token", "managed_key_funding_token", "operator_token", "stage_d_probe_api_key", "async_settle_shadow_probe_api_key"),
     ),
     (
         frozenset({"internal", "observer"}),

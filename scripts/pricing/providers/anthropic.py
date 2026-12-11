@@ -13,7 +13,8 @@ import re
 from pathlib import Path
 from typing import Any
 
-from scripts.pricing.base import ProviderPricingResult, fetch_json, fetch_provider
+from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_provider
+from scripts.pricing.base import fetch_catalog_json as fetch_json
 from scripts.pricing.manifest import write_discovered_chat_manifest
 
 SLUG = "anthropic"
@@ -171,7 +172,7 @@ def _family_and_version(model_id: str) -> tuple[str, tuple[int, int]] | None:
 
 
 def _public_pricing_model_rows(
-    prices: dict[str, Any],
+    prices: dict[str, ModelPrice],
 ) -> dict[str, dict[str, Any]]:
     """Build conservative discovery rows when no Models API key is present.
 
@@ -256,4 +257,6 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         manifest_path=MANIFEST_PATH,
         discovered_rows=_DISCOVERED_MANIFEST_ROWS,
         source_url=_DISCOVERY_SOURCE_URL,
+        # Prices come from the public pricing page, not an API.
+        hold_tier_removal=True,
     )

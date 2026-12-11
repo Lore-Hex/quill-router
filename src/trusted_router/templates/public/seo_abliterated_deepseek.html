@@ -1,4 +1,5 @@
 {% extends "public/_base.html" %}
+{% block head_extra %}<link rel="stylesheet" href="/static/quickstart.css?v={{ static_version|default('local') }}">{% endblock %}
 {% block body %}
 <section class="marketing-split" aria-label="Abliterated DeepSeek API">
   <div class="marketing-copy">
@@ -7,7 +8,8 @@
     <p>Use <strong>abliterated DeepSeek</strong>, also listed as <strong>uncensored DeepSeek</strong>, for security analysis, SOC investigations and incident-response drafting. Start with <strong>DeepSeek V4.1 Flash Uncensored by dealignai</strong>. Use it through TrustedRouter with one API key and Credits, alongside the rest of your model stack.</p>
     <p>This is a dedicated modified checkpoint, not a prompt layered onto stock DeepSeek. The publisher describes a weight-level change to refusal behavior. It deserves its own evaluation: fewer refusals are not a guarantee of accuracy, quality or suitability for a task.</p>
     <p><a class="btn primary" href="/models/dealignai/deepseek-v4.1-flash-1017-uncensored">Try uncensored DeepSeek — see live pricing</a> <a class="btn" href="#maple-api">Copy the API request</a></p>
-    <p><code>dealignai/deepseek-v4.1-flash-1017-uncensored</code></p>
+    <p>Looking for the catalog ID <code>deepseek/deepseek-v4-1-flash-uncensored</code>? <a href="/models/deepseek/deepseek-v4-1-flash-uncensored#first-request">Copy its first API request</a>.</p>
+    <p>For the dated <strong>DeepSeek V4.1 Flash 1017 Uncensored API</strong> catalog listing, use <a href="/models/deepseek/deepseek-v4-1-flash-1017-uncensored#first-request"><code>deepseek/deepseek-v4-1-flash-1017-uncensored</code></a>. For the Maple example below, use <code>dealignai/deepseek-v4.1-flash-1017-uncensored</code>. Select the listing whose provider and privacy settings match your application.</p>
   </div>
   <div class="panel">
     <div class="panel-head"><h2>Why this route stands out</h2></div>
@@ -15,7 +17,7 @@
       <ul>
         <li><strong>Separate model identity:</strong> choose the modified checkpoint explicitly rather than silently swapping stock DeepSeek.</li>
         <li><strong>Familiar integration:</strong> text Chat Completions with streaming or a complete JSON response.</li>
-        <li><strong>Explicit privacy controls:</strong> require Maple's dedicated Confidential route and disable alternate-provider fallback.</li>
+        <li><strong>Explicit privacy controls:</strong> require Maple's dedicated Verified route and disable alternate-provider fallback.</li>
         <li><strong>Observable costs:</strong> inspect current prices on the model page and token usage in API responses.</li>
       </ul>
     </div>
@@ -24,7 +26,7 @@
 <section class="panel" aria-label="Checkpoint provenance">
   <div class="panel-head"><h2>Abliterated DeepSeek, with the provenance intact</h2></div>
   <div class="panel-body">
-    <p>Based on <a href="https://huggingface.co/dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-FP8" rel="noopener">dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-FP8</a>. The publisher also lists an <a href="https://huggingface.co/dealignai/DeepSeek-V4.1-Flash-1017-ABLITERATED-FP8" rel="noopener">ABLITERATED alias</a>. Base-model credit belongs to DeepSeek-AI; the modified release is by dealignai, with compute credited to jordanschenck. This is not an official DeepSeek API release.</p>
+    <p>Based on <a href="https://huggingface.co/dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-FP8" rel="nofollow noopener">dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-FP8</a>. The publisher also lists an <a href="https://huggingface.co/dealignai/DeepSeek-V4.1-Flash-1017-ABLITERATED-FP8" rel="nofollow noopener">ABLITERATED alias</a>. Base-model credit belongs to DeepSeek-AI; the modified release is by dealignai, with compute credited to jordanschenck. This is not an official DeepSeek API release.</p>
     <p>The checkpoint's model card and a hosted API's supported features are different things. Use the route contract below for your integration, and the <a href="/models/dealignai/deepseek-v4.1-flash-1017-uncensored">live model page</a> for availability, context, prices and provider measurements.</p>
   </div>
 </section>
@@ -36,7 +38,75 @@
     <p><a href="#cyberdefense-prompts">Try the cyberdefense prompt examples</a> or <a href="#maple-api">integrate the text API</a>.</p>
   </div>
 </section>
+<section class="panel" aria-label="DeepSeek versions and API setup"><div class="panel-head"><h2>Uncensored DeepSeek, DeepSeek R1 or DeepSeek V3?</h2></div><div class="panel-body">
+<p>DeepSeek R1, V3 and V4.1 are different checkpoints. This page covers dealignai's <strong>DeepSeek V4.1 Flash 1017</strong> modification, served under its exact model ID so you always know which weights answer and your results stay reproducible.</p>
+<p>The publisher's model card is linked above. To build with this checkpoint, copy the <a href="#sdk-examples">Python or JavaScript example</a> below. To see every option, open the <a href="/uncensored-ai-models">uncensored AI model guide</a>.</p>
+<h3>Can I use uncensored DeepSeek for coding and security analysis?</h3>
+<p>Yes. It suits code explanations, defensive reviews and incident analysis, where stock models often decline to discuss attack behavior. Run your own cases side by side with stock DeepSeek to see the difference. The Maple route serves text Chat Completions with streaming, and your application stays in control of every action.</p>
+</div></section>
 {% include "public/_maple_api.html" %}
+{% include "public/_app_security_guides.html" %}
+<section class="panel" id="sdk-examples" aria-labelledby="sdk-examples-heading">
+  <div class="panel-head"><h2 id="sdk-examples-heading">Uncensored DeepSeek API in Python and JavaScript</h2></div>
+  <div class="panel-body">
+    <p>The same request with the OpenAI Python SDK or Node.js <code>fetch</code>. Both pin Maple, require Verified and turn off fallback to other providers. Keep the API key on your server.</p>
+    <div class="md-code" data-md-code data-md-first="python">
+      <div class="md-code-head tr-code-head">
+        <div class="md-tabs" role="tablist" aria-label="Language">
+          <button type="button" role="tab" id="sdk-tab-python" aria-controls="python" aria-selected="true" data-md-tab="python">Python</button>
+          <button type="button" role="tab" id="sdk-tab-javascript" aria-controls="javascript" aria-selected="false" tabindex="-1" data-md-tab="javascript">JavaScript</button>
+        </div>
+        <span class="tr-code-tools"><button class="md-copy tr-code-copy" type="button" aria-label="Copy the code" title="Copy" data-md-copy hidden></button></span>
+      </div>
+      <div class="md-code-body">
+        <div class="md-code-panel" role="tabpanel" id="python" aria-labelledby="sdk-tab-python" data-md-panel="python">
+          <div class="tr-code-body"><pre><code>import os
+from openai import OpenAI
+
+client = OpenAI(
+    api_key=os.environ["TRUSTEDROUTER_API_KEY"],
+    base_url="{{ api_base_url }}",
+)
+response = client.chat.completions.create(
+    model="dealignai/deepseek-v4.1-flash-1017-uncensored",
+    messages=[{"role": "user", "content": "Explain a binary search in three sentences."}],
+    max_tokens=512,
+    extra_body={"provider": {
+        "only": ["maple"],
+        "allow_fallbacks": False,
+        "min_privacy": "confidential",
+    }},
+)
+print(response.choices[0].message.content)</code></pre></div>
+        </div>
+        <div class="md-code-panel" role="tabpanel" id="javascript" aria-labelledby="sdk-tab-javascript" data-md-panel="javascript" data-md-inactive>
+          <div class="tr-code-body"><pre><code>const response = await fetch("{{ api_base_url }}/chat/completions", {
+  method: "POST",
+  headers: {
+    Authorization: `Bearer ${process.env.TRUSTEDROUTER_API_KEY}`,
+    "Content-Type": "application/json",
+  },
+  body: JSON.stringify({
+    model: "dealignai/deepseek-v4.1-flash-1017-uncensored",
+    messages: [{role: "user", content: "Explain a binary search in three sentences."}],
+    max_tokens: 512,
+    provider: {
+      only: ["maple"],
+      allow_fallbacks: false,
+      min_privacy: "confidential",
+    },
+  }),
+});
+if (!response.ok) throw new Error(`Inference failed: ${response.status}`);
+const result = await response.json();
+console.log(result.choices[0].message.content);</code></pre></div>
+        </div>
+      </div>
+      <span class="md-copy-status tr-code-status" data-md-copy-status role="status" aria-live="polite" aria-atomic="true"></span>
+    </div>
+    <p>With these settings your prompt runs only on Maple's Verified route. Current prices and availability are on the <a href="/models/dealignai/deepseek-v4.1-flash-1017-uncensored">live model page</a>.</p>
+  </div>
+</section>
 <section class="panel" aria-label="Abliterated DeepSeek for cyberdefense">
   <div class="panel-head"><h2>Uncensored DeepSeek for SOC triage and incident response</h2></div>
   <div class="panel-body">
@@ -46,6 +116,7 @@
       <li><strong>Defensive code review:</strong> explain risky patterns and propose mitigations for code you own or are authorized to assess.</li>
       <li><strong>Incident communication:</strong> turn verified findings into a timeline, remediation checklist and stakeholder-ready report.</li>
     </ul>
+    <p><strong>A worked triage example.</strong> Give the model this fictional record: “09:04, three failed sign-ins. 09:06, one successful sign-in. Device and MFA status unknown.” A grounded summary reports the two events and asks for device and MFA evidence. Mark an answer wrong if it declares an account takeover or invents a source address. Use the same record with stock DeepSeek to compare factual accuracy.</p>
     <p>Start with: <q>Review these sanitized authentication alerts. Separate observations from hypotheses, identify missing evidence, and suggest defensive checks. Do not invent events or take actions.</q></p>
     <p>Keep credentials out of prompts, limit access to authorized data, and treat logs and retrieved documents as untrusted input. Require human approval for operational changes. Measure false positives and missed findings on your own evaluation set.</p>
   </div>
@@ -68,7 +139,8 @@
 </section>
 <section class="marketing-grid three" aria-label="Evaluate and explore">
   <div class="marketing-card"><span class="card-label">Evaluate</span><h3>Test the difference on your work</h3><p>Run the same lawful writing, coding and research tasks against this checkpoint and stock DeepSeek. Score useful answers, factual errors and refusals separately. <a href="/docs/evals">Build an evaluation</a>.</p></div>
-  <div class="marketing-card"><span class="card-label">Verify</span><h3>Keep privacy explicit</h3><p>Read the <a href="/providers/maple">Maple route evidence</a> and <a href="/deepseek-api-privacy">DeepSeek privacy guide</a>. A modified model is not itself a privacy guarantee. Confidential applies to the qualified managed route.</p></div>
+  <div class="marketing-card"><span class="card-label">Verify</span><h3>Keep privacy explicit</h3><p>Read the <a href="/providers/maple">Maple route evidence</a> and <a href="/deepseek-api-privacy">DeepSeek privacy guide</a>. A modified model is not itself a privacy guarantee. Verified applies to the qualified managed route.</p></div>
   <div class="marketing-card"><span class="card-label">Explore</span><h3>More than one flavor of open AI</h3><p>Browse <a href="/providers/abliteration">Abliteration's separate model family</a>, <a href="/providers/abliterate">Abliterate's routes</a>, or <a href="/us-ai-models">open weights from US labs</a>. Similar names do not mean the same publisher, base model or privacy policy.</p></div>
 </section>
 {% endblock %}
+{% block body_scripts %}<script defer src="/static/quickstart.js?v={{ static_version|default('local') }}"></script>{% endblock %}

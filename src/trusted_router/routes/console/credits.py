@@ -31,9 +31,16 @@ from trusted_router.money import (
     MICRODOLLARS_PER_DOLLAR,
     MIN_PAYPAL_CHECKOUT_DOLLARS,
     VERIFICATION_MIN_LIFETIME_TOPUP_MICRODOLLARS,
+    AutoRefillSettingsError,
+    check_auto_refill_settings,
     money_pair,
 )
-from trusted_router.routes.console._shared import ConsoleDep, money, render
+from trusted_router.routes.console._shared import (
+    ConsoleDep,
+    money,
+    render,
+    require_manager,
+)
 from trusted_router.schemas import CheckoutRequest
 from trusted_router.services.adyen_billing import (
     ADYEN_WEB_CSS_SRI,
@@ -48,9 +55,24 @@ from trusted_router.services.checkout_fees import (
     rail_processing_fee,
     stripe_max_credit_cents,
 )
+from trusted_router.services.paused_topup import (
+    BILLING_PAUSED_MESSAGE,
+    CHECKOUT_GUARD_BILLING_PAUSED,
+)
 from trusted_router.services.paypal_billing import (
     capture_paypal_order_for_workspace,
     create_paypal_checkout_session,
+)
+from trusted_router.services.paypal_topup_guard import (
+    GUARD_CODE_AMOUNT_CAP,
+    GUARD_CODE_DAILY_LIMIT,
+    GUARD_CODE_FIRST_TOPUP,
+    GUARD_CODE_UNAVAILABLE,
+    PAYPAL_DAILY_LIMIT_MESSAGE,
+    PAYPAL_FIRST_TOPUP_MESSAGE,
+    PAYPAL_UNAVAILABLE_MESSAGE,
+    checkout_guard_code,
+    paypal_amount_cap_message,
 )
 from trusted_router.services.stripe_billing import (
     create_billing_portal_session,
@@ -61,6 +83,10 @@ from trusted_router.services.stripe_billing import (
     remove_saved_payment_method,
 )
 from trusted_router.services.stripe_fees import scale_processing_fee_cents
+from trusted_router.signup_gate import (
+    CHECKOUT_GUARD_DISPOSABLE_EMAIL,
+    DISPOSABLE_EMAIL_BILLING_MESSAGE,
+)
 from trusted_router.storage import STORE
 from trusted_router.typed_balance import live_credit_summary
 from trusted_router.types import ErrorType
@@ -102,6 +128,21 @@ _CHECKOUT_ERROR_COPY: dict[str, str] = {
     "paypal_missing_order": "PayPal sent you back without an order to confirm.",
     "paypal_capture_failed": "The PayPal payment failed to complete.",
     "checkout_unavailable": "Checkout is temporarily unavailable.",
+    # The amount depends on settings, so the line is filled in at render time.
+    GUARD_CODE_AMOUNT_CAP: "",
+    GUARD_CODE_DAILY_LIMIT: PAYPAL_DAILY_LIMIT_MESSAGE,
+    GUARD_CODE_UNAVAILABLE: PAYPAL_UNAVAILABLE_MESSAGE,
+    GUARD_CODE_FIRST_TOPUP: PAYPAL_FIRST_TOPUP_MESSAGE,
+    CHECKOUT_GUARD_BILLING_PAUSED: BILLING_PAUSED_MESSAGE,
+    CHECKOUT_GUARD_DISPOSABLE_EMAIL: DISPOSABLE_EMAIL_BILLING_MESSAGE,
+}
+
+# One line per redirect code the auto-refill handler sends back to the page.
+_AUTO_REFILL_ERROR_COPY: dict[str, str] = {
+    "auto_refill_threshold": (
+        "Set the refill amount above the threshold, so one refill lifts the "
+        "balance back over it. Auto refill was not changed."
+    ),
 }
 
 
@@ -151,8 +192,36 @@ def register(app: FastAPI) -> None:
         checkout: str = "",
         error: str = "",
     ) -> Response:
-        credit = STORE.get_credit_account(ctx.workspace.id)
         summary = live_credit_summary(ctx.workspace.id)
+        balance: dict[str, Any] = {
+            "credits_balance": money(
+                summary["total_credits"] - summary["total_usage"] if summary else 0
+            ),
+            "credits_reserved": money(summary["reserved"] if summary else 0),
+            "credits_reserved_nonzero": bool(summary and summary["reserved"] > 0),
+            "credits_available": money(summary["available"] if summary else 0),
+            "credits_empty": not summary or summary["available"] <= 0,
+            "credits_usage": money(summary["total_usage"] if summary else 0),
+        }
+        if not ctx.can_manage:
+            # Members see the balance only. The saved card, payment history,
+            # receipts and every billing control are for owners and admins,
+            # as GET /v1/credits and the billing API are; none of that data
+            # is read or handed to the template here.
+            return HTMLResponse(
+                render(
+                    "console/credits.html",
+                    settings=settings,
+                    ctx=ctx,
+                    active="credits",
+                    page_title="Credits",
+                    can_manage=False,
+                    api_base_url=ctx.api_base_url,
+                    **balance,
+                ),
+                headers=_PRIVATE_CREDITS_HEADERS,
+            )
+        credit = STORE.get_credit_account(ctx.workspace.id)
         wallet_only_billing = is_wallet_only_user(ctx.user)
         # This local fallback uses only persisted billing metadata. Live
         # PaymentMethod.retrieve + PaymentIntent.search calls are deferred to
@@ -189,6 +258,7 @@ def register(app: FastAPI) -> None:
                 ctx=ctx,
                 active="credits",
                 page_title="Credits",
+                can_manage=True,
                 checkout_presets=presets,
                 checkout_selected_preset=selected_preset,
                 checkout_max_credit_dollars=(
@@ -202,18 +272,16 @@ def register(app: FastAPI) -> None:
                     "fee": money(default_fee_microdollars),
                     "total": money(selected_microdollars + default_fee_microdollars),
                 },
-                checkout_error_message=_CHECKOUT_ERROR_COPY.get(error),
+                checkout_error_message=(
+                    paypal_amount_cap_message(settings.paypal_new_workspace_max_topup_cents)
+                    if error == GUARD_CODE_AMOUNT_CAP
+                    else _CHECKOUT_ERROR_COPY.get(error)
+                ),
                 verification_topup_line=(
                     purpose == "identity_verification" and verification_remaining > 0
                 ),
-                credits_balance=money(
-                    summary["total_credits"] - summary["total_usage"] if summary else 0
-                ),
-                credits_reserved=money(summary["reserved"] if summary else 0),
-                credits_reserved_nonzero=bool(summary and summary["reserved"] > 0),
-                credits_available=money(summary["available"] if summary else 0),
-                credits_empty=not summary or summary["available"] <= 0,
-                credits_usage=money(summary["total_usage"] if summary else 0),
+                **balance,
+                auto_refill_error_message=_AUTO_REFILL_ERROR_COPY.get(error),
                 auto_refill_enabled=credit.auto_refill_enabled if credit else False,
                 auto_refill_threshold_dollars=(
                     credit.auto_refill_threshold_microdollars // 1_000_000
@@ -280,6 +348,9 @@ def register(app: FastAPI) -> None:
         only from the authenticated console context; the client cannot request
         another tenant's Stripe metadata by supplying an id.
         """
+        # The card and the payment history with its receipt links are for
+        # owners and admins, as GET /v1/credits is.
+        require_manager(ctx)
         credit = await run_in_threadpool(STORE.get_credit_account, ctx.workspace.id)
         payment_method_id = credit.stripe_payment_method_id if credit else None
         saved_payment_method, payment_result = await asyncio.gather(
@@ -325,6 +396,9 @@ def register(app: FastAPI) -> None:
         purpose: str = Form(""),
         other_amount: str = Form(""),
     ) -> Response:
+        # A completed card checkout saves the paying card as the workspace's
+        # card (internal/webhook.py), so buying is a manager action too.
+        require_manager(ctx)
         if amount == CHECKOUT_OTHER_AMOUNT:
             # The "Other" preset posts its dollar amount in a second field so
             # the preset radios and the free amount share one form name.
@@ -384,6 +458,9 @@ def register(app: FastAPI) -> None:
                 )
             )
         except HTTPException as exc:
+            guard_code = checkout_guard_code(exc)
+            if guard_code is not None:
+                return RedirectResponse(url=f"/console/credits?error={guard_code}", status_code=303)
             if exc.status_code == 400:
                 raise
             return RedirectResponse(url="/console/credits?error=checkout_unavailable", status_code=303)
@@ -453,10 +530,17 @@ def register(app: FastAPI) -> None:
                 workspace_id=ctx.workspace.id,
                 settings=settings,
             )
-        except HTTPException:
+        except HTTPException as exc:
+            guard_code = checkout_guard_code(exc)
+            if guard_code is not None:
+                return RedirectResponse(url=f"/console/credits?error={guard_code}", status_code=303)
             return RedirectResponse(url="/console/credits?error=paypal_capture_failed", status_code=303)
         if result.status == "PENDING":
             return RedirectResponse(url="/console/credits?checkout=paypal_pending", status_code=303)
+        if result.held:
+            return RedirectResponse(
+                url=f"/console/credits?error={CHECKOUT_GUARD_BILLING_PAUSED}", status_code=303
+            )
         suffix = "paypal=credited" if result.credited else "paypal=duplicate"
         return RedirectResponse(url=f"/console/credits?checkout=success&{suffix}", status_code=303)
 
@@ -466,6 +550,7 @@ def register(app: FastAPI) -> None:
         ctx: ConsoleDep,
         settings: SettingsDep,
     ) -> Response:
+        require_manager(ctx)
         if is_wallet_only_user(ctx.user):
             return _wallet_only_redirect()
         credit = STORE.get_credit_account(ctx.workspace.id)
@@ -479,7 +564,10 @@ def register(app: FastAPI) -> None:
                 cancel_url=f"{origin}/console/credits?payment_method=cancel",
                 settings=settings,
             )
-        except HTTPException:
+        except HTTPException as exc:
+            guard_code = checkout_guard_code(exc)
+            if guard_code is not None:
+                return RedirectResponse(url=f"/console/credits?error={guard_code}", status_code=303)
             return RedirectResponse(url="/console/credits?error=payment_method_unavailable", status_code=303)
         if str(data.get("mode", "")).startswith("mock"):
             return RedirectResponse(url="/console/credits?payment_method=mock", status_code=303)
@@ -491,6 +579,7 @@ def register(app: FastAPI) -> None:
         ctx: ConsoleDep,
         settings: SettingsDep,
     ) -> Response:
+        require_manager(ctx)
         if is_wallet_only_user(ctx.user):
             return _wallet_only_redirect()
         credit = STORE.get_credit_account(ctx.workspace.id)
@@ -510,6 +599,7 @@ def register(app: FastAPI) -> None:
         ctx: ConsoleDep,
         settings: SettingsDep,
     ) -> Response:
+        require_manager(ctx)
         try:
             result = remove_saved_payment_method(
                 workspace_id=ctx.workspace.id,
@@ -528,6 +618,9 @@ def register(app: FastAPI) -> None:
         threshold: int = Form(..., ge=10, le=500),
         amount: int = Form(..., ge=5, le=2000),
     ) -> Response:
+        # Enabling charges the saved card off-session after every settle
+        # below the threshold, so only owners and admins may change it.
+        require_manager(ctx)
         credit = STORE.get_credit_account(ctx.workspace.id)
         # Reject the enable toggle if there's no saved payment method —
         # otherwise the trigger fires every settle and silently fails.
@@ -536,12 +629,31 @@ def register(app: FastAPI) -> None:
             return _wallet_only_redirect()
         if truly_enable and not (credit and credit.stripe_customer_id and credit.stripe_payment_method_id):
             return RedirectResponse(url="/console/credits?error=no_payment_method", status_code=303)
-        STORE.update_auto_refill_settings(
-            ctx.workspace.id,
-            enabled=truly_enable,
-            threshold_microdollars=threshold * 1_000_000,
-            amount_microdollars=amount * 1_000_000,
-        )
+        threshold_microdollars = threshold * MICRODOLLARS_PER_DOLLAR
+        amount_microdollars = amount * MICRODOLLARS_PER_DOLLAR
+        try:
+            # The store applies the same check; asking first keeps a refused
+            # pair a form error rather than a server error.
+            check_auto_refill_settings(
+                enabled=truly_enable,
+                threshold_microdollars=threshold_microdollars,
+                amount_microdollars=amount_microdollars,
+            )
+            STORE.update_auto_refill_settings(
+                ctx.workspace.id,
+                enabled=truly_enable,
+                threshold_microdollars=threshold_microdollars,
+                amount_microdollars=amount_microdollars,
+            )
+            # This process's auto-refill checks read the new setting at
+            # once; other processes read it within half a minute.
+            from trusted_router.services.refill_followups import FOLLOW_UPS
+
+            FOLLOW_UPS.setting_changed(ctx.workspace.id)
+        except AutoRefillSettingsError:
+            return RedirectResponse(
+                url="/console/credits?error=auto_refill_threshold", status_code=303
+            )
         return RedirectResponse(url="/console/credits?saved=1", status_code=303)
 
 

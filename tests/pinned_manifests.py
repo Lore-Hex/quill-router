@@ -14,6 +14,7 @@ import json
 import os
 import shutil
 from collections.abc import Iterable
+from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -21,8 +22,10 @@ from typing import Any
 import pytest
 
 from tests.fixture_routes import bypass_catalog_caches
+from tests.provider_holds import committed_row, row_taken_down_by_refresh
 from trusted_router import catalog_ingest, catalog_registry
 from trusted_router.catalog_data import Model, ModelEndpoint
+from trusted_router.provider_manifest_policy import UNSERVED_ROUTE_HELD_AT_FIELD
 from trusted_router.routes import catalog as catalog_routes
 
 
@@ -224,54 +227,6 @@ PHALA_KIMI_K3 = {
         "repetition_penalty", "seed", "stop", "temperature", "top_k", "top_p",
     ],
     "provider_route_class": "standard_pass_through",
-}
-
-# The two approved OpenRouter-only routes as its manifest lists them.
-OPENROUTER_SEED_2_1_TURBO = {
-    "id": "bytedance-seed/seed-2-1-turbo",
-    "upstream_id": "bytedance-seed/seed-2-1-turbo",
-    "display_name": "ByteDance Seed: Seed 2.1 Turbo",
-    "context_length": 262144,
-    "endpoints": ["chat/completions"],
-    "input_modalities": ["text", "image", "video"],
-    "output_modalities": ["text"],
-    "input_token_price_per_m": 500000,
-    "output_token_price_per_m": 2500000,
-    "reliability": {
-        "first_token_timeout_seconds": 45,
-        "completion_timeout_seconds": 600,
-        "stream_idle_timeout_seconds": 120,
-    },
-    "max_completion_tokens": 235929,
-    "supported_parameters": [
-        "reasoning", "include_reasoning", "frequency_penalty", "max_tokens", "temperature",
-        "top_p", "stop", "tools", "response_format", "structured_outputs", "tool_choice",
-    ],
-    "pricing_source": (
-        "https://openrouter.ai/api/v1/models/bytedance-seed/seed-2-1-turbo/endpoints"
-    ),
-}
-OPENROUTER_UNION_ALPHA = {
-    "id": "stealth/union-alpha",
-    "upstream_id": "stealth/union-alpha",
-    "display_name": "Union Alpha",
-    "context_length": 262144,
-    "max_completion_tokens": 131072,
-    "endpoints": ["chat/completions"],
-    "input_modalities": ["text", "image"],
-    "output_modalities": ["text"],
-    "supported_parameters": [
-        "max_tokens", "temperature", "top_p", "tools", "tool_choice", "response_format",
-    ],
-    "input_token_price_per_m": 0,
-    "output_token_price_per_m": 0,
-    "pricing_source": "https://openrouter.ai/api/v1/models/stealth/union-alpha/endpoints",
-    "reliability": {
-        "first_token_timeout_seconds": 45,
-        "completion_timeout_seconds": 600,
-        "stream_idle_timeout_seconds": 120,
-    },
-    "missing_since": "2026-09-17",
 }
 
 # Routes the provider-contract tests check, as their manifests list them.
@@ -1029,23 +984,6 @@ GLM_5_2_ROUTES: tuple[tuple[str, dict[str, Any]], ...] = (
         "endpoints": ["chat/completions"],
         "status": 1,
     }),
-    ("friendli", {
-        "id": "z-ai/glm-5.2",
-        "upstream_id": "zai-org/GLM-5.2",
-        "display_name": "zai-org/GLM-5.2",
-        "title": "zai-org/GLM-5.2",
-        "context_length": 1048576,
-        "max_output_tokens": 131072,
-        "input_token_price_per_m": 1400000,
-        "output_token_price_per_m": 4400000,
-        "cached_input_token_price_per_m": 260000,
-        "model_type": "chat",
-        "features": ["reasoning", "function-calling", "structured-outputs", "serverless"],
-        "input_modalities": ["text"],
-        "output_modalities": ["text"],
-        "endpoints": ["chat/completions"],
-        "status": 1,
-    }),
     ("baseten", {
         "id": "z-ai/glm-5.2",
         "upstream_id": "zai-org/GLM-5.2",
@@ -1062,6 +1000,221 @@ GLM_5_2_ROUTES: tuple[tuple[str, dict[str, Any]], ...] = (
         "max_output_tokens": 262144,
     }),
 )
+
+# The media routes a staggered gateway release holds off non-GCP gateways
+# (catalog_deployment.unavailable_gateway_routes), with the Novita OCR and
+# Tinfoil Whisper Turbo routes that hold leaves up, as their manifests listed
+# them on 2026-11-16. The hourly refresh holds a listed route for a day when
+# its host refuses it (scripts/pricing/unserved_route_holds.py), so a rule
+# about these routes runs on these rows, not on today's manifests.
+CONFIDENTIAL_MEDIA_ROUTES: tuple[tuple[str, dict[str, Any]], ...] = (
+    ("privatemode", {
+        "display_name": "DeepSeek OCR 2",
+        "title": "deepseek-ocr-2",
+        "model_type": "chat",
+        "input_modalities": ["text", "image"],
+        "output_modalities": ["text"],
+        "endpoints": ["chat/completions"],
+        "status": 1,
+        "id": "deepseek/deepseek-ocr-2",
+        "upstream_id": "deepseek-ocr-2",
+        "context_length": 8192,
+        "supports_tools": False,
+        "supports_reasoning": False,
+        "routable": True,
+        "input_token_price_per_m": 893555,
+        "output_token_price_per_m": 1473785,
+        "cached_input_token_price_per_m": 92837,
+    }),
+    ("privatemode", {
+        "display_name": "Qwen3-Embedding 4B",
+        "title": "qwen3-embedding-4b",
+        "model_type": "embedding",
+        "input_modalities": ["text"],
+        "output_modalities": ["embeddings"],
+        "endpoints": ["embeddings"],
+        "status": 1,
+        "id": "qwen/qwen3-embedding-4b",
+        "upstream_id": "qwen3-embedding-4b",
+        "context_length": 32768,
+        "supports_tools": False,
+        "supports_reasoning": False,
+        "routable": True,
+        "input_token_price_per_m": 150860,
+        "output_token_price_per_m": 0,
+    }),
+    ("privatemode", {
+        "display_name": "Voxtral Mini 3B",
+        "title": "voxtral-mini-3b",
+        "model_type": "audio",
+        "input_modalities": ["audio"],
+        "output_modalities": ["transcription"],
+        "endpoints": ["audio/transcriptions"],
+        "status": 1,
+        "id": "mistralai/voxtral-mini-3b-2507",
+        "upstream_id": "voxtral-mini-3b",
+        "supports_tools": False,
+        "supports_reasoning": False,
+        "routable": True,
+        "billing_unit": "audio_minute",
+        "audio_minute_price_microdollars": 4642,
+    }),
+    ("privatemode", {
+        "display_name": "Whisper large-v3",
+        "title": "whisper-large-v3",
+        "model_type": "audio",
+        "input_modalities": ["audio"],
+        "output_modalities": ["transcription"],
+        "endpoints": ["audio/transcriptions"],
+        "status": 1,
+        "id": "openai/whisper-large-v3",
+        "upstream_id": "whisper-large-v3",
+        "supports_tools": False,
+        "supports_reasoning": False,
+        "routable": True,
+        "billing_unit": "audio_minute",
+        "audio_minute_price_microdollars": 16247,
+    }),
+    ("tinfoil", {
+        "display_name": "Nomic Embed Text",
+        "title": "nomic-ai/nomic-embed-text",
+        "model_type": "embedding",
+        "input_modalities": ["text"],
+        "output_modalities": ["embeddings"],
+        "endpoints": ["embeddings"],
+        "status": 1,
+        "id": "nomic-ai/nomic-embed-text",
+        "upstream_id": "nomic-embed-text",
+        "features": [],
+        "context_length": 8192,
+        "input_token_price_per_m": 16000,
+        "output_token_price_per_m": 0,
+        "routable": True,
+    }),
+    ("tinfoil", {
+        "display_name": "Voxtral Small 24B",
+        "title": "voxtral-small-24b",
+        "model_type": "audio",
+        "input_modalities": ["audio"],
+        "output_modalities": ["transcription"],
+        "endpoints": ["audio/transcriptions"],
+        "status": 1,
+        "id": "mistralai/voxtral-small-24b",
+        "upstream_id": "voxtral-small-24b",
+        "routable": True,
+        "billing_unit": "tokens",
+        "input_token_price_per_m": 200000,
+        "output_token_price_per_m": 600000,
+    }),
+    ("tinfoil", {
+        "display_name": "Whisper Large V3 Turbo",
+        "title": "whisper-large-v3-turbo",
+        "model_type": "audio",
+        "input_modalities": ["audio"],
+        "output_modalities": ["transcription"],
+        "endpoints": ["audio/transcriptions"],
+        "status": 1,
+        "id": "openai/whisper-large-v3-turbo",
+        "upstream_id": "whisper-large-v3-turbo",
+        "routable": True,
+        "billing_unit": "request",
+        "fixed_request_price_microdollars": 10000,
+    }),
+    # Listed by the refresh from Tinfoil's feed on 2026-12-09.
+    ("tinfoil", {
+        "display_name": "Qwen3 Embedding 0.6B (Tinfoil)",
+        "title": "qwen/qwen3-embedding-0.6b-tinfoil",
+        "model_type": "embedding",
+        "input_modalities": ["text"],
+        "output_modalities": ["embeddings"],
+        "endpoints": ["embeddings"],
+        "status": 1,
+        "id": "qwen/qwen3-embedding-0.6b-tinfoil",
+        "upstream_id": "qwen-embed-text",
+        "features": [],
+        "context_length": 4096,
+        "input_token_price_per_m": 20000,
+        "output_token_price_per_m": 0,
+    }),
+    # Novita's feed prices 100x below its public table; its manifest header's
+    # scale restores them.
+    ("novita", {
+        "id": "deepseek/deepseek-ocr-2",
+        "display_name": "DeepSeek OCR 2",
+        "title": "deepseek/deepseek-ocr-2",
+        "created": 1769499613,
+        "context_length": 8192,
+        "max_output_tokens": 8192,
+        "input_token_price_per_m": 300,
+        "output_token_price_per_m": 300,
+        "model_type": "chat",
+        "features": ["serverless"],
+        "input_modalities": ["text", "image"],
+        "output_modalities": ["text"],
+        "endpoints": ["chat/completions"],
+        "status": 1,
+        "upstream_id": "deepseek/deepseek-ocr-2",
+    }),
+)
+
+# MiniMax M3.1 Flash on MiniMax itself and on Featherless, whose shared
+# deployment lists a narrower window, as their feeds listed them on 2026-11-18.
+MINIMAX_M3_1_FLASH = {
+    "id": "minimax/minimax-m3.1-flash",
+    "upstream_id": "MiniMax-M3.1-Flash",
+    "display_name": "MiniMax-M3.1-Flash",
+    "title": "MiniMax-M3.1-Flash",
+    "model_type": "chat",
+    "input_modalities": ["text", "image"],
+    "output_modalities": ["text"],
+    "endpoints": ["chat/completions"],
+    "status": 1,
+    "context_length": 1000000,
+    "supported_parameters": ["tools", "tool_choice", "reasoning_effort"],
+    "created": 1789556118,
+    "input_token_price_per_m": 150000,
+    "output_token_price_per_m": 600000,
+    "cached_input_token_price_per_m": 15000,
+}
+FEATHERLESS_MINIMAX_M3_1_FLASH = {
+    "display_name": "MiniMaxAI/MiniMax-M3.1-Flash",
+    "title": "MiniMaxAI/MiniMax-M3.1-Flash",
+    "model_type": "chat",
+    "input_modalities": ["text", "image"],
+    "output_modalities": ["text"],
+    "endpoints": ["chat/completions"],
+    "status": 1,
+    "id": "minimax/minimax-m3.1-flash",
+    "upstream_id": "MiniMaxAI/MiniMax-M3.1-Flash",
+    "context_length": 262144,
+    "supported_features": ["tools"],
+    "routable": True,
+    "input_token_price_per_m": 150000,
+    "output_token_price_per_m": 600000,
+    "max_output_tokens": 131072,
+}
+
+# Novita's MiniMax M3.1 Flash row as its feed listed it on 2026-11-18. Novita's
+# feed prices 100x below its public table ($0.15/$0.60/$0.015 per million).
+NOVITA_MINIMAX_M3_1_FLASH = {
+    "id": "minimax/minimax-m3.1-flash",
+    "upstream_id": "minimax/minimax-m3.1-flash",
+    "display_name": "MiniMax M3.1 Flash",
+    "title": "minimax/minimax-m3.1-flash",
+    "model_type": "chat",
+    "features": ["serverless", "function-calling", "structured-outputs", "reasoning"],
+    "input_modalities": ["text", "image", "video"],
+    "output_modalities": ["text"],
+    "endpoints": ["chat/completions", "anthropic", "responses"],
+    "status": 1,
+    "created": 1792406343,
+    "context_length": 1000000,
+    "max_output_tokens": 524288,
+    "routable": True,
+    "input_token_price_per_m": 1500,
+    "output_token_price_per_m": 6000,
+    "cached_input_token_price_per_m": 150,
+}
 
 # TypeSafe's Jev decision row as its models page listed it on 2026-09-30.
 TYPESAFE_JEV = {
@@ -1157,3 +1310,81 @@ def isolate_public_catalog_cache(monkeypatch: pytest.MonkeyPatch) -> None:
         "_public_catalog_payload",
         lru_cache(maxsize=1)(getattr(projection, "__wrapped__", projection)),
     )
+
+
+# What the hourly refresh writes on a row it takes down on its own (a
+# delisting, the unserved-route hold, a canary quarantine): undone, the row is
+# the route it was.
+_REFRESH_TAKE_DOWN_FIELDS = ("routable", "routable_reason", "missing_since", UNSERVED_ROUTE_HELD_AT_FIELD)
+
+
+def serve_committed_route(monkeypatch: pytest.MonkeyPatch, directory: Path, endpoint_id: str) -> None:
+    """Keep a committed route a rule rides on, if the refresh took its row down.
+
+    A billing or routing rule that needs a host's route with its committed
+    tariff (a video resolution table, a price schedule) is not about whether
+    the host serves it this hour. When the hourly refresh has delisted, held
+    or quarantined the row (provider_holds.row_taken_down_by_refresh), the row
+    is served again in this process with only those fields undone, built by
+    the catalog's own ingestion; a row that routes, or is unroutable for any
+    other reason, is left exactly as it is."""
+    model_id, _, rest = endpoint_id.rpartition("@")
+    provider = rest.split("/", 1)[0]
+    # Toolcall shares the provider slug, but ingestion rejects its SKU in
+    # scaledown.json and requires an explicit live flag in its companion.
+    feed = "scaledown_toolcall" if endpoint_id == "scaledown/toolcall@scaledown/prepaid" else provider
+    row = committed_row(feed, model_id)
+    # Voxtral's contract tests exercise token-only audio. Its adapter can
+    # explicitly withdraw that tariff even while Tinfoil still lists it.
+    voxtral_tariff_hold = (endpoint_id == "mistralai/voxtral-small-24b@tinfoil/prepaid"
+                           and row is not None and row.get("routable") is False
+                           and row.get("routable_reason") in {
+                               "tinfoil-unsupported-transcription-tariff", "unsupported-endpoint-or-billing",
+                           })
+    if row is None or not (row_taken_down_by_refresh(row) or voxtral_tariff_hold):
+        return
+    if _media_model(model_id):
+        # Speech and transcription routes are not built from manifest rows:
+        # the catalog builds each from its static model and drops it while the
+        # host's row is dark. Rebuild it the same way.
+        model = catalog_registry.MODELS[model_id]
+        built = catalog_ingest._build_endpoints({model_id: model})[endpoint_id]
+        bypass_catalog_caches(monkeypatch)
+        isolate_public_catalog_cache(monkeypatch)
+        monkeypatch.setitem(
+            catalog_registry.MODEL_ENDPOINTS, endpoint_id, replace(built, input_modalities=model.input_modalities)
+        )
+        return
+    revived = {key: value for key, value in row.items() if key not in _REFRESH_TAKE_DOWN_FIELDS}
+    if feed == "scaledown_toolcall":
+        revived["routable"] = True
+    serve_manifest_rows(monkeypatch, directory, feed, [revived])
+    assert endpoint_id in catalog_registry.MODEL_ENDPOINTS, f"{endpoint_id} was not rebuilt from {revived}"
+
+
+def _media_model(model_id: str) -> bool:
+    from trusted_router.speech import SPEECH_MODELS
+    from trusted_router.transcription import TRANSCRIPTION_MODELS
+
+    return model_id in SPEECH_MODELS or model_id in TRANSCRIPTION_MODELS
+
+
+def serve_shadow_benchmark_routes(monkeypatch: pytest.MonkeyPatch, directory: Path) -> None:
+    """The OpenAI routes scripts/async_settle/shadow_benchmark.py names for its
+    measured shapes, kept whether or not the refresh has one down this hour."""
+    from scripts.async_settle.shadow_benchmark import NAMED_MODELS
+
+    for model_id in NAMED_MODELS:
+        serve_committed_route(monkeypatch, directory / model_id.replace("/", "_"), f"{model_id}@openai/prepaid")
+
+
+def serve_committed_media_routes(monkeypatch: pytest.MonkeyPatch, directory: Path) -> None:
+    """Every speech and transcription model's route on its one host, kept
+    whether or not the refresh has that host's row down this hour. Each of
+    these models has a single host, so one held row would otherwise take the
+    model out of every speech or transcription rule."""
+    from trusted_router.speech import SPEECH_MODELS
+    from trusted_router.transcription import TRANSCRIPTION_MODELS
+
+    for model_id, spec in (*SPEECH_MODELS.items(), *TRANSCRIPTION_MODELS.items()):
+        serve_committed_route(monkeypatch, directory, f"{model_id}@{spec.provider}/prepaid")

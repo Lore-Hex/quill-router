@@ -991,9 +991,32 @@
       "input_token_price_per_m": 435000,
       "output_token_price_per_m": 870000,
       "cached_input_token_price_per_m": 3600
+    },
+    {
+      "display_name": "Kimi-K3.1-Pro",
+      "title": "Kimi-K3.1-Pro",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "moonshotai/kimi-k3.1-pro",
+      "upstream_id": "Kimi-K3.1-Pro",
+      "context_length": 1048576,
+      "routable": true,
+      "input_token_price_per_m": 2000000,
+      "output_token_price_per_m": 10000000,
+      "cached_input_token_price_per_m": 200000
     }
   ],
-  "generated_at": "2026-11-16T09:21:39Z",
-  "model_count": 42,
+  "generated_at": "2026-12-11T01:29:23Z",
+  "model_count": 43,
   "pricing_source": "https://www.streamlake.ai/document/DOC/mgrnm4xm362hvp5wyce"
 }

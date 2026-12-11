@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from trusted_router import dashboard
 from trusted_router.config import Settings
+from trusted_router.homepage import public_catalog_claim
 from trusted_router.main import create_app
 from trusted_router.seo_meta import seo_meta_description, seo_title
 
@@ -110,8 +111,13 @@ def test_every_sitemap_page_has_clean_search_metadata(test_settings: Settings) -
         comparison_prefix = "/compare/models/"
         if path.startswith(comparison_prefix) and "/vs/" in path:
             left_id, right_id = path[len(comparison_prefix):].split("/vs/", 1)
-            left_name = dashboard._hero_model_name(dashboard.MODELS[left_id])
-            right_name = dashboard._hero_model_name(dashboard.MODELS[right_id])
+            # Featured pairs keep each publisher in the heading and title.
+            if left_id in dashboard.MODELS and right_id in dashboard.MODELS:
+                left_name, right_name = dashboard._comparison_heading_names(
+                    dashboard.MODELS[left_id], dashboard.MODELS[right_id],
+                )
+            else:
+                left_name, right_name = (mid.split("/", 1)[1] for mid in (left_id, right_id))
             identity = " ".join(f"{left_name} vs {right_name}".split())
             if not parser.title.startswith(identity):
                 issues.append(f"{path}: comparison title lost model identity")
@@ -124,7 +130,8 @@ def test_every_sitemap_page_has_clean_search_metadata(test_settings: Settings) -
             # The homepage deliberately shares the approved, shorter hero copy.
             # Require that exact copy rather than padding it to the generated-page minimum.
             expected_description = (
-                "Access hundreds of models confidentially through a single OpenAI-compatible API."
+                f"Browse {public_catalog_claim()} with one OpenAI-compatible API. "
+                "Choose an end-to-end encrypted route to run confidentially."
             )
             if parser.description != expected_description:
                 issues.append(f"{path}: description does not match the approved hero copy")
@@ -163,6 +170,11 @@ def test_every_sitemap_page_has_clean_search_metadata(test_settings: Settings) -
 def test_seo_metadata_helpers_bound_generated_text() -> None:
     assert seo_title("Models | TrustedRouter") == "Models | TrustedRouter"
     assert seo_title("Security") == "Security | TrustedRouter"
+    assert seo_title("TrustedRouter MCP Server") == "TrustedRouter MCP Server"
+    assert seo_title("TrustedRouter MCP Server | TrustedRouter") == "TrustedRouter MCP Server"
+    assert seo_title("Confidential Computing for LLMs — TrustedRouter") == (
+        "Confidential Computing for LLMs — TrustedRouter"
+    )
     assert seo_title("A" * 80).endswith("...")
     assert len(seo_title("A" * 80)) == 60
     assert seo_meta_description("Repeated words " * 20).endswith("...")

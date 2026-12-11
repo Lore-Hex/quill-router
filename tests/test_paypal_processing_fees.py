@@ -29,6 +29,18 @@ def _paypal_settings() -> Settings:
     )
 
 
+def _paypal_ready(client: TestClient, user_headers: dict[str, str]) -> None:
+    """The test user's owner gets a verified phone and one small completed
+    card top-up: a new workspace the PayPal top-up guard lets pay with PayPal."""
+    workspace_id = client.get("/v1/workspaces", headers=user_headers).json()["data"][0]["id"]
+    workspace = STORE.get_workspace(workspace_id)
+    assert workspace is not None
+    owner = STORE.get_user(workspace.owner_user_id)
+    assert owner is not None
+    owner.phone_verified = True
+    assert STORE.add_lifetime_topup(owner.id, 10_000_000, f"card-topup-{owner.id}")
+
+
 def _verified_paypal_settings() -> Settings:
     return Settings(
         environment="test",
@@ -105,6 +117,7 @@ def test_paypal_checkout_uses_the_existing_stripe_card_fee_schedule(
     )
 
     with TestClient(app) as client:
+        _paypal_ready(client, user_headers)
         response = client.post(
             "/v1/billing/checkout",
             headers=user_headers,
@@ -286,6 +299,9 @@ def test_paypal_webhook_credits_principal_and_returns_fee_breakdown(
     [
         (400, 400, "Invalid PayPal webhook"),
         (500, 502, "PayPal request failed"),
+        # Our own credentials or quota, not the webhook's fault.
+        (401, 502, "PayPal request failed"),
+        (429, 502, "PayPal request failed"),
     ],
 )
 def test_paypal_webhook_classifies_paypal_verification_failures(
@@ -349,6 +365,7 @@ def test_mock_paypal_checkout_reports_same_fee_breakdown(
     client: TestClient,
     user_headers: dict[str, str],
 ) -> None:
+    _paypal_ready(client, user_headers)
     response = client.post(
         "/v1/billing/checkout",
         headers=user_headers,
@@ -384,6 +401,7 @@ def test_minimum_paypal_checkout_preserves_twenty_dollars_of_credits(
     client: TestClient,
     user_headers: dict[str, str],
 ) -> None:
+    _paypal_ready(client, user_headers)
     response = client.post(
         "/v1/billing/checkout",
         headers=user_headers,
@@ -426,3 +444,56 @@ def test_paypal_capture_rejects_cross_workspace_reference(
         credit_paypal_capture(order, expected_workspace_id=workspace_id)
 
     assert raised.value.status_code == 403
+
+
+@pytest.mark.parametrize(
+    ("paypal_status", "expected_status", "expected_message"),
+    [
+        # QUILL-ROUTER-FY: PayPal's 422 (order not approved / already
+        # captured / declined) was answered as a PayPal outage.
+        (422, 400, "PayPal order could not be captured"),
+        (404, 400, "PayPal order could not be captured"),
+        (409, 400, "PayPal order could not be captured"),
+        (401, 502, "PayPal request failed"),
+        (403, 502, "PayPal request failed"),
+        (429, 502, "PayPal request failed"),
+        (500, 502, "PayPal request failed"),
+        (503, 502, "PayPal request failed"),
+    ],
+)
+def test_paypal_capture_classifies_paypal_failures(
+    monkeypatch: pytest.MonkeyPatch,
+    paypal_status: int,
+    expected_status: int,
+    expected_message: str,
+) -> None:
+    from trusted_router.services.paypal_billing import capture_paypal_order_for_workspace
+
+    seen: list[str] = []
+
+    def paypal_handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        return httpx.Response(paypal_status, request=request, json={"name": "UNPROCESSABLE_ENTITY"})
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        "trusted_router.services.paypal_billing._access_token", lambda _settings: "token"
+    )
+    monkeypatch.setattr(
+        "trusted_router.services.paypal_billing.httpx.Client",
+        lambda **_kwargs: real_client(transport=httpx.MockTransport(paypal_handler)),
+    )
+
+    # An established workspace: the guard does not read the order first, so
+    # the only PayPal call is the capture whose failure is classified here.
+    signup = STORE.signup(email="capture-classify@example.com")
+    assert signup is not None
+    signup.user.identity_status = "approved"
+    with pytest.raises(HTTPException) as raised:
+        capture_paypal_order_for_workspace(
+            order_id="ORDER-422", workspace_id=signup.workspace.id, settings=_paypal_settings(),
+        )
+
+    assert seen == ["/v2/checkout/orders/ORDER-422/capture"]
+    assert raised.value.status_code == expected_status
+    assert raised.value.detail["error"]["message"] == expected_message

@@ -1,23 +1,32 @@
 {% extends "public/_base.html" %}
-{# /trust and the trust.trustedrouter.com homepage. The agent prompt stays the
-   first section in main and a release warning the second
-   (tests/test_trust_agent_prompt.py). The six source and release links that
-   used to live in the page's own header sit under the title as hero actions.
-   Layout follows the /security and /docs patterns: a ruled hero, divided
-   strips instead of nested panels, one bordered band. Styles: static/trust.css. #}
+{# /trust and the trust.trustedrouter.com homepage. The Ink hero is the first
+   section in main and carries the page's one action: the lime "Ask your agent"
+   panel whose button copies the agent prompt. A release warning, when there is
+   one, is the second section; the full prompt text follows, then the workload
+   facts and source links (tests/test_trust_agent_prompt.py). Layout follows
+   the /security and /docs patterns: divided strips instead of nested panels,
+   one bordered band. Styles: static/trust.css. #}
 {% block head_extra %}
 <link rel="stylesheet" href="/static/trust.css?v={{ static_version|default('local') }}">
 {% endblock %}
 {% block body_attributes %}class="trust-page"{% endblock %}
 {% block hero %}{% endblock %}
 {% block body %}
-    <section class="agent-verify" aria-labelledby="agent-verify-title">
-      <div class="agent-verify-head">
-        <h2 id="agent-verify-title">Ask your agent to verify TrustedRouter</h2>
-        <button class="copy-prompt" id="copy-trust-prompt" type="button" data-copy-prompt-target="trust-agent-prompt" data-copy-prompt-status="trust-copy-status" aria-controls="trust-agent-prompt" title="Copy verification prompt" hidden><img src="/static/copy-icon.svg" width="18" height="18" alt="Copy" aria-hidden="true"><span>Copy prompt</span></button>
+    <section class="public-hero trust-hero" aria-labelledby="trust-title">
+      <div class="trust-hero-copy">
+        <div class="kicker">Trust boundary</div>
+        <h1 id="trust-title">Verify which gateway is handling your requests.</h1>
+        <p class="lead trust-lead-full"><code>{{ api_hostname }}</code> is the prompt path. Public TLS terminates inside the measured GCP Confidential Space workload. The TrustedRouter control plane does not serve production inference routes and does not receive prompt or output bodies.</p>
+        <p class="lead trust-lead-short">Your prompts go to the measured gateway, not the control plane.</p>
       </div>
-      <blockquote class="agent-prompt"><p id="trust-agent-prompt">{{ agent_prompt }}</p></blockquote>
-      <span class="copy-status" id="trust-copy-status" role="status" aria-live="polite" aria-atomic="true"></span>
+      <div class="agent-verify" role="group" aria-labelledby="agent-verify-title">
+        <div class="agent-verify-text">
+          <h2 id="agent-verify-title">Ask your agent to verify TrustedRouter</h2>
+          <p>One prompt checks the live attestation against the published release.</p>
+        </div>
+        <button class="copy-prompt" id="copy-trust-prompt" type="button" data-copy-prompt-target="trust-agent-prompt" data-copy-prompt-status="trust-copy-status" aria-controls="trust-agent-prompt" title="Copy verification prompt" hidden><img src="/static/copy-icon.svg" width="18" height="18" alt="Copy" aria-hidden="true"><span>Copy prompt</span></button>
+        <span class="copy-status" id="trust-copy-status" role="status" aria-live="polite" aria-atomic="true"></span>
+      </div>
     </section>
     {% if release_metadata_status == "stale" %}
     <section class="panel warn trust-notice"><h2>Release record temporarily stale</h2>
@@ -26,15 +35,23 @@
     <section class="panel warn trust-notice"><h2>Live release record unavailable</h2>
       <p>This page cannot currently verify the running gateway digest and returns HTTP 503. Do not rely on an older embedded digest.</p></section>
     {% endif %}
-    <section class="public-hero trust-hero" aria-labelledby="trust-title">
-      <div class="trust-hero-copy">
-        <div class="kicker">Trust boundary</div>
-        <h1 id="trust-title">Verify that the hosted API runs the published open-source workload.</h1>
-        <p class="lead"><code>{{ api_hostname }}</code> is the prompt path. Public TLS terminates inside the measured GCP Confidential Space workload. The TrustedRouter control plane does not serve production inference routes and does not receive prompt or output bodies.</p>
+    <section class="trust-prompt-block" aria-label="Agent prompt">
+      <div class="copy-terminal"><div class="code-head"><span>Agent prompt<small>Prompt</small></span></div><pre id="trust-agent-prompt">{{ agent_prompt }}</pre></div>
+    </section>
+    <section class="trust-overview" aria-label="How to verify and current workload">
+      <div class="trust-overview-copy">
         <p>Clients can fetch the live attestation, verify issuer/audience/digest, and compare the measured image digest with the release data published here.</p>
-        <p class="trust-hero-aside">Preparing a security review? <a href="{{ control_origin }}/token-exchange/security">Get the Token Exchange security deck and whitepaper.</a></p>
+        <p class="trust-overview-aside">Preparing a security review? <a href="{{ control_origin }}/token-exchange/security">Get the Token Exchange security deck and whitepaper.</a></p>
+        <nav class="trust-links" aria-label="Source repositories and release files">
+          <a class="btn" href="{{ control_repo }}">Control repo</a>
+          <a class="btn" href="{{ gateway_repo }}">Gateway repo</a>
+          <a class="btn" href="{{ infra_repo }}">Infra repo</a>
+          <a class="btn" href="/trust/gcp-release.json">gcp-release.json</a>
+          <a class="btn" href="{{ docs_url }}">API docs</a>
+          <a class="btn" href="{{ control_origin }}">Console</a>
+        </nav>
       </div>
-      <aside class="trust-workload" aria-labelledby="trust-workload-title">
+      <div class="trust-workload" aria-labelledby="trust-workload-title">
         <h2 id="trust-workload-title">Current GCP Workload</h2>
         <dl class="trust-kv">
           <div><dt>Source commit</dt><dd>{{ source }}</dd></div>
@@ -43,15 +60,7 @@
           <div><dt>Attested gateway repo</dt><dd><a href="{{ gateway_repo }}">Lore-Hex/quill-cloud-proxy</a></dd></div>
           <div><dt>API base</dt><dd>{{ api }}</dd></div>
         </dl>
-      </aside>
-      <nav class="hero-actions trust-links" aria-label="Source repositories and release files">
-        <a class="btn" href="{{ control_repo }}">Control repo</a>
-        <a class="btn" href="{{ gateway_repo }}">Gateway repo</a>
-        <a class="btn" href="{{ infra_repo }}">Infra repo</a>
-        <a class="btn" href="/trust/gcp-release.json">gcp-release.json</a>
-        <a class="btn" href="{{ docs_url }}">API docs</a>
-        <a class="btn" href="{{ control_origin }}">Console</a>
-      </nav>
+      </div>
     </section>
     <section class="marketing-grid three trust-strip" aria-label="Verification checklist">
       <div class="marketing-card">
@@ -90,6 +99,7 @@
           <div><dt>Release record</dt><dd><a href="/trust/gcp-release.json">gcp-release.json</a></dd></div>
         </dl>
         <p>Compare <code>image_digest</code> against the digest in a live attestation JWT from the issuer above, checking its audience is <code>quill-cloud</code>. The certificate fingerprint is bound into the attestation nonce, so the connection you are on is the connection that was attested.</p>
+        <p>The image fixes the TLS mode and control-plane URL. Its launch policy prevents forwarding workload stdout and stderr; infrastructure audit logs and content-free metrics are separate. <a href="https://trust.trustedrouter.com/#gcp-launch-policy">See which launch settings can change.</a></p>
       </div>
       <div class="marketing-card">
         <h2>AWS · Nitro Enclaves</h2>
@@ -130,10 +140,10 @@
       <div class="marketing-card"><h2>Fail Closed</h2><p>If attestation, billing authorization, or the gateway contract is unavailable, the prompt path should fail rather than silently downgrade to a non-attested route.</p></div>
     </section>
     <section class="trust-open" aria-labelledby="trust-open-title">
-      <h2 id="trust-open-title">Hosted Open Source</h2>
+      <h2 id="trust-open-title">Source repositories</h2>
       <div class="repo-grid trust-repo-list">
         <div class="repo-card"><a href="{{ control_repo }}">Lore-Hex/quill-router</a><p>Control plane, billing, keys, compatibility routes, dashboard, and trust page.</p></div>
-        <div class="repo-card"><a href="{{ gateway_repo }}">Lore-Hex/quill-cloud-proxy</a><p>Attested prompt gateway, release digest, and Confidential Space verification path.</p></div>
+        <div class="repo-card"><a href="{{ gateway_repo }}">Lore-Hex/quill-cloud-proxy</a><p>The attested gateway is source-available under the <a href="{{ gateway_repo }}/blob/main/LICENSE">Business Source License 1.1</a>.</p></div>
         <div class="repo-card"><a href="{{ infra_repo }}">Lore-Hex/quill-cloud-infra</a><p>Cloud deployment scripts, measured workload bringup, and trust publication flow.</p></div>
         <div class="repo-card"><a href="{{ python_sdk_repo }}">Lore-Hex/trusted-router-py</a><p>Python SDK repository for attestation-aware client helpers.</p></div>
         <div class="repo-card"><a href="{{ javascript_sdk_repo }}">Lore-Hex/trusted-router-js</a><p>JavaScript SDK repository for browser and Node integrations.</p></div>

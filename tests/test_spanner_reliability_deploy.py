@@ -161,7 +161,7 @@ def test_spanner_reliability_baseline_is_production_safe() -> None:
     assert 'SPANNER_EDITION="${TR_SPANNER_EDITION:-ENTERPRISE_PLUS}"' in library
     assert 'SPANNER_PROCESSING_UNITS="${TR_SPANNER_PROCESSING_UNITS:-600}"' in library
     assert "--enable-drop-protection" in reliability
-    assert "version_retention_period = '7d'" in reliability
+    assert "version_retention_period = '1d'" in reliability
     assert "--backup-type=incremental-backup" in reliability
     assert "--cron='0 */4 * * *'" in reliability
     assert "--retention-duration=7d" in reliability

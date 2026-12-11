@@ -6,29 +6,38 @@
   <title>{{ page_title }} | TrustedRouter</title>
   <meta name="robots" content="noindex">
   {% include "_favicon.html" %}
-  <link rel="preload" href="/static/homepage/archivo.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/static/fonts/pelikan-v1/ABCPelikanVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/static/fonts/pelikan.css?v={{ static_version|default('local') }}">
   <link rel="stylesheet" href="/static/tokens.css?v={{ static_version|default('local') }}">
   <link rel="stylesheet" href="/static/brand.css?v={{ static_version|default('local') }}">
   <link rel="stylesheet" href="/static/dashboard.css?v={{ static_version|default('local') }}">
   <link rel="stylesheet" href="/static/charter.css?v={{ static_version|default('local') }}">
   <link rel="stylesheet" href="/static/console.css?v={{ static_version|default('local') }}&amp;flow=console-navigation-v2">
+  <link rel="stylesheet" href="/static/site-search.css?v={{ static_version|default('local') }}">
   {% block head_extra %}{% endblock %}
   <script defer src="/static/console.js?v={{ static_version|default('local') }}&amp;flow=console-navigation-v2"></script>
+  <script defer src="/static/site-chrome.js?v={{ static_version|default('local') }}"></script>
   {% block scripts %}{% endblock %}
 <link rel="stylesheet" href="/static/content-layout.css?v={{ static_version|default('local') }}">
 <script defer src="/static/content-layout.js?v={{ static_version|default('local') }}"></script>
 {% if brand_theme is defined and brand_theme() == "nyte" %}<script src="/static/nyte-page.js?v={{ static_version|default('local') }}"></script><link rel="stylesheet" href="/static/nyte-theme.css?v={{ static_version|default('local') }}">{% endif %}</head>
 <body class="console">
   {#- Console header. It shares only the brand home link (_brand.html) with the
-      public header in public/_nav.html; the rest differs on purpose: a dark
-      workspace bar with Help and Account menus in place of model search, the
-      marketing links and Sign in, and on phones the Menu button opens the
-      workspace sidebar (these utilities move into it) instead of a link drawer.
-      Styles live in static/console.css and behaviour in static/console.js. -#}
+      public header in public/_nav.html and the search dialog
+      (_site_search_dialog.html, opened by the button below or Cmd/Ctrl+K).
+      The rest differs on purpose: a dark workspace bar with Help and Account
+      menus in place of the marketing links and Sign in, and search that also
+      covers console pages, actions, API keys and docs. On phones the Menu
+      button opens the workspace sidebar (these utilities move into it)
+      instead of a link drawer. Styles live in static/console.css and
+      behaviour in static/console.js and static/site-chrome.js. -#}
   <header class="console-topbar">
     {% include "_brand.html" %}
+    {% set search_extra = console_search|default(none) %}
+    <button type="button" class="console-search" data-open-search aria-haspopup="dialog" aria-label="{{ ('Search console, API keys, models and docs' if search_extra.keys_url else 'Search console, models and docs') if search_extra else 'Search models' }}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg><span class="console-search-label" aria-hidden="true">{{ 'Search console, models, docs' if search_extra else 'Search models' }}</span><kbd aria-hidden="true">⌘K</kbd></button>
     <div class="console-utilities">
       <nav class="console-topnav" aria-label="Resources">
+        <button type="button" class="console-search-menu" data-open-search aria-haspopup="dialog">Search</button>
         <a href="/models">Models</a>
         <a href="/docs">Docs</a>
         <details class="console-header-menu"><summary>Help</summary><div class="console-menu-links">
@@ -77,9 +86,13 @@
       {% if provider_mode %}
       <div class="sidebar-group">
         <div class="sidebar-label">Provider operations</div>
-        <a href="/provider/{{ selected_provider }}" class="sidebar-link active">Overview</a>
-        <a href="#request-export" class="sidebar-link">Request export</a>
+        <a href="/provider/{{ selected_provider }}" class="sidebar-link{{ ' active' if not active else '' }}">Overview</a>
+        <a href="{{ '/provider/' ~ selected_provider if active in ('pool-offers', 'pool-statement') else '' }}#request-export" class="sidebar-link">Request export</a>
         <a href="/providers/marketplace" class="sidebar-link">Reliability contract</a>
+        {% if pool_enabled %}
+        <a href="/provider/{{ selected_provider }}/offers" class="sidebar-link{{ ' active' if active == 'pool-offers' else '' }}">Pool offers</a>
+        <a href="/provider/{{ selected_provider }}/pool" class="sidebar-link{{ ' active' if active == 'pool-statement' else '' }}">Pool statement</a>
+        {% endif %}
       </div>
       {% else %}
       <div class="sidebar-group">
@@ -87,6 +100,9 @@
         <a href="/console/api-keys" class="sidebar-link {{ 'active' if active == 'api-keys' else '' }}">API Keys</a>
         <a href="/console/credits" class="sidebar-link {{ 'active' if active == 'credits' else '' }}">Credits</a>
         <a href="/console/activity" class="sidebar-link {{ 'active' if active == 'activity' else '' }}">Observability</a>
+        {% if pool_enabled %}
+        <a href="/console/pool" class="sidebar-link {{ 'active' if active == 'pool' else '' }}">Pool</a>
+        {% endif %}
       </div>
       <details class="sidebar-group console-configuration" open>
         <summary>Configuration</summary>
@@ -111,5 +127,6 @@
     </main>
   </div>
   {% if not provider_mode and not api_keys_classic|default(false) %}{% include "console/_social_rewards.html" %}{% endif %}
+  {% include "_site_search_dialog.html" %}
 </body>
 </html>

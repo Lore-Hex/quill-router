@@ -52,7 +52,7 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: '.node-version'
-      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - run: uv sync --frozen --no-dev
       - run: npm install --prefix /tmp/exchange-browser playwright@1.63.0
       - run: /tmp/exchange-browser/node_modules/.bin/playwright install --with-deps chromium
@@ -61,6 +61,7 @@ jobs:
         env:
           NODE_PATH: /tmp/exchange-browser/node_modules
         run: |
+          python scripts/deploy/verify_pelikan.py --stage-nyte-preview /tmp/token-exchange-build
           python -m http.server 8089 --bind 127.0.0.1 --directory /tmp/token-exchange-build &
           static_pid=$!
           trap 'kill "$static_pid"' EXIT
@@ -76,6 +77,7 @@ jobs:
           node sites/token-exchange/verify-verified.cjs http://127.0.0.1:8089
           node sites/token-exchange/verify-press.cjs http://127.0.0.1:8089
           node sites/token-exchange/verify-index.cjs http://127.0.0.1:8089
+          node sites/token-exchange/verify-pool-prices.cjs http://127.0.0.1:8089
           NYTE_BUY_SHOTS=/tmp/nyte-buy-shots node sites/token-exchange/verify-buy.cjs http://127.0.0.1:8089
       - name: Stale data and every component-state combination
         env:

@@ -89,6 +89,18 @@ def _credit_for(store: Any, email: str, *, limit: int | None, credit: int = CRED
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("previous", [0, 30_000, 300_000])
+def test_new_default_does_not_replace_or_repeat_a_historical_grant(backend: str, previous: int) -> None:
+    store = BACKENDS[backend]()
+    current = Settings(environment="test").signup_trial_credit_microdollars
+    old_email, new_email = "old@gmail.com", "new@gmail.com"
+    assert _credit_for(store, old_email, limit=None, credit=previous) == previous
+    assert _credit_for(store, new_email, limit=None, credit=current) == 300_000
+    assert _credit_for(store, old_email, limit=None, credit=current) == previous
+    assert _credit_for(store, new_email, limit=None, credit=current) == 300_000
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
 def test_only_first_accounts_on_a_domain_get_credit(backend: str) -> None:
     store = BACKENDS[backend]()
     credits = [_credit_for(store, f"u{i}@Corp.Example", limit=3) for i in range(5)]
@@ -111,8 +123,8 @@ def test_returning_user_and_zero_credit_signup_do_not_use_the_allowance(backend:
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_capped_signup_is_not_enrolled_in_social_rewards(backend: str) -> None:
     store = BACKENDS[backend]()
-    assert _credit_for(store, "a@corp.example", limit=1, credit=150_000, issuer="issuer") == 150_000
-    assert _credit_for(store, "b@corp.example", limit=1, credit=150_000, issuer="issuer") == 0
+    assert _credit_for(store, "a@corp.example", limit=1, credit=30_000, issuer="issuer") == 30_000
+    assert _credit_for(store, "b@corp.example", limit=1, credit=30_000, issuer="issuer") == 0
     a = store.find_user_by_email("a@corp.example")
     b = store.find_user_by_email("b@corp.example")
     assert store.get_social_reward_enrollment(a.id) is not None
@@ -158,7 +170,7 @@ def _google_signup(client: TestClient, email: str) -> int:
 
 def test_google_signups_on_one_workspace_domain_stop_getting_credit(google_client: TestClient) -> None:
     allowance = STARTER_CREDIT_ACCOUNTS_PER_DOMAIN
-    farm = [_google_signup(google_client, f"bot{i}@farm.example") for i in range(allowance + 2)]
+    farm = [_google_signup(google_client, f"bot{i}@farmcorp.com") for i in range(allowance + 2)]
     assert farm[:allowance] == [CREDIT] * allowance
     assert farm[allowance:] == [0, 0]
     gmail = [_google_signup(google_client, f"person{i}@gmail.com") for i in range(allowance + 2)]

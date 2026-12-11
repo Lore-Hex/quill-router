@@ -26,6 +26,7 @@ PUBLIC_PATH_PATTERNS = (
     "/v1/coverage/openrouter",
     "/v1/analytics/events",
     "/v1/embeddings/models",
+    "/v1/rerank/models",
     # Anonymous image-catalog reads (#693). Exact-and-under patterns beat the
     # authenticated /images/* control wildcard by specificity, exactly as
     # /v1/models/* beats /v1/*; image GENERATION stays on control.
@@ -53,6 +54,7 @@ ACTIONS_PATH_PATTERNS = (
 )
 
 CONTROL_PATH_PATTERNS = (
+    "/trust/control-plane.json",
     "/token-exchange/reservations",
     "/v1",
     "/v1/*",
@@ -98,6 +100,8 @@ CONTROL_PATH_PATTERNS = (
     "/broadcast/*",
     "/payouts",
     "/payouts/*",
+    # Only the orders list. "/pool" itself stays with the public service.
+    "/pool/orders",
     "/custom-models",
     "/custom-models/*",
     "/user-models",
@@ -464,6 +468,21 @@ def rewrite_url_map(
         path_matchers[-1]["pathRules"].append(
             {"paths": list(GATEWAY_PATH_PATTERNS), "service": gateway_backend}
         )
+    # Terraform owns the font bucket. Preserve its rule only after installation;
+    # a control-plane rollout must not create it or silently erase it.
+    for matcher in existing.get("pathMatchers", []):
+        if matcher.get("name") != _MATCHER_NAME:
+            continue
+        for rule in matcher.get("pathRules", []):
+            paths = rule.get("paths", [])
+            if not any(p.startswith("/static/fonts/pelikan-v1/") for p in paths):
+                continue
+            manifest = Path(__file__).resolve().parents[2] / "infra/pelikan-v1.json"
+            expected = {f"/static/fonts/pelikan-v1/{name}" for name in json.loads(manifest.read_text())}
+            if (set(rule) != {"paths", "service"} or set(paths) != expected
+                    or not rule["service"].endswith("/global/backendBuckets/licensed-webfonts")):
+                raise ValueError("unexpected licensed font route; refusing to replace it")
+            path_matchers[-1]["pathRules"].append(copy.deepcopy(rule))
     # When enabled, exact paths beat internal/* and gateway/* cutovers.
     # When disabled, emit nothing: their plain-service semantics stay intact.
     enabled = terminal_route_enabled()

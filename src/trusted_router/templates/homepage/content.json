@@ -18,7 +18,7 @@
     "footer"
   ],
   "nav": {
-    "search_placeholder": "Search 653 models",
+    "search_placeholder": "Search the model catalog",
     "search_shortcut": "⌘K",
     "links": [
       [
@@ -54,7 +54,7 @@
   "hero": {
     "headline": "Encrypt all your",
     "headline_emphasis": "AI chats",
-    "subtitle": "Access hundreds of models confidentially through a single OpenAI-compatible API.",
+    "subtitle": "Browse {breadth} with one OpenAI-compatible API. Choose an end-to-end encrypted route to run confidentially.",
     "four_words": [
       {
         "word": "Secure",
@@ -191,7 +191,7 @@
           "cost": "$0.000188"
         }
       ],
-      "footnote": "Parasail, Together, Wafer and Baseten also serve this model, at ZDR only. They are skipped because the request asked for Confidential.",
+      "footnote": "Parasail, Together, Wafer and Baseten also serve this model, at ZDR only. They are skipped because the request asked for Verified.",
       "real_vs_illustrative": {
         "real": [
           "model id",
@@ -214,12 +214,12 @@
     "E2EE": "Confidential compute with end-to-end encryption. The prompt stays encrypted until it reaches verified provider hardware."
   },
   "catalog": {
-    "headline": "653 models. Every route labeled.",
+    "headline": "Models and routing IDs. Every route labeled.",
     "browse_link": [
       "Browse all models →",
       "/models"
     ],
-    "count_label_all": "Popular · 6 of 653",
+    "count_label_all": "Popular models",
     "count_label_filtered": "6 shown",
     "filters": [
       {
@@ -232,9 +232,9 @@
         "means": "models with a ZDR route"
       },
       {
-        "label": "Confidential",
+        "label": "Verified",
         "key": "c",
-        "means": "models with a Confidential (E2EE) route"
+        "means": "models with a Verified (E2EE) route"
       }
     ],
     "columns": [
@@ -479,7 +479,7 @@
         {
           "alias": "trustedrouter/e2e",
           "short": "e2e",
-          "tooltip": "Confidential provider compute. For confidential workloads."
+          "tooltip": "Verified provider compute. For confidential workloads."
         },
         {
           "alias": "trustedrouter/eu",
@@ -540,7 +540,6 @@
     },
     "code_hint": "",
     "agent_prompt": "Migrate this project's LLM calls to TrustedRouter.\n\n1. Read https://trustedrouter.com/llms.txt and\n   https://trustedrouter.com/docs/migrate-from-openrouter\n2. Point every OpenAI-compatible client at\n   https://api.trustedrouter.com/v1 and read the key from\n   TRUSTEDROUTER_API_KEY. Keep request and response handling as is.\n3. Check every model ID against https://trustedrouter.com/models\n   and flag any that are missing.\n4. List calls that handle sensitive data and suggest\n   provider.min_privacy \"zdr\" or \"confidential\" for each.\n5. Run the tests, then show me the diff before committing.",
-    "agent_hint": "Paste into Claude Code, Cursor or Codex.",
     "copy_behavior": "Copy on the code panel copies the new version only (removed lines dropped, +/- markers stripped). Agent tab copies the prompt."
   },
   "verification": {
@@ -637,15 +636,15 @@
     "press": {
       "label": "In the press",
       "lead": {
-        "source": "VentureBeat",
-        "quote": "Challenging the dominance of major AI providers, TrustedRouter clears more than three billion encrypted tokens on a typical day across a catalog of more than 600 models and 100 providers.",
+        "source": "Bloomberg",
+        "quote": "TrustedRouter’s fix is confidential computing, where an AI model runs inside secured hardware that keeps prompts encrypted while they are processed.",
         "link": [
           "Read the story",
-          "https://venturebeat.com/technology/trustedrouter-launches-three-new-encrypted-fusion-models-that-combine-multiple-llms-including-one-exclusively-with-u-s-model-providers"
+          "https://www.bloomberg.com/news/newsletters/2026-11-26/trustedrouter-aims-to-give-companies-greater-privacy-with-ai"
         ]
       },
       "stories": [
-        ["Axios", "I was able to use a DeepSeek model in under 30 seconds.", "https://www.axios.com/2026/08/25/routing-is-coming-for-the-frontier-ai-labs"],
+        ["VentureBeat", "Challenging the dominance of major AI providers, TrustedRouter clears more than three billion encrypted tokens on a typical day.", "https://venturebeat.com/technology/trustedrouter-launches-three-new-encrypted-fusion-models-that-combine-multiple-llms-including-one-exclusively-with-u-s-model-providers"],
         ["Semafor", "Neither TrustedRouter nor the data center running the model can read a customer’s prompts or outputs.", "https://semafor.com/article/10/16/2026/openrouter-challenger-closes-seed-round"],
         ["The Information", "A storefront for businesses wanting to tap any AI model.", "https://www.theinformation.com/newsletters/the-briefing/anthropic-miss-peak-ipo-moment/"]
       ]

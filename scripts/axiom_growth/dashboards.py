@@ -10,6 +10,16 @@ from scripts.axiom_growth.admin_api import api, query
 
 DATASET='trustedrouter-marketing'
 INPUT_LIMIT=1000000
+TABLE=f"['{DATASET}']"
+ACQUISITION=TABLE+" | where event startswith 'acquisition.'"
+EVENT_SHARDS=tuple(ACQUISITION+f" | where hash(tostring(event_id),2)=={i}" for i in range(2))
+ONBOARDING_SOURCE=TABLE+" | where event in ('acquisition.onboarding_call_started','acquisition.onboarding_call_succeeded','acquisition.onboarding_call_failed')"
+
+
+def source(event):
+    return TABLE+f" | where event == '{event}'"
+
+
 DECL="""declare query_parameters (source_filter:string = '', medium_filter:string = '', campaign_filter:string = '', landing_filter:string = '', visitor_filter:string = '', age_days:long = 0);
 """
 FILTER="""
@@ -42,7 +52,7 @@ def snapshot(event):
     fields=', '.join(SNAPSHOT_FIELDS[event])
     extend = ', '.join(f"{f}=tostring(column_ifexists('{f}',''))" for f in SNAPSHOT_FIELDS[event] if f in NEW_FIELDS)
     defaults = ' | extend ' + extend if extend else ''
-    return f"['{DATASET}'] | where event == '{event}'" + defaults + f" | summarize arg_max(exported_at, {fields}) by event_id"
+    return source(event) + defaults + f" | summarize arg_max(exported_at, {fields}) by event_id"
 
 
 ACCOUNT_JOURNEYS = snapshot('growth.journey') + " | extend journey_key=iff(isnotempty(account_fingerprint), account_fingerprint, anonymous_fingerprint) | summarize arg_max(exported_at, " + ', '.join(SNAPSHOT_FIELDS['growth.journey']) + ") by journey_key"
@@ -54,11 +64,16 @@ JOURNEY=ACCOUNT_JOURNEYS+FILTER+"""
 USAGE=snapshot('growth.daily_usage')+FILTER
 # Console-only columns may not exist in the dataset yet; Axiom cannot carry a column_ifexists
 # default through arg_max, so they are grouping keys (stable per event_id) instead.
-EVENTS=f"""['{DATASET}'] | where event startswith 'acquisition.'
-| extend device_category=tostring(column_ifexists('device_category','')), reward_action=tostring(column_ifexists('reward_action',''))
-| summarize arg_max(exported_at, _time, event, anonymous_fingerprint, account_fingerprint, workspace_fingerprint, utm_source, utm_medium, utm_campaign, creative_id, landing_path, referrer_domain, customer_domain, amount_microdollars) by event_id, device_category, reward_action
-"""+FILTER
-FRESH=f"['{DATASET}'] | where event == 'growth.sync_completed' | summarize arg_max(_time, observed_through) | project Latest_export=todatetime(_time), Observed_through=todatetime(observed_through) | extend Minutes_behind=datetime_diff('minute',now(),Observed_through) | extend Status=iff(isnull(Observed_through) or Minutes_behind>15,'STALE: refresh delayed','Automatic refresh every 5 minutes')"
+EVENT_DEDUP="""
+| extend device_category=tostring(column_ifexists('device_category','')), reward_action=tostring(column_ifexists('reward_action','')), page_path=tostring(column_ifexists('page_path',''))
+| extend click_section=tostring(column_ifexists('click_section','')), click_kind=tostring(column_ifexists('click_kind','')), destination_path=tostring(column_ifexists('destination_path','')), destination_host=tostring(column_ifexists('destination_host',''))
+| summarize arg_max(exported_at, _time, event, anonymous_fingerprint, account_fingerprint, workspace_fingerprint, utm_source, utm_medium, utm_campaign, creative_id, landing_path, referrer_domain, customer_domain, amount_microdollars) by event_id, device_category, reward_action, page_path, click_section, click_kind, destination_path, destination_host
+"""
+# Shard on part of the original grouping key. All versions of a group reach the
+# same arg_max, while visitor counts, filters, ratios and top-N remain global.
+EVENT_UNION=EVENT_SHARDS[0]+EVENT_DEDUP+" | union ("+EVENT_SHARDS[1]+EVENT_DEDUP+")"
+EVENTS=EVENT_UNION+FILTER
+FRESH=source('growth.sync_completed')+" | summarize arg_max(_time, observed_through) | project Latest_export=todatetime(_time), Observed_through=todatetime(observed_through) | extend Minutes_behind=datetime_diff('minute',now(),Observed_through) | extend Status=iff(isnull(Observed_through) or Minutes_behind>15,'STALE: refresh delayed','Automatic refresh every 5 minutes')"
 REWARD_STAGES=(
     ('acquisition.console_api_keys_viewed','1 API keys page views'),
     ('acquisition.social_rewards_invitation_viewed','2 Invitation impressions'),
@@ -73,6 +88,21 @@ CONSOLE_EVENTS=EVENTS+f"""| where event in ({', '.join(repr(e) for e,_ in REWARD
 | extend device_category=iff(isempty(device_category),'unknown',device_category), internal_tagged=({INTERNAL_TAG})
 """
 CUSTOMER_CONSOLE=CONSOLE_EVENTS+"| where not(internal_tagged)\n"
+# The page the visitor was on, not landing_path. Device type and the sign-in page are recorded
+# from 2026-12 on; older rows show as unknown.
+PAGES_QUERY=EVENTS+f"""| where event in ('acquisition.landing_viewed','acquisition.landing_engaged','acquisition.sign_in_opened') and not({INTERNAL_TAG})
+| extend device_category=iff(isempty(device_category),'unknown',device_category), page_path=iff(isempty(page_path),'(unknown)',page_path)
+| summarize Visitors=dcountif(anonymous_fingerprint,event=='acquisition.landing_viewed'), Engaged=dcountif(anonymous_fingerprint,event=='acquisition.landing_engaged'), Sign_in_openers=dcountif(anonymous_fingerprint,event=='acquisition.sign_in_opened') by page_path, device_category
+| extend Sign_in_openers_per_100_engaged=iff(Engaged>0,round(100.0*Sign_in_openers/Engaged,1),real(null))
+| sort by Visitors desc | take 200
+"""
+# Shared click tracker (dashboard.ts). Destination is a page name for same-site links and a
+# host for outside links. Clicks are recorded from 2026-12 on.
+CLICKS_QUERY=EVENTS+f"""| where event=='acquisition.page.clicked' and not({INTERNAL_TAG})
+| extend device_category=iff(isempty(device_category),'unknown',device_category), page_path=iff(isempty(page_path),'(unknown)',page_path), Destination=case(isnotempty(destination_path),destination_path,isnotempty(destination_host),destination_host,'')
+| summarize Clickers=dcount(anonymous_fingerprint), Clicks=count() by page_path, click_section, click_kind, Destination, device_category
+| sort by Clickers desc | take 300
+"""
 DEVICE_QUERY=CUSTOMER_CONSOLE+"""| where event=='acquisition.console_api_keys_viewed' and isnotempty(account_fingerprint)
 | summarize Desktop=countif(device_category=='desktop'), Mobile=countif(device_category=='mobile'), Tablet=countif(device_category=='tablet'), Unknown=countif(device_category=='unknown'), Views=count() by account_fingerprint
 | extend Device_group=case(Desktop>0 and Mobile==0 and Tablet==0 and Unknown==0,'Desktop only',Mobile>0 and Desktop==0 and Tablet==0 and Unknown==0,'Mobile only',Tablet>0 and Desktop==0 and Mobile==0 and Unknown==0,'Tablet only',Unknown>0 and Desktop==0 and Mobile==0 and Tablet==0,'Unknown only','Multiple categories')
@@ -90,7 +120,7 @@ INTERNAL_QUERY=CONSOLE_EVENTS+"""| summarize Records=count(), Internal_tagged=co
 | sort by event asc
 """
 
-ONBOARDING=f"""['{DATASET}'] | where event in ('acquisition.onboarding_call_started','acquisition.onboarding_call_succeeded','acquisition.onboarding_call_failed')
+ONBOARDING=ONBOARDING_SOURCE+"""
 | extend attempt_id=tostring(column_ifexists('attempt_id','')), failure_reason=tostring(column_ifexists('failure_reason','')), http_status=tolong(column_ifexists('http_status',0)), elapsed_ms=tolong(column_ifexists('elapsed_ms',0))
 | where isnotempty(attempt_id)
 | summarize _time=min(_time) by event_id, event, anonymous_fingerprint, attempt_id, failure_reason, http_status, elapsed_ms, utm_source, utm_medium, utm_campaign, landing_path
@@ -101,7 +131,7 @@ ATTEMPTS=ONBOARDING+"""
 | extend Matched_success=Starts>0 and Successes>0 and Failures==0, Matched_failure=Starts>0 and Failures>0 and Successes==0
 | extend Complete=Matched_success or Matched_failure, Missing_outcome=Starts>0 and Successes==0 and Failures==0
 """
-GATEWAY=f"""['{DATASET}'] | where event=='growth.gateway_attempt'
+GATEWAY=source('growth.gateway_attempt')+"""
 | extend paired=tobool(column_ifexists('paired',false)), gateway_outcome=tostring(column_ifexists('gateway_outcome','')), route=tostring(column_ifexists('route','')), http_status=tolong(column_ifexists('http_status',0)), started_at=tostring(column_ifexists('started_at','')), finished_at=tostring(column_ifexists('finished_at','')), billing_account_fingerprint=tostring(column_ifexists('billing_account_fingerprint',''))
 | summarize arg_max(exported_at, _time, paired, gateway_outcome, route, http_status, started_at, finished_at, account_fingerprint, billing_account_fingerprint) by event_id
 """
@@ -203,7 +233,7 @@ def build():
         ('Ordered funnel and conversion percentages','Table',funnel_query(),12),
         ('Welcome test: matched attempts only (browser-reported, not all API traffic)','Table',onboarding_query(),12),
         ('GCP pre-activation HTTP attempts: 200 is not completed inference','Table',GATEWAY+" | summarize Attempts=count(), Matched=countif(paired), Http_errors=countif(paired and http_status>=400), Missing_start=countif(gateway_outcome=='missing_start'), Missing_end=countif(gateway_outcome=='pending'), Conflicting=countif(gateway_outcome=='conflicting') | extend Http_error_pct=iff(Matched>0,round(100.0*Http_errors/Matched,2),real(null))",12),
-        ('Gateway and billing-owner feed freshness','Table',f"['{DATASET}'] | where event=='growth.sync_completed' | extend gateway_status=tostring(column_ifexists('gateway_status','not enabled')), gateway_observed_through=tostring(column_ifexists('gateway_observed_through','')), billing_owners_observed_through=tostring(column_ifexists('billing_owners_observed_through','')), billing_owner_status=tostring(column_ifexists('billing_owner_status','not enabled')) | summarize arg_max(_time, gateway_status, gateway_observed_through, billing_owners_observed_through, billing_owner_status) | project Gateway_status=gateway_status, Gateway_through=todatetime(gateway_observed_through), Billing_owner_status=billing_owner_status, Billing_owner_snapshot=todatetime(billing_owners_observed_through)",12),
+        ('Gateway and billing-owner feed freshness','Table',source('growth.sync_completed')+" | extend gateway_status=tostring(column_ifexists('gateway_status','not enabled')), gateway_observed_through=tostring(column_ifexists('gateway_observed_through','')), billing_owners_observed_through=tostring(column_ifexists('billing_owners_observed_through','')), billing_owner_status=tostring(column_ifexists('billing_owner_status','not enabled')) | summarize arg_max(_time, gateway_status, gateway_observed_through, billing_owners_observed_through, billing_owner_status) | project Gateway_status=gateway_status, Gateway_through=todatetime(gateway_observed_through), Billing_owner_status=billing_owner_status, Billing_owner_snapshot=todatetime(billing_owners_observed_through)",12),
         ('GCP gateway rejections by route and HTTP status','Table',GATEWAY+" | where http_status>=400 | summarize Attempts=count(), Matched=countif(paired), Linked_accounts=dcountif(account_fingerprint,isnotempty(account_fingerprint)) by route, http_status | sort by Attempts desc",12),
         ('Observed first gateway attempts before activation: prospective GCP coverage','Table',JOURNEY+" | summarize Signups=countif(has_signup), Observed_attempts=countif(isnotempty(first_gateway_attempt_at)), Observed_http_failures=countif(isnotempty(first_gateway_http_error_at)), Activated_with_start=countif(active_after_signup and isnotempty(first_gateway_attempt_at)) | extend Attempt_to_activation_pct=iff(Observed_attempts>0,round(100.0*Activated_with_start/Observed_attempts,2),real(null))",12),
         ('Welcome test failures: reason and HTTP status','Table',ONBOARDING+" | where event=='acquisition.onboarding_call_failed' | summarize Attempts=count() by failure_reason, http_status | sort by Attempts desc",12),
@@ -226,6 +256,8 @@ def build():
         ('Onboarding experiment: exposed accounts, not assigned visitors','Table',experiment_query(),12),
         ('First source versus latest tagged source','Table',JOURNEY+' | summarize Visitors=count(), Signups=countif(has_signup), Activated=countif(active_after_signup), Purchasers=countif(paid_after_signup) by first_source, last_source, first_touch_basis | sort by Signups desc | take 40',12),
         ('Content carried by each conversion event','Table',EVENTS+" | where event in ('acquisition.signup_completed','acquisition.first_successful_api_call','acquisition.credit_purchase_completed') | summarize Visitors=dcount(anonymous_fingerprint), Events=count() by event, landing_path, utm_source, utm_campaign | sort by Visitors desc | take 60",12),
+        ('Pages by device: visitors, engaged and sign-in opens on that page','Table',PAGES_QUERY,12),
+        ('Clicks by page, section and destination','Table',CLICKS_QUERY,12),
         ('Referring domains','Table',by_dimension('referrer_domain'),12),
         ('Tag and content coverage','Table',JOURNEY+" | summarize Journeys=count(), Known_source=countif(utm_source!='(unknown)'), Named_campaign=countif(isnotempty(utm_campaign)), Known_landing=countif(landing_path !in ('(other)','(unknown)')), Stored_first_touch=countif(first_touch_basis=='stored_cookie') | extend Tagged_campaign_pct=round(100.0*Named_campaign/Journeys,1), Known_landing_pct=round(100.0*Known_landing/Journeys,1)",12),
       ]),
@@ -254,6 +286,36 @@ def build():
     ]
 
 
+RAW_INPUTS = {
+    **{f'acquisition shard {i}': shard for i, shard in enumerate(EVENT_SHARDS)},
+    'onboarding': ONBOARDING_SOURCE,
+    **{event: source(event) for event in (
+        'growth.journey', 'growth.daily_usage', 'growth.gateway_attempt', 'growth.sync_completed',
+    )},
+}
+
+
+def validate_inputs(dashboards, end):
+    # Refuse a new, unbudgeted scan, including a new leg of a union.
+    for document in dashboards:
+        for chart in document['dashboard']['charts']:
+            unchecked = chart['query']['apl']
+            for prefix in RAW_INPUTS.values():
+                unchecked = unchecked.replace(prefix+' |', ' |').replace(prefix+'\n|', '\n|')
+            if TABLE in unchecked:
+                raise ValueError('Unbudgeted data source in '+chart['name'])
+
+    counts = {}
+    # Count the union only after each raw input has passed its own bound.
+    for label, apl in {**RAW_INPUTS, 'deduplicated acquisition union': EVENT_UNION}.items():
+        result = query(apl+' | summarize Rows=count()', end=end)
+        count = result['tables'][0]['columns'][0][0]
+        if type(count) is not int or not 0 <= count < INPUT_LIMIT:
+            raise ValueError(f'Input bound failed for {label}: {count!r} (limit {INPUT_LIMIT})')
+        counts[label] = count
+    return counts
+
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--publish',action='store_true')
@@ -269,17 +331,16 @@ def main():
         print('PASS matched-attempt APL arithmetic fixture',flush=True)
         validate_console()
         print('PASS console reward stage and filter APL fixture',flush=True)
-        result=query(f"['{DATASET}'] | summarize Rows=count()")
-        raw_rows=result['tables'][0]['columns'][0][0]
-        if raw_rows >= INPUT_LIMIT:
-            raise SystemExit('Input bound reached; partition queries before publication')
+        end=dt.datetime.now(dt.UTC).isoformat()
+        inputs=validate_inputs(dashboards,end)
+        print('PASS bounded inputs '+json.dumps(inputs),flush=True)
         for document in dashboards:
             for chart in document['dashboard']['charts']:
                 apl=chart['query']['apl']
                 if not apl:
                     continue
                 try:
-                    result=query(apl)
+                    result=query(apl,end=end)
                     counts=[len(t['columns'][0]) if t['columns'] else 0 for t in result['tables']]
                     validations.append({'dashboard':document['uid'],'chart':chart['name'],'rows':sum(counts),'partial':False,'estimated':False})
                     print('PASS '+chart['name']+' '+str(counts),flush=True)
@@ -290,7 +351,7 @@ def main():
                 except ValueError as exc:
                     failures.append({'chart':chart['name'],'error':str(exc)})
                     print('FAIL '+chart['name']+' '+str(exc),flush=True)
-        Path('query-validation.json').write_text(json.dumps({'passed':validations,'failed':failures},indent=2))
+        Path('query-validation.json').write_text(json.dumps({'through':end,'inputs':inputs,'passed':validations,'failed':failures},indent=2))
         if failures:
             raise SystemExit('Dashboard publication blocked by query failures')
     if args.publish:

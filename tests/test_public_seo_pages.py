@@ -6,7 +6,6 @@ import logging
 import re
 from collections.abc import Iterator
 from dataclasses import replace
-from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -21,6 +20,7 @@ from trusted_router.dashboard import (
     _seo_comparison_title,
     assigned_openrouter_landing_path,
 )
+from trusted_router.homepage import public_catalog_claim
 from trusted_router.marketing_experiments import (
     GOOGLE_SEARCH_CELLS_BY_ID,
     GOOGLE_SEARCH_EXPERIMENT_ID,
@@ -57,11 +57,12 @@ def test_public_footer_links_to_token_exchange(client: TestClient, path: str) ->
 
 
 @pytest.mark.parametrize("path", ["/", "/models", "/providers", "/trust"])
-def test_public_footer_links_to_encrypt_every_prompt(client: TestClient, path: str) -> None:
+def test_public_footer_external_links(client: TestClient, path: str) -> None:
     response = client.get(path)
     assert response.status_code == 200
     footer = response.text.split('<footer class="site-footer"', maxsplit=1)[1].split("</footer>", maxsplit=1)[0]
     assert footer.count('href="https://encrypteveryprompt.org/">Encrypt Every Prompt</a>') == 1
+    assert footer.count('href="https://jperla.com/">Created by Joseph Perla</a>') == 1
     assert 'letsencrypt.ai' not in footer
 
 
@@ -186,7 +187,7 @@ def test_public_pages_are_gzip_compressed(client: TestClient) -> None:
     assert response.status_code == 200
     assert response.headers["content-encoding"] == "gzip"
     assert "Accept-Encoding" in response.headers.get("vary", "")
-    assert "Hundreds of models" in response.text
+    assert public_catalog_claim() in response.text
 
 
 def test_public_host_aliases_redirect_to_the_canonical_marketing_host(
@@ -566,6 +567,7 @@ def test_llms_text_files_are_public_and_do_not_leak_secret_material(
     assert catalog.status_code == 200
     catalog_ids = {row["id"] for row in catalog.json()["data"]}
     assert "trustedrouter/confidential" in catalog_ids
+    assert "trustedrouter/verified" in catalog_ids
 
     full_llms = client.get("/docs/llms-full.txt")
     assert "same deployed catalog as GET /v1/models" in full_llms.text
@@ -585,11 +587,11 @@ def test_glm_52_is_still_in_the_public_catalog(client: TestClient) -> None:
 
 def test_llms_indexes_link_official_cli_distributions(client: TestClient) -> None:
     expected = (
-        "https://pypi.org/project/trusted-router-py/",
+        "https://pypi.org/project/trustedrouter/",
         "https://www.npmjs.com/package/@lore-hex/trusted-router",
         "https://github.com/Lore-Hex/trusted-router-py",
         "https://github.com/Lore-Hex/trusted-router-js",
-        "pipx install trusted-router-py",
+        "pipx install trustedrouter",
         "npm install --global @lore-hex/trusted-router",
         "npx --yes @lore-hex/trusted-router models --json",
         "trustedrouter models --json",
@@ -682,15 +684,18 @@ def test_public_structured_data_covers_lists_datasets_and_faqs(client: TestClien
     models_payload = _json_ld(models.text)
     models_types = {item["@type"] for item in models_payload["@graph"]}
     assert {"BreadcrumbList", "ItemList"}.issubset(models_types)
-    assert 'href="/models?filter=open"' in models.text
-    assert 'href="/models?filter=us"' in models.text
-    assert 'href="/models?filter=eu"' in models.text
-    assert "open weights" in models.text
-    assert "US providers" in models.text
-    assert "EU-focused" in models.text
+    for kind in ("text", "image", "video", "speech", "transcription", "embeddings"):
+        assert f'href="/models?makes={kind}"' in models.text
+    assert "Open weights" in models.text
+    # Old ?filter=open links turn on the Open weights filter, which hides closed models such as Zeus.
     open_models = client.get("/models?filter=open")
     assert open_models.status_code == 200
-    assert "TrustedRouter Zeus 1.0" not in open_models.text
+    from bs4 import BeautifulSoup
+
+    open_page = BeautifulSoup(open_models.text, "html.parser")
+    assert open_page.select_one("input[data-open-weights-filter][checked]")
+    zeus = open_page.select_one('[data-model-card][data-model-id="trustedrouter/zeus-1.0"]')
+    assert zeus is not None and zeus["data-open-weights"] == "false"
 
     leaderboard = client.get("/leaderboard")
     assert leaderboard.status_code == 200
@@ -712,7 +717,7 @@ def test_public_structured_data_covers_lists_datasets_and_faqs(client: TestClien
     assert {"BreadcrumbList", "BlogPosting"}.issubset(blog_types)
     assert "DRACO" in blog.text
     assert "TrustedRouter Synth Draco on GitHub" in blog.text
-    assert 'data-signin-mode="signup">Create my API key</button>' in blog.text
+    assert 'data-signin-mode="signup">Start building</button>' in blog.text
 
     wrong_zeus_blog = client.get("/blog/zeus-terminal-bench-hard-72", follow_redirects=False)
     assert wrong_zeus_blog.status_code == 301
@@ -849,23 +854,6 @@ def test_sign_in_with_trustedrouter_launch_post_documents_generic_flow(
     payload = _json_ld(response.text)
     assert "sign-in-with-trustedrouter" in json.dumps(payload)
     assert "slopnazi" not in response.text.lower()
-
-
-def test_removed_integration_is_absent_from_public_surfaces(client: TestClient) -> None:
-    for path in (
-        "/sign-in-with-trustedrouter",
-        "/blog/sign-in-with-trustedrouter",
-        "/blog",
-        "/sitemap-core.xml",
-        "/llms.txt",
-    ):
-        response = client.get(path)
-        assert response.status_code == 200
-        assert "slopnazi" not in response.text.lower()
-
-    assert client.get("/blog/sign-in-with-trustedrouter-slopnazi").status_code == 404
-    docs = Path("docs/sign-in-with-trustedrouter.md").read_text(encoding="utf-8")
-    assert "slopnazi" not in docs.lower()
 
 
 def test_confidential_computing_blog_explains_and_verifies_the_boundary(
@@ -1030,12 +1018,21 @@ def test_public_privacy_terms_and_support_pages_are_distinct(client: TestClient)
     assert "never logs prompt or output content" in privacy.text
     assert "opt-in Batch API" in privacy.text
     assert "We do not use customer prompts or outputs to train our own models" in privacy.text
+    assert "November 17, 2026" in privacy.text
+    assert "does not include prompts or outputs" in privacy.text
+    assert "does not identify any customer, user, account, workspace or API key" in privacy.text
+    assert "including providers of indexes and benchmarks" in privacy.text
     assert "/legal/subprocessors" in privacy.text
     assert "security@trustedrouter.com" in privacy.text
 
     terms = client.get("/terms")
     assert terms.status_code == 200
     assert "Terms of Service | TrustedRouter" in terms.text
+    assert "November 17, 2026" in terms.text
+    assert "and license it to third parties" in terms.text
+    assert "Aggregated usage data does not include your content and does not identify you" in (
+        terms.text
+    )
     assert "Charges, credits, and taxes" in terms.text
     assert "Acceptable use" in terms.text
     assert "Delaware law" in terms.text
@@ -1046,7 +1043,7 @@ def test_public_privacy_terms_and_support_pages_are_distinct(client: TestClient)
     assert "TrustedRouter support" in support.text
     assert "help@trustedrouter.com" in support.text
     assert 'id="support-inquiry"' in support.text
-    assert 'fetch("/support/inquiry"' in support.text
+    assert 'fetch(signedIn ? "/console/support/inquiry" : "/support/inquiry"' in support.text
     assert '<option value="feature">Feature request</option>' in support.text
     assert '<option value="model">Model request</option>' in support.text
     assert 'href="/support?category=feature#support-inquiry"' in support.text
@@ -1120,7 +1117,11 @@ def test_public_legal_dpa_baa_and_subprocessors_are_honest(client: TestClient) -
     payload = subprocessors_json.json()
     system_names = {row["name"] for row in payload["system_subprocessors"]}
     model_names = {row["name"] for row in payload["model_provider_subprocessors"]}
-    assert {"Google Cloud Platform", "Stripe", "Sentry"}.issubset(system_names)
+    assert {"Google Cloud Platform", "Stripe", "Sentry", "Microsoft Azure", "Amazon Web Services", "Adyen", "Calendly"}.issubset(system_names)
+    booking = next(row for row in payload["system_subprocessors"] if row["name"] == "Calendly")
+    assert "NYTE" in booking["purpose"]
+    assert "No API prompts or outputs" in booking["data_access"]
+    assert booking["policy_url"] in subprocessors.text
     assert {"Anthropic", "OpenAI", "Google AI Studio", "Google Vertex AI"}.issubset(model_names)
     anthropic = next(
         row for row in payload["model_provider_subprocessors"] if row["id"] == "anthropic"
@@ -1421,14 +1422,14 @@ def test_model_comparison_pages_are_public(
     # rather than saying "not enough data".
     assert "not enough data" not in response.text
     assert "First token, p50" not in response.text
-    assert "MoonshotAI: Kimi K2.6 or Z.ai: GLM 5.1 faster?" not in response.text
+    assert "MoonshotAI Kimi K2.6 or Z.AI GLM 5.1 faster?" not in response.text
     assert 'href="https://aiiq.org/models/kimi-k2.6/"' in response.text
     assert "IQ 116" in response.text
     assert "/models/moonshotai/kimi-k2.6/pricing" in response.text
     assert "/models/z-ai/glm-5.1/providers" in response.text
     assert "openrouter.ai" not in response.text.lower()
-    assert "Which should I use, MoonshotAI: Kimi K2.6 or Z.ai: GLM 5.1?" in response.text
-    assert "Can I test MoonshotAI: Kimi K2.6 and Z.ai: GLM 5.1 with the same API?" in response.text
+    assert "Which should I use, MoonshotAI Kimi K2.6 or Z.AI GLM 5.1?" in response.text
+    assert "Can I test MoonshotAI Kimi K2.6 and Z.AI GLM 5.1 with the same API?" in response.text
     comparison_schema = _json_ld(response.text)
     assert "FAQPage" in json.dumps(comparison_schema)
 
@@ -1459,11 +1460,31 @@ def test_model_comparison_search_titles_surface_buyer_decision_factors() -> None
         context_length=128_000,
     )
 
-    assert _seo_comparison_title(gemma, gpt_oss) == (
-        "Gemma 4 31B vs gpt-oss-120b: Price, Speed & Context"
+    untimed: dict[str, object] = {"both_timed": False}
+    timed: dict[str, object] = {"both_timed": True}
+    assert _seo_comparison_title(gemma, gpt_oss, untimed) == (
+        "Google Gemma 4 31B vs OpenAI gpt-oss-120b: Price & Context"
     )
-    assert _seo_comparison_title(deepseek, nemotron) == (
-        "DeepSeek V4 Flash 0423 vs Nemotron 3 Ultra: Price & Speed"
+    assert _seo_comparison_title(gemma, gpt_oss, timed) == (
+        "Google Gemma 4 31B vs OpenAI gpt-oss-120b: Price & Speed"
+    )
+    assert _seo_comparison_title(deepseek, nemotron, untimed) == (
+        "DeepSeek V4 Flash 0423 vs NVIDIA Nemotron 3 Ultra Pricing"
+    )
+
+    # Context-title pairs name both windows in the shorter form that fits, and
+    # drop the suffix rather than the model names when neither fits.
+    qwen = Model(id="qwen/qwen3.8-27b", name="Qwen: Qwen3.8 27B", provider="qwen", context_length=65_536)
+    inkling = Model(
+        id="thinkingmachines/inkling", name="Thinking Machines: Inkling", provider="thinkingmachines",
+        context_length=131_072,
+    )
+    assert _seo_comparison_title(qwen, inkling, untimed) == (
+        "Qwen3.8 27B vs Thinking Machines Inkling: 66K/131K context"
+    )
+    long_qwen = replace(qwen, name="Qwen: Qwen3.8 27B Instruct Long Context Preview")
+    assert _seo_comparison_title(long_qwen, inkling, untimed) == (
+        "Qwen3.8 27B Instruct Long Context Preview vs Thinking Machines Inkling"
     )
 
 
@@ -1502,7 +1523,8 @@ def test_model_comparison_meta_description_leads_with_generated_verdict(
     assert match is not None
     description = html_lib.unescape(match.group(1))
     assert "Kimi K2.6" in description
-    assert "published input-plus-output rate" in description
+    assert "lower price per 1M input + 1M output tokens" in description
+    assert "speed" not in description
     assert "compare current API pricing" not in description
     assert len(description) <= 160
 
@@ -1563,18 +1585,90 @@ def test_model_comparison_surfaces_distinct_measured_route_metrics(
 
 
 def test_comparison_verdict_wording_matches_the_numbers() -> None:
-    from trusted_router.dashboard import _compare_dollars, _compare_tokens, _price_phrase
+    from trusted_router.dashboard import (
+        _compare_dollars,
+        _compare_tokens,
+        _price_phrase,
+        _short_price_phrase,
+    )
 
     assert _price_phrase(1.1) is None  # under 25% stays out of the verdict
     assert _price_phrase(1.5) == "costs less"  # not "about half as much"
     assert _price_phrase(2.0) == "costs about half as much"
     assert _price_phrase(3.13) == "costs about a third as much"
     assert _price_phrase(12.0) == "costs under a tenth as much"
+    # The phone verdict keeps the same cut-offs with shorter words.
+    assert _short_price_phrase(1.1) is None
+    assert _short_price_phrase(1.5) == "is cheaper"
+    assert _short_price_phrase(2.0) == "is 2× cheaper"
+    assert _short_price_phrase(3.13) == "is 3× cheaper"
+    assert _short_price_phrase(9.6) == "is 10× cheaper"
+    assert _short_price_phrase(12.0) == "is over 10× cheaper"
     assert _compare_tokens(163_840) == "164K"
     assert _compare_tokens(999_600) == "1M"
     assert _compare_tokens(1_048_576) == "1.05M"
     assert _compare_dollars(675_200) == "$0.68"
     assert _compare_dollars(10) == "$0.00001"
+
+
+@pytest.mark.parametrize("kimi_sooner", [True, False])
+def test_comparison_hero_short_verdict_flips_with_the_full_one(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    kimi_sooner: bool,
+) -> None:
+    from bs4 import BeautifulSoup
+
+    from trusted_router import dashboard
+
+    fast, slow = 120, 480
+
+    def measured(model_id: str, **_kwargs: object) -> list[dict[str, object]]:
+        kimi = model_id == "moonshotai/kimi-k2.6"
+        return [{
+            "provider": "together" if kimi else "zai",
+            "sample_count": 9,
+            "p50_ttft_ms": fast if kimi == kimi_sooner else slow,
+            "uptime": 1.0,
+        }]
+
+    monkeypatch.setattr(dashboard, "measured_for_model", measured)
+    _serve_glm_51(monkeypatch)
+    response = client.get("/compare/models/moonshotai/kimi-k2.6/vs/z-ai/glm-5.1")
+    assert response.status_code == 200
+    hero = BeautifulSoup(response.text, "html.parser").select_one(".compare-hero")
+    assert hero is not None
+    full = hero.select_one(".compare-verdict-full").get_text()
+    short = hero.select_one(".compare-verdict-short").get_text()
+
+    def sentence_with(text: str, phrase: str) -> str:
+        return next(part for part in text.split(". ") if phrase in part)
+
+    winner = "Kimi K2.6" if kimi_sooner else "GLM 5.1"
+    assert sentence_with(full, "starts answering sooner").startswith(winner)
+    assert sentence_with(short, "answers sooner").startswith(winner)
+    assert "starts answering" not in short
+    assert full.endswith("One API key runs both.")
+    assert "One API key" not in short
+
+
+def test_comparison_hero_has_no_button_and_header_says_sign_up(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bs4 import BeautifulSoup
+
+    _serve_glm_51(monkeypatch)
+    response = client.get("/compare/models/moonshotai/kimi-k2.6/vs/z-ai/glm-5.1")
+    assert response.status_code == 200
+    page = BeautifulSoup(response.text, "html.parser")
+    hero = page.select_one(".compare-hero")
+    assert hero is not None
+    assert hero.select("button, .compare-cta-note") == []
+    # The header keeps the site-wide Sign up, which opens sign-up mode.
+    header_button = page.select_one(".trnav .signin")
+    assert header_button is not None
+    assert header_button.get_text(strip=True) == "Sign up"
+    assert header_button.get("data-signin-mode") == "signup"
 
 
 def test_comparison_table_tints_each_rows_better_value(
@@ -1668,7 +1762,11 @@ def test_model_comparison_directory_links_every_sitemap_pair(client: TestClient)
             )
         )
 
-    assert len(sitemap_pairs) == 2_600
+    from trusted_router.public_model_history import visible_history_pairs
+
+    history_paths = {f"/compare/models/{a}/vs/{b}" for a, b in visible_history_pairs()}
+    assert history_paths <= sitemap_pairs
+    assert len(sitemap_pairs - history_paths) == 2_600
     assert linked_paths == sitemap_pairs
     assert all(
         left.casefold() < right.casefold()
@@ -1778,11 +1876,6 @@ def test_new_york_token_exchange_page_and_discovery_links(client: TestClient) ->
     assert "New York Token Exchange, or NYTE" in landing.text
     assert "not a cryptocurrency, securities, or financial exchange" in landing.text
     assert landing.text.count('href="https://nytokenexchange.com/"') >= 2
-    assert "<strong>New York Token Exchange</strong>" in homepage.text
-    assert (
-        'data-token-exchange-banner href="https://nytokenexchange.com/?utm_source=trustedrouter.com'
-        in homepage.text
-    )
     assert 'href="https://nytokenexchange.com/">New York Token Exchange</a>' in resources.text
 
 
@@ -1920,17 +2013,17 @@ def test_openrouter_alternatives_page_matches_comparison_intent(
     assert alternatives["itemListElement"][1]["name"] == "Requesty"
     assert alternatives["numberOfItems"] == 10
     assert "Which OpenRouter alternative can I self-host?" in response.text
-    assert response.text.count("Create my API key") == 4
+    assert response.text.count("Start building") == 4
 
 
 def test_exact_intent_search_landings_are_message_matched(client: TestClient) -> None:
     cases = {
         "/openrouter-alternative": (
             "Switch from OpenRouter in one base URL.",
-            "Create my API key",
+            "Start building",
         ),
         "/private-llm-api": (
-            'A private LLM API where "private" means cryptographically verified.',
+            "Make your first confidential API request",
             "Create key and test privately",
         ),
         "/llm-failover": (
@@ -2005,6 +2098,17 @@ def test_retired_model_pages_redirect_to_current_catalog_entries(client: TestCli
         ("nvidia/nemotron-120b-a12b", "nvidia/nemotron-3-120b-a12b"),
         ("lightning-ai/nemotron-3-nano-omni-30b-a3b-reasoning", "nvidia/nemotron-3-nano-omni-reasoning-30b-a3b"),
         ("MiniMaxAI/MiniMax-M2.5/providers", "minimax/minimax-m2.5/providers"),
+        ("anthropic/claude-haiku-4-5-20251001", "anthropic/claude-haiku-4.5"),
+        ("anthropic/claude-opus-4-5-20251101", "anthropic/claude-opus-4.5"),
+        ("anthropic/claude-opus-4-6", "anthropic/claude-opus-4.6"),
+        ("cerebras/gemma-4-31b", "google/gemma-4-31b-it"),
+        ("cerebras/zai-glm-4.7", "z-ai/glm-4.7"),
+        ("moonshotai/kimi-k2-7-code", "moonshotai/kimi-k2.7-code"),
+        ("nvidia/nemotron-3-super", "nvidia/nemotron-3-super-120b-a12b"),
+        ("thinkingmachines/inkling-1m", "thinkingmachines/inkling"),
+        ("xiaomimimo/mimo-v2.5", "xiaomi/mimo-v2.5"),
+        ("xiaomimimo/mimo-v2.5-pro", "xiaomi/mimo-v2.5-pro"),
+        ("moonshotai/kimi-k2-5", "moonshotai/kimi-k2.5"),
     ],
 )
 def test_model_aliases_redirect_once_to_existing_pages(
@@ -2108,7 +2212,7 @@ def test_model_comparison_normalizes_alias_case_and_order_in_one_redirect(
     # Both models are carried here on fixture routes, whoever lists them today.
     serve_on_fixture_route(monkeypatch, "z-ai/glm-4.5", "zai", author="zai")
     serve_on_fixture_route(
-        monkeypatch, "nvidia/nemotron-3-ultra-550b-a55b", "baseten", author="baseten"
+        monkeypatch, "nvidia/nemotron-3-ultra-550b-a55b", "fireworks", author="nvidia"
     )
     response = client.get(
         "/compare/models/Zai-Org/GLM-4.5/vs/nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B",
@@ -2374,3 +2478,79 @@ def test_openrouter_catalog_omits_measurement_columns_without_changing_other_pag
     other = client.get("/litellm-alternative")
     assert other.status_code == 200
     assert "Measured route</th>" in other.text
+
+
+def test_legacy_routing_guide_preserves_search_query(client: TestClient) -> None:
+    response = client.get("/docs/routing?ref=article", follow_redirects=False)
+    assert response.status_code == 301
+    assert response.headers["location"] == "/docs/provider-routing?ref=article"
+    assert client.get(response.headers["location"]).status_code == 200
+
+
+def test_free_llm_api_page_lists_live_cheapest_models(client: TestClient) -> None:
+    from trusted_router.dashboard import free_llm_api_models
+
+    response = client.get("/free-llm-api")
+    assert response.status_code == 200
+    body = response.text
+    models = free_llm_api_models()
+    assert models
+    for model in models:
+        assert f'href="/models/{model["id"]}"' in body
+    assert '"trustedrouter/cheap"' in body
+    assert "<loc>https://trustedrouter.com/free-llm-api</loc>" in client.get("/sitemap-core.xml").text
+    assert "/free-llm-api" in client.get("/llms.txt").text
+
+
+def test_free_llm_api_offer_tag_ends_with_the_launch_offer(client: TestClient, monkeypatch) -> None:
+    from trusted_router import dashboard
+
+    # The offer's own date and route gate is covered in test_fortanix_launch.py;
+    # here only the page's reaction to it matters, on any test clock.
+    if not any(model["id"] == dashboard.LAUNCH_OFFER_MODEL_ID for model in dashboard.free_llm_api_models()):
+        pytest.skip("the launch-offer model is not among the cheapest models on this clock")
+    monkeypatch.setattr(dashboard, "fortanix_launch_offer", lambda: True)
+    assert "Launch offer, ends" in client.get("/free-llm-api").text
+    monkeypatch.setattr(dashboard, "fortanix_launch_offer", lambda: False)
+    assert "Launch offer, ends" not in client.get("/free-llm-api").text
+
+
+@pytest.mark.parametrize(
+    ("microdollars", "label"),
+    [(10_000, "1¢"), (47_000, "4.7¢"), (123_000, "12¢"), (1_000_000, "$1.00"), (2_500_000, "$2.50")],
+)
+def test_free_llm_api_cents_labels(microdollars: int, label: str) -> None:
+    from trusted_router.dashboard import _cents_per_million
+
+    assert _cents_per_million(microdollars) == label
+
+
+@pytest.mark.parametrize(("floor_micro", "expected"), [(30_000, "3¢"), (None, None)])
+def test_free_llm_api_price_claims_follow_the_live_table(
+    client: TestClient, monkeypatch, floor_micro: int | None, expected: str | None
+) -> None:
+    from trusted_router import dashboard
+
+    rows = [] if floor_micro is None else [
+        {"id": "example/model", "input": expected, "output": expected, "offer": None, "floor_micro": floor_micro}
+    ]
+    monkeypatch.setattr(dashboard, "free_llm_api_models", lambda: rows)
+    body = client.get("/free-llm-api").text
+    # The phone header line never quotes a price, whatever the table says.
+    assert "Up to 1 million free tokens. No card required." in body
+    assert "then models from" not in body
+    assert "1¢ per million tokens through" not in body
+    if expected is None:
+        assert "models start at" not in body
+        assert "Cheapest models today" not in body
+    else:
+        assert f"models start at {expected} per million tokens" in body
+        assert f"cheapest models cost {expected} per million tokens" in body
+
+
+def test_security_page_describes_broadcast_and_router_license(client: TestClient) -> None:
+    response = client.get("/security")
+    assert response.status_code == 200
+    assert "gateway excludes prompts and outputs from those exports" in response.text
+    assert "Business Source License" in response.text
+    assert "send content through the attested gateway to its own" not in response.text

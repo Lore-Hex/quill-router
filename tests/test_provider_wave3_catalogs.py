@@ -35,7 +35,7 @@ from scripts.pricing.providers._direct_openai import (
 )
 from scripts.pricing.refresh import _PRICING_RESULT_PROVIDER_ALIASES, PROVIDER_SLUGS
 from tests import catalog_vehicles
-from tests.provider_holds import provider_fully_on_reviewed_hold
+from tests.provider_holds import provider_fully_on_reviewed_hold, row_taken_down_by_refresh
 from trusted_router import catalog_data, catalog_ingest
 from trusted_router.catalog import (
     GATEWAY_PREPAID_PROVIDER_SLUGS,
@@ -153,6 +153,10 @@ def test_wave3_manifests_publish_only_canaried_priced_chat_routes() -> None:
         assert manifest["models"]
         for row in manifest["models"]:
             assert row["upstream_id"]
+            if row_taken_down_by_refresh(row):
+                # The refresh's own hold on a listed route the provider
+                # refuses; it is re-probed when the hold lifts.
+                continue
             if row.get("routable") is False:
                 reason = row.get("routable_reason")
                 assert reason in {
@@ -166,6 +170,12 @@ def test_wave3_manifests_publish_only_canaried_priced_chat_routes() -> None:
                     assert row.get("missing_since")
                 continue
             assert row["input_token_price_per_m"] > 0
+            if module is upstage and row["id"] in upstage.SOLAR_DECISIONS:
+                assert row["model_type"] == "decision"
+                assert row["endpoints"] == ["decide"]
+                assert row["upstream_id"] == row["id"].removeprefix("upstage/")
+                assert row["output_token_price_per_m"] == 0
+                continue
             assert row["output_token_price_per_m"] > 0
 
 
@@ -328,6 +338,7 @@ def test_reka_uses_model_api_rates_without_the_retired_html_table(
             {"id": "reka-edge-2603", "context_length": 16384, "pricing": {
                 "prompt": "0.0000001", "completion": "0.0000001", "input_cache_read": "0",
             }},
+            {"id": "reka-flash-3", "pricing": {"prompt": "0.0000001", "completion": "0.0000002"}},
             # Unreviewed native names must not acquire a guessed model identity.
             {"id": "unknown-family", "pricing": {"prompt": "0.1", "completion": "0.2"}},
         ]},
@@ -335,7 +346,10 @@ def test_reka_uses_model_api_rates_without_the_retired_html_table(
     monkeypatch.setattr(_direct_openai, "models_requiring_canary", lambda *_args: set())
     monkeypatch.setattr(reka, "fetch_html", lambda _url: "# Current rates\nRead GET /v1/models.")
     result = reka.fetch()
-    assert set(result.prices) == {"reka/reka-edge-2603"}
+    assert set(result.prices) == {"reka/reka-edge-2603", "rekaai/reka-flash-3"}
+    assert result.prices["rekaai/reka-flash-3"] == ModelPrice(100_000, 200_000)
+    assert reka.CATALOG.spec.canary_require_visible_content
+    assert reka.CATALOG.spec.canary_require_usage
     assert result.prices["reka/reka-edge-2603"] == ModelPrice(
         100_000, 100_000, prompt_cached_micro_per_m=0,
     )
@@ -615,8 +629,10 @@ def test_arcee_access_holds_match_manifest_and_leave_other_routes_available() ->
         if endpoint.provider == "arcee"
     }
     assert not routed.intersection(holds)
-    assert "moonshotai/kimi-k3" in routed
-    assert "deepseek/deepseek-v4.1-flash" in routed
+    # The other routes serve, unless the refresh itself holds one as unserved.
+    by_id = {row["id"]: row for row in rows}
+    for model_id in ("moonshotai/kimi-k3", "deepseek/deepseek-v4.1-flash"):
+        assert model_id in routed or row_taken_down_by_refresh(by_id[model_id]), model_id
     assert any(
         endpoint.provider != "arcee"
         for endpoint in catalog_vehicles.registry_endpoints().values()
@@ -654,7 +670,10 @@ def test_arcee_delisted_flash_stays_held_on_relist(
         assert rows[held]["routable"] is False
         assert rows[held]["routable_reason"] == "provider-access-unavailable"
     assert native_id not in probed
-    assert rows["moonshotai/kimi-k3"]["routable"] is True
+    # A listed route with no access hold routes, unless the refresh itself
+    # holds the committed row as unserved: the writer carries that hold forward.
+    kimi = rows["moonshotai/kimi-k3"]
+    assert kimi["routable"] is True or row_taken_down_by_refresh(kimi)
 
 
 def test_direct_provider_normalization_is_the_single_audit_policy() -> None:
@@ -748,6 +767,76 @@ def test_perplexity_parses_exact_low_context_request_fee() -> None:
       </table>
     """
     assert perplexity._parse_low_context_request_price(html) == 5_000
+
+
+_PERPLEXITY_PRICING_2026_11_16 = (
+    Path(__file__).parent / "fixtures/pricing/perplexity_pricing_2026-11-16.html"
+)
+_LEGACY_SONAR_FEE_TABLE = """
+  <table>
+    <thead><tr><th>Model</th><th>Low Context Size</th><th>Medium Context Size</th></tr></thead>
+    <tbody><tr><td>Sonar</td><td>$5</td><td>$8</td></tr></tbody>
+  </table>
+"""
+
+
+def test_perplexity_post_sonar_price_list_is_a_withdrawn_fee_not_a_parser_fault() -> None:
+    html = _PERPLEXITY_PRICING_2026_11_16.read_text(encoding="utf-8")
+    with pytest.raises(RuntimeError) as withdrawn:
+        perplexity._parse_low_context_request_price(html)
+    assert str(withdrawn.value) == perplexity.SONAR_FEE_WITHDRAWN
+    # A published fee table still wins: the route can price again once one exists.
+    assert perplexity._parse_low_context_request_price(html + _LEGACY_SONAR_FEE_TABLE) == 5_000
+    # Without the Agent API tool table it is an unknown page, not a withdrawal.
+    for unknown in (
+        html.replace("<h2>Agent API Pricing</h2>", "<h2>Pricing</h2>"),
+        html.replace("per invocation", "per call"),
+        "<html><body><h2>Agent API Pricing</h2></body></html>",
+    ):
+        with pytest.raises(RuntimeError, match="Sonar low-context request price not found"):
+            perplexity._parse_low_context_request_price(unknown)
+
+
+def test_perplexity_withdrawn_fee_keeps_sonar_quarantined_without_paid_calls(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    html = _PERPLEXITY_PRICING_2026_11_16.read_text(encoding="utf-8")
+    manifest = tmp_path / "perplexity.json"
+    manifest.write_bytes(perplexity.MANIFEST_PATH.read_bytes())
+    catalog = DirectOpenAIProvider(replace(perplexity.CATALOG.spec), manifest_path=manifest)
+    monkeypatch.setattr(perplexity, "CATALOG", catalog)
+    monkeypatch.setattr(perplexity, "MANIFEST_PATH", manifest)
+    monkeypatch.setenv("PERPLEXITY_API_KEY", "test-only-key")
+    monkeypatch.setattr(perplexity, "fetch_html", lambda url: html)
+    calls: list[str] = []
+
+    def catalog_row(url: str, *, extra_headers: dict[str, str]) -> dict:
+        calls.append(url)
+        return {"data": [{"id": "perplexity/sonar", "pricing": {
+            "unit": "usd_per_1m_tokens", "input": "0.25", "output": "2.50", "cache_read": "0.0625",
+        }}]}
+
+    monkeypatch.setattr(_direct_openai, "fetch_json", catalog_row)
+    monkeypatch.setattr(_direct_openai, "probe_openai_chat", lambda **kw: calls.append("canary"))
+
+    with pytest.raises(RuntimeError) as withdrawn:
+        perplexity.fetch()
+    assert str(withdrawn.value) == perplexity.SONAR_FEE_WITHDRAWN
+    assert calls == []  # No credentialed catalog call and no paid canary.
+    # The refresh holds the provider, so the committed manifest keeps its
+    # 2026-09-28 timestamp and stays expired: no Sonar route is published.
+    raw = json.loads(manifest.read_text(encoding="utf-8"))
+    assert _provider_manifest_valid_until("perplexity", raw) < datetime.now(UTC)
+    assert not any(endpoint.provider == "perplexity" for endpoint in endpoints_for_model("perplexity/sonar"))
+    assert PREPAID_PROVIDER_HOLD_REASONS["perplexity"] == "billing-contract-unverified"
+
+    # Positive control: a published low-context fee lets discovery price Sonar
+    # again (the managed-billing hold above still applies to routing).
+    monkeypatch.setattr(perplexity, "fetch_html", lambda url: html + _LEGACY_SONAR_FEE_TABLE)
+    result = perplexity.fetch()
+    assert calls == [perplexity.URL]
+    assert set(result.prices) == {"perplexity/sonar"}
+    assert catalog.discovered_rows["perplexity/sonar"]["fixed_request_price_microdollars"] == 5_000
 
 
 def test_perceptron_filters_media_free_and_unpriced_rows() -> None:

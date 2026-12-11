@@ -197,10 +197,10 @@ def test_eventual_active_endpoint_uses_existing_markup_cache_and_native_identity
         assert f"{model}@negbeta/byok" not in endpoints
 
 
-def test_public_policy_explains_standard_privacy_and_scoped_eu_claim(client):
+def test_public_policy_explains_open_privacy_and_scoped_eu_claim(client):
     response = client.get("/providers/negbeta")
     assert response.status_code == 200
-    for text in ("Negbeta", "Standard", "future disk-backed", "180 days", "Cloudflare", "European Union"):
+    for text in ("Negbeta", "routes remain Open", "future disk-backed", "180 days", "Cloudflare", "European Union"):
         assert text in response.text
     for url in ("/static/provider-logos/negbeta.png", "/static/og/providers/negbeta.png",
                 "https://negbeta.com/", "https://inference.negbeta.com/docs"):

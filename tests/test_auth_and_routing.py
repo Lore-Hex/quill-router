@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import json
+import logging
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -310,8 +313,9 @@ def test_regions_endpoint_and_gateway_authorize_include_routing_metadata() -> No
 
 
 def test_gateway_authorize_honors_models_and_provider_filters(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
+    caplog.set_level(logging.INFO, logger="trusted_router.provider_choice")
     # Which hosts list these models today is provider state.
     serve_on_fixture_route(
         monkeypatch, "mistralai/mistral-small-2603", "mistral", author="mistral", usage_type="BYOK"
@@ -361,6 +365,7 @@ def test_gateway_authorize_honors_models_and_provider_filters(
             "model": "deepseek/deepseek-v4-flash",
             "models": ["openai/gpt-5.4-nano", "mistralai/mistral-small-2603"],
             "provider": {"order": ["deepseek"], "usage": "byok", "allow_fallbacks": False},
+            "idempotency_key": "provider-choice-replay-test",
             "estimated_input_tokens": 10,
             "max_output_tokens": 4,
         },
@@ -370,6 +375,19 @@ def test_gateway_authorize_honors_models_and_provider_filters(
     pinned_data = pinned.json()["data"]
     assert pinned_data["model"] == "deepseek/deepseek-v4-flash"
     assert pinned_data["provider"] == "deepseek"
+    replay = local_client.post("/v1/internal/gateway/authorize", content=pinned.request.content,
+                               headers={"Content-Type": "application/json"})
+    assert replay.json()["data"]["idempotent_replay"] is True
+    events = [json.loads(r.getMessage().removeprefix("gateway.provider_choice "))
+              for r in caplog.records if r.name == "trusted_router.provider_choice"]
+    assert events == [
+        {"v": 1, "source": "python", "generation_id": data["generation_id"], "primary": "mistral",
+         "eligible_providers": 2, "params": {"order": ["mistral"], "ignore": ["openai"], "usage": "byok",
+             "models": ["mistralai/mistral-small-2603", "deepseek/deepseek-v4-flash"]}},
+        {"v": 1, "source": "python", "generation_id": pinned_data["generation_id"], "primary": "deepseek",
+         "eligible_providers": 1, "params": {"order": ["deepseek"], "usage": "byok", "allow_fallbacks": False,
+             "models": ["openai/gpt-5.4-nano", "mistralai/mistral-small-2603"]}},
+    ]
     assert [item["model"] for item in pinned_data["route_candidates"]] == [
         "deepseek/deepseek-v4-flash",
     ]

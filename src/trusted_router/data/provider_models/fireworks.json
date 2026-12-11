@@ -2,8 +2,8 @@
   "_about": "Provider-native supplement for the Fireworks AI serverless models enabled on the TrustedRouter Fireworks account. Verified against https://api.fireworks.ai/inference/v1/models, Fireworks' first-party pricing page, and direct chat completions. Kimi K3 is a verified launch route served before the account model-list feed caught up. Fireworks uses full accounts/fireworks/models/... upstream IDs, so the enclave preserves upstream_id verbatim for this provider.",
   "provider": "fireworks",
   "source": "https://api.fireworks.ai/inference/v1/models",
-  "generated_at": "2026-11-16T09:21:39Z",
-  "model_count": 27,
+  "generated_at": "2026-12-11T01:29:23Z",
+  "model_count": 33,
   "models": [
     {
       "id": "moonshotai/kimi-k3",
@@ -170,6 +170,7 @@
     {
       "id": "openai/gpt-oss-120b",
       "upstream_id": "accounts/fireworks/models/gpt-oss-120b",
+      "retirement_at": "2026-11-26T05:00:00Z",
       "display_name": "OpenAI GPT OSS 120B on Fireworks",
       "title": "accounts/fireworks/models/gpt-oss-120b",
       "context_length": 131072,
@@ -195,7 +196,10 @@
       "created": 1754345600,
       "supported_features": [
         "tools"
-      ]
+      ],
+      "missing_since": "2026-11-21",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "DeepSeek V4 Flash 0731 on Fireworks",
@@ -729,6 +733,161 @@
       "input_token_price_per_m": 2000000,
       "output_token_price_per_m": 10000000,
       "cached_input_token_price_per_m": 200000
+    },
+    {
+      "display_name": "Qwen4 Max on Fireworks",
+      "title": "accounts/fireworks/models/qwen4-max",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen4-max",
+      "upstream_id": "accounts/fireworks/models/qwen4-max",
+      "context_length": 262144,
+      "created": 1795476305,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 1500000,
+      "output_token_price_per_m": 4500000,
+      "cached_input_token_price_per_m": 75000
+    },
+    {
+      "display_name": "GLM 5.3 Flash Flex on Fireworks",
+      "title": "accounts/fireworks/routers/glm-5p3-flash-flex",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-5.3-flash-flex",
+      "upstream_id": "accounts/fireworks/routers/glm-5p3-flash-flex",
+      "context_length": 1048576,
+      "created": 1787754936,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 75000,
+      "output_token_price_per_m": 250000,
+      "cached_input_token_price_per_m": 15000
+    },
+    {
+      "display_name": "GLM 5.3 Flex on Fireworks",
+      "title": "accounts/fireworks/routers/glm-5p3-flex",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-5.3-flex",
+      "upstream_id": "accounts/fireworks/routers/glm-5p3-flex",
+      "context_length": 1048576,
+      "created": 1787895551,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 700000,
+      "output_token_price_per_m": 2200000,
+      "cached_input_token_price_per_m": 130000
+    },
+    {
+      "display_name": "GLM 5.3 Spot on Fireworks",
+      "title": "accounts/fireworks/routers/glm-5p3-spot",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-5.3-spot",
+      "upstream_id": "accounts/fireworks/routers/glm-5p3-spot",
+      "context_length": 1048576,
+      "created": 1787895551,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 700000,
+      "output_token_price_per_m": 2200000,
+      "cached_input_token_price_per_m": 130000,
+      "missing_since": "2026-12-10",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "DeepSeek V4.1 Flash 1017 Ultra-fast on Fireworks",
+      "title": "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4-1-flash-1017-ultrafast",
+      "upstream_id": "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast",
+      "context_length": 1048576,
+      "created": 1792249307,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 1200000,
+      "output_token_price_per_m": 4800000,
+      "cached_input_token_price_per_m": 24000
+    },
+    {
+      "display_name": "Ember-1 on Fireworks",
+      "title": "accounts/fireworks/models/ember-1",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "fireworks/ember-1",
+      "upstream_id": "accounts/fireworks/models/ember-1",
+      "context_length": 1048576,
+      "created": 1790110339,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 3000000,
+      "output_token_price_per_m": 15000000,
+      "cached_input_token_price_per_m": 300000
     }
   ],
   "pricing_source": "https://docs.fireworks.ai/serverless/pricing.md",

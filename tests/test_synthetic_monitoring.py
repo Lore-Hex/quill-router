@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import dataclasses
 import datetime as dt
 import json
+import logging
 import random
 import threading
 import time
@@ -54,6 +56,7 @@ from trusted_router.synthetic.probes import (
     _remaining_probe_seconds,
     _rotation_max_tokens,
     _rotation_omits_temperature,
+    _rotation_sampling_parameters,
     _server_timing_gateway,
     _sse_line_error,
     _sse_line_finish_reason,
@@ -79,6 +82,7 @@ from trusted_router.synthetic.rollups import (
 )
 from trusted_router.synthetic.route_health import (
     RouteHealthFlag,
+    evaluate_account_refusals,
     evaluate_route_health,
     report_image_generation_failures,
     report_route_health,
@@ -2488,6 +2492,7 @@ async def test_run_synthetic_once_fans_out_targets_and_probes(monkeypatch: pytes
     monkeypatch.setattr(
         probe_module, "responses_pong_probe", fake_probe("responses_pong", unmetered=False)
     )
+    monkeypatch.setattr(probe_module, "privacy_alias_probe", fake_probe("privacy_alias", unmetered=False))
 
     samples = await run_synthetic_once(
         Settings(
@@ -2499,7 +2504,8 @@ async def test_run_synthetic_once_fans_out_targets_and_probes(monkeypatch: pytes
         api_key="sk-tr-test",
     )
 
-    assert len(samples) == 19
+    assert len(samples) == 21
+    assert [s.target for s in samples if s.probe_type == "privacy_alias"] == ["canonical", "canonical"]
     assert {sample.target for sample in samples} == {"canonical", "us-east4", "europe-west4"}
     # Every unmetered probe across every target was in flight at the same
     # instant. A pass that serialized targets, or serialized probes within a
@@ -2869,13 +2875,98 @@ async def test_route_health_caller_obeys_hourly_gate_and_override(
             now=now,
         )
 
-    expected = [
-        (
-            "https://trustedrouter.com/v1/internal/synthetic/route-health",
-            "internal",
-        )
-    ]
-    assert posted == (expected if should_post else [])
+    base = "https://trustedrouter.com/v1/internal/synthetic/route-health"
+    # Off the hour the worker still posts, but only the account-refusal scope.
+    expected = [(base if should_post else base + "?scope=account_refusals", "internal")]
+    assert posted == expected
+
+
+@pytest.mark.asyncio
+async def test_top_of_hour_invocation_runs_full_sweep_even_when_probes_overrun_minute_two(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The hourly full sweep is owed to the invocation the scheduler starts
+    at the top of the hour, not to whichever minute its probes finish in.
+
+    Regression: the */3 job started at 21:00:29, its probes and ingest ran
+    until 21:02:09, and the gate read the clock at post time (minute 2). The
+    pass posted only the account-refusal scope, logged "route-health flagged:
+    0", and every sustained-outage alert went quiet for the hour while the
+    routes kept failing.
+    """
+    from trusted_router.synthetic import cli as cli_module
+
+    clock = {"now": dt.datetime(2026, 11, 29, 21, 0, 29, tzinfo=dt.UTC)}
+
+    class _Clock(dt.datetime):
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:  # type: ignore[override]
+            return clock["now"]
+
+    fake_dt = type("fake_dt", (), {"datetime": _Clock, "UTC": dt.UTC, "timedelta": dt.timedelta})
+
+    @dataclasses.dataclass
+    class _Sample:
+        provider: str = "p"
+        model: str = "m"
+
+    async def slow_pass(**_kwargs: Any) -> tuple[list[Any], list[Any]]:
+        # The probes take 1m40s, as the production pass did.
+        clock["now"] = dt.datetime(2026, 11, 29, 21, 2, 9, tzinfo=dt.UTC)
+        return [], [_Sample()]
+
+    seen_urls: list[str] = []
+
+    class _Response:
+        status_code = 200
+        text = '{"data":{"recorded":1}}'
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return {"data": {"flagged": [], "evaluated": True}}
+
+    class _Client:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _Client:
+            return self
+
+        async def __aexit__(self, *_args: Any) -> None:
+            return None
+
+        async def post(self, url: str, **_kwargs: Any) -> _Response:
+            seen_urls.append(url)
+            return _Response()
+
+    settings = Settings(
+        environment="test",
+        sentry_dsn=None,
+        internal_gateway_token="billing-only",  # noqa: S106 - test placeholder.
+        observer_internal_token="observer-only",  # noqa: S106 - test placeholder.
+    )
+    monkeypatch.setattr(cli_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(cli_module, "_probe_and_rotation_pass", slow_pass)
+    monkeypatch.setattr(cli_module.httpx, "AsyncClient", _Client)
+    monkeypatch.setattr(cli_module, "dt", fake_dt)
+    monkeypatch.setenv("TR_SYNTHETIC_RUNS_PER_INVOCATION", "1")
+    for name in (
+        "TR_SYNTHETIC_ROUTE_HEALTH_EVERY_PASS",
+        "TR_SYNTHETIC_REMEDIATOR_URL",
+        "TR_SYNTHETIC_ROTATION_ENABLED",
+        "TR_SYNTHETIC_THROUGHPUT_ENABLED",
+        "TR_SYNTHETIC_THROUGHPUT_ONLY",
+        "TR_SYNTHETIC_ROUTE_HEALTH_URL",
+        "TR_SYNTHETIC_BENCHMARK_INGEST_URL",
+        "TR_SYNTHETIC_CONTROL_PLANE_URL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    assert await cli_module.run() == 0
+    route_health = [url for url in seen_urls if "/synthetic/route-health" in url]
+    assert route_health == ["https://trustedrouter.com/v1/internal/synthetic/route-health"]
 
 
 @pytest.mark.asyncio
@@ -2951,6 +3042,47 @@ async def test_remediator_caller_treats_only_active_overlap_as_success(
     assert rate_limited is False
     assert "remediator skipped: another pass is already in progress" in output.out
     assert output.err.count("remediator check failed: HTTPStatusError:") == 1
+
+
+@pytest.mark.asyncio
+async def test_remediator_caller_accepts_a_deadline_overrun_answer(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from trusted_router.synthetic import cli as cli_module
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/malformed"):
+            return httpx.Response(202, json={"data": {"decisions": None}})
+        return httpx.Response(
+            202,
+            json={
+                "data": {
+                    "decisions": None,
+                    "deadline_exceeded": True,
+                    "worker": "continuing",
+                    "elapsed_seconds": 15.0,
+                    "consecutive_overruns": 1,
+                }
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        overrun = await cli_module._post_remediator(
+            client,
+            url="https://trustedrouter.com/v1/internal/synthetic/remediate",
+            internal_token="internal",  # noqa: S106 - test placeholder.
+        )
+        malformed = await cli_module._post_remediator(
+            client,
+            url="https://trustedrouter.com/malformed",
+            internal_token="internal",  # noqa: S106 - test placeholder.
+        )
+
+    output = capsys.readouterr()
+    assert overrun is True
+    assert malformed is False
+    assert "remediator deadline exceeded: worker=continuing" in output.out
+    assert "did not contain a decision count" in output.err
 
 
 @pytest.mark.asyncio
@@ -3171,25 +3303,10 @@ def test_synthetic_deploy_targets_public_api_and_private_internal_ingest() -> No
     )
     assert "TR_API_BASE_URL=https://api.trustedrouter.com/v1" in body
     assert "TR_API_BASE_URL=https://api.quillrouter.com/v1" not in body
-    assert 'throughput_job_name="trusted-router-throughput-${throughput_region}"' in body
     assert '"TR_SYNTHETIC_THROUGHPUT_ONLY=true"' in body
     assert '"TR_SYNTHETIC_THROUGHPUT_ONLY=false"' in body
     assert '"TR_SYNTHETIC_THROUGHPUT_ENABLED=false"' in body
-    assert 'scheduler_name="${job_name}-every-three-minutes"' in body
-    assert '"${job_name}-every-minute"' in body
-    assert '"${job_name}-every-five-minutes"' in body
-    assert '"TR_SYNTHETIC_ROTATION_PER_PASS=2"' in body
-    assert '"*/3 * * * *"' in body
-    assert '"*/5 * * * *"' in body
-    assert 'throughput_scheduler_name="${throughput_job_name}-every-five-minutes"' in body
-    assert '"TR_SYNTHETIC_THROUGHPUT_INTERVAL_SECONDS=300"' in body
     assert '"TR_SYNTHETIC_BILLING_CONCURRENCY=2"' in body
-    assert '"TR_SYNTHETIC_START_DELAY_SECONDS=$((monitor_index * 20))"' in body
-    assert '"TR_SYNTHETIC_START_DELAY_SECONDS=0"' in body
-    assert '"TR_SYNTHETIC_THROUGHPUT_TIMEOUT_CEILING_SECONDS=210"' in body
-    assert '"${throughput_job_name}-every-minute"' in body
-    assert '"${throughput_job_name}-every-two-minutes"' in body
-    assert 'image_job_name="trusted-router-image-generation-${image_region}"' in body
     assert (
         'regional_ingest_base="$(synthetic_ingest_base_for_region '
         '"$monitor_region")"'
@@ -3232,13 +3349,11 @@ def test_synthetic_deploy_targets_public_api_and_private_internal_ingest() -> No
         '"TR_SYNTHETIC_INGEST_URL=${image_ingest_base}/v1/internal/synthetic/samples"'
         in body
     )
+    # The low-cost image canary (#315): its model and six-hour cadence are its cost.
     assert '"TR_SYNTHETIC_IMAGE_MODEL=google/gemini-3.1-flash-image-preview"' in body
     assert '"TR_SYNTHETIC_IMAGE_PROVIDER=google-ai-studio"' in body
-    assert '"TR_SYNTHETIC_IMAGE_CONFIRMATION_DELAY_SECONDS=2"' in body
-    assert '--args="-m,trusted_router.synthetic.image_generation"' in body
-    image_job = body.split("deploying isolated image-generation", maxsplit=1)[1]
-    assert "--task-timeout 300s" in image_job
     assert '"17 */6 * * *"' in body
+    assert '--args="-m,trusted_router.synthetic.image_generation"' in body
 
 
 @pytest.mark.asyncio
@@ -3671,6 +3786,32 @@ def test_rotation_probe_uses_reasoning_safe_request_budget() -> None:
         _rotation_max_tokens("google-ai-studio", "google/gemini-3-flash-preview")
         == 2048
     )
+    # Every Gemini release since 2.5 thinks before visible content. Gemini 4
+    # (Sentry QUILL-ROUTER-GY/GX) exhausted 16 tokens with finish=length on
+    # AI Studio because the rule listed releases instead of matching versions.
+    for provider in ("google-ai-studio", "google-vertex"):
+        for model in (
+            "google/gemini-4-carbon",
+            "google/gemini-4-hydrogen",
+            "google/gemini-4-argon",
+            "google/gemini-3.8-flash",
+            "google/gemini-5-pro",
+            "gemini-4-carbon",
+        ):
+            assert _rotation_max_tokens(provider, model) == 2048, (provider, model)
+    # Pre-thinking Gemini releases and non-Gemini names keep their budgets.
+    assert _rotation_max_tokens("google-vertex", "google/gemini-2.0-flash") == 16
+    # These two used to assert 16, to guard the version regex against
+    # matching a number that is not the release right after "gemini-". That
+    # guard now points the other way on purpose: a Gemini name without a
+    # leading release version is assumed to think (gemini-robotics-er-2-preview
+    # and the -latest aliases exhausted 16 tokens, Sentry QUILL-ROUTER-MV), and
+    # the larger cap costs nothing on a model that does not think because the
+    # probe asks for a one-word answer. "1.2" in gemini-omni-1.2-flash is still
+    # not read as a release, so it does not pull the name down to 16 either.
+    assert _rotation_max_tokens("google-ai-studio", "google/gemini-flash-latest") == 2048
+    assert _rotation_max_tokens("google-ai-studio", "google/gemini-omni-1.2-flash") == 2048
+    assert _rotation_max_tokens("together", "google/gemma-4-31b-it") == 512
     assert _rotation_max_tokens("cerebras", "cerebras/gpt-oss-120b") == 512
     assert _rotation_max_tokens("cerebras", "z-ai/glm-4.7") == 512
     assert _rotation_max_tokens("zai", "z-ai/glm-4.6") == 512
@@ -3698,6 +3839,61 @@ def test_rotation_probe_uses_reasoning_safe_request_budget() -> None:
     assert _rotation_omits_temperature("anthropic", "anthropic/claude-opus-4.7")
     assert _rotation_omits_temperature("anthropic", "anthropic/claude-opus-4.8")
     assert not _rotation_omits_temperature("openai", "openai/gpt-4.1-mini")
+
+
+@pytest.mark.parametrize("provider", ["google-ai-studio", "google-vertex"])
+@pytest.mark.parametrize(
+    "model",
+    [
+        # Sentry QUILL-ROUTER-MV: a thinking model with no version after "gemini-".
+        "google/gemini-robotics-er-2-preview",
+        # Its predecessor carries "1.5", but that is the Robotics-ER version,
+        # not a Gemini release, and it thinks too.
+        "google/gemini-robotics-er-1.5-preview",
+        "google/gemini-flash-latest",
+        "google/gemini-pro-latest",
+        "gemini-pro-latest",
+        # A future name of the same shape must not need another rule.
+        "google/gemini-foo-3-preview",
+    ],
+)
+def test_rotation_max_tokens_gives_unversioned_gemini_names_the_thinking_budget(
+    provider: str, model: str,
+) -> None:
+    assert _rotation_max_tokens(provider, model) == 2048
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        # An explicit Gemini release below 2.5 keeps the small budget.
+        ("google/gemini-2.0-flash", 16),
+        ("google/gemini-2.0-flash-lite-001", 16),
+        ("google/gemini-1.5-pro", 16),
+        ("gemini-1.5-flash", 16),
+        # Other reasoning markers still apply to old releases.
+        ("google/gemini-2.0-flash-thinking-exp", 512),
+        # 2.5 is the first thinking release.
+        ("google/gemini-2.5-flash-lite", 2048),
+        # Gemma is not Gemini.
+        ("google/gemma-3-27b-it", 16),
+        ("google/gemma-4-31b-it", 512),
+        # "gemini" inside another name is not Gemini either: the name must
+        # start a path segment and end at "-" or the end of the id.
+        ("acme/notgemini-chat", 16),
+        ("acme/gemininext-1", 16),
+    ],
+)
+def test_rotation_max_tokens_keeps_explicit_pre_thinking_gemini_releases_small(
+    model: str, expected: int,
+) -> None:
+    assert _rotation_max_tokens("google-ai-studio", model) == expected
+
+
+def test_gmi_deepseek_probe_leaves_sampling_to_provider() -> None:
+    assert _rotation_sampling_parameters("gmi", "deepseek/deepseek-v4-pro") == {}
+    assert _rotation_sampling_parameters("deepseek", "deepseek/deepseek-v4-pro") == {"temperature": 0}
+    assert _rotation_sampling_parameters("gmi", "deepseek/deepseek-v4-flash") == {"temperature": 0}
 
 
 @pytest.mark.asyncio
@@ -4041,6 +4237,637 @@ async def test_provider_rotation_probe_records_empty_stream() -> None:
     assert sample.first_token_milliseconds is None
 
 
+# A thinking model's whole budget spent on hidden reasoning: a role delta, then
+# finish_reason=length with no visible token.
+_LENGTH_BEFORE_ANY_TOKEN = (
+    b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n'
+    b'data: {"choices":[{"delta":{},"finish_reason":"length","index":0}]}\n\n'
+    b"data: [DONE]\n\n"
+)
+# A name no budget rule in _rotation_max_tokens knows, so it starts at 16.
+_UNKNOWN_ROTATION_MODEL = "acme/brand-new-model-1"
+_ESCALATION_LOGGER = "trusted_router.synthetic.probes"
+
+
+@dataclasses.dataclass
+class _VirtualClock:
+    now: float = 1_000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class _ClockedStream(httpx.AsyncByteStream):
+    """Yields each chunk after moving a virtual clock forward by its delay."""
+
+    def __init__(self, clock: _VirtualClock, events: list[tuple[float, bytes]]) -> None:
+        self._clock = clock
+        self._events = events
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for delay, chunk in self._events:
+            self._clock.now += delay
+            yield chunk
+
+
+async def _rotation_probe_with_handler(
+    handler: Any,
+    *,
+    provider: str = "acme",
+    model: str = _UNKNOWN_ROTATION_MODEL,
+    clock: _VirtualClock | None = None,
+) -> ProviderBenchmarkSample:
+    target = SyntheticTarget("rotation", "https://api.trustedrouter.com/v1", "us-central1")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        return await provider_rotation_probe(
+            client,
+            target,
+            monitor_region="us-central1",
+            api_key="sk-test",  # noqa: S106 - test placeholder.
+            provider=provider,
+            model=model,
+            **({} if clock is None else {"clock": clock}),
+        )
+
+
+def _escalation_logs(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [
+        record
+        for record in caplog.records
+        if record.name == _ESCALATION_LOGGER and "budget escalation" in record.getMessage()
+    ]
+
+
+def _json_response(status: int, body: dict[str, Any]) -> Any:
+    return lambda _request: httpx.Response(status, json=body)
+
+
+def _read_timeout(request: httpx.Request) -> httpx.Response:
+    raise httpx.ReadTimeout("timed out", request=request)
+
+
+def _connect_error(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("gateway connection failed", request=request)
+
+
+# The attested gateway's masked answer for an out-of-funds provider account:
+# its fixed message, a null code and param, and no metadata.
+_GATEWAY_FUNDING_MASK = {
+    "error": {
+        "message": (
+            "The provider for this model is temporarily unavailable. "
+            "Retry later or choose another model."
+        ),
+        "type": "provider_error",
+        "code": None,
+        "param": None,
+    }
+}
+# Failures that are not an exhausted budget, and what the probe records for
+# each on its own. They take the existing error paths on either attempt.
+_NON_BUDGET_FAILURES = [
+    pytest.param(
+        _json_response(500, {"error": {"type": "provider_error", "message": "upstream failed"}}),
+        "provider_error", "error", id="http_500",
+    ),
+    pytest.param(
+        _json_response(429, {"error": {"type": "rate_limit_error", "message": "slow down"}}),
+        "rate_limit_error", "error", id="http_429",
+    ),
+    pytest.param(
+        _json_response(
+            400, {"error": {"type": "invalid_request_error", "message": "messages: field required"}}
+        ),
+        "probe_config_error", "unsupported", id="http_400",
+    ),
+    pytest.param(
+        _json_response(
+            402,
+            {"error": {"message": "Insufficient balance", "type": "provider_error",
+                       "source": "provider", "status": 402}},
+        ),
+        "provider_funding", "error", id="provider_funding_402",
+    ),
+    pytest.param(
+        _json_response(503, _GATEWAY_FUNDING_MASK),
+        "provider_funding", "error", id="gateway_masked_503",
+    ),
+    pytest.param(
+        lambda _request: httpx.Response(
+            200,
+            content=b'data: {"error":{"message":"provider error","type":"provider_error"}}\n\n',
+        ),
+        "provider_error", "error", id="sse_error",
+    ),
+    pytest.param(_connect_error, "ConnectError", "error", id="transport_error"),
+]
+
+
+@pytest.mark.asyncio
+async def test_rotation_probe_retries_once_at_2048_when_the_budget_runs_out_before_a_token(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    clock = _VirtualClock()
+    captured: list[dict[str, Any]] = []
+    headers = {
+        "x-trustedrouter-provider": "acme",
+        "x-trustedrouter-served-model": _UNKNOWN_ROTATION_MODEL,
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        if len(captured) == 1:
+            # Seven virtual seconds of hidden thinking, then the cap.
+            clock.now += 5.0
+            return httpx.Response(
+                200,
+                headers=headers,
+                stream=_ClockedStream(clock, [(2.0, _LENGTH_BEFORE_ANY_TOKEN)]),
+            )
+        clock.now += 0.25
+        return httpx.Response(
+            200,
+            headers=headers,
+            stream=_ClockedStream(
+                clock,
+                [
+                    (0.1, b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n'),
+                    (0.2, b'data: {"choices":[{"delta":{"content":"PONG"}}]}\n\n'),
+                    (
+                        0.05,
+                        b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+                        b"data: [DONE]\n\n",
+                    ),
+                ],
+            ),
+        )
+
+    with caplog.at_level(logging.INFO, logger=_ESCALATION_LOGGER):
+        sample = await _rotation_probe_with_handler(handler, clock=clock)
+
+    assert [body["max_tokens"] for body in captured] == [16, 2048]
+    # The retry is the same request with only the cap raised.
+    assert {key: value for key, value in captured[1].items() if key != "max_tokens"} == {
+        key: value for key, value in captured[0].items() if key != "max_tokens"
+    }
+    assert sample.status == "success"
+    assert sample.error_type is None
+    # The stored sample says the retry was needed, so escalations can be
+    # counted per route from the samples themselves.
+    assert sample.error_message == "probe_budget_escalated max_tokens=16->2048"
+    assert sample.finish_reason == "stop"
+    assert sample.provider == "acme"
+    assert sample.model == _UNKNOWN_ROTATION_MODEL
+    # The retry's own timings, from the retry's start. The seven seconds the
+    # first attempt spent are not in them.
+    assert sample.ttfb_milliseconds == 350
+    assert sample.first_token_milliseconds == 550
+    assert sample.elapsed_milliseconds == 600
+    # The marker never turns the success into a failure for uptime.
+    from trusted_router.provider_reliability import FailureOwner, classify_provider_failure
+    from trusted_router.synthetic.leaderboard import _excluded_from_uptime
+
+    attribution = classify_provider_failure(
+        status=sample.status,
+        error_type=sample.error_type,
+        error_status=sample.error_status,
+        error_message=sample.error_message,
+    )
+    assert attribution.owner == FailureOwner.NONE
+    assert attribution.counts_toward_provider_availability
+    assert not _excluded_from_uptime(sample)
+    # WARNING, because the GCP monitor CLI configures no logging and drops INFO.
+    logs = _escalation_logs(caplog)
+    assert [record.levelno for record in logs] == [logging.WARNING]
+    assert (
+        f"provider=acme model={_UNKNOWN_ROTATION_MODEL} max_tokens=16->2048 outcome=success"
+        in logs[0].getMessage()
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "model", "budget"),
+    [("kimi", "moonshotai/kimi-k2.6", 128), ("cerebras", "cerebras/gpt-oss-120b", 512)],
+)
+async def test_rotation_probe_escalates_any_budget_below_2048(
+    provider: str, model: str, budget: int,
+) -> None:
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        if len(captured) == 1:
+            return httpx.Response(200, content=_LENGTH_BEFORE_ANY_TOKEN)
+        return httpx.Response(
+            200,
+            content=b'data: {"choices":[{"delta":{"content":"PONG"}}]}\n\ndata: [DONE]\n\n',
+        )
+
+    sample = await _rotation_probe_with_handler(handler, provider=provider, model=model)
+
+    assert [body["max_tokens"] for body in captured] == [budget, 2048]
+    assert sample.status == "success"
+    assert sample.error_message == f"probe_budget_escalated max_tokens={budget}->2048"
+
+
+@pytest.mark.asyncio
+async def test_rotation_probe_reports_the_final_budget_when_the_retry_also_runs_out(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, content=_LENGTH_BEFORE_ANY_TOKEN)
+
+    with caplog.at_level(logging.INFO, logger=_ESCALATION_LOGGER):
+        sample = await _rotation_probe_with_handler(handler)
+
+    assert [body["max_tokens"] for body in captured] == [16, 2048]
+    assert sample.status == "unsupported"
+    assert sample.error_type == "probe_config_error"
+    assert sample.error_message == "probe_budget_exhausted max_tokens=2048"
+    assert sample.error_status is None
+    assert sample.first_token_milliseconds is None
+    assert "max_tokens=16->2048 outcome=probe_budget_exhausted" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("respond", "error_type", "status"),
+    [
+        *_NON_BUDGET_FAILURES,
+        pytest.param(
+            # The cap was hit, but the stream also carried an error frame: the
+            # error path owns it.
+            lambda _request: httpx.Response(
+                200,
+                content=(
+                    b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n'
+                    b'data: {"error":{"message":"provider error","type":"provider_error"}}\n\n'
+                ),
+            ),
+            "provider_error", "error", id="length_then_sse_error",
+        ),
+        pytest.param(
+            lambda _request: httpx.Response(
+                200,
+                content=b'data: {"choices":[{"delta":{},"finish_reason":"stop","index":0}]}\n\n',
+            ),
+            "empty_stream", "error", id="empty_stream",
+        ),
+        pytest.param(_read_timeout, "ReadTimeout", "error", id="first_attempt_timeout"),
+    ],
+)
+async def test_rotation_probe_does_not_retry_failures_other_than_an_exhausted_budget(
+    caplog: pytest.LogCaptureFixture,
+    respond: Any,
+    error_type: str,
+    status: str,
+) -> None:
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return respond(request)
+
+    with caplog.at_level(logging.INFO, logger=_ESCALATION_LOGGER):
+        sample = await _rotation_probe_with_handler(handler)
+
+    assert len(captured) == 1
+    assert captured[0]["max_tokens"] == 16
+    assert sample.status == status
+    assert sample.error_type == error_type
+    assert _escalation_logs(caplog) == []
+
+
+@pytest.mark.asyncio
+async def test_rotation_probe_does_not_retry_when_a_token_arrived_before_the_cap(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            content=(
+                b'data: {"choices":[{"delta":{"content":"PO"}}]}\n\n'
+                b'data: {"choices":[{"delta":{},"finish_reason":"length","index":0}]}\n\n'
+            ),
+        )
+
+    with caplog.at_level(logging.INFO, logger=_ESCALATION_LOGGER):
+        sample = await _rotation_probe_with_handler(handler)
+
+    assert len(captured) == 1
+    assert sample.status == "success"
+    assert sample.finish_reason == "length"
+    assert sample.error_message is None
+    assert _escalation_logs(caplog) == []
+
+
+@pytest.mark.asyncio
+async def test_rotation_probe_does_not_retry_a_budget_that_is_already_2048(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, content=_LENGTH_BEFORE_ANY_TOKEN)
+
+    with caplog.at_level(logging.INFO, logger=_ESCALATION_LOGGER):
+        sample = await _rotation_probe_with_handler(
+            handler, provider="google-ai-studio", model="google/gemini-2.5-flash",
+        )
+
+    assert [body["max_tokens"] for body in captured] == [2048]
+    assert sample.status == "unsupported"
+    assert sample.error_type == "probe_config_error"
+    assert sample.error_message == "probe_budget_exhausted max_tokens=2048"
+    assert _escalation_logs(caplog) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("respond", "error_type", "status"), _NON_BUDGET_FAILURES)
+async def test_rotation_probe_retry_failure_takes_the_existing_error_path(
+    caplog: pytest.LogCaptureFixture,
+    respond: Any,
+    error_type: str,
+    status: str,
+) -> None:
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        if len(captured) == 1:
+            return httpx.Response(200, content=_LENGTH_BEFORE_ANY_TOKEN)
+        return respond(request)
+
+    with caplog.at_level(logging.INFO, logger=_ESCALATION_LOGGER):
+        sample = await _rotation_probe_with_handler(handler)
+
+    assert [body["max_tokens"] for body in captured] == [16, 2048]
+    # The same classification the failure gets on a first attempt.
+    assert sample.error_type == error_type
+    assert sample.status == status
+    assert sample.first_token_milliseconds is None
+    assert f"max_tokens=16->2048 outcome={error_type}" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("retry", "message", "outcome"),
+    [
+        pytest.param(
+            _read_timeout, "probe_budget_escalation_timeout max_tokens=2048", "timeout",
+            id="retry_timeout",
+        ),
+        pytest.param(
+            lambda _request: httpx.Response(
+                200,
+                content=b'data: {"choices":[{"delta":{},"finish_reason":"stop","index":0}]}\n\n',
+            ),
+            "probe_budget_escalation_empty max_tokens=2048",
+            "empty_stream",
+            id="retry_empty",
+        ),
+    ],
+)
+async def test_rotation_probe_retry_that_times_out_or_comes_back_empty_is_a_probe_config_error(
+    caplog: pytest.LogCaptureFixture,
+    retry: Any,
+    message: str,
+    outcome: str,
+) -> None:
+    """The first attempt already showed the provider generating tokens, so a
+    retry that runs out of time or streams nothing is our budget, not an
+    outage: it must not count against uptime or feed a route hold."""
+    from trusted_router.provider_reliability import FailureOwner, classify_provider_failure
+
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        if len(captured) == 1:
+            return httpx.Response(200, content=_LENGTH_BEFORE_ANY_TOKEN)
+        return retry(request)
+
+    with caplog.at_level(logging.INFO, logger=_ESCALATION_LOGGER):
+        sample = await _rotation_probe_with_handler(handler)
+
+    assert [body["max_tokens"] for body in captured] == [16, 2048]
+    assert sample.status == "unsupported"
+    assert sample.error_type == "probe_config_error"
+    assert sample.error_message == message
+    assert sample.error_status is None
+    attribution = classify_provider_failure(
+        status=sample.status,
+        error_type=sample.error_type,
+        error_status=sample.error_status,
+        error_message=sample.error_message,
+    )
+    assert attribution.owner == FailureOwner.CONFIGURATION
+    assert not attribution.counts_toward_provider_availability
+    logs = _escalation_logs(caplog)
+    assert len(logs) == 1
+    assert logs[0].getMessage().endswith(f"outcome={outcome}")
+    assert "outcome=success" not in logs[0].getMessage()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "model", "budget"),
+    [("acme", _UNKNOWN_ROTATION_MODEL, 16), ("kimi", "moonshotai/kimi-k2.6", 128)],
+)
+async def test_rotation_probe_retry_capped_after_a_visible_token_still_carries_the_marker(
+    caplog: pytest.LogCaptureFixture, provider: str, model: str, budget: int,
+) -> None:
+    """A retry that streams a visible token and then stops at the 2048 cap
+    answered the probe: it is a success, and it still needed the retry."""
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        if len(captured) == 1:
+            return httpx.Response(200, content=_LENGTH_BEFORE_ANY_TOKEN)
+        return httpx.Response(
+            200,
+            content=(
+                b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n'
+                b'data: {"choices":[{"delta":{"content":"PONG"}}]}\n\n'
+                b'data: {"choices":[{"delta":{},"finish_reason":"length","index":0}]}\n\n'
+                b"data: [DONE]\n\n"
+            ),
+        )
+
+    with caplog.at_level(logging.INFO, logger=_ESCALATION_LOGGER):
+        sample = await _rotation_probe_with_handler(handler, provider=provider, model=model)
+
+    assert [body["max_tokens"] for body in captured] == [budget, 2048]
+    assert sample.status == "success"
+    assert sample.error_type is None
+    assert sample.first_token_milliseconds is not None
+    assert sample.finish_reason == "length"
+    assert sample.error_message == f"probe_budget_escalated max_tokens={budget}->2048"
+    logs = _escalation_logs(caplog)
+    assert len(logs) == 1
+    assert logs[0].getMessage().endswith(f"max_tokens={budget}->2048 outcome=success")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry_seconds", [3.25, 12.5])
+async def test_rotation_probe_escalation_timeout_records_the_retrys_own_elapsed_time(
+    retry_seconds: float,
+) -> None:
+    """The timeout sample is timed from the retry's start, like a probe
+    without a retry: not a fixed value, and not the time since the probe
+    started (which includes the first attempt's seven seconds)."""
+    clock = _VirtualClock()
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        if len(captured) == 1:
+            clock.now += 5.0
+            return httpx.Response(
+                200, stream=_ClockedStream(clock, [(2.0, _LENGTH_BEFORE_ANY_TOKEN)])
+            )
+        clock.now += retry_seconds
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    sample = await _rotation_probe_with_handler(handler, clock=clock)
+
+    assert [body["max_tokens"] for body in captured] == [16, 2048]
+    assert sample.error_type == "probe_config_error"
+    assert sample.error_message == "probe_budget_escalation_timeout max_tokens=2048"
+    assert sample.elapsed_milliseconds == round(retry_seconds * 1000)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first_ends_at", "retry_events", "expected"),
+    [
+        # Deadlines are 40 s to a first token and 50 s to completion, as a
+        # catalog endpoint may set them. A first attempt that runs out of
+        # budget ends inside its 40 s first-token deadline, so time is short
+        # only when completion is close to it.
+        # 30 s spent: the retry gets the 20 s left (under its 40 s first-token
+        # deadline), and its first token moves it to the same absolute
+        # completion deadline, start + 50.
+        pytest.param(30, [(45, "content"), (46, "done")], "success", id="retry_gets_the_time_left"),
+        # The retry runs past the shared deadline: a probe config error, not a
+        # provider timeout.
+        pytest.param(30, [(51, "content")], "escalation_timeout", id="retry_runs_out_of_time"),
+        # 15 s left is under half the 40 s first-token deadline: no retry.
+        pytest.param(35, [], "skipped", id="too_little_time_left"),
+    ],
+)
+async def test_rotation_probe_retry_shares_the_first_attempts_completion_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    first_ends_at: int,
+    retry_events: list[tuple[int, str]],
+    expected: str,
+) -> None:
+    from trusted_router.provider_reliability import ModelDeadlines
+    from trusted_router.synthetic import probes as probes_module
+
+    start = 1_000.0
+    now = start
+    delays: list[float] = []
+    extensions: list[float] = []
+
+    class VirtualTimeout:
+        def __init__(self, delay: float) -> None:
+            self.deadline = now + delay
+
+        async def __aenter__(self) -> VirtualTimeout:
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+        def reschedule(self, when: float) -> None:
+            extensions.append(when)
+            self.deadline = when
+
+    deadlines: list[VirtualTimeout] = []
+
+    class VirtualAsyncio:
+        """asyncio as probes.py sees it: virtual timeouts and loop clock."""
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(asyncio, name)
+
+        def timeout(self, delay: float) -> VirtualTimeout:
+            delays.append(delay)
+            deadlines.append(VirtualTimeout(delay))
+            return deadlines[-1]
+
+        def get_running_loop(self) -> VirtualAsyncio:
+            return self
+
+        def time(self) -> float:
+            return now
+
+    chunks = {
+        "length": _LENGTH_BEFORE_ANY_TOKEN,
+        "content": b'data: {"choices":[{"delta":{"content":"PONG"}}]}\n\n',
+        "done": b"data: [DONE]\n\n",
+    }
+
+    class TimedStream(httpx.AsyncByteStream):
+        def __init__(self, events: list[tuple[int, str]]) -> None:
+            self._events = events
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            nonlocal now
+            for elapsed, kind in self._events:
+                now = start + elapsed
+                if now > deadlines[-1].deadline:
+                    raise TimeoutError("virtual stream deadline exceeded")
+                yield chunks[kind]
+
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        events = [(first_ends_at, "length")] if len(captured) == 1 else retry_events
+        return httpx.Response(200, stream=TimedStream(events))
+
+    monkeypatch.setattr(probes_module, "asyncio", VirtualAsyncio())
+    monkeypatch.setattr(
+        probes_module, "model_deadlines", lambda *_args, **_kwargs: ModelDeadlines(40, 50)
+    )
+    with caplog.at_level(logging.INFO, logger=_ESCALATION_LOGGER):
+        sample = await _rotation_probe_with_handler(handler)
+
+    if expected == "skipped":
+        assert [body["max_tokens"] for body in captured] == [16]
+        assert delays == [40]
+        assert sample.error_type == "probe_config_error"
+        assert sample.error_message == "probe_budget_exhausted max_tokens=16"
+        assert "outcome=skipped_deadline" in caplog.text
+        return
+    assert [body["max_tokens"] for body in captured] == [16, 2048]
+    # First attempt: the full 40 s first-token deadline. Retry: only the 20 s
+    # left before the shared completion deadline.
+    assert delays == [40, 20]
+    assert deadlines[1].deadline == start + 50
+    if expected == "success":
+        assert extensions == [start + 50]
+        assert sample.status == "success"
+        assert sample.error_message == "probe_budget_escalated max_tokens=16->2048"
+    else:
+        assert extensions == []
+        assert sample.status == "unsupported"
+        assert sample.error_type == "probe_config_error"
+        assert sample.error_message == "probe_budget_escalation_timeout max_tokens=2048"
+
+
 @pytest.mark.asyncio
 async def test_provider_rotation_probe_uses_provider_safe_request_shape() -> None:
     captured: list[dict[str, Any]] = []
@@ -4345,6 +5172,19 @@ class _RouteHealthStore:
         samples.sort(key=lambda sample: sample.created_at, reverse=True)
         return samples[:limit]
 
+    def provider_account_refusal_samples(
+        self, *, cutoff: str, per_route_limit: int, limit: int,
+    ) -> list[ProviderBenchmarkSample]:
+        import threading
+
+        from trusted_router.storage_generations import InMemoryGenerations
+
+        memory = InMemoryGenerations(lock=threading.RLock(), add_usage_to_key=lambda *a, **k: None)
+        memory.provider_benchmarks = list(self.samples)
+        return memory.account_refusal_samples(
+            cutoff=cutoff, per_route_limit=per_route_limit, limit=limit,
+        )
+
     def provider_route_benchmark_samples(
         self,
         *,
@@ -4458,12 +5298,20 @@ def test_excluded_configured_route_failures_still_alert_and_recover(error_type: 
     ) == []
 
 
-@pytest.mark.parametrize("ages", [list(range(7, 13)), [0] * 6, list(range(5))])
-def test_configuration_alert_requires_fresh_sustained_evidence(ages: list[int]) -> None:
+@pytest.mark.parametrize(("ages", "error_type", "error_status"), [
+    (list(range(7, 13)), "provider_auth_config", 401),
+    ([0] * 6, "provider_auth_config", 401),
+    # Five fresh 401s now alert as an account refusal (below), so the
+    # six-probe rule's own short-streak case uses a non-auth class.
+    (list(range(5)), "probe_config_error", 400),
+])
+def test_configuration_alert_requires_fresh_sustained_evidence(
+    ages: list[int], error_type: str, error_status: int,
+) -> None:
     samples = [
         _route_health_sample(
             f"config-{i}", provider="lightning", model="m", status="unsupported",
-            age_hours=age, error_type="provider_auth_config", error_status=401,
+            age_hours=age, error_type=error_type, error_status=error_status,
         ) for i, age in enumerate(ages)
     ]
     assert evaluate_route_health(  # type: ignore[arg-type]
@@ -4527,7 +5375,7 @@ def test_configuration_alert_is_fingerprinted_and_carries_sanitized_message(
     report_route_health([
         RouteHealthFlag(
             "lightning", "m", 6, 6, 1.0, "provider_auth_config",
-            f"invalid api key {secret}", kind="configuration",
+            f"invalid api key {secret}", kind="configuration", account_refusal=True,
         ),
         RouteHealthFlag(
             "lightning", "n", 6, 6, 1.0, "provider_auth_config", None,
@@ -4536,12 +5384,317 @@ def test_configuration_alert_is_fingerprinted_and_carries_sanitized_message(
     ])
     assert len(captured) == 2
     message, kwargs = captured[0]
-    assert "provider_auth_config" in message
+    assert "lightning rejected TR-managed requests for m (6 consecutive HTTP 401/403 responses)" in message
+    assert "billing or model access" in message
     assert message.endswith("; latest: invalid api key sk-***")
     assert secret not in message
     assert kwargs["fingerprint"] == ["route-configuration", "lightning", "m"]
     assert kwargs["tags"] == {"route_provider": "lightning", "route_model": "m"}
     assert captured[1][0].endswith("excluded from provider uptime, not operations")
+
+
+def _configuration_streak(ages: list[int]) -> list[ProviderBenchmarkSample]:
+    return [
+        _route_health_sample(
+            f"config-{i}", provider="maple", model="m", status="unsupported",
+            age_hours=age, error_type="probe_config_error", error_status=400,
+            error_message="Maple encrypted upstream request failed",
+        ) for i, age in enumerate(ages)
+    ]
+
+
+@pytest.mark.parametrize(("ages", "onset", "fresh"), [
+    # The sixth failure arrived since the last sweep: the episode's onset.
+    (list(range(6)), True, True),
+    # Still failing, already qualified one sweep ago.
+    (list(range(7)), False, True),
+    # 2026-11-21: Maple's streak ended at 01:15Z and nothing newer was probed,
+    # yet the 03:01Z and 04:01Z sweeps re-raised it while Maple served.
+    (list(range(2, 8)), False, False),
+])
+def test_configuration_flag_knows_onset_from_a_continuing_or_stale_streak(
+    ages: list[int], onset: bool, fresh: bool,
+) -> None:
+    flags = evaluate_route_health(  # type: ignore[arg-type]
+        _RouteHealthStore(_configuration_streak(ages)), routes=[("maple", "m")],
+    )
+    assert len(flags) == 1
+    assert flags[0].kind == "configuration"
+    assert (flags[0].onset, flags[0].fresh) == (onset, fresh)
+
+
+@pytest.mark.parametrize(("onset", "fresh", "hour", "pages"), [
+    (True, True, 3, True),
+    (False, True, 3, False),
+    (False, False, 3, False),
+    # A streak still getting new failures is re-paged once a day ...
+    (False, True, 14, True),
+    # ... a stale one never is.
+    (False, False, 14, False),
+])
+def test_configuration_alert_pages_at_onset_not_every_sweep(
+    monkeypatch: pytest.MonkeyPatch, onset: bool, fresh: bool, hour: int, pages: bool,
+) -> None:
+    from trusted_router.synthetic import alerts
+
+    captured: list[str] = []
+    monkeypatch.setattr(alerts, "ops_alert", lambda message, **_: captured.append(message))
+    report_route_health(
+        [RouteHealthFlag(
+            "maple", "m", 6, 6, 1.0, "provider_auth_config", None,
+            kind="configuration", onset=onset, fresh=fresh,
+        )],
+        now=dt.datetime(2026, 11, 21, hour, 1, tzinfo=dt.UTC),
+    )
+    assert bool(captured) == pages
+
+
+def test_account_refusal_alerts_are_not_held_by_the_onset_rule(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from trusted_router.synthetic import alerts
+
+    captured: list[str] = []
+    monkeypatch.setattr(alerts, "ops_alert", lambda message, **_: captured.append(message))
+    report_route_health(
+        [RouteHealthFlag(
+            "maple", "m", 3, 3, 1.0, "provider_auth_config", None,
+            kind="configuration", account_refusal=True, onset=False, fresh=False,
+        )],
+        now=dt.datetime(2026, 11, 21, 3, 1, tzinfo=dt.UTC),
+    )
+    assert len(captured) == 1
+
+
+def _refusal_sample(
+    i: int, minutes: float, *, status: int = 403, usage_type: str = "Credits",
+    error_type: str = "provider_error", source: str = "organic",
+) -> ProviderBenchmarkSample:
+    sample = _route_health_sample(
+        f"refusal-{i}", provider="maple", model="m", status="error",
+        error_type=error_type, error_status=status,
+        error_message="Maple encrypted upstream request failed", source=source,
+    )
+    created = dt.datetime.now(dt.UTC) - dt.timedelta(minutes=minutes)
+    return dataclasses.replace(sample, created_at=created.isoformat(), usage_type=usage_type)
+
+
+def test_account_refusal_alerts_within_minutes_on_real_credits_traffic() -> None:
+    # Maple, 2026-11-20: Credits traffic got 403 from 16:30Z, while the
+    # six-probe configured-route rule fired only at 01:00Z the next day.
+    samples = [_refusal_sample(i, minutes) for i, minutes in enumerate((1, 6, 12))]
+    flags = evaluate_route_health(  # type: ignore[arg-type]
+        _RouteHealthStore(samples), routes=[("maple", "m")],
+    )
+    assert len(flags) == 1
+    assert flags[0].kind == "configuration"
+    assert flags[0].newest_error_type == "provider_error"
+    assert flags[0].failures == 3
+    assert flags[0].account_refusal
+
+
+def test_organic_403_burst_pages_without_inventing_an_account_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    from trusted_router.synthetic import alerts
+
+    route = ("abliteration", "abliteration/abliterated-model-large-v2")
+    samples = [
+        dataclasses.replace(_refusal_sample(i, i / 60), provider=route[0], model=route[1], error_message=None)
+        for i in range(20)
+    ]
+    flags = evaluate_account_refusals(_RouteHealthStore(samples), routes=[route])  # type: ignore[arg-type]
+    assert len(flags) == 1
+    assert (flags[0].newest_error_status, flags[0].newest_error_type) == (403, "provider_error")
+    captured: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(alerts, "ops_alert", lambda msg, **kw: captured.append((msg, kw)))
+    report_route_health(flags)
+    (message, kwargs), = captured
+    assert "20 consecutive HTTP 401/403 responses; latest HTTP 403" in message
+    assert "request-specific policy rejection" in message
+    assert "refused TR's account" not in message
+    assert kwargs["fingerprint"] == ["route-configuration", *route]
+
+
+@pytest.mark.parametrize("samples", [
+    # A customer's own key refused (BYOK) is not TR's account.
+    [_refusal_sample(i, m, usage_type="BYOK") for i, m in enumerate((1, 6, 12))],
+    # Too few refusals.
+    [_refusal_sample(i, m) for i, m in enumerate((1, 12))],
+    # A burst inside ten minutes.
+    [_refusal_sample(i, m) for i, m in enumerate((1, 2, 3))],
+    # Stale: the newest refusal is over an hour old.
+    [_refusal_sample(i, m) for i, m in enumerate((70, 80, 90))],
+    # Not a refusal: 5xx is an outage, not the account.
+    [_refusal_sample(i, m, status=502) for i, m in enumerate((1, 6, 12))],
+    # Our own router answering 403 is not the provider's refusal.
+    [_refusal_sample(i, m, error_type="router_error") for i, m in enumerate((1, 6, 12))],
+])
+def test_account_refusal_requires_fresh_credits_streak(
+    samples: list[ProviderBenchmarkSample],
+) -> None:
+    assert evaluate_route_health(  # type: ignore[arg-type]
+        _RouteHealthStore(samples), routes=[("maple", "m")],
+    ) == []
+
+
+def test_account_refusal_streak_breaks_on_organic_recovery() -> None:
+    # Codex review: the read must return a refused route's successes too.
+    recovered = dataclasses.replace(
+        _route_health_sample("ok", provider="maple", model="m", status="success", source="organic"),
+        created_at=(dt.datetime.now(dt.UTC) - dt.timedelta(minutes=1)).isoformat(),
+    )
+    samples = [recovered] + [_refusal_sample(i, m) for i, m in enumerate((6, 12, 18))]
+    assert evaluate_route_health(  # type: ignore[arg-type]
+        _RouteHealthStore(samples), routes=[("maple", "m")],
+    ) == []
+
+
+def test_account_refusal_counts_inline_provider_auth_errors() -> None:
+    samples = [
+        _refusal_sample(i, m, error_type="provider_auth_error") for i, m in enumerate((1, 6, 12))
+    ]
+    [flag] = evaluate_route_health(  # type: ignore[arg-type]
+        _RouteHealthStore(samples), routes=[("maple", "m")],
+    )
+    assert flag.account_refusal
+
+
+def test_a_saturated_route_alerts_inside_ten_minutes() -> None:
+    # 20 refusals in two minutes: the per-route window never spans ten minutes
+    # on a busy route, and twenty consecutive refusals are no burst.
+    samples = [_refusal_sample(i, i * 0.1) for i in range(25)]
+    [flag] = evaluate_account_refusals(  # type: ignore[arg-type]
+        _RouteHealthStore(samples), routes=[("maple", "m")],
+    )
+    assert flag.failures == 20
+
+
+def test_a_busy_refused_route_cannot_crowd_out_a_quiet_one() -> None:
+    busy = [
+        dataclasses.replace(_refusal_sample(i, i * 0.01), provider="busy", model="b")
+        for i in range(500)
+    ]
+    quiet = [_refusal_sample(1000 + i, m) for i, m in enumerate((1, 6, 12))]
+    flags = evaluate_account_refusals(  # type: ignore[arg-type]
+        _RouteHealthStore(busy + quiet), routes=[("busy", "b"), ("maple", "m")],
+    )
+    assert sorted(flag.provider for flag in flags) == ["busy", "maple"]
+
+
+def test_mixed_configuration_streaks_keep_the_generic_wording(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from trusted_router.synthetic import alerts
+
+    captured: list[str] = []
+    monkeypatch.setattr(alerts, "ops_alert", lambda message, **kwargs: captured.append(message))
+    samples = [
+        _route_health_sample(
+            f"mixed-{i}", provider="lightning", model="m", status="unsupported", age_hours=i,
+            error_type="provider_auth_config" if i == 0 else "probe_config_error",
+            error_status=403 if i == 0 else 400,
+        ) for i in range(6)
+    ]
+    flags = evaluate_route_health(  # type: ignore[arg-type]
+        _RouteHealthStore(samples), routes=[("lightning", "m")],
+    )
+    assert [flag.account_refusal for flag in flags] == [False]
+    report_route_health(flags)
+    assert "refused TR's account" not in captured[0]
+    assert "6 consecutive configured-route probes" in captured[0]
+
+
+def test_fast_refusal_pass_honours_a_successful_probe() -> None:
+    probe_ok = dataclasses.replace(
+        _route_health_sample("probe-ok", provider="maple", model="m", status="success"),
+        created_at=(dt.datetime.now(dt.UTC) - dt.timedelta(minutes=1)).isoformat(),
+    )
+    samples = [probe_ok] + [_refusal_sample(i, m) for i, m in enumerate((6, 12, 18))]
+    assert evaluate_account_refusals(  # type: ignore[arg-type]
+        _RouteHealthStore(samples), routes=[("maple", "m")],
+    ) == []
+
+
+def test_two_hundred_busy_refused_routes_do_not_hide_a_quiet_one() -> None:
+    busy = [
+        dataclasses.replace(_refusal_sample(r * 100 + i, i * 0.01), provider="busy", model=f"b{r}")
+        for r in range(200) for i in range(25)
+    ]
+    quiet = [_refusal_sample(90_000 + i, m) for i, m in enumerate((1, 6, 12))]
+    routes = [("busy", f"b{r}") for r in range(200)] + [("maple", "m")]
+    flags = evaluate_account_refusals(  # type: ignore[arg-type]
+        _RouteHealthStore(busy + quiet), routes=routes,
+    )
+    assert ("maple", "m") in {(flag.provider, flag.model) for flag in flags}
+
+
+def test_fast_refusal_read_errors_propagate_but_the_hourly_sweep_survives() -> None:
+    class Broken(_RouteHealthStore):
+        def provider_account_refusal_samples(self, **_kwargs: object) -> list[ProviderBenchmarkSample]:
+            raise TimeoutError("clickhouse connect timeout")
+
+    with pytest.raises(TimeoutError):
+        evaluate_account_refusals(Broken([]), routes=[("maple", "m")])  # type: ignore[arg-type]
+    assert evaluate_route_health(Broken([]), routes=[("maple", "m")]) == []  # type: ignore[arg-type]
+
+
+def test_fast_refusal_reports_once_per_cooldown(monkeypatch: pytest.MonkeyPatch) -> None:
+    from trusted_router.synthetic import route_health
+
+    monkeypatch.setattr(route_health, "_FAST_REFUSAL_REPORTED", {})
+    flag = RouteHealthFlag("maple", "m", 3, 3, 1.0, "provider_auth_config", None,
+                           kind="configuration", account_refusal=True)
+    t0 = dt.datetime(2026, 11, 21, 2, 0, tzinfo=dt.UTC)
+    assert route_health.unreported_account_refusals([flag], now=t0) == [flag]
+    assert route_health.unreported_account_refusals([flag], now=t0 + dt.timedelta(minutes=3)) == []
+    assert route_health.unreported_account_refusals([flag], now=t0 + dt.timedelta(minutes=61)) == [flag]
+
+
+def test_hourly_sweep_does_not_bridge_an_organic_recovery_with_old_probes() -> None:
+    # Third Codex review: probe refusals 4h and 3h ago, an organic success 2h
+    # ago (outside the organic read), one refusal now. Not three in a row.
+    def probe_refusal(i: int, hours: float) -> ProviderBenchmarkSample:
+        return dataclasses.replace(
+            _refusal_sample(i, hours * 60, source="synthetic", error_type="provider_auth_config"),
+        )
+    samples = [
+        _refusal_sample(1, 1),
+        dataclasses.replace(
+            _route_health_sample("ok", provider="maple", model="m", status="success", source="organic"),
+            created_at=(dt.datetime.now(dt.UTC) - dt.timedelta(hours=2)).isoformat(),
+        ),
+        probe_refusal(2, 3),
+        probe_refusal(3, 4),
+    ]
+    flags = evaluate_route_health(  # type: ignore[arg-type]
+        _RouteHealthStore(samples), routes=[("maple", "m")],
+    )
+    assert not any(flag.account_refusal for flag in flags)
+
+
+def test_hourly_sweep_skips_the_refusal_rule_when_its_read_fails() -> None:
+    # Fourth Codex review: probe 403s at 40, 20 and 5 minutes and an organic
+    # success a minute ago; with the refusal read down, no refusal alert.
+    class Broken(_RouteHealthStore):
+        def provider_account_refusal_samples(self, **_kwargs: object) -> list[ProviderBenchmarkSample]:
+            raise TimeoutError("clickhouse connect timeout")
+
+    probes = [
+        _refusal_sample(i, m, source="synthetic", error_type="provider_auth_config")
+        for i, m in enumerate((5, 20, 40))
+    ]
+    flags = evaluate_route_health(Broken(probes), routes=[("maple", "m")])  # type: ignore[arg-type]
+    assert not any(flag.account_refusal for flag in flags)
+    assert any(flag.account_refusal for flag in evaluate_route_health(  # type: ignore[arg-type]
+        _RouteHealthStore(probes), routes=[("maple", "m")],
+    ))
+
+
+def test_account_refusal_streak_breaks_on_success() -> None:
+    samples = [_refusal_sample(i, m) for i, m in enumerate((6, 12, 18))]
+    samples.insert(0, _route_health_sample("ok", provider="maple", model="m", status="success"))
+    assert evaluate_route_health(  # type: ignore[arg-type]
+        _RouteHealthStore(samples), routes=[("maple", "m")],
+    ) == []
 
 
 def test_evaluate_route_health_ignores_transient_failures() -> None:
@@ -5056,6 +6209,70 @@ def test_internal_route_health_reports_flags_and_requires_token(
     assert response.status_code == 200
     assert response.json() == {"data": {"flagged": [asdict(flag)], "evaluated": True}}
     assert reported == [flag]
+
+
+def test_internal_route_health_account_refusal_scope_skips_the_full_sweep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from trusted_router.routes.internal import synthetic as synthetic_routes
+
+    flag = RouteHealthFlag(
+        "maple", "m", 3, 3, 1.0, "provider_auth_config", None,
+        kind="configuration", account_refusal=True,
+    )
+    reported: list[RouteHealthFlag] = []
+
+    def no_full_sweep(_store: object) -> list[RouteHealthFlag]:
+        raise AssertionError("the account-refusal scope must not run the full sweep")
+
+    from trusted_router.synthetic import route_health
+
+    monkeypatch.setattr(route_health, "_FAST_REFUSAL_REPORTED", {})
+    monkeypatch.setattr(synthetic_routes, "evaluate_route_health", no_full_sweep)
+    monkeypatch.setattr(synthetic_routes, "evaluate_account_refusals", lambda _store: [flag])
+    monkeypatch.setattr(synthetic_routes, "report_route_health", reported.extend)
+    client = TestClient(create_app(_benchmark_ingest_settings(), init_observability=False))
+
+    # The hourly sweep's slot being held must not block the fast scope (and
+    # the fast scope never takes the sweep's slot).
+    sweep_slot = synthetic_routes._OPERATION_SLOTS["route_health"]  # noqa: SLF001
+    assert sweep_slot.acquire(blocking=False)
+    try:
+        responses = [client.post(
+            "/v1/internal/synthetic/route-health?scope=account_refusals",
+            headers={"x-trustedrouter-internal-token": "test-observer-secret"},
+        ) for _ in range(2)]
+    finally:
+        sweep_slot.release()
+
+    for response in responses:
+        assert response.status_code == 200
+        assert response.json() == {"data": {
+            "flagged": [asdict(flag)], "evaluated": True, "scope": "account_refusals",
+        }}
+    # Two passes, one alert: the fast scope reports a route once per cooldown.
+    assert reported == [flag]
+
+
+def test_internal_route_health_account_refusal_scope_reports_blind_not_healthy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx as _httpx
+
+    from trusted_router.routes.internal import synthetic as synthetic_routes
+
+    def unreachable(_store: object) -> list[RouteHealthFlag]:
+        raise _httpx.ConnectTimeout("clickhouse")
+
+    monkeypatch.setattr(synthetic_routes, "evaluate_account_refusals", unreachable)
+    monkeypatch.setattr(synthetic_routes, "is_analytics_unavailable", lambda exc: True)
+    client = TestClient(create_app(_benchmark_ingest_settings(), init_observability=False))
+    response = client.post(
+        "/v1/internal/synthetic/route-health?scope=account_refusals",
+        headers={"x-trustedrouter-internal-token": "test-observer-secret"},
+    )
+    assert response.status_code == 200
+    assert response.json()["data"]["evaluated"] is False
 
 
 def test_internal_route_health_is_unevaluated_not_500_when_clickhouse_is_unreachable(

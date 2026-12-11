@@ -5,6 +5,8 @@ import pytest
 
 from trusted_router.synthetic import route_health
 
+DIGEST_HOUR = datetime(2026, 11, 18, route_health.DEGRADATION_DIGEST_HOUR_UTC, 1, tzinfo=UTC)
+
 
 def test_expiring_catalog_alerts_are_provider_grouped_and_metadata_only(monkeypatch):
     now = datetime(2026, 9, 11, tzinfo=UTC)
@@ -64,15 +66,68 @@ def test_a_row_deadline_alert_names_only_the_expiring_models(monkeypatch):
     assert "Repair discovery" in events[0][0]
 
 
+def test_routes_without_a_deadline_keep_the_provider_serving(monkeypatch):
+    # A provider that does not expire as a whole (its ordinary routes carry no
+    # deadline) is never reported as expiring because of a few dated rows.
+    now = datetime(2026, 12, 9, 16, tzinfo=UTC)
+    promo_end = now + timedelta(hours=20)
+
+    def route(model, deadline):
+        return SimpleNamespace(provider="promo-host", model_id=model, catalog_valid_until=deadline)
+
+    endpoints = [route("promo/a", promo_end), route("promo/b", promo_end), route("chat/x", None), route("chat/y", None)]
+    events = []
+    monkeypatch.setattr("trusted_router.synthetic.alerts.ops_alert", lambda message, **kw: events.append((message, kw)))
+    assert route_health.report_catalog_freshness(endpoints=endpoints, now=now) == ["promo-host"]
+    (message, kw), = events
+    assert message.startswith("catalog-freshness: promo-host models promo/a, promo/b expire within 48 hours;")
+    assert "Repair discovery" not in message and "chat/" not in message
+    assert kw["fingerprint"] == ["catalog-freshness", "promo-host"]
+
+
+@pytest.mark.parametrize(
+    ("provider", "rolling_ids"),
+    [(provider, ids) for provider, ids in sorted(route_health.ROW_ONLY_PRICE_DEADLINES.items())],
+)
+def test_rolling_row_ceilings_page_only_when_refresh_stops_renewing_them(monkeypatch, provider, rolling_ids):
+    # Each published refresh moves these ceilings to the most recent 12-hour boundary
+    # plus a day, so they always sit 12-24 hours out; that is not an alert, and
+    # it is never a provider-wide one while the provider's other routes serve.
+    now = datetime(2026, 12, 9, 16, tzinfo=UTC)
+    rolling = sorted(rolling_ids)
+
+    def endpoints(deadline):
+        return [
+            SimpleNamespace(provider=provider, model_id=model, catalog_valid_until=deadline) for model in rolling
+        ] + [SimpleNamespace(provider=provider, model_id="other/chat", catalog_valid_until=None)]
+
+    events = []
+    monkeypatch.setattr("trusted_router.synthetic.alerts.ops_alert", lambda message, **kw: events.append((message, kw)))
+    assert route_health.report_catalog_freshness(endpoints=endpoints(now + timedelta(hours=20)), now=now) == []
+    assert events == []
+    stale = now + timedelta(hours=route_health.ROLLING_ROW_DEADLINE_WARNING_HOURS) - timedelta(minutes=1)
+    assert route_health.report_catalog_freshness(endpoints=endpoints(stale), now=now) == [provider]
+    (message, _kw), = events
+    assert message.startswith(f"catalog-freshness: {provider} models {', '.join(rolling)} expire within "
+        f"{route_health.ROLLING_ROW_DEADLINE_WARNING_HOURS} hours;")
+    assert "Repair discovery" not in message
+    events.clear()
+    assert route_health.report_catalog_freshness(endpoints=endpoints(now), now=now) == [provider]
+    assert f"{provider} models" in events[0][0] and " expired; " in events[0][0]
+
+
 @pytest.mark.parametrize("kind", ["availability", "degradation"])
 def test_sustained_availability_alert_does_not_include_provider_text(monkeypatch, kind):
     events = []
     monkeypatch.setattr("trusted_router.synthetic.alerts.ops_alert", lambda message, **kw: events.append((message, kw)))
     flag = route_health.RouteHealthFlag("near-ai", "m", 6, 6, 1.0, "error", "PRIVATE", kind)
-    route_health.report_route_health([flag])
+    route_health.report_route_health([flag], now=DIGEST_HOUR)
     assert len(events) == 1
     assert "PRIVATE" not in repr(events)
-    assert events[0][1]["fingerprint"] == ["route-availability", "near-ai", "m"]
+    assert events[0][1]["fingerprint"] == (
+        ["route-availability", "near-ai", "m"] if kind == "availability"
+        else ["route-degradation-digest", "2026-11-18"]
+    )
 
 
 @pytest.mark.parametrize(
@@ -99,11 +154,52 @@ def test_availability_alert_carries_only_error_class_and_status(
     flag = route_health.RouteHealthFlag(
         "chutes", "m", 24, 6, 0.25, error_type, "PRIVATE", kind, newest_error_status=error_status,
     )
-    route_health.report_route_health([flag])
+    route_health.report_route_health([flag], now=DIGEST_HOUR)
     (message, kw), = events
-    assert message.endswith("hours" + suffix if kind == "degradation" else "minutes" + suffix)
+    if kind == "degradation":
+        assert message.endswith("chutes/m 6/24 (25%)" + suffix)
+        assert kw["fingerprint"] == ["route-degradation-digest", "2026-11-18"]
+    else:
+        assert message.endswith("minutes" + suffix)
+        assert kw["fingerprint"] == ["route-availability", "chutes", "m"]
     assert "PRIVATE" not in message and "sk-" not in message
-    assert kw["fingerprint"] == ["route-availability", "chutes", "m"]
+
+
+def _flag(provider, kind="degradation", **kw):
+    return route_health.RouteHealthFlag(
+        provider, "glm-5.3-flash", 28, 7, 0.25, "provider_error", "PRIVATE sk-1", kind,
+        newest_error_status=502, **kw,
+    )
+
+
+def test_flaky_route_only_logs_outside_the_daily_digest_hour(monkeypatch, caplog):
+    events = []
+    monkeypatch.setattr("trusted_router.synthetic.alerts.ops_alert", lambda message, **kw: events.append((message, kw)))
+    off_hour = DIGEST_HOUR.replace(hour=(route_health.DEGRADATION_DIGEST_HOUR_UTC + 1) % 24)
+    with caplog.at_level("WARNING", logger="trusted_router.synthetic.route_health"):
+        route_health.report_route_health([_flag("near-ai")], now=off_hour)
+    assert events == []
+    assert "route-degradation: near-ai/glm-5.3-flash failed 7/28" in caplog.text
+    assert "PRIVATE" not in caplog.text and "sk-" not in caplog.text
+
+
+def test_daily_digest_groups_every_flaky_route_into_one_alert_and_outages_still_page(monkeypatch):
+    events = []
+    monkeypatch.setattr("trusted_router.synthetic.alerts.ops_alert", lambda message, **kw: events.append((message, kw)))
+    flags = [_flag("near-ai"), _flag("fortanix"), _flag("zro", kind="availability")]
+    route_health.report_route_health(flags, now=DIGEST_HOUR)
+    digest = [e for e in events if e[1]["fingerprint"][0] == "route-degradation-digest"]
+    pages = [e for e in events if e[1]["fingerprint"][0] == "route-availability"]
+    (message, kw), = digest
+    assert message.startswith("route-degradation daily digest 2026-11-18: 2 flaky routes")
+    assert message.index("fortanix/") < message.index("near-ai/")
+    assert kw["tags"] == {"degraded_routes": "2"}
+    assert [e[1]["fingerprint"] for e in pages] == [["route-availability", "zro", "glm-5.3-flash"]]
+    # The next day's digest is a new issue, not a reopened one.
+    events.clear()
+    route_health.report_route_health(flags[:1], now=DIGEST_HOUR + timedelta(days=1))
+    assert events[0][1]["fingerprint"] == ["route-degradation-digest", "2026-11-19"]
+    assert events[0][0].startswith("route-degradation daily digest 2026-11-19: 1 flaky route failed")
 
 
 def test_availability_alerts_never_quarantine_routes(monkeypatch):

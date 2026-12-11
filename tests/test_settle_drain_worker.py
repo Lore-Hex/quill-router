@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.drain_pass_clock import PassClock, injected_pass_time
 from tests.route_inventory import effective_routes
 from tests.test_async_settle_drain import seed
 from tests.test_service_surface_secret_isolation import _SENSITIVE_TEST_VALUES
@@ -66,19 +67,127 @@ def inventory_settings(surface, enabled):
     ))
 
 
-def inventory(app, retired_route_delta=None, *, abliterated_page=False, management_key=False,
-              wallet_email_verify=False, routing_evidence=False, request_billing=False):
+def inventory(app, retired_route_delta=None, *, abliterated_page=False, management_key=False, console_support=False,
+              wallet_email_verify=False, routing_evidence=False, request_billing=False, pool_orders=False,
+              byok_docs=False, notes=False, activity_tags=False, rerank_catalog=False, rerank_gateway=False,
+              evidence_surface=None):
     routes = sorted([path, sorted(getattr(route, "methods", []) or []),
                      getattr(getattr(route, "endpoint", None), "__qualname__", "")]
                     for path, route in effective_routes(app))
-    # Only the two reviewed billing-lookup aliases may extend this inventory;
-    # keep the frozen lifecycle and all other route identities unchanged.
+    # Pin these two public-document redirects to the observer only; all
+    # remaining routes must still match the complete frozen inventory.
+    for path in ("/openapi.json", "/bedrock-group-buy"):
+        redirect = [path, ["GET", "HEAD"], "register_public_routes.<locals>.observer_public_document"]
+        expected = evidence_surface == "observer"
+        assert routes.count(redirect) == int(expected)
+        if expected:
+            routes.remove(redirect)
+    if evidence_surface:
+        evidence = ["/trust/control-plane.json", ["GET"], "register_control_plane_evidence.<locals>.trust_control_plane"]
+        exists = evidence_surface in {"control", "public", "observer", "combined"}
+        assert routes.count(evidence) == int(exists)
+        if exists:
+            routes.remove(evidence)
+        if evidence_surface in {"public", "observer", "combined"}:
+            routes.append([evidence[0], evidence[1], "register_public_routes.<locals>.trust_control_plane"])
+    for prefix in ("", "/v1"):
+        growth = [prefix + "/internal/gateway/growth-attempts", ["POST"], "register.<locals>.growth_attempts"]
+        has_receiver = evidence_surface in {"combined", "internal"}
+        assert routes.count(growth) == int(has_receiver)
+        if has_receiver:
+            routes.remove(growth)
+        for suffix, handler in (("prepare", "prepare"), ("claim", "claim"),
+                                ("{job_id}/lookup", "lookup"), ("{job_id}/receipt", "record"),
+                                ("{job_id}/rejected", "rejected")):
+            design = [f"{prefix}/internal/gateway/designs/{suffix}", ["POST"], f"register.<locals>.{handler}"]
+            assert routes.count(design) == int(has_receiver)
+            if has_receiver:
+                routes.remove(design)
+        # Pool's gateway-facing routes, beside the gateway's other internal ones.
+        for suffix, handler in (("orders/register", "register_order"), ("orders/ready", "ready_orders"),
+                                ("orders/status", "order_status"), ("orders/cancel", "cancel_order"),
+                                ("grants/claim", "claim_grants"), ("grants/renew", "renew_grant"),
+                                ("grants/settle", "settle_grant"), ("grants/overload", "overload_grant")):
+            pool_route = [f"{prefix}/internal/gateway/auction/{suffix}", ["POST"], f"register.<locals>.{handler}"]
+            assert routes.count(pool_route) == int(has_receiver)
+            if has_receiver:
+                routes.remove(pool_route)
+        catalog_route = [f"{prefix}/rerank/models", ["GET"],
+                         "register_catalog_routes.<locals>.rerank_models"]
+        assert routes.count(catalog_route) == int(rerank_catalog)
+        if rerank_catalog:
+            routes.remove(catalog_route)
+        gateway_route = [f"{prefix}/rerank", ["POST"],
+                         "register_gateway_compat_stub_routes.<locals>.rerank"]
+        assert routes.count(gateway_route) == int(rerank_gateway)
+        if rerank_gateway:
+            routes.remove(gateway_route)
+            routes.append([f"{prefix}/rerank", ["POST"], "register_compat_stub_routes.<locals>.rerank"])
+    routes.sort()
+    # Only the reviewed billing-lookup and Pool orders API aliases may extend
+    # this inventory; keep the frozen lifecycle and all other route identities
+    # unchanged.
     for prefix in ("", "/v1"):
         billing_route = [f"{prefix}/requests/{{gateway_request_id}}/billing", ["GET"],
                          "register_activity_routes.<locals>.request_billing"]
         assert routes.count(billing_route) == int(request_billing)
         if request_billing:
             routes.remove(billing_route)
+        pool_orders_route = [f"{prefix}/pool/orders", ["GET"],
+                             "register_pool_orders_routes.<locals>.list_pool_orders"]
+        assert routes.count(pool_orders_route) == int(pool_orders)
+        if pool_orders:
+            routes.remove(pool_orders_route)
+    tape_route = ["/v1/pool/prices", ["GET"], "register_pool_prices.<locals>.pool_prices"]
+    assert routes.count(tape_route) == int(pool_orders)
+    if pool_orders:
+        routes.remove(tape_route)
+    # The BYOK documentation page and its slash alias are public HTML only.
+    # Pin their identities and absence on other surfaces; retain every frozen
+    # API, lifecycle, and state assertion below.
+    # The data-access, simple-start, OpenAI migration and free LLM API pages follow the same rule.
+    for base, handler in (("/docs/byok", "byok_docs_page"),
+                          ("/docs/routing", "legacy_routing_guide"),
+                          ("/who-can-see-your-data", "who_can_see_your_data"),
+                          ("/docs/simple-start", "simple_start_docs"),
+                          ("/docs/opencode", "opencode_docs"),
+                          ("/docs/claude-code", "claude_code_docs"),
+                          ("/docs/opencode-deepseek", "opencode_deepseek_docs"),
+                          ("/docs/deepseek-harness", "deepseek_harness_docs"),
+                          ("/docs/gomodel", "gomodel_docs"),
+                          ("/docs/agentrun", "agentrun_docs"),
+                          ("/docs/cut-llm-api-costs", "cut_llm_api_costs_docs"),
+                          ("/llm-gateway-pricing", "llm_gateway_pricing"),
+                          ("/api/docs", "legacy_api_reference"),
+                          ("/docs/api", "legacy_api_reference"),
+                          ("/docs/api-reference", "legacy_api_reference"),
+                          ("/api-docs", "legacy_api_reference"),
+                          ("/api-reference", "legacy_api_reference"),
+                          ("/reference", "legacy_api_reference"),
+                          ("/swagger", "legacy_api_reference"),
+                          ("/docs/reference", "legacy_api_reference"),
+                          ("/docs/openapi", "legacy_openapi_spec"),
+                          ("/openapi.yaml", "legacy_openapi_spec"),
+                          ("/docs/migrate-from-openai", "migrate_from_openai"),
+                          ("/free-llm-api", "free_llm_api"),
+                          ("/claude-vs-chatgpt", "seo_claude_vs_chatgpt"),
+                          ("/gpt-vs-gemini", "seo_gpt_vs_gemini"),
+                          ("/gemini-vs-claude", "seo_gemini_vs_claude"),
+                          ("/best-llm-for-coding", "seo_best_llm_for_coding"),
+                          ("/coding-agent-api-keys", "seo_coding_agent_api_keys"),
+                          ("/uncensored-ai-models", "seo_uncensored_ai_models")):
+        for path in (base, base + "/"):
+            docs_route = [path, ["GET", "HEAD"],
+                          f"register_public_routes.<locals>.{handler}"]
+            assert routes.count(docs_route) == int(byok_docs)
+            if byok_docs:
+                routes.remove(docs_route)
+    for path, handler in (("/openrouter", "openrouter_notice"), ("/notes", "notes_archive"), ("/notes/{slug}", "note"),
+                          ("/sitemap-notes.xml", "notes_sitemap")):
+        note_route = [path, ["GET", "HEAD"], f"register_notes.<locals>.{handler}"]
+        assert routes.count(note_route) == int(notes)
+        if notes:
+            routes.remove(note_route)
     evidence_route = ["/routing-evidence.json", ["GET"],
                       "register_public_routes.<locals>.model_routing_evidence"]
     assert routes.count(evidence_route) == int(routing_evidence)
@@ -91,13 +200,31 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
     assert routes.count(unserved_route) == int(routing_evidence)
     if routing_evidence:
         routes.remove(unserved_route)
-    # Account for exactly the wallet email-attach link target (and its /v1
-    # alias), only on surfaces that serve the wallet auth routes.
-    for path in ("/auth/wallet/email/verify", "/v1/auth/wallet/email/verify"):
-        verify_route = [path, ["GET"], "register_wallet_oauth_routes.<locals>.wallet_email_verify"]
-        assert routes.count(verify_route) == int(wallet_email_verify)
-        if wallet_email_verify:
-            routes.remove(verify_route)
+    price_feed = ["/pricing/transcription.json", ["GET", "HEAD"],
+                  "register_public_routes.<locals>.transcription_price_feed"]
+    public_prices = evidence_surface in {"combined", "public", "observer"}
+    assert routes.count(price_feed) == int(public_prices)
+    if public_prices:
+        routes.remove(price_feed)
+    # Pin the provider-neutral verifier and its wallet-only aliases to the control
+    # surface. Map the two moved wallet form handlers back to the frozen names.
+    for prefix in ("", "/v1"):
+        for path, method, fn in (
+            ("/auth/wallet/email/verify", "GET", "wallet_email_legacy_link"),
+            ("/auth/wallet/email/verify", "POST", "confirm_email_code"),
+            ("/auth/verify-email", "POST", "confirm_email_code"),
+            ("/auth/verify-email/request", "POST", "request_email_code"),
+            ("/auth/wallet/email", "POST", "request_email_code"),
+            ("/auth/wallet/email", "GET", "wallet_email_form"),
+        ):
+            route = [prefix + path, [method], f"register_email_verify_routes.<locals>.{fn}"]
+            assert routes.count(route) == int(wallet_email_verify)
+            if wallet_email_verify:
+                routes.remove(route)
+                if path == "/auth/wallet/email":
+                    old = "wallet_email_form" if method == "GET" else "wallet_email_submit"
+                    routes.append([prefix + path, [method], f"register_wallet_oauth_routes.<locals>.{old}"])
+    routes.sort()
     # Account for exactly the new guarded console POST, only on console surfaces.
     # All other routes, lifecycle hooks and state remain pinned to the baseline.
     management_route = ["/console/api-keys/management", ["POST"],
@@ -105,6 +232,28 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
     assert routes.count(management_route) == int(management_key)
     if management_key:
         routes.remove(management_route)
+    support_route = ["/console/support/inquiry", ["POST"], "register.<locals>.support_inquiry"]
+    assert routes.count(support_route) == int(console_support)
+    if console_support:
+        routes.remove(support_route)
+    # Adding members by email is now a 501 stub on the same path and method.
+    # Map exactly that stub back to the frozen handler name on control surfaces.
+    for prefix in ("", "/v1"):
+        path = f"{prefix}/workspaces/{{id}}/members/add"
+        stub = [path, ["POST"], "_add_current_openrouter_stubs.<locals>.stub"]
+        assert routes.count(stub) == int(management_key)
+        if management_key:
+            routes.remove(stub)
+            routes.append([path, ["POST"], "register_workspace_routes.<locals>.add_workspace_members"])
+    routes.sort()
+    # Account for exactly the two request-tag reads of the Observability page,
+    # only on console surfaces and absent everywhere else.
+    for path, handler in (("/console/activity/tags.json", "console_activity_tags"),
+                          ("/console/activity/requests.json", "console_activity_tagged_requests")):
+        tag_route = [path, ["POST"], f"register.<locals>.{handler}"]
+        assert routes.count(tag_route) == int(activity_tags)
+        if activity_tags:
+            routes.remove(tag_route)
     if abliterated_page:
         # Account for exactly the reviewed landing page and its slash alias.
         # Keep the frozen inventory's other routes and lifecycle pins intact.
@@ -146,10 +295,18 @@ def test_existing_surfaces_match_main_inventory(surface, enabled):
     assert delta["base_revision"] == "43f8cf6e73c999bc2140147e854f2ff96b2f124b"
     app = create_app(inventory_settings(surface, enabled), configure_store_arg=False, init_observability=False)
     assert inventory(app, delta["surfaces"][surface],
+                     evidence_surface=surface,
+                     rerank_catalog=surface in {"combined", "public", "observer"},
+                     rerank_gateway=surface in {"combined", "control"},
                      abliterated_page=surface in {"combined", "public", "observer"},
+                     byok_docs=surface in {"combined", "public", "observer"},
+                     notes=surface in {"combined", "public", "observer"},
                      routing_evidence=surface in {"combined", "public", "observer"},
                      management_key=surface in {"combined", "control"},
+                     console_support=surface in {"combined", "control"},
+                     activity_tags=surface in {"combined", "control"},
                      request_billing=surface in {"combined", "control"},
+                     pool_orders=surface in {"combined", "control"},
                      wallet_email_verify=surface in {"combined", "control"}) == frozen[f"{surface}/{enabled}"]
 
 
@@ -236,7 +393,8 @@ def test_failed_pass_recovers_without_publishing_failure(fake_store, monkeypatch
         stop.set()
         return result
     monkeypatch.setattr(worker, "drain_pass", run)
-    worker.run_worker(config(settle_outbox_poll_interval_seconds=.01), stop)
+    with injected_pass_time(monkeypatch):
+        worker.run_worker(config(settle_outbox_poll_interval_seconds=.01), stop)
     assert len(calls) == 2
     assert read_health(fake_store[1]) is not None
 
@@ -369,9 +527,9 @@ def test_stopped_claim_is_reclaimable_at_worker_lease_expiry(fake_store, monkeyp
         result = original(self, candidates, **kwargs)
         stop.set()
         return result
-    with monkeypatch.context() as patch:
+    with monkeypatch.context() as patch, injected_pass_time(monkeypatch) as clock:
         patch.setattr(SpannerSettleOutbox, "claim_candidates", claim)
-        assert worker._apply_slot(box, 0, 30, time.monotonic() + 2, stop) == (1, "deferred", 0)
+        assert worker._apply_slot(box, 0, 30, clock.monotonic() + 2, stop) == (1, "deferred", 0)
     [pending] = list(fake_store[1].settle_outbox.values())
     assert pending["status"] == "pending"
     assert box.claim_shard(shard=0, lease_seconds=30) == []
@@ -419,6 +577,39 @@ def test_existing_factory_code_matches_frozen_main_below_worker_branch():
     node = ast.parse(inspect.getsource(create_app)).body[0]
     node.body = [statement for statement in node.body if not (
         isinstance(statement, ast.If) and ast.unparse(statement.test) == "surface == 'settle-drain'")]
+    # Remove only this exact reviewed addition; hash every other factory node
+    # against the original fixture, including the public registration branch.
+    branch, = [s for s in node.body if isinstance(s, ast.If)
+               and ast.unparse(s.test) == "surface in {'combined', 'public', 'observer'}"
+               and ast.unparse(s.body[0]) == "register_public_routes(app, settings)"]
+    extra, = branch.orelse
+    assert ast.dump(extra) == ast.dump(ast.parse(
+        "if surface == 'control': register_control_plane_evidence(app, settings)").body[0])
+    branch.orelse.clear()
+    # The same for Pool's signed-in pages, registered only while Pool is on.
+    console, = [s for s in node.body if isinstance(s, ast.If)
+                and ast.unparse(s.test) == "surface in {'combined', 'control'}"
+                and ast.unparse(s.body[0]) == "register_oauth_routes(app, api)"]
+    tape, = [s for s in console.body if ast.unparse(s) == "register_pool_prices(app, settings)"]
+    console.body.remove(tape)
+    pool, = [s for s in console.body if isinstance(s, ast.If)
+             and ast.unparse(s.test) == "settings.auction_enabled"]
+    assert ast.dump(pool) == ast.dump(ast.parse(
+        "if settings.auction_enabled:\n"
+        "    from trusted_router.routes.console.pool import register as register_console_pool_routes\n"
+        "    from trusted_router.routes.provider_pool import register_provider_pool_routes\n"
+        "    register_provider_pool_routes(app)\n"
+        "    register_console_pool_routes(app)\n").body[0])
+    console.body.remove(pool)
+    # And the auto-refill follow-up pass (services/refill_followups), started
+    # only where payments are owned.
+    follow_ups, = [s for s in node.body if isinstance(s, ast.If)
+                   and ast.unparse(s.test) == "surface in {'combined', 'control'} and settings.stripe_secret_key"]
+    started, = follow_ups.body
+    assert isinstance(started, ast.AsyncFunctionDef) and started.name == "_start_refill_follow_ups"
+    assert [ast.unparse(d) for d in started.decorator_list] == ["app.on_event('startup')"]
+    assert not follow_ups.orelse
+    node.body.remove(follow_ups)
     assert hashlib.sha256(ast.dump(node).encode()).hexdigest() == frozen["factory_ast_sha256"]
 
 
@@ -439,8 +630,8 @@ def test_worker_primitive_logs_have_no_identifiers(fake_store, monkeypatch, capl
     factory = logging.getLogRecordFactory()
     from trusted_router.services.settle_drain_observability import install_logging
     cleanup = install_logging()
-    with caplog.at_level(logging.INFO):
-        assert worker._apply_slot(box, 0, 30, time.monotonic() + 2)[0] == 1
+    with caplog.at_level(logging.INFO), injected_pass_time(monkeypatch) as clock:
+        assert worker._apply_slot(box, 0, 30, clock.monotonic() + 2)[0] == 1
     cleanup()
     assert logging.getLogRecordFactory() is factory
     assert caplog.records
@@ -524,7 +715,8 @@ def test_repeated_claim_failures_cannot_refresh_durable_health(fake_store, monke
         return result
 
     monkeypatch.setattr(worker, 'drain_pass', observe_pass)
-    worker.run_worker(cfg, stop, cadence=cadence)
+    with injected_pass_time(monkeypatch):
+        worker.run_worker(cfg, stop, cadence=cadence)
     assert pass_errors == []
     assert len(calls) == 3
     assert failed_health == [before, before, before]
@@ -562,21 +754,62 @@ def test_rpc_progress_only_updates_liveness_not_fleet_health(fake_store, monkeyp
 
 
 def test_fast_failures_keep_monitor_alive_without_publication(fake_store, monkeypatch):
-    exits = []
-    monkeypatch.setattr(worker, '_exit_stalled_worker', lambda: exits.append(1))
+    # The worker's clock advances one step per failed pass, so the liveness age
+    # the monitor and /health read follows completed passes, not how promptly a
+    # loaded runner schedules the loop thread. On real time, a 50 ms window
+    # failed CI whenever that thread waited longer than 50 ms for a CPU.
+    stall, step, passes_needed = .05, .01, 15
+    clock = [0.]
+    monkeypatch.setattr(worker, 'time', SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+    exits, passes, threads = [], [], set()
+    watched = threading.Event()
+    def exit_stalled():
+        exits.append(1)
+        watched.set()
+    monkeypatch.setattr(worker, '_exit_stalled_worker', exit_stalled)
     monkeypatch.setattr(worker, 'MONITOR_INTERVAL_SECONDS', .005)
+    original_age = worker.WorkerCadence.stall_age
+    def stall_age(self):
+        done = len(passes)
+        age = original_age(self)
+        # A monitor check after this many failed passes reads a clock at least
+        # 3x the window past startup: without the failure path's liveness
+        # refresh, it exits.
+        if threading.current_thread().name == 'settle-drain-monitor':
+            threads.add(threading.current_thread())
+            if done >= passes_needed:
+                watched.set()
+        return age
+    monkeypatch.setattr(worker.WorkerCadence, 'stall_age', stall_age)
+    original_pass = worker.drain_pass
+    def timed_pass(*args, **kwargs):
+        threads.add(threading.current_thread())
+        try:
+            return original_pass(*args, **kwargs)
+        finally:
+            clock[0] += step
+            passes.append(1)
+    monkeypatch.setattr(worker, 'drain_pass', timed_pass)
     def fail(*a, **kw):
         raise TimeoutError('private-reservation')
     monkeypatch.setattr(SpannerSettleOutbox, 'claim_candidates', fail)
     # Every shard has a due row, so every slot reaches the failing claim.
     _workspace_rows(fake_store, [f"ws-{i}" for i in range(16)])
-    cfg = config(settle_outbox_poll_interval_seconds=.005).model_copy(
-        update={'settle_outbox_stall_seconds': .05})
+    # The poll interval exceeds one pass of worker time, so the loop waits
+    # between passes instead of spinning.
+    cfg = config(settle_outbox_poll_interval_seconds=2 * step).model_copy(
+        update={'settle_outbox_stall_seconds': stall})
     with TestClient(create_app(cfg, configure_store_arg=False, init_observability=False)) as client:
-        time.sleep(.2)
+        assert watched.wait(10)
         assert client.get('/health').status_code == 200
         assert exits == []
         assert read_health(fake_store[1]) is None
+    # Shutdown waits only briefly for the monitor. Both threads must end before
+    # monkeypatch restores the real clock and process exit.
+    assert len(threads) == 2
+    for thread in threads:
+        thread.join(10)
+        assert not thread.is_alive()
 
 
 def _workspace_rows(store, workspaces):
@@ -608,7 +841,7 @@ def test_parallel_slots_apply_one_row_per_workspace_at_a_time(fake_store, monkey
         worker.drain_pass(10, settings=config())
     assert sorted(applied) == sorted(["hot"] * 8 + ["cold-a", "cold-b"])
     assert peak["hot"] == 1
-    assert worker._WORKSPACES._busy == set()
+    assert worker._WORKSPACES._busy == {}
     assert {row["status"] for row in fake_store[1].settle_outbox.values()} == {"done"}
     assert box.claim_shard(shard=0, lease_seconds=30) == []
 
@@ -620,34 +853,35 @@ def test_busy_workspace_rows_stay_unleased_for_the_next_pass(fake_store, monkeyp
         row["queue_shard"] = 0
     monkeypatch.setattr(drain, "apply_frozen_settle", lambda row: ApplyOutcome.SETTLED_NOW)
     assert worker._WORKSPACES.enter("hot")
-    try:
-        assert worker._apply_slot(box, 0, 30, time.monotonic() + 2)[:2] == (1, ApplyOutcome.SETTLED_NOW)
-        assert worker._apply_slot(box, 0, 30, time.monotonic() + 2) == (0, "", 0)
-    finally:
-        worker._WORKSPACES.leave("hot")
-    statuses = {aid: row["status"] for (aid, _), row in fake_store[1].settle_outbox.items()}
-    assert statuses == {"fast-0": "pending", "fast-1": "done"}
-    # The skipped row was never leased, so the next pass claims it at once.
-    assert fake_store[1].settle_outbox[("fast-0", "settle")]["lease_owner"] is None
-    assert worker._apply_slot(box, 0, 30, time.monotonic() + 2)[0] == 1
-    assert worker._WORKSPACES._busy == set()
+    with injected_pass_time(monkeypatch) as clock:
+        try:
+            assert worker._apply_slot(box, 0, 30, clock.monotonic() + 2)[:2] == (1, ApplyOutcome.SETTLED_NOW)
+            assert worker._apply_slot(box, 0, 30, clock.monotonic() + 2) == (0, "", 0)
+        finally:
+            worker._WORKSPACES.leave("hot")
+        statuses = {aid: row["status"] for (aid, _), row in fake_store[1].settle_outbox.items()}
+        assert statuses == {"fast-0": "pending", "fast-1": "done"}
+        # The skipped row was never leased, so the next pass claims it at once.
+        assert fake_store[1].settle_outbox[("fast-0", "settle")]["lease_owner"] is None
+        assert worker._apply_slot(box, 0, 30, clock.monotonic() + 2)[0] == 1
+    assert worker._WORKSPACES._busy == {}
 
 
 def test_failed_claim_releases_the_workspace(fake_store, monkeypatch):
     box = _workspace_rows(fake_store, ["hot"])
     def fail(self, candidates, **kwargs):
         raise TimeoutError
-    with monkeypatch.context() as patch:
+    with monkeypatch.context() as patch, injected_pass_time(monkeypatch) as clock:
         patch.setattr(SpannerSettleOutbox, "claim_candidates", fail)
         with pytest.raises(TimeoutError):
-            worker._apply_slot(box, 0, 30, time.monotonic() + 2)
-    assert worker._WORKSPACES._busy == set()
+            worker._apply_slot(box, 0, 30, clock.monotonic() + 2)
+    assert worker._WORKSPACES._busy == {}
     def lost(self, candidates, **kwargs):
         return []
-    with monkeypatch.context() as patch:
+    with monkeypatch.context() as patch, injected_pass_time(monkeypatch) as clock:
         patch.setattr(SpannerSettleOutbox, "claim_candidates", lost)
-        assert worker._apply_slot(box, 0, 30, time.monotonic() + 2) == (0, "", 0)
-    assert worker._WORKSPACES._busy == set()
+        assert worker._apply_slot(box, 0, 30, clock.monotonic() + 2) == (0, "", 0)
+    assert worker._WORKSPACES._busy == {}
 
 
 def test_apply_failure_releases_the_workspace(fake_store, monkeypatch):
@@ -656,6 +890,332 @@ def test_apply_failure_releases_the_workspace(fake_store, monkeypatch):
         raise KeyboardInterrupt
     monkeypatch.setattr(drain, "apply_frozen_settle", lambda row: ApplyOutcome.SETTLED_NOW)
     monkeypatch.setattr(drain, "_resolve_row", resolve)
-    with pytest.raises(KeyboardInterrupt):
-        worker._apply_slot(box, 0, 30, time.monotonic() + 2)
-    assert worker._WORKSPACES._busy == set()
+    with pytest.raises(KeyboardInterrupt), injected_pass_time(monkeypatch) as clock:
+        worker._apply_slot(box, 0, 30, clock.monotonic() + 2)
+    assert worker._WORKSPACES._busy == {}
+
+
+@pytest.fixture
+def workspace_turns(monkeypatch):
+    """Observe actual contention, without a scheduler-dependent sleep."""
+    turns = []
+    original_state = worker._WorkspaceState
+
+    class Turn:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.waiting = threading.Event()
+            turns.append(self)
+
+        def acquire(self, blocking=True):
+            if blocking and self.lock.locked():
+                self.waiting.set()
+            return self.lock.acquire(blocking=blocking)
+
+        def release(self):
+            self.lock.release()
+
+    def state():
+        result = original_state()
+        result.turn = Turn()
+        return result
+
+    monkeypatch.setattr(worker, '_WorkspaceState', state)
+    monkeypatch.setattr(worker, '_WORKSPACES', worker._WorkspaceGate())
+    yield turns
+    assert worker._WORKSPACES._busy == {}
+    assert all(not turn.lock.locked() for turn in turns)
+
+
+def test_two_workspace_slots_overlap_claim_and_resolve_but_serialize_applies(
+        fake_store, monkeypatch, workspace_turns):
+    from concurrent.futures import ThreadPoolExecutor
+
+    box = _workspace_rows(fake_store, ['hot', 'hot', 'hot', 'cold'])
+    first_apply, finish_apply, resolving, second_apply = (threading.Event() for _ in range(4))
+    inflight, peak, applied = Counter(), Counter(), []
+    lock = threading.Lock()
+    original_resolve = drain._resolve_row
+
+    def apply(row):
+        with lock:
+            inflight[row.workspace_id] += 1
+            peak[row.workspace_id] = max(peak[row.workspace_id], inflight[row.workspace_id])
+        try:
+            if row.authorization_id == 'fast-0':
+                first_apply.set()
+                assert workspace_turns[0].waiting.wait(5)
+                # The other slot has claimed the same workspace while this applies.
+                assert fake_store[1].settle_outbox[('fast-1', 'settle')]['lease_owner']
+                assert finish_apply.wait(5)
+            elif row.authorization_id == 'fast-1':
+                second_apply.set()
+                assert resolving.wait(5)
+            applied.append(row.authorization_id)
+            return ApplyOutcome.SETTLED_NOW
+        finally:
+            with lock:
+                inflight[row.workspace_id] -= 1
+
+    def resolve(observed, row, outcome, **kwargs):
+        if row.authorization_id == 'fast-0':
+            resolving.set()
+            # The next apply must start while this row still awaits its done-mark.
+            assert second_apply.wait(5)
+            assert fake_store[1].settle_outbox[('fast-0', 'settle')]['lease_owner']
+        return original_resolve(observed, row, outcome, **kwargs)
+
+    monkeypatch.setattr(drain, 'apply_frozen_settle', apply)
+    monkeypatch.setattr(drain, '_resolve_row', resolve)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(worker._apply_slot, box, 0, 30, float('inf'), None, 2)
+        try:
+            assert first_apply.wait(5)
+            second = pool.submit(worker._apply_slot, box, 1, 30, float('inf'), None, 2)
+            assert workspace_turns[0].waiting.wait(5)
+            # Both places are held: a third hot row stays unleased, but cold runs.
+            assert worker._apply_slot(box, 2, 30, float('inf'), None, 2) == (0, '', 0)
+            third = fake_store[1].settle_outbox[('fast-2', 'settle')]
+            assert third['status'] == 'pending' and third['lease_owner'] is None
+            assert worker._apply_slot(box, 3, 30, float('inf'), None, 2)[1] == ApplyOutcome.SETTLED_NOW
+        finally:
+            finish_apply.set()
+        assert first.result(timeout=5)[1] == second.result(timeout=5)[1] == ApplyOutcome.SETTLED_NOW
+    assert peak == {'hot': 1, 'cold': 1}
+    assert sorted(applied) == ['fast-0', 'fast-1', 'fast-3']
+
+
+@pytest.mark.parametrize('reason', ['deadline', 'lease', 'stop'])
+def test_workspace_wait_rechecks_before_apply(fake_store, monkeypatch, caplog, workspace_turns, reason):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from trusted_router import storage_gcp_settle_outbox as adapter
+
+    box = _workspace_rows(fake_store, ['hot'])
+    clock = [0.]
+    now = dt.datetime.now(dt.UTC)
+    stop = threading.Event()
+    applied = []
+
+    class DateTime(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now + dt.timedelta(seconds=clock[0])
+
+    monkeypatch.setattr(worker, 'time', SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+    monkeypatch.setattr(worker, 'dt', SimpleNamespace(datetime=DateTime, UTC=dt.UTC))
+    # The claim writes its 30 s lease from the same injected UTC clock the
+    # apply checks it against. On the real clock, a runner stall of over a
+    # second before the claim left that lease unexpired at clock 31.
+    monkeypatch.setattr(adapter, '_iso_now', lambda: DateTime.now(dt.UTC).replace(microsecond=0)
+                        .isoformat().replace('+00:00', 'Z'))
+    monkeypatch.setattr(drain, 'apply_frozen_settle', lambda row: applied.append(row))
+    original_release = SpannerSettleOutbox.release_claim
+
+    def release(self, row):
+        assert not workspace_turns[0].lock.locked()
+        return original_release(self, row)
+
+    monkeypatch.setattr(SpannerSettleOutbox, 'release_claim', release)
+    assert worker._WORKSPACES.enter('hot', 2)
+    with caplog.at_level(logging.INFO), ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            with worker._WORKSPACES.applying('hot'):
+                future = pool.submit(worker._apply_slot, box, 0, 30, 2 if reason == 'deadline' else 100, stop, 2)
+                assert workspace_turns[0].waiting.wait(5)
+                clock[0] = 31.
+                if reason == 'stop':
+                    stop.set()
+            assert future.result(timeout=5) == (1, 'deferred', 0)
+        finally:
+            worker._WORKSPACES.leave('hot')
+    assert not applied
+    released = '1' if reason == 'deadline' else 'none'
+    assert any(message.endswith(f'reason={reason} released={released}') for message in caplog.messages)
+    assert (fake_store[1].settle_outbox[('fast-0', 'settle')]['lease_owner'] is None) == (reason == 'deadline')
+
+
+@pytest.mark.parametrize('operation', ['apply', 'resolve', 'claim', 'lost_claim'])
+@pytest.mark.parametrize('error', [RuntimeError, KeyboardInterrupt])
+def test_two_workspace_slots_release_places_and_turns_on_failure(
+        fake_store, monkeypatch, workspace_turns, operation, error):
+    box = _workspace_rows(fake_store, ['hot'])
+
+    def fail(*args, **kwargs):
+        if operation == 'lost_claim':
+            return []
+        raise error('failure')
+
+    monkeypatch.setattr(drain, 'apply_frozen_settle', lambda row: ApplyOutcome.SETTLED_NOW)
+    if operation in {'claim', 'lost_claim'}:
+        monkeypatch.setattr(SpannerSettleOutbox, 'claim_candidates', fail)
+    else:
+        monkeypatch.setattr(drain, 'apply_frozen_settle' if operation == 'apply' else '_resolve_row', fail)
+    if operation != 'lost_claim' and (error is KeyboardInterrupt or operation == 'claim'):
+        with pytest.raises(error):
+            worker._apply_slot(box, 0, 30, float('inf'), None, 2)
+    else:
+        result = worker._apply_slot(box, 0, 30, float('inf'), None, 2)
+        assert result[:2] == {'apply': (1, ApplyOutcome.ERROR), 'resolve': (1, 'resolve_error'),
+                             'lost_claim': (0, '')}[operation]
+    # Keep the lock objects after the last place leaves: deleting a locked entry
+    # would hide a missing finally-release from an emptiness-only assertion.
+    assert worker._WORKSPACES._busy == {}
+    assert all(not turn.lock.locked() for turn in workspace_turns)
+
+
+def test_rows_without_workspace_have_no_slot_or_apply_limit(fake_store, monkeypatch, workspace_turns):
+    from concurrent.futures import ThreadPoolExecutor
+
+    box = _workspace_rows(fake_store, [None, None])
+    together = threading.Barrier(2)
+
+    def apply(row):
+        together.wait(timeout=5)
+        return ApplyOutcome.SETTLED_NOW
+
+    monkeypatch.setattr(drain, 'apply_frozen_settle', apply)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(worker._apply_slot, box, shard, 30, float('inf')) for shard in (0, 1)]
+        assert [future.result(timeout=5)[1] for future in futures] == [ApplyOutcome.SETTLED_NOW] * 2
+    assert workspace_turns == []
+
+
+def test_workspace_slots_setting_default_and_bounds():
+    assert config().settle_outbox_workspace_slots == 1
+    for slots in (1, 2, 4):
+        assert config(settle_outbox_workspace_slots=slots).settle_outbox_workspace_slots == slots
+    for slots in (0, 5):
+        with pytest.raises(ValueError):
+            config(settle_outbox_workspace_slots=slots)
+
+
+@pytest.mark.parametrize('slots', [2, 4])
+def test_drain_pass_threads_workspace_slots(fake_store, monkeypatch, slots):
+    _workspace_rows(fake_store, ['hot'])
+    seen = []
+    original = worker._apply_slot
+
+    def slot(outbox, shard, lease, deadline, stop=None, workspace_slots=1, surface=''):
+        seen.append((workspace_slots, surface))
+        return original(outbox, shard, lease, deadline, stop, workspace_slots, surface)
+
+    monkeypatch.setattr(worker, '_apply_slot', slot)
+    monkeypatch.setattr(drain, 'apply_frozen_settle', lambda row: ApplyOutcome.SETTLED_NOW)
+    with injected_pass_time(monkeypatch):
+        assert worker.drain_pass(1, settings=config(settle_outbox_workspace_slots=slots))['claimed'] == 1
+    # The surface too, which says whether a row's refill work is made durable.
+    assert seen == [(slots, 'settle-drain')]
+
+
+@pytest.mark.parametrize('elapsed', ['runner', 'injected'])
+def test_one_pass_budget_is_spent_only_by_injected_time(fake_store, monkeypatch, elapsed):
+    """Runner load cannot end a pinned pass before it claims; injected time can."""
+    seed(fake_store[0], 1)
+    fake_store[1].settle_outbox[("fast-0", "settle")]["queue_shard"] = 0
+    monkeypatch.setattr(drain, "apply_frozen_settle", lambda row: ApplyOutcome.SETTLED_NOW)
+    original = worker._apply_slot_inner
+    injected = [0.]
+
+    def stall(*args):
+        if elapsed == 'runner':
+            time.sleep(.05)  # Real time, ten times the pass budget below.
+        else:
+            injected[0] += 1
+        return original(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, '_apply_slot_inner', stall)
+        if elapsed == 'injected':
+            patch.setattr(time, 'monotonic', lambda: injected[0])
+        with injected_pass_time(monkeypatch):
+            result = worker.drain_pass(1, settings=config(settle_outbox_pass_budget_seconds=.005))
+    row = fake_store[1].settle_outbox[("fast-0", "settle")]
+    if elapsed == 'runner':
+        assert result['outcomes'] == {ApplyOutcome.SETTLED_NOW: 1} and row['status'] == 'done'
+        return
+    # As in production, the exhausted pass leaves the row to the next one.
+    assert result['claimed'] == 0 and result['outcomes'] == {}
+    assert row['status'] == 'pending' and row['lease_owner'] is None
+    with injected_pass_time(monkeypatch):
+        assert worker.drain_pass(1, settings=config())['outcomes'] == {ApplyOutcome.SETTLED_NOW: 1}
+
+
+def test_pass_clock_never_mistakes_a_clock_patched_at_import_for_the_real_one(monkeypatch):
+    import importlib
+
+    import tests.drain_pass_clock as module
+
+    monkeypatch.setattr(time, 'monotonic', lambda: 7.)
+    module = importlib.reload(module)  # An import while a test's clock is patched.
+    assert module.PassClock().monotonic() == 7.
+    monkeypatch.undo()
+    assert module.PassClock().monotonic() == module.PassClock.instant
+
+
+def test_injected_pass_time_keeps_a_worker_clock_the_test_installed(monkeypatch):
+    with injected_pass_time(monkeypatch) as clock:
+        assert worker.time is clock and clock.monotonic() == PassClock.instant
+    assert worker.time is time
+    own = SimpleNamespace(monotonic=lambda: 5., time=time.time)
+    monkeypatch.setattr(worker, 'time', own)
+    with injected_pass_time(monkeypatch) as clock:
+        assert clock is own and worker.time is own
+    assert worker.time is own
+
+
+def test_a_worker_clock_patched_inside_the_block_never_outlives_the_test():
+    # Stands in for the test's function-scoped monkeypatch, so its teardown
+    # can be observed here.
+    test_monkeypatch = pytest.MonkeyPatch()
+    own = SimpleNamespace(monotonic=lambda: 5., time=time.time)
+    try:
+        with injected_pass_time(test_monkeypatch) as clock:
+            assert worker.time is clock
+            # Saves the pin as the value its teardown restores.
+            test_monkeypatch.setattr(worker, 'time', own)
+        kept = worker.time is own
+    finally:
+        test_monkeypatch.undo()  # The test's teardown.
+        after_teardown = worker.time
+        worker.time = time  # A failure here must not leave the pin to later tests.
+    assert kept and after_teardown is time, after_teardown
+
+
+def test_workspace_wait_timing_excludes_wait_and_capacity_parser_accepts_it(
+        fake_store, monkeypatch, workspace_turns, caplog):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from scripts.async_settle.drain_capacity import parse_lines
+
+    box = _workspace_rows(fake_store, ['hot'])
+    clock = [0.]
+    monkeypatch.setattr(worker, 'time', SimpleNamespace(monotonic=lambda: clock[0], time=lambda: 123.))
+    original_resolve = drain._resolve_row
+
+    def apply(row):
+        clock[0] += .5
+        return ApplyOutcome.SETTLED_NOW
+
+    def resolve(*args, **kwargs):
+        clock[0] += .125
+        return original_resolve(*args, **kwargs)
+
+    monkeypatch.setattr(drain, 'apply_frozen_settle', apply)
+    monkeypatch.setattr(drain, '_resolve_row', resolve)
+    assert worker._WORKSPACES.enter('hot', 2)
+    with caplog.at_level(logging.INFO), ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            with worker._WORKSPACES.applying('hot'):
+                future = pool.submit(worker._apply_slot, box, 0, 30, 100., None, 2)
+                assert workspace_turns[0].waiting.wait(5)
+                clock[0] = 3.
+            assert future.result(timeout=5)[1] == ApplyOutcome.SETTLED_NOW
+        finally:
+            worker._WORKSPACES.leave('hot')
+    [message] = [m for m in caplog.messages if m.startswith('async_drain.timing ')]
+    assert message.endswith(' wait_seconds=3.000000')
+    [parsed] = parse_lines(message)
+    assert parsed['service_seconds'] == .625
+    assert parsed['observed_at'] == 123.
+    assert parsed['wait_seconds'] == '3.000000'

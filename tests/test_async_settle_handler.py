@@ -6,10 +6,12 @@ import json
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from fastapi import HTTPException
 
+from tests.drain_pass_clock import injected_pass_time
 from tests.fakes.spanner import _FakeTransaction, make_fake_store
 from tests.test_async_settle_ticket import runtime, settings
 from tests.test_billing_snapshot import CASES
@@ -25,9 +27,11 @@ from tests.test_settle_outbox_drain import (
 )
 from trusted_router import billing_snapshot as billing
 from trusted_router.async_settle_ticket import verify_lookup_ticket, verify_ticket
+from trusted_router.errors import ExpectedHTTPException
 from trusted_router.routes.settlements import status
 from trusted_router.services import async_settle_handler as handler
 from trusted_router.services import async_settle_memory as memory
+from trusted_router.services import settle_outbox_worker
 from trusted_router.services.async_settle import snapshot_projection
 from trusted_router.services.settle_outbox_worker import drain_pass
 from trusted_router.storage import InMemoryStore, configure_store
@@ -38,13 +42,19 @@ WIRE = json.loads((ROOT / 'request_v1.json').read_text())
 NOW = 1791244801
 
 
-def _drain_async(*, limit=10, start_shard=0, concurrency=4):
+def _drain_async(*, limit=10, start_shard=0, concurrency=4, budget=2):
     # Accepted async rows now belong to the dedicated warm worker; the legacy
     # watchdog deliberately cannot put them under its 300-second batch lease.
-    return drain_pass(limit, start_shard=start_shard, settings=settings(settle_outbox_fast_drain_enabled=True,
-        settle_outbox_poll_interval_seconds=1, settle_outbox_pass_budget_seconds=2,
+    cfg = settings(settle_outbox_fast_drain_enabled=True,
+        settle_outbox_poll_interval_seconds=1, settle_outbox_pass_budget_seconds=budget,
         settle_outbox_lease_seconds=30, settle_outbox_worker_concurrency=concurrency,
-        settle_outbox_claim_batch=4, settle_outbox_health_publish_interval_seconds=1))
+        settle_outbox_claim_batch=4, settle_outbox_health_publish_interval_seconds=1)
+    # Callers assert on this one pass, so only injected time may spend its
+    # budget: on main's CI run 47524385283 a stalled shard worker spent the 2 s
+    # before the pass reached the due row. Nothing inside the block patches the
+    # worker clock, so a MonkeyPatch of its own can hold the pin's record.
+    with injected_pass_time(pytest.MonkeyPatch()):
+        return drain_pass(limit, start_shard=start_shard, settings=cfg)
 
 
 def _outbox(store):
@@ -259,6 +269,26 @@ def test_duplicate_conflict_expired_and_immutable(env):
     assert env[1].settle_outbox[(auth.id, 'settle')]['actual_cost_micro'] == 2
 
 
+
+@pytest.mark.parametrize('stored', ['payload', 'legacy'])
+def test_finish_refuses_a_row_its_stored_intent_no_longer_matches(env, stored):
+    """finish() reads the stored intent again before it applies. One whose
+    payload, or whose async version, no longer matches the row it was handed
+    (a write between its caller's read and its own) is refused with a 409,
+    and nothing is applied."""
+    body, auth, _ = prepare(env)
+    assert call(env, body).status_code == 202
+    row = row_for(env, body)
+    if stored == 'payload':
+        row = dataclasses.replace(row, payload_hash='different')
+    else:
+        env[1].settle_outbox[(auth.id, 'settle')]['async_version'] = None
+    original = copy.deepcopy(env[1].settle_outbox)
+    with pytest.raises(HTTPException) as exc:
+        handler.finish(row, _outbox(env[0]), surface='combined')
+    assert exc.value.status_code == 409 and env[1].settle_outbox == original
+    assert not env[0].get_gateway_authorization(auth.id).settled
+
 @pytest.mark.parametrize('kind', ['settle', 'refund'])
 def test_drain_and_status_ownership(env, kind):
     body, auth, key = prepare(env, kind=kind)
@@ -374,7 +404,56 @@ def test_billing_matrix_enqueue_drain_and_sync_fallback(env, case, monkeypatch, 
     generation = env[0].get_generation(settled.finalized_generation_id)
     assert generation.total_cost_microdollars == expected
     assert generation.tokens_prompt == case['expected_normalized_usage']['total_prompt_tokens']
+    # The request states no timing, so its record states none either.
+    assert generation.elapsed_milliseconds is None and generation.speed_tokens_per_second == 0
     assert call(env, body).status_code == 200
+
+
+def test_drain_queues_a_benchmark_with_no_timing(env):
+    from clickhouse.benchmark_rows import normalise
+    from trusted_router.storage_gcp_analytics_outbox import SpannerAnalyticsOutbox
+
+    env[0].generation_store._analytics_outbox = SpannerAnalyticsOutbox(env[1], env[0]._param_types)
+    body, _, _ = prepare(env, SUPPORTED[0])
+    assert call(env, body).status_code == 202
+    assert _drain_async()['outcomes'] == {'settled_now': 1}
+    [row] = env[1].analytics_outbox
+    sample = normalise(json.loads(row['payload']))
+    assert sample is not None and sample['output_tokens'] > 0
+    assert sample['elapsed_milliseconds'] is None and sample['speed_tokens_per_second'] is None
+
+
+@pytest.mark.parametrize('elapsed', ['runner', 'injected'])
+def test_one_drain_pass_budget_is_spent_only_by_injected_time(env, monkeypatch, elapsed):
+    """Runner load cannot end a helper pass before it claims; injected time can.
+
+    On main's CI run 47524385283 a stalled shard worker outlasted the 2 s pass
+    budget inside _drain_async, and the billing matrix's drain found no outcome.
+    """
+    body, auth, _ = prepare(env)
+    assert call(env, body).status_code == 202
+    original = settle_outbox_worker._observed_slot
+    injected = [0.0]
+
+    def stall(*args):
+        if elapsed == 'runner':
+            time.sleep(.05)  # Real time, ten times the pass budget below.
+        else:
+            injected[0] += 1
+        return original(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(settle_outbox_worker, '_observed_slot', stall)
+        if elapsed == 'injected':
+            patch.setattr(time, 'monotonic', lambda: injected[0])
+        outcomes = _drain_async(budget=.005)['outcomes']
+    if elapsed == 'runner':
+        assert outcomes == {'settled_now': 1}
+    else:
+        # As in production, the exhausted pass leaves the row to the next one.
+        assert outcomes == {}
+        assert env[1].settle_outbox[(auth.id, 'settle')]['status'] == 'pending'
+        assert _drain_async()['outcomes'] == {'settled_now': 1}
 
 
 def test_admission_miss_rolls_back(env):
@@ -503,6 +582,44 @@ def test_expired_snapshot_sync_fallback_without_pending_acceptance(env):
     assert call(env, body, synchronous=True).status_code == 200
     assert not env[1].settle_outbox
     assert env[1].reservations[auth.credit_reservation_id]['actual_micro'] == 2
+
+
+@pytest.mark.parametrize('finalizer', ['snapshot_settle', 'drain'])
+def test_the_frozen_apply_carries_its_retention_stamps_ahead_of_the_counter_tail(
+    env: tuple[Any, Any, Any, Any], monkeypatch: pytest.MonkeyPatch, finalizer: str,
+) -> None:
+    """Both callers of the frozen apply: the stamps ride in the batch with the
+    counter tail, ahead of the credit lock, and nothing follows the tail in
+    that transaction before its commit (tests/test_settle_fence_retention_fold.py)."""
+    from tests.settle_release_lock_trace import LOCK
+    from tests.settle_retention_fold_trace import AUTHORIZATION_STAMP, RESERVATION_STAMP
+
+    body, auth, key = prepare(env)
+    if finalizer == 'drain':
+        assert call(env, body).status_code == 202
+    batches: list[tuple[Any, list[str]]] = []
+    original = _FakeTransaction.batch_update
+
+    def batch(tx: Any, statements: Any, **kwargs: Any) -> Any:
+        batches.append((tx, [statement[0] for statement in statements]))
+        return original(tx, statements, **kwargs)
+
+    monkeypatch.setattr(_FakeTransaction, 'batch_update', batch)
+    if finalizer == 'drain':
+        assert _drain_async()['outcomes'] == {'settled_now': 1}
+    else:
+        assert call(env, body, synchronous=True).status_code == 200
+    folded = [(tx, sqls) for tx, sqls in batches if any(sql.startswith(LOCK) for sql in sqls)]
+    assert len(folded) == 1
+    tx, sqls = folded[0]
+    lock = next(index for index, sql in enumerate(sqls) if sql.startswith(LOCK))
+    assert sqls[lock - 2].startswith(AUTHORIZATION_STAMP) and sqls[lock - 1].startswith(RESERVATION_STAMP)
+    assert [sqls for other, sqls in batches if other is tx] == [sqls]
+    assert _typed_credit(env[1], 'ws-v1')['total_usage'] == 2 and _typed_key(env[1], key.hash)['usage'] == 2
+    # Retention is armed either way: by the stamps for the snapshot settle,
+    # which has no intent, and by the drain's done-mark after its apply.
+    assert env[1].reservations[auth.credit_reservation_id]['terminal_at'] is not None
+    assert env[1].gateway_authorizations[auth.id]['terminal_at'] is not None
 
 
 @pytest.mark.parametrize('winner', ['reaper', 'sync'])
@@ -733,6 +850,36 @@ def test_sync_fallback_does_not_impersonate_worker_lease(env):
     row = outbox.get(auth.id, 'settle')
     assert row.lease_owner == claimed.lease_owner and row.status == 'pending'
     assert outbox.mark(auth.id, 'settle', done=True, lease_owner=claimed.lease_owner) == 'done'
+
+
+def test_sync_undecided_leased_intent_is_retryable_and_writes_no_row(env, monkeypatch, caplog):
+    # The shape of a sync settle whose fast-path terminal the front door
+    # answered `failed`: the frozen apply is undecided, nothing is durable
+    # (the sync path enqueues no row), so the answer is the retryable 503 and
+    # no log line may claim the intent was parked for the drain.
+    from trusted_router.services import settle_outbox_apply as apply_mod
+
+    body, auth, _ = prepare(env)
+    real_apply = apply_mod.apply_frozen_settle
+    monkeypatch.setattr(apply_mod, 'apply_frozen_settle',
+                        lambda row: apply_mod.ApplyOutcome.PARK_LEASED_UNDECIDED)
+    caplog.set_level('WARNING', logger='trusted_router.services')
+    with pytest.raises(HTTPException) as raised:
+        call(env, body, synchronous=True)
+    assert raised.value.status_code == 503
+    assert raised.value.headers == {'Retry-After': '1'}
+    assert isinstance(raised.value, ExpectedHTTPException)
+    assert not env[1].settle_outbox
+    messages = [r.getMessage() for r in caplog.records]
+    assert 'async_settle.unavailable reason=finish_unconfirmed' in messages
+    assert not any('parked undecided leased intent' in m for m in messages)
+    assert any(m.startswith('settle outbox did not park undecided leased intent: ')
+               and f'authorization_id={auth.id} ' in m for m in messages)
+    # The caller's retry of the same identity decides it, once.
+    monkeypatch.setattr(apply_mod, 'apply_frozen_settle', real_apply)
+    assert call(env, body, synchronous=True).status_code == 200
+    assert env[1].reservations[auth.credit_reservation_id]['actual_micro'] == 2
+    assert not env[1].settle_outbox
 
 
 @pytest.fixture(scope='module')
@@ -1533,3 +1680,54 @@ def test_rollout_pins_accept_regions_to_measured_regions():
     assert pins == ['TR_ASYNC_SETTLE_ACCEPT_REGIONS=' + ACCEPT]
     cfg = settings(async_settle_accept_regions=pins[0].split('=', 1)[1], serving_region='europe-west4')
     assert not cfg.async_settle_accept_region_allowed()
+
+
+@pytest.mark.parametrize(('surface', 'kind', 'attached'), [
+    ('internal', 'settle', True), ('internal', 'refund', False), ('combined', 'settle', False),
+])
+def test_the_internal_surface_attaches_a_settles_refill_to_its_intent(env, surface, kind, attached):
+    """The internal surface owns no payments: an accepted settle's intent
+    carries its auto-refill work for the payment-owning refill drain, as
+    the gateway's own settle intent does there. Elsewhere the in-process
+    follow-ups make the check."""
+    env[3].service_surface = surface
+    body, auth, _ = prepare(env, kind=kind)
+    assert call(env, body).status_code == 202
+    row = env[1].settle_outbox[(auth.id, kind)]
+    assert row['auto_refill_workspace_id'] == ('ws-v1' if attached else None)
+    assert row['auto_refill_status'] == ('pending' if attached else None)
+
+
+def test_a_fresh_synchronous_settle_on_the_internal_surface_is_left_to_the_older_wire(env):
+    """A fresh synchronous apply writes no intent, so on the internal surface
+    its refill would ride nothing. As the gateway's own settle there, it is
+    refused before any money moves; the gateway's older-wire copy settles it
+    with the refill attached."""
+    env[3].service_surface = 'internal'
+    body, auth, _ = prepare(env)
+    before = copy.deepcopy(env[1].typed)
+    with pytest.raises(HTTPException) as refused:
+        call(env, body, synchronous=True)
+    assert refused.value.status_code == 503
+    assert env[1].typed == before and not env[1].settle_outbox
+    assert not env[1].reservations[auth.credit_reservation_id]['settled']
+
+
+def test_a_synchronous_settle_notes_its_refill_before_its_row_is_resolved(env, monkeypatch):
+    """The note follows the apply that books the charge, ahead of the
+    resolve: a resolve that fails leaves no row a later pass would note."""
+    from trusted_router.services import refill_followups, settle_outbox_drain
+
+    noted: list[tuple[str | None, str | None]] = []
+    monkeypatch.setattr(refill_followups.FOLLOW_UPS, 'note', lambda workspace_id, authorization_id: noted.append(
+        (workspace_id, authorization_id)))
+
+    def resolve_fails(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError('resolve failed')
+
+    monkeypatch.setattr(settle_outbox_drain, '_resolve_row', resolve_fails)
+    body, auth, _ = prepare(env)
+    with pytest.raises(RuntimeError, match='resolve failed'):
+        call(env, body, synchronous=True)
+    assert env[1].reservations[auth.credit_reservation_id]['actual_micro'] == 2
+    assert noted == [('ws-v1', auth.id)]

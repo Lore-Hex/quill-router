@@ -120,6 +120,13 @@ d053388cacb5f75ef01bf3c027665e89654cf4f3:src/trusted_router/spend_leases.py:gene
 787840147f4b10f87c727f3a4a08161bc0813942:tests/test_adyen_billing.py:generic-api-key:20
 9426dcaf99d16a8474193107c903f28f4a9545aa:tests/test_oauth_and_console.py:generic-api-key:688
 e99c1416b4d25212f94724026d2f9372936b9ad6:src/trusted_router/templates/console/welcome.html:curl-auth-header:147
+f0a84493d5efc4c7d2e1b58e58d67bcd3bfd4901:tests/test_wallet_email_attach.py:generic-api-key:131
 f389e3dc77d7f2faef765fd745f1eb8bece77b4b:src/trusted_router/templates/console/welcome.html:curl-auth-header:147
 f5118df473eceb7b1e7d80f80d7d37d525798e6f:tests/test_token_exchange_evidence.py:generic-api-key:61
 fb4a99aafef1cdee772210adf194a73f27027d6a:src/trusted_router/services/resale.py:generic-api-key:234
+# Fake sk_test_ key in a test fixture, replaced with a short placeholder in the next commit of the same PR (reviewed 2026-12-04).
+79a8457ad9eaedb3dee0395b41d2bfdb8c4ab8df:tests/test_billing_disposable_email.py:stripe-access-token:101
+# Test fixtures of the Pool exchange pull request: two PEM blocks shaped like private keys with the body AAAA, and a false positive on a test call's keyword arguments (TOKENS_PER_BILLION followed by max_concurrency=2). The blocks are built from pieces and the call is reformatted in a later commit of the same PR (reviewed 2026-12-08).
+c8f233094ed0e0ae5ae563177381e6dff216ca71:tests/test_token_auction_service.py:private-key:472
+c8f233094ed0e0ae5ae563177381e6dff216ca71:tests/test_token_auction_service.py:private-key:474
+be20326937d12e019868a557f33bc4cbe3241604:tests/test_token_auction_book.py:generic-api-key:3795

@@ -24,6 +24,7 @@ from trusted_router.catalog import (
     endpoint_meets_privacy_requirement,
     endpoint_zero_data_retention,
     endpoints_for_model,
+    is_publicly_listed,
     provider_confidential_inference,
 )
 from trusted_router.catalog_aliases import is_listing_alias
@@ -32,6 +33,8 @@ from trusted_router.money import MICRODOLLARS_PER_DOLLAR
 from trusted_router.provider_branding import provider_logo_url
 
 _MAX_MODELS = 6
+# A hub page that exists to list a whole model family shows more of it.
+_PAGE_MAX_MODELS: dict[str, int] = {"uncensored-ai-models": 24}
 _MAX_PROVIDERS = 8
 
 _DEFAULT_MODEL_IDS: tuple[str, ...] = (
@@ -44,6 +47,7 @@ _DEFAULT_MODEL_IDS: tuple[str, ...] = (
 )
 
 _PAGE_FOCUS_TERMS: dict[str, tuple[str, ...]] = {
+    "uncensored-ai-models": ("uncensored", "abliterated"),
     "abliterated-deepseek": ("deepseek-v4.1-flash-1017-uncensored",),
     "azure-openai-alternative": ("gpt-5", "claude-opus", "gemini"),
     "aws-bedrock-alternative": ("claude", "llama", "mistral"),
@@ -67,6 +71,7 @@ _PAGE_FOCUS_TERMS: dict[str, tuple[str, ...]] = {
 # Model-family guides should not fill spare rows with unrelated frontier models.
 _MODEL_PAGE_LABELS: dict[str, str] = {
     "abliterated-deepseek": "Abliterated DeepSeek",
+    "uncensored-ai-models": "Uncensored and abliterated models",
     "claude-api-privacy": "Claude",
     "deepseek-api-privacy": "DeepSeek",
     "glm-5-api": "GLM",
@@ -89,7 +94,7 @@ _DEFAULT_PROVIDER_SLUGS: tuple[str, ...] = (
 
 def seo_catalog_evidence(page_key: str, *, test_mode: bool = False) -> dict[str, object]:
     public_models = [model for model in MODELS.values() if model.id not in META_MODEL_IDS
-                     and not model.internal_only and not is_listing_alias(model.id, MODELS)]
+                     and is_publicly_listed(model) and not is_listing_alias(model.id, MODELS)]
     public_model_ids = {model.id for model in public_models}
     public_endpoints = [
         endpoint
@@ -163,6 +168,9 @@ def _select_models(
             model.id,
         )
     )
+    if page_key in _PAGE_MAX_MODELS:
+        # A family list is a price table: leave out names with no route to price.
+        return [model for model in focused if endpoints_for_model(model.id)][:_PAGE_MAX_MODELS[page_key]]
     if page_key in _MODEL_PAGE_LABELS:
         return focused[:_MAX_MODELS]
     selected: list[Model] = []
@@ -299,7 +307,7 @@ def _provider_row(
 ) -> dict[str, object]:
     provider = PROVIDERS[slug]
     if provider_confidential_inference(provider, prepaid=True):
-        privacy = "Confidential + ZDR"
+        privacy = "Verified"
     elif provider.provider_zero_data_retention:
         privacy = "ZDR"
     elif provider.prepaid_zero_data_retention:

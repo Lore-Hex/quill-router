@@ -143,8 +143,8 @@
       "supports_reasoning": true,
       "routable": false,
       "routable_reason": "attested-enclave-qualification-pending",
-      "input_token_price_per_m": 6000000,
-      "output_token_price_per_m": 25000000,
+      "input_token_price_per_m": 4000000,
+      "output_token_price_per_m": 20000000,
       "cached_input_token_price_per_m": 600000
     },
     {
@@ -247,11 +247,89 @@
       "input_token_price_per_m": 340000,
       "output_token_price_per_m": 1090000,
       "cached_input_token_price_per_m": 80000
+    },
+    {
+      "display_name": "Inkling 2 Small",
+      "title": "inkling-2-small",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "thinkingmachines/inkling-2-small",
+      "upstream_id": "inkling-2-small",
+      "context_length": 524288,
+      "supports_tools": true,
+      "supports_reasoning": true,
+      "routable": false,
+      "routable_reason": "attested-enclave-qualification-pending",
+      "input_token_price_per_m": 450000,
+      "output_token_price_per_m": 1500000,
+      "cached_input_token_price_per_m": 50000
+    },
+    {
+      "display_name": "Amazon Ergo",
+      "title": "ergo",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "amazon/ergo",
+      "upstream_id": "ergo",
+      "context_length": 1048576,
+      "supports_tools": true,
+      "supported_parameters": [
+        "tools",
+        "tool_choice"
+      ],
+      "supports_reasoning": false,
+      "routable": true,
+      "input_token_price_per_m": 1000000,
+      "output_token_price_per_m": 3000000,
+      "cached_input_token_price_per_m": 100000
+    },
+    {
+      "display_name": "Inkling 2 Small Uncensored",
+      "title": "inkling-2-small-uncensored",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "benthecarman/inkling-2-small-uncensored",
+      "upstream_id": "inkling-2-small-uncensored",
+      "context_length": 1048576,
+      "supports_tools": false,
+      "supports_reasoning": false,
+      "routable": true,
+      "input_token_price_per_m": 450000,
+      "output_token_price_per_m": 1500000,
+      "cached_input_token_price_per_m": 50000
     }
   ],
   "source": "https://maple.ai/docs/proxy/models",
   "pricing_source": "https://maple.ai/pricing",
-  "generated_at": "2026-11-16T09:21:39Z",
+  "generated_at": "2026-12-07T17:29:04Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 10
+  "model_count": 13
 }

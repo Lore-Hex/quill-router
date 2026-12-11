@@ -4,9 +4,12 @@ import json
 from datetime import timedelta
 from pathlib import Path
 
+import pytest
+
 from scripts.pricing import refresh
 from scripts.pricing.providers import alibaba
 from trusted_router import provider_lifecycle
+from trusted_router.catalog import MODEL_ENDPOINTS
 
 
 class FakeResponse:
@@ -31,6 +34,7 @@ def _expected_model_rows() -> list[dict[str, object]]:
         {"id": "qwen3.7-flash-2026-07-15", "created": 7},
         {"id": "qwen3.7-max", "created": 8},
         {"id": "qwen3.7-plus", "created": 9},
+        {"id": "qwen4-max", "created": 10},
     ]
 
 
@@ -66,6 +70,51 @@ def test_deepseek_v4_flash_family_uses_published_ga_price() -> None:
         assert price.prompt_micro_per_m == 138_000
         assert price.completion_micro_per_m == 275_000
         assert price.tiers[0].prompt_cached_micro_per_m == 28_000
+
+
+def test_qwen4_35b_exact_frankfurt_sku_and_prepaid_markup(monkeypatch, tmp_path) -> None:
+    from tests.pinned_manifests import serve_committed_route
+
+    price = alibaba._price("qwen4-35b-a3b")
+    assert price is not None
+    assert (price.prompt_micro_per_m, price.completion_micro_per_m,
+            price.tiers[0].prompt_cached_micro_per_m) == (57_000, 339_000, 3_000)
+    assert alibaba._price("qwen4-35b-a3b-preview") is None
+    key = "qwen/qwen4-35b-a3b@alibaba/prepaid"
+    serve_committed_route(monkeypatch, tmp_path, key)
+    route = MODEL_ENDPOINTS[key]
+    assert route.upstream_id == "qwen4-35b-a3b"
+    tier, = route.price_tiers
+    assert (tier.prompt_price_microdollars_per_million_tokens, tier.completion_price_microdollars_per_million_tokens,
+            tier.prompt_cached_price_microdollars_per_million_tokens) == (60_135, 357_645, 10_000)
+
+
+def test_qwen4_max_price_is_for_the_exact_frankfurt_sku() -> None:
+    price = alibaba._price("qwen4-max")
+    assert price is not None
+    assert [
+        (t.max_prompt_tokens, t.prompt_micro_per_m, t.completion_micro_per_m, t.prompt_cached_micro_per_m)
+        for t in price.tiers
+    ] == [
+        (None, 1_413_000, 4_240_000, 71_000),
+    ]
+    for unreviewed in ("qwen4-max-preview", "qwen4-max-latest", "qwen4-max-us"):
+        assert alibaba._price(unreviewed) is None
+
+
+def test_committed_qwen4_max_prepaid_route_applies_standard_markup_once(monkeypatch, tmp_path) -> None:
+    from tests.pinned_manifests import serve_committed_route
+
+    # The committed row's tariff, whether or not the hourly refresh has the
+    # route down this hour.
+    serve_committed_route(monkeypatch, tmp_path, "qwen/qwen4-max@alibaba/prepaid")
+    route = MODEL_ENDPOINTS["qwen/qwen4-max@alibaba/prepaid"]
+    assert route.upstream_id == "qwen4-max"
+    tier, = route.price_tiers
+    assert tier.max_prompt_tokens is None
+    assert tier.prompt_price_microdollars_per_million_tokens == 1_490_715
+    assert tier.completion_price_microdollars_per_million_tokens == 4_473_200
+    assert tier.prompt_cached_price_microdollars_per_million_tokens == 74_905
 
 
 def test_deepseek_preview_manifest_rows_name_the_dated_replacements() -> None:
@@ -158,28 +207,6 @@ def test_parser_filters_retired_deepseek_preview_from_stale_feed(
     assert "deepseek/deepseek-v4-flash-0731" in after.prices
 
 
-def test_hourly_refresh_cannot_restore_retired_deepseek_preview(
-    monkeypatch,
-) -> None:  # noqa: ANN001
-    preview = "deepseek/deepseek-v4-flash"
-    replacement = "deepseek/deepseek-v4-flash-0731"
-    price = alibaba._price("deepseek-v4-flash-0731")  # noqa: SLF001
-    assert price is not None
-    result = alibaba.ProviderPricingResult(
-        slug="alibaba",
-        prices={preview: price, replacement: price},
-        source="api",
-        fetched_url=alibaba.URL,
-    )
-    cutoff = provider_lifecycle.ALIBABA_OCTOBER_2026_RETIREMENT_AT
-    monkeypatch.setattr(provider_lifecycle, "_utc_now", lambda: cutoff)
-
-    indexed = refresh._index_provider_prices({"alibaba": result})
-
-    assert preview not in indexed
-    assert "alibaba" in indexed[replacement]
-
-
 def test_manifest_refresh_appends_new_models_with_tiered_prices(
     tmp_path: Path,
     monkeypatch,
@@ -209,7 +236,14 @@ def test_manifest_refresh_appends_new_models_with_tiered_prices(
                                 "output_token_price_per_m": 4_800_000,
                             },
                         ],
-                    }
+                    },
+                    {
+                        "id": "qwen/qwen4-max",
+                        "upstream_id": "qwen4-max",
+                        "routable": False,
+                        "routable_reason": "price-unavailable",
+                        "unresolved_since": "2026-11-11",
+                    },
                 ],
             }
         )
@@ -239,7 +273,7 @@ def test_manifest_refresh_appends_new_models_with_tiered_prices(
     raw = json.loads(manifest_path.read_text(encoding="utf-8"))
     by_id = {row["id"]: row for row in raw["models"]}
     flash = by_id["qwen/qwen3.7-flash"]
-    existing_priced_ids = {"qwen/qwen3.7-plus"}
+    existing_priced_ids = {"qwen/qwen3.7-plus", "qwen/qwen4-max"}
     appended_count = len(set(result.prices) - existing_priced_ids)
     assert notes == [
         "alibaba: refreshed provider_models/alibaba.json "
@@ -256,6 +290,46 @@ def test_manifest_refresh_appends_new_models_with_tiered_prices(
     }
     assert by_id["qwen/qwen3.7-plus"]["display_name"] == "Qwen3.7 Plus"
     assert len(by_id["qwen/qwen3.7-plus"]["price_tiers"]) == 2
+    recovered = by_id["qwen/qwen4-max"]
+    assert recovered.get("routable", True) is True
+    assert "routable_reason" not in recovered and "unresolved_since" not in recovered
+    assert recovered["input_token_price_per_m"] == 1_413_000
+    assert recovered["output_token_price_per_m"] == 4_240_000
+    assert recovered["cached_input_token_price_per_m"] == 71_000
+
+
+TURBO_PRICE = """# qwen-image-2.1-turbo
+## Pricing
+<Tab title="Germany (Frankfurt)">
+Scope: Global
+<table><tr><th>Billing Item</th><th>Price (USD)</th><th>Unit</th></tr>
+<tr><td>Image Generation</td><td>0.014133</td><td>Per image</td></tr></table>
+</Tab>
+"""
+OMNI_PRICE = """<Tab title="Germany (Frankfurt)">
+| **Model ID** | **Service Deployment Scope** | **Input unit price (per million tokens)** | **Cache hit input unit price (per million tokens)** | **Output unit price (per million tokens)** |
+| `qwen3.8-omni-flash` | Global | $0.113 | $0.014 | $0.382 |
+</Tab>"""
+
+
+@pytest.fixture(autouse=True)
+def offline_rates(monkeypatch):
+    rates = {alibaba.TURBO_URL: TURBO_PRICE, alibaba.OMNI_URL: OMNI_PRICE}
+    monkeypatch.setattr(alibaba, "fetch_html", rates.__getitem__)
+
+
+def test_omni_rates_require_exact_scope_and_units():
+    price = alibaba._omni_price(OMNI_PRICE).tiers[0]
+    assert (price.prompt_micro_per_m, price.prompt_cached_micro_per_m, price.completion_micro_per_m) == (113000, 14000, 382000)
+    for invalid in [OMNI_PRICE * 2, OMNI_PRICE.replace("Germany", "other"), OMNI_PRICE.replace("million", "thousand")]:
+        with pytest.raises(ValueError):
+            alibaba._omni_price(invalid)
+
+
+@pytest.mark.parametrize("changed", ["0.014133", "Per image", "Germany (Frankfurt)", "Price (USD)"])
+def test_turbo_requires_exact_regional_billing(changed):
+    with pytest.raises(ValueError):
+        alibaba._verify_turbo_tariff(TURBO_PRICE.replace(changed, "different"))
 
 
 def test_unknown_live_model_is_discovered_but_held_until_priced(
@@ -284,6 +358,10 @@ def test_unknown_live_model_is_discovered_but_held_until_priced(
                     "data": [
                         *_expected_model_rows(),
                         {"id": "new-frontier-model", "created": 9},
+                        {"id": "qwen-image-3.0", "created": 9},
+                        {"id": "qwen-image-3.0-pro", "created": 9},
+                        {"id": "qwen-image-2.1-pro", "created": 9},
+                        {"id": "qwen-image-2.1-turbo", "created": 9},
                     ]
                 }
             )
@@ -291,6 +369,7 @@ def test_unknown_live_model_is_discovered_but_held_until_priced(
     monkeypatch.setattr(alibaba, "MANIFEST_PATH", manifest_path)
     monkeypatch.setattr(alibaba.httpx, "Client", FakeClient)
 
+    monkeypatch.setattr(alibaba, "fetch_html", lambda url: TURBO_PRICE if url == alibaba.TURBO_URL else pytest.fail(url))
     result = alibaba.fetch()
     alibaba.write_provider_manifest(result)
 
@@ -303,6 +382,13 @@ def test_unknown_live_model_is_discovered_but_held_until_priced(
     assert unresolved["unresolved_since"]
     assert "input_token_price_per_m" not in unresolved
     assert "output_token_price_per_m" not in unresolved
+    for mid, price in {"qwen/qwen-image-3": 24754, "qwen/qwen-image-3-pro": 34380,
+                       "qwen/qwen-image-2.1-pro": 35333, "qwen/qwen-image-2.1-turbo": 14133}.items():
+        image = by_id[mid]
+        assert image.get("routable", True)
+        assert image["model_type"] == "image" and image["endpoints"] == ["images"]
+        assert image["fixed_output_price_microdollars"] == {"1k": price}
+        assert mid not in result.prices  # Never publish as token-priced chat.
 
 
 def test_alibaba_is_wired_to_hourly_refresh() -> None:

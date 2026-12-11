@@ -74,6 +74,8 @@ SENSITIVE_STRING_FRAGMENTS: tuple[str, ...] = (
     "hixtube_api_key",
     "muna_api_key",
     "negbeta_api_key",
+    "lyber_api_key",
+    "doubleword_api_key",
     "privatemode_api_key",
     "confidential_ai_api_key",
     "cohere_api_key",
@@ -205,51 +207,42 @@ _floodgate = _SentryFloodgate(SentryFloodgateConfig())
 # Logs and error events are separate Sentry products. A noisy log stream must
 # not consume the error budget before an actual exception can be reported.
 _log_floodgate = _SentryFloodgate(SentryFloodgateConfig())
-_CONTRACT_WARNING_LIMITS = SentryFloodgateConfig(
-    max_events_per_fingerprint=1,
-    max_events_per_window=10,
-    max_fingerprints=128,
-)
-_contract_warning_floodgate = _SentryFloodgate(_CONTRACT_WARNING_LIMITS)
-_RECOVERED_FAILOVER_LIMITS = SentryFloodgateConfig(
-    window_seconds=6 * 60 * 60,
-    max_events_per_fingerprint=1,
-    max_events_per_window=10,
-    max_fingerprints=128,
-)
-_recovered_failover_floodgate = _SentryFloodgate(_RECOVERED_FAILOVER_LIMITS)
+
+# Operator alerts our own code raises on purpose, named by the first element of
+# the explicit fingerprint the code sets (request data cannot set an event's
+# fingerprint). They get their own, smaller budget: a burst of unrelated errors
+# that spends the shared budget must not silence them, and they cannot spend
+# it either. Each alert's text is fixed by code, not by a caller.
+# Each name must match the constant its alert uses (a test checks).
+OPERATOR_ALERT_FINGERPRINTS = frozenset({"pool-offer-turned-off"})
+OPERATOR_ALERTS_PER_WINDOW = 30
 
 
-def capture_recovered_failover_warning(event: dict[str, Any]) -> bool:
-    """Sample recovered routes, not requests, before they consume the error budget.
-
-    This is process-local, not a fleet-wide quota. Full content-free failover
-    counts remain in operational logs; billing failures keep the normal gate.
-    """
-    if not _recovered_failover_floodgate.allow(event):
-        return False
-    import sentry_sdk
-
-    sentry_sdk.capture_event(cast(Any, event))
-    return True
+def _operator_alert_config(settings: Settings | None = None) -> SentryFloodgateConfig:
+    base = SentryFloodgateConfig() if settings is None else _floodgate_config(settings)
+    return SentryFloodgateConfig(
+        enabled=base.enabled,
+        window_seconds=base.window_seconds,
+        max_events_per_fingerprint=base.max_events_per_fingerprint,
+        max_events_per_window=OPERATOR_ALERTS_PER_WINDOW,
+        max_fingerprints=base.max_fingerprints,
+    )
 
 
-def capture_gateway_contract_warning(event: dict[str, Any]) -> bool:
-    """Bound compatibility warnings separately, before the shared Sentry cap.
+_alert_floodgate = _SentryFloodgate(_operator_alert_config())
 
-    Per process: one warning per route/status/parameter per hour, ten total.
-    The normal before_send privacy scrubber and global floodgate still apply.
-    """
-    if not _contract_warning_floodgate.allow(event):
-        return False
-    try:
-        import sentry_sdk
 
-        sentry_sdk.capture_event(cast(Any, event))
-    except Exception:  # noqa: BLE001 - telemetry cannot change request validation
-        logging.getLogger(__name__).warning("gateway contract warning capture failed")
-        return False
-    return True
+def _is_operator_alert(event: dict[str, Any]) -> bool:
+    fingerprint = event.get("fingerprint")
+    return (
+        isinstance(fingerprint, list)
+        and bool(fingerprint)
+        and fingerprint[0] in OPERATOR_ALERT_FINGERPRINTS
+    )
+# Recovered provider failovers and gateway contract rejections (expected
+# customer 4xx/501) are deliberately NOT Sentry events. They go to structured
+# logs only; see routes/internal/gateway.py::_report_route_fallbacks and
+# services/gateway_contract_warnings.py.
 
 
 def init_sentry(settings: Settings) -> None:
@@ -259,6 +252,7 @@ def init_sentry(settings: Settings) -> None:
     import sentry_sdk
     from sentry_sdk.integrations.fastapi import FastApiIntegration
     from sentry_sdk.integrations.logging import LoggingIntegration
+    from sentry_sdk.integrations.modules import ModulesIntegration
     from sentry_sdk.integrations.starlette import StarletteIntegration
 
     sentry_sdk.init(
@@ -293,6 +287,15 @@ def init_sentry(settings: Settings) -> None:
                 failed_request_status_codes=SENTRY_FAILED_REQUEST_STATUS_CODES,
             ),
         ],
+        # The SDK's default modules integration lists every installed
+        # distribution on the first event it processes. It reads each one's
+        # METADATA file on whichever thread builds the event, before
+        # before_send can drop it. For a request Starlette reports, a public
+        # wrong-method request included, that thread is the event loop. On a
+        # fresh instance those reads have stopped the loop for seconds, long
+        # enough for the stall sampler to fire. The release names the build
+        # and uv.lock its packages, so the list is not worth a stalled loop.
+        disabled_integrations=[ModulesIntegration()],
         # cast over Sentry's TypedDict event/log signatures — the scrubbers
         # operate on whatever shape Sentry hands them, and we don't want to
         # depend on private TypedDict imports to stay in sync.
@@ -327,7 +330,7 @@ def _running_under_pytest(settings: Settings) -> bool:
 
 
 def before_send(event: dict[str, Any], hint: dict[str, Any] | None = None) -> dict[str, Any] | None:
-    if _is_dropped_noise(event):
+    if _is_dropped_noise(event) or _is_expected_http_exception(hint):
         return None
     event = _scrub(event)
     _fingerprint_method_not_allowed(event)
@@ -336,9 +339,22 @@ def before_send(event: dict[str, Any], hint: dict[str, Any] | None = None) -> di
     if isinstance(request, MutableMapping):
         request.pop("data", None)
         request.pop("cookies", None)
-    if not _floodgate.allow(event):
+    gate = _alert_floodgate if _is_operator_alert(event) else _floodgate
+    if not gate.allow(event):
         return None
     return event
+
+
+def _is_expected_http_exception(hint: dict[str, Any] | None) -> bool:
+    """A designed retryable answer whose raise site logs the cause.
+
+    See `errors.ExpectedHTTPException`: the caller retries or starts over by
+    design, so the event would be noise; the log line is the signal.
+    """
+    from trusted_router.errors import ExpectedHTTPException
+
+    info = hint.get("exc_info") if hint else None
+    return isinstance(info, tuple) and len(info) == 3 and isinstance(info[1], ExpectedHTTPException)
 
 
 def _fingerprint_router_error(event: dict[str, Any], hint: dict[str, Any] | None) -> None:
@@ -507,11 +523,10 @@ def _safe_route_identity(event: Mapping[str, Any]) -> str:
 
 
 def configure_sentry_floodgate(settings: Settings) -> None:
-    global _floodgate, _log_floodgate, _contract_warning_floodgate, _recovered_failover_floodgate
+    global _floodgate, _log_floodgate, _alert_floodgate
     _floodgate = _SentryFloodgate(_floodgate_config(settings))
     _log_floodgate = _SentryFloodgate(_floodgate_config(settings))
-    _contract_warning_floodgate = _SentryFloodgate(_CONTRACT_WARNING_LIMITS)
-    _recovered_failover_floodgate = _SentryFloodgate(_RECOVERED_FAILOVER_LIMITS)
+    _alert_floodgate = _SentryFloodgate(_operator_alert_config(settings))
 
 
 def reset_sentry_floodgate_for_tests(
@@ -519,9 +534,8 @@ def reset_sentry_floodgate_for_tests(
     settings: Settings | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> None:
-    global _floodgate, _log_floodgate, _contract_warning_floodgate, _recovered_failover_floodgate
-    _contract_warning_floodgate = _SentryFloodgate(_CONTRACT_WARNING_LIMITS, clock=clock)
-    _recovered_failover_floodgate = _SentryFloodgate(_RECOVERED_FAILOVER_LIMITS, clock=clock)
+    global _floodgate, _log_floodgate, _alert_floodgate
+    _alert_floodgate = _SentryFloodgate(_operator_alert_config(settings), clock=clock)
     if settings is None:
         _floodgate = _SentryFloodgate(SentryFloodgateConfig(), clock=clock)
         _log_floodgate = _SentryFloodgate(SentryFloodgateConfig(), clock=clock)

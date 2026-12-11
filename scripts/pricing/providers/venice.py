@@ -7,7 +7,8 @@ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_json, validate
+from scripts.pricing.base import ModelPrice, ProviderPricingResult, validate
+from scripts.pricing.base import fetch_catalog_json as fetch_json
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.model_ids import canonicalize_unqualified_model_id
 from scripts.pricing.openai_catalog import positive_int
@@ -27,6 +28,7 @@ MANIFEST_PATH = (
 EXPECTED_MODELS = ["z-ai/glm-5.2"]
 
 UPSTREAM_ID_MAP = {
+    "qwen/qwen4-35b-a3b": "qwen-4-35b-a3b",
     "minimax/minimax-m3.1-flash": "minimax-m3-1-flash",
     "z-ai/glm-5.2": "zai-org-glm-5-2",
     "z-ai/glm-5.1": "zai-org-glm-5-1",
@@ -152,6 +154,12 @@ def fetch() -> ProviderPricingResult:
         if max_output is not None:
             discovered_row["max_output_tokens"] = max_output
         discovered[model_id] = discovered_row
+        if native_id == "qwen-4-35b-a3b":
+            # Existing Venice clients use the hyphenated public spelling.
+            legacy = "qwen/qwen-4-35b-a3b"
+            discovered[legacy] = {**discovered_row, "id": legacy}
+            prices[legacy] = prices[model_id]
+            UPSTREAM_ID_MAP[legacy] = native_id
 
     errors = validate(prices, EXPECTED_MODELS)
     if errors:

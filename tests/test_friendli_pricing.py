@@ -3,11 +3,11 @@ from __future__ import annotations
 from scripts.pricing.providers import friendli
 
 
-def test_friendli_fetch_discovers_glm_52(monkeypatch) -> None:  # noqa: ANN001
+def test_friendli_fetch_discovers_glm_53(monkeypatch) -> None:  # noqa: ANN001
     payload = {
         "data": [
             {
-                "id": "zai-org/GLM-5.2",
+                "id": "zai-org/GLM-5.3",
                 "pricing": {
                     "input": "0.0000014",
                     "output": "0.0000044",
@@ -54,7 +54,7 @@ def test_friendli_fetch_discovers_glm_52(monkeypatch) -> None:  # noqa: ANN001
     monkeypatch.setattr(friendli.httpx, "Client", FakeClient)
 
     result = friendli.fetch()
-    glm = result.prices["z-ai/glm-5.2"]
+    glm = result.prices["z-ai/glm-5.3"]
     llama = result.prices["meta-llama/llama-3.3-70b-instruct"]
 
     assert glm.prompt_micro_per_m == 1_400_000
@@ -62,7 +62,7 @@ def test_friendli_fetch_discovers_glm_52(monkeypatch) -> None:  # noqa: ANN001
     assert glm.tiers[0].prompt_cached_micro_per_m == 260_000
     assert "z-ai/glm-5" not in result.prices
     assert llama.prompt_micro_per_m == 600_000
-    assert friendli.UPSTREAM_ID_MAP["z-ai/glm-5.2"] == "zai-org/GLM-5.2"
+    assert friendli.UPSTREAM_ID_MAP["z-ai/glm-5.3"] == "zai-org/GLM-5.3"
     assert (
         friendli.UPSTREAM_ID_MAP["meta-llama/llama-3.3-70b-instruct"]
         == "meta-llama-3.3-70b-instruct"

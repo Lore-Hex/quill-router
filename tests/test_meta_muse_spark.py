@@ -20,7 +20,14 @@ MODEL_ID = "meta/muse-spark-1.1"
 ENDPOINT_ID = f"{MODEL_ID}@meta/prepaid"
 
 
-def test_muse_spark_routes_use_direct_meta_without_claiming_zdr() -> None:
+def test_muse_spark_routes_use_direct_meta_without_claiming_zdr(monkeypatch, tmp_path) -> None:
+    from tests.pinned_manifests import serve_committed_route
+
+    # Meta's committed rows, whether or not the hourly refresh has one down.
+    native_ids = {f"muse-spark-{v}": f"muse-spark-{v}" for v in ("1.1", "1.2", "1.3")}
+    native_ids.update({"muse-ember": "muse-ember-1.0", "muse-wonder": "muse-wonder-1.0"})
+    for slug in native_ids:
+        serve_committed_route(monkeypatch, tmp_path / slug, f"meta/{slug}@meta/prepaid")
     provider = PROVIDERS["meta"]
     assert provider.name == "Meta"
     assert provider.supports_prepaid is True
@@ -35,12 +42,13 @@ def test_muse_spark_routes_use_direct_meta_without_claiming_zdr() -> None:
 
     assert "meta" in GATEWAY_PREPAID_PROVIDER_SLUGS
     assert {endpoint.model_id for endpoint in MODEL_ENDPOINTS.values() if endpoint.provider == "meta"} == {
-        f"meta/muse-spark-{version}" for version in ("1.1", "1.2", "1.3")
+        f"meta/{slug}" for slug in native_ids
     }
-    for version in ("1.1", "1.2", "1.3"):
-        model_id = f"meta/muse-spark-{version}"
+    for slug, native_id in native_ids.items():
+        model_id = f"meta/{slug}"
         assert model_id in MODELS
-        assert MODEL_ENDPOINTS[f"{model_id}@meta/prepaid"].upstream_id == f"muse-spark-{version}"
+        assert MODEL_ENDPOINTS[f"{model_id}@meta/prepaid"].upstream_id == native_id
+        assert f"{model_id}@meta/byok" not in MODEL_ENDPOINTS
         origin = model_origin_for_model_id(model_id)
         assert origin is not None
         assert origin.country == "US"

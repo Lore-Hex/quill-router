@@ -1708,11 +1708,63 @@
       "routable_reason": "price-unavailable",
       "unresolved_since": "2026-10-29",
       "limits_source": "placeholder"
+    },
+    {
+      "display_name": "gpt-6.2-astra",
+      "title": "openai.gpt-6.2-astra",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-6.2-astra",
+      "upstream_id": "openai.gpt-6.2-astra",
+      "context_length": 4096,
+      "max_output_tokens": 1024,
+      "limits_source": "placeholder",
+      "supported_features": [
+        "streaming"
+      ],
+      "routable": false,
+      "routable_reason": "price-unavailable",
+      "unresolved_since": "2026-11-30"
+    },
+    {
+      "display_name": "gpt-6.2-sol",
+      "title": "openai.gpt-6.2-sol",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-6.2-sol",
+      "upstream_id": "openai.gpt-6.2-sol",
+      "context_length": 4096,
+      "max_output_tokens": 1024,
+      "limits_source": "placeholder",
+      "supported_features": [
+        "streaming"
+      ],
+      "routable": false,
+      "routable_reason": "price-unavailable",
+      "unresolved_since": "2026-11-30"
     }
   ],
   "source": "https://bedrock-mantle.us-east-1.api.aws/v1/models",
   "pricing_source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/current/us-east-1/index.json",
-  "generated_at": "2026-11-16T09:21:39Z",
+  "generated_at": "2026-12-11T01:29:23Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 65
+  "model_count": 67
 }

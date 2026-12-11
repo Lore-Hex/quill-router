@@ -25,9 +25,9 @@
         "prompt_caching"
       ],
       "routable": true,
-      "input_token_price_per_m": 250000,
-      "output_token_price_per_m": 300000,
-      "cached_input_token_price_per_m": 60000,
+      "input_token_price_per_m": 125000,
+      "output_token_price_per_m": 150000,
+      "cached_input_token_price_per_m": 30000,
       "limits_source": "api"
     },
     {
@@ -54,7 +54,8 @@
         "prompt_caching"
       ],
       "routable": false,
-      "routable_reason": "upstream-model-alias"
+      "routable_reason": "upstream-model-alias",
+      "missing_since": "2026-11-19"
     },
     {
       "display_name": "deepseek/deepseek-v4.1-flash",
@@ -230,7 +231,8 @@
         "prompt_caching"
       ],
       "routable": false,
-      "routable_reason": "upstream-model-alias"
+      "routable_reason": "upstream-model-alias",
+      "missing_since": "2026-11-19"
     },
     {
       "display_name": "Kimi K2.7 Code",
@@ -288,11 +290,13 @@
         "streaming",
         "prompt_caching"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 3000000,
       "output_token_price_per_m": 15000000,
       "cached_input_token_price_per_m": 750000,
-      "limits_source": "api"
+      "limits_source": "api",
+      "missing_since": "2026-11-19",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "qwen/qwen3-235b-a22b-2507",
@@ -608,9 +612,9 @@
         "prompt_caching"
       ],
       "routable": true,
-      "input_token_price_per_m": 1400000,
-      "output_token_price_per_m": 4400000,
-      "cached_input_token_price_per_m": 260000,
+      "input_token_price_per_m": 700000,
+      "output_token_price_per_m": 2200000,
+      "cached_input_token_price_per_m": 130000,
       "limits_source": "api"
     },
     {
@@ -638,9 +642,9 @@
         "prompt_caching"
       ],
       "routable": true,
-      "input_token_price_per_m": 200000,
-      "output_token_price_per_m": 500000,
-      "cached_input_token_price_per_m": 50000,
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 250000,
+      "cached_input_token_price_per_m": 25000,
       "limits_source": "api"
     },
     {
@@ -704,11 +708,13 @@
         "streaming",
         "prompt_caching"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 2000000,
       "output_token_price_per_m": 4000000,
       "cached_input_token_price_per_m": 500000,
-      "limits_source": "api"
+      "limits_source": "api",
+      "missing_since": "2026-11-19",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "DeepSeek V4.1 Flash 1017",
@@ -735,9 +741,9 @@
         "prompt_caching"
       ],
       "routable": true,
-      "input_token_price_per_m": 500000,
-      "output_token_price_per_m": 1500000,
-      "cached_input_token_price_per_m": 125000,
+      "input_token_price_per_m": 165000,
+      "output_token_price_per_m": 650000,
+      "cached_input_token_price_per_m": 16500,
       "limits_source": "api"
     },
     {
@@ -757,7 +763,7 @@
       "id": "meta-llama/llama-3.3-70b-instruct",
       "upstream_id": "meta-llama/llama-3.3-70b-instruct",
       "routable": false,
-      "routable_reason": "upstream-model-alias"
+      "routable_reason": "provider-unpublished"
     },
     {
       "display_name": "MiniMax M3.1 Flash",
@@ -814,9 +820,9 @@
         "prompt_caching"
       ],
       "routable": true,
-      "input_token_price_per_m": 2000000,
-      "output_token_price_per_m": 10000000,
-      "cached_input_token_price_per_m": 200000,
+      "input_token_price_per_m": 1000000,
+      "output_token_price_per_m": 5000000,
+      "cached_input_token_price_per_m": 100000,
       "limits_source": "api"
     },
     {
@@ -837,11 +843,49 @@
       "upstream_id": "qwen/qwen3-235b-a22b-instruct",
       "routable": false,
       "routable_reason": "upstream-model-alias"
+    },
+    {
+      "display_name": "cloudflare/clef",
+      "title": "cloudflare/clef",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "cloudflare/clef",
+      "upstream_id": "cloudflare/clef",
+      "routable": false,
+      "routable_reason": "upstream-model-alias"
+    },
+    {
+      "display_name": "cloudflare/clef-flash",
+      "title": "cloudflare/clef-flash",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "cloudflare/clef-flash",
+      "upstream_id": "cloudflare/clef-flash",
+      "routable": false,
+      "routable_reason": "upstream-model-alias"
     }
   ],
   "source": "https://api.lyceum.technology/openai/v1/models",
   "pricing_source": "https://api.lyceum.technology/openai/v1/models",
-  "generated_at": "2026-11-16T09:21:39Z",
+  "generated_at": "2026-12-11T01:29:23Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 34
+  "model_count": 36
 }

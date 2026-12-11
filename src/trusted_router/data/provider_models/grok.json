@@ -1,10 +1,38 @@
 {
   "provider": "grok",
   "source": "https://api.x.ai/v1/language-models",
-  "generated_at": "2026-11-16T09:21:39Z",
-  "model_count": 8,
+  "generated_at": "2026-12-11T01:29:23Z",
+  "model_count": 9,
   "_note": "xAI first-party OpenAI-compatible chat at api.x.ai/v1. Model IDs are verified against the authenticated xAI catalog; context and tiered prices come from xAI's official pricing table.",
   "models": [
+    {
+      "id": "x-ai/grok-imagine-image-2.0",
+      "upstream_id": "grok-imagine-image-2.0",
+      "display_name": "Grok Imagine Image 2.0",
+      "title": "grok-imagine-image-2.0",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "low_1k": 40000,
+        "low_2k": 60000,
+        "medium_1k": 60000,
+        "medium_2k": 80000
+      },
+      "pricing_source": "https://api.x.ai/v1/image-generation-models",
+      "status": 1,
+      "routable": true
+    },
     {
       "id": "x-ai/grok-4.6",
       "upstream_id": "grok-4.6",
@@ -256,7 +284,7 @@
       "id": "x-ai/grok-build-0.1",
       "upstream_id": "grok-build-0.1",
       "created": 1776297600,
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 1000000,
       "output_token_price_per_m": 2000000,
       "cached_input_token_price_per_m": 200000,
@@ -273,7 +301,9 @@
           "output_token_price_per_m": 4000000,
           "cached_input_token_price_per_m": 400000
         }
-      ]
+      ],
+      "missing_since": "2026-11-20",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "grok-4.7",

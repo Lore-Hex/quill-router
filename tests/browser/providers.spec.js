@@ -76,7 +76,7 @@ test("privacy filters match verified flags, preserve search, and survive reload"
 test("privacy badges have readable contrast", async ({ page }) => {
   for (const path of ["/providers", "/models?q=glm-5.3-flash"]) {
     await page.goto(path);
-    const ratios = await page.locator(".privacy-badge:visible").evaluateAll(badges => {
+    const ratios = await page.locator(".privacy-badge:visible, .models-badge:visible").evaluateAll(badges => {
       const context = document.createElement("canvas").getContext("2d");
       const rgba = color => {
         context.clearRect(0, 0, 1, 1);

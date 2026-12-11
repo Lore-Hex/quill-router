@@ -1,8 +1,10 @@
 #!/bin/bash
 # The fast path's node: installs the release the instance's metadata names
 # (fastpath-release, a commit on main whose CI passed, built and uploaded by
-# .github/workflows/fastpath-release.yml) and runs it as the systemd unit
-# `fastpath`, which docs/runbooks/fastpath-deploy.md marks leaving and stops.
+# .github/workflows/fastpath-release.yml), each file verified first against
+# the release's SHA256SUMS and the digests infra/fastpath.tf pins beside it,
+# and runs it as the systemd unit `fastpath`, which
+# docs/runbooks/fastpath-deploy.md marks leaving and stops.
 set -euo pipefail
 # The node's journal reaches Cloud Logging through the Ops Agent, set up
 # before anything else so a node with no release, or one whose release
@@ -14,17 +16,42 @@ set -euo pipefail
 # "logging.googleapis.com/labels" become the entry's labels and its
 # "logging.googleapis.com/severity" the entry's severity; a line that
 # states none keeps the journal's priority as its severity.
+# The agent's collector writes a warning to its stdout, which journald
+# keeps, for each line parse_json cannot parse (any line that is not
+# JSON), and the receiver reads the whole journal, so without a filter
+# each warning comes back through the pipeline as a line that is not JSON
+# and is warned about in turn; those warnings were most of the log's
+# volume (infra/logging_sampling.tf, sample-fastpath-agent-parse-warnings).
+# The exclude_logs processor drops each warning before parse_json, so it
+# never warns about it again: a line of the collector's unit whose level
+# is warn, whose message is "failed to execute statement" and whose
+# statement calls ParseJSON. Every other line of the collector's, its
+# errors included, is shipped as before. The rule is in the Ops Agent's
+# filter syntax (https://docs.cloud.google.com/stackdriver/docs/solutions/agents/ops-agent/configuration,
+# exclude_logs): `=` and `:` compare strings without case, `:` as a
+# substring, `=~` is an RE2 pattern, and jsonPayload names the journal
+# record's fields as the processors see them, _SYSTEMD_UNIT before
+# fastpath_fields moves it. The pattern is the exclusion's, with no
+# backslash for the YAML to change; each `.` stands for one of the line's
+# tabs. The heredoc's delimiter is quoted, so bash writes the config as
+# it is here. A node keeps the script it was created with (ignore_changes
+# in infra/fastpath.tf), so a node runs this when it is replaced; until
+# then the exclusion samples its warnings.
 if ! systemctl is-active --quiet google-cloud-ops-agent 2>/dev/null; then
   curl -sSfo /tmp/add-ops-agent-repo.sh https://dl.google.com/cloudagents/add-google-cloud-ops-agent-repo.sh
   bash /tmp/add-ops-agent-repo.sh --also-install
 fi
 install -d /etc/google-cloud-ops-agent
-cat > /etc/google-cloud-ops-agent/config.yaml <<AGENT
+cat > /etc/google-cloud-ops-agent/config.yaml <<'AGENT'
 logging:
   receivers:
     fastpath_journal:
       type: systemd_journald
   processors:
+    fastpath_agent_parse_warnings:
+      type: exclude_logs
+      match_any:
+      - 'jsonPayload._SYSTEMD_UNIT = "google-cloud-ops-agent-opentelemetry-collector.service" AND jsonPayload.MESSAGE =~ "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z.warn.[A-Za-z0-9@./_-]+:[0-9]+.failed to execute statement." AND jsonPayload.MESSAGE : "ParseJSON("'
     fastpath_json:
       type: parse_json
       field: MESSAGE
@@ -37,9 +64,36 @@ logging:
     pipelines:
       fastpath:
         receivers: [fastpath_journal]
-        processors: [fastpath_json, fastpath_fields]
+        processors: [fastpath_agent_parse_warnings, fastpath_json, fastpath_fields]
 AGENT
 systemctl restart google-cloud-ops-agent
+# The restart returns once the agent has checked the config; the logging
+# collector is a unit of its own (Restart=always) that the agent only
+# Wants, so a collector that fails to start or keeps exiting leaves the
+# restart's exit status clean. Without it the journal, and the alerts the
+# unit writes there, stop on the node. The script waits a bounded time
+# for the collector to be running and still running ten seconds later
+# with no restart between; if it is not, it stops here, before the
+# release is read or installed: a new node stays stopped, a rebooted one
+# keeps the unit it had.
+collector_running() {
+  local unit=google-cloud-ops-agent-opentelemetry-collector.service try restarts
+  for try in $(seq 1 20); do
+    if systemctl is-active --quiet "$unit"; then
+      restarts="$(systemctl show -p NRestarts --value "$unit")"
+      sleep 10
+      if systemctl is-active --quiet "$unit" && [ "$(systemctl show -p NRestarts --value "$unit")" = "$restarts" ]; then
+        return 0
+      fi
+    fi
+    sleep 3
+  done
+  return 1
+}
+if ! collector_running; then
+  echo "fastpath: the Ops Agent's logging collector (google-cloud-ops-agent-opentelemetry-collector) is not running, so the node's journal and its alerts would not reach Cloud Logging; the startup script stops here" | systemd-cat -t fastpath -p err
+  exit 1
+fi
 release="$(curl -sf -H 'Metadata-Flavor: Google' 'http://metadata.google.internal/computeMetadata/v1/instance/attributes/fastpath-release' || true)"
 if [ -z "$release" ]; then
   echo "fastpath: no release pinned in the instance's metadata; the node stays stopped" | systemd-cat -t fastpath -p warning
@@ -90,6 +144,44 @@ case "$fleet_audit" in
     echo "fastpath: fastpath-fleet-audit is true, false or absent; the startup script stops here" | systemd-cat -t fastpath -p err
     exit 1 ;;
 esac
+# The settle log's hedge (settlelog.Settings.Hedge): how long a Publish call
+# may go unanswered before its batch is sent again beside it, as a Go
+# duration in milliseconds, or 0 to send each batch once. Absent, the node
+# runs the release's default (250ms). It is the hedge's off switch: set the
+# attribute to "0" (local.fastpath_settle_hedge) and take each node by the
+# runbook's unit rewrite (docs/runbooks/fastpath-deploy.md, "The settle
+# log's hedge"). The pinned release must take -settle-hedge before the
+# attribute is set; a value the release would refuse stops the script.
+settle_hedge="$(attribute fastpath-settle-hedge)" || exit 1
+hedge_flags=""
+if [ -n "$settle_hedge" ]; then
+  # The whole value, newlines included: a pattern a line of it matched
+  # could write more than the flag into the unit.
+  if ! [[ "$settle_hedge" =~ ^(0|[1-9][0-9]{0,3}ms)$ ]]; then
+    echo "fastpath: fastpath-settle-hedge is 0, 1ms to 9999ms, or absent; the startup script stops here" | systemd-cat -t fastpath -p err
+    exit 1
+  fi
+  hedge_flags="-settle-hedge $settle_hedge"
+fi
+# What an owner does with a starved shard's leases (-starved-leases;
+# docs/design/billing-503-reduction-2026-11.md, option A): off, log or
+# close. Absent, the node runs the release's default (log: each starved
+# shard logged, nothing closed). "close" stops a lease too small for a
+# request admitting once the store refused the shard a top-up for the floor
+# or the allowance, so its next checkpoint returns its free room
+# (local.fastpath_starved_leases; docs/runbooks/fastpath-deploy.md,
+# "Starved leases"). The pinned release must take -starved-leases before the
+# attribute is set; a value the release would refuse stops the script.
+starved_leases="$(attribute fastpath-starved-leases)" || exit 1
+starved_flags=""
+if [ -n "$starved_leases" ]; then
+  # The whole value, newlines included, as for the hedge.
+  if ! [[ "$starved_leases" =~ ^(off|log|close)$ ]]; then
+    echo "fastpath: fastpath-starved-leases is off, log, close, or absent; the startup script stops here" | systemd-cat -t fastpath -p err
+    exit 1
+  fi
+  starved_flags="-starved-leases $starved_leases"
+fi
 # The money settings (docs/design/fast-admission-widening.md, (b)): the
 # trust tier a lease needs, a workspace's allowance and the floor a grant
 # leaves, in microdollars, from fastpath-required-tier, fastpath-allowance
@@ -264,21 +356,94 @@ elif [ -n "$policy_url" ] || { [ -n "$decide_shadow" ] && [ "$decide_shadow" != 
   echo "fastpath: the edge policy, the decide shadow and the decide path need the routing snapshot; the startup script stops here" | systemd-cat -t fastpath -p err
   exit 1
 fi
+# The decide path's read-through (-edge-decide-cache-wait,
+# docs/design/fast-admission-e2-decide.md decision 2): how long a request
+# whose cached key or credit entry is cold or stale waits for the strong
+# read that fills it before it passes as cache.key, as a Go duration in
+# milliseconds, 1ms to 250ms, or 0 for none. Absent, the node runs the
+# release's default, 0: no wait. It is the decide path's, so it needs
+# fastpath-edge-decide "true". The pinned release must take
+# -edge-decide-cache-wait before the attribute is set; a value the release
+# would refuse stops the script.
+decide_cache_wait="$(attribute fastpath-edge-decide-cache-wait)" || exit 1
+cache_wait_flags=""
+if [ -n "$decide_cache_wait" ]; then
+  # The whole value, newlines included: a pattern a line of it matched
+  # could write more than the flag into the unit.
+  if ! [[ "$decide_cache_wait" =~ ^(0|[1-9]ms|[1-9][0-9]ms|1[0-9][0-9]ms|2[0-4][0-9]ms|250ms)$ ]]; then
+    echo "fastpath: fastpath-edge-decide-cache-wait is 0, 1ms to 250ms, or absent; the startup script stops here" | systemd-cat -t fastpath -p err
+    exit 1
+  fi
+  if [ "$decide" != "true" ]; then
+    echo "fastpath: fastpath-edge-decide-cache-wait is the decide path's, which needs fastpath-edge-decide true; the startup script stops here" | systemd-cat -t fastpath -p err
+    exit 1
+  fi
+  cache_wait_flags="-edge-decide-cache-wait $decide_cache_wait"
+fi
 install -d /opt/fastpath
+# The release is verified before any of it is installed. The release
+# workflow publishes SHA256SUMS beside the binaries, and infra/fastpath.tf
+# pins two digests beside the release (local.fastpath_release_digests):
+# fastpath-release-sums-sha256, SHA256SUMS's own, and
+# fastpath-release-sha256, the node binary's. So a release prefix
+# overwritten after its pin changes nothing a node runs: its SHA256SUMS no
+# longer matches the pin, or its files no longer match its SHA256SUMS.
+# Every file is downloaded into a staging directory and checked there;
+# only when every check passes is any of them moved into place. Any
+# failure, a digest that differs, a SHA256SUMS that is missing or
+# unreadable, a pin that is absent or malformed, stops the script before it
+# installs a file, writes the unit or starts it: a new node stays stopped,
+# a rebooted one keeps the binaries and the unit it had.
+release_sha256="$(attribute fastpath-release-sha256)" || exit 1
+release_sums_sha256="$(attribute fastpath-release-sums-sha256)" || exit 1
+refuse_release() {
+  echo "fastpath: release $release failed verification: $1; nothing installed, the unit not written or started" | systemd-cat -t fastpath -p err
+  exit 1
+}
+is_sha256() { [[ $1 =~ ^[0-9a-f]{64}$ ]]; }
+[[ $release =~ ^[0-9a-f]{40}$ ]] || refuse_release "fastpath-release is not a 40-character commit"
+is_sha256 "$release_sha256" || refuse_release "fastpath-release-sha256 is not a pinned sha256 digest"
+is_sha256 "$release_sums_sha256" || refuse_release "fastpath-release-sums-sha256 is not a pinned sha256 digest"
+rm -rf /opt/fastpath/.stage.*
+stage="$(mktemp -d /opt/fastpath/.stage.XXXXXX)"
+trap 'rm -rf "$stage"' EXIT
+gcloud storage cp "gs://${release_bucket}/fastpath/$release/SHA256SUMS" "$stage/SHA256SUMS" \
+  || refuse_release "its SHA256SUMS could not be read"
+sums_got="$(sha256sum < "$stage/SHA256SUMS" | cut -d' ' -f1)"
+[ "$sums_got" = "$release_sums_sha256" ] \
+  || refuse_release "its SHA256SUMS has sha256 $sums_got, not the pinned $release_sums_sha256"
+# stage_verified FILE downloads FILE into the staging directory and checks
+# it against SHA256SUMS. It returns 1 when SHA256SUMS does not list FILE;
+# a listing that is not one well-formed digest, a download that fails, or a
+# download whose digest differs stops the script.
+staged=""
+stage_verified() {
+  local file="$1" want got
+  want="$(awk -v name="$file" '$2 == name { print $1 }' "$stage/SHA256SUMS")"
+  [ -n "$want" ] || return 1
+  is_sha256 "$want" || refuse_release "its SHA256SUMS does not list one sha256 digest for $file"
+  gcloud storage cp "gs://${release_bucket}/fastpath/$release/$file" "$stage/$file" \
+    || refuse_release "its SHA256SUMS lists $file but $file could not be read"
+  got="$(sha256sum < "$stage/$file" | cut -d' ' -f1)"
+  [ "$got" = "$want" ] || refuse_release "$file has sha256 $got, not SHA256SUMS's $want"
+  staged="$staged $file"
+}
 for binary in fastpath fastpathctl; do
-  gcloud storage cp "gs://${release_bucket}/fastpath/$release/$binary" "/opt/fastpath/$binary.new"
-  chmod 0755 "/opt/fastpath/$binary.new"
-  mv "/opt/fastpath/$binary.new" "/opt/fastpath/$binary"
+  stage_verified "$binary" || refuse_release "its SHA256SUMS does not list $binary"
 done
+fastpath_got="$(sha256sum < "$stage/fastpath" | cut -d' ' -f1)"
+[ "$fastpath_got" = "$release_sha256" ] \
+  || refuse_release "fastpath has sha256 $fastpath_got, not the pinned $release_sha256"
 # The load generator, its mix and the watch (rollout P1) ride with releases
 # from P1 on; a release without them still runs the node.
 for tool in loadgen fastpathwatch load-mix.json; do
-  if gcloud storage cp "gs://${release_bucket}/fastpath/$release/$tool" "/opt/fastpath/$tool.new"; then
-    chmod 0755 "/opt/fastpath/$tool.new"
-    mv "/opt/fastpath/$tool.new" "/opt/fastpath/$tool"
-  else
+  if ! stage_verified "$tool"; then
     echo "fastpath: release $release carries no $tool; P1's tools are not installed" | systemd-cat -t fastpath -p warning
   fi
+done
+for file in $staged; do
+  chmod 0755 "$stage/$file"
+  mv "$stage/$file" "/opt/fastpath/$file"
 done
 echo "$release" > /opt/fastpath/release
 cat > /etc/systemd/system/fastpath.service <<UNIT
@@ -296,7 +461,7 @@ ExecStart=/opt/fastpath/fastpath \
   -project ${project} \
   -key-secret ${key_secret} \
   -topics settle-log,records \
-  -subscriptions auditor,stager $edge_flags $snapshot_flags $money_flags $fleet_flags
+  -subscriptions auditor,stager $edge_flags $snapshot_flags $money_flags $fleet_flags $starved_flags $cache_wait_flags $hedge_flags
 # SIGUSR1 marks the node leaving (the deploy runbook); SIGTERM stops it.
 KillSignal=SIGTERM
 TimeoutStopSec=30

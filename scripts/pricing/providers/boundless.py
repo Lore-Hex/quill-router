@@ -11,7 +11,8 @@ from typing import Any
 
 from bs4 import BeautifulSoup
 
-from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_html, fetch_json, validate
+from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_html, validate
+from scripts.pricing.base import fetch_catalog_json as fetch_json
 from scripts.pricing.manifest import (
     apply_canary_results,
     models_requiring_canary,
@@ -31,7 +32,26 @@ MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/p
 MANIFEST_STALE_FALLBACK = True
 UPSTREAM_ID_MAP: dict[str, str] = {}
 _DISCOVERED_ROWS: dict[str, dict[str, Any]] = {}
+_ABLITERATED_SKU = "boundless/deepseek-v4.1-flash-1017-abliterated"
+# Operator route holds. Discovery, a passing price fetch or a private canary
+# never clears one: the shared writer re-applies it at the manifest boundary.
+# Delete the entry (and regenerate the manifest) only after Boundless serves
+# the route again and a paid-path canary on the operator account succeeds.
+_OPERATOR_HOLD_REASONS: dict[str, str] = {
+    # 2026-11-22 21:00Z onward: every configured-route probe fails with
+    # HTTP 400 {type=invalid_request_error code=404} "That request was
+    # rejected..." (Sentry QUILL-ROUTER-J1). As of 2026-11-23 Boundless's
+    # public /api/catalog, /models and /openapi.json still list the exact id
+    # openai/gpt-oss-120b as serving, so the upstream id has not changed.
+    # Its other probed routes still serve, so only this route is held.
+    # Boundless's follow-up notice of 2026-11-24 retires it at the 26 Nov
+    # 23:59 UTC cutoff (provider_lifecycle), so the hold covers the time until
+    # then and is never lifted: Boundless will not serve the route again.
+    "openai/gpt-oss-120b": "provider-access-unavailable",
+}
 _ALIASES = {
+    # The legacy product page explicitly names this canonical SKU in its JSON-LD.
+    "deepseek-v4.1-flash-abliterated": _ABLITERATED_SKU,
     "qwen3.6": "qwen/qwen3.6-35b-a3b",
     # The repository-wide ID, and the one Boundless's own rate card names
     # (sku nvidia/nemotron-3-super-120b-a12b) since 2026-11.
@@ -147,6 +167,13 @@ def discover(payload: object, html: str) -> tuple[dict[str, ModelPrice], dict[st
     rows: dict[str, dict[str, Any]] = {}
     for model_id, sources in by_model.items():
         card = cards.get(model_id)
+        if model_id == _ABLITERATED_SKU:
+            # Access is granted on the dated SKU. Never switch inference to
+            # the legacy discovery ID when the priced SKU is absent or held.
+            qualified = [source for source in sources if source["id"] == _ABLITERATED_SKU]
+            if not qualified or card is None or card[2] != _ABLITERATED_SKU:
+                card = None
+            sources = qualified or sources
         if len(sources) > 1:
             # Boundless lists a legacy short identifier beside the qualified
             # one its served rate card names (2026-11: dsv4 beside
@@ -213,6 +240,7 @@ def fetch() -> ProviderPricingResult:
     _DISCOVERED_ROWS.update(rows)
     UPSTREAM_ID_MAP.update({model_id: row["upstream_id"] for model_id, row in rows.items()})
     return ProviderPricingResult(slug=SLUG, prices=prices, source="api", fetched_url=PRICING_URL,
+                                 price_index_model_ids=frozenset(prices.keys() - _OPERATOR_HOLD_REASONS.keys()),
                                  notes=[f"{len(prices)} priced models; {len(healthy)}/{len(checked)} canaries passed"])
 
 
@@ -220,4 +248,5 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
     if not _DISCOVERED_ROWS:
         raise RuntimeError("boundless: fetch must succeed before writing manifest")
     return write_discovered_chat_manifest(result, manifest_path=MANIFEST_PATH, discovered_rows=_DISCOVERED_ROWS,
-                                         source_url=URL, pricing_source_url=PRICING_URL)
+                                         source_url=URL, pricing_source_url=PRICING_URL,
+                                         operator_hold_reasons=_OPERATOR_HOLD_REASONS)

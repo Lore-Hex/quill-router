@@ -418,6 +418,9 @@ if [ "${HARNESS_PUBLIC_SURFACE_SMOKE:-0}" = "1" ]; then
   done
   if [[ " $* " == *" run deploy trusted-router-public "* ]] \
       && [[ " $* " == *"status.latestCreatedRevisionName"* ]]; then
+    # HARNESS_PUBLIC_DEPLOY_IGNORES_INGRESS models ingress drift: the deploy
+    # succeeds but the service keeps whatever ingress it had.
+    [ "${HARNESS_PUBLIC_DEPLOY_IGNORES_INGRESS:-0}" = "1" ] || \
     python3 - "$HARNESS_PUBLIC_INGRESS_STATE" "$region" "$ingress" <<'PY'
 import json
 import pathlib
@@ -481,9 +484,44 @@ PY
       && [ "${HARNESS_PUBLIC_RESTORE_FAIL_REGION:-}" = "$region" ]; then
     exit 1
   fi
+  # HARNESS_PUBLIC_RESTORE_NOOP_REGION: a restore that reports success but
+  # leaves the candidate serving, which only a read-back can catch.
+  if [[ " $* " == *" run services update-traffic trusted-router-public "* ]] \
+      && [[ " $* " == *"--to-revisions=trusted-router-public-active=100"* ]] \
+      && [ "${HARNESS_PUBLIC_RESTORE_NOOP_REGION:-}" = "$region" ]; then
+    exit 0
+  fi
+  # Which revision each region serves, read by service describe and the load
+  # balancer model below.
+  if [[ " $* " == *" run services update-traffic trusted-router-public "* ]] \
+      && [[ " $* " == *" --to-revisions="* ]]; then
+    assignment=""
+    for argument in "$@"; do
+      case "$argument" in --to-revisions=*) assignment="${argument#--to-revisions=}" ;; esac
+    done
+    printf '%s\n' "${assignment%=*}" >"${HARNESS_PUBLIC_SERVING_DIR}/${region}"
+    exit 0
+  fi
+  # The pre-traffic gate reads the candidate's Ready and capacity conditions.
+  if [[ " $* " == *" run revisions describe trusted-router-public-candidate-"* ]] \
+      && [[ " $* " == *" --format=json "* ]]; then
+    pending="$(cat "$HARNESS_PUBLIC_CANDIDATE_PENDING_STATE")"
+    if [ "$pending" -gt 0 ]; then
+      printf '%s\n' "$((pending - 1))" >"$HARNESS_PUBLIC_CANDIDATE_PENDING_STATE"
+    fi
+    if [ "${HARNESS_PUBLIC_CANDIDATE_NOT_READY_REGION:-}" = "$region" ] \
+        || [ "$pending" -gt 0 ]; then
+      printf '{"metadata":{"name":"trusted-router-public-candidate-%s"},"status":{"conditions":[{"type":"Ready","status":"False"}],"desiredReplicas":0}}\n' "$region"
+    else
+      printf '{"metadata":{"name":"trusted-router-public-candidate-%s"},"status":{"conditions":[{"type":"Ready","status":"True"},{"type":"MinInstancesProvisioned","status":"True"}],"desiredReplicas":%s}}\n' \
+        "$region" "${TR_PUBLIC_MIN_INSTANCES:-2}"
+    fi
+    exit 0
+  fi
   if [[ " $* " == *" run services describe trusted-router-public "* ]] \
       && [[ " $* " == *" --format=json "* ]]; then
-    python3 - "$HARNESS_PUBLIC_INGRESS_STATE" "$HARNESS_PROBE_TAG_STATE_DIR" "$region" <<'PY'
+    python3 - "$HARNESS_PUBLIC_INGRESS_STATE" "$HARNESS_PROBE_TAG_STATE_DIR" "$region" \
+        "$HARNESS_PUBLIC_SERVING_DIR" <<'PY'
 import json
 import pathlib
 import sys
@@ -491,10 +529,17 @@ import sys
 tag_path = pathlib.Path(sys.argv[2]) / sys.argv[3]
 region = sys.argv[3]
 ingress = json.loads(pathlib.Path(sys.argv[1]).read_text())[region]
+# The revision this region actually serves: what the last effective traffic
+# update set, else the revision the run started with.
+serving_path = pathlib.Path(sys.argv[4]) / region
+serving = (
+    serving_path.read_text().strip() if serving_path.is_file()
+    else "trusted-router-public-active"
+)
 traffic = [
     {
         "percent": 100,
-        "revisionName": "trusted-router-public-active",
+        "revisionName": serving,
     }
 ]
 if tag_path.is_file():
@@ -592,13 +637,15 @@ PY
   fi
   if [[ " $* " == *" run revisions describe trusted-router-public-active "* ]] \
       && [[ " $* " == *" --format=json "* ]]; then
-    python3 - "$HARNESS_PUBLIC_INGRESS_STATE" "$region" <<'PY'
+    # A revision is immutable: its client-IP mode is fixed when the run starts
+    # and does not follow later changes to the service's ingress.
+    python3 - <<'PY'
 import json
-import pathlib
-import sys
-ingress = json.loads(pathlib.Path(sys.argv[1]).read_text())[sys.argv[2]]
-mode = "untrusted" if ingress == "all" else "edge_header"
-print(json.dumps({"metadata": {"name": "trusted-router-public-active"}, "spec": {"containers": [{"env": [{"name": "TR_RATE_LIMIT_CLIENT_IP_MODE", "value": mode}]}]}}, separators=(",", ":")))
+import os
+env = [{"name": "TR_RATE_LIMIT_CLIENT_IP_MODE", "value": os.environ["HARNESS_PUBLIC_ACTIVE_MODE"]}]
+if os.environ.get("HARNESS_PUBLIC_SOURCE_COMMIT"):
+    env.append({"name": "TR_PUBLIC_SOURCE_COMMIT", "value": os.environ["HARNESS_PUBLIC_SOURCE_COMMIT"]})
+print(json.dumps({"metadata": {"name": "trusted-router-public-active"}, "spec": {"containers": [{"env": env}]}}, separators=(",", ":")))
 PY
     exit 0
   fi
@@ -616,36 +663,55 @@ PY
   fi
   if [ "${0##*/}" = "curl" ]; then
     url="${*: -1}"
+    host="${url#*://}"
+    host="${host%%/*}"
     path="/${url#*://*/}"
     [ "$path" = "//" ] && path="/"
-    direct_ingress="$(python3 - "$HARNESS_PUBLIC_INGRESS_STATE" "$url" <<'PY'
+    path="${path%%\?*}"
+    if [[ "$host" == *.run.app ]]; then
+      # A direct regional (or tag) URL: Cloud Run refuses it unless the
+      # service's ingress is `all`, which no public deploy may set.
+      direct_ingress="$(python3 - "$HARNESS_PUBLIC_INGRESS_STATE" "$host" <<'PY'
 import json
 import pathlib
 import sys
 
 state = json.loads(pathlib.Path(sys.argv[1]).read_text())
-url = sys.argv[2]
-print(next((ingress for region, ingress in state.items() if region in url), "all"))
+host = sys.argv[2]
+print(next((ingress for region, ingress in state.items() if region in host), "all"))
 PY
 )"
-    if [ "$direct_ingress" != "all" ]; then
-      printf '403'
-      exit 0
-    fi
-    if [ "${HARNESS_PUBLIC_SMOKE_TRANSPORT_PATH:-}" = "$path" ]; then
-      printf '000'
-      exit 7
-    fi
-    code="200"
-    if [ -n "${HARNESS_PUBLIC_SMOKE_FAIL_REGION:-}" ] \
-        && [[ "$url" == *"${HARNESS_PUBLIC_SMOKE_FAIL_REGION}"* ]] \
-        && [ "${HARNESS_PUBLIC_SMOKE_FAIL_PATH:-}" = "$path" ]; then
-      code="500"
+      if [ "$direct_ingress" != "all" ]; then
+        printf '403'
+        exit 0
+      fi
+    else
+      # The external load balancer. A broken candidate (the SMOKE_FAIL knobs)
+      # answers through it once its region serves it.
+      if [ "${HARNESS_PUBLIC_SMOKE_TRANSPORT_PATH:-}" = "$path" ]; then
+        printf '000'
+        exit 7
+      fi
+      # A 200 status line, part of a body, then a timeout (curl exit 28).
+      if [ "${HARNESS_PUBLIC_SMOKE_TRUNCATED_PATH:-}" = "$path" ]; then
+        if [ -n "$output_file" ]; then
+          printf 'partial' >"$output_file"
+        fi
+        printf '200'
+        exit 28
+      fi
+      if [ -n "${HARNESS_PUBLIC_SMOKE_FAIL_REGION:-}" ] \
+          && [ "${HARNESS_PUBLIC_SMOKE_FAIL_PATH:-}" = "$path" ] \
+          && [ "$(cat "${HARNESS_PUBLIC_SERVING_DIR}/${HARNESS_PUBLIC_SMOKE_FAIL_REGION}" 2>/dev/null)" \
+            = "trusted-router-public-candidate-${HARNESS_PUBLIC_SMOKE_FAIL_REGION}" ]; then
+        printf '500'
+        exit 0
+      fi
     fi
     if [ -n "$output_file" ]; then
       printf 'harness response body\n' >"$output_file"
     fi
-    printf '%s' "$code"
+    printf '200'
     exit 0
   fi
 fi
@@ -1266,6 +1332,31 @@ _PUBLIC_SURFACE_PUBLIC_REVISION_JSON = json.dumps(
     },
     separators=(",", ":"),
 )
+_BACKENDS = "https://www.googleapis.com/compute/v1/projects/quill-cloud-proxy/global/backendServices/"
+#: The live control map's shape for the website host: its matcher defaults to
+#: the public backend and sends only API paths to the control backend.
+PUBLIC_SURFACE_ROUTED_MAP: dict[str, object] = {
+    "name": "trusted-router-control-map",
+    "defaultService": _BACKENDS + "trusted-router-public-backend",
+    "hostRules": [
+        {"hosts": ["trustedrouter.com", "www.trustedrouter.com"],
+         "pathMatcher": "trusted-router-service-surfaces"},
+        {"hosts": ["nytex.com"], "pathMatcher": "exchange-nytex"},
+    ],
+    "pathMatchers": [
+        {
+            "name": "trusted-router-service-surfaces",
+            "defaultService": _BACKENDS + "trusted-router-public-backend",
+            "pathRules": [
+                {"paths": ["/v1/models", "/v1/models/*"],
+                 "service": _BACKENDS + "trusted-router-public-backend"},
+                {"paths": ["/v1", "/v1/*", "/console", "/console/*"],
+                 "service": _BACKENDS + "trusted-router-control-backend"},
+            ],
+        },
+        {"name": "exchange-nytex", "defaultService": _BACKENDS + "trusted-router-control-backend"},
+    ],
+}
 _PUBLIC_EDGE_LIVE_MAP_JSON = json.dumps(
     {
         "creationTimestamp": "2026-08-22T12:00:00.000-07:00",
@@ -1690,6 +1781,10 @@ SCRIPT_FIXTURES: dict[str, ScriptFixture] = {
                 r"run revisions describe trusted-router-public-active .*--format=json",
                 _PUBLIC_SURFACE_PUBLIC_REVISION_JSON,
             ),
+            (
+                r"url-maps describe trusted-router-control-map .*--format=json",
+                json.dumps(PUBLIC_SURFACE_ROUTED_MAP, separators=(",", ":")),
+            ),
         ),
     ),
     "scripts/deploy/public_surface_edge.sh": ScriptFixture(
@@ -1909,6 +2004,7 @@ SCRIPT_FIXTURES: dict[str, ScriptFixture] = {
             (r"secret-name attribution-cookie-secret", "a" * 64),
             (r"TR_GOOGLE_OAUTH_LOGIN_AVAILABLE.*value", "false"),
             (r"TR_GITHUB_OAUTH_LOGIN_AVAILABLE.*value", "false"),
+            (r"TR_WALLET_LOGIN_AVAILABLE.*value", "false"),
             (r"activeRevisionsMode", "Single"),
             (r"template\.scale\.maxReplicas", "2"),
             (r"concurrentRequests", "10"),
@@ -1961,6 +2057,8 @@ class HarnessRun:
     public_ingress_state: dict[str, str]
     #: The combined service's ingress per region a deploy wrote during the run.
     rollout_ingress_state: dict[str, str] = field(default_factory=dict)
+    #: The public revision each region serves at the end of the run.
+    public_serving_state: dict[str, str] = field(default_factory=dict)
 
     @property
     def verifier_calls(self) -> list[list[str]]:
@@ -2199,6 +2297,12 @@ class DeployScriptHarness:
         probe_tag_remove_failures.write_text(
             f"{(extra_env or {}).get('HARNESS_PROBE_TAG_REMOVE_FAILURES', '0')}\n"
         )
+        public_serving_dir = run_dir / "public-serving"
+        public_serving_dir.mkdir()
+        public_candidate_pending = run_dir / "public-candidate-pending-reads"
+        public_candidate_pending.write_text(
+            f"{(extra_env or {}).get('HARNESS_PUBLIC_CANDIDATE_PENDING_READS', '0')}\n"
+        )
         cloud_run_traffic_state = run_dir / "cloud-run-traffic.json"
         cloud_run_traffic: dict[str, list[dict[str, object]]] = {}
         raw_cloud_run_traffic = (extra_env or {}).get(
@@ -2269,6 +2373,12 @@ class DeployScriptHarness:
             ),
             "HARNESS_URL_MAP_NAME": "trusted-router-control-map",
             "HARNESS_PUBLIC_INGRESS_STATE": str(public_ingress_state),
+            # The serving public revision: a companion revision (untrusted)
+            # when the run starts at ingress `all`, else a routed one.
+            "HARNESS_PUBLIC_ACTIVE_MODE": (extra_env or {}).get(
+                "HARNESS_PUBLIC_ACTIVE_MODE",
+                "untrusted" if initial_public_ingress == "all" else "edge_header",
+            ),
             "HARNESS_INTERNAL_INGRESS_STATE": str(internal_ingress_state),
             "HARNESS_ROLLOUT_INGRESS_DIR": str(rollout_ingress_dir),
             "HARNESS_PROBE_TAG_STATE_DIR": str(probe_tag_state_dir),
@@ -2278,6 +2388,8 @@ class DeployScriptHarness:
             "HARNESS_PROBE_TAG_REMOVE_FAILURES_STATE": str(
                 probe_tag_remove_failures
             ),
+            "HARNESS_PUBLIC_SERVING_DIR": str(public_serving_dir),
+            "HARNESS_PUBLIC_CANDIDATE_PENDING_STATE": str(public_candidate_pending),
             "HARNESS_CLOUD_RUN_TRAFFIC_STATE": str(cloud_run_traffic_state),
             "HARNESS_DEPLOY_MUTEX_STATE": str(run_dir / "deploy-mutex.json"),
             "HARNESS_VERIFIER_RC": str(verifier_rc),
@@ -2324,6 +2436,14 @@ class DeployScriptHarness:
                 path.name: path.read_text().strip()
                 for path in sorted(rollout_ingress_dir.iterdir())
                 if "." not in path.name
+            },
+            {
+                region: (
+                    (public_serving_dir / region).read_text().strip()
+                    if (public_serving_dir / region).is_file()
+                    else "trusted-router-public-active"
+                )
+                for region in ("us-central1", "us-east4", "europe-west4", "southamerica-east1")
             },
         )
 

@@ -19,7 +19,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from trusted_router.content_handling import CONTENT_HANDLING_CLAIM
 from trusted_router.middleware import current_csp_nonce
 from trusted_router.provider_branding import provider_logo_url
-from trusted_router.seo_meta import seo_meta_description, seo_title
+from trusted_router.seo_meta import provider_link_rel, seo_meta_description, seo_title
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
 
@@ -32,7 +32,16 @@ def _auth_styles_version() -> str:
     from trusted_router.brand_theme import brand_theme
 
     static_dir = Path(__file__).parent / "static"
-    sheets = ["tokens.css", "brand.css", "auth.css", "charter.css"]
+    # Every asset auth/_base.html versions with this fingerprint.
+    sheets = [
+        "fonts/pelikan.css",
+        "tokens.css",
+        "brand.css",
+        "auth.css",
+        "charter.css",
+        "content-layout.css",
+        "content-layout.js",
+    ]
     if brand_theme() == "nyte":
         sheets += ["nyte-page.js", "nyte-theme.css"]
     content = b"".join((static_dir / name).read_bytes() for name in sheets)
@@ -116,6 +125,7 @@ def _env() -> Environment:
     env.filters["datetime_date"] = _format_datetime_date
     env.filters["datetime_iso8601"] = _format_datetime_iso8601
     env.filters["seo_title"] = seo_title
+    env.filters["provider_link_rel"] = provider_link_rel
     env.filters["seo_meta_description"] = seo_meta_description
     env.globals["provider_logo_url"] = provider_logo_url
     env.globals["content_handling_claim"] = CONTENT_HANDLING_CLAIM
@@ -123,9 +133,10 @@ def _env() -> Environment:
     # requests, so it must read the per-request ContextVar at render time.
     env.globals["csp_nonce"] = current_csp_nonce
     # Shared header (public/_nav.html): live catalog size and lab icons.
-    from trusted_router.homepage import live_model_count, publisher_icons
+    from trusted_router.homepage import live_model_count, public_catalog_claim, publisher_icons
 
     env.globals["live_model_count"] = live_model_count
+    env.globals["public_catalog_claim"] = public_catalog_claim
     env.globals["publisher_icons"] = publisher_icons
     env.globals["auth_styles_version"] = _auth_styles_version
     from trusted_router.brand_theme import brand_og_alt, brand_og_image, brand_theme

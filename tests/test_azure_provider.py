@@ -25,8 +25,13 @@ from scripts.providers.sync_azure_foundry import (
 )
 from scripts.smoke_all_providers import PROBES
 from tests import catalog_vehicles
+from tests.lifecycle_clock import pin_request_clock_before
 from trusted_router.catalog import MODEL_ENDPOINTS, PROVIDERS
-from trusted_router.provider_lifecycle import provider_model_retired
+from trusted_router.provider_lifecycle import (
+    AZURE_COMMAND_A_RETIREMENT_AT,
+    latest_scheduled_cutover,
+    provider_model_retired,
+)
 
 _EXPECTED_AZURE_CHAT_IDS = frozenset(
     {
@@ -41,7 +46,7 @@ _EXPECTED_AZURE_CHAT_IDS = frozenset(
         "x-ai/grok-4.20-reasoning",
     }
 )
-_EXPECTED_AZURE_LAUNCH_IDS = _EXPECTED_AZURE_CHAT_IDS | {azure.DECISION_MODEL_ID}
+_EXPECTED_AZURE_LAUNCH_IDS = _EXPECTED_AZURE_CHAT_IDS | {azure.DECISION_MODEL_ID, "microsoft/microsoft-decision-1.1"}
 _EXPECTED_AZURE_HOLD_IDS = frozenset(
     {
         "cohere/command-a-plus-05-2026",
@@ -76,7 +81,7 @@ def _canary_candidate(
         native_name=native_name,
         version="1",
         model_format=model_format,
-        deployment_name=native_name.replace(".", "-"),
+        deployment_name=azure.DECISION_DEPLOYMENTS.get(model_id, native_name.replace(".", "-")),
         sku="GlobalStandard",
         capacity=sync.MINIMUM_LAUNCH_CAPACITY,
         is_default_version=True,
@@ -364,7 +369,11 @@ def test_azure_grok_43_incomplete_long_context_meters_fail_closed(
     assert "x-ai/grok-4.3" not in prices
 
 
-def test_azure_production_holds_do_not_block_healthy_routes() -> None:
+def test_azure_production_holds_do_not_block_healthy_routes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Command A retires on 2027-02-15; this test is about its live price.
+    pin_request_clock_before(monkeypatch, AZURE_COMMAND_A_RETIREMENT_AT)
     healthy_model_id = "cohere/command-a"
     rows = _minimum_retail_rows(healthy_model_id)
     model_versions = {
@@ -525,7 +534,11 @@ def test_azure_retail_price_unknown_version_with_only_0731_fails_closed(
     assert "deepseek/deepseek-v4-flash" not in prices
 
 
-def test_azure_retail_price_same_version_meter_ambiguity_fails_closed() -> None:
+def test_azure_retail_price_same_version_meter_ambiguity_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Command A retires on 2027-02-15; this test is about its live price.
+    pin_request_clock_before(monkeypatch, AZURE_COMMAND_A_RETIREMENT_AT)
     rows = [
         _price_row(
             product="Cohere Models",
@@ -551,7 +564,11 @@ def test_azure_retail_price_same_version_meter_ambiguity_fails_closed() -> None:
         )
 
 
-def test_azure_distinct_equal_rate_meters_are_ambiguous() -> None:
+def test_azure_distinct_equal_rate_meters_are_ambiguous(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Command A retires on 2027-02-15; this test is about its live price.
+    pin_request_clock_before(monkeypatch, AZURE_COMMAND_A_RETIREMENT_AT)
     rows = [
         _price_row(
             product="Cohere Models",
@@ -577,7 +594,11 @@ def test_azure_distinct_equal_rate_meters_are_ambiguous() -> None:
         )
 
 
-def test_azure_absent_model_ambiguity_does_not_block_other_prices() -> None:
+def test_azure_absent_model_ambiguity_does_not_block_other_prices(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Command A retires on 2027-02-15; this test is about its live price.
+    pin_request_clock_before(monkeypatch, AZURE_COMMAND_A_RETIREMENT_AT)
     rows = [
         _price_row(
             product="Azure Mistral Models",
@@ -666,10 +687,25 @@ def test_azure_cache_meter_contract_fails_closed_when_meter_disappears(
     assert model_id not in prices
 
 
+def _assert_manifest_holds_the_launch_set(rows: list[dict[str, object]]) -> None:
+    """Every launch model exactly once; only a retired one may be missing.
+
+    After a retirement the hourly refresh keeps the row, without its prices;
+    the account sync writes a manifest without it.
+    """
+    ids = [row["id"] for row in rows]
+    assert len(ids) == len(set(ids))
+    assert set(ids) <= _EXPECTED_AZURE_LAUNCH_IDS
+    assert all(
+        provider_model_retired("azure", model_id)
+        for model_id in _EXPECTED_AZURE_LAUNCH_IDS - set(ids)
+    )
+
+
 def test_azure_manifest_versions_match_retail_contract() -> None:
     raw = json.loads(azure.MANIFEST_PATH.read_text(encoding="utf-8"))
 
-    assert {row["id"] for row in raw["models"]} == _EXPECTED_AZURE_LAUNCH_IDS
+    _assert_manifest_holds_the_launch_set(raw["models"])
     for row in raw["models"]:
         model_id = row["id"]
         assert row["azure_model_version"] in azure._ALLOWED_MODEL_VERSIONS[model_id]  # noqa: SLF001
@@ -678,7 +714,10 @@ def test_azure_manifest_versions_match_retail_contract() -> None:
 def test_azure_fetch_uses_current_pricing_validation_contract(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Command A retires on 2027-02-15; this test is about its live price.
+    pin_request_clock_before(monkeypatch, AZURE_COMMAND_A_RETIREMENT_AT)
     model_id = "cohere/command-a"
+    monkeypatch.setattr(azure, "_manifest_model_versions", lambda: {model_id: "1"})
     monkeypatch.setattr(
         azure,
         "fetch_retail_rows",
@@ -1839,9 +1878,10 @@ def test_azure_manifest_registers_prepaid_only_gateway_routes() -> None:
     rows = raw["models"]
 
     assert PROVIDERS["azure"].supports_prepaid is True
-    assert PROVIDERS["azure"].supports_byok is False
-    assert raw["model_count"] == len(rows) == len(_EXPECTED_AZURE_LAUNCH_IDS) == 10
-    assert {row["id"] for row in rows} == _EXPECTED_AZURE_LAUNCH_IDS
+    # BYOK takes a native Azure credential (endpoint, key, deployments).
+    assert PROVIDERS["azure"].supports_byok is True
+    assert raw["model_count"] == len(rows)
+    _assert_manifest_holds_the_launch_set(rows)
     assert azure.retail_model_ids() == {
         model_id for model_id in _EXPECTED_AZURE_LAUNCH_IDS
         if not provider_model_retired("azure", model_id)
@@ -1873,11 +1913,12 @@ def test_azure_manifest_registers_prepaid_only_gateway_routes() -> None:
         assert endpoint.usage_type == "Credits"
         assert endpoint.upstream_id == row["upstream_id"]
         assert endpoint.prompt_price_microdollars_per_million_tokens > 0
-        if model_id == azure.DECISION_MODEL_ID:
+        if model_id in azure.DECISION_DEPLOYMENTS:
             assert endpoint.completion_price_microdollars_per_million_tokens == 0
         else:
             assert endpoint.completion_price_microdollars_per_million_tokens > 0
-        assert f"{model_id}@azure/byok" not in built
+        # Chat models gain a BYOK route; the decision model stays prepaid-only.
+        assert (f"{model_id}@azure/byok" in built) == (model_id not in azure.DECISION_DEPLOYMENTS)
 
 
 @pytest.mark.parametrize(
@@ -1895,7 +1936,11 @@ def test_azure_tool_incompatible_routes_are_absent_from_runtime_catalog(
 
 
 def test_all_provider_smoke_includes_azure() -> None:
-    assert ("azure", "cohere/command-a") in PROBES
+    azure_models = [model for provider, model in PROBES if provider == "azure"]
+    assert azure_models and set(azure_models) <= _EXPECTED_AZURE_CHAT_IDS
+    # Not one already scheduled to retire: the smoke would fail on that date.
+    for model_id in azure_models:
+        assert not provider_model_retired("azure", model_id, at=latest_scheduled_cutover())
 
 
 def test_azure_sync_leaves_unchanged_manifest_byte_identical(
@@ -1954,6 +1999,8 @@ def test_azure_price_refresh_preserves_discovery_and_pricing_provenance(
             prompt_cached_micro_per_m=row.get("cached_input_token_price_per_m"),
         )
         for row in raw["models"]
+        # A retired model's row has no prices.
+        if "input_token_price_per_m" in row
     }
     result = azure.ProviderPricingResult(
         slug="azure",

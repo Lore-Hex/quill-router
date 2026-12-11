@@ -61,6 +61,7 @@ const (
 	ReasonWorkspaceGone    = "workspace_unavailable"
 	ReasonWorkspacePaused  = "workspace_paused"
 	ReasonWorkspaceFederal = "workspace_federated"
+	ReasonWorkspaceOrigin  = "workspace_origin"
 )
 
 // Pair is one of a key's default tags.
@@ -82,6 +83,7 @@ type KeyFacts struct {
 	// lookup hash its body records (what a boot signature binds), and
 	// WorkspaceID the workspace the key spends from.
 	Hash, LookupHash, WorkspaceID string
+	CreatorUserID                 string
 	// ExpiresAt is when the key stops working, zero for never.
 	ExpiresAt time.Time
 	// Tags are the key's default tags in the order its body lists them, as
@@ -93,6 +95,42 @@ type KeyFacts struct {
 	// 4.7). They do not keep a key out of the cohort: the edge policy's
 	// fastpath_pilot_key_windows does, as a decision gate (edge/decide.go).
 	Windows *KeyWindows
+	// StrictLimitless is a budget_strict key with no lifetime limit and no
+	// spend window (docs/design/fast-admission-e2-strict-keys.md section
+	// 4.1). Python's strict reserve never refuses such a key for its budget,
+	// and its limits can never go from none to some
+	// (storage_key_patch.StrictKeyFirstLimit), so it is Eligible: the edge
+	// policy's fastpath_pilot_strict_keys keeps it out, at the key's place
+	// in the fact order (edge/decide.go), and so does a counter row Python
+	// would not find or would find limited (Facts.StrictRow). A strict key
+	// with any limit stays out here, key_limit or key_budget_strict.
+	StrictLimitless bool
+	// Shards is the key's usage_shard_count (1 to 64), kept for an eligible
+	// key: Python's authorize refuses a strict key whose count is not 1
+	// (storage_gcp_counters.key_usage_shard_count raises, a 500), so a
+	// limitless strict key with another count passes (edge/decide.go).
+	Shards int
+	// Cap is the key's lifetime cap, nil for a key with none, and for one
+	// with a cap that stays out of the cohort as key_limit: a budget_strict
+	// key, a limit Go does not read exactly, or windows Go does not read
+	// exactly (docs/design/fast-admission-e2-soft-caps.md section 4.2). A
+	// key with a Cap is Eligible: the edge policy's fastpath_pilot_soft_caps
+	// keeps it out, at key_limit's place in the fact order
+	// (edge/decide.go), and under enforce the room its tr_key_limit rows
+	// leave decides each request (keycap.Check). It may carry Windows
+	// too, which gate it as they gate any key.
+	Cap *KeyCap
+}
+
+// KeyCap is a key's lifetime cap as its stored body carries it: Limit is
+// limit_microdollars, a JSON integer from 0 to int64's largest, and Shards
+// the usage_shard_count, the tr_key_limit rows the cap is partitioned over
+// (docs/design/key-usage-row-sharding.md). The edge compares Limit with what
+// the rows add up to, so a cap changed since the body was read passes
+// (key_cap.config_drift); the room is the rows' alone.
+type KeyCap struct {
+	Limit  int64
+	Shards int
 }
 
 // KeyWindows are a key's configured spend windows as Python's authorize
@@ -137,12 +175,22 @@ func (k KeyFacts) At(now time.Time) (bool, string) {
 
 // PilotAt is At with the key's windows an exclusion at their place in the
 // fact order (after key_limit, before key_budget_strict), as Python's pilot
-// reads them while no mode of fastpath_pilot_key_windows covers them: the
-// reason gateway_key_vectors_v1.json gives, and the edge's under mode off.
+// reads them while no mode of fastpath_pilot_key_windows covers them, and a
+// limitless strict key an exclusion at key_budget_strict's, as Python's
+// pilot keeps every strict key out, and a key with a lifetime cap an
+// exclusion at key_limit's, before its windows, as Python's pilot keeps
+// every capped key out (pilot_key_capped): the reason
+// gateway_key_vectors_v1.json gives, and the edge's under every mode off.
 func (k KeyFacts) PilotAt(now time.Time) (bool, string) {
 	ok, reason := k.At(now)
+	if ok && k.Cap != nil {
+		return false, ReasonKeyLimit
+	}
 	if k.Windows != nil && (ok || reason == ReasonKeyBudgetStrict) {
 		return false, k.Windows.Reason()
+	}
+	if ok && k.StrictLimitless {
+		return false, ReasonKeyBudgetStrict
 	}
 	return ok, reason
 }
@@ -164,6 +212,11 @@ func ParseKey(body string) KeyFacts {
 		}
 	}
 	var k KeyFacts
+	if !isNull(f["creator_user_id"]) {
+		if k.CreatorUserID, ok = f.str("creator_user_id"); !ok {
+			return keyShape("creator_user_id")
+		}
+	}
 	for _, id := range []struct {
 		name string
 		into *string
@@ -193,6 +246,15 @@ func ParseKey(body string) KeyFacts {
 	strict, ok := f.boolean("budget_strict")
 	if !ok {
 		return keyShape("budget_strict")
+	}
+	// ApiKey.python_admission_only: Python admits every request on the key
+	// itself, holding each estimate in the key's rows, so the edge answers
+	// none of them, whatever else the key carries. Absent is false (a key
+	// stored before the field); anything but a JSON bool is key_shape, so a
+	// value Go cannot read keeps the key out too.
+	pythonOnly, ok := f.boolean("python_admission_only")
+	if !ok {
+		return keyShape("python_admission_only")
 	}
 	// storage_gcp_counters.key_usage_shard_count, which the route calls on
 	// every authorize: absent is 1, and what it cannot read as 1 to 64 is a
@@ -228,23 +290,51 @@ func ParseKey(body string) KeyFacts {
 		k.Reason = tagReason
 	case app != "":
 		k.Reason = ReasonKeyApp
-	case f.set("limit_microdollars"):
+	case pythonOnly:
+		// At the cap's place in the fact order, as Python's pilot keeps the
+		// key out as key_cap (pilot_key_capped), and with no Cap, so no
+		// fastpath_pilot_soft_caps mode reads or answers it: a key carrying
+		// the field is key_limit with a cap or without one.
 		k.Reason = ReasonKeyLimit
+	case f.set("limit_microdollars"):
+		// A lifetime cap keeps the key out, as it always has, unless every
+		// part of it is one the soft-cap rule reads exactly: the limit a
+		// JSON integer from 0 to int64's largest (Python reserves against
+		// the row's mirror of whatever the body holds), the key not strict
+		// (a strict key's reserve also counts its windows, in its own
+		// transaction), and its windows, if any, ones keyWindows reads. Then
+		// it is in the cohort with its Cap, which the edge policy's
+		// fastpath_pilot_soft_caps gates (edge/decide.go). Anything else is
+		// key_limit, whatever else is wrong with it, as before.
+		k.Reason = ReasonKeyLimit
+		limit, ok := f.integer("limit_microdollars")
+		if !ok || limit < 0 || strict {
+			break
+		}
+		windows, field := keyWindows(f, int(shards))
+		if field != "" {
+			break
+		}
+		k.Reason, k.Eligible, k.Tags, k.Shards = "", true, tags, int(shards)
+		k.Cap, k.Windows = &KeyCap{Limit: limit, Shards: int(shards)}, windows
 	default:
 		// spend_windows.key_window_limits: the configured windows, alert-only
 		// or not, read at their place in the fact order. They keep the key
 		// in the cohort (Windows): the edge policy's mode gates them at the
-		// end of Decide. A strict key stays out whatever its windows.
+		// end of Decide. A strict key with windows stays out; one with no
+		// limit at all (the lifetime limit is key_limit, above) is in the
+		// cohort as StrictLimitless, which the policy's
+		// fastpath_pilot_strict_keys gates (edge/decide.go).
 		windows, field := keyWindows(f, int(shards))
 		if field != "" {
 			return keyShape(field)
 		}
 		k.Windows = windows
-		if strict {
+		if strict && windows != nil {
 			k.Reason = ReasonKeyBudgetStrict
 			break
 		}
-		k.Eligible, k.Tags = true, tags
+		k.Eligible, k.Tags, k.StrictLimitless, k.Shards = true, tags, strict, int(shards)
 	}
 	return k
 }
@@ -309,19 +399,21 @@ const maxKeyUsageShards = 64
 // runs them): each is read here, or needs no reading, as each says. A field
 // the route starts to consult fails the vector test until it is listed.
 var consultedKeyFields = map[string]string{
+	"creator_user_id":            "CreatorUserID, used to derive the direct OpenAI pseudonym",
 	"app_id":                     "key_app",
 	"budget_alert_only":          "Windows.AlertOnly when a window is set (key_shape:budget_alert_only unless a JSON bool); not read otherwise",
-	"budget_strict":              "key_budget_strict",
+	"budget_strict":              "key_budget_strict with a window; StrictLimitless with no limit at all",
 	"disabled":                   "key_disabled",
 	"expires_at":                 "ExpiresAt, key_expired",
 	"federated_home":             "key_federated",
 	"hash":                       "Hash",
-	"include_byok_in_limit":      "not read: truthiness never raises, and only a BYOK request, never Go's, uses it",
+	"include_byok_in_limit":      "not read: truthiness never raises, and only a BYOK request, never Go's, uses it; the cap check reads the row's include_byok, as Python's reserve does",
 	"limit_daily_microdollars":   "Windows.Limits (key_shape:<field> unless a JSON integer in int64)",
-	"limit_microdollars":         "key_limit",
+	"limit_microdollars":         "key_limit; Cap.Limit when a JSON integer from 0 on a key that is not strict",
 	"limit_monthly_microdollars": "Windows.Limits (key_shape:<field> unless a JSON integer in int64)",
 	"limit_weekly_microdollars":  "Windows.Limits (key_shape:<field> unless a JSON integer in int64)",
 	"lookup_hash":                "LookupHash",
+	"python_admission_only":      "key_limit when true, with a cap or without (key_shape:python_admission_only unless a JSON bool)",
 	"scopes":                     "key_scope",
 	"tags":                       "Tags, key_tags",
 	"usage_shard_count":          "Windows.Shards (key_shape:usage_shard_count unless an integer 1 to 64)",
@@ -329,6 +421,8 @@ var consultedKeyFields = map[string]string{
 }
 
 var consultedWorkspaceFields = map[string]string{
+	"origin_policy":        "non-default or malformed: hand off to Python for candidate filtering",
+	"owner_user_id":        "OwnerUserID, the fallback when the key has no creator",
 	"billing_pause_causes": "PauseCauses, workspace_paused",
 	"billing_paused":       "PauseCauses (the legacy flag)",
 	"deleted":              "Deleted, workspace_unavailable",
@@ -426,8 +520,9 @@ func portable(s string) bool {
 
 // WorkspaceFacts is a key's workspace as the edge's cohort gate reads it.
 type WorkspaceFacts struct {
-	Eligible bool
-	Reason   string
+	OwnerUserID string
+	Eligible    bool
+	Reason      string
 	// Deleted is a workspace row marked deleted (Python reads it as none).
 	Deleted bool
 	// PauseCauses are the document's causes as Workspace.__post_init__
@@ -461,6 +556,9 @@ func ParseWorkspace(body string, found bool, keyWorkspace string) WorkspaceFacts
 		return workspaceShape("id_mismatch")
 	}
 	var w WorkspaceFacts
+	if w.OwnerUserID, ok = f.str("owner_user_id"); !ok {
+		return workspaceShape("owner_user_id")
+	}
 	if w.Deleted, ok = f.boolean("deleted"); !ok {
 		return workspaceShape("deleted")
 	}
@@ -482,6 +580,8 @@ func ParseWorkspace(body string, found bool, keyWorkspace string) WorkspaceFacts
 	slices.Sort(causes)
 	w.PauseCauses = slices.Compact(causes)
 	w.Federated = federated != ""
+	_, originSet := f["origin_policy"]
+	origin, validOrigin := f.str("origin_policy")
 	switch {
 	case w.Deleted:
 		w.Reason = ReasonWorkspaceGone
@@ -489,6 +589,8 @@ func ParseWorkspace(body string, found bool, keyWorkspace string) WorkspaceFacts
 		w.Reason = ReasonWorkspacePaused
 	case w.Federated:
 		w.Reason = ReasonWorkspaceFederal
+	case originSet && (!validOrigin || origin != "unrestricted"):
+		w.Reason = ReasonWorkspaceOrigin
 	default:
 		w.Eligible = true
 	}
@@ -511,13 +613,42 @@ type Facts struct {
 	// not ws's.
 	BYOKProviders        []string
 	BroadcastDestination bool
+	// StrictRow is a strict key's tr_key_limit shard 0 as Python's strict
+	// reserve reads it (store.StrictKeyLimit), read with the key and cached
+	// with it; its Read is false for a key whose body does not say
+	// budget_strict.
+	StrictRow store.StrictKeyLimit
 }
+
+// StrictRowReason is why a limitless strict key's counter row keeps it out
+// of the cohort, "" when Python's strict reserve would match the row: the
+// row was not read (StrictRowUnread), is missing (StrictRowMissing:
+// Python's KEY_MISSING, a 402), or mirrors a limit the cached body does not
+// carry (StrictRowLimited: Python reads the mirror, never the body).
+func (f Facts) StrictRowReason() string {
+	switch r := f.StrictRow; {
+	case !r.Read:
+		return StrictRowUnread
+	case !r.Row:
+		return StrictRowMissing
+	case !r.Limitless:
+		return StrictRowLimited
+	}
+	return ""
+}
+
+// The StrictRowReason values.
+const (
+	StrictRowUnread  = "unread"
+	StrictRowMissing = "missing"
+	StrictRowLimited = "limited"
+)
 
 // FromContext reads the facts of a key context.
 func FromContext(c store.KeyContext) Facts {
 	key := ParseKey(c.KeyBody)
 	out := Facts{Key: key, Workspace: ParseWorkspace(c.WorkspaceBody, c.WorkspaceFound, key.WorkspaceID),
-		BroadcastDestination: c.BroadcastDestination}
+		BroadcastDestination: c.BroadcastDestination, StrictRow: c.StrictLimit}
 	// The query joined the workspace and took the BYOK and broadcast ranges
 	// by Spanner's JSON_VALUE of the key's workspace_id; Go's reading of the
 	// body must be the same id (a repeated field could be read otherwise),

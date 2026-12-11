@@ -6,13 +6,16 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from scripts.check_price_coverage import (
     _DISCOVERABLE_MANIFEST_PROVIDERS,
     _GLM_DISCOVERABLE_PROVIDER_APIS,
     _OPTIONAL_STALE_MANIFEST_PROVIDER_SLUGS,
 )
+from tests import wif_tiers
 from tests.deploy_script_harness import SCRIPT_FIXTURES, DeployScriptHarness, summarise
+from trusted_router.config import Settings
 from trusted_router.enclave_regions import (
     ENCLAVE_REGIONS,
     ENCLAVE_REGIONS_WITHOUT_LOCAL_CONTROL_PLANE,
@@ -130,10 +133,35 @@ def test_legacy_combined_rollout_requires_and_emits_the_workflow_opt_in() -> Non
     assert "#712" in workflow
 
 
-def test_deploy_pins_thirty_cent_signup_credit_policy() -> None:
-    rollout = (ROOT / "scripts/deploy/rollout.sh").read_text()
+def test_deploys_take_the_signup_credit_and_fee_uplift_from_settings() -> None:
+    """The Settings defaults are the only copy of these money values. A deploy
+    that restated one could drift from the default every other cloud and
+    surface runs, so no deploy script or workflow may set either variable."""
+    money_defaults = (
+        "TR_SIGNUP_TRIAL_CREDIT_MICRODOLLARS",
+        "TR_STRIPE_PAYPAL_FEE_MULTIPLIER_BASIS_POINTS",
+    )
+    deploy_files = [
+        *sorted((ROOT / "scripts").rglob("*.sh")),
+        *sorted((ROOT / "scripts").rglob("*.py")),
+        *sorted((ROOT / ".github" / "workflows").glob("*.yml")),
+        *sorted((ROOT / "infra").rglob("*.tf")),
+    ]
+    for helper in ("rollout.sh", "cloud_rollout.py", "prepare_ecs_release.py"):
+        assert ROOT / "scripts" / "deploy" / helper in deploy_files, helper
+    overrides = [
+        f"{path.relative_to(ROOT)}: {name}"
+        for path in deploy_files
+        for name in money_defaults
+        if name in path.read_text(encoding="utf-8")
+    ]
+    assert overrides == [], "change the Settings default (config.py / money.py), not a deploy"
 
-    assert '"TR_SIGNUP_TRIAL_CREDIT_MICRODOLLARS=300000"' in rollout
+
+def test_signup_credit_default_is_a_non_negative_grant() -> None:
+    assert Settings.model_fields["signup_trial_credit_microdollars"].default >= 0
+    with pytest.raises(ValidationError, match="cannot be negative"):
+        Settings(_env_file=None, signup_trial_credit_microdollars=-1)  # type: ignore[call-arg]
 
 
 def test_deploy_renders_only_the_kept_spend_lease_settings() -> None:
@@ -171,6 +199,7 @@ def test_deploy_removes_only_explicitly_missing_optional_secrets() -> None:
         "REMOVE_SECRET_ENVS=(\n"
         '  "TR_GOOGLE_ADS_CONVERSION_FEED_PASSWORD"\n'
         '  "TR_OPS_CHAT_WEBHOOK_SECRET"\n'
+        '  "TR_LIGHTNING_FUNDING_TOKEN"\n'
         ")\n"
     ) in rollout
     assert "trustedrouter-google-ads-conversion-feed-password" not in rollout
@@ -183,33 +212,18 @@ def test_deploy_removes_only_explicitly_missing_optional_secrets() -> None:
     assert '"${REMOVE_SECRETS_ARGS[@]}"' in rollout
 
 
-def test_deploy_no_longer_wires_the_retired_ops_chat_support_fanout() -> None:
-    """The experiment ended: nothing provisions, grants or binds its secret,
-    and the next rollout drops the binding the deployed service still has."""
-    rollout = (ROOT / "scripts/deploy/rollout.sh").read_text()
-    secrets = (ROOT / "scripts/deploy/secrets.sh").read_text()
+def test_deploy_removes_retired_lightning_funding_without_rebinding_it() -> None:
+    rollout = (ROOT / "scripts/deploy/rollout.sh").read_text().replace("\\\n", "")
+    retired = "TR_LIGHTNING_FUNDING_TOKEN"
+    removal_block = rollout.split("REMOVE_SECRET_ENVS=(", 1)[1].split(")", 1)[0]
+    assert f'"{retired}"' in removal_block
 
-    for script in (rollout, secrets):
-        assert "TR_OPS_CHAT_WEBHOOK_URLS" not in script
-        assert "trustedrouter-ops-chat-webhook-secret" not in script
-        assert "OPS_SUPPORT_HOOK_SECRET" not in script
-        assert "a.uptimerouter.com" not in script
-        assert "b.trustedrouter.com" not in script
-        assert "c.allyrouter.com" not in script
-    assert "TR_OPS_CHAT_WEBHOOK_SECRET" not in secrets
-
-    # Plain values are replaced wholesale on every deploy, so leaving the
-    # variable out of ENV_VARS is what removes it from the service.
-    assert '--set-env-vars "${SET_ENV_VARS}|TR_SERVING_REGION=${target}"' in rollout
-    assert "--update-env-vars" not in rollout
-    # Secret bindings are updated in place and survive until named for
-    # removal: the retired list is the only mention left, and it is not
-    # also offered as a binding.
-    assert '--update-secrets "$UPDATE_SECRETS"' in rollout
-    assert rollout.count("TR_OPS_CHAT_WEBHOOK_SECRET") == 1
-    retired = rollout.split("REMOVE_SECRET_ENVS=(", 1)[1].split(")", 1)[0]
-    assert '"TR_OPS_CHAT_WEBHOOK_SECRET"' in retired
-    assert "add_secret_env_if_exists" not in retired
+    optional_calls = re.findall(r"^\s*add_secret_env_if_exists\s+([^\n]+)", rollout, re.M)
+    secret_arrays = re.findall(r"^\s*SECRET_ENVS\+?=\((.*?)\)", rollout, re.M | re.S)
+    assert optional_calls
+    assert secret_arrays
+    assert all(retired not in call for call in optional_calls)
+    assert all(retired not in array for array in secret_arrays)
 
 
 def test_deploy_keeps_retired_user_models_disabled() -> None:
@@ -321,7 +335,7 @@ def test_all_attested_control_plane_regions_remain_warm() -> None:
         assert region in {*attested, billing_failover}, (
             f"{region} has a min-instances entry but serves neither an enclave nor billing failover"
         )
-    assert 'TR_CLOUD_RUN_CONCURRENCY="${TR_CLOUD_RUN_CONCURRENCY:-8}"' in library
+    assert 'TR_CLOUD_RUN_CONCURRENCY="${TR_CLOUD_RUN_CONCURRENCY:-16}"' in library
     assert 'TR_SPANNER_POOL_SIZE="${TR_SPANNER_POOL_SIZE:-8}"' in library
     assert '--concurrency "$TR_CLOUD_RUN_CONCURRENCY"' in rollout
     assert '--min "$min_instances"' in rollout
@@ -434,15 +448,6 @@ def test_deploy_wires_athena_worker_prompt_secret() -> None:
     ) in rollout
 
 
-def test_hourly_kimi_discovery_has_narrow_secret_access_wiring() -> None:
-    secrets = (ROOT / "scripts/deploy/secrets.sh").read_text()
-    workflow = (ROOT / ".github/workflows/refresh-prices.yml").read_text()
-
-    assert 'grant_tr_deploy_secret_access "trustedrouter-kimi-api-key"' in secrets
-    assert "KIMI_API_KEY:trustedrouter-kimi-api-key" in workflow
-    assert "no project-wide Secret" in workflow
-
-
 def test_hourly_cloudflare_discovery_uses_funded_account() -> None:
     workflow = (ROOT / ".github/workflows/refresh-prices.yml").read_text()
 
@@ -452,7 +457,7 @@ def test_hourly_cloudflare_discovery_uses_funded_account() -> None:
 
 
 def test_every_authenticated_discovery_feed_is_wired_to_narrow_secret_access() -> None:
-    secrets = (ROOT / "scripts/deploy/secrets.sh").read_text(encoding="utf-8")
+    price_reader_grants = wif_tiers.string_lists(ROOT / "infra/ci_identities.tf")["ci_prices_secret_ids"]
     workflow = (ROOT / ".github/workflows/refresh-prices.yml").read_text(
         encoding="utf-8"
     )
@@ -482,9 +487,8 @@ def test_every_authenticated_discovery_feed_is_wired_to_narrow_secret_access() -
             "workflow loads none of them"
         )
         secret_name = workflow_pairs[wired_env]
-        assert f'grant_tr_deploy_secret_access "{secret_name}"' in secrets, (
-            f"{provider} discovery loads {secret_name}, but secrets.sh does not "
-            "grant the refresh service account narrow access"
+        assert secret_name in price_reader_grants, (
+            f"{provider} discovery loads {secret_name}, but tr-ci-prices lacks its per-secret grant"
         )
 
 

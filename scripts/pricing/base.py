@@ -39,6 +39,8 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 import httpx
 from bs4 import BeautifulSoup
 
+from scripts.pricing.catalog_pages import collect_catalog, collect_text_pages
+from scripts.pricing.tinfoil_audio import VOXTRAL_HOLD
 from trusted_router.pricing import provider_manifest_price_profile_is_valid
 from trusted_router.provider_contracts import BASETEN_SYSTEMONE_HOLD_REASON
 
@@ -267,6 +269,8 @@ class ProviderPricingResult:
     # When set, only these chat model IDs enter the shared token-price index;
     # all prices remain available to the provider manifest writer.
     price_index_model_ids: frozenset[str] | None = None
+    # Per-model manifest holds also appear in the held-price alert section.
+    price_holds: dict[str, str] = field(default_factory=dict)
 
 
 def read_stale_provider_manifest(
@@ -643,9 +647,12 @@ def fetch_html(
             sensitive_request=sensitive_request,
             allow_redirects=True,
         )
-        if response.status_code not in accepted_status_codes:
-            response.raise_for_status()
-        return response.text
+        if response.status_code in accepted_status_codes:
+            return response.text
+        response.raise_for_status()
+        return collect_text_pages(url, response, lambda target: _get_with_safe_redirects(
+            client, target, headers, sensitive_request=sensitive_request, allow_redirects=False,
+        ))
 
 
 def normalize_parser_input(source: str, *, include_raw_html: bool = True) -> str:
@@ -705,6 +712,7 @@ def fetch_json(
     *,
     extra_headers: dict[str, str] | None = None,
     follow_redirects: bool | None = None,
+    _catalog: bool = False,
 ) -> Any:
     """Fetch a provider JSON API (e.g., Together's /v1/models). The
     only providers that bypass the parser tier are those with a real
@@ -725,7 +733,21 @@ def fetch_json(
             allow_redirects=allow_redirects,
         )
         response.raise_for_status()
+        if _catalog:
+            def next_response(target: str) -> httpx.Response:
+                return _get_with_safe_redirects(
+                    client, target, headers, sensitive_request=sensitive_request, allow_redirects=False,
+                )
+
+            return collect_catalog(url, response, next_response)[0]
         return response.json()
+
+
+def fetch_catalog_json(
+    url: str, *, extra_headers: dict[str, str] | None = None, follow_redirects: bool | None = None,
+) -> Any:
+    """Read the full model inventory; signed documents and other JSON use fetch_json instead."""
+    return fetch_json(url, extra_headers=extra_headers, follow_redirects=follow_redirects, _catalog=True)
 
 
 # ----------------------------------------------------------------------
@@ -845,6 +867,7 @@ def reconcile_manifest_tombstones(
     fresh = source == "api"
     discovery_managed_reasons = {
         "account-unfunded",
+        "awaiting-canary",
         "awaiting-price",
         "delisted-upstream",
         "price-unavailable",
@@ -855,6 +878,8 @@ def reconcile_manifest_tombstones(
         # Vertex rechecks adapter support, complete pricing/limits and a live
         # canary before recovering this machine-created classification.
         "unsupported-vertex-api",
+        # Tinfoil checks the complete Voxtral contract again on every fetch.
+        VOXTRAL_HOLD,
         # Code-owned, not an operator decision: provider_contracts decides
         # which Baseten System One IDs are reviewed, and the Baseten writer
         # reapplies this hold to every unreviewed ID at the final manifest
@@ -965,6 +990,7 @@ def reconcile_manifest_tombstones(
         classified_hold = row.get("routable") is False and reason in {
             "provider-canary-failed", "vertex-metadata-unavailable",
             "vertex-price-context-incomplete", "unsupported-vertex-api",
+            VOXTRAL_HOLD,
         }
         if model_id not in priced_ids and not operator_hold and not classified_hold:
             row["routable"] = False

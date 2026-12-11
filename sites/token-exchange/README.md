@@ -153,6 +153,35 @@ the collector and the separately dispatched marketing-worker/source-filter
 update in `.github/workflows/deploy-growth-sync.yml`. Local preview success
 does not verify an authenticated confidential inference request or its attestation.
 
+### Pool (`/pool`)
+
+`https://nytex.com/pool` is Pool's market page; `https://trustedrouter.com/docs/pool`
+stays the API reference and links to it. The page is `nyte_v2.PAGES["pool"]` (Market
+menu), body `nyte-v2/pool-v3.html`, laid out by the Confidential API sheet `api-v3.css`
+(`V3_SHEETS`). It exists only in brand v3 (`V3_ONLY_PAGES`): listing it in
+`old_brand_pages` leaves it on v3. `test_brand_v3.py` checks the figures it states
+against the API reference and runs its Python example's payload through the
+documented field rules; change the page whenever the reference changes.
+
+A Pool-only release uploads `pool` and `pool.html` (content type `text/html`),
+`assets/nyte-v2/pool-prices.js` and `assets/nyte-v2/pool-prices.css`,
+`assets/nyte-v2/brand-v3.css`, `assets/nyte-v2/api-v3.css` and
+`new-york/sitemap.xml`, after checking that the live copies of the sheets match
+main's. The other pages show Pool in their menus from the next full release.
+
+Publish the price panel only after the control plane's anonymous
+`https://trustedrouter.com/v1/pool/prices?book=advanced` returns a fresh UTC
+window and allows a credential-free cross-origin GET. The tape needs the
+`auction_events_minute_tape` partial index in the Pool exchange schema; on
+an existing live book use the reviewed Pool schema job image with the one-time
+args override `-m,trusted_router.token_auction.schema_cli,--minute-tape-index-only`.
+Require a successful execution and `auction_schema.minute_tape_index_ready`.
+This builds the index concurrently; it never applies the full schema or seeds grades. Do not block ledger
+writes for a marketing release. Without a valid index the endpoint returns
+503 rather than scanning the audit log. An empty tape is not evidence of a
+discount. Only newly observed scheduled rounds can change the displayed rates;
+do not place an order to manufacture a price.
+
 ### Trusted Cowork and shared navigation
 
 `/trusted-cowork` and `/trusted-cowork.html` use the shared NYTE shell and
@@ -186,8 +215,9 @@ The separate card panel below uses the authoritative discounted quote and fixed
 
 The call wizard never submits contact fields to TrustedRouter or writes request data to browser storage. Card checkout submits only grade, lots and explicit terms acceptance.
 Only step, unit, grade and the allowlisted facility ID are written to page history. Contact details and the
-request summary go directly to Calendly's iframe/link prefill, without its widget
-script. Without JavaScript, the offer, editable model/provider text fields and
+request summary go directly to Calendly only when the visitor continues to scheduling;
+opening or reloading a step URL does not load the iframe. The embed uses Calendly's
+default cookie banner settings and no widget script. Without JavaScript, the offer, editable model/provider text fields and
 direct booking link remain available; the start month is optional. With JavaScript,
 it defaults to next month in local time and remains editable. At 1000 px and below, CSS
 places the wizard before the brand panel; the DOM retains the introduction and
@@ -701,6 +731,23 @@ references via the build step; invalidate the CDN only if an urgent correction
 requires it.
 
 ## Rollback and Content Rules
+
+For New York's branded 404, publish the built `assets/nyte-v2/not-found.css`
+first with the normal asset cache policy, then publish the built `404.html`
+as **`new-york/404.html`** with `Content-Type: text/html; charset=utf-8` and
+**`Cache-Control: private,no-store,max-age=0`**. The two markets share a CDN
+backend: a cacheable error body served on a missing New York URL can otherwise
+be served on the same path on the global host. Use the generation preconditions
+above. Do not publish either root `404` alias or
+set an error document on the shared bucket. The Terraform rule belongs only
+to the serving New York matcher. Include `[nyte-404-only]` in the squash
+merge title for a 404 routing release: the apply workflow rejects any other
+resource write or URL map change in its saved plan. Verify shallow and nested
+missing paths with GET (status 404, branded HTML, noindex), known paths with
+200, and an unchanged missing response on the global market. For the cache
+check, GET one fresh identical missing path on New York, global, then New York;
+use a second fresh path in reverse order. All six responses must be 404, with
+the branded, non-cacheable HTML only on New York.
 
 Rebuild a prior reviewed revision and sync its assets for content rollback.
 For routing rollback, remove only `exchange-*` matchers/host rules from a fresh

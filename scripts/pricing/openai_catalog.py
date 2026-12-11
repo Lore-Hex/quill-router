@@ -69,12 +69,17 @@ def discover_openai_chat_catalog(
     explicit_map: dict[str, str],
     upstream_id_map: dict[str, str],
     include: Callable[[dict[str, Any]], bool] | None = None,
+    price_of: Callable[[dict[str, Any]], ModelPrice | None] | None = None,
 ) -> tuple[dict[str, ModelPrice], dict[str, dict[str, Any]]]:
     """Normalize text-chat rows while preserving exact upstream IDs.
 
     All-zero prices remain in ``discovered`` so manifest writers can disable
     an existing route immediately, but never enter ``prices`` as billable.
+    ``price_of`` lets a provider whose feed carries more than the flat
+    OpenAI-style rates (for example context tiers) parse its own rows; the
+    default is ``openai_model_price``.
     """
+    price_of = price_of or openai_model_price
 
     prices: dict[str, ModelPrice] = {}
     discovered: dict[str, dict[str, Any]] = {}
@@ -89,7 +94,7 @@ def discover_openai_chat_catalog(
         model_id = mapped_or_canonical_model_id(native_id, explicit_map)
         if model_id is None:
             continue
-        price = openai_model_price(source)
+        price = price_of(source)
         if price is None:
             continue
 
@@ -187,6 +192,10 @@ def discover_available_priced_chat_catalog(
     return discovered
 
 
+class ProviderCanaryRateLimited(Exception):
+    """The endpoint returned HTTP 429. Do not keep probing the account this run."""
+
+
 def probe_openai_chat(
     *,
     base_url: str,
@@ -195,6 +204,9 @@ def probe_openai_chat(
     extra_headers: dict[str, str] | None = None,
     expected_content: str | None = None,
     require_message: bool = False,
+    require_model_match: bool = False,
+    stop_on_rate_limit: bool = False,
+    require_visible_content: bool = False,
     require_usage: bool = False,
     max_tokens: int = 4,
     max_tokens_field: str = "max_tokens",
@@ -232,15 +244,20 @@ def probe_openai_chat(
         )
     except httpx.HTTPError:
         return False
+    if stop_on_rate_limit and response.status_code == 429:
+        raise ProviderCanaryRateLimited()
     if response.status_code != 200:
         return False
-    if expected_content is None and not require_message and not require_usage:
+    if not any((expected_content is not None, require_message, require_usage,
+                require_model_match, require_visible_content)):
         return True
     try:
         payload = response.json()
     except (TypeError, ValueError):
         return False
     if not isinstance(payload, dict):
+        return False
+    if require_model_match and payload.get("model") != model:
         return False
     if require_usage:
         usage = payload.get("usage")
@@ -251,7 +268,7 @@ def probe_openai_chat(
             return False
         if counts[0] <= 0 or counts[1] <= 0 or counts[2] != counts[0] + counts[1]:
             return False
-        if expected_content is None and not require_message:
+        if expected_content is None and not require_message and not require_visible_content:
             return True
     choices = payload.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
@@ -262,6 +279,8 @@ def probe_openai_chat(
     content = message.get("content")
     if expected_content is not None:
         return isinstance(content, str) and content.strip() == expected_content
+    if require_visible_content:
+        return isinstance(content, str) and bool(content.strip())
     for field in ("content", "reasoning_content", "reasoning"):
         value = message.get(field)
         if isinstance(value, str) and value.strip():

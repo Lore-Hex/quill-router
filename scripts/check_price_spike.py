@@ -14,9 +14,19 @@ no continuing provider endpoint changed price.
 
 Fails (exit 1) when the same stable provider endpoint:
   * increases prompt OR completion cost by ≥ 2×; OR
+  * cuts prompt OR completion cost by ≥ 100×, including to 0 (a misread
+    unit: per-1K or per-token prices read as per-1M); OR
   * changes both prompt and completion to literal 0.
 
-Removed models are noted in --summary output but do not fail.
+A verified real change of either size is approved per route, dimension and
+exact old and new value in APPROVED_ENDPOINT_PRICE_TRANSITIONS. Both prices
+going to 0 is not approvable that way; it always fails.
+
+Removed models are noted in --summary output. Individual removals do not
+fail, but losing more than MAX_REMOVED_MODEL_FRACTION of the catalog's models
+in one refresh does: that is an upstream outage, not retirements. On
+2026-11-19 OpenRouter's /endpoints API 404'd and a refresh dropped 95 of 174
+models; only exact-SHA CI stopped it.
 
 Usage:
     python scripts/check_price_spike.py BEFORE.json AFTER.json
@@ -29,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from decimal import Decimal
 from pathlib import Path
@@ -36,12 +47,93 @@ from pathlib import Path
 from trusted_router.pricing_approvals import approved_dated_price_transition
 
 DEFAULT_SPIKE_RATIO = 2.0  # 100% increase = ≥2× the previous value
+# ≥100× cheaper fails. A misread unit is 1,000× (per 1K read as per 1M) or
+# 1,000,000× (per token). Across all 213 published refreshes from 2026-08-21 to
+# 2026-11-19, the largest real cut on a continuing route was ÷15 (a cached-input
+# rate), and only six were ÷10 or more, so ÷100 leaves real cuts alone.
+DEFAULT_DROP_RATIO = 100.0
+MAX_REMOVED_MODEL_FRACTION = 0.2
+MIN_REMOVED_MODELS_FOR_MASS_REMOVAL = 10
 
 # Exact, provider-endpoint-scoped transitions confirmed against an upstream
 # source. These approvals do not weaken the general spike gate: a different
 # route, dimension, old value, or new value still fails closed.
 APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
     {
+        # 2026-12-09: api.deepinfra.com/models/list and
+        # deepinfra.com/inclusionAI/LingSante-3.1-air-VL agree: $0.12 input,
+        # $0.36 output, $0.024 cached per million. Only the manifest has cache.
+        ("inclusionai/lingsante-3.1-air-vl [deepinfra:deepinfra/fp4:inclusionAI/LingSante-3.1-air-VL]",
+         "prompt", Decimal("6E-8"), Decimal("1.2E-7")),
+        ("inclusionai/lingsante-3.1-air-vl [deepinfra:deepinfra/fp4:inclusionAI/LingSante-3.1-air-VL]",
+         "completion", Decimal("1.8E-7"), Decimal("3.6E-7")),
+        ("inclusionai/lingsante-3.1-air-vl [deepinfra:deepinfra:inclusionAI/LingSante-3.1-air-VL]",
+         "prompt", Decimal("6E-8"), Decimal("1.2E-7")),
+        ("inclusionai/lingsante-3.1-air-vl [deepinfra:deepinfra:inclusionAI/LingSante-3.1-air-VL]",
+         "completion", Decimal("1.8E-7"), Decimal("3.6E-7")),
+        ("inclusionai/lingsante-3.1-air-vl [deepinfra:deepinfra:inclusionAI/LingSante-3.1-air-VL] cached-input",
+         "prompt", Decimal("1.2E-8"), Decimal("2.4E-8")),
+        # 2026-12-05: Novita's /openai/v1/models agrees with novita.ai/pricing
+        # on HY4 Flash ($0.07 input / $0.281 output / $0.003 cached per M).
+        ("tencent/hy4-flash [novita:novita:tencent/hy4-flash]",
+         "prompt", Decimal("3.5E-8"), Decimal("7E-8")),
+        ("tencent/hy4-flash [novita:novita:tencent/hy4-flash]",
+         "completion", Decimal("1.405E-7"), Decimal("2.81E-7")),
+        ("tencent/hy4-flash [novita:novita:tencent/hy4-flash] cached-input",
+         "prompt", Decimal("1.5E-9"), Decimal("3E-9")),
+        # Makora's authenticated inference.makora.com/v1/models: only the
+        # MiMo V2.6 Flash RL cache-read price crossed the threshold ($0.008/M).
+        ("xiaomi/mimo-v2.6-flash-rl [makora:makora:XiaomiMiMo/MiMo-V2.6-Flash-RL] cached-input",
+         "prompt", Decimal("4E-9"), Decimal("8E-9")),
+        # 2026-12-06: Makora /v1/models confirms Qwen4-35B-A3B cache reads
+        # at $0.006/M (was $0.003/M); ordinary input and output did not change.
+        ("qwen/qwen4-35b-a3b [makora:makora:Qwen/Qwen4-35B-A3B] cached-input",
+         "prompt", Decimal("3E-9"), Decimal("6E-9")),
+        # Zro's public price table https://zro.moonmath.ai/docs/models and
+        # https://zro.moonmath.ai/docs/models/abyss1, verified 2026-11-16:
+        # Abyss 1 (the uncensored DeepSeek V4.1 Flash) is now billed at V4.1
+        # Flash's $0.30 input / $1.10 output / $0.01 cache read per M, double
+        # its $0.15 / $0.55 / $0.005 launch rates. Exactly 2x on every axis.
+        (
+            "zro/abyss1 [zro:zro:abyss1]",
+            "prompt", Decimal("0.00000015"), Decimal("0.0000003"),
+        ),
+        (
+            "zro/abyss1 [zro:zro:abyss1]",
+            "completion", Decimal("0.00000055"), Decimal("0.0000011"),
+        ),
+        (
+            "zro/abyss1 [zro:zro:abyss1] cached-input",
+            "prompt", Decimal("0.000000005"), Decimal("0.00000001"),
+        ),
+        # IO's GET https://api.intelligence.io.solutions/api/v1/models, the
+        # tariff source named by https://io.net/docs/guides/payment/io-intelligence-payments,
+        # verified 2026-11-16 22:51Z and 23:03Z: DeepSeek-V4.1-Flash is
+        # input=8.202e-7, output=3.3534e-6, cache_read=4.101e-7 USD/token, up
+        # from 3.6e-7 / 1.44e-6 / 1.8e-7 (x2.28 / x2.33 / x2.28). IO reprices
+        # often, so these are the exact observed values; the other 41 rows were
+        # unchanged or moved under 2x. The snapshot uses the lowercase native ID.
+        (
+            "deepseek/deepseek-v4.1-flash [io-net:io-net:deepseek/deepseek-v4.1-flash]",
+            "prompt", Decimal("0.00000036"), Decimal("0.0000008202"),
+        ),
+        (
+            "deepseek/deepseek-v4.1-flash [io-net:io-net:deepseek/deepseek-v4.1-flash]",
+            "completion", Decimal("0.00000144"), Decimal("0.0000033534"),
+        ),
+        (
+            "deepseek/deepseek-v4.1-flash [io-net:io-net:deepseek-ai/DeepSeek-V4.1-Flash]",
+            "prompt", Decimal("0.00000036"), Decimal("0.0000008202"),
+        ),
+        (
+            "deepseek/deepseek-v4.1-flash [io-net:io-net:deepseek-ai/DeepSeek-V4.1-Flash]",
+            "completion", Decimal("0.00000144"), Decimal("0.0000033534"),
+        ),
+        (
+            "deepseek/deepseek-v4.1-flash "
+            "[io-net:io-net:deepseek-ai/DeepSeek-V4.1-Flash] cached-input",
+            "prompt", Decimal("0.00000018"), Decimal("0.0000004101"),
+        ),
         # Regolo's public price list https://regolo.ai/pricing, verified
         # 2026-11-14: apertus-70b is EUR 1.00 input / EUR 3.40 output per M
         # (was EUR 0.40 / EUR 2.10). Only input reaches the 2x gate. The
@@ -117,7 +209,28 @@ APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
             Decimal("0.00000027"),
             Decimal("0.0000027"),
         ),
+        # TokenHub DescribeModelList and the Singapore console agree (2026-12-02):
+        # $0.10/M cache read; the public table still shows $0.05/M.
+        (
+            "stepfun/step-5-preview [tencent:tencent:step-5-preview] cached-input",
+            "prompt", Decimal("0.00000005"), Decimal("0.00000010"),
+        ),
         # Featherless's authenticated GET https://api.featherless.ai/v1/models,
+        # 2026-12-05 authenticated per-model details: these six continuing
+        # input/output rates were individually approved. No cache or tier change.
+        ("deepseek/deepseek-v3.2 [featherless:featherless:deepseek-ai/DeepSeek-V3.2]",
+         "prompt", Decimal("2.64e-7"), Decimal("9e-7")),
+        ("deepseek/deepseek-v3.2 [featherless:featherless:deepseek-ai/DeepSeek-V3.2]",
+         "completion", Decimal("4.1e-7"), Decimal("1.6e-6")),
+        ("xiaomi/mimo-v2.6-flash-mopd [featherless:featherless:XiaomiMiMo/MiMo-V2.6-Flash-MOPD]",
+         "prompt", Decimal("1.5e-7"), Decimal("5e-7")),
+        ("xiaomi/mimo-v2.6-flash-mopd [featherless:featherless:XiaomiMiMo/MiMo-V2.6-Flash-MOPD]",
+         "completion", Decimal("4.2e-7"), Decimal("1e-6")),
+        ("xiaomi/mimo-v2.6-flash-rl [featherless:featherless:XiaomiMiMo/MiMo-V2.6-Flash-RL]",
+         "prompt", Decimal("1.078e-7"), Decimal("2.5e-7")),
+        ("xiaomi/mimo-v2.6-flash-rl [featherless:featherless:XiaomiMiMo/MiMo-V2.6-Flash-RL]",
+         "completion", Decimal("2.8e-7"), Decimal("8e-7")),
+        # Prior, independently verified exception:
         # verified 2026-10-11: XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B reports
         # prompt=0.0000004312 and completion=0.00000112 USD/token (4x), with
         # model_class=qwen3_5-9b. Its docs describe niche-model multipliers:
@@ -498,6 +611,17 @@ APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
             Decimal("0.00000003"),
             Decimal("0.000000075"),
         ),
+        # Verified 2026-11-24 against https://www.siliconflow.com/models and
+        # https://www.siliconflow.com/pricing: Kimi-K2.5 is $0.50 input /
+        # $0.15 cached input / $2.50 output per M, up from 0.45 / 0.07 / 2.25.
+        # Only cached input reaches the 2x gate (x2.14). This hold kept every
+        # SiliconFlow row, including newly priced ones, at its committed state.
+        (
+            "moonshotai/kimi-k2.5 [siliconflow:siliconflow:moonshotai/Kimi-K2.5] cached-input",
+            "prompt",
+            Decimal("0.00000007"),
+            Decimal("0.00000015"),
+        ),
         # Verified 2026-09-22 against https://www.siliconflow.com/pricing:
         # Gemma 4 31B realtime USD/M = 0.75 input / 0.25 cached / 1.00 output.
         # Approve only the observed old-to-new endpoint rates, not future jumps.
@@ -524,6 +648,20 @@ APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
             "completion",
             Decimal("0.0000004"),
             Decimal("0.000001"),
+        ),
+        # Inceptron's authenticated /v1/models on 2026-11-20, USD per input token.
+        (
+            "deepseek/deepseek-v4-flash-0731 "
+            "[inceptron:inceptron:deepseek-ai/DeepSeek-V4-Flash-0731]",
+            "prompt",
+            Decimal("6.2E-8"),
+            Decimal("1.3E-7"),
+        ),
+        (
+            "z-ai/glm-5.3 [inceptron:inceptron:zai-org/GLM-5.3]",
+            "prompt",
+            Decimal("2.445E-7"),
+            Decimal("1.05E-6"),
         ),
         # Verified in Inceptron's authenticated catalog on 2026-09-22:
         # https://api.inceptron.io/v1/models, pricing.input_cache_reads=4E-8
@@ -674,6 +812,128 @@ APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
             "prompt",
             Decimal("0.00000003"),
             Decimal("0.00000017"),
+        ),
+        # Routes held by the hourly refresh on 2026-11-19 (run 44627483513).
+        # Values are the run's exact before/after strings in USD/token.
+        #
+        # Atlas Cloud's public price list
+        # https://www.atlascloud.ai/pricing/models?q=gpt-6-sol-codex and model
+        # page https://www.atlascloud.ai/models/openai/gpt-6-sol-codex,
+        # verified 2026-11-19: GPT 6 Sol Codex input $2, output $10 and cache
+        # read $0.2 per 1M tokens (below 272K billable input tokens).
+        (
+            "openai/gpt-6-sol-codex [atlas-cloud:atlas-cloud:openai/gpt-6-sol-codex]",
+            "prompt", Decimal("1E-7"), Decimal("0.000002"),
+        ),
+        (
+            "openai/gpt-6-sol-codex [atlas-cloud:atlas-cloud:openai/gpt-6-sol-codex]",
+            "completion", Decimal("5E-7"), Decimal("0.00001"),
+        ),
+        (
+            "openai/gpt-6-sol-codex "
+            "[atlas-cloud:atlas-cloud:openai/gpt-6-sol-codex] cached-input",
+            "prompt", Decimal("1E-8"), Decimal("2E-7"),
+        ),
+        # GMI's public billing API
+        # https://console.gmicloud.ai/api/v1/billing/model_prices, verified
+        # 2026-11-19: google/gemini-4-argon (effectiveAt 2026-11-11T02:11Z)
+        # lists originInputPrice=4000000, originOutputPrice=20000000 and
+        # originCacheReadPrice=200000 microdollars per 1M tokens, with a 50%
+        # promotion (2000000 / 10000000 / 100000). gmi.py publishes the greater
+        # of the promotional and origin list prices (#699). The snapshot and
+        # manifest print the same route text, so one entry covers both.
+        (
+            "google/gemini-4-argon [gmi:gmi:google/gemini-4-argon]",
+            "prompt", Decimal("0.000002"), Decimal("0.000004"),
+        ),
+        (
+            "google/gemini-4-argon [gmi:gmi:google/gemini-4-argon]",
+            "completion", Decimal("0.00001"), Decimal("0.00002"),
+        ),
+        (
+            "google/gemini-4-argon [gmi:gmi:google/gemini-4-argon] cached-input",
+            "prompt", Decimal("1E-7"), Decimal("2E-7"),
+        ),
+        # NextBit's public model table https://www.nextbit256.com/modelos and
+        # unauthenticated GET https://api.nextbit256.com/v1/models and
+        # https://eu.api.nextbit256.com/v1/models, verified 2026-11-19:
+        # Gemma 3 12B (gemma3:12b-it) is $0.350 input / $0.450 output per M
+        # ("Precios en dólares (USD)"), present on the EU endpoint. Cache read
+        # $0.050 is unchanged. The EU snapshot uses the canonical model ID.
+        (
+            "google/gemma-3-12b-it [nextbit:nextbit:gemma3:12b-it]",
+            "prompt", Decimal("7.5E-8"), Decimal("3.5E-7"),
+        ),
+        (
+            "google/gemma-3-12b-it [nextbit:nextbit:gemma3:12b-it]",
+            "completion", Decimal("1.5E-7"), Decimal("4.5E-7"),
+        ),
+        (
+            "google/gemma-3-12b-it [nextbit-eu:nextbit-eu:google/gemma-3-12b-it]",
+            "prompt", Decimal("7.5E-8"), Decimal("3.5E-7"),
+        ),
+        (
+            "google/gemma-3-12b-it [nextbit-eu:nextbit-eu:google/gemma-3-12b-it]",
+            "completion", Decimal("1.5E-7"), Decimal("4.5E-7"),
+        ),
+        (
+            "google/gemma-3-12b-it [nextbit-eu:nextbit-eu:gemma3:12b-it]",
+            "prompt", Decimal("7.5E-8"), Decimal("3.5E-7"),
+        ),
+        (
+            "google/gemma-3-12b-it [nextbit-eu:nextbit-eu:gemma3:12b-it]",
+            "completion", Decimal("1.5E-7"), Decimal("4.5E-7"),
+        ),
+        # Wafer's unauthenticated GET https://pass.wafer.ai/v1/models, verified
+        # 2026-11-19: cache_read_microcents_per_million is 1200000 for
+        # DeepSeek-V4.1-Flash and 800000 for DeepSeek-V4.1-Flash-1017
+        # ($0.012 and $0.008 per M). Input and output did not move.
+        (
+            "deepseek/deepseek-v4.1-flash [wafer:wafer:DeepSeek-V4.1-Flash] cached-input",
+            "prompt", Decimal("6E-9"), Decimal("1.2E-8"),
+        ),
+        (
+            "deepseek/deepseek-v4.1-flash-1017 "
+            "[wafer:wafer:DeepSeek-V4.1-Flash-1017] cached-input",
+            "prompt", Decimal("3E-9"), Decimal("8E-9"),
+        ),
+        # Makora's authenticated GET https://inference.makora.com/v1/models,
+        # the account's billable prices, as read by the 2026-11-28 01:12Z
+        # refresh, and OpenRouter's public listing of Makora's endpoints
+        # (GET https://openrouter.ai/api/v1/models/<model>/endpoints, provider
+        # "Makora"), verified 2026-11-28 03:40Z. The two agree on every value:
+        # Kimi K3 is $1.00 input and $0.50 cache read per M (was $0.36 and
+        # $0.16); GLM 5.3 is $1.50 input and $0.26 cache read (was $0.18 and
+        # $0.125); Gemma 4 26B A4B output is $0.28 (was $0.10). Makora's other
+        # prices moved under 2x. Until these were approved the refresh kept
+        # Makora's 2026-11-05 manifest, which also kept its new models out.
+        (
+            "moonshotai/kimi-k3 [makora:makora:moonshotai/kimi-k3]",
+            "prompt", Decimal("3.6E-7"), Decimal("0.000001"),
+        ),
+        (
+            "moonshotai/kimi-k3 [makora:makora:moonshotai/Kimi-K3]",
+            "prompt", Decimal("3.6E-7"), Decimal("0.000001"),
+        ),
+        (
+            "moonshotai/kimi-k3 [makora:makora:moonshotai/Kimi-K3] cached-input",
+            "prompt", Decimal("1.6E-7"), Decimal("5E-7"),
+        ),
+        (
+            "z-ai/glm-5.3 [makora:makora:z-ai/glm-5.3]",
+            "prompt", Decimal("1.8E-7"), Decimal("0.0000015"),
+        ),
+        (
+            "z-ai/glm-5.3 [makora:makora:zai-org/GLM-5.3]",
+            "prompt", Decimal("1.8E-7"), Decimal("0.0000015"),
+        ),
+        (
+            "z-ai/glm-5.3 [makora:makora:zai-org/GLM-5.3] cached-input",
+            "prompt", Decimal("1.25E-7"), Decimal("2.6E-7"),
+        ),
+        (
+            "google/gemma-4-26b-a4b-it [makora:makora:google/gemma-4-26B-A4B]",
+            "completion", Decimal("1E-7"), Decimal("2.8E-7"),
         ),
     }
 )
@@ -867,13 +1127,18 @@ def _load_provider_manifests(directory: Path) -> dict[str, dict[str, str]]:
         provider = raw.get("provider")
         if not isinstance(provider, str) or not provider:
             raise ValueError(f"provider manifest has no provider slug: {path}")
-        if provider != path.stem:
+        toolcall_feed = path.name == "scaledown_toolcall.json"
+        if provider != ("scaledown" if toolcall_feed else path.stem):
             raise ValueError(
                 f"provider manifest slug {provider!r} does not match {path.name}"
             )
         rows = raw.get("models")
         if not isinstance(rows, list):
             raise ValueError(f"provider manifest has no models list: {path}")
+        if toolcall_feed and not (len(rows) == 1 and isinstance(rows[0], dict)
+                                  and rows[0].get("id") == "scaledown/toolcall"
+                                  and rows[0].get("upstream_id") == "toolcall"):
+            raise ValueError(f"{path}: expected exactly the native ScaleDown Toolcall row")
 
         scale = _manifest_scale(raw, path)
 
@@ -935,6 +1200,7 @@ def check(
     before: dict[str, dict[str, str]],
     after: dict[str, dict[str, str]],
     spike_ratio: float = DEFAULT_SPIKE_RATIO,
+    drop_ratio: float = DEFAULT_DROP_RATIO,
 ) -> tuple[list[str], list[str], list[str]]:
     """Return (failures, changes, removed).
 
@@ -946,6 +1212,7 @@ def check(
     changes: list[str] = []
     removed: list[str] = []
     spike = Decimal(str(spike_ratio))
+    drop = Decimal(str(drop_ratio))
 
     for model_id, prev in before.items():
         if model_id not in after:
@@ -980,8 +1247,31 @@ def check(
                     f"{model_id} {dim}: {prv} → {curv} (×{ratio:.2f} ≥ ×{spike})"
                 )
 
+        both_zeroed = prev_p > 0 and prev_c > 0 and cur_p == 0 and cur_c == 0
+
+        # A ≥100× drop on either dimension, including to 0: the signature of a
+        # misread unit (a per-1K or per-token price read as per-1M is 1,000× or
+        # 1,000,000× too low), which would under-bill silently. A real cut that
+        # large is approved the same way as a spike.
+        for dim, prv, curv in (
+            ("prompt", prev_p, cur_p),
+            ("completion", prev_c, cur_c),
+        ):
+            if prv > 0 and curv * drop <= prv and not both_zeroed:
+                if (
+                    model_id,
+                    dim,
+                    prv,
+                    curv,
+                ) in APPROVED_ENDPOINT_PRICE_TRANSITIONS or approved_pair:
+                    continue
+                size = f"÷{prv / curv:.2f}" if curv else "to 0"
+                failures.append(
+                    f"{model_id} {dim}: {prv} → {curv} ({size} ≥ ÷{drop})"
+                )
+
         # Both dimensions zeroed out.
-        if prev_p > 0 and prev_c > 0 and cur_p == 0 and cur_c == 0:
+        if both_zeroed:
             failures.append(
                 f"{model_id}: both prompt and completion went to 0 "
                 f"(was prompt={prev_p}, completion={prev_c})"
@@ -1002,17 +1292,65 @@ def check(
     return failures, changes, removed
 
 
+def mass_removal_failure(
+    before: dict[str, dict[str, str]],
+    removed: list[str],
+    max_fraction: float = MAX_REMOVED_MODEL_FRACTION,
+) -> str | None:
+    """Reason to fail when one refresh removes too large a share of models."""
+    if (
+        len(removed) >= MIN_REMOVED_MODELS_FOR_MASS_REMOVAL
+        and len(removed) > len(before) * max_fraction
+    ):
+        return (
+            f"{len(removed)}/{len(before)} catalog models removed in one refresh "
+            f"(limit {max_fraction:.0%}); an upstream catalog source is likely "
+            "returning partial data"
+        )
+    return None
+
+
+class SpikingRoute(str):
+    """A failing route key that also carries the gate's reasons.
+
+    It compares, hashes and sorts as the plain route key. ``reasons`` holds
+    check()'s failure lines without the route prefix, for example
+    ``prompt: 0.000001 → 0.000003 (×3.00 ≥ ×2.0)``, so a held provider's
+    report shows the exact values an approval must name.
+    """
+
+    reasons: tuple[str, ...]
+
+    def __new__(cls, route: str, reasons: tuple[str, ...] = ()) -> SpikingRoute:
+        value = super().__new__(cls, route)
+        value.reasons = reasons
+        return value
+
+
+def failing_route_reasons(
+    before: dict[str, dict[str, str]],
+    after: dict[str, dict[str, str]],
+    spike_ratio: float = DEFAULT_SPIKE_RATIO,
+    drop_ratio: float = DEFAULT_DROP_RATIO,
+) -> dict[str, list[str]]:
+    """Each route that fails on its own, with check()'s failure lines for it."""
+    out: dict[str, list[str]] = {}
+    for route, prev in before.items():
+        if route in after and (
+            failures := check({route: prev}, {route: after[route]}, spike_ratio, drop_ratio)[0]
+        ):
+            out[route] = failures
+    return out
+
+
 def failing_routes(
     before: dict[str, dict[str, str]],
     after: dict[str, dict[str, str]],
     spike_ratio: float = DEFAULT_SPIKE_RATIO,
+    drop_ratio: float = DEFAULT_DROP_RATIO,
 ) -> set[str]:
     """Routes that fail on their own: check() applied one continuing route at a time."""
-    return {
-        route
-        for route, prev in before.items()
-        if route in after and check({route: prev}, {route: after[route]}, spike_ratio)[0]
-    }
+    return set(failing_route_reasons(before, after, spike_ratio, drop_ratio))
 
 
 def route_provider(route: str) -> str | None:
@@ -1069,8 +1407,13 @@ def spiking_providers(
     before_provider_manifests: Path | None = None,
     after_provider_manifests: Path | None = None,
     spike_ratio: float = DEFAULT_SPIKE_RATIO,
+    drop_ratio: float = DEFAULT_DROP_RATIO,
 ) -> dict[str | None, list[str]]:
-    """Failing routes grouped by provider slug; None collects routes without one."""
+    """Failing routes (spikes and drops) grouped by provider slug; None collects routes without one.
+
+    Each route is a SpikingRoute whose ``reasons`` name the before and after
+    values that failed.
+    """
     snapshot_pair, manifest_pair = route_pairs(
         before, after, before_provider_manifests, after_provider_manifests
     )
@@ -1078,8 +1421,9 @@ def spiking_providers(
     for pair in (snapshot_pair, manifest_pair):
         if pair is None:
             continue
-        for route in sorted(failing_routes(*pair, spike_ratio)):
-            grouped.setdefault(route_provider(route), []).append(route)
+        for route, failures in sorted(failing_route_reasons(*pair, spike_ratio, drop_ratio).items()):
+            reasons = tuple(failure.removeprefix(route).lstrip(" :") for failure in failures)
+            grouped.setdefault(route_provider(route), []).append(SpikingRoute(route, reasons))
     return grouped
 
 
@@ -1109,6 +1453,12 @@ def main(argv: list[str] | None = None) -> int:
         help=f"fail when after/before >= this (default {DEFAULT_SPIKE_RATIO})",
     )
     parser.add_argument(
+        "--drop-ratio",
+        type=float,
+        default=DEFAULT_DROP_RATIO,
+        help=f"fail when before/after >= this, or a price falls to 0 (default {DEFAULT_DROP_RATIO})",
+    )
+    parser.add_argument(
         "--before-provider-manifests",
         type=Path,
         help="directory of supplemental provider manifests before refresh",
@@ -1128,6 +1478,9 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    if not (math.isfinite(args.drop_ratio) and args.drop_ratio > 1):
+        print("PRICE SPIKE INPUT ERROR: --drop-ratio must be a finite number greater than 1", file=sys.stderr)
+        return 2
 
     try:
         snapshot_pair, manifest_pair = route_pairs(
@@ -1139,13 +1492,18 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"PRICE SPIKE INPUT ERROR: {exc}", file=sys.stderr)
         return 2
+    before_models = _load(args.before)
     _headline_failures, changes, removed = check(
-        _load(args.before), _load(args.after), args.spike_ratio
+        before_models, _load(args.after), args.spike_ratio, args.drop_ratio
     )
-    failures, _snapshot_changes, _snapshot_removed = check(*snapshot_pair, args.spike_ratio)
+    failures, _snapshot_changes, _snapshot_removed = check(
+        *snapshot_pair, args.spike_ratio, args.drop_ratio
+    )
+    if mass_removal := mass_removal_failure(before_models, removed):
+        failures.append(mass_removal)
     if manifest_pair is not None:
         provider_failures, provider_changes, provider_removed = check(
-            *manifest_pair, args.spike_ratio
+            *manifest_pair, args.spike_ratio, args.drop_ratio
         )
         failures.extend(provider_failures)
         changes.extend(provider_changes)

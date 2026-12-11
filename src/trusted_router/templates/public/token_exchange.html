@@ -12,11 +12,11 @@
   <div class="tm-inner tm-hero-copy">
     <p class="tm-eyebrow">TrustedRouter for enterprise</p>
     <h1 id="marketplace-title">The token exchange.</h1>
-    <p class="tm-lead">Hundreds of AI models. Competing providers. One API.<br class="tm-desktop-break"> Enterprise AI, bought on your terms. Privacy with proof.</p>
+    <p class="tm-lead">{{ public_catalog_claim() }}. Competing providers. One API.<br class="tm-desktop-break"> Enterprise AI, bought on your terms. Privacy with proof.</p>
     <div class="tm-actions">
-      <a class="tm-button tm-primary" href="/token-exchange/savings">Estimate your savings <span aria-hidden="true">↗</span></a>
-      <a class="tm-button tm-primary" href="#enterprise-brief">Get the buyer deck <span aria-hidden="true">↓</span></a>
-      <a class="tm-button tm-secondary" href="https://calendly.com/joseph-perla/15min">Talk to sales <span aria-hidden="true">↗</span></a>
+      <a class="tm-button tm-primary" href="/token-exchange/savings">Estimate your savings</a>
+      <a class="tm-button tm-primary" href="#enterprise-brief">Get the buyer deck</a>
+      <a class="tm-button tm-secondary" href="https://calendly.com/joseph-perla/15min">Talk to sales</a>
     </div>
   </div>
 </section>
@@ -24,7 +24,7 @@
 {% block body %}
 <div class="tm-proof-strip">
   <div class="tm-inner">
-    <a href="/models">Hundreds of models</a>
+    <a href="/models">{{ public_catalog_claim() }}</a>
     <a href="/docs">OpenAI-compatible API</a>
     <a href="/trust">Privacy with proof</a>
     <a href="https://github.com/Lore-Hex/quill-router">Open source infrastructure</a>
@@ -97,7 +97,7 @@
       <label for="brief-email">Work email</label>
       <input id="brief-email" name="email" type="email" autocomplete="email" inputmode="email" maxlength="320" placeholder="you@company.com" required aria-describedby="brief-privacy brief-status">
       <div class="tm-honeypot" aria-hidden="true"><label for="brief-website">Website</label><input id="brief-website" name="website" type="text" tabindex="-1" autocomplete="off"></div>
-      <button class="tm-button tm-primary" type="submit" disabled>Download the buyer deck <span aria-hidden="true">↓</span></button>
+      <button class="tm-button tm-primary" type="submit" disabled>Download the buyer deck</button>
       <p id="brief-privacy" class="tm-form-note">We'll use your email to follow up about enterprise AI. By requesting the buyer deck, you agree to this contact. <a href="/privacy">Privacy policy</a>.</p>
       <p id="brief-status" class="tm-form-status" role="status" aria-live="polite" aria-atomic="true"></p>
       <noscript><p>Email <a href="mailto:enterprise@trustedrouter.com?subject=Token%20Exchange%20buyer%20deck">enterprise@trustedrouter.com</a> to request your copy.</p></noscript>
@@ -105,6 +105,6 @@
   </div>
 </section>
 
-<section class="tm-final-band"><div class="tm-inner"><div><p class="tm-eyebrow">Start with your workload</p><h2>Bring your requirements.<br>Let's find your route.</h2></div><a class="tm-button tm-primary" href="https://calendly.com/joseph-perla/15min">Talk to sales <span aria-hidden="true">↗</span></a></div></section>
+<section class="tm-final-band"><div class="tm-inner"><div><p class="tm-eyebrow">Start with your workload</p><h2>Bring your requirements.<br>Let's find your route.</h2></div><a class="tm-button tm-primary" href="https://calendly.com/joseph-perla/15min">Talk to sales</a></div></section>
 {% endblock %}
 {% block body_scripts %}<script src="/static/token-exchange.js?v={{ static_version }}" defer></script>{% endblock %}

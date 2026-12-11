@@ -134,9 +134,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 1495200,
-      "output_token_price_per_m": 2932600,
-      "cached_input_token_price_per_m": 747600
+      "input_token_price_per_m": 1428800,
+      "output_token_price_per_m": 2799600,
+      "cached_input_token_price_per_m": 714400
     },
     {
       "display_name": "Google: Gemma 4 26B A4B",
@@ -162,9 +162,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 109300,
-      "output_token_price_per_m": 311000,
-      "cached_input_token_price_per_m": 54650
+      "input_token_price_per_m": 99300,
+      "output_token_price_per_m": 315000,
+      "cached_input_token_price_per_m": 49650
     },
     {
       "display_name": "Intel: Qwen3 Coder 480B A35B Instruct INT4 Mixed AR",
@@ -236,7 +236,7 @@
       "context_length": 430000,
       "routable": true,
       "input_token_price_per_m": 350000,
-      "output_token_price_per_m": 1000000,
+      "output_token_price_per_m": 1075000,
       "cached_input_token_price_per_m": 175000
     },
     {
@@ -311,7 +311,7 @@
       "status": 1,
       "id": "mistralai/mistral-nemo-instruct-2407",
       "upstream_id": "mistralai/Mistral-Nemo-Instruct-2407",
-      "context_length": 128000,
+      "context_length": 131072,
       "supported_features": [
         "tools",
         "prompt_cache"
@@ -426,9 +426,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 809900,
-      "output_token_price_per_m": 3732000,
-      "cached_input_token_price_per_m": 404950
+      "input_token_price_per_m": 779900,
+      "output_token_price_per_m": 3632000,
+      "cached_input_token_price_per_m": 389950
     },
     {
       "display_name": "MoonshotAI: Kimi K2.7 Code",
@@ -454,9 +454,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 1022500,
-      "output_token_price_per_m": 4500000,
-      "cached_input_token_price_per_m": 511250
+      "input_token_price_per_m": 952500,
+      "output_token_price_per_m": 4300000,
+      "cached_input_token_price_per_m": 476250
     },
     {
       "display_name": "MoonshotAI: Kimi K3",
@@ -482,9 +482,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 1726800,
-      "output_token_price_per_m": 17700000,
-      "cached_input_token_price_per_m": 863400,
+      "input_token_price_per_m": 2746800,
+      "output_token_price_per_m": 16500000,
+      "cached_input_token_price_per_m": 1373400,
       "max_output_tokens": 131072
     },
     {
@@ -510,9 +510,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 178000,
-      "output_token_price_per_m": 680000,
-      "cached_input_token_price_per_m": 89000
+      "input_token_price_per_m": 168000,
+      "output_token_price_per_m": 630000,
+      "cached_input_token_price_per_m": 84000
     },
     {
       "display_name": "OpenAI: gpt-oss-20b",
@@ -561,9 +561,9 @@
         "tools"
       ],
       "routable": true,
-      "input_token_price_per_m": 108333,
-      "output_token_price_per_m": 1283333,
-      "cached_input_token_price_per_m": 54167
+      "input_token_price_per_m": 99250,
+      "output_token_price_per_m": 1182500,
+      "cached_input_token_price_per_m": 49625
     },
     {
       "display_name": "Qwen: Qwen3.6 27B",
@@ -619,9 +619,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 140200,
-      "output_token_price_per_m": 988200,
-      "cached_input_token_price_per_m": 70100
+      "input_token_price_per_m": 130000,
+      "output_token_price_per_m": 988000,
+      "cached_input_token_price_per_m": 65000
     },
     {
       "display_name": "Qwen: Qwen3.8 27B",
@@ -649,9 +649,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 342000,
-      "output_token_price_per_m": 2298000,
-      "cached_input_token_price_per_m": 171000
+      "input_token_price_per_m": 388000,
+      "output_token_price_per_m": 2398000,
+      "cached_input_token_price_per_m": 194000
     },
     {
       "display_name": "Xiaomi: MiMo-V2.5",
@@ -839,9 +839,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 1330280,
-      "output_token_price_per_m": 4180880,
-      "cached_input_token_price_per_m": 665140
+      "input_token_price_per_m": 1344280,
+      "output_token_price_per_m": 4224880,
+      "cached_input_token_price_per_m": 672140
     },
     {
       "display_name": "Z.ai: GLM 5.2",
@@ -867,9 +867,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 1466000,
-      "output_token_price_per_m": 6088000,
-      "cached_input_token_price_per_m": 733000
+      "input_token_price_per_m": 1261400,
+      "output_token_price_per_m": 5320000,
+      "cached_input_token_price_per_m": 630700
     },
     {
       "display_name": "Z.ai: GLM 5.3",
@@ -895,9 +895,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 1820000,
-      "output_token_price_per_m": 5720000,
-      "cached_input_token_price_per_m": 910000
+      "input_token_price_per_m": 1796000,
+      "output_token_price_per_m": 5816000,
+      "cached_input_token_price_per_m": 898000
     },
     {
       "display_name": "Z.ai: GLM 5.3 Flash",
@@ -953,9 +953,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 360000,
-      "output_token_price_per_m": 1440000,
-      "cached_input_token_price_per_m": 180000
+      "input_token_price_per_m": 820200,
+      "output_token_price_per_m": 3353400,
+      "cached_input_token_price_per_m": 410100
     },
     {
       "display_name": "Google: Gemma 4 31B Instruct",
@@ -1067,9 +1067,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 158000,
-      "output_token_price_per_m": 314000,
-      "cached_input_token_price_per_m": 79000
+      "input_token_price_per_m": 160000,
+      "output_token_price_per_m": 320000,
+      "cached_input_token_price_per_m": 80000
     },
     {
       "display_name": "NVIDIA: Nemotron 3.5 Super VL",
@@ -1156,10 +1156,125 @@
       "input_token_price_per_m": 834000,
       "output_token_price_per_m": 2501000,
       "cached_input_token_price_per_m": 417000
+    },
+    {
+      "display_name": "Thinking Machines: Inkling 2 Mini",
+      "title": "thinkingmachines/inkling-2-mini",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "thinkingmachines/inkling-2-mini",
+      "upstream_id": "thinkingmachines/inkling-2-mini",
+      "context_length": 262144,
+      "max_output_tokens": 65536,
+      "supported_features": [
+        "tools",
+        "reasoning",
+        "prompt_cache"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 400000,
+      "cached_input_token_price_per_m": 20000
+    },
+    {
+      "display_name": "MoonshotAI: Kimi K3.1 Pro",
+      "title": "moonshotai/Kimi-K3.1-Pro",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "moonshotai/kimi-k3.1-pro",
+      "upstream_id": "moonshotai/Kimi-K3.1-Pro",
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "supported_features": [
+        "tools",
+        "reasoning",
+        "prompt_cache"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 2000000,
+      "output_token_price_per_m": 10000000,
+      "cached_input_token_price_per_m": 200000
+    },
+    {
+      "display_name": "Amazon: Ergo",
+      "title": "Amazon-FMR/Ergo",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "amazon/ergo",
+      "upstream_id": "Amazon-FMR/Ergo",
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "supported_features": [
+        "tools",
+        "reasoning",
+        "prompt_cache"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 1000000,
+      "output_token_price_per_m": 3000000,
+      "cached_input_token_price_per_m": 30000
+    },
+    {
+      "display_name": "Qwen: Qwen4 35B A3B",
+      "title": "Qwen/Qwen4-35B-A3B",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen4-35b-a3b",
+      "upstream_id": "Qwen/Qwen4-35B-A3B",
+      "context_length": 262144,
+      "max_output_tokens": 65536,
+      "supported_features": [
+        "tools",
+        "reasoning",
+        "prompt_cache"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 60000,
+      "output_token_price_per_m": 360000,
+      "cached_input_token_price_per_m": 3000
     }
   ],
   "source": "https://api.intelligence.io.solutions/api/v1/models",
-  "generated_at": "2026-11-12T09:26:20Z",
+  "generated_at": "2026-12-11T01:29:23Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 42
+  "model_count": 46
 }

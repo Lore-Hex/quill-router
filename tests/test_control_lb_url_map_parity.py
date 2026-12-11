@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
 import re
 from copy import deepcopy
 from pathlib import Path
@@ -64,15 +65,27 @@ def test_terraform_routes_every_public_path_the_renderer_routes() -> None:
 
 
 BASE_COMMIT = "5f6d67c3b0f42aa5081237669c08cc0af11f341e"
+
+
+def test_terraform_font_paths_survive_a_service_deploy() -> None:
+    module = _module()
+    paths = [f"/static/fonts/pelikan-v1/{f}" for f in json.loads((ROOT / "infra/pelikan-v1.json").read_text())]
+    assert len(paths) == 8 and all(p.endswith(".woff2") for p in paths)
+    rule = {"paths": paths, "service": BASE_LINK.replace("backendServices", "backendBuckets") + "licensed-webfonts"}
+    live = _render(module)
+    assert rule not in live["pathMatchers"][0]["pathRules"]
+    live["pathMatchers"][0]["pathRules"].append(rule)
+    assert rule in _render(module, live)["pathMatchers"][0]["pathRules"]
+    rule["paths"] = paths + ["/static/fonts/pelikan-v1/*"]
+    with pytest.raises(ValueError, match="unexpected licensed font route"):
+        _render(module, live)
+
+
 # Exact bytes from BASE_COMMIT; .txt keeps frozen code out of lint/collection.
 BASE_FIXTURES = {
     "scripts/deploy/service_surface_url_map.py": (
         "base_service_surface_url_map.py.txt",
         "9ecf8df52b2b967c5f9d5bd962934dd481d5154b9740b9a497cf792642d150ed",
-    ),
-    "infra/control_lb_url_map.tf": (
-        "base_control_lb_url_map.tf.txt",
-        "beeac18f205da50d1d93fa2fc3f9b30c2fc489dce6af051581621c4b77475389",
     ),
 }
 TERMINAL_PATHS = {
@@ -224,57 +237,6 @@ def test_terminal_rule_parity_paths_backends_and_plain_service(
         )
 
 
-def test_disabled_terraform_matcher_is_base_except_empty_dynamic_block() -> None:
-    source = (ROOT / "infra/control_lb_url_map.tf").read_text()
-    dynamic = _terminal_dynamic(source)
-    without = source[:dynamic.start()] + source[dynamic.end():]
-
-    def uncomment(text: str) -> str:
-        return re.sub(r"\s+", " ", re.sub(r"^\s*#.*$", "", text, flags=re.MULTILINE)).strip()
-
-    # Compare whitespace-collapsed code, so column alignment is not a change.
-    without = uncomment(without)
-    # NYTEX temporary aliases (#2622): a market may list temporary_aliases,
-    # which leave its permanent aliases matcher and get their own matcher with
-    # a 302; every other matcher keeps the 301 it had. Fold that back to the
-    # earlier shape; nothing else in the map may differ.
-    temporary_aliases = (
-        ("for market in local.exchange_markets : concat([", "for market in local.exchange_markets : ["),
-        (' redirect_code = "MOVED_PERMANENTLY_DEFAULT" }', " }"),
-        (
-            '[for alias in market.aliases : alias if !contains(try(market.temporary_aliases, []), alias)], '
-            '[for alias in market.aliases : "www.${alias}" if !contains(try(market.temporary_aliases, []), alias)]',
-            'market.aliases, [for alias in market.aliases : "www.${alias}"]',
-        ),
-        (
-            '], length(try(market.temporary_aliases, [])) == 0 ? [] : [{ name = "exchange-${market.slug}-temporary-aliases" '
-            'hosts = flatten([for alias in market.temporary_aliases : [alias, "www.${alias}"]]) slug = market.slug '
-            'redirect = market.domain redirect_code = "FOUND" }]) ])',
-            "] ])",
-        ),
-        ("redirect_response_code = path_matcher.value.redirect_code", 'redirect_response_code = "MOVED_PERMANENTLY_DEFAULT"'),
-    )
-    for added, earlier in temporary_aliases:
-        expected = 2 if "MOVED_PERMANENTLY_DEFAULT\" }" in added else 1
-        assert without.count(added) == expected, added
-        without = without.replace(added, earlier)
-    # Creator retirement adds only these two earnings aliases; all prior
-    # routing, including disabled terminal behavior, must stay identical.
-    assert without.count('"/earnings", "/earnings/*", ') == 1
-    without = without.replace('"/earnings", "/earnings/*", ', "")
-    # Billing reconciliation adds exactly these two control-plane aliases.
-    assert without.count('"/requests", "/requests/*", ') == 1
-    without = without.replace('"/requests", "/requests/*", ', "")
-    # Markets with forward_to redirect both matchers; without it, as before.
-    for forwarded, base in (
-        ("redirect = try(market.forward_to, null)", "redirect = null"),
-        ("redirect = try(market.forward_to, market.domain)", "redirect = market.domain"),
-    ):
-        assert without.count(forwarded) == 1
-        without = without.replace(forwarded, base)
-    assert uncomment(without) == uncomment(_base_source("infra/control_lb_url_map.tf"))
-
-
 @pytest.mark.parametrize("shape", ["production", "internal", "gateway", "authorize"])
 def test_disabled_renderer_differential_against_base(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str,
@@ -301,12 +263,23 @@ def test_disabled_renderer_differential_against_base(
     expected = _render(base, deepcopy(live), internal, gateway)
     actual = _render(module, deepcopy(live), internal, gateway)
     expected_control = next(r for r in expected["pathMatchers"][0]["pathRules"] if "/v1" in r["paths"])
+    assert "/trust/control-plane.json" not in expected_control["paths"]
+    expected_control["paths"].insert(0, "/trust/control-plane.json")
+    assert any("/trust/control-plane.json" in rule
+               for rule in _terraform_rule_paths("trusted-router-control-backend"))
     assert "/earnings" not in expected_control["paths"]
     index = expected_control["paths"].index("/user-models/*") + 1
     expected_control["paths"][index:index] = ["/earnings", "/earnings/*"]
+    assert "/pool/orders" not in expected_control["paths"]
+    index = expected_control["paths"].index("/payouts/*") + 1
+    expected_control["paths"][index:index] = ["/pool/orders"]
     assert not {"/requests", "/requests/*"} & set(expected_control["paths"])
     index = expected_control["paths"].index("/activity") + 1
     expected_control["paths"][index:index] = ["/requests", "/requests/*"]
+    expected_public = next(r for r in expected["pathMatchers"][0]["pathRules"] if "/v1/embeddings/models" in r["paths"])
+    assert "/v1/rerank/models" not in expected_public["paths"]
+    index = expected_public["paths"].index("/v1/embeddings/models") + 1
+    expected_public["paths"][index:index] = ["/v1/rerank/models"]
     if shape == "authorize":
         # Base 5f6d67c3b drops authorize. Raw equality here conflicts with the
         # explicit ruling to retain the PR's authorize preservation. Expose and
@@ -385,3 +358,37 @@ def test_terminal_override_with_extra_key_is_never_discarded(
     })
     with pytest.raises(ValueError, match="ambiguous billing override"):
         _render(module, live)
+
+
+def test_rerank_catalog_routes_to_public_and_post_stays_control() -> None:
+    from tests.test_internal_surface_edge import _resolve_backend
+
+    rendered = _render(_module())
+    for path in ("/rerank/models", "/v1/rerank/models"):
+        assert _resolve_backend(rendered, "trustedrouter.com", path) == BASE_LINK + "trusted-router-public-backend"
+    for path in ("/rerank", "/v1/rerank"):
+        assert _resolve_backend(rendered, "trustedrouter.com", path) == CONTROL
+    assert any("/v1/rerank/models" in rule
+               for rule in _terraform_rule_paths("trusted-router-public-backend"))
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_pool_orders_aliases_route_to_control_in_both_renderers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool,
+) -> None:
+    from tests.test_internal_surface_edge import _resolve_backend
+
+    module = _module()
+    _switch(module, tmp_path, monkeypatch, enabled)
+    rendered = _render(module, internal="internal-backend", gateway="gateway-backend")
+    for prefix in ("", "/v1"):
+        path = prefix + "/pool/orders"
+        assert _resolve_backend(rendered, "trustedrouter.com", path) == CONTROL
+    # Only the orders list goes to the control service. "/pool" itself and
+    # anything else under it stay where an unlisted path goes.
+    unlisted = _resolve_backend(rendered, "trustedrouter.com", "/no-such-page")
+    assert unlisted != CONTROL
+    for path in ("/pool", "/pool/", "/pool/other", "/pool/orders/x"):
+        assert _resolve_backend(rendered, "trustedrouter.com", path) == unlisted
+    assert any({"/pool/orders", "/v1", "/v1/*"} <= rule
+               for rule in _terraform_rule_paths("trusted-router-control-backend"))

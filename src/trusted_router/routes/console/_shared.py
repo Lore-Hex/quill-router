@@ -20,6 +20,7 @@ from fastapi import Depends, HTTPException, Request
 
 from trusted_router.auth import SESSION_COOKIE_NAME, SettingsDep
 from trusted_router.config import Settings
+from trusted_router.console_search import console_search_payload
 from trusted_router.dashboard import _static_version
 from trusted_router.domains import request_api_base_url
 from trusted_router.money import format_money_display
@@ -87,6 +88,17 @@ def require_console_context(request: Request, settings: SettingsDep) -> ConsoleC
 ConsoleDep = Annotated[ConsoleContext, Depends(require_console_context)]
 
 
+def require_manager(ctx: ConsoleContext) -> None:
+    """Refuse a console action that needs the owner or admin role.
+
+    The API gates the same actions with ``ManagementPrincipal``. A console
+    route that checks only membership lets a plain member do what the API
+    refuses them, so every manager-only console action calls this first.
+    """
+    if not ctx.can_manage:
+        raise HTTPException(status_code=403, detail="Requires workspace manager role")
+
+
 def render(
     template: str,
     *,
@@ -114,6 +126,13 @@ def render(
             available = summary["available"] if summary else 0
             context["credits_available"] = format_money_display(available)
             context["credits_empty"] = available <= 0
+    context.setdefault("pool_enabled", settings.auction_enabled)
+    if "console_search" not in context:
+        context["console_search"] = console_search_payload(
+            can_manage=ctx.can_manage,
+            pool_enabled=bool(context["pool_enabled"]),
+            provider_mode=bool(context.get("provider_mode")),
+        )
     return render_template(
         template,
         # Every console stylesheet and script must change URL with the release.
@@ -152,6 +171,7 @@ def _console_path_for_active(active: str) -> str:
         "earnings": "/console/earnings",
         "routing": "/console/routing",
         "activity": "/console/activity",
+        "pool": "/console/pool",
         "broadcast": "/console/broadcast",
         "settings": "/console/settings",
         "credits": "/console/credits",

@@ -30,7 +30,7 @@ for (const [width, height] of [[320, 568], [360, 800], [390, 844], [430, 932], [
     expect(layout.codeInset).toBeGreaterThanOrEqual(20);
     expect(layout.headingSize).toBeGreaterThan(layout.bodySize);
     expect(layout.headingWeight).toBeGreaterThanOrEqual(500);
-    const ctaStyles = await page.getByRole('button', { name: 'Create my API key', exact: true }).evaluateAll(buttons => buttons.map(button => {
+    const ctaStyles = await page.getByRole('button', { name: 'Start building', exact: true }).evaluateAll(buttons => buttons.map(button => {
       const css = getComputedStyle(button);
       const style = Object.fromEntries(['fontFamily', 'fontSize', 'fontWeight', 'lineHeight', 'height', 'padding', 'borderRadius', 'backgroundColor', 'color', 'border', 'boxShadow', 'transition'].map(key => [key, css[key]]));
       // On the Ink hero an Ink border would vanish, so that one button's border matches its fill.
@@ -39,7 +39,7 @@ for (const [width, height] of [[320, 568], [360, 800], [390, 844], [430, 932], [
     }));
     expect(ctaStyles).toHaveLength(4);
     for (const style of ctaStyles) expect(style).toEqual(ctaStyles[2]);
-    for (const button of await page.getByRole('button', { name: 'Create my API key', exact: true }).all()) {
+    for (const button of await page.getByRole('button', { name: 'Start building', exact: true }).all()) {
       expect(await button.evaluate(el => {
         const container = el.closest('.cta-band, .marketing-copy, .public-hero > div');
         return Math.abs(el.getBoundingClientRect().left - container.getBoundingClientRect().left
@@ -56,41 +56,28 @@ for (const [width, height] of [[320, 568], [360, 800], [390, 844], [430, 932], [
   });
 }
 
-test('Tables and code use native scrolling with boundary-aware edge cues', async ({ page }) => {
+test('Tables and code scroll sideways with a soft edge fade', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/openrouter-alternative');
   await expect(page.locator('.table-scroll-tools')).toHaveCount(0);
-  for (const viewport of [page.locator('.model-table-wrap').first(), page.locator('.copy-terminal pre')]) {
-    await expect(viewport).toHaveClass(/can-scroll-right/);
-    await expect(viewport).not.toHaveClass(/can-scroll-left/);
-    await viewport.focus();
-    await page.keyboard.press('ArrowRight');
-    const ring = await viewport.evaluate(el => {
-      const frame = el.parentElement;
-      const style = getComputedStyle(frame, '::after');
-      return {
-        focusVisible: el.matches(':focus-visible'),
-        mask: getComputedStyle(frame).maskImage,
-        border: style.borderTopWidth,
-        color: style.borderTopColor,
-        hitTesting: style.pointerEvents,
-        width: frame.getBoundingClientRect().width,
-        viewportWidth: el.getBoundingClientRect().width,
-      };
-    });
-    expect(ring.focusVisible).toBe(true);
-    expect(ring.mask).toBe('none');
-    expect(ring.border).toBe('2px');
-    expect(ring.color).toBe('rgb(46, 51, 19)');
-    expect(ring.hitTesting).toBe('none');
-    expect(ring.width).toBe(ring.viewportWidth);
-    await expect.poll(() => viewport.evaluate(el => el.scrollLeft)).toBeGreaterThan(0);
-    await expect(viewport).toHaveClass(/can-scroll-left/);
+  await expect(page.locator('.tr-scroll-bar')).toHaveCount(0);
+  const table = page.locator('.model-table-wrap').first();
+  const code = page.locator('.copy-terminal pre');
+  for (const viewport of [table, code]) {
+    await viewport.scrollIntoViewIfNeeded();
+    const host = viewport.locator('xpath=..');
+    const next = host.locator(':scope > .tr-scroll-edge-next');
+    const prev = host.locator(':scope > .tr-scroll-edge-prev');
+    await expect(next).toBeVisible();
+    await expect(next).not.toHaveClass(/is-off/);
+    await expect(prev).toHaveClass(/is-off/);
+    await viewport.evaluate(el => { el.scrollLeft = 40; });
+    await expect(prev).not.toHaveClass(/is-off/);
     await viewport.evaluate(el => { el.scrollLeft = el.scrollWidth; });
-    await expect(viewport).not.toHaveClass(/can-scroll-right/);
+    await expect(next).toHaveClass(/is-off/);
+    await viewport.focus();
+    expect(await viewport.evaluate(el => el.tabIndex)).toBe(0);
   }
-  await page.setViewportSize({ width: 1440, height: 900 });
-  await expect(page.locator('.model-table-wrap').first()).not.toHaveClass(/can-scroll/);
 });
 
 test('FAQ pricing has no stale as-of date in visible text or structured data', async ({ page }) => {
@@ -106,7 +93,7 @@ test('FAQ pricing has no stale as-of date in visible text or structured data', a
 test('API key CTAs open signup, including below the alternatives table', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/openrouter-alternative');
-  const ctas = page.getByRole('button', { name: 'Create my API key', exact: true });
+  const ctas = page.getByRole('button', { name: 'Start building', exact: true });
   await expect(ctas).toHaveCount(4);
   await expect(page.locator('.v2-table-cta')).toHaveCount(1);
   await expect(page.locator('main')).not.toContainText('Attested gateways publish hardware proof');
@@ -120,7 +107,7 @@ test('API key CTAs open signup, including below the alternatives table', async (
 
 test('API key CTAs share hover and keyboard-focus styling', async ({ page }) => {
   await page.goto('/openrouter-alternative');
-  const buttons = page.getByRole('button', { name: 'Create my API key', exact: true });
+  const buttons = page.getByRole('button', { name: 'Start building', exact: true });
   await expect(buttons).toHaveCount(4);
   const readStyle = button => button.evaluate(el => {
     const css = getComputedStyle(el);

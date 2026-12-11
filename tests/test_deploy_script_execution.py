@@ -89,8 +89,9 @@ def harness(tmp_path_factory: pytest.TempPathFactory) -> DeployScriptHarness:
         ("rollout.sh", (), {"TR_DEPLOY_NO_TRAFFIC": staged}, "trusted-router")
         for staged in ("0", "1")
     ] + [
-        (f"{surface}_surface.sh", (stage,), {}, f"trusted-router-{surface}")
-        for surface in ("public", "internal")
+        ("public_surface.sh", ("routed",), {}, "trusted-router-public")
+    ] + [
+        ("internal_surface.sh", (stage,), {}, "trusted-router-internal")
         for stage in ("companion", "routed")
     ],
 )
@@ -432,6 +433,7 @@ def _run_secondary_ramp(
     traffic: str,
     holds: str = "",
     overrides: dict[str, str] | None = None,
+    billing_fails_in: str = "",
 ) -> HarnessRun:
     isolated = DeployScriptHarness(tmp_path / "secondary-ramp")
     isolated.write_script(
@@ -457,7 +459,8 @@ if "--baseline-output" in sys.argv:
         "record='assert_no_billing_5xx.sh'\n"
         "for argument in \"$@\"; do "
         "printf -v record '%s\\t%s' \"$record\" \"$argument\"; done\n"
-        "printf '%s\\n' \"$record\" >>\"$HARNESS_ARGV_LOG\"\n",
+        "printf '%s\\n' \"$record\" >>\"$HARNESS_ARGV_LOG\"\n"
+        + (f'[ "$1" != {billing_fails_in!r} ]\n' if billing_fails_in else ""),
     )
 
     env = {
@@ -513,6 +516,120 @@ def _default_secondary_traffic() -> str:
         "us-east4=trusted-router-01300-useold:100;"
         "southamerica-east1=trusted-router-01300-saold:100"
     )
+
+
+_OPERATOR_NAMED = "trusted-router-turnstile-enforce-20261203210646"
+
+
+def _operator_named_eu_traffic() -> str:
+    return (
+        f"europe-west4={_OPERATOR_NAMED}:100;"
+        "us-east4=trusted-router-01300-useold:100;"
+        "southamerica-east1=trusted-router-01300-saold:100"
+    )
+
+
+def test_secondary_ramp_orders_an_operator_named_serving_revision_by_generation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 2026-12-03: a hand flip served trusted-router-turnstile-enforce-<ts>,
+    # whose name has no ordinal, and the ramp refused. Cloud Run's generation
+    # label orders it: 1301 is older than the 01302 candidate.
+    fixture = SCRIPT_FIXTURES[_RAMP_SECONDARIES]
+    monkeypatch.setitem(
+        SCRIPT_FIXTURES,
+        _RAMP_SECONDARIES,
+        replace(
+            fixture,
+            responses=(
+                (
+                    rf"run revisions describe {_OPERATOR_NAMED} .*--region=europe-west4"
+                    r".*configurationGeneration",
+                    "1301",
+                ),
+                *fixture.responses,
+            ),
+        ),
+    )
+
+    run = _run_secondary_ramp(
+        tmp_path,
+        traffic=_operator_named_eu_traffic(),
+        overrides={"PREV_EU": _OPERATOR_NAMED},
+    )
+
+    assert run.returncode == 0, summarise(run)
+    assert _regional_traffic_updates(run, "europe-west4") == [
+        f"trusted-router-01302-eunew=10,{_OPERATOR_NAMED}=90",
+        f"trusted-router-01302-eunew=50,{_OPERATOR_NAMED}=50",
+        "trusted-router-01302-eunew=100",
+    ]
+
+
+def test_secondary_ramp_refuses_a_revision_whose_order_cannot_be_read(
+    tmp_path: Path,
+) -> None:
+    # No generation label answer: order unknown, so that region is refused
+    # with traffic untouched (never guessed).
+    run = _run_secondary_ramp(
+        tmp_path,
+        traffic=_operator_named_eu_traffic(),
+        overrides={"PREV_EU": _OPERATOR_NAMED},
+    )
+
+    assert "cannot parse Cloud Run revision ordinal from " + _OPERATOR_NAMED in run.stdout + run.stderr
+    assert _regional_update_traffic_calls(run, "europe-west4") == []
+
+
+def test_secondary_operator_named_intervention_is_held_without_reading_order(
+    tmp_path: Path,
+) -> None:
+    # A revision the deploy did not expect is a hold, which needs no order:
+    # an unreadable generation label must not turn it into a refusal.
+    run = _run_secondary_ramp(tmp_path, traffic=_operator_named_eu_traffic())
+
+    assert run.returncode == 0, summarise(run)
+    assert "held=europe-west4" in run.stdout
+    assert "cannot parse Cloud Run revision ordinal" not in run.stdout + run.stderr
+    assert _regional_update_traffic_calls(run, "europe-west4") == []
+
+
+def test_secondary_rollback_to_an_operator_named_baseline_needs_no_fresh_lookup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The billing gate fails after the ramp: rolling back to the ramp-time
+    # baseline must not hinge on a second label lookup succeeding.
+    fixture = SCRIPT_FIXTURES[_RAMP_SECONDARIES]
+    label = (
+        rf"run revisions describe {_OPERATOR_NAMED} .*--region=europe-west4"
+        r".*configurationGeneration"
+    )
+    monkeypatch.setitem(
+        SCRIPT_FIXTURES,
+        _RAMP_SECONDARIES,
+        replace(fixture, responses=((label, "1301"), *fixture.responses)),
+    )
+
+    run = _run_secondary_ramp(
+        tmp_path,
+        traffic=_operator_named_eu_traffic(),
+        holds="us-east4,southamerica-east1",
+        overrides={"PREV_EU": _OPERATOR_NAMED},
+        billing_fails_in="europe-west4",
+    )
+
+    assert run.returncode != 0
+    assert _regional_traffic_updates(run, "europe-west4")[-1] == f"{_OPERATOR_NAMED}=100"
+    lookups = [
+        call
+        for call in run.calls
+        if call[:4] == ["gcloud", "run", "revisions", "describe"]
+        and _OPERATOR_NAMED in call
+        and any("configurationGeneration" in argument for argument in call)
+    ]
+    assert len(lookups) == 1
 
 
 def test_secondary_hold_never_updates_held_region_while_siblings_ramp(
@@ -752,7 +869,7 @@ def test_gcp_no_traffic_warm_preprovisions_and_validates_private_candidate(
     assert deploy[deploy.index("--min-instances") + 1] == "2"
     # Declared autoscaling ceiling per revision (async-settle §5 fleet budget caps = 2x).
     assert deploy[deploy.index("--max-instances") + 1] == "12"
-    assert deploy[deploy.index("--concurrency") + 1] == "8"
+    assert deploy[deploy.index("--concurrency") + 1] == "16"
     assert deploy.count("--no-cpu-throttling") == 1
     assert "--cpu-throttling" not in deploy
     assert "--no-traffic" in deploy
@@ -1178,10 +1295,25 @@ def test_rollout_pins_the_image_digest_before_any_revision(
     assert not any(call[0] == "docker" for call in run.calls)
 
 
+@pytest.mark.parametrize("optional_secrets_exist", [True, False], ids=["present", "absent"])
 def test_rollout_lists_optional_secrets_once_without_missing_secret_probes(
     harness: DeployScriptHarness,
+    monkeypatch: pytest.MonkeyPatch,
+    optional_secrets_exist: bool,
 ) -> None:
-    run = harness.run("scripts/deploy/rollout.sh")
+    script = "scripts/deploy/rollout.sh"
+    rollout = (ROOT / script).read_text().replace("\\\n", "")
+    optional_bindings = re.findall(
+        r'^\s*add_secret_env_if_exists\s+"([^"]+)"\s+"([^"]+)"', rollout, re.M,
+    )
+    assert optional_bindings
+    inventory = "\n".join(secret for _, secret in optional_bindings) if optional_secrets_exist else ""
+    fixture = SCRIPT_FIXTURES[script]
+    monkeypatch.setitem(
+        SCRIPT_FIXTURES, script,
+        replace(fixture, responses=((r"secrets list --format=value\(name\)", inventory), *fixture.responses)),
+    )
+    run = harness.run(script)
     assert run.returncode == 0, summarise(run)
 
     inventory_calls = [
@@ -1196,6 +1328,16 @@ def test_rollout_lists_optional_secrets_once_without_missing_secret_probes(
         and call[4] == "describe"
         for call in run.calls
     )
+
+    deploys = _gcloud_calls(run, "run", "deploy")
+    assert deploys
+    for deploy in deploys:
+        removed = deploy[deploy.index("--remove-secrets") + 1].split(",")
+        assert "TR_LIGHTNING_FUNDING_TOKEN" in removed
+        updated = deploy[deploy.index("--update-secrets") + 1].split(",")
+        for env_name, secret_name in optional_bindings:
+            assert (f"{env_name}={secret_name}:latest" in updated) == optional_secrets_exist
+            assert (env_name in removed) != optional_secrets_exist
 
 
 def test_rollout_fails_closed_when_optional_secret_inventory_is_unavailable(
@@ -2305,6 +2447,7 @@ def test_azure_observer_executes_single_revision_bounded_http_scaling(
         assert "TR_FEDERATION_" not in mutation_text
         assert "TR_GOOGLE_OAUTH_LOGIN_AVAILABLE=false" in mutation_text
         assert "TR_GITHUB_OAUTH_LOGIN_AVAILABLE=false" in mutation_text
+        assert "TR_WALLET_LOGIN_AVAILABLE=false" in mutation_text
         remove_index = mutation.index("--remove-env-vars")
         retired = set(mutation[remove_index + 1 : mutation.index("--min-replicas")])
         assert {
@@ -2447,8 +2590,10 @@ def test_azure_observer_initial_create_is_bounded_too(
         assert "TR_FEDERATION_" not in create_text
         assert "TR_GOOGLE_OAUTH_LOGIN_AVAILABLE=false" in create_text
         assert "TR_GITHUB_OAUTH_LOGIN_AVAILABLE=false" in create_text
+        assert "TR_WALLET_LOGIN_AVAILABLE=false" in create_text
         settings = _settings_from_containerapp_mutation(create)
         assert settings.service_surface == "public"
+        assert settings.wallet_signin_href == "https://trustedrouter.com/?reason=signin"
         assert settings.google_oauth_login_available is False
         assert settings.github_oauth_login_available is False
     else:
@@ -2844,6 +2989,35 @@ def test_azure_canary_fails_closed_if_an_oauth_capability_flag_drifts_true(
         call[:3] == ["az", "containerapp", "show"] and "ingress.fqdn" in " ".join(call)
         for call in run.calls
     )
+
+
+@pytest.mark.parametrize("drifted", ["true", ""])
+def test_azure_canary_fails_closed_unless_the_wallet_button_points_at_the_canonical_site(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    drifted: str,
+) -> None:
+    script = "scripts/deploy/azure_canary_app.sh"
+    fixture = SCRIPT_FIXTURES[script]
+    monkeypatch.setitem(
+        SCRIPT_FIXTURES,
+        script,
+        replace(
+            fixture,
+            responses=(
+                (r"TR_WALLET_LOGIN_AVAILABLE.*value", drifted),
+                *(response for response in fixture.responses if "WALLET" not in response[0]),
+            ),
+        ),
+    )
+    isolated = DeployScriptHarness(tmp_path / f"azure-canary-wallet-drift-{drifted or 'unset'}")
+
+    run = isolated.run(script, verifier_rc=0)
+
+    assert run.returncode != 0
+    assert "public canary wallet capability verification failed" in run.stderr
+    assert f"wallet={drifted or 'unset'}" in run.stderr
+    assert not any(call[:4] == ["az", "containerapp", "revision", "set-mode"] for call in run.calls)
 
 
 def test_azure_observer_rejects_a_live_legacy_private_env_after_update(
@@ -4305,6 +4479,8 @@ def test_rollout_pins_serving_region_per_target_without_inheritance(
         rendered = _cloud_run_job_env(deploy)
         assert rendered["TR_SERVING_REGION"] == deploy[deploy.index("--region") + 1]
         assert rendered["TR_PRIMARY_REGION"] == "us-central1"
+        assert rendered["TR_WORKSPACE_ORIGIN_PEER_CHECKS_ENABLED"] == "true"
+        assert rendered["TR_WORKSPACE_ORIGIN_CONTROLS_ENABLED"] == "true"
         assert deploy[deploy.index("--set-env-vars") + 1].count("TR_SERVING_REGION=") == 1
 
 
@@ -4593,11 +4769,21 @@ def test_rollout_pins_dormant_drain_knobs_without_inheritance(
 
 
 def test_rollout_negotiation_regions_are_literal_and_configured(tmp_path, monkeypatch):
-    hostile = {'TR_ASYNC_SETTLE_NEGOTIATION_REGIONS': 'europe-west4'}
+    hostile = {'TR_ASYNC_SETTLE_NEGOTIATION_REGIONS': 'southamerica-east1'}
     isolated = _rollout_harness_with_live_primary(tmp_path, monkeypatch, {**_LIVE_PRIMARY_ENV, **hostile})
     run = isolated.run('scripts/deploy/rollout.sh', extra_env=hostile)
     assert run.returncode == 0, summarise(run)
     deploy = next(call for call in run.calls if call[3:5] == ['run', 'deploy'])
     rendered = _cloud_run_job_env(deploy)
-    assert rendered['TR_ASYNC_SETTLE_NEGOTIATION_REGIONS'] == 'us-central1,us-west1,us-east4'
+    assert rendered['TR_ASYNC_SETTLE_NEGOTIATION_REGIONS'] == 'us-central1,us-west1,us-east4,europe-west4'
     assert set(rendered['TR_ASYNC_SETTLE_NEGOTIATION_REGIONS'].split(',')) <= set(rendered['TR_REGIONS'].split(','))
+
+
+def test_rollout_renders_the_decide_async_pin_whatever_the_caller_exports(tmp_path, monkeypatch):
+    # The pin as the deploy command carries it, not as the script spells it.
+    contrary = {'TR_ASYNC_SETTLE_DECIDE_ROUTE': 'false'}
+    isolated = _rollout_harness_with_live_primary(tmp_path, monkeypatch, {**_LIVE_PRIMARY_ENV, **contrary})
+    run = isolated.run('scripts/deploy/rollout.sh', extra_env=contrary)
+    assert run.returncode == 0, summarise(run)
+    deploy = next(call for call in run.calls if call[3:5] == ['run', 'deploy'])
+    assert _cloud_run_job_env(deploy)['TR_ASYNC_SETTLE_DECIDE_ROUTE'] == 'true'

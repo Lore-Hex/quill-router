@@ -27,6 +27,7 @@ from trusted_router.money import dollars_to_cents, money_pair
 from trusted_router.schemas import CheckoutRequest
 from trusted_router.services.checkout_fees import rail_processing_fee
 from trusted_router.services.stripe_fees import ProcessingFee
+from trusted_router.signup_gate import require_non_disposable_billing_email
 from trusted_router.storage import STORE
 from trusted_router.storage_models import AdverseTrustEvent, CreditProvenance
 from trusted_router.types import ErrorType
@@ -94,6 +95,7 @@ def create_adyen_checkout_session(
     settings: Settings,
 ) -> dict[str, Any]:
     """Create an embedded Adyen session without changing any balance."""
+    require_non_disposable_billing_email(customer_email)
     if not settings.adyen_checkout_ready:
         raise api_error(400, "Adyen checkout is not configured", ErrorType.BAD_REQUEST)
     if STORE.get_workspace(workspace_id) is None:
@@ -328,11 +330,10 @@ def apply_adyen_notification(
     prepared: PreparedAdyenNotification,
 ) -> AdyenCreditResult:
     """Apply a fully validated notification to the typed credit ledger."""
-    from trusted_router.services.trust_recovery import alert_unrecovered_principal
-
     for event in prepared.adverse_events:
-        adverse_result = STORE.record_adverse_trust_event(event)
-        alert_unrecovered_principal(adverse_result)
+        # record_adverse_trust_event raises the unrecovered-principal alert
+        # itself once the transaction commits; alerting here again doubled it.
+        STORE.record_adverse_trust_event(event)
     result = prepared.result
     if result.manual_review:
         log.warning(

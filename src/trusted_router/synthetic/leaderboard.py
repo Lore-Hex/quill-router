@@ -24,8 +24,18 @@ from trusted_router.provider_reliability import (
     FailureOwner,
     classify_provider_failure,
     model_deadlines,
+    public_failure_label,
 )
 from trusted_router.storage_models import ProviderBenchmarkSample
+
+
+def _public_reasons(reasons: Counter[str]) -> Counter[str]:
+    # Published as-is on /leaderboard; a provider-account funding type
+    # becomes the neutral account label (provider_reliability).
+    public: Counter[str] = Counter()
+    for label, count in reasons.items():
+        public[public_failure_label(label)] += count
+    return public
 
 
 def _percentile(values: Sequence[int], percentile: int) -> int | None:
@@ -147,7 +157,7 @@ class ProviderModelStats:
 
     @property
     def top_excluded(self) -> str | None:
-        common = self.excluded_reasons.most_common(1)
+        common = _public_reasons(self.excluded_reasons).most_common(1)
         return common[0][0] if common else None
 
     def as_dict(self) -> dict[str, Any]:
@@ -184,7 +194,7 @@ class ProviderModelStats:
             "top_error": self.top_error,
             "top_excluded": self.top_excluded,
             "errors": dict(self.errors),
-            "excluded_reasons": dict(self.excluded_reasons),
+            "excluded_reasons": dict(_public_reasons(self.excluded_reasons)),
             "failure_owners": dict(self.failure_owners),
             "failure_classes": dict(self.failure_classes),
             "p50_ttft_ms": self.p50_ttft_ms,
@@ -277,7 +287,7 @@ class ProviderStats:
 
     @property
     def top_excluded(self) -> str | None:
-        common = self.excluded_reasons.most_common(1)
+        common = _public_reasons(self.excluded_reasons).most_common(1)
         return common[0][0] if common else None
 
     def as_dict(self) -> dict[str, Any]:
@@ -311,7 +321,7 @@ class ProviderStats:
             "top_error": self.top_error,
             "top_excluded": self.top_excluded,
             "errors": dict(self.errors),
-            "excluded_reasons": dict(self.excluded_reasons),
+            "excluded_reasons": dict(_public_reasons(self.excluded_reasons)),
             "failure_owners": dict(self.failure_owners),
             "failure_classes": dict(self.failure_classes),
             "p50_ttft_ms": self.p50_ttft_ms,
@@ -381,6 +391,7 @@ def aggregate_leaderboard(
             error_type=sample.error_type,
             error_status=sample.error_status,
             error_message=sample.error_message,
+            usage_type=getattr(sample, "usage_type", None),
         )
         if attribution.owner not in {FailureOwner.NONE, FailureOwner.CONFIGURATION}:
             stats.failure_owners[attribution.owner.value] += 1
@@ -558,6 +569,7 @@ def _excluded_from_uptime(sample: ProviderBenchmarkSample) -> bool:
         error_type=sample.error_type,
         error_status=sample.error_status,
         error_message=sample.error_message,
+        usage_type=getattr(sample, "usage_type", None),
     )
     return attribution.owner in {
         FailureOwner.CONFIGURATION,

@@ -79,7 +79,7 @@
 * { box-sizing:border-box; }
 [x-cloak] { display:none !important; }
 html { scroll-behavior:smooth; }
-body { margin:0; font-family:Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background:var(--bg); color:var(--ink); }
+body { margin:0; font-family:var(--tr-font-family-sans, Inter, ui-sans-serif, system-ui, sans-serif); background:var(--bg); color:var(--ink); }
 a { color:var(--blue); text-decoration:none; }
 button, input, select { font:inherit; }
 
@@ -109,15 +109,12 @@ button, input, select { font:inherit; }
 h1 { margin:16px 0 12px; font-size:48px; line-height:1.04; letter-spacing:0; max-width:760px; }
 .lead { color:var(--muted); font-size:18px; line-height:1.55; margin:0 0 20px; max-width:760px; }
 .hero-actions { display:flex; gap:10px; flex-wrap:wrap; margin:20px 0; }
+
 .proof { display:grid; grid-template-columns:repeat(auto-fit,minmax(145px,1fr)); gap:10px; margin-top:22px; }
 .proof-card { background:var(--panel); border:1px solid var(--line); border-radius:var(--tr-square, 8px); padding:12px; min-width:0; }
 .proof-card b { display:block; font-size:14px; margin-bottom:5px; color:var(--inkstrong); }
 .proof-card span { display:block; color:var(--muted); font-size:12px; line-height:1.35; }
 .term { color:var(--rust); font-weight:750; }
-.code-card { background:var(--code-bg); color:var(--code-ink); border:1px solid var(--code-line); border-radius:var(--tr-square, 8px); overflow:hidden; box-shadow:0 10px 30px var(--shadow); }
-.code-head { display:flex; align-items:center; justify-content:space-between; padding:11px 13px; border-bottom:1px solid var(--code-line); color:var(--code-muted); font-size:12px; }
-.code-copy { appearance:none; border:0; background:transparent; color:var(--tr-legacy-b8c6d2, #b8c6d2); font:inherit; cursor:pointer; padding:3px 5px; }
-.code-copy:hover, .code-copy:focus-visible { color:var(--tr-legacy-ffffff, #fff); }
 pre { margin:0; padding:16px; overflow:auto; font-size:13px; line-height:1.5; }
 code, .mono { font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .router-scene-shell { min-height:720px; align-self:stretch; display:flex; align-items:center; justify-content:center; position:relative; overflow:visible; z-index:5; }
@@ -157,6 +154,8 @@ code, .mono { font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospa
 .site-footer-links a { color:var(--ink); }
 .docs-section { display:grid; gap:18px; }
 .docs-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:18px; }
+.agent-setup .docs-grid { align-items:start; }
+.agent-setup .panel-head { flex-wrap:wrap; }
 .plain-list { margin:0; padding-left:18px; color:var(--muted); line-height:1.6; }
 .plain-list li + li { margin-top:6px; }
 .cta-band { background:var(--code-bg); color:var(--code-ink); border:1px solid var(--code-line); border-radius:var(--tr-square, 8px); padding:18px; display:flex; align-items:center; justify-content:space-between; gap:18px; flex-wrap:wrap; }
@@ -191,8 +190,6 @@ blockquote { margin:0 0 12px; padding-left:14px; border-left:3px solid var(--gre
 .marketing-copy, .quote-feature, .limitation-band, .model-catalog { background:var(--panel); border:1px solid var(--line); border-radius:var(--tr-square, 8px); padding:24px; box-shadow:0 12px 40px var(--shadow); }
 .marketing-copy h2, .quote-feature h2, .model-catalog h2 { margin:12px 0 14px; font-size:30px; line-height:1.12; letter-spacing:0; }
 .marketing-copy p, .marketing-card p, .quote-feature p, .model-catalog p, .flow-steps p { color:var(--muted); line-height:1.48; margin:0 0 12px; font-size:14px; }
-.copy-terminal { background:var(--code-bg); color:var(--code-ink); border:1px solid var(--code-line); border-radius:var(--tr-square, 8px); min-width:0; overflow:hidden; box-shadow:0 18px 56px var(--shadow-strong); }
-.copy-terminal pre { color:var(--tr-legacy-d8e6f3, #d8e6f3); min-height:220px; display:grid; align-items:center; }
 .marketing-grid { display:grid; gap:14px; }
 .marketing-grid.three { grid-template-columns:repeat(3,1fr); }
 .marketing-grid.four { grid-template-columns:repeat(4,1fr); }
@@ -201,7 +198,6 @@ blockquote { margin:0 0 12px; padding-left:14px; border-left:3px solid var(--gre
 .marketing-grid.two { grid-template-columns:repeat(2,1fr); }
 .marketing-split.reverse .marketing-copy { order:2; }
 .sdk-stack { display:grid; gap:14px; }
-.sdk-stack .copy-terminal pre { min-height:0; display:block; }
 .section-head { margin:4px 0 4px; }
 .section-head h2 { margin:8px 0 0; font-size:26px; line-height:1.15; }
 .sdk-stack-note { color:var(--muted); font-size:13px; line-height:1.45; margin:4px 0 0; }
@@ -213,8 +209,6 @@ blockquote { margin:0 0 12px; padding-left:14px; border-left:3px solid var(--gre
 .card-label { display:inline-flex; color:var(--green); background:var(--chip-bg); border:1px solid var(--chip-border); border-radius:999px; padding:4px 8px; font-size:11px; font-weight:800; text-transform:uppercase; letter-spacing:.06em; }
 .marketing-card.featured .card-label { color:var(--tr-legacy-7be0b1, #7be0b1); background:var(--tr-legacy-19a06d-1f, rgb(25,160,109,.12)); border-color:var(--tr-legacy-7be0b1-4c, rgb(123,224,177,.3)); }
 .microcopy { font-size:12px !important; color:var(--muted) !important; }
-/* A sign-up note set at a readable 15px, for pages that want it larger than .microcopy. */
-.cta-note.cta-note-readable { font-size:15px; color:var(--muted); }
 .flow-steps { display:grid; grid-template-columns:repeat(4,1fr); gap:10px; }
 .flow-steps div { background:var(--code-bg); color:var(--code-ink); border:1px solid var(--code-line); border-radius:var(--tr-square, 8px); padding:16px; }
 .flow-steps span { display:inline-grid; place-items:center; width:28px; height:28px; border-radius:50%; color:var(--tr-color-accent-ink); background:var(--tr-legacy-7be0b1, #7be0b1); font-weight:850; font-size:13px; margin-bottom:14px; }
@@ -966,3 +960,8 @@ input, select { width:100%; border:1px solid var(--line); border-radius:var(--tr
   .video-embed, .video-embed-play { transition:none; }
   .video-embed:hover .video-embed-play { transform:none; }
 }
+/* The starter-credit line under a hero's sign-up button: body size and primary
+   colour so the offer reads as part of the pitch, not as fine print. */
+/* One look wherever the free-tokens line sits (heroes, article bodies, sign-up bands): page
+   rules for paragraphs and notes must not resize or dim it. */
+.hero-free-note { margin:0; font-size:16px !important; font-weight:500; line-height:1.5; color:var(--tr-color-text-primary) !important; }

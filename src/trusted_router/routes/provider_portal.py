@@ -120,6 +120,7 @@ def register_provider_portal_routes(app: FastAPI) -> None:
             current_workspace_id="",
             console_next_path=f"/provider/{grant.provider}",
             provider_mode=True,
+            pool_enabled=settings.auction_enabled,
             grants=context.grants,
             selected_provider=grant.provider,
             selected_role=grant.role,

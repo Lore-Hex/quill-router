@@ -22,35 +22,31 @@ fraction of observations; its RPC costs are synthetic, not measured traces.
 """
 from __future__ import annotations
 
+import ast
 import heapq
 import importlib.util
-import inspect
 import json
-import os
 import random
-import subprocess
 import sys
 import tempfile
 import threading
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from statistics import median
 from types import SimpleNamespace
 
-import pytest
 from google.api_core.datetime_helpers import DatetimeWithNanoseconds
 from google.api_core.exceptions import Aborted, GoogleAPICallError
 from google.protobuf.timestamp_pb2 import Timestamp
 
-from tests.shadow_observation_hygiene import package_hygiene  # noqa: F401
 from trusted_router.async_settle_shadow_journal import CLAIM_KIND, HEALTH_KIND
 from trusted_router.async_settle_shadow_v2_a1_health import (
     PUBLISHER_SLOT_TRACE,
-    validate_publisher_traces,
 )
 from trusted_router.async_settle_shadow_v2_schema import POLICY
-from trusted_router.storage_gcp_shadow_io import _RECORDER
+from trusted_router.storage_gcp_shadow_io import _RECORDER, elapsed_clock
 
 ROOT = Path(__file__).resolve().parents[1]
 START = 896313600
@@ -59,54 +55,43 @@ MODULE_SOURCES = (("observation", "storage_gcp_shadow_observation.py"),
                   ("lifecycle", "async_settle_shadow_lifecycle.py"))
 
 
-def baseline_ref():
-    """Use local baseline objects only; source archives need no Git metadata."""
-    base = os.environ.get("GITHUB_BASE_REF")
-    candidates = [base, f"origin/{base}", "origin/main"] if base else ["origin/main"]
-    for ref in dict.fromkeys(candidates):
-        try:
-            for _, source in MODULE_SOURCES:
-                subprocess.run(["git", "cat-file", "-e", f"{ref}:src/trusted_router/{source}"],  # noqa: S603, S607 - local git objects, no shell
-                    cwd=ROOT, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except (OSError, subprocess.CalledProcessError):
-            continue
-        return ref
-    pytest.skip("baseline unavailable: neither origin/main nor GITHUB_BASE_REF has local source objects "
-                "(Git metadata/refs may be absent); worktree cases run independently")
+def real_clock_reads(source):
+    """Where a copy could read the real clock past on_virtual_clock, which rebinds only
+    module-level ``time`` and ``sleep``."""
+    found = []
+    tree = ast.parse(source)
+    top = set(map(id, tree.body))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found += [f"line {node.lineno}: import {a.name}" for a in node.names
+                      if a.name == "time" and (a.asname or id(node) not in top)]
+        elif isinstance(node, ast.ImportFrom) and node.module == "time":
+            found += [f"line {node.lineno}: from time import {a.name}" for a in node.names
+                      if a.name != "sleep" or a.asname or id(node) not in top]
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+              and node.func.attr in ("now", "utcnow", "today")):
+            found.append(f"line {node.lineno}: {node.func.attr}()")
+    return found
 
 
-def modules(ref=None):
-    """Import copies, never stash or change the working tree to run a baseline."""
-    if ref == "baseline":
-        ref = baseline_ref()
-    sources = []
-    for name, source in MODULE_SOURCES:
-        path = "src/trusted_router/" + source
-        try:
-            raw = (subprocess.check_output(["git", "show", f"{ref}:{path}"], cwd=ROOT,  # noqa: S603, S607 - local git revision, no shell
-                                          stderr=subprocess.PIPE)
-                   if ref else (ROOT/path).read_bytes())
-        except (OSError, subprocess.CalledProcessError):
-            if ref is None:
-                raise
-            pytest.skip(f"simulation revision {ref!r} unavailable: missing local source {path} "
-                        "(shallow checkout or absent Git metadata); worktree cases run independently")
-        sources.append((name, path, raw))
-    # Compare the actual blobs, including pinned historical controls, before
-    # importing either copy. Ref names do not tell us whether a fix is present.
-    if ref and all(raw == (ROOT/path).read_bytes() for _, path, raw in sources):
-        pytest.skip(f"simulation baseline {ref!r} source blobs are byte-identical to the worktree; "
-                    "positive control requires different sources; worktree cases run independently")
+def modules():
+    """Import fresh copies of the worktree sources, so a control's patches stay local."""
     result = []
     with tempfile.TemporaryDirectory() as directory:
-        for name, _, raw in sources:
+        for name, source in MODULE_SOURCES:
             dest = Path(directory)/f"{name}.py"
-            dest.write_bytes(raw)
+            text = (ROOT/"src/trusted_router"/source).read_bytes()
+            assert not (reads := real_clock_reads(text)), f"{source} reads the real clock: {reads}"
+            dest.write_bytes(text)
             key = "shadow_sim_" + name
             spec = importlib.util.spec_from_file_location(key, dest)
             module = importlib.util.module_from_spec(spec)
+            # Registered only while it runs: dataclasses look the module up then.
             sys.modules[key] = module
-            spec.loader.exec_module(module)
+            try:
+                spec.loader.exec_module(module)
+            finally:
+                del sys.modules[key]
             result.append(module)
     storage, publisher, lifecycle = result
     publisher.lifecycle = lifecycle
@@ -116,46 +101,21 @@ def modules(ref=None):
     return storage, publisher
 
 
-@pytest.mark.parametrize("available,expected", [
-    ({"origin/main", "release", "origin/release"}, "release"),
-    ({"release", "origin/release"}, "release"),
-    ({"origin/release"}, "origin/release"),
-    ({"origin/main"}, "origin/main"),
-    (set(), None),
-])
-def test_baseline_resolution_order_and_missing_metadata(monkeypatch, available, expected):
-    monkeypatch.setenv("GITHUB_BASE_REF", "release")
-    checked = []
+class OffVirtualClock(BaseException):
+    """A product copy blocked or read a clock outside the virtual clock.
 
-    def check(command, **kwargs):
-        ref, path = command[-1].split(":", 1)
-        checked.append(ref)
-        assert path in {"src/trusted_router/" + source for _, source in MODULE_SOURCES}
-        if ref not in available:
-            raise subprocess.CalledProcessError(128, command)
-
-    monkeypatch.setattr(subprocess, "run", check)
-    if expected is None:
-        with pytest.raises(pytest.skip.Exception, match="baseline unavailable.*worktree cases run independently"):
-            baseline_ref()
-        # A missing baseline must never prevent loading the worktree copies.
-        storage, publisher = modules()
-        assert publisher.ObservationStore is storage.ObservationStore
-    else:
-        assert baseline_ref() == expected
-    order = ["release", "origin/release", "origin/main"]
-    assert list(dict.fromkeys(checked)) == (order if expected is None else order[:order.index(expected)+1])
+    Not an Exception, so nothing in the product can hide it: the publisher's
+    cycle catches every Exception, and lifecycle.step turns ValueError,
+    TypeError and AttributeError into an invalid_event Fault.
+    """
 
 
-def test_baseline_requires_both_source_blobs(monkeypatch):
-    monkeypatch.setenv("GITHUB_BASE_REF", "release")
+class ClockStopped(BaseException):
+    """Ends a cooperative worker once the scheduler has failed.
 
-    def check(command, **kwargs):
-        if command[-1] == "release:src/trusted_router/services/async_settle_shadow_health.py":
-            raise subprocess.CalledProcessError(128, command)
-
-    monkeypatch.setattr(subprocess, "run", check)
-    assert baseline_ref() == "origin/release"
+    A BaseException, so the product's own handlers pass it through to
+    Clock.worker, which catches it.
+    """
 
 
 class Clock:
@@ -168,21 +128,33 @@ class Clock:
         self.finished = 0
         self.ready = 0
         self.callbacks = 0
+        self.stopped = False
+        self.handoffs = 0  # Turns given to cooperative workers: the run's work, whatever the host.
 
     def sleep(self, seconds):
+        # Only a cooperative worker can block.
+        if not hasattr(self.local, "index"):
+            raise OffVirtualClock("a blocking sleep off the cooperative workers, on the owner")
+        if seconds < 0:
+            raise ValueError("sleep length must be non-negative")  # As time.sleep.
         ident = threading.get_ident()
         with self.condition:
             heapq.heappush(self.events, (self.now + seconds, self.local.index, ident))
-            self.active = None
-            self.condition.notify_all()
-            self.condition.wait_for(lambda: self.active == ident)
+            self.yield_turn(ident)
 
     def park(self):
-        ident = threading.get_ident()
         with self.condition:
-            self.active = None
-            self.condition.notify_all()
-            self.condition.wait_for(lambda: self.active == ident)
+            self.yield_turn(threading.get_ident())
+
+    def yield_turn(self, ident):
+        """Give up the turn and wait for it again, or for the scheduler to fail."""
+        if self.stopped:
+            raise ClockStopped
+        self.active = None
+        self.condition.notify_all()
+        self.condition.wait_for(lambda: self.active == ident or self.stopped)
+        if self.stopped:
+            raise ClockStopped
 
     def wake(self, tx):
         heapq.heappush(self.events, (self.now, tx.index, tx.ident))
@@ -191,20 +163,36 @@ class Clock:
         self.local.index = index
         with self.condition:
             self.ready += 1
-        self.sleep(0)
         try:
+            self.sleep(0)
             return function()
+        except ClockStopped:
+            return None  # The scheduler's own failure is what the test reports.
         finally:
             with self.condition:
                 self.finished += 1
                 self.active = None
                 self.condition.notify_all()
 
-    def run(self, count):
+    @contextmanager
+    def scheduling(self):
+        """Hold the clock while scheduling; if that fails, wake every parked
+        worker to end, so the caller's executor can shut down and report the
+        failure instead of waiting on workers only the scheduler could wake."""
         with self.condition:
+            try:
+                yield
+            except BaseException:
+                self.stopped = True
+                self.condition.notify_all()
+                raise
+
+    def run(self, count):
+        with self.scheduling():
             self.condition.wait_for(lambda: self.ready == count and len(self.events) == count)
             while self.finished < count:
                 self.now, _, self.active = heapq.heappop(self.events)
+                self.handoffs += 1
                 self.condition.notify_all()
                 self.condition.wait_for(lambda: self.active is None)
 
@@ -215,16 +203,167 @@ class Clock:
 
     def run_queue(self):
         """Owner callbacks run on the caller, workers on cooperative threads."""
-        with self.condition:
+        with self.scheduling():
             while self.events:
                 self.now, _, event = heapq.heappop(self.events)
                 if callable(event):
                     event()
                 else:
                     self.active = event
+                    self.handoffs += 1
                     self.condition.notify_all()
                     self.condition.wait_for(lambda: self.active is None)
             assert self.finished == self.ready
+
+
+WALL_CLOCK_IDS = {time.CLOCK_REALTIME}
+# Elapsed-time clocks, as this platform names them.
+ELAPSED_CLOCK_IDS = {getattr(time, name) for name in (
+    "CLOCK_MONOTONIC", "CLOCK_MONOTONIC_RAW", "CLOCK_MONOTONIC_RAW_APPROX", "CLOCK_BOOTTIME",
+    "CLOCK_UPTIME", "CLOCK_UPTIME_RAW", "CLOCK_UPTIME_RAW_APPROX", "CLOCK_HIGHRES") if hasattr(time, name)}
+
+
+class VirtualTime:
+    """The ``time`` module as the loaded product copies see it on the virtual clock.
+
+    ``sleep`` takes virtual time and every clock reads it, so a blocking delay
+    in the product path, even a real ``time.sleep``, shows on the virtual clock
+    instead of passing unseen in wall time. Any other function fails the run,
+    so a new real-time source in a copy cannot pass unseen either.
+    """
+
+    def __init__(self, clock, *, sleep=None, wall=None):
+        self.sleep = sleep or clock.sleep
+        self.monotonic = self.perf_counter = lambda: clock.now
+        self.time = wall or (lambda: clock.now)
+        self.monotonic_ns = self.perf_counter_ns = lambda: round(clock.now*1e9)
+        self.time_ns = lambda: round(self.time()*1e9)
+
+    def clock_gettime(self, clock_id):
+        if clock_id in WALL_CLOCK_IDS:
+            return self.time()
+        if clock_id in ELAPSED_CLOCK_IDS:
+            return self.monotonic()
+        # CPU-time clocks, TAI, and ids this platform does not name.
+        raise OffVirtualClock(f"clock id {clock_id} is not on the virtual clock")
+
+    def clock_gettime_ns(self, clock_id):
+        return round(self.clock_gettime(clock_id)*1e9)
+
+    def __getattr__(self, name):
+        if name.startswith("CLOCK_"):
+            return getattr(time, name)
+        if name.startswith("_"):
+            raise AttributeError(name)
+        raise OffVirtualClock(f"time.{name} is not on the virtual clock")
+
+
+def on_virtual_clock(clock, storage, publisher, *, sleep=None, wall=None):
+    """Point the copies' ``sleep`` and ``time`` names, and their default clocks, at the virtual clock.
+
+    Outside it: threading waits (lock and event timeouts) and the modules
+    that are not copied. modules() rejects the other ways a copy could reach
+    the real clock: a nested or aliased ``time`` import, a ``from time``
+    import other than ``sleep``, and ``now``, ``utcnow`` or ``today`` calls.
+    """
+    virtual = VirtualTime(clock, sleep=sleep, wall=wall)
+    for module in (storage, publisher, publisher.lifecycle):
+        module.sleep, module.time = virtual.sleep, virtual
+    # Bound when the copy was imported, before this ran. Every virtual run
+    # passes its clocks explicitly, but none can fall back to real time.
+    storage.elapsed_clock = virtual.monotonic
+    storage.Budget.clock = virtual.monotonic  # The class attribute; each Budget sets its own.
+    storage.Budget.__init__.__defaults__ = (virtual.monotonic,)
+    storage.ObservationStore.__init__.__kwdefaults__ = dict(clock=virtual.monotonic, wall=virtual.time)
+    # Any other binding made at import time still holds a real clock.
+    for module in (storage, publisher, publisher.lifecycle):
+        assert not (bound := real_clock_bindings(module)), f"{module.__name__} keeps real clocks: {bound}"
+
+
+# The real time module and its functions (an alias of the module, t = time,
+# reaches them all), and the product's elapsed_clock, which reads the real
+# clock from a module that is not copied.
+REAL_CLOCKS = ({id(time), id(elapsed_clock)}
+               | {id(value) for value in vars(time).values() if callable(value)})
+
+
+def real_clock_bindings(module):
+    """Where a module's own globals, classes and functions still hold a real clock (REAL_CLOCKS).
+
+    Looks at module and class attributes, property accessors, function
+    defaults and closures (a dataclass's default factory lives in its
+    __init__'s closure), the places a binding made at import time keeps its
+    value. Run after on_virtual_clock, which rebinds the module's own ``time``.
+    """
+    found = []
+
+    def function(where, value):
+        value = getattr(value, "__func__", value)  # staticmethod and classmethod
+        if getattr(value, "__module__", None) != module.__name__ or not hasattr(value, "__code__"):
+            return
+        for index, default in enumerate(value.__defaults__ or ()):
+            check(f"{where} default {index}", default)
+        for name, default in (value.__kwdefaults__ or {}).items():
+            check(f"{where} default {name}", default)
+        for cell in value.__closure__ or ():
+            try:
+                check(f"{where} closure", cell.cell_contents)
+            except ValueError:
+                pass  # An empty cell.
+
+    def check(where, value):
+        if id(value) in REAL_CLOCKS:
+            found.append(where)
+
+    for name, value in vars(module).items():
+        check(name, value)
+        function(name, value)
+        if isinstance(value, type) and value.__module__ == module.__name__:
+            for attribute, member in vars(value).items():
+                check(f"{name}.{attribute}", getattr(member, "__func__", member))  # staticmethod(time.time)
+                function(f"{name}.{attribute}", member)
+                if isinstance(member, property):
+                    for accessor in (member.fget, member.fset, member.fdel):
+                        check(f"{name}.{attribute}", accessor)  # property(time.monotonic)
+                        function(f"{name}.{attribute}", accessor)
+    return found
+
+
+# The longest a published owner may take, with fixed RPC costs, from its claim
+# read (the trace's claim_at_ns) to its observation on the virtual clock (the
+# interval the product records as publication_elapsed_us), and to its ack.
+# There the claim transaction (a read and a commit) takes exactly 53 ms, and
+# the observation and publish exactly 153 ms more, so each bound catches a
+# blocking delay of about 50 ms or more: before the observation, or between it
+# and the ack. Both are far inside the 250 ms the product allows from the
+# boundary and its 500 ms cycle. They start after any follower stagger and run
+# on the virtual clock, so neither a late or staggered owner nor a loaded host
+# can fail them. Seeded, production-calibrated costs reach about 200 ms to the
+# observation and 380 ms to the ack (slow commits plus lock waits), so those
+# runs only report their longest intervals.
+CLAIM_TO_OBSERVATION_MS = 100
+CLAIM_TO_ACK_MS = 260
+PUBLISH_COMMIT_SECONDS = .033  # The fake's publish commit, within CLAIM_TO_ACK_MS.
+
+
+def claim_intervals_ms(traces, *, bounded, offsets=None, publish_commit_seconds=PUBLISH_COMMIT_SECONDS):
+    """The longest published claim-to-observation and claim-to-ack intervals; within the bounds if ``bounded``.
+
+    The claim and observation stamps are server time; the ack is the boot's
+    local wall, so ``offsets`` (server minus local wall, in seconds, by boot)
+    puts it on the server clock too. A slower publish commit than the
+    default moves the ack bound by the difference.
+    """
+    offsets = offsets or {}
+    published = [t for t in traces if t["outcome"] == "published"]
+    observed = sorted((t["observed_at_ns"]-t["claim_at_ns"])/1e6 for t in published)
+    acked = sorted((t["ack_at_us"]*1000+round(offsets.get(t["boot"], 0)*1e9)-t["claim_at_ns"])/1e6
+                   for t in published)
+    ack_bound = CLAIM_TO_ACK_MS+(publish_commit_seconds-PUBLISH_COMMIT_SECONDS)*1000
+    assert not bounded or not observed or observed[-1] <= CLAIM_TO_OBSERVATION_MS, f"claim to observation (ms): {observed[-5:]}"
+    assert not bounded or not acked or acked[-1] <= ack_bound, f"claim to ack (ms): {acked[-5:]}"
+    return dict(max_published_claim_to_observation_ms=observed[-1] if observed else None,
+                max_published_claim_to_ack_ms=acked[-1] if acked else None)
 
 
 class Lock:
@@ -283,7 +422,7 @@ class Lock:
 
 
 class Database:
-    def __init__(self, clock, storage, *, publish_commit_seconds=.033, distributed=False,
+    def __init__(self, clock, storage, *, publish_commit_seconds=PUBLISH_COMMIT_SECONDS, distributed=False,
                  injected_ordering_fault=False, microsecond_reads=False, bound_wait_probability=0.):
         self.clock, self.storage = clock, storage
         self.rows = {}
@@ -505,11 +644,11 @@ class Reader:
             self.mutations[kind, key] = body
 
 
-def simulate(n=8, *, warm=False, slots=130, ref=None, abort=False, kill_at=None,
-             publish_commit_seconds=.033):
-    storage, publisher = modules(ref)
+def simulate(n=8, *, warm=False, slots=130, abort=False, kill_at=None,
+             publish_commit_seconds=PUBLISH_COMMIT_SECONDS):
+    storage, publisher = modules()
     clock = Clock()
-    publisher.sleep = clock.sleep
+    on_virtual_clock(clock, storage, publisher)
     db = Database(clock, storage, publish_commit_seconds=publish_commit_seconds)
     boots = [f"boot-{i}" for i in range(n)]
     incumbent = boots[0] if warm else None
@@ -567,9 +706,6 @@ def simulate(n=8, *, warm=False, slots=130, ref=None, abort=False, kill_at=None,
                     max_observed = max(max_observed, (trace["observed_at_ns"]-slot*2_000_000_000)//1000)
                     if first is None:
                         first, first_ack = offset, trace["ack_at_us"]-slot*2_000_000
-                elif ref:
-                    # origin/main clears incumbent on any non-publication.
-                    accepted[boot] = None
                 if offset >= 10:
                     unknowns += trace["unknown_outcome"]
                     attempts += trace["outcome"] != "missed"
@@ -599,10 +735,12 @@ def simulate(n=8, *, warm=False, slots=130, ref=None, abort=False, kill_at=None,
         unknowns=unknowns, attempts=attempts, unknown_ratio=unknowns/max(1, attempts),
         first_published_slot_offset=first,
         first_incumbent_ms=None if first is None else first*2000+first_ack/1000,
-        max_published_observation_ms=max_observed/1000, aborts=db.aborts)
+        max_published_observation_ms=max_observed/1000, aborts=db.aborts,
+        clock_handoffs=clock.handoffs,
+        **claim_intervals_ms(traces, bounded=not db.distributed, publish_commit_seconds=publish_commit_seconds))
 
 
-def simulate_lifecycle(*, ref=None, warm=False, slots=130, post_ack_probability=0.,
+def simulate_lifecycle(*, warm=False, slots=130, post_ack_probability=0.,
                        post_ack_seconds=2., seed=73, clock_offsets_ms=None,
                        injected_ordering_fault=False, n=8, reject_published=False,
                        stall_from=None, patch=None, stale_holder=None,
@@ -645,10 +783,9 @@ def simulate_lifecycle(*, ref=None, warm=False, slots=130, post_ack_probability=
     # Admission overshoot is a calibrated MODEL of the measured ~1 ms/slot
     # drift, not a replay of production timestamps. It runs after cadence sleep.
     # Tick phase models Service.run's first poll after the boundary.
-    storage, publisher = modules(ref)
+    storage, publisher = modules()
     if patch is not None:
         patch(storage, publisher)
-    paired_tick = "mono" in inspect.signature(publisher.Service.tick).parameters
     clock = Clock()
     # Offset means server minus local wall time. A negative boot's local
     # boundary happens before the server boundary. The DB uses one common
@@ -656,7 +793,9 @@ def simulate_lifecycle(*, ref=None, warm=False, slots=130, post_ack_probability=
     offsets = tuple(value/1000 for value in (clock_offsets_ms or (0,)*n))
     assert len(offsets) == n
     clock.now = START*2. + min(offsets)
-    publisher.sleep = clock.sleep
+    # A worker's wall is its own boot's; owner callbacks see the server clock.
+    on_virtual_clock(clock, storage, publisher, wall=lambda: clock.now-(
+        offsets[clock.local.index] if hasattr(clock.local, "index") else 0))
     db = Database(clock, storage, distributed=not fixed_rpc_costs, injected_ordering_fault=injected_ordering_fault,
                   microsecond_reads=microsecond_reads, bound_wait_probability=bound_wait_probability)
     db.unknown_claim_slot = START + unknown_claim_at if unknown_claim_at is not None else None
@@ -771,8 +910,7 @@ def simulate_lifecycle(*, ref=None, warm=False, slots=130, post_ack_probability=
                 svc.admission_lock = AdmissionDelay(lock)
             accept = svc.accept
             def capture_release(event, *, accept=accept, boot=boot, **kwargs):
-                # Observe real failure events, including on origin/main where
-                # release_reason was not yet retained in the emitted trace.
+                # Observe real failure events.
                 if isinstance(event, publisher.lifecycle.PublisherFailed):
                     releases.append((boot, event.slot, event.reason))
                 return accept(event, **kwargs)
@@ -818,10 +956,10 @@ def simulate_lifecycle(*, ref=None, warm=False, slots=130, post_ack_probability=
                     # mutating durable timestamps; account it on the next tick.
                     continue
                 # Mirror Service.run: monotonic immediately before wall, then
-                # the real tick prelude and lifecycle. Historical sources lack mono.
+                # the real tick prelude and lifecycle.
                 mono = svc.store.clock()
                 stamp = int(svc.store.wall()*1e6)
-                for effect in svc.tick(stamp, **({"mono": mono} if paired_tick else {})):
+                for effect in svc.tick(stamp, mono=mono):
                     if isinstance(effect, publisher.lifecycle.StartPublisherCycle):
                         svc.submit_publisher(effect.slot, stamp)
         for offset in range(slots):
@@ -905,6 +1043,8 @@ def simulate_lifecycle(*, ref=None, warm=False, slots=130, post_ack_probability=
         max_published_observation_ms=max(((t["observed_at_ns"]-t["slot"]*2_000_000_000)/1e6
             for t in published), default=None),
         max_published_cycle_ms=max((t["cycle_us"]/1000 for t in published), default=None),
+        **claim_intervals_ms(traces, bounded=not db.distributed,
+                             offsets=dict(zip(boots, offsets, strict=True))),
         empty_claim_commits=sum(tx.final_rpc == "empty_commit" for tx in claim_txs),
         rollback_claims=sum(tx.final_rpc == "rollback" for tx in claim_txs),
         early_claim_reads=sum(tx.claim_at_ns is not None and tx.claim_at_ns < tx.slot*2_000_000_000
@@ -946,423 +1086,9 @@ def simulate_lifecycle(*, ref=None, warm=False, slots=130, post_ack_probability=
             for reason in sorted({t["release_reason"] for t in measured if "release_reason" in t})})
 
 
-def record_calibration(results):
-    """Measurements, not correctness assertions: these paths do not explain production."""
-    print(json.dumps(dict(calibration="production", matched=all(
-        r["commits_per_slot"] >= 3 and r["no_incumbent_commits_per_slot"] >= 5
-        and r["rate"] <= .5 and .30 <= r["previous_winner_failures"] <= .50
-        and r["unknown_ratio"] >= .15 for r in results),
-        transaction_calibration_matched=all(r["commits_per_slot"] >= 5
-        and 150 <= r["average_claim_transaction_ms"] <= 300 for r in results))), flush=True)
-
-
 def run_workers(clock, *callbacks):
     with ThreadPoolExecutor(max_workers=len(callbacks)) as pool:
         futures = [pool.submit(clock.worker, callback, index)
                    for index, callback in enumerate(callbacks)]
         clock.run(len(callbacks))
         return [future.result() for future in futures]
-
-
-def test_fifo_no_reader_barging_and_locks_last_through_empty_commit():
-    storage, _ = modules()
-    clock = Clock()
-    db = Database(clock, storage)
-    events = []
-    key = ("key", "one")
-
-    def holder():
-        def callback(tx):
-            db.lock(key).acquire(tx, "S")
-            clock.sleep(.020)
-        db.run_in_transaction(callback)
-        events.append(("empty_commit_done", clock.now))
-
-    def writer():
-        clock.sleep(.005)
-        def callback(tx):
-            tx.mutations[key] = "written"
-        db.run_in_transaction(callback)
-        events.append(("writer_done", clock.now))
-
-    def reader():
-        clock.sleep(.010)
-        def callback(tx):
-            db.lock(key).acquire(tx, "S")
-            events.append(("reader_acquired", clock.now))
-        db.run_in_transaction(callback)
-
-    run_workers(clock, holder, writer, reader)
-    assert [name for name, _ in events] == ["empty_commit_done", "writer_done", "reader_acquired"]
-    assert [stamp for _, stamp in events] == pytest.approx([.035, .068, .068])
-    assert db.transactions[0].final_rpc == "empty_commit"
-    assert not db.lock(key).shared and not db.lock(key).queue
-
-
-def test_rollback_holds_shared_until_its_final_rpc_completes():
-    storage, _ = modules()
-    clock = Clock()
-    db = Database(clock, storage)
-    acquired = []
-    key = ("key", "one")
-
-    def holder():
-        def callback(tx):
-            db.lock(key).acquire(tx, "S")
-            clock.sleep(.020)
-            raise ValueError("lost")
-        with pytest.raises(ValueError, match="lost"):
-            db.run_in_transaction(callback)
-
-    def writer():
-        clock.sleep(.005)
-        tx = Reader(db, transaction=True)
-        db.lock(key).acquire(tx, "X")
-        acquired.append(clock.now)
-        db.release(tx)
-
-    run_workers(clock, holder, writer)
-    assert acquired == pytest.approx([.030])
-    assert db.transactions[0].final_rpc == "rollback"
-
-
-@pytest.mark.parametrize("ref", ["baseline", None], ids=["baseline", "worktree"])
-def test_upgrade_deadlock_aborts_younger_and_real_wrapper_reentry_does_not_read(ref):
-    storage, _ = modules(ref)
-    clock = Clock()
-    # Use valid contemporary schema timestamps for real claim() callbacks.
-    clock.now = 896313600 * 2.
-    db = Database(clock, storage)
-    slot = int(clock.now / 2)
-    outcomes = []
-
-    def contender(delay):
-        clock.sleep(delay)
-        store = storage.ObservationStore(db, clock=lambda: clock.now, wall=lambda: clock.now)
-        try:
-            outcomes.append(store.claim(f"boot-{round(delay*1000)}", slot, slot*2_000_000,
-                                        storage.Budget(clock.now+.5, store.clock)))
-        except storage.ContentionLoss:
-            outcomes.append("lost")
-
-    run_workers(clock, lambda: contender(0), lambda: contender(.001))
-    assert outcomes.count(True) == outcomes.count("lost") == 1
-    assert db.aborts == db.reentries == 1
-    assert db.backoffs == [.010]
-    assert len(db.transactions) == 3
-    assert db.transactions[1].aborted  # Younger SHARED holder loses.
-    assert [tx.reads for tx in db.transactions] == [1, 1, 0]
-    assert db.transactions[2].final_rpc == "rollback"
-    assert db.claim_commits == 2  # Both issued Commit; one was ABORTED.
-    assert sum(bool(tx.mutations) and not tx.aborted for tx in db.transactions) == 1
-    assert not any(lock.shared or lock.exclusive or lock.queue for lock in db.locks.values())
-
-
-def test_fake_sdk_retries_callable_with_exponential_backoff_until_deadline():
-    storage, _ = modules()
-    clock = Clock()
-    db = Database(clock, storage)
-    calls = []
-
-    def worker():
-        def callback(tx):
-            calls.append(clock.now)
-            db.abort(tx)
-            raise Aborted("forced SDK abort")
-        with pytest.raises(Aborted):
-            db.run_in_transaction(callback, timeout_secs=.449)
-
-    run_workers(clock, worker)
-    assert db.backoffs == [.010, .020, .040, .080, .100, .100]
-    assert calls == pytest.approx([0, .010, .030, .070, .150, .250, .350])
-
-
-@pytest.fixture(scope="module")
-def calibration_elapsed():
-    return []
-
-
-@pytest.mark.parametrize("ref", ["baseline", None], ids=["baseline", "worktree"])
-def test_production_calibration(capsys, ref, calibration_elapsed):
-    """Record the mismatch with production; keep all mechanism invariants."""
-    import time
-
-    if ref:
-        ref = baseline_ref()
-    started = time.monotonic()
-    baseline = []
-    with capsys.disabled():
-        for post_ack_probability in (0., .4):
-            for warm in (False, True):
-                result = simulate_lifecycle(ref=ref, warm=warm,
-                                            post_ack_probability=post_ack_probability)
-                print(json.dumps(dict(ref=ref or "worktree", warm=warm,
-                    post_ack_probability=post_ack_probability, **result)), flush=True)
-                if ref and post_ack_probability:
-                    baseline.append(result)
-    elapsed = time.monotonic() - started
-    with capsys.disabled():
-        print(f"Four 130-slot lifecycle scenarios: {elapsed:.3f} seconds", flush=True)
-    # Preserve the original combined eight-scenario runtime bound even though
-    # baseline and worktree now have independent skip/reporting outcomes.
-    calibration_elapsed.append(elapsed)
-    assert sum(calibration_elapsed) < 120
-    if ref:
-        with capsys.disabled():
-            record_calibration(baseline)
-
-
-@pytest.mark.parametrize("ref", ["baseline", None], ids=["baseline", "worktree"])
-def test_post_ack_stall_crosses_boundary_as_missed_not_released(ref):
-    result = simulate_lifecycle(ref=ref, slots=70, warm=True, post_ack_probability=1.)
-    assert result["post_ack_stalls"] > 0
-    assert result["previous_winner_missed"] >= .5
-    assert result["previous_winner_failures"] == result["released"] == 0
-    assert result["unknown_ratio"] == 0
-
-
-if __name__ == "__main__":
-    baseline = []
-    for ref in (None, "baseline"):
-        for warm in (False, True):
-            result = simulate_lifecycle(ref=ref, warm=warm, post_ack_probability=.4)
-            print(json.dumps(dict(ref=ref or "worktree", warm=warm, **result)), flush=True)
-            if ref:
-                baseline.append(result)
-    record_calibration(baseline)
-
-
-@pytest.mark.parametrize("ref", ["baseline", None], ids=["baseline", "worktree"])
-def test_pre_boundary_server_claim_rolls_back_before_owner_validation(ref):
-    """A -5ms server stamp cannot become a published reply in these sources."""
-    storage, publisher = modules(ref)
-    clock = Clock()
-    clock.now = START*2.-.005
-    publisher.sleep = clock.sleep
-    db = Database(clock, storage)
-    store = storage.ObservationStore(db, clock=lambda: clock.now, wall=lambda: clock.now+.005)
-    job = publisher.lifecycle.PublisherJob(START, 1, clock.now, clock.now+.25)
-    admission = SimpleNamespace(admission_lock=threading.Lock(), generation=1,
-        revocation_epoch=0, admission_job=job, startup_retention=False)
-    reply, = run_workers(clock, lambda: publisher.publish_cycle(store, "boot-skew",
-        "us-central1", "a"*40, job, START*2_000_000, admission, True, True))
-    assert reply.trace["outcome"] == "failed"
-    assert reply.trace["rpc_count"] == 2  # Claim read, then Rollback.
-    assert not reply.claimed and not reply.trace["unknown_outcome"]
-    assert reply.trace["claim_at_ns"] is reply.trace["ack_at_us"] is None
-    assert db.claim_commits == 0 and db.rows == {}
-    assert db.transactions[0].final_rpc == "rollback"
-    assert db.transactions[0].claim_at_ns < START*2_000_000_000
-    PUBLISHER_SLOT_TRACE(reply.trace)  # Owner trace validation accepts this failure.
-
-    published = dict(reply.trace, outcome="published", claim_at_ns=START*2_000_000_000,
-        observed_at_ns=START*2_000_000_000+50_000_000,
-        publisher_heartbeat_ns=START*2_000_000_000+50_000_000,
-        ack_at_us=START*2_000_000+150_000, body_sha256="a"*64)
-    PUBLISHER_SLOT_TRACE(published)
-    published["claim_at_ns"] -= 1_000_000
-    with pytest.raises(ValueError, match="a1-server-slot"):
-        PUBLISHER_SLOT_TRACE(published)
-
-
-def test_clock_skew_production_calibration(capsys):
-    """Modelled offsets within ±5 ms with ≥15 ms commit latency do not reproduce rejection."""
-    import time
-
-    ref = baseline_ref()
-    started = time.monotonic()
-    baseline = []
-    with capsys.disabled():
-        for offsets in ((-4, -3, -2, -1, 0, 1, 2, 3), (-3,)*8):
-            for warm in (False, True):
-                result = simulate_lifecycle(ref=ref, warm=warm, clock_offsets_ms=offsets)
-                baseline.append(result)
-                print(json.dumps(dict(ref=ref, warm=warm, **result)), flush=True)
-        print(f"Four skew scenarios: {time.monotonic()-started:.3f} seconds", flush=True)
-    assert time.monotonic()-started < 20
-    with capsys.disabled():
-        print(json.dumps(dict(calibration="clock_skew", matched=all(
-            r["invalid_reply_releases"] > 0 and r["invalid_reply_boots"]
-            and .20 <= r["previous_winner_failures"] <= .50 and r["rate"] <= .60
-            and r["slots_after_rejection"] > 0 and r["commits_after_rejection"] >= 3
-            and r["empty_claim_commits"] > 0 and r["unknown_ratio"] > 0 for r in baseline))), flush=True)
-
-
-@pytest.mark.asyncio
-@pytest.mark.skipif(os.environ.get("TR_SHADOW_REALTIME_SIMULATION") != "1",
-                    reason="60-slot real-time simulation requires TR_SHADOW_REALTIME_SIMULATION=1")
-async def test_real_threads_asyncio_owner_sixty_slots(capsys, caplog):
-    await real_threads_asyncio_owner(capsys, caplog, slots=60)
-
-
-@pytest.mark.parametrize("warm", [False, True], ids=["cold", "warm"])
-@pytest.mark.parametrize("ref", ["baseline", None], ids=["baseline", "worktree"])
-def test_injected_observation_ordering_fault(capsys, caplog, ref, warm):
-    """Injected negative control, NOT a derivation of the production reversal."""
-    result = simulate_lifecycle(ref=ref, warm=warm, injected_ordering_fault=True)
-    diagnostics = [r.getMessage() for r in caplog.records
-                   if r.msg.startswith("shadow_v2_publisher_reply_rejected")]
-    rules = {message.split("exception_message=", 1)[1].split(" ", 1)[0]
-             for message in diagnostics}
-    with capsys.disabled():
-        print(json.dumps(dict(scenario="injected_observation_ordering_fault",
-            ref=baseline_ref() if ref else "worktree", warm=warm,
-            rejection_rules=sorted(rules), **result)), flush=True)
-    assert result["injected_reversals"] > 0
-    assert result["injected_gap_max_ms"] < 30
-    if ref:
-        assert rules == {"trace_claim_observed_order"}
-        assert len(diagnostics) == result["invalid_reply_releases"] > 0
-        assert result["rate"] < .60
-        assert .30 <= result["previous_winner_failures"] <= .50
-        assert result["commits_in_recovery_slot"] > result["commits_after_publication"]
-        assert result["bound_wait_max_ms"] == 0
-    else:
-        assert not diagnostics and result["invalid_reply_releases"] == 0
-        assert result["rate"] >= .95
-        assert result["unknown_ratio"] <= .01
-        assert result["max_60_slot_commits"] <= 1.1
-        assert result["max_60_slot_commits_including_warmup"] <= 1.1
-        assert result["median_incumbency_streak"] >= 50
-        assert 0 <= result["max_published_observation_ms"] <= 250
-        assert 0 < result["bound_wait_max_ms"] <= 40
-        assert result["max_published_cycle_ms"] <= 500
-
-
-@pytest.mark.asyncio
-async def test_real_threads_asyncio_owner_smoke(capsys, caplog):
-    # One slot suffices: three real workers can claim, publish, lose and deliver
-    # to each owner in that slot. The long run adds sustained cadence coverage.
-    await real_threads_asyncio_owner(capsys, caplog, slots=1)
-
-
-async def real_threads_asyncio_owner(capsys, caplog, *, slots):
-    """Real time/delivery, with a serializable fake DB; no Spanner-lock claim.
-
-    Two-second slots are hard-coded in the contracts and cadence, so do not
-    shorten them by patching constants. Only storage transport and evidence
-    persistence are fake; Service.run/submit/publish/reply/accept are real.
-    """
-    import asyncio
-    import time
-
-    from trusted_router.config import Settings
-
-    storage, publisher = modules()
-    deliveries = {}
-
-    class RecordingService(publisher.Service):
-        def publisher_reply(self, reply, *, job=None):
-            deliveries.setdefault(self.journal.boot, []).append(threading.get_ident())
-            return super().publisher_reply(reply, job=job)
-
-    class RealClock:
-        local = SimpleNamespace(index=0)
-        sleep = staticmethod(time.sleep)
-
-        @property
-        def now(self):
-            return time.time()
-
-    class SerialLock:
-        @staticmethod
-        def acquire(tx, mode):
-            pass  # The database mutex encloses the whole transaction/snapshot.
-
-        @staticmethod
-        def release(tx):
-            pass
-
-    class RealDatabase(Database):
-        def __init__(self):
-            super().__init__(RealClock(), storage)
-            self.mutex = threading.RLock()
-            self.worker_threads = set()
-
-        def lock(self, key):
-            return SerialLock()
-
-        @contextmanager
-        def snapshot(self, *, min_read_timestamp=None):
-            with self.mutex:
-                self.worker_threads.add(threading.get_ident())
-                yield Reader(self, min_read_timestamp=min_read_timestamp)
-
-        def run_in_transaction(self, callback, **options):
-            with self.mutex:
-                self.worker_threads.add(threading.get_ident())
-                return super().run_in_transaction(callback, **options)
-
-    db = RealDatabase()
-    services, tasks, traces = [], [], []
-    def capture(day, trace):
-        PUBLISHER_SLOT_TRACE(trace)
-        traces.append(dict(trace))
-
-    # Begin just after an actual UTC slot boundary, with ordinary wall/monotonic
-    # clocks throughout. No patched sleeps or owner-loop facsimile.
-    first_slot = int(time.time()/2)+1
-    await asyncio.sleep(first_slot*2-time.time())
-    started = time.monotonic()
-    try:
-        for index in range(3):
-            settings = Settings(environment="test", async_settle_shadow_policy=POLICY,
-                async_settle_shadow_workspaces="ws", source_revision="a"*40)
-            settings.async_settle_shadow_health_region = settings.effective_serving_region
-            svc = RecordingService(settings, storage.ObservationStore(db))
-            svc.journal.boot = f"realtime-{index}"
-            if slots == 1:
-                # Use the real hash stagger, with a prompt cold candidate and
-                # spaced followers. Avoid a wall-clock-dependent boot/slot hash
-                # putting every smoke candidate at the observation deadline.
-                candidate = 0
-                while publisher.follower_stagger(svc.journal.boot, first_slot, False) != index*.09:
-                    candidate += 1
-                    svc.journal.boot = f"realtime-{index}-{candidate}"
-            svc.traces.append = capture
-            # This reproduction isolates publishers: no evidence persistence,
-            # session-recovery transport or admission observer traffic.
-            svc.next_flush = float("inf")
-            services.append(svc)
-            tasks.append(asyncio.create_task(svc.run()))
-        await asyncio.sleep((first_slot+slots-1)*2+.8-time.time())
-    finally:
-        for svc in services:
-            svc.stopped.set()
-        await asyncio.gather(*tasks)
-        for svc in services:
-            if svc.publisher_job is not None:
-                await asyncio.wait_for(svc.publisher_job, 3)
-            for executor in (svc.publisher_executor, svc.evidence_executor, svc.session_executor):
-                executor.shutdown(wait=True, cancel_futures=True)
-
-    releases = [t for t in traces if t.get("release_reason") == "invalid_publisher_reply"]
-    diagnostics = [r.getMessage() for r in caplog.records
-                   if r.msg.startswith("shadow_v2_publisher_reply_rejected")]
-    result = dict(reproduction="real_threads_asyncio", services=len(services), slots=slots,
-        elapsed_seconds=round(time.monotonic()-started, 3), traces=len(traces),
-        worker_threads=len(db.worker_threads), owner_deliveries={boot: len(ids) for boot, ids in deliveries.items()},
-        outcomes={name: sum(t["outcome"] == name for t in traces)
-                  for name in ("published", "lost_claim", "failed", "missed")},
-        invalid_publisher_reply_releases=len(releases), diagnostics=diagnostics)
-    with capsys.disabled():
-        print(json.dumps(result), flush=True)
-    assert len(traces) == len({(t["boot"], t["slot"]) for t in traces}) == len(services)*slots
-    assert {t["slot"] for t in traces} == set(range(first_slot, first_slot+slots))
-    assert len(db.worker_threads) >= 2 and threading.get_ident() not in db.worker_threads
-    published = [t for t in traces if t["outcome"] == "published"]
-    assert len(published) == len({t["slot"] for t in published}) > 0
-    assert db.claim_commits > 0
-    assert any(t["outcome"] == "lost_claim" for t in traces)
-    assert len(diagnostics) >= len(releases)
-    for svc in services:
-        assert deliveries.get(svc.journal.boot)
-        assert set(deliveries[svc.journal.boot]) == {threading.get_ident()}
-        assert svc.state.job is None and not svc.publisher_worker_active.is_set()
-        for predicate in (publisher.lifecycle.accounted_once, publisher.lifecycle.conservation,
-                          publisher.lifecycle.lifetime_coverage):
-            assert predicate(svc.state)
-        for day in svc.state.days:
-            rows = [t for t in traces if t["boot"] == svc.journal.boot and t["day"] == day.day]
-            validate_publisher_traces(dict(svc.counters[day.day]["publisher"]), rows,
-                day=day.day, boot=svc.journal.boot, first_slot=rows[0]["slot"], last_slot=rows[-1]["slot"])

@@ -309,11 +309,11 @@
     "scripts/deploy/spanner_reliability.sh": {
       "run source_gc spanner databases ddl update \"$SPANNER_DATABASE_ID\" \\": {
         "count": 1,
-        "reason": "Reliability provisioning repeats the reviewed infra.sh seven-day PITR database option; no table/index migration."
+        "reason": "Reliability provisioning repeats the reviewed infra.sh one-day PITR database option; no table/index migration."
       },
-      "--ddl=\"ALTER DATABASE \\`${SPANNER_DATABASE_ID}\\` SET OPTIONS (version_retention_period = '7d')\"": {
+      "--ddl=\"ALTER DATABASE \\`${SPANNER_DATABASE_ID}\\` SET OPTIONS (version_retention_period = '1d')\"": {
         "count": 1,
-        "reason": "Seven-day PITR database option matches the reviewed infra.sh retention setting."
+        "reason": "One-day PITR database option matches the reviewed infra.sh retention setting."
       }
     },
     "scripts/deploy/spanner_zero_downtime_cutover.sh": {
@@ -336,12 +336,6 @@
       "--ddl='CREATE TABLE tr_entities (kind STRING(64) NOT NULL, id STRING(512) NOT NULL, body STRING(MAX) NOT NULL, updated_at TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp=true)) PRIMARY KEY (kind, id)'": {
         "count": 1,
         "reason": "Cutover duplicate of the infra.sh tr_entities base table, including the commit-timestamp option and primary key."
-      }
-    },
-    "scripts/lightning/activate_web.py": {
-      "operator.gc(\"sql\", \"databases\", \"create\", \"funding\", \"--instance=\" + INSTANCE)": {
-        "count": 1,
-        "reason": "Creates the standalone Lightning PostgreSQL database via gcloud sql, not a Spanner database."
       }
     },
     "src/trusted_router/storage_gcp_authorize.py": {

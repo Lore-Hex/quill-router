@@ -20,6 +20,7 @@ from scripts.pricing.base import (
     fetch_html,
     validate,
 )
+from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.manifest import (
     apply_canary_results,
     models_requiring_canary,
@@ -142,7 +143,7 @@ def fetch() -> ProviderPricingResult:
         follow_redirects=True,
         transport=transport,
     ) as client:
-        response = client.get(
+        response = catalog_get(client,
             URL,
             headers={
                 "Authorization": f"Bearer {api_key}",

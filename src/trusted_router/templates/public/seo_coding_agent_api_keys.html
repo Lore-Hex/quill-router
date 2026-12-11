@@ -1,0 +1,31 @@
+{% extends "public/_base.html" %}
+{% block body %}
+<div class="content-reader" data-content-toc><article class="content-document">
+<section class="content-section">
+<h2>Connect your key to the client that will use it</h2>
+<p>For Codex, configure a named provider with its endpoint and the environment variable holding your gateway key. For Cursor, start in Settings → Models and choose the provider supported by your installation. One TrustedRouter key works in both, and in Claude Code and OpenCode. Give each agent its own key with a <a href="/docs/spend-controls">spend limit</a>.</p>
+<p>Try one small task before moving a project. Ask the agent to read a fixture and report its first field. Check that the chosen model answered and that the tool result came back into the conversation. That gives you a working reference when you later change providers, keys or models.</p>
+</section>
+<section class="content-section"><h2>Codex API key and custom provider configuration</h2>
+<p>Codex supports custom provider configuration. The example below selects a Responses-compatible gateway and reads the credential from the environment. Swap in any model ID from <a href="/models">the catalog</a>, and merge the settings into your existing configuration.</p><pre><code>model = "{{ opencode_model.id if opencode_model else 'trustedrouter/cheap' }}"
+model_provider = "trustedrouter"
+
+[model_providers.trustedrouter]
+name = "TrustedRouter"
+base_url = "https://api.trustedrouter.com/v1"
+env_key = "TRUSTEDROUTER_API_KEY"
+wire_api = "responses"</code></pre><p>Check the <a href="https://developers.openai.com/codex/config-advanced/">official Codex configuration reference</a> for your version. This setup works with the chat models in our catalog, so you can try DeepSeek, Claude or Kimi in Codex. Test the agent features you rely on before migrating.</p>
+</section>
+<section class="content-section"><h2>Codex with OpenRouter or another gateway</h2>
+<p>Use a separate provider name for each connection, and pair its base URL with the corresponding credential. Each gateway issues its own key. Compare the same task and explicit model ID where both catalogs offer it; preserve the working configuration until the new route passes your checks.</p><p>Our <a href="/compare/openrouter">gateway comparison</a> covers the broader choice. Use <a href="/best-llm-for-coding">cost per accepted patch</a> to assess value rather than comparing one input-token price.</p>
+</section>
+<section class="content-section"><h2>Cursor API keys and custom endpoint limits</h2>
+<p>Cursor documents key setup under Settings → Models. Its <a href="https://prod.cursor.com/help/models-and-usage/api-keys">API key guide</a> says custom keys cover chat models, while Tab completion keeps using Cursor's built-in models. It also explains that requests pass through Cursor's backend for prompt construction and that its own ZDR policy does not apply to BYOK traffic.</p><p>For Cursor with OpenRouter, DeepSeek or TrustedRouter, confirm that your installed version exposes a suitable custom endpoint and supports the model's request format. If your Cursor version can't connect to the model you want, <a href="/docs/opencode">OpenCode</a> can: run <code>/connect</code>, pick TrustedRouter, then run <code>/models</code>.</p>
+</section>
+<section class="content-section"><h2>Verify before moving your real project</h2>
+<div class="model-table-wrap"><table data-reference-table><thead><tr><th scope="col">Check</th><th scope="col">Why it matters</th></tr></thead><tbody><tr><td>Credential and base URL</td><td>Prevents sending a key to the wrong service.</td></tr><tr><td>Model ID and API format</td><td>Makes sure the client and model use the same API format.</td></tr><tr><td>Streaming and tool round trip</td><td>Shows the agent can use tools, not just chat.</td></tr><tr><td>Cost and limits</td><td>App charges and model-provider charges may be separate.</td></tr><tr><td>Editor, gateway and upstream privacy</td><td>Your editor, the gateway and the model provider all see your code, so choose providers that meet your privacy needs.</td></tr></tbody></table></div><p>Start with a non-sensitive test project, confirm a small edit and run its tests. Keep secrets in the supported credential store or environment. For Claude Code, use the dedicated <a href="/docs/claude-code">Messages gateway guide</a>; for common endpoints and smoke tests, see <a href="/docs/agent-setup">agent setup</a>.</p>
+</section>
+<p class="microcopy">Documentation reviewed November 20, 2026.</p>
+</article></div>
+{% include "public/_comparison_guide_links.html" %}
+{% endblock %}

@@ -41,11 +41,13 @@ import (
 // compares under Python's.
 
 // recordingCache is a KeyCache that counts the evictions Python's refusals
-// make.
+// make: evicted the lookup hashes evicted with their workspace (Evict),
+// keys those evicted alone (EvictKey), workspaces the workspaces.
 type recordingCache struct {
 	KeyCache
 	mu         sync.Mutex
 	evicted    []string
+	keys       []string
 	workspaces []string
 	slow       time.Duration
 	// more is added to the cache's own counts, as a test makes them grow.
@@ -77,16 +79,18 @@ func (c *recordingCache) Counters() gwstate.Counters {
 	n.Unrefreshed += c.more.Unrefreshed
 	n.Dropped += c.more.Dropped
 	n.ReadFailures += c.more.ReadFailures
+	n.ReadTimeouts += c.more.ReadTimeouts
 	return n
 }
 
-// grow adds to the cache's counts.
+// grow adds to the cache's counts; a failed read in each two timed out.
 func (c *recordingCache) grow(unrefreshed, dropped, failures int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.more.Unrefreshed += unrefreshed
 	c.more.Dropped += dropped
 	c.more.ReadFailures += failures
+	c.more.ReadTimeouts += failures / 2
 }
 
 func (c *recordingCache) Evict(lookupHash string) {
@@ -94,6 +98,13 @@ func (c *recordingCache) Evict(lookupHash string) {
 	c.evicted = append(c.evicted, lookupHash)
 	c.mu.Unlock()
 	c.KeyCache.Evict(lookupHash)
+}
+
+func (c *recordingCache) EvictKey(lookupHash string) {
+	c.mu.Lock()
+	c.keys = append(c.keys, lookupHash)
+	c.mu.Unlock()
+	c.KeyCache.EvictKey(lookupHash)
 }
 
 func (c *recordingCache) EvictWorkspace(workspace string) {
@@ -183,7 +194,7 @@ func storedRows(t *testing.T, c authorizeCase) store.AuthorizationForCompare {
 // share.
 type fakePython struct {
 	server    *httptest.Server
-	transport *http.Transport
+	transport http.RoundTripper
 	respond   atomic.Pointer[func(http.ResponseWriter)]
 	// hits counts the requests that reached it.
 	hits atomic.Int64
@@ -191,15 +202,36 @@ type fakePython struct {
 
 func newFakePython(t *testing.T) *fakePython {
 	t.Helper()
-	py := &fakePython{transport: &http.Transport{DisableCompression: true, MaxIdleConnsPerHost: 4}}
+	transport := &http.Transport{DisableCompression: true, MaxIdleConnsPerHost: 4}
+	py := &fakePython{transport: transport}
 	py.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		py.hits.Add(1)
 		(*py.respond.Load())(w)
 	}))
 	t.Cleanup(func() {
-		py.transport.CloseIdleConnections()
+		transport.CloseIdleConnections()
 		py.server.Close()
+	})
+	return py
+}
+
+// newLocalPython is a fakePython that answers in the request's own goroutine,
+// with no server: an edge in front of it can run in a synctest bubble, whose
+// clock a connection's goroutines would hold still. In a bubble, send one
+// request at a time: each starts the proxy's flush timer, due at once, and
+// with -race go1.26 crashes when a bubble's goroutines start such timers
+// together (they run on one race context).
+func newLocalPython() *fakePython {
+	py := &fakePython{server: &httptest.Server{URL: "http://python.invalid"}}
+	py.transport = ticketTransport(func(r *http.Request) (*http.Response, error) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		py.hits.Add(1)
+		rec := httptest.NewRecorder()
+		(*py.respond.Load())(rec)
+		resp := rec.Result()
+		resp.Request = r
+		return resp, nil
 	})
 	return py
 }
@@ -257,7 +289,7 @@ func newFullEdge(t *testing.T, f authorizeFile, c authorizeCase, py *fakePython,
 	}
 	keys := []SnapshotKey{{Kid: "routing-snapshot-1", PublicKey: public}}
 	p := policyOf(t, f, c)
-	w := &fakeWorld{c: c}
+	w := &fakeWorld{c: c, snapshot: c.at()}
 	h.cache = &recordingCache{KeyCache: warmCache(t, w, lookupHashOf(c.body()), c.at())}
 	cfg := DecideShadowConfig{Cache: h.cache, Decides: &fakeDecides{}, Rows: h.rows, SampleEvery: 1,
 		ReadsPerSecond: 1e9}
@@ -300,8 +332,17 @@ func (h *fullEdge) send(t *testing.T, c authorizeCase) *httptest.ResponseRecorde
 	req.Header = c.header()
 	rec := httptest.NewRecorder()
 	h.edge.ServeHTTP(rec, req)
-	h.edge.WaitDecideShadow()
+	h.compared()
 	return rec
+}
+
+// compared waits for the requests sent so far to be compared and logs the
+// period's counts, as WaitDecideShadow does, without stopping the shadow:
+// the edge serves on.
+func (h *fullEdge) compared() {
+	h.edge.full.wg.Wait()
+	h.edge.full.funding.unsettled.Wait()
+	h.edge.full.flush()
 }
 
 func answerWith(status int, body []byte, headers ...string) func(http.ResponseWriter) {
@@ -508,7 +549,7 @@ func TestEveryGoldenCaseThroughTheDecideShadow(t *testing.T) {
 	// unavailable; the two past the hold bound pass as stream.hold. With the
 	// policy's fastpath_stream_ceiling (section 12.4, PR 4) three more
 	// streams and one request that does not stream are answered.
-	if classes[ClassAgreeFull] != 195+31+1+5+2+notLeasedRows || rowsAgree != 195+31+1 || notLeasedRows != 1 ||
+	if classes[ClassAgreeFull] != 203+31+1+5+2+notLeasedRows || rowsAgree != 203+31+1 || notLeasedRows != 1 ||
 		affinityAgree != 18 || readBack != 1 ||
 		classes[ClassPythonUnavailable] != 2+1 || classes[ClassPythonAnsweredGoPassed+"."+PassEvaluate] != 1 ||
 		classes[ClassPythonAnsweredGoPassed+"."+PassStreamHold] != 2 {
@@ -1469,7 +1510,8 @@ func TestTheDecideShadowLogsCountsAlone(t *testing.T) {
 	h.edge.full.flush()
 	logs := h.logs.all()
 	if !strings.Contains(logs, fmt.Sprintf("fastpath edge decide shadow: dropped=0 evictions=0 distinct_keys=1 "+
-		"distinct_keys_since=%d cache_unrefreshed=0 cache_dropped=0 cache_read_failures=0", c.at().Unix())) {
+		"distinct_keys_since=%d cache_unrefreshed=0 cache_dropped=0 cache_read_failures=0 cache_read_timeouts=0",
+		c.at().Unix())) {
 		t.Fatalf("the counts line: %s", logs)
 	}
 	if !strings.Contains(logs, "fastpath edge decide shadow: snapshot=golden-snapshot policy=golden-policy agree_full=1 "+
@@ -1560,7 +1602,11 @@ func TestAnUnreadRefusalIsStillARefusal(t *testing.T) {
 		}
 	}
 	h := newFullEdge(t, f, c, nil, nil)
-	h.edge.full.evict(d, pyAnswer{status: 403, why: "bound"}, c.body())
+	// What the answer says is stale is read from the answer as it came: a
+	// 403 by its status alone, a body past every bound or not.
+	past := &http.Response{StatusCode: 403, Header: http.Header{},
+		Body: io.NopCloser(strings.NewReader(strings.Repeat("x", maxShadowResponse+1)))}
+	h.edge.full.evict(d, pyAnswer{status: 403, why: "bound", evict: readAnswerScope(past, nil).result()}, c.body())
 	h.cache.mu.Lock()
 	defer h.cache.mu.Unlock()
 	if len(h.cache.evicted) != 1 || len(h.cache.workspaces) != 1 {
@@ -2398,7 +2444,7 @@ func TestAPinnedReReadPagesAnUndercountAndNotARace(t *testing.T) {
 		if len(calls) != x.requests+wantPinned || pinned != wantPinned {
 			t.Errorf("%s: %d reads, %d at a timestamp, for %d requests", x.name, len(calls), pinned, x.requests)
 		}
-		// Each send is its own period (WaitDecideShadow logs it), so no
+		// Each send is its own period (compared logs it), so no
 		// page is lost to the period's bound.
 		if x.paged && paged != x.requests {
 			t.Errorf("%s: %d pages for %d would-admits", x.name, paged, x.requests)

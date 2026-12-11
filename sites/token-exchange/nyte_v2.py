@@ -99,6 +99,16 @@ PAGES = {
         "builder": "index",
         "body": "index-page.html",
     },
+    # Built for brand v3 only (V3_ONLY_PAGES): it has no pre-v3 body to fall back to.
+    "pool": {
+        "route": "/pool",
+        "label": "Pool",
+        "title": "Pool: batch inference at auction | New York Token Exchange",
+        "description": "A batch auction for AI inference. Name a grade, your max price and how long you can wait; each minute’s auction sets one price, never above a matched buyer’s limit.",
+        "group": "exchange",
+        "menu_description": "Batch inference, priced every minute",
+        "body": "nyte-v2/pool-v3.html",
+    },
     "reserved-terms": {
         "route": "/reserved-tokens-terms",
         "label": None,
@@ -132,6 +142,15 @@ PAGES = {
         "og_title": "Maple, checked. By you, right now.",
         "og_description": "Live attestation evidence for Maple’s confidential AI, verified in your browser.",
         "group": "buy",
+        "menu_description": "",
+    },
+    # Missing-URL routing is configured separately on the New York host matcher.
+    "not-found": {
+        "route": "/404",
+        "label": None,
+        "title": "Page not found | New York Token Exchange",
+        "description": "This page doesn’t exist. Start from the New York Token Exchange home page.",
+        "group": "exchange",
         "menu_description": "",
     },
     "media-kit": {
@@ -185,7 +204,7 @@ def page_added(source: str) -> str:
 HEADER_MENUS = {"buy": "Products", "exchange": "Market"}
 FOOTER_GROUPS = {"buy": "Products", "exchange": "Market", "sell": "For providers"}
 # Kit colour for each menu item's bar, by page key; the group's colour otherwise.
-MENU_COLOURS = {"api": "sky", "cowork": "lime", "buy": "yellow", "index": "yellow", "models": "purple", "deck": "sky"}
+MENU_COLOURS = {"api": "sky", "cowork": "lime", "buy": "yellow", "index": "yellow", "pool": "lime", "models": "purple", "deck": "sky"}
 GROUP_COLOURS = {"buy": "lime", "exchange": "purple", "sell": "sky", "trust": "yellow"}
 TR = "https://trustedrouter.com"
 # TrustedRouter pages shown beside NYTE's own, each placed before the page key it names;
@@ -338,10 +357,13 @@ CITIES = json.loads((HERE / "nyte-cities.json").read_text())
 # that keep the old look. NYTE_BRAND_V3_PREVIEW=1 repaints every page in a local build.
 OLD_BRAND_PAGES = set(json.loads((HERE / "nyte-brand-v3.json").read_text())["old_brand_pages"])
 BRAND_V3_PAGES = set(PAGES) - OLD_BRAND_PAGES
+# Pages that exist only in brand v3: with no old look to restore, listing one in
+# nyte-brand-v3.json leaves it on v3.
+V3_ONLY_PAGES = {"pool"}
 
 
 def uses_brand_v3(page: str) -> bool:
-    return os.environ.get("NYTE_BRAND_V3_PREVIEW") == "1" or page in BRAND_V3_PAGES
+    return os.environ.get("NYTE_BRAND_V3_PREVIEW") == "1" or page in BRAND_V3_PAGES or page in V3_ONLY_PAGES
 
 
 def legacy_share_image_used(market: dict) -> bool:
@@ -457,9 +479,16 @@ def render_nyte(
     if page == "accelerator" and not v3_body:
         accelerator_version = hashlib.sha256((SOURCE / "accelerator.css").read_bytes()).hexdigest()[:12]
         extra_head += f'<link rel="stylesheet" href="/assets/nyte-v2/accelerator.css?v={accelerator_version}">'
+    if page == "not-found":
+        not_found_version = hashlib.sha256((SOURCE / "not-found.css").read_bytes()).hexdigest()[:12]
+        extra_head += '<meta name="robots" content="noindex">'
+        late_head += f'<link rel="stylesheet" href="/assets/nyte-v2/not-found.css?v={not_found_version}">'
     if page == "manage":
         manage_version = hashlib.sha256((SOURCE / "manage.js").read_bytes()).hexdigest()[:12]
         extra_head += f'<meta name="referrer" content="no-referrer"><meta name="robots" content="noindex"><script src="/assets/nyte-v2/manage.js?v={manage_version}" defer></script>'
+    if page == "pool":
+        price_version = hashlib.sha256((SOURCE / "pool-prices.js").read_bytes() + (SOURCE / "pool-prices.css").read_bytes()).hexdigest()[:12]
+        extra_head += f'<link rel="stylesheet" href="/assets/nyte-v2/pool-prices.css?v={price_version}"><script src="/assets/nyte-v2/pool-prices.js?v={price_version}" defer></script>'
     if page == "badge":
         badge_version = hashlib.sha256((SOURCE / "badge-v3.js").read_bytes()).hexdigest()[:12]
         extra_head += f'<script src="/assets/nyte-v2/badge-v3.js?v={badge_version}" defer></script>'
@@ -497,6 +526,8 @@ def render_nyte(
     if content is None:
         body = f"{V3_BODIES[page]}.html" if v3_body else f"{page}.html"
         content = (SOURCE / body).read_text().replace("{{index_panel}}", index_panel())
+    if page == "not-found":
+        content = content.replace("{{band_ink}}", band_svg("band-ink.svg"))
     if v3_body:
         content = (content.replace("{{band_purple}}", band_svg("band-purple.svg"))
                    .replace("{{band_ink}}", band_svg("band-ink.svg"))
@@ -522,6 +553,11 @@ def render_nyte(
         extra_head += '<link rel="icon" href="/assets/nyte-v2/logos/favicon.svg" type="image/svg+xml">'
     # A rebuilt page's own sheet loads after brand-v3.css.
     extra_head += home_head + late_head
+    if market["slug"] == "new-york":
+        fonts_version = hashlib.sha256((SOURCE / "fonts.css").read_bytes()).hexdigest()[:12]
+        # One variable font serves regular text and heading weights.
+        extra_head += '<link rel="preload" href="/static/fonts/pelikan-v1/ABCPelikanVariable.woff2" as="font" type="font/woff2" crossorigin>'
+        extra_head += f'<link rel="stylesheet" href="/assets/nyte-v2/fonts.css?v={fonts_version}">'
     result = (SOURCE / "shell.html").read_text()
     evidence_version = hashlib.sha256((HERE / "live-evidence.js").read_bytes()).hexdigest()[:12]
     for key, value in dict(domain=market["domain"], market=market["slug"], region=html.escape(market.get("logo_place", market["region"])), brand_class=" brand-one" if market.get("logo_one_line") else "", exchange_name=html.escape(market["name"]), host_brand="" if city or page == "home" else host_brand_script(page), nav=render_nav(), footer_links=render_footer_links(), sign_in=SIGN_IN, buyer_deck=buyer_deck_html(), extra_head=extra_head, image_url=html.escape(image_url, quote=True), title=html.escape(title), description=html.escape(description, quote=True), path=path, page=page, version=version, content=content, markets=market_links, evidence_script='<script src="/assets/nyte-v2/live-evidence.js?v=' + evidence_version + '" defer></script>' if page == "api" else "").items():
@@ -552,9 +588,9 @@ MARKET_RAIL = '<div class="geo-scroll footer-markets"><svg class="market-pin" vi
 # Pages with a body rebuilt for brand v3: page key -> body and sheet name in nyte-v2/.
 V3_BODIES = {"home": "home-v3", "api": "api-v3", "cowork": "cowork-v3",
              "sup": "sup-v3", "providers": "providers-v3", "accelerator": "accelerator-v3",
-             "badge": "badge-v3", "maple": "maple-v3"}
+             "badge": "badge-v3", "maple": "maple-v3", "pool": "pool-v3"}
 # Rebuilt pages that share one sheet instead of <body>.css.
-V3_SHEETS = {"sup": "sell-v3", "providers": "sell-v3", "accelerator": "sell-v3"}
+V3_SHEETS = {"sup": "sell-v3", "providers": "sell-v3", "accelerator": "sell-v3", "pool": "api-v3"}
 # Kit icon arrow-up-right, drawn in the text colour.
 ARROW_UP_RIGHT = '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5 19 L15.5 8.5"/><path d="M8 5 L19 5 L19 16"/></svg>'
 
@@ -605,10 +641,15 @@ def build_nyte(output: Path) -> None:
             raise ValueError(GROUP_GUIDANCE + "\n" + key)
     assets = output / "assets/nyte-v2"
     # HTML asset paths omit the CSS-relative assets/ segment.
-    shutil.copytree(SOURCE / "assets", assets, dirs_exist_ok=True)
+    # Licensed Pelikan files live only in the private CDN origin, never in the
+    # shared public site build (even if someone stages a local preview copy).
+    shutil.copytree(SOURCE / "assets", assets, dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("pelikan-v1", "ABCPelikan*.woff2"))
     # NYTE can publish its approved evidence renderer without changing other markets.
     shutil.copyfile(HERE / "live-evidence.js", assets / "live-evidence.js")
-    for name in ("styles.css", "app.js", "fonts.css", "providers.css", "cowork.css", "buy.css", "buy.js", "manage.js", "accelerator.css", "brand-v3.css", "home-v3.css", "api-v3.css", "cowork-v3.css", "buy-v3.css", "sell-v3.css", "badge-v3.css", "badge-v3.js", "maple-v3.css", "maple-v3.js"):
+    for name in ("pool-prices.js", "pool-prices.css"):
+        shutil.copyfile(SOURCE / name, assets / name)
+    for name in ("not-found.css", "styles.css", "app.js", "fonts.css", "legacy-fonts.css", "providers.css", "cowork.css", "buy.css", "buy.js", "manage.js", "accelerator.css", "brand-v3.css", "home-v3.css", "api-v3.css", "cowork-v3.css", "buy-v3.css", "sell-v3.css", "badge-v3.css", "badge-v3.js", "maple-v3.css", "maple-v3.js"):
         shutil.copyfile(SOURCE / name, assets / name)
     for page, entry in PAGES.items():
         if page == "home" or entry.get("builder"):

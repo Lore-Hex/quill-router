@@ -1,15 +1,20 @@
 """Continuity, replay, failure and privacy contracts for the off-path worker."""
 import copy
 import datetime as dt
+import gzip
 import json
 import re
+from functools import partial
 from pathlib import Path
 
 import httpx
 import pytest
 
 from scripts.axiom_growth import model as m
-from scripts.axiom_growth.runtime import Sources, complete, content_hash, cycle, project
+from scripts.axiom_growth import runtime
+from scripts.axiom_growth.runtime import Sources, complete, content_hash, project
+
+cycle = partial(runtime.cycle, generation='test-generation')
 
 NOW = dt.datetime(2026, 9, 16, 22, tzinfo=dt.UTC)
 
@@ -41,6 +46,10 @@ class FakeIO:
         self.sent = []
         self.windows = []
 
+    def save(self, name, value, generation):
+        assert name == 'state.json.gz' and generation == 'test-generation'
+        self.committed_through = value['watermark']
+
     def events(self, start, end):
         self.windows.append((start, end))
         return copy.deepcopy(self.rows)
@@ -51,6 +60,9 @@ class FakeIO:
     def ingest(self, rows):
         if self.fail:
             raise RuntimeError('test delivery failure')
+        for row in rows:
+            if row.get('event') == 'growth.sync_completed':
+                assert self.committed_through == row['observed_through']
         self.sent.extend(rows)
 
 
@@ -74,6 +86,28 @@ def test_repeat_export_never_duplicates_purchase_or_unchanged_journey():
     assert second['watermark'] > first['watermark']
 
 
+def test_checkpoint_format_switch_neither_resends_history_nor_drops_late_corrections():
+    from scripts.axiom_growth import checkpoint_index as idx
+
+    original = event()
+    checkpoint, _ = cycle(state(), FakeIO([original]), NOW)
+    compact = idx.compact(runtime.checkpoint_facts(checkpoint))
+    legacy_io = FakeIO()
+    with pytest.raises(KeyError, match='watermark'):
+        cycle(compact, legacy_io, NOW + dt.timedelta(minutes=5))
+    assert legacy_io.sent == []
+    for incoming in ([], [{**original, 'utm_campaign': 'late'}, event('api_key_created')]):
+        left, right = FakeIO(incoming), FakeIO(incoming)
+        next_run = NOW + dt.timedelta(minutes=5)
+        restored = idx.expand(runtime.unpack_checkpoint(runtime.pack_checkpoint(compact)[0]))
+        assert cycle(checkpoint, left, next_run) == cycle(restored, right, next_run)
+        assert left.sent == right.sent
+        if not incoming:
+            assert [r['event'] for r in right.sent] == ['growth.sync_completed']
+        else:
+            assert any(r.get('utm_campaign') == 'late' for r in right.sent)
+
+
 def test_failed_ingest_does_not_mutate_checkpoint_or_emit_success():
     original = state()
     before = copy.deepcopy(original)
@@ -82,6 +116,208 @@ def test_failed_ingest_does_not_mutate_checkpoint_or_emit_success():
         cycle(original, io, NOW)
     assert original == before
     assert not io.sent
+
+
+def test_failed_checkpoint_never_publishes_success_and_replay_converges():
+    class Conflict(FakeIO):
+        def save(self, name, value, generation):
+            raise RuntimeError('generation conflict')
+
+    original = state()
+    before = copy.deepcopy(original)
+    io = Conflict([event()])
+    with pytest.raises(RuntimeError, match='generation conflict'):
+        cycle(original, io, NOW)
+    assert original == before
+    assert io.sent and all(r['event'] != 'growth.sync_completed' for r in io.sent)
+    retry = FakeIO([event()])
+    cycle(original, retry, NOW)
+    assert [r['event_id'] for r in retry.sent[:-1]] == [r['event_id'] for r in io.sent]
+    assert retry.sent[-1]['event'] == 'growth.sync_completed'
+
+
+def test_burst_of_ten_batches_is_bounded_and_replays_without_duplicates():
+    class Bounded(FakeIO):
+        def ingest(self, rows):
+            assert len(rows) <= runtime.INGEST_BATCH
+            super().ingest(rows)
+
+    base = event()
+    rows = [{**base, 'event_id': str(i)} for i in range(10 * runtime.INGEST_BATCH)]
+    io = Bounded(rows)
+    updated, count = cycle(state(), io, NOW)
+    assert count == len(rows) + 1
+    assert len({r['event_id'] for r in io.sent[:-1]}) == count
+    io.sent.clear()
+    assert cycle(updated, io, NOW + dt.timedelta(minutes=5))[1] == 0
+    assert [r['event'] for r in io.sent] == ['growth.sync_completed']
+
+
+def test_checkpoint_codec_roundtrip_and_both_size_limits(monkeypatch):
+    value = {'rows': [{'value': '\u00e9' * 80000}]}
+    packed, size = runtime.pack_checkpoint(value)
+    assert size == len(gzip.decompress(packed))
+    assert json.loads(gzip.decompress(packed)) == value
+    with monkeypatch.context() as mp:
+        mp.setattr(runtime, 'MAX_STATE_BYTES', 1024)
+        with pytest.raises(ValueError, match='State size'):
+            runtime.pack_checkpoint(value)
+    monkeypatch.setattr(runtime, 'MAX_COMPRESSED_BYTES', len(packed) - 1)
+    with pytest.raises(ValueError, match='Compressed state'):
+        runtime.pack_checkpoint(value)
+
+
+@pytest.mark.parametrize('value', [
+    {'events': [], 'daily': [], 'hashes': {}},
+    {'events': [{'path': '\u00e9/"quoted"', 'maybe': None, 'flag': False, 'n': 0}],
+     'daily': [{'nested': ['x', 1, None]}], 'billing_owners': [{'large': 'x'*70_000}],
+     'gateway_audits': [[], {'x': []}], 'hashes': {str(i).zfill(64): 'b'*64 for i in range(387)},
+     'source_windows': {'pending': [[1, 2]]}},
+    {'hashes': {2: False, 'a': [None, 'b']}, 'watermark': '2026-11-28T12:00:00Z'},
+])
+def test_fast_checkpoint_is_byte_identical_to_legacy_json(value):
+    expected = json.dumps(value, ensure_ascii=True, separators=(',', ':')).encode('ascii')
+    blob, size = runtime.pack_checkpoint(value)
+    assert gzip.decompress(blob) == expected
+    assert size == len(expected)
+
+
+def test_compact_daily_replays_previous_projection_and_late_ambiguity():
+    old = usage(event_id='usage', _time='2026-09-06T00:00:00Z', workspace_fingerprint='d'*64)
+    signup = event(workspace_fingerprint='d'*64, account_fingerprint='b'*64)
+    original = {**state(), 'daily': [old]}
+    snapshot, _ = cycle(original, FakeIO([signup]), NOW)
+    compact = runtime.checkpoint_facts(snapshot)
+    assert 'account_fingerprint' in snapshot['daily'][0]
+    assert 'account_fingerprint' not in compact['daily'][0]
+    assert compact['hashes'] == snapshot['hashes']
+    later = NOW + dt.timedelta(minutes=5)
+    for incoming in ([], [event(anonymous_fingerprint='c'*64, account_fingerprint='e'*64,
+                                workspace_fingerprint='d'*64)]):
+        left, right = FakeIO(incoming), FakeIO(incoming)
+        assert cycle(snapshot, left, later) == cycle(compact, right, later)
+        assert left.sent == right.sent
+
+
+def test_ingest_caps_uncompressed_bytes_and_receipts(monkeypatch):
+    monkeypatch.setattr(runtime, 'INGEST_BYTES', 7000)
+    rows = [{'payload': 'x'*5000} for _ in range(3)]
+    received = []
+
+    def accept(request):
+        assert request.headers['content-encoding'] == 'gzip'
+        body = gzip.decompress(request.content)
+        assert len(body) <= runtime.INGEST_BYTES
+        batch = json.loads(body)
+        received.extend(batch)
+        return httpx.Response(200, json={'failed': 0, 'ingested': len(batch)})
+
+    io = object.__new__(Sources)
+    io.edge, io.headers = 'https://example.test', {}
+    with httpx.Client(transport=httpx.MockTransport(accept)) as io.http:
+        io.ingest(rows)
+    assert received == rows
+    with pytest.raises(ValueError, match='byte budget'):
+        list(runtime.ingest_payloads([{'payload': 'x'*7000}]))
+
+
+def test_verified_domains_reproject_without_persisting_inferred_evidence():
+    signup = event(account_fingerprint='b'*64, workspace_fingerprint='d'*64,
+                   customer_domain='corp.example', customer_domain_verified=True,
+                   customer_domain_basis='verified_oauth_email')
+    purchase = event('credit_purchase_completed', amount_microdollars=100)
+    io = FakeIO([signup, purchase], [usage(event_id='usage', workspace_fingerprint='d'*64)])
+    snapshot, _ = cycle(state(), io, NOW)
+    enriched = [r for r in io.sent if r.get('verified_account_domain') == 'corp.example']
+    assert {r['event_id'] for r in enriched} == {
+        signup['event_id'], purchase['event_id'], 'usage', m.digest('journey:'+'a'*64)}
+    assert all('verified_account_domain' not in r for r in snapshot['events'] + snapshot['daily'])
+    assert cycle(snapshot, io, NOW + dt.timedelta(minutes=5))[1] == 0
+
+
+def test_domain_requires_agreeing_account_evidence_and_never_current_billing_ownership():
+    account = 'b'*64
+    signup = event(account_fingerprint=account, customer_domain='corp.example',
+                   customer_domain_verified=True, customer_domain_basis='verified_oauth_email')
+    attempt = {'record_type': 'gateway_attempt_snapshot', 'account_fingerprint': account}
+    def project_attempt(sources, target=attempt):
+        return next(m.with_verified_domains(sources, [], [target])).get('verified_account_domain')
+
+    assert project_attempt([signup]) == 'corp.example'
+    for value in ['first@corp.example', '192.0.2.1', 'host.internal', '']:
+        assert not project_attempt([{**signup, 'customer_domain': value}])
+    assert not project_attempt([signup, {**signup, 'customer_domain': 'other.example'}])
+    assert not project_attempt([{**signup, 'customer_domain_verified': False}])
+    assert not project_attempt([{**signup, 'customer_domain_basis': 'current_workspace_owner_email'}])
+    assert not project_attempt([signup], {'billing_account_fingerprint': account})
+    assert not project_attempt([signup], {**attempt, 'identity_link_status': 'ambiguous'})
+
+
+def test_workspace_pair_identity_cache_matches_uncached_evidence_across_repairs():
+    from itertools import product
+
+    visitors = [m.digest(f'visitor:{i}') for i in range(4)]
+    owners = [m.digest(f'owner:{i}') for i in range(2)]
+    spaces = [m.digest(f'space:{i}') for i in range(3)]
+    def fact(i, owner, w, alt):
+        return {**event(anonymous_fingerprint=visitors[i]), 'event_id': m.digest(f'{i}:{owner}'),
+                'account_fingerprint': owner, 'workspace_fingerprint': w, 'marketing_workspace_fingerprint': alt}
+    events = [fact(0, owners[0], spaces[0], spaces[1]), fact(1, owners[0], spaces[1], ''),
+              fact(2, '', spaces[2], ''), fact(3, owners[1], '', '')]
+    pairs = list(product([*spaces, None], repeat=2))*4
+    for repair in ([], [fact(0, owners[1], spaces[0], spaces[1])]):
+        current = events + repair
+        daily = [usage(workspace_fingerprint=w, marketing_workspace_fingerprint=a) for w, a in pairs]
+        m.build_journeys(current, daily, NOW)
+        for row, pair in zip(daily, pairs, strict=True):
+            seen = {r['anonymous_fingerprint'] for r in current if any(
+                r[f] and r[f] in pair for f in ('workspace_fingerprint', 'marketing_workspace_fingerprint'))}
+            accounts = [{r['account_fingerprint'] for r in current if
+                         r['anonymous_fingerprint'] == v and r['account_fingerprint']} for v in seen]
+            unique = set().union(*accounts)
+            account = next(iter(unique)) if len(unique) == 1 and all(accounts) else ''
+            visitor = next(iter(seen)) if len(seen) == 1 and len(unique) <= 1 else ''
+            status = 'linked' if account else 'ambiguous' if len(seen) > 1 or len(unique) > 1 else 'orphaned'
+            assert (row['account_fingerprint'], row['anonymous_fingerprint'], row['identity_link_status']) == (
+                account, visitor, status)
+
+
+def test_overlap_cannot_upgrade_an_unverified_change_with_prior_verification():
+    old = event(account_fingerprint='b'*64, customer_domain='old.example',
+                customer_domain_verified=True, customer_domain_basis='verified_oauth_email')
+    fresh = event(account_fingerprint='b'*64, customer_domain='other.example',
+                  customer_domain_verified=False, customer_domain_basis='unverified_account_email')
+    base = state()
+    base['events'] = [old]
+    io = FakeIO([fresh])
+    updated, _ = cycle(base, io, NOW)
+    assert updated['events'][0]['customer_domain_verified'] is False
+    assert all('verified_account_domain' not in row for row in io.sent)
+
+
+def test_requester_domain_is_only_self_reported_on_completed_downloads():
+    raw = {'event': 'acquisition.enterprise_brief_delivered', '_time': NOW.isoformat(),
+           'anonymous_fingerprint': 'a'*64, 'requester_domain': 'Example.COM'}
+    projected = project(raw, 'cloud_logging')
+    assert projected['requester_domain'] == 'example.com'
+    assert not projected['customer_domain_verified']
+    for overrides in [{'requester_domain': 'visitor@example.com'}, {'requester_domain': '192.0.2.1'},
+                      {'event': 'acquisition.nyte.form_submitted'}]:
+        assert 'requester_domain' not in project({**raw, **overrides}, 'cloud_logging')
+
+
+def test_website_ip_does_not_follow_a_visitor_into_purchases_or_rollups():
+    raw = {'_time': NOW.isoformat(), 'anonymous_fingerprint': 'a'*64,
+           'event': 'acquisition.landing_engaged', 'website_client_ip': '2606:4700:4700:0000::1111'}
+    observed = project(raw, 'cloud_logging')
+    assert observed['website_client_ip'] == '2606:4700:4700::1111'
+    for value in ['10.0.0.1', 'local@example.com', '2606:4700::1%en0', '8.8.8.8:42', '8.8.8.8,9.9.9.9']:
+        assert 'website_client_ip' not in project({**raw, 'website_client_ip': value}, 'cloud_logging')
+    for name, source in [('acquisition.credit_purchase_completed', 'axiom'),
+                         ('acquisition.reserved_tokens_recorded', 'cloud_logging'),
+                         ('acquisition.first_successful_api_call', 'axiom')]:
+        assert 'website_client_ip' not in project({**raw, 'event': name, 'amount_microdollars': 10}, source)
+    assert 'website_client_ip' not in m.build_journeys([observed], [], NOW)[0]
 
 
 def test_partial_batch_replay_converges_after_failure():
@@ -215,13 +451,13 @@ def test_dashboards_use_live_cohort_age_and_source_watermark():
         assert doc['dashboard']['owner'] == 'X-AXIOM-EVERYONE'
 
 
-@pytest.mark.parametrize('name', ['DEVICE_QUERY', 'REWARDS_QUERY', 'REWARD_ACTIONS_QUERY', 'INTERNAL_QUERY'])
+@pytest.mark.parametrize('name', ['DEVICE_QUERY', 'REWARDS_QUERY', 'REWARD_ACTIONS_QUERY', 'INTERNAL_QUERY', 'PAGES_QUERY', 'CLICKS_QUERY'])
 def test_console_panels_reuse_the_filtered_event_snapshot(name):
     from scripts.axiom_growth import dashboards as d
     query = getattr(d, name)
     assert query.startswith(d.EVENTS)  # one dedupe, one filter chain, shared with every event panel
     assert d.FILTER in d.EVENTS and d.EVENTS.index('arg_max(exported_at') < d.EVENTS.index(d.FILTER)
-    for column in ('account_fingerprint', 'workspace_fingerprint', 'device_category', 'reward_action'):
+    for column in ('account_fingerprint', 'workspace_fingerprint', 'device_category', 'reward_action', 'page_path', 'click_kind', 'destination_path'):
         assert column in d.EVENTS[:d.EVENTS.index(d.FILTER)]
 
 
@@ -308,23 +544,37 @@ def test_logging_sink_uses_exact_event_allowlist_without_regex_escaping():
     value = source_filter()
     assert '=~' not in value
     assert '\\' not in value
-    assert value.count('jsonPayload.event=') == len(m.BROWSER_EVENTS | m.CONVERSION_EVENTS)
-    for name in m.BROWSER_EVENTS | m.CONVERSION_EVENTS:
+    reference = (' OR (resource.type="cloud_run_job" resource.labels.job_name="trusted-router-growth-sync" '
+                 'jsonPayload.event="growth.writer_reference_v1")')
+    assert value.endswith(reference)
+    expected = m.BROWSER_EVENTS | m.CONVERSION_EVENTS | {'growth.gateway_attempt_v1'}
+    assert value.removesuffix(reference).count('jsonPayload.event=') == len(expected)
+    for name in expected:
         assert f'jsonPayload.event="{name}"' in value
     assert 'resource.type="cloud_run_revision"' in value
 
 
-def test_control_plane_nyte_event_reaches_the_sanitized_worker_projection(monkeypatch):
-    from scripts.axiom_growth.provision import source_filter
+@pytest.mark.parametrize('ip_enabled', [False, True])
+def test_control_plane_nyte_event_reaches_the_sanitized_worker_projection(monkeypatch, ip_enabled):
+    from scripts.axiom_growth.provision import acquisition_filter, source_filter
 
     sources = object.__new__(Sources)
     sources.project = 'quill-cloud-proxy'
-    monkeypatch.setattr(Sources, 'query', lambda self, apl, start, end:
-                        [{'n': 0}] if '| summarize n=count()' in apl else [])
+    monkeypatch.delenv('GROWTH_WEBSITE_IP_ENABLED', raising=False)
+    if ip_enabled:
+        monkeypatch.setenv('GROWTH_WEBSITE_IP_ENABLED', 'true')
+
+    def query(self, apl, start, end):
+        if '| summarize n=count()' in apl:
+            return [{'n': 0}]
+        assert ('website_client_ip' in apl) == ip_enabled
+        return []
+
+    monkeypatch.setattr(Sources, 'query', query)
     entry = {'timestamp': (NOW - dt.timedelta(minutes=1)).isoformat(), 'jsonPayload': {
         'event': 'acquisition.nyte.buy_completed', 'anonymous_fingerprint': 'a' * 64,
         'site_domain': 'nytokenexchange.com', 'page_path': '/buy',
-        'unit': 'blocks', 'underlying_kind': 'facility', 'grade': 'none',
+        'unit': 'blocks', 'underlying_kind': 'facility', 'grade': 'none', 'website_client_ip': '8.8.8.8',
         'email': 'private@example.com', 'prompt': 'private', 'body': {'private': 'data'},
     }}
 
@@ -332,7 +582,8 @@ def test_control_plane_nyte_event_reaches_the_sanitized_worker_projection(monkey
         body = kwargs['json']
         services = set(re.findall(r'resource.labels.service_name="([^"]+)"', body['filter']))
         assert services == {'trusted-router', 'trusted-router-public', 'trusted-router-control'}
-        assert services == set(re.findall(r'resource.labels.service_name="([^"]+)"', source_filter()))
+        assert source_filter().startswith(acquisition_filter() + ' OR ')
+        assert services == set(re.findall(r'resource.labels.service_name="([^"]+)"', acquisition_filter()))
         assert set(re.findall(r'jsonPayload.event="([^"]+)"', body['filter'])) == m.BROWSER_EVENTS
         assert body['resourceNames'] == [
             'projects/quill-cloud-proxy/locations/global/buckets/tr-growth-source/views/_AllLogs',
@@ -347,6 +598,7 @@ def test_control_plane_nyte_event_reaches_the_sanitized_worker_projection(monkey
     assert rows[0]['page_path'] == '/buy'
     assert rows[0]['source'] == 'cloud_logging'
     assert rows[0]['underlying_kind'] == 'facility'
+    assert ('website_client_ip' in rows[0]) == ip_enabled
     assert not {'email', 'prompt', 'body'} & rows[0].keys()
 
 
@@ -456,6 +708,47 @@ def test_journey_preserves_frozen_touch_domain_purchase_and_experiment():
 def test_paths_are_normalized_and_cardinality_bounded(raw, expected):
     assert m.safe_path(raw) == expected
     assert m.safe_path(expected) == expected
+
+
+@pytest.mark.parametrize('raw, expected', [
+    ('/compare/models/openai/gpt-5.5/vs/z-ai/glm-5.3', '/compare/models/*'),
+    ('/compare/models', '/compare/models'), ('/compare/openrouter?ref=x', '/compare/*'),
+    ('/deepseek-api-privacy', '/deepseek-api-privacy'), ('/Free-LLM-API/', '/free-llm-api'),
+])
+def test_model_comparisons_are_apart_from_competitor_pages_and_guides_are_named(raw, expected):
+    assert m.safe_path(raw) == expected
+
+
+def test_every_public_page_route_has_a_page_label(client):
+    from fastapi.responses import HTMLResponse
+    from fastapi.routing import APIRoute
+
+    pages = {route.path for route in client.app.routes if isinstance(route, APIRoute)
+             and route.response_class is HTMLResponse and 'GET' in route.methods}
+    pages |= {'/notes', '/notes/a-note'}  # notes routes return their own response type
+    unlabelled = sorted(p for p in pages if m.safe_path(re.sub(r'\{[^}]+\}', 'x', p)) == '(unclassified)')
+    assert not unlabelled, 'Add these pages to PUBLIC_LANDINGS in scripts/axiom_growth/model.py'
+
+
+def test_click_labels_match_what_the_app_accepts():
+    from typing import get_args
+
+    from trusted_router.routes.acquisition import PageClickDetails
+
+    fields = PageClickDetails.model_fields
+    assert m.CLICK_SECTIONS == set(get_args(fields['section'].annotation))
+    assert m.CLICK_KINDS == set(get_args(fields['kind'].annotation))
+
+
+def test_every_guide_and_comparison_page_is_classified():
+    from trusted_router.competitor_comparisons import COMPETITOR_COMPARISONS
+    from trusted_router.dashboard import PUBLIC_PAGES
+
+    guides = {'/' + slug for slug, page in PUBLIC_PAGES.items() if page.template.startswith('public/seo_')}
+    for path in guides:
+        assert m.safe_path(path) == path
+    for comparison in COMPETITOR_COMPARISONS:
+        assert m.safe_path(comparison.href) == '/compare/*'
 
 
 @pytest.mark.parametrize('raw, expected', [

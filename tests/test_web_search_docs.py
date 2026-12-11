@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import json
+
+from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 
 
@@ -17,7 +20,8 @@ def test_web_search_docs_publish_contract_and_privacy_boundary(client: TestClien
     assert "openrouter:web_search" in response.text
     assert '"max_tool_calls": 1' in response.text
     assert "not implemented and return explicit errors" in response.text
-    assert '"engine": "context"' in response.text
+    assert '"engine": "context.dev"' in response.text
+    assert '"engine": "context"' not in response.text
     assert "$0.006 per provider credit" in response.text
     assert "not the provider's actual dollar cost" in response.text
     assert "unused reservation is released" in response.text
@@ -33,6 +37,47 @@ def test_web_search_docs_are_discoverable(client: TestClient) -> None:
         "<loc>https://trustedrouter.com/docs/web-search</loc>"
         in client.get("/sitemap-core.xml").text
     )
+
+
+def test_nimbleway_search_is_opt_in_and_disclosed(client: TestClient) -> None:
+    page = BeautifulSoup(client.get("/docs/web-search").text, "html.parser")
+    section = page.select_one("h2#nimbleway").find_parent("section")
+    assert json.loads(section.select_one("pre code").get_text()) == {
+        "type": "web_search",
+        "engine": "nimbleway",
+    }
+    assert "$0.001161" in section.get_text()
+    assert "https://api.trustedrouter.com/v1" in section.get_text()
+    assert "without switching engines" in section.get_text()
+    for path in ("/docs", "/docs/llms.txt", "/docs/llms-full.txt"):
+        assert "/docs/web-search#nimbleway" in client.get(path).text
+    vendors = client.get("/legal/subprocessors.json").json()["system_subprocessors"]
+    nimble = next(item for item in vendors if item["name"] == "Nimbleway (Nimble)")
+    assert "model-generated search query" in nimble["data_access"]
+    assert "does not claim ZDR" in nimble["data_access"]
+    assert nimble["policy_url"] == "https://www.nimbleway.com/privacy-policy"
+
+
+def test_context_dev_docs_have_a_direct_link_and_canonical_engine(client: TestClient) -> None:
+    soup = BeautifulSoup(client.get("/docs/web-search").text, "html.parser")
+    headings = soup.select("h2#context-dev")
+    assert len(headings) == 1
+    heading = headings[0]
+    assert heading.get_text() == "Choose context.dev"
+    assert "scroll-margin-top:16px" in heading.get("style", "")
+    section = heading.find_parent("section")
+    example = json.loads(section.select_one("pre code").get_text())
+    assert example["engine"] == "context.dev"
+    assert "context is not accepted" in section.get_text(" ", strip=True)
+    for endpoint in (
+        "https://api.trustedrouter.com/v1",
+        "https://api-aws.trustedrouter.com/v1",
+        "https://api-azure.trustedrouter.com/v1",
+    ):
+        assert endpoint in section.get_text()
+    assert "Other gateways return an unavailable error" not in section.get_text()
+    for path in ("/docs", "/docs/llms.txt", "/docs/llms-full.txt"):
+        assert "/docs/web-search#context-dev" in client.get(path).text
 
 
 def test_exa_is_disclosed_as_a_system_subprocessor(client: TestClient) -> None:

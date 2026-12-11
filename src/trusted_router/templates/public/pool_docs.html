@@ -1,0 +1,230 @@
+{% extends "public/_base.html" %}
+{% block body_attributes %}data-docs-code{% endblock %}
+
+{% block body %}
+<section class="marketing-split" aria-label="Pool overview and Python quickstart">
+  <div class="marketing-copy">
+    <span class="eyebrow">Minute-cadence batch auction</span>
+    <h2>What Pool is</h2>
+    <p>Pool is an auction that runs once a minute. You send a batch, name a capability grade instead of a model, the highest price you will pay, and how long you can wait.</p>
+    <p>Each minute one price is set per grade, and your requests run when that price is at or below your limit; you pay the round's price, never more than your limit. In the auction every request runs on a confidential-compute route unless you choose <code>"open"</code>, and each result names the model that ran.</p>
+    <p>If no round reaches your price before your deadline, your requests run at the ordinary price, or not at all if you choose <code>"cancel"</code>.</p>
+    <p>Cannot wait a minute? <a href="#pool-instant">Pool Instant</a> matches your batch at once, at your own max price.</p>
+    <p>Do you run models? See <a href="/docs/pool/providers">Pool for providers</a>.</p>
+    <p>This page is Pool's API reference. Pool's market page is on the <a href="https://nytokenexchange.com/pool">New York Token Exchange</a>. See <a href="https://nytokenexchange.com/pool#clearing-prices">minute clearing prices</a> for actual matches and the grade index at each round.</p>
+  </div>
+  <div class="copy-terminal">
+    <div class="code-head"><span>Create and poll</span><span>Python</span></div>
+    <pre><code>import os
+import time
+import requests
+
+root = "{{ api_base_url|replace('/v1', '') }}"
+headers = {
+    "Authorization": f"Bearer {os.environ['TRUSTEDROUTER_API_KEY']}",
+    "Content-Type": "application/json",
+}
+
+created = requests.post(
+    f"{root}/api/beta/batches",
+    headers=headers,
+    json={
+        "endpoint": "/v1/chat/completions",
+        "model": "professional",
+        "pool": {
+            "max_price": "85%",
+            "finish_within": "4h",
+            "on_deadline": "spot",
+        },
+        "requests": [
+            {
+                "custom_id": "summary-001",
+                "body": {
+                    "messages": [{
+                        "role": "user",
+                        "content": "Summarize the main risks in this contract in three bullets.",
+                    }],
+                    "max_tokens": 512,
+                },
+            }
+        ],
+    },
+    timeout=30,
+)
+created.raise_for_status()
+batch = created.json()
+
+while batch["status"] not in {
+    "completed", "failed", "expired", "cancelled"
+}:
+    time.sleep(30)
+    response = requests.get(
+        f"{root}/api/beta/batches/{batch['id']}",
+        headers=headers,
+        timeout=30,
+    )
+    response.raise_for_status()
+    batch = response.json()
+
+print(batch["results"])</code></pre>
+  </div>
+</section>
+
+<section class="public-section docs-section">
+  <div class="copy-terminal">
+    <div class="code-head"><span>Create a Pool batch</span><span>curl</span></div>
+    <pre><code>curl -X POST "{{ api_base_url|replace('/v1', '') }}/api/beta/batches" \
+  -H "Authorization: Bearer $TRUSTEDROUTER_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+  "endpoint": "/v1/chat/completions",
+  "model": "professional",
+  "pool": {"max_price": "85%", "finish_within": "4h", "on_deadline": "spot"},
+  "requests": [
+    {
+      "custom_id": "summary-001",
+      "body": {
+        "messages": [{"role": "user", "content": "Summarize the main risks in this contract in three bullets."}],
+        "max_tokens": 512
+      }
+    }
+  ]
+}'</code></pre>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head"><h2>Request fields</h2></div>
+    <div class="panel-body">
+      <div class="model-table-wrap">
+        <table data-reference-table>
+          <thead>
+            <tr>
+              <th>Field</th>
+              <th>What it means</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>model</code></td>
+              <td>The grade: <code>advanced</code>, <code>professional</code>, or <code>efficient</code>. A batch may name its grade either as <code>professional</code> or as <code>trustedrouter/professional</code> (likewise for the other two). A grade is a floor on capability; any model on the grade's list may run a request.</td>
+            </tr>
+            <tr>
+              <td><code>pool.max_price</code></td>
+              <td>The most you pay, as a percent of the grade's index, written as text with a percent sign: <code>"85%"</code>. From <code>"0.01%"</code> to <code>"10000%"</code>. It may be above 100%: when capacity is short, higher bids are filled first.</td>
+            </tr>
+            <tr>
+              <td><code>pool.finish_within</code></td>
+              <td>How long the order may wait: a whole number and a unit (<code>s</code>, <code>m</code>, <code>h</code>, or <code>d</code>), for example <code>"60s"</code>, <code>"5m"</code>, <code>"15m"</code>, <code>"4h"</code>, <code>"2d"</code>, or <code>"7d"</code>. From 60 seconds to 28 days. A longer wait lets you bid lower; it is not a promise that your price is met. Or <code>"instant"</code>: see <a href="#pool-instant">Pool Instant</a>.</td>
+            </tr>
+            <tr>
+              <td><code>pool.on_deadline</code></td>
+              <td><code>"spot"</code> or <code>"cancel"</code>. <code>on_deadline</code> defaults to "spot". Requests still open at the deadline then run at the ordinary price: each is sent to the router's ordinary alias for the grade (<code>trustedrouter/&lt;grade&gt;</code>, for example <code>trustedrouter/professional</code>), with confidential providers only unless <code>min_privacy</code> is "open", and is charged at the ordinary price of the model that runs it, which can be above your bid. With "cancel" the open requests are not run and not charged. A batch with <code>"finish_within": "instant"</code> must use "spot" and cannot use "cancel".</td>
+            </tr>
+            <tr>
+              <td><code>pool.min_privacy</code></td>
+              <td>Optional: <code>"confidential"</code> (the default) or <code>"open"</code>. With "confidential" your requests run only on confidential-compute routes that TrustedRouter has verified, in the auction and after a missed deadline. With "open" your order goes into a second auction for the same grade, with its own price each minute, where any provider that already serves a model of the grade for TrustedRouter credits may compete; after a missed deadline the run at the ordinary price may use any provider of the alias. Open means more capacity and often a lower price, with no confidentiality promise. Thinking and reasoning settings are refused on "open" batches. Any other value is refused with HTTP 400.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <div class="panel" id="pool-instant">
+    <div class="panel-head"><h2>Pool Instant</h2></div>
+    <div class="panel-body">
+      <p>Send <code>"finish_within": "instant"</code> and your batch does not wait for the minute's auction. It is matched at once against the providers that have free capacity right now, cheapest first, in a match of its own. A match also takes up other Instant batches open in the grade as it starts, up to 256 of them, and matches the batches it takes up one after another, the highest max price first and, at the same max price, the one placed first. No order waiting for the minute's auction takes part.</p>
+      <ul class="check-list">
+        <li><strong>You pay your own max price.</strong> Every request that is matched is charged at your <code>max_price</code>, not at a round's price. A buyer who waits with the others pays the round's one price, which is usually lower. Instant costs more because it does not wait.</li>
+        <li><strong>Your max price must clear the Instant floor.</strong> An Instant batch is matched only if your <code>max_price</code> is at least 10% above the cheapest offer, and at least 10% above the highest max price among the other buyers' orders waiting in the grade for the minute's auction, as the match reads them. Other Instant batches are not counted. It reads the waiting orders once, as your batch is matched: an order funded after that read is not counted, and neither is one past its deadline by then, even if a minute auction already under way can still match it. Below the floor nothing is matched, and everything in the batch not yet matched runs at once at the ordinary price.</li>
+        <li><strong>Nothing waits.</strong> What is not matched runs at once at the ordinary price, so an Instant batch must use <code>"on_deadline": "spot"</code> (the default) and cannot use "cancel". If the instant match cannot run at that moment, the batch is handled as an ordinary 60 second order, which the match of the next Instant batch in the grade can still take up.</li>
+        <li><strong>Everything else is the same.</strong> The hold, the batch id, polling, results, and <code>min_privacy</code> work as for any Pool batch.</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="panel" id="pool-orders">
+    <div class="panel-head"><h2>See your orders</h2></div>
+    <div class="panel-body">
+      <p>Every Pool batch is one order. The console lists them at <a href="/console/pool">Pool orders</a>, with an <strong>Open</strong> choice for the ones still waiting.</p>
+      <p>With a management key, <code>GET {{ control_plane_api_base_url }}/pool/orders</code> returns the same list: open orders by default, newest first, or every order with <code>?status=all</code>. Each entry has the order and batch id, the grade, the status, your limit, the deadline, how many requests are open, running and done, and what is held and charged. Pass <code>next_before</code> from one page as <code>before</code> to read the next.</p>
+      <p>An order is open while it can still be filled: it is being placed, is waiting for a round, or is partly filled. An Instant order is almost never open, because it ends in the call that places it.</p>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head"><h2>What a Pool batch may contain</h2></div>
+    <div class="panel-body">
+      <ul class="check-list">
+        <li>Text only: no image, audio, or file parts.</li>
+        <li>Endpoints: <code>/v1/chat/completions</code>, <code>/v1/responses</code>, and <code>/v1/messages</code> (not embeddings).</li>
+        <li>No <code>provider</code>, <code>models</code>, web search, orchestration tools, or <code>n</code> above 1.</li>
+        <li>At most 50,000 requests per batch.</li>
+        <li>A request that names no output cap gets 4096 output tokens.</li>
+      </ul>
+      <p>Send Pool batches to the default API host shown in the example (<span class="mono">{{ api_base_url|replace('/v1', '') }}</span>); other API hosts may not run Pool yet.</p>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head"><h2>Money, holds, and status codes</h2></div>
+    <div class="panel-body">
+      <p>When the batch is accepted, its worst case at your limit is held from your credits (each request's input is counted by the bytes of its body, its output by its cap). You are charged for the tokens that ran, at the price of the round that ran them (for Pool Instant, at your max price); what is left of the hold is released when the order is final.</p>
+      <ul class="check-list">
+        <li><strong>HTTP 402</strong>: your credits do not cover the hold, so the batch is refused.</li>
+        <li><strong>HTTP 403</strong>: API keys that carry a spend cap are refused for now.</li>
+        <li><strong>HTTP 503</strong>: Pool or its index is not available right now. Try again later, or send the batch without the <code>pool</code> block.</li>
+        <li>A request in the batch carries <code>safety_identifier</code>, <code>route</code>, <code>allow_fallbacks</code>, or <code>store</code> or <code>background</code> set to anything but false: Pool cannot run those, so the batch is refused.</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head"><h2>Rate card</h2></div>
+    <div class="panel-body">
+      <p>One price covers every kind of token: an output token costs four times an input token, and a cached input token one tenth of one.</p>
+      <p class="muted">{% if pool_index_as_of %}Index as of {{ pool_index_as_of }}.{% else %}Index date not published.{% endif %} Rates below are at 100% of each grade's index.</p>
+      <div class="model-table-wrap">
+        <table data-reference-table>
+          <thead>
+            <tr>
+              <th>Grade</th>
+              <th>Index ($/1B tokens)</th>
+              <th>Input ($/1M)</th>
+              <th>Output ($/1M)</th>
+              <th>Cached input ($/1M)</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for row in pool_rate_card %}
+            <tr>
+              <td>{{ row.label }} (<code>{{ row.grade }}</code>)</td>
+              {% if row.published %}
+              <td class="mono">{{ row.index }}</td>
+              <td class="mono">{{ row.input }}</td>
+              <td class="mono">{{ row.output }}</td>
+              <td class="mono">{{ row.cached_input }}</td>
+              {% else %}
+              <td colspan="4">not published</td>
+              {% endif %}
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <p>At a <code>max_price</code> of 85% the rates are 85% of these.</p>
+      <p>A bid is a percent of the grade's index, not a discount on one model's list price, so compare these rates with the ordinary price of the model you would otherwise call. See the <a href="/index">token index</a> for grade definitions and published index levels.</p>
+      <p>The index is updated once a day from real usage on TrustedRouter at ordinary (spot) prices. Pool trades are left out, so Pool prices never move the index.</p>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head"><h2>Results and batch lifecycle</h2></div>
+    <div class="panel-body">
+      <p>Each result names the model that ran, and the provider is named only where it has chosen to be.</p>
+      <p>A request the gateway refuses before any provider is called (HTTP 400, 413, 415, 422 or 501) gets that error as its result and is not charged.</p>
+      <p>See the <a href="/docs/batch">Batch API documentation</a> for polling, results, storage, and retention of batches.</p>
+    </div>
+  </div>
+</section>
+{% endblock %}
