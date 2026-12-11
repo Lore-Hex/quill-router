@@ -53,6 +53,7 @@ jobs:
   drift:
     name: published vs running
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     # Same rule as prod-smoke: never fail a PR on the state of production. PRs
     # get the offline proofs (tests/test_trust_measurement_drift.py) via ci.yml,
     # which is what keeps this script honest without depending on prod being up.
@@ -60,9 +61,11 @@ jobs:
     # request can add a workflow with any name, so a workflow_run trigger
     # counts only when it came from this repository's own push or dispatch
     # deploy (tests/test_workflow_run_guard.py).
+    # A deploy that failed counts as well: a skipped run reads as passing on
+    # the status badge infra/trust_check_alerts.tf watches, so skipping here
+    # would clear a red check that nothing had fixed.
     if: >-
       github.repository == 'Lore-Hex/quill-router'
-      && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
       && (github.event_name != 'workflow_run' || (github.event.workflow_run.head_repository.full_name == github.repository && (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch')))
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -108,8 +111,23 @@ jobs:
       # then feeds that served record to the checker and asserts both endpoints
       # were fetched. Nobody has yet observed the deployed control plane serving
       # a regions[] array; that is what the first green run of this job will be.
+      #
+      # RE-CHECKED for half an hour before it is called a failure. Azure moves
+      # its shared name between regions by itself: on 2026-12-07 it restarted
+      # one container group, the other region answered for about six minutes,
+      # and three runs that landed inside it went red for a fault that was over
+      # before anyone could read them. A red run here notifies the operator
+      # (infra/trust_check_alerts.tf), so it has to mean a mismatch that lasted.
       - name: Published measurements vs live attestations
-        run: >
-          uv run python scripts/verify_trust_measurements.py
-          --strict
-          --control-plane "${{ inputs.control_plane || 'https://trustedrouter.com' }}"
+        env:
+          CONTROL_PLANE: ${{ inputs.control_plane || 'https://trustedrouter.com' }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4; do
+            if uv run python scripts/verify_trust_measurements.py --strict --control-plane "$CONTROL_PLANE"; then
+              [ "$attempt" = 1 ] || echo "::warning::matched only on check $attempt; the earlier checks in this log did not"
+              exit 0
+            fi
+            [ "$attempt" = 4 ] || sleep 600
+          done
+          exit 1
