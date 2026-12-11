@@ -4,7 +4,6 @@ import json
 import re
 from dataclasses import replace
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from bs4 import BeautifulSoup
@@ -114,22 +113,14 @@ def test_homepage_banner_shows_the_live_glm_offer(monkeypatch: pytest.MonkeyPatc
     assert banner.find_next_sibling("section")["id"] == "top"
 
 
-def test_exchange_banner_returns_when_the_offer_ends(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_no_banner_when_no_offer_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The header and footer say "from NY Token Exchange", so the homepage no longer
+    # carries a separate exchange banner between offers.
     monkeypatch.setitem(dashboard._env().globals, "launch_offer_facts", lambda: None)
     settings = Settings(environment="test", storage_backend="memory")
     page = BeautifulSoup(dashboard.dashboard_html(settings), "html.parser")
-    assert page.select_one("[data-glm-offer-banner]") is None
-    banner = page.select_one("main > a[data-token-exchange-banner]")
-    assert banner is not None
-    assert "New York Token Exchange" in banner.get_text()
-    destination = urlsplit(banner["href"])
-    assert destination.scheme == "https"
-    assert destination.netloc == "nytokenexchange.com"
-    assert parse_qs(destination.query) == {
-        "utm_source": ["trustedrouter.com"], "utm_medium": ["referral"],
-        "utm_campaign": ["token-exchange-launch"], "utm_content": ["homepage-banner"],
-    }
-    assert banner.find_next_sibling("section")["id"] == "top"
+    assert page.select_one(".exchange-banner") is None
+    assert page.select_one("main > section")["id"] == "top"
 
 
 def test_homepage_catalog_matches_model_directory() -> None:
