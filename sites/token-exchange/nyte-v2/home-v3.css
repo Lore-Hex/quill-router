@@ -2,10 +2,11 @@
    with one linked sentence, then the press quote beside the case study card. Loads after brand-v3.css. */
 
 /* Hero */
+/* Desktop and tablet follow the design: 96px above the hero plus the headline's 32px, 64px below it. Phones fill the first screen (below). */
 .v3-hero{padding:96px 0 64px;text-align:center}
 .v3-hero .wrap{display:flex;flex-direction:column;align-items:center}
-.v3-hero h1{max-width:1100px;font-size:clamp(48px,calc(3.4rem + 4.6vw),104px);line-height:.96;font-weight:300;letter-spacing:-.02em;text-wrap:balance}
-.v3-paths{max-width:860px;margin-top:32px;color:var(--ink);font:450 clamp(22px,calc(1rem + .9vw),32px)/1.6 var(--font-sans);letter-spacing:-.005em;text-wrap:pretty}
+.v3-hero h1{max-width:1100px;margin-top:32px;font-size:clamp(48px,calc(3.4rem + 4.6vw),104px);line-height:.96;font-weight:300;letter-spacing:-.02em;text-wrap:balance}
+.v3-paths{max-width:1100px;margin-top:32px;color:var(--ink);font:450 clamp(22px,calc(1rem + .9vw),32px)/1.6 var(--font-sans);letter-spacing:-.005em;text-wrap:pretty}
 .v3-paths a{color:inherit;text-decoration:underline;text-decoration-thickness:2px;text-underline-offset:.18em;text-decoration-color:var(--purple);transition:text-decoration-color .15s}
 .v3-paths a:hover{text-decoration-color:var(--ink)}
 .v3-paths a:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
@@ -35,11 +36,6 @@
 .v3-case .v3-more:hover{text-decoration-color:var(--lime)}
 .v3-case .v3-more:focus-visible{outline:2px solid var(--cream);outline-offset:2px}
 
-/* Desktop and landscape tablets: the hero and the Band together fill the first screen. */
-@media (min-width:901px) and (orientation:landscape){
-  .v3-hero{display:flex;align-items:center;box-sizing:border-box;min-height:calc(100vh - var(--header) - 120px);min-height:calc(100svh - var(--header) - 120px);padding:56px 0 48px}
-  .v3-hero .wrap{width:100%}
-}
 @media (max-width:899px){
   .v3-social .wrap{grid-template-columns:1fr;gap:48px}
 }
@@ -47,7 +43,7 @@
 @media (max-width:600px){
   .v3-hero{display:flex;flex-direction:column;justify-content:flex-end;box-sizing:border-box;min-height:calc(100svh - var(--header) - 96px);padding:24px 0 40px}
   .v3-hero .wrap{width:100%}
-  .v3-hero h1{font-size:44px}
+  .v3-hero h1{margin-top:0;font-size:44px}
   .v3-paths{margin-top:20px;font-size:20px;line-height:1.5}
   .v3-hero .btns{display:flex;margin-top:24px;gap:10px}
   .v3-hero .btns .btn{min-height:44px;height:44px}
@@ -85,8 +81,4 @@
   .n-ticker-clip::-webkit-scrollbar{display:none}
   .n-ticker-track{animation:none}
   .n-ticker-set[aria-hidden="true"]{display:none}
-}
-/* Desktop: the hero, ticker and Band together still fill the first screen. */
-@media (min-width:901px) and (orientation:landscape){
-  .n-ticker+.v3-hero{min-height:calc(100vh - var(--header) - 160px);min-height:calc(100svh - var(--header) - 160px)}
 }
