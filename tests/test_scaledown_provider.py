@@ -22,7 +22,13 @@ from trusted_router.services.inference_errors import default_provider_secret_ref
 from trusted_router.storage import STORE
 
 PRICE = "## Pricing\nPublic API: $0.05 per 1M tokens\n- All four models included\n- Flat pricing, no tiers\n"
-FAQ = "ScaleDown does not charge for output tokens. We exclusively charge for input tokens"
+# The pinned FAQ entry, exactly as the 2026-11-19 site bundle served it.
+FAQ = (
+    '{q:"Do you charge for output tokens?",a:"No. ScaleDown does not charge for output tokens. '
+    "We exclusively charge for input tokens because most of our models (Compress, Extract, and "
+    "Classify) are encoder-only architectures. Summarize has a decoder/generative step, but for "
+    'our customers we will eat that cost."}'
+)
 RESULTS = {
     "compress": {
         "input_tokens": 30,
@@ -990,3 +996,64 @@ def test_unknown_zero_prices_still_mean_selected_route():
         )
         == "$0/1M to $1/1M"
     )
+
+
+
+
+
+# 2026-12-10: the site's FAQ is gone; llms.txt still says output is never billed.
+LLMS_2026_12_10 = (FIXTURES / "scaledown_llms_2026-12-10.txt").read_text(encoding="utf-8")
+
+
+def test_current_layout_prices_from_its_own_output_line():
+    assert "- Output tokens are never billed\n" in LLMS_2026_12_10
+    # The site no longer carries the FAQ; llms.txt's own line is the commitment.
+    assert scaledown._input_price(LLMS_2026_12_10, "") == ModelPrice(50_000, 0)
+    assert scaledown._input_price(LLMS_2026_12_10, FAQ) == ModelPrice(50_000, 0)
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        pytest.param("", id="line-removed"),
+        pytest.param("- Output tokens are billed at $0.25 per 1M\n", id="output-priced"),
+        pytest.param("- Output tokens are never billed on Enterprise\n", id="line-qualified"),
+    ],
+)
+def test_current_layout_without_its_output_line_fails_closed(replacement):
+    changed = LLMS_2026_12_10.replace("- Output tokens are never billed\n", replacement)
+    assert changed != LLMS_2026_12_10
+    for site in ("", FAQ):
+        with pytest.raises(RuntimeError):
+            scaledown._input_price(changed, site)
+
+
+def test_legacy_layout_still_needs_the_faq():
+    assert scaledown._input_price(PRICE, FAQ) == ModelPrice(50_000, 0)
+    with pytest.raises(RuntimeError, match="input-only billing commitment missing"):
+        scaledown._input_price(PRICE, "Output is free")
+
+
+def test_a_remaining_faq_question_must_keep_the_free_output_answer():
+    paid = '{q:"Do you charge for output tokens?",a:"Yes, $0.25 per 1M output tokens."}'
+    with pytest.raises(RuntimeError, match="input-only billing commitment missing"):
+        scaledown._input_price(LLMS_2026_12_10, paid)
+
+
+@pytest.mark.parametrize(
+    "site",
+    [
+        pytest.param(
+            FAQ.replace(
+                "but for our customers we will eat that cost.", "and costs $0.25 per 1M output tokens.",
+            ),
+            id="charge-added-to-the-answer",
+        ),
+        pytest.param(FAQ + FAQ, id="asked-twice"),
+        pytest.param(FAQ.replace('a:"No. ', 'a:"'), id="answer-reworded"),
+    ],
+)
+def test_the_faq_answer_must_be_exactly_the_pinned_one(site):
+    for source in (PRICE, LLMS_2026_12_10):
+        with pytest.raises(RuntimeError, match="input-only billing commitment missing"):
+            scaledown._input_price(source, site)
