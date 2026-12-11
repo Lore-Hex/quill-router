@@ -168,6 +168,31 @@ Verify two successive scheduled completions, fresh `growth.sync_completed`
 rows, a real acquisition event, and updated daily usage before declaring the
 feed live. Dashboard stale state and missing-data notices remain visible.
 
+### December 8 checkpoint replay
+
+The export cursor stopped at 14:04 UTC. The last checkpoint used 179,886,105
+of the 180,000,000 uncompressed bytes. The exporter sent changed rows before
+discovering that the next checkpoint could not be encoded. Every retry
+therefore started at the same cursor and could send those same versions again.
+
+The exporter now packs the exact candidate before sending any batch, reuses
+those bytes for the conditional save after sink acknowledgement, and only then
+publishes success. Compact checkpoints use a versioned dictionary of field
+names; absent fields, nulls, row order, fingerprints and delivery hashes are
+preserved. The December 8 generation round-tripped to 91,083,658 bytes with
+all 235,073 projection hashes unchanged. Row, gzip and JSON limits still apply.
+Failure after sink acknowledgement but before a successful remote save can
+still cause replay; dashboard queries must continue deduplicating by event ID.
+
+For recovery, pause only the export scheduler. Preserve the original private
+checkpoint generation before the first new-format commit. Older workers reject
+format 3; never point one at the new checkpoint and reset its cursor. Roll
+forward with a compatible reader, or while paused verify a lossless conversion
+of the **latest** generation against the old size limits before rollback.
+If it cannot fit, stay paused. Do not delete historical Axiom records on the
+assumption that every repeat event ID is a duplicate: legitimate corrections
+also use the original ID. Resume only after a verified advancing release run.
+
 The acquisition sink uses exact event-name comparisons, not a regex. Reapply
 its allowlist with `python -m scripts.axiom_growth.provision source-filter`.
 The service allowlist includes `trusted-router-control`, where

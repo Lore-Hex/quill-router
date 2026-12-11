@@ -160,7 +160,7 @@ def next_step(store, io, seed, now, *, frozen=None):
             if hashes != state['hashes']:
                 raise ValueError('bootstrap projected bodies differ')
             state.update(gateway, hashes=hashes)
-            physical = checkpoint_index.compact(runtime.checkpoint_facts(state))
+            physical = checkpoint_index.compact_rows(runtime.checkpoint_facts(state))
             meta.update(phase='active', generation=seed, control=store.put_wire(runtime.pack_checkpoint(physical)[0]))
         store.publish(version, meta)
         return {'event': 'growth.trial_bootstrap', 'phase': meta['phase'], 'seed_rows': last,
@@ -174,7 +174,7 @@ def next_step(store, io, seed, now, *, frozen=None):
     after, hashes, gateway, receipt = writer_replay.run_cut(branch, control, control['hashes'], control, io,
                                                            cut_at, ref, dest.send, dest.read)
     after.update(gateway, hashes=hashes)
-    physical = checkpoint_index.compact(runtime.checkpoint_facts(after))
+    physical = checkpoint_index.compact_rows(runtime.checkpoint_facts(after))
     meta.update(generation=ref['committed_generation'], root=store.put_wire(branch.root),
                 control=store.put_wire(runtime.pack_checkpoint(physical)[0]))
     store.publish(version, meta)

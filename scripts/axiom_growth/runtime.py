@@ -71,7 +71,10 @@ def checkpoint_chunks(value):
                 if n:
                     yield ','
                 # Unusual, nested or large records retain the streaming path.
-                if type(row) is dict and len(row) <= 80 and all(
+                if (type(row) is list and 0 < len(row) <= 81 and type(row[0]) is int and all(
+                    type(v) is str and len(v) <= 512 or type(v) in (int, float, bool, type(None))
+                    for v in row
+                )) or type(row) is dict and len(row) <= 80 and all(
                     type(k) is str and len(k) <= 80 and
                     (type(v) is str and len(v) <= 512 or type(v) in (int, float, bool, type(None)))
                     for k, v in row.items()
@@ -278,21 +281,13 @@ def prepare_cycle(state, io, now):
     if os.environ.get('GROWTH_GATEWAY_ATTEMPTS_ENABLED') == 'true':
         attempts, gateway_status = collect_gateway(state, io, now, end, journeys, daily_rows, owners)
     gateway_attempts.preserve_milestones(state, journeys)
-    candidates = chain(events.values(), daily_rows, journeys, attempts)
-    hashes = {}
-    changed = []
-    count = 0
-    for row in m.with_verified_domains(events.values(), journeys, candidates):
-        key = row['event_id']
-        hashes[key] = content_hash(row)
-        if hashes[key] != state.get('hashes', {}).get(key):
-            changed.append({**row, 'exported_at': now.isoformat()})
-            count += 1
-            if len(changed) == INGEST_BATCH:
-                io.ingest(changed)
-                changed = []
-    if changed:
-        io.ingest(changed)
+    def projected():
+        candidates = chain(events.values(), daily_rows, journeys, attempts)
+        return m.with_verified_domains(events.values(), journeys, candidates)
+
+    prior = state['hashes']
+    hashes = {row['event_id']: content_hash(row) for row in projected()}
+    count = sum(prior.get(key) != digest for key, digest in hashes.items())
     heartbeat = {'_time': now.isoformat(), 'event': 'growth.sync_completed',
                  'event_id': m.digest('sync:' + end.isoformat()),
                  'exported_at': now.isoformat(), 'observed_through': end.isoformat(),
@@ -305,6 +300,15 @@ def prepare_cycle(state, io, now):
                  'billing_owners_observed_through': max((r.get('billing_owner_observed_at', '') for r in owners or []), default='')}
     state.update(events=list(events.values()), daily=daily_rows, hashes=hashes, billing_owner_status=billing_status,
                  watermark=end.isoformat())
+    # Check the exact bytes that will be committed before the first irreversible send.
+    # Replay the in-memory projection, not the sources; retain only one delivery batch.
+    if preflight := getattr(io, 'preflight_checkpoint', None):
+        preflight(state)
+    if count:
+        changed = ({**row, 'exported_at': now.isoformat()} for row in projected()
+                   if prior.get(row['event_id']) != hashes[row['event_id']])
+        while batch := list(islice(changed, INGEST_BATCH)):
+            io.ingest(batch)
     if plan := state.get('source_windows'):
         heartbeat.update(source_window_mode='segmented', acquisition_repair_next=plan['event_next'],
                          usage_repair_next=plan['usage_next'], usage_live_day=plan.get('last_live_usage_day'))
@@ -534,13 +538,24 @@ class Sources:
             content=data).json()
         return result['generation']
 
-    def save(self, name, value, generation):
+    def preflight_checkpoint(self, value):
         started = time.monotonic()
-        physical = checkpoint_facts(value) if name == 'state.json.gz' else value
-        if name == 'state.json.gz' and self.compact_index:
-            physical = checkpoint_index.compact(physical)
+        physical = checkpoint_facts(value)
+        if self.compact_index:
+            physical = checkpoint_index.compact_rows(physical)
         data, raw_size = pack_checkpoint(physical)
         pack_ms = round(1000 * (time.monotonic() - started))
+        self._prepared = (value, data, raw_size, pack_ms)
+
+    def save(self, name, value, generation):
+        if name == 'state.json.gz':
+            pending = getattr(self, '_prepared', None)
+            if pending is None or pending[0] is not value:
+                self.preflight_checkpoint(value)
+            _, data, raw_size, pack_ms = self._prepared
+            self._prepared = None
+        else:
+            data, _ = pack_checkpoint(value)
         version = self.write_wire(name, data, generation)
         if name == 'state.json.gz':
             events, daily = len(value['events']), len(value['daily'])
@@ -549,7 +564,7 @@ class Sources:
             print(json.dumps({'event': 'growth.checkpoint_committed',
                               'severity': 'WARNING' if utilization >= 0.7 else 'INFO',
                               'observed_through': value['watermark'], 'state_bytes': raw_size,
-                              'checkpoint_format': 'compact' if self.compact_index else 'inline',
+                              'checkpoint_format': 'compact_rows_v3' if self.compact_index else 'inline',
                               'checkpoint_pack_ms': pack_ms,
                               'compressed_bytes': len(data), 'event_rows': events,
                               'usage_rows': daily, 'max_limit_pct': round(100 * utilization, 1)}),
