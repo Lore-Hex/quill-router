@@ -43,9 +43,9 @@
 @media (max-width:899px){
   .v3-social .wrap{grid-template-columns:1fr;gap:48px}
 }
-/* Phones: the hero fills the first screen above the Band (96px), with tight gaps. */
+/* Phones: the hero fills the first screen above the Band (96px), with its text and buttons low, within thumb reach. */
 @media (max-width:600px){
-  .v3-hero{display:flex;flex-direction:column;justify-content:center;box-sizing:border-box;min-height:calc(100svh - var(--header) - 96px);padding:24px 0 32px}
+  .v3-hero{display:flex;flex-direction:column;justify-content:flex-end;box-sizing:border-box;min-height:calc(100svh - var(--header) - 96px);padding:24px 0 40px}
   .v3-hero .wrap{width:100%}
   .v3-hero h1{font-size:44px}
   .v3-paths{margin-top:20px;font-size:20px;line-height:1.5}
