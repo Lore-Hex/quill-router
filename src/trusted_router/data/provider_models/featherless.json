@@ -2499,7 +2499,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 12000000,
       "output_token_price_per_m": 20000000
     },
@@ -3538,7 +3538,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000
     },
@@ -3879,7 +3879,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 10000,
       "output_token_price_per_m": 20000
     },
@@ -4382,7 +4382,7 @@
       "context_length": 16384,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 431200,
       "output_token_price_per_m": 1120000
     },
@@ -4497,7 +4497,7 @@
       "context_length": 32768,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 50000,
       "output_token_price_per_m": 100000
     },
@@ -4742,7 +4742,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 720000,
       "output_token_price_per_m": 720000
     },
@@ -5279,7 +5279,7 @@
   ],
   "source": "https://api.featherless.ai/v1/models",
   "pricing_source": "https://featherless.ai/docs/request-pricing-and-credits",
-  "generated_at": "2026-12-11T17:20:39Z",
+  "generated_at": "2026-12-11T18:11:35Z",
   "price_scale": "microdollars_per_million",
   "model_count": 216
 }
