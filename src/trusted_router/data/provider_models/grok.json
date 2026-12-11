@@ -1,7 +1,7 @@
 {
   "provider": "grok",
   "source": "https://api.x.ai/v1/language-models",
-  "generated_at": "2026-12-11T11:28:40Z",
+  "generated_at": "2026-12-11T13:29:36Z",
   "model_count": 9,
   "_note": "xAI first-party OpenAI-compatible chat at api.x.ai/v1. Model IDs are verified against the authenticated xAI catalog; context and tiered prices come from xAI's official pricing table.",
   "models": [

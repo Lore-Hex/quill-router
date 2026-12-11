@@ -276,8 +276,8 @@
         "top_p"
       ],
       "routable": true,
-      "input_token_price_per_m": 1000000,
-      "output_token_price_per_m": 2600000,
+      "input_token_price_per_m": 900000,
+      "output_token_price_per_m": 2470000,
       "cached_input_token_price_per_m": 90300
     },
     {
@@ -372,6 +372,6 @@
       "cached_input_token_price_per_m": 6000
     }
   ],
-  "generated_at": "2026-12-11T11:28:40Z",
+  "generated_at": "2026-12-11T13:29:36Z",
   "model_count": 8
 }

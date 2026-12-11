@@ -1534,24 +1534,7 @@
       ],
       "default_effort": "medium"
     },
-    "openai/gpt-5-image": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
     "openai/gpt-5-mini": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [
-        "high",
-        "medium",
-        "low",
-        "minimal"
-      ],
-      "default_effort": "medium"
-    },
-    "openai/gpt-5-mini:batch": {
       "mandatory": true,
       "default_enabled": false,
       "supported_efforts": [
@@ -1572,33 +1555,6 @@
         "minimal"
       ],
       "default_effort": "medium"
-    },
-    "openai/gpt-5-nano:batch": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [
-        "high",
-        "medium",
-        "low",
-        "minimal"
-      ],
-      "default_effort": "medium"
-    },
-    "openai/gpt-5-pro": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [
-        "high"
-      ],
-      "default_effort": "high"
-    },
-    "openai/gpt-5-pro:batch": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [
-        "high"
-      ],
-      "default_effort": "high"
     },
     "openai/gpt-5.1": {
       "mandatory": false,
@@ -2037,17 +1993,6 @@
       ],
       "default_effort": "medium"
     },
-    "openai/gpt-5:batch": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [
-        "high",
-        "medium",
-        "low",
-        "minimal"
-      ],
-      "default_effort": "medium"
-    },
     "openai/gpt-6-astra": {
       "mandatory": true,
       "default_enabled": true,
@@ -2435,24 +2380,6 @@
       "default_effort": "medium"
     },
     "openai/gpt-oss-safeguard-20b": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
-    "openai/o3": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
-    "openai/o3-pro": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
-    "openai/o3:batch": {
       "mandatory": true,
       "default_enabled": false,
       "supported_efforts": [],
