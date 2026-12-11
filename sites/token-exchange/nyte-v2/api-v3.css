@@ -127,9 +127,11 @@
 .cf-evidence h2,.cf-models h2,.cf-start h2,.cf-faq h2{margin-top:24px;font-size:36px;line-height:1.15;font-weight:500;letter-spacing:-.01em}
 
 /* Three layers: Ink field, three ruled columns, then the refusal on its own row. */
+/* Section spacing as in the design: 96px desktop, 72px tablet, 56px phone. */
+.cf-layers,.cf-models,.cf-start,.cf-faq{padding:96px 0}
 .cf-layers{background:var(--ink);color:var(--cream)}
 .cf-layers h2{margin-top:32px;color:var(--cream)}
-.cf-layer-list{list-style:none;margin:64px 0 0;padding:0;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:24px}
+.cf-layer-list{list-style:none;margin:48px 0 0;padding:0;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:24px}
 .cf-layer-list li{padding-top:24px;border-top:6px solid var(--lime)}
 .cf-layer-list li:nth-child(2){border-top-color:var(--sky)}
 .cf-layer-list li:nth-child(3){border-top-color:var(--purple)}
@@ -137,12 +139,12 @@
 .cf-layer-list li:nth-child(2) h3{color:var(--sky)}
 .cf-layer-list li:nth-child(3) h3{color:var(--purple)}
 .cf-layer-list p{margin-top:12px;max-width:400px;font-size:17px;line-height:1.55;font-weight:450;color:var(--cream)}
-.cf-refused{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));column-gap:24px;align-items:center;margin-top:72px;padding-top:48px;border-top:1.5px solid var(--dark-rule)}
+.cf-refused{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));column-gap:24px;align-items:center;margin-top:56px;padding-top:40px;border-top:1.5px solid var(--dark-rule)}
 .cf-refused h3{grid-column:span 6;font-size:clamp(36px,4vw,56px);line-height:1.05;font-weight:300;letter-spacing:-.015em;color:var(--yellow)}
 .cf-refused p{grid-column:8/span 5;font-size:22px;line-height:1.45;font-weight:450;color:var(--cream)}
 
 /* Check the build yourself / Uptime, last 24 hours: two ruled tables side by side, filled by live-evidence.js. */
-.cf-evidence{padding-bottom:0}
+.cf-evidence{padding:96px 0 0}
 .cf-evidence .ev{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:64px;align-items:start;min-width:0;background:transparent;border:0}
 .cf-evidence .ev-sec{display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"bar bar" "h link" "rows rows";align-items:baseline;column-gap:16px;min-width:0;padding:0;border:0}
 .cf-evidence .ev-sec>.v3-bar{grid-area:bar}
@@ -225,8 +227,8 @@
   .cf-refused p{margin-top:20px;max-width:560px}
   .cf-evidence .ev{display:block}
   .cf-evidence .ev-sec+.ev-sec{margin-top:64px}
-  .cf-layers,.cf-models,.cf-start,.cf-faq{padding:88px 0}
-  .cf-evidence{padding:88px 0 0}
+  .cf-layers,.cf-models,.cf-start,.cf-faq{padding:72px 0}
+  .cf-evidence{padding:72px 0 0}
 }
 @media (max-width:600px){
   .cf-hero{padding:40px 0 56px}
