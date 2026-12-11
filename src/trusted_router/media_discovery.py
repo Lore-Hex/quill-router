@@ -108,11 +108,12 @@ def media_discovery(
         elif not trans.basic_batch:
             controls["prompt"] = {"type": "string", "max_bytes": 2048}
             controls["temperature"] = {"min": 0, "max": 1}
+        limits = {"max_duration_seconds": trans.max_duration_seconds, **({"max_wav_channels": 1} if trans.provider == "google-cloud-speech" else {})}
         return {
             "endpoint": "/v1/audio/transcriptions", "parameters": {
                 **controls,
-                "file": {"encoding": "multipart", "formats": ["mp3", "wav"], "max_bytes": 7 * 1024 * 1024},
-                "input_audio": {"encoding": "base64", "alternative_to": "file", "formats": ["mp3", "wav"]},
+                "file": {"encoding": "multipart", "formats": ["mp3", "wav"], "max_bytes": 7 * 1024 * 1024, **limits},
+                "input_audio": {"encoding": "base64", "alternative_to": "file", "formats": ["mp3", "wav"], **limits},
                 "response_format": {"values": list(trans.response_formats), "default": "json"},
                 **({} if trans.basic_batch else {"language": {"format": "two_lowercase_letters"}}),
             }, "pricing": {"currency": "USD", "rates": prices},
