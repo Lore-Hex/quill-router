@@ -73,7 +73,7 @@ class BrandV3Tests(unittest.TestCase):
         self.assertNotIn('aria-label="A request stops at a closed gate; the provider beyond stays empty"', page)
         for hook in ('data-evidence-profile="new-york"', 'data-evidence-style="v3"', 'data-live-attestation', 'data-live-services',
                      'data-live-caption', 'data-uptime-label="Uptime, last 24 hours"', 'data-live-checked', 'data-live-prices', 'data-price-layout="table"',
-                     'data-live-price-unit', 'id="start"', 'id="place-faq"', 'data-place', 'data-us-only'):
+                     'data-live-price-unit', 'id="start"', 'id="place-faq"', 'data-place'):
             self.assertIn(hook, page)
         # Only the header and the phone menu's bottom button: the page body's one action is Get your API key.
         self.assertEqual(page.count('href="/confidential#start">Start building</a>'), 2)

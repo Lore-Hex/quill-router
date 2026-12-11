@@ -427,7 +427,7 @@ def host_brand_script(page: str) -> str:
         "const f=document.querySelector('.site-footer .brand>span');if(f&&f.firstChild)f.firstChild.textContent=n;"
         # The data-location FAQ names the visitor's city; an empty place drops it.
         "const q=document.getElementById('place-faq');if(q){if(!c.faq)q.remove();else{q.querySelectorAll('[data-place]').forEach(e=>{e.textContent=c.faq});"
-        "if(!c.us)q.querySelector('[data-us-only]').remove()}}"
+        "if(!c.us)q.querySelector('[data-us-only]')?.remove()}}"
         "document.querySelectorAll('a[href]').forEach(a=>{const u=new URL(a.href);"
         "if(u.pathname==='/manage-reservation'&&u.hostname===location.hostname){a.href='https://nytokenexchange.com/manage-reservation';return}"
         "if(u.hostname==='trustedrouter.com'&&u.searchParams.get('exchange_market')==='new-york'){"

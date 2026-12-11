@@ -109,14 +109,15 @@
 
 /* ---- Confidential page (cf-): one action in the hero, then layers, build and uptime, models, quick start, questions. ---- */
 
-/* Hero: lime field, copy only, a trail in place of the eyebrow bar. */
+/* Hero: cream field, copy only, a trail in place of the eyebrow bar. */
+.cf-hero{background:var(--cream)}
 .cf-hero .inner{grid-column:span 9}
 .cf-trail{display:flex;flex-wrap:wrap;align-items:baseline;gap:10px;font:500 15px/1.2 var(--font-condensed);letter-spacing:.1em;text-transform:uppercase;color:var(--ink)}
 .cf-trail a{color:var(--ink);text-decoration:underline;text-decoration-thickness:1.5px;text-underline-offset:4px}
 .cf-trail a:hover{text-decoration-color:var(--ink-2)}
 
-/* Section headings below the hero: one size (class selectors so they beat brand-v3.css main h2), lead-colour bar above. */
-.cf-layers .v3-bar,.cf-evidence .v3-bar,.cf-models .v3-bar,.cf-start .v3-bar,.cf-faq .v3-bar{background:var(--lime)}
+/* Section headings below the hero: one size (class selectors so they beat brand-v3.css main h2), yellow bar above. */
+.cf-layers .v3-bar,.cf-evidence .v3-bar,.cf-models .v3-bar,.cf-start .v3-bar,.cf-faq .v3-bar{background:var(--yellow)}
 .cf-evidence h2,.cf-models h2,.cf-start h2,.cf-faq h2{margin-top:24px;font-size:36px;line-height:1.15;font-weight:500;letter-spacing:-.01em}
 
 /* Three layers: Ink field, three ruled columns, then the refusal on its own row. */
@@ -170,6 +171,7 @@
 .cf-models .privacy-provider{display:flex;flex-wrap:wrap;align-items:center;gap:8px;font:400 17px/1 var(--font-sans);color:var(--ink)}
 .cf-models .privacy-price{text-align:left;font:400 15px/1.5 var(--font-mono);color:var(--ink);font-variant-numeric:tabular-nums}
 /* Verified in lime, E2EE outlined. The " + " stays in the text for screen readers; the chips do the joining on screen. */
+.cf-models .v3-chip{text-transform:uppercase}
 .cf-models .v3-chip.cc{background:var(--lime)}
 .cf-models .v3-chip.e2ee{background:transparent}
 .cf-models .v3-plus{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
@@ -246,3 +248,7 @@
   .cf-start{padding-bottom:0}
   .cf-faq .v3-faq-list{margin-top:28px}
 }
+
+/* Questions: plus to open, minus when open. */
+.cf-faq summary::after{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23151311' stroke-width='1.5'%3E%3Cpath d='M12 5v14M5 12h14'/%3E%3C/svg%3E")}
+.cf-faq details[open] summary::after{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23151311' stroke-width='1.5'%3E%3Cpath d='M5 12h14'/%3E%3C/svg%3E");transform:none}

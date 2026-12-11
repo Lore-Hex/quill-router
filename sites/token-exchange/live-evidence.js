@@ -9,7 +9,7 @@
   const attestation = root.querySelector('[data-live-attestation]');
   const caption = root.querySelector('[data-live-caption]');
   // v3 row labels, shared by the loading state and the live render.
-  const LABELS = {build: 'Matches published build', source: 'Source code version', place: 'Data centre'};
+  const LABELS = {build: 'Published build digest', source: 'Published source', place: 'Location'};
   const UNPROVEN = 'Not proven by attestation';
   // Loading placeholders only: the evidence feed's component names (live rows use the feed's own names).
   const SERVICE_NAMES = ['Canonical API', 'US East Regional API', 'Model Inference'];
@@ -174,7 +174,9 @@
         item.append(node('dt', key), dd);
         rows.append(item);
       };
-      row(LABELS.build, node('code', release.image_digest, 'build-digest'));
+      const digest = node('code', `${release.image_digest.slice(0, 15)}…${release.image_digest.slice(-6)}`, 'build-digest');
+      digest.title = release.image_digest;
+      row(LABELS.build, digest);
       if (typeof release.source_commit === 'string') row(LABELS.source, release.source_commit.slice(0, 8));
       row(LABELS.place, UNPROVEN, 'att-unproven');
       setChecked(check.last_checked_at);

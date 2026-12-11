@@ -70,7 +70,7 @@ const site = http.createServer((req,res) => {
       await page.waitForFunction(()=>document.querySelector('[data-live-services]').textContent.includes('99.95%'));
       if(domain==='nytokenexchange.com'){
         assert.equal(await page.locator('.trust-evidence .is-pending').count(),0);
-        assert.deepEqual(await page.locator('[data-live-attestation] dt').allTextContents(),['Matches published build','Source code version','Data centre']);
+        assert.deepEqual(await page.locator('[data-live-attestation] dt').allTextContents(),['Published build digest','Published source','Location']);
         assert.equal(await page.locator('[data-live-attestation] .att-unproven dd').textContent(),'Not proven by attestation');
         assert.equal(await page.locator('.trust-evidence .last-check').count(),0,'one shared Last checked line, not one per column');
         assert(await page.locator('[data-live-checked]').isVisible());

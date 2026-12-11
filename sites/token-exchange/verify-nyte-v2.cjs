@@ -338,8 +338,7 @@ if(process.argv[2]){
    assert.equal(signup.searchParams.get('exchange_market'),slug);assert.equal(signup.searchParams.get('utm_source'),market.domain);
    const place=market.faq_place??market.region;
    assert.equal(await cityPage.locator('#place-faq').count(),place?1:0,`${slug} data-location FAQ`);
-   if(place){assert.equal(await cityPage.locator('#place-faq summary').textContent(),`Does ${place} mean our data stays in ${place}?`);
-    assert.equal(await cityPage.locator('#place-faq [data-us-only]').count(),market.us?1:0);}
+   if(place)assert.equal(await cityPage.locator('#place-faq summary').textContent(),`Do requests run in ${place}?`);
    await cityPage.goto(`https://${market.domain}/buy`);
    assert.equal(await cityPage.locator('.hdr .brand-place').innerText(),market.logo_place||market.region);
    assert.equal(await cityPage.locator('.hdr .brand-by').innerText(),'by NYTE');
