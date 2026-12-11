@@ -7,7 +7,10 @@
     "x-ai/grok-stt-2.0": 100000
   },
   "hour_promotion": {
-    "fish-audio/transcribe-2-pro": {"rate": 60000, "until": "2027-01-01T08:00:00+00:00"}
+    "fish-audio/transcribe-2-pro": {
+      "rate": 60000,
+      "until": "2027-01-01T08:00:00+00:00"
+    }
   },
   "minute_prices": {
     "elevenlabs/scribe-v2": 3333,
@@ -30,7 +33,10 @@
     "openai/whisper-large-v3-turbo": 10000
   },
   "token_prices": {
-    "google/gemini-3.5-transcribe": {"input": 2000000, "output": 12000000},
+    "google/gemini-3.5-transcribe": {
+      "input": 2000000,
+      "output": 12000000
+    },
     "mistralai/voxtral-small-24b": {
       "input": 200000,
       "output": 600000

@@ -244,10 +244,10 @@
   },
   "deepinfra": {
     "card_version": 2,
-    "model_count": 102,
+    "model_count": 103,
     "name": "DeepInfra",
     "privacy": "Policy documented",
-    "route_count": 192,
+    "route_count": 194,
     "route_mode": "Prepaid + BYOK",
     "slug": "deepinfra"
   },
@@ -307,10 +307,10 @@
   },
   "featherless": {
     "card_version": 2,
-    "model_count": 168,
+    "model_count": 170,
     "name": "Featherless AI",
     "privacy": "Zero retention",
-    "route_count": 168,
+    "route_count": 170,
     "route_mode": "Prepaid",
     "slug": "featherless"
   },
@@ -694,10 +694,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 13,
+    "model_count": 12,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 13,
+    "route_count": 12,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },

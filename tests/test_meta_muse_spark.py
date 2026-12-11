@@ -26,6 +26,9 @@ def test_muse_spark_routes_use_direct_meta_without_claiming_zdr(monkeypatch, tmp
     # Meta's committed rows, whether or not the hourly refresh has one down.
     native_ids = {f"muse-spark-{v}": f"muse-spark-{v}" for v in ("1.1", "1.2", "1.3")}
     native_ids.update({"muse-ember": "muse-ember-1.0", "muse-wonder": "muse-wonder-1.0"})
+    # The independent flat-rate version becomes eligible after its promotion.
+    if "meta/muse-ember-1.1@meta/prepaid" in MODEL_ENDPOINTS:
+        native_ids["muse-ember-1.1"] = "muse-ember-1.1"
     for slug in native_ids:
         serve_committed_route(monkeypatch, tmp_path / slug, f"meta/{slug}@meta/prepaid")
     provider = PROVIDERS["meta"]

@@ -7,6 +7,7 @@ Non-chat model families require their own meters and adapters.
 from __future__ import annotations
 
 import re
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -27,15 +28,23 @@ EXPLICIT_MODEL_MAP = {f"muse-spark-{version}": f"meta/muse-spark-{version}" for 
 EXPECTED_MODELS = list(EXPLICIT_MODEL_MAP.values())
 SPARK_NATIVE_IDS = frozenset(EXPLICIT_MODEL_MAP)
 EXPLICIT_MODEL_MAP.update({"muse-wonder-1.0": "meta/muse-wonder", "muse-ember-1.0": "meta/muse-ember"})
+EMBER_11 = "meta/muse-ember-1.1"
+EXPLICIT_MODEL_MAP["muse-ember-1.1"] = EMBER_11
+EMBER_PAID_FROM = datetime(2026, 12, 16, 8, tzinfo=UTC)
 
 
-def _price_section(heading: Tag) -> tuple[str, Tag]:
+def _section(heading: Tag) -> list[Tag]:
     section: list[Tag] = []
     for node in heading.next_siblings:
         if isinstance(node, Tag):
             if node.name in {"h2", "h3"}:
                 break
             section.append(node)
+    return section
+
+
+def _price_section(heading: Tag) -> tuple[str, Tag]:
+    section = _section(heading)
     text = " ".join(node.get_text(" ", strip=True) for node in section)
     tables = [table for node in section for table in ([node] if node.name == "table" else node.find_all("table"))]
     if len(tables) != 1:
@@ -70,7 +79,39 @@ def _tier(table: Tag, columns: set[str], price_heading: str, ceiling: int | None
     return PriceTier(ceiling, amounts["Input"], amounts["Output"], amounts["Cached input"])
 
 
-def _parse_prices(html: str) -> dict[str, ModelPrice]:
+def _ember_prices(heading: Tag, now: datetime) -> dict[str, ModelPrice]:
+    short = "Up to 200K input tokens (per 1M tokens)"
+    long = "Over 200K input tokens (per 1M tokens)"
+    standard = "Standard mode (per 1M tokens)"
+    section = _section(heading)
+    text = " ".join(node.get_text(" ", strip=True) for node in section)
+    parsed: dict[str, ModelPrice] = {}
+    for node in section:
+        tables = [node] if node.name == "table" else node.find_all("table")
+        if not tables:
+            continue
+        label = node.find_previous_sibling()
+        names = set(re.findall(r"\bmuse-ember-[\w.-]+", label.get_text(" ", strip=True) if label else ""))
+        if len(names) != 1 or len(tables) != 1:
+            raise RuntimeError("meta: ambiguous Ember version or price table")
+        native, = names
+        model = EXPLICIT_MODEL_MAP.get(native)
+        if model is None or model in parsed:
+            raise RuntimeError("meta: unreviewed or duplicate Ember table")
+        if native == "muse-ember-1.0":
+            tiers = [_tier(tables[0], {short, long}, short, 200_000), _tier(tables[0], {short, long}, long)]
+        else:
+            tiers = [_tier(tables[0], {standard}, standard)]
+        parsed[model] = ModelPrice(tiers=tiers)
+    if "meta/muse-ember" not in parsed:
+        raise RuntimeError("meta: missing Ember 1.0 prices")
+    # The published table is the post-promotion tariff, not today's cost.
+    if now < EMBER_PAID_FROM or re.search(r"\b(?:free|discount|promotional)\b", text, re.I):
+        parsed.pop(EMBER_11, None)
+    return parsed
+
+
+def _parse_prices(html: str, *, now: datetime | None = None) -> dict[str, ModelPrice]:
     soup = BeautifulSoup(html, "html.parser")
     headings = soup.find_all(["h2", "h3"])
     sparks = [h for h in headings if h.get_text(" ", strip=True) in {"Standard tier", "Muse Spark"}]
@@ -92,16 +133,13 @@ def _parse_prices(html: str) -> dict[str, ModelPrice]:
             continue  # Never fill a missing model price with its sibling's rate.
         if len(sections) != 1:
             raise RuntimeError("meta: ambiguous model pricing section")
+        if title == "Muse Ember":
+            prices.update(_ember_prices(sections[0], now or datetime.now(UTC)))
+            continue
         text, table = _price_section(sections[0])
         if not re.search(r"(?<![\w.-])"+re.escape(native)+r"(?![\w.-])", text):
             raise RuntimeError("meta: missing reviewed model ID")
-        if title == "Muse Wonder":
-            tiers = [_tier(table, standard_columns, standard)]
-        else:
-            short = "Up to 200K input tokens (per 1M tokens)"
-            long = "Over 200K input tokens (per 1M tokens)"
-            tiers = [_tier(table, {short, long}, short, 200_000), _tier(table, {short, long}, long)]
-        prices[EXPLICIT_MODEL_MAP[native]] = ModelPrice(tiers=tiers)
+        prices[EXPLICIT_MODEL_MAP[native]] = ModelPrice(tiers=[_tier(table, standard_columns, standard)])
     return prices
 
 
