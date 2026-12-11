@@ -191,13 +191,14 @@
       "id": "google/gemma-4-12b-it",
       "upstream_id": "google/gemma-4-12B-it",
       "created": 1700000000,
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 300000,
       "output_token_price_per_m": 2000000,
       "cached_input_token_price_per_m": 150000,
       "context_length": 16384,
       "max_output_tokens": 16384,
-      "missing_since": "2026-12-11"
+      "missing_since": "2026-12-11",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "moonshotai/Kimi-K3",
@@ -377,7 +378,7 @@
   ],
   "source": "https://api.sailresearch.com/v1/models",
   "pricing_source": "https://docs.sailresearch.com/pricing",
-  "generated_at": "2026-12-11T01:29:23Z",
+  "generated_at": "2026-12-11T04:59:36Z",
   "price_scale": "microdollars_per_million",
   "model_count": 15
 }
