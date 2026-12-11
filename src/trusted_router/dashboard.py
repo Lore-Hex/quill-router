@@ -1752,7 +1752,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     "docs/private-meeting-notes": PublicPage(
         template="public/private_meeting_notes_docs.html",
         title="Private AI meeting notes with Meetily or anarlog and TrustedRouter",
-        description="Record and transcribe meetings on your Mac with Meetily or anarlog, and send only transcript text to confidential-compute models through trustedrouter/e2e.",
+        description="Record and transcribe meetings on your Mac with Meetily or anarlog; notes and chat run on confidential-compute models through trustedrouter/e2e, and audio stays local.",
         faq_items=(
             ("How do I use TrustedRouter in Meetily?",
              "Keep an on-device transcription model. In Settings, Summary, choose Custom Server "
@@ -1763,9 +1763,11 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
              "Providers, add Custom with Base URL https://api.trustedrouter.com/v1 and a "
              "TrustedRouter key, then pick trustedrouter/e2e."),
             ("What leaves my Mac?",
-             "Only transcript text for summaries and chat. Recording, transcription and note "
-             "storage stay on your Mac. The text goes to TrustedRouter's attested gateway and "
-             "then only to confidential-compute providers in the trustedrouter/e2e pool."),
+             "The text behind each AI request: transcript text for notes and summaries, and "
+             "your chat questions. Audio, transcription and note storage stay on your Mac. "
+             "The text goes to TrustedRouter's attested gateway and then only to "
+             "confidential-compute providers in the trustedrouter/e2e pool. anarlog's chat web "
+             "search is separate and goes to anarlog's own search endpoint."),
         ),
     ),
     "llm-gateway-pricing": PublicPage(
