@@ -2882,16 +2882,6 @@
       ],
       "default_effort": "max"
     },
-    "tencent/hy3": {
-      "mandatory": false,
-      "default_enabled": true,
-      "supported_efforts": [
-        "high",
-        "low",
-        "none"
-      ],
-      "default_effort": "high"
-    },
     "tencent/hy4": {
       "mandatory": false,
       "default_enabled": true,
