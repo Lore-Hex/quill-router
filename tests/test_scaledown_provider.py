@@ -993,39 +993,64 @@ def test_unknown_zero_prices_still_mean_selected_route():
 
 
 
+
 # 2026-12-10: the FAQ is gone; the public pricing table says output is free.
 LLMS_2026_12_10 = (FIXTURES / "scaledown_llms_2026-12-10.txt").read_text(encoding="utf-8")
-# The pricing-table component cut from the live bundle, as served (minified).
-SITE_2026_12_10 = (FIXTURES / "scaledown_site_bundle_2026-12-10.js").read_text(encoding="utf-8")
+# The pricing-table component cut from the live bundle, as served (minified),
+# from the headline's opening brace to the table's close.
+SITE_2026_12_10 = (FIXTURES / "scaledown_site_bundle_2026-12-10.js").read_text(encoding="utf-8").rstrip("\n")
 _HEADLINE = '{children:"Output is free"}'
 _FREE_CELL = 'children:"Free"})]},t.id))'
+_PAID_CELL = 'children:"$0.25 / 1M"})]},t.id))'
+
+
+def _bundle(table: str) -> str:
+    # Unrelated bundle code around the component, as on the live site.
+    return 'var a=1;i.jsx(zw,' + table + ');var b="Output is billed monthly";'
 
 
 def test_pricing_table_commitment_prices_the_current_site():
     assert _FREE_CELL in SITE_2026_12_10 and _HEADLINE in SITE_2026_12_10
-    assert scaledown._input_price(LLMS_2026_12_10, SITE_2026_12_10) == ModelPrice(50_000, 0)
-    # Unrelated bundle code around the component does not matter.
-    wrapped = "var a=1;" + SITE_2026_12_10 + ';var faq="Output is billed monthly";'
-    assert scaledown._input_price(LLMS_2026_12_10, wrapped) == ModelPrice(50_000, 0)
+    assert scaledown._input_price(LLMS_2026_12_10, _bundle(SITE_2026_12_10)) == ModelPrice(50_000, 0)
+    # A rebuild renames minified identifiers; that alone is not a change.
+    renamed = SITE_2026_12_10.replace("i.jsx", "q.jsx").replace("Ur", "Zz").replace("t.id", "m.id")
+    assert renamed != SITE_2026_12_10
+    assert scaledown._input_price(LLMS_2026_12_10, _bundle(renamed)) == ModelPrice(50_000, 0)
 
 
 @pytest.mark.parametrize(
     "site",
     [
         pytest.param("", id="no-site"),
-        # The Output column shows a price.
-        pytest.param(SITE_2026_12_10.replace(_FREE_CELL, 'children:"$0.25 / 1M"})]},t.id))'), id="paid-output-cell"),
+        pytest.param(_bundle(SITE_2026_12_10.replace(_FREE_CELL, _PAID_CELL)), id="paid-output-cell"),
+        # One row's Output cell priced behind a condition.
+        pytest.param(
+            _bundle(SITE_2026_12_10.replace(
+                _FREE_CELL, 'children:t.id==="summarization"?"$0.25 / 1M":"Free"})]},t.id))',
+            )),
+            id="conditional-paid-cell",
+        ),
+        # An extra paid cell ahead of the free one.
+        pytest.param(
+            _bundle(SITE_2026_12_10.replace(
+                _FREE_CELL, 'children:"$0.25 / 1M"}),i.jsx("td",{children:"Free"})]},t.id))',
+            )),
+            id="extra-paid-cell",
+        ),
+        # A paid table with the old FAQ answer left elsewhere in the bundle.
+        pytest.param(
+            _bundle(SITE_2026_12_10.replace(_FREE_CELL, _PAID_CELL).replace(_HEADLINE, '{children:"Output is billed"}'))
+            + FAQ,
+            id="paid-table-with-stale-faq",
+        ),
         # Headline changed; the old words moved to an unrelated callout.
         pytest.param(
-            SITE_2026_12_10.replace(_HEADLINE, '{children:"Output is billed"}')
-            + ';x.jsx(Callout,{title:"Enterprise",blue:i.jsx(i.Fragment,{children:"Output is free"})})',
+            _bundle(SITE_2026_12_10.replace(_HEADLINE, '{children:"Output is billed"}'))
+            + ';x.jsx(Callout,{blue:i.jsx(i.Fragment,{children:"Output is free"})})',
             id="headline-moved-elsewhere",
         ),
-        pytest.param(SITE_2026_12_10.replace(_HEADLINE, '{children:"Output is billed"}'), id="headline-changed"),
-        # The table lost its Output column.
-        pytest.param(SITE_2026_12_10.replace(',"Output"]', "]"), id="no-output-column"),
-        # A second pricing table: ambiguous.
-        pytest.param(SITE_2026_12_10 + ";" + SITE_2026_12_10, id="two-tables"),
+        pytest.param(_bundle(SITE_2026_12_10.replace(',"Output"]', "]")), id="no-output-column"),
+        pytest.param(_bundle(SITE_2026_12_10) + _bundle(SITE_2026_12_10), id="two-tables"),
         pytest.param('blue:i.jsx(i.Fragment,{children:"Output is free"})', id="headline-only"),
     ],
 )
@@ -1037,13 +1062,11 @@ def test_pricing_table_commitment_fails_closed(site):
 def test_public_llms_must_state_output_is_never_billed():
     without = LLMS_2026_12_10.replace("- Output tokens are never billed\n", "")
     assert without != LLMS_2026_12_10
-    for site in (SITE_2026_12_10, FAQ):
+    for site in (_bundle(SITE_2026_12_10), FAQ):
         with pytest.raises(RuntimeError, match="missing or ambiguous flat task pricing"):
             scaledown._input_price(without, site)
 
 
-def test_legacy_llms_layout_still_needs_the_faq():
-    # The legacy layout has no output line, so only the FAQ answer vouches for it.
+def test_faq_alone_still_vouches_without_a_pricing_table():
     assert scaledown._input_price(PRICE, FAQ) == ModelPrice(50_000, 0)
-    with pytest.raises(RuntimeError, match="input-only billing commitment missing"):
-        scaledown._input_price(PRICE, SITE_2026_12_10)
+    assert scaledown._input_price(LLMS_2026_12_10, FAQ) == ModelPrice(50_000, 0)
