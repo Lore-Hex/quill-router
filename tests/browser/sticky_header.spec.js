@@ -19,11 +19,25 @@ for (const width of [1440, 1280, 881, 880, 601, 600, 390, 320]) {
       await expect(mark).toHaveCSS("width", "27px");
       await expect(mark).toHaveCSS("height", "27px");
       const search = await page.locator(".trnav .search").boundingBox();
-      expect(brand.y).toBeGreaterThanOrEqual(header.y);
-      expect(brand.y + brand.height).toBeLessThanOrEqual(header.y + header.height);
+      // The lockup is the name plus "from NY Token Exchange": one line at 1201px and up,
+      // stacked under the name from 601px to 1200px. At 600px and under the name is hidden
+      // and the byline moves into the menu instead.
+      const lockup = await page.locator(".trnav .brand-lockup").boundingBox();
+      const byline = page.locator(".trnav .brand-parent");
+      if (width > 600) {
+        await expect(byline).toBeVisible();
+        await expect(byline).toHaveText("from NY Token Exchange");
+        const bylineBox = await byline.boundingBox();
+        if (width <= 1200) expect(bylineBox.y).toBeGreaterThanOrEqual(brand.y + brand.height / 2);
+        else expect(Math.abs(bylineBox.y + bylineBox.height / 2 - brand.y - brand.height / 2)).toBeLessThan(1);
+      } else {
+        await expect(byline).toBeHidden();
+      }
+      expect(lockup.y).toBeGreaterThanOrEqual(header.y);
+      expect(lockup.y + lockup.height).toBeLessThanOrEqual(header.y + header.height);
       // Every page, /models included, keeps the search box in the header row beside the brand.
-      expect(search.x).toBeGreaterThan(brand.x + brand.width);
-      expect(Math.abs(brand.y + brand.height / 2 - search.y - search.height / 2)).toBeLessThan(1);
+      expect(search.x).toBeGreaterThan(lockup.x + lockup.width);
+      expect(Math.abs(lockup.y + lockup.height / 2 - search.y - search.height / 2)).toBeLessThan(1);
       await page.screenshot({ path: testInfo.outputPath(`${path.slice(1) || "homepage"}.png`) });
       // A real click also checks that other positioned controls do not intercept the CTA.
       await page.locator(".trnav .signin").click();
@@ -108,5 +122,19 @@ for (const path of ["/", "/models"]) {
     expect(box.y + box.height).toBeLessThanOrEqual(320);
     await status.click();
     await expect(page).toHaveURL(/\/status$/);
+  });
+}
+
+for (const width of [600, 390, 320]) {
+  test(`menu links to NY Token Exchange where the header byline is hidden at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await page.goto("/");
+    const menuByline = page.locator("#homepage-nav .nav-parent");
+    await expect(menuByline).toBeHidden();
+    await page.locator(".trnav .menu").click();
+    await expect(menuByline).toBeVisible();
+    await expect(menuByline).toHaveText("from NY Token Exchange");
+    await expect(menuByline).toHaveAttribute("href", /utm_content=menu-byline/);
+    await expect(menuByline).toHaveAttribute("target", "_blank");
   });
 }

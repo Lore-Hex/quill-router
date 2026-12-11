@@ -106,26 +106,65 @@ html {
   background: var(--tr-color-surface-bg);
 }
 
-/* "from NY Token Exchange" beside the header name: plain text after a thin
-   rule, wide screens only, so it never crowds the search box or Sign up. */
-.trnav .brand-parent { display: none; }
+/* Brand lockup: the TrustedRouter name plus "from NY Token Exchange".
+   Wide screens: one line, the byline after a thin rule.
+   601-1200px: the byline stacks in smaller text under the name, so it stays
+   without taking width from the search box or Sign up.
+   600px and under the name itself is hidden, so the byline moves into the
+   menu (.nav-parent) instead. */
+.trnav .brand-lockup {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 14px;
+}
 
-@media (min-width: 1201px) {
-  .trnav .brand-parent {
-    display: inline-flex;
-    flex: none;
-    align-items: center;
-    height: 24px;
-    margin-left: -14px;
-    padding-left: 14px;
-    border-left: 1px solid var(--tr-color-line-control);
-    color: var(--tr-color-text-secondary);
-    font: 400 14px/1 var(--tr-font-family-sans);
-    text-decoration: none;
-    white-space: nowrap;
+.trnav .brand-parent {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  height: 24px;
+  padding-left: 14px;
+  border-left: 1px solid var(--tr-color-line-control);
+  color: var(--tr-color-text-secondary);
+  font: 400 14px/1 var(--tr-font-family-sans);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.trnav .brand-parent:hover { color: var(--tr-color-text-primary); }
+
+/* Menu copy of the byline: phones only. */
+.trnav nav .nav-parent { display: none; }
+
+@media (max-width: 1200px) {
+  .trnav .brand-lockup {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0;
   }
 
-  .trnav .brand-parent:hover { color: var(--tr-color-text-primary); }
+  /* Indented to the start of the word (27px mark + 12px gap) and pulled up
+     into the name's line box, so the pair stays centred in the header row. */
+  .trnav .brand-parent {
+    height: 18px;
+    margin-top: -6px;
+    padding-left: 39px;
+    border-left: 0;
+    font-size: 11.5px;
+    letter-spacing: 0.01em;
+  }
+}
+
+@media (max-width: 600px) {
+  .trnav .brand-parent { display: none; }
+
+  .trnav nav .nav-parent {
+    display: inline-flex;
+    border-top: 1px solid var(--tr-color-line-control);
+    color: var(--tr-color-text-tertiary);
+    font-weight: 400;
+  }
 }
 
 .trnav .search {
