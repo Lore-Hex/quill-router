@@ -15,14 +15,37 @@ from trusted_router.synthetic.probes import rotation_candidates
 _RECENT_MODEL_COUNT = 24
 _RECENT_MODEL_BONUS = 5_000
 _RECENT_MODEL_STEP = 50
-# Keep a small cross-family baseline in the sustained benchmark while each
+# Keep a cross-family baseline in the sustained benchmark while each
 # model is callable. Catalog growth must not silently crowd these comparison
 # anchors out, and a real retirement must not freeze the whole refresh.
+# Route anchors ensure customer comparisons measure specific hosts regularly,
+# even when another provider would win the model-level anchor's scoring.
 THROUGHPUT_ANCHOR_MODELS = (
-    "anthropic/claude-opus-5",
-    "moonshotai/kimi-k3",
-    "z-ai/glm-5.2",
-    "google/gemini-3.6-flash",
+    "anthropic/claude-opus-5.5",
+    "anthropic/claude-sonnet-5.5",
+    "anthropic/claude-haiku-5.5",
+    "openai/gpt-6.2-sol",
+    "openai/gpt-6-luna",
+    "openai/gpt-oss-120b",
+    "google/gemini-4-argon",
+    "google/gemma-4-31b-it",
+    "moonshotai/kimi-k3.1-pro",
+    "z-ai/glm-5.4",
+    "z-ai/glm-5.3-flash",
+    "deepseek/deepseek-v4-pro",
+    "deepseek/deepseek-v4.1-flash-1017",
+    "x-ai/grok-4.7",
+    "qwen/qwen4-max",
+    "minimax/minimax-m4",
+)
+THROUGHPUT_ANCHOR_ROUTES = (
+    ("wafer", "deepseek/deepseek-v4.1-flash-1017"),
+    ("pearl", "deepseek/deepseek-v4.1-flash-1017"),
+    ("engy", "deepseek/deepseek-v4.1-flash-1017"),
+    ("sail-research", "deepseek/deepseek-v4.1-flash-1017"),
+    ("openai", "openai/gpt-6-luna"),
+    ("anthropic", "anthropic/claude-haiku-5.5"),
+    ("cerebras", "openai/gpt-oss-120b"),
 )
 THROUGHPUT_INTERVAL_SECONDS = 60
 
@@ -70,6 +93,11 @@ def throughput_candidates(*, limit: int = 200) -> list[tuple[str, str]]:
         provider_routes = [(provider, model) for model in pool[provider]]
         if provider_routes:
             selected.append(min(provider_routes, key=route_key))
+
+    # Pin the reviewed hosts before model anchors and score-based filling.
+    for anchor in THROUGHPUT_ANCHOR_ROUTES:
+        if anchor in routes and anchor not in selected:
+            selected.append(anchor)
 
     # Preserve one route for each reviewed comparison anchor. Use the same
     # deterministic scoring as the main selection so provider choice remains
