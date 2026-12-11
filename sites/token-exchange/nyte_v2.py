@@ -344,6 +344,41 @@ def index_panel_v3() -> str:
     return result + '</div></div>'
 
 
+# The ticker moves one set per cycle; the copies after it fill a window up to about 4,000px wide.
+TICKER_SETS = 4
+
+
+def index_ticker() -> str:
+    """The home page strip under the header: index_panel()'s dated snapshot, the same figures as /index.
+
+    Only the first set is read aloud; the copies that make the loop seamless are hidden from screen readers."""
+    data = runpy.run_path(str(HERE.parents[1] / "src/trusted_router/content/token_index.py"))
+    quotes = data["QUOTES"]
+    day = date.fromisoformat(data["AS_OF_ISO"])
+
+    def movement(code: str, suffix: str) -> str:
+        value = quotes[code]["change_7d"]
+        direction = "up" if value > 0.05 else "down" if value < -0.05 else "flat"
+        label = f"{value:+.1f}%" if abs(value) > 0.05 else "0.0%"
+        spoken = f"{direction} {abs(value):.1f}%" if direction != "flat" else "unchanged"
+        return (f'<span class="dn {direction}"><span aria-hidden="true">{label}{suffix}</span>'
+                f'<span class="n-ticker-sr">, {spoken} over seven days</span></span>')
+
+    def name(code: str) -> str:
+        return f'<span class="n-ticker-name">{html.escape(str(quotes[code]["label"]))}</span>'
+
+    items = [f'<span>{name("ALL")} <b>${quotes["ALL"]["value"]:,}</b> / 1B tokens {movement("ALL", " 7D")}</span>']
+    items += [f'<span>{name(code)} ${quotes[code]["value"]:,} {movement(code, "")}</span>' for code in ("AAA", "A", "B", "C")]
+    first = '<div class="n-ticker-set">' + "".join(items) + "</div>"
+    sets = first + first.replace('class="n-ticker-set"', 'class="n-ticker-set" aria-hidden="true"') * (TICKER_SETS - 1)
+    return (
+        '<div class="n-ticker" role="region" aria-label="NYTE Token Index, USD per billion tokens">'
+        '<p class="n-ticker-live"><span class="n-ticker-dot" aria-hidden="true"></span>'
+        f'As of <time datetime="{html.escape(data["AS_OF_ISO"])}">{day:%b} {day.day}</time></p>'
+        f'<div class="n-ticker-clip"><div class="n-ticker-track" style="--sets:{TICKER_SETS}">{sets}</div></div></div>'
+    )
+
+
 def load_markets() -> list[dict]:
     return json.loads((HERE / "markets.json").read_text())
 
@@ -535,7 +570,9 @@ def render_nyte(
                    .replace("{{arrow}}", ARROW_UP_RIGHT)
                    .replace("{{band_sky}}", band_svg("band-sky.svg"))
                    .replace("{{band_lime}}", band_svg("band-lime.svg"))
-                   .replace("{{index_panel_v3}}", index_panel_v3()))
+                   .replace("{{index_panel_v3}}", index_panel_v3())
+                   # City homes never name NYTE, so only New York's home shows the index ticker.
+                   .replace("{{index_ticker}}", "" if city else index_ticker()))
         content = re.sub(r"\{\{illustration:([a-z-]+)\}\}", lambda m: illustration_svg(m[1] + ".svg"), content)
         sheet = V3_SHEETS.get(page, V3_BODIES[page]) + ".css"
         sheet_version = hashlib.sha256((SOURCE / sheet).read_bytes()).hexdigest()[:12]

@@ -25,6 +25,25 @@ let downloads=0;let success=false;
 await page.route('**/token-exchange/brief',r=>{downloads++;const data=r.request().postDataJSON();assert.equal(data.resource,'brochure');assert.equal(data.website,'');return r.fulfill(success?{status:200,contentType:'application/pdf',body:'%PDF-1.4\n%%EOF'}:{status:429,body:''});});
 await page.clock.install();
 await page.goto(base+'/');
+// Home ticker: under the header, gap-free on wide screens, one still set when motion is reduced.
+for (const width of [390,1440,2560]) {
+ await page.setViewportSize({width,height:900});
+ const t=await page.evaluate(()=>{const set=document.querySelector('.n-ticker-set'),clip=document.querySelector('.n-ticker-clip');
+  return {top:document.querySelector('.n-ticker').getBoundingClientRect().top,header:document.querySelector('header').getBoundingClientRect().bottom,
+   sets:document.querySelectorAll('.n-ticker-set').length,set:set.getBoundingClientRect().width,clip:clip.getBoundingClientRect().width,
+   animation:getComputedStyle(document.querySelector('.n-ticker-track')).animationName}});
+ assert(Math.abs(t.top-t.header)<=1,`ticker sits under the header at ${width}px`);
+ assert((t.sets-1)*t.set>=t.clip,`ticker copies fill the strip at ${width}px`);
+ assert.equal(t.animation,'n-tk');
+}
+await page.emulateMedia({reducedMotion:'reduce'});
+for (const width of [360,1280]) {
+ await page.setViewportSize({width,height:800});
+ assert.equal(await page.locator('.n-ticker-track').evaluate(e=>getComputedStyle(e).animationName),'none');
+ assert.equal(await page.locator('.n-ticker-set:visible').count(),1);
+ assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,`still ticker fits at ${width}px`);
+}
+await page.emulateMedia({reducedMotion:'no-preference'});
 for (const width of [1440,390]) {
  await page.setViewportSize({width,height:844});
  const heroActions=page.locator('.hero .btns, .v3-hero .btns');

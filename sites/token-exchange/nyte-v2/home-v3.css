@@ -58,3 +58,32 @@
   .v3-hero h1{font-size:40px}
   .v3-paths{margin-top:16px;font-size:19px}
 }
+
+/* Token Index ticker under the header (prototype n-ticker). Its left edge lines up with the header logo;
+   the moving track runs to the right edge. One cycle moves one set, so the copies leave no gap. */
+.n-ticker{display:flex;align-items:center;gap:24px;height:40px;padding-left:max(64px,calc((100% - 1440px) / 2 + 64px));overflow:hidden;white-space:nowrap;background:var(--ink);color:var(--cream)}
+.n-ticker-live{flex:none;display:inline-flex;align-items:center;gap:8px;margin:0;color:var(--lime);font:500 13px/1 var(--font-condensed);letter-spacing:.1em;text-transform:uppercase}
+.n-ticker-dot{width:8px;height:8px;border-radius:50%;background:var(--lime)}
+.n-ticker-clip{flex:1;min-width:0;overflow:hidden}
+.n-ticker-track{display:flex;width:max-content;animation:n-tk 60s linear 2s infinite}
+.n-ticker:hover .n-ticker-track{animation-play-state:paused}
+.n-ticker-set{display:flex;gap:40px;padding-right:40px;font:500 13px/1.4 var(--font-mono);letter-spacing:.02em;font-feature-settings:"tnum"}
+.n-ticker-name{text-transform:uppercase}
+.n-ticker-set b{font-weight:500;color:var(--yellow)}
+.n-ticker-set .dn{color:var(--ink-2-dark)}
+.n-ticker-sr{position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+@keyframes n-tk{to{transform:translateX(calc(-100% / var(--sets)))}}
+/* Phones: the ticker takes 40px, so the hero gives them back to keep the Band on the first screen. */
+@media (max-width:600px){.n-ticker{padding-left:20px}.n-ticker+.v3-hero{min-height:calc(100svh - var(--header) - 136px)}}
+/* Motion reduced: one still set on one line, swiped sideways where it is wider than the screen,
+   so the strip stays 40px and the Band stays on the first screen. */
+@media (prefers-reduced-motion:reduce){
+  .n-ticker-clip{position:relative;overflow-x:auto;scrollbar-width:none}
+  .n-ticker-clip::-webkit-scrollbar{display:none}
+  .n-ticker-track{animation:none}
+  .n-ticker-set[aria-hidden="true"]{display:none}
+}
+/* Desktop: the hero, ticker and Band together still fill the first screen. */
+@media (min-width:901px) and (orientation:landscape){
+  .n-ticker+.v3-hero{min-height:calc(100vh - var(--header) - 160px);min-height:calc(100svh - var(--header) - 160px)}
+}
