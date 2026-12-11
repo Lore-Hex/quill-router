@@ -1,0 +1,665 @@
+# Every guard of every action, and what breaks when it alone is removed.
+# Written by proofs/guard_sweep.py. Each `why` is written by hand and kept.
+
+inputs_sha256 = "2901a5b409e5d0bdd42fdf6b008e725d68c2844b6428eab95bc16f9bb3cdec0d"
+
+# The distinct states each configuration reaches with every guard in place.
+[states]
+"RecordHandover.cfg" = 326244
+"RecordHandover.live.cfg" = 62126
+"RecordHandover.snapshot.cfg" = 241229
+"RecordHandover.three.cfg" = 224967
+
+[[guard]]
+action = "Send"
+text = '''/\ pc[h] = "idle"'''
+breaks = "CallsKeepTheirBodies"
+
+[[guard]]
+action = "Send"
+text = '''/\ sends < MaxSends'''
+breaks = "TypeOK"
+why = '''
+A bound of the model: the terminals the gateway sends, retries included.
+'''
+
+[[guard]]
+action = "Send"
+text = '''/\ row = "open"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Without it the gateway sends a new terminal after the row is written, and Python asks the lease instead of answering from the row. The lease has decided: the handler is told the decision, which the row records, and acts on it, its write claiming nothing; while the lease drains, its terminal is recorded in the drain log and it answers retry, or for a refund keeps an intent, which the drain marks done at once (DrainDone). New states, since a body may first be sent after the row is written, none a claim reads differently. OnlySent reads the winner's body, the intent and the drain log, and a row the drain log takes after the decision decides nothing.
+'''
+
+[[guard]]
+action = "Settled"
+text = '''/\ row # "open"'''
+breaks = "TypeOK"
+why = '''
+With the row open there is no record to answer from: the gateway would be told "open", no answer at all, which TypeOK reports first. A terminal sent while the row is open asks the lease instead (Send).
+'''
+
+[[guard]]
+action = "DrainTake"
+text = '''/\ pc["drain"] = "idle"'''
+breaks = "Recorded"
+cfg = "live"
+
+[[guard]]
+action = "DrainTake"
+text = '''/\ intent = "pending"'''
+breaks = "OnlySent"
+
+[[guard]]
+action = "DrainTake"
+text = '''/\ row = "open"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+With the row written the lease has decided. The drain's ask is answered with the decision (Decided), recorded in the drain log while the lease drains, or the drain gives up. An end is written again, claiming nothing, and the intent marked done, as DrainDone would; a settle that won marks it done too (DrainWon); anything else leaves it for DrainDone: new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "DrainDone"
+text = '''/\ intent = "pending"'''
+breaks = "OnlySent"
+
+[[guard]]
+action = "DrainDone"
+text = '''/\ row # "open"'''
+breaks = "KeptIsKept"
+
+[[guard]]
+action = "ReaperTake"
+text = '''/\ pc["reaper"] = "idle"'''
+breaks = "Recorded"
+cfg = "live"
+
+[[guard]]
+action = "ReaperTake"
+text = '''/\ row = "open"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+With the row written the lease has decided: the reaper is answered with the decision, and its write claims nothing: new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "ReaperTake"
+text = '''/\ intent \notin Guarding'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Today's reaper passes over a row with a pending or dead intent, which the drain or a person owns, and section 4.4 keeps that. Without it the reaper may also look at such a row: it asks the lease and writes only what the lease's answer says, as the drain would, or would once a person puts a dead intent back, so it reaches no new state. No claim rests on it alone. It is why a drain that makes no progress, or a dead intent nobody resolves, leaves the row open for good (the mutants a-closed-lease-records, an-old-drain-leaves-it and nobody-resolves-a-dead-intent).
+'''
+
+[[guard]]
+action = "Decide"
+text = '''/\ pc[p] = "ask"'''
+breaks = "AdoptsBeforeEnding"
+
+[[guard]]
+action = "Decide"
+text = '''/\ job[p] \in Terminals'''
+breaks = "TypeOK"
+why = '''
+The reaper's job is to look, not a terminal: without the guard its look becomes the lease's decision, a value outside Decisions, which TypeOK reports first. The reaper sends the lease nothing.
+'''
+
+[[guard]]
+action = "Decide"
+text = '''/\ up'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Without it a lease whose owner is gone decides a terminal it is asked about directly, where it would decide by the drain log's first row. Which terminal wins is TerminalOrder's to check (A1), and AdoptsBeforeEnding reads only a lease whose owner is up: the lease still decides once, by a terminal that was sent, and every claim follows what it decided: new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "Decide"
+text = '''/\ decided = "none"'''
+breaks = "RecordsTheWinner"
+
+[[guard]]
+action = "Decided"
+text = '''/\ pc[p] = "ask"'''
+breaks = "OnlySent"
+
+[[guard]]
+action = "Decided"
+text = '''/\ decided # "none"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Telling an undecided lease's state answers "none", the answer of a call that failed (Fail), only without counting a fault: new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "Decided"
+text = '''/\ job[p] = "look" \/ up \/ closed \/ Logged(p)'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+With the owner gone and the lease not closed, a terminal goes to the drain log, which does not know the decision, unless the log already has it (step 6). Without it such a terminal is told the decision anyway, as a closed lease or a live owner would tell it. It is the lease's decision, so the handler acts on it as on any answer: it writes an end, claiming open rows; a settle that won writes nothing; a refund told the settle won ends its intent. New states, none a claim reads differently. What the gateway may be told for a terminal the drain log took is SettleAnswers' (recorded-is-finished).
+'''
+
+[[guard]]
+action = "Record"
+text = '''/\ pc[p] = "ask"'''
+breaks = "CallsKeepTheirBodies"
+
+[[guard]]
+action = "Record"
+text = '''/\ job[p] \in Terminals'''
+breaks = "OnlySent"
+
+[[guard]]
+action = "Record"
+text = '''/\ ~closed'''
+breaks = "Recorded"
+cfg = "live"
+
+[[guard]]
+action = "Record"
+text = '''/\ ~up \/ faults < MaxFaults'''
+breaks = "TypeOK"
+why = '''
+A bound of the model: a front door that cannot reach a live owner, or is told it is past its cutoff, is a fault, and the faults of every actor together are bounded.
+'''
+
+[[guard]]
+action = "Look"
+text = '''/\ pc["reaper"] = "ask"'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+An idle reaper told "none" is one that took the request and looked; one already answered keeps the same answer: no new state.
+'''
+
+[[guard]]
+action = "Look"
+text = '''/\ decided = "none"'''
+breaks = "Recorded"
+cfg = "live"
+
+[[guard]]
+action = "Fail"
+text = '''/\ pc[p] = "ask"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Without it a process that is idle, or already answered, is answered "none" for a fault. One already answered loses its answer, as Lose does. An idle one is left answered with no terminal: the drain and the reaper leave (DrainLeave, ReaperLeave), and a handler acts on nothing, its call stuck until it crashes, which only keeps the zero-reap handlers' release waiting (DropHandlers, which nothing forces): new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "Fail"
+text = '''/\ faults < MaxFaults'''
+breaks = "TypeOK"
+why = '''
+A bound of the model: the faults of every actor together.
+'''
+
+[[guard]]
+action = "Lose"
+text = '''/\ pc[p] = "asked"'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+A process that is idle or still asking has no answer to lose: the step spends a fault and reaches states other faults reach.
+'''
+
+[[guard]]
+action = "Lose"
+text = '''/\ faults < MaxFaults'''
+breaks = "TypeOK"
+why = '''
+A bound of the model: the faults of every actor together.
+'''
+
+[[guard]]
+action = "Crash"
+text = '''/\ pc[p] # "idle"'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+An idle process that crashes changes only the fault count, to states other faults reach.
+'''
+
+[[guard]]
+action = "Crash"
+text = '''/\ faults < MaxFaults'''
+breaks = "TypeOK"
+why = '''
+A bound of the model: the faults of every actor together.
+'''
+
+[[guard]]
+action = "Won"
+text = '''/\ pc[h] = "asked"'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Only an answered process has an answer: an idle one has no job and none, and one still asking has none yet, so the step reaches nothing it does not reach from an answer.
+'''
+
+[[guard]]
+action = "Won"
+text = '''/\ ans[h] = "settle"'''
+breaks = "IntentDoneIsWritten"
+
+[[guard]]
+action = "Otherwise"
+text = '''/\ pc[h] = "asked"'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Only an answered process has an answer: an idle one has no job and none, and one still asking has none yet, so the step reaches nothing it does not reach from an answer.
+'''
+
+[[guard]]
+action = "Otherwise"
+text = '''/\ ans[h] \in Ended'''
+breaks = "RecordsTheWinner"
+
+[[guard]]
+action = "Retry"
+text = '''/\ pc[h] = "asked"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Without it a handler still asking for a settle ends its call before the lease answers, writing nothing, as after a crash but without counting a fault; the gateway may send it again: new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "Retry"
+text = '''/\ job[h] = "settle"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+A refund told anything but a decision then ends its call instead of keeping an intent: nothing is written and the gateway is told nothing, and it may send the refund again. KeptIsKept reads only a refund told it is kept, and the lease still decides and its decision is recorded: new states, none a claim reads differently. Section 4.2 keeps today's intent for a refund, which Keep models.
+'''
+
+[[guard]]
+action = "Retry"
+text = '''/\ ans[h] \notin Decisions'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Section 4.2's table: a settle answers retry only to an answer that is not a decision. Without it a handler may also end its call, writing nothing, on a decision it could act on. The gateway may send it again, and the row is written by another writer, the reaper, the drain or the auditor, so Recorded holds; a settle told nothing is read by no claim (ZeroReapKeepsTheSettle reads only a settle told a zero reap): new states, none a claim reads differently. That the gateway keeps such a settle until it has a final answer is SettleAnswers'.
+'''
+
+[[guard]]
+action = "Keep"
+text = '''/\ pc[h] = "asked"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Without it a handler still asking for a refund keeps its intent before the lease answers, as today's refund handler does when it writes its intent first: the gateway is told it is kept and drops its copy, and the intent is there to make the refund (KeptIsKept): new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "Keep"
+text = '''/\ job[h] = "refund"'''
+breaks = "OnlySent"
+
+[[guard]]
+action = "Keep"
+text = '''/\ ans[h] \notin Decisions'''
+breaks = "TellsWhatItHeard"
+
+[[guard]]
+action = "DrainWon"
+text = '''/\ pc["drain"] = "asked"'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Only an answered process has an answer: an idle one has no job and none, and one still asking has none yet, so the step reaches nothing it does not reach from an answer.
+'''
+
+[[guard]]
+action = "DrainWon"
+text = '''/\ ans["drain"] = "settle"'''
+breaks = "IntentDoneIsWritten"
+
+[[guard]]
+action = "DrainOtherwise"
+text = '''/\ pc["drain"] = "asked"'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Only an answered process has an answer: an idle one has no job and none, and one still asking has none yet, so the step reaches nothing it does not reach from an answer.
+'''
+
+[[guard]]
+action = "DrainOtherwise"
+text = '''/\ ans["drain"] \in Ended'''
+breaks = "RecordsTheDecision"
+
+[[guard]]
+action = "DrainLeave"
+text = '''/\ pc["drain"] = "asked"'''
+breaks = "Recorded"
+cfg = "live"
+
+[[guard]]
+action = "DrainLeave"
+text = '''/\ ans["drain"] \notin Decisions'''
+breaks = "Recorded"
+cfg = "live"
+
+[[guard]]
+action = "GiveUp"
+text = '''/\ pc["drain"] = "ask"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Without it the drain gives up on a pending intent while it is idle or already answered: the intent goes dead at a fault's cost, as after a call that failed too often, only at another moment, and a person puts it back (A5): new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "GiveUp"
+text = '''/\ intent = "pending"'''
+breaks = "WonEndsTheIntent"
+cfg = "three"
+
+[[guard]]
+action = "GiveUp"
+text = '''/\ faults < MaxFaults'''
+breaks = "TypeOK"
+why = '''
+A bound of the model: the faults of every actor together. The failed calls before the drain gives up are one fault.
+'''
+
+[[guard]]
+action = "Requeue"
+text = '''/\ intent = "dead"'''
+breaks = "OnlySent"
+
+[[guard]]
+action = "ReaperOtherwise"
+text = '''/\ pc["reaper"] = "asked"'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Only an answered process has an answer: an idle one has no job and none, and one still asking has none yet, so the step reaches nothing it does not reach from an answer.
+'''
+
+[[guard]]
+action = "ReaperOtherwise"
+text = '''/\ ans["reaper"] \in Ended'''
+breaks = "CountedOnce"
+
+[[guard]]
+action = "ReaperLeave"
+text = '''/\ pc["reaper"] = "asked"'''
+breaks = "Recorded"
+cfg = "live"
+
+[[guard]]
+action = "ReaperLeave"
+text = '''/\ ans["reaper"] \notin Ended'''
+breaks = "Recorded"
+cfg = "live"
+
+[[guard]]
+action = "AuditorWrite"
+text = '''/\ decided = "settle"'''
+breaks = "RecordsTheDecision"
+
+[[guard]]
+action = "AuditorWrite"
+text = '''/\ carried'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Here a settle is decided only by a terminal (Decide, TakeRow), and every terminal carries the rows to write, so `carried` holds whenever the lease decided the settle. Assumption A2's mutant, a-settle-without-its-rows, decides one without them; there the guard keeps the auditor from writing a record it does not have, and Recorded fails.
+'''
+
+[[guard]]
+action = "OwnerEnds"
+text = '''/\ up'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Implied by seen = "empty": only a live owner's read sets it (OwnerRead), and OwnerGone sets it back to "none", so an owner that is gone never ends a request here. Kept as the code's own check: no new state.
+'''
+
+[[guard]]
+action = "OwnerEnds"
+text = '''/\ decided = "none"'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Implied by seen = "empty": only OwnerRead sets it, and only while the lease is undecided and its owner up, and every step that decides with the owner up (Decide, TakeRow, OwnerEnds) or loses the owner (OwnerGone) sets it back to "none"; Close decides only with the owner gone. Kept as the code's own check: no new state.
+'''
+
+[[guard]]
+action = "OwnerEnds"
+text = '''/\ seen = "empty"'''
+breaks = "AdoptsBeforeEnding"
+
+[[guard]]
+action = "OwnerEnds"
+text = '''/\ d = "reap" => Heartbeats = 0 \/ hblease > 0'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Which end the lease chooses: a reap is at a snapshot only if the owner logged one, so with heartbeats tracked and none logged it reaps at zero. Without it the owner reaps at no snapshot, recording snapshot 0 without the zero reap's mark. Every writer records the decision and its snapshot as made (RecordsTheDecision, RecordsTheSnapshot), and a snapshot's charge is not modeled, so nothing tells the two apart: new states, none a claim reads differently. The rule is the lease's, as the code makes it; this model checks that what the lease decides is recorded as decided.
+'''
+
+[[guard]]
+action = "OwnerEnds"
+text = '''/\ d = "zero" => hblease = 0'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Which end the lease chooses: a reap is at a snapshot only if the owner logged one, so with heartbeats tracked and none logged it reaps at zero, and only then. Without it the owner reaps at zero over a snapshot it logged; the rows record the zero reap with its mark, and a settle around it gets its no-cost records (ZeroReapKeepsTheSettle). Every writer records the decision and its snapshot as made (RecordsTheDecision, RecordsTheSnapshot), and a snapshot's charge is not modeled, so nothing tells the two apart: new states, none a claim reads differently. The rule is the lease's, as the code makes it; this model checks that what the lease decides is recorded as decided.
+'''
+
+[[guard]]
+action = "OwnerRead"
+text = '''/\ up'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Only a live owner reads its drain log. Without it a read is kept after the owner is gone, and nothing acts on it: the owner ends a request only while up (OwnerEnds), and the lease's closure reads the rows itself (Close): new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "OwnerRead"
+text = '''/\ decided = "none"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+The owner reads its drain log to end a request, which it does only undecided. Without it a read after the decision is kept, and nothing acts on it: OwnerEnds needs an undecided lease, and AdoptsBeforeEnding reads the step that decides: new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "OwnerGone"
+text = '''/\ up'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+An owner already gone leaving again is a step to the same state.
+'''
+
+[[guard]]
+action = "TakeRow"
+text = '''/\ decided = "none"'''
+breaks = "RecordsTheWinner"
+
+[[guard]]
+action = "TakeRow"
+text = '''/\ rows # << >>'''
+breaks = "evaluation"
+why = '''
+Without it the lease takes the head of an empty drain log, which TLC cannot evaluate. A lease with no rows is ended by its owner (OwnerEnds) or closed (Close) instead.
+'''
+
+[[guard]]
+action = "Close"
+text = '''/\ ~up'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+A lease that closes undecided while its owner is up, with no rows, decides an end as its owner would (OwnerEnds), and is closed, refusing drain-log rows that with the owner up only a front door that cannot reach it adds: new states, none a claim reads differently. AdoptsBeforeEnding reads a lease with rows, which Close never has.
+'''
+
+[[guard]]
+action = "Close"
+text = '''/\ decided = "none"'''
+breaks = "RecordsTheDecision"
+
+[[guard]]
+action = "Close"
+text = '''/\ rows = << >>'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Closing over the drain log's rows decides an end the lease could have decided before they arrived: its owner ending it with none, then leaving, then the terminals recorded while the lease drains: no new state. The rows decide a lease that has not decided (TakeRow).
+'''
+
+[[guard]]
+action = "Close"
+text = '''/\ d = "reap" => Heartbeats = 0 \/ hblease > 0'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Which end the lease chooses: a reap is at a snapshot only if the owner logged one, so with heartbeats tracked and none logged it reaps at zero. Without it the closing lease reaps at no snapshot, recording snapshot 0 without the zero reap's mark. Every writer records the decision and its snapshot as made (RecordsTheDecision, RecordsTheSnapshot), and a snapshot's charge is not modeled, so nothing tells the two apart: new states, none a claim reads differently. The rule is the lease's, as the code makes it; this model checks that what the lease decides is recorded as decided.
+'''
+
+[[guard]]
+action = "Close"
+text = '''/\ d = "zero" => hblease = 0'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Which end the lease chooses: a reap is at a snapshot only if the owner logged one, so with heartbeats tracked and none logged it reaps at zero, and only then. Without it the closing lease reaps at zero over a snapshot the owner logged; the rows record the zero reap with its mark, and a settle around it gets its no-cost records (ZeroReapKeepsTheSettle). Every writer records the decision and its snapshot as made (RecordsTheDecision, RecordsTheSnapshot), and a snapshot's charge is not modeled, so nothing tells the two apart: new states, none a claim reads differently. The rule is the lease's, as the code makes it; this model checks that what the lease decides is recorded as decided.
+'''
+
+[[guard]]
+action = "LeaseClose"
+text = '''/\ ~up'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+A lease that has decided closing while its owner is up refuses drain-log rows, which with the owner up only a front door that cannot reach it adds, at a fault's cost; such a terminal is then told the decision, as the owner would tell it: new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "LeaseClose"
+text = '''/\ decided # "none"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+A lease that closes undecided refuses drain-log rows before it decides. It then decides by the first row it has (TakeRow) or, with none, by closing (Close), and until then answers no terminal: Decided needs a decision and Record refuses, so a terminal waits as it would for a recorded one: new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "LeaseClose"
+text = '''/\ ~closed'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Closing a closed lease again is a step to the same state.
+'''
+
+[[guard]]
+action = "DropHandlers"
+text = '''/\ zerohandlers'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Dropping handlers already gone is a step to the same state.
+'''
+
+[[guard]]
+action = "DropHandlers"
+text = '''/\ \A p \in Procs : pc[p] = "idle"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Without it a release drops the zero-reap settle handlers while a call is in flight. They go only once the row is written and is not a zero reap, so no settle of this request can meet the mark after: a call in flight is answered with the lease's decision or from the row, and neither is a zero reap: new states, none a claim reads differently. The guard says a release lands between calls.
+'''
+
+[[guard]]
+action = "DropHandlers"
+text = '''/\ row # "open"'''
+breaks = "ZeroReapKeepsTheSettle"
+
+[[guard]]
+action = "DropHandlers"
+text = '''/\ row # "zero"'''
+breaks = "ZeroReapKeepsTheSettle"
+
+[[guard]]
+action = "Beat"
+text = '''/\ row = "open"'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Implied by the next guard: a written row records the lease's decision (RecordsTheDecision), so the lease has decided. Python commits heartbeats only to an open row, as the code's stream does: no new state.
+'''
+
+[[guard]]
+action = "Beat"
+text = '''/\ decided = "none"'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+A heartbeat committed after the lease decided leaves a state the model already has: the same heartbeat committed just before the decision, which the owner never logged. No writer reads the row's heartbeats (RecordsTheSnapshot), and a decided owner logs none (Forward): no new state.
+'''
+
+[[guard]]
+action = "Beat"
+text = '''/\ hbrow = hblease'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+One heartbeat the owner has not logged at a time. Without it Python commits several before the owner logs any, and a forward logs the newest. One unlogged heartbeat already tells the lease's snapshot from a newer one the row shows, which is what RecordsTheSnapshot checks, and no writer reads the row's heartbeats: new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "Beat"
+text = '''/\ hbrow < Heartbeats'''
+breaks = "TypeOK"
+why = '''
+A bound of the model: the heartbeats Python commits, two in the snapshot configuration and none elsewhere.
+'''
+
+[[guard]]
+action = "Forward"
+text = '''/\ up'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Only a live owner logs a heartbeat. Without it a gone owner logs one, which is the state of the owner logging it just before it left: no new state.
+'''
+
+[[guard]]
+action = "Forward"
+text = '''/\ decided = "none"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+A lease that has decided logs no more snapshots. Without it the owner logs a heartbeat after deciding, which changes the last one logged but not the snapshot the reap was decided at (decsnap), the only one a writer records: new states, none a claim reads differently.
+'''
+
+[[guard]]
+action = "Forward"
+text = '''/\ hblease < hbrow'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Without it the owner logs the heartbeat it already has: a step to the same state.
+'''
+
+[[guard]]
+action = "GenGone"
+text = '''/\ gen = "kept"'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Retention deletes only a generation that was written. Without it a generation never written is marked deleted. The no-cost write is guarded by the authorization's finalized_generation_id (fgid), not by the generation, so nothing reads this differently: new states. NoCostOnce holding with the generation gone is what GenGone shows.
+'''
