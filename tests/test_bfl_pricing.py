@@ -1,12 +1,29 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
 import pytest
 
 from scripts.pricing.providers import bfl
+from trusted_router.provider_manifest_policy import provider_manifest_row_pricing_deadlines
+
+
+def test_quality_promo_is_exact_time_bounded_and_isolated() -> None:
+    before = datetime(2026, 12, 11, tzinfo=UTC)
+    html = ('<h3><a>FLUX 3.1 Image Quality</a><span class="pricing-badge--promo">50% off until 17 Dec</span></h3>'
+            '<dl><dt>1K</dt><dd><s>$0.03</s><span class="pricing-price--promo">$0.015/img</span></dd></dl>')
+    assert bfl._quality_promo(html, before)
+    assert not bfl._quality_promo(html, bfl.QUALITY_PROMO_END)
+    for invalid in (html + html, html.replace("17 Dec", "7 Jan"), html.replace("Quality", "Fast"),
+                    html.replace("$0.015", "$0.03"), html.replace("1K", "2K"), html.replace("$0.03", "$0.30")):
+        assert not bfl._quality_promo(invalid, before)
+    deadlines = provider_manifest_row_pricing_deadlines('bfl', {'models': [
+        {'id': bfl.FLUX3}, {'id': bfl.FLUX31, 'pricing_valid_until': bfl.QUALITY_PROMO_END.isoformat()}]})
+    assert deadlines == {bfl.FLUX31: bfl.QUALITY_PROMO_END}
+    assert provider_manifest_row_pricing_deadlines('bfl', {'models':[{'id':bfl.FLUX31}]})[bfl.FLUX31] < before
 
 
 def calculator_html(cards: list[dict[str, Any]]) -> str:
@@ -51,7 +68,9 @@ def klein_price(value: str) -> str:
 def test_klein_uses_only_its_exact_1k_per_image_quote() -> None:
     html = klein_price("$0.009 /img")
     assert bfl._parse_calculator_pricing(html) == {bfl.KLEIN3: 9_000}
-    assert bfl._parse_calculator_pricing(html.replace("flux-3-image-klein", "flux-3-image")) == {}
+    sibling = klein_price("$0.048/img").replace("flux-3-image-klein", "flux-3-image")
+    assert bfl._parse_calculator_pricing(sibling + html) == {bfl.FLUX3: 48_000, bfl.KLEIN3: 9_000}
+    assert bfl._parse_calculator_pricing(html.replace("flux-3-image-klein", "flux-3.1-image")) == {}
     with pytest.raises(ValueError, match="ambiguous"):
         bfl._parse_calculator_pricing(klein_price("$0.009/MP"))
     with pytest.raises(ValueError, match="conflicting"):
@@ -62,7 +81,7 @@ def test_fetch_uses_calculator_when_documentation_price_cells_are_empty(monkeypa
     prices = [1.4, 1.5, 3, 7, 5]
     cards = [
         {"apiEndpoint": f"/v1/{upstream}", "firstMpPrice": price}
-        for (_, upstream), price in zip((v for v in bfl.MODELS.values() if v[0] != bfl.KLEIN3),
+        for (_, upstream), price in zip((v for v in bfl.MODELS.values() if v[0] not in bfl.GRID_MODELS.values()),
                                         prices, strict=True)
     ]
     seen: list[str] = []
@@ -71,10 +90,10 @@ def test_fetch_uses_calculator_when_documentation_price_cells_are_empty(monkeypa
         seen.append(url)
         if url == bfl.PRICING_URL:
             return "<table><tr><td>FLUX.2 [pro]</td><td>from </td></tr></table>"
-        return calculator_html(cards) + klein_price("$0.009/img")
+        return calculator_html(cards) + klein_price("$0.009/img") + klein_price("$0.048/img").replace("flux-3-image-klein", "flux-3-image")
 
     def get(_self: httpx.Client, url: str, **_kwargs: Any) -> httpx.Response:
-        body = {"paths": {"/v1/flux-3-image-klein": {}, **{card["apiEndpoint"]: {} for card in cards}}}
+        body = {"paths": {"/v1/flux-3-image-klein": {}, "/v1/flux-3-image": {}, **{card["apiEndpoint"]: {} for card in cards}}}
         return httpx.Response(200, json=body, request=httpx.Request("GET", url))
 
     monkeypatch.setenv("BFL_API_KEY", "test-only")
@@ -84,7 +103,7 @@ def test_fetch_uses_calculator_when_documentation_price_cells_are_empty(monkeypa
     result = bfl.fetch()
     assert seen == [bfl.PRICING_URL, "https://bfl.ai/pricing"]
     assert result.fetched_url == "https://bfl.ai/pricing"
-    assert len(result.prices) == 6
+    assert len(result.prices) == 7
     assert bfl._DISCOVERED_ROWS["black-forest-labs/flux-2-pro"][
         "fixed_output_price_microdollars"
     ] == {"1k": 30_000}

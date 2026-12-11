@@ -78,7 +78,8 @@ EXPIRING_PROVIDER_MANIFEST_SLUGS = frozenset(
 )
 # These providers do not expire as a whole. Only the specified promotional
 # offers need a row deadline, and a missing deadline cannot extend an offer.
-ROW_ONLY_PRICE_DEADLINES = {"deepinfra": DREX_DECISIONS, "siliconflow": frozenset({KEV_DECISION})}
+ROW_ONLY_PRICE_DEADLINES = {"deepinfra": DREX_DECISIONS, "siliconflow": frozenset({KEV_DECISION}),
+                            "bfl": frozenset({"black-forest-labs/flux-3-1-image"})}
 PROVIDER_MANIFEST_MAX_AGE_DAYS = 14
 EXPIRED_PROVIDER_MANIFEST = datetime.min.replace(tzinfo=UTC)
 # The price refresh holds one listed route the provider has refused to serve

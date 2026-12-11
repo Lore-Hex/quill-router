@@ -39,6 +39,8 @@ from trusted_router.provider_contracts import provider_model_available_from_gate
     ("deepinfra", "qwen/qwen3-asr-1.7b"),
     ("deepinfra", "nvidia/nemotron-3.5-transcribe"),
     ("bfl", "black-forest-labs/flux-3-image-klein"),
+    ("bfl", "black-forest-labs/flux-3-image"),
+    ("bfl", "black-forest-labs/flux-3-1-image"),
     ("krea", "krea/krea-2-large"),
     ("krea", "krea/krea-2-medium-turbo"),
     ("recraft", "recraft/recraft-v4.1-flash-v2"),
