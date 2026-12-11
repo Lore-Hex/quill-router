@@ -13,7 +13,7 @@ from trusted_router.storage_gcp_shadow_observation import Budget, ObservationSto
 CADENCE = 4.
 # The breaker uses the window of the alert it pre-empts, "TR Spanner: API
 # failures" (ALIGN_RATE over 300 s, summed over the instance, more than 1/min,
-# for 300 s). Four qualifying outcomes in 300 s (0.8/min) trip while this one
+# for 600 s). Four qualifying outcomes in 300 s (0.8/min) trip while this one
 # process is still strictly below that threshold, leaving room for the rest of
 # the fleet. The healthy pattern seen in canary 4 (2026-10-26: three such
 # failures fleet-wide in 40 minutes, two of them in one minute) does not trip;
