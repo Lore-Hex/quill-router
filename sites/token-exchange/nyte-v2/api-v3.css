@@ -114,8 +114,8 @@
 .cf-hero .inner{grid-column:span 9}
 /* Desktop: space and headline size follow the screen height, so the button and the top of the next section show on short laptop screens too. */
 @media (min-width:901px){
-  .cf-hero{padding:clamp(32px,7vh,96px) 0 clamp(40px,7vh,80px)}
-  .cf-hero h1{margin-top:clamp(16px,3vh,32px);font-size:clamp(42px,min(6vw,10.8vh),86px)}
+  .cf-hero{padding:clamp(32px,7vh,96px) 0 clamp(48px,10.7vh,96px)}
+  .cf-hero h1{margin-top:clamp(24px,8vh,72px);font-size:clamp(42px,min(6vw,10.8vh),86px)}
   .cf-hero .lede{margin-top:clamp(18px,3vh,32px)}
   .cf-hero .btns{margin-top:clamp(22px,3.5vh,36px)}
 }
@@ -151,6 +151,12 @@
 
 /* Check the build yourself / Uptime, last 24 hours: two ruled tables side by side, filled by live-evidence.js. */
 .cf-evidence{padding:96px 0 0}
+/* Desktop: the light sections get the design's 128px; the dark and blue ones keep 96px. */
+@media (min-width:901px){
+  .cf-models,.cf-faq{padding:128px 0}
+  .cf-evidence{padding:128px 0 0}
+  .cf-faq summary{padding:16px 0}
+}
 .cf-evidence .ev{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:64px;align-items:start;min-width:0;background:transparent;border:0}
 .cf-evidence .ev-sec{display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"bar bar" "h link" "rows rows";align-items:baseline;column-gap:16px;min-width:0;padding:0;border:0}
 .cf-evidence .ev-sec>.v3-bar{grid-area:bar}
