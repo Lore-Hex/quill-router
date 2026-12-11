@@ -79,7 +79,7 @@ assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerW
 assert.deepEqual(await page.locator('.hero-api .btn').allTextContents(),['Get your API key']);assert.match(await page.locator('.hero-api .btn').getAttribute('href'),/^https:\/\/trustedrouter\.com\/console\/api-keys\?/);
 await page.locator('header .btn-sm',{hasText:'Start building'}).click();await page.waitForURL('**/confidential#start');
 // The page body has no deck button; the menu's Buyer deck link opens the form in place.
-await page.getByRole('button',{name:'Menu',exact:true}).click();await page.locator('[data-group=exchange] .nav-toggle').click();await page.locator('#nav a[href="/#deck"]').click();await page.locator('#m-deck').waitFor({state:'visible'});
+await page.getByRole('button',{name:'Menu',exact:true}).click();await page.locator('#nav a[href="/#deck"]').click();await page.locator('#m-deck').waitFor({state:'visible'});
 await page.getByRole('button',{name:'Download the deck',exact:true}).click();assert.equal(downloads,0);
 await page.locator('input[name=email]').fill('preview@example.com');await page.getByRole('button',{name:'Download the deck',exact:true}).click();await page.waitForFunction(()=>document.getElementById('brochure-status').dataset.state==='error');assert.equal(downloads,1);assert(!(events.some(e=>e.event==='nyte.form_submitted')));
 success=true;const download=page.waitForEvent('download');await page.getByRole('button',{name:'Download the deck',exact:true}).click();assert.equal((await download).suggestedFilename(),'NYTE-Buyer-Deck.pdf');await page.waitForFunction(()=>document.getElementById('brochure-status').dataset.state==='success');

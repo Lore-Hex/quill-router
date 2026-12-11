@@ -117,7 +117,9 @@
   .cf-hero .lede{margin-top:clamp(18px,3vh,32px)}
   .cf-hero .btns{margin-top:clamp(22px,3.5vh,36px)}
 }
-.cf-trail{display:flex;flex-wrap:wrap;align-items:baseline;gap:10px;font:500 15px/1.2 var(--font-condensed);letter-spacing:.1em;text-transform:uppercase;color:var(--ink)}
+.cf-trail{font:500 15px/1.2 var(--font-condensed);letter-spacing:.1em;text-transform:uppercase;color:var(--ink)}
+.cf-trail ol{display:flex;flex-wrap:wrap;align-items:baseline;gap:10px;margin:0;padding:0;list-style:none}
+.cf-trail li+li::before{content:"/" / "";margin-right:10px}
 .cf-trail a{padding:13px 0;margin:-13px 0;color:var(--ink);text-decoration:underline;text-decoration-thickness:1.5px;text-underline-offset:4px}
 .cf-trail a:hover{text-decoration-color:var(--ink-2)}
 
