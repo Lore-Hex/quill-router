@@ -138,3 +138,14 @@ for (const width of [600, 390, 320]) {
     await expect(menuByline).toHaveAttribute("target", "_blank");
   });
 }
+
+for (const width of [880, 601]) {
+  test(`menu does not repeat the NY Token Exchange byline at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await page.goto("/");
+    await page.locator(".trnav .menu").click();
+    await expect(page.locator("#homepage-nav")).toBeVisible();
+    await expect(page.locator("#homepage-nav .nav-parent")).toBeHidden();
+    await expect(page.locator(".trnav .brand-parent")).toBeVisible();
+  });
+}
