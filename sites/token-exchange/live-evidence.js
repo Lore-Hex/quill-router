@@ -23,6 +23,8 @@
   let receivedAt = 0;
   let refreshTimer;
   let refreshing = false;
+  // The v3 digest shows shortened; a tap shows the full value and survives the minute refresh.
+  let digestOpen = false;
   let renderedKey;
   let settled = false;
   const node = (tag, text, cls) => {
@@ -158,9 +160,19 @@
         item.append(node('dt', key), dd);
         rows.append(item);
       };
-      const digest = node('code', `${release.image_digest.slice(0, 15)}…${release.image_digest.slice(-6)}`, 'build-digest');
-      digest.title = release.image_digest;
-      row(LABELS.build, digest);
+      const full = release.image_digest;
+      const short = `${full.slice(0, 15)}…${full.slice(-6)}`;
+      const digest = node('code', digestOpen ? full : short, 'build-digest');
+      const toggle = node('button', undefined, 'digest-toggle');
+      toggle.type = 'button';
+      toggle.setAttribute('aria-expanded', String(digestOpen));
+      toggle.append(digest);
+      toggle.addEventListener('click', () => {
+        digestOpen = !digestOpen;
+        digest.textContent = digestOpen ? full : short;
+        toggle.setAttribute('aria-expanded', String(digestOpen));
+      });
+      row(LABELS.build, toggle);
       if (typeof release.source_commit === 'string') row(LABELS.source, release.source_commit.slice(0, 8));
       row(LABELS.place, UNPROVEN, 'att-unproven');
       attestation.append(rows);

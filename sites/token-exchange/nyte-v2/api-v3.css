@@ -165,6 +165,10 @@
 .cf-evidence .att-row dt,.cf-evidence .uptime-name{font:450 17px/1.4 var(--font-sans);color:var(--ink)}
 .cf-evidence .att-row dd{margin:0;text-align:right;font:400 15px/1.5 var(--font-mono);color:var(--ink);overflow-wrap:anywhere}
 .cf-evidence .att-row .build-digest{font:inherit}
+/* The shortened digest is a button: a tap shows the full value. Dotted underline marks it as tappable. */
+.cf-evidence .digest-toggle{vertical-align:top;margin:-12px 0;padding:12px 0;border:0;background:none;font:inherit;color:inherit;text-align:inherit;text-decoration:underline dotted 1.5px;text-underline-offset:4px;cursor:pointer;overflow-wrap:anywhere}
+.cf-evidence .digest-toggle:hover{text-decoration-style:solid}
+.cf-evidence .digest-toggle:focus-visible{outline:2px solid var(--ink);outline-offset:4px}
 .cf-evidence .uptime-figure{font:400 15px/1.5 var(--font-mono);color:var(--ink);font-variant-numeric:tabular-nums;white-space:nowrap}
 /* Loading placeholders until live figures arrive (no animation: only data moves). */
 .cf-evidence .is-pending,.cf-evidence .att-row dd.is-pending{color:var(--ink-2)}
