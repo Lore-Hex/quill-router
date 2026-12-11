@@ -110,6 +110,13 @@
 /* Hero: cream field, copy only, a trail in place of the eyebrow bar. */
 .cf-hero{background:var(--cream)}
 .cf-hero .inner{grid-column:span 9}
+/* Desktop: space and headline size follow the screen height, so the button and the top of the next section show on short laptop screens too. */
+@media (min-width:901px){
+  .cf-hero{padding:clamp(32px,7vh,96px) 0 clamp(40px,7vh,80px)}
+  .cf-hero h1{margin-top:clamp(16px,3vh,32px);font-size:clamp(48px,min(7.2vw,13vh),104px)}
+  .cf-hero .lede{margin-top:clamp(18px,3vh,32px)}
+  .cf-hero .btns{margin-top:clamp(22px,3.5vh,36px)}
+}
 .cf-trail{display:flex;flex-wrap:wrap;align-items:baseline;gap:10px;font:500 15px/1.2 var(--font-condensed);letter-spacing:.1em;text-transform:uppercase;color:var(--ink)}
 .cf-trail a{padding:13px 0;margin:-13px 0;color:var(--ink);text-decoration:underline;text-decoration-thickness:1.5px;text-underline-offset:4px}
 .cf-trail a:hover{text-decoration-color:var(--ink-2)}
