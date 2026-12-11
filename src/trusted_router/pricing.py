@@ -268,6 +268,11 @@ _CACHE_READ_PRICE_MULTIPLIER: dict[str, Decimal] = {
 
 _CACHE_WRITE_PRICE_MULTIPLIER: dict[str, Decimal] = {
     "anthropic": Decimal("1.25"),
+    # Google AI Studio bills Gemini 4 cache writes at 1.25x the base input
+    # rate from 2027-01-12 (aistudio.google.com/docs/caching). Writes settle
+    # only when the gateway reports written tokens; Google's usage does not
+    # count them separately yet, so until it does none are billed.
+    "google-ai-studio": Decimal("1.25"),
 }
 
 _DEFAULT_CACHE_READ_MULTIPLIER = Decimal("1")

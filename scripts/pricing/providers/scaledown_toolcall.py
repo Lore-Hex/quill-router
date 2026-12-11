@@ -23,6 +23,18 @@ MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/p
 PRICING_URL = "https://docs.scaledown.ai/api-reference/toolcall-overview.md"
 API_URL = "https://api.scaledown.ai/v1/chat/completions"
 REVIEWED_OVERVIEW = "191a4bfbe6eb7a4e5325bd34697e1710fd5e1bcc02586aba0d5a50dbd5d4a143"
+# This optional documentation-search header is not part of the tariff. Match
+# it literally: an unknown front matter field could qualify the quoted rate.
+SEARCH_HEADER = (
+    "---\nagent:\n"
+    "  instructions: Use this search API to find relevant content across this site "
+    "with keywords or natural-language queries, instead of crawling individual pages. "
+    "Results are returned in Markdown.\n"
+    "  endpoint: https://docs.scaledown.ai/.well-known/search?q={query}\n"
+    "  method: GET\n"
+    "  documentation: https://developers.cloudflare.com/ai-search/how-to/search-for-agents/\n"
+    "---\n"
+)
 RATE = "$0.05 per 1M input tokens and $0 per 1M output tokens"
 PROBE = {
     "model": "toolcall",
@@ -43,7 +55,8 @@ PROBE = {
 def reviewed_price(document: str) -> ModelPrice | None:
     # The provider has no structured SKU tariff. Do not reuse an old rate
     # if a new qualifier, fee, or unit appears elsewhere on this page.
-    if hashlib.sha256(document.strip().encode()).hexdigest() != REVIEWED_OVERVIEW or document.count(RATE) != 1:
+    body = document.strip().removeprefix(SEARCH_HEADER).strip()
+    if hashlib.sha256(body.encode()).hexdigest() != REVIEWED_OVERVIEW or body.count(RATE) != 1:
         return None
     return ModelPrice(50_000, 0)
 

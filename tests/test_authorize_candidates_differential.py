@@ -50,7 +50,7 @@ from pydantic import ValidationError
 from starlette.requests import Request
 
 from tests.lifecycle_clock import CATALOG_CLOCK
-from tests.pinned_manifests import serve_committed_route
+from tests.pinned_manifests import serve_committed_route, serve_manifest_rows
 from tests.test_gateway_authorize_spanner_operations import _seed_typed_gateway_store
 from trusted_router.catalog import META_MODEL_IDS, MODELS, NAMED_DECISION_MODEL_PROVIDERS
 from trusted_router.catalog_data import PRIVATE_PROXY_MODEL_TARGETS
@@ -688,8 +688,15 @@ def test_dedicated_inkling_origin_contract_is_byte_identical(backend, region, ex
     ("us-central1", 200), ("us-east4", 200), ("us-west1", 200), ("europe-west4", 200),
 ])
 def test_scaledown_requires_the_qualified_gateway_for_toolcall(monkeypatch, caplog, tmp_path, region, expected):
+    from scripts.pricing.providers import scaledown_toolcall
+
     model = "scaledown/toolcall"
-    serve_committed_route(monkeypatch, tmp_path, f"{model}@scaledown/prepaid")
+    # Region qualification is tested with a priced route, even when the live
+    # refresh correctly emits a price-unavailable tombstone without a tariff.
+    serve_manifest_rows(monkeypatch, tmp_path, "scaledown_toolcall", [{
+        **scaledown_toolcall.row(), "model_type": "chat", "routable": True,
+        "input_token_price_per_m": 50_000, "output_token_price_per_m": 0,
+    }])
     case = {"model": model, "route_type": "chat.completions", "region": region,
             "provider": {"only": ["scaledown"], "allow_fallbacks": False, "usage": "credits"}}
     assert _compare([case], "memory", monkeypatch, caplog) == {expected: 1}

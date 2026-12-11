@@ -92,8 +92,8 @@
         "top_logprobs",
         "top_p"
       ],
-      "input_token_price_per_m": 1083000,
-      "output_token_price_per_m": 4800000,
+      "input_token_price_per_m": 997500,
+      "output_token_price_per_m": 4200000,
       "cached_input_token_price_per_m": 160000
     },
     {
@@ -276,7 +276,7 @@
         "top_p"
       ],
       "routable": true,
-      "input_token_price_per_m": 900000,
+      "input_token_price_per_m": 800000,
       "output_token_price_per_m": 2470000,
       "cached_input_token_price_per_m": 90300
     },
@@ -320,9 +320,9 @@
         "top_logprobs"
       ],
       "routable": true,
-      "input_token_price_per_m": 150000,
+      "input_token_price_per_m": 120000,
       "output_token_price_per_m": 500000,
-      "cached_input_token_price_per_m": 45000
+      "cached_input_token_price_per_m": 40000
     },
     {
       "display_name": "DeepSeek V4.1 Flash 1017",
@@ -372,6 +372,6 @@
       "cached_input_token_price_per_m": 6000
     }
   ],
-  "generated_at": "2026-12-11T13:29:36Z",
+  "generated_at": "2026-12-11T18:11:35Z",
   "model_count": 8
 }

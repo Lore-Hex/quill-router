@@ -26,7 +26,9 @@ assert.equal(new URL(base).hostname, '127.0.0.1', 'fixture test runs only on loc
         const rounds = ['advanced','professional-open'].includes(book) ? 1440 : book === 'efficient' ? 0 : 22;
         const indexes = Array.from({length:1440}, (_,i) => i < 1440 - rounds ? null : book === 'professional-open' ? 143000000 : 100000000);
         for (const t of trades) indexes[(Date.parse(t.at) - end) / 60000 + 1440] = t.index;
-        return route.fulfill({json: {book, end_exclusive: new Date(end).toISOString(), window_minutes: 1440,
+        const prior_trade = ['advanced', 'professional', 'efficient'].includes(book) ?
+          {at: '2020-01-02T03:04:05.123456Z', price: 44400000} : null;
+        return route.fulfill({json: {book, end_exclusive: new Date(end).toISOString(), window_minutes: 1440, prior_trade,
           price_unit: 'microdollars_per_billion_weighted_tokens', rounds_recorded: rounds, index_by_minute: indexes, trades}});
       });
       await page.goto(base + '/pool.html#clearing-prices');
@@ -40,6 +42,9 @@ assert.equal(new URL(base).hostname, '127.0.0.1', 'fixture test runs only on loc
       const box = await graph.boundingBox();
       assert.ok(box.height >= 170 && box.width > 250);
       const path = s => graph.locator('path.' + s).getAttribute('d');
+      await graph.press('Home');
+      assert.match(await page.locator('#price-readout').innerText(), /No recorded trade · Last clear \$0\.44 at 2020-01-02 03:04 UTC/);
+      await graph.press('End');
       assert.match(await path('price-series.series-price'), /^M[^M]*H[^M]*V/);
       assert.ok((await path('price-series.series-index')).split('M').length >= 3, 'missing index breaks its line');
       assert.ok((await graph.locator('text').allTextContents()).some(t => t.startsWith('$')));
@@ -93,7 +98,24 @@ assert.equal(new URL(base).hostname, '127.0.0.1', 'fixture test runs only on loc
       assert.match(await path('price-series.series-price'), /^M[\d.]+ [\d.]+H[\d.]+$/);
       assert.match(await page.locator('#price-readout').innerText(), /No recorded trade · Last clear \$0\.19 at/);
       assert.doesNotMatch(await page.locator('#price-readout').innerText(), /below|above/);
-      for (const [book, message] of [['advanced-open', 'No matches in 22'], ['efficient', 'No scheduled rounds'], ['efficient-open', 'temporarily unavailable']]) {
+      for (const book of ['professional', 'efficient']) {
+        await page.getByLabel('Auction book').selectOption(book);
+        await status.filter({hasText: 'Last clear 2020-01-02 03:04 UTC · No matches in window'}).waitFor();
+        assert.match(await status.textContent(), /\$0\.44\/M input/);
+        assert.doesNotMatch(await status.textContent(), /below|above|difference/);
+        assert.ok(await page.locator('.price-history').isHidden());
+        assert.equal(await data.count(), 0);
+        for (const hours of ['24h', '6h', '1h']) {
+          await page.getByRole('button', {name:hours, exact:true}).click();
+          assert.ok(await graph.isVisible());
+          assert.match(await path('price-series.series-price'), /^M[\d.]+ [\d.]+H[\d.]+$/);
+          assert.equal(await path('price-marks.series-price'), '');
+          if (book === 'efficient') assert.equal(await path('price-series.series-index'), '');
+          await graph.press('Home');
+          assert.match(await page.locator('#price-readout').innerText(), /No recorded trade · Last clear \$0\.44 at 2020-01-02 03:04 UTC/);
+        }
+      }
+      for (const [book, message] of [['advanced-open', 'No matches in 22'], ['efficient-open', 'temporarily unavailable']]) {
         await page.getByLabel('Auction book').selectOption(book);
         await status.filter({hasText: message}).waitFor();
         assert.equal(new URL(page.url()).searchParams.get('book'), book);

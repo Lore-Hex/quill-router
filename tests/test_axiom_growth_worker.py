@@ -86,12 +86,13 @@ def test_repeat_export_never_duplicates_purchase_or_unchanged_journey():
     assert second['watermark'] > first['watermark']
 
 
-def test_checkpoint_format_switch_neither_resends_history_nor_drops_late_corrections():
+@pytest.mark.parametrize('encoder', ['compact', 'compact_rows'])
+def test_checkpoint_format_switch_neither_resends_history_nor_drops_late_corrections(encoder):
     from scripts.axiom_growth import checkpoint_index as idx
 
     original = event()
     checkpoint, _ = cycle(state(), FakeIO([original]), NOW)
-    compact = idx.compact(runtime.checkpoint_facts(checkpoint))
+    compact = getattr(idx, encoder)(runtime.checkpoint_facts(checkpoint))
     legacy_io = FakeIO()
     with pytest.raises(KeyError, match='watermark'):
         cycle(compact, legacy_io, NOW + dt.timedelta(minutes=5))
@@ -106,6 +107,79 @@ def test_checkpoint_format_switch_neither_resends_history_nor_drops_late_correct
             assert [r['event'] for r in right.sent] == ['growth.sync_completed']
         else:
             assert any(r.get('utm_campaign') == 'late' for r in right.sent)
+
+
+@pytest.mark.parametrize('limit', ['MAX_STATE_BYTES', 'MAX_COMPRESSED_BYTES'])
+def test_checkpoint_capacity_retries_never_send_even_the_first_batch(monkeypatch, limit):
+    from scripts.axiom_growth.writer_witness import Reference
+
+    class Worker(FakeIO):
+        compact_index = True
+        preflight_checkpoint = Sources.preflight_checkpoint
+        save = Sources.save
+
+        def write_wire(self, *args):
+            pytest.fail('preflight must not commit')
+
+    monkeypatch.setattr(runtime, 'INGEST_BATCH', 1)
+    monkeypatch.setattr(runtime, limit, 128)
+    original = state()
+    before = copy.deepcopy(original)
+    io = Worker([event(), event('api_key_created')])
+    for _ in range(2):
+        with pytest.raises(ValueError, match='[Ss]tate.*limit exceeded'):
+            cycle(original, Reference(io), NOW)
+    assert original == before and io.sent == []
+
+
+def test_save_commits_the_preflight_bytes_after_ack_only(monkeypatch):
+    from scripts.axiom_growth import checkpoint_index as idx
+    from scripts.axiom_growth.writer_witness import Reference
+
+    class Worker(FakeIO):
+        compact_index = True
+        preflight_checkpoint = Sources.preflight_checkpoint
+        save = Sources.save
+        saved = None
+
+        def write_wire(self, name, data, generation):
+            assert self.sent and not any(row['event'] == 'growth.sync_completed' for row in self.sent)
+            assert name == 'state.json.gz' and generation == 'test-generation'
+            self.saved = idx.expand(runtime.unpack_checkpoint(data))
+            self.committed_through = self.saved['watermark']
+            return 'new-generation'
+
+    io = Worker([event()])
+    original_pack = runtime.pack_checkpoint
+    packs = []
+
+    def pack(value):
+        assert not io.sent
+        packs.append(1)
+        return original_pack(value)
+
+    monkeypatch.setattr(runtime, 'pack_checkpoint', pack)
+    updated, changed = cycle(state(), Reference(io), NOW)
+    assert changed == 2 and packs == [1]
+    assert io.saved == runtime.checkpoint_facts(updated)
+    assert io.sent[-1]['event'] == 'growth.sync_completed'
+
+
+def test_row_layouts_roundtrip_key_order_presence_and_reject_corruption():
+    from scripts.axiom_growth import checkpoint_index as idx
+
+    a, b = 'a'*64, 'b'*64
+    original = {**state(), 'events': [{'event_id': a, 'nested': [1, False], 'nullable': None}],
+                'daily': [{'nested': {}, 'event_id': b}], 'hashes': {a: b, b: a}}
+    physical = idx.compact_rows(original)
+    restored = idx.expand(runtime.unpack_checkpoint(runtime.pack_checkpoint(physical)[0]))
+    assert restored == original and list(restored['daily'][0]) == ['nested', 'event_id']
+    for bad in ([-1, a], [True, a], [0, a], [10**9, a], [], ['0', a]):
+        with pytest.raises(ValueError, match='row shape'):
+            idx.expand({**physical, 'events': [bad]})
+    physical[idx.MARKER]['layouts'][0].append('event_id')
+    with pytest.raises(ValueError, match='row keys'):
+        idx.expand(physical)
 
 
 def test_failed_ingest_does_not_mutate_checkpoint_or_emit_success():
