@@ -2339,6 +2339,30 @@
       ],
       "default_effort": "medium"
     },
+    "openai/gpt-6.3-astra": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "medium"
+    },
+    "openai/gpt-6.3-astra:batch": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "medium"
+    },
     "openai/gpt-oss-120b": {
       "mandatory": true,
       "default_enabled": false,

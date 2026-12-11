@@ -46,10 +46,10 @@
   },
   "amazon-bedrock": {
     "card_version": 2,
-    "model_count": 39,
+    "model_count": 38,
     "name": "Amazon Bedrock",
     "privacy": "Policy documented",
-    "route_count": 78,
+    "route_count": 76,
     "route_mode": "Prepaid + BYOK",
     "slug": "amazon-bedrock"
   },
@@ -109,10 +109,10 @@
   },
   "bfl": {
     "card_version": 2,
-    "model_count": 6,
+    "model_count": 8,
     "name": "Black Forest Labs",
     "privacy": "Policy documented",
-    "route_count": 6,
+    "route_count": 8,
     "route_mode": "Prepaid",
     "slug": "bfl"
   },
@@ -307,10 +307,10 @@
   },
   "featherless": {
     "card_version": 2,
-    "model_count": 170,
+    "model_count": 171,
     "name": "Featherless AI",
     "privacy": "Zero retention",
-    "route_count": 170,
+    "route_count": 171,
     "route_mode": "Prepaid",
     "slug": "featherless"
   },
@@ -694,19 +694,19 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 11,
+    "model_count": 12,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 11,
+    "route_count": 12,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
   "openai": {
     "card_version": 2,
-    "model_count": 37,
+    "model_count": 38,
     "name": "OpenAI",
     "privacy": "TR-funded ZDR",
-    "route_count": 62,
+    "route_count": 64,
     "route_mode": "Prepaid + BYOK",
     "slug": "openai"
   },
@@ -1063,10 +1063,10 @@
   },
   "zero-g": {
     "card_version": 2,
-    "model_count": 3,
+    "model_count": 4,
     "name": "0G Private Computer",
     "privacy": "Provider TEE claim",
-    "route_count": 3,
+    "route_count": 4,
     "route_mode": "Prepaid",
     "slug": "zero-g"
   },
