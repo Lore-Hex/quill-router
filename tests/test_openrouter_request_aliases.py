@@ -2,6 +2,7 @@
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.fixture_routes import serve_on_fixture_route
 from trusted_router.catalog import MODELS, model_to_openrouter_shape
 from trusted_router.config import Settings
 from trusted_router.routing import canonical_model_id, normalize_routing_inputs
@@ -27,7 +28,15 @@ PAIRS = [
 
 
 @pytest.mark.parametrize(("alias", "target"), PAIRS)
-def test_openrouter_slug_is_a_request_alias_not_a_new_route(alias: str, target: str) -> None:
+def test_openrouter_slug_is_a_request_alias_not_a_new_route(
+    alias: str, target: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A fixture route keeps the target published under any lifecycle clock: a
+    # scheduled retirement can remove its last real host (Hermes 4 405B is only
+    # on Nebius, which retires it on 2026-12-21), and the alias is what's tested.
+    # Normalization only builds preferences; it does not pick an eligible host,
+    # so the fixture host need not satisfy the confidential floor below.
+    serve_on_fixture_route(monkeypatch, target, "phala", author="phala")
     assert canonical_model_id(alias) == target
     assert alias not in MODELS
     assert alias in model_to_openrouter_shape(MODELS[target])["trustedrouter"]["aliases"]

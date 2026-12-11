@@ -96,7 +96,7 @@ def _offer(status: OfferStatus, paused_for: str = "", **changes: Any) -> Offer:
         (_offer(OfferStatus.PAUSED), "is paused"),
         (
             _offer(OfferStatus.PAUSED, OFFER_PAUSED_FOR_ERRORS),
-            "is paused by Pool after repeated failed requests",
+            "is paused by Pool after an upstream error",
         ),
         (_offer(OfferStatus.SUSPENDED), "is suspended by the exchange"),
         (_offer(OfferStatus.WITHDRAWN), "is withdrawn"),
@@ -404,7 +404,7 @@ def test_pg_pool_pausing_for_errors_names_the_failures(
 
     assert [c.message for c in captured] == [
         "Pool offer turned off: acme-gpu acme/off-b (advanced) "
-        "is paused by Pool after repeated failed requests"
+        "is paused by Pool after an upstream error"
     ]
     assert captured[0].tags["pool_paused_for"] == OFFER_PAUSED_FOR_ERRORS
 

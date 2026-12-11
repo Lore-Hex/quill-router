@@ -1699,6 +1699,7 @@ def test_overload_route_wires_overload_watch_announce_and_not_found(
             threshold: int,
             window_seconds: int,
             counted_statuses: frozenset[int],
+            timed: bool,
         ) -> None:
             init_calls.append(
                 {
@@ -1707,6 +1708,7 @@ def test_overload_route_wires_overload_watch_announce_and_not_found(
                     "threshold": threshold,
                     "window_seconds": window_seconds,
                     "counted_statuses": counted_statuses,
+                    "timed": timed,
                 }
             )
 
@@ -1767,6 +1769,7 @@ def test_overload_route_wires_overload_watch_announce_and_not_found(
         "threshold": 5,
         "window_seconds": 120,
         "counted_statuses": frozenset({429, 503, 529}),
+        "timed": True,
     }
     assert report_calls[-1]["grant_id"] == "grant-ov-1"
     assert report_calls[-1]["gateway_id"] == "pool:b-ov"
@@ -3277,7 +3280,7 @@ def test_pg_order_status_open_quantity_across_cancel_claim_partial_settle_and_re
     assert st_d["open_quantity"] == 4
 
 
-def test_pg_overload_route_against_real_overload_module(
+def test_pg_overload_route_before_timed_cooldown_migration(
     pg_dsn: str,
     scratch_schema: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -3359,6 +3362,9 @@ def test_pg_overload_route_against_real_overload_module(
     assert claim.status_code == 200, claim.text
     grant_id = claim.json()["data"]["grants"][0]["grant_id"]
 
+    # A rolling upgrade still honors the old policy until the column is installed.
+    with service.book_pool.connection() as conn:
+        conn.execute("ALTER TABLE auction_overload_pauses DROP COLUMN cooldown_until")
     # Reports 1 and 2 (counted 503): offer stays live, no email.
     for idx in (1, 2):
         r = client.post(
@@ -3540,7 +3546,7 @@ def test_pg_overload_route_email_failure_is_retried_by_orders_ready(
             },
         )
         assert resp.status_code == 200, resp.text
-        assert resp.json()["data"] == {"offer_paused": idx == 3}
+        assert resp.json()["data"] == {"offer_paused": True}
 
     paused = service.book.get_offer("off-ov-retry")
     assert paused is not None
@@ -3657,7 +3663,7 @@ def test_pg_disabled_email_route_leaves_pause_unclaimed_and_tick_delivers_once(
             },
         )
         assert resp.status_code == 200, resp.text
-        assert resp.json()["data"] == {"offer_paused": idx == 3}
+        assert resp.json()["data"] == {"offer_paused": True}
 
     ready = client.post(
         "/internal/gateway/auction/orders/ready",
@@ -4559,14 +4565,14 @@ def test_pg_lapsed_grants_overload_and_settle_routes(
     )
     _assert_typed_error(resp_ov_unclaimed, 404, ErrorType.NOT_FOUND)
 
-    for idx in (1, 2, 3):
+    for _ in range(3):
         resp_ov_mine = client.post(
             "/internal/gateway/auction/grants/overload",
             headers=_headers(),
             json={"grant_id": g_mine_id, "gateway_id": "pool:mine", "status_code": 503},
         )
         assert resp_ov_mine.status_code == 200, resp_ov_mine.text
-        assert resp_ov_mine.json() == {"data": {"offer_paused": idx == 3}}
+        assert resp_ov_mine.json() == {"data": {"offer_paused": True}}
 
     paused_offer = service.book.get_offer("off-lap")
     assert paused_offer is not None
@@ -5376,7 +5382,7 @@ def test_pg_overload_route_provider_account_prefix_400_pauses_offer(
         assert set(data) == {"offer_paused"}
         answers.append(data["offer_paused"])
 
-    assert answers == [False, False, True]
+    assert answers == [True, True, True]
 
     paused_offer = service.book.get_offer("off-pa-route")
     assert paused_offer is not None
@@ -5392,18 +5398,16 @@ def test_pg_overload_route_provider_account_prefix_400_pauses_offer(
             """,
             ["off-pa-route"],
         ).fetchall()
-    assert pause_rows == [(3, 3, "400", 400)]
+    assert pause_rows == [(1, 1, "400", 400)]
 
     assert len(fake_mail.sent) == 1
-    expected_sentence = (
-        "In each of them your account at the provider refused the request "
-        "(for example no credit left, or a key the provider did not accept)."
-    )
+    expected_sentence = "HTTP 400"
     assert expected_sentence in fake_mail.sent[0].text_body
     assert fake_mail.sent[0].html_body is not None
     assert expected_sentence in fake_mail.sent[0].html_body
     for surface in (fake_mail.sent[0].subject, fake_mail.sent[0].text_body, fake_mail.sent[0].html_body):
         assert "overload" not in surface.lower()
+        assert "credit" not in surface.lower()
 
 
 def test_pg_order_status_and_cancel_order_not_found_contract(

@@ -624,10 +624,8 @@ def test_offers_page_states_and_exact_action_buttons(monkeypatch: pytest.MonkeyP
     assert _state_pill(articles[2]) == ("Off: stopped after errors", ["pill", "warn"])
     assert _action_buttons(articles[2]) == ["Turn back on", "Withdraw offer"]
     assert (
-        "Pool turned this offer off because requests sent to this provider kept failing: "
-        "it answered with an error (for example HTTP 429, 503 or 529) or did not answer in time, "
-        "several times within a few minutes. No work is sent to it until you turn it back on, "
-        "after fixing the cause."
+        "Pool recorded an upstream error. New automatic cooldowns stop Pool work across this provider "
+        "for 15 minutes; the alert email gives the end time. Older indefinite holds still need a manual restart."
     ) in articles[2].get_text(" ", strip=True)
 
     # 4. Suspended

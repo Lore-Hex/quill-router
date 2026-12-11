@@ -164,9 +164,23 @@ against the API reference and runs its Python example's payload through the
 documented field rules; change the page whenever the reference changes.
 
 A Pool-only release uploads `pool` and `pool.html` (content type `text/html`),
+`assets/nyte-v2/pool-prices.js` and `assets/nyte-v2/pool-prices.css`,
 `assets/nyte-v2/brand-v3.css`, `assets/nyte-v2/api-v3.css` and
 `new-york/sitemap.xml`, after checking that the live copies of the sheets match
 main's. The other pages show Pool in their menus from the next full release.
+
+Publish the price panel only after the control plane's anonymous
+`https://trustedrouter.com/v1/pool/prices?book=advanced` returns a fresh UTC
+window and allows a credential-free cross-origin GET. The tape needs the
+`auction_events_minute_tape` partial index in the Pool exchange schema; on
+an existing live book use the reviewed Pool schema job image with the one-time
+args override `-m,trusted_router.token_auction.schema_cli,--minute-tape-index-only`.
+Require a successful execution and `auction_schema.minute_tape_index_ready`.
+This builds the index concurrently; it never applies the full schema or seeds grades. Do not block ledger
+writes for a marketing release. Without a valid index the endpoint returns
+503 rather than scanning the audit log. An empty tape is not evidence of a
+discount. Only newly observed scheduled rounds can change the displayed rates;
+do not place an order to manufacture a price.
 
 ### Trusted Cowork and shared navigation
 

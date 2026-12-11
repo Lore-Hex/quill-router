@@ -144,6 +144,7 @@ from trusted_router.catalog_data import (  # noqa: F401 - re-exported for back-c
     TIER_MODEL_ORDERS,
     TRUSTED_MODEL_ID,
     US_PROVIDER_ONLY_MODEL_IDS,
+    VERIFIED_MODEL_ID,
     ZDR_MODEL_ID,
     ZEUS_1_0_MINI_MODEL_ID,
     ZEUS_1_0_MODEL_ID,
@@ -312,6 +313,15 @@ MODELS: dict[str, Model] = {
     CONFIDENTIAL_MODEL_ID: Model(
         id=CONFIDENTIAL_MODEL_ID,
         name="TrustedRouter Verified (Confidential alias)",
+        provider="trustedrouter",
+        context_length=128_000,
+        supports_messages=False,
+        prepaid_available=True,
+        byok_available=True,
+    ),
+    VERIFIED_MODEL_ID: Model(
+        id=VERIFIED_MODEL_ID,
+        name="TrustedRouter Verified",
         provider="trustedrouter",
         context_length=128_000,
         supports_messages=False,

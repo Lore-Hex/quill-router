@@ -34,6 +34,7 @@ from trusted_router.catalog import (
     SYNTH_MODEL_ID,
     TIER_MODEL_ORDERS,
     TRUSTED_MODEL_ID,
+    VERIFIED_MODEL_ID,
     ZDR_MODEL_ID,
     Model,
     ModelEndpoint,
@@ -61,6 +62,7 @@ _ROUTE_IDS = (
     EU_MODEL_ID,
     ZDR_MODEL_ID,
     E2E_MODEL_ID,
+    VERIFIED_MODEL_ID,
     CONFIDENTIAL_MODEL_ID,
     SYNTH_MODEL_ID,
     ADVISOR_MODEL_ID,
@@ -98,6 +100,9 @@ _ROUTE_DESCRIPTIONS = {
     ZDR_MODEL_ID: "Enforces a zero-retention or stronger provider endpoint for every attempt.",
     E2E_MODEL_ID: (
         "Requires verified provider confidential compute, end-to-end encryption and explicit zero data retention."
+    ),
+    VERIFIED_MODEL_ID: (
+        "Preferred name for the same verified compute, provider-E2EE and explicit-ZDR route pool."
     ),
     CONFIDENTIAL_MODEL_ID: (
         "Readable alias for the same verified compute, provider-E2EE and explicit-ZDR route pool."

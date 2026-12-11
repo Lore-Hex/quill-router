@@ -303,7 +303,11 @@ def run_four_paths(env, monkeypatch, case, scenario='ordinary'):
         if path == 'legacy':
             reply = client.post('/v1/internal/gateway/settle', json=legacy_body(body))
             if scenario == 'endpoint_removal':
-                assert reply.status_code == 400, reply.text
+                # Authorized, but absent from this process's catalog: legacy
+                # cannot price it, so it answers a retryable 503 that writes
+                # nothing (a 400 would file the gateway's object as dead).
+                assert reply.status_code == 503, reply.text
+                assert reply.headers['retry-after'] == '1'
                 assert save(db) == initial
                 outputs.append({'cost': None})
                 continue

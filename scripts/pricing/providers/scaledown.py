@@ -91,6 +91,21 @@ _ALL_FOUR_MODELS_LINE = (
     "- 1M-token context window on Summarize, Extract, and Classify; Compress has no limit"
 )
 _USD = r"\$([0-9]+(?:\.[0-9]+)?)"
+# The legacy llms.txt layout has no output line, so the site's FAQ answer is
+# its only statement that output is free. The current layout states it in its
+# own Pricing section ("- Output tokens are never billed", required by
+# _public_api_rate), which is parsed line by line against pinned lines. The
+# site dropped the FAQ on 2026-12-10, and its minified JavaScript is not a
+# reliable second source to parse.
+# The whole FAQ entry is pinned, question and complete answer, so an answer
+# that keeps the free-output sentence but adds a charge elsewhere fails.
+_OUTPUT_FAQ_QUESTION = "Do you charge for output tokens?"
+_OUTPUT_FREE_FAQ = (
+    '{q:"Do you charge for output tokens?",a:"No. ScaleDown does not charge for output tokens. '
+    "We exclusively charge for input tokens because most of our models (Compress, Extract, and "
+    "Classify) are encoder-only architectures. Summarize has a decoder/generative step, but for "
+    'our customers we will eat that cost."}'
+)
 _BLOCK_LINES = {
     _PUBLIC_API_HEADING: {
         # The routes are text only, so the Text rate is the tariff; the
@@ -162,7 +177,7 @@ def _public_api_rate(section: list[str]) -> str:
             seen[matched[0][0]] = matched[0][1]
     if (
         blocks not in ([_PUBLIC_API_HEADING], [_PUBLIC_API_HEADING, _ENTERPRISE_HEADING])
-        or not {"text", "all-four-models", "flat"} <= seen.keys()
+        or not {"text", "output", "all-four-models", "flat"} <= seen.keys()
     ):
         raise RuntimeError("scaledown: missing or ambiguous flat task pricing")
     return seen["text"][1]
@@ -457,11 +472,11 @@ def _input_price(markdown: str, website_code: str) -> ModelPrice:
     legacy = _PUBLIC_API_HEADING not in section
     rate = _legacy_rate(markdown) if legacy else _public_api_rate(section)
     _check_whole_document(markdown, legacy=legacy)
-    # Read the live FAQ, rather than assuming an omitted output rate is free.
-    if (
-        "ScaleDown does not charge for output tokens. We exclusively charge for input tokens"
-        not in website_code
-    ):
+    # Read the live site, rather than assuming an omitted output rate is free.
+    # While the site still asks the question, whichever llms.txt layout is
+    # live, it must give exactly the pinned answer, once.
+    asked = website_code.count(_OUTPUT_FAQ_QUESTION)
+    if (legacy or asked) and not (asked == 1 and website_code.count(_OUTPUT_FREE_FAQ) == 1):
         raise RuntimeError("scaledown: input-only billing commitment missing")
     amount = Decimal(rate) * 1_000_000
     if amount != amount.to_integral_value() or not 0 < amount <= 1_000_000_000:

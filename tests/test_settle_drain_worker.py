@@ -138,6 +138,10 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
         assert routes.count(pool_orders_route) == int(pool_orders)
         if pool_orders:
             routes.remove(pool_orders_route)
+    tape_route = ["/v1/pool/prices", ["GET"], "register_pool_prices.<locals>.pool_prices"]
+    assert routes.count(tape_route) == int(pool_orders)
+    if pool_orders:
+        routes.remove(tape_route)
     # The BYOK documentation page and its slash alias are public HTML only.
     # Pin their identities and absence on other surfaces; retain every frozen
     # API, lifecycle, and state assertion below.
@@ -196,6 +200,12 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
     assert routes.count(unserved_route) == int(routing_evidence)
     if routing_evidence:
         routes.remove(unserved_route)
+    price_feed = ["/pricing/transcription.json", ["GET", "HEAD"],
+                  "register_public_routes.<locals>.transcription_price_feed"]
+    public_prices = evidence_surface in {"combined", "public", "observer"}
+    assert routes.count(price_feed) == int(public_prices)
+    if public_prices:
+        routes.remove(price_feed)
     # Pin the provider-neutral verifier and its wallet-only aliases to the control
     # surface. Map the two moved wallet form handlers back to the frozen names.
     for prefix in ("", "/v1"):
@@ -580,6 +590,8 @@ def test_existing_factory_code_matches_frozen_main_below_worker_branch():
     console, = [s for s in node.body if isinstance(s, ast.If)
                 and ast.unparse(s.test) == "surface in {'combined', 'control'}"
                 and ast.unparse(s.body[0]) == "register_oauth_routes(app, api)"]
+    tape, = [s for s in console.body if ast.unparse(s) == "register_pool_prices(app, settings)"]
+    console.body.remove(tape)
     pool, = [s for s in console.body if isinstance(s, ast.If)
              and ast.unparse(s.test) == "settings.auction_enabled"]
     assert ast.dump(pool) == ast.dump(ast.parse(

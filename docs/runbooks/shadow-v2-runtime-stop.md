@@ -70,12 +70,16 @@ Each process counts `Commit` and `ExecuteStreamingSql` RPC failures with status
 Four failures in a sliding 300-second window trip a terminal local latch before
 any marker write. That is 0.8 per minute from this one process, strictly below
 the instance alert's threshold (more than one per minute as a 300-second
-ALIGN_RATE summed over the instance, for 300 seconds), so the shadow stops while
+ALIGN_RATE summed over the instance, for 600 seconds), so the shadow stops while
 the rest of the fleet still has headroom. Isolated deadline bursts below that
 (canary 4 saw three in 40 minutes, two in one minute) do not stop the canary.
 A per-process breaker cannot see failures spread thinly across many processes,
 each below four in five minutes, that together exceed the alert: that case is
-the alert's own. Stop with this CLI when the alert opens during a canary. `ABORTED`,
+the alert's own, but only once it lasts ten minutes. A shorter distributed
+burst, for example a dozen processes with two cancellations each over three
+minutes, trips neither the breaker nor the alert; during a canary, watch the
+instance's fleet-wide failure count yourself. Stop with this CLI when the alert
+opens during a canary. `ABORTED`,
 other RPCs, local budget exceptions and late successful replies do not count.
 The breaker row has `source: breaker`, a boot/time incident identifier,
 `failure_count: 4`, and `window_seconds: 300`. Day diagnostics retain

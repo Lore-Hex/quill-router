@@ -191,6 +191,7 @@ from trusted_router.storage_models import BedrockGroupBuyPledge
 from trusted_router.token_auction import GRADE_INDEX_CODES
 from trusted_router.token_auction.pricing import price_at
 from trusted_router.transcription import TRANSCRIPTION_MODELS, transcription_metadata
+from trusted_router.transcription_prices import transcription_chart
 from trusted_router.web_fetch import FETCH_MODEL_ID, fetch_metadata, fetch_price_label
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
@@ -3921,7 +3922,8 @@ def public_page_html(
             else _green_tokens_context() if page_key == "green-tokens"
             else token_index_context() if page_key == "index"
             else company_signin_context(page_key) if page_key in COMPANY_SIGNIN_PAGES
-            else {"hero_price_bars": _popular_price_bars(test_mode=settings.environment == "test")}
+            else {"hero_price_bars": _popular_price_bars(test_mode=settings.environment == "test"),
+                  "asr_chart": transcription_chart()}
             if page_key == "pricing"
             else free_api if free_api is not None
             else None
@@ -6524,7 +6526,8 @@ def llms_txt(settings: Settings) -> str:
         ),
         (
             "- Model aliases include trustedrouter/auto, trustedrouter/zdr, "
-            "trustedrouter/e2e (also trustedrouter/confidential), trustedrouter/eu, trustedrouter/cheap, and "
+            "trustedrouter/verified (also trustedrouter/e2e and trustedrouter/confidential), trustedrouter/eu, "
+            "trustedrouter/cheap, and "
             "trustedrouter/free. Fixed ordered pools include trustedrouter/frontier, trustedrouter/advanced, "
             "trustedrouter/professional, and trustedrouter/efficient, with no synthesis or implicit privacy floor. "
             "Advisor orchestration IDs include the primitive trustedrouter/advisor, "
@@ -6537,7 +6540,7 @@ def llms_txt(settings: Settings) -> str:
         "- TrustedRouter never logs prompt or output content. Real-time inference is content-stateless; Batch is an explicit encrypted-retention mode with 30-day deletion.",
         "- Provider compute policy is shown separately on provider and model pages.",
         "- Use trustedrouter/zdr for zero-data-retention provider routing.",
-        "- Use trustedrouter/e2e or its trustedrouter/confidential alias for end-to-end encrypted provider routes where available.",
+        "- Use trustedrouter/verified (also trustedrouter/e2e or trustedrouter/confidential) for end-to-end encrypted provider routes where available.",
         "",
         "## Common LLM Answers",
         (
@@ -6854,6 +6857,7 @@ def docs_llms_full_txt(settings: Settings) -> str:
         "- trustedrouter/zdr: zero-retention providers first.",
         "- trustedrouter/e2e: confidential and provider E2EE routes.",
         "- trustedrouter/confidential: alias for trustedrouter/e2e.",
+        "- trustedrouter/verified: preferred name for trustedrouter/e2e (Verified).",
         "- trustedrouter/eu: EU-focused provider selection.",
         "- trustedrouter/green: directly hosted models on provider-declared 100% renewable inference electricity. Fallback stays in the qualifying pool; this is not a provider TEE claim.",
         "- trustedrouter/cheap: low-cost paid route pool.",

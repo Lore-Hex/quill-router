@@ -535,6 +535,12 @@ CREATE INDEX IF NOT EXISTS auction_events_by_order
     ON auction_events (order_id, event_id)
     WHERE order_id IS NOT NULL;
 
+-- Scheduled clears only. An Instant fill also writes auction_clears, but
+-- its pay-as-bid price is not the minute auction's clearing price.
+CREATE INDEX IF NOT EXISTS auction_events_minute_tape
+    ON auction_events (grade, at DESC) INCLUDE (clear_id)
+    WHERE kind = 'round_cleared' AND NOT (detail ? 'solo');
+
 CREATE OR REPLACE FUNCTION auction_events_refuse_change() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -660,6 +666,7 @@ CREATE TABLE IF NOT EXISTS auction_overload_pauses (
     last_status_code integer NOT NULL,
     created_at       timestamptz NOT NULL DEFAULT now(),
     emailed_at       timestamptz,
+    cooldown_until   timestamptz,
     announce_claimed_at timestamptz,
     announce_claim_token text,
     announce_attempted_at timestamptz,
@@ -683,6 +690,11 @@ CREATE TABLE IF NOT EXISTS auction_overload_pauses (
 CREATE INDEX IF NOT EXISTS auction_overload_pauses_unsent
     ON auction_overload_pauses (created_at)
     WHERE emailed_at IS NULL;
+
+-- Timed pauses only. A NULL deadline is a legacy hold, never auto-resumed.
+CREATE INDEX IF NOT EXISTS auction_pool_cooldown_until
+    ON auction_overload_pauses (cooldown_until)
+    WHERE cooldown_until IS NOT NULL;
 
 -- One row for each person the email of a pause went to, so a partial send
 -- tries only the remaining people again and never writes to anyone twice.

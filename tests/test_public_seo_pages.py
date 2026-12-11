@@ -567,6 +567,7 @@ def test_llms_text_files_are_public_and_do_not_leak_secret_material(
     assert catalog.status_code == 200
     catalog_ids = {row["id"] for row in catalog.json()["data"]}
     assert "trustedrouter/confidential" in catalog_ids
+    assert "trustedrouter/verified" in catalog_ids
 
     full_llms = client.get("/docs/llms-full.txt")
     assert "same deployed catalog as GET /v1/models" in full_llms.text

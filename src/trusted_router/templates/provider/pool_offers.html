@@ -69,7 +69,7 @@
         </div>
         <div class="panel-body">
           {% if offer.paused_for_errors %}
-          <p class="warning-note">Pool turned this offer off because requests sent to this provider kept failing: it answered with an error (for example HTTP 429, 503 or 529) or did not answer in time, several times within a few minutes. No work is sent to it until you turn it back on, after fixing the cause.</p>
+          <p class="warning-note">Pool recorded an upstream error. New automatic cooldowns stop Pool work across this provider for 15 minutes; the alert email gives the end time. Older indefinite holds still need a manual restart.</p>
           {% elif offer.status == 'suspended' %}
           <p class="warning-note">Suspended by the exchange: it cannot be turned on or paused until the suspension is lifted. Contact support. You can still withdraw it.</p>
           {% endif %}

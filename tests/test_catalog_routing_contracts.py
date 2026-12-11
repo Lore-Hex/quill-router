@@ -95,6 +95,7 @@ from trusted_router.catalog import (
     SOCRATES_PRO_PLUS_1_0_MODEL_ID,
     SOCRATES_PRO_PLUS_MODEL_ID,
     SYNTH_MODEL_ID,
+    VERIFIED_MODEL_ID,
     ZDR_MODEL_ID,
     ZEUS_1_0_MINI_MODEL_ID,
     ZEUS_1_0_MODEL_ID,
@@ -834,6 +835,7 @@ def test_privacy_meta_models_expand_to_expected_provider_pools() -> None:
     assert ZDR_MODEL_ID in MODELS
     assert E2E_MODEL_ID in MODELS
     assert CONFIDENTIAL_MODEL_ID in MODELS
+    assert VERIFIED_MODEL_ID in MODELS
     assert EU_MODEL_ID in MODELS
     assert SYNTH_MODEL_ID in MODELS
     assert FUSION_MODEL_ID in MODELS
@@ -846,6 +848,7 @@ def test_privacy_meta_models_expand_to_expected_provider_pools() -> None:
     assert zdr
     assert e2e
     assert [model.id for model in confidential] == [model.id for model in e2e]
+    assert [model.id for model in meta_candidate_models(VERIFIED_MODEL_ID)] == [model.id for model in e2e]
     assert eu
     assert eu[0].provider == "mistral"
     assert all(model.supports_chat for model in zdr + e2e)

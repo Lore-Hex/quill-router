@@ -1,9 +1,7 @@
-"""Switching a failing Pool offer off and notifying its provider once.
+"""Pausing new Pool work and notifying the affected provider.
 
-When a provider keeps answering inference requests with errors, Pool turns that
-offer off (pauses it with ``OFFER_PAUSED_FOR_ERRORS``), emails everyone who has
-access to that provider's portal once, and leaves the offer off until the
-provider turns it back on by hand.
+The first qualifying upstream error starts a 15-minute provider-wide pause.
+Existing undated error holds keep the previous manual-resume behavior.
 
 Turning the offer back on appends an ``offer_resumed`` event to
 ``auction_events``, which advances the live-period marker and restarts the
@@ -27,6 +25,7 @@ from trusted_router.services.email import (
     alert_sender_configured,
     get_email_service,
 )
+from trusted_router.token_auction import cooldown
 from trusted_router.token_auction.book import NotFoundError, RuleError
 from trusted_router.token_auction.lifecycle import (
     OFFER_PAUSED_FOR_ERRORS,
@@ -70,6 +69,7 @@ class OverloadPause:
     last_status_code: int
     created_at: datetime
     account_reports: int = 0
+    cooldown_until: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -141,12 +141,12 @@ class AnnounceProgress:
                 JOIN auction_offers o ON o.offer_id = p.offer_id
                 WHERE p.pause_id = %s
                   AND p.emailed_at IS NULL
-                  AND o.status = 'paused' AND o.paused_for = %s
+                  AND (to_jsonb(p)->>'cooldown_until' IS NOT NULL OR (o.status = 'paused' AND o.paused_for = %s
                   AND p.resume_event_id = (
                       SELECT COALESCE(max(e.event_id), 0)
                       FROM auction_events e
                       WHERE e.kind = 'offer_resumed' AND e.offer_id = p.offer_id
-                  )
+                  )))
                 """,
                 [self._pause_id, OFFER_PAUSED_FOR_ERRORS],
             ).fetchone()
@@ -179,6 +179,7 @@ def _pause_from_row(row: tuple[Any, ...]) -> OverloadPause:
         last_status_code=int(row[5]),
         created_at=created_at.astimezone(UTC),
         account_reports=int(row[7]),
+        cooldown_until=row[8] if len(row) > 8 else None,
     )
 
 
@@ -193,6 +194,7 @@ class OverloadWatch:
         threshold: int,
         window_seconds: int,
         counted_statuses: frozenset[int],
+        timed: bool = False,
         clock: Callable[[], float] | None = None,
     ) -> None:
         if not is_whole(threshold) or threshold < 1:
@@ -209,6 +211,7 @@ class OverloadWatch:
         self._threshold = threshold
         self._window_seconds = window_seconds
         self._counted_statuses = counted_statuses
+        self._timed = timed
         self._clock = clock
 
     def _monotonic(self) -> float:
@@ -266,6 +269,7 @@ class OverloadWatch:
         should_pause = False
 
         with self._pool.connection() as conn, conn.transaction():
+            timed = self._timed and cooldown.ready(conn)
             conn.execute(
                 "SELECT pg_advisory_xact_lock("
                 "hashtextextended('auction_overload:' || 'auction_offers'::regclass::oid::text || ':' || %s, 0)"
@@ -326,7 +330,7 @@ class OverloadWatch:
 
             if counted:
                 report_count, _, _, _ = self._count_window_reports(conn, offer_id, resume_event_id)
-                if report_count >= self._threshold:
+                if report_count >= (1 if timed else self._threshold):
                     should_pause = True
 
         if not counts_when_live:
@@ -349,14 +353,25 @@ class OverloadWatch:
                 ).fetchone()
                 assert marker_row is not None
                 current_resume_event_id = int(marker_row[0])
+                if timed:
+                    if current_resume_event_id != resume_event_id:
+                        return False
+                    # Serialize starts across the provider's offers/grades;
+                    # reports already in flight do not advance the deadline.
+                    conn.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended('pool_provider_cooldown:' || "
+                        "'auction_offers'::regclass::oid::text || ':' || %s, 0))", [locked_offer.provider],
+                    )
+                    if locked_offer.provider in cooldown.held_providers(conn):
+                        return False
                 current_count, distinct_codes, newest_status, account_reports = (
                     self._count_window_reports(conn, offer_id, current_resume_event_id)
                 )
-                if current_count < self._threshold:
+                if current_count < (1 if timed else self._threshold):
                     return False
                 status_codes_text = ", ".join(str(code) for code in distinct_codes)
                 last_status = newest_status if newest_status is not None else status_code
-                conn.execute(
+                inserted = conn.execute(
                     """
                     INSERT INTO auction_overload_pauses (
                         offer_id,
@@ -381,7 +396,12 @@ class OverloadWatch:
                         last_status,
                     ],
                 )
-                return True
+                if timed and inserted.rowcount:
+                    conn.execute(
+                        """UPDATE auction_overload_pauses SET cooldown_until = clock_timestamp() + interval '15 minutes'
+                           WHERE offer_id = %s AND resume_event_id = %s""", [offer_id, current_resume_event_id],
+                    )
+                return inserted.rowcount == 1
 
             try:
                 self._book.pause_offer(
@@ -408,6 +428,9 @@ class OverloadWatch:
                 and offer.paused_for == OFFER_PAUSED_FOR_ERRORS
             )
 
+        if timed and offer and not offer_paused:
+            with self._pool.connection() as conn:
+                offer_paused = offer.provider in cooldown.held_providers(conn)
         return OverloadOutcome(offer_id=offer_id, offer_paused=offer_paused)
 
     def pending_announcements(self) -> int:
@@ -419,11 +442,11 @@ class OverloadWatch:
                 JOIN auction_offers o ON o.offer_id = p.offer_id
                 WHERE p.emailed_at IS NULL
                   AND p.created_at > now() - interval '1 day'
-                  AND o.status = 'paused' AND o.paused_for = %s
+                  AND (to_jsonb(p)->>'cooldown_until' IS NOT NULL OR (o.status = 'paused' AND o.paused_for = %s
                   AND p.resume_event_id = (
                       SELECT COALESCE(max(e.event_id), 0) FROM auction_events e
                       WHERE e.kind = 'offer_resumed' AND e.offer_id = p.offer_id
-                  )
+                  )))
                 """,
                 [OFFER_PAUSED_FOR_ERRORS],
             ).fetchone()
@@ -453,7 +476,8 @@ class OverloadWatch:
         with self._pool.connection() as conn, conn.transaction():
             rows = conn.execute(
                 """
-                SELECT p.offer_id, count(*) OVER ()
+                SELECT p.offer_id, count(*) OVER (),
+                       CASE WHEN to_jsonb(p)->>'cooldown_until' IS NOT NULL THEN p.pause_id END
                 FROM auction_overload_pauses p
                 JOIN auction_offers o ON o.offer_id = p.offer_id
                 WHERE p.emailed_at IS NULL
@@ -462,11 +486,11 @@ class OverloadWatch:
                       p.announce_claimed_at IS NULL
                       OR p.announce_claimed_at < now() - (%s * interval '1 second')
                   )
-                  AND o.status = 'paused' AND o.paused_for = %s
+                  AND (to_jsonb(p)->>'cooldown_until' IS NOT NULL OR (o.status = 'paused' AND o.paused_for = %s
                   AND p.resume_event_id = (
                       SELECT COALESCE(max(e.event_id), 0) FROM auction_events e
                       WHERE e.kind = 'offer_resumed' AND e.offer_id = p.offer_id
-                  )
+                  )))
                 ORDER BY p.announce_attempted_at NULLS FIRST, p.pause_id
                 LIMIT %s
                 """,
@@ -482,7 +506,11 @@ class OverloadWatch:
                 budget_ended = True
                 break
             attempted += 1
-            if self.announce_offer(str(row[0]), announce, deadline=deadline):
+            delivered = (
+                self._announce_offer(str(row[0]), announce, deadline=deadline, pause_id=row[2])
+                if row[2] is not None else self.announce_offer(str(row[0]), announce, deadline=deadline)
+            )
+            if delivered:
                 announced += 1
         not_attempted = due - attempted
         if not_attempted > 0:
@@ -508,16 +536,15 @@ class OverloadWatch:
         announce: Announce,
         *,
         deadline: float | None = None,
+        pause_id: int | None = None,
     ) -> bool:
         offer = self._book.get_offer(offer_id)
-        if (
-            offer is None
-            or offer.status is not OfferStatus.PAUSED
-            or offer.paused_for != OFFER_PAUSED_FOR_ERRORS
+        if offer is None or (
+            pause_id is None and (offer.status is not OfferStatus.PAUSED or offer.paused_for != OFFER_PAUSED_FOR_ERRORS)
         ):
             return False
         started_at = self._monotonic()
-        claimed = self._claim_announcement(offer_id)
+        claimed = self._claim_announcement(offer_id, pause_id)
         if claimed is None:
             return False
         pause, claim_token = claimed
@@ -546,7 +573,7 @@ class OverloadWatch:
         self._release_announcement(offer_id, pause.pause_id, claim_token)
         return False
 
-    def _claim_announcement(self, offer_id: str) -> tuple[OverloadPause, str] | None:
+    def _claim_announcement(self, offer_id: str, pause_id: int | None = None) -> tuple[OverloadPause, str] | None:
         token = uuid.uuid4().hex
         with self._pool.connection() as conn, conn.transaction():
             row = conn.execute(
@@ -556,11 +583,11 @@ class OverloadWatch:
                     announce_claim_token = %s,
                     announce_attempted_at = clock_timestamp()
                 WHERE offer_id = %s
-                  AND resume_event_id = (
+                  AND ((%s::bigint IS NULL AND resume_event_id = (
                       SELECT COALESCE(max(event_id), 0)
                       FROM auction_events
                       WHERE kind = 'offer_resumed' AND offer_id = %s
-                  )
+                  )) OR (pause_id = %s AND to_jsonb(auction_overload_pauses)->>'cooldown_until' IS NOT NULL))
                   AND emailed_at IS NULL
                   AND created_at > now() - interval '1 day'
                   AND (
@@ -568,9 +595,10 @@ class OverloadWatch:
                       OR announce_claimed_at < now() - (%s * interval '1 second')
                   )
                 RETURNING pause_id, offer_id, report_count, window_seconds,
-                          status_codes, last_status_code, created_at, account_reports
+                          status_codes, last_status_code, created_at, account_reports,
+                          (to_jsonb(auction_overload_pauses)->>'cooldown_until')::timestamptz
                 """,
-                [token, offer_id, offer_id, ANNOUNCE_CLAIM_SECONDS],
+                [token, offer_id, pause_id, offer_id, pause_id, ANNOUNCE_CLAIM_SECONDS],
             ).fetchone()
             return (_pause_from_row(row), token) if row is not None else None
 
@@ -652,6 +680,25 @@ def build_overload_pause_email(
     """Build the provider alert email sent when Pool switches an offer off."""
     window_text = _format_window(pause.window_seconds)
     status_list = ", ".join(str(code) for code in pause.status_codes)
+    if pause.cooldown_until is not None:
+        until = pause.cooldown_until.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+        paragraphs = [
+            f"Pool paused new work for {offer.provider} for 15 minutes, until {until}.",
+            f"Observed on {offer.model} ({offer.grade}): HTTP {pause.last_status_code}.",
+        ]
+        if pause.account_reports:
+            paragraphs.append("The gateway reported a provider-side account rejection. Check endpoint access and credentials.")
+        paragraphs.append(
+            "Otherwise eligible offers can receive Pool work again after the cooldown. "
+            "Manual pauses and suspensions remain in effect. Ordinary routing is unchanged."
+        )
+        return EmailMessage(
+            to=to, subject=f"Pool: 15-minute cooldown for {offer.provider}",
+            text_body="\n\n".join([*paragraphs, portal_url]),
+            html_body="".join(f"<p>{html.escape(p)}</p>" for p in paragraphs)
+            + f'<p><a href="{html.escape(portal_url, quote=True)}">Provider portal</a></p>',
+            mail_class="pool_offer_paused", sender_profile="alerts",
+        )
     failed_phrase = (
         "1 request failed"
         if pause.report_count == 1
@@ -662,12 +709,12 @@ def build_overload_pause_email(
         if pause.account_reports >= pause.report_count:
             account_sentence = (
                 " In each of them your account at the provider refused the request "
-                "(for example no credit left, or a key the provider did not accept)."
+                "(an upstream account rejection)."
             )
         else:
             account_sentence = (
                 f" In {pause.account_reports} of them your account at the provider refused "
-                "the request (for example no credit left, or a key the provider did not accept)."
+                "the request (an upstream account rejection)."
             )
     subject = f"Pool turned off your offer for {offer.model}: requests to it failed"
     text_body = (
@@ -835,6 +882,7 @@ def watch_for(settings: Settings, service: AuctionService) -> OverloadWatch:
         threshold=settings.auction_overload_reports,
         window_seconds=settings.auction_overload_window_seconds,
         counted_statuses=settings.auction_overload_status_set,
+        timed=True,
     )
 
 

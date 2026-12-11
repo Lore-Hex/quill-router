@@ -307,10 +307,10 @@
   },
   "featherless": {
     "card_version": 2,
-    "model_count": 166,
+    "model_count": 168,
     "name": "Featherless AI",
     "privacy": "Zero retention",
-    "route_count": 166,
+    "route_count": 168,
     "route_mode": "Prepaid",
     "slug": "featherless"
   },
@@ -388,10 +388,10 @@
   },
   "greenference": {
     "card_version": 2,
-    "model_count": 9,
+    "model_count": 10,
     "name": "Greenference",
     "privacy": "Zero retention",
-    "route_count": 9,
+    "route_count": 10,
     "route_mode": "Prepaid",
     "slug": "greenference"
   },
@@ -442,10 +442,10 @@
   },
   "inceptron": {
     "card_version": 2,
-    "model_count": 6,
+    "model_count": 5,
     "name": "Inceptron",
     "privacy": "Zero retention",
-    "route_count": 6,
+    "route_count": 5,
     "route_mode": "Prepaid",
     "slug": "inceptron"
   },
@@ -541,10 +541,10 @@
   },
   "makora": {
     "card_version": 2,
-    "model_count": 11,
+    "model_count": 10,
     "name": "Makora",
     "privacy": "Policy documented",
-    "route_count": 21,
+    "route_count": 20,
     "route_mode": "Prepaid + BYOK",
     "slug": "makora"
   },
@@ -649,10 +649,10 @@
   },
   "neurometric": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 4,
     "name": "Neurometric AI",
     "privacy": "Policy documented",
-    "route_count": 5,
+    "route_count": 4,
     "route_mode": "Prepaid",
     "slug": "neurometric"
   },
@@ -685,28 +685,28 @@
   },
   "nscale": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 2,
     "name": "Nscale",
     "privacy": "Policy documented",
-    "route_count": 5,
+    "route_count": 2,
     "route_mode": "Prepaid",
     "slug": "nscale"
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 10,
+    "model_count": 13,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 10,
+    "route_count": 13,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
   "openai": {
     "card_version": 2,
-    "model_count": 43,
+    "model_count": 37,
     "name": "OpenAI",
     "privacy": "TR-funded ZDR",
-    "route_count": 72,
+    "route_count": 62,
     "route_mode": "Prepaid + BYOK",
     "slug": "openai"
   },
@@ -766,10 +766,10 @@
   },
   "phala": {
     "card_version": 2,
-    "model_count": 1,
+    "model_count": 2,
     "name": "Phala",
     "privacy": "Zero retention",
-    "route_count": 2,
+    "route_count": 4,
     "route_mode": "Prepaid + BYOK",
     "slug": "phala"
   },

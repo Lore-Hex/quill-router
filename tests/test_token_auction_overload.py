@@ -335,8 +335,8 @@ def test_email_delivery_available_builders_and_announce_unsent_budget(
     monkeypatch.setattr(overload_mod.time, "monotonic", lambda: clock[0])
 
     class _FakeRowsCursor:
-        def fetchall(self) -> list[tuple[str, int]]:
-            return [("off-1", 3), ("off-2", 3), ("off-3", 3)]
+        def fetchall(self) -> list[tuple[str, int, None]]:
+            return [("off-1", 3, None), ("off-2", 3, None), ("off-3", 3, None)]
 
     class _FakeRowsConn:
         def execute(self, _sql: str, _params: Any = None) -> _FakeRowsCursor:
@@ -622,7 +622,7 @@ def test_build_overload_pause_email_account_reports_shapes_and_no_overload() -> 
     expected_some = (
         "HTTP statuses seen: 400, 503. "
         "In 1 of them your account at the provider refused the request "
-        "(for example no credit left, or a key the provider did not accept)."
+        "(an upstream account rejection)."
     )
     assert expected_some + "\n\n" in some_msg.text_body
     assert expected_some + "</p>" in some_msg.html_body
@@ -651,7 +651,7 @@ def test_build_overload_pause_email_account_reports_shapes_and_no_overload() -> 
     expected_all = (
         "HTTP statuses seen: 400. "
         "In each of them your account at the provider refused the request "
-        "(for example no credit left, or a key the provider did not accept)."
+        "(an upstream account rejection)."
     )
     assert expected_all + "\n\n" in all_msg.text_body
     assert expected_all + "</p>" in all_msg.html_body
@@ -1731,16 +1731,156 @@ def _make_watch(
     env: _OverloadEnv,
     *,
     threshold: int = 3,
+    timed: bool = False,
     window_seconds: int = 300,
     counted_statuses: frozenset[int] = DEFAULT_COUNTED_STATUSES,
 ) -> OverloadWatch:
     return OverloadWatch(
         book=env.book,
         pool=env.pool,
+        timed=timed,
         threshold=threshold,
         window_seconds=window_seconds,
         counted_statuses=counted_statuses,
     )
+
+
+@pytest.mark.parametrize(("status", "detail"), [(529, ""), (504, ""), (402, ""), (401, ""), (422, "provider_account: rejected")])
+def test_postpaid_provider_cooldown_and_alerts(
+    env: _OverloadEnv, monkeypatch: pytest.MonkeyPatch, status: int, detail: str,
+) -> None:
+    from trusted_router.token_auction import alerts, cooldown
+
+    notices: list[OverloadPause] = []
+    sentry: list[str] = []
+
+    def capture(offer: Offer) -> bool:
+        sentry.append(offer.offer_id)
+        return True
+
+    monkeypatch.setattr(alerts, "_send", capture)
+    offer, grant = _make_live_offer_and_claimed_grant(env.book)
+    sibling, other = _make_live_offer_and_claimed_grant(
+        env.book, grade="second", offer_id="off-2", order_id="ord-2",
+    )
+    watch = _make_watch(env, timed=True)
+    assert not watch.report(grant_id=grant.grant_id, gateway_id="gw-1", status_code=400).offer_paused
+    assert not sentry
+    assert watch.report(grant_id=grant.grant_id, gateway_id="gw-1", status_code=status, detail=detail).offer_paused
+    with env.pool.connection() as conn:
+        start, deadline = conn.execute("SELECT created_at, cooldown_until FROM auction_overload_pauses").fetchone()
+        assert 899 <= (deadline - start).total_seconds() < 902
+        assert cooldown.held_providers(conn) == [offer.provider]
+    # A second worker reporting against another grade cannot extend the hold.
+    assert _make_watch(env, timed=True).report(grant_id=other.grant_id, gateway_id="gw-1", status_code=503).offer_paused
+    assert sentry == [offer.offer_id]
+    with env.pool.connection() as conn:
+        assert conn.execute("SELECT cooldown_until FROM auction_overload_pauses").fetchall() == [(deadline,)]
+        conn.execute("UPDATE auction_overload_pauses SET cooldown_until = clock_timestamp() - interval '1 second'")
+    env.book.run_round(offer.grade)
+    assert env.book.get_offer(offer.offer_id).status is OfferStatus.LIVE
+    assert env.book.get_offer(sibling.offer_id).status is OfferStatus.LIVE
+    # A mail-worker delay doesn't suppress the historical notice or page twice.
+    assert watch.announce_unsent(_record_announce(notices)) == 1
+    assert watch.announce_unsent(_record_announce(notices)) == 0
+    assert len(notices) == 1 and notices[0].last_status_code == status
+    message = build_overload_pause_email(to="test@example.com", offer=offer, pause=notices[0], portal_url="/portal")
+    assert f"HTTP {status}" in message.text_body and "UTC" in message.text_body
+    assert "credit" not in message.text_body and "credit" not in message.html_body
+    assert ("account rejection" in message.text_body) == detail.startswith("provider_account:")
+
+
+@pytest.mark.parametrize("override", ["manual", "suspended", "withdrawn"])
+def test_cooldown_never_lifts_operator_or_provider_holds(env: _OverloadEnv, override: str) -> None:
+    offer, grant = _make_live_offer_and_claimed_grant(env.book)
+    watch = _make_watch(env, timed=True)
+    assert watch.report(grant_id=grant.grant_id, gateway_id="gw-1", status_code=503).offer_paused
+    if override == "manual":
+        wanted = env.book.pause_offer(offer.offer_id)
+    elif override == "suspended":
+        wanted = env.book.suspend_offer(offer.offer_id)
+    else:
+        wanted = env.book.withdraw_offer(offer.offer_id)
+    with env.pool.connection() as conn:
+        conn.execute("UPDATE auction_overload_pauses SET cooldown_until = clock_timestamp() - interval '1 second'")
+    env.book.run_round(offer.grade)
+    assert env.book.get_offer(offer.offer_id) == wanted
+
+
+def test_cooldown_blocks_new_matches_and_existing_offered_grants_only_for_provider(env: _OverloadEnv) -> None:
+    offer, grant = _make_live_offer_and_claimed_grant(env.book)
+    sibling, _ = _make_live_offer_and_claimed_grant(env.book, grade="second", offer_id="off-2", order_id="ord-2")
+
+    def place_order(order_id: str) -> None:
+        env.book.place_order(order_id=order_id, grade=sibling.grade, owner="buyer", batch_id="b-" + order_id,
+                             limit_price=50_000_000, quantity=1, hold_microdollars=1_000_000,
+                             lifetime_seconds=3600, on_deadline=OnDeadline.SPOT)
+        env.book.record_hold_result(order_id, refused=False)
+
+    place_order("before")
+    unclaimed, = env.book.run_round(sibling.grade).grants
+    assert _make_watch(env, timed=True).report(grant_id=grant.grant_id, gateway_id="gw-1", status_code=429).offer_paused
+    place_order("after")
+    assert not env.book.run_round(sibling.grade).grants
+    assert not env.book.claim_grants("gw-2", order_id="before")
+    assert not env.book.claim_grants("gw-2", grade=sibling.grade)
+    assert not env.book.claim_grants("gw-2")
+    env.book.place_offer(offer_id="available", grade=sibling.grade, owner="seller", provider="other", model="other/m",
+                         max_concurrency=2, limit_price=30_000_000)
+    env.book.resume_offer("available")
+    new, = env.book.run_round(sibling.grade).grants
+    assert new.offer_id == "available"
+    assert [g.grant_id for g in env.book.claim_grants("gw-2")] == [new.grant_id]
+    with env.pool.connection() as conn:
+        conn.execute("UPDATE auction_overload_pauses SET cooldown_until = clock_timestamp() - interval '1 second'")
+    assert [g.grant_id for g in env.book.claim_grants("gw-2")] == [unclaimed.grant_id]
+
+
+def test_enabling_cooldowns_does_not_expire_legacy_holds(env: _OverloadEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    from trusted_router.token_auction import cooldown, schema_cli
+
+    offer, grant = _make_live_offer_and_claimed_grant(env.book)
+    with env.pool.connection() as conn:
+        conn.execute("ALTER TABLE auction_overload_pauses DROP COLUMN cooldown_until")
+        assert not cooldown.ready(conn)
+    watch = _make_watch(env, timed=True)
+    answers = [watch.report(grant_id=grant.grant_id, gateway_id="gw-1", status_code=503).offer_paused for _ in range(3)]
+    assert answers == [False, False, True]
+    service = SimpleNamespace(book_pool=env.pool, close=lambda: None)
+    monkeypatch.setattr(schema_cli, "init_sentry", lambda _: None)
+    config = Settings(auction_enabled=True, auction_database_url="postgresql://localhost/test")
+    for _ in range(2):
+        assert schema_cli.main(["--provider-cooldowns-only"], settings=config, service=service) == 0
+    with env.pool.connection() as conn:
+        assert cooldown.ready(conn)
+        assert not cooldown.has_timed_pause(conn, offer.offer_id)
+        assert cooldown.held_providers(conn) == []
+    env.book.run_round(offer.grade)
+    assert env.book.get_offer(offer.offer_id).status is OfferStatus.PAUSED
+
+
+def test_concurrent_cooldowns_create_one_provider_incident(env: _OverloadEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from trusted_router.token_auction import alerts
+
+    _, first = _make_live_offer_and_claimed_grant(env.book)
+    _, second = _make_live_offer_and_claimed_grant(env.book, grade="second", offer_id="off-2", order_id="ord-2")
+    sentry: list[str] = []
+    def capture(offer: Offer) -> bool:
+        sentry.append(offer.offer_id)
+        return True
+    monkeypatch.setattr(alerts, "_send", capture)
+    start = threading.Barrier(2)
+    def report(grant: Grant) -> bool:
+        start.wait(timeout=10)
+        return _make_watch(env, timed=True).report(grant_id=grant.grant_id, gateway_id="gw-1", status_code=502).offer_paused
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        assert list(executor.map(report, (first, second))) == [True, True]
+    assert len(sentry) == 1
+    notices: list[OverloadPause] = []
+    assert _make_watch(env, timed=True).announce_unsent(_record_announce(notices)) == 1
+    assert [p.offer_id for p in notices] == sentry
 
 
 def _fetch_pauses(pool: ConnectionPool[Any], offer_id: str) -> list[tuple[Any, ...]]:
