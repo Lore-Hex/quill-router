@@ -8,7 +8,10 @@ documentation:
     retryable, or the app marked more than they returned. The snapshot
     settle (services/async_settle_handler.py, unavailable) answers 503 with
     Retry-After for designed reasons, among them finish_unconfirmed and
-    transient_store_error, and writes one line for each:
+    transient_store_error, and writes one line for each; a settle priced
+    from the catalog (no snapshot) answers the same 503 and line,
+    reason=endpoint_not_in_this_catalog, when its authorized endpoint is
+    missing from this revision's catalog during a rollout:
     async_settle.unavailable from
     trusted_router.services.async_settle_handler, counted by
     trustedrouter_gateway_settle_unavailable_503 ("TR Gateway: settle

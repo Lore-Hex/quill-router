@@ -83,6 +83,7 @@ from trusted_router.catalog import (
     effective_endpoint,
     endpoint_for_id,
     endpoint_meets_privacy_requirement,
+    endpoint_provider_and_model,
     endpoint_zero_data_retention,
 )
 from trusted_router.catalog import (
@@ -4548,6 +4549,33 @@ def _settle_gateway_authorization(
     user_model_pair = _authorized_user_model_pair(authorization)
     selected_endpoint = _select_authorized_endpoint(authorization, body)
     if selected_endpoint is None:
+        missing_here = _authorized_endpoint_missing_here(authorization, body)
+        if missing_here is not None:
+            # Authorized, but this revision's catalog does not list the
+            # endpoint: during a rollout the authorize ran on a revision
+            # whose hourly manifest admitted a route this older one still
+            # leaves out. A 400 here is a terminal refusal (the gateway's
+            # outbox files it as dead and the charge is lost); a 503 is
+            # retried, and the retry reaches a revision that can price it.
+            # The snapshot settle's designed 503 writes the line the
+            # "settle 503 not marked retryable" policy pairs with each settle
+            # or refund 503, and is not a Sentry error event.
+            from trusted_router.services.async_settle_handler import unavailable
+
+            logger.warning(
+                "billing.settle_endpoint_not_in_this_catalog authorization_id=%s "
+                "endpoint_id=%s kind=%s",
+                _log_value(authorization.id),
+                _log_value(missing_here),
+                "settle" if success else "refund",
+            )
+            raise unavailable(SETTLE_ENDPOINT_NOT_IN_THIS_CATALOG)
+        logger.warning(
+            "billing.settle_endpoint_not_authorized authorization_id=%s endpoint_id=%s kind=%s",
+            _log_value(authorization.id),
+            _log_value(body.selected_endpoint_id or "-"),
+            "settle" if success else "refund",
+        )
         raise api_error(
             400,
             "selected endpoint was not authorized for this gateway request",
@@ -6562,6 +6590,75 @@ def _select_authorized_endpoint(
         return None
     model = MODELS.get(selected_model_id)
     return default_endpoint_for_model(model) if model is not None else None
+
+
+# The reason= of the designed 503 a settle or refund answers when its
+# authorized endpoint is missing from this process's catalog.
+SETTLE_ENDPOINT_NOT_IN_THIS_CATALOG = "endpoint_not_in_this_catalog"
+
+
+def _authorized_endpoint_missing_here(
+    authorization: Any, body: GatewaySettleRequest
+) -> str | None:
+    """Called only after _select_authorized_endpoint returned None: what it
+    found authorized but could not resolve in this process's catalog (the
+    endpoint id, or the model when no authorized endpoint names it), or None
+    when its None meant the selection itself was not authorized.
+
+    The catalog is built when the process starts, from the provider manifests
+    of its own release, so two revisions serving one rollout can disagree
+    about which routes exist. The authorization is the authority on what was
+    authorized; the local catalog only says whether this revision can price
+    it."""
+    if _authorized_user_model_pair(authorization) is not None:
+        return None
+    # Each branch below is the selector's, with its authorization test kept
+    # and its catalog lookup asked only whether this process can resolve.
+    authorized_endpoint_ids = authorization.candidate_endpoint_ids or []
+    if not authorized_endpoint_ids and authorization.endpoint_id:
+        authorized_endpoint_ids = [authorization.endpoint_id]
+    selected_endpoint_id = body.selected_endpoint_id
+    if selected_endpoint_id is not None:
+        if selected_endpoint_id not in authorized_endpoint_ids:
+            return None
+        return _unresolved_here(selected_endpoint_id)
+
+    selected_model_id = body.selected_model_id or authorization.model_id
+    if selected_model_id == authorization.model_id and authorization.endpoint_id:
+        return _unresolved_here(authorization.endpoint_id)
+
+    # The selector then takes a candidate endpoint serving the model, else
+    # the model's default endpoint when the model is authorized. Authorize
+    # records each candidate's model beside it (the two lists are parallel),
+    # so a candidate this catalog lacks is still known to serve its model. A
+    # row without that list is read through endpoint_provider_and_model: the
+    # catalog's model while it lists the endpoint, else the id's own
+    # "<model>@<provider>/<tier>", split at the last "@" (a model id may
+    # carry one).
+    candidate_endpoint_ids = authorization.candidate_endpoint_ids or []
+    candidate_model_ids = authorization.candidate_model_ids or []
+    models_served = (
+        candidate_model_ids
+        if len(candidate_model_ids) == len(candidate_endpoint_ids)
+        else [
+            (named[1] if (named := endpoint_provider_and_model(endpoint_id)) is not None else None)
+            for endpoint_id in candidate_endpoint_ids
+        ]
+    )
+    serving = [
+        endpoint_id
+        for endpoint_id, model_id in zip(candidate_endpoint_ids, models_served, strict=True)
+        if model_id == selected_model_id
+    ]
+    authorized_model_ids = candidate_model_ids or [authorization.model_id]
+    if not serving and selected_model_id not in authorized_model_ids:
+        return None
+    missing = [endpoint_id for endpoint_id in serving if _endpoint_for_id_compat(endpoint_id) is None]
+    return str(missing[0]) if missing else f"{selected_model_id} (default endpoint)"
+
+
+def _unresolved_here(endpoint_id: str) -> str | None:
+    return None if _endpoint_for_id_compat(endpoint_id) is not None else str(endpoint_id)
 
 
 _PRE_RENAME_ERGO_ENDPOINTS = {
