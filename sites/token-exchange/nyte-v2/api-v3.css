@@ -186,7 +186,6 @@
 .cf-start-copy .cf-links{display:flex;flex-wrap:wrap;gap:12px 32px;margin-top:28px}
 .cf-links a{display:inline-flex;align-items:center;gap:6px;min-height:44px;color:var(--ink);font-size:17px;font-weight:500;text-decoration:underline;text-decoration-thickness:1.5px;text-underline-offset:5px}
 .cf-links a:hover{text-decoration-color:var(--ink-2)}
-.cf-links svg{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:1.5}
 .cf-start .code-scroll{grid-column:6/span 7}
 
 /* Questions: cream field, heading above one ruled list. */
