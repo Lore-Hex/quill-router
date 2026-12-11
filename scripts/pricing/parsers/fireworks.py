@@ -6,6 +6,12 @@ import re
 from decimal import Decimal
 
 MODEL_LABELS = {
+    "Kimi K3.1 Pro Ultra-fast (Preview)": "moonshotai/kimi-k3.1-pro-ultrafast",
+    "DeepSeek V4.1 Flash 1017 Flex": "deepseek/deepseek-v4p1-flash-1017-flex",
+    "Inkling 2 Small": "thinkingmachines/inkling-2-small",
+    "Inkling 2 Mini": "thinkingmachines/inkling-2-mini",
+    "Muse Spark Open": "meta-models/muse-spark-open",
+    "HY4 Flash": "tencent/hy4-flash",
     # Match Fast labels before their standard prefixes. These are distinct
     # Fireworks routers with different prices and lifecycle dates.
     "Kimi K3 Fast": "moonshotai/kimi-k3-fast",
@@ -127,4 +133,30 @@ def parse(html: str) -> dict:
             "prompt_cached_micro_per_m": _money_to_micro(match.group("cached")),
             "completion_micro_per_m": _money_to_micro(match.group("completion")),
         }
+    # A price for a Spot ID must come from the Spot column, not Priority
+    # or an assumed discount. Regional and Flex rows can have their own Spot rate.
+    columns = []
+    for line in html.splitlines():
+        if not line.strip().startswith("|"):
+            columns = []
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if cells[0] == "Model":
+            columns = cells
+            continue
+        if "Spot" not in columns or len(cells) != len(columns):
+            continue
+        linked = re.fullmatch(r"\[([^]]+)\]\((https://app\.fireworks\.ai/models/fireworks/[^)]+)\)", cells[0])
+        rate = re.fullmatch(r"\$([0-9.]+)\s*/\s*\$([0-9.]+)\s*/\s*\$([0-9.]+)", cells[columns.index("Spot")])
+        if not linked or not rate:
+            continue
+        label, href = linked.groups()
+        base_label = label.removesuffix(" (US)")
+        base_id = MODEL_LABELS.get(base_label) or _canonical_linked_model(base_label, href)
+        if base_id and not base_id.endswith("-spot"):
+            spot = base_id + ("-us-spot" if label != base_label else "-spot")
+            prompt, cached, output = rate.groups()
+            out[spot] = {"prompt_micro_per_m": _money_to_micro(prompt),
+                         "prompt_cached_micro_per_m": _money_to_micro(cached),
+                         "completion_micro_per_m": _money_to_micro(output)}
     return out

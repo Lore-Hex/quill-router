@@ -31,7 +31,6 @@ from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.model_ids import (
     canonicalize_unqualified_model_id,
     price_aliases_for_versioned_families,
-    remember_upstream_id,
 )
 from scripts.pricing.openai_catalog import discover_available_priced_chat_catalog
 from trusted_router.provider_lifecycle import provider_model_retired
@@ -40,6 +39,7 @@ SLUG = "fireworks"
 URL = "https://docs.fireworks.ai/serverless/pricing.md"
 MODELS_URL = "https://api.fireworks.ai/inference/v1/models"
 GLM53_PRICING_URL = "https://app.fireworks.ai/models/fireworks/glm-5p3"
+M31_FLASH_PRICING_URL = "https://app.fireworks.ai/models/fireworks/minimax-m3p1-flash"
 MANIFEST_PATH = (
     Path(__file__).resolve().parents[3]
     / "src"
@@ -100,6 +100,10 @@ _DISPLAY_NAMES = {
 }
 
 _NATIVE_TO_CANONICAL = {
+    "accounts/fireworks/models/inkling-2-small": "thinkingmachines/inkling-2-small",
+    "accounts/fireworks/models/inkling-2-mini": "thinkingmachines/inkling-2-mini",
+    "accounts/fireworks/models/muse-spark-open": "meta-models/muse-spark-open",
+    "accounts/fireworks/models/hy4-flash": "tencent/hy4-flash",
     "accounts/fireworks/models/ember-1": "fireworks/ember-1",
     "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast": "deepseek/deepseek-v4-1-flash-1017-ultrafast",
     "accounts/fireworks/models/kimi-k3": "moonshotai/kimi-k3",
@@ -140,6 +144,20 @@ _NATIVE_TO_CANONICAL = {
     "accounts/fireworks/models/muse-glimmer-30b": "meta-models/muse-glimmer-30b",
 }
 UPSTREAM_ID_MAP = {canonical: native for native, canonical in _NATIVE_TO_CANONICAL.items()}
+
+
+def _canonical_chat_id(native_id: str) -> str | None:
+    if canonical := _NATIVE_TO_CANONICAL.get(native_id):
+        return canonical
+    if native_id.startswith("accounts/fireworks/routers/"):
+        slug = native_id.rsplit("/", 1)[-1]
+        for suffix in ("-us-spot", "-flex-spot", "-spot"):
+            if slug.endswith(suffix):
+                base_id = slug.removesuffix(suffix)
+                canonical = _NATIVE_TO_CANONICAL.get("accounts/fireworks/models/" + base_id)
+                if canonical:
+                    return canonical + suffix
+    return canonicalize_unqualified_model_id(native_id)
 # Fireworks can publish and serve a launch model before its authenticated
 # /v1/models response catches up. Keep only explicitly verified exceptions,
 # and only while the first-party pricing page still contains the model.
@@ -162,12 +180,14 @@ _PRESERVE_UNPRICED_MODEL_IDS = frozenset({"z-ai/glm-5.3-fast", "z-ai/glm-5.3-fla
 
 
 def _parse_glm53_fast_price(html: str) -> ModelPrice:
-    """Read Fast's own serving-card prices when the pricing table lags."""
+    return _parse_mode_price(html, UPSTREAM_ID_MAP["z-ai/glm-5.3-fast"], "Fast")
 
-    if UPSTREAM_ID_MAP["z-ai/glm-5.3-fast"] not in html:
-        raise RuntimeError("fireworks: GLM 5.3 page no longer identifies the Fast router")
+
+def _parse_mode_price(html: str, native: str, mode: str) -> ModelPrice:
+    if native not in html:
+        raise RuntimeError(f"fireworks: pricing page does not identify {native}")
     pattern = re.compile(
-        r"^Fast\b.*?Uncached Input\s+\$([0-9]+(?:\.[0-9]+)?)\s*/M\s+"
+        rf"^{re.escape(mode)}\b.*?Uncached Input\s+\$([0-9]+(?:\.[0-9]+)?)\s*/M\s+"
         r"Cached Input\s+\$([0-9]+(?:\.[0-9]+)?)\s*/M\s+"
         r"Output\s+\$([0-9]+(?:\.[0-9]+)?)\s*/M$"
     )
@@ -177,7 +197,7 @@ def _parse_glm53_fast_price(html: str) -> ModelPrice:
         if (match := pattern.fullmatch(button.get_text(" ", strip=True))) is not None
     ]
     if len(matches) != 1:
-        raise RuntimeError("fireworks: expected one GLM 5.3 Fast per-million price card")
+        raise RuntimeError(f"fireworks: expected one {mode} per-million price card for {native}")
     prompt, cached, completion = (
         int(Decimal(value) * 1_000_000) for value in matches[0].groups()
     )
@@ -207,17 +227,14 @@ def fetch() -> ProviderPricingResult:
     resolved_native_map = dict(_NATIVE_TO_CANONICAL)
     for row in source_rows:
         native_id = row.get("id")
-        if not isinstance(native_id, str):
+        if not isinstance(native_id, str) or row.get("kind") == "EMBEDDING_MODEL":
             continue
-        canonical = resolved_native_map.get(native_id) or canonicalize_unqualified_model_id(
-            native_id
-        )
+        canonical = _canonical_chat_id(native_id)
         if canonical is None or provider_model_retired(SLUG, canonical, native_id):
             continue
         resolved_native_map[native_id] = canonical
         live_model_ids.add(canonical)
         live_rows.append(row)
-        remember_upstream_id(UPSTREAM_ID_MAP, canonical, native_id)
 
     price_aliases = price_aliases_for_versioned_families(
         live_model_ids,
@@ -235,6 +252,12 @@ def fetch() -> ProviderPricingResult:
     if used_fast_price_card:
         result.prices[fast_model_id] = _parse_glm53_fast_price(fetch_html(GLM53_PRICING_URL))
         result.notes.append(f"GLM 5.3 Fast prices read from {GLM53_PRICING_URL}")
+    flash_id = "minimax/minimax-m3.1-flash"
+    used_flash_card = flash_id in live_model_ids and flash_id not in result.prices
+    if used_flash_card:
+        result.prices[flash_id] = _parse_mode_price(
+            fetch_html(M31_FLASH_PRICING_URL), "accounts/fireworks/models/minimax-m3p1-flash", "Standard",
+        )
     verified_launch_ids = VERIFIED_PRICED_LAUNCH_MODELS.intersection(result.prices)
     routable_model_ids = live_model_ids | verified_launch_ids
     docs_only = sorted(set(result.prices) - routable_model_ids)
@@ -254,8 +277,14 @@ def fetch() -> ProviderPricingResult:
         row = discovered.get(resolved_native_map[source["id"]])
         if row is not None:
             row["supported_features"] = ["tools"] if source.get("supports_tools") is True else []
+            if source.get("supports_image_input") is True:
+                row["input_modalities"] = ["text", "image"]
+            # A serverless variant can move from /models/ to /routers/.
+            UPSTREAM_ID_MAP[row["id"]] = row["upstream_id"]
     if fast_model_id in discovered:
         discovered[fast_model_id]["pricing_source"] = GLM53_PRICING_URL if used_fast_price_card else URL
+    if flash_id in discovered:
+        discovered[flash_id]["pricing_source"] = M31_FLASH_PRICING_URL if used_flash_card else URL
     # A verified launch exception is allowed to precede the account model-list
     # feed, but only while the first-party pricing page still publishes it.
     for model_id in verified_launch_ids - set(discovered):
