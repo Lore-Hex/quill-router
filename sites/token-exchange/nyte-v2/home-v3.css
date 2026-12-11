@@ -54,3 +54,7 @@
   .v3-social figure{gap:20px}
   .v3-case{padding:32px 24px 24px}
 }
+@media (max-width:370px){
+  .v3-hero h1{font-size:40px}
+  .v3-paths{margin-top:16px;font-size:19px}
+}
