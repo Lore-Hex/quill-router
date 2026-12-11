@@ -307,7 +307,13 @@ DREX_DECISIONS = frozenset({"nace-ai/drex-max", "nace-ai/drex-max-finance"})
 SOLAR_DECISIONS = frozenset({"upstage/solar-decide", "upstage/solar-decide-flash"})
 KEV_DECISION = "jaredpalmer/kev-4b"
 KEV_NATIVE = "Kev-4B"
+FIREWORKS_NATIVE_PROTOCOLS = {
+    "qwen/qwen3-embedding-8b": ("accounts/fireworks/models/qwen3-embedding-8b", "embeddings"),
+    "fireworks/qwen3-reranker-8b": ("accounts/fireworks/models/qwen3-reranker-8b", "rerank"),
+    "fireworks/rune": ("accounts/fireworks/models/rune", "decide"),
+}
 SYSTEM_ONE_ROUTES = {
+    "fireworks/rune": ("fireworks", "accounts/fireworks/models/rune"),
     "microsoft/microsoft-decision-1.1": ("azure", "tr-decision-1-1"),
     **{mid: ("upstage", mid.removeprefix("upstage/")) for mid in SOLAR_DECISIONS},
     KEV_DECISION: ("siliconflow", KEV_NATIVE),
@@ -380,6 +386,8 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.
 OPENAI_IMAGE_26 = ("openai/gpt-image-2.6-flare", "openai/gpt-image-2.6-sunburst")
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
+    **{("fireworks", mid): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+       for mid in FIREWORKS_NATIVE_PROTOCOLS},
     **{("deepinfra", mid): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for mid in DREX_DECISIONS},
     **{(provider, mid): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})

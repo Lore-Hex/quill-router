@@ -33,6 +33,7 @@ from scripts.pricing.model_ids import (
     price_aliases_for_versioned_families,
 )
 from scripts.pricing.openai_catalog import discover_available_priced_chat_catalog
+from trusted_router.provider_contracts import FIREWORKS_NATIVE_PROTOCOLS
 from trusted_router.provider_lifecycle import provider_model_retired
 
 SLUG = "fireworks"
@@ -40,6 +41,7 @@ URL = "https://docs.fireworks.ai/serverless/pricing.md"
 MODELS_URL = "https://api.fireworks.ai/inference/v1/models"
 GLM53_PRICING_URL = "https://app.fireworks.ai/models/fireworks/glm-5p3"
 M31_FLASH_PRICING_URL = "https://app.fireworks.ai/models/fireworks/minimax-m3p1-flash"
+NATIVE_SEARCH_DOC = "https://docs.fireworks.ai/guides/querying-embeddings-models.md"
 MANIFEST_PATH = (
     Path(__file__).resolve().parents[3]
     / "src"
@@ -218,6 +220,47 @@ def _live_model_rows() -> list[dict[str, Any]]:
     return [row for row in rows if isinstance(row, dict)]
 
 
+def _native_protocol_rows(
+    rows: list[dict[str, Any]], rune_price: ModelPrice | None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, ModelPrice]]:
+    by_native = {r.get("id"): r for r in rows if isinstance(r.get("id"), str)}
+    metadata: dict[str, dict[str, Any]] = {}
+    prices: dict[str, ModelPrice] = {}
+    guide: str | None = None
+    for mid, (native, endpoint) in FIREWORKS_NATIVE_PROTOCOLS.items():
+        source = by_native.get(native)
+        if source is None or type(source.get("context_length")) is not int or source["context_length"] <= 0:
+            continue
+        slug = native.rsplit("/", 1)[1]
+        if endpoint == "decide":
+            if source.get("supports_chat") is not False or rune_price is None or len(rune_price.tiers) != 1:
+                continue
+            tier = rune_price.tiers[0]
+            if tier.completion_micro_per_m != 0 or not (0 < (tier.prompt_cached_micro_per_m or 0) < tier.prompt_micro_per_m):
+                continue
+            price = rune_price
+        else:
+            if source.get("kind") != "EMBEDDING_MODEL":
+                continue
+            if guide is None:
+                guide = fetch_html(NATIVE_SEARCH_DOC).replace("\\$", "$")
+            rates = re.findall(rf"Serverless usage of `{re.escape(slug)}` is billed at \$([0-9]+(?:\.[0-9]+)?) per million tokens\.", guide)
+            if len(rates) != 1 or Decimal(rates[0]) <= 0:
+                continue
+            price = ModelPrice(int(Decimal(rates[0]) * 1_000_000), 0)
+        prices[mid] = price
+        metadata[mid] = {
+            "id": mid, "upstream_id": native, "display_name": slug.replace("-", " ").title()+" on Fireworks",
+            "model_type": {"embeddings": "embedding", "decide": "decision", "rerank": "rerank"}[endpoint],
+            "input_modalities": ["text"],
+            "output_modalities": [{"embeddings": "embeddings", "decide": "decision", "rerank": "scores"}[endpoint]],
+            "endpoints": [endpoint], "context_length": source.get("context_length"),
+            "pricing_source": URL if endpoint == "decide" else NATIVE_SEARCH_DOC,
+            "supported_features": [],
+        }
+    return metadata, prices
+
+
 def fetch() -> ProviderPricingResult:
     global _DISCOVERED_MANIFEST_ROWS
 
@@ -227,7 +270,10 @@ def fetch() -> ProviderPricingResult:
     resolved_native_map = dict(_NATIVE_TO_CANONICAL)
     for row in source_rows:
         native_id = row.get("id")
-        if not isinstance(native_id, str) or row.get("kind") == "EMBEDDING_MODEL":
+        # Several priced serverless chat routers, including the verified
+        # Ultrafast endpoint, incorrectly report supports_chat=false.
+        if (not isinstance(native_id, str) or row.get("kind") == "EMBEDDING_MODEL"
+                or native_id in {"accounts/fireworks/models/rune", "accounts/fireworks/routers/rune"}):
             continue
         canonical = _canonical_chat_id(native_id)
         if canonical is None or provider_model_retired(SLUG, canonical, native_id):
@@ -259,6 +305,7 @@ def fetch() -> ProviderPricingResult:
             fetch_html(M31_FLASH_PRICING_URL), "accounts/fireworks/models/minimax-m3p1-flash", "Standard",
         )
     verified_launch_ids = VERIFIED_PRICED_LAUNCH_MODELS.intersection(result.prices)
+    native_rows, native_prices = _native_protocol_rows(source_rows, result.prices.pop("fireworks/rune", None))
     routable_model_ids = live_model_ids | verified_launch_ids
     docs_only = sorted(set(result.prices) - routable_model_ids)
     result.prices = {
@@ -303,7 +350,11 @@ def fetch() -> ProviderPricingResult:
     for model_id, row in discovered.items():
         fallback_name = model_id.rsplit("/", 1)[-1].replace("-", " ").title()
         row["display_name"] = f"{_DISPLAY_NAMES.get(model_id, fallback_name)} on Fireworks"
-    _DISCOVERED_MANIFEST_ROWS = discovered
+    _DISCOVERED_MANIFEST_ROWS = {**discovered, **native_rows}
+    if native_rows:
+        result.price_index_model_ids = frozenset(result.prices)
+    result.prices.update(native_prices)
+    UPSTREAM_ID_MAP.update({mid: row["upstream_id"] for mid, row in native_rows.items()})
     errors = validate(result.prices, EXPECTED_MODELS)
     if errors:
         raise RuntimeError("; ".join(errors))
