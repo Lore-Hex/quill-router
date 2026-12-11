@@ -69,9 +69,6 @@ nav.querySelector('a[href="/#deck"]')?.addEventListener('click',e=>{if(!dialog)r
 document.querySelectorAll('[data-open="deck"]').forEach(b=>b.addEventListener('click',()=>dialog.showModal()));
 dialog?.querySelector('[data-close]')?.addEventListener('click',()=>dialog.close());
 dialog?.addEventListener('click',e=>{if(e.target===dialog)dialog.close();});
-const video=document.getElementById('filmVid');
-document.getElementById('filmPlay')?.addEventListener('click',()=>{video.controls=true;video.play().catch(()=>{document.getElementById('film').classList.remove('playing');});});
-video?.addEventListener('playing',()=>{document.getElementById('film').classList.add('playing');window.TokenExchangeAnalytics?.track('nyte.video_played');},{once:true});
 })();
 /* The brochure form is TrustedRouter's email-gated download, posted there from this
    domain; the server allows the exchange origins. Without JavaScript the button stays

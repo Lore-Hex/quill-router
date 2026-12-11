@@ -90,14 +90,6 @@ header{position:sticky;top:0;z-index:30;height:var(--header);background:rgba(5,7
 .hero h1{font-size:clamp(40px,5vw,74px);margin:0 auto 26px;text-shadow:0 2px 24px rgba(5,7,6,.45)}
 .hero .lede{margin:0 auto 38px;max-width:35em;color:var(--on-photo);text-shadow:0 1px 12px rgba(5,7,6,.7)}
 .hero .btns{justify-content:center}
-.film{position:relative;margin:72px auto 0;max-width:1120px;aspect-ratio:16/9;border:1px solid var(--rule);border-radius:8px;overflow:hidden;background:#050706;box-shadow:0 30px 120px rgba(0,0,0,.55)}
-.film video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block;background:#050706}
-.film .play{position:absolute;inset:0;display:grid;place-items:end center;padding:0 0 6.5%;border:0;background:linear-gradient(180deg,rgba(5,7,6,0) 55%,rgba(5,7,6,.35));cursor:pointer}
-.film .play span{display:inline-flex;align-items:center;gap:14px;padding:10px 24px 10px 10px;background:rgba(5,7,6,.78);border:1px solid var(--strong);border-radius:999px;font-weight:550;font-size:16px;color:var(--t1);backdrop-filter:blur(8px);transition:background .15s}
-.film .play:hover span{background:rgba(20,37,28,.92)}
-.film .play i{width:44px;height:44px;border-radius:50%;background:var(--mint);display:grid;place-items:center}
-.film .play i::after{content:"";border-left:13px solid var(--ink);border-top:8px solid transparent;border-bottom:8px solid transparent;margin-left:4px}
-.film.playing .play{display:none}
 
 .press{padding:0;border-top:1px solid var(--rule)}
 .quotes{display:grid;grid-template-columns:repeat(3,1fr)}
@@ -347,11 +339,6 @@ details p{color:var(--t2);padding:0 48px 24px 0;max-width:62ch}
   section{padding:64px 0}
   .hero{padding:56px 0 56px}
   .hero .ph{background-position:53% 60%}
-  .film{margin-top:44px;border-radius:6px}
-  .film .play{padding-bottom:5%}
-  .film .play span{font-size:13px;padding:6px 14px 6px 6px;gap:10px}
-  .film .play i{width:30px;height:30px}
-  .film .play i::after{border-left-width:10px;border-top-width:6px;border-bottom-width:6px;margin-left:3px}
   br.d{display:none}
   .quotes blockquote{font-size:19px}
   .card .q{font-size:19px}
