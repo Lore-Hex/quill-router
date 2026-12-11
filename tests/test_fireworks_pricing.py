@@ -61,6 +61,17 @@ def test_ultrafast_and_spot_tariffs_do_not_replace_standard_or_guess_a_discount(
     assert fireworks._canonical_chat_id("accounts/fireworks/routers/kimi-k3p1-pro-ultrafast") == "moonshotai/kimi-k3.1-pro-ultrafast"
 
 
+def test_fireworks_serving_card_is_bound_to_model_and_mode():
+    native = "accounts/fireworks/models/minimax-m3p1-flash"
+    html = (native + "<button>Priority Uncached Input $0.225 /M Cached Input $0.0225 /M Output $0.90 /M</button>"
+            "<button>Standard Uncached Input $0.15 /M Cached Input $0.015 /M Output $0.60 /M</button>")
+    assert fireworks._parse_mode_price(html, native, "Standard") == ModelPrice(
+        150_000, 600_000, prompt_cached_micro_per_m=15_000)
+    for bad in (html.replace(native, "other"), html.replace("Standard", "Priority"), html + html):
+        with pytest.raises(RuntimeError):
+            fireworks._parse_mode_price(bad, native, "Standard")
+
+
 def test_ember_requires_its_own_standard_price_and_authenticated_listing():
     native = "accounts/fireworks/models/ember-1"
     model = "fireworks/ember-1"

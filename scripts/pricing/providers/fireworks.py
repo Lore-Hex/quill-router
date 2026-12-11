@@ -39,6 +39,7 @@ SLUG = "fireworks"
 URL = "https://docs.fireworks.ai/serverless/pricing.md"
 MODELS_URL = "https://api.fireworks.ai/inference/v1/models"
 GLM53_PRICING_URL = "https://app.fireworks.ai/models/fireworks/glm-5p3"
+M31_FLASH_PRICING_URL = "https://app.fireworks.ai/models/fireworks/minimax-m3p1-flash"
 MANIFEST_PATH = (
     Path(__file__).resolve().parents[3]
     / "src"
@@ -179,12 +180,14 @@ _PRESERVE_UNPRICED_MODEL_IDS = frozenset({"z-ai/glm-5.3-fast", "z-ai/glm-5.3-fla
 
 
 def _parse_glm53_fast_price(html: str) -> ModelPrice:
-    """Read Fast's own serving-card prices when the pricing table lags."""
+    return _parse_mode_price(html, UPSTREAM_ID_MAP["z-ai/glm-5.3-fast"], "Fast")
 
-    if UPSTREAM_ID_MAP["z-ai/glm-5.3-fast"] not in html:
-        raise RuntimeError("fireworks: GLM 5.3 page no longer identifies the Fast router")
+
+def _parse_mode_price(html: str, native: str, mode: str) -> ModelPrice:
+    if native not in html:
+        raise RuntimeError(f"fireworks: pricing page does not identify {native}")
     pattern = re.compile(
-        r"^Fast\b.*?Uncached Input\s+\$([0-9]+(?:\.[0-9]+)?)\s*/M\s+"
+        rf"^{re.escape(mode)}\b.*?Uncached Input\s+\$([0-9]+(?:\.[0-9]+)?)\s*/M\s+"
         r"Cached Input\s+\$([0-9]+(?:\.[0-9]+)?)\s*/M\s+"
         r"Output\s+\$([0-9]+(?:\.[0-9]+)?)\s*/M$"
     )
@@ -194,7 +197,7 @@ def _parse_glm53_fast_price(html: str) -> ModelPrice:
         if (match := pattern.fullmatch(button.get_text(" ", strip=True))) is not None
     ]
     if len(matches) != 1:
-        raise RuntimeError("fireworks: expected one GLM 5.3 Fast per-million price card")
+        raise RuntimeError(f"fireworks: expected one {mode} per-million price card for {native}")
     prompt, cached, completion = (
         int(Decimal(value) * 1_000_000) for value in matches[0].groups()
     )
@@ -249,6 +252,12 @@ def fetch() -> ProviderPricingResult:
     if used_fast_price_card:
         result.prices[fast_model_id] = _parse_glm53_fast_price(fetch_html(GLM53_PRICING_URL))
         result.notes.append(f"GLM 5.3 Fast prices read from {GLM53_PRICING_URL}")
+    flash_id = "minimax/minimax-m3.1-flash"
+    used_flash_card = flash_id in live_model_ids and flash_id not in result.prices
+    if used_flash_card:
+        result.prices[flash_id] = _parse_mode_price(
+            fetch_html(M31_FLASH_PRICING_URL), "accounts/fireworks/models/minimax-m3p1-flash", "Standard",
+        )
     verified_launch_ids = VERIFIED_PRICED_LAUNCH_MODELS.intersection(result.prices)
     routable_model_ids = live_model_ids | verified_launch_ids
     docs_only = sorted(set(result.prices) - routable_model_ids)
@@ -274,6 +283,8 @@ def fetch() -> ProviderPricingResult:
             UPSTREAM_ID_MAP[row["id"]] = row["upstream_id"]
     if fast_model_id in discovered:
         discovered[fast_model_id]["pricing_source"] = GLM53_PRICING_URL if used_fast_price_card else URL
+    if flash_id in discovered:
+        discovered[flash_id]["pricing_source"] = M31_FLASH_PRICING_URL if used_flash_card else URL
     # A verified launch exception is allowed to precede the account model-list
     # feed, but only while the first-party pricing page still publishes it.
     for model_id in verified_launch_ids - set(discovered):
