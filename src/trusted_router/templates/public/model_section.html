@@ -107,10 +107,10 @@
     {% if measured %}
     <h3>Measured performance</h3>
     {% if performance_summary %}<p>{{ performance_summary }}</p>{% endif %}
-    <p class="muted-copy">Continuously sampled p50/p95 time-to-first-token (TTFT), effective throughput, time to last token, and success rate for {{ model.name }}. Effective throughput uses provider-reported output tokens over complete request time. Time to last token measures one answer from request start to completion; each row shows its median output token count. Unsupported route and probe-configuration rows are separated from provider downtime, and no prompt or output content is stored.</p>
+    <p class="muted-copy">Continuously sampled p50/p95 time-to-first-token (TTFT), effective throughput, time to complete response, and success rate for {{ model.name }}. Effective throughput uses provider-reported output tokens over complete request time. Time to complete response measures one answer from request start until the response finishes, including the final usage event; each row shows its median output token count. Unsupported route and probe-configuration rows are separated from provider downtime, and no prompt or output content is stored.</p>
     <div class="leaderboard-table-wrap">
       <table class="leaderboard-table">
-        <thead><tr><th>Provider</th><th>p50 TTFT</th><th>p95 TTFT</th><th>Effective throughput</th><th>Time to last token <span class="lb-sample-count">One answer · token count below</span></th><th>Uptime</th><th>Config excluded</th><th>Availability samples</th></tr></thead>
+        <thead><tr><th>Provider</th><th>p50 TTFT</th><th>p95 TTFT</th><th>Effective throughput</th><th>Time to complete response <span class="lb-sample-count">One answer · token count below</span></th><th>Uptime</th><th>Config excluded</th><th>Availability samples</th></tr></thead>
         <tbody>
           {% for r in measured %}
           <tr>

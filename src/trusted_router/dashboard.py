@@ -7747,7 +7747,7 @@ def _model_speed_summary(model: Model, measured: Sequence[dict[str, Any]]) -> st
         tokens = round(float(first_finished["p50_completion_output_tokens"]))
         seconds = float(first_finished["p50_completion_ms"]) / 1000
         summary += (
-            f"; fastest to finish a ~{tokens}-token answer: "
+            f"; fastest to complete a ~{tokens}-token response: "
             f"{host(first_finished)} at {seconds:.1f} s"
         )
     return summary + "."

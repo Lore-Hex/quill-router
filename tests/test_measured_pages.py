@@ -116,7 +116,12 @@ def test_performance_comparison_sort_summary_and_metadata(monkeypatch: pytest.Mo
     positions = [table.index(f'/providers/{slug}"') for slug in ("lyceum", "inceptron", "wafer", "pearl", "engy")]
     assert positions == sorted(positions)
     assert '315 tok/s <span class="lb-sample-count">n=4</span>' in table
-    assert '<th>Effective throughput</th><th>Time to last token ' in table
+    assert '<th>Effective throughput</th><th>Time to complete response ' in table
+    assert 'last token' not in table.split('</thead>')[0].lower()
+    assert (
+        'Time to complete response measures one answer from request start until the response finishes, '
+        'including the final usage event;'
+    ) in body
     assert 'One answer · token count below' in table
     assert '1.23 s <span class="lb-sample-count">p95 2.35 s · ~247 tok</span>' in table
     assert '1.60 s <span class="lb-sample-count">p95 2.50 s · ~504 tok</span>' in table
@@ -131,7 +136,7 @@ def test_performance_comparison_sort_summary_and_metadata(monkeypatch: pytest.Mo
     assert (
         f"Fastest measured host for {model.name}: Lyceum at 315 tok/s; "
         "lowest p50 TTFT: Inceptron at 378 ms; "
-        "fastest to finish a ~247-token answer: Inceptron at 1.2 s."
+        "fastest to complete a ~247-token response: Inceptron at 1.2 s."
     ) in body
     parser = _SeoParser()
     parser.feed(body)
@@ -147,11 +152,11 @@ def test_performance_comparison_sort_summary_and_metadata(monkeypatch: pytest.Mo
     measured[1]["p50_completion_ms"] = None
     body = dashboard.public_model_section_html(_settings(), model.id, "performance")
     assert body and "Fastest measured host" in body
-    assert "fastest to finish" not in body
+    assert "fastest to complete" not in body
     measured[1]["throughput_sample_count"] = 1
     body = dashboard.public_model_section_html(_settings(), model.id, "performance")
     assert body and "Fastest measured host" not in body
-    assert "fastest to finish" not in body
+    assert "fastest to complete" not in body
 
 
 def test_all_hosts_models_enter_sitemap_only_with_measurements(monkeypatch: pytest.MonkeyPatch) -> None:
