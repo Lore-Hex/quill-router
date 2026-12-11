@@ -1,5 +1,7 @@
 /* Application integration only. Approved homepage styles remain separate. */
 :root{--exchange-banner-height:61px}
+/* The strip is only there while a launch offer runs; without it the hero takes its space. */
+:root:not(:has(.exchange-banner)){--exchange-banner-height:0px}
 .trh .hero{min-height:calc(var(--hero-vh,1svh) * 100 - var(--preview-bar-height) - var(--site-header-height) - var(--exchange-banner-height))}
 .exchange-banner{box-sizing:border-box;display:flex;align-items:center;justify-content:center;gap:24px;min-height:var(--exchange-banner-height);padding:12px 24px;background:var(--tr-color-accent-base);color:var(--tr-color-accent-ink);font:400 16px/1.4 var(--sans);letter-spacing:0;border-bottom:1px solid var(--tr-color-line-emphasis);transition:background-color .15s ease}
 .exchange-banner-copy{display:flex;align-items:center;flex-wrap:wrap;gap:4px 16px;min-width:0}
