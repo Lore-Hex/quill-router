@@ -308,6 +308,7 @@ SOLAR_DECISIONS = frozenset({"upstage/solar-decide", "upstage/solar-decide-flash
 KEV_DECISION = "jaredpalmer/kev-4b"
 KEV_NATIVE = "Kev-4B"
 SYSTEM_ONE_ROUTES = {
+    "cloudflare/clef-2": ("cloudflare-workers-ai", "@cf/cloudflare/clef-2"),
     "microsoft/microsoft-decision-1.1": ("azure", "tr-decision-1-1"),
     **{mid: ("upstage", mid.removeprefix("upstage/")) for mid in SOLAR_DECISIONS},
     KEV_DECISION: ("siliconflow", KEV_NATIVE),
