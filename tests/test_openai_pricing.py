@@ -132,7 +132,7 @@ def test_openai_isolation_does_not_accept_invalid_prices(
         openai.fetch()
 
 
-@pytest.mark.parametrize("model", ["gpt-6-sol", "gpt-6-luna", "gpt-6.2-astra", "gpt-6.2-sol"])
+@pytest.mark.parametrize("model", ["gpt-6-sol", "gpt-6-luna", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"])
 def test_sol_luna_discovery_preserves_verified_tool_and_vision_capabilities(
     model: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -158,12 +158,12 @@ def test_sol_luna_discovery_preserves_verified_tool_and_vision_capabilities(
     assert models[f"openai/{model}"].input_modalities == ("text", "image")
 
 
-@pytest.mark.parametrize(("name", "short", "long"), [
-    ("sol", (2, 10, 0.1), (4, 15, 0.2)),
-    ("astra", (8, 40, 0.4), (16, 60, 0.8)),
+@pytest.mark.parametrize(("model", "short", "long"), [
+    ("gpt-6.2-sol", (2, 10, 0.1), (4, 15, 0.2)),
+    ("gpt-6.2-astra", (8, 40, 0.4), (16, 60, 0.8)),
+    ("gpt-6.3-astra", (8, 40, 0.4), (16, 60, 0.8)),
 ])
-def test_openai_62_published_standard_prices_match_committed_routes(name, short, long):
-    model = f"gpt-6.2-{name}"
+def test_openai_published_standard_prices_match_committed_routes(model, short, long):
     header = "| Model | Short context input | Short context output | Short context cached input | Short context 30m write | Short context 12h write | Long context input | Long context output | Long context cached input | Long context 30m write | Long context 12h write |"
     row = f"| {model} | " + " | ".join(f"${n}" for n in (*short, 10, 20, *long, 20, 40)) + " |"
     batch = f"### Batch pricing data\n{header}\n" + row.replace("$", "$9")

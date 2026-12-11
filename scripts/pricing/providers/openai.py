@@ -67,7 +67,7 @@ _MODEL_METADATA_OVERRIDES: dict[str, dict[str, Any]] = {
             "structured-output",
         ],
     }
-    for model in ("gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.2-astra", "gpt-6.2-sol")
+    for model in ("gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra")
 }
 
 _NON_CHAT_MARKERS = (
