@@ -223,9 +223,9 @@ def test_stepfun_and_relace_refresh_credentials_are_narrowly_wired() -> None:
 
 
 def test_relace_apply_probe_sends_its_documented_task_input() -> None:
-    """Sentry QUILL-ROUTER-N4: the apply model rejects anything but
-    <code>...</code> and <update>...</update>, so a PONG probe always failed
-    as a probe configuration error and the route's health was never measured."""
+    """The apply model rejects anything but <code>...</code> and
+    <update>...</update>, so a PONG probe always failed as a probe
+    configuration error and the route's health was never measured."""
     from trusted_router.catalog import MODELS
     from trusted_router.provider_contracts import TASK_INPUT_PROVIDER_MODELS
     from trusted_router.synthetic.probes import PONG_PROMPT, _rotation_prompt, rotation_candidates
@@ -257,3 +257,44 @@ def test_every_probed_task_input_route_documents_its_input() -> None:
         assert documentation is not None and documentation.example_input, (provider, model)
         assert _rotation_prompt(provider, model) == documentation.example_input
 
+
+
+def test_relace_apply_is_never_a_general_chat_candidate() -> None:
+    """Meta-routers send ordinary prompts, which the apply model rejects."""
+    from trusted_router import routing_candidates
+    from trusted_router.catalog import MODELS
+
+    apply = MODELS["relace/relace-apply-3"]
+    assert not routing_candidates._is_regular_chat_model(apply)
+    assert routing_candidates._is_regular_chat_model(MODELS["relace/relace-search"])
+    with pytest.raises(routing_candidates.InvalidAutoModelOrder, match="relace/relace-apply-3"):
+        routing_candidates.validate_auto_model_order("relace/relace-apply-3")
+    everything = len(MODELS)
+    for pool in (
+        routing_candidates.cheap_candidate_models(limit=everything),
+        routing_candidates.free_candidate_models(limit=everything),
+    ):
+        assert "relace/relace-apply-3" not in {model.id for model in pool}
+
+
+def test_route_classification_does_not_probe_task_routes(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A free-form "hi" fails a task route, which would then be reported dead."""
+    from scripts import classify_provider_routes as classify
+
+    probed: list[str] = []
+
+    def probe(_client: object, _provider: str, model: str) -> tuple[str, int | None, str]:
+        probed.append(model)
+        return "dead", 400, "invalid request"
+
+    monkeypatch.setattr(classify, "KEY", "test-key")
+    monkeypatch.setattr(classify, "probe_route", probe)
+    monkeypatch.setattr(classify.time, "sleep", lambda _seconds: None)
+    classify.main(["relace"])
+    out = capsys.readouterr().out
+    assert "relace/relace-apply-3" not in probed
+    assert "relace/relace-search" in probed
+    assert "not probed here (task input only): relace/relace-apply-3" in out
+    assert '"relace/relace-apply-3"' not in out.split("not probed here", 1)[1].split("\n", 1)[1]

@@ -79,7 +79,13 @@ def main(argv: list[str] | None = None) -> int:
     if not KEY:
         print("error: set TR_SMOKE_KEY (or TR_API_KEY) to a gateway key", file=sys.stderr)
         return 2
-    models = sorted(rotation_candidates().get(provider, []))
+    # Task routes answer only their own input, so a "hi" would fail them as
+    # dead. They are not probed here; the route probes send them their
+    # documented task input.
+    models = sorted(rotation_candidates(include_task_input=False).get(provider, []))
+    task_routes = sorted(set(rotation_candidates().get(provider, [])) - set(models))
+    if task_routes:
+        print(f"not probed here (task input only): {', '.join(task_routes)}")
     if not models:
         print(f"no prepaid routes for provider '{provider}'", file=sys.stderr)
         return 1

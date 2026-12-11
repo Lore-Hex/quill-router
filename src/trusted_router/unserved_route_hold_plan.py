@@ -46,7 +46,7 @@ HOLD_HOURS = 24
 # in December 2026 re-qualified 31 to 67 hours after their lifts, so a 24-hour
 # window made every one of those a first 24-hour hold: the escalation and its
 # route-hold-repeat alert never fired, and each lift sent customers back to a
-# broken route for a day (Sentry QUILL-ROUTER-MS, MM, N3). A test pins that.
+# broken route for a day. A test pins that.
 REQUALIFY_WINDOW = timedelta(hours=96)
 MAX_HOLD_HOURS = 7 * 24
 # Hold stamps and evidence timestamps tolerate this much clock skew.

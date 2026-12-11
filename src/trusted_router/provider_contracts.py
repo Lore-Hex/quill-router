@@ -252,7 +252,7 @@ EXACT_GLOBAL_SETTLEMENT_PROVIDER_MODELS |= INPUT_ONLY_PROVIDER_MODELS
 # The route probes send them the catalog's documented example input, and the
 # tokens/second benchmark leaves them out. This is not a pricing class: Relace's
 # apply model bills input and output tokens, but rejects anything that is not
-# <code>...</code> and <update>...</update> (Sentry QUILL-ROUTER-N4).
+# <code>...</code> and <update>...</update>.
 TASK_INPUT_PROVIDER_MODELS = INPUT_ONLY_PROVIDER_MODELS | {("relace", "relace/relace-apply-3")}
 PASSTHROUGH_RETAIL_PROVIDER_MODELS = frozenset(
     {
