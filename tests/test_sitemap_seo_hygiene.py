@@ -123,6 +123,11 @@ def test_every_sitemap_page_has_clean_search_metadata(test_settings: Settings) -
                 issues.append(f"{path}: comparison title lost model identity")
             if len(parser.title) > 60 and parser.title != identity:
                 issues.append(f"{path}: long comparison title contains boilerplate")
+        elif path.startswith("/models/") and path.endswith("/performance"):
+            model_id = path[len("/models/"):-len("/performance")]
+            expected = f"{dashboard.MODELS[model_id].name} speed by provider: tokens/sec and latency | TrustedRouter"
+            if parser.title != " ".join(expected.split()):
+                issues.append(f"{path}: performance title lost model identity or comparison terms")
         elif not parser.title or len(parser.title) > 60:
             issues.append(f"{path}: title length {len(parser.title)}")
         description_length = len(parser.description or "")

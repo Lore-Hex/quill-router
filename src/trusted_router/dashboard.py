@@ -6098,6 +6098,16 @@ def public_model_section_html(settings: Settings, model_id: str, section: str) -
     label = MODEL_SEO_SECTION_LABELS[section]
     seo_name = _seo_model_name(model)
     measured = measured_for_model(model.id, test_mode=settings.environment == "test")
+    performance_summary = None
+    measured_hosts = len({
+        str(row["provider"]) for row in measured
+        if _sample_count(row) > 0 or int(row.get("throughput_sample_count") or 0) > 0
+    })
+    if section == "performance":
+        # Stable sorting leaves routes without sufficient throughput evidence
+        # in their original order, after the measured comparison routes.
+        measured = sorted(measured, key=lambda row: -(_measured_throughput(row) or 0))
+        performance_summary = _model_speed_summary(model, measured)
     section_indexable = _model_section_indexable(model, section, measured)
     model_view = _model_detail_view(model, active_section=section, test_mode=test_mode)
     hero_label, hero_pitch = _model_hero(model, model_view)
@@ -6108,18 +6118,23 @@ def public_model_section_html(settings: Settings, model_id: str, section: str) -
             api_base_url=settings.api_base_url,
             site_url=section_url if section_indexable else base_model_url,
             robots_meta=None if section_indexable else "noindex,follow",
-            title=f"{seo_name} {label} | TrustedRouter",
+            title=(
+                f"{model.name} speed by provider: tokens/sec and latency | TrustedRouter"
+                if section == "performance" else f"{seo_name} {label} | TrustedRouter"
+            ),
+            preserve_title=section == "performance",
             heading=f"{model.name} {label}",
             hero_label=hero_label,
             hero_pitch=hero_pitch,
             free_hero=hero_label == HERO_FREE_TO_START,
-            description=_model_section_description(model, section),
+            description=_model_section_description(model, section, measured_hosts=measured_hosts),
             model=model_view,
             section=section,
             section_label=label,
             benchmark_links=_benchmark_links(model, test_mode=test_mode),
             benchmark_scores=scores_for_model(model.id),
             measured=measured,
+            performance_summary=performance_summary,
             json_ld_blob=_model_section_json_ld(
                 settings,
                 model,
@@ -7693,8 +7708,48 @@ _RERANK_PRICING_DESCRIPTION_TAILS = ("The query counts once per document.", "Pri
 _RERANK_API_DESCRIPTION_TAILS = ("Rerank is not yet on AWS or Azure.", "See the docs for the request format.")
 
 
-def _model_section_description(model: Model, section: str) -> str:
+def _measured_throughput(row: Mapping[str, Any]) -> float | None:
+    value = row.get("p50_tokens_per_second")
+    return float(value) if value is not None and int(row.get("throughput_sample_count") or 0) >= 2 else None
+
+
+def _model_speed_summary(model: Model, measured: Sequence[dict[str, Any]]) -> str | None:
+    throughput = [row for row in measured if _measured_throughput(row) is not None]
+    if len(throughput) < 2:
+        return None
+
+    def host(row: Mapping[str, Any]) -> str:
+        slug = str(row["provider"])
+        provider = PROVIDERS.get(slug)
+        return provider.name if provider else slug
+
+    fastest = max(throughput, key=lambda row: float(row["p50_tokens_per_second"]))
+    summary = (
+        f"Fastest measured host for {model.name}: {host(fastest)} "
+        f"at {float(fastest['p50_tokens_per_second']):.0f} tok/s"
+    )
+    ttft = [row for row in measured if row.get("p50_ttft_ms") is not None and int(row.get("ttft_sample_count") or 0) >= 2]
+    if len(ttft) >= 2:
+        lowest = min(ttft, key=lambda row: float(row["p50_ttft_ms"]))
+        summary += f"; lowest p50 TTFT: {host(lowest)} at {float(lowest['p50_ttft_ms']):.0f} ms"
+    return summary + "."
+
+
+def _model_section_description(model: Model, section: str, *, measured_hosts: int = 0) -> str:
     name = _snippet_name(_seo_model_name(model))
+    if section == "performance":
+        hosts = f"{measured_hosts} measured host{'s' if measured_hosts != 1 else ''}"
+        return fit_seo_description(
+            (
+                f"Compare {name} speed across {hosts}: tokens/sec, p50 and p95 latency, sample counts, and provider uptime on TrustedRouter.",
+                f"Compare {name} speed across {hosts}: tokens/sec, latency, and sample counts on TrustedRouter.",
+                f"Compare {name} speed across {hosts}: tokens/sec and latency.",
+                f"{name} speed across {hosts}.",
+            ),
+            "Measurements use complete request time.",
+            "Compare provider throughput and latency.",
+            fallback=(f"Compare tokens/sec and latency across {hosts} on TrustedRouter, with sample counts, provider uptime, and measured route performance.",),
+        )
     label = MODEL_SEO_SECTION_LABELS[section].lower()
     ladder = _model_section_phrasings(model, section, name, f"every {name} route")
     if ladder is None:
@@ -7728,14 +7783,6 @@ def _model_section_phrasings(
             f"{routes}, with current availability and token pricing.",
             f"{routes}, with token pricing.",
             f"See every provider route serving {name}.",
-        ), ()
-    if section == "performance":
-        measured = f"Compare measured TTFT, throughput, uptime, and route health for {name} across TrustedRouter providers"
-        return (
-            f"{measured} using metadata-only production probes.",
-            f"{measured}.",
-            f"Compare measured TTFT, throughput, and uptime for {name} on TrustedRouter.",
-            f"Compare measured TTFT and uptime for {name}.",
         ), ()
     if section == "pricing":
         if model.supports_rerank:
@@ -7789,7 +7836,11 @@ def _model_section_indexable(
 ) -> bool:
     if section == "performance":
         sample_count = sum(_sample_count(row) for row in measured)
-        return sample_count >= MODEL_PERFORMANCE_INDEX_MIN_SAMPLES
+        # Sustained probes intentionally do not count as availability samples.
+        # A measured speed comparison can therefore qualify independently.
+        return sample_count >= MODEL_PERFORMANCE_INDEX_MIN_SAMPLES or any(
+            _measured_throughput(row) is not None for row in measured
+        )
     if section in {"providers", "pricing"}:
         return len(_credits_endpoints(endpoints_for_model(model.id))) >= 2
     if section == "benchmarks":
