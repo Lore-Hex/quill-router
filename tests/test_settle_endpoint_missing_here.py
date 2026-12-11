@@ -36,6 +36,9 @@ from trusted_router.storage import STORE
 MODEL = "z-ai/glm-5.3-flash"
 PRIMARY = "mistralai/mistral-small-2603"
 UNRELATED = "deepseek/deepseek-v4-flash"
+# A model id may carry an "@"; the endpoint's separator is the last one.
+AT_MODEL = "vendor/model@2026-11"
+AT_ENDPOINT = f"{AT_MODEL}@some-host/prepaid"
 
 
 def _authorize(
@@ -279,34 +282,51 @@ def test_the_retry_decision_is_exactly_the_selectors_authorization(
         dataclasses.replace(stored, candidate_model_ids=[]),
         dataclasses.replace(stored, candidate_endpoint_ids=[], candidate_model_ids=[]),
         dataclasses.replace(stored, endpoint_id=None, candidate_endpoint_ids=[], candidate_model_ids=[]),
+        # A candidate whose model id carries an "@", with and without the
+        # parallel model list.
+        dataclasses.replace(
+            stored,
+            candidate_endpoint_ids=[*stored.candidate_endpoint_ids, AT_ENDPOINT],
+            candidate_model_ids=[*stored.candidate_model_ids, AT_MODEL],
+        ),
+        dataclasses.replace(
+            stored, candidate_endpoint_ids=[*stored.candidate_endpoint_ids, AT_ENDPOINT], candidate_model_ids=[]
+        ),
     ]
     unlisted = next(
         endpoint.id
         for endpoint in catalog.MODEL_ENDPOINTS.values()
         if endpoint.model_id == MODEL and endpoint.id not in stored.candidate_endpoint_ids
     )
-    endpoint_choices: list[str | None] = [None, *stored.candidate_endpoint_ids, unlisted]
-    model_choices: list[str | None] = [None, PRIMARY, MODEL, UNRELATED]
+    endpoint_choices: list[str | None] = [None, *stored.candidate_endpoint_ids, unlisted, AT_ENDPOINT]
+    model_choices: list[str | None] = [None, PRIMARY, MODEL, UNRELATED, AT_MODEL, "vendor/model"]
     removals: list[dict[str, Any]] = [
         {"model_id": PRIMARY},
         {"model_id": MODEL},
         {"endpoint_ids": tuple(stored.candidate_endpoint_ids)},
+        {"endpoint_ids": (AT_ENDPOINT,)},
     ]
+    template = catalog.MODEL_ENDPOINTS[stored.candidate_endpoint_ids[-1]]
     flagged = refused = 0
-    for shape, endpoint_id, model_id in itertools.product(shapes, endpoint_choices, model_choices):
-        body = GatewaySettleRequest.model_validate(
-            _body(stored.id, endpoint_id=endpoint_id, model_id=model_id)
+    with monkeypatch.context() as patch:
+        # The full catalog lists the "@" model's endpoint; a removal takes it out.
+        patch.setitem(
+            catalog.MODEL_ENDPOINTS, AT_ENDPOINT, dataclasses.replace(template, id=AT_ENDPOINT, model_id=AT_MODEL)
         )
-        authorized = gateway._select_authorized_endpoint(shape, body) is not None
-        for removal in removals:
-            with _without(monkeypatch, **removal):
-                if gateway._select_authorized_endpoint(shape, body) is not None:
-                    continue
-                missing = gateway._authorized_endpoint_missing_here(shape, body)
-            case = (shape.endpoint_id, len(shape.candidate_endpoint_ids), len(shape.candidate_model_ids),
-                    endpoint_id, model_id, removal)
-            assert (missing is not None) == authorized, case
-            flagged += missing is not None
-            refused += missing is None
+        for shape, endpoint_id, model_id in itertools.product(shapes, endpoint_choices, model_choices):
+            body = GatewaySettleRequest.model_validate(
+                _body(stored.id, endpoint_id=endpoint_id, model_id=model_id)
+            )
+            authorized = gateway._select_authorized_endpoint(shape, body) is not None
+            for removal in removals:
+                with _without(monkeypatch, **removal):
+                    if gateway._select_authorized_endpoint(shape, body) is not None:
+                        continue
+                    missing = gateway._authorized_endpoint_missing_here(shape, body)
+                case = (shape.endpoint_id, len(shape.candidate_endpoint_ids), len(shape.candidate_model_ids),
+                        endpoint_id, model_id, removal)
+                assert (missing is not None) == authorized, case
+                flagged += missing is not None
+                refused += missing is None
     # The grid reaches both answers, not just one.
     assert flagged and refused

@@ -83,6 +83,7 @@ from trusted_router.catalog import (
     effective_endpoint,
     endpoint_for_id,
     endpoint_meets_privacy_requirement,
+    endpoint_provider_and_model,
     endpoint_zero_data_retention,
 )
 from trusted_router.catalog import (
@@ -6630,14 +6631,19 @@ def _authorized_endpoint_missing_here(
     # the model's default endpoint when the model is authorized. Authorize
     # records each candidate's model beside it (the two lists are parallel),
     # so a candidate this catalog lacks is still known to serve its model. A
-    # row without that list names the model in each endpoint id
-    # ("<model>@<provider>/<kind>"), which is what the selector would find.
+    # row without that list is read through endpoint_provider_and_model: the
+    # catalog's model while it lists the endpoint, else the id's own
+    # "<model>@<provider>/<tier>", split at the last "@" (a model id may
+    # carry one).
     candidate_endpoint_ids = authorization.candidate_endpoint_ids or []
     candidate_model_ids = authorization.candidate_model_ids or []
     models_served = (
         candidate_model_ids
         if len(candidate_model_ids) == len(candidate_endpoint_ids)
-        else [str(endpoint_id).split("@", 1)[0] for endpoint_id in candidate_endpoint_ids]
+        else [
+            (named[1] if (named := endpoint_provider_and_model(endpoint_id)) is not None else None)
+            for endpoint_id in candidate_endpoint_ids
+        ]
     )
     serving = [
         endpoint_id
