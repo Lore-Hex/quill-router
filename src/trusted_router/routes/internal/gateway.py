@@ -1445,7 +1445,7 @@ def _authorize_gateway_sync_impl(
             raise api_error(400, "Invalid speech authorization metadata", ErrorType.BAD_REQUEST)
         try:
             speech_spec = SPEECH_MODELS[body.model]
-            speech_quote = speech_spec.quote(body.speech_input_characters)
+            speech_quote = speech_spec.quote(body.speech_input_characters, input_bytes=body.speech_input_bytes)
             if speech_spec.token_billed:
                 if body.estimated_input_tokens != 8192 or body.output_estimate != 16384:
                     raise ValueError("Token-billed speech requires its full token limits reserved")
@@ -1453,7 +1453,7 @@ def _authorize_gateway_sync_impl(
                 raise ValueError("Character-billed speech cannot include token usage")
         except ValueError as exc:
             raise api_error(400, str(exc), ErrorType.BAD_REQUEST) from exc
-    elif body.speech_input_characters is not None:
+    elif body.speech_input_characters is not None or body.speech_input_bytes is not None:
         raise api_error(400, "Speech usage requires the speech endpoint", ErrorType.BAD_REQUEST)
     def prepare_fingerprint() -> tuple[dict[str, Any], str]:
         fingerprint_body = dict(body_dict)

@@ -42,6 +42,7 @@ from scripts.pricing.base import (
 )
 from scripts.pricing.gemini_prices import current_price_source
 from scripts.pricing.manifest import apply_canary_results, models_requiring_canary
+from trusted_router.provider_contracts import GEMINI_1K_IMAGES, GEMINI_PREVIEW_SPEECH
 from trusted_router.speech import SPEECH_MODELS
 from trusted_router.transcription import TRANSCRIPTION_MODELS
 
@@ -50,6 +51,7 @@ URL = "https://ai.google.dev/gemini-api/docs/pricing"
 MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 DECISION_ID = "google/gemini-decision-1"
 NANO_ID = "google/gemini-nano-banana-3"
+PREVIEW_SPEECH_IDS = {f"google/{native}": mid for mid, native in GEMINI_PREVIEW_SPEECH.items()}
 NANO_PRICE_URL = "https://aistudio.google.com/docs/models/gemini-nano-banana-3.md"
 DECISION_PRICE_URL = "https://aistudio.google.com/docs/models/gemini-decision-1.md"
 MANIFEST_PATH = (
@@ -274,7 +276,7 @@ def _refresh_price(row: dict[str, Any], result: ProviderPricingResult, model_id:
                    input_token_price_per_m=transcription.input_token_cost,
                    output_token_price_per_m=transcription.output_token_cost)
         return True
-    speech = SPEECH_MODELS.get(model_id)
+    speech = SPEECH_MODELS.get(PREVIEW_SPEECH_IDS.get(model_id, model_id))
     if speech is not None and speech.provider == "google-ai-studio":
         # These live, explicitly implemented routes use the separate audio tariff
         # parser, never the text-only generateContent pricing/canary path.
@@ -333,6 +335,27 @@ def _standard_table(source: str) -> str:
     return section[1]
 
 
+def _square_image_price(source: str, model_id: str) -> ModelPrice:
+    native = model_id.removeprefix("google/")
+    sections = [s for s in re.split(r"(?m)^## ", source)[1:]
+                if f'id="{native}"' in s.partition("\n")[0]]
+    if model_id not in GEMINI_1K_IMAGES or len(sections) != 1:
+        raise ValueError(f"gemini: missing or ambiguous image tariff: {model_id}")
+    section = sections[0]
+    table = _standard_table("## Pricing\n" + section)
+    if ("Paid Tier, per 1M tokens in USD" not in table
+            or not re.search(r"(?:1K|1024x1024px)[^.]{0,120}consume 1120\s+tokens\b", section)):
+        raise ValueError(f"gemini: unexpected image meter: {model_id}")
+    inputs = re.findall(r"\* Input price\s+\* Not available\s+\* \$([\d.]+) \(text/image(?:/video)?\)", table)
+    outputs = re.findall(r"\$([\d.]+) \(images\)", table)
+    if len(inputs) != 1 or len(outputs) != 1:
+        raise ValueError(f"gemini: ambiguous image prices: {model_id}")
+    prompt, image = (Decimal(value) * 1_000_000 for value in (inputs[0], outputs[0]))
+    if any(p <= 0 or p != int(p) for p in (prompt, image)):
+        raise ValueError("gemini: invalid image prices")
+    return ModelPrice(prompt_micro_per_m=int(prompt), completion_micro_per_m=int(image))
+
+
 def _nano_price(source: str) -> ModelPrice:
     # The first output rate is for thoughts, not images. Check both sizes
     # against the enclave meter before publishing any change to the tariff.
@@ -385,12 +408,17 @@ def fetch() -> ProviderPricingResult:
     )
     result.prices = {
         model_id: price for model_id, price in result.prices.items()
-        if model_id in live_rows and model_id not in SPEECH_MODELS and model_id not in TRANSCRIPTION_MODELS and live_rows[model_id].get("model_type") != "decision"
+        if model_id in live_rows and model_id not in SPEECH_MODELS and model_id not in PREVIEW_SPEECH_IDS
+        and model_id not in TRANSCRIPTION_MODELS and live_rows[model_id].get("model_type") != "decision"
     }
     if DECISION_ID in live_rows:
         result.prices[DECISION_ID] = _decision_price(fetch_html(DECISION_PRICE_URL))
     if NANO_ID in live_rows:
         result.prices[NANO_ID] = _nano_price(fetch_html(NANO_PRICE_URL))
+    if square_images := set(GEMINI_1K_IMAGES).intersection(live_rows):
+        source = fetch_html(URL)
+        for mid in square_images:
+            result.prices[mid] = _square_image_price(source, mid)
     unreviewed = sorted(mid for mid, row in live_rows.items() if row.get("routable_reason") == "unreviewed-decision-model")
     if unreviewed:
         result.notes.append("Decisions models awaiting native pricing and adapter review: " + ", ".join(unreviewed))
@@ -405,7 +433,7 @@ def fetch() -> ProviderPricingResult:
     if errors:
         raise RuntimeError("; ".join(errors))
     api_key = os.environ.get("GEMINI_API_KEY")
-    checked = models_requiring_canary(MANIFEST_PATH, result.prices) - {DECISION_ID, NANO_ID}
+    checked = models_requiring_canary(MANIFEST_PATH, result.prices) - {DECISION_ID, NANO_ID, *GEMINI_1K_IMAGES}
     healthy = {
         model_id
         for model_id in checked
@@ -468,13 +496,13 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
             # Preserve human annotations and routable:false on known rows.
             row = dict(existing)
         row.update(discovered)
-        if model_id == NANO_ID:
+        if model_id in {NANO_ID, *GEMINI_1K_IMAGES}:
             # Like the other Gemini image models this is token-priced, not fixed.
             row.update(model_type="chat", features=["image-generation"], endpoints=["images"],
                        input_modalities=["text"], output_modalities=["image"])
             if (existing is None or existing.get("endpoints") != ["images"]
                     or existing.get("routable") is False or model_id not in result.prices
-                    or row.get("upstream_id") != NANO_ID.removeprefix("google/")):
+                    or row.get("upstream_id") != model_id.removeprefix("google/")):
                 row.update(routable=False, routable_reason="image-native-probe-required")
         if model_id == DECISION_ID:
             # A chat canary is not a Decisions qualification. New or held
@@ -495,6 +523,8 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         rows,
         present_rows,
         priced_ids=set(result.prices) | {
+            mid for mid in present_rows if mid in PREVIEW_SPEECH_IDS
+        } | {
             mid for mid in present_rows if mid in SPEECH_MODELS
             and SPEECH_MODELS[mid].provider == "google-ai-studio"
         } | {
