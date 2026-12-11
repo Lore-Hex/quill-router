@@ -427,9 +427,9 @@ class ExchangeTests(unittest.TestCase):
         self.assertEqual(len({h for r in routed_map()["hostRules"][1:] for h in r["hosts"]}), 62)
 
     def test_publish_leaves_the_origin_to_terraform(self) -> None:
-        # Rule: the bucket and backend bucket are Terraform's, private and read
-        # only by the load balancer. Publish uploads, and makes and grants
-        # nothing; with either missing it stops before uploading.
+        # Rule: the bucket, who reads it, and the backend bucket are
+        # Terraform's. Publish uploads, makes nothing and changes no access;
+        # with either missing it stops before uploading.
         cloud = with_certificate_map(production_before_riyadh(PublishCloud))
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(deploy, "gcloud", cloud):
             deploy.publish(built_output(Path(directory) / "out"), Path(directory) / "state")

@@ -238,9 +238,9 @@ def publish(output: Path, state: Path) -> None:
                 + ". Add the domain to infra/token_exchange_certificate_domains.json "
                 "and apply infra first."
             )
-    # The bucket and its backend bucket are Terraform's
-    # (infra/token_exchange_static.tf): the bucket is private and only the
-    # load balancer reads it. Publish makes neither and grants nothing.
+    # The bucket, who reads it, and its backend bucket are Terraform's
+    # (infra/token_exchange_static.tf; the bucket stays public while it serves
+    # New York's custom 404). Publish makes neither and changes no access.
     buckets = gcloud("storage", "buckets", "list", read=True)
     backends = gcloud("compute", "backend-buckets", "list", read=True)
     if not any(b.get("name") == BUCKET for b in buckets) or not any(b["name"] == BACKEND for b in backends):
