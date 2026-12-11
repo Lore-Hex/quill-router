@@ -150,10 +150,10 @@ class NyteV2Tests(unittest.TestCase):
         page = render_nyte()
         self.assertNotIn('600+', page)
         self.assertNotIn('90+', page)
-        self.assertIn('data-catalog-models', page)
+        # The home page no longer shows model and provider counts, so none can be typed in by hand.
+        self.assertNotIn('data-catalog-models', page)
+        self.assertNotIn('data-catalog-providers', page)
         self.assertNotIn('catalog-source', page)
-        self.assertIn('data-catalog-models>—', page)
-        self.assertIn('data-catalog-providers>—', page)
         self.assertNotIn('Operated by Lore Hex Corp, a Delaware corporation.', page)
         self.assertNotIn('footer-product-links', page)
         for label in ('Media kit', 'Privacy', 'Terms', 'Exchange overview'):

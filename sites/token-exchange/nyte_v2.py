@@ -613,6 +613,9 @@ def city_home(content: str, market: dict, v3: bool = False) -> str:
     """New York's home page with the city's own workload cards.
 
     The routing example drops New York's US rule: a city name never implies where a route runs."""
+    if "<!-- workloads -->" not in content:
+        # The v3 home page has no workload list; the city's page is New York's.
+        return content.replace('<span class="tag us">US</span>', "")
     start = content.index("<!-- workloads -->")
     end = content.index("<!-- /workloads -->", start) + len("<!-- /workloads -->")
     tags = {"CONFIDENTIAL": "cc", "ZDR": "zdr"}
