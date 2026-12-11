@@ -218,14 +218,14 @@ await page.locator('.cw-hero a').first().focus();
 assert.equal(await page.locator('.cw-hero a').first().evaluate(el=>getComputedStyle(el).outlineStyle),'solid');
 await page.locator('.cw-hero a').first().evaluate(el=>el.addEventListener('click',e=>e.preventDefault()));
 await page.locator('.cw-hero a').first().click();
-await page.waitForTimeout(100);
-assert(events.some(e=>e.event==='nyte.cta_clicked'&&e.cta==='download_apple_silicon'&&e.page==='/trusted-cowork'&&e.position==='hero'));
+// Poll for the beacon instead of a fixed wait: CI runners can take longer than 100ms to deliver it.
+const sawEvent=async match=>{for(let i=0;i<100&&!events.some(match);i++) await page.waitForTimeout(50);return events.some(match);};
+assert(await sawEvent(e=>e.event==='nyte.cta_clicked'&&e.cta==='download_apple_silicon'&&e.page==='/trusted-cowork'&&e.position==='hero'));
 for (const [selector,cta] of [['.btn-primary','download_apple_silicon'],['.btn-secondary','download_intel_mac']]) {
  const button=page.locator('.cw-download '+selector);
  await button.evaluate(el=>el.addEventListener('click',e=>e.preventDefault()));
  await button.click();
- await page.waitForTimeout(100);
- assert(events.some(e=>e.event==='nyte.cta_clicked'&&e.cta===cta&&e.page==='/trusted-cowork'&&e.position==='close'));
+ assert(await sawEvent(e=>e.event==='nyte.cta_clicked'&&e.cta===cta&&e.page==='/trusted-cowork'&&e.position==='close'));
 }
 // Date behavior uses independent sample links and a fixed clock, not the page roster.
 await page.clock.install({time:new Date('2026-10-27T12:00:00')});
