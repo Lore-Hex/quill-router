@@ -1,0 +1,187 @@
+# ScaleDown
+
+> ScaleDown is an applied research lab building constrained decoding models: task-specific models for classification, extraction, summarization, and compression. Pick the right model for the job: frontier-level accuracy on these four tasks, at a fraction of the cost and latency of general-purpose LLMs.
+
+## What is ScaleDown?
+
+ScaleDown (scaledown.ai) builds task-specific models, each trained to do one job well. They are constrained decoding models: instead of generating free text token by token, they output only what the task needs (a label, a span, a summary, a compressed context). That keeps outputs consistent and cuts cost and latency.
+
+Use ScaleDown when a workload is high-volume and repetitive (tagging, routing, pulling fields from documents, summarizing transcripts, compressing RAG context). Use a general-purpose LLM for open-ended reasoning or net new writing.
+
+Model pages:
+- Classify: https://scaledown.ai/models/classify
+- Extract: https://scaledown.ai/models/extract
+- Summarize: https://scaledown.ai/models/summarize
+- Compress: https://scaledown.ai/models/compress
+
+## Models
+
+ScaleDown offers four task-specific models via a unified REST API:
+
+### COMPRESS
+Lossless, query-aware compression. Strip the noise out of long context without losing the signal.
+
+Send in a long prompt or document. Get back a semantically compressed version that preserves every fact relevant to your query, at a fraction of the token count.
+
+Typical compression ratio: 50-70%
+Real impact: A workflow costing $10/day drops to $4/day at 60% compression
+
+Use cases:
+- RAG pipelines: compress retrieved chunks before passing to your LLM
+- Document analysis: process full documents without truncation
+- Conversation management: condense history for long sessions
+- Code review: fit large codebase context into a single call
+- Batch workflows: reduce costs at scale
+- Reasoning models: cut overhead on chain-of-thought traces
+
+### SUMMARIZE
+Abstractive summarization at frontier-model quality, for a fraction of the price and latency. Built for pipelines that need human-quality summaries at scale. Handles long documents, transcripts, and threads without truncation.
+
+Use cases:
+- Legal contracts and research papers
+- Customer support tickets and surveys at scale
+- Meeting transcripts and action item extraction
+- Earnings calls and financial filings
+- Content pipelines: prepare long articles for downstream processing
+
+### EXTRACT
+Semantic NER using natural language. Define what you want in plain English and pull it out as structured data. Describe your entities: names, dates, product SKUs, any schema you define. Returns clean JSON every time.
+
+Use cases:
+- Contract analysis: parties, dates, obligations, clauses
+- Resume parsing: skills, employment history, education
+- Medical record processing: diagnoses, medications, procedures
+- Financial document review: figures, entities, references
+- E-commerce: products, prices, SKUs from unstructured text
+
+### CLASSIFY
+Sort data fast. Built for high-throughput tagging, triage, and filtering. Define your label taxonomy in plain text. Classify millions of items per hour with consistent, calibrated outputs. No fine-tuning required.
+
+Use cases:
+- Ticket triage: send support tickets to the right team
+- Moderation: confidence-scored safety layers with custom thresholds
+- Intent recognition: questions, complaints, cancellations, feedback
+- Domain tagging: classify documents by topic without training data
+- Lead evaluation: score inquiries by urgency or deal fit
+
+## Benchmarks
+
+ScaleDown is benchmarked against frontier models from OpenAI, Anthropic, Google, xAI, DeepSeek, and Qwen on public benchmarks: FinanceBench (Compress, F1), QMSum (Summarize, ROUGE-L), CUAD (Extract, F1), and CLINC OOS (Classify, accuracy). Cost is per 1,000 calls; latency is mean response time per call.
+
+Benchmark index: https://scaledown.ai/benchmarks
+
+Headline scores: Extract 0.612 F1 on CUAD, Summarize 0.267 ROUGE-L on QMSum, Classify 0.950 accuracy on CLINC OOS.
+
+- ScaleDown vs OpenAI GPT-6 (GPT-6 Astra, GPT-6 Luna, GPT-6.1 Sol): https://scaledown.ai/benchmarks/scaledown-vs-openai-gpt-6
+- ScaleDown vs Anthropic Claude 5.5 (Fable 5.1, Opus 5.5, Sonnet 5.5, Haiku 5.5): https://scaledown.ai/benchmarks/scaledown-vs-anthropic-claude-5-5
+- ScaleDown vs Gemini (Gemini 3.1 Pro, 3.5 Flash, 3.1 Flash-Lite): https://scaledown.ai/benchmarks/scaledown-vs-gemini
+  9% higher average accuracy, 29x cheaper, 8.3x faster than the Gemini average. Widest gap on Summarize (+14.7%). Closest on Classify: Gemini 3.1 Pro is within a tenth of a point.
+- ScaleDown vs Grok (Grok 4.3, Grok 4.2): https://scaledown.ai/benchmarks/scaledown-vs-grok
+  7.9% higher average accuracy, 24x cheaper, 2.2x faster than the Grok average. Widest gap on Extract (+12.3%).
+- ScaleDown vs DeepSeek (DeepSeek V4 Pro, V4 Flash): https://scaledown.ai/benchmarks/scaledown-vs-deepseek
+  19.5% higher average accuracy, 9x cheaper, 4.1x faster than the DeepSeek average. Widest gap on Extract (+31.0%), narrowest on Summarize (+6.7%).
+- ScaleDown vs Qwen (Qwen3.8 Max, Qwen3.8 27B, Qwen3.5 4B): https://scaledown.ai/benchmarks/scaledown-vs-qwen
+  16.71% higher average accuracy, 24x cheaper, 13.9x faster than the Qwen average. Widest gap on Extract (+31.98%).
+
+## API
+
+Base URL: https://api.scaledown.xyz
+
+Endpoints:
+- POST /compress
+- POST /summarize
+- POST /extract
+- POST /classify
+
+Authentication: x-api-key header
+Documentation: https://docs.scaledown.ai
+
+## Pricing
+
+Public API, per 1M input tokens:
+- Text: $0.05
+- Image: $0.15
+- Output tokens are never billed
+- New accounts get 1M tokens free
+- 1M-token context window on Summarize, Extract, and Classify; Compress has no limit
+- Flat pricing, no tiers or seats
+
+Enterprise: dedicated or licensed deployments, custom pricing
+- Self-hosted in your VPC, including air-gapped
+- Fine-tuning on your data
+- Dedicated support and SLAs
+
+## Compliance and Security
+
+- Zero data retention: prompts, outputs, and API keys are never logged or stored. In progress with GDPR, HIPAA, and SOC 2 compliance.
+- No model training on your data: your inputs are never used to fine-tune or improve ScaleDown models.
+- Self-hosted deployment: run entirely in your VPC. No outbound calls, no shared infrastructure, full air-gap support.
+- Enterprise access controls: SSO, RBAC, and audit logs available on enterprise plans.
+
+## Infrastructure Partners
+
+Amazon Web Services (AWS), Google Cloud, NVIDIA, Intel, Nutanix
+
+## Blog
+
+Technical posts on SLMs, benchmarking methodology, and applied AI research. Index: https://scaledown.ai/blog
+
+- How We Benchmark Extract on CUAD - https://scaledown.ai/blog/benchmarking-scaledowns-extraction
+  Extract vs. GPT-5.4 Mini on 510 real commercial contracts (CUAD): +7.65 EM, +11.43 F1, 60% cheaper.
+- How We Benchmark Summarize on QMSum - https://scaledown.ai/blog/benchmarking-scaledowns-summarization
+  Summarize vs. frontier models on meeting-transcript QA (QMSum): comparable ROUGE-L, 4-51x cheaper.
+- Benchmarking Compress on FinanceBench - https://scaledown.ai/blog/benchmarking-context-compression
+  Compress vs. a GPT-5.2 baseline on FinanceBench via ScaleBench: +6.5% F1 and 61% lower cost at 70% compression.
+- Benchmarking Classify for Model Routing - https://scaledown.ai/blog/benchmarking-scaledowns-classification
+  Classify vs. GPT-5.4 Mini/Nano on intent classification for LLM routing: 90.53% accuracy at $0.0008, beating both baselines on accuracy and cost.
+- Zero Data Retention at ScaleDown - https://scaledown.ai/blog/zero-data-retention-at-scaledown
+  What ZDR means in practice: prompts are tokenized in memory, processed, and discarded - never written to disk, in any environment, including on failure.
+- No Model Training on Your Data at ScaleDown - https://scaledown.ai/blog/no-model-training-on-your-data-at
+  Customer inputs are never used to train, fine-tune, or improve ScaleDown models, during or after inference, in any form.
+- Self-Hosted Deployment of ScaleDown - https://scaledown.ai/blog/self-hosted-deployment-of-scaledown
+  When and how to run ScaleDown entirely inside your own VPC for data that can't leave your environment.
+- Task-Specific Models are the New Frontier - https://scaledown.ai/blog/task-specific-models-are-the-new
+  Why purpose-built small models are replacing the "big general model + better prompts + RAG" default enterprise AI strategy.
+- How We Train Small Language Models for Context Compression - https://scaledown.ai/blog/how-we-train-small-language-models
+  How the Compress endpoint's task-specific SLM is trained to identify which parts of a context are relevant to a given query.
+- Intent Classification for AI Financial Planners - https://scaledown.ai/blog/intent-classification-for-ai-financial
+  Why a task-specific classifier beats a frontier LLM for routing financial-planning queries on cost, latency, and domain over-interpretation.
+- Context Compression for Data Security and Privacy Platforms - https://scaledown.ai/blog/context-compression-for-data-security
+  Applying Compress to platforms that trace sensitive data across source code, infrastructure, and AI models.
+- Extraction SLMs for E-Commerce Chatbots and Voice Agents - https://scaledown.ai/blog/extraction-slms-for-e-commerce-chatbots
+  Why structured-data extraction for e-commerce support doesn't need frontier LLM pricing.
+
+## Comparison guides
+
+Buyer's guides comparing small language models and APIs by task. Index: https://scaledown.ai/listicles
+
+- Best AI Model Deployment Platforms for Cost-Efficient Inference in 2026 - https://scaledown.ai/listicles/best-ai-model-deployment-platforms-cost-efficient-inference-2026
+- Best Fast Text Classification Models in 2026: Speed, Cost, and Accuracy Benchmarked - https://scaledown.ai/listicles/best-fast-text-classification-models-2026
+- Best GLiNER Alternatives & Zero-Shot NER Models (2026) - https://scaledown.ai/listicles/best-gliner-alternatives-zero-shot-ner-models
+- Best AI Inference Deployment Platforms Compared (2026) - https://scaledown.ai/listicles/best-inference-deployment-options-task-specific-slms
+- Best Named Entity Recognition APIs for Developers - https://scaledown.ai/listicles/best-named-entity-recognition-apis-for-developers
+- Best Platforms for Custom AI Model Deployment in 2026 - https://scaledown.ai/listicles/best-platforms-custom-ai-model-deployment-2026
+- Best Prompt Compression Tools in 2026: Hosted APIs vs Open-Source Libraries - https://scaledown.ai/listicles/best-prompt-compression-tools-2026
+- Best Small Language Models for Summarization in 2026 - https://scaledown.ai/listicles/best-slms-for-summarization
+- Best Small Language Model APIs for Startups - https://scaledown.ai/listicles/best-small-language-model-apis-for-startups
+- Best Small Language Models for High-Volume Text Summarization in 2026 - https://scaledown.ai/listicles/best-small-language-models-high-volume-summarization-2026
+- Best Small Language Models for Prompt/Context Compression in 2026 - https://scaledown.ai/listicles/best-small-language-models-prompt-context-compression-2026
+- Best Small Language Models for Structured Data Extraction in 2026 - https://scaledown.ai/listicles/best-small-language-models-structured-data-extraction-2026
+- Best Small Language Models for Text Classification in 2026 - https://scaledown.ai/listicles/best-small-language-models-text-classification-2026
+- Best Task-Specific Small Language Models (SLMs) in 2026 - https://scaledown.ai/listicles/best-task-specific-small-language-models-2026
+- Document Extraction Models Compared: Best Tools for Structured Extraction - https://scaledown.ai/listicles/document-extraction-models-compared-2026
+- Fastest Text Classification Models for Real-Time Production - https://scaledown.ai/listicles/fastest-text-classification-models-sub-100ms-latency
+
+## Developer tools
+
+- DietCode: context compression and intent routing for coding agents - https://scaledown.ai/dietcode
+- Cookbooks: copy-paste recipes for each model and data type - https://scaledown.ai/cookbooks
+
+## Resources
+
+- Website: https://scaledown.ai
+- Docs: https://docs.scaledown.ai
+- Get API key: https://scaledown.ai/auth
+- Pricing: https://scaledown.ai/#pricing
+- Blog: https://scaledown.ai/blog
+- Contact: contact@scaledown.ai

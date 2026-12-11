@@ -91,14 +91,37 @@ _ALL_FOUR_MODELS_LINE = (
     "- 1M-token context window on Summarize, Extract, and Classify; Compress has no limit"
 )
 _USD = r"\$([0-9]+(?:\.[0-9]+)?)"
-# The site's own statement that output tokens are free. The FAQ sentence was
-# the commitment until 2026-12-10, when ScaleDown removed that FAQ and headed
-# its pricing table "Output is free" (with "Free" in its Output column).
-# llms.txt's "Output tokens are never billed" line is checked separately.
-_OUTPUT_FREE_COMMITMENTS = (
-    "ScaleDown does not charge for output tokens. We exclusively charge for input tokens",
-    '{children:"Output is free"}',
+# The site's own statement that output tokens are free. Until 2026-12-10 it
+# was this FAQ answer; it is the only statement the legacy llms.txt layout
+# accepts, since that layout has no output line of its own.
+_OUTPUT_FREE_FAQ = "ScaleDown does not charge for output tokens. We exclusively charge for input tokens"
+# Since 2026-12-10 the FAQ is gone. The public pricing table is headed "One
+# flat price" / "Output is free", its columns are Model, Text input, Image
+# input and Output, and every row's last (Output) cell is the word "Free".
+# The three pieces must appear once each, in this order and close together,
+# so a "Free" or "Output is free" elsewhere in the bundle does not count, and
+# an Output cell showing any price fails closed. Minified identifiers vary
+# between builds; the structure and the words do not.
+_ID = r"[A-Za-z_$][\w$]*"
+_PRICING_TABLE_OUTPUT_FREE = re.compile(
+    r'\{dark:' + _ID + r'\.jsx\(' + _ID + r'\.Fragment,\{children:"One flat price"\}\),'
+    r'blue:' + _ID + r'\.jsx\(' + _ID + r'\.Fragment,\{children:"Output is free"\}\)\}\)'
+    r'.{0,800}?children:\["Model","Text input","Image input","Output"\]\.map\('
+    r'.{0,2500}?children:"Free"\}\)\]\},' + _ID + r'\.' + _ID + r'\)\)',
+    re.DOTALL,
 )
+
+
+def _site_says_output_is_free(website_code: str, *, legacy: bool) -> bool:
+    if _OUTPUT_FREE_FAQ in website_code:
+        return True
+    if legacy:
+        return False
+    return (
+        website_code.count('"Output is free"') == 1
+        and website_code.count('["Model","Text input","Image input","Output"]') == 1
+        and len(_PRICING_TABLE_OUTPUT_FREE.findall(website_code)) == 1
+    )
 _BLOCK_LINES = {
     _PUBLIC_API_HEADING: {
         # The routes are text only, so the Text rate is the tariff; the
@@ -170,7 +193,7 @@ def _public_api_rate(section: list[str]) -> str:
             seen[matched[0][0]] = matched[0][1]
     if (
         blocks not in ([_PUBLIC_API_HEADING], [_PUBLIC_API_HEADING, _ENTERPRISE_HEADING])
-        or not {"text", "all-four-models", "flat"} <= seen.keys()
+        or not {"text", "output", "all-four-models", "flat"} <= seen.keys()
     ):
         raise RuntimeError("scaledown: missing or ambiguous flat task pricing")
     return seen["text"][1]
@@ -466,7 +489,7 @@ def _input_price(markdown: str, website_code: str) -> ModelPrice:
     rate = _legacy_rate(markdown) if legacy else _public_api_rate(section)
     _check_whole_document(markdown, legacy=legacy)
     # Read the live site, rather than assuming an omitted output rate is free.
-    if not any(commitment in website_code for commitment in _OUTPUT_FREE_COMMITMENTS):
+    if not _site_says_output_is_free(website_code, legacy=legacy):
         raise RuntimeError("scaledown: input-only billing commitment missing")
     amount = Decimal(rate) * 1_000_000
     if amount != amount.to_integral_value() or not 0 < amount <= 1_000_000_000:
