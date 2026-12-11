@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -26,6 +27,15 @@ class TranscriptionModel:
     pricing_source: str = ""
     input_token_cost: int = 0
     output_token_cost: int = 0
+    hour_cost_microdollars: int = 0
+    max_duration_seconds: int = 600
+
+    def hourly_rate(self, now: datetime) -> int:
+        if self.id == "fish-audio/transcribe-2-pro":
+            promo = _PRICES["hour_promotion"][self.id]
+            if now < datetime.fromisoformat(promo["until"]):
+                return int(promo["rate"])
+        return self.hour_cost_microdollars
 
     @property
     def token_billed(self) -> bool:
@@ -33,21 +43,24 @@ class TranscriptionModel:
 
     @property
     def basic_batch(self) -> bool:
-        return self.provider in {"deepinfra", "elevenlabs", "together"} or self.id == "openai/gpt-transcribe"
+        return self.provider in {"deepinfra", "elevenlabs", "together", "fish-audio", "grok", "meta", "google-ai-studio", "google-cloud-speech"} or self.id == "openai/gpt-transcribe"
 
     @property
     def response_formats(self) -> tuple[str, ...]:
         return ("json",) if self.basic_batch or self.token_billed or self.id == "mistralai/voxtral-mini-3b-2507" else ("json", "verbose_json")
 
     def quote(self, duration_ms: int) -> int:
-        if type(duration_ms) is not int or not 1 <= duration_ms <= 600_000:
-            raise ValueError("Audio must contain at most ten minutes")
+        if type(duration_ms) is not int or not 1 <= duration_ms <= self.max_duration_seconds * 1000:
+            raise ValueError(f"Audio must be positive and at most {self.max_duration_seconds} seconds")
         if self.token_billed:
             return 0  # Token reservation uses the catalog's frozen input/output rates.
         if self.request_cost_microdollars:
             return customer_fixed_price_microdollars(self.request_cost_microdollars)
         # Bill whole seconds, never a complete minute for a partial clip.
         seconds = (duration_ms + 999) // 1000
+        if self.hour_cost_microdollars:
+            rate = customer_fixed_price_microdollars(self.hourly_rate(datetime.now(UTC)))
+            return (seconds * rate + 3599) // 3600
         rate = customer_fixed_price_microdollars(self.minute_cost_microdollars)
         return (seconds * rate + 59) // 60
 
@@ -60,6 +73,8 @@ class TranscriptionModel:
             }
         if self.request_cost_microdollars:
             return {"request": str(Decimal(customer_fixed_price_microdollars(self.request_cost_microdollars)) / 1_000_000)}
+        if self.hour_cost_microdollars:
+            return {"input_audio_hour": str(Decimal(customer_fixed_price_microdollars(self.hourly_rate(datetime.now(UTC)))) / 1_000_000)}
         return {"input_audio_minute": str(Decimal(customer_fixed_price_microdollars(self.minute_cost_microdollars)) / 1_000_000)}
 
     @property
@@ -70,6 +85,8 @@ class TranscriptionModel:
             return f"${prompt:f} input / ${completion:f} output per million tokens"
         if self.request_cost_microdollars:
             return "$" + self.pricing["request"] + "/request"
+        if self.hour_cost_microdollars:
+            return "$" + self.pricing["input_audio_hour"] + "/audio hour"
         return "$" + self.pricing["input_audio_minute"] + "/audio minute"
 
 
@@ -87,6 +104,20 @@ DEEPINFRA_AUDIO = {
 
 TRANSCRIPTION_MODELS = {
     spec.id: spec for spec in (
+        *(TranscriptionModel(mid, name, provider, native, hour_cost_microdollars=_PRICES["hour_prices"][mid], pricing_source=url)
+          for mid, name, provider, native, url in (
+              ("fish-audio/transcribe-1-pro", "Fish Audio Transcribe 1 Pro", "fish-audio", "transcribe-1-pro", "https://docs.fish.audio/developer-guide/models-pricing/pricing-and-rate-limits.md"),
+              ("fish-audio/transcribe-2-pro", "Fish Audio Transcribe 2 Pro", "fish-audio", "transcribe-2-pro", "https://docs.fish.audio/developer-guide/models-pricing/pricing-and-rate-limits.md"),
+              ("x-ai/grok-stt-2.0", "Grok Speech to Text 2.0", "grok", "grok-voice-transcribe-2.0", "https://docs.grok.com/developers/pricing.md"),
+              ("meta/muse-voice-transcribe-1.0", "Muse Voice Transcribe 1.0", "meta", "muse-voice-transcribe-1.0", "https://dev.meta.ai/docs/pricing-rate-limits"),
+          )),
+        TranscriptionModel("google/chirp-3", "Chirp 3", "google-cloud-speech", "chirp_3",
+                           minute_cost_microdollars=_PRICES["minute_prices"]["google/chirp-3"], max_duration_seconds=59,
+                           pricing_source="https://cloud.google.com/speech-to-text/pricing"),
+        TranscriptionModel("google/gemini-3.5-transcribe", "Gemini 3.5 Transcribe", "google-ai-studio", "gemini-3.5-transcribe",
+                           input_token_cost=_PRICES["token_prices"]["google/gemini-3.5-transcribe"]["input"],
+                           output_token_cost=_PRICES["token_prices"]["google/gemini-3.5-transcribe"]["output"],
+                           pricing_source="https://ai.google.dev/gemini-api/docs/pricing"),
         *(TranscriptionModel(mid, name, provider, native, minute_cost_microdollars=_PRICES["minute_prices"][mid], pricing_source=url)
           for mid, name, provider, native, url in (
               ("nvidia/parakeet-tdt-0.6b-v3", "NVIDIA Parakeet TDT 0.6B v3", "together", "nvidia/parakeet-tdt-0.6b-v3", "https://docs.together.ai/docs/serverless/models.md"),
@@ -111,7 +142,7 @@ TRANSCRIPTION_MODELS = {
     )
 }
 for _model in TRANSCRIPTION_MODELS.values():
-    _rates = (_model.input_token_cost, _model.output_token_cost) if _model.token_billed else (_model.request_cost_microdollars or _model.minute_cost_microdollars,)
+    _rates = (_model.input_token_cost, _model.output_token_cost) if _model.token_billed else (_model.request_cost_microdollars or _model.minute_cost_microdollars or _model.hour_cost_microdollars,)
     if any(type(rate) is not int or rate <= 0 for rate in _rates):
         raise ValueError("Invalid transcription price")
 
@@ -125,7 +156,8 @@ def transcription_metadata(model_id: str) -> dict[str, object]:
         "input_formats": ["mp3", "wav"],
         "response_formats": list(spec.response_formats),
         "max_audio_bytes": 7 * 1024 * 1024,
-        "max_duration_seconds": 600,
+        "max_duration_seconds": spec.max_duration_seconds,
+        **({"max_wav_channels": 1} if spec.provider == "google-cloud-speech" else {}),
         "max_decoded_audio_bytes": 24_000_000,
         "pricing_source": spec.pricing_source,
     }
