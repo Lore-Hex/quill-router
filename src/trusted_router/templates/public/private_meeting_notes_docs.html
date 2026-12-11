@@ -1,0 +1,63 @@
+{% extends "public/_base.html" %}
+{% block body_attributes %}data-docs-code{% endblock %}
+{% block body %}
+<div class="content-document" data-content-toc>
+<p>Two open-source Mac meeting-notes apps, <a href="https://github.com/Zackriya-Solutions/meetily" rel="nofollow">Meetily</a> and <a href="https://github.com/fastrepl/anarlog" rel="nofollow">anarlog</a>, record and transcribe meetings on your computer. Pair either one with TrustedRouter's <code data-model-id>trustedrouter/e2e</code> model, and audio never leaves your Mac. What does leave is the text behind each AI request: transcript text for notes and summaries, and your questions in chat. It goes to an attested TrustedRouter gateway, which sends it only to confidential-compute providers. You don't need an account with either app, and no server keeps a copy of your notes. Steps follow Meetily 0.5.0 and anarlog 2.0, tested on <time datetime="2026-12-10">December 10, 2026</time>.</p>
+<section class="content-section" id="what-stays"><h2>What stays on your Mac</h2>
+<div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Step</th><th scope="col">Where it runs</th><th scope="col">Who can read it</th></tr></thead><tbody>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Step</span>Recording</td><td><span class="reference-cell-label" aria-hidden="true">Where it runs</span>Your Mac. Neither app adds a bot to the call.</td><td><span class="reference-cell-label" aria-hidden="true">Who can read it</span>You</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Step</span>Transcription</td><td><span class="reference-cell-label" aria-hidden="true">Where it runs</span>Your Mac, with an on-device model (Parakeet or Whisper in Meetily; Soniqo, Apple Speech or On-device file in anarlog)</td><td><span class="reference-cell-label" aria-hidden="true">Who can read it</span>You</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Step</span>Notes, summaries, chat (transcript text and your questions)</td><td><span class="reference-cell-label" aria-hidden="true">Where it runs</span>TrustedRouter's attested gateway, then a confidential-compute provider in the <a href="/models/trustedrouter/e2e"><code>trustedrouter/e2e</code> pool</a></td><td><span class="reference-cell-label" aria-hidden="true">Who can read it</span>The measured gateway build and the provider's enclave. TrustedRouter keeps no durable prompt or output logs.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Step</span>Storage</td><td><span class="reference-cell-label" aria-hidden="true">Where it runs</span>Your Mac</td><td><span class="reference-cell-label" aria-hidden="true">Who can read it</span>You</td></tr>
+</tbody></table></div>
+<p>Hosted notetakers usually work differently. Granola, for example, says it sends audio to transcription providers such as Deepgram and AssemblyAI and transcripts to AI providers such as OpenAI and Anthropic, and stores notes and transcripts on its own servers by default (<a href="https://www.granola.ai/security" rel="nofollow">Granola security</a>, read December 9, 2026).</p>
+</section>
+<section class="content-section" id="meetily"><h2>Set up Meetily</h2>
+<ol>
+<li>Create a key in <a href="/console/api-keys">Console → API Keys</a>. A <a href="/docs/spend-controls">monthly spend limit</a> of a few dollars covers ordinary use.</li>
+<li>In Meetily, open <strong>Settings → Transcription</strong> and keep an on-device model (Parakeet or Whisper). Both run locally on your Mac.</li>
+<li>Open <strong>Settings → Summary</strong>. Under <strong>Summarization Model</strong>, choose <strong>Custom Server (OpenAI)</strong>.</li>
+<li>Set <strong>Endpoint URL</strong> to <code>{{ api_base_url }}</code>, <strong>Model Name</strong> to <code>trustedrouter/e2e</code>, and <strong>API Key</strong> to your key.</li>
+<li>Leave <strong>Advanced Options</strong> empty, or set <strong>Max Tokens</strong> to at least 4096. The model reasons before it answers, so a low cap can cut a summary short.</li>
+</ol>
+<p>Meetily sends each summary request to <code>{{ api_base_url }}/chat/completions</code> with your key as a bearer token.</p>
+</section>
+<section class="content-section" id="anarlog"><h2>Set up anarlog</h2>
+<ol>
+<li>Create a key in <a href="/console/api-keys">Console → API Keys</a>.</li>
+<li>In anarlog, open <strong>Settings → Transcription</strong> and choose an on-device provider: <strong>Soniqo</strong>, <strong>Apple Speech</strong> or <strong>On-device file</strong>, whichever your Mac offers.</li>
+<li>Open <strong>Settings → Intelligence → Configure Providers</strong> and add <strong>Custom</strong>.</li>
+<li>Set <strong>Base URL</strong> to <code>{{ api_base_url }}</code> and <strong>API Key</strong> to your key.</li>
+<li>In the model list, type <code>e2e</code> and choose <code>trustedrouter/e2e</code>. The list shows every model TrustedRouter serves, so search rather than scroll.</li>
+</ol>
+<p>Summaries, chat and the folder tools in chat work through this model. Chat's web search is separate: anarlog sends search queries to its own hosted search endpoint, whatever model you pick.</p>
+</section>
+<section class="content-section" id="check"><h2>Check the key and model</h2>
+<p>Both apps use Chat Completions. To check the key and model first:</p>
+<pre data-example="curl"><code>curl {{ api_base_url }}/chat/completions \
+  -H "Authorization: Bearer $TRUSTEDROUTER_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"trustedrouter/e2e","messages":[{"role":"user","content":"Reply with PONG only."}]}'</code></pre>
+<p>The response's <code>usage.provider_usage.selected_provider</code> names the confidential provider that served the request.</p>
+</section>
+<section class="content-section" id="costs"><h2>What it costs</h2>
+<p>You pay only for the summary and chat tokens; transcription on your Mac is free. In our test on December 10, 2026, summarizing a 6-minute meeting into a decisions, actions and risks template took 1,342 input and 1,293 output tokens (825 of them reasoning) and cost $0.0028. Longer meetings cost more in proportion to the transcript. See <a href="/models">model prices</a> and <a href="/llm-gateway-pricing">gateway fees</a>.</p>
+</section>
+<section class="content-section" id="trust"><h2>What you are trusting</h2>
+<ul>
+<li><strong>The gateway:</strong> TrustedRouter's gateway runs in an attested enclave. You can <a href="/who-can-see-your-data">verify its attestation</a> yourself. Neither app checks it for you.</li>
+<li><strong>The provider:</strong> <code>trustedrouter/e2e</code> routes only to confidential-compute providers with provider-side encryption and explicit zero retention. That enclave protection is the provider's own mechanism, outside TrustedRouter's attestation, and through the gateway you don't run the provider's client-side check.</li>
+<li><strong>The model name:</strong> the confidential floor comes from the model name. If it's mistyped, the request goes to an ordinary route or fails. Check that it reads exactly <code>trustedrouter/e2e</code>.</li>
+<li><strong>The app:</strong> both apps are open source, so you can read what they send. Each one's own optional cloud features (accounts, sync, hosted AI) are separate from this setup.</li>
+</ul>
+</section>
+<section class="content-section" id="troubleshooting"><h2>Troubleshooting</h2>
+<ul>
+<li><strong>401 naming the key:</strong> the key is wrong or disabled. Check it in <a href="/console/api-keys">Console → API Keys</a>.</li>
+<li><strong>Summary is empty or cut off:</strong> raise or clear the max tokens setting. Reasoning uses part of the budget.</li>
+<li><strong>anarlog's pre-meeting brief sometimes comes back empty:</strong> the brief asks for a short reply (512 tokens), and the model's reasoning can use all of it. Summaries and chat are not affected.</li>
+<li><strong>No models listed in anarlog:</strong> check the Base URL is <code>{{ api_base_url }}</code>, with https and <code>/v1</code>.</li>
+</ul>
+</section>
+</div>
+{% endblock %}

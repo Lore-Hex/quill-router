@@ -300,6 +300,7 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     "/docs/deepseek-harness",
     "/docs/gomodel",
     "/docs/agentrun",
+    "/docs/private-meeting-notes",
     "/docs/cut-llm-api-costs",
     "/llm-gateway-pricing",
     "/terms",
@@ -1746,6 +1747,27 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
              "Yes. Name the model agent-model/anthropic/claude-sonnet-5.5 so it goes through the "
              "gateway, or set ANTHROPIC_BASE_URL to https://api.trustedrouter.com and "
              "ANTHROPIC_API_KEY to a TrustedRouter key where AgentRun starts."),
+        ),
+    ),
+    "docs/private-meeting-notes": PublicPage(
+        template="public/private_meeting_notes_docs.html",
+        title="Private AI meeting notes with Meetily or anarlog and TrustedRouter",
+        description="Record and transcribe meetings on your Mac with Meetily or anarlog; notes and chat run on confidential-compute models through trustedrouter/e2e, and audio stays local.",
+        faq_items=(
+            ("How do I use TrustedRouter in Meetily?",
+             "Keep an on-device transcription model. In Settings, Summary, choose Custom Server "
+             "(OpenAI), set Endpoint URL to https://api.trustedrouter.com/v1, Model Name to "
+             "trustedrouter/e2e, and API Key to a TrustedRouter key."),
+            ("How do I use TrustedRouter in anarlog?",
+             "Choose an on-device transcription provider. In Settings, Intelligence, Configure "
+             "Providers, add Custom with Base URL https://api.trustedrouter.com/v1 and a "
+             "TrustedRouter key, then pick trustedrouter/e2e."),
+            ("What leaves my Mac?",
+             "The text behind each AI request: transcript text for notes and summaries, and "
+             "your chat questions. Audio, transcription and note storage stay on your Mac. "
+             "The text goes to TrustedRouter's attested gateway and then only to "
+             "confidential-compute providers in the trustedrouter/e2e pool. anarlog's chat web "
+             "search is separate and goes to anarlog's own search endpoint."),
         ),
     ),
     "llm-gateway-pricing": PublicPage(
@@ -6580,6 +6602,8 @@ def _llms_agent_cost_guides(domain: str) -> list[str]:
         "environment variable or config.yaml setup, model selectors, privacy pools and cost tracking.",
         f"- [AgentRun with TrustedRouter](https://{domain}/docs/agentrun): "
         "model gateway setup for the pi, Codex, OpenCode and Claude harnesses.",
+        f"- [Private meeting notes with Meetily or anarlog](https://{domain}/docs/private-meeting-notes): "
+        "on-device recording and transcription, with summaries and chat on trustedrouter/e2e.",
         f"- [Cut LLM API costs](https://{domain}/docs/cut-llm-api-costs): "
         "cheaper models, fallback, quality escalation, prompt caching, and Batch examples.",
         "",

@@ -156,6 +156,7 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
                           ("/docs/deepseek-harness", "deepseek_harness_docs"),
                           ("/docs/gomodel", "gomodel_docs"),
                           ("/docs/agentrun", "agentrun_docs"),
+                          ("/docs/private-meeting-notes", "private_meeting_notes_docs"),
                           ("/docs/cut-llm-api-costs", "cut_llm_api_costs_docs"),
                           ("/llm-gateway-pricing", "llm_gateway_pricing"),
                           ("/api/docs", "legacy_api_reference"),
