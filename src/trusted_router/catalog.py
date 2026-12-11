@@ -159,6 +159,7 @@ from trusted_router.catalog_data import (  # noqa: F401 - re-exported for back-c
     TRUSTED_PROVIDER_ORDER,
     TRUSTED_PROVIDER_SLUGS,
     US_PROVIDER_ONLY_MODEL_IDS,
+    VERIFIED_MODEL_ID,
     ZDR_MODEL_ID,
     ZEUS_1_0_MINI_MODEL_ID,
     ZEUS_1_0_MODEL_ID,

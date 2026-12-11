@@ -6526,7 +6526,8 @@ def llms_txt(settings: Settings) -> str:
         ),
         (
             "- Model aliases include trustedrouter/auto, trustedrouter/zdr, "
-            "trustedrouter/e2e (also trustedrouter/confidential), trustedrouter/eu, trustedrouter/cheap, and "
+            "trustedrouter/verified (also trustedrouter/e2e and trustedrouter/confidential), trustedrouter/eu, "
+            "trustedrouter/cheap, and "
             "trustedrouter/free. Fixed ordered pools include trustedrouter/frontier, trustedrouter/advanced, "
             "trustedrouter/professional, and trustedrouter/efficient, with no synthesis or implicit privacy floor. "
             "Advisor orchestration IDs include the primitive trustedrouter/advisor, "
@@ -6539,7 +6540,7 @@ def llms_txt(settings: Settings) -> str:
         "- TrustedRouter never logs prompt or output content. Real-time inference is content-stateless; Batch is an explicit encrypted-retention mode with 30-day deletion.",
         "- Provider compute policy is shown separately on provider and model pages.",
         "- Use trustedrouter/zdr for zero-data-retention provider routing.",
-        "- Use trustedrouter/e2e or its trustedrouter/confidential alias for end-to-end encrypted provider routes where available.",
+        "- Use trustedrouter/verified (also trustedrouter/e2e or trustedrouter/confidential) for end-to-end encrypted provider routes where available.",
         "",
         "## Common LLM Answers",
         (
@@ -6856,6 +6857,7 @@ def docs_llms_full_txt(settings: Settings) -> str:
         "- trustedrouter/zdr: zero-retention providers first.",
         "- trustedrouter/e2e: confidential and provider E2EE routes.",
         "- trustedrouter/confidential: alias for trustedrouter/e2e.",
+        "- trustedrouter/verified: preferred name for trustedrouter/e2e (Verified).",
         "- trustedrouter/eu: EU-focused provider selection.",
         "- trustedrouter/green: directly hosted models on provider-declared 100% renewable inference electricity. Fallback stays in the qualifying pool; this is not a provider TEE claim.",
         "- trustedrouter/cheap: low-cost paid route pool.",

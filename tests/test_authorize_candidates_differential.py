@@ -345,7 +345,7 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
         if module is FROZEN_GATEWAY:
             def reference_search_model(model: str) -> bool:
                 return any(re.match(
-                    r"^(?:trustedrouter|nyte)/(?:zdr|e2e|confidential|trusted|eu|green)(?:$|[-/:])",
+                    r"^(?:trustedrouter|nyte)/(?:zdr|e2e|confidential|verified|trusted|eu|green)(?:$|[-/:])",
                     candidate.strip().lower(),
                 ) is not None for candidate in [model, *(body.models or [])])
 

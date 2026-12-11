@@ -4112,6 +4112,7 @@ def _is_web_search_restricted_model(model_id: str, fallback_models: Any = None) 
             "trustedrouter/zdr",
             "trustedrouter/e2e",
             "trustedrouter/confidential",
+            "trustedrouter/verified",
             "trustedrouter/trusted",
             "trustedrouter/eu",
             "trustedrouter/green",

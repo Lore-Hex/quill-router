@@ -21,6 +21,7 @@ from trusted_router.catalog import (
     PRIVACY_TIER_ZERO_RETENTION,
     ROUTING_MODEL_MIN_PRIVACY_TIERS,
     SYNTH_MODEL_ID,
+    VERIFIED_MODEL_ID,
     ZDR_MODEL_ID,
     endpoint_privacy_tier,
 )
@@ -132,6 +133,7 @@ def test_choose_route_guarantees_match_runtime_source_of_truth(
     assert routes[ZDR_MODEL_ID]["min_privacy_tier"] == PRIVACY_TIER_ZERO_RETENTION
     assert routes[E2E_MODEL_ID]["min_privacy_tier"] == PRIVACY_TIER_CONFIDENTIAL
     assert routes[CONFIDENTIAL_MODEL_ID]["min_privacy_tier"] == PRIVACY_TIER_CONFIDENTIAL
+    assert routes[VERIFIED_MODEL_ID]["min_privacy_tier"] == PRIVACY_TIER_CONFIDENTIAL
     assert ROUTING_MODEL_MIN_PRIVACY_TIERS[ZDR_MODEL_ID] == PRIVACY_TIER_ZERO_RETENTION
     assert ROUTING_MODEL_MIN_PRIVACY_TIERS[E2E_MODEL_ID] == PRIVACY_TIER_CONFIDENTIAL
     assert AUTO_MODEL_ID not in ROUTING_MODEL_MIN_PRIVACY_TIERS
