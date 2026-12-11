@@ -8,7 +8,8 @@
 # and each topic's archive; and two on the auditor's, which a member whose
 # commits are wedged stops (2026-10-26): its oldest unacked message, at a
 # tighter threshold than the others', and messages waiting while none is
-# acked; and one on the fleet audit's summary line gone quiet. What each
+# acked; one on the fleet audit's summary line gone quiet; and one on the
+# decide path's cap checks passing unread, minute after minute. What each
 # means and what to do: docs/runbooks/fastpath-alerts.md.
 #
 # The channel exists already (the reliability scripts made it) and is
@@ -314,6 +315,106 @@ resource "google_monitoring_alert_policy" "fastpath_fleet_audit_absent" {
 
   documentation {
     content   = "No fast path node has written any of the fleet audit's lines, a pass's start, progress or summary (`fastpath fleet audit: due=...`), for 90 minutes: `fleet_audit_stale`. What to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
+    mime_type = "text/markdown"
+  }
+
+  notification_channels = local.fastpath_alert_channels
+}
+
+# Capped keys passed unread (docs/design/fast-admission-e2-soft-caps.md
+# sections 4.3 and 11 item 7). Under enforce the decide path reads a capped
+# key's tr_key_limit rows for each request it may answer, and a read that
+# fails or runs past its 300 ms, or a node with no reader, passes the
+# request to Python as key_cap.unread. Nothing is admitted unchecked, so no
+# money is at risk, only coverage: a cause that persists is the reads'
+# (Spanner from the nodes, the reader, the rows' columns), and it would send
+# every capped key back to Python with nothing else to say so.
+#
+# The decide path's line (`fastpath edge decide: answered=...`, one a node a
+# minute, decide_path.go's flush) ends with the minute's cap checks, the caps
+# map, where verdict.key_cap.unread counts the checks passed unread
+# (capOutcome in fastpath/internal/edge/caps.go). The metric counts the lines
+# whose map holds one or more: node-minutes with an unread cap check. It
+# reads what the release already pinned writes, so it needs no edge release.
+# Under off or shadow the decide path checks no cap, the map is empty, and
+# nothing is counted.
+#
+# The policy pages when five or more such node-minutes fall within an hour,
+# summed over the nodes. A lone slow read is one; a short Spanner stall on
+# one node at most two (it can straddle a minute's end), and on both nodes at
+# once at most four. Five needs unread checks in at least three different
+# minutes of the hour: a cause that persists, not a read. A total failure of
+# the reads pages within the hour once capped keys see a few requests an
+# hour. It counts minutes, not checks, so with many times today's capped
+# traffic a small share of unread could reach it; a share would need the
+# reads counted too (a distribution metric, or a node-side alert as
+# edge_decide_window_unread is).
+#
+# The regular expression is LQL's, one backslash before `{` and `.` (two in
+# this file's strings). Checked against the journal with a positive control:
+# the same form over the shadow line's caps map matched its lines, and a
+# doubled backslash matched nothing.
+#
+# The first apply makes the metric and the policy together, and Cloud
+# Monitoring can refuse a policy on a log-based metric made minutes before
+# (up to ten). infra-apply does not wait: if its apply fails on the policy,
+# rerun the failed job after ten minutes.
+locals {
+  fastpath_edge_cap_unread_filter = join(" AND ", [
+    "logName=\"projects/${local.gcp_project_id}/logs/fastpath_journal\"",
+    "jsonPayload.MESSAGE:\"fastpath edge decide: answered=\"",
+    "jsonPayload.MESSAGE=~\" caps=\\{[^}]*\\\"verdict\\.key_cap\\.unread\\\":[1-9]\"",
+  ])
+}
+
+resource "google_logging_metric" "fastpath_edge_cap_unread" {
+  project     = local.gcp_project_id
+  name        = "fastpath_edge_cap_unread"
+  description = "A fast path node's decide line counted one or more cap checks passed key_cap.unread in its minute: one node-minute with an unread cap check (docs/design/fast-admission-e2-soft-caps.md section 4.3)."
+  filter      = local.fastpath_edge_cap_unread_filter
+
+  metric_descriptor {
+    metric_kind = "DELTA"
+    value_type  = "INT64"
+    unit        = "1"
+  }
+}
+
+resource "google_monitoring_alert_policy" "fastpath_edge_cap_unread" {
+  project      = local.gcp_project_id
+  display_name = "TR Fast path: key_cap.unread sustained"
+  combiner     = "OR"
+  severity     = "ERROR"
+
+  conditions {
+    display_name = "Cap checks passed unread in five or more node-minutes of an hour"
+    condition_threshold {
+      filter = join(" AND ", [
+        "resource.type = \"gce_instance\"",
+        "metric.type = \"logging.googleapis.com/user/${google_logging_metric.fastpath_edge_cap_unread.name}\"",
+      ])
+      comparison      = "COMPARISON_GT"
+      threshold_value = 4
+      duration        = "0s"
+
+      aggregations {
+        alignment_period     = "3600s"
+        per_series_aligner   = "ALIGN_SUM"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  alert_strategy {
+    auto_close = "1800s"
+  }
+
+  documentation {
+    content   = "In the last hour, five or more node-minutes of the fast path's decide path counted a cap check passed `key_cap.unread`: its read of a capped key's `tr_key_limit` rows failed or ran past 300 ms, so the request went to Python. No money is at risk, only coverage. The metric is `logging.googleapis.com/user/fastpath_edge_cap_unread`. What to do: docs/runbooks/fastpath-alerts.md (Capped keys passed unread) in Lore-Hex/quill-router."
     mime_type = "text/markdown"
   }
 

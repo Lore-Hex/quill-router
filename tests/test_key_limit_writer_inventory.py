@@ -385,6 +385,9 @@ KEY_LIMIT_WRITERS: dict[tuple[str, str, str], str] = {
         "a limit-column exception: " + LIMIT_COLUMN_EXCEPTIONS[('scripts/deploy/migrate_typed_counters.sh', '<file>')]
     ),
     ("key_limit.text", "infra/key_usage_alerts.tf", "<file>"): "an alert's documentation text",
+    ("key_limit.text", "infra/fastpath_alerts.tf", "<file>"): (
+        "the key_cap.unread alert's documentation text and comments, naming the rows the edge reads"
+    ),
     # Mutations and DML whose table is computed: none is tr_key_limit.
     ("mutation.unresolved", "src/trusted_router/fastpath_enabler.py", "_apply"): (
         "applies the enabler's own fastpath table mutations (tr_fastpath_workspace)"
