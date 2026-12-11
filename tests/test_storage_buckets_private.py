@@ -44,7 +44,7 @@ def members(binding: str) -> list[str]:
     return [m.strip() for m in listed.split(",") if m.strip()]
 
 
-def test_only_the_two_named_buckets_are_not_closed_to_the_public() -> None:
+def test_only_the_named_buckets_are_not_closed_to_the_public() -> None:
     found: dict[str, str] = {}
     for path in sorted(INFRA.glob("*.tf")):
         for name, body in BUCKET.findall(path.read_text()):
@@ -85,24 +85,53 @@ def test_encrypt_every_prompt_and_the_fonts_are_read_only_by_the_load_balancer_a
         assert members(binding) == [AGENT]
 
 
-def test_token_exchange_is_public_only_while_it_serves_a_custom_error() -> None:
-    # When New York's 404 moves off this bucket, this fails: then remove
-    # allUsers, enforce prevention and drop the bucket from PUBLIC.
+def new_york_404() -> tuple[str, str]:
+    """New York's custom 404: (error service, path), from the URL map."""
     url_map = (INFRA / "control_lb_url_map.tf").read_text()
     assert (
         'exchange_bucket  = "projects/${local.gcp_project_id}/global/backendBuckets/token-exchange-static"'
         in url_map
     )
-    policy = re.search(
-        r'dynamic "default_custom_error_response_policy" \{.*?error_service = (\S+)', url_map, re.S
+    found = re.search(
+        r'dynamic "default_custom_error_response_policy" \{.*?error_service = (\S+)'
+        r'.*?match_response_codes\s*=\s*\["404"\].*?\bpath\s*=\s*"([^"]+)"',
+        url_map,
+        re.S,
     )
-    assert policy and policy.group(1) == "local.exchange_bucket"
+    assert found
+    return found.group(1), found.group(2)
+
+
+def test_token_exchange_is_public_only_while_it_may_serve_a_custom_error() -> None:
+    # The three applies in infra/token_exchange_static.tf. While New York's
+    # 404 comes from this bucket, it must stay publicly readable (Google
+    # takes custom error content only from public buckets). Once the 404
+    # comes from the public app's relay, allUsers may stay until that is
+    # checked live, and then goes with prevention enforced; this file's
+    # PUBLIC set empties in the same change.
+    service, path = new_york_404()
     text = (INFRA / "token_exchange_static.tf").read_text()
     assert "google_storage_bucket_iam_member" not in text
     binding = block(text, "google_storage_bucket_iam_binding", "token_exchange_static_reader")
     assert setting(binding, "bucket") == "google_storage_bucket.token_exchange_static.name"
     assert setting(binding, "role") == '"roles/storage.objectViewer"'
-    assert members(binding) == ['"allUsers"', AGENT, PUBLIC_APP]
+    prevention = setting(
+        block(text, "google_storage_bucket", "token_exchange_static"), "public_access_prevention"
+    )
+    readers = members(binding)
+    if service == "local.exchange_bucket":
+        assert path == "/new-york/404.html"
+        allowed = [(['"allUsers"', AGENT, PUBLIC_APP], '"inherited"')]
+    else:
+        assert path == "/token-exchange/new-york-not-found"
+        allowed = [
+            (['"allUsers"', AGENT, PUBLIC_APP], '"inherited"'),
+            ([AGENT, PUBLIC_APP], '"enforced"'),
+        ]
+    assert (readers, prevention) in allowed
+    assert ("token_exchange_static.tf:token_exchange_static" in PUBLIC) == (
+        prevention != '"enforced"'
+    )
 
 
 def test_token_exchange_caches_like_a_private_origin_and_never_caches_a_404() -> None:
@@ -122,5 +151,10 @@ def test_token_exchange_caches_like_a_private_origin_and_never_caches_a_404() ->
         setting(backend, "max_ttl"),
     ) == ("300", "300", "0")
     assert setting(backend, "negative_caching") == "true"
-    codes = re.findall(r"negative_caching_policy \{\s*code\s*=\s*(\d+)", backend)
-    assert codes and "404" not in codes
+    # With a policy, codes it does not list are never cached. Read each
+    # block whole, whatever order its attributes are in.
+    policies = re.findall(r"negative_caching_policy \{(.*?)\}", backend, re.S)
+    assert policies
+    codes = [setting(policy, "code") for policy in policies]
+    assert len(codes) == len(policies) == len(re.findall(r"\bcode\s*=", backend))
+    assert "404" not in codes

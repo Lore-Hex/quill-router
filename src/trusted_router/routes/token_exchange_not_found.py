@@ -10,11 +10,15 @@ page comes through here and the bucket can be private.
 The page is the one the site publishes, new-york/404.html in the sites'
 bucket (sites/token-exchange/README.md, "Rollback and Content Rules"), read
 with this service's own identity and kept for five minutes, the publisher's
-cache time for its pages. If a read fails, the last good copy is served, and
-before there is one, a plain page; the next read is tried 30 seconds later.
+cache time for its pages. A read gets TIMEOUT_SECONDS in all; while one is
+under way, requests get the last good copy rather than wait. If a read fails,
+the last good copy is served, and before there is one, a plain page; the next
+read is tried 30 seconds later.
 
-The response is never cached (the load balancer adds the 404 status) and sets
-no cookie: it is shown on another site's host.
+It is served on another site's host, so the response is never cached (the
+load balancer adds the 404 status), sets no cookie, is not converted to
+markdown and is not counted as a page view of this site (middleware.py,
+markdown_negotiation.py).
 """
 
 from __future__ import annotations
@@ -81,13 +85,16 @@ class NewYorkNotFound:
     async def body(self) -> bytes:
         if self._clock() < self._next_read:
             return self._body or FALLBACK
+        if self._lock.locked() and self._body is not None:
+            return self._body
         async with self._lock:
             if self._clock() >= self._next_read:
                 try:
-                    async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS) as client:
-                        self._body = await self._read(client)
+                    async with asyncio.timeout(TIMEOUT_SECONDS):
+                        async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS) as client:
+                            self._body = await self._read(client)
                     self._next_read = self._clock() + FRESH_SECONDS
-                except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+                except (TimeoutError, httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
                     logger.warning(
                         "token exchange 404: could not read the published page (%s); serving %s",
                         type(exc).__name__,
