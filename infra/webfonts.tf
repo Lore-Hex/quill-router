@@ -43,8 +43,14 @@ resource "google_compute_backend_bucket" "webfonts" {
   bucket_name          = google_storage_bucket.webfonts.name
   enable_cdn           = true
   edge_security_policy = google_compute_security_policy.webfonts.self_link
+  # A private bucket's content is cached only in FORCE_CACHE_ALL
+  # (cdn/docs/caching), which takes no max TTL; the fonts are immutable, a new
+  # cut gets a new path, so a year, as their own Cache-Control says.
   cdn_policy {
-    cache_mode       = "USE_ORIGIN_HEADERS"
+    cache_mode       = "FORCE_CACHE_ALL"
+    client_ttl       = 31536000
+    default_ttl      = 31536000
+    max_ttl          = 0
     negative_caching = false
   }
 }

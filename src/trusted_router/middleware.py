@@ -153,6 +153,9 @@ COOKIE_FREE_PUBLIC_ANALYTICS_PATHS = frozenset(
         "/status",
         "/status.json",
         "/status/history",
+        # New York Token Exchange's 404, shown on that site's host
+        # (routes/token_exchange_not_found.py): never a cookie.
+        "/token-exchange/new-york-not-found",
     }
 )
 CAMPAIGN_LANDING_PATHS = {

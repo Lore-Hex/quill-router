@@ -1,8 +1,8 @@
 # The public site encrypteveryprompt.org, and letsencrypt.ai which redirects to
 # it: a private bucket behind a CDN backend bucket, on a load balancer of its
-# own. Made by hand on 2026-11-17 and adopted here. The bucket is on its way
-# from public to private, read only by the load balancer like the licensed
-# fonts (webfonts.tf); see the reader binding below.
+# own. Made by hand on 2026-11-17 and adopted here. The bucket was public; it
+# is private now, read only by the load balancer like the licensed fonts
+# (webfonts.tf), whatever its name says.
 #
 # The site is published by its own script, which uploads a release to the
 # bucket and rewrites both URL maps to point at it (paths under
@@ -28,26 +28,20 @@ resource "google_storage_bucket" "encrypt_every_prompt" {
   name                        = "quill-encrypt-every-prompt-public"
   location                    = "US"
   uniform_bucket_level_access = true
-  public_access_prevention    = "inherited"
+  public_access_prevention    = "enforced"
 
   lifecycle {
     prevent_destroy = true
   }
 }
 
-# Every reader of the bucket's objects. Going private takes two applies, so the
-# site never loses its origin: first the load balancer's service agent reads
-# alongside allUsers; once that permission has propagated and the site is
-# checked, a second change removes allUsers here and sets
-# public_access_prevention to "enforced" above. Authoritative for this role,
-# so that second change is an update, not a deletion.
+# Every reader of the bucket's objects: the load balancer's service agent and
+# no one else. It went private in two applies, so the site never lost its
+# origin: first the agent read alongside allUsers, then allUsers went.
 resource "google_storage_bucket_iam_binding" "encrypt_every_prompt_reader" {
-  bucket = google_storage_bucket.encrypt_every_prompt.name
-  role   = "roles/storage.objectViewer"
-  members = [
-    "allUsers",
-    "serviceAccount:service-${local.gcp_project_number}@https-lb.iam.gserviceaccount.com",
-  ]
+  bucket  = google_storage_bucket.encrypt_every_prompt.name
+  role    = "roles/storage.objectViewer"
+  members = ["serviceAccount:service-${local.gcp_project_number}@https-lb.iam.gserviceaccount.com"]
 }
 
 resource "google_compute_backend_bucket" "encrypt_every_prompt" {

@@ -841,6 +841,11 @@ def create_app(
     if surface in {"combined", "public"}:
         register_bedrock_group_buy_public_routes(app, settings)
         register_advisor_mcp_routes(app, settings)
+        from trusted_router.routes.token_exchange_not_found import (
+            register as register_exchange_not_found,
+        )
+
+        app.state.token_exchange_not_found = register_exchange_not_found(app)
     if surface in {"combined", "actions"}:
         register_public_action_routes(app, settings)
     if surface in {"combined", "control"}:
