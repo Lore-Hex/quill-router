@@ -338,6 +338,7 @@ QCP_1044_GCP_ROUTES = frozenset({
     ("deepinfra", "nvidia/nemotron-3.5-transcribe"),
     ("perceptron-inc", "perceptron/perceptron-mk1.5"),
     ("bfl", "black-forest-labs/flux-3-image-klein"),
+    ("bfl", "black-forest-labs/flux-3-image"),
     ("krea", "krea/krea-2-large"),
     ("krea", "krea/krea-2-medium-turbo"),
     ("recraft", "recraft/recraft-v4.1-flash-v2"),

@@ -156,11 +156,37 @@
       "routable": true,
       "input_token_price_per_m": 0,
       "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "FLUX 3 Image",
+      "title": "flux-3-image",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "black-forest-labs/flux-3-image",
+      "upstream_id": "flux-3-image",
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 48000
+      },
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
     }
   ],
   "source": "https://api.bfl.ai/openapi.json",
   "pricing_source": "https://bfl.ai/pricing",
-  "generated_at": "2026-12-11T07:28:33Z",
+  "generated_at": "2026-12-11T08:30:50Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 6
+  "model_count": 7
 }

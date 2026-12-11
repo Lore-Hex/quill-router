@@ -20,6 +20,8 @@ OPENAPI_URL = "https://api.bfl.ai/openapi.json"
 PRICING_URL = "https://docs.bfl.ml/quick_start/pricing"
 CALCULATOR_URL = "https://bfl.ai/pricing"
 KLEIN3 = "black-forest-labs/flux-3-image-klein"
+FLUX3 = "black-forest-labs/flux-3-image"
+GRID_MODELS = {"/models/flux-3-image-klein": KLEIN3, "/models/flux-3-image": FLUX3}
 MANIFEST_PATH = (
     Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/bfl.json"
 )
@@ -30,6 +32,7 @@ MODELS = {
     "FLUX.2 [max]": ("black-forest-labs/flux-2-max", "flux-2-max"),
     "FLUX.2 [flex]": ("black-forest-labs/flux-2-flex", "flux-2-flex"),
     "FLUX 3 Image Klein": (KLEIN3, "flux-3-image-klein"),
+    "FLUX 3 Image": (FLUX3, "flux-3-image"),
 }
 _DISCOVERED_ROWS: dict[str, dict[str, Any]] = {}
 INCLUDE_IN_PRICE_INDEX = False
@@ -50,7 +53,7 @@ def _parse_pricing(html: str) -> dict[str, int]:
         name = cells[0].get_text(" ", strip=True)
         mapped = MODELS.get(name)
         match = re.search(r"\$([0-9]+(?:\.[0-9]+)?)", cells[1].get_text(" ", strip=True))
-        if mapped is not None and mapped[0] != KLEIN3 and match is not None:
+        if mapped is not None and mapped[0] not in GRID_MODELS.values() and match is not None:
             prices[mapped[0]] = _microdollars(match.group(1))
     return prices
 
@@ -61,12 +64,15 @@ def _parse_calculator_pricing(html: str) -> dict[str, int]:
     firstMpPrice is in credits (one cent), not dollars or the subsequent-MP
     rate. Only our existing text-to-image endpoints and 1K price are imported.
     """
-    endpoints = {f"/v1/{upstream}": model for model, upstream in MODELS.values() if model != KLEIN3}
+    endpoints = {f"/v1/{upstream}": model for model, upstream in MODELS.values() if model not in GRID_MODELS.values()}
     prices: dict[str, int] = {}
     decoder = json.JSONDecoder()
     soup = BeautifulSoup(html, "html.parser")
-    # FLUX 3 Klein lists dollars per image by resolution, not cents per MP.
-    for heading in soup.select('h3:has(a[href="/models/flux-3-image-klein"])'):
+    # Each FLUX 3 grid lists dollars per image, not cents per MP.
+    for heading in soup.select("h3:has(a[href])"):
+        model = GRID_MODELS.get(str(heading.select_one("a")["href"]))
+        if not model:
+            continue
         grid = heading.find_next_sibling()
         if grid is None or grid.name != "dl":
             continue
@@ -76,11 +82,11 @@ def _parse_calculator_pricing(html: str) -> dict[str, int]:
             value = label.find_next_sibling()
             match = re.fullmatch(r"\$([0-9]+(?:\.[0-9]+)?)\s*/img", value.get_text(" ", strip=True)) if value and value.name == "dd" else None
             if not match:
-                raise ValueError("BFL calculator has an ambiguous Klein 1K price")
+                raise ValueError("BFL calculator has an ambiguous 1K price")
             micro = Decimal(match.group(1)) * 1_000_000
-            if micro <= 0 or micro != micro.to_integral_value() or prices.get(KLEIN3, int(micro)) != int(micro):
-                raise ValueError("BFL calculator has an invalid or conflicting Klein 1K price")
-            prices[KLEIN3] = int(micro)
+            if micro <= 0 or micro != micro.to_integral_value() or prices.get(model, int(micro)) != int(micro):
+                raise ValueError("BFL calculator has an invalid or conflicting 1K price")
+            prices[model] = int(micro)
     for script in soup.find_all("script"):
         match = re.fullmatch(r"self\.__next_f\.push\((.*)\);?", script.get_text().strip(), re.DOTALL)
         if match is None:
