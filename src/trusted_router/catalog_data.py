@@ -2783,6 +2783,10 @@ E2E_MODEL_ID = "trustedrouter/e2e"
 
 CONFIDENTIAL_MODEL_ID = "trustedrouter/confidential"
 
+# "Verified" is the preferred public name for the e2e pool (2026-12-10);
+# confidential and e2e stay as synonyms.
+VERIFIED_MODEL_ID = "trustedrouter/verified"
+
 TRUSTED_MODEL_ID = "trustedrouter/trusted"
 
 # Upstream privacy floors enforced by routing aliases. Keep this as the single
@@ -3140,6 +3144,7 @@ META_MODEL_IDS = frozenset(
         ZDR_MODEL_ID,
         E2E_MODEL_ID,
         CONFIDENTIAL_MODEL_ID,
+        VERIFIED_MODEL_ID,
         TRUSTED_MODEL_ID,
         MONITOR_MODEL_ID,
         ARCHIMEDES_1_0_MODEL_ID,
@@ -3257,6 +3262,7 @@ CANONICAL_ORCHESTRATION_MODEL_ID: dict[str, str] = {
 # routing policy, not a versioned orchestration preset.
 ROUTING_MODEL_ALIAS_TARGETS: dict[str, str] = {
     CONFIDENTIAL_MODEL_ID: E2E_MODEL_ID,
+    VERIFIED_MODEL_ID: E2E_MODEL_ID,
 }
 
 ORCHESTRATION_LEGACY_ALIAS_MODEL_IDS = frozenset({FUSION_MODEL_ID, FUSION_CODE_MODEL_ID})

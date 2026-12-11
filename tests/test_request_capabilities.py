@@ -536,7 +536,7 @@ def test_static_modality_fallback_does_not_override_explicit_text_only_endpoint(
     assert endpoint_capabilities(model, replace(endpoint, input_modalities=("text",)))["vision"] is False
 
 
-@pytest.mark.parametrize("model_id", ["trustedrouter/auto", "trustedrouter/fast", "trustedrouter/confidential"])
+@pytest.mark.parametrize("model_id", ["trustedrouter/auto", "trustedrouter/fast", "trustedrouter/confidential", "trustedrouter/verified"])
 def test_routing_aliases_omit_unprovable_contract(model_id):
     row = catalog.model_to_openrouter_shape(catalog.MODELS[model_id])
     assert "capabilities" not in row["trustedrouter"]

@@ -1143,9 +1143,10 @@ def test_glm_52_provider_preference_does_not_override_primary_model_order(
     ]
 
 
-def test_confidential_alias_uses_exact_e2e_endpoint_pool() -> None:
+@pytest.mark.parametrize("alias", ["trustedrouter/confidential", "trustedrouter/verified"])
+def test_confidential_alias_uses_exact_e2e_endpoint_pool(alias: str) -> None:
     confidential = chat_route_endpoint_candidates(
-        {"model": "trustedrouter/confidential"},
+        {"model": alias},
         _settings(),
     )
     e2e = chat_route_endpoint_candidates(
