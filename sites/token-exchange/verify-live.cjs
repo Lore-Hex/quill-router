@@ -77,7 +77,7 @@ const site = http.createServer((req,res) => {
         assert.match(await page.locator('[data-live-checked]').textContent(),/^Last checked \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC$/);
         assert.equal(await page.locator('[data-live-prices] .v3-chip.cc').count(),3);
         assert.equal(await page.locator('[data-live-prices] .v3-chip.e2ee').count(),3);
-        assert.equal(await page.locator('[data-live-prices] .privacy-provider').first().textContent(),'Confidential + E2EE');
+        assert.equal(await page.locator('[data-live-prices] .privacy-provider').first().textContent(),'Verified + E2EE');
       }
       assert.match(await page.locator('[data-live-services]').textContent(),/99.69%/);
       assert.match(await page.locator('[data-live-prices]').textContent(),/\$0.07385(?: \/ )?\$0.2532/);

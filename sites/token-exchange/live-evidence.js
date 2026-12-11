@@ -88,11 +88,17 @@
       const col = link('', `https://trustedrouter.com/models/${encodeURI(row.model)}#provider-tinfoil`);
       col.className = 'privacy-column';
       const choice = node('div', undefined, 'privacy-choice');
-      choice.append(node('h3', row.label), node('p', 'Tinfoil'));
+      // v3: the provider has its own column; other pages keep it under the model name.
+      choice.append(node('h3', row.label));
+      if (!v3) choice.append(node('p', 'Tinfoil'));
       if (prices.dataset.priceLayout === 'table') {
         const provider = node('div', v3 ? undefined : 'Confidential + E2EE', 'privacy-provider');
-        if (v3) provider.append(node('span', 'Confidential', 'v3-chip cc'), node('span', ' + ', 'v3-plus'), node('span', 'E2EE', 'v3-chip e2ee'));
-        col.append(choice, provider);
+        if (v3) provider.append(node('span', 'Verified', 'v3-chip cc'), node('span', ' + ', 'v3-plus'), node('span', 'E2EE', 'v3-chip e2ee'));
+        if (v3) {
+          const host = node('div', 'Tinfoil', 'privacy-host');
+          host.dataset.label = 'Provider';
+          col.append(choice, host, provider);
+        } else col.append(choice, provider);
         for (const [label, value] of [['Input / 1M', row.input], ['Output / 1M', row.output]]) {
           const price = node('div', `$${value}`, 'privacy-price');
           price.dataset.label = label;
