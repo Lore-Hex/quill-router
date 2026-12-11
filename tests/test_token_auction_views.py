@@ -2743,6 +2743,8 @@ def _run_traded_round(
 
 
 def test_minute_history_excludes_solo_other_books_and_outside_window(env: ViewsEnv) -> None:
+    from psycopg.types.json import Jsonb
+
     from trusted_router.token_auction import schema_cli
 
     end = datetime(2026, 12, 10, 12, tzinfo=UTC)
@@ -2750,7 +2752,9 @@ def test_minute_history_excludes_solo_other_books_and_outside_window(env: ViewsE
         for grade in ("advanced", "advanced-open"):
             conn.execute("INSERT INTO auction_grades (grade) VALUES (%s)", [grade])
         for grade, age_minutes, price, solo in (
-            ("advanced", 1441, 11, False), ("advanced", 1440, 12, False),
+            ("advanced", 10_000, 9, False), ("advanced", 9000, 11, False),
+            ("advanced", 2000, None, False), ("advanced", 1442, 99, True),
+            ("advanced-open", 1441, 31, False), ("advanced", 1440, 12, False),
             ("advanced", 4, None, False), ("advanced", 2, 6, True),
             ("advanced", 1, 20, False), ("advanced", 0, 15, False),
             ("advanced-open", 1, 1, False),
@@ -2767,10 +2771,21 @@ def test_minute_history_excludes_solo_other_books_and_outside_window(env: ViewsE
                 INSERT INTO auction_events (kind, grade, at, clear_id, detail)
                 SELECT 'round_cleared', %s, %s, clear_id, %s::jsonb FROM c
                 """,
-                [grade, at, price, vol, vol, vol, grade, at, '{"solo":true}' if solo else '{}'],
+                [grade, at, price, vol, vol, vol, grade, at, Jsonb({"volume": vol, **({"solo": True} if solo else {})})],
             )
-    rows = env.views.minute_history("advanced", end=end)
-    assert [(r.price, r.volume, r.index_level) for r in rows] == [(20, 1, 15), (None, 0, 15), (12, 1, 15)]
+    tape = env.views.minute_history("advanced", end=end)
+    assert [(r.price, r.volume, r.index_level) for r in tape.rounds] == [(20, 1, 15), (None, 0, 15), (12, 1, 15)]
+    assert tape.prior_lookup_ready and tape.prior_trade
+    assert (tape.prior_trade.price, tape.prior_trade.cleared_at) == (11, end - timedelta(minutes=9000))
+    quiet = env.views.minute_history("advanced", end=end + timedelta(days=10))
+    assert not quiet.rounds and quiet.prior_trade and quiet.prior_trade.cleared_at == end
+    empty = env.views.minute_history("efficient", end=end)
+    assert empty.prior_lookup_ready and empty.prior_trade is None and not empty.rounds
+    with env.pool.connection() as conn:
+        prior_def = conn.execute("SELECT pg_get_indexdef('auction_events_matched_minute'::regclass)").fetchone()
+        conn.execute("DROP INDEX auction_events_matched_minute")
+    installing = env.views.minute_history("advanced", end=end)
+    assert not installing.prior_lookup_ready and installing.prior_trade is None and installing.rounds == tape.rounds
     with env.pool.connection() as conn:
         definition = conn.execute("SELECT pg_get_indexdef('auction_events_minute_tape'::regclass)").fetchone()
         conn.execute("DROP INDEX auction_events_minute_tape")
@@ -2780,7 +2795,8 @@ def test_minute_history_excludes_solo_other_books_and_outside_window(env: ViewsE
         schema_cli._build_minute_tape_index(SimpleNamespace(book_pool=env.pool))
     with env.pool.connection() as conn:
         assert conn.execute("SELECT pg_get_indexdef('auction_events_minute_tape'::regclass)").fetchone() == definition
-    assert env.views.minute_history("advanced", end=end) == rows
+        assert conn.execute("SELECT pg_get_indexdef('auction_events_matched_minute'::regclass)").fetchone() == prior_def
+    assert env.views.minute_history("advanced", end=end) == tape
 
 
 def test_list_grades_and_latest_rounds_and_list_rounds(env: ViewsEnv) -> None:

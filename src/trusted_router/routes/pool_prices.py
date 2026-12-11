@@ -18,7 +18,9 @@ Book = Literal["advanced", "professional", "efficient", "advanced-open", "profes
 def _snapshot(settings: Settings, book: Book, end: datetime) -> dict[str, Any]:
     from trusted_router import pool_portal
 
-    rows = pool_portal.pool_exchange(settings).views.minute_history(book, end=end)
+    history = pool_portal.pool_exchange(settings).views.minute_history(book, end=end)
+    rows = history.rounds
+    prior = history.prior_trade
     # One slot per completed UTC minute, oldest first. Never fill a missing
     # round with today's index (or with the index of a neighbouring round).
     start = end - timedelta(days=1)
@@ -35,6 +37,9 @@ def _snapshot(settings: Settings, book: Book, end: datetime) -> dict[str, Any]:
         "price_unit": "microdollars_per_billion_weighted_tokens",
         "rounds_recorded": len(rows),
         "latest_round_at": pool_portal.format_iso_utc(rows[0].cleared_at) if rows else None,
+        # During index installation omit the field; null means the lookup ran and found no match.
+        **({"prior_trade": {"at": pool_portal.format_iso_utc(prior.cleared_at), "price": prior.price} if prior else None}
+           if history.prior_lookup_ready else {}),
         "trades": [
             {
                 "at": pool_portal.format_iso_utc(row.cleared_at),
