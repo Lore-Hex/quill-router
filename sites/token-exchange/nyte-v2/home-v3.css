@@ -65,7 +65,7 @@
 .n-ticker-live{flex:none;display:inline-flex;align-items:center;gap:8px;margin:0;color:var(--lime);font:500 13px/1 var(--font-condensed);letter-spacing:.1em;text-transform:uppercase}
 .n-ticker-dot{width:8px;height:8px;border-radius:50%;background:var(--lime)}
 .n-ticker-clip{flex:1;min-width:0;overflow:hidden}
-.n-ticker-track{display:flex;width:max-content;animation:n-tk 60s linear 2s infinite}
+.n-ticker-track{display:flex;width:max-content;animation:n-tk 60s linear infinite}
 .n-ticker:hover .n-ticker-track{animation-play-state:paused}
 .n-ticker-set{display:flex;gap:40px;padding-right:40px;font:500 13px/1.4 var(--font-mono);letter-spacing:.02em;font-feature-settings:"tnum"}
 .n-ticker-name{text-transform:uppercase}
