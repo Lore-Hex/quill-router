@@ -24,7 +24,7 @@ def test_public_market_data_only_and_per_book_cache(monkeypatch):
         assert end.tzinfo == UTC and end.second == end.microsecond == 0
         return [
             TapeRound(book, end - timedelta(minutes=i), index, price, volume, 120, 130)
-            for i, index, price, volume in ((1, 100, None, 0), (2, 100, 125, 3), (3, None, 50, 2))
+            for i, index, price, volume in ((1, 101, None, 0), (2, 100, 125, 3), (3, None, 50, 2), (1440, 80, None, 0))
         ]
 
     monkeypatch.setattr(pool_portal, "pool_exchange", lambda _: SimpleNamespace(views=SimpleNamespace(minute_history=read)))
@@ -33,7 +33,8 @@ def test_public_market_data_only_and_per_book_cache(monkeypatch):
     assert response.status_code == 200
     assert response.headers["access-control-allow-origin"] == "*"
     data = response.json()
-    assert data["rounds_recorded"] == 3 and data["book"] == "advanced"
+    assert data["rounds_recorded"] == 4 and data["book"] == "advanced"
+    assert data["index_by_minute"] == [80] + [None] * 1437 + [100, 101]
     assert data["latest_round_at"] > data["trades"][0]["at"]
     assert [(r["price"], r["index"]) for r in data["trades"]] == [(125, 100), (50, None)]
     assert all(set(row) == {"at", "price", "index"} for row in data["trades"])

@@ -36,7 +36,7 @@
   const readout = document.getElementById('price-readout');
   let chartEnd = 0, hours = 24, redrawWidth = 0;
   function plot() {
-    chart.hidden = !trades.length;
+    chart.hidden = results.hidden;
     if (chart.hidden) return;
     const width = Math.round(svg.getBoundingClientRect().width);
     if (!width) return;
@@ -45,9 +45,8 @@
     svg.setAttribute('viewBox', '0 0 ' + width + ' ' + height);
     svg.replaceChildren();
     const start = chartEnd - hours * 3600000;
-    const points = trades.map(t => ({...t, ms: Math.floor(Date.parse(t.at) / 60000) * 60000}))
-      .filter(t => t.ms >= start).reverse();
-    const high = Math.max(1, ...points.map(t => Math.max(t.price, t.index || 0)));
+    const points = minutes.slice(-hours * 60);
+    const high = Math.max(1, ...points.map(t => Math.max(t.last?.price || 0, t.index || 0)));
     const magnitude = 10 ** Math.floor(Math.log10(high / 3));
     const step = Math.max(1, ([1, 2, 5, 10].find(k => k * magnitude >= high / 3) || 10) * magnitude);
     const top = Math.ceil(high / step) * step;
@@ -66,35 +65,38 @@
       label(minute(at).slice(11) + (i === ticks ? ' UTC' : ''), {x: x(at), y: height - 4,
         'text-anchor': i === 0 ? 'start' : i === ticks ? 'end' : 'middle'});
     }
-    // Only adjacent matched minutes share a segment. A missing benchmark
-    // breaks that series without suppressing a legitimate fixed-price clear.
-    for (const key of ['index', 'price']) {
-      let path = '', markers = '', last = null;
-      for (const t of points) {
-        if (t[key] === null) { last = null; continue; }
-        const pos = x(t.ms).toFixed(2) + ' ' + y(t[key]).toFixed(2);
-        path += (last !== null && t.ms === last + 60000 ? 'L' : 'M') + pos;
-        markers += 'M' + pos + 'h0.01';
-        last = t.ms;
+    // A value covers exactly its minute. Missing index observations split
+    // that line; only the explicitly historical last-clear series carries.
+    function steps(value) {
+      let path = '', previous = null;
+      for (const p of points) {
+        const next = value(p);
+        if (next === previous) continue;
+        const xx = x(p.ms).toFixed(2);
+        if (previous !== null) path += 'H' + xx;
+        if (next !== null) path += (previous === null ? 'M' + xx + ' ' : 'V') + y(next).toFixed(2);
+        previous = next;
       }
-      svg.append(node('path', {class: 'price-series series-' + key, d: path}),
-        node('path', {class: 'price-marks series-' + key, d: markers}));
+      return previous === null ? path : path + 'H' + right;
     }
+    const fills = points.filter(p => p.trade);
+    const dots = fills.map(p => 'M' + x(p.ms).toFixed(2) + ' ' + y(p.trade.price).toFixed(2) + 'h0.01').join('');
+    svg.append(node('path', {class: 'price-series series-index', d: steps(p => p.index)}),
+      node('path', {class: 'price-series series-price', d: steps(p => p.last?.price ?? null)}),
+      node('path', {class: 'price-marks series-price', d: dots}));
     const cursor = node('line', {class: 'price-cursor', y1: 8, y2: bottom});
     svg.append(cursor);
-    let selected = points.length - 1;
-    function inspect(i, gap) {
+    const latest = fills.length ? points.indexOf(fills[fills.length - 1]) : points.length - 1;
+    let selected = latest;
+    function inspect(i) {
       selected = i;
-      const t = points[i];
-      const at = t ? t.ms : gap;
-      cursor.setAttribute('visibility', at !== undefined ? 'visible' : 'hidden');
-      const message = !t ? (gap !== undefined ? minute(gap) + ' UTC · No published clearing price.' : 'No published match in this window.') :
-        minute(t.at) + ' UTC · Pool ' + rate(t.price) + (t.index === null ? ' · No index published' :
-          ' · ' + indexLabel.textContent + ' ' + rate(t.index) + ' · ' + difference(t.price, t.index));
+      const {ms, index, trade, last} = points[i];
+      let message = minute(ms) + ' UTC · ' + (trade ? 'Pool cleared at ' + rate(trade.price) : 'No recorded trade');
+      if (!trade && last) message += ' · Last clear ' + rate(last.price) + ' at ' + minute(last.at) + ' UTC';
+      message += index === null ? ' · No index recorded' : ' · ' + indexLabel.textContent + ' ' + rate(index);
+      if (trade && index !== null) message += ' · ' + difference(trade.price, index);
       readout.textContent = message;
-      if (at !== undefined) {
-        cursor.setAttribute('x1', x(at)); cursor.setAttribute('x2', x(at));
-      }
+      cursor.setAttribute('x1', x(ms)); cursor.setAttribute('x2', x(ms));
       svg.setAttribute('aria-valuenow', Math.max(0, i));
       svg.setAttribute('aria-valuetext', message);
     }
@@ -109,16 +111,9 @@
     };
     svg.onpointermove = svg.onpointerdown = event => {
       const dx = event.clientX - svg.getBoundingClientRect().left;
-      const ms = Math.min(chartEnd - 60000, Math.max(start, start + Math.round((dx - left) / (right - left) * hours * 60) * 60000));
-      let lo = 0, hi = points.length;
-      while (lo < hi) {
-        const mid = (lo + hi) >> 1;
-        if (points[mid].ms < ms) lo = mid + 1; else hi = mid;
-      }
-      const near = lo && (!points[lo] || ms - points[lo - 1].ms <= points[lo].ms - ms) ? lo - 1 : lo;
-      inspect(points[near] && Math.abs(x(points[near].ms) - dx) <= 8 ? near : -1, ms);
+      inspect(Math.max(0, Math.min(points.length - 1, Math.round((dx - left) / (right - left) * points.length))));
     };
-    svg.onpointerleave = () => inspect(points.length - 1);
+    svg.onpointerleave = () => inspect(latest);
     inspect(selected);
   }
   for (const button of chart.querySelectorAll('[data-hours]')) button.addEventListener('click', () => {
@@ -129,7 +124,7 @@
   new ResizeObserver(() => {
     if (!results.hidden && Math.round(svg.getBoundingClientRect().width) !== redrawWidth) plot();
   }).observe(svg);
-  let trades = [], limit = 8, pending, timer;
+  let trades = [], minutes = [], limit = 8, pending, timer;
   function table() {
     const fragment = document.createDocumentFragment();
     for (const t of trades.slice(0, limit)) {
@@ -174,13 +169,24 @@
           data.price_unit !== 'microdollars_per_billion_weighted_tokens' ||
           !Number.isFinite(end) || !Number.isInteger(data.rounds_recorded) ||
           data.rounds_recorded < 0 || data.rounds_recorded > 1440 ||
+          !Array.isArray(data.index_by_minute) || data.index_by_minute.length !== data.window_minutes ||
+          !data.index_by_minute.every(n => n === null || positive(n)) ||
           !Array.isArray(data.trades) || data.trades.length > data.rounds_recorded ||
           !data.trades.every(t => positive(t.price) && (t.index === null || positive(t.index)) &&
             Date.parse(t.at) >= end - 86400000 && Date.parse(t.at) < end)) throw new Error('Invalid tape');
       trades = data.trades;
+      const byMinute = new Map(trades.map(t => [Math.floor(Date.parse(t.at) / 60000) * 60000, t]));
+      let last = null;
+      minutes = data.index_by_minute.map((index, i) => {
+        const ms = end - (data.window_minutes - i) * 60000;
+        const trade = byMinute.get(ms);
+        if (trade) last = trade;
+        return {ms, index, trade, last};
+      });
       const grade = selected.split('-')[0];
       indexLabel.textContent = grade[0].toUpperCase() + grade.slice(1) + ' index';
-      results.hidden = !trades.length;
+      results.hidden = !trades.length && !data.index_by_minute.some(positive);
+      rows.closest('details').hidden = !trades.length;
       const windowEnd = '24 hours ending ' + minute(end) + ' UTC.';
       if (trades.length) {
         const last = trades[0];
