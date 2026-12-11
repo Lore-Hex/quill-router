@@ -12,6 +12,9 @@
 /* Two equal buttons: each column is as wide as the longer label. */
 .v3-hero .btns{display:inline-grid;grid-template-columns:repeat(2,minmax(0,1fr));margin-top:48px}
 .v3-hero .btns .btn{justify-content:center}
+/* Start free is filled lime; the header's orange Start building stays the only orange button. Hover matches the other buttons. */
+.v3-hero .btns .btn-lime{background:var(--lime);color:var(--ink);border-color:var(--ink)}
+.v3-hero .btns .btn-lime:hover{background:var(--ink);color:var(--cream);border-color:var(--ink)}
 
 /* Press quote beside the case study card */
 .v3-social .wrap{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:32px;align-items:stretch}
