@@ -28,7 +28,7 @@
   ],
   "source": "https://api.perceptron.inc/v1/models",
   "pricing_source": "https://docs.perceptron.inc/perceptron-mk1.5/models/perceptron-mk1.5.md",
-  "generated_at": "2026-12-11T21:08:21Z",
+  "generated_at": "2026-12-11T23:13:34Z",
   "price_scale": "microdollars_per_million",
   "model_count": 1
 }
