@@ -175,7 +175,7 @@ def test_the_drain_counts_what_the_reaper_released_after_its_pass(
         _database = None
 
     monkeypatch.setattr(drain, "spanner_settle_outbox", lambda: Outbox())
-    monkeypatch.setattr(drain, "_reconcile_leased", lambda _result: {})
+    monkeypatch.setattr(drain, "_reconcile_leased", lambda _result, **_kwargs: {})
     monkeypatch.setattr(
         type(cast(Any, STORE).target), "reap_expired_reservations_result",
         lambda _self, **_kwargs: ReapPassResult(
@@ -222,7 +222,7 @@ def test_a_logging_failure_does_not_fail_the_pass(monkeypatch: pytest.MonkeyPatc
                 raise OSError("the log pipe is gone")
 
     monkeypatch.setattr(drain, "spanner_settle_outbox", lambda: Outbox())
-    monkeypatch.setattr(drain, "_reconcile_leased", lambda _result: {})
+    monkeypatch.setattr(drain, "_reconcile_leased", lambda _result, **_kwargs: {})
     monkeypatch.setattr(
         type(cast(Any, STORE).target), "reap_expired_reservations_result",
         lambda _self, **_kwargs: ReapPassResult(count=1, refunded=1), raising=False,

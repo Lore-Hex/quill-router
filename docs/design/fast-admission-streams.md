@@ -574,22 +574,48 @@ retry of the same sequence, its usual answer to a 503, closes it.
 
 Python's reaper:
 
-- never books a row with `fastpath_envelope` (the guard on
-  `snapshot_booked`, `storage_gcp_authorize.py:1463`);
-- finalizes a leased row with no `started_at` as today, `refunded`;
-- for a leased row with `started_at`, reads `/v1/disposition`:
-  `reaped_snapshot` with a cost writes today's snapshot records (the
+- never books or decides a row with `fastpath_envelope`: its pass returns
+  such a row as `SettleOutcome.LEASED` before anything could be booked,
+  moves only its expiry five minutes on (`LEASED_RESCAN_SECONDS`), and
+  hands it to the reconcile below;
+- reads `/v1/disposition` for every leased row, with or without
+  `started_at` (until #3329's step 4 it finalized one with no `started_at`
+  `refunded` without asking, which a settle the lease had won then found
+  closed):
+  `reaped_snapshot` with a cost and a snapshot writes today's snapshot records (the
   generation from the row's `delivered_usage` and selected endpoint,
   `finish_reason: reaped_snapshot`, `settled_from: heartbeat`,
   `storage_gcp_authorize.py:1466-1531`) with the lease's cost, through
-  `typed_finalize_leased_result` with nothing booked; `refunded` or
-  `released` finalizes `refunded`; `settled` leaves it to the settle's
+  `typed_finalize_leased_result` with nothing booked; `refunded`,
+  `released`, or a reap at no cost of a row with no snapshot (the
+  auditor's uncharged reap at a hold's end of life) finalizes `refunded`;
+  a charged reap of a row with no snapshot, which no owner makes, is left
+  pending and logged as an error; `settled` leaves it to the settle's
   intent, and alerts when the row has no settle intent (a settle the lease
   booked that Python never recorded); `pending` pushes the expiry out by
-  the grace and alerts once the hold's end of life plus the grace and the
-  drain's overdue allowance have passed. A front door that does not
+  the grace (a write the drain skips when the grace is no longer than the
+  reaper's own five-minute renewal) and alerts once the hold's end of life
+  plus an allowance has passed: 15 minutes for a row with a snapshot (the
+  owner's grace and the auditor's ten-minute drain allowance,
+  `LEASED_REAP_OVERDUE`), 2 h 40 min for a row with none
+  (`LEASED_UNLISTED_REAP_OVERDUE`: an owner that stops without listing
+  such a hold leaves its lease to close only at the lease's expiry plus a
+  hold's longest life and its grace). A front door that does not
   answer, answers an error, or does not serve `/v1/disposition` reads as
-  `pending`, never as `refunded`.
+  `pending`, never as `refunded`. Whatever it writes starts both rows'
+  retention, unless an intent of theirs is unfinished. A row with no
+  heartbeat that it records refunded counts as the reaper's own refunds do,
+  in its line and its alerts, as it did when the reaper refunded such a row
+  itself. It reads the rows in a random order within a budget of its own,
+  and the reaper's transaction moves each leased row's expiry five minutes
+  on, so a row the reconcile does not reach is not first in the next scan,
+  and leased rows cannot fill the scan's limit ahead of other holds.
+
+A terminal that reaches the lease after it refunded or released the hold
+records a refund, since no other intent would, and a settle never records its
+own charge over one. After the auditor's zero reap of a hold with no
+heartbeat, a refund records a refund, and a settle still records its own
+generation at the lease's cost of zero, outcome `settled`, as before.
 
 It never sends a refund for a heartbeated stream: in a draining lease that
 refund could precede the auditor's reap in the drain log and charge
@@ -599,8 +625,9 @@ nothing where today's reaper charges the snapshot.
 
 No heartbeat issued, no settle (the enclave answers 503 and settles
 nothing, §3.2). The owner releases the hold uncharged at its end of life
-plus the grace; Python's reaper finalizes the row `refunded` at 2 h, as for
-a leased non-stream. Both agree with today, which refunds an unstarted
+plus the grace; Python's reaper, finding the row expired at 2 h, reads that
+from the lease (§6.4) and records the row `refunded`, as for a leased
+non-stream. Both agree with today, which refunds an unstarted
 stream. Until then the hold's e sits in the lease, not on the credit row: a
 lease without room answers `busy`, which is Python's path for the pilot and
 a pass for the edge, never a 402 or a 503 to the customer. The

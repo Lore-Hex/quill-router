@@ -5757,6 +5757,7 @@ class SpannerStore(OperationalAnalyticsReads):
         refund_benchmark: ProviderBenchmarkSample | None = None,
         mark_intent: str | None = None,
         outcome: str | None = None,
+        start_retention: bool = False,
     ) -> tuple[TypedFinalizeResult, GatewayAuthorization] | None:
         """The pilot's finalize: the records of a terminal whose money the
         fast path booked (docs/design/fast-admission-pilot.md). ONE commit
@@ -5777,15 +5778,24 @@ class SpannerStore(OperationalAnalyticsReads):
         snapshot (docs/design/fast-admission-streams.md sections 6.3, 6.4):
         with no generation given, the snapshot's own, built from the row at
         the lease's charge, as the reaper builds it; the key books the
-        charge, as the reaper's booking does."""
+        charge, as the reaper's booking does.
+
+        `start_retention` is for a caller with no intent to resolve, the
+        reaper's reconcile: the commit starts both rows' retention, as an
+        intent's resolution does, unless an intent of theirs is pending or
+        dead, whose resolution then does."""
         from trusted_router.storage_gcp_authorize import (
             _log_missing_key_releases,
             _release_key_or_skip_deleted,
         )
         from trusted_router.storage_gcp_batch_dml import execute_batch_dml
-        from trusted_router.storage_gcp_counter_dml import claim_reservation_statement
+        from trusted_router.storage_gcp_counter_dml import (
+            claim_reservation_statement,
+            complete_reservation_retention,
+        )
         from trusted_router.storage_gcp_generation_records import generation_insert_statement
         from trusted_router.storage_gcp_request_records import (
+            complete_gateway_authorization_retention,
             gateway_authorization_settled_statement,
         )
         from trusted_router.storage_gcp_settle_outbox import mark_done_unleased_tx
@@ -5888,6 +5898,14 @@ class SpannerStore(OperationalAnalyticsReads):
                     transaction, pt, authorization_id=authorization_id, intent_kind=mark_intent,
                 ):
                     raise RuntimeError(f"leased finalize found no pending {mark_intent} intent")
+            elif start_retention:
+                # Guarded by the intents as the outbox's own resolution is:
+                # with one outstanding these touch nothing.
+                if authorization.credit_reservation_id:
+                    complete_reservation_retention(
+                        transaction, pt, str(authorization.credit_reservation_id), terminal_at=now,
+                    )
+                complete_gateway_authorization_retention(transaction, pt, authorization_id, terminal_at=now)
 
         run_in_transaction_with_retry(self._database, txn, transaction_tag="tr_settle_leased")
         _log_missing_key_releases({"missing_key_releases": list(missing_key_releases)})

@@ -14,12 +14,19 @@ import dataclasses
 import datetime as dt
 import json
 import logging
+import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
 from trusted_router.services import fastpath_frontdoor as frontdoor
-from trusted_router.storage_models import GatewayAuthorization, Generation
+from trusted_router.storage_gcp_io import spanner_rpc_deadline
+from trusted_router.storage_models import (
+    GatewayAuthorization,
+    Generation,
+    authorization_is_synthetic,
+)
 from trusted_router.types import UsageType
 
 logger = logging.getLogger("trusted_router.fastpath")
@@ -49,9 +56,10 @@ REAPED_SNAPSHOT = "reaped_snapshot"
 class Undecided(Exception):
     """The front door has not decided the terminal: `recorded` (durable in
     the drain log, the lease's order still to decide), `failed`, `invalid`,
-    a settle or a refund that won over the other kind, a closed lease's
-    settle answered to a refund (which has no settle body to record), or no
-    front door. The caller keeps the intent pending and asks again later."""
+    a settle that won over a refund (the settle's own intent records it), a
+    closed lease's settle answered to a refund (which has no settle body to
+    record), or no front door. The caller keeps the intent pending and asks
+    again later."""
 
 
 def has_snapshot(authorization: GatewayAuthorization) -> bool:
@@ -149,9 +157,22 @@ def forward_terminal(
     if terminal.status == frontdoor.WON:
         if terminal.kind == "reap" and snapshot:
             return _reaped(authorization, kind=kind, cost=int(terminal.charge), charge=charge)
+        if terminal.kind in {"refund", "release"} and kind != terminal.kind:
+            # The lease ended the hold uncharged before this terminal: a
+            # refund, or a release, which no intent of Python's would ever
+            # record. So this terminal records it, whichever it is.
+            logger.warning(
+                "fastpath pilot terminal after an uncharged end authorization_id=%s kind=%s won=%s priced=%d",
+                authorization.id,
+                kind,
+                terminal.kind,
+                charge,
+            )
+            return Decision(success=False, charge=0, generation=None)
         if terminal.kind != kind:
-            # Another terminal of this authorization won at the owner; its
-            # own intent writes the records.
+            # A settle won over this refund: its own intent writes the
+            # records. Or a reap of a hold no heartbeat reached the row of,
+            # which no owner makes.
             raise Undecided(f"{kind}: lost to {terminal.kind}")
         booked_success, booked = success, int(terminal.charge)
         if booked != charge:
@@ -166,13 +187,15 @@ def forward_terminal(
         # outcome. A reap of a stream's snapshot has the snapshot's records,
         # whichever terminal asks. A reap of a hold with no heartbeat, the
         # auditor's uncharged reap at its end of life, has no snapshot to
-        # record: it keeps today's handling, a settle writing its own
-        # generation at the lease's cost and a refund left undecided. A
-        # settle's booking needs the settle's body, so only a settle writes
+        # record: a settle writes its own generation at the lease's cost, as
+        # before, and a refund records a refund, which no other intent would.
+        # A settle's booking needs the settle's body, so only a settle writes
         # it.
         if terminal.outcome == REAPED_SNAPSHOT and terminal.cost_known and snapshot:
             return _reaped(authorization, kind=kind, cost=int(terminal.cost), charge=charge)
-        if terminal.outcome in SETTLED_OUTCOMES and terminal.cost_known:
+        if not success and terminal.outcome == REAPED_SNAPSHOT and terminal.cost_known and int(terminal.cost) == 0:
+            booked_success, booked = False, 0
+        elif terminal.outcome in SETTLED_OUTCOMES and terminal.cost_known:
             if not success:
                 raise Undecided(f"{kind}: answered with a booking")
             booked_success, booked = True, int(terminal.cost)
@@ -195,18 +218,31 @@ def forward_terminal(
     return Decision(success=booked_success, charge=booked, generation=recorded)
 
 
-# What reconcile_reaped did with a leased stream's expired row.
+# What reconcile_reaped did with a leased row the reaper found expired. A
+# refund of our own synthetic monitor's counts apart, as the reaper's own do.
 RECONCILED_REAP = "reaped_snapshot"
 RECONCILED_REFUND = "refunded"
+RECONCILED_REFUND_SYNTHETIC = "refunded_synthetic"
 RECONCILED_SETTLED_WITHOUT_INTENT = "settled_without_intent"
 RECONCILED_PENDING = "pending"
 RECONCILED_SKIPPED = "skipped"
+# Not reached within the pass's time, or cut off by it: left unsettled, its
+# expiry five minutes on from the reaper's renewal, so a pass after that finds
+# it again.
+RECONCILED_DEFERRED = "deferred"
 
 # Past the hold's end of life by this much, a disposition still pending is
 # told: the owner releases or reaps every hold by its end of life plus its
 # grace (a minute), and the auditor drains a stopped owner's lease within
 # its overdue allowance (ten minutes).
 LEASED_REAP_OVERDUE = dt.timedelta(minutes=15)
+# A hold no heartbeat reached writes nothing to the settle log, so when its
+# owner stops without listing its holds (a crash, a revocation, a workspace
+# turned off) the auditor closes the draining lease only at the lease's
+# expiry plus a hold's maximum life (2 h 20 min) plus its grace
+# (fastpath/internal/auditor/runtime.go closeAt), up to about 2 h 22 min past
+# the hold's end of life. Such a row is told only past that, and the margin.
+LEASED_UNLISTED_REAP_OVERDUE = dt.timedelta(hours=2, minutes=40)
 
 
 def _end_of_life(authorization: GatewayAuthorization) -> dt.datetime | None:
@@ -228,29 +264,37 @@ def reconcile_reaped(
     now: dt.datetime,
     grace_seconds: int,
     has_intent: Callable[[str], bool] | None = None,
+    push_expiry: bool = True,
 ) -> str:
-    """A leased stream's row the reaper found expired with a heartbeat on it
-    (docs/design/fast-admission-streams.md section 6.4): its hold is the
-    lease's, which reaps it at the snapshot the owner holds, so Python never
-    decides it and never sends a refund for it (in a draining lease a refund
-    could come before the auditor's reap in the drain log and charge
-    nothing). It reads the lease's disposition by the envelope and writes
-    the records the lease decided, booking nothing:
+    """A leased row the reaper found expired (docs/design/fast-admission-
+    streams.md section 6.4): its hold is the lease's, which ends it, so
+    Python never decides it and never sends a refund for it (in a draining lease a refund could come
+    before the auditor's reap in the drain log and charge nothing). It reads
+    the lease's disposition by the envelope and writes the records the lease
+    decided, booking nothing, and starts the rows' retention:
 
-    - reaped_snapshot with its cost: the snapshot's records at that cost;
+    - reaped_snapshot with its cost: the snapshot's records at that cost; or,
+      for a row no heartbeat reached, which has no snapshot to record, a
+      refund when the cost is nothing, and pending when it is not;
     - refunded or released: refunded;
     - settled: a settle the lease booked with no Python intent left to
       write it (the reaper's scan passes over a row with a pending intent),
       told as fastpath.settled_without_intent and left;
     - anything else, a front door that does not answer, answers an error, or
       does not serve the read: pending, never refunded. The row's expiry is
-      pushed out by the grace, so the next pass asks again, and a pending
-      disposition past the hold's end of life plus LEASED_REAP_OVERDUE is
-      told as fastpath.leased_reap_overdue.
+      pushed out by the grace (unless `push_expiry` is false: the reaper's
+      own pass already pushed it), so the next pass asks again, and a
+      pending disposition past the hold's end of life plus its allowance
+      (LEASED_REAP_OVERDUE, or LEASED_UNLISTED_REAP_OVERDUE for a row no
+      heartbeat reached) is told as fastpath.leased_reap_overdue.
     """
     authorization = store.get_gateway_authorization(authorization_id)
     if authorization is None or authorization.settled or authorization.fastpath_envelope is None:
         return RECONCILED_SKIPPED
+
+    def push() -> None:
+        if push_expiry:
+            _push_expiry(store, authorization, now=now, grace_seconds=grace_seconds)
     answer: frontdoor.Disposition | None = None
     if client is not None:
         try:
@@ -258,8 +302,12 @@ def reconcile_reaped(
         except frontdoor.FrontDoorUnavailable as exc:
             logger.warning("fastpath leased reap disposition unanswered authorization_id=%s why=%s", authorization.id, exc)
     if answer is not None and answer.status == frontdoor.SETTLED:
-        if answer.outcome == REAPED_SNAPSHOT and answer.cost_known:
-            store.typed_finalize_leased_result(
+        snapshot = has_snapshot(authorization)
+        uncharged = answer.outcome in REFUNDED_OUTCOMES or (
+            answer.outcome == REAPED_SNAPSHOT and answer.cost_known and int(answer.cost) == 0 and not snapshot
+        )
+        if answer.outcome == REAPED_SNAPSHOT and answer.cost_known and snapshot:
+            finalized = store.typed_finalize_leased_result(
                 authorization.id,
                 success=True,
                 actual_microdollars=int(answer.cost),
@@ -267,27 +315,46 @@ def reconcile_reaped(
                 generation=None,
                 authorization_snapshot=authorization,
                 outcome=REAPED_SNAPSHOT,
+                start_retention=True,
             )
+            if finalized is None:
+                return RECONCILED_SKIPPED
             logger.info(
                 "fastpath leased reap recorded authorization_id=%s cost=%d", authorization.id, int(answer.cost),
             )
             return RECONCILED_REAP
-        if answer.outcome in REFUNDED_OUTCOMES:
-            store.typed_finalize_leased_result(
+        if uncharged:
+            finalized = store.typed_finalize_leased_result(
                 authorization.id,
                 success=False,
                 actual_microdollars=0,
                 selected_usage_type=UsageType.CREDITS,
                 generation=None,
                 authorization_snapshot=authorization,
+                start_retention=True,
             )
-            return RECONCILED_REFUND
+            if finalized is None:
+                return RECONCILED_SKIPPED
+            return RECONCILED_REFUND_SYNTHETIC if authorization_is_synthetic(authorization) else RECONCILED_REFUND
         if answer.outcome == "settled":
+            # The intent first, then the row: the settle's intent is written
+            # before it asks the lease, and resolved in the commit that
+            # writes its records, so an intent gone by the first read is a
+            # commit the second read sees.
             if _intent_pending(has_intent, authorization.id):
                 # The settle's own intent writes its records: a reaper pass
                 # with the outbox guard off scans past it. Asked again later.
                 logger.info("fastpath leased reap settled, its intent pending authorization_id=%s", authorization.id)
-                _push_expiry(store, authorization, now=now, grace_seconds=grace_seconds)
+                push()
+                return RECONCILED_PENDING
+            settled_now = _settled_now(store, authorization.id)
+            if settled_now is True:
+                # The settle's own commit landed while the lease was asked:
+                # its intent is done and its records are written.
+                return RECONCILED_SKIPPED
+            if settled_now is None:
+                # Not known: asked again later, never told.
+                push()
                 return RECONCILED_PENDING
             logger.error(
                 "fastpath.settled_without_intent authorization_id=%s cost=%d cost_known=%s",
@@ -295,13 +362,31 @@ def reconcile_reaped(
                 int(answer.cost),
                 answer.cost_known,
             )
-            _push_expiry(store, authorization, now=now, grace_seconds=grace_seconds)
+            push()
             return RECONCILED_SETTLED_WITHOUT_INTENT
+        if answer.outcome == REAPED_SNAPSHOT and answer.cost_known and not snapshot:
+            # A reap with a charge of a row no heartbeat reached: no owner
+            # reaps such a hold, so no snapshot is here to record it with.
+            logger.error(
+                "fastpath leased reap without a snapshot authorization_id=%s cost=%d",
+                authorization.id,
+                int(answer.cost),
+            )
+        else:
+            # A reap whose cost the answer does not know, or an outcome this
+            # router does not know: asked again later, never refunded.
+            logger.warning(
+                "fastpath leased reap disposition not recordable authorization_id=%s outcome=%s cost_known=%s",
+                authorization.id,
+                answer.outcome,
+                answer.cost_known,
+            )
     if answer is not None and answer.status == frontdoor.INVALID:
         logger.error("fastpath leased reap envelope refused authorization_id=%s", authorization.id)
-    _push_expiry(store, authorization, now=now, grace_seconds=grace_seconds)
+    push()
     end = _end_of_life(authorization)
-    if end is not None and now > end + LEASED_REAP_OVERDUE:
+    allowance = LEASED_REAP_OVERDUE if has_snapshot(authorization) else LEASED_UNLISTED_REAP_OVERDUE
+    if end is not None and now > end + allowance:
         logger.error(
             "fastpath.leased_reap_overdue authorization_id=%s end_of_life=%s status=%s",
             authorization.id,
@@ -309,6 +394,17 @@ def reconcile_reaped(
             answer.status if answer is not None else "unanswered",
         )
     return RECONCILED_PENDING
+
+
+def _settled_now(store: Any, authorization_id: str) -> bool | None:
+    """Whether the authorization is settled now, by a strong read; None when
+    the read fails."""
+    try:
+        current = store.get_gateway_authorization(authorization_id)
+    except Exception:  # noqa: BLE001 - the caller decides what not knowing means
+        logger.warning("fastpath leased reap re-read failed authorization_id=%s", authorization_id)
+        return None
+    return current is not None and bool(current.settled)
 
 
 def _intent_pending(has_intent: Callable[[str], bool] | None, authorization_id: str) -> bool:
@@ -340,17 +436,86 @@ def reconcile_reaped_leases(
     now: dt.datetime,
     grace_seconds: int,
     has_intent: Callable[[str], bool] | None = None,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, int]:
-    """reconcile_reaped for each of a reaper pass's leased streams, one's
-    failure that one's error alone, and the counts by outcome."""
+    """reconcile_each's counts by outcome."""
     counts: dict[str, int] = {}
-    for authorization_id in authorization_ids:
-        try:
-            outcome = reconcile_reaped(
-                client, store, authorization_id, now=now, grace_seconds=grace_seconds, has_intent=has_intent,
-            )
-        except Exception:  # noqa: BLE001 - one row's failure must not end the pass
-            logger.exception("fastpath leased reap reconcile failed authorization_id=%s", authorization_id)
-            outcome = "error"
+    for outcome in reconcile_each(
+        client, store, authorization_ids, now=now, grace_seconds=grace_seconds,
+        has_intent=has_intent, deadline=deadline, clock=clock,
+    ).values():
         counts[outcome] = counts.get(outcome, 0) + 1
     return counts
+
+
+def reconcile_each(
+    client: frontdoor.FrontDoorClient | None,
+    store: Any,
+    authorization_ids: tuple[str, ...] | list[str],
+    *,
+    now: dt.datetime,
+    grace_seconds: int,
+    has_intent: Callable[[str], bool] | None = None,
+    deadline: float | None = None,
+    finish_by: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    push_expiry: bool = True,
+) -> dict[str, str]:
+    """reconcile_reaped for each of a reaper pass's leased rows, in the order
+    given, one's failure that one's error alone: each one's outcome. None is
+    started past `deadline` (of `clock`): those are deferred to the next
+    pass. Every Spanner call of a row, its re-reads included, ends by
+    `finish_by`, and a row cut off by it is deferred too: nothing it did is
+    partial, since each write is one transaction, and the row stays
+    unsettled for a later pass. Its front-door call has its own timeout.
+    `push_expiry` false leaves each row's expiry as the reaper's pass left
+    it, already pushed out (storage_gcp_authorize.LEASED_RESCAN_SECONDS)."""
+    outcomes: dict[str, str] = {}
+    for authorization_id in authorization_ids:
+        if deadline is not None and clock() >= deadline:
+            outcomes[authorization_id] = RECONCILED_DEFERRED
+            continue
+        remaining = None if finish_by is None else finish_by - clock()
+        scope = nullcontext() if remaining is None else spanner_rpc_deadline(time.monotonic() + remaining)
+        try:
+            with scope:
+                outcomes[authorization_id] = _reconcile_one(
+                    client, store, authorization_id, now=now, grace_seconds=grace_seconds, has_intent=has_intent,
+                    spent=lambda: finish_by is not None and clock() >= finish_by, push_expiry=push_expiry,
+                )
+        except Exception:  # noqa: BLE001 - one row's failure must not end the pass
+            # Only entering a scope already spent gets here (its first check
+            # raises DeadlineExceeded): _reconcile_one answers for its own.
+            outcomes[authorization_id] = RECONCILED_DEFERRED
+    return outcomes
+
+
+def _reconcile_one(
+    client: frontdoor.FrontDoorClient | None,
+    store: Any,
+    authorization_id: str,
+    *,
+    now: dt.datetime,
+    grace_seconds: int,
+    has_intent: Callable[[str], bool] | None,
+    spent: Callable[[], bool],
+    push_expiry: bool = True,
+) -> str:
+    """One row's reconcile, whose failure is its outcome, never raised."""
+    try:
+        return reconcile_reaped(
+            client, store, authorization_id, now=now, grace_seconds=grace_seconds, has_intent=has_intent,
+            push_expiry=push_expiry,
+        )
+    except Exception:  # noqa: BLE001 - one row's failure must not end the pass
+        if spent():
+            logger.warning("fastpath leased reap reconcile cut off authorization_id=%s", authorization_id)
+            return RECONCILED_DEFERRED
+        if _settled_now(store, authorization_id) is True:
+            # Another writer's commit won the row (the records commit
+            # refuses a settled one): nothing was written here.
+            logger.info("fastpath leased reap reconcile lost to a settle authorization_id=%s", authorization_id)
+            return RECONCILED_SKIPPED
+        logger.exception("fastpath leased reap reconcile failed authorization_id=%s", authorization_id)
+        return "error"

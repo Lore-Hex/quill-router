@@ -1,4 +1,4 @@
-# Streams on the fast-path lease (docs/design/fast-admission-streams.md,
+# Requests on the fast-path lease (docs/design/fast-admission-streams.md,
 # sections 4.4, 6.4 and 8.3): three lines the control plane writes, each
 # counted by a log-based metric and paged on by a policy, as
 # infra/fastpath_alerts.tf pages on the nodes' journal.
@@ -12,12 +12,15 @@
 #   - heartbeat_divergence: an owner refused a leased heartbeat the
 #     control plane's transaction accepted, or the envelope's seal failed
 #     (services/fastpath_heartbeat.py). Gate P needs none.
-#   - settled_without_intent: the lease booked a settle for a leased stream
-#     whose row the reaper found with no settle intent to write its records
-#     (services/fastpath_settle.py, reconcile_reaped).
-#   - leased_reap_overdue: a leased stream's row whose lease still gives no
-#     disposition past the hold's end of life plus 15 minutes, repeated each
-#     reaper pass until it does (services/fastpath_settle.py).
+#   - settled_without_intent: the lease booked a settle for a leased row,
+#     stream or not, our own monitor's included, that the reaper found with
+#     no settle intent to write its records (services/fastpath_settle.py,
+#     reconcile_reaped).
+#   - leased_reap_overdue: a leased row, stream or not, whose lease still
+#     gives no recordable disposition past the hold's end of life plus its
+#     allowance (15 minutes, or 2 hours 40 minutes for a row no heartbeat
+#     reached), repeated each reaper pass until it does
+#     (services/fastpath_settle.py).
 #
 # What each means and what to do: docs/runbooks/fastpath-alerts.md.
 
