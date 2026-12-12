@@ -669,7 +669,8 @@ test("model picker ranks measured models without inventing tiers", async ({ page
   const top = page.locator(".model-card.top");
   await expect(top).toContainText("Ends first");
   await expect(top.locator(".tier-label")).toHaveText("Unranked");
-  await expect(page.locator("#triangle [data-model-id]")).toHaveCount(0);
+  await expect(page.locator('#triangle [data-class="unknown"]')).toHaveCount(2);
+  await expect(page.locator('#triangle [data-class="tier"], #triangle [data-class="estimated"]')).toHaveCount(0);
   await page.locator("#compareLink").click();
   const rows = page.locator("#routeRows tr");
   await expect(rows).toHaveCount(2);
@@ -712,35 +713,34 @@ test("model picker compares every timed model and only highlights same-route val
     await route.fulfill({ json: payload });
   });
   await page.goto("/static/choose-app.html");
-  const dots = page.locator("#routeMap [data-route-model]");
-  const values = page.locator("#routeMap .is-value");
+  const dots = page.locator("#triangle [data-model-id]");
   const diamonds = page.locator("#triangle [data-value]");
   await expect(page.locator("#compareLink")).toContainText("16 timed models");
   await page.locator("#compareLink").click();
   await expect(dots).toHaveCount(16);
   await expect(page.locator("#routeRows tr")).toHaveCount(16);
-  await expect(values).toHaveCount(14);
-  await expect(diamonds).toHaveCount(5);
-  await expect(diamonds.first()).toHaveAttribute("aria-label", /Value, unranked/);
-  const split = page.locator('[data-route-model="split"]');
-  await expect(split).not.toHaveClass(/is-value/);
-  await expect(page.locator('[data-route-model="byok"]')).not.toHaveClass(/is-value/);
-  await split.click();
-  await expect(page.locator("#routeReadout")).toContainText("Expensive");
-  await expect(page.locator("#routeReadout")).toContainText("~2.0 s TTLT · $1/M");
-  await page.locator('#routeRows button[title="boundary"]').focus();
-  await expect(page.locator('[data-route-model="boundary"]')).toHaveAttribute("aria-pressed", "true");
-  await expect(page.locator("#routeReadout")).toContainText("Value (Credits)");
-  await expect(page.locator("#routeReadout")).toContainText("~10.0 s TTLT · $0.3/M");
+  await expect(diamonds).toHaveCount(14);
+  await expect(diamonds.first()).toHaveAttribute("aria-label", /Unranked/);
+  const split = page.locator('#triangle [data-model-id="split"]');
+  await expect(split).not.toHaveAttribute("data-value");
+  await expect(page.locator('#triangle [data-model-id="byok"]')).not.toHaveAttribute("data-value");
+  await split.locator("circle").last().click();
+  const tooltip = page.locator("#tooltip");
+  await expect(tooltip).toHaveClass(/visible/);
+  await expect(tooltip).toContainText("~2.0 s TTLT (1K) · 650 ms TTFT via Expensive");
+  await expect(tooltip).toContainText("$1/M blended");
+  await page.locator('#routeRows button[title="boundary"]').press("Enter");
+  await expect(page.locator("#routeRows tr.active")).toContainText("boundary");
+  await expect(tooltip).toContainText("~10.0 s TTLT (1K) · 650 ms TTFT via Value");
+  await expect(tooltip).toContainText("$0.3/M blended");
   await page.locator("#privacy").selectOption("2");
   await expect(dots).toHaveCount(15);
   await expect(page.locator("#routeRows")).not.toContainText("limited");
   await expect(page.locator('#triangle [data-model-id="limited"]')).toHaveCount(0);
   await page.getByRole("button", { name: /First token/ }).click();
   await expect(dots).toHaveCount(16);
-  await expect(values).toHaveCount(1);
-  await expect(values).toHaveAttribute("data-route-model", "first-only");
   await expect(diamonds).toHaveCount(1);
+  await expect(diamonds).toHaveAttribute("data-model-id", "first-only");
   await page.locator("#speedSegments").getByRole("button", { name: /Quick/ }).click();
   await expect(dots).toHaveCount(1);
   await expect(page.locator("#routeRows tr")).toHaveCount(1);
@@ -750,8 +750,8 @@ test("model picker spreads real tiers across the triangle and keeps unknown tier
   await page.route("**/choose/catalog.json", async (route) => {
     const payload = await (await route.fetch()).json();
     const base = payload.models[0];
-    payload.models = ["efficient", "professional", "advanced", "frontier", "other"].map((id, i) => ({
-      ...base, id, name: id, quality: i === 4 ? null : { tier: id, score: i + 1 },
+    payload.models = ["efficient", "professional", "advanced", "frontier", "other", "openai/gpt-6.1-sol", "openai/gpt-6.1-sol-finetune"].map((id, i) => ({
+      ...base, id, name: id, quality: i >= 4 ? null : { tier: id, score: i + 1 },
       endpoints: [{
         ...base.endpoints[0], zero_data_retention: i !== 4,
         prompt_price_microdollars_per_million_tokens: 1_000_000,
@@ -762,22 +762,28 @@ test("model picker spreads real tiers across the triangle and keeps unknown tier
     await route.fulfill({ json: payload });
   });
   await page.goto("/static/choose-app.html");
-  const dots = page.locator("#triangle [data-model-id]");
+  const dots = page.locator('#triangle [data-class="tier"]');
   await expect(dots).toHaveCount(4);
+  await expect(page.locator('#triangle [data-class="estimated"]')).toHaveAttribute("aria-label", /gpt-6.1-sol, Advanced \(estimate\)/);
+  await expect(page.locator('#triangle [data-class="unknown"]')).toHaveCount(2);
   const heights = await dots.evaluateAll((nodes) => Object.fromEntries(nodes.map((el) =>
     [el.dataset.modelId, el.transform.baseVal.getItem(0).matrix.f])));
   expect(heights.frontier).toBeLessThan(heights.advanced);
   expect(heights.advanced).toBeLessThan(heights.professional);
   expect(heights.professional).toBeLessThan(heights.efficient);
   expect(heights.efficient - heights.frontier).toBeGreaterThan(400);
-  await expect(page.locator(".model-caption")).toHaveCount(4);
+  await expect(dots.locator(".model-caption")).toHaveCount(4);
   const rows = page.locator("#routeRows tr");
-  await expect(rows).toHaveCount(5);
-  await expect(rows.filter({ hasText: "Unranked" })).toHaveText([/other/]);
+  await expect(rows).toHaveCount(7);
+  await expect(rows.filter({ hasText: "Unranked" })).toHaveCount(2);
   await page.locator("#privacy").selectOption("2");
-  await expect(rows).toHaveCount(4);
-  await expect(rows.filter({ hasText: "Unranked" })).toHaveCount(0);
+  await expect(rows).toHaveCount(6);
+  await expect(rows.filter({ hasText: "Unranked" })).toHaveText([/finetune/]);
   await expect(dots).toHaveCount(4);
+  await page.locator("#qualitySegments").getByRole("button", { name: /Advanced/ }).click();
+  await expect(rows).toHaveCount(2);
+  await expect(page.locator('#triangle [data-class="estimated"]')).toHaveCount(0);
+  await expect(page.locator('#triangle [data-class="unknown"]')).toHaveCount(0);
 });
 
 test("model picker plots full-answer time without collapsing unknowns into low cost", async ({ page }) => {

@@ -87,14 +87,14 @@ Estimate cost and speed before making billable calls.</code></pre>
       which already includes startup time. When a benchmark is missing, credit routes can
       use the same model and provider's most sampled prompt-size band over seven days.
       First token compares median time to first token (TTFT) instead.</p>
-    <p>Height shows the intelligence tier. Within each tier, cheaper models lean left and
-      faster models lean right. Diamonds along the base highlight up to five fast,
-      inexpensive credit routes for models without a tier. They are not intelligence grades.
-      When speed has weight, timed models rank first.
-      The cheapest and fastest providers may differ.</p>
-    <p>The price and speed plot covers all timed models. Each point compares the same
-      provider's time and blended price (25% input, 75% output). It shows the fastest
-      qualifying value route when available, otherwise the fastest eligible route.</p>
+    <p>Height shows the intelligence tier. Outlines indicate approximate classes based
+      on model families and TrustedRouter's own model groups, not benchmark scores.
+      Estimates do not qualify a model for a minimum tier. Models with no estimate
+      sit below the dashed line. Cheaper models lean left and faster models lean right.</p>
+    <p>Diamonds highlight fast, low-cost credit routes. Each point compares time and
+      blended price (25% input, 75% output) from a single provider: the fastest
+      qualifying value route if available, otherwise the fastest eligible route.
+      Recommendations may list a different provider for the lowest price.</p>
     <p>Pick a privacy floor — <strong>Open</strong>, <strong>Zero-retention&nbsp;(ZDR)</strong>, or a
       hardware <strong>Trusted Execution Environment&nbsp;(TEE)</strong> with end-to-end encryption — and the
       board only keeps models with an exact provider route that clears it. The TrustedRouter gateway

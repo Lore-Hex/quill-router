@@ -389,87 +389,22 @@ footer p {
   margin: 4px 0 16px;
 }
 
-.route-axes {
-  color: var(--muted);
-  display: grid;
-  font-size: 11px;
-  gap: 6px 10px;
-  grid-template-columns: auto 1fr;
-  grid-template-rows: 1fr 1fr auto;
-}
-
-.price-axis {
-  writing-mode: vertical-rl;
-  transform: rotate(180deg);
-}
-
-.price-axis:first-child {
-  text-align: right;
-}
-
-.time-axis {
-  display: flex;
-  grid-column: 2;
-  justify-content: space-between;
-}
-
-.route-map {
-  background-image: linear-gradient(to right, var(--border) 1px, transparent 1px),
-    linear-gradient(to top, var(--border) 1px, transparent 1px);
-  background-size: 25% 25%;
-  border: 1px solid var(--border);
-  grid-area: 1 / 2 / 3 / 3;
-  height: 224px;
-  position: relative;
-}
-
-.route-dot {
-  background: var(--open);
-  border: 1px solid var(--surface);
-  border-radius: 50%;
-  cursor: pointer;
-  height: 11px;
-  padding: 0;
-  position: absolute;
-  transform: translate(-50%, -50%);
-  width: 11px;
-}
-
-.value-key,
-.route-dot.is-value {
-  background: var(--value);
-  border-radius: 1px;
-}
-
+.estimated-key,
 .value-key {
   display: inline-block;
   height: 8px;
-  margin-right: 6px;
-  transform: rotate(45deg);
+  margin-right: 5px;
   width: 8px;
 }
 
-.route-dot.is-value {
-  transform: translate(-50%, -50%) rotate(45deg);
+.estimated-key {
+  border: 1.5px solid var(--open);
+  border-radius: 50%;
 }
 
-.route-dot[aria-pressed="true"] {
-  outline: 2px solid var(--focus);
-  outline-offset: 2px;
-  z-index: 1;
-}
-
-.route-readout {
-  font-size: 12px;
-  margin-top: 12px;
-  min-height: 3em;
-  overflow-wrap: anywhere;
-}
-
-.route-readout span {
-  color: var(--muted);
-  display: block;
-  font-variant-numeric: tabular-nums;
+.value-key {
+  background: var(--value);
+  transform: rotate(45deg);
 }
 
 .tooltip {
@@ -1027,8 +962,8 @@ footer a {
     font-size: 31px;
   }
 
-  .route-readout {
-    min-height: 4.5em;
+  .legend {
+    gap: 7px;
   }
 
   .segments {

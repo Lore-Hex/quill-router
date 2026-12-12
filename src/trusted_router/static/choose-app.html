@@ -44,6 +44,7 @@
               <span><i class="tier-dot tier-0"></i>Open</span>
               <span><i class="tier-dot tier-2"></i>ZDR</span>
               <span><i class="tier-dot tier-3"></i>Verified</span>
+              <span><i class="estimated-key"></i>Estimate</span>
               <span><i class="value-key"></i>Value</span>
               <span><i class="preference-dot"></i>Your mix</span>
             </div>
@@ -53,15 +54,8 @@
           <div class="tooltip" id="tooltip" role="tooltip"></div>
           <div class="timing-list" id="timingList" aria-label="Time comparison for top matches"></div>
           <section id="routeComparison" class="route-comparison" aria-labelledby="routeTitle" tabindex="-1" hidden>
-            <h3 id="routeTitle"></h3>
+            <h3 id="routeTitle">Models on the triangle</h3>
             <p id="valueSummary"></p>
-            <div class="route-axes">
-              <span class="price-axis">Higher price</span>
-              <div id="routeMap" class="route-map"></div>
-              <span class="price-axis">Lower price</span>
-              <div class="time-axis"><span>Slower</span><span>Faster</span></div>
-            </div>
-            <div id="routeReadout" class="route-readout" aria-live="polite"></div>
             <div class="route-scroll">
               <table aria-labelledby="routeTitle">
                 <thead><tr><th>Model and provider</th><th>Blended / M</th><th id="routeMetric">TTLT</th></tr></thead>
