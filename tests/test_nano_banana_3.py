@@ -1,4 +1,5 @@
 import json
+from html import escape
 
 import pytest
 
@@ -84,3 +85,30 @@ def test_square_only_tariffs_and_limits(mid, rate, cost):
     for field in ("1120", "Standard", "USD", native, "(images)"):
         with pytest.raises(ValueError):
             gemini._square_image_price(source.replace(field, "bad"), mid)
+
+
+def test_image_tariffs_in_google_pricing_document():
+    def section(native, prompt, image):
+        table = RATE.split("## Pricing")[1].replace("1.50", prompt).replace("30.00", image)
+        return f'## Image {{% id="{native}" %}}\n{table}Images at 1K consume 1120 tokens.\n'
+
+    pro = section("gemini-3-pro-image", "2.00", "120.00")
+    lite = section("gemini-3.1-flash-lite-image", "0.25", "30.00")
+    block = f"<noscript><pre>{escape(pro + lite)}</pre></noscript>"
+    # The landing page serves the Markdoc as HTML-escaped text, alongside JS.
+    shell = f"<!doctype html><html><script>{pro}</script>{block}</html>"
+    for mid, prompt, output in [
+        ("google/gemini-3-pro-image", 2_000_000, 120_000_000),
+        ("google/gemini-3.1-flash-lite-image", 250_000, 30_000_000),
+    ]:
+        tier, = gemini._square_image_price(shell, mid).tiers
+        assert (tier.prompt_micro_per_m, tier.completion_micro_per_m) == (prompt, output)
+        for bad in (
+            shell.replace(block, ""),
+            shell.replace(block, block * 2),
+            shell.replace(block, block.replace("1120", "1119")),
+            shell.replace(block, block.replace("Standard", "Batch")),
+            shell.replace(block, block.replace("</pre>", escape(pro + lite) + "</pre>")),
+        ):
+            with pytest.raises(ValueError):
+                gemini._square_image_price(bad, mid)
