@@ -128,6 +128,22 @@ details[open] summary::after{color:var(--deep-purple)}
 .mbox{border:1.5px solid var(--ink)}
 .fld input,.doc-page input[type=email]{background:#fff;border:1.5px solid var(--ink);color-scheme:light}
 dialog::backdrop{background:rgba(21,19,17,.72);backdrop-filter:none}
+/* Sign-up box: 520 px, never wider than the screen less 16 px each side. */
+.signup-box{width:100%;max-width:552px;padding:16px}
+.signup-box[data-mode="start"] [data-for="key"],.signup-box[data-mode="key"] [data-for="start"]{display:none}
+.signup-box .mbox{padding:40px;color:var(--ink)}
+.signup-box .x{top:16px;right:16px;width:44px;height:44px;border:1.5px solid var(--ink);color:var(--ink);font-size:26px;cursor:pointer}
+.signup-box .x:hover{background:var(--ink);color:var(--cream)}
+.signup-label{margin:0 56px 10px 0;font:500 14px/1.2 var(--font-condensed);letter-spacing:.1em;text-transform:uppercase}
+.signup-box h2{margin:0 0 14px;font-size:40px;line-height:1.05}
+.signup-box .intro{margin:0 0 28px;color:var(--ink);font-size:17px;line-height:1.45;font-weight:450}
+.signup-choices{display:grid;gap:12px;margin-bottom:24px}
+.signup-choice{display:flex;align-items:center;min-height:56px;padding:0 20px;border:1.5px solid var(--ink);background:var(--gray);color:var(--ink);font:500 17px/1.2 var(--font-sans)}
+.signup-choice:hover{background:var(--ink);color:var(--cream)}
+.signup-note,.signup-terms{margin:0 0 12px;font-size:15px;line-height:1.5;color:var(--ink-2)}
+.signup-terms{margin:20px 0 0}
+.signup-terms a{color:var(--ink);text-decoration:underline;text-underline-offset:3px}
+@media(max-width:600px){.signup-box .mbox{padding:20px}.signup-label{margin-bottom:16px}.signup-box h2{font-size:32px}.signup-box .x{top:10px;right:10px}}
 
 /* Footer (kit Footer: Ink) */
 .site-footer{max-width:none;background:var(--ink);color:var(--cream);font-family:var(--font-sans);padding-inline:max(60px,calc((100% - 1160px)/2))}

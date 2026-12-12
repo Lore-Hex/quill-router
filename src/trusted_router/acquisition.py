@@ -54,6 +54,9 @@ _MAX_COOKIE_BYTES = 3_800
 _ANONYMOUS_ID_RE = re.compile(r"^[a-f0-9]{32}$")
 _CLICK_ID_RE = re.compile(r"^[A-Za-z0-9._~-]{1,256}$")
 _RAW_CLICK_ID_FIELDS = ("gclid", "gbraid", "wbraid", "twclid")
+# Sign-in starts the exchange sites link to directly. Only a tagged visit is
+# captured; every other /auth request stays excluded.
+_TAGGED_SIGN_IN_PATHS = frozenset({"/auth/google/login", "/auth/github/login"})
 _GOOGLE_CLICK_ID_FIELDS = ("gclid", "gbraid", "wbraid")
 _CLICK_FINGERPRINT_FIELDS = tuple(f"{name}_fingerprint" for name in _RAW_CLICK_ID_FIELDS)
 _AUTOMATED_USER_AGENT_TOKENS = (
@@ -984,9 +987,10 @@ def _should_capture_request(request: Request) -> bool:
     ):
         return False
     path = request.url.path
-    if path.startswith("/console") and _has_explicit_campaign_touch(request):
-        # The exchange sites hand visitors straight to the console with campaign tags;
-        # keep that touch instead of counting the sign-up as direct.
+    if (path.startswith("/console") or path in _TAGGED_SIGN_IN_PATHS) and _has_explicit_campaign_touch(request):
+        # The exchange sites hand visitors straight to the console or to a
+        # sign-in provider with campaign tags; keep that touch instead of
+        # counting the sign-up as direct.
         return True
     excluded = (
         "/auth",
