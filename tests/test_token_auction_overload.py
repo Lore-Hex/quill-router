@@ -583,8 +583,8 @@ def test_build_overload_pause_email_account_reports_shapes_and_no_overload() -> 
         "HTTP statuses seen: 503.\n\n"
         "Pool has stopped sending work to this offer. "
         "The offer stays off and does not come back on by itself.\n\n"
-        "Once you have fixed the cause, an admin of acme-gpu can turn the offer "
-        f"back on from the offers page of the provider portal:\n{portal_url}"
+        "Once you have fixed the cause, turn the offer back on from the offers "
+        f"page of your provider portal:\n{portal_url}"
     )
     assert zero_msg.html_body == (
         "<p>Pool turned off your offer <code>off-acct</code> for "
@@ -594,8 +594,8 @@ def test_build_overload_pause_email_account_reports_shapes_and_no_overload() -> 
         "HTTP statuses seen: 503.</p>"
         "<p>Pool has stopped sending work to this offer. "
         "The offer stays off and does not come back on by itself.</p>"
-        "<p>Once you have fixed the cause, an admin of acme-gpu can turn the offer "
-        f'back on from the offers page of the provider portal: <a href="{portal_url}">{portal_url}</a>.</p>'
+        "<p>Once you have fixed the cause, turn the offer back on from the offers "
+        f'page of your provider portal: <a href="{portal_url}">{portal_url}</a>.</p>'
     )
     for surface in (zero_msg.subject, zero_msg.text_body, zero_msg.html_body):
         assert "account at the provider refused" not in surface

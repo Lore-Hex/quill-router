@@ -725,8 +725,8 @@ def build_overload_pause_email(
         f"HTTP statuses seen: {status_list}.{account_sentence}\n\n"
         "Pool has stopped sending work to this offer. "
         "The offer stays off and does not come back on by itself.\n\n"
-        f"Once you have fixed the cause, an admin of {offer.provider} can turn the offer "
-        f"back on from the offers page of the provider portal:\n{portal_url}"
+        "Once you have fixed the cause, turn the offer back on from the offers "
+        f"page of your provider portal:\n{portal_url}"
     )
 
     esc_offer_id = html.escape(offer.offer_id, quote=True)
@@ -738,7 +738,6 @@ def build_overload_pause_email(
     esc_status_list = html.escape(status_list, quote=True)
     esc_account_sentence = html.escape(account_sentence, quote=True)
     esc_portal_url = html.escape(portal_url, quote=True)
-    esc_provider = html.escape(offer.provider, quote=True)
 
     html_body = (
         f"<p>Pool turned off your offer <code>{esc_offer_id}</code> for "
@@ -748,8 +747,8 @@ def build_overload_pause_email(
         f"HTTP statuses seen: {esc_status_list}.{esc_account_sentence}</p>"
         "<p>Pool has stopped sending work to this offer. "
         "The offer stays off and does not come back on by itself.</p>"
-        f"<p>Once you have fixed the cause, an admin of {esc_provider} can turn the offer "
-        f'back on from the offers page of the provider portal: <a href="{esc_portal_url}">{esc_portal_url}</a>.</p>'
+        "<p>Once you have fixed the cause, turn the offer back on from the offers "
+        f'page of your provider portal: <a href="{esc_portal_url}">{esc_portal_url}</a>.</p>'
     )
     return EmailMessage(
         to=to,
