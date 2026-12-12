@@ -229,7 +229,7 @@
     "model_id_pattern": "^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._/-]*$",
     "owner_pattern": "^[a-z0-9][a-z0-9._-]*$"
   },
-  "contract_version": "6d75905660374acc52aab7ce0afcc5b9fd00851680b4caf471c851ae0081ebf6",
+  "contract_version": "c7a94edca5ed10a77f97bd4a7762482831fd2c9519e64c213867b5f1049d5079",
   "decision_tables": [
     {
       "max_tokens": 512,
@@ -3831,7 +3831,7 @@
   ],
   "prompts": {
     "pong": "reply exactly PONG",
-    "throughput": "Continue writing the lowercase word benchmark separated by single spaces until the response token limit stops you. Do not count, explain, use punctuation, or stop early."
+    "throughput": "Write a 750-word guide in English to organizing a community library. Write five sections of about 150 words each: choosing books, arranging shelves, lending, volunteer shifts, and events. Give a concrete example in each section. Start directly with the guide. No preamble or word count."
   },
   "rotation_errors": {
     "classification": [
