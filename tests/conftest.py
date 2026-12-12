@@ -172,6 +172,9 @@ def reset_store() -> None:
     from trusted_router.services import refill_followups
 
     refill_followups.FOLLOW_UPS = refill_followups.RefillFollowUps()
+    from trusted_router.services import budget_followups
+
+    budget_followups.BUDGET_FOLLOW_UPS = budget_followups.BudgetFollowUps()
 
 
 @pytest.fixture(autouse=True)
