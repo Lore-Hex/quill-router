@@ -2029,10 +2029,8 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "Is the code open?",
-                "Source-available under BUSL-1.1: anyone can read, build, and verify "
-                "the exact code behind the attestation claims — the hash you compute "
-                "is the hash the enclave reports. Production deployment runs under a "
-                "commercial license from Lore Hex Corp.",
+                "Yes. The control plane and gateway are open source under Apache-2.0. "
+                "You can inspect, modify, and run them in production.",
             ),
             (
                 "How do we start?",
@@ -2099,7 +2097,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "Which OpenRouter alternative can I self-host?",
-                "TrustedRouter offers an Apache-2.0 on-prem gateway that runs inside your network, and publishes the source of its hosted gateway and control plane under BUSL-1.1 for review. LiteLLM's open-source proxy is self-hosted, so you operate and secure it yourself.",
+                "TrustedRouter publishes its gateway and control plane under Apache-2.0. You can run them in your own network. LiteLLM's open-source proxy is self-hosted, so you operate and secure it yourself.",
             ),
             (
                 "Can I keep using the OpenAI SDK?",

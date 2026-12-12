@@ -295,7 +295,7 @@ Unknown: whether the application uses the affected feature</code></pre>
 <p>Well, you can't test a policy. As one of our legal customers put it: "'<em>Trust us, we won't peek</em>' was never an acceptable answer to give a client."</p>
 
 <h2>The new standard for confidential compute</h2>
-<p>On the New York Token Exchange, privacy is part of the spec, as verifiable as price. You price any route side by side, set your own terms (approved suppliers, a privacy floor, fallbacks, spend limits), and verify every prompt. Requests pass through our <a href="https://github.com/Lore-Hex">source-available gateway</a>, which runs inside confidential hardware, keeps no prompt or output logs, and publishes an attestation your systems can check before a single prompt leaves the building.</p>
+<p>On the New York Token Exchange, privacy is part of the spec, as verifiable as price. You price any route side by side, set your own terms (approved suppliers, a privacy floor, fallbacks, spend limits), and verify every prompt. Requests pass through our <a href="https://github.com/Lore-Hex">open-source gateway</a>, which runs inside confidential hardware, keeps no prompt or output logs, and publishes an attestation your systems can check before a single prompt leaves the building.</p>
 <p>Exchange routes require confidential compute at the supplier too, so the prompt stays encrypted until it reaches hardware that has been checked first.</p>
 <p>Nobody gets in. Not an eavesdropper, not our own team, not the cloud operator, not a subpoena, not a swapped software image, not an unverified supplier.</p>
 <p>If no route meets your terms, the request is refused, never quietly rerouted.</p>

@@ -9,19 +9,10 @@
   const attestation = root.querySelector('[data-live-attestation]');
   const caption = root.querySelector('[data-live-caption]');
   // v3 row labels, shared by the loading state and the live render.
-  const LABELS = {build: 'Matches published build', source: 'Source code version', place: 'Data centre'};
+  const LABELS = {build: 'Published build digest', source: 'Published source', place: 'Location'};
   const UNPROVEN = 'Not proven by attestation';
   // Loading placeholders only: the evidence feed's component names (live rows use the feed's own names).
   const SERVICE_NAMES = ['Canonical API', 'US East Regional API', 'Model Inference'];
-  // v3: one 'Last checked' line under both columns (the oldest check shown).
-  const checked = root.parentElement?.querySelector('[data-live-checked]');
-  const setChecked = value => {
-    if (!checked) return;
-    const shown = checked.dataset.at;
-    if (value && (!shown || Date.parse(value) < Date.parse(shown))) checked.dataset.at = value;
-    checked.hidden = !checked.dataset.at;
-    if (checked.dataset.at) checked.textContent = lastCheck(checked.dataset.at);
-  };
   // The brand v3 Confidential page asks for labelled rows and uptime figures; other pages keep the original output.
   const v3 = root.dataset.evidenceStyle === 'v3';
   const statusCaption = caption?.textContent;
@@ -32,6 +23,8 @@
   let receivedAt = 0;
   let refreshTimer;
   let refreshing = false;
+  // The v3 digest shows shortened; a tap shows the full value and survives the minute refresh.
+  let digestOpen = false;
   let renderedKey;
   let settled = false;
   const node = (tag, text, cls) => {
@@ -61,7 +54,6 @@
     services.replaceChildren();
     if (caption) caption.textContent = statusCaption;
     if (priceUnit) priceUnit.hidden = true;
-    if (checked) { delete checked.dataset.at; checked.hidden = true; }
     attestation.replaceChildren();
   };
   const presentable = c => c && typeof c.id === 'string' && typeof c.name === 'string'
@@ -88,12 +80,18 @@
       const col = link('', `https://trustedrouter.com/models/${encodeURI(row.model)}#provider-tinfoil`);
       col.className = 'privacy-column';
       const choice = node('div', undefined, 'privacy-choice');
-      choice.append(node('h3', row.label), node('p', 'Tinfoil'));
+      // v3: the provider has its own column; other pages keep it under the model name.
+      choice.append(node('h3', row.label));
+      if (!v3) choice.append(node('p', 'Tinfoil'));
       if (prices.dataset.priceLayout === 'table') {
         const provider = node('div', v3 ? undefined : 'Confidential + E2EE', 'privacy-provider');
-        if (v3) provider.append(node('span', 'Confidential', 'v3-chip cc'), node('span', ' + ', 'v3-plus'), node('span', 'E2EE', 'v3-chip e2ee'));
-        col.append(choice, provider);
-        for (const [label, value] of [['Input / 1M', row.input], ['Output / 1M', row.output]]) {
+        if (v3) provider.append(node('span', 'Verified', 'v3-chip cc'), node('span', ' + ', 'v3-plus'), node('span', 'E2EE', 'v3-chip e2ee'));
+        if (v3) {
+          const host = node('div', 'Tinfoil', 'privacy-host');
+          host.dataset.label = 'Provider';
+          col.append(choice, host, provider);
+        } else col.append(choice, provider);
+        for (const [label, value] of [[v3 ? 'Input · per 1M' : 'Input / 1M', row.input], [v3 ? 'Output · per 1M' : 'Output / 1M', row.output]]) {
           const price = node('div', `$${value}`, 'privacy-price');
           price.dataset.label = label;
           price.setAttribute('aria-label', `${label}: $${value}`);
@@ -113,7 +111,6 @@
         : `USD / 1M tokens · input / output · ${lastCheck(payload.generated_at)}`;
     }
     if (!prices.childElementCount) prices.append(link('Browse Tinfoil model routes', 'https://trustedrouter.com/models?filter=e2e'));
-    if (checked) { delete checked.dataset.at; checked.hidden = true; }
     services.replaceChildren();
     const components = Array.isArray(payload.components) ? payload.components : [];
     // A landing page is not an incident dashboard. If any source is unhealthy
@@ -124,11 +121,6 @@
       const row = node('div', undefined, 'service-history');
       row.append(node('span', c.name, 'uptime-name'), node('strong', `${c.uptime_24h_percent.toFixed(2)}%`, 'uptime-figure'));
       services.append(row);
-    }
-    if (v3 && showServices) {
-      // One line for the set: the oldest check, so no row looks fresher than it is.
-      const oldest = components.reduce((a, c) => (Date.parse(c.last_checked_at) < Date.parse(a) ? c.last_checked_at : a), components[0].last_checked_at);
-      setChecked(oldest);
     }
     for (const c of !v3 && showServices ? components : []) {
       const row = node('div', undefined, 'service-history');
@@ -168,10 +160,21 @@
         item.append(node('dt', key), dd);
         rows.append(item);
       };
-      row(LABELS.build, node('code', release.image_digest, 'build-digest'));
+      const full = release.image_digest;
+      const short = `${full.slice(0, 15)}…${full.slice(-6)}`;
+      const digest = node('code', digestOpen ? full : short, 'build-digest');
+      const toggle = node('button', undefined, 'digest-toggle');
+      toggle.type = 'button';
+      toggle.setAttribute('aria-expanded', String(digestOpen));
+      toggle.append(digest);
+      toggle.addEventListener('click', () => {
+        digestOpen = !digestOpen;
+        digest.textContent = digestOpen ? full : short;
+        toggle.setAttribute('aria-expanded', String(digestOpen));
+      });
+      row(LABELS.build, toggle);
       if (typeof release.source_commit === 'string') row(LABELS.source, release.source_commit.slice(0, 8));
       row(LABELS.place, UNPROVEN, 'att-unproven');
-      setChecked(check.last_checked_at);
       attestation.append(rows);
       return;
     }
@@ -217,7 +220,6 @@
       return row;
     }));
     if (caption) caption.textContent = caption.dataset.uptimeLabel;
-    if (checked) { checked.textContent = 'Checking now…'; checked.hidden = false; }
   }
   refresh();
   setInterval(render, 1000);

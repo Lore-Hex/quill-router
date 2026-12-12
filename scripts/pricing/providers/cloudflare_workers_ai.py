@@ -42,6 +42,15 @@ MANIFEST_PATH = (
 EXPECTED_MODELS = ["moonshotai/kimi-k2.7-code"]
 CLAIRIC_MODEL = "cloudflare/clairic"
 CLAIRIC_UPSTREAM = "@cf/cloudflare/clairic"
+CLEF2_MODEL = "cloudflare/clef-2"
+CLEF2_UPSTREAM = "@cf/cloudflare/clef-2"
+CLEF2_PROBE = {"state": "The light is on.", "questions": {
+    "on": {"type": "noul", "instructions": "Is the light on?"},
+}}
+_NATIVE_HEADERS = {
+    "cf-aig-gateway-id": "default", "cf-aig-collect-log": "false",
+    "cf-aig-collect-log-payload": "false", "cf-aig-skip-cache": "true",
+}
 CLAIRIC_PROBE = {
     "model": "clairic",
     "state": "Invoice INV-2291: total USD 1080.",
@@ -74,12 +83,7 @@ def _clairic_canary(client: httpx.Client, base_url: str) -> bool:
     try:
         response = client.post(
             base_url + "/ai/run/" + CLAIRIC_UPSTREAM,
-            headers={
-                "cf-aig-gateway-id": "default",
-                "cf-aig-collect-log": "false",
-                "cf-aig-collect-log-payload": "false",
-                "cf-aig-skip-cache": "true",
-            },
+            headers=_NATIVE_HEADERS,
             json=CLAIRIC_PROBE,
         )
         response.raise_for_status()
@@ -99,6 +103,39 @@ def _clairic_canary(client: httpx.Client, base_url: str) -> bool:
         )
     except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
         return False
+
+
+def _clef2_canary(client: httpx.Client, base_url: str) -> bool:
+    try:
+        response = client.post(base_url + "/ai/run/" + CLEF2_UPSTREAM, headers=_NATIVE_HEADERS,
+                               json={"model": "clef-2", **CLEF2_PROBE})
+        response.raise_for_status()
+        payload = response.json()
+        result = payload["result"]
+        usage, answers = result["usage"], result["answers"]
+        answer = answers["on"]
+        return (
+            payload.get("success") is True and not payload.get("errors") and result.get("model") == "clef-2"
+            and set(answers) == {"on"} and answer["type"] == "noul" and type(answer["noul"]) in (float, int)
+            and 0.5 < answer["noul"] <= 1 and type(usage["input_tokens"]) is int and 0 < usage["input_tokens"] <= 65_536
+            and type(usage["output_tokens"]) is int and usage["output_tokens"] == 0
+        )
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def _clef2_row() -> dict[str, Any]:
+    return {
+        "display_name": "Cloudflare Clef 2", "model_type": "decision", "endpoints": ["decide"],
+        "input_modalities": ["text"], "output_modalities": ["decision"],
+        "supported_features": [], "supported_sampling_parameters": [],
+        "documentation": {
+            "description": "Cloudflare-hosted model for typed decisions, not open-ended chat.",
+            "input_format": "POST /v1/decide with text or JSON state and 1-64 boolean, choice or score questions. This route does not accept images.",
+            "output_format": "Typed answers and probabilities. Only reported input tokens are billed.",
+            "example_input": json.dumps({"model": CLEF2_MODEL, **CLEF2_PROBE}),
+        },
+    }
 
 # Kimi K3 was published in the Workers AI dashboard before it appeared in the
 # account model-search feed. Keep this narrow bridge until discovery returns it.
@@ -214,7 +251,7 @@ def _model_price(properties: dict[str, Any], *, input_only: bool = False) -> Mod
                 return None
             completion = amount
     if input_only:
-        # Only the reviewed Clairic adapter has this contract. Omission for an
+        # Only reviewed native task adapters have this contract. Omission for an
         # ordinary chat model is NOT evidence that output is free.
         if completion not in (None, 0) or cached is not None or not prompt:
             return None
@@ -264,6 +301,11 @@ def fetch() -> ProviderPricingResult:
             os.environ.get("TR_CLOUDFLARE_WORKERS_AI_ROUTABLE") == "1"
             and clairic_present and _clairic_canary(client, base_url)
         )
+        clef2_healthy = (
+            os.environ.get("TR_CLOUDFLARE_WORKERS_AI_ROUTABLE") == "1" and isinstance(rows, list)
+            and any(isinstance(r, dict) and r.get("name") == CLEF2_UPSTREAM for r in rows)
+            and _clef2_canary(client, base_url)
+        )
 
     source_rows = payload.get("result") if isinstance(payload, dict) else None
     if not isinstance(source_rows, list):
@@ -300,8 +342,12 @@ def fetch() -> ProviderPricingResult:
             row["context_length"] = context
         if model_id == CLAIRIC_MODEL:
             row.update(_clairic_row())
+        if model_id == CLEF2_MODEL:
+            if native_id != CLEF2_UPSTREAM:
+                continue
+            row.update(_clef2_row())
         discovered[model_id] = row
-        price = _model_price(properties, input_only=model_id == CLAIRIC_MODEL)
+        price = _model_price(properties, input_only=model_id in {CLAIRIC_MODEL, CLEF2_MODEL})
         if price is not None:
             prices[model_id] = price
 
@@ -315,11 +361,10 @@ def fetch() -> ProviderPricingResult:
                 "awaiting-price" if account_enabled else "account-unfunded"
             )
 
-    if account_enabled and CLAIRIC_MODEL in prices:
-        apply_canary_results(
-            discovered, checked_model_ids={CLAIRIC_MODEL},
-            healthy_model_ids={CLAIRIC_MODEL} if clairic_healthy else set(),
-        )
+    for native_model, healthy in ((CLAIRIC_MODEL, clairic_healthy), (CLEF2_MODEL, clef2_healthy)):
+        if account_enabled and native_model in prices:
+            apply_canary_results(discovered, checked_model_ids={native_model},
+                                 healthy_model_ids={native_model} if healthy else set())
 
     for model_id, row in _EARLY_ACCESS_MODELS.items():
         remember_upstream_id(UPSTREAM_ID_MAP, model_id, str(row["upstream_id"]))

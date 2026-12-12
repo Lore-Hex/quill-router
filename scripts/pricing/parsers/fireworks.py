@@ -6,6 +6,7 @@ import re
 from decimal import Decimal
 
 MODEL_LABELS = {
+    "Rune 26B-A4B": "fireworks/rune",
     "Kimi K3.1 Pro Ultra-fast (Preview)": "moonshotai/kimi-k3.1-pro-ultrafast",
     "DeepSeek V4.1 Flash 1017 Flex": "deepseek/deepseek-v4p1-flash-1017-flex",
     "Inkling 2 Small": "thinkingmachines/inkling-2-small",

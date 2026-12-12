@@ -777,6 +777,8 @@ PROVIDERS: dict[str, Provider] = {
         slug="fireworks",
         name="Fireworks AI",
         supports_prepaid=True,
+        supports_embeddings=True,
+        supports_rerank=True,
         provider_policy=(
             "No provider-ZDR claim is tracked here. Fireworks publishes "
             "security, privacy, and zero-retention documentation; enable a "
@@ -2004,7 +2006,7 @@ PROVIDERS: dict[str, Provider] = {
     ),
     "fish-audio": Provider(
         slug="fish-audio", name="Fish Audio", supports_chat=False, supports_prepaid=True, supports_byok=False,
-        provider_policy="Native file transcription. Audio-specific retention commitments have not been verified.",
+        provider_policy="Native transcription and speech synthesis. Audio-specific retention commitments have not been verified.",
         provider_policy_url="https://fish.audio/privacy/",
     ),
     "elevenlabs": Provider(
