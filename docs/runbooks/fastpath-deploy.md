@@ -583,18 +583,32 @@ An owner sends a settle log batch whose Publish call is unanswered after
 three more times, each within the publish deadline, so a call the server
 holds does not hold the lease's key for the whole 5 s (2026-11-16, #2671).
 It never hedges a batch past 64 KiB, and hedges stay within about a tenth
-of calls beyond a burst of ten. The owner's minute line counts it:
+of calls beyond a burst of a hundred. A node runs the burst of a hundred,
+and logs `hedges_withheld_size`, only once it runs a release with that
+change; a release before it has a burst of ten and no such field ("Taking a
+pinned release", and `infra/fastpath.tf` for what is pinned). On 2026-12-11
+one owner node's settle log records waited seconds to be acknowledged while
+the other node's did not. The minute line measures that wait from hand-over,
+queueing and republishing included, not each call. The hedges that node sent
+nearly all won, and nearly every publish failure of the week before came in
+a minute in which a hedge was withheld. Minute totals cannot show the order
+within a minute, but they fit a bank of ten spent early in a stall, leaving
+later held batches with no further copy; the busiest minute asked for about
+ten times what that bank held. The owner's minute line counts it:
 `publish_calls` (batches sent), `publish_hedges`, `hedges_won` (batches a
-hedge acknowledged) and `hedges_withheld` (by size or budget). Hedges well
-past a tenth of `publish_calls`, or `hedges_withheld` climbing, mean the
-settle log is slow throughout, not a few held calls; hedge losers also show
-as `cancelled` in the topic's `send_request_count`.
+hedge acknowledged), `hedges_withheld` (by size or budget, a batch's first
+hedge or a later one) and `hedges_withheld_size` (of those, by size). None
+of these alone says the settle log is slow throughout: hedges
+past a tenth of `publish_calls` can be a short stall spending banked
+hedges, and `hedges_won=0` with hedges sent can be first calls that answered
+before their hedges did. Read them beside `publish_failures`, `ack_max_ms`
+and the topic's `send_request_count` by response code. Hedge losers can
+appear there as `cancelled`; a loser that had already answered or failed
+does not, and the topic does not say which requests were hedges.
 
-Turning it off, fastest first:
+Turning it off:
 
-1. **Any node:** pin the release before #2671 ("Taking a pinned release").
-   This works on every node whatever script it was created with.
-2. **A node created from the script that reads `fastpath-settle-hedge`**
+1. **A node created from the script that reads `fastpath-settle-hedge`**
    (check: `gcloud compute instances describe NODE --zone=ZONE
    --project=quill-cloud-proxy --format='value(metadata.items.startup-script)'
    | grep -c settle-hedge` is not 0): in `infra/fastpath.tf` set
@@ -609,6 +623,11 @@ Turning it off, fastest first:
    change: mark it leaving, wait for its leases and the balancer, stop the
    unit, run `sudo google_metadata_script_runner startup`, and read
    `-settle-hedge 0` back from the running process. A reset is not enough.
+2. **Back to a bank of ten, hedges still on:** pin the release before the
+   bank of a hundred (`ffb606338`, or any later release without it) and take
+   it as "Taking a pinned release" says. Not a release from before #2671:
+   today's nodes pass `-edge-decide-cache-wait`, which those releases do not
+   take, so their unit would not start ("A flag the unit passes").
 
 The script refuses any value but `0` or `1ms` to `9999ms` before writing the
 unit. The attribute is set only with a pinned release that takes
