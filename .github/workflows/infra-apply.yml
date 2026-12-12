@@ -115,12 +115,20 @@ jobs:
       - name: Plan static infrastructure
         run: terraform -chdir=src/infra plan -out=tfplan
 
+      # A release token restricts the apply only from the pushed commit's
+      # title: a squash merge copies every commit's message into the body,
+      # where a token may only be mentioned (infra/tools/release_scope.py).
+      # The message reaches the script through the environment, never the
+      # script text.
+      - name: Read the release scope from the commit title
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: python3 src/infra/tools/release_scope.py >> "$GITHUB_ENV"
+
       - name: Apply reviewed plan
         shell: bash
         env:
-          NYTE_404_ONLY: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[nyte-404-only]') }}
-          WEBFONTS_ONLY: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[webfonts-only]') }}
-          STANDBY_WIF_ONLY: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[standby-wif-only]') }}
           # Read only: the gateway repository's public workflow runs, for the
           # autoscaler guard below.
           GH_TOKEN: ${{ github.token }}
