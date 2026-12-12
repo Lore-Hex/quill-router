@@ -114,17 +114,21 @@ DECISION_CONTRACT_HOLDS = frozenset({
 
 
 def decision_manifest_price_is_valid(row: dict[str, Any]) -> bool:
-    """Input-only decision routes must never inherit chat or cache pricing."""
+    """Only Rune's measured input can include provider-reported cache reads."""
     model_id = row.get("id")
     prompt = row.get("input_token_price_per_m")
     completion = row.get("output_token_price_per_m")
     hold = row.get("decision_contract_hold")
     image_price = row.get("decision_image_input_price_per_m")
+    rune = model_id == "fireworks/rune" and row.get("upstream_id") == "accounts/fireworks/models/rune"
+    cached = row.get("cached_input_token_price_per_m")
     return (
         isinstance(model_id, str)
         and (
             re.fullmatch(r"decisionmodelsio(?:-eu)?/[a-z0-9]+(?:-[a-z0-9]+)*", model_id) is not None
+            or rune
             or (model_id == "cloudflare/clef-flash" and row.get("upstream_id") == "clef-flash")
+            or (model_id == "cloudflare/clef-2" and row.get("upstream_id") == "@cf/cloudflare/clef-2")
             or (model_id == "google/gemini-decision-1" and row.get("upstream_id") == "gemini-decision-1")
             or (model_id == "microsoft/microsoft-decision-1.1" and row.get("upstream_id") == "tr-decision-1-1"
                 and row.get("azure_model_name") == "Microsoft-Decision-1.1" and row.get("azure_model_version") == "1"
@@ -150,7 +154,7 @@ def decision_manifest_price_is_valid(row: dict[str, Any]) -> bool:
         and type(completion) is int
         and completion == 0
         and "price_tiers" not in row
-        and "cached_input_token_price_per_m" not in row
+        and ((type(cached) is int and 0 < cached < prompt) if rune else "cached_input_token_price_per_m" not in row)
     )
 
 

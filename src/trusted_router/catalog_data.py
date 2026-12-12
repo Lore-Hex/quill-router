@@ -777,6 +777,8 @@ PROVIDERS: dict[str, Provider] = {
         slug="fireworks",
         name="Fireworks AI",
         supports_prepaid=True,
+        supports_embeddings=True,
+        supports_rerank=True,
         provider_policy=(
             "No provider-ZDR claim is tracked here. Fireworks publishes "
             "security, privacy, and zero-retention documentation; enable a "

@@ -65,6 +65,7 @@ from trusted_router.provider_contracts import (
     BASETEN_SYSTEMONE_PREFIX,
     COHERE_COMMAND_NATIVE,
     DREX_DECISIONS,
+    FIREWORKS_NATIVE_PROTOCOLS,
     INPUT_ONLY_PROVIDER_MODELS,
     PREPAID_PROVIDER_HOLD_REASONS,
     SYSTEM_ONE_ROUTES,
@@ -1313,6 +1314,11 @@ def _supplemental_provider_models_and_endpoints(
             upstream_id = raw_model.get("upstream_id")
             if not isinstance(upstream_id, str) or not upstream_id:
                 upstream_id = model_id
+            if provider_slug == "fireworks" and (model_id in FIREWORKS_NATIVE_PROTOCOLS or
+                    any(upstream_id == native for native, _ in FIREWORKS_NATIVE_PROTOCOLS.values())):
+                expected = FIREWORKS_NATIVE_PROTOCOLS.get(model_id)
+                if expected is None or expected[0] != upstream_id or raw_model.get("endpoints") != [expected[1]] or raw_model.get("model_type") != {"embeddings": "embedding", "rerank": "rerank", "decide": "decision"}[expected[1]]:
+                    continue
             if feed == "cohere" and (upstream_id not in COHERE_COMMAND_NATIVE
                                      or model_id != "cohere/" + upstream_id
                                      or raw_model.get("endpoints") != ["chat/completions"]
@@ -1349,6 +1355,7 @@ def _supplemental_provider_models_and_endpoints(
             drex = provider_slug == "deepinfra" and model_id in DREX_DECISIONS and model_id == upstream_id
             native_route = (provider_slug, upstream_id)
             system_one = SYSTEM_ONE_ROUTES.get(model_id) == native_route
+            rune = system_one and model_id == "fireworks/rune"
             if (model_id in SYSTEM_ONE_ROUTES or native_route in SYSTEM_ONE_ROUTES.values()) and not (decision and system_one):
                 continue
             if (model_id in DREX_DECISIONS or upstream_id in DREX_DECISIONS) and not (decision and drex):
@@ -1422,7 +1429,7 @@ def _supplemental_provider_models_and_endpoints(
                     continue
             if (embedding or decision) and (
                 prompt_cost <= 0 or completion_cost != 0
-                or "price_tiers" in raw_model or "cached_input_token_price_per_m" in raw_model
+                or "price_tiers" in raw_model or (not rune and "cached_input_token_price_per_m" in raw_model)
             ):
                 continue
             cached_raw = raw_model.get("cached_input_token_price_per_m")
@@ -1486,7 +1493,7 @@ def _supplemental_provider_models_and_endpoints(
                 if not (embedding or decision) and not provider_manifest_price_profile_is_valid(raw_model):
                     continue
                 completion_price = 0
-                tiers = _flat_tier(prompt_price, 0)
+                tiers = _flat_tier(prompt_price, 0, cached_price if rune else None)
             if token_video:
                 prompt_price, cached_price = 0, None
                 tiers = _flat_tier(0, completion_price)
@@ -1600,6 +1607,7 @@ def _supplemental_provider_models_and_endpoints(
                     output_token_price_per_m_by_resolution=resolution_prices,
                 )
             if (provider.supports_byok and model_id not in {"google/gemini-decision-1", NANO_BANANA_3}
+                    and not (provider_slug == "fireworks" and model_id in FIREWORKS_NATIVE_PROTOCOLS)
                     and model_id not in OPENAI_IMAGE_26 and not (drex or system_one)):
                 byok_id = f"{model_id}@{provider_slug}/byok"
                 endpoints[byok_id] = ModelEndpoint(
@@ -1781,6 +1789,10 @@ def _embedding_models() -> dict[str, Model]:
                 continue
             if not isinstance(upstream_id, str) or not upstream_id:
                 continue
+            # Its exact prepaid embedding endpoint is built by supplemental
+            # ingestion. Do not replace the shared model or synthesize BYOK.
+            if provider_slug == "fireworks":
+                continue
             input_cost = _provider_manifest_price_cost(
                 row.get("input_token_price_per_m"),
                 price_scale=price_scale,
@@ -1850,6 +1862,8 @@ def _rerank_models() -> dict[str, Model]:
             if not isinstance(model_id, str) or not model_id:
                 continue
             if not isinstance(upstream_id, str) or not upstream_id:
+                continue
+            if provider_slug == "fireworks" and FIREWORKS_NATIVE_PROTOCOLS.get(model_id) != (upstream_id, "rerank"):
                 continue
             input_cost = _provider_manifest_price_cost(
                 row.get("input_token_price_per_m"),
