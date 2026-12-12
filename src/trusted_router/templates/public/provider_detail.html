@@ -44,7 +44,6 @@
       <thead>
         <tr>
           <th>Model</th>
-          <th>AI IQ</th>
           <th>Context</th>
           <th>Input</th>
           <th>Cached input</th>
@@ -65,13 +64,6 @@
               {% if model.providers_href %}<a href="{{ model.providers_href }}">providers</a>{% endif %}
               {% if model.pricing_href %}<a href="{{ model.pricing_href }}">pricing</a>{% endif %}
             </div>
-            {% endif %}
-          </td>
-          <td>
-            {% if model.ai_iq %}
-            <a class="ai-iq-link" href="{{ model.ai_iq.url }}" rel="nofollow noopener"><strong>IQ {{ model.ai_iq.iq }}</strong><span>#{{ model.ai_iq.rank }}</span></a>
-            {% else %}
-            <span class="muted-copy">—</span>
             {% endif %}
           </td>
           <td>{% if model.transcription %}7 MiB, 10 minutes{% elif model.speech %}{{ model.speech.max_input_characters }} characters{% elif model.media %}—{% else %}{{ model.context_length }}{% endif %}</td>

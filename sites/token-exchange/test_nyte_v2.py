@@ -1,7 +1,7 @@
 """Approved v2 routes, real download contract and source-backed evidence."""
 import unittest
 
-from nyte_v2 import index_panel, render_nyte
+from nyte_v2 import TICKER_SETS, index_panel, index_ticker, render_nyte
 
 
 class NyteV2Tests(unittest.TestCase):
@@ -63,6 +63,42 @@ class NyteV2Tests(unittest.TestCase):
         self.assertEqual(re.sub(r'<[^>]+>', '', lede), full_copy)
         self.assertEqual(re.sub(r'<[^>]+>', '', page).count(full_copy), 1)
         self.assertEqual(lede.count('<span class="d">'), 1)
+
+    def test_home_ticker_uses_published_snapshot(self):
+        import runpy
+        from datetime import date
+        from pathlib import Path
+
+        data = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'src/trusted_router/content/token_index.py'))
+        ticker = index_ticker()
+        day = date.fromisoformat(data["AS_OF_ISO"])
+        # The date is the snapshot's, never the build day.
+        self.assertIn(f'As of <time datetime="{data["AS_OF_ISO"]}">{day:%b} {day.day}</time>', ticker)
+        first = ticker.split('<div class="n-ticker-set">', 1)[1].split('</div>', 1)[0]
+        for code, quote in data['QUOTES'].items():
+            change = quote["change_7d"]
+            # Same figures and signs as /index; a move within +/-0.05 reads "0.0%".
+            label = f'{change:+.1f}%' if abs(change) > 0.05 else '0.0%'
+            self.assertIn(f'<span class="n-ticker-name">{quote["label"]}</span>', first)
+            self.assertIn(f'${quote["value"]:,}', first)
+            self.assertIn(label + (' 7D' if code == 'ALL' else '') + '</span>', first)
+        # One set for screen readers; the copies that keep the loop gap-free are hidden from them.
+        self.assertEqual(ticker.count('class="n-ticker-set"'), TICKER_SETS)
+        self.assertEqual(ticker.count('class="n-ticker-set" aria-hidden="true"'), TICKER_SETS - 1)
+        self.assertIn(f'--sets:{TICKER_SETS}', ticker)
+
+    def test_ticker_is_on_new_york_home_only(self):
+        from nyte_v2 import nyte_markets
+
+        home = render_nyte('home')
+        self.assertEqual(home.count('class="n-ticker"'), 1)
+        self.assertLess(home.index('class="n-ticker"'), home.index('class="hero-home v3-hero"'))
+        self.assertNotIn('{{index_ticker}}', home)
+        for page in ('api', 'buy', 'sup', 'pool'):
+            self.assertNotIn('class="n-ticker"', render_nyte(page))
+        for market in nyte_markets():
+            if market["slug"] != "new-york":
+                self.assertNotIn('class="n-ticker"', render_nyte(market=market))
 
     def test_api_key_links_use_console_route(self):
         page = render_nyte('api')
@@ -150,10 +186,10 @@ class NyteV2Tests(unittest.TestCase):
         page = render_nyte()
         self.assertNotIn('600+', page)
         self.assertNotIn('90+', page)
-        self.assertIn('data-catalog-models', page)
+        # The home page no longer shows model and provider counts, so none can be typed in by hand.
+        self.assertNotIn('data-catalog-models', page)
+        self.assertNotIn('data-catalog-providers', page)
         self.assertNotIn('catalog-source', page)
-        self.assertIn('data-catalog-models>—', page)
-        self.assertIn('data-catalog-providers>—', page)
         self.assertNotIn('Operated by Lore Hex Corp, a Delaware corporation.', page)
         self.assertNotIn('footer-product-links', page)
         for label in ('Media kit', 'Privacy', 'Terms', 'Exchange overview'):
@@ -360,8 +396,10 @@ class NavigationRegistryTests(unittest.TestCase):
             self.assertNotIn('class="tag us"', page)
             self.assertNotIn('New York', page.split('class="market-links"')[0])
             self.assertNotIn('by NYTE', page)
+            # The home page has no teams section, so a city's workload cards are not shown.
             for card in market["workloads"]:
-                self.assertIn(f'<h3>{card["title"]}</h3>', page)
+                self.assertNotIn(f'<h3>{card["title"]}</h3>', page)
+            self.assertNotIn('{{', page)
 
     def test_new_york_pages_link_no_other_market(self):
         from nyte_v2 import PAGES, load_markets, nyte_markets

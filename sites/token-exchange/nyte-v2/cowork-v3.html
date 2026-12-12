@@ -9,13 +9,13 @@
       <div class="cw3-hero-side">
         <p class="lede">Trusted Cowork delivers frontier models for work on local files in an open source harness - with maximum privacy.</p>
         <div class="btns">
-          <a class="btn btn-primary" href="https://github.com/Lore-Hex/confidential-cowork-desktop/releases/download/v0.5.0-alpha.3/Trusted-Cowork-0.5.0-alpha.3-mac-arm64.dmg">Download for Apple silicon</a>
-          <a class="btn btn-secondary" href="https://github.com/Lore-Hex/confidential-cowork-desktop/releases/download/v0.5.0-alpha.3/Trusted-Cowork-0.5.0-alpha.3-mac-x64.dmg">Download for Intel Mac</a>
+          <a class="btn btn-primary" href="https://github.com/Lore-Hex/confidential-cowork-desktop/releases/download/v0.5.0-alpha.4/Trusted-Cowork-0.5.0-alpha.4-mac-arm64.dmg">Download for Apple silicon</a>
+          <a class="btn btn-secondary" href="https://github.com/Lore-Hex/confidential-cowork-desktop/releases/download/v0.5.0-alpha.4/Trusted-Cowork-0.5.0-alpha.4-mac-x64.dmg">Download for Intel Mac</a>
         </div>
       </div>
     </div>
     <figure class="cw-screenshot">
-      <img src="/assets/nyte-v2/photos/cowork-app.png" width="1600" height="761" alt="Trusted Cowork model picker with NYTE Confidential (automatic) selected.">
+      <img src="/assets/nyte-v2/photos/cowork-trusted-picker.png" width="1360" height="234" alt="Trusted Cowork model picker with NYTE Trusted (automatic) selected under NYTE TrustedRouter.">
     </figure>
   </div>
 </section>
@@ -33,8 +33,8 @@
       </li>
       <li>
         <div class="cw3-step-top"><svg viewBox="3.25 0 24 24" aria-hidden="true" focusable="false" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3L20 7.5V16.5L12 21L4 16.5V7.5Z M4 7.5L12 12L20 7.5M12 12V21"/></svg></div>
-        <h3>Pick a model, or keep the default</h3>
-        <p><span class="cw3-mono">nyte/confidential</span> routes to a qualified confidential model. Name one when you need a specific model.</p>
+        <h3>Use NYTE Trusted</h3>
+        <p><span class="cw3-mono">nyte/trusted</span> chooses a verified model automatically, with Tinfoil first.</p>
       </li>
       <li>
         <div class="cw3-step-top"><svg viewBox="3.25 0 24 24" aria-hidden="true" focusable="false"><path d="M4.5 3 L4.5 21"/><path d="M6.5 4 L19.5 4 L16 8 L19.5 12 L6.5 12"/></svg></div>
@@ -55,7 +55,7 @@
     <img class="cw3-art" src="/assets/nyte-v2/illustrations/07-fails-closed.svg" width="480" height="336" alt="A request stops at a closed gate; the provider beyond stays empty">
     <div class="cw-rules" role="group" aria-label="The rule every request follows">
       <dl>
-        <div><dt>Default route</dt><dd>nyte/confidential</dd></div>
+        <div><dt>Only route</dt><dd>nyte/trusted</dd></div>
         <div><dt>Routing</dt><dd>confidential</dd></div>
         <div><dt>Data collection</dt><dd>deny</dd></div>
         <div><dt>No eligible route</dt><dd>fails closed</dd></div>
@@ -73,9 +73,9 @@
     </div>
     <div class="cw3-faq-list">
       <details name="cw-faq" open><summary>Do I need a new account?<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5.5 8.5 L12 15 L18.5 8.5"/></svg></summary><p>No. Sign in with your TrustedRouter account in the browser, or add an API key. Your balance and key limits carry over.</p></details>
-      <details name="cw-faq"><summary>Which models can it use?<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5.5 8.5 L12 15 L18.5 8.5"/></svg></summary><p>The default route, nyte/confidential, or any confidential, tool-capable model in the catalog, chosen by name. Standard routes are blocked and there is no fallback.</p></details>
+      <details name="cw-faq"><summary>Which models can it use?<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5.5 8.5 L12 15 L18.5 8.5"/></svg></summary><p>Trusted Cowork uses only nyte/trusted. It tries Tinfoil first. If Tinfoil is unavailable, it can use PrivateMode only after verification. If neither qualifies, the request stops.</p></details>
       <details name="cw-faq"><summary>What stays on my Mac?<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5.5 8.5 L12 15 L18.5 8.5"/></svg></summary><p>Your conversations and settings. Approved tools run with your user permissions and can reach files and the network. The app is not an OS sandbox.</p></details>
-      <details name="cw-faq"><summary>Is it open source?<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5.5 8.5 L12 15 L18.5 8.5"/></svg></summary><p>Yes. Trusted Cowork is based on OpenCode 2.0.32 and keeps its MIT license. The <a href="https://github.com/Lore-Hex/confidential-cowork-desktop">source, security boundaries and release checks</a> are on GitHub.</p></details>
+      <details name="cw-faq"><summary>Is it open source?<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5.5 8.5 L12 15 L18.5 8.5"/></svg></summary><p>Yes. Trusted Cowork is based on OpenCode and keeps its MIT license. The <a href="https://github.com/Lore-Hex/confidential-cowork-desktop">source, security boundaries and release checks</a> are on GitHub.</p></details>
     </div>
   </div>
 </section>
@@ -89,8 +89,8 @@
     <div class="cw3-download-side">
       <p>macOS 13 or newer, on Apple silicon or Intel.</p>
       <div class="btns">
-        <a class="btn btn-primary" href="https://github.com/Lore-Hex/confidential-cowork-desktop/releases/download/v0.5.0-alpha.3/Trusted-Cowork-0.5.0-alpha.3-mac-arm64.dmg">Download for Apple silicon</a>
-        <a class="btn btn-secondary" href="https://github.com/Lore-Hex/confidential-cowork-desktop/releases/download/v0.5.0-alpha.3/Trusted-Cowork-0.5.0-alpha.3-mac-x64.dmg">Download for Intel Mac</a>
+        <a class="btn btn-primary" href="https://github.com/Lore-Hex/confidential-cowork-desktop/releases/download/v0.5.0-alpha.4/Trusted-Cowork-0.5.0-alpha.4-mac-arm64.dmg">Download for Apple silicon</a>
+        <a class="btn btn-secondary" href="https://github.com/Lore-Hex/confidential-cowork-desktop/releases/download/v0.5.0-alpha.4/Trusted-Cowork-0.5.0-alpha.4-mac-x64.dmg">Download for Intel Mac</a>
       </div>
     </div>
   </div>

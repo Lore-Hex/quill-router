@@ -342,12 +342,12 @@ def test_model_page_sticks_the_table_header_past_ten_providers(
     assert "md-provider-table--sticky" in html
 
 
-def test_model_page_shows_the_ai_iq_score(client: TestClient) -> None:
+def test_model_page_omits_external_iq_score(client: TestClient) -> None:
     html = client.get("/models/openai/gpt-5.5").text
     about = re.search(r'<p class="md-about">.*?</p>', html, re.S)
     assert about
-    assert "It scores 128 on" in about.group(0)
-    assert 'href="https://aiiq.org/models/gpt-5.5/" rel="nofollow noopener"' in about.group(0)
+    assert "It scores 128 on" not in about.group(0)
+    assert "aiiq.org" not in html
 
 
 def test_model_page_provider_details_use_labels_not_headings(client: TestClient) -> None:

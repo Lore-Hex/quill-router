@@ -41,7 +41,6 @@ from trusted_router.acquisition import (
     log_browser_funnel_event,
     log_exchange_site_funnel_event,
 )
-from trusted_router.ai_iq import ai_iq_catalog_payload
 from trusted_router.apps import aggregate_apps
 from trusted_router.benchmark_reports import monthly_benchmark_report
 from trusted_router.benchmark_samples import (
@@ -51,7 +50,6 @@ from trusted_router.benchmark_samples import (
     public_video_benchmark_samples,
 )
 from trusted_router.catalog import (
-    META_MODEL_IDS,
     MODELS,
     PROVIDERS,
     endpoints_for_model,
@@ -1962,17 +1960,6 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             ),
         )
 
-    @app.get("/ai-iq/models.json")
-    def ai_iq_models() -> JSONResponse:
-        payload = ai_iq_catalog_payload(
-            (model_id for model_id in MODELS if model_id not in META_MODEL_IDS),
-            test_mode=settings.environment == "test",
-        )
-        return JSONResponse(
-            payload,
-            headers={"cache-control": "public, max-age=3600, stale-while-revalidate=86400"},
-        )
-
     @public_html_route("/docs")
     def docs_hub() -> str:
         return public_page_html(settings, "docs")
@@ -2089,6 +2076,8 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
 
     @public_html_route("/blog/{slug}")
     def blog_post(slug: str) -> Any:
+        if slug == "trustedrouter-mcp-llm-advisor-ai-iq":
+            return RedirectResponse(url="/blog/trustedrouter-mcp-llm-advisor", status_code=301)
         if slug == "models-we-have-not-verified":
             return RedirectResponse(url="/blog/you-are-a-model-provider", status_code=301)
         if slug == "sign-in-with-trustedrouter-slopnazi":

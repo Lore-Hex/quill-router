@@ -127,7 +127,7 @@ def homepage_context(api_base_url: str) -> dict[str, Any]:
             if model_id not in public_ids or model_id not in MODELS:
                 continue
             if model_id not in views:
-                # The homepage needs no AI-IQ lookup or request analytics.
+                # The homepage needs no request analytics.
                 views[model_id] = _model_view(MODELS[model_id], test_mode=True)
             view = views[model_id]
             if not view["prepaid"]:

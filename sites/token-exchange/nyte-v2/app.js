@@ -69,9 +69,6 @@ nav.querySelector('a[href="/#deck"]')?.addEventListener('click',e=>{if(!dialog)r
 document.querySelectorAll('[data-open="deck"]').forEach(b=>b.addEventListener('click',()=>dialog.showModal()));
 dialog?.querySelector('[data-close]')?.addEventListener('click',()=>dialog.close());
 dialog?.addEventListener('click',e=>{if(e.target===dialog)dialog.close();});
-const video=document.getElementById('filmVid');
-document.getElementById('filmPlay')?.addEventListener('click',()=>{video.controls=true;video.play().catch(()=>{document.getElementById('film').classList.remove('playing');});});
-video?.addEventListener('playing',()=>{document.getElementById('film').classList.add('playing');window.TokenExchangeAnalytics?.track('nyte.video_played');},{once:true});
 })();
 /* The brochure form is TrustedRouter's email-gated download, posted there from this
    domain; the server allows the exchange origins. Without JavaScript the button stays
@@ -233,7 +230,7 @@ document.querySelectorAll('.geo-scroll').forEach(container => {
 });
 
 /* Shared anonymous catalogue transport. Model IDs come from NYTE's CORS-enabled API;
-   the homepage count and provider catalogue retain their existing public origin. */
+   the provider catalogue keeps its existing public origin. */
 window.NYTECatalog = {
   async read(endpoint) {
     const origin = endpoint === 'models' ? 'https://api.nytokenexchange.com' : 'https://trustedrouter.com';
@@ -248,53 +245,6 @@ window.NYTECatalog = {
     } finally { clearTimeout(timeout); }
   },
 };
-
-/* Read the public catalogue at runtime; never substitute a build-time snapshot. */
-(() => {
-  'use strict';
-  const models = document.querySelector('[data-catalog-models]');
-  const providers = document.querySelector('[data-catalog-providers]');
-  if (!models || !providers) return;
-  const interval = 60000;
-  const count = value => Number.isSafeInteger(value) && value >= 0;
-  const clear = element => { element.textContent = '—'; };
-  const read = async (endpoint, element, select) => {
-    try {
-      const value = select(await window.NYTECatalog.read(endpoint));
-      if (!count(value)) throw new Error('Invalid catalogue count');
-      element.textContent = value.toLocaleString('en-US');
-    } catch {
-      clear(element);
-    }
-  };
-  let busy = false;
-  let expires = 0;
-  const refresh = async () => {
-    if (busy) return;
-    busy = true;
-    await Promise.all([
-      read('models/count', models, payload => payload?.data?.count),
-      read('providers', providers, payload => {
-        if (!Array.isArray(payload?.data) || payload.data.some(provider =>
-          !provider || typeof provider.id !== 'string' ||
-          !['active', 'blocked'].includes(provider.routing_status))) return NaN;
-        return new Set(payload.data.filter(provider => provider.routing_status === 'active')
-          .map(provider => provider.id)).size;
-      }),
-    ]);
-    expires = Date.now() + interval;
-    busy = false;
-  };
-  const expire = () => {
-    if (Date.now() >= expires) { clear(models); clear(providers); }
-  };
-  setInterval(() => { expire(); if (!document.hidden) void refresh(); }, interval);
-  document.addEventListener('visibilitychange', () => {
-    expire();
-    if (!document.hidden) void refresh();
-  });
-  void refresh();
-})();
 
 /* Keep the mobile Cowork hero steady when browser chrome changes viewport height.
    Width changes still refresh its size for rotation and responsive previews. */

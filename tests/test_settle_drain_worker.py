@@ -294,6 +294,9 @@ def test_existing_surfaces_match_main_inventory(surface, enabled):
     delta = json.loads((Path(__file__).parent / "fixtures/retired_creator_route_delta.json").read_text())
     assert delta["base_revision"] == "43f8cf6e73c999bc2140147e854f2ff96b2f124b"
     app = create_app(inventory_settings(surface, enabled), configure_store_arg=False, init_observability=False)
+    # The public feed is retired; compare the actual routes without substituting a stub.
+    assert frozen["removed_public_routes"] == ["/ai-iq/models.json"]
+    assert all(path not in frozen["removed_public_routes"] for path, _ in effective_routes(app))
     assert inventory(app, delta["surfaces"][surface],
                      evidence_surface=surface,
                      rerank_catalog=surface in {"combined", "public", "observer"},

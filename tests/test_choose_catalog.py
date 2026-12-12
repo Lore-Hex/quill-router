@@ -19,8 +19,10 @@ from trusted_router.catalog import (
     MODELS,
     PRIVACY_TIER_CONFIDENTIAL,
     PRIVACY_TIER_ZERO_RETENTION,
+    PROFESSIONAL_MODEL_ID,
     ROUTING_MODEL_MIN_PRIVACY_TIERS,
     SYNTH_MODEL_ID,
+    TIER_MODEL_ORDERS,
     VERIFIED_MODEL_ID,
     ZDR_MODEL_ID,
     endpoint_privacy_tier,
@@ -58,13 +60,16 @@ def test_choose_catalog_is_compact_endpoint_scoped_and_cached(client: TestClient
     assert payload["catalog_provider_count"] > 0
     assert payload["catalog_route_count"] > payload["catalog_model_count"]
     for model in payload["models"]:
-        assert model["quality"]["score"] > 0
-        task_speed = model["quality"]["task_speed"]
-        if task_speed is not None:
-            assert task_speed["source"] == "AI IQ"
-            assert task_speed["url"] == "https://aiiq.org/speed/"
-            assert task_speed["task_output_tokens"] == 1_000
-            assert task_speed["completion_time_seconds"] > task_speed["response_time_seconds"]
+        quality = model["quality"]
+        if quality is None:
+            assert any(
+                data.get("p50_ttft_ms") or data.get("estimated_ttlt_ms")
+                for e in model["endpoints"] if (data := e["performance"])
+            )
+        else:
+            assert set(quality) == {"score", "tier"}
+            assert 1 <= quality["score"] <= 4
+            assert model["id"] in TIER_MODEL_ORDERS["trustedrouter/" + quality["tier"]]
         assert model["endpoints"]
         for endpoint in model["endpoints"]:
             assert isinstance(endpoint["prompt_price_microdollars_per_million_tokens"], int)
@@ -97,6 +102,7 @@ def test_choose_catalog_never_inherits_privacy_from_another_provider(
     # DeepSeek V4 Pro on a standard gmi route and a zero-retention route, as
     # fixtures: which hosts serve it today is provider state.
     model_id = "deepseek/deepseek-v4-pro"
+    monkeypatch.setitem(TIER_MODEL_ORDERS, PROFESSIONAL_MODEL_ID, (model_id,))
     drop_routes(monkeypatch, model_id)
     standard = serve_on_fixture_route(monkeypatch, model_id, "gmi", author="deepseek")
     zdr = serve_on_fixture_route(monkeypatch, model_id, "together", author="deepseek")
@@ -170,12 +176,12 @@ def test_choose_orchestration_pricing_is_component_usage_not_free(client: TestCl
     assert "Every inner inference call is billable" in advisor["description"]
 
 
-def test_choose_catalog_omits_unscored_and_zero_score_models() -> None:
+def test_choose_catalog_omits_unmeasured_models_outside_tiers(monkeypatch: pytest.MonkeyPatch) -> None:
     model = MODELS["openai/gpt-5.5"]
+    for key in TIER_MODEL_ORDERS:
+        monkeypatch.setitem(TIER_MODEL_ORDERS, key, ())
     payload = build_choose_catalog_payload(
         catalog_models=[model],
-        quality_models={model.id: {"rank": 1}},
-        quality_updated_at="2026-07-18T00:00:00Z",
         measured={"models": [], "generated_at": "2026-07-18T00:00:00Z"},
     )
 
@@ -185,33 +191,44 @@ def test_choose_catalog_omits_unscored_and_zero_score_models() -> None:
     assert payload["models"] == []
 
 
-def test_choose_catalog_uses_ai_iq_full_task_completion_time() -> None:
+def test_choose_catalog_uses_first_party_task_time_per_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     model = MODELS["openai/gpt-5.5"]
-    payload = build_choose_catalog_payload(
-        catalog_models=[model],
-        quality_models={
-            model.id: {
-                "iq": 120,
-                "url": "https://aiiq.org/models/gpt-5.5/",
-                "speed": {
-                    "response_time_seconds": 10.0,
-                    "median_tokens_per_second": 100.0,
-                },
-            }
-        },
-        quality_updated_at="2026-08-26T00:00:00Z",
-        measured={"models": [], "generated_at": "2026-08-26T00:00:00Z"},
-    )
-
-    task_speed = payload["models"][0]["quality"]["task_speed"]
-    assert task_speed == {
-        "response_time_seconds": 10.0,
-        "median_tokens_per_second": 100.0,
-        "task_output_tokens": 1_000,
-        "completion_time_seconds": 20.0,
-        "source": "AI IQ",
-        "url": "https://aiiq.org/speed/",
+    monkeypatch.setitem(TIER_MODEL_ORDERS, PROFESSIONAL_MODEL_ID, (model.id,))
+    drop_routes(monkeypatch, model.id)
+    for provider in ("gmi", "together"):
+        serve_on_fixture_route(monkeypatch, model.id, provider, author="openai")
+    measured = {
+        "model": model.id,
+        "provider": "gmi",
+        "p50_ttft_ms": 250,
+        "ttft_sample_count": 4,
+        "p50_tokens_per_second": 100,
+        "throughput_sample_count": 2,
     }
+    payload = build_choose_catalog_payload(catalog_models=[model], measured={"models": [measured]})
+    row = payload["models"][0]
+    assert row["quality"] == {"tier": "professional", "score": 2}
+    metrics = {e["provider"]: e["performance"] for e in row["endpoints"]}
+    assert metrics["gmi"]["p50_ttft_ms"] == 250
+    # Effective tokens/sec already includes startup. Don't add TTFT a second time.
+    assert metrics["gmi"]["estimated_ttlt_ms"] == 10_000
+    assert metrics["together"] is None
+
+    for key in TIER_MODEL_ORDERS:
+        monkeypatch.setitem(TIER_MODEL_ORDERS, key, ())
+    unranked = build_choose_catalog_payload(catalog_models=[model], measured={"models": [measured]})
+    assert unranked["models"][0]["quality"] is None
+    assert unranked["models"][0]["endpoints"] == row["endpoints"]
+
+
+@pytest.mark.parametrize("speed,count", [(0, 3), (None, 5), (-1, 4), (120, 1), (float("nan"), 3)])
+def test_missing_or_thin_speed_measurements_are_not_estimates(speed: float | None, count: int) -> None:
+    from trusted_router.choose_catalog import _latency_metrics
+
+    metrics = _latency_metrics({"p50_tokens_per_second": speed, "throughput_sample_count": count})
+    assert metrics == {"p50_ttft_ms": None, "estimated_ttlt_ms": None}
 
 
 def test_choose_page_and_client_do_not_repeat_old_false_claims(client: TestClient) -> None:
@@ -225,8 +242,11 @@ def test_choose_page_and_client_do_not_repeat_old_false_claims(client: TestClien
     assert "tps≈" not in combined
     assert "measured throughput" not in combined
     assert "p50_tokens_per_second" not in script
-    assert "AI IQ TASK SPEED" in script
-    assert "completion_time_seconds" in script
+    assert "aiiq.org" not in combined
+    assert "ai iq" not in combined
+    assert "p50_ttft_ms" in script
+    assert "estimated_ttlt_ms" in script
+    assert "time to last token" in page
     assert 'const catalog_url = "/choose/catalog.json"' in combined
     assert "/v1/models" not in script
     assert "/ai-iq/models.json" not in script

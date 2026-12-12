@@ -370,7 +370,6 @@ textarea {
 
 .marketing-card.featured,
 
-.ai-iq-callout,
 
 .marketing-hero {
   background: var(--surface-card);
@@ -910,9 +909,7 @@ pre {
   gap: 6px;
 }
 
-.section-tabs a,
-.ai-iq-link,
-.ai-iq-callout a {
+.section-tabs a {
   border-radius: var(--r-control);
   background: transparent;
 }
@@ -2196,10 +2193,6 @@ body.auth.auth-shell {
 
 .model-provider-more {
   color: var(--text-muted);
-}
-
-.model-iq-pill {
-  color: var(--gold);
 }
 
 .model-route-details {

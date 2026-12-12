@@ -460,8 +460,8 @@ def test_choose_app_static_asset_is_served(client: TestClient) -> None:
     assert "Choose with route-level facts." in response.text
     assert "Upstream privacy floor" in response.text
     assert 'id="providerCount"' in response.text
-    assert "/static/choose-app.css?v=2" in response.text
-    assert "/static/choose-app.js?v=8" in response.text
+    assert "/static/choose-app.css?v=3" in response.text
+    assert "/static/choose-app.js?v=9" in response.text
     assert "fonts.googleapis.com" not in response.text
     # Privacy floor defaults to Open (any provider), not ZDR.
     assert '<option value="0" selected>' in response.text
@@ -633,8 +633,8 @@ def test_public_model_detail_lists_distinct_serving_providers(
     assert "Cached input " in response.text
     assert "Usage</th>" not in response.text
     assert ">BYOK<" not in response.text
-    assert 'href="https://aiiq.org/models/kimi-k2.6/"' in response.text
-    assert "It scores 116 on" in response.text
+    assert "aiiq.org" not in response.text
+    assert "It scores 116 on" not in response.text
     expected_providers = {
         endpoint.provider
         for endpoint in endpoints_for_model(model_id)
