@@ -695,7 +695,9 @@ test("model picker plots full-answer time without collapsing unknowns into low c
   const points = page.locator("#triangle [data-model-id]");
   await expect(points).toHaveCount(2);
   await expect(page.locator("#chartSummary")).toHaveText("2 plotted · 30 without TTLT");
-  await expect(page.locator("#triangle")).toContainText("LOW TTLT");
+  const vertices = page.locator("#triangle > text");
+  await expect(vertices).toHaveText(["Intelligence", "Low cost", "Speed"]);
+  await expect(page.locator("#chartTitle")).toContainText("Time to last token");
   const x = (id) => page.locator(`[data-model-id="${id}"]`).evaluate((node) =>
     node.transform.baseVal.getItem(0).matrix.e);
   expect(await x("fast-finish")).toBeGreaterThan(await x("slow-finish"));
@@ -706,9 +708,12 @@ test("model picker plots full-answer time without collapsing unknowns into low c
   await expect(points).toHaveCount(1);
   await expect(points).toHaveAttribute("data-model-id", "fast-finish");
   await page.getByRole("button", { name: /First token/ }).click();
-  await expect(page.locator("#triangle")).toContainText("LOW TTFT");
+  await expect(vertices).toHaveText(["Intelligence", "Low cost", "First token"]);
   await expect(points).toHaveCount(31);
   await expect(page.locator(".timing-value").first()).toHaveText("50 ms");
+  await page.getByRole("button", { name: /Full answer/ }).click();
+  await expect(vertices.last()).toHaveText("Speed");
+  await expect(points).toHaveAttribute("data-model-id", "fast-finish");
 });
 
 test("model picker triangle is keyboard adjustable", async ({ page }) => {
@@ -795,16 +800,17 @@ test("model picker fails closed when route facts are unavailable", async ({ page
   );
 });
 
-test("model picker has no horizontal overflow at mobile width", async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto("/static/choose-app.html");
-  await expect(page.locator("#loadState")).toContainText("comparable models");
-
-  const overflow = await page.evaluate(
-    () => document.documentElement.scrollWidth - window.innerWidth,
-  );
-  expect(overflow).toBeLessThanOrEqual(2);
-});
+for (const width of [390, 1110]) {
+  test(`model picker has no horizontal overflow at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await page.goto("/static/choose-app.html");
+    await expect(page.locator(".alias-price").first()).toBeVisible();
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth,
+    );
+    expect(overflow).toBeLessThanOrEqual(2);
+  });
+}
 
 test("blog explainer video contacts YouTube only after an explicit press", async ({
   page,
