@@ -13,16 +13,17 @@ const scenarios = () => {
     await page.goto("/?utm_source=homepage-browser-test");
     // The route suspension takes effect before the advertised promotion ends.
     const suspended = lifecycleNow() >= Date.parse("2026-11-27T00:00:00Z");
-    const banner = page.locator(suspended ? '[data-token-exchange-banner]' : '[data-glm-offer-banner]');
+    if (suspended) {
+      // Between offers there is no strip: the header and footer carry the NY Token Exchange link.
+      await expect(page.locator('.exchange-banner')).toHaveCount(0);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      return;
+    }
+    const banner = page.locator('[data-glm-offer-banner]');
     await expect(banner).toBeVisible();
     expect(await banner.boundingBox()).toMatchObject({x:0});
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await page.screenshot({path:testInfo.outputPath('offer-banner.png')});
-    if (suspended) {
-      await expect(banner).toHaveAttribute("href", /^https:\/\/nytokenexchange\.com\//);
-      await expect(page.locator('[data-glm-offer-banner]')).toHaveCount(0);
-      return;
-    }
     await expect(banner).toContainText("Ends Nov 27, 2026");
     await banner.click();
     await expect(page).toHaveURL(/\/models\/fortanix\/glm-5\.3-flash$/);

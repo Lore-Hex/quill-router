@@ -106,31 +106,79 @@ html {
   background: var(--tr-color-surface-bg);
 }
 
-/* "from NY Token Exchange" beside the header name: plain text after a thin
-   rule, wide screens only, so it never crowds the search box or Sign up. */
-.trnav .brand-parent { display: none; }
-
-@media (min-width: 1201px) {
-  .trnav .brand-parent {
-    display: inline-flex;
-    flex: none;
-    align-items: center;
-    height: 24px;
-    margin-left: -14px;
-    padding-left: 14px;
-    border-left: 1px solid var(--tr-color-line-control);
-    color: var(--tr-color-text-secondary);
-    font: 400 14px/1 var(--tr-font-family-sans);
-    text-decoration: none;
-    white-space: nowrap;
-  }
-
-  .trnav .brand-parent:hover { color: var(--tr-color-text-primary); }
-}
-
-.trnav .search {
+/* Brand lockup: the TrustedRouter name plus "from NY Token Exchange".
+   Wide screens: one line, the byline after a thin rule.
+   601-1200px: the byline stacks in smaller text under the name, so it stays
+   without taking width from the search box or Sign up.
+   600px and under the name itself is hidden, so the byline moves into the
+   menu (.nav-parent) instead. */
+.trnav .brand-lockup {
   display: flex;
   flex: none;
+  align-items: center;
+  gap: 14px;
+}
+
+.trnav .brand-parent {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  height: 24px;
+  padding-left: 14px;
+  border-left: 1px solid var(--tr-color-line-control);
+  color: var(--tr-color-text-secondary);
+  font: 400 14px/1 var(--tr-font-family-sans);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.trnav .brand-parent:hover { color: var(--tr-color-text-primary); }
+
+/* Menu copy of the byline: phones only. */
+.trnav nav .nav-parent { display: none; }
+
+@media (max-width: 1200px) {
+  .trnav .brand-lockup {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0;
+  }
+
+  /* Indented to the start of the word (27px mark + 12px gap) with margin, so
+     the space under the mark still belongs to the home link. Pulled up into
+     the name's empty line spacing so the pair stays centred in the header
+     row; the 24px height keeps a usable tap target on tablets. */
+  /* The home link sits above the byline where the two boxes overlap, so a tap
+     on the name always goes home. */
+  .trnav .brand-lockup .brand-link { position: relative; z-index: 1; }
+
+  .trnav .brand-parent {
+    margin-top: -9px;
+    margin-left: 39px;
+    padding-left: 0;
+    border-left: 0;
+    font-size: 12px;
+  }
+}
+
+@media (max-width: 600px) {
+  .trnav .brand-parent { display: none; }
+
+  .trnav nav .nav-parent {
+    display: inline-flex;
+    border-top: 1px solid var(--tr-color-line-control);
+    color: var(--tr-color-text-tertiary);
+    font-weight: 400;
+  }
+}
+
+/* Just above 1200px the one-line byline, the nav and Sign up leave little
+   room with the licensed webfont, so the box gives up to 60px before the
+   header would overflow. */
+.trnav .search {
+  display: flex;
+  flex: 0 1 220px;
+  min-width: 160px;
   align-items: center;
   justify-content: flex-start;
   gap: 10px;
@@ -489,6 +537,23 @@ html {
 .trft .brand-parent strong { font-weight: 600; }
 
 .trft .brand-parent:hover { color: var(--tr-color-text-primary); }
+
+/* Arrow-out, as on nytokenexchange.com: this link leaves the site. Footer only;
+   the header byline stays quiet so visitors stay and build. */
+.trft .brand-parent-out {
+  display: inline-block;
+  margin-left: 6px;
+  vertical-align: -1px;
+}
+
+:is(.trnav, .trft) :is(.brand-parent, .nav-parent) .visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
 
 .trft .brand-link {
   font-size: 18px;
