@@ -150,33 +150,52 @@ marked. A video job never is: its reads and its 409 read the row's settle at
 once, and the mark checks its pricing snapshot, since a token-billed video
 reserves no extra cost. Nor is speech, transcription, fetch, Polyphemus, or a
 request with a receipt fee, whose records carry fields the full record does
-not. Beside the mark the row keeps an open copy of it, a stored generated
-column, `IF(settled, NULL, mark)`, with a null-filtered index, so open marked
-rows are counted by a seek, and no writer can forget to clear it: Spanner
-clears it in whatever transaction settles the row. The mark's value names
-every mark the row has,
-so step 12's second mark (§5.2) needs no schema change. Step 6 adds both
-columns and the index in the script that owns the authorization table
+not. The mark is a plain nullable column with a null-filtered index on
+`(mark, settled)`, so open marked rows are counted by a seek on a mark's
+value and `settled = false`, one seek for each value a mark may have, and no
+writer can forget to clear anything: the entry moves in whatever transaction
+sets `settled`. No column is derived from the mark. The authorization table
+has a row for every request the gateway authorizes, and a stored generated
+column would rewrite every one of them, which the repository keeps out of a
+routine deploy (`scripts/deploy/migrate_entity_ttl.sh`,
+`tests/test_heavy_spanner_ddl_safety.py`); a new nullable column writes no
+row, and a null-filtered index over rows that all read NULL in it writes no
+entry. The mark's value names every mark the row has,
+so step 12's second mark (§5.2) needs no schema change. Step 6 adds the
+column and the index in the script that owns the authorization table
 (`migrate_fastpath.sh` and its test leave that table out), run by hand before
 the change merges, since a change under `scripts/deploy/` starts a rollout,
 which migrates, and waited to be ready. The edge's read-back of a retried
-authorize (`store.isOurs`) compares the new columns too, so a row it wrote
+authorize (`store.isOurs`) compares the new column too, so a row it wrote
 never reads as another's.
 
 Every leased row, marked or not, also keeps its lease's id, `lease_id`,
-written once at admission by the edge and by Python. Two stored generated
-columns follow from it and from `settled`, each with a null-filtered index of
-its own, so Spanner clears both in whatever transaction settles the row:
+written once at admission by the edge and by Python and never cleared. It is
+a plain nullable column too, for the same reason, with one null-filtered
+index, `tr_gateway_authorization_by_lease`, on `(lease_id, settled)`, storing
+`created_at`. A row's entry moves from its lease's open entries to its
+settled ones in whatever transaction sets `settled`, so no writer clears
+anything, and a row with no lease has no entry. Two questions are asked of
+it:
 
-- `open_lease_id`, `IF(settled, NULL, lease_id)`, indexed by itself. "No open
-  row names this lease" is `SELECT 1 FROM tr_gateway_authorization
-  @{FORCE_INDEX=tr_gateway_authorization_by_open_lease} WHERE open_lease_id =
-  @lease LIMIT 1` returning nothing.
-- `open_admitted_at`, `IF(settled OR lease_id IS NULL, NULL, created_at)`,
-  indexed by itself. "No open leased row was admitted before T" is `SELECT 1
-  FROM tr_gateway_authorization
-  @{FORCE_INDEX=tr_gateway_authorization_by_open_admission} WHERE
-  open_admitted_at < @t LIMIT 1` returning nothing.
+- "No open row names this lease" is `SELECT 1 FROM tr_gateway_authorization
+  @{FORCE_INDEX=tr_gateway_authorization_by_lease} WHERE lease_id = @lease
+  AND settled = false LIMIT 1` returning nothing.
+- "No open leased row was admitted before T" is asked a lease at a time. For
+  every lease not yet retired, listed by the lease table's index on
+  `(state, retire_at)` (below) a state at a time, `SELECT 1 FROM
+  tr_gateway_authorization
+  @{FORCE_INDEX=tr_gateway_authorization_by_lease} WHERE lease_id = @lease
+  AND settled = false AND created_at < @t LIMIT 1` returns nothing. It reads
+  that lease's open entries and no row. Those leases hold every open leased
+  row there is: a lease is retired only when no open row names it, a leased
+  insert writes only under a lease not yet retired (both below), and the
+  final backfill leaves no open row without its lease's id or under a
+  retired lease (it clears the retirement, or lists the row for a person,
+  and the list must be empty). A lease granted after the list was read
+  admitted nothing before T. So the question is good from the end of that
+  backfill, which is when its two askers come: the key rotation runbook and
+  step 4's wait for older streams.
 
 So what still depends on a lease, or on a key, is counted by a seek, never
 judged by time:
@@ -207,9 +226,10 @@ fails as any insert may, which the edge answers by refunding the hold and
 passing the request to Python (`decide_path.go:650`). The read locks that one
 cell, which no renewal writes, and adds one read to an insert that today sends
 only its mutations. Neither comes again for a lease a row kept, so the auditor
-gains a retirement sweep: a third stored generated column on the lease,
-`IF(state = 'closed' AND retire_at IS NULL, closed_at, NULL)`, with a
-null-filtered index, lists the closed leases not yet retired. Every minute the
+gains a retirement sweep. An index on the lease table,
+`tr_lease_by_retirement` on `(state, retire_at)`, lists the closed leases not
+yet retired by a seek on `state = 'closed'` and no retirement; no column is
+derived for it. Every minute the
 sweep retires each one whose packs are done and that no open row names, both
 checked again in the transaction that sets its retirement. The workspace
 shutdown check (`WorkspaceStatus.Done`,
@@ -278,13 +298,13 @@ list, is named there as one that may, and both the copy and the check after
 its deploy read a setting Cloud Run stores with no value as empty.
 
 To roll back past a reader, unmark first, then wait until no marked row is
-open (the index above) and no follow-up row (§4.5) is pending, claimed or
+open (the mark's index, §4.1) and no follow-up row (§4.5) is pending, claimed or
 waiting to retry; today's drains cannot read either. The settlement status
 reads (§4.6) are not rolled back: a settled marked row has no intent, so
 today's status read would call it not found. An open marked row is
 one whose records nobody has written: one in flight, one whose winner the
 auditor has not reached, or one held in §4.4's table, which stays unsettled
-until it is written, so its open copy stays too. Both are counted, not timed.
+until it is written, so its entry stays among the open ones too. Both are counted, not timed.
 The auditor's packs are not: unmarked leases add one every second, so that
 count never reaches zero. Step 4 has its own way back, writers first, its
 zero-reap settle handlers kept until the zero-reap gate finds no marked row
@@ -664,7 +684,7 @@ charge, never from the row's heartbeat fields, which may be a later heartbeat
 the owner never logged. The readers come first, as §5.2 has it: every Go
 reader takes the new fields, then the owner writes them, then the router
 sends them. The reaper changes only once no open stream was admitted before
-the router sent them, counted by the open-admission index (§4.1). The tests:
+the router sent them, counted a lease at a time by the lease index (§4.1). The tests:
 `test_heartbeat_committed_forward_failed_reaps_as_zero`, and
 `test_heartbeat_committed_forward_failed_reaps_earlier_snapshot`, in which
 heartbeat 1 reaches the owner, heartbeat 2 is committed to the row and its
@@ -1253,9 +1273,9 @@ it (step 5).
 | 1 | Count leased settles by wire, and why one has no ticket; count settles by shape signature and heartbeats by verdict, each minute (§8.1) | router, Go | - |
 | 2 | A drain-log refund whose hold row had no boot binding no longer holds up its batch; its record keeps none | Go | the pin, once no such batch is pending |
 | 3 | `RecordHandover`, `SettleAnswers` and `WinnerRepair` | proofs | - |
-| 4 | The reaper asks the lease about every leased row, and it and a late terminal record what the lease decided when it ended the hold uncharged or with a snapshot, heartbeats in full on the log and the hand-off, and a reap's snapshot kept and carried on the terminal and disposition answers with its owner sequence, readers first, then the owner, then the router (§5.2, items 1 and 3); a zero reap told by that sequence, and a snapshot reap's records written from the answer's snapshot, never the row, once no open stream was admitted before the router sent the fields; a settle around a zero reap adds its records at no cost, its generation and activity row in one transaction and once, in any order, through the zero-reap mark, `zero_reap_at` and its null-filtered index, which every writer of a zero reap's refund stores, the refund wires and the refund drain included (§4.4); a settle that won with no intent is left, as today (§4.4); a writer with no intent starts both rows' retention; the router accepts times. First, every leased row keeps its lease's id, written by the edge and by Python, with the two generated open columns and their indexes; a lease is retired only when no open row names it, at the auditor's close, at its last pack's mark or by the auditor's retirement sweep, and the workspace shutdown check counts a lease a row keeps; the key rotation runbook retires a key only when no open leased row was admitted before it last sealed; and the backfill of open rows admitted before the column, run once no old writer is left, which must write nothing admitted after that check before the reaper changes (§4.1) | DDL, then router (readers only: the zero-reap settle handlers, on both wires and in the drain, and the times field), then Go (readers of the new heartbeat fields and answers, and the retirement guards: the close's and the last pack's checks, the sweep and the workspace check), then Go (the owner writes them; the edge writes `lease_id`), then router (sends the fields; both admission paths write `lease_id`), then the wait for old writers, the final backfill and the wait for older streams, then router (the reaper and the mark's writers) | revert the reaper and the mark's writers, before any Go release; each Go and router release to the one before it, never further, and never past the router's readers' release or Go's first release: the router's zero-reap settle handlers go only by a later release, once the zero-reap gate finds no marked row, its times field stays, and Go's retirement guards stay (§4.4); the columns, sweep and backfill stay |
+| 4 | The reaper asks the lease about every leased row, and it and a late terminal record what the lease decided when it ended the hold uncharged or with a snapshot, heartbeats in full on the log and the hand-off, and a reap's snapshot kept and carried on the terminal and disposition answers with its owner sequence, readers first, then the owner, then the router (§5.2, items 1 and 3); a zero reap told by that sequence, and a snapshot reap's records written from the answer's snapshot, never the row, once no open stream was admitted before the router sent the fields; a settle around a zero reap adds its records at no cost, its generation and activity row in one transaction and once, in any order, through the zero-reap mark, `zero_reap_at` and its null-filtered index, which every writer of a zero reap's refund stores, the refund wires and the refund drain included (§4.4); a settle that won with no intent is left, as today (§4.4); a writer with no intent starts both rows' retention; the router accepts times. First, every leased row keeps its lease's id, written by the edge and by Python, a plain column with one index on it and `settled`, and the lease table's index by state and retirement, no column derived; a lease is retired only when no open row names it, at the auditor's close, at its last pack's mark or by the auditor's retirement sweep, and the workspace shutdown check counts a lease a row keeps; the key rotation runbook retires a key only when no open leased row was admitted before it last sealed; and the backfill of open rows admitted before the column, run once no old writer is left, which must write nothing admitted after that check before the reaper changes (§4.1) | DDL, then router (readers only: the zero-reap settle handlers, on both wires and in the drain, and the times field), then Go (readers of the new heartbeat fields and answers, and the retirement guards: the close's and the last pack's checks, the sweep and the workspace check), then Go (the owner writes them; the edge writes `lease_id`), then router (sends the fields; both admission paths write `lease_id`), then the wait for old writers, the final backfill and the wait for older streams, then router (the reaper and the mark's writers) | revert the reaper and the mark's writers, before any Go release; each Go and router release to the one before it, never further, and never past the router's readers' release or Go's first release: the router's zero-reap settle handlers go only by a later release, once the zero-reap gate finds no marked row, its times field stays, and Go's retirement guards stay (§4.4); the columns, sweep and backfill stay |
 | 5 | The gateway's safer copy (§7), after 4 | gateway | roll back |
-| 6 | The drain log raises an authorization's allocation on its first row only, and answers an append from the disposition once a winner is stored; the owner's answer carries the winning record's digest; the full record's publish interval travels beside its digest, on the owner's terminal (readers first, then writers), the drain-log row and the pack (§4.3); the record topic and the stager's and archive's subscriptions keep 31 days, and the one-hour and seven-day pages on those subscriptions (§4.3); the owner's terminal and the drain log carry where a settle came from; Python's route and its drain send the full record, with its origin beside it, and the drain's service copies that setting; each wire's record carries what today's settle on that wire writes (§4.3); the mark's columns and index, in the authorization table's own script and the edge's read-back, the origins column and §4.4's table | DDL, then Go, then router, infra | a setting |
+| 6 | The drain log raises an authorization's allocation on its first row only, and answers an append from the disposition once a winner is stored; the owner's answer carries the winning record's digest; the full record's publish interval travels beside its digest, on the owner's terminal (readers first, then writers), the drain-log row and the pack (§4.3); the record topic and the stager's and archive's subscriptions keep 31 days, and the one-hour and seven-day pages on those subscriptions (§4.3); the owner's terminal and the drain log carry where a settle came from; Python's route and its drain send the full record, with its origin beside it, and the drain's service copies that setting; each wire's record carries what today's settle on that wire writes (§4.3); the mark's column and its index with `settled`, in the authorization table's own script and the edge's read-back, the origins column and §4.4's table | DDL, then Go, then router, infra | a setting |
 | 7 | The auditor compares that record with Python's rows, writing none | Go | a flag |
 | 7a | The prerequisites in §3: leased and `async-v1` settles check the refill once booked, lease-aware in the check and the claim; `async-v1` settles send budget emails and record milestones | router | revert |
 | | **Gate: match** | | |

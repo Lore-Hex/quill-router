@@ -154,9 +154,9 @@ wait_index_read_write tr_gateway_authorization_by_trace_id
 # cleared. zero_reap_at marks a refund that was a zero reap's, and
 # finalized_generation_id is the payload's field as a typed column, which the
 # settle after such a reap is conditional on. All three are plain nullable
-# columns, as every column above is: this is production's largest table, and
-# a stored generated column would rewrite every row of it
-# (migrate_entity_ttl.sh says what that cost a smaller one). Rows from before
+# columns, as every column above is: the table has a row for every request the
+# gateway authorizes, and a stored generated column would rewrite every one
+# (migrate_entity_ttl.sh says what that cost another table). Rows from before
 # read NULL in each, and nothing reads or writes them until a later release.
 ensure_column tr_gateway_authorization lease_id \
   "STRING(32)"
