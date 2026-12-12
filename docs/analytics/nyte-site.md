@@ -37,7 +37,7 @@ hashed visitor ID), `device_category`, the visit's campaign fields (`utm_*`) and
 | `exchange.landing_viewed` | A page is shown. Once per page load. | |
 | `exchange.landing_engaged` | The page stayed visible for 10 seconds. Once per page load. | |
 | `nyte.cta_clicked` | Any named link or button is clicked: main buttons, menu, footer and links out. Despite the name, not only calls to action (menu links since Nov 14, 2026; footer and in-page links from this change). The `cta` name, `position` and `page_path` tell them apart. Every click. | `cta`, `position` |
-| `nyte.outbound_clicked` | A link to trustedrouter.com, github.com, calendly.com or a sister exchange is clicked. Every click. | `destination_host`, `cta` |
+| `nyte.outbound_clicked` | Retired. Until this change, a click on a link to trustedrouter.com, github.com, calendly.com or a sister exchange sent this as well as `cta_clicked`. Older data still has it; do not count it. | `destination_host`, `cta` |
 | `nyte.video_played` | The home page film starts. | |
 | `nyte.form_submitted` | A form was accepted by the server. Today only `form=buyer_deck`. | `form` |
 | `nyte.buy_step_1_viewed` … `nyte.buy_step_4_viewed` | A step of the `/buy` request flow is shown. | `unit`, `underlying_kind`, `grade` |
@@ -76,7 +76,9 @@ A click is only recorded when the link or button has a `data-cta` name.
 - One name means one thing on every page. Two links that do the same thing
   share a name, for example `provider_deck` on `/suppliers` and
   `/neocloud-accelerator`. The `page_path` and `position` fields tell them
-  apart.
+  apart. When two such links sit in the same place on one page, give the
+  second a page name, for example `api_key` (Start free) and `home_api_key`
+  (the hero sentence link) on the home page.
 - Names that existed before this rule keep their old name so counts stay
   comparable: `api_quick_start`, `buyer_deck`, `provider_deck`, `api_key`,
   `documentation`, `apply_provider`, `spare_capacity`, `open_source_stack`,
@@ -100,10 +102,6 @@ submission is one event. A form that sends no event names its submit button.
 when a link or button has neither. Links that JavaScript adds after the page
 loads are not covered by that check: name them in the script.
 
-The home page body is being redesigned. The check covers its header, footer
-and dialogs now, and its body once the redesign names every link
-(`BODY_PENDING` in the test).
-
 ## Counting rules
 
 1. **Count events by `event_id`, never by rows.** The worker has sent the same
@@ -113,9 +111,9 @@ and dialogs now, and its body once the redesign names every link
    people.** A visitor is one browser. The same person on a phone and a laptop
    is two visitors; a private window is a new visitor each time. Visitors with
    privacy signals on are not counted at all.
-3. **Count clicks from `nyte.cta_clicked`.** A named link to trustedrouter.com
-   also sends `nyte.outbound_clicked`. Use `outbound_clicked` only for "which
-   site did they go to". Never add the two.
+3. **Count clicks from `nyte.cta_clicked`.** One click is one event. Where a
+   link goes is in its name. Before this change, links out also sent
+   `nyte.outbound_clicked`; never add it to `cta_clicked`.
 4. **Prefer visitors to clicks and views.** One visitor can click a button many
    times and load a page many times. Every click is still recorded on
    purpose: repeat clicks on one button can mean the button looks broken
@@ -251,4 +249,4 @@ with the date it went live.
 
 | Live from (UTC) | Change | Effect on numbers |
 |---|---|---|
-| _fill in on publish_ | Every header, footer and page link and button on NYTE got a `data-cta` name (except the home page body, which follows with its redesign). | Clicks that were not recorded before (footer, most links within NYTE, unnamed links out) now are. Click counts rise from this date. Links out to trustedrouter.com that were recorded as `cta=source` now carry their own name. |
+| _fill in on publish_ | Every header, footer and page link and button on NYTE got a `data-cta` name. The home hero links were renamed: `hero_pricing`, `hero_api_key`, `hero_confidential`, `hero_pool`, `hero_suppliers` became `home_…`, and `start_free` became `api_key`. `nyte.outbound_clicked` is no longer sent. | Clicks that were not recorded before (footer, most links within NYTE) now are, so click counts rise from this date. Links out are counted once, from `cta_clicked`, under their own name instead of `cta=source`. |

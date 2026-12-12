@@ -82,7 +82,6 @@
      GitHub, the sales calendar and sister markets log where they went, and the visitor ID
      rides on links to trustedrouter.com and sister markets so the journeys join up. */
   const CTA_TEXT = {'Download for Apple silicon':'download_apple_silicon', 'Download for Intel Mac':'download_intel_mac', 'Start building':'api_quick_start', 'Get the buyer deck':'buyer_deck', 'Get the provider deck':'provider_deck', 'Get your API key':'api_key', 'Read documentation':'documentation', 'Apply as a provider':'apply_provider', 'Apply as an inference provider':'apply_provider', 'List spare capacity':'spare_capacity', 'Get the open-source stack':'open_source_stack', 'Operator guide':'operator_guide', 'Explore the index':'index'};
-  const OUTBOUND = new Set(['trustedrouter.com', 'github.com', 'calendly.com']);
   const sisterHosts = () => {
     const hosts = new Set();
     if (typeof document.querySelectorAll !== 'function') return hosts;
@@ -103,19 +102,17 @@
     try { url = new URL(el.href, location.href); } catch { return; }
     if (url.protocol === 'mailto:') { track('nyte.cta_clicked', {cta:cta || 'contact_email', position}); return; }
     if (cta) track('nyte.cta_clicked', {cta, position});
+    // One click is one event: the cta name already says where the link goes.
+    // Links to TrustedRouter and sister exchanges carry the visitor along.
     const host = url.hostname.toLowerCase();
     if (host === location.hostname) return;
-    const sister = sisterHosts().has(host);
-    if (!OUTBOUND.has(host) && !sister) return;
-    if (host === 'trustedrouter.com' || sister) {
-      const c = context();
-      if (!c.tracking_disabled) {
-        url.searchParams.set('tx_vid', c.visitor_id);
-        if (market) url.searchParams.set('exchange_market', market);
-        el.href = url.href;
-      }
+    if (host !== 'trustedrouter.com' && !sisterHosts().has(host)) return;
+    const c = context();
+    if (!c.tracking_disabled) {
+      url.searchParams.set('tx_vid', c.visitor_id);
+      if (market) url.searchParams.set('exchange_market', market);
+      el.href = url.href;
     }
-    track('nyte.outbound_clicked', {destination_host:host, cta:cta || 'source'});
   };
   // Capture phase, so the link carries the visitor before the browser follows it; middle clicks too.
   document.addEventListener('click', onClick, true);

@@ -14,9 +14,6 @@ from token_index_page import render_token_index
 NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 # Shared page controls: skip link, phone menu, menu groups, back to top, code tools, market rail arrows.
 CONTROL_CLASSES = {"skip", "menu-btn", "nav-toggle", "back-to-top", "code-next", "v3-code-copy", "geo-prev", "geo-next"}
-# Pages whose body is being redesigned in an open pull request. Their header, footer and
-# dialogs are checked now; remove a page from this set when its redesign names the body.
-BODY_PENDING = {"home"}
 
 
 class Links(HTMLParser):
@@ -60,8 +57,8 @@ class AnalyticsNameTests(unittest.TestCase):
         for page in built_pages():
             parser = Links()
             parser.feed(render(page))
-            for tag, attrs, in_main, _ in parser.found:
-                if is_control(attrs) or (page in BODY_PENDING and in_main):
+            for tag, attrs, _, _ in parser.found:
+                if is_control(attrs):
                     continue
                 label = attrs.get("href") or attrs.get("id") or attrs.get("class") or ""
                 with self.subTest(page=page, element=f"<{tag}> {label[:80]}"):
