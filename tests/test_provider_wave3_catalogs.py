@@ -53,7 +53,10 @@ from trusted_router.pricing import (
     provider_manifest_price_profile_is_valid,
     provider_manifest_price_tiers_are_valid,
 )
-from trusted_router.provider_contracts import PREPAID_PROVIDER_HOLD_REASONS
+from trusted_router.provider_contracts import (
+    OPERATOR_HELD_PROVIDER_MODELS,
+    PREPAID_PROVIDER_HOLD_REASONS,
+)
 from trusted_router.provider_manifest_policy import (
     EXPIRING_PROVIDER_MANIFEST_SLUGS,
     PROVIDER_MANIFEST_MAX_AGE_DAYS,
@@ -159,6 +162,9 @@ def test_wave3_manifests_publish_only_canaried_priced_chat_routes() -> None:
                 continue
             if row.get("routable") is False:
                 reason = row.get("routable_reason")
+                if reason == "provider-route-unavailable":
+                    assert (module.SLUG, row["id"]) in OPERATOR_HELD_PROVIDER_MODELS
+                    continue
                 assert reason in {
                     "provider-canary-failed",
                     "delisted-upstream",
@@ -611,9 +617,10 @@ def test_direct_provider_operator_hold_survives_canary_and_relist(
     assert probed == ["vendor/live"] * 4
 
 
-def test_arcee_access_holds_match_manifest_and_leave_other_routes_available() -> None:
+def test_arcee_operator_holds_match_manifest_and_leave_other_routes_available() -> None:
     holds = arcee.CATALOG.spec.operator_hold_reasons
     assert holds == {
+        "deepseek/deepseek-v4.1-flash-1017": "provider-route-unavailable",
         "deepseek/deepseek-v4-flash": "provider-access-unavailable",
         "deepseek/deepseek-v4-flash-latest": "provider-access-unavailable",
         "deepseek/deepseek-v4-pro": "provider-access-unavailable",
@@ -640,15 +647,17 @@ def test_arcee_access_holds_match_manifest_and_leave_other_routes_available() ->
     )
 
 
-def test_arcee_delisted_flash_stays_held_on_relist(
+def test_arcee_flash_holds_survive_catalog_refresh(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     native_id = "deepseek/deepseek-v4-flash-latest"
     model_id = "deepseek/deepseek-v4-flash"
+    stream_failure = "deepseek/deepseek-v4.1-flash-1017"
     manifest = tmp_path / "arcee.json"
     manifest.write_text(arcee.MANIFEST_PATH.read_text(), encoding="utf-8")
     live_rows = [
         {"id": native_id, "pricing": {"prompt": "0.00000014", "completion": "0.00000028"}},
+        {"id": stream_failure, "pricing": {"prompt": "0.0000003", "completion": "0.0000012"}},
         {"id": "deepseek/deepseek-v4-pro-0813", "pricing": {"prompt": "0.00000132", "completion": "0.00000396"}},
         {"id": "moonshotai/kimi-k3", "pricing": {"prompt": "0.000003", "completion": "0.000015"}},
     ]
@@ -670,6 +679,9 @@ def test_arcee_delisted_flash_stays_held_on_relist(
         assert rows[held]["routable"] is False
         assert rows[held]["routable_reason"] == "provider-access-unavailable"
     assert native_id not in probed
+    assert rows[stream_failure]["routable"] is False
+    assert rows[stream_failure]["routable_reason"] == "provider-route-unavailable"
+    assert stream_failure not in probed
     # A listed route with no access hold routes, unless the refresh itself
     # holds the committed row as unserved: the writer carries that hold forward.
     kimi = rows["moonshotai/kimi-k3"]

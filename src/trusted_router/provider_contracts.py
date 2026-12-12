@@ -63,6 +63,7 @@ def qualified_gateway_origin_names(regions: frozenset[str]) -> frozenset[str]:
         native for fleet, native in _NATIVE_GATEWAY_ORIGINS.items() if fleet in regions
     )
 
+ARCEE_FLASH_1017_MODEL_ID = "deepseek/deepseek-v4.1-flash-1017"
 SAKANA_FUGU_MODEL_ID = "sakana-ai/fugu-ultra-v1.1"
 SAKANA_NAMAZU_MODEL_ID = "sakana-ai/sakana-namazu-v1.0"
 SAKANA_NAMAZU_ROUTE_HOLD_REASON = "provider-geographic-restriction"
@@ -138,6 +139,10 @@ OPERATOR_HELD_PROVIDER_MODELS = frozenset(
         # Keep actual GPT-OSS hosts available for prepaid and BYOK requests.
         ("openai", "openai/gpt-oss-20b"),
         ("openai", "openai/gpt-oss-120b"),
+        # QUILL-ROUTER-N7: both regions rejected the dated stream (20/20
+        # probes, two timed holds). Require a successful pinned streaming
+        # canary on this exact ID before lifting here and in arcee.py.
+        ("arcee", ARCEE_FLASH_1017_MODEL_ID),
         ("sakana", SAKANA_NAMAZU_MODEL_ID),
         # A listed alias is not proof of serving availability. Require a
         # reviewed recovery before refresh can re-enable this route.
