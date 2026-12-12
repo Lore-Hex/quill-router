@@ -53,6 +53,7 @@ from trusted_router.catalog import (
     model_to_openrouter_shape,
     offers_chat,
 )
+from trusted_router.decision_model_page import JEV_MODEL_ID, decision_model_hosts
 from trusted_router.homepage import public_catalog_claim
 from trusted_router.measured import measured_snapshot
 from trusted_router.seo_meta import provider_link_rel
@@ -159,6 +160,18 @@ def choose_catalog_payload(*, test_mode: bool = False) -> dict[str, Any]:
         prepaid_rates=_prepaid_task_rates(utcnow()),
     )
     payload["catalog_breadth_label"] = public_catalog_claim()
+    # A decision has one response and a per-task price. Never advertise it
+    # as a chat completion or expose an anonymous model's underlying host.
+    payload["decisions"] = [
+        {
+            "id": item.model_id,
+            "decision_ms": item.latency.ms,
+            "usd_per_1k_decisions": float(item.cost * 1000),
+            "timing_scope": "client" if item.model_id == JEV_MODEL_ID else "host",
+        }
+        for item in decision_model_hosts()
+        if item.latency and item.cost and item.live
+    ]
     return payload
 
 

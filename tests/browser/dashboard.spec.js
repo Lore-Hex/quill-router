@@ -829,6 +829,85 @@ test("model picker plots full-answer time without collapsing unknowns into low c
   await expect(points).toHaveAttribute("data-model-id", "fast-finish");
 });
 
+test("model picker blends measured speed without silently joining filtered routes", async ({ page }) => {
+  await page.route("**/choose/catalog.json", async (route) => {
+    const payload = await (await route.fetch()).json();
+    const base = payload.models[0];
+    const offer = (provider, first, full, zdr = true) => ({
+      ...base.endpoints[0], provider, provider_name: provider, zero_data_retention: zdr,
+      privacy_tier: zdr ? 2 : 0, performance: { p50_ttft_ms: first, estimated_ttlt_ms: full },
+      prompt_price_microdollars_per_million_tokens: 1_000_000,
+      completion_price_microdollars_per_million_tokens: 1_000_000,
+    });
+    const model = (id, ...endpoints) => ({ ...base, id, name: id, quality: null, endpoints });
+    payload.models = [
+      model("two", offer("Instant", 50, null), offer("Steady", 1600, 5000), offer("Filtered", 5, 200, false)),
+      model("early", offer("Fast", 80, 32000)),
+      model("finish-only", offer("Late", null, 24000)),
+    ];
+    await route.fulfill({ json: payload });
+  });
+  await page.goto("/static/choose-app.html");
+  await page.locator("#privacy").selectOption("2");
+  const top = page.locator(".model-card.top .model-id");
+  const rows = page.locator("#routeRows");
+  const slider = page.locator("#weight");
+  await expect(slider).toHaveValue("60");
+  await expect(top).toHaveText("two");
+  await expect(rows).toContainText("50 ms TTFT via Instant");
+  await expect(rows).not.toContainText("Filtered");
+  await expect(rows).toContainText("TTLT only");
+  await page.locator("#same").check();
+  await expect(rows).not.toContainText("Instant");
+  await expect(rows).not.toContainText("finish-only");
+  await expect(rows).toContainText("1600 ms TTFT");
+  await slider.fill("10");
+  await expect(top).toHaveText("early");
+  await slider.fill("100");
+  await expect(top).toHaveText("two");
+  await expect(rows).toContainText("finish-only");
+  await slider.fill("0");
+  await expect(page.locator("#triangle > text").last()).toHaveText("First token");
+  await expect(rows).toContainText("Instant");
+  await expect(rows).not.toContainText("finish-only");
+});
+
+test("model picker keeps decisions separate from chat, privacy and tier claims", async ({ page }) => {
+  await page.route("**/choose/catalog.json", async (route) => {
+    const payload = await (await route.fetch()).json();
+    payload.decisions = [
+      { id: "example/decision", decision_ms: 240, usd_per_1k_decisions: 0.25, timing_scope: "host" },
+      { id: "example/unknown", decision_ms: null, usd_per_1k_decisions: 0.9, timing_scope: "host" },
+    ];
+    await route.fulfill({ json: payload });
+  });
+  await page.goto("/static/choose-app.html");
+  const decision = page.locator("#triangle [data-decision-id]");
+  const rows = page.locator("#decisionRows");
+  await expect(decision).toHaveCount(1);
+  await expect(rows).toContainText("Host timing");
+  await expect(rows).toContainText("$0.25");
+  await expect(page.locator("#routeRows")).not.toContainText("example/decision");
+  const top = await page.locator(".model-card.top .model-id").innerText();
+  await rows.getByRole("button").press("Enter");
+  await expect(page.locator("#tooltip")).toContainText("240 ms · $0.25 / 1K decisions");
+  await page.locator("#includeDecisions").uncheck();
+  await expect(decision).toHaveCount(0);
+  await expect(page.locator(".model-card.top .model-id")).toHaveText(top);
+  await page.locator("#includeDecisions").check();
+  await page.locator("#privacy").selectOption("2");
+  await expect(decision).toHaveCount(0);
+  await expect(rows).toBeEmpty();
+  await page.locator("#privacy").selectOption("0");
+  await expect(decision).toHaveCount(1);
+  await page.getByRole("button", { name: /First token/ }).click();
+  await expect(decision).toHaveCount(0);
+  await page.getByRole("button", { name: /Full answer/ }).click();
+  await expect(decision).toHaveCount(1);
+  await page.getByRole("button", { name: /Frontier only/ }).click();
+  await expect(decision).toHaveCount(0);
+});
+
 test("model picker triangle is keyboard adjustable", async ({ page }) => {
   await page.goto("/static/choose-app.html");
   await expect(page.locator("#loadState")).toContainText("comparable models");

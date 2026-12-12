@@ -98,6 +98,25 @@ def test_choose_catalog_is_compact_endpoint_scoped_and_cached(client: TestClient
     assert not ({key.lower() for key, _value in _walk(payload)} & forbidden_keys)
 
 
+def test_picker_decisions_match_the_live_documentation_without_exposing_hosts(client: TestClient) -> None:
+    from trusted_router.decision_model_page import JEV_MODEL_ID, decision_model_hosts
+
+    data = client.get("/choose/catalog.json").json()
+    records = {r["id"]: r for r in data["decisions"]}
+    assert records
+    assert records.keys().isdisjoint(m["id"] for m in data["models"])
+    for item in decision_model_hosts():
+        if not item.live or not item.latency or not item.cost:
+            assert item.model_id not in records
+            continue
+        assert records[item.model_id] == {
+            "id": item.model_id,
+            "decision_ms": item.latency.ms,
+            "usd_per_1k_decisions": float(item.cost * 1000),
+            "timing_scope": "client" if item.model_id == JEV_MODEL_ID else "host",
+        }
+
+
 def test_choose_catalog_never_inherits_privacy_from_another_provider(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
