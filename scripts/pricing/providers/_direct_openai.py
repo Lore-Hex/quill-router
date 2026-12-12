@@ -81,6 +81,7 @@ class DirectOpenAIProviderSpec:
     canary_require_message: bool = False
     canary_require_model_match: bool = False
     canary_batch_limit: int | None = None
+    canary_model_busy_code: str | None = None
     canary_require_visible_content: bool = False
     canary_endpoint_path: str = "/chat/completions"
     canary_extra_body: dict[str, Any] = field(default_factory=dict)
@@ -275,7 +276,10 @@ class DirectOpenAIProvider:
                     extra_body=self.spec.canary_extra_body,
                     prompt=self.spec.canary_prompt,
                 )
-            except ProviderCanaryRateLimited:
+            except ProviderCanaryRateLimited as exc:
+                # A model-only throttle defers this ID, never counts it as a pass.
+                if self.spec.canary_model_busy_code and exc.code == self.spec.canary_model_busy_code:
+                    continue
                 break
             attempted.add(model_id)
             if passed:

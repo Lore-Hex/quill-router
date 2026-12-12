@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
 import httpx
+from bs4 import BeautifulSoup
 
 from scripts.pricing.base import (
     PROVIDER_FETCH_TIMEOUT,
@@ -17,11 +19,13 @@ from scripts.pricing.base import (
     PROVIDER_FETCH_UA,
     ModelPrice,
     ProviderPricingResult,
+    fetch_html,
     validate,
 )
 from scripts.pricing.catalog_pages import collect_catalog
 from scripts.pricing.manifest import apply_canary_results, write_discovered_chat_manifest
 from scripts.pricing.model_ids import remember_upstream_id
+from scripts.pricing.openai_catalog import probe_openai_chat
 from trusted_router.provider_contracts import (
     THIRD_PARTY_PASSTHROUGH_HOLD_REASON,
     provider_model_operator_held,
@@ -31,6 +35,11 @@ from trusted_router.unserved_route_hold_plan import lift_expired_unserved_holds
 
 SLUG = "cloudflare-workers-ai"
 ACCOUNT_API = "https://api.cloudflare.com/client/v4/accounts/{account_id}"
+PRICE_TABLE = "https://developers.cloudflare.com/workers-ai/platform/pricing/"
+_TABLE_CHAT = frozenset({
+    "@cf/ibm-granite/granite-4.0-h-micro",
+    "@cf/daily-co/phonellm-mini-alpha-2",
+})
 MANIFEST_PATH = (
     Path(__file__).resolve().parents[3]
     / "src"
@@ -219,6 +228,31 @@ def _micro_per_m(value: object) -> int | None:
     return int((amount * Decimal("1000000")).to_integral_value(ROUND_HALF_UP))
 
 
+def _table_chat_prices(html: str) -> dict[str, ModelPrice]:
+    """Match exact native names and the USD column, never neuron counts or partial rates."""
+    prices: dict[str, ModelPrice] = {}
+    seen: set[str] = set()
+    for tr in BeautifulSoup(html, "html.parser").select("tr"):
+        cells = tr.find_all("td", recursive=False)
+        if not cells or (native := cells[0].get_text(strip=True)) not in _TABLE_CHAT:
+            continue
+        if native in seen:
+            prices.pop(native, None)
+            continue
+        seen.add(native)
+        if len(cells) < 2:
+            continue
+        match = re.fullmatch(
+            r"\$(\d+(?:\.\d{1,6})?) per M input tokens\s+\$(\d+(?:\.\d{1,6})?) per M output tokens",
+            cells[1].get_text(" ", strip=True),
+        )
+        if match:
+            prompt, output = map(_micro_per_m, match.groups())
+            if prompt and output:
+                prices[native] = ModelPrice(prompt, output)
+    return prices
+
+
 def _price_amount(item: dict[str, Any]) -> int | None:
     for key in ("price", "amount", "value"):
         if key in item:
@@ -359,6 +393,7 @@ def fetch() -> ProviderPricingResult:
     account_enabled = os.environ.get("TR_CLOUDFLARE_WORKERS_AI_ROUTABLE") == "1"
     discovered = {model_id: dict(row) for model_id, row in _EARLY_ACCESS_MODELS.items()}
     prices = dict(_EARLY_ACCESS_PRICES)
+    table: dict[str, ModelPrice] | None = None
     for source in source_rows:
         if not isinstance(source, dict):
             continue
@@ -394,6 +429,22 @@ def fetch() -> ProviderPricingResult:
             row.update(_clef_row(model_id))
         discovered[model_id] = row
         price = _model_price(properties, input_only=model_id == CLAIRIC_MODEL or model_id in CLEF_MODELS)
+        if native_id in _TABLE_CHAT:
+            if table is None:
+                # No account headers on the public pricing origin.
+                table = _table_chat_prices(fetch_html(PRICE_TABLE))
+            published = table.get(native_id)
+            if "price" not in properties and "pricing" not in properties:
+                price = published
+            elif price is None or price != published:
+                price = None
+            native_health[model_id] = bool(
+                account_enabled and price and context and probe_openai_chat(
+                    base_url=base_url + "/ai/v1", api_key=token, model=native_id,
+                    extra_headers=_NATIVE_HEADERS, max_tokens=16, require_usage=True,
+                    require_message=True, require_visible_content=True, require_model_match=True,
+                )
+            )
         if price is not None:
             prices[model_id] = price
 

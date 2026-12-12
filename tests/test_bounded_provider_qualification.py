@@ -84,6 +84,42 @@ def test_throttle_defers_unchecked_routes_without_losing_previous_results(monkey
     assert second[models[-1]]["routable_reason"] == "operator-hold"
 
 
+@pytest.mark.parametrize("code,continues", [
+    ("capacity_exhausted", True),
+    ("model_switching_limit_exceeded", False),
+    ("concurrency_limit_exceeded", False),
+    ("request_throttled", False),
+    ("other", False),
+])
+def test_only_a_model_scoped_throttle_can_continue(monkeypatch, tmp_path, code, continues):
+    models = ["google/a", "google/b"]
+    spec = replace(featherless.CATALOG.spec, explicit_model_map={}, expected_models=(),
+                   catalog_loader=lambda _: [row(model) for model in models], normalize_rows=None)
+    monkeypatch.setenv("FEATHERLESS_API_KEY", "fixture")
+    monkeypatch.setattr(_direct_openai, "hourly_canary_window", lambda ids, *, limit: sorted(ids))
+    calls = []
+
+    def post(url, *, json, **kwargs):
+        calls.append(json["model"])
+        if json["model"] == "google/a":
+            return httpx.Response(429, json={"error": {"code": code}})
+        return httpx.Response(200, json={"model": "google/b",
+            "usage": {"prompt_tokens": 4, "completion_tokens": 1, "total_tokens": 5},
+            "choices": [{"message": {"content": "PONG"}}]})
+
+    monkeypatch.setattr(httpx, "post", post)
+    for scoped in (True, False):
+        calls.clear()
+        opts = spec if scoped else replace(spec, canary_model_busy_code=None)
+        path = tmp_path / f"{scoped}.json"
+        provider = _direct_openai.DirectOpenAIProvider(opts, manifest_path=path)
+        provider.write_provider_manifest(provider.fetch())
+        rows = {r["id"]: r for r in json.loads(path.read_text())["models"]}
+        assert rows["google/a"]["routable_reason"] == "awaiting-canary"
+        assert rows["google/b"]["routable"] is (scoped and continues)
+        assert calls == (models if scoped and continues else models[:1])
+
+
 def test_existing_unbounded_probes_treat_429_as_unsuccessful(monkeypatch):
     monkeypatch.setattr(httpx, "post", lambda *a, **kw: httpx.Response(429))
     assert not probe_openai_chat(base_url="https://example.test", api_key="test", model="test")

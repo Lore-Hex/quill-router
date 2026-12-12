@@ -193,7 +193,11 @@ def discover_available_priced_chat_catalog(
 
 
 class ProviderCanaryRateLimited(Exception):
-    """The endpoint returned HTTP 429. Do not keep probing the account this run."""
+    """An account throttle unless the provider identifies a model-only limit."""
+
+    def __init__(self, code: str | None = None) -> None:
+        super().__init__()
+        self.code = code
 
 
 def probe_openai_chat(
@@ -245,7 +249,13 @@ def probe_openai_chat(
     except httpx.HTTPError:
         return False
     if stop_on_rate_limit and response.status_code == 429:
-        raise ProviderCanaryRateLimited()
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = None
+        error = payload.get("error") if isinstance(payload, dict) else None
+        code = error.get("code") if isinstance(error, dict) else None
+        raise ProviderCanaryRateLimited(code if isinstance(code, str) else None)
     if response.status_code != 200:
         return False
     if not any((expected_content is not None, require_message, require_usage,

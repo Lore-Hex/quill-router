@@ -96,6 +96,44 @@ _CHAT_FAMILIES = tuple(re.compile(pattern) for pattern in (
     r"upstage/SOLAR-[\d.]+B-Instruct-v[\d.]+",
 ))
 
+# These families publish their effective prices on model cards, including
+# any cache discount. Require an exact match with authenticated token rates.
+# Match only the publisher's conversational checkpoints, never arbitrary forks.
+_CARD_CHAT_FAMILIES = tuple(re.compile(pattern) for pattern in (
+    r"NousResearch/DeepHermes-3-(?:Llama-3-\d+B|Mistral-\d+B)-Preview",
+    r"NousResearch/Hermes-2-(?:Pro|Theta)-Llama-3-\d+B",
+    r"NousResearch/Hermes-3-Llama-3\.\d+-\d+B",
+    r"NousResearch/Hermes-4-70B",
+    r"NousResearch/Nous-Hermes-2-Mistral-7B-DPO",
+    r"allenai/Llama-3\.1-Tulu-3(?:\.\d+)?-\d+B",
+    r"allenai/Llama-3\.1-Tulu-3-(?:8|70)B-(?:DPO|SFT)",
+    r"allenai/llama-3-tulu-2-(?:dpo-)?(?:8|70)b",
+    r"allenai/tulu-2-(?:dpo-)?\d+b",
+    r"allenai/tulu-v2\.5-(?:ppo|dpo)-13b-uf-mean",
+    r"arcee-ai/(?:Arcee-Blitz|Arcee-VyLinh|Virtuoso-Medium-v2|Llama-3\.1-SuperNova-Lite)",
+    r"microsoft/(?:phi-4|Phi-4-mini-reasoning)",
+    # The 14B cards currently round $0.4312/M to $0.431/M.
+    r"microsoft/NextCoder-(?:7|32)B",
+    r"nvidia/OpenCodeReasoning-Nemotron-1\.1-(?:7|32)B",
+    r"nvidia/OpenMath-Nemotron-(?:1\.5|7|32)B",
+    r"nvidia/Nemotron-Terminal-(?:8|14|32)B",
+    r"nvidia/Nemotron-Cascade-8B",
+    r"nvidia/AceInstruct-(?:1\.5|7|72)B",
+    r"nvidia/Llama-3\.1-Nemotron-(?:70B-Instruct-HF|Nano-8B-v1)",
+    r"TinyLlama/TinyLlama-1\.1B-Chat-v1\.0",
+    r"codellama/CodeLlama-(?:7|13)b-Instruct-hf",
+    r"abacusai/(?:Llama-3-Smaug-8B|Smaug-Llama-3-70B-Instruct)",
+    r"tokyotech-llm/Llama-3(?:\.1)?-Swallow-8B-Instruct-v0\.[15]",
+    r"VAGOsolutions/(?:Llama-3(?:\.1)?-SauerkrautLM-8b-Instruct|SauerkrautLM-Nemo-12b-Instruct)",
+    r"Skywork/Skywork-SWE-32B",
+    r"SeaLLMs/SeaLLMs-v3-(?:1\.5|7)B-Chat",
+))
+
+
+def _uses_chat_card(native: str) -> bool:
+    return any(pattern.fullmatch(native) for pattern in _CARD_CHAT_FAMILIES)
+
+
 # Shared serving is 256K; the API currently reports the base model's 1M.
 # Full 1M is a separate dedicated offering. Do not raise a lower API limit.
 # https://featherless.ai/blog/minimax-m3-1-flash-is-live-on-featherless
@@ -103,6 +141,8 @@ _SHARED_CONTEXT_CAPS = {"MiniMaxAI/MiniMax-M3.1-Flash": 262_144}
 
 # These native detail responses omit the cached price from their model cards.
 _EXACT_PRICE_CARDS = {
+    "Qwen/Qwen3-0.6B",
+    "microsoft/Phi-4-mini-instruct",
     "Qwen/Qwen1.5-0.5B-Chat",
     "Qwen/Qwen2-Math-1.5B-Instruct",
     "Qwen/Qwen2-Math-7B",
@@ -123,17 +163,27 @@ def _card_price(native: str, html: str) -> ModelPrice:
         raise RuntimeError(f"featherless: missing or ambiguous price card for {native}")
     label = labels[0].parent.parent.get_text(" ", strip=True)
     usd = r"(\$[0-9]+(?:\.[0-9]+)?)"
-    match = re.fullmatch(rf"Pricing:\s*Input {usd} / Cached {usd} / Output {usd}", label)
+    match = re.fullmatch(rf"Pricing:\s*Input {usd} / (?:Cached {usd} / )?Output {usd}", label)
     if not match:
         raise RuntimeError(f"featherless: malformed price card for {native}")
-    prompt, cached, completion = map(_table_price, match.groups())
+    prompt, completion = _table_price(match[1]), _table_price(match[3])
+    if match[2] is None:
+        if native in _EXACT_PRICE_CARDS:
+            raise RuntimeError(f"featherless: missing cache price for {native}")
+        return ModelPrice(prompt, completion)
+    cached = _table_price(match[2])
     if cached > prompt:
         raise RuntimeError(f"featherless: invalid cache price for {native}")
     return ModelPrice(prompt, completion, prompt_cached_micro_per_m=cached)
 
 
 def _priced_chat_family(native_id: str, row: dict[str, Any]) -> bool:
-    if not any(pattern.fullmatch(native_id) for pattern in _CHAT_FAMILIES):
+    if _uses_chat_card(native_id):
+        # The paginated inventory can omit tasks; reject explicit non-chat listings.
+        tasks = row.get("tasks")
+        if tasks is not None and (not isinstance(tasks, list) or "conversational" not in tasks):
+            return False
+    elif not any(pattern.fullmatch(native_id) for pattern in _CHAT_FAMILIES):
         return False
     pricing = row.get("pricing")
     if not isinstance(pricing, dict) or positive_int(row.get("context_length")) is None:
@@ -145,6 +195,11 @@ def _priced_chat_family(native_id: str, row: dict[str, Any]) -> bool:
 
 def _is_discovery_candidate(row: dict[str, Any]) -> bool:
     native_id = row.get("id")
+    features = row.get("features")
+    if isinstance(features, dict) and features.get("audio_output") is True:
+        return False
+    if isinstance(native_id, str) and re.fullmatch(r"Qwen/Qwen3-[\d.]+B-MLX-bf16", native_id):
+        return False
     return (
         isinstance(native_id, str)
         and (
@@ -371,12 +426,12 @@ def _normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 raise RuntimeError(f"featherless: invalid API cache price for {row.get('id')}")
             continue
         native = str(row["id"])
-        if native in _EXACT_PRICE_CARDS:
+        if native in _EXACT_PRICE_CARDS or _uses_chat_card(native):
             published = _card_price(native, fetch_html(f"https://featherless.ai/models/{native}"))
         else:
             published = models.get(native, classes.get(str(row.get("model_class"))))
-        if published is None or published.tiers[0].prompt_cached_micro_per_m is None:
-            continue
+            if published is None or published.tiers[0].prompt_cached_micro_per_m is None:
+                continue
         if (current.prompt_micro_per_m, current.completion_micro_per_m) != (
             published.prompt_micro_per_m,
             published.completion_micro_per_m,
@@ -384,9 +439,9 @@ def _normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             raise RuntimeError(
                 f"featherless: authenticated/published price mismatch for {row.get('id')}"
             )
-        pricing["input_cache_read"] = str(
-            Decimal(published.tiers[0].prompt_cached_micro_per_m) / Decimal(1_000_000_000_000)
-        )
+        cached = published.tiers[0].prompt_cached_micro_per_m
+        if cached is not None:
+            pricing["input_cache_read"] = str(Decimal(cached) / Decimal(1_000_000_000_000))
     return normalized
 
 
@@ -416,11 +471,24 @@ CATALOG = DirectOpenAIProvider(
         normalize_rows=_normalize_rows,
         pricing_source_url=PRICING_URL,
         canary_max_tokens=32,
-        canary_model_max_tokens={"tngtech/deepseek-r1t2-chimera": 256},
+        canary_model_max_tokens={
+            "tngtech/deepseek-r1t2-chimera": 256,
+            "qwen/qwen3-0.6b": 160,
+            "nousresearch/deephermes-3-mistral-24b-preview": 256,
+            "microsoft/phi-4-mini-reasoning": 512,
+            "nvidia/nemotron-terminal-32b": 256,
+            "nvidia/nemotron-terminal-14b": 256,
+            "nvidia/nemotron-terminal-8b": 256,
+            "nvidia/nemotron-cascade-8b": 256,
+            "nvidia/opencodereasoning-nemotron-1.1-32b": 256,
+            "nvidia/openmath-nemotron-1.5b": 256,
+        },
         canary_require_message=True,
         canary_require_usage=True,
         canary_require_model_match=True,
         canary_batch_limit=12,
+        # https://featherless.ai/docs/api-reference-error-codes
+        canary_model_busy_code="capacity_exhausted",
         canary_require_visible_content=True,
     ),
     manifest_path=MANIFEST_PATH,
