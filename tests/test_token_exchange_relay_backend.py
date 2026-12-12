@@ -25,6 +25,11 @@ def setting(body: str, key: str) -> str:
     return found.group(1)
 
 
+def compact(body: str) -> str:
+    """The block without comments or whitespace, so formatting cannot matter."""
+    return re.sub(r"\s+", "", re.sub(r"(?m)#.*$", "", body))
+
+
 def test_the_relay_backend_reaches_only_the_public_app_through_its_own_policy() -> None:
     text = (INFRA / "token_exchange_static.tf").read_text()
     backend = block(text, "google_compute_backend_service", "token_exchange_not_found")
@@ -38,6 +43,14 @@ def test_the_relay_backend_reaches_only_the_public_app_through_its_own_policy() 
         '"projects/${local.gcp_project_id}/regions/${backend.value}/networkEndpointGroups/trusted-router-public-neg"'
     ]
     assert setting(backend, "for_each") == "local.public_app_regions"
+    # The public app trusts this header as the client's address (edge_header
+    # mode), so the load balancer must overwrite whatever the client sent.
+    assert re.findall(r'"X-TrustedRouter-Client-IP:[^"]*"', backend) == [
+        '"X-TrustedRouter-Client-IP:{client_ip_address}"'
+    ]
+    # Serverless NEG backends take none of these.
+    for absent in ("timeout_sec", "port_name", "health_checks", "compression_mode"):
+        assert not re.search(rf"^\s*{absent}\s*=", backend, re.M), absent
 
 
 def test_its_regions_are_the_public_apps() -> None:
@@ -68,7 +81,10 @@ def test_its_policy_admits_new_yorks_host_only_and_keeps_the_public_ceiling() ->
         "\"!has(request.headers['host']) || "
         "request.headers['host'].lower() != 'nytokenexchange.com'\""
     )
+    assert "adaptive_protection_config{layer_7_ddos_defense_config{enable=true}}" in compact(policy)
     ceiling = by_priority["1200"]
+    assert setting(ceiling, "action") == '"throttle"'
+    assert re.search(r'src_ip_ranges=\["\*",?\]', compact(ceiling))
     public = block(text, "google_compute_security_policy", "public_edge")
     public_ceiling = re.search(r"rate_limit_options \{.*?\n    \}", public, re.S)
     assert public_ceiling
