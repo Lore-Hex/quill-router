@@ -195,7 +195,7 @@ from trusted_router.schemas import (
     GatewaySettleResponse,
     GatewayValidateRequest,
 )
-from trusted_router.scopes import SCOPE_INFERENCE
+from trusted_router.scopes import BATCH_SCOPE, SCOPE_INFERENCE, batch_marked, batch_only
 
 # Stable injected ports also consumed by the byte-pinned gateway regression oracle.
 from trusted_router.security import lookup_hash_api_key as lookup_hash_api_key
@@ -1228,7 +1228,7 @@ def _authorize_gateway_sync_impl(
             speculation_shadow.boot_verified(boot_context["boot_verified"], boot_auth.kid if boot_auth is not None else "")
     workspace = metadata.workspace if metadata is not None else STORE.get_workspace(api_key.workspace_id)
     gateway_timing_phase("routing_ms")
-    if workspace is None:
+    if workspace is None or workspace.id != api_key.workspace_id:
         raise api_error(403, "Workspace is unavailable", ErrorType.FORBIDDEN)
     if workspace_billing_paused(workspace):
         if settings.speculative_provider_shadow_enabled:
@@ -2620,7 +2620,7 @@ def _gateway_validate_sync(
         raise api_error(401, "Invalid API key", ErrorType.INVALID_API_KEY)
     _assert_gateway_key_scope(api_key)
     workspace = STORE.get_workspace(api_key.workspace_id)
-    if workspace is None:
+    if workspace is None or workspace.id != api_key.workspace_id:
         raise api_error(403, "Workspace is unavailable", ErrorType.FORBIDDEN)
     assert_workspace_billing_active(workspace)
     from trusted_router.services.gateway_contract_warnings import report_gateway_contract_rejection
@@ -2668,6 +2668,9 @@ def _gateway_key_info_sync(
     if api_key is None or api_key.disabled or is_api_key_expired(api_key.expires_at):
         raise api_error(401, "Invalid API key", ErrorType.INVALID_API_KEY)
     _assert_gateway_key_scope(api_key)
+    workspace = STORE.get_workspace(api_key.workspace_id)
+    if workspace is None or workspace.id != api_key.workspace_id or batch_marked(workspace):
+        raise api_error(403, "Workspace is unavailable", ErrorType.FORBIDDEN)
     from trusted_router.routes.keys import self_key_shape
 
     return {"data": self_key_shape(api_key)}
@@ -2909,12 +2912,18 @@ def register(router: APIRouter) -> None:
 def _gateway_authorize_metadata(
     body: GatewayAuthorizeRequest, *, boot_kid: str | None = None,
 ) -> tuple[Any, Any, dict[str, Any] | None, Any]:
-    # Hash-based callers retain their existing precedence/fallback semantics.
+    # Preserve hash-first lookup. When both selectors resolve, require agreement.
     # Enclaves send lookup hashes; Spanner can hydrate that entire chain at once.
     resolve = getattr(STORE, "gateway_api_key_auth_context", None)
     if not body.api_key_hash and body.api_key_lookup_hash and callable(resolve):
         context = resolve(body.api_key_lookup_hash, boot_kid=boot_kid)
         api_key = context.api_key if context is not None else None
+        if api_key is not None and api_key.lookup_hash != body.api_key_lookup_hash:
+            raise api_error(401, "Invalid API key", ErrorType.INVALID_API_KEY)
+        if context is not None and context.workspace is not None and (
+            context.workspace.id != context.api_key.workspace_id or batch_marked(context.workspace)
+        ):
+            raise api_error(403, "Workspace is unavailable", ErrorType.FORBIDDEN)
         if api_key is not None and not getattr(api_key, "federated_home", ""):
             return api_key, context, context.byok_rows, context
         # Home revalidation may replace the key AND the shadow workspace.
@@ -3890,8 +3899,12 @@ def _api_key_for_gateway_lookup(
     api_key = None
     if api_key_hash:
         api_key = STORE.get_key_by_hash(api_key_hash)
+        if api_key is not None and api_key.hash != api_key_hash:
+            raise api_error(401, "Invalid API key", ErrorType.INVALID_API_KEY)
     if api_key is None and api_key_lookup_hash:
         api_key = STORE.get_key_by_lookup_hash(api_key_lookup_hash)
+    if api_key is not None and api_key_lookup_hash and api_key.lookup_hash != api_key_lookup_hash:
+        raise api_error(401, "Invalid API key", ErrorType.INVALID_API_KEY)
     if api_key is not None and not getattr(api_key, "federated_home", ""):
         return api_key
     if not api_key_lookup_hash:
@@ -3911,7 +3924,7 @@ def _assert_gateway_key_scope(api_key: Any) -> None:
     enforced".
     """
     scopes = frozenset(api_key.scopes)
-    if scopes and SCOPE_INFERENCE not in scopes:
+    if batch_only(api_key) or (scopes and SCOPE_INFERENCE not in scopes):
         raise api_error(
             403,
             f"API key is missing required scope: {SCOPE_INFERENCE}",
@@ -3994,6 +4007,8 @@ def _federated_key_still_valid(cached: Any | None, lookup_hash: str) -> Any | No
     that is a verdict, not an outage. The negative cache in
     services/federation.py bounds how often a revoked key can ask.
     """
+    if cached is not None and batch_only(cached):
+        raise api_error(403, "API key is unavailable", ErrorType.FORBIDDEN)
     settings = get_settings()
     home = getattr(settings, "federation_home_base_url", "") or ""
     token = getattr(settings, "federation_home_token", "") or ""
@@ -4035,7 +4050,17 @@ def _federated_key_still_valid(cached: Any | None, lookup_hash: str) -> Any | No
         # Home genuinely does not know it: never issued, or REVOKED. Either
         # way this plane must stop serving it, cached copy or not.
         return None
-    return STORE.upsert_federated_api_key(record)
+    if (record.get("lookup_hash") != lookup_hash
+            or type(record.get("key_hash")) is not str or not record["key_hash"]
+            or type(record.get("workspace_id")) is not str or not record["workspace_id"]):
+        raise api_error(401, "Invalid API key", ErrorType.INVALID_API_KEY)
+    if record.get("batch_restriction") is not None or BATCH_SCOPE in (record.get("scopes") or ()):
+        raise api_error(403, "API key is unavailable", ErrorType.FORBIDDEN)
+    refreshed = STORE.upsert_federated_api_key(record)
+    if (refreshed.lookup_hash != lookup_hash or refreshed.hash != record.get("key_hash")
+            or refreshed.workspace_id != record.get("workspace_id") or batch_only(refreshed)):
+        raise api_error(401, "Invalid API key", ErrorType.INVALID_API_KEY)
+    return refreshed
 
 
 def _federated_record_age_seconds(api_key: Any | None) -> float:

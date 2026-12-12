@@ -29,6 +29,7 @@ from trusted_router.config import Settings
 from trusted_router.errors import api_error, assert_workspace_billing_active, expected_api_error
 from trusted_router.routes.internal._shared import require_internal_gateway
 from trusted_router.routes.internal.gateway import _assert_gateway_key_scope
+from trusted_router.scopes import batch_marked, batch_only
 from trusted_router.storage import STORE
 from trusted_router.storage_key_patch import has_spend_limit
 from trusted_router.storage_models import ApiKey
@@ -155,7 +156,15 @@ def _pool_gate(request: Request, settings: SettingsDep) -> None:
 
 def _lookup_buyer_key(lookup_hash: str) -> ApiKey:
     key = STORE.get_key_by_lookup_hash(lookup_hash)
-    if key is None:
+    if key is None or key.lookup_hash != lookup_hash or batch_only(key):
+        raise api_error(404, "Invalid API key", ErrorType.INVALID_API_KEY)
+    return key
+
+
+def _ordinary_buyer(lookup_hash: str) -> ApiKey:
+    key = _lookup_buyer_key(lookup_hash)
+    workspace = STORE.get_workspace(key.workspace_id)
+    if workspace is None or workspace.id != key.workspace_id or batch_marked(workspace):
         raise api_error(404, "Invalid API key", ErrorType.INVALID_API_KEY)
     return key
 
@@ -186,7 +195,7 @@ def _authorize_register_key(settings: Settings, lookup_hash: str) -> ApiKey:
             ERROR_TYPE_POOL_KEY_CAPPED,
         )
     workspace = STORE.get_workspace(key.workspace_id)
-    if workspace is None:
+    if workspace is None or workspace.id != key.workspace_id:
         raise api_error(403, "Workspace is unavailable", ErrorType.FORBIDDEN)
     if workspace.federated_home:
         raise api_error(
@@ -453,7 +462,7 @@ def register(router: APIRouter) -> None:
         settings: SettingsDep,
     ) -> dict[str, Any]:
         with _map_auction_errors():
-            key = _lookup_buyer_key(body.api_key_lookup_hash)
+            key = _ordinary_buyer(body.api_key_lookup_hash)
             desk = _auction_desk(settings)
             order = desk.cancel_order(order_id=body.order_id, owner=key.workspace_id)
         return {
@@ -472,7 +481,7 @@ def register(router: APIRouter) -> None:
         settings: SettingsDep,
     ) -> dict[str, Any]:
         with _map_auction_errors():
-            key = _lookup_buyer_key(body.api_key_lookup_hash)
+            key = _ordinary_buyer(body.api_key_lookup_hash)
             desk = _auction_desk(settings)
             order = desk.order_status(order_id=body.order_id, owner=key.workspace_id)
         return {

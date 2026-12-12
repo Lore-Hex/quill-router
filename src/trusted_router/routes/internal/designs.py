@@ -11,6 +11,7 @@ from trusted_router.design_jobs import DesignJob
 from trusted_router.errors import api_error
 from trusted_router.routes.internal._shared import require_internal_gateway
 from trusted_router.routes.internal.gateway import _assert_gateway_key_scope
+from trusted_router.scopes import batch_marked
 from trusted_router.storage import STORE
 from trusted_router.storage_models import ApiKey
 from trusted_router.types import ErrorType
@@ -49,9 +50,12 @@ class _Receipt(_Input):
 
 def _key(body: _Key) -> ApiKey:
     key = STORE.get_key_by_lookup_hash(body.api_key_lookup_hash)
-    if key is None or key.disabled or is_api_key_expired(key.expires_at):
+    if key is None or key.lookup_hash != body.api_key_lookup_hash or key.disabled or is_api_key_expired(key.expires_at):
         raise api_error(401, "Invalid API key", ErrorType.INVALID_API_KEY)
     _assert_gateway_key_scope(key)
+    workspace = STORE.get_workspace(key.workspace_id)
+    if workspace is None or workspace.id != key.workspace_id or batch_marked(workspace):
+        raise api_error(403, "Workspace is unavailable", ErrorType.FORBIDDEN)
     return key
 
 

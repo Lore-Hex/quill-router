@@ -282,7 +282,8 @@ func ParseKey(body string) KeyFacts {
 		k.Reason = ReasonKeyDisabled
 	case !readable:
 		k.Reason = ReasonKeyExpiresAt
-	case len(scopes) > 0 && !slices.Contains(scopes, "inference"):
+	case f.set("batch_restriction") || slices.Contains(scopes, "batch:run") ||
+		(len(scopes) > 0 && !slices.Contains(scopes, "inference")):
 		k.Reason = ReasonKeyScope
 	case federated != "":
 		k.Reason = ReasonKeyFederated
@@ -399,6 +400,7 @@ const maxKeyUsageShards = 64
 // runs them): each is read here, or needs no reading, as each says. A field
 // the route starts to consult fails the vector test until it is listed.
 var consultedKeyFields = map[string]string{
+	"batch_restriction":          "key_scope",
 	"creator_user_id":            "CreatorUserID, used to derive the direct OpenAI pseudonym",
 	"app_id":                     "key_app",
 	"budget_alert_only":          "Windows.AlertOnly when a window is set (key_shape:budget_alert_only unless a JSON bool); not read otherwise",
@@ -421,6 +423,7 @@ var consultedKeyFields = map[string]string{
 }
 
 var consultedWorkspaceFields = map[string]string{
+	"batch_restriction":    "workspace_unavailable",
 	"origin_policy":        "non-default or malformed: hand off to Python for candidate filtering",
 	"owner_user_id":        "OwnerUserID, the fallback when the key has no creator",
 	"billing_pause_causes": "PauseCauses, workspace_paused",
@@ -583,7 +586,7 @@ func ParseWorkspace(body string, found bool, keyWorkspace string) WorkspaceFacts
 	_, originSet := f["origin_policy"]
 	origin, validOrigin := f.str("origin_policy")
 	switch {
-	case w.Deleted:
+	case w.Deleted || f.set("batch_restriction"):
 		w.Reason = ReasonWorkspaceGone
 	case len(w.PauseCauses) > 0:
 		w.Reason = ReasonWorkspacePaused

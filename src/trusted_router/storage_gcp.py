@@ -67,6 +67,7 @@ from trusted_router.routable_payouts import (
     payout_entity_id,
     validate_routable_release_status,
 )
+from trusted_router.scopes import batch_marked
 from trusted_router.security import lookup_hash_api_key, verify_api_key
 from trusted_router.spend_windows import KeyLimitReserveResult
 from trusted_router.storage import (
@@ -1027,8 +1028,19 @@ class SpannerStore(OperationalAnalyticsReads):
         )
         workspace = self.list_workspaces_for_user(user.id)[0]
         if workspace_name:
-            workspace.name = workspace_name
-            self._write_entity("workspace", workspace.id, workspace)
+            # A concurrent workspace claim must survive a delayed signup.
+            workspace_id = workspace.id
+
+            def rename(transaction: Any) -> Workspace:
+                current = self._read_entity_tx(transaction, "workspace", workspace_id, Workspace)
+                if (current is None or current.id != workspace_id or current.owner_user_id != user.id
+                        or current.deleted or batch_marked(current)):
+                    raise ValueError("Workspace is unavailable")
+                current.name = workspace_name
+                self._write_entity_tx(transaction, "workspace", workspace_id, current)
+                return current
+
+            workspace = self._run_in_transaction(rename)
         raw_key, api_key = self.create_api_key(
             workspace_id=workspace.id,
             name="Signup key",

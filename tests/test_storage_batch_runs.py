@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
 import unittest
@@ -10,8 +11,10 @@ from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Literal, TypeVar
 
 from trusted_router import storage_batch_runs as br
+from trusted_router.scopes import BATCH_RESTRICTION, BATCH_SCOPE
 from trusted_router.services.batch_runs import Binding, Job, Limits, RunRefused
 from trusted_router.storage_codec import json_body
+from trusted_router.storage_models import ApiKey, User, Workspace
 
 _T = TypeVar("_T")
 _Address = tuple[str, str]
@@ -148,9 +151,28 @@ class TestRunTransactions(unittest.TestCase):
 
     def provision(self, limits: Limits = _LIMITS, binding: Binding = _BINDING) -> None:
         owner = binding.api_key_lookup_hash
+        # Synthetic durable identity for each active transaction.
+        fixture_id = "example-" + owner
+        key = ApiKey(
+            fixture_id, "", "", owner, "", "", binding.workspace_id, "example-user",
+            scopes=[BATCH_SCOPE], batch_restriction=BATCH_RESTRICTION, python_admission_only=True,
+            expires_at=dt.datetime.fromtimestamp(binding.work_deadline, dt.UTC).isoformat(),
+        )
+        workspace = Workspace(binding.workspace_id, "", "example-user", batch_restriction=BATCH_RESTRICTION)
+        self.db.rows.update({
+            ("api_key_lookup", owner): json_body({"key_id": fixture_id}),
+            ("api_key", fixture_id): json_body(key),
+            ("workspace", binding.workspace_id): json_body(workspace),
+            ("user", "example-user"): json_body(User("example-user", None)),
+        })
         assignment = "batch_run_binding", owner
         if assignment not in self.db.rows:
             self.db.seed(assignment, binding)
+        # Even a matching role and history cannot reassign the original digest.
+        self.db.seed(("batch_run_workspace", binding.workspace_id), br.WorkspaceRole(binding, True))
+        identity = json_body([binding.workspace_id, binding.run, binding.generation])
+        history = "batch_run_history", hashlib.sha256(identity.encode()).hexdigest()
+        self.db.seed(history, br.WorkspaceHistory(binding))
         self.db.seed(("batch_run_owner", owner), br.Policy(binding, 10, 30, limits, 10))
         run = br.RunState(binding, 10, 30, limits, permission_seconds=10)
         self.db.seed(("batch_run", _run_id(binding)), run)
@@ -276,6 +298,7 @@ class TestRunTransactions(unittest.TestCase):
         self.assertRaises(RunRefused, self.api.issue, _BINDING, _BOOT, 2, 19)
         self.api.halt(_BINDING)
         self.db.rows[_POLICY] = old
+        self.db.seed(("batch_run_workspace", _BINDING.workspace_id), br.WorkspaceRole(_BINDING, True))
         self.assertRaises(RunRefused, self.check)
         self.assertRaises(RunRefused, self.api.classify)
         self.assertFalse(self.api.stop_confirmed(

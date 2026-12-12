@@ -1,10 +1,12 @@
 """Transactional boundary for restricted synthetic batch work.
 
-Only the trusted provisioner creates the write-once owner Binding, policy,
-initial RunState and approved schedule. Never reassign a lookup digest.
-After confirmed stop and reconciliation, use a fresh identity and distinct
-markers for the next run. Retain original rows for cleanup. Never roll back
-or reseed a run. The owner and boot identity come from authenticated server
+Only the trusted provisioner initially claims a fresh, empty workspace.
+Check its empty key index in the same serializable transaction. Install
+permanent restrictions, write-once owner and workspace history, current
+workspace role, policy, initial RunState and approved schedule together.
+Never recycle a digest. Advance the role only after confirmed stop, with
+a new owner-issued key. Keep all original history and restrictions for
+cleanup. Never roll back or reseed a run. The owner and boot identity come from authenticated server
 context. Any refusal or store exception stops the operation.
 
 The store must provide serializable point reads (including absent rows),
@@ -28,6 +30,16 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from typing import Any, Protocol, TypeVar
 
+from trusted_router.gateway_boot import GATEWAY_BOOT_KIND, BootAuthHeader
+from trusted_router.receipt_keys import is_canonical_receipt_kid
+from trusted_router.services.batch_classification import (
+    PATH,
+    Classification,
+    Pin,
+    Query,
+    check_identity,
+    verify_query,
+)
 from trusted_router.services.batch_runs import (
     Binding,
     Job,
@@ -37,6 +49,7 @@ from trusted_router.services.batch_runs import (
     RunRefused,
 )
 from trusted_router.storage_codec import json_body
+from trusted_router.storage_models import ApiKey, GatewayBoot, User, Workspace
 
 _T = TypeVar("_T")
 _Sample = Callable[[], int]
@@ -59,6 +72,30 @@ def _integer(value: int, low: int, high: int) -> None:
 def _boot(boot_id: str) -> None:
     if type(boot_id) is not str or not re.fullmatch("[a-f0-9]{32}", boot_id):
         raise RunRefused("invalid boot")
+
+
+@dataclass(frozen=True, repr=False)
+class WorkspaceHistory:
+    binding: Binding
+
+
+@dataclass(frozen=True, repr=False)
+class WorkspaceRole:
+    """Keep the previous binding even while there is no active run."""
+
+    binding: Binding
+    active: bool
+
+    def __post_init__(self) -> None:
+        if type(self.active) is not bool:
+            raise RunRefused("invalid workspace role")
+
+
+def _workspace_run(binding: Binding) -> str:
+    # One owner for each workspace, run and generation. Leave the digest
+    # and deadline out of this address and compare the entire stored value.
+    identity = [binding.workspace_id, binding.run, binding.generation]
+    return hashlib.sha256(json_body(identity).encode()).hexdigest()
 
 
 @dataclass(frozen=True, repr=False)
@@ -189,6 +226,8 @@ class _Record:
 
 _KINDS = {
     Binding: "batch_run_binding",
+    WorkspaceHistory: "batch_run_history",
+    WorkspaceRole: "batch_run_workspace",
     Policy: "batch_run_owner",
     RunState: "batch_run",
     Slot: "batch_run_slot",
@@ -196,6 +235,8 @@ _KINDS = {
     Permission: "batch_run_permission",
 }
 _NESTED: dict[type[Any], dict[str, type[Any]]] = {
+    WorkspaceHistory: {"binding": Binding},
+    WorkspaceRole: {"binding": Binding},
     Policy: {"binding": Binding, "limits": Limits},
     RunState: {"binding": Binding, "limits": Limits},
     Slot: {"binding": Binding, "shape": Shape},
@@ -275,24 +316,94 @@ class BatchRuns:
             raise RunRefused("different owner")
         if self._require(tx, Binding, self._owner) != binding:
             raise RunRefused("different owner assignment")
+        if self._require(tx, WorkspaceHistory, _workspace_run(binding)).binding != binding:
+            raise RunRefused("different workspace assignment")
         run = self._require(tx, RunState, _scope(binding))
         if run.binding != binding:
             raise RunRefused("different run")
         return run
 
+    def _identity(self, tx: Any, *, assigned: bool, valid_until: int) -> None:
+        get = self._store._read_entity_tx
+        lookup = get(tx, "api_key_lookup", self._owner, dict)
+        if not lookup or type(lookup.get("key_id")) is not str or not lookup["key_id"]:
+            raise RunRefused("missing batch identity")
+        key = get(tx, "api_key", lookup["key_id"], ApiKey)
+        if key is None or key.hash != lookup["key_id"] or key.workspace_id != self._workspace:
+            raise RunRefused("different batch identity")
+        workspace = get(tx, "workspace", self._workspace, Workspace)
+        if workspace is None:
+            raise RunRefused("missing batch workspace")
+        check_identity(
+            key, workspace, lookup_hash=self._owner, assigned=assigned, valid_until=valid_until,
+        )
+        if assigned:
+            owner = get(tx, "user", workspace.owner_user_id, User)
+            if (owner is None or owner.id != workspace.owner_user_id
+                    or owner.disabled is not False or owner.suspended is not False):
+                raise RunRefused("invalid workspace owner")
+
     def _current(self, tx: Any) -> tuple[Run, Policy]:
         policy = self._require(tx, Policy, self._owner)
         run = self._owned(tx, policy.binding)
+        role = self._require(tx, WorkspaceRole, self._workspace)
+        if not role.active or role.binding != policy.binding:
+            raise RunRefused("inactive workspace assignment")
         if (run.starts_at, run.submit_deadline, run.limits, run.permission_seconds) != (
             policy.starts_at, policy.submit_deadline, policy.limits, policy.permission_seconds
         ):
             raise RunRefused("different policy")
+        # Validate every active operation in the committing attempt. A grant
+        # cannot outlive this identity. Historical cleanup uses _owned alone.
+        self._identity(tx, assigned=True, valid_until=run.binding.work_deadline)
         return run, policy
 
     def classify(self) -> Binding:
         def read(tx: Any, sample: _Sample) -> Binding:
             run, _ = self._current(tx)
             return run.classify(self._workspace, self._owner, sample())
+
+        return self._transact(read)
+
+    def identify(
+        self, *, authenticate_service: Callable[[], bool], method: str, path: str, body: bytes,
+        auth: BootAuthHeader | None, pins: tuple[Pin, ...], accepted_images: frozenset[str],
+    ) -> Classification:
+        """Read-only classification. Never cache this in place of admission.
+
+        A pre-resolved owner is only a hint here. Re-read all durable facts
+        in one snapshot on every attempt, including absence of an assignment.
+        The trusted caller supplies current pins, approved images and service
+        authentication, never fields decoded from the query.
+        """
+        if authenticate_service() is not True or method != "POST" or path != PATH:
+            raise RunRefused("invalid classification caller")
+        if type(auth) is not BootAuthHeader or type(auth.kid) is not str or not is_canonical_receipt_kid(auth.kid):
+            raise RunRefused("invalid batch caller")
+        query = Query.parse(body)
+        if query.api_key_lookup_hash != self._owner:
+            raise RunRefused("different batch owner")
+
+        def read(tx: Any, sample: _Sample) -> Classification:
+            query.check_time(sample())
+            get = self._store._read_entity_tx
+            boot = get(tx, GATEWAY_BOOT_KIND, auth.kid, GatewayBoot)
+            verify_query(body, query, auth, boot, pins, accepted_images, self._owner)
+            if self._read(tx, Binding, self._owner) is None:
+                self._identity(tx, assigned=False, valid_until=query.expires_at)
+                if self._read(tx, WorkspaceRole, self._workspace) is not None:
+                    raise RunRefused("reserved batch workspace")
+                if self._read(tx, Policy, self._owner) is not None:
+                    raise RunRefused("incomplete batch assignment")
+                query.check_time(sample())
+                return Classification(query, self._workspace, "ordinary", None)
+            run, _ = self._current(tx)
+            now = sample()
+            query.check_time(now)
+            if query.operation == "create" and query.expires_at > run.submit_deadline:
+                raise RunRefused("submission closed")
+            binding = run.classify(self._workspace, self._owner, now)
+            return Classification(query, self._workspace, "restricted", binding)
 
         return self._transact(read)
 

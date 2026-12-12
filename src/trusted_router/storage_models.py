@@ -280,6 +280,8 @@ class Workspace:
 
     # Missing on historical workspace documents; restrictions are opt-in.
     origin_policy: str = "unrestricted"
+    # Write once. Historical records omit this field.
+    batch_restriction: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         # A pre-cause workspace document can still carry the old migration
@@ -458,6 +460,8 @@ class ApiKey:
     # key has NO usable secret_hash, so it can only ever authenticate through
     # the attested gateway (lookup-hash) path, never the direct raw-bearer one.
     federated_home: str = ""
+    # A restriction independent of scopes and any current authorization.
+    batch_restriction: str | None = field(default=None, repr=False)
 
 
 @dataclass
