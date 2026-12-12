@@ -3,9 +3,18 @@ from dataclasses import replace
 import pytest
 
 from tests.fixture_routes import serve_on_fixture_route
+from tests.lifecycle_clock import pin_request_clock_before
 from trusted_router.catalog_deployment import apply_gateway_admission_holds
 from trusted_router.image_generation import ALIBABA_IMAGES
 from trusted_router.provider_contracts import provider_model_available_from_gateway_region
+from trusted_router.provider_lifecycle import DEEPINFRA_DREX_MAX_RETIREMENT_AT
+
+# Routes with a scheduled retirement: the gateway contract is checked on the
+# side of the cutover where the route is still live.
+_RETIRES_AT = dict.fromkeys(
+    (("deepinfra", "nace-ai/drex-max"), ("deepinfra", "nace-ai/drex-max-finance")),
+    DEEPINFRA_DREX_MAX_RETIREMENT_AT,
+)
 
 
 @pytest.mark.parametrize("provider,model", [
@@ -71,6 +80,8 @@ def test_exact_native_routes_require_a_qualified_gateway(monkeypatch, provider, 
     monkeypatch.setenv("TR_ENVIRONMENT", "production")
     monkeypatch.delenv("TR_PRIMARY_REGION", raising=False)
     monkeypatch.setenv("TR_SERVING_REGION", region)
+    if (provider, model) in _RETIRES_AT:
+        pin_request_clock_before(monkeypatch, _RETIRES_AT[provider, model])
     origins = {
         "google/gemini-nano-banana-3": "gemini-nano-banana-3",
         "fish-audio/s2-pro": "s2-pro",

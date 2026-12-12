@@ -142,6 +142,10 @@ DEEPINFRA_PHI_4_RETIREMENT_AT = datetime(2026, 12, 31, 0, 0, tzinfo=UTC)
 DEEPINFRA_LING_30_FLASH_RETIREMENT_AT = datetime(2026, 12, 15, 0, 0, tzinfo=UTC)
 # DeepInfra retires inclusionAI/LingSante-3.1-air-VL at 21:31 UTC on 10 Jan 2027.
 DEEPINFRA_LINGSANTE_31_AIR_VL_RETIREMENT_AT = datetime(2027, 1, 10, 21, 31, tzinfo=UTC)
+# DeepInfra deprecates nace-ai/drex-max and drex-max-finance at 06:27 UTC on
+# 19 Dec 2026 (its public model list: deprecated 1797661632 / 1797661637) and
+# then redirects both to the different model nace-ai/drex-max-v2.
+DEEPINFRA_DREX_MAX_RETIREMENT_AT = datetime(2026, 12, 19, 6, 27, tzinfo=UTC)
 # Tinfoil deprecates nomic-embed-text on 15 Dec 2026 (date only, so 00:00 UTC).
 TINFOIL_NOMIC_EMBED_TEXT_RETIREMENT_AT = datetime(2026, 12, 15, 0, 0, tzinfo=UTC)
 # Boundless's November 24 notices stop serving 18 models on Thursday 26 Nov
@@ -1891,6 +1895,19 @@ _RETIREMENTS = (
         model_ids=frozenset({"inclusionai/lingsante-3.1-air-vl"}),
         upstream_ids=frozenset({"inclusionAI/LingSante-3.1-air-VL"}),
         effective_at=DEEPINFRA_LINGSANTE_31_AIR_VL_RETIREMENT_AT,
+    ),
+    # DeepInfra's notice deprecates nace-ai/drex-max and nace-ai/drex-max-finance;
+    # requests after the cutover are redirected to nace-ai/drex-max-v2, a
+    # different model. An earlier email said 2027-01-11; DeepInfra's public
+    # https://api.deepinfra.com/models/list now marks both deprecated at
+    # 2026-12-19 06:27:12Z / 06:27:17Z, so the earlier minute is used. TR must
+    # not serve v2 under the old names, so no replacement is quoted. DeepInfra
+    # is the only provider routing these decision models.
+    _Retirement(
+        provider="deepinfra",
+        model_ids=frozenset({"nace-ai/drex-max", "nace-ai/drex-max-finance"}),
+        upstream_ids=frozenset({"nace-ai/drex-max", "nace-ai/drex-max-finance"}),
+        effective_at=DEEPINFRA_DREX_MAX_RETIREMENT_AT,
     ),
     # Tinfoil's December 8 notice deprecates nomic-embed-text on 15 December
     # 2026 (date only, so 00:00 UTC) and points to its qwen-embed-text (Qwen3
