@@ -6086,8 +6086,11 @@ def public_model_section_html(settings: Settings, model_id: str, section: str) -
     section_url = f"https://{settings.trusted_domain}{section_path}"
     label = MODEL_SEO_SECTION_LABELS[section]
     seo_name = _seo_model_name(model)
-    measured = measured_for_model(model.id, test_mode=settings.environment == "test")
+    measured = measured_for_model(model.id, test_mode=test_mode, include_snapshot_time=section == "performance")
     performance_summary = None
+    speed_rows = []
+    completion_rows = []
+    snapshot_at = None
     measured_hosts = len({
         str(row["provider"]) for row in measured
         if _sample_count(row) > 0 or int(row.get("throughput_sample_count") or 0) > 0
@@ -6097,6 +6100,13 @@ def public_model_section_html(settings: Settings, model_id: str, section: str) -
         # in their original order, after the measured comparison routes.
         measured = sorted(measured, key=lambda row: -(_measured_throughput(row) or 0))
         performance_summary = _model_speed_summary(model, measured)
+        speed_rows = [row for row in measured if _measured_throughput(row) is not None]
+        completion_rows = sorted(
+            (row for row in measured if _has_measured_completion(row)),
+            key=lambda row: row["p50_completion_ms"],
+        )
+        if measured and (generated_at := measured[0].get("snapshot_at")):
+            snapshot_at = datetime.fromisoformat(generated_at).astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
     section_indexable = _model_section_indexable(model, section, measured)
     model_view = _model_detail_view(model, active_section=section, test_mode=test_mode)
     hero_label, hero_pitch = _model_hero(model, model_view)
@@ -6123,6 +6133,12 @@ def public_model_section_html(settings: Settings, model_id: str, section: str) -
             benchmark_scores=scores_for_model(model.id),
             measured=measured,
             performance_summary=performance_summary,
+            measured_throughput=_measured_throughput,
+            has_measured_completion=_has_measured_completion,
+            provider_display_name=_provider_display_name,
+            speed_rows=speed_rows,
+            completion_rows=completion_rows,
+            snapshot_at=snapshot_at,
             json_ld_blob=_model_section_json_ld(
                 settings,
                 model,
@@ -7690,9 +7706,22 @@ _RERANK_PRICING_DESCRIPTION_TAILS = ("The query counts once per document.", "Pri
 _RERANK_API_DESCRIPTION_TAILS = ("Rerank is not yet on AWS or Azure.", "See the docs for the request format.")
 
 
+def _has_throughput_samples(row: Mapping[str, Any]) -> bool:
+    return int(row.get("throughput_sample_count") or 0) >= 2
+
+
 def _measured_throughput(row: Mapping[str, Any]) -> float | None:
     value = row.get("p50_tokens_per_second")
-    return float(value) if value is not None and int(row.get("throughput_sample_count") or 0) >= 2 else None
+    return float(value) if value is not None and _has_throughput_samples(row) else None
+
+
+def _has_measured_completion(row: Mapping[str, Any]) -> bool:
+    return (
+        _has_throughput_samples(row)
+        and row.get("p50_completion_ms") is not None
+        and row.get("p95_completion_ms") is not None
+        and row.get("p50_completion_output_tokens") is not None
+    )
 
 
 def _has_throughput_comparison(measured: Sequence[Mapping[str, Any]]) -> bool:

@@ -82,11 +82,17 @@ def measured_snapshot(*, test_mode: bool = False) -> dict[str, Any]:
         return payload
 
 
-def measured_for_model(model_id: str, *, test_mode: bool = False) -> list[dict[str, Any]]:
+def measured_for_model(
+    model_id: str, *, test_mode: bool = False, include_snapshot_time: bool = False
+) -> list[dict[str, Any]]:
     """Per-provider measured rows for one model (a model can be served by more
     than one provider; each is a distinct sample group)."""
     snapshot = measured_snapshot(test_mode=test_mode)
-    return [row for row in snapshot["models"] if row["model"] == model_id]
+    rows = [row for row in snapshot["models"] if row["model"] == model_id]
+    if include_snapshot_time:
+        # Keep captions tied to this snapshot, even across a cache refresh.
+        return [dict(row, snapshot_at=snapshot.get("generated_at")) for row in rows]
+    return rows
 
 
 def measured_for_provider(provider: str, *, test_mode: bool = False) -> dict[str, Any]:

@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
+from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 
 from tests.fixture_routes import serve_on_fixture_route
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.storage import STORE, ProviderBenchmarkSample
+from trusted_router.types import UsageType
 
 
 def _settings() -> Settings:
@@ -33,7 +37,7 @@ def _seed(provider: str, model: str, *, ttft: int, ttfb: int, count: int = 4) ->
                 provider=provider,
                 provider_name=provider.title(),
                 status="success",
-                usage_type="Credits",
+                usage_type=UsageType.CREDITS,
                 streamed=True,
                 first_token_milliseconds=ttft,
                 ttfb_milliseconds=ttfb,
@@ -98,7 +102,7 @@ def test_performance_comparison_sort_summary_and_metadata(monkeypatch: pytest.Mo
     from trusted_router import dashboard
 
     model = dashboard.MODELS["deepseek/deepseek-v4.1-flash-1017"]
-    rows = [
+    rows: list[dict[str, object]] = [
         {"provider": "wafer", "p50_tokens_per_second": None, "throughput_sample_count": 0},
         {"provider": "inceptron", "p50_tokens_per_second": 200.0, "throughput_sample_count": 3, "p50_ttft_ms": 378,
          "p50_completion_ms": 1234, "p95_completion_ms": 2345, "p50_completion_output_tokens": 246.8},
@@ -112,6 +116,28 @@ def test_performance_comparison_sort_summary_and_metadata(monkeypatch: pytest.Mo
     monkeypatch.setattr(dashboard, "measured_for_model", lambda *_args, **_kwargs: measured)
     body = dashboard.public_model_section_html(_settings(), model.id, "performance")
     assert body is not None
+    speed, completion = BeautifulSoup(body, "html.parser").select("figure.performance-chart")
+    assert "Output speed by provider" in speed.get_text()
+    assert "Time to complete a response" in completion.get_text()
+    assert "Answer lengths differ" in completion.get_text()
+    assert [a["href"] for a in speed.select("a")] == ["/providers/lyceum", "/providers/inceptron"]
+    assert [a.get_text() for a in completion.select("a")] == ["Inceptron", "Lyceum"]
+    assert [r["style"] for r in speed.select("[aria-hidden=true] .rollup-bar-fill")] == [
+        "width: 100.00%", "width: 63.49%",
+    ]
+    # Both percentiles use the longest p95 as their common scale.
+    assert [r["style"] for r in completion.select(".rollup-bar-fill:last-child")] == [
+        "width: 49.36%", "width: 64.00%",
+    ]
+    assert [r["style"] for r in completion.select(".performance-p95")] == [
+        "width: 93.80%", "width: 100.00%",
+    ]
+    assert "315 tok/s n=4" in speed.get_text(" ", strip=True)
+    assert "1.23 s · ~247 tok p95 2.35 s · n=3" in completion.get_text(" ", strip=True)
+    for chart in (speed, completion):
+        assert "pearl" not in str(chart)
+        assert "Top 15" not in chart.get_text()
+        assert "24-hour window" in chart.get_text()
     table = body.split('<table class="leaderboard-table">')[1].split('</table>')[0]
     positions = [table.index(f'/providers/{slug}"') for slug in ("lyceum", "inceptron", "wafer", "pearl", "engy")]
     assert positions == sorted(positions)
@@ -153,10 +179,56 @@ def test_performance_comparison_sort_summary_and_metadata(monkeypatch: pytest.Mo
     body = dashboard.public_model_section_html(_settings(), model.id, "performance")
     assert body and "Fastest measured host" in body
     assert "fastest to complete" not in body
+    assert "Output speed by provider" in body
+    assert "Time to complete a response" not in body
     measured[1]["throughput_sample_count"] = 1
     body = dashboard.public_model_section_html(_settings(), model.id, "performance")
     assert body and "Fastest measured host" not in body
     assert "fastest to complete" not in body
+    assert "performance-charts" not in body
+    assert "<figure" not in body
+
+
+def test_performance_chart_limits_and_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
+    from trusted_router import dashboard, measured
+
+    model_id = "deepseek/deepseek-v4.1-flash-1017"
+    name = 'Research & <em>"Compute"</em>'
+    monkeypatch.setitem(dashboard.PROVIDERS, "lyceum", replace(dashboard.PROVIDERS["lyceum"], name=name))
+    rows = [
+        {
+            "model": model_id, "provider": "lyceum" if i == 9 else f"host-{i}",
+            "sample_count": 0, "throughput_sample_count": 2, "p50_tokens_per_second": i * 10,
+            "p50_completion_ms": i * 100, "p95_completion_ms": i * 200,
+            "p50_completion_output_tokens": i * i,
+        }
+        for i in range(1, 19)
+    ]
+    snapshot = {"models": rows, "generated_at": "2026-12-12T17:45:00.000Z"}
+    monkeypatch.setattr(measured, "measured_snapshot", lambda **kwargs: snapshot)
+    body = dashboard.public_model_section_html(_settings(), model_id, "performance")
+    assert body is not None
+    page = BeautifulSoup(body, "html.parser")
+    speed, completion = page.select("figure.performance-chart")
+    for chart in (speed, completion):
+        assert "Top 15 of 18" in chart.get_text()
+        assert "2026-12-12 17:45 UTC" in chart.get_text()
+        assert len(chart.select("a")) == 15
+        assert name in chart.get_text()
+        assert not chart.select("em")
+    assert speed.select("a")[-1]["href"] == "/providers/host-4"
+    assert completion.select("a")[-1]["href"] == "/providers/host-15"
+    assert completion.select(".performance-p95")[-1]["style"] == "width: 100.00%"
+    assert len(page.select(".leaderboard-table tbody tr")) == 18
+    assert "snapshot_at" not in rows[0]
+
+    # Older snapshots still support speed comparisons. Each completion field
+    # is required, even when there are enough throughput samples.
+    for field in ("p50_completion_ms", "p95_completion_ms", "p50_completion_output_tokens"):
+        snapshot["models"] = [{k: v for k, v in row.items() if k != field} for row in rows]
+        body = dashboard.public_model_section_html(_settings(), model_id, "performance")
+        assert body and "Output speed by provider" in body
+        assert "Time to complete a response" not in body
 
 
 def test_all_hosts_models_enter_sitemap_only_with_measurements(monkeypatch: pytest.MonkeyPatch) -> None:

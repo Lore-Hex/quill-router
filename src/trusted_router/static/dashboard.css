@@ -723,6 +723,55 @@ input, select { width:100%; border:1px solid var(--line); border-radius:var(--tr
   .region-list { max-height:none; }
 }
 
+/* Per-model performance. Each figure shares column widths across all providers. */
+.performance-charts {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:flex-start;
+  gap:24px;
+  margin:24px 0;
+}
+.performance-chart {
+  flex:1 1 440px;
+  min-width:0;
+  margin:0;
+  border-block:1px solid var(--border-default);
+  overflow-wrap:anywhere;
+  font-size:13px;
+  line-height:1.4;
+}
+.performance-chart figcaption {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:baseline;
+  gap:4px 12px;
+  padding:16px 0;
+  color:var(--text-muted);
+}
+.performance-chart h4 { margin:0 auto 0 0; font-size:18px; }
+.performance-chart figcaption span { width:100%; }
+.performance-row {
+  display:flex;
+  gap:10px;
+  align-items:center;
+  padding:6px 0;
+  border-top:1px solid var(--border-hairline);
+}
+.performance-row a { flex:0 0 25%; min-width:0; font-weight:600; }
+.performance-row .rollup-bar-track {
+  position:relative;
+  flex:1;
+  border-radius:0;
+  background:var(--tr-color-surface-selected);
+  color:var(--tr-color-line-strong);
+}
+.performance-row:first-of-type .rollup-bar-track { color:var(--tr-color-accent-base); }
+.performance-row .rollup-bar-fill { min-width:0; background:currentcolor; }
+.performance-p95 { position:absolute; left:0; top:0; opacity:.4; }
+.performance-value { width:6em; text-align:right; font-variant-numeric:tabular-nums; }
+.performance-completion .performance-value { width:10em; max-width:44%; }
+.performance-value .lb-sample-count { display:block; margin:0; font-size:12px; }
+
 /* Performance leaderboard tables */
 .leaderboard-page .status-section + .status-section { margin-top:18px; }
 .leaderboard-table-wrap { overflow-x:auto; }
