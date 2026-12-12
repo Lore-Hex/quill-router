@@ -1641,7 +1641,7 @@ If every model agrees on the wrong answer, report the shared blind spot instead 
         title="Socrates-1.1 just scored 72 on Terminal-Bench Hard",
         description=(
             "TrustedRouter Socrates-1.1 scored 72% on Terminal-Bench Hard. "
-            "No model has a monopoly on knowledge."
+            "See how a fast worker uses advice from a panel of models to solve terminal tasks."
         ),
         published_date="2026-06-29",
         source_label=None,
