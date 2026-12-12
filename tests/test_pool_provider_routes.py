@@ -581,6 +581,8 @@ def test_c5_create_offer_percent_and_fixed_price_and_errors(
         "professional|moonshotai/kimi-k3",  # wrong grade for kimi-k3
         "professional|deepseek/deepseek-v4.1-flash-1017",  # tinfoil's model, not chutes'
         "advanced|openai/gpt-5.5",  # not offerable
+        "efficient|deepseek/deepseek-v4-flash-0731",  # held Chutes deployment
+        "efficient-open|deepseek/deepseek-v4-flash-0731",
     ):
         r = client.post(
             "/provider/chutes/offers",
@@ -603,11 +605,12 @@ def test_c5_create_offer_percent_and_fixed_price_and_errors(
     )
 
     # 5. Bad limit, bad capacity, unmanaged workspace.
+    valid_choice = "professional-open|z-ai/glm-5.2"
     r_lim = client.post(
         "/provider/chutes/offers",
         data={
             "csrf_token": tok,
-            "choice": "efficient|deepseek/deepseek-v4-flash-0731",
+            "choice": valid_choice,
             "limit_kind": "percent",
             "limit_percent": "-5",
             "max_concurrency": "5",
@@ -622,7 +625,7 @@ def test_c5_create_offer_percent_and_fixed_price_and_errors(
         "/provider/chutes/offers",
         data={
             "csrf_token": tok,
-            "choice": "efficient|deepseek/deepseek-v4-flash-0731",
+            "choice": valid_choice,
             "limit_kind": "percent",
             "limit_percent": "80",
             "max_concurrency": "1.5",
@@ -637,7 +640,7 @@ def test_c5_create_offer_percent_and_fixed_price_and_errors(
         "/provider/chutes/offers",
         data={
             "csrf_token": tok,
-            "choice": "efficient|deepseek/deepseek-v4-flash-0731",
+            "choice": valid_choice,
             "limit_kind": "percent",
             "limit_percent": "80",
             "max_concurrency": "5",
@@ -654,7 +657,7 @@ def test_c5_create_offer_percent_and_fixed_price_and_errors(
         "/provider/chutes/offers",
         data={
             "csrf_token": tok,
-            "choice": "efficient|deepseek/deepseek-v4-flash-0731",
+            "choice": valid_choice,
             "limit_kind": "percent",
             "limit_percent": "80",
             "max_concurrency": "5",
@@ -668,12 +671,12 @@ def test_c5_create_offer_percent_and_fixed_price_and_errors(
 
     # 7. Grade not yet open in exchange DB -> ?error=grade_closed.
     monkeypatch.setattr(pool_portal, "selling_allowed", lambda _s, _p, _wid: True)
-    fake.book.grades.discard("efficient")
+    fake.book.grades.discard("professional-open")
     r_closed = client.post(
         "/provider/chutes/offers",
         data={
             "csrf_token": tok,
-            "choice": "efficient|deepseek/deepseek-v4-flash-0731",
+            "choice": valid_choice,
             "limit_kind": "percent",
             "limit_percent": "80",
             "max_concurrency": "5",
@@ -922,10 +925,10 @@ def test_c6_turn_on_blocks_non_offerable_disallowed_and_suspended_while_allowing
     monkeypatch.setattr(pool_portal, "selling_allowed", lambda _s, _p, _wid: False)
     fake.book.place_offer(
         offer_id="off-gated",
-        grade="efficient",
+        grade="advanced",
         owner=ws.id,
         provider="chutes",
-        model="deepseek/deepseek-v4-flash-0731",
+        model="moonshotai/kimi-k3",
         limit_bps=8_500,
         max_concurrency=5,
     )
