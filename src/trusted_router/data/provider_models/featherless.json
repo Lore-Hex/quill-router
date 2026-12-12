@@ -594,7 +594,7 @@
       "input_token_price_per_m": 300000,
       "output_token_price_per_m": 1200000,
       "supported_features": [],
-      "routable_reason": "provider-canary-failed"
+      "routable_reason": "awaiting-canary"
     },
     {
       "display_name": "Qwen/Qwen3.5-27B",
@@ -3538,7 +3538,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000
     },
@@ -4496,7 +4496,7 @@
       "context_length": 32768,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 50000,
       "output_token_price_per_m": 100000
     },
@@ -5277,7 +5277,7 @@
   ],
   "source": "https://api.featherless.ai/v1/models",
   "pricing_source": "https://featherless.ai/docs/request-pricing-and-credits",
-  "generated_at": "2026-12-12T11:28:22Z",
+  "generated_at": "2026-12-12T12:02:16Z",
   "price_scale": "microdollars_per_million",
   "model_count": 216
 }
