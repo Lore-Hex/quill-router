@@ -193,6 +193,19 @@ else
 fi
 wait_index_read_write tr_lease_by_id
 
+# docs/design/fast-admission-terminals.md, section 4.1: the auditor's
+# retirement sweep lists the closed leases not yet retired by a seek on
+# (state = 'closed', retire_at IS NULL), and the rotation runbook lists every
+# lease not yet retired the same way, a state at a time. No column is
+# derived for it: a stored generated column would rewrite every lease.
+if index_exists tr_lease_by_retirement; then
+  log "tr_lease_by_retirement: already present"
+else
+  apply_ddl "CREATE INDEX tr_lease_by_retirement ON tr_lease (state, retire_at)"
+  log "tr_lease_by_retirement: created"
+fi
+wait_index_read_write tr_lease_by_retirement
+
 if table_exists tr_lease_donor; then
   log "tr_lease_donor: already present"
 else

@@ -151,8 +151,30 @@ CREATE TABLE tr_gateway_authorization (
     pricing_snapshot STRING(MAX),
     stage_d_boot_kid STRING(128),
     invocation_nonce STRING(64),
-    gateway_request_id STRING(37)
+    gateway_request_id STRING(37),
+    lease_id STRING(32),
+    zero_reap_at TIMESTAMP,
+    finalized_generation_id STRING(128)
   ) PRIMARY KEY (authorization_id);
+
+-- Production's index of the leased rows by their lease and whether they have
+-- settled (docs/design/fast-admission-terminals.md, section 4.1), as
+-- scripts/deploy/migrate_spend_lease.sh makes it, word for word; a test
+-- holds the two equal, and the migration leaves it alone. "No open row names
+-- this lease" is a seek on (lease, settled = false) that returns nothing,
+-- and the auditor retires a lease only then. An entry moves when its row
+-- settles, in whatever transaction sets settled, so no writer clears
+-- anything; a row with no lease has no entry. created_at is stored for "an
+-- open row of this lease was admitted before T", which reads the lease's
+-- open entries and nothing else.
+CREATE NULL_FILTERED INDEX tr_gateway_authorization_by_lease
+    ON tr_gateway_authorization (lease_id, settled) STORING (created_at);
+
+-- Production's index of the refunds that were a zero reap's (section 4.4):
+-- the settle that follows one finds its row by key, and the gate that says
+-- none is left reads one entry here.
+CREATE NULL_FILTERED INDEX tr_gateway_authorization_by_zero_reap
+    ON tr_gateway_authorization (zero_reap_at);
 
 -- Production's entity table, as scripts/deploy/infra.sh creates
 -- it, word for word: the edge reads an enclave's registered boot from it
@@ -251,6 +273,14 @@ CREATE INDEX tr_lease_by_owner ON tr_lease (owner_node, state);
 -- its ID: this finds the lease's workspace, and with it the lease's packs.
 -- Lease IDs are random, and unique across workspaces.
 CREATE UNIQUE INDEX tr_lease_by_id ON tr_lease (lease_id);
+
+-- The leases by state and retirement (docs/design/fast-admission-terminals.md,
+-- section 4.1). A lease is retired only once its packs are done and no open
+-- authorization names it, which neither its close nor its last pack's mark
+-- comes back to check, so the auditor's retirement sweep seeks (closed, not
+-- retired) here each minute; a retired lease's entry sorts after those, and
+-- the seek does not read it.
+CREATE INDEX tr_lease_by_retirement ON tr_lease (state, retire_at);
 
 -- The allocation per donor shard (§4.2). The spike's choice of form: a row
 -- per donor, so each of the three writers' arithmetic is one conditional
