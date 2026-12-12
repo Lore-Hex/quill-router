@@ -258,25 +258,37 @@ footer p {
   border: 1px solid var(--text);
 }
 
-.speed-mix,
 .plot-caption {
-  align-items: center;
+  align-items: flex-start;
   display: flex;
   flex-wrap: wrap;
   gap: 8px 20px;
   justify-content: space-between;
   font-size: 13px;
   padding: 10px 0;
+  border-block: 1.5px solid var(--text);
+  margin-bottom: 12px;
 }
 
 .speed-mix {
-  border-block: 1.5px solid var(--text);
-  margin: 0 0 12px;
+  margin-left: auto;
+  min-width: 0;
+}
+
+.speed-mix[open] {
+  flex: 1 1 330px;
+}
+
+.speed-mix summary {
+  text-align: right;
+  cursor: pointer;
+  line-height: 28px;
+  color: var(--quality);
 }
 
 .blend {
   display: grid;
-  flex: 1 1 360px;
+  margin: 6px 0 0 auto;
   max-width: 456px;
   font: 12px var(--mono);
   grid-template-columns: auto 9ch minmax(64px, 1fr) 11ch;
@@ -1087,7 +1099,6 @@ footer a {
   .blend {
     grid-template-columns: 9ch minmax(64px, 1fr) 11ch;
     max-width: none;
-    order: -1;
   }
 
   .blend strong {

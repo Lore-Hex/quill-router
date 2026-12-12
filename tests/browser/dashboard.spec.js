@@ -859,13 +859,16 @@ test("model picker blends measured speed without silently joining filtered route
   const slider = page.locator("#weight");
   await expect(slider).toHaveValue("60");
   await expect(top).toHaveText("two");
-  await expect(rows).toContainText("50 ms TTFT via Instant");
+  await expect(slider).toBeHidden();
+  await expect(page.locator("#same")).toHaveCount(0);
   await expect(rows).not.toContainText("Filtered");
   await expect(rows).toContainText("TTLT only");
-  await page.locator("#same").check();
   await expect(rows).not.toContainText("Instant");
-  await expect(rows).not.toContainText("finish-only");
   await expect(rows).toContainText("1600 ms TTFT");
+  await expect(page.locator(".model-card.top .route-latency")).toHaveText("~5.0 s TTLT (1K) · 1600 ms TTFT via Steady");
+  await expect(page.locator(".model-card.top .model-metrics")).toContainText("in via Steady");
+  await page.getByText("Advanced", { exact: true }).click();
+  await expect(slider).toBeVisible();
   await slider.fill("10");
   await expect(top).toHaveText("early");
   await slider.fill("100");
@@ -1010,9 +1013,12 @@ for (const width of [390, 1110]) {
     await page.goto("/static/choose-app.html");
     await expect(page.locator(".alias-price").first()).toBeVisible();
     const chart = await page.locator("#triangle").boundingBox();
-    const speed = await page.getByRole("group", { name: "Speed mix" }).boundingBox();
+    const speed = await page.locator(".plot-caption").boundingBox();
     expect(speed.y).toBeGreaterThanOrEqual(chart.y + chart.height - 1);
     expect(speed.y).toBeLessThan(chart.y + chart.height + 12);
+    await expect(page.locator("#weight")).toBeHidden();
+    await page.locator(".speed-mix summary").click();
+    await expect(page.locator("#weight")).toBeVisible();
     const overflow = await page.evaluate(
       () => document.documentElement.scrollWidth - window.innerWidth,
     );

@@ -178,12 +178,15 @@ def _prepaid_task_rates(now: datetime) -> dict[tuple[str, str], float]:
     return {key: row["tps_milli"] / 1000 for key, row in best.items()}
 
 
-def choose_catalog_payload(*, test_mode: bool = False) -> dict[str, Any]:
+def choose_catalog_payload(
+    *, test_mode: bool = False, weekly: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     catalog_models = _public_chat_models()
     measured = measured_snapshot(test_mode=test_mode)
     payload = build_choose_catalog_payload(
         catalog_models=catalog_models,
         measured=measured,
+        weekly=weekly,
         prepaid_rates=_prepaid_task_rates(utcnow()),
     )
     payload["catalog_breadth_label"] = public_catalog_claim()
@@ -211,6 +214,7 @@ def build_choose_catalog_payload(
     *,
     catalog_models: list[Model],
     measured: Mapping[str, Any],
+    weekly: Mapping[str, Any] | None = None,
     prepaid_rates: Mapping[tuple[str, str], float] | None = None,
 ) -> dict[str, Any]:
     rates = prepaid_rates or {}
@@ -219,11 +223,15 @@ def build_choose_catalog_payload(
         for level, tier_id in enumerate(_PICKER_TIERS, start=1)
         for model_id in TIER_MODEL_ORDERS[tier_id]
     }
-    measured_by_route = {
-        (str(row.get("model", "")), str(row.get("provider", ""))): row
-        for row in measured.get("models", [])
-        if isinstance(row, Mapping)
-    }
+    def by_route(snapshot: Mapping[str, Any]) -> dict[tuple[str, str], Mapping[str, Any]]:
+        return {
+            (str(row.get("model", "")), str(row.get("provider", ""))): row
+            for row in snapshot.get("models", [])
+            if isinstance(row, Mapping)
+        }
+
+    measured_by_route = by_route(measured)
+    weekly_by_route = by_route(weekly) if weekly and weekly.get("window") == "7d" else {}
     models: list[dict[str, Any]] = []
     catalog_route_count = 0
     catalog_provider_slugs: set[str] = set()
@@ -235,7 +243,9 @@ def build_choose_catalog_payload(
         # Supplement the active catalog, never revive a model solely from
         # historical traffic or pull in its unmeasured sibling routes.
         if not endpoints or (quality is None and not any(
-            (model.id, endpoint.provider) in measured_by_route for endpoint in endpoints
+            (model.id, endpoint.provider) in measured_by_route
+            or (model.id, endpoint.provider) in weekly_by_route
+            for endpoint in endpoints
         )):
             continue
         endpoint_rows = [
@@ -244,6 +254,8 @@ def build_choose_catalog_payload(
                 endpoint,
                 measured_by_route.get((model.id, endpoint.provider)),
                 rates.get((model.id, endpoint.provider)) if endpoint.usage_type == "Credits" else None,
+                weekly=weekly_by_route.get((model.id, endpoint.provider))
+                if endpoint.usage_type == "Credits" else None,
             )
             for endpoint in endpoints
         ]
@@ -340,12 +352,14 @@ def _endpoint_row(
     endpoint: ModelEndpoint,
     measured: Mapping[str, Any] | None,
     prepaid_rate: float | None = None,
+    *,
+    weekly: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     provider = PROVIDERS[endpoint.provider]
     tier = endpoint_privacy_tier(endpoint)
     policy_url = endpoint_provider_policy_url(endpoint)
     performance: dict[str, Any] | None = None
-    if measured is not None or prepaid_rate is not None:
+    if measured is not None or weekly is not None or prepaid_rate is not None:
         measured = measured or {}
         performance = {
             "sample_count": int(measured.get("sample_count") or 0),
@@ -353,6 +367,21 @@ def _endpoint_row(
             **_latency_metrics(measured),
             "last_seen": measured.get("last_seen"),
         }
+        # The windows overlap: never add counts or average medians. Prefer
+        # today's timing for each metric; historical speed is not live uptime.
+        if weekly is not None:
+            older = _latency_metrics(weekly)
+            start, finish = older["p50_ttft_ms"], older["estimated_ttlt_ms"]
+            if performance["p50_ttft_ms"] is None and start and (
+                not performance["estimated_ttlt_ms"] or start <= performance["estimated_ttlt_ms"]
+            ):
+                performance["p50_ttft_ms"] = start
+                performance["ttft_source"] = "benchmark_7d"
+            if performance["estimated_ttlt_ms"] is None and finish and (
+                finish >= (performance["p50_ttft_ms"] or 1)
+            ):
+                performance["estimated_ttlt_ms"] = finish
+                performance["ttlt_source"] = "benchmark_7d"
         # Like the probes, streamed generation speed is output / total elapsed.
         # A short first-token time alone never implies a fast completion.
         if performance["estimated_ttlt_ms"] is None and prepaid_rate and prepaid_rate > 0:

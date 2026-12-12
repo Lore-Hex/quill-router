@@ -82,7 +82,6 @@
     speed: "any",
     metric: "ttlt",
     finishWeight: 0.6,
-    same: false,
     domain: null,
     selected: null,
     comparison: null,
@@ -208,10 +207,6 @@
     const first = routeTime(endpoint, "ttft");
     const full = routeTime(endpoint, "ttlt");
     const parts = [];
-    if (facts.fastest.first && facts.fastest.first !== endpoint) {
-      const start = facts.fastest.first;
-      return `~${(full / 1000).toFixed(1)} s TTLT (1K) via ${endpoint.provider_name} · ${routeTime(start, "ttft")} ms TTFT via ${start.provider_name}`;
-    }
     if (first) parts.push(`${first} ms TTFT`);
     if (full) parts.push(`~${(full / 1000).toFixed(1)} s TTLT (1K)`);
     if (state.metric === "ttlt") parts.reverse();
@@ -223,20 +218,18 @@
     let fastest = null;
     const endpoints = endpointsFor(model).filter((endpoint) => {
       const ms = routeTime(endpoint, state.metric);
-      if (state.same && state.finishWeight > 0 && state.finishWeight < 1
-          && (!ms || !routeTime(endpoint, "ttft"))) return false;
       if (limit !== null && (ms === null || ms > limit)) return false;
       if (ms !== null && (!fastest || ms < fastest.ms)) fastest = { endpoint, ms };
       return true;
     });
     if (!endpoints.length) return null;
     if (!model.quality && !endpoints.some((e) => routeTime(e, "ttft") || routeTime(e, "ttlt"))) return null;
-    const cheapest = [...endpoints].sort((left, right) => routePrice(left) - routePrice(right))[0];
+    const pricedEndpoint = [...endpoints].sort((left, right) => routePrice(left) - routePrice(right))[0];
     return {
       model,
       endpoints,
-      cheapest,
-      blendedPrice: routePrice(cheapest),
+      pricedEndpoint,
+      blendedPrice: routePrice(pricedEndpoint),
       fastest,
     };
   }
@@ -286,29 +279,26 @@
     const first = scale(timed.map((f) => routeTime(fastestStart(f), "ttft")));
     const last = scale(timed.map((f) => routeTime(f.fastest.endpoint, "ttlt")));
     // TTLT already includes startup. Blend dimensionless scores, never add the times.
-    return (finish, start) => {
-      const ms = routeTime(start, "ttft");
+    return (endpoint) => {
+      const ms = routeTime(endpoint, "ttft");
       if (state.metric === "ttft") return first(ms);
-      const complete = last(routeTime(finish, "ttlt"));
+      const complete = last(routeTime(endpoint, "ttlt"));
       if (!ms || state.finishWeight === 1) return complete;
       return (1 - state.finishWeight) * first(ms) + state.finishWeight * complete;
     };
   }
 
   function timedOffer(facts, score, valueOnly = false) {
-    const start = !state.same && state.metric === "ttlt" && state.finishWeight < 1 ? fastestStart(facts) : null;
-    const firstMs = start && routeTime(start, "ttft");
     let best = null;
     for (const endpoint of facts.endpoints) {
       const ms = routeTime(endpoint, state.metric);
       if (!ms) continue;
       if (valueOnly && (endpoint.usage_type !== "Credits" || routePrice(endpoint) > VALUE_PRICE_LIMIT
           || ms > speedLevels()[0].limit)) continue;
-      const first = firstMs && firstMs < (routeTime(endpoint, "ttft") ?? Infinity) ? start : endpoint;
-      const speed = score(endpoint, first);
+      const speed = score(endpoint);
       if (!best || speed > best.speed || (speed === best.speed && (ms < best.ms
           || (ms === best.ms && routePrice(endpoint) < routePrice(best.endpoint))))) {
-        best = { ms, endpoint, first, speed };
+        best = { ms, endpoint, speed };
       }
     }
     return best;
@@ -484,7 +474,7 @@
     const displayLevel = facts.model.grade;
     const displayTier = DISPLAY_NAMES[displayLevel];
     return {
-      ...facts, fastest: best, cheapest: best.endpoint, blendedPrice: routePrice(best.endpoint),
+      ...facts, fastest: best, pricedEndpoint: best.endpoint, blendedPrice: routePrice(best.endpoint),
       value, displayLevel, displayTier,
     };
   }
@@ -499,9 +489,8 @@
     const { provider_name: provider, usage_type: usage } = fastest.endpoint;
     pick.appendChild(htmlElement("small", "", `${provider}${usage === "Credits" ? "" : " (" + usage + ")"} · ${displayTier}`));
     if (state.metric === "ttlt" && state.finishWeight < 1) {
-      const first = routeTime(fastest.first, "ttft");
-      const via = fastest.first !== fastest.endpoint ? " via " + fastest.first.provider_name : "";
-      pick.appendChild(htmlElement("small", "", first ? first + " ms TTFT" + via : "TTLT only"));
+      const first = routeTime(fastest.endpoint, "ttft");
+      pick.appendChild(htmlElement("small", "", first ? first + " ms TTFT" : "TTLT only"));
     }
     name.appendChild(pick);
     row.append(name, htmlElement("td", "", formatDollars(blendedPrice)), htmlElement("td", "", timeLabel(fastest.ms)));
@@ -580,7 +569,7 @@
 
   function drawComparison(timed, metric, score) {
     // Exact offers and coordinates depend on filters, not the draggable weights.
-    const key = [state.metric, state.privacy, state.speed, state.quality, state.same, state.finishWeight, dom.includeDecisions.checked].join("/");
+    const key = [state.metric, state.privacy, state.speed, state.quality, state.finishWeight, dom.includeDecisions.checked].join("/");
     if (state.comparison?.key === key) return state.comparison.routes;
     const quickLimit = speedLevels()[0].limit;
     const routes = timed.map((facts) => comparisonRoute(facts, score))
@@ -592,8 +581,6 @@
     }
     const byId = new Map(routes.map((facts) => [facts.model.id, facts]));
     state.comparison = { key, routes, byId, decisions: decisionRows() };
-    const split = routes.filter((r) => r.fastest.first !== r.fastest.endpoint).length;
-    dom.splitSummary.textContent = split ? `${split} ${split === 1 ? "model uses" : "models use"} different start and finish routes` : "";
     if (!byId.has(state.selected)) state.selected = null;
     hideTooltip();
     dom.compareLink.hidden = dom.routeComparison.hidden = !routes.length;
@@ -774,8 +761,8 @@
     ));
 
     const metrics = htmlElement("div", "model-metrics");
-    metrics.appendChild(htmlElement("strong", "", `${formatDollars(facts.cheapest.completion_price_microdollars_per_million_tokens)}/M out`));
-    metrics.appendChild(htmlElement("span", "", `${formatDollars(facts.cheapest.prompt_price_microdollars_per_million_tokens)}/M in via ${facts.cheapest.provider_name}`));
+    metrics.appendChild(htmlElement("strong", "", `${formatDollars(facts.pricedEndpoint.completion_price_microdollars_per_million_tokens)}/M out`));
+    metrics.appendChild(htmlElement("span", "", `${formatDollars(facts.pricedEndpoint.prompt_price_microdollars_per_million_tokens)}/M in via ${facts.pricedEndpoint.provider_name}`));
     metrics.appendChild(htmlElement("span", "", `${formatContext(facts.model.context_length)} context`));
     metrics.appendChild(htmlElement("span", "route-latency", speedText(facts)));
     metrics.appendChild(htmlElement("span", `privacy-badge ${tierClass(state.privacy)}`, `${tierShortLabel(state.privacy)} qualified`));
@@ -902,7 +889,7 @@
     dom.tooltip.appendChild(htmlElement("h3", "", facts.model.name));
     dom.tooltip.appendChild(htmlElement("p", "", `${facts.model.id} · ${facts.displayTier}`));
     dom.tooltip.appendChild(htmlElement("p", "", `${facts.fastest.endpoint.usage_type} · ${tierShortLabel(facts.fastest.endpoint.privacy_tier)} · ${formatDollars(facts.blendedPrice)}/M blended`));
-    dom.tooltip.appendChild(htmlElement("p", "", `${formatDollars(facts.cheapest.prompt_price_microdollars_per_million_tokens)}/M in · ${formatDollars(facts.cheapest.completion_price_microdollars_per_million_tokens)}/M out via ${facts.cheapest.provider_name}`));
+    dom.tooltip.appendChild(htmlElement("p", "", `${formatDollars(facts.pricedEndpoint.prompt_price_microdollars_per_million_tokens)}/M in · ${formatDollars(facts.pricedEndpoint.completion_price_microdollars_per_million_tokens)}/M out via ${facts.pricedEndpoint.provider_name}`));
     dom.tooltip.appendChild(htmlElement("p", "", speedText(facts)));
     positionTooltip(clientX, clientY);
   }
@@ -935,10 +922,8 @@
     const score = speedScores(timed);
     for (const f of timed) {
       f.fastest = timedOffer(f, score);
-      if (state.same) {
-        f.cheapest = f.fastest.endpoint;
-        f.blendedPrice = routePrice(f.cheapest);
-      }
+      f.pricedEndpoint = f.fastest.endpoint;
+      f.blendedPrice = routePrice(f.pricedEndpoint);
     }
     const byMatch = (left, right) => right.matchScore - left.matchScore;
     const ranked = state.preference.speed > 0
@@ -1166,7 +1151,7 @@
       "triangle", "tooltip", "privacy", "privacyNote", "problem", "examples", "guess", "rationale",
       "chartTitle", "chartSummary", "speedLabel", "timingList",
       "compareLink", "routeRows", "routeMetric",
-      "routeComparison", "valueKey", "valueSummary", "weight", "startWeight", "finishWeight", "same", "splitSummary",
+      "routeComparison", "valueKey", "valueSummary", "weight", "startWeight", "finishWeight",
       "decisionKey", "decisionCount", "decisionToggle", "includeDecisions", "decisionRows", "decisionComparison",
       "qualitySegments", "metricSegments", "speedSegments", "qualityWeight", "costWeight", "speedWeight", "loadState",
       "loadText", "resultsTitle", "modelResults", "routeRecommendation", "liveCount",
@@ -1204,10 +1189,6 @@
         buildSegments(dom.metricSegments, METRICS, "metric");
         buildSegments(dom.speedSegments, speedLevels(), "speed");
       }
-      render();
-    });
-    dom.same.addEventListener("change", () => {
-      state.same = dom.same.checked;
       render();
     });
     dom.includeDecisions.addEventListener("change", render);

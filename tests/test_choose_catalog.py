@@ -273,6 +273,61 @@ def test_choose_catalog_uses_first_party_task_time_per_provider(
     assert unranked["models"][0]["endpoints"] == row["endpoints"]
 
 
+def test_weekly_timings_fill_only_missing_exact_credit_metrics(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = MODELS["openai/gpt-5.5"]
+    for key in TIER_MODEL_ORDERS:
+        monkeypatch.setitem(TIER_MODEL_ORDERS, key, ())
+    drop_routes(monkeypatch, model.id)
+    for provider in ("gmi", "together", "openai"):
+        serve_on_fixture_route(monkeypatch, model.id, provider, author="openai")
+    serve_on_fixture_route(monkeypatch, model.id, "gmi", author="openai", usage_type="BYOK")
+    base = {
+        "model": model.id, "provider": "gmi", "sample_count": 10, "uptime": 0.9,
+        "p50_tokens_per_second": 50, "throughput_sample_count": 3,
+        "p50_ttft_ms": 150, "ttft_sample_count": 5,
+    }
+    weekly = {"window": "7d", "models": [
+        base, dict(base, provider="together"), dict(base, provider="openai", model="other"),
+    ]}
+    payload = build_choose_catalog_payload(
+        catalog_models=[model], measured={"models": [
+            dict(base, provider="together", p50_ttft_ms=80, throughput_sample_count=1,
+                 p50_tokens_per_second=500, uptime=1),
+        ]}, weekly=weekly,
+        prepaid_rates={(model.id, "together"): 200},
+    )
+    endpoints = payload["models"][0]["endpoints"]
+    metrics = {(e["provider"], e["usage_type"]): e["performance"] for e in endpoints}
+    assert metrics["gmi", "BYOK"] is None
+    assert metrics["openai", "Credits"] is None
+    old = metrics["gmi", "Credits"]
+    assert old["uptime"] is None and old["last_seen"] is None and old["sample_count"] == 0
+    assert old["p50_ttft_ms"] == 150 and old["estimated_ttlt_ms"] == 20_000
+    assert old["ttft_source"] == old["ttlt_source"] == "benchmark_7d"
+    mixed = metrics["together", "Credits"]
+    assert mixed["p50_ttft_ms"] == 80 and "ttft_source" not in mixed
+    assert mixed["estimated_ttlt_ms"] == 20_000 and mixed["uptime"] == 1
+    assert mixed["ttlt_source"] == "benchmark_7d"
+
+    def metrics_for(today: dict[str, Any], week: dict[str, Any]) -> dict[str, Any]:
+        result = build_choose_catalog_payload(
+            catalog_models=[model], measured={"models": [today]},
+            weekly={"window": "7d", "models": [week]},
+        )
+        return next(e["performance"] for e in result["models"][0]["endpoints"]
+                    if e["provider"] == "gmi" and e["usage_type"] == "Credits")
+
+    fresh = metrics_for(dict(base, ttft_sample_count=1, p50_tokens_per_second=100), base)
+    assert fresh["estimated_ttlt_ms"] == 10_000 and "ttlt_source" not in fresh
+    assert fresh["ttft_source"] == "benchmark_7d"
+    assert metrics_for(dict(base, p50_ttft_ms=25_000), base)["estimated_ttlt_ms"] is None
+    thin = dict(base, throughput_sample_count=1, ttft_sample_count=1)
+    assert not build_choose_catalog_payload(
+        catalog_models=[model], measured={"models": [thin]},
+        weekly={"window": "7d", "models": [thin]},
+    )["models"]
+
+
 def test_task_time_requires_fresh_workload_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
     now = datetime(2026, 12, 11, tzinfo=UTC)
     route = {"model": "a/b", "provider": "host", "ttft_samples": 100, "ttft_ms": 100}
