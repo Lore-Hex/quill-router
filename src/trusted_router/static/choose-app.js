@@ -344,9 +344,9 @@
       }
     }
     const labels = [
-      ["MODEL TIER", 500, 42, "#aa8cff", "middle"],
-      ["LOW COST", 60, 862, "#36d39a", "start"],
-      ["LOW TTLT · 1K", 940, 862, "#f5b642", "end"],
+      ["Intelligence", 500, 42, "#aa8cff", "middle"],
+      ["Low cost", 60, 880, "#36d39a", "start"],
+      ["Speed", 940, 880, "#f5b642", "end"],
     ];
     for (const [label, x, y, fill, anchor] of labels) {
       const text = svgElement("text", { x, y, fill, "text-anchor": anchor, "font-size": 22, "font-weight": 800 });
@@ -384,9 +384,9 @@
     dom.preferenceLayer.replaceChildren();
     const full = state.metric === "ttlt";
     const metric = full ? "TTLT" : "TTFT";
-    dom.speedAxis.textContent = full ? "LOW TTLT · 1K" : "LOW TTFT";
-    dom.speedLabel.textContent = metric;
-    dom.triangle.setAttribute("aria-label", `Model tier, price and ${full ? "estimated time to last token for 1,000 tokens" : "median time to first token"}`);
+    dom.speedAxis.textContent = full ? "Speed" : "First token";
+    dom.speedLabel.textContent = dom.speedAxis.textContent;
+    dom.triangle.setAttribute("aria-label", `Intelligence by model tier, low cost and speed by ${full ? "estimated time to last token for 1,000 tokens" : "median time to first token"}`);
     const timed = ranked.filter((facts) => facts.fastest);
     dom.chartTitle.textContent = full ? "Time to last token · 1K tokens" : "Time to first token";
     dom.chartSummary.textContent = `${timed.length} plotted · ${ranked.length - timed.length} without ${metric}`;

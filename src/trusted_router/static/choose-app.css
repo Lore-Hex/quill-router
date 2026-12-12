@@ -745,6 +745,7 @@ textarea {
 .alias-head {
   align-items: center;
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   justify-content: space-between;
 }
@@ -765,7 +766,6 @@ textarea {
   color: #d9fbe5;
   font-family: var(--mono);
   font-size: 10px;
-  white-space: nowrap;
 }
 
 .route-actions {
@@ -844,6 +844,10 @@ footer a {
     font-size: 28px;
   }
 
+  .triangle > text {
+    font-size: 36px;
+  }
+
   .segments {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -876,10 +880,6 @@ footer a {
   .alias-head {
     align-items: flex-start;
     flex-direction: column;
-  }
-
-  .alias-price {
-    white-space: normal;
   }
 }
 
