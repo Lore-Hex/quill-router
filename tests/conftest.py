@@ -175,6 +175,12 @@ def reset_store() -> None:
     from trusted_router.services import settle_followups
 
     settle_followups.SETTLE_FOLLOW_UPS = settle_followups.SettleFollowUps()
+    # So is the milestone gate: a settle in one test must not close it for
+    # the same workspace id in the next.
+    from trusted_router import acquisition
+
+    with acquisition._usage_check_lock:
+        acquisition._usage_check_after.clear()
 
 
 @pytest.fixture(autouse=True)

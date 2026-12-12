@@ -495,9 +495,10 @@ def record_successful_api_call_safely(
     if "retained_api_usage_7d" in record.milestones:
         _defer_usage_check(workspace_id, 60 * 60 * 24 * 7)
         return
-    # To the fraction of a second: iso_now() drops it, which would close the
-    # gate for up to a second past the seventh day.
-    remaining = RETENTION_MILESTONE_SECONDS - _age_seconds(record.signup_at, dt.datetime.now(dt.UTC).isoformat())
+    # The gate's clock is read before the wall's, so whatever passes between
+    # this and the gate's closing opens it that much early, never late.
+    anchor = time.monotonic()
+    remaining = _seconds_to_retention(record.signup_at, _wall_now())
     if remaining <= 0:
         # The seventh day has come and this call did not claim it: it was
         # made before that day and recorded after (occurred_at). The gate
@@ -505,7 +506,7 @@ def record_successful_api_call_safely(
         return
     # To the seventh day and no further: a call made a moment past it finds
     # the gate open.
-    _defer_usage_check(workspace_id, remaining)
+    _defer_usage_check(workspace_id, remaining, anchor=anchor)
 
 
 def record_credit_purchase(
@@ -1177,6 +1178,31 @@ def _age_seconds(earlier: str, later: str) -> float:
     return max(0.0, (end - start).total_seconds())
 
 
+def _wall_now() -> dt.datetime:
+    return dt.datetime.now(dt.UTC)
+
+
+def _seconds_to_retention(signup_at: str, now: dt.datetime) -> float:
+    """Seconds from `now` until a call made then claims retained usage.
+
+    To the fraction of a second, since a gate closed for a whole one would
+    shut out the first call past the seventh day. A claim dates a call by
+    iso_now(), which drops the fraction, so its clock reaches a signup that
+    has one at the next whole second: the gate opens there, not before,
+    where each call would claim and find nothing."""
+    try:
+        signup = dt.datetime.fromisoformat(signup_at.replace("Z", "+00:00"))
+    except ValueError:
+        # A claim reads a signup it cannot parse as just made (_age_seconds).
+        return float(RETENTION_MILESTONE_SECONDS)
+    if signup.tzinfo is None:
+        signup = signup.replace(tzinfo=dt.UTC)
+    eligible = signup + dt.timedelta(seconds=RETENTION_MILESTONE_SECONDS)
+    if eligible.microsecond:
+        eligible = eligible.replace(microsecond=0) + dt.timedelta(seconds=1)
+    return (eligible - now).total_seconds()
+
+
 def _fingerprint(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
@@ -1201,9 +1227,12 @@ def _usage_check_due(workspace_id: str) -> bool:
         return True
 
 
-def _defer_usage_check(workspace_id: str, seconds: float) -> None:
+def _defer_usage_check(workspace_id: str, seconds: float, *, anchor: float | None = None) -> None:
+    """Close the gate for `seconds` from `anchor`, a time.monotonic() reading
+    taken when they were measured, or from now."""
     with _usage_check_lock:
-        _usage_check_after[workspace_id] = time.monotonic() + (seconds if seconds > 0 else 1)
+        start = time.monotonic() if anchor is None else anchor
+        _usage_check_after[workspace_id] = start + (seconds if seconds > 0 else 1)
         _usage_check_after.move_to_end(workspace_id)
         while len(_usage_check_after) > _USAGE_CHECK_CACHE_MAX:
             _usage_check_after.popitem(last=False)

@@ -424,7 +424,11 @@ class SettleFollowUps:
     def _claim(workspace_id: str, milestone: tuple[str, str], authorization: Any, result: PassResult) -> None:
         from trusted_router.acquisition import record_successful_api_call_safely
 
-        model, provider = milestone
+        # The settle that won says what served it: a settle noted here may
+        # have lost to another of the same authorization, booked first. The
+        # note's own are for a row written before it kept them.
+        model = authorization.finalized_model_id or milestone[0]
+        provider = authorization.finalized_provider or milestone[1]
         # Best effort, logged and deferred by the call itself, as today's.
         record_successful_api_call_safely(
             workspace_id, model=model, provider=provider, occurred_at=authorization.created_at,

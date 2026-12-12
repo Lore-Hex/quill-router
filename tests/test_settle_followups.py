@@ -518,8 +518,30 @@ def test_a_key_steps_only_within_its_share(world: World, monkeypatch: pytest.Mon
     assert polled == ["auth-0", "auth-1", "auth-other"]
 
 
+def test_a_claim_names_what_served_the_settle_that_won(world: World) -> None:
+    """Two settles of one authorization can be accepted, and the first to
+    book wins. The note is of the one this process answered; the stored
+    authorization says which won."""
+    world.note("auth-won", milestone=("model-noted", "provider-noted"))
+    world.authorizations["auth-won"] = _charged(
+        "auth-won", finalized_model_id="model-won", finalized_provider="provider-won")
+    world.note("auth-old", milestone=("model-noted", "provider-noted"))
+    world.authorizations["auth-old"] = _charged("auth-old")
+    world.run()
+    world.clock += FIRST_POLL
+    world.run()
+    assert world.claims == [
+        (WORKSPACE, "model-won", "provider-won", AUTHORIZED_AT),
+        # A row that kept neither: the note's.
+        (WORKSPACE, "model-noted", "provider-noted", AUTHORIZED_AT),
+    ]
+
+
 def test_the_defaults_fit_every_step_of_one_settle_in_a_share() -> None:
     assert SHARE_PER_PASS <= READS_PER_PASS
+    # A disposition at its most: the front doors' membership, then each door
+    # a call may try reading the lease, its winners and its records.
+    assert DISPOSITION_READS == 1 + frontdoor.DOORS_PER_CALL * 3
     assert SETTING_READS + CHECK_READS + AUTHORIZATION_READS + DISPOSITION_READS + MILESTONE_READS <= SHARE_PER_PASS
 
 
@@ -982,7 +1004,8 @@ def test_each_step_reads_at_its_most_what_it_reserves(env: Any) -> None:
 
 
 def _signed_up(workspace_id: str, *, days_ago: float) -> dt.datetime:
-    signup = dt.datetime.now(dt.UTC) - dt.timedelta(days=days_ago)
+    # To the whole second, as a signup is written (iso_now).
+    signup = (dt.datetime.now(dt.UTC) - dt.timedelta(days=days_ago)).replace(microsecond=0)
     storage.STORE.create_acquisition_attribution(AcquisitionAttribution(
         workspace_id=workspace_id, anonymous_id="anon-" + workspace_id, first_touch={}, last_touch={},
         signup_provider="email", signup_at=signup.isoformat().replace("+00:00", "Z"),
@@ -1036,6 +1059,110 @@ def test_the_gate_opens_at_the_seventh_day_and_no_later(gate: Any) -> None:
     # 57 seconds short of the seventh day: closed until then, not a minute.
     wait = gate["ws-gate"] - time.monotonic()
     assert 50 < wait <= 57
+
+
+SIGNUP = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
+SEVENTH_DAY = SIGNUP + dt.timedelta(days=7)
+
+
+@pytest.fixture
+def clocks(gate: Any, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """The gate's clock and the wall's, moved together by the test: `at` is
+    the wall's time, and the gate's reads 5,000 at `began`."""
+    state = SimpleNamespace(began=SEVENTH_DAY - dt.timedelta(seconds=57), at=None, gate=gate)
+    state.at = state.began
+    state.monotonic = lambda: 5_000.0 + (state.at - state.began).total_seconds()
+    state.pass_ = lambda seconds: setattr(state, "at", state.at + dt.timedelta(seconds=seconds))
+    monkeypatch.setattr(acquisition, "time", SimpleNamespace(monotonic=state.monotonic))
+    monkeypatch.setattr(acquisition, "_wall_now", lambda: state.at)
+    monkeypatch.setattr(acquisition, "iso_now", lambda: _at(state.at.replace(microsecond=0)))
+    return state
+
+
+def _sign_up_at(workspace_id: str, signup: dt.datetime) -> None:
+    storage.STORE.create_acquisition_attribution(AcquisitionAttribution(
+        workspace_id=workspace_id, anonymous_id="anon-" + workspace_id, first_touch={}, last_touch={},
+        signup_provider="email", signup_at=_at(signup),
+    ))
+
+
+def test_time_that_passes_while_the_gate_is_being_closed_opens_it_early_never_late(
+    clocks: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The process can be held anywhere between reading how long is left and
+    closing the gate. Counted from the gate's clock as it stood before the
+    wall's was read, the time it was held opens the gate that much early; a
+    gate counted from when it closes stays shut that long past the seventh
+    day, and a call made then claims nothing."""
+    _sign_up_at("ws-gate", SIGNUP)
+    wall_now, measure = acquisition._wall_now, acquisition._seconds_to_retention
+
+    def held_before_the_wall_is_read() -> dt.datetime:
+        clocks.pass_(0.1)
+        return wall_now()
+
+    def held_after_it_is_measured(signup_at: str, now: dt.datetime) -> float:
+        remaining = measure(signup_at, now)
+        clocks.pass_(0.25)
+        return remaining
+
+    monkeypatch.setattr(acquisition, "_wall_now", held_before_the_wall_is_read)
+    monkeypatch.setattr(acquisition, "_seconds_to_retention", held_after_it_is_measured)
+    acquisition.record_successful_api_call_safely(
+        "ws-gate", model="m", provider="p", occurred_at=_at(SIGNUP + dt.timedelta(days=6)))
+    # 57 s were left when the gate's clock read 5,000, and 56.9 s a tenth of
+    # a second later, when the wall's was read.
+    assert clocks.gate["ws-gate"] == pytest.approx(5_000.0 + 56.9)
+    clocks.at = SEVENTH_DAY - dt.timedelta(seconds=0.2)
+    assert not acquisition.usage_check_due("ws-gate")
+    clocks.at = SEVENTH_DAY + dt.timedelta(seconds=0.05)
+    assert acquisition.usage_check_due("ws-gate")
+    acquisition.record_successful_api_call_safely("ws-gate", model="m", provider="p")
+    assert "retained_api_usage_7d" in _milestones("ws-gate")
+
+
+def test_a_gate_closed_within_a_second_of_the_seventh_day_opens_at_it(clocks: SimpleNamespace) -> None:
+    _sign_up_at("ws-gate", SIGNUP)
+    clocks.at = SEVENTH_DAY - dt.timedelta(seconds=0.4)
+    acquisition.record_successful_api_call_safely(
+        "ws-gate", model="m", provider="p", occurred_at=_at(SIGNUP + dt.timedelta(days=6)))
+    # Four tenths of a second, not a whole one.
+    assert clocks.gate["ws-gate"] == pytest.approx(clocks.monotonic() + 0.4)
+    clocks.at = SEVENTH_DAY
+    assert acquisition.usage_check_due("ws-gate")
+
+
+def test_a_signup_with_a_fraction_opens_the_gate_when_a_claim_would_count_it(clocks: SimpleNamespace) -> None:
+    """A claim dates a call to the whole second, so its clock reaches a
+    signup made half a second into one at the next: the gate opens there.
+    Opened at the seventh day to the fraction, every call in the rest of
+    that second would claim and find nothing."""
+    _sign_up_at("ws-gate", SIGNUP + dt.timedelta(seconds=0.5))
+    clocks.at = SEVENTH_DAY + dt.timedelta(seconds=0.7)
+    acquisition.record_successful_api_call_safely("ws-gate", model="m", provider="p")
+    assert set(_milestones("ws-gate")) == {"first_successful_api_call"}
+    assert clocks.gate["ws-gate"] == pytest.approx(clocks.monotonic() + 0.3)
+    assert not acquisition.usage_check_due("ws-gate")
+    clocks.at = SEVENTH_DAY + dt.timedelta(seconds=1)
+    assert acquisition.usage_check_due("ws-gate")
+    acquisition.record_successful_api_call_safely("ws-gate", model="m", provider="p")
+    assert _milestones("ws-gate")["retained_api_usage_7d"] == _at(clocks.at)
+
+
+@pytest.mark.parametrize(("signup_at", "now", "seconds"), [
+    ("2026-01-01T00:00:00Z", SEVENTH_DAY - dt.timedelta(seconds=57), 57.0),
+    ("2026-01-01T00:00:00Z", SEVENTH_DAY - dt.timedelta(seconds=0.4), 0.4),
+    ("2026-01-01T00:00:00Z", SEVENTH_DAY, 0.0),
+    ("2026-01-01T00:00:00Z", SEVENTH_DAY + dt.timedelta(seconds=0.05), -0.05),
+    ("2026-01-01T00:00:00", SEVENTH_DAY, 0.0),
+    ("2026-01-01T00:00:00.500000Z", SEVENTH_DAY + dt.timedelta(seconds=0.5), 0.5),
+    ("2026-01-01T00:00:00.500000Z", SEVENTH_DAY + dt.timedelta(seconds=1), 0.0),
+    ("2026-01-01T00:00:00.000001Z", SEVENTH_DAY, 1.0),
+    # Unreadable: just made, as a claim reads it.
+    ("not a time", SEVENTH_DAY, 7 * 86_400.0),
+])
+def test_how_long_until_a_call_claims_retained_usage(signup_at: str, now: dt.datetime, seconds: float) -> None:
+    assert acquisition._seconds_to_retention(signup_at, now) == pytest.approx(seconds)
 
 
 # Where the pass runs (main.py).
