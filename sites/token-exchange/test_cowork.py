@@ -15,9 +15,13 @@ class CoworkTests(unittest.TestCase):
             page = (root / "trusted-cowork").read_text()
             self.assertEqual(page, (root / "trusted-cowork.html").read_text())
             self.assertIn('rel="canonical" href="https://nytex.com/trusted-cowork"', page)
+            release = "https://github.com/Lore-Hex/confidential-cowork-desktop/releases/download/"
+            version = "0.5.0-alpha.3"
+            self.assertEqual(page.count(release), 4)
             for arch in ("arm64", "x64"):
-                self.assertIn(f"v0.4.0-alpha.5/Trusted-Cowork-0.4.0-alpha.5-mac-{arch}.dmg", page)
-            self.assertIn("v0.4.0-alpha.5", page)
+                url = f"{release}v{version}/Trusted-Cowork-{version}-mac-{arch}.dmg"
+                self.assertEqual(page.count(f'href="{url}"'), 2)
+            self.assertNotIn("v0.4.0-alpha.5/", page)
             self.assertNotIn("v0.4.0-alpha.3", page)
             self.assertNotIn("v0.4.0-alpha.2/", page)
             for text in ("nyte/confidential", "fails closed", "Data collection", "deny", "asks before exposing any data to tool use"):
