@@ -1,6 +1,6 @@
 const { expect, test } = require("@playwright/test");
 
-for (const width of [1440, 1280, 881, 880, 601, 600, 390, 320]) {
+for (const width of [1440, 1280, 1201, 1200, 881, 880, 601, 600, 390, 320]) {
   test(`header controls remain reachable after scrolling at ${width}px`, async ({ page }, testInfo) => {
     await page.setViewportSize({ width, height: 844 });
     await page.route("**/v1/models/picker", route => route.fulfill({ json: { data: [] } }));
@@ -19,11 +19,25 @@ for (const width of [1440, 1280, 881, 880, 601, 600, 390, 320]) {
       await expect(mark).toHaveCSS("width", "27px");
       await expect(mark).toHaveCSS("height", "27px");
       const search = await page.locator(".trnav .search").boundingBox();
-      expect(brand.y).toBeGreaterThanOrEqual(header.y);
-      expect(brand.y + brand.height).toBeLessThanOrEqual(header.y + header.height);
+      // The lockup is the name plus "from NY Token Exchange": one line at 1201px and up,
+      // stacked under the name from 601px to 1200px. At 600px and under the name is hidden
+      // and the byline moves into the menu instead.
+      const lockup = await page.locator(".trnav .brand-lockup").boundingBox();
+      const byline = page.locator(".trnav .brand-parent");
+      if (width > 600) {
+        await expect(byline).toBeVisible();
+        await expect(byline).toHaveAccessibleName("from NY Token Exchange (opens nytokenexchange.com in a new tab)");
+        const bylineBox = await byline.boundingBox();
+        if (width <= 1200) expect(bylineBox.y).toBeGreaterThanOrEqual(brand.y + brand.height / 2);
+        else expect(Math.abs(bylineBox.y + bylineBox.height / 2 - brand.y - brand.height / 2)).toBeLessThan(1);
+      } else {
+        await expect(byline).toBeHidden();
+      }
+      expect(lockup.y).toBeGreaterThanOrEqual(header.y);
+      expect(lockup.y + lockup.height).toBeLessThanOrEqual(header.y + header.height);
       // Every page, /models included, keeps the search box in the header row beside the brand.
-      expect(search.x).toBeGreaterThan(brand.x + brand.width);
-      expect(Math.abs(brand.y + brand.height / 2 - search.y - search.height / 2)).toBeLessThan(1);
+      expect(search.x).toBeGreaterThan(lockup.x + lockup.width);
+      expect(Math.abs(lockup.y + lockup.height / 2 - search.y - search.height / 2)).toBeLessThan(1);
       await page.screenshot({ path: testInfo.outputPath(`${path.slice(1) || "homepage"}.png`) });
       // A real click also checks that other positioned controls do not intercept the CTA.
       await page.locator(".trnav .signin").click();
@@ -110,3 +124,36 @@ for (const path of ["/", "/models"]) {
     await expect(page).toHaveURL(/\/status$/);
   });
 }
+
+for (const width of [600, 390, 320]) {
+  test(`menu links to NY Token Exchange where the header byline is hidden at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await page.goto("/");
+    const menuByline = page.locator("#homepage-nav .nav-parent");
+    await expect(menuByline).toBeHidden();
+    await page.locator(".trnav .menu").click();
+    await expect(menuByline).toBeVisible();
+    await expect(menuByline).toHaveAccessibleName("from NY Token Exchange (opens nytokenexchange.com in a new tab)");
+    await expect(menuByline).toHaveAttribute("href", /utm_content=menu-byline/);
+    await expect(menuByline).toHaveAttribute("target", "_blank");
+  });
+}
+
+for (const width of [880, 601]) {
+  test(`menu does not repeat the NY Token Exchange byline at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await page.goto("/");
+    await page.locator(".trnav .menu").click();
+    await expect(page.locator("#homepage-nav")).toBeVisible();
+    await expect(page.locator("#homepage-nav .nav-parent")).toBeHidden();
+    await expect(page.locator(".trnav .brand-parent")).toBeVisible();
+  });
+}
+
+test("footer byline marks the exchange link as leaving the site", async ({ page }) => {
+  await page.goto("/pricing");
+  const footerByline = page.locator(".trft .brand-parent");
+  await expect(footerByline).toHaveAccessibleName("from NY Token Exchange (opens nytokenexchange.com in a new tab)");
+  await expect(footerByline.locator(".brand-parent-out")).toBeVisible();
+  await expect(page.locator(".trnav .brand-parent-out")).toHaveCount(0);
+});
