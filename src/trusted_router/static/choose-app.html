@@ -7,8 +7,8 @@
   <meta name="description" content="Compare TrustedRouter model tiers, live pricing, provider privacy, context, first-token latency, and full-answer time.">
   <meta name="robots" content="noindex,follow">
   <link rel="canonical" href="https://trustedrouter.com/choose">
-  <link rel="stylesheet" href="/static/choose-app.css?v=3">
-  <script src="/static/choose-app.js?v=9" defer></script>
+  <link rel="stylesheet" href="/static/choose-app.css?v=6">
+  <script src="/static/choose-app.js?v=12" defer></script>
 </head>
 <body>
   <div class="app-shell">
@@ -36,19 +36,33 @@
         <section class="chart-panel" aria-labelledby="chartTitle">
           <div class="section-heading">
             <div>
-              <h2 id="chartTitle">Models by tier</h2>
-              <p>Balance model tier, cost, and speed.</p>
+              <h2 id="chartTitle">Time to last token · 1K tokens</h2>
+              <p id="chartSummary" aria-live="polite"></p>
+              <a class="compare-link" id="compareLink" href="#routeComparison" hidden></a>
             </div>
             <div class="legend" aria-label="Provider route privacy legend">
               <span><i class="tier-dot tier-0"></i>Open</span>
               <span><i class="tier-dot tier-2"></i>ZDR</span>
               <span><i class="tier-dot tier-3"></i>Verified</span>
+              <span><i class="estimated-key"></i>Estimate</span>
+              <span><i class="value-key"></i>Value</span>
               <span><i class="preference-dot"></i>Your mix</span>
             </div>
           </div>
-          <svg class="triangle" id="triangle" viewBox="0 0 1000 940" role="application" tabindex="0" aria-describedby="triangleHelp" aria-label="Model chart using model tier, route cost, and selected latency metric"></svg>
-          <p class="sr-only" id="triangleHelp">Use Arrow Up for model tier, Arrow Left for cost, Arrow Right for speed, or Arrow Down to rebalance.</p>
+          <svg class="triangle" id="triangle" viewBox="0 0 1000 940" role="application" tabindex="0" aria-describedby="triangleHelp" aria-label="Intelligence, low cost and speed"></svg>
+          <p class="sr-only" id="triangleHelp">Use Arrow Up for intelligence, Arrow Left for low cost, Arrow Right for speed, or Arrow Down to rebalance.</p>
           <div class="tooltip" id="tooltip" role="tooltip"></div>
+          <div class="timing-list" id="timingList" aria-label="Time comparison for top matches"></div>
+          <section id="routeComparison" class="route-comparison" aria-labelledby="routeTitle" tabindex="-1" hidden>
+            <h3 id="routeTitle">Models on the triangle</h3>
+            <p id="valueSummary"></p>
+            <div class="route-scroll">
+              <table aria-labelledby="routeTitle">
+                <thead><tr><th>Model and provider</th><th>Blended / M</th><th id="routeMetric">TTLT</th></tr></thead>
+                <tbody id="routeRows"></tbody>
+              </table>
+            </div>
+          </section>
         </section>
 
         <aside class="controls" aria-label="Model requirements">
@@ -85,9 +99,9 @@
             <p>Any includes routes without measurements.</p>
             <div class="segments" id="speedSegments"></div>
             <div class="weights" aria-live="polite">
-              <div class="weight quality"><strong id="qualityWeight">33</strong><span>Tier</span></div>
+              <div class="weight quality"><strong id="qualityWeight">33</strong><span>Intelligence</span></div>
               <div class="weight cost"><strong id="costWeight">33</strong><span>Cost</span></div>
-              <div class="weight speed"><strong id="speedWeight">33</strong><span>Speed</span></div>
+              <div class="weight speed"><strong id="speedWeight">33</strong><span id="speedLabel">Speed</span></div>
             </div>
           </fieldset>
         </aside>
@@ -107,7 +121,7 @@
     </main>
 
     <footer>
-      <p>Full-answer time is estimated from end-to-end benchmark speed. The fastest and cheapest providers may differ.</p>
+      <p>TTLT estimates a 1,000-token answer from end-to-end benchmarks or seven-day route data. The fastest and cheapest providers may differ.</p>
       <div>
         <a href="https://trust.trustedrouter.com" target="_blank" rel="noopener">Verify gateway</a>
         <a href="https://trustedrouter.com/models" target="_blank" rel="noopener">Full catalog</a>

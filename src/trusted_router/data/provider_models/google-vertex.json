@@ -3,7 +3,7 @@
   "provider": "google-vertex",
   "source": "https://aiplatform.googleapis.com/v1beta1/publishers/google/models",
   "pricing_source": "https://cloud.google.com/vertex-ai/generative-ai/pricing",
-  "generated_at": "2026-12-12T04:20:00Z",
+  "generated_at": "2026-12-12T12:02:16Z",
   "model_count": 52,
   "models": [
     {

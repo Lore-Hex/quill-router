@@ -44,13 +44,15 @@
     if (!dated(value)) return '';
     return `${label} ${checkedAt(value)}`;
   };
-  const link = (label, url) => {
+  const link = (label, url, cta) => {
     const el = node('a', label);
     el.href = url;
+    // Named for analytics: docs/analytics/nyte-site.md
+    if (cta) el.dataset.cta = cta;
     return el;
   };
   const unavailable = () => {
-    prices.replaceChildren(link('Browse Tinfoil model routes', 'https://trustedrouter.com/models?filter=e2e'));
+    prices.replaceChildren(link('Browse Tinfoil model routes', 'https://trustedrouter.com/models?filter=e2e', 'confidential_models'));
     services.replaceChildren();
     if (caption) caption.textContent = statusCaption;
     if (priceUnit) priceUnit.hidden = true;
@@ -77,7 +79,7 @@
     for (const row of (Array.isArray(payload.prices) ? payload.prices : [])) {
       if (!row || typeof row.model !== 'string' || typeof row.label !== 'string') continue;
       if (row.provider !== 'tinfoil' || !/^[\d]+(?:\.\d+)?$/.test(row.input) || !/^[\d]+(?:\.\d+)?$/.test(row.output)) continue;
-      const col = link('', `https://trustedrouter.com/models/${encodeURI(row.model)}#provider-tinfoil`);
+      const col = link('', `https://trustedrouter.com/models/${encodeURI(row.model)}#provider-tinfoil`, 'confidential_model_price');
       col.className = 'privacy-column';
       const choice = node('div', undefined, 'privacy-choice');
       // v3: the provider has its own column; other pages keep it under the model name.
@@ -110,7 +112,7 @@
         ? lastCheck(payload.generated_at, 'Updated')
         : `USD / 1M tokens · input / output · ${lastCheck(payload.generated_at)}`;
     }
-    if (!prices.childElementCount) prices.append(link('Browse Tinfoil model routes', 'https://trustedrouter.com/models?filter=e2e'));
+    if (!prices.childElementCount) prices.append(link('Browse Tinfoil model routes', 'https://trustedrouter.com/models?filter=e2e', 'confidential_models'));
     services.replaceChildren();
     const components = Array.isArray(payload.components) ? payload.components : [];
     // A landing page is not an incident dashboard. If any source is unhealthy

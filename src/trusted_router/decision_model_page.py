@@ -22,7 +22,13 @@ from dataclasses import dataclass
 from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal
 from typing import Any
 
-from trusted_router.catalog import PROVIDERS, ModelEndpoint, endpoints_for_model
+from trusted_router.catalog import (
+    MODELS,
+    PROVIDERS,
+    ModelEndpoint,
+    endpoints_for_model,
+    is_publicly_listed,
+)
 from trusted_router.catalog_data import (
     DEV_1_0_MODEL_ID,
     GEMMEV_1_0_MODEL_ID,
@@ -468,8 +474,16 @@ def decide_page_context() -> dict[str, Any]:
     trev_cost = trev.cost if trev is not None and trev.live else None
     rows = [_row(hosts, trev_cost) for hosts in found]
     trev_row = next((row for row in rows if row.model_id == TREV_1_0_MODEL_ID), None)
+    # Discovery follows the catalog, not the fixed cohort in the measured comparison.
+    dedicated = sorted(
+        model.id for model in MODELS.values()
+        if model.supports_decide and not model.supports_chat and "decision" in model.output_modalities
+        and is_publicly_listed(model)
+        and any(endpoint.usage_type == "Credits" for endpoint in endpoints_for_model(model.id))
+    )
     return {
         "decide_models": {
+            "dedicated": dedicated,
             "rows": _fastest_first(rows),
             "fast_sentence": _fast_sentence(rows),
             "start_with": _start_with(trev, trev_row),

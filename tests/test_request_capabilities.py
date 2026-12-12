@@ -14,7 +14,6 @@ from tests.fixture_routes import drop_routes, serve_on_fixture_route
 from tests.lifecycle_clock import CATALOG_CLOCK
 from tests.pinned_manifests import serve_committed_route
 from tests.provider_holds import (
-    committed_route_taken_down,
     manifest_rows,
     row_taken_down_by_refresh,
 )
@@ -104,22 +103,17 @@ def test_catalog_models_publish_verified_unions_and_unknown_effort(client):
         # The reviewed native V4 Flash contract must survive the union. Its
         # separately cataloged 0731 variant has no reviewed effort contract.
         "deepseek/deepseek-v4-flash": dict(reasoning_effort=["high", "max"], tools=True, seed=True, vision=False, confidential=False),
-        "deepseek/deepseek-v4-flash-0731": dict(reasoning_effort=None, tools=True, seed=True, vision=False, confidential=True),
+        "deepseek/deepseek-v4-flash-0731": dict(reasoning_effort=None, tools=True, seed=True, vision=False, confidential=False),
         "openai/gpt-oss-120b": dict(reasoning_effort=["low", "medium", "high"], tools=True, seed=True, vision=False, confidential=True),
         "google/gemini-3-flash-preview": dict(reasoning_effort=None, tools=True, seed=True, vision=True, confidential=False),
     }
-    # The recovered, reviewed Chutes TEE route supplies 0731's confidential
-    # capability; an unqualified provider badge must not be its source. While
-    # the hourly refresh has that row down (delisted, held, a failed canary)
-    # no route supplies it, and the model must not claim it.
-    chutes_down = committed_route_taken_down("deepseek/deepseek-v4-flash-0731@chutes/prepaid")
-    if chutes_down:
-        expected["deepseek/deepseek-v4-flash-0731"]["confidential"] = False
     for model_id, capabilities in expected.items():
         assert rows[model_id]["trustedrouter"]["capabilities"] == capabilities, model_id
     flash_routes = rows["deepseek/deepseek-v4-flash-0731"]["trustedrouter"]["endpoints"]
     confidential_hosts = {route["provider"] for route in flash_routes if route["capabilities"]["confidential"]}
-    assert confidential_hosts == (set() if chutes_down else {"chutes"})
+    # Chutes was 0731's only confidential host. Its held route cannot supply a badge.
+    assert flash_routes and all(route["provider"] != "chutes" for route in flash_routes)
+    assert confidential_hosts == set()
     assert "capabilities" not in rows["trustedrouter/auto"]["trustedrouter"]
 
 

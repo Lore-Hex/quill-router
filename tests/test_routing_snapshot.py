@@ -25,6 +25,7 @@ import pytest
 from fastapi import HTTPException
 from pydantic import BaseModel
 
+from tests.gateway_origin_contract import MODEL_REGIONS, PROVIDER_REGIONS, requires_explicit_origin
 from trusted_router import catalog_data, catalog_registry, provider_ranking, routing
 from trusted_router.billing_snapshot import raw_prices_valid
 from trusted_router.catalog import effective_endpoint
@@ -42,6 +43,8 @@ from trusted_router.pricing import (
 from trusted_router.provider_compat import byok_storage_provider_candidates
 from trusted_router.provider_contracts import (
     BEDROCK_GATEWAY_REGIONS,
+    EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER,
+    EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL,
     UNSUPPORTED_GATEWAY_REGIONS_BY_PROVIDER_MODEL,
     provider_model_available_from_gateway_region,
 )
@@ -434,86 +437,11 @@ def test_min_privacy_and_require_parameters_spellings_are_what_routing_parses(li
             assert mine == python, body
 
 
-_MISTRAL_EXPLICIT_ORIGIN = {
-    ("mistral", "mistralai/mistral-embed"), ("mistral", "mistralai/codestral-embed"),
-    ("mistral", "mistralai/voxtral-mini-tts-3"), ("mistral", "mistralai/voxtral-mini-transcribe-3"),
-    ("mistral", "mistralai/voxtral-small-transcribe-3"),
-}
-
-_QCP_1044_NEW_EXPLICIT_ORIGIN = {
-    ("grok", "x-ai/grok-imagine-image-2.0"),
-    ("minimax", "minimax/speech-2.8-hd"),
-    ("minimax", "minimax/speech-2.8-turbo"),
-    ("google-ai-studio", "google/gemini-decision-1"),
-    ("openai", "openai/gpt-image-2.6-flare"),
-    ("openai", "openai/gpt-image-2.6-sunburst"),
-    ("bfl", "black-forest-labs/flux-3-image-klein"),
-    ("bfl", "black-forest-labs/flux-3-image"),
-    ("bfl", "black-forest-labs/flux-3-1-image"),
-    ("tencent", "tencent/hy-image-v3.5-preview"),
-    ("alibaba", "qwen/qwen-image-3"),
-    ("alibaba", "qwen/qwen-image-3-pro"),
-    ("alibaba", "qwen/qwen-image-2.1-pro"),
-    ("alibaba", "qwen/qwen-image-2.1-turbo"),
-    ("google-ai-studio", "google/gemini-nano-banana-3"),
-    ("fish-audio", "fish-audio/s2-pro"),
-    ("fish-audio", "fish-audio/s2.1-pro"),
-    ("fish-audio", "fish-audio/s3-pro"),
-    ("fish-audio", "fish-audio/drama-3"),
-    ("google-ai-studio", "google/gemini-2.5-flash-tts"),
-    ("google-ai-studio", "google/gemini-2.5-pro-tts"),
-    ("google-ai-studio", "google/gemini-3.1-flash-tts-preview"),
-    ("google-ai-studio", "google/gemini-3.1-flash-lite-image"),
-    ("google-ai-studio", "google/gemini-3-pro-image"),
-    ("azure", "microsoft/microsoft-decision-1.1"),
-    ("krea", "krea/krea-2-large"),
-    ("krea", "krea/krea-2-medium-turbo"),
-    ("recraft", "recraft/recraft-v4.1-flash-v2"),
-    ("byteplus", "bytedance-seed/seedream-4.5"),
-    ("byteplus", "bytedance-seed/seedream-5-0-flash"),
-    ("byteplus", "bytedance-seed/seedream-5-0-pro"),
-    ("deepinfra", "qwen/qwen3-reranker-0.6b"),
-    ("elevenlabs", "elevenlabs/eleven-v4"),
-    ("elevenlabs", "elevenlabs/eleven-v4-turbo"),
-    ("elevenlabs", "elevenlabs/eleven-v3-conversational"),
-    ("elevenlabs", "elevenlabs/eleven-flash-v2"),
-    ("deepinfra", "qwen/qwen3-reranker-8b"),
-    # Native Fireworks and Workers AI decision adapters: GCP only.
-    ("fireworks", "fireworks/rune"),
-    ("fireworks", "fireworks/qwen3-reranker-8b"),
-    ("fireworks", "qwen/qwen3-embedding-8b"),
-    ("cloudflare-workers-ai", "cloudflare/clef-2"),
-    ("cloudflare-workers-ai", "cloudflare/clef"),
-    ("cloudflare-workers-ai", "cloudflare/clef-omni"),
-    ("deepinfra", "hexgrad/kokoro-82m"),
-    ("deepinfra", "canopylabs/orpheus-3b-0.1-ft"),
-    ("deepinfra", "sesame/csm-1b"),
-    ("deepinfra", "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b"),
-    ("deepinfra", "nace-ai/drex-max"),
-    ("deepinfra", "nace-ai/drex-max-finance"),
-    ("upstage", "upstage/solar-decide"),
-    ("upstage", "upstage/solar-decide-flash"),
-    ("siliconflow", "jaredpalmer/kev-4b"),
-    ("deepinfra", "qwen/qwen3-asr-0.6b"),
-    ("together", "nvidia/parakeet-tdt-0.6b-v3"),
-    ("openai", "openai/gpt-transcribe"),
-    ("fish-audio", "fish-audio/transcribe-1-pro"),
-    ("fish-audio", "fish-audio/transcribe-2-pro"),
-    ("grok", "x-ai/grok-stt-2.0"),
-    ("meta", "meta/muse-voice-transcribe-1.0"),
-    ("google-ai-studio", "google/gemini-3.5-transcribe"),
-    ("google-cloud-speech", "google/chirp-3"),
-    ("elevenlabs", "elevenlabs/scribe-v2"),
-    ("elevenlabs", "elevenlabs/scribe-v2-medical"),
-    ("deepinfra", "qwen/qwen3-asr-1.7b"),
-    ("deepinfra", "nvidia/nemotron-3.5-transcribe"),
-    ("cohere", "cohere/command-r7b-12-2024"),
-    ("cohere", "cohere/command-r-08-2024"),
-    ("cohere", "cohere/command-r-plus-08-2024"),
-    ("perceptron-inc", "perceptron/perceptron-mk1.5"),
-    ("baseten", "decision-models/baseten-bison-latest"),
-    ("baseten", "decision-models/baseten-groundhog-latest"),
-}
+def test_explicit_gateway_contract_before_first_price_refresh() -> None:
+    # The live snapshot can't exercise a registered route until it has a price.
+    # Check both membership and exact regions on the PR enabling the adapter.
+    assert EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER == PROVIDER_REGIONS
+    assert EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL == MODEL_REGIONS
 
 
 def test_gateway_regions_agree_with_the_provider_contract(live, settings) -> None:
@@ -526,22 +454,7 @@ def test_gateway_regions_agree_with_the_provider_contract(live, settings) -> Non
     for entry in snapshot.endpoints:
         endpoint = raw[entry.id]
         rule = entry.gateway_regions
-        assert rule.requires_explicit_origin == (
-            endpoint.provider in {"amazon-bedrock", "maple", "lyber", "doubleword"}
-            or (endpoint.provider, endpoint.model_id) in {
-                ("tinfoil", "thinkingmachines/inkling-2-small"),
-                ("tinfoil", "qwen/qwen3-embedding-0.6b-tinfoil"),
-                ("scaledown", "scaledown/toolcall"),
-                ("cloudflare-workers-ai", "cloudflare/clairic"),
-                ("regolo", "cloudflare/clef-flash"),
-                ("baseten", "decision-models/baseten-elephant-9b-latest"),
-                ("baseten", "decision-models/baseten-mammoth-27b-latest"),
-                ("baseten", "decision-models/baseten-joey-2b-latest"),
-                ("near-ai", "z-ai/glm-5.3-flash"),
-                *_MISTRAL_EXPLICIT_ORIGIN,
-                *_QCP_1044_NEW_EXPLICIT_ORIGIN,
-            }
-        )
+        assert rule.requires_explicit_origin == requires_explicit_origin(endpoint.provider, endpoint.model_id)
         for region in sorted(regions):
             available = (rule.only is None or region in rule.only) and region not in rule.deny
             assert available == provider_model_available_from_gateway_region(
@@ -597,21 +510,7 @@ def test_the_request_region_is_checked_even_when_it_is_not_configured(live) -> N
         rule = entry.gateway_regions
         for body_region in (None, "", "europe-west4", "us-east4", "unknown-region"):
             checked = _gateway_region(settings, rule, body_region)
-            explicit_origin = endpoint.provider in {"amazon-bedrock", "maple", "lyber", "doubleword"} or (
-                endpoint.provider, endpoint.model_id
-            ) in {
-                ("tinfoil", "thinkingmachines/inkling-2-small"),
-                ("tinfoil", "qwen/qwen3-embedding-0.6b-tinfoil"),
-                ("scaledown", "scaledown/toolcall"),
-                ("cloudflare-workers-ai", "cloudflare/clairic"),
-                ("regolo", "cloudflare/clef-flash"),
-                ("baseten", "decision-models/baseten-elephant-9b-latest"),
-                ("baseten", "decision-models/baseten-mammoth-27b-latest"),
-                ("baseten", "decision-models/baseten-joey-2b-latest"),
-                ("near-ai", "z-ai/glm-5.3-flash"),
-                *_MISTRAL_EXPLICIT_ORIGIN,
-                *_QCP_1044_NEW_EXPLICIT_ORIGIN,
-            }
+            explicit_origin = requires_explicit_origin(endpoint.provider, endpoint.model_id)
             python = body_region or ("" if explicit_origin else choose_region(us_only, body_region or None))
             assert checked == python
             available = (rule.only is None or checked in rule.only) and checked not in rule.deny

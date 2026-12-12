@@ -26,6 +26,7 @@ from scripts.pricing.base import (
 from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.model_ids import canonicalize_native_model_id
+from trusted_router.provider_contracts import CHUTES_UNAVAILABLE_MODEL_IDS
 
 SLUG = "chutes"
 URL = "https://llm.chutes.ai/v1/models"
@@ -68,12 +69,7 @@ _OPERATOR_HOLD_REASONS = {
     "qwen/qwen3-235b-a22b-thinking-2507": "attestation-evidence-unavailable",
     # Repeated runtime 502s and absence from the authenticated TEE catalog.
     "mistralai/mistral-nemo": "provider-route-unavailable",
-    # Listed (Qwen3.5-*-TEE) but every probe answers HTTP 502: the 397B on all
-    # but one day from 2026-11-11 to 11-21, the 27B on every day since 11-18.
-    # Both stay served elsewhere (15 and 8 providers). Also recorded in
-    # provider_contracts.OPERATOR_HELD_PROVIDER_MODELS; lift both together.
-    "qwen/qwen3.5-397b-a17b": "provider-route-unavailable",
-    "qwen/qwen3.5-27b": "provider-route-unavailable",
+    **dict.fromkeys(CHUTES_UNAVAILABLE_MODEL_IDS, "provider-route-unavailable"),
 }
 
 

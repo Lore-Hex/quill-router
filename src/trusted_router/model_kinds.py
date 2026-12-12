@@ -1,6 +1,6 @@
 """What a catalog model makes, and the price facts the /models table shows for it.
 
-The public model list groups models by output (text, images, video, speech,
+The public model list groups models by output (text, decisions, images, video, speech,
 transcription, embeddings, other). Image and video models are not billed per million tokens, so the
 list shows their per-image or per-second price instead.
 """
@@ -20,6 +20,7 @@ from trusted_router.transcription import TRANSCRIPTION_MODELS
 
 MODEL_KINDS: Final[tuple[tuple[str, str], ...]] = (
     ("text", "Text"),
+    ("decision", "Decisions"),
     ("image", "Images"),
     ("video", "Video"),
     ("speech", "Speech"),
@@ -44,8 +45,10 @@ def model_kind(model: Model) -> str:
         return "speech"
     if model.supports_embeddings or "embeddings" in outputs:
         return "embeddings"
-    # Rerank models return relevance scores; decision models return a verdict.
-    if outputs & {"scores", "decision"}:
+    # Chat models that can also answer /decide still produce text.
+    if "decision" in outputs:
+        return "decision"
+    if "scores" in outputs:
         return "other"
     return "text"
 

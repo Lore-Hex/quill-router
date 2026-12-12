@@ -303,15 +303,22 @@ def test_new_provider_manifests_create_only_eligible_routes() -> None:
         endpoint.model_id == "meta-llama/llama-guard-3-8b"
         for endpoint in cloudflare
     )
-    assert all(
-        endpoint.prompt_price_microdollars_per_million_tokens > 0
-        and (
-            endpoint.completion_price_microdollars_per_million_tokens == 0
-            if (endpoint.provider, endpoint.model_id) in INPUT_ONLY_PROVIDER_MODELS
-            else endpoint.completion_price_microdollars_per_million_tokens > 0
-        )
-        for endpoint in cloudflare
-    )
+    models = catalog_vehicles.registry_models()
+    for endpoint in cloudflare:
+        assert endpoint.prompt_price_microdollars_per_million_tokens > 0, endpoint.id
+        output_rate = endpoint.completion_price_microdollars_per_million_tokens
+        # Clef is a native decision route, not an input-only chat task.
+        if endpoint.model_id in {"cloudflare/clef", "cloudflare/clef-2", "cloudflare/clef-omni"}:
+            model = models[endpoint.model_id]
+            assert model.supports_decide and not model.supports_chat
+            assert model.output_modalities == ("decision",)
+            assert endpoint.upstream_id == "@cf/" + endpoint.model_id
+            assert endpoint.usage_type == "Credits"
+            assert output_rate == 0, endpoint.id
+        elif (endpoint.provider, endpoint.model_id) in INPUT_ONLY_PROVIDER_MODELS:
+            assert output_rate == 0, endpoint.id
+        else:
+            assert output_rate > 0, endpoint.id
 
 
 @pytest.mark.provider_health

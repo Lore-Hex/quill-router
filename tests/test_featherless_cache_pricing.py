@@ -62,6 +62,8 @@ def _normalize(monkeypatch: pytest.MonkeyPatch, rows: list[dict[str, Any]], html
 
 @pytest.mark.parametrize("native", [
     "tngtech/DeepSeek-TNG-R1T2-Chimera",
+    "microsoft/Phi-4-mini-instruct",
+    "Qwen/Qwen3-0.6B",
     "Qwen/Qwen1.5-0.5B-Chat",
     "Qwen/Qwen2-Math-1.5B-Instruct",
     "Qwen/Qwen2-Math-7B",
@@ -84,7 +86,68 @@ def test_reviewed_card_cache_requires_exact_model_and_matching_uncached_prices(m
         featherless._card_price(native, card.replace(native, "other/Model"))
     with pytest.raises(RuntimeError, match="invalid cache price"):
         featherless._card_price(native, card.replace("$0.02", "$2"))
-    assert featherless.CATALOG.spec.canary_model_max_tokens == {"tngtech/deepseek-r1t2-chimera": 256}
+    with pytest.raises(RuntimeError, match="missing cache price"):
+        featherless._card_price(native, card.replace("Cached $0.02 / ", ""))
+
+
+def test_reasoning_canaries_have_individual_budgets():
+    assert featherless.CATALOG.spec.canary_max_tokens == 32
+    assert featherless.CATALOG.spec.canary_model_max_tokens == {
+        "tngtech/deepseek-r1t2-chimera": 256,
+        "qwen/qwen3-0.6b": 160,
+        "nousresearch/deephermes-3-mistral-24b-preview": 256,
+        "microsoft/phi-4-mini-reasoning": 512,
+        "nvidia/nemotron-terminal-32b": 256,
+        "nvidia/nemotron-terminal-14b": 256,
+        "nvidia/nemotron-terminal-8b": 256,
+        "nvidia/nemotron-cascade-8b": 256,
+        "nvidia/opencodereasoning-nemotron-1.1-32b": 256,
+        "nvidia/openmath-nemotron-1.5b": 256,
+    }
+
+
+@pytest.mark.parametrize("native", [
+    "NousResearch/Hermes-3-Llama-3.1-70B",
+    "allenai/Llama-3.1-Tulu-3.1-8B",
+    "allenai/Llama-3.1-Tulu-3-8B-DPO",
+    "allenai/tulu-v2.5-ppo-13b-uf-mean",
+    "arcee-ai/Virtuoso-Medium-v2",
+    "nvidia/AceInstruct-7B",
+    "nvidia/OpenCodeReasoning-Nemotron-1.1-32B",
+    "microsoft/NextCoder-7B",
+    "VAGOsolutions/SauerkrautLM-Nemo-12b-Instruct",
+    "Skywork/Skywork-SWE-32B",
+    "SeaLLMs/SeaLLMs-v3-1.5B-Chat",
+    "codellama/CodeLlama-7b-Instruct-hf",
+    "abacusai/Llama-3-Smaug-8B",
+    "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
+    "tokyotech-llm/Llama-3.1-Swallow-8B-Instruct-v0.5",
+])
+@pytest.mark.parametrize("cache", ["", "Cached $0.02 / "])
+def test_chat_card_requires_identity_price_and_plan(monkeypatch, native, cache):
+    row = dict(_row(native), available_on_current_plan=True, context_length=8192)
+    assert featherless._is_discovery_candidate(row)
+    for changes in [
+        {"available_on_current_plan": False}, {"id": "fork/" + native.split("/")[1]},
+        {"context_length": None}, {"pricing": {}}, {"id": native + "-quant"},
+        {"features": {"audio_output": True}},
+        {"tasks": ["text-generation"]}, {"tasks": "conversational"},
+    ]:
+        assert not featherless._is_discovery_candidate(row | changes)
+    card = f"<h1>{native}</h1><div><span>Pricing:</span>Input $1.4 / {cache}Output $4.4</div>"
+    monkeypatch.setattr(featherless, "fetch_html",
+                        lambda url: NO_TABLE_PRICES if url == featherless.PRICING_URL else card)
+    price = openai_model_price(featherless._normalize_rows([row])[0])
+    assert price.tiers[0].prompt_cached_micro_per_m == (20_000 if cache else None)
+    row["pricing"]["prompt"] = "0.0000014001"
+    with pytest.raises(RuntimeError, match="authenticated/published price mismatch"):
+        featherless._normalize_rows([row])
+
+
+def test_packaging_is_not_a_new_model():
+    row = dict(_row("Qwen/Qwen3-4B"), available_on_current_plan=True)
+    assert not featherless._is_discovery_candidate(row | {"id": "Qwen/Qwen3-4B-MLX-bf16"})
+    assert featherless._is_discovery_candidate(row | {"id": "Qwen/Qwen3-4B-SafeRL"})
 
 
 @pytest.mark.parametrize(

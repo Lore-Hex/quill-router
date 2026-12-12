@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for DeepInfra models whose live /v1/openai/models feed is ahead of the shared snapshot. Verified against https://api.deepinfra.com/v1/openai/models on 2026-06-20. DeepInfra uses mixed-case upstream author/model IDs, so the enclave preserves upstream_id verbatim for this provider.",
   "provider": "deepinfra",
   "source": "https://api.deepinfra.com/v1/openai/models",
-  "generated_at": "2026-12-12T04:20:00Z",
+  "generated_at": "2026-12-12T06:43:54Z",
   "model_count": 142,
   "models": [
     {
@@ -3977,7 +3977,8 @@
       "input_token_price_per_m": 120000,
       "output_token_price_per_m": 0,
       "pricing_valid_until": "2026-12-13T00:00:00+00:00",
-      "pricing_source": "https://api.deepinfra.com/models/list"
+      "pricing_source": "https://api.deepinfra.com/models/list",
+      "missing_since": "2026-12-12"
     },
     {
       "display_name": "Drex Max Finance",
@@ -4001,7 +4002,8 @@
       "input_token_price_per_m": 120000,
       "output_token_price_per_m": 0,
       "pricing_valid_until": "2026-12-13T00:00:00+00:00",
-      "pricing_source": "https://api.deepinfra.com/models/list"
+      "pricing_source": "https://api.deepinfra.com/models/list",
+      "missing_since": "2026-12-12"
     },
     {
       "display_name": "Nemotron-3.5-ASR-Streaming-Multilingual-0.6b",

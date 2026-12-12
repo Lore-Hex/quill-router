@@ -5,7 +5,7 @@
     <span class="eyebrow">Current models · live provider routes</span>
     <h1>Choose the right model for the job.</h1>
     <p class="lead">Describe your task and how private it has to be. Compare TrustedRouter
-      model tiers, live provider pricing, privacy, first-token latency, and estimated task time.</p>
+      model tiers, live provider pricing, privacy, and estimated time to finish a 1,000-token answer.</p>
     <div class="hero-actions">
       <button class="btn primary" type="button" data-action="open-signin" data-signin-mode="signup">Start building</button>
       <a class="btn" href="https://trust.trustedrouter.com">Verify gateway</a>
@@ -79,13 +79,22 @@ Estimate cost and speed before making billable calls.</code></pre>
   <div class="marketing-copy">
     <span class="eyebrow">How the triangle works</span>
     <h2>Three axes, one honest tradeoff.</h2>
-    <p><strong>Smart</strong> uses TrustedRouter's model tiers, from Efficient to Frontier.
+    <p><strong>Intelligence</strong> uses TrustedRouter's model tiers, from Efficient to Frontier.
       Unranked models with timing data can compete on cost and speed under All tiers.
-      <strong>Cheap</strong> uses the lowest price among routes that clear your privacy floor.
-      <strong>Fast</strong> ranks by either median time to first token (TTFT) or estimated
-      time to last token (TTLT) for a 1,000-token answer. We divide 1,000 by each route's
-      median end-to-end tokens per second, which already includes startup time.
-      The cheapest and fastest providers may differ.</p>
+      <strong>Low cost</strong> uses the lowest price among routes that clear your privacy floor.
+      <strong>Speed</strong> ranks by estimated time to last token (TTLT) for a 1,000-token
+      answer by default. We divide 1,000 by each route's median end-to-end tokens per second,
+      which already includes startup time. When a benchmark is missing, credit routes can
+      use the same model and provider's most sampled prompt-size band over seven days.
+      First token compares median time to first token (TTFT) instead.</p>
+    <p>Height shows the intelligence tier. Outlines indicate approximate classes based
+      on model families and TrustedRouter's own model groups, not benchmark scores.
+      Estimates do not qualify a model for a minimum tier. Models with no estimate
+      sit below the dashed line. Cheaper models lean left and faster models lean right.</p>
+    <p>Diamonds highlight fast, low-cost credit routes. Each point compares time and
+      blended price (25% input, 75% output) from a single provider: the fastest
+      qualifying value route if available, otherwise the fastest eligible route.
+      Recommendations may list a different provider for the lowest price.</p>
     <p>Pick a privacy floor — <strong>Open</strong>, <strong>Zero-retention&nbsp;(ZDR)</strong>, or a
       hardware <strong>Trusted Execution Environment&nbsp;(TEE)</strong> with end-to-end encryption — and the
       board only keeps models with an exact provider route that clears it. The TrustedRouter gateway

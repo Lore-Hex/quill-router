@@ -103,8 +103,18 @@
 
 <section style="margin-top:48px">
   <div class="panel">
-    <div class="panel-head"><h2>Models</h2><span class="pill good">One decision API</span></div>
+    <div class="panel-head"><h2>Models</h2><a href="/models?makes=decision">Browse decision models</a></div>
     <div class="panel-body">
+      {% if decide_models.dedicated %}
+      <details>
+        <summary>Decision-only models available with credits ({{ decide_models.dedicated|length }})</summary>
+        <ul>
+          {% for id in decide_models.dedicated %}
+          <li><a href="/models/{{ id }}"><code>{{ id }}</code></a></li>
+          {% endfor %}
+        </ul>
+      </details>
+      {% endif %}
       <p><strong>New: <a href="/models/microsoft/microsoft-decision-1">Microsoft Decision-1</a>.</strong> Use <code>microsoft/microsoft-decision-1</code> for yes/no probabilities, category selection and ordered scores. Served directly by Azure Foundry, with a 32,768-token text context and free output. This preview model accepts <code>state</code> and <code>questions</code> on <code>POST {{ decide_path }}</code>, rather than chat messages. It does not generate prose, accept images or expose reasoning. See <a href="https://ai.azure.com/catalog/models/Microsoft-Decision-1" target="_blank" rel="nofollow noopener noreferrer">Microsoft's model card</a> and <a href="https://learn.microsoft.com/en-us/azure/foundry/foundry-models/how-to/use-foundry-models-microsoft-decision" target="_blank" rel="nofollow noopener noreferrer">protocol documentation</a>. It was not part of the eval below.</p>
       <p>Every model below takes the same request and returns the same response, so switching is changing one string. A decision usually sits in the middle of a request, so speed comes first{% if decide_models.fast_sentence %}: <strong>{{ decide_models.fast_sentence }}</strong>{% else %}.{% endif %}{% if decide_models.start_with %} Start with <code>trustedrouter/trev-1.0</code>: {{ decide_models.start_with }}{% endif %}</p>
       <div class="model-table-wrap scroll-table">
