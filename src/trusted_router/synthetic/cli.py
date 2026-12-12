@@ -38,8 +38,10 @@ from trusted_router.synthetic.probes import (
     run_synthetic_once,
 )
 from trusted_router.synthetic.throughput import (
+    THROUGHPUT_BATCH_LIMIT,
     THROUGHPUT_INTERVAL_SECONDS,
     choose_throughput_target,
+    throughput_batch,
     throughput_candidates,
 )
 
@@ -465,31 +467,33 @@ async def _throughput_pass(
     timeout_seconds: float,
     timeout_ceiling_seconds: float,
     interval_seconds: int,
+    batch_size: int = 1,
+    failures: list[Exception] | None = None,
 ) -> list[ProviderBenchmarkSample]:
-    candidates = throughput_candidates(limit=route_limit)
-    picked = choose_throughput_target(
-        candidates,
-        interval_seconds=interval_seconds,
-    )
-    if picked is None:
-        return []
-    provider, model = picked
-    model_timeout_seconds = max(
-        timeout_seconds,
-        model_deadlines(
-            model,
-            provider=provider,
-            default_first_token_seconds=settings.synthetic_monitor_timeout_seconds,
-        ).completion_seconds,
-    )
-    effective_timeout_seconds = min(
-        model_timeout_seconds,
-        max(timeout_ceiling_seconds, 1.0),
-    )
+    if batch_size == 1:
+        picked = choose_throughput_target(
+            throughput_candidates(limit=route_limit), interval_seconds=interval_seconds,
+        )
+        routes = [picked] if picked else []
+    else:
+        routes = throughput_batch(
+            throughput_candidates(limit=None), limit=route_limit,
+            batch_size=batch_size, interval_seconds=interval_seconds,
+        )
     target = SyntheticTarget("throughput", settings.api_base_url, monitor_region)
-    async with httpx.AsyncClient(timeout=httpx.Timeout(effective_timeout_seconds)) as client:
-        return [
-            await provider_throughput_probe(
+
+    async def probe(provider: str, model: str) -> ProviderBenchmarkSample:
+        model_timeout_seconds = max(
+            timeout_seconds,
+            model_deadlines(
+                model,
+                provider=provider,
+                default_first_token_seconds=settings.synthetic_monitor_timeout_seconds,
+            ).completion_seconds,
+        )
+        effective_timeout_seconds = min(model_timeout_seconds, max(timeout_ceiling_seconds, 1.0))
+        async with httpx.AsyncClient(timeout=httpx.Timeout(effective_timeout_seconds)) as client:
+            return await provider_throughput_probe(
                 client,
                 target,
                 monitor_region=monitor_region,
@@ -500,7 +504,20 @@ async def _throughput_pass(
                 minimum_output_tokens=minimum_output_tokens,
                 total_timeout_seconds=effective_timeout_seconds,
             )
-        ]
+
+    results = await asyncio.gather(*(probe(*route) for route in routes), return_exceptions=True)
+    samples: list[ProviderBenchmarkSample] = []
+    for result in results:
+        if isinstance(result, BaseException):
+            if failures is None or not isinstance(result, Exception):
+                raise result
+            # Normal provider errors already produce a sample. A worker error
+            # fails the job after the successful siblings have been ingested.
+            print(f"Throughput probe failed: {type(result).__name__}", file=sys.stderr)
+            failures.append(result)
+        else:
+            samples.append(result)
+    return samples
 
 
 async def _post_route_health(
@@ -865,6 +882,7 @@ async def run(*, expect_stage_d: bool = False) -> int:
         if remediator_url and observer_token and not throughput_only
         else None
     )
+    throughput_failures: list[Exception] = []
     if throughput_only:
         if not throughput_enabled:
             print(
@@ -890,6 +908,10 @@ async def run(*, expect_stage_d: bool = False) -> int:
                 monitor_region=monitor_region,
                 api_key=api_key,
                 route_limit=throughput_route_limit,
+                batch_size=min(THROUGHPUT_BATCH_LIMIT, max(1, int(
+                    os.environ.get("TR_SYNTHETIC_THROUGHPUT_ROUTES_PER_RUN", "1")
+                ))),
+                failures=throughput_failures,
                 max_tokens=throughput_max_tokens,
                 minimum_output_tokens=throughput_minimum_output_tokens,
                 timeout_seconds=throughput_timeout_seconds,
@@ -983,7 +1005,7 @@ async def run(*, expect_stage_d: bool = False) -> int:
                 )
     if remediator_task is not None:
         ok = (await remediator_task) and ok
-    return 0 if ok else 1
+    return 0 if ok and not throughput_failures else 1
 
 
 def main(argv: list[str] | None = None) -> int:

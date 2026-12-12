@@ -3474,6 +3474,9 @@ def test_combined_synthetic_refresh_preserves_security_boundaries(tmp_path: Path
         assert env_update.startswith("^|^")
         assert "TR_REGIONS=us-central1,us-east4,europe-west4,us-west1" in env_update.split("|")
         assert "TR_STORAGE_BACKEND=spanner-clickhouse" in env_update.split("|")
+        throughput = update[6] == "trusted-router-throughput-us-central1"
+        assert ("TR_SYNTHETIC_THROUGHPUT_ROUTE_LIMIT=800" in env_update.split("|")) == throughput
+        assert ("TR_SYNTHETIC_THROUGHPUT_ROUTES_PER_RUN=4" in env_update.split("|")) == throughput
         removed = update[update.index("--remove-env-vars") + 1].split(",")
         assert {"TR_BIGTABLE_INSTANCE_ID", "TR_BIGTABLE_GENERATION_TABLE", "TR_ANALYTICS_READ_MODE"} <= set(removed)
         assert "southamerica-east1" not in env_update

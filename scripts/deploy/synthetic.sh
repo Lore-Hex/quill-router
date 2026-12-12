@@ -404,7 +404,7 @@ else
   log "Stage D probe key secret is missing; skipping recurring Stage D probe"
 fi
 
-# Sustained-output benchmark: one deterministic top-200 route per tick. This
+# Sustained-output benchmark: four distinct routes per five-minute tick. This
 # has a separate Cloud Run Job so a slow 512-token stream cannot delay or
 # overlap TLS, attestation, billing, fallback, or short provider probes.
 throughput_region="us-central1"
@@ -431,7 +431,8 @@ throughput_env_vars=(
   "TR_SYNTHETIC_THROUGHPUT_ENABLED=true"
   "TR_SYNTHETIC_THROUGHPUT_ONLY=true"
   "TR_SYNTHETIC_THROUGHPUT_REGION=${throughput_region}"
-  "TR_SYNTHETIC_THROUGHPUT_ROUTE_LIMIT=200"
+  "TR_SYNTHETIC_THROUGHPUT_ROUTE_LIMIT=800"
+  "TR_SYNTHETIC_THROUGHPUT_ROUTES_PER_RUN=4"
   "TR_SYNTHETIC_THROUGHPUT_MAX_TOKENS=512"
   "TR_SYNTHETIC_THROUGHPUT_MINIMUM_OUTPUT_TOKENS=128"
   "TR_SYNTHETIC_THROUGHPUT_TIMEOUT_SECONDS=90"

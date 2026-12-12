@@ -82,6 +82,8 @@ for entry in "${jobs[@]}"; do
   env_updates="^|^TR_RELEASE=${release}|TR_REGIONS=${TR_REGIONS}|TR_STORAGE_BACKEND=spanner-clickhouse"
   if [ "$job_kind" = "health" ]; then
     env_updates="${env_updates}|TR_SYNTHETIC_CONTROL_PLANE_HEALTH_URL=https://trustedrouter.com"
+  elif [ "$job_name" = "trusted-router-throughput-us-central1" ]; then
+    env_updates="${env_updates}|TR_SYNTHETIC_THROUGHPUT_ROUTE_LIMIT=800|TR_SYNTHETIC_THROUGHPUT_ROUTES_PER_RUN=4"
   fi
 
   log "refreshing existing synthetic job ${job_name} in ${job_region}"

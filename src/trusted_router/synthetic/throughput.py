@@ -48,24 +48,42 @@ THROUGHPUT_ANCHOR_ROUTES = (
     ("cerebras", "openai/gpt-oss-120b"),
 )
 THROUGHPUT_INTERVAL_SECONDS = 60
+THROUGHPUT_SWEEP_LIMIT = 800
+THROUGHPUT_BATCH_LIMIT = 4
 
 
-def throughput_candidates(*, limit: int = 200) -> list[tuple[str, str]]:
-    """Return the deterministic high-value provider/model throughput set.
+def _used_routes() -> set[tuple[str, str]]:
+    """Presence, not volume, in the reviewed seven-day non-synthetic Credits export."""
+    from trusted_router import model_ranking
 
-    A route is important when it participates in a public TrustedRouter alias
-    or named orchestration model, is a recent catalog launch, or is the best
-    available representative for a provider. Every active chat provider is
-    represented before the remaining highest-scored routes fill the budget.
-    """
-    if limit <= 0:
+    generated, rows = model_ranking.validate_evidence(json.loads(model_ranking.EVIDENCE_PATH.read_text()))
+    if not dt.timedelta(0) <= dt.datetime.now(dt.UTC) - generated < model_ranking.MAX_AGE:
+        return set()
+    return {(row["provider"], row["model"]) for row in rows}
+
+
+def _text_routes() -> dict[str, list[str]]:
+    from trusted_router.catalog import MODELS, offers_chat
+
+    # A text benchmark must not trigger an image, decision or task API.
+    pool: dict[str, list[str]] = {}
+    for provider, models in rotation_candidates(include_task_input=False).items():
+        for model in models:
+            item = MODELS.get(model)
+            if (item and offers_chat(item) and not item.hidden_public_metadata
+                    and item.output_modalities == ("text",)):
+                pool.setdefault(provider, []).append(model)
+    return pool
+
+
+def throughput_candidates(*, limit: int | None = THROUGHPUT_SWEEP_LIMIT) -> list[tuple[str, str]]:
+    """Order eligible routes once. No traffic weighting or extra turns."""
+    if limit is not None and limit <= 0:
         return []
 
     from trusted_router.provider_ranking import measured_provider_rank
 
-    # Task APIs answer only their own input, so they have no free-form token
-    # stream to benchmark. They remain covered by the availability rotation.
-    pool = rotation_candidates(include_task_input=False)
+    pool = _text_routes()
     routes = [(provider, model) for provider, models in pool.items() for model in models]
     if not routes:
         return []
@@ -109,12 +127,47 @@ def throughput_candidates(*, limit: int = 200) -> list[tuple[str, str]]:
             if anchor not in selected:
                 selected.append(anchor)
 
-    for route in sorted(routes, key=route_key):
-        if route not in selected:
+    # After reviewed anchors, prioritize actual utility. Take one host per
+    # distinct model before extra alternatives, using alias utility, recency
+    # and provider rank as tie breakers. Traffic can never add a duplicate.
+    ordered = sorted(routes, key=route_key)
+    used = _used_routes()
+    selected.extend(route for route in ordered if route in used)
+    covered = {model for _, model in selected}
+    for route in ordered:
+        if route[1] not in covered:
             selected.append(route)
-        if len(selected) >= limit:
-            break
-    return selected[:limit]
+            covered.add(route[1])
+    return list(dict.fromkeys([*selected, *ordered]))[:limit]
+
+
+def throughput_batch(
+    inventory: list[tuple[str, str]],
+    *,
+    limit: int,
+    batch_size: int,
+    interval_seconds: int,
+    now_epoch_seconds: float | None = None,
+) -> list[tuple[str, str]]:
+    """One visit per selected route per sweep, with bounded rotating overflow."""
+    if interval_seconds <= 0 or not 1 <= batch_size <= THROUGHPUT_BATCH_LIMIT:
+        raise ValueError("invalid throughput interval_seconds or batch_size")
+    size = min(len(inventory), limit, THROUGHPUT_SWEEP_LIMIT)
+    if size <= 0:
+        return []
+    now = time.time() if now_epoch_seconds is None else now_epoch_seconds
+    ticks = (size + batch_size - 1) // batch_size
+    sweep, tick = divmod(int(now // interval_seconds), ticks)
+    # Reserve the last fifth for a continuous rotation through the long tail.
+    # This also covers new/quiet routes below the usage export's privacy floor.
+    fixed = size - max(1, size // 5)
+    tail_size = len(inventory) - fixed
+    offset = (sweep * (size - fixed)) % tail_size
+    # Interleave lanes so similarly ranked hosts are not probed in bursts.
+    return [
+        inventory[i if i < fixed else fixed + (i - fixed + offset) % tail_size]
+        for i in range(tick, size, ticks)
+    ]
 
 
 def choose_throughput_target(
@@ -140,27 +193,35 @@ def projected_monthly_cost_microdollars(
     output_tokens: int = 512,
     interval_seconds: int = THROUGHPUT_INTERVAL_SECONDS,
     days: int = 30,
+    batch_size: int = 1,
+    sweep_limit: int | None = None,
 ) -> int:
     """Conservative full-cap monthly spend for the scheduled route rotation."""
-    if not candidates or days <= 0:
+    if not candidates or days <= 0 or sweep_limit == 0:
         return 0
-    if interval_seconds <= 0:
-        raise ValueError("interval_seconds must be positive")
+    if interval_seconds <= 0 or batch_size <= 0 or (sweep_limit is not None and sweep_limit < 0):
+        raise ValueError("interval_seconds, batch_size and sweep_limit must be positive")
 
     from trusted_router.money import token_cost_microdollars
 
-    cycle_cost = 0
+    costs = []
     for provider, model in candidates:
         prices = credits_endpoint_prices(provider, model)
         if prices is None:
             continue
         prompt_price, completion_price = prices
-        cycle_cost += token_cost_microdollars(input_tokens, prompt_price)
-        cycle_cost += token_cost_microdollars(output_tokens, completion_price)
+        costs.append(
+            token_cost_microdollars(input_tokens, prompt_price)
+            + token_cost_microdollars(output_tokens, completion_price)
+        )
 
+    # Charge the most expensive possible set for every sweep, even though
+    # the rotating slots normally visit a different subset on each pass.
+    size = min(sweep_limit or len(candidates), len(candidates))
+    ticks = (size + batch_size - 1) // batch_size
     invocations = days * 24 * 60 * 60 // interval_seconds
-    cycles = (invocations + len(candidates) - 1) // len(candidates)
-    return cycle_cost * cycles
+    cycles = (invocations + ticks - 1) // ticks
+    return sum(sorted(costs, reverse=True)[:size]) * cycles
 
 
 def _model_importance(routes: list[tuple[str, str]]) -> dict[str, int]:

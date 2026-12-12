@@ -280,6 +280,8 @@ def _latency_metrics(measured: Mapping[str, Any]) -> dict[str, int | None]:
         return float(value)
 
     ttft = median("p50_ttft_ms", "ttft_sample_count")
+    if ttft is None:
+        ttft = median("p50_probe_ttft_ms", "probe_ttft_sample_count")
     speed = median("p50_tokens_per_second", "throughput_sample_count")
     # The leaderboard's effective long-probe rate already includes startup.
     # Normalize to the same answer length without adding first-token latency twice.

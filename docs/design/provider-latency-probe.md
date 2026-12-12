@@ -37,20 +37,26 @@ to `POST /internal/synthetic/benchmark` — deliberately separate from the
 (+ `TR_SYNTHETIC_ROTATION_PER_PASS`).
 
 ### Sustained throughput probe
-`provider_throughput_probe()` measures real post-first-token decode speed rather
-than dividing token count by total request latency. A deterministic selector
-chooses 200 routes: every active chat provider receives one slot, models used by
-TrustedRouter aliases and orchestration presets rank first, recent launches get
-a bounded bonus, and measured provider rank breaks ties.
+`provider_throughput_probe()` measures output tokens per second over the whole
+request, including startup. The isolated US job runs up to four concurrent
+512-token probes every five minutes. At 800 routes a sweep takes 16 h 40 min.
+With a stable catalog each selected pair gets one turn, never a traffic bonus.
+Keep provider and comparison anchors, then exact routes in the reviewed seven-day
+non-synthetic usage evidence (presence, not volume), then one host per remaining
+model. Alias utility, newness, provider speed and price order alternatives.
+The last 160 slots rotate through the remaining inventory so low-volume routes
+below the evidence threshold are not permanently omitted. Task and image-output
+models are not candidates. The budget test prices every sweep at the most
+expensive eligible subset.
 
-An isolated US throughput job runs one sustained route every two minutes with a
-512-token cap. That is 3.6 samples per route per day, roughly 25 per week and
-108 per 30 days. The ordinary US/EU monitor jobs never run this long probe, so
+The ordinary US/EU monitor jobs never run this long probe, so
 slow streams cannot delay health, billing, fallback, TLS, or attestation checks.
 The probe requires final provider usage, discards response bytes, and persists
 only token counts, timing, route, finish reason, and calculated cost. These
-samples use `source="synthetic_throughput"` and contribute only throughput:
-they cannot change uptime, TTFT, API drift, route-health alerts, or app usage.
+samples use `source="synthetic_throughput"`. They cannot change uptime,
+leaderboard TTFT, API drift, route-health alerts, or app usage. In the seven-day
+snapshot, two valid sustained starts on one route can supply a separate median
+to the picker if that route lacks ordinary first-token measurements.
 
 ### Aggregation + surfaces
 `synthetic/leaderboard.py` aggregates organic and short synthetic samples for
