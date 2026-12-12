@@ -173,7 +173,7 @@ def test_c1_routes_mounted_on_control_and_combined_excluded_from_schema_and_sync
     assert not any(p.startswith("/provider/") for p in openapi_paths)
 
 
-# --- C2: Auth, rate limit, exact provider grant, viewer == admin -------------
+# --- C2: Auth, rate limit, exact provider grant, only admins change offers ---
 
 
 def test_c2_unauthenticated_and_non_active_sessions_redirect_to_signin(
@@ -299,7 +299,7 @@ def _offer_post_paths(offer_id: str) -> list[str]:
     ]
 
 
-@pytest.mark.parametrize("status", [OfferStatus.LIVE, OfferStatus.PAUSED])
+@pytest.mark.parametrize("status", [OfferStatus.LIVE, OfferStatus.PAUSED, OfferStatus.SUSPENDED])
 def test_c2_viewer_role_sees_offers_but_cannot_change_them(
     monkeypatch: pytest.MonkeyPatch, status: OfferStatus
 ) -> None:
@@ -323,6 +323,9 @@ def test_c2_viewer_role_sees_offers_but_cannot_change_them(
     )
     if status is OfferStatus.LIVE:
         fake.book.resume_offer(offer.offer_id)
+    elif status is OfferStatus.SUSPENDED:
+        fake.book.suspend_offer(offer.offer_id)
+    assert fake.book.offers[offer.offer_id].status is status
     tok = _csrf(session, user, "chutes")
     offers_before = dict(fake.book.offers)
     fake.book.mutating_calls.clear()
@@ -338,6 +341,9 @@ def test_c2_viewer_role_sees_offers_but_cannot_change_them(
     assert "Only its admins can change them; you can view them." in html
     assert "Only an admin of chutes can offer a model." in html
     assert "kimi-k3" in html  # the offer itself is still shown
+    assert "You can still withdraw it." not in html  # no action is offered to a viewer
+    if status is OfferStatus.SUSPENDED:
+        assert "Suspended by the exchange" in html
     assert client.get("/provider/chutes/pool").status_code == 200
     assert client.get("/provider/chutes/pool.csv").status_code == 200
 
@@ -427,6 +433,15 @@ def test_c2_role_is_per_provider(monkeypatch: pytest.MonkeyPatch) -> None:
         limit_bps=8_500,
         max_concurrency=10,
     )
+    tinfoil_offer = fake.book.place_offer(
+        offer_id="off-tinfoil",
+        grade="advanced",
+        owner=ws.id,
+        provider="tinfoil",
+        model="moonshotai/kimi-k3",
+        limit_bps=8_500,
+        max_concurrency=10,
+    )
     fake.book.mutating_calls.clear()
     resp = client.post(
         f"/provider/chutes/offers/{offer.offer_id}/turn-on",
@@ -438,8 +453,13 @@ def test_c2_role_is_per_provider(monkeypatch: pytest.MonkeyPatch) -> None:
     assert resp.json()["error"]["message"] == _VIEWER_REFUSED
     assert fake.book.offers[offer.offer_id].status is OfferStatus.PAUSED
     assert fake.book.mutating_calls == []
-    assert 'name="csrf_token"' not in client.get("/provider/chutes/offers").text
-    assert 'name="csrf_token"' in client.get("/provider/tinfoil/offers").text
+    chutes_page = client.get("/provider/chutes/offers")
+    tinfoil_page = client.get("/provider/tinfoil/offers")
+    assert chutes_page.status_code == tinfoil_page.status_code == 200
+    assert "kimi-k3" in chutes_page.text
+    assert 'name="csrf_token"' not in chutes_page.text
+    assert f'action="/provider/tinfoil/offers/{tinfoil_offer.offer_id}/withdraw"' in tinfoil_page.text
+    assert 'name="csrf_token"' in tinfoil_page.text
 
 
 def test_c2_authenticated_rate_limit_enforced(monkeypatch: pytest.MonkeyPatch) -> None:
