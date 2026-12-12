@@ -3,18 +3,18 @@
 # (control_lb_url_map.tf routes the markets' hosts to it by name). Made by
 # sites/token-exchange/deploy.py on 2026-09-20 and adopted here unchanged.
 #
-# Public on purpose, read and list: the objects are the sites' pages, and the
-# bucket is also the error service for New York's branded 404
-# (control_lb_url_map.tf, default_custom_error_response_policy). Google serves
-# custom error responses only from publicly readable buckets
-# (load-balancing/docs/https/custom-error-response, Limitations). To make it
-# private like the licensed fonts (webfonts.tf) and encrypteveryprompt.org,
-# first serve that 404 from somewhere else, such as a backend service; then
-# add the load balancer's service agent to the readers, apply, and only then
-# remove allUsers and enforce public_access_prevention. Before going private,
-# also note that the backend's cache mode must become FORCE_CACHE_ALL, which
-# caches error responses whatever their Cache-Control says, and that this
-# backend's cache keys are shared by every market's host.
+# Going private, like the licensed fonts (webfonts.tf) and
+# encrypteveryprompt.org, in three applies, so no market loses its origin or
+# New York its branded 404:
+# 1. (this) The load balancer's service agent and the public app's service
+#    account read alongside allUsers, and the backend caches in
+#    FORCE_CACHE_ALL, the only mode in which Cloud CDN caches a private
+#    bucket's content.
+# 2. New York's 404 comes from the public app, which relays this bucket's
+#    new-york/404.html (src/trusted_router/routes/token_exchange_not_found.py):
+#    Google takes custom error content from a bucket only if it is publicly
+#    readable (load-balancing/docs/https/custom-error-response, Limitations).
+# 3. allUsers goes and public_access_prevention is enforced.
 #
 # deploy.py uploads the pages and checks routing; it no longer makes either
 # resource or changes who reads the bucket, and stops if one is missing.
@@ -33,9 +33,14 @@ resource "google_storage_bucket" "token_exchange_static" {
 # Every reader of the bucket's objects, in one authoritative binding, so a
 # later change to the list is an update and not a deletion.
 resource "google_storage_bucket_iam_binding" "token_exchange_static_reader" {
-  bucket  = google_storage_bucket.token_exchange_static.name
-  role    = "roles/storage.objectViewer"
-  members = ["allUsers"]
+  bucket = google_storage_bucket.token_exchange_static.name
+  role   = "roles/storage.objectViewer"
+  members = [
+    "allUsers",
+    "serviceAccount:service-${local.gcp_project_number}@https-lb.iam.gserviceaccount.com",
+    # Reads new-york/404.html for New York's 404 (step 2 above).
+    "serviceAccount:tr-public@${local.gcp_project_id}.iam.gserviceaccount.com",
+  ]
 }
 
 resource "google_compute_backend_bucket" "token_exchange_static" {
@@ -50,14 +55,39 @@ resource "google_compute_backend_bucket" "token_exchange_static" {
     "Referrer-Policy:strict-origin-when-cross-origin",
   ]
 
+  # Every object is a public page or asset; five minutes is what the
+  # publisher sets on them (public,max-age=300). This mode takes no max TTL
+  # (cdn/docs/using-ttl-overrides); 0 clears the old one.
+  #
+  # A 404 is never cached. The custom error that replaces New York's 404 is
+  # cached, under the missing URL, as long as this backend caches the 404
+  # (load-balancing/docs/https/custom-error-response, with Cloud CDN), and
+  # this backend's cache keys are shared by every market's host: a cached
+  # 404 would show New York's page on the other markets. A negative caching
+  # policy caches only the codes it lists, and in this mode a listed code
+  # for its TTL whatever the origin says (cdn/docs/using-negative-caching);
+  # 404 is left out.
   cdn_policy {
-    cache_mode         = "CACHE_ALL_STATIC"
-    client_ttl         = 3600
-    default_ttl        = 3600
-    max_ttl            = 86400
+    cache_mode         = "FORCE_CACHE_ALL"
+    client_ttl         = 300
+    default_ttl        = 300
+    max_ttl            = 0
     negative_caching   = true
     request_coalescing = true
     serve_while_stale  = 86400
+
+    negative_caching_policy {
+      code = 405
+      ttl  = 60
+    }
+    negative_caching_policy {
+      code = 410
+      ttl  = 120
+    }
+    negative_caching_policy {
+      code = 501
+      ttl  = 60
+    }
   }
 
   lifecycle {
