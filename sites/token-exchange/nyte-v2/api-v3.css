@@ -1,25 +1,19 @@
-/* NYTE Confidential API, brand v3 design pass (HANDOFF-nyte-confidential-v3-2026-11-06).
-   Loads after brand-v3.css, only when api is switched on in nyte-brand-v3.json.
-   The Pool page (pool-v3.html) shares it through nyte_v2.V3_SHEETS. */
+/* NYTE Confidential API (api-v3.html) and the Pool page (pool-v3.html, shared through nyte_v2.V3_SHEETS).
+   Loads after brand-v3.css. The hero-api, v3-prot, v3-start, v3-faq and v3-cta rules lay out Pool and
+   the parts Confidential shares with it; the cf- rules at the end are the Confidential page's own. */
 
-/* Hero: lime field, copy left, the fails-closed illustration right. */
+/* Hero: copy left, art right (Pool); the Confidential hero overrides below. */
 .hero-api{display:block;min-height:0;padding:96px 0 80px;text-align:left}
 .hero-api .wrap{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));column-gap:24px;align-items:center}
 .hero-api .inner{grid-column:span 7;width:auto;max-width:none;margin:0;padding:0;display:flex;flex-direction:column;align-items:flex-start}
 .hero-api h1{margin:32px 0 0;font-size:clamp(56px,7.2vw,104px);line-height:.96;font-weight:300;letter-spacing:-.02em;color:var(--ink);text-shadow:none}
+/* The full intro shows at every width, as in the design (the shared phone rule hides its second sentence). */
+.cf-hero.hero-api .lede .d{display:inline}
 .hero-api .lede{margin:32px 0 0;max-width:600px;font-size:22px;line-height:1.45;color:var(--ink);text-shadow:none}
 .hero-api .btns{margin-top:36px;flex-wrap:wrap}
 .hero-api .btn{min-height:48px}
 .v3-api-art{grid-column:8/span 5;display:flex;justify-content:flex-end}
 .v3-illustration{display:block;width:100%;max-width:480px;height:auto;aspect-ratio:480/336}
-
-/* Press: one quote under a rule, no logo. */
-.v3-quote{padding:112px 0}
-.v3-quote .wrap{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));column-gap:24px;align-items:start}
-.v3-eyebrow{grid-column:span 3;display:flex;flex-direction:column;align-items:flex-start;gap:12px}
-.v3-eyebrow .v3-bar,.v3-prot .v3-bar,.v3-start .v3-bar,.v3-faq .v3-bar{background:var(--lime)}
-.v3-quote figure{grid-column:4/span 9;display:flex;flex-direction:column;gap:24px;padding-top:24px;border-top:2.5px solid var(--ink)}
-.v3-quote blockquote{font-size:44px;line-height:1.15;font-weight:300;letter-spacing:-.01em}
 
 /* Layers of protection: four ruled columns. */
 .v3-prot{padding:0 0 112px}
@@ -32,58 +26,6 @@
 .v3-prot-list .n{display:block;font:400 15px/1.2 var(--font-mono);color:var(--ink-2);font-variant-numeric:tabular-nums}
 .v3-prot-list h3{margin-top:8px;font-size:24px;line-height:1.2;font-weight:500;letter-spacing:0}
 .v3-prot-list p{margin-top:10px;font-size:17px;line-height:1.55;color:var(--ink)}
-
-/* Live evidence: Ink section, attestation rows left, uptime figures right. */
-.v3-evidence{background:var(--ink);color:var(--cream);padding:112px 0}
-.v3-evidence .ev-intro{margin:0 0 48px;max-width:640px;font-size:22px;line-height:1.45;font-weight:450;color:var(--cream)}
-.v3-evidence .ev{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));column-gap:24px;align-items:start;min-width:0;background:transparent;border:0}
-.v3-evidence .ev-sec{display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"h link" "rows rows";align-items:baseline;column-gap:16px;padding:0;border:0}
-.v3-evidence .ev-sec:first-child{grid-column:span 6}
-.v3-evidence .ev-sec:last-child{grid-column:8/span 5}
-.v3-evidence .ev h3{grid-area:h;margin:0;font:500 15px/1.2 var(--font-condensed);letter-spacing:.1em;text-transform:uppercase;color:var(--cream)}
-.ev-link{grid-area:link;display:inline-flex;align-items:center;gap:6px;color:var(--cream);font-size:16px;font-weight:500;text-decoration:underline;text-decoration-thickness:1.5px;text-underline-offset:4px}
-.ev-link:hover{color:var(--cream);text-decoration-color:var(--lime)}
-.ev-link svg{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:1.5}
-.v3-evidence [data-live-attestation],.v3-evidence [data-live-services]{grid-area:rows;min-width:0;font:inherit}
-.v3-evidence .ev [data-live-attestation]>*{margin:16px 0 0}
-.att-rows{border-top:2.5px solid var(--cream)}
-.att-row{display:grid;grid-template-columns:200px minmax(0,1fr);gap:16px;padding:16px 0;border-bottom:1.5px solid var(--dark-rule)}
-.att-row dt{font:450 17px/1.4 var(--font-sans);color:var(--cream)}
-.att-row dd{margin:0;font:400 15px/1.5 var(--font-mono);color:var(--cream);overflow-wrap:anywhere}
-.att-row .build-digest{font:inherit}
-.att-row.att-unproven dd{color:var(--yellow)}
-/* Loading placeholders until live figures arrive (no animation: only data moves).
-   Uptime dashes in the rule colour (this selector beats the per-row figure colours); attestation dashes in secondary ink. */
-.v3-evidence .service-history .uptime-figure.is-pending{color:var(--dark-rule)}
-.att-row dd.is-pending{color:var(--ink-2)}
-.v3-evidence [data-live-services]{margin-top:16px}
-.v3-evidence .service-history{display:flex;justify-content:space-between;align-items:baseline;gap:16px;padding:16px 0 20px;border:0;border-top:2.5px solid var(--lime)}
-.v3-evidence .service-history:nth-child(3n+2){border-top-color:var(--sky)}
-.v3-evidence .service-history:nth-child(3n){border-top-color:var(--yellow)}
-.uptime-name{font-size:17px;line-height:1.4}
-.uptime-figure{font:300 48px/1 var(--font-sans);color:var(--lime);font-variant-numeric:tabular-nums;white-space:nowrap}
-.service-history:nth-child(3n+2) .uptime-figure{color:var(--sky)}
-.service-history:nth-child(3n) .uptime-figure{color:var(--yellow)}
-.v3-evidence .last-check{margin-top:28px;font:400 15px/1.5 var(--font-mono);color:var(--ink-2-dark)}
-
-/* Models on confidential routes: sky field, ruled table. */
-.v3-models{background:var(--sky);padding:112px 0}
-.v3-models h2{margin-top:32px}
-.v3-models .model-head{margin-top:56px;padding:14px 0;gap:12px;border-top:0;border-bottom:0;font:500 15px/1.2 var(--font-condensed);letter-spacing:.1em;text-transform:uppercase;color:var(--ink)}
-.v3-models .live-models{border-bottom:1.5px solid var(--ink)}
-.v3-models .live-models>a:not(.privacy-column){display:inline-block;padding:20px 0;color:var(--ink);font-size:17px;text-decoration:underline;text-underline-offset:4px}
-.v3-models .privacy-column{gap:12px;padding:20px 0;border-top:1.5px solid var(--ink);border-bottom:0;color:var(--ink)}
-.v3-models .privacy-column:hover h3{text-decoration:underline;text-underline-offset:4px}
-.v3-models .privacy-choice h3{margin:0;font-size:24px;line-height:1.2;font-weight:500;letter-spacing:0}
-.v3-models .privacy-choice p{margin-top:4px;font:400 15px/1.4 var(--font-mono);color:var(--ink)}
-.v3-models .privacy-provider{display:flex;flex-wrap:wrap;align-items:center;gap:8px;font:400 17px/1 var(--font-sans);color:var(--ink)}
-/* Policy tags coloured as on the home page: Confidential lime; E2EE lilac (no E2EE tag on home, lilac stands apart from the sky field). */
-.v3-models .v3-chip.cc{background:var(--lime)}
-.v3-models .v3-chip.e2ee{background:var(--lilac)}
-/* The " + " stays in the text for screen readers; the colours do the joining on screen. */
-.v3-models .v3-plus{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
-.v3-models .privacy-price{font:400 17px/1.4 var(--font-mono);color:var(--ink);font-variant-numeric:tabular-nums}
-.v3-models .pricing-unit{margin-top:16px;font:400 15px/1.5 var(--font-mono);color:var(--ink)}
 
 /* Quick start: copy left, Ink code panel right. */
 .v3-start .wrap{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));grid-template-rows:auto auto;column-gap:24px;align-items:center}
@@ -112,7 +54,6 @@
 .v3-cta{background:var(--yellow)}
 
 @media (max-width:1100px){
-  .att-row{grid-template-columns:150px minmax(0,1fr)}
   .v3-prot-list{grid-template-columns:repeat(2,minmax(0,1fr));row-gap:40px}
   .v3-start .wrap{display:block}
   .v3-start-copy{padding-right:0}
@@ -125,11 +66,6 @@
   .hero-api .inner{padding-top:40px}
   .v3-api-art{order:-1;height:240px;margin:0 -64px;overflow:hidden}
   .v3-api-art .v3-illustration{max-width:none;height:100%;aspect-ratio:auto}
-  .v3-quote .wrap{display:block}
-  .v3-quote figure{margin-top:24px}
-  .v3-quote blockquote{font-size:36px}
-  .v3-evidence .ev{display:block}
-  .v3-evidence .ev-sec+.ev-sec{margin-top:64px}
   .v3-faq .faq{display:block}
   .v3-faq-list{margin-top:40px}
 }
@@ -141,9 +77,6 @@
   .hero-api .btns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:28px}
   .hero-api .btns .btn{height:52px;min-height:52px;padding:0 12px}
   .hero-api .btn svg{display:none}
-  .v3-quote{padding:56px 0}
-  .v3-quote figure{gap:16px;padding-top:16px}
-  .v3-quote blockquote{font-size:26px;line-height:1.2}
   .v3-prot{padding:0 0 64px}
   .v3-prot h2{margin-top:24px}
   .v3-prot-list{grid-template-columns:1fr;gap:28px;margin-top:36px}
@@ -151,25 +84,10 @@
   .v3-prot-list .n{padding-top:4px}
   .v3-prot-list h3{margin-top:0;font-size:22px}
   .v3-prot-list p{margin-top:6px}
-  .v3-evidence,.v3-models,.v3-faq,.v3-cta{padding:64px 0}
-  .v3-evidence .ev-sec{column-gap:12px}
-  .v3-evidence .ev-sec+.ev-sec{margin-top:56px}
-  .ev-link{white-space:nowrap}
-  .v3-evidence .ev [data-live-attestation]>*{margin-top:14px}
-  .att-row{grid-template-columns:minmax(0,1fr);gap:6px;padding:14px 0}
-  .v3-evidence [data-live-services]{margin-top:14px}
-  .v3-evidence .service-history{padding:12px 0 16px}
-  .uptime-figure{font-size:32px}
-  .v3-models h2{margin-top:24px}
-  .v3-models .privacy-column{gap:12px 8px;padding:18px 0}
-  .v3-models .privacy-choice h3{font-size:22px}
-  .v3-models .privacy-price::before{margin-bottom:4px;font:500 15px/1.2 var(--font-condensed);letter-spacing:.1em;text-transform:uppercase;color:var(--ink)}
-  .v3-models .pricing-unit{margin-top:14px}
-  .v3-models .live-models{margin-top:32px;border-top:2.5px solid var(--ink)}
-  .v3-models .privacy-column:first-child{border-top:0}
   .v3-start-copy{gap:24px}
   .v3-start .code-scroll{margin:28px -20px 0}
   .v3-start .btns{margin-top:28px}
+  .v3-faq,.v3-cta{padding:64px 0}
   .v3-faq h2{margin-top:24px}
   .v3-faq-list{margin-top:32px}
   .v3-faq details p{padding-right:8px}
@@ -177,12 +95,8 @@
 /* Narrow phones: the hero buttons stack once their labels no longer fit side by side. */
 @media (max-width:374px){
   .hero-api .btns{grid-template-columns:1fr}
-  .v3-evidence .ev h3{letter-spacing:.06em}
-  .ev-link{gap:4px;font-size:15px}
 }
-/* Phones: the header's "Start building" (/confidential#start) lands with the
-   section top just under the sticky header, and the actions follow the copy so
-   "Get your API key" is on that first screen; the code panel comes after them. */
+/* Phones: #start lands just under the sticky header (both pages); on Pool the actions follow the copy and the code panel comes after them. */
 @media (max-width:600px){
   #start{scroll-margin-top:calc(var(--header) - 96px)}
   .v3-start .wrap{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:none;align-items:start}
@@ -191,4 +105,174 @@
   .v3-start .code-scroll{order:2;margin-top:32px}
   /* The full-bleed code panel is the section's last block: it meets the FAQ band with no cream strip below. */
   .v3-start{padding-bottom:0}
+}
+
+/* ---- Confidential page (cf-): one action in the hero, then layers, build and uptime, models, quick start, questions. ---- */
+
+/* Hero: cream field, copy only, a trail in place of the eyebrow bar. */
+.cf-hero{background:var(--cream)}
+.cf-hero .inner{grid-column:span 9}
+/* Desktop: space and headline size follow the screen height, so the button and the top of the next section show on short laptop screens too. */
+@media (min-width:901px){
+  .cf-hero{padding:clamp(32px,7vh,96px) 0 clamp(48px,10.7vh,96px)}
+  .cf-hero h1{margin-top:clamp(24px,8vh,72px);font-size:clamp(42px,min(6vw,10.8vh),86px)}
+  .cf-hero .lede{margin-top:clamp(18px,3vh,32px)}
+  .cf-hero .btns{margin-top:clamp(22px,3.5vh,36px)}
+}
+.cf-trail{font:500 15px/1.2 var(--font-condensed);letter-spacing:.1em;text-transform:uppercase;color:var(--ink)}
+.cf-trail ol{display:flex;flex-wrap:wrap;align-items:baseline;gap:10px;margin:0;padding:0;list-style:none}
+.cf-trail li+li::before{content:"/" / "";margin-right:10px}
+.cf-trail a{padding:13px 0;margin:-13px 0;color:var(--ink);text-decoration:underline;text-decoration-thickness:1.5px;text-underline-offset:4px}
+.cf-trail a:hover{text-decoration-color:var(--ink-2)}
+
+/* Pool's section bars stay lime. */
+.v3-prot .v3-bar,.v3-start .v3-bar,.v3-faq .v3-bar{background:var(--lime)}
+/* Section headings below the hero: one size (class selectors so they beat brand-v3.css main h2), yellow bar above. */
+.cf-layers .v3-bar,.cf-evidence .v3-bar,.cf-models .v3-bar,.cf-start .v3-bar,.cf-faq .v3-bar{background:var(--yellow)}
+.cf-evidence h2,.cf-models h2,.cf-faq h2{margin-top:24px}
+.cf-evidence h2,.cf-models h2,.cf-start h2,.cf-faq h2{font-size:28px;line-height:1.15;font-weight:500;letter-spacing:-.01em}
+
+/* Three layers: Ink field, three ruled columns, then the refusal on its own row. */
+/* Section spacing as in the design: 96px desktop, 72px tablet, 56px phone. */
+.cf-layers,.cf-models,.cf-start,.cf-faq{padding:96px 0}
+.cf-layers{background:var(--ink);color:var(--cream)}
+.cf-layers h2{margin-top:32px;font-size:clamp(30px,2.95vw,42px);line-height:1.1;color:var(--cream)}
+.cf-layer-list{list-style:none;margin:48px 0 0;padding:0;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:24px}
+.cf-layer-list li{padding-top:24px;border-top:6px solid var(--lime)}
+.cf-layer-list li:nth-child(2){border-top-color:var(--sky)}
+.cf-layer-list li:nth-child(3){border-top-color:var(--purple)}
+.cf-layer-list h3{font-size:24px;line-height:1.2;font-weight:500;letter-spacing:0;color:var(--lime)}
+.cf-layer-list li:nth-child(2) h3{color:var(--sky)}
+.cf-layer-list li:nth-child(3) h3{color:var(--purple)}
+.cf-layer-list p{margin-top:12px;max-width:400px;font-size:17px;line-height:1.55;font-weight:450;color:var(--cream)}
+.cf-refused{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));column-gap:24px;align-items:center;margin-top:56px;padding-top:40px;border-top:1.5px solid var(--dark-rule)}
+.cf-refused h3{grid-column:span 7;font-size:clamp(30px,3.05vw,44px);line-height:1.05;font-weight:300;letter-spacing:-.015em;color:var(--yellow)}
+.cf-refused p{grid-column:8/span 5;font-size:22px;line-height:1.45;font-weight:450;color:var(--cream)}
+
+/* Check the build yourself / Uptime, last 24 hours: two ruled tables side by side, filled by live-evidence.js. */
+.cf-evidence{padding:96px 0 0}
+/* Desktop: the light sections get the design's 128px; the dark and blue ones keep 96px. */
+@media (min-width:901px){
+  .cf-models,.cf-faq{padding:128px 0}
+  .cf-evidence{padding:128px 0 0}
+  .cf-faq summary{padding:16px 0}
+}
+.cf-evidence .ev{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:64px;align-items:start;min-width:0;background:transparent;border:0}
+.cf-evidence .ev-sec{display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"bar bar" "h link" "rows rows";align-items:baseline;column-gap:16px;min-width:0;padding:0;border:0}
+.cf-evidence .ev-sec>.v3-bar{grid-area:bar}
+.cf-evidence .ev-sec>h2{grid-area:h;color:var(--ink)}
+.cf-evidence .ev-link{grid-area:link;display:inline-flex;align-items:center;gap:6px;color:var(--ink);font-size:16px;font-weight:500;text-decoration:underline;text-decoration-thickness:1.5px;text-underline-offset:4px;white-space:nowrap}
+.cf-evidence .ev-link:hover{text-decoration-color:var(--ink-2)}
+/* The source links show only when the live data is missing; with data loaded the tables stand alone, as in the design. */
+.cf-evidence .ev-sec:has(>[data-live-attestation]:not(:empty)) .ev-link,.cf-evidence .ev-sec:has(>[data-live-services]:not(:empty)) .ev-link{display:none}
+.cf-evidence [data-live-attestation],.cf-evidence [data-live-services]{grid-area:rows;min-width:0;margin-top:24px;font:inherit}
+.cf-evidence .att-rows{margin:0;border-top:2.5px solid var(--ink)}
+.cf-evidence [data-live-services]:not(:empty){border-top:2.5px solid var(--ink)}
+.cf-evidence .att-row,.cf-evidence .service-history{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:baseline;gap:24px;padding:16px 0;border:0;border-bottom:1.5px solid var(--stone)}
+.cf-evidence .att-row{grid-template-columns:minmax(140px,.8fr) minmax(0,1.2fr)}
+.cf-evidence .att-row dt,.cf-evidence .uptime-name{font:450 17px/1.4 var(--font-sans);color:var(--ink)}
+.cf-evidence .att-row dd{margin:0;text-align:right;font:400 15px/1.5 var(--font-mono);color:var(--ink);overflow-wrap:anywhere}
+.cf-evidence .att-row .build-digest{font:inherit}
+/* The shortened digest is a button: a tap shows the full value. Dotted underline marks it as tappable. */
+.cf-evidence .digest-toggle{vertical-align:top;margin:-12px 0;padding:12px 0;border:0;background:none;font:inherit;color:inherit;text-align:inherit;text-decoration:underline dotted 1.5px;text-underline-offset:4px;cursor:pointer;overflow-wrap:anywhere}
+.cf-evidence .digest-toggle:hover{text-decoration-style:solid}
+.cf-evidence .digest-toggle:focus-visible{outline:2px solid var(--ink);outline-offset:4px}
+.cf-evidence .uptime-figure{font:400 15px/1.5 var(--font-mono);color:var(--ink);font-variant-numeric:tabular-nums;white-space:nowrap}
+/* Loading placeholders until live figures arrive (no animation: only data moves). */
+.cf-evidence .is-pending,.cf-evidence .att-row dd.is-pending{color:var(--ink-2)}
+
+/* Models on Verified routes: cream field, five-column ruled table, filled by live-evidence.js. */
+.cf-models{background:var(--cream)}
+.cf-models .model-head,.cf-models .privacy-column{grid-template-columns:minmax(0,1.4fr) minmax(0,.9fr) minmax(0,1.5fr) minmax(0,1.2fr) minmax(0,1.2fr);column-gap:24px}
+.cf-models .model-head{display:grid;margin-top:40px;padding:14px 0;border-top:2.5px solid var(--ink);border-bottom:1.5px solid var(--stone);font:500 15px/1.2 var(--font-condensed);letter-spacing:.1em;text-transform:uppercase;color:var(--ink)}
+.cf-models .model-head span{text-align:left;white-space:nowrap}
+.cf-models .live-models{margin:0;border:0}
+.cf-models .live-models>a:not(.privacy-column){display:inline-block;padding:20px 0;color:var(--ink);font-size:17px;text-decoration:underline;text-underline-offset:4px}
+.cf-models .privacy-column{display:grid;align-items:baseline;padding:18px 0;border:0;border-bottom:1.5px solid var(--stone);color:var(--ink)}
+.cf-models .privacy-column:hover h3{text-decoration:underline;text-underline-offset:4px}
+.cf-models .privacy-choice h3{margin:0;font-size:18px;line-height:1.35;font-weight:500;letter-spacing:0}
+.cf-models .privacy-host{font:450 17px/1.4 var(--font-sans)}
+.cf-models .privacy-provider{display:flex;flex-wrap:wrap;align-items:center;gap:8px;font:400 17px/1 var(--font-sans);color:var(--ink)}
+.cf-models .privacy-price{text-align:left;font:400 15px/1.5 var(--font-mono);color:var(--ink);font-variant-numeric:tabular-nums}
+/* Verified in lime, E2EE outlined. The " + " stays in the text for screen readers; the chips do the joining on screen. */
+.cf-models .v3-chip{text-transform:uppercase}
+.cf-models .v3-chip.cc{background:var(--lime)}
+.cf-models .v3-chip.e2ee{background:transparent}
+.cf-models .v3-plus{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+
+/* Quick start: sky field, copy and links left, the shared code block right. */
+.cf-start{background:var(--sky)}
+.cf-start .wrap{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));column-gap:24px;align-items:start}
+.cf-start-copy{grid-column:1/span 5;display:flex;flex-direction:column;align-items:flex-start;padding-right:24px}
+.cf-start-copy .v3-label{margin-top:24px;color:var(--ink)}
+.cf-start-copy h2{margin-top:12px}
+.cf-start-copy>p:not(.v3-label,.cf-links){margin-top:20px;max-width:480px;font-size:17px;line-height:1.55;font-weight:450;color:var(--ink)}
+.cf-start-copy .cf-links{display:flex;flex-wrap:wrap;gap:12px 32px;margin-top:28px}
+.cf-links a{display:inline-flex;align-items:center;gap:6px;min-height:44px;color:var(--ink);font-size:17px;font-weight:500;text-decoration:underline;text-decoration-thickness:1.5px;text-underline-offset:5px}
+.cf-links a:hover{text-decoration-color:var(--ink-2)}
+.cf-start .code-scroll{grid-column:6/span 7}
+
+/* Questions: cream field, heading above one ruled list. */
+.cf-faq{background:var(--cream)}
+.cf-faq .v3-faq-list{max-width:880px;margin-top:40px}
+/* Plus to open, minus when open. */
+.cf-faq summary::after{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23151311' stroke-width='1.5'%3E%3Cpath d='M12 5v14M5 12h14'/%3E%3C/svg%3E")}
+.cf-faq details[open] summary::after{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23151311' stroke-width='1.5'%3E%3Cpath d='M5 12h14'/%3E%3C/svg%3E");transform:none}
+
+@media (max-width:1100px){
+  .cf-evidence .ev{column-gap:40px}
+  .cf-start .wrap{display:block}
+  .cf-start-copy{padding-right:0}
+  .cf-start .code-scroll{margin-top:40px}
+}
+@media (max-width:1000px){
+  /* Models: one card per route, each value under its label. */
+  .cf-models .model-head{display:none}
+  .cf-models .live-models{margin-top:28px;border-top:2.5px solid var(--ink)}
+  .cf-models .privacy-column{grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 16px}
+  .cf-models .privacy-choice{grid-column:1/-1}
+  .cf-models .privacy-provider{grid-column:auto}
+  .cf-models .privacy-host::before,.cf-models .privacy-provider::before,.cf-models .privacy-price::before{content:attr(data-label);display:block;flex-basis:100%;margin-bottom:6px;font:500 15px/1.2 var(--font-condensed);letter-spacing:.1em;text-transform:uppercase;color:var(--ink)}
+  .cf-models .privacy-provider::before{content:"Protection";margin-bottom:0}
+}
+@media (max-width:900px){
+  .cf-hero{padding:56px 0 48px}
+  .cf-hero h1{font-size:clamp(42px,6vw,56px)}
+  .cf-hero .inner{padding-top:0}
+  .cf-layer-list{grid-template-columns:1fr;gap:32px}
+  .cf-refused{display:block}
+  .cf-refused p{margin-top:20px;max-width:560px}
+  .cf-evidence .ev{display:block}
+  .cf-evidence .ev-sec+.ev-sec{margin-top:64px}
+  .cf-layers,.cf-models,.cf-start,.cf-faq{padding:72px 0}
+  .cf-evidence{padding:72px 0 0}
+}
+@media (max-width:600px){
+  .cf-hero{padding:40px 0 56px}
+  .cf-hero h1{margin-top:20px;font-size:42px}
+  .cf-hero .btns{display:flex;margin-top:28px}
+  .cf-faq+.v3-band{height:72px}
+  .cf-layers,.cf-models,.cf-start,.cf-faq{padding:56px 0}
+  .cf-evidence{padding:56px 0 0}
+  .cf-layers h2{margin-top:24px;font-size:28px;line-height:1.1}
+  .cf-layer-list{gap:28px;margin-top:36px}
+  .cf-layer-list li{padding-top:16px}
+  .cf-layer-list h3{font-size:22px}
+  .cf-layer-list p{margin-top:8px}
+  .cf-refused{margin-top:40px;padding-top:32px}
+  .cf-refused h3{font-size:30px}
+  .cf-refused p{margin-top:16px;font-size:19px}
+  .cf-evidence h2,.cf-models h2,.cf-faq h2{margin-top:20px}
+  .cf-evidence h2,.cf-models h2,.cf-start h2,.cf-faq h2{font-size:24px}
+  .cf-evidence .ev-sec{grid-template-areas:"bar bar" "h h" "link link" "rows rows"}
+  .cf-evidence .ev-link{margin-top:8px}
+  .cf-evidence .ev-sec+.ev-sec{margin-top:48px}
+  .cf-evidence [data-live-attestation],.cf-evidence [data-live-services]{margin-top:20px}
+  .cf-evidence .att-row{grid-template-columns:minmax(0,1fr);gap:4px;padding:14px 0}
+  .cf-evidence .att-row dd{text-align:left}
+  .cf-evidence .service-history{padding:14px 0}
+  .cf-start-copy .cf-links{gap:4px 28px;margin-top:20px}
+  .cf-start .code-scroll{margin:28px -20px 0}
+  .cf-start{padding-bottom:0}
+  .cf-faq .v3-faq-list{margin-top:28px}
 }
