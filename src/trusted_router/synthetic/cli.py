@@ -38,8 +38,11 @@ from trusted_router.synthetic.probes import (
     run_synthetic_once,
 )
 from trusted_router.synthetic.throughput import (
+    THROUGHPUT_BATCH_LIMIT,
     THROUGHPUT_INTERVAL_SECONDS,
+    THROUGHPUT_SWEEP_LIMIT,
     choose_throughput_targets,
+    throughput_batch,
     throughput_candidates,
     throughput_hot_candidates,
 )
@@ -478,13 +481,21 @@ async def _throughput_pass(
     hot_per_run: int = _DEFAULT_THROUGHPUT_HOT_PER_RUN,
     errors: list[BaseException] | None = None,
 ) -> list[ProviderBenchmarkSample]:
-    picked = choose_throughput_targets(
-        throughput_candidates(limit=route_limit),
-        hot_candidates=throughput_hot_candidates() if hot_per_run else [],
-        routes_per_run=routes_per_run,
-        hot_per_run=hot_per_run,
-        interval_seconds=interval_seconds,
-    )
+    if route_limit == THROUGHPUT_SWEEP_LIMIT and not hot_per_run:
+        picked = throughput_batch(
+            throughput_candidates(limit=None),
+            limit=route_limit,
+            batch_size=min(routes_per_run, THROUGHPUT_BATCH_LIMIT),
+            interval_seconds=interval_seconds,
+        )
+    else:
+        picked = choose_throughput_targets(
+            throughput_candidates(limit=route_limit),
+            hot_candidates=throughput_hot_candidates() if hot_per_run else [],
+            routes_per_run=routes_per_run,
+            hot_per_run=hot_per_run,
+            interval_seconds=interval_seconds,
+        )
     target = SyntheticTarget("throughput", settings.api_base_url, monitor_region)
 
     async def probe(provider: str, model: str) -> ProviderBenchmarkSample:

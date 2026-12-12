@@ -39,12 +39,14 @@ def require_nyte_404_only(changes: list[dict[str, Any]]) -> None:
         if not isinstance(policy, list) or len(policy) != 1:
             raise ValueError("Expected exactly one New York error policy")
         entry = policy[0]
-        # The provider can return either a project-relative or a full Compute API link.
-        bucket = "projects/quill-cloud-proxy/global/backendBuckets/token-exchange-static"
-        if entry["error_service"] not in (bucket, f"https://www.googleapis.com/compute/v1/{bucket}"):
+        # The public app's relay (infra/token_exchange_static.tf). The provider
+        # can return either a project-relative or a full Compute API link.
+        relay = "projects/quill-cloud-proxy/global/backendServices/token-exchange-not-found"
+        if entry["error_service"] not in (relay, f"https://www.googleapis.com/compute/v1/{relay}"):
             raise ValueError("Unexpected New York error service")
         if entry["error_response_rule"] != [{
-            "match_response_codes": ["404"], "path": "/new-york/404.html", "override_response_code": 404,
+            "match_response_codes": ["404"], "path": "/token-exchange/new-york-not-found",
+            "override_response_code": 404,
         }]:
             raise ValueError("Expected only the reviewed 404 response rule")
 
