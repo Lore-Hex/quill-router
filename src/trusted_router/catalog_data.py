@@ -4786,6 +4786,16 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
             "treated as the unrelated pharma venture studio at aionlabs.com."
         ),
     ),
+    "fireworks": ModelOrigin(
+        country="US",
+        lab_name="Fireworks AI",
+        source_url="https://trust.fireworks.ai",
+        note=(
+            "Fireworks AI publishes its own models under the fireworks/ prefix "
+            "(for example Ember and Rune) and is US-headquartered (see its "
+            "provider entry). This names the publisher only."
+        ),
+    ),
     "scaledown": ModelOrigin(
         country="US",
         lab_name="ScaleDown",

@@ -42,6 +42,7 @@ from trusted_router.pricing import (
 from trusted_router.provider_compat import byok_storage_provider_candidates
 from trusted_router.provider_contracts import (
     BEDROCK_GATEWAY_REGIONS,
+    FIREWORKS_NATIVE_PROTOCOLS,
     UNSUPPORTED_GATEWAY_REGIONS_BY_PROVIDER_MODEL,
     provider_model_available_from_gateway_region,
 )
@@ -440,6 +441,9 @@ _MISTRAL_EXPLICIT_ORIGIN = {
     ("mistral", "mistralai/voxtral-small-transcribe-3"),
 }
 
+# #3396 gave Fireworks' native endpoints explicit gateway regions.
+_FIREWORKS_NATIVE_EXPLICIT_ORIGIN = {("fireworks", mid) for mid in FIREWORKS_NATIVE_PROTOCOLS}
+
 _QCP_1044_NEW_EXPLICIT_ORIGIN = {
     ("grok", "x-ai/grok-imagine-image-2.0"),
     ("minimax", "minimax/speech-2.8-hd"),
@@ -524,6 +528,7 @@ def test_gateway_regions_agree_with_the_provider_contract(live, settings) -> Non
                 ("near-ai", "z-ai/glm-5.3-flash"),
                 *_MISTRAL_EXPLICIT_ORIGIN,
                 *_QCP_1044_NEW_EXPLICIT_ORIGIN,
+                *_FIREWORKS_NATIVE_EXPLICIT_ORIGIN,
             }
         )
         for region in sorted(regions):
@@ -595,6 +600,7 @@ def test_the_request_region_is_checked_even_when_it_is_not_configured(live) -> N
                 ("near-ai", "z-ai/glm-5.3-flash"),
                 *_MISTRAL_EXPLICIT_ORIGIN,
                 *_QCP_1044_NEW_EXPLICIT_ORIGIN,
+                *_FIREWORKS_NATIVE_EXPLICIT_ORIGIN,
             }
             python = body_region or ("" if explicit_origin else choose_region(us_only, body_region or None))
             assert checked == python
