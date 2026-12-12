@@ -876,7 +876,7 @@ test("model picker keeps decisions separate from chat, privacy and tier claims",
   await page.route("**/choose/catalog.json", async (route) => {
     const payload = await (await route.fetch()).json();
     payload.decisions = [
-      { id: "example/decision", decision_ms: 240, usd_per_1k_decisions: 0.25, timing_scope: "host" },
+      { id: "example/decision", decision_ms: 240, usd_per_1k_decisions: 0.25, timing_scope: "host", estimated_level: 2 },
       { id: "example/unknown", decision_ms: null, usd_per_1k_decisions: 0.9, timing_scope: "host" },
     ];
     await route.fulfill({ json: payload });
@@ -885,14 +885,21 @@ test("model picker keeps decisions separate from chat, privacy and tier claims",
   const decision = page.locator("#triangle [data-decision-id]");
   const rows = page.locator("#decisionRows");
   await expect(decision).toHaveCount(1);
+  await expect(decision).toHaveAttribute("data-decision-tier", "estimated");
+  await expect(decision).toHaveAttribute("aria-label", /Professional \(estimated from base model\)/);
+  expect(await decision.evaluate((n) => n.transform.baseVal.getItem(0).matrix.f)).toBeCloseTo(460.25);
   await expect(rows).toContainText("Host timing");
   await expect(rows).toContainText("$0.25");
   await expect(page.locator("#routeRows")).not.toContainText("example/decision");
   const top = await page.locator(".model-card.top .model-id").innerText();
+  const coordinates = () => page.locator("#triangle [data-model-id]").evaluateAll((points) =>
+    points.map((point) => point.getAttribute("transform")));
+  const before = await coordinates();
   await rows.getByRole("button").press("Enter");
   await expect(page.locator("#tooltip")).toContainText("240 ms · $0.25 / 1K decisions");
   await page.locator("#includeDecisions").uncheck();
   await expect(decision).toHaveCount(0);
+  expect(await coordinates()).toEqual(before);
   await expect(page.locator(".model-card.top .model-id")).toHaveText(top);
   await page.locator("#includeDecisions").check();
   await page.locator("#privacy").selectOption("2");

@@ -4,32 +4,10 @@
   const SVG_NS = "http://www.w3.org/2000/svg";
   const CATALOG_URL = "/choose/catalog.json";
   const VALUE_PRICE_LIMIT = 300_000; // Microdollars per million, 25% input / 75% output.
-  // Display-only editorial guide, separate from catalog tiers and routing.
-  // Use exact IDs: variants and fine-tunes never inherit the base model's class.
-  const DISPLAY_CLASSES = new Map([
-    // Sonnet between Opus and Haiku; Sol follows the Sol line. The code
-    // frontier group includes Gemini Pro and Kimi Code (catalog_data.py).
-    ["anthropic/claude-sonnet-5.5", 3],
-    ["openai/gpt-6.1-sol", 3],
-    ["google/gemini-3.1-pro-preview", 3],
-    ["moonshotai/kimi-k2.7-code", 3],
-    // General-purpose peers of GLM 5.2 on Fusion Quality and Prometheus.
-    ["deepseek/deepseek-v4-pro", 2],
-    ["deepseek/deepseek-v4.1-flash", 2],
-    ["minimax/minimax-m3", 2],
-    ["minimax/minimax-m4", 2],
-    ["google/gemma-4-31b-it", 2],
-    ["xiaomi/mimo-v2.6-pro", 2],
-    ["z-ai/glm-5.3", 2],
-    // Compact, small-active-parameter and lightweight worker models.
-    ["cohere/command-r7b-12-2024", 1],
-    ["deepseek/deepseek-v4-flash", 1],
-    ["google/gemma-4-26b-a4b-it", 1],
-    ["openai/gpt-oss-20b", 1],
-    ["qwen/qwen4-35b-a3b", 1],
-    ["thinkingmachines/inkling-2-small", 1],
-    ["upstage/solar-mini-4-5", 1],
-  ]);
+  function displayLevelOf(level) {
+    return Number.isInteger(level) && level > 0 && level <= 4 ? level : 0;
+  }
+
   const DISPLAY_NAMES = ["Unranked", "Efficient", "Professional", "Advanced", "Frontier"];
   const VERTICES = {
     quality: { x: 500, y: 74 },
@@ -432,10 +410,10 @@
     dom.triangle.append(dom.linksLayer, dom.pointsLayer, dom.preferenceLayer);
   }
 
-  function chartPoint({ displayLevel, balance }, positions) {
+  function chartPoint({ displayLevel, balance }, positions, decision = false) {
     // Each tier owns a band. Stagger near-ties within that band instead
     // of drawing them on top of one another or moving them to the next tier.
-    const quality = displayLevel ? displayLevel * 0.185 + 0.115 : state.comparison.decisions.length ? 0.14 : 0.105;
+    const quality = displayLevel ? displayLevel * 0.185 + 0.115 : 0.105;
     const center = VERTICES.quality.x;
     const base = VERTICES.cost.y;
     const height = base - VERTICES.quality.y;
@@ -444,10 +422,20 @@
     const y = base - height * quality;
     const dense = !displayLevel && state.comparison.routes.length > 50;
     const gap = dense ? 19 : 40;
+    const lanes = dense ? [0, -19, 19, -38, 38, -57, 57] : [0, -40, 40];
+    // Keep the measured chat layout fixed when toggling decision estimates.
+    // Separate decision ties horizontally before trying an adjacent lane.
+    if (decision) {
+      for (let shift = 0; shift < 2 * half; shift += gap) {
+        for (const cx of [x - shift, x + shift]) {
+          if (Math.abs(cx - center) > half * (1 - quality) - 16) continue;
+          if (positions.every((p) => Math.hypot(p.x - cx, p.y - y) >= gap - 1)) return { x: cx, y };
+        }
+      }
+    }
     for (let shift = 0; shift < 2 * half; shift += gap) {
-      const lanes = dense ? [0, -19, 19, -38, 38, -57, 57] : [0, -40, 40];
       for (const dy of lanes) {
-        if (!displayLevel && (y + dy < 671 || (state.comparison.decisions.length && y + dy > 752))) continue;
+        if (!displayLevel && y + dy < 671) continue;
         const width = half * (y + dy - VERTICES.quality.y) / height - 16;
         for (const candidate of [x - shift, x + shift]) {
           const cx = Math.min(center + width, Math.max(center - width, candidate));
@@ -462,7 +450,6 @@
 
   function labelPoints(positions, handle) {
     const occupied = [{ ...handle, w: 68, h: 90 }, ...positions.map(({ x, y }) => ({ x, y, w: 52, h: 52 }))];
-    if (state.comparison.decisions.length) occupied.push({ x: 500, y: 770, w: 760, h: 2 });
     // Try each side of a marker. Leave dense labels to the tooltip.
     const boxes = positions.map(({ caption }) => caption.getBBox());
     for (const [index, { x, y, caption }] of positions.entries()) {
@@ -474,6 +461,8 @@
         [x - 26 - w / 2, y], [x + 26 + w / 2, y],
         [x - w / 3, y - 26 - h / 2], [x + w / 3, y - 26 - h / 2],
         [x - w / 3, y + 26 + h / 2], [x + w / 3, y + 26 + h / 2],
+        [x - w / 2, y - 32 - h / 2], [x + w / 2, y - 32 - h / 2],
+        [x - w / 2, y + 32 + h / 2], [x + w / 2, y + 32 + h / 2],
       ].find(([cx, cy]) => cx - w / 2 >= 4 && cx + w / 2 <= 996 && cy + h / 2 < 848
         && occupied.every((p) => Math.abs(p.x - cx) >= (p.w + w) / 2 || Math.abs(p.y - cy) >= (p.h + h) / 2));
       if (!spot) {
@@ -491,7 +480,7 @@
     const offer = timedOffer(facts, score, true);
     const best = offer || facts.fastest;
     const value = Boolean(offer);
-    const estimate = !facts.model.quality.score && DISPLAY_CLASSES.get(facts.model.id);
+    const estimate = !facts.model.quality.score && displayLevelOf(state.catalog.display_classes?.[facts.model.id]);
     const displayLevel = estimate || facts.model.quality.score;
     const displayTier = estimate ? `${DISPLAY_NAMES[estimate]} (estimate)` : facts.model.quality.tier;
     return {
@@ -534,16 +523,18 @@
       const label = d.id.split("/").pop().replace(/-1\.0$/, "").toUpperCase();
       const scope = d.timing_scope === "client" ? "Client" : "Host";
       const price = formatDollars(d.usd_per_1k_decisions * 1_000_000);
-      const detail = `${scope} median · ${d.decision_ms} ms · ${price} / 1K decisions`;
+      const displayLevel = displayLevelOf(d.estimated_level);
+      const tier = displayLevel ? `${DISPLAY_NAMES[displayLevel]} (estimated from base model)` : "No base-model tier";
+      const detail = `${tier} · ${scope} median · ${d.decision_ms} ms · ${price} / 1K decisions`;
       const row = htmlElement("tr");
       const name = htmlElement("td");
       const pick = htmlElement("button", "", d.id);
       pick.type = "button";
-      pick.appendChild(htmlElement("small", "", scope + " timing"));
+      pick.appendChild(htmlElement("small", "", `${scope} timing · ${tier}`));
       name.appendChild(pick);
       row.append(name, htmlElement("td", "", price), htmlElement("td", "", d.decision_ms + " ms"));
       dom.decisionRows.appendChild(row);
-      const item = { id: d.id, label, detail, balance: balance(time(d.decision_ms), cost(d.usd_per_1k_decisions)) };
+      const item = { id: d.id, label, detail, displayLevel, balance: balance(time(d.decision_ms), cost(d.usd_per_1k_decisions)) };
       pick.addEventListener("click", () => {
         dom.triangle.focus({ preventScroll: true });
         dom.triangle.scrollIntoView({ block: "center" });
@@ -554,24 +545,15 @@
     });
   }
 
-  // Decisions share neither the units nor the intelligence scale of chat.
+  // A decision borrows only its base model's height. Price and speed are
+  // normalized among decisions, never against token prices or chat times.
   function plotDecisions(positions) {
     const decisions = state.comparison.decisions;
-    if (!decisions.length) return;
-    dom.linksLayer.appendChild(svgElement("line", {
-      x1: 120, x2: 880, y1: 770, y2: 770, stroke: "var(--muted)", "stroke-width": 2,
-    }));
     for (const item of decisions) {
-      const ideal = 500 + 368 * item.balance;
-      let x = ideal;
-      for (let i = 0; i < 40; i++) {
-        const candidate = ideal + (i % 2 ? 1 : -1) * Math.ceil(i / 2) * 45;
-        if (candidate < 132 || candidate > 868 || positions.some((p) => Math.abs(p.x - candidate) < 44 && p.y === 797)) continue;
-        x = candidate;
-        break;
-      }
+      const { x, y } = chartPoint(item, positions, true);
       const group = svgElement("g", {
-        transform: `translate(${x},797)`, "data-decision-id": item.id, role: "img",
+        transform: `translate(${x},${y})`, "data-decision-id": item.id, role: "img",
+        "data-decision-tier": item.displayLevel ? "estimated" : "unknown",
         "aria-label": item.id + ", " + item.detail,
       });
       item.point = svgElement("rect", { x: -20, y: -20, width: 40, height: 40, fill: "transparent" });
@@ -586,7 +568,7 @@
         decisionTooltip(item, event.clientX, event.clientY);
       });
       dom.pointsLayer.appendChild(group);
-      positions.push({ x, y: 797, caption, priority: 0 });
+      positions.push({ x, y, caption, priority: 2 });
     }
   }
 
@@ -620,9 +602,10 @@
     dom.compareLink.textContent = `List all ${count}`;
     dom.routeMetric.textContent = metric === "TTLT" ? "Est. TTLT · 1K" : "TTFT";
     const values = routes.filter((row) => row.value);
-    const price = (VALUE_PRICE_LIMIT / 1_000_000).toFixed(2);
+    const price = "$" + (VALUE_PRICE_LIMIT / 1_000_000).toFixed(2);
     const limit = metric === "TTLT" ? `${quickLimit / 1000} s` : `${quickLimit} ms`;
-    dom.valueSummary.textContent = `${values.length} value pick${values.length === 1 ? "" : "s"} · ≤ ${limit} ${metric} · ≤ $${price}/M blended`;
+    dom.valueKey.title = `Credit route: at most ${price}/M blended and ${limit} ${metric} on the same provider.`;
+    dom.valueSummary.textContent = `${values.length} fast & low cost · ≤ ${limit} ${metric} · ≤ ${price}/M blended`;
     for (const route of routes) {
       const { row, pick } = comparisonRow(route);
       pick.addEventListener("click", () => {
@@ -653,8 +636,8 @@
     dom.chartTitle.textContent = full ? "Time to last token · 1K tokens" : "Time to first token";
     const counts = [`${routes.length} plotted`];
     const unknown = routes.filter((r) => !r.displayLevel).length;
-    if (unknown) {
-      counts.push(`${unknown} below line: no tier`);
+    if (unknown) counts.push(`${unknown} below line: no tier`);
+    if (unknown || state.comparison.decisions.some((d) => !d.displayLevel)) {
       dom.linksLayer.appendChild(svgElement("line", {
         x1: 185, x2: 815, y1: 654, y2: 654, stroke: "var(--muted)", "stroke-width": 2, "stroke-dasharray": "7 7",
       }));
@@ -705,7 +688,7 @@
       const caption = svgElement("text", { class: "model-caption", "aria-hidden": "true" });
       caption.textContent = facts.model.name.replace(/^[^:]+: /, "");
       group.appendChild(caption);
-      positions.push({ ...point, caption, priority: selected ? 4 : top ? 3 : facts.value ? 2 : facts.displayLevel ? 1 : 0 });
+      positions.push({ ...point, caption, priority: selected ? 5 : top ? 4 : facts.model.quality.score ? 3 : facts.value ? 2 : facts.displayLevel ? 1 : 0 });
       dom.pointsLayer.prepend(group);
       if (top) {
         dom.linksLayer.appendChild(svgElement("line", {
@@ -1183,7 +1166,7 @@
       "triangle", "tooltip", "privacy", "privacyNote", "problem", "examples", "guess", "rationale",
       "chartTitle", "chartSummary", "speedLabel", "timingList",
       "compareLink", "routeRows", "routeMetric",
-      "routeComparison", "valueSummary", "weight", "startWeight", "finishWeight", "same", "splitSummary",
+      "routeComparison", "valueKey", "valueSummary", "weight", "startWeight", "finishWeight", "same", "splitSummary",
       "decisionKey", "decisionCount", "decisionToggle", "includeDecisions", "decisionRows", "decisionComparison",
       "qualitySegments", "metricSegments", "speedSegments", "qualityWeight", "costWeight", "speedWeight", "loadState",
       "loadText", "resultsTitle", "modelResults", "routeRecommendation", "liveCount",

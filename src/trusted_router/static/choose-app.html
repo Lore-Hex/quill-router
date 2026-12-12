@@ -37,15 +37,15 @@
           <div class="section-heading">
             <div>
               <h2 id="chartTitle">Time to last token · 1K tokens</h2>
-              <p id="chartSummary" aria-live="polite"></p>
+              <p>Chat: <span id="chartSummary" aria-live="polite"></span></p>
               <a class="compare-link" id="compareLink" href="#routeComparison" hidden></a>
             </div>
             <div class="legend" aria-label="Provider route privacy legend">
               <span><i class="tier-dot tier-0"></i>Open</span>
               <span><i class="tier-dot tier-2"></i>ZDR</span>
               <span><i class="tier-dot tier-3"></i>Verified</span>
-              <span><i class="estimated-key"></i>Estimate</span>
-              <span><i class="value-key"></i>Value</span>
+              <span title="Display tier inferred from the model family, not a measured score."><i class="estimated-key"></i>Estimated tier</span>
+              <span id="valueKey"><i class="value-key"></i>Fast &amp; low cost</span>
               <span id="decisionKey" hidden><i class="decision-key"></i>Decision</span>
               <span><i class="preference-dot"></i>Your mix</span>
             </div>
@@ -123,7 +123,7 @@
         </section>
         <section id="decisionComparison" class="route-comparison" aria-labelledby="decisionTitle" hidden>
           <h3 id="decisionTitle">Decision models</h3>
-          <p>Single decisions, priced per 1,000. <a href="/docs/decide" target="_top">Timing and pricing details</a></p>
+          <p>Height estimates the base model’s tier, not decision accuracy. <a href="/docs/decide" target="_top">Timing and pricing details</a></p>
           <div class="route-scroll">
             <table aria-labelledby="decisionTitle">
               <thead><tr><th>Model</th><th>USD / 1K</th><th>Median</th></tr></thead>

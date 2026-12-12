@@ -109,12 +109,29 @@ def test_picker_decisions_match_the_live_documentation_without_exposing_hosts(cl
         if not item.live or not item.latency or not item.cost:
             assert item.model_id not in records
             continue
+        tier = next((
+            i for i, name in enumerate(("efficient", "professional", "advanced", "frontier"), start=1)
+            if item.backing_model_id in TIER_MODEL_ORDERS[f"trustedrouter/{name}"]
+        ), None)
+        estimate = tier or data["display_classes"].get(item.backing_model_id)
+        if item.model_id == JEV_MODEL_ID:
+            assert estimate is None
+        else:
+            assert estimate in (1, 2, 3, 4)
         assert records[item.model_id] == {
             "id": item.model_id,
             "decision_ms": item.latency.ms,
             "usd_per_1k_decisions": float(item.cost * 1000),
             "timing_scope": "client" if item.model_id == JEV_MODEL_ID else "host",
+            "estimated_level": estimate,
         }
+
+
+def test_decision_estimate_requires_an_exact_backbone_and_prefers_real_tiers() -> None:
+    assert choose_catalog._decision_estimate("unlisted/anything") is None
+    assert choose_catalog._decision_estimate("openai/gpt-oss-20b-finetune") is None
+    assert choose_catalog._decision_estimate("openai/gpt-oss-20b") == 1
+    assert choose_catalog._decision_estimate(TIER_MODEL_ORDERS[PROFESSIONAL_MODEL_ID][0]) == 2
 
 
 def test_choose_catalog_never_inherits_privacy_from_another_provider(
