@@ -61,9 +61,15 @@ def test_choose_catalog_is_compact_endpoint_scoped_and_cached(client: TestClient
     assert payload["catalog_route_count"] > payload["catalog_model_count"]
     for model in payload["models"]:
         quality = model["quality"]
-        assert set(quality) == {"score", "tier"}
-        assert 1 <= quality["score"] <= 4
-        assert model["id"] in TIER_MODEL_ORDERS["trustedrouter/" + quality["tier"]]
+        if quality is None:
+            assert any(
+                data.get("p50_ttft_ms") or data.get("estimated_ttlt_ms")
+                for e in model["endpoints"] if (data := e["performance"])
+            )
+        else:
+            assert set(quality) == {"score", "tier"}
+            assert 1 <= quality["score"] <= 4
+            assert model["id"] in TIER_MODEL_ORDERS["trustedrouter/" + quality["tier"]]
         assert model["endpoints"]
         for endpoint in model["endpoints"]:
             assert isinstance(endpoint["prompt_price_microdollars_per_million_tokens"], int)
@@ -170,7 +176,7 @@ def test_choose_orchestration_pricing_is_component_usage_not_free(client: TestCl
     assert "Every inner inference call is billable" in advisor["description"]
 
 
-def test_choose_catalog_omits_models_outside_routing_tiers(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_choose_catalog_omits_unmeasured_models_outside_tiers(monkeypatch: pytest.MonkeyPatch) -> None:
     model = MODELS["openai/gpt-5.5"]
     for key in TIER_MODEL_ORDERS:
         monkeypatch.setitem(TIER_MODEL_ORDERS, key, ())
@@ -209,6 +215,12 @@ def test_choose_catalog_uses_first_party_task_time_per_provider(
     # Effective tokens/sec already includes startup. Don't add TTFT a second time.
     assert metrics["gmi"]["estimated_ttlt_ms"] == 10_000
     assert metrics["together"] is None
+
+    for key in TIER_MODEL_ORDERS:
+        monkeypatch.setitem(TIER_MODEL_ORDERS, key, ())
+    unranked = build_choose_catalog_payload(catalog_models=[model], measured={"models": [measured]})
+    assert unranked["models"][0]["quality"] is None
+    assert unranked["models"][0]["endpoints"] == row["endpoints"]
 
 
 @pytest.mark.parametrize("speed,count", [(0, 3), (None, 5), (-1, 4), (120, 1), (float("nan"), 3)])

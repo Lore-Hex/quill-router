@@ -158,7 +158,9 @@ def build_choose_catalog_payload(
         catalog_route_count += len(endpoints)
         catalog_provider_slugs.update(endpoint.provider for endpoint in endpoints)
         quality = tiers.get(model.id)
-        if quality is None or not endpoints:
+        if not endpoints or (quality is None and not any(
+            (model.id, endpoint.provider) in measured_by_route for endpoint in endpoints
+        )):
             continue
         endpoint_rows = [
             _endpoint_row(
@@ -168,6 +170,11 @@ def build_choose_catalog_payload(
             )
             for endpoint in endpoints
         ]
+        if quality is None and not any(
+            perf.get("p50_ttft_ms") or perf.get("estimated_ttlt_ms")
+            for row in endpoint_rows if (perf := row["performance"])
+        ):
+            continue
         endpoint_rows.sort(
             key=lambda row: (
                 -int(row["privacy_tier"]),
@@ -191,7 +198,7 @@ def build_choose_catalog_payload(
 
     models.sort(
         key=lambda row: (
-            -int(row["quality"]["score"]),
+            -int(row["quality"]["score"]) if row["quality"] else 0,
             str(row["name"]).lower(),
             str(row["id"]),
         )
@@ -228,8 +235,15 @@ def _public_chat_models() -> list[Model]:
 def _latency_metrics(measured: Mapping[str, Any]) -> dict[str, int | None]:
     def median(key: str, count: str) -> float | None:
         value = measured.get(key)
-        if (int(measured.get(count) or 0) < 2 or isinstance(value, bool)
-                or not isinstance(value, (float, int)) or not math.isfinite(value) or value <= 0):
+        samples = measured.get(count)
+        if (
+            not isinstance(samples, int)
+            or samples < 2
+            or isinstance(value, bool)
+            or not isinstance(value, (float, int))
+            or not math.isfinite(value)
+            or value <= 0
+        ):
             return None
         return float(value)
 

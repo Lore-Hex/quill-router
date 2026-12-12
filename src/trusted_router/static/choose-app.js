@@ -9,7 +9,7 @@
     speed: { x: 908, y: 824 },
   };
   const QUALITY_LEVELS = [
-    { key: "simple", label: "Simple", detail: "Efficient+", floor: 1 },
+    { key: "simple", label: "All tiers", detail: "Incl. unranked", floor: 0 },
     { key: "balanced", label: "Balanced", detail: "Professional+", floor: 2 },
     { key: "smart", label: "Smart", detail: "Advanced+", floor: 3 },
     { key: "frontier", label: "Frontier", detail: "Frontier only", floor: 4 },
@@ -72,7 +72,7 @@
   const state = {
     catalog: null,
     privacy: 0,
-    quality: "balanced",
+    quality: "simple",
     speed: "any",
     metric: "ttlt",
     domain: null,
@@ -136,12 +136,15 @@
     const models = payload.models.map((model) => {
       const score = finiteNumber(model?.quality?.score);
       const endpoints = Array.isArray(model?.endpoints) ? model.endpoints.filter(validEndpoint) : [];
-      if (!model || typeof model.id !== "string" || typeof model.name !== "string" || !model.quality?.tier || !Number.isInteger(score) || score < 1 || score > 4 || !endpoints.length) {
+      const unranked = model?.quality === null;
+      if (!model || typeof model.id !== "string" || typeof model.name !== "string" || !endpoints.length
+        || (!unranked && (!model.quality?.tier || !Number.isInteger(score) || score < 1 || score > 4))) {
         return null;
       }
-      return { ...model, endpoints };
+      const quality = unranked ? { tier: "Unranked", score: 0 } : model.quality;
+      return { ...model, quality, endpoints };
     }).filter(Boolean);
-    if (!models.length) throw new Error("No tiered routes are currently available.");
+    if (!models.length) throw new Error("No comparable routes are currently available.");
 
     const routes = payload.routes.filter((route) => {
       if (!route
@@ -207,6 +210,7 @@
       return true;
     });
     if (!endpoints.length) return null;
+    if (!model.quality.score && !endpoints.some((e) => routeTime(e, "ttft") || routeTime(e, "ttlt"))) return null;
     const cheapest = [...endpoints].sort((left, right) => routePrice(left) - routePrice(right))[0];
     return {
       model,
@@ -237,21 +241,20 @@
   }
 
   function scoreFacts(factsList) {
-    const qualities = factsList.map((facts) => facts.model.quality.score);
     const prices = factsList.map((facts) => Math.log10(Math.max(1, facts.blendedPrice)));
     const latencies = factsList
       .map((facts) => facts.fastest?.ms)
       .filter((value) => Number.isFinite(value) && value > 0)
       .map((value) => Math.log10(value));
     const ranges = {
-      quality: [Math.min(...qualities), Math.max(...qualities)],
       price: [Math.min(...prices), Math.max(...prices)],
       speed: latencies.length
         ? [Math.min(...latencies), Math.max(...latencies)]
         : [0, 1],
     };
     return factsList.map((facts) => {
-      const qualityScore = normalizedMetric(facts.model.quality.score, ...ranges.quality);
+      // Unranked models can compete on price and speed, never on an invented grade.
+      const qualityScore = facts.model.quality.score / 4;
       const costScore = normalizedMetric(
         Math.log10(Math.max(1, facts.blendedPrice)),
         ...ranges.price,
@@ -385,11 +388,11 @@
         transform: `translate(${point.x},${point.y})`,
         "data-model-id": facts.model.id,
         role: "img",
-        "aria-label": `${facts.model.name}, ${facts.model.quality.tier} tier, ${tierShortLabel(state.privacy)}-qualified routes`,
+        "aria-label": `${facts.model.name}, ${facts.model.quality.tier}, ${tierShortLabel(state.privacy)}-qualified routes`,
       });
       group.style.cursor = "pointer";
       const title = svgElement("title");
-      title.textContent = `${facts.model.name}: ${facts.model.quality.tier} tier`;
+      title.textContent = `${facts.model.name}: ${facts.model.quality.tier}`;
       group.appendChild(title);
       const radius = top ? 14 : matches ? 9 : 6;
       if (top) {
@@ -571,8 +574,8 @@
   function renderResults(ranked) {
     dom.modelResults.replaceChildren();
     dom.resultsTitle.textContent = ranked.length
-      ? `Matches · ${ranked.length} tiered model${ranked.length === 1 ? "" : "s"}`
-      : "No tiered model meets every requirement";
+      ? `Matches · ${ranked.length} comparable model${ranked.length === 1 ? "" : "s"}`
+      : "No comparable model meets every requirement";
     if (!ranked.length) {
       dom.modelResults.appendChild(htmlElement(
         "div",
@@ -588,7 +591,7 @@
   function renderTooltip(facts, clientX, clientY) {
     dom.tooltip.replaceChildren();
     dom.tooltip.appendChild(htmlElement("h3", "", facts.model.name));
-    dom.tooltip.appendChild(htmlElement("p", "", `${facts.model.id} · ${facts.model.quality.tier} tier`));
+    dom.tooltip.appendChild(htmlElement("p", "", `${facts.model.id} · ${facts.model.quality.tier}`));
     dom.tooltip.appendChild(htmlElement("p", "", `${formatDollars(facts.cheapest.prompt_price_microdollars_per_million_tokens)}/M in · ${formatDollars(facts.cheapest.completion_price_microdollars_per_million_tokens)}/M out via ${facts.cheapest.provider_name}`));
     dom.tooltip.appendChild(htmlElement("p", "", speedText(facts)));
     const host = dom.tooltip.offsetParent || dom.triangle.parentElement;
@@ -608,7 +611,7 @@
   function renderPrivacyNote() {
     const copy = PRIVACY_COPY[state.privacy];
     const eligibleModels = evaluatedFacts().length;
-    dom.privacyNote.textContent = `${copy.title}. ${copy.body} ${eligibleModels} tiered model${eligibleModels === 1 ? "" : "s"} currently qualify.`;
+    dom.privacyNote.textContent = `${copy.title}. ${copy.body} ${eligibleModels} comparable model${eligibleModels === 1 ? "" : "s"} currently qualify.`;
   }
 
   function render() {
@@ -799,7 +802,7 @@
       dom.liveCount.textContent = breadth;
       dom.providerCount.textContent = "100+";
       dom.evaluatedCount.textContent = String(state.catalog.evaluated_model_count);
-      setLoadState(`${state.catalog.evaluated_model_count} tiered models matched against ${breadth} across 100+ providers.`);
+      setLoadState(`${state.catalog.evaluated_model_count} comparable models matched against ${breadth} across 100+ providers.`);
       render();
     } catch (error) {
       state.catalog = null;
