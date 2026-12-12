@@ -39,28 +39,31 @@ class BrandV3Tests(unittest.TestCase):
         self.assertIn('<link rel="icon" href="/assets/nyte-v2/logos/favicon.svg"', page)
         self.assertIn('/assets/og-v3-new-york.png?v=', page)
 
-    def test_v3_home_keeps_actions_and_city_workloads(self):
+    def test_v3_home_has_hero_press_and_case_study_only(self):
         from nyte_v2 import load_markets
         with mock.patch.dict(os.environ, {"NYTE_BRAND_V3_PREVIEW": "1"}):
             page = render_nyte("home")
             london = render_nyte("home", market=next(m for m in load_markets() if m["slug"] == "london"))
         self.assertIn('/assets/nyte-v2/home-v3.css?v=', page)
         self.assertIn('class="v3-band" preserveAspectRatio="none"', page)
-        for hook in ('id="film"', 'id="filmVid"', 'id="filmPlay"', 'href="/buy"', 'href="/confidential#start"', 'data-catalog-models', 'data-catalog-providers'):
-            self.assertIn(hook, page)
-        self.assertEqual(page.count('data-open="deck"'), 2)
-        # Press quotes name the publication with its logo, as on the live page.
-        for logo in ('the-information', 'semafor'):
-            self.assertIn(f'/assets/nyte-v2/press/{logo}-light.png', page)
-        # The newest story leads the press row, and every story links to its article.
-        self.assertIn('/assets/nyte-v2/press/venturebeat.svg', page)
-        for url in ('https://venturebeat.com/', 'https://www.theinformation.com/', 'https://www.bloomberg.com/', 'https://semafor.com/'):
-            self.assertIn(f'href="{url}', page)
-        # analytics.js names CTA positions from these classes (hero: class starting "hero", close: .closing).
+        # Hero links to TrustedRouter, Confidential, Pool and Suppliers, each with its own click name.
+        for link in ('href="https://trustedrouter.com/pricing?', 'data-cta="hero_pricing"',
+                     'data-cta="hero_api_key"', 'href="/confidential" data-cta="hero_confidential"',
+                     'href="/pool" data-cta="hero_pool"', 'href="/suppliers" data-cta="hero_suppliers"', 'data-cta="start_free"'):
+            self.assertIn(link, page)
+        self.assertEqual(page.count('href="https://trustedrouter.com/console/api-keys?'), 2)
+        self.assertEqual(page.count('data-open="deck"'), 1)
+        # The header keeps Start building; the walkthrough, counts and other sections are gone.
+        self.assertIn('href="/confidential#start"', page)
+        for gone in ('id="film"', 'data-catalog-models', 'v3-team-list', 'class="v3-cta closing"', '/assets/nyte-v2/press/'):
+            self.assertNotIn(gone, page)
+        # One press quote: Bloomberg, linking to its article, beside the case study.
+        self.assertIn('href="https://www.bloomberg.com/', page)
+        self.assertIn('href="https://trustedrouter.com/customers/robot-robot-human?', page)
+        # analytics.js names hero clicks from a section class starting "hero".
         self.assertIn('<section class="hero-home v3-hero">', page)
-        self.assertIn('<section class="v3-cta closing">', page)
-        self.assertIn('<ol class="v3-team-list">', london)
-        self.assertNotIn('<div class="card">', london)
+        # City home pages build from the same body.
+        self.assertIn('<section class="hero-home v3-hero">', london)
         self.assertNotIn('class="tag us"', london)
 
     def test_v3_confidential_keeps_hooks_and_rollback_body(self):

@@ -41,10 +41,10 @@ header,.close-photo,.site-footer,.code,.listing{
 }
 
 /* Square corners, no shadows (GFX rules). */
-.btn,.menu-btn,.tag,.film,.story,.card,.route,.r-row,.ev,.code,.listing,.oss-panel,.idx,.idx-row .g,.steps-panel,
+.btn,.menu-btn,.tag,.story,.card,.route,.r-row,.ev,.code,.listing,.oss-panel,.idx,.idx-row .g,.steps-panel,
 .nav-panel,.mbox,.x,.fld input,.facility-card,.facility-badge,.hs-art,.doc-page input[type=email],
 .site-footer .footer-markets,.site-footer .market-links a,.site-footer .geo-prev,.site-footer .geo-next,.health-bar{border-radius:0}
-.film,.nav-panel,.mbox{box-shadow:none}
+.nav-panel,.mbox{box-shadow:none}
 
 /* Type */
 body{font-family:var(--font-sans)}
@@ -79,9 +79,6 @@ header{background:var(--ink);backdrop-filter:none}
 /* Photo bands become Ink blocks instead of fading into the page. */
 .hero::before{background:linear-gradient(180deg,rgba(21,19,17,.66) 0%,rgba(21,19,17,.6) 34%,rgba(21,19,17,.3) 52%,rgba(21,19,17,.45) 74%,var(--ink) 100%)}
 .hero{background:var(--ink)}
-.film{border:1.5px solid var(--dark-rule);background:var(--ink)}
-.film .play span{border-radius:0;background:rgba(21,19,17,.86);border-color:var(--cream)}
-.film .play i{background:var(--orange)}
 .hero-api,.cw-hero,.hero-pv,.accelerator-hero{background:var(--ink)}
 .hero-api::before{background:linear-gradient(180deg,rgba(21,19,17,.5) 0%,rgba(21,19,17,0) 20%,rgba(21,19,17,0) 74%,var(--ink) 100%),linear-gradient(90deg,rgba(21,19,17,.1) 0%,rgba(21,19,17,.18) 38%,rgba(21,19,17,.74) 52%,rgba(21,19,17,.84) 100%)}
 .close-photo::before{background:linear-gradient(90deg,rgba(21,19,17,.78),rgba(21,19,17,.56) 50%,rgba(21,19,17,.7))}
@@ -178,7 +175,6 @@ dialog::backdrop{background:rgba(21,19,17,.72);backdrop-filter:none}
 .hero .btn-secondary:hover,.hero-api .btn-secondary:hover,.cw-hero .btn-secondary:hover,.hero-pv .btn-secondary:hover,.accelerator-hero .btn-secondary:hover{background:var(--ink);color:var(--lead)}
 .hero{padding-bottom:104px}
 .cw-hero,.hero-pv{min-height:0;padding:104px 0}
-.film{border-color:var(--ink)}
 .close-photo{background:var(--ink)}
 .hs-art{aspect-ratio:auto;align-items:center;padding:48px 28px}
 @media(max-width:800px){
@@ -189,7 +185,6 @@ dialog::backdrop{background:rgba(21,19,17,.72);backdrop-filter:none}
 @media(max-width:600px){
   .hs-art{min-height:0;padding:20px 16px}
 }
-.film .play span{color:var(--cream)}
 .listing{color:var(--cream)}
 .site-footer{border-top:1.5px solid var(--dark-rule)}
 
