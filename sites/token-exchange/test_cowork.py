@@ -16,7 +16,7 @@ class CoworkTests(unittest.TestCase):
             self.assertEqual(page, (root / "trusted-cowork.html").read_text())
             self.assertIn('rel="canonical" href="https://nytex.com/trusted-cowork"', page)
             release = "https://github.com/Lore-Hex/confidential-cowork-desktop/releases/download/"
-            version = "0.5.0-alpha.4"
+            version = "0.5.0-alpha.5"
             self.assertEqual(page.count(release), 4)
             for arch in ("arm64", "x64"):
                 url = f"{release}v{version}/Trusted-Cowork-{version}-mac-{arch}.dmg"
@@ -24,7 +24,12 @@ class CoworkTests(unittest.TestCase):
             self.assertNotIn("v0.4.0-alpha.5/", page)
             self.assertNotIn("v0.4.0-alpha.3", page)
             self.assertNotIn("v0.4.0-alpha.2/", page)
-            self.assertNotIn("nyte/confidential", page)
+            self.assertIn("nyte/confidential", page)
+            self.assertIn("Default route", page)
+            self.assertNotIn("Only route", page)
+            self.assertNotIn("uses only nyte/trusted", page)
+            self.assertIn("Chat-only models receive no tools.", page)
+            self.assertNotIn("v0.5.0-alpha.4/", page)
             self.assertNotIn("v0.5.0-alpha.3/", page)
             self.assertIn("NYTE TrustedRouter", page)
             self.assertIn("It tries Tinfoil first.", page)
