@@ -129,7 +129,7 @@ curl -s "{{ api_base_url|replace('/v1', '') }}/attestation?nonce=$NONCE" \
     <p><strong>Same model catalog?</strong> No two router catalogs are identical. TrustedRouter offers {{ public_catalog_claim() }}; OpenRouter's public feed listed 400+ on August 26, 2026. TrustedRouter spans 100+ providers; OpenRouter lists more than 100. An unknown id returns <span class="mono">MODEL_NOT_SUPPORTED</span> instead of a guess, so check your ids on <a href="/models">/models</a> first.</p>
     <p><strong>Pricing?</strong> Provider cost + 5.5% markup, with a $0.01/M floor. Same percentage as OpenRouter's published <a href="https://openrouter.ai/pricing" rel="nofollow">5.5% fee on credit purchases</a> — but on a different base: ours applies to model cost, theirs at credit top-up with inference passed through at list price. Exact customer prices are published on every model page.</p>
     <p><strong>BYOK?</strong> Yes — bring your own provider keys for billing isolation. Routing code stays attested.</p>
-    <p><strong>Self-host?</strong> The full control plane and gateway are source-available (BUSL-1.1) — read, build, and verify every line; the attestation story works because the image hash you build is the hash the enclave reports. Production self-hosting runs under a commercial license.</p>
+    <p><strong>Self-host?</strong> Yes. You can run the control plane and gateway in production under Apache-2.0. For the hosted gateway, compare the published build with the image reported by the enclave.</p>
     <p><strong>Why build this?</strong> The full argument is in the essay <a href="https://jperla.com/blog/attestation-is-all-you-need">&ldquo;Attestation is All You Need&rdquo;</a>.</p>
   </div>
 </section>
