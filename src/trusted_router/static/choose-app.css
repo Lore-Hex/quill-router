@@ -391,6 +391,11 @@ textarea {
   grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
+#metricSegments {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin-top: 8px;
+}
+
 .segment-button {
   min-height: 50px;
   padding: 7px 4px;
@@ -551,7 +556,7 @@ textarea {
   margin-top: 2px;
 }
 
-.quality-link,
+.tier-label,
 .reason-badge,
 .privacy-badge,
 .tag,
@@ -562,10 +567,9 @@ textarea {
   padding: 3px 6px;
 }
 
-.quality-link {
+.tier-label {
   border: 1px solid #28758a;
   color: #9beaf5;
-  text-decoration: none;
 }
 
 .reason-badge {
