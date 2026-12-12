@@ -6,11 +6,11 @@ Enforced public access prevention makes Google refuse any role for allUsers
 or allAuthenticatedUsers on the bucket, so no later change can make one public.
 
 The exception is the Token Exchange sites' bucket, going private in three
-applies (infra/token_exchange_static.tf). Now: the load balancer and the
-public app read it alongside allUsers, and its backend force-caches with 404s
-never cached. Next, New York's 404 comes from the public app instead of the
-bucket, since Google serves custom error content only from public buckets.
-Last, allUsers goes and prevention is enforced.
+applies (infra/token_exchange_static.tf). The load balancer and the public
+app read it alongside allUsers, and its backend force-caches with 404s never
+cached. New York's 404 comes from the public app's relay instead of the bucket,
+since Google serves custom error content only from public buckets. Last,
+allUsers goes and prevention is enforced.
 
 A private bucket's content is cached by Cloud CDN only in FORCE_CACHE_ALL.
 """
