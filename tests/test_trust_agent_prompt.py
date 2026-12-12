@@ -56,7 +56,9 @@ def test_agent_verification_prompt_is_in_the_first_section_on_both_trust_surface
 def test_gateway_license_and_launch_policy_are_disclosed() -> None:
     page = BeautifulSoup(trust_html(Settings(environment="test")), "html.parser")
     assert page.find("a", href="https://trust.trustedrouter.com/#gcp-launch-policy")
-    assert page.find("a", string="Business Source License 1.1")["href"].endswith("/LICENSE")
+    assert page.find("a", string="Apache License 2.0")["href"] == (
+        "https://github.com/Lore-Hex/quill-cloud-proxy/blob/main/LICENSE"
+    )
     assert "open-source workload" not in page.get_text()
     assert "open-source deployment" not in str(page)
 

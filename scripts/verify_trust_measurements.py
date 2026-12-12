@@ -804,6 +804,14 @@ def live_azure_hostdata(url: str, transport: Transport) -> tuple[str, str]:
     return hostdata, issuer
 
 
+def _region_answering(plan: AzurePlan, hostdata: str, issuer: str) -> AzureRegion | None:
+    """The enumerated region the record publishes with exactly this pair."""
+    for region in plan.regions:
+        if region.hostdata and region.issuer and (region.hostdata, region.issuer) == (hostdata, issuer):
+            return region
+    return None
+
+
 def check_azure(control_plane: str, transport: Transport) -> Result:
     """Contact every region the record enumerates, and count what was reached.
 
@@ -843,7 +851,13 @@ def check_azure(control_plane: str, transport: Transport) -> Result:
          regions[] does not name, so the record disagrees with itself about
          where this plane serves from. That endpoint IS contacted anyway — see
          azure_plan — because it is where a verifier reading the record is told
-         to go; the gap is that the region census does not account for it.
+         to go; the gap is that the region census does not account for it;
+      6. the advertised endpoint was answered by another region than the one the
+         record attributes it to. That name is a Traffic Manager profile over
+         every region, so a restart or a rollout's drain of one region moves it
+         to the next. It is not drift: the answer is a region the record
+         publishes, whole. It is not a pass either: the region that was moved
+         away from was not checked, and one that stays away is an outage.
     Rules 2 and 3 exist because coverage used to hang entirely on the optional
     attestation_issuers field: dropping it from the record turned off both the
     gap detection and the live-issuer check, and a two-region plane passed
@@ -856,11 +870,13 @@ def check_azure(control_plane: str, transport: Transport) -> Result:
     if not accepted:
         return Result("azure", ok=True, detail="no measurement published", skipped=True)
     plan = azure_plan(record)
+    advertised = _endpoint_identity(_attestation_url(record, ""))
 
     problems: list[str] = []
     extra: list[str] = []
     contacted: list[str] = []
     live_issuers: list[str] = []
+    failovers: list[str] = []
     for region in plan.regions:
         running, issuer = live_azure_hostdata(region.url, transport)
         # Appended after the fetch returned, so this is a list of endpoints that
@@ -873,6 +889,21 @@ def check_azure(control_plane: str, transport: Transport) -> Result:
         extra.append(f"endpoint:  {region.url}")
         extra.append(f"  running:   {running}")
         extra.append(f"  issuer:    {issuer}")
+        # Only the advertised name fails over, and only a whole published
+        # region counts: one region's hostdata under another's issuer is neither
+        # region, and a region's own name answering as its neighbour is drift.
+        standby = (
+            _region_answering(plan, running, issuer)
+            if advertised is not None and _endpoint_identity(region.url) == advertised
+            else None
+        )
+        listed = running in accepted and issuer in plan.issuers
+        if standby is not None and standby != region and listed:
+            failovers.append(
+                f"{region.url} was answered by the region published at {standby.url}, so the "
+                "region the record attributes it to was not checked"
+            )
+            continue
         if running not in accepted:
             problems.append(f"{region.url} serves hostdata that is not in the published set")
             extra.append("  published: " + ", ".join(accepted))
@@ -908,6 +939,7 @@ def check_azure(control_plane: str, transport: Transport) -> Result:
             "region and a bind window are indistinguishable from here"
         )
     gaps.extend(plan.defects)
+    gaps.extend(failovers)
 
     endpoints = tuple(contacted)
     reached = (
@@ -967,7 +999,11 @@ GAP_REMEDIATION = (
     "keeping api_base_url among them: quill-cloud-proxy's\n"
     "tools/capture-plane-measurements.py writes it, quill-router's\n"
     "trusted_router.services.trust_release.validated_azure_metadata validates and\n"
-    "carries it, and trusted_router.trust.azure_release publishes it."
+    "carries it, and trusted_router.trust.azure_release publishes it.\n"
+    "If a gap line says one region answered for another, nothing needs publishing:\n"
+    "Azure Traffic Manager has moved the shared name off a region that is down or\n"
+    "drained. Find out why that region is not serving (quill-cloud-proxy's\n"
+    "docs/runbooks/azure-enclave.md); a failed rollout leaves its region drained."
 )
 
 

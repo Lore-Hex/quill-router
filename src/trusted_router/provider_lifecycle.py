@@ -140,6 +140,8 @@ DEEPINFRA_PHI_4_RETIREMENT_AT = datetime(2026, 12, 31, 0, 0, tzinfo=UTC)
 # 15 Dec 2026 (date only, so 00:00 UTC; its public model metadata says 02:08
 # UTC that day) and then redirects both to inclusionAI/Ling-3.2-flash.
 DEEPINFRA_LING_30_FLASH_RETIREMENT_AT = datetime(2026, 12, 15, 0, 0, tzinfo=UTC)
+# DeepInfra retires inclusionAI/LingSante-3.1-air-VL at 21:31 UTC on 10 Jan 2027.
+DEEPINFRA_LINGSANTE_31_AIR_VL_RETIREMENT_AT = datetime(2027, 1, 10, 21, 31, tzinfo=UTC)
 # Tinfoil deprecates nomic-embed-text on 15 Dec 2026 (date only, so 00:00 UTC).
 TINFOIL_NOMIC_EMBED_TEXT_RETIREMENT_AT = datetime(2026, 12, 15, 0, 0, tzinfo=UTC)
 # Boundless's November 24 notices stop serving 18 models on Thursday 26 Nov
@@ -1879,6 +1881,16 @@ _RETIREMENTS = (
         model_ids=frozenset({"inclusionai/ling-3.0-flash", "inclusionai/ling-3.0-flash-vl"}),
         upstream_ids=frozenset({"inclusionAI/Ling-3.0-flash", "inclusionAI/Ling-3.0-flash-VL"}),
         effective_at=DEEPINFRA_LING_30_FLASH_RETIREMENT_AT,
+    ),
+    # DeepInfra's December 11 notice: inclusionAI/LingSante-3.1-air-VL "will
+    # be deprecated on 2027-01-10 at 21:31 UTC. After that date, requests to
+    # this model will no longer work." It names no replacement. DeepInfra is
+    # the only provider TR routes this model through.
+    _Retirement(
+        provider="deepinfra",
+        model_ids=frozenset({"inclusionai/lingsante-3.1-air-vl"}),
+        upstream_ids=frozenset({"inclusionAI/LingSante-3.1-air-VL"}),
+        effective_at=DEEPINFRA_LINGSANTE_31_AIR_VL_RETIREMENT_AT,
     ),
     # Tinfoil's December 8 notice deprecates nomic-embed-text on 15 December
     # 2026 (date only, so 00:00 UTC) and points to its qwen-embed-text (Qwen3

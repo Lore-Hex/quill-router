@@ -147,11 +147,8 @@ def test_core_sitemap_contains_every_gateway_comparison_once(client: TestClient)
 
 
 # ---------------------------------------------------------------------------
-# Voice and claims guards. The first generation of these pages shipped with a
-# canned FAQ answer pasted seventeen times, "open source" applied to BUSL-1.1
-# repos, and two claims production could not support ("every OpenRouter model
-# id resolves", "30-day burn rates"). These tests keep each of those from
-# coming back, and hold the articles to the house style guide's hard bans.
+# Guard against canned FAQs, stale license claims, unsupported product claims
+# and violations of the house style guide.
 # ---------------------------------------------------------------------------
 
 _BANNED_WORDS = (
@@ -170,11 +167,10 @@ _BANNED_WORDS = (
 )
 
 _BANNED_CLAIMS = (
-    # BUSL-1.1 is source-available; "open source" may describe competitors,
-    # never the TrustedRouter gateway or control plane.
-    "open-source control plane",
-    "open source control plane",
-    "hosted open-source",
+    # The gateway and control plane no longer have a delayed conversion.
+    "busl-1.1",
+    "business source license",
+    "converting to apache-2.0",
     # Measured 2026-08-16: 168 of 413 OpenRouter ids resolve.
     "every openrouter model id",
     # The status page publishes 5m-24h burn windows; no 30-day burn rate exists.
@@ -230,7 +226,7 @@ def test_article_links_are_https_or_site_relative() -> None:
             assert href.startswith(("https://", "/")), f"{comparison.slug}: {href}"
 
 
-def test_shared_matrix_column_says_source_available() -> None:
+def test_shared_matrix_column_names_apache_license() -> None:
     for comparison in COMPETITOR_COMPARISONS:
         deployment_row = comparison.rows[0]
-        assert "source-available (BUSL-1.1)" in deployment_row[2]
+        assert "Apache-2.0" in deployment_row[2]
