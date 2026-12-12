@@ -36,7 +36,7 @@ hashed visitor ID), `device_category`, the visit's campaign fields (`utm_*`) and
 |---|---|---|
 | `exchange.landing_viewed` | A page is shown. Once per page load. | |
 | `exchange.landing_engaged` | The page stayed visible for 10 seconds. Once per page load. | |
-| `nyte.cta_clicked` | A named link or button is clicked. Every click. | `cta`, `position` |
+| `nyte.cta_clicked` | Any named link or button is clicked: main buttons, menu, footer and links out. Despite the name, not only calls to action (menu links since Nov 14, 2026; footer and in-page links from this change). The `cta` name, `position` and `page_path` tell them apart. Every click. | `cta`, `position` |
 | `nyte.outbound_clicked` | A link to trustedrouter.com, github.com, calendly.com or a sister exchange is clicked. Every click. | `destination_host`, `cta` |
 | `nyte.video_played` | The home page film starts. | |
 | `nyte.form_submitted` | A form was accepted by the server. Today only `form=buyer_deck`. | `form` |
