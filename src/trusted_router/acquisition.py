@@ -495,8 +495,17 @@ def record_successful_api_call_safely(
     if "retained_api_usage_7d" in record.milestones:
         _defer_usage_check(workspace_id, 60 * 60 * 24 * 7)
         return
-    remaining = RETENTION_MILESTONE_SECONDS - _age_seconds(record.signup_at, iso_now())
-    _defer_usage_check(workspace_id, max(60, int(remaining)))
+    # To the fraction of a second: iso_now() drops it, which would close the
+    # gate for up to a second past the seventh day.
+    remaining = RETENTION_MILESTONE_SECONDS - _age_seconds(record.signup_at, dt.datetime.now(dt.UTC).isoformat())
+    if remaining <= 0:
+        # The seventh day has come and this call did not claim it: it was
+        # made before that day and recorded after (occurred_at). The gate
+        # stays open, so the workspace's next call claims it.
+        return
+    # To the seventh day and no further: a call made a moment past it finds
+    # the gate open.
+    _defer_usage_check(workspace_id, remaining)
 
 
 def record_credit_purchase(
@@ -1192,9 +1201,9 @@ def _usage_check_due(workspace_id: str) -> bool:
         return True
 
 
-def _defer_usage_check(workspace_id: str, seconds: int) -> None:
+def _defer_usage_check(workspace_id: str, seconds: float) -> None:
     with _usage_check_lock:
-        _usage_check_after[workspace_id] = time.monotonic() + max(seconds, 1)
+        _usage_check_after[workspace_id] = time.monotonic() + (seconds if seconds > 0 else 1)
         _usage_check_after.move_to_end(workspace_id)
         while len(_usage_check_after) > _USAGE_CHECK_CACHE_MAX:
             _usage_check_after.popitem(last=False)

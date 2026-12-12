@@ -38,13 +38,18 @@ provider they log. A pass every second, in a process that sends email:
    check back; a settle found booked after the pass's check is checked in
    the next. A check covers every settle booked before it, and the key's
    usage includes a leased settle once Python has settled its row, before
-   its auditor books the credit.
+   its auditor books the credit. A check not made within
+   UNBOOKED_GIVE_UP_SECONDS of the booking that asked for it is dropped,
+   as a settle is.
 4. The budget. A pass makes at most READS_PER_PASS reads, and one key at
    most SHARE_PER_PASS of them, each step's reserved at its worst case
-   before it is made. A step past the key's share ends its turn; one past
+   before it is made (a transaction's retries apart, as the refill
+   follow-ups' are). A step past the key's share ends its turn; one past
    the pass's reads ends the pass, and that key is served first in the
    next. A key that made a step goes to the back. A key whose turn fails
-   for a reason not foreseen is told and kept, and the pass goes on.
+   for a reason not foreseen is told and kept, and the pass goes on. Each
+   key's turn reads the clock for itself, so a slow turn before it neither
+   shortens its waits nor stretches its setting's life.
 
 Like today's, this is best effort and in memory: a restart loses the notes.
 A crossing is then mailed after the key's next settle in the same window
@@ -112,6 +117,8 @@ class _Key:
     # the back, so the next pass reads the others first.
     waiting: dict[str, _Wait] = field(default_factory=dict)
     check_due: bool = False
+    # When the check now due was first asked for.
+    check_since: float = 0.0
 
 
 @dataclass(slots=True)
@@ -124,7 +131,9 @@ class _Setting:
 class PassResult:
     reads_used: int = 0
     checked: int = 0
-    claimed: int = 0
+    # Milestone claims asked of acquisition, which makes each or skips it
+    # by its own gate.
+    claim_attempts: int = 0
     dropped: int = 0
     errors: int = 0
 
@@ -218,7 +227,7 @@ class SettleFollowUps:
             log.warning("settle_follow_up.overflow dropped=%d", overflow)
         for key_hash in order:
             try:
-                stepped = self._serve(key_hash, now, settings, result)
+                stepped = self._serve(key_hash, settings, result)
             except _OutOfReads:
                 with self._lock:
                     if key_hash in self._keys:
@@ -270,8 +279,20 @@ class SettleFollowUps:
                 aid for aid, wait in followed.waiting.items() if now - wait.noted_at >= UNBOOKED_GIVE_UP_SECONDS
             ]
             result.dropped += self._drop(followed, expired)
+            check_expired = followed.check_due and now - followed.check_since >= UNBOOKED_GIVE_UP_SECONDS
+            if check_expired:
+                followed.check_due = False
+                result.dropped += 1
         for authorization_id in expired:
             log.warning("settle_follow_up.gave_up authorization_id=%s", authorization_id)
+        if check_expired:
+            log.warning("settle_follow_up.check_gave_up")
+
+    def _ask_check(self, followed: _Key, now: float) -> None:
+        """Under the lock."""
+        if not followed.check_due:
+            followed.check_due = True
+            followed.check_since = now
 
     def _due(self, followed: _Key, now: float, alerts: bool) -> list[str]:
         with self._lock:
@@ -280,9 +301,10 @@ class SettleFollowUps:
                 if wait.due <= now and (alerts or wait.milestone is not None)
             ]
 
-    def _serve(self, key_hash: str, now: float, settings: Settings, result: PassResult) -> bool:
+    def _serve(self, key_hash: str, settings: Settings, result: PassResult) -> bool:
         """One key's turn; whether it made a step (a read). A step that does
         not fit the pass raises _OutOfReads, after any steps made."""
+        now = self._clock()
         with self._lock:
             followed = self._keys.get(key_hash)
             setting = self._settings.get(key_hash)
@@ -309,7 +331,7 @@ class SettleFollowUps:
                 self._check(key_hash, followed, settings, result, share)
                 checked = True
             for authorization_id in self._due(followed, now, setting.alerts):
-                self._poll(followed, authorization_id, now, settings, setting.alerts, result, share)
+                self._poll(followed, authorization_id, settings, setting.alerts, result, share)
             if followed.check_due and not checked and setting.alerts:
                 self._check(key_hash, followed, settings, result, share)
         except _ShareSpent:
@@ -339,11 +361,17 @@ class SettleFollowUps:
         return setting
 
     def _poll(
-        self, followed: _Key, authorization_id: str, now: float, settings: Settings, alerts: bool,
+        self, followed: _Key, authorization_id: str, settings: Settings, alerts: bool,
         result: PassResult, share: _Share,
     ) -> None:
         from trusted_router.storage import STORE
 
+        with self._lock:
+            wait = followed.waiting.get(authorization_id)
+            # What it asks for now; a note may ask for more while it is read.
+            asked = None if wait is None else wait.milestone
+        if wait is None:
+            return
         self._reserve(result, share, AUTHORIZATION_READS)
         outcome = ""
         try:
@@ -366,22 +394,23 @@ class SettleFollowUps:
                 )
             if verdict == UNANSWERED:
                 result.errors += 1
-        with self._lock:
-            wait = followed.waiting.get(authorization_id)
-        if wait is None:
-            return
-        if verdict == BOOKED and wait.milestone is not None and outcome == MILESTONE_OUTCOME:
+        if verdict == BOOKED and asked is not None and outcome == MILESTONE_OUTCOME:
             # Before the settle is let go: a claim that does not fit leaves it
             # due, read again first in the next pass.
             self._reserve(result, share, MILESTONE_READS)
-            self._claim(followed.workspace_id, wait.milestone, authorization, result)
+            self._claim(followed.workspace_id, asked, authorization, result)
+        now = self._clock()
         with self._lock:
             if followed.waiting.get(authorization_id) is not wait:
                 return
             if verdict == BOOKED:
-                self._drop(followed, [authorization_id])
                 if alerts:
-                    followed.check_due = True
+                    self._ask_check(followed, now)
+                if wait.milestone is not None and asked is None:
+                    # Asked for while it was read: it stays due, and the
+                    # next pass claims it.
+                    return
+                self._drop(followed, [authorization_id])
                 return
             if verdict == DROP:
                 result.dropped += self._drop(followed, [authorization_id])
@@ -400,7 +429,7 @@ class SettleFollowUps:
         record_successful_api_call_safely(
             workspace_id, model=model, provider=provider, occurred_at=authorization.created_at,
         )
-        result.claimed += 1
+        result.claim_attempts += 1
 
     def _check(
         self, key_hash: str, followed: _Key, settings: Settings, result: PassResult, share: _Share,

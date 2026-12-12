@@ -4,8 +4,11 @@
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
+import json
 import logging
 import time
+from collections import OrderedDict
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
@@ -13,7 +16,7 @@ from typing import Any
 import pytest
 from fastapi import HTTPException
 
-from tests.test_async_settle_handler import _drain_async, call, prepare
+from tests.test_async_settle_handler import NOW, _drain_async, call, prepare
 from tests.test_async_settle_handler import env as env  # noqa: F401 - the fixture
 from trusted_router import acquisition, storage
 from trusted_router.config import Settings
@@ -37,7 +40,12 @@ from trusted_router.services.settle_followups import (
     SHARE_PER_PASS,
     SettleFollowUps,
 )
-from trusted_router.storage_models import AcquisitionAttribution, GatewayAuthorization, Workspace
+from trusted_router.storage_models import (
+    AcquisitionAttribution,
+    EncryptedGoogleClickEnvelope,
+    GatewayAuthorization,
+    Workspace,
+)
 from trusted_router.types import UsageType
 
 WORKSPACE = "ws-budget"
@@ -87,17 +95,23 @@ class World:
         self.claims: list[tuple[str, str, str, str | None]] = []
         self.failing: set[str] = set()
         self.during_check: Any = None
+        self.during_read: Any = None
+        self.during_key_read: Any = None
         self.follow_ups = SettleFollowUps(clock=lambda: self.clock)
         self.follow_ups.enable()
 
     def get_key_by_hash(self, key_hash: str) -> Any:
         self.reads.append(("key", key_hash))
+        if self.during_key_read is not None:
+            self.during_key_read(key_hash)
         if "key" in self.failing:
             raise RuntimeError("store unavailable")
         return self.keys.get(key_hash)
 
     def get_gateway_authorization(self, authorization_id: str) -> GatewayAuthorization | None:
         self.reads.append(("authorization", authorization_id))
+        if self.during_read is not None:
+            self.during_read(authorization_id)
         if "authorization" in self.failing:
             raise RuntimeError("store unavailable")
         return self.authorizations.get(authorization_id)
@@ -295,7 +309,7 @@ def test_milestones_are_claimed_once_booked_at_the_calls_authorization_time(worl
     world.authorizations["auth-1"] = _charged("auth-1")
     world.clock += UNBOOKED_POLL_SECONDS[1]
     result = world.run()
-    assert world.claims == [(WORKSPACE, *MILESTONE, AUTHORIZED_AT)] and result.claimed == 1
+    assert world.claims == [(WORKSPACE, *MILESTONE, AUTHORIZED_AT)] and result.claim_attempts == 1
     # The key does not alert: claimed, never checked.
     assert world.checks == [] and world.follow_ups.pending() == 0
 
@@ -582,6 +596,125 @@ def test_a_settle_noted_during_its_check_is_kept(world: World) -> None:
     assert world.waiting() == ["auth-2"]
 
 
+def test_a_milestone_asked_for_while_its_settle_is_read_is_claimed_in_the_next_pass(world: World) -> None:
+    world.note("auth-1")
+    world.authorizations["auth-1"] = _charged("auth-1")
+    world.run()
+    world.clock += FIRST_POLL
+    world.during_read = lambda _authorization_id: world.note("auth-1", milestone=MILESTONE)
+    world.run()
+    # Booked, so its key is checked; the milestone a note asked for
+    # meanwhile keeps it waiting.
+    assert world.claims == [] and world.waiting() == ["auth-1"] and world.checks == [(KEY, WORKSPACE)]
+    world.during_read = None
+    world.run()
+    assert world.claims == [(WORKSPACE, *MILESTONE, AUTHORIZED_AT)] and world.waiting() == []
+
+
+def test_a_check_never_made_stops_waiting(
+    world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    world.note("auth-1")
+    world.authorizations["auth-1"] = _charged("auth-1")
+    world.run()
+    # It books, but the check does not fit the key's share; then the key's
+    # reads fail.
+    monkeypatch.setattr(settle_followups, "SHARE_PER_PASS", AUTHORIZATION_READS)
+    world.clock += FIRST_POLL
+    world.run()
+    assert world.waiting() == [] and world.follow_ups.pending() == 1
+    world.failing.add("key")
+    world.clock += SETTING_TTL_SECONDS
+    world.run(errors=1)
+    assert KEY in world.follow_ups._keys
+    world.clock += UNBOOKED_GIVE_UP_SECONDS - SETTING_TTL_SECONDS - 1
+    world.run(errors=1)
+    assert world.follow_ups.pending() == 1
+    world.clock += 1
+    with caplog.at_level(logging.WARNING):
+        result = world.run()
+    assert result.dropped == 1 and "settle_follow_up.check_gave_up" in caplog.text
+    assert world.checks == [] and world.follow_ups.pending() == 0 and KEY not in world.follow_ups._keys
+
+
+def test_each_keys_turn_reads_the_clock_for_itself(world: World) -> None:
+    world.keys.update(k1=_key(), k2=_key())
+    world.note("auth-k1", key_hash="k1")
+    world.note("auth-k2", key_hash="k2")
+    slow = {"k1": SETTING_TTL_SECONDS + 1}
+
+    def during(key_hash: str) -> None:
+        world.clock += slow.pop(key_hash, 0.0)
+
+    world.during_key_read = during
+    world.run()
+    # k2's setting was read that long into the pass: a second later it is
+    # still fresh, and k1's, read at the pass's start, is not.
+    world.clock += 1
+    world.run()
+    assert world.count("key", "k2") == 1 and world.count("key", "k1") == 2
+
+
+def test_a_settles_next_read_is_counted_from_its_last_answer(world: World) -> None:
+    world.note("auth-1")
+    world.authorizations["auth-1"] = _authorization("auth-1")
+    world.run()
+    world.clock += FIRST_POLL
+
+    def slow(_authorization_id: str) -> None:
+        world.clock += 20
+
+    world.during_read = slow
+    world.run()
+    world.during_read = None
+    world.clock += UNBOOKED_POLL_SECONDS[1] - 1
+    world.run()
+    assert world.count("authorization", "auth-1") == 1
+    world.clock += 1
+    world.run()
+    assert world.count("authorization", "auth-1") == 2
+
+
+def test_a_leased_settles_disposition_read_is_reserved(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    world.note("auth-1")
+    world.authorizations["auth-1"] = _charged("auth-1", fastpath_envelope="env-1")
+    world.dispositions["env-1"] = _disposition("settled")
+    world.run()
+    world.clock += FIRST_POLL
+    monkeypatch.setattr(settle_followups, "SHARE_PER_PASS", AUTHORIZATION_READS + DISPOSITION_READS - 1)
+    world.run()
+    assert world.count("disposition", "env-1") == 0 and world.waiting() == ["auth-1"] and world.checks == []
+    monkeypatch.setattr(settle_followups, "SHARE_PER_PASS", SHARE_PER_PASS)
+    world.run()
+    assert world.count("disposition", "env-1") == 1 and world.checks == [(KEY, WORKSPACE)]
+
+
+def test_a_settle_read_and_still_waiting_goes_behind_its_keys_others(
+    world: World, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Every settle is due at every pass, and a pass has room for one read.
+    monkeypatch.setattr(settle_followups, "UNBOOKED_POLL_SECONDS", (0,))
+    for n in range(3):
+        world.note(f"auth-{n}")
+        world.authorizations[f"auth-{n}"] = _authorization(f"auth-{n}")
+    monkeypatch.setattr(settle_followups, "SHARE_PER_PASS", SETTING_READS + AUTHORIZATION_READS)
+    world.run()
+    monkeypatch.setattr(settle_followups, "SHARE_PER_PASS", AUTHORIZATION_READS)
+    for _ in range(3):
+        world.run()
+    assert [key for kind, key in world.reads if kind == "authorization"] == ["auth-0", "auth-1", "auth-2", "auth-0"]
+
+
+def test_a_settle_that_stopped_waiting_frees_its_place(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settle_followups, "MAX_WAITING", 1)
+    world.note("auth-1", milestone=MILESTONE)
+    world.authorizations["auth-1"] = _authorization("auth-1")
+    world.clock += UNBOOKED_GIVE_UP_SECONDS
+    assert world.run().dropped == 1
+    world.note("auth-2", milestone=MILESTONE)
+    assert world.waiting() == ["auth-2"]
+
+
 @pytest.mark.parametrize("bound", ["MAX_KEYS", "MAX_WAITING_PER_KEY", "MAX_WAITING"])
 def test_the_follow_ups_keep_their_memory_bounded(
     world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, bound: str,
@@ -661,6 +794,14 @@ def claimed(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, str, str | 
     return got
 
 
+@pytest.fixture
+def gate(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """The milestone gate, real and empty."""
+    fresh: OrderedDict[str, float] = OrderedDict()
+    monkeypatch.setattr(acquisition, "_usage_check_after", fresh)
+    return fresh
+
+
 def _alerting(env: Any, key_row: Any) -> None:
     env[0].update_key(key_row.hash, {"budget_alert_only": True, "limit_daily_microdollars": 1})
 
@@ -706,13 +847,45 @@ def test_a_synchronous_settle_crossing_its_keys_budget_is_mailed(
 
 
 def test_a_settle_whose_milestones_are_not_due_and_key_does_not_alert_reads_nothing_more(
-    env: Any, clocked: SimpleNamespace, mailed: list[Any], monkeypatch: pytest.MonkeyPatch,
+    env: Any, clocked: SimpleNamespace, mailed: list[Any], gate: Any,
 ) -> None:
-    monkeypatch.setattr(acquisition, "usage_check_due", lambda _workspace_id: False)
-    body, _auth, _key_row = prepare(env)
+    body, auth, _key_row = prepare(env)
+    acquisition._defer_usage_check(auth.workspace_id, 3600)
     assert call(env, body, synchronous=True).status_code == 200
+    # Noted with no milestone, and dropped at its key's setting.
+    assert [wait.milestone for wait in clocked.follow_ups._keys[auth.key_hash].waiting.values()] == [None]
     clocked.follow_ups.run_pass(env[3])
     assert clocked.follow_ups.pending() == 0 and mailed == []
+
+
+def test_a_settle_whose_milestones_are_due_asks_for_them(env: Any, clocked: SimpleNamespace, gate: Any) -> None:
+    body, auth, _key_row = prepare(env)
+    candidate = _candidate(body)
+    assert call(env, body, synchronous=True).status_code == 200
+    assert [wait.milestone for wait in clocked.follow_ups._keys[auth.key_hash].waiting.values()] == [
+        (candidate["model_id"], candidate["provider"]),
+    ]
+
+
+@pytest.mark.parametrize(("status", "cost", "noted"), [
+    ("pending", 0, True),
+    ("settled", 306, True),
+    ("settled", 0, False),
+    ("failed", 306, False),
+    ("refunded", 306, False),
+])
+def test_only_a_settle_accepted_or_charged_is_noted(
+    env: Any, clocked: SimpleNamespace, status: str, cost: int, noted: bool,
+) -> None:
+    body, _auth, _key_row = prepare(env)
+    value = handler.parse(json.dumps(body).encode())
+    claims = handler.verify(value, env[2], "settle", NOW)
+    row = handler.intent(value, claims, handler.price(value))
+    answer = handler.SettlementResponse(
+        {}, status_code=200, row=row, view={"settlement_status": status, "cost_microdollars": cost},
+    )
+    handler.note_followups(answer, {"claims": claims, "value": value})
+    assert clocked.follow_ups.pending() == int(noted)
 
 
 def test_an_async_refund_is_not_noted(env: Any, clocked: SimpleNamespace) -> None:
@@ -767,37 +940,102 @@ def _sql(db: Any) -> int:
     return int(db.snapshot_execute_sql_calls + db.transaction_execute_sql_calls)
 
 
-def test_each_step_reads_no_more_than_it_reserves(env: Any) -> None:
+def test_each_step_reads_at_its_most_what_it_reserves(env: Any) -> None:
     store, db, _runtime, settings = env
     body, auth, key_row = prepare(env)
     assert call(env, body, synchronous=True).status_code == 200
-    # The workspace has an owner with an address and an attribution, so the
-    # alert reads its whole way to the send.
+    # Each step at its most. The alert: the workspace has an owner whose
+    # address is suppressed, so the send reads the block and then why. The
+    # claim: the attribution has an ad click, so the first call's conversion
+    # is looked up before it is written. The poll: an authorization that is
+    # not there is looked for twice.
     owner = store.ensure_user("owner@example.com")
     store._database.run_in_transaction(lambda tx: store._write_entity_tx(
         tx, "workspace", auth.workspace_id, Workspace(id=auth.workspace_id, name="w", owner_user_id=owner.id)))
+    store.block_email_sending(email="owner@example.com", reason="bounce")
     store.create_acquisition_attribution(AcquisitionAttribution(
         workspace_id=auth.workspace_id, anonymous_id="anon", first_touch={}, last_touch={},
-        signup_provider="email", signup_at="2026-01-01T00:00:00Z",
+        signup_provider="email", signup_at="2026-01-01T00:00:00Z", google_click_id_kind="gclid",
+        encrypted_google_click_id=EncryptedGoogleClickEnvelope(
+            algorithm="a", key_ref="k", encrypted_dek="d", dek_nonce="n", ciphertext="c", nonce="n"),
     ))
     _alerting(env, key_row)
-    # No SES client here: the send reads the address's suppression, then
-    # stops short of the network.
-    assert budget_alerts.get_email_service(settings)._client is None
 
     def reads(step: Any) -> int:
         before = _sql(db)
         step()
         return _sql(db) - before
 
-    assert reads(lambda: storage.STORE.get_key_by_hash(key_row.hash)) <= SETTING_READS
+    assert reads(lambda: storage.STORE.get_key_by_hash(key_row.hash)) == SETTING_READS
+    assert reads(lambda: storage.STORE.get_gateway_authorization("auth-not-there")) == AUTHORIZATION_READS
     assert reads(lambda: storage.STORE.get_gateway_authorization(auth.id)) <= AUTHORIZATION_READS
     assert reads(lambda: budget_alerts.maybe_send_budget_alerts(
-        api_key_hash=key_row.hash, workspace_id=auth.workspace_id, settings=settings)) <= CHECK_READS
+        api_key_hash=key_row.hash, workspace_id=auth.workspace_id, settings=settings)) == CHECK_READS
     assert storage.STORE.get_key_by_hash(key_row.hash).budget_alerted.get("daily")
     assert reads(lambda: acquisition.record_successful_api_call(
-        auth.workspace_id, model="m", provider="p", occurred_at=auth.created_at)) <= MILESTONE_READS
-    assert "first_successful_api_call" in storage.STORE.get_acquisition_attribution(auth.workspace_id).milestones
+        auth.workspace_id, model="m", provider="p", occurred_at=auth.created_at)) == MILESTONE_READS
+    milestones = storage.STORE.get_acquisition_attribution(auth.workspace_id).milestones
+    assert set(milestones) == {"first_successful_api_call", "retained_api_usage_7d"}
+
+
+# The milestone gate (acquisition), with the store's own claim.
+
+
+def _signed_up(workspace_id: str, *, days_ago: float) -> dt.datetime:
+    signup = dt.datetime.now(dt.UTC) - dt.timedelta(days=days_ago)
+    storage.STORE.create_acquisition_attribution(AcquisitionAttribution(
+        workspace_id=workspace_id, anonymous_id="anon-" + workspace_id, first_touch={}, last_touch={},
+        signup_provider="email", signup_at=signup.isoformat().replace("+00:00", "Z"),
+    ))
+    return signup
+
+
+def _at(instant: dt.datetime) -> str:
+    return instant.isoformat().replace("+00:00", "Z")
+
+
+def _milestones(workspace_id: str) -> dict[str, str]:
+    record = storage.STORE.get_acquisition_attribution(workspace_id)
+    assert record is not None
+    return record.milestones
+
+
+def test_reading_the_gate_leaves_it_as_it_is(gate: Any) -> None:
+    assert acquisition.usage_check_due("ws-gate")
+    acquisition._defer_usage_check("ws-gate", 3600)
+    before = dict(gate)
+    assert not acquisition.usage_check_due("ws-gate")
+    assert dict(gate) == before
+    gate["ws-gate"] = time.monotonic() - 1
+    assert acquisition.usage_check_due("ws-gate") and "ws-gate" in gate
+
+
+def test_a_claim_is_dated_when_its_call_was_made(gate: Any) -> None:
+    signup = _signed_up("ws-gate", days_ago=8)
+    made = _at(signup + dt.timedelta(days=6))
+    acquisition.record_successful_api_call_safely("ws-gate", model="m", provider="p", occurred_at=made)
+    # Made on the sixth day and recorded on the eighth: no retained use.
+    assert _milestones("ws-gate") == {"first_successful_api_call": made}
+
+
+def test_a_call_made_before_the_seventh_day_and_recorded_after_it_leaves_the_gate_open(gate: Any) -> None:
+    signup = _signed_up("ws-gate", days_ago=8)
+    acquisition.record_successful_api_call_safely(
+        "ws-gate", model="m", provider="p", occurred_at=_at(signup + dt.timedelta(days=6)))
+    assert acquisition.usage_check_due("ws-gate")
+    made = _at(signup + dt.timedelta(days=7, seconds=1))
+    acquisition.record_successful_api_call_safely("ws-gate", model="m", provider="p", occurred_at=made)
+    assert _milestones("ws-gate")["retained_api_usage_7d"] == made
+    assert not acquisition.usage_check_due("ws-gate")
+
+
+def test_the_gate_opens_at_the_seventh_day_and_no_later(gate: Any) -> None:
+    signup = _signed_up("ws-gate", days_ago=7 - 57 / 86_400)
+    acquisition.record_successful_api_call_safely(
+        "ws-gate", model="m", provider="p", occurred_at=_at(signup + dt.timedelta(days=6)))
+    # 57 seconds short of the seventh day: closed until then, not a minute.
+    wait = gate["ws-gate"] - time.monotonic()
+    assert 50 < wait <= 57
 
 
 # Where the pass runs (main.py).
