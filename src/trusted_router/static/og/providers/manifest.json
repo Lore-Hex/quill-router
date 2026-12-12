@@ -145,10 +145,10 @@
   },
   "chutes": {
     "card_version": 2,
-    "model_count": 17,
+    "model_count": 14,
     "name": "Chutes",
     "privacy": "Verified",
-    "route_count": 34,
+    "route_count": 28,
     "route_mode": "Prepaid + BYOK",
     "slug": "chutes"
   },

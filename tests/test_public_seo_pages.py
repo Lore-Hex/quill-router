@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from fastapi.testclient import TestClient
 
-from tests.fixture_routes import serve_on_fixture_route
+from tests.fixture_routes import drop_routes, serve_on_fixture_route
 from trusted_router.catalog_data import Model
 from trusted_router.dashboard import (
     MODEL_COMPARE_PAGE_SIZE,
@@ -1518,6 +1518,14 @@ def test_long_comparison_titles_preserve_model_identity_in_all_metadata(
 def test_model_comparison_meta_description_leads_with_generated_verdict(
     client: TestClient, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Keep the cheaper model stable across hourly price and availability changes.
+    drop_routes(monkeypatch, "moonshotai/kimi-k2.6")
+    drop_routes(monkeypatch, "z-ai/glm-5.1")
+    serve_on_fixture_route(
+        monkeypatch, "moonshotai/kimi-k2.6", "together", author="moonshotai",
+        prompt_price_microdollars_per_million_tokens=500_000,
+        completion_price_microdollars_per_million_tokens=2_000_000,
+    )
     _serve_glm_51(monkeypatch)
     response = client.get("/compare/models/moonshotai/kimi-k2.6/vs/z-ai/glm-5.1")
 

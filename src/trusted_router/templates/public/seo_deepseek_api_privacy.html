@@ -21,7 +21,7 @@ client = OpenAI(
 )
 
 r = client.chat.completions.create(
-    model="deepseek/deepseek-v4-flash-0731",
+    model="deepseek/deepseek-v4.1-flash-1017",
     messages=[{"role": "user", "content": "Summarize this contract."}],
     extra_body={"provider": {"min_privacy": "confidential"}},
 )</code></pre>
