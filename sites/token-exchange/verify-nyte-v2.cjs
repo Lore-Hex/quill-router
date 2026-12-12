@@ -214,7 +214,7 @@ await page.goto(base+'/trusted-cowork');
 assert.equal(await page.locator('#nav a[href="/trusted-cowork"]').getAttribute('aria-current'),'page');
 assert.match(await page.locator('[data-group=buy] .nav-toggle').getAttribute('class'),/on/);
 await page.setViewportSize({width:390,height:844});
-assert(await page.locator('.cw-screenshot img').evaluate(el=>el.complete&&el.naturalWidth===1600));
+assert(await page.locator('.cw-screenshot img').evaluate(el=>el.complete&&el.naturalWidth===1360&&el.naturalHeight===234));
 await page.keyboard.press('Tab');
 await page.locator('.cw-hero a').first().focus();
 assert.equal(await page.locator('.cw-hero a').first().evaluate(el=>getComputedStyle(el).outlineStyle),'solid');
