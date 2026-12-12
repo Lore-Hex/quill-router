@@ -108,6 +108,7 @@ def test_image_tariffs_in_google_pricing_document():
             shell.replace(block, block * 2),
             shell.replace(block, block.replace("1120", "1119")),
             shell.replace(block, block.replace("Standard", "Batch")),
+            shell.replace(block, block.replace("{% table %}", escape('{% tab title="Standard" %}{% table %}'))),
             shell.replace(block, block.replace("</pre>", escape(pro + lite) + "</pre>")),
         ):
             with pytest.raises(ValueError):

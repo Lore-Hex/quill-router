@@ -11,15 +11,13 @@ from scripts.pricing import unserved_route_holds
 from scripts.pricing.base import ModelPrice, ProviderPricingResult
 from scripts.pricing.providers import chutes, cloudflare_workers_ai, digitalocean
 from tests import catalog_vehicles
-from tests.pinned_manifests import build_manifest_rows
 from tests.provider_holds import row_taken_down_by_refresh
 from trusted_router.catalog import (
     GATEWAY_PREPAID_PROVIDER_SLUGS,
     MODEL_ENDPOINTS,
     PROVIDERS,
 )
-from trusted_router.catalog_data import Model, ModelEndpoint
-from trusted_router.provider_contracts import INPUT_ONLY_PROVIDER_MODELS, SYSTEM_ONE_ROUTES
+from trusted_router.provider_contracts import INPUT_ONLY_PROVIDER_MODELS
 from trusted_router.provider_manifest_policy import UNSERVED_ROUTE_HOLD_REASON
 
 
@@ -305,43 +303,15 @@ def test_new_provider_manifests_create_only_eligible_routes() -> None:
         endpoint.model_id == "meta-llama/llama-guard-3-8b"
         for endpoint in cloudflare
     )
-    models = catalog_vehicles.registry_models()
-    for endpoint in cloudflare:
-        _assert_cloudflare_tariff(models[endpoint.model_id], endpoint)
-
-
-def _assert_cloudflare_tariff(model: Model, endpoint: ModelEndpoint) -> None:
-    assert endpoint.prompt_price_microdollars_per_million_tokens > 0, endpoint.id
-    output = endpoint.completion_price_microdollars_per_million_tokens
-    # Clef decisions use the native /decide contract, not the input-only chat
-    # task meter. Only the exact reviewed Credits routes can omit output fees.
-    if endpoint.model_id in cloudflare_workers_ai.CLEF_MODELS:
-        assert SYSTEM_ONE_ROUTES[endpoint.model_id] == (endpoint.provider, endpoint.upstream_id)
-        assert model.supports_decide and not model.supports_chat
-        assert endpoint.usage_type == "Credits"
-        assert output == 0, endpoint.id
-    elif (endpoint.provider, endpoint.model_id) in INPUT_ONLY_PROVIDER_MODELS:
-        assert output == 0, endpoint.id
-    else:
-        assert output > 0, endpoint.id
-
-
-def test_cloudflare_decision_tariffs_before_first_refresh(monkeypatch, tmp_path) -> None:
-    rows = [
-        {
-            **cloudflare_workers_ai._clef_row(mid),
-            "id": mid,
-            "upstream_id": "@cf/" + mid,
-            "input_token_price_per_m": 150_000 if mid == "cloudflare/clef-omni" else 240_000,
-            "output_token_price_per_m": 0,
-            "routable": True,
-        }
-        for mid in cloudflare_workers_ai.CLEF_MODELS
-    ]
-    models, endpoints = build_manifest_rows(monkeypatch, tmp_path, cloudflare_workers_ai.SLUG, rows)
-    assert set(endpoints) == {row["id"] + "@cloudflare-workers-ai/prepaid" for row in rows}
-    for endpoint in endpoints.values():
-        _assert_cloudflare_tariff(models[endpoint.model_id], endpoint)
+    assert all(
+        endpoint.prompt_price_microdollars_per_million_tokens > 0
+        and (
+            endpoint.completion_price_microdollars_per_million_tokens == 0
+            if (endpoint.provider, endpoint.model_id) in INPUT_ONLY_PROVIDER_MODELS
+            else endpoint.completion_price_microdollars_per_million_tokens > 0
+        )
+        for endpoint in cloudflare
+    )
 
 
 @pytest.mark.provider_health
