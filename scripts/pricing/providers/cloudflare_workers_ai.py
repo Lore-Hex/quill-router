@@ -19,7 +19,7 @@ from scripts.pricing.base import (
     ProviderPricingResult,
     validate,
 )
-from scripts.pricing.catalog_pages import catalog_get
+from scripts.pricing.catalog_pages import collect_catalog
 from scripts.pricing.manifest import apply_canary_results, write_discovered_chat_manifest
 from scripts.pricing.model_ids import remember_upstream_id
 from trusted_router.provider_contracts import (
@@ -42,9 +42,12 @@ MANIFEST_PATH = (
 EXPECTED_MODELS = ["moonshotai/kimi-k2.7-code"]
 CLAIRIC_MODEL = "cloudflare/clairic"
 CLAIRIC_UPSTREAM = "@cf/cloudflare/clairic"
-CLEF2_MODEL = "cloudflare/clef-2"
-CLEF2_UPSTREAM = "@cf/cloudflare/clef-2"
-CLEF2_PROBE = {"state": "The light is on.", "questions": {
+CLEF_MODELS = {
+    "cloudflare/clef-2": "Cloudflare Clef 2",
+    "cloudflare/clef": "Cloudflare Clef",
+    "cloudflare/clef-omni": "Cloudflare Clef Omni",
+}
+CLEF_PROBE = {"state": "The light is on.", "questions": {
     "on": {"type": "noul", "instructions": "Is the light on?"},
 }}
 _NATIVE_HEADERS = {
@@ -105,17 +108,20 @@ def _clairic_canary(client: httpx.Client, base_url: str) -> bool:
         return False
 
 
-def _clef2_canary(client: httpx.Client, base_url: str) -> bool:
+def _clef_canary(client: httpx.Client, base_url: str, model_id: str) -> bool:
+    if model_id not in CLEF_MODELS:
+        return False
+    native = model_id.removeprefix("cloudflare/")
     try:
-        response = client.post(base_url + "/ai/run/" + CLEF2_UPSTREAM, headers=_NATIVE_HEADERS,
-                               json={"model": "clef-2", **CLEF2_PROBE})
+        response = client.post(base_url + "/ai/run/@cf/" + model_id, headers=_NATIVE_HEADERS,
+                               json={"model": native, **CLEF_PROBE})
         response.raise_for_status()
         payload = response.json()
         result = payload["result"]
         usage, answers = result["usage"], result["answers"]
         answer = answers["on"]
         return (
-            payload.get("success") is True and not payload.get("errors") and result.get("model") == "clef-2"
+            payload.get("success") is True and not payload.get("errors") and result.get("model") == native
             and set(answers) == {"on"} and answer["type"] == "noul" and type(answer["noul"]) in (float, int)
             and 0.5 < answer["noul"] <= 1 and type(usage["input_tokens"]) is int and 0 < usage["input_tokens"] <= 65_536
             and type(usage["output_tokens"]) is int and usage["output_tokens"] == 0
@@ -124,16 +130,16 @@ def _clef2_canary(client: httpx.Client, base_url: str) -> bool:
         return False
 
 
-def _clef2_row() -> dict[str, Any]:
+def _clef_row(model_id: str) -> dict[str, Any]:
     return {
-        "display_name": "Cloudflare Clef 2", "model_type": "decision", "endpoints": ["decide"],
+        "display_name": CLEF_MODELS[model_id], "model_type": "decision", "endpoints": ["decide"],
         "input_modalities": ["text"], "output_modalities": ["decision"],
         "supported_features": [], "supported_sampling_parameters": [],
         "documentation": {
             "description": "Cloudflare-hosted model for typed decisions, not open-ended chat.",
             "input_format": "POST /v1/decide with text or JSON state and 1-64 boolean, choice or score questions. This route does not accept images.",
             "output_format": "Typed answers and probabilities. Only reported input tokens are billed.",
-            "example_input": json.dumps({"model": CLEF2_MODEL, **CLEF2_PROBE}),
+            "example_input": json.dumps({"model": model_id, **CLEF_PROBE}),
         },
     }
 
@@ -265,6 +271,48 @@ def _model_price(properties: dict[str, Any], *, input_only: bool = False) -> Mod
     )
 
 
+def _account_catalog(client: httpx.Client, url: str) -> dict[str, Any]:
+    first = client.get(url)
+    first.raise_for_status()
+    payload = first.json()
+    info = payload.get("result_info") or {}
+    rows = payload.get("result")
+    total = info.get("total_count")
+    if not (isinstance(rows, list) and type(total) is int and 0 < len(rows) < 100 and total > len(rows)):
+        combined, _ = collect_catalog(url, first, lambda target: client.get(target, follow_redirects=False))
+        if not isinstance(combined, dict):
+            raise ValueError("cloudflare: invalid model catalog")
+        return combined
+
+    # Workers AI reports a global total even for task-filtered account results.
+    # Only accept a short first page if both queries terminate, agree on every
+    # text model and tariff, and would not delist any existing account row.
+    def page(response: httpx.Response, number: int) -> list[dict[str, Any]]:
+        response.raise_for_status()
+        data = response.json()
+        meta, batch = data["result_info"], data["result"]
+        if (data.get("success") is not True or data.get("errors") or response.links.get("next")
+                or not isinstance(batch, list) or len(batch) >= 100
+                or meta != {"page": number, "per_page": 100, "total_count": total, "count": len(batch)}
+                or len({r["name"] for r in batch}) != len(batch)
+                or len({r["id"] for r in batch}) != len(batch)):
+            raise ValueError("cloudflare: invalid short account page")
+        return batch
+
+    scoped = url + "&task=Text+Generation"
+    all_rows = page(first, 1)
+    text_rows = page(client.get(scoped), 1)
+    if page(client.get(url + "&page=2"), 2) or page(client.get(scoped + "&page=2"), 2):
+        raise ValueError("cloudflare: unexpected rows after short page")
+    full = {r["name"]: (r["id"], _properties(r)) for r in all_rows if r["task"]["name"] == "Text Generation"}
+    filtered = {r["name"]: (r["id"], _properties(r)) for r in text_rows}
+    known = {r["upstream_id"] for r in json.loads(MANIFEST_PATH.read_text())["models"]
+             if r["id"] not in _EARLY_ACCESS_MODELS and r.get("routable_reason") != "delisted-upstream"}
+    if not full or full != filtered or not known.issubset(full):
+        raise ValueError("cloudflare: account catalog could not be reconciled")
+    return {"result": all_rows}
+
+
 def fetch() -> ProviderPricingResult:
     global _DISCOVERED_MANIFEST_ROWS  # noqa: PLW0603
 
@@ -288,9 +336,7 @@ def fetch() -> ProviderPricingResult:
             "User-Agent": PROVIDER_FETCH_UA,
         },
     ) as client:
-        response = catalog_get(client, url)
-        response.raise_for_status()
-        payload = response.json()
+        payload = _account_catalog(client, url)
         # A native extraction canary, never a chat PONG request. Price refresh
         # also catches loss of entitlement or a changed usage contract.
         rows = payload.get("result", []) if isinstance(payload, dict) else []
@@ -301,11 +347,11 @@ def fetch() -> ProviderPricingResult:
             os.environ.get("TR_CLOUDFLARE_WORKERS_AI_ROUTABLE") == "1"
             and clairic_present and _clairic_canary(client, base_url)
         )
-        clef2_healthy = (
-            os.environ.get("TR_CLOUDFLARE_WORKERS_AI_ROUTABLE") == "1" and isinstance(rows, list)
-            and any(isinstance(r, dict) and r.get("name") == CLEF2_UPSTREAM for r in rows)
-            and _clef2_canary(client, base_url)
-        )
+        native_health = {CLAIRIC_MODEL: clairic_healthy}
+        if os.environ.get("TR_CLOUDFLARE_WORKERS_AI_ROUTABLE") == "1" and isinstance(rows, list):
+            for mid in CLEF_MODELS:
+                if any(isinstance(r, dict) and r.get("name") == "@cf/" + mid for r in rows):
+                    native_health[mid] = _clef_canary(client, base_url, mid)
 
     source_rows = payload.get("result") if isinstance(payload, dict) else None
     if not isinstance(source_rows, list):
@@ -342,12 +388,12 @@ def fetch() -> ProviderPricingResult:
             row["context_length"] = context
         if model_id == CLAIRIC_MODEL:
             row.update(_clairic_row())
-        if model_id == CLEF2_MODEL:
-            if native_id != CLEF2_UPSTREAM:
+        if model_id in CLEF_MODELS:
+            if native_id != "@cf/" + model_id:
                 continue
-            row.update(_clef2_row())
+            row.update(_clef_row(model_id))
         discovered[model_id] = row
-        price = _model_price(properties, input_only=model_id in {CLAIRIC_MODEL, CLEF2_MODEL})
+        price = _model_price(properties, input_only=model_id == CLAIRIC_MODEL or model_id in CLEF_MODELS)
         if price is not None:
             prices[model_id] = price
 
@@ -361,7 +407,7 @@ def fetch() -> ProviderPricingResult:
                 "awaiting-price" if account_enabled else "account-unfunded"
             )
 
-    for native_model, healthy in ((CLAIRIC_MODEL, clairic_healthy), (CLEF2_MODEL, clef2_healthy)):
+    for native_model, healthy in native_health.items():
         if account_enabled and native_model in prices:
             apply_canary_results(discovered, checked_model_ids={native_model},
                                  healthy_model_ids={native_model} if healthy else set())

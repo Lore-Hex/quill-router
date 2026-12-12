@@ -469,6 +469,13 @@ _QCP_1044_NEW_EXPLICIT_ORIGIN = {
     ("elevenlabs", "elevenlabs/eleven-v3-conversational"),
     ("elevenlabs", "elevenlabs/eleven-flash-v2"),
     ("deepinfra", "qwen/qwen3-reranker-8b"),
+    # Native Fireworks and Workers AI decision adapters: GCP only.
+    ("fireworks", "fireworks/rune"),
+    ("fireworks", "fireworks/qwen3-reranker-8b"),
+    ("fireworks", "qwen/qwen3-embedding-8b"),
+    ("cloudflare-workers-ai", "cloudflare/clef-2"),
+    ("cloudflare-workers-ai", "cloudflare/clef"),
+    ("cloudflare-workers-ai", "cloudflare/clef-omni"),
     ("deepinfra", "hexgrad/kokoro-82m"),
     ("deepinfra", "canopylabs/orpheus-3b-0.1-ft"),
     ("deepinfra", "sesame/csm-1b"),

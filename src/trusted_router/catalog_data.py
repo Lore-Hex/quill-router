@@ -4397,6 +4397,24 @@ _MODEL_ORIGIN_INDEPENDENT_SAO10K = ModelOrigin(
 )
 
 MODEL_ORIGINS: dict[str, ModelOrigin] = {
+    "cloudflare": ModelOrigin(
+        country=None,
+        lab_name="Cloudflare",
+        source_url="https://blog.cloudflare.com/clef-decision-models/",
+        note=(
+            "Cloudflare describes its development of Clef, but does not identify a single "
+            "country for the research team. Serving region is not model origin."
+        ),
+    ),
+    "fireworks": ModelOrigin(
+        country=None,
+        lab_name="Fireworks AI",
+        source_url="https://fireworks.ai/models/fireworks/rune",
+        note=(
+            "Fireworks publishes the Rune decision model but does not establish a single "
+            "development country. Hosted third-party weights keep their own origin."
+        ),
+    ),
     "krea": ModelOrigin(
         country=PROVIDER_JURISDICTION_US,
         lab_name="Krea",
@@ -4881,7 +4899,10 @@ MODEL_ORIGIN_REQUIRED_MODEL_COUNT = 3
 
 
 def model_origin_for_model_id(model_id: str) -> ModelOrigin | None:
-    """Return the recorded origin of a model id's vendor prefix, if any."""
+    """Identify the maker of the weights, which may differ from the serving namespace."""
+    # https://huggingface.co/Qwen/Qwen3-Reranker-8B
+    if model_id == "fireworks/qwen3-reranker-8b":
+        return MODEL_ORIGINS["qwen"]
     prefix, _, rest = model_id.partition("/")
     if not rest:
         return None
