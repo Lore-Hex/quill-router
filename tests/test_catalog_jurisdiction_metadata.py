@@ -196,6 +196,9 @@ def test_model_origins_describe_vendors_the_catalog_serves_today() -> None:
 
 
 def test_model_origin_lookup_reads_the_vendor_prefix() -> None:
+    assert model_origin_for_model_id("fireworks/qwen3-reranker-8b") is MODEL_ORIGINS["qwen"]
+    assert model_origin_for_model_id("fireworks/rune") is MODEL_ORIGINS["fireworks"]
+    assert model_origin_for_model_id("cloudflare/clef-omni") is MODEL_ORIGINS["cloudflare"]
     assert model_origin_for_model_id("z-ai/glm-5.2") is MODEL_ORIGINS["z-ai"]
     assert model_origin_for_model_id("Qwen/Qwen3-32B") is MODEL_ORIGINS["Qwen"]
     # Model ids without a vendor prefix, and prefixes with no row, stay None
