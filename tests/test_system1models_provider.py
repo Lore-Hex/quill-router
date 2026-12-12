@@ -7,6 +7,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from scripts.pricing.base import ProviderPricingResult
 from scripts.pricing.providers._system1models import System1Catalog
 
 
@@ -186,8 +187,15 @@ def free_launch(payload: dict, native: str) -> dict:
     return row
 
 
+def unpublished(tier: str, tmp_path: Path) -> System1Catalog:
+    """An adapter whose committed manifest is empty, independent of repo data."""
+    adapter = System1Catalog(tier)
+    adapter.manifest_path = tmp_path / f"{adapter.slug}.json"
+    return adapter
+
+
 @pytest.mark.parametrize("tier", ["eu", "global"])
-def test_free_launch_model_is_skipped_without_freezing_the_catalog(tier, caplog):
+def test_free_launch_model_is_skipped_without_freezing_the_catalog(tier, tmp_path, caplog):
     # reax-1.4 (December 2026) launched at USD "0" with launch_pricing: true.
     # Rejecting it as a nonpositive rate rejected the whole catalog and froze
     # both manifests toward the 14-day route deadline (Sentry QUILL-ROUTER-F6).
@@ -196,23 +204,26 @@ def test_free_launch_model_is_skipped_without_freezing_the_catalog(tier, caplog)
     payload = catalog("s1-fast", "reax-1.3", "reax-1.4")
     free_launch(payload, "reax-1.4")
     with caplog.at_level("WARNING"):
-        prices, rows = System1Catalog(tier).discover(payload)
+        prices, rows = unpublished(tier, tmp_path).discover(payload)
     assert set(prices) == set(rows) == {f"{slug}/s1-fast", f"{slug}/reax-1.3"}
     assert "reax-1.4" in caplog.text and "free launch tariff" in caplog.text
 
 
-def test_free_launch_tariff_is_judged_per_tier():
+def test_free_launch_tariff_is_judged_per_tier(tmp_path):
     payload = catalog("s1-fast", "reax-1.4")
     free_launch(payload, "reax-1.4")["prices"]["USD"]["global"] = "0.02"
-    eu, _ = System1Catalog("eu").discover(payload)
-    global_prices, global_rows = System1Catalog("global").discover(payload)
+    eu, _ = unpublished("eu", tmp_path).discover(payload)
+    global_prices, global_rows = unpublished("global", tmp_path).discover(payload)
     assert set(eu) == {"decisionmodelsio-eu/s1-fast"}
     assert global_prices["decisionmodelsio/reax-1.4"].prompt_micro_per_m == 20_000
-    assert global_rows["decisionmodelsio/reax-1.4"]["routable_reason"] == "decision-model-namespace-unsupported"
+    assert (
+        global_rows["decisionmodelsio/reax-1.4"]["routable_reason"]
+        == "decision-model-namespace-unsupported"
+    )
 
 
 @pytest.mark.parametrize("tier", ["eu", "global"])
-def test_launch_model_with_a_positive_price_is_discovered_normally(tier):
+def test_launch_model_with_a_positive_price_is_discovered_normally(tier, tmp_path):
     # A positive rate (launch flag or not) goes through every other
     # discovery check and is published, still held until it is reviewed.
     slug = "decisionmodelsio-eu" if tier == "eu" else "decisionmodelsio"
@@ -220,29 +231,47 @@ def test_launch_model_with_a_positive_price_is_discovered_normally(tier):
     row = free_launch(payload, "reax-1.4")
     row["prices"].update(USD={"eu": "0.03", "global": "0.025"})
     row["max_input_tokens"] = 28672
-    prices, rows = System1Catalog(tier).discover(payload)
+    prices, rows = unpublished(tier, tmp_path).discover(payload)
     assert prices[f"{slug}/reax-1.4"].prompt_micro_per_m == (30_000 if tier == "eu" else 25_000)
     reax = rows[f"{slug}/reax-1.4"]
     assert reax["context_length"] == 28672
-    assert reax["routable"] is False and reax["routable_reason"] == "decision-model-namespace-unsupported"
+    assert reax["routable"] is False
+    assert reax["routable_reason"] == "decision-model-namespace-unsupported"
 
 
 @pytest.mark.parametrize(
-    "change",
+    "change,error",
     [
-        "no_launch_flag",
-        "launch_flag_string",
-        "negative",
-        "non_decimal",
-        "float_zero",
-        "wrong_unit",
-        "output_billed",
-        "missing_tier",
+        ("no_launch_flag", "no exact USD/eu price"),
+        ("launch_flag_string", "no exact USD/eu price"),
+        ("negative", "no exact USD/eu price"),
+        ("non_decimal", "no exact USD/eu price"),
+        ("float_zero", "no exact USD/eu price"),
+        ("wrong_unit", "no exact USD/eu price"),
+        ("output_billed", "no exact USD/eu price"),
+        ("missing_tier", "no exact USD/eu price"),
+        ("image_tariff_malformed", "no exact USD/eu price"),
+        ("image_tariff_free", "no exact USD/eu price"),
+        ("image_condition", "no exact USD/eu price"),
+        ("audio_modality", "unsupported decision contract"),
+        ("chat_question_type", "unsupported decision contract"),
+        ("non_string_question_type", "unsupported decision contract"),
+        ("negative_token_limit", "invalid input-token limit"),
+        ("bool_token_limit", "invalid input-token limit"),
     ],
 )
-def test_free_launch_skip_does_not_relax_malformed_tariffs(change):
+def test_free_launch_skip_does_not_relax_malformed_contracts(tmp_path, change, error):
+    # The skip happens only after the model passes every check a priced model
+    # must pass, so a free launch row cannot smuggle in a broken contract.
     payload = catalog("s1-fast", "reax-1.4")
-    rates = free_launch(payload, "reax-1.4")["prices"]
+    row = free_launch(payload, "reax-1.4")
+    rates = row["prices"]
+    image = {
+        "applies_to": "requests_with_image",
+        "unit": "per_million_input_tokens",
+        "output_tokens": "free",
+        "USD": {"eu": "0.2", "global": "0.2"},
+    }
     if change == "no_launch_flag":
         del rates["launch_pricing"]
     elif change == "launch_flag_string":
@@ -259,15 +288,118 @@ def test_free_launch_skip_does_not_relax_malformed_tariffs(change):
         rates["output_tokens"] = "0"
     elif change == "missing_tier":
         del rates["USD"]["eu"]
-    with pytest.raises(RuntimeError, match="reax-1.4 has no exact USD/eu price"):
-        System1Catalog("eu").discover(payload)
+    elif change == "image_tariff_malformed":
+        rates["image_requests"] = {**image, "USD": {"eu": "lots"}}
+    elif change == "image_tariff_free":
+        rates["image_requests"] = {**image, "USD": {"eu": "0"}}
+    elif change == "image_condition":
+        rates["image_requests"] = {**image, "applies_to": "always"}
+    elif change == "audio_modality":
+        row["modalities"] = ["audio"]
+    elif change == "chat_question_type":
+        row["question_types"] = ["chat"]
+    elif change == "non_string_question_type":
+        row["question_types"] = [{}]
+    elif change == "negative_token_limit":
+        row["max_input_tokens"] = -1
+    elif change == "bool_token_limit":
+        row["max_input_tokens"] = True
+    with pytest.raises(RuntimeError, match=f"reax-1.4 has (an )?{error}"):
+        unpublished("eu", tmp_path).discover(payload)
 
 
-def test_catalog_of_only_free_launch_models_still_fails_closed():
+def test_catalog_of_only_free_launch_models_still_fails_closed(tmp_path):
     payload = catalog("reax-1.4")
     free_launch(payload, "reax-1.4")
     with pytest.raises(RuntimeError, match="no available priced decision models"):
-        System1Catalog("eu").discover(payload)
+        unpublished("eu", tmp_path).discover(payload)
+
+
+def refresh(adapter: System1Catalog) -> None:
+    adapter.write_provider_manifest(adapter.fetch())
+
+
+def runtime_endpoints(monkeypatch, tmp_path) -> dict[str, int]:
+    """Active and held settlement endpoints the gateway would load, by model."""
+    from trusted_router import catalog_ingest
+
+    monkeypatch.setattr(catalog_ingest, "_PROVIDER_MODELS_DIR", tmp_path)
+    _, active = catalog_ingest._supplemental_provider_models_and_endpoints()
+    _, held = catalog_ingest._supplemental_provider_models_and_endpoints(held_decisions_only=True)
+    return {
+        endpoint.model_id: endpoint.prompt_price_microdollars_per_million_tokens
+        for endpoint in [*active.values(), *held.values()]
+    }
+
+
+@pytest.mark.parametrize("tier", ["eu", "global"])
+@pytest.mark.parametrize("free", [["s1-fast"], ["s1-fast", "s1-pro"]])
+def test_published_model_turning_free_holds_the_provider_on_every_refresh(
+    monkeypatch, tmp_path, tier, free
+):
+    # Skipping a model we already publish would look like a delisting: the
+    # manifest writer keeps its old paid route on the first miss (and the
+    # mass-prune guard keeps doing so when most models go free), with a
+    # renewed manifest deadline. Holding the provider instead leaves the
+    # committed manifest untouched, so route freshness expires it.
+    from scripts.pricing.providers import _system1models
+
+    adapter = unpublished(tier, tmp_path)
+    payload = catalog("s1-fast", "s1-pro", "s1-fast-2")
+    monkeypatch.setenv(adapter.key_env, "test")
+    monkeypatch.setattr(_system1models, "fetch_json", lambda *_a: payload)
+    monkeypatch.setattr(adapter, "probe", lambda *_a: True)
+    refresh(adapter)
+    committed = adapter.manifest_path.read_bytes()
+    before = runtime_endpoints(monkeypatch, tmp_path)
+    assert set(before) == {f"{adapter.slug}/{native}" for native in ("s1-fast", "s1-pro", "s1-fast-2")}
+    for native in free:
+        free_launch(payload, native)
+    for _ in range(3):
+        with pytest.raises(RuntimeError, match="published model s1-fast now has a free launch"):
+            refresh(adapter)
+        assert adapter.manifest_path.read_bytes() == committed
+    with pytest.raises(RuntimeError, match="fetch must succeed"):
+        adapter.write_provider_manifest(
+            ProviderPricingResult(slug=adapter.slug, prices={}, source="api")
+        )
+    assert adapter.manifest_path.read_bytes() == committed
+
+
+@pytest.mark.parametrize("tier", ["eu", "global"])
+def test_unpublished_free_models_never_reach_runtime_across_refreshes(monkeypatch, tmp_path, tier):
+    # A majority-free catalog of never-published models: each refresh
+    # publishes only the priced model, and the free ones get no active or
+    # settlement endpoint until they carry a positive price.
+    from scripts.pricing.providers import _system1models
+
+    adapter = unpublished(tier, tmp_path)
+    payload = catalog("s1-fast", "s1-pro-9", "s1-fast-9")
+    monkeypatch.setenv(adapter.key_env, "test")
+    monkeypatch.setattr(_system1models, "fetch_json", lambda *_a: payload)
+    monkeypatch.setattr(adapter, "probe", lambda *_a: True)
+    for native in ("s1-pro-9", "s1-fast-9"):
+        free_launch(payload, native)
+    for _ in range(3):
+        refresh(adapter)
+        models = json.loads(adapter.manifest_path.read_text())["models"]
+        assert [row["id"] for row in models] == [f"{adapter.slug}/s1-fast"]
+        assert set(runtime_endpoints(monkeypatch, tmp_path)) == {f"{adapter.slug}/s1-fast"}
+    by_id = {row["id"]: row for row in payload["data"]}
+    by_id["s1-pro-9"]["prices"]["USD"] = {"eu": "0.05", "global": "0.04"}
+    refresh(adapter)
+    endpoints = runtime_endpoints(monkeypatch, tmp_path)
+    assert set(endpoints) == {f"{adapter.slug}/s1-fast", f"{adapter.slug}/s1-pro-9"}
+    assert endpoints[f"{adapter.slug}/s1-pro-9"] > 0
+
+
+def test_unreadable_committed_manifest_fails_closed_for_free_models(tmp_path):
+    adapter = unpublished("eu", tmp_path)
+    adapter.manifest_path.write_text("{not json")
+    payload = catalog("s1-fast", "reax-1.4")
+    free_launch(payload, "reax-1.4")
+    with pytest.raises(RuntimeError, match="committed manifest is unreadable"):
+        adapter.discover(payload)
 
 
 @pytest.mark.parametrize("change", ["unit", "output_tokens", "applies_to", "USD"])
