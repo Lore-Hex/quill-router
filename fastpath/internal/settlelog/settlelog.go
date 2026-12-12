@@ -84,17 +84,20 @@ const maxHedges = 3
 //     one, so hedges stay within about a tenth of calls beyond a burst. A
 //     log starts with the burst banked.
 //
-// The burst is what one stall on a node asks for at once: its calls are
-// held together, every lease key with a batch under way wants a hedge at
-// the same Hedge, and a batch the bank cannot hedge is held to its
-// deadline and fails. On 2026-12-11 one owner node's calls were held for
-// seconds at a time, over hours, while the other node's answered; its
-// busiest minute asked for about ten times the hedges a bank of ten holds,
-// the hedges it sent nearly all answered, and nearly every publish failure
-// of the week came in a minute when a hedge was withheld. A bank of ten ran
-// dry within a stall's first quarter second; a hundred covers it. A hundred copies of at
-// most 64 KiB each are at most 6.25 MiB, sent once; past the bank, the tenth
-// of calls holds as before.
+// The burst is for a stall on one node: its calls are held together, so
+// the lease keys with a batch under way ask for hedges at about the same
+// time, and a batch the bank cannot hedge gets no copy and, if its call
+// stays held, fails at its deadline. On 2026-12-11 one owner node's calls
+// were held for seconds at a time, over hours, while the other node's
+// answered. The hedges it sent nearly all won, nearly every publish failure
+// of the week before came in a minute in which a hedge was withheld, and its
+// busiest minute asked for about ten times the hedges a bank of ten holds.
+// Minute totals do not show the order within a minute; they fit a bank of
+// ten spent early in a stall. The bank's hundred hedges carry at most
+// 6.25 MiB of messages beyond the first calls (each hedge spends one, a
+// batch's second and third included; the client library's own retries
+// within a call are apart); past the bank, the tenth of calls holds as
+// before. Every node starts with the bank full.
 //
 // A hedge either bound withholds is counted (Calls.Withheld; one withheld
 // for its size also in Calls.WithheldSize), and that batch is sent no more

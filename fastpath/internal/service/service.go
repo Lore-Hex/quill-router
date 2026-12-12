@@ -1505,7 +1505,8 @@ func writeAlertOf(w io.Writer, subject, what, kind string) {
 // ownerTallyLine is the owner's period line: what its records waited from
 // hand-over to acknowledgement, the most a lease awaited at once, the
 // publishes that failed, and how long heartbeats and terminals took to
-// answer, each slow count past a second, the front door's wait for an owner;
+// answer, each slow count past 500 ms (owner's slowAnswer), the front
+// door's wait for an owner;
 // then the settle log's calls: the batches sent, so the hedges read as a
 // share of them, the hedges sent, the batches a hedge acknowledged, those
 // a hedge was withheld from by its size or budget, and of those, the ones
