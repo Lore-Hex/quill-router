@@ -6,11 +6,13 @@ Each time an offer that was live stops being live, ``report_offer_turned_off``
 sends one Sentry error, after the change has committed. Every one gets its own
 Sentry issue, so each one notifies.
 
-When Pool itself pauses an offer after an upstream error, the pause is a
-15-minute cooldown (``overload.watch_for`` always builds a timed watch), and
-the offer comes back on by itself when it ends, unless someone pauses,
-suspends or withdraws it meanwhile. Its error says so; every other stop says
-the offer was turned off.
+When Pool itself pauses an offer after an upstream error, the pause is
+normally a 15-minute cooldown (``overload.watch_for`` builds a timed watch),
+and the offer comes back on by itself when it ends, unless someone pauses,
+suspends or withdraws it meanwhile. The book tells this function whether the
+pause it committed is such a dated cooldown (``timed_cooldown``); only then
+does the error say so. An undated error pause (the cooldown column missing
+during an upgrade) and every other stop say the offer was turned off.
 
 These errors have their own budget in ``sentry_config`` (named by the
 fingerprint's first element, ``OFFER_TURNED_OFF_FINGERPRINT``), so a burst of
@@ -43,10 +45,7 @@ def offer_off_cause(offer: Offer) -> str:
     """Return the words for why ``offer`` is not live."""
     if offer.status is OfferStatus.PAUSED:
         if offer.paused_for == OFFER_PAUSED_FOR_ERRORS:
-            return (
-                f"paused by Pool for a {OFFER_COOLDOWN_MINUTES}-minute cooldown "
-                "after an upstream error"
-            )
+            return "paused by Pool after an upstream error"
         return "paused"
     if offer.status is OfferStatus.SUSPENDED:
         return "suspended by the exchange"
@@ -55,10 +54,18 @@ def offer_off_cause(offer: Offer) -> str:
     return offer.status.value
 
 
-def offer_stopped_message(offer: Offer) -> str:
-    """Return the Sentry message for ``offer``, which has just stopped being live."""
+def offer_stopped_message(offer: Offer, *, timed_cooldown: bool = False) -> str:
+    """Return the Sentry message for ``offer``, which has just stopped being live.
+
+    ``timed_cooldown`` is true only when Pool's error pause of ``offer`` has a
+    cooldown deadline, after which the round turns it back on.
+    """
     name = f"{offer.provider} {offer.model} ({offer.grade})"
-    if offer.status is OfferStatus.PAUSED and offer.paused_for == OFFER_PAUSED_FOR_ERRORS:
+    if (
+        timed_cooldown
+        and offer.status is OfferStatus.PAUSED
+        and offer.paused_for == OFFER_PAUSED_FOR_ERRORS
+    ):
         return (
             f"Pool {OFFER_COOLDOWN_MINUTES}-minute cooldown: {name} is paused after an "
             "upstream error and comes back on by itself"
@@ -66,8 +73,13 @@ def offer_stopped_message(offer: Offer) -> str:
     return f"Pool offer turned off: {name} is {offer_off_cause(offer)}"
 
 
-def report_offer_turned_off(before: Offer, after: Offer) -> bool:
+def report_offer_turned_off(
+    before: Offer, after: Offer, *, timed_cooldown: bool = False
+) -> bool:
     """Send one Sentry error when ``before`` was live and ``after`` is not.
+
+    ``timed_cooldown`` says the pause that made ``after`` is Pool's dated
+    cooldown (``offer_stopped_message``).
 
     Call only after the change has committed. Returns True only when the
     Sentry SDK took the error for sending (an event id); delivery after that
@@ -77,7 +89,7 @@ def report_offer_turned_off(before: Offer, after: Offer) -> bool:
     if before.status is not OfferStatus.LIVE or after.status is OfferStatus.LIVE:
         return False
     try:
-        return _send(after)
+        return _send(after, timed_cooldown=timed_cooldown)
     except Exception:  # noqa: BLE001 - alerting must never fail a committed change
         try:
             log.exception("pool.offer_turned_off capture failed offer_id=%s", after.offer_id)
@@ -86,10 +98,10 @@ def report_offer_turned_off(before: Offer, after: Offer) -> bool:
         return False
 
 
-def _send(after: Offer) -> bool:
+def _send(after: Offer, *, timed_cooldown: bool) -> bool:
     import sentry_sdk
 
-    message = offer_stopped_message(after)
+    message = offer_stopped_message(after, timed_cooldown=timed_cooldown)
     with sentry_sdk.new_scope() as scope:
         # One issue per turn-off, so each one notifies; the operator-alert
         # budget in sentry_config still bounds a burst.

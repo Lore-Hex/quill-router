@@ -1755,9 +1755,9 @@ def test_postpaid_provider_cooldown_and_alerts(
     sentry: list[str] = []
     sentry_messages: list[str] = []
 
-    def capture(offer: Offer) -> bool:
+    def capture(offer: Offer, *, timed_cooldown: bool) -> bool:
         sentry.append(offer.offer_id)
-        sentry_messages.append(alerts.offer_stopped_message(offer))
+        sentry_messages.append(alerts.offer_stopped_message(offer, timed_cooldown=timed_cooldown))
         return True
 
     monkeypatch.setattr(alerts, "_send", capture)
@@ -1845,8 +1845,15 @@ def test_cooldown_blocks_new_matches_and_existing_offered_grants_only_for_provid
 
 
 def test_enabling_cooldowns_does_not_expire_legacy_holds(env: _OverloadEnv, monkeypatch: pytest.MonkeyPatch) -> None:
-    from trusted_router.token_auction import cooldown, schema_cli
+    from trusted_router.token_auction import alerts, cooldown, schema_cli
 
+    sentry_messages: list[str] = []
+
+    def capture(offer: Offer, *, timed_cooldown: bool) -> bool:
+        sentry_messages.append(alerts.offer_stopped_message(offer, timed_cooldown=timed_cooldown))
+        return True
+
+    monkeypatch.setattr(alerts, "_send", capture)
     offer, grant = _make_live_offer_and_claimed_grant(env.book)
     with env.pool.connection() as conn:
         conn.execute("ALTER TABLE auction_overload_pauses DROP COLUMN cooldown_until")
@@ -1854,6 +1861,11 @@ def test_enabling_cooldowns_does_not_expire_legacy_holds(env: _OverloadEnv, monk
     watch = _make_watch(env, timed=True)
     answers = [watch.report(grant_id=grant.grant_id, gateway_id="gw-1", status_code=503).offer_paused for _ in range(3)]
     assert answers == [False, False, True]
+    # Without the cooldown column the hold is undated, so Sentry must not promise it comes back.
+    assert sentry_messages == [
+        f"Pool offer turned off: {offer.provider} {offer.model} ({offer.grade}) "
+        "is paused by Pool after an upstream error"
+    ]
     service = SimpleNamespace(book_pool=env.pool, close=lambda: None)
     monkeypatch.setattr(schema_cli, "init_sentry", lambda _: None)
     config = Settings(auction_enabled=True, auction_database_url="postgresql://localhost/test")
@@ -1875,7 +1887,8 @@ def test_concurrent_cooldowns_create_one_provider_incident(env: _OverloadEnv, mo
     _, first = _make_live_offer_and_claimed_grant(env.book)
     _, second = _make_live_offer_and_claimed_grant(env.book, grade="second", offer_id="off-2", order_id="ord-2")
     sentry: list[str] = []
-    def capture(offer: Offer) -> bool:
+    def capture(offer: Offer, *, timed_cooldown: bool) -> bool:
+        assert timed_cooldown
         sentry.append(offer.offer_id)
         return True
     monkeypatch.setattr(alerts, "_send", capture)

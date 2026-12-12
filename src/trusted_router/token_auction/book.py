@@ -1811,7 +1811,10 @@ class AuctionBook:
         commits or rolls back with the pause.
 
         When a live offer becomes paused, one Sentry error is sent after the
-        pause commits (``alerts.report_offer_turned_off``).
+        pause commits (``alerts.report_offer_turned_off``). It calls an error
+        pause a cooldown only when, inside this transaction, the offer has a
+        dated pause for its current live period (``cooldown.has_timed_pause``,
+        written by the overload watch's ``only_if``).
         """
         _require_identifier(offer_id, "offer_id")
         _require_free_text(paused_for, "paused_for")
@@ -1872,7 +1875,10 @@ class AuctionBook:
                 detail={"paused_for": paused_for},
             )
             paused = _offer_from_row(row)
-        report_offer_turned_off(offer, paused)
+            timed_cooldown = paused_for == OFFER_PAUSED_FOR_ERRORS and cooldown.has_timed_pause(
+                conn, offer_id
+            )
+        report_offer_turned_off(offer, paused, timed_cooldown=timed_cooldown)
         return paused
 
     def suspend_offer(self, offer_id: str) -> Offer:
