@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator, Mapping
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
 from tests.fixture_routes import drop_routes, serve_on_fixture_route
+from trusted_router import choose_catalog, model_ranking
 from trusted_router.catalog import (
     ADVISOR_MODEL_ID,
     AUTO_MODEL_ID,
@@ -221,6 +223,49 @@ def test_choose_catalog_uses_first_party_task_time_per_provider(
     unranked = build_choose_catalog_payload(catalog_models=[model], measured={"models": [measured]})
     assert unranked["models"][0]["quality"] is None
     assert unranked["models"][0]["endpoints"] == row["endpoints"]
+
+
+def test_task_time_requires_fresh_workload_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = datetime(2026, 12, 11, tzinfo=UTC)
+    route = {"model": "a/b", "provider": "host", "ttft_samples": 100, "ttft_ms": 100}
+    evidence = model_ranking.validate_evidence({
+        "version": 1, "window": "7d", "generated_at": now.isoformat(),
+        "routes": [
+            dict(route, input_bucket=0, throughput_samples=70, tps_milli=50_000),
+            dict(route, input_bucket=1, throughput_samples=30, tps_milli=200_000),
+            dict(route, input_bucket=2, throughput_samples=0, tps_milli=None),
+        ],
+    })
+    monkeypatch.setattr(choose_catalog, "_load_route_evidence", lambda: evidence)
+    assert choose_catalog._prepaid_task_rates(now) == {("a/b", "host"): 50.0}
+    assert not choose_catalog._prepaid_task_rates(now - timedelta(seconds=1))
+    assert not choose_catalog._prepaid_task_rates(now + model_ranking.MAX_AGE)
+
+
+def test_task_time_fallback_is_exact_prepaid_only_and_preserves_benchmarks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = MODELS["openai/gpt-5.5"]
+    monkeypatch.setitem(TIER_MODEL_ORDERS, PROFESSIONAL_MODEL_ID, (model.id,))
+    drop_routes(monkeypatch, model.id)
+    for provider in ("gmi", "together", "openai"):
+        serve_on_fixture_route(monkeypatch, model.id, provider, author="openai")
+    serve_on_fixture_route(monkeypatch, model.id, "gmi", author="openai", usage_type="BYOK")
+    payload = build_choose_catalog_payload(
+        catalog_models=[model],
+        measured={"models": [{
+            "model": model.id, "provider": "together",
+            "p50_tokens_per_second": 100, "throughput_sample_count": 3,
+        }]},
+        prepaid_rates={(model.id, "gmi"): 50, (model.id, "together"): 200, ("other", "openai"): 500},
+    )
+    metrics = {(e["provider"], e["usage_type"]): e["performance"]
+               for e in payload["models"][0]["endpoints"]}
+    assert metrics[("gmi", "Credits")]["estimated_ttlt_ms"] == 20_000
+    assert metrics[("gmi", "Credits")]["ttlt_source"] == "prepaid_7d"
+    assert metrics[("together", "Credits")]["estimated_ttlt_ms"] == 10_000
+    assert metrics[("gmi", "BYOK")] is None
+    assert metrics[("openai", "Credits")] is None
 
 
 @pytest.mark.parametrize("speed,count", [(0, 3), (None, 5), (-1, 4), (120, 1), (float("nan"), 3)])

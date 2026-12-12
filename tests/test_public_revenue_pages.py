@@ -460,8 +460,8 @@ def test_choose_app_static_asset_is_served(client: TestClient) -> None:
     assert "Choose with route-level facts." in response.text
     assert "Upstream privacy floor" in response.text
     assert 'id="providerCount"' in response.text
-    assert "/static/choose-app.css?v=3" in response.text
-    assert "/static/choose-app.js?v=9" in response.text
+    assert "/static/choose-app.css?v=4" in response.text
+    assert "/static/choose-app.js?v=10" in response.text
     assert "fonts.googleapis.com" not in response.text
     # Privacy floor defaults to Open (any provider), not ZDR.
     assert '<option value="0" selected>' in response.text
