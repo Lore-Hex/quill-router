@@ -150,7 +150,7 @@ const link=(href,text,extra={})=>({tagName:'A',href,textContent:text,dataset:{},
 test('links to trustedrouter.com carry the visitor and market and log the click',()=>{
  const s=setup();
  const id=JSON.parse(s.requests[0].body).visitor_id;
- const el=link('https://trustedrouter.com/console/api-keys?utm_source=nytokenexchange.com','Get your API key');
+ const el=link('https://trustedrouter.com/console/api-keys?utm_source=nytokenexchange.com','Get your API key',{dataset:{cta:'api_key'}});
  click(s,el);
  const url=new URL(el.href);
  assert.equal(url.searchParams.get('tx_vid'),id);
@@ -167,13 +167,14 @@ test('calendar and email clicks are leads; other hosts and the site itself are n
  let payload=JSON.parse(s.requests.at(-1).body);
  assert.deepEqual([payload.event,payload.cta],['nyte.cta_clicked','book_pilot_call']);
  assert.ok(!calendar.href.includes('tx_vid'));
- const mail=link('mailto:enterprise@trustedrouter.com','Email us');
+ const mail=link('mailto:enterprise@trustedrouter.com','Email us',{dataset:{cta:'footer_email'}});
  click(s,mail);
  payload=JSON.parse(s.requests.at(-1).body);
- assert.deepEqual([payload.event,payload.cta],['nyte.cta_clicked','contact_email']);
+ assert.deepEqual([payload.event,payload.cta],['nyte.cta_clicked','footer_email']);
  assert.ok(!s.requests.at(-1).body.includes('enterprise@'));
  const count=s.requests.length;
  click(s,link('https://example.com/','Elsewhere'));
+ click(s,link('https://trustedrouter.com/','Get your API key'));
  click(s,link('https://nytokenexchange.com/buy','Reserve'));
  click(s,{tagName:'BUTTON',textContent:'Menu',dataset:{},closest:()=>null});
  assert.equal(s.requests.length,count);

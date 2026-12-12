@@ -78,10 +78,9 @@
       })).catch(() => {});
     } catch { /* Analytics never blocks the page or brochure download. */ }
   }
-  /* Clicks. A button's name comes from data-cta or its label; links out to trustedrouter.com,
-     GitHub, the sales calendar and sister markets log where they went, and the visitor ID
-     rides on links to trustedrouter.com and sister markets so the journeys join up. */
-  const CTA_TEXT = {'Download for Apple silicon':'download_apple_silicon', 'Download for Intel Mac':'download_intel_mac', 'Start building':'api_quick_start', 'Get the buyer deck':'buyer_deck', 'Get the provider deck':'provider_deck', 'Get your API key':'api_key', 'Read documentation':'documentation', 'Apply as a provider':'apply_provider', 'Apply as an inference provider':'apply_provider', 'List spare capacity':'spare_capacity', 'Get the open-source stack':'open_source_stack', 'Operator guide':'operator_guide', 'Explore the index':'index'};
+  /* Clicks. Every link and button is named with data-cta (docs/analytics/nyte-site.md);
+     an unnamed one is not recorded. The visitor ID rides on links to trustedrouter.com and
+     sister markets so the journeys join up. */
   const sisterHosts = () => {
     const hosts = new Set();
     if (typeof document.querySelectorAll !== 'function') return hosts;
@@ -95,15 +94,14 @@
     if (e.type === 'auxclick' && e.button !== 1) return;
     const el = e.target && e.target.closest ? e.target.closest('a,button') : null;
     if (!el) return;
-    const cta = (el.dataset && el.dataset.cta) || CTA_TEXT[(el.textContent || '').trim()];
+    const cta = el.dataset && el.dataset.cta;
     const position = el.closest('header') ? 'header' : el.closest('.close-photo,.cw-download,.closing,.closing-copy') ? 'close' : el.closest('[class^="hero"],.hero') ? 'hero' : 'section';
     if (el.tagName !== 'A') { if (cta) track('nyte.cta_clicked', {cta, position}); return; }
     let url;
     try { url = new URL(el.href, location.href); } catch { return; }
-    if (url.protocol === 'mailto:') { track('nyte.cta_clicked', {cta:cta || 'contact_email', position}); return; }
-    if (cta) track('nyte.cta_clicked', {cta, position});
     // One click is one event: the cta name already says where the link goes.
-    // Links to TrustedRouter and sister exchanges carry the visitor along.
+    if (cta) track('nyte.cta_clicked', {cta, position});
+    if (url.protocol === 'mailto:') return;
     const host = url.hostname.toLowerCase();
     if (host === location.hostname) return;
     if (host !== 'trustedrouter.com' && !sisterHosts().has(host)) return;
