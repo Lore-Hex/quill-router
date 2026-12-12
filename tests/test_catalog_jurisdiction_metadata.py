@@ -260,6 +260,14 @@ def test_zro_namespace_does_not_infer_weights_origin_from_serving_region(native)
     assert model_origin_for_model_id(f"zro-unknown/{native}") is None
 
 
+def test_hermes_prefixes_share_the_same_creator() -> None:
+    origin = model_origin_for_model_id("nousresearch/hermes-3-llama-3.1-8b")
+    assert origin is not None
+    assert origin is model_origin_for_model_id("NousResearch/Hermes-4-405B")
+    assert origin.lab_name == "Nous Research"
+    assert origin.country == PROVIDER_JURISDICTION_US
+
+
 def test_chinese_origin_weights_can_be_served_by_a_non_chinese_operator() -> None:
     # The two tables answer different questions, and this is the case that
     # proves it: GLM weights are Chinese, the routed Z.ai API operator is not.
