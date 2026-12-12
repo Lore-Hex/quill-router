@@ -667,10 +667,50 @@ test("model picker ranks measured models without inventing tiers", async ({ page
   const top = page.locator(".model-card.top");
   await expect(top).toContainText("Ends first");
   await expect(top.locator(".tier-label")).toHaveText("Unranked");
+  await expect(page.locator("#triangle [data-model-id]")).toHaveCount(0);
+  await page.locator("#unrankedSummary").click();
+  const rows = page.locator("#unrankedRows tr");
+  await expect(rows).toHaveCount(2);
+  await expect(rows.first()).toContainText("Ends first");
+  await expect(rows.first()).toContainText("~6.0 s");
   await page.getByRole("button", { name: /First token/ }).click();
   await expect(top).toContainText("Starts first");
+  await expect(rows.first()).toContainText("Starts first");
+  await expect(rows.first()).toContainText("100 ms");
   await page.getByRole("button", { name: /Frontier only/ }).click();
   await expect(page.locator(".model-card")).toHaveCount(0);
+  await expect(page.locator("#unrankedComparison")).toBeHidden();
+  await expect(rows).toHaveCount(0);
+});
+
+test("model picker spreads real tiers across the triangle and keeps unknown tiers separate", async ({ page }) => {
+  await page.route("**/choose/catalog.json", async (route) => {
+    const payload = await (await route.fetch()).json();
+    const base = payload.models[0];
+    payload.models = ["efficient", "professional", "advanced", "frontier", "other"].map((id, i) => ({
+      ...base, id, name: id, quality: i === 4 ? null : { tier: id, score: i + 1 },
+      endpoints: [{
+        ...base.endpoints[0], zero_data_retention: i !== 4,
+        performance: { p50_ttft_ms: 280, estimated_ttlt_ms: 5000 },
+      }],
+    }));
+    await route.fulfill({ json: payload });
+  });
+  await page.goto("/static/choose-app.html");
+  const dots = page.locator("#triangle [data-model-id]");
+  await expect(dots).toHaveCount(4);
+  const heights = await dots.evaluateAll((nodes) => Object.fromEntries(nodes.map((el) =>
+    [el.dataset.modelId, el.transform.baseVal.getItem(0).matrix.f])));
+  expect(heights.frontier).toBeLessThan(heights.advanced);
+  expect(heights.advanced).toBeLessThan(heights.professional);
+  expect(heights.professional).toBeLessThan(heights.efficient);
+  expect(heights.efficient - heights.frontier).toBeGreaterThan(400);
+  await expect(page.locator(".model-caption")).toHaveCount(4);
+  await page.locator("#unrankedSummary").click();
+  await expect(page.locator("#unrankedRows tr")).toHaveText([/other/]);
+  await page.locator("#privacy").selectOption("2");
+  await expect(page.locator("#unrankedComparison")).toBeHidden();
+  await expect(dots).toHaveCount(4);
 });
 
 test("model picker plots full-answer time without collapsing unknowns into low cost", async ({ page }) => {

@@ -7,8 +7,8 @@
   <meta name="description" content="Compare TrustedRouter model tiers, live pricing, provider privacy, context, first-token latency, and full-answer time.">
   <meta name="robots" content="noindex,follow">
   <link rel="canonical" href="https://trustedrouter.com/choose">
-  <link rel="stylesheet" href="/static/choose-app.css?v=5">
-  <script src="/static/choose-app.js?v=11" defer></script>
+  <link rel="stylesheet" href="/static/choose-app.css?v=6">
+  <script src="/static/choose-app.js?v=12" defer></script>
 </head>
 <body>
   <div class="app-shell">
@@ -50,6 +50,15 @@
           <p class="sr-only" id="triangleHelp">Use Arrow Up for intelligence, Arrow Left for low cost, Arrow Right for speed, or Arrow Down to rebalance.</p>
           <div class="tooltip" id="tooltip" role="tooltip"></div>
           <div class="timing-list" id="timingList" aria-label="Time comparison for top matches"></div>
+          <details class="unranked-comparison" id="unrankedComparison" hidden>
+            <summary id="unrankedSummary"></summary>
+            <div class="unranked-scroll">
+              <table>
+                <thead><tr><th>Model</th><th>Price / M out</th><th id="unrankedMetric">TTLT</th></tr></thead>
+                <tbody id="unrankedRows"></tbody>
+              </table>
+            </div>
+          </details>
         </section>
 
         <aside class="controls" aria-label="Model requirements">

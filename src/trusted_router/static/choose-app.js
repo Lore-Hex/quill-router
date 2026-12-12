@@ -275,16 +275,6 @@
     };
   }
 
-  function metricWeights(scores) {
-    const total = scores.quality + scores.cost + scores.speed;
-    if (total <= 0) return { quality: 1 / 3, cost: 1 / 3, speed: 1 / 3 };
-    return {
-      quality: scores.quality / total,
-      cost: scores.cost / total,
-      speed: scores.speed / total,
-    };
-  }
-
   function pointWeights(x, y) {
     const a = VERTICES.quality;
     const b = VERTICES.cost;
@@ -361,21 +351,69 @@
   }
 
   function chartPoint(scores, positions) {
-    const origin = barycentricPoint(metricWeights(scores));
-    // Unranked points share the baseline. Stack locally without pushing a
-    // dense cluster off the triangle or into a much higher tier.
-    for (let row = 0; row <= 5; row += 1) {
-      const y = origin.y - row * 25;
-      const halfWidth = (y - VERTICES.quality.y) * (VERTICES.speed.x - VERTICES.quality.x)
-        / (VERTICES.cost.y - VERTICES.quality.y);
-      if (halfWidth < 0) break;
-      for (const dx of [0, -25, 25]) {
-        const x = origin.x + dx;
-        if (Math.abs(x - VERTICES.quality.x) > halfWidth) continue;
-        if (positions.every((p) => (x - p.x) ** 2 + (y - p.y) ** 2 >= 24 ** 2)) return { x, y };
+    // The four published tiers occupy the four horizontal grid lines.
+    // Reserve headroom at the tip; price and speed only affect horizontal position.
+    const quality = scores.quality * 0.8;
+    const speed = (1 - quality) * scores.speed / (scores.cost + scores.speed);
+    const { x, y } = barycentricPoint({ quality, cost: 1 - quality - speed, speed });
+    const halfWidth = (1 - quality) * (VERTICES.speed.x - VERTICES.quality.x) - 14;
+    const center = VERTICES.quality.x;
+    const start = Math.max(center - halfWidth, Math.min(center + halfWidth, x));
+    // Resolve close matches along the same tier, never into a higher tier.
+    for (let offset = 0; offset <= 2 * halfWidth; offset += 36) {
+      for (const candidate of [start - offset, start + offset]) {
+        if (Math.abs(candidate - center) > halfWidth) continue;
+        if (positions.every((p) => Math.abs(p.y - y) > 1 || Math.abs(candidate - p.x) >= 35)) {
+          return { x: candidate, y };
+        }
       }
     }
-    return origin;
+    return { x: start, y };
+  }
+
+  function labelPoints(positions, handle) {
+    const occupied = [{ ...handle, w: 68, h: 90 }, ...positions.map(({ x, y }) => ({ x, y, w: 52, h: 52 }))];
+    // Try each side of a marker. Leave dense labels to the tooltip.
+    const boxes = positions.map(({ caption }) => caption.getBBox());
+    for (const [index, { x, y, caption }] of positions.entries()) {
+      const box = boxes[index];
+      const w = box.width + 16;
+      const h = box.height + 10;
+      const spot = [
+        [x, y - 26 - h / 2], [x, y + 26 + h / 2],
+        [x - 26 - w / 2, y], [x + 26 + w / 2, y],
+      ].find(([cx, cy]) => cx - w / 2 >= 4 && cx + w / 2 <= 996
+        && occupied.every((p) => Math.abs(p.x - cx) >= (p.w + w) / 2 || Math.abs(p.y - cy) >= (p.h + h) / 2));
+      if (!spot) {
+        caption.remove();
+        continue;
+      }
+      occupied.push({ x: spot[0], y: spot[1], w, h });
+      caption.setAttribute("x", spot[0] - x);
+      caption.setAttribute("y", spot[1] - y - box.y - box.height / 2);
+    }
+  }
+
+  function renderUnranked(models, metric) {
+    dom.unrankedComparison.hidden = !models.length;
+    dom.unrankedSummary.textContent = `Price and speed · ${models.length} unranked model${models.length === 1 ? "" : "s"}`;
+    dom.unrankedMetric.textContent = metric === "TTLT" ? "Est. TTLT · 1K" : "TTFT";
+    dom.unrankedRows.replaceChildren();
+    if (!dom.unrankedComparison.open) return;
+    const rows = document.createDocumentFragment();
+    for (const facts of models) {
+      const { model, cheapest, fastest } = facts;
+      const row = htmlElement("tr");
+      const name = htmlElement("td", "", model.name);
+      name.title = model.id;
+      const price = htmlElement("td", "", formatDollars(cheapest.completion_price_microdollars_per_million_tokens));
+      price.title = cheapest.provider_name;
+      const time = htmlElement("td", "", timeLabel(fastest.ms));
+      time.title = speedText(facts);
+      row.append(name, price, time);
+      rows.appendChild(row);
+    }
+    dom.unrankedRows.appendChild(rows);
   }
 
   function drawChart(ranked) {
@@ -388,16 +426,20 @@
     dom.speedLabel.textContent = dom.speedAxis.textContent;
     dom.triangle.setAttribute("aria-label", `Intelligence by model tier, low cost and speed by ${full ? "estimated time to last token for 1,000 tokens" : "median time to first token"}`);
     const timed = ranked.filter((facts) => facts.fastest);
+    const plotted = timed.filter((facts) => facts.model.quality.score > 0);
+    renderUnranked(timed.filter((facts) => !facts.model.quality.score), metric);
     dom.chartTitle.textContent = full ? "Time to last token · 1K tokens" : "Time to first token";
-    dom.chartSummary.textContent = `${timed.length} plotted · ${ranked.length - timed.length} without ${metric}`;
+    const counts = [`${plotted.length} plotted`];
+    if (timed.length > plotted.length) counts.push(`${timed.length - plotted.length} unranked`);
+    counts.push(`${ranked.length - timed.length} without ${metric}`);
+    dom.chartSummary.textContent = counts.join(" · ");
     const preferencePoint = barycentricPoint(state.preference);
     // Missing timings have no speed coordinate. Never put them at Low Cost.
     const positions = [];
-    for (const facts of timed) {
+    for (const facts of plotted) {
       const point = chartPoint(facts.scores, positions);
       const top = facts === ranked[0];
       const selected = facts.model.id === state.selected;
-      positions.push(point);
       const detail = `${facts.model.name}, ${facts.model.quality.tier}, ${speedText(facts)}`;
       const group = svgElement("g", {
         transform: `translate(${point.x},${point.y})`,
@@ -424,6 +466,10 @@
         "stroke-width": top ? 3 : 1.5,
         filter: top ? "url(#pointGlow)" : "",
       }));
+      const caption = svgElement("text", { class: "model-caption", "aria-hidden": "true" });
+      caption.textContent = facts.model.name.replace(/^[^:]+: /, "");
+      group.appendChild(caption);
+      positions.push({ ...point, caption });
       dom.pointsLayer.prepend(group);
       if (top) {
         dom.linksLayer.appendChild(svgElement("line", {
@@ -432,6 +478,7 @@
         }));
       }
     }
+    labelPoints(positions, preferencePoint);
     const handle = svgElement("g", { transform: `translate(${preferencePoint.x},${preferencePoint.y})` });
     handle.appendChild(svgElement("circle", { r: 22, fill: "#f4c95d", "fill-opacity": 0.12 }));
     handle.appendChild(svgElement("circle", { r: 12, fill: "#070b12", stroke: "#f4c95d", "stroke-width": 3 }));
@@ -580,6 +627,10 @@
     dom.routeRecommendation.appendChild(actions);
   }
 
+  function timeLabel(ms) {
+    return state.metric === "ttlt" ? `~${(ms / 1000).toFixed(1)} s` : `${ms} ms`;
+  }
+
   function renderTimings(matches) {
     dom.timingList.replaceChildren();
     const full = state.metric === "ttlt";
@@ -599,7 +650,7 @@
         const bar = htmlElement("span", "timing-bar");
         bar.style.width = `${100 * ms / longest}%`;
         track.appendChild(bar);
-        time.textContent = full ? `~${(ms / 1000).toFixed(1)} s` : `${ms} ms`;
+        time.textContent = timeLabel(ms);
         row.title = speedText(facts);
         if (full && endpoint.performance.ttlt_source === "prepaid_7d") row.title += " · 7-day credit routes";
       }
@@ -782,8 +833,11 @@
       if (modelNode) {
         state.selected = modelNode.dataset.modelId;
         render();
+        const facts = modelFacts(state.catalog.models.find((model) => model.id === state.selected));
+        if (facts) renderTooltip(facts, event.clientX, event.clientY);
         return;
       }
+      hideTooltip();
       state.dragging = true;
       dom.triangle.setPointerCapture?.(event.pointerId);
       updatePreferenceFromPointer(event);
@@ -869,6 +923,7 @@
     for (const id of [
       "triangle", "tooltip", "privacy", "privacyNote", "problem", "examples", "guess", "rationale",
       "chartTitle", "chartSummary", "speedLabel", "timingList",
+      "unrankedComparison", "unrankedSummary", "unrankedRows", "unrankedMetric",
       "qualitySegments", "metricSegments", "speedSegments", "qualityWeight", "costWeight", "speedWeight", "loadState",
       "loadText", "resultsTitle", "modelResults", "routeRecommendation", "liveCount",
       "providerCount", "evaluatedCount",
@@ -881,6 +936,8 @@
     if (window.self !== window.top) document.documentElement.classList.add("embedded");
     drawScaffold();
     wireChart();
+    dom.unrankedComparison.addEventListener("toggle", render);
+    window.matchMedia("(max-width: 620px)").addEventListener("change", render);
     renderExamples();
     buildSegments(dom.qualitySegments, QUALITY_LEVELS, "quality");
     buildSegments(dom.metricSegments, METRICS, "metric");

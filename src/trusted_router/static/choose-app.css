@@ -297,6 +297,62 @@ footer p {
   text-align: right;
 }
 
+.model-caption {
+  fill: var(--text);
+  font-size: 21px;
+  font-weight: 600;
+  paint-order: stroke;
+  pointer-events: none;
+  stroke: var(--surface);
+  stroke-width: 5px;
+  text-anchor: middle;
+}
+
+.unranked-comparison {
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  margin-top: 12px;
+}
+
+.unranked-comparison summary {
+  cursor: pointer;
+  padding: 12px 4px 2px;
+}
+
+.unranked-scroll {
+  margin-top: 8px;
+  max-height: 264px;
+  overflow: auto;
+}
+
+.unranked-scroll table {
+  border-spacing: 0;
+  font-variant-numeric: tabular-nums;
+  width: 100%;
+}
+
+.unranked-scroll :is(th, td) {
+  border-bottom: 1px solid var(--border);
+  padding: 7px 4px;
+  text-align: right;
+}
+
+.unranked-scroll th {
+  background: var(--surface);
+  color: var(--muted);
+  position: sticky;
+  top: 0;
+}
+
+.unranked-scroll :is(th, td):first-child {
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
+.unranked-scroll td:not(:first-child) {
+  white-space: nowrap;
+}
+
 .tooltip {
   background: #09111d;
   border: 1px solid var(--border-strong);
@@ -846,6 +902,10 @@ footer a {
 
   .triangle > text {
     font-size: 36px;
+  }
+
+  .model-caption {
+    font-size: 31px;
   }
 
   .segments {
