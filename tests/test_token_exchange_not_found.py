@@ -178,21 +178,21 @@ def test_before_any_good_read_a_plain_page_is_served() -> None:
     assert asyncio.run(page.body()) == PAGE
 
 
-def _public_client(reads: Reads) -> TestClient:
+def _public_client(reads: Reads, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    monkeypatch.setattr(nf, "read_published", reads)
     app = create_app(
         Settings(environment="test", storage_backend="memory", service_surface="public"),
         init_observability=False,
     )
-    app.state.token_exchange_not_found._read = reads
     return TestClient(app)
 
 
 @pytest.mark.parametrize("host", ["nytokenexchange.com", "trustedrouter.com"])
 def test_the_public_service_serves_it_on_the_new_york_host_uncached_and_cookie_free(
-    host: str,
+    host: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The load balancer fetches it for a New York URL, with that host.
-    with _public_client(Reads(PAGE)) as client:
+    with _public_client(Reads(PAGE), monkeypatch) as client:
         response = client.get(nf.PATH, headers={"Host": host}, follow_redirects=False)
         head = client.head(nf.PATH, headers={"Host": host}, follow_redirects=False)
     assert response.status_code == 200
@@ -210,11 +210,12 @@ def test_only_the_public_service_has_it() -> None:
         Settings(environment="test", storage_backend="memory", service_surface="control"),
         init_observability=False,
     )
-    assert not hasattr(app.state, "token_exchange_not_found")
     assert nf.PATH not in {getattr(route, "path", None) for route in app.routes}
 
 
-def test_it_is_neither_converted_to_markdown_nor_counted_as_a_page_view() -> None:
+def test_it_is_neither_converted_to_markdown_nor_counted_as_a_page_view(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from starlette.responses import Response
 
     from trusted_router.markdown_negotiation import RELAYED_PAGE_PATHS, is_public_page_path
@@ -223,8 +224,10 @@ def test_it_is_neither_converted_to_markdown_nor_counted_as_a_page_view() -> Non
     assert nf.PATH in RELAYED_PAGE_PATHS
     assert not is_public_page_path(nf.PATH)
     assert not _is_public_html_response(nf.PATH, Response(media_type="text/html"))
-    with _public_client(Reads(PAGE)) as client:
-        response = client.get(nf.PATH, headers={"Host": "nytokenexchange.com", "Accept": "text/markdown"})
+    with _public_client(Reads(PAGE), monkeypatch) as client:
+        response = client.get(
+            nf.PATH, headers={"Host": "nytokenexchange.com", "Accept": "text/markdown"}
+        )
     assert response.status_code == 200
     assert response.content == PAGE
     assert response.headers["content-type"].startswith("text/html")

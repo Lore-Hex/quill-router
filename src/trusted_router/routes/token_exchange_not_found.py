@@ -59,7 +59,9 @@ Reader = Callable[[httpx.AsyncClient], Awaitable[bytes]]
 
 async def read_published(client: httpx.AsyncClient) -> bytes:
     """The published page, read with this service's own identity."""
-    token_response = await client.get(METADATA_CREDENTIAL_URL, headers={"Metadata-Flavor": "Google"})
+    token_response = await client.get(
+        METADATA_CREDENTIAL_URL, headers={"Metadata-Flavor": "Google"}
+    )
     token_response.raise_for_status()
     token = token_response.json()["access_token"]
     response = await client.get(OBJECT_URL, headers={"Authorization": f"Bearer {token}"})
@@ -74,9 +76,9 @@ class NewYorkNotFound:
     """The page, kept for FRESH_SECONDS, one read at a time."""
 
     def __init__(
-        self, read: Reader = read_published, clock: Callable[[], float] = time.monotonic
+        self, read: Reader | None = None, clock: Callable[[], float] = time.monotonic
     ) -> None:
-        self._read = read
+        self._read = read  # None: read_published, looked up when it reads
         self._clock = clock
         self._body: bytes | None = None
         self._next_read = float("-inf")
@@ -92,7 +94,7 @@ class NewYorkNotFound:
                 try:
                     async with asyncio.timeout(TIMEOUT_SECONDS):
                         async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS) as client:
-                            self._body = await self._read(client)
+                            self._body = await (self._read or read_published)(client)
                     self._next_read = self._clock() + FRESH_SECONDS
                 except (TimeoutError, httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
                     logger.warning(
@@ -107,9 +109,9 @@ class NewYorkNotFound:
 def register(app: FastAPI, page: NewYorkNotFound | None = None) -> NewYorkNotFound:
     page = page or NewYorkNotFound()
 
-    @app.api_route(
-        PATH, methods=["GET", "HEAD"], response_class=HTMLResponse, include_in_schema=False
-    )
+    # Not declared as an HTML page of this site (response_class): it is
+    # another site's page, kept out of this site's page analytics.
+    @app.api_route(PATH, methods=["GET", "HEAD"], include_in_schema=False)
     async def new_york_not_found() -> HTMLResponse:
         return HTMLResponse(content=await page.body(), headers=HEADERS)
 
