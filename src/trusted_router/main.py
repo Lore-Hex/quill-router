@@ -557,29 +557,30 @@ def create_app(
 
             _asyncio.create_task(loop())  # noqa: RUF006 - lifetime is the process
 
-    # Budget alerts for async-v1 settles once booked (services/budget_followups):
-    # the settle path notes them in memory, and this pass checks each key once
-    # a settle's charge is booked. Only where budget emails are sent.
+    # Milestones and budget alerts for async-v1 settles once booked
+    # (services/settle_followups): the settle path notes them in memory, and
+    # this pass claims and checks once a settle's charge is booked. Only
+    # where budget emails are sent, which production's async settles reach.
     if surface in {"combined", "control"} and settings.ses_enabled:
 
         @app.on_event("startup")
-        async def _start_budget_follow_ups() -> None:
+        async def _start_settle_follow_ups() -> None:
             import asyncio as _asyncio
             import logging as _logging
 
-            from trusted_router.services.budget_followups import (
-                BUDGET_FOLLOW_UPS,
+            from trusted_router.services.settle_followups import (
                 PASS_INTERVAL_SECONDS,
+                SETTLE_FOLLOW_UPS,
             )
 
-            BUDGET_FOLLOW_UPS.enable()
+            SETTLE_FOLLOW_UPS.enable()
 
             async def loop() -> None:
                 while True:
                     try:
-                        await _asyncio.to_thread(BUDGET_FOLLOW_UPS.run_pass, settings)
+                        await _asyncio.to_thread(SETTLE_FOLLOW_UPS.run_pass, settings)
                     except Exception:
-                        _logging.getLogger(__name__).exception("budget alert follow-up pass failed")
+                        _logging.getLogger(__name__).exception("settle follow-up pass failed")
                     await _asyncio.sleep(PASS_INTERVAL_SECONDS)
 
             _asyncio.create_task(loop())  # noqa: RUF006 - lifetime is the process

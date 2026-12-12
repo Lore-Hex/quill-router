@@ -10,7 +10,6 @@ from urllib.parse import quote
 
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse
-from starlette.background import BackgroundTask
 
 from trusted_router import async_settle_timing as timing
 from trusted_router import billing_snapshot as billing
@@ -243,33 +242,35 @@ def note_refill(result: JSONResponse) -> None:
 def note_followups(result: JSONResponse, seen: dict[str, Any]) -> None:
     """The rest of what today's settle does once it is booked
     (routes/internal/gateway._schedule_successful_settle_followups), for a
-    settle answered accepted or settled: its acquisition milestones, claimed
-    after the answer is sent, since they record a successful call, not its
-    charge; and its key's budget alert, for services/budget_followups, which
-    checks it once the charge is booked (no read and no write here, nothing
-    where no email is sent). `seen` is what _handle verified: the ticket's
+    settle answered accepted or settled with a charge: services/settle_followups
+    claims its acquisition milestones, while this process's gate says they
+    are due, and checks its key's budgets, each once the charge is booked. No
+    read and no write here, nothing where no email is sent, and a failure is
+    logged, never the answer's. `seen` is what _handle verified: the ticket's
     claims and the parsed body, which name the key and the provider."""
-    if not isinstance(result, SettlementResponse) or result.row.intent_kind != "settle":
-        return
-    status = result.view["settlement_status"]
-    claims, value = seen.get("claims"), seen.get("value")
-    if status not in ("pending", "settled") or claims is None or value is None:
-        return
-    row = result.row
-    workspace_id = row.workspace_id or claims.workspace_id
-    if result.background is None:
-        from trusted_router.acquisition import record_successful_api_call_safely
+    try:
+        if not isinstance(result, SettlementResponse) or result.row.intent_kind != "settle":
+            return
+        status = result.view["settlement_status"]
+        claims, value = seen.get("claims"), seen.get("value")
+        if claims is None or value is None:
+            return
+        if status != "pending" and not (status == "settled" and int(result.view["cost_microdollars"] or 0) > 0):
+            return
+        from trusted_router.acquisition import usage_check_due
+        from trusted_router.services.settle_followups import SETTLE_FOLLOW_UPS
 
-        provider = next(
-            (c.provider for c in value.snapshot.candidates if c.endpoint_id == row.selected_endpoint_id), "",
-        )
-        result.background = BackgroundTask(
-            record_successful_api_call_safely, workspace_id, model=row.model_id or "", provider=provider,
-        )
-    if status == "pending" or int(result.view["cost_microdollars"] or 0) > 0:
-        from trusted_router.services.budget_followups import BUDGET_FOLLOW_UPS
-
-        BUDGET_FOLLOW_UPS.note(claims.key_id, workspace_id, row.authorization_id)
+        row = result.row
+        workspace_id = row.workspace_id or claims.workspace_id
+        milestone = None
+        if usage_check_due(workspace_id):
+            provider = next(
+                (c.provider for c in value.snapshot.candidates if c.endpoint_id == row.selected_endpoint_id), "",
+            )
+            milestone = (row.model_id or "", provider)
+        SETTLE_FOLLOW_UPS.note(claims.key_id, workspace_id, row.authorization_id, milestone=milestone)
+    except Exception as exc:  # noqa: BLE001 - best effort; the settle's answer stands
+        logger.warning("async settle follow-up note failed error=%s", type(exc).__name__)
 
 
 def duplicate(outbox: SpannerSettleOutbox, row: SettleOutboxRow) -> JSONResponse | None:
@@ -550,10 +551,11 @@ def handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Settings
             seen: dict[str, Any] = {}
             result = _handle(raw, kind=kind, runtime=runtime, settings=settings,
                              started=started, synchronous=synchronous, seen=seen)
-            if time.monotonic() >= started + 2:
-                raise unavailable("deadline_exceeded")
             note_refill(result)
             note_followups(result, seen)
+            # After the notes, so their time counts against the answer's.
+            if time.monotonic() >= started + 2:
+                raise unavailable("deadline_exceeded")
             return result
         except transient_store_error_types() as exc:
             raise unavailable("transient_store_error") from exc

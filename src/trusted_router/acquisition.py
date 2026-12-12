@@ -455,11 +455,20 @@ def record_successful_api_call(
     return record
 
 
+def usage_check_due(workspace_id: str) -> bool:
+    """Whether this process would claim the workspace's usage milestones
+    now: a read of the in-memory gate, which it leaves as it is."""
+    with _usage_check_lock:
+        check_after = _usage_check_after.get(workspace_id)
+        return check_after is None or check_after <= time.monotonic()
+
+
 def record_successful_api_call_safely(
     workspace_id: str,
     *,
     model: str,
     provider: str,
+    occurred_at: str | None = None,
 ) -> None:
     if not _usage_check_due(workspace_id):
         return
@@ -468,6 +477,7 @@ def record_successful_api_call_safely(
             workspace_id,
             model=model,
             provider=provider,
+            occurred_at=occurred_at,
         )
     except Exception as exc:  # noqa: BLE001 - analytics must never affect inference.
         log.warning(
