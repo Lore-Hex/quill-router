@@ -16,7 +16,7 @@ class CoworkTests(unittest.TestCase):
             self.assertEqual(page, (root / "trusted-cowork.html").read_text())
             self.assertIn('rel="canonical" href="https://nytex.com/trusted-cowork"', page)
             release = "https://github.com/Lore-Hex/confidential-cowork-desktop/releases/download/"
-            version = "0.5.0-alpha.3"
+            version = "0.5.0-alpha.4"
             self.assertEqual(page.count(release), 4)
             for arch in ("arm64", "x64"):
                 url = f"{release}v{version}/Trusted-Cowork-{version}-mac-{arch}.dmg"
@@ -24,7 +24,11 @@ class CoworkTests(unittest.TestCase):
             self.assertNotIn("v0.4.0-alpha.5/", page)
             self.assertNotIn("v0.4.0-alpha.3", page)
             self.assertNotIn("v0.4.0-alpha.2/", page)
-            for text in ("nyte/confidential", "fails closed", "Data collection", "deny", "asks before exposing any data to tool use"):
+            self.assertNotIn("nyte/confidential", page)
+            self.assertNotIn("v0.5.0-alpha.3/", page)
+            self.assertIn("NYTE TrustedRouter", page)
+            self.assertIn("It tries Tinfoil first.", page)
+            for text in ("nyte/trusted", "fails closed", "Data collection", "deny", "asks before exposing any data to tool use"):
                 self.assertIn(text, page)
             self.assertNotIn("nyte/auto", page)
             self.assertTrue((root / "assets/nyte-v2/cowork.css").is_file())
@@ -37,7 +41,7 @@ class CoworkTests(unittest.TestCase):
             self.assertNotIn("Operated by Lore Hex", page)
             self.assertNotIn("Illustrative session.", page)
             self.assertIn('class="cw-screenshot"', page)
-            self.assertTrue((root / "assets/nyte-v2/photos/cowork-app.png").is_file())
+            self.assertTrue((root / "assets/nyte-v2/photos/cowork-trusted-picker.png").is_file())
             self.assertRegex(page, r'/assets/nyte-v2/cowork(-v3)?\.css\?v=[0-9a-f]{12}')
             self.assertEqual(page.count('href="https://github.com/Lore-Hex/confidential-cowork-desktop"'), 1)
 
