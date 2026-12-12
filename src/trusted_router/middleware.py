@@ -47,7 +47,7 @@ from trusted_router.domains import (
     request_hostname,
 )
 from trusted_router.errors import error_response
-from trusted_router.markdown_negotiation import MarkdownNegotiationMiddleware
+from trusted_router.markdown_negotiation import RELAYED_PAGE_PATHS, MarkdownNegotiationMiddleware
 from trusted_router.request_body_limit import (
     RequestBodyLimitMiddleware,
     UnreadRequestBodyCloseMiddleware,
@@ -153,6 +153,8 @@ COOKIE_FREE_PUBLIC_ANALYTICS_PATHS = frozenset(
         "/status",
         "/status.json",
         "/status/history",
+        # Pages relayed for another site's host: never a cookie.
+        *RELAYED_PAGE_PATHS,
     }
 )
 CAMPAIGN_LANDING_PATHS = {
@@ -839,7 +841,7 @@ def _is_public_html_response(path: str, response: Response) -> bool:
         "/ready",
         "/openapi",
     )
-    if path.startswith(excluded) or path.endswith("_oauth_callback"):
+    if path.startswith(excluded) or path.endswith("_oauth_callback") or path in RELAYED_PAGE_PATHS:
         return False
     return "text/html" in response.headers.get("content-type", "").lower()
 
