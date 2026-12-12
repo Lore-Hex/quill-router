@@ -30,6 +30,9 @@ from trusted_router.token_auction.service import (
     reset_auction_service_for_tests,
 )
 
+# Portal behaviour, not grade data: see FROZEN_POOL_GRADES in tests/conftest.py.
+pytestmark = pytest.mark.usefixtures("frozen_pool_grades")
+
 _ORIGIN = {"Origin": "http://testserver"}
 
 

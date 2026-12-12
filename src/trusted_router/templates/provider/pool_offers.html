@@ -57,7 +57,9 @@
             <h3>{{ offer.display_name }} <code class="mono">{{ offer.model }}</code></h3>
             <span class="pill">{{ offer.grade_label }} grade</span>
           </div>
-          {% if offer.status == 'live' %}
+          {% if offer.not_selling %}
+          <span class="pill warn">On, not selling{{ ': model left this grade' if offer.left_grade else '' }}</span>
+          {% elif offer.status == 'live' %}
           <span class="pill good">On</span>
           {% elif offer.paused_for_errors %}
           <span class="pill warn">Off: stopped after errors</span>
@@ -68,7 +70,11 @@
           {% endif %}
         </div>
         <div class="panel-body">
-          {% if offer.paused_for_errors %}
+          {% if offer.left_grade %}
+          <p class="warning-note">This model is no longer in the {{ offer.grade_label }} grade of today's index, so this offer gets no work. It stays on: it sells again if the model returns to this grade. Withdraw it to stop for good.</p>
+          {% elif offer.not_selling %}
+          <p class="warning-note">This model is still in the {{ offer.grade_label }} grade, but this provider's route for it no longer qualifies for Pool (for example it was retired, or is not confidential enough for this grade), so this offer gets no work. It stays on and sells again once the route qualifies. Withdraw it to stop for good.</p>
+          {% elif offer.paused_for_errors %}
           <p class="warning-note">Pool recorded an upstream error. New automatic cooldowns stop Pool work across this provider for 15 minutes; the alert email gives the end time. Older indefinite holds still need a manual restart.</p>
           {% elif offer.status == 'suspended' %}
           <p class="warning-note">Suspended by the exchange: it cannot be turned on or paused until the suspension is lifted. Contact support. You can still withdraw it.</p>

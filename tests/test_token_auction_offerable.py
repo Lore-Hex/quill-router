@@ -11,6 +11,7 @@ import pytest
 
 from trusted_router import catalog_data
 from trusted_router.catalog_data import (
+    GRADE_MEMBERS,
     PRIVACY_TIER_CONFIDENTIAL,
     TIER_MODEL_ORDERS,
     Model,
@@ -193,7 +194,7 @@ def test_offerable_pairs_enforces_every_clause_and_order_on_synthetic_catalog(
         _ = (provider, upstream_id)
         return model_id == "lab/retired"
 
-    monkeypatch.setattr(offerable, "TIER_MODEL_ORDERS", synthetic_tier_orders)
+    monkeypatch.setattr(offerable, "GRADE_MEMBERS", synthetic_tier_orders)
     monkeypatch.setattr(offerable, "MODELS", synthetic_models)
     monkeypatch.setattr(offerable, "MODEL_ENDPOINTS", synthetic_endpoints)
     monkeypatch.setattr(offerable, "endpoint_meets_privacy_requirement", fake_privacy)
@@ -253,24 +254,25 @@ def test_is_offerable_and_offerable_for_provider_read_offerable_pairs_at_call_ti
     assert is_offerable("advanced", "chutes", "moonshotai/kimi-k3") is False
 
 
-def test_real_catalog_offerable_pairs_pin() -> None:
-    expected_plain = (
-        OfferablePair("advanced", "chutes", "moonshotai/kimi-k3"),
-        OfferablePair("professional", "tinfoil", "deepseek/deepseek-v4.1-flash-1017"),
-        OfferablePair("professional", "privatemode", "z-ai/glm-5.3-flash"),
-        OfferablePair("professional", "chutes", "z-ai/glm-5.2"),
-        OfferablePair("efficient", "chutes", "deepseek/deepseek-v4-flash-0731"),
-    )
+def _grade_of(model: str) -> str | None:
+    """The plain grade the index puts ``model`` in today, or None."""
+    for alias, members in GRADE_MEMBERS.items():
+        if model in members:
+            return alias.split("/", 1)[1]
+    return None
+
+
+def test_real_catalog_offerable_pairs_follow_the_grade_list() -> None:
+    # What Pool sells follows data/grade_members.json, refreshed with the index every
+    # day, so this test holds rules, not a pinned list (the biconditional test below
+    # checks every pair against the rule). A plain grade still needs a confidential
+    # route the gateway admits (gateway_confidential_routes), which the grade list
+    # cannot widen.
     actual = offerable_pairs()
     plain_actual = tuple(pair for pair in actual if not is_open_grade(pair.grade))
     open_actual = tuple(pair for pair in actual if is_open_grade(pair.grade))
+    assert plain_actual, "no plain Pool grade has a confidential route today"
 
-    assert plain_actual == expected_plain, (
-        "Plain Pool offerable pairs changed. Changing TIER_MODEL_ORDERS, confidential "
-        "catalog routes, or gateway_confidential_routes changes what plain Pool grades "
-        "deliver and fall back to, and must move together with the gateway's "
-        f"compiled confidential route list.\nExpected: {expected_plain}\nActual:   {plain_actual}"
-    )
     # Plain pairs all come before open pairs.
     assert actual == plain_actual + open_actual
 
@@ -279,19 +281,23 @@ def test_real_catalog_offerable_pairs_pin() -> None:
     for pair in plain_actual:
         assert OfferablePair(f"{pair.grade}-open", pair.provider, pair.model) in open_set
 
-    # Known non-confidential Credits endpoints on grade lists: open only, never plain.
-    for grade, provider, model in (
-        ("advanced", "deepinfra", "moonshotai/kimi-k3"),
-        ("professional", "deepinfra", "deepseek/deepseek-v4.1-flash-1017"),
-        ("efficient", "openai", "openai/gpt-6-luna"),
+    # Known non-confidential Credits endpoints: open only, never plain, in whichever
+    # grade the index puts the model today (and in no grade when it grades it in none).
+    for provider, model in (
+        ("deepinfra", "moonshotai/kimi-k3"),
+        ("deepinfra", "deepseek/deepseek-v4.1-flash-1017"),
+        ("openai", "openai/gpt-6-luna"),
     ):
-        assert is_offerable(grade, provider, model) is False
-        assert is_offerable(f"{grade}-open", provider, model) is True
+        grade = _grade_of(model)
+        for other in OFFERABLE_GRADES:
+            assert is_offerable(other, provider, model) is (
+                grade is not None and other == f"{grade}-open"
+            ), (other, provider, model)
 
-    # Real BYOK-only endpoints on grade lists are in neither plain nor open grades.
-    for grade, provider, model in (
-        ("professional", "gmi", "z-ai/glm-5.3-flash"),
-        ("efficient", "gmi", "deepseek/deepseek-v4-flash-0731"),
+    # Real BYOK-only endpoints are in no grade, plain or open.
+    for provider, model in (
+        ("gmi", "z-ai/glm-5.3-flash"),
+        ("gmi", "deepseek/deepseek-v4-flash-0731"),
     ):
         assert any(
             ep.provider == provider and ep.model_id == model and ep.usage_type == "BYOK"
@@ -301,8 +307,8 @@ def test_real_catalog_offerable_pairs_pin() -> None:
             ep.provider == provider and ep.model_id == model and ep.usage_type == "Credits"
             for ep in MODEL_ENDPOINTS.values()
         )
-        assert is_offerable(grade, provider, model) is False
-        assert is_offerable(f"{grade}-open", provider, model) is False
+        for grade in OFFERABLE_GRADES:
+            assert is_offerable(grade, provider, model) is False
 
 
 def test_real_catalog_offerable_biconditional_invariant() -> None:
@@ -313,7 +319,7 @@ def test_real_catalog_offerable_biconditional_invariant() -> None:
     for pair in pairs:
         assert pair.grade in OFFERABLE_GRADES
         base_grade = plain_grade(pair.grade)
-        assert pair.model in TIER_MODEL_ORDERS.get(f"trustedrouter/{base_grade}", ())
+        assert pair.model in GRADE_MEMBERS.get(f"trustedrouter/{base_grade}", ())
         model = MODELS.get(pair.model)
         assert model is not None
         assert model.supports_chat is True
@@ -348,7 +354,7 @@ def test_real_catalog_offerable_biconditional_invariant() -> None:
     qualifying: set[tuple[str, str, str]] = set()
     for grade in OFFERABLE_GRADES:
         open_grade = is_open_grade(grade)
-        alias_models = set(TIER_MODEL_ORDERS.get(f"trustedrouter/{plain_grade(grade)}", ()))
+        alias_models = set(GRADE_MEMBERS.get(f"trustedrouter/{plain_grade(grade)}", ()))
         for ep in MODEL_ENDPOINTS.values():
             if ep.model_id not in alias_models:
                 continue
@@ -379,14 +385,16 @@ def test_real_catalog_offerable_biconditional_invariant() -> None:
             triple = (grade, *offer_identity(ep))
             assert is_offerable(*triple) is (triple in qualifying)
 
-    # Open grades must agree exactly with ordinary routing's tier pool routes.
+    # A grade's routing pool is its most-traded members (TIER_MODEL_ORDERS), so every
+    # route it takes is offerable in the open grade, and the open grade's pairs for
+    # those members are exactly the routes the pool takes.
     settings = Settings(_env_file=None, environment="test", storage_backend="memory")
     for base in ("advanced", "professional", "efficient"):
-        routed = {
-            offer_identity(ep)
-            for _model, ep in routing_pool_routes(f"trustedrouter/{base}", settings)
-        }
+        alias = f"trustedrouter/{base}"
+        routed = {offer_identity(ep) for _model, ep in routing_pool_routes(alias, settings)}
         open_pairs = {
             (pair.provider, pair.model) for pair in pairs if pair.grade == f"{base}-open"
         }
-        assert open_pairs == routed, base
+        assert routed <= open_pairs, base
+        pool_members = set(TIER_MODEL_ORDERS[alias])
+        assert {pm for pm in open_pairs if pm[1] in pool_members} == routed, base

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import json
+from datetime import date
+
 import pytest
 from fastapi.testclient import TestClient
 
 from tests.fixture_routes import drop_routes, serve_on_fixture_route
 from trusted_router.catalog import (
+    GRADE_MEMBERS,
     META_MODEL_IDS,
     MODELS,
     ROUTING_MODEL_MIN_PRIVACY_TIERS,
@@ -18,6 +22,7 @@ from trusted_router.catalog import (
     orchestration_primitive,
     orchestration_role,
 )
+from trusted_router.catalog_data import GRADE_MEMBERS_PATH, ROUTING_POOL_SIZE, _load_grade_members
 from trusted_router.config import Settings
 from trusted_router.routing import _requested_model_ids, chat_route_endpoint_candidates
 
@@ -134,3 +139,48 @@ def test_public_alias_guides_include_tiers(client: TestClient, path: str) -> Non
     assert response.status_code == 200
     for alias in TIER_MODEL_ORDERS:
         assert alias in response.text
+
+
+def test_grade_members_file_feeds_pool_and_the_routing_pools() -> None:
+    doc = json.loads(GRADE_MEMBERS_PATH.read_text())
+    date.fromisoformat(doc["as_of"])
+    assert set(doc["grades"]) == {"frontier", "advanced", "professional", "efficient"}
+    assert set(GRADE_MEMBERS) == set(TIER_MODEL_ORDERS)
+    seen: set[str] = set()
+    for alias, members in GRADE_MEMBERS.items():
+        assert members == tuple(doc["grades"][alias.split("/", 1)[1]])
+        assert members, f"{alias} has no members"
+        assert len(members) == len(set(members)), f"{alias} has duplicate members"
+        assert not seen & set(members), f"{alias} shares a model with another grade"
+        seen |= set(members)
+        # The routing pool is the grade's most-traded members, in the file's order,
+        # plus at most one more member that gives a plain Pool order's deadline
+        # fallback a confidential route (catalog_registry).
+        pool = TIER_MODEL_ORDERS[alias]
+        assert pool[:ROUTING_POOL_SIZE] == members[:ROUTING_POOL_SIZE]
+        assert len(pool) <= ROUTING_POOL_SIZE + 1
+        assert set(pool) <= set(members)
+
+
+def test_grade_members_loader_reads_any_refresh(tmp_path) -> None:
+    path = tmp_path / "grade_members.json"
+    grades = {g: [f"lab/{g}-{i}" for i in range(6)] for g in ("frontier", "advanced", "professional", "efficient")}
+    path.write_text(json.dumps({"as_of": "2026-12-08", "grades": grades}))
+    loaded = _load_grade_members(path)
+    assert loaded["trustedrouter/professional"] == tuple(grades["professional"])
+    assert set(loaded) == set(TIER_MODEL_ORDERS)
+
+
+
+@pytest.mark.parametrize("grade", ["advanced", "professional", "efficient"])
+def test_plain_pool_deadline_fallback_has_a_confidential_route(grade: str) -> None:
+    # A plain Pool order that misses its deadline buys through trustedrouter/<grade>
+    # with a confidential floor (the gateway's rewriteAuctionSpotBody). Whenever Pool
+    # can sell the grade confidentially at all, that request must have a route.
+    from trusted_router.token_auction.offerable import offerable_pairs
+
+    if not any(pair.grade == grade for pair in offerable_pairs()):
+        pytest.skip(f"no confidential {grade} seller in the catalog today")
+    body = {"model": f"trustedrouter/{grade}", "provider": {"min_privacy": "confidential"}}
+    routes = chat_route_endpoint_candidates(body, Settings(environment="test"))
+    assert routes, f"trustedrouter/{grade} has no confidential route for the Pool fallback"

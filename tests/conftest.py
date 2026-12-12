@@ -641,3 +641,57 @@ def previous_theme(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     brand_theme.cache_clear()
     yield
     brand_theme.cache_clear()
+
+
+# The grade lists as they stood when the Pool portal tests were written. Pool's
+# real lists follow the index every day (data/grade_members.json); tests of the
+# portal's behaviour, not of the grades, pin these so a refresh cannot move them.
+FROZEN_POOL_GRADES: dict[str, tuple[str, ...]] = {
+    "trustedrouter/frontier": (
+        "anthropic/claude-opus-5.5",
+        "openai/gpt-6-astra",
+        "anthropic/claude-fable-5.1",
+    ),
+    "trustedrouter/advanced": (
+        "moonshotai/kimi-k3",
+        "anthropic/claude-opus-5",
+        "openai/gpt-6-sol",
+        "anthropic/claude-fable-5",
+    ),
+    "trustedrouter/professional": (
+        "deepseek/deepseek-v4.1-flash-1017",
+        "z-ai/glm-5.3-flash",
+        "z-ai/glm-5.2",
+        "google/gemini-3.8-flash",
+    ),
+    "trustedrouter/efficient": (
+        "google/gemini-2.5-flash-lite",
+        "anthropic/claude-haiku-5.5",
+        "openai/gpt-6-luna",
+        "deepseek/deepseek-v4-flash-0731",
+    ),
+}
+
+
+@pytest.fixture
+def frozen_pool_grades(monkeypatch: pytest.MonkeyPatch) -> None:
+    from trusted_router.token_auction import offerable
+
+    monkeypatch.setattr(offerable, "GRADE_MEMBERS", FROZEN_POOL_GRADES)
+
+
+class _EveryTriple(frozenset):
+    """Contains every (grade, provider, model): Pool may sell anything."""
+
+    def __contains__(self, item: object) -> bool:
+        return True
+
+
+@pytest.fixture
+def pool_sells_any_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """For tests of Pool's money path that use made-up providers and models: the
+    service's book then matches every live offer, as it did before the grade lists
+    followed the index (AuctionBook offerable_now)."""
+    from trusted_router.token_auction import service
+
+    monkeypatch.setattr(service, "_offerable_triples", lambda: _EveryTriple())

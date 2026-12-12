@@ -52,6 +52,7 @@ from trusted_router.catalog_data import (  # noqa: F401 - re-exported for back-c
     FUSION_CODE_MODEL_ID,
     FUSION_MODEL_ID,
     GATEWAY_PREPAID_PROVIDER_SLUGS,
+    GRADE_MEMBERS,
     IRIS_1_0_MODEL_ID,
     IRIS_2_0_MODEL_ID,
     IRIS_3_0_MODEL_ID,

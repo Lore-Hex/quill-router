@@ -37,7 +37,15 @@ Three things already exist and are reused, not replaced:
   order is a batch with one more block.
 - **Grades**: the index publishes four capability grades, and the catalog has an
   alias for each (`trustedrouter/frontier`, `advanced`, `professional`,
-  `efficient`).
+  `efficient`). Each index refresh writes the day's members of every grade to
+  `src/trusted_router/data/grade_members.json`, most-traded first. A provider
+  may offer any member of a grade (with a confidential route, for a plain
+  grade); each alias, and an order that misses its deadline, routes to the
+  grade's four most-traded members. When none of those four has a confidential
+  route, the alias also gets the grade's most-traded member that does, so a
+  plain order's deadline fallback still has one. The grades change daily: a
+  live offer whose model has left its grade gets no work, and the portal says
+  so, until the model returns or the offer is withdrawn.
 - **Provider accounts and payouts**: the provider portal, earnings balances and
   the payout rail.
 
