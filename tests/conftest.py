@@ -162,25 +162,30 @@ def clear_agent_cost_guide_caches() -> Iterator[None]:
         cache.cache_clear()
 
 
-@pytest.fixture(autouse=True)
-def reset_store() -> None:
-    if not isinstance(STORE.target, InMemoryStore):
-        configure_store(InMemoryStore())
-    STORE.reset()
-    # The auto-refill follow-ups are process memory: each test starts with
-    # none noted, turned off as on a surface that owns no payments.
+def reset_process_memory() -> None:
+    """What a settle leaves in the process, which no store reset reaches."""
+    # The auto-refill follow-ups: each test starts with none noted, turned
+    # off as on a surface that owns no payments.
     from trusted_router.services import refill_followups
 
     refill_followups.FOLLOW_UPS = refill_followups.RefillFollowUps()
     from trusted_router.services import settle_followups
 
     settle_followups.SETTLE_FOLLOW_UPS = settle_followups.SettleFollowUps()
-    # So is the milestone gate: a settle in one test must not close it for
-    # the same workspace id in the next.
+    # The milestone gate: a settle in one test must not close it for the
+    # same workspace id in the next.
     from trusted_router import acquisition
 
     with acquisition._usage_check_lock:
         acquisition._usage_check_after.clear()
+
+
+@pytest.fixture(autouse=True)
+def reset_store() -> None:
+    if not isinstance(STORE.target, InMemoryStore):
+        configure_store(InMemoryStore())
+    STORE.reset()
+    reset_process_memory()
 
 
 @pytest.fixture(autouse=True)

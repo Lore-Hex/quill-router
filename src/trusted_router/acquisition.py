@@ -435,12 +435,18 @@ def record_successful_api_call(
     occurred_at: str | None = None,
 ) -> AcquisitionAttribution | None:
     """Claim first-use and seven-day retained-use milestones atomically."""
+    # A call with no time of its own was made now. It is dated to the whole
+    # second, as every milestone written here is, and its age is read to
+    # the fraction, as a call that brings its time is and as the gate
+    # opens: dated back to the start of its second, a call made just past
+    # the seventh day of a signup with a fraction would not count.
+    made_at = occurred_at or _wall_now().isoformat()
     occurred_at = occurred_at or iso_now()
     record = STORE.get_acquisition_attribution(workspace_id)
     if record is None:
         return None
     milestones = ["first_successful_api_call"]
-    if _age_seconds(record.signup_at, occurred_at) >= RETENTION_MILESTONE_SECONDS:
+    if _age_seconds(record.signup_at, made_at) >= RETENTION_MILESTONE_SECONDS:
         milestones.append("retained_api_usage_7d")
     record, claimed = STORE.claim_acquisition_milestones(
         workspace_id,
@@ -1183,23 +1189,17 @@ def _wall_now() -> dt.datetime:
 
 
 def _seconds_to_retention(signup_at: str, now: dt.datetime) -> float:
-    """Seconds from `now` until a call made then claims retained usage.
-
-    To the fraction of a second, since a gate closed for a whole one would
-    shut out the first call past the seventh day. A claim dates a call by
-    iso_now(), which drops the fraction, so its clock reaches a signup that
-    has one at the next whole second: the gate opens there, not before,
-    where each call would claim and find nothing."""
+    """Seconds from `now` until a call made then claims retained usage: to
+    the fraction of a second, on either wire, since a gate closed any
+    longer would shut out a call that counts."""
     try:
         signup = dt.datetime.fromisoformat(signup_at.replace("Z", "+00:00"))
-    except ValueError:
-        # A claim reads a signup it cannot parse as just made (_age_seconds).
+        if signup.tzinfo is None:
+            signup = signup.replace(tzinfo=dt.UTC)
+        eligible = signup + dt.timedelta(seconds=RETENTION_MILESTONE_SECONDS)
+    except (ValueError, OverflowError):
+        # A claim reads a signup it cannot use as just made (_age_seconds).
         return float(RETENTION_MILESTONE_SECONDS)
-    if signup.tzinfo is None:
-        signup = signup.replace(tzinfo=dt.UTC)
-    eligible = signup + dt.timedelta(seconds=RETENTION_MILESTONE_SECONDS)
-    if eligible.microsecond:
-        eligible = eligible.replace(microsecond=0) + dt.timedelta(seconds=1)
     return (eligible - now).total_seconds()
 
 

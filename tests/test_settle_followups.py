@@ -1132,21 +1132,56 @@ def test_a_gate_closed_within_a_second_of_the_seventh_day_opens_at_it(clocks: Si
     assert acquisition.usage_check_due("ws-gate")
 
 
-def test_a_signup_with_a_fraction_opens_the_gate_when_a_claim_would_count_it(clocks: SimpleNamespace) -> None:
-    """A claim dates a call to the whole second, so its clock reaches a
-    signup made half a second into one at the next: the gate opens there.
-    Opened at the seventh day to the fraction, every call in the rest of
-    that second would claim and find nothing."""
-    _sign_up_at("ws-gate", SIGNUP + dt.timedelta(seconds=0.5))
-    clocks.at = SEVENTH_DAY + dt.timedelta(seconds=0.7)
+@pytest.mark.parametrize("wire", ["older", "async-v1"])
+def test_a_signup_with_a_fraction_counts_a_call_to_the_fraction_on_either_wire(
+    clocks: SimpleNamespace, wire: str,
+) -> None:
+    """A signup half a second into its second, and a call seven days and two
+    tenths of a second after it. The gate, closed by an earlier call, opens
+    at the seventh day to the fraction, and the call counts: the older
+    wire's, which is made now and dated to the whole second, half a second
+    before that day, and `async-v1`'s, which is claimed later with the time
+    its authorization was made."""
+    signup = SIGNUP + dt.timedelta(seconds=0.5)
+    _sign_up_at("ws-gate", signup)
+    clocks.at = signup + dt.timedelta(days=7, seconds=-0.1)
     acquisition.record_successful_api_call_safely("ws-gate", model="m", provider="p")
     assert set(_milestones("ws-gate")) == {"first_successful_api_call"}
-    assert clocks.gate["ws-gate"] == pytest.approx(clocks.monotonic() + 0.3)
+    assert clocks.gate["ws-gate"] == pytest.approx(clocks.monotonic() + 0.1)
     assert not acquisition.usage_check_due("ws-gate")
-    clocks.at = SEVENTH_DAY + dt.timedelta(seconds=1)
+    clocks.at = made = signup + dt.timedelta(days=7, seconds=0.2)
     assert acquisition.usage_check_due("ws-gate")
+    if wire == "older":
+        acquisition.record_successful_api_call_safely("ws-gate", model="m", provider="p")
+        assert _milestones("ws-gate")["retained_api_usage_7d"] == _at(made.replace(microsecond=0))
+    else:
+        clocks.pass_(30)
+        acquisition.record_successful_api_call_safely("ws-gate", model="m", provider="p", occurred_at=_at(made))
+        assert _milestones("ws-gate")["retained_api_usage_7d"] == _at(made)
+    assert not acquisition.usage_check_due("ws-gate")
+
+
+def test_a_signup_past_what_a_date_holds_does_not_fail_the_call(clocks: SimpleNamespace) -> None:
+    _sign_up_at("ws-gate", dt.datetime(9999, 12, 28, tzinfo=dt.UTC))
     acquisition.record_successful_api_call_safely("ws-gate", model="m", provider="p")
-    assert _milestones("ws-gate")["retained_api_usage_7d"] == _at(clocks.at)
+    assert set(_milestones("ws-gate")) == {"first_successful_api_call"}
+    # Read as just made: closed for the seven days.
+    assert clocks.gate["ws-gate"] == pytest.approx(clocks.monotonic() + 7 * 86_400)
+
+
+def test_resetting_the_process_between_tests_empties_what_a_settle_left() -> None:
+    """Two tests once passed or failed by the order they ran in: one's
+    settle had closed the gate for a workspace id the next used."""
+    from tests.conftest import reset_process_memory
+
+    acquisition._defer_usage_check("ws-gate", 3600)
+    noted = settle_followups.SETTLE_FOLLOW_UPS
+    noted.enable()
+    noted.note(KEY, WORKSPACE, "auth-1")
+    assert not acquisition.usage_check_due("ws-gate") and noted.pending() == 1
+    reset_process_memory()
+    assert acquisition.usage_check_due("ws-gate")
+    assert settle_followups.SETTLE_FOLLOW_UPS is not noted and settle_followups.SETTLE_FOLLOW_UPS.pending() == 0
 
 
 @pytest.mark.parametrize(("signup_at", "now", "seconds"), [
@@ -1155,11 +1190,11 @@ def test_a_signup_with_a_fraction_opens_the_gate_when_a_claim_would_count_it(clo
     ("2026-01-01T00:00:00Z", SEVENTH_DAY, 0.0),
     ("2026-01-01T00:00:00Z", SEVENTH_DAY + dt.timedelta(seconds=0.05), -0.05),
     ("2026-01-01T00:00:00", SEVENTH_DAY, 0.0),
-    ("2026-01-01T00:00:00.500000Z", SEVENTH_DAY + dt.timedelta(seconds=0.5), 0.5),
-    ("2026-01-01T00:00:00.500000Z", SEVENTH_DAY + dt.timedelta(seconds=1), 0.0),
-    ("2026-01-01T00:00:00.000001Z", SEVENTH_DAY, 1.0),
-    # Unreadable: just made, as a claim reads it.
+    ("2026-01-01T00:00:00.500000Z", SEVENTH_DAY, 0.5),
+    ("2026-01-01T00:00:00.500000Z", SEVENTH_DAY + dt.timedelta(seconds=0.5), 0.0),
+    # Unreadable, or past what a date holds: just made, as a claim reads it.
     ("not a time", SEVENTH_DAY, 7 * 86_400.0),
+    ("9999-12-28T00:00:00Z", SEVENTH_DAY, 7 * 86_400.0),
 ])
 def test_how_long_until_a_call_claims_retained_usage(signup_at: str, now: dt.datetime, seconds: float) -> None:
     assert acquisition._seconds_to_retention(signup_at, now) == pytest.approx(seconds)
