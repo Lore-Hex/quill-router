@@ -54,8 +54,10 @@ in either order, and a switch can move between them at any time.
 9. **`/v1/messages` streams:** the gateway gains heartbeats for them, so they
    can join.
 10. **Regions:** one billing region per customer.
-11. **Proof before scaling up:** real growth. A load test only before a
-    customer who would triple our traffic.
+11. **Proof before scaling up:** synthetic first (2026-12-12: weeks, not
+    months): the synthetic match of §8.1, then a day of real traffic at each
+    gate and each size. Until then it was real growth alone, a week at each,
+    with a load test only before a customer who would triple our traffic.
 12. **Our own monitoring traffic:** stays off Go. The workspace the gateway's
     rollout gate uses counts as ours.
 
@@ -1269,10 +1271,14 @@ it (step 5).
 | 15 | `/v1/messages` (§7) | all | the capability |
 | 16 | Stage C's design | - | - |
 
-Steps 1 to 4 and 7a can be built at once. The rest go in order. Each size in
-steps 8, 11, 12 and 14 holds for a week.
+Steps 1 to 4 and 7a can be built at once. The rest are turned on in order,
+and each one's code is written, reviewed and merged ahead of its turn, off
+behind its switch, while the step before it is held. Each size in steps 8,
+11, 12 and 14 holds for a day, and the comparison its gate read stays on
+through it (§8.1).
 
-**Match** means seven days in a row with no unexplained difference:
+**Match** means the synthetic match (§8.1) passes on the release being gated,
+and then one day in a row in production with no unexplained difference:
 
 - The requests compared start from the lease's own books, not from the ones
   both sides happen to have. One missing after ten minutes is a difference.
@@ -1293,8 +1299,80 @@ steps 8, 11, 12 and 14 holds for a week.
   own refusals (sequence, replay, counts, endpoint, a finished stream) are
   counted apart, by the header that says whose a refusal is (step 12), since
   the edge in shadow does not ask the owner.
-- A difference with a harmless cause is listed by name before the week starts.
-  Any other restarts it.
+- A difference with a harmless cause is listed by name before the day starts.
+  Any other restarts it, and its case joins the synthetic match first.
+
+### 8.1 The synthetic match
+
+Until 2026-12-12 a gate was seven days of production traffic and a size held
+a week: about fifteen weeks of waiting across the three gates and the twelve
+sizes. The week was there to show three things one day does not: the request
+shapes a day happens not to send, what turns only with the calendar, and what
+breaks only under load or a fault. Each is now shown on purpose, on the
+release being gated, before its day starts. The waits come to about fifteen
+days, most of them spent building the step after.
+
+1. **Every shape, both ways.** A corpus of settles and heartbeats is run
+   through both sides of what the gate compares: Python's rows and the
+   auditor's record for step 7, Python's and the edge's answer, charge and
+   record for step 10, and their verdicts for step 13. Every one must be
+   equal, byte for byte where the gate compares bytes. The corpus has three
+   parts.
+   - Every distinct shape production settled in the last thirty days, read
+     from the request analytics: the route, the endpoint, streamed or not,
+     which usage fields were present and each one's size class, the
+     terminal's kind, the wire, and how it was retried. A shape carries no
+     prompt, id, key or customer, and the corpus keeps none.
+   - Generated cases at every boundary the code has: no tokens and one, the
+     cap's clamp and one either side of it, a charge over its hold, each
+     count at its type's limit, an endpoint retired or repriced between
+     authorize and settle, each wire with and without a live ticket, and each
+     refusal by its reason.
+   - Every order of terminals, retries, heartbeats and reaps the specs allow
+     for one authorization, walked from the models' own state graphs, as
+     `fastpath/internal/terminalorder` and `auditorcommit` already walk
+     theirs.
+
+   It runs in CI on every change to either side, so it holds after the gate
+   too, and a difference found in production becomes a case in it.
+2. **The calendar, with the clock in hand.** What only time turns runs with
+   an injected clock against the emulator: a daily, a weekly and a monthly
+   window turning under open holds and under a budget alert (§4.5); a ticket
+   key's rotation and the 55 hours a retired one is kept (§5.1); a lease
+   closed, retired and deleted while a row still names it (§4.1); a settled
+   row's 30-day deletion and a zero reap's mark going with it (§4.4); a
+   stream at the reservation's longest life (step 12); and the record
+   topic's 31 days, by its pages' own arithmetic (§4.3).
+3. **Load, on the nodes.** The load generator
+   (`fastpath/cmd/loadgen`) plays gateways against production's own nodes on
+   its own workspaces, which are not the monitors' (decision 12) and which
+   the step's switch takes first. It is raised by steps to ten times the rate
+   production sent that kind of request in its busiest hour of the last
+   thirty days, and held there an hour, through one node's replacement by the
+   runbook and one control-plane rollout. It stops at the first page or
+   customer-facing error. The run passes when every generation it started is
+   accounted for (admitted or refused; charged, refunded or reaped), each
+   one's record equals what the gate compares, the workspaces' credits fell
+   by exactly the sum of the charges, no hold is left open, and nothing paged.
+4. **Faults, off production.** The same generator drives the real node
+   code, several nodes in one test over the emulator and the test settle log,
+   while each fault in §9 and each of these happens at least once with
+   streams open: a node's forced exit; the settle log held past the publish
+   deadline; the auditor stopped for longer than a pack and started again; a
+   front door out of reach; an aborted transaction at every commit; a
+   terminal sent twice, late, and after a reap. It passes by the same
+   accounting as the load run. Making these faults on production's nodes is a
+   chaos drill, which the operator starts; its script and runbook are kept
+   ready, and no gate waits on it.
+
+What a day of production traffic then adds is what none of these has: the
+customers' own mix and timing over a full daily cycle, with its hourly bursts
+and a window's turn. What is given up is whatever only many days of real
+traffic would show and neither the corpus, the clock, the load nor one day
+does. Against that, the comparison a gate read is not turned off when its
+step is turned on: it runs through every size and after, a difference pages,
+every step's way back is as it was, and the sizes still go one workspace, a
+tenth, then all.
 
 ## 9. What could go wrong
 
