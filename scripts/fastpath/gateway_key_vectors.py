@@ -75,6 +75,7 @@ from trusted_router.routes.internal.gateway import (  # noqa: E402
     _assert_gateway_key_scope,
     _oauth_app_terms_for_key,
 )
+from trusted_router.scopes import batch_marked  # noqa: E402
 from trusted_router.services.fastpath_frontdoor import (  # noqa: E402
     pilot_key_capped,
     pilot_key_python_only,
@@ -284,6 +285,9 @@ def workspace_facts(body: str | None) -> dict[str, Any]:
     except Exception as exc:
         return {**failure, "error": type(exc).__name__}
     # storage_gcp.gateway_api_key_auth_context: a deleted workspace is none (403).
+    if workspace is not None and batch_marked(workspace):
+        assert _refuses(assert_workspace_billing_active, workspace, 403)
+        return {**failure, "reason": "workspace_unavailable"}
     if workspace is not None and workspace.deleted:
         workspace = None
     if workspace is None:
@@ -349,6 +353,10 @@ def key_cases() -> list[dict[str, Any]]:
         cases.append((name, body, at, exact))
 
     add("eligible", _stored())
+    add("batch_scope", _stored(scopes=["batch:run"]))
+    add("batch_mixed_scope", _stored(scopes=["inference", "batch:run"]))
+    add("batch_marker", _stored(batch_restriction="restricted"))
+    add("batch_unknown_marker", _stored(batch_restriction=""))
     add("eligible_minimal_fields", _raw(drop=("created_at", "usage_shard_count")))
     add("eligible_unknown_fields_ignored", _raw(future_field={"x": 1}, another=[1, 2]))
     add("disabled", _stored(disabled=True))
@@ -597,6 +605,8 @@ def workspace_cases() -> list[dict[str, Any]]:
     workspace = _workspace()
     cases: list[tuple[str, str | None, bool]] = [
         ("eligible", _workspace(), True),
+        ("batch_marker", _workspace(batch_restriction="restricted"), True),
+        ("batch_unknown_marker", _workspace(batch_restriction=""), True),
         ("absent", None, True),
         ("deleted", _workspace(deleted=True), True),
         ("deleted_and_paused", _workspace(deleted=True, billing_pause_causes=["manual"]), True),

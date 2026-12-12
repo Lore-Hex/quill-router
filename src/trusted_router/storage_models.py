@@ -280,6 +280,8 @@ class Workspace:
 
     # Missing on historical workspace documents; restrictions are opt-in.
     origin_policy: str = "unrestricted"
+    # Write once. Historical records omit this field.
+    batch_restriction: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         # A pre-cause workspace document can still carry the old migration
@@ -299,6 +301,15 @@ class TrustOverride:
     operator_identity: str
     reason: str
     set_at: dt.datetime
+
+
+def owner_workspace_record(workspace: Workspace | None) -> Workspace | None:
+    """Keep both live and retired records. Callers check the exact ID and restrictions."""
+    if workspace is None or type(workspace.deleted) is not bool:
+        return None
+    if type(workspace.id) is not str or not workspace.id:
+        return None
+    return workspace
 
 
 def workspace_billing_paused(workspace: object | None) -> bool:
@@ -458,6 +469,8 @@ class ApiKey:
     # key has NO usable secret_hash, so it can only ever authenticate through
     # the attested gateway (lookup-hash) path, never the direct raw-bearer one.
     federated_home: str = ""
+    # A restriction independent of scopes and any current authorization.
+    batch_restriction: str | None = field(default=None, repr=False)
 
 
 @dataclass

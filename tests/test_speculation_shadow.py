@@ -587,7 +587,7 @@ def test_native_source_combiner_is_conservative(case):
         yield Snapshot()
     backend = SimpleNamespace(_database=SimpleNamespace(snapshot=snapshot), _param_types=param_types,
         get_key_by_lookup_hash=lambda lookup: key,
-        _read_entity_from=lambda snap, kind, pk, cls: {"api_key_lookup": {"key_id": "k"}, "api_key": key, "credit": SimpleNamespace(shard_count=count), "workspace": SimpleNamespace()}[kind])
+        _read_entity_from=lambda snap, kind, pk, cls: {"api_key_lookup": {"key_id": "k"}, "api_key": key, "credit": SimpleNamespace(shard_count=count), "workspace": SimpleNamespace(id="w")}[kind])
     settings = Settings(environment="test")
     store = SpannerSpeculationShadow(backend, settings)
     reference = ReferenceStore()
