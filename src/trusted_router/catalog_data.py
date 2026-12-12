@@ -4787,13 +4787,14 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
         ),
     ),
     "fireworks": ModelOrigin(
-        country="US",
+        country=None,
         lab_name="Fireworks AI",
-        source_url="https://trust.fireworks.ai",
+        source_url="https://docs.fireworks.ai/guides/querying-embeddings-models",
         note=(
-            "Fireworks AI publishes its own models under the fireworks/ prefix "
-            "(for example Ember and Rune) and is US-headquartered (see its "
-            "provider entry). This names the publisher only."
+            "Fireworks serves several creators' models under its fireworks/ "
+            "namespace: its own (such as Ember and Rune) alongside others' "
+            "weights (such as Qwen's Qwen3 Reranker 8B). The prefix alone "
+            "does not identify the creator, so no creator country is recorded."
         ),
     ),
     "scaledown": ModelOrigin(

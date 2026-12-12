@@ -325,3 +325,12 @@ def test_novita_is_excluded_from_us_only_routing(
         "/v1/models/z-ai/glm-5.2/endpoints", params={"provider[jurisdiction]": "us"}
     )
     assert {row["provider"] for row in us_only.json()["data"]} == {"deepinfra"}
+
+
+def test_fireworks_namespace_records_no_single_creator_country() -> None:
+    # fireworks/ mixes Fireworks' own models with others' weights served
+    # there (fireworks/qwen3-reranker-8b is Qwen's), so a country on the
+    # prefix would misstate some creators.
+    origin = MODEL_ORIGINS["fireworks"]
+    assert origin.country is None
+    assert origin.note and "Qwen" in origin.note
