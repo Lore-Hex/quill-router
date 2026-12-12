@@ -206,6 +206,13 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
     assert routes.count(price_feed) == int(public_prices)
     if public_prices:
         routes.remove(price_feed)
+    # New York Token Exchange's 404, relayed for the load balancer
+    # (routes/token_exchange_not_found.py), on the public surfaces only.
+    relay = ["/token-exchange/new-york-not-found", ["GET", "HEAD"], "register.<locals>.new_york_not_found"]
+    relays = evidence_surface in {"combined", "public"}
+    assert routes.count(relay) == int(relays)
+    if relays:
+        routes.remove(relay)
     # Pin the provider-neutral verifier and its wallet-only aliases to the control
     # surface. Map the two moved wallet form handlers back to the frozen names.
     for prefix in ("", "/v1"):
@@ -613,6 +620,12 @@ def test_existing_factory_code_matches_frozen_main_below_worker_branch():
     assert [ast.unparse(d) for d in started.decorator_list] == ["app.on_event('startup')"]
     assert not follow_ups.orelse
     node.body.remove(follow_ups)
+    # And New York Token Exchange's 404 relay, on the public surfaces only.
+    public_only, = [s for s in node.body if isinstance(s, ast.If)
+                    and ast.unparse(s.test) == "surface in {'combined', 'public'}"
+                    and "register_exchange_not_found(app)" in [ast.unparse(b) for b in s.body]]
+    relay, = [s for s in public_only.body if ast.unparse(s) == "register_exchange_not_found(app)"]
+    public_only.body.remove(relay)
     assert hashlib.sha256(ast.dump(node).encode()).hexdigest() == frozen["factory_ast_sha256"]
 
 
