@@ -1339,7 +1339,7 @@
   ],
   "source": "https://api.inference.boundless.network/v1/models",
   "pricing_source": "https://inference.boundless.network/models",
-  "generated_at": "2026-12-12T06:43:54Z",
+  "generated_at": "2026-12-12T09:04:10Z",
   "price_scale": "microdollars_per_million",
   "model_count": 44
 }

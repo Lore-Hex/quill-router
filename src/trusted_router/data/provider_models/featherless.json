@@ -4450,7 +4450,7 @@
       "context_length": 32768,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable_reason": "provider-canary-failed",
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000
     },
@@ -4671,7 +4671,8 @@
       "routable": false,
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 400000,
-      "output_token_price_per_m": 1200000
+      "output_token_price_per_m": 1200000,
+      "missing_since": "2026-12-12"
     },
     {
       "display_name": "ibm-granite/granite-7b-instruct",
@@ -5278,7 +5279,7 @@
   ],
   "source": "https://api.featherless.ai/v1/models",
   "pricing_source": "https://featherless.ai/docs/request-pricing-and-credits",
-  "generated_at": "2026-12-12T06:43:54Z",
+  "generated_at": "2026-12-12T09:04:10Z",
   "price_scale": "microdollars_per_million",
   "model_count": 216
 }
