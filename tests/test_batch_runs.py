@@ -77,6 +77,12 @@ def test_exact_limits_and_retry(run: Run) -> None:
     released, closed = second.close(pool, two)
     assert (released.accepted_items, released.outstanding_jobs, released.outstanding_bytes) == (7, 1, 40)
     assert released.close(pool, closed) == (released, closed)
+    # Another open batch can account for the exact same amount of work.
+    twin = replace(managed, batch_id="batch_" + "d" * 32)
+    both, _ = first.reserve(twin, None, 12)
+    remaining, ended = both.close(managed, one)
+    with pytest.raises(RunRefused):
+        remaining.reserve(managed, ended, 13)
     with pytest.raises(RunRefused):
         released.reserve(pool, closed, 29)
     with pytest.raises(RunRefused):
@@ -139,7 +145,7 @@ def test_halt_fences_cached_dispatch_but_keeps_cleanup(run: Run) -> None:
     job = batch(run)
     state, saved = run.reserve(job, None, 10)
     state = state.record_permission(job.binding, 12, 26).record_permission(job.binding, 13, 20)
-    assert not state.stop_confirmed(26, stub_closed=True)
+    assert not state.stop_confirmed(job.binding, earliest_boot_time=26, stub_closed=True)
     stopped = state.halt()
     assert stopped.halt() == stopped
     for check in (
@@ -150,10 +156,36 @@ def test_halt_fences_cached_dispatch_but_keeps_cleanup(run: Run) -> None:
     ):
         with pytest.raises(RunRefused):
             check()
-    assert not stopped.stop_confirmed(25, stub_closed=True)
-    assert not stopped.stop_confirmed(26, stub_closed=False)
-    assert not stopped.stop_confirmed(26, stub_closed=1)
-    assert stopped.stop_confirmed(26, stub_closed=True)
+    assert not stopped.stop_confirmed(job.binding, earliest_boot_time=25, stub_closed=True)
+    assert not stopped.stop_confirmed(job.binding, earliest_boot_time=26, stub_closed=False)
+    assert not stopped.stop_confirmed(job.binding, earliest_boot_time=26, stub_closed=1)
+    assert stopped.stop_confirmed(job.binding, earliest_boot_time=26, stub_closed=True)
     end, closed = stopped.close(job, saved)
     assert closed.closed and end.halted
     assert (end.accepted_items, end.outstanding_jobs, end.outstanding_bytes) == (3, 0, 0)
+
+
+def test_confirmation_requires_evidence_for_the_same_run(run: Run) -> None:
+    first = run.halt()
+    assert first.stop_confirmed(run.binding, stub_closed=True, earliest_boot_time=None)
+    issued = run.record_permission(run.binding, 11, 14).halt()
+    assert not issued.stop_confirmed(run.binding, stub_closed=True, earliest_boot_time=None)
+    assert not issued.stop_confirmed(replace(run.binding, generation=2),
+                                     stub_closed=True, earliest_boot_time=20)
+
+
+@pytest.mark.parametrize("delta", [
+    {},
+    {"accepted_items": 2, "outstanding_jobs": 1, "outstanding_bytes": 40},
+    {"accepted_items": 3, "outstanding_jobs": 1, "outstanding_bytes": 41},
+    {"accepted_items": 4, "outstanding_jobs": 2, "outstanding_bytes": 40},
+    {"accepted_items": 3, "outstanding_jobs": 2, "outstanding_bytes": 41},
+])
+def test_unaccounted_reservation(run: Run, delta: dict[str, int]) -> None:
+    job = batch(run) if delta else replace(batch(run), quantity=1, body_bytes=1)
+    saved = Reservation(job)
+    snapshot = replace(run, **delta)
+    with pytest.raises(RunRefused):
+        snapshot.check_job(job, saved, 12)
+    with pytest.raises(RunRefused):
+        snapshot.close(job, saved)

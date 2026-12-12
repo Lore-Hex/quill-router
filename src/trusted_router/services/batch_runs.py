@@ -148,11 +148,21 @@ class Run:
         )
         return updated, Reservation(job)
 
+    def _check_open(self, job: Job) -> None:
+        # An open row without its share of the counters cannot prove
+        # that a reservation was made. Both must be read together.
+        others = self.outstanding_jobs - 1
+        if (others < 0 or self.accepted_items < job.quantity + others
+                or self.outstanding_bytes < job.body_bytes + others
+                or (not others and self.outstanding_bytes != job.body_bytes)):
+            raise RunRefused("unaccounted reservation")
+
     def check_job(self, job: Job, saved: Reservation, now: int) -> None:
         """Check a new or cached authorization, grant or renewal before use."""
         self._active(job.binding, now)
         if saved.closed or saved.job != job:
             raise RunRefused("reservation unavailable")
+        self._check_open(job)
 
     def record_permission(self, binding: Binding, now: int, valid_until: int) -> Run:
         """Record the latest expiry before issuing any local dispatch permission."""
@@ -164,10 +174,22 @@ class Run:
         """Stop new admissions immediately. Already-issued permissions may be live."""
         return replace(self, halted=True)
 
-    def stop_confirmed(self, now: int, *, stub_closed: bool) -> bool:
-        """A halt alone cannot acknowledge that cached grants stopped dispatching."""
-        _natural(now)
-        return self.halted and stub_closed is True and now >= self.last_permission_end
+    def stop_confirmed(
+        self, binding: Binding, *, stub_closed: bool, earliest_boot_time: int | None
+    ) -> bool:
+        """Require the same run at the stub and a lower bound on every boot clock.
+
+        The issuer's current time alone cannot establish this bound. Without
+        one, a previously issued permission can still be used by a slow boot.
+        """
+        if binding != self.binding or not self.halted or stub_closed is not True:
+            return False
+        if not self.last_permission_end:
+            return True
+        if earliest_boot_time is None:
+            return False
+        _natural(earliest_boot_time)
+        return earliest_boot_time >= self.last_permission_end
 
     def close(self, job: Job, saved: Reservation) -> tuple[Run, Reservation]:
         """Release capacity once after authoritative completion, including after halt."""
@@ -175,6 +197,7 @@ class Run:
             raise RunRefused("different reservation")
         if saved.closed:
             return self, saved
+        self._check_open(job)
         updated = replace(
             self,
             outstanding_jobs=self.outstanding_jobs - 1,
