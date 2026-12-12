@@ -71,6 +71,7 @@ from trusted_router.provider_contracts import (
     BEDROCK_RUNTIME_PROFILES,
     EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER,
     EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL,
+    PHALA_DIRECT_ROUTES,
     UNSUPPORTED_GATEWAY_REGIONS_BY_PROVIDER_MODEL,
     maple_gateway_regions,
     maple_managed_endpoint,
@@ -719,6 +720,9 @@ def _gateway_regions(endpoint: ModelEndpoint) -> GatewayRegions:
             if maple_managed_endpoint(endpoint.model_id, endpoint.upstream_id, endpoint.usage_type) else (),
             deny=(), requires_explicit_origin=True,
         )
+    if endpoint.provider == "phala" and endpoint.model_id in PHALA_DIRECT_ROUTES and endpoint.usage_type != "Credits":
+        # The gateway serves these models only with managed credentials.
+        return GatewayRegions(only=(), deny=(), requires_explicit_origin=True)
     if endpoint.provider == BEDROCK_PROVIDER:
         return GatewayRegions(
             only=tuple(sorted(

@@ -52,6 +52,7 @@ from scripts.pricing.openai_catalog import (
     discover_openai_chat_catalog,
     openai_model_price,
 )
+from trusted_router.provider_contracts import PHALA_DIRECT_ROUTES
 from trusted_router.provider_lifecycle import (
     provider_model_retired,
     provider_price_microdollars,
@@ -117,6 +118,8 @@ _STANDARD_PASSTHROUGH_TO_OR_ID = {
 _DISCOVERED_ID_MAP = {
     **_NATIVE_TO_OR_ID,
     **_STANDARD_PASSTHROUGH_TO_OR_ID,
+    # Models on Phala's own machines, which the gateway verifies and pins.
+    **{upstream: model_id for model_id, upstream in PHALA_DIRECT_ROUTES.items()},
 }
 UPSTREAM_ID_MAP = {or_id: native_id for native_id, or_id in _DISCOVERED_ID_MAP.items()}
 _DISCOVERED_MANIFEST_ROWS: dict[str, dict[str, Any]] = {}

@@ -367,6 +367,28 @@ QCP_1044_GCP_ROUTES = frozenset({
 # attestation and would return 502. Remove when AWS/Azure gateways run
 # quill-cloud-proxy >= 4a17b292 (QCP #755).
 NEAR_AI_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+# Phala direct routes (quill-cloud-proxy internal/llm/byok.go phalaModelMap and
+# phalaDirectModels): canonical -> exact gateway model ID.
+PHALA_DIRECT_ROUTES: dict[str, str] = {
+    "ath-maas/ovisocr3": "ath-maas/ovisocr3",
+    "deepseek/deepseek-v4.1-flash-1017": "deepseek/deepseek-v4.1-flash-1017",
+    "google/gemma-4-31b-it": "google/gemma-4-31b-it",
+    "moonshotai/kimi-k3.1-pro": "moonshotai/kimi-k3.1-pro",
+    "paddlepaddle/paddleocr-vl-1.6": "paddlepaddle/paddleocr-vl-1.6",
+    "phala/deepseek-v4.1-flash-1017-uncensored": "phala/deepseek-v4.1-flash-1017-uncensored",
+    "phala/gemma-4-26b-a4b-uncensored": "phala/gemma-4-26b-a4b-uncensored",
+    "phala/qwen3.8-27b-uncensored": "phala/qwen3.8-27b-uncensored",
+    "phala/qwen4-35b-a3b-uncensored": "phala/qwen4-35b-a3b-uncensored",
+    "qwen/qwen-2.5-7b-instruct": "qwen/qwen-2.5-7b-instruct",
+    "qwen/qwen3.8-27b": "qwen/qwen3.8-27b",
+    "qwen/qwen4-35b-a3b": "qwen/qwen4-35b-a3b",
+    "xiaomi/xiaomi-ocr-0": "xiaomi/xiaomi-ocr-0",
+    "z-ai/glm-5.3": "z-ai/glm-5.3",
+    "z-ai/glm-5.3-uncensored": "phala/glm-5.3-uncensored",
+    "z-ai/glm-ocr": "z-ai/glm-ocr",
+}
+PHALA_DIRECT_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+
 MISTRAL_TYPED_MODELS = frozenset({
     "mistralai/codestral-embed", "mistralai/mistral-embed", "mistralai/voxtral-mini-tts-3",
     "mistralai/voxtral-mini-transcribe-3", "mistralai/voxtral-small-transcribe-3",
@@ -417,6 +439,8 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     # Remove when AWS/Azure gateways run quill-cloud-proxy >= 4a17b292 (NEAR
     # policy re-pin, QCP #755).
     ("near-ai", "z-ai/glm-5.3-flash"): NEAR_AI_GATEWAY_REGIONS,
+    # Phala direct: GCP first, until the AWS/Azure gateways run the release.
+    **{("phala", model_id): PHALA_DIRECT_GATEWAY_REGIONS for model_id in PHALA_DIRECT_ROUTES},
 }
 
 # Fugu reports additive provider-side orchestration tokens only after a call.

@@ -364,15 +364,16 @@ def test_phala_glm_53_pass_through_is_standard_not_confidential() -> None:
 
 
 def test_new_phala_glm_release_is_dynamically_standard_not_confidential() -> None:
-    # GLM 5.3 is intentionally absent from the static privacy-override table.
-    # The exact upstream route must carry the boundary for future releases.
-    assert "z-ai/glm-5.3@phala/prepaid" not in MODEL_ENDPOINTS
+    # A future GLM release is absent from the static privacy-override table
+    # and from the reviewed Phala direct routes. The exact upstream route must
+    # carry the boundary.
+    assert "z-ai/glm-5.4@phala/prepaid" not in MODEL_ENDPOINTS
     endpoint = ModelEndpoint(
-        id="z-ai/glm-5.3@phala/prepaid", model_id="z-ai/glm-5.3",
-        provider="phala", usage_type="Credits", upstream_id="z-ai/glm-5.3",
+        id="z-ai/glm-5.4@phala/prepaid", model_id="z-ai/glm-5.4",
+        provider="phala", usage_type="Credits", upstream_id="z-ai/glm-5.4",
     )
 
-    assert endpoint.upstream_id == "z-ai/glm-5.3"
+    assert endpoint.upstream_id == "z-ai/glm-5.4"
     assert endpoint_privacy_tier(endpoint) == PRIVACY_TIER_STANDARD
     assert endpoint_stores_content(endpoint) is True
     assert endpoint_zero_data_retention(endpoint) is False

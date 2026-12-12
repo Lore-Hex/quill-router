@@ -459,7 +459,9 @@ def test_confidential_availability_uses_the_routing_filter_and_current_endpoints
     ("privatemode", "glm-5.3", {"provider_zero_data_retention": None, "prepaid_zero_data_retention": False}, False),
     ("privatemode", "glm-5.3", {"provider_confidential_compute": False}, False),
     ("phala", "phala/glm-5.3", {"provider_confidential_compute": True, "provider_e2ee": True, "provider_zero_data_retention": True}, True),
-    ("phala", "z-ai/glm-5.3", {"provider_confidential_compute": True, "provider_e2ee": True, "provider_zero_data_retention": True}, False),
+    # z-ai/glm-5.3 on its exact route is a verified Phala direct route.
+    ("phala", "z-ai/glm-5.3", {"provider_confidential_compute": True, "provider_e2ee": True, "provider_zero_data_retention": True}, True),
+    ("phala", "zai-org/glm-5.3", {}, False),
     ("zai", "glm-5.3", {"provider_confidential_compute": True, "provider_e2ee": True, "provider_zero_data_retention": True}, False),
 ])
 def test_confidential_is_not_a_provider_badge(monkeypatch, provider, upstream, changes, expected):

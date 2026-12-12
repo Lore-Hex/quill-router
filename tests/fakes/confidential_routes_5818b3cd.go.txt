@@ -38,6 +38,24 @@ var confidentialRoutes = map[[3]string]bool{
 	{"tinfoil", "qwen/qwen3-tts", "qwen3-tts"}:                                                        false,
 	{"tinfoil", "thinkingmachines/inkling-2-small", "inkling-2-small"}:                                false,
 	{"tinfoil", "z-ai/glm-5.3", "glm-5-3"}:                                                            true,
+
+	// Phala direct: Phala's own GPU machines, pinned by internal/llm/phala.go.
+	{"phala", "ath-maas/ovisocr3", "ath-maas/ovisocr3"}:                                                 false,
+	{"phala", "deepseek/deepseek-v4.1-flash-1017", "deepseek/deepseek-v4.1-flash-1017"}:                 false,
+	{"phala", "google/gemma-4-31b-it", "google/gemma-4-31b-it"}:                                         false,
+	{"phala", "moonshotai/kimi-k3.1-pro", "moonshotai/kimi-k3.1-pro"}:                                   false,
+	{"phala", "paddlepaddle/paddleocr-vl-1.6", "paddlepaddle/paddleocr-vl-1.6"}:                         false,
+	{"phala", "phala/deepseek-v4.1-flash-1017-uncensored", "phala/deepseek-v4.1-flash-1017-uncensored"}: false,
+	{"phala", "phala/gemma-4-26b-a4b-uncensored", "phala/gemma-4-26b-a4b-uncensored"}:                   false,
+	{"phala", "phala/qwen3.8-27b-uncensored", "phala/qwen3.8-27b-uncensored"}:                           false,
+	{"phala", "phala/qwen4-35b-a3b-uncensored", "phala/qwen4-35b-a3b-uncensored"}:                       false,
+	{"phala", "qwen/qwen-2.5-7b-instruct", "qwen/qwen-2.5-7b-instruct"}:                                 false,
+	{"phala", "qwen/qwen3.8-27b", "qwen/qwen3.8-27b"}:                                                   false,
+	{"phala", "qwen/qwen4-35b-a3b", "qwen/qwen4-35b-a3b"}:                                               false,
+	{"phala", "xiaomi/xiaomi-ocr-0", "xiaomi/xiaomi-ocr-0"}:                                             false,
+	{"phala", "z-ai/glm-5.3", "z-ai/glm-5.3"}:                                                           false,
+	{"phala", "z-ai/glm-5.3-uncensored", "phala/glm-5.3-uncensored"}:                                    false,
+	{"phala", "z-ai/glm-ocr", "z-ai/glm-ocr"}:                                                           false,
 }
 
 // ConfidentialAuctionRoute returns the unique compiled confidential upstream

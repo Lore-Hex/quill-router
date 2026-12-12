@@ -34,6 +34,7 @@ from trusted_router.provider_contracts import (
     MAPLE_ERGO_MODEL_ID,
     MAPLE_INKLING_MODEL_ID,
     MAPLE_MODEL_ID,
+    PHALA_DIRECT_ROUTES,
     maple_gateway_regions,
     maple_managed_endpoint,
 )
@@ -108,6 +109,15 @@ def _model_provider_privacy_override(
                 "Prompt and output retention is disabled for this managed account. No plaintext fallback.",
                 provider_policy_url="https://github.com/Lore-Hex/quill-cloud-proxy/issues/970",
             )
+    if provider_slug == "phala" and model_id in PHALA_DIRECT_ROUTES:
+        return ModelProviderPrivacyOverride(
+            privacy_tier=PRIVACY_TIER_CONFIDENTIAL,
+            stores_content=False, provider_zero_data_retention=True,
+            provider_confidential_compute=True, provider_e2ee=True,
+            provider_policy="The measured gateway verifies Phala's attested gateway on the connection "
+            "that carries the prompt and pins the request to Phala's own GPU machines that it has verified.",
+            provider_policy_url="https://github.com/Dstack-TEE/private-ai-gateway/blob/main/spec/aci.md",
+        )
     override = _MODEL_PROVIDER_PRIVACY_OVERRIDES.get(
         (model_id, provider_slug)
     ) or _MODEL_PROVIDER_PRIVACY_OVERRIDES.get((model_id, "*"))
@@ -176,6 +186,8 @@ def _endpoint_privacy_override(
         # IDs so a newly discovered pass-through model cannot inherit the
         # provider-wide TEE/ZDR posture before a human reviews it.
         upstream_id = (endpoint.upstream_id or "").strip().casefold()
+        if PHALA_DIRECT_ROUTES.get(endpoint.model_id) == endpoint.upstream_id and endpoint.usage_type == "Credits":
+            return _model_provider_privacy_override(endpoint.model_id, endpoint.provider)
         if upstream_id.startswith("phala/"):
             return None
         return _PHALA_STANDARD_PASSTHROUGH_PRIVACY_OVERRIDE

@@ -136,6 +136,9 @@ def _authorize(client: TestClient, key: dict) -> str:
         json={
             "api_key_hash": key["hash"],
             "model": _MODEL,
+            # Phala direct routes are offered only to gateways that run the
+            # verified Phala route (GCP first).
+            "region": "us-central1",
             "estimated_input_tokens": 1_000_000,
             "max_output_tokens": 1,
             "provider": {"only": [_HOST]},
