@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import pytest
 
+from tests.provider_holds import committed_row, row_on_unserved_route_hold
 from trusted_router import catalog_ingest
 from trusted_router.catalog_data import ModelEndpoint
 from trusted_router.provider_contracts import (
@@ -66,7 +67,7 @@ def test_muna_prepaid_routes_leave_the_catalog_and_byok_stays(no_other_filters: 
 
 
 def test_lifted_privatemode_routes_are_built_and_probed() -> None:
-    """The real catalog, with no filter stubbed, builds and probes each route."""
+    """Only a later, timestamped route-health hold may take a lifted route out."""
     from trusted_router.catalog import MODEL_ENDPOINTS
     from trusted_router.synthetic.probes import rotation_candidates
 
@@ -74,8 +75,15 @@ def test_lifted_privatemode_routes_are_built_and_probed() -> None:
         row.model_id for row in MODEL_ENDPOINTS.values()
         if row.provider == "privatemode" and row.usage_type == "Credits"
     }
-    assert set(PRIVATEMODE_LIFTED) <= built
-    assert set(PRIVATEMODE_LIFTED) <= set(rotation_candidates().get("privatemode", ()))
+    probed = set(rotation_candidates().get("privatemode", ()))
+    for model_id in PRIVATEMODE_LIFTED:
+        manifest = committed_row("privatemode", model_id)
+        assert manifest is not None, model_id
+        # The November operator hold stays lifted. The hourly refresh must
+        # still be able to stop traffic to an independently failing route.
+        live = not row_on_unserved_route_hold(manifest)
+        assert (model_id in built) == live, model_id
+        assert (model_id in probed) == live, model_id
 
 
 def test_no_held_route_is_served_or_probed() -> None:
