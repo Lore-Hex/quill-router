@@ -31,12 +31,18 @@ from trusted_router.catalog_data import (
     model_origin_for_model_id,
 )
 from trusted_router.catalog_ingest import _PROVIDER_MODELS_DIR
+from trusted_router.provider_contracts import EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL
 
 _ISO_ALPHA2 = re.compile(r"^[A-Z]{2}$")
 
 
-def _vendor_prefix_counts() -> Counter[str]:
-    return Counter(model_id.split("/")[0] for model_id in MODELS if "/" in model_id)
+def _vendor_prefix_counts(*, include_registered: bool = False) -> Counter[str]:
+    ids = set(MODELS)
+    if include_registered:
+        # The first refresh can publish multiple registered models at once.
+        # Count distinct IDs, not provider routes or just today's priced subset.
+        ids.update(model for _, model in EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL)
+    return Counter(model_id.split("/")[0] for model_id in ids if "/" in model_id)
 
 
 def _manifest_vendor_prefixes() -> set[str]:
@@ -145,7 +151,7 @@ def test_providers_with_unverified_jurisdiction_cannot_satisfy_a_us_only_request
 
 
 def test_model_origins_cover_every_vendor_prefix_with_enough_models() -> None:
-    counts = _vendor_prefix_counts()
+    counts = _vendor_prefix_counts(include_registered=True)
     missing = sorted(
         prefix
         for prefix, count in counts.items()
