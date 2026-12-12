@@ -515,10 +515,11 @@ func TestTheBudgetBanksAtMostTheBurst(t *testing.T) {
 }
 
 // TestAStallAcrossKeysIsHedged: a node's calls held together, one batch on
-// each of a hundred lease keys at once (2026-12-11: one owner node's
-// Publish calls held for seconds while the other node's answered), are each
-// hedged from a fresh log's bank, and every hedge answers. With a bank of
-// ten, the batches past the tenth were sent once and held to the deadline.
+// each of a hundred lease keys at once, are each hedged from a fresh log's
+// bank, and every hedge answers. With a bank of ten, the batches past the
+// tenth would be sent once and held to the deadline. (2026-12-11: one owner
+// node's records waited seconds to be acknowledged while the other node's
+// did not; the minute totals fit such a stall, not proving it.)
 func TestAStallAcrossKeysIsHedged(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := &calls{}

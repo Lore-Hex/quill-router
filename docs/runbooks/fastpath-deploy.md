@@ -583,22 +583,28 @@ An owner sends a settle log batch whose Publish call is unanswered after
 three more times, each within the publish deadline, so a call the server
 holds does not hold the lease's key for the whole 5 s (2026-11-16, #2671).
 It never hedges a batch past 64 KiB, and hedges stay within about a tenth
-of calls beyond a burst of a hundred. The burst was ten until 2026-12-12.
-On 2026-12-11 one owner node's calls were held for seconds at a time while
-the other node's answered. The hedges that node sent nearly all won, and
-nearly every publish failure of the week before came in a minute in which a
-hedge was withheld. Minute totals cannot show the order within a minute, but
-they fit a bank of ten spent early in a stall, leaving later held batches
-with no copy; the busiest minute asked for about ten times what that bank
-held. The owner's minute line counts it: `publish_calls` (batches sent),
-`publish_hedges`, `hedges_won` (batches a hedge acknowledged),
-`hedges_withheld` (by size or budget) and `hedges_withheld_size` (of those,
-by size). None of these alone says the settle log is slow throughout: hedges
+of calls beyond a burst of a hundred. A node runs the burst of a hundred,
+and logs `hedges_withheld_size`, only once it runs a release with that
+change; a release before it has a burst of ten and no such field ("Taking a
+pinned release", and `infra/fastpath.tf` for what is pinned). On 2026-12-11
+one owner node's settle log records waited seconds to be acknowledged while
+the other node's did not. The minute line measures that wait from hand-over,
+queueing and republishing included, not each call. The hedges that node sent
+nearly all won, and nearly every publish failure of the week before came in
+a minute in which a hedge was withheld. Minute totals cannot show the order
+within a minute, but they fit a bank of ten spent early in a stall, leaving
+later held batches with no further copy; the busiest minute asked for about
+ten times what that bank held. The owner's minute line counts it:
+`publish_calls` (batches sent), `publish_hedges`, `hedges_won` (batches a
+hedge acknowledged), `hedges_withheld` (by size or budget, a batch's first
+hedge or a later one) and `hedges_withheld_size` (of those, by size). None
+of these alone says the settle log is slow throughout: hedges
 past a tenth of `publish_calls` can be a short stall spending banked
 hedges, and `hedges_won=0` with hedges sent can be first calls that answered
 before their hedges did. Read them beside `publish_failures`, `ack_max_ms`
-and the topic's `send_request_count` by response code. Hedge losers show
-there as `cancelled`.
+and the topic's `send_request_count` by response code. Hedge losers can
+appear there as `cancelled`; a loser that had already answered or failed
+does not, and the topic does not say which requests were hedges.
 
 Turning it off:
 

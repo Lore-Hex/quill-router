@@ -87,13 +87,15 @@ const maxHedges = 3
 // The burst is for a stall on one node: its calls are held together, so
 // the lease keys with a batch under way ask for hedges at about the same
 // time, and a batch the bank cannot hedge gets no copy and, if its call
-// stays held, fails at its deadline. On 2026-12-11 one owner node's calls
-// were held for seconds at a time, over hours, while the other node's
-// answered. The hedges it sent nearly all won, nearly every publish failure
-// of the week before came in a minute in which a hedge was withheld, and its
-// busiest minute asked for about ten times the hedges a bank of ten holds.
-// Minute totals do not show the order within a minute; they fit a bank of
-// ten spent early in a stall. The bank's hundred hedges carry at most
+// stays held, fails at its deadline. On 2026-12-11 one owner node's
+// records waited seconds to be acknowledged, over hours, while the other
+// node's did not (the owner's minute line times the wait from hand-over,
+// not each call). The hedges it sent nearly all won, nearly every publish
+// failure of the week before came in a minute in which a hedge was
+// withheld (a first hedge or a later one), and its busiest minute asked for
+// about ten times the hedges a bank of ten holds. Minute totals do not show
+// the order within a minute; they fit a bank of ten spent early in a
+// stall. The bank's hundred hedges carry at most
 // 6.25 MiB of messages beyond the first calls (each hedge spends one, a
 // batch's second and third included; the client library's own retries
 // within a call are apart); past the bank, the tenth of calls holds as
