@@ -1,7 +1,7 @@
 # Terminals and records off the request path
 
 Status: **plan, not built.** The operator made the decisions in §2 on
-2026-12-09. This is stage E4 of
+2026-12-09, and changed decision 11 on 2026-12-12. This is stage E4 of
 [`fast-admission-enclave-direct.md`](fast-admission-enclave-direct.md), with
 E3's heartbeats, cut into pull requests. It wins where they differ.
 
@@ -54,8 +54,10 @@ in either order, and a switch can move between them at any time.
 9. **`/v1/messages` streams:** the gateway gains heartbeats for them, so they
    can join.
 10. **Regions:** one billing region per customer.
-11. **Proof before scaling up:** real growth. A load test only before a
-    customer who would triple our traffic.
+11. **Proof before scaling up:** synthetic first (2026-12-12: weeks, not
+    months): the synthetic match of §8.1, then a day of real traffic at each
+    gate and each size. Until then it was real growth alone, a week at each,
+    with a load test only before a customer who would triple our traffic.
 12. **Our own monitoring traffic:** stays off Go. The workspace the gateway's
     rollout gate uses counts as ours.
 
@@ -1248,7 +1250,7 @@ it (step 5).
 
 | # | Step | Where | Way back |
 |---|---|---|---|
-| 1 | Count leased settles by wire, and why one has no ticket | router, Go | - |
+| 1 | Count leased settles by wire, and why one has no ticket; count settles by shape signature and heartbeats by verdict, each minute (§8.1) | router, Go | - |
 | 2 | A drain-log refund whose hold row had no boot binding no longer holds up its batch; its record keeps none | Go | the pin, once no such batch is pending |
 | 3 | `RecordHandover`, `SettleAnswers` and `WinnerRepair` | proofs | - |
 | 4 | The reaper asks the lease about every leased row, and it and a late terminal record what the lease decided when it ended the hold uncharged or with a snapshot, heartbeats in full on the log and the hand-off, and a reap's snapshot kept and carried on the terminal and disposition answers with its owner sequence, readers first, then the owner, then the router (§5.2, items 1 and 3); a zero reap told by that sequence, and a snapshot reap's records written from the answer's snapshot, never the row, once no open stream was admitted before the router sent the fields; a settle around a zero reap adds its records at no cost, its generation and activity row in one transaction and once, in any order, through the zero-reap mark, `zero_reap_at` and its null-filtered index, which every writer of a zero reap's refund stores, the refund wires and the refund drain included (§4.4); a settle that won with no intent is left, as today (§4.4); a writer with no intent starts both rows' retention; the router accepts times. First, every leased row keeps its lease's id, written by the edge and by Python, with the two generated open columns and their indexes; a lease is retired only when no open row names it, at the auditor's close, at its last pack's mark or by the auditor's retirement sweep, and the workspace shutdown check counts a lease a row keeps; the key rotation runbook retires a key only when no open leased row was admitted before it last sealed; and the backfill of open rows admitted before the column, run once no old writer is left, which must write nothing admitted after that check before the reaper changes (§4.1) | DDL, then router (readers only: the zero-reap settle handlers, on both wires and in the drain, and the times field), then Go (readers of the new heartbeat fields and answers, and the retirement guards: the close's and the last pack's checks, the sweep and the workspace check), then Go (the owner writes them; the edge writes `lease_id`), then router (sends the fields; both admission paths write `lease_id`), then the wait for old writers, the final backfill and the wait for older streams, then router (the reaper and the mark's writers) | revert the reaper and the mark's writers, before any Go release; each Go and router release to the one before it, never further, and never past the router's readers' release or Go's first release: the router's zero-reap settle handlers go only by a later release, once the zero-reap gate finds no marked row, its times field stays, and Go's retirement guards stay (§4.4); the columns, sweep and backfill stay |
@@ -1258,10 +1260,11 @@ it (step 5).
 | 7a | The prerequisites in §3: leased and `async-v1` settles check the refill once booked, lease-aware in the check and the claim; `async-v1` settles send budget emails and record milestones | router | revert |
 | | **Gate: match** | | |
 | 8 | **Stage A:** the auditor can write, on every node, with the envelope keys passed to it, the key shard cache, its writes made per batch (§4.4), the pack's commit time, the repair worker and its archive search (§4.3), the record archive's read access, and the follow-up rows (§4.5), whose DDL is run by hand before the change merges; the control plane drains the follow-ups, for the refill, the budget email and the milestone; the settlement status and recovery reads ask the owner, then the stored winner, then the row (§4.6); the older wire's marked settle is priced from the row's frozen facts (§4.2); the edge policy's mark list reaches every node before the router publishes it; Python verifies tickets with a key set that keeps a retired key 55 hours (§5.1); a test holds every workspace the enabler leaves out, the probes' and the rollout's among them, off every edge policy workspace list (§5.2). Then mark one workspace, then 10%, then all | DDL, then Go, then router | unmark (§4.1); the status reads stay |
-| 9 | The owner enforces what the row's heartbeat transaction does (§5.2, item 2) | Go, then router | revert |
+| 9 | The owner enforces what the row's heartbeat transaction does (§5.2, item 2), answers a check of a heartbeat without logging or keeping it, and says in each answer the sequence it held before, as the row's transaction now returns the row's (§8, step 12's gate) | Go, then router | revert |
 | 10 | Settles reach the edge, on replaced nodes, which prices beside Python; the policy publisher stops tying the route's decision to hosted decide; the billing 5xx alert reads the edge's answers, and the 5xx gate counts the edge's own 5xx, not every balancer log; the per-source request ceiling is checked for room | Go on every node, then router (the policy's fields), then infra: new nodes, then the old ones marked retiring and removed by a second hand apply (the automated one refuses a delete), then the watchdog and URL map script, then the route (§5.1) | the route, and the policy's settle workspaces emptied |
 | | **Gate: match** | | |
 | 11 | **Stage B:** Go answers settles, one workspace, then 10%, then all | router (the policy's workspaces) | the policy's workspaces, then the route |
+| | **Gate: match** (the owner's heartbeat verdicts against the row's, from step 9; its day is one of step 11's) | | |
 | 12 | Both marks at admission; Python stops writing heartbeats, the same way, and says whose a refusal is; the reservation's expiry covers the longest stream; the policy's second mark list reaches every node first | Go, then router | unmark; the router's code goes back only once live second-marked streams finish, up to 2 h 20 m |
 | 13 | Heartbeats reach the edge, which checks and prices them beside Python; the per-source request ceiling, applied by hand, is checked for heartbeats; the edge's heartbeat 5xx joins the billing alert and gate | Go on every node (the policy's heartbeat field), then router (the field), then deploy scripts, then the route (the unversioned heartbeat path) | the route, and the policy's heartbeat workspaces emptied |
 | | **Gate: match** | | |
@@ -1269,13 +1272,20 @@ it (step 5).
 | 15 | `/v1/messages` (§7) | all | the capability |
 | 16 | Stage C's design | - | - |
 
-Steps 1 to 4 and 7a can be built at once. The rest go in order. Each size in
-steps 8, 11, 12 and 14 holds for a week.
+Steps 1 to 4 and 7a can be built at once. The rest are turned on in order,
+and each one's code is written, reviewed and merged ahead of its turn, off
+behind its switch, while the step before it is held. Each size in steps 8,
+11, 12 and 14 holds for a day that counts, with a hundredth of its
+authorizations left on the path before it as the reference (§8.1).
 
-**Match** means seven days in a row with no unexplained difference:
+**Match** means the synthetic match (§8.1) passes on the releases being
+gated, and then a day that counts (§8.1), in production, with no unexplained
+difference:
 
-- The requests compared start from the lease's own books, not from the ones
-  both sides happen to have. One missing after ten minutes is a difference.
+- The requests compared start from a count the comparer does not keep, not
+  from the ones both sides happen to have: the lease's own books for
+  records, and what arrived for answers (§8.1, a day that counts). One
+  missing after ten minutes is a difference.
 - Step 7 compares the authorization, the reservation and the generation, read
   by key. The activity and benchmark events are gone in seconds and a key's
   usage is a running total, so golden vectors from Python's own statements
@@ -1287,14 +1297,350 @@ steps 8, 11, 12 and 14 holds for a week.
   by the edge's count of what it passed through and why. An unmarked row is
   Python's to write, keeps no origin, and is counted apart, by why the edge
   passed it through.
+- Step 12's gate compares the owner's word on a heartbeat with the row's,
+  for the rules the owner takes over in step 9 and no others (§5.2, item 2:
+  sequence and replay, counts never falling, the endpoint, the first
+  heartbeat's own). Until step 12 Python still runs the row's transaction
+  and then asks the owner. A heartbeat the row refused by one of those
+  rules is put to the owner as a check, which it answers and neither logs
+  nor keeps. The row's transaction returns the gateway's sequence the row
+  held before it, and every answer of the owner's, to a heartbeat or a
+  check, says the one the owner held (step 9 adds all three). A pair is
+  compared when the owner gave a verdict on an open hold and the two held
+  one sequence before: both accept, and the owner's snapshot after has the
+  row's counts and endpoint at that sequence, or both refuse by the same
+  rule. The rest is counted by what it was and is not a difference:
+  - a heartbeat the row refused by a rule that stays Python's (pricing,
+    the token budget, the prompt's overrun): the owner is not asked;
+  - a heartbeat the owner gave no verdict on: out of reach, `retry`, or
+    its deadline passed, which the owner can answer after it has taken
+    the snapshot. Python cannot tell a request lost from an answer lost,
+    so neither is assumed;
+  - a heartbeat the owner answered decided: a terminal won between the
+    row's commit and the owner's turn, and the hold is gone;
+  - a heartbeat the owner judged from another sequence than the row's,
+    after one of the two before. A replay the owner takes of the
+    heartbeat it missed brings the two back to one sequence
+    (`tests/test_fastpath_heartbeat.py`), and the stream is compared
+    again from the heartbeat after.
+  No retry is assumed to succeed. Each stream with a heartbeat counted
+  apart must end in the lease's books: by its terminal or by its reap at
+  the owner's last snapshot, within its hold's end of life and the
+  fifteen minutes after, past which a disposition is already called
+  overdue (`LEASED_REAP_OVERDUE`, `fastpath_settle.py`); or, for a hold
+  its owner crashed before logging, as released from its closed lease
+  alone (§4.4). The lease closes on a tick of the auditor's after its
+  expiry, the longest hold's life, the grace and the skew wait, so that
+  release is late only past what the auditor itself calls overdue for a
+  drain: the expiry, the longest hold's life, the grace and ten minutes
+  (`DrainOverdue`, `fastpath/internal/auditor/runtime.go`). One that does
+  not end so is a difference. The comparison runs from
+  step 9, and its day is one of step 11's, so it adds no wait.
 - Step 13 compares, for each heartbeat, the edge's own verdict with Python's
   before the owner is asked: the exact status and reason of a refusal, or an
   accept with its running charge, cap and clamped running total. The owner's
   own refusals (sequence, replay, counts, endpoint, a finished stream) are
   counted apart, by the header that says whose a refusal is (step 12), since
   the edge in shadow does not ask the owner.
-- A difference with a harmless cause is listed by name before the week starts.
-  Any other restarts it.
+- A difference with a harmless cause is listed by name before the day starts.
+  Any other restarts it, and its case joins the synthetic match first.
+
+### 8.1 The synthetic match
+
+Until 2026-12-12 a gate was seven days of production traffic and a size held
+a week: three gates and four steps of three sizes each, fifteen waits, 105
+days. A week showed four things a day does not: the request shapes a day
+happens not to send, what turns only with the calendar, what a busy hour or
+a fault breaks, and, once a step has cut over, that the new writer stays
+right. Each is now shown on purpose, on the releases being gated. A week
+did not promise a month's busiest hour either: the faults make what such
+an hour breaks, and do not show it was sustained (Load, below). The fifteen
+waits come to fifteen days, most of them spent building the step after,
+and step 12's gate adds none.
+
+#### The corpus
+
+A set of cases, each run through both sides of what a gate compares:
+Python's rows and the auditor's record for step 7, with the follow-ups
+step 7a owes each settle once it is booked; Python's and the edge's answer,
+charge and record for step 10; the row transaction's verdict and the
+owner's for step 12; Python's and the edge's verdict for step 13. Every case
+must be equal, byte for byte where the gate compares bytes. The cases come
+from three places.
+
+1. **The schemas.** For every field a settle, a heartbeat or a record
+   carries, each wire's own among them (§4.3: the older wire's app,
+   metadata, client, latency and gateway request id, which `async-v1`
+   refuses): present, absent, null where the schema allows it, and one
+   value of each encoding its type has. Each count takes each size class:
+   none, one, the cap's clamp and one either side of it, a charge over its
+   hold, and the most its wire allows: 2^63 - 1 on `async-v1`, whose
+   schema refuses more, and on the older wire, whose schema sets none,
+   that and one past it, with Python's answer today the expected one. An
+   endpoint retired or repriced between authorize and settle. `async-v1`
+   with a live ticket and an expired one. Each refusal by its reason.
+   What a wire refuses is a case, expected refused the same way by both
+   sides: `async-v1` with no ticket. What a wire ignores is one too,
+   expected as without it: a ticket on the older wire, which allows
+   fields it does not name. Every two fields are crossed with each other.
+   More than two are crossed in full only where one expression reads them
+   together, four fields at most (a clamp and its cap; a prompt's parts
+   and their total); the billing exclusions, sixteen fields that one loop
+   reads one at a time, are each set alone and in pairs. The job has ten
+   minutes for the whole corpus, and one that does not fit is cut by
+   lowering a full crossing to pairs, never by sampling.
+2. **Whole streams.** A settle's shape hides the heartbeat in the middle
+   where a cap or a charge went wrong, so a stream is a case from its first
+   heartbeat to its end, compared at every heartbeat. For each provider's
+   way of counting cached and reasoning tokens: a stream under its
+   estimate, one whose prompt overruns its estimate, one that falls back to
+   a second endpoint before its first heartbeat, one whose usage arrives
+   in steps, and one retried at each heartbeat.
+3. **The models.** The specs list every guard of every action
+   (`proofs/*.guards.toml`: 371 across `RecordHandover`, `SettleAnswers`,
+   `WinnerRepair`, `TerminalOrder` and `AuditorCommit`). Each guard is a
+   case where it lets its action through, and, where the model reaches a
+   state in which it alone stops the action, a case there too, each by
+   one trace the model checker writes from the start. A guard no state
+   isolates is listed with why, as its table already says for each:
+   another guard implies it, it is a bound of the model, or it is an
+   assumption about what is outside. That is some hundreds of traces, not
+   the millions of states the configurations reach. A trace is replayed
+   through the real code by one call for one model action, and that
+   mapping is work to build: the walkers that exist go part of the way
+   (`fastpath/internal/store/walk_test.go`, the store's operations;
+   `fastpath/internal/auditor/walk_test.go`, the auditor's up to a
+   lease's close), and `fastpath/internal/terminalorder` is a shadow of
+   its model, not the code. The first gate reads `RecordHandover`,
+   `WinnerRepair`, `TerminalOrder` and `AuditorCommit`, and the second
+   `SettleAnswers`, each with the mapping its step builds; the heartbeat
+   gates have no spec of their own and rest on the whole streams above.
+   A retry that returns to the state it left (a recorded terminal sent
+   again, `SettleAnswers`) is a cycle no trace ends, so it is three named
+   cases: one, two and sixty-four retries.
+
+Production checks the generator. It does not feed it, since today's
+analytics keep no wire, no record of which usage fields were sent, no
+retries of a terminal and no heartbeat. From step 1 two things are counted
+where the requests are handled, in memory, and logged once a minute by each
+process, as the edge's minute line is, so no sampling rule
+(`infra/logging_sampling.tf`) thins them:
+
+- each settle Python answers, by its **shape signature**: the wire, the
+  terminal's kind, the route type, and one class for each field of the
+  wire's schema, in the schema's order: not sent, null, true or false, a
+  whole number's size (0; 1; 2 to 999; 1,000 to 99,999; 100,000 and
+  over), or sent and anything else (a string, a list, an object, a
+  fraction, as the older wire's latencies are). A wire adds what its
+  handler has: the older wire, whose handler reads the row, whether the
+  row was already settled and whether the endpoint is the first one
+  authorized; `async-v1`, whose handler does not, the mode it came in and
+  whether its snapshot has one candidate or several (the snapshot lists
+  them by id, so which was authorized first is not in it);
+- each heartbeat Python answers, by its verdict: accepted or a replay, on
+  a leased stream or not; refused, by Python or by the owner, by the
+  rule; or no owner answering.
+
+A fact a handler does not have is left out of its signature, never
+written as nothing: the last heartbeat a stream's row took is not in the
+settle's signature, since `async-v1`'s handler does not read the row. It
+is on step 1's other line, the leased settle's, written where its records
+are, by class (0; 1; 2 to 9; 10 and over), from the row while the row
+takes the stream's heartbeats. A second-marked stream's row takes none,
+and a settle that wins carries no snapshot (§4.4 keeps one for a reap),
+so from step 12 the lease counts the class itself, in its minute line,
+before the hold is dropped: the owner when it takes the stream's settle,
+and the auditor for a settle that wins from the drain log, which no
+owner sees (a killed owner's, below). The edge counts both the same way
+from the step in which it first reads them (10 and 13), so the counts go
+on once Python no longer answers. A signature names no endpoint, model,
+key, workspace or request, no count as a number, and nothing that ties
+one request's lines together: what no handler sees (a retry that never
+arrived) is not in it. A signature or a verdict production counts that no
+case in the corpus has is a gap: its case is added, and the gate waits
+for it. A gate needs seven days of these counts, which pass while the
+steps before it are built, and reads thirty once that many exist. A
+signature is a class, not a request: it says the corpus has a case of
+that kind, and each case's expected record comes from the case's own
+numbers.
+
+The corpus runs in CI as one job that a change to either side, to a fixture
+or to a spec starts. Today's Go jobs start on their own paths
+(`scripts/ci/commit_scope.py`), so a change to Python's side would not run
+them; this job's paths name both. It goes on after the gate, and a
+difference found in production is a case in it before the day restarts.
+
+#### The calendar
+
+What only time turns is run with the clock in hand, and there are three
+clocks. The application's is injected: the owner takes an offset today, and
+the auditor, the edge and Python's handlers take one the same way. The
+database's is not: Spanner stamps a commit itself, so a case's rows are
+seeded with the times it needs. The infrastructure's (a topic's retention,
+a table's deletion policy, a page's window) runs in no test, so its
+deployed values are read and held to the plan's numbers. The cases:
+
+- a daily, a weekly and a monthly window turning under open holds, and
+  under a budget alert (§4.5);
+- Python keeping a retired ticket key 55 hours, and the edge keeping one
+  five minutes past its policy's cache and the clock skew (§5.1);
+- a lease that cannot retire while an open row names it, and can once that
+  row is settled (§4.1);
+- a settled row past its 30 days: the test deletes it, as Spanner does in
+  the background some days later, and a zero reap's mark goes with it
+  (§4.4);
+- a stream at the reservation's longest life (step 12);
+- the record topic's 31 days and its two pages (§4.3), by their deployed
+  values.
+
+#### Load
+
+What a busy hour can break is of two kinds, and neither needs a customer's
+busy hour to show it.
+
+- **Wrong under contention:** a transaction aborted and retried, a deadline
+  passed, a pack redelivered, two workers on one pack. A busy hour makes
+  these by chance; the faults below make each on purpose, at every place
+  it can happen.
+- **Too slow:** a backlog at the auditor or the stager, a database near its
+  CPU alarm. That is capacity, not a difference between two sides, and the
+  sizes are for it: one workspace, a tenth, all, each under §4.6's pages
+  and the 5xx gate, each with its way back. The generator that exists
+  (`fastpath/cmd/loadgen`) still loads the front doors, the owner and the
+  auditor under the watch (`docs/runbooks/fastpath-watch.md`). It brings
+  its own charge and reaches neither Python's record, a ticket nor the
+  edge's pricing (`docs/runbooks/fastpath-edge-decide.md`), so it shows
+  capacity there and no match.
+
+Requests sent through the public API from workspaces of ours would load
+all of it. They would also spend money and the providers' quota customers
+share, and no watch that exists holds several workspaces to one budget
+before the money is spent. So such a run is the operator's to start, as a
+chaos drill is, and no gate waits on one.
+
+#### Faults, off production
+
+The real node code runs several to a test today, with an auditor, over the
+emulator and the test settle log (`fastpath/internal/service/service_test.go`),
+and a generator already drives it (`streams_test.go`). The suite adds a
+gateway's side, with Python's handlers behind it, and makes each fault once
+with streams open, then takes it away and requires the books to close
+within two minutes, with the holds' lives and the reap's floor shortened
+as the tests there shorten them (`service_test.go`, `streams_test.go`;
+production's reap waits two hours). Each fault names what
+it should do. A page is checked
+by the number it reads, held past its threshold for its window, since no
+alerting runs in a test; the deployed policy is read as the calendar's
+third clock is.
+
+| Fault | Expected |
+|---|---|
+| a node told to stop, its hand-off done within its allowance | its holds listed for the auditor; no terminal lost; no page |
+| a node killed, or its hand-off not done in time | a crashed owner's: its lease expires within 30 seconds and the auditor drains it (`docs/runbooks/fastpath-deploy.md`). Both ends are made: a stream whose gateway settles it through another front door ends by that terminal, which the auditor applies from the drain log before it reaps, and one whose gateway is gone too is charged its last snapshot |
+| the settle log held past the publish deadline | the hedge or a refusal the gateway retries; nothing charged twice |
+| the auditor stopped four minutes, then started | its lag passes two minutes for a minute, which is the auditor-lag page (`docs/runbooks/fastpath-alerts.md`), and is back under it within two minutes of the start; every record written once |
+| a front door out of reach | the gateway's copy holds the settle (§4.2); the lease's books have every charge |
+| one aborted transaction at each commit site | the retry commits; nothing written twice |
+| a terminal sent twice, late, and after a reap | the stored winner answers; a snapshot's charge and a zero reap each as §4.4 has them |
+| a gateway that stops before its settle is delivered or copied | that terminal is lost, as §9 says: a stream is billed at its last heartbeat, another request not at all |
+| a policy refresh that changes the authority epoch or the journal region, one node keeping the old policy for its minute, with tickets signed before and after sent to both | each answer is one §4.2's table allows: a node still on the old policy may accept an old ticket that Python now refuses, 401, and the gateway's `sync`, which checks neither, then asks the lease; whichever came first, the lease stores one winner, every later final answer is that winner's, and one charge is booked |
+| daily bursts on shared hot keys, repeated over several turned days, with a pack redelivered late and two pack workers at once | after each burst, every key's usage in the window it was booked in (a day, its week, its month) equals the sum of the charges booked in that window, and no follow-up is left pending |
+
+Making these on production's nodes is a chaos drill, which the operator
+starts. Its script and runbook are kept ready, and no gate waits on it.
+
+#### The reference after a cut-over
+
+A comparison needs two sides, and a cut-over takes one away. So no cut-over
+takes all of it. Of the authorizations a step would change, one in a
+hundred is left as it was before that step, and the comparison the step's
+gate read goes on for it:
+
+| Step | Its hundredth, of | is | Compared as |
+|---|---|---|---|
+| 8 | the leased rows it would mark | not marked at admission: Python writes its rows, and the auditor compares its record with them and writes none | step 7 |
+| 11 | the marked settles the edge would answer | passed through by the edge, which prices it beside Python | step 10 |
+| 12 | the marked rows it would give the second mark | not given it: Python writes its heartbeats to the row before it asks the owner | step 12's gate |
+| 14 | the second-marked heartbeats the edge would answer | passed through by the edge, which checks and prices it beside Python | step 13 |
+
+Each step's hundredth is its own: a hash of the row's authorization id
+(not the lease's own, §3) with the step's number, which Python, the edge
+and the auditor compute alike, taken of what the step could change before
+the lease is asked anything.
+One hash for all four would pick the same authorizations each time, and
+those, unmarked since step 8, are none of what the later steps change: the
+later comparisons would run on nothing and find nothing. Every other step
+treats an authorization in one step's hundredth as any other.
+
+The reference is independent because it is not new: it is the path that
+was right before the step, running as it ran, at a hundredth of the load
+the step took away. Nothing is built for it but the hash. A difference in
+it pages, blocks the next size and restarts the hold, and every step's way
+back is as it was. It stays until Stage C's design (step 16) says what
+takes its place.
+
+It does not see a fault only in the new path's answering or writing, which
+a shadow does not do, and step 8's keeps what an unmarked `async-v1`
+settle risks today: the memory handoff's 202, which a crash can lose
+(§4.2). Four things hold the first: the corpus, which runs the new
+path answering and writing; the first two sizes, at which such a fault
+reaches one workspace, then a tenth, with the way back a switch; the daily
+check of the lease's books against the rows (§9), for every settle that
+reached the lease; and §4.6's pages.
+
+#### A day that counts
+
+Before the day starts, the corpus, the calendar and the faults have passed
+on the releases being gated: the fast path's, the gateway's, and the
+router's code on the path compared, which is the list of paths that starts
+the corpus's job. A release that changes any of those starts the match and
+the day again. One that changes none does not, and a node replaced within
+the day reports for the time it served. The day is twenty-four hours in a
+row, and it counts when:
+
+- every count the gate reads was reported for every ten minutes of it, by
+  every node and service serving then;
+- what had to be compared was, one by one, by a count the comparer does
+  not keep. At a gate that is everything the gate's comparison covers
+  (§8, above); at a size it is the step's hundredth. Records (step 7,
+  and step 8's hundredth) are taken from the lease's books: every settle
+  the lease says won, by its id. Answers compared as they are given
+  (steps 10 and 13, step 12's gate, and the hundredths of 11, 12 and 14)
+  have no such list: an accepted replay writes no owner record, a check
+  writes none, and a heartbeat Python refuses is never sent on. So the
+  edge or Python's route, whichever compares, counts each request in the
+  comparison's scope as it arrives, before anything is decided, in its
+  minute's counts, and writes each one's end on a line of its own: its
+  number in that process's count, the row's authorization id, the
+  sequence of a heartbeat, when it arrived, and whether it was compared,
+  counted apart by a reason the gate names, or failed. It is counted
+  before anything can pass it by, and what is out of the comparison's
+  scope is a reason like any other. A replay is a request of its own.
+  Steps 9, 10 and 13 each add the count and the line with their
+  comparison; step 1's counts are of kinds and cannot stand in. For each process the
+  day's lines are no fewer than what it counted arriving, each request
+  once: fewer is a comparison missing, which is a difference, and totals
+  alone would hide it behind one written twice. The last ten minutes'
+  are in before the day is called. The lease's books stay the check of
+  what was recorded (§9);
+- there was traffic of the right kind. At a gate, the comparison compared
+  at least a thousand requests, and, once it has run a day, at least half
+  what it did on the mean day of those it has run, up to seven. At a
+  size, the new path itself (the auditor's writes, the edge's answers,
+  the owner's second-marked heartbeats) served at least a thousand
+  requests across the size's workspaces together, and its hundredth
+  compared at least ten. The first size's one workspace is chosen busy
+  enough for that alone; no workspace of a later size has to be, most of
+  them being quiet (`scripts/deploy/fastpath_enabler_job.sh`);
+- nothing in §4.6 that pages did, and no latency it bounds was passed.
+
+What a day then adds is what nothing above has: the customers' own mix and
+timing over a daily cycle. What is given up is whatever only many days of
+real traffic would show and neither the corpus, the clock, the faults, the
+hundredth nor one day does, a weekday's own peak among them. Against that,
+a size is still one workspace, then a tenth, then all, under the pages;
+the hundredth runs for as long as the step is on; and the corpus grows by
+every difference production finds.
 
 ## 9. What could go wrong
 
