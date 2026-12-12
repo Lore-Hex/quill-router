@@ -619,6 +619,9 @@ def test_dedicated_inkling_origin_contract_is_byte_identical(backend, region, ex
             "provider": {"only": ["maple"], "allow_fallbacks": False, "usage": "credits",
                          "min_privacy": "confidential", "data_collection": "deny"}}
     assert _compare([case], backend, monkeypatch, caplog) == {expected: 1}
+    tools = {**case, "requested_parameters": ["tools", "tool_choice"],
+             "provider": {**case["provider"], "require_parameters": True}}
+    assert _compare([tools], backend, monkeypatch, caplog) == {expected: 1}
 
 
 @pytest.mark.parametrize("region,expected", [
