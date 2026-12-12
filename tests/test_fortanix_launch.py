@@ -63,7 +63,7 @@ def test_deadline_removes_public_promotion_without_changing_route(client, monkey
     midnight = datetime(2026, 11, 28, 8, tzinfo=UTC)
     monkeypatch.setattr(fortanix_launch, "_offer_window_open", lambda: campaign_clock(midnight))
     assert launch_offer_facts() is None
-    assert "data-token-exchange-banner" in client.get("/").text
+    assert "exchange-banner" not in client.get("/").text
     for path in ("/models", "/pricing"):
         assert "data-fortanix-promo" not in client.get(path).text
     assert "data-launch-offer" not in client.get(f"/models/{MODEL_ID}").text

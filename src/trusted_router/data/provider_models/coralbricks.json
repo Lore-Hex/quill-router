@@ -183,7 +183,7 @@
     }
   ],
   "source": "https://inference.coralbricks.ai/v1/models",
-  "generated_at": "2026-12-11T13:29:36Z",
+  "generated_at": "2026-12-11T23:13:34Z",
   "price_scale": "microdollars_per_million",
   "model_count": 6
 }

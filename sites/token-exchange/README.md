@@ -17,7 +17,10 @@ picker and footer share one ordered directory and highlight the current market.
 ## Architecture
 
 - Public GCS bucket `quill-token-exchange-public`, containing only generated site assets.
-- Cloud CDN backend bucket `token-exchange-static`.
+  It stays public while it serves New York's custom 404: Google serves custom error
+  responses only from publicly readable buckets (see `infra/token_exchange_static.tf`).
+- Cloud CDN backend bucket `token-exchange-static`. Both are Terraform's
+  (`infra/token_exchange_static.tf`); `deploy.py publish` uploads to the bucket and makes neither.
 - Existing global HTTPS load balancer, address `35.241.14.18`.
 - URL map matchers prefixed `exchange-`. Other host rules, services, gateway
   routes and certificates are preserved. Normal four-service deploys preserve
@@ -171,14 +174,18 @@ main's. The other pages show Pool in their menus from the next full release.
 
 Publish the price panel only after the control plane's anonymous
 `https://trustedrouter.com/v1/pool/prices?book=advanced` returns a fresh UTC
-window and allows a credential-free cross-origin GET. The tape needs the
-`auction_events_minute_tape` partial index in the Pool exchange schema; on
+window and allows a credential-free cross-origin GET. The tape uses the
+`auction_events_minute_tape` and `auction_events_matched_minute` partial indexes; on
 an existing live book use the reviewed Pool schema job image with the one-time
 args override `-m,trusted_router.token_auction.schema_cli,--minute-tape-index-only`.
 Require a successful execution and `auction_schema.minute_tape_index_ready`.
-This builds the index concurrently; it never applies the full schema or seeds grades. Do not block ledger
-writes for a marketing release. Without a valid index the endpoint returns
-503 rather than scanning the audit log. An empty tape is not evidence of a
+This builds both indexes concurrently; it never applies the full schema or seeds grades.
+Without the minute-tape index the endpoint returns 503 instead of scanning the audit log.
+During installation of the matched-minute index, in-window results remain available but
+`prior_trade` is omitted. Before publishing the chart, verify the field is present:
+null means no earlier match in that exact book; otherwise it holds the actual price and UTC
+trade time strictly before the window. It seeds only the dashed line, not dots, counts,
+index observations or savings. An empty tape is not evidence of a
 discount. Only newly observed scheduled rounds can change the displayed rates;
 do not place an order to manufacture a price.
 

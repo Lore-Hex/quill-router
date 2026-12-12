@@ -5572,8 +5572,8 @@
       "reason": "PostgreSQL pg_index readiness check for the concurrently built timed-pause index on the Pool exchange database."
     },
     "token_auction.schema_cli:_build_minute_tape_index:1": {
-      "fingerprint": "df66a19ed9fb6b18615ac9811d7739fe3dff3317680169f67595a4eb6596f8b7",
-      "reason": "PostgreSQL pg_index readiness check on the exchange database after the concurrent minute-tape index build. The PostgreSQL minute-history test checks the exact definition and repeat execution."
+      "fingerprint": "5bee491e51c4a9b6ffc7613582862123d42ffe884c67f7c39b5305fa16a095be",
+      "reason": "PostgreSQL pg_index readiness check for both concurrent minute-tape indexes. The PostgreSQL minute-history test checks their exact definitions and repeat execution."
     },
     "token_auction.service:_ensure_schema_exists:1": {
       "fingerprint": "899daa8ab35ee2c03533d48b695adfe6c80f04f7906a91e928e6d447eeb93272",

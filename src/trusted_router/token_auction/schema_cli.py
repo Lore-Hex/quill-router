@@ -65,7 +65,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--minute-tape-index-only", action="store_true",
-                        help="Build only the public history index, without blocking auction writes.")
+                        help="Build only the public history indexes, without blocking auction writes.")
     modes.add_argument("--provider-cooldowns-only", action="store_true",
                        help="Enable timed Pool holds after the compatible readers are deployed.")
     return parser
@@ -83,12 +83,18 @@ def _build_minute_tape_index(service: Any) -> None:
                ON auction_events (grade, at DESC) INCLUDE (clear_id)
                WHERE kind = 'round_cleared' AND NOT (detail ? 'solo')"""
         )
-        ready = conn.execute(
-            """SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('auction_events_minute_tape')
-               AND indrelid = to_regclass('auction_events')"""
-        ).fetchone()
-        if not ready or not ready[0]:
-            raise RuntimeError("minute tape index is invalid")
+        conn.execute(
+            """CREATE INDEX CONCURRENTLY IF NOT EXISTS auction_events_matched_minute
+               ON auction_events (grade, at DESC) INCLUDE (clear_id)
+               WHERE kind = 'round_cleared' AND NOT (detail ? 'solo') AND NOT (detail @> '{"volume":0}')"""
+        )
+        for name in ("auction_events_minute_tape", "auction_events_matched_minute"):
+            ready = conn.execute(
+                """SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(%s)
+                   AND indrelid = to_regclass('auction_events')""", [name]
+            ).fetchone()
+            if not ready or not ready[0]:
+                raise RuntimeError(f"minute tape index {name} is invalid")
 
 
 def main(

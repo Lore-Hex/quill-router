@@ -76,16 +76,19 @@ assert.equal(await page.locator('#menuBtn').getAttribute('aria-expanded'),'false
 
 await page.clock.resume();
 await page.getByRole('button',{name:'Menu',exact:true}).click();await page.locator('#nav').getByRole('link',{name:'Confidential API',exact:true}).click();await page.waitForURL('**/confidential');
-await page.locator('.privacy-price').first().waitFor();assert.match(await page.locator('[data-live-price-unit]').textContent(),/^Updated .* UTC$/);assert.equal(await page.locator('.tbl-foot').count(),0);assert.equal(await page.locator('.health-bar').count(),0);assert.equal(await page.locator('.uptime-figure').count(),1);assert.equal(await page.locator('.uptime-figure').textContent(),'100.00%');assert.equal(await page.locator('.build-digest').count(),1);assert.equal(await page.locator('.att-unproven dd').textContent(),'Not proven by attestation');assert.equal(await page.locator('.privacy-provider').first().textContent(),'Confidential + E2EE');
+await page.locator('.privacy-price').first().waitFor();assert.equal(await page.locator('[data-live-price-unit],[data-live-checked]').count(),0);for(const name of ['Published release','Live status']){const l=page.getByRole('link',{name,includeHidden:true});assert.equal(await l.count(),1);assert(!(await l.isVisible()),`${name} hides once data shows`);}assert.equal(await page.locator('.tbl-foot').count(),0);assert.equal(await page.locator('.health-bar').count(),0);assert.equal(await page.locator('.uptime-figure').count(),1);assert.equal(await page.locator('.uptime-figure').textContent(),'100.00%');assert.equal(await page.locator('.build-digest').count(),1);{const t=page.locator('.digest-toggle');assert.equal(await t.getAttribute('aria-expanded'),'false');assert.match(await t.textContent(),/^sha256:[a-f0-9]{8}…[a-f0-9]{6}$/);await t.click();assert.equal(await t.getAttribute('aria-expanded'),'true');assert.match(await t.textContent(),/^sha256:[a-f0-9]{64}$/);await t.click();assert.equal(await t.getAttribute('aria-expanded'),'false');}assert.equal(await page.locator('.att-unproven dd').textContent(),'Not proven by attestation');assert.equal(await page.locator('.privacy-provider').first().textContent(),'Verified + E2EE');assert.equal(await page.locator('.privacy-host').first().textContent(),'Tinfoil');
 assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
-await page.locator('.hero-api a',{hasText:'Start building'}).click();await page.waitForURL('**/confidential#start');
-await page.getByRole('button',{name:'Get the buyer deck',exact:true}).click();assert(await page.locator('dialog').isVisible());
+// One action in the hero: Get your API key, to TrustedRouter's API keys page.
+assert.deepEqual(await page.locator('.hero-api .btn').allTextContents(),['Get your API key']);assert.match(await page.locator('.hero-api .btn').getAttribute('href'),/^https:\/\/trustedrouter\.com\/console\/api-keys\?/);
+await page.locator('header .btn-sm',{hasText:'Start building'}).click();await page.waitForURL('**/confidential#start');
+// The page body has no deck button; the menu's Buyer deck link opens the form in place.
+await page.getByRole('button',{name:'Menu',exact:true}).click();await page.locator('#nav a[href="/#deck"]').click();await page.locator('#m-deck').waitFor({state:'visible'});
 await page.getByRole('button',{name:'Download the deck',exact:true}).click();assert.equal(downloads,0);
 await page.locator('input[name=email]').fill('preview@example.com');await page.getByRole('button',{name:'Download the deck',exact:true}).click();await page.waitForFunction(()=>document.getElementById('brochure-status').dataset.state==='error');assert.equal(downloads,1);assert(!(events.some(e=>e.event==='nyte.form_submitted')));
 success=true;const download=page.waitForEvent('download');await page.getByRole('button',{name:'Download the deck',exact:true}).click();assert.equal((await download).suggestedFilename(),'NYTE-Buyer-Deck.pdf');await page.waitForFunction(()=>document.getElementById('brochure-status').dataset.state==='success');
 await page.keyboard.press('Escape');assert(!(await page.locator('dialog').isVisible()));
 await page.waitForTimeout(200);assert(events.some(e=>e.event==='nyte.form_submitted'&&e.form==='buyer_deck'));assert(events.some(e=>e.event==='nyte.cta_clicked'&&e.cta==='api_quick_start'));assert(events.every(e=>!('email' in e)));
-evidence={...evidence,generated_at:'2000-01-01T00:00:00Z'};await page.reload();await page.waitForTimeout(200);assert.equal(await page.locator('.build-digest').count(),0);assert.equal(await page.locator('.uptime-figure').count(),0);assert(await page.getByRole('link',{name:'Published release'}).isVisible());
+evidence={...evidence,generated_at:'2000-01-01T00:00:00Z'};await page.reload();for(const name of ['Published release','Live status'])await page.getByRole('link',{name}).waitFor({state:'visible'});assert.equal(await page.locator('.build-digest').count(),0);assert.equal(await page.locator('.uptime-figure').count(),0);
 
 await page.setViewportSize({width:1440,height:900});
 await page.goto(base+'/index');
@@ -108,7 +111,7 @@ for (const path of ['/', '/confidential', '/suppliers', '/providers', '/trusted-
   .map(el=>el.textContent.trim()));
  assert.deepEqual(overflowing,[],`${path}: button text must fit at 320px`);
 }
-// The shared mobile header retains its primary CTA, and the API hero follows its content.
+// The shared mobile header retains its primary CTA, and the API hero ends close under its button.
 for (const width of [320, 360, 390, 430, 768, 880]) {
  await page.setViewportSize({width,height:844});await page.goto(base+'/confidential');await page.evaluate(()=>document.fonts.ready);
  const cta=page.locator('header .btn-sm');assert(await cta.isVisible());
@@ -121,7 +124,9 @@ for (const width of [320, 360, 390, 430, 768, 880]) {
  });
  assert(!layout.overflow,`header must fit at ${width}px`);
  if(width<=600)assert(layout.brandGap>=24,`wordmark needs breathing room at ${width}px`);
- assert(layout.gap<=(width<=600?41:81),`API hero must follow its content at ${width}px`);
+ // The hero follows its content; its Band sits at the foot of the page, above the footer.
+ assert(layout.gap<=81,`API hero must follow its content at ${width}px`);
+ assert.equal(await page.locator('.hero-api+.v3-band').count(),0);assert.equal(await page.locator('.cf-faq+.v3-band').count(),1);
 }
 // Published index dates and movements remain readable on phones and desktop.
 for (const width of [320,390,768,1440]) {
@@ -335,8 +340,7 @@ if(process.argv[2]){
    assert.equal(signup.searchParams.get('exchange_market'),slug);assert.equal(signup.searchParams.get('utm_source'),market.domain);
    const place=market.faq_place??market.region;
    assert.equal(await cityPage.locator('#place-faq').count(),place?1:0,`${slug} data-location FAQ`);
-   if(place){assert.equal(await cityPage.locator('#place-faq summary').textContent(),`Does ${place} mean our data stays in ${place}?`);
-    assert.equal(await cityPage.locator('#place-faq [data-us-only]').count(),market.us?1:0);}
+   if(place)assert.equal(await cityPage.locator('#place-faq summary').textContent(),`Do requests run in ${place}?`);
    await cityPage.goto(`https://${market.domain}/buy`);
    assert.equal(await cityPage.locator('.hdr .brand-place').innerText(),market.logo_place||market.region);
    assert.equal(await cityPage.locator('.hdr .brand-by').innerText(),'by NYTE');

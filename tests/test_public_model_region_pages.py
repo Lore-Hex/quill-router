@@ -225,11 +225,8 @@ def test_eu_page_does_not_promise_a_jurisdiction_filter_that_does_not_exist() ->
             _provider_jurisdiction(value)
 
 
-def test_region_page_copy_avoids_banned_words_and_the_open_source_claim() -> None:
-    """House style bans, plus the one that matters most here: the gateway is
-    source-available under BUSL-1.1, so no page may call it open source. These
-    pages talk about open-weights models constantly, which is a different thing
-    and must not slide into the wrong phrase."""
+def test_region_page_copy_distinguishes_open_weights_from_open_source() -> None:
+    """The router license says nothing about the licenses of model weights."""
     copy = _region_copy().lower()
     banned_words = (
         "quietly",
@@ -247,8 +244,8 @@ def test_region_page_copy_avoids_banned_words_and_the_open_source_claim() -> Non
     )
     for word in banned_words:
         assert word not in copy, f"banned word {word!r}"
-    for phrase in ("open source", "open-source"):
-        assert phrase not in copy, f"BUSL-1.1 is source-available: {phrase!r}"
+    for phrase in ("open source model", "open-source model"):
+        assert phrase not in copy, f"Use open weights for model availability: {phrase!r}"
 
 
 def test_region_pages_never_turn_operator_country_into_a_residency_claim(

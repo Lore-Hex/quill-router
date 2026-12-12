@@ -35,6 +35,18 @@ def reply():
         "usage": {"prompt_tokens": 128, "completion_tokens": 20, "total_tokens": 148}}
 
 
+def test_toolcall_accepts_only_the_reviewed_search_header_and_body(monkeypatch):
+    body = f"# Toolcall overview\n\n{tool.RATE}\n"
+    monkeypatch.setattr(tool, "REVIEWED_OVERVIEW", hashlib.sha256(body.strip().encode()).hexdigest())
+    for prefix in ("", tool.SEARCH_HEADER + "\n"):
+        assert tool.reviewed_price(prefix + body) == tool.ModelPrice(50_000, 0)
+        assert tool.reviewed_price(prefix + body + "\nMinimum request charge applies.") is None
+        assert tool.reviewed_price(prefix + body.replace("$0.05", "$0.50")) is None
+    altered = tool.SEARCH_HEADER.replace("  method: GET", "  minimum_fee: $1\n  method: GET")
+    assert tool.reviewed_price(altered + body) is None
+    assert tool.reviewed_price(tool.SEARCH_HEADER * 2 + body) is None
+
+
 @pytest.mark.parametrize("mutation", ["total", "bool", "tool", "args", "wrong-model", "prose", "empty", "redirect"])
 def test_canary_rejects_wrong_results(mutation):
     response = reply()
@@ -123,7 +135,7 @@ def test_gateway_fixture_uses_companion_only_for_refresh_holds(manifests, monkey
     assert not ingest._scaledown_toolcall_manifest()
 
 
-@pytest.mark.parametrize("defect", ["missing", "identity", "SKU", "extra", "price", "output", "fee", "held", "scale"])
+@pytest.mark.parametrize("defect", ["missing", "identity", "SKU", "extra", "price", "output", "fee", "held", "unpriced-hold", "scale"])
 def test_only_direct_canary_can_publish(manifests, defect):
     path, raw = manifests
     item = raw["models"][0]
@@ -144,6 +156,9 @@ def test_only_direct_canary_can_publish(manifests, defect):
             item["fixed_request_price_microdollars"] = 100
         elif defect == "scale":
             raw["price_scale_to_microdollars_per_million_tokens"] = 100
+        elif defect == "unpriced-hold":
+            item.update(routable=False, routable_reason="price-unavailable")
+            del item["input_token_price_per_m"], item["output_token_price_per_m"]
         else:
             item["routable"] = False
         path.write_text(json.dumps(raw))

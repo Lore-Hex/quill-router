@@ -2137,7 +2137,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000
     },
@@ -2499,7 +2499,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable_reason": "provider-canary-failed",
       "input_token_price_per_m": 12000000,
       "output_token_price_per_m": 20000000
     },
@@ -3489,7 +3489,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000
     },
@@ -3854,7 +3854,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 468000,
       "output_token_price_per_m": 1820000
     },
@@ -3879,7 +3879,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable_reason": "provider-canary-failed",
       "input_token_price_per_m": 10000,
       "output_token_price_per_m": 20000
     },
@@ -3977,8 +3977,7 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 400000,
       "output_token_price_per_m": 800000
     },
@@ -4336,7 +4335,7 @@
       "context_length": 32768,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 650000,
       "output_token_price_per_m": 650000
     },
@@ -4359,7 +4358,7 @@
       "context_length": 8192,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 320000,
       "output_token_price_per_m": 1600000
     },
@@ -4382,7 +4381,7 @@
       "context_length": 16384,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable_reason": "provider-canary-failed",
       "input_token_price_per_m": 431200,
       "output_token_price_per_m": 1120000
     },
@@ -4405,7 +4404,7 @@
       "context_length": 8192,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 320000,
       "output_token_price_per_m": 1600000
     },
@@ -4428,7 +4427,7 @@
       "context_length": 32768,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 50000,
       "output_token_price_per_m": 150000
     },
@@ -4451,7 +4450,7 @@
       "context_length": 32768,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000
     },
@@ -4497,7 +4496,7 @@
       "context_length": 32768,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable_reason": "provider-canary-failed",
       "input_token_price_per_m": 50000,
       "output_token_price_per_m": 100000
     },
@@ -4647,7 +4646,7 @@
       "context_length": 32768,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 200000,
       "output_token_price_per_m": 600000
     },
@@ -4742,7 +4741,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable_reason": "provider-canary-failed",
       "input_token_price_per_m": 720000,
       "output_token_price_per_m": 720000
     },
@@ -4982,7 +4981,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 12000000,
       "output_token_price_per_m": 20000000
     },
@@ -5279,7 +5278,7 @@
   ],
   "source": "https://api.featherless.ai/v1/models",
   "pricing_source": "https://featherless.ai/docs/request-pricing-and-credits",
-  "generated_at": "2026-12-11T13:29:36Z",
+  "generated_at": "2026-12-11T23:13:34Z",
   "price_scale": "microdollars_per_million",
   "model_count": 216
 }

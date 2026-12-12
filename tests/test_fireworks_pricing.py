@@ -39,6 +39,39 @@ def _glm53_price_cards() -> str:
     return (Path(__file__).parent / "fixtures/pricing/fireworks_glm53.html").read_text()
 
 
+def test_ultrafast_and_spot_tariffs_do_not_replace_standard_or_guess_a_discount():
+    base = "https://app.fireworks.ai/models/fireworks/kimi-k3p1-pro"
+    parsed = fireworks_parser.parse(f"""| Model | Standard | Priority | Spot |
+| - | - | - | - |
+| [Kimi K3.1 Pro Ultra-fast (Preview)]({base}) | $5 / $0.50 / $25 | - | - |
+| [Kimi K3.1 Pro (US)]({base}) | $2.50 / $0.25 / $12.50 | - | $1.25 / $0.125 / $6.25 |
+| [Kimi K3.1 Pro]({base}) | $2 / $0.20 / $10 | $3 / $0.30 / $15 | $1 / $0.10 / $5 |
+| [Inkling 2 Small](https://app.fireworks.ai/models/fireworks/inkling-2-small) | $0.30 / $0.03 / $1 | - | - |
+""")
+    for suffix, prompt, cached, output in (
+        ("", 2_000_000, 200_000, 10_000_000), ("-ultrafast", 5_000_000, 500_000, 25_000_000),
+        ("-spot", 1_000_000, 100_000, 5_000_000), ("-us-spot", 1_250_000, 125_000, 6_250_000),
+    ):
+        assert parsed["moonshotai/kimi-k3.1-pro" + suffix] == {
+            "prompt_micro_per_m": prompt, "prompt_cached_micro_per_m": cached, "completion_micro_per_m": output,
+        }
+    assert "thinkingmachines/inkling-2-small-spot" not in parsed
+    assert "moonshotai/kimi-k3.1-pro-ultrafast-spot" not in parsed
+    assert fireworks._canonical_chat_id("accounts/fireworks/routers/hy4-flash-spot") == "tencent/hy4-flash-spot"
+    assert fireworks._canonical_chat_id("accounts/fireworks/routers/kimi-k3p1-pro-ultrafast") == "moonshotai/kimi-k3.1-pro-ultrafast"
+
+
+def test_fireworks_serving_card_is_bound_to_model_and_mode():
+    native = "accounts/fireworks/models/minimax-m3p1-flash"
+    html = (native + "<button>Priority Uncached Input $0.225 /M Cached Input $0.0225 /M Output $0.90 /M</button>"
+            "<button>Standard Uncached Input $0.15 /M Cached Input $0.015 /M Output $0.60 /M</button>")
+    assert fireworks._parse_mode_price(html, native, "Standard") == ModelPrice(
+        150_000, 600_000, prompt_cached_micro_per_m=15_000)
+    for bad in (html.replace(native, "other"), html.replace("Standard", "Priority"), html + html):
+        with pytest.raises(RuntimeError):
+            fireworks._parse_mode_price(bad, native, "Standard")
+
+
 def test_ember_requires_its_own_standard_price_and_authenticated_listing():
     native = "accounts/fireworks/models/ember-1"
     model = "fireworks/ember-1"

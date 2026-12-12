@@ -72,17 +72,23 @@ class BrandV3Tests(unittest.TestCase):
         self.assertIn('/assets/nyte-v2/api-v3.css?v=', page)
         self.assertGreater(page.index('/assets/nyte-v2/api-v3.css'), page.index(SHEET))
         self.assertIn('class="v3-band" preserveAspectRatio="none"', page)
-        self.assertIn('aria-label="A request stops at a closed gate; the provider beyond stays empty"', page)
+        # The hero has copy only: no illustration.
+        self.assertNotIn('aria-label="A request stops at a closed gate; the provider beyond stays empty"', page)
         for hook in ('data-evidence-profile="new-york"', 'data-evidence-style="v3"', 'data-live-attestation', 'data-live-services',
-                     'data-live-caption', 'data-uptime-label="Uptime, last 24 hours"', 'data-live-checked', 'data-live-prices', 'data-price-layout="table"',
-                     'data-live-price-unit', 'id="start"', 'id="place-faq"', 'data-place', 'data-us-only', 'data-open="deck"'):
+                     'data-live-caption', 'data-uptime-label="Uptime, last 24 hours"', 'data-live-prices', 'data-price-layout="table"',
+                     'id="start"', 'id="place-faq"', 'data-place'):
             self.assertIn(hook, page)
-        # Header, the phone menu's bottom button, and the page's own quick start link.
-        self.assertEqual(page.count('href="/confidential#start">Start building</a>'), 4)
-        self.assertIn('<p class="ev-intro">See for yourself what’s running, and whether it’s up.</p>', page)
-        self.assertIn('<h3>What’s running</h3>', page)
-        self.assertEqual(page.count('data-live-checked'), 1)
-        self.assertIn('alt="Semafor" src="/assets/nyte-v2/press/semafor-light.png"', page)
+        # Only the header and the phone menu's bottom button: the page body's one action is Get your API key.
+        self.assertEqual(page.count('href="/confidential#start">Start building</a>'), 2)
+        self.assertNotIn('data-open="deck"', page.split('<main', 1)[1].split('</main>', 1)[0])
+        self.assertIn('<h2>Check the build yourself</h2>', page)
+        self.assertIn('<h2>Models on Verified routes</h2>', page)
+        # No time stamps; the Band sits above the footer, not under the hero.
+        for stamp in ('data-live-checked', 'data-live-price-unit'):
+            self.assertNotIn(stamp, page)
+        # No press quote and no closing section.
+        self.assertNotIn('semafor', page.lower())
+        self.assertNotIn('class="v3-cta', page)
         # No photos or hand-drawn icons on the v3 page.
         for removed in ('ph-gondola', 'close-photo', 'class="ico"'):
             self.assertNotIn(removed, page)

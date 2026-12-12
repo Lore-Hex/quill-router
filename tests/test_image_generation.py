@@ -37,6 +37,8 @@ _IMAGE_ROUTES: dict[str, tuple[str, dict[str, Any]]] = {
     "decart/lucy-image-2": ("decart", {"upstream_id": "lucy-image-2"}),
     "black-forest-labs/flux-2-klein-4b": ("bfl", {"upstream_id": "flux-2-klein-4b"}),
     "black-forest-labs/flux-3-image-klein": ("bfl", {"upstream_id": "flux-3-image-klein"}),
+    "black-forest-labs/flux-3-image": ("bfl", {"upstream_id": "flux-3-image"}),
+    "black-forest-labs/flux-3-1-image": ("bfl", {"upstream_id": "flux-3.1-image"}),
     "krea/krea-2-medium": ("krea", {"upstream_id": "krea/krea-2/medium"}),
 }
 
@@ -279,6 +281,8 @@ def test_gateway_authorizes_and_settles_only_image_models(
     ("qwen/qwen-image-2.1-pro", "alibaba", 37277),
     ("black-forest-labs/flux-2-klein-4b", "bfl", 14_770),
     ("black-forest-labs/flux-3-image-klein", "bfl", 9_495),
+    ("black-forest-labs/flux-3-image", "bfl", 50_640),
+    ("black-forest-labs/flux-3-1-image", "bfl", 15_825),
     ("krea/krea-2-medium", "krea", 31_650),
 ])
 def test_fixed_price_image_hold_settles_exactly_once(

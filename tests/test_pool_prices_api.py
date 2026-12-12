@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 from trusted_router import pool_portal
 from trusted_router.config import Settings
 from trusted_router.routes.pool_prices import register_pool_prices
-from trusted_router.token_auction.views import TapeRound, ViewTimeout
+from trusted_router.token_auction.views import MinuteHistory, TapeRound, ViewTimeout
 
 
 def _client(*, enabled=True):
@@ -22,10 +22,12 @@ def test_public_market_data_only_and_per_book_cache(monkeypatch):
     def read(book: str, *, end: datetime):
         calls.append(book)
         assert end.tzinfo == UTC and end.second == end.microsecond == 0
-        return [
+        rounds = tuple(
             TapeRound(book, end - timedelta(minutes=i), index, price, volume, 120, 130)
             for i, index, price, volume in ((1, 101, None, 0), (2, 100, 125, 3), (3, None, 50, 2), (1440, 80, None, 0))
-        ]
+        )
+        prior = TapeRound(book, end - timedelta(days=8, microseconds=1), 999, 77, 1, 80, 90)
+        return MinuteHistory(rounds, prior, True)
 
     monkeypatch.setattr(pool_portal, "pool_exchange", lambda _: SimpleNamespace(views=SimpleNamespace(minute_history=read)))
     client = _client()
@@ -36,6 +38,10 @@ def test_public_market_data_only_and_per_book_cache(monkeypatch):
     assert data["rounds_recorded"] == 4 and data["book"] == "advanced"
     assert data["index_by_minute"] == [80] + [None] * 1437 + [100, 101]
     assert data["latest_round_at"] > data["trades"][0]["at"]
+    assert data["prior_trade"] == {
+        "at": pool_portal.format_iso_utc(datetime.fromisoformat(data["end_exclusive"]) - timedelta(days=8, microseconds=1)),
+        "price": 77,
+    }
     assert [(r["price"], r["index"]) for r in data["trades"]] == [(125, 100), (50, None)]
     assert all(set(row) == {"at", "price", "index"} for row in data["trades"])
     assert client.get("/v1/pool/prices").content == response.content
@@ -68,7 +74,8 @@ def test_cached_snapshot_survives_gzip_then_identity(monkeypatch):
     from starlette.middleware.gzip import GZipMiddleware
 
     def read(book: str, *, end: datetime):
-        return [TapeRound(book, end - timedelta(minutes=i), 100 + i, 125, 3, 120, 130) for i in range(1, 200)]
+        return MinuteHistory(tuple(TapeRound(book, end - timedelta(minutes=i), 100 + i, 125, 3, 120, 130)
+                                   for i in range(1, 200)), None, True)
 
     monkeypatch.setattr(pool_portal, "pool_exchange", lambda _: SimpleNamespace(views=SimpleNamespace(minute_history=read)))
     # One minute throughout, so every request is served from the same cache entry.

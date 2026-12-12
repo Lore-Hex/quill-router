@@ -1,4 +1,4 @@
-LightningRouter's Business Source License does not replace the licenses of
+LightningRouter's Apache License 2.0 does not replace the licenses of
 third-party dependencies. Python and npm packages retain their own notices.
 uv.lock and package-lock.json identify the resolved dependencies.
 

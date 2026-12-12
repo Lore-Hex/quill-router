@@ -62,11 +62,12 @@ def load(name):
     meta = json.loads(run(['gcloud', 'storage', 'objects', 'describe', uri, '--format=json']))
     raw = run(['gcloud', 'storage', 'cat', uri + '#' + str(meta['generation'])])
     physical = unpack_checkpoint(raw)
-    return idx.expand(physical), str(meta['generation']), idx.MARKER in physical
+    return idx.expand(physical), str(meta['generation']), physical.get(idx.MARKER, {}).get('version')
 
 
 def save(name, body, generation, *, compact=False):
-    data, _ = pack_checkpoint(idx.compact(body) if compact else body)
+    encoded = idx.compact_rows(body) if compact == 3 else idx.compact(body) if compact else body
+    data, _ = pack_checkpoint(encoded)
     run(['gcloud', 'storage', 'cp', '-', f'gs://{BUCKET}/{name}',
          '--if-generation-match='+str(generation)], data=data)
 
