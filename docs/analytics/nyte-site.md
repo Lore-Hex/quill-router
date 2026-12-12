@@ -100,9 +100,9 @@ submission is one event. A form that sends no event names its submit button.
 when a link or button has neither. Links that JavaScript adds after the page
 loads are not covered by that check: name them in the script.
 
-The home page and `/confidential` bodies are being redesigned. The check covers
-their header, footer and dialogs now, and their bodies once the redesigns name
-every link (`BODY_PENDING` in the test).
+The home page body is being redesigned. The check covers its header, footer
+and dialogs now, and its body once the redesign names every link
+(`BODY_PENDING` in the test).
 
 ## Counting rules
 
@@ -117,7 +117,9 @@ every link (`BODY_PENDING` in the test).
    also sends `nyte.outbound_clicked`. Use `outbound_clicked` only for "which
    site did they go to". Never add the two.
 4. **Prefer visitors to clicks and views.** One visitor can click a button many
-   times and load a page many times.
+   times and load a page many times. Every click is still recorded on
+   purpose: repeat clicks on one button can mean the button looks broken
+   (query below).
 5. **Buyer decks: count `enterprise_brief_delivered`,** not
    `nyte.form_submitted`. One request writes both; the server event also covers
    visitors with tracking off.
@@ -219,6 +221,22 @@ first
 | order by visitors desc
 ```
 
+Repeat clicks: the same visitor clicking the same button 3 or more times
+within 10 seconds. A button that keeps showing up here may look like it does
+nothing. Exactly 10 clicks in a few seconds on desktop, minutes apart, is
+usually a test script, not a visitor:
+
+```apl
+['trustedrouter-marketing']
+| where _time >= datetime(2026-11-11) and _time < datetime(2026-11-25) and market == 'new-york'
+| where event == 'acquisition.nyte.cta_clicked'
+| summarize t=min(_time), v=any(anonymous_fingerprint), cta=any(cta), page=any(page_path), device=any(device_category) by event_id
+| summarize clicks=count(), first=min(t), last=max(t), device=any(device) by v, cta, page
+| where clicks >= 3 and (last - first) / 1000000000 < 10
+| summarize visitors=dcount(v), bursts=count() by cta, page, device
+| order by bursts desc
+```
+
 ## Measuring a change
 
 NYTE is published by hand, so the deploy time is not in git. Write down when a
@@ -233,4 +251,4 @@ with the date it went live.
 
 | Live from (UTC) | Change | Effect on numbers |
 |---|---|---|
-| _fill in on publish_ | Every header, footer and page link and button on NYTE got a `data-cta` name (except the home page and `/confidential` bodies, which follow with their redesigns). | Clicks that were not recorded before (footer, most links within NYTE, unnamed links out) now are. Click counts rise from this date. Links out to trustedrouter.com that were recorded as `cta=source` now carry their own name. |
+| _fill in on publish_ | Every header, footer and page link and button on NYTE got a `data-cta` name (except the home page body, which follows with its redesign). | Clicks that were not recorded before (footer, most links within NYTE, unnamed links out) now are. Click counts rise from this date. Links out to trustedrouter.com that were recorded as `cta=source` now carry their own name. |

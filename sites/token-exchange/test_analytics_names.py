@@ -16,7 +16,7 @@ NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 CONTROL_CLASSES = {"skip", "menu-btn", "nav-toggle", "back-to-top", "code-next", "v3-code-copy", "geo-prev", "geo-next"}
 # Pages whose body is being redesigned in an open pull request. Their header, footer and
 # dialogs are checked now; remove a page from this set when its redesign names the body.
-BODY_PENDING = {"home", "api"}
+BODY_PENDING = {"home"}
 
 
 class Links(HTMLParser):
