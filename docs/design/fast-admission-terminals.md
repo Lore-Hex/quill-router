@@ -1329,11 +1329,12 @@ difference:
   fifteen minutes after, past which a disposition is already called
   overdue (`LEASED_REAP_OVERDUE`, `fastpath_settle.py`); or, for a hold
   its owner crashed before logging, as released from its closed lease
-  alone (§4.4), which waits for the lease to close: its expiry, the
-  longest hold's life, the grace and the skew allowance after, the
-  auditor's own deadline for the drain
-  (`fastpath/internal/auditor/runtime.go`). One that does not is a
-  difference. The comparison runs from
+  alone (§4.4). The lease closes on a tick of the auditor's after its
+  expiry, the longest hold's life, the grace and the skew wait, so that
+  release is late only past what the auditor itself calls overdue for a
+  drain: the expiry, the longest hold's life, the grace and ten minutes
+  (`DrainOverdue`, `fastpath/internal/auditor/runtime.go`). One that does
+  not end so is a difference. The comparison runs from
   step 9, and its day is one of step 11's, so it adds no wait.
 - Step 13 compares, for each heartbeat, the edge's own verdict with Python's
   before the owner is asked: the exact status and reason of a refusal, or an
