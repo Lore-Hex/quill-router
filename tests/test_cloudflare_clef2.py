@@ -6,6 +6,7 @@ import pytest
 from scripts.pricing.providers import cloudflare_workers_ai as cf
 from tests.pinned_manifests import serve_manifest_rows
 from trusted_router.catalog import MODEL_ENDPOINTS, MODELS
+from trusted_router.model_kinds import model_kind
 from trusted_router.provider_contracts import provider_model_available_from_gateway_region
 
 
@@ -52,6 +53,8 @@ def test_clef_refresh_and_route_contract(monkeypatch, tmp_path, change, name, ra
     serve_manifest_rows(monkeypatch, tmp_path, cf.SLUG, [row])
     model = MODELS[mid]
     assert model.input_modalities == ("text",) and model.output_modalities == ("decision",)
+    assert model.supports_decide and not model.supports_chat
+    assert model_kind(model) == "decision"
     eps = [e for e in MODEL_ENDPOINTS.values() if e.model_id == mid]
     assert [(e.id, e.upstream_id) for e in eps] == [(mid+"@cloudflare-workers-ai/prepaid", upstream)]
     assert eps[0].completion_price_microdollars_per_million_tokens == 0
