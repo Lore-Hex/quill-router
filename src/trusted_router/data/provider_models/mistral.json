@@ -110,7 +110,7 @@
       "id": "mistralai/mistral-small-2603",
       "upstream_id": "mistral-small-2603",
       "context_length": 262144,
-      "created": 1797049056,
+      "created": 1797057652,
       "input_token_price_per_m": 150000,
       "output_token_price_per_m": 600000,
       "supports_reasoning": true,
@@ -136,7 +136,7 @@
       "id": "mistralai/ministral-14b-2512",
       "upstream_id": "ministral-14b-2512",
       "context_length": 262144,
-      "created": 1797049056,
+      "created": 1797057652,
       "supports_reasoning": false,
       "supported_features": [
         "function-calling"
@@ -162,7 +162,7 @@
       "id": "mistralai/ministral-3b-2512",
       "upstream_id": "ministral-3b-2512",
       "context_length": 131072,
-      "created": 1797049056,
+      "created": 1797057652,
       "supports_reasoning": false,
       "supported_features": [
         "function-calling"
@@ -188,7 +188,7 @@
       "id": "mistralai/ministral-8b-2512",
       "upstream_id": "ministral-8b-2512",
       "context_length": 262144,
-      "created": 1797049056,
+      "created": 1797057652,
       "supports_reasoning": false,
       "supported_features": [
         "function-calling"
@@ -214,7 +214,7 @@
       "id": "mistralai/mistral-large-4",
       "upstream_id": "mistral-large-4",
       "context_length": 1048576,
-      "created": 1797049056,
+      "created": 1797057652,
       "supports_reasoning": true,
       "supported_features": [
         "function-calling"
@@ -241,7 +241,7 @@
       "id": "deepseek/deepseek-v4.1-flash-1017",
       "upstream_id": "deepseek-v4-1-flash-1017",
       "context_length": 1048576,
-      "created": 1797049056,
+      "created": 1797057652,
       "supports_reasoning": true,
       "supported_features": [
         "function-calling"
@@ -267,7 +267,7 @@
       "id": "z-ai/glm-5.3",
       "upstream_id": "zai-glm-5-3",
       "context_length": 1048576,
-      "created": 1797049056,
+      "created": 1797057652,
       "supports_reasoning": true,
       "supported_features": [
         "function-calling"
@@ -294,7 +294,7 @@
       "id": "z-ai/glm-5.3-flash",
       "upstream_id": "zai-glm-5-3-flash",
       "context_length": 1048576,
-      "created": 1797049056,
+      "created": 1797057652,
       "supports_reasoning": true,
       "supported_features": [
         "function-calling"
@@ -321,7 +321,7 @@
       "id": "z-ai/glm-5.4",
       "upstream_id": "zai-glm-5-4",
       "context_length": 1048576,
-      "created": 1797049056,
+      "created": 1797057652,
       "supports_reasoning": true,
       "supported_features": [
         "function-calling"
@@ -372,7 +372,7 @@
     }
   ],
   "source": "https://api.mistral.ai/v1/models",
-  "generated_at": "2026-12-12T04:20:00Z",
+  "generated_at": "2026-12-12T06:43:54Z",
   "price_scale": "microdollars_per_million",
   "model_count": 14,
   "pricing_source": "https://docs.mistral.ai/inference/pricing"

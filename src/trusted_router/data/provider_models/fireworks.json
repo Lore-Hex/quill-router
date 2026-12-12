@@ -2,8 +2,8 @@
   "_about": "Provider-native supplement for the Fireworks AI serverless models enabled on the TrustedRouter Fireworks account. Verified against https://api.fireworks.ai/inference/v1/models, Fireworks' first-party pricing page, and direct chat completions. Kimi K3 is a verified launch route served before the account model-list feed caught up. Fireworks uses full accounts/fireworks/models/... upstream IDs, so the enclave preserves upstream_id verbatim for this provider.",
   "provider": "fireworks",
   "source": "https://api.fireworks.ai/inference/v1/models",
-  "generated_at": "2026-12-11T23:13:34Z",
-  "model_count": 61,
+  "generated_at": "2026-12-12T06:43:55Z",
+  "model_count": 64,
   "models": [
     {
       "id": "moonshotai/kimi-k3",
@@ -1617,6 +1617,73 @@
       "input_token_price_per_m": 1050000,
       "output_token_price_per_m": 3300000,
       "cached_input_token_price_per_m": 195000
+    },
+    {
+      "display_name": "Qwen3 Reranker 8B on Fireworks",
+      "title": "accounts/fireworks/models/qwen3-reranker-8b",
+      "model_type": "rerank",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "scores"
+      ],
+      "endpoints": [
+        "rerank"
+      ],
+      "status": 1,
+      "id": "fireworks/qwen3-reranker-8b",
+      "upstream_id": "accounts/fireworks/models/qwen3-reranker-8b",
+      "context_length": 40960,
+      "pricing_source": "https://docs.fireworks.ai/guides/querying-embeddings-models.md",
+      "supported_features": [],
+      "input_token_price_per_m": 200000,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Rune on Fireworks",
+      "title": "accounts/fireworks/models/rune",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "fireworks/rune",
+      "upstream_id": "accounts/fireworks/models/rune",
+      "context_length": 262144,
+      "pricing_source": "https://docs.fireworks.ai/serverless/pricing.md",
+      "supported_features": [],
+      "input_token_price_per_m": 42000,
+      "output_token_price_per_m": 0,
+      "cached_input_token_price_per_m": 8400
+    },
+    {
+      "display_name": "Qwen3 Embedding 8B on Fireworks",
+      "title": "accounts/fireworks/models/qwen3-embedding-8b",
+      "model_type": "embedding",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "embeddings"
+      ],
+      "endpoints": [
+        "embeddings"
+      ],
+      "status": 1,
+      "id": "qwen/qwen3-embedding-8b",
+      "upstream_id": "accounts/fireworks/models/qwen3-embedding-8b",
+      "context_length": 40960,
+      "pricing_source": "https://docs.fireworks.ai/guides/querying-embeddings-models.md",
+      "supported_features": [],
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 0
     }
   ],
   "pricing_source": "https://docs.fireworks.ai/serverless/pricing.md",
