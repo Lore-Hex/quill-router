@@ -45,7 +45,7 @@ def test_any_route_is_the_reviewed_decision_route(model: str) -> None:
     assert (model in MODELS) == bool(routes)
     for e in routes:
         assert MODELS[model].supports_decide and not MODELS[model].supports_chat
-        assert (e.provider, e.upstream_id, e.usage_type) == ("deepinfra", model, "Credits")
+        assert (e.model_id, e.provider, e.upstream_id, e.usage_type) == (model, "deepinfra", model, "Credits")
         assert (e.prompt_price_microdollars_per_million_tokens, e.completion_price_microdollars_per_million_tokens) == (126600, 0)
         assert e.catalog_valid_until is not None
         assert e.catalog_is_current(at=e.catalog_valid_until - timedelta(seconds=1))
