@@ -1324,12 +1324,16 @@ difference:
     (`tests/test_fastpath_heartbeat.py`), and the stream is compared
     again from the heartbeat after.
   No retry is assumed to succeed. Each stream with a heartbeat counted
-  apart must end in the lease's books by its hold's end of life and the
+  apart must end in the lease's books: by its terminal or by its reap at
+  the owner's last snapshot, within its hold's end of life and the
   fifteen minutes after, past which a disposition is already called
-  overdue (`LEASED_REAP_OVERDUE`, `fastpath_settle.py`): by its terminal,
-  by its reap at the owner's last snapshot, or, for a hold its owner
-  crashed before logging, as released from its closed lease alone
-  (§4.4). One that does not is a difference. The comparison runs from
+  overdue (`LEASED_REAP_OVERDUE`, `fastpath_settle.py`); or, for a hold
+  its owner crashed before logging, as released from its closed lease
+  alone (§4.4), which waits for the lease to close: its expiry, the
+  longest hold's life, the grace and the skew allowance after, the
+  auditor's own deadline for the drain
+  (`fastpath/internal/auditor/runtime.go`). One that does not is a
+  difference. The comparison runs from
   step 9, and its day is one of step 11's, so it adds no wait.
 - Step 13 compares, for each heartbeat, the edge's own verdict with Python's
   before the owner is asked: the exact status and reason of a refusal, or an
@@ -1443,8 +1447,10 @@ is on step 1's other line, the leased settle's, written where its records
 are, by class (0; 1; 2 to 9; 10 and over), from the row while the row
 takes the stream's heartbeats. A second-marked stream's row takes none,
 and a settle that wins carries no snapshot (§4.4 keeps one for a reap),
-so from step 12 the owner counts the class itself, in its minute line,
-when it takes the stream's settle and before it drops the hold. The edge counts both the same way
+so from step 12 the lease counts the class itself, in its minute line,
+before the hold is dropped: the owner when it takes the stream's settle,
+and the auditor for a settle that wins from the drain log, which no
+owner sees (a killed owner's, below). The edge counts both the same way
 from the step in which it first reads them (10 and 13), so the counts go
 on once Python no longer answers. A signature names no endpoint, model,
 key, workspace or request, no count as a number, and nothing that ties
@@ -1603,10 +1609,14 @@ row, and it counts when:
   writes none, and a heartbeat Python refuses is never sent on. So the
   edge or Python's route, whichever compares, counts each request in the
   comparison's scope as it arrives, before anything is decided, in its
-  minute's counts, and writes each one's end on a line of its own: the
-  row's authorization id, the sequence of a heartbeat, when it arrived,
-  and whether it was compared, counted apart by a reason the gate names,
-  or failed. A replay is a request of its own. For each process the
+  minute's counts, and writes each one's end on a line of its own: its
+  number in that process's count, the row's authorization id, the
+  sequence of a heartbeat, when it arrived, and whether it was compared,
+  counted apart by a reason the gate names, or failed. It is counted
+  before anything can pass it by, and what is out of the comparison's
+  scope is a reason like any other. A replay is a request of its own.
+  Steps 9, 10 and 13 each add the count and the line with their
+  comparison; step 1's counts are of kinds and cannot stand in. For each process the
   day's lines are no fewer than what it counted arriving, each request
   once: fewer is a comparison missing, which is a difference, and totals
   alone would hide it behind one written twice. The last ten minutes'
