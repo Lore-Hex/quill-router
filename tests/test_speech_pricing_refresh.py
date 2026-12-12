@@ -9,11 +9,25 @@ import requests
 
 from scripts.pricing import speech
 
+PREVIEW_PRICES = {
+    "google/gemini-2.5-flash-tts": {"input": 500_000, "output": 10_000_000},
+    "google/gemini-2.5-pro-tts": {"input": 1_000_000, "output": 20_000_000},
+    "google/gemini-3.1-flash-tts-preview": {"input": 1_000_000, "output": 20_000_000},
+}
+FISH_MARKDOWN = """| `s3-pro` (recommended) | $15.00 / M UTF-8 bytes |
+| `s3-pro-free` | $0.00 / M UTF-8 bytes |
+| `s2.1-pro` | $15.00 / M UTF-8 bytes |
+| `s2-pro` | $15.00 / M UTF-8 bytes |
+| `drama-3` | $50.00 / M UTF-8 bytes |
+Through December 14, 2026 (until December 15, 00:00 PT / 08:00 UTC), `drama-3` is
+billed at a launch promotion price of $10.00 / M UTF-8 bytes, 80% off the list price above."""
 OLD_TOKEN_PRICES = {
+    **PREVIEW_PRICES,
     "google/gemini-3.8-flash-tts": {"input": 500_000, "output": 9_000_000},
     "google/gemini-3.8-flash-lite-tts": {"input": 500_000, "output": 6_000_000},
 }
 NEW_TOKEN_PRICES = {
+    **PREVIEW_PRICES,
     "google/gemini-3.8-flash-tts": {"input": 1_000_000, "output": 18_000_000},
     "google/gemini-3.8-flash-lite-tts": {"input": 1_000_000, "output": 12_000_000},
 }
@@ -95,10 +109,14 @@ def refresh_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pa
             "microsoft/mai-voice-2.1-flash": 15_000_000,
         },
         "token_prices": OLD_TOKEN_PRICES,
+        "byte_price_unit": "microdollars_per_million_input_bytes",
+        "byte_prices": {f"fish-audio/{mid}": 50_000_000 if mid == "drama-3" else 15_000_000
+                        for mid in ("s2-pro", "s2.1-pro", "s3-pro", "drama-3")},
         "request_price_unit": "microdollars_per_request",
         "request_prices": {"qwen/qwen3-tts": 10000, "mistralai/voxtral-4b-tts-2603": 2000},
     }))
     pages = {
+        speech.FISH_PRICE_URL + ".md": FISH_MARKDOWN,
         speech.MINIMAX_URL: "| **T2A** (Sync) | speech-2.8-hd | example | $100 / M characters |\n"
         "| **T2A** (Sync) | speech-2.8-turbo | example | $60 / M characters |",
         "https://api.deepinfra.com/models/list": json.dumps([
@@ -128,6 +146,13 @@ def refresh_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pa
             <tr><td>Output price</td><td>Free</td><td>${rate} (audio) through December 31, 2026. ${rate * 2} (audio) starting January 1, 2027.</td></tr>
             </table>"""
             for name, rate in (("Gemini 3.8 Flash TTS", 9), ("Gemini 3.8 Flash-Lite TTS", 6))
+        ) + "".join(
+            f"""<h2>{name}</h2><h3>Standard</h3><table>
+            <tr><th></th><th>Free</th><th>Paid Tier, per 1M tokens in USD</th></tr>
+            <tr><td>Input price</td><td>Free</td><td>${rate / 20} (text)</td></tr>
+            <tr><td>Output price</td><td>Free</td><td>${rate} (audio)</td></tr></table>"""
+            for name, rate in (("Gemini 2.5 Flash Preview TTS", 10), ("Gemini 2.5 Pro Preview TTS", 20),
+                               ("Gemini 3.1 Flash TTS Preview", 20))
         ),
     }
 
@@ -232,7 +257,7 @@ def test_majority_of_speech_sources_failing_publishes_nothing(
     assert speech.refresh() == 1
     assert snapshot.read_bytes() == before
     out = capsys.readouterr().out
-    assert "Systemic speech refresh failure: 5/8 sources failed; nothing published." in out
+    assert "Systemic speech refresh failure: 5/9 sources failed; nothing published." in out
     assert _held_section(out) == [
         "  elevenlabs:",
         "    refresh failed: HTTPError status=503",
@@ -541,7 +566,17 @@ def test_gemini_markdoc_pricing_page_parses_standard_tts_tariffs(
 ) -> None:
     # 2026-11-07: ai.google.dev 301s to aistudio.google.com, which serves the
     # Markdoc source as text/markdown; the HTML-only parser found no <h2>.
-    assert speech.parse_gemini_token_prices(GEMINI_MARKDOC.read_text(), today=today) == expected
+    assert speech.parse_gemini_token_prices(GEMINI_MARKDOC.read_text(), today=today, include_previews=True) == expected
+
+
+def test_fish_prices_fail_closed_on_unit_or_promo_change() -> None:
+    from datetime import UTC, datetime
+
+    now = datetime(2026, 12, 11, tzinfo=UTC)
+    for bad in (FISH_MARKDOWN.replace("UTF-8 bytes", "characters"), FISH_MARKDOWN.replace("$10.00", "$11.00"),
+                FISH_MARKDOWN.replace("`s2.1-pro`", "`s2-pro`")):
+        with pytest.raises(ValueError):
+            speech.parse_fish_byte_prices(bad, now=now)
 
 
 @pytest.mark.parametrize("old, new, message", [

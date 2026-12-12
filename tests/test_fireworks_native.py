@@ -5,6 +5,7 @@ from scripts.pricing.parsers import fireworks as parser
 from scripts.pricing.providers import fireworks as fw
 from tests.pinned_manifests import build_manifest_rows
 from trusted_router import catalog_ingest
+from trusted_router.model_kinds import model_kind
 from trusted_router.provider_contracts import (
     FIREWORKS_NATIVE_PROTOCOLS,
     provider_model_available_from_gateway_region,
@@ -64,11 +65,13 @@ def test_refresh_protocols_and_gcp_eligibility(monkeypatch, tmp_path):
     assert tier.completion_price_microdollars_per_million_tokens == 0
     assert 0 < tier.prompt_cached_price_microdollars_per_million_tokens < tier.prompt_price_microdollars_per_million_tokens
     assert models[rid].supports_decide and not models[rid].supports_chat
+    assert model_kind(models[rid]) == "decision"
     assert "qwen/qwen3-embedding-8b@fireworks/prepaid" in eps
     assert not any(ep.endswith("/byok") for ep in eps)
     monkeypatch.setattr(catalog_ingest, "_PROVIDER_MODELS_DIR", tmp_path)
     ranker = catalog_ingest._rerank_models()["fireworks/qwen3-reranker-8b"]
     assert ranker.supports_rerank and not ranker.supports_chat and not ranker.byok_available
+    assert model_kind(ranker) == "other"
     row = next(r for r in rows if r["id"] == rid)
     assert decision_manifest_price_is_valid(row)
     for bad in ({"upstream_id": "wrong"}, {"cached_input_token_price_per_m": -1}, {"cached_input_token_price_per_m": 50000}, {"model_type": "chat"}):

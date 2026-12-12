@@ -257,6 +257,46 @@ footer p {
   width: 100%;
 }
 
+.timing-list {
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  display: grid;
+  font-size: 12px;
+  gap: 8px;
+  padding: 14px 4px 4px;
+}
+
+.timing-row {
+  align-items: center;
+  color: var(--text);
+  display: grid;
+  gap: 12px;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr) 72px;
+}
+
+.timing-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.timing-track,
+.timing-bar {
+  background: var(--border);
+  border-radius: 2px;
+  display: block;
+  height: 6px;
+}
+
+.timing-bar {
+  background: var(--speed);
+}
+
+.timing-value {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
 .tooltip {
   background: #09111d;
   border: 1px solid var(--border-strong);
@@ -806,6 +846,16 @@ footer a {
 
   .segments {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .timing-row {
+    gap: 4px 10px;
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .timing-track {
+    grid-column: 1 / -1;
+    grid-row: 2;
   }
 
   .model-card {

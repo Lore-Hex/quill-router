@@ -460,8 +460,8 @@ def test_choose_app_static_asset_is_served(client: TestClient) -> None:
     assert "Choose with route-level facts." in response.text
     assert "Upstream privacy floor" in response.text
     assert 'id="providerCount"' in response.text
-    assert "/static/choose-app.css?v=3" in response.text
-    assert "/static/choose-app.js?v=9" in response.text
+    assert "/static/choose-app.css?v=4" in response.text
+    assert "/static/choose-app.js?v=10" in response.text
     assert "fonts.googleapis.com" not in response.text
     # Privacy floor defaults to Open (any provider), not ZDR.
     assert '<option value="0" selected>' in response.text
@@ -586,7 +586,7 @@ def test_public_models_page_is_a_ranked_searchable_price_explorer(
     assert "data-model-search" in body
     assert "data-model-sort" in body
     assert "Cached input is shown only" in body
-    for kind in ("text", "image", "video", "speech", "embeddings"):
+    for kind in ("text", "decision", "image", "video", "speech", "embeddings"):
         assert f'data-model-kind-tab="{kind}"' in body
     assert 'aria-label="Model catalog"' in body
     assert "/static/models.js" in body

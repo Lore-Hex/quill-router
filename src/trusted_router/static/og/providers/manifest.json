@@ -154,10 +154,10 @@
   },
   "cloudflare-workers-ai": {
     "card_version": 2,
-    "model_count": 15,
+    "model_count": 18,
     "name": "Cloudflare Workers AI",
     "privacy": "Zero retention",
-    "route_count": 15,
+    "route_count": 18,
     "route_mode": "Prepaid",
     "slug": "cloudflare-workers-ai"
   },
@@ -316,19 +316,19 @@
   },
   "fireworks": {
     "card_version": 2,
-    "model_count": 46,
+    "model_count": 49,
     "name": "Fireworks AI",
     "privacy": "Policy documented",
-    "route_count": 92,
+    "route_count": 95,
     "route_mode": "Prepaid + BYOK",
     "slug": "fireworks"
   },
   "fish-audio": {
     "card_version": 2,
-    "model_count": 2,
+    "model_count": 6,
     "name": "Fish Audio",
     "privacy": "Policy documented",
-    "route_count": 2,
+    "route_count": 6,
     "route_mode": "Prepaid",
     "slug": "fish-audio"
   },
@@ -361,10 +361,10 @@
   },
   "google-ai-studio": {
     "card_version": 2,
-    "model_count": 22,
+    "model_count": 27,
     "name": "Google AI Studio",
     "privacy": "Policy documented",
-    "route_count": 39,
+    "route_count": 44,
     "route_mode": "Prepaid + BYOK",
     "slug": "google-ai-studio"
   },
@@ -649,10 +649,10 @@
   },
   "neurometric": {
     "card_version": 2,
-    "model_count": 4,
+    "model_count": 5,
     "name": "Neurometric AI",
     "privacy": "Policy documented",
-    "route_count": 4,
+    "route_count": 5,
     "route_mode": "Prepaid",
     "slug": "neurometric"
   },
@@ -694,10 +694,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 13,
+    "model_count": 12,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 13,
+    "route_count": 12,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },

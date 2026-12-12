@@ -49,6 +49,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 from starlette.requests import Request
 
+from tests.gateway_origin_contract import MODEL_REGIONS, PROVIDER_REGIONS
 from tests.lifecycle_clock import CATALOG_CLOCK
 from tests.pinned_manifests import serve_committed_route, serve_manifest_rows
 from tests.test_gateway_authorize_spanner_operations import _seed_typed_gateway_store
@@ -390,79 +391,9 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
                         "us-central1", "us-east4", "us-west1", "europe-west4",
                         "aws-eu-west-1", "aws-eu-west-3", "azure-uaenorth", "azure-australiaeast",
                     }
-                # Independent release contract, not the production allowlist:
-                # these native adapters are deployed and credentialed on GCP only.
-                if provider in {"lyber", "doubleword"} or (provider, model) in {
-                    # Toolcall's native adapter was admitted only on GCP (#3082).
-                    ("scaledown", "scaledown/toolcall"),
-                    ("google-ai-studio", "google/gemini-decision-1"),
-                    ("regolo", "cloudflare/clef-flash"),
-                    ("cloudflare-workers-ai", "cloudflare/clairic"),
-                    # Release c50fb9d5: these exact new identities are GCP-only.
-                    ("tinfoil", "thinkingmachines/inkling-2-small"),
-                    # QCP #1092: Tinfoil's Qwen3 embedding identity, GCP fleet only.
-                    ("tinfoil", "qwen/qwen3-embedding-0.6b-tinfoil"),
-                    ("mistral", "mistralai/codestral-embed"),
-                    ("mistral", "mistralai/mistral-embed"),
-                    ("mistral", "mistralai/voxtral-mini-tts-3"),
-                    ("mistral", "mistralai/voxtral-mini-transcribe-3"),
-                    ("mistral", "mistralai/voxtral-small-transcribe-3"),
-                    # Baseten System One decisions (#2388): the adapter ships
-                    # with quill-cloud-proxy on the GCP fleet first.
-                    ("baseten", "decision-models/baseten-elephant-9b-latest"),
-                    ("baseten", "decision-models/baseten-mammoth-27b-latest"),
-                    ("baseten", "decision-models/baseten-joey-2b-latest"),
-                    ("baseten", "decision-models/baseten-bison-latest"),
-                    ("baseten", "decision-models/baseten-groundhog-latest"),
-                    ("perceptron-inc", "perceptron/perceptron-mk1.5"),
-                    ("bfl", "black-forest-labs/flux-3-image-klein"),
-                    ("bfl", "black-forest-labs/flux-3-image"),
-                    ("bfl", "black-forest-labs/flux-3-1-image"),
-                    ("tencent", "tencent/hy-image-v3.5-preview"),
-                    ("alibaba", "qwen/qwen-image-3"),
-                    ("alibaba", "qwen/qwen-image-3-pro"),
-                    ("alibaba", "qwen/qwen-image-2.1-pro"),
-                    ("alibaba", "qwen/qwen-image-2.1-turbo"),
-                    ("google-ai-studio", "google/gemini-nano-banana-3"),
-                    ("azure", "microsoft/microsoft-decision-1.1"),
-                    ("krea", "krea/krea-2-large"),
-                    ("krea", "krea/krea-2-medium-turbo"),
-                    ("recraft", "recraft/recraft-v4.1-flash-v2"),
-                    ("byteplus", "bytedance-seed/seedream-4.5"),
-                    ("byteplus", "bytedance-seed/seedream-5-0-flash"),
-                    ("byteplus", "bytedance-seed/seedream-5-0-pro"),
-                    ("deepinfra", "qwen/qwen3-reranker-0.6b"),
-                    ("elevenlabs", "elevenlabs/eleven-v4"),
-                    ("elevenlabs", "elevenlabs/eleven-v4-turbo"),
-                    ("elevenlabs", "elevenlabs/eleven-v3-conversational"),
-                    ("elevenlabs", "elevenlabs/eleven-flash-v2"),
-                    ("deepinfra", "qwen/qwen3-reranker-8b"),
-                    # Native Fireworks and Workers AI decision adapters: GCP only.
-                    ("fireworks", "fireworks/rune"),
-                    ("fireworks", "fireworks/qwen3-reranker-8b"),
-                    ("fireworks", "qwen/qwen3-embedding-8b"),
-                    ("cloudflare-workers-ai", "cloudflare/clef-2"),
-                    ("cloudflare-workers-ai", "cloudflare/clef"),
-                    ("cloudflare-workers-ai", "cloudflare/clef-omni"),
-                    ("deepinfra", "hexgrad/kokoro-82m"),
-                    ("deepinfra", "canopylabs/orpheus-3b-0.1-ft"),
-                    ("deepinfra", "sesame/csm-1b"),
-                    ("deepinfra", "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b"),
-                    ("deepinfra", "qwen/qwen3-asr-0.6b"),
-                    ("together", "nvidia/parakeet-tdt-0.6b-v3"),
-                    ("openai", "openai/gpt-transcribe"),
-                    ("elevenlabs", "elevenlabs/scribe-v2"),
-                    ("elevenlabs", "elevenlabs/scribe-v2-medical"),
-                    ("deepinfra", "qwen/qwen3-asr-1.7b"),
-                    ("deepinfra", "nvidia/nemotron-3.5-transcribe"),
-                    ("cohere", "cohere/command-r7b-12-2024"),
-                    ("cohere", "cohere/command-r-08-2024"),
-                    ("cohere", "cohere/command-r-plus-08-2024"),
-                    # NEAR AI's attestation re-pin (QCP #755) is live only on
-                    # the GCP fleet.
-                    ("near-ai", "z-ai/glm-5.3-flash"),
-                }:
-                    return body.region in {"us-central1", "us-east4", "us-west1", "europe-west4"}
+                regions = MODEL_REGIONS.get((provider, model), PROVIDER_REGIONS.get(provider))
+                if regions is not None:
+                    return body.region in regions
                 return old_available(provider, model, region)
 
             scope.setattr(module, "provider_model_available_from_gateway_region", reference_available)

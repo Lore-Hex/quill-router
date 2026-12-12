@@ -7,8 +7,8 @@
   <meta name="description" content="Compare TrustedRouter model tiers, live pricing, provider privacy, context, first-token latency, and full-answer time.">
   <meta name="robots" content="noindex,follow">
   <link rel="canonical" href="https://trustedrouter.com/choose">
-  <link rel="stylesheet" href="/static/choose-app.css?v=3">
-  <script src="/static/choose-app.js?v=9" defer></script>
+  <link rel="stylesheet" href="/static/choose-app.css?v=4">
+  <script src="/static/choose-app.js?v=10" defer></script>
 </head>
 <body>
   <div class="app-shell">
@@ -36,8 +36,8 @@
         <section class="chart-panel" aria-labelledby="chartTitle">
           <div class="section-heading">
             <div>
-              <h2 id="chartTitle">Models by tier</h2>
-              <p>Balance model tier, cost, and speed.</p>
+              <h2 id="chartTitle">Time to last token · 1K tokens</h2>
+              <p id="chartSummary" aria-live="polite"></p>
             </div>
             <div class="legend" aria-label="Provider route privacy legend">
               <span><i class="tier-dot tier-0"></i>Open</span>
@@ -46,9 +46,10 @@
               <span><i class="preference-dot"></i>Your mix</span>
             </div>
           </div>
-          <svg class="triangle" id="triangle" viewBox="0 0 1000 940" role="application" tabindex="0" aria-describedby="triangleHelp" aria-label="Model chart using model tier, route cost, and selected latency metric"></svg>
+          <svg class="triangle" id="triangle" viewBox="0 0 1000 940" role="application" tabindex="0" aria-describedby="triangleHelp" aria-label="Model tier, price and time to last token"></svg>
           <p class="sr-only" id="triangleHelp">Use Arrow Up for model tier, Arrow Left for cost, Arrow Right for speed, or Arrow Down to rebalance.</p>
           <div class="tooltip" id="tooltip" role="tooltip"></div>
+          <div class="timing-list" id="timingList" aria-label="Time comparison for top matches"></div>
         </section>
 
         <aside class="controls" aria-label="Model requirements">
@@ -87,7 +88,7 @@
             <div class="weights" aria-live="polite">
               <div class="weight quality"><strong id="qualityWeight">33</strong><span>Tier</span></div>
               <div class="weight cost"><strong id="costWeight">33</strong><span>Cost</span></div>
-              <div class="weight speed"><strong id="speedWeight">33</strong><span>Speed</span></div>
+              <div class="weight speed"><strong id="speedWeight">33</strong><span id="speedLabel">TTLT</span></div>
             </div>
           </fieldset>
         </aside>
@@ -107,7 +108,7 @@
     </main>
 
     <footer>
-      <p>Full-answer time is estimated from end-to-end benchmark speed. The fastest and cheapest providers may differ.</p>
+      <p>TTLT estimates a 1,000-token answer from end-to-end benchmarks or seven-day route data. The fastest and cheapest providers may differ.</p>
       <div>
         <a href="https://trust.trustedrouter.com" target="_blank" rel="noopener">Verify gateway</a>
         <a href="https://trustedrouter.com/models" target="_blank" rel="noopener">Full catalog</a>

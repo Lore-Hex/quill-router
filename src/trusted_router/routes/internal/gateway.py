@@ -1445,7 +1445,7 @@ def _authorize_gateway_sync_impl(
             raise api_error(400, "Invalid speech authorization metadata", ErrorType.BAD_REQUEST)
         try:
             speech_spec = SPEECH_MODELS[body.model]
-            speech_quote = speech_spec.quote(body.speech_input_characters)
+            speech_quote = speech_spec.quote(body.speech_input_characters, input_bytes=body.speech_input_bytes)
             if speech_spec.token_billed:
                 if body.estimated_input_tokens != 8192 or body.output_estimate != 16384:
                     raise ValueError("Token-billed speech requires its full token limits reserved")
@@ -1453,7 +1453,7 @@ def _authorize_gateway_sync_impl(
                 raise ValueError("Character-billed speech cannot include token usage")
         except ValueError as exc:
             raise api_error(400, str(exc), ErrorType.BAD_REQUEST) from exc
-    elif body.speech_input_characters is not None:
+    elif body.speech_input_characters is not None or body.speech_input_bytes is not None:
         raise api_error(400, "Speech usage requires the speech endpoint", ErrorType.BAD_REQUEST)
     def prepare_fingerprint() -> tuple[dict[str, Any], str]:
         fingerprint_body = dict(body_dict)
@@ -1725,6 +1725,17 @@ def _authorize_gateway_sync_impl(
     service_tier = candidate_outcome.service_tier
     model, endpoint = candidate_outcome.model, candidate_outcome.endpoint
     output_tokens = body.output_estimate
+    # These exact routes produce one 1K square, never an ordinary chat hold.
+    # Check the resolved endpoints as well as the public ID to cover aliases.
+    if (
+        body.model in _provider_contracts.GEMINI_1K_IMAGES
+        or endpoint.model_id in _provider_contracts.GEMINI_1K_IMAGES
+        or (is_image_request and any(
+            ep.model_id in _provider_contracts.GEMINI_1K_IMAGES for _, ep in endpoint_candidates
+        ))
+    ):
+        if not is_image_request or output_tokens != 1120:
+            raise api_error(400, "Single 1K image requires exactly 1120 output tokens", ErrorType.BAD_REQUEST)
     # Two figures (authorize_candidates.hold_output_tokens): the estimate is
     # the spend ceiling, the reservation is the credit hold. Every adjustment
     # below applies to both; they part only in the output tokens priced.

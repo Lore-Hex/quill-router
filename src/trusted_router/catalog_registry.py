@@ -211,7 +211,7 @@ from trusted_router.pricing import (  # noqa: F401 - re-exported for back-compat
     customer_fixed_price_microdollars,
     select_price_tier,
 )
-from trusted_router.provider_contracts import PREPAID_PROVIDER_HOLD_REASONS
+from trusted_router.provider_contracts import GCP_NATIVE_SPEECH, PREPAID_PROVIDER_HOLD_REASONS
 from trusted_router.provider_lifecycle import provider_model_retired
 from trusted_router.request_capabilities import normalize_request_capabilities
 from trusted_router.speech import SPEECH_MODELS
@@ -1386,7 +1386,7 @@ for _speech in SPEECH_MODELS.values():
             provider_policy="Azure Speech MAI preview; no route-specific ZDR commitment verified.",
             provider_policy_url="https://learn.microsoft.com/en-us/azure/ai-services/speech-service/mai-voices",
         )
-    if _speech.provider in {"deepinfra", "minimax"}:
+    if _speech.provider in {"deepinfra", "minimax"} or _speech.id in GCP_NATIVE_SPEECH:
         _MODEL_PROVIDER_PRIVACY_OVERRIDES[(_speech.id, _speech.provider)] = ModelProviderPrivacyOverride(
             privacy_tier=0, provider_zero_data_retention=False,
             provider_confidential_compute=False, provider_e2ee=False,
@@ -1403,7 +1403,12 @@ for _speech in SPEECH_MODELS.values():
         published_prompt_price_microdollars_per_million_tokens=customer_fixed_price_microdollars(_speech.input_token_cost),
         published_completion_price_microdollars_per_million_tokens=customer_fixed_price_microdollars(_speech.output_token_cost),
         documentation=ModelDocumentation(
-            description="Text-to-speech, billed from reported text input and audio output tokens." if _speech.token_billed else "Text-to-speech, billed per request over an attested connection." if _speech.request_cost_microdollars else "Text-to-speech, billed per input character, not per token.",
+            description=(
+                "Text-to-speech, billed from reported text input and audio output tokens." if _speech.token_billed
+                else "Text-to-speech, billed per UTF-8 input byte." if _speech.cost_microdollars_per_million_bytes
+                else "Text-to-speech, billed per request over an attested connection." if _speech.request_cost_microdollars
+                else "Text-to-speech, billed per input character, not per token."
+            ),
             input_format="POST /v1/audio/speech with model, input (text), voice, and response_format.",
             output_format="Raw audio bytes. Errors are JSON. See supported response_formats.",
             example_input='{"model":"' + _speech.id + '","input":"Hello!","voice":"' + _speech.voices[0] + '","response_format":"' + _speech.formats[0] + '"}',

@@ -141,21 +141,29 @@ for (const width of [1440, 390, 320]) {
 }
 
 for (const width of [1440, 390]) {
-  test(`type filters and media prices at ${width}px`, async ({ page }) => {
-    // Twelve full loads of the 900-model page.
+  // Every reload renders the entire catalog. Bound the number per test.
+  for (const kinds of [['image', 'video', 'speech'], ['embeddings', 'decision', 'text']]) {
+    test(`type filters for ${kinds.join(', ')} at ${width}px`, async ({ page }) => {
+      test.slow();
+      await page.setViewportSize({width, height: 900});
+      await page.goto('/models');
+      const cards = page.locator('[data-model-card]:visible');
+      for (const kind of kinds) {
+        // Phones scroll the tab row sideways; every type stays a tab.
+        await page.locator(`[data-model-kind-tab="${kind}"]`).click();
+        await expect(page).toHaveURL(new RegExp(`makes=${kind}`));
+        const visibleKinds = await cards.evaluateAll(rows => rows.map(row => row.dataset.kind));
+        expect([...new Set(visibleKinds)]).toEqual([kind]);
+        await page.reload();
+        await expect(page.locator('[data-model-explorer]')).toHaveAttribute('data-active-kind', kind);
+      }
+    });
+  }
+
+  test(`media prices at ${width}px`, async ({ page }) => {
     test.slow();
     await page.setViewportSize({width, height: 900});
-    await page.goto('/models?makes=image');
     const cards = page.locator('[data-model-card]:visible');
-    for (const kind of ['image', 'video', 'speech', 'embeddings', 'text']) {
-      // Phones scroll the tab row sideways; every type stays a tab.
-      await page.locator(`[data-model-kind-tab="${kind}"]`).click();
-      await expect(page).toHaveURL(new RegExp(`makes=${kind}`));
-      expect(await cards.count()).toBeGreaterThan(0);
-      for (const card of await cards.all()) await expect(card).toHaveAttribute('data-kind', kind);
-      await page.reload();
-      await expect(page.locator('[data-model-explorer]')).toHaveAttribute('data-active-kind', kind);
-    }
     for (const [kind, unit] of [['image', '/image'], ['video', '/sec']]) {
       await page.goto(`/models?makes=${kind}&sort=price`);
       const priced = cards.filter({has: page.locator(`[data-col="price"]`)}).first();

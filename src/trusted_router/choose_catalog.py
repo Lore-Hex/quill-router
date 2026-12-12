@@ -8,10 +8,14 @@ credential path, privacy tier, and integer microdollar price for every route.
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Mapping
+from datetime import datetime, timedelta
+from functools import cache
 from typing import Any
 
+from trusted_router import model_ranking
 from trusted_router.catalog import (
     ADVANCED_MODEL_ID,
     ADVISOR_MODEL_ID,
@@ -124,12 +128,35 @@ _PICKER_TIERS = (EFFICIENT_MODEL_ID, PROFESSIONAL_MODEL_ID, ADVANCED_MODEL_ID, F
 _TASK_OUTPUT_TOKENS = 1_000
 
 
+@cache
+def _load_route_evidence() -> tuple[datetime, list[dict[str, Any]]]:
+    # The reviewed evidence file is pinned for the lifetime of a release.
+    return model_ranking.validate_evidence(json.loads(model_ranking.EVIDENCE_PATH.read_text()))
+
+
+def _prepaid_task_rates(now: datetime) -> dict[tuple[str, str], float]:
+    generated, rows = _load_route_evidence()
+    if not timedelta(0) <= now - generated < model_ranking.MAX_AGE:
+        return {}
+    # No prompt size is known here. Take the best-sampled eligible workload
+    # band for each exact route, not the fastest band or a provider-wide rate.
+    best: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in rows:
+        if row["tps_milli"] is None:
+            continue
+        key = (row["model"], row["provider"])
+        if key not in best or row["throughput_samples"] > best[key]["throughput_samples"]:
+            best[key] = row
+    return {key: row["tps_milli"] / 1000 for key, row in best.items()}
+
+
 def choose_catalog_payload(*, test_mode: bool = False) -> dict[str, Any]:
     catalog_models = _public_chat_models()
     measured = measured_snapshot(test_mode=test_mode)
     payload = build_choose_catalog_payload(
         catalog_models=catalog_models,
         measured=measured,
+        prepaid_rates=_prepaid_task_rates(utcnow()),
     )
     payload["catalog_breadth_label"] = public_catalog_claim()
     return payload
@@ -139,7 +166,9 @@ def build_choose_catalog_payload(
     *,
     catalog_models: list[Model],
     measured: Mapping[str, Any],
+    prepaid_rates: Mapping[tuple[str, str], float] | None = None,
 ) -> dict[str, Any]:
+    rates = prepaid_rates or {}
     tiers = {
         model_id: {"tier": tier_id.split("/")[1], "score": level}
         for level, tier_id in enumerate(_PICKER_TIERS, start=1)
@@ -158,6 +187,8 @@ def build_choose_catalog_payload(
         catalog_route_count += len(endpoints)
         catalog_provider_slugs.update(endpoint.provider for endpoint in endpoints)
         quality = tiers.get(model.id)
+        # Supplement the active catalog, never revive a model solely from
+        # historical traffic or pull in its unmeasured sibling routes.
         if not endpoints or (quality is None and not any(
             (model.id, endpoint.provider) in measured_by_route for endpoint in endpoints
         )):
@@ -167,6 +198,7 @@ def build_choose_catalog_payload(
                 model.id,
                 endpoint,
                 measured_by_route.get((model.id, endpoint.provider)),
+                rates.get((model.id, endpoint.provider)) if endpoint.usage_type == "Credits" else None,
             )
             for endpoint in endpoints
         ]
@@ -262,18 +294,27 @@ def _endpoint_row(
     model_id: str,
     endpoint: ModelEndpoint,
     measured: Mapping[str, Any] | None,
+    prepaid_rate: float | None = None,
 ) -> dict[str, Any]:
     provider = PROVIDERS[endpoint.provider]
     tier = endpoint_privacy_tier(endpoint)
     policy_url = endpoint_provider_policy_url(endpoint)
-    performance = None
-    if measured is not None:
+    performance: dict[str, Any] | None = None
+    if measured is not None or prepaid_rate is not None:
+        measured = measured or {}
         performance = {
             "sample_count": int(measured.get("sample_count") or 0),
             "uptime": measured.get("uptime"),
             **_latency_metrics(measured),
             "last_seen": measured.get("last_seen"),
         }
+        # Like the probes, streamed generation speed is output / total elapsed.
+        # A short first-token time alone never implies a fast completion.
+        if performance["estimated_ttlt_ms"] is None and prepaid_rate and prepaid_rate > 0:
+            estimate = round(1000 * _TASK_OUTPUT_TOKENS / prepaid_rate)
+            if estimate >= (performance["p50_ttft_ms"] or 1):
+                performance["estimated_ttlt_ms"] = estimate
+                performance["ttlt_source"] = "prepaid_7d"
     return {
         "provider": endpoint.provider,
         "provider_name": provider.name,
