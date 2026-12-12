@@ -130,7 +130,8 @@ details[open] summary::after{color:var(--deep-purple)}
 dialog::backdrop{background:rgba(21,19,17,.72);backdrop-filter:none}
 /* Sign-up box: 520 px, never wider than the screen less 16 px each side. */
 .signup-box{width:100%;max-width:552px;padding:16px}
-.signup-box[data-mode="start"] [data-for="key"],.signup-box[data-mode="key"] [data-for="start"]{display:none}
+.signup-box [data-for]{display:none}
+.signup-box[data-mode="start"] [data-for~="start"],.signup-box[data-mode="signin"] [data-for~="signin"],.signup-box[data-mode="key"] [data-for~="key"]{display:revert}
 .signup-box .mbox{padding:40px;color:var(--ink)}
 .signup-box .x{top:16px;right:16px;width:44px;height:44px;border:1.5px solid var(--ink);color:var(--ink);font-size:26px;cursor:pointer}
 .signup-box .x:hover{background:var(--ink);color:var(--cream)}
