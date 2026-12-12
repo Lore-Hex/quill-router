@@ -8,10 +8,10 @@ credential path, privacy tier, and integer microdollar price for every route.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any
 
-from trusted_router.ai_iq import ai_iq_catalog_payload
 from trusted_router.catalog import (
     ADVANCED_MODEL_ID,
     ADVISOR_MODEL_ID,
@@ -119,32 +119,16 @@ _ROUTE_DESCRIPTIONS = {
     ),
 }
 
-_DIMENSION_TAGS = {
-    "abstract-reasoning": "reasoning",
-    "mathematical-reasoning": "math",
-    "scientific-reasoning": "science",
-    "frontend-engineering": "coding",
-    "backend-engineering": "coding",
-    "computer-use": "agentic",
-    "reliability": "reliable",
-    "multimodal": "vision",
-}
-
-_AI_IQ_TASK_OUTPUT_TOKENS = 1_000
-_AI_IQ_SPEED_URL = "https://aiiq.org/speed/"
+# These are ordinal routing tiers, not independent benchmark scores.
+_PICKER_TIERS = (EFFICIENT_MODEL_ID, PROFESSIONAL_MODEL_ID, ADVANCED_MODEL_ID, FRONTIER_MODEL_ID)
+_TASK_OUTPUT_TOKENS = 1_000
 
 
 def choose_catalog_payload(*, test_mode: bool = False) -> dict[str, Any]:
     catalog_models = _public_chat_models()
-    quality = ai_iq_catalog_payload(
-        (model.id for model in catalog_models),
-        test_mode=test_mode,
-    )
     measured = measured_snapshot(test_mode=test_mode)
     payload = build_choose_catalog_payload(
         catalog_models=catalog_models,
-        quality_models=quality.get("models", {}),
-        quality_updated_at=quality.get("updated_at", ""),
         measured=measured,
     )
     payload["catalog_breadth_label"] = public_catalog_claim()
@@ -154,10 +138,13 @@ def choose_catalog_payload(*, test_mode: bool = False) -> dict[str, Any]:
 def build_choose_catalog_payload(
     *,
     catalog_models: list[Model],
-    quality_models: Mapping[str, Mapping[str, Any]],
-    quality_updated_at: str,
     measured: Mapping[str, Any],
 ) -> dict[str, Any]:
+    tiers = {
+        model_id: {"tier": tier_id.split("/")[1], "score": level}
+        for level, tier_id in enumerate(_PICKER_TIERS, start=1)
+        for model_id in TIER_MODEL_ORDERS[tier_id]
+    }
     measured_by_route = {
         (str(row.get("model", "")), str(row.get("provider", ""))): row
         for row in measured.get("models", [])
@@ -170,8 +157,10 @@ def build_choose_catalog_payload(
         endpoints = list(endpoints_for_model(model.id))
         catalog_route_count += len(endpoints)
         catalog_provider_slugs.update(endpoint.provider for endpoint in endpoints)
-        quality = quality_models.get(model.id)
-        if quality is None or not endpoints or _positive_quality_score(quality) is None:
+        quality = tiers.get(model.id)
+        if not endpoints or (quality is None and not any(
+            (model.id, endpoint.provider) in measured_by_route for endpoint in endpoints
+        )):
             continue
         endpoint_rows = [
             _endpoint_row(
@@ -181,6 +170,11 @@ def build_choose_catalog_payload(
             )
             for endpoint in endpoints
         ]
+        if quality is None and not any(
+            perf.get("p50_ttft_ms") or perf.get("estimated_ttlt_ms")
+            for row in endpoint_rows if (perf := row["performance"])
+        ):
+            continue
         endpoint_rows.sort(
             key=lambda row: (
                 -int(row["privacy_tier"]),
@@ -196,22 +190,21 @@ def build_choose_catalog_payload(
                 "name": model.name,
                 "context_length": model.context_length,
                 "open_weights": model_open_weights(model),
-                "quality": _quality_row(quality),
-                "tags": _model_tags(model.id, quality),
+                "quality": quality,
+                "tags": _model_tags(model.id),
                 "endpoints": endpoint_rows,
             }
         )
 
     models.sort(
         key=lambda row: (
-            -int(row["quality"]["score"]),
+            -int(row["quality"]["score"]) if row["quality"] else 0,
             str(row["name"]).lower(),
             str(row["id"]),
         )
     )
     return {
         "generated_at": utcnow().isoformat().replace("+00:00", "Z"),
-        "quality_updated_at": quality_updated_at,
         "performance_updated_at": str(measured.get("generated_at", "")),
         "catalog_model_count": len(catalog_models),
         "catalog_provider_count": len(catalog_provider_slugs),
@@ -239,6 +232,32 @@ def _public_chat_models() -> list[Model]:
     )
 
 
+def _latency_metrics(measured: Mapping[str, Any]) -> dict[str, int | None]:
+    def median(key: str, count: str) -> float | None:
+        value = measured.get(key)
+        samples = measured.get(count)
+        if (
+            not isinstance(samples, int)
+            or samples < 2
+            or isinstance(value, bool)
+            or not isinstance(value, (float, int))
+            or not math.isfinite(value)
+            or value <= 0
+        ):
+            return None
+        return float(value)
+
+    ttft = median("p50_ttft_ms", "ttft_sample_count")
+    speed = median("p50_tokens_per_second", "throughput_sample_count")
+    # The leaderboard's effective long-probe rate already includes startup.
+    # Normalize to the same answer length without adding first-token latency twice.
+    estimate = 1000 * _TASK_OUTPUT_TOKENS / speed if speed else None
+    return {
+        "p50_ttft_ms": round(ttft) if ttft else None,
+        "estimated_ttlt_ms": round(estimate) if estimate and estimate >= (ttft or 0) else None,
+    }
+
+
 def _endpoint_row(
     model_id: str,
     endpoint: ModelEndpoint,
@@ -252,7 +271,7 @@ def _endpoint_row(
         performance = {
             "sample_count": int(measured.get("sample_count") or 0),
             "uptime": measured.get("uptime"),
-            "p50_ttft_ms": measured.get("p50_ttft_ms"),
+            **_latency_metrics(measured),
             "last_seen": measured.get("last_seen"),
         }
     return {
@@ -277,65 +296,8 @@ def _endpoint_row(
     }
 
 
-def _quality_row(quality: Mapping[str, Any]) -> dict[str, Any]:
-    dimensions = quality.get("dimensions")
-    return {
-        "score": int(quality.get("iq") or 0),
-        "rank": int(quality["rank"]) if quality.get("rank") is not None else None,
-        "url": str(quality.get("url") or ""),
-        "source": "AI IQ",
-        "dimensions": dict(dimensions) if isinstance(dimensions, Mapping) else {},
-        "task_speed": _task_speed_row(quality),
-    }
-
-
-def _task_speed_row(quality: Mapping[str, Any]) -> dict[str, Any] | None:
-    speed = quality.get("speed")
-    if not isinstance(speed, Mapping):
-        return None
-    response_time = _positive_number(speed.get("response_time_seconds"))
-    throughput = _positive_number(speed.get("median_tokens_per_second"))
-    if response_time is None or throughput is None:
-        return None
-    completion_time = response_time + (_AI_IQ_TASK_OUTPUT_TOKENS / throughput)
-    return {
-        "response_time_seconds": round(response_time, 2),
-        "median_tokens_per_second": round(throughput, 2),
-        "task_output_tokens": _AI_IQ_TASK_OUTPUT_TOKENS,
-        "completion_time_seconds": round(completion_time, 2),
-        "source": "AI IQ",
-        "url": _AI_IQ_SPEED_URL,
-    }
-
-
-def _positive_number(value: Any) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
-        return None
-    return float(value)
-
-
-def _positive_quality_score(quality: Mapping[str, Any]) -> int | None:
-    value = quality.get("iq")
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)) and value > 0:
-        return int(value)
-    return None
-
-
-def _model_tags(model_id: str, quality: Mapping[str, Any]) -> list[str]:
-    dimensions = quality.get("dimensions")
-    ranked_dimensions: list[tuple[str, int]] = []
-    if isinstance(dimensions, Mapping):
-        for name, value in dimensions.items():
-            if isinstance(value, int | float):
-                ranked_dimensions.append((str(name), int(value)))
-    ranked_dimensions.sort(key=lambda item: (-item[1], item[0]))
+def _model_tags(model_id: str) -> list[str]:
     tags: list[str] = []
-    for name, _score in ranked_dimensions:
-        tag = _DIMENSION_TAGS.get(name, name.replace("-", " "))
-        if tag not in tags:
-            tags.append(tag)
     lowered = model_id.lower()
     for needle, tag in (
         ("coder", "coding"),

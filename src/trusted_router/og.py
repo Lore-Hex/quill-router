@@ -148,7 +148,7 @@ def choose_og_image_svg(_settings: Settings) -> str:
     has no colour-emoji support, so vertex meaning is carried by labels."""
     return f"""<svg xmlns="http://www.w3.org/2000/svg" width="{OG_IMAGE_WIDTH}" height="{OG_IMAGE_HEIGHT}" viewBox="0 0 {OG_IMAGE_WIDTH} {OG_IMAGE_HEIGHT}" role="img" aria-label="Choose a model on the iron triangle">
   <title>Choose a model — smart, cheap, fast</title>
-  <desc>TrustedRouter compares independently scored models with exact live provider route facts.</desc>
+  <desc>TrustedRouter compares model tiers with exact live provider route facts.</desc>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="#07131f"/>

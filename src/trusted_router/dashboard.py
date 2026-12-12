@@ -26,7 +26,6 @@ from trusted_router.agent_cost_guides import (
     gateway_cost_context,
     opencode_context,
 )
-from trusted_router.ai_iq import ai_iq_for_model
 from trusted_router.bedrock_group_buy import (
     BEDROCK_GROUP_BUY_SPEND_SOURCES,
     BedrockGroupBuyPublicSnapshot,
@@ -1449,15 +1448,14 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         og_card="choose.png",
         title="Choose a Model — Smart, Cheap, Fast",
         description=(
-            "Describe your task and privacy needs and compare independently scored models "
+            "Describe your task and privacy needs and compare TrustedRouter model tiers "
             "against live price, provider, privacy, and performance data."
         ),
         faq_items=(
             (
                 "How do you decide which model fits?",
-                "Tell us the task and we estimate the intelligence it needs (simple to "
-                "frontier), the latency you can tolerate (real-time to overnight), and a "
-                "privacy floor. We keep only models with an exact provider route that clears "
+                "We suggest a model tier and latency target based on the task. "
+                "We keep only models with an exact provider route that clears "
                 "the selected floor, then rank them by the smart/cheap/fast tradeoff.",
             ),
             (
@@ -1470,9 +1468,9 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "Which models are fastest?",
-                "The picker uses recent measured median throughput and time to first token for "
-                "the exact provider routes that satisfy your privacy selection. Unmeasured "
-                "routes are labeled instead of receiving an invented speed.",
+                "Compare measured median time to first token or estimated time to last token "
+                "for a 1,000-token answer. Only provider routes that satisfy your privacy and "
+                "latency limits qualify. Routes without data can appear with no latency limit.",
             ),
             (
                 "Do I have to pick one model?",
@@ -5191,22 +5189,15 @@ def public_models_html(settings: Settings, *, model_filter: str = "all") -> str:
     )
 
 
-def _model_discovery_sort_key(model: Mapping[str, object]) -> tuple[int, int, int, str]:
+def _model_discovery_sort_key(model: Mapping[str, object]) -> tuple[int, int, str]:
     model_id = str(model["id"])
     featured_rank = _MODEL_DISCOVERY_PRIORITY_INDEX.get(model_id)
     if featured_rank is not None:
-        return (0, featured_rank, 0, "")
-    ai_iq = model.get("ai_iq")
-    ai_iq_rank = 1_000_000
-    if isinstance(ai_iq, Mapping):
-        try:
-            ai_iq_rank = int(ai_iq.get("rank", ai_iq_rank))
-        except (TypeError, ValueError):
-            pass
+        return (0, featured_rank, "")
     section = 2 if model.get("is_meta") else 1
     raw_provider_count = model.get("provider_count")
     provider_count = raw_provider_count if isinstance(raw_provider_count, int) else 0
-    return (section, ai_iq_rank, -provider_count, str(model["name"]).casefold())
+    return (section, -provider_count, str(model["name"]).casefold())
 
 
 def public_benchmarks_html(settings: Settings) -> str:
@@ -6115,7 +6106,7 @@ def public_model_section_html(settings: Settings, model_id: str, section: str) -
             model=model_view,
             section=section,
             section_label=label,
-            benchmark_links=_benchmark_links(model, test_mode=test_mode),
+            benchmark_links=_benchmark_links(model),
             benchmark_scores=scores_for_model(model.id),
             measured=measured,
             json_ld_blob=_model_section_json_ld(
@@ -6519,7 +6510,7 @@ def llms_txt(settings: Settings) -> str:
         *_llms_launch_offer_lines(domain),
         "- Text and embedding prepaid pricing is provider cost + 5.5%, with a $0.01 per million token floor. Video generation is the direct provider quote + 20%. There is no subscription.",
         (
-            "- Model pages include providers, pricing, performance, uptime, AI IQ links, "
+            "- Model pages include providers, pricing, performance, uptime, "
             "API quickstarts, and benchmark links."
         ),
         (
@@ -6982,9 +6973,6 @@ def _model_view(model: Model, *, test_mode: bool = False) -> dict[str, object]:
     context_length = published_context_length(model) if is_meta else model.context_length
     endpoints = _credits_endpoints(endpoints_for_model(model.id)) if not is_meta else []
     route_endpoints = _credits_endpoints(_model_route_endpoints(model))
-    ai_iq = (
-        ai_iq_for_model(model.id, test_mode=test_mode) if model.id not in META_MODEL_IDS else None
-    )
     if (
         is_meta
         and model.prompt_price_microdollars_per_million_tokens == 0
@@ -7115,7 +7103,6 @@ def _model_view(model: Model, *, test_mode: bool = False) -> dict[str, object]:
         "canonical_model_id": canonical_orchestration_model_id(model.id),
         "providers": providers,
         "provider_count": len(providers),
-        "ai_iq": ai_iq,
         "us_provider_available": model_us_provider_available(model),
         "eu_focused_provider_available": model_eu_focused_provider_available(model),
         "search_text": " ".join(
@@ -7496,7 +7483,6 @@ def _model_detail_view(
         if credits_endpoints is not None
         else _credits_endpoints(endpoints_for_model(model.id))
     )
-    ai_iq = None if is_meta else ai_iq_for_model(model.id, test_mode=test_mode)
     candidate_models = []
     if not model.hidden_public_metadata:
         candidate_models = [
@@ -7619,7 +7605,6 @@ def _model_detail_view(
             ),
             None,
         ),
-        "ai_iq": ai_iq,
         "is_meta": is_meta,
         "configuration_hidden": model.hidden_public_metadata,
         "usage_estimation": provider_usage_estimation_policy(model.provider),
@@ -7845,22 +7830,9 @@ def _sample_count(row: Mapping[str, object]) -> int:
     return 0
 
 
-def _benchmark_links(model: Model, *, test_mode: bool = False) -> list[dict[str, str]]:
+def _benchmark_links(model: Model) -> list[dict[str, str]]:
     provider_links = list(_PROVIDER_MODEL_INFO_LINKS.get(model.provider, ()))
     model_links = list(_MODEL_SPECIFIC_BENCHMARK_LINKS.get(model.id, ()))
-    ai_iq = ai_iq_for_model(model.id, test_mode=test_mode)
-    ai_iq_links: list[dict[str, str]] = []
-    if ai_iq and ai_iq.get("url"):
-        label = "AI IQ profile"
-        if ai_iq.get("iq"):
-            label = f"AI IQ profile · IQ {ai_iq['iq']}"
-        ai_iq_links.append(
-            {
-                "label": label,
-                "href": str(ai_iq["url"]),
-                "kind": "Independent model IQ score",
-            }
-        )
     return [
         {
             "label": "TrustedRouter performance page",
@@ -7872,7 +7844,6 @@ def _benchmark_links(model: Model, *, test_mode: bool = False) -> list[dict[str,
             "href": f"/models/{model.id}/uptime",
             "kind": "TrustedRouter measurement",
         },
-        *ai_iq_links,
         *model_links,
         *provider_links,
         *_BENCHMARK_INDEX_LINKS,
@@ -8565,23 +8536,6 @@ def _comparison_board(
             speeds,
             "high",
         )
-    # The AI IQ feed can list a model before it has a score: only a scored
-    # entry counts as rated.
-    iqs = tuple(
-        iq if iq and iq.get("iq") is not None else None
-        for iq in (cast(Any, view.get("ai_iq")) for view in views)
-    )
-    if any(iqs):
-        add(
-            "ai_iq",
-            "AI IQ",
-            tuple(
-                cell(f"IQ {iq['iq']}", f"#{iq['rank']} on AI IQ" if iq.get("rank") else "", href=str(iq.get("url") or "")) if iq else cell("Unrated", muted=True)
-                for iq in iqs
-            ),
-            tuple(float(iq["iq"]) if iq else None for iq in iqs),
-            "high",
-        )
     route_counts = (cast(int, comparison["left_routes"]), cast(int, comparison["right_routes"]))
     add(
         "routes",
@@ -8920,7 +8874,6 @@ def _provider_model_rows(provider_slug: str, *, test_mode: bool = False) -> list
                     endpoints,
                     "completion_price_microdollars_per_million_tokens",
                 ),
-                "ai_iq": ai_iq_for_model(model.id, test_mode=test_mode),
             }
         )
     return sorted(rows, key=lambda row: str(row["id"]))

@@ -1,8 +1,9 @@
 {
   "revision": "ddfbd1e62",
+  "removed_public_routes": ["/ai-iq/models.json"],
   "combined/False": {
-    "routes_sha256": "230dcb3badb98486f34f1872af5de49ffde570ce37256b36e2ba5025378f77fc",
-    "route_count": 865,
+    "routes_sha256": "3bd1b9c49880d8ad0440bb946c50eb9a83a19ca0f88fd7e88b4573057bdf1d18",
+    "route_count": 864,
     "startup": [
       "create_app.<locals>._warm_stage_d_policy"
     ],
@@ -19,8 +20,8 @@
     ]
   },
   "combined/True": {
-    "routes_sha256": "b1bdac6b5e9635179d09c127843aef636baa510f74b70f4bc637b0fd61550ecb",
-    "route_count": 869,
+    "routes_sha256": "e462a22f7b0c13e7c0ee1473b41ae427bba6f238f67e3af838f4e3c76fa92beb",
+    "route_count": 868,
     "startup": [
       "install.<locals>.start",
       "create_app.<locals>._warm_stage_d_policy",
@@ -49,8 +50,8 @@
     ]
   },
   "public/False": {
-    "routes_sha256": "2f76a369a78e60c0d84b0adac3974dcc96df8d95008e570a448b98ee5a061f66",
-    "route_count": 370,
+    "routes_sha256": "f04abc2c13e2aa83fbcc1e644b870f05cb8de1be6cc5364ce05dbed004ea1e46",
+    "route_count": 369,
     "startup": [],
     "shutdown": [
       "create_app.<locals>._close_post_commit"
@@ -64,8 +65,8 @@
     ]
   },
   "public/True": {
-    "routes_sha256": "2f76a369a78e60c0d84b0adac3974dcc96df8d95008e570a448b98ee5a061f66",
-    "route_count": 370,
+    "routes_sha256": "f04abc2c13e2aa83fbcc1e644b870f05cb8de1be6cc5364ce05dbed004ea1e46",
+    "route_count": 369,
     "startup": [],
     "shutdown": [
       "create_app.<locals>._close_post_commit"
@@ -188,8 +189,8 @@
     ]
   },
   "observer/False": {
-    "routes_sha256": "0f08a6ab61b1b732a456b13bd77335416b02a801740dd44f145c98ae54c31605",
-    "route_count": 372,
+    "routes_sha256": "12e8287fd6d724b4aac174b652c31ed8e04444bf0aa4edef5ecb855ac1e829fc",
+    "route_count": 371,
     "startup": [],
     "shutdown": [
       "create_app.<locals>._close_post_commit"
@@ -203,8 +204,8 @@
     ]
   },
   "observer/True": {
-    "routes_sha256": "0f08a6ab61b1b732a456b13bd77335416b02a801740dd44f145c98ae54c31605",
-    "route_count": 372,
+    "routes_sha256": "12e8287fd6d724b4aac174b652c31ed8e04444bf0aa4edef5ecb855ac1e829fc",
+    "route_count": 371,
     "startup": [
       "create_app.<locals>._start_synthetic_loop",
       "create_app.<locals>._start_remediator_loop"

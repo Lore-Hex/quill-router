@@ -582,9 +582,9 @@ test("model picker applies privacy to exact provider routes", async ({ page }) =
   await page.goto("/choose");
   const picker = page.frameLocator("#tr-choose-frame");
 
-  await expect(picker.locator("#loadState")).toContainText("independently scored models");
+  await expect(picker.locator("#loadState")).toContainText("comparable models");
   await expect(picker.locator("#providerCount")).not.toHaveText("...");
-  await picker.getByRole("button", { name: /Simple/ }).click();
+  await picker.getByRole("button", { name: /All tiers/ }).click();
   await picker.getByRole("button", { name: /Any/ }).click();
   await picker.locator("#privacy").selectOption("3");
 
@@ -615,9 +615,67 @@ test("model picker applies privacy to exact provider routes", async ({ page }) =
   expect(zdrRouteLabels.every((label) => !label.endsWith("· Open"))).toBe(true);
 });
 
+test("model picker separates first token from task time and respects route filters", async ({ page }) => {
+  await page.route("**/choose/catalog.json", async (route) => {
+    const payload = await (await route.fetch()).json();
+    const model = payload.models[0];
+    const base = model.endpoints[0];
+    const endpoint = (provider, first, full, zdr = true) => ({
+      ...base, provider, provider_name: provider, zero_data_retention: zdr,
+      privacy_tier: zdr ? 2 : 0,
+      performance: { p50_ttft_ms: first, estimated_ttlt_ms: full },
+    });
+    model.endpoints = [
+      endpoint("FastStart", 100, 25000),
+      endpoint("FastFinish", 1200, 8000),
+      endpoint("NoData", null, null),
+      endpoint("Ineligible", 50, 3000, false),
+    ];
+    payload.models = [model];
+    await route.fulfill({ json: payload });
+  });
+  await page.goto("/static/choose-app.html");
+  await page.locator("#privacy").selectOption("2");
+  await page.getByRole("button", { name: /Quick/ }).click();
+  const metric = page.locator(".model-card .route-latency").first();
+  await expect(metric).toHaveText("~8.0 s TTLT (1K) · 1200 ms TTFT via FastFinish");
+  await expect(page.locator(".model-card .provider-route")).toHaveCount(1);
+  await page.getByRole("button", { name: /First token/ }).click();
+  await expect(metric).toHaveText("100 ms TTFT · ~25.0 s TTLT (1K) via FastStart");
+  await expect(page.locator(".model-card .provider-route")).toHaveCount(1);
+  await page.getByRole("button", { name: /Any/ }).click();
+  await expect(page.locator(".model-card .provider-route")).toHaveCount(3);
+  await expect(page.locator(".model-card")).not.toContainText("Ineligible");
+  await expect(page.locator('a[href*="aiiq.org"]')).toHaveCount(0);
+});
+
+test("model picker ranks measured models without inventing tiers", async ({ page }) => {
+  await page.route("**/choose/catalog.json", async (route) => {
+    const payload = await (await route.fetch()).json();
+    const base = payload.models[0];
+    const measured = (name, first, full) => ({
+      ...base, id: name, name, quality: null,
+      endpoints: [{
+        ...base.endpoints[0],
+        performance: { p50_ttft_ms: first, estimated_ttlt_ms: full },
+      }],
+    });
+    payload.models = [measured("Starts first", 100, 40000), measured("Ends first", 700, 6000)];
+    await route.fulfill({ json: payload });
+  });
+  await page.goto("/static/choose-app.html");
+  const top = page.locator(".model-card.top");
+  await expect(top).toContainText("Ends first");
+  await expect(top.locator(".tier-label")).toHaveText("Unranked");
+  await page.getByRole("button", { name: /First token/ }).click();
+  await expect(top).toContainText("Starts first");
+  await page.getByRole("button", { name: /Frontier only/ }).click();
+  await expect(page.locator(".model-card")).toHaveCount(0);
+});
+
 test("model picker triangle is keyboard adjustable", async ({ page }) => {
   await page.goto("/static/choose-app.html");
-  await expect(page.locator("#loadState")).toContainText("independently scored models");
+  await expect(page.locator("#loadState")).toContainText("comparable models");
 
   const before = Number(await page.locator("#qualityWeight").textContent());
   await page.locator("#triangle").focus();
@@ -651,13 +709,13 @@ test("model picker keeps catalog claims stable and evaluated and matching counts
   await expect(page.locator("#providerCount")).toHaveText("100+");
   await expect(page.locator("#evaluatedCount")).toHaveText("37");
   await expect(page.locator("#loadText")).toHaveText(
-    "37 independently scored models matched against 700+ model and routing IDs across 100+ providers.",
+    "37 comparable models matched against 700+ model and routing IDs across 100+ providers.",
   );
-  await page.getByRole("button", { name: /Simple/ }).click();
+  await page.getByRole("button", { name: /All tiers/ }).click();
   await page.getByRole("button", { name: /Any/ }).click();
   await expect(page.locator(".model-card").first()).toBeVisible();
   await expect(page.locator("#resultsTitle")).toHaveText(
-    `Matches · ${matchingCount} independently scored model${matchingCount === 1 ? "" : "s"}`,
+    `Matches · ${matchingCount} comparable model${matchingCount === 1 ? "" : "s"}`,
   );
 });
 
@@ -676,8 +734,8 @@ test("model picker Confidential requires ZDR even when compute and E2EE are veri
     await route.fulfill({ json: payload });
   });
   await page.goto("/static/choose-app.html");
-  await expect(page.locator("#loadState")).toContainText("independently scored models");
-  await page.getByRole("button", { name: /Simple/ }).click();
+  await expect(page.locator("#loadState")).toContainText("comparable models");
+  await page.getByRole("button", { name: /All tiers/ }).click();
   await page.getByRole("button", { name: /Any/ }).click();
   await expect(page.locator(".model-card").first()).toBeVisible();
   await page.locator("#privacy").selectOption("3");
@@ -702,7 +760,7 @@ test("model picker fails closed when route facts are unavailable", async ({ page
 test("model picker has no horizontal overflow at mobile width", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/static/choose-app.html");
-  await expect(page.locator("#loadState")).toContainText("independently scored models");
+  await expect(page.locator("#loadState")).toContainText("comparable models");
 
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth - window.innerWidth,

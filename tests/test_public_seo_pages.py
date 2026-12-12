@@ -110,7 +110,7 @@ def test_robots_and_sitemap_are_public(client: TestClient) -> None:
         "<loc>https://trustedrouter.com/blog/keep-doing-biology-with-prometheus</loc>" in core.text
     )
     assert (
-        "<loc>https://trustedrouter.com/blog/trustedrouter-mcp-llm-advisor-ai-iq</loc>" in core.text
+        "<loc>https://trustedrouter.com/blog/trustedrouter-mcp-llm-advisor</loc>" in core.text
     )
     assert (
         "<loc>https://trustedrouter.com/blog/open-source-open-source-open-source</loc>" in core.text
@@ -733,7 +733,7 @@ def test_public_structured_data_covers_lists_datasets_and_faqs(client: TestClien
     assert socrates_blog.status_code == 200
     socrates_payload = _json_ld(socrates_blog.text)
     assert "Socrates-1.1 just scored 72 on Terminal-Bench Hard" in json.dumps(socrates_payload)
-    assert "https://www.aiiq.org/charts/terminal-bench-hard-scores/" in socrates_blog.text
+    assert "aiiq.org" not in socrates_blog.text
     assert "/models/trustedrouter/socrates-1.1" in socrates_blog.text
     assert "/blog/combo-models-are-model-containers" in socrates_blog.text
     assert "/blog/synth-iris-prometheus-zeus" in socrates_blog.text
@@ -785,7 +785,10 @@ def test_public_structured_data_covers_lists_datasets_and_faqs(client: TestClien
         biology_prometheus_blog.text
     )
 
-    advisor_blog = client.get("/blog/trustedrouter-mcp-llm-advisor-ai-iq")
+    old_advisor = client.get("/blog/trustedrouter-mcp-llm-advisor-ai-iq", follow_redirects=False)
+    assert old_advisor.status_code == 301
+    assert old_advisor.headers["location"] == "/blog/trustedrouter-mcp-llm-advisor"
+    advisor_blog = client.get(old_advisor.headers["location"])
     assert advisor_blog.status_code == 200
     advisor_payload = _json_ld(advisor_blog.text)
     assert "Introducing LLM advisor: which model do i choose for my problem?" in json.dumps(
@@ -796,7 +799,7 @@ def test_public_structured_data_covers_lists_datasets_and_faqs(client: TestClien
     assert (
         "https://raw.githubusercontent.com/Lore-Hex/LLM-advisor/main/SKILL.md" in advisor_blog.text
     )
-    assert "https://aiiq.org" in advisor_blog.text
+    assert "aiiq.org" not in advisor_blog.text
     assert "TRUSTEDROUTER_API_KEY" in advisor_blog.text
 
     open_source_blog = client.get("/blog/open-source-open-source-open-source")
@@ -817,8 +820,8 @@ def test_public_structured_data_covers_lists_datasets_and_faqs(client: TestClien
     )
     assert "/models/trustedrouter/openpatcher-s1" in openpatcher_blog.text
     assert "https://exploitbench.ai/env/v8-cve-2024-2887/" in openpatcher_blog.text
-    assert "7 / 16" in openpatcher_blog.text
-    assert "3 / 16" in openpatcher_blog.text
+    assert "7 out of 16" in openpatcher_blog.text
+    assert "AI IQ" not in openpatcher_blog.text
     assert "Poseidon" in openpatcher_blog.text
 
     removed_blog = client.get("/blog/frontier-fusion-mythos-target")
@@ -1194,8 +1197,8 @@ def test_provider_detail_page_links_served_models(
     assert response.status_code == 200
     assert "<title>MiniMax Models, Pricing &amp; Privacy | TrustedRouter</title>" in response.text
     assert "MiniMax M3" in response.text
-    assert 'href="https://aiiq.org/models/minimax-m3/"' in response.text
-    assert "IQ 109" in response.text
+    assert "aiiq.org" not in response.text
+    assert "IQ 109" not in response.text
     assert "/models/minimax/minimax-m3/benchmarks" in response.text
     assert "Policy source" in response.text
     assert "Does MiniMax have zero data retention?" in response.text
@@ -1367,8 +1370,8 @@ def test_model_seo_cluster_pages_are_public_and_not_openrouter_links(
         assert f"MiniMax M3 {expected_label}" in response.text
         assert "openrouter.ai" not in response.text.lower()
         assert '<nav class="section-tabs"' in response.text
-        assert 'href="https://aiiq.org/models/minimax-m3/"' in response.text
-        assert "IQ 109" in response.text
+        assert "aiiq.org" not in response.text
+        assert "IQ 109" not in response.text
         # benchmarks is indexable once a model has cited benchmark scores —
         # minimax-m3 now ships TrustedRouter SimpleQA/GSM8K/Aider rows.
         if section in {"providers", "pricing", "benchmarks"}:
@@ -1387,7 +1390,7 @@ def test_model_seo_cluster_pages_are_public_and_not_openrouter_links(
     benchmarks = client.get("/models/minimax/minimax-m3/benchmarks")
     assert "MiniMax M3 model page" in benchmarks.text
     assert "LMArena leaderboard" in benchmarks.text
-    assert "AI IQ profile" in benchmarks.text
+    assert "AI IQ profile" not in benchmarks.text
 
     api = client.get("/models/minimax/minimax-m3/api")
     assert 'model="minimax/minimax-m3"' in api.text
@@ -1423,8 +1426,8 @@ def test_model_comparison_pages_are_public(
     assert "not enough data" not in response.text
     assert "First token, p50" not in response.text
     assert "MoonshotAI Kimi K2.6 or Z.AI GLM 5.1 faster?" not in response.text
-    assert 'href="https://aiiq.org/models/kimi-k2.6/"' in response.text
-    assert "IQ 116" in response.text
+    assert "aiiq.org" not in response.text
+    assert "IQ 116" not in response.text
     assert "/models/moonshotai/kimi-k2.6/pricing" in response.text
     assert "/models/z-ai/glm-5.1/providers" in response.text
     assert "openrouter.ai" not in response.text.lower()
@@ -2299,7 +2302,7 @@ def test_benchmarks_and_rankings_pages_link_model_clusters(client: TestClient) -
         assert "/models/minimax/minimax-m3/api" not in response.text
         assert "/models/minimax/minimax-m3/uptime" not in response.text
         assert "/providers/minimax" in response.text
-        assert 'href="https://aiiq.org/models/minimax-m3/"' in response.text
+        assert "aiiq.org" not in response.text
         assert "openrouter.ai" not in response.text.lower()
 
 

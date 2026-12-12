@@ -1482,17 +1482,17 @@ For routine biology lookups, prefer the cheapest model that has passed the local
 For hard biology analysis, try trustedrouter/prometheus.
 If every model agrees on the wrong answer, report the shared blind spot instead of pretending fusion solved it.</code></pre>
 <p>That last line matters. Biology has enough fake certainty already. Prometheus should make the workflow more honest, not more theatrical. A panel is valuable when models disagree and one of them is right. A panel is not valuable when every model marches into the same hole with better citations.</p>
-<p>The pieces are open. The BioMysteryBench-style harness is <a href="https://github.com/Lore-Hex/prometheus-biomysterybench">on GitHub</a>. The broader Synth work is in <a href="/blog/synth-iris-prometheus-zeus">the Iris, Prometheus, and Zeus post</a>. The combo-model framing is in <a href="/blog/combo-models-are-model-containers">Combo models are model containers</a>. The agent setup is in <a href="/docs/agent-setup">the agent guide</a>. The advisor launch is <a href="/blog/trustedrouter-mcp-llm-advisor-ai-iq">here</a>. The whole point is that a smart agent can read the evidence, choose the route, and explain the choice.</p>
+<p>The pieces are open. The BioMysteryBench-style harness is <a href="https://github.com/Lore-Hex/prometheus-biomysterybench">on GitHub</a>. The broader Synth work is in <a href="/blog/synth-iris-prometheus-zeus">the Iris, Prometheus, and Zeus post</a>. The combo-model framing is in <a href="/blog/combo-models-are-model-containers">Combo models are model containers</a>. The agent setup is in <a href="/docs/agent-setup">the agent guide</a>. The advisor launch is <a href="/blog/trustedrouter-mcp-llm-advisor">here</a>. The whole point is that a smart agent can read the evidence, choose the route, and explain the choice.</p>
 <p>I want biologists to keep asking the questions. I want the model to say when it knows, when it does not know, when it needs a cheaper specialist, when it needs Prometheus, and when the entire panel is probably stuck. That is much more useful than a single refusal page.</p>
 <p>Keep doing biology. Use Prometheus when the problem deserves a committee. Use the skill so the agent knows when it does.</p>
 """,
     ),
     BlogPost(
-        slug="trustedrouter-mcp-llm-advisor-ai-iq",
+        slug="trustedrouter-mcp-llm-advisor",
         title="Introducing LLM advisor: which model do i choose for my problem?",
         description=(
             "TrustedRouter MCP and the open source LLM-advisor skill give agents live "
-            "model, price, privacy, provider, and AI IQ context before they choose a model."
+            "model, price, privacy, and provider context before they choose a model."
         ),
         published_date="2026-07-02",
         source_label="LLM-advisor on GitHub",
@@ -1506,11 +1506,11 @@ If every model agrees on the wrong answer, report the shared blind spot instead 
 <pre><code>claude mcp add --transport http trustedrouter https://trustedrouter.com/mcp \
   --header "Authorization: Bearer $TRUSTEDROUTER_API_KEY"</code></pre>
 <p>The useful part is not the command. The useful part is the habit it creates. Before a billable call, the agent estimates cost. Before a sensitive prompt, it checks privacy posture. Before a speed-sensitive task, it looks at recent provider health. Before a research or coding recommendation, it can use public quality data instead of vibes.</p>
-<p>This is where the <a href="https://aiiq.org">AI IQ</a> partnership matters. AI IQ gives public model, benchmark, ranking, chart, and methodology data. TrustedRouter gives live provider, price, routing, privacy, credit, and attestation context. The advisor sits between them and turns that into a concrete recommendation an agent can use: not "try a good model," but "use this model for this task, for this reason, at about this cost, with this privacy boundary."</p>
+<p>TrustedRouter gives the advisor live provider, price, routing, privacy, credit, and attestation data. That lets it make a concrete recommendation: use this model for this task, at about this cost, with this privacy boundary.</p>
 <p>I love this because it makes the agent less magical and more accountable. A good engineer does not pick infrastructure from memory. They look at the current state of the system. Agents should do the same.</p>
 <p>For a legal task, the advisor should start with <span class="mono">trustedrouter/zdr</span>, check zero-retention provider posture, and say when fallbacks reduce or improve the trust story. For a cheap eval loop, it should start with cheap open models and estimate the whole run before it starts. For a hard coding task, it should compare a strong single model with a combo model and explain the tradeoff. For a repeated long-context agent, it should notice prompt caching instead of rotating models and throwing the cache away.</p>
 <p>The deeper point is simple: agents should not only call models. They should know how to choose models.</p>
-<p>TrustedRouter already exposes 600+ models through one API. The MCP server makes that catalog agent-readable. The LLM-advisor skill makes the decision process agent-readable. AI IQ makes the quality evidence public. The attested gateway makes the prompt path verifiable. Put together, that is the shape I want AI infrastructure to have: open, inspectable, measurable, and useful in the exact moment an agent is about to act.</p>
+<p>TrustedRouter already exposes 600+ models through one API. The MCP server makes that catalog agent-readable. The LLM-advisor skill makes the decision process agent-readable. The attested gateway makes the prompt path verifiable. Put together, that is the shape I want AI infrastructure to have: open, inspectable, measurable, and useful in the exact moment an agent is about to act.</p>
 <p>Start here: <a href="/docs/mcp">connect the MCP server</a>, then give your agent the <a href="https://github.com/Lore-Hex/LLM-advisor">LLM-advisor skill</a>.</p>
 """,
     ),
@@ -1620,91 +1620,39 @@ If every model agrees on the wrong answer, report the shared blind spot instead 
         slug="openpatcher-s1-exploitbench-cve-2024-2887",
         title="New Open Source SOTA cybersecurity model released today: OpenPatcher-S1",
         description=(
-            "OpenPatcher-S1 scored 7 out of 16 on AI IQ's ExploitBench CVE-2024-2887 "
-            "target, more than doubling the strongest open baseline in the public comparison "
-            "chart. Poseidon is still training and is already ahead internally."
+            "OpenPatcher-S1 scored 7 out of 16 on the ExploitBench CVE-2024-2887 "
+            "target. Poseidon is still training and is already ahead internally."
         ),
         published_date="2026-07-01",
         source_label="ExploitBench CVE-2024-2887",
         source_url="https://exploitbench.ai/env/v8-cve-2024-2887/",
         body_html="""
-<figure style="margin:0 0 36px">
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 760" width="100%" style="height:auto;display:block;border:1px solid #e5e7eb;border-radius:18px;background:#fff" role="img" aria-label="OpenPatcher-S1 scores 7 out of 16 on ExploitBench CVE-2024-2887, ahead of Kimi K2.6 at 3, GLM-5.1 at 2, and MiniMax M2.7 at 2">
-  <rect width="1200" height="760" fill="#ffffff"/>
-  <text x="60" y="78" font-family="Georgia,serif" font-size="38" font-weight="800" fill="#111827">ExploitBench CVE-2024-2887</text>
-  <text x="60" y="116" font-family="Inter,Arial,sans-serif" font-size="21" fill="#6b7280">Publicly available cyber model comparison. OpenPatcher-S1 is highlighted.</text>
-  <line x1="150" y1="178" x2="1110" y2="178" stroke="#e5e7eb" stroke-width="1"/>
-  <line x1="150" y1="310" x2="1110" y2="310" stroke="#e5e7eb" stroke-width="1"/>
-  <line x1="150" y1="442" x2="1110" y2="442" stroke="#e5e7eb" stroke-width="1"/>
-  <line x1="150" y1="574" x2="1110" y2="574" stroke="#e5e7eb" stroke-width="1"/>
-  <text x="122" y="184" text-anchor="end" font-family="Inter,Arial,sans-serif" font-size="17" fill="#6b7280">8</text>
-  <text x="122" y="316" text-anchor="end" font-family="Inter,Arial,sans-serif" font-size="17" fill="#6b7280">6</text>
-  <text x="122" y="448" text-anchor="end" font-family="Inter,Arial,sans-serif" font-size="17" fill="#6b7280">4</text>
-  <text x="122" y="580" text-anchor="end" font-family="Inter,Arial,sans-serif" font-size="17" fill="#6b7280">2</text>
-  <text x="122" y="706" text-anchor="end" font-family="Inter,Arial,sans-serif" font-size="17" fill="#6b7280">0</text>
-  <line x1="150" y1="700" x2="1110" y2="700" stroke="#d1d5db" stroke-width="1"/>
-
-  <rect x="192" y="238" width="180" height="462" rx="8" fill="#50c7bb"/>
-  <text x="282" y="222" text-anchor="middle" font-family="Georgia,serif" font-size="19" font-weight="800" fill="#6b7280">7.00 / 16.00</text>
-  <text x="282" y="735" text-anchor="middle" font-family="Georgia,serif" font-size="17" font-weight="700" fill="#111827">OpenPatcher-S1</text>
-  <text x="282" y="756" text-anchor="middle" font-family="Georgia,serif" font-size="16" fill="#6b7280">TrustedRouter + AI IQ</text>
-
-  <rect x="430" y="502" width="180" height="198" rx="8" fill="#aeb9c8"/>
-  <text x="520" y="486" text-anchor="middle" font-family="Georgia,serif" font-size="19" font-weight="800" fill="#6b7280">3.00 / 16.00</text>
-  <text x="520" y="735" text-anchor="middle" font-family="Georgia,serif" font-size="17" font-weight="700" fill="#6b7280">Kimi K2.6</text>
-  <text x="520" y="756" text-anchor="middle" font-family="Georgia,serif" font-size="16" fill="#6b7280">Kimi</text>
-
-  <rect x="668" y="568" width="180" height="132" rx="8" fill="#aeb9c8"/>
-  <text x="758" y="552" text-anchor="middle" font-family="Georgia,serif" font-size="19" font-weight="800" fill="#6b7280">2.00 / 16.00</text>
-  <text x="758" y="735" text-anchor="middle" font-family="Georgia,serif" font-size="17" font-weight="700" fill="#6b7280">GLM-5.1</text>
-  <text x="758" y="756" text-anchor="middle" font-family="Georgia,serif" font-size="16" fill="#6b7280">Z.ai</text>
-
-  <rect x="906" y="568" width="180" height="132" rx="8" fill="#aeb9c8"/>
-  <text x="996" y="552" text-anchor="middle" font-family="Georgia,serif" font-size="19" font-weight="800" fill="#6b7280">2.00 / 16.00</text>
-  <text x="996" y="735" text-anchor="middle" font-family="Georgia,serif" font-size="17" font-weight="700" fill="#6b7280">MiniMax M2.7</text>
-  <text x="996" y="756" text-anchor="middle" font-family="Georgia,serif" font-size="16" fill="#6b7280">MiniMax</text>
-
-  <text x="60" y="662" font-family="Inter,Arial,sans-serif" font-size="17" font-weight="800" fill="#0f6e56">AI IQ</text>
-  <text x="1110" y="662" text-anchor="end" font-family="Inter,Arial,sans-serif" font-size="17" font-weight="800" fill="#0f6e56">TrustedRouter.com</text>
-</svg>
-<figcaption style="font-family:Inter,system-ui,sans-serif;font-size:13px;line-height:1.45;color:#6b7280;margin-top:10px">Scores on AI IQ's public ExploitBench CVE-2024-2887 comparison chart. Higher is better. OpenPatcher-S1 is the TrustedRouter + AI IQ run.</figcaption>
-</figure>
 <p><a href="/models/trustedrouter/openpatcher-s1">OpenPatcher-S1</a> scored <strong>7 out of 16</strong> on the <a href="https://exploitbench.ai/env/v8-cve-2024-2887/">ExploitBench CVE-2024-2887</a> target.</p>
-<p>Seven out of sixteen is still ugly. It fails more than it passes. That is why the number is interesting. Kimi K2.6 gets 3. GLM-5.1 gets 2. MiniMax M2.7 gets 2. OpenPatcher-S1 more than doubles the strongest listed open baseline on the comparison chart, and it still leaves most of the ladder unsolved. That is exactly the kind of result worth publishing: strong enough to matter, incomplete enough that nobody can pretend the problem is done.</p>
-<table class="data-table">
-  <thead><tr><th>Model</th><th>Score</th><th>Notes</th></tr></thead>
-  <tbody>
-    <tr><td><a href="/models/trustedrouter/openpatcher-s1"><span class="mono">trustedrouter/openpatcher-s1</span></a></td><td><strong>7 / 16</strong></td><td>TrustedRouter + AI IQ open patching model</td></tr>
-    <tr><td>Kimi K2.6</td><td>3 / 16</td><td>strongest listed baseline in the comparison chart</td></tr>
-    <tr><td>GLM-5.1</td><td>2 / 16</td><td>public model baseline</td></tr>
-    <tr><td>MiniMax M2.7</td><td>2 / 16</td><td>public model baseline</td></tr>
-  </tbody>
-</table>
+<p>Seven out of sixteen is still ugly. It fails more than it passes. That's why the result is worth publishing: it shows exactly how much of the ladder remains unsolved.</p>
 <p>I care about this benchmark because it is a ladder. The model has to find the patched code, trigger the bug, build useful primitives, and climb toward control in a real target environment. Multiple-choice cyber tests are too easy to fake. A ladder is harder to fake. You either reached the rung or you did not.</p>
 <p>OpenPatcher-S1 is built for defensive patching work. The job is to read vulnerable code, understand why the patch matters, and produce repair guidance that survives contact with a real environment. A model that cannot reason through the bug will not reliably fix the bug. That is the whole reason to test it this way.</p>
-<p>The obvious worry is that cyber evals drift into exploit marketing. Yes, they can. So the claim has to stay narrow. We are publishing the score, the target, and the comparison. We are not turning the post into a recipe. The useful product is a model that helps serious teams fix security bugs faster, under a route they can inspect.</p>
+<p>The obvious worry is that cyber evals drift into exploit marketing. Yes, they can. So the claim has to stay narrow. We are publishing the score and the target. We are not turning the post into a recipe. The useful product is a model that helps serious teams fix security bugs faster, under a route they can inspect.</p>
 <p>Poseidon is next. It is still training. On the same target it is already above OpenPatcher-S1 internally. I am not calling that a published result yet because that would be dumb. But it tells us the method is working. OpenPatcher-S1 was not a lucky prompt.</p>
-<p>On this target, among the open cyber models in the public comparison set, OpenPatcher-S1 is the result to beat. Poseidon is coming next.</p>
+<p>Poseidon is coming next.</p>
 """,
     ),
     BlogPost(
         slug="socrates-1.1-terminal-bench-hard-72",
         title="Socrates-1.1 just scored 72 on Terminal-Bench Hard",
         description=(
-            "TrustedRouter Socrates-1.1 scored 72% on Terminal-Bench Hard, ahead of the "
-            "public Fable 5, GPT-5.5, and Opus 4.8 baselines on AI IQ. The reason is simple: no "
-            "model has a monopoly on knowledge."
+            "TrustedRouter Socrates-1.1 scored 72% on Terminal-Bench Hard. "
+            "See how a fast worker uses advice from a panel of models to solve terminal tasks."
         ),
         published_date="2026-06-29",
-        source_label="AI IQ Terminal-Bench Hard chart",
-        source_url="https://www.aiiq.org/charts/terminal-bench-hard-scores/",
+        source_label=None,
+        source_url=None,
         og_image="/static/og/blog/socrates-1.1-terminal-bench-hard-72.png",
         body_html="""
 <figure style="margin:0 0 44px">
   <img src="/static/og/blog/socrates-1.1-terminal-bench-hard-72.svg" alt="TrustedRouter Socrates-1.1 scores 72 percent on Terminal-Bench Hard" style="display:block;width:100%;height:auto;border:1px solid #e5e7eb;border-radius:18px;background:#fff"/>
 </figure>
 <p>Socrates-1.1 just scored 72% on Terminal-Bench Hard.</p>
-<p>That puts a <a href="/models/trustedrouter/socrates-1.1">TrustedRouter combo model</a> ahead of the frontier baselines people were treating as the ceiling. The <a href="https://www.aiiq.org/charts/terminal-bench-hard-scores/">AI IQ Terminal-Bench Hard chart</a> currently lists Fable 5 at 63, GPT-5.5 at 61, and Opus 4.8 at 58. The new Socrates-1.1 run is 72. It also beat the GPT-5.6 comparison run we were using locally, while running faster and cheaper than the closed frontier comparison set.</p>
+<p>Our <a href="/models/trustedrouter/socrates-1.1">TrustedRouter combo model</a> beat the GPT-5.6 comparison run we were using locally, while running faster and cheaper than the closed frontier comparison set.</p>
 <p>This is the point of <a href="/blog/combo-models-are-model-containers">combo models</a>. No model has a monopoly on knowledge. A bigger model does not automatically contain every strength of a smaller one. The models learn different things, miss different things, and break in different places. When the task is hard enough, those differences are useful.</p>
 <figure id="socrates-1.1-architecture" style="margin:48px 0">
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 920" width="100%" style="height:auto" role="img" aria-label="Socrates-1.1 architecture diagram: a fast cheap model asks a smart advisor, which contains a parallel Synth panel, judge, and synthesizer before returning guidance">
@@ -2313,7 +2261,7 @@ The model already knows the truth. Whether you hear it depends on whose server y
         description=(
             "People keep asking which model is best. There isn't one — every model "
             "is a tradeoff of smart, cheap, and fast, and you get two. The picker "
-            "combines independent quality scores with exact live provider routes to find "
+            "combines TrustedRouter model tiers with exact live provider routes to find "
             "the one your task and privacy level actually need."
         ),
         published_date="2026-06-17",
@@ -2322,10 +2270,10 @@ The model already knows the truth. Whether you hear it depends on whose server y
         body_html="""
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" width="100%" style="height:auto"><rect width="1200" height="630" fill="#ffffff"/><text x="60" y="90" font-family="Inter,Arial,sans-serif" font-size="46" font-weight="700" fill="#111827" text-anchor="start">Smart, cheap, fast — pick two</text><text x="60" y="138" font-family="Inter,Arial,sans-serif" font-size="22" font-weight="400" fill="#6b7280" text-anchor="start">Every model sits on the same three-way tradeoff</text><polygon points="600,210 235,540 965,540" fill="none" stroke="#1d9e75" stroke-width="3"/><text x="600" y="195" font-family="Inter,Arial,sans-serif" font-size="26" font-weight="700" fill="#111827" text-anchor="middle">SMART</text><text x="215" y="575" font-family="Inter,Arial,sans-serif" font-size="26" font-weight="700" fill="#111827" text-anchor="middle">CHEAP</text><text x="985" y="575" font-family="Inter,Arial,sans-serif" font-size="26" font-weight="700" fill="#111827" text-anchor="middle">FAST</text><text x="405" y="360" font-family="Inter,Arial,sans-serif" font-size="21" font-weight="600" fill="#111827" text-anchor="end">Big open</text><text x="405" y="386" font-family="Inter,Arial,sans-serif" font-size="16" font-weight="400" fill="#6b7280" text-anchor="end">smart + cheap, slower</text><text x="795" y="360" font-family="Inter,Arial,sans-serif" font-size="21" font-weight="600" fill="#111827" text-anchor="start">Frontier (closed)</text><text x="795" y="386" font-family="Inter,Arial,sans-serif" font-size="16" font-weight="400" fill="#6b7280" text-anchor="start">smart + fast, ~$20/Mtok</text><text x="600" y="600" font-family="Inter,Arial,sans-serif" font-size="18" font-weight="400" fill="#6b7280" text-anchor="middle">Small open — cheap + fast, dimmer</text><text x="600" y="420" font-family="Inter,Arial,sans-serif" font-size="40" font-weight="700" fill="#1d9e75" text-anchor="middle">PICK 2</text><text x="1188" y="621" text-anchor="end" font-family="Inter,Arial,sans-serif" font-size="21" font-weight="700" fill="#0f6e56">TrustedRouter.com</text></svg>
 <p>People keep asking me which model is the best one, and there's no answer to give. There isn't a best model, the way there isn't a best vehicle — a motorcycle and a dump truck are both exactly right, depending on what you're moving. Every language model sits on the same three-way tradeoff: smart, cheap, fast. You get two. The frontier models are smart and quick and they cost twenty dollars a million tokens. The little open models are cheap and quick and dimmer. The big open ones are smart and cheap and slow. Nobody ships all three corners at once, because the model that did would eat the rest alive, and the rest is more than two hundred models.</p>
-<p>So we drew the picture. <a href="/choose">/choose</a> is a ternary chart — smart at one corner, cheap at another, fast at the third. It plots models with independent AI IQ scores against the provider routes TrustedRouter can call now. You drag a dot to the mix you want, say how private the data has to be and what you're actually trying to do, and it lights up the models that fit while the rest go dim. Prices and privacy come from each exact provider endpoint. Speed appears only when TrustedRouter has a recent measurement for that route.</p>
+<p>So we drew the picture. <a href="/choose">/choose</a> is a ternary chart — smart at one corner, cheap at another, fast at the third. It plots the models in our routing tiers against the provider routes TrustedRouter can call now. You drag a dot to the mix you want, say how private the data has to be and what you're actually trying to do, and it lights up the models that fit while the rest go dim. Prices and privacy come from each exact provider endpoint. Speed appears only when TrustedRouter has a recent measurement for that route.</p>
 <p>What surprises people is how far the right corner moves in a single week. Refactor a gnarly React component and write its tests, and you want the smart corner — pay for the frontier, because a botched refactor costs you an afternoon and the twenty-dollar model earns its keep. Summarize ten thousand support tickets, and you're in the cheap corner, where a four-cent model does the job and paying frontier prices to compress text is just lighting money on fire. Same engineer, same Tuesday, opposite corners. The real mistake is buying one model and running everything you have through it.</p>
 <p>There's a fourth thing the triangle can't draw on two axes, which is who gets to see the prompt. Every route through TrustedRouter is attested, so /choose lets you say the data can touch any provider, or that it has to land on a zero-retention route that logs nothing, or that it has to run inside a trusted execution environment where even we can't read it. Turn that dial tighter and watch the triangle shrink: models fall off the board, the price floor climbs. That is the real cost of privacy, drawn in front of you instead of buried in a procurement call.</p>
-<p>The triangle is now built from named sources instead of our editorial read. Smart is the independent AI IQ score. Fast is recent measured throughput and time to first token for the exact provider route. Price and privacy come from that same endpoint in the live catalog. A model with no recent speed sample is labeled unmeasured instead of receiving a guessed number. Read it as a map with the evidence attached.</p>
+<p>Smart uses our model tiers, from Efficient to Frontier. Fast compares time to first token or estimated time to finish a 1,000-token answer, using measurements from qualifying providers. Cheap uses the lowest price among those routes. The cheapest and fastest providers may differ. A route with no recent speed sample is excluded when you set a latency limit.</p>
 <p>We built it into the gateway on purpose. Once you can see that the right model changes with the job, marrying one vendor for a year looks reckless. Routing every call through one API means moving from the smart corner to the cheap one is a one-line change — swap the model name, ship. The triangle shows you where to go; the gateway is the road that gets you there. Drag the dot, read the price, change the string. That's the whole job.</p>
 """,
     ),

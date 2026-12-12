@@ -9,17 +9,24 @@
     speed: { x: 908, y: 824 },
   };
   const QUALITY_LEVELS = [
-    { key: "simple", label: "Simple", detail: "IQ 0+", floor: 0 },
-    { key: "balanced", label: "Balanced", detail: "IQ 105+", floor: 105 },
-    { key: "smart", label: "Smart", detail: "IQ 115+", floor: 115 },
-    { key: "frontier", label: "Frontier", detail: "IQ 124+", floor: 124 },
+    { key: "simple", label: "All tiers", detail: "Incl. unranked", floor: 0 },
+    { key: "balanced", label: "Balanced", detail: "Professional+", floor: 2 },
+    { key: "smart", label: "Smart", detail: "Advanced+", floor: 3 },
+    { key: "frontier", label: "Frontier", detail: "Frontier only", floor: 4 },
   ];
-  const SPEED_LEVELS = [
-    { key: "realtime", label: "Quick", detail: "Task <= 25s", maxTaskSeconds: 25 },
-    { key: "seconds", label: "Responsive", detail: "Task <= 60s", maxTaskSeconds: 60 },
-    { key: "minutes", label: "Deliberate", detail: "Task <= 2m", maxTaskSeconds: 120 },
-    { key: "any", label: "Any", detail: "No time floor", maxTaskSeconds: null },
+  const METRICS = [
+    { key: "ttft", label: "First token", detail: "Median TTFT" },
+    { key: "ttlt", label: "Full answer", detail: "Est. TTLT · 1K tokens" },
   ];
+  function speedLevels() {
+    const full = state.metric === "ttlt";
+    return [
+      { key: "realtime", label: "Quick", detail: full ? "Up to 10 s" : "Up to 500 ms", limit: full ? 10000 : 500 },
+      { key: "seconds", label: "Responsive", detail: full ? "Up to 30 s" : "Up to 2 s", limit: full ? 30000 : 2000 },
+      { key: "relaxed", label: "Relaxed", detail: full ? "Up to 60 s" : "Up to 5 s", limit: full ? 60000 : 5000 },
+      { key: "any", label: "Any", detail: "No limit", limit: null },
+    ];
+  }
   const EXAMPLES = [
     "Refactor a React component and write tests",
     "Extract invoice fields into JSON",
@@ -41,7 +48,7 @@
   const SPEED_KEYWORDS = {
     realtime: ["real time", "realtime", "interactive", "chat", "autocomplete", "voice", "live"],
     any: ["overnight", "batch", "offline", "nightly", "background"],
-    minutes: ["deep", "thorough", "report", "agent"],
+    relaxed: ["deep", "thorough", "report", "agent"],
   };
   const PRIVACY_COPY = {
     4: {
@@ -65,8 +72,9 @@
   const state = {
     catalog: null,
     privacy: 0,
-    quality: "balanced",
+    quality: "simple",
     speed: "any",
+    metric: "ttlt",
     domain: null,
     selected: null,
     preference: { quality: 0.34, cost: 0.33, speed: 0.33 },
@@ -104,6 +112,7 @@
   }
 
   function finiteNumber(value) {
+    if (value == null || value === "") return null;
     const number = Number(value);
     return Number.isFinite(number) ? number : null;
   }
@@ -127,17 +136,15 @@
     const models = payload.models.map((model) => {
       const score = finiteNumber(model?.quality?.score);
       const endpoints = Array.isArray(model?.endpoints) ? model.endpoints.filter(validEndpoint) : [];
-      if (!model || typeof model.id !== "string" || typeof model.name !== "string" || score === null || score <= 0 || !endpoints.length) {
+      const unranked = model?.quality === null;
+      if (!model || typeof model.id !== "string" || typeof model.name !== "string" || !endpoints.length
+        || (!unranked && (!model.quality?.tier || !Number.isInteger(score) || score < 1 || score > 4))) {
         return null;
       }
-      const taskSpeed = normalizeTaskSpeed(model.quality.task_speed);
-      return {
-        ...model,
-        quality: { ...model.quality, score, task_speed: taskSpeed },
-        endpoints,
-      };
+      const quality = unranked ? { tier: "Unranked", score: 0 } : model.quality;
+      return { ...model, quality, endpoints };
     }).filter(Boolean);
-    if (!models.length) throw new Error("No independently scored routes are currently available.");
+    if (!models.length) throw new Error("No comparable routes are currently available.");
 
     const routes = payload.routes.filter((route) => {
       if (!route
@@ -175,39 +182,42 @@
     );
   }
 
-  function normalizeTaskSpeed(speed) {
-    const completionSeconds = finiteNumber(speed?.completion_time_seconds);
-    const responseSeconds = finiteNumber(speed?.response_time_seconds);
-    const outputTokens = finiteNumber(speed?.task_output_tokens);
-    const url = safeUrl(speed?.url);
-    if (completionSeconds === null || completionSeconds <= 0
-      || responseSeconds === null || responseSeconds < 0
-      || outputTokens === null || outputTokens <= 0) return null;
-    return { completionSeconds, responseSeconds, outputTokens, url };
+  function routeTime(endpoint, metric) {
+    const data = endpoint.performance;
+    const value = metric === "ttft" ? data?.p50_ttft_ms : data?.estimated_ttlt_ms;
+    return Number.isFinite(value) && value > 0 ? value : null;
   }
 
-  function measuredRouteLatency(endpoint) {
-    const performance = endpoint.performance;
-    const ttft = finiteNumber(performance?.p50_ttft_ms);
-    const samples = finiteNumber(performance?.sample_count) || 0;
-    if (!performance || samples <= 0 || ttft === null || ttft < 0) return null;
-    return { endpoint, ttft, samples, uptime: finiteNumber(performance.uptime) };
+  function speedText(facts) {
+    if (!facts.fastest) return state.metric === "ttft" ? "TTFT not measured" : "Task time unavailable";
+    const { endpoint } = facts.fastest;
+    const first = routeTime(endpoint, "ttft");
+    const full = routeTime(endpoint, "ttlt");
+    const parts = [];
+    if (first) parts.push(`${first} ms TTFT`);
+    if (full) parts.push(`~${(full / 1000).toFixed(1)} s TTLT (1K)`);
+    if (state.metric === "ttlt") parts.reverse();
+    return `${parts.join(" · ")} via ${endpoint.provider_name}`;
   }
-
   function modelFacts(model) {
     if (!model) return null;
-    const endpoints = endpointsFor(model);
+    const { limit } = speedLevel();
+    let fastest = null;
+    const endpoints = endpointsFor(model).filter((endpoint) => {
+      const ms = routeTime(endpoint, state.metric);
+      if (limit !== null && (ms === null || ms > limit)) return false;
+      if (ms !== null && (!fastest || ms < fastest.ms)) fastest = { endpoint, ms };
+      return true;
+    });
     if (!endpoints.length) return null;
+    if (!model.quality.score && !endpoints.some((e) => routeTime(e, "ttft") || routeTime(e, "ttlt"))) return null;
     const cheapest = [...endpoints].sort((left, right) => routePrice(left) - routePrice(right))[0];
-    const measured = endpoints.map(measuredRouteLatency).filter(Boolean);
-    const lowestTtft = measured.sort((left, right) => left.ttft - right.ttft)[0] || null;
     return {
       model,
       endpoints,
       cheapest,
       blendedPrice: routePrice(cheapest),
-      taskSpeed: model.quality.task_speed,
-      lowestTtft,
+      fastest,
     };
   }
 
@@ -216,16 +226,11 @@
   }
 
   function speedLevel() {
-    return SPEED_LEVELS.find((level) => level.key === state.speed) || SPEED_LEVELS[1];
+    return speedLevels().find((level) => level.key === state.speed);
   }
 
   function passesRequirements(facts) {
-    if (facts.model.quality.score < qualityLevel().floor) return false;
-    const maxTaskSeconds = speedLevel().maxTaskSeconds;
-    if (maxTaskSeconds === null) return true;
-    return Boolean(
-      facts.taskSpeed && facts.taskSpeed.completionSeconds <= maxTaskSeconds,
-    );
+    return facts.model.quality.score >= qualityLevel().floor;
   }
 
   function normalizedMetric(value, low, high, inverse = false) {
@@ -236,29 +241,28 @@
   }
 
   function scoreFacts(factsList) {
-    const qualities = factsList.map((facts) => facts.model.quality.score);
     const prices = factsList.map((facts) => Math.log10(Math.max(1, facts.blendedPrice)));
-    const taskTimes = factsList
-      .map((facts) => facts.taskSpeed?.completionSeconds)
+    const latencies = factsList
+      .map((facts) => facts.fastest?.ms)
       .filter((value) => Number.isFinite(value) && value > 0)
       .map((value) => Math.log10(value));
     const ranges = {
-      quality: [Math.min(...qualities), Math.max(...qualities)],
       price: [Math.min(...prices), Math.max(...prices)],
-      speed: taskTimes.length
-        ? [Math.min(...taskTimes), Math.max(...taskTimes)]
+      speed: latencies.length
+        ? [Math.min(...latencies), Math.max(...latencies)]
         : [0, 1],
     };
     return factsList.map((facts) => {
-      const qualityScore = normalizedMetric(facts.model.quality.score, ...ranges.quality);
+      // Unranked models can compete on price and speed, never on an invented grade.
+      const qualityScore = facts.model.quality.score / 4;
       const costScore = normalizedMetric(
         Math.log10(Math.max(1, facts.blendedPrice)),
         ...ranges.price,
         true,
       );
-      const speedScore = facts.taskSpeed
+      const speedScore = facts.fastest
         ? normalizedMetric(
-          Math.log10(facts.taskSpeed.completionSeconds),
+          Math.log10(facts.fastest.ms),
           ...ranges.speed,
           true,
         )
@@ -353,9 +357,9 @@
       }
     }
     const labels = [
-      ["QUALITY", 500, 42, "#aa8cff", "middle"],
+      ["MODEL TIER", 500, 42, "#aa8cff", "middle"],
       ["LOW COST", 60, 862, "#36d39a", "start"],
-      ["AI IQ TASK SPEED", 940, 862, "#f5b642", "end"],
+      ["LOW LATENCY", 940, 862, "#f5b642", "end"],
     ];
     for (const [label, x, y, fill, anchor] of labels) {
       const text = svgElement("text", { x, y, fill, "text-anchor": anchor, "font-size": 18, "font-weight": 800 });
@@ -384,11 +388,11 @@
         transform: `translate(${point.x},${point.y})`,
         "data-model-id": facts.model.id,
         role: "img",
-        "aria-label": `${facts.model.name}, AI IQ ${facts.model.quality.score}, ${tierShortLabel(state.privacy)}-qualified routes`,
+        "aria-label": `${facts.model.name}, ${facts.model.quality.tier}, ${tierShortLabel(state.privacy)}-qualified routes`,
       });
       group.style.cursor = "pointer";
       const title = svgElement("title");
-      title.textContent = `${facts.model.name}: AI IQ ${facts.model.quality.score}`;
+      title.textContent = `${facts.model.name}: ${facts.model.quality.tier}`;
       group.appendChild(title);
       const radius = top ? 14 : matches ? 9 : 6;
       if (top) {
@@ -443,15 +447,6 @@
     return String(value);
   }
 
-  function formatDuration(seconds) {
-    const value = finiteNumber(seconds);
-    if (value === null) return "unknown";
-    if (value < 60) return `${value.toFixed(value < 10 ? 1 : 0)}s`;
-    const minutes = Math.floor(value / 60);
-    const remainder = Math.round(value % 60);
-    return remainder ? `${minutes}m ${remainder}s` : `${minutes}m`;
-  }
-
   function providerRoute(endpoint) {
     const url = safeUrl(endpoint.provider_policy_url);
     const node = htmlElement(url ? "a" : "span", `provider-route ${tierClass(endpoint.privacy_tier)}`);
@@ -468,9 +463,8 @@
   function reasonFor(facts, ranked) {
     if (state.domain && facts.model.tags.includes(state.domain)) return `strong ${state.domain} fit`;
     if (facts.model.id === ranked[0]?.model.id) return "best match for your mix";
-    if (state.preference.quality >= 0.45) return "high independent score";
     if (state.preference.cost >= 0.45) return "low-cost qualifying route";
-    if (state.preference.speed >= 0.45 && facts.taskSpeed) return "fast AI IQ task time";
+    if (state.preference.speed >= 0.45 && facts.fastest) return state.metric === "ttft" ? "fast start" : "fast answer";
     return "qualified alternative";
   }
 
@@ -479,15 +473,7 @@
     const rankNode = htmlElement("div", "rank", rank === 0 ? "1" : String(rank + 1));
     const body = htmlElement("div", "model-body");
     const name = htmlElement("h3", "model-name", facts.model.name);
-    const qualityUrl = safeUrl(facts.model.quality.url);
-    if (qualityUrl) {
-      const qualityLink = htmlElement("a", "quality-link", `AI IQ ${facts.model.quality.score}`);
-      qualityLink.href = qualityUrl;
-      qualityLink.target = "_blank";
-      qualityLink.rel = "noopener";
-      qualityLink.title = `${facts.model.name} independent AI IQ profile`;
-      name.appendChild(qualityLink);
-    }
+    name.appendChild(htmlElement("span", "tier-label", facts.model.quality.tier));
     name.appendChild(htmlElement("span", "reason-badge", reasonFor(facts, ranked)));
     body.append(name, htmlElement("div", "model-id", facts.model.id));
 
@@ -515,20 +501,7 @@
     metrics.appendChild(htmlElement("strong", "", `${formatDollars(facts.cheapest.completion_price_microdollars_per_million_tokens)}/M out`));
     metrics.appendChild(htmlElement("span", "", `${formatDollars(facts.cheapest.prompt_price_microdollars_per_million_tokens)}/M in via ${facts.cheapest.provider_name}`));
     metrics.appendChild(htmlElement("span", "", `${formatContext(facts.model.context_length)} context`));
-    metrics.appendChild(htmlElement(
-      "span",
-      "",
-      facts.taskSpeed
-        ? `${formatDuration(facts.taskSpeed.completionSeconds)} AI IQ task time · ${Math.round(facts.taskSpeed.outputTokens / 100) / 10}K output`
-        : "No AI IQ task-speed estimate",
-    ));
-    metrics.appendChild(htmlElement(
-      "span",
-      "",
-      facts.lowestTtft
-        ? `${Math.round(facts.lowestTtft.ttft)} ms route TTFT via ${facts.lowestTtft.endpoint.provider_name}`
-        : "Route TTFT warming up",
-    ));
+    metrics.appendChild(htmlElement("span", "route-latency", speedText(facts)));
     metrics.appendChild(htmlElement("span", `privacy-badge ${tierClass(state.privacy)}`, `${tierShortLabel(state.privacy)} qualified`));
     card.append(rankNode, body, metrics);
     return card;
@@ -601,8 +574,8 @@
   function renderResults(ranked) {
     dom.modelResults.replaceChildren();
     dom.resultsTitle.textContent = ranked.length
-      ? `Matches · ${ranked.length} independently scored model${ranked.length === 1 ? "" : "s"}`
-      : "No independently scored model meets every requirement";
+      ? `Matches · ${ranked.length} comparable model${ranked.length === 1 ? "" : "s"}`
+      : "No comparable model meets every requirement";
     if (!ranked.length) {
       dom.modelResults.appendChild(htmlElement(
         "div",
@@ -618,14 +591,9 @@
   function renderTooltip(facts, clientX, clientY) {
     dom.tooltip.replaceChildren();
     dom.tooltip.appendChild(htmlElement("h3", "", facts.model.name));
-    dom.tooltip.appendChild(htmlElement("p", "", `${facts.model.id} · AI IQ ${facts.model.quality.score}`));
+    dom.tooltip.appendChild(htmlElement("p", "", `${facts.model.id} · ${facts.model.quality.tier}`));
     dom.tooltip.appendChild(htmlElement("p", "", `${formatDollars(facts.cheapest.prompt_price_microdollars_per_million_tokens)}/M in · ${formatDollars(facts.cheapest.completion_price_microdollars_per_million_tokens)}/M out via ${facts.cheapest.provider_name}`));
-    dom.tooltip.appendChild(htmlElement("p", "", facts.taskSpeed
-      ? `${formatDuration(facts.taskSpeed.completionSeconds)} AI IQ completion estimate for a ${Math.round(facts.taskSpeed.outputTokens)}-token answer`
-      : "No AI IQ task-speed estimate"));
-    dom.tooltip.appendChild(htmlElement("p", "", facts.lowestTtft
-      ? `${Math.round(facts.lowestTtft.ttft)} ms measured route TTFT via ${facts.lowestTtft.endpoint.provider_name}`
-      : "Route TTFT is still warming up"));
+    dom.tooltip.appendChild(htmlElement("p", "", speedText(facts)));
     const host = dom.tooltip.offsetParent || dom.triangle.parentElement;
     const bounds = host.getBoundingClientRect();
     const width = 260;
@@ -643,7 +611,7 @@
   function renderPrivacyNote() {
     const copy = PRIVACY_COPY[state.privacy];
     const eligibleModels = evaluatedFacts().length;
-    dom.privacyNote.textContent = `${copy.title}. ${copy.body} ${eligibleModels} independently scored model${eligibleModels === 1 ? "" : "s"} currently qualify.`;
+    dom.privacyNote.textContent = `${copy.title}. ${copy.body} ${eligibleModels} comparable model${eligibleModels === 1 ? "" : "s"} currently qualify.`;
   }
 
   function render() {
@@ -669,6 +637,7 @@
       button.addEventListener("click", () => {
         state[stateKey] = value.key;
         buildSegments(container, values, stateKey);
+        if (stateKey === "metric") buildSegments(dom.speedSegments, speedLevels(), "speed");
         render();
       });
       container.appendChild(button);
@@ -697,8 +666,8 @@
         bestMatches = matches;
       }
     }
-    let speed = "seconds";
-    for (const key of ["realtime", "any", "minutes"]) {
+    let speed = "any";
+    for (const key of ["realtime", "any", "relaxed"]) {
       if (SPEED_KEYWORDS[key].some((keyword) => keywordMatch(lowered, keyword))) {
         speed = key;
         break;
@@ -717,12 +686,14 @@
     state.quality = result.quality;
     state.domain = result.domain;
     state.speed = result.speed;
+    if (result.speed === "realtime") state.metric = "ttft";
     state.preference = result.quality === "frontier" || result.quality === "smart"
       ? { quality: 0.54, cost: 0.22, speed: 0.24 }
       : { quality: 0.3, cost: 0.4, speed: 0.3 };
     if (result.speed === "realtime") state.preference = { quality: 0.25, cost: 0.2, speed: 0.55 };
     buildSegments(dom.qualitySegments, QUALITY_LEVELS, "quality");
-    buildSegments(dom.speedSegments, SPEED_LEVELS, "speed");
+    buildSegments(dom.metricSegments, METRICS, "metric");
+    buildSegments(dom.speedSegments, speedLevels(), "speed");
     dom.rationale.textContent = `${result.domain ? `${result.domain} · ` : ""}${qualityLevel().label} quality · ${speedLevel().label} latency. Drag the marker to fine-tune the mix.`;
     render();
   }
@@ -824,14 +795,14 @@
   async function loadCatalog() {
     setLoadState("Loading verified route data...");
     try {
-      const response = await fetch(CATALOG_URL, { headers: { accept: "application/json" } });
+      const response = await fetch(CATALOG_URL, { cache: "no-cache", headers: { accept: "application/json" } });
       if (!response.ok) throw new Error(`Catalog request failed with HTTP ${response.status}.`);
       state.catalog = normalizeCatalog(await response.json());
       const breadth = state.catalog.catalog_breadth_label || "the model catalog";
       dom.liveCount.textContent = breadth;
       dom.providerCount.textContent = "100+";
       dom.evaluatedCount.textContent = String(state.catalog.evaluated_model_count);
-      setLoadState(`${state.catalog.evaluated_model_count} independently scored models matched against ${breadth} across 100+ providers.`);
+      setLoadState(`${state.catalog.evaluated_model_count} comparable models matched against ${breadth} across 100+ providers.`);
       render();
     } catch (error) {
       state.catalog = null;
@@ -854,7 +825,7 @@
   function cacheDom() {
     for (const id of [
       "triangle", "tooltip", "privacy", "privacyNote", "problem", "examples", "guess", "rationale",
-      "qualitySegments", "speedSegments", "qualityWeight", "costWeight", "speedWeight", "loadState",
+      "qualitySegments", "metricSegments", "speedSegments", "qualityWeight", "costWeight", "speedWeight", "loadState",
       "loadText", "resultsTitle", "modelResults", "routeRecommendation", "liveCount",
       "providerCount", "evaluatedCount",
     ]) dom[id] = byId(id);
@@ -868,7 +839,8 @@
     wireChart();
     renderExamples();
     buildSegments(dom.qualitySegments, QUALITY_LEVELS, "quality");
-    buildSegments(dom.speedSegments, SPEED_LEVELS, "speed");
+    buildSegments(dom.metricSegments, METRICS, "metric");
+    buildSegments(dom.speedSegments, speedLevels(), "speed");
     dom.privacy.addEventListener("change", () => {
       state.privacy = Number(dom.privacy.value);
       state.selected = null;
