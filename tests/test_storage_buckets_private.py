@@ -1,16 +1,16 @@
-"""Cloud Storage buckets in infra/ are closed to the public, with one exception.
+"""Cloud Storage buckets in infra/ are closed to the public, with no exception.
 
 Public sites are served from private buckets that only the load balancer's
 service agent reads, as the licensed fonts and encrypteveryprompt.org are.
 Enforced public access prevention makes Google refuse any role for allUsers
 or allAuthenticatedUsers on the bucket, so no later change can make one public.
 
-The exception is the Token Exchange sites' bucket, going private in three
-applies (infra/token_exchange_static.tf). The load balancer and the public
-app read it alongside allUsers, and its backend force-caches with 404s never
-cached. New York's 404 comes from the public app's relay instead of the bucket,
-since Google serves custom error content only from public buckets. Last,
-allUsers goes and prevention is enforced.
+The Token Exchange sites' bucket was the last to go private, in three applies
+(infra/token_exchange_static.tf). The load balancer and the public app read
+it, and its backend force-caches with 404s never cached. New York's 404 comes
+from the public app's relay instead of the bucket, since Google serves custom
+error content only from public buckets. PUBLIC stays empty; a bucket that has
+to be public again would be listed there, with its reason.
 
 A private bucket's content is cached by Cloud CDN only in FORCE_CACHE_ALL.
 """
@@ -22,7 +22,7 @@ INFRA = Path(__file__).resolve().parents[1] / "infra"
 BUCKET = re.compile(r'^resource "google_storage_bucket" "([^"]+)" \{\n(.*?)^\}', re.M | re.S)
 AGENT = '"serviceAccount:service-${local.gcp_project_number}@https-lb.iam.gserviceaccount.com"'
 PUBLIC_APP = '"serviceAccount:tr-public@${local.gcp_project_id}.iam.gserviceaccount.com"'
-PUBLIC = {"token_exchange_static.tf:token_exchange_static"}
+PUBLIC: set[str] = set()
 
 
 def block(text: str, kind: str, name: str) -> str:
