@@ -15,8 +15,8 @@
     { key: "frontier", label: "Frontier", detail: "Frontier only", floor: 4 },
   ];
   const METRICS = [
-    { key: "ttft", label: "First token", detail: "Median TTFT" },
     { key: "ttlt", label: "Full answer", detail: "Est. TTLT · 1K tokens" },
+    { key: "ttft", label: "First token", detail: "Median TTFT" },
   ];
   function speedLevels() {
     const full = state.metric === "ttlt";
@@ -233,44 +233,31 @@
     return facts.model.quality.score >= qualityLevel().floor;
   }
 
-  function normalizedMetric(value, low, high, inverse = false) {
-    if (!Number.isFinite(value)) return 0;
-    if (high <= low) return 0.5;
-    const normalized = Math.max(0, Math.min(1, (value - low) / (high - low)));
-    return inverse ? 1 - normalized : normalized;
+  // Midranks keep ties together and prevent one outlier compressing the field.
+  function lowerIsBetter(values) {
+    const sorted = values.sort((a, b) => a - b);
+    const scores = new Map();
+    for (let i = 0; i < sorted.length;) {
+      let end = i + 1;
+      while (sorted[end] === sorted[i]) end += 1;
+      scores.set(sorted[i], 1 - (i + end) / (2 * sorted.length));
+      i = end;
+    }
+    return scores;
   }
 
   function scoreFacts(factsList) {
-    const prices = factsList.map((facts) => Math.log10(Math.max(1, facts.blendedPrice)));
-    const latencies = factsList
-      .map((facts) => facts.fastest?.ms)
-      .filter((value) => Number.isFinite(value) && value > 0)
-      .map((value) => Math.log10(value));
-    const ranges = {
-      price: [Math.min(...prices), Math.max(...prices)],
-      speed: latencies.length
-        ? [Math.min(...latencies), Math.max(...latencies)]
-        : [0, 1],
-    };
+    const prices = lowerIsBetter(factsList.map((facts) => facts.blendedPrice));
+    const times = lowerIsBetter(factsList.filter((facts) => facts.fastest).map((facts) => facts.fastest.ms));
     return factsList.map((facts) => {
       // Unranked models can compete on price and speed, never on an invented grade.
       const qualityScore = facts.model.quality.score / 4;
-      const costScore = normalizedMetric(
-        Math.log10(Math.max(1, facts.blendedPrice)),
-        ...ranges.price,
-        true,
-      );
-      const speedScore = facts.fastest
-        ? normalizedMetric(
-          Math.log10(facts.fastest.ms),
-          ...ranges.speed,
-          true,
-        )
-        : 0;
+      const costScore = prices.get(facts.blendedPrice);
+      const speedScore = facts.fastest ? times.get(facts.fastest.ms) : null;
       const matchScore = (
         qualityScore * state.preference.quality
         + costScore * state.preference.cost
-        + speedScore * state.preference.speed
+        + (speedScore ?? 0) * state.preference.speed
       );
       return { ...facts, scores: { quality: qualityScore, cost: costScore, speed: speedScore }, matchScore };
     });
@@ -359,11 +346,12 @@
     const labels = [
       ["MODEL TIER", 500, 42, "#aa8cff", "middle"],
       ["LOW COST", 60, 862, "#36d39a", "start"],
-      ["LOW LATENCY", 940, 862, "#f5b642", "end"],
+      ["LOW TTLT · 1K", 940, 862, "#f5b642", "end"],
     ];
     for (const [label, x, y, fill, anchor] of labels) {
-      const text = svgElement("text", { x, y, fill, "text-anchor": anchor, "font-size": 18, "font-weight": 800 });
+      const text = svgElement("text", { x, y, fill, "text-anchor": anchor, "font-size": 22, "font-weight": 800 });
       text.textContent = label;
+      if (anchor === "end") dom.speedAxis = text;
       dom.triangle.appendChild(text);
     }
     dom.linksLayer = svgElement("g", { "aria-hidden": "true" });
@@ -372,29 +360,56 @@
     dom.triangle.append(dom.linksLayer, dom.pointsLayer, dom.preferenceLayer);
   }
 
-  function drawChart(scoredFacts, ranked) {
+  function chartPoint(scores, positions) {
+    const origin = barycentricPoint(metricWeights(scores));
+    // Unranked points share the baseline. Stack locally without pushing a
+    // dense cluster off the triangle or into a much higher tier.
+    for (let row = 0; row <= 5; row += 1) {
+      const y = origin.y - row * 25;
+      const halfWidth = (y - VERTICES.quality.y) * (VERTICES.speed.x - VERTICES.quality.x)
+        / (VERTICES.cost.y - VERTICES.quality.y);
+      if (halfWidth < 0) break;
+      for (const dx of [0, -25, 25]) {
+        const x = origin.x + dx;
+        if (Math.abs(x - VERTICES.quality.x) > halfWidth) continue;
+        if (positions.every((p) => (x - p.x) ** 2 + (y - p.y) ** 2 >= 24 ** 2)) return { x, y };
+      }
+    }
+    return origin;
+  }
+
+  function drawChart(ranked) {
     dom.linksLayer.replaceChildren();
     dom.pointsLayer.replaceChildren();
     dom.preferenceLayer.replaceChildren();
-    const matchingIds = new Set(ranked.map((facts) => facts.model.id));
-    const topId = ranked[0]?.model.id || null;
-    const order = [...scoredFacts].sort((left, right) => Number(matchingIds.has(left.model.id)) - Number(matchingIds.has(right.model.id)));
-    for (const facts of order) {
-      const point = barycentricPoint(metricWeights(facts.scores));
-      const matches = matchingIds.has(facts.model.id);
-      const top = facts.model.id === topId;
+    const full = state.metric === "ttlt";
+    const metric = full ? "TTLT" : "TTFT";
+    dom.speedAxis.textContent = full ? "LOW TTLT · 1K" : "LOW TTFT";
+    dom.speedLabel.textContent = metric;
+    dom.triangle.setAttribute("aria-label", `Model tier, price and ${full ? "estimated time to last token for 1,000 tokens" : "median time to first token"}`);
+    const timed = ranked.filter((facts) => facts.fastest);
+    dom.chartTitle.textContent = full ? "Time to last token · 1K tokens" : "Time to first token";
+    dom.chartSummary.textContent = `${timed.length} plotted · ${ranked.length - timed.length} without ${metric}`;
+    const preferencePoint = barycentricPoint(state.preference);
+    // Missing timings have no speed coordinate. Never put them at Low Cost.
+    const positions = [];
+    for (const facts of timed) {
+      const point = chartPoint(facts.scores, positions);
+      const top = facts === ranked[0];
       const selected = facts.model.id === state.selected;
+      positions.push(point);
+      const detail = `${facts.model.name}, ${facts.model.quality.tier}, ${speedText(facts)}`;
       const group = svgElement("g", {
         transform: `translate(${point.x},${point.y})`,
         "data-model-id": facts.model.id,
         role: "img",
-        "aria-label": `${facts.model.name}, ${facts.model.quality.tier}, ${tierShortLabel(state.privacy)}-qualified routes`,
+        "aria-label": detail,
       });
       group.style.cursor = "pointer";
       const title = svgElement("title");
-      title.textContent = `${facts.model.name}: ${facts.model.quality.tier}`;
+      title.textContent = detail;
       group.appendChild(title);
-      const radius = top ? 14 : matches ? 9 : 6;
+      const radius = top ? 14 : 10;
       if (top) {
         group.appendChild(svgElement("circle", { r: radius + 8, fill: "none", stroke: "#f4c95d", "stroke-width": 2, opacity: 0.75 }));
       }
@@ -403,22 +418,16 @@
       }
       group.appendChild(svgElement("circle", {
         r: radius,
-        fill: state.privacy >= 3 ? "#37c96f" : state.privacy >= 2 ? "#38c6df" : "#95a8c2",
-        "fill-opacity": matches ? 0.95 : 0.18,
+        fill: facts.fastest.endpoint.privacy_tier >= 3 ? "#37c96f" : facts.fastest.endpoint.privacy_tier >= 2 ? "#38c6df" : "#95a8c2",
+        "fill-opacity": 0.95,
         stroke: top ? "#f4c95d" : "#0a111c",
         "stroke-width": top ? 3 : 1.5,
         filter: top ? "url(#pointGlow)" : "",
       }));
-      dom.pointsLayer.appendChild(group);
-    }
-
-    const preferencePoint = barycentricPoint(state.preference);
-    if (ranked[0]) {
-      const topFacts = scoredFacts.find((facts) => facts.model.id === ranked[0].model.id);
-      if (topFacts) {
-        const topPoint = barycentricPoint(metricWeights(topFacts.scores));
+      dom.pointsLayer.prepend(group);
+      if (top) {
         dom.linksLayer.appendChild(svgElement("line", {
-          x1: preferencePoint.x, y1: preferencePoint.y, x2: topPoint.x, y2: topPoint.y,
+          x1: preferencePoint.x, y1: preferencePoint.y, x2: point.x, y2: point.y,
           stroke: "#f4c95d", "stroke-width": 1.5, "stroke-dasharray": "5 6", opacity: 0.5,
         }));
       }
@@ -522,7 +531,7 @@
     if (state.preference.cost >= 0.45) {
       return [routeById("trustedrouter/cheap"), routeById("trustedrouter/auto"), routeById("trustedrouter/efficient")].filter(Boolean);
     }
-    if (state.preference.speed >= 0.45) {
+    if (state.preference.speed >= 0.45 && state.metric === "ttft") {
       return [routeById("trustedrouter/fast"), routeById("trustedrouter/auto")].filter(Boolean);
     }
     return [routeById("trustedrouter/auto"), routeById("trustedrouter/cheap"), routeById("trustedrouter/professional"), routeById("trustedrouter/advanced")].filter(Boolean);
@@ -571,7 +580,36 @@
     dom.routeRecommendation.appendChild(actions);
   }
 
+  function renderTimings(matches) {
+    dom.timingList.replaceChildren();
+    const full = state.metric === "ttlt";
+    const longest = Math.max(0, ...matches.map((facts) => facts.fastest?.ms ?? 0));
+    if (!longest) {
+      dom.timingList.textContent = `No ${full ? "TTLT estimates" : "TTFT measurements"} for this selection.`;
+      return;
+    }
+    for (const facts of matches) {
+      const row = htmlElement("div", "timing-row");
+      const name = htmlElement("span", "timing-name", facts.model.name);
+      name.title = facts.model.name;
+      const track = htmlElement("span", "timing-track");
+      const time = htmlElement("strong", "timing-value", "Unknown");
+      if (facts.fastest) {
+        const { ms, endpoint } = facts.fastest;
+        const bar = htmlElement("span", "timing-bar");
+        bar.style.width = `${100 * ms / longest}%`;
+        track.appendChild(bar);
+        time.textContent = full ? `~${(ms / 1000).toFixed(1)} s` : `${ms} ms`;
+        row.title = speedText(facts);
+        if (full && endpoint.performance.ttlt_source === "prepaid_7d") row.title += " · 7-day credit routes";
+      }
+      row.append(name, track, time);
+      dom.timingList.appendChild(row);
+    }
+  }
+
   function renderResults(ranked) {
+    renderTimings(ranked.slice(0, 3));
     dom.modelResults.replaceChildren();
     dom.resultsTitle.textContent = ranked.length
       ? `Matches · ${ranked.length} comparable model${ranked.length === 1 ? "" : "s"}`
@@ -616,9 +654,15 @@
 
   function render() {
     if (!state.catalog) return;
-    const facts = scoreFacts(evaluatedFacts());
-    const ranked = facts.filter(passesRequirements).sort((left, right) => right.matchScore - left.matchScore);
-    drawChart(facts, ranked);
+    const facts = evaluatedFacts().filter(passesRequirements);
+    const byMatch = (left, right) => right.matchScore - left.matchScore;
+    const ranked = state.preference.speed > 0
+      ? [
+        ...scoreFacts(facts.filter((f) => f.fastest)).sort(byMatch),
+        ...scoreFacts(facts.filter((f) => !f.fastest)).sort(byMatch),
+      ]
+      : scoreFacts(facts).sort(byMatch);
+    drawChart(ranked);
     renderResults(ranked);
     renderPrivacyNote();
     dom.qualityWeight.textContent = String(Math.round(state.preference.quality * 100));
@@ -686,7 +730,6 @@
     state.quality = result.quality;
     state.domain = result.domain;
     state.speed = result.speed;
-    if (result.speed === "realtime") state.metric = "ttft";
     state.preference = result.quality === "frontier" || result.quality === "smart"
       ? { quality: 0.54, cost: 0.22, speed: 0.24 }
       : { quality: 0.3, cost: 0.4, speed: 0.3 };
@@ -694,7 +737,7 @@
     buildSegments(dom.qualitySegments, QUALITY_LEVELS, "quality");
     buildSegments(dom.metricSegments, METRICS, "metric");
     buildSegments(dom.speedSegments, speedLevels(), "speed");
-    dom.rationale.textContent = `${result.domain ? `${result.domain} · ` : ""}${qualityLevel().label} quality · ${speedLevel().label} latency. Drag the marker to fine-tune the mix.`;
+    dom.rationale.textContent = `${result.domain ? `${result.domain} · ` : ""}${qualityLevel().label} quality · ${speedLevel().label} ${state.metric.toUpperCase()}`;
     render();
   }
 
@@ -825,6 +868,7 @@
   function cacheDom() {
     for (const id of [
       "triangle", "tooltip", "privacy", "privacyNote", "problem", "examples", "guess", "rationale",
+      "chartTitle", "chartSummary", "speedLabel", "timingList",
       "qualitySegments", "metricSegments", "speedSegments", "qualityWeight", "costWeight", "speedWeight", "loadState",
       "loadText", "resultsTitle", "modelResults", "routeRecommendation", "liveCount",
       "providerCount", "evaluatedCount",

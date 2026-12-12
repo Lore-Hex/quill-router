@@ -673,6 +673,44 @@ test("model picker ranks measured models without inventing tiers", async ({ page
   await expect(page.locator(".model-card")).toHaveCount(0);
 });
 
+test("model picker plots full-answer time without collapsing unknowns into low cost", async ({ page }) => {
+  await page.route("**/choose/catalog.json", async (route) => {
+    const payload = await (await route.fetch()).json();
+    const base = payload.models[0];
+    const model = (id, first, full) => ({
+      ...base, id, name: id, quality: { tier: "professional", score: 2 },
+      endpoints: [{
+        ...base.endpoints[0],
+        performance: { p50_ttft_ms: first, estimated_ttlt_ms: full },
+      }],
+    });
+    payload.models = [
+      model("slow-finish", 50, 20000),
+      model("fast-finish", 1100, 5000),
+      ...Array.from({ length: 30 }, (_, i) => model(`untimed-${i}`, 100 + i, null)),
+    ];
+    await route.fulfill({ json: payload });
+  });
+  await page.goto("/static/choose-app.html");
+  const points = page.locator("#triangle [data-model-id]");
+  await expect(points).toHaveCount(2);
+  await expect(page.locator("#chartSummary")).toHaveText("2 plotted · 30 without TTLT");
+  await expect(page.locator("#triangle")).toContainText("LOW TTLT");
+  const x = (id) => page.locator(`[data-model-id="${id}"]`).evaluate((node) =>
+    node.transform.baseVal.getItem(0).matrix.e);
+  expect(await x("fast-finish")).toBeGreaterThan(await x("slow-finish"));
+  await expect(page.locator(".timing-value")).toHaveText(["~5.0 s", "~20.0 s", "Unknown"]);
+  await expect(page.locator(".timing-bar").first()).toHaveAttribute("style", /width: 25%/);
+  await page.getByRole("button", { name: /interactive support chat/ }).click();
+  await expect(page.getByRole("button", { name: /Full answer/ })).toHaveAttribute("aria-pressed", "true");
+  await expect(points).toHaveCount(1);
+  await expect(points).toHaveAttribute("data-model-id", "fast-finish");
+  await page.getByRole("button", { name: /First token/ }).click();
+  await expect(page.locator("#triangle")).toContainText("LOW TTFT");
+  await expect(points).toHaveCount(31);
+  await expect(page.locator(".timing-value").first()).toHaveText("50 ms");
+});
+
 test("model picker triangle is keyboard adjustable", async ({ page }) => {
   await page.goto("/static/choose-app.html");
   await expect(page.locator("#loadState")).toContainText("comparable models");
