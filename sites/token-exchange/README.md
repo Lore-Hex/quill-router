@@ -17,7 +17,8 @@ picker and footer share one ordered directory and highlight the current market.
 ## Architecture
 
 - GCS bucket `quill-token-exchange-public`, containing only generated site assets, read
-  by the load balancer and the public app; going private (`infra/token_exchange_static.tf`).
+  by the load balancer and the public app. Despite its name it is private (public access
+  prevention enforced, `infra/token_exchange_static.tf`).
 - New York's branded 404 is relayed by the public app at `/token-exchange/new-york-not-found`
   (backend service `token-exchange-not-found`), which reads the published
   `new-york/404.html` and keeps it five minutes: Google serves custom error responses
@@ -753,8 +754,8 @@ either root `404` alias or set an error document on the shared bucket. The
 Terraform rule belongs only to the serving New York matcher. Include
 `[nyte-404-only]` in the squash merge title for a 404 routing release: the
 apply workflow rejects any other resource write or URL map change in its saved
-plan. Pointing the rule back at the bucket works only while the bucket is
-publicly readable. Verify shallow and nested
+plan. The bucket is private, so the rule cannot point back at it; a rollback
+keeps the relay and changes the page in the bucket. Verify shallow and nested
 missing paths with GET (status 404, branded HTML, noindex), known paths with
 200, and an unchanged missing response on the global market. For the cache
 check, GET one fresh identical missing path on New York, global, then New York;
