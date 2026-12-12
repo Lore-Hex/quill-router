@@ -1,10 +1,16 @@
 """Tell operators when a Pool offer stops taking work.
 
 A provider's live offer can stop in three ways: the provider (or an operator)
-pauses it, the exchange pauses it after an upstream failure or suspends
-it, or someone withdraws it. Each time an offer that was live stops being
-live, ``report_offer_turned_off`` sends one Sentry error, after the change has
-committed. Every turn-off gets its own Sentry issue, so each one notifies.
+pauses it, the exchange pauses it or suspends it, or someone withdraws it.
+Each time an offer that was live stops being live, ``report_offer_turned_off``
+sends one Sentry error, after the change has committed. Every one gets its own
+Sentry issue, so each one notifies.
+
+When Pool itself pauses an offer after an upstream error, the pause is a
+15-minute cooldown (``overload.watch_for`` always builds a timed watch), and
+the offer comes back on by itself when it ends, unless someone pauses,
+suspends or withdraws it meanwhile. Its error says so; every other stop says
+the offer was turned off.
 
 These errors have their own budget in ``sentry_config`` (named by the
 fingerprint's first element, ``OFFER_TURNED_OFF_FINGERPRINT``), so a burst of
@@ -28,18 +34,36 @@ log = logging.getLogger("trusted_router.token_auction.alerts")
 
 OFFER_TURNED_OFF_FINGERPRINT = "pool-offer-turned-off"
 
+# The length of Pool's automatic pause: ``cooldown_until`` is set to the pause
+# time plus ``interval '15 minutes'`` in ``overload.OverloadWatch.report``.
+OFFER_COOLDOWN_MINUTES = 15
+
 
 def offer_off_cause(offer: Offer) -> str:
     """Return the words for why ``offer`` is not live."""
     if offer.status is OfferStatus.PAUSED:
         if offer.paused_for == OFFER_PAUSED_FOR_ERRORS:
-            return "paused by Pool after an upstream error"
+            return (
+                f"paused by Pool for a {OFFER_COOLDOWN_MINUTES}-minute cooldown "
+                "after an upstream error"
+            )
         return "paused"
     if offer.status is OfferStatus.SUSPENDED:
         return "suspended by the exchange"
     if offer.status is OfferStatus.WITHDRAWN:
         return "withdrawn"
     return offer.status.value
+
+
+def offer_stopped_message(offer: Offer) -> str:
+    """Return the Sentry message for ``offer``, which has just stopped being live."""
+    name = f"{offer.provider} {offer.model} ({offer.grade})"
+    if offer.status is OfferStatus.PAUSED and offer.paused_for == OFFER_PAUSED_FOR_ERRORS:
+        return (
+            f"Pool {OFFER_COOLDOWN_MINUTES}-minute cooldown: {name} is paused after an "
+            "upstream error and comes back on by itself"
+        )
+    return f"Pool offer turned off: {name} is {offer_off_cause(offer)}"
 
 
 def report_offer_turned_off(before: Offer, after: Offer) -> bool:
@@ -65,8 +89,7 @@ def report_offer_turned_off(before: Offer, after: Offer) -> bool:
 def _send(after: Offer) -> bool:
     import sentry_sdk
 
-    cause = offer_off_cause(after)
-    message = f"Pool offer turned off: {after.provider} {after.model} ({after.grade}) is {cause}"
+    message = offer_stopped_message(after)
     with sentry_sdk.new_scope() as scope:
         # One issue per turn-off, so each one notifies; the operator-alert
         # budget in sentry_config still bounds a burst.

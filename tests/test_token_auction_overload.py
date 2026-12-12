@@ -1753,9 +1753,11 @@ def test_postpaid_provider_cooldown_and_alerts(
 
     notices: list[OverloadPause] = []
     sentry: list[str] = []
+    sentry_messages: list[str] = []
 
     def capture(offer: Offer) -> bool:
         sentry.append(offer.offer_id)
+        sentry_messages.append(alerts.offer_stopped_message(offer))
         return True
 
     monkeypatch.setattr(alerts, "_send", capture)
@@ -1770,10 +1772,16 @@ def test_postpaid_provider_cooldown_and_alerts(
     with env.pool.connection() as conn:
         start, deadline = conn.execute("SELECT created_at, cooldown_until FROM auction_overload_pauses").fetchone()
         assert 899 <= (deadline - start).total_seconds() < 902
+        assert round((deadline - start).total_seconds() / 60) == alerts.OFFER_COOLDOWN_MINUTES
         assert cooldown.held_providers(conn) == [offer.provider]
     # A second worker reporting against another grade cannot extend the hold.
     assert _make_watch(env, timed=True).report(grant_id=other.grant_id, gateway_id="gw-1", status_code=503).offer_paused
     assert sentry == [offer.offer_id]
+    # The Sentry error for the automatic pause names the 15-minute cooldown.
+    assert sentry_messages == [
+        f"Pool 15-minute cooldown: {offer.provider} {offer.model} ({offer.grade}) "
+        "is paused after an upstream error and comes back on by itself"
+    ]
     with env.pool.connection() as conn:
         assert conn.execute("SELECT cooldown_until FROM auction_overload_pauses").fetchall() == [(deadline,)]
         conn.execute("UPDATE auction_overload_pauses SET cooldown_until = clock_timestamp() - interval '1 second'")
