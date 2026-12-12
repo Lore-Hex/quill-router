@@ -69,6 +69,22 @@ nav.querySelector('a[href="/#deck"]')?.addEventListener('click',e=>{if(!dialog)r
 document.querySelectorAll('[data-open="deck"]').forEach(b=>b.addEventListener('click',()=>dialog.showModal()));
 dialog?.querySelector('[data-close]')?.addEventListener('click',()=>dialog.close());
 dialog?.addEventListener('click',e=>{if(e.target===dialog)dialog.close();});
+// Sign-up box: Start free, Get your API key and Sign in stay real links to the console. A plain click
+// opens the box instead; a middle click, a modifier click or no script follows the link.
+const signup=document.getElementById('m-signup');
+let signupOpener=null;
+document.querySelectorAll('a[data-signup]').forEach(link=>link.addEventListener('click',e=>{
+ if(!signup || e.button!==0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)return;
+ e.preventDefault();closeMenu();
+ signupOpener=link;signup.dataset.mode=link.dataset.signup;
+ // Name the box by the heading that shows; the other heading is hidden.
+ signup.setAttribute('aria-labelledby',link.dataset.signup==='key'?'signupT-key':'signupT-signin');
+ if(!signup.open)signup.showModal();
+}));
+signup?.querySelector('[data-close]')?.addEventListener('click',()=>signup.close());
+signup?.addEventListener('click',e=>{if(e.target===signup)signup.close();});
+// The phone menu's Sign in is hidden once the menu closes; focus returns to the menu button then.
+signup?.addEventListener('close',()=>{(signupOpener?.getClientRects().length?signupOpener:menu).focus();signupOpener=null;});
 })();
 /* The brochure form is TrustedRouter's email-gated download, posted there from this
    domain; the server allows the exchange origins. Without JavaScript the button stays
