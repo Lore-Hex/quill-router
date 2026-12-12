@@ -424,7 +424,7 @@
     const dense = displayLevel < 2 && state.comparison.routes.length > 50;
     const gap = dense ? 19 : 40;
     const lanes = dense ? [0, -19, 19, -38, 38, -57, 57] : [0, -40, 40];
-    // Keep the measured chat layout fixed when toggling decision estimates.
+    // Keep the measured chat layout fixed when toggling decision models.
     // Separate decision ties horizontally before trying an adjacent lane.
     if (decision) {
       for (let shift = 0; shift < 2 * half; shift += gap) {
@@ -1189,6 +1189,8 @@
     if (window.self !== window.top) document.documentElement.classList.add("embedded");
     drawScaffold();
     wireChart();
+    // Re-measure SVG labels if the catalog rendered before the brand fonts loaded.
+    document.fonts?.addEventListener("loadingdone", render, { once: true });
     window.matchMedia("(max-width: 620px)").addEventListener("change", render);
     renderExamples();
     buildSegments(dom.qualitySegments, QUALITY_LEVELS, "quality");
