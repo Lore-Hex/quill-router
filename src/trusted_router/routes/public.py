@@ -1956,7 +1956,15 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             stale_seconds=CHOOSE_CATALOG_STALE_SECONDS,
             background_tasks=background_tasks,
             build=lambda: _json_body(
-                choose_catalog_payload(test_mode=settings.environment == "test")
+                choose_catalog_payload(
+                    test_mode=settings.environment == "test",
+                    # Reuse the bounded leaderboard snapshot, never a raw history read.
+                    # Recheck age because the leaderboard may serve stale data on outage.
+                    weekly=current_public_analytics_snapshot(
+                        "leaderboard_evidence",
+                        reader=lambda _: _leaderboard_evidence_snapshot(settings),
+                    ),
+                )
             ),
         )
 
