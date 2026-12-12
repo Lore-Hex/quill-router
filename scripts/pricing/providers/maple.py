@@ -277,7 +277,8 @@ def parse_catalog(html: str) -> dict[str, dict[str, Any]]:
                 row.pop("routable_reason")
                 if not row["routable"]:
                     row["routable_reason"] = "attested-enclave-rollout-pending"
-                if native == MAPLE_ERGO_NATIVE_ID:
+                # Only these dedicated workers passed the encrypted tool round trip.
+                if native in {MAPLE_ERGO_NATIVE_ID, MAPLE_INKLING_NATIVE_ID}:
                     tools = values.get("tool calls")
                     row["supports_tools"] = bool(row["routable"] and tools and tools.get_text(strip=True) == "Yes")
                     row["supported_parameters"] = ["tools", "tool_choice"] if row["supports_tools"] else []

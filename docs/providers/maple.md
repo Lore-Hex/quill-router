@@ -205,6 +205,18 @@ complete the normal full CI, trust and guarded deployment gates. Kimi and
 shared Tinfoil/Continuum routes must not inherit the dedicated uncensored
 worker's Confidential qualification. Refreshing prices cannot clear these holds.
 
+### Inkling 2 Small Uncensored tools (2026-12-12 UTC)
+
+The dedicated i02 route is distinct from stock Inkling on Tinfoil. Maple's
+[capability table](https://maple.ai/docs/proxy/models) reports tool calls on
+`inkling-2-small-uncensored`. The pinned Transport V2 helper verified automatic
+selection of a synthetic function, a follow-up with its matching result,
+and a named function call. The named call has a valid ID and arguments but
+finishes with `stop`. Require gateway support for validating that call and
+normalizing its finish **after authenticated EOF** in every admitted region
+before releasing the catalog change. No BYOK, other worker, additional region,
+Trusted tier, image, reasoning-control or parallel-call qualification follows.
+
 ### Amazon Ergo (2026-12-01)
 
 For `amazon/ergo` (native `ergo`),

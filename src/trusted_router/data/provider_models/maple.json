@@ -319,7 +319,11 @@
       "id": "benthecarman/inkling-2-small-uncensored",
       "upstream_id": "inkling-2-small-uncensored",
       "context_length": 1048576,
-      "supports_tools": false,
+      "supports_tools": true,
+      "supported_parameters": [
+        "tools",
+        "tool_choice"
+      ],
       "supports_reasoning": false,
       "routable": true,
       "input_token_price_per_m": 450000,
