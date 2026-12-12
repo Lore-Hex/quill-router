@@ -14,7 +14,7 @@ import hashlib
 import uuid
 from typing import Any
 
-from trusted_router.scopes import validate_api_key_scopes
+from trusted_router.scopes import batch_marked, validate_api_key_scopes
 from trusted_router.security import (
     hash_api_key,
     key_label,
@@ -39,6 +39,7 @@ from trusted_router.storage_models import (
     ApiKey,
     ApiKeyUsageSnapshot,
     GatewayAuthorization,
+    Workspace,
     _is_byok,
 )
 from trusted_router.types import UsageType
@@ -98,6 +99,13 @@ _CONSOLE_API_KEYS_SQL = """
              key_record.id,
              key_limit.shard
 """
+
+class _Assignment:
+    """Only absence matters. A present JSON null must never look absent."""
+
+    def __init__(self, **fields: Any) -> None:
+        pass
+
 
 class SpannerApiKeys:
     def __init__(self, io: SpannerIO) -> None:
@@ -159,6 +167,17 @@ class SpannerApiKeys:
         )
 
         def create_txn(transaction: Any) -> None:
+            # Recheck under the write transaction. A fresh key on a reserved
+            # workspace or a reused digest must never gain ordinary authority.
+            workspace = self._io.read_entity_tx(transaction, "workspace", workspace_id, Workspace)
+            if workspace is not None and (workspace.id != workspace_id or batch_marked(workspace)):
+                raise ValueError("workspace unavailable")
+            # Ordinary internal storage also supports keys created before
+            # their workspace. The independent assignments must both be
+            # authoritatively absent even then. A malformed row must raise.
+            for kind, identity in (("batch_run_binding", lookup_hash), ("batch_run_workspace", workspace_id)):
+                if self._io.read_entity_tx(transaction, kind, identity, _Assignment) is not None:
+                    raise ValueError("API key unavailable")
             # A new key's rows: an insert, which never overwrites a mirror,
             # checked by the chokepoint before anything is buffered.
             write_key_limit_rows(

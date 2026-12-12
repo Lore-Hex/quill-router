@@ -7,7 +7,7 @@ import dataclasses
 from typing import Any
 
 from trusted_router.money import dollars_to_microdollars
-from trusted_router.scopes import validate_api_key_scopes
+from trusted_router.scopes import batch_only, validate_api_key_scopes
 from trusted_router.storage_models import ApiKey, iso_now
 
 TYPED_LIMIT_PATCH_FIELDS = frozenset(
@@ -108,6 +108,8 @@ def apply_key_patch(key: ApiKey, patch: dict[str, Any]) -> None:
     (Spanner, Postgres) or under its lock (memory), so the strict-key rule
     below is checked against the stored key, never a stale copy.
     """
+    if batch_only(key) and patch and (set(patch) != {"disabled"} or patch["disabled"] is not True):
+        raise ValueError("restricted API key")
     if key.budget_strict and not has_spend_limit(key):
         trial = copy.deepcopy(key)
         _apply(trial, patch)

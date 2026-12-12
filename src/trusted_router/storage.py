@@ -133,6 +133,7 @@ from trusted_router.storage_models import (
     iso_now,
     normalize_provider_access_role,
     normalize_provider_access_slug,
+    owner_workspace_record,
     refreshed_shadow,
 )
 from trusted_router.storage_oauth_apps import InMemoryOAuthApps
@@ -910,6 +911,10 @@ class InMemoryStore:
             if workspace is None or workspace.deleted:
                 return None
             return workspace
+
+    def get_workspace_for_owner_check(self, workspace_id: str) -> Workspace | None:
+        with self._lock:
+            return owner_workspace_record(self.workspaces.get(workspace_id))
 
     def update_workspace(
         self,

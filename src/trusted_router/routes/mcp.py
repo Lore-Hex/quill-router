@@ -28,7 +28,7 @@ from trusted_router.mcp_skills import (
     SkillsRegistry,
 )
 from trusted_router.request_limits import enforce_authenticated_rate_limit
-from trusted_router.scopes import SCOPE_BALANCE_READ, SCOPE_INFERENCE
+from trusted_router.scopes import SCOPE_BALANCE_READ, SCOPE_INFERENCE, batch_marked, batch_only
 from trusted_router.storage import STORE, ApiKey
 from trusted_router.typed_balance import live_credit_summary, remaining_credit_summary
 from trusted_router.types import ErrorType
@@ -507,7 +507,10 @@ class TrustedRouterMCP:
             api_key.disabled
             or is_api_key_expired(api_key.expires_at)
             or context.workspace is None
+            or context.workspace.id != api_key.workspace_id
             or context.barred
+            or batch_only(api_key)
+            or batch_marked(context.workspace)
         ):
             error = MCPToolError(
                 "Invalid TrustedRouter API key",

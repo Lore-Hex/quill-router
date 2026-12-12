@@ -75,6 +75,13 @@ OAUTH_AUTHORIZATION_FIELDS = (
 )
 
 
+def _require_exchange_workspace(workspace_id: str) -> None:
+    workspace = STORE.get_workspace(workspace_id)
+    if workspace is None or workspace.id != workspace_id:
+        raise api_error(403, "Workspace is unavailable", ErrorType.FORBIDDEN)
+    assert_workspace_billing_active(workspace)
+
+
 def register_oauth_key_routes(router: APIRouter) -> None:
 
     @router.get(OAUTH_AUTHORIZATION_ENDPOINT_PATH)
@@ -290,7 +297,7 @@ def register_oauth_key_routes(router: APIRouter) -> None:
             if user is not None and user.disabled:
                 raise api_error(403, "Invalid or expired authorization code", ErrorType.FORBIDDEN)
             # Quiesce: a pre-pause OAuth code must not mint a key during pause.
-            assert_workspace_billing_active(STORE.get_workspace(code.workspace_id))
+            _require_exchange_workspace(code.workspace_id)
             raw_key, key = STORE.create_api_key(
                 workspace_id=code.workspace_id,
                 name=code.key_label,
@@ -350,7 +357,7 @@ def register_oauth_key_routes(router: APIRouter) -> None:
             user = STORE.get_user(code.user_id) if code.user_id else None
             if user is not None and user.disabled:
                 return _oauth_error("invalid_grant", "Authorization code is invalid, expired, or already used")
-            assert_workspace_billing_active(STORE.get_workspace(code.workspace_id))
+            _require_exchange_workspace(code.workspace_id)
             raw_key, _key = STORE.create_api_key(
                 workspace_id=code.workspace_id, name=code.key_label,
                 creator_user_id=code.user_id, management=False,
