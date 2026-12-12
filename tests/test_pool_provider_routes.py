@@ -285,13 +285,95 @@ def test_c2_provider_grant_exact_match_and_uniform_404(monkeypatch: pytest.Monke
     assert fake.views.daily_calls == []
 
 
-def test_c2_viewer_role_has_full_write_access(monkeypatch: pytest.MonkeyPatch) -> None:
+_VIEWER_REFUSED = "Only an admin of this provider can change its Pool offers."
+
+
+def _offer_post_paths(offer_id: str) -> list[str]:
+    return [
+        "/provider/chutes/offers",
+        f"/provider/chutes/offers/{offer_id}/turn-on",
+        f"/provider/chutes/offers/{offer_id}/pause",
+        f"/provider/chutes/offers/{offer_id}/withdraw",
+        f"/provider/chutes/offers/{offer_id}/limit",
+        f"/provider/chutes/offers/{offer_id}/capacity",
+    ]
+
+
+@pytest.mark.parametrize("status", [OfferStatus.LIVE, OfferStatus.PAUSED])
+def test_c2_viewer_role_sees_offers_but_cannot_change_them(
+    monkeypatch: pytest.MonkeyPatch, status: OfferStatus
+) -> None:
+    """A viewer grant reads the offers page, the statement and the CSV, but
+    every action is refused (403) and changes nothing, even with a valid
+    confirmation token for a workspace the viewer manages; the page shows no
+    forms and no token."""
     fake = FakeExchange()
     _install_fake_exchange(monkeypatch, fake)
     client = _make_client()
     user, session, ws = _login(client)
     STORE.grant_provider_access(user.id, "chutes", role="viewer")
+    offer = fake.book.place_offer(
+        offer_id="off-viewed",
+        grade="advanced",
+        owner=ws.id,
+        provider="chutes",
+        model="moonshotai/kimi-k3",
+        limit_bps=8_500,
+        max_concurrency=10,
+    )
+    if status is OfferStatus.LIVE:
+        fake.book.resume_offer(offer.offer_id)
     tok = _csrf(session, user, "chutes")
+    offers_before = dict(fake.book.offers)
+    fake.book.mutating_calls.clear()
+
+    page = client.get("/provider/chutes/offers")
+    assert page.status_code == 200
+    html = page.text
+    for action in ("/turn-on", "/pause", "/withdraw", "/limit", "/capacity"):
+        assert f'action="/provider/chutes/offers/off-viewed{action}"' not in html
+    assert 'action="/provider/chutes/offers"' not in html
+    assert 'name="csrf_token"' not in html
+    assert tok not in html
+    assert "Only its admins can change them; you can view them." in html
+    assert "Only an admin of chutes can offer a model." in html
+    assert "kimi-k3" in html  # the offer itself is still shown
+    assert client.get("/provider/chutes/pool").status_code == 200
+    assert client.get("/provider/chutes/pool.csv").status_code == 200
+
+    for path in _offer_post_paths(offer.offer_id):
+        resp = client.post(
+            path,
+            data={
+                "csrf_token": tok,
+                "choice": "advanced|moonshotai/kimi-k3",
+                "limit_kind": "percent",
+                "limit_percent": "80",
+                "max_concurrency": "12",
+                "workspace_id": ws.id,
+            },
+            headers=_ORIGIN,
+            follow_redirects=False,
+        )
+        assert resp.status_code == 403, path
+        assert resp.json()["error"]["message"] == _VIEWER_REFUSED
+        assert fake.book.offers == offers_before
+        assert fake.book.mutating_calls == []
+
+
+def test_c2_admin_role_has_full_write_access(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    user, session, ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="admin")
+    tok = _csrf(session, user, "chutes")
+
+    page = client.get("/provider/chutes/offers")
+    assert page.status_code == 200
+    assert 'action="/provider/chutes/offers"' in page.text
+    assert tok in page.text
+    assert "Only its admins can change them." in page.text
 
     r_create = client.post(
         "/provider/chutes/offers",
@@ -310,6 +392,10 @@ def test_c2_viewer_role_has_full_write_access(monkeypatch: pytest.MonkeyPatch) -
     assert r_create.headers["location"] == "/provider/chutes/offers?saved=created"
     offer_id = next(iter(fake.book.offers))
 
+    page = client.get("/provider/chutes/offers")
+    for action in ("/turn-on", "/withdraw", "/limit", "/capacity"):
+        assert f'action="/provider/chutes/offers/{offer_id}{action}"' in page.text
+
     r_on = client.post(
         f"/provider/chutes/offers/{offer_id}/turn-on",
         data={"csrf_token": tok},
@@ -321,6 +407,39 @@ def test_c2_viewer_role_has_full_write_access(monkeypatch: pytest.MonkeyPatch) -
 
     assert client.get("/provider/chutes/pool").status_code == 200
     assert client.get("/provider/chutes/pool.csv").status_code == 200
+
+
+def test_c2_role_is_per_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An admin grant for one provider does not let its holder change another
+    provider's offers where the grant is only viewer."""
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    user, session, ws = _login(client)
+    STORE.grant_provider_access(user.id, "tinfoil", role="admin")
+    STORE.grant_provider_access(user.id, "chutes", role="viewer")
+    offer = fake.book.place_offer(
+        offer_id="off-chutes",
+        grade="advanced",
+        owner=ws.id,
+        provider="chutes",
+        model="moonshotai/kimi-k3",
+        limit_bps=8_500,
+        max_concurrency=10,
+    )
+    fake.book.mutating_calls.clear()
+    resp = client.post(
+        f"/provider/chutes/offers/{offer.offer_id}/turn-on",
+        data={"csrf_token": _csrf(session, user, "chutes")},
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert resp.status_code == 403
+    assert resp.json()["error"]["message"] == _VIEWER_REFUSED
+    assert fake.book.offers[offer.offer_id].status is OfferStatus.PAUSED
+    assert fake.book.mutating_calls == []
+    assert 'name="csrf_token"' not in client.get("/provider/chutes/offers").text
+    assert 'name="csrf_token"' in client.get("/provider/tinfoil/offers").text
 
 
 def test_c2_authenticated_rate_limit_enforced(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -442,6 +561,25 @@ def test_c3_post_check_order_and_csrf_binding(monkeypatch: pytest.MonkeyPatch) -
     assert resp_ungranted.status_code == 404
     assert fake.book.offers == offers_before
     assert fake.book.mutating_calls == []
+
+    # 2c. A viewer grant is refused (403) after C2 and BEFORE CSRF: with a valid
+    # token or a bad one, the answer names the role, and nothing changes.
+    viewer_client = _make_client()
+    viewer_user, viewer_session, viewer_ws = _login(viewer_client, "viewer@chutes.example")
+    STORE.grant_provider_access(viewer_user.id, "chutes", role="viewer")
+    viewer_tok = _csrf(viewer_session, viewer_user, "chutes")
+    for path in post_paths:
+        for tok in (viewer_tok, "", "0" * 64):
+            resp_viewer = viewer_client.post(
+                path,
+                data={"csrf_token": tok, **mutation_fields, "workspace_id": viewer_ws.id},
+                headers=_ORIGIN,
+                follow_redirects=False,
+            )
+            assert resp_viewer.status_code == 403
+            assert resp_viewer.json()["error"]["message"] == _VIEWER_REFUSED
+            assert fake.book.offers == offers_before
+            assert fake.book.mutating_calls == []
 
     # 3. Missing, wrong, or wrong-provider CSRF token -> 403 with exact detail, changes nothing.
     for path in post_paths:
@@ -2061,10 +2199,11 @@ def test_b2_other_workspace_grant_holder_acts_on_offer_and_allowlist_checks_offe
     user_a = STORE.ensure_user("owner-a@chutes.example", email="owner-a@chutes.example", trial_credit_microdollars=0)
     ws_a = STORE.list_workspaces_for_user(user_a.id)[0]
 
-    # User B owns ws_b, is NOT a member of ws_a, and holds a provider grant for chutes.
+    # User B owns ws_b, is NOT a member of ws_a, and holds an admin grant for chutes
+    # (a viewer grant changes no offer: test_c2_viewer_role_sees_offers_but_cannot_change_them).
     client_b = _make_client()
     user_b, session_b, ws_b = _login(client_b, "actor-b@chutes.example")
-    STORE.grant_provider_access(user_b.id, "chutes", role="viewer")
+    STORE.grant_provider_access(user_b.id, "chutes", role="admin")
     assert not STORE.user_is_member(user_b.id, ws_a.id)
     tok_b = _csrf(session_b, user_b, "chutes")
 

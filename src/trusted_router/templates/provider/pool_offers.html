@@ -41,7 +41,7 @@
   <div class="panel-head pool-wrap">
     <div>
       <h2>Offers</h2>
-      <p>Everyone with access to {{ selected_provider }} on this site can see and change these offers.</p>
+      <p>Everyone with access to {{ selected_provider }} on this site can see these offers. Only its admins can change them{% if not can_change_offers %}; you can view them{% endif %}.</p>
     </div>
     <span class="pill">{{ offers|length }} offer{{ '' if offers|length == 1 else 's' }}</span>
   </div>
@@ -100,6 +100,7 @@
             </div>
           </div>
 
+          {% if can_change_offers %}
           <div class="key-actions statusline">
             {% if offer.status == 'live' %}
             <form method="post" action="/provider/{{ selected_provider_url }}/offers/{{ offer.offer_id_url }}/pause">
@@ -163,6 +164,7 @@
               <button class="btn" type="submit">Change capacity</button>
             </form>
           </details>
+          {% endif %}
         </div>
       </article>
       {% endfor %}
@@ -191,6 +193,8 @@
     {% else %}
     <p>No model qualifies today.</p>
     {% endif %}
+    {% elif create_state == 'viewer' %}
+    <p class="warning-note">Only an admin of {{ selected_provider }} can offer a model. You can view this provider's offers.</p>
     {% elif create_state == 'not_allowed' %}
     <p class="warning-note">Pool is not open to this account yet.</p>
     {% elif create_state == 'no_managed_account' %}
