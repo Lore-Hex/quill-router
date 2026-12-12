@@ -4308,6 +4308,17 @@ class ModelOrigin:
     note: str = ""
 
 
+_MODEL_ORIGIN_US_NOUS_RESEARCH = ModelOrigin(
+    country=PROVIDER_JURISDICTION_US,
+    lab_name="Nous Research",
+    source_url="https://portal.nousresearch.com/terms",
+    note=(
+        "Nous Research publishes the Hermes family (https://nousresearch.com/releases). "
+        "Its terms identify Nous Research, Inc. as a Delaware corporation. "
+        "This identifies the lab, not where training or inference runs."
+    ),
+)
+
 _MODEL_ORIGIN_US_TRUSTEDROUTER = ModelOrigin(
     country=PROVIDER_JURISDICTION_US,
     lab_name="TrustedRouter",
@@ -4550,6 +4561,8 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
             "them."
         ),
     ),
+    "nousresearch": _MODEL_ORIGIN_US_NOUS_RESEARCH,
+    "NousResearch": _MODEL_ORIGIN_US_NOUS_RESEARCH,
     "nvidia": ModelOrigin(
         country=PROVIDER_JURISDICTION_US,
         lab_name="NVIDIA",

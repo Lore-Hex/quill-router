@@ -3,7 +3,7 @@
       <div class="mv3-eyebrow"><i class="v3-bar" aria-hidden="true"></i><p class="v3-label">Evidence for Maple</p></div>
       <h1>Maple, checked.<br>By you, right now.</h1>
       <p class="lede">Maple’s service is fronted by a sealed AWS Nitro enclave: hardware that reports exactly what software it is running and signs that report. This page asks the enclave for a fresh report and checks it in your browser. You do not have to take Maple’s word for what is running.</p>
-      <div class="btns"><a class="btn btn-secondary" href="#manual">Have your AI agent check</a></div>
+      <div class="btns"><a data-cta="maple_agent_check" class="btn btn-secondary" href="#manual">Have your AI agent check</a></div>
     </div>
     {{band_ink}}
   </section>
@@ -19,7 +19,7 @@
           <h2 class="verdict-title" id="live-title"><span class="mv3-js-only">Checking now</span><span class="mv3-no-js">Live check</span></h2>
           <p class="lede"><span class="verdict-text"><span class="mv3-js-only">Asking the Maple enclave to prove what it is running.</span><span class="mv3-no-js">This check runs in your browser and needs JavaScript. Without it, use the manual check below.</span></span> <span class="verdict-time"></span></p>
         </div>
-        <a class="mv3-badge" href="/badge"><img src="/assets/badges/nyte-verified-secure-black.svg" width="221" height="96" alt="NYTE Verified Secure"></a>
+        <a data-cta="maple_badge" class="mv3-badge" href="/badge"><img src="/assets/badges/nyte-verified-secure-black.svg" width="221" height="96" alt="NYTE Verified Secure"></a>
       </div>
       <div class="mv3-checks">
         <ol class="steps">
@@ -28,7 +28,7 @@
           <li data-step="provider" data-state="waiting"><i class="step-icon" aria-hidden="true"></i><div><h3>Compare with Maple’s published approval</h3><p>Maple publishes the fingerprint (PCR0) of each release it approves in its open-source repository.</p><p class="step-result">Waiting</p></div><code hidden></code></li>
           <li data-step="nyte" data-state="waiting"><i class="step-icon" aria-hidden="true"></i><div><h3>Compare with the build NYTE reproduced</h3><p>NYTE rebuilds Maple’s enclave from the public source and records the fingerprint it gets. A match means the running code is the published code.</p><p class="step-result">Waiting</p></div><code hidden></code></li>
         </ol>
-        <div class="check-foot"><button class="btn btn-secondary rerun" type="button">Run both checks again</button></div>
+        <div class="check-foot"><button data-cta="maple_rerun" class="btn btn-secondary rerun" type="button">Run both checks again</button></div>
       </div>
     </div>
   </section>
@@ -45,7 +45,7 @@
           <div><dt>Maple source commit</dt><dd data-record="source_commit"><span class="mv3-js-only mv3-pending"><span class="v3-sr">Fetching NYTE’s record</span><span aria-hidden="true">········································</span></span><span class="mv3-no-js">Loads with the live check</span></dd></div>
           <div><dt>Reproduced fingerprint (PCR0)</dt><dd class="pcr0" data-record="pcr0"><span class="mv3-js-only mv3-pending"><span class="v3-sr">Fetching NYTE’s record</span><span aria-hidden="true">································································································</span></span><span class="mv3-no-js">Loads with the live check</span></dd></div>
           <div><dt>Enclave image SHA-256</dt><dd data-record="eif_sha256"><span class="mv3-js-only mv3-pending"><span class="v3-sr">Fetching NYTE’s record</span><span aria-hidden="true">································································</span></span><span class="mv3-no-js">Loads with the live check</span></dd></div>
-          <div><dt>NYTE review</dt><dd><a data-record="review" href="https://github.com/Lore-Hex/quill-cloud-proxy/issues?q=is%3Aissue+Maple+security+review">Maple security reviews</a>{{arrow}}</dd></div>
+          <div><dt>NYTE review</dt><dd><a data-cta="maple_reviews" data-record="review" href="https://github.com/Lore-Hex/quill-cloud-proxy/issues?q=is%3Aissue+Maple+security+review">Maple security reviews</a>{{arrow}}</dd></div>
         </dl>
         <p>Each NYTE gateway release is pinned to the one fingerprint NYTE had reproduced when that release was built; the gateway check below shows which is running. If Maple’s enclave reports anything else, including a newer release NYTE has not finished reviewing, NYTE sends it nothing rather than fall back.</p>
       </div>
@@ -71,9 +71,9 @@
           <li data-step="fetch" data-state="waiting"><i class="step-icon" aria-hidden="true"></i><div><h3>Ask NYTE’s gateway for its attestation</h3><p>Your browser asks <code class="inline">api.trustedrouter.com</code>, the address NYTE requests go to, for the signed report from its hardware.</p><p class="step-result">Waiting</p></div><code hidden></code></li>
           <li data-step="signature" data-state="waiting"><i class="step-icon" aria-hidden="true"></i><div><h3>Verify Google’s signature</h3><p>The gateway runs in Google Confidential Space, on hardware that encrypts its memory. Google signs a report naming the exact container image running, and your browser checks that signature against Google’s published keys.</p><p class="step-result">Waiting</p></div><code hidden></code></li>
           <li data-step="release" data-state="waiting"><i class="step-icon" aria-hidden="true"></i><div><h3>Match it to a published release</h3><p>NYTE publishes the image of every gateway release it runs, and the public source commit it states each was built from. The running image has to be on that list, under the name NYTE published.</p><p class="step-result">Waiting</p></div><code hidden></code></li>
-          <li data-step="pin" data-state="waiting"><i class="step-icon" aria-hidden="true"></i><div><h3>Read the Maple fingerprint built into it</h3><p>Each gateway release records the one Maple fingerprint it is built to accept. This step reads that record at the release’s own commit. The <a href="https://github.com/Lore-Hex/quill-cloud-proxy/tree/main/enclave-go/maple-transport">gateway’s source</a> is where you can read how it checks Maple’s attestation and refuses any other fingerprint.</p><p class="step-result">Waiting</p></div><code hidden></code></li>
+          <li data-step="pin" data-state="waiting"><i class="step-icon" aria-hidden="true"></i><div><h3>Read the Maple fingerprint built into it</h3><p>Each gateway release records the one Maple fingerprint it is built to accept. This step reads that record at the release’s own commit. The <a data-cta="maple_gateway_source" href="https://github.com/Lore-Hex/quill-cloud-proxy/tree/main/enclave-go/maple-transport">gateway’s source</a> is where you can read how it checks Maple’s attestation and refuses any other fingerprint.</p><p class="step-result">Waiting</p></div><code hidden></code></li>
         </ol>
-        <div class="check-foot"><a href="https://trust.trustedrouter.com/">NYTE’s gateway trust page<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 12 L15.75 12"/><path d="M14 6 L20 12 L14 18"/></svg></a></div>
+        <div class="check-foot"><a data-cta="maple_gateway_trust" href="https://trust.trustedrouter.com/">NYTE’s gateway trust page<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 12 L15.75 12"/><path d="M14 6 L20 12 L14 18"/></svg></a></div>
       </div>
     </div>
   </section>
@@ -113,14 +113,14 @@ curl -s <span class="s">https://raw.githubusercontent.com/Lore-Hex/quill-cloud-p
         </div>
         <div class="mv3-panel" id="way-sources" role="tabpanel" aria-labelledby="tab-sources">
           <ul class="sources">
-            <li><a href="/assets/verified.js">The script that runs the checks above</a><p>Plain JavaScript, served by this page. Read it before you trust it.</p></li>
-            <li><a href="https://github.com/MaplePrivacyLabs/Maple/blob/master/services/opensecret/docs/PCR_VERIFICATION.md">Maple’s guide to verifying its enclave{{arrow}}</a><p>How to decode the document and rebuild the image yourself.</p></li>
-            <li><a href="https://maple.ai/proof">Maple’s own proof page{{arrow}}</a><p>Maple’s explanation of what the enclave protects.</p></li>
-            <li><a href="https://github.com/MaplePrivacyLabs/Maple/blob/master/services/opensecret/pcrProdHistory.json">Maple’s signed release history{{arrow}}</a><p>Every production fingerprint Maple has approved.</p></li>
-            <li><a href="https://docs.aws.amazon.com/enclaves/latest/user/verify-root.html">AWS Nitro attestation and root certificate{{arrow}}</a><p>Amazon’s published root and document format.</p></li>
-            <li><a href="https://cloud.google.com/confidential-computing/confidential-space/docs/reference/token-claims">Google Confidential Space attestation tokens{{arrow}}</a><p>What each signed field in the gateway’s token means.</p></li>
-            <li><a href="https://github.com/Lore-Hex/quill-cloud-proxy/actions/workflows/verify-maple-release.yml">NYTE’s independent rebuild runs{{arrow}}</a><p>The public logs of each reproduction.</p></li>
-            <li><a href="https://github.com/Lore-Hex/quill-cloud-proxy/blob/main/docs/providers/maple.md">NYTE’s Maple review notes{{arrow}}</a><p>What was tested, and what failed along the way.</p></li>
+            <li><a data-cta="maple_check_script" href="/assets/verified.js">The script that runs the checks above</a><p>Plain JavaScript, served by this page. Read it before you trust it.</p></li>
+            <li><a data-cta="maple_verify_guide" href="https://github.com/MaplePrivacyLabs/Maple/blob/master/services/opensecret/docs/PCR_VERIFICATION.md">Maple’s guide to verifying its enclave{{arrow}}</a><p>How to decode the document and rebuild the image yourself.</p></li>
+            <li><a data-cta="maple_proof" href="https://maple.ai/proof">Maple’s own proof page{{arrow}}</a><p>Maple’s explanation of what the enclave protects.</p></li>
+            <li><a data-cta="maple_release_history" href="https://github.com/MaplePrivacyLabs/Maple/blob/master/services/opensecret/pcrProdHistory.json">Maple’s signed release history{{arrow}}</a><p>Every production fingerprint Maple has approved.</p></li>
+            <li><a data-cta="maple_aws_attestation" href="https://docs.aws.amazon.com/enclaves/latest/user/verify-root.html">AWS Nitro attestation and root certificate{{arrow}}</a><p>Amazon’s published root and document format.</p></li>
+            <li><a data-cta="maple_gcp_attestation" href="https://cloud.google.com/confidential-computing/confidential-space/docs/reference/token-claims">Google Confidential Space attestation tokens{{arrow}}</a><p>What each signed field in the gateway’s token means.</p></li>
+            <li><a data-cta="maple_rebuilds" href="https://github.com/Lore-Hex/quill-cloud-proxy/actions/workflows/verify-maple-release.yml">NYTE’s independent rebuild runs{{arrow}}</a><p>The public logs of each reproduction.</p></li>
+            <li><a data-cta="maple_review_notes" href="https://github.com/Lore-Hex/quill-cloud-proxy/blob/main/docs/providers/maple.md">NYTE’s Maple review notes{{arrow}}</a><p>What was tested, and what failed along the way.</p></li>
           </ul>
         </div>
       </div>

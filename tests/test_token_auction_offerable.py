@@ -259,7 +259,6 @@ def test_real_catalog_offerable_pairs_pin() -> None:
         OfferablePair("professional", "tinfoil", "deepseek/deepseek-v4.1-flash-1017"),
         OfferablePair("professional", "privatemode", "z-ai/glm-5.3-flash"),
         OfferablePair("professional", "chutes", "z-ai/glm-5.2"),
-        OfferablePair("efficient", "chutes", "deepseek/deepseek-v4-flash-0731"),
     )
     actual = offerable_pairs()
     plain_actual = tuple(pair for pair in actual if not is_open_grade(pair.grade))
@@ -273,6 +272,10 @@ def test_real_catalog_offerable_pairs_pin() -> None:
     )
     # Plain pairs all come before open pairs.
     assert actual == plain_actual + open_actual
+
+    # A compiled confidential route is not sufficient if the host stopped serving it.
+    for grade in ("efficient", "efficient-open"):
+        assert not is_offerable(grade, "chutes", "deepseek/deepseek-v4-flash-0731")
 
     # Every plain pair is also offerable in its matching open grade.
     open_set = set(open_actual)

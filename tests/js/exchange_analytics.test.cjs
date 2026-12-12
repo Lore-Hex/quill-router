@@ -150,31 +150,31 @@ const link=(href,text,extra={})=>({tagName:'A',href,textContent:text,dataset:{},
 test('links to trustedrouter.com carry the visitor and market and log the click',()=>{
  const s=setup();
  const id=JSON.parse(s.requests[0].body).visitor_id;
- const el=link('https://trustedrouter.com/console/api-keys?utm_source=nytokenexchange.com','Get your API key');
+ const el=link('https://trustedrouter.com/console/api-keys?utm_source=nytokenexchange.com','Get your API key',{dataset:{cta:'api_key'}});
  click(s,el);
  const url=new URL(el.href);
  assert.equal(url.searchParams.get('tx_vid'),id);
  assert.equal(url.searchParams.get('exchange_market'),'new-york');
  assert.equal(url.searchParams.get('utm_source'),'nytokenexchange.com');
  const events=s.requests.slice(1).map(r=>JSON.parse(r.body));
- assert.deepEqual(events.map(e=>[e.event,e.cta]),[['nyte.cta_clicked','api_key'],['nyte.outbound_clicked','api_key']]);
+ assert.deepEqual(events.map(e=>[e.event,e.cta]),[['nyte.cta_clicked','api_key']]);
  assert.equal(events[0].position,'section');
- assert.equal(events[1].destination_host,'trustedrouter.com');
 });
 test('calendar and email clicks are leads; other hosts and the site itself are not logged',()=>{
  const s=setup();
  const calendar=link('https://calendly.com/joseph-perla/15min','Book a call',{dataset:{cta:'book_pilot_call'}});
  click(s,calendar);
  let payload=JSON.parse(s.requests.at(-1).body);
- assert.deepEqual([payload.event,payload.destination_host,payload.cta],['nyte.outbound_clicked','calendly.com','book_pilot_call']);
+ assert.deepEqual([payload.event,payload.cta],['nyte.cta_clicked','book_pilot_call']);
  assert.ok(!calendar.href.includes('tx_vid'));
- const mail=link('mailto:enterprise@trustedrouter.com','Email us');
+ const mail=link('mailto:enterprise@trustedrouter.com','Email us',{dataset:{cta:'footer_email'}});
  click(s,mail);
  payload=JSON.parse(s.requests.at(-1).body);
- assert.deepEqual([payload.event,payload.cta],['nyte.cta_clicked','contact_email']);
+ assert.deepEqual([payload.event,payload.cta],['nyte.cta_clicked','footer_email']);
  assert.ok(!s.requests.at(-1).body.includes('enterprise@'));
  const count=s.requests.length;
  click(s,link('https://example.com/','Elsewhere'));
+ click(s,link('https://trustedrouter.com/','Get your API key'));
  click(s,link('https://nytokenexchange.com/buy','Reserve'));
  click(s,{tagName:'BUTTON',textContent:'Menu',dataset:{},closest:()=>null});
  assert.equal(s.requests.length,count);

@@ -47,9 +47,9 @@ class BrandV3Tests(unittest.TestCase):
         self.assertIn('/assets/nyte-v2/home-v3.css?v=', page)
         self.assertIn('class="v3-band" preserveAspectRatio="none"', page)
         # Hero links to TrustedRouter, Confidential, Pool and Suppliers, each with its own click name.
-        for link in ('href="https://trustedrouter.com/pricing?', 'data-cta="hero_pricing"',
-                     'data-cta="hero_api_key"', 'href="/confidential" data-cta="hero_confidential"',
-                     'href="/pool" data-cta="hero_pool"', 'href="/suppliers" data-cta="hero_suppliers"', 'data-cta="start_free"'):
+        for link in ('href="https://trustedrouter.com/pricing?', 'data-cta="home_pricing"',
+                     'data-cta="home_api_key"', 'href="/confidential" data-cta="home_confidential"',
+                     'href="/pool" data-cta="home_pool"', 'href="/suppliers" data-cta="home_suppliers"', 'data-cta="api_key"'):
             self.assertIn(link, page)
         self.assertEqual(page.count('href="https://trustedrouter.com/console/api-keys?'), 2)
         self.assertEqual(page.count('data-open="deck"'), 1)

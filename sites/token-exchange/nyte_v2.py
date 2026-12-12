@@ -259,20 +259,27 @@ def render_nav() -> str:
             f'<div class="nav-items">{"".join(items)}</div>{foot}</div></div></div>'
         )
     links = "".join(f'<a href="{href}" data-cta="nav_{text.lower()}">{text}</a>' for text, href in HEADER_LINKS)
-    actions = '<div class="nav-actions"><a class="btn btn-primary" href="/confidential#start">Start building</a></div>'
+    actions = '<div class="nav-actions"><a data-cta="api_quick_start" class="btn btn-primary" href="/confidential#start">Start building</a></div>'
     return "".join(groups) + f'<div class="nav-links"><h2 class="nav-heading">Resources</h2>{links}</div>' + actions
+
+
+def footer_slug(text: str) -> str:
+    """A footer link's analytics name from its label: "Trust & attestation" -> "trust"."""
+    return re.sub(r"[^a-z0-9]+", "_", text.lower().split(" & ")[0]).strip("_")
 
 
 def render_footer_links() -> str:
     """Footer columns: every labelled page by group, then TrustedRouter's trust pages."""
     columns = []
     for group, label in FOOTER_GROUPS.items():
-        links = [(e["label"], e["route"]) for e in menu_items(group)] + list(FOOTER_EXTRAS.get(group, ()))
+        links = [(e["label"], e["route"], e["key"]) for e in menu_items(group)]
+        links += [(text, href, footer_slug(text)) for text, href in FOOTER_EXTRAS.get(group, ())]
         columns.append((group, label, links))
-    columns.append(("trust", "Trust", list(FOOTER_TRUST)))
+    columns.append(("trust", "Trust", [(text, href, footer_slug(text)) for text, href in FOOTER_TRUST]))
     return "".join(
         f'<div class="footer-col" style="--group:var(--{GROUP_COLOURS[group]})"><h2>{label}</h2>'
-        + "".join(f'<a href="{html.escape(href, quote=True)}">{html.escape(text, quote=False)}</a>' for text, href in links)
+        + "".join(f'<a data-cta="footer_{slug}" href="{html.escape(href, quote=True)}">{html.escape(text, quote=False)}</a>'
+                  for text, href, slug in links)
         + '</div>'
         for group, label, links in columns
     )
@@ -550,7 +557,7 @@ def render_nyte(
             late_head = f'<link rel="stylesheet" href="/assets/nyte-v2/buy-v3.css?v={buy_v3_version}">' + late_head
     # New York's pages list no other markets; city home pages keep their footer rail.
     market_links = MARKET_RAIL.replace("{{links}}", "".join(
-        '<a href="https://' + html.escape(other["domain"], quote=True) + '/"'
+        '<a data-cta="footer_market" href="https://' + html.escape(other["domain"], quote=True) + '/"'
         + (' aria-current="page"' if other["slug"] == market["slug"] else '')
         + '>' + html.escape(other["region"]) + '</a>' for other in load_markets()
         # Forwarded markets 301 to New York, so the rail skips them (a city keeps its own entry).
@@ -605,7 +612,7 @@ def render_nyte(
             tag = f'<meta property="og:{field}" content="{html.escape(entry["og_" + field], quote=True)}">'
             result = re.sub(rf'<meta property="og:{field}" content="[^"]*">', lambda _, tag=tag: tag, result, count=1)
     if page in {"providers", "badge"}:
-        result = result.replace('<div class="legal">', '<div class="legal"><a href="https://trustedrouter.com/trust">Trust center</a>')
+        result = result.replace('<div class="legal">', '<div class="legal"><a data-cta="footer_trust_center" href="https://trustedrouter.com/trust">Trust center</a>')
     def tracked(match: re.Match[str]) -> str:
         url = urlsplit(html.unescape(match[1]))
         if url.hostname != "trustedrouter.com":

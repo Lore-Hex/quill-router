@@ -3,6 +3,7 @@
 from pathlib import Path
 
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
+from trusted_router.provider_contracts import ARCEE_FLASH_1017_MODEL_ID
 
 SLUG = "arcee"
 BASE_URL = "https://api.arcee.ai/api/v1"
@@ -22,9 +23,9 @@ CATALOG = DirectOpenAIProvider(
         api_key_env="ARCEE_API_KEY",
         explicit_model_map=EXPLICIT_MODEL_MAP,
         expected_models=("deepseek/deepseek-v4-pro-0813", "moonshotai/kimi-k3"),
-        # Advertised by /models, but production returns model.not_accessible.
-        # Keep the holds through refreshes until account access is verified.
         operator_hold_reasons={
+            # Listing and non-streaming discovery cannot clear a stream failure.
+            ARCEE_FLASH_1017_MODEL_ID: "provider-route-unavailable",
             # 2026-10-25: delisted and 404 model.not_accessible. Cover both
             # canonical and historical manifest IDs until a reviewed canary.
             "deepseek/deepseek-v4-flash": "provider-access-unavailable",

@@ -63,11 +63,23 @@ def qualified_gateway_origin_names(regions: frozenset[str]) -> frozenset[str]:
         native for fleet, native in _NATIVE_GATEWAY_ORIGINS.items() if fleet in regions
     )
 
+ARCEE_FLASH_1017_MODEL_ID = "deepseek/deepseek-v4.1-flash-1017"
 SAKANA_FUGU_MODEL_ID = "sakana-ai/fugu-ultra-v1.1"
 SAKANA_NAMAZU_MODEL_ID = "sakana-ai/sakana-namazu-v1.0"
 SAKANA_NAMAZU_ROUTE_HOLD_REASON = "provider-geographic-restriction"
 NEXTBIT_UNSLOPNEMO_MODEL_ID = "thedrummer/unslopnemo-12b-v4.1"
 NEXTBIT_UNSLOPNEMO_HOLD_REASON = "provider-alias-unavailable"
+CHUTES_UNAVAILABLE_MODEL_IDS = frozenset({
+    # November 21, 2026: listed but repeatedly failed with HTTP 502 (#2835).
+    "qwen/qwen3.5-397b-a17b",
+    "qwen/qwen3.5-27b",
+    # December 12: absent from the TEE inventory and still returning 502
+    # on production probes (QUILL-ROUTER-GC). Unrelated price spikes keep
+    # the old inventory in place. Lift only after verified live recovery.
+    "deepseek/deepseek-v3.2",
+    "deepseek/deepseek-v4-flash-0731",
+    "moonshotai/kimi-k2.6",
+})
 NEXTBIT_UNAVAILABLE_MODEL_IDS = frozenset({
     NEXTBIT_UNSLOPNEMO_MODEL_ID,
     # October 22: absent from /models and direct authenticated chat returns
@@ -138,6 +150,10 @@ OPERATOR_HELD_PROVIDER_MODELS = frozenset(
         # Keep actual GPT-OSS hosts available for prepaid and BYOK requests.
         ("openai", "openai/gpt-oss-20b"),
         ("openai", "openai/gpt-oss-120b"),
+        # QUILL-ROUTER-N7: both regions rejected the dated stream (20/20
+        # probes, two timed holds). Require a successful pinned streaming
+        # canary on this exact ID before lifting here and in arcee.py.
+        ("arcee", ARCEE_FLASH_1017_MODEL_ID),
         ("sakana", SAKANA_NAMAZU_MODEL_ID),
         # A listed alias is not proof of serving availability. Require a
         # reviewed recovery before refresh can re-enable this route.
@@ -221,16 +237,7 @@ OPERATOR_HELD_PROVIDER_MODELS = frozenset(
         # fleet, or move video to an xAI team without ZDR and narrow the grok
         # ZDR claim. Then delete this entry after a paid-path canary passes.
         ("grok", GROK_IMAGINE_VIDEO_MODEL_ID),
-        # November 21, 2026: Chutes lists both Qwen3.5 TEE routes, but its
-        # probes answered HTTP 502 (the 397B on all but one day from
-        # November 11 to 21, the 27B on every day since November 18; Sentry
-        # QUILL-ROUTER-HR, -BS). The refresh has held them since then as
-        # provider-route-unavailable (scripts/pricing/providers/chutes.py
-        # _OPERATOR_HOLD_REASONS, #2835); they are recorded here too so that
-        # freshness reports read the hold as a decision, not as drift. To
-        # lift: remove both entries after a paid-path canary passes.
-        ("chutes", "qwen/qwen3.5-397b-a17b"),
-        ("chutes", "qwen/qwen3.5-27b"),
+        *(("chutes", model_id) for model_id in CHUTES_UNAVAILABLE_MODEL_IDS),
     }
 )
 EXACT_GLOBAL_SETTLEMENT_PROVIDER_MODELS = frozenset(

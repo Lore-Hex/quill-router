@@ -1442,9 +1442,8 @@ def test_open_grades_form_choices_index_tiles_offers_statement_and_csv(
     assert "professional|z-ai/glm-5.2" in option_map
     assert "professional-open|z-ai/glm-5.2" in option_map
     assert option_map["professional-open|z-ai/glm-5.2"].endswith(", Professional (open) grade")
-    assert "efficient|deepseek/deepseek-v4-flash-0731" in option_map
-    assert "efficient-open|deepseek/deepseek-v4-flash-0731" in option_map
-    assert option_map["efficient-open|deepseek/deepseek-v4-flash-0731"].endswith(", Efficient (open) grade")
+    assert "efficient|deepseek/deepseek-v4-flash-0731" not in option_map
+    assert "efficient-open|deepseek/deepseek-v4-flash-0731" not in option_map
 
     # Non-confidential provider (deepinfra) sees only open-grade options, never plain confidential grades.
     resp_open_only = client.get("/provider/deepinfra/offers")

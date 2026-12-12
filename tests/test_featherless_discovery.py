@@ -77,7 +77,8 @@ def catalog(monkeypatch, tmp_path):
         if url == featherless.PRICING_URL:
             return html.read_text()
         native = url.removeprefix("https://featherless.ai/models/")
-        assert native in featherless._EXACT_PRICE_CARDS
+        assert native in details
+        assert native in featherless._EXACT_PRICE_CARDS or featherless._uses_chat_card(native)
         return f"<h1>{native}</h1><span><span>Pricing:</span>Input $0.17 / Cached $0.01 / Output $0.25</span>"
 
     monkeypatch.setattr(featherless, "fetch_html", fetch_html)
@@ -86,6 +87,23 @@ def catalog(monkeypatch, tmp_path):
     monkeypatch.setattr(featherless.CATALOG, "discovered_rows", {})
     monkeypatch.setattr(featherless.CATALOG, "_fetched", False)
     return details, listing, requests, manifest
+
+
+def test_committed_chat_family_rechecks_card_outside_listing(catalog):
+    details, _, _, manifest = catalog
+    native = "arcee-ai/Llama-3.1-SuperNova-Lite"
+    # Replay the first refresh after discovery, even before the bot commits this row.
+    committed = json.loads(manifest.read_text())
+    if native not in details:
+        committed["models"].append({"id": native.lower(), "upstream_id": native, "routable": True})
+        manifest.write_text(json.dumps(committed))
+    details[native] = {**details[AGED_OUT_NATIVE], "id": native}
+    price = featherless.fetch().prices[native.lower()]
+    assert price.tiers[0].prompt_cached_micro_per_m == 10_000
+
+    details[native]["pricing"] = {"prompt": "0.00000018", "completion": "0.00000025"}
+    with pytest.raises(RuntimeError, match="authenticated/published price mismatch"):
+        featherless.fetch()
 
 
 def test_discovers_eligible_models_beyond_first_page(monkeypatch):

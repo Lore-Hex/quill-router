@@ -6,8 +6,8 @@
         <h1>Pool</h1>
         <p class="lede">Batch inference, priced every minute. Name your grade, maximum price and deadline.</p>
         <div class="btns">
-          <a class="btn btn-primary" href="/pool#start">Send a batch</a>
-          <a class="btn btn-secondary" href="https://trustedrouter.com/docs/pool" target="_blank" rel="noopener">API reference{{arrow}}</a>
+          <a data-cta="pool_send_batch" class="btn btn-primary" href="/pool#start">Send a batch</a>
+          <a data-cta="pool_api_reference" class="btn btn-secondary" href="https://trustedrouter.com/docs/pool" target="_blank" rel="noopener">API reference{{arrow}}</a>
         </div>
       </div>
       <div class="v3-api-art">{{illustration:supply-demand}}</div>
@@ -28,7 +28,7 @@
         <figure id="price-chart" hidden>
           <figcaption><span>USD / 1M uncached input tokens</span><span class="price-legend"><b class="legend-fill">Actual Pool clear</b><b class="legend-last">Last clear carried forward</b><b id="price-index-label">Grade index</b></span>
             <span class="price-ranges" role="group" aria-label="Chart time range">
-              <button type="button" data-hours="1" aria-pressed="false">1h</button><button type="button" data-hours="6" aria-pressed="false">6h</button><button type="button" data-hours="24" aria-pressed="true">24h</button>
+              <button data-no-cta type="button" data-hours="1" aria-pressed="false">1h</button><button data-no-cta type="button" data-hours="6" aria-pressed="false">6h</button><button data-no-cta type="button" data-hours="24" aria-pressed="true">24h</button>
             </span>
           </figcaption>
           <svg tabindex="0" role="slider" aria-label="Inspect an auction minute" aria-orientation="horizontal"></svg>
@@ -40,11 +40,11 @@
           <thead><tr><th scope="col">Minute (UTC)</th><th scope="col">Pool price</th><th scope="col">Vs. index</th></tr></thead>
           <tbody id="price-rows"></tbody>
         </table>
-        <button type="button" id="price-more" class="btn btn-secondary" hidden>Show older minutes</button>
+        <button data-no-cta type="button" id="price-more" class="btn btn-secondary" hidden>Show older minutes</button>
         </details>
       </div>
       <p class="price-note">Dots mark actual matches. The dashed line carries the last Pool clear forward, even if it traded before the window. It is not a new trade or an available quote. The solid line shows the grade index only for minutes with a recorded value. Instant and deadline purchases are excluded.</p>
-      <a id="price-source" href="https://trustedrouter.com/v1/pool/prices?book=advanced">View the price data (JSON)</a>
+      <a data-cta="pool_price_data" id="price-source" href="https://trustedrouter.com/v1/pool/prices?book=advanced">View the price data (JSON)</a>
     </div>
   </section>
   {{band_ink}}
@@ -67,15 +67,15 @@
       <div class="v3-start-copy">
         <i class="v3-bar" aria-hidden="true"></i>
         <h2>Same account and credits. <em>Add a pool block.</em></h2>
-        <p>Send the batch to TrustedRouter’s batch API with a grade as the model and a pool block. Batches are text only, and some request fields are refused: the <a href="https://trustedrouter.com/docs/pool" target="_blank" rel="noopener">API reference</a> lists them.</p>
+        <p>Send the batch to TrustedRouter’s batch API with a grade as the model and a pool block. Batches are text only, and some request fields are refused: the <a data-cta="pool_api_reference" href="https://trustedrouter.com/docs/pool" target="_blank" rel="noopener">API reference</a> lists them.</p>
         <p>Need it now? Set <code>finish_within</code> to <code>"instant"</code>. Your batch is matched at once at your own max price, and what it does not match runs at the ordinary price.</p>
       </div>
       <div class="code-scroll v3-code">
         <div class="v3-code-head"><span class="v3-label">Python</span><span class="v3-code-tools"><button class="code-next" type="button" aria-label="Scroll code right" hidden><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m9 5 7 7-7 7"/></svg></button><button class="v3-code-copy" type="button" aria-label="Copy Python"><svg class="v3-code-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M9 9 L20 9 L20 20 L9 20 L9 9"/><path d="M15 7.25 L15 4 L4 4 L4 15 L7.25 15"/></svg><svg class="v3-code-done" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4.5 12.5 L9.5 17.5 L19.5 7"/></svg></button></span></div>
         <div class="v3-code-body"><div class="code" tabindex="0" role="region" aria-label="Python Pool batch"><pre><span class="l"><span class="k">import</span> os, requests</span><span class="l">&nbsp;</span><span class="l">batch = requests.post(</span><span class="l">    <span class="s">"https://api.trustedrouter.com/api/beta/batches"</span>,</span><span class="l">    headers={<span class="s">"Authorization"</span>: <span class="s">f"Bearer </span>{os.environ[<span class="s">'TRUSTEDROUTER_API_KEY'</span>]}<span class="s">"</span>},</span><span class="l">    json={</span><span class="l">        <span class="s">"endpoint"</span>: <span class="s">"/v1/chat/completions"</span>,</span><span class="l chg">        <span class="s">"model"</span>: <span class="s y">"professional"</span>,</span><span class="l chg">        <span class="s">"pool"</span>: {<span class="s">"max_price"</span>: <span class="s y">"85%"</span>, <span class="s">"finish_within"</span>: <span class="s y">"4h"</span>},</span><span class="l">        <span class="s">"requests"</span>: [{</span><span class="l">            <span class="s">"custom_id"</span>: <span class="s">"summary-001"</span>,</span><span class="l">            <span class="s">"body"</span>: {<span class="s">"messages"</span>: [{<span class="s">"role"</span>: <span class="s">"user"</span>, <span class="s">"content"</span>: <span class="s">"Summarize this contract."</span>}]},</span><span class="l">        }],</span><span class="l">    },</span><span class="l">    timeout=30,</span><span class="l">).json()</span></pre></div></div><p class="v3-sr" role="status" aria-live="polite"></p></div>
       <div class="btns">
-        <a class="btn btn-primary" href="https://trustedrouter.com/console/api-keys" target="_blank" rel="noopener">Get your API key{{arrow}}</a>
-        <a class="btn btn-secondary" href="https://trustedrouter.com/docs/pool" target="_blank" rel="noopener">Read the API reference{{arrow}}</a>
+        <a data-cta="api_key" class="btn btn-primary" href="https://trustedrouter.com/console/api-keys" target="_blank" rel="noopener">Get your API key{{arrow}}</a>
+        <a data-cta="pool_api_reference" class="btn btn-secondary" href="https://trustedrouter.com/docs/pool" target="_blank" rel="noopener">Read the API reference{{arrow}}</a>
       </div>
     </div>
   </section>
@@ -89,9 +89,9 @@
         <details id="instant"><summary>What is Pool Instant?</summary><p>Send <code>"finish_within": "instant"</code> and your batch is matched at once against providers with free capacity, in a match of its own. You pay your own max price, which must be at least 10% above both the cheapest offer and the best bid other buyers have waiting for the minute’s auction. What is not matched runs at once at the ordinary price, so an Instant batch must use <code>"on_deadline": "spot"</code>. If the match cannot run at that moment, the batch is handled as an ordinary 60-second order.</p></details>
         <details><summary>Are my prompts kept confidential?</summary><p>By default every request runs on a confidential-compute route that TrustedRouter has verified. Choose <code>"min_privacy": "open"</code> to join a second auction for the grade, with its own price each minute: more capacity and often a lower price, with no confidentiality promise.</p></details>
         <details><summary>How am I charged?</summary><p>When the batch is accepted, its worst case at your limit is held from your credits. You pay for the tokens that ran: at the round’s price in the auction, at your max price with Pool Instant, and at the ordinary price for what runs after a missed deadline. The rest of the hold is released when the order is final.</p></details>
-        <details><summary>What can a batch contain?</summary><p>Text requests to chat completions, responses or messages, up to 50,000 per batch, with no provider, models, web search, orchestration tools or n above 1. API keys with a spend cap are refused for now, and an “open” batch refuses thinking and reasoning settings. The <a href="https://trustedrouter.com/docs/pool" target="_blank" rel="noopener">API reference</a> lists every rule.</p></details>
-        <details><summary>Where do I see my orders?</summary><p>On the <a href="https://trustedrouter.com/console/pool" target="_blank" rel="noopener">Pool page</a> of the TrustedRouter console, or with <code>GET /pool/orders</code> and a management key.</p></details>
-        <details><summary>Can I sell capacity in Pool?</summary><p>Yes. Set your lowest price and how many requests you run at once. Your work is priced at or above your price: the minute’s price, or an Instant buyer’s max price. Pool’s fee comes out of your side, and you are paid for the requests you finish. Selling is turned on one provider at a time. See <a href="https://trustedrouter.com/docs/pool/providers" target="_blank" rel="noopener">Pool for providers</a>.</p></details>
+        <details><summary>What can a batch contain?</summary><p>Text requests to chat completions, responses or messages, up to 50,000 per batch, with no provider, models, web search, orchestration tools or n above 1. API keys with a spend cap are refused for now, and an “open” batch refuses thinking and reasoning settings. The <a data-cta="pool_api_reference" href="https://trustedrouter.com/docs/pool" target="_blank" rel="noopener">API reference</a> lists every rule.</p></details>
+        <details><summary>Where do I see my orders?</summary><p>On the <a data-cta="pool_console" href="https://trustedrouter.com/console/pool" target="_blank" rel="noopener">Pool page</a> of the TrustedRouter console, or with <code>GET /pool/orders</code> and a management key.</p></details>
+        <details><summary>Can I sell capacity in Pool?</summary><p>Yes. Set your lowest price and how many requests you run at once. Your work is priced at or above your price: the minute’s price, or an Instant buyer’s max price. Pool’s fee comes out of your side, and you are paid for the requests you finish. Selling is turned on one provider at a time. See <a data-cta="pool_provider_docs" href="https://trustedrouter.com/docs/pool/providers" target="_blank" rel="noopener">Pool for providers</a>.</p></details>
         <details><summary>Is this a securities or crypto exchange?</summary><p>No. NYTE sells AI inference, billed by the token.</p></details>
       </div>
     </div>
@@ -105,8 +105,8 @@
         <p class="lede">Same account and credits. One more block in the request.</p>
       </div>
       <div class="btns">
-        <a class="btn btn-primary" href="/pool#start">Send a batch</a>
-        <a class="btn btn-secondary" href="https://trustedrouter.com/docs/pool" target="_blank" rel="noopener">Read the API reference{{arrow}}</a>
+        <a data-cta="pool_send_batch" class="btn btn-primary" href="/pool#start">Send a batch</a>
+        <a data-cta="pool_api_reference" class="btn btn-secondary" href="https://trustedrouter.com/docs/pool" target="_blank" rel="noopener">Read the API reference{{arrow}}</a>
       </div>
     </div>
   </section>

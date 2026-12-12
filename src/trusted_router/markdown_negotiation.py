@@ -76,9 +76,14 @@ _DROP_TAGS: Final = frozenset(
 _HEADINGS: Final = {"h1": "#", "h2": "##", "h3": "###", "h4": "####", "h5": "#####", "h6": "######"}
 
 
+# Pages this service relays for another site, served as they are
+# (routes/token_exchange_not_found.py).
+RELAYED_PAGE_PATHS: Final = frozenset({"/token-exchange/new-york-not-found"})
+
+
 def is_public_page_path(path: str) -> bool:
     """Is this a public page rather than an API or asset route?"""
-    return not any(
+    return path not in RELAYED_PAGE_PATHS and not any(
         path == prefix or path.startswith(f"{prefix}/") for prefix in NON_PUBLIC_PREFIXES
     )
 

@@ -3,6 +3,34 @@
 
   const SVG_NS = "http://www.w3.org/2000/svg";
   const CATALOG_URL = "/choose/catalog.json";
+  const VALUE_PRICE_LIMIT = 300_000; // Microdollars per million, 25% input / 75% output.
+  // Display-only editorial guide, separate from catalog tiers and routing.
+  // Use exact IDs: variants and fine-tunes never inherit the base model's class.
+  const DISPLAY_CLASSES = new Map([
+    // Sonnet between Opus and Haiku; Sol follows the Sol line. The code
+    // frontier group includes Gemini Pro and Kimi Code (catalog_data.py).
+    ["anthropic/claude-sonnet-5.5", 3],
+    ["openai/gpt-6.1-sol", 3],
+    ["google/gemini-3.1-pro-preview", 3],
+    ["moonshotai/kimi-k2.7-code", 3],
+    // General-purpose peers of GLM 5.2 on Fusion Quality and Prometheus.
+    ["deepseek/deepseek-v4-pro", 2],
+    ["deepseek/deepseek-v4.1-flash", 2],
+    ["minimax/minimax-m3", 2],
+    ["minimax/minimax-m4", 2],
+    ["google/gemma-4-31b-it", 2],
+    ["xiaomi/mimo-v2.6-pro", 2],
+    ["z-ai/glm-5.3", 2],
+    // Compact, small-active-parameter and lightweight worker models.
+    ["cohere/command-r7b-12-2024", 1],
+    ["deepseek/deepseek-v4-flash", 1],
+    ["google/gemma-4-26b-a4b-it", 1],
+    ["openai/gpt-oss-20b", 1],
+    ["qwen/qwen4-35b-a3b", 1],
+    ["thinkingmachines/inkling-2-small", 1],
+    ["upstage/solar-mini-4-5", 1],
+  ]);
+  const DISPLAY_NAMES = ["Unranked", "Efficient", "Professional", "Advanced", "Frontier"];
   const VERTICES = {
     quality: { x: 500, y: 74 },
     cost: { x: 92, y: 824 },
@@ -77,6 +105,7 @@
     metric: "ttlt",
     domain: null,
     selected: null,
+    comparison: null,
     preference: { quality: 0.34, cost: 0.33, speed: 0.33 },
     dragging: false,
   };
@@ -275,16 +304,6 @@
     };
   }
 
-  function metricWeights(scores) {
-    const total = scores.quality + scores.cost + scores.speed;
-    if (total <= 0) return { quality: 1 / 3, cost: 1 / 3, speed: 1 / 3 };
-    return {
-      quality: scores.quality / total,
-      cost: scores.cost / total,
-      speed: scores.speed / total,
-    };
-  }
-
   function pointWeights(x, y) {
     const a = VERTICES.quality;
     const b = VERTICES.cost;
@@ -360,22 +379,137 @@
     dom.triangle.append(dom.linksLayer, dom.pointsLayer, dom.preferenceLayer);
   }
 
-  function chartPoint(scores, positions) {
-    const origin = barycentricPoint(metricWeights(scores));
-    // Unranked points share the baseline. Stack locally without pushing a
-    // dense cluster off the triangle or into a much higher tier.
-    for (let row = 0; row <= 5; row += 1) {
-      const y = origin.y - row * 25;
-      const halfWidth = (y - VERTICES.quality.y) * (VERTICES.speed.x - VERTICES.quality.x)
-        / (VERTICES.cost.y - VERTICES.quality.y);
-      if (halfWidth < 0) break;
-      for (const dx of [0, -25, 25]) {
-        const x = origin.x + dx;
-        if (Math.abs(x - VERTICES.quality.x) > halfWidth) continue;
-        if (positions.every((p) => (x - p.x) ** 2 + (y - p.y) ** 2 >= 24 ** 2)) return { x, y };
+  function chartPoint({ displayLevel, balance }, positions) {
+    // Each tier owns a band. Stagger near-ties within that band instead
+    // of drawing them on top of one another or moving them to the next tier.
+    const quality = displayLevel ? displayLevel * 0.185 + 0.09 : 0.08;
+    const center = VERTICES.quality.x;
+    const base = VERTICES.cost.y;
+    const height = base - VERTICES.quality.y;
+    const half = VERTICES.speed.x - center;
+    const x = center + (half * (1 - quality) - 19) * balance;
+    const y = base - height * quality;
+    for (let shift = 0; shift < 2 * half; shift += 42) {
+      for (const dy of [0, -40, 40]) {
+        const width = half * (y + dy - VERTICES.quality.y) / height - 16;
+        for (const candidate of [x - shift, x + shift]) {
+          const cx = Math.min(center + width, Math.max(center - width, candidate));
+          if (positions.every((p) => Math.hypot(p.x - cx, p.y - y - dy) >= 39)) {
+            return { x: cx, y: y + dy };
+          }
+        }
       }
     }
-    return origin;
+    return { x, y };
+  }
+
+  function labelPoints(positions, handle) {
+    const occupied = [{ ...handle, w: 68, h: 90 }, ...positions.map(({ x, y }) => ({ x, y, w: 52, h: 52 }))];
+    // Try each side of a marker. Leave dense labels to the tooltip.
+    const boxes = positions.map(({ caption }) => caption.getBBox());
+    for (const [index, { x, y, caption }] of positions.entries()) {
+      const box = boxes[index];
+      const w = box.width + 16;
+      const h = box.height + 10;
+      const spot = [
+        [x, y - 26 - h / 2], [x, y + 26 + h / 2],
+        [x - 26 - w / 2, y], [x + 26 + w / 2, y],
+        [x - w / 3, y - 26 - h / 2], [x + w / 3, y - 26 - h / 2],
+        [x - w / 3, y + 26 + h / 2], [x + w / 3, y + 26 + h / 2],
+      ].find(([cx, cy]) => cx - w / 2 >= 4 && cx + w / 2 <= 996 && cy + h / 2 < 848
+        && occupied.every((p) => Math.abs(p.x - cx) >= (p.w + w) / 2 || Math.abs(p.y - cy) >= (p.h + h) / 2));
+      if (!spot) {
+        caption.remove();
+        continue;
+      }
+      occupied.push({ x: spot[0], y: spot[1], w, h });
+      caption.setAttribute("x", spot[0] - x);
+      caption.setAttribute("y", spot[1] - y - box.y - box.height / 2);
+    }
+  }
+
+  // Compare a real offer, not the price of one provider and the time of another.
+  function comparisonRoute(facts, quickLimit) {
+    let best = facts.fastest;
+    let value = false;
+    for (const endpoint of facts.endpoints) {
+      if (endpoint.usage_type !== "Credits" || routePrice(endpoint) > VALUE_PRICE_LIMIT) continue;
+      const ms = routeTime(endpoint, state.metric);
+      if (ms === null || ms > quickLimit) continue;
+      if (!value || ms < best.ms || (ms === best.ms && routePrice(endpoint) < routePrice(best.endpoint))) {
+        best = { endpoint, ms };
+        value = true;
+      }
+    }
+    const estimate = !facts.model.quality.score && DISPLAY_CLASSES.get(facts.model.id);
+    const displayLevel = estimate || facts.model.quality.score;
+    const displayTier = estimate ? `${DISPLAY_NAMES[estimate]} (estimate)` : facts.model.quality.tier;
+    return {
+      ...facts, fastest: best, cheapest: best.endpoint, blendedPrice: routePrice(best.endpoint),
+      value, displayLevel, displayTier,
+    };
+  }
+
+  function comparisonRow({ model, fastest, blendedPrice, value, displayTier }) {
+    const row = htmlElement("tr");
+    const name = htmlElement("td");
+    const pick = htmlElement("button", "", model.name);
+    pick.type = "button";
+    pick.title = model.id;
+    if (value) pick.prepend(htmlElement("i", "value-key"));
+    const { provider_name: provider, usage_type: usage } = fastest.endpoint;
+    pick.appendChild(htmlElement("small", "", `${provider}${usage === "Credits" ? "" : " (" + usage + ")"} · ${displayTier}`));
+    name.appendChild(pick);
+    row.append(name, htmlElement("td", "", formatDollars(blendedPrice)), htmlElement("td", "", timeLabel(fastest.ms)));
+    return { row, pick };
+  }
+
+  function drawComparison(timed, metric) {
+    // Exact offers and coordinates depend on filters, not the draggable weights.
+    const key = [state.metric, state.privacy, state.speed, state.quality].join("/");
+    if (state.comparison?.key === key) return state.comparison.routes;
+    const quickLimit = speedLevels()[0].limit;
+    const routes = scoreFacts(timed.map((facts) => comparisonRoute(facts, quickLimit)))
+      .sort((a, b) => a.fastest.ms - b.fastest.ms || a.blendedPrice - b.blendedPrice || a.model.id.localeCompare(b.model.id));
+    // Spread relative price/speed tradeoffs within each band. Preserve ties
+    // and ordering, and keep a lone model's absolute left/right preference.
+    for (let level = 0; level < DISPLAY_NAMES.length; level++) {
+      const band = routes.filter((r) => r.displayLevel === level);
+      const costShare = ({ scores }) => scores.cost / (scores.cost + scores.speed);
+      const ranks = lowerIsBetter(band.map(costShare));
+      for (const route of band) {
+        const share = costShare(route);
+        route.balance = band.length === 1 ? 1 - 2 * share : 2 * ranks.get(share) - 1;
+      }
+    }
+    const byId = new Map(routes.map((facts) => [facts.model.id, facts]));
+    state.comparison = { key, routes, byId };
+    if (!byId.has(state.selected)) state.selected = null;
+    hideTooltip();
+    dom.compareLink.hidden = dom.routeComparison.hidden = !routes.length;
+    dom.routeRows.replaceChildren();
+    if (!routes.length) return routes;
+    const count = `${routes.length} timed model${routes.length === 1 ? "" : "s"}`;
+    dom.compareLink.textContent = `List all ${count}`;
+    dom.routeMetric.textContent = metric === "TTLT" ? "Est. TTLT · 1K" : "TTFT";
+    const values = routes.filter((row) => row.value);
+    const price = (VALUE_PRICE_LIMIT / 1_000_000).toFixed(2);
+    const limit = metric === "TTLT" ? `${quickLimit / 1000} s` : `${quickLimit} ms`;
+    dom.valueSummary.textContent = `${values.length} value pick${values.length === 1 ? "" : "s"} · ≤ ${limit} ${metric} · ≤ $${price}/M blended`;
+    for (const route of routes) {
+      const { row, pick } = comparisonRow(route);
+      pick.addEventListener("click", () => {
+        state.selected = route.model.id;
+        render();
+        dom.triangle.focus({ preventScroll: true });
+        dom.triangle.scrollIntoView({ block: "center" });
+        const bounds = route.point.getBoundingClientRect();
+        renderTooltip(route, bounds.left, bounds.top);
+      });
+      route.row = row;
+      dom.routeRows.appendChild(row);
+    }
+    return routes;
   }
 
   function drawChart(ranked) {
@@ -388,20 +522,31 @@
     dom.speedLabel.textContent = dom.speedAxis.textContent;
     dom.triangle.setAttribute("aria-label", `Intelligence by model tier, low cost and speed by ${full ? "estimated time to last token for 1,000 tokens" : "median time to first token"}`);
     const timed = ranked.filter((facts) => facts.fastest);
+    const routes = drawComparison(timed, metric);
     dom.chartTitle.textContent = full ? "Time to last token · 1K tokens" : "Time to first token";
-    dom.chartSummary.textContent = `${timed.length} plotted · ${ranked.length - timed.length} without ${metric}`;
+    const counts = [`${routes.length} plotted`];
+    const unknown = routes.filter((r) => !r.displayLevel).length;
+    if (unknown) {
+      counts.push(`${unknown} below line: no tier`);
+      dom.linksLayer.appendChild(svgElement("line", {
+        x1: 162, x2: 838, y1: 695, y2: 695, stroke: "#6e829e", "stroke-width": 2, "stroke-dasharray": "7 7",
+      }));
+    }
+    counts.push(`${ranked.length - timed.length} without ${metric}`);
+    dom.chartSummary.textContent = counts.join(" · ");
     const preferencePoint = barycentricPoint(state.preference);
     // Missing timings have no speed coordinate. Never put them at Low Cost.
     const positions = [];
-    for (const facts of timed) {
-      const point = chartPoint(facts.scores, positions);
-      const top = facts === ranked[0];
+    for (const facts of routes) {
+      const point = chartPoint(facts, positions);
+      const top = facts.model.id === ranked[0]?.model.id;
       const selected = facts.model.id === state.selected;
-      positions.push(point);
-      const detail = `${facts.model.name}, ${facts.model.quality.tier}, ${speedText(facts)}`;
+      facts.row.classList.toggle("active", selected);
+      const detail = `${facts.model.name}, ${facts.displayTier}, ${speedText(facts)}`;
       const group = svgElement("g", {
         transform: `translate(${point.x},${point.y})`,
         "data-model-id": facts.model.id,
+        "data-class": facts.model.quality.score ? "tier" : facts.displayLevel ? "estimated" : "unknown",
         role: "img",
         "aria-label": detail,
       });
@@ -410,20 +555,31 @@
       title.textContent = detail;
       group.appendChild(title);
       const radius = top ? 14 : 10;
+      facts.point = svgElement("circle", { r: 19, fill: "transparent" });
+      group.appendChild(facts.point);
       if (top) {
         group.appendChild(svgElement("circle", { r: radius + 8, fill: "none", stroke: "#f4c95d", "stroke-width": 2, opacity: 0.75 }));
       }
       if (selected && !top) {
         group.appendChild(svgElement("circle", { r: radius + 5, fill: "none", stroke: "#ffffff", "stroke-width": 1.5, opacity: 0.7 }));
       }
-      group.appendChild(svgElement("circle", {
-        r: radius,
-        fill: facts.fastest.endpoint.privacy_tier >= 3 ? "#37c96f" : facts.fastest.endpoint.privacy_tier >= 2 ? "#38c6df" : "#95a8c2",
-        "fill-opacity": 0.95,
-        stroke: top ? "#f4c95d" : "#0a111c",
-        "stroke-width": top ? 3 : 1.5,
+      const tier = facts.fastest.endpoint.privacy_tier;
+      const color = facts.value ? "var(--value)" : tier >= 3 ? "var(--tee)" : tier >= 2 ? "var(--zdr)" : "var(--open)";
+      const outline = !facts.model.quality.score && facts.displayLevel;
+      if (facts.value) group.setAttribute("data-value", "true");
+      group.appendChild(svgElement(facts.value ? "rect" : "circle", {
+        ...(facts.value ? {
+          x: -radius, y: -radius, width: radius * 2, height: radius * 2, transform: "rotate(45)",
+        } : { r: radius }),
+        fill: outline ? "#0a111c" : color,
+        stroke: outline ? color : top ? "#f4c95d" : "#0a111c",
+        "stroke-width": outline ? 4 : top ? 3 : 1.5,
         filter: top ? "url(#pointGlow)" : "",
       }));
+      const caption = svgElement("text", { class: "model-caption", "aria-hidden": "true" });
+      caption.textContent = facts.model.name.replace(/^[^:]+: /, "");
+      group.appendChild(caption);
+      positions.push({ ...point, caption, priority: selected ? 4 : top ? 3 : facts.value ? 2 : facts.displayLevel ? 1 : 0 });
       dom.pointsLayer.prepend(group);
       if (top) {
         dom.linksLayer.appendChild(svgElement("line", {
@@ -432,6 +588,7 @@
         }));
       }
     }
+    labelPoints(positions.sort((a, b) => b.priority - a.priority), preferencePoint);
     const handle = svgElement("g", { transform: `translate(${preferencePoint.x},${preferencePoint.y})` });
     handle.appendChild(svgElement("circle", { r: 22, fill: "#f4c95d", "fill-opacity": 0.12 }));
     handle.appendChild(svgElement("circle", { r: 12, fill: "#070b12", stroke: "#f4c95d", "stroke-width": 3 }));
@@ -580,6 +737,10 @@
     dom.routeRecommendation.appendChild(actions);
   }
 
+  function timeLabel(ms) {
+    return state.metric === "ttlt" ? `~${(ms / 1000).toFixed(1)} s` : `${ms} ms`;
+  }
+
   function renderTimings(matches) {
     dom.timingList.replaceChildren();
     const full = state.metric === "ttlt";
@@ -599,7 +760,7 @@
         const bar = htmlElement("span", "timing-bar");
         bar.style.width = `${100 * ms / longest}%`;
         track.appendChild(bar);
-        time.textContent = full ? `~${(ms / 1000).toFixed(1)} s` : `${ms} ms`;
+        time.textContent = timeLabel(ms);
         row.title = speedText(facts);
         if (full && endpoint.performance.ttlt_source === "prepaid_7d") row.title += " · 7-day credit routes";
       }
@@ -629,7 +790,8 @@
   function renderTooltip(facts, clientX, clientY) {
     dom.tooltip.replaceChildren();
     dom.tooltip.appendChild(htmlElement("h3", "", facts.model.name));
-    dom.tooltip.appendChild(htmlElement("p", "", `${facts.model.id} · ${facts.model.quality.tier}`));
+    dom.tooltip.appendChild(htmlElement("p", "", `${facts.model.id} · ${facts.displayTier}`));
+    dom.tooltip.appendChild(htmlElement("p", "", `${facts.fastest.endpoint.usage_type} · ${tierShortLabel(facts.fastest.endpoint.privacy_tier)} · ${formatDollars(facts.blendedPrice)}/M blended`));
     dom.tooltip.appendChild(htmlElement("p", "", `${formatDollars(facts.cheapest.prompt_price_microdollars_per_million_tokens)}/M in · ${formatDollars(facts.cheapest.completion_price_microdollars_per_million_tokens)}/M out via ${facts.cheapest.provider_name}`));
     dom.tooltip.appendChild(htmlElement("p", "", speedText(facts)));
     const host = dom.tooltip.offsetParent || dom.triangle.parentElement;
@@ -782,8 +944,11 @@
       if (modelNode) {
         state.selected = modelNode.dataset.modelId;
         render();
+        const facts = state.comparison.byId.get(state.selected);
+        if (facts) renderTooltip(facts, event.clientX, event.clientY);
         return;
       }
+      hideTooltip();
       state.dragging = true;
       dom.triangle.setPointerCapture?.(event.pointerId);
       updatePreferenceFromPointer(event);
@@ -798,7 +963,7 @@
         hideTooltip();
         return;
       }
-      const facts = modelFacts(state.catalog.models.find((model) => model.id === modelNode.dataset.modelId));
+      const facts = state.comparison.byId.get(modelNode.dataset.modelId);
       if (facts) renderTooltip(facts, event.clientX, event.clientY);
     });
     dom.triangle.addEventListener("pointerup", () => { state.dragging = false; });
@@ -841,6 +1006,7 @@
       const response = await fetch(CATALOG_URL, { cache: "no-cache", headers: { accept: "application/json" } });
       if (!response.ok) throw new Error(`Catalog request failed with HTTP ${response.status}.`);
       state.catalog = normalizeCatalog(await response.json());
+      state.comparison = null;
       const breadth = state.catalog.catalog_breadth_label || "the model catalog";
       dom.liveCount.textContent = breadth;
       dom.providerCount.textContent = "100+";
@@ -869,6 +1035,8 @@
     for (const id of [
       "triangle", "tooltip", "privacy", "privacyNote", "problem", "examples", "guess", "rationale",
       "chartTitle", "chartSummary", "speedLabel", "timingList",
+      "compareLink", "routeRows", "routeMetric",
+      "routeComparison", "valueSummary",
       "qualitySegments", "metricSegments", "speedSegments", "qualityWeight", "costWeight", "speedWeight", "loadState",
       "loadText", "resultsTitle", "modelResults", "routeRecommendation", "liveCount",
       "providerCount", "evaluatedCount",
@@ -881,6 +1049,7 @@
     if (window.self !== window.top) document.documentElement.classList.add("embedded");
     drawScaffold();
     wireChart();
+    window.matchMedia("(max-width: 620px)").addEventListener("change", render);
     renderExamples();
     buildSegments(dom.qualitySegments, QUALITY_LEVELS, "quality");
     buildSegments(dom.metricSegments, METRICS, "metric");

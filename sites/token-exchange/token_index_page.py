@@ -45,7 +45,7 @@ def render_token_index() -> str:
             f'<span class="ti-code">{code}</span> {escape(grade["name"])}</span>'
             f'<span class="ti-tile-value">${quote["value"]:,}</span>'
             f'<span class="ti-tile-change">{change(quote["change_7d"])} (7D)</span>'
-            f'<a class="btn btn-primary btn-sm" href="/buy?grade={code}&amp;unit=blocks">Reserve {code} tokens</a></div>'
+            f'<a data-cta="index_reserve" class="btn btn-primary btn-sm" href="/buy?grade={code}&amp;unit=blocks">Reserve {code} tokens</a></div>'
         )
         examples = "".join(f"<li>{escape(model)}</li>" for model in grade["examples"])
         cards.append(
@@ -63,7 +63,7 @@ def render_token_index() -> str:
             f'<span class="ti-tile-change">{change(quote["change_7d"])} (7D)</span></p>'
             f'<p class="ti3-grade-use">{escape(grade["use"])}</p>'
             f'<div class="ti3-grade-models"><p class="ti-label">Example models</p><ul>{examples}</ul></div>'
-            f'<a class="btn btn-secondary" href="/buy?grade={code}&amp;unit=blocks">Reserve {code} tokens</a></article>'
+            f'<a data-cta="index_reserve" class="btn btn-secondary" href="/buy?grade={code}&amp;unit=blocks">Reserve {code} tokens</a></article>'
         )
     content = Template((HERE / ("index-v3.html" if v3 else "index-page.html")).read_text()).substitute(
         version=version, as_of=escape(data["as_of"]), as_of_iso=escape(data["as_of_iso"]),

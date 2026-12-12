@@ -59,7 +59,7 @@ for (const width of [1440,390]) {
  assert.equal(await page.locator('#film, [data-catalog-models], .v3-labs, .v3-team-list, .closing').count(),0);
 }
 // The hero sentence links each report their own click name from the hero.
-const heroLinks=[['Get a price for your AI spend',/^https:\/\/trustedrouter\.com\/pricing\?/,'hero_pricing'],['use any model with one key',/^https:\/\/trustedrouter\.com\/console\/api-keys\?/,'hero_api_key'],['privately',/^\/confidential$/,'hero_confidential'],['buy batch inference priced every minute',/^\/pool$/,'hero_pool'],['sell your idle compute',/^\/suppliers$/,'hero_suppliers'],['Start free',/^https:\/\/trustedrouter\.com\/console\/api-keys\?/,'start_free']];
+const heroLinks=[['Get a price for your AI spend',/^https:\/\/trustedrouter\.com\/pricing\?/,'home_pricing'],['use any model with one key',/^https:\/\/trustedrouter\.com\/console\/api-keys\?/,'home_api_key'],['privately',/^\/confidential$/,'home_confidential'],['buy batch inference priced every minute',/^\/pool$/,'home_pool'],['sell your idle compute',/^\/suppliers$/,'home_suppliers'],['Start free',/^https:\/\/trustedrouter\.com\/console\/api-keys\?/,'api_key']];
 for (const [name,href,cta] of heroLinks) {
  const link=page.locator('.v3-hero').getByRole('link',{name,exact:true});
  assert.match(await link.getAttribute('href'),href);

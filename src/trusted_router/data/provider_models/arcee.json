@@ -280,10 +280,7 @@
       "input_token_price_per_m": 300000,
       "output_token_price_per_m": 1200000,
       "cached_input_token_price_per_m": 6000,
-      "unserved_hold_count": 2,
-      "unserved_prior_routable": true,
-      "routable_reason": "provider-route-unserved",
-      "unserved_held_at": "2026-12-11T17:20:52Z"
+      "routable_reason": "provider-route-unavailable"
     },
     {
       "display_name": "Kimi K3.1 Pro",

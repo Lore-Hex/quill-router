@@ -13,6 +13,7 @@
   --open: #95a8c2;
   --zdr: #38c6df;
   --tee: #37c96f;
+  --value: #ff91ae;
   --focus: #f4c95d;
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
@@ -295,6 +296,115 @@ footer p {
 .timing-value {
   font-variant-numeric: tabular-nums;
   text-align: right;
+}
+
+.model-caption {
+  fill: var(--text);
+  font-size: 21px;
+  font-weight: 600;
+  paint-order: stroke;
+  pointer-events: none;
+  stroke: var(--surface);
+  stroke-width: 5px;
+  text-anchor: middle;
+}
+
+.compare-link {
+  color: var(--zdr);
+  display: inline-block;
+  font-size: 12px;
+  margin-top: 4px;
+  text-underline-offset: 3px;
+}
+
+.route-scroll {
+  font-size: 12px;
+  margin-top: 8px;
+  max-height: 264px;
+  overflow: auto;
+}
+
+.route-scroll table {
+  border-spacing: 0;
+  font-variant-numeric: tabular-nums;
+  width: 100%;
+}
+
+.route-scroll :is(th, td) {
+  border-bottom: 1px solid var(--border);
+  padding: 7px 4px;
+  text-align: right;
+}
+
+.route-scroll th {
+  background: var(--surface);
+  color: var(--muted);
+  position: sticky;
+  top: 0;
+}
+
+.route-scroll :is(th, td):first-child {
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
+.route-scroll td:not(:first-child) {
+  white-space: nowrap;
+}
+
+.route-scroll button {
+  background: transparent;
+  border: none;
+  color: var(--text);
+  cursor: pointer;
+  padding: 0;
+  text-align: left;
+}
+
+.route-scroll small {
+  color: var(--muted);
+  display: block;
+  font-size: 11px;
+}
+
+.route-scroll .active {
+  background: var(--surface-raised);
+}
+
+.route-comparison {
+  border-top: 1px solid var(--border);
+  margin-top: 14px;
+  padding: 14px 4px 0;
+  scroll-margin-top: 96px;
+}
+
+.route-comparison h3 {
+  font-size: 14px;
+  margin: 0;
+}
+
+.route-comparison p {
+  color: var(--muted);
+  font-size: 12px;
+  margin: 4px 0 16px;
+}
+
+.estimated-key,
+.value-key {
+  display: inline-block;
+  height: 8px;
+  margin-right: 5px;
+  width: 8px;
+}
+
+.estimated-key {
+  border: 1.5px solid var(--open);
+  border-radius: 50%;
+}
+
+.value-key {
+  background: var(--value);
+  transform: rotate(45deg);
 }
 
 .tooltip {
@@ -846,6 +956,14 @@ footer a {
 
   .triangle > text {
     font-size: 36px;
+  }
+
+  .model-caption {
+    font-size: 31px;
+  }
+
+  .legend {
+    gap: 7px;
   }
 
   .segments {

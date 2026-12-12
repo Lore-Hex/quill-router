@@ -103,8 +103,8 @@ class VerifiedPageTests(unittest.TestCase):
         self.assertIn('id="manual"', self.page)
         # The hero's one action leads to the prompt, the first of the ways to check.
         hero = self.page.split('<section class="hero-maple mv3-hero">')[1].split("</section>")[0]
-        self.assertEqual(re.findall(r'<a class="(btn[^"]*)" href="([^"]+)">([^<]+)</a>', hero),
-                         [("btn btn-secondary", "#manual", "Have your AI agent check")])
+        self.assertEqual(re.findall(r'<a data-cta="([^"]+)" class="(btn[^"]*)" href="([^"]+)">([^<]+)</a>', hero),
+                         [("maple_agent_check", "btn btn-secondary", "#manual", "Have your AI agent check")])
         manual = self.page.split('id="manual"')[1]
         self.assertLess(manual.index('id="agent-prompt"'), manual.index('id="manual-commands"'))
         # Both panels use the shared code block: a labelled header strip with an icon-only copy.
@@ -137,7 +137,7 @@ class VerifiedPageTests(unittest.TestCase):
         self.assertNotIn("Privacy Secured", self.page)
         self.assertIn('<p class="v3-label">Evidence for Maple</p>', self.page)
         self.assertIn("<title>Maple attestation evidence | NYTE Verified Secure</title>", self.page)
-        self.assertIn('<a class="mv3-badge" href="/badge"><img src="/assets/badges/nyte-verified-secure-black.svg" width="221" height="96" alt="NYTE Verified Secure"></a>', self.page)
+        self.assertIn('<a data-cta="maple_badge" class="mv3-badge" href="/badge"><img src="/assets/badges/nyte-verified-secure-black.svg" width="221" height="96" alt="NYTE Verified Secure"></a>', self.page)
 
     def test_page_renders_in_the_nyte_shell_with_a_one_line_rollback(self):
         self.assertIn('data-nyte-page="maple"', self.page)

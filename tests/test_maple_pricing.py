@@ -327,7 +327,7 @@ def test_qualifying_ergo_promotes_text_and_tools_only_on_its_own_worker(monkeypa
     assert not rows[maple.MODEL_ID]["supports_tools"]
 
 
-def test_dedicated_inkling_qualification_never_promotes_shared_inkling_or_vendor_capabilities(monkeypatch):
+def test_dedicated_inkling_qualifies_text_and_tools_but_not_shared_inkling(monkeypatch):
     from trusted_router import provider_contracts
 
     monkeypatch.setattr(provider_contracts, "MAPLE_ERGO_GATEWAY_REGIONS", frozenset())
@@ -337,8 +337,39 @@ def test_dedicated_inkling_qualification_never_promotes_shared_inkling_or_vendor
     row = rows[maple.MAPLE_INKLING_MODEL_ID]
     assert (row["upstream_id"], row["endpoints"]) == ("inkling-2-small-uncensored", ["chat/completions"])
     assert row["input_modalities"] == row["output_modalities"] == ["text"]
-    assert not row["supports_tools"] and not row["supports_reasoning"]
+    assert row["supports_tools"] and not row["supports_reasoning"]
+    assert row["supported_parameters"] == ["tools", "tool_choice"]
+    assert not rows[maple.MODEL_ID]["supports_tools"]
     assert rows["thinkingmachines/inkling-2-small"]["routable_reason"] == "attested-enclave-qualification-pending"
+
+
+@pytest.mark.parametrize("flag", ["No", "Unknown", ""])
+def test_inkling_tool_support_requires_positive_current_vendor_claim(monkeypatch, flag):
+    from bs4 import BeautifulSoup
+
+    from trusted_router import provider_contracts
+
+    monkeypatch.setattr(provider_contracts, "MAPLE_INKLING_GATEWAY_REGIONS", frozenset({"us-central1"}))
+    page = BeautifulSoup(live_maple_pages()[maple.MODEL_DOCS_URL], "html.parser")
+    worker = page.find("code", string=maple.MAPLE_INKLING_NATIVE_ID).find_parent("tr")
+    worker.find_all("td")[-1].string = flag
+    row = maple.parse_catalog(str(page))[maple.MAPLE_INKLING_MODEL_ID]
+    assert row["routable"] and not row["supports_tools"]
+    assert row["supported_parameters"] == []
+
+
+def test_committed_inkling_offers_only_qualified_tool_controls(monkeypatch, tmp_path):
+    from trusted_router.catalog import MODEL_ENDPOINTS, MODELS
+    from trusted_router.request_capabilities import endpoint_capabilities
+
+    route = f"{maple.MAPLE_INKLING_MODEL_ID}@maple/prepaid"
+    serve_committed_route(monkeypatch, tmp_path, route)
+    endpoint = MODEL_ENDPOINTS[route]
+    assert endpoint.upstream_id == maple.MAPLE_INKLING_NATIVE_ID
+    capabilities = endpoint_capabilities(MODELS[endpoint.model_id], endpoint)
+    assert capabilities["tools"] and capabilities["confidential"]
+    assert not capabilities["vision"]
+    assert set(endpoint.supported_parameters) == {"max_tokens", "tools", "tool_choice"}
 
 
 INKLING_PRICE = ModelPrice(450_000, 1_500_000, prompt_cached_micro_per_m=50_000)

@@ -197,8 +197,7 @@ accelerator in the navigation on every NYTE page. The shared navigation collapse
 at 800 px and below, including its no-JavaScript fallback.
 
 The Apple silicon and Intel Mac download links emit `nyte.cta_clicked` with
-`download_apple_silicon` or `download_intel_mac`, plus `nyte.outbound_clicked`
-for GitHub. The closing download section uses `position=close`; both landing
+`download_apple_silicon` or `download_intel_mac`. The closing download section uses `position=close`; both landing
 and download events retain `/trusted-cowork` through the collector and growth
 export. These events share the existing privacy controls and bounded metadata.
 

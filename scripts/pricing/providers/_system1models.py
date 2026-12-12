@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from datetime import UTC, date, datetime
@@ -23,6 +24,7 @@ from scripts.pricing.manifest import (
 BASE_URL = "https://api.decisionmodels.io/v1"
 URL = f"{BASE_URL}/models"
 PRICING_URL = "https://decisionmodels.io/pricing"
+logger = logging.getLogger(__name__)
 PRO_LEGACY_UNTIL = date(2026, 11, 12)
 # Both regional accounts existed (and were billed) by this instant: the EU
 # account's EUR receipts are dated 2026-10-12, the day Decision Models emailed
@@ -53,6 +55,34 @@ def _account_rates(rates: Any) -> Any:
     if cutoff.tzinfo is None:
         raise ValueError("existing-account cutoff is not a UTC instant")
     return existing if ACCOUNTS_CREATED_BY < cutoff else rates
+
+
+def _free_launch_tariff(rates: Any, tier: str) -> bool:
+    """True only for an explicit, well-formed $0 launch promotion.
+
+    reax-1.4 launched (2026-12) as ``launch_pricing: true`` with USD ``"0"``.
+    Rejecting it as a malformed price rejected the whole catalog and froze
+    both manifests toward the 14-day route deadline (Sentry QUILL-ROUTER-F6).
+    A free tariff is not one we may route or bill, so the model is skipped,
+    but only this exact shape: the billing contract must be unchanged and
+    the regional USD rate an exact decimal zero. Anything else (a zero rate
+    without the launch flag, a non-decimal string, a changed unit) still
+    goes through ``_input_price`` and fails the whole catalog closed.
+    """
+    if (
+        not isinstance(rates, dict)
+        or rates.get("launch_pricing") is not True
+        or rates.get("unit") != "per_million_input_tokens"
+        or rates.get("output_tokens") != "free"
+        or not isinstance(rates.get("USD"), dict)
+    ):
+        return False
+    raw = rates["USD"].get(tier)
+    return (
+        isinstance(raw, str)
+        and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", raw) is not None
+        and Decimal(raw) == 0
+    )
 
 
 def _input_price(rates: Any, tier: str) -> int:
@@ -94,6 +124,20 @@ class System1Catalog:
             else None
         )
 
+    def committed_model_ids(self) -> set[str]:
+        """Every model ID in the committed manifest, routable or held.
+
+        An unreadable manifest raises: when in doubt, the model counts as
+        published and the refresh fails closed.
+        """
+        if not self.manifest_path.exists():
+            return set()
+        try:
+            models = json.loads(self.manifest_path.read_text())["models"]
+            return {row["id"] for row in models}
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise RuntimeError(f"{self.slug}: committed manifest is unreadable") from exc
+
     def discover(self, payload: object, *, today: date | None = None) -> tuple[dict[str, ModelPrice], dict[str, dict[str, Any]]]:
         if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
             raise RuntimeError(f"{self.slug}: catalog has no data list")
@@ -101,6 +145,14 @@ class System1Catalog:
         rows: dict[str, dict[str, Any]] = {}
         seen: set[str] = set()
         today = today or datetime.now(UTC).date()
+        committed: set[str] | None = None
+
+        def committed_model_ids() -> set[str]:
+            nonlocal committed
+            if committed is None:
+                committed = self.committed_model_ids()
+            return committed
+
         for item in payload["data"]:
             native = item.get("id") if isinstance(item, dict) else None
             model_id = self.canonical_model_id(native) if isinstance(native, str) else None
@@ -116,7 +168,9 @@ class System1Catalog:
                 continue
             rates = item.get("prices")
             try:
-                amount = _input_price(_account_rates(rates), self.tier)
+                account_rates = _account_rates(rates)
+                free_launch = _free_launch_tariff(account_rates, self.tier)
+                amount = 0 if free_launch else _input_price(account_rates, self.tier)
                 image_rates = rates.get("image_requests")
                 image_amount = None
                 if image_rates is not None:
@@ -136,6 +190,27 @@ class System1Catalog:
                 or set(question_types) != {"noul", "choice", "score"}
             ):
                 raise RuntimeError(f"{self.slug}: {native} has an unsupported decision contract")
+            context = item.get("max_input_tokens", 0)
+            if type(context) is not int or context < 0:
+                raise RuntimeError(f"{self.slug}: {native} has invalid input-token limit")
+            if free_launch:
+                # Validated like every other model above, so a malformed
+                # contract still fails closed. A model we already publish
+                # must not just vanish: the manifest writer would keep its
+                # old paid route (and the mass-prune guard would keep doing
+                # so), so hold the whole provider and let route freshness
+                # expire it. Only a model we have never published is skipped.
+                if model_id in committed_model_ids():
+                    raise RuntimeError(
+                        f"{self.slug}: published model {native} now has a free launch tariff"
+                    )
+                logger.warning(
+                    "%s: skipping %s: free launch tariff (%s) is not routable or billable",
+                    self.slug,
+                    native,
+                    account_rates.get("price_version"),
+                )
+                continue
             # Published regional existing-customer terms, corroborated by the
             # EU account's EUR receipts on 2026-10-12. Never convert charge_nanos
             # as USD or apply the discount to a different future tariff.
@@ -147,9 +222,6 @@ class System1Catalog:
             if legacy_pro:
                 amount = {"eu": 40_000, "global": 38_000}[self.tier]
             prices[model_id] = ModelPrice(amount, 0)
-            context = item.get("max_input_tokens", 0)
-            if type(context) is not int or context < 0:
-                raise RuntimeError(f"{self.slug}: {native} has invalid input-token limit")
             hold = None
             if item.get("fixed_questions") is not None:
                 hold = "decision-fixed-questions-unsupported"
