@@ -103,8 +103,8 @@ class VerifiedPageTests(unittest.TestCase):
         self.assertIn('id="manual"', self.page)
         # The hero's one action leads to the prompt, the first of the ways to check.
         hero = self.page.split('<section class="hero-maple mv3-hero">')[1].split("</section>")[0]
-        self.assertEqual(re.findall(r'<a class="(btn[^"]*)" href="([^"]+)">([^<]+)</a>', hero),
-                         [("btn btn-secondary", "#manual", "Have your AI agent check")])
+        self.assertEqual(re.findall(r'<a data-cta="([^"]+)" class="(btn[^"]*)" href="([^"]+)">([^<]+)</a>', hero),
+                         [("maple_agent_check", "btn btn-secondary", "#manual", "Have your AI agent check")])
         manual = self.page.split('id="manual"')[1]
         self.assertLess(manual.index('id="agent-prompt"'), manual.index('id="manual-commands"'))
         # Both panels use the shared code block: a labelled header strip with an icon-only copy.

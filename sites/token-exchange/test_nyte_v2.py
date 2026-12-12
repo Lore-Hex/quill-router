@@ -260,7 +260,7 @@ class NavigationRegistryTests(unittest.TestCase):
             columns = re.findall(r'<div class="footer-col"[^>]*><h2>([^<]+)</h2>(.*?)</div>', footer, re.S)
             self.assertEqual([label for label, _ in columns], list(FOOTER_GROUPS.values()) + ["Trust"])
             for (_, links), group in zip(columns[:len(FOOTER_GROUPS)], FOOTER_GROUPS, strict=True):
-                hrefs = [h.split('?', 1)[0] for h in re.findall(r'<a href="([^"]+)"', links)]
+                hrefs = [h.split('?', 1)[0] for h in re.findall(r'<a (?:data-cta="[^"]+" )?href="([^"]+)"', links)]
                 self.assertEqual(hrefs[:len(routes(group))], routes(group))
             self.assertEqual(footer.count('href="https://encrypteveryprompt.org/">Encrypt Every Prompt</a>'), 1)
             self.assertNotIn('letsencrypt.ai', footer)
