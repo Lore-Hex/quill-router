@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Choose an LLM | TrustedRouter</title>
-  <meta name="description" content="Compare TrustedRouter model tiers, live pricing, provider privacy, context, first-token latency, and full-answer time.">
+  <meta name="description" content="Compare TrustedRouter model grades, live pricing, provider privacy, context, first-token latency, and full-answer time.">
   <meta name="robots" content="noindex,follow">
   <link rel="canonical" href="https://trustedrouter.com/choose">
   <link rel="stylesheet" href="/static/choose-app.css?v=7">
@@ -44,23 +44,23 @@
               <span><i class="tier-dot tier-0"></i>Open</span>
               <span><i class="tier-dot tier-2"></i>ZDR</span>
               <span><i class="tier-dot tier-3"></i>Verified</span>
-              <span title="Intelligence inferred from the model family, not a benchmark result."><i class="estimated-key"></i>Estimated intelligence</span>
               <span id="valueKey"><i class="value-key"></i>Fast &amp; low cost</span>
               <span id="decisionKey" hidden><i class="decision-key"></i>Decision</span>
               <span><i class="preference-dot"></i>Your mix</span>
             </div>
           </div>
-          <div class="speed-mix">
-            <label class="blend" for="weight">
-              <span id="startWeight">Start 40%</span>
-              <input id="weight" type="range" min="0" max="100" step="5" value="60" aria-label="Speed: full answer weight">
-              <span id="finishWeight">Finish 60%</span>
-            </label>
-            <label class="check"><input id="same" type="checkbox"> Same route only</label>
-          </div>
           <svg class="triangle" id="triangle" viewBox="0 0 1000 940" role="application" tabindex="0" aria-describedby="triangleHelp" aria-label="Intelligence, low cost and speed"></svg>
           <p class="sr-only" id="triangleHelp">Use Arrow Up for intelligence, Arrow Left for low cost, Arrow Right for speed, or Arrow Down to rebalance.</p>
           <div class="tooltip" id="tooltip" role="tooltip"></div>
+          <div class="speed-mix" role="group" aria-label="Speed mix">
+            <label class="check"><input id="same" type="checkbox"> Same route only</label>
+            <label class="blend" for="weight">
+              <strong>Speed mix</strong>
+              <span id="startWeight" title="Time to first token">Start 40%</span>
+              <input id="weight" type="range" min="0" max="100" step="5" value="60" aria-label="Speed: full answer weight">
+              <span id="finishWeight" title="Time to last token for 1,000 tokens">Finish 60%</span>
+            </label>
+          </div>
           <div class="plot-caption">
             <label class="check" id="decisionToggle" hidden><input id="includeDecisions" type="checkbox" checked> <span id="decisionCount"></span></label>
             <span id="splitSummary"></span>
@@ -91,7 +91,7 @@
           </section>
 
           <fieldset class="control-section">
-            <legend><span>3</span>Minimum model tier</legend>
+            <legend><span>3</span>Minimum intelligence grade</legend>
             <p>Unranked models compete on cost and speed only.</p>
             <div class="segments" id="qualitySegments"></div>
           </fieldset>
@@ -123,7 +123,7 @@
         </section>
         <section id="decisionComparison" class="route-comparison" aria-labelledby="decisionTitle" hidden>
           <h3 id="decisionTitle">Decision models</h3>
-          <p>Estimated intelligence comes from the underlying model. It does not measure decision accuracy. <a href="/docs/decide" target="_top">Timing and pricing details</a></p>
+          <p>Decisions use the grade of their underlying model. <a href="/docs/decide" target="_top">Timing and pricing details</a></p>
           <div class="route-scroll">
             <table aria-labelledby="decisionTitle">
               <thead><tr><th>Model</th><th>USD / 1K</th><th>Median</th></tr></thead>

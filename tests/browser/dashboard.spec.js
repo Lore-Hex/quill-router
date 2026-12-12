@@ -749,6 +749,8 @@ test("model picker compares every timed model and only highlights same-route val
 test("model picker spreads real tiers across the triangle and keeps unknown tiers separate", async ({ page }) => {
   await page.route("**/choose/catalog.json", async (route) => {
     const payload = await (await route.fetch()).json();
+    // Freeze one NYTE member outside the routing pools and its ungraded variant.
+    payload.picker_grades = { "openai/gpt-6.1-sol": 3 };
     const base = payload.models[0];
     payload.models = ["efficient", "professional", "advanced", "frontier", "other", "openai/gpt-6.1-sol", "openai/gpt-6.1-sol-finetune"].map((id, i) => ({
       ...base, id, name: id, quality: i >= 4 ? null : { tier: id, score: i + 1 },
@@ -763,8 +765,9 @@ test("model picker spreads real tiers across the triangle and keeps unknown tier
   });
   await page.goto("/static/choose-app.html");
   const dots = page.locator('#triangle [data-class="tier"]');
-  await expect(dots).toHaveCount(4);
-  await expect(page.locator('#triangle [data-class="estimated"]')).toHaveAttribute("aria-label", /gpt-6.1-sol, Advanced \(estimate\)/);
+  await expect(dots).toHaveCount(5);
+  await expect(page.locator('#triangle [data-model-id="openai/gpt-6.1-sol"]')).toHaveAttribute("aria-label", /gpt-6.1-sol, A Advanced/);
+  await expect(page.locator(".legend")).not.toContainText("Estimate");
   await expect(page.locator('#triangle [data-class="unknown"]')).toHaveCount(2);
   const heights = await dots.evaluateAll((nodes) => Object.fromEntries(nodes.map((el) =>
     [el.dataset.modelId, el.transform.baseVal.getItem(0).matrix.f])));
@@ -772,16 +775,18 @@ test("model picker spreads real tiers across the triangle and keeps unknown tier
   expect(heights.advanced).toBeLessThan(heights.professional);
   expect(heights.professional).toBeLessThan(heights.efficient);
   expect(heights.efficient - heights.frontier).toBeGreaterThan(400);
-  await expect(dots.locator(".model-caption")).toHaveCount(4);
+  await expect(dots.locator(".model-caption")).toHaveCount(5);
   const rows = page.locator("#routeRows tr");
   await expect(rows).toHaveCount(7);
   await expect(rows.filter({ hasText: "Unranked" })).toHaveCount(2);
   await page.locator("#privacy").selectOption("2");
   await expect(rows).toHaveCount(6);
   await expect(rows.filter({ hasText: "Unranked" })).toHaveText([/finetune/]);
-  await expect(dots).toHaveCount(4);
+  await expect(dots).toHaveCount(5);
   await page.locator("#qualitySegments").getByRole("button", { name: /Advanced/ }).click();
-  await expect(rows).toHaveCount(2);
+  await expect(rows).toHaveCount(3);
+  await expect(rows.filter({ hasText: "A Advanced" })).toHaveCount(2);
+  await expect(rows.filter({ hasText: "AAA Frontier" })).toHaveCount(1);
   await expect(page.locator('#triangle [data-class="estimated"]')).toHaveCount(0);
   await expect(page.locator('#triangle [data-class="unknown"]')).toHaveCount(0);
 });
@@ -876,7 +881,7 @@ test("model picker keeps decisions separate from chat, privacy and tier claims",
   await page.route("**/choose/catalog.json", async (route) => {
     const payload = await (await route.fetch()).json();
     payload.decisions = [
-      { id: "example/decision", decision_ms: 240, usd_per_1k_decisions: 0.25, timing_scope: "host", estimated_level: 2 },
+      { id: "example/decision", decision_ms: 240, usd_per_1k_decisions: 0.25, timing_scope: "host", picker_grade: 2 },
       { id: "example/unknown", decision_ms: null, usd_per_1k_decisions: 0.9, timing_scope: "host" },
     ];
     await route.fulfill({ json: payload });
@@ -885,9 +890,8 @@ test("model picker keeps decisions separate from chat, privacy and tier claims",
   const decision = page.locator("#triangle [data-decision-id]");
   const rows = page.locator("#decisionRows");
   await expect(decision).toHaveCount(1);
-  await expect(decision).toHaveAttribute("data-decision-tier", "estimated");
-  await expect(page.locator(".legend")).toContainText("Estimated intelligence");
-  await expect(decision).toHaveAttribute("aria-label", /Estimated intelligence: Professional \(from base model\)/);
+  await expect(decision).toHaveAttribute("data-decision-tier", "graded");
+  await expect(decision).toHaveAttribute("aria-label", /B Professional/);
   expect(await decision.evaluate((n) => n.transform.baseVal.getItem(0).matrix.f)).toBeCloseTo(460.25);
   await expect(rows).toContainText("Host timing");
   await expect(rows).toContainText("$0.25");
@@ -1005,6 +1009,10 @@ for (const width of [390, 1110]) {
     await page.setViewportSize({ width, height: 844 });
     await page.goto("/static/choose-app.html");
     await expect(page.locator(".alias-price").first()).toBeVisible();
+    const chart = await page.locator("#triangle").boundingBox();
+    const speed = await page.getByRole("group", { name: "Speed mix" }).boundingBox();
+    expect(speed.y).toBeGreaterThanOrEqual(chart.y + chart.height - 1);
+    expect(speed.y).toBeLessThan(chart.y + chart.height + 12);
     const overflow = await page.evaluate(
       () => document.documentElement.scrollWidth - window.innerWidth,
     );

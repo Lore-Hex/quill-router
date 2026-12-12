@@ -13,6 +13,7 @@ import math
 from collections.abc import Mapping
 from datetime import datetime, timedelta
 from functools import cache
+from pathlib import Path
 from typing import Any
 
 from trusted_router import model_ranking
@@ -128,44 +129,31 @@ _ROUTE_DESCRIPTIONS = {
 _PICKER_TIERS = (EFFICIENT_MODEL_ID, PROFESSIONAL_MODEL_ID, ADVANCED_MODEL_ID, FRONTIER_MODEL_ID)
 _TASK_OUTPUT_TOKENS = 1_000
 
-# Ordinal display guide only, independent of routing, eligibility and measured
-# benchmark results. Use exact IDs: a variant never inherits a class by prefix.
-_DISPLAY_CLASSES = {
-    # Upper-end coding and reasoning peers of the Advanced pool.
-    "anthropic/claude-sonnet-5.5": 3,
-    "openai/gpt-6.1-sol": 3,
-    "google/gemini-3.1-pro-preview": 3,
-    "moonshotai/kimi-k2.7-code": 3,
-    # General-purpose models, including the larger decision backbones.
-    "deepseek/deepseek-v4-pro": 2,
-    "deepseek/deepseek-v4.1-flash": 2,
-    "minimax/minimax-m3": 2,
+# Index membership comes from NYTE's export_grade_members.py. Use exact IDs,
+# not prefix matches. The picker can also classify workers outside the traded
+# basket; these grades never change routing aliases or Pool eligibility.
+_PICKER_SUPPLEMENT = {
     "minimax/minimax-m4": 2,
     "google/gemma-4-31b-it": 2,
     "xiaomi/mimo-v2.6-pro": 2,
-    "z-ai/glm-5.3": 2,
-    "z-ai/glm-5.3-fast": 2,
-    "openai/gpt-oss-120b": 2,
-    "meta-llama/llama-3.3-70b-instruct": 2,
-    # Compact or speed-oriented workers, including Flash Lite and Mercury.
     "cohere/command-r7b-12-2024": 1,
-    "deepseek/deepseek-v4-flash": 1,
     "google/gemma-4-26b-a4b-it": 1,
-    "openai/gpt-oss-20b": 1,
-    "qwen/qwen4-35b-a3b": 1,
-    "thinkingmachines/inkling-2-small": 1,
     "upstage/solar-mini-4-5": 1,
-    "google/gemini-3.1-flash-lite": 1,
     "inception/mercury-3": 1,
 }
 
 
-def _decision_estimate(backing_id: str) -> int | None:
-    """Inherit only a display level; never publish a decision's host or backing ID."""
+@cache
+def _picker_grades() -> dict[str, int]:
+    source = Path(__file__).parent / "data" / "grade_members.json"
+    members = json.loads(source.read_text(encoding="utf-8"))["grades"]
+    grades = dict(_PICKER_SUPPLEMENT)
     for level, tier in enumerate(_PICKER_TIERS, start=1):
-        if backing_id in TIER_MODEL_ORDERS[tier]:
-            return level
-    return _DISPLAY_CLASSES.get(backing_id)
+        for model_id in TIER_MODEL_ORDERS[tier]:
+            grades.setdefault(model_id, level)
+        for model_id in members[tier.split("/")[1]]:
+            grades[model_id] = level
+    return grades
 
 
 @cache
@@ -199,7 +187,10 @@ def choose_catalog_payload(*, test_mode: bool = False) -> dict[str, Any]:
         prepaid_rates=_prepaid_task_rates(utcnow()),
     )
     payload["catalog_breadth_label"] = public_catalog_claim()
-    payload["display_classes"] = _DISPLAY_CLASSES
+    grades = _picker_grades()
+    payload["picker_grades"] = {
+        model["id"]: grades[model["id"]] for model in payload["models"] if model["id"] in grades
+    }
     # A decision has one response and a per-task price. Never advertise it
     # as a chat completion or expose an anonymous model's underlying host.
     payload["decisions"] = [
@@ -208,9 +199,7 @@ def choose_catalog_payload(*, test_mode: bool = False) -> dict[str, Any]:
             "decision_ms": item.latency.ms,
             "usd_per_1k_decisions": float(item.cost * 1000),
             "timing_scope": "client" if item.model_id == JEV_MODEL_ID else "host",
-            "estimated_level": (
-                None if item.model_id == JEV_MODEL_ID else _decision_estimate(item.backing_model_id)
-            ),
+            "picker_grade": None if item.model_id == JEV_MODEL_ID else grades.get(item.backing_model_id),
         }
         for item in decision_model_hosts()
         if item.latency and item.cost and item.live

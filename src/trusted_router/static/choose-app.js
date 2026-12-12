@@ -8,7 +8,7 @@
     return Number.isInteger(level) && level > 0 && level <= 4 ? level : 0;
   }
 
-  const DISPLAY_NAMES = ["Unranked", "Efficient", "Professional", "Advanced", "Frontier"];
+  const DISPLAY_NAMES = ["Unranked", "C Efficient", "B Professional", "A Advanced", "AAA Frontier"];
   const VERTICES = {
     quality: { x: 500, y: 74 },
     cost: { x: 92, y: 824 },
@@ -150,8 +150,9 @@
         || (!unranked && (!model.quality?.tier || !Number.isInteger(score) || score < 1 || score > 4))) {
         return null;
       }
-      const quality = unranked ? { tier: "Unranked", score: 0 } : model.quality;
-      return { ...model, quality, endpoints };
+      // The grade drives only the picker. Never rewrite the catalog's route tier.
+      const grade = displayLevelOf(payload.picker_grades?.[model.id]) || displayLevelOf(score);
+      return { ...model, grade, endpoints };
     }).filter(Boolean);
     if (!models.length) throw new Error("No comparable routes are currently available.");
 
@@ -229,7 +230,7 @@
       return true;
     });
     if (!endpoints.length) return null;
-    if (!model.quality.score && !endpoints.some((e) => routeTime(e, "ttft") || routeTime(e, "ttlt"))) return null;
+    if (!model.quality && !endpoints.some((e) => routeTime(e, "ttft") || routeTime(e, "ttlt"))) return null;
     const cheapest = [...endpoints].sort((left, right) => routePrice(left) - routePrice(right))[0];
     return {
       model,
@@ -249,7 +250,7 @@
   }
 
   function passesRequirements(facts) {
-    return facts.model.quality.score >= qualityLevel().floor;
+    return facts.model.grade >= qualityLevel().floor;
   }
 
   // Midranks keep ties together and prevent one outlier compressing the field.
@@ -321,7 +322,7 @@
     const prices = lowerIsBetter(factsList.map((facts) => facts.blendedPrice));
     return factsList.map((facts) => {
       // Unranked models can compete on price and speed, never on an invented grade.
-      const qualityScore = facts.model.quality.score / 4;
+      const qualityScore = facts.model.grade / 4;
       const costScore = prices.get(facts.blendedPrice);
       const speedScore = facts.fastest?.speed ?? null;
       const matchScore = (
@@ -420,7 +421,7 @@
     const half = VERTICES.speed.x - center;
     const x = center + (half * (1 - quality) - 19) * balance;
     const y = base - height * quality;
-    const dense = !displayLevel && state.comparison.routes.length > 50;
+    const dense = displayLevel < 2 && state.comparison.routes.length > 50;
     const gap = dense ? 19 : 40;
     const lanes = dense ? [0, -19, 19, -38, 38, -57, 57] : [0, -40, 40];
     // Keep the measured chat layout fixed when toggling decision estimates.
@@ -480,9 +481,8 @@
     const offer = timedOffer(facts, score, true);
     const best = offer || facts.fastest;
     const value = Boolean(offer);
-    const estimate = !facts.model.quality.score && displayLevelOf(state.catalog.display_classes?.[facts.model.id]);
-    const displayLevel = estimate || facts.model.quality.score;
-    const displayTier = estimate ? `${DISPLAY_NAMES[estimate]} (estimate)` : facts.model.quality.tier;
+    const displayLevel = facts.model.grade;
+    const displayTier = DISPLAY_NAMES[displayLevel];
     return {
       ...facts, fastest: best, cheapest: best.endpoint, blendedPrice: routePrice(best.endpoint),
       value, displayLevel, displayTier,
@@ -510,8 +510,9 @@
 
   function decisionRows() {
     const { limit } = speedLevel();
-    const eligible = state.privacy === 0 && qualityLevel().floor === 0 && state.metric === "ttlt"
-      ? state.catalog.decisions.filter((d) => !limit || d.decision_ms <= limit) : [];
+    const eligible = state.privacy === 0 && state.metric === "ttlt"
+      ? state.catalog.decisions.filter((d) => displayLevelOf(d.picker_grade) >= qualityLevel().floor
+        && (!limit || d.decision_ms <= limit)) : [];
     dom.decisionToggle.hidden = !eligible.length;
     dom.decisionCount.textContent = `${eligible.length} decision models`;
     const decisions = dom.includeDecisions.checked ? eligible : [];
@@ -523,8 +524,8 @@
       const label = d.id.split("/").pop().replace(/-1\.0$/, "").toUpperCase();
       const scope = d.timing_scope === "client" ? "Client" : "Host";
       const price = formatDollars(d.usd_per_1k_decisions * 1_000_000);
-      const displayLevel = displayLevelOf(d.estimated_level);
-      const tier = displayLevel ? `Estimated intelligence: ${DISPLAY_NAMES[displayLevel]} (from base model)` : "Intelligence unknown";
+      const displayLevel = displayLevelOf(d.picker_grade);
+      const tier = DISPLAY_NAMES[displayLevel];
       const detail = `${tier} · ${scope} median · ${d.decision_ms} ms · ${price} / 1K decisions`;
       const row = htmlElement("tr");
       const name = htmlElement("td");
@@ -553,7 +554,7 @@
       const { x, y } = chartPoint(item, positions, true);
       const group = svgElement("g", {
         transform: `translate(${x},${y})`, "data-decision-id": item.id, role: "img",
-        "data-decision-tier": item.displayLevel ? "estimated" : "unknown",
+        "data-decision-tier": item.displayLevel ? "graded" : "unknown",
         "aria-label": item.id + ", " + item.detail,
       });
       item.point = svgElement("rect", { x: -20, y: -20, width: 40, height: 40, fill: "transparent" });
@@ -630,13 +631,13 @@
     const metric = full ? "TTLT" : "TTFT";
     dom.speedAxis.textContent = full ? "Speed" : "First token";
     dom.speedLabel.textContent = dom.speedAxis.textContent;
-    dom.triangle.setAttribute("aria-label", `Intelligence by model tier, low cost and speed by ${full ? "weighted start and estimated finish for 1,000 tokens" : "median time to first token"}`);
+    dom.triangle.setAttribute("aria-label", `Intelligence by NYTE grade, low cost and speed by ${full ? "weighted start and estimated finish for 1,000 tokens" : "median time to first token"}`);
     const timed = ranked.filter((facts) => facts.fastest);
     const routes = drawComparison(timed, metric, score);
     dom.chartTitle.textContent = full ? "Time to last token · 1K tokens" : "Time to first token";
     const counts = [`${routes.length} plotted`];
     const unknown = routes.filter((r) => !r.displayLevel).length;
-    if (unknown) counts.push(`${unknown} below line: no tier`);
+    if (unknown) counts.push(`${unknown} below line: ungraded`);
     if (unknown || state.comparison.decisions.some((d) => !d.displayLevel)) {
       dom.linksLayer.appendChild(svgElement("line", {
         x1: 185, x2: 815, y1: 654, y2: 654, stroke: "var(--muted)", "stroke-width": 2, "stroke-dasharray": "7 7",
@@ -656,7 +657,7 @@
       const group = svgElement("g", {
         transform: `translate(${point.x},${point.y})`,
         "data-model-id": facts.model.id,
-        "data-class": facts.model.quality.score ? "tier" : facts.displayLevel ? "estimated" : "unknown",
+        "data-class": facts.displayLevel ? "tier" : "unknown",
         role: "img",
         "aria-label": detail,
       });
@@ -664,7 +665,7 @@
       const title = svgElement("title");
       title.textContent = detail;
       group.appendChild(title);
-      const radius = top ? 14 : !facts.displayLevel && routes.length > 50 ? 7 : 11;
+      const radius = top ? 14 : facts.displayLevel < 2 && routes.length > 50 ? 7 : 11;
       facts.point = svgElement("circle", { r: radius === 7 ? 10 : 19, fill: "transparent" });
       group.appendChild(facts.point);
       if (top) {
@@ -675,20 +676,19 @@
       }
       const tier = facts.fastest.endpoint.privacy_tier;
       const color = facts.value ? "var(--value)" : tier >= 3 ? "var(--tee)" : tier >= 2 ? "var(--zdr)" : "var(--open)";
-      const outline = !facts.model.quality.score && facts.displayLevel;
       if (facts.value) group.setAttribute("data-value", "true");
       group.appendChild(svgElement(facts.value ? "rect" : "circle", {
         ...(facts.value ? {
           x: -radius, y: -radius, width: radius * 2, height: radius * 2, transform: "rotate(45)",
         } : { r: radius }),
-        fill: outline ? "var(--surface)" : color,
-        stroke: outline ? color : "var(--text)",
-        "stroke-width": outline ? 4 : top ? 3 : 1.5,
+        fill: color,
+        stroke: "var(--text)",
+        "stroke-width": top ? 3 : 1.5,
       }));
       const caption = svgElement("text", { class: "model-caption", "aria-hidden": "true" });
       caption.textContent = facts.model.name.replace(/^[^:]+: /, "");
       group.appendChild(caption);
-      positions.push({ ...point, caption, priority: selected ? 5 : top ? 4 : facts.model.quality.score ? 3 : facts.value ? 2 : facts.displayLevel ? 1 : 0 });
+      positions.push({ ...point, caption, priority: selected ? 5 : top ? 4 : facts.displayLevel ? 3 : facts.value ? 2 : 0 });
       dom.pointsLayer.prepend(group);
       if (top) {
         dom.linksLayer.appendChild(svgElement("line", {
@@ -749,7 +749,7 @@
     const rankNode = htmlElement("div", "rank", rank === 0 ? "1" : String(rank + 1));
     const body = htmlElement("div", "model-body");
     const name = htmlElement("h3", "model-name", facts.model.name);
-    name.appendChild(htmlElement("span", "tier-label", facts.model.quality.tier));
+    name.appendChild(htmlElement("span", "tier-label", DISPLAY_NAMES[facts.model.grade]));
     name.appendChild(htmlElement("span", "reason-badge", reasonFor(facts, ranked)));
     body.append(name, htmlElement("div", "model-id", facts.model.id));
 
@@ -900,9 +900,7 @@
   function renderTooltip(facts, clientX, clientY) {
     dom.tooltip.replaceChildren();
     dom.tooltip.appendChild(htmlElement("h3", "", facts.model.name));
-    const intelligence = facts.displayLevel && !facts.model.quality.score
-      ? "Estimated intelligence: " + DISPLAY_NAMES[facts.displayLevel] : facts.displayTier;
-    dom.tooltip.appendChild(htmlElement("p", "", `${facts.model.id} · ${intelligence}`));
+    dom.tooltip.appendChild(htmlElement("p", "", `${facts.model.id} · ${facts.displayTier}`));
     dom.tooltip.appendChild(htmlElement("p", "", `${facts.fastest.endpoint.usage_type} · ${tierShortLabel(facts.fastest.endpoint.privacy_tier)} · ${formatDollars(facts.blendedPrice)}/M blended`));
     dom.tooltip.appendChild(htmlElement("p", "", `${formatDollars(facts.cheapest.prompt_price_microdollars_per_million_tokens)}/M in · ${formatDollars(facts.cheapest.completion_price_microdollars_per_million_tokens)}/M out via ${facts.cheapest.provider_name}`));
     dom.tooltip.appendChild(htmlElement("p", "", speedText(facts)));

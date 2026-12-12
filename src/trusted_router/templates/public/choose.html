@@ -66,8 +66,9 @@ Estimate cost and speed before making billable calls.</code></pre>
 <section class="marketing-split">
   <div class="marketing-copy">
     <span class="eyebrow">How the triangle works</span>
-    <h2>Model tiers, price and speed</h2>
-    <p><strong>Intelligence</strong> uses TrustedRouter's model tiers, from Efficient to Frontier.
+    <h2>Intelligence, price and speed</h2>
+    <p><strong>Intelligence</strong> uses the <a href="/index">NYTE grade scale</a>:
+      AAA Frontier, A Advanced, B Professional and C Efficient.
       Unranked models with timing data can compete on cost and speed under All tiers.
       <strong>Low cost</strong> uses the lowest price among routes that clear your privacy floor.
       <strong>Speed</strong> gives 40% weight to median time to first token (TTFT)
@@ -75,20 +76,17 @@ Estimate cost and speed before making billable calls.</code></pre>
       Each time is scored relative to the fastest tenth of eligible models. TTLT already includes startup.
       We use end-to-end benchmark throughput or, for credit routes, the most sampled prompt-size band
       for that model and provider over seven days. Without TTFT, only finish time counts.</p>
-    <p>Height shows the intelligence tier. Outlines indicate approximate classes based
-      on model families and TrustedRouter's own model groups, not benchmark scores.
-      Estimates do not qualify a model for a minimum tier. Models with no estimate
-      sit below the dashed line. Cheaper models lean left and faster models lean right.</p>
+    <p>Height follows the NYTE grade. Outside the index, TrustedRouter assigns a
+      comparable grade where available. Ungraded models sit below the dashed line.
+      Cheaper models lean left and faster models lean right.</p>
     <p>Diamonds mark credit routes that meet both the time and price limits. The plotted
       price (25% input, 75% output) comes from the finish provider, or the start provider in
       First token mode. The quickest start may come from another eligible provider.
       Same route only requires both measurements on one offer when blending.
       Recommendations show the lowest eligible price separately.</p>
     <p>Squares compare <a href="/docs/decide">decision models</a> against each other
-      by price per 1,000 decisions and median time per decision. Their height estimates
-      intelligence from the underlying model, not a decision accuracy test.
-      Standalone models without a known base tier stay below the dashed line.
-      Decisions do not enter chat recommendations or minimum-tier filters.</p>
+      by price per 1,000 decisions and median time per decision. They inherit the
+      grade of their underlying model and do not enter chat recommendations.</p>
     <p>Pick a privacy floor — <strong>Open</strong>, <strong>Zero-retention&nbsp;(ZDR)</strong>, or a
       hardware <strong>Trusted Execution Environment&nbsp;(TEE)</strong> with end-to-end encryption — and the
       board only keeps models with an exact provider route that clears it. The TrustedRouter gateway

@@ -271,16 +271,21 @@ footer p {
 
 .speed-mix {
   border-block: 1.5px solid var(--text);
-  margin: 8px 0 12px;
+  margin: 0 0 12px;
 }
 
 .blend {
   display: grid;
-  flex: 1 1 300px;
+  flex: 1 1 360px;
+  max-width: 456px;
   font: 12px var(--mono);
-  grid-template-columns: 9ch minmax(64px, 1fr) 11ch;
+  grid-template-columns: auto 9ch minmax(64px, 1fr) 11ch;
   align-items: center;
   gap: 8px;
+}
+
+.blend strong {
+  font: 600 14px "ABC Pelikan", "Helvetica Neue", Arial, sans-serif;
 }
 
 .blend input {
@@ -499,17 +504,11 @@ a {
   margin: 4px 0 16px;
 }
 
-.estimated-key,
 .value-key {
   display: inline-block;
   height: 8px;
   margin-right: 5px;
   width: 8px;
-}
-
-.estimated-key {
-  border: 1.5px solid var(--open);
-  border-radius: 50%;
 }
 
 .value-key {
@@ -1083,6 +1082,17 @@ footer a {
 
   .legend {
     gap: 8px 12px;
+  }
+
+  .blend {
+    grid-template-columns: 9ch minmax(64px, 1fr) 11ch;
+    max-width: none;
+    order: -1;
+  }
+
+  .blend strong {
+    grid-column: 1 / -1;
+    text-align: right;
   }
 
   select, textarea {
