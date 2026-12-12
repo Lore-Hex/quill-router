@@ -175,6 +175,101 @@ def test_malformed_dotted_ids_still_fail_closed(native):
         System1Catalog("eu").discover(catalog("s1-fast", native))
 
 
+def free_launch(payload: dict, native: str) -> dict:
+    row = next(row for row in payload["data"] if row["id"] == native)
+    row["prices"].update(
+        price_version="REAX14-LAUNCH-FREE",
+        launch_pricing=True,
+        USD={"eu": "0", "global": "0"},
+        EUR={"eu": "0", "global": "0"},
+    )
+    return row
+
+
+@pytest.mark.parametrize("tier", ["eu", "global"])
+def test_free_launch_model_is_skipped_without_freezing_the_catalog(tier, caplog):
+    # reax-1.4 (December 2026) launched at USD "0" with launch_pricing: true.
+    # Rejecting it as a nonpositive rate rejected the whole catalog and froze
+    # both manifests toward the 14-day route deadline (Sentry QUILL-ROUTER-F6).
+    # A $0 tariff must never be routed or billed, so only that model is left out.
+    slug = "decisionmodelsio-eu" if tier == "eu" else "decisionmodelsio"
+    payload = catalog("s1-fast", "reax-1.3", "reax-1.4")
+    free_launch(payload, "reax-1.4")
+    with caplog.at_level("WARNING"):
+        prices, rows = System1Catalog(tier).discover(payload)
+    assert set(prices) == set(rows) == {f"{slug}/s1-fast", f"{slug}/reax-1.3"}
+    assert "reax-1.4" in caplog.text and "free launch tariff" in caplog.text
+
+
+def test_free_launch_tariff_is_judged_per_tier():
+    payload = catalog("s1-fast", "reax-1.4")
+    free_launch(payload, "reax-1.4")["prices"]["USD"]["global"] = "0.02"
+    eu, _ = System1Catalog("eu").discover(payload)
+    global_prices, global_rows = System1Catalog("global").discover(payload)
+    assert set(eu) == {"decisionmodelsio-eu/s1-fast"}
+    assert global_prices["decisionmodelsio/reax-1.4"].prompt_micro_per_m == 20_000
+    assert global_rows["decisionmodelsio/reax-1.4"]["routable_reason"] == "decision-model-namespace-unsupported"
+
+
+@pytest.mark.parametrize("tier", ["eu", "global"])
+def test_launch_model_with_a_positive_price_is_discovered_normally(tier):
+    # A positive rate (launch flag or not) goes through every other
+    # discovery check and is published, still held until it is reviewed.
+    slug = "decisionmodelsio-eu" if tier == "eu" else "decisionmodelsio"
+    payload = catalog("s1-fast", "reax-1.4")
+    row = free_launch(payload, "reax-1.4")
+    row["prices"].update(USD={"eu": "0.03", "global": "0.025"})
+    row["max_input_tokens"] = 28672
+    prices, rows = System1Catalog(tier).discover(payload)
+    assert prices[f"{slug}/reax-1.4"].prompt_micro_per_m == (30_000 if tier == "eu" else 25_000)
+    reax = rows[f"{slug}/reax-1.4"]
+    assert reax["context_length"] == 28672
+    assert reax["routable"] is False and reax["routable_reason"] == "decision-model-namespace-unsupported"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "no_launch_flag",
+        "launch_flag_string",
+        "negative",
+        "non_decimal",
+        "float_zero",
+        "wrong_unit",
+        "output_billed",
+        "missing_tier",
+    ],
+)
+def test_free_launch_skip_does_not_relax_malformed_tariffs(change):
+    payload = catalog("s1-fast", "reax-1.4")
+    rates = free_launch(payload, "reax-1.4")["prices"]
+    if change == "no_launch_flag":
+        del rates["launch_pricing"]
+    elif change == "launch_flag_string":
+        rates["launch_pricing"] = "true"
+    elif change == "negative":
+        rates["USD"]["eu"] = "-0"
+    elif change == "non_decimal":
+        rates["USD"]["eu"] = "free"
+    elif change == "float_zero":
+        rates["USD"]["eu"] = 0
+    elif change == "wrong_unit":
+        rates["unit"] = "per_request"
+    elif change == "output_billed":
+        rates["output_tokens"] = "0"
+    elif change == "missing_tier":
+        del rates["USD"]["eu"]
+    with pytest.raises(RuntimeError, match="reax-1.4 has no exact USD/eu price"):
+        System1Catalog("eu").discover(payload)
+
+
+def test_catalog_of_only_free_launch_models_still_fails_closed():
+    payload = catalog("reax-1.4")
+    free_launch(payload, "reax-1.4")
+    with pytest.raises(RuntimeError, match="no available priced decision models"):
+        System1Catalog("eu").discover(payload)
+
+
 @pytest.mark.parametrize("change", ["unit", "output_tokens", "applies_to", "USD"])
 def test_image_tariff_must_be_exact_and_understood(change):
     payload = catalog("s1-vision")

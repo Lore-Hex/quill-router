@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from datetime import UTC, date, datetime
@@ -23,6 +24,7 @@ from scripts.pricing.manifest import (
 BASE_URL = "https://api.decisionmodels.io/v1"
 URL = f"{BASE_URL}/models"
 PRICING_URL = "https://decisionmodels.io/pricing"
+logger = logging.getLogger(__name__)
 PRO_LEGACY_UNTIL = date(2026, 11, 12)
 # Both regional accounts existed (and were billed) by this instant: the EU
 # account's EUR receipts are dated 2026-10-12, the day Decision Models emailed
@@ -53,6 +55,34 @@ def _account_rates(rates: Any) -> Any:
     if cutoff.tzinfo is None:
         raise ValueError("existing-account cutoff is not a UTC instant")
     return existing if ACCOUNTS_CREATED_BY < cutoff else rates
+
+
+def _free_launch_tariff(rates: Any, tier: str) -> bool:
+    """True only for an explicit, well-formed $0 launch promotion.
+
+    reax-1.4 launched (2026-12) as ``launch_pricing: true`` with USD ``"0"``.
+    Rejecting it as a malformed price rejected the whole catalog and froze
+    both manifests toward the 14-day route deadline (Sentry QUILL-ROUTER-F6).
+    A free tariff is not one we may route or bill, so the model is skipped,
+    but only this exact shape: the billing contract must be unchanged and
+    the regional USD rate an exact decimal zero. Anything else (a zero rate
+    without the launch flag, a non-decimal string, a changed unit) still
+    goes through ``_input_price`` and fails the whole catalog closed.
+    """
+    if (
+        not isinstance(rates, dict)
+        or rates.get("launch_pricing") is not True
+        or rates.get("unit") != "per_million_input_tokens"
+        or rates.get("output_tokens") != "free"
+        or not isinstance(rates.get("USD"), dict)
+    ):
+        return False
+    raw = rates["USD"].get(tier)
+    return (
+        isinstance(raw, str)
+        and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", raw) is not None
+        and Decimal(raw) == 0
+    )
 
 
 def _input_price(rates: Any, tier: str) -> int:
@@ -116,7 +146,16 @@ class System1Catalog:
                 continue
             rates = item.get("prices")
             try:
-                amount = _input_price(_account_rates(rates), self.tier)
+                account_rates = _account_rates(rates)
+                if _free_launch_tariff(account_rates, self.tier):
+                    logger.warning(
+                        "%s: skipping %s: free launch tariff (%s) is not routable or billable",
+                        self.slug,
+                        native,
+                        account_rates.get("price_version"),
+                    )
+                    continue
+                amount = _input_price(account_rates, self.tier)
                 image_rates = rates.get("image_requests")
                 image_amount = None
                 if image_rates is not None:
