@@ -178,7 +178,7 @@ def buyer_deck_html() -> str:
 
 @cache
 def signup_box_html() -> str:
-    """The sign-up box opened by Start free and Get your API key, included once per page."""
+    """The sign-up box opened by Start free, Get your API key and the header Sign in, included once per page."""
     return (SOURCE / "signup-box.html").read_text()
 
 

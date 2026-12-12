@@ -144,7 +144,8 @@ dialog::backdrop{background:rgba(21,19,17,.72);backdrop-filter:none}
 .signup-choice:hover{background:var(--stone)}
 .signup-terms{margin:20px 0 0;font-size:15px;line-height:1.5;color:var(--ink-2)}
 .signup-terms a{color:var(--ink);text-decoration:underline;text-underline-offset:3px}
-@media(max-width:600px){.signup-box .mbox{padding:20px}.signup-label{margin-bottom:16px}.signup-box h2{font-size:32px}.signup-box .x{top:10px;right:10px}}
+@media(max-width:600px){.signup-box .mbox{padding:20px}.signup-label{margin-bottom:18px}.signup-box h2{font-size:32px}.signup-box .x{top:10px;right:10px}}
+@media(max-width:340px){.signup-label{margin-bottom:20px}.signup-box h2{font-size:28px}.signup-choice{gap:10px;padding:0 14px;font-size:16px}}
 
 /* Footer (kit Footer: Ink) */
 .site-footer{max-width:none;background:var(--ink);color:var(--cream);font-family:var(--font-sans);padding-inline:max(60px,calc((100% - 1160px)/2))}
