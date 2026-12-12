@@ -59,7 +59,7 @@
       {
         "word": "Secure",
         "key": "secure",
-        "blurb_html": "<b>Attested gateway, open source.</b> Check any route yourself."
+        "blurb_html": "<b>Attested gateway, public source.</b> Check any route yourself."
       },
       {
         "word": "Smart",
@@ -556,7 +556,7 @@
         "width": "2 of 3"
       },
       {
-        "title": "Open source, down to the deploy",
+        "title": "Source-available, down to the deploy",
         "body": "Gateway, SDKs and deployment configuration are public. Attestation ties that source to the code serving requests.",
         "link": [
           "View the repositories →",
@@ -763,7 +763,7 @@
         "GitHub",
         "Discord"
       ],
-      "right": "Open source · Attested · Fails closed"
+      "right": "Source-available · Attested · Fails closed"
     }
   }
 }

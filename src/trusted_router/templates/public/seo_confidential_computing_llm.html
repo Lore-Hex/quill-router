@@ -6,7 +6,7 @@
     <span class="eyebrow">Confidential computing for LLMs</span>
     <h2>Run LLM inference behind hardware attestation — across every provider.</h2>
     <p>Confidential computing has been deployable for years. The industry just never put inference behind it. TrustedRouter does: the gateway runs inside GCP Confidential Space and signs the exact binary it's running.</p>
-    <p>You challenge it with a nonce, get a JWT signed by the CPU's hardware root key, and match the image digest to the open-source build. That's confidential computing applied to the one data path that's becoming the most sensitive: your prompts.</p>
+    <p>You challenge it with a nonce, get a JWT signed by the CPU's hardware root key, and match the image digest to the published build. That's confidential computing applied to the one data path that's becoming the most sensitive: your prompts.</p>
     <p>
       <a class="btn primary" href="/security">See the attestation flow</a>
       <a class="btn" href="/chat">Try the playground</a>
@@ -57,7 +57,7 @@ curl -s "{{ api_base_url|replace('/v1', '') }}/attestation?nonce=$NONCE" | jq .
 <section class="limitation-band">
   <span class="pill warn">Honest scope</span>
   <div>
-    <p>Attestation proves the running binary is the published binary on hardware you can challenge. It does not defeat a nation-state with physical access to the host, and it does not prove the open-source binary is bug-free. The trust anchor is the hardware and cloud attestation chain.</p>
+    <p>Attestation proves the running binary is the published binary on hardware you can challenge. It does not defeat a nation-state with physical access to the host, and it does not prove the published binary is bug-free. The trust anchor is the hardware and cloud attestation chain.</p>
   </div>
 </section>
 

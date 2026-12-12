@@ -22,7 +22,7 @@ curl "{{ api_base_url|replace('/v1', '') }}/attestation?nonce=$NONCE"
   </div>
 </section>
 <section class="marketing-grid three">
-  <div class="marketing-card"><span class="card-label">No logs. Always.</span><h3>Storage you can check</h3><p>Provider logging toggles ask you to believe a settings page. An attested gateway lets you fetch a JWT signed by the CPU vendor's root key and compare the image digest against the published open-source build. Privacy you can check beats privacy you're promised.</p></div>
+  <div class="marketing-card"><span class="card-label">No logs. Always.</span><h3>Storage you can check</h3><p>Provider logging toggles ask you to believe a settings page. An attested gateway lets you fetch a JWT signed by the CPU vendor's root key and compare the image digest against the published build. Privacy you can check beats privacy you're promised.</p></div>
   <div class="marketing-card"><span class="card-label">Privacy tiers</span><h3>ZDR and TEE, labeled per route</h3><p>Every route carries a tier. Zero-Data-Retention means the provider contractually keeps nothing. TEE means end-to-end confidential compute, where even the provider cannot read the prompt. trustedrouter/cheap always resolves to the cheapest capable route; add a Verified privacy floor to keep it on TEE routes.</p></div>
   <div class="marketing-card"><span class="card-label">Pay your way</span><h3>Credits, BYOK, or a wallet</h3><p>Prepaid credits via Stripe, bring your own provider key, or x402 pay-per-request with Continue with MetaMask sign-in that works without a traditional account. That suits users who prefer not to attach an identity to their chats; the <a href="/anonymous-llm-api">anonymous LLM API</a> page covers the details. Per-model rates are on <a href="/pricing">the pricing page</a>: thin markup over provider list prices.</p></div>
 </section>
@@ -31,7 +31,7 @@ curl "{{ api_base_url|replace('/v1', '') }}/attestation?nonce=$NONCE"
   <div class="matrix-row"><span>SillyTavern setup</span><span>Mature, dedicated setup tutorial; widely used in the community</span><span>Standard Custom OpenAI-compatible source; change the base URL and go</span></div>
   <div class="matrix-row"><span>Prompt logging</span><span>Per-provider logging and ZDR flags you configure and trust</span><span>No prompt or output logs; real-time inference is content-stateless; Batch retention is explicit</span></div>
   <div class="matrix-row"><span>Privacy tiers</span><span>Five privacy toggles to configure, discussed in community setup guides</span><span>Every route labeled with its tier: Open, Zero-Data-Retention, or TEE</span></div>
-  <div class="matrix-row"><span>Verification</span><span>Privacy policy and provider disclosures</span><span>Open-source gateway, published image digest, live attestation bound to your TLS session</span></div>
+  <div class="matrix-row"><span>Verification</span><span>Privacy policy and provider disclosures</span><span>Source-available gateway, published image digest, live attestation bound to your TLS session</span></div>
 </section>
 <section class="quote-feature">
   <div><span class="eyebrow">Verify, don't trust</span><h2>The same weights behave differently depending on who hosts them.</h2></div>
