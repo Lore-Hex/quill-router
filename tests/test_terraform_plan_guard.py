@@ -49,13 +49,15 @@ def test_workflow_guards_the_saved_plan_before_apply() -> None:
     assert command.index("src/infra/tools/check_nyte_404_plan.py") < command.index("apply tfplan")
 
 
-@pytest.mark.parametrize("variant", ["valid", "host", "other", "unknown", "status", "path", "bucket"])
+@pytest.mark.parametrize("variant", ["valid", "full-link", "host", "other", "unknown", "status", "path",
+                                     "service", "bucket", "old-path"])
 def test_nyte_release_scope(variant: str) -> None:
     before_matchers = [{"name": "exchange-new-york"}, {"name": "exchange-global"}]
     before = {"path_matcher": before_matchers, "fingerprint": "old"}
-    rule = {"match_response_codes": ["404"], "path": "/new-york/404.html", "override_response_code": 404}
-    policy = {"error_service": "projects/quill-cloud-proxy/global/backendBuckets/token-exchange-static",
-              "error_response_rule": [rule]}
+    rule = {"match_response_codes": ["404"], "path": "/token-exchange/new-york-not-found",
+            "override_response_code": 404}
+    relay = "projects/quill-cloud-proxy/global/backendServices/token-exchange-not-found"
+    policy = {"error_service": relay, "error_response_rule": [rule]}
     after = {"path_matcher": [dict(before_matchers[0], default_custom_error_response_policy=[policy]),
                               deepcopy(before_matchers[1])]}
     unknown = {"fingerprint": True}
@@ -70,12 +72,19 @@ def test_nyte_release_scope(variant: str) -> None:
         unknown["default_service"] = True
     elif variant == "status":
         rule["override_response_code"] = 200
+    elif variant == "full-link":
+        policy["error_service"] = f"https://www.googleapis.com/compute/v1/{relay}"
     elif variant == "path":
         rule["path"] = "/404.html"
-    elif variant == "bucket":
+    elif variant == "service":
         policy["error_service"] = "wrong"
+    elif variant == "bucket":
+        # The bucket served it before it went private; no longer reviewed.
+        policy["error_service"] = "projects/quill-cloud-proxy/global/backendBuckets/token-exchange-static"
+    elif variant == "old-path":
+        rule["path"] = "/new-york/404.html"
     result = subprocess.run(  # noqa: S603 -- repository script with fixture input
         [sys.executable, str(ROOT / "infra/tools/check_nyte_404_plan.py")],
         input=json.dumps({"format_version": "1.2", "resource_changes": changes}), text=True, capture_output=True,
     )
-    assert (result.returncode == 0) == (variant == "valid")
+    assert (result.returncode == 0) == (variant in {"valid", "full-link"})

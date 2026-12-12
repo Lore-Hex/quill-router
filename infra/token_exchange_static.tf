@@ -15,7 +15,7 @@
 #    Google takes custom error content from a bucket only if it is publicly
 #    readable (load-balancing/docs/https/custom-error-response, Limitations).
 #    First the relay's backend service (below), then, in a [nyte-404-only]
-#    release, New York's error policy points at it.
+#    release, New York's error policy points at it (done).
 # 3. allUsers goes and public_access_prevention is enforced.
 #
 # deploy.py uploads the pages and checks routing; it no longer makes either
