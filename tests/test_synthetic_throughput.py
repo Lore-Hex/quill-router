@@ -23,9 +23,12 @@ from trusted_router.synthetic.probes import (
 from trusted_router.synthetic.throughput import (
     THROUGHPUT_ANCHOR_MODELS,
     THROUGHPUT_ANCHOR_ROUTES,
+    THROUGHPUT_BATCH_LIMIT,
     THROUGHPUT_INTERVAL_SECONDS,
+    THROUGHPUT_SWEEP_LIMIT,
     choose_throughput_target,
     projected_monthly_cost_microdollars,
+    throughput_batch,
     throughput_candidates,
 )
 
@@ -67,9 +70,8 @@ def test_throughput_route_anchors_pin_hosts_and_skip_missing_routes(
         "preferred": ["fixture/target", "fixture/comparison", "fixture/filler"],
         "pinned": ["fixture/breadth", "fixture/target"],
     }
-    monkeypatch.setattr(
-        throughput_module, "rotation_candidates", lambda *, include_task_input: pool
-    )
+    monkeypatch.setattr(throughput_module, "_text_routes", lambda: pool)
+    monkeypatch.setattr(throughput_module, "_used_routes", set)
     monkeypatch.setattr(
         throughput_module,
         "_model_importance",
@@ -109,6 +111,69 @@ def test_throughput_route_anchors_pin_hosts_and_skip_missing_routes(
         assert selected == expected[:limit]
         assert len(selected) == min(limit, 5)
         assert len(selected) == len(set(selected))
+
+
+def test_usage_and_diversity_precede_repeated_hosts(monkeypatch: pytest.MonkeyPatch) -> None:
+    pool = {"a": ["top", "new", "quiet", "used"], "b": ["top", "new"]}
+    monkeypatch.setattr(throughput_module, "_text_routes", lambda: pool)
+    monkeypatch.setattr(throughput_module, "_used_routes", lambda: {("a", "used"), ("z", "gone")})
+    monkeypatch.setattr(throughput_module, "_model_importance", lambda _: {"top": 10})
+    monkeypatch.setattr(throughput_module, "_model_release_epochs", lambda: {"new": 100})
+    selected = throughput_candidates(limit=None)
+    assert selected[:3] == [("a", "top"), ("b", "top"), ("a", "used")]
+    assert [model for _, model in selected[3:]] == ["new", "quiet", "new"]
+    assert len(set(selected)) == 6
+
+
+def test_text_inventory_excludes_image_outputs_and_task_requests() -> None:
+    from trusted_router.catalog import MODELS, offers_chat
+
+    pool = rotation_candidates(include_task_input=False)
+    inventory = throughput_candidates(limit=None)
+    assert set(inventory) == {
+        (provider, model) for provider, models in pool.items() for model in models
+        if offers_chat(MODELS[model]) and not MODELS[model].hidden_public_metadata
+        and MODELS[model].output_modalities == ("text",)
+    }
+    assert len(inventory) == len(set(inventory))
+    assert throughput_candidates() == inventory[:THROUGHPUT_SWEEP_LIMIT]
+
+
+@pytest.mark.parametrize("batch_size", [2, 4])
+def test_sweeps_cover_long_tail_without_extra_hot_slots(batch_size: int) -> None:
+    inventory = [("host", str(i)) for i in range(1171)]
+    ticks = 800 // batch_size
+
+    def batch(tick: int) -> list[tuple[str, str]]:
+        return throughput_batch(
+            inventory, limit=800, batch_size=batch_size, interval_seconds=300,
+            now_epoch_seconds=300 * tick + 8,
+        )
+
+    seen = set()
+    for sweep in range(4):
+        groups = [batch(sweep * ticks + tick) for tick in range(ticks)]
+        assert all(len(group) == batch_size for group in groups)
+        selected = {route for group in groups for route in group}
+        assert len(selected) == 800
+        assert selected.issuperset(inventory[:640])
+        seen.update(selected)
+    assert seen == set(inventory)
+    assert batch(0) == inventory[:800:ticks]
+
+
+@pytest.mark.parametrize("size", [0, 1, 3, 4, 5, 797, 799, 800])
+def test_short_or_partial_sweep_never_wraps_inside_a_batch(size: int) -> None:
+    inventory = [("host", str(i)) for i in range(size)]
+    selected = [
+        route for tick in range(max(1, (size + 3) // 4))
+        for route in throughput_batch(
+            inventory, limit=800, batch_size=4, interval_seconds=300, now_epoch_seconds=tick * 300,
+        )
+    ]
+    assert sorted(selected) == sorted(inventory)
+    with pytest.raises(ValueError, match="batch_size"):
+        throughput_batch(inventory, limit=800, batch_size=5, interval_seconds=300)
 
 
 def test_throughput_round_robin_visits_every_route_once_per_cycle() -> None:
@@ -157,6 +222,20 @@ def test_monthly_full_cap_cost_prices_every_probe_at_its_routes_credits_price(
     # the first route and 16 + 1,024 on the second. A month of one probe a
     # minute is 43,200 probes, 14,400 cycles of the three candidates.
     assert projected_monthly_cost_microdollars(candidates) == (1_600 + 1_040) * 14_400
+    assert projected_monthly_cost_microdollars(
+        candidates[:2], interval_seconds=300, days=1, routes_per_run=2,
+    ) == (1_600 + 1_040) * 288
+
+
+@pytest.mark.provider_health
+def test_expanded_schedule_stays_inside_reviewed_budget() -> None:
+    inventory = throughput_candidates(limit=None)
+    assert all(throughput_module.credits_endpoint_prices(*route) for route in inventory)
+    projected = projected_monthly_cost_microdollars(
+        inventory, interval_seconds=300, routes_per_run=2,
+        sweep_limit=THROUGHPUT_SWEEP_LIMIT, input_tokens=96, output_tokens=2_000,
+    )
+    assert 0 < projected <= 150_000_000
 
 
 @pytest.mark.provider_health
@@ -250,6 +329,47 @@ async def test_throughput_probe_measures_effective_end_to_end_speed(
     assert captured[0]["stream_options"] == {"include_usage": True}
     assert captured[0]["provider"] == {"only": ["cerebras"]}
     assert captured[0]["metadata"]["trustedrouter_probe"] == "throughput"
+
+
+@pytest.mark.parametrize("reported_tokens", [767, 768, 1000, 2000])
+@pytest.mark.asyncio
+async def test_long_task_uses_reported_output_not_requested_cap(reported_tokens: int) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert body["max_tokens"] == 2000
+        assert "750-word guide" in body["messages"][0]["content"]
+        assert body["provider"] == {"only": ["cerebras"]}
+        assert body["metadata"]["trustedrouter_probe"] == "throughput"
+        assert body["stream_options"] == {"include_usage": True}
+        last = {
+            "choices": [{"finish_reason": "length" if reported_tokens == 2000 else "stop"}],
+            "usage": {"prompt_tokens": 70, "completion_tokens": reported_tokens},
+        }
+        return httpx.Response(200, stream=_ChunkStream([
+            b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n',
+            b'data: {"choices":[{"delta":{"content":"Guide"}}]}\n\n',
+            f"data: {json.dumps(last)}\n\n".encode(),
+        ]))
+
+    clock = iter([0.0, 0.1, 0.4, 10.0, 10.0])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        sample = await provider_throughput_probe(
+            client, SyntheticTarget("throughput", "https://api.trustedrouter.com/v1", "us-central1"),
+            monitor_region="us-central1", api_key="fixture",  # noqa: S106
+            provider="cerebras", model="cerebras/gpt-oss-120b",
+            max_tokens=2000, minimum_output_tokens=768, clock=lambda: next(clock),
+        )
+
+    assert sample.output_tokens == reported_tokens
+    assert sample.ttfb_milliseconds == 100
+    assert sample.first_token_milliseconds == 400
+    if reported_tokens < 768:
+        assert sample.status == "unsupported"
+        assert sample.error_type == "insufficient_throughput_sample"
+        assert sample.speed_tokens_per_second is None
+    else:
+        assert sample.status == "success"
+        assert sample.speed_tokens_per_second == reported_tokens / 10
 
 
 @pytest.mark.asyncio
@@ -490,6 +610,37 @@ async def test_throughput_pass_caps_model_deadline_to_job_budget(
 
 
 @pytest.mark.asyncio
+async def test_throughput_batch_is_concurrent_and_retains_successful_siblings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    routes = [("cerebras", f"test/{i}") for i in range(4)]
+    monkeypatch.setattr(cli_module, "throughput_candidates", lambda **_: routes)
+    ready = asyncio.Barrier(4)
+    entered = set()
+
+    async def probe(_client: Any, _target: Any, **kwargs: Any) -> ProviderBenchmarkSample:
+        entered.add((kwargs["provider"], kwargs["model"]))
+        await ready.wait()
+        if kwargs["model"] == "test/0":
+            raise ValueError("worker error")
+        return _benchmark_sample()
+
+    monkeypatch.setattr(cli_module, "provider_throughput_probe", probe)
+    failures: list[BaseException] = []
+    async with asyncio.timeout(10):
+        results = await cli_module._throughput_pass(
+            settings=Settings(environment="test", sentry_dsn=None),
+            monitor_region="us-central1", api_key="sk-test",  # noqa: S106
+            route_limit=800, routes_per_run=THROUGHPUT_BATCH_LIMIT, interval_seconds=300, errors=failures,
+            max_tokens=512, minimum_output_tokens=128,
+            timeout_seconds=90, timeout_ceiling_seconds=210,
+        )
+    assert entered == set(routes)
+    assert len(results) == 3
+    assert len(failures) == 1 and isinstance(failures[0], ValueError)
+
+
+@pytest.mark.asyncio
 async def test_throughput_only_cli_skips_every_health_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -498,9 +649,12 @@ async def test_throughput_only_cli_skips_every_health_path(
     async def forbidden_probe(**_kwargs: Any) -> list[Any]:
         raise AssertionError("throughput-only mode must not run health probes")
 
-    async def fake_throughput_pass(**_kwargs: Any) -> list[ProviderBenchmarkSample]:
-        assert _kwargs["routes_per_run"] == 4
-        assert _kwargs["hot_per_run"] == 3
+    async def fake_throughput_pass(**kwargs: Any) -> list[ProviderBenchmarkSample]:
+        assert kwargs["route_limit"] == 800
+        assert kwargs["routes_per_run"] == 4
+        assert kwargs["hot_per_run"] == 3
+        if benchmark_posts:
+            kwargs["errors"].append(RuntimeError("failed sibling"))
         return [_benchmark_sample()]
 
     class _Response:
@@ -542,10 +696,13 @@ async def test_throughput_only_cli_skips_every_health_path(
     monkeypatch.setenv("TR_SYNTHETIC_THROUGHPUT_ROUTES_PER_RUN", "4")
     monkeypatch.setenv("TR_SYNTHETIC_THROUGHPUT_HOT_PER_RUN", "3")
     monkeypatch.setenv("TR_SYNTHETIC_THROUGHPUT_REGION", "us-central1")
+    monkeypatch.setenv("TR_SYNTHETIC_THROUGHPUT_ROUTE_LIMIT", "800")
 
     assert await cli_module.run() == 0
     assert len(benchmark_posts) == 1
     assert benchmark_posts[0]["samples"][0]["source"] == "synthetic_throughput"
+    assert await cli_module.run() == 1
+    assert len(benchmark_posts) == 2
 
 
 def _benchmark_sample() -> ProviderBenchmarkSample:

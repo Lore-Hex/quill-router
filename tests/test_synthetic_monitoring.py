@@ -3304,8 +3304,11 @@ def test_synthetic_deploy_targets_public_api_and_private_internal_ingest() -> No
     assert "TR_API_BASE_URL=https://api.trustedrouter.com/v1" in body
     assert "TR_API_BASE_URL=https://api.quillrouter.com/v1" not in body
     assert '"TR_SYNTHETIC_THROUGHPUT_ONLY=true"' in body
-    assert '"TR_SYNTHETIC_THROUGHPUT_ROUTES_PER_RUN=6"' in body
-    assert '"TR_SYNTHETIC_THROUGHPUT_HOT_PER_RUN=5"' in body
+    assert '"TR_SYNTHETIC_THROUGHPUT_ROUTE_LIMIT=800"' in body
+    assert '"TR_SYNTHETIC_THROUGHPUT_ROUTES_PER_RUN=2"' in body
+    assert '"TR_SYNTHETIC_THROUGHPUT_MAX_TOKENS=2000"' in body
+    assert '"TR_SYNTHETIC_THROUGHPUT_MINIMUM_OUTPUT_TOKENS=768"' in body
+    assert '"TR_SYNTHETIC_THROUGHPUT_HOT_PER_RUN=0"' in body
     assert '"TR_SYNTHETIC_THROUGHPUT_INTERVAL_SECONDS=300"' in body
     assert '"TR_SYNTHETIC_THROUGHPUT_TIMEOUT_CEILING_SECONDS=210"' in body
     throughput_job = body.split('gc run jobs deploy "$throughput_job_name"', 1)[1]
