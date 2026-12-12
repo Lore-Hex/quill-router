@@ -13,6 +13,7 @@ import math
 from collections.abc import Mapping
 from datetime import datetime, timedelta
 from functools import cache
+from pathlib import Path
 from typing import Any
 
 from trusted_router import model_ranking
@@ -53,6 +54,7 @@ from trusted_router.catalog import (
     model_to_openrouter_shape,
     offers_chat,
 )
+from trusted_router.decision_model_page import JEV_MODEL_ID, decision_model_hosts
 from trusted_router.homepage import public_catalog_claim
 from trusted_router.measured import measured_snapshot
 from trusted_router.seo_meta import provider_link_rel
@@ -127,6 +129,32 @@ _ROUTE_DESCRIPTIONS = {
 _PICKER_TIERS = (EFFICIENT_MODEL_ID, PROFESSIONAL_MODEL_ID, ADVANCED_MODEL_ID, FRONTIER_MODEL_ID)
 _TASK_OUTPUT_TOKENS = 1_000
 
+# Index membership comes from NYTE's export_grade_members.py. Use exact IDs,
+# not prefix matches. The picker can also classify workers outside the traded
+# basket; these grades never change routing aliases or Pool eligibility.
+_PICKER_SUPPLEMENT = {
+    "minimax/minimax-m4": 2,
+    "google/gemma-4-31b-it": 2,
+    "xiaomi/mimo-v2.6-pro": 2,
+    "cohere/command-r7b-12-2024": 1,
+    "google/gemma-4-26b-a4b-it": 1,
+    "upstage/solar-mini-4-5": 1,
+    "inception/mercury-3": 1,
+}
+
+
+@cache
+def _picker_grades() -> dict[str, int]:
+    source = Path(__file__).parent / "data" / "grade_members.json"
+    members = json.loads(source.read_text(encoding="utf-8"))["grades"]
+    grades = dict(_PICKER_SUPPLEMENT)
+    for level, tier in enumerate(_PICKER_TIERS, start=1):
+        for model_id in TIER_MODEL_ORDERS[tier]:
+            grades.setdefault(model_id, level)
+        for model_id in members[tier.split("/")[1]]:
+            grades[model_id] = level
+    return grades
+
 
 @cache
 def _load_route_evidence() -> tuple[datetime, list[dict[str, Any]]]:
@@ -150,15 +178,35 @@ def _prepaid_task_rates(now: datetime) -> dict[tuple[str, str], float]:
     return {key: row["tps_milli"] / 1000 for key, row in best.items()}
 
 
-def choose_catalog_payload(*, test_mode: bool = False) -> dict[str, Any]:
+def choose_catalog_payload(
+    *, test_mode: bool = False, weekly: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     catalog_models = _public_chat_models()
     measured = measured_snapshot(test_mode=test_mode)
     payload = build_choose_catalog_payload(
         catalog_models=catalog_models,
         measured=measured,
+        weekly=weekly,
         prepaid_rates=_prepaid_task_rates(utcnow()),
     )
     payload["catalog_breadth_label"] = public_catalog_claim()
+    grades = _picker_grades()
+    payload["picker_grades"] = {
+        model["id"]: grades[model["id"]] for model in payload["models"] if model["id"] in grades
+    }
+    # A decision has one response and a per-task price. Never advertise it
+    # as a chat completion or expose an anonymous model's underlying host.
+    payload["decisions"] = [
+        {
+            "id": item.model_id,
+            "decision_ms": item.latency.ms,
+            "usd_per_1k_decisions": float(item.cost * 1000),
+            "timing_scope": "client" if item.model_id == JEV_MODEL_ID else "host",
+            "picker_grade": None if item.model_id == JEV_MODEL_ID else grades.get(item.backing_model_id),
+        }
+        for item in decision_model_hosts()
+        if item.latency and item.cost and item.live
+    ]
     return payload
 
 
@@ -166,6 +214,7 @@ def build_choose_catalog_payload(
     *,
     catalog_models: list[Model],
     measured: Mapping[str, Any],
+    weekly: Mapping[str, Any] | None = None,
     prepaid_rates: Mapping[tuple[str, str], float] | None = None,
 ) -> dict[str, Any]:
     rates = prepaid_rates or {}
@@ -174,11 +223,15 @@ def build_choose_catalog_payload(
         for level, tier_id in enumerate(_PICKER_TIERS, start=1)
         for model_id in TIER_MODEL_ORDERS[tier_id]
     }
-    measured_by_route = {
-        (str(row.get("model", "")), str(row.get("provider", ""))): row
-        for row in measured.get("models", [])
-        if isinstance(row, Mapping)
-    }
+    def by_route(snapshot: Mapping[str, Any]) -> dict[tuple[str, str], Mapping[str, Any]]:
+        return {
+            (str(row.get("model", "")), str(row.get("provider", ""))): row
+            for row in snapshot.get("models", [])
+            if isinstance(row, Mapping)
+        }
+
+    measured_by_route = by_route(measured)
+    weekly_by_route = by_route(weekly) if weekly and weekly.get("window") == "7d" else {}
     models: list[dict[str, Any]] = []
     catalog_route_count = 0
     catalog_provider_slugs: set[str] = set()
@@ -190,7 +243,9 @@ def build_choose_catalog_payload(
         # Supplement the active catalog, never revive a model solely from
         # historical traffic or pull in its unmeasured sibling routes.
         if not endpoints or (quality is None and not any(
-            (model.id, endpoint.provider) in measured_by_route for endpoint in endpoints
+            (model.id, endpoint.provider) in measured_by_route
+            or (model.id, endpoint.provider) in weekly_by_route
+            for endpoint in endpoints
         )):
             continue
         endpoint_rows = [
@@ -199,6 +254,8 @@ def build_choose_catalog_payload(
                 endpoint,
                 measured_by_route.get((model.id, endpoint.provider)),
                 rates.get((model.id, endpoint.provider)) if endpoint.usage_type == "Credits" else None,
+                weekly=weekly_by_route.get((model.id, endpoint.provider))
+                if endpoint.usage_type == "Credits" else None,
             )
             for endpoint in endpoints
         ]
@@ -295,12 +352,14 @@ def _endpoint_row(
     endpoint: ModelEndpoint,
     measured: Mapping[str, Any] | None,
     prepaid_rate: float | None = None,
+    *,
+    weekly: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     provider = PROVIDERS[endpoint.provider]
     tier = endpoint_privacy_tier(endpoint)
     policy_url = endpoint_provider_policy_url(endpoint)
     performance: dict[str, Any] | None = None
-    if measured is not None or prepaid_rate is not None:
+    if measured is not None or weekly is not None or prepaid_rate is not None:
         measured = measured or {}
         performance = {
             "sample_count": int(measured.get("sample_count") or 0),
@@ -308,6 +367,21 @@ def _endpoint_row(
             **_latency_metrics(measured),
             "last_seen": measured.get("last_seen"),
         }
+        # The windows overlap: never add counts or average medians. Prefer
+        # today's timing for each metric; historical speed is not live uptime.
+        if weekly is not None:
+            older = _latency_metrics(weekly)
+            start, finish = older["p50_ttft_ms"], older["estimated_ttlt_ms"]
+            if performance["p50_ttft_ms"] is None and start and (
+                not performance["estimated_ttlt_ms"] or start <= performance["estimated_ttlt_ms"]
+            ):
+                performance["p50_ttft_ms"] = start
+                performance["ttft_source"] = "benchmark_7d"
+            if performance["estimated_ttlt_ms"] is None and finish and (
+                finish >= (performance["p50_ttft_ms"] or 1)
+            ):
+                performance["estimated_ttlt_ms"] = finish
+                performance["ttlt_source"] = "benchmark_7d"
         # Like the probes, streamed generation speed is output / total elapsed.
         # A short first-token time alone never implies a fast completion.
         if performance["estimated_ttlt_ms"] is None and prepaid_rate and prepaid_rate > 0:

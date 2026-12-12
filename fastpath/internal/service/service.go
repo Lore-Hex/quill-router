@@ -1505,10 +1505,12 @@ func writeAlertOf(w io.Writer, subject, what, kind string) {
 // ownerTallyLine is the owner's period line: what its records waited from
 // hand-over to acknowledgement, the most a lease awaited at once, the
 // publishes that failed, and how long heartbeats and terminals took to
-// answer, each slow count past a second, the front door's wait for an owner;
+// answer, each slow count past 500 ms (owner's slowAnswer), the front
+// door's wait for an owner;
 // then the settle log's calls: the batches sent, so the hedges read as a
-// share of them, the hedges sent, the batches a hedge acknowledged, and
-// those a hedge was withheld from by its size or budget.
+// share of them, the hedges sent, the batches a hedge acknowledged, those
+// a hedge was withheld from by its size or budget, and of those, the ones
+// withheld for their size.
 func ownerTallyLine(t owner.Tally, c settlelog.Calls) string {
 	var avg time.Duration
 	if t.Acks > 0 {
@@ -1516,10 +1518,11 @@ func ownerTallyLine(t owner.Tally, c settlelog.Calls) string {
 	}
 	return fmt.Sprintf("fastpath owner: acks=%d ack_avg_ms=%d ack_max_ms=%d acks_slow=%d depth_max=%d "+
 		"publish_failures=%d heartbeats=%d heartbeat_max_ms=%d heartbeats_slow=%d terminals=%d "+
-		"terminal_max_ms=%d terminals_slow=%d publish_calls=%d publish_hedges=%d hedges_won=%d hedges_withheld=%d",
+		"terminal_max_ms=%d terminals_slow=%d publish_calls=%d publish_hedges=%d hedges_won=%d hedges_withheld=%d "+
+		"hedges_withheld_size=%d",
 		t.Acks, avg.Milliseconds(), t.AckMax.Milliseconds(), t.AcksSlow, t.DepthMax, t.PublishFailures, t.Heartbeats,
 		t.HeartbeatMax.Milliseconds(), t.HeartbeatsSlow, t.Terminals, t.TerminalMax.Milliseconds(), t.TerminalsSlow,
-		c.Batches, c.Hedges, c.Won, c.Withheld)
+		c.Batches, c.Hedges, c.Won, c.Withheld, c.WithheldSize)
 }
 
 // frontDoorTallyLine is the front door's period line: the settles whose

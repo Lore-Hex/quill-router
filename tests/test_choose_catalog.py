@@ -98,6 +98,54 @@ def test_choose_catalog_is_compact_endpoint_scoped_and_cached(client: TestClient
     assert not ({key.lower() for key, _value in _walk(payload)} & forbidden_keys)
 
 
+def test_picker_decisions_match_the_live_documentation_without_exposing_hosts(client: TestClient) -> None:
+    from trusted_router.decision_model_page import JEV_MODEL_ID, decision_model_hosts
+
+    data = client.get("/choose/catalog.json").json()
+    records = {r["id"]: r for r in data["decisions"]}
+    assert records
+    assert records.keys().isdisjoint(m["id"] for m in data["models"])
+    for item in decision_model_hosts():
+        if not item.live or not item.latency or not item.cost:
+            assert item.model_id not in records
+            continue
+        grade = choose_catalog._picker_grades().get(item.backing_model_id)
+        if item.model_id == JEV_MODEL_ID:
+            assert grade is None
+        else:
+            assert grade in (1, 2, 3, 4)
+        assert records[item.model_id] == {
+            "id": item.model_id,
+            "decision_ms": item.latency.ms,
+            "usd_per_1k_decisions": float(item.cost * 1000),
+            "timing_scope": "client" if item.model_id == JEV_MODEL_ID else "host",
+            "picker_grade": grade,
+        }
+
+
+def test_picker_grades_follow_the_index_without_rewriting_route_membership(client: TestClient) -> None:
+    from pathlib import Path
+
+    doc = json.loads((Path(choose_catalog.__file__).parent / "data/grade_members.json").read_text())
+    levels = {
+        model_id: level
+        for level, grade in enumerate(("efficient", "professional", "advanced", "frontier"), start=1)
+        for model_id in doc["grades"][grade]
+    }
+    assert len(levels) == sum(map(len, doc["grades"].values()))
+    grades = choose_catalog._picker_grades()
+    assert levels.items() <= grades.items()
+    assert "openai/gpt-oss-20b-finetune" not in grades
+    assert "unlisted/anything" not in grades
+    data = client.get("/choose/catalog.json").json()
+    assert data["picker_grades"] == {
+        model["id"]: grades[model["id"]] for model in data["models"] if model["id"] in grades
+    }
+    for model in data["models"]:
+        if not any(model["id"] in group for group in TIER_MODEL_ORDERS.values()):
+            assert model["quality"] is None
+
+
 def test_choose_catalog_never_inherits_privacy_from_another_provider(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -223,6 +271,61 @@ def test_choose_catalog_uses_first_party_task_time_per_provider(
     unranked = build_choose_catalog_payload(catalog_models=[model], measured={"models": [measured]})
     assert unranked["models"][0]["quality"] is None
     assert unranked["models"][0]["endpoints"] == row["endpoints"]
+
+
+def test_weekly_timings_fill_only_missing_exact_credit_metrics(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = MODELS["openai/gpt-5.5"]
+    for key in TIER_MODEL_ORDERS:
+        monkeypatch.setitem(TIER_MODEL_ORDERS, key, ())
+    drop_routes(monkeypatch, model.id)
+    for provider in ("gmi", "together", "openai"):
+        serve_on_fixture_route(monkeypatch, model.id, provider, author="openai")
+    serve_on_fixture_route(monkeypatch, model.id, "gmi", author="openai", usage_type="BYOK")
+    base = {
+        "model": model.id, "provider": "gmi", "sample_count": 10, "uptime": 0.9,
+        "p50_tokens_per_second": 50, "throughput_sample_count": 3,
+        "p50_ttft_ms": 150, "ttft_sample_count": 5,
+    }
+    weekly = {"window": "7d", "models": [
+        base, dict(base, provider="together"), dict(base, provider="openai", model="other"),
+    ]}
+    payload = build_choose_catalog_payload(
+        catalog_models=[model], measured={"models": [
+            dict(base, provider="together", p50_ttft_ms=80, throughput_sample_count=1,
+                 p50_tokens_per_second=500, uptime=1),
+        ]}, weekly=weekly,
+        prepaid_rates={(model.id, "together"): 200},
+    )
+    endpoints = payload["models"][0]["endpoints"]
+    metrics = {(e["provider"], e["usage_type"]): e["performance"] for e in endpoints}
+    assert metrics["gmi", "BYOK"] is None
+    assert metrics["openai", "Credits"] is None
+    old = metrics["gmi", "Credits"]
+    assert old["uptime"] is None and old["last_seen"] is None and old["sample_count"] == 0
+    assert old["p50_ttft_ms"] == 150 and old["estimated_ttlt_ms"] == 20_000
+    assert old["ttft_source"] == old["ttlt_source"] == "benchmark_7d"
+    mixed = metrics["together", "Credits"]
+    assert mixed["p50_ttft_ms"] == 80 and "ttft_source" not in mixed
+    assert mixed["estimated_ttlt_ms"] == 20_000 and mixed["uptime"] == 1
+    assert mixed["ttlt_source"] == "benchmark_7d"
+
+    def metrics_for(today: dict[str, Any], week: dict[str, Any]) -> dict[str, Any]:
+        result = build_choose_catalog_payload(
+            catalog_models=[model], measured={"models": [today]},
+            weekly={"window": "7d", "models": [week]},
+        )
+        return next(e["performance"] for e in result["models"][0]["endpoints"]
+                    if e["provider"] == "gmi" and e["usage_type"] == "Credits")
+
+    fresh = metrics_for(dict(base, ttft_sample_count=1, p50_tokens_per_second=100), base)
+    assert fresh["estimated_ttlt_ms"] == 10_000 and "ttlt_source" not in fresh
+    assert fresh["ttft_source"] == "benchmark_7d"
+    assert metrics_for(dict(base, p50_ttft_ms=25_000), base)["estimated_ttlt_ms"] is None
+    thin = dict(base, throughput_sample_count=1, ttft_sample_count=1)
+    assert not build_choose_catalog_payload(
+        catalog_models=[model], measured={"models": [thin]},
+        weekly={"window": "7d", "models": [thin]},
+    )["models"]
 
 
 def test_task_time_requires_fresh_workload_evidence(monkeypatch: pytest.MonkeyPatch) -> None:

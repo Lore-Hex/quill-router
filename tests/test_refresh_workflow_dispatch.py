@@ -412,6 +412,7 @@ class PublicationRepo:
         inputs: bool = True,
         checked: bool = True,
         quarantined: bool = False,
+        lifted: bool = False,
         model_changes: str | None = None,
         run_states: list[tuple[str, str | None] | tuple[str, str | None, int]] | None = None,
         status_fault: str | None = None,
@@ -551,10 +552,12 @@ class PublicationRepo:
         inputs_path = self.root / "refresh-inputs.txt"
         listing = list(QUARANTINE_INPUTS) if quarantined else REFRESH_INPUTS
         inputs_path.write_text("".join(f"{spec}\n" for spec in listing) if inputs else "")
+        (self.root / "refresh-lifts.json").write_text(
+            json.dumps(["tests/test_recovered.py::test_prices"] if lifted else []))
         if checked:
-            # Written but empty while a quarantine is in force.
+            paths = ["."] if lifted else ([] if quarantined else CHECKED_INPUTS)
             (self.root / "refresh-checked-inputs.txt").write_text(
-                "" if quarantined else "".join(f"{spec}\n" for spec in CHECKED_INPUTS))
+                "".join(f"{spec}\n" for spec in paths))
         if model_changes is not None:
             # The carried snapshot's model-change check (fake uv): passes (the default) or fails.
             scenario["model_changes"] = model_changes
@@ -579,7 +582,7 @@ class PublicationRepo:
         # polling iterations run verbatim; the fake sleep moves the fake
         # clock on instead of waiting.
         for name in ("spike-summary.txt", "refresh-summary.txt", "commit-msg.txt", "refresh-inputs.txt",
-                     "refresh-checked-inputs.txt"):
+                     "refresh-checked-inputs.txt", "refresh-lifts.json"):
             script = script.replace(
                 f"/tmp/{name}", shlex.quote(str(self.root / name)),  # noqa: S108 -- relocate workflow paths
             )
@@ -680,6 +683,7 @@ def publication_repo(tmp_path: Path, publication_script: str) -> PublicationRepo
         "scripts/pricing/parsers/fixture.py",
         "scripts/pricing/providers/fixture.py",
         "src/trusted_router/money.py",
+        "tests/test_token_exchange_not_found.py",
         "docs/unrelated.md",
     ):
         path = repo.clone / name
@@ -1874,7 +1878,7 @@ def test_the_publication_time_limits_fit_the_job_timeout() -> None:
     # publication). The last starts before minute 292. At most a fetch and
     # three bounded calls follow: the next round's branch push, a dispatch
     # (the accepted snapshot's, or a recompute) and the branch's deletion.
-    check_bound = re.search(r'timeout -k (\d+) (\d+) \\\n\s+uv run python "\$\{scratch\}/tree/scripts/update_model_changes\.py"',
+    check_bound = re.search(r'timeout -k (\d+) (\d+) \\\n\s+uv run python "\$\{scratch\}/tree/scripts/pricing/refresh_inputs\.py" --verify-carry',
                             code)
     assert check_bound is not None
     check = Fraction(int(check_bound[1]) + int(check_bound[2]), 60)
@@ -2360,10 +2364,9 @@ def test_refresh_inputs_step_feeds_publication() -> None:
     assert steps.index(record) == steps.index(publication) - 1
     assert record["run"].splitlines() == [
         "set -euo pipefail",
-        "uv run python -m scripts.pricing.refresh_inputs > /tmp/refresh-inputs.txt",
+        "uv run python -m scripts.pricing.refresh_inputs --record /tmp",
         "# Renamed into place only once complete: publication reads the file,",
         "# which may be empty, as the list.",
-        "uv run python -m scripts.pricing.refresh_inputs --checked > /tmp/refresh-checked-inputs.partial",
         "mv /tmp/refresh-checked-inputs.partial /tmp/refresh-checked-inputs.txt",
     ]
     # A failed listing falls back to recomputation; it never blocks publication.
@@ -2598,6 +2601,17 @@ def test_refresh_still_requires_billing_proofs_in_exact_snapshot_ci() -> None:
     assert "continue-on-error" not in proof_steps[0]
 
 
+def test_requeued_snapshot_cannot_reconcile_published_coverage(tmp_path: Path) -> None:
+    step = job_scripts()["Reconcile model-discovery coverage issue"]
+    result = subprocess.run(  # noqa: S603 - run the actual workflow step without gh or credentials
+        ["/bin/bash", "-c", step], cwd=tmp_path, text=True, capture_output=True,
+        env={"JOB_STATUS": "success", "COVERAGE_OUTCOME": "success", "VALIDATED": "", "PATH": str(tmp_path)},
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Catalog publication deferred" in result.stdout
+
+
 def test_model_discovery_gap_alerts_without_freezing_safe_provider_updates() -> None:
     workflow = (ROOT / ".github/workflows/refresh-prices.yml").read_text(
         encoding="utf-8"
@@ -2640,6 +2654,7 @@ def test_model_discovery_gap_alerts_without_freezing_safe_provider_updates() -> 
     held_price = workflow.index("- name: Reconcile held-price issue")
     assert workflow.index(final_alert) < held_price < workflow.index(deploy_check)
     alert = workflow[workflow.index(final_alert) : workflow.index(deploy_check)]
+    assert "VALIDATED: ${{ steps.publication.outputs.validated }}" in alert
     assert "COVERAGE_OUTCOME: ${{ steps.coverage_audit.outcome }}" in alert
     assert 'title="[bot] Model discovery coverage gaps"' in alert
     assert "gh issue create" in alert
@@ -3050,7 +3065,7 @@ BLOCK_ACCESS_MERGE = {
 
 def model_change_checks(repo: PublicationRepo) -> list[list[str]]:
     return [event for event in repo.events
-            if event[0] == "uv" and event[-1] == "--check"]
+            if event[0] == "uv" and "--verify-carry" in event]
 
 
 @pytest.mark.parametrize("path, checked", BLOCK_ACCESS_MERGE.items())
@@ -3210,3 +3225,25 @@ def test_while_a_quarantine_is_in_force_only_untestable_paths_are_carried_over(
     else:
         assert_snapshot_withheld(publication_repo, result, rounds=1)
         assert "main gained changes to refresh inputs:" in result.stdout
+
+
+@pytest.mark.parametrize("outcome", ["passes", "fails", "timeout"])
+def test_recovered_providers_require_replay_before_carry(
+    publication_repo: PublicationRepo, outcome: str,
+) -> None:
+    repo = publication_repo
+    result = repo.run(advance_main={"dispatches": 1, "path": "tests/test_token_exchange_not_found.py"},
+                      lifted=True, model_changes=outcome, run_states=SLOW_RUN)
+    moved = (repo.root / "main-moved").read_text().strip()
+    assert moved != repo.base
+    checks = model_change_checks(repo)
+    assert checks and checks[0][-1] == str(repo.root / "refresh-lifts.json")
+    assert not cancels(repo)
+    if outcome == "passes":
+        assert_snapshot_accepted(repo, result)
+        assert_carried_onto(repo, moved)
+        assert repo.events.index(checks[0]) < next(
+            i for i, event in enumerate(repo.events) if event[:2] == ["gh", "api"])
+    else:
+        assert_snapshot_withheld(repo, result, rounds=1)
+        assert "quarantine lift failed verification" in result.stdout

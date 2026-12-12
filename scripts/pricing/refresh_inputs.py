@@ -39,12 +39,12 @@ new main's code; a failed check recomputes.
 tests/test_refresh_inputs.py runs every other refresh entry point that loads
 the catalog with the checked modules unimportable.
 
-A quarantined provider breaks both lists. The refresh re-runs the tests that
-quarantined it (scripts/pricing/quarantine.py recheck) to decide whether its
-fresh data goes in, and those tests may load any module, tests included. So a
-run that began with a quarantine in force (TR_PRICE_QUARANTINE, judged at
-TR_PRICE_QUARANTINE_AT; one that cannot be read counts) lists QUARANTINE_INPUTS
-as its inputs and checks nothing.
+A quarantine recheck can load any module, tests included. Keep the broad
+QUARANTINE_INPUTS unless *every* active entry was lifted. In that case the
+only outcome to reproduce is that all the tests pass together on the final
+snapshot. Record them with the input lists and require a fresh replay in
+each carried checkout. Never infer that a provider still held on the original
+tree would also have been held on a new one.
 
 Stdlib (and scripts.pricing.quarantine, itself stdlib) only. Usage: python -m scripts.pricing.refresh_inputs [--checked] [--workflow PATH]
 """
@@ -56,6 +56,7 @@ import ast
 import json
 import os
 import re
+import subprocess
 import sys
 from collections.abc import Iterable
 from pathlib import Path
@@ -99,9 +100,11 @@ STATIC_INPUTS: tuple[str, ...] = (
     ".github/workflows/refresh-prices.yml",
 )
 
+TEST_CONFIG = ("conftest.py", "tests/conftest.py", "pytest.ini", "setup.cfg")
+
 # A run with a quarantine in force: every path its rechecked tests can load.
 QUARANTINE_INPUTS: tuple[str, ...] = (
-    *STATIC_INPUTS, "src/", "scripts/", "tests/", "conftest.py", "pytest.ini", "setup.cfg",
+    *STATIC_INPUTS, "src/", "scripts/", "tests/", *TEST_CONFIG,
 )
 
 # Imports whose target modules are checked inputs, not inputs (see above), by
@@ -261,57 +264,112 @@ def covered(path: str, prefixes: Iterable[str]) -> bool:
                for prefix in prefixes)
 
 
-def quarantine_in_force() -> bool:
-    """Whether this run began with a provider quarantined, so its refresh
-    re-ran that provider's recorded tests. Outside a refresh run (no
-    TR_PRICE_QUARANTINE) no. A state or time that cannot be read counts as yes.
-    """
+def lift_tests() -> list[str] | None:
+    """No quarantine: []. Fully lifted: the complete test list. Otherwise: no carry over code."""
     path = os.environ.get("TR_PRICE_QUARANTINE", "")
     if not path:
-        return False
+        return []
     from datetime import datetime
 
-    from scripts.pricing.quarantine import active, load_state
+    from scripts.pricing.quarantine import MAX_RECHECKS, active, lift_record, load_state
 
     try:
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
         at = datetime.fromisoformat(os.environ["TR_PRICE_QUARANTINE_AT"])
     except (OSError, ValueError, KeyError):
-        return True
+        return None
     if not isinstance(raw, dict) or not isinstance(raw.get("quarantined"), list) or at.tzinfo is None:
-        return True
+        return None
     entries = load_state(Path(path))
-    # An entry load_state could not read is counted, not skipped.
-    return len(entries) != len(raw["quarantined"]) or bool(active(entries, at))
+    if len(entries) != len(raw["quarantined"]):
+        return None
+    current = active(entries, at)
+    if not current:
+        return []
+    record = lift_record()
+    if record is None or len(current) > MAX_RECHECKS or not all(entry.tests for entry in current):
+        return None
+    try:
+        lifts = json.loads(record.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(lifts, dict) or not isinstance(lifts.get("quarantined"), list):
+        return None
+    approved = load_state(record)
+    if len(approved) != len(lifts["quarantined"]) or sorted(approved, key=lambda e: e.slug) != current:
+        return None
+    return sorted({test for entry in current for test in entry.tests})
+
+
+def input_lists(workflow: Path, replay: list[str] | None) -> tuple[list[str], list[str]]:
+    if replay is None:
+        return list(QUARANTINE_INPUTS), []
+    text = (ROOT / workflow).read_text(encoding="utf-8")
+    entries = entry_points(text)
+    modules = sorted(path.as_posix() for path in closure(entries, checked=False))
+    extra = [path for path in modules if not covered(path, STATIC_INPUTS)]
+    inputs = [*STATIC_INPUTS, *extra]
+    if replay:
+        # The tests can read any file. Check every nonempty diff, not just
+        # changes under src/. Never let a replacement test vouch for a lift.
+        inputs.extend(TEST_CONFIG)
+        inputs.extend(sorted({test.split("::", 1)[0] for test in replay}))
+        return inputs, ["."]
+    checked = sorted(path for path in (found.as_posix() for found in closure(entries))
+                     if not covered(path, inputs))
+    return inputs, checked
 
 
 def refresh_inputs(workflow: Path = WORKFLOW) -> list[str]:
     """Sorted pathspecs: the static inputs, then closure files they do not cover."""
-    if quarantine_in_force():
-        return list(QUARANTINE_INPUTS)
-    text = (ROOT / workflow).read_text(encoding="utf-8")
-    modules = sorted(path.as_posix() for path in closure(entry_points(text), checked=False))
-    extra = [path for path in modules if not covered(path, STATIC_INPUTS)]
-    return [*STATIC_INPUTS, *extra]
+    return input_lists(workflow, lift_tests())[0]
 
 
 def checked_inputs(workflow: Path = WORKFLOW) -> list[str]:
-    """Sorted modules a refresh loads only over CHECKED_EDGES (none while a
-    quarantine is in force)."""
-    if quarantine_in_force():
-        return []
-    text = (ROOT / workflow).read_text(encoding="utf-8")
-    inputs = refresh_inputs(workflow)
-    return sorted(path for path in (found.as_posix() for found in closure(entry_points(text)))
-                  if not covered(path, inputs))
+    """Changes that must pass the carried checkout's checks before publication."""
+    return input_lists(workflow, lift_tests())[1]
+
+
+def record_inputs(directory: Path, workflow: Path) -> None:
+    """Write one consistent plan. The workflow promotes the checked list last."""
+    replay = lift_tests()
+    inputs, checked = input_lists(workflow, replay)
+    (directory / "refresh-inputs.txt").write_text("".join(f"{p}\n" for p in inputs))
+    (directory / "refresh-lifts.json").write_text(json.dumps(replay))
+    (directory / "refresh-checked-inputs.partial").write_text("".join(f"{p}\n" for p in checked))
+
+
+def verify_carry(plan: Path) -> bool:
+    """Run inside the disposable carried checkout under the existing time limit."""
+    from scripts.pricing.quarantine import tests_pass
+
+    tests = lift_tests()
+    if tests is None or tests != json.loads(plan.read_text(encoding="utf-8")):
+        return False
+    result = subprocess.run(  # noqa: S603 - the same local check as CI
+        [sys.executable, str(ROOT / "scripts/update_model_changes.py"), "--check"], cwd=ROOT,
+    )
+    if result.returncode:
+        return False
+    if not tests:
+        return True
+    print(f"Replaying {len(tests)} quarantine tests on the carried snapshot", flush=True)
+    return tests_pass(tests)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--workflow", type=Path, default=WORKFLOW)
-    parser.add_argument("--checked", action="store_true",
-                        help="the inputs update_model_changes.py --check vouches for, instead")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--checked", action="store_true", help="paths requiring checks on carry")
+    group.add_argument("--record", type=Path, help="record input lists and lift tests in this directory")
+    group.add_argument("--verify-carry", type=Path, help="verify a carried checkout against this lift plan")
     args = parser.parse_args(argv)
+    if args.record:
+        record_inputs(args.record, args.workflow)
+        return 0
+    if args.verify_carry:
+        return 0 if verify_carry(args.verify_carry) else 1
     listing = checked_inputs if args.checked else refresh_inputs
     sys.stdout.write("".join(f"{path}\n" for path in listing(args.workflow)))
     return 0

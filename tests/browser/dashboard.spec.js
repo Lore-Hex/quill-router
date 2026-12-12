@@ -749,6 +749,8 @@ test("model picker compares every timed model and only highlights same-route val
 test("model picker spreads real tiers across the triangle and keeps unknown tiers separate", async ({ page }) => {
   await page.route("**/choose/catalog.json", async (route) => {
     const payload = await (await route.fetch()).json();
+    // Freeze one NYTE member outside the routing pools and its ungraded variant.
+    payload.picker_grades = { "openai/gpt-6.1-sol": 3 };
     const base = payload.models[0];
     payload.models = ["efficient", "professional", "advanced", "frontier", "other", "openai/gpt-6.1-sol", "openai/gpt-6.1-sol-finetune"].map((id, i) => ({
       ...base, id, name: id, quality: i >= 4 ? null : { tier: id, score: i + 1 },
@@ -763,8 +765,9 @@ test("model picker spreads real tiers across the triangle and keeps unknown tier
   });
   await page.goto("/static/choose-app.html");
   const dots = page.locator('#triangle [data-class="tier"]');
-  await expect(dots).toHaveCount(4);
-  await expect(page.locator('#triangle [data-class="estimated"]')).toHaveAttribute("aria-label", /gpt-6.1-sol, Advanced \(estimate\)/);
+  await expect(dots).toHaveCount(5);
+  await expect(page.locator('#triangle [data-model-id="openai/gpt-6.1-sol"]')).toHaveAttribute("aria-label", /gpt-6.1-sol, A Advanced/);
+  await expect(page.locator(".legend")).not.toContainText("Estimate");
   await expect(page.locator('#triangle [data-class="unknown"]')).toHaveCount(2);
   const heights = await dots.evaluateAll((nodes) => Object.fromEntries(nodes.map((el) =>
     [el.dataset.modelId, el.transform.baseVal.getItem(0).matrix.f])));
@@ -772,16 +775,18 @@ test("model picker spreads real tiers across the triangle and keeps unknown tier
   expect(heights.advanced).toBeLessThan(heights.professional);
   expect(heights.professional).toBeLessThan(heights.efficient);
   expect(heights.efficient - heights.frontier).toBeGreaterThan(400);
-  await expect(dots.locator(".model-caption")).toHaveCount(4);
+  await expect(dots.locator(".model-caption")).toHaveCount(5);
   const rows = page.locator("#routeRows tr");
   await expect(rows).toHaveCount(7);
   await expect(rows.filter({ hasText: "Unranked" })).toHaveCount(2);
   await page.locator("#privacy").selectOption("2");
   await expect(rows).toHaveCount(6);
   await expect(rows.filter({ hasText: "Unranked" })).toHaveText([/finetune/]);
-  await expect(dots).toHaveCount(4);
+  await expect(dots).toHaveCount(5);
   await page.locator("#qualitySegments").getByRole("button", { name: /Advanced/ }).click();
-  await expect(rows).toHaveCount(2);
+  await expect(rows).toHaveCount(3);
+  await expect(rows.filter({ hasText: "A Advanced" })).toHaveCount(2);
+  await expect(rows.filter({ hasText: "AAA Frontier" })).toHaveCount(1);
   await expect(page.locator('#triangle [data-class="estimated"]')).toHaveCount(0);
   await expect(page.locator('#triangle [data-class="unknown"]')).toHaveCount(0);
 });
@@ -827,6 +832,95 @@ test("model picker plots full-answer time without collapsing unknowns into low c
   await page.getByRole("button", { name: /Full answer/ }).click();
   await expect(vertices.last()).toHaveText("Speed");
   await expect(points).toHaveAttribute("data-model-id", "fast-finish");
+});
+
+test("model picker blends measured speed without silently joining filtered routes", async ({ page }) => {
+  await page.route("**/choose/catalog.json", async (route) => {
+    const payload = await (await route.fetch()).json();
+    const base = payload.models[0];
+    const offer = (provider, first, full, zdr = true) => ({
+      ...base.endpoints[0], provider, provider_name: provider, zero_data_retention: zdr,
+      privacy_tier: zdr ? 2 : 0, performance: { p50_ttft_ms: first, estimated_ttlt_ms: full },
+      prompt_price_microdollars_per_million_tokens: 1_000_000,
+      completion_price_microdollars_per_million_tokens: 1_000_000,
+    });
+    const model = (id, ...endpoints) => ({ ...base, id, name: id, quality: null, endpoints });
+    payload.models = [
+      model("two", offer("Instant", 50, null), offer("Steady", 1600, 5000), offer("Filtered", 5, 200, false)),
+      model("early", offer("Fast", 80, 32000)),
+      model("finish-only", offer("Late", null, 24000)),
+    ];
+    await route.fulfill({ json: payload });
+  });
+  await page.goto("/static/choose-app.html");
+  await page.locator("#privacy").selectOption("2");
+  const top = page.locator(".model-card.top .model-id");
+  const rows = page.locator("#routeRows");
+  const slider = page.locator("#weight");
+  await expect(slider).toHaveValue("60");
+  await expect(top).toHaveText("two");
+  await expect(slider).toBeHidden();
+  await expect(page.locator("#same")).toHaveCount(0);
+  await expect(rows).not.toContainText("Filtered");
+  await expect(rows).toContainText("TTLT only");
+  await expect(rows).not.toContainText("Instant");
+  await expect(rows).toContainText("1600 ms TTFT");
+  await expect(page.locator(".model-card.top .route-latency")).toHaveText("~5.0 s TTLT (1K) · 1600 ms TTFT via Steady");
+  await expect(page.locator(".model-card.top .model-metrics")).toContainText("in via Steady");
+  await page.getByText("Advanced", { exact: true }).click();
+  await expect(slider).toBeVisible();
+  await slider.fill("10");
+  await expect(top).toHaveText("early");
+  await slider.fill("100");
+  await expect(top).toHaveText("two");
+  await expect(rows).toContainText("finish-only");
+  await slider.fill("0");
+  await expect(page.locator("#triangle > text").last()).toHaveText("First token");
+  await expect(rows).toContainText("Instant");
+  await expect(rows).not.toContainText("finish-only");
+});
+
+test("model picker keeps decisions separate from chat, privacy and tier claims", async ({ page }) => {
+  await page.route("**/choose/catalog.json", async (route) => {
+    const payload = await (await route.fetch()).json();
+    payload.decisions = [
+      { id: "example/decision", decision_ms: 240, usd_per_1k_decisions: 0.25, timing_scope: "host", picker_grade: 2 },
+      { id: "example/unknown", decision_ms: null, usd_per_1k_decisions: 0.9, timing_scope: "host" },
+    ];
+    await route.fulfill({ json: payload });
+  });
+  await page.goto("/static/choose-app.html");
+  const decision = page.locator("#triangle [data-decision-id]");
+  const rows = page.locator("#decisionRows");
+  await expect(decision).toHaveCount(1);
+  await expect(decision).toHaveAttribute("data-decision-tier", "graded");
+  await expect(decision).toHaveAttribute("aria-label", /B Professional/);
+  expect(await decision.evaluate((n) => n.transform.baseVal.getItem(0).matrix.f)).toBeCloseTo(460.25);
+  await expect(rows).toContainText("Host timing");
+  await expect(rows).toContainText("$0.25");
+  await expect(page.locator("#routeRows")).not.toContainText("example/decision");
+  const top = await page.locator(".model-card.top .model-id").innerText();
+  const coordinates = () => page.locator("#triangle [data-model-id]").evaluateAll((points) =>
+    points.map((point) => point.getAttribute("transform")));
+  const before = await coordinates();
+  await rows.getByRole("button").press("Enter");
+  await expect(page.locator("#tooltip")).toContainText("240 ms · $0.25 / 1K decisions");
+  await page.locator("#includeDecisions").uncheck();
+  await expect(decision).toHaveCount(0);
+  expect(await coordinates()).toEqual(before);
+  await expect(page.locator(".model-card.top .model-id")).toHaveText(top);
+  await page.locator("#includeDecisions").check();
+  await page.locator("#privacy").selectOption("2");
+  await expect(decision).toHaveCount(0);
+  await expect(rows).toBeEmpty();
+  await page.locator("#privacy").selectOption("0");
+  await expect(decision).toHaveCount(1);
+  await page.getByRole("button", { name: /First token/ }).click();
+  await expect(decision).toHaveCount(0);
+  await page.getByRole("button", { name: /Full answer/ }).click();
+  await expect(decision).toHaveCount(1);
+  await page.getByRole("button", { name: /Frontier only/ }).click();
+  await expect(decision).toHaveCount(0);
 });
 
 test("model picker triangle is keyboard adjustable", async ({ page }) => {
@@ -918,6 +1012,13 @@ for (const width of [390, 1110]) {
     await page.setViewportSize({ width, height: 844 });
     await page.goto("/static/choose-app.html");
     await expect(page.locator(".alias-price").first()).toBeVisible();
+    const chart = await page.locator("#triangle").boundingBox();
+    const speed = await page.locator(".plot-caption").boundingBox();
+    expect(speed.y).toBeGreaterThanOrEqual(chart.y + chart.height - 1);
+    expect(speed.y).toBeLessThan(chart.y + chart.height + 12);
+    await expect(page.locator("#weight")).toBeHidden();
+    await page.locator(".speed-mix summary").click();
+    await expect(page.locator("#weight")).toBeVisible();
     const overflow = await page.evaluate(
       () => document.documentElement.scrollWidth - window.innerWidth,
     );
