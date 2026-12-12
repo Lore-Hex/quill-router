@@ -3,6 +3,8 @@
 
   const SVG_NS = "http://www.w3.org/2000/svg";
   const CATALOG_URL = "/choose/catalog.json";
+  const VALUE_PRICE_LIMIT = 300_000; // Microdollars per million, 25% input / 75% output.
+  const VALUE_MARKERS = 5;
   const VERTICES = {
     quality: { x: 500, y: 74 },
     cost: { x: 92, y: 824 },
@@ -77,6 +79,8 @@
     metric: "ttlt",
     domain: null,
     selected: null,
+    chartModels: new Map(),
+    comparison: null,
     preference: { quality: 0.34, cost: 0.33, speed: 0.33 },
     dragging: false,
   };
@@ -353,7 +357,7 @@
   function chartPoint(scores, positions) {
     // The four published tiers occupy the four horizontal grid lines.
     // Reserve headroom at the tip; price and speed only affect horizontal position.
-    const quality = scores.quality * 0.8;
+    const quality = scores.quality ? scores.quality * 0.8 : 0.075;
     const speed = (1 - quality) * scores.speed / (scores.cost + scores.speed);
     const { x, y } = barycentricPoint({ quality, cost: 1 - quality - speed, speed });
     const halfWidth = (1 - quality) * (VERTICES.speed.x - VERTICES.quality.x) - 14;
@@ -394,26 +398,91 @@
     }
   }
 
-  function renderUnranked(models, metric) {
-    dom.unrankedComparison.hidden = !models.length;
-    dom.unrankedSummary.textContent = `Price and speed · ${models.length} unranked model${models.length === 1 ? "" : "s"}`;
-    dom.unrankedMetric.textContent = metric === "TTLT" ? "Est. TTLT · 1K" : "TTFT";
-    dom.unrankedRows.replaceChildren();
-    if (!dom.unrankedComparison.open) return;
-    const rows = document.createDocumentFragment();
-    for (const facts of models) {
-      const { model, cheapest, fastest } = facts;
-      const row = htmlElement("tr");
-      const name = htmlElement("td", "", model.name);
-      name.title = model.id;
-      const price = htmlElement("td", "", formatDollars(cheapest.completion_price_microdollars_per_million_tokens));
-      price.title = cheapest.provider_name;
-      const time = htmlElement("td", "", timeLabel(fastest.ms));
-      time.title = speedText(facts);
-      row.append(name, price, time);
-      rows.appendChild(row);
+  // Compare a real offer, not the price of one provider and the time of another.
+  function comparisonRoute(facts, quickLimit) {
+    let best = facts.fastest;
+    let value = false;
+    for (const endpoint of facts.endpoints) {
+      if (endpoint.usage_type !== "Credits" || routePrice(endpoint) > VALUE_PRICE_LIMIT) continue;
+      const ms = routeTime(endpoint, state.metric);
+      if (ms === null || ms > quickLimit) continue;
+      if (!value || ms < best.ms || (ms === best.ms && routePrice(endpoint) < routePrice(best.endpoint))) {
+        best = { endpoint, ms };
+        value = true;
+      }
     }
-    dom.unrankedRows.appendChild(rows);
+    return { ...facts, fastest: best, cheapest: best.endpoint, blendedPrice: routePrice(best.endpoint), value };
+  }
+
+  function comparisonRow({ model, fastest, blendedPrice, value }) {
+    const row = htmlElement("tr");
+    const name = htmlElement("td");
+    const pick = htmlElement("button", "", model.name);
+    pick.type = "button";
+    pick.title = model.id;
+    if (value) pick.prepend(htmlElement("i", "value-key"));
+    const { provider_name: provider, usage_type: usage } = fastest.endpoint;
+    pick.appendChild(htmlElement("small", "", `${provider}${usage === "Credits" ? "" : " (" + usage + ")"} · ${model.quality.tier}`));
+    name.appendChild(pick);
+    row.append(name, htmlElement("td", "", formatDollars(blendedPrice)), htmlElement("td", "", timeLabel(fastest.ms)));
+    return { row, pick };
+  }
+
+  function drawComparison(timed, metric) {
+    // The scatter depends on filters, not the draggable recommendation weights.
+    const key = [state.metric, state.privacy, state.speed, state.quality].join("/");
+    if (state.comparison?.key === key) return state.comparison.routes;
+    const quickLimit = speedLevels()[0].limit;
+    const routes = scoreFacts(timed.map((facts) => comparisonRoute(facts, quickLimit)))
+      .sort((a, b) => a.fastest.ms - b.fastest.ms || a.blendedPrice - b.blendedPrice);
+    state.comparison = { key, routes };
+    dom.compareLink.hidden = dom.routeComparison.hidden = !routes.length;
+    dom.routeMap.replaceChildren();
+    dom.routeReadout.replaceChildren();
+    dom.routeRows.replaceChildren();
+    if (!routes.length) return routes;
+    const count = `${routes.length} timed model${routes.length === 1 ? "" : "s"}`;
+    dom.compareLink.textContent = `Compare ${count} by price and speed`;
+    dom.routeTitle.textContent = `Price vs. speed · ${count}`;
+    dom.routeMetric.textContent = metric === "TTLT" ? "Est. TTLT · 1K" : "TTFT";
+    const values = routes.filter((row) => row.value);
+    const price = (VALUE_PRICE_LIMIT / 1_000_000).toFixed(2);
+    const limit = metric === "TTLT" ? `${quickLimit / 1000} s` : `${quickLimit} ms`;
+    dom.valueSummary.textContent = `${values.length} value pick${values.length === 1 ? "" : "s"} · ≤ ${limit} ${metric} · ≤ $${price}/M blended`;
+    let active = null;
+    for (const route of routes) {
+      const { fastest, model, blendedPrice, scores, value } = route;
+      const { row, pick } = comparisonRow(route);
+      const dot = htmlElement("button", `route-dot${value ? " is-value" : ""}`);
+      dot.type = "button";
+      // The table is the keyboard equivalent, including points with identical coordinates.
+      dot.tabIndex = -1;
+      dot.dataset.routeModel = model.id;
+      dot.style.left = `${4 + 92 * scores.speed}%`;
+      dot.style.top = `${5 + 90 * scores.cost}%`;
+      const label = `${model.name} · ${fastest.endpoint.provider_name} (${fastest.endpoint.usage_type})`;
+      const info = `${timeLabel(fastest.ms)} ${metric} · ${formatDollars(blendedPrice)}/M blended`;
+      dot.setAttribute("aria-label", `${label}, ${info}`);
+      dot.setAttribute("aria-pressed", "false");
+      const select = () => {
+        if (active?.dot === dot) return;
+        active?.dot.setAttribute("aria-pressed", "false");
+        active?.row.classList.remove("active");
+        active = { dot, row };
+        row.classList.add("active");
+        dot.setAttribute("aria-pressed", "true");
+        dom.routeReadout.replaceChildren(htmlElement("strong", "", label), htmlElement("span", "", info));
+      };
+      dot.addEventListener("pointerenter", select);
+      dot.addEventListener("focus", select);
+      dot.addEventListener("click", select);
+      pick.addEventListener("focus", select);
+      pick.addEventListener("click", select);
+      dom.routeRows.appendChild(row);
+      dom.routeMap.appendChild(dot);
+      if (route === (values[0] || routes[0])) select();
+    }
+    return routes;
   }
 
   function drawChart(ranked) {
@@ -426,21 +495,25 @@
     dom.speedLabel.textContent = dom.speedAxis.textContent;
     dom.triangle.setAttribute("aria-label", `Intelligence by model tier, low cost and speed by ${full ? "estimated time to last token for 1,000 tokens" : "median time to first token"}`);
     const timed = ranked.filter((facts) => facts.fastest);
-    const plotted = timed.filter((facts) => facts.model.quality.score > 0);
-    renderUnranked(timed.filter((facts) => !facts.model.quality.score), metric);
+    const routes = drawComparison(timed, metric);
+    const tiered = timed.filter((facts) => facts.model.quality.score > 0);
+    const values = routes.filter((row) => !row.model.quality.score && row.value).slice(0, VALUE_MARKERS);
+    const plotted = [...tiered, ...scoreFacts(values)];
     dom.chartTitle.textContent = full ? "Time to last token · 1K tokens" : "Time to first token";
-    const counts = [`${plotted.length} plotted`];
-    if (timed.length > plotted.length) counts.push(`${timed.length - plotted.length} unranked`);
+    const counts = [`${tiered.length} ${timed.length === tiered.length ? "plotted" : "tiered"}`];
+    if (values.length) counts.push(`${values.length} value pick${values.length === 1 ? "" : "s"}`);
     counts.push(`${ranked.length - timed.length} without ${metric}`);
     dom.chartSummary.textContent = counts.join(" · ");
     const preferencePoint = barycentricPoint(state.preference);
     // Missing timings have no speed coordinate. Never put them at Low Cost.
+    state.chartModels.clear();
     const positions = [];
     for (const facts of plotted) {
+      state.chartModels.set(facts.model.id, facts);
       const point = chartPoint(facts.scores, positions);
-      const top = facts === ranked[0];
+      const top = facts.model.id === ranked[0]?.model.id;
       const selected = facts.model.id === state.selected;
-      const detail = `${facts.model.name}, ${facts.model.quality.tier}, ${speedText(facts)}`;
+      const detail = `${facts.model.name}, ${facts.value ? "Value, unranked" : facts.model.quality.tier}, ${speedText(facts)}`;
       const group = svgElement("g", {
         transform: `translate(${point.x},${point.y})`,
         "data-model-id": facts.model.id,
@@ -458,14 +531,22 @@
       if (selected && !top) {
         group.appendChild(svgElement("circle", { r: radius + 5, fill: "none", stroke: "#ffffff", "stroke-width": 1.5, opacity: 0.7 }));
       }
-      group.appendChild(svgElement("circle", {
-        r: radius,
-        fill: facts.fastest.endpoint.privacy_tier >= 3 ? "#37c96f" : facts.fastest.endpoint.privacy_tier >= 2 ? "#38c6df" : "#95a8c2",
-        "fill-opacity": 0.95,
-        stroke: top ? "#f4c95d" : "#0a111c",
-        "stroke-width": top ? 3 : 1.5,
-        filter: top ? "url(#pointGlow)" : "",
-      }));
+      if (facts.value) {
+        group.setAttribute("data-value", "true");
+        group.appendChild(svgElement("rect", {
+          x: -radius, y: -radius, width: radius * 2, height: radius * 2, transform: "rotate(45)",
+          fill: "var(--value)", stroke: "#0a111c", "stroke-width": 1.5,
+        }));
+      } else {
+        group.appendChild(svgElement("circle", {
+          r: radius,
+          fill: facts.fastest.endpoint.privacy_tier >= 3 ? "#37c96f" : facts.fastest.endpoint.privacy_tier >= 2 ? "#38c6df" : "#95a8c2",
+          "fill-opacity": 0.95,
+          stroke: top ? "#f4c95d" : "#0a111c",
+          "stroke-width": top ? 3 : 1.5,
+          filter: top ? "url(#pointGlow)" : "",
+        }));
+      }
       const caption = svgElement("text", { class: "model-caption", "aria-hidden": "true" });
       caption.textContent = facts.model.name.replace(/^[^:]+: /, "");
       group.appendChild(caption);
@@ -833,7 +914,7 @@
       if (modelNode) {
         state.selected = modelNode.dataset.modelId;
         render();
-        const facts = modelFacts(state.catalog.models.find((model) => model.id === state.selected));
+        const facts = state.chartModels.get(state.selected);
         if (facts) renderTooltip(facts, event.clientX, event.clientY);
         return;
       }
@@ -852,7 +933,7 @@
         hideTooltip();
         return;
       }
-      const facts = modelFacts(state.catalog.models.find((model) => model.id === modelNode.dataset.modelId));
+      const facts = state.chartModels.get(modelNode.dataset.modelId);
       if (facts) renderTooltip(facts, event.clientX, event.clientY);
     });
     dom.triangle.addEventListener("pointerup", () => { state.dragging = false; });
@@ -895,6 +976,7 @@
       const response = await fetch(CATALOG_URL, { cache: "no-cache", headers: { accept: "application/json" } });
       if (!response.ok) throw new Error(`Catalog request failed with HTTP ${response.status}.`);
       state.catalog = normalizeCatalog(await response.json());
+      state.comparison = null;
       const breadth = state.catalog.catalog_breadth_label || "the model catalog";
       dom.liveCount.textContent = breadth;
       dom.providerCount.textContent = "100+";
@@ -923,7 +1005,8 @@
     for (const id of [
       "triangle", "tooltip", "privacy", "privacyNote", "problem", "examples", "guess", "rationale",
       "chartTitle", "chartSummary", "speedLabel", "timingList",
-      "unrankedComparison", "unrankedSummary", "unrankedRows", "unrankedMetric",
+      "compareLink", "routeRows", "routeMetric",
+      "routeComparison", "routeTitle", "valueSummary", "routeMap", "routeReadout",
       "qualitySegments", "metricSegments", "speedSegments", "qualityWeight", "costWeight", "speedWeight", "loadState",
       "loadText", "resultsTitle", "modelResults", "routeRecommendation", "liveCount",
       "providerCount", "evaluatedCount",
@@ -936,7 +1019,6 @@
     if (window.self !== window.top) document.documentElement.classList.add("embedded");
     drawScaffold();
     wireChart();
-    dom.unrankedComparison.addEventListener("toggle", render);
     window.matchMedia("(max-width: 620px)").addEventListener("change", render);
     renderExamples();
     buildSegments(dom.qualitySegments, QUALITY_LEVELS, "quality");

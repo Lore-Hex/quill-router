@@ -13,6 +13,7 @@
   --open: #95a8c2;
   --zdr: #38c6df;
   --tee: #37c96f;
+  --value: #ff91ae;
   --focus: #f4c95d;
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
@@ -308,49 +309,167 @@ footer p {
   text-anchor: middle;
 }
 
-.unranked-comparison {
-  border-top: 1px solid var(--border);
+.compare-link {
+  color: var(--zdr);
+  display: inline-block;
   font-size: 12px;
-  margin-top: 12px;
+  margin-top: 4px;
+  text-underline-offset: 3px;
 }
 
-.unranked-comparison summary {
-  cursor: pointer;
-  padding: 12px 4px 2px;
-}
-
-.unranked-scroll {
+.route-scroll {
+  font-size: 12px;
   margin-top: 8px;
   max-height: 264px;
   overflow: auto;
 }
 
-.unranked-scroll table {
+.route-scroll table {
   border-spacing: 0;
   font-variant-numeric: tabular-nums;
   width: 100%;
 }
 
-.unranked-scroll :is(th, td) {
+.route-scroll :is(th, td) {
   border-bottom: 1px solid var(--border);
   padding: 7px 4px;
   text-align: right;
 }
 
-.unranked-scroll th {
+.route-scroll th {
   background: var(--surface);
   color: var(--muted);
   position: sticky;
   top: 0;
 }
 
-.unranked-scroll :is(th, td):first-child {
+.route-scroll :is(th, td):first-child {
   overflow-wrap: anywhere;
   text-align: left;
 }
 
-.unranked-scroll td:not(:first-child) {
+.route-scroll td:not(:first-child) {
   white-space: nowrap;
+}
+
+.route-scroll button {
+  background: transparent;
+  border: none;
+  color: var(--text);
+  cursor: pointer;
+  padding: 0;
+  text-align: left;
+}
+
+.route-scroll small {
+  color: var(--muted);
+  display: block;
+  font-size: 11px;
+}
+
+.route-scroll .active {
+  background: var(--surface-raised);
+}
+
+.route-comparison {
+  border-top: 1px solid var(--border);
+  margin-top: 14px;
+  padding: 14px 4px 0;
+  scroll-margin-top: 96px;
+}
+
+.route-comparison h3 {
+  font-size: 14px;
+  margin: 0;
+}
+
+.route-comparison p {
+  color: var(--muted);
+  font-size: 12px;
+  margin: 4px 0 16px;
+}
+
+.route-axes {
+  color: var(--muted);
+  display: grid;
+  font-size: 11px;
+  gap: 6px 10px;
+  grid-template-columns: auto 1fr;
+  grid-template-rows: 1fr 1fr auto;
+}
+
+.price-axis {
+  writing-mode: vertical-rl;
+  transform: rotate(180deg);
+}
+
+.price-axis:first-child {
+  text-align: right;
+}
+
+.time-axis {
+  display: flex;
+  grid-column: 2;
+  justify-content: space-between;
+}
+
+.route-map {
+  background-image: linear-gradient(to right, var(--border) 1px, transparent 1px),
+    linear-gradient(to top, var(--border) 1px, transparent 1px);
+  background-size: 25% 25%;
+  border: 1px solid var(--border);
+  grid-area: 1 / 2 / 3 / 3;
+  height: 224px;
+  position: relative;
+}
+
+.route-dot {
+  background: var(--open);
+  border: 1px solid var(--surface);
+  border-radius: 50%;
+  cursor: pointer;
+  height: 11px;
+  padding: 0;
+  position: absolute;
+  transform: translate(-50%, -50%);
+  width: 11px;
+}
+
+.value-key,
+.route-dot.is-value {
+  background: var(--value);
+  border-radius: 1px;
+}
+
+.value-key {
+  display: inline-block;
+  height: 8px;
+  margin-right: 6px;
+  transform: rotate(45deg);
+  width: 8px;
+}
+
+.route-dot.is-value {
+  transform: translate(-50%, -50%) rotate(45deg);
+}
+
+.route-dot[aria-pressed="true"] {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  z-index: 1;
+}
+
+.route-readout {
+  font-size: 12px;
+  margin-top: 12px;
+  min-height: 3em;
+  overflow-wrap: anywhere;
+}
+
+.route-readout span {
+  color: var(--muted);
+  display: block;
+  font-variant-numeric: tabular-nums;
 }
 
 .tooltip {
@@ -906,6 +1025,10 @@ footer a {
 
   .model-caption {
     font-size: 31px;
+  }
+
+  .route-readout {
+    min-height: 4.5em;
   }
 
   .segments {

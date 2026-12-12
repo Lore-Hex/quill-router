@@ -88,9 +88,13 @@ Estimate cost and speed before making billable calls.</code></pre>
       use the same model and provider's most sampled prompt-size band over seven days.
       First token compares median time to first token (TTFT) instead.</p>
     <p>Height shows the intelligence tier. Within each tier, cheaper models lean left and
-      faster models lean right. Models with a timing but no tier appear in a separate
-      price and speed comparison. When speed has weight, timed models rank first.
+      faster models lean right. Diamonds along the base highlight up to five fast,
+      inexpensive credit routes for models without a tier. They are not intelligence grades.
+      When speed has weight, timed models rank first.
       The cheapest and fastest providers may differ.</p>
+    <p>The price and speed plot covers all timed models. Each point compares the same
+      provider's time and blended price (25% input, 75% output). It shows the fastest
+      qualifying value route when available, otherwise the fastest eligible route.</p>
     <p>Pick a privacy floor — <strong>Open</strong>, <strong>Zero-retention&nbsp;(ZDR)</strong>, or a
       hardware <strong>Trusted Execution Environment&nbsp;(TEE)</strong> with end-to-end encryption — and the
       board only keeps models with an exact provider route that clears it. The TrustedRouter gateway
