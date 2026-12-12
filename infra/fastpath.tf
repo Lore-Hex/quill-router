@@ -430,9 +430,10 @@ locals {
   #     once a node runs it.
   #   - #3331: a refund the edge writes to the drain log carries its
   #     authorization's boot, in the refund's money, as Python's refunds do
-  #     since #3331. And the auditor no longer holds a pack for a winner
-  #     whose boot nothing states: it alerts as before, then writes the
-  #     record without one. On ffb606338 such a refund kept its pack's other
+  #     since #3331 (the load generator's settles and refunds carry it too).
+  #     And the auditor no longer holds a pack for a winner whose boot
+  #     nothing states: it writes the record without one, alerts, and marks
+  #     the pack done. On ffb606338 such a refund kept its pack's other
   #     records unwritten and its lease unretired for good.
   #   - #3401: the authorize request's speech_input_bytes is declared as
   #     Python's schema declares it. A request that carries it passes to
@@ -443,9 +444,11 @@ locals {
   #   - test vectors (the model publications and the price refreshes).
   # No policy member, flag, startup attribute or wire format changes. The
   # boot is one more member of a refund's money, which ffb606338's auditor
-  # ignores. So the switches stay as they are (soft caps shadow, strict keys
-  # and key windows enforce, hosted decide on), and the nodes may run either
-  # release while one is replaced.
+  # ignores: while a node still runs ffb606338, its auditor holds a pack
+  # for an unbound refund as before, and this release's auditor finishes
+  # that pack on its own sweep. So the switches stay as they are (soft caps
+  # shadow, strict keys and key windows enforce, hosted decide on), and the
+  # nodes may run either release while one is replaced.
   # Off switch: for the hedges alone, fastpath_settle_hedge = "0"
   # (docs/runbooks/fastpath-deploy.md, "The settle log's hedge"). For the
   # release, pin ffb606338 again, one node at a time. It reads every policy
