@@ -40,9 +40,11 @@ from trusted_router.synthetic.probes import (
 from trusted_router.synthetic.throughput import (
     THROUGHPUT_BATCH_LIMIT,
     THROUGHPUT_INTERVAL_SECONDS,
-    choose_throughput_target,
+    THROUGHPUT_SWEEP_LIMIT,
+    choose_throughput_targets,
     throughput_batch,
     throughput_candidates,
+    throughput_hot_candidates,
 )
 
 # Inside-a-single-cron-invocation cadence. Cloud Scheduler is minute-granularity
@@ -57,6 +59,8 @@ _DEFAULT_RUN_SPACING_SECONDS = 30.0
 # truthy, so we can watch real token spend for ~24h before ramping.
 _DEFAULT_ROTATION_PER_PASS = 4
 _DEFAULT_THROUGHPUT_ROUTE_LIMIT = 200
+_DEFAULT_THROUGHPUT_ROUTES_PER_RUN = 1
+_DEFAULT_THROUGHPUT_HOT_PER_RUN = 0
 _DEFAULT_THROUGHPUT_MAX_TOKENS = 512
 _DEFAULT_THROUGHPUT_MINIMUM_OUTPUT_TOKENS = 128
 _DEFAULT_THROUGHPUT_TIMEOUT_SECONDS = 90.0
@@ -309,12 +313,15 @@ async def _probe_and_rotation_pass(
     throughput_enabled: bool = False,
     throughput_region: str = "us-central1",
     throughput_route_limit: int = _DEFAULT_THROUGHPUT_ROUTE_LIMIT,
+    throughput_routes_per_run: int = _DEFAULT_THROUGHPUT_ROUTES_PER_RUN,
+    throughput_hot_per_run: int = _DEFAULT_THROUGHPUT_HOT_PER_RUN,
     throughput_max_tokens: int = _DEFAULT_THROUGHPUT_MAX_TOKENS,
     throughput_minimum_output_tokens: int = _DEFAULT_THROUGHPUT_MINIMUM_OUTPUT_TOKENS,
     throughput_timeout_seconds: float = _DEFAULT_THROUGHPUT_TIMEOUT_SECONDS,
     throughput_timeout_ceiling_seconds: float = _DEFAULT_THROUGHPUT_TIMEOUT_CEILING_SECONDS,
     throughput_interval_seconds: int = _DEFAULT_THROUGHPUT_INTERVAL_SECONDS,
     billing_concurrency: int = DEFAULT_SYNTHETIC_BILLING_CONCURRENCY,
+    throughput_errors: list[BaseException] | None = None,
 ) -> tuple[list[SyntheticProbeSample], list[ProviderBenchmarkSample]]:
     billing_semaphore = asyncio.Semaphore(max(1, billing_concurrency))
     probe_task = asyncio.create_task(
@@ -351,11 +358,14 @@ async def _probe_and_rotation_pass(
                     monitor_region=monitor_region,
                     api_key=api_key,
                     route_limit=throughput_route_limit,
+                    routes_per_run=throughput_routes_per_run,
+                    hot_per_run=throughput_hot_per_run,
                     max_tokens=throughput_max_tokens,
                     minimum_output_tokens=throughput_minimum_output_tokens,
                     timeout_seconds=throughput_timeout_seconds,
                     timeout_ceiling_seconds=throughput_timeout_ceiling_seconds,
                     interval_seconds=throughput_interval_seconds,
+                    errors=throughput_errors,
                 )
             )
         )
@@ -467,18 +477,24 @@ async def _throughput_pass(
     timeout_seconds: float,
     timeout_ceiling_seconds: float,
     interval_seconds: int,
-    batch_size: int = 1,
-    failures: list[Exception] | None = None,
+    routes_per_run: int = _DEFAULT_THROUGHPUT_ROUTES_PER_RUN,
+    hot_per_run: int = _DEFAULT_THROUGHPUT_HOT_PER_RUN,
+    errors: list[BaseException] | None = None,
 ) -> list[ProviderBenchmarkSample]:
-    if batch_size == 1:
-        picked = choose_throughput_target(
-            throughput_candidates(limit=route_limit), interval_seconds=interval_seconds,
+    if route_limit == THROUGHPUT_SWEEP_LIMIT and not hot_per_run:
+        picked = throughput_batch(
+            throughput_candidates(limit=None),
+            limit=route_limit,
+            batch_size=min(routes_per_run, THROUGHPUT_BATCH_LIMIT),
+            interval_seconds=interval_seconds,
         )
-        routes = [picked] if picked else []
     else:
-        routes = throughput_batch(
-            throughput_candidates(limit=None), limit=route_limit,
-            batch_size=batch_size, interval_seconds=interval_seconds,
+        picked = choose_throughput_targets(
+            throughput_candidates(limit=route_limit),
+            hot_candidates=throughput_hot_candidates() if hot_per_run else [],
+            routes_per_run=routes_per_run,
+            hot_per_run=hot_per_run,
+            interval_seconds=interval_seconds,
         )
     target = SyntheticTarget("throughput", settings.api_base_url, monitor_region)
 
@@ -505,18 +521,22 @@ async def _throughput_pass(
                 total_timeout_seconds=effective_timeout_seconds,
             )
 
-    results = await asyncio.gather(*(probe(*route) for route in routes), return_exceptions=True)
-    samples: list[ProviderBenchmarkSample] = []
-    for result in results:
+    results = await asyncio.gather(*(probe(*route) for route in picked), return_exceptions=True)
+    samples = []
+    failures: list[BaseException] = []
+    for route, result in zip(picked, results, strict=True):
         if isinstance(result, BaseException):
-            if failures is None or not isinstance(result, Exception):
-                raise result
-            # Normal provider errors already produce a sample. A worker error
-            # fails the job after the successful siblings have been ingested.
-            print(f"Throughput probe failed: {type(result).__name__}", file=sys.stderr)
+            # Normal provider failures already return a benchmark sample. An
+            # unexpected probe failure must not discard successful siblings.
+            print(f"Throughput probe failed for {route}: {type(result).__name__}", file=sys.stderr)
             failures.append(result)
         else:
             samples.append(result)
+    if errors is not None:
+        # The CLI defers failure until successful siblings have been ingested.
+        errors.extend(failures)
+    elif failures:
+        raise failures[0]
     return samples
 
 
@@ -756,6 +776,13 @@ async def run(*, expect_stage_d: bool = False) -> int:
             )
         ),
     )
+    throughput_routes_per_run = max(
+        1, int(os.environ.get("TR_SYNTHETIC_THROUGHPUT_ROUTES_PER_RUN", str(_DEFAULT_THROUGHPUT_ROUTES_PER_RUN)))
+    )
+    throughput_hot_per_run = min(
+        throughput_routes_per_run,
+        max(0, int(os.environ.get("TR_SYNTHETIC_THROUGHPUT_HOT_PER_RUN", str(_DEFAULT_THROUGHPUT_HOT_PER_RUN)))),
+    )
     throughput_max_tokens = max(
         2,
         int(
@@ -811,6 +838,7 @@ async def run(*, expect_stage_d: bool = False) -> int:
 
     all_samples: list[SyntheticProbeSample] = []
     benchmark_samples: list[ProviderBenchmarkSample] = []
+    throughput_errors: list[BaseException] = []
     if start_delay_seconds:
         await asyncio.sleep(start_delay_seconds)
     stream_probe_ok = True
@@ -882,7 +910,6 @@ async def run(*, expect_stage_d: bool = False) -> int:
         if remediator_url and observer_token and not throughput_only
         else None
     )
-    throughput_failures: list[Exception] = []
     if throughput_only:
         if not throughput_enabled:
             print(
@@ -908,15 +935,14 @@ async def run(*, expect_stage_d: bool = False) -> int:
                 monitor_region=monitor_region,
                 api_key=api_key,
                 route_limit=throughput_route_limit,
-                batch_size=min(THROUGHPUT_BATCH_LIMIT, max(1, int(
-                    os.environ.get("TR_SYNTHETIC_THROUGHPUT_ROUTES_PER_RUN", "1")
-                ))),
-                failures=throughput_failures,
+                routes_per_run=throughput_routes_per_run,
+                hot_per_run=throughput_hot_per_run,
                 max_tokens=throughput_max_tokens,
                 minimum_output_tokens=throughput_minimum_output_tokens,
                 timeout_seconds=throughput_timeout_seconds,
                 timeout_ceiling_seconds=throughput_timeout_ceiling_seconds,
                 interval_seconds=throughput_interval_seconds,
+                errors=throughput_errors,
             )
         )
     else:
@@ -939,12 +965,15 @@ async def run(*, expect_stage_d: bool = False) -> int:
                 throughput_enabled=throughput_enabled,
                 throughput_region=throughput_region,
                 throughput_route_limit=throughput_route_limit,
+                throughput_routes_per_run=throughput_routes_per_run,
+                throughput_hot_per_run=throughput_hot_per_run,
                 throughput_max_tokens=throughput_max_tokens,
                 throughput_minimum_output_tokens=throughput_minimum_output_tokens,
                 throughput_timeout_seconds=throughput_timeout_seconds,
                 throughput_timeout_ceiling_seconds=throughput_timeout_ceiling_seconds,
                 throughput_interval_seconds=throughput_interval_seconds,
                 billing_concurrency=billing_concurrency,
+                throughput_errors=throughput_errors,
             )
             all_samples.extend(pass_samples)
             benchmark_samples.extend(pass_benchmark_samples)
@@ -1005,7 +1034,7 @@ async def run(*, expect_stage_d: bool = False) -> int:
                 )
     if remediator_task is not None:
         ok = (await remediator_task) and ok
-    return 0 if ok and not throughput_failures else 1
+    return 0 if ok and not throughput_errors else 1
 
 
 def main(argv: list[str] | None = None) -> int:

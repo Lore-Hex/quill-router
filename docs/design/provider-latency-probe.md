@@ -38,16 +38,18 @@ to `POST /internal/synthetic/benchmark` — deliberately separate from the
 
 ### Sustained throughput probe
 `provider_throughput_probe()` measures output tokens per second over the whole
-request, including startup. The isolated US job runs up to four concurrent
-512-token probes every five minutes. At 800 routes a sweep takes 16 h 40 min.
+request, including startup. The isolated US job runs two concurrent text probes
+every five minutes. Each asks for a 750-word guide (roughly 1,000 tokens, not
+an exact token count), caps generation at 2,000 tokens, and requires at least
+768 output tokens with reported usage. At 800 routes a sweep takes 33 h 20 min.
 With a stable catalog each selected pair gets one turn, never a traffic bonus.
 Keep provider and comparison anchors, then exact routes in the reviewed seven-day
 non-synthetic usage evidence (presence, not volume), then one host per remaining
 model. Alias utility, newness, provider speed and price order alternatives.
 The last 160 slots rotate through the remaining inventory so low-volume routes
 below the evidence threshold are not permanently omitted. Task and image-output
-models are not candidates. The budget test prices every sweep at the most
-expensive eligible subset.
+models are not candidates. The budget test charges full token caps, both
+partial edge sweeps and the most expensive possible incomplete tail.
 
 The ordinary US/EU monitor jobs never run this long probe, so
 slow streams cannot delay health, billing, fallback, TLS, or attestation checks.
