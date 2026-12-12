@@ -583,12 +583,20 @@ An owner sends a settle log batch whose Publish call is unanswered after
 three more times, each within the publish deadline, so a call the server
 holds does not hold the lease's key for the whole 5 s (2026-11-16, #2671).
 It never hedges a batch past 64 KiB, and hedges stay within about a tenth
-of calls beyond a burst of ten. The owner's minute line counts it:
-`publish_calls` (batches sent), `publish_hedges`, `hedges_won` (batches a
-hedge acknowledged) and `hedges_withheld` (by size or budget). Hedges well
-past a tenth of `publish_calls`, or `hedges_withheld` climbing, mean the
-settle log is slow throughout, not a few held calls; hedge losers also show
-as `cancelled` in the topic's `send_request_count`.
+of calls beyond a burst of a hundred. The burst was ten until 2026-12-12:
+on 2026-12-11 one owner node's calls were held for seconds at a time while
+the other node's answered, every lease key with a batch under way wanted a
+hedge at once, the bank of ten ran dry, and the batches it could not hedge
+were held to the deadline and failed (nearly every publish failure that
+week came in a minute with a withheld hedge). The owner's minute line counts
+it: `publish_calls` (batches sent), `publish_hedges`, `hedges_won` (batches
+a hedge acknowledged), `hedges_withheld` (by size or budget) and
+`hedges_withheld_size` (of those, by size). Hedges well past a tenth of
+`publish_calls`, or `hedges_withheld` climbing past `hedges_withheld_size`
+minute after minute, mean the settle log is slow throughout, not a few held
+calls; hedges that win nothing (`hedges_won=0` with hedges sent) mean every
+call is failing, which no hedge answers. Hedge losers also show as
+`cancelled` in the topic's `send_request_count`.
 
 Turning it off, fastest first:
 

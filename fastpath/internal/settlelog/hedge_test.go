@@ -441,14 +441,14 @@ func TestALargeBatchIsNotHedged(t *testing.T) {
 		if got := c.seen(); len(got) != 3 {
 			t.Fatalf("a batch past the bound was hedged: %d calls in all, want 3", len(got))
 		}
-		if got := l.TakeCalls(); got != (Calls{Batches: 2, Hedges: 1, Won: 1, Withheld: 1}) {
+		if got := l.TakeCalls(); got != (Calls{Batches: 2, Hedges: 1, Won: 1, Withheld: 1, WithheldSize: 1}) {
 			t.Fatalf("the calls: %+v", got)
 		}
 	})
 }
 
 // TestHedgesAreBudgeted: with no hedge banked, a held batch is sent once and
-// the hedge withheld is counted; every batch's first call earns a tenth of a
+// the hedge withheld is counted, not as one withheld for its size; every batch's first call earns a tenth of a
 // hedge, and the tenth call since the budget ran dry earns the hedge the next
 // held batch takes.
 func TestHedgesAreBudgeted(t *testing.T) {
@@ -512,6 +512,35 @@ func TestTheBudgetBanksAtMostTheBurst(t *testing.T) {
 			t.Fatal("a hedge was withheld with ten tenths banked")
 		}
 	}
+}
+
+// TestAStallAcrossKeysIsHedged: a node's calls held together, one batch on
+// each of a hundred lease keys at once (2026-12-11: one owner node's
+// Publish calls held for seconds while the other node's answered), are each
+// hedged from a fresh log's bank, and every hedge answers. With a bank of
+// ten, the batches past the tenth were sent once and held to the deadline.
+func TestAStallAcrossKeysIsHedged(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &calls{}
+		c.answer = heldOnce(c)
+		l := openFake(t, c, hedging)
+		const keys = 100
+		pending := make([]*Pending, keys)
+		for i := range keys {
+			pending[i] = l.Publish(fmt.Sprintf("l%d", i), []byte(fmt.Sprintf("held-%d", i)), nil)
+		}
+		for i, p := range pending {
+			if err := wait(t, p); err != nil {
+				t.Fatalf("the batch on key %d: %v", i, err)
+			}
+		}
+		if got := len(c.seen()); got != 2*keys {
+			t.Fatalf("%d calls, want %d: each batch's held call and its hedge", got, 2*keys)
+		}
+		if got := l.TakeCalls(); got != (Calls{Batches: keys, Hedges: keys, Won: keys}) {
+			t.Fatalf("the calls: %+v", got)
+		}
+	})
 }
 
 func TestANegativeHedgeIsRefused(t *testing.T) {

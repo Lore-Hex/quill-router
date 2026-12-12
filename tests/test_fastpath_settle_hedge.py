@@ -85,5 +85,6 @@ def test_the_runbook_names_the_off_switch() -> None:
     section = deploy[deploy.index("## The settle log's hedge"):]
     section = section[:section.index("\n## ", 1)] if "\n## " in section[1:] else section
     for needed in ('fastpath_settle_hedge = "0"', "sudo google_metadata_script_runner startup",
-                   "-settle-hedge 0", "publish_calls", "hedges_withheld", "Taking a pinned release"):
+                   "-settle-hedge 0", "publish_calls", "hedges_withheld", "hedges_withheld_size",
+                   "Taking a pinned release"):
         assert needed in section, needed

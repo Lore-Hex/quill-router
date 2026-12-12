@@ -84,12 +84,25 @@ const maxHedges = 3
 //     one, so hedges stay within about a tenth of calls beyond a burst. A
 //     log starts with the burst banked.
 //
-// A hedge either bound withholds is counted (Calls.Withheld), and that
-// batch is sent no more copies.
+// The burst is what one stall on a node asks for at once: its calls are
+// held together, every lease key with a batch under way wants a hedge at
+// the same Hedge, and a batch the bank cannot hedge is held to its
+// deadline and fails. On 2026-12-11 one owner node's calls were held for
+// seconds at a time, over hours, while the other node's answered; its
+// busiest minute asked for about ten times the hedges a bank of ten holds,
+// the hedges it sent nearly all answered, and nearly every publish failure
+// of the week came in a minute when a hedge was withheld. A bank of ten ran
+// dry within a stall's first quarter second; a hundred covers it. A hundred copies of at
+// most 64 KiB each are at most 6.25 MiB, sent once; past the bank, the tenth
+// of calls holds as before.
+//
+// A hedge either bound withholds is counted (Calls.Withheld; one withheld
+// for its size also in Calls.WithheldSize), and that batch is sent no more
+// copies.
 const (
 	maxHedgeBytes = 64 << 10
 	hedgeShare    = 10
-	hedgeBurst    = 10
+	hedgeBurst    = 100
 )
 
 // Pub/Sub's limits on one Publish call: its messages, and its request's
@@ -171,9 +184,9 @@ type Log struct {
 // Calls are a Log's Publish calls over a period: the batches sent (each
 // batch's first call), the calls a batch was sent again in, the batches a
 // hedge's answer acknowledged, and the batches a hedge was withheld from by
-// its size or the budget.
+// its size or the budget, and of those, the ones withheld for their size.
 type Calls struct {
-	Batches, Hedges, Won, Withheld int64
+	Batches, Hedges, Won, Withheld, WithheldSize int64
 }
 
 // hedgeBudget is the Log's hedge budget, in tenths of a hedge, and its
@@ -207,10 +220,12 @@ func (b *hedgeBudget) take() bool {
 	return true
 }
 
-func (b *hedgeBudget) withheld() {
+// tooLarge counts a hedge withheld for its batch's size.
+func (b *hedgeBudget) tooLarge() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.c.Withheld++
+	b.c.WithheldSize++
 }
 
 func (b *hedgeBudget) won() {
@@ -454,7 +469,7 @@ func (l *Log) sendBatch(batch []*Pending) ([]string, error) {
 				continue
 			}
 			if size > maxHedgeBytes {
-				l.calls.withheld()
+				l.calls.tooLarge()
 				next = nil
 				continue
 			}
