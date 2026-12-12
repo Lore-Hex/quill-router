@@ -290,6 +290,7 @@ func TestWhatGoesToPythonSaysWhy(t *testing.T) {
 		{name: "video providers", call: func(c *shadowCall) { c.videoProviders = true },
 			reason: "a video resolution or allowed providers"},
 		{name: "speech usage", fields: map[string]any{"speech_input_characters": 10}, reason: "speech or transcription usage"},
+		{name: "speech bytes", fields: map[string]any{"speech_input_bytes": 12}, reason: "speech or transcription usage"},
 		{name: "a custom model", fields: map[string]any{"model": "TR-Custom-Model/abc"}, reason: "a custom or user-provided model"},
 		{name: "a user model in models", fields: map[string]any{"models": []string{" tr-user-model/x"}},
 			reason: "a custom or user-provided model"},

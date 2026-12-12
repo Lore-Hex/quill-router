@@ -8,9 +8,9 @@ from dataclasses import replace
 from trusted_router.catalog_data import Model, ModelEndpoint
 from trusted_router.image_generation import (
     ALIBABA_IMAGES,
+    GOOGLE_SQUARE_IMAGES,
     HY_IMAGE,
     HY_IMAGE_NATIVE,
-    NANO_BANANA_3,
     XAI_IMAGINE_2,
 )
 from trusted_router.provider_contracts import (
@@ -19,6 +19,7 @@ from trusted_router.provider_contracts import (
     DEEPINFRA_ADDITIONAL_AUDIO,
     DREX_DECISIONS,
     GCP_METERED_ASR_ROUTES,
+    GCP_NATIVE_SPEECH,
     MINIMAX_SPEECH_28,
     MISTRAL_TYPED_MODELS,
     OPENAI_IMAGE_26,
@@ -86,9 +87,14 @@ def _runtime_catalog_available(endpoint: ModelEndpoint, control_plane_region: st
         endpoint.provider != "deepinfra" or endpoint.usage_type != "Credits" or endpoint.upstream_id != endpoint.model_id
     ):
         return False
-    if endpoint.model_id == NANO_BANANA_3 and (
+    if endpoint.model_id in GCP_NATIVE_SPEECH and (
+        endpoint.usage_type != "Credits"
+        or (endpoint.provider, endpoint.upstream_id) != GCP_NATIVE_SPEECH[endpoint.model_id]
+    ):
+        return False
+    if endpoint.model_id in GOOGLE_SQUARE_IMAGES and (
         endpoint.provider != "google-ai-studio" or endpoint.usage_type != "Credits"
-        or endpoint.upstream_id != NANO_BANANA_3.removeprefix("google/")
+        or endpoint.upstream_id != endpoint.model_id.removeprefix("google/")
     ):
         return False
     if endpoint.model_id == HY_IMAGE and (
@@ -170,7 +176,8 @@ def apply_gateway_admission_holds(
             (endpoint.provider == "maple" or bedrock_runtime or google_decision or tinfoil_inkling or xai_image
              or mistral_typed or gcp_native or alibaba_image or deepinfra_audio
              or endpoint.model_id in DREX_DECISIONS or endpoint.model_id in SYSTEM_ONE_ROUTES
-             or endpoint.model_id in {HY_IMAGE, NANO_BANANA_3}
+             or endpoint.model_id == HY_IMAGE or endpoint.model_id in GOOGLE_SQUARE_IMAGES
+             or endpoint.model_id in GCP_NATIVE_SPEECH
              or endpoint.model_id in MINIMAX_SPEECH_28 or endpoint.model_id in OPENAI_IMAGE_26)
             and not _runtime_catalog_available(endpoint, region)
         )

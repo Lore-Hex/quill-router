@@ -271,6 +271,7 @@ var requestLogID = regexp.MustCompile(`^rlog_[0-9a-f]{32}$`)
 // declared is every field of schemas.GatewayAuthorizeRequest.
 var declared = map[string]field{
 	"speech_input_characters":   {kind: kindInt, optional: true, bounded: true, min: 1, max: 60_000},
+	"speech_input_bytes":        {kind: kindInt, optional: true, bounded: true, min: 1, max: 1024, strict: true},
 	"transcription_duration_ms": {kind: kindInt, optional: true, bounded: true, min: 1, max: 600_000, strict: true},
 	"video_resolution":          {kind: kindStr, optional: true},
 	"cache_affinity_key":        {kind: kindStr, optional: true, exclude: true, pattern: hex64},

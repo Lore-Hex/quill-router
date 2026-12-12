@@ -930,7 +930,7 @@ func requestOf(body []byte, call *shadowCall) (req routingsnapshot.Request, affi
 	if present("video_resolution") || call.videoProviders {
 		return req, false, "a video resolution or allowed providers"
 	}
-	if present("speech_input_characters") || present("transcription_duration_ms") {
+	if present("speech_input_characters") || present("speech_input_bytes") || present("transcription_duration_ms") {
 		return req, false, "speech or transcription usage"
 	}
 	idempotency, ok := jsonString(f["idempotency_key"])

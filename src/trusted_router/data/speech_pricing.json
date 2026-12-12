@@ -1,4 +1,11 @@
 {
+  "byte_price_unit": "microdollars_per_million_input_bytes",
+  "byte_prices": {
+    "fish-audio/drama-3": 50000000,
+    "fish-audio/s2-pro": 15000000,
+    "fish-audio/s2.1-pro": 15000000,
+    "fish-audio/s3-pro": 15000000
+  },
   "checked_on": "2026-12-12",
   "prices": {
     "canopylabs/orpheus-3b-0.1-ft": 7000000,
@@ -26,6 +33,18 @@
     "qwen/qwen3-tts": 10000
   },
   "token_prices": {
+    "google/gemini-2.5-flash-tts": {
+      "input": 500000,
+      "output": 10000000
+    },
+    "google/gemini-2.5-pro-tts": {
+      "input": 1000000,
+      "output": 20000000
+    },
+    "google/gemini-3.1-flash-tts-preview": {
+      "input": 1000000,
+      "output": 20000000
+    },
     "google/gemini-3.8-flash-lite-tts": {
       "input": 500000,
       "output": 6000000

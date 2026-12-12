@@ -297,24 +297,25 @@
     {
       "display_name": "Gemini 2.5 Flash Preview TTS",
       "title": "google/gemini-2.5-flash-preview-tts",
-      "model_type": "chat",
+      "model_type": "speech",
       "features": [],
       "input_modalities": [
         "text"
       ],
       "output_modalities": [
-        "text"
+        "speech"
       ],
       "endpoints": [
-        "chat/completions"
+        "audio/speech"
       ],
       "status": 1,
       "id": "google/gemini-2.5-flash-preview-tts",
       "upstream_id": "gemini-2.5-flash-preview-tts",
       "context_length": 8192,
       "max_output_tokens": 16384,
-      "routable": false,
-      "routable_reason": "awaiting-price"
+      "routable": true,
+      "input_token_price_per_m": 500000,
+      "output_token_price_per_m": 10000000
     },
     {
       "display_name": "Gemini 2.5 Pro",
@@ -355,24 +356,25 @@
     {
       "display_name": "Gemini 2.5 Pro Preview TTS",
       "title": "google/gemini-2.5-pro-preview-tts",
-      "model_type": "chat",
+      "model_type": "speech",
       "features": [],
       "input_modalities": [
         "text"
       ],
       "output_modalities": [
-        "text"
+        "speech"
       ],
       "endpoints": [
-        "chat/completions"
+        "audio/speech"
       ],
       "status": 1,
       "id": "google/gemini-2.5-pro-preview-tts",
       "upstream_id": "gemini-2.5-pro-preview-tts",
       "context_length": 8192,
       "max_output_tokens": 16384,
-      "routable": false,
-      "routable_reason": "awaiting-price"
+      "routable": true,
+      "input_token_price_per_m": 1000000,
+      "output_token_price_per_m": 20000000
     },
     {
       "display_name": "Gemini 3 Flash Preview",
@@ -401,23 +403,26 @@
       "display_name": "Nano Banana Pro",
       "title": "google/gemini-3-pro-image",
       "model_type": "chat",
-      "features": [],
+      "features": [
+        "image-generation"
+      ],
       "input_modalities": [
         "text"
       ],
       "output_modalities": [
-        "text"
+        "image"
       ],
       "endpoints": [
-        "chat/completions"
+        "images"
       ],
       "status": 1,
       "id": "google/gemini-3-pro-image",
       "upstream_id": "gemini-3-pro-image",
       "context_length": 131072,
       "max_output_tokens": 32768,
-      "routable": false,
-      "routable_reason": "awaiting-price"
+      "routable": true,
+      "input_token_price_per_m": 2000000,
+      "output_token_price_per_m": 120000000
     },
     {
       "display_name": "Nano Banana Pro",
@@ -518,45 +523,49 @@
       "display_name": "Nano Banana 2 Lite",
       "title": "google/gemini-3.1-flash-lite-image",
       "model_type": "chat",
-      "features": [],
+      "features": [
+        "image-generation"
+      ],
       "input_modalities": [
         "text"
       ],
       "output_modalities": [
-        "text"
+        "image"
       ],
       "endpoints": [
-        "chat/completions"
+        "images"
       ],
       "status": 1,
       "id": "google/gemini-3.1-flash-lite-image",
       "upstream_id": "gemini-3.1-flash-lite-image",
       "context_length": 65536,
       "max_output_tokens": 65536,
-      "routable": false,
-      "routable_reason": "awaiting-price"
+      "routable": true,
+      "input_token_price_per_m": 250000,
+      "output_token_price_per_m": 30000000
     },
     {
       "display_name": "Gemini 3.1 Flash TTS Preview",
       "title": "google/gemini-3.1-flash-tts-preview",
-      "model_type": "chat",
+      "model_type": "speech",
       "features": [],
       "input_modalities": [
         "text"
       ],
       "output_modalities": [
-        "text"
+        "speech"
       ],
       "endpoints": [
-        "chat/completions"
+        "audio/speech"
       ],
       "status": 1,
       "id": "google/gemini-3.1-flash-tts-preview",
       "upstream_id": "gemini-3.1-flash-tts-preview",
       "context_length": 8192,
       "max_output_tokens": 16384,
-      "routable": false,
-      "routable_reason": "awaiting-price"
+      "routable": true,
+      "input_token_price_per_m": 1000000,
+      "output_token_price_per_m": 20000000
     },
     {
       "display_name": "Gemini 3.1 Pro Preview",

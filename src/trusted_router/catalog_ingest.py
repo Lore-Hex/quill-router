@@ -36,7 +36,11 @@ from trusted_router.catalog_data import (
     maker_provider_slug,
 )
 from trusted_router.closed_weight_routes import closed_weight_route_disallowed
-from trusted_router.image_generation import NANO_BANANA_3, OPENAI_IMAGE_26, OPENAI_IMAGE_MODEL_IDS
+from trusted_router.image_generation import (
+    GOOGLE_SQUARE_IMAGES,
+    OPENAI_IMAGE_26,
+    OPENAI_IMAGE_MODEL_IDS,
+)
 from trusted_router.model_aliases import merge_openrouter_model_rows
 from trusted_router.pricing import (
     PriceTier,
@@ -1331,9 +1335,9 @@ def _supplemental_provider_models_and_endpoints(
             if raw_model.get("model_type") not in (None, "chat", "image", "embedding", "decision", "video"):
                 continue
             endpoint_types = {str(item) for item in (raw_model.get("endpoints") or [])}
-            if model_id == NANO_BANANA_3 or upstream_id == NANO_BANANA_3.removeprefix("google/"):
-                if not (model_id == NANO_BANANA_3 and provider_slug == "google-ai-studio"
-                        and upstream_id == NANO_BANANA_3.removeprefix("google/")
+            if model_id in GOOGLE_SQUARE_IMAGES or f"google/{upstream_id}" in GOOGLE_SQUARE_IMAGES:
+                if not (model_id in GOOGLE_SQUARE_IMAGES and provider_slug == "google-ai-studio"
+                        and upstream_id == model_id.removeprefix("google/")
                         and raw_model.get("model_type") == "chat" and endpoint_types == {"images"}):
                     continue
             if model_id in OPENAI_IMAGE_26 and not (
@@ -1606,7 +1610,7 @@ def _supplemental_provider_models_and_endpoints(
                     catalog_valid_until=catalog_valid_until,
                     output_token_price_per_m_by_resolution=resolution_prices,
                 )
-            if (provider.supports_byok and model_id not in {"google/gemini-decision-1", NANO_BANANA_3}
+            if (provider.supports_byok and model_id not in {"google/gemini-decision-1", *GOOGLE_SQUARE_IMAGES}
                     and not (provider_slug == "fireworks" and model_id in FIREWORKS_NATIVE_PROTOCOLS)
                     and model_id not in OPENAI_IMAGE_26 and not (drex or system_one)):
                 byok_id = f"{model_id}@{provider_slug}/byok"

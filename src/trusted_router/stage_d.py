@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 from trusted_router.catalog import cache_token_prices_microdollars
 from trusted_router.money import token_cost_microdollars
 from trusted_router.pricing import CACHE_WRITE_1H_MULTIPLIER
+from trusted_router.provider_contracts import GEMINI_PREVIEW_SPEECH
 
 if TYPE_CHECKING:
     from trusted_router.storage_models import GatewayAuthorization
@@ -30,6 +31,7 @@ TRANSCRIPTION_SNAPSHOT_ROUTES = frozenset({
     ("google-ai-studio", "google/gemini-3.5-transcribe"),
 })
 SPEECH_SNAPSHOT_MODELS = frozenset({
+    *GEMINI_PREVIEW_SPEECH,
     "google/gemini-3.8-flash-tts", "google/gemini-3.8-flash-lite-tts",
 })
 ESTIMATED_USAGE_SNAPSHOT_MODELS = frozenset({

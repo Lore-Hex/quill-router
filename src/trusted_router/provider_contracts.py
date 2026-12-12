@@ -333,6 +333,17 @@ DEEPINFRA_ADDITIONAL_AUDIO = frozenset({
 
 # Do not publish these batch-only adapters on older non-GCP gateways.
 MINIMAX_SPEECH_28 = frozenset({"minimax/speech-2.8-hd", "minimax/speech-2.8-turbo"})
+FISH_SPEECH = {f"fish-audio/{name}": name for name in ("s3-pro", "s2-pro", "s2.1-pro", "drama-3")}
+GEMINI_PREVIEW_SPEECH = {
+    "google/gemini-2.5-flash-tts": "gemini-2.5-flash-preview-tts",
+    "google/gemini-2.5-pro-tts": "gemini-2.5-pro-preview-tts",
+    "google/gemini-3.1-flash-tts-preview": "gemini-3.1-flash-tts-preview",
+}
+GCP_NATIVE_SPEECH = {
+    **{mid: ("fish-audio", native) for mid, native in FISH_SPEECH.items()},
+    **{mid: ("google-ai-studio", native) for mid, native in GEMINI_PREVIEW_SPEECH.items()},
+}
+GEMINI_1K_IMAGES = ("google/gemini-3.1-flash-lite-image", "google/gemini-3-pro-image")
 
 QCP_1066_ASR_ROUTES = frozenset({
     ("elevenlabs", "elevenlabs/scribe-v2"), ("elevenlabs", "elevenlabs/scribe-v2-medical"),
@@ -391,6 +402,10 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.
 OPENAI_IMAGE_26 = ("openai/gpt-image-2.6-flare", "openai/gpt-image-2.6-sunburst")
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
+    **{(provider, mid): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+       for mid, (provider, _) in GCP_NATIVE_SPEECH.items()},
+    **{("google-ai-studio", mid): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+       for mid in GEMINI_1K_IMAGES},
     **{("fireworks", mid): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for mid in FIREWORKS_NATIVE_PROTOCOLS},
     **{("deepinfra", mid): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})

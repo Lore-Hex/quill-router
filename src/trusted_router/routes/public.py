@@ -218,7 +218,6 @@ STATUS_SNAPSHOT_CACHE_SECONDS = 15
 ENCRYPTED_AI_MAX_AGE_SECONDS = 3_600
 LEGACY_MODEL_PAGE_REDIRECTS: dict[str, str] = {
     "deepseek/deepseek-chat-v3.1": "/models/deepseek/deepseek-v3.1",
-    "google/gemini-3-pro-image": "/models/google/gemini-3.1-flash-image-preview",
 }
 LEGACY_MODEL_SECTION_REDIRECTS: dict[tuple[str, str], str] = {
     # This one-route model answers its only pricing question on the overview.

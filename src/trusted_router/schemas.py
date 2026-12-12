@@ -421,6 +421,7 @@ class RequestBillingResponse(BaseModel):
 
 class GatewayAuthorizeRequest(_Lenient):
     speech_input_characters: int | None = Field(default=None, ge=1, le=60_000)
+    speech_input_bytes: int | None = Field(default=None, strict=True, ge=1, le=1024)
     transcription_duration_ms: int | None = Field(default=None, ge=1, le=600_000, strict=True)
     video_resolution: str | None = None
     # Enclave-derived opaque routing hints; never persist them with activity.

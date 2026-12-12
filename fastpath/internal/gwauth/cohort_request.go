@@ -78,7 +78,7 @@ func (r *Request) cohort(object pyjson.Object, h Headers, streams bool) Pass {
 	case present("service_tier"):
 		return passFor(ReasonServiceTier)
 	case r.additionalCost || r.inferenceReceipt || present("video_resolution") ||
-		present("speech_input_characters") || present("transcription_duration_ms"):
+		present("speech_input_characters") || present("speech_input_bytes") || present("transcription_duration_ms"):
 		return passFor(ReasonPricedExtra)
 	case present("custom_model_id") || present("custom_model_revision") ||
 		present("user_provided_model_id") || present("user_provided_model_revision"):

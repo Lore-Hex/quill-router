@@ -60,6 +60,13 @@ EXPECTED_GEMINI_VOICES = (
 @pytest.mark.parametrize("path", ["/v1/models", "/v1/models?output_modalities=speech"])
 def test_speech_catalog_voice_lists(client: TestClient, path: str) -> None:
     expected = {
+        "fish-audio/s2-pro": ["default"],
+        "fish-audio/s2.1-pro": ["default"],
+        "fish-audio/s3-pro": ["default"],
+        "fish-audio/drama-3": ["default"],
+        "google/gemini-2.5-flash-tts": EXPECTED_GEMINI_VOICES,
+        "google/gemini-2.5-pro-tts": EXPECTED_GEMINI_VOICES,
+        "google/gemini-3.1-flash-tts-preview": EXPECTED_GEMINI_VOICES,
         "minimax/speech-2.8-hd": ["English_expressive_narrator"],
         "minimax/speech-2.8-turbo": ["English_expressive_narrator"],
         "hexgrad/kokoro-82m": ["default"],
@@ -167,7 +174,8 @@ def test_speech_catalog(client: TestClient) -> None:
         assert not MODELS[mid].supports_chat
         assert rows[mid]["architecture"]["modality"] == "text->speech"
         assert rows[mid]["trustedrouter"]["speech"]["billing_unit"] == (
-            "tokens" if spec.token_billed else "request" if spec.provider == "tinfoil" else "input_characters"
+            "tokens" if spec.token_billed else "request" if spec.provider == "tinfoil"
+            else "input_bytes" if spec.provider == "fish-audio" else "input_characters"
         )
         assert ("prompt" in rows[mid]["pricing"]) == spec.token_billed
         assert rows[mid]["supported_voices"] == list(spec.voices)
@@ -199,19 +207,21 @@ def test_tinfoil_speech_admits_confidential_only_route(
 def test_speech_bills_exact_frozen_quote_once(
     client: TestClient, speech_key: str, model: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    result = authorize(client, speech_key, model=model)
+    byte_count = 150 if model.startswith("fish-audio/") else None
+    result = authorize(client, speech_key, model=model, speech_input_bytes=byte_count)
     assert result.status_code == 200, result.text
     auth = result.json()["data"]
-    quote = SPEECH_MODELS[model].quote(100)
+    quote = SPEECH_MODELS[model].quote(100, input_bytes=byte_count)
     assert auth["estimated_cost_microdollars"] == quote
     assert auth["additional_cost_reservation_microdollars"] == quote
     monkeypatch.setitem(
         SPEECH_MODELS,
         model,
         replace(SPEECH_MODELS[model], cost_microdollars_per_million_characters=99_000_000,
+                cost_microdollars_per_million_bytes=99_000_000 if byte_count else 0,
                 request_cost_microdollars=99_000 if SPEECH_MODELS[model].request_cost_microdollars else 0),
     )
-    replay = authorize(client, speech_key, model=model)
+    replay = authorize(client, speech_key, model=model, speech_input_bytes=byte_count)
     assert replay.status_code == 200, replay.text
     assert replay.json()["data"]["additional_cost_reservation_microdollars"] == quote
     assert replay.json()["data"]["idempotent_replay"]
@@ -447,7 +457,8 @@ def test_speech_public_prices_use_the_correct_billing_unit(client: TestClient) -
 
     for mid in [mid for mid, spec in LIVE_SPEECH_MODELS.items() if not spec.token_billed]:
         row = _model_view(MODELS[mid], test_mode=True)
-        unit = "/request" if SPEECH_MODELS[mid].request_cost_microdollars else "/M characters"
+        unit = ("/request" if SPEECH_MODELS[mid].request_cost_microdollars else
+                "/M UTF-8 bytes" if mid.startswith("fish-audio/") else "/M characters")
         assert str(row["prompt_price"]).endswith(unit)
         assert row["completion_price"] == "Included"
         detail = _model_detail_view(MODELS[mid], test_mode=True)
@@ -476,6 +487,8 @@ def test_speech_price_refresh_preserves_snapshot_on_failure(
 
     snapshot = tmp_path / "speech.json"
     before = json.dumps({
+        "byte_prices": {},
+        "byte_price_unit": "microdollars_per_million_input_bytes",
         "prices": {key: 16_000_000 for key in speech.SOURCES},
         "token_prices": {},
         "request_prices": {},
@@ -537,11 +550,11 @@ def test_gemini_speech_bills_reported_tokens_not_reserved_maximum(
         assert rejected.status_code == 400, rejected.text
     body = settlement(auth, actual_input_tokens=6, actual_output_tokens=52)
     endpoint = endpoints_for_model(model)[0]
+    # The frozen price contract rounds each metered component independently.
     expected = (
-        6 * endpoint.prompt_price_microdollars_per_million_tokens
-        + 52 * endpoint.completion_price_microdollars_per_million_tokens
-        + 500_000
-    ) // 1_000_000
+        (6 * endpoint.prompt_price_microdollars_per_million_tokens + 500_000) // 1_000_000
+        + (52 * endpoint.completion_price_microdollars_per_million_tokens + 500_000) // 1_000_000
+    )
     monkeypatch.setitem(
         catalog.MODEL_ENDPOINTS,
         endpoint.id,
@@ -576,6 +589,20 @@ def test_gemini_speech_admission_rejects_under_reserved_tokens(
         },
     ):
         assert authorize(client, speech_key, model=model, **changes).status_code == 400
+
+
+def test_fish_requires_byte_meter(client: TestClient, speech_key: str) -> None:
+    from datetime import UTC, datetime
+
+    mid = "fish-audio/s3-pro"
+    for count in (None, 99, 401, True, "150"):
+        assert authorize(client, speech_key, model=mid, speech_input_bytes=count).status_code in {400, 422}
+    assert authorize(client, speech_key, speech_input_bytes=100).status_code == 400
+    assert SPEECH_MODELS[mid].quote(4, input_bytes=len("caf\u00e9".encode())) == 80
+    assert SPEECH_MODELS[mid].non_token_pricing == {"input_byte": "0.000015825"}
+    promo = SPEECH_MODELS["fish-audio/drama-3"]
+    assert promo.byte_rate(datetime(2026, 12, 15, 7, 59, 59, tzinfo=UTC)) == 10_000_000
+    assert promo.byte_rate(datetime(2026, 12, 15, 8, tzinfo=UTC)) == 50_000_000
 
 
 def test_gemini_speech_price_schedule() -> None:

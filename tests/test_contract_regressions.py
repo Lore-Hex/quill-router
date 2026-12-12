@@ -75,6 +75,15 @@ def test_catalog_prices_use_uniform_markup_and_exact_openrouter_decimal(client: 
                     assert set(pricing) == ({"request"} if spec.request_cost_microdollars else {"input_audio_minute"})
             assert all(Decimal(value) > 0 for value in pricing.values())
             continue
+        if speech.get("billing_unit") == "input_bytes":
+            assert speech["input_encoding"] == "UTF-8"
+            assert set(pricing) == {"input_byte"}
+            assert Decimal(pricing["input_byte"]) * 1_000_000 == Decimal(
+                speech["input_byte_price_per_million"]
+            ) > 0
+            assert trusted["prompt_price_microdollars_per_million_tokens"] == 0
+            assert trusted["completion_price_microdollars_per_million_tokens"] == 0
+            continue
         if "input_character_price_per_million" in speech:
             assert "prompt" not in pricing and "completion" not in pricing
             assert Decimal(pricing["input_character"]) * 1_000_000 == Decimal(

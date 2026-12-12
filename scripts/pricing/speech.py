@@ -22,8 +22,9 @@ from bs4 import BeautifulSoup, Tag
 from scripts.pricing.base import safe_exception_summary
 from scripts.pricing.catalog_pages import collect_text_pages, lists_endpoint
 from trusted_router.pricing_approvals import approved_dated_price_transition
-from trusted_router.provider_contracts import DEEPINFRA_TTS_NATIVE
+from trusted_router.provider_contracts import DEEPINFRA_TTS_NATIVE, FISH_SPEECH
 from trusted_router.provider_lifecycle import MISTRAL_VOXTRAL_TTS_2603_RETIREMENT_AT
+from trusted_router.speech import DRAMA_PROMO_END, DRAMA_PROMO_RATE, FISH_PRICE_URL
 
 HELD_FOR_REVIEW_HEADING = "Held for price review (last published prices kept):"
 SOURCES = {
@@ -186,6 +187,34 @@ def parse_microsoft_prices(html: str) -> dict[str, int]:
     return prices
 
 
+def parse_fish_byte_prices(markdown: str, *, now: datetime) -> dict[str, int]:
+    text = markdown.replace("\\$", "$")
+    prices = {}
+    for mid, native in FISH_SPEECH.items():
+        rows = re.findall(
+            rf"(?m)^\| *`{re.escape(native)}`(?: \(recommended\))? *\| *\$([\d.]+) / M UTF-8 bytes *\| *$",
+            text,
+        )
+        if len(rows) != 1:
+            raise ValueError(f"Missing or ambiguous UTF-8 byte tariff for {mid}")
+        micro = Decimal(rows[0]) * 1_000_000
+        if micro <= 0 or micro != micro.to_integral_value():
+            raise ValueError(f"Invalid byte tariff for {mid}")
+        prices[mid] = int(micro)
+    if now < DRAMA_PROMO_END:
+        promo = ("Through December 14, 2026 (until December 15, 00:00 PT / 08:00 UTC), "
+                 "`drama-3` is billed at a launch promotion price of "
+                 f"${DRAMA_PROMO_RATE / 1_000_000:.2f} / M UTF-8 bytes, 80% off the list price above.")
+        if promo not in " ".join(text.split()) or prices["fish-audio/drama-3"] != DRAMA_PROMO_RATE * 5:
+            raise ValueError("Fish Audio launch terms changed; review byte tariff")
+    return prices
+
+
+_GEMINI_PREVIEW_SECTIONS = (
+    ("Gemini 2.5 Flash Preview TTS", "gemini-2.5-flash-tts"),
+    ("Gemini 2.5 Pro Preview TTS", "gemini-2.5-pro-tts"),
+    ("Gemini 3.1 Flash TTS Preview", "gemini-3.1-flash-tts-preview"),
+)
 _GEMINI_SPEECH_SECTIONS = (
     ("Gemini 3.8 Flash TTS", "gemini-3.8-flash-tts"),
     ("Gemini 3.8 Flash-Lite TTS", "gemini-3.8-flash-lite-tts"),
@@ -248,14 +277,17 @@ def _gemini_markdoc_standard_rows(source: str, name: str, model: str) -> tuple[s
     return " ".join(" ".join(row) for row in rows), rows
 
 
-def parse_gemini_token_prices(html: str, *, today: date | None = None) -> dict[str, dict[str, int]]:
+def parse_gemini_token_prices(
+    html: str, *, today: date | None = None, include_previews: bool = False,
+) -> dict[str, dict[str, int]]:
     """Read only Standard TTS tables, respecting Google's dated price schedule."""
     today = today or datetime.now(UTC).date()
     markdoc = re.search(r"<h2\b", html, re.IGNORECASE) is None and re.search(
         r"\{%\s*(?:tabs?|table)\b", html
     ) is not None
     prices: dict[str, dict[str, int]] = {}
-    for name, model in _GEMINI_SPEECH_SECTIONS:
+    sections = _GEMINI_SPEECH_SECTIONS + (_GEMINI_PREVIEW_SECTIONS if include_previews else ())
+    for name, model in sections:
         table_text, table_rows = (
             _gemini_markdoc_standard_rows(html, name, model)
             if markdoc
@@ -446,7 +478,7 @@ def _mistral_source(today: date) -> Updates:
 
 # Section of the snapshot each source refreshes, keyed by model id.
 Updates = dict[str, dict[str, Any]]
-_SECTIONS = ("prices", "token_prices", "request_prices")
+_SECTIONS = ("prices", "token_prices", "request_prices", "byte_prices")
 
 
 def _fetch_text(url: str) -> str:
@@ -471,7 +503,10 @@ def _sources(today: date) -> list[tuple[str, Callable[[], Updates]]]:
         ("minimax", lambda: {"prices": parse_minimax_prices(_fetch_text(MINIMAX_URL))}),
         ("microsoft", lambda: {"prices": parse_microsoft_prices(_fetch_text(MICROSOFT_URL))}),
         ("gemini", lambda: {
-            "token_prices": parse_gemini_token_prices(_fetch_text(GEMINI_URL), today=today),
+            "token_prices": parse_gemini_token_prices(_fetch_text(GEMINI_URL), today=today, include_previews=True),
+        }),
+        ("fish-audio", lambda: {
+            "byte_prices": parse_fish_byte_prices(_fetch_text(FISH_PRICE_URL + ".md"), now=datetime.now(UTC)),
         }),
         ("tinfoil", lambda: {
             "request_prices": parse_tinfoil_request_prices(_fetch_text(TINFOIL_URL)),
@@ -513,6 +548,8 @@ def _hold_reason(exc: Exception) -> str:
 def refresh() -> int:
     today = datetime.now(UTC).date()
     before = json.loads(SNAPSHOT.read_text())
+    if before.get("byte_price_unit") != "microdollars_per_million_input_bytes":
+        raise ValueError("Wrong speech byte price unit")
     if before.get("request_price_unit") != "microdollars_per_request":
         raise ValueError("Wrong speech request price unit")
     sources = _sources(today)
@@ -541,6 +578,7 @@ def refresh() -> int:
     snapshot = {
         "checked_on": today.isoformat(),
         "unit": "microdollars_per_million_input_characters",
+        "byte_price_unit": "microdollars_per_million_input_bytes",
         **after,
         "request_price_unit": "microdollars_per_request",
     }
