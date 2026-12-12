@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 
@@ -15,7 +16,7 @@ from trusted_router.provider_manifest_policy import (
     provider_manifest_row_pricing_deadlines,
 )
 
-OFFER = {
+OFFER: dict[str, Any] = {
     "model_name": "nace-ai/drex-max", "type": "decision", "max_tokens": 262144,
     "pricing": {"type": "tokens", "cents_per_input_token": 0.000012, "cents_per_output_token": 0,
                 "short": "$0.12 / 1M tokens", "discount": 0.5, "rate_per_input_token_cached": 1},
@@ -24,24 +25,33 @@ SEEN = datetime(2026, 12, 9, 3, tzinfo=UTC)
 
 
 @pytest.mark.parametrize("model", sorted(DREX_DECISIONS))
-def test_typed_prepaid_only(model):
+def test_typed_prepaid_only(model: str) -> None:
     row = drex_row({**OFFER, "model_name": model}, SEEN)
     assert row and decision_manifest_price_is_valid(row)
     assert (row["input_token_price_per_m"], row["output_token_price_per_m"]) == (120_000, 0)
     assert not decision_manifest_price_is_valid({**row, "upstream_id": "other"})
     assert not decision_manifest_price_is_valid({**row, "pricing_valid_until": None})
     assert row["pricing_valid_until"] == "2026-12-10T00:00:00+00:00"
-    assert MODELS[model].supports_decide and not MODELS[model].supports_chat
-    routes = [e for e in MODEL_ENDPOINTS.values() if e.model_id == model]
-    assert len(routes) == 1
-    e = routes[0]
-    assert (e.provider, e.upstream_id, e.usage_type) == ("deepinfra", model, "Credits")
-    assert (e.prompt_price_microdollars_per_million_tokens, e.completion_price_microdollars_per_million_tokens) == (126600, 0)
-    assert e.catalog_valid_until is not None
-    assert e.catalog_is_current(at=e.catalog_valid_until - timedelta(seconds=1))
-    assert not e.catalog_is_current(at=e.catalog_valid_until)
-    assert provider_model_available_from_gateway_region("deepinfra", model, "us-central1")
-    assert not provider_model_available_from_gateway_region("deepinfra", model, "eu-west-1")
+
+
+# DeepInfra deprecates both models on 2026-12-19 (provider_lifecycle), and the
+# refresh stops renewing an offer once DeepInfra marks it deprecated, so the
+# committed catalog may hold zero routes before the cutover. Whatever it holds
+# must still be exactly the reviewed prepaid decision route.
+@pytest.mark.parametrize("model", sorted(DREX_DECISIONS))
+def test_any_route_is_the_reviewed_decision_route(model: str) -> None:
+    routes = [e for e in MODEL_ENDPOINTS.values() if model in (e.model_id, e.upstream_id)]
+    assert len(routes) <= 1
+    assert (model in MODELS) == bool(routes)
+    for e in routes:
+        assert MODELS[model].supports_decide and not MODELS[model].supports_chat
+        assert (e.model_id, e.provider, e.upstream_id, e.usage_type) == (model, "deepinfra", model, "Credits")
+        assert (e.prompt_price_microdollars_per_million_tokens, e.completion_price_microdollars_per_million_tokens) == (126600, 0)
+        assert e.catalog_valid_until is not None
+        assert e.catalog_is_current(at=e.catalog_valid_until - timedelta(seconds=1))
+        assert not e.catalog_is_current(at=e.catalog_valid_until)
+        assert provider_model_available_from_gateway_region("deepinfra", model, "us-central1")
+        assert not provider_model_available_from_gateway_region("deepinfra", model, "eu-west-1")
 
 
 @pytest.mark.parametrize("change", [
@@ -49,11 +59,21 @@ def test_typed_prepaid_only(model):
     {"cents_per_output_token": 0.1}, {"cents_per_input_token": 0.000024}, {"short": "$0.24 / 1M tokens"},
     {"type": "image"}, {"table": []}, {"rate_per_input_token_cached": 0.5},
 ])
-def test_unreviewed_offer_cannot_renew(change):
+def test_unreviewed_offer_cannot_renew(change: dict[str, Any]) -> None:
     assert drex_row({**OFFER, "pricing": {**OFFER["pricing"], **change}}, SEEN) is None
 
 
-def test_expiry_scope(monkeypatch):
+# The 2026-12 deprecation arrived as `deprecated` on DeepInfra's public list;
+# a deprecated, redirected, private or reshaped offer must never renew.
+@pytest.mark.parametrize("change", [
+    {"deprecated": 1797661632}, {"replaced_by": "nace-ai/drex-max-v2"}, {"private": 1},
+    {"type": "text-generation"}, {"max_tokens": 131072}, {"model_name": "nace-ai/drex-max-v2"},
+])
+def test_unreviewed_model_cannot_renew(change: dict[str, Any]) -> None:
+    assert drex_row({**OFFER, **change}, SEEN) is None
+
+
+def test_expiry_scope(monkeypatch: pytest.MonkeyPatch) -> None:
     model = OFFER["model_name"]
     rows = [{"id": model}, {"id": "unrelated", "pricing_valid_until": "bad"}]
     assert provider_manifest_row_pricing_deadlines("deepinfra", {"models": rows}) == {model: EXPIRED_PROVIDER_MANIFEST}
