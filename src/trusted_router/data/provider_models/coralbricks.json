@@ -147,9 +147,9 @@
         "reasoning-effort"
       ],
       "routable": true,
-      "input_token_price_per_m": 600000,
-      "output_token_price_per_m": 1800000,
-      "cached_input_token_price_per_m": 18000
+      "input_token_price_per_m": 300000,
+      "output_token_price_per_m": 900000,
+      "cached_input_token_price_per_m": 9000
     },
     {
       "display_name": "deepseek-v4.1-flash-abliterated",
@@ -180,10 +180,69 @@
       "input_token_price_per_m": 290000,
       "output_token_price_per_m": 990000,
       "cached_input_token_price_per_m": 29000
+    },
+    {
+      "display_name": "amazon-ergo-1.0",
+      "title": "amazon-ergo-1.0",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "coralbricks/amazon-ergo-1.0",
+      "upstream_id": "amazon-ergo-1.0",
+      "context_length": 1048576,
+      "supported_features": [
+        "streaming",
+        "prompt_caching",
+        "tools",
+        "reasoning",
+        "reasoning-effort"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 800000,
+      "output_token_price_per_m": 2400000,
+      "cached_input_token_price_per_m": 24000
+    },
+    {
+      "display_name": "deepseek-v4.1-flash-abliterated-value",
+      "title": "deepseek-v4.1-flash-abliterated-value",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "coralbricks/deepseek-v4.1-flash-abliterated-value",
+      "upstream_id": "deepseek-v4.1-flash-abliterated-value",
+      "context_length": 1048576,
+      "supported_features": [
+        "streaming",
+        "prompt_caching",
+        "tools",
+        "reasoning",
+        "reasoning-effort"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 400000,
+      "cached_input_token_price_per_m": 13000
     }
   ],
   "source": "https://inference.coralbricks.ai/v1/models",
-  "generated_at": "2026-12-11T23:13:34Z",
+  "generated_at": "2026-12-12T04:20:00Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 6
+  "model_count": 8
 }

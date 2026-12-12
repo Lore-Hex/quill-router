@@ -181,10 +181,10 @@
   },
   "coralbricks": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 7,
     "name": "CoralBricks",
     "privacy": "TR-funded ZDR",
-    "route_count": 5,
+    "route_count": 7,
     "route_mode": "Prepaid",
     "slug": "coralbricks"
   },
