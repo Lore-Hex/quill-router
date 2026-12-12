@@ -524,7 +524,7 @@
       const scope = d.timing_scope === "client" ? "Client" : "Host";
       const price = formatDollars(d.usd_per_1k_decisions * 1_000_000);
       const displayLevel = displayLevelOf(d.estimated_level);
-      const tier = displayLevel ? `${DISPLAY_NAMES[displayLevel]} (estimated from base model)` : "No base-model tier";
+      const tier = displayLevel ? `Estimated intelligence: ${DISPLAY_NAMES[displayLevel]} (from base model)` : "Intelligence unknown";
       const detail = `${tier} · ${scope} median · ${d.decision_ms} ms · ${price} / 1K decisions`;
       const row = htmlElement("tr");
       const name = htmlElement("td");
@@ -900,7 +900,9 @@
   function renderTooltip(facts, clientX, clientY) {
     dom.tooltip.replaceChildren();
     dom.tooltip.appendChild(htmlElement("h3", "", facts.model.name));
-    dom.tooltip.appendChild(htmlElement("p", "", `${facts.model.id} · ${facts.displayTier}`));
+    const intelligence = facts.displayLevel && !facts.model.quality.score
+      ? "Estimated intelligence: " + DISPLAY_NAMES[facts.displayLevel] : facts.displayTier;
+    dom.tooltip.appendChild(htmlElement("p", "", `${facts.model.id} · ${intelligence}`));
     dom.tooltip.appendChild(htmlElement("p", "", `${facts.fastest.endpoint.usage_type} · ${tierShortLabel(facts.fastest.endpoint.privacy_tier)} · ${formatDollars(facts.blendedPrice)}/M blended`));
     dom.tooltip.appendChild(htmlElement("p", "", `${formatDollars(facts.cheapest.prompt_price_microdollars_per_million_tokens)}/M in · ${formatDollars(facts.cheapest.completion_price_microdollars_per_million_tokens)}/M out via ${facts.cheapest.provider_name}`));
     dom.tooltip.appendChild(htmlElement("p", "", speedText(facts)));

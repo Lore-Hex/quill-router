@@ -886,7 +886,8 @@ test("model picker keeps decisions separate from chat, privacy and tier claims",
   const rows = page.locator("#decisionRows");
   await expect(decision).toHaveCount(1);
   await expect(decision).toHaveAttribute("data-decision-tier", "estimated");
-  await expect(decision).toHaveAttribute("aria-label", /Professional \(estimated from base model\)/);
+  await expect(page.locator(".legend")).toContainText("Estimated intelligence");
+  await expect(decision).toHaveAttribute("aria-label", /Estimated intelligence: Professional \(from base model\)/);
   expect(await decision.evaluate((n) => n.transform.baseVal.getItem(0).matrix.f)).toBeCloseTo(460.25);
   await expect(rows).toContainText("Host timing");
   await expect(rows).toContainText("$0.25");
