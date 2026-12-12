@@ -26,6 +26,7 @@ from typing import Any
 from urllib.parse import urlencode
 
 import httpx
+from bs4 import BeautifulSoup
 
 from scripts.pricing.base import (
     PROVIDER_FETCH_TIMEOUT,
@@ -336,12 +337,21 @@ def _standard_table(source: str) -> str:
 
 
 def _square_image_price(source: str, model_id: str) -> ModelPrice:
+    # Google serves either raw Markdoc or a document with an escaped copy
+    # inside noscript. Never scan scripts or combine multiple price sources.
+    if re.search(r"<(?:!doctype\s+html|html|noscript)\b", source, re.I):
+        blocks = BeautifulSoup(source, "html.parser").select("noscript > pre")
+        if len(blocks) != 1:
+            raise ValueError("gemini: missing or ambiguous pricing document")
+        source = blocks[0].get_text()
     native = model_id.removeprefix("google/")
-    sections = [s for s in re.split(r"(?m)^## ", source)[1:]
-                if f'id="{native}"' in s.partition("\n")[0]]
+    anchor = re.compile(r'\{%\s*id="' + re.escape(native) + r'"\s*%\}\s*$')
+    sections = [s for s in re.split(r"(?m)^## ", source)[1:] if anchor.search(s.partition("\n")[0])]
     if model_id not in GEMINI_1K_IMAGES or len(sections) != 1:
         raise ValueError(f"gemini: missing or ambiguous image tariff: {model_id}")
     section = sections[0]
+    if section.count('{% tab title="Standard" %}') != 1:
+        raise ValueError(f"gemini: missing or ambiguous Standard image tab: {model_id}")
     table = _standard_table("## Pricing\n" + section)
     if ("Paid Tier, per 1M tokens in USD" not in table
             or not re.search(r"(?:1K|1024x1024px)[^.]{0,120}consume 1120\s+tokens\b", section)):
