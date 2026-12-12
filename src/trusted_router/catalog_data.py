@@ -4397,15 +4397,6 @@ _MODEL_ORIGIN_INDEPENDENT_SAO10K = ModelOrigin(
 )
 
 MODEL_ORIGINS: dict[str, ModelOrigin] = {
-    "fish-audio": ModelOrigin(
-        country=None,
-        lab_name="Fish Audio",
-        source_url="https://fish.audio/blog/fish-audio-52m-seed-funding/",
-        note=(
-            "Fish Audio identifies its research team but not a single development country. "
-            "Hanabi AI Inc.'s Delaware registration does not establish where the models were built."
-        ),
-    ),
     "krea": ModelOrigin(
         country=PROVIDER_JURISDICTION_US,
         lab_name="Krea",
@@ -4422,6 +4413,15 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
         country="CN", lab_name="Beijing Academy of Artificial Intelligence",
         source_url="https://huggingface.co/BAAI/bge-m3",
         note="Model developer, not the location of the serving endpoint.",
+    ),
+    "fish-audio": ModelOrigin(
+        country=None,
+        lab_name="Fish Audio",
+        source_url="https://fish.audio/blog/fish-audio-52m-seed-funding/",
+        note=(
+            "Fish Audio identifies its research team but not a single development country. "
+            "Hanabi AI Inc.'s Delaware registration does not establish where the models were built."
+        ),
     ),
     "intfloat": ModelOrigin(
         country=None, lab_name="E5 authors (intfloat)",
