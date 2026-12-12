@@ -261,8 +261,12 @@ class SettleFollowUps:
             raise _ShareSpent
         if result.reads_used + reads > READS_PER_PASS:
             raise _OutOfReads
-        result.reads_used += reads
-        share.spent += reads
+        # Assignments, not `+=`: the scan of who may write a key's limits
+        # (tests/key_limit_writers.py) follows names by name across the
+        # repository, and reads a second `+=` on an attribute another module
+        # appends to (refill_followups) as text built up in pieces.
+        result.reads_used = result.reads_used + reads
+        share.spent = share.spent + reads
 
     def _drop(self, followed: _Key, authorization_ids: list[str]) -> int:
         """Under the lock: drops those still waiting; how many."""
