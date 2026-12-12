@@ -12,10 +12,10 @@ record_event uv "$@"
 # The model-change check of a carried snapshot (scenario `model_changes`:
 # "passes", the default, "fails" or "timeout"): run in a checkout of the
 # carried commit, a child of main's head, with that checkout's own package.
-if [ "$#" -eq 4 ] && [ "$1 $2" = "run python" ] && [ "$4" = --check ] && \
-   [ "${3##*/tree/}" = scripts/update_model_changes.py ]; then
-  tree=${3%/scripts/update_model_changes.py}
-  if [ "${PYTHONPATH:-}" != "${tree}/src" ]; then
+if [ "$#" -eq 5 ] && [ "$1 $2" = "run python" ] && [ "$4" = --verify-carry ] && \
+   [ "${3##*/tree/}" = scripts/pricing/refresh_inputs.py ]; then
+  tree=${3%/scripts/pricing/refresh_inputs.py}
+  if [ "${PYTHONPATH:-}" != "${tree}/src:${tree}" ] || [ ! -s "$5" ]; then
     echo "model-change check without its checkout's package" >&2
     exit 1
   fi
