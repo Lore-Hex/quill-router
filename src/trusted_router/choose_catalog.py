@@ -53,6 +53,7 @@ from trusted_router.catalog import (
     model_to_openrouter_shape,
     offers_chat,
 )
+from trusted_router.decision_model_page import JEV_MODEL_ID, decision_model_hosts
 from trusted_router.homepage import public_catalog_claim
 from trusted_router.measured import measured_snapshot
 from trusted_router.seo_meta import provider_link_rel
@@ -127,6 +128,45 @@ _ROUTE_DESCRIPTIONS = {
 _PICKER_TIERS = (EFFICIENT_MODEL_ID, PROFESSIONAL_MODEL_ID, ADVANCED_MODEL_ID, FRONTIER_MODEL_ID)
 _TASK_OUTPUT_TOKENS = 1_000
 
+# Ordinal display guide only, independent of routing, eligibility and measured
+# benchmark results. Use exact IDs: a variant never inherits a class by prefix.
+_DISPLAY_CLASSES = {
+    # Upper-end coding and reasoning peers of the Advanced pool.
+    "anthropic/claude-sonnet-5.5": 3,
+    "openai/gpt-6.1-sol": 3,
+    "google/gemini-3.1-pro-preview": 3,
+    "moonshotai/kimi-k2.7-code": 3,
+    # General-purpose models, including the larger decision backbones.
+    "deepseek/deepseek-v4-pro": 2,
+    "deepseek/deepseek-v4.1-flash": 2,
+    "minimax/minimax-m3": 2,
+    "minimax/minimax-m4": 2,
+    "google/gemma-4-31b-it": 2,
+    "xiaomi/mimo-v2.6-pro": 2,
+    "z-ai/glm-5.3": 2,
+    "z-ai/glm-5.3-fast": 2,
+    "openai/gpt-oss-120b": 2,
+    "meta-llama/llama-3.3-70b-instruct": 2,
+    # Compact or speed-oriented workers, including Flash Lite and Mercury.
+    "cohere/command-r7b-12-2024": 1,
+    "deepseek/deepseek-v4-flash": 1,
+    "google/gemma-4-26b-a4b-it": 1,
+    "openai/gpt-oss-20b": 1,
+    "qwen/qwen4-35b-a3b": 1,
+    "thinkingmachines/inkling-2-small": 1,
+    "upstage/solar-mini-4-5": 1,
+    "google/gemini-3.1-flash-lite": 1,
+    "inception/mercury-3": 1,
+}
+
+
+def _decision_estimate(backing_id: str) -> int | None:
+    """Inherit only a display level; never publish a decision's host or backing ID."""
+    for level, tier in enumerate(_PICKER_TIERS, start=1):
+        if backing_id in TIER_MODEL_ORDERS[tier]:
+            return level
+    return _DISPLAY_CLASSES.get(backing_id)
+
 
 @cache
 def _load_route_evidence() -> tuple[datetime, list[dict[str, Any]]]:
@@ -159,6 +199,22 @@ def choose_catalog_payload(*, test_mode: bool = False) -> dict[str, Any]:
         prepaid_rates=_prepaid_task_rates(utcnow()),
     )
     payload["catalog_breadth_label"] = public_catalog_claim()
+    payload["display_classes"] = _DISPLAY_CLASSES
+    # A decision has one response and a per-task price. Never advertise it
+    # as a chat completion or expose an anonymous model's underlying host.
+    payload["decisions"] = [
+        {
+            "id": item.model_id,
+            "decision_ms": item.latency.ms,
+            "usd_per_1k_decisions": float(item.cost * 1000),
+            "timing_scope": "client" if item.model_id == JEV_MODEL_ID else "host",
+            "estimated_level": (
+                None if item.model_id == JEV_MODEL_ID else _decision_estimate(item.backing_model_id)
+            ),
+        }
+        for item in decision_model_hosts()
+        if item.latency and item.cost and item.live
+    ]
     return payload
 
 

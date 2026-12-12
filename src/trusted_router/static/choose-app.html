@@ -7,8 +7,8 @@
   <meta name="description" content="Compare TrustedRouter model tiers, live pricing, provider privacy, context, first-token latency, and full-answer time.">
   <meta name="robots" content="noindex,follow">
   <link rel="canonical" href="https://trustedrouter.com/choose">
-  <link rel="stylesheet" href="/static/choose-app.css?v=6">
-  <script src="/static/choose-app.js?v=12" defer></script>
+  <link rel="stylesheet" href="/static/choose-app.css?v=7">
+  <script src="/static/choose-app.js?v=13" defer></script>
 </head>
 <body>
   <div class="app-shell">
@@ -37,32 +37,35 @@
           <div class="section-heading">
             <div>
               <h2 id="chartTitle">Time to last token · 1K tokens</h2>
-              <p id="chartSummary" aria-live="polite"></p>
+              <p>Chat: <span id="chartSummary" aria-live="polite"></span></p>
               <a class="compare-link" id="compareLink" href="#routeComparison" hidden></a>
             </div>
             <div class="legend" aria-label="Provider route privacy legend">
               <span><i class="tier-dot tier-0"></i>Open</span>
               <span><i class="tier-dot tier-2"></i>ZDR</span>
               <span><i class="tier-dot tier-3"></i>Verified</span>
-              <span><i class="estimated-key"></i>Estimate</span>
-              <span><i class="value-key"></i>Value</span>
+              <span title="Intelligence inferred from the model family, not a benchmark result."><i class="estimated-key"></i>Estimated intelligence</span>
+              <span id="valueKey"><i class="value-key"></i>Fast &amp; low cost</span>
+              <span id="decisionKey" hidden><i class="decision-key"></i>Decision</span>
               <span><i class="preference-dot"></i>Your mix</span>
             </div>
+          </div>
+          <div class="speed-mix">
+            <label class="blend" for="weight">
+              <span id="startWeight">Start 40%</span>
+              <input id="weight" type="range" min="0" max="100" step="5" value="60" aria-label="Speed: full answer weight">
+              <span id="finishWeight">Finish 60%</span>
+            </label>
+            <label class="check"><input id="same" type="checkbox"> Same route only</label>
           </div>
           <svg class="triangle" id="triangle" viewBox="0 0 1000 940" role="application" tabindex="0" aria-describedby="triangleHelp" aria-label="Intelligence, low cost and speed"></svg>
           <p class="sr-only" id="triangleHelp">Use Arrow Up for intelligence, Arrow Left for low cost, Arrow Right for speed, or Arrow Down to rebalance.</p>
           <div class="tooltip" id="tooltip" role="tooltip"></div>
+          <div class="plot-caption">
+            <label class="check" id="decisionToggle" hidden><input id="includeDecisions" type="checkbox" checked> <span id="decisionCount"></span></label>
+            <span id="splitSummary"></span>
+          </div>
           <div class="timing-list" id="timingList" aria-label="Time comparison for top matches"></div>
-          <section id="routeComparison" class="route-comparison" aria-labelledby="routeTitle" tabindex="-1" hidden>
-            <h3 id="routeTitle">Models on the triangle</h3>
-            <p id="valueSummary"></p>
-            <div class="route-scroll">
-              <table aria-labelledby="routeTitle">
-                <thead><tr><th>Model and provider</th><th>Blended / M</th><th id="routeMetric">TTLT</th></tr></thead>
-                <tbody id="routeRows"></tbody>
-              </table>
-            </div>
-          </section>
         </section>
 
         <aside class="controls" aria-label="Model requirements">
@@ -105,6 +108,29 @@
             </div>
           </fieldset>
         </aside>
+      </div>
+
+      <div class="comparisons">
+        <section id="routeComparison" class="route-comparison" aria-labelledby="routeTitle" tabindex="-1" hidden>
+          <h3 id="routeTitle">Chat models</h3>
+          <p id="valueSummary"></p>
+          <div class="route-scroll">
+            <table aria-labelledby="routeTitle">
+              <thead><tr><th>Model and provider</th><th>USD / M</th><th id="routeMetric">TTLT</th></tr></thead>
+              <tbody id="routeRows"></tbody>
+            </table>
+          </div>
+        </section>
+        <section id="decisionComparison" class="route-comparison" aria-labelledby="decisionTitle" hidden>
+          <h3 id="decisionTitle">Decision models</h3>
+          <p>Estimated intelligence comes from the underlying model. It does not measure decision accuracy. <a href="/docs/decide" target="_top">Timing and pricing details</a></p>
+          <div class="route-scroll">
+            <table aria-labelledby="decisionTitle">
+              <thead><tr><th>Model</th><th>USD / 1K</th><th>Median</th></tr></thead>
+              <tbody id="decisionRows"></tbody>
+            </table>
+          </div>
+        </section>
       </div>
 
       <section class="results" aria-labelledby="resultsTitle">

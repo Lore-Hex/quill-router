@@ -4,32 +4,10 @@
   const SVG_NS = "http://www.w3.org/2000/svg";
   const CATALOG_URL = "/choose/catalog.json";
   const VALUE_PRICE_LIMIT = 300_000; // Microdollars per million, 25% input / 75% output.
-  // Display-only editorial guide, separate from catalog tiers and routing.
-  // Use exact IDs: variants and fine-tunes never inherit the base model's class.
-  const DISPLAY_CLASSES = new Map([
-    // Sonnet between Opus and Haiku; Sol follows the Sol line. The code
-    // frontier group includes Gemini Pro and Kimi Code (catalog_data.py).
-    ["anthropic/claude-sonnet-5.5", 3],
-    ["openai/gpt-6.1-sol", 3],
-    ["google/gemini-3.1-pro-preview", 3],
-    ["moonshotai/kimi-k2.7-code", 3],
-    // General-purpose peers of GLM 5.2 on Fusion Quality and Prometheus.
-    ["deepseek/deepseek-v4-pro", 2],
-    ["deepseek/deepseek-v4.1-flash", 2],
-    ["minimax/minimax-m3", 2],
-    ["minimax/minimax-m4", 2],
-    ["google/gemma-4-31b-it", 2],
-    ["xiaomi/mimo-v2.6-pro", 2],
-    ["z-ai/glm-5.3", 2],
-    // Compact, small-active-parameter and lightweight worker models.
-    ["cohere/command-r7b-12-2024", 1],
-    ["deepseek/deepseek-v4-flash", 1],
-    ["google/gemma-4-26b-a4b-it", 1],
-    ["openai/gpt-oss-20b", 1],
-    ["qwen/qwen4-35b-a3b", 1],
-    ["thinkingmachines/inkling-2-small", 1],
-    ["upstage/solar-mini-4-5", 1],
-  ]);
+  function displayLevelOf(level) {
+    return Number.isInteger(level) && level > 0 && level <= 4 ? level : 0;
+  }
+
   const DISPLAY_NAMES = ["Unranked", "Efficient", "Professional", "Advanced", "Frontier"];
   const VERTICES = {
     quality: { x: 500, y: 74 },
@@ -103,6 +81,8 @@
     quality: "simple",
     speed: "any",
     metric: "ttlt",
+    finishWeight: 0.6,
+    same: false,
     domain: null,
     selected: null,
     comparison: null,
@@ -189,7 +169,11 @@
       ].every((price) => Number.isInteger(price) && price >= 0);
     });
     if (!routes.length) throw new Error("The routing catalog is currently unavailable.");
-    return { ...payload, models, routes };
+    const decisions = Array.isArray(payload.decisions) ? payload.decisions.filter((item) =>
+      typeof item?.id === "string" && item.id && ["client", "host"].includes(item.timing_scope)
+      && Number.isFinite(item.decision_ms) && item.decision_ms > 0
+      && Number.isFinite(item.usd_per_1k_decisions) && item.usd_per_1k_decisions > 0) : [];
+    return { ...payload, models, routes, decisions };
   }
 
   function endpointsFor(model) {
@@ -223,6 +207,10 @@
     const first = routeTime(endpoint, "ttft");
     const full = routeTime(endpoint, "ttlt");
     const parts = [];
+    if (facts.fastest.first && facts.fastest.first !== endpoint) {
+      const start = facts.fastest.first;
+      return `~${(full / 1000).toFixed(1)} s TTLT (1K) via ${endpoint.provider_name} · ${routeTime(start, "ttft")} ms TTFT via ${start.provider_name}`;
+    }
     if (first) parts.push(`${first} ms TTFT`);
     if (full) parts.push(`~${(full / 1000).toFixed(1)} s TTLT (1K)`);
     if (state.metric === "ttlt") parts.reverse();
@@ -234,6 +222,8 @@
     let fastest = null;
     const endpoints = endpointsFor(model).filter((endpoint) => {
       const ms = routeTime(endpoint, state.metric);
+      if (state.same && state.finishWeight > 0 && state.finishWeight < 1
+          && (!ms || !routeTime(endpoint, "ttft"))) return false;
       if (limit !== null && (ms === null || ms > limit)) return false;
       if (ms !== null && (!fastest || ms < fastest.ms)) fastest = { endpoint, ms };
       return true;
@@ -275,14 +265,65 @@
     return scores;
   }
 
+  // Anchor each unit to its measured fastest decile, not the single fastest outlier.
+  function scale(samples) {
+    const values = samples.filter((v) => v > 0).sort((a, b) => a - b);
+    const reference = values[Math.floor(values.length / 10)];
+    return (value) => value === 0 ? 1 : Math.min(1, reference / value);
+  }
+
+  function fastestStart(facts) {
+    let start = facts.fastest.endpoint;
+    for (const endpoint of facts.endpoints) {
+      const ms = routeTime(endpoint, "ttft");
+      if (ms && ms < (routeTime(start, "ttft") ?? Infinity)) start = endpoint;
+    }
+    return start;
+  }
+
+  function speedScores(timed) {
+    const first = scale(timed.map((f) => routeTime(fastestStart(f), "ttft")));
+    const last = scale(timed.map((f) => routeTime(f.fastest.endpoint, "ttlt")));
+    // TTLT already includes startup. Blend dimensionless scores, never add the times.
+    return (finish, start) => {
+      const ms = routeTime(start, "ttft");
+      if (state.metric === "ttft") return first(ms);
+      const complete = last(routeTime(finish, "ttlt"));
+      if (!ms || state.finishWeight === 1) return complete;
+      return (1 - state.finishWeight) * first(ms) + state.finishWeight * complete;
+    };
+  }
+
+  function timedOffer(facts, score, valueOnly = false) {
+    const start = !state.same && state.metric === "ttlt" && state.finishWeight < 1 ? fastestStart(facts) : null;
+    const firstMs = start && routeTime(start, "ttft");
+    let best = null;
+    for (const endpoint of facts.endpoints) {
+      const ms = routeTime(endpoint, state.metric);
+      if (!ms) continue;
+      if (valueOnly && (endpoint.usage_type !== "Credits" || routePrice(endpoint) > VALUE_PRICE_LIMIT
+          || ms > speedLevels()[0].limit)) continue;
+      const first = firstMs && firstMs < (routeTime(endpoint, "ttft") ?? Infinity) ? start : endpoint;
+      const speed = score(endpoint, first);
+      if (!best || speed > best.speed || (speed === best.speed && (ms < best.ms
+          || (ms === best.ms && routePrice(endpoint) < routePrice(best.endpoint))))) {
+        best = { ms, endpoint, first, speed };
+      }
+    }
+    return best;
+  }
+
+  function balance(speed, cost) {
+    return (speed ** 2 - cost ** 2) / (speed ** 2 + cost ** 2);
+  }
+
   function scoreFacts(factsList) {
     const prices = lowerIsBetter(factsList.map((facts) => facts.blendedPrice));
-    const times = lowerIsBetter(factsList.filter((facts) => facts.fastest).map((facts) => facts.fastest.ms));
     return factsList.map((facts) => {
       // Unranked models can compete on price and speed, never on an invented grade.
       const qualityScore = facts.model.quality.score / 4;
       const costScore = prices.get(facts.blendedPrice);
-      const speedScore = facts.fastest ? times.get(facts.fastest.ms) : null;
+      const speedScore = facts.fastest?.speed ?? null;
       const matchScore = (
         qualityScore * state.preference.quality
         + costScore * state.preference.cost
@@ -335,21 +376,11 @@
 
   function drawScaffold() {
     dom.triangle.replaceChildren();
-    const defs = svgElement("defs");
-    const filter = svgElement("filter", { id: "pointGlow", x: "-80%", y: "-80%", width: "260%", height: "260%" });
-    filter.appendChild(svgElement("feGaussianBlur", { stdDeviation: 6, result: "blur" }));
-    const merge = svgElement("feMerge");
-    merge.appendChild(svgElement("feMergeNode", { in: "blur" }));
-    merge.appendChild(svgElement("feMergeNode", { in: "SourceGraphic" }));
-    filter.appendChild(merge);
-    defs.appendChild(filter);
-    dom.triangle.appendChild(defs);
-
     dom.triangle.appendChild(svgElement("polygon", {
       points: `${VERTICES.quality.x},${VERTICES.quality.y} ${VERTICES.cost.x},${VERTICES.cost.y} ${VERTICES.speed.x},${VERTICES.speed.y}`,
-      fill: "#0a111c",
-      stroke: "#344863",
-      "stroke-width": 2,
+      fill: "var(--surface)",
+      stroke: "var(--text)",
+      "stroke-width": 2.5,
     }));
     for (const amount of [0.2, 0.4, 0.6, 0.8]) {
       for (const axis of ["quality", "cost", "speed"]) {
@@ -358,17 +389,17 @@
         const end = barycentricPoint({ [axis]: amount, [other[0]]: 0, [other[1]]: 1 - amount });
         dom.triangle.appendChild(svgElement("line", {
           x1: start.x, y1: start.y, x2: end.x, y2: end.y,
-          stroke: "#1a2739", "stroke-width": 1,
+          stroke: "var(--border)", "stroke-width": 1,
         }));
       }
     }
     const labels = [
-      ["Intelligence", 500, 42, "#aa8cff", "middle"],
-      ["Low cost", 60, 880, "#36d39a", "start"],
-      ["Speed", 940, 880, "#f5b642", "end"],
+      ["Intelligence", 500, 42, "var(--quality)", "middle"],
+      ["Low cost", 60, 880, "var(--text)", "start"],
+      ["Speed", 940, 880, "var(--text)", "end"],
     ];
     for (const [label, x, y, fill, anchor] of labels) {
-      const text = svgElement("text", { x, y, fill, "text-anchor": anchor, "font-size": 22, "font-weight": 800 });
+      const text = svgElement("text", { x, y, fill, "text-anchor": anchor, "font-size": 28, "font-weight": 600 });
       text.textContent = label;
       if (anchor === "end") dom.speedAxis = text;
       dom.triangle.appendChild(text);
@@ -379,22 +410,36 @@
     dom.triangle.append(dom.linksLayer, dom.pointsLayer, dom.preferenceLayer);
   }
 
-  function chartPoint({ displayLevel, balance }, positions) {
+  function chartPoint({ displayLevel, balance }, positions, decision = false) {
     // Each tier owns a band. Stagger near-ties within that band instead
     // of drawing them on top of one another or moving them to the next tier.
-    const quality = displayLevel ? displayLevel * 0.185 + 0.09 : 0.08;
+    const quality = displayLevel ? displayLevel * 0.185 + 0.115 : 0.105;
     const center = VERTICES.quality.x;
     const base = VERTICES.cost.y;
     const height = base - VERTICES.quality.y;
     const half = VERTICES.speed.x - center;
     const x = center + (half * (1 - quality) - 19) * balance;
     const y = base - height * quality;
-    for (let shift = 0; shift < 2 * half; shift += 42) {
-      for (const dy of [0, -40, 40]) {
+    const dense = !displayLevel && state.comparison.routes.length > 50;
+    const gap = dense ? 19 : 40;
+    const lanes = dense ? [0, -19, 19, -38, 38, -57, 57] : [0, -40, 40];
+    // Keep the measured chat layout fixed when toggling decision estimates.
+    // Separate decision ties horizontally before trying an adjacent lane.
+    if (decision) {
+      for (let shift = 0; shift < 2 * half; shift += gap) {
+        for (const cx of [x - shift, x + shift]) {
+          if (Math.abs(cx - center) > half * (1 - quality) - 16) continue;
+          if (positions.every((p) => Math.hypot(p.x - cx, p.y - y) >= gap - 1)) return { x: cx, y };
+        }
+      }
+    }
+    for (let shift = 0; shift < 2 * half; shift += gap) {
+      for (const dy of lanes) {
+        if (!displayLevel && y + dy < 671) continue;
         const width = half * (y + dy - VERTICES.quality.y) / height - 16;
         for (const candidate of [x - shift, x + shift]) {
           const cx = Math.min(center + width, Math.max(center - width, candidate));
-          if (positions.every((p) => Math.hypot(p.x - cx, p.y - y - dy) >= 39)) {
+          if (positions.every((p) => Math.hypot(p.x - cx, p.y - y - dy) >= gap - 1)) {
             return { x: cx, y: y + dy };
           }
         }
@@ -416,6 +461,8 @@
         [x - 26 - w / 2, y], [x + 26 + w / 2, y],
         [x - w / 3, y - 26 - h / 2], [x + w / 3, y - 26 - h / 2],
         [x - w / 3, y + 26 + h / 2], [x + w / 3, y + 26 + h / 2],
+        [x - w / 2, y - 32 - h / 2], [x + w / 2, y - 32 - h / 2],
+        [x - w / 2, y + 32 + h / 2], [x + w / 2, y + 32 + h / 2],
       ].find(([cx, cy]) => cx - w / 2 >= 4 && cx + w / 2 <= 996 && cy + h / 2 < 848
         && occupied.every((p) => Math.abs(p.x - cx) >= (p.w + w) / 2 || Math.abs(p.y - cy) >= (p.h + h) / 2));
       if (!spot) {
@@ -428,20 +475,12 @@
     }
   }
 
-  // Compare a real offer, not the price of one provider and the time of another.
-  function comparisonRoute(facts, quickLimit) {
-    let best = facts.fastest;
-    let value = false;
-    for (const endpoint of facts.endpoints) {
-      if (endpoint.usage_type !== "Credits" || routePrice(endpoint) > VALUE_PRICE_LIMIT) continue;
-      const ms = routeTime(endpoint, state.metric);
-      if (ms === null || ms > quickLimit) continue;
-      if (!value || ms < best.ms || (ms === best.ms && routePrice(endpoint) < routePrice(best.endpoint))) {
-        best = { endpoint, ms };
-        value = true;
-      }
-    }
-    const estimate = !facts.model.quality.score && DISPLAY_CLASSES.get(facts.model.id);
+  // Only the route with the quoted price and qualifying time can earn a value marker.
+  function comparisonRoute(facts, score) {
+    const offer = timedOffer(facts, score, true);
+    const best = offer || facts.fastest;
+    const value = Boolean(offer);
+    const estimate = !facts.model.quality.score && displayLevelOf(state.catalog.display_classes?.[facts.model.id]);
     const displayLevel = estimate || facts.model.quality.score;
     const displayTier = estimate ? `${DISPLAY_NAMES[estimate]} (estimate)` : facts.model.quality.tier;
     return {
@@ -459,31 +498,101 @@
     if (value) pick.prepend(htmlElement("i", "value-key"));
     const { provider_name: provider, usage_type: usage } = fastest.endpoint;
     pick.appendChild(htmlElement("small", "", `${provider}${usage === "Credits" ? "" : " (" + usage + ")"} · ${displayTier}`));
+    if (state.metric === "ttlt" && state.finishWeight < 1) {
+      const first = routeTime(fastest.first, "ttft");
+      const via = fastest.first !== fastest.endpoint ? " via " + fastest.first.provider_name : "";
+      pick.appendChild(htmlElement("small", "", first ? first + " ms TTFT" + via : "TTLT only"));
+    }
     name.appendChild(pick);
     row.append(name, htmlElement("td", "", formatDollars(blendedPrice)), htmlElement("td", "", timeLabel(fastest.ms)));
     return { row, pick };
   }
 
-  function drawComparison(timed, metric) {
+  function decisionRows() {
+    const { limit } = speedLevel();
+    const eligible = state.privacy === 0 && qualityLevel().floor === 0 && state.metric === "ttlt"
+      ? state.catalog.decisions.filter((d) => !limit || d.decision_ms <= limit) : [];
+    dom.decisionToggle.hidden = !eligible.length;
+    dom.decisionCount.textContent = `${eligible.length} decision models`;
+    const decisions = dom.includeDecisions.checked ? eligible : [];
+    dom.decisionKey.hidden = dom.decisionComparison.hidden = !decisions.length;
+    dom.decisionRows.replaceChildren();
+    const time = scale(decisions.map((d) => d.decision_ms));
+    const cost = scale(decisions.map((d) => d.usd_per_1k_decisions));
+    return decisions.sort((a, b) => a.decision_ms - b.decision_ms).map((d) => {
+      const label = d.id.split("/").pop().replace(/-1\.0$/, "").toUpperCase();
+      const scope = d.timing_scope === "client" ? "Client" : "Host";
+      const price = formatDollars(d.usd_per_1k_decisions * 1_000_000);
+      const displayLevel = displayLevelOf(d.estimated_level);
+      const tier = displayLevel ? `Estimated intelligence: ${DISPLAY_NAMES[displayLevel]} (from base model)` : "Intelligence unknown";
+      const detail = `${tier} · ${scope} median · ${d.decision_ms} ms · ${price} / 1K decisions`;
+      const row = htmlElement("tr");
+      const name = htmlElement("td");
+      const pick = htmlElement("button", "", d.id);
+      pick.type = "button";
+      pick.appendChild(htmlElement("small", "", `${scope} timing · ${tier}`));
+      name.appendChild(pick);
+      row.append(name, htmlElement("td", "", price), htmlElement("td", "", d.decision_ms + " ms"));
+      dom.decisionRows.appendChild(row);
+      const item = { id: d.id, label, detail, displayLevel, balance: balance(time(d.decision_ms), cost(d.usd_per_1k_decisions)) };
+      pick.addEventListener("click", () => {
+        dom.triangle.focus({ preventScroll: true });
+        dom.triangle.scrollIntoView({ block: "center" });
+        const bounds = item.point.getBoundingClientRect();
+        decisionTooltip(item, bounds.left, bounds.top);
+      });
+      return item;
+    });
+  }
+
+  // A decision borrows only its base model's height. Price and speed are
+  // normalized among decisions, never against token prices or chat times.
+  function plotDecisions(positions) {
+    const decisions = state.comparison.decisions;
+    for (const item of decisions) {
+      const { x, y } = chartPoint(item, positions, true);
+      const group = svgElement("g", {
+        transform: `translate(${x},${y})`, "data-decision-id": item.id, role: "img",
+        "data-decision-tier": item.displayLevel ? "estimated" : "unknown",
+        "aria-label": item.id + ", " + item.detail,
+      });
+      item.point = svgElement("rect", { x: -20, y: -20, width: 40, height: 40, fill: "transparent" });
+      const marker = svgElement("rect", {
+        x: -11, y: -11, width: 22, height: 22, fill: "var(--yellow)", stroke: "var(--text)", "stroke-width": 2,
+      });
+      const caption = svgElement("text", { class: "model-caption", "aria-hidden": "true" });
+      caption.textContent = item.label;
+      group.append(item.point, marker, caption);
+      group.addEventListener("pointerdown", (event) => {
+        event.stopPropagation();
+        decisionTooltip(item, event.clientX, event.clientY);
+      });
+      dom.pointsLayer.appendChild(group);
+      positions.push({ x, y, caption, priority: 2 });
+    }
+  }
+
+  function decisionTooltip(item, x, y) {
+    dom.tooltip.replaceChildren(htmlElement("h3", "", item.id), htmlElement("p", "", item.detail));
+    positionTooltip(x, y);
+  }
+
+  function drawComparison(timed, metric, score) {
     // Exact offers and coordinates depend on filters, not the draggable weights.
-    const key = [state.metric, state.privacy, state.speed, state.quality].join("/");
+    const key = [state.metric, state.privacy, state.speed, state.quality, state.same, state.finishWeight, dom.includeDecisions.checked].join("/");
     if (state.comparison?.key === key) return state.comparison.routes;
     const quickLimit = speedLevels()[0].limit;
-    const routes = scoreFacts(timed.map((facts) => comparisonRoute(facts, quickLimit)))
-      .sort((a, b) => a.fastest.ms - b.fastest.ms || a.blendedPrice - b.blendedPrice || a.model.id.localeCompare(b.model.id));
-    // Spread relative price/speed tradeoffs within each band. Preserve ties
-    // and ordering, and keep a lone model's absolute left/right preference.
-    for (let level = 0; level < DISPLAY_NAMES.length; level++) {
-      const band = routes.filter((r) => r.displayLevel === level);
-      const costShare = ({ scores }) => scores.cost / (scores.cost + scores.speed);
-      const ranks = lowerIsBetter(band.map(costShare));
-      for (const route of band) {
-        const share = costShare(route);
-        route.balance = band.length === 1 ? 1 - 2 * share : 2 * ranks.get(share) - 1;
-      }
+    const routes = timed.map((facts) => comparisonRoute(facts, score))
+      .sort((a, b) => b.fastest.speed - a.fastest.speed || a.fastest.ms - b.fastest.ms || a.blendedPrice - b.blendedPrice || a.model.id.localeCompare(b.model.id));
+    const cost = scale(routes.map((r) => r.blendedPrice));
+    for (const route of routes) {
+      const { speed } = route.fastest;
+      route.balance = (balance(speed, cost(route.blendedPrice)) + 2 * speed - 1) / 2;
     }
     const byId = new Map(routes.map((facts) => [facts.model.id, facts]));
-    state.comparison = { key, routes, byId };
+    state.comparison = { key, routes, byId, decisions: decisionRows() };
+    const split = routes.filter((r) => r.fastest.first !== r.fastest.endpoint).length;
+    dom.splitSummary.textContent = split ? `${split} ${split === 1 ? "model uses" : "models use"} different start and finish routes` : "";
     if (!byId.has(state.selected)) state.selected = null;
     hideTooltip();
     dom.compareLink.hidden = dom.routeComparison.hidden = !routes.length;
@@ -493,9 +602,10 @@
     dom.compareLink.textContent = `List all ${count}`;
     dom.routeMetric.textContent = metric === "TTLT" ? "Est. TTLT · 1K" : "TTFT";
     const values = routes.filter((row) => row.value);
-    const price = (VALUE_PRICE_LIMIT / 1_000_000).toFixed(2);
+    const price = "$" + (VALUE_PRICE_LIMIT / 1_000_000).toFixed(2);
     const limit = metric === "TTLT" ? `${quickLimit / 1000} s` : `${quickLimit} ms`;
-    dom.valueSummary.textContent = `${values.length} value pick${values.length === 1 ? "" : "s"} · ≤ ${limit} ${metric} · ≤ $${price}/M blended`;
+    dom.valueKey.title = `Credit route: at most ${price}/M blended and ${limit} ${metric} on the same provider.`;
+    dom.valueSummary.textContent = `${values.length} fast & low cost · ≤ ${limit} ${metric} · ≤ ${price}/M blended`;
     for (const route of routes) {
       const { row, pick } = comparisonRow(route);
       pick.addEventListener("click", () => {
@@ -512,7 +622,7 @@
     return routes;
   }
 
-  function drawChart(ranked) {
+  function drawChart(ranked, score) {
     dom.linksLayer.replaceChildren();
     dom.pointsLayer.replaceChildren();
     dom.preferenceLayer.replaceChildren();
@@ -520,16 +630,16 @@
     const metric = full ? "TTLT" : "TTFT";
     dom.speedAxis.textContent = full ? "Speed" : "First token";
     dom.speedLabel.textContent = dom.speedAxis.textContent;
-    dom.triangle.setAttribute("aria-label", `Intelligence by model tier, low cost and speed by ${full ? "estimated time to last token for 1,000 tokens" : "median time to first token"}`);
+    dom.triangle.setAttribute("aria-label", `Intelligence by model tier, low cost and speed by ${full ? "weighted start and estimated finish for 1,000 tokens" : "median time to first token"}`);
     const timed = ranked.filter((facts) => facts.fastest);
-    const routes = drawComparison(timed, metric);
+    const routes = drawComparison(timed, metric, score);
     dom.chartTitle.textContent = full ? "Time to last token · 1K tokens" : "Time to first token";
     const counts = [`${routes.length} plotted`];
     const unknown = routes.filter((r) => !r.displayLevel).length;
-    if (unknown) {
-      counts.push(`${unknown} below line: no tier`);
+    if (unknown) counts.push(`${unknown} below line: no tier`);
+    if (unknown || state.comparison.decisions.some((d) => !d.displayLevel)) {
       dom.linksLayer.appendChild(svgElement("line", {
-        x1: 162, x2: 838, y1: 695, y2: 695, stroke: "#6e829e", "stroke-width": 2, "stroke-dasharray": "7 7",
+        x1: 185, x2: 815, y1: 654, y2: 654, stroke: "var(--muted)", "stroke-width": 2, "stroke-dasharray": "7 7",
       }));
     }
     counts.push(`${ranked.length - timed.length} without ${metric}`);
@@ -554,14 +664,14 @@
       const title = svgElement("title");
       title.textContent = detail;
       group.appendChild(title);
-      const radius = top ? 14 : 10;
-      facts.point = svgElement("circle", { r: 19, fill: "transparent" });
+      const radius = top ? 14 : !facts.displayLevel && routes.length > 50 ? 7 : 11;
+      facts.point = svgElement("circle", { r: radius === 7 ? 10 : 19, fill: "transparent" });
       group.appendChild(facts.point);
       if (top) {
-        group.appendChild(svgElement("circle", { r: radius + 8, fill: "none", stroke: "#f4c95d", "stroke-width": 2, opacity: 0.75 }));
+        group.appendChild(svgElement("circle", { r: radius + 8, fill: "none", stroke: "var(--text)", "stroke-width": 2, opacity: 0.75 }));
       }
       if (selected && !top) {
-        group.appendChild(svgElement("circle", { r: radius + 5, fill: "none", stroke: "#ffffff", "stroke-width": 1.5, opacity: 0.7 }));
+        group.appendChild(svgElement("circle", { r: radius + 5, fill: "none", stroke: "var(--quality)", "stroke-width": 1.5, opacity: 0.7 }));
       }
       const tier = facts.fastest.endpoint.privacy_tier;
       const color = facts.value ? "var(--value)" : tier >= 3 ? "var(--tee)" : tier >= 2 ? "var(--zdr)" : "var(--open)";
@@ -571,29 +681,29 @@
         ...(facts.value ? {
           x: -radius, y: -radius, width: radius * 2, height: radius * 2, transform: "rotate(45)",
         } : { r: radius }),
-        fill: outline ? "#0a111c" : color,
-        stroke: outline ? color : top ? "#f4c95d" : "#0a111c",
+        fill: outline ? "var(--surface)" : color,
+        stroke: outline ? color : "var(--text)",
         "stroke-width": outline ? 4 : top ? 3 : 1.5,
-        filter: top ? "url(#pointGlow)" : "",
       }));
       const caption = svgElement("text", { class: "model-caption", "aria-hidden": "true" });
       caption.textContent = facts.model.name.replace(/^[^:]+: /, "");
       group.appendChild(caption);
-      positions.push({ ...point, caption, priority: selected ? 4 : top ? 3 : facts.value ? 2 : facts.displayLevel ? 1 : 0 });
+      positions.push({ ...point, caption, priority: selected ? 5 : top ? 4 : facts.model.quality.score ? 3 : facts.value ? 2 : facts.displayLevel ? 1 : 0 });
       dom.pointsLayer.prepend(group);
       if (top) {
         dom.linksLayer.appendChild(svgElement("line", {
           x1: preferencePoint.x, y1: preferencePoint.y, x2: point.x, y2: point.y,
-          stroke: "#f4c95d", "stroke-width": 1.5, "stroke-dasharray": "5 6", opacity: 0.5,
+          stroke: "var(--text)", "stroke-width": 1.5, "stroke-dasharray": "5 6", opacity: 0.5,
         }));
       }
     }
+    plotDecisions(positions);
     labelPoints(positions.sort((a, b) => b.priority - a.priority), preferencePoint);
     const handle = svgElement("g", { transform: `translate(${preferencePoint.x},${preferencePoint.y})` });
-    handle.appendChild(svgElement("circle", { r: 22, fill: "#f4c95d", "fill-opacity": 0.12 }));
-    handle.appendChild(svgElement("circle", { r: 12, fill: "#070b12", stroke: "#f4c95d", "stroke-width": 3 }));
-    handle.appendChild(svgElement("circle", { r: 4, fill: "#f4c95d" }));
-    const label = svgElement("text", { x: 0, y: -27, fill: "#f4c95d", "text-anchor": "middle", "font-size": 13, "font-weight": 800 });
+    handle.appendChild(svgElement("circle", { r: 22, fill: "var(--text)", "fill-opacity": 0.12 }));
+    handle.appendChild(svgElement("circle", { r: 12, fill: "var(--yellow)", stroke: "var(--text)", "stroke-width": 3 }));
+    handle.appendChild(svgElement("circle", { r: 4, fill: "var(--text)" }));
+    const label = svgElement("text", { x: 0, y: -27, fill: "var(--text)", "text-anchor": "middle", "font-size": 13, "font-weight": 800 });
     label.textContent = "YOU";
     handle.appendChild(label);
     dom.preferenceLayer.appendChild(handle);
@@ -790,10 +900,16 @@
   function renderTooltip(facts, clientX, clientY) {
     dom.tooltip.replaceChildren();
     dom.tooltip.appendChild(htmlElement("h3", "", facts.model.name));
-    dom.tooltip.appendChild(htmlElement("p", "", `${facts.model.id} · ${facts.displayTier}`));
+    const intelligence = facts.displayLevel && !facts.model.quality.score
+      ? "Estimated intelligence: " + DISPLAY_NAMES[facts.displayLevel] : facts.displayTier;
+    dom.tooltip.appendChild(htmlElement("p", "", `${facts.model.id} · ${intelligence}`));
     dom.tooltip.appendChild(htmlElement("p", "", `${facts.fastest.endpoint.usage_type} · ${tierShortLabel(facts.fastest.endpoint.privacy_tier)} · ${formatDollars(facts.blendedPrice)}/M blended`));
     dom.tooltip.appendChild(htmlElement("p", "", `${formatDollars(facts.cheapest.prompt_price_microdollars_per_million_tokens)}/M in · ${formatDollars(facts.cheapest.completion_price_microdollars_per_million_tokens)}/M out via ${facts.cheapest.provider_name}`));
     dom.tooltip.appendChild(htmlElement("p", "", speedText(facts)));
+    positionTooltip(clientX, clientY);
+  }
+
+  function positionTooltip(clientX, clientY) {
     const host = dom.tooltip.offsetParent || dom.triangle.parentElement;
     const bounds = host.getBoundingClientRect();
     const width = 260;
@@ -817,14 +933,23 @@
   function render() {
     if (!state.catalog) return;
     const facts = evaluatedFacts().filter(passesRequirements);
+    const timed = facts.filter((f) => f.fastest);
+    const score = speedScores(timed);
+    for (const f of timed) {
+      f.fastest = timedOffer(f, score);
+      if (state.same) {
+        f.cheapest = f.fastest.endpoint;
+        f.blendedPrice = routePrice(f.cheapest);
+      }
+    }
     const byMatch = (left, right) => right.matchScore - left.matchScore;
     const ranked = state.preference.speed > 0
       ? [
-        ...scoreFacts(facts.filter((f) => f.fastest)).sort(byMatch),
+        ...scoreFacts(timed).sort(byMatch),
         ...scoreFacts(facts.filter((f) => !f.fastest)).sort(byMatch),
       ]
       : scoreFacts(facts).sort(byMatch);
-    drawChart(ranked);
+    drawChart(ranked, score);
     renderResults(ranked);
     renderPrivacyNote();
     dom.qualityWeight.textContent = String(Math.round(state.preference.quality * 100));
@@ -841,6 +966,7 @@
       button.setAttribute("aria-pressed", String(state[stateKey] === value.key));
       button.append(htmlElement("strong", "", value.label), htmlElement("small", "", value.detail));
       button.addEventListener("click", () => {
+        if (stateKey === "metric") setWeight(value.key === "ttft" ? 0 : Number(dom.weight.value) || 60);
         state[stateKey] = value.key;
         buildSegments(container, values, stateKey);
         if (stateKey === "metric") buildSegments(dom.speedSegments, speedLevels(), "speed");
@@ -959,6 +1085,12 @@
         return;
       }
       const modelNode = event.target.closest?.("[data-model-id]");
+      const decision = event.target.closest?.("[data-decision-id]");
+      if (decision) {
+        const item = state.comparison.decisions.find((d) => d.id === decision.dataset.decisionId);
+        decisionTooltip(item, event.clientX, event.clientY);
+        return;
+      }
       if (!modelNode || !state.catalog) {
         hideTooltip();
         return;
@@ -1036,12 +1168,22 @@
       "triangle", "tooltip", "privacy", "privacyNote", "problem", "examples", "guess", "rationale",
       "chartTitle", "chartSummary", "speedLabel", "timingList",
       "compareLink", "routeRows", "routeMetric",
-      "routeComparison", "valueSummary",
+      "routeComparison", "valueKey", "valueSummary", "weight", "startWeight", "finishWeight", "same", "splitSummary",
+      "decisionKey", "decisionCount", "decisionToggle", "includeDecisions", "decisionRows", "decisionComparison",
       "qualitySegments", "metricSegments", "speedSegments", "qualityWeight", "costWeight", "speedWeight", "loadState",
       "loadText", "resultsTitle", "modelResults", "routeRecommendation", "liveCount",
       "providerCount", "evaluatedCount",
     ]) dom[id] = byId(id);
     dom.retryCatalog = byId("retry-catalog");
+  }
+
+  function setWeight(percent) {
+    state.finishWeight = percent / 100;
+    state.metric = percent === 0 ? "ttft" : "ttlt";
+    dom.weight.value = percent;
+    dom.startWeight.textContent = "Start " + (100 - percent) + "%";
+    dom.finishWeight.textContent = "Finish " + percent + "%";
+    dom.weight.setAttribute("aria-valuetext", dom.startWeight.textContent + ", " + dom.finishWeight.textContent);
   }
 
   function boot() {
@@ -1054,6 +1196,21 @@
     buildSegments(dom.qualitySegments, QUALITY_LEVELS, "quality");
     buildSegments(dom.metricSegments, METRICS, "metric");
     buildSegments(dom.speedSegments, speedLevels(), "speed");
+    setWeight(60);
+    dom.weight.addEventListener("input", () => {
+      const previous = state.metric;
+      setWeight(Number(dom.weight.value));
+      if (previous !== state.metric) {
+        buildSegments(dom.metricSegments, METRICS, "metric");
+        buildSegments(dom.speedSegments, speedLevels(), "speed");
+      }
+      render();
+    });
+    dom.same.addEventListener("change", () => {
+      state.same = dom.same.checked;
+      render();
+    });
+    dom.includeDecisions.addEventListener("change", render);
     dom.privacy.addEventListener("change", () => {
       state.privacy = Number(dom.privacy.value);
       state.selected = null;
