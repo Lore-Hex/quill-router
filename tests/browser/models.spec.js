@@ -142,12 +142,12 @@ for (const width of [1440, 390, 320]) {
 
 for (const width of [1440, 390]) {
   test(`type filters and media prices at ${width}px`, async ({ page }) => {
-    // Twelve full loads of the 900-model page.
+    // Reload the full catalog after each filter change.
     test.slow();
     await page.setViewportSize({width, height: 900});
     await page.goto('/models?makes=image');
     const cards = page.locator('[data-model-card]:visible');
-    for (const kind of ['image', 'video', 'speech', 'embeddings', 'text']) {
+    for (const kind of ['image', 'video', 'speech', 'embeddings', 'decision', 'text']) {
       // Phones scroll the tab row sideways; every type stays a tab.
       await page.locator(`[data-model-kind-tab="${kind}"]`).click();
       await expect(page).toHaveURL(new RegExp(`makes=${kind}`));

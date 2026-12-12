@@ -52,7 +52,7 @@
   const pageSize = Number.parseInt(explorer.dataset.pageSize || "24", 10);
   const params = new URLSearchParams(window.location.search);
   const kinds = new Set(kindTabs.map((tab) => tab.dataset.modelKindTab));
-  const kindNouns = { all: "", text: "text ", image: "image ", video: "video ", speech: "speech ", transcription: "transcription ", embeddings: "embedding ", other: "other " };
+  const kindNouns = { all: "", text: "text ", decision: "decision ", image: "image ", video: "video ", speech: "speech ", transcription: "transcription ", embeddings: "embedding ", other: "other " };
   const ascending = new Set(["price", "output", "name", "featured"]);
   const privacyRank = { open: 0, zdr: 1, confidential: 2, trusted: 3 };
   // The page renders these server-side; they keep working as filters but have no control.

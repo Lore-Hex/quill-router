@@ -57,12 +57,30 @@ def test_decide_docs_publish_the_contract(client: TestClient) -> None:
     assert response.status_code == 200
     text = response.text
     assert "/decide" in text and "POST /v1/evaluate" in text
+    assert 'href="/models?makes=decision"' in text
     for field in ('"state"', '"questions"', '"answers"', '"probabilities"', '"inputTokens"'):
         assert field in text, field
     for question_type in ("boolean", "choice", "score"):
         assert f'<span class="card-label">{question_type}</span>' in text
     assert "trustedrouter/trev-1.0" in text
     assert "typesafe-ai/jev" in text
+
+
+def test_decide_docs_separate_dedicated_models_from_the_measured_table(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clef = "cloudflare/clef-2"
+    drop_routes(monkeypatch, clef)
+    drop_routes(monkeypatch, JEV)
+    serve_on_fixture_route(
+        monkeypatch, clef, "cloudflare-workers-ai", author="cloudflare",
+        model=replace(MODELS[JEV], id=clef, provider="cloudflare-workers-ai"),
+    )
+    soup = BeautifulSoup(client.get("/docs/decide").text, "html.parser")
+    links = soup.select('details li a[href^="/models/"]')
+    assert any(link.get("href") == f"/models/{clef}" and link.get_text() == clef for link in links)
+    assert not any(link.get_text() == JEV for link in links)
+    assert clef not in {cell.get_text() for cell in soup.select("table td span.mono")}
 
 
 def test_decide_docs_list_exactly_the_models_the_catalog_advertises(client: TestClient) -> None:

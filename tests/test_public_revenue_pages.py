@@ -586,7 +586,7 @@ def test_public_models_page_is_a_ranked_searchable_price_explorer(
     assert "data-model-search" in body
     assert "data-model-sort" in body
     assert "Cached input is shown only" in body
-    for kind in ("text", "image", "video", "speech", "embeddings"):
+    for kind in ("text", "decision", "image", "video", "speech", "embeddings"):
         assert f'data-model-kind-tab="{kind}"' in body
     assert 'aria-label="Model catalog"' in body
     assert "/static/models.js" in body
