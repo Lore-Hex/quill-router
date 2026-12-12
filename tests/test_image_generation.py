@@ -207,6 +207,27 @@ def test_image_endpoint_catalog_reports_resolution_prices(
     ]
 
 
+@pytest.mark.parametrize("mid,rate", [
+    ("google/gemini-3-pro-image", 126_600_000),
+    ("google/gemini-3.1-flash-lite-image", 31_650_000),
+])
+def test_square_image_budget_is_enforced_before_a_hold(client, user_headers, mid, rate):
+    key = client.post("/v1/keys", headers=user_headers, json={"name": "square"}).json()["data"]["hash"]
+    for tokens in (1119, 1121, 16384, 1120):
+        response = client.post("/v1/internal/gateway/authorize", json={
+            "model": mid, "route_type": "images", "region": "us-central1", "api_key_hash": key,
+            "estimated_input_tokens": 0, "max_output_tokens": tokens,
+            "idempotency_key": f"square-{tokens}", "request_fingerprint": "a" * 64,
+            "provider": {"only": ["google-ai-studio"], "allow_fallbacks": False},
+        })
+        if tokens != 1120:
+            assert response.status_code == 400
+            assert "1120" in response.text
+        else:
+            assert response.status_code == 200, response.text
+            assert response.json()["data"]["estimated_cost_microdollars"] == 1120 * rate // 1_000_000
+
+
 def test_gateway_authorizes_and_settles_only_image_models(
     client: TestClient,
     user_headers: dict[str, str],

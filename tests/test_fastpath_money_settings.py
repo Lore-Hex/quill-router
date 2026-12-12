@@ -268,21 +268,27 @@ def test_the_runbook_names_the_designs_values_in_order() -> None:
     assert "never an attribute removed" in " ".join(section.split())
 
 
-def _highest_credit_output_rate() -> tuple[int, str]:
-    """The highest output rate, microdollars per million tokens, a credit
-    request can be billed at in the runtime catalog: every model's endpoints
+def _largest_credit_output_hold() -> tuple[int, int, str]:
+    """The largest hold (rate x tokens before division), rate and endpoint
+    in the runtime catalog: every model's endpoints
     as routing serves them (endpoints_for_model: current entries, retirements
     applied, announced prices in effect), credit endpoints only, the headline
     and every price tier. The catalog's prices are customer prices, the
     standard markup applied at ingest."""
-    best = (0, "")
+    best = (0, 0, "")
     for model_id in sorted({endpoint.model_id for endpoint in catalog.MODEL_ENDPOINTS.values()}):
         for endpoint in catalog.endpoints_for_model(model_id):
             if endpoint.usage_type != "Credits":
                 continue
             rates = [endpoint.completion_price_microdollars_per_million_tokens]
             rates += [tier.completion_price_microdollars_per_million_tokens for tier in endpoint.price_tiers or ()]
-            best = max(best, (max(rates), endpoint.id))
+            # Independent of the implementation: authorization rejects a budget
+            # other than 1,120 for these two single-image endpoints. Check their
+            # full holds against the same floor, including all future price tiers.
+            tokens = 1120 if model_id in {
+                "google/gemini-3-pro-image", "google/gemini-3.1-flash-lite-image",
+            } else HOLD_OUTPUT_TOKENS
+            best = max(best, (tokens * max(rates), max(rates), endpoint.id))
     return best
 
 
@@ -293,8 +299,8 @@ def _hold_passes_the_floor(rate: int) -> bool:
 
 
 def test_the_largest_ordinary_hold_fits_under_the_floor() -> None:
-    """A hold of 16,384 output tokens at the highest customer output rate on
-    any credit endpoint, the largest ordinary hold's output, fits under the
+    """The largest ordinary output hold, capped at 16,384 tokens or the
+    lower enforced fixed image budget, fits under the
     $2 floor once: about $1.30 on 2026-11-20. A price that passes the floor
     fails here, so a rise is reviewed, not absorbed.
 
@@ -311,11 +317,11 @@ def test_the_largest_ordinary_hold_fits_under_the_floor() -> None:
     leases, and no floor covers a hold's prompt, which only the context
     window bounds (widening design (b))."""
     assert HOLD_OUTPUT_TOKENS == authorize_candidates.HOLD_OUTPUT_TOKENS
-    rate, endpoint = _highest_credit_output_rate()
+    hold, rate, endpoint = _largest_credit_output_hold()
     assert rate > 0 and endpoint
-    assert not _hold_passes_the_floor(rate), (
-        f"{endpoint} bills {rate} microdollars per million output tokens: {HOLD_OUTPUT_TOKENS} of them cost "
-        f"{HOLD_OUTPUT_TOKENS * rate // 1_000_000} microdollars, past the floor {FLOOR}"
+    assert hold <= FLOOR * 1_000_000, (
+        f"{endpoint} bills {rate} microdollars per million output tokens: {hold // rate} of them cost "
+        f"{hold // 1_000_000} microdollars, past the floor {FLOOR}"
     )
     # The edge, exactly, at the multiple of one: the highest rate whose hold
     # fits, and a microdollar per million tokens more, whose hold does not.
@@ -328,8 +334,8 @@ def test_the_floor_check_counts_a_current_credit_endpoint_and_nothing_retired(mo
     the check, while it is current and on credits; the same price on a
     retired model (openai/o1-pro, retired 2026-10-23) or on a BYOK endpoint
     is not counted, and the highest rate stays what it was."""
-    baseline = _highest_credit_output_rate()
-    rate, endpoint_id = baseline
+    baseline = _largest_credit_output_hold()
+    _, rate, endpoint_id = baseline
     base = catalog.MODEL_ENDPOINTS[endpoint_id]
     priced = 633_000_000
     assert _hold_passes_the_floor(priced)
@@ -351,13 +357,20 @@ def test_the_floor_check_counts_a_current_credit_endpoint_and_nothing_retired(mo
                        upstream_id="floor-test-byok", usage_type="BYOK")
     monkeypatch.setitem(catalog.MODEL_ENDPOINTS, retired.id, retired)
     monkeypatch.setitem(catalog.MODEL_ENDPOINTS, byok.id, byok)
-    assert _highest_credit_output_rate() == baseline
+    assert _largest_credit_output_hold() == baseline
     current = endpoint_of(id="floor-test-current", model_id="floor-test/current", provider="openai",
                           upstream_id="floor-test-current", usage_type="Credits")
     monkeypatch.setitem(catalog.MODEL_ENDPOINTS, current.id, current)
-    assert _highest_credit_output_rate() == (priced, current.id)
-    assert _hold_passes_the_floor(_highest_credit_output_rate()[0])
+    assert _largest_credit_output_hold() == (HOLD_OUTPUT_TOKENS * priced, priced, current.id)
+    assert _largest_credit_output_hold()[0] > FLOOR * 1_000_000
     assert rate < priced
+    priced = 2_000_000_000
+    image = endpoint_of(id="floor-test-square", model_id="google/gemini-3-pro-image",
+                        provider="google-ai-studio", upstream_id="gemini-3-pro-image", usage_type="Credits")
+    monkeypatch.delitem(catalog.MODEL_ENDPOINTS, current.id)
+    monkeypatch.setitem(catalog.MODEL_ENDPOINTS, image.id, image)
+    assert _largest_credit_output_hold() == (1120 * priced, priced, image.id)
+    assert _largest_credit_output_hold()[0] > FLOOR * 1_000_000
 
 
 def test_the_runbook_lowers_the_tier_with_todays_values() -> None:

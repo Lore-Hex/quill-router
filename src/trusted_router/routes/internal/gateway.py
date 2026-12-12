@@ -1725,6 +1725,17 @@ def _authorize_gateway_sync_impl(
     service_tier = candidate_outcome.service_tier
     model, endpoint = candidate_outcome.model, candidate_outcome.endpoint
     output_tokens = body.output_estimate
+    # These exact routes produce one 1K square, never an ordinary chat hold.
+    # Check the resolved endpoints as well as the public ID to cover aliases.
+    if (
+        body.model in _provider_contracts.GEMINI_1K_IMAGES
+        or endpoint.model_id in _provider_contracts.GEMINI_1K_IMAGES
+        or (is_image_request and any(
+            ep.model_id in _provider_contracts.GEMINI_1K_IMAGES for _, ep in endpoint_candidates
+        ))
+    ):
+        if not is_image_request or output_tokens != 1120:
+            raise api_error(400, "Single 1K image requires exactly 1120 output tokens", ErrorType.BAD_REQUEST)
     # Two figures (authorize_candidates.hold_output_tokens): the estimate is
     # the spend ceiling, the reservation is the credit hold. Every adjustment
     # below applies to both; they part only in the output tokens priced.

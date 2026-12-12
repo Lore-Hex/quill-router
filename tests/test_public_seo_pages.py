@@ -2068,14 +2068,18 @@ def test_latest_model_api_landing_links_current_catalog_routes(client: TestClien
 def test_retired_model_pages_redirect_to_current_catalog_entries(client: TestClient) -> None:
     redirects = {
         "/models/deepseek/deepseek-chat-v3.1/performance": ("/models/deepseek/deepseek-v3.1"),
-        "/models/google/gemini-3-pro-image/performance": (
-            "/models/google/gemini-3.1-flash-image-preview"
-        ),
     }
     for path, target in redirects.items():
         response = client.get(path, follow_redirects=False)
         assert response.status_code == 301, path
         assert response.headers["location"] == target
+
+
+def test_gemini_pro_image_has_its_own_page(client: TestClient) -> None:
+    path = "/models/google/gemini-3-pro-image"
+    response = client.get(path, follow_redirects=False)
+    assert response.status_code == 200
+    assert f'https://trustedrouter.com{path}"' in response.text
 
 
 @pytest.mark.usefixtures("isolated_comparison_catalog")
