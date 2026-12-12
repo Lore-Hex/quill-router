@@ -250,6 +250,7 @@ from trusted_router.storage_models import (
     UserModelPayout,
     _is_expired,
     document_pause_causes,
+    owner_workspace_record,
     shard_pause_causes,
 )
 from trusted_router.storage_models import decode_auth_record as _auth_record
@@ -1293,6 +1294,9 @@ class SpannerStore(OperationalAnalyticsReads):
         if workspace is None or workspace.deleted:
             return None
         return workspace
+
+    def get_workspace_for_owner_check(self, workspace_id: str) -> Workspace | None:
+        return owner_workspace_record(self._read_entity("workspace", workspace_id, Workspace))
 
     def update_workspace(
         self,

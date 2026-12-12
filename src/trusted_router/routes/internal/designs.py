@@ -48,12 +48,15 @@ class _Receipt(_Input):
     usage: _Counts | None = None
 
 
-def _key(body: _Key) -> ApiKey:
+def _key(body: _Key, *, existing_job: bool = False) -> ApiKey:
     key = STORE.get_key_by_lookup_hash(body.api_key_lookup_hash)
     if key is None or key.lookup_hash != body.api_key_lookup_hash or key.disabled or is_api_key_expired(key.expires_at):
         raise api_error(401, "Invalid API key", ErrorType.INVALID_API_KEY)
     _assert_gateway_key_scope(key)
-    workspace = STORE.get_workspace(key.workspace_id)
+    workspace = (
+        STORE.get_workspace_for_owner_check(key.workspace_id)
+        if existing_job else STORE.get_workspace(key.workspace_id)
+    )
     if workspace is None or workspace.id != key.workspace_id or batch_marked(workspace):
         raise api_error(403, "Workspace is unavailable", ErrorType.FORBIDDEN)
     return key
@@ -93,7 +96,7 @@ def register(router: APIRouter) -> None:
     @router.post("/internal/gateway/designs/{job_id}/lookup")
     def lookup(job_id: str, request: Request, body: _Key, settings: SettingsDep) -> dict[str, Any]:
         require_internal_gateway(request, settings)
-        key = _key(body)
+        key = _key(body, existing_job=True)
         job = STORE.design_purchases().owned(job_id, key.workspace_id, key.hash)
         if not job:
             raise api_error(404, "Design not found", ErrorType.NOT_FOUND)

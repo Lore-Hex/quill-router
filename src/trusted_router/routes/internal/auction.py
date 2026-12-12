@@ -163,7 +163,7 @@ def _lookup_buyer_key(lookup_hash: str) -> ApiKey:
 
 def _ordinary_buyer(lookup_hash: str) -> ApiKey:
     key = _lookup_buyer_key(lookup_hash)
-    workspace = STORE.get_workspace(key.workspace_id)
+    workspace = STORE.get_workspace_for_owner_check(key.workspace_id)
     if workspace is None or workspace.id != key.workspace_id or batch_marked(workspace):
         raise api_error(404, "Invalid API key", ErrorType.INVALID_API_KEY)
     return key

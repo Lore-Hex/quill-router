@@ -303,6 +303,15 @@ class TrustOverride:
     set_at: dt.datetime
 
 
+def owner_workspace_record(workspace: Workspace | None) -> Workspace | None:
+    """Keep both live and retired records. Callers check the exact ID and restrictions."""
+    if workspace is None or type(workspace.deleted) is not bool:
+        return None
+    if type(workspace.id) is not str or not workspace.id:
+        return None
+    return workspace
+
+
 def workspace_billing_paused(workspace: object | None) -> bool:
     """Derive the compatibility scalar from the composable cause set."""
 

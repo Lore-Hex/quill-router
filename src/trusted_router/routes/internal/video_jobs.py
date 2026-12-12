@@ -131,7 +131,7 @@ def _lookup(
     api_key = STORE.get_key_by_lookup_hash(body.api_key_lookup_hash)
     if api_key is None or api_key.lookup_hash != body.api_key_lookup_hash or api_key.disabled or batch_only(api_key):
         raise api_error(401, "Invalid API key", ErrorType.UNAUTHORIZED)
-    workspace = STORE.get_workspace(api_key.workspace_id)
+    workspace = STORE.get_workspace_for_owner_check(api_key.workspace_id)
     if workspace is None or workspace.id != api_key.workspace_id or batch_marked(workspace):
         raise api_error(401, "Invalid API key", ErrorType.UNAUTHORIZED)
     job = STORE.get_video_job_for_key(job_id, api_key.hash)

@@ -2668,7 +2668,7 @@ def _gateway_key_info_sync(
     if api_key is None or api_key.disabled or is_api_key_expired(api_key.expires_at):
         raise api_error(401, "Invalid API key", ErrorType.INVALID_API_KEY)
     _assert_gateway_key_scope(api_key)
-    workspace = STORE.get_workspace(api_key.workspace_id)
+    workspace = STORE.get_workspace_for_owner_check(api_key.workspace_id)
     if workspace is None or workspace.id != api_key.workspace_id or batch_marked(workspace):
         raise api_error(403, "Workspace is unavailable", ErrorType.FORBIDDEN)
     from trusted_router.routes.keys import self_key_shape

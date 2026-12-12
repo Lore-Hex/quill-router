@@ -29,11 +29,14 @@ from trusted_router.routes import mcp, oauth_keys
 from trusted_router.routes.internal import auction, designs, federation, gateway, video_jobs
 from trusted_router.scopes import BATCH_RESTRICTION, BATCH_SCOPE, validate_api_key_scopes
 from trusted_router.services.speculation_shadow import ShadowMiss
+from trusted_router.storage import InMemoryStore
 from trusted_router.storage_codec import json_body
+from trusted_router.storage_errors import StoreUnavailable
 from trusted_router.storage_gcp import SpannerStore
 from trusted_router.storage_gcp_speculation_shadow import SpannerSpeculationShadow
 from trusted_router.storage_key_patch import apply_key_patch
 from trusted_router.storage_models import ApiKey, ApiKeyAuthContext, Workspace, decode_auth_record
+from trusted_router.storage_postgres import PostgresStore
 
 _MARKER = replace(_ORDINARY, batch_restriction=BATCH_RESTRICTION)
 _MIXED = replace(_ORDINARY, scopes=["inference", BATCH_SCOPE])
@@ -67,7 +70,8 @@ class TestRestrictions(unittest.TestCase):
         self.store.api_key_auth_context.return_value = self.context
         self.store.get_key_by_lookup_hash.return_value = key
         self.store.get_key_by_hash.return_value = key
-        self.store.get_workspace.return_value = workspace
+        self.store.get_workspace.return_value = None if workspace.deleted else workspace
+        self.store.get_workspace_for_owner_check.return_value = workspace
 
     def denied(self, code: int, fn: Any, *args: Any, **kwargs: Any) -> None:
         with self.assertRaises(HTTPException) as error:
@@ -88,6 +92,159 @@ class TestRestrictions(unittest.TestCase):
             self.assertEqual(designs._key(self.body), key)
             self.assertEqual(gateway._gateway_validate_sync(self.request, self.body, self.settings)
                              ["data"]["workspace_id"], _WS[1])
+
+    def test_owner_record(self) -> None:
+        backend = Mock()
+        backend._lock = nullcontext()
+        retired = replace(_WORKSPACE, deleted=True)
+        for value in (
+            _WORKSPACE, retired, replace(_MARKED, deleted=True), None,
+            replace(retired, deleted=1), replace(retired, id=""), replace(retired, id=1),
+        ):
+            valid = value if value is not None and type(value.deleted) is bool and value.id == _WS[1] else None
+            backend.workspaces = {_WS[1]: value}
+            backend._read_entity.return_value = value
+            for store in (InMemoryStore, SpannerStore, PostgresStore):
+                with self.subTest(store=store.__name__):
+                    backend._read_entity.reset_mock()
+                    self.assertIs(store.get_workspace_for_owner_check(backend, _WS[1]), valid)
+                    if store is InMemoryStore:
+                        backend._read_entity.assert_not_called()
+                    else:
+                        backend._read_entity.assert_called_once_with(*_WS, Workspace)
+                    if value is retired:
+                        self.assertIsNone(store.get_workspace(backend, _WS[1]))
+
+    def test_retired_orders(self) -> None:
+        from trusted_router.token_auction.gateway_desk import OrderNotFound
+
+        router = APIRouter()
+        auction.register(router)
+        body = SimpleNamespace(api_key_lookup_hash=_OWNER, order_id="existing")
+        desk = Mock()
+        retired = replace(_WORKSPACE, deleted=True)
+        with patch.object(auction, "_auction_desk", return_value=desk):
+            for path, operation in (("cancel", desk.cancel_order), ("status", desk.order_status)):
+                endpoint = next(route.endpoint for route in router.routes if route.path.endswith("/orders/" + path))
+                order = operation.return_value
+                order.order_id = body.order_id
+                order.state.quantity, order.state.done, order.state.granted = 5, 2, 1
+                for key in (
+                    _ORDINARY, replace(_ORDINARY, disabled=True), replace(_ORDINARY, scopes=["balance:read"]),
+                    replace(_ORDINARY, expires_at="2000-01-01T00:00:00Z"),
+                ):
+                    self.set_identity(key, retired)
+                    operation.reset_mock()
+                    self.assertEqual(endpoint(body, self.settings)["data"]["order_id"], body.order_id)
+                    operation.assert_called_once_with(order_id=body.order_id, owner=_WS[1])
+                self.set_identity(replace(_ORDINARY, workspace_id="other"), replace(retired, id="other"))
+                operation.side_effect = OrderNotFound("unknown")
+                with self.assertRaises(HTTPException) as failure:
+                    endpoint(body, self.settings)
+                self.assertEqual(failure.exception.status_code, 404)
+                self.assertEqual(failure.exception.detail["error"]["type"], auction.ERROR_TYPE_ORDER_NOT_FOUND)
+                operation.assert_called_with(order_id=body.order_id, owner="other")
+                self.set_identity(_ORDINARY, retired)
+                operation.reset_mock()
+                operation.side_effect = None
+                self.store.get_workspace_for_owner_check.side_effect = StoreUnavailable()
+                self.denied(503, endpoint, body, self.settings)
+                self.store.get_workspace_for_owner_check.side_effect = None
+                self.store.get_key_by_lookup_hash.return_value = None
+                self.denied(404, endpoint, body, self.settings)
+                self.set_identity(_ORDINARY, replace(_MARKED, deleted=True))
+                self.denied(404, endpoint, body, self.settings)
+                operation.assert_not_called()
+
+    def test_retired_reads(self) -> None:
+        self.set_identity(_ORDINARY, replace(_WORKSPACE, deleted=True))
+        router = APIRouter()
+        designs.register(router)
+        lookup = next(route.endpoint for route in router.routes if route.path.endswith("/lookup"))
+        jobs = self.store.design_purchases.return_value
+        args = self.request, self.body, self.settings
+        with (
+            patch.object(designs, "require_internal_gateway"),
+            patch.object(designs, "_ledger_status", return_value=_WORKSPACE),
+        ):
+            lookup("previous", *args)
+            jobs.owned.assert_called_once_with("previous", _WS[1], _KEY[1])
+        self.store.get_video_job_for_key.return_value = object()
+        with patch.object(video_jobs, "_job_payload", return_value={}):
+            video_jobs._lookup(*args, "previous")
+            self.store.get_video_job_for_key.assert_called_once_with("previous", _KEY[1])
+        with patch("trusted_router.routes.keys.self_key_shape", return_value={}) as shape:
+            gateway._gateway_key_info_sync(*args)
+            shape.assert_called_once_with(_ORDINARY)
+        self.store.get_workspace.assert_not_called()
+
+    def test_retired_policy(self) -> None:
+        retired = replace(_WORKSPACE, deleted=True)
+        self.enterContext(patch("trusted_router.routes.keys.self_key_shape", return_value={}))
+        args = self.request, self.body, self.settings
+        for key, status in (
+            (replace(_ORDINARY, disabled=True), 401), (replace(_ORDINARY, expires_at="2000-01-01T00:00:00Z"), 401),
+            (replace(_ORDINARY, scopes=["balance:read"]), 403), (_MIXED, 403), (_MARKER, 403),
+        ):
+            self.set_identity(key, retired)
+            self.store.get_video_job_for_key.reset_mock()
+            self.denied(status, designs._key, self.body, existing_job=True)
+            self.denied(status, gateway._gateway_key_info_sync, *args)
+            if key.disabled or key in (_MIXED, _MARKER):
+                self.denied(401, video_jobs._lookup, *args, "previous")
+            else:
+                # Video lookup historically checks disabled, without scope or expiry.
+                self.denied(404, video_jobs._lookup, *args, "previous")
+                self.store.get_video_job_for_key.assert_called_with("previous", _KEY[1])
+
+    def test_retired_identity(self) -> None:
+        self.enterContext(patch("trusted_router.routes.keys.self_key_shape", return_value={}))
+        for record in (
+            replace(_MARKED, deleted=True), replace(_WORKSPACE, deleted=True, id="other"),
+            replace(_WORKSPACE, deleted=True, batch_restriction=""), None,
+        ):
+            self.store.get_workspace_for_owner_check.return_value = record
+            args = self.request, self.body, self.settings
+            self.denied(404, auction._ordinary_buyer, _OWNER)
+            self.denied(403, gateway._gateway_key_info_sync, *args)
+            self.denied(403, designs._key, self.body, existing_job=True)
+            self.denied(401, video_jobs._lookup, *args, "previous")
+        self.store.get_video_job_for_key.assert_not_called()
+
+    def test_retired_owner_read_failure(self) -> None:
+        self.set_identity(_ORDINARY, replace(_WORKSPACE, deleted=True))
+        self.store.get_workspace_for_owner_check.side_effect = StoreUnavailable()
+        args = self.request, self.body, self.settings
+        with patch("trusted_router.routes.keys.self_key_shape", return_value={}):
+            with self.assertRaises(StoreUnavailable):
+                gateway._gateway_key_info_sync(*args)
+        with self.assertRaises(StoreUnavailable):
+            designs._key(self.body, existing_job=True)
+        with self.assertRaises(StoreUnavailable):
+            video_jobs._lookup(*args, "previous")
+        self.store.get_video_job_for_key.assert_not_called()
+
+    def test_retired_no_admission(self) -> None:
+        self.body.authorization_id = "previous"
+        self.set_identity(_ORDINARY, replace(_WORKSPACE, deleted=True))
+        args = self.request, self.body, self.settings
+        self.denied(403, gateway._gateway_validate_sync, *args)
+        with patch.object(auction, "workspace_allowed", return_value=True):
+            self.denied(403, auction._authorize_register_key, self.settings, _OWNER)
+        router = APIRouter()
+        designs.register(router)
+        prepare = next(route.endpoint for route in router.routes if route.path.endswith("/prepare"))
+        with patch.object(designs, "require_internal_gateway"):
+            self.denied(403, prepare, *args)
+            self.store.get_gateway_authorization.assert_not_called()
+        body = SimpleNamespace(
+            route_type="videos", model="example", idempotency_key="example", request_fingerprint="example",
+            api_key_lookup_hash=_OWNER, api_key_hash=None, additional_cost_reservation_microdollars=0,
+            invocation_nonce=None,
+        )
+        with patch.object(gateway, "_gateway_authorize_body", side_effect=HTTPException(409)):
+            self.denied(401, video_jobs._replay_lookup, self.request, body, self.settings)
+        self.store.get_workspace_for_owner_check.assert_not_called()
 
     def test_ordinary_scope(self) -> None:
         for key in (_MARKER, _MIXED, replace(_MARKER, batch_restriction=""), _RESERVED):
