@@ -5,7 +5,7 @@
 <section class="public-proof-strip">
   <div><strong>Platform vendors</strong><span>{{ subprocessors.system_subprocessors|length }} listed.</span></div>
   <div><strong>Model providers</strong><span>{{ provider_subprocessors|length }} listed.</span></div>
-  <div><strong>Prompt access</strong><span>Only selected downstream model routes receive prompt content.</span></div>
+  <div><strong>Prompt access</strong><span>Model providers receive prompt content for the routes selected. Optional features, such as web search and /v1/notify messages, can carry content derived from it; each entry says what it receives.</span></div>
   <div><strong>JSON</strong><span><a href="/legal/subprocessors.json">Machine readable list</a>.</span></div>
 </section>
 
@@ -13,6 +13,7 @@
   <span class="pill warn">Routing matters</span>
   <div>
     <p>Downstream model providers are subprocessors only when customer traffic is routed to them. For legal work, use <span class="mono">trustedrouter/zdr</span>, <span class="mono">trustedrouter/e2e</span>, or a customer-approved provider allowlist.</p>
+    <p>{{ subprocessors.customer_directed_destinations }}</p>
   </div>
 </section>
 

@@ -2805,9 +2805,10 @@ async def _rotation_stream_attempt(
 
 
 _THROUGHPUT_PROMPT = (
-    "Continue writing the lowercase word benchmark separated by single spaces "
-    "until the response token limit stops you. Do not count, explain, use "
-    "punctuation, or stop early."
+    "Write a 750-word guide in English to organizing a community library. "
+    "Write five sections of about 150 words each: choosing books, arranging "
+    "shelves, lending, volunteer shifts, and events. Give a concrete example "
+    "in each section. Start directly with the guide. No preamble or word count."
 )
 
 
