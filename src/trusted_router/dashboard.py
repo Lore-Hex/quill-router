@@ -144,7 +144,11 @@ from trusted_router.model_regions import (
     MODEL_REGION_SLUGS,
     model_region_evidence,
 )
-from trusted_router.money import MICRODOLLARS_PER_DOLLAR, format_money_precise
+from trusted_router.money import (
+    MICRODOLLARS_PER_DOLLAR,
+    STARTER_CREDIT_OFFER,
+    format_money_precise,
+)
 from trusted_router.page_headers import (
     page_header_icon,
     page_header_short_line,
@@ -1618,14 +1622,14 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         template="public/free_llm_api.html",
         title="Free LLM API",
         description=(
-            "Get a free LLM API key with up to 1 million free tokens. No card required. "
+            f"Get a free LLM API key and {STARTER_CREDIT_OFFER}. No card required. "
             "After that, pay per token through one OpenAI-compatible API."
         ),
         faq_items=(
             (
                 "Is the LLM API free?",
-                "Your first tokens are free: up to 1 million, with no card. After that, you pay per token, "
-                "with no subscription.",
+                f"New accounts start with {STARTER_CREDIT_OFFER}, with no card. After that, you pay "
+                "per token, with no subscription.",
             ),
             (
                 "Do I need a new SDK?",
@@ -2111,7 +2115,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "Is there a free OpenRouter alternative?",
-                "TrustedRouter gives new accounts up to 1 million free tokens with no card required, and there's no subscription after that: you pay provider prices plus a 5.5% fee on text and embedding models. Teams spending more than $100 a month on LLMs can request migration credits, granted by approval.",
+                f"TrustedRouter gives eligible new accounts {STARTER_CREDIT_OFFER} with no card required, and there's no subscription after that: you pay provider prices plus a 5.5% fee on text and embedding models. Teams spending more than $100 a month on LLMs can request migration credits, granted by approval.",
             ),
             (
                 "What is the best OpenRouter alternative for Cursor, Claude Code or Codex?",
@@ -2806,11 +2810,11 @@ def _hero_model_name(model: Model) -> str:
 
 
 # The catalog hero (model, comparison and provider pages) gives one
-# page-specific reason to sign up. "1 million free tokens" is the starter credit,
-# which only pays for Credits routes, so a page without one says "Bring your
+# page-specific reason to sign up. The starter credit (STARTER_CREDIT_OFFER)
+# only pays for Credits routes, so a page without one says "Bring your
 # own key" and makes no credit claim. Keep the sentences free of "no", "not"
 # and "never": public-page copy avoids them.
-HERO_FREE_TO_START = "1 million free tokens"
+HERO_FREE_TO_START = STARTER_CREDIT_OFFER
 HERO_BRING_YOUR_OWN_KEY = "Bring your own key"
 _HERO_STARTER = "One key "
 
@@ -3111,7 +3115,7 @@ def _comparison_hero(
     if left_funded or right_funded:
         funded, byok = (left_name, right_name) if left_funded else (right_name, left_name)
         return HERO_BRING_YOUR_OWN_KEY, (
-            f"One key routes both. Your free tokens cover your first {funded} requests, "
+            f"One key routes both. Your starter credit covers your first {funded} requests, "
             f"while {byok} runs on your own provider key. {switch}"
         )
     return HERO_BRING_YOUR_OWN_KEY, (
@@ -3415,6 +3419,7 @@ def _env() -> Environment:
     env.globals["gateway_processing_claim"] = gateway_processing_claim
     env.globals["gateway_hop_claim"] = GATEWAY_HOP_CLAIM
     env.globals["vendor_exclusion_claim"] = VENDOR_EXCLUSION_CLAIM
+    env.globals["starter_credit_offer"] = STARTER_CREDIT_OFFER
     # Callable, not a value: this env is lru_cached and shared across
     # requests, so it must read the per-request ContextVar at render time.
     env.globals["csp_nonce"] = current_csp_nonce
@@ -4022,11 +4027,11 @@ def _free_llm_api_context() -> dict[str, Any]:
 def _free_llm_api_page(page: PublicPage, floor: str) -> PublicPage:
     faq = dict(page.faq_items)
     faq["Is the LLM API free?"] = (
-        f"Your first tokens are free: up to 1 million, with no card. After that, the cheapest models "
-        f"cost {floor} per million tokens, so small projects cost very little."
+        f"New accounts start with {STARTER_CREDIT_OFFER}, with no card. After that, the cheapest "
+        f"models cost {floor} per million tokens, so small projects cost very little."
     )
     lead = (
-        "Get a free LLM API key with up to 1 million free tokens. No card required. "
+        f"Get a free LLM API key and {STARTER_CREDIT_OFFER}. No card required. "
         f"After that, models start at {floor} per million tokens"
     )
     return replace(

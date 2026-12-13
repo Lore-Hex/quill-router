@@ -73,7 +73,8 @@ const SIGNIN_MODES = {
     signup: {
         kicker: "Create your account",
         title: "Get your API key",
-        sub: "No card required. Start with up to 1 million free tokens.",
+        // The page sets data-signup-sub with the amount from the server.
+        sub: "No card required. Start with free starter credit.",
         ask: "Already have an account?",
         action: "Sign in",
         to: "signin",
@@ -103,8 +104,9 @@ function setSigninMode(mode) {
     if (title)
         title.textContent = copy.title;
     const note = document.getElementById("signinCreditNote");
-    if (note && !note.dataset.locked)
-        note.textContent = copy.sub;
+    if (note && !note.dataset.locked) {
+        note.textContent = mode === "signup" ? note.dataset.signupSub || copy.sub : copy.sub;
+    }
     const ask = document.getElementById("signinSwitchAsk");
     if (ask)
         ask.textContent = copy.ask;

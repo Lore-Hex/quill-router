@@ -2553,7 +2553,7 @@ def test_free_llm_api_price_claims_follow_the_live_table(
     monkeypatch.setattr(dashboard, "free_llm_api_models", lambda: rows)
     body = client.get("/free-llm-api").text
     # The phone header line never quotes a price, whatever the table says.
-    assert "Up to 1 million free tokens. No card required." in body
+    assert "Free starter credit. No card required." in body
     assert "then models from" not in body
     assert "1¢ per million tokens through" not in body
     if expected is None:

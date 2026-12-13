@@ -11,6 +11,8 @@ from urllib.parse import urlsplit
 
 from markupsafe import Markup
 
+from trusted_router.money import STARTER_CREDIT_OFFER
+
 # Drawings from the brand kit icon set (24px grid, 1.5px stroke). Strokes use
 # currentColor so the icon is Cream on the Ink header.
 _ICON_PATHS: dict[str, str] = {
@@ -147,7 +149,7 @@ SHORT_LINES: dict[str, str] = {
     "docs": "Quickstarts, Python and TypeScript SDKs, and API reference.",
     "docs/agent-setup": "Set the base URL for Claude Code, Codex, Cursor, and SDK agents.",
     "docs/migrate-from-openai": "Change the base URL and key. Keep the OpenAI SDK.",
-    "free-llm-api": "Up to 1 million free tokens. No card required.",
+    "free-llm-api": f"{STARTER_CREDIT_OFFER.capitalize()}. No card required.",
     "docs/batch": "Submit inline batches and poll encrypted results by batch ID.",
     "docs/byok": "List, create, update, and delete upstream provider keys.",
     "docs/decide": "Typed boolean, choice, and score questions with probabilities.",
