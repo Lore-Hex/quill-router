@@ -142,6 +142,57 @@ _PICKER_SUPPLEMENT = {
     "inception/mercury-3": 1,
 }
 
+# Only the intelligence axis is shared. These IDs are NOT interchangeable
+# endpoints. In particular, an uncensored variant still needs its own timings.
+_PICKER_GRADE_VARIANTS = {
+    "deepseek/deepseek-v4.1-flash-1017": (
+        "deepseek/deepseek-v4.1-flash",
+        "deepseek/deepseek-v4.1-flash-fast",
+        "deepseek/deepseek-v4.1-flash-1017-fast",
+        "deepseek/deepseek-v4.1-flash-p",
+        "deepseek/deepseek-v4.1-flash-dst",
+        "deepseek/deepseek-v4-1-flash",
+        "deepseek/deepseek-v4-1-flash-1017",
+        "deepseek/deepseek-v4-1-flash-1017-ultrafast",
+        "deepseek/deepseek-v4-1-flash-uncensored",
+        "deepseek/deepseek-v4-1-flash-1017-uncensored",
+        "deepseek/deepseek-v4p1-flash",
+        "deepseek/deepseek-v4p1-flash-spot",
+        "deepseek/deepseek-v4p1-flash-us-spot",
+        "deepseek/deepseek-v4p1-flash-1017",
+        "deepseek/deepseek-v4p1-flash-1017-spot",
+        "deepseek/deepseek-v4p1-flash-1017-us-spot",
+        "deepseek/deepseek-v4p1-flash-1017-flex",
+        "deepseek/deepseek-v4p1-flash-1017-flex-spot",
+        "coralbricks/deepseek-v4.1-flash",
+        "coralbricks/deepseek-v4.1-flash-value",
+        "coralbricks/deepseek-v4.1-flash-abliterated",
+        "coralbricks/deepseek-v4.1-flash-abliterated-value",
+        "dealignai/deepseek-v4.1-flash-1017-uncensored",
+        "dealignai/deepseek-v4.1-flash-1017-uncensored-fp8",
+        "lyber/deepseek-v4.1-flash-1017-abliterated",
+    ),
+    "amazon/ergo": (
+        "lyber/ergo-abliterated",
+        "coralbricks/amazon-ergo-1.0",
+        "coralbricks/amazon-ergo-1.0-value",
+    ),
+    "z-ai/glm-5.3-flash": (
+        "dealignai/glm-5.3-flash-uncensored",
+        "z-ai/glm-5-3-flash-uncensored",
+        "fortanix/glm-5.3-flash",
+    ),
+    "qwen/qwen3.8-27b": (
+        "huihui-ai/huihui-qwen3.8-27b-abliterated",
+        "orcarouter/qwen-3.8-27b-uncensored",
+        "orcarouter/qwen3.8-27b-uncensored",
+    ),
+    "qwen/qwen4-35b-a3b": ("lyber/qwen4-35b-a3b-abliterated",),
+    "thinkingmachines/inkling-2-small": ("benthecarman/inkling-2-small-uncensored",),
+    "inclusionai/ling-3.2-flash": ("lyber/ling-3.2-flash-abliterated",),
+    "tencent/hy4": ("lyber/hy4-abliterated",),
+}
+
 
 @cache
 def _picker_grades() -> dict[str, int]:
@@ -153,6 +204,14 @@ def _picker_grades() -> dict[str, int]:
             grades.setdefault(model_id, level)
         for model_id in members[tier.split("/")[1]]:
             grades[model_id] = level
+    for base, variants in _PICKER_GRADE_VARIANTS.items():
+        if base in grades:
+            for variant in variants:
+                grades.setdefault(variant, grades[base])
+    # The rolling ID can change families without changing its spelling.
+    rolling = MODELS.get("deepseek/deepseek-flash")
+    if rolling and rolling.name == "DeepSeek V4.1 Flash (rolling)" and "deepseek/deepseek-v4.1-flash" in grades:
+        grades.setdefault(rolling.id, grades["deepseek/deepseek-v4.1-flash"])
     return grades
 
 
