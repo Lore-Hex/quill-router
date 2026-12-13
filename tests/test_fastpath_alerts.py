@@ -13,6 +13,9 @@ FASTPATH = ROOT / "infra" / "fastpath.tf"
 POLICIES = ROOT / "infra" / "fastpath_alerts.tf"
 
 
+_TRAILING = r"\s*(?:(?:#|//).*|/\*(?:(?!\*/).)*\*/\s*)?"
+
+
 def _read(*parts: str) -> str:
     return ROOT.joinpath(*parts).read_text(encoding="utf-8")
 
@@ -31,27 +34,13 @@ def _policy(name: str) -> str:
 
 
 def _retention_seconds(block: str) -> int:
-    (seconds,) = re.findall(r'^\s+message_retention_duration\s+=\s+"(\d+)s"$', block, re.M)
+    (seconds,) = re.findall(rf'^\s+message_retention_duration\s+=\s+"(\d+)s"{_TRAILING}$', block, re.M)
     return int(seconds)
 
 
 def _topic_expr(block: str) -> str:
     (topic,) = re.findall(r"^\s+topic\s+=\s+(.+)$", block, re.M)
-    return re.split(r"\s*(?:#|//)", topic, maxsplit=1)[0].strip()
-
-
-def _policy_enabled_values(policy: str) -> list[str]:
-    """Every non-comment `enabled` assignment in a policy block, stripped of
-    any trailing comment."""
-    values: list[str] = []
-    for line in policy.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith(("#", "//")):
-            continue
-        match = re.match(r"^enabled\s*=\s*(.+)$", stripped)
-        if match:
-            values.append(re.split(r"\s*(?:#|//)", match.group(1), maxsplit=1)[0].strip())
-    return values
+    return re.split(r"\s*(?:#|//|/\*)", topic, maxsplit=1)[0].strip()
 
 
 def _archive_retentions(fastpath: str) -> dict[str, tuple[str, int]]:
@@ -59,36 +48,38 @@ def _archive_retentions(fastpath: str) -> dict[str, tuple[str, int]]:
     key -> (topic expression, retention seconds)."""
     assert len(re.findall(r'^resource "google_pubsub_subscription" "fastpath_archive" \{', fastpath, re.M)) == 1
     archive = _resource(fastpath, "google_pubsub_subscription", "fastpath_archive")
-    assert re.search(r"^\s+topic\s+=\s+each\.value\.topic$", archive, re.M)
-    assert re.search(r"^\s+message_retention_duration\s+=\s+each\.value\.retention$", archive, re.M)
+    assert re.search(rf"^\s+topic\s+=\s+each\.value\.topic{_TRAILING}$", archive, re.M)
+    assert re.search(rf"^\s+message_retention_duration\s+=\s+each\.value\.retention{_TRAILING}$", archive, re.M)
     match = re.search(r"^\s+for_each\s+=\s+\{(.*?)\n  \}\n", archive, re.S | re.M)
-    assert match
+    assert match, "fastpath_archive for_each parser expects one entry per line"
     entries = re.findall(
-        r'^\s+"([^"]+)"\s+=\s+\{\s*topic\s+=\s+([^,]+),\s*retention\s+=\s+"(\d+)s"\s*\}$',
+        rf'^\s+"([^"]+)"\s+=\s+\{{\s*topic\s+=\s+([^,]+),\s*retention\s+=\s+"(\d+)s"\s*\}}{_TRAILING}$',
         match.group(1),
         re.M,
     )
     non_comment_lines = [
-        line for line in match.group(1).splitlines() if line.strip() and not line.strip().startswith("#")
+        line for line in match.group(1).splitlines() if line.strip() and not line.strip().startswith(("#", "//"))
     ]
-    assert len(entries) == len(non_comment_lines)
+    assert len(entries) == len(non_comment_lines), (
+        "fastpath_archive for_each parser expects one entry per line"
+    )
     return {key: (topic.strip(), int(seconds)) for key, topic, seconds in entries}
 
 
 def _threshold(policy: str) -> int:
-    (value,) = re.findall(r"^\s+threshold_value\s+=\s+(\d+)$", policy, re.M)
+    (value,) = re.findall(rf"^\s+threshold_value\s+=\s+(\d+){_TRAILING}$", policy, re.M)
     return int(value)
 
 
 def _policy_display_name(policy: str) -> str:
-    (value,) = re.findall(r'^  display_name\s+=\s+"([^"]+)"$', policy, re.M)
+    (value,) = re.findall(rf'^  display_name\s+=\s+"([^"]+)"{_TRAILING}$', policy, re.M)
     return value
 
 
 def _policy_documentation(policy: str) -> str:
     block = re.search(r"documentation \{\n(.*?)\n  \}", policy, re.S)
     assert block
-    (content,) = re.findall(r'^\s+content\s+=\s+"((?:[^"\\]|\\.)*)"$', block.group(1), re.M)
+    (content,) = re.findall(rf'^\s+content\s+=\s+"((?:[^"\\]|\\.)*)"{_TRAILING}$', block.group(1), re.M)
     return re.sub(r"\\(.)", r"\1", content)
 
 
@@ -96,9 +87,9 @@ def _local_list(tf: str, name: str) -> list[str]:
     match = re.search(rf"^\s+{name}\s+=\s+\[\n(.*?)\n  \]", tf, re.S | re.M)
     assert match
     return [
-        line.strip().rstrip(",")
+        re.split(r"\s*(?:#|//|/\*)", line, maxsplit=1)[0].strip().rstrip(",")
         for line in match.group(1).splitlines()
-        if line.strip() and not line.strip().startswith("#")
+        if line.strip() and not line.strip().startswith(("#", "//"))
     ]
 
 
@@ -246,14 +237,14 @@ def test_the_lag_policy_watches_every_subscription_of_the_fast_path() -> None:
     (archive,) = re.findall(
         r'^resource "google_pubsub_subscription" "fastpath_archive" \{.*?\n\}\n', fastpath, re.S | re.M
     )
-    (max_duration,) = re.findall(r'^\s+max_duration\s+=\s+"(\d+)s"$', archive, re.M)
-    (threshold,) = re.findall(r"^\s+threshold_value\s+=\s+(\d+)$", lag, re.M)
-    assert int(threshold) == 600 > int(max_duration)
+    (max_duration,) = re.findall(rf'^\s+max_duration\s+=\s+"(\d+)s"{_TRAILING}$', archive, re.M)
+    threshold = _threshold(lag)
+    assert threshold == 600 > int(max_duration)
     assert int(max_duration) >= 60
-    assert int(threshold) - int(max_duration) >= 540
+    assert threshold - int(max_duration) >= 540
     # The writer acknowledges a file's messages only once it is written, so
     # the deadline must cover the window.
-    (deadline,) = re.findall(r"^\s+ack_deadline_seconds\s+=\s+(\d+)$", archive, re.M)
+    (deadline,) = re.findall(rf"^\s+ack_deadline_seconds\s+=\s+(\d+){_TRAILING}$", archive, re.M)
     assert int(deadline) >= int(max_duration)
     # One series past the threshold is enough: the auditor's alone.
     assert re.search(r"trigger \{\n\s+count = 1\n\s+\}", lag)
@@ -295,13 +286,13 @@ def test_the_auditor_has_its_own_tighter_policies() -> None:
     assert '"metric.type = \\"pubsub.googleapis.com/subscription/oldest_unacked_message_age\\""' in lag
     assert '"resource.labels.subscription_id = \\"${google_pubsub_subscription.fastpath_auditor.name}\\""' in lag
     assert re.search(r'^\s+comparison\s+= "COMPARISON_GT"$', lag, re.M)
-    (threshold,) = re.findall(r"^\s+threshold_value\s+=\s+(\d+)$", lag, re.M)
+    threshold = _threshold(lag)
     assert re.search(r'^\s+duration\s+= "60s"$', lag, re.M)
     # Past the commit watchdog's minute (auditor.CommitStall), after which
     # a wedged member's records go to the others, and well under the
     # ten minutes the archives need.
     stall = re.search(r"^const CommitStall = (\d+) \* time.Second$", _read("fastpath", "internal", "auditor", "runtime.go"), re.M)
-    assert stall and int(stall.group(1)) < int(threshold) == 120 < 600
+    assert stall and int(stall.group(1)) < threshold == 120 < 600
     assert re.search(r"trigger \{\n\s+count = 1\n\s+\}", lag)
 
     no_acks = _policy("fastpath_auditor_no_acks")
@@ -389,10 +380,13 @@ def test_the_record_lag_policies_watch_the_stager_and_records_archive() -> None:
         ("fastpath_record_lag_one_hour", 3600, "ERROR", 86400),
         ("fastpath_record_lag_seven_days", 604800, "CRITICAL", 604800),
     ):
-        policy = _policy(name)
-        enabled_values = _policy_enabled_values(policy)
-        assert len(enabled_values) <= 1, (name, enabled_values)
-        assert all(value == "true" for value in enabled_values), (name, enabled_values)
+        assert tf.count(f'resource "google_monitoring_alert_policy" "{name}" {{') == 1, name
+        policy = _resource(tf, "google_monitoring_alert_policy", name)
+        assert not re.search(r"^  (count|for_each)\s*=", policy, re.M), name
+        assert 'dynamic "' not in policy, name
+        enabled = re.findall(r"\benabled\s*=\s*(\S+)", policy)
+        assert enabled == ["true"], (name, enabled)
+        assert re.search(rf"^  enabled\s*=\s*true{_TRAILING}$", policy, re.M), name
         assert policy.count("conditions {") == 1
         assert policy.count("condition_threshold {") == 1
         assert "condition_absent" not in policy

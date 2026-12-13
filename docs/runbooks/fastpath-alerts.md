@@ -18,8 +18,10 @@ policy opens an incident at `WARNING` and notifies no one:
   minutes: a reader gone or slow.
 - **TR Fast path: record subscription lag, one hour**, when the stager's or
   the records archive's oldest unacked message stays over an hour old for
-  five minutes (`ERROR`): about fifty minutes past the ten-minute alert when
-  telemetry is continuous (a gap in the metric can delay the page), on the
+  five minutes (`ERROR`): about fifty minutes past the ten-minute alert if a
+  stalled subscription's oldest message ages steadily with continuous
+  telemetry, though a backlog can sit above ten minutes for hours before
+  reaching one hour (and a gap in the metric can delay either page), on the
   two subscriptions that hold a settled request's published record until the
   stager stages it or the archive writes it (and, once Stage A's marked
   settles run, the full record the auditor writes generation records and key
@@ -312,9 +314,11 @@ The incident's resource names the subscription:
 
 **TR Fast path: record subscription lag, one hour** (`ERROR`) watches only
 `stager` and `records-archive` (`docs/design/fast-admission-terminals.md`
-section 4.3). With continuous telemetry, the ten-minute alert (**TR Fast
-path: subscription lag**) fired about fifty minutes before this one, so the
-backlog is usually not a brief burst. Both policies leave
+section 4.3). On a stalled subscription whose oldest message ages steadily
+with continuous telemetry, the ten-minute alert (**TR Fast path:
+subscription lag**) fires about fifty minutes before this one, though a
+backlog can sit above ten minutes for hours before reaching one hour; either
+way, a backlog past an hour is usually not a brief burst. Both policies leave
 `evaluation_missing_data` unset (Cloud Monitoring's default): a gap in the
 metric can delay either page, a violation already underway can complete its
 five-minute duration during a gap (so a single violating sample followed by
@@ -329,29 +333,61 @@ today from Stage A (`docs/design/fast-admission-terminals.md` section 4.3):
 - **Today:** the router itself writes the finalized authorization, generation
   record, activity row, benchmark sample and key usage in
   `typed_finalize_leased_result` (`src/trusted_router/storage_gcp.py`), and
-  the record published to `records` (`full_record` in
+  the settle record published to `records` (`full_record` in
   `src/trusted_router/services/fastpath_settle.py`) carries only `boot`,
   `kind`, `authorization_id`, `workspace_id`, `generation_id`, `model`,
   `charge` and `estimate`, not the full generation or key-usage payload.
-  `stager` stages each published record into `tr_lease_staged` for the
-  auditor's pending work, which publishes the winner's outcome record to
-  `records`, writes `tr_lease_record` rows carrying that staged body and
-  marks the pack done; `records-archive` copies the topic to Cloud Storage.
-  So today, `stager` lag holds up pending packs (`pending_work_overdue`),
-  `tr_lease_record` writes, outcome publishes and lease retirement, and
-  `records-archive` lag delays the archived Avro files, while production
-  generation records and key usage are still written by the router.
+  What depends on each subscription differs by message kind:
+  - `stager` (`fastpath/internal/auditor/staging.go`) acknowledges `outcome`
+    messages without staging them, and acknowledges full records (`record`)
+    for retired or missing leases without staging them; it stages `record`
+    messages for unretired leases into `tr_lease_staged`.
+  - Pending work (`fastpath/internal/auditor/pending.go`) requires a matching
+    staged body (by authorization and digest) only for `settle` and `reap`
+    winners; `refund` and `release` winners need no staged body (a pack with
+    only refunds and releases writes its `disposition` rows and finishes
+    without `stager`). For `settle` and `reap` winners, pending work
+    publishes each winner's `outcome` message to `records`, writes the staged
+    body into `tr_lease_record` as the current `generation` and `activity`
+    stand-in rows (`fastpath/internal/store/records.go`), marks the pack done
+    and drops the staged rows.
+  - `records-archive` copies every message on the `records` topic (both
+    `record` and `outcome`) to Avro files in Cloud Storage; lag on
+    `records-archive` alone delays those archive files without stalling
+    `stager`, pending packs or lease retirement.
+  So today, `stager` lag holds up only pending packs (`pending_work_overdue`)
+  that contain a `settle` or `reap` winner waiting on an unretired lease's
+  full record (blocking their `tr_lease_record` stand-in writes, outcome
+  publishes and lease retirement), while production generation records and
+  key usage are still written by the router.
 - **Once Stage A's marked settles run (step 8, not built yet):** the router
-  stops writing those rows inline for marked settles and publishes the full
-  record carrying the finalized authorization, generation, activity,
+  stops writing those production rows inline for marked settles and publishes
+  the full record carrying the finalized authorization, generation, activity,
   benchmark and key usage to `records`. `stager` stages that full record into
   `tr_lease_staged`, and the auditor writes those rows (including the
   generation record and key usage) from it, with `records-archive` as the
   fallback copy.
 
-While the oldest unacknowledged message is still under 31 days old, nothing
-is lost yet: the `records` topic, `stager` and `records-archive` each keep
-unacknowledged messages for 31 days (`infra/fastpath.tf`).
+The `records` topic, `stager` and `records-archive` each keep unacknowledged
+messages for 31 days (`infra/fastpath.tf`), so an observed message younger
+than 31 days is still in the subscription, but the current
+`oldest_unacked_message_age` cannot show that no older message already
+expired past 31 days and left younger messages behind. Nothing in the
+codebase records Pub/Sub retention drops or verifies `records-archive`
+completeness (and Stage A's daily check comparing the lease's books with the
+rows in `docs/design/fast-admission-terminals.md` section 9 is not built
+yet). For `stager`, the codebase's only built-in signals of a missing needed
+full record are `pending_work_overdue` alerts
+(`fastpath/internal/auditor/pending.go`) and pending packs
+(`tr_lease_winners` with `work_done_at IS NULL` via index
+`tr_lease_winners_by_work`, or per workspace in `fastpathctl status`), which
+show active packs still waiting on a `settle` or `reap` winner's staged body;
+they do not detect dropped `outcome` messages, retired-lease or non-winning
+full records, or anything dropped from `records-archive`. Outside the
+codebase, check historical `oldest_unacked_message_age` beside
+`ack_message_count` in Cloud Monitoring (and archived file continuity in the
+bucket for `records-archive`), noting that telemetry gaps can hide past
+peaks.
 
 Check the subscription the incident names first:
 
@@ -405,30 +441,53 @@ for business hours. If `records-archive` is stuck with state `ACTIVE` and
 quotas clear, open a support case for Pub/Sub's Cloud Storage writer as
 well.
 
-What is at stake at 31 days:
+What is at stake at 31 days (the current `oldest_unacked_message_age` bounds
+remaining retention only for the oldest message still in the subscription and
+cannot show that no older message already expired; see the one-hour section
+above for what the codebase can and cannot check):
 
-- **Today:** the router writes generation records and key usage itself in
-  `typed_finalize_leased_result` (`src/trusted_router/storage_gcp.py`), and
-  `full_record` (`src/trusted_router/services/fastpath_settle.py`) does not
-  carry the full generation or key-usage payload. Dropping a message from
-  `stager` does not lose production generation records or key usage, but a
-  settle winner whose record was never staged leaves its pending pack stuck
-  (no outcome record published, no `tr_lease_record` rows written and its
-  lease unable to retire). Dropping a message from `records-archive` loses
-  the archived Avro copy of that `records` topic message; if both drop it,
-  no archived copy remains to recover the staged record and finish that
-  stuck pack.
-- **Once Stage A's marked settles run (step 8, not built yet):** the router
-  stops writing those rows inline for marked settles, and the auditor writes
-  each confirmed marked settle's finalized authorization, generation record,
-  activity row, benchmark sample and key usage from the full record staged
-  by `stager`. A confirmed marked settle's generation record and key usage
-  are then lost if both `stager` and `records-archive` stay behind 31 days
-  (so `stager` drops the message and `records-archive` never wrote it to
-  Cloud Storage). The charge itself is not lost: it stays in the lease's
-  books, and the daily check comparing the lease's books with the rows
-  (`docs/design/fast-admission-terminals.md` section 9, not built yet) finds
-  a charge with no record.
+- **`stager` drops a message at 31 days:**
+  - `outcome` messages and full records (`record`) for retired or missing
+    leases, or copies no winner names: no effect on pending packs or lease
+    retirement, because `stager` acknowledges `outcome` messages without
+    staging them and retired leases need no staging
+    (`fastpath/internal/auditor/staging.go`).
+  - `refund` and `release` winners: unaffected on their own because they need
+    no staged body (`fastpath/internal/auditor/pending.go`), though a pack
+    sharing a commit with a `settle` or `reap` winner whose staged body is
+    missing still waits as a whole.
+  - Full records (`record`) matching an active `settle` or `reap` winner
+    (`fastpath/internal/auditor/pending.go`):
+    - **Today:** the router writes production generation records and key
+      usage itself in `typed_finalize_leased_result`
+      (`src/trusted_router/storage_gcp.py`), and `full_record`
+      (`src/trusted_router/services/fastpath_settle.py`) does not carry the
+      full generation or key-usage payload. Dropping that message from
+      `stager` does not lose production generation records or key usage, but
+      leaves that winner's pending pack stuck (no outcome records published
+      for the pack, no `tr_lease_record` `generation` and `activity` stand-in
+      rows written by `fastpath/internal/store/records.go`, and its lease
+      unable to retire).
+    - **Once Stage A's marked settles run (step 8, not built yet):** the
+      router stops writing production rows inline for marked settles, and the
+      auditor writes each confirmed marked settle's finalized authorization,
+      generation record, activity row, benchmark sample and key usage from
+      the staged full record. Dropping that winning full record from `stager`
+      forces recovery from `records-archive`; those production rows are lost
+      only if `records-archive` also fails to write it before its 31-day
+      retention expires. The charge itself is not lost: it stays in the
+      lease's books, and the daily check comparing the lease's books with the
+      rows (`docs/design/fast-admission-terminals.md` section 9, not built
+      yet) finds a charge with no record.
+- **`records-archive` drops a message at 31 days:** loses the archived Avro
+  copy of that `records` topic message (`record` or `outcome`) in Cloud
+  Storage. Alone, this does not stall `stager`, stick pending packs or block
+  lease retirement, and loses no production rows for messages `stager` staged
+  in time. For a winning `settle` or `reap` full record, it removes the
+  archive fallback needed if `stager` also drops it (today, to finish that
+  stuck pack; in Stage A, to recover a confirmed marked settle's production
+  generation record and key usage). For an `outcome` message, it loses the
+  archived outcome copy.
 
 If `stager` drops a message after 31 days, the archive bucket's Avro files
 (`gs://tr-fastpath-archive-records-quill-cloud-proxy/records/`, named by
@@ -629,6 +688,13 @@ curl -sS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" \
 
 Four lines, one per subscription, show the filter selects them all (seen
 2026-10-16, each at zero).
+
+Verifying the deployed 31-day retentions (`records`, `stager`,
+`records-archive`) and the deployed one-hour and seven-day alert policies in
+GCP (`docs/design/fast-admission-terminals.md` section 8.1, "The calendar")
+remains outstanding until Terraform is applied;
+`tests/test_fastpath_alerts.py` checks only the Terraform configuration in
+the repository.
 
 The auditor's no-acks policy is a PromQL query (`fastpath_auditor_no_acks`
 in the Terraform). Once applied, its two halves are checked the same way:
