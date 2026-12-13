@@ -14,12 +14,16 @@ from trusted_router.benchmark_samples import (
     PUBLIC_BENCHMARK_SAMPLE_LIMIT,
     public_benchmark_samples,
 )
-from trusted_router.public_analytics_snapshots import current_public_analytics_snapshot
+from trusted_router.public_analytics_snapshots import (
+    current_public_analytics_snapshot,
+    log_public_analytics_snapshot_read_failure,
+)
 from trusted_router.storage import STORE
 from trusted_router.storage_models import utcnow
 from trusted_router.synthetic.leaderboard import aggregate_leaderboard
 
 _TTL_SECONDS = 300
+_EVIDENCE_RETRY_SECONDS = 60
 logger = logging.getLogger(__name__)
 
 
@@ -31,7 +35,7 @@ def _empty_snapshot() -> dict[str, Any]:
 
 @dataclass(frozen=True)
 class _Snapshot:
-    cached_at: float
+    expires_at: float
     payload: dict[str, Any]
     refreshed: bool  # False for a placeholder. Published data still needs an age check.
 
@@ -39,52 +43,48 @@ class _Snapshot:
 class _SnapshotCache:
     def __init__(self, name: str) -> None:
         self.name = name
+        self.is_evidence = name == "leaderboard_evidence"
         self.lock = Lock()
         self.entry: _Snapshot | None = None
 
     def get(self) -> _Snapshot:
         cached = self.entry
-        if cached and time.monotonic() - cached.cached_at < _TTL_SECONDS:
+        if cached and time.monotonic() < cached.expires_at:
             return cached
 
         with self.lock:
             now = time.monotonic()
             cached = self.entry
-            if cached and now - cached.cached_at < _TTL_SECONDS:
+            if cached and now < cached.expires_at:
                 return cached
 
+            expires_at = now + _TTL_SECONDS
             payload = None
-            fallback = cached
+            # Only read errors may reuse the weekly payload.
+            fallback = None if self.is_evidence else cached
             try:
                 reader = getattr(STORE, "public_analytics_snapshot", None)
                 if callable(reader):
                     payload = current_public_analytics_snapshot(self.name, reader=reader)
-                # A successful read without current evidence means publication
-                # is warming. Only read errors may reuse the weekly payload.
-                if self.name == "leaderboard_evidence":
-                    fallback = None
             except Exception as exc:
-                logger.warning(
-                    "Measured analytics refresh failed for %s; serving %s snapshot (%s)",
-                    self.name,
-                    "stale" if cached else "empty",
-                    type(exc).__name__,
-                )
+                log_public_analytics_snapshot_read_failure(logger, self.name, exc)
+                if self.is_evidence:
+                    fallback = cached
+                    expires_at = time.monotonic() + _EVIDENCE_RETRY_SECONDS
 
-            # Cache failures too so an outage cannot turn page traffic into retries.
             if payload is not None:
-                if self.name == "leaderboard_evidence":
+                if self.is_evidence:
                     payload = {**payload, "window": "7d"}
-                self.entry = _Snapshot(now, payload, True)
+                self.entry = _Snapshot(expires_at, payload, True)
             elif fallback:
-                self.entry = _Snapshot(now, fallback.payload, fallback.refreshed)
+                self.entry = _Snapshot(expires_at, fallback.payload, fallback.refreshed)
             else:
-                self.entry = _Snapshot(now, self.empty(), False)
+                self.entry = _Snapshot(expires_at, self.empty(), False)
             return self.entry
 
     def empty(self) -> dict[str, Any]:
         payload = _empty_snapshot()
-        if self.name == "leaderboard_evidence":
+        if self.is_evidence:
             payload.update(
                 window="7d",
                 sample_limit=PUBLIC_BENCHMARK_SAMPLE_LIMIT,

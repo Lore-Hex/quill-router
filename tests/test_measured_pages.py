@@ -369,13 +369,39 @@ def test_all_hosts_models_enter_sitemap_only_with_measurements(monkeypatch: pyte
 _PERF_MODEL = "deepseek/deepseek-v4.1-flash-1017"
 
 
-def _timed_row(provider: str, speed: int, **kwargs: object) -> dict[str, object]:
+def _timed_row(provider: str, speed: float, **kwargs: object) -> dict[str, object]:
     return {
         "model": _PERF_MODEL, "provider": provider, "throughput_sample_count": 2,
         "p50_tokens_per_second": speed, "p50_completion_ms": 2000,
         "p95_completion_ms": 3000, "p50_completion_output_tokens": speed * 2,
         "sample_count": 0, "uptime": 1, **kwargs,
     }
+
+
+@pytest.mark.parametrize("median, expected", [
+    pytest.param(4000, 0, id="speed"),
+    pytest.param(10**307, 83.33, id="completion"),
+    pytest.param(10**308, 100, id="median-above-tail"),
+])
+def test_performance_chart_extreme_values(monkeypatch, median, expected) -> None:
+    from trusted_router import dashboard, measured
+
+    rows = [
+        _timed_row("lyceum", 120),
+        _timed_row(
+            "inceptron", 1e307,
+            p50_completion_ms=median,
+            p95_completion_ms=1.2e307,
+        ),
+    ]
+    snapshot = {"models": rows}
+    monkeypatch.setattr(measured, "measured_snapshot", lambda **kw: snapshot)
+    body = dashboard.public_model_section_html(_settings(), _PERF_MODEL, "performance")
+    assert body
+    speed, completion = BeautifulSoup(body, "html.parser").select("figure.performance-chart")
+    assert speed.select_one(".rollup-bar-fill")["style"] == "width: 100.00%"
+    assert completion.select(".performance-p95")[-1]["style"] == "width: 100.00%"
+    assert completion.select(".rollup-bar-fill")[-1]["style"] == f"width: {expected:.2f}%"
 
 
 @pytest.mark.parametrize("weekly", ["fresh", "absent", "stale", "empty", "thin"])
@@ -689,22 +715,38 @@ def test_all_performance_hrefs_follow_the_sitemap(monkeypatch, eligible) -> None
     monkeypatch.setattr(dashboard, "_public_models_for_seo", lambda: [dashboard.MODELS[m] for m in ids])
     sitemap = dashboard.sitemap_models_xml(settings)
 
-    def check(html, targets, text):
+    def check(html, locations, text):
         assert html and text in html
         page = BeautifulSoup(html, "html.parser")
-        links = {a["href"] for a in page.select('[href*="/models/"][href$="/performance"]')}
-        expected = {f"/models/{m}/performance" for m in targets if f"/models/{m}/performance</loc>" in sitemap}
-        assert links == expected
-        assert bool(links) == eligible
+        link = 'a[href*="/models/"][href$="/performance"]'
+        total = 0
+        for location, targets in locations.items():
+            paths = [f"/models/{m}/performance" for m in targets]
+            expected = [path for path in paths if f"{path}</loc>" in sitemap]
+            assert expected == (paths if eligible else [])
+            actual = [a["href"] for a in page.select(f"{location} {link}")]
+            assert sorted(actual) == sorted(expected), location
+            total += len(expected)
+        assert len(page.select(link)) == total
 
-    check(dashboard.public_model_detail_html(settings, flash), [flash], "measured Large Flash latency")
-    check(dashboard.public_model_section_html(settings, flash, "benchmarks"), [flash], "TrustedRouter performance page")
+    check(dashboard.public_model_detail_html(settings, flash), {
+        ".md-note": [flash],
+        ".md-more-data": [flash],
+    }, "measured Large Flash latency")
+    check(dashboard.public_model_section_html(settings, flash, "benchmarks"), {
+        ".section-tabs": [flash],
+        ".seo-two-col > div:first-child": [flash],
+        ".seo-two-col > div:last-child": [flash],
+    }, "TrustedRouter performance page")
     for render in (dashboard.public_provider_detail_html, dashboard.public_provider_performance_html):
         snapshot.reset_mock()
-        check(render(settings, "lyceum"), ids, flash)
+        check(render(settings, "lyceum"), {".leaderboard-table": ids}, flash)
         snapshot.assert_called_once_with(test_mode=True)
     snapshot.reset_mock()
-    check(dashboard.public_leaderboard_html(settings, daily), ids, "Abliterated Large Flash performance")
+    check(dashboard.public_leaderboard_html(settings, daily), {
+        ".lb-hero": [flash, uncensored],
+        "#lb-models": ids,
+    }, "Abliterated Large Flash performance")
     snapshot.assert_called_once_with(test_mode=True)
     for key, targets, text in [
         ("uncensored-ai-models", [flash], "performance page"),
@@ -714,7 +756,7 @@ def test_all_performance_hrefs_follow_the_sitemap(monkeypatch, eligible) -> None
     ]:
         snapshot.reset_mock()
         html = dashboard.public_page_html(settings, key)
-        check(html, targets, text)
+        check(html, {"body": targets}, text)
         if key == "gemini-flash-alternative":
             assert ('<span class="card-link">Open performance</span>' in html) == eligible
         snapshot.assert_called_once_with(test_mode=True)
