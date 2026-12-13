@@ -16,6 +16,7 @@ import pytest
 from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 
+from tests.conftest import FROZEN_POOL_GRADES
 from tests.pool_fakes import FakeExchange, make_seller_day, make_seller_fill
 from trusted_router import pool_portal
 from trusted_router.config import Settings, parse_auction_allowed_workspaces
@@ -925,6 +926,8 @@ def test_c6_turn_on_blocks_non_offerable_disallowed_and_suspended_while_allowing
     # 3. Paused offer that IS offerable but whose owner workspace is not allowed refuses turn-on.
     monkeypatch.undo()
     _install_fake_exchange(monkeypatch, fake)
+    # undo() also dropped the module's frozen grade lists; put them back.
+    monkeypatch.setattr(offerable, "GRADE_MEMBERS", FROZEN_POOL_GRADES)
     monkeypatch.setattr(pool_portal, "selling_allowed", lambda _s, _p, _wid: False)
     fake.book.place_offer(
         offer_id="off-gated",
