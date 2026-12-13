@@ -746,7 +746,11 @@ test("model picker compares every timed model and only highlights same-route val
 test("model picker spreads real tiers across the triangle and keeps unknown tiers separate", async ({ page }) => {
   await page.route("**/choose/catalog.json", async (route) => {
     const payload = await (await route.fetch()).json();
-    // Freeze one NYTE member outside the routing pools and its ungraded variant.
+    // Freeze the whole chart: live overlays and ranks also compete for label space.
+    payload.decisions = [];
+    payload.fusion_task = null;
+    payload.picker_highlights = [];
+    payload.picker_eci = {};
     payload.picker_grades = { "openai/gpt-6.1-sol": 3 };
     const base = payload.models[0];
     payload.models = ["efficient", "professional", "advanced", "frontier", "other", "openai/gpt-6.1-sol", "openai/gpt-6.1-sol-finetune"].map((id, i) => ({
@@ -1121,6 +1125,18 @@ for (const width of [390, 1110]) {
     await page.setViewportSize({ width, height: 844 });
     await page.goto("/static/choose-app.html");
     await expect(page.locator(".alias-price").first()).toBeVisible();
+    await expect(page.locator("#triangle [data-fusion-id]")).toHaveCount(3);
+    await expect(page.locator("#triangle [data-decision-leader]")).toHaveCount(1);
+    await page.evaluate(async () => { await document.fonts.ready; });
+    const labels = page.locator("#triangle .model-caption");
+    await expect(labels.first()).toBeVisible();
+    const collisions = await labels.evaluateAll((nodes) => {
+      const boxes = nodes.map((node) => node.getBoundingClientRect());
+      return boxes.flatMap((a, i) => boxes.slice(i + 1).flatMap((b, j) =>
+        a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+          ? [[nodes[i].textContent, nodes[i + j + 1].textContent]] : []));
+    });
+    expect(collisions).toEqual([]);
     const chart = await page.locator("#triangle").boundingBox();
     const speed = await page.locator(".plot-caption").boundingBox();
     expect(speed.y).toBeGreaterThanOrEqual(chart.y + chart.height - 1);
