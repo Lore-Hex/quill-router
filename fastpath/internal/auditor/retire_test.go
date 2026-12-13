@@ -288,6 +288,37 @@ func TestRetireSweepScheduleWithInjectedClock(t *testing.T) {
 	}
 }
 
+// TestRetireSweepLoopStopsWakingOnAClosedTick verifies a closed RetireTick
+// wakes the sweep no more: the loop waits for its context alone.
+func TestRetireSweepLoopStopsWakingOnAClosedTick(t *testing.T) {
+	clock := &fakeClock{t: start}
+	st := &fakeRetireStore{blocking: &blocking{}}
+	var reads atomic.Int32
+	tick := make(chan time.Time)
+	close(tick)
+	rt, _, _, _ := newRetireTestRuntime(t, st, clock, func(c *Config) {
+		c.RetireTick = tick
+		c.RetireClock = func() time.Time {
+			reads.Add(1)
+			return clock.now()
+		}
+	})
+	// The closed tick and the ended context are both ready on every pass,
+	// and select picks between them at random, so a loop that swept on a
+	// closed tick would read its clock in about half of these runs.
+	for range 64 {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		rt.runRetire(ctx)
+	}
+	if got := reads.Load(); got != 0 {
+		t.Fatalf("a closed RetireTick woke the sweep: %d clock reads", got)
+	}
+	if got := st.scans(); got != 0 {
+		t.Fatalf("a closed RetireTick ran %d scans", got)
+	}
+}
+
 // TestRetireSweepCountsAndErrorHandling verifies per-lease error isolation,
 // pagination across pages, per-outcome counts, cumulative RetireCounts, and
 // journal logging without workspace ids.

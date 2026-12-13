@@ -136,16 +136,20 @@ open row can keep a lease from retiring.
 What to check:
 
 1. Read the named authorization row by its primary key (`authorization_id` from
-   the alert's `subject`) to find its `workspace_id`, `created_at`, `expires_at`
-   and `settled` state.
+   the alert's `subject`) to find its `workspace_id`, `created_at`, `settled`
+   state and `reservation_id`. When `reservation_id` is set, read that row of
+   `tr_reservation` by its primary key for its `expires_at`: the reaper
+   releases the hold only after it.
 2. Check whether that authorization's settle or reap is stuck: inspect the
    control plane's settle and reap logs for the authorization id (including any
-   `leased_reap_overdue` or `settled_without_intent` lines above) and confirm
-   the auditor is not lagging on the lease's records.
+   `leased_reap_overdue` or `settled_without_intent` lines, whose kinds are in
+   the table below) and confirm the auditor is not lagging on the lease's
+   records.
 3. Run `/opt/fastpath/fastpathctl -database $DB status WORKSPACE` for the row's
    workspace: it reports `ClosedUnretired`, prints `kept_leases` and a
-   `why_not` line naming each lease kept by an open row, and exits 3 until the
-   row settles and the retirement sweep sets `retire_at`.
+   `why_not` line naming each lease kept by an open row (up to the first 100),
+   and exits 3 until the row settles and the retirement sweep sets
+   `retire_at`.
 
 ## The fleet audit
 

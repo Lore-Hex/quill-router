@@ -129,7 +129,8 @@ type Config struct {
 	// yet retired, RetireLimit leases a page; 0 uses DefaultRetireEvery and
 	// DefaultRetireLimit. RetireClock, when set, is the retirement sweep's
 	// clock (Clock otherwise); RetireTick, when set, wakes the retirement
-	// sweep loop in place of a wall-clock ticker.
+	// sweep loop in place of a wall-clock ticker; once it is closed, the loop
+	// waits for its context alone.
 	RetireEvery time.Duration
 	RetireLimit int
 	RetireClock func() time.Time

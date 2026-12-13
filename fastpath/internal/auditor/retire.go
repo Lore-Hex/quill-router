@@ -68,7 +68,13 @@ func (rt *Runtime) runRetire(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ch:
+		case _, ok := <-ch:
+			if !ok {
+				// A closed RetireTick wakes the loop no more: it waits for
+				// ctx alone rather than spinning on the closed channel.
+				ch = nil
+				continue
+			}
 			rt.retireIfDue(ctx)
 		}
 	}
