@@ -163,13 +163,23 @@ def booking_evidence(
     front door answers pending until the auditor has stored the winner, in
     the commit that also books its charge. `before_disposition` runs before
     that read (the pass reserves its reads there)."""
+    return booked_outcome(authorization, settings, before_disposition=before_disposition)[0]
+
+
+def booked_outcome(
+    authorization: Any, settings: Settings, *, before_disposition: Callable[[], None] | None = None,
+) -> tuple[str, str]:
+    """booking_evidence's answer, and with BOOKED what was booked: the
+    authorization's finalization outcome, or for a leased one its
+    disposition's (settled, or reaped_snapshot for a reap that charged its
+    stream's snapshot); "" otherwise."""
     if not authorization.settled:
-        return WAIT
+        return WAIT, ""
     if settled_without_charge(authorization):
-        return DROP
+        return DROP, ""
     envelope = authorization.fastpath_envelope
     if envelope is None:
-        return BOOKED
+        return BOOKED, str(authorization.finalization_outcome or "")
     if before_disposition is not None:
         before_disposition()
     from trusted_router.routes.internal.gateway import _fastpath_front_door
@@ -182,10 +192,10 @@ def booking_evidence(
         answer = client.disposition(envelope=str(envelope))
     except frontdoor.FrontDoorUnavailable as exc:
         log.warning("auto_refill.disposition_unread authorization_id=%s why=%s", authorization.id, exc)
-        return UNANSWERED
+        return UNANSWERED, ""
     if answer.status != frontdoor.SETTLED:
-        return WAIT
-    return BOOKED if answer.outcome in BOOKED_OUTCOMES else DROP
+        return WAIT, ""
+    return (BOOKED, answer.outcome) if answer.outcome in BOOKED_OUTCOMES else (DROP, "")
 
 
 @dataclass(slots=True)
