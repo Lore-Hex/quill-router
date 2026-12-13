@@ -17,6 +17,7 @@ from trusted_router.async_settle_ticket import TicketClaims, verify_lookup_ticke
 from trusted_router.config import Settings
 from trusted_router.errors import api_error, expected_api_error
 from trusted_router.provider_contracts import provider_input_excludes_cache
+from trusted_router.services import shape_counts
 from trusted_router.services.async_settle import CACHE_SECONDS, Runtime, admission_cap
 from trusted_router.services.settle_outbox_drain import spanner_settle_outbox
 from trusted_router.storage import STORE, typed_billing_store
@@ -371,6 +372,7 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
             claims = verify(value, runtime, kind, now)
             if seen is not None:
                 seen.update(claims=claims, value=value)
+            shape_counts.async_settle(value, kind=kind, synchronous=synchronous)
             memory_mode = settings.async_settle_handoff_mode == "memory" and not synchronous
             memory = runtime.memory if memory_mode else None
             if getattr(STORE, "_database", None) is None:

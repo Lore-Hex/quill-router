@@ -10,7 +10,7 @@ from fastapi import Depends, Request, Response
 from trusted_router.config import Settings
 from trusted_router.errors import api_error
 from trusted_router.request_limits import enforce_authenticated_rate_limit
-from trusted_router.scopes import SCOPE_INFERENCE
+from trusted_router.scopes import SCOPE_INFERENCE, batch_marked, batch_only
 from trusted_router.storage import (
     STORE,
     ApiKey,
@@ -245,10 +245,10 @@ def _principal_for_api_key(context: ApiKeyAuthContext) -> Principal:
         raise api_error(401, "Invalid API key", "unauthorized")
     if is_api_key_expired(api_key.expires_at):
         raise api_error(401, "API key expired", "unauthorized")
-    if context.barred:
+    if context.barred or batch_only(api_key) or batch_marked(context.workspace):
         raise api_error(401, "Invalid API key", "unauthorized")
     workspace = context.workspace
-    if workspace is None:
+    if workspace is None or workspace.id != api_key.workspace_id:
         raise api_error(403, "Workspace is unavailable", "forbidden")
     return Principal(
         user=None,

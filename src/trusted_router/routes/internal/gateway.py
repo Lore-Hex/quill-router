@@ -195,12 +195,18 @@ from trusted_router.schemas import (
     GatewaySettleResponse,
     GatewayValidateRequest,
 )
-from trusted_router.scopes import SCOPE_INFERENCE
+from trusted_router.scopes import BATCH_SCOPE, SCOPE_INFERENCE, batch_marked, batch_only
 
 # Stable injected ports also consumed by the byte-pinned gateway regression oracle.
 from trusted_router.security import lookup_hash_api_key as lookup_hash_api_key
 from trusted_router.services import fastpath_frontdoor as _fastpath
-from trusted_router.services import federation, managed_key_cutovers, starter_session_gate
+from trusted_router.services import (
+    federation,
+    leased_wire,
+    managed_key_cutovers,
+    shape_counts,
+    starter_session_gate,
+)
 from trusted_router.services.broadcast import (
     drain_broadcast_queue,
     enqueue_metadata_broadcast,
@@ -722,6 +728,7 @@ async def heartbeat_gateway(
 ) -> dict[str, Any]:
     require_internal_gateway(request, settings)
     if not settings.stage_d_heartbeat_enabled:
+        shape_counts.heartbeat_not_taken("disabled")
         raise api_error(
             503,
             "Stage D heartbeats are disabled",
@@ -762,6 +769,7 @@ def _heartbeat_gateway_sync(
     try:
         started_at = dt.datetime.fromtimestamp(body.started_at_ms / 1000, tz=dt.UTC)
     except (OverflowError, OSError, ValueError) as exc:
+        shape_counts.heartbeat_not_taken("bad_started_at")
         raise api_error(400, "started_at_ms is invalid", ErrorType.BAD_REQUEST) from exc
     canonical_body = json.dumps(
         body.model_dump(exclude_none=True),
@@ -800,6 +808,9 @@ def _heartbeat_gateway_sync(
             running=min(int(result.running_micro), int(result.cap_micro)),
             trace_id=_cloud_trace_id(request),
         )
+    shape_counts.heartbeat_accepted(
+        leased=authorization.fastpath_envelope is not None, replay=bool(result.replay),
+    )
     return {
         "accepted": True,
         "seq": int(result.seq),
@@ -839,11 +850,12 @@ def _forward_leased_heartbeat(
     if forwarded.deadline is not None:
         return fastpath_heartbeat.epoch_millis(forwarded.deadline)
     if forwarded.reason is not None:
-        raise _heartbeat_rejection(forwarded.reason)
+        raise _heartbeat_rejection(forwarded.reason, by="owner")
     # fastpath_heartbeat.forward logged why the owner did not answer; the
     # enclave retries this 503 within its budget. It is not a Sentry error.
     if forwarded.owner_retry:
         _log_heartbeat_owner_retry(authorization.id, seq=int(body.seq), trace_id=trace_id)
+    shape_counts.heartbeat_owner_unavailable()
     raise expected_api_error(
         503,
         "Stage D heartbeat owner unavailable; retry",
@@ -1070,7 +1082,11 @@ def _gateway_authorization_by_gateway_request_id_sync(
     )
 
 
-def _heartbeat_rejection(reason: str) -> Exception:
+def _heartbeat_rejection(reason: str, *, by: str = "python") -> Exception:
+    """The refusal to raise, counted by who refused and why (step 1 of
+    docs/design/fast-admission-terminals.md): Python, by the route's checks
+    or the row's transaction, or the lease's owner."""
+    shape_counts.heartbeat_refused(reason, by=by)
     code = 404 if reason == "unknown_authorization" else 401 if reason == "boot_not_accepted" else 409
     return api_error(
         code,
@@ -1228,7 +1244,7 @@ def _authorize_gateway_sync_impl(
             speculation_shadow.boot_verified(boot_context["boot_verified"], boot_auth.kid if boot_auth is not None else "")
     workspace = metadata.workspace if metadata is not None else STORE.get_workspace(api_key.workspace_id)
     gateway_timing_phase("routing_ms")
-    if workspace is None:
+    if workspace is None or workspace.id != api_key.workspace_id:
         raise api_error(403, "Workspace is unavailable", ErrorType.FORBIDDEN)
     if workspace_billing_paused(workspace):
         if settings.speculative_provider_shadow_enabled:
@@ -2631,7 +2647,7 @@ def _gateway_validate_sync(
         raise api_error(401, "Invalid API key", ErrorType.INVALID_API_KEY)
     _assert_gateway_key_scope(api_key)
     workspace = STORE.get_workspace(api_key.workspace_id)
-    if workspace is None:
+    if workspace is None or workspace.id != api_key.workspace_id:
         raise api_error(403, "Workspace is unavailable", ErrorType.FORBIDDEN)
     assert_workspace_billing_active(workspace)
     from trusted_router.services.gateway_contract_warnings import report_gateway_contract_rejection
@@ -2679,6 +2695,9 @@ def _gateway_key_info_sync(
     if api_key is None or api_key.disabled or is_api_key_expired(api_key.expires_at):
         raise api_error(401, "Invalid API key", ErrorType.INVALID_API_KEY)
     _assert_gateway_key_scope(api_key)
+    workspace = STORE.get_workspace_for_owner_check(api_key.workspace_id)
+    if workspace is None or workspace.id != api_key.workspace_id or batch_marked(workspace):
+        raise api_error(403, "Workspace is unavailable", ErrorType.FORBIDDEN)
     from trusted_router.routes.keys import self_key_shape
 
     return {"data": self_key_shape(api_key)}
@@ -2920,12 +2939,18 @@ def register(router: APIRouter) -> None:
 def _gateway_authorize_metadata(
     body: GatewayAuthorizeRequest, *, boot_kid: str | None = None,
 ) -> tuple[Any, Any, dict[str, Any] | None, Any]:
-    # Hash-based callers retain their existing precedence/fallback semantics.
+    # Preserve hash-first lookup. When both selectors resolve, require agreement.
     # Enclaves send lookup hashes; Spanner can hydrate that entire chain at once.
     resolve = getattr(STORE, "gateway_api_key_auth_context", None)
     if not body.api_key_hash and body.api_key_lookup_hash and callable(resolve):
         context = resolve(body.api_key_lookup_hash, boot_kid=boot_kid)
         api_key = context.api_key if context is not None else None
+        if api_key is not None and api_key.lookup_hash != body.api_key_lookup_hash:
+            raise api_error(401, "Invalid API key", ErrorType.INVALID_API_KEY)
+        if context is not None and context.workspace is not None and (
+            context.workspace.id != context.api_key.workspace_id or batch_marked(context.workspace)
+        ):
+            raise api_error(403, "Workspace is unavailable", ErrorType.FORBIDDEN)
         if api_key is not None and not getattr(api_key, "federated_home", ""):
             return api_key, context, context.byok_rows, context
         # Home revalidation may replace the key AND the shadow workspace.
@@ -3409,6 +3434,10 @@ def _gateway_authorize_response(
             federated=async_federated, replay=idempotent_replay, effective_at=async_effective_at,
         )
     if async_request is not None:
+        leased_wire.authorized(
+            authorization, header=async_request.headers.getlist("X-TR-Settlement-Mode") == ["async-v1"],
+            replay=idempotent_replay, additions=async_additions,
+        )
         try:
             _v2_authorize_hook(settings, async_request, async_body, authorization, async_additions,
                 endpoint_candidates, async_federated, idempotent_replay)
@@ -3901,8 +3930,12 @@ def _api_key_for_gateway_lookup(
     api_key = None
     if api_key_hash:
         api_key = STORE.get_key_by_hash(api_key_hash)
+        if api_key is not None and api_key.hash != api_key_hash:
+            raise api_error(401, "Invalid API key", ErrorType.INVALID_API_KEY)
     if api_key is None and api_key_lookup_hash:
         api_key = STORE.get_key_by_lookup_hash(api_key_lookup_hash)
+    if api_key is not None and api_key_lookup_hash and api_key.lookup_hash != api_key_lookup_hash:
+        raise api_error(401, "Invalid API key", ErrorType.INVALID_API_KEY)
     if api_key is not None and not getattr(api_key, "federated_home", ""):
         return api_key
     if not api_key_lookup_hash:
@@ -3922,7 +3955,7 @@ def _assert_gateway_key_scope(api_key: Any) -> None:
     enforced".
     """
     scopes = frozenset(api_key.scopes)
-    if scopes and SCOPE_INFERENCE not in scopes:
+    if batch_only(api_key) or (scopes and SCOPE_INFERENCE not in scopes):
         raise api_error(
             403,
             f"API key is missing required scope: {SCOPE_INFERENCE}",
@@ -4005,6 +4038,8 @@ def _federated_key_still_valid(cached: Any | None, lookup_hash: str) -> Any | No
     that is a verdict, not an outage. The negative cache in
     services/federation.py bounds how often a revoked key can ask.
     """
+    if cached is not None and batch_only(cached):
+        raise api_error(403, "API key is unavailable", ErrorType.FORBIDDEN)
     settings = get_settings()
     home = getattr(settings, "federation_home_base_url", "") or ""
     token = getattr(settings, "federation_home_token", "") or ""
@@ -4046,7 +4081,17 @@ def _federated_key_still_valid(cached: Any | None, lookup_hash: str) -> Any | No
         # Home genuinely does not know it: never issued, or REVOKED. Either
         # way this plane must stop serving it, cached copy or not.
         return None
-    return STORE.upsert_federated_api_key(record)
+    if (record.get("lookup_hash") != lookup_hash
+            or type(record.get("key_hash")) is not str or not record["key_hash"]
+            or type(record.get("workspace_id")) is not str or not record["workspace_id"]):
+        raise api_error(401, "Invalid API key", ErrorType.INVALID_API_KEY)
+    if record.get("batch_restriction") is not None or BATCH_SCOPE in (record.get("scopes") or ()):
+        raise api_error(403, "API key is unavailable", ErrorType.FORBIDDEN)
+    refreshed = STORE.upsert_federated_api_key(record)
+    if (refreshed.lookup_hash != lookup_hash or refreshed.hash != record.get("key_hash")
+            or refreshed.workspace_id != record.get("workspace_id") or batch_only(refreshed)):
+        raise api_error(401, "Invalid API key", ErrorType.INVALID_API_KEY)
+    return refreshed
 
 
 def _federated_record_age_seconds(api_key: Any | None) -> float:
@@ -4402,6 +4447,7 @@ def _settle_gateway_with_admission_sync(
         subject,
         limit=settings.settle_per_key_inflight_limit,
     ):
+        shape_counts.older_settle_not_admitted()
         logger.warning(
             "billing.settle_admission_limited",
             extra={
@@ -4465,6 +4511,7 @@ def _settle_gateway_authorization(
             capture_authorization(authorization)
         except Exception:  # noqa: S110 - diagnostic failure cannot affect billing
             pass
+    shape_counts.older_settle(body, authorization, success=success)
     if authorization.settled:
         try:
             _v2_capture_hook(settings, authorization, body, None, None, replay=True)
@@ -6048,6 +6095,9 @@ def _settle_leased_authorization(
     )
     if settle_intent is None:
         raise unavailable
+    # When the settle arrived, for its count (services/leased_wire): read
+    # before the lease is asked, which can take the time a ticket has left.
+    arrived = dt.datetime.now(dt.UTC)
     charge = fastpath_settle.charge_for(success=success, actual_cost=actual_cost, selected_usage_type=selected_usage_type)
     intent = dataclasses.replace(settle_intent, actual_cost_micro=charge)
     try:
@@ -6122,6 +6172,11 @@ def _settle_leased_authorization(
         return {"data": _already_settled_gateway_data(refreshed)}
     _finalize, finalized = result
     _release_user_model_slot_safely(finalized)
+    if decision.success and decision.outcome is None:
+        leased_wire.settled(
+            authorization, wire=leased_wire.WIRE_OLDER, settings=settings, arrived_at=arrived,
+            closed=decision.closed,
+        )
     if decision.success and decision.outcome is None and customer_billing_event:
         # The window usage is booked in the commit above, so an alert-only
         # key's crossing is visible to the alert check, as after today's settle.

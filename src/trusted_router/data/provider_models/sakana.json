@@ -59,15 +59,15 @@
       "created": 1785715200,
       "routable": false,
       "routable_reason": "provider-geographic-restriction",
-      "input_token_price_per_m": 950000,
-      "output_token_price_per_m": 4000000,
-      "cached_input_token_price_per_m": 150000,
+      "input_token_price_per_m": 1900000,
+      "output_token_price_per_m": 6000000,
+      "cached_input_token_price_per_m": 300000,
       "max_output_tokens": 65536
     }
   ],
   "source": "https://api.sakana.ai/v1/models",
   "pricing_source": "https://console.sakana.ai/pricing",
-  "generated_at": "2026-11-30T22:28:43Z",
+  "generated_at": "2026-12-13T05:58:04Z",
   "price_scale": "microdollars_per_million",
   "model_count": 2
 }

@@ -146,6 +146,23 @@ def test_picker_grades_follow_the_index_without_rewriting_route_membership(clien
             assert model["quality"] is None
 
 
+def test_picker_variants_follow_base_grade_only() -> None:
+    grades = choose_catalog._picker_grades()
+    grouped = choose_catalog._PICKER_GRADE_VARIANTS
+    assert grades["deepseek/deepseek-v4.1-flash-1017"] == grades["deepseek/deepseek-v4-1-flash"]
+    assert grades["deepseek/deepseek-v4-1-flash-uncensored"] == grades["deepseek/deepseek-v4.1-flash-1017"]
+    assert grades["lyber/ergo-abliterated"] == grades["amazon/ergo"]
+    seen: set[str] = set()
+    for base, variants in grouped.items():
+        for variant in variants:
+            assert variant not in seen and variant not in grouped
+            seen.add(variant)
+            assert grades.get(variant) == grades.get(base)
+    # No substring matching or guesses for an unknown underlying checkpoint.
+    assert "deepseek/deepseek-v4-1-flash-unrelated" not in grades
+    assert "abliteration/abliterated-model" not in grades
+
+
 def test_choose_catalog_never_inherits_privacy_from_another_provider(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:

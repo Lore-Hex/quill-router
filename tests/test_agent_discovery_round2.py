@@ -333,4 +333,4 @@ def test_sameAs_lists_the_profiles_we_actually_own(client: TestClient) -> None:
     node = next(n for n in graph.get("@graph", [graph]) if n.get("@type") == "Organization")
 
     assert "https://github.com/Lore-Hex" in node["sameAs"]
-    assert "https://www.linkedin.com/company/trustedrouter" in node["sameAs"]
+    assert "https://www.linkedin.com/company/nytokenexchange" in node["sameAs"]

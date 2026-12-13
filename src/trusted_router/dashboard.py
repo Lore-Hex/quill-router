@@ -3783,10 +3783,8 @@ def _organization_node(settings: Settings) -> dict[str, object]:
         # returns zero results) — add the Wikidata URI here once one exists.
         "sameAs": [
             "https://github.com/Lore-Hex",
-            # Verified 2026-08-24 rather than assumed: LinkedIn answers 200 for
-            # company slugs that do not exist, so a status check proves nothing.
-            # This one's og:title is "TrustedRouter | LinkedIn".
-            "https://www.linkedin.com/company/trustedrouter",
+            # Verified the page title "NY Token Exchange | LinkedIn" on 2026-12-12.
+            "https://www.linkedin.com/company/nytokenexchange",
             "https://x.com/trustedrouter",
             f"https://{domain}/trust",
         ],

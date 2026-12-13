@@ -273,19 +273,17 @@ def _configure_application_logging() -> None:
     app_logger.disabled = False
     app_logger.setLevel(logging.INFO)
     app_logger.propagate = True
-    if any(
+    if not any(
         getattr(handler, _APP_CONSOLE_HANDLER_MARKER, False)
         for handler in app_logger.handlers
     ):
-        return
-
-    handler = logging.StreamHandler(sys.stderr)
-    handler.setLevel(logging.INFO)
-    handler.setFormatter(
-        _ApplicationConsoleFormatter("%(levelname)s %(name)s %(message)s")
-    )
-    setattr(handler, _APP_CONSOLE_HANDLER_MARKER, True)
-    app_logger.addHandler(handler)
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setLevel(logging.INFO)
+        handler.setFormatter(
+            _ApplicationConsoleFormatter("%(levelname)s %(name)s %(message)s")
+        )
+        setattr(handler, _APP_CONSOLE_HANDLER_MARKER, True)
+        app_logger.addHandler(handler)
 
 
 def _v2_install_hook(app: Any, settings: Settings, backend: Any, workspace: str) -> None:
@@ -381,6 +379,14 @@ def create_app(
     @app.on_event("shutdown")
     async def _close_post_commit() -> None:
         close_post_commit()
+
+    if surface in {"combined", "internal"}:
+
+        @app.on_event("startup")
+        async def _start_shape_counts() -> None:
+            from trusted_router.services import shape_counts
+
+            shape_counts.start()
 
     if surface in {"combined", "internal"} and settings.speculative_provider_shadow_enabled:
         from trusted_router.services.speculation_shadow import install

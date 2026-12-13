@@ -577,6 +577,8 @@ func TestPythonsInFlightRefusalOfAnInFlightPassIsAPass(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
 	inFlight := errorBody(429, "rate_limited", "Too many concurrent requests for this API key")
+	inFlightReserve := errorBody(429, "rate_limited", "Too many concurrent reserves for this API key")
+	unknownRateLimited := errorBody(429, "rate_limited", "Too many concurrent writes for this API key")
 	for _, tc := range []struct {
 		name    string
 		atLimit bool // a request of the key holds the one slot
@@ -588,21 +590,30 @@ func TestPythonsInFlightRefusalOfAnInFlightPassIsAPass(t *testing.T) {
 		late    bool // Python's cache eviction happens before the shadow lookup
 	}{
 		{"in_flight_refusal", true, 429, inFlight, PassInFlightKey, ClassGoPassed + "." + PassInFlightKey, false, false},
+		{"in_flight_reserve_refusal", true, 429, inFlightReserve, PassInFlightKey, ClassGoPassed + "." + PassInFlightKey, false, false},
 		{"payment_required", true, 402, errorBody(402, "payment_required", "Insufficient credits"), PassInFlightKey,
 			ClassWouldAdmit + ".402.payment_required", true, false},
 		{"payment_required_after_eviction", true, 402, errorBody(402, "payment_required", "Insufficient credits"), PassInFlightKey,
 			"stale.key", false, true},
 		{"ingress_limiter", true, 429, errorBody(429, "rate_limited", "Rate limit exceeded"), PassInFlightKey,
 			ClassWouldAdmit + ".429.rate_limited", true, false},
+		{"unknown_rate_limited", true, 429, unknownRateLimited, PassInFlightKey,
+			ClassWouldAdmit + ".429.rate_limited", true, false},
 		{"window", true, 429, errorBody(429, "key_window_limit_exceeded", "API key daily spend limit exceeded; x"),
 			PassInFlightKey, ClassWouldAdmit + ".429.key_window_limit_exceeded", true, false},
 		{"owner_busy", false, 429, inFlight, PassOwnerBusy, ClassInFlightUnchecked + "." + PassOwnerBusy, false, false},
+		{"owner_busy_reserve", false, 429, inFlightReserve, PassOwnerBusy, ClassInFlightUnchecked + "." + PassOwnerBusy, false, false},
 		{"owner_off", false, 429, inFlight, PassOwnerOff, ClassInFlightUnchecked + "." + PassOwnerOff, false, false},
+		{"owner_off_reserve", false, 429, inFlightReserve, PassOwnerOff, ClassInFlightUnchecked + "." + PassOwnerOff, false, false},
 		{"owner_off_payment_required", false, 402, errorBody(402, "payment_required", "Insufficient credits"), PassOwnerOff,
 			ClassWouldAdmit + ".402.payment_required", true, false},
 		{"owner_off_ingress_limiter", false, 429, errorBody(429, "rate_limited", "Rate limit exceeded"), PassOwnerOff,
 			ClassWouldAdmit + ".429.rate_limited", true, false},
+		{"owner_off_unknown_rate_limited", false, 429, unknownRateLimited, PassOwnerOff,
+			ClassWouldAdmit + ".429.rate_limited", true, false},
 		{"workspace_not_enabled", false, 429, inFlight, PassWorkspaceNotEnabled,
+			ClassInFlightUnchecked + "." + PassWorkspaceNotEnabled, false, false},
+		{"workspace_not_enabled_reserve", false, 429, inFlightReserve, PassWorkspaceNotEnabled,
 			ClassInFlightUnchecked + "." + PassWorkspaceNotEnabled, false, false},
 		{"workspace_not_enabled_payment_required", false, 402, errorBody(402, "payment_required", "Insufficient credits"),
 			PassWorkspaceNotEnabled, ClassWouldAdmit + ".402.payment_required", true, false},

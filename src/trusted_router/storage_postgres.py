@@ -207,6 +207,7 @@ from trusted_router.storage_models import (
     iso_now,
     normalize_provider_access_role,
     normalize_provider_access_slug,
+    owner_workspace_record,
     refreshed_shadow,
     shard_pause_causes,
     utcnow,
@@ -1928,6 +1929,9 @@ class PostgresStore(OperationalAnalyticsReads):
         if workspace is None or workspace.deleted:
             return None
         return workspace
+
+    def get_workspace_for_owner_check(self, workspace_id: str) -> Workspace | None:
+        return owner_workspace_record(self._read_entity("workspace", workspace_id, Workspace))
 
     def update_workspace(
         self,

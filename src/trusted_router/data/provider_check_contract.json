@@ -229,7 +229,7 @@
     "model_id_pattern": "^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._/-]*$",
     "owner_pattern": "^[a-z0-9][a-z0-9._-]*$"
   },
-  "contract_version": "3cdd8c294af531ba6dab85d54d894f489bbe736e9c53733ebab8be68d0be8cd5",
+  "contract_version": "f951477a14870cfae49332565fa251f0f3f9aa7e3d116cbbfb17b7e3acebe66d",
   "decision_tables": [
     {
       "max_tokens": 512,
@@ -3831,7 +3831,7 @@
   ],
   "prompts": {
     "pong": "reply exactly PONG",
-    "throughput": "Write a 750-word guide in English to organizing a community library. Write five sections of about 150 words each: choosing books, arranging shelves, lending, volunteer shifts, and events. Give a concrete example in each section. Start directly with the guide. No preamble or word count."
+    "throughput": "Draft a plain English handbook for new library volunteers. Write a heading and a short paragraph of about four sentences for each topic, including a practical tip. Start directly with the first heading. Topics: Welcome desk, Library cards, Returns, Shelving, Donations, Study rooms, Computers, Story time, Closing duties."
   },
   "rotation_errors": {
     "classification": [
