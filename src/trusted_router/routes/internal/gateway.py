@@ -6611,10 +6611,10 @@ def _get_byok_provider(
     return None
 
 
-def _authorized_endpoint_ids(authorization: Any) -> list[str]:
-    authorized_endpoint_ids: list[str] = authorization.candidate_endpoint_ids or []
-    if not authorized_endpoint_ids and authorization.endpoint_id:
-        authorized_endpoint_ids = [authorization.endpoint_id]
+def _authorized_endpoint_ids(authorization: Any) -> set[str]:
+    authorized_endpoint_ids: set[str] = set(authorization.candidate_endpoint_ids or ())
+    if authorization.endpoint_id:
+        authorized_endpoint_ids.add(authorization.endpoint_id)
     return authorized_endpoint_ids
 
 
