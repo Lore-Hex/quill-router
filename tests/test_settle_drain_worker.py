@@ -1265,3 +1265,91 @@ def test_workspace_wait_timing_excludes_wait_and_capacity_parser_accepts_it(
     assert parsed['service_seconds'] == .625
     assert parsed['observed_at'] == 123.
     assert parsed['wait_seconds'] == '3.000000'
+
+
+def test_worker_registry_tracks_alive_finished_restart_and_start_failure(monkeypatch):
+    from trusted_router.services import settle_drain_observability as obs
+
+    monkeypatch.setattr(worker, '_STARTED_WORKERS', [])
+    monkeypatch.setattr(obs, 'install_logging', lambda: (lambda: None))
+    monkeypatch.setattr(obs, 'init_alerting', lambda _settings: (lambda: None))
+    monkeypatch.setattr(worker, 'monitor_worker', lambda *args: None)
+    monkeypatch.setattr(worker, 'run_worker', lambda _settings, stop, **_kw: stop.wait(5))
+
+    pre_start_checks: list[bool] = []
+    fail_start = False
+    real_start = threading.Thread.start
+
+    def intercepted_start(self: threading.Thread) -> None:
+        if self.name == 'settle-drain-loop':
+            pre_start_checks.append(worker.all_workers_finished())
+            if fail_start:
+                raise RuntimeError('cannot start worker')
+        real_start(self)
+
+    monkeypatch.setattr(threading.Thread, 'start', intercepted_start)
+    app = worker.create_worker_app(config())
+
+    # Cycle 1: before start() runs, thread is not alive and finished is unset.
+    with TestClient(app):
+        pass
+    assert worker.all_workers_finished() is True
+
+    # Cycle 2 on the same app: worker_finished.clear() resets the event before append,
+    # and a start() failure re-raises and removes the failed entry.
+    fail_start = True
+    with pytest.raises(RuntimeError, match='cannot start worker'), TestClient(app):
+        pass
+    assert pre_start_checks == [False, False]
+    assert worker.all_workers_finished() is True
+
+
+def test_worker_cleanup_runs_only_on_shutdown_including_late_exit(monkeypatch):
+    from trusted_router.services import settle_drain_observability as obs
+
+    cleaned: list[str] = []
+    monkeypatch.setattr(worker, '_STARTED_WORKERS', [])
+    monkeypatch.setattr(obs, 'install_logging', lambda: (lambda: cleaned.append('logging')))
+    monkeypatch.setattr(obs, 'init_alerting', lambda _settings: (lambda: cleaned.append('alerting')))
+    monkeypatch.setattr(worker, 'monitor_worker', lambda *args: None)
+
+    # 1. Early worker exit while stop is unset does not tear down logging/alerting before shutdown.
+    early_started = threading.Event()
+    early_threads: list[threading.Thread] = []
+
+    def early_exit(_settings, _stop, **_kw):
+        early_threads.append(threading.current_thread())
+        early_started.set()
+
+    monkeypatch.setattr(worker, 'run_worker', early_exit)
+    app_early = worker.create_worker_app(config())
+    with TestClient(app_early):
+        assert early_started.wait(5.0)
+        early_threads[0].join(5.0)
+        assert not early_threads[0].is_alive()
+        assert cleaned == []
+    assert cleaned == ['alerting', 'logging']
+
+    # 2. Worker that outlives SHUTDOWN_JOIN_SECONDS runs deferred cleanup on exit.
+    cleaned.clear()
+    entered, release = threading.Event(), threading.Event()
+    late_threads: list[threading.Thread] = []
+
+    def late_exit(_settings, _stop, **_kw):
+        late_threads.append(threading.current_thread())
+        entered.set()
+        release.wait()
+
+    monkeypatch.setattr(worker, 'run_worker', late_exit)
+    monkeypatch.setattr(worker, 'SHUTDOWN_JOIN_SECONDS', 0.0)
+    app_late = worker.create_worker_app(config())
+    try:
+        with TestClient(app_late):
+            assert entered.wait(5.0)
+        assert cleaned == []
+    finally:
+        release.set()
+        for t in late_threads:
+            t.join(5.0)
+    assert not late_threads[0].is_alive()
+    assert cleaned == ['alerting', 'logging']
