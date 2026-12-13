@@ -137,9 +137,9 @@
         "top_logprobs",
         "top_p"
       ],
-      "input_token_price_per_m": 889200,
-      "output_token_price_per_m": 4300000,
-      "cached_input_token_price_per_m": 209900
+      "input_token_price_per_m": 630000,
+      "output_token_price_per_m": 3500000,
+      "cached_input_token_price_per_m": 150000
     },
     {
       "display_name": "GLM 5.2",
@@ -372,6 +372,6 @@
       "cached_input_token_price_per_m": 6000
     }
   ],
-  "generated_at": "2026-12-13T02:52:31Z",
+  "generated_at": "2026-12-13T05:07:49Z",
   "model_count": 8
 }
