@@ -211,7 +211,7 @@ REVIEWED_FINGERPRINTS = {
     ('src/trusted_router/storage_gcp_strict_budget.py', 'reserve_strict_key'): "3d24b509fb73e3daaf39a79af9cb47abe527eb4b6e005bda7c4c7452aecba872",
     ('src/trusted_router/storage_postgres.py', 'PostgresStore.reserve_key_limit.reserve'): "eb608a54c788aa5cc60c0a28b35671d8ad0566707bfe8c813c616053e296f584",
     ('src/trusted_router/storage_gcp_key_shard_admin.py', 'reshard_key_usage.txn'): "0ab5dd1203ecd1e7426f00f4216147cef7efb96d45889431f83a5fc687e7c9a7",
-    ('src/trusted_router/storage_gcp_speculation_shadow.py', 'SpannerSpeculationShadow.resolve'): "28252a418604bdebd80aa1bcb42844f9373430126268aea2458d620a7fb0e3a3",
+    ('src/trusted_router/storage_gcp_speculation_shadow.py', 'SpannerSpeculationShadow.resolve'): "cc4882b4a82c2263e9004d90006842b0e0614b2ea30319c7dedefc43502ccda4",
     ('scripts/backfill_leased_key_usage.py', 'read_key_counters'): "1442b6c8270aa5edb722f0eb6c045c1d403d9aadb0bed1b74301cdffc99919b5",
     ('src/trusted_router/storage_gcp_key_escrow.py', 'rebalance_key_limit_headroom.read_counters'): "81f77a1f338a4affda0c3e180de41e555d5a596b5cfb8c95630616ce0f74f55a",
     ('scripts/expand_billing_shards.py', 'Reader.plan'): "ec1bca6cb2f5a7765c27eef7755a48f0158758c955780c9c43fa117259d67574",

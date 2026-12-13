@@ -12,6 +12,7 @@ from typing import Any
 
 from google.cloud.spanner_v1 import COMMIT_TIMESTAMP, KeySet
 
+from trusted_router.scopes import batch_marked, batch_only
 from trusted_router.services.speculation_shadow import TABLES, ShadowMiss, canonical
 from trusted_router.services.speculation_shadow import identity as shadow_identity
 from trusted_router.storage_gcp_counters import credit_shard_count
@@ -87,12 +88,12 @@ class SpannerSpeculationShadow:
             if not reference or not isinstance(reference.get("key_id"), str):
                 raise ShadowMiss("key-unresolved")
             key = self.backend._read_entity_from(snapshot, "api_key", reference["key_id"], ApiKey)
-            if key is None or key.lookup_hash != lookup:
+            if key is None or key.lookup_hash != lookup or batch_only(key):
                 raise ShadowMiss("key-unresolved")
             ws = key.workspace_id
             account = self.backend._read_entity_from(snapshot, "credit", ws, CreditAccount)
             workspace = self.backend._read_entity_from(snapshot, "workspace", ws, Workspace)
-            if account is None or workspace is None or getattr(workspace, "deleted", False):
+            if account is None or workspace is None or workspace.id != ws or batch_marked(workspace) or getattr(workspace, "deleted", False):
                 raise ShadowMiss("workspace-unresolved")
             count = credit_shard_count(account)
             rows = list(snapshot.execute_sql(
