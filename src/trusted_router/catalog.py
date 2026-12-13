@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
-from trusted_router import design_billing, featherless_on_demand
+from trusted_router import design_billing
 from trusted_router.catalog_aliases import model_display_name
 from trusted_router.catalog_capabilities import (
     manifest_supported_parameters,
@@ -452,22 +453,27 @@ def _announced_customer_tier(price: ProviderPrice, *, input_only: bool) -> tuple
     )
 
 
+# Only the request handler may fetch a quote. Offline catalog consumers
+# see no additional models and have no dependency on the pricing client.
+FEATHERLESS_QUOTE: ContextVar[tuple[Model, ModelEndpoint] | None] = ContextVar(
+    "featherless_quote", default=None,
+)
+
+
 def request_model(model_id: str) -> Model | None:
     """Look up one user-selected model without adding it to automatic pools."""
-    if model_id.startswith(featherless_on_demand.PREFIX):
-        endpoint = featherless_on_demand.resolve(model_id)
-        if endpoint is None or not endpoint.catalog_is_current():
-            return None
-        return featherless_on_demand.as_model(endpoint)
+    pair = FEATHERLESS_QUOTE.get()
+    if pair is not None and pair[0].id == model_id:
+        return pair[0]
     return MODELS.get(model_id)
 
 
 def endpoints_for_model(
     model_id: str, *, at: datetime | str | None = None,
 ) -> list[ModelEndpoint]:
-    if model_id.startswith(featherless_on_demand.PREFIX):
-        endpoint = featherless_on_demand.resolve(model_id)
-        return [endpoint] if endpoint and endpoint.catalog_is_current() else []
+    pair = FEATHERLESS_QUOTE.get()
+    if pair is not None and pair[0].id == model_id:
+        return [pair[1]]
     endpoints: list[ModelEndpoint] = []
     for endpoint in MODEL_ENDPOINTS.values():
         if endpoint.model_id != model_id:
@@ -487,8 +493,9 @@ def endpoints_for_model(
 def endpoint_for_id(endpoint_id: str | None) -> ModelEndpoint | None:
     if endpoint_id is None:
         return None
-    if endpoint_id.startswith(featherless_on_demand.PREFIX) and endpoint_id.endswith(featherless_on_demand.SUFFIX):
-        return featherless_on_demand.resolve(endpoint_id.removesuffix(featherless_on_demand.SUFFIX))
+    pair = FEATHERLESS_QUOTE.get()
+    if pair is not None and pair[1].id == endpoint_id:
+        return pair[1]
     return MODEL_ENDPOINTS.get(endpoint_id)
 
 

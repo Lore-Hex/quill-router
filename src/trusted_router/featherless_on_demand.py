@@ -6,7 +6,6 @@ import json
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import replace
 from decimal import Decimal, DecimalException
 from functools import lru_cache
@@ -15,6 +14,7 @@ from threading import BoundedSemaphore
 from typing import Any
 from urllib.parse import quote
 
+from trusted_router.catalog import FEATHERLESS_QUOTE, MODEL_ENDPOINTS
 from trusted_router.catalog_data import Model, ModelEndpoint
 from trusted_router.pricing import _customer_price, _flat_tier
 from trusted_router.provider_contracts import provider_route_reviewed_hold
@@ -26,7 +26,6 @@ SNAPSHOT_REASON = "featherless_quote"
 _COMPONENT = r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}"
 _NATIVE = re.compile(rf"{_COMPONENT}/{_COMPONENT}")
 _CREDENTIAL_SHAPED = re.compile(r"(?:^|/)(?:hf_|sk-|gh[pors]_|AIza|AKIA)[A-Za-z0-9_-]{20,}")
-_BOUND: ContextVar[ModelEndpoint | None] = ContextVar("featherless_quote", default=None)
 _LOOKUPS = BoundedSemaphore(8)
 _DISCOVERY = BoundedSemaphore(2)
 
@@ -151,8 +150,6 @@ def _quote(mid: str, *, discovery: bool) -> ModelEndpoint | None:
     if canonical:
         # Prefixing an already curated name must never bypass a hold or
         # change its qualified price, including negotiated cache discounts.
-        from trusted_router.catalog import MODEL_ENDPOINTS
-
         regular = MODEL_ENDPOINTS.get(canonical + SUFFIX)
         if regular is None or regular.upstream_id != native or not regular.catalog_is_current():
             return None
@@ -167,16 +164,11 @@ def quoted(mid: str, *, discovery: bool = False) -> Iterator[ModelEndpoint | Non
         yield None
         return
     endpoint = _quote(mid, discovery=discovery)
-    token = _BOUND.set(endpoint)
+    token = FEATHERLESS_QUOTE.set((as_model(endpoint), endpoint) if endpoint else None)
     try:
         yield endpoint
     finally:
-        _BOUND.reset(token)
-
-
-def resolve(mid: str) -> ModelEndpoint | None:
-    endpoint = _BOUND.get()
-    return endpoint if endpoint and endpoint.model_id == mid else None
+        FEATHERLESS_QUOTE.reset(token)
 
 
 def frozen(authorization: Any, endpoint_id: str) -> ModelEndpoint | None:

@@ -7,7 +7,7 @@
 {% block body %}
 <section class="fl-directory" aria-labelledby="fl-title">
   <a href="/providers/featherless">Featherless</a> / Community models
-  <h1 id="fl-title"><img src="{{ provider_logo_url('featherless') }}" alt="" width="48" height="48">Featherless model directory</h1>
+  <h1 id="fl-title"><img src="{{ provider_logo_url('featherless') }}" alt="Featherless logo" width="48" height="48">Featherless model directory</h1>
   <p>{{ "{:,}".format(count) }} names from the <time datetime="{{ as_of }}">{{ as_of }}</time> snapshot. Availability can change. These models are priced on demand, without scheduled uptime or throughput checks. <a href="/docs#featherless">API example</a></p>
   <form role="search" action="/providers/featherless/models">
     <input type="search" name="q" value="{{ query }}" maxlength="210" placeholder="Publisher or model name" aria-label="Publisher or model name">

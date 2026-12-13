@@ -74,6 +74,14 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
     routes = sorted([path, sorted(getattr(route, "methods", []) or []),
                      getattr(getattr(route, "endpoint", None), "__qualname__", "")]
                     for path, route in effective_routes(app))
+    # The public directory and its slash alias must never be registered on
+    # the internal, control, actions or isolated settlement surfaces.
+    for path in ("/providers/featherless/models", "/providers/featherless/models/"):
+        directory = [path, ["GET", "HEAD"], "register_public_routes.<locals>.featherless_directory"]
+        published = evidence_surface in {"combined", "public", "observer"}
+        assert routes.count(directory) == int(published)
+        if published:
+            routes.remove(directory)
     # Pin these two public-document redirects to the observer only; all
     # remaining routes must still match the complete frozen inventory.
     for path in ("/openapi.json", "/bedrock-group-buy"):
