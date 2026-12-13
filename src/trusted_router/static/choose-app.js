@@ -292,16 +292,16 @@
     };
   }
 
-  function timedOffer(facts, score, valueOnly = false) {
+  function timedOffer(facts, score) {
     let best = null;
     for (const endpoint of facts.endpoints) {
       const ms = routeTime(endpoint, state.metric);
       if (!ms) continue;
-      if (valueOnly && (endpoint.usage_type !== "Credits" || routePrice(endpoint) > VALUE_PRICE_LIMIT
-          || ms > speedLevels()[0].limit)) continue;
       const speed = score(endpoint);
+      const compare = best && (routePrice(endpoint) - routePrice(best.endpoint)
+        || Number(best.endpoint.usage_type === "Credits") - Number(endpoint.usage_type === "Credits"));
       if (!best || speed > best.speed || (speed === best.speed && (ms < best.ms
-          || (ms === best.ms && routePrice(endpoint) < routePrice(best.endpoint))))) {
+          || (ms === best.ms && compare < 0)))) {
         best = { ms, endpoint, speed };
       }
     }
@@ -483,16 +483,12 @@
   }
 
   // Only the route with the quoted price and qualifying time can earn a value marker.
-  function comparisonRoute(facts, score) {
-    const offer = timedOffer(facts, score, true);
-    const best = offer || facts.fastest;
-    const value = Boolean(offer);
+  function comparisonRoute(facts) {
+    const value = facts.fastest.endpoint.usage_type === "Credits"
+      && facts.blendedPrice <= VALUE_PRICE_LIMIT && facts.fastest.ms <= speedLevels()[0].limit;
     const displayLevel = facts.model.grade;
     const displayTier = DISPLAY_NAMES[displayLevel];
-    return {
-      ...facts, fastest: best, pricedEndpoint: best.endpoint, blendedPrice: routePrice(best.endpoint),
-      value, displayLevel, displayTier,
-    };
+    return { ...facts, value, displayLevel, displayTier };
   }
 
   function comparisonRow({ model, fastest, blendedPrice, value, displayTier }) {
@@ -541,29 +537,72 @@
       row.append(name, htmlElement("td", "", price), htmlElement("td", "", d.decision_ms + " ms"));
       dom.decisionRows.appendChild(row);
       const item = { id: d.id, label, detail, displayLevel, balance: balance(time(d.decision_ms), cost(d.usd_per_1k_decisions)) };
-      pick.addEventListener("click", () => {
-        dom.triangle.focus({ preventScroll: true });
-        dom.triangle.scrollIntoView({ block: "center" });
-        const bounds = item.point.getBoundingClientRect();
-        decisionTooltip(item, bounds.left, bounds.top);
-      });
+      pick.addEventListener("click", () => focusMarker(item));
       return item;
     });
   }
 
-  // A decision borrows only its base model's height. Price and speed are
-  // normalized among decisions, never against token prices or chat times.
-  function plotDecisions(positions) {
-    const decisions = state.comparison.decisions;
-    for (const item of decisions) {
+  function fusionRows() {
+    const task = state.catalog.fusion_task;
+    const eligible = state.privacy === 0 && state.metric === "ttlt" && speedLevel().limit === null
+      && Array.isArray(task?.models) && task.baseline?.ms > 0 && task.baseline.cost_usd > 0
+      ? task.models.filter((m) => displayLevelOf(m.panel_grade) >= qualityLevel().floor
+        && m.ms > 0 && m.cost_usd > 0) : [];
+    dom.fusionToggle.hidden = !eligible.length;
+    const shown = dom.includeFusion.checked ? eligible : [];
+    dom.fusionComparison.hidden = dom.fusionKey.hidden = !shown.length;
+    dom.fusionRows.replaceChildren();
+    if (!shown.length) return [];
+    const seconds = (m) => (m.ms / 1000).toFixed(1) + " s";
+    const cost = (m) => "$" + m.cost_usd.toFixed(3);
+    const ref = task.baseline;
+    dom.fusionSummary.textContent = `Library handbook · ${task.date} · 2,000-token limit. Averages exclude timeouts. Fable 5.2: ${seconds(ref)}, ${cost(ref)} for one run. Height is the highest panel grade, not a Fusion score.`;
+    return shown.map((model) => {
+      const label = model.id.split("/")[1].replace("-", " ").replace(/^./, (c) => c.toUpperCase());
+      const tier = DISPLAY_NAMES[model.panel_grade];
+      const limit = model.limited ? ` · ${model.limited}/${model.runs} hit limit` : "";
+      const timeout = model.timeouts ? ` · ${model.timeouts} timeout` : "";
+      const panel = `Panel high: ${tier} · ${model.runs} run${model.runs === 1 ? "" : "s"}${limit}${timeout}`;
+      const item = {
+        id: model.id, label, displayLevel: model.panel_grade, fusion: true,
+        detail: `${panel} · ${seconds(model)} · ${cost(model)} per task`,
+        balance: balance(ref.ms / model.ms, ref.cost_usd / model.cost_usd),
+      };
+      const row = htmlElement("tr");
+      const name = htmlElement("td");
+      const pick = htmlElement("button", "", label);
+      pick.type = "button";
+      pick.appendChild(htmlElement("small", "", panel));
+      name.appendChild(pick);
+      row.append(name, htmlElement("td", "", cost(model)), htmlElement("td", "", seconds(model)));
+      dom.fusionRows.appendChild(row);
+      pick.addEventListener("click", () => focusMarker(item));
+      return item;
+    });
+  }
+
+  function focusMarker(item) {
+    dom.triangle.focus({ preventScroll: true });
+    dom.triangle.scrollIntoView({ block: "center" });
+    const bounds = item.point.getBoundingClientRect();
+    markerTooltip(item, bounds.left, bounds.top);
+  }
+
+  // Special markers never enter per-token comparisons or chat recommendations.
+  function plotMarkers(positions) {
+    for (const item of state.comparison.markers) {
       const { x, y } = chartPoint(item, positions);
+      const attributes = item.fusion ? { "data-fusion-id": item.id }
+        : { "data-decision-id": item.id, "data-decision-tier": "graded" };
       const group = svgElement("g", {
-        transform: `translate(${x},${y})`, "data-decision-id": item.id, role: "img",
-        "data-decision-tier": "graded",
+        transform: "translate(" + x + "," + y + ")", ...attributes, role: "img",
         "aria-label": item.id + ", " + item.detail,
       });
       item.point = svgElement("rect", { x: -20, y: -20, width: 40, height: 40, fill: "transparent" });
-      const marker = svgElement("rect", {
+      const marker = item.fusion ? svgElement("path", {
+        d: "M-5 -16H5V-5H16V5H5V16H-5V5H-16V-5H-5Z",
+        fill: "var(--text)", stroke: "var(--surface)", "stroke-width": 1.5,
+      }) : svgElement("rect", {
         x: -11, y: -11, width: 22, height: 22, fill: "var(--yellow)", stroke: "var(--text)", "stroke-width": 2,
       });
       const caption = svgElement("text", { class: "model-caption", "aria-hidden": "true" });
@@ -571,26 +610,27 @@
       group.append(item.point, marker, caption);
       group.addEventListener("pointerdown", (event) => {
         event.stopPropagation();
-        decisionTooltip(item, event.clientX, event.clientY);
+        markerTooltip(item, event.clientX, event.clientY);
       });
       dom.pointsLayer.appendChild(group);
-      positions.push({ x, y, caption, priority: 0 });
+      positions.push({ x, y, caption, priority: item.fusion ? 4 : 0 });
     }
   }
 
-  function decisionTooltip(item, x, y) {
+  function markerTooltip(item, x, y) {
     dom.tooltip.replaceChildren(htmlElement("h3", "", item.id), htmlElement("p", "", item.detail));
     positionTooltip(x, y);
   }
 
-  function drawComparison(timed, metric, score) {
+  function drawComparison(timed, metric) {
     // Exact offers and coordinates depend on filters, not the draggable weights.
-    const key = [state.metric, state.privacy, state.speed, state.quality, state.finishWeight, dom.includeDecisions.checked].join("/");
+    const key = [state.metric, state.privacy, state.speed, state.quality, state.finishWeight, dom.includeDecisions.checked, dom.includeFusion.checked].join("/");
     if (state.comparison?.key === key) return state.comparison.routes;
     const quickLimit = speedLevels()[0].limit;
-    const routes = timed.map((facts) => comparisonRoute(facts, score))
+    const routes = timed.map(comparisonRoute)
       .sort((a, b) => b.fastest.speed - a.fastest.speed || a.fastest.ms - b.fastest.ms || a.blendedPrice - b.blendedPrice || a.model.id.localeCompare(b.model.id));
     const cost = lowerIsBetter(routes.map((r) => r.blendedPrice));
+    const speedRank = lowerIsBetter(routes.map((r) => -r.fastest.speed));
     const { priority } = state.catalog;
     const leaders = new Set();
     // Retain the speed and cost extremes of each grade, even for older models.
@@ -602,11 +642,13 @@
     }
     for (const route of routes) {
       const { speed } = route.fastest;
-      route.balance = balance(speed, cost.get(route.blendedPrice));
+      // Compare like percentiles. Speed drives lateral position; price still
+      // separates similarly fast models without pulling a bargain to the slow edge.
+      route.balance = 0.75 * (2 * speedRank.get(-speed) - 1) + 0.25 * (1 - 2 * cost.get(route.blendedPrice));
       route.featured = routes.length <= 40 || route.displayLevel >= 3 || priority.has(route.model.id) || leaders.has(route);
     }
     const byId = new Map(routes.map((facts) => [facts.model.id, facts]));
-    state.comparison = { key, routes, byId, decisions: decisionRows() };
+    state.comparison = { key, routes, byId, markers: [...fusionRows(), ...decisionRows()] };
     if (!byId.has(state.selected)) state.selected = null;
     hideTooltip();
     dom.compareLink.hidden = dom.routeComparison.hidden = !routes.length;
@@ -648,7 +690,7 @@
     dom.routeEmpty.hidden = visible !== 0;
   }
 
-  function drawChart(ranked, score) {
+  function drawChart(ranked) {
     dom.linksLayer.replaceChildren();
     dom.pointsLayer.replaceChildren();
     dom.preferenceLayer.replaceChildren();
@@ -658,7 +700,7 @@
     dom.speedLabel.textContent = dom.speedAxis.textContent;
     dom.triangle.setAttribute("aria-label", `Intelligence by NYTE grade, low cost and speed by ${full ? "weighted start and estimated finish for 1,000 tokens" : "median time to first token"}`);
     const timed = ranked.filter((facts) => facts.fastest);
-    const routes = drawComparison(timed, metric, score);
+    const routes = drawComparison(timed, metric);
     dom.chartTitle.textContent = full ? "Time to last token · 1K tokens" : "Time to first token";
     const plotted = routes.filter((route) => route.featured || route.model.id === state.selected
       || route.model.id === ranked[0]?.model.id);
@@ -717,7 +759,7 @@
         }));
       }
     }
-    plotDecisions(positions);
+    plotMarkers(positions);
     labelPoints(positions.sort((a, b) => b.priority - a.priority), preferencePoint);
     const handle = svgElement("g", { transform: `translate(${preferencePoint.x},${preferencePoint.y})` });
     handle.appendChild(svgElement("circle", { r: 22, fill: "var(--text)", "fill-opacity": 0.12 }));
@@ -966,7 +1008,7 @@
         ...scoreFacts(facts.filter((f) => !f.fastest)).sort(byMatch),
       ]
       : scoreFacts(facts).sort(byMatch);
-    drawChart(ranked, score);
+    drawChart(ranked);
     renderResults(ranked);
     renderPrivacyNote();
     dom.qualityWeight.textContent = String(Math.round(state.preference.quality * 100));
@@ -1102,10 +1144,11 @@
         return;
       }
       const modelNode = event.target.closest?.("[data-model-id]");
-      const decision = event.target.closest?.("[data-decision-id]");
-      if (decision) {
-        const item = state.comparison.decisions.find((d) => d.id === decision.dataset.decisionId);
-        decisionTooltip(item, event.clientX, event.clientY);
+      const marker = event.target.closest?.("[data-decision-id], [data-fusion-id]");
+      if (marker) {
+        const id = marker.dataset.decisionId || marker.dataset.fusionId;
+        const item = state.comparison.markers.find((d) => d.id === id);
+        markerTooltip(item, event.clientX, event.clientY);
         return;
       }
       if (!modelNode || !state.catalog) {
@@ -1186,6 +1229,7 @@
       "chartTitle", "chartSummary", "speedLabel", "timingList",
       "compareLink", "routeRows", "routeMetric", "routeSearch", "routeEmpty",
       "routeComparison", "valueKey", "valueSummary", "weight", "startWeight", "finishWeight",
+      "fusionKey", "fusionToggle", "fusionComparison", "includeFusion", "fusionRows", "fusionSummary",
       "decisionKey", "decisionCount", "decisionToggle", "includeDecisions", "decisionRows", "decisionComparison",
       "qualitySegments", "metricSegments", "speedSegments", "qualityWeight", "costWeight", "speedWeight", "loadState",
       "loadText", "resultsTitle", "modelResults", "routeRecommendation", "liveCount",
@@ -1226,6 +1270,7 @@
       render();
     });
     dom.routeSearch.addEventListener("input", filterRows);
+    dom.includeFusion.addEventListener("change", render);
     dom.includeDecisions.addEventListener("change", render);
     dom.privacy.addEventListener("change", () => {
       state.privacy = Number(dom.privacy.value);

@@ -47,6 +47,7 @@
               <span><i class="tier-dot tier-3"></i>Verified</span>
               <span id="valueKey"><i class="value-key"></i>Fast &amp; low cost</span>
               <span id="decisionKey" hidden><i class="decision-key"></i>Decision</span>
+              <span id="fusionKey" hidden><i class="fusion-key"></i>Fusion</span>
               <span><i class="preference-dot"></i>Your mix</span>
             </div>
           </div>
@@ -55,6 +56,7 @@
           <div class="tooltip" id="tooltip" role="tooltip"></div>
           <div class="plot-caption">
             <label class="check" id="decisionToggle" hidden><input id="includeDecisions" type="checkbox" checked> <span id="decisionCount"></span></label>
+            <label class="check" id="fusionToggle" hidden><input id="includeFusion" type="checkbox" checked> Fusion</label>
             <details class="speed-mix" aria-label="Speed mix">
               <summary>Advanced</summary>
               <label class="blend" for="weight">
@@ -130,6 +132,16 @@
             <table aria-labelledby="decisionTitle">
               <thead><tr><th>Model</th><th>USD / 1K</th><th>Median</th></tr></thead>
               <tbody id="decisionRows"></tbody>
+            </table>
+          </div>
+        </section>
+        <section id="fusionComparison" class="route-comparison" aria-labelledby="fusionTitle" hidden>
+          <h3 id="fusionTitle">Fusion models</h3>
+          <p id="fusionSummary"></p>
+          <div class="route-scroll">
+            <table aria-labelledby="fusionTitle">
+              <thead><tr><th>Model</th><th>USD / task</th><th>Elapsed</th></tr></thead>
+              <tbody id="fusionRows"></tbody>
             </table>
           </div>
         </section>

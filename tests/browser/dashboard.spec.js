@@ -696,7 +696,8 @@ test("model picker compares every timed model and only highlights same-route val
     });
     const model = (id, ...endpoints) => ({ ...base, id, name: id, quality: { tier: "professional", score: 2 }, endpoints });
     payload.models = [
-      ...Array.from({ length: 12 }, (_, i) => model(`quick-${i}`, endpoint("Quick", 50_000, 3000 + i * 300))),
+      ...Array.from({ length: 11 }, (_, i) => model(`quick-${i}`, endpoint("Quick", 50_000, 3000 + i * 300))),
+      model("exact-limit", endpoint("Quick", 300_000, 10000)),
       model("split", endpoint("Slow", 10_000, 25000), endpoint("Expensive", 1_000_000, 2000)),
       model("boundary", endpoint("Premium", 2_000_000, 1000),
         endpoint("Value", 150_000, 10000, { completion_price_microdollars_per_million_tokens: 350_000 })),
@@ -713,7 +714,9 @@ test("model picker compares every timed model and only highlights same-route val
   await page.locator("#compareLink").click();
   await expect(dots).toHaveCount(16);
   await expect(page.locator("#routeRows tr")).toHaveCount(16);
-  await expect(diamonds).toHaveCount(14);
+  await expect(diamonds).toHaveCount(13);
+  await expect(page.locator('#triangle [data-model-id="exact-limit"]')).toHaveAttribute("data-value");
+  await expect(page.locator('#triangle [data-model-id="boundary"]')).not.toHaveAttribute("data-value");
   await expect(diamonds.first()).toHaveAttribute("aria-label", /B Professional/);
   const split = page.locator('#triangle [data-model-id="split"]');
   await expect(split).not.toHaveAttribute("data-value");
@@ -725,8 +728,8 @@ test("model picker compares every timed model and only highlights same-route val
   await expect(tooltip).toContainText("$1/M blended");
   await page.locator('#routeRows button[title="boundary"]').press("Enter");
   await expect(page.locator("#routeRows tr.active")).toContainText("boundary");
-  await expect(tooltip).toContainText("~10.0 s TTLT (1K) · 650 ms TTFT via Value");
-  await expect(tooltip).toContainText("$0.3/M blended");
+  await expect(tooltip).toContainText("~1.0 s TTLT (1K) · 650 ms TTFT via Premium");
+  await expect(tooltip).toContainText("$2/M blended");
   await page.locator("#privacy").selectOption("2");
   await expect(dots).toHaveCount(15);
   await expect(page.locator("#routeRows")).not.toContainText("limited");
@@ -917,6 +920,39 @@ test("model picker blends measured speed without silently joining filtered route
   await expect(page.locator("#triangle > text").last()).toHaveText("First token");
   await expect(rows).toContainText("Instant");
   await expect(rows).not.toContainText("finish-only");
+});
+
+test("model picker keeps latest Fusion task samples separate from chat and filters", async ({ page }) => {
+  await page.goto("/static/choose-app.html");
+  const markers = page.locator("#triangle [data-fusion-id]");
+  await expect(markers).toHaveCount(3);
+  expect(await markers.evaluateAll((nodes) => nodes.map((n) => n.dataset.fusionId).sort())).toEqual([
+    "trustedrouter/liberty-4.1", "trustedrouter/prometheus-4.0", "trustedrouter/zeus-3.0",
+  ]);
+  const rows = page.locator("#fusionRows");
+  await expect(rows).toContainText("2/2 hit limit");
+  await expect(rows).toContainText("1 timeout");
+  await expect(page.locator("#routeRows")).not.toContainText("Liberty 4.1");
+  await rows.getByRole("button", { name: /Liberty 4.1/ }).press("Enter");
+  await expect(page.locator("#tooltip")).toContainText("$0.045 per task");
+  const top = page.locator(".model-card.top .model-id");
+  const before = await top.innerText();
+  await page.locator("#includeFusion").uncheck();
+  await expect(markers).toHaveCount(0);
+  await expect(top).toHaveText(before);
+  await page.locator("#includeFusion").check();
+  await expect(markers).toHaveCount(3);
+  await page.locator("#privacy").selectOption("2");
+  await expect(markers).toHaveCount(0);
+  await expect(rows).toBeEmpty();
+  await page.locator("#privacy").selectOption("0");
+  await expect(markers).toHaveCount(3);
+  await page.getByRole("button", { name: /First token/ }).click();
+  await expect(markers).toHaveCount(0);
+  await page.getByRole("button", { name: /Full answer/ }).click();
+  await expect(markers).toHaveCount(3);
+  await page.getByRole("button", { name: /Frontier only/ }).click();
+  await expect(markers).toHaveCount(0);
 });
 
 test("model picker keeps decisions separate from chat, privacy and tier claims", async ({ page }) => {

@@ -69,7 +69,8 @@ Estimate cost and speed before making billable calls.</code></pre>
     <h2>Intelligence, price and speed</h2>
     <p><strong>Intelligence</strong> uses the <a href="/index">NYTE grade scale</a>:
       AAA Frontier, A Advanced, B Professional and C Efficient.
-      Unranked models with timing data can compete on cost and speed under All tiers.
+      Only graded models are shown. The shortlist favors new releases, recent usage,
+      high grades and the fastest and lowest-priced options in each grade.
       <strong>Low cost</strong> uses the price of the plotted provider route.
       <strong>Speed</strong> gives 40% weight to median time to first token (TTFT)
       and 60% to estimated time to last token (TTLT) for a 1,000-token answer by default.
@@ -77,15 +78,20 @@ Estimate cost and speed before making billable calls.</code></pre>
       We prefer the last 24 hours. For credit routes with too few samples, we use up to seven days
       of benchmarks for the same model and provider, then their best-sampled prompt-size band
       for finish time. Without TTFT, only finish time counts.</p>
-    <p>Height follows the NYTE grade. Outside the index, TrustedRouter assigns a
-      comparable grade where available. Ungraded models sit below the dashed line.
-      Cheaper models lean left and faster models lean right.</p>
+    <p>Height follows the NYTE grade, refined within each grade by
+      <a href="https://epoch.ai/eci">Epoch AI’s Capabilities Index</a> when available.
+      Outside the index, TrustedRouter assigns a comparable grade where available.
+      Horizontal position weights relative speed 75% and price 25%.</p>
     <p>Diamonds mark credit routes that meet both the time and price limits.
       Each point uses start time, finish time and blended price (25% input, 75% output)
       from one provider for that model.</p>
     <p>Squares compare <a href="/docs/decide">decision models</a> against each other
       by price per 1,000 decisions and median time per decision. They inherit the
       grade of their underlying model and do not enter chat recommendations.</p>
+    <p>Crosses compare <a href="/synth">Fusion models</a> with Fable 5.2 on a volunteer
+      handbook task. They use total response time and the charge for the entire panel,
+      judge and synthesis. Height reflects the highest NYTE grade on the panel,
+      not an independent grade for the combined model.</p>
     <p>Pick a privacy floor — <strong>Open</strong>, <strong>Zero-retention&nbsp;(ZDR)</strong>, or a
       hardware <strong>Trusted Execution Environment&nbsp;(TEE)</strong> with end-to-end encryption — and the
       board only keeps models with an exact provider route that clears it. The TrustedRouter gateway

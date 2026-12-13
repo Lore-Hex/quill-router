@@ -98,6 +98,31 @@ def test_choose_catalog_is_compact_endpoint_scoped_and_cached(client: TestClient
     assert not ({key.lower() for key, _value in _walk(payload)} & forbidden_keys)
 
 
+def test_picker_fusion_tasks_only_cover_latest_releases(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = client.get("/choose/catalog.json").json()
+    task = data["fusion_task"]
+    records = {row["id"]: row for row in task["models"]}
+    assert len(records) == len(task["models"]) == 3
+    assert records.keys().isdisjoint(model["id"] for model in data["models"])
+    assert task["baseline"]["id"] == "anthropic/claude-fable-5.2"
+    assert records.keys() == choose_catalog._latest_fusion_ids()
+    for record in records.values():
+        assert record["ms"] > 0 and record["cost_usd"] > 0
+        assert record["panel_grade"] in (1, 2, 3, 4)
+        assert 0 <= record["limited"] <= record["runs"]
+    assert records["trustedrouter/zeus-3.0"]["limited"] == 2
+    assert records["trustedrouter/prometheus-4.0"]["timeouts"] == 1
+    assert choose_catalog._fusion_task({})["models"] == []
+    # A new release must not inherit a measurement from its predecessor.
+    newer = "trustedrouter/liberty-4.10"
+    monkeypatch.setattr(choose_catalog, "META_MODEL_IDS", {*choose_catalog.META_MODEL_IDS, newer})
+    monkeypatch.setitem(MODELS, newer, MODELS["trustedrouter/liberty-4.1"])
+    updated = choose_catalog._fusion_task(choose_catalog._picker_grades())
+    assert {row["id"] for row in updated["models"]} == records.keys() - {"trustedrouter/liberty-4.1"}
+
+
 def test_picker_decisions_match_the_live_documentation_without_exposing_hosts(client: TestClient) -> None:
     from trusted_router.decision_model_page import JEV_MODEL_ID, decision_model_hosts
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections import Counter
 from collections.abc import Mapping
 from datetime import UTC, date, datetime, timedelta
@@ -29,11 +30,13 @@ from trusted_router.catalog import (
     EU_MODEL_ID,
     FAST_MODEL_ID,
     FRONTIER_MODEL_ID,
+    LIBERTY_4_1_MODEL_ID,
     META_MODEL_IDS,
     MODELS,
     ORCHESTRATION_PRIMITIVE_MODEL_IDS,
     PRIVACY_TIER_LABELS,
     PROFESSIONAL_MODEL_ID,
+    PROMETHEUS_4_0_MODEL_ID,
     PROVIDERS,
     ROUTING_MODEL_ALIAS_TARGETS,
     ROUTING_MODEL_MIN_PRIVACY_TIERS,
@@ -42,6 +45,7 @@ from trusted_router.catalog import (
     TRUSTED_MODEL_ID,
     VERIFIED_MODEL_ID,
     ZDR_MODEL_ID,
+    ZEUS_3_0_MODEL_ID,
     Model,
     ModelEndpoint,
     endpoint_confidential_compute,
@@ -51,6 +55,7 @@ from trusted_router.catalog import (
     endpoint_stores_content,
     endpoint_zero_data_retention,
     endpoints_for_model,
+    meta_candidate_models,
     model_open_weights,
     model_to_openrouter_shape,
     offers_chat,
@@ -261,6 +266,51 @@ def _picker_highlights(grades: Mapping[str, int], now: datetime) -> list[str]:
     )
 
 
+def _latest_fusion_ids() -> set[str]:
+    # Ignore rolling aliases and specialized editions (code, mini, long context).
+    latest: dict[str, tuple[int, int, str]] = {}
+    for key in META_MODEL_IDS:
+        match = re.fullmatch(r"trustedrouter/(zeus|prometheus|liberty)-(\d+)\.(\d+)", key)
+        if match and key in MODELS:
+            family, major, minor = match.groups()
+            version = (int(major), int(minor), key)
+            latest[family] = max(latest.get(family, version), version)
+    return {key for _, _, key in latest.values()}
+
+
+def _fusion_task(grades: Mapping[str, int]) -> dict[str, Any]:
+    # Library handbook probe, 2,000-token limit. Panel tokens are not visible
+    # answer tokens: compare wall time (ms) and total billed microdollars instead.
+    # Keep observations pinned to the tested version, never a rolling alias.
+    samples = {
+        ZEUS_3_0_MODEL_ID: ([(130_136, 151_112, True), (124_717, 160_259, True)], 0),
+        PROMETHEUS_4_0_MODEL_ID: ([(99_547, 43_866, False)], 1),
+        LIBERTY_4_1_MODEL_ID: ([(41_358, 45_192, True)], 0),
+    }
+    latest = _latest_fusion_ids()
+    rows = []
+    for model_id, (runs, timeouts) in samples.items():
+        if model_id not in latest:
+            continue
+        panel_grade = max((grades.get(m.id, 0) for m in meta_candidate_models(model_id)), default=0)
+        if not panel_grade:
+            continue
+        rows.append({
+            "id": model_id,
+            "panel_grade": panel_grade,
+            "ms": sum(ms for ms, _, _ in runs) / len(runs),
+            "cost_usd": sum(cost for _, cost, _ in runs) / (len(runs) * 1_000_000),
+            "runs": len(runs),
+            "limited": sum(limited for _, _, limited in runs),
+            "timeouts": timeouts,
+        })
+    return {
+        "date": "2026-12-13",
+        "baseline": {"id": "anthropic/claude-fable-5.2", "ms": 14_213, "cost_usd": 0.055620},
+        "models": rows,
+    }
+
+
 def _prepaid_task_rates(now: datetime) -> dict[tuple[str, str], float]:
     # No prompt size is known here. Take the best-sampled eligible workload
     # band for each exact route, not the fastest band or a provider-wide rate.
@@ -292,6 +342,7 @@ def choose_catalog_payload(
         model["id"]: grades[model["id"]] for model in payload["models"] if model["id"] in grades
     }
     payload["picker_highlights"] = _picker_highlights(payload["picker_grades"], now)
+    payload["fusion_task"] = _fusion_task(grades)
     scores, _ = _picker_benchmarks()
     payload["picker_eci"] = {key: scores[key] for key in payload["picker_grades"] if key in scores}
     # A decision has one response and a per-task price. Never advertise it
