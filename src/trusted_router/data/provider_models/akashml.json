@@ -428,11 +428,12 @@
         "top_logprobs",
         "include_reasoning"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 1750000,
       "output_token_price_per_m": 10000000,
       "cached_input_token_price_per_m": 180000,
-      "missing_since": "2026-12-13"
+      "missing_since": "2026-12-13",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Amazon Ergo",
@@ -524,7 +525,7 @@
     }
   ],
   "source": "https://api.akashml.com/v1/models",
-  "generated_at": "2026-12-13T09:30:08Z",
+  "generated_at": "2026-12-13T11:30:32Z",
   "price_scale": "microdollars_per_million",
   "model_count": 12
 }

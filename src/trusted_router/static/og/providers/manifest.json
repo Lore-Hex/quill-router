@@ -28,10 +28,10 @@
   },
   "akashml": {
     "card_version": 2,
-    "model_count": 9,
+    "model_count": 8,
     "name": "AkashML",
     "privacy": "Policy documented",
-    "route_count": 9,
+    "route_count": 8,
     "route_mode": "Prepaid",
     "slug": "akashml"
   },
@@ -307,10 +307,10 @@
   },
   "featherless": {
     "card_version": 2,
-    "model_count": 192,
+    "model_count": 200,
     "name": "Featherless AI",
     "privacy": "Zero retention",
-    "route_count": 192,
+    "route_count": 200,
     "route_mode": "Prepaid",
     "slug": "featherless"
   },
@@ -694,10 +694,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 11,
+    "model_count": 9,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 11,
+    "route_count": 9,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
