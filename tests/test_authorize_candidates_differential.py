@@ -17,8 +17,9 @@ on its insufficient_credits 402 (the only header, held to the reserve
 call's hold; never on the memory store's). The frozen leg's
 chat candidate hook applies an independent specification of the subsequently approved model
 and host context limits. Its provider hook independently requires an explicit upgraded origin
-for the new native adapters, without changing the frozen file. Reservation
-quotes are compared too.
+for the new native adapters. Its quote hook independently enforces #3401's
+single-square image budget before any hold. Reservation quotes are compared
+too, without changing the frozen file.
 
 The frozen leg also applies an independent search-processor privacy contract:
 Trusted, NYTE aliases, suffixes and fallback lists cannot authorize search.
@@ -80,6 +81,9 @@ FROZEN_NAME = "tests_frozen_authorize_candidates_main_gateway"
 INSTANT = CATALOG_CLOCK.astimezone(real_dt.UTC)
 DURATIONS = frozenset({"key_lookup_ms", "routing_ms", "store_ms", "post_commit_ms", "total_ms"})
 GATEWAY_LOGGERS = ("trusted_router.routes.internal.gateway", FROZEN_NAME)
+# Independent of the implementation's provider table, including when the
+# seeded matrix samples a different set of models after a catalog refresh.
+SINGLE_SQUARE_IMAGES = {"google/gemini-3-pro-image", "google/gemini-3.1-flash-lite-image"}
 
 
 def _load_frozen() -> types.ModuleType:
@@ -397,6 +401,23 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
                 return old_available(provider, model, region)
 
             scope.setattr(module, "provider_model_available_from_gateway_region", reference_available)
+            # The frozen gateway quotes its final eligible list in order,
+            # before calling either store. The first quote is the selected
+            # endpoint. An image request must also cover every fallback.
+            old_cost = module._endpoint_cost_microdollars
+            first_quote = True
+
+            def reference_cost(endpoint: Any, input_tokens: int, output_tokens: int, **kwargs: Any) -> int:
+                nonlocal first_quote
+                selected = first_quote
+                first_quote = False
+                if selected or body.route_type == "images":
+                    if body.model in SINGLE_SQUARE_IMAGES or endpoint.model_id in SINGLE_SQUARE_IMAGES:
+                        if body.route_type != "images" or output_tokens != 1120:
+                            raise api_error(400, "Single 1K image requires exactly 1120 output tokens", "bad_request")
+                return old_cost(endpoint, input_tokens, output_tokens, **kwargs)
+
+            scope.setattr(module, "_endpoint_cost_microdollars", reference_cost)
             # The frozen route predates the three edge reasons pilot_reason
             # now requires (federated, async_shadow, monitor_key; widening
             # PR 5): its leg passes them as the frozen route had them, none
@@ -673,6 +694,34 @@ def test_trusted_search_is_refused_before_any_reservation(backend, selection, mo
 def test_comparison_detects_a_missing_trusted_search_guard(monkeypatch, caplog):
     monkeypatch.setattr(gateway, "_is_web_search_restricted_model", lambda *args: False)
     case = {"model": "trustedrouter/trusted", "additional_cost_reservation_microdollars": 1000}
+    with pytest.raises(AssertionError, match="1 differences"):
+        _compare([case], "memory", monkeypatch, caplog)
+
+
+@pytest.mark.parametrize("backend", ["memory", "typed"])
+@pytest.mark.parametrize("model", [
+    "google/gemini-3-pro-image", "google/gemini-3.1-flash-lite-image", "google/gemini-3-pro-image-2026-01-01",
+])
+def test_single_square_image_authorization_contract(backend, model, monkeypatch, caplog) -> None:
+    base = {"model": model, "route_type": "images", "region": "us-central1", "estimated_input_tokens": 0,
+            "provider": {"only": ["google-ai-studio"], "allow_fallbacks": False}}
+    cases = [dict(base, max_output_tokens=n) for n in (1119, 1120, 1121)]
+    assert _compare(cases, backend, monkeypatch, caplog) == {400: 2, 200: 1}
+
+
+def test_single_square_image_rejects_chat_even_with_a_text_fallback(monkeypatch, caplog) -> None:
+    # Price refresh 49033107648, post-cutover case 699. A text candidate
+    # must not turn the explicitly requested image into a chat hold.
+    case = {"model": "google/gemini-3-pro-image", "models": ["anthropic/claude-haiku-4.5"],
+            "estimated_input_tokens": 1, "max_tokens": 1}
+    assert _compare([case], "memory", monkeypatch, caplog) == {400: 1}
+
+
+def test_comparison_rejects_missing_square_image_guard(monkeypatch, caplog) -> None:
+    case = {"model": "google/gemini-3-pro-image-2026-01-01", "route_type": "images",
+            "region": "us-central1", "max_output_tokens": 1119}
+    assert _compare([case], "memory", monkeypatch, caplog) == {400: 1}
+    monkeypatch.setattr(gateway._provider_contracts, "GEMINI_1K_IMAGES", ())
     with pytest.raises(AssertionError, match="1 differences"):
         _compare([case], "memory", monkeypatch, caplog)
 
