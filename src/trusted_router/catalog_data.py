@@ -4462,8 +4462,26 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
         source_url="https://www.sbert.net/docs/publications.html",
         note="This community namespace covers multiple collaborations, not a single legal entity.",
     ),
+    "tokyotech-llm": ModelOrigin(
+        country="JP",
+        lab_name="Swallow (Institute of Science Tokyo and AIST)",
+        source_url="https://swallow-llm.github.io/index.en.html",
+        note="The Swallow project identifies its Japanese research institutions and development in Japan.",
+    ),
     # --- United States ---
     "trustedrouter": _MODEL_ORIGIN_US_TRUSTEDROUTER,
+    "allenai": ModelOrigin(
+        country=PROVIDER_JURISDICTION_US,
+        lab_name="Allen Institute for AI (Ai2)",
+        source_url="https://allenai.org/about",
+        note="Ai2, the developer of the Tulu family, identifies itself as a Seattle-based research institute.",
+    ),
+    "arcee-ai": ModelOrigin(
+        country=PROVIDER_JURISDICTION_US,
+        lab_name="Arcee AI",
+        source_url="https://www.arcee.ai/about",
+        note="Arcee identifies itself as a US model lab and describes training models in San Francisco.",
+    ),
     "voyage": ModelOrigin(
         country=PROVIDER_JURISDICTION_US,
         lab_name="Voyage AI",

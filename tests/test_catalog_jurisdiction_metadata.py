@@ -201,6 +201,19 @@ def test_model_origins_describe_vendors_the_catalog_serves_today() -> None:
     assert unused == [], f"MODEL_ORIGINS rows for vendors with no model served today: {unused}"
 
 
+@pytest.mark.parametrize(("model_id", "country", "source"), [
+    ("allenai/llama-3.1-tulu-3-8b-sft", "US", "https://allenai.org/about"),
+    ("arcee-ai/llama-3.1-supernova-lite", "US", "https://www.arcee.ai/about"),
+    ("tokyotech-llm/llama-3.1-swallow-8b-instruct-v0.1", "JP", "https://swallow-llm.github.io/index.en.html"),
+])
+def test_featherless_families_use_the_developer_origin(
+    model_id: str, country: str, source: str,
+) -> None:
+    origin = model_origin_for_model_id(model_id)
+    assert origin is not None
+    assert (origin.country, origin.source_url) == (country, source)
+
+
 def test_model_origin_lookup_reads_the_vendor_prefix() -> None:
     assert model_origin_for_model_id("fireworks/qwen3-reranker-8b") is MODEL_ORIGINS["qwen"]
     assert model_origin_for_model_id("fireworks/rune") is MODEL_ORIGINS["fireworks"]

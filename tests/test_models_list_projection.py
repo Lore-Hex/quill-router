@@ -1,9 +1,10 @@
-"""GET /v1/models leaves per-route detail out of the default list.
+"""GET /v1/models leaves per-route detail and empty orchestration metadata out of the default list.
 
 On 2026-10-10 the list was 4,249,828 bytes for 656 models and OpenClaw, which
 caps a decoded provider catalog at 4 MiB, showed TrustedRouter as unavailable.
 trustedrouter.endpoints was 2.87 MB of it. The list now omits that array and
-the model-level provider_policy prose. ?include=endpoints returns the complete
+the model-level provider_policy prose. Ordinary models also omit the four
+orchestration placeholders when all are null. ?include=endpoints returns the complete
 rows, and GET /v1/models/{author}/{slug}/endpoints serves one model's routes
 without a key.
 """
@@ -31,6 +32,7 @@ OPENCLAW_DECODED_CATALOG_CAP = 4 * 1024 * 1024
 DEFAULT_LIST_BUDGET_BYTES = OPENCLAW_DECODED_CATALOG_CAP // 2
 DEFAULT_LIST_BUDGET_BYTES_PER_ROW = 2_560
 OMITTED = {"endpoints", "provider_policy"}
+ORCHESTRATION = {"auto_candidates", "orchestration_primitive", "orchestration_role", "canonical_model_id"}
 IDENTITY = {"accept-encoding": "identity"}
 
 
@@ -63,12 +65,33 @@ def _rebuilt_pre_projection_body() -> bytes:
 
 
 def _without_omitted(row: dict[str, Any]) -> dict[str, Any]:
-    return {
-        **row,
-        "trustedrouter": {
-            key: value for key, value in row["trustedrouter"].items() if key not in OMITTED
-        },
+    metadata = {k: v for k, v in row["trustedrouter"].items() if k not in OMITTED}
+    if metadata["route_kind"] == "model" and all(metadata[k] is None for k in ORCHESTRATION):
+        for key in ORCHESTRATION:
+            del metadata[key]
+    return {**row, "trustedrouter": metadata}
+
+
+@pytest.mark.parametrize("extra", [
+    {},
+    {"route_kind": "private_proxy"},
+    {"auto_candidates": []},
+    {"canonical_model_id": "test/alias"},
+    {"orchestration_role": "primitive"},
+    {"orchestration_primitive": "advisor"},
+])
+def test_only_plain_models_omit_an_entirely_null_orchestration_block(extra: dict[str, Any]) -> None:
+    metadata = {
+        "route_kind": "model", "available_privacy_tier": None, "prepaid_available": False,
+        **dict.fromkeys(ORCHESTRATION), **extra,
     }
+    row = {"trustedrouter": metadata.copy()}
+    projected = catalog_routes._list_model_shape(row)["trustedrouter"]
+    assert row["trustedrouter"] == metadata
+    if extra:
+        assert projected == metadata
+    else:
+        assert projected == {"route_kind": "model", "available_privacy_tier": None, "prepaid_available": False}
 
 
 def test_default_list_omits_only_per_route_detail_and_fits_the_size_budget(
@@ -85,8 +108,7 @@ def test_default_list_omits_only_per_route_detail_and_fits_the_size_budget(
     assert any(row["trustedrouter"].get("endpoints") for row in full_rows)
     for row, full_row in zip(rows, full_rows, strict=True):
         assert not OMITTED & set(row["trustedrouter"]), row["id"]
-        # Every OpenRouter-standard field and every other trustedrouter
-        # field is unchanged, value for value and in order.
+        # Every OpenRouter field and every other extension field is unchanged.
         assert list(row) == list(full_row)
         assert row == _without_omitted(full_row), row["id"]
 
@@ -214,6 +236,7 @@ def test_openapi_documents_the_include_parameter(client: TestClient) -> None:
         }
     ]
     assert "?include=endpoints" in operation["description"]
+    assert "auto_candidates" in operation["description"]
 
 
 @pytest.fixture
