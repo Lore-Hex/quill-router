@@ -454,7 +454,24 @@ locals {
   # release, pin ffb606338 again, one node at a time. It reads every policy
   # member the control plane publishes today, so no switch moves first;
   # going further back follows ffb606338's notes above.
-  fastpath_release        = "835a33c5e1e1c6d376dd4998970ef3428fb00fae"
+  # 99b622bb7: main after #3453. Its fastpath/ changes since 835a33c5e:
+  #   - #3454: the decide shadow reads the gate's narrowed in-flight
+  #     refusal as the gate's own, not a disagreement, and raises its race
+  #     alerts only when the count changes. The shadow answers nothing.
+  #   - #3453: the decide line counts, by a fixed name, why an answer asked
+  #     for no ticket. It answers nothing.
+  #   - #3414: a key or workspace with a batch restriction, or a key with
+  #     the batch:run scope, leaves the edge's cohort (key_scope,
+  #     workspace_unavailable), so Python decides it, as for any key the
+  #     edge does not admit.
+  #   - test vectors (the price refreshes and the key vectors of #3414).
+  # No policy member, flag, startup attribute or wire format changes, so
+  # the switches stay as they are and the nodes may run either release
+  # while one is replaced.
+  # Off switch: pin 835a33c5e again, one node at a time. It reads every
+  # policy member the control plane publishes today, so no switch moves
+  # first; going further back follows 835a33c5e's notes above.
+  fastpath_release        = "99b622bb7cfdeb2ee92a8f012ecb521dbef990bc"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -472,6 +489,10 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "99b622bb7cfdeb2ee92a8f012ecb521dbef990bc" = {
+      fastpath   = "9b6a34ccb4920040ce0ed7152bfb767a416a6857f433622e18cf9567f9d27c4d"
+      sha256sums = "70927cd39901fe4b57f2df6c2334822cff46e27896c2ea43b7874fca590365e6"
+    }
     "835a33c5e1e1c6d376dd4998970ef3428fb00fae" = {
       fastpath   = "7cee62e9ce32da7749a104043e46388c5d7904d8eeebbac2425e2c13f6dbee0b"
       sha256sums = "cc247a465582d7a4f4511606e011a335997304212995b23292774aaf6326ef59"
