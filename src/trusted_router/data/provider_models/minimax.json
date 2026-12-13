@@ -1,7 +1,7 @@
 {
   "provider": "minimax",
   "source": "https://api.minimax.io/v1/models",
-  "generated_at": "2026-12-13T05:58:04Z",
+  "generated_at": "2026-12-13T07:30:57Z",
   "model_count": 10,
   "models": [
     {
