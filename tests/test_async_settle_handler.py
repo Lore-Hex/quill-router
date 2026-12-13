@@ -65,20 +65,6 @@ def _outbox(store):
     return outbox
 
 
-_ACTIVE_MONKEYPATCH: pytest.MonkeyPatch | None = None
-
-
-@contextmanager
-def _active_monkeypatch(monkeypatch: pytest.MonkeyPatch | None) -> Iterator[None]:
-    global _ACTIVE_MONKEYPATCH
-    previous = _ACTIVE_MONKEYPATCH
-    _ACTIVE_MONKEYPATCH = monkeypatch
-    try:
-        yield
-    finally:
-        _ACTIVE_MONKEYPATCH = previous
-
-
 @contextmanager
 def _env_context(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[Any, Any, Any, Any]]:
     store, db = make_fake_store(request_record_write_mode="typed",
@@ -89,13 +75,19 @@ def _env_context(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[Any, Any, An
     cfg = settings(settle_outbox_enabled=True)
     store.trust_settings = cfg
     store.settle_outbox._async_fence = True
+    store._test_monkeypatch = monkeypatch
     # The process-wide wall clock: ticket expiry reads it through every module.
     monkeypatch.setattr(time, 'time', lambda: NOW)
-    with _active_monkeypatch(monkeypatch):
-        try:
-            yield store, db, rt, cfg
-        finally:
-            configure_store(InMemoryStore())
+    try:
+        yield store, db, rt, cfg
+    finally:
+        store._test_monkeypatch = None
+        configure_store(InMemoryStore())
+
+
+def _env_monkeypatch(env: Any) -> pytest.MonkeyPatch | None:
+    found = getattr(env[0], '_test_monkeypatch', None)
+    return found if isinstance(found, pytest.MonkeyPatch) else None
 
 
 @pytest.fixture
@@ -140,19 +132,37 @@ def prepare(env, case=None, kind='settle', authorize=None):
     return body, auth, key
 
 
+class _PinnedClockProxy:
+    """Follow an already-pinned settle module's clock live for unpinned peers."""
+
+    def __init__(self, source: Any) -> None:
+        self._source = source
+
+    def monotonic(self) -> float:
+        return float(self._source.time.monotonic())
+
+    def __getattr__(self, name: str) -> Any:
+        source_time = self._source.time
+        if hasattr(source_time, name):
+            return getattr(source_time, name)
+        return getattr(time, name)
+
+
 @contextmanager
 def _injected_handler_time(monkeypatch: pytest.MonkeyPatch | None = None):
     """Spend call()'s handler and RPC budgets only on injected time, never runner load.
 
     conftest pins these modules for files in _SETTLE_HANDLER_BUDGET_FILES;
     guarding call() here covers callers imported from outside that list too.
-    A module whose time attribute was already replaced keeps its clock, and a
-    test that patches time.monotonic still drives every check through PassClock.
+    A module whose time attribute was already replaced keeps its clock, and any
+    unpinned peer reads that pinned module's clock live for the call. When none
+    of the three is pinned, a test that patches time.monotonic still drives
+    every check through PassClock.
 
     Temporary pins are recorded in the test's function-scoped monkeypatch
-    (passed explicitly or reached through the active env fixture) ahead of
-    anything patched inside the call, so teardown restores the original module
-    attributes instead of the temporary PassClock.
+    (passed explicitly or taken from env[0]) ahead of anything patched inside
+    the call, so teardown restores the original module attributes instead of
+    the temporary clock.
     """
     from trusted_router import async_settle_timing as timing
     from trusted_router import storage_gcp_async_settle, storage_gcp_io
@@ -163,15 +173,18 @@ def _injected_handler_time(monkeypatch: pytest.MonkeyPatch | None = None):
     if not unpinned:
         yield
         return
-    clock = PassClock()
+    clock: Any
     if pinned:
-        clock.instant = pinned[0].time.monotonic()
-    elif is_real_monotonic(time.monotonic):
-        clock.instant = time.monotonic()
+        clock = _PinnedClockProxy(pinned[0])
+    else:
+        pass_clock = PassClock()
+        if is_real_monotonic(time.monotonic):
+            pass_clock.instant = time.monotonic()
+        clock = pass_clock
     original_timing_monotonic = timing.monotonic
     pin_timing = handler in unpinned and is_real_monotonic(original_timing_monotonic)
     clock_monotonic = clock.monotonic
-    mp = monkeypatch if monkeypatch is not None else _ACTIVE_MONKEYPATCH
+    mp = monkeypatch
     for module in unpinned:
         if mp is not None:
             mp.setattr(module, 'time', clock)
@@ -200,12 +213,21 @@ def _injected_handler_time(monkeypatch: pytest.MonkeyPatch | None = None):
             names = ', '.join(replaced)
             raise RuntimeError(
                 f'{names} replaced inside _injected_handler_time() without a monkeypatch; '
-                'pass monkeypatch=... so teardown cannot restore the temporary PassClock'
+                'pass monkeypatch=... so teardown cannot restore the temporary clock'
             )
 
 
 def call(env, body, *, monkeypatch: pytest.MonkeyPatch | None = None, **kwargs):
-    with _injected_handler_time(monkeypatch):
+    """Invoke the settle handler on one deterministic clock domain.
+
+    Temporary clock pins are recorded in ``monkeypatch`` when given, or in the
+    ``env`` fixture's monkeypatch attached to ``env[0]``. If a separate
+    ``monkeypatch.context()`` replaces a settle clock inside ``call()``, pass
+    that context as ``monkeypatch=...`` so its exit cannot revive the
+    temporary clock until the outer fixture tears down.
+    """
+    active = monkeypatch if monkeypatch is not None else _env_monkeypatch(env)
+    with _injected_handler_time(active):
         return handler.handle(json.dumps(body).encode(), kind=body['terminal']['terminal_kind'],
                               runtime=env[2], settings=env[3], started=handler.time.monotonic(), **kwargs)
 
@@ -2078,10 +2100,10 @@ def test_call_accepts_explicit_monkeypatch_context_and_rejects_unanchored_replac
     assert storage_gcp_io.time is time
     assert timing.monotonic is original_timing
 
-    # Outside any env monkeypatch and with monkeypatch=None, replacing a pinned
-    # clock raises rather than letting a later teardown restore PassClock.
+    # With monkeypatch=None, replacing a pinned clock raises rather than
+    # letting a later teardown restore the temporary clock.
     try:
-        with _active_monkeypatch(None), pytest.raises(RuntimeError, match='without a monkeypatch'):
+        with pytest.raises(RuntimeError, match='without a monkeypatch'):
             with _injected_handler_time():
                 handler.time = own
     finally:
@@ -2089,6 +2111,31 @@ def test_call_accepts_explicit_monkeypatch_context_and_rejects_unanchored_replac
         storage_gcp_async_settle.time = time
         storage_gcp_io.time = time
         timing.monotonic = original_timing
+
+
+def test_env_monkeypatch_survives_out_of_order_teardown():
+    """Each env carries its own monkeypatch on env[0], so out-of-order
+    generator teardown cannot clear or corrupt another env's monkeypatch."""
+    mp_a, mp_b = pytest.MonkeyPatch(), pytest.MonkeyPatch()
+    ctx_a, ctx_b = _env_context(mp_a), _env_context(mp_b)
+    env_a = ctx_a.__enter__()
+    env_b = ctx_b.__enter__()
+    try:
+        assert _env_monkeypatch(env_a) is mp_a
+        assert _env_monkeypatch(env_b) is mp_b
+        ctx_a.__exit__(None, None, None)
+        assert _env_monkeypatch(env_a) is None
+        assert _env_monkeypatch(env_b) is mp_b
+        assert _env_monkeypatch((*env_b[:3], env_b[3])) is mp_b
+        ctx_b.__exit__(None, None, None)
+        assert _env_monkeypatch(env_b) is None
+    finally:
+        if _env_monkeypatch(env_b) is not None:
+            ctx_b.__exit__(None, None, None)
+        if _env_monkeypatch(env_a) is not None:
+            ctx_a.__exit__(None, None, None)
+        mp_b.undo()
+        mp_a.undo()
 
 
 @pytest.mark.parametrize('pinned_name', ['handler', 'io', 'enqueue', 'handler_and_enqueue'])
@@ -2148,6 +2195,78 @@ def test_partial_pins_keep_all_clocks_in_one_domain(env, monkeypatch, pinned_nam
     assert enqueue_budgets == [(origin + 0.5) - origin]
     assert rpc_budgets == [((origin + 0.5) - 0.05) - origin]
     assert sync_budgets == [(origin + 2) - origin]
+    assert handler.time is before[0]
+    assert storage_gcp_async_settle.time is before[1]
+    assert storage_gcp_io.time is before[2]
+    assert timing.monotonic is before[3]
+
+
+@pytest.mark.parametrize('pinned_name', ['global', 'handler', 'enqueue', 'io', 'handler_and_enqueue'])
+def test_partial_pins_follow_advancing_clock(env, monkeypatch, pinned_name):
+    """Advancing a partially pinned module's clock inside batch_update moves
+    the unpinned peers live, matching global time.monotonic injection."""
+    from google.api_core.exceptions import DeadlineExceeded
+
+    from trusted_router import async_settle_timing as timing
+    from trusted_router import storage_gcp_async_settle, storage_gcp_io
+
+    for module in (handler, storage_gcp_async_settle, storage_gcp_io):
+        monkeypatch.setattr(module, 'time', time)
+
+    now = [100.0]
+    if pinned_name == 'global':
+        monkeypatch.setattr(time, 'monotonic', lambda: now[0])
+    else:
+        pinned_modules = {
+            'handler': (handler,),
+            'enqueue': (storage_gcp_async_settle,),
+            'io': (storage_gcp_io,),
+            'handler_and_enqueue': (handler, storage_gcp_async_settle),
+        }[pinned_name]
+        # Storage-only pins need not expose wall time; the proxy falls back to time.
+        pinned_clock = (
+            SimpleNamespace(monotonic=lambda: now[0], time=time.time)
+            if handler in pinned_modules
+            else SimpleNamespace(monotonic=lambda: now[0])
+        )
+        for module in pinned_modules:
+            monkeypatch.setattr(module, 'time', pinned_clock)
+
+    body, _, _ = prepare(env)
+    before = (handler.time, storage_gcp_async_settle.time, storage_gcp_io.time, timing.monotonic)
+
+    before_readings: list[tuple[float, float, float]] = []
+    after_readings: list[tuple[float, float, float]] = []
+    after_rpc_remaining: list[float | None] = []
+    original_batch = _FakeTransaction.batch_update
+
+    def advance_in_batch(self: Any, *args: Any, **kwargs: Any) -> Any:
+        before_readings.append((
+            handler.time.monotonic(),
+            storage_gcp_async_settle.time.monotonic(),
+            storage_gcp_io.time.monotonic(),
+        ))
+        result = original_batch(self, *args, **kwargs)
+        now[0] += 0.501
+        after_readings.append((
+            handler.time.monotonic(),
+            storage_gcp_async_settle.time.monotonic(),
+            storage_gcp_io.time.monotonic(),
+        ))
+        after_rpc_remaining.append(storage_gcp_io.shared_rpc_budget_remaining())
+        return result
+
+    monkeypatch.setattr(_FakeTransaction, 'batch_update', advance_in_batch)
+    with pytest.raises(HTTPException) as exc:
+        call(env, body)
+
+    assert exc.value.status_code == 503
+    assert isinstance(exc.value.__cause__, DeadlineExceeded)
+    assert 'Async handoff budget exhausted before commit' in str(exc.value.__cause__)
+    assert not env[1].settle_outbox
+    assert before_readings == [(100.0, 100.0, 100.0)]
+    assert after_readings == [(100.501, 100.501, 100.501)]
+    assert after_rpc_remaining == [0.0]
     assert handler.time is before[0]
     assert storage_gcp_async_settle.time is before[1]
     assert storage_gcp_io.time is before[2]
