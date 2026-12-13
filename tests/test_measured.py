@@ -4,6 +4,8 @@ import logging
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
+import pytest
+
 from trusted_router import measured
 
 
@@ -134,3 +136,32 @@ def test_evidence_expires_between_refreshes_and_caches_failures(monkeypatch) -> 
     assert measured.performance_snapshot() == (daily, "24h")
     assert measured.leaderboard_evidence_snapshot() is weekly
     assert reads == ["leaderboard_evidence", "leaderboard", "leaderboard_evidence"]
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_successful_empty_refresh_clears_only_weekly_evidence(monkeypatch, expired) -> None:
+    clock = 0
+    reads = []
+    published = {"total_samples": 24, "models": [], "generated_at": datetime.now(UTC).isoformat()}
+
+    def read(name):
+        reads.append(name)
+        return published
+
+    monkeypatch.setattr(measured, "STORE", SimpleNamespace(public_analytics_snapshot=read))
+    monkeypatch.setattr(measured, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(measured._CACHE, "entry", None)
+    monkeypatch.setattr(measured._EVIDENCE_CACHE, "entry", None)
+    daily = measured.measured_snapshot()
+    assert measured.leaderboard_evidence_snapshot()["total_samples"] == 24
+
+    clock += measured._TTL_SECONDS
+    old = datetime.now(UTC) - timedelta(seconds=10_000)
+    published = dict(daily, generated_at=old.isoformat()) if expired else None
+    assert measured.measured_snapshot() is daily
+    warming = measured.leaderboard_evidence_snapshot()
+    assert warming["total_samples"] == 0
+    assert "awaiting publication" in warming["window_label"]
+    assert measured.leaderboard_evidence_snapshot() is warming
+    assert measured.performance_snapshot() == (daily, "24h")
+    assert reads == ["leaderboard", "leaderboard_evidence"] * 2

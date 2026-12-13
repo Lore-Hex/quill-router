@@ -131,7 +131,12 @@ from trusted_router.fortanix_launch import (
 )
 from trusted_router.gateway_processing import GATEWAY_HOP_CLAIM, gateway_processing_claim
 from trusted_router.marketing_experiments import GoogleSearchExperimentCell
-from trusted_router.measured import measured_for_model, measured_for_provider, performance_snapshot
+from trusted_router.measured import (
+    measured_for_model,
+    measured_for_provider,
+    performance_snapshot,
+    validated_model_snapshot,
+)
 from trusted_router.middleware import current_csp_nonce
 from trusted_router.model_kinds import MODEL_KINDS, media_price, model_kind, model_kind_view
 from trusted_router.model_regions import (
@@ -3918,6 +3923,8 @@ def public_page_html(
             if page_key in {"llm-gateway-pricing", "docs/cut-llm-api-costs"}
             else decide_page_context() if page_key == "docs/decide"
             else _green_tokens_context() if page_key == "green-tokens"
+            else {"performance_hrefs": _performance_hrefs(settings)}
+            if page_key in {"uncensored-ai-models", "llm-provider-latency-benchmarks", "kimi-k2-api", "gemini-flash-alternative"}
             else token_index_context() if page_key == "index"
             else company_signin_context(page_key) if page_key in COMPANY_SIGNIN_PAGES
             else {"hero_price_bars": _popular_price_bars(test_mode=settings.environment == "test"),
@@ -5339,7 +5346,7 @@ def public_leaderboard_html(settings: Settings, snapshot: dict[str, object]) -> 
     """Render the public performance leaderboard from a precomputed snapshot.
 
     `snapshot` is the output of `aggregate_leaderboard()` plus a `generated_at`
-    timestamp — built (and cached) by the route so this stays render-only.
+    timestamp. Model links use the same performance window as the sitemap.
     """
     return (
         _env()
@@ -5354,7 +5361,8 @@ def public_leaderboard_html(settings: Settings, snapshot: dict[str, object]) -> 
                 "requests across TrustedRouter providers and models."
             ),
             page_kind="leaderboard",
-            snapshot=snapshot,
+            snapshot=validated_model_snapshot(snapshot),
+            performance_hrefs=_performance_hrefs(settings),
             json_ld_blob=_json_ld_graph(
                 settings,
                 _breadcrumb_node(settings, (("Home", "/"), ("Leaderboard", "/leaderboard"))),
@@ -5563,6 +5571,7 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
     provider_slug = provider.slug
     test_mode = settings.environment == "test"
     served_models = _provider_model_rows(provider_slug, test_mode=test_mode)
+    measured = measured_for_provider(provider.slug, test_mode=test_mode)
     provider_faq_items = _provider_faq_items(provider, model_count=len(served_models))
     hero_label, hero_pitch = _provider_hero(provider, len(served_models))
     provider_view = _provider_detail_view(provider, served_models=served_models)
@@ -5597,7 +5606,10 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
             provider_figures=_provider_hero_figures(provider, provider_view, served_models),
             free_hero=hero_label == HERO_FREE_TO_START,
             served_models=served_models,
-            measured=measured_for_provider(provider.slug, test_mode=settings.environment == "test"),
+            measured=measured,
+            performance_hrefs=(
+                _performance_hrefs(settings) if measured.get("provider_row") and measured.get("models") else {}
+            ),
             faq_items=provider_faq_items,
             json_ld_blob=_json_ld_graph(
                 settings,
@@ -5732,6 +5744,7 @@ def public_provider_performance_html(settings: Settings, provider_slug: str) -> 
                 ),
             ),
             measured=measured,
+            performance_hrefs=_performance_hrefs(settings) if measured.get("models") else {},
             json_ld_blob=_json_ld_graph(
                 settings,
                 _breadcrumb_node(
@@ -6095,10 +6108,7 @@ def _performance_rows(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
 
     hosts: dict[str, dict[str, Any]] = {}
     for row in rows:
-        raw = row.get("provider")
-        if not isinstance(raw, str) or not raw.strip():
-            continue
-        slug = canonical_public_provider_slug(raw.strip(), PROVIDERS)
+        slug = canonical_public_provider_slug(row["provider"].strip(), PROVIDERS)
         provider = PROVIDERS.get(slug)
         if provider and provider.internal_only:
             continue
@@ -6342,16 +6352,33 @@ def sitemap_providers_xml(settings: Settings) -> str:
     return _sitemap_urlset(domain, paths)
 
 
-def sitemap_models_xml(settings: Settings) -> str:
-    domain = settings.trusted_domain
-    paths: list[tuple[str, str, str]] = []
+def _performance_by_model(settings: Settings) -> dict[str, list[dict[str, Any]]]:
     snapshot, _ = performance_snapshot(test_mode=settings.environment == "test")
     by_model: dict[str, list[dict[str, Any]]] = {}
     for row in snapshot["models"]:
         by_model.setdefault(row["model"], []).append(row)
+    return {model_id: _performance_rows(rows) for model_id, rows in by_model.items()}
+
+
+def _performance_hrefs(settings: Settings) -> dict[str, str]:
+    """Resolve eligible destinations once for a page listing multiple models."""
+    by_model = _performance_by_model(settings)
+    if not by_model:
+        return {}
+    return {
+        model.id: f"/models/{model.id}/performance"
+        for model in _public_models_for_seo()
+        if model.id in by_model and _model_section_indexable(model, "performance", by_model[model.id])
+    }
+
+
+def sitemap_models_xml(settings: Settings) -> str:
+    domain = settings.trusted_domain
+    paths: list[tuple[str, str, str]] = []
+    by_model = _performance_by_model(settings)
     for model in _public_models_for_seo():
         paths.append((f"/models/{model.id}", "daily", "0.8"))
-        measured = _performance_rows(by_model.get(model.id, []))
+        measured = by_model.get(model.id, [])
         for section in MODEL_SEO_SECTIONS:
             if _model_section_indexable(model, section, measured):
                 paths.append((f"/models/{model.id}/{section}", "daily", "0.7"))
@@ -7983,11 +8010,6 @@ def _benchmark_links(model: Model) -> list[dict[str, str]]:
     provider_links = list(_PROVIDER_MODEL_INFO_LINKS.get(model.provider, ()))
     model_links = list(_MODEL_SPECIFIC_BENCHMARK_LINKS.get(model.id, ()))
     return [
-        {
-            "label": "TrustedRouter performance page",
-            "href": f"/models/{model.id}/performance",
-            "kind": "TrustedRouter measurement",
-        },
         {
             "label": "TrustedRouter uptime page",
             "href": f"/models/{model.id}/uptime",

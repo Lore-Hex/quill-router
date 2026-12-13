@@ -1,4 +1,5 @@
 {% extends "public/_base.html" %}
+{% from "public/_optional_link.html" import optional_link %}
 {% from "public/_provider_identity.html" import publisher_identity %}
 {% from "public/_decide_example.html" import decide_curl %}
 {% from "public/_quickstart_box.html" import quickstart_box, chip_row %}
@@ -33,7 +34,7 @@
   {% endif %}
   {% if model.id == 'abliteration/abliterated-model-large-flash' %}
   <p class="md-note"><strong>What is Abliterated Large Flash?</strong> Abliteration's chat model is available through the OpenAI-compatible API with the exact ID <code>abliteration/abliterated-model-large-flash</code>. Evaluate it for document analysis, drafting and analyst-assisted security reviews using your own representative tasks; the model name alone does not establish accuracy or a DeepSeek base model.</p>
-  <p class="md-note">Check the current context limit, supported features and provider retention policy below, then compare <a href="/models/abliteration/abliterated-model-large-flash/performance">measured Large Flash latency and availability</a>. Looking for the separate dealignai checkpoint served by Maple? See <a href="/abliterated-deepseek">abliterated DeepSeek for cyberdefense</a>.</p>
+  <p class="md-note">Check the current context limit, supported features and provider retention policy below, then compare {{ optional_link(model.performance_href, "measured Large Flash latency and availability") }}. Looking for the separate dealignai checkpoint served by Maple? See <a href="/abliterated-deepseek">abliterated DeepSeek for cyberdefense</a>.</p>
   {% endif %}
   {% if model.id == 'dealignai/deepseek-v4.1-flash-1017-uncensored' %}
   <p class="md-note"><strong>Abliterated DeepSeek.</strong> A separate checkpoint by dealignai, not stock DeepSeek or a system-prompt wrapper. <a href="/abliterated-deepseek">Explore uncensored DeepSeek cyberdefense prompts and the Confidential API</a>.</p>
@@ -412,10 +413,10 @@ print(response.choices[0].message.content)
             <p class="md-detail-label">Price and speed</p>
             <p>{% if page.token_priced %}Input {{ endpoint.prompt_price }}{% if not model.supports_rerank %} · Cached input {{ endpoint.cached_prompt_price }} · Output {{ endpoint.completion_price }}{% endif %}{% else %}Price {{ row.input }}{% endif %}</p>
             {% set measured = endpoint.measured %}
-            {% if measured and measured.p50_ttft_ms is not none and measured.ttft_sample_count|default(0) >= 2 %}
+            {% if measured and measured.p50_ttft_ms is number and measured.ttft_sample_count|default(0) >= 2 %}
             <p>TTFT: {{ '%.2f'|format(measured.p50_ttft_ms / 1000) }} s</p>
             {% else %}<p>TTFT: insufficient data</p>{% endif %}
-            {% if measured and measured.p50_tokens_per_second is not none and measured.throughput_sample_count|default(0) >= 2 %}
+            {% if measured and measured.p50_tokens_per_second is number and measured.throughput_sample_count|default(0) >= 2 %}
             <p>{{ '%.1f'|format(measured.p50_tokens_per_second) }} tokens/s</p>
             {% else %}<p>Speed: insufficient data</p>{% endif %}
             {% if measured and measured.last_seen %}<p>Last sample: <time datetime="{{ measured.last_seen }}">{{ measured.last_seen }}</time></p>{% endif %}

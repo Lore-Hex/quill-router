@@ -434,7 +434,7 @@ def test_performance_window_is_selected_once_for_page_and_sitemap(
         caption = (
             "Up to 24 hours of samples. Most recent 500 per provider, 10,000 overall."
             if fallback else
-            "Up to 7 days of samples. Most recent 30 per route and probe type, 500 per provider, 10,000 overall."
+            "Up to 7 days of samples, balanced across models. At most 30 per route and probe type, 500 per provider and 10,000 overall."
         )
         expected_at = day_at if fallback else week_at
         assert body.count(f"{caption} Snapshot generated {expected_at:%Y-%m-%d %H:%M UTC}.") == len(selected)
@@ -478,7 +478,7 @@ def test_performance_links_match_sitemap_and_robots(
     assert overview is not None
     link = f'a[href="{path}"]'
     page = BeautifulSoup(overview, "html.parser")
-    assert bool(page.select_one(f".md-more-data {link}")) == weekly_qualifies
+    assert bool(page.select_one(link)) == weekly_qualifies
     for section in dashboard.MODEL_SEO_SECTIONS:
         body = performance if section == "performance" else dashboard.public_model_section_html(
             settings, _PERF_MODEL, section
@@ -487,7 +487,7 @@ def test_performance_links_match_sitemap_and_robots(
         page = BeautifulSoup(body, "html.parser")
         # The page being viewed always keeps its own tab.
         shown = weekly_qualifies or section == "performance"
-        assert bool(page.select_one(f".section-tabs {link}")) == shown, section
+        assert bool(page.select_one(link)) == shown, section
 
 
 def test_other_model_and_provider_views_still_use_daily_measurements(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -527,7 +527,7 @@ def test_other_model_and_provider_views_still_use_daily_measurements(monkeypatch
 def test_performance_resolves_hosts_before_ranking_and_indexing(
     monkeypatch: pytest.MonkeyPatch, reverse: bool,
 ) -> None:
-    from trusted_router import dashboard
+    from trusted_router import dashboard, measured
 
     monkeypatch.setitem(
         dashboard.PROVIDERS, "private-slug",
@@ -543,7 +543,7 @@ def test_performance_resolves_hosts_before_ranking_and_indexing(
     ]
     if reverse:
         rows.reverse()
-    monkeypatch.setattr(dashboard, "performance_snapshot", lambda **kw: ({"models": rows}, "7d"))
+    monkeypatch.setattr(measured, "measured_snapshot", lambda **kw: {"models": rows})
     monkeypatch.setattr(dashboard, "_public_models_for_seo", lambda: [dashboard.MODELS[_PERF_MODEL]])
     body = dashboard.public_model_section_html(_settings(), _PERF_MODEL, "performance")
     assert body and "1 measured host" in body
@@ -575,7 +575,10 @@ def test_performance_resolves_hosts_before_ranking_and_indexing(
     assert body and "135 tok/s" in body and "950 tok/s" not in body
 
 
-def test_mixed_legacy_speed_is_never_a_timed_comparison(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("elapsed", [None, 1000])
+def test_mixed_legacy_speed_is_never_a_timed_comparison(
+    monkeypatch: pytest.MonkeyPatch, elapsed: int | None,
+) -> None:
     from tests.test_leaderboard import _sample
     from trusted_router import dashboard
     from trusted_router.synthetic.leaderboard import aggregate_leaderboard
@@ -583,9 +586,11 @@ def test_mixed_legacy_speed_is_never_a_timed_comparison(monkeypatch: pytest.Monk
     snapshot = aggregate_leaderboard([
         _sample(provider="lyceum", model=_PERF_MODEL, source="synthetic_throughput",
                 elapsed_milliseconds=6000, output_tokens=240),
-        _sample(provider="lyceum", model=_PERF_MODEL, source="synthetic_throughput", tps=4000),
+        _sample(provider="lyceum", model=_PERF_MODEL, source="synthetic_throughput", tps=4000,
+                elapsed_milliseconds=elapsed, output_tokens=0),
     ])
     assert snapshot["models"][0]["p50_tokens_per_second"] == 2020
+    assert snapshot["models"][0]["p50_completion_ms"] is None
     snapshot["models"].append(_timed_row("inceptron", 120))
     monkeypatch.setattr(dashboard, "performance_snapshot", lambda **kw: (snapshot, "7d"))
     body = dashboard.public_model_section_html(_settings(), _PERF_MODEL, "performance")
@@ -598,3 +603,84 @@ def test_mixed_legacy_speed_is_never_a_timed_comparison(monkeypatch: pytest.Monk
     assert len(page.select(".performance-row")) == 4
     assert not page.select('figure a[href="/providers/lyceum"]')
     assert page.select_one('.leaderboard-table a[href="/providers/lyceum"]')
+
+
+@pytest.mark.parametrize("models", [None, {}, "invalid", [
+    {"provider": "lyceum"}, 42, {"model": [], "provider": "lyceum"},
+    {"model": "  ", "provider": "lyceum"}, {"model": _PERF_MODEL, "provider": []},
+    _timed_row("wafer", 999, throughput_sample_count="bad"),
+    _timed_row("pearl", 999, p50_completion_ms="bad"),
+    _timed_row("engy", 999, p50_tokens_per_second=float("nan")),
+    _timed_row("lyceum", 140), _timed_row("inceptron", 120),
+]])
+def test_malformed_weekly_rows_are_isolated(monkeypatch, models) -> None:
+    from trusted_router import dashboard, measured
+
+    settings = _settings().model_copy(update={"environment": "local"})
+    weekly = {"generated_at": datetime.now(UTC).isoformat(), "providers": []}
+    if models is not None:
+        weekly["models"] = models
+    monkeypatch.setattr(measured, "STORE", SimpleNamespace(public_analytics_snapshot=lambda _: weekly))
+    monkeypatch.setattr(measured._EVIDENCE_CACHE, "entry", None)
+    monkeypatch.setattr(measured, "measured_snapshot", lambda **kw: {"models": [], "providers": []})
+    monkeypatch.setattr(dashboard, "_public_models_for_seo", lambda: [dashboard.MODELS[_PERF_MODEL]])
+    snapshot, window = measured.performance_snapshot()
+    assert window == "7d"
+    assert snapshot["models"] == (models[-2:] if isinstance(models, list) else [])
+    assert dashboard.public_leaderboard_html(settings, weekly)
+    assert dashboard.public_model_detail_html(settings, _PERF_MODEL)
+    assert dashboard.public_model_section_html(settings, _PERF_MODEL, "pricing")
+    body = dashboard.public_model_section_html(settings, _PERF_MODEL, "performance")
+    assert body and ("140 tok/s" in body) == bool(snapshot["models"])
+    sitemap = dashboard.sitemap_models_xml(settings)
+    assert (f"/models/{_PERF_MODEL}/performance</loc>" in sitemap) == bool(snapshot["models"])
+
+
+@pytest.mark.parametrize("eligible", [False, True])
+def test_all_performance_hrefs_follow_the_sitemap(monkeypatch, eligible) -> None:
+    from tests.test_leaderboard import _sample
+    from trusted_router import dashboard, measured
+    from trusted_router.synthetic.leaderboard import aggregate_leaderboard
+
+    settings = _settings()
+    flash = "abliteration/abliterated-model-large-flash"
+    uncensored = "dealignai/deepseek-v4.1-flash-1017-uncensored"
+    gemini = "google/gemini-3.6-flash"
+    kimi = "moonshotai/kimi-k2.7-code"
+    latency = ["moonshotai/kimi-k2.6", gemini, "openai/gpt-5.4-nano"]
+    ids = [flash, uncensored, kimi, *latency]
+    daily = aggregate_leaderboard([
+        _sample(provider="lyceum", model=model) for model in ids for _ in range(24)
+    ])
+    monkeypatch.setattr(measured, "measured_snapshot", lambda **kw: daily)
+    snapshot = Mock(return_value=({"models": daily["models"] if eligible else []}, "7d"))
+    monkeypatch.setattr(dashboard, "performance_snapshot", snapshot)
+    monkeypatch.setattr(dashboard, "_public_models_for_seo", lambda: [dashboard.MODELS[m] for m in ids])
+    sitemap = dashboard.sitemap_models_xml(settings)
+
+    def check(html, targets, text):
+        assert html and text in html
+        page = BeautifulSoup(html, "html.parser")
+        links = {a["href"] for a in page.select('[href*="/models/"][href$="/performance"]')}
+        expected = {f"/models/{m}/performance" for m in targets if f"/models/{m}/performance</loc>" in sitemap}
+        assert links == expected
+        assert bool(links) == eligible
+
+    check(dashboard.public_model_detail_html(settings, flash), [flash], "measured Large Flash latency")
+    check(dashboard.public_model_section_html(settings, flash, "benchmarks"), [flash], "TrustedRouter performance page")
+    for render in (dashboard.public_provider_detail_html, dashboard.public_provider_performance_html):
+        snapshot.reset_mock()
+        check(render(settings, "lyceum"), ids, flash)
+        snapshot.assert_called_once_with(test_mode=True)
+    snapshot.reset_mock()
+    check(dashboard.public_leaderboard_html(settings, daily), ids, "Abliterated Large Flash performance")
+    snapshot.assert_called_once_with(test_mode=True)
+    for key, targets, text in [
+        ("uncensored-ai-models", [flash], "performance page"),
+        ("llm-provider-latency-benchmarks", latency, "GPT Nano performance"),
+        ("gemini-flash-alternative", [gemini], "Gemini measurements"),
+        ("kimi-k2-api", [kimi], "Kimi performance"),
+    ]:
+        snapshot.reset_mock()
+        check(dashboard.public_page_html(settings, key), targets, text)
+        snapshot.assert_called_once_with(test_mode=True)

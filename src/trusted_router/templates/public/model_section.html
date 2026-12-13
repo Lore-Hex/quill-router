@@ -1,10 +1,11 @@
 {% extends "public/_base.html" %}
+{% from "public/_optional_link.html" import optional_link %}
 {% from "public/_provider_privacy_badges.html" import provider_privacy_badges %}
 {% from "public/_provider_identity.html" import provider_identity %}
 {% from "public/_decide_example.html" import decide_curl %}
 {% macro window_caption() -%}
   {% if performance_window == "7d" -%}
-    Up to 7 days of samples. Most recent 30 per route and probe type, 500 per provider, 10,000 overall.
+    Up to 7 days of samples, balanced across models. At most 30 per route and probe type, 500 per provider and 10,000 overall.
   {%- else -%}
     Up to 24 hours of samples. Most recent 500 per provider, 10,000 overall.
   {%- endif %}{% if snapshot_at %} Snapshot generated {{ snapshot_at }}.{% endif %}
@@ -81,7 +82,7 @@
         <h3>TrustedRouter measurements</h3>
         <p class="muted-copy">TrustedRouter publishes route and status measurements without storing prompt or output content. Provider latency and uptime are exposed through the model performance and uptime pages.</p>
         <ul class="link-list">
-          <li><a href="/models/{{ model.id }}/performance">Provider performance for {{ model.name }}</a></li>
+          <li>{{ optional_link(model.performance_href, "Provider performance for " ~ model.name) }}</li>
           <li><a href="/models/{{ model.id }}/uptime">Route uptime for {{ model.name }}</a></li>
           <li><a href="/status">Public status rollups</a></li>
         </ul>
@@ -89,6 +90,7 @@
       <div>
         <h3>External benchmark references</h3>
         <ul class="link-list">
+          <li>{{ optional_link(model.performance_href, "TrustedRouter performance page") }}<span>TrustedRouter measurement</span></li>
           {% for link in benchmark_links %}
           <li><a href="{{ link.href }}">{{ link.label }}</a><span>{{ link.kind }}</span></li>
           {% endfor %}
@@ -153,7 +155,7 @@
             <td>{% if r.p95_ttft_ms is not none and r.ttft_sample_count|default(0) >= 2 %}{{ r.p95_ttft_ms }} ms{% else %}—{% endif %}</td>
             <td>{% if measured_throughput(r) is not none %}{{ '%.0f'|format(r.p50_tokens_per_second) }} tok/s <span class="lb-sample-count">n={{ r.throughput_sample_count }}</span>{% else %}—{% endif %}</td>
             <td>{% if has_measured_completion(r) %}{{ '%.2f'|format(r.p50_completion_ms / 1000) }} s <span class="lb-sample-count">p95 {{ '%.2f'|format(r.p95_completion_ms / 1000) }} s · ~{{ '%.0f'|format(r.p50_completion_output_tokens) }} tok</span>{% else %}—{% endif %}</td>
-            <td>{% if r.sample_count %}{{ '%.2f'|format(r.uptime * 100) }}%{% else %}—{% endif %}</td>
+            <td>{% if r.sample_count and r.uptime is number %}{{ '%.2f'|format(r.uptime * 100) }}%{% else %}—{% endif %}</td>
             <td>{% if r.excluded_count %}{{ r.excluded_count }}{% if r.top_excluded %} <code>{{ r.top_excluded }}</code>{% endif %}{% else %}—{% endif %}</td>
             <td>{{ r.sample_count }}</td>
           </tr>

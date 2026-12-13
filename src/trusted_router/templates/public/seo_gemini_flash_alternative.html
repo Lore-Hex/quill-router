@@ -30,7 +30,10 @@
 </section>
 
 <section class="marketing-grid three">
-  <a class="marketing-card card-as-link" href="/models/google/gemini-3.6-flash/performance"><h3>Gemini measurements</h3><p>Check p50 TTFT, p95 TTFT, throughput, and route sample count.</p><span class="card-link">Open performance</span></a>
+  {% set href = performance_hrefs.get("google/gemini-3.6-flash") %}
+  {% if href %}<a class="marketing-card card-as-link" href="{{ href }}">{% else %}<div class="marketing-card">{% endif %}
+    <h3>Gemini measurements</h3><p>Check p50 TTFT, p95 TTFT, throughput, and route sample count.</p><span class="card-link">Open performance</span>
+  {% if href %}</a>{% else %}</div>{% endif %}
   <a class="marketing-card card-as-link" href="/models/google/gemma-4-31b-it"><h3>Open Google family</h3><p>Compare Gemma routes when you need lower-cost open-weight behavior.</p><span class="card-link">Open Gemma</span></a>
   <a class="marketing-card card-as-link" href="/models/deepseek/deepseek-v4-flash"><h3>Cheap reasoning route</h3><p>Test DeepSeek Flash for cost-sensitive tasks where Gemini may be more than you need.</p><span class="card-link">Open DeepSeek</span></a>
 </section>
