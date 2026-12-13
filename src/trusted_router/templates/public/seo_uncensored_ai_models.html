@@ -1,4 +1,5 @@
 {% extends "public/_base.html" %}
+{% from "public/_optional_link.html" import optional_link %}
 {# The live model table is this page's main content, so it sits right after the introduction. #}
 {% block catalog_evidence_slot %}{% endblock %}
 {% block body %}
@@ -22,7 +23,7 @@
     <h3><a href="/models/dealignai/deepseek-v4.1-flash-1017-uncensored">DeepSeek V4.1 Flash Uncensored by dealignai</a></h3>
     <p>A modified DeepSeek checkpoint with a dedicated Maple Verified route. Copy the <a href="/abliterated-deepseek#sdk-examples">Python or JavaScript example</a>, or try the <a href="/abliterated-deepseek#cyberdefense-prompts">cyberdefense prompts</a> for SOC triage, detection-rule review and incident reporting.</p>
     <h3><a href="/models/abliteration/abliterated-model-large-flash">Abliterated Large Flash</a></h3>
-    <p>A separate model from Abliteration. Its <a href="/models/abliteration/abliterated-model-large-flash/performance">performance page</a> shows measured latency and the sample counts behind it.</p>
+    <p>A separate model from Abliteration. Its {{ optional_link(performance_hrefs.get("abliteration/abliterated-model-large-flash"), "performance page") }} shows measured latency and the sample counts behind it.</p>
     <h3><a href="/models/abliteration/abliterated-model-large-v2">Abliterated Large v2</a></h3>
     <p>The larger model in the <a href="/providers/abliteration">Abliteration family</a>. The similarly named <a href="/providers/abliterate">Abliterate provider</a> is a separate service with its own models and policies.</p>
   </div>

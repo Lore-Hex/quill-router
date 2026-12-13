@@ -1298,6 +1298,7 @@ def test_model_overview_surfaces_cached_route_evidence(
         },
     ]
     monkeypatch.setattr(dashboard, "measured_for_model", lambda *_args, **_kwargs: measured)
+    monkeypatch.setattr(dashboard, "performance_snapshot", lambda **kw: ({"models": measured}, "7d"))
 
     response = client.get("/models/minimax/minimax-m3")
 

@@ -1,4 +1,5 @@
 {% extends "public/_base.html" %}
+{% from "public/_optional_link.html" import optional_link %}
 {% block body %}
 
 <section class="marketing-split" aria-label="Kimi K2 API">
@@ -14,7 +15,7 @@
     </ul>
     <p>
       <a class="btn primary" href="/models/moonshotai/kimi-k2.7-code">Kimi K2.7 Code routes</a>
-      <a class="btn" href="/models/moonshotai/kimi-k2.7-code/performance">Kimi performance</a>
+      {{ optional_link(performance_hrefs.get("moonshotai/kimi-k2.7-code"), "Kimi performance", "btn") }}
     </p>
   </div>
   <div class="copy-terminal">

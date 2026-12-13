@@ -131,7 +131,12 @@ from trusted_router.fortanix_launch import (
 )
 from trusted_router.gateway_processing import GATEWAY_HOP_CLAIM, gateway_processing_claim
 from trusted_router.marketing_experiments import GoogleSearchExperimentCell
-from trusted_router.measured import measured_for_model, measured_for_provider
+from trusted_router.measured import (
+    measured_for_model,
+    measured_for_provider,
+    performance_snapshot,
+    validated_model_snapshot,
+)
 from trusted_router.middleware import current_csp_nonce
 from trusted_router.model_kinds import MODEL_KINDS, media_price, model_kind, model_kind_view
 from trusted_router.model_regions import (
@@ -167,6 +172,8 @@ from trusted_router.provider_locations import (
     provider_model_locations,
 )
 from trusted_router.provider_precision import endpoint_precision_metadata
+from trusted_router.public_analytics_snapshots import snapshot_time_utc
+from trusted_router.public_catalog_aliases import canonical_public_provider_slug
 from trusted_router.public_model_history import (
     HISTORY_PAGES,
     SEARCH_VISIBLE_PAIRS,
@@ -3914,6 +3921,8 @@ def public_page_html(
             if page_key in {"llm-gateway-pricing", "docs/cut-llm-api-costs"}
             else decide_page_context() if page_key == "docs/decide"
             else _green_tokens_context() if page_key == "green-tokens"
+            else {"performance_hrefs": _performance_hrefs(settings)}
+            if page_key in {"uncensored-ai-models", "llm-provider-latency-benchmarks", "kimi-k2-api", "gemini-flash-alternative"}
             else token_index_context() if page_key == "index"
             else company_signin_context(page_key) if page_key in COMPANY_SIGNIN_PAGES
             else {"hero_price_bars": _popular_price_bars(test_mode=settings.environment == "test"),
@@ -5335,7 +5344,7 @@ def public_leaderboard_html(settings: Settings, snapshot: dict[str, object]) -> 
     """Render the public performance leaderboard from a precomputed snapshot.
 
     `snapshot` is the output of `aggregate_leaderboard()` plus a `generated_at`
-    timestamp — built (and cached) by the route so this stays render-only.
+    timestamp. Model links use the same performance window as the sitemap.
     """
     return (
         _env()
@@ -5350,7 +5359,8 @@ def public_leaderboard_html(settings: Settings, snapshot: dict[str, object]) -> 
                 "requests across TrustedRouter providers and models."
             ),
             page_kind="leaderboard",
-            snapshot=snapshot,
+            snapshot=validated_model_snapshot(snapshot),
+            performance_hrefs=_performance_hrefs(settings),
             json_ld_blob=_json_ld_graph(
                 settings,
                 _breadcrumb_node(settings, (("Home", "/"), ("Leaderboard", "/leaderboard"))),
@@ -5547,12 +5557,19 @@ def public_providers_html(settings: Settings) -> str:
     )
 
 
+def _public_provider(slug: str) -> Provider | None:
+    provider = PROVIDERS.get(canonical_public_provider_slug(slug.strip(), PROVIDERS))
+    return provider if provider and not provider.internal_only else None
+
+
 def public_provider_detail_html(settings: Settings, provider_slug: str) -> str | None:
-    provider = PROVIDERS.get(provider_slug)
-    if provider is None or provider.internal_only:
+    provider = _public_provider(provider_slug)
+    if provider is None:
         return None
+    provider_slug = provider.slug
     test_mode = settings.environment == "test"
     served_models = _provider_model_rows(provider_slug, test_mode=test_mode)
+    measured = measured_for_provider(provider.slug, test_mode=test_mode)
     provider_faq_items = _provider_faq_items(provider, model_count=len(served_models))
     hero_label, hero_pitch = _provider_hero(provider, len(served_models))
     provider_view = _provider_detail_view(provider, served_models=served_models)
@@ -5587,7 +5604,10 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
             provider_figures=_provider_hero_figures(provider, provider_view, served_models),
             free_hero=hero_label == HERO_FREE_TO_START,
             served_models=served_models,
-            measured=measured_for_provider(provider.slug, test_mode=settings.environment == "test"),
+            measured=measured,
+            performance_hrefs=(
+                _performance_hrefs(settings) if measured.get("provider_row") and measured.get("models") else {}
+            ),
             faq_items=provider_faq_items,
             json_ld_blob=_json_ld_graph(
                 settings,
@@ -5722,6 +5742,7 @@ def public_provider_performance_html(settings: Settings, provider_slug: str) -> 
                 ),
             ),
             measured=measured,
+            performance_hrefs=_performance_hrefs(settings) if measured.get("models") else {},
             json_ld_blob=_json_ld_graph(
                 settings,
                 _breadcrumb_node(
@@ -6074,6 +6095,34 @@ def public_model_compare_index_html(settings: Settings, *, page: int = 1) -> str
     )
 
 
+def _performance_rows(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep one intact set of measurements per public host, including past hosts."""
+    def priority(row: dict[str, Any]) -> tuple[int, datetime, str]:
+        return (
+            int(row.get("throughput_sample_count") or 0),
+            snapshot_time_utc(row.get("last_seen")) or datetime.min.replace(tzinfo=UTC),
+            row["provider"],  # Stable tie-break between alias and current slug.
+        )
+
+    hosts: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        slug = canonical_public_provider_slug(row["provider"].strip(), PROVIDERS)
+        provider = PROVIDERS.get(slug)
+        if provider and provider.internal_only:
+            continue
+        if slug not in hosts or priority(row) > priority(hosts[slug]):
+            hosts[slug] = row
+    return [dict(row, provider=slug) for slug, row in hosts.items()]
+
+
+def _model_performance_snapshot(
+    model_id: str, *, test_mode: bool,
+) -> tuple[list[dict[str, Any]], str, datetime | None]:
+    snapshot, window = performance_snapshot(test_mode=test_mode)
+    rows = _performance_rows(row for row in snapshot["models"] if row["model"] == model_id)
+    return rows, window, snapshot_time_utc(snapshot.get("generated_at"))
+
+
 def public_model_section_html(settings: Settings, model_id: str, section: str) -> str | None:
     model = MODELS.get(model_id)
     if model is None or not is_publicly_listed(model) or model.id in META_MODEL_IDS or section not in MODEL_SEO_SECTIONS:
@@ -6084,19 +6133,35 @@ def public_model_section_html(settings: Settings, model_id: str, section: str) -
     section_url = f"https://{settings.trusted_domain}{section_path}"
     label = MODEL_SEO_SECTION_LABELS[section]
     seo_name = _seo_model_name(model)
-    measured = measured_for_model(model.id, test_mode=settings.environment == "test")
+    measured: list[dict[str, Any]] = []
+    measured_hosts = 0
     performance_summary = None
-    measured_hosts = len({
-        str(row["provider"]) for row in measured
-        if _sample_count(row) > 0 or int(row.get("throughput_sample_count") or 0) > 0
-    })
+    speed_rows = []
+    completion_rows = []
+    snapshot_at = None
+    window = None
     if section == "performance":
+        measured, window, generated_at = _model_performance_snapshot(model.id, test_mode=test_mode)
+        measured_hosts = sum(
+            _sample_count(row) > 0 or int(row.get("throughput_sample_count") or 0) > 0
+            for row in measured
+        )
         # Stable sorting leaves routes without sufficient throughput evidence
         # in their original order, after the measured comparison routes.
         measured = sorted(measured, key=lambda row: -(_measured_throughput(row) or 0))
-        performance_summary = _model_speed_summary(model, measured)
+        speed_rows = [row for row in measured if _measured_throughput(row) is not None]
+        completion_rows = sorted(
+            (row for row in measured if _has_measured_completion(row)),
+            key=lambda row: row["p50_completion_ms"],
+        )
+        performance_summary = _model_speed_summary(model, measured, speed_rows, completion_rows)
+        if generated_at is not None:
+            snapshot_at = generated_at.strftime("%Y-%m-%d %H:%M UTC")
     section_indexable = _model_section_indexable(model, section, measured)
-    model_view = _model_detail_view(model, active_section=section, test_mode=test_mode)
+    model_view = _model_detail_view(
+        model, active_section=section, test_mode=test_mode,
+        performance_rows=measured if section == "performance" else None,
+    )
     hero_label, hero_pitch = _model_hero(model, model_view)
     return (
         _env()
@@ -6121,6 +6186,13 @@ def public_model_section_html(settings: Settings, model_id: str, section: str) -
             benchmark_scores=scores_for_model(model.id),
             measured=measured,
             performance_summary=performance_summary,
+            measured_throughput=_measured_throughput,
+            has_measured_completion=_has_measured_completion,
+            public_provider=_public_provider,
+            performance_window=window,
+            speed_rows=speed_rows,
+            completion_rows=completion_rows,
+            snapshot_at=snapshot_at,
             json_ld_blob=_model_section_json_ld(
                 settings,
                 model,
@@ -6278,13 +6350,34 @@ def sitemap_providers_xml(settings: Settings) -> str:
     return _sitemap_urlset(domain, paths)
 
 
+def _performance_by_model(settings: Settings) -> dict[str, list[dict[str, Any]]]:
+    snapshot, _ = performance_snapshot(test_mode=settings.environment == "test")
+    by_model: dict[str, list[dict[str, Any]]] = {}
+    for row in snapshot["models"]:
+        by_model.setdefault(row["model"], []).append(row)
+    return {model_id: _performance_rows(rows) for model_id, rows in by_model.items()}
+
+
+def _performance_hrefs(settings: Settings) -> dict[str, str]:
+    """Resolve eligible destinations once for a page listing multiple models."""
+    by_model = _performance_by_model(settings)
+    if not by_model:
+        return {}
+    return {
+        model.id: f"/models/{model.id}/performance"
+        for model in _public_models_for_seo()
+        if model.id in by_model and _model_section_indexable(model, "performance", by_model[model.id])
+    }
+
+
 def sitemap_models_xml(settings: Settings) -> str:
     domain = settings.trusted_domain
     paths: list[tuple[str, str, str]] = []
+    by_model = _performance_by_model(settings)
     for model in _public_models_for_seo():
         paths.append((f"/models/{model.id}", "daily", "0.8"))
+        measured = by_model.get(model.id, [])
         for section in MODEL_SEO_SECTIONS:
-            measured = measured_for_model(model.id, test_mode=settings.environment == "test")
             if _model_section_indexable(model, section, measured):
                 paths.append((f"/models/{model.id}/{section}", "daily", "0.7"))
     paths.extend((f"/models/{mid}", "monthly", "0.4") for mid in HISTORY_PAGES if model_history(mid))
@@ -7477,6 +7570,7 @@ def _model_detail_view(
     active_section: str | None = None,
     test_mode: bool = False,
     include_section_links: bool = True,
+    performance_rows: list[dict[str, Any]] | None = None,
     credits_endpoints: Sequence[ModelEndpoint] | None = None,
 ) -> dict[str, object]:
     """`credits_endpoints` lets a caller that already holds the model's
@@ -7504,10 +7598,10 @@ def _model_detail_view(
     endpoint_views: list[dict[str, object]] = []
     # Reuse the bounded, precomputed leaderboard snapshot; never probe a
     # provider or scan request storage while rendering a model page.
-    measured_by_provider = {
-        str(row["provider"]): row
-        for row in measured_for_model(model.id, test_mode=test_mode)
-    }
+    measured_rows = performance_rows
+    if measured_rows is None:
+        measured_rows = measured_for_model(model.id, test_mode=test_mode)
+    measured_by_provider = {str(row.get("provider")): row for row in measured_rows}
     for endpoint in endpoints:
         ep_provider = PROVIDERS.get(endpoint.provider)
         endpoint_views.append(
@@ -7562,6 +7656,7 @@ def _model_detail_view(
         active_section=active_section,
         include_sections=not is_meta and include_section_links,
         test_mode=test_mode,
+        performance_rows=performance_rows,
     )
     return {
         "id": model.id,
@@ -7652,7 +7747,8 @@ def _model_section_links(
     *,
     active_section: str | None,
     include_sections: bool = True,
-    test_mode: bool = False,
+    test_mode: bool,
+    performance_rows: list[dict[str, Any]] | None,
 ) -> list[dict[str, object]]:
     links: list[dict[str, object]] = [
         {
@@ -7666,9 +7762,10 @@ def _model_section_links(
     model = MODELS.get(model_id)
     if model is None:
         return links
-    measured = measured_for_model(model_id, test_mode=test_mode)
+    if performance_rows is None:
+        performance_rows, _, _ = _model_performance_snapshot(model_id, test_mode=test_mode)
     for section in MODEL_SEO_SECTIONS:
-        if section != active_section and not _model_section_indexable(model, section, measured):
+        if section != active_section and not _model_section_indexable(model, section, performance_rows):
             continue
         links.append(
             {
@@ -7688,50 +7785,62 @@ _RERANK_PRICING_DESCRIPTION_TAILS = ("The query counts once per document.", "Pri
 _RERANK_API_DESCRIPTION_TAILS = ("Rerank is not yet on AWS or Azure.", "See the docs for the request format.")
 
 
+def _has_throughput_samples(row: Mapping[str, Any]) -> bool:
+    return int(row.get("throughput_sample_count") or 0) >= 2
+
+
 def _measured_throughput(row: Mapping[str, Any]) -> float | None:
     value = row.get("p50_tokens_per_second")
-    return float(value) if value is not None and int(row.get("throughput_sample_count") or 0) >= 2 else None
+    # A missing completion median means some rates may be legacy delivery
+    # speeds without first-token wait. Never compare them to timed probes.
+    if value is None or row.get("p50_completion_ms") is None or not _has_throughput_samples(row):
+        return None
+    return float(value)
+
+
+def _has_measured_completion(row: Mapping[str, Any]) -> bool:
+    return (
+        _has_throughput_samples(row)
+        and row.get("p50_completion_ms") is not None
+        and row.get("p95_completion_ms") is not None
+        and row.get("p50_completion_output_tokens") is not None
+    )
 
 
 def _has_throughput_comparison(measured: Sequence[Mapping[str, Any]]) -> bool:
-    return len({
-        row["provider"] for row in measured if _measured_throughput(row) is not None
-    }) >= 2
+    return sum(_measured_throughput(row) is not None for row in measured) >= 2
 
 
-def _model_speed_summary(model: Model, measured: Sequence[dict[str, Any]]) -> str | None:
-    throughput = [row for row in measured if _measured_throughput(row) is not None]
-    if not _has_throughput_comparison(throughput):
-        return None
-
+def _model_speed_summary(
+    model: Model,
+    measured: Sequence[dict[str, Any]],
+    speed_rows: Sequence[dict[str, Any]],
+    completion_rows: Sequence[dict[str, Any]],
+) -> str | None:
+    """Use the charts' ranked rows so ties and partial snapshots agree."""
     def host(row: Mapping[str, Any]) -> str:
         slug = str(row["provider"])
-        provider = PROVIDERS.get(slug)
+        provider = _public_provider(slug)
         return provider.name if provider else slug
 
-    fastest = max(throughput, key=lambda row: float(row["p50_tokens_per_second"]))
-    summary = (
-        f"Fastest measured host for {model.name}: {host(fastest)} "
-        f"at {float(fastest['p50_tokens_per_second']):.0f} tok/s"
-    )
-    ttft = [row for row in measured if row.get("p50_ttft_ms") is not None and int(row.get("ttft_sample_count") or 0) >= 2]
-    if len(ttft) >= 2:
-        lowest = min(ttft, key=lambda row: float(row["p50_ttft_ms"]))
-        summary += f"; lowest p50 TTFT: {host(lowest)} at {float(lowest['p50_ttft_ms']):.0f} ms"
-    completion = [
-        row for row in throughput
-        if row.get("p50_completion_ms") is not None
-        and row.get("p50_completion_output_tokens") is not None
-    ]
-    if len({row["provider"] for row in completion}) >= 2:
-        first_finished = min(completion, key=lambda row: float(row["p50_completion_ms"]))
+    summary = ""
+    if len(speed_rows) >= 2:
+        fastest = speed_rows[0]
+        summary = (
+            f"Fastest measured host for {model.name}: {host(fastest)} "
+            f"at {float(fastest['p50_tokens_per_second']):.0f} tok/s"
+        )
+        ttft = [row for row in measured if row.get("p50_ttft_ms") is not None and int(row.get("ttft_sample_count") or 0) >= 2]
+        if len(ttft) >= 2:
+            lowest = min(ttft, key=lambda row: float(row["p50_ttft_ms"]))
+            summary += f"; lowest p50 TTFT: {host(lowest)} at {float(lowest['p50_ttft_ms']):.0f} ms"
+    if len(completion_rows) >= 2:
+        first_finished = completion_rows[0]
         tokens = round(float(first_finished["p50_completion_output_tokens"]))
         seconds = float(first_finished["p50_completion_ms"]) / 1000
-        summary += (
-            f"; fastest to complete a ~{tokens}-token response: "
-            f"{host(first_finished)} at {seconds:.1f} s"
-        )
-    return summary + "."
+        summary += "; fastest" if summary else "Fastest"
+        summary += f" to complete a ~{tokens}-token response: {host(first_finished)} at {seconds:.1f} s"
+    return summary + "." if summary else None
 
 
 def _model_section_description(model: Model, section: str, *, measured_hosts: int = 0) -> str:
@@ -7899,11 +8008,6 @@ def _benchmark_links(model: Model) -> list[dict[str, str]]:
     provider_links = list(_PROVIDER_MODEL_INFO_LINKS.get(model.provider, ()))
     model_links = list(_MODEL_SPECIFIC_BENCHMARK_LINKS.get(model.id, ()))
     return [
-        {
-            "label": "TrustedRouter performance page",
-            "href": f"/models/{model.id}/performance",
-            "kind": "TrustedRouter measurement",
-        },
         {
             "label": "TrustedRouter uptime page",
             "href": f"/models/{model.id}/uptime",

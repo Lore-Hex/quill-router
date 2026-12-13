@@ -145,6 +145,7 @@ from trusted_router.mcp_metadata import (
     MCP_SERVER_NAME,
     MCP_SERVER_TITLE,
 )
+from trusted_router.measured import leaderboard_evidence_snapshot
 from trusted_router.og import OG_PNG_PATH
 from trusted_router.operational_analytics import (
     is_analytics_unavailable,
@@ -3323,9 +3324,6 @@ def _status_history_page_html(
     )
 
 
-_LEADERBOARD_EVIDENCE_CACHE: tuple[float, dict[str, Any]] | None = None
-
-
 def _leaderboard_snapshot(settings: Settings, *, window: str = "24h") -> dict[str, Any]:
     if window == "7d":
         return _leaderboard_evidence_snapshot(settings)
@@ -3404,36 +3402,7 @@ def _leaderboard_payload(samples: list[ProviderBenchmarkSample]) -> dict[str, An
 
 
 def _leaderboard_evidence_snapshot(settings: Settings) -> dict[str, Any]:
-    global _LEADERBOARD_EVIDENCE_CACHE
-    now = time.monotonic()
-    if settings.environment != "test" and _LEADERBOARD_EVIDENCE_CACHE is not None:
-        cached_at, cached = _LEADERBOARD_EVIDENCE_CACHE
-        if now - cached_at < LEADERBOARD_SNAPSHOT_CACHE_SECONDS:
-            return cached
-    payload = None
-    if settings.environment != "test":
-        try:
-            payload = _precomputed_public_analytics_snapshot("leaderboard_evidence")
-        except Exception as exc:
-            _log_public_analytics_snapshot_read_failure("leaderboard_evidence", exc)
-            if _LEADERBOARD_EVIDENCE_CACHE is not None:
-                return _LEADERBOARD_EVIDENCE_CACHE[1]
-    if payload is None:
-        # Never add a seven-day raw scan to the public request path. A worker
-        # that has not published yet is honestly shown as warming.
-        payload = aggregate_leaderboard([], min_samples=LEADERBOARD_MIN_SAMPLES)
-        payload.update(
-            {
-                "generated_at": utcnow().isoformat().replace("+00:00", "Z"),
-                "sample_limit": LEADERBOARD_SAMPLE_LIMIT,
-                "sample_window_count": 0,
-                "window_label": "7-day evidence sample, awaiting publication",
-            }
-        )
-    payload = {**payload, "window": "7d"}
-    if settings.environment != "test":
-        _LEADERBOARD_EVIDENCE_CACHE = (now, payload)
-    return payload
+    return leaderboard_evidence_snapshot(test_mode=settings.environment == "test")
 
 
 def _video_leaderboard_snapshot(settings: Settings) -> dict[str, Any]:
