@@ -32,26 +32,39 @@ ignored. A model on the price page alone never creates a route.
 
 M3 remains under an explicit missing-price hold, so this reviewed gap does not
 block other providers' refreshes. When its exact price is published,
-the same refresh can price and canary it without a manual enable switch.
+the same refresh can price and canary it. Publication requires a separately
+reviewed gateway identity; discovery does not add it to the attested route.
 The documented Flash 0731 release maps to the public Flash price; future dated
 releases do not automatically inherit that price.
 
 ## Privacy Boundary
 
 The public privacy policy promises zero prompt/completion retention and no
-training on customer data. Operational/billing metadata are retained. Routes
-qualify for ZDR, not the strict `e2e` / `confidential` filter.
+training on customer data. Operational/billing metadata are retained. This
+provider-level ZDR policy alone does not qualify a route for Confidential.
 
 The [September audit](confidential-ai-e2e-audit-2026-09-08.md) is historical.
 The [October 22 review](confidential-ai-e2e-audit-2026-10-22.md) verified the
 v0.15.15 release signature and fresh TLS-bound CPU proof against release pins,
-including negative workload and route tests. The signed serving allowlist still
-permits mutable helper scripts through unrestricted mounts; the pinned upstream
-source documents that gap. The newer GPU design uses a measured boot-time gate,
-not the earlier per-request GPU evidence surface. Full serving-policy approval
-remains open.
-The current adapter uses ordinary HTTPS, not a measurement-pinned attested
-transport. No end-to-end verification claim should be made for this integration.
+including negative workload and route tests. That version's serving allowlist
+permitted mutable helper scripts through unrestricted mounts.
+
+The [v0.23.6 gateway integration](https://github.com/Lore-Hex/quill-cloud-proxy/pull/1153)
+restricts Confidential to managed text requests on
+`deepseek/deepseek-v4.1-flash-1017@confidential-ai/prepaid`. The upstream ID
+must be exactly `deepseek-ai/DeepSeek-V4.1-Flash-1017`. No images, BYOK,
+other model revisions or Trusted routing. To select only this endpoint, set:
+
+```json
+{"provider":{"only":["confidential-ai"],"usage":"credits","min_privacy":"confidential","data_collection":"deny","allow_fallbacks":false}}
+```
+
+The gateway verifies a nonce-bound cluster proof against reviewed trust
+anchors, worker configuration, policy history and routing pins. It checks
+the actual serving TLS leaf before sending the API key or request. No
+ordinary HTTPS fallback. The measured guest performs GPU checks at boot;
+we trust the guest and admitted privileged workloads, not the host. This
+is not a per-request GPU receipt or independent enumeration of every GPU.
 
 ## Release Order
 
@@ -65,8 +78,10 @@ independent local-source copies, not cross-cloud secret reads.
 2. Deploy the companion enclave provider-registry change across serving regions.
    Verify the configured key and local/region smoke before publishing routes.
 3. Merge/deploy the control-plane change, including the refresh credential.
-4. Pin a production test to `provider.only: ["confidential-ai"]`, verify response
-   and usage, and confirm the next hourly refresh and coverage gate pass.
+4. Use the pinned request above in each region. Verify the exact provider,
+   model, one attempt, privacy tier, usage and billing on JSON and streaming.
+   Confirm the next hourly refresh and coverage gate pass. Withdraw the
+   catalog qualification before reverting to a non-attested gateway.
 
 Do not merge the new mandatory refresh-secret coordinate before provisioning it.
 Do not treat the initial test key as evidence of production capacity or SLA.

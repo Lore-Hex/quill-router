@@ -272,7 +272,7 @@ def test_reviewed_missing_price_does_not_block_other_provider_refreshes(monkeypa
     assert not any(warning.startswith("confidential-ai:") for warning in warnings)
 
 
-def test_live_manifest_builds_credits_route_with_cache_billing_and_zdr_not_e2e() -> None:
+def test_live_manifest_preserves_cache_billing_and_scopes_attestation() -> None:
     # Each routable row of the committed manifest, and nothing else, becomes
     # one Credits route; a row the refresh tombstoned is simply not expected.
     manifest = json.loads(confidential_ai.MANIFEST_PATH.read_text(encoding="utf-8"))
@@ -296,7 +296,23 @@ def test_live_manifest_builds_credits_route_with_cache_billing_and_zdr_not_e2e()
             row["cached_input_token_price_per_m"]
         )
         assert endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_ZERO_RETENTION)
-        assert not endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_CONFIDENTIAL)
+        qualified = endpoint.model_id == FLASH and endpoint.upstream_id == NATIVE_FLASH
+        assert endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_CONFIDENTIAL) is qualified
+
+
+@pytest.mark.parametrize("field", ["provider_zero_data_retention", "provider_confidential_compute"])
+def test_attestation_cannot_replace_compute_or_retention(monkeypatch, field):
+    from trusted_router.catalog_data import ModelEndpoint
+
+    provider = PROVIDERS["confidential-ai"]
+    assert provider.provider_e2ee is False
+    endpoint = ModelEndpoint(
+        id=f"{FLASH}@confidential-ai/prepaid", provider="confidential-ai", model_id=FLASH,
+        upstream_id=NATIVE_FLASH, usage_type="Credits", input_modalities=("text",),
+    )
+    assert endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_CONFIDENTIAL)
+    monkeypatch.setitem(PROVIDERS, provider.slug, replace(provider, **{field: False}))
+    assert not endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_CONFIDENTIAL)
 
 
 def test_hourly_refresh_has_narrow_secret_binding() -> None:

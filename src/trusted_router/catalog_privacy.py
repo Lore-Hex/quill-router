@@ -29,6 +29,7 @@ from trusted_router.catalog_data import (
     Provider,
     model_vendor_provider_slugs,
 )
+from trusted_router.gateway_confidential_routes import confidential_ai_managed_endpoint
 from trusted_router.managed_retention import managed_retention_policy
 from trusted_router.provider_contracts import (
     MAPLE_ERGO_MODEL_ID,
@@ -157,6 +158,20 @@ def _endpoint_privacy_override(
             provider_zero_data_retention=False,
             provider_policy=retention.detail,
             provider_policy_url=retention.source_url,
+        )
+    if confidential_ai_managed_endpoint(endpoint):
+        # ZDR and confidential compute remain independent provider prerequisites.
+        return ModelProviderPrivacyOverride(
+            privacy_tier=PRIVACY_TIER_CONFIDENTIAL,
+            provider_confidential_compute=PROVIDERS[endpoint.provider].provider_confidential_compute,
+            provider_e2ee=True,
+            provider_policy=(
+                "Managed text only. The gateway verifies Confidential AI's measured cluster, "
+                "routing policy and serving TLS certificate before sending the request. "
+                "GPU checks run inside the measured guest at boot, not per request. "
+                "No prompt or completion retention; operational and billing metadata are retained."
+            ),
+            provider_policy_url="https://github.com/Lore-Hex/quill-cloud-proxy/pull/1153",
         )
     if endpoint.provider == "amazon-bedrock" and retention is not None:
         # Exact canonical/profile/managed-key pairs only. The provider-wide

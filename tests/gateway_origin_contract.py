@@ -7,6 +7,7 @@ own per-workload rules.
 
 _GCP = frozenset({"us-central1", "us-east4", "us-west1", "europe-west4"})
 PROVIDER_REGIONS = dict.fromkeys(("doubleword", "juice", "lyber"), _GCP)
+PROVIDER_REGIONS["confidential-ai"] = frozenset()
 _GCP_ROUTES = {
     ("alibaba", "qwen/qwen-image-2.1-pro"),
     ("alibaba", "qwen/qwen-image-2.1-turbo"),
@@ -95,6 +96,10 @@ _GCP_ROUTES = {
 }
 MODEL_REGIONS = {
     **dict.fromkeys(_GCP_ROUTES, _GCP),
+    ("confidential-ai", "deepseek/deepseek-v4.1-flash-1017"): _GCP | frozenset({
+        "aws-eu-west-1", "aws-eu-west-3", "azure-uaenorth", "azure-australiaeast",
+        "eu-west-1", "eu-west-3", "uaenorth", "australiaeast",
+    }),
     ("google-cloud-speech", "google/chirp-3"): _GCP - {"europe-west4"},
 }
 
