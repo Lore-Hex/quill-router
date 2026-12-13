@@ -331,19 +331,39 @@ async def test_throughput_probe_measures_effective_end_to_end_speed(
     assert captured[0]["metadata"]["trustedrouter_probe"] == "throughput"
 
 
-@pytest.mark.parametrize("reported_tokens", [767, 768, 1000, 2000])
+@pytest.mark.parametrize(
+    ("reported_tokens", "reasoning_tokens", "valid"),
+    [
+        (767, 0, False),
+        (768, 0, True),
+        (1000, 0, True),
+        (1000, 120, True),
+        (2000, 0, True),
+        (2000, 2000, False),
+        (2001, 0, True),
+        (2005, 0, True),
+    ],
+)
 @pytest.mark.asyncio
-async def test_long_task_uses_reported_output_not_requested_cap(reported_tokens: int) -> None:
+async def test_long_task_uses_reported_output_not_requested_cap(
+    reported_tokens: int, reasoning_tokens: int, valid: bool,
+) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         assert body["max_tokens"] == 2000
-        assert "750-word guide" in body["messages"][0]["content"]
+        prompt = body["messages"][0]["content"]
+        assert "handbook for new library volunteers" in prompt
+        assert len(prompt.split("Topics: ")[1].split(", ")) == 9
         assert body["provider"] == {"only": ["cerebras"]}
         assert body["metadata"]["trustedrouter_probe"] == "throughput"
         assert body["stream_options"] == {"include_usage": True}
         last = {
-            "choices": [{"finish_reason": "length" if reported_tokens == 2000 else "stop"}],
-            "usage": {"prompt_tokens": 70, "completion_tokens": reported_tokens},
+            "choices": [{"finish_reason": "length" if reported_tokens >= 2000 else "stop"}],
+            "usage": {
+                "prompt_tokens": 70,
+                "completion_tokens": reported_tokens,
+                "completion_tokens_details": {"reasoning_tokens": reasoning_tokens},
+            },
         }
         return httpx.Response(200, stream=_ChunkStream([
             b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n',
@@ -363,7 +383,7 @@ async def test_long_task_uses_reported_output_not_requested_cap(reported_tokens:
     assert sample.output_tokens == reported_tokens
     assert sample.ttfb_milliseconds == 100
     assert sample.first_token_milliseconds == 400
-    if reported_tokens < 768:
+    if not valid:
         assert sample.status == "unsupported"
         assert sample.error_type == "insufficient_throughput_sample"
         assert sample.speed_tokens_per_second is None
