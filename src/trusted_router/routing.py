@@ -45,6 +45,7 @@ from trusted_router.catalog import (
     endpoints_for_model,
     is_publicly_listed,
     meta_candidate_models,
+    request_model,
 )
 from trusted_router.catalog_capabilities import union_supported_parameters
 from trusted_router.catalog_data import DECIDE_MODEL_ALIASES
@@ -283,7 +284,7 @@ def chat_route_candidates(
     candidates: list[Model] = []
     seen: set[str] = set()
     for model_id in raw_ids:
-        model = MODELS.get(model_id)
+        model = request_model(model_id)
         if model is None or not model.supports_chat or model.supports_rerank:
             raise api_error(
                 400,
@@ -344,7 +345,7 @@ def chat_route_endpoint_candidates(
     candidates: list[tuple[Model, ModelEndpoint]] = []
     seen: set[str] = set()
     for model_id in raw_ids:
-        model = MODELS.get(model_id)
+        model = request_model(model_id)
         if model is None or not model.supports_chat or model.supports_rerank:
             raise _unsupported_model_error(model_id, model, decide=decide)
         for endpoint in endpoints_for_model(model.id):
@@ -1314,6 +1315,11 @@ def _requested_model_ids(
     named_ids: set[str] = set()
 
     def take(raw: str) -> None:
+        if raw.startswith("featherless/"):
+            if raw != body.get("model") or body.get("models"):
+                raise api_error(400, "Featherless requires a single exact model", ErrorType.BAD_REQUEST)
+            ids.append(raw)
+            return
         stripped, ovr = _strip_variant_suffix(raw)
         stripped = resolve_model_alias(stripped)
         if stripped in META_MODEL_IDS:

@@ -300,7 +300,27 @@
         return slot.slot_id;
     }
 
+    const FEATHERLESS_ID = /^featherless\/[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}\/[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}$/;
+    const onDemandModels = new Map();
+
+    async function featherlessModel(id) {
+        const query = new URLSearchParams({ featherless: id.slice("featherless/".length), include: "endpoints" });
+        const response = await fetch("/v1/models?" + query, {
+            credentials: "omit", cache: "no-store", signal: AbortSignal.timeout(6000),
+        });
+        if (!response.ok) throw new Error("Price lookup unavailable");
+        const { data } = await response.json();
+        const row = data?.[0];
+        if (data?.length !== 1 || row?.id !== id || !row.trustedrouter?.on_demand) return null;
+        return row;
+    }
+
     async function modelEndpoints(modelId) {
+        if (FEATHERLESS_ID.test(modelId)) {
+            const row = await featherlessModel(modelId);
+            if (!row) throw new Error("Featherless model unavailable.");
+            return row.trustedrouter.endpoints;
+        }
         const cached = MODEL_ENDPOINTS.get(modelId);
         if (cached && Date.now() - cached.created < 300000) return cached.promise;
         const abort = new AbortController();
@@ -671,7 +691,7 @@
     }
 
     function findModel(id) {
-        return MODELS.find((m) => m.id === id) || null;
+        return onDemandModels.get(id) || MODELS.find((m) => m.id === id) || null;
     }
 
     // ── Active chat helpers ───────────────────────────────────────────
@@ -2519,6 +2539,32 @@
         }
         // Empty-state — search returned nothing, OR all chip filters
         // are on and no model matches. Tell the user how to recover.
+        const exact = pickerQuery.trim();
+        if (FEATHERLESS_ID.test(exact) && !Object.values(PICKER_FILTERS).some(Boolean)) {
+            const lookup = document.createElement("button");
+            lookup.type = "button";
+            lookup.className = "chat-model-row";
+            lookup.textContent = "Check Featherless price";
+            lookup.addEventListener("click", async () => {
+                lookup.disabled = true;
+                lookup.textContent = "Checking price...";
+                try {
+                    const row = await featherlessModel(exact);
+                    if (!lookup.isConnected) return;
+                    if (!row) {
+                        lookup.textContent = "Model unavailable on Featherless";
+                        return;
+                    }
+                    const model = normalizeModel(row);
+                    onDemandModels.set(exact, model);
+                    lookup.replaceWith(makePickerRow(model, activeIds));
+                } catch {
+                    lookup.textContent = "Price unavailable. Retry";
+                    lookup.disabled = false;
+                }
+            });
+            list.replaceChildren(lookup);
+        }
         if (list.childElementCount === 0) {
             const empty = document.createElement("div");
             empty.className = "chat-model-picker-empty";

@@ -213,6 +213,10 @@ def plan_route(request: CandidateRequest, settings: Settings, *, region: str) ->
         resolved_region=region,
     )
     route_preferences = normalized.preferences
+    if route_type != "chat.completions" and any(
+        mid.startswith("featherless/") for mid in normalized.model_ids
+    ):
+        raise api_error(400, "Featherless passthrough requires chat completions", ErrorType.MODEL_NOT_SUPPORTED)
     requested_model = MODELS.get(route_model_id) if route_model_id else None
     # Keep the dormant route's legacy behavior until a provider opts in.
     is_rerank = route_type == "rerank" and (

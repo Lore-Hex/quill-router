@@ -36,7 +36,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from trusted_router import catalog as model_catalog
-from trusted_router import design_billing, design_jobs, provider_choice
+from trusted_router import design_billing, design_jobs, featherless_on_demand, provider_choice
 from trusted_router import openai_service_tiers as _openai_service_tiers
 from trusted_router import provider_contracts as _provider_contracts
 from trusted_router import routing as _routing
@@ -1622,13 +1622,16 @@ def _authorize_gateway_sync_impl(
         custom_model=False,
     )
     route_plan = plan_route(candidate_request, settings, region=region)
+    featherless_request = route_model_id.startswith(featherless_on_demand.PREFIX)
+    if featherless_request and (body.models or body.service_tier or body.route_type != "chat.completions"):
+        raise api_error(400, "Use one Featherless chat model without a service tier", ErrorType.BAD_REQUEST)
     route_preferences = route_plan.preferences
     effective_route_preferences = route_preferences
     if not catalog_video_request:
         # Fingerprint before resolution-triggered replay; video requests can
         # replay earlier using their frozen execution envelope.
         fingerprint_body, request_fingerprint = prepare_fingerprint()
-        if body.video_resolution is not None:
+        if body.video_resolution is not None or (featherless_request and presented_idempotency_key):
             replay = _lookup_replay()
             if replay is not None:
                 return replay
@@ -1642,12 +1645,15 @@ def _authorize_gateway_sync_impl(
     # The prompt estimate the hold is reserved on; chat routing also sends a
     # request only to models whose window holds it.
     input_tokens = body.estimated_input_tokens
-    resolved_candidates = resolve_candidates(
-        route_plan, candidate_request, region=region, at=pricing_effective_at,
-        prompt_tokens=input_tokens,
-        completion_tokens=body.max_tokens or body.max_completion_tokens or 0,
-        output_tokens=body.output_estimate,
-    )
+    # Only after authentication and replay checks. No catalog scan, network
+    # access in a transaction, or second quote during endpoint filtering.
+    with featherless_on_demand.quoted(route_model_id) as quote:
+        resolved_candidates = resolve_candidates(
+            route_plan, candidate_request, region=region, at=pricing_effective_at,
+            prompt_tokens=input_tokens,
+            completion_tokens=body.max_tokens or body.max_completion_tokens or 0,
+            output_tokens=body.output_estimate,
+        )
     effective_route_preferences = resolved_candidates.effective_preferences
     endpoint_candidates = _workspace_origin_candidates(
         workspace, api_key, settings, resolved_candidates.candidates,
@@ -1892,7 +1898,17 @@ def _authorize_gateway_sync_impl(
         stage_d_reason = TRANSCRIPTION_SNAPSHOT_REASON
     if is_fetch_request:
         stage_d_reason = FETCH_SNAPSHOT_REASON
-    if stage_d_reason in {"ok", ESTIMATED_USAGE_SNAPSHOT_REASON, SPEECH_SNAPSHOT_REASON, TRANSCRIPTION_SNAPSHOT_REASON, FETCH_SNAPSHOT_REASON}:
+    if featherless_request:
+        if quote is None or endpoint_candidates != [(model, quote)] or len(quote.price_tiers) != 1:
+            raise api_error(400, "No exact Featherless quote", ErrorType.MODEL_NOT_SUPPORTED)
+        stage_d_reason = featherless_on_demand.SNAPSHOT_REASON
+        pricing_document = endpoint_pricing_document([quote])
+        pricing_document["featherless"] = {
+            "context": quote.context_length, "limit": quote.max_completion_tokens,
+            "tools": "tools" in quote.supported_parameters,
+        }
+        pricing_snapshot = canonical_pricing_snapshot(pricing_document)
+    elif stage_d_reason in {"ok", ESTIMATED_USAGE_SNAPSHOT_REASON, SPEECH_SNAPSHOT_REASON, TRANSCRIPTION_SNAPSHOT_REASON, FETCH_SNAPSHOT_REASON}:
         pricing_document = endpoint_pricing_document(
             effective_endpoint(candidate_endpoint, at=pricing_effective_at)
             for _candidate_model, candidate_endpoint in endpoint_candidates
@@ -2417,7 +2433,7 @@ def _authorize_gateway_sync_impl(
             video_pricing_snapshot=video_snapshot,
             settlement=settlement,
             **({"pricing_snapshot": pricing_snapshot, "stage_d_reason": stage_d_reason}
-               if stage_d_reason in {SPEECH_SNAPSHOT_REASON, TRANSCRIPTION_SNAPSHOT_REASON, FETCH_SNAPSHOT_REASON} else {}),
+               if stage_d_reason in {SPEECH_SNAPSHOT_REASON, TRANSCRIPTION_SNAPSHOT_REASON, FETCH_SNAPSHOT_REASON, featherless_on_demand.SNAPSHOT_REASON} else {}),
             expires_at=authorization_expires_at,
             # The outstanding increment rides the SAME transaction that
             # inserts the authorization, so an idempotent replay (which
@@ -3255,7 +3271,10 @@ def _authorization_endpoint_candidates(
     privacy_excluded = False
     modality_excluded = False
     for endpoint_id in endpoint_ids:
-        endpoint = _endpoint_for_id_compat(endpoint_id)
+        endpoint = (
+            featherless_on_demand.frozen(authorization, endpoint_id)
+            if endpoint_id.startswith(featherless_on_demand.PREFIX) else _endpoint_for_id_compat(endpoint_id)
+        )
         if video_replay:
             # Recovery grants no dispatch authority. A catalog removal or
             # changed privacy posture cannot hide the stored job/hold. Rebuild
@@ -6611,6 +6630,11 @@ def _authorized_endpoint_ids(authorization: Any) -> set[str]:
 def _select_authorized_endpoint(
     authorization: Any, body: GatewaySettleRequest
 ) -> ModelEndpoint | None:
+    if authorization.model_id.startswith(featherless_on_demand.PREFIX):
+        if (body.selected_model_id not in {None, authorization.model_id}
+                or body.selected_endpoint_id not in {None, authorization.endpoint_id}):
+            return None
+        return featherless_on_demand.frozen(authorization, authorization.endpoint_id)
     user_model_pair = _authorized_user_model_pair(authorization)
     if user_model_pair is not None:
         frozen_model, frozen_endpoint = user_model_pair
@@ -6736,6 +6760,8 @@ def _model_for_authorized_endpoint(endpoint: ModelEndpoint) -> Model | None:
     # the old model to the catalog or minting new holds under retired IDs.
     if endpoint.id in _PRE_RENAME_ERGO_ENDPOINTS and (model := MODELS.get("amazon/ergo")):
         return replace(model, id=endpoint.model_id)
+    if endpoint.model_id.startswith("featherless/"):
+        return featherless_on_demand.as_model(endpoint)
     return MODELS.get(endpoint.model_id)
 
 
