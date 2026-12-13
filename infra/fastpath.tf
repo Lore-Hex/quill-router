@@ -749,9 +749,14 @@ resource "google_pubsub_topic" "fastpath_settle_log" {
 # The record topic: each request's full record and each winner's outcome,
 # unordered.
 resource "google_pubsub_topic" "fastpath_records" {
+  # 31 days (Pub/Sub's most), so a settled request's published record stays on
+  # the topic until the stager stages it or the archive writes it; once Stage
+  # A's marked settles run, the auditor writes their generation record and key
+  # usage from that staged full record
+  # (docs/design/fast-admission-terminals.md section 4.3, step 6).
   project                    = local.gcp_project_id
   name                       = "records"
-  message_retention_duration = "604800s"
+  message_retention_duration = "2678400s"
 
   message_storage_policy {
     allowed_persistence_regions = [local.fastpath_region]
@@ -776,11 +781,18 @@ resource "google_pubsub_subscription" "fastpath_auditor" {
 
 # The record stager's subscription to the record topic.
 resource "google_pubsub_subscription" "fastpath_stager" {
+  # 31 days (Pub/Sub's most): today the router writes generation records and
+  # key usage itself in typed_finalize_leased_result and the stager stages the
+  # published record for pending packs' tr_lease_record writes; once Stage A's
+  # marked settles run, the auditor writes their generation record and key
+  # usage from the staged full record, so those are lost only if both the
+  # stager and the records archive stay behind 31 days
+  # (docs/design/fast-admission-terminals.md section 4.3, step 6).
   project                    = local.gcp_project_id
   name                       = "stager"
   topic                      = google_pubsub_topic.fastpath_records.id
   ack_deadline_seconds       = 10
-  message_retention_duration = "604800s"
+  message_retention_duration = "2678400s"
 
   expiration_policy {
     ttl = ""
@@ -815,19 +827,26 @@ resource "google_storage_bucket_iam_member" "fastpath_archive_writer" {
 }
 
 resource "google_pubsub_subscription" "fastpath_archive" {
+  # Each archive subscription keeps its topic's retention: settle-log stays
+  # at 7 days; records keeps 31 days (Pub/Sub's most). Today the router writes
+  # generation records and key usage itself in typed_finalize_leased_result;
+  # once Stage A's marked settles run, a confirmed marked settle's generation
+  # record and key usage are lost only if both the stager and the records
+  # archive stay behind 31 days
+  # (docs/design/fast-admission-terminals.md section 4.3, step 6).
   for_each = {
-    "settle-log" = google_pubsub_topic.fastpath_settle_log.id
-    "records"    = google_pubsub_topic.fastpath_records.id
+    "settle-log" = { topic = google_pubsub_topic.fastpath_settle_log.id, retention = "604800s" }
+    "records"    = { topic = google_pubsub_topic.fastpath_records.id, retention = "2678400s" }
   }
 
   project = local.gcp_project_id
   name    = "${each.key}-archive"
-  topic   = each.value
+  topic   = each.value.topic
   # Pub/Sub keeps a Cloud Storage subscription's deadline at its
   # max_duration whatever is asked for, so this says the same, and a plan is
   # clean. At 300 every apply asked again.
   ack_deadline_seconds       = 60
-  message_retention_duration = "604800s"
+  message_retention_duration = each.value.retention
 
   expiration_policy {
     ttl = ""
