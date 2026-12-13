@@ -578,6 +578,41 @@ test("synth preserves streamed thinking when final visible answer is empty", asy
   await expect(page.locator("[data-fusion-details]")).toContainText("Final synthesizer demo thinking.");
 });
 
+test("model picker copies the edited agent prompt and has a local clipboard fallback", async ({ page }) => {
+  await page.addInitScript(() => Object.defineProperty(navigator, "clipboard", {
+    value: { writeText: async (value) => {
+      if (window.denyCopy) throw new Error("denied");
+      window.copied = value;
+    } },
+  }));
+  await page.goto("/choose");
+  const field = page.getByRole("textbox", { name: "Agent prompt" });
+  const copy = page.locator("#picker-copy");
+  await expect(page.getByRole("link", { name: /Browse all models/ }).first()).toHaveAttribute("href", "/models");
+  await expect(copy).toBeVisible();
+  const original = await field.inputValue();
+  expect(original).toContain("trustedrouter.com/choose");
+  expect(original).toContain("50% more");
+  expect(original).toContain("30% slower");
+  expect(original).toContain("representative evals");
+  expect(original).toContain("verified confidential and trusted privacy recommendations");
+  await field.fill("  ");
+  await expect(copy).toBeDisabled();
+  const edited = original.replace("50%", "10%") + "\nFocus on summarization.";
+  await field.fill(edited);
+  await copy.click();
+  await expect(page.locator("#picker-copy-status")).toHaveText("Copied.");
+  expect(await page.evaluate(() => window.copied)).toBe(edited);
+  await page.evaluate(() => { window.denyCopy = true; });
+  await page.setViewportSize({ width: 360, height: 840 });
+  await field.fill("My own prompt");
+  await copy.click();
+  await expect(page.locator("#picker-copy-status")).toContainText("Prompt selected");
+  await expect(field).toBeFocused();
+  expect(await field.evaluate((el) => el.value.slice(el.selectionStart, el.selectionEnd))).toBe("My own prompt");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
+});
+
 test("model picker applies privacy to exact provider routes", async ({ page }) => {
   await page.goto("/choose");
   const picker = page.frameLocator("#tr-choose-frame");

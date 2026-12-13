@@ -2,11 +2,22 @@
 {% block hero %}
 <section class="picker-heading">
   <span class="eyebrow">Model picker</span>
-  <h1>Choose the right model for the job.</h1>
+  <div class="picker-heading-row">
+    <h1>Choose the right model for the job.</h1>
+    <a class="card-link" href="/models">Browse all models →</a>
+  </div>
 </section>
 {% endblock %}
 
 {% block body %}
+<section class="picker-prompt" aria-label="Agent prompt">
+  <div class="picker-heading-row">
+    <label for="picker-prompt">Agent prompt</label>
+    <span id="picker-copy-status" role="status"></span>
+    <button type="button" class="btn" id="picker-copy" hidden>Copy prompt</button>
+  </div>
+  <textarea id="picker-prompt" rows="5" spellcheck="false" autocomplete="off">Look at my codebase and audit my use of LLMs. Compare models on trustedrouter.com/choose to see how we can make my codebase smarter and/or faster. I’m willing to spend 50% more to be smarter or faster. Also look at cost savings, in some cases I’m willing to be 30% slower or less precise while saving money by looking at other providers and models on TrustedRouter.  Run my evals on candidate models to verify the performance improvement and estimated cost savings, and if I don’t have evals then make some quick representative evals. Also make some verified confidential and trusted privacy recommendations.</textarea>
+</section>
 <section aria-label="Interactive model picker" class="choose-embed">
   <iframe id="tr-choose-frame"
           title="Interactive model tradeoff explorer — smart, cheap, fast"
@@ -16,12 +27,46 @@
 </section>
 <style nonce="{{ csp_nonce() }}">
   .picker-heading { margin: 24px 0; }
+  .picker-heading-row { display: flex; align-items: center; justify-content: space-between; gap: 8px 16px; flex-wrap: wrap; }
   .picker-heading h1 { font-size: 32px; line-height: 1.1; font-weight: 500; margin: 8px 0 0; }
+  .picker-prompt { margin-bottom: 20px; }
+  .picker-prompt label { font-size: 17px; font-weight: 600; }
+  #picker-copy-status { font-size: 14px; margin-left: auto; }
+  #picker-copy { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; }
+  #picker-copy[hidden], #picker-copy .done-icon, #picker-copy.is-done .copy-icon { display: none; }
+  #picker-copy.is-done .done-icon { display: block; }
+  #picker-copy svg { width: 18px; height: 18px; stroke: currentColor; stroke-width: 2; fill: none; }
+  #picker-prompt { display: block; box-sizing: border-box; width: 100%; margin-top: 8px; padding: 12px 14px; border: 1px solid currentColor; font: inherit; font-size: 16px; line-height: 1.5; color: inherit; background: transparent; resize: vertical; }
+  @supports (field-sizing: content) {
+    #picker-prompt { field-sizing: content; min-height: 4lh; max-height: 60vh; }
+  }
+  @media(max-width:600px){
+    #picker-prompt:not(:focus) { height: calc(4lh + 14px); }
+    #picker-prompt:focus { min-height: min(60vh, calc(9lh + 14px)); }
+    #picker-copy-status:not(:empty) { order: 3; flex-basis: 100%; }
+  }
   .choose-embed { margin: 0 0 32px; padding-top: 24px; border-top: 2.5px solid currentColor; }
   #tr-choose-frame{width:100%;border:0;display:block;min-height:1480px;background:var(--surface-card)}
   @media(max-width:980px){ #tr-choose-frame{min-height:2200px} }
 </style>
 <script nonce="{{ csp_nonce() }}">
+  document.addEventListener("DOMContentLoaded", function(){
+    const button = document.getElementById("picker-copy");
+    const prompt = document.getElementById("picker-prompt");
+    const status = document.getElementById("picker-copy-status");
+    const kit = window.TRCode;
+    if (!kit) return;
+    button.prepend(kit.icon("copy-icon", kit.copyPaths), kit.icon("done-icon", kit.donePaths));
+    kit.wireCopy(button, {
+      source: prompt, text: () => prompt.value, status,
+      fallback: "Prompt selected. Use your device's copy command.",
+    });
+    button.hidden = false;
+    prompt.addEventListener("input", function(){
+      button.disabled = !prompt.value.trim();
+      status.textContent = "";
+    });
+  });
   /* Same-origin iframe: size it to its content. Prefer the height the app
      postMessages; fall back to reading the document directly. */
   (function(){
@@ -56,7 +101,7 @@
     <p style="margin-top:14px"><a class="card-link" href="/docs/agent-setup#codex-skill">Install the agent skill →</a></p>
   </div>
   <div class="copy-terminal">
-    <div class="code-head"><span>Agent prompt</span><span>SKILL.md</span></div>
+    <div class="code-head"><span>Install the advisor skill</span><span>SKILL.md</span></div>
     <pre><code>Read https://raw.githubusercontent.com/Lore-Hex/LLM-advisor/main/SKILL.md
 Choose a TrustedRouter model for this task.
 Estimate cost and speed before making billable calls.</code></pre>
