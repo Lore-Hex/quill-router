@@ -42,6 +42,7 @@
 .fl-quote { font-size: 14px; font-variant-numeric: tabular-nums; }
 .fl-quote button { background: none; border: none; padding: 8px 0; color: inherit; text-decoration: underline; cursor: pointer; font: inherit; }
 .fl-directory nav { justify-content: center; gap: 24px; }
+
 @media (max-width: 760px) {
   .fl-directory h1 { font-size: 26px; gap: 10px; }
   .fl-directory h1 img { width: 34px; height: 34px; }
