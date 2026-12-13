@@ -698,11 +698,13 @@ test("model picker leaves ungraded models out without inventing tiers", async ({
       }],
     });
     payload.models = [measured("Starts first", 100, 40000), measured("Ends first", 700, 6000)];
+    payload.models[0].endpoints.push({ ...payload.models[0].endpoints[0], usage_type: "BYOK" });
     payload.decisions = [{ id: "unknown", decision_ms: 80, usd_per_1k_decisions: 0.1, timing_scope: "client" }];
     await route.fulfill({ json: payload });
   });
   await page.goto("/static/choose-app.html");
   await expect(page.locator("#resultsTitle")).toHaveText("No comparable model meets every requirement");
+  await expect(page.locator("#catalogCoverage")).toHaveText("Catalog: 2 timed routes across 2 chat models");
   await expect(page.locator("#triangle [data-model-id], #triangle [data-decision-id]")).toHaveCount(0);
   await expect(page.locator("#modelResults")).toContainText("No route is silently substituted");
   const rows = page.locator("#routeRows tr");
@@ -893,10 +895,12 @@ test("model picker plots full-answer time without collapsing unknowns into low c
   await page.goto("/static/choose-app.html");
   const points = page.locator("#triangle [data-model-id]");
   await expect(points).toHaveCount(2);
-  await expect(page.locator("#chartSummary")).toHaveText("2 plotted · 30 without TTLT");
+  await expect(page.locator("#chartSummary")).toHaveText("2 graded chat models plotted");
+  await expect(page.locator("#chartSummary")).toHaveAttribute("title", "30 without TTLT");
+  await expect(page.locator("#catalogCoverage")).toContainText("2 timed routes across 2 chat models");
   const vertices = page.locator("#triangle > text");
   await expect(vertices).toHaveText(["Intelligence", "Low cost", "Speed"]);
-  await expect(page.locator("#chartTitle")).toContainText("Time to last token");
+  await expect(page.locator("#chartTitle")).toHaveText("Intelligence, cost & speed");
   const x = (id) => page.locator(`[data-model-id="${id}"]`).evaluate((node) =>
     node.transform.baseVal.getItem(0).matrix.e);
   expect(await x("fast-finish")).toBeGreaterThan(await x("slow-finish"));
@@ -908,6 +912,8 @@ test("model picker plots full-answer time without collapsing unknowns into low c
   await expect(points).toHaveAttribute("data-model-id", "fast-finish");
   await page.getByRole("button", { name: /First token/ }).click();
   await expect(vertices).toHaveText(["Intelligence", "Low cost", "First token"]);
+  await expect(page.locator("#chartTitle")).toHaveText("Intelligence, cost & speed");
+  await expect(page.locator("#catalogCoverage")).toContainText("32 timed routes across 32 chat models");
   await expect(points).toHaveCount(31);
   await expect(page.locator(".timing-value").first()).toHaveText("50 ms");
   await page.getByRole("button", { name: /Full answer/ }).click();

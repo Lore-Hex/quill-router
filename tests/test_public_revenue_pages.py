@@ -462,7 +462,8 @@ def test_choose_app_static_asset_is_served(client: TestClient) -> None:
     assert 'id="providerCount"' in response.text
     assert "/static/fonts/pelikan.css?v=1" in response.text
     assert "/static/choose-app.css?v=9" in response.text
-    assert "/static/choose-app.js?v=16" in response.text
+    assert "/static/choose-app.js?v=17" in response.text
+    assert '<h2 id="chartTitle">Intelligence, cost &amp; speed</h2>' in response.text
     assert "https://epoch.ai/eci" in response.text
     assert 'id="routeSearch"' in response.text
     assert "fonts.googleapis.com" not in response.text

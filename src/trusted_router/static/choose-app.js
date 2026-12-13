@@ -177,7 +177,20 @@
       && Number.isFinite(item.usd_per_1k_decisions) && item.usd_per_1k_decisions > 0) : [];
     const highlights = Array.isArray(payload.picker_highlights) ? payload.picker_highlights : [];
     const priority = new Map(highlights.map((id, index) => [id, index]));
-    return { ...payload, models: models.filter((m) => m.grade), routes, decisions, priority };
+    // Count measured model/provider pairs before grading or shortlisting.
+    // Credits and BYOK can both advertise the same provider's timing.
+    const coverage = {};
+    for (const { key } of METRICS) {
+      let pairs = 0;
+      let measured = 0;
+      for (const model of models) {
+        const hosts = new Set(model.endpoints.filter((e) => routeTime(e, key)).map((e) => e.provider));
+        pairs += hosts.size;
+        if (hosts.size) measured++;
+      }
+      coverage[key] = `Catalog: ${pairs} timed route${pairs === 1 ? "" : "s"} across ${measured} chat model${measured === 1 ? "" : "s"}`;
+    }
+    return { ...payload, models: models.filter((m) => m.grade), routes, decisions, priority, coverage };
   }
 
   function endpointsFor(model) {
@@ -674,7 +687,7 @@
     dom.routeRows.replaceChildren();
     if (!routes.length) return routes;
     const count = `${routes.length} timed model${routes.length === 1 ? "" : "s"}`;
-    dom.compareLink.textContent = `List all ${count}`;
+    dom.compareLink.textContent = `Compare ${count} with grades`;
     dom.routeMetric.textContent = metric === "TTLT" ? "Est. TTLT · 1K" : "TTFT";
     const values = routes.filter((row) => row.value);
     const price = "$" + (VALUE_PRICE_LIMIT / 1_000_000).toFixed(2);
@@ -720,12 +733,11 @@
     dom.triangle.setAttribute("aria-label", `Intelligence by NYTE grade, low cost and speed by ${full ? "weighted start and estimated finish for 1,000 tokens" : "median time to first token"}`);
     const timed = ranked.filter((facts) => facts.fastest);
     const routes = drawComparison(timed, metric);
-    dom.chartTitle.textContent = full ? "Time to last token · 1K tokens" : "Time to first token";
+    dom.catalogCoverage.textContent = state.catalog.coverage[state.metric];
     const plotted = routes.filter((route) => route.featured || route.model.id === state.selected
       || route.model.id === ranked[0]?.model.id);
-    const counts = [`${plotted.length} plotted`];
-    counts.push(`${ranked.length - timed.length} without ${metric}`);
-    dom.chartSummary.textContent = counts.join(" · ");
+    dom.chartSummary.textContent = `${plotted.length} graded chat model${plotted.length === 1 ? "" : "s"} plotted`;
+    dom.chartSummary.title = `${ranked.length - timed.length} without ${metric}`;
     const preferencePoint = barycentricPoint(state.preference);
     const positions = [];
     for (const route of routes) route.row.classList.toggle("active", route.model.id === state.selected);
@@ -1245,7 +1257,7 @@
   function cacheDom() {
     for (const id of [
       "triangle", "tooltip", "privacy", "privacyNote", "problem", "examples", "guess", "rationale",
-      "chartTitle", "chartSummary", "speedLabel", "timingList",
+      "catalogCoverage", "chartSummary", "speedLabel", "timingList",
       "compareLink", "routeRows", "routeMetric", "routeSearch", "routeEmpty",
       "routeComparison", "valueKey", "valueSummary", "weight", "startWeight", "finishWeight",
       "fusionKey", "fusionToggle", "fusionComparison", "includeFusion", "fusionRows", "fusionSummary",
