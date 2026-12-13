@@ -6717,7 +6717,6 @@ def llms_txt(settings: Settings) -> str:
         ),
         "",
         "## Privacy Boundary",
-        f"- {LLMS_PROVIDER_VISIBILITY}",
         "- Ordinary inference keeps no prompt or output logs. Real-time inference is content-stateless; Batch is an explicit encrypted-retention mode with 30-day deletion.",
         "- Provider compute policy is shown separately on provider and model pages.",
         "- Use trustedrouter/zdr for zero-data-retention provider routing.",
@@ -6773,7 +6772,7 @@ def _llms_facts(settings: Settings) -> list[str]:
         ),
         (
             f"- Source and license: [router and control-plane source]({QUILL_ROUTER_SOURCE_URL}), "
-            f"Apache-2.0 licensed; [gateway enclave source]({QUILL_CLOUD_PROXY_SOURCE_URL})."
+            f"Apache-2.0 licensed; [gateway enclave source]({QUILL_CLOUD_PROXY_SOURCE_URL}) under the license in that repository."
         ),
         (
             f"- Catalog: {_llms_catalog_claim()} callable through the API when this file was "
