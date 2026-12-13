@@ -204,7 +204,8 @@ COVERED: list[tuple[Statement, str]] = [
     (Statement(("billing_snapshot",), (), "billing_pricing_snapshot(authorization)"), PLAIN),
     (Statement(("priced_by_snapshot",), (),
                "billing_snapshot is not None and "
-               "(not openai_priority_applies(selected_endpoint, service_tier, at=authorization.created_at))"),
+               "(not (selected_endpoint.id in _authorized_endpoint_ids(authorization) and "
+               "openai_priority_applies(selected_endpoint, service_tier, at=authorization.created_at)))"),
      "service_tier"),
     (Statement(("actual_cost",), ("video_cost is not None",), "video_cost"), "video_cost"),
     (Statement(("actual_cost",), ("user_model_pair is not None",), "custom_model_cost_microdollars("),
@@ -513,6 +514,55 @@ def test_a_fact_is_true_where_the_settle_paths_predicate_is_and_answers_false_on
         assert billing.exclusion(facts.model_copy(update={"route_type": "chat.completions"})) == REASONS.get(
             fact, fact)
         assert _answer(witness.body, witness.authorization, witness.routes) == FALSE_ONLY, fact
+
+
+@pytest.mark.parametrize("requested_tier", [None, "default"])
+def test_observed_priority_tier_forces_synchronous_settlement(
+    requested_tier: str | None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An omitted or default requested tier stays async eligible at authorize;
+    an observed priority tier at settle is excluded by observed facts and
+    forces synchronous settlement (async_settle_handler._handle)."""
+    from tests.test_async_settle_handler import WIRE, _env_context, call, prepare
+
+    model = ORDINARY.model_id
+    for route in ASYNC_ROUTES:
+        body = _body(model, route_type=route, service_tier=requested_tier)
+        auth = _authorization(model)
+        facts = _facts(body, auth, [ORDINARY])
+        assert facts.service_tier == requested_tier
+        assert billing.exclusion(facts) is None
+        answer = _answer(body, auth, [ORDINARY])
+        assert answer["async_eligible"] is True and "settlement_ticket" in answer
+
+    observed = _facts(
+        _body(model, service_tier=requested_tier), _authorization(model), [ORDINARY],
+    ).model_copy(update={"service_tier": "priority"})
+    assert gateway._actual_service_tier_or_error("priority") == "priority"
+    assert billing.exclusion(observed) == "service_tier"
+
+    case = {
+        "snapshot": WIRE["billing_snapshot"],
+        "context": {"service_tier": requested_tier},
+        "raw_usage": WIRE["raw_usage"],
+        "selected_endpoint": WIRE["billing_snapshot"]["candidates"][0]["endpoint_id"],
+        "expected_normalized_usage": WIRE["terminal"]["usage"],
+        "expected_charge_micro": 2,
+    }
+    with _env_context(monkeypatch) as env:
+        settle_body, _auth, _key = prepare(env, case=case)
+        settle_body["observed"]["service_tier"] = "priority"
+        forced_sync = call(env, settle_body, monkeypatch=monkeypatch)
+        assert forced_sync.status_code == 200
+        payload = json.loads(forced_sync.body)["data"]
+        assert payload["acceptance"]["status"] == "sync_required"
+        assert payload["reason"] == "unsupported_cohort"
+        assert not env[1].settle_outbox
+
+        settle_body["observed"]["service_tier"] = requested_tier
+        accepted = call(env, settle_body, monkeypatch=monkeypatch)
+        assert accepted.status_code == 202
+        assert env[1].settle_outbox
 
 
 def test_the_private_tier_basis_fact_is_the_settle_paths_own_condition() -> None:

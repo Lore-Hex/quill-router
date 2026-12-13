@@ -4711,8 +4711,9 @@ def _settle_gateway_authorization(
             capture_prices(authorization, selected_endpoint, billing_snapshot, model_catalog.MODEL_ENDPOINTS)
         except Exception:  # noqa: S110 - diagnostic failure cannot affect billing
             pass
-    priced_by_snapshot = billing_snapshot is not None and not openai_priority_applies(
-        selected_endpoint, service_tier, at=authorization.created_at
+    priced_by_snapshot = billing_snapshot is not None and not (
+        selected_endpoint.id in _authorized_endpoint_ids(authorization)
+        and openai_priority_applies(selected_endpoint, service_tier, at=authorization.created_at)
     )
     actual_cost = (
         video_cost if video_cost is not None else custom_model_cost_microdollars(
@@ -6590,6 +6591,13 @@ def _get_byok_provider(
     return None
 
 
+def _authorized_endpoint_ids(authorization: Any) -> list[str]:
+    authorized_endpoint_ids: list[str] = authorization.candidate_endpoint_ids or []
+    if not authorized_endpoint_ids and authorization.endpoint_id:
+        authorized_endpoint_ids = [authorization.endpoint_id]
+    return authorized_endpoint_ids
+
+
 def _select_authorized_endpoint(
     authorization: Any, body: GatewaySettleRequest
 ) -> ModelEndpoint | None:
@@ -6609,9 +6617,7 @@ def _select_authorized_endpoint(
         ):
             return None
         return frozen_endpoint
-    authorized_endpoint_ids = authorization.candidate_endpoint_ids or []
-    if not authorized_endpoint_ids and authorization.endpoint_id:
-        authorized_endpoint_ids = [authorization.endpoint_id]
+    authorized_endpoint_ids = _authorized_endpoint_ids(authorization)
     selected_endpoint_id = body.selected_endpoint_id
     if selected_endpoint_id is not None:
         if selected_endpoint_id not in authorized_endpoint_ids:

@@ -11,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.fakes.spanner import make_fake_store
-from tests.fixture_routes import serve_on_fixture_route
+from tests.fixture_routes import drop_routes, serve_on_fixture_route
 from tests.pinned_manifests import serve_manifest_rows
 from trusted_router.catalog import MODEL_ENDPOINTS, endpoint_for_id
 from trusted_router.catalog_data import ModelEndpoint
@@ -189,6 +189,62 @@ def test_direct_priority_without_tariff_settles_at_standard_price(
     assert after["reserved"] == 0
 
 
+def test_direct_priority_without_tariff_and_snapshot_charges_snapshot_price(
+    priority_settle_client: tuple[TestClient, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    serve_on_fixture_route(
+        monkeypatch, "openai/gpt-5.5", "openai", author="openai",
+        upstream_id="gpt-5.5",
+        prompt_price_microdollars_per_million_tokens=5_275_000,
+        completion_price_microdollars_per_million_tokens=31_650_000,
+        price_tiers=_flat_tier(5_275_000, 31_650_000, 527_500),
+    )
+    client, key = priority_settle_client
+    authorize = client.post(
+        "/v1/internal/gateway/authorize",
+        headers={"x-tr-boot-auth": "kid=tier-test,sig=x"},
+        json={
+            "api_key_hash": key.hash, "model": "openai/gpt-5.5",
+            "provider": {"only": ["openai"], "allow_fallbacks": False},
+            "estimated_input_tokens": 1_000, "max_output_tokens": 200,
+            "stream": True, "route_type": "chat.completions",
+        },
+    )
+    assert authorize.status_code == 200, authorize.text
+    auth = authorize.json()["data"]
+    authorization = STORE.get_gateway_authorization(auth["authorization_id"])
+    assert authorization is not None
+    assert billing_pricing_snapshot(authorization) is not None
+    monkeypatch.setitem(
+        MODEL_ENDPOINTS,
+        auth["endpoint_id"],
+        replace(
+            MODEL_ENDPOINTS[auth["endpoint_id"]],
+            prompt_price_microdollars_per_million_tokens=9_000_000,
+            price_tiers=_flat_tier(9_000_000, 31_650_000, 527_500),
+        ),
+    )
+    before = live_credit_summary(authorization.workspace_id)
+    assert before is not None
+    # Snapshot rates: 5_275_000 uncached, 527_500 cached, 31_650_000 output per million.
+    # 200 uncached = 1_055, 800 cached = 422, 200 output = 6_330; total = 7_807.
+    # Live refreshed rates (9_000_000 uncached) would give 1_800 + 422 + 6_330 = 8_552.
+    expected = 7_807
+    settle = client.post("/v1/internal/gateway/settle", json={
+        "authorization_id": auth["authorization_id"],
+        "actual_input_tokens": 1_000, "actual_output_tokens": 200,
+        "cache_read_input_tokens": 800, "service_tier": "priority",
+        "route_type": "chat.completions",
+        "request_id": "tier-direct-no-tariff-snapshot", "elapsed_seconds": 1.0,
+    })
+    assert settle.status_code == 200, settle.text
+    assert settle.json()["data"]["cost_microdollars"] == expected
+    after = live_credit_summary(authorization.workspace_id)
+    assert after is not None
+    assert after["total_usage"] - before["total_usage"] == expected
+    assert after["reserved"] == 0
+
+
 def test_direct_priority_with_tariff_and_snapshot_matches_without_snapshot(
     priority_settle_client: tuple[TestClient, Any], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -314,3 +370,77 @@ def test_reseller_priority_with_snapshot_charges_snapshot_price(
     assert after is not None
     assert after["total_usage"] - before["total_usage"] == expected
     assert after["reserved"] == 0
+
+
+def test_reseller_missing_fallback_model_only_priority_does_not_bill_direct(
+    priority_settle_client: tuple[TestClient, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    drop_routes(monkeypatch, "openai/gpt-5.5")
+    drop_routes(monkeypatch, "openai/gpt-5.6-terra")
+    serve_on_fixture_route(
+        monkeypatch, "openai/gpt-5.5", "together", author="openai",
+        upstream_id="openai/gpt-5.5",
+        prompt_price_microdollars_per_million_tokens=1_000_000,
+        completion_price_microdollars_per_million_tokens=3_000_000,
+        price_tiers=_flat_tier(1_000_000, 3_000_000, 100_000),
+    )
+    reseller_fallback = serve_on_fixture_route(
+        monkeypatch, "openai/gpt-5.6-terra", "together", author="openai",
+        upstream_id="openai/gpt-5.6-terra",
+        prompt_price_microdollars_per_million_tokens=2_110_000,
+        completion_price_microdollars_per_million_tokens=10_550_000,
+        price_tiers=_flat_tier(2_110_000, 10_550_000, 211_000),
+    )
+    direct_fallback = serve_on_fixture_route(
+        monkeypatch, "openai/gpt-5.6-terra", "openai", author="openai",
+        upstream_id="gpt-5.6-terra",
+        prompt_price_microdollars_per_million_tokens=2_110_000,
+        completion_price_microdollars_per_million_tokens=12_660_000,
+        price_tiers=_flat_tier(2_110_000, 12_660_000, 211_000),
+    )
+    client, key = priority_settle_client
+    authorize = client.post(
+        "/v1/internal/gateway/authorize",
+        headers={"x-tr-boot-auth": "kid=tier-test,sig=x"},
+        json={
+            "api_key_hash": key.hash,
+            "model": "openai/gpt-5.5",
+            "models": ["openai/gpt-5.5", "openai/gpt-5.6-terra"],
+            "provider": {"only": ["together"]},
+            "estimated_input_tokens": 3_000, "max_output_tokens": 200,
+            "stream": True, "route_type": "chat.completions",
+        },
+    )
+    assert authorize.status_code == 200, authorize.text
+    auth = authorize.json()["data"]
+    authorization = STORE.get_gateway_authorization(auth["authorization_id"])
+    assert authorization is not None
+    assert billing_pricing_snapshot(authorization) is not None
+    assert reseller_fallback.id in authorization.candidate_endpoint_ids
+    assert direct_fallback.id not in authorization.candidate_endpoint_ids
+
+    monkeypatch.delitem(MODEL_ENDPOINTS, reseller_fallback.id)
+    assert direct_fallback.id in MODEL_ENDPOINTS
+
+    before = live_credit_summary(authorization.workspace_id)
+    assert before is not None
+    # Reseller hold: 3_000 input at 2_110_000/M = 6_330, 200 output at 10_550_000/M = 2_110; total = 8_440.
+    # Without the authorized-endpoint guard, _select_authorized_endpoint falls through to the
+    # unauthorized direct endpoint and bypasses the snapshot to book 12_660 (5_275 + 1_055 + 6_330).
+    assert before["reserved"] == 8_440
+    settle = client.post("/v1/internal/gateway/settle", json={
+        "authorization_id": auth["authorization_id"],
+        "selected_model": "openai/gpt-5.6-terra",
+        "actual_input_tokens": 3_000, "actual_output_tokens": 200,
+        "cache_read_input_tokens": 2_000, "service_tier": "priority",
+        "route_type": "chat.completions",
+        "request_id": "tier-reseller-fallback-missing", "elapsed_seconds": 1.0,
+    })
+    assert settle.status_code == 500, settle.text
+    after = live_credit_summary(authorization.workspace_id)
+    assert after is not None
+    assert after["total_usage"] == before["total_usage"]
+    assert after["reserved"] == before["reserved"]
+    row = STORE.get_gateway_authorization(auth["authorization_id"])
+    assert row is not None
+    assert row.settled is False
