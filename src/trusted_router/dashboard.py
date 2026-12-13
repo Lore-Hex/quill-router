@@ -6511,10 +6511,11 @@ def sitemap_comparisons_xml(settings: Settings) -> str:
 
 
 def _model_lastmods() -> dict[str, str]:
-    """Date of each model's latest recorded route, price or privacy change.
+    """Date of each model's latest recorded route or privacy change (not price).
 
-    Sitemap lastmod reflects when the content changed, so a model with no
-    recorded change gets no lastmod instead of today's date.
+    Hourly price refreshes are left out so lastmod moves only when the page's
+    substance changes; a model with no recorded change gets no lastmod instead
+    of today's date.
     """
     return {
         model_id: effective_at[:10]
