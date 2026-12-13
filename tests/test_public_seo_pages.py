@@ -84,7 +84,8 @@ def test_robots_and_sitemap_are_public(client: TestClient) -> None:
         "/sitemap-comparisons.xml",
     ]:
         assert f"<loc>https://trustedrouter.com{child}</loc>" in sitemap.text
-    assert "<lastmod>" in sitemap.text
+    # Lastmod carries a real content date or nothing; the index cannot know one cheaply.
+    assert "<lastmod>" not in sitemap.text
 
     core = client.get("/sitemap-core.xml")
     assert core.status_code == 200
@@ -167,6 +168,40 @@ def test_robots_and_sitemap_are_public(client: TestClient) -> None:
     combined = sitemap.text + core.text + models.text + providers.text + comparisons.text
     assert "trustedrouter/monitor" not in combined
     assert "openrouter.ai" not in combined
+
+
+def test_sitemap_lastmod_is_a_real_content_date(client: TestClient) -> None:
+    from datetime import UTC, datetime
+
+    from trusted_router import dashboard
+    from trusted_router.content.blog import published_posts
+
+    core = client.get("/sitemap-core.xml").text
+    # Pages without a recorded content date carry no lastmod rather than today's.
+    assert "<loc>https://trustedrouter.com/about</loc><changefreq>" in core
+    assert "<lastmod>" not in client.get("/sitemap-providers.xml").text
+    assert (
+        "<loc>https://trustedrouter.com/openrouter-alternative</loc>"
+        f"<lastmod>{dashboard.OPENROUTER_ALTERNATIVES_UPDATED_ON}</lastmod>"
+    ) in core
+    assert (
+        "<loc>https://trustedrouter.com/compare/openrouter</loc>"
+        f"<lastmod>{dashboard.COMPETITOR_COMPARISONS_VERIFIED_ON}</lastmod>"
+    ) in core
+    post = published_posts()[0]
+    assert f"<loc>https://trustedrouter.com{post.href}</loc><lastmod>{post.published_date}</lastmod>" in core
+
+    models = client.get("/sitemap-models.xml").text
+    changed = dashboard._model_lastmods()
+    assert changed
+    assert max(changed.values()) <= datetime.now(UTC).date().isoformat()
+    checked = 0
+    for model_id, day in changed.items():
+        loc = f"<loc>https://trustedrouter.com/models/{model_id}</loc>"
+        if loc in models:
+            assert f"{loc}<lastmod>{day}</lastmod>" in models
+            checked += 1
+    assert checked >= 100
 
 
 @pytest.mark.provider_health

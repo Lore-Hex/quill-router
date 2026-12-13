@@ -98,6 +98,22 @@ def reviewed_history_pair(left: str, right: str) -> bool:
     )
 
 
+def archive_indexable(model_ids: tuple[str, ...], histories: dict[str, ModelHistory | None]) -> bool:
+    """Whether an archive page earns a place in search results and the sitemap.
+
+    A single-model archive qualifies only when a provider retirement notice
+    names a listed successor; a bare removal date is a stub. A comparison with
+    an archived side qualifies only as a featured pair (Google impressions in
+    the dated SEARCH_VISIBLE_PAIRS export, plus the "which model can I call
+    today" section). Everything else still renders for visitors, as
+    noindex,follow, and stays out of the sitemap.
+    """
+    if len(model_ids) == 2:
+        return (model_ids[0], model_ids[1]) in SEARCH_VISIBLE_PAIRS
+    history = histories.get(model_ids[0])
+    return bool(history and history.replacements)
+
+
 def visible_history_pairs(model_id: str | None = None) -> list[tuple[str, str]]:
     """Intersect the editorial selection with public archives available today."""
     pairs = []

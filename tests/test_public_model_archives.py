@@ -57,7 +57,10 @@ def test_documented_delisting_and_live_model_precedence(client: TestClient, monk
     archive = model_history(model_id)
     assert archive and archive.providers == ("makora",)
     assert archive.removed == "2026-07-21"
-    assert f"<loc>https://trustedrouter.com/models/{model_id}</loc>" in client.get("/sitemap-models.xml").text
+    # A removal date with no named successor is a stub: served, but kept out of search.
+    assert not archive.replacements
+    assert f"/models/{model_id}</loc>" not in client.get("/sitemap-models.xml").text
+    assert '<meta name="robots" content="noindex,follow">' in client.get(f"/models/{model_id}").text
     monkeypatch.setitem(MODELS, model_id, replace(MODELS["openai/gpt-oss-120b"], id=model_id))
     assert model_history(model_id) is None
 
@@ -77,5 +80,43 @@ def test_search_visible_archive_links_from_both_models_and_sitemap(test_settings
         assert page.status_code == 200
         assert f'rel="canonical" href="{canonical}"' in page.text
         assert "Which model can I call today?" in page.text
+        assert 'name="robots"' not in page.text
         for mid in (left, right):
             assert f'href="{path}"' in client.get(f"/models/{mid}").text
+
+
+def test_archive_naming_a_successor_stays_indexed_with_its_removal_date(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from trusted_router.public_model_history import model_history
+
+    old = "inception/mercury-2.5"
+    monkeypatch.delitem(MODELS, old, raising=False)
+    archive = model_history(old)
+    assert archive and archive.replacements
+    page = client.get(f"/models/{old}")
+    assert page.status_code == 200
+    assert 'name="robots"' not in page.text
+    xml = client.get("/sitemap-models.xml").text
+    assert f"<loc>https://trustedrouter.com/models/{old}</loc><lastmod>{archive.removed}</lastmod>" in xml
+
+
+def test_only_featured_archived_pairs_are_indexable(client: TestClient) -> None:
+    from trusted_router.public_model_history import (
+        HISTORY_PAGES,
+        SEARCH_VISIBLE_PAIRS,
+        model_history,
+    )
+
+    featured = set(SEARCH_VISIBLE_PAIRS)
+    left, right = next(
+        (source, peer) for source, entry in HISTORY_PAGES.items() for peer in entry["compare"]
+        if model_history(source) and peer in MODELS
+        and (source, peer) not in featured and (peer, source) not in featured
+    )
+    page = client.get(f"/compare/models/{left}/vs/{right}")
+    assert page.status_code == 200
+    assert '<meta name="robots" content="noindex,follow">' in page.text
+    xml = client.get("/sitemap-comparisons.xml").text
+    assert f"{left}/vs/{right}</loc>" not in xml
+    assert f"{right}/vs/{left}</loc>" not in xml

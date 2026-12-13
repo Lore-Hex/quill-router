@@ -50,7 +50,8 @@ def test_notes_sitemap_never_lists_a_redirect_route(client: TestClient, monkeypa
     posts.mkdir()
     for slug in ["first-note", *NOTE_REDIRECTS]:
         (posts / f"{slug}.md").write_text(
-            f"---\ntitle: {slug}\ndescription: about {slug}\ndate: 2026-01-01\ndraft: false\n---\nBody.\n"
+            f"---\ntitle: {slug}\ndescription: about {slug}\ndate: 2026-01-01\ndraft: false\n---\n"
+            + "Body. " * builder.MIN_INDEXABLE_WORDS + "\n"
         )
     out = tmp_path / "dist"
     builder.build(posts, out, date(2026, 11, 29))
@@ -80,3 +81,42 @@ def test_notice_landing_page_and_original_ad_url(client: TestClient):
     assert page.status_code == 200
     assert '<link rel="canonical" href="https://trustedrouter.com/openrouter">' in page.text
     assert 'id="switch"' in page.text
+
+
+def test_notes_builder_noindexes_thin_and_off_topic_notes(tmp_path):
+    builder = _load_notes_builder()
+    posts = tmp_path / "posts"
+    posts.mkdir()
+    long_body = "Word " * builder.MIN_INDEXABLE_WORDS
+    notes = {
+        "long-note": ("2026-11-02", long_body, ""),
+        "short-note": ("2026-11-03", "A short answer.", ""),
+        "glm-5-4-api-quickstart": ("2026-11-04", "Call z-ai/glm-5.4.", ""),
+        "local-llm-gguf": ("2026-11-05", long_body, ""),
+        "short-but-kept": ("2026-11-06", "Data.", "indexable: true\nupdated: 2026-11-20\n"),
+        "long-but-dropped": ("2026-11-07", long_body, "indexable: false\n"),
+    }
+    for slug, (day, body, extra) in notes.items():
+        (posts / f"{slug}.md").write_text(
+            f"---\ntitle: {slug}\ndescription: about {slug}\ndate: {day}\ndraft: false\n{extra}---\n{body}\n"
+        )
+    out = tmp_path / "dist"
+    builder.build(posts, out, date(2026, 11, 29))
+
+    sitemap = (out / "sitemap.xml").read_text()
+    entries = dict(re.findall(r"<loc>https://trustedrouter.com([^<]+)</loc>(?:<lastmod>([^<]+)</lastmod>)?", sitemap))
+    assert entries == {
+        "/notes": "2026-11-20",
+        "/notes/long-note": "2026-11-02",
+        "/notes/glm-5-4-api-quickstart": "2026-11-04",
+        "/notes/short-but-kept": "2026-11-20",
+    }
+    noindex = '<meta name="robots" content="noindex,follow">'
+    for slug in notes:
+        page = (out / slug / "index.html").read_text()
+        assert (noindex in page) == (f"/notes/{slug}" not in entries), slug
+        # Every published note stays in the archive listing for readers.
+        assert f'href="/notes/{slug}"' in (out / "index.html").read_text()
+    (posts / "bad.md").write_text("---\ntitle: t\ndescription: d\ndate: 2026-11-01\ndraft: false\nindexable: maybe\n---\nBody.\n")
+    with pytest.raises(ValueError, match="indexable"):
+        builder.build(posts, tmp_path / "again", date(2026, 11, 29))
