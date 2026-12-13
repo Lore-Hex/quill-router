@@ -14,6 +14,7 @@ import errno
 import json
 import logging
 import os
+import queue
 import re
 import select
 import subprocess
@@ -486,22 +487,34 @@ def test_a_flusher_turned_off_starts_nothing() -> None:
     assert threading.active_count() == before and flusher._thread is None
 
 
-def test_concurrent_starts_start_one_thread(monkeypatch: pytest.MonkeyPatch) -> None:
-    flusher = shape_counts.Flusher(lambda: [], interval=3_600)
+@pytest.mark.parametrize("entry", ["instance", "module"])
+def test_concurrent_starts_start_one_thread(
+    entry: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if entry == "instance":
+        flusher = shape_counts.Flusher(lambda: [], interval=3_600)
+        start = flusher.start
+    else:
+        flusher = shape_counts.FLUSHER
+        flusher.stop(5.0)
+        shape_counts.OUT.close()
+        flusher.enabled = True
+        start = shape_counts.start
+
     runs: list[threading.Thread] = []
     created: list[threading.Thread] = []
     ran = threading.Event()
+    stop_runs = threading.Event()
 
     class _TrackedThread(threading.Thread):
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             super().__init__(*args, **kwargs)
             created.append(self)
 
-    def run(passes: shape_counts._Passes) -> None:
+    def run(_passes: shape_counts._Passes) -> None:
         runs.append(threading.current_thread())
         ran.set()
-        with passes.cond:
-            passes.cond.wait_for(lambda: passes.stop, 10)
+        stop_runs.wait(10)
 
     class _BarrierLock:
         def __init__(self, inner: threading.Lock, barrier: threading.Barrier) -> None:
@@ -515,10 +528,10 @@ def test_concurrent_starts_start_one_thread(monkeypatch: pytest.MonkeyPatch) -> 
         def __exit__(self, *args: Any) -> None:
             self._inner.release()
 
-    flusher._run = run  # type: ignore[method-assign]
+    monkeypatch.setattr(flusher, "_run", run)
     real_lock = flusher._lock
     flusher._lock = _BarrierLock(real_lock, threading.Barrier(8))  # type: ignore[assignment]
-    callers = [threading.Thread(target=flusher.start) for _ in range(8)]
+    callers = [threading.Thread(target=start) for _ in range(8)]
     monkeypatch.setattr(shape_counts.threading, "Thread", _TrackedThread)
     try:
         for caller in callers:
@@ -530,7 +543,14 @@ def test_concurrent_starts_start_one_thread(monkeypatch: pytest.MonkeyPatch) -> 
         assert len(created) == 1 and runs == created
     finally:
         flusher._lock = real_lock
+        stop_runs.set()
         flusher.stop()
+        for thread in created:
+            if thread.is_alive():
+                thread.join(5.0)
+        if entry == "module":
+            shape_counts.OUT.close()
+            flusher.enabled = False
 
 
 def test_the_flusher_starts_its_thread_in_an_empty_context(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1105,6 +1125,35 @@ def test_actual_console_handler_writes_to_stderr_while_daemon_is_held(
         os.close(writer)
 
 
+def test_application_console_logging_is_idempotent_and_filters_child_debug(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+
+    from trusted_router import main
+
+    buf = io.StringIO()
+    app_logger = logging.getLogger("trusted_router")
+    child = logging.getLogger("trusted_router.shape_counts_debug_probe")
+    original = (app_logger.level, app_logger.propagate, app_logger.disabled, child.level)
+    monkeypatch.setattr(app_logger, "handlers", [])
+    monkeypatch.setattr(sys, "stderr", buf)
+    try:
+        main._configure_application_logging()
+        main._configure_application_logging()
+        child.setLevel(logging.DEBUG)
+        child.debug("hidden_debug")
+        child.info("visible_info")
+    finally:
+        app_logger.setLevel(original[0])
+        app_logger.propagate = original[1]
+        app_logger.disabled = original[2]
+        child.setLevel(original[3])
+    out = buf.getvalue()
+    assert "hidden_debug" not in out
+    assert out.count("visible_info") == 1
+
+
 # -- Test 4: Output budget ---------------------------------------------------
 
 
@@ -1542,7 +1591,7 @@ def test_write_outcomes_complete_zero_error_short_and_permanent_epipe(
 
         def short_write(fd: int, data: bytes) -> int:
             short_calls.append(len(data))
-            return real_write(fd, data[:10])
+            return real_write(fd, data[:1])
 
         monkeypatch.setattr(shape_counts.os, "write", short_write)
         tally.flush()
@@ -1554,7 +1603,7 @@ def test_write_outcomes_complete_zero_error_short_and_permanent_epipe(
         tally.flush()
         raw = _drain(reader)
         expected_next = f'INFO {LOGGER} metric=things more=0 counts={{"after_short":1}}\n'.encode("ascii")
-        assert raw == f"INFO {LOGGER}"[:10].encode("ascii") + expected_next
+        assert raw == f"INFO {LOGGER}"[:1].encode("ascii") + expected_next
         assert tally.pending() == {}
     finally:
         out.close()
@@ -1598,6 +1647,44 @@ def test_write_outcomes_complete_zero_error_short_and_permanent_epipe(
     finally:
         dead_out.close()
         os.close(dead_w)
+
+
+def test_folded_invalid_entry_uses_digit_delta_at_line_limit() -> None:
+    empty_bytes = len(f"{shape_counts.PREFIX}metric=things more=0 counts={{}}\n".encode("ascii"))
+    # Pad so adding the first folded "invalid" entry (,"invalid":1, 12 bytes)
+    # leaves 5 bytes under LINE_BYTES; a second folded entry has delta 0.
+    pad_len = shape_counts.LINE_BYTES - empty_bytes - 12 - 5 - 4
+    pad_name = "ok_" + "a" * (pad_len - 3)
+    counts = {pad_name: 1, "bad1": 1, "bad2": 1}
+    packed = shape_counts.line("things", counts, lambda name: name.startswith("ok_"))
+    assert packed is not None
+    text, taken = packed
+    assert len(text.encode("ascii")) < shape_counts.LINE_BYTES
+    assert "more=0 " in text
+    assert taken == {pad_name: 1, "bad1": 1, "bad2": 1}
+    assert _records([text], "things") == [(0, {pad_name: 1, "invalid": 2})]
+
+
+def test_flush_overlong_metric_and_concurrent_clear(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Non-empty tally whose non-ASCII metric exceeds LINE_BYTES writes nothing and does not raise.
+    overlong = MinuteCounts("é" * shape_counts.LINE_BYTES)
+    overlong.add("a")
+    overlong.flush()
+    assert overlong.pending() == {"a": 1}
+
+    # clear() racing with emit() leaves subtraction clean without TypeError.
+    racing = MinuteCounts("things")
+    racing.add("gone")
+
+    def clear_during_emit(text: str) -> int:
+        racing.clear()
+        return len(text.encode("ascii"))
+
+    monkeypatch.setattr(shape_counts, "emit", clear_during_emit)
+    racing.flush()
+    assert racing.pending() == {}
 
 
 # -- Test 8: Descriptor behavior ---------------------------------------------
@@ -2132,6 +2219,78 @@ def test_failed_startup_leaves_serving_and_bounded_counting_untouched(
         shape_counts.FLUSHER.enabled = False
 
 
+@pytest.mark.parametrize("entry", ["instance", "module"])
+def test_second_start_returns_immediately_while_first_start_is_in_flight(
+    entry: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if entry == "instance":
+        flusher = shape_counts.Flusher(lambda: (), interval=3_600.0)
+        start = flusher.start
+    else:
+        flusher = shape_counts.FLUSHER
+        flusher.stop(5.0)
+        shape_counts.OUT.close()
+        flusher.enabled = True
+        start = shape_counts.start
+
+    paused = threading.Event()
+    release = threading.Event()
+    second_started = threading.Event()
+    real_start = threading.Thread.start
+
+    def pause_daemon_launch(self: threading.Thread) -> None:
+        if self.name == "minute-counts":
+            paused.set()
+            release.wait()
+        real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", pause_daemon_launch)
+    asked: queue.Queue[bool] = queue.Queue()
+
+    def call_second() -> None:
+        second_started.set()
+        start()
+        asked.put(flusher.ask())
+
+    first = threading.Thread(target=start)
+    second = threading.Thread(target=call_second)
+    started_threads: list[threading.Thread] = []
+    try:
+        first.start()
+        started_threads.append(first)
+        assert paused.wait(5.0)
+        second.start()
+        started_threads.append(second)
+        assert second_started.wait(5.0)
+        assert asked.get(timeout=5.0) is False
+        assert flusher._passes is not None and flusher._passes.asked == 0
+    finally:
+        release.set()
+        for thread in started_threads:
+            thread.join(5.0)
+        flusher.stop(5.0)
+        if entry == "module":
+            shape_counts.OUT.close()
+            flusher.enabled = False
+    assert not first.is_alive() and not second.is_alive()
+
+
+def test_module_start_accepts_tally_without_validator(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(shape_counts, "ALL", (MinuteCounts("things"),))
+    shape_counts.FLUSHER.stop(5.0)
+    shape_counts.OUT.close()
+    shape_counts.FLUSHER.enabled = True
+    try:
+        shape_counts.start()
+        assert shape_counts.FLUSHER.ask(5.0) is True
+    finally:
+        shape_counts.FLUSHER.stop(5.0)
+        shape_counts.OUT.close()
+        shape_counts.FLUSHER.enabled = False
+
+
 # -- Test 10: Shutdown and finalization --------------------------------------
 
 
@@ -2638,6 +2797,16 @@ def test_shutdown_skips_last_lines_when_graceful_timeout_cancelled_task_unwinds_
     monkeypatch.setattr(shape_counts, "last_lines", lambda: calls.append("last_lines"))
 
     async def run() -> None:
+        clean_config = uvicorn.Config(FastAPI())
+        clean_config.load()
+        server = serve.DrainingServer(clean_config, drain_seconds=0.0, stall_seconds=None)
+        server.lifespan = clean_config.lifespan_class(clean_config)
+        server.servers = []
+        await server.lifespan.startup()
+        await server.shutdown()
+        assert calls == ["ask_for_lines", "last_lines"]
+        calls.clear()
+
         task_cancelled = asyncio.Event()
         task_unwound = asyncio.Event()
         app = FastAPI()
@@ -2649,7 +2818,7 @@ def test_shutdown_skips_last_lines_when_graceful_timeout_cancelled_task_unwinds_
 
         config = uvicorn.Config(app, timeout_graceful_shutdown=0.05)
         config.load()
-        server = serve.DrainingServer(config, drain_seconds=0.0, stall_seconds=None)
+        server.config = config
         server.lifespan = config.lifespan_class(config)
         server.servers = []
         await server.lifespan.startup()
@@ -2813,6 +2982,83 @@ def test_shutdown_runs_last_lines_when_dedicated_settle_worker_finishes_within_j
     assert calls == ["ask_for_lines", "last_lines"]
 
 
+def test_shutdown_skips_last_lines_when_late_connection_closes_during_lifespan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import uvicorn
+    from fastapi import FastAPI
+
+    from trusted_router import serve
+
+    calls: list[str] = []
+    monkeypatch.setattr(shape_counts, "ask_for_lines", lambda: calls.append("ask_for_lines"))
+    monkeypatch.setattr(shape_counts, "last_lines", lambda: calls.append("last_lines"))
+
+    async def run() -> None:
+        late_conn = object()
+        app = FastAPI()
+
+        @app.on_event("shutdown")
+        async def _clear_late_conn() -> None:
+            server.server_state.connections.discard(late_conn)
+
+        class _LateConnServer:
+            def close(self) -> None:
+                pass
+
+            async def wait_closed(self) -> None:
+                server.server_state.connections.add(late_conn)
+
+        config = uvicorn.Config(app)
+        config.load()
+        server = serve.DrainingServer(config, drain_seconds=0.0, stall_seconds=None)
+        server.lifespan = config.lifespan_class(config)
+        server.servers = [_LateConnServer()]  # type: ignore[list-item]
+        await server.lifespan.startup()
+        await server.shutdown()
+        assert not server.server_state.connections
+
+    asyncio.run(run())
+    assert calls == ["ask_for_lines"]
+
+
+def test_shutdown_dedicated_worker_lookup_unloaded_and_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import uvicorn
+    from fastapi import FastAPI
+
+    from trusted_router import serve
+
+    calls: list[str] = []
+    monkeypatch.setattr(shape_counts, "ask_for_lines", lambda: calls.append("ask_for_lines"))
+    monkeypatch.setattr(shape_counts, "last_lines", lambda: calls.append("last_lines"))
+
+    async def clean_shutdown() -> None:
+        config = uvicorn.Config(FastAPI())
+        config.load()
+        server = serve.DrainingServer(config, drain_seconds=0.0, stall_seconds=None)
+        server.lifespan = config.lifespan_class(config)
+        server.servers = []
+        await server.lifespan.startup()
+        await server.shutdown()
+
+    # Worker module not loaded: clean shutdown runs last_lines() without importing it.
+    monkeypatch.delitem(sys.modules, "trusted_router.services.settle_outbox_worker", raising=False)
+    asyncio.run(clean_shutdown())
+    assert calls == ["ask_for_lines", "last_lines"]
+    assert "trusted_router.services.settle_outbox_worker" not in sys.modules
+
+    # Worker check raises: unconfirmed worker state skips last_lines().
+    calls.clear()
+    broken_worker = SimpleNamespace(
+        all_workers_finished=lambda: (_ for _ in ()).throw(RuntimeError("worker probe failed"))
+    )
+    monkeypatch.setitem(sys.modules, "trusted_router.services.settle_outbox_worker", broken_worker)
+    asyncio.run(clean_shutdown())
+    assert calls == ["ask_for_lines"]
+
+
 def test_shutdown_waiting_calls_share_one_absolute_deadline_and_no_atexit_hook(
     logs: list[str],
 ) -> None:
@@ -2906,6 +3152,73 @@ def test_shutdown_waiting_calls_share_one_absolute_deadline_and_no_atexit_hook(
         thread.join(10)
     assert not thread.is_alive()
     assert waits_seen == [pytest.approx(0.5), pytest.approx(0.15), pytest.approx(0.1)]
+
+
+def test_flusher_start_failure_ask_and_timeout_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Failed thread.start() clears _thread/_passes so ask() returns False and stop() is clean.
+    flusher = shape_counts.Flusher(lambda: (), interval=3_600.0)
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            threading.Thread,
+            "start",
+            lambda _self: (_ for _ in ()).throw(RuntimeError("start failed")),
+        )
+        with pytest.raises(RuntimeError, match="start failed"):
+            flusher.start()
+    assert flusher.ask() is False
+    flusher.stop()
+
+    # 2. Failed Thread() leaves _passes set with _thread None; ask() returns False cleanly.
+    flusher2 = shape_counts.Flusher(lambda: (), interval=3_600.0)
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            shape_counts.threading,
+            "Thread",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("ctor failed")),
+        )
+        with pytest.raises(RuntimeError, match="ctor failed"):
+            flusher2.start()
+    assert flusher2.ask(0.5) is False
+    flusher2.stop()
+
+    # 3. Early wakeup keeps waiting; timeout returning False when passes.done == asked returns True.
+    caller = threading.get_ident()
+    caller_times = iter((100.0, 100.1))
+
+    def clock() -> float:
+        return next(caller_times, 100.5) if threading.get_ident() == caller else 100.0
+
+    counts = _Gated("things")
+    flusher3 = shape_counts.Flusher(lambda: (counts,), interval=3_600.0, clock=clock)
+    flusher3.start()
+    passes3 = flusher3._passes
+    assert passes3 is not None
+    real_wait = passes3.cond.wait
+    wait_calls = 0
+
+    def fake_wait(timeout: float | None = None) -> bool:
+        nonlocal wait_calls
+        if threading.get_ident() != caller:
+            return real_wait(timeout)
+        wait_calls += 1
+        if wait_calls == 1:
+            return True
+        counts.gate.release()
+        while passes3.done < 1:
+            assert real_wait(10.0)
+        return False
+
+    passes3.cond.wait = fake_wait  # type: ignore[method-assign]
+    try:
+        counts.add("a")
+        assert flusher3.ask(0.5) is True
+        assert wait_calls == 2
+        assert counts.flushed.acquire(timeout=5.0)
+    finally:
+        counts.gate.release()
+        flusher3.stop()
 
 
 def test_production_last_lines_wrapper_waits_at_most_shutdown_seconds(
@@ -4061,11 +4374,12 @@ def test_size_class_boundaries_and_bounds_through_fields_pattern() -> None:
         lt_1001: int = Field(ge=0, lt=1_001)
         gt_1_lt_1000: int = Field(gt=1, lt=1_000)
         strict_then_loose_ge: Annotated[int, Field(ge=1_000), Field(ge=0)]
+        strict_then_loose_gt: Annotated[int, Field(gt=999), Field(gt=0)]
         strict_then_loose_le: Annotated[int, Field(le=1), Field(le=100_000)]
         strict_then_loose_lt: Annotated[int, Field(lt=2), Field(lt=100_000)]
         impossible_in_class: int = Field(ge=50, le=10)
 
-    expected = "[0][0][1][s][s][m][m][l][1][01sm][s][ml][01][01][]"
+    expected = "[0][0][1][s][s][m][m][l][1][01sm][s][ml][ml][01][01][]"
     assert shape_counts.fields_pattern(Edges) == expected
 
 
