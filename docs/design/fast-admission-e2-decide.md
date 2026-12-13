@@ -272,8 +272,11 @@ The flow, per request, in this order:
     `api_key_hash`), taken before the body is read and given back when the
     authorize returns, so it counts authorizes being decided, never
     generations until settle (settle has its own gate of 16). Past it Python
-    answers 429 `rate_limited`, "Too many concurrent requests for this API
-    key", `Retry-After: 1`. Nothing is shared between processes: the
+    answers 429 `rate_limited`, `Retry-After: 1`, with "Too many concurrent
+    requests for this API key" at the policy's limit, or "Too many
+    concurrent reserves for this API key" when `reserve_under_pressure`
+    (`workspace_billing_gate.py`) narrows the limit to 2 while a reserve of
+    the key runs around its workspace queue. Nothing is shared between processes: the
     `trusted-router` service runs 8 warm instances in each primary region
     (up to 20), each with its own count, so Python alone already serves up
     to 4 x its instances of one key at once, and which request it refuses
@@ -1792,7 +1795,9 @@ counts, per snapshot and policy digest:
   it passes, and compares the pipeline's decision, which holds no in-flight
   count. A request the decide path passed at its own in-flight limit
   (decision 14) that Python refused at its own (429 `rate_limited`, "Too
-  many concurrent requests for this API key", read through) is this class
+  many concurrent requests for this API key" at the policy's limit or "Too
+  many concurrent reserves for this API key" when narrowed to 2 under
+  reserve pressure, read through) is this class
   (`inFlightAgreed`): both gates declined the key's request at that
   instant and Go answered nothing. Before this class, the 2026-10-31 ramp
   of one key to 20 requests a second paged 83 times: every request the

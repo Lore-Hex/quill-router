@@ -80,8 +80,8 @@ const (
 	// (docs/design/fast-admission-e2-key-windows.md section 8.2).
 	ClassWindowUnchecked = "window_unchecked"
 	// ClassInFlightUnchecked: Python refused at its per-key in-flight gate
-	// (429 rate_limited, "Too many concurrent requests for this API key",
-	// read through) a request Go would decide, which the decide path passed
+	// (429 rate_limited, one of inFlightMessages, read through) a request Go
+	// would decide, which the decide path passed
 	// at any step but its own in-flight gate (after the gate let it in:
 	// owner.*, budget.spent, a window, compose.refused, insert.*; or before
 	// it, when its own
@@ -155,17 +155,26 @@ const windowRefusal = "key_window_limit_exceeded"
 
 // Python's 429 from its per-key in-flight gate (gateway.py authorize_gateway,
 // _AUTHORIZE_ADMISSION, KeyedConcurrencyAdmission): a count of one key's
-// authorizes inside one Python process, at most the edge policy's
-// gateway_authorize_max_in_flight_per_key, released when the authorize
-// returns. Its type and its exact message; the ingress limiter's 429 is
-// rate_limited too, with another message, and is not this gate.
+// authorizes inside one Python process, released when the authorize returns.
+// Its type and its two exact messages: inFlightMessage at the edge policy's
+// gateway_authorize_max_in_flight_per_key limit (authorize_gateway with
+// narrowed false), and inFlightReserveMessage while a reserve of the key
+// runs around its workspace queue (reserve_under_pressure in
+// workspace_billing_gate.py, authorize_gateway with narrowed true and the
+// limit narrowed to 2). The ingress limiter's 429 is rate_limited too, with
+// another message, and is not this gate.
 const (
-	inFlightRefusal = "rate_limited"
-	inFlightMessage = "Too many concurrent requests for this API key"
+	inFlightRefusal        = "rate_limited"
+	inFlightMessage        = "Too many concurrent requests for this API key"
+	inFlightReserveMessage = "Too many concurrent reserves for this API key"
 	// inFlightNotDecided is ClassInFlightUnchecked's suffix for a request
 	// the decide path did not decide (it is off, or the shadow runs alone).
 	inFlightNotDecided = "not_decided"
 )
+
+// inFlightMessages are the exact messages of Python's per-key in-flight 429
+// (inFlightAgreed).
+var inFlightMessages = []string{inFlightMessage, inFlightReserveMessage}
 
 const (
 	// DefaultDecideShadowJobs bounds the requests the shadow follows at
@@ -877,14 +886,15 @@ func leasedBytes(raw []byte) ([]byte, bool) {
 }
 
 // inFlightAgreed is r, unless Python refused the request at its per-key
-// in-flight gate (inFlightRefusal with inFlightMessage, read through), which
-// the pipeline's comparison makes a would-admit. Go answered nothing either
-// way.
+// in-flight gate (inFlightRefusal with one of inFlightMessages, read
+// through), which the pipeline's comparison makes a would-admit. Go answered
+// nothing either way.
 //
 // A request the decide path passed at its own per-key in-flight limit
-// (inflight.key, decision 14) is passed.inflight.key: both gates are the
-// same count with the same limit, each in its own process, and both
-// declined to serve the key's request at that instant.
+// (inflight.key, decision 14) is passed.inflight.key: both gates count one
+// key's in-flight authorizes in their own process (Python narrowing its
+// limit to 2 while a reserve of the key runs around its workspace queue),
+// and both declined to serve the key's request at that instant.
 //
 // Any other request is inflight_unchecked.<the decide path's pass>
 // (inflight_unchecked.not_decided with no decide path): Go's gate holds a
@@ -900,7 +910,7 @@ func leasedBytes(raw []byte) ([]byte, bool) {
 // pipeline would decide the key's next request the same way with a slot
 // free.
 func inFlightAgreed(r fullResult, a pyAnswer, decidePass string) fullResult {
-	if r.class != ClassWouldAdmit+".429."+inFlightRefusal || errorOf(a).message != inFlightMessage {
+	if r.class != ClassWouldAdmit+".429."+inFlightRefusal || !slices.Contains(inFlightMessages, errorOf(a).message) {
 		return r
 	}
 	switch decidePass {
@@ -2573,12 +2583,17 @@ const (
 )
 
 // raceWatch is the rolling hour AlertWindowRace reads: each past period's
-// window reads and confirmed races, this period's, and each confirmed race's
-// key-hash prefix and time. Held under the shadow's mu.
+// window reads and confirmed races, this period's, each confirmed race's
+// key-hash prefix, time and period ordinal, and whether the hour's condition
+// (and its rate condition) held at the previous close. Held under the
+// shadow's mu.
 type raceWatch struct {
 	periods      []racePeriod
 	reads, races int
 	keys         []raceKey
+	period       uint64
+	alerting     bool
+	rateAlerting bool
 }
 
 type racePeriod struct {
@@ -2587,8 +2602,16 @@ type racePeriod struct {
 }
 
 type raceKey struct {
-	at  time.Time
-	key string
+	at     time.Time
+	key    string
+	period uint64
+}
+
+func periodCount(n int) string {
+	if n == 1 {
+		return "1 period"
+	}
+	return fmt.Sprintf("%d periods", n)
 }
 
 // count adds a comparison at at: a window read made, a confirmed race. It reports
@@ -2604,16 +2627,21 @@ func (w *raceWatch) count(r fullResult, at time.Time) bool {
 	if strings.HasPrefix(r.class, ClassWindowRace+".") {
 		w.races++
 		if len(w.keys) < maxRaceKeys {
-			w.keys = append(w.keys, raceKey{at, r.race.keyHashPrefix})
+			w.keys = append(w.keys, raceKey{at: at, key: r.race.keyHashPrefix, period: w.period})
 		}
 	}
 	return true
 }
 
 // raceAlerts closes the period at now and raises AlertWindowRace for the hour
-// to now: its race rate, and each key past its repeats.
+// to now (its race rate, and each key past its repeats) when the hour's
+// condition holds and either it did not hold at the previous close or this
+// period added a race that counts toward the rate or toward a key's repeats.
 func (sh *fullShadow) raceAlerts(now time.Time) {
 	w := &sh.races
+	closed := w.period
+	w.period++
+	added := w.races
 	w.periods = append(w.periods, racePeriod{now, w.reads, w.races})
 	w.reads, w.races = 0, 0
 	since := now.Add(-raceWindow)
@@ -2623,25 +2651,47 @@ func (sh *fullShadow) raceAlerts(now time.Time) {
 	for len(w.keys) > 0 && !w.keys[0].at.After(since) {
 		w.keys = w.keys[1:]
 	}
-	reads, races := 0, 0
+	reads, races, withRaces := 0, 0, 0
 	for _, p := range w.periods {
 		reads, races = reads+p.reads, races+p.races
-	}
-	var what []string
-	if races >= RaceRateMin && float64(races) > RaceRateShare*float64(reads) {
-		what = append(what, fmt.Sprintf("%d window races of %d window reads in the last hour, above %.2f%%", races,
-			reads, RaceRateShare*100))
-	}
-	perKey := map[string]int{}
-	for _, k := range w.keys {
-		perKey[k.key]++
-	}
-	for _, key := range slices.Sorted(maps.Keys(perKey)) {
-		if perKey[key] > RaceKeyRepeats {
-			what = append(what, fmt.Sprintf("key %s raced %d times in the last hour", key, perKey[key]))
+		if p.races > 0 {
+			withRaces++
 		}
 	}
-	if len(what) == 0 {
+	var what []string
+	rateHolds := races >= RaceRateMin && float64(races) > RaceRateShare*float64(reads)
+	if rateHolds {
+		what = append(what, fmt.Sprintf("%d window races of %d window reads in the last hour, above %.2f%% (races in %s)",
+			races, reads, RaceRateShare*100, periodCount(withRaces)))
+	}
+	perKey := map[string]int{}
+	keyPeriods := map[string]int{}
+	lastPeriod := map[string]uint64{}
+	addedKey := map[string]bool{}
+	for _, k := range w.keys {
+		perKey[k.key]++
+		if last, seen := lastPeriod[k.key]; !seen || last != k.period {
+			lastPeriod[k.key] = k.period
+			keyPeriods[k.key]++
+		}
+		if k.period == closed {
+			addedKey[k.key] = true
+		}
+	}
+	repeatAdded := false
+	for _, key := range slices.Sorted(maps.Keys(perKey)) {
+		if perKey[key] > RaceKeyRepeats {
+			what = append(what, fmt.Sprintf("key %s raced %d times in the last hour (in %s)", key, perKey[key],
+				periodCount(keyPeriods[key])))
+			if addedKey[key] {
+				repeatAdded = true
+			}
+		}
+	}
+	holds := len(what) > 0
+	was, wasRate := w.alerting, w.rateAlerting
+	w.alerting, w.rateAlerting = holds, rateHolds
+	if !holds || (was && !(rateHolds && (!wasRate || added > 0)) && !repeatAdded) {
 		return
 	}
 	message := "the edge's window checks raced Python's past what a race explains: " + strings.Join(what, "; ")
