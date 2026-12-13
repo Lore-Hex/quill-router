@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import time
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from bs4 import BeautifulSoup
@@ -114,12 +117,13 @@ def test_performance_comparison_sort_summary_and_metadata(monkeypatch: pytest.Mo
         {"provider": "engy", "p50_tokens_per_second": None, "throughput_sample_count": 0},
     ]
     measured = [dict(model=model.id, sample_count=24, uptime=1, p50_ttft_ms=None, p95_ttft_ms=None, ttft_sample_count=4, excluded_count=0) | row for row in rows]
-    monkeypatch.setattr(dashboard, "measured_for_model", lambda *_args, **_kwargs: measured)
+    monkeypatch.setattr(dashboard, "performance_snapshot", lambda **kw: ({"models": measured}, "24h"))
     body = dashboard.public_model_section_html(_settings(), model.id, "performance")
     assert body is not None
     speed, completion = BeautifulSoup(body, "html.parser").select("figure.performance-chart")
     assert "Output speed by provider" in speed.get_text()
     assert "Time to complete a response" in completion.get_text()
+    assert "Answer lengths differ" in speed.get_text()
     assert "Answer lengths differ" in completion.get_text()
     assert [a["href"] for a in speed.select("a")] == ["/providers/lyceum", "/providers/inceptron"]
     assert [a.get_text() for a in completion.select("a")] == ["Inceptron", "Lyceum"]
@@ -179,10 +183,12 @@ def test_performance_comparison_sort_summary_and_metadata(monkeypatch: pytest.Mo
     # An older snapshot may have throughput but no completion metrics.
     measured[1]["p50_completion_ms"] = None
     body = dashboard.public_model_section_html(_settings(), model.id, "performance")
-    assert body and "Fastest measured host" in body
+    assert body and "Fastest measured host" not in body
     assert "fastest to complete" not in body
-    assert "Output speed by provider" in body
+    assert "Output speed by provider" not in body
     assert "Time to complete a response" not in body
+    assert "200 tok/s" not in body
+    measured[1]["p50_completion_ms"] = 1234
     measured[1]["throughput_sample_count"] = 1
     body = dashboard.public_model_section_html(_settings(), model.id, "performance")
     assert body and "Fastest measured host" not in body
@@ -249,7 +255,7 @@ def test_performance_snapshot_time(
 
     model_id = "deepseek/deepseek-v4.1-flash-1017"
     rows = [
-        {"model": model_id, "provider": slug, "throughput_sample_count": 2, "p50_tokens_per_second": 80}
+        {"model": model_id, "provider": slug, "throughput_sample_count": 2, "p50_tokens_per_second": 80, "p50_completion_ms": 3000}
         for slug in ("lyceum", "inceptron")
     ]
     snapshot: dict[str, object] = {"models": rows}
@@ -299,26 +305,27 @@ def test_performance_chart_limits_and_snapshot(monkeypatch: pytest.MonkeyPatch) 
     page = BeautifulSoup(body, "html.parser")
     speed, completion = page.select("figure.performance-chart")
     for chart in (speed, completion):
-        assert "Top 15 of 18" in chart.get_text()
+        assert "Top 15 of 17" in chart.get_text()
         assert "Snapshot generated 2026-12-12 17:45 UTC." in chart.get_text()
         assert len(chart.select(".performance-row")) == 15
         assert [a["href"] for a in chart.select("a")] == ["/providers/lyceum"]
-        assert "Private host" in chart.get_text()
+        assert "Private host" not in body
+        assert "host-8" not in body
         assert name in chart.get_text()
         assert not chart.select("em")
-    assert speed.select(".performance-provider")[-1].get_text() == "host-4"
-    assert completion.select(".performance-provider")[-1].get_text() == "host-15"
+    assert speed.select(".performance-provider")[-1].get_text() == "host-3"
+    assert completion.select(".performance-provider")[-1].get_text() == "host-16"
     assert completion.select(".performance-p95")[-1]["style"] == "width: 100.00%"
-    assert len(page.select(".leaderboard-table tbody tr")) == 18
+    assert len(page.select(".leaderboard-table tbody tr")) == 17
     assert [a["href"] for a in page.select(".leaderboard-table tbody a")] == ["/providers/lyceum"]
     assert "snapshot_at" not in rows[0]
 
-    # Older snapshots still support speed comparisons. Each completion field
-    # is required, even when there are enough throughput samples.
+    # Only the median proves all speed samples were timed. The completion
+    # chart also needs the tail and answer length.
     for field in ("p50_completion_ms", "p95_completion_ms", "p50_completion_output_tokens"):
         snapshot["models"] = [{k: v for k, v in row.items() if k != field} for row in rows]
         body = dashboard.public_model_section_html(_settings(), model_id, "performance")
-        assert body and "Output speed by provider" in body
+        assert body and ("Output speed by provider" in body) == (field != "p50_completion_ms")
         assert "Time to complete a response" not in body
         assert "fastest to complete" not in body.lower()
         assert all(
@@ -337,13 +344,14 @@ def test_all_hosts_models_enter_sitemap_only_with_measurements(monkeypatch: pyte
     assert set(THROUGHPUT_ALL_HOSTS_MODELS) <= public_ids
     monkeypatch.setattr(dashboard, "_public_models_for_seo", lambda: models)
     rows: list[dict[str, object]] = []
-    monkeypatch.setattr(dashboard, "measured_for_model", lambda *_args, **_kwargs: rows)
+    monkeypatch.setattr(dashboard, "performance_snapshot", lambda **kw: ({"models": rows}, "7d"))
     from tests.test_sitemap_seo_hygiene import _SeoParser
 
     for hosts, count, indexable in ((1, 0, False), (1, 1, False), (1, 2, False), (2, 1, False), (2, 2, True)):
         rows[:] = [
-            {"provider": provider, "sample_count": 0, "p50_tokens_per_second": 100.0,
-             "throughput_sample_count": count, "p50_ttft_ms": None, "p95_ttft_ms": None}
+            {"model": model.id, "provider": provider, "sample_count": 0, "p50_tokens_per_second": 100.0,
+             "throughput_sample_count": count, "p50_completion_ms": 2500, "p50_ttft_ms": None, "p95_ttft_ms": None}
+            for model in models
             for provider in ("inceptron", "lyceum")[:hosts]
         ]
         sitemap = dashboard.sitemap_models_xml(_settings())
@@ -356,3 +364,237 @@ def test_all_hosts_models_enter_sitemap_only_with_measurements(monkeypatch: pyte
             assert parser.robots == (None if indexable else "noindex,follow")
             base_url = f"https://trustedrouter.com/models/{model.id}"
             assert parser.canonical == (f"{base_url}/performance" if indexable else base_url)
+
+
+_PERF_MODEL = "deepseek/deepseek-v4.1-flash-1017"
+
+
+def _timed_row(provider: str, speed: int, **kwargs: object) -> dict[str, object]:
+    return {
+        "model": _PERF_MODEL, "provider": provider, "throughput_sample_count": 2,
+        "p50_tokens_per_second": speed, "p50_completion_ms": 2000,
+        "p95_completion_ms": 3000, "p50_completion_output_tokens": speed * 2,
+        "sample_count": 0, "uptime": 1, **kwargs,
+    }
+
+
+@pytest.mark.parametrize("weekly", ["fresh", "absent", "stale", "empty", "thin"])
+def test_performance_window_is_selected_once_for_page_and_sitemap(
+    monkeypatch: pytest.MonkeyPatch, weekly: str,
+) -> None:
+    from trusted_router import dashboard, measured
+    from trusted_router.routes import public
+
+    settings = _settings().model_copy(update={"environment": "local"})
+    now = datetime.now(UTC).replace(microsecond=0)
+    week_at = now - timedelta(minutes=11 if weekly == "stale" else 1)
+    day_at = now - timedelta(minutes=4)
+    week_rows = [_timed_row("lyceum", 140), _timed_row("inceptron", 120)]
+    day_rows = [_timed_row("wafer", 250), _timed_row("pearl", 180)]
+    if weekly == "fresh":
+        day_rows.pop()  # Only the weekly comparison qualifies.
+    if weekly == "empty":
+        week_rows.clear()  # Published, but no rows for this model.
+    if weekly == "thin":
+        week_rows.pop()
+    snapshots: dict[str, dict[str, object] | None] = {
+        "leaderboard": {"models": day_rows, "providers": [], "generated_at": day_at.isoformat()},
+        "leaderboard_evidence": None if weekly == "absent" else {
+            "models": week_rows, "providers": [], "generated_at": week_at.isoformat(),
+        },
+    }
+    reads = []
+
+    def read(name: str) -> dict[str, object] | None:
+        reads.append(name)
+        return snapshots[name]
+
+    monkeypatch.setattr(measured, "STORE", SimpleNamespace(public_analytics_snapshot=read))
+    monkeypatch.setattr(measured._CACHE, "entry", None)
+    monkeypatch.setattr(measured._EVIDENCE_CACHE, "entry", None)
+    monkeypatch.setattr(measured, "public_benchmark_samples", lambda **kw: pytest.fail("raw scan"))
+    monkeypatch.setattr(dashboard, "_public_models_for_seo", lambda: [dashboard.MODELS[_PERF_MODEL]])
+    body = dashboard.public_model_section_html(settings, _PERF_MODEL, "performance")
+    assert body is not None
+    page = BeautifulSoup(body, "html.parser")
+    sitemap = dashboard.sitemap_models_xml(settings)
+    fallback = weekly in {"absent", "stale"}
+    selected = day_rows if fallback else week_rows
+    assert reads == ["leaderboard_evidence"] + (["leaderboard"] if fallback else [])
+    assert [a.get_text(strip=True) for a in page.select(".leaderboard-table tbody a")] == [
+        row["provider"] for row in selected
+    ]
+    description = page.select_one('meta[name="description"]')
+    assert description and f"{len(selected)} measured host" in description["content"]
+    indexable = len(selected) == 2
+    assert (f"/models/{_PERF_MODEL}/performance</loc>" in sitemap) == indexable
+    assert ('content="noindex,follow"' not in body) == indexable
+    assert len(page.select("figure.performance-chart")) == (2 if indexable else 0)
+    if selected:
+        caption = (
+            "Up to 24 hours of samples. Most recent 500 per provider, 10,000 overall."
+            if fallback else
+            "Up to 7 days of samples. Most recent 30 per route and probe type, 500 per provider, 10,000 overall."
+        )
+        expected_at = day_at if fallback else week_at
+        assert body.count(f"{caption} Snapshot generated {expected_at:%Y-%m-%d %H:%M UTC}.") == len(selected)
+        assert ("Up to 7 days" if fallback else "Up to 24 hours") not in body
+    if indexable:
+        assert ("Wafer at 250 tok/s" if fallback else "Lyceum at 140 tok/s") in body
+
+    # The leaderboard shares the read but never substitutes the daily window.
+    evidence = public._leaderboard_snapshot(settings, window="7d")
+    assert evidence["models"] == ([] if fallback else week_rows)
+    assert reads.count("leaderboard_evidence") == 1
+
+
+@pytest.mark.parametrize("weekly_qualifies", [True, False])
+def test_performance_links_match_sitemap_and_robots(
+    monkeypatch: pytest.MonkeyPatch, weekly_qualifies: bool,
+) -> None:
+    from trusted_router import dashboard
+
+    daily = [_timed_row("lyceum", 123)]
+    weekly = [_timed_row("lyceum", 140)]
+    if weekly_qualifies:
+        weekly.append(_timed_row("inceptron", 120))
+    else:
+        daily.append(_timed_row("inceptron", 110))
+        weekly.append(_timed_row("lyceum", 130))  # Still only one public host.
+    snapshot = Mock(return_value=({"models": weekly}, "7d"))
+    monkeypatch.setattr(dashboard, "performance_snapshot", snapshot)
+    monkeypatch.setattr(dashboard, "measured_for_model", lambda *args, **kw: daily)
+    monkeypatch.setattr(dashboard, "_public_models_for_seo", lambda: [dashboard.MODELS[_PERF_MODEL]])
+
+    settings = _settings()
+    path = f"/models/{_PERF_MODEL}/performance"
+    performance = dashboard.public_model_section_html(settings, _PERF_MODEL, "performance")
+    snapshot.assert_called_once_with(test_mode=True)
+    assert performance is not None
+    assert ('content="noindex,follow"' not in performance) == weekly_qualifies
+    assert (f"{path}</loc>" in dashboard.sitemap_models_xml(settings)) == weekly_qualifies
+
+    overview = dashboard.public_model_detail_html(settings, _PERF_MODEL)
+    assert overview is not None
+    link = f'a[href="{path}"]'
+    page = BeautifulSoup(overview, "html.parser")
+    assert bool(page.select_one(f".md-more-data {link}")) == weekly_qualifies
+    for section in dashboard.MODEL_SEO_SECTIONS:
+        body = performance if section == "performance" else dashboard.public_model_section_html(
+            settings, _PERF_MODEL, section
+        )
+        assert body is not None
+        page = BeautifulSoup(body, "html.parser")
+        # The page being viewed always keeps its own tab.
+        shown = weekly_qualifies or section == "performance"
+        assert bool(page.select_one(f".section-tabs {link}")) == shown, section
+
+
+def test_other_model_and_provider_views_still_use_daily_measurements(monkeypatch: pytest.MonkeyPatch) -> None:
+    from trusted_router import dashboard, measured
+    from trusted_router.routes import public
+
+    settings = _settings().model_copy(update={"environment": "local"})
+    daily: dict[str, object] = {
+        "models": [_timed_row("lyceum", 123)], "providers": [], "generated_at": datetime.now(UTC).isoformat(),
+    }
+
+    def read(name: str) -> dict[str, object]:
+        assert name == "leaderboard"
+        return daily
+
+    monkeypatch.setattr(measured._CACHE, "entry", None)
+    monkeypatch.setattr(measured._EVIDENCE_CACHE, "entry", None)
+    monkeypatch.setattr(measured, "STORE", SimpleNamespace(public_analytics_snapshot=read))
+    monkeypatch.setattr(public, "_LEADERBOARD_CACHE", None)
+    monkeypatch.setattr(public, "_precomputed_public_analytics_snapshot", read)
+    dashboard._model_detail_view(dashboard.MODELS[_PERF_MODEL], include_section_links=False)
+    assert dashboard.public_provider_detail_html(settings, "lyceum")
+    assert measured.measured_for_provider("lyceum")["models"] == daily["models"]
+    assert measured.measured_for_model(_PERF_MODEL) == daily["models"]
+    assert public._leaderboard_snapshot(settings) is daily
+    assert measured._EVIDENCE_CACHE.entry is None
+
+    # Section links use weekly evidence, but the endpoint measurements stay daily.
+    serve_on_fixture_route(monkeypatch, _PERF_MODEL, "lyceum", author="deepseek")
+    monkeypatch.setattr(dashboard, "performance_snapshot", lambda **kw: ({"models": []}, "7d"))
+    overview = dashboard.public_model_detail_html(settings, _PERF_MODEL)
+    assert overview and "123.0 tokens/s" in overview
+    assert dashboard.public_model_section_html(settings, _PERF_MODEL, "pricing")
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_performance_resolves_hosts_before_ranking_and_indexing(
+    monkeypatch: pytest.MonkeyPatch, reverse: bool,
+) -> None:
+    from trusted_router import dashboard
+
+    monkeypatch.setitem(
+        dashboard.PROVIDERS, "private-slug",
+        replace(dashboard.PROVIDERS["lyceum"], slug="private-slug", name="Hidden name", internal_only=True),
+    )
+    invalid: list[object] = [None, "", " ", 123, [], {}]
+    rows: list[dict[str, object]] = [
+        _timed_row("gemini", 135, throughput_sample_count=3, sample_count=12, last_seen="2026-12-09T15:00:00Z"),
+        _timed_row("google-ai-studio", 950, sample_count=12, last_seen="2026-12-10T12:00:00Z"),
+        _timed_row("private-slug", 999, sample_count=80),
+        {"model": _PERF_MODEL}, {"model": _PERF_MODEL, "provider": None},
+        *[dict(_timed_row("invalid", 999), provider=value) for value in invalid],
+    ]
+    if reverse:
+        rows.reverse()
+    monkeypatch.setattr(dashboard, "performance_snapshot", lambda **kw: ({"models": rows}, "7d"))
+    monkeypatch.setattr(dashboard, "_public_models_for_seo", lambda: [dashboard.MODELS[_PERF_MODEL]])
+    body = dashboard.public_model_section_html(_settings(), _PERF_MODEL, "performance")
+    assert body and "1 measured host" in body
+    assert "Fastest" not in body and "<figure" not in body
+    assert "Hidden name" not in body and "private-slug" not in body
+    assert "135 tok/s" in body and "950 tok/s" not in body
+    assert len(BeautifulSoup(body, "html.parser").select(".leaderboard-table tbody tr")) == 1
+    assert 'content="noindex,follow"' in body
+    assert f"/models/{_PERF_MODEL}/performance</loc>" not in dashboard.sitemap_models_xml(_settings())
+
+    # At equal counts, newest last_seen wins. The other host has left the catalog.
+    canonical = next(row for row in rows if row.get("provider") == "google-ai-studio")
+    canonical["throughput_sample_count"] = 3
+    rows.append(_timed_row("former-host", 180))
+    body = dashboard.public_model_section_html(_settings(), _PERF_MODEL, "performance")
+    assert body and "2 measured hosts" in body
+    assert "Google AI Studio at 950 tok/s" in body and "135 tok/s" not in body
+    assert "/providers/former-host" not in body
+    page = BeautifulSoup(body, "html.parser")
+    assert len(page.select(".leaderboard-table tbody tr")) == 2
+    assert len(page.select('figure a[href="/providers/google-ai-studio"]')) == 2
+    assert len(page.select(".performance-row")) == 4
+    assert all("former-host" in chart.get_text() for chart in page.select("figure"))
+    assert 'content="noindex,follow"' not in body
+    assert f"/models/{_PERF_MODEL}/performance</loc>" in dashboard.sitemap_models_xml(_settings())
+
+    canonical["last_seen"] = "2026-12-09T16:00:00+02:00"  # 14:00 UTC, earlier than the alias.
+    body = dashboard.public_model_section_html(_settings(), _PERF_MODEL, "performance")
+    assert body and "135 tok/s" in body and "950 tok/s" not in body
+
+
+def test_mixed_legacy_speed_is_never_a_timed_comparison(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.test_leaderboard import _sample
+    from trusted_router import dashboard
+    from trusted_router.synthetic.leaderboard import aggregate_leaderboard
+
+    snapshot = aggregate_leaderboard([
+        _sample(provider="lyceum", model=_PERF_MODEL, source="synthetic_throughput",
+                elapsed_milliseconds=6000, output_tokens=240),
+        _sample(provider="lyceum", model=_PERF_MODEL, source="synthetic_throughput", tps=4000),
+    ])
+    assert snapshot["models"][0]["p50_tokens_per_second"] == 2020
+    snapshot["models"].append(_timed_row("inceptron", 120))
+    monkeypatch.setattr(dashboard, "performance_snapshot", lambda **kw: (snapshot, "7d"))
+    body = dashboard.public_model_section_html(_settings(), _PERF_MODEL, "performance")
+    assert body and "2020 tok/s" not in body and "Fastest measured host" not in body
+    assert 'content="noindex,follow"' in body
+    snapshot["models"].append(_timed_row("pearl", 80))
+    body = dashboard.public_model_section_html(_settings(), _PERF_MODEL, "performance")
+    assert body and "Inceptron at 120 tok/s" in body
+    page = BeautifulSoup(body, "html.parser")
+    assert len(page.select(".performance-row")) == 4
+    assert not page.select('figure a[href="/providers/lyceum"]')
+    assert page.select_one('.leaderboard-table a[href="/providers/lyceum"]')

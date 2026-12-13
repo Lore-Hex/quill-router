@@ -2,6 +2,13 @@
 {% from "public/_provider_privacy_badges.html" import provider_privacy_badges %}
 {% from "public/_provider_identity.html" import provider_identity %}
 {% from "public/_decide_example.html" import decide_curl %}
+{% macro window_caption() -%}
+  {% if performance_window == "7d" -%}
+    Up to 7 days of samples. Most recent 30 per route and probe type, 500 per provider, 10,000 overall.
+  {%- else -%}
+    Up to 24 hours of samples. Most recent 500 per provider, 10,000 overall.
+  {%- endif %}{% if snapshot_at %} Snapshot generated {{ snapshot_at }}.{% endif %}
+{%- endmacro %}
 {% macro performance_chart(title, rows, completion=false) %}
   {% set visible = rows[:15] %}
   {% set scale = (visible|map(attribute="p95_completion_ms" if completion else "p50_tokens_per_second")|max) or 1 %}
@@ -9,14 +16,14 @@
     <figcaption>
       <h4>{{ title }}</h4>
       {% if rows|length > visible|length %}<strong>Top {{ visible|length }} of {{ rows|length }}</strong>{% endif %}
-      <span>{% if completion %}Solid bars show p50 seconds. Lighter segments extend to p95. Answer lengths differ by provider.{% else %}Median effective output speed (p50) includes the wait for the first token and the time to finish the answer.{% endif %}</span>
-      <span>Up to 24 hours of samples. Most recent 500 per provider, 10,000 overall.{% if snapshot_at %} Snapshot generated {{ snapshot_at }}.{% endif %}</span>
+      <span>{% if completion %}Solid bars show p50 seconds. Lighter segments extend to p95.{% else %}Median effective output speed (p50) includes the wait for the first token and the time to finish the answer.{% endif %} Answer lengths differ.</span>
+      <span>{{ window_caption() }}</span>
     </figcaption>
     {% for r in visible %}
     {% set value = r.p50_completion_ms if completion else r.p50_tokens_per_second %}
     <div class="performance-row">
       {% set provider = public_provider(r.provider) %}
-      <span class="performance-provider">{% if provider %}<a href="/providers/{{ provider.slug }}">{{ provider.name }}</a>{% else %}{{ provider_display_name(r.provider) }}{% endif %}</span>
+      <span class="performance-provider">{% if provider %}<a href="/providers/{{ provider.slug }}">{{ provider.name }}</a>{% else %}{{ r.provider }}{% endif %}</span>
       <span class="rollup-bar-track" aria-hidden="true">
         {% if completion %}<span class="rollup-bar-fill performance-p95" style="width: {{ '%.2f'|format(100 * r.p95_completion_ms / scale) }}%"></span>{% endif %}
         <span class="rollup-bar-fill" style="width: {{ '%.2f'|format(100 * value / scale) }}%"></span>
@@ -130,8 +137,10 @@
       {% if speed_rows|length >= 2 %}{{ performance_chart("Output speed by provider", speed_rows) }}{% endif %}
       {% if completion_rows|length >= 2 %}{{ performance_chart("Time to complete a response", completion_rows, completion=true) }}{% endif %}
     </div>
+    {% else %}
+    <p class="muted-copy">{{ window_caption() }}</p>
     {% endif %}
-    <p class="muted-copy">Continuously sampled p50/p95 time-to-first-token (TTFT), effective throughput, time to complete response, and success rate for {{ model.name }}. Effective throughput uses provider-reported output tokens over complete request time. Time to complete response measures one answer from request start until the response finishes, including the final usage event; each row shows its median output token count. Unsupported route and probe-configuration rows are separated from provider downtime, and no prompt or output content is stored.</p>
+    <p class="muted-copy">Continuously sampled p50/p95 time-to-first-token (TTFT), effective throughput, time to complete response, and success rate for {{ model.name }}. Effective throughput uses provider-reported output tokens over complete request time. We show speed only when every sample was timed. Time to complete response measures one answer from request start until the response finishes, including the final usage event; each row shows its median output token count. Unsupported route and probe-configuration rows are separated from provider downtime, and no prompt or output content is stored.</p>
     <div class="leaderboard-table-wrap">
       <table class="leaderboard-table">
         <thead><tr><th>Provider</th><th>p50 TTFT</th><th>p95 TTFT</th><th>Effective throughput</th><th>Time to complete response <span class="lb-sample-count">One answer · token count below</span></th><th>Uptime</th><th>Config excluded</th><th>Availability samples</th></tr></thead>
@@ -139,7 +148,7 @@
           {% for r in measured %}
           <tr>
             {% set provider = public_provider(r.provider) %}
-            <td>{% if provider %}{{ provider_identity(provider.slug, r.provider, "/providers/" ~ provider.slug) }}{% else %}{{ provider_display_name(r.provider) }}{% endif %}</td>
+            <td>{% if provider %}{{ provider_identity(provider.slug, r.provider, "/providers/" ~ provider.slug) }}{% else %}{{ r.provider }}{% endif %}</td>
             <td>{% if r.p50_ttft_ms is not none and r.ttft_sample_count|default(0) >= 2 %}{{ r.p50_ttft_ms }} ms{% else %}—{% endif %}</td>
             <td>{% if r.p95_ttft_ms is not none and r.ttft_sample_count|default(0) >= 2 %}{{ r.p95_ttft_ms }} ms{% else %}—{% endif %}</td>
             <td>{% if measured_throughput(r) is not none %}{{ '%.0f'|format(r.p50_tokens_per_second) }} tok/s <span class="lb-sample-count">n={{ r.throughput_sample_count }}</span>{% else %}—{% endif %}</td>

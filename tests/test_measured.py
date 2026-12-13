@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 from trusted_router import measured
 
@@ -9,17 +11,12 @@ def test_measured_snapshot_returns_empty_data_when_analytics_is_unavailable(
     monkeypatch,
     caplog,
 ) -> None:
-    monkeypatch.setattr(measured, "_CACHE", None)
+    monkeypatch.setattr(measured._CACHE, "entry", None)
 
     def fail_read(_name):
         raise TimeoutError("analytics unavailable")
 
-    monkeypatch.setattr(
-        measured.STORE,
-        "public_analytics_snapshot",
-        fail_read,
-        raising=False,
-    )
+    monkeypatch.setattr(measured, "STORE", SimpleNamespace(public_analytics_snapshot=fail_read))
 
     with caplog.at_level(logging.WARNING, logger="trusted_router.measured"):
         snapshot = measured.measured_snapshot()
@@ -41,18 +38,13 @@ def test_measured_snapshot_uses_stale_data_when_refresh_fails(
         "total_samples": 11,
         "generated_at": "2026-08-10T18:00:00Z",
     }
-    monkeypatch.setattr(measured, "_CACHE", (1.0, stale))
+    monkeypatch.setattr(measured._CACHE, "entry", measured._Snapshot(1.0, stale, True))
     monkeypatch.setattr(measured.time, "monotonic", lambda: 1.0 + measured._TTL_SECONDS + 1)
 
     def fail_read(_name):
         raise ConnectionError("analytics unavailable")
 
-    monkeypatch.setattr(
-        measured.STORE,
-        "public_analytics_snapshot",
-        fail_read,
-        raising=False,
-    )
+    monkeypatch.setattr(measured, "STORE", SimpleNamespace(public_analytics_snapshot=fail_read))
 
     assert measured.measured_snapshot() is stale
 
@@ -62,7 +54,7 @@ def test_measured_snapshot_caches_a_failed_refresh(
 ) -> None:
     calls = 0
     now = 100.0
-    monkeypatch.setattr(measured, "_CACHE", None)
+    monkeypatch.setattr(measured._CACHE, "entry", None)
     monkeypatch.setattr(measured.time, "monotonic", lambda: now)
 
     def fail_read(_name):
@@ -70,12 +62,7 @@ def test_measured_snapshot_caches_a_failed_refresh(
         calls += 1
         raise TimeoutError
 
-    monkeypatch.setattr(
-        measured.STORE,
-        "public_analytics_snapshot",
-        fail_read,
-        raising=False,
-    )
+    monkeypatch.setattr(measured, "STORE", SimpleNamespace(public_analytics_snapshot=fail_read))
 
     first = measured.measured_snapshot()
     second = measured.measured_snapshot()
@@ -93,18 +80,13 @@ def test_measured_snapshot_uses_precomputed_data_without_raw_sample_scan(
         "total_samples": 17,
         "generated_at": "2026-08-10T19:00:00Z",
     }
-    monkeypatch.setattr(measured, "_CACHE", None)
+    monkeypatch.setattr(measured._CACHE, "entry", None)
     monkeypatch.setattr(
         measured,
         "current_public_analytics_snapshot",
         lambda *_args, **_kwargs: snapshot,
     )
-    monkeypatch.setattr(
-        measured.STORE,
-        "public_analytics_snapshot",
-        lambda _name: snapshot,
-        raising=False,
-    )
+    monkeypatch.setattr(measured, "STORE", SimpleNamespace(public_analytics_snapshot=lambda _: snapshot))
 
     def fail_raw_scan(**_kwargs):
         raise AssertionError("raw benchmark scan should not run in production")
@@ -112,3 +94,43 @@ def test_measured_snapshot_uses_precomputed_data_without_raw_sample_scan(
     monkeypatch.setattr(measured, "public_benchmark_samples", fail_raw_scan)
 
     assert measured.measured_snapshot() is snapshot
+
+
+def test_evidence_expires_between_refreshes_and_caches_failures(monkeypatch) -> None:
+    from trusted_router.public_analytics_snapshots import current_public_analytics_snapshot
+
+    clock = 0
+    start = datetime(2026, 12, 12, tzinfo=UTC)
+    reads = []
+
+    def read(name):
+        reads.append(name)
+        if name == "leaderboard_evidence":
+            if clock >= measured._TTL_SECONDS:
+                raise TimeoutError
+            return {"models": [], "generated_at": (start - timedelta(minutes=9)).isoformat()}
+        return {"models": [], "generated_at": start.isoformat()}
+
+    monkeypatch.setattr(measured, "STORE", SimpleNamespace(public_analytics_snapshot=read))
+    monkeypatch.setattr(measured, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(measured._CACHE, "entry", None)
+    monkeypatch.setattr(measured._EVIDENCE_CACHE, "entry", None)
+    monkeypatch.setattr(
+        measured, "current_public_analytics_snapshot",
+        lambda name, reader: current_public_analytics_snapshot(
+            name, reader=reader, now=start + timedelta(seconds=clock),
+        ),
+    )
+
+    weekly, window = measured.performance_snapshot()
+    assert window == "7d"
+    clock = 61
+    daily, window = measured.performance_snapshot()
+    assert window == "24h" and daily is not weekly
+    assert reads == ["leaderboard_evidence", "leaderboard"]
+
+    clock = measured._TTL_SECONDS
+    assert measured.leaderboard_evidence_snapshot() is weekly
+    assert measured.performance_snapshot() == (daily, "24h")
+    assert measured.leaderboard_evidence_snapshot() is weekly
+    assert reads == ["leaderboard_evidence", "leaderboard", "leaderboard_evidence"]
