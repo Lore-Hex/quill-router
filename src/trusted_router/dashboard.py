@@ -6758,7 +6758,6 @@ def _llms_catalog_claim() -> str:
 def _llms_facts(settings: Settings) -> list[str]:
     """Dated, checkable facts. Every value comes from code or the live catalog."""
     domain = settings.trusted_domain
-    credit = settings.signup_trial_credit_microdollars / MICRODOLLARS_PER_DOLLAR
     return [
         f"## Facts as of {_sitemap_lastmod()}",
         (
@@ -6779,7 +6778,7 @@ def _llms_facts(settings: Settings) -> list[str]:
             "with a $0.01 per million token floor, and there is no subscription. "
             f"See [pricing](https://{domain}/pricing)."
         ),
-        f"- Starter credit: new accounts receive ${credit:.2f} of prepaid credit.",
+        "- Starter credit: eligible new accounts get free starter credit for Credits routes; signup is card-free.",
         (
             "- Where it runs: attested gateways on Google Cloud, AWS, and Azure, plus an "
             "EU regional base URL (`https://api-europe-west4.quillrouter.com/v1`). See "
