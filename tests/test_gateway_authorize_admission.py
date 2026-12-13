@@ -184,11 +184,61 @@ def test_spanner_bypass_backpressures_only_its_own_key_and_recovers(
 _ERROR_CONSTRUCTORS = frozenset({
     "api_error",
     "expected_api_error",
-    "HTTPException",
-    "ExpectedHTTPException",
     "error_body",
     "error_response",
 })
+_RAW_HTTP_EXCEPTIONS = frozenset({
+    "HTTPException",
+    "ExpectedHTTPException",
+})
+
+# In gateway.py, the two spend-window 429 refusals in _authorize_gateway_sync_impl
+# (near lines 2237 and 2309) pass ErrorType.KEY_WINDOW_LIMIT_EXCEEDED rather than
+# ErrorType.RATE_LIMITED. No function in gateway.py other than authorize_gateway
+# may construct an ErrorType.RATE_LIMITED error, and only _authorize_gateway_sync_impl
+# may construct a non-RATE_LIMITED 429 (specifically ErrorType.KEY_WINDOW_LIMIT_EXCEEDED).
+_ALLOWED_SPEND_WINDOW_429_FUNCTIONS = frozenset({"_authorize_gateway_sync_impl"})
+
+# Normalized AST dump (annotate_fields=True, include_attributes=False) of the
+# enclosing if-statement around authorize_gateway's per-key in-flight refusal.
+# Locations, comments and formatting do not change this fingerprint.
+_EXPECTED_IN_FLIGHT_REFUSAL_IF_AST = (
+    "If("
+    "test=UnaryOp(op=Not(), operand=Call("
+    "func=Attribute(value=Name(id='_AUTHORIZE_ADMISSION', ctx=Load()), attr='try_acquire', ctx=Load()), "
+    "args=[Name(id='subject', ctx=Load())], "
+    "keywords=[keyword(arg='limit', value=Name(id='limit', ctx=Load()))])), "
+    "body=["
+    "Expr(value=Call("
+    "func=Attribute(value=Name(id='logger', ctx=Load()), attr='warning', ctx=Load()), "
+    "args=[IfExp(test=Name(id='narrowed', ctx=Load()), "
+    "body=Constant(value='billing.authorize_reserve_backpressure'), "
+    "orelse=Constant(value='billing.authorize_admission_limited'))], "
+    "keywords=[keyword(arg='extra', value=Dict("
+    "keys=[Constant(value='request_id'), Constant(value='key_subject_fingerprint'), Constant(value='limit')], "
+    "values=["
+    "Call(func=Name(id='getattr', ctx=Load()), "
+    "args=[Attribute(value=Name(id='request', ctx=Load()), attr='state', ctx=Load()), "
+    "Constant(value='request_id'), Constant(value=None)], keywords=[]), "
+    "Subscript(value=Call(func=Attribute(value=Call("
+    "func=Attribute(value=Name(id='hashlib', ctx=Load()), attr='sha256', ctx=Load()), "
+    "args=[Call(func=Attribute(value=Name(id='subject', ctx=Load()), attr='encode', ctx=Load()), "
+    "args=[Constant(value='utf-8')], keywords=[])], keywords=[]), "
+    "attr='hexdigest', ctx=Load()), args=[], keywords=[]), "
+    "slice=Slice(upper=Constant(value=16)), ctx=Load()), "
+    "Name(id='limit', ctx=Load())]))])), "
+    "Raise(exc=Call("
+    "func=Name(id='api_error', ctx=Load()), "
+    "args=["
+    "Constant(value=429), "
+    "IfExp(test=Name(id='narrowed', ctx=Load()), "
+    "body=Constant(value='Too many concurrent reserves for this API key'), "
+    "orelse=Constant(value='Too many concurrent requests for this API key')), "
+    "Attribute(value=Name(id='ErrorType', ctx=Load()), attr='RATE_LIMITED', ctx=Load())], "
+    "keywords=[keyword(arg='headers', value=Dict("
+    "keys=[Constant(value='Retry-After')], values=[Constant(value='1')]))]))], "
+    "orelse=[])"
+)
 
 
 def _call_target_name(node: ast.Call) -> str | None:
@@ -199,20 +249,12 @@ def _call_target_name(node: ast.Call) -> str | None:
     return None
 
 
-def _is_rate_limited_expr(node: ast.AST) -> bool:
-    if isinstance(node, ast.Attribute) and node.attr == "RATE_LIMITED":
-        return True
-    if isinstance(node, ast.Name) and node.id == "RATE_LIMITED":
-        return True
-    return isinstance(node, ast.Constant) and node.value == "rate_limited"
-
-
-def _is_error_type_rate_limited(node: ast.AST) -> bool:
+def _is_error_type_attr(node: ast.AST | None, attr: str) -> bool:
     return (
         isinstance(node, ast.Attribute)
         and isinstance(node.value, ast.Name)
         and node.value.id == "ErrorType"
-        and node.attr == "RATE_LIMITED"
+        and node.attr == attr
     )
 
 
@@ -256,44 +298,71 @@ def _extract_gate_message_literals(node: ast.AST) -> set[str]:
     )
 
 
-def _reachable_module_helpers(
-    tree: ast.Module,
-    root_func: ast.FunctionDef | ast.AsyncFunctionDef,
-) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
-    """Return every top-level function in tree reachable via calls from root_func."""
-    module_funcs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {
-        node.name: node
-        for node in tree.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node is not root_func
-    }
-    reachable: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
-    queue: list[ast.FunctionDef | ast.AsyncFunctionDef] = [root_func]
-    while queue:
-        current = queue.pop()
-        for node in ast.walk(current):
-            if not isinstance(node, ast.Call):
-                continue
-            for sub in ast.walk(node):
-                if isinstance(sub, ast.Name) and sub.id in module_funcs and sub.id not in reachable:
-                    helper = module_funcs[sub.id]
-                    reachable[sub.id] = helper
-                    queue.append(helper)
-    return reachable
+def _find_in_flight_raises_in_own_body(
+    stmts: list[ast.stmt],
+    enclosing_if: ast.If | None = None,
+) -> list[tuple[ast.Raise, ast.Call, ast.AST, ast.If | None]]:
+    """Find every `raise api_error(..., ErrorType.RATE_LIMITED)` in a function's own body."""
+    found: list[tuple[ast.Raise, ast.Call, ast.AST, ast.If | None]] = []
+    for stmt in stmts:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(stmt, ast.Raise):
+            if isinstance(stmt.exc, ast.Call) and _call_target_name(stmt.exc) == "api_error":
+                type_arg = _call_arg(stmt.exc, 2, "type_")
+                if _is_error_type_attr(type_arg, "RATE_LIMITED"):
+                    assert type_arg is not None
+                    found.append((stmt, stmt.exc, type_arg, enclosing_if))
+            continue
+        if isinstance(stmt, ast.If):
+            found.extend(_find_in_flight_raises_in_own_body(stmt.body, stmt))
+            found.extend(_find_in_flight_raises_in_own_body(stmt.orelse, stmt))
+            continue
+        for child_body_attr in ("body", "orelse", "finalbody"):
+            child_stmts = getattr(stmt, child_body_attr, None)
+            if isinstance(child_stmts, list) and all(isinstance(s, ast.stmt) for s in child_stmts):
+                found.extend(_find_in_flight_raises_in_own_body(child_stmts, enclosing_if))
+        if isinstance(stmt, (ast.Try, ast.TryStar)):
+            for handler in stmt.handlers:
+                found.extend(_find_in_flight_raises_in_own_body(handler.body, enclosing_if))
+        elif isinstance(stmt, ast.Match):
+            for case in stmt.cases:
+                found.extend(_find_in_flight_raises_in_own_body(case.body, enclosing_if))
+    return found
 
 
-def _helper_raises_rate_limited(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    has_raise_or_error = any(
-        isinstance(node, ast.Raise)
-        or (isinstance(node, ast.Call) and _call_target_name(node) in _ERROR_CONSTRUCTORS)
-        for node in ast.walk(fn)
-    )
-    if not has_raise_or_error:
-        return False
-    return any(_is_rate_limited_expr(node) for node in ast.walk(fn))
+def _iter_scoped_nodes(
+    node: ast.AST,
+    scope: str = "<module>",
+) -> list[tuple[str, ast.AST]]:
+    """Return every AST node paired with its enclosing function (or '<module>') name."""
+    items: list[tuple[str, ast.AST]] = []
+
+    def visit(cur: ast.AST, cur_scope: str) -> None:
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            next_scope = cur.name if cur_scope == "<module>" else f"{cur_scope}.{cur.name}"
+            for child in ast.iter_child_nodes(cur):
+                visit(child, next_scope)
+            return
+        if isinstance(cur, ast.ClassDef):
+            next_scope = cur.name if cur_scope == "<module>" else f"{cur_scope}.{cur.name}"
+            for child in ast.iter_child_nodes(cur):
+                visit(child, next_scope)
+            return
+        items.append((cur_scope, cur))
+        for child in ast.iter_child_nodes(cur):
+            visit(child, cur_scope)
+
+    visit(node, scope)
+    return items
 
 
-def _authorize_gateway_in_flight_messages_from_source(source: str) -> set[str]:
-    """Pin the per-key in-flight refusal construction in authorize_gateway."""
+def _authorize_gateway_in_flight_messages_from_source(
+    source: str,
+    *,
+    expected_fingerprint: str | None = _EXPECTED_IN_FLIGHT_REFUSAL_IF_AST,
+) -> set[str]:
+    """Pin the per-key in-flight refusal block in authorize_gateway and guard the gateway module."""
     tree = ast.parse(source)
     func = next(
         (
@@ -305,78 +374,85 @@ def _authorize_gateway_in_flight_messages_from_source(source: str) -> set[str]:
     )
     assert func is not None, "authorize_gateway not found in gateway.py"
 
-    for helper_name, helper_fn in _reachable_module_helpers(tree, func).items():
-        if _helper_raises_rate_limited(helper_fn):
-            raise AssertionError(
-                f"authorize_gateway reaches module helper {helper_name!r} (line {helper_fn.lineno}) "
-                "which raises or constructs a RATE_LIMITED error"
-            )
+    in_flight_raises = _find_in_flight_raises_in_own_body(func.body)
+    if len(in_flight_raises) != 1:
+        lines = [r.lineno for r, _, _, _ in in_flight_raises]
+        raise AssertionError(
+            "Expected exactly one raise api_error(..., ErrorType.RATE_LIMITED) in authorize_gateway, "
+            f"found {len(in_flight_raises)} (lines {lines})"
+        )
 
-    direct_raises = {
-        node.exc
-        for node in ast.walk(func)
-        if isinstance(node, ast.Raise) and node.exc is not None
-    }
+    raise_node, refusal_call, refusal_type_arg, enclosing_if = in_flight_raises[0]
+    if enclosing_if is None:
+        raise AssertionError(
+            f"authorize_gateway RATE_LIMITED raise at line {raise_node.lineno} has no enclosing if statement"
+        )
 
-    rate_limited_calls: list[tuple[ast.Call, ast.AST]] = []
-    for node in ast.walk(func):
-        if not isinstance(node, ast.Call):
+    fingerprint = ast.dump(enclosing_if, annotate_fields=True, include_attributes=False)
+    if expected_fingerprint is not None and fingerprint != expected_fingerprint:
+        raise AssertionError(
+            "the in-flight gate's refusal changed; check every message it can now send against "
+            "inFlightMessages in fastpath/internal/edge/shadow_full.go, then update this fingerprint\n"
+            f"expected: {expected_fingerprint}\n"
+            f"got:      {fingerprint}"
+        )
+
+    code_arg = _call_arg(refusal_call, 0, "code")
+    if not (isinstance(code_arg, ast.Constant) and type(code_arg.value) is int and code_arg.value == 429):
+        raise AssertionError(
+            f"authorize_gateway RATE_LIMITED api_error status (code) at line {refusal_call.lineno} "
+            f"must be integer literal 429; got {ast.dump(code_arg) if code_arg is not None else None}"
+        )
+    msg_arg = _call_arg(refusal_call, 1, "message")
+    assert msg_arg is not None, f"authorize_gateway RATE_LIMITED api_error at line {refusal_call.lineno} has no message argument"
+    messages = _extract_gate_message_literals(msg_arg)
+
+    scoped_nodes = _iter_scoped_nodes(tree)
+    for scope, node in scoped_nodes:
+        if not isinstance(node, ast.Call) or node is refusal_call:
             continue
         target = _call_target_name(node)
-        if target not in {"api_error", "expected_api_error"}:
+        if target in _RAW_HTTP_EXCEPTIONS:
+            raise AssertionError(
+                f"Function {scope!r} (line {node.lineno}) constructs {target} directly instead of api_error"
+            )
+        if target not in _ERROR_CONSTRUCTORS:
             continue
         type_arg = _call_arg(node, 2, "type_")
-        assert type_arg is not None, f"{target} call in authorize_gateway at line {node.lineno} has no type_ argument"
-        if _is_rate_limited_expr(type_arg):
-            rate_limited_calls.append((node, type_arg))
-        elif not _is_known_non_rate_limited_error_type(type_arg):
+        if type_arg is None or not _is_known_non_rate_limited_error_type(type_arg):
             raise AssertionError(
-                f"Cannot statically verify error type of {target} call in authorize_gateway at line {node.lineno}: "
-                f"{ast.dump(type_arg)}"
+                f"Function {scope!r} (line {node.lineno}) constructs {target} with RATE_LIMITED or "
+                f"unverified error type: {ast.dump(type_arg) if type_arg is not None else None}"
+            )
+        other_code_arg = _call_arg(node, 0, "code")
+        if (
+            isinstance(other_code_arg, ast.Constant)
+            and type(other_code_arg.value) is int
+            and other_code_arg.value == 429
+            and not (
+                scope in _ALLOWED_SPEND_WINDOW_429_FUNCTIONS
+                and _is_error_type_attr(type_arg, "KEY_WINDOW_LIMIT_EXCEEDED")
+            )
+        ):
+            raise AssertionError(
+                f"Function {scope!r} (line {node.lineno}) constructs 429 {target} outside allowed "
+                f"spend-window refusals ({sorted(_ALLOWED_SPEND_WINDOW_429_FUNCTIONS)}): {ast.dump(type_arg)}"
             )
 
-    if len(rate_limited_calls) != 1:
-        lines = [call.lineno for call, _ in rate_limited_calls]
-        raise AssertionError(
-            "Expected exactly one ErrorType.RATE_LIMITED api_error call in authorize_gateway, "
-            f"found {len(rate_limited_calls)} (lines {lines})"
-        )
-
-    call, type_arg = rate_limited_calls[0]
-    if _call_target_name(call) != "api_error":
-        raise AssertionError(
-            f"Expected authorize_gateway RATE_LIMITED refusal at line {call.lineno} to use api_error, "
-            f"got {_call_target_name(call)!r}"
-        )
-    if not _is_error_type_rate_limited(type_arg):
-        raise AssertionError(
-            f"Expected authorize_gateway RATE_LIMITED api_error at line {call.lineno} to pass ErrorType.RATE_LIMITED; "
-            f"got {ast.dump(type_arg)}"
-        )
-    if call not in direct_raises:
-        raise AssertionError(
-            f"Expected authorize_gateway RATE_LIMITED api_error call at line {call.lineno} to be directly raised"
-        )
-
-    for node in ast.walk(func):
-        if node is type_arg:
+    for scope, node in scoped_nodes:
+        if node is refusal_type_arg:
             continue
-        if _is_rate_limited_expr(node):
+        if (
+            (isinstance(node, ast.Attribute) and node.attr == "RATE_LIMITED")
+            or (isinstance(node, ast.Name) and node.id == "RATE_LIMITED")
+            or (isinstance(node, ast.alias) and node.name == "RATE_LIMITED")
+        ):
             raise AssertionError(
-                f"Unexpected second RATE_LIMITED reference in authorize_gateway at line {getattr(node, 'lineno', '?')}: "
+                f"Unexpected RATE_LIMITED reference in {scope!r} (line {getattr(node, 'lineno', '?')}): "
                 f"{ast.dump(node)}"
             )
 
-    code_arg = _call_arg(call, 0, "code")
-    if not (isinstance(code_arg, ast.Constant) and type(code_arg.value) is int and code_arg.value == 429):
-        raise AssertionError(
-            f"authorize_gateway RATE_LIMITED api_error status (code) at line {call.lineno} must be integer literal 429; "
-            f"got {ast.dump(code_arg) if code_arg is not None else None}"
-        )
-
-    msg_arg = _call_arg(call, 1, "message")
-    assert msg_arg is not None, f"authorize_gateway RATE_LIMITED api_error at line {call.lineno} has no message argument"
-    return _extract_gate_message_literals(msg_arg)
+    return messages
 
 
 def _authorize_gateway_in_flight_messages(gateway_path: Path) -> set[str]:
@@ -423,47 +499,68 @@ def test_edge_full_shadow_reads_this_refusal_by_its_type_and_message(
     paging would-admit. The ingress limiter's 429 shares the type, so the
     messages must stay exact and distinct."""
     root = Path(__file__).resolve().parents[1]
+    monkeypatch.delenv("TR_GATEWAY_AUTHORIZE_MAX_IN_FLIGHT_PER_KEY", raising=False)
+    default_settings = Settings(environment="test")
+    default_limit = default_settings.gateway_authorize_max_in_flight_per_key
+    assert default_limit == Settings.model_fields["gateway_authorize_max_in_flight_per_key"].default
+    assert isinstance(default_limit, int) and default_limit > 2
 
-    # 1. Unnarrowed refusal at gateway_authorize_max_in_flight_per_key.
-    normal_subject = "lookup-admission-edge-pin"
-    started = threading.Event()
-    release = threading.Event()
+    def _saturate_refusal(subject: str, settings: Settings, limit: int) -> dict[str, Any]:
+        all_started = threading.Event()
+        release = threading.Event()
+        lock = threading.Lock()
+        calls = 0
 
-    def blocking_authorize(*_args: object) -> dict[str, object]:
-        started.set()
-        assert release.wait(timeout=5)
-        return {"data": {"authorization_id": "gwa-admitted"}}
+        def blocking_authorize(*_args: object) -> dict[str, object]:
+            nonlocal calls
+            with lock:
+                calls += 1
+                if calls == limit:
+                    all_started.set()
+            assert release.wait(timeout=5)
+            return {"data": {"authorization_id": "gwa-admitted"}}
 
-    monkeypatch.setattr(gateway, "_authorize_gateway_sync", blocking_authorize)
-    normal_settings = Settings(environment="test", gateway_authorize_max_in_flight_per_key=1)
+        monkeypatch.setattr(gateway, "_authorize_gateway_sync", blocking_authorize)
 
-    async def normal_refused() -> dict[str, object]:
-        first = asyncio.create_task(gateway.authorize_gateway(_request(), _body(normal_subject), normal_settings))
-        assert await asyncio.to_thread(started.wait, 5)
-        try:
-            with pytest.raises(HTTPException) as raised:
-                await gateway.authorize_gateway(_request(), _body(normal_subject), normal_settings)
-        finally:
-            release.set()
-            await first
-        assert raised.value.status_code == 429
-        detail = raised.value.detail
-        assert isinstance(detail, dict)
-        return detail
+        async def run() -> dict[str, Any]:
+            pending = [
+                asyncio.create_task(gateway.authorize_gateway(_request(), _body(subject), settings))
+                for _ in range(limit)
+            ]
+            try:
+                assert await asyncio.to_thread(all_started.wait, 5)
+                assert gateway._AUTHORIZE_ADMISSION.count(subject) == limit
+                with pytest.raises(HTTPException) as raised:
+                    await gateway.authorize_gateway(_request(), _body(subject), settings)
+            finally:
+                release.set()
+                await asyncio.gather(*pending)
+            assert gateway._AUTHORIZE_ADMISSION.count(subject) == 0
+            assert raised.value.status_code == 429
+            detail = raised.value.detail
+            assert isinstance(detail, dict)
+            err = detail["error"]
+            assert isinstance(err, dict)
+            return err
 
-    normal_error = asyncio.run(normal_refused())["error"]
-    assert isinstance(normal_error, dict)
+        return asyncio.run(run())
 
-    # 2. Narrowed refusal while reserve_under_pressure lowers the limit to 2.
+    # 1. Unnarrowed refusal at the real default gateway_authorize_max_in_flight_per_key.
+    default_error = _saturate_refusal("lookup-admission-edge-pin-default", default_settings, default_limit)
+
+    # 2. Unnarrowed refusal at a small configured limit.
+    small_settings = Settings(environment="test", gateway_authorize_max_in_flight_per_key=1)
+    small_error = _saturate_refusal("lookup-admission-edge-pin-small", small_settings, 1)
+
+    # 3. Narrowed refusal while reserve_under_pressure lowers the default limit to 2.
     narrowed_subject = "lookup-admission-edge-pin-narrowed"
     both_started = threading.Event()
     finish = threading.Event()
     lock = threading.Lock()
     calls = 0
-    narrowed_settings = Settings(environment="test").model_copy(update={
+    narrowed_settings = default_settings.model_copy(update={
         "storage_backend": "spanner-clickhouse",
         "gateway_authorize_reserve_backpressure": True,
-        "gateway_authorize_max_in_flight_per_key": 4,
     })
     monkeypatch.setattr(gate.WORKSPACE_GATE, "acquire", lambda *a, **kw: (
         None, gate.GatePass(gate.WAITERS_FULL, False, queued=8),
@@ -483,7 +580,7 @@ def test_edge_full_shadow_reads_this_refusal_by_its_type_and_message(
 
     monkeypatch.setattr(gateway, "_authorize_gateway_sync", narrowed_worker)
 
-    async def narrowed_refused() -> dict[str, object]:
+    async def narrowed_refused() -> dict[str, Any]:
         pending = [
             asyncio.create_task(gateway.authorize_gateway(_request(), _body(narrowed_subject), narrowed_settings))
             for _ in range(2)
@@ -500,54 +597,214 @@ def test_edge_full_shadow_reads_this_refusal_by_its_type_and_message(
         assert raised.value.status_code == 429
         detail = raised.value.detail
         assert isinstance(detail, dict)
-        return detail
+        err = detail["error"]
+        assert isinstance(err, dict)
+        return err
 
-    narrowed_error = asyncio.run(narrowed_refused())["error"]
-    assert isinstance(narrowed_error, dict)
+    narrowed_error = asyncio.run(narrowed_refused())
 
-    assert normal_error["type"] == narrowed_error["type"]
-    produced_messages = {normal_error["message"], narrowed_error["message"]}
-    assert len(produced_messages) == 2
+    refusals = [default_error, narrowed_error, small_error]
+    produced_types = {err["type"] for err in refusals}
+    produced_messages = {err["message"] for err in refusals}
+
+    go_refusal, go_messages = _go_in_flight_pin(root / "fastpath/internal/edge/shadow_full.go")
+    assert produced_types == {go_refusal}
+    assert produced_messages == go_messages
+    assert "Rate limit exceeded" not in go_messages
 
     gate_messages = _authorize_gateway_in_flight_messages(root / "src/trusted_router/routes/internal/gateway.py")
-    go_refusal, go_messages = _go_in_flight_pin(root / "fastpath/internal/edge/shadow_full.go")
-
-    assert go_refusal == normal_error["type"]
-    assert produced_messages == gate_messages
-    assert go_messages == gate_messages
-    assert "Rate limit exceeded" not in go_messages
+    assert gate_messages == go_messages
 
 
 def test_authorize_gateway_in_flight_source_pin_accepts_and_rejects_constructions() -> None:
-    """The AST pin accepts only a single direct ErrorType.RATE_LIMITED 429 api_error
-    whose message is a string literal or two-arm conditional of string literals,
-    ignores non-RATE_LIMITED 429s in downstream helpers, and rejects every other
-    construction loudly."""
-    assert _authorize_gateway_in_flight_messages_from_source(
-        """
-async def authorize_gateway():
-    if cond:
-        raise api_error(code=429, message="Only one message", type_=ErrorType.RATE_LIMITED)
-    return _authorize_gateway_sync()
+    """The AST pin fingerprints authorize_gateway's enclosing in-flight refusal
+    if-block (ignoring formatting and comments), checks its message literal set,
+    allows unrelated 'rate_limited' logging and spend-window 429s in
+    _authorize_gateway_sync_impl, and rejects any other RATE_LIMITED or
+    unverified error construction anywhere in the gateway module."""
+    root = Path(__file__).resolve().parents[1]
+    expected_messages = {
+        "Too many concurrent requests for this API key",
+        "Too many concurrent reserves for this API key",
+    }
 
-def _authorize_gateway_sync():
-    raise api_error(429, spend_window_limit_error_message(d), ErrorType.KEY_WINDOW_LIMIT_EXCEEDED)
-"""
-    ) == {"Only one message"}
+    # Check the real gateway.py directly (reformatting gateway.py must keep this passing).
+    assert _authorize_gateway_in_flight_messages(root / "src/trusted_router/routes/internal/gateway.py") == expected_messages
 
-    assert _authorize_gateway_in_flight_messages_from_source(
-        """
-async def authorize_gateway():
-    raise api_error(429, "A" if narrowed else "B", ErrorType.RATE_LIMITED)
-"""
-    ) == {"A", "B"}
+    refusal_block = """    if not _AUTHORIZE_ADMISSION.try_acquire(
+        subject,
+        limit=limit,
+    ):
+        logger.warning(
+            "billing.authorize_reserve_backpressure" if narrowed else "billing.authorize_admission_limited",
+            extra={
+                "request_id": getattr(request.state, "request_id", None),
+                "key_subject_fingerprint": hashlib.sha256(subject.encode("utf-8")).hexdigest()[:16],
+                "limit": limit,
+            },
+        )
+        raise api_error(
+            429,
+            "Too many concurrent reserves for this API key"
+            if narrowed else "Too many concurrent requests for this API key",
+            ErrorType.RATE_LIMITED,
+            headers={"Retry-After": "1"},
+        )"""
 
-    bad_sources = [
+    canonical_src = (
+        "async def authorize_gateway(request, body, settings):\n"
+        "    limit = settings.gateway_authorize_max_in_flight_per_key\n"
+        f"{refusal_block}\n"
+        "    return {}\n\n"
+        "def _authorize_gateway_sync_impl():\n"
+        "    if a:\n"
+        "        raise api_error(429, spend_window_limit_error_message(window_decision), ErrorType.KEY_WINDOW_LIMIT_EXCEEDED)\n"
+        "    raise api_error(429, spend_window_limit_error_message(exc.decision), ErrorType.KEY_WINDOW_LIMIT_EXCEEDED)\n\n"
+        "def _heartbeat_rejection(code, reason):\n"
+        '    return api_error(code, "Gateway heartbeat rejected", ErrorType.HEARTBEAT_REJECTED, extra={"reason": reason})\n\n'
+        "def _gateway_authorization_by_gateway_request_id_sync():\n"
+        '    raise api_error(409, "Multiple authorizations", "ambiguous_gateway_request_id")\n'
+    )
+    assert _authorize_gateway_in_flight_messages_from_source(canonical_src) == expected_messages
+
+    # Reformatting and adding comments inside the refusal block must pass.
+    reformatted_block = """    if not _AUTHORIZE_ADMISSION.try_acquire(subject, limit=limit):
+        # Comment inside the refusal block does not alter the AST fingerprint.
+        logger.warning(
+            "billing.authorize_reserve_backpressure"
+            if narrowed
+            else "billing.authorize_admission_limited",
+            extra={
+                "request_id": getattr(request.state, "request_id", None),
+                "key_subject_fingerprint": hashlib.sha256(subject.encode("utf-8")).hexdigest()[:16],
+                "limit": limit,
+            },
+        )
+        raise api_error(
+            429,
+            "Too many concurrent reserves for this API key" if narrowed else "Too many concurrent requests for this API key",
+            ErrorType.RATE_LIMITED,
+            headers={"Retry-After": "1"},  # Retry-After stays pinned
+        )"""
+    assert (
+        _authorize_gateway_in_flight_messages_from_source(canonical_src.replace(refusal_block, reformatted_block, 1))
+        == expected_messages
+    )
+
+    # Unrelated logging of "rate_limited" in authorize_gateway and downstream helpers must pass.
+    with_logging = canonical_src.replace(
+        "    limit = settings.gateway_authorize_max_in_flight_per_key\n",
+        '    logger.debug("rate_limited", extra={"tag": "rate_limited"})\n'
+        "    limit = settings.gateway_authorize_max_in_flight_per_key\n",
+        1,
+    ) + (
+        "\n\ndef _unrelated_helper() -> None:\n"
+        '    logger.info("rate_limited")\n'
+        '    raise api_error(400, "rate_limited", ErrorType.BAD_REQUEST)\n'
+    )
+    assert _authorize_gateway_in_flight_messages_from_source(with_logging) == expected_messages
+
+    # Changing spend-window 429 messages in _authorize_gateway_sync_impl must pass.
+    window_msg_changed = canonical_src.replace(
+        "spend_window_limit_error_message(window_decision)",
+        '"Custom typed spend window limit"',
+        1,
+    ).replace(
+        "spend_window_limit_error_message(exc.decision)",
+        '"Custom legacy spend window limit"',
+        1,
+    )
+    assert _authorize_gateway_in_flight_messages_from_source(window_msg_changed) == expected_messages
+
+    fingerprint_msg = (
+        "the in-flight gate's refusal changed; check every message it can now send against "
+        "inFlightMessages in fastpath/internal/edge/shadow_full.go, then update this fingerprint"
+    )
+
+    extra_variant = canonical_src.replace(
+        '            headers={"Retry-After": "1"},\n        )',
+        '            headers={"Retry-After": "1"},\n'
+        '            extra={"message": "Additional in-flight refusal"} if limit > 2 else None,\n        )',
+        1,
+    )
+    assert extra_variant != canonical_src
+
+    alias_helper_variant = (
+        canonical_src
+        + "\n\nRL = ErrorType.RATE_LIMITED\n\n"
+        + "def _reject_via_alias() -> None:\n"
+        + '    raise api_error(429, "Hidden", RL)\n'
+    ).replace(
+        "    limit = settings.gateway_authorize_max_in_flight_per_key\n",
+        "    _reject_via_alias()\n    limit = settings.gateway_authorize_max_in_flight_per_key\n",
+        1,
+    )
+
+    local_bound_helper_variant = (
+        canonical_src
+        + "\n\ndef _reject_via_local_binding() -> None:\n"
+        + '    raise api_error(429, "Hidden", ErrorType.RATE_LIMITED)\n'
+    ).replace(
+        "    limit = settings.gateway_authorize_max_in_flight_per_key\n",
+        "    reject_fn = _reject_via_local_binding\n"
+        "    reject_fn()\n"
+        "    limit = settings.gateway_authorize_max_in_flight_per_key\n",
+        1,
+    )
+
+    nested_helper_variant = canonical_src.replace(
+        "    limit = settings.gateway_authorize_max_in_flight_per_key\n",
+        "    def _nested_reject() -> None:\n"
+        '        raise api_error(429, "Hidden", ErrorType.RATE_LIMITED)\n'
+        "    fn = _nested_reject\n"
+        "    fn()\n"
+        "    limit = settings.gateway_authorize_max_in_flight_per_key\n",
+        1,
+    )
+
+    second_raise_variant = canonical_src.replace(
+        "    limit = settings.gateway_authorize_max_in_flight_per_key\n",
+        '    if False:\n        raise api_error(429, "Extra", ErrorType.RATE_LIMITED)\n'
+        "    limit = settings.gateway_authorize_max_in_flight_per_key\n",
+        1,
+    )
+
+    extra_429_helper_variant = (
+        canonical_src
+        + "\n\ndef _extra_429_helper() -> None:\n"
+        + '    raise api_error(429, "Window", ErrorType.KEY_WINDOW_LIMIT_EXCEEDED)\n'
+    )
+
+    indirect_alias_variant = (
+        canonical_src
+        + "\n\nRL = ErrorType.RATE_LIMITED\n\n"
+        + "def _indirect_alias_helper() -> None:\n"
+        + "    maker = api_error\n"
+        + '    raise maker(429, "Hidden", RL)\n'
+    )
+
+    bad_variants = [
+        ("extra message override", extra_variant, re.escape(fingerprint_msg)),
+        ("module-level alias helper", alias_helper_variant, "_reject_via_alias"),
+        ("local-bound helper", local_bound_helper_variant, "_reject_via_local_binding"),
+        ("nested helper", nested_helper_variant, r"authorize_gateway\._nested_reject"),
+        ("second RATE_LIMITED raise in authorize_gateway", second_raise_variant, "Expected exactly one raise api_error"),
+        ("429 helper outside spend-window allowlist", extra_429_helper_variant, "_extra_429_helper"),
+        ("indirect module-level alias", indirect_alias_variant, "Unexpected RATE_LIMITED reference"),
+    ]
+    for label, src, pattern in bad_variants:
+        with pytest.raises(AssertionError, match=pattern):
+            _authorize_gateway_in_flight_messages_from_source(src)
+        assert label
+
+    # Even if a caller bypasses the fingerprint, the message literal-set check rejects non-literal/3-arm messages.
+    for label, src, pattern in [
         (
             "nested conditional",
             """
 async def authorize_gateway():
-    raise api_error(429, "A" if narrowed else ("B" if other else "C"), ErrorType.RATE_LIMITED)
+    if cond:
+        raise api_error(429, "A" if narrowed else ("B" if other else "C"), ErrorType.RATE_LIMITED)
 """,
             "two string literal arms",
         ),
@@ -555,8 +812,9 @@ async def authorize_gateway():
             "status via variable",
             """
 async def authorize_gateway():
-    status = 429
-    raise api_error(status, "A" if narrowed else "B", ErrorType.RATE_LIMITED)
+    if cond:
+        status = 429
+        raise api_error(status, "A" if narrowed else "B", ErrorType.RATE_LIMITED)
 """,
             "integer literal 429",
         ),
@@ -564,60 +822,22 @@ async def authorize_gateway():
             "message via += variable",
             """
 async def authorize_gateway():
-    msg = "A" if narrowed else "B"
-    msg += "!"
-    raise api_error(429, msg, ErrorType.RATE_LIMITED)
+    if cond:
+        msg = "A" if narrowed else "B"
+        msg += "!"
+        raise api_error(429, msg, ErrorType.RATE_LIMITED)
 """,
             "string literal or a conditional expression",
         ),
         (
-            "second RATE_LIMITED api_error",
+            "no enclosing if statement",
             """
 async def authorize_gateway():
-    if a:
-        raise api_error(429, "A", ErrorType.RATE_LIMITED)
-    raise api_error(code=429, message="B", type_=ErrorType.RATE_LIMITED)
+    raise api_error(429, "A", ErrorType.RATE_LIMITED)
 """,
-            "Expected exactly one ErrorType.RATE_LIMITED api_error call",
+            "has no enclosing if statement",
         ),
-        (
-            "changed error type",
-            """
-async def authorize_gateway():
-    raise api_error(429, "A" if narrowed else "B", ErrorType.FORBIDDEN)
-""",
-            "Expected exactly one ErrorType.RATE_LIMITED api_error call",
-        ),
-        (
-            "helper raising RATE_LIMITED",
-            """
-def _reject_in_flight():
-    raise api_error(429, "Hidden", ErrorType.RATE_LIMITED)
-
-async def authorize_gateway():
-    if other:
-        _reject_in_flight()
-    raise api_error(429, "A" if narrowed else "B", ErrorType.RATE_LIMITED)
-""",
-            "reaches module helper '_reject_in_flight'",
-        ),
-        (
-            "transitive helper raising RATE_LIMITED",
-            """
-def _leaf_reject():
-    raise api_error(code=429, message="Hidden", type_=ErrorType.RATE_LIMITED)
-
-def _mid():
-    _leaf_reject()
-
-async def authorize_gateway():
-    _mid()
-    raise api_error(429, "A" if narrowed else "B", ErrorType.RATE_LIMITED)
-""",
-            "reaches module helper '_leaf_reject'",
-        ),
-    ]
-    for label, src, pattern in bad_sources:
+    ]:
         with pytest.raises(AssertionError, match=pattern):
-            _authorize_gateway_in_flight_messages_from_source(src)
+            _authorize_gateway_in_flight_messages_from_source(src, expected_fingerprint=None)
         assert label

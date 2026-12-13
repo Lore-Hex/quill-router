@@ -285,8 +285,12 @@ The flow, per request, in this order:
     default in `scripts/deploy/_lib.sh`, whose first default of 12 is set
     before its later fallback of 20 and wins), each with its own count,
     so Python alone already serves up to 12 x its instances of one key at
-    once (or 2 x while narrowed under reserve pressure), and which request
-    it refuses depends on the instance the load balancer picks. The edge's
+    once, and which request it refuses depends on the instance the load
+    balancer picks. Narrowing under reserve pressure does not cap already
+    admitted work at 2 x its instances: `KeyedConcurrencyAdmission.try_acquire`
+    (`services/keyed_admission.py`) checks new acquisitions only, so
+    narrowing stops new admissions of the key once two of its authorizes are
+    in flight in that process, while those already admitted run on. The edge's
     count is the same per edge process (`inflight.go`, held from the
     pipeline's admit to the answer or the pass), against the policy limit
     without narrowing, so a deciding edge adds at most 12 per edge node to
