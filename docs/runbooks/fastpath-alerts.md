@@ -140,7 +140,7 @@ What to check:
    state and `reservation_id`. When `reservation_id` is set, read that row of
    `tr_reservation` by its primary key for its `expires_at`: the row becomes
    eligible for reaping only after it. (A leased reservation holds no credit
-   or key amount itself; the lease holds it.)
+   or key amount itself.)
 2. Check whether that authorization's settle or reap is stuck: inspect the
    control plane's settle and reap logs for the authorization id (including any
    `leased_reap_overdue` or `settled_without_intent` lines, whose kinds are in
