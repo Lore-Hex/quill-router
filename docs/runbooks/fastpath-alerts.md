@@ -426,8 +426,8 @@ remain when it fires, a violation already underway can complete its
 five-minute duration during a gap (so a single violating sample followed by
 missing data can still trip the page), and an open incident stays open
 through a gap until a nonviolating sample arrives or `auto_close` expires
-(seven days here). Check the subscription's current
-`oldest_unacked_message_age` to see how much of the 31-day window actually
+(seven days here). Check the current `oldest_unacked_message_age` of the
+subscription the incident names to see how much of the 31-day window actually
 remains. The settle log's subscriptions (`auditor` and
 `settle-log-archive`) are not in this policy or the one-hour policy; they
 stay on seven-day retention and are covered by **TR Fast path: auditor
@@ -441,10 +441,13 @@ for business hours. If `records-archive` is stuck with state `ACTIVE` and
 quotas clear, open a support case for Pub/Sub's Cloud Storage writer as
 well.
 
-What is at stake at 31 days (the current `oldest_unacked_message_age` bounds
-remaining retention only for the oldest message still in the subscription and
-cannot show that no older message already expired; see the one-hour section
-above for what the codebase can and cannot check):
+What is at stake at 31 days depends on the subscription and message kind (the
+current `oldest_unacked_message_age` bounds remaining retention only for the
+oldest message still in the subscription and cannot show that no older message
+already expired; the codebase has no retention-drop or archive-completeness
+check, and for `stager`, `pending_work_overdue` and pending packs show only
+active packs waiting on a missing `settle` or `reap` winner's staged body; see
+the one-hour section above for those checks and Cloud Monitoring queries):
 
 - **`stager` drops a message at 31 days:**
   - `outcome` messages and full records (`record`) for retired or missing
