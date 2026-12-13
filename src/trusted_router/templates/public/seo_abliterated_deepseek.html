@@ -1,33 +1,29 @@
 {% extends "public/_base.html" %}
 {% block head_extra %}<link rel="stylesheet" href="/static/quickstart.css?v={{ static_version|default('local') }}">{% endblock %}
+{% set show_provider_names = true %}
+{% block catalog_evidence_slot %}{% endblock %}
 {% block body %}
 <section class="marketing-split" aria-label="Abliterated DeepSeek API">
   <div class="marketing-copy">
-    <span class="eyebrow">Uncensored DeepSeek API · Cyberdefense workflows</span>
-    <h2>Abliterated DeepSeek for cyberdefense and security research.</h2>
-    <p>Use <strong>abliterated DeepSeek</strong>, also listed as <strong>uncensored DeepSeek</strong>, for security analysis, SOC investigations and incident-response drafting. Start with <strong>DeepSeek V4.1 Flash Uncensored by dealignai</strong>. Use it through TrustedRouter with one API key and Credits, alongside the rest of your model stack.</p>
-    <p>This is a dedicated modified checkpoint, not a prompt layered onto stock DeepSeek. The publisher describes a weight-level change to refusal behavior. It deserves its own evaluation: fewer refusals are not a guarantee of accuracy, quality or suitability for a task.</p>
-    <p><a class="btn primary" href="/models/dealignai/deepseek-v4.1-flash-1017-uncensored">Try uncensored DeepSeek — see live pricing</a> <a class="btn" href="#maple-api">Copy the API request</a></p>
-    <p>Looking for the catalog ID <code>deepseek/deepseek-v4-1-flash-uncensored</code>? <a href="/models/deepseek/deepseek-v4-1-flash-uncensored#first-request">Copy its first API request</a>.</p>
-    <p>For the dated <strong>DeepSeek V4.1 Flash 1017 Uncensored API</strong> catalog listing, use <a href="/models/deepseek/deepseek-v4-1-flash-1017-uncensored#first-request"><code>deepseek/deepseek-v4-1-flash-1017-uncensored</code></a>. For the Maple example below, use <code>dealignai/deepseek-v4.1-flash-1017-uncensored</code>. Select the listing whose provider and privacy settings match your application.</p>
+    <h2>Which uncensored DeepSeek model should I use?</h2>
+    <p>For a new project, start with the <a href="/models/deepseek/deepseek-v4-1-flash-uncensored#first-request">undated V4.1 Flash Uncensored listing</a>. If you are reproducing a run that used <strong>1017</strong>, match the full <a href="/models/deepseek/deepseek-v4-1-flash-1017-uncensored#first-request">dated model ID</a> in your request logs. The publisher prefix matters too.</p>
+    <p>For confidential inference through Maple, choose <a href="/models/dealignai/deepseek-v4.1-flash-1017-uncensored">dealignai’s modified checkpoint</a>. The example below requires a Verified route and disables provider fallback.</p>
+    <p><a class="btn primary" href="#seo-evidence-heading">Compare providers and prices</a> <a class="btn" href="#maple-api">Copy the Maple request</a></p>
   </div>
   <div class="panel">
-    <div class="panel-head"><h2>Why this route stands out</h2></div>
+    <div class="panel-head"><h2>How to compare the versions</h2></div>
     <div class="panel-body">
-      <ul>
-        <li><strong>Separate model identity:</strong> choose the modified checkpoint explicitly rather than silently swapping stock DeepSeek.</li>
-        <li><strong>Familiar integration:</strong> text Chat Completions with streaming or a complete JSON response.</li>
-        <li><strong>Explicit privacy controls:</strong> require Maple's dedicated Verified route and disable alternate-provider fallback.</li>
-        <li><strong>Observable costs:</strong> inspect current prices on the model page and token usage in API responses.</li>
-      </ul>
+      <p>Try the same task on each model. For example, give each one a support conversation and ask for the customer’s issue, requested outcome and unresolved questions. Check each claim against the conversation.</p>
+      <p>Record the full model ID, provider, input and output tokens, and cost per usable answer. For sensitive work, check the selected provider’s privacy policy before sending data.</p>
     </div>
   </div>
 </section>
+{% include "public/_catalog_evidence.html" %}
 <section class="panel" aria-label="Checkpoint provenance">
   <div class="panel-head"><h2>Abliterated DeepSeek, with the provenance intact</h2></div>
   <div class="panel-body">
     <p>Based on <a href="https://huggingface.co/dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-FP8" rel="nofollow noopener">dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-FP8</a>. The publisher also lists an <a href="https://huggingface.co/dealignai/DeepSeek-V4.1-Flash-1017-ABLITERATED-FP8" rel="nofollow noopener">ABLITERATED alias</a>. Base-model credit belongs to DeepSeek-AI; the modified release is by dealignai, with compute credited to jordanschenck. This is not an official DeepSeek API release.</p>
-    <p>The checkpoint's model card and a hosted API's supported features are different things. Use the route contract below for your integration, and the <a href="/models/dealignai/deepseek-v4.1-flash-1017-uncensored">live model page</a> for availability, context, prices and provider measurements.</p>
+    <p>Fewer refusals are not a guarantee of accuracy. The checkpoint's model card and a hosted API's supported features are different things. Use the route contract below for your integration, and the <a href="/models/dealignai/deepseek-v4.1-flash-1017-uncensored">live model page</a> for availability, context, prices and provider measurements.</p>
   </div>
 </section>
 <section class="panel" aria-label="Abliterated and uncensored DeepSeek explained">

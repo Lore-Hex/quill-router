@@ -4,7 +4,7 @@ const { expect, test } = require("@playwright/test");
 // call to action in the hero. It must be the first thing a phone shows below
 // the header, and it must open the shared dialog in sign-up mode.
 const PAGES = [
-  { family: "model section", path: "/models/moonshotai/kimi-k3/pricing", label: null, pitch: /^Try Kimi K3 on us\. One key/ },
+  { family: "model section", path: "/models/moonshotai/kimi-k3/pricing", label: null, pitch: /^.+ has the lowest base cost for 1,000 uncached input and 1,000 output tokens at \$[\d.]+\. Rates are \$[\d.]+\/1M in and \$[\d.]+\/1M out\.$/ },
   { family: "provider", path: "/providers/tinfoil", hero: ".pd-hero", lead: ".pd-lead", label: null, pitch: /^Try Tinfoil on us\. One key/ },
 ];
 
