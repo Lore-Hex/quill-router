@@ -357,7 +357,7 @@ def _announce_pause(settings: Settings, service: AuctionService, offer_id: str) 
 def _log_announce_sweep_error(exc: Exception) -> None:
     import psycopg
 
-    if isinstance(exc, psycopg.OperationalError):
+    if isinstance(exc, psycopg.errors.AdminShutdown):
         logger.warning(
             "auction.announce_sweep_retry error_type=%s",
             type(exc).__name__,

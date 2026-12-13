@@ -3253,7 +3253,7 @@ debited until someone returns them by hand.
   nothing more is owed), `auction_overload.announce_claim_lost` (another
   process took the delivery over) and `auction.announce_sweep_retry` (the
   server dropped the connection, for example during the database's weekly
-  maintenance, and the next sweep retries within a minute).
+  maintenance, and a later sweep retries automatically).
 - **The oldest unapplied ledger instruction.** Nothing reports its age yet.
   Until something does: `"reached_end":false` minute after minute means the
   drain is not getting through the queue inside its budget.
