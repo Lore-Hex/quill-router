@@ -62,6 +62,7 @@ from trusted_router.authorize_candidates import (
     CandidateRequest,
     NamedChainRefusal,
     finish_candidates,
+    openai_priority_applies,
     plan_route,
     require_rerank_route,
     resolve_candidates,
@@ -4671,6 +4672,26 @@ def _settle_gateway_authorization(
     service_tier = (
         None if user_model_pair is not None else _actual_service_tier_or_error(body.service_tier)
     )
+    if (
+        success
+        and service_tier == "priority"
+        and selected_endpoint.provider == "openai"
+        and selected_endpoint.id not in _authorized_endpoint_ids(authorization)
+    ):
+        # The authorized endpoint is missing from this catalog, so the model default was chosen.
+        # Priority on an unlisted route can exceed the hold; retry on a revision that lists it.
+        from trusted_router.services.async_settle_handler import unavailable
+
+        logger.warning(
+            "billing.settle_endpoint_not_in_this_catalog authorization_id=%s "
+            "endpoint_id=%s kind=%s",
+            _log_value(authorization.id),
+            _log_value(
+                _authorized_endpoint_missing_here(authorization, body) or selected_endpoint.id
+            ),
+            "settle",
+        )
+        raise unavailable(SETTLE_ENDPOINT_NOT_IN_THIS_CATALOG)
     # Owner endpoints speak the OpenAI chat dialect, whose prompt_tokens
     # already INCLUDES any cached subset — the "trustedrouter" branch of
     # normalized_prompt_accounting (also what the outbox repair path uses).
@@ -4732,6 +4753,10 @@ def _settle_gateway_authorization(
             capture_prices(authorization, selected_endpoint, billing_snapshot, model_catalog.MODEL_ENDPOINTS)
         except Exception:  # noqa: S110 - diagnostic failure cannot affect billing
             pass
+    priced_by_snapshot = billing_snapshot is not None and not (
+        selected_endpoint.id in _authorized_endpoint_ids(authorization)
+        and openai_priority_applies(selected_endpoint, service_tier, at=authorization.created_at)
+    )
     actual_cost = (
         video_cost if video_cost is not None else custom_model_cost_microdollars(
             input_tokens=total_input,
@@ -4756,7 +4781,7 @@ def _settle_gateway_authorization(
             cache_creation_1h_tokens=cache_creation_1h,
             price_tier_input_tokens=price_tier_input_tokens,
         )
-        if billing_snapshot is not None
+        if priced_by_snapshot and billing_snapshot is not None
         else _endpoint_cost_microdollars(
             selected_endpoint,
             uncached_input,
@@ -6614,6 +6639,13 @@ def _get_byok_provider(
         if config is not None:
             return config
     return None
+
+
+def _authorized_endpoint_ids(authorization: Any) -> set[str]:
+    authorized_endpoint_ids: set[str] = set(authorization.candidate_endpoint_ids or ())
+    if authorization.endpoint_id:
+        authorized_endpoint_ids.add(authorization.endpoint_id)
+    return authorized_endpoint_ids
 
 
 def _select_authorized_endpoint(
