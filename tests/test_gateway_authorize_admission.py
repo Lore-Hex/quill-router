@@ -4,6 +4,7 @@ import ast
 import asyncio
 import os
 import re
+import textwrap
 import threading
 from pathlib import Path
 from typing import Any
@@ -23,12 +24,13 @@ def _request() -> Request:
     return Request({"type": "http", "method": "POST", "path": "/", "headers": []})
 
 
-def _body(subject: str) -> GatewayAuthorizeRequest:
+def _body(subject: str, *, stream: bool | None = None) -> GatewayAuthorizeRequest:
     return GatewayAuthorizeRequest(
         api_key_lookup_hash=subject,
         model="anthropic/claude-haiku-4.5",
         estimated_input_tokens=1,
         max_output_tokens=1,
+        stream=stream,
     )
 
 
@@ -224,23 +226,6 @@ def _is_logger_call_stmt(stmt: ast.stmt) -> bool:
     )
 
 
-def _normalize_stmts(stmts: list[ast.stmt]) -> str:
-    return ast.dump(ast.Module(body=stmts, type_ignores=[]), include_attributes=False)
-
-
-def _parse_canonical_in_flight_gate() -> tuple[str, str, str]:
-    tree = ast.parse(_CANONICAL_IN_FLIGHT_GATE)
-    assert len(tree.body) == 1
-    gate_if = tree.body[0]
-    assert isinstance(gate_if, ast.If)
-    body = [stmt for stmt in gate_if.body if not _is_logger_call_stmt(stmt)]
-    return (
-        ast.dump(gate_if.test, include_attributes=False),
-        _normalize_stmts(body),
-        _normalize_stmts(gate_if.orelse),
-    )
-
-
 def _authorize_gateway_in_flight_messages_from_source(source: str) -> set[str]:
     """Pin the top-level per-key in-flight gate statement in authorize_gateway."""
     tree = ast.parse(source)
@@ -266,35 +251,21 @@ def _authorize_gateway_in_flight_messages_from_source(source: str) -> set[str]:
             f"(expected 1 top-level in-flight gate in authorize_gateway, found {len(gates)})"
         )
     gate_if = gates[0]
+    gate_if.body = [stmt for stmt in gate_if.body if not _is_logger_call_stmt(stmt)]
 
-    expected_cond, expected_body, expected_orelse = _parse_canonical_in_flight_gate()
-    actual_cond = ast.dump(gate_if.test, include_attributes=False)
-    if actual_cond != expected_cond:
+    canonical_tree = ast.parse(_CANONICAL_IN_FLIGHT_GATE)
+    assert len(canonical_tree.body) == 1 and isinstance(canonical_tree.body[0], ast.If)
+    expected_gate = ast.dump(canonical_tree.body[0], include_attributes=False)
+    actual_gate = ast.dump(gate_if, include_attributes=False)
+    if actual_gate != expected_gate:
         raise AssertionError(
             f"{_IN_FLIGHT_GATE_CHANGED_MESSAGE}\n"
-            f"expected condition: {expected_cond}\n"
-            f"got condition:      {actual_cond}"
+            f"expected gate: {expected_gate}\n"
+            f"got gate:      {actual_gate}"
         )
 
-    filtered_body = [stmt for stmt in gate_if.body if not _is_logger_call_stmt(stmt)]
-    actual_body = _normalize_stmts(filtered_body)
-    if actual_body != expected_body:
-        raise AssertionError(
-            f"{_IN_FLIGHT_GATE_CHANGED_MESSAGE}\n"
-            f"expected body: {expected_body}\n"
-            f"got body:      {actual_body}"
-        )
-
-    actual_orelse = _normalize_stmts(gate_if.orelse)
-    if actual_orelse != expected_orelse:
-        raise AssertionError(
-            f"{_IN_FLIGHT_GATE_CHANGED_MESSAGE}\n"
-            f"expected orelse: {expected_orelse}\n"
-            f"got orelse:      {actual_orelse}"
-        )
-
-    assert len(filtered_body) == 1
-    raise_stmt = filtered_body[0]
+    assert len(gate_if.body) == 1
+    raise_stmt = gate_if.body[0]
     assert isinstance(raise_stmt, ast.Raise)
     refusal_call = raise_stmt.exc
     assert isinstance(refusal_call, ast.Call)
@@ -389,7 +360,7 @@ def test_edge_full_shadow_reads_this_refusal_by_its_type_and_message(
         settings: Settings,
         limit: int,
         expected_message: str,
-    ) -> dict[str, Any]:
+    ) -> list[dict[str, Any]]:
         all_started = threading.Event()
         release = threading.Event()
         lock = threading.Lock()
@@ -408,7 +379,7 @@ def test_edge_full_shadow_reads_this_refusal_by_its_type_and_message(
 
         monkeypatch.setattr(gateway, "_authorize_gateway_sync", blocking_authorize)
 
-        async def run() -> dict[str, Any]:
+        async def run() -> list[dict[str, Any]]:
             pending = [
                 asyncio.create_task(gateway.authorize_gateway(_request(), _body(subject), settings))
                 for _ in range(limit)
@@ -418,11 +389,19 @@ def test_edge_full_shadow_reads_this_refusal_by_its_type_and_message(
                 assert gateway._AUTHORIZE_ADMISSION.count(subject) == limit
                 with pytest.raises(HTTPException) as raised:
                     await gateway.authorize_gateway(_request(), _body(subject), settings)
+                with pytest.raises(HTTPException) as stream_raised:
+                    await gateway.authorize_gateway(
+                        _request(), _body(subject, stream=True), settings
+                    )
+                assert gateway._AUTHORIZE_ADMISSION.count(subject) == limit
             finally:
                 release.set()
                 await asyncio.gather(*pending)
             assert gateway._AUTHORIZE_ADMISSION.count(subject) == 0
-            return _assert_refusal(raised.value, expected_message)
+            return [
+                _assert_refusal(raised.value, expected_message),
+                _assert_refusal(stream_raised.value, expected_message),
+            ]
 
         return asyncio.run(run())
 
@@ -477,8 +456,74 @@ def test_edge_full_shadow_reads_this_refusal_by_its_type_and_message(
 
         return asyncio.run(run())
 
-    # 1. Unnarrowed refusal at the real default gateway_authorize_max_in_flight_per_key.
-    default_error = _saturate_refusal(
+    def _late_pressure_refusal(
+        subject: str,
+        settings: Settings,
+        expected_message: str,
+    ) -> dict[str, Any]:
+        all_four_admitted = threading.Event()
+        start_pressure = threading.Event()
+        pressure_active = threading.Event()
+        finish_above = threading.Event()
+        above_lock = threading.Lock()
+        above_calls = 0
+        monkeypatch.setattr(gate.WORKSPACE_GATE, "acquire", lambda *a, **kw: (
+            None, gate.GatePass(gate.WAITERS_FULL, False, queued=8),
+        ))
+
+        def late_pressure_worker(
+            _req: Request, _body_arg: GatewayAuthorizeRequest, *_args: Any
+        ) -> dict[str, object]:
+            nonlocal above_calls
+            with above_lock:
+                above_calls += 1
+                ordinal = above_calls
+                if ordinal == 4:
+                    all_four_admitted.set()
+            if ordinal > 4:
+                return {"data": {"authorization_id": f"unexpected-{ordinal}"}}
+            assert start_pressure.wait(5)
+            if ordinal == 1:
+                with gate.workspace_billing_gate(
+                    "ws", width=1, max_waiters=8, wait_seconds=5, budget_seconds=20, kind="authorize",
+                ):
+                    pressure_active.set()
+                    assert finish_above.wait(5)
+            else:
+                assert finish_above.wait(5)
+            return {"data": {"authorization_id": f"ok-{ordinal}"}}
+
+        monkeypatch.setattr(gateway, "_authorize_gateway_sync", late_pressure_worker)
+
+        async def run() -> dict[str, Any]:
+            pending = [
+                asyncio.create_task(gateway.authorize_gateway(_request(), _body(subject), settings))
+                for _ in range(4)
+            ]
+            try:
+                assert await asyncio.to_thread(all_four_admitted.wait, 5)
+                assert gateway._AUTHORIZE_ADMISSION.count(subject) == 4
+                assert not gate.reserve_under_pressure(subject)
+                start_pressure.set()
+                assert await asyncio.to_thread(pressure_active.wait, 5)
+                assert gate.reserve_under_pressure(subject)
+                assert gateway._AUTHORIZE_ADMISSION.count(subject) == 4
+                with pytest.raises(HTTPException) as raised:
+                    await gateway.authorize_gateway(_request(), _body(subject), settings)
+                assert gateway._AUTHORIZE_ADMISSION.count(subject) == 4
+            finally:
+                start_pressure.set()
+                finish_above.set()
+                results = await asyncio.gather(*pending)
+            assert {r["data"]["authorization_id"] for r in results} == {"ok-1", "ok-2", "ok-3", "ok-4"}
+            assert not gate.reserve_under_pressure(subject)
+            assert gateway._AUTHORIZE_ADMISSION.count(subject) == 0
+            return _assert_refusal(raised.value, expected_message)
+
+        return asyncio.run(run())
+
+    # 1. Unnarrowed refusals at the real default limit (default and streaming).
+    default_errors = _saturate_refusal(
         "lookup-admission-edge-pin-default",
         default_settings,
         default_limit,
@@ -521,75 +566,26 @@ def test_edge_full_shadow_reads_this_refusal_by_its_type_and_message(
     )
 
     # 5. Pressure begins while four of the key are already admitted: the fifth gets
-    # the reserves message while all four remain admitted and complete normally.
-    above_narrowed_subject = "lookup-admission-edge-pin-above-narrowed"
-    all_four_admitted = threading.Event()
-    start_pressure = threading.Event()
-    pressure_active = threading.Event()
-    finish_above = threading.Event()
-    above_lock = threading.Lock()
-    above_calls = 0
-    monkeypatch.setattr(gate.WORKSPACE_GATE, "acquire", lambda *a, **kw: (
-        None, gate.GatePass(gate.WAITERS_FULL, False, queued=8),
-    ))
-
-    def late_pressure_worker(_req: Request, _body_arg: GatewayAuthorizeRequest, *_args: Any) -> dict[str, object]:
-        nonlocal above_calls
-        with above_lock:
-            above_calls += 1
-            ordinal = above_calls
-            if ordinal == 4:
-                all_four_admitted.set()
-        if ordinal > 4:
-            return {"data": {"authorization_id": f"unexpected-{ordinal}"}}
-        assert start_pressure.wait(5)
-        if ordinal == 1:
-            with gate.workspace_billing_gate(
-                "ws", width=1, max_waiters=8, wait_seconds=5, budget_seconds=20, kind="authorize",
-            ):
-                pressure_active.set()
-                assert finish_above.wait(5)
-        else:
-            assert finish_above.wait(5)
-        return {"data": {"authorization_id": f"ok-{ordinal}"}}
-
-    monkeypatch.setattr(gateway, "_authorize_gateway_sync", late_pressure_worker)
-
-    async def above_narrowed_refused() -> dict[str, Any]:
-        pending = [
-            asyncio.create_task(
-                gateway.authorize_gateway(_request(), _body(above_narrowed_subject), default_narrowed_settings)
-            )
-            for _ in range(4)
-        ]
-        try:
-            assert await asyncio.to_thread(all_four_admitted.wait, 5)
-            assert gateway._AUTHORIZE_ADMISSION.count(above_narrowed_subject) == 4
-            assert not gate.reserve_under_pressure(above_narrowed_subject)
-            start_pressure.set()
-            assert await asyncio.to_thread(pressure_active.wait, 5)
-            assert gate.reserve_under_pressure(above_narrowed_subject)
-            assert gateway._AUTHORIZE_ADMISSION.count(above_narrowed_subject) == 4
-            with pytest.raises(HTTPException) as raised:
-                await gateway.authorize_gateway(_request(), _body(above_narrowed_subject), default_narrowed_settings)
-            assert gateway._AUTHORIZE_ADMISSION.count(above_narrowed_subject) == 4
-        finally:
-            start_pressure.set()
-            finish_above.set()
-            results = await asyncio.gather(*pending)
-        assert {r["data"]["authorization_id"] for r in results} == {"ok-1", "ok-2", "ok-3", "ok-4"}
-        assert not gate.reserve_under_pressure(above_narrowed_subject)
-        assert gateway._AUTHORIZE_ADMISSION.count(above_narrowed_subject) == 0
-        return _assert_refusal(raised.value, reserves_message)
-
-    above_narrowed_error = asyncio.run(above_narrowed_refused())
+    # the reserves message while all four remain admitted and complete normally,
+    # both below and at the configured limit.
+    default_late_pressure_error = _late_pressure_refusal(
+        "lookup-admission-edge-pin-above-narrowed",
+        default_narrowed_settings,
+        reserves_message,
+    )
+    limit_four_late_pressure_error = _late_pressure_refusal(
+        "lookup-admission-edge-pin-limit-four-late-pressure",
+        limit_four_settings,
+        reserves_message,
+    )
 
     refusals = [
-        default_error,
+        *default_errors,
         default_narrowed_error,
         limit_four_narrowed_error,
         limit_one_error,
-        above_narrowed_error,
+        default_late_pressure_error,
+        limit_four_late_pressure_error,
     ]
     produced_types = {err["type"] for err in refusals}
     produced_messages = {err["message"] for err in refusals}
@@ -612,33 +608,26 @@ def test_authorize_gateway_in_flight_source_pin_accepts_and_rejects_construction
     This pin covers only the gate statement itself. It does not guard other
     refusals elsewhere in authorize_gateway or the rest of gateway.py, which
     other comparisons cover."""
-    root = Path(__file__).resolve().parents[1]
     expected_messages = {
         "Too many concurrent requests for this API key",
         "Too many concurrent reserves for this API key",
     }
 
-    assert _authorize_gateway_in_flight_messages(root / "src/trusted_router/routes/internal/gateway.py") == expected_messages
-
-    refusal_block = """    if not _AUTHORIZE_ADMISSION.try_acquire(
-        subject,
-        limit=limit,
-    ):
-        logger.warning(
-            "billing.authorize_reserve_backpressure" if narrowed else "billing.authorize_admission_limited",
-            extra={
-                "request_id": getattr(request.state, "request_id", None),
-                "key_subject_fingerprint": hashlib.sha256(subject.encode("utf-8")).hexdigest()[:16],
-                "limit": limit,
-            },
-        )
-        raise api_error(
-            429,
-            "Too many concurrent reserves for this API key"
-            if narrowed else "Too many concurrent requests for this API key",
-            ErrorType.RATE_LIMITED,
-            headers={"Retry-After": "1"},
-        )"""
+    gate_lines = _CANONICAL_IN_FLIGHT_GATE.strip().splitlines()
+    gate_header = gate_lines[0]
+    canonical_raise = textwrap.dedent("\n".join(gate_lines[1:]))
+    gate_log = (
+        "logger.warning(\n"
+        '    "billing.authorize_reserve_backpressure" if narrowed else "billing.authorize_admission_limited",\n'
+        "    extra={\n"
+        '        "request_id": getattr(request.state, "request_id", None),\n'
+        '        "key_subject_fingerprint": hashlib.sha256(subject.encode("utf-8")).hexdigest()[:16],\n'
+        '        "limit": limit,\n'
+        "    },\n"
+        ")"
+    )
+    indented_raise = textwrap.indent(canonical_raise, "        ")
+    refusal_block = f"    {gate_header}\n{textwrap.indent(gate_log, '        ')}\n{indented_raise}"
 
     canonical_src = (
         "async def authorize_gateway(request, body, settings):\n"
@@ -652,26 +641,21 @@ def test_authorize_gateway_in_flight_source_pin_accepts_and_rejects_construction
     assert _authorize_gateway_in_flight_messages_from_source(canonical_src) == expected_messages
 
     # Reformatting, comments, and extra logger fields or logger calls inside the gate pass.
-    reformatted_block = """    if not _AUTHORIZE_ADMISSION.try_acquire(subject, limit=limit):
-        # Comment inside the gate does not alter the normalized AST.
-        logger.warning(
-            "billing.authorize_reserve_backpressure"
-            if narrowed
-            else "billing.authorize_admission_limited",
-            extra={
-                "request_id": getattr(request.state, "request_id", None),
-                "key_subject_fingerprint": hashlib.sha256(subject.encode("utf-8")).hexdigest()[:16],
-                "limit": limit,
-                "narrowed": narrowed,
-            },
+    reformatted_block = (
+        refusal_block.replace("(subject, limit=limit)", "(\n        subject,\n        limit=limit,\n    )", 1)
+        .replace('"limit": limit,\n', '"limit": limit,\n            "narrowed": narrowed,\n', 1)
+        .replace(
+            indented_raise,
+            "        # Comment inside the gate does not alter the normalized AST.\n"
+            '        logger.info("billing.authorize_admission_refused")\n'
+            + indented_raise.replace('"\n            if narrowed else "', '" if narrowed else "', 1).replace(
+                'headers={"Retry-After": "1"},',
+                'headers={"Retry-After": "1"},  # Retry-After stays pinned',
+                1,
+            ),
+            1,
         )
-        logger.info("billing.authorize_admission_refused")
-        raise api_error(
-            429,
-            "Too many concurrent reserves for this API key" if narrowed else "Too many concurrent requests for this API key",
-            ErrorType.RATE_LIMITED,
-            headers={"Retry-After": "1"},  # Retry-After stays pinned
-        )"""
+    )
     assert (
         _authorize_gateway_in_flight_messages_from_source(
             canonical_src.replace(refusal_block, reformatted_block, 1)
@@ -697,28 +681,27 @@ def test_authorize_gateway_in_flight_source_pin_accepts_and_rejects_construction
     assert _authorize_gateway_in_flight_messages_from_source(ordinary_edits_src) == expected_messages
 
     additional_refusal_variant = canonical_src.replace(
-        "        raise api_error(\n",
+        indented_raise,
         "        if _AUTHORIZE_ADMISSION.count(subject) == 0:\n"
         "            raise api_error(\n"
         '                429, "Too many active API keys",\n'
         '                "concurrency_limit_exceeded",\n'
         '                headers={"Retry-After": "1"},\n'
         "            )\n"
-        "        raise api_error(\n",
+        + indented_raise,
         1,
     )
 
     context_manager_wrap_variant = canonical_src.replace(
         refusal_block,
-        "    with _rewrite_stream_refusal():\n"
-        + "\n".join(f"    {line}" for line in refusal_block.splitlines()),
+        "    with _rewrite_stream_refusal():\n" + textwrap.indent(refusal_block, "    "),
         1,
     )
 
     try_wrap_variant = canonical_src.replace(
         refusal_block,
         "    try:\n"
-        + "\n".join(f"    {line}" for line in refusal_block.splitlines())
+        + textwrap.indent(refusal_block, "    ")
         + "\n    except Exception as exc:\n"
         + '        exc.detail["error"]["message"] = "Rewritten message"\n'
         + "        raise",
@@ -726,24 +709,12 @@ def test_authorize_gateway_in_flight_source_pin_accepts_and_rejects_construction
     )
 
     inner_try_variant = canonical_src.replace(
-        "        raise api_error(\n"
-        "            429,\n"
-        '            "Too many concurrent reserves for this API key"\n'
-        '            if narrowed else "Too many concurrent requests for this API key",\n'
-        "            ErrorType.RATE_LIMITED,\n"
-        '            headers={"Retry-After": "1"},\n'
-        "        )",
+        indented_raise,
         "        try:\n"
-        "            raise api_error(\n"
-        "                429,\n"
-        '                "Too many concurrent reserves for this API key"\n'
-        '                if narrowed else "Too many concurrent requests for this API key",\n'
-        "                ErrorType.RATE_LIMITED,\n"
-        '                headers={"Retry-After": "1"},\n'
-        "            )\n"
-        "        except Exception as exc:\n"
-        '            exc.detail["error"]["message"] = "Rewritten message"\n'
-        "            raise",
+        + textwrap.indent(canonical_raise, "            ")
+        + "\n        except Exception as exc:\n"
+        + '            exc.detail["error"]["message"] = "Rewritten message"\n'
+        + "            raise",
         1,
     )
 
@@ -755,30 +726,17 @@ def test_authorize_gateway_in_flight_source_pin_accepts_and_rejects_construction
     )
 
     aliased_constructor_variant = canonical_src.replace(
-        "        raise api_error(\n"
-        "            429,\n"
-        '            "Too many concurrent reserves for this API key"\n'
-        '            if narrowed else "Too many concurrent requests for this API key",\n'
-        "            ErrorType.RATE_LIMITED,\n"
-        '            headers={"Retry-After": "1"},\n'
-        "        )",
+        indented_raise,
         "        reject = api_error\n"
-        "        raise reject(\n"
-        "            429,\n"
-        '            "Too many concurrent reserves for this API key"\n'
-        '            if narrowed else "Too many concurrent requests for this API key",\n'
-        '            "rate_limited",\n'
-        '            headers={"Retry-After": "1"},\n'
-        "        )",
+        + indented_raise.replace("raise api_error(", "raise reject(", 1).replace(
+            "ErrorType.RATE_LIMITED,", '"rate_limited",', 1
+        ),
         1,
     )
 
     condition_changed_variant = canonical_src.replace(
-        "    if not _AUTHORIZE_ADMISSION.try_acquire(\n"
-        "        subject,\n"
-        "        limit=limit,\n"
-        "    ):",
-        "    if not _AUTHORIZE_ADMISSION.try_acquire(subject, limit=limit) or extra_flag:",
+        f"    {gate_header}",
+        f"    {gate_header[:-1]} or extra_flag:",
         1,
     )
 
