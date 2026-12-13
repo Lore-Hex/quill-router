@@ -11,6 +11,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import Response
 from pydantic import BaseModel
 
+from trusted_router import featherless_on_demand
 from trusted_router.auth import ManagementPrincipal, SettingsDep
 from trusted_router.catalog import (
     EU_FOCUSED_PROVIDER_ORDER,
@@ -486,6 +487,7 @@ def _has_public_model_filters(request: Request) -> bool:
     return any(
         key in request.query_params
         for key in (
+            "featherless",
             "open_weights",
             "provider[jurisdiction]",
             "provider.jurisdiction",
@@ -628,6 +630,18 @@ def register_catalog_routes(router: APIRouter) -> None:
         }
 
     def _public_model_shapes(request: Request | None = None) -> list[dict[str, Any]]:
+        if request is not None and "featherless" in request.query_params:
+            names = request.query_params.getlist("featherless")
+            if len(names) != 1:
+                return []
+            with featherless_on_demand.quoted("featherless/" + names[0], discovery=True) as endpoint:
+                if endpoint is None:
+                    return []
+                shape = model_to_openrouter_shape(featherless_on_demand.as_model(endpoint))
+            metadata = shape.get("trustedrouter")
+            if isinstance(metadata, dict):
+                metadata["on_demand"] = True
+            return [shape] if _public_model_matches_filters(shape, request) else []
         # `internal_only` models (e.g. trustedrouter/monitor) must
         # never appear in the public catalog — they're system-internal
         # routing pools, not user-selectable. The shape itself carries
@@ -721,6 +735,8 @@ def register_catalog_routes(router: APIRouter) -> None:
         if not include_endpoints:
             shapes = [_list_model_shape(shape) for shape in shapes]
         body = _json_bytes(_model_list(shapes))
+        if "featherless" in request.query_params:
+            return Response(body, media_type="application/json", headers={"Cache-Control": "no-store"})
         compressed = gzip.compress(body, compresslevel=6, mtime=0)
         return _cached_json_response(
             request,

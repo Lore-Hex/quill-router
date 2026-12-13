@@ -77,6 +77,31 @@ async function openControls(page) {
   await expect(page.getByLabel("Provider", { exact: true })).toBeEnabled();
 }
 
+test("exact Featherless name needs an explicit quote and keeps upstream casing", async ({ page, context }) => {
+  const requests = await setup(page, context);
+  const id = "featherless/Example/Chat-7B";
+  let lookups = 0;
+  await page.route("**/v1/models?featherless=*", (route) => {
+    lookups++;
+    expect(new URL(route.request().url()).searchParams.get("featherless")).toBe("Example/Chat-7B");
+    return route.fulfill({ json: { data: [{
+      id, name: "Example/Chat-7B", pricing: { prompt: "0.000001", completion: "0.000002" },
+      trustedrouter: { on_demand: true, endpoints: [{ provider: "featherless" }] },
+    }] } });
+  });
+  await page.locator(".chat-model-pill").first().click();
+  await page.getByRole("button", { name: "Change model", exact: true }).click();
+  await page.locator(".chat-model-picker-search").fill(id);
+  expect(lookups).toBe(0);
+  await page.getByRole("button", { name: "Check Featherless price" }).click();
+  const row = page.locator(".chat-model-row");
+  await expect(row).toContainText("$1.00/M in");
+  await row.click();
+  await send(page);
+  expect(requests[0].model).toBe(id);
+  expect(lookups).toBe(1);
+});
+
 test("reasoning off, provider pin, seed and temperature survive reload and reach the request", async ({ page, context }) => {
   const requests = await setup(page, context);
   await openControls(page);

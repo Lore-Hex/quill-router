@@ -168,6 +168,20 @@ response = client.chat.completions.create(
   </div>
 </section>
 
+<section id="featherless" style="margin-top:48px">
+  <h2>{{ topic("featherless", "Featherless on demand") }}</h2>
+  <p><a href="/providers/featherless/models">Browse the Featherless community directory</a> for a searchable snapshot of model IDs.</p>
+  <p>Find the exact publisher and model name on <a href="https://featherless.ai/models">Featherless</a>. In <a href="/chat">Chat</a>, paste <code>featherless/HuggingFaceH4/zephyr-7b-beta</code> into the model picker and select <strong>Check Featherless price</strong>. Names are case-sensitive.</p>
+  <p>For a programmatic price check, use <a href="https://trustedrouter.com/v1/models?featherless=HuggingFaceH4%2Fzephyr-7b-beta"><code>GET https://trustedrouter.com/v1/models?featherless=HuggingFaceH4/zephyr-7b-beta</code></a>. Previews may be cached for 15 seconds. An empty list means this name is unavailable. When Featherless omits plan eligibility, only names from our account inventory or the main catalog qualify.</p>
+  <p>Send the returned ID to <code>POST /v1/chat/completions</code> using TrustedRouter credits:</p>
+  <pre><code>{
+  "model": "featherless/HuggingFaceH4/zephyr-7b-beta",
+  "provider": {"only": ["featherless"], "allow_fallbacks": false},
+  "messages": [{"role": "user", "content": "Hello"}]
+}</code></pre>
+  <p>This prefix selects only Featherless. Use one model, without a fallback list. For models outside the main catalog, we fetch the current token prices before each new request and hold that price through settlement. If we cannot verify a price, we do not send your prompt. Standard input pricing applies when no cache discount is listed. These models have no scheduled uptime or throughput checks.</p>
+</section>
+
 <section id="model-changes" style="margin-top:48px">
   <h2 class="section-center" id="model-route-changes">{{ topic("model-changes", "Model route changes") }}</h2>
   <p>Poll <a href="https://trustedrouter.com/v1/models/changes"><code>GET https://trustedrouter.com/v1/models/changes</code></a> or subscribe to the <a href="https://trustedrouter.com/v1/models/changes.atom">Atom feed</a>. Both are public and need no API key. They report model and provider-route additions and removals, route metadata changes, confidential route gains and losses, best privacy tier changes, and upcoming provider retirements.</p>

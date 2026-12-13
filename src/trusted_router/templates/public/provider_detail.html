@@ -27,6 +27,7 @@
     </dl>
     {% endif %}
     <div class="pd-actions">
+      {% if provider.id == 'featherless' %}<a class="btn" href="/providers/featherless/models">Browse community models</a>{% endif %}
       <button class="btn primary" type="button" data-action="open-signin" data-signin-mode="signup" data-catalog-cta>Start building</button>
       {% if free_hero %}<p class="hero-free-note">{{ free_tokens_line() }}</p>{% endif %}
     </div>

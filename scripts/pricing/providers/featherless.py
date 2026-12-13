@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from decimal import Decimal
 from pathlib import Path
@@ -296,12 +297,15 @@ def _listed_candidates(api_key: str) -> dict[str, dict[str, Any]]:
 
 def _load_rows(api_key: str) -> list[dict[str, Any]]:
     _PRESERVED_NATIVE_IDS.clear()
-    rows_by_id = _listed_candidates(api_key)
+    # Hourly pricing only needs qualified routes. The community directory is a
+    # dated, names-only snapshot. Walking the whole plan is an operator action.
+    rows_by_id = _listed_candidates(api_key) if os.getenv("TR_FEATHERLESS_DISCOVER") == "1" else {}
     for native_id in dict.fromkeys((*CURATED_NATIVE_MODELS, *_committed_native_models())):
         try:
             payload = fetch_json(
                 f"{URL}/{quote(native_id, safe='')}",
                 extra_headers={"Authorization": f"Bearer {api_key}"},
+                follow_redirects=False,
             )
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code != 404 or native_id in CURATED_NATIVE_MODELS:

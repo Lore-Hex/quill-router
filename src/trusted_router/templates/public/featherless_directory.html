@@ -1,0 +1,41 @@
+{% extends "public/_base.html" %}
+{% block head_extra %}
+<link rel="stylesheet" href="/static/featherless-directory.css?v={{ static_version }}">
+<script defer src="/static/featherless-directory.js?v={{ static_version }}"></script>
+{% endblock %}
+{% block hero %}{% endblock %}
+{% block body %}
+<section class="fl-directory" aria-labelledby="fl-title">
+  <a href="/providers/featherless">Featherless</a> / Community models
+  <h1 id="fl-title"><img src="{{ provider_logo_url('featherless') }}" alt="Featherless logo" width="48" height="48">Featherless model directory</h1>
+  <p>{{ "{:,}".format(count) }} names from the <time datetime="{{ as_of }}">{{ as_of }}</time> snapshot. Availability can change. These models are priced on demand, without scheduled uptime or throughput checks. <a href="/docs#featherless">API example</a></p>
+  <form role="search" action="/providers/featherless/models">
+    <input type="search" name="q" value="{{ query }}" maxlength="210" placeholder="Publisher or model name" aria-label="Publisher or model name">
+    <button class="btn primary" type="submit">Search</button>
+  </form>
+  <div class="fl-summary">
+    <strong>{{ "{:,}".format(matches) }} {{ "result" if matches == 1 else "results" }}</strong>
+    {% if query %}<a href="/providers/featherless/models">Clear search</a>{% endif %}
+    <span>Page {{ page }} of {{ pages }}</span>
+  </div>
+  {% if not names %}
+  <p>No matching names in this snapshot. <a href="/docs#featherless">Check an exact Featherless ID</a> for models added later.</p>
+  {% endif %}
+  <ul>
+  {% for name in names %}
+    <li>
+      <code>featherless/{{ name }}</code>
+      <span class="fl-quote" aria-live="polite"><button type="button" data-price="{{ name }}">Check price</button></span>
+      <a href="/chat?model=featherless/{{ name }}">Open in Chat</a>
+    </li>
+  {% endfor %}
+  </ul>
+  {% if pages > 1 %}
+  <nav aria-label="Directory pages">
+    {% if page > 1 %}<a rel="prev" href="?page={{ page - 1 }}{% if query %}&amp;q={{ query|urlencode }}{% endif %}">Previous</a>{% endif %}
+    <span>Page {{ page }} of {{ pages }}</span>
+    {% if page < pages %}<a rel="next" href="?page={{ page + 1 }}{% if query %}&amp;q={{ query|urlencode }}{% endif %}">Next</a>{% endif %}
+  </nav>
+  {% endif %}
+</section>
+{% endblock %}

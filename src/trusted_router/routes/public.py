@@ -86,6 +86,7 @@ from trusted_router.dashboard import (
     public_contact_html,
     public_dpa_html,
     public_encrypted_ai_html,
+    public_featherless_directory_html,
     public_fusion_html,
     public_google_search_experiment_html,
     public_hipaa_readiness_html,
@@ -99,6 +100,7 @@ from trusted_router.dashboard import (
     public_model_region_html,
     public_model_section_html,
     public_models_html,
+    public_not_found_html,
     public_openrouter_experiment_html,
     public_page_html,
     public_privacy_html,
@@ -2610,6 +2612,15 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
                 ]
             }
         )
+
+    @public_html_route("/providers/featherless/models")
+    def featherless_directory(request: Request) -> Response:
+        raw_page = request.query_params.get("page", "1")
+        page = int(raw_page) if raw_page.isdecimal() and len(raw_page) <= 4 else 0
+        body = public_featherless_directory_html(settings, request.query_params.get("q", ""), page)
+        if body is None:
+            return HTMLResponse(public_not_found_html(settings, request.url.path), status_code=404)
+        return HTMLResponse(body)
 
     @public_html_route("/providers/{provider_slug}/performance")
     def provider_performance(provider_slug: str) -> Response:

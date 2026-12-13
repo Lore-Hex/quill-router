@@ -5585,6 +5585,43 @@ def _public_provider(slug: str) -> Provider | None:
     return provider if provider and not provider.internal_only else None
 
 
+def public_featherless_directory_html(settings: Settings, query: str, page: int) -> str | None:
+    from trusted_router.featherless_on_demand import directory
+
+    date, names = directory()
+    query = query.strip()[:210]
+    needle = query.casefold().removeprefix("featherless/")
+    matches = [name for name, key in names.items() if needle in key]
+    size = 100
+    pages = max(1, math.ceil(len(matches) / size))
+    if not 1 <= page <= pages:
+        return None
+    start = (page - 1) * size
+    path = "/providers/featherless/models"
+    return _env().get_template("public/featherless_directory.html").render(
+        api_base_url=settings.api_base_url,
+        site_url=f"https://{settings.trusted_domain}{path}",
+        robots_meta="noindex,follow" if query or page > 1 else None,
+        title="Featherless Model Directory | TrustedRouter",
+        description=(
+            "Search Featherless community models by publisher or model name. "
+            "Check live token prices and use the exact model ID in TrustedRouter Chat or the API."
+        ),
+        og_image=_absolute_url(settings, provider_og_image_url("featherless")),
+        og_image_alt="Featherless models on TrustedRouter",
+        as_of=date, count=len(names), query=query, page=page, pages=pages,
+        matches=len(matches), names=matches[start:start + size],
+        json_ld_blob=_json_ld_graph(settings, _breadcrumb_node(settings, (
+            ("Home", "/"), ("Providers", "/providers"),
+            ("Featherless", "/providers/featherless"), ("Model directory", path),
+        ))),
+        google_enabled=settings.google_oauth_enabled,
+        github_enabled=settings.github_oauth_enabled,
+        wallet_signin_href=settings.wallet_signin_href,
+        static_version=_static_version(settings),
+    )
+
+
 def public_provider_detail_html(settings: Settings, provider_slug: str) -> str | None:
     provider = _public_provider(provider_slug)
     if provider is None:
@@ -6385,6 +6422,7 @@ def sitemap_providers_xml(settings: Settings) -> str:
     paths = [
         (f"/providers/{provider.slug}", "weekly", "0.7") for provider in providers_for_display()
     ]
+    paths.append(("/providers/featherless/models", "monthly", "0.6"))
     for provider in providers_for_display():
         measured = measured_for_provider(provider.slug, test_mode=settings.environment == "test")
         provider_row = measured.get("provider_row")
