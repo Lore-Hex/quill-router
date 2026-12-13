@@ -58,9 +58,10 @@ import signal
 import sys
 from time import monotonic
 from types import FrameType
+from typing import Any
 
 import uvicorn
-from uvicorn.lifespan.on import LifespanOn
+from uvicorn.lifespan.on import LifespanOn, LifespanSendMessage
 
 from trusted_router.stall_dump import LoopStallDiagnostics, diagnostic_failure, stall_dump_fd
 
@@ -135,6 +136,33 @@ class DrainingServer(uvicorn.Server):
         self._stall_diagnostics: LoopStallDiagnostics | None = None
         self._stall_diagnostics_started = False
         self._tasks_drained = False
+        self._lifespan_shutdown_acknowledged = False
+
+    @property
+    def lifespan(self) -> Any:
+        if "_lifespan" not in self.__dict__:
+            raise AttributeError("lifespan")
+        return self._lifespan
+
+    @lifespan.setter
+    def lifespan(self, value: Any) -> None:
+        self._lifespan = value
+        self._lifespan_shutdown_acknowledged = False
+        if isinstance(value, LifespanOn):
+            self._watch_lifespan_send(value)
+
+    def _watch_lifespan_send(self, lifespan: LifespanOn) -> None:
+        original_send = lifespan.send
+
+        async def _send(message: LifespanSendMessage) -> None:
+            await original_send(message)
+            if (
+                message["type"] == "lifespan.shutdown.complete"
+                and self.__dict__.get("_lifespan") is lifespan
+            ):
+                self._lifespan_shutdown_acknowledged = True
+
+        lifespan.send = _send  # type: ignore[method-assign]
 
     async def startup(self, sockets: list | None = None) -> None:
         await super().startup(sockets=sockets)
@@ -209,7 +237,10 @@ class DrainingServer(uvicorn.Server):
             and self._tasks_drained
             and not self.server_state.connections
             and not self.server_state.tasks
-            and _lifespan_shutdown_completed(getattr(self, "lifespan", None))
+            and _lifespan_shutdown_completed(
+                getattr(self, "lifespan", None),
+                acknowledged=self._lifespan_shutdown_acknowledged,
+            )
             and _dedicated_workers_finished()
         )
 
@@ -224,18 +255,21 @@ class DrainingServer(uvicorn.Server):
         # waiting (this thread still answers requests in flight). Wait for
         # what arrived during the drain only with positive evidence that the
         # drain completed cleanly: connections and tasks finished without
-        # force_exit or graceful-timeout cancellation, lifespan shutdown
-        # completed without failure, and every dedicated drain worker finished.
+        # force_exit or graceful-timeout cancellation, lifespan shutdown was
+        # explicitly acknowledged without failure, and every dedicated drain
+        # worker finished.
         self._tasks_drained = False
+        self._lifespan_shutdown_acknowledged = False
         _minute_counts("ask_for_lines")
         await super().shutdown(sockets=sockets)
         if self._drain_completed():
             _minute_counts("last_lines")
 
 
-def _lifespan_shutdown_completed(lifespan: object) -> bool:
+def _lifespan_shutdown_completed(lifespan: object, *, acknowledged: bool) -> bool:
     return (
-        isinstance(lifespan, LifespanOn)
+        acknowledged
+        and isinstance(lifespan, LifespanOn)
         and lifespan.startup_event.is_set()
         and lifespan.shutdown_event.is_set()
         and not lifespan.startup_failed

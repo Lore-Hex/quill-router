@@ -941,9 +941,17 @@ def test_blocked_daemon_leaves_additions_locks_and_pre_drain_ask_unblocked_and_r
     t1 = MinuteCounts("first_tally")
     t2 = MinuteCounts("second_tally")
     clock = _Clock(1_000.0)
-    flusher = shape_counts.Flusher(lambda: (t1, t2), interval=60.0, clock=clock)
+    clock_observed = threading.Event()
+
+    def observed_clock() -> float:
+        now = clock()
+        clock_observed.set()
+        return now
+
+    flusher = shape_counts.Flusher(lambda: (t1, t2), interval=60.0, clock=observed_clock)
     flusher.start()
     try:
+        assert clock_observed.wait(5.0), "daemon never observed initial clock"
         t1.add("initial")
         # Trigger an ordinary tick so the daemon enters os.write on the full pipe.
         clock.at = 1_060.0
@@ -1165,6 +1173,7 @@ def test_output_budget_caps_ordinary_missed_failed_and_shutdown_passes(
         if threading.current_thread() is daemon:
             waited_timeouts.append(timeout)
             daemon_waiting.release()
+            return real_wait(None)
         return real_wait(timeout)
 
     passes.cond.wait = tracked_wait  # type: ignore[method-assign]
@@ -2133,7 +2142,7 @@ def _test_server() -> Any:
     return serve.DrainingServer(uvicorn.Config(FastAPI()), drain_seconds=0.0, stall_seconds=None)
 
 
-def _completed_lifespan() -> Any:
+async def _attach_completed_lifespan(server: Any) -> None:
     import uvicorn
     from fastapi import FastAPI
     from uvicorn.lifespan.on import LifespanOn
@@ -2141,9 +2150,9 @@ def _completed_lifespan() -> Any:
     config = uvicorn.Config(FastAPI())
     config.load()
     lifespan = LifespanOn(config)
+    server.lifespan = lifespan
     lifespan.startup_event.set()
-    lifespan.shutdown_event.set()
-    return lifespan
+    await lifespan.send({"type": "lifespan.shutdown.complete"})
 
 
 def test_shutdown_successful_drain_writes_pre_and_during_drain_counts_from_daemon(
@@ -2237,7 +2246,8 @@ def test_shutdown_skips_last_lines_on_raise_cancel_force_exit_and_incomplete_dra
         # its own guard independently.
         self._tasks_drained = True
         if case != "missing_lifespan":
-            self.lifespan = _completed_lifespan()
+            await _attach_completed_lifespan(self)
+            assert self._drain_completed()
         if case == "raises":
             raise RuntimeError("drain failed")
         if case == "cancelled":
@@ -2343,6 +2353,114 @@ def test_shutdown_skips_last_lines_when_lifespan_shutdown_hook_raises(
 
     asyncio.run(run())
     assert calls == ["ask_for_lines"]
+
+
+def test_shutdown_skips_last_lines_when_lifespan_returns_without_shutdown_complete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S7 regression: when an ASGI lifespan application acknowledges startup
+    and returns without sending lifespan.shutdown.complete, LifespanOn's
+    finally block still sets shutdown_event with no failure flags; with a
+    blocked count daemon, DrainingServer.shutdown must run only the pre-drain
+    ask and skip last_lines()."""
+    import uvicorn
+    from uvicorn.lifespan.on import LifespanOn
+
+    from trusted_router import serve
+
+    reader, writer = _full_pipe(nonblocking=False)
+    out = shape_counts._Out(writer)
+    in_write = threading.Event()
+    real_write = os.write
+
+    def tracked_write(fd: int, data: bytes) -> int:
+        if fd == out._fd and not in_write.is_set():
+            in_write.set()
+        return real_write(fd, data)
+
+    monkeypatch.setattr(shape_counts, "OUT", out)
+    monkeypatch.setattr(shape_counts.os, "write", tracked_write)
+
+    calls: list[str] = []
+    real_ask = shape_counts.ask_for_lines
+    real_last = shape_counts.last_lines
+
+    def spy_ask() -> None:
+        calls.append("ask_for_lines")
+        real_ask()
+
+    def spy_last() -> None:
+        calls.append("last_lines")
+        real_last()
+
+    monkeypatch.setattr(shape_counts, "ask_for_lines", spy_ask)
+    monkeypatch.setattr(shape_counts, "last_lines", spy_last)
+
+    clock = _Clock(1_000.0)
+    clock_observed = threading.Event()
+
+    def observed_clock() -> float:
+        now = clock()
+        clock_observed.set()
+        return now
+
+    async def premature_return_app(scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "lifespan":
+            message = await receive()
+            assert message["type"] == "lifespan.startup"
+            await send({"type": "lifespan.startup.complete"})
+            return
+
+    real_clock = shape_counts.FLUSHER._clock
+    shape_counts.FLUSHER.stop(5.0)
+    shape_counts.FLUSHER._clock = observed_clock
+    shape_counts.FLUSHER.enabled = True
+    try:
+        shape_counts.start()
+        passes = shape_counts.FLUSHER._passes
+        assert passes is not None
+        assert clock_observed.wait(5.0), "daemon never observed initial clock"
+
+        # Block the real count daemon on the full pipe before shutdown.
+        shape_counts.SETTLES.add(shape_counts.OLDER_NOT_ADMITTED)
+        clock.at = 1_060.0
+        _wake_flusher(shape_counts.FLUSHER)
+        assert in_write.wait(5.0), "daemon never entered blocking os.write"
+        assert passes.asked == 0 and passes.deadline is None
+
+        async def run() -> None:
+            config = uvicorn.Config(premature_return_app)
+            config.load()
+            server = serve.DrainingServer(config, drain_seconds=0.0, stall_seconds=None)
+            server.lifespan = config.lifespan_class(config)
+            server.servers = []
+            await server.lifespan.startup()
+            assert isinstance(server.lifespan, LifespanOn)
+            # Wait until LifespanOn.main()'s finally block has set shutdown_event.
+            await asyncio.wait_for(server.lifespan.shutdown_event.wait(), timeout=5.0)
+            assert server.lifespan.startup_event.is_set()
+            assert server.lifespan.shutdown_event.is_set()
+            await server.shutdown()
+            assert not server.lifespan.startup_failed
+            assert not server.lifespan.shutdown_failed
+            assert not server.lifespan.error_occurred
+            assert not server.lifespan.should_exit
+            assert server.lifespan.receive_queue.qsize() == 1
+            assert not server.force_exit
+            assert not server.server_state.connections
+            assert not server.server_state.tasks
+
+        asyncio.run(run())
+        assert calls == ["ask_for_lines"]
+        assert passes.asked == 1
+        assert passes.deadline is None
+    finally:
+        os.close(reader)
+        shape_counts.FLUSHER.stop(5.0)
+        out.close()
+        shape_counts.FLUSHER._clock = real_clock
+        shape_counts.FLUSHER.enabled = False
+        os.close(writer)
 
 
 def test_shutdown_skips_last_lines_when_graceful_timeout_cancelled_task_unwinds_during_lifespan(
