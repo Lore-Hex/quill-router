@@ -899,10 +899,12 @@ const (
 
 // fundingWatch is the rolling hour AlertFundingRace reads: each past
 // period's credit refusals whose rows were read and its confirmed races,
-// and this period's. Held under the shadow's mu.
+// this period's, and whether the hour's condition held at the previous
+// close. Held under the shadow's mu.
 type fundingWatch struct {
 	periods      []racePeriod
 	reads, races int
+	alerting     bool
 }
 
 // count adds a comparison: a credit refusal whose rows were read (short,
@@ -922,24 +924,32 @@ func (w *fundingWatch) count(r fullResult) {
 }
 
 // fundingRaceAlerts closes the period at now and raises AlertFundingRace for
-// the hour to now.
+// the hour to now when the hour's condition holds and either it did not hold
+// at the previous close or this period added a race.
 func (sh *fullShadow) fundingRaceAlerts(now time.Time) {
 	w := &sh.fundingRaces
+	added := w.races
 	w.periods = append(w.periods, racePeriod{now, w.reads, w.races})
 	w.reads, w.races = 0, 0
 	since := now.Add(-raceWindow)
 	for len(w.periods) > 0 && !w.periods[0].at.After(since) {
 		w.periods = w.periods[1:]
 	}
-	reads, races := 0, 0
+	reads, races, withRaces := 0, 0, 0
 	for _, p := range w.periods {
 		reads, races = reads+p.reads, races+p.races
+		if p.races > 0 {
+			withRaces++
+		}
 	}
-	if races < FundingRaceMin || float64(races) <= FundingRaceShare*float64(reads) {
+	holds := races >= FundingRaceMin && float64(races) > FundingRaceShare*float64(reads)
+	was := w.alerting
+	w.alerting = holds
+	if !holds || (was && added == 0) {
 		return
 	}
 	message := fmt.Sprintf("the edge's decide shadow confirmed %d funding races of %d credit refusals whose rows it "+
-		"read in the last hour, above %.0f%%", races, reads, FundingRaceShare*100)
+		"read in the last hour, above %.0f%% (races in %s)", races, reads, FundingRaceShare*100, periodCount(withRaces))
 	if sh.cfg.Alert != nil {
 		sh.cfg.Alert(AlertFundingRace, "edge decide shadow", message)
 		return
