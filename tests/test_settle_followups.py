@@ -940,19 +940,25 @@ def test_the_answers_deadline_counts_the_notes(
     env: Any, clocked: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     late = SimpleNamespace(by=0.0)
-    monkeypatch.setattr(handler, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + late.by,
-                                                         time=time.time))
+    noted: list[bool] = []
     note = clocked.follow_ups.note
 
     def slow(*args: Any, **kwargs: Any) -> None:
         note(*args, **kwargs)
+        noted.append(True)
         late.by = 3.0
 
     monkeypatch.setattr(clocked.follow_ups, "note", slow)
     body, _auth, _key_row = prepare(env)
+    # Injected time only, so the answer's budget is spent by the note and by
+    # nothing a slow runner does before it: the 503 is the deadline after the
+    # notes, not one the commit reached first.
+    monkeypatch.setattr(handler, "time", SimpleNamespace(monotonic=lambda: 100.0 + late.by, time=time.time))
     with pytest.raises(HTTPException) as exc:
         call(env, body)
     assert exc.value.status_code == 503
+    assert noted == [True]
+    assert exc.value.__cause__ is None
 
 
 # The reads each step reserves, counted on the fake database.
