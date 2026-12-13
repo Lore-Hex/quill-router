@@ -256,6 +256,7 @@ COVERED: list[tuple[Statement, str]] = [
                "+= proposed_app_markup_micro"), "app_markup"),
     (Statement(("actual_cost",), ("success and selected_endpoint.model_id == POLYPHEMUS_MODEL_ID",),
                "min(actual_cost, authorization.estimated_microdollars)"), "polyphemus"),
+    (Statement(("actual_cost",), ("not success",), "0"), REFUND),
 ]
 
 # Every attribute of the authorization the settle function reads, anywhere,

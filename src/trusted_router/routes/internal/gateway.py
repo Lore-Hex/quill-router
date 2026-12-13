@@ -4980,6 +4980,10 @@ def _settle_gateway_authorization(
         # The new selector meter can settle against an old one-microdollar
         # admission during a mixed rollout. Never exceed its frozen hold.
         actual_cost = min(actual_cost, authorization.estimated_microdollars)
+    if not success:
+        # Every ledger backend books zero on a refund; keep the response and
+        # settle intent aligned after all pricing branches.
+        actual_cost = 0
     if success and authorization.app_markup_basis_points > 0:
         # THE PAYOUT IS A FUNCTION OF THE FINAL CHARGE: authorization freezes
         # the rate, while every clamp/cap/adjustment above decides the base.
