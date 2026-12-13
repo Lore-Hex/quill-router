@@ -432,7 +432,7 @@ a {
   text-underline-offset: 3px;
 }
 
-#routeSearch {
+.route-comparison input[type="search"] {
   background: var(--surface);
   border: 1px solid var(--border);
   color: var(--text);
