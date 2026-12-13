@@ -754,7 +754,7 @@ test("model picker compares every timed model and only highlights same-route val
   await expect(diamonds).toHaveCount(13);
   await expect(page.locator('#triangle [data-model-id="exact-limit"]')).toHaveAttribute("data-value");
   await expect(page.locator('#triangle [data-model-id="boundary"]')).not.toHaveAttribute("data-value");
-  await expect(diamonds.first()).toHaveAttribute("aria-label", /B Professional/);
+  await expect(diamonds.first()).toHaveAttribute("aria-label", /B: Professional/);
   const split = page.locator('#triangle [data-model-id="split"]');
   await expect(split).not.toHaveAttribute("data-value");
   await expect(page.locator('#triangle [data-model-id="byok"]')).not.toHaveAttribute("data-value");
@@ -804,7 +804,7 @@ test("model picker spreads real tiers across the triangle and keeps unknown tier
   await page.goto("/static/choose-app.html");
   const dots = page.locator('#triangle [data-class="tier"]');
   await expect(dots).toHaveCount(5);
-  await expect(page.locator('#triangle [data-model-id="openai/gpt-6.1-sol"]')).toHaveAttribute("aria-label", /gpt-6.1-sol, A Advanced/);
+  await expect(page.locator('#triangle [data-model-id="openai/gpt-6.1-sol"]')).toHaveAttribute("aria-label", /gpt-6.1-sol, A: Advanced/);
   await expect(page.locator(".legend")).not.toContainText("Estimate");
   await expect(page.locator('#triangle [data-class="unknown"]')).toHaveCount(0);
   const heights = await dots.evaluateAll((nodes) => Object.fromEntries(nodes.map((el) =>
@@ -816,6 +816,7 @@ test("model picker spreads real tiers across the triangle and keeps unknown tier
   await expect(dots.locator(".model-caption")).toHaveCount(5);
   const rows = page.locator("#routeRows tr");
   await expect(rows).toHaveCount(5);
+  await expect(rows.filter({ hasText: "C: Efficient" })).toHaveCount(1);
   await expect(rows.filter({ hasText: "Unranked" })).toHaveCount(0);
   await page.locator("#privacy").selectOption("2");
   await expect(rows).toHaveCount(5);
@@ -823,10 +824,64 @@ test("model picker spreads real tiers across the triangle and keeps unknown tier
   await expect(dots).toHaveCount(5);
   await page.locator("#qualitySegments").getByRole("button", { name: /Advanced/ }).click();
   await expect(rows).toHaveCount(3);
-  await expect(rows.filter({ hasText: "A Advanced" })).toHaveCount(2);
-  await expect(rows.filter({ hasText: "AAA Frontier" })).toHaveCount(1);
+  await expect(rows.filter({ hasText: "A: Advanced" })).toHaveCount(2);
+  await expect(rows.filter({ hasText: "AAA: Frontier" })).toHaveCount(1);
   await expect(page.locator('#triangle [data-class="estimated"]')).toHaveCount(0);
   await expect(page.locator('#triangle [data-class="unknown"]')).toHaveCount(0);
+});
+
+test("model picker follows the closest rendered dot, including after collision spacing", async ({ page }) => {
+  await page.route("**/choose/catalog.json", async (route) => {
+    const payload = await (await route.fetch()).json();
+    payload.decisions = [];
+    payload.fusion_task = null;
+    const base = payload.models[0];
+    // Same price and timing: a weighted score would always recommend the frontier model.
+    payload.models = ["frontier", "one", "two", "three"].map((id, i) => ({
+      ...base, id, name: id,
+      quality: i ? { tier: "professional", score: 2 } : { tier: "frontier", score: 4 },
+      endpoints: [{
+        ...base.endpoints[0], zero_data_retention: id !== "two",
+        performance: { p50_ttft_ms: 100, estimated_ttlt_ms: 2000 },
+      }],
+    }));
+    await route.fulfill({ json: payload });
+  });
+  await page.goto("/static/choose-app.html");
+  const chart = page.locator("#triangle");
+  const top = page.locator(".model-card.top .model-id");
+  await expect(top).toHaveText("frontier");
+  await chart.scrollIntoViewIfNeeded();
+  const positions = () => chart.locator("[data-model-id]").evaluateAll((nodes) =>
+    Object.fromEntries(nodes.map((node) => {
+      const { e, f } = node.getScreenCTM();
+      return [node.dataset.modelId, { x: e, y: f }];
+    })));
+  const dots = await positions();
+  const scale = await chart.evaluate((svg) => svg.getScreenCTM().a);
+  // Outside the hit targets, on the blank side of the lowest dot.
+  const [nearest, point] = Object.entries(dots).sort((a, b) => b[1].y - a[1].y)[0];
+  await page.mouse.click(point.x, point.y + 32 * scale);
+  await expect(top).toHaveText(nearest);
+  await expect(page.locator("#timingList .timing-name").first()).toHaveText(nearest);
+  await expect(page.locator(".model-card.top .tier-label")).toHaveText("B: Professional");
+  await page.mouse.move(dots.one.x, dots.one.y);
+  await page.mouse.down();
+  await expect(top).toHaveText("one");
+  await page.mouse.move(dots.two.x, dots.two.y, { steps: 4 });
+  await page.mouse.up();
+  await expect(top).toHaveText("two");
+  expect(await positions()).toEqual(dots);
+  await chart.press("ArrowUp");
+  const closest = await chart.evaluate((svg) => {
+    const { e: x, f: y } = svg.lastElementChild.firstElementChild.getScreenCTM();
+    const distance = (node) => Math.hypot(node.getScreenCTM().e - x, node.getScreenCTM().f - y);
+    return [...svg.querySelectorAll("[data-model-id]")].sort((a, b) => distance(a) - distance(b))[0].dataset.modelId;
+  });
+  await expect(top).toHaveText(closest);
+  await page.locator("#privacy").selectOption("2");
+  await expect(chart.locator('[data-model-id="two"]')).toHaveCount(0);
+  await expect(top).not.toHaveText("two");
 });
 
 test("model picker shortlists graded highlights, searches the full list and follows curved edges", async ({ page }) => {
@@ -861,6 +916,7 @@ test("model picker shortlists graded highlights, searches the full list and foll
   await page.locator("#routeRows tr:visible button").click();
   await expect(chart.locator('[data-model-id="model-67"]')).toHaveCount(1);
   await expect(page.locator("#tooltip")).toContainText("model-67");
+  await expect(page.locator(".model-card.top .model-id")).toHaveText("model-67");
   await page.locator("#routeSearch").fill("model-120");
   await expect(page.locator("#routeEmpty")).toBeVisible();
   await chart.scrollIntoViewIfNeeded();
@@ -1034,7 +1090,7 @@ test("model picker keeps decisions separate from chat, privacy and tier claims",
   const rows = page.locator("#decisionRows");
   await expect(decision).toHaveCount(1);
   await expect(decision).toHaveAttribute("data-decision-tier", "graded");
-  await expect(decision).toHaveAttribute("aria-label", /B Professional/);
+  await expect(decision).toHaveAttribute("aria-label", /B: Professional/);
   const decisionHeight = await decision.evaluate((n) => n.transform.baseVal.getItem(0).matrix.f);
   expect(decisionHeight).toBeGreaterThan(350);
   expect(decisionHeight).toBeLessThan(607);

@@ -8,7 +8,7 @@
     return Number.isInteger(level) && level > 0 && level <= 4 ? level : 0;
   }
 
-  const DISPLAY_NAMES = ["Unranked", "C Efficient", "B Professional", "A Advanced", "AAA Frontier"];
+  const DISPLAY_NAMES = ["Unranked", "C: Efficient", "B: Professional", "A: Advanced", "AAA: Frontier"];
   const CURVE = 0.24;
   const VERTICES = {
     quality: { x: 500, y: 74 },
@@ -85,6 +85,7 @@
     metric: "ttlt",
     finishWeight: 0.6,
     domain: null,
+    byPosition: false,
     selected: null,
     comparison: null,
     preference: DEFAULT_MIX,
@@ -439,7 +440,7 @@
     }
     dom.linksLayer = svgElement("g", { "aria-hidden": "true" });
     dom.pointsLayer = svgElement("g");
-    dom.preferenceLayer = svgElement("g", { "aria-hidden": "true" });
+    dom.preferenceLayer = svgElement("g", { "aria-hidden": "true", "pointer-events": "none" });
     dom.triangle.append(dom.linksLayer, dom.pointsLayer, dom.preferenceLayer);
   }
 
@@ -697,8 +698,7 @@
     for (const route of routes) {
       const { row, pick } = comparisonRow(route);
       pick.addEventListener("click", () => {
-        state.selected = route.model.id;
-        render();
+        selectModel(route.model.id);
         dom.triangle.focus({ preventScroll: true });
         dom.triangle.scrollIntoView({ block: "center" });
         const bounds = route.point.getBoundingClientRect();
@@ -722,7 +722,32 @@
     dom.routeEmpty.hidden = visible !== 0;
   }
 
-  function drawChart(ranked) {
+  function layoutChat(weighted, routes) {
+    // Keep the shortlist fixed while dragging. A table pick may add one
+    // unfeatured dot, placed last so it cannot displace the existing ones.
+    const plotted = routes.filter((route) => route.featured);
+    const include = state.byPosition ? state.selected : weighted[0]?.model.id;
+    const extra = state.comparison.byId.get(include);
+    if (extra && !extra.featured) state.comparison.extra = extra;
+    if (state.comparison.extra) plotted.push(state.comparison.extra);
+    const positions = [];
+    for (const facts of plotted) {
+      const point = chartPoint(facts, positions);
+      positions.push({ ...point, facts });
+      if (facts.model.id === state.selected) state.preference = pointWeights(point.x, point.y);
+    }
+    const handle = barycentricPoint(state.preference);
+    if (!state.byPosition) return { positions, handle, ranked: weighted };
+    // Use the actual curved, collision-spaced coordinates. Weighted scores
+    // still break ties and order the remainder outside the visible chart.
+    const distances = new Map(positions.map(({ facts, x, y }) =>
+      [facts.model.id, facts.model.id === state.selected ? -1 : Math.hypot(x - handle.x, y - handle.y)]));
+    const distance = (facts) => distances.get(facts.model.id) ?? Number.MAX_VALUE;
+    const ranked = [...weighted].sort((a, b) => distance(a) - distance(b));
+    return { positions, handle, ranked };
+  }
+
+  function drawChart(weighted) {
     dom.linksLayer.replaceChildren();
     dom.pointsLayer.replaceChildren();
     dom.preferenceLayer.replaceChildren();
@@ -731,20 +756,16 @@
     dom.speedAxis.textContent = full ? "Speed" : "First token";
     dom.speedLabel.textContent = dom.speedAxis.textContent;
     dom.triangle.setAttribute("aria-label", `Intelligence by NYTE grade, low cost and speed by ${full ? "weighted start and estimated finish for 1,000 tokens" : "median time to first token"}`);
-    const timed = ranked.filter((facts) => facts.fastest);
+    const timed = weighted.filter((facts) => facts.fastest);
     const routes = drawComparison(timed, metric);
     dom.catalogCoverage.textContent = state.catalog.coverage[state.metric];
-    const plotted = routes.filter((route) => route.featured || route.model.id === state.selected
-      || route.model.id === ranked[0]?.model.id);
-    dom.chartSummary.textContent = `${plotted.length} graded chat model${plotted.length === 1 ? "" : "s"} plotted`;
+    const { positions, handle: preferencePoint, ranked } = layoutChat(weighted, routes);
+    dom.chartSummary.textContent = `${positions.length} graded chat model${positions.length === 1 ? "" : "s"} plotted`;
     dom.chartSummary.title = `${ranked.length - timed.length} without ${metric}`;
-    const preferencePoint = barycentricPoint(state.preference);
-    const positions = [];
-    for (const route of routes) route.row.classList.toggle("active", route.model.id === state.selected);
-    for (const facts of plotted) {
-      const point = chartPoint(facts, positions);
+    for (const route of routes) route.row.classList.toggle("active", state.byPosition && route.model.id === ranked[0]?.model.id);
+    for (const point of positions) {
+      const { facts } = point;
       const top = facts.model.id === ranked[0]?.model.id;
-      const selected = facts.model.id === state.selected;
       const detail = `${facts.model.name}, ${facts.displayTier}, ${speedText(facts)}`;
       const group = svgElement("g", {
         transform: `translate(${point.x},${point.y})`,
@@ -761,10 +782,7 @@
       facts.point = svgElement("circle", { r: 19, fill: "transparent" });
       group.appendChild(facts.point);
       if (top) {
-        group.appendChild(svgElement("circle", { r: radius + 8, fill: "none", stroke: "var(--text)", "stroke-width": 2, opacity: 0.75 }));
-      }
-      if (selected && !top) {
-        group.appendChild(svgElement("circle", { r: radius + 5, fill: "none", stroke: "var(--quality)", "stroke-width": 1.5, opacity: 0.7 }));
+        group.appendChild(svgElement("circle", { r: radius + 8, fill: "none", stroke: "var(--text)", "stroke-width": 2, opacity: 0.75, "pointer-events": "none" }));
       }
       const tier = facts.fastest.endpoint.privacy_tier;
       const color = facts.value ? "var(--value)" : tier >= 3 ? "var(--tee)" : tier >= 2 ? "var(--zdr)" : "var(--open)";
@@ -781,7 +799,8 @@
       caption.textContent = facts.model.name.replace(/^[^:]+: /, "");
       group.appendChild(caption);
       const popularity = 1 / (1 + (state.catalog.priority.get(facts.model.id) ?? Infinity));
-      positions.push({ ...point, caption, priority: selected ? 10 : top ? 9 : facts.displayLevel + popularity });
+      point.caption = caption;
+      point.priority = top ? 9 : facts.displayLevel + popularity;
       dom.pointsLayer.prepend(group);
       if (top) {
         dom.linksLayer.appendChild(svgElement("line", {
@@ -794,12 +813,17 @@
     labelPoints(positions.sort((a, b) => b.priority - a.priority), preferencePoint);
     const handle = svgElement("g", { transform: `translate(${preferencePoint.x},${preferencePoint.y})` });
     handle.appendChild(svgElement("circle", { r: 22, fill: "var(--text)", "fill-opacity": 0.12 }));
-    handle.appendChild(svgElement("circle", { r: 12, fill: "var(--yellow)", stroke: "var(--text)", "stroke-width": 3 }));
-    handle.appendChild(svgElement("circle", { r: 4, fill: "var(--text)" }));
+    if (state.selected) {
+      handle.appendChild(svgElement("circle", { r: 19, fill: "none", stroke: "var(--yellow)", "stroke-width": 4 }));
+    } else {
+      handle.appendChild(svgElement("circle", { r: 12, fill: "var(--yellow)", stroke: "var(--text)", "stroke-width": 3 }));
+      handle.appendChild(svgElement("circle", { r: 4, fill: "var(--text)" }));
+    }
     const label = svgElement("text", { x: 0, y: -27, fill: "var(--text)", "text-anchor": "middle", "font-size": 13, "font-weight": 800 });
     label.textContent = "YOU";
     handle.appendChild(label);
     dom.preferenceLayer.appendChild(handle);
+    return ranked;
   }
 
   function formatDollars(microdollars) {
@@ -830,6 +854,8 @@
   }
 
   function reasonFor(facts, ranked) {
+    if (facts.model.id === state.selected) return "your selection";
+    if (state.byPosition && facts.model.id === ranked[0]?.model.id && facts.fastest) return "closest on the chart";
     if (state.domain && facts.model.tags.includes(state.domain)) return `strong ${state.domain} fit`;
     if (facts.model.id === ranked[0]?.model.id) return "best match for your mix";
     if (state.preference.cost >= 0.45) return "low-cost qualifying route";
@@ -1033,13 +1059,13 @@
       f.blendedPrice = routePrice(f.pricedEndpoint);
     }
     const byMatch = (left, right) => right.matchScore - left.matchScore;
-    const ranked = state.preference.speed > 0
+    const weighted = state.preference.speed > 0
       ? [
         ...scoreFacts(timed).sort(byMatch),
         ...scoreFacts(facts.filter((f) => !f.fastest)).sort(byMatch),
       ]
       : scoreFacts(facts).sort(byMatch);
-    drawChart(ranked);
+    const ranked = drawChart(weighted);
     renderResults(ranked);
     renderPrivacyNote();
     dom.qualityWeight.textContent = String(Math.round(state.preference.quality * 100));
@@ -1105,6 +1131,9 @@
       return;
     }
     const result = classifyTask(text);
+    state.selected = null;
+    state.byPosition = false;
+    state.comparison = null;
     state.quality = result.quality;
     state.domain = result.domain;
     state.speed = result.speed;
@@ -1126,13 +1155,24 @@
     return point.matrixTransform(dom.triangle.getScreenCTM().inverse());
   }
 
+  function selectModel(id) {
+    state.byPosition = true;
+    state.selected = id;
+    render();
+  }
+
   function updatePreferenceFromPointer(event) {
     const point = svgPoint(event);
+    state.byPosition = true;
+    state.selected = null;
     state.preference = pointWeights(point.x, point.y);
     render();
   }
 
   function adjustPreference(axis, amount) {
+    state.byPosition = true;
+    state.selected = null;
+    hideTooltip();
     const next = { ...state.preference };
     if (axis === "balanced") {
       state.preference = { quality: 1 / 3, cost: 1 / 3, speed: 1 / 3 };
@@ -1156,21 +1196,21 @@
 
   function wireChart() {
     dom.triangle.addEventListener("pointerdown", (event) => {
+      state.dragging = true;
+      dom.triangle.setPointerCapture?.(event.pointerId);
       const modelNode = event.target.closest?.("[data-model-id]");
       if (modelNode) {
-        state.selected = modelNode.dataset.modelId;
-        render();
+        selectModel(modelNode.dataset.modelId);
         const facts = state.comparison.byId.get(state.selected);
         if (facts) renderTooltip(facts, event.clientX, event.clientY);
         return;
       }
       hideTooltip();
-      state.dragging = true;
-      dom.triangle.setPointerCapture?.(event.pointerId);
       updatePreferenceFromPointer(event);
     });
     dom.triangle.addEventListener("pointermove", (event) => {
       if (state.dragging) {
+        hideTooltip();
         updatePreferenceFromPointer(event);
         return;
       }
