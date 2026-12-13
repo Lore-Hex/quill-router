@@ -167,6 +167,8 @@ from trusted_router.provider_locations import (
     provider_model_locations,
 )
 from trusted_router.provider_precision import endpoint_precision_metadata
+from trusted_router.public_analytics_snapshots import snapshot_time_utc
+from trusted_router.public_catalog_aliases import canonical_public_provider_slug
 from trusted_router.public_model_history import (
     HISTORY_PAGES,
     SEARCH_VISIBLE_PAIRS,
@@ -5549,10 +5551,16 @@ def public_providers_html(settings: Settings) -> str:
     )
 
 
+def _public_provider(slug: str) -> Provider | None:
+    provider = PROVIDERS.get(canonical_public_provider_slug(slug.strip(), PROVIDERS))
+    return provider if provider and not provider.internal_only else None
+
+
 def public_provider_detail_html(settings: Settings, provider_slug: str) -> str | None:
-    provider = PROVIDERS.get(provider_slug)
-    if provider is None or provider.internal_only:
+    provider = _public_provider(provider_slug)
+    if provider is None:
         return None
+    provider_slug = provider.slug
     test_mode = settings.environment == "test"
     served_models = _provider_model_rows(provider_slug, test_mode=test_mode)
     provider_faq_items = _provider_faq_items(provider, model_count=len(served_models))
@@ -6099,14 +6107,14 @@ def public_model_section_html(settings: Settings, model_id: str, section: str) -
         # Stable sorting leaves routes without sufficient throughput evidence
         # in their original order, after the measured comparison routes.
         measured = sorted(measured, key=lambda row: -(_measured_throughput(row) or 0))
-        performance_summary = _model_speed_summary(model, measured)
         speed_rows = [row for row in measured if _measured_throughput(row) is not None]
         completion_rows = sorted(
             (row for row in measured if _has_measured_completion(row)),
             key=lambda row: row["p50_completion_ms"],
         )
-        if measured and (generated_at := measured[0].get("snapshot_at")):
-            snapshot_at = datetime.fromisoformat(generated_at).astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
+        performance_summary = _model_speed_summary(model, measured, speed_rows, completion_rows)
+        if measured and (generated_at := snapshot_time_utc(measured[0].get("snapshot_at"))):
+            snapshot_at = generated_at.strftime("%Y-%m-%d %H:%M UTC")
     section_indexable = _model_section_indexable(model, section, measured)
     model_view = _model_detail_view(model, active_section=section, test_mode=test_mode)
     hero_label, hero_pitch = _model_hero(model, model_view)
@@ -6135,6 +6143,7 @@ def public_model_section_html(settings: Settings, model_id: str, section: str) -
             performance_summary=performance_summary,
             measured_throughput=_measured_throughput,
             has_measured_completion=_has_measured_completion,
+            public_provider=_public_provider,
             provider_display_name=_provider_display_name,
             speed_rows=speed_rows,
             completion_rows=completion_rows,
@@ -7730,39 +7739,36 @@ def _has_throughput_comparison(measured: Sequence[Mapping[str, Any]]) -> bool:
     }) >= 2
 
 
-def _model_speed_summary(model: Model, measured: Sequence[dict[str, Any]]) -> str | None:
-    throughput = [row for row in measured if _measured_throughput(row) is not None]
-    if not _has_throughput_comparison(throughput):
-        return None
-
+def _model_speed_summary(
+    model: Model,
+    measured: Sequence[dict[str, Any]],
+    speed_rows: Sequence[dict[str, Any]],
+    completion_rows: Sequence[dict[str, Any]],
+) -> str | None:
+    """Use the charts' ranked rows so ties and partial snapshots agree."""
     def host(row: Mapping[str, Any]) -> str:
         slug = str(row["provider"])
-        provider = PROVIDERS.get(slug)
-        return provider.name if provider else slug
+        provider = _public_provider(slug)
+        return provider.name if provider else _provider_display_name(slug)
 
-    fastest = max(throughput, key=lambda row: float(row["p50_tokens_per_second"]))
-    summary = (
-        f"Fastest measured host for {model.name}: {host(fastest)} "
-        f"at {float(fastest['p50_tokens_per_second']):.0f} tok/s"
-    )
-    ttft = [row for row in measured if row.get("p50_ttft_ms") is not None and int(row.get("ttft_sample_count") or 0) >= 2]
-    if len(ttft) >= 2:
-        lowest = min(ttft, key=lambda row: float(row["p50_ttft_ms"]))
-        summary += f"; lowest p50 TTFT: {host(lowest)} at {float(lowest['p50_ttft_ms']):.0f} ms"
-    completion = [
-        row for row in throughput
-        if row.get("p50_completion_ms") is not None
-        and row.get("p50_completion_output_tokens") is not None
-    ]
-    if len({row["provider"] for row in completion}) >= 2:
-        first_finished = min(completion, key=lambda row: float(row["p50_completion_ms"]))
+    summary = ""
+    if len(speed_rows) >= 2:
+        fastest = speed_rows[0]
+        summary = (
+            f"Fastest measured host for {model.name}: {host(fastest)} "
+            f"at {float(fastest['p50_tokens_per_second']):.0f} tok/s"
+        )
+        ttft = [row for row in measured if row.get("p50_ttft_ms") is not None and int(row.get("ttft_sample_count") or 0) >= 2]
+        if len(ttft) >= 2:
+            lowest = min(ttft, key=lambda row: float(row["p50_ttft_ms"]))
+            summary += f"; lowest p50 TTFT: {host(lowest)} at {float(lowest['p50_ttft_ms']):.0f} ms"
+    if len(completion_rows) >= 2:
+        first_finished = completion_rows[0]
         tokens = round(float(first_finished["p50_completion_output_tokens"]))
         seconds = float(first_finished["p50_completion_ms"]) / 1000
-        summary += (
-            f"; fastest to complete a ~{tokens}-token response: "
-            f"{host(first_finished)} at {seconds:.1f} s"
-        )
-    return summary + "."
+        summary += "; fastest" if summary else "Fastest"
+        summary += f" to complete a ~{tokens}-token response: {host(first_finished)} at {seconds:.1f} s"
+    return summary + "." if summary else None
 
 
 def _model_section_description(model: Model, section: str, *, measured_hosts: int = 0) -> str:

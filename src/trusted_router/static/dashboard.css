@@ -757,7 +757,7 @@ input, select { width:100%; border:1px solid var(--line); border-radius:var(--tr
   padding:6px 0;
   border-top:1px solid var(--border-hairline);
 }
-.performance-row a { flex:0 0 25%; min-width:0; font-weight:600; }
+.performance-provider { flex:0 0 25%; min-width:0; font-weight:600; }
 .performance-row .rollup-bar-track {
   position:relative;
   flex:1;
@@ -767,7 +767,26 @@ input, select { width:100%; border:1px solid var(--line); border-radius:var(--tr
 }
 .performance-row:first-of-type .rollup-bar-track { color:var(--tr-color-accent-base); }
 .performance-row .rollup-bar-fill { min-width:0; background:currentcolor; }
-.performance-p95 { position:absolute; left:0; top:0; opacity:.4; }
+.performance-row .performance-p95 {
+  position:absolute;
+  left:0;
+  top:0;
+  background:transparent;
+}
+.performance-p95::before {
+  content:"";
+  display:block;
+  height:100%;
+  background:currentcolor;
+  opacity:.4;
+}
+.performance-p95::after {
+  content:"";
+  position:absolute;
+  inset:0 0 0 auto;
+  width:3px;
+  background:var(--tr-color-text-primary);
+}
 .performance-value { width:6em; text-align:right; font-variant-numeric:tabular-nums; }
 .performance-completion .performance-value { width:10em; max-width:44%; }
 .performance-value .lb-sample-count { display:block; margin:0; font-size:12px; }
