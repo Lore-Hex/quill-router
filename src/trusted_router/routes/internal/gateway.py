@@ -6637,7 +6637,12 @@ def _select_authorized_endpoint(
     if selected_model_id not in authorized_model_ids:
         return None
     model = MODELS.get(selected_model_id)
-    return default_endpoint_for_model(model) if model is not None else None
+    default_endpoint = default_endpoint_for_model(model) if model is not None else None
+    if default_endpoint is None:
+        return None
+    if authorized_endpoint_ids and default_endpoint.id not in authorized_endpoint_ids:
+        return None
+    return default_endpoint
 
 
 # The reason= of the designed 503 a settle or refund answers when its
