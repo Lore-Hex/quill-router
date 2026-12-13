@@ -605,6 +605,13 @@ func (e *Edge) decide(w http.ResponseWriter, r *http.Request, at time.Time, mark
 	dp.count(func(t *decideTally) { t.insertCall.add(committed.Sub(insertStarted)) })
 	if outcome == store.Inserted || outcome == store.Landed {
 		durable = true
+		if call == nil {
+			// Why this answer goes out with no ticket asked for (step 1
+			// of docs/design/fast-admission-terminals.md): a settle with
+			// none comes on the older wire, which Go will not answer.
+			why := unaskedTicket(d)
+			dp.count(func(t *decideTally) { t.tickets[why]++ })
+		}
 		if ticket := dp.awaitTicket(call, committed, budget); ticket != nil {
 			if ticketed, err := composed.WithTicket(*ticket); err == nil {
 				composed = ticketed

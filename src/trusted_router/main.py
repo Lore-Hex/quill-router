@@ -273,19 +273,20 @@ def _configure_application_logging() -> None:
     app_logger.disabled = False
     app_logger.setLevel(logging.INFO)
     app_logger.propagate = True
-    if any(
+    if not any(
         getattr(handler, _APP_CONSOLE_HANDLER_MARKER, False)
         for handler in app_logger.handlers
     ):
-        return
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setLevel(logging.INFO)
+        handler.setFormatter(
+            _ApplicationConsoleFormatter("%(levelname)s %(name)s %(message)s")
+        )
+        setattr(handler, _APP_CONSOLE_HANDLER_MARKER, True)
+        app_logger.addHandler(handler)
+    from trusted_router.services import shape_counts
 
-    handler = logging.StreamHandler(sys.stderr)
-    handler.setLevel(logging.INFO)
-    handler.setFormatter(
-        _ApplicationConsoleFormatter("%(levelname)s %(name)s %(message)s")
-    )
-    setattr(handler, _APP_CONSOLE_HANDLER_MARKER, True)
-    app_logger.addHandler(handler)
+    shape_counts.start()
 
 
 def _v2_install_hook(app: Any, settings: Settings, backend: Any, workspace: str) -> None:

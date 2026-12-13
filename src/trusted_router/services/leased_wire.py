@@ -1,0 +1,146 @@
+"""Which wire a leased settle came on, and what its authorize said of a ticket.
+
+Step 1 of docs/design/fast-admission-terminals.md (section 8). Stage B's edge
+answers a settle only when it carries a live ticket (section 5.1), so what it
+can take is the share of leased settles that came on `async-v1` with one, and
+the rest say what to build first. Two kinds are counted in memory and written
+once a minute by each process, with the settle and heartbeat kinds
+(services/shape_counts.py):
+
+    INFO trusted_router.services.shape_counts metric=leased_wire more=<0|1> counts={"<kind>":<n>,...}
+
+- `settle wire=<async-v1|older> age=<live|expired|unknown> seq=<0|1|2-9|10+>`,
+  once for each leased settle the lease let win, where its records are
+  written: by the request, or by the drain that writes them for it. `age`
+  is an estimate of whether a ticket would still have verified when the
+  settle arrived: the hold's age then, by the row's creation time, against
+  the time a ticket is good for after it is issued (its life less the
+  minute it is backdated by, services/async_settle.py). The row is created
+  within the authorize that would issue the ticket, so the two differ by
+  less than that request took. A settle that came on the older wire `live`
+  could have carried a ticket had one been issued and used, and one that
+  came `expired` could not, whatever its authorize said. A settle the drain
+  finishes is aged by when its intent was written, and with memory handoff
+  on that is after the route answered: such a settle can read `expired`
+  though it arrived live, never the other way. `seq` is the last
+  heartbeat on the row this settle read, by class: how long a stream it
+  ended. A heartbeat written while the settle ran is not in it.
+- `settle_after_close wire=... age=... seq=...`, the same, for a settle
+  whose lease had closed before it asked: the lease's books already held the
+  outcome (the auditor's reap at the hold's end of life, or this settle's
+  earlier try through the drain log), so this terminal did not win it.
+- `authorize async=<outcome>`, once for each leased hold Python's authorize
+  answered (the edge's own answers are in its minute line's `tickets`, and
+  Python's `async_settle_edge_ticket` line says why it declined one the
+  edge asked for): `ticket` (issued, eligible), `ticket_ineligible`
+  (issued, but admission said not now), `not_admitted` (a snapshot and no
+  ticket: admission is off for the workspace, the hold or the region),
+  `false_only` (the request's own shape, or no authority to sign),
+  `replay`, and `no_header` (the gateway did not ask).
+
+Neither kind carries an authorization, a workspace, a key, or anything the
+request sent, and counting one cannot fail its caller.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+from collections.abc import Mapping
+from typing import Any
+
+from trusted_router.config import Settings
+from trusted_router.services import shape_counts
+from trusted_router.storage_models import GatewayAuthorization
+
+WIRE_ASYNC = "async-v1"
+WIRE_OLDER = "older"
+
+
+def _instant(value: str | None) -> dt.datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(value)  # a trailing Z included
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=dt.UTC)
+
+
+def ticket_seconds(settings: Settings) -> int:
+    """How long after it is issued a ticket verifies: its window is
+    backdated whole, so its life less the backdating."""
+    from trusted_router.services.async_settle import TICKET_CLOCK_SKEW_ALLOWANCE_SECONDS
+
+    return int(settings.async_settle_ticket_ttl_seconds) - TICKET_CLOCK_SKEW_ALLOWANCE_SECONDS
+
+
+def ticket_age(
+    authorization: GatewayAuthorization, settings: Settings, *, arrived_at: dt.datetime | str | None = None,
+) -> str:
+    """Whether a ticket issued at the hold's authorize would still have
+    verified when its settle arrived: `arrived_at`, read before the settle
+    was worked on, or now."""
+    created = _instant(authorization.created_at)
+    if arrived_at is None:
+        arrived: dt.datetime | None = dt.datetime.now(dt.UTC)
+    elif isinstance(arrived_at, dt.datetime):
+        arrived = arrived_at if arrived_at.tzinfo is not None else arrived_at.replace(tzinfo=dt.UTC)
+    else:
+        arrived = _instant(arrived_at)
+    if created is None or arrived is None:
+        return "unknown"
+    return "live" if (arrived - created).total_seconds() < ticket_seconds(settings) else "expired"
+
+
+def heartbeats(seq: int | None) -> str:
+    """A stream's last heartbeat sequence, by class."""
+    if not seq or seq < 1:
+        return "0"
+    return "1" if seq == 1 else "2-9" if seq < 10 else "10+"
+
+
+def settled(
+    authorization: GatewayAuthorization, *, wire: str, settings: Settings,
+    arrived_at: dt.datetime | str | None = None, closed: bool = False,
+) -> None:
+    """A leased settle whose records were just written: one the lease let
+    win, or, `closed`, one its closed lease had already decided."""
+    try:
+        if authorization.fastpath_envelope is None:
+            return
+        age = ticket_age(authorization, settings, arrived_at=arrived_at)
+        shape_counts.LEASED.add(
+            f"{'settle_after_close' if closed else 'settle'}"
+            f" wire={WIRE_ASYNC if wire == WIRE_ASYNC else WIRE_OLDER} age={age}"
+            f" seq={heartbeats(authorization.heartbeat_seq)}"
+        )
+    except Exception:  # noqa: BLE001, S110 - a count never fails a settle
+        pass
+
+
+def authorize_outcome(*, header: bool, replay: bool, additions: Mapping[str, Any]) -> str:
+    if not header:
+        return "no_header"
+    if replay:
+        return "replay"
+    if additions.get("async_eligible") is True:
+        return "ticket"
+    if "settlement_ticket" in additions:
+        return "ticket_ineligible"
+    if "billing_snapshot" in additions:
+        return "not_admitted"
+    return "false_only"
+
+
+def authorized(
+    authorization: GatewayAuthorization, *, header: bool, replay: bool, additions: Mapping[str, Any],
+) -> None:
+    """A leased hold Python's authorize answered, and what it said of a ticket."""
+    try:
+        if authorization.fastpath_envelope is None:
+            return
+        shape_counts.LEASED.add(
+            "authorize async=" + authorize_outcome(header=header, replay=replay, additions=additions)
+        )
+    except Exception:  # noqa: BLE001, S110 - a count never fails an authorize
+        pass

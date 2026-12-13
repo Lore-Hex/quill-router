@@ -199,7 +199,32 @@ class DrainingServer(uvicorn.Server):
             faulthandler.cancel_dump_traceback_later()
             if self._stall_diagnostics is not None:
                 self._stall_diagnostics.stop()
+        # Ask the daemon for the minute's counts before draining, without
+        # waiting (this thread still answers requests in flight). Wait for
+        # what arrived during the drain only after it completed cleanly:
+        # uvicorn's shutdown returns normally on force_exit without waiting,
+        # and leaves connections or tasks behind if graceful shutdown times out.
+        _minute_counts("ask_for_lines")
         await super().shutdown(sockets=sockets)
+        if (
+            not self.force_exit
+            and not self.server_state.connections
+            and not self.server_state.tasks
+        ):
+            _minute_counts("last_lines")
+
+
+def _minute_counts(ask: str) -> None:
+    """Have services/shape_counts write what it has counted. Looked up, not
+    imported: a process that never counted never loaded it, and has nothing
+    to write. Its own thread writes the lines, never this one."""
+    counts = sys.modules.get("trusted_router.services.shape_counts")
+    if counts is None:
+        return
+    try:
+        getattr(counts, ask)()
+    except Exception:  # noqa: BLE001, S110 - a count's line never holds up a shutdown
+        pass
 
 
 def build_config(environ: dict[str, str] | None = None) -> uvicorn.Config:
