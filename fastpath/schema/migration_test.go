@@ -336,7 +336,7 @@ func TestATableMadeBeforeItsColumnGainsIt(t *testing.T) {
 			t.Fatalf("the rerun applied %q", got[1:])
 		}
 	}
-	if columns != 1 {
-		t.Fatalf("fastpath.sql gives its tables %d columns later, and the test expects tr_lease_hold.ceiling", columns)
+	if columns != 2 {
+		t.Fatalf("fastpath.sql gives its tables %d columns later, and the test expects tr_lease.admit_floor and tr_lease_hold.ceiling", columns)
 	}
 }

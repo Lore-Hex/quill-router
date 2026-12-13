@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -281,7 +283,11 @@ func TestARowGivenItsLeaseLaterIsFoundFromThen(t *testing.T) {
 }
 
 // TestAZeroReapIsFoundByItsMarkAlone: the gate's query reads the index of
-// rows whose refund was a zero reap's, and finds no other row.
+// rows whose refund was a zero reap's, and finds no other row. The mark is
+// the refund's commit time, which Spanner writes, and it is the mark the
+// index is over: a row with a generation and no mark is not found, and one
+// with the mark and no generation yet (section 4.4: the refund may come
+// before the settle that brings one) is.
 func TestAZeroReapIsFoundByItsMarkAlone(t *testing.T) {
 	if emulator == nil {
 		t.Skip(skipped)
@@ -290,23 +296,110 @@ func TestAZeroReapIsFoundByItsMarkAlone(t *testing.T) {
 	if anyZeroReap(t) {
 		t.Skip("another test's zero reap is in the shared database")
 	}
-	id := storetest.UniqueID("gwa")
-	insertAuthorization(t, id, time.Now().UTC(), map[string]any{"settled": true})
+	marked, generated := storetest.UniqueID("gwa"), storetest.UniqueID("gwa")
+	// Left as it was found, for a test that asks after this one.
+	defer func() {
+		if _, err := shared.Apply(ctx, []*spanner.Mutation{
+			spanner.Delete("tr_gateway_authorization", spanner.Key{marked}),
+			spanner.Delete("tr_gateway_authorization", spanner.Key{generated})}); err != nil {
+			t.Error(err)
+		}
+	}()
+	insertAuthorization(t, marked, time.Now().UTC(), map[string]any{"settled": true})
+	insertAuthorization(t, generated, time.Now().UTC(), map[string]any{"settled": true})
 	if anyZeroReap(t) {
 		t.Fatal("a settled row with no mark is found")
 	}
-	at := time.Now().UTC()
+	// A generation and no mark: an ordinary settle's row.
 	if _, err := shared.Apply(ctx, []*spanner.Mutation{spanner.Update("tr_gateway_authorization",
-		[]string{"authorization_id", "zero_reap_at", "finalized_generation_id"},
-		[]any{id, at, "gen-" + id})}); err != nil {
+		[]string{"authorization_id", "finalized_generation_id"}, []any{generated, "gen-" + generated})}); err != nil {
+		t.Fatal(err)
+	}
+	if anyZeroReap(t) {
+		t.Fatal("a row with a generation and no mark is found")
+	}
+	// The mark and no generation, written as its writers will: the commit's
+	// own time, which only a column that allows it takes.
+	committed, err := shared.Apply(ctx, []*spanner.Mutation{spanner.Update("tr_gateway_authorization",
+		[]string{"authorization_id", "zero_reap_at"}, []any{marked, spanner.CommitTimestamp})})
+	if err != nil {
 		t.Fatal(err)
 	}
 	if !anyZeroReap(t) {
 		t.Fatal("the marked row is not found")
 	}
-	// Left as it was found, for a test that asks after this one.
-	if _, err := shared.Apply(ctx, []*spanner.Mutation{spanner.Delete("tr_gateway_authorization", spanner.Key{id})}); err != nil {
+	row, err := shared.Single().ReadUsingIndex(ctx, "tr_gateway_authorization", "tr_gateway_authorization_by_zero_reap",
+		spanner.AllKeys(), []string{"authorization_id", "zero_reap_at"}).Next()
+	if err != nil {
 		t.Fatal(err)
+	}
+	var id string
+	var at time.Time
+	if err := row.Columns(&id, &at); err != nil {
+		t.Fatal(err)
+	}
+	if id != marked || !at.Equal(committed) {
+		t.Fatalf("the index's entry: %s at %v, want %s at the commit's %v", id, at, marked, committed)
+	}
+	// The same by the statement its writers may use instead.
+	if _, err := shared.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
+		_, err := txn.Update(ctx, spanner.Statement{
+			SQL:    "UPDATE tr_gateway_authorization SET zero_reap_at = PENDING_COMMIT_TIMESTAMP() WHERE authorization_id = @id",
+			Params: map[string]any{"id": generated}})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestTheIndexesAreOverTheColumnsThePlanNames: each new index's key, in
+// order, and what it stores, as the database has them. A seek answers the
+// same for more than one index over a test's few rows; this does not.
+func TestTheIndexesAreOverTheColumnsThePlanNames(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	want := map[string][]string{
+		"tr_gateway_authorization_by_lease":     {"1 lease_id ASC", "2 settled ASC", "stored created_at"},
+		"tr_gateway_authorization_by_zero_reap": {"1 zero_reap_at ASC"},
+		"tr_lease_by_retirement":                {"1 state ASC", "2 retire_at ASC"},
+	}
+	got := map[string][]string{}
+	it := shared.Single().Query(context.Background(), spanner.Statement{SQL: `
+		SELECT index_name, column_name, ordinal_position, column_ordering
+		  FROM information_schema.index_columns
+		 WHERE table_schema = '' AND index_name IN UNNEST(@names)
+		 ORDER BY index_name, ordinal_position IS NULL, ordinal_position, column_name`,
+		Params: map[string]any{"names": []string{"tr_gateway_authorization_by_lease",
+			"tr_gateway_authorization_by_zero_reap", "tr_lease_by_retirement"}}})
+	defer it.Stop()
+	for {
+		row, err := it.Next()
+		if err == iterator.Done {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		var index, column string
+		var position spanner.NullInt64
+		var ordering spanner.NullString
+		if err := row.Columns(&index, &column, &position, &ordering); err != nil {
+			t.Fatal(err)
+		}
+		entry := "stored " + column
+		if position.Valid {
+			entry = fmt.Sprintf("%d %s %s", position.Int64, column, ordering.StringVal)
+		}
+		got[index] = append(got[index], entry)
+	}
+	for index, columns := range want {
+		if !slices.Equal(got[index], columns) {
+			t.Errorf("%s is over %q, want %q", index, got[index], columns)
+		}
+	}
+	if len(got) != len(want) {
+		t.Errorf("the indexes read: %v", got)
 	}
 }
 
@@ -384,4 +477,129 @@ func TestALeaseIsListedByItsStateUntilItIsRetired(t *testing.T) {
 	only("closed")
 	update([]string{"retire_at"}, []any{now})
 	only("")
+}
+
+// unretired lists the workspace's leases that are not retired, a state at
+// a time, as the census does, by the reads it is given.
+func unretired(t *testing.T, ws string, read func(state string) *spanner.RowIterator, between func(state string)) []string {
+	t.Helper()
+	var out []string
+	for _, state := range []string{"closed", "draining", "open"} {
+		it := read(state)
+		for {
+			row, err := it.Next()
+			if err == iterator.Done {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var workspace, lease string
+			if err := row.Columns(&workspace, &lease); err != nil {
+				t.Fatal(err)
+			}
+			if workspace == ws {
+				out = append(out, lease+" "+state)
+			}
+		}
+		it.Stop()
+		between(state)
+	}
+	return out
+}
+
+// TestTheCensusListsTheLeasesAtOneTime: the leases not yet retired are
+// listed a state at a time, and a lease that changes state between two of
+// those reads is in neither when each read takes its own time. So the
+// census reads every state in one read-only transaction, at one time
+// (section 4.1): the lease is listed as it was then.
+func TestTheCensusListsTheLeasesAtOneTime(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	ctx := context.Background()
+	columns := []string{"workspace_id", "lease_id"}
+	for _, oneTime := range []bool{false, true} {
+		ws, id := storetest.UniqueID("ws"), storetest.UniqueID("ls")
+		now := time.Now().UTC()
+		if _, err := shared.Apply(ctx, []*spanner.Mutation{spanner.InsertMap("tr_lease", map[string]any{
+			"workspace_id": ws, "lease_id": id, "region": "r", "workspace_shard": int64(0), "owner_node": "n",
+			"owner_epoch": int64(1), "state": "draining", "granted": int64(10), "allocation": int64(10),
+			"expiry": now.Add(time.Minute), "key_status_version": int64(0),
+			"fence_time": now.Add(time.Minute), "drained_by": "auditor"})}); err != nil {
+			t.Fatal(err)
+		}
+		// The lease closes, kept by an open row, after the closed leases are
+		// read and before the draining ones.
+		closes := func(state string) {
+			if state != "closed" {
+				return
+			}
+			if _, err := shared.Apply(ctx, []*spanner.Mutation{spanner.Update("tr_lease",
+				[]string{"workspace_id", "lease_id", "state", "closed_at", "close_kind"},
+				[]any{ws, id, "closed", now, "auditor"})}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		key := func(state string) spanner.KeySet { return spanner.Key{state, spanner.NullTime{}}.AsPrefix() }
+		var got []string
+		if oneTime {
+			txn := shared.ReadOnlyTransaction()
+			got = unretired(t, ws, func(state string) *spanner.RowIterator {
+				return txn.ReadUsingIndex(ctx, "tr_lease", "tr_lease_by_retirement", key(state), columns)
+			}, closes)
+			txn.Close()
+		} else {
+			got = unretired(t, ws, func(state string) *spanner.RowIterator {
+				return shared.Single().ReadUsingIndex(ctx, "tr_lease", "tr_lease_by_retirement", key(state), columns)
+			}, closes)
+		}
+		want := []string{}
+		if oneTime {
+			want = []string{id + " draining"}
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("read at one time (%v), the lease is listed as %q, want %q", oneTime, got, want)
+		}
+	}
+}
+
+// TestALeasesFloorIsReadWithItsRetirement: the floor is a cell of the
+// lease's own row, beside the retirement a leased insert already reads, so
+// the insert's one read has both; no lease has one until a census sets it.
+func TestALeasesFloorIsReadWithItsRetirement(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	ctx := context.Background()
+	ws, id := storetest.UniqueID("ws"), storetest.UniqueID("ls")
+	now := time.Now().UTC()
+	if _, err := shared.Apply(ctx, []*spanner.Mutation{spanner.InsertMap("tr_lease", map[string]any{
+		"workspace_id": ws, "lease_id": id, "region": "r", "workspace_shard": int64(0), "owner_node": "n",
+		"owner_epoch": int64(1), "state": "open", "granted": int64(10), "allocation": int64(10),
+		"expiry": now.Add(time.Minute), "key_status_version": int64(0)})}); err != nil {
+		t.Fatal(err)
+	}
+	read := func() (retire, floor spanner.NullTime) {
+		t.Helper()
+		row, err := shared.Single().ReadRow(ctx, "tr_lease", spanner.Key{ws, id}, []string{"retire_at", "admit_floor"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := row.Columns(&retire, &floor); err != nil {
+			t.Fatal(err)
+		}
+		return retire, floor
+	}
+	if retire, floor := read(); retire.Valid || floor.Valid {
+		t.Fatalf("a new lease's retirement and floor: %v, %v", retire, floor)
+	}
+	cutoff := now.Add(-time.Hour).Truncate(time.Microsecond)
+	if _, err := shared.Apply(ctx, []*spanner.Mutation{spanner.Update("tr_lease",
+		[]string{"workspace_id", "lease_id", "admit_floor"}, []any{ws, id, cutoff})}); err != nil {
+		t.Fatal(err)
+	}
+	if retire, floor := read(); retire.Valid || !floor.Valid || !floor.Time.Equal(cutoff) {
+		t.Fatalf("the lease's retirement and floor once a census set it: %v, %v", retire, floor)
+	}
 }

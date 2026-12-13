@@ -31,8 +31,10 @@
 # table made by an earlier update: twenty updates, each waited on, and six
 # of them index builds, which add schema versions Spanner keeps and throttles
 # on, and whose version changes can abort a transaction in flight, which its
-# client retries. The tables are empty and nothing reads or writes them yet.
-# Reruns apply nothing.
+# client retries. The tables were empty and unread when that was written.
+# They are not now: an index added since (tr_lease_by_retirement) is built
+# over the leases that exist, and a column added since is nullable with no
+# default, which writes no row. Reruns apply nothing.
 #
 # A column a table gains later is nullable and has no default, so it needs
 # no backfill, and a database whose table predates it gets it from the same
@@ -205,6 +207,18 @@ else
   log "tr_lease_by_retirement: created"
 fi
 wait_index_read_write tr_lease_by_retirement
+
+# Section 4.1: the earliest admission a lease still takes. The census that
+# asks whether an open row was admitted before a time sets it in the
+# transaction that looks, and a leased insert reads it with retire_at, so a
+# row the census did not see cannot be written after it looked. Nullable,
+# no default: no lease's row is written by adding it.
+if column_exists tr_lease admit_floor; then
+  log "tr_lease.admit_floor: already present"
+else
+  apply_ddl "ALTER TABLE tr_lease ADD COLUMN admit_floor TIMESTAMP"
+  log "tr_lease.admit_floor: added"
+fi
 
 if table_exists tr_lease_donor; then
   log "tr_lease_donor: already present"

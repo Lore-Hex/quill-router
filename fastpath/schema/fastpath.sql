@@ -153,7 +153,7 @@ CREATE TABLE tr_gateway_authorization (
     invocation_nonce STRING(64),
     gateway_request_id STRING(37),
     lease_id STRING(32),
-    zero_reap_at TIMESTAMP,
+    zero_reap_at TIMESTAMP OPTIONS (allow_commit_timestamp=true),
     finalized_generation_id STRING(128)
   ) PRIMARY KEY (authorization_id);
 
@@ -281,6 +281,14 @@ CREATE UNIQUE INDEX tr_lease_by_id ON tr_lease (lease_id);
 -- retired) here each minute; a retired lease's entry sorts after those, and
 -- the seek does not read it.
 CREATE INDEX tr_lease_by_retirement ON tr_lease (state, retire_at);
+
+-- The earliest admission a lease still takes (section 4.1): an authorization
+-- whose created_at is before it is not written under this lease. The census
+-- that asks whether an open row was admitted before a time sets it, in the
+-- transaction that looks, so a row it did not see cannot be written after
+-- it looked. NULL until a census sets it, and it only rises. Added to the
+-- table after it was first applied.
+ALTER TABLE tr_lease ADD COLUMN admit_floor TIMESTAMP;
 
 -- The allocation per donor shard (§4.2). The spike's choice of form: a row
 -- per donor, so each of the three writers' arithmetic is one conditional

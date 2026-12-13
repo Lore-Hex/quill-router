@@ -10,7 +10,7 @@ SOURCE_DIGESTS = {'scripts/deploy/infra.sh': '8fa8fd928a979facb20c9f3eb737c7c408
  'scripts/deploy/migrate_async_settle_drain_health.sh': '588828c2e795532cf485fd3c771bf524a133015d57e0bdfad0d3208fc62bfb61',
  'scripts/deploy/migrate_clickhouse_node_role.sh': 'f99add3916f65e14ba3d61fb02c027553a8ba1bbb9319ca744d9ae5894006254',
  'scripts/deploy/migrate_entity_ttl.sh': 'ad4f59b3608ff39a158244b71405ed427b5e47542665afb85370afd2cbebaa9f',
- 'scripts/deploy/migrate_fastpath.sh': '4bb459e362bfbe68b10b744ebe0ecb51036782d1d94e127e29577efd9004c31a',
+ 'scripts/deploy/migrate_fastpath.sh': '926320fa133b511fe2087de81738b5364555ebe9b6064d864b89a8041803fc62',
  'scripts/deploy/migrate_gateway_request_index.sh': '5b9a4b18007649f3108214ab2274d216b989909a5098cf38944cad7c7ad480f2',
  'scripts/deploy/migrate_generation_records.sh': 'de31377ce0ddc13926509564bf93426edb3f5fe897072ef9886db160864c0951',
  'scripts/deploy/migrate_money_primitives.sh': 'a35e4012706fa88f48be8f8d6b5abc7a3f828d36bceea59191784b58007d7e41',
@@ -19,7 +19,7 @@ SOURCE_DIGESTS = {'scripts/deploy/infra.sh': '8fa8fd928a979facb20c9f3eb737c7c408
  'scripts/deploy/migrate_receipt_key_versions.sh': '37c46050906d7f5fe50bc45e732ec1ba99059b916efc659aef1bb6882d437ef6',
  'scripts/deploy/migrate_request_retention.sh': '6817965c0ae1c836553aa4e94124d13e6d3cd98bf891fa11948ed5a0d156f510',
  'scripts/deploy/migrate_speculation_shadow.sh': 'defd388fd3d507e1c8c7b1faf3059dd09df819a114ccccbb18fb6b978c1ba7e6',
- 'scripts/deploy/migrate_spend_lease.sh': 'edd917f16811219fda77144823a5e3ab505faae3af78a1899309ab5a2c3c2a78',
+ 'scripts/deploy/migrate_spend_lease.sh': '12ee382b5ae2af341868ff27984efa5530e52f61b33ecdaad704c11bf2fd713f',
  'scripts/deploy/migrate_trust_reconciliation.sh': '7864237a2a0a187f5db14da4812e96481f105b28c4737bc2cfc83b481321140c',
  'scripts/deploy/migrate_typed_counters.sh': '68e7c24363d16b529e3392d154b277b8eb2b4385dd317b38214bb29de40c9809',
  'scripts/deploy/retire_settle_outbox_hot_index.sh': 'ce6bac93d3c5442eccfe88aa74eeff151033905161b2d6c87489b4ec9c08cd45'}
@@ -271,6 +271,7 @@ DDL = ('CREATE TABLE tr_entities (kind STRING(64) NOT NULL, id STRING(512) NOT N
  'ALTER TABLE tr_entities ADD COLUMN ephemeral_expires_at TIMESTAMP AS (CASE WHEN kind = '
  "'rate_limit' THEN SAFE.TIMESTAMP_SECONDS(SAFE_CAST(JSON_QUERY(body, '$.expires_at') AS "
  'INT64)) END) STORED',
+ 'ALTER TABLE tr_lease ADD COLUMN admit_floor TIMESTAMP',
  'ALTER TABLE tr_lease_hold ADD COLUMN ceiling INT64',
  'ALTER TABLE tr_entities ADD COLUMN kid STRING(43)',
  'ALTER TABLE tr_entities ADD COLUMN att_sha256 STRING(43)',
@@ -296,7 +297,8 @@ DDL = ('CREATE TABLE tr_entities (kind STRING(64) NOT NULL, id STRING(512) NOT N
  'ALTER TABLE tr_gateway_authorization ADD COLUMN invocation_nonce STRING(64)',
  'ALTER TABLE tr_gateway_authorization ADD COLUMN gateway_request_id STRING(37)',
  'ALTER TABLE tr_gateway_authorization ADD COLUMN lease_id STRING(32)',
- 'ALTER TABLE tr_gateway_authorization ADD COLUMN zero_reap_at TIMESTAMP',
+ 'ALTER TABLE tr_gateway_authorization ADD COLUMN zero_reap_at TIMESTAMP OPTIONS '
+ '(allow_commit_timestamp=true)',
  'ALTER TABLE tr_gateway_authorization ADD COLUMN finalized_generation_id STRING(128)',
  'CREATE NULL_FILTERED INDEX tr_settle_outbox_workspace_status ON tr_settle_outbox '
  '(workspace_id, status) STORING (actual_cost_micro)',

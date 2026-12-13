@@ -1209,7 +1209,7 @@ func decoded(l Lease) map[string]any {
 
 // notDecoded are tr_lease's columns Lease does not carry: the store reads
 // them where it needs them.
-var notDecoded = []string{"revoked_at", "retire_at"}
+var notDecoded = []string{"revoked_at", "retire_at", "admit_floor"}
 
 // checkDecoded holds a decoded lease to the walk's expectations for its
 // row, every field of it the test reads (decoded), and requires those to
