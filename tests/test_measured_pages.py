@@ -448,6 +448,35 @@ def test_performance_window_is_selected_once_for_page_and_sitemap(
     assert reads.count("leaderboard_evidence") == 1
 
 
+def test_failed_refresh_keeps_performance_page_and_links_until_evidence_expires(monkeypatch) -> None:
+    from trusted_router import dashboard, measured
+    from trusted_router.public_analytics_snapshots import current_public_analytics_snapshot
+
+    settings = _settings().model_copy(update={"environment": "local"})
+    start = datetime.now(UTC)
+    clock = 0
+    weekly = {"models": [_timed_row("lyceum", 140), _timed_row("inceptron", 120)], "generated_at": start.isoformat()}
+    daily = {"models": [_timed_row("wafer", 250)], "generated_at": (start + timedelta(seconds=601)).isoformat()}
+    read = Mock(side_effect=[weekly, TimeoutError, TimeoutError, daily])
+    monkeypatch.setattr(measured, "STORE", SimpleNamespace(public_analytics_snapshot=read))
+    monkeypatch.setattr(measured, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(measured._CACHE, "entry", None)
+    monkeypatch.setattr(measured._EVIDENCE_CACHE, "entry", None)
+    monkeypatch.setattr(
+        measured, "current_public_analytics_snapshot",
+        lambda name, reader: current_public_analytics_snapshot(
+            name, reader=reader, now=start + timedelta(seconds=clock),
+        ),
+    )
+
+    assert measured.performance_snapshot()[1] == "7d"
+    for clock in (300, 601):
+        body = dashboard.public_model_section_html(settings, _PERF_MODEL, "performance")
+        assert body and ("Up to 7 days" if clock == 300 else "Up to 24 hours") in body
+        assert (_PERF_MODEL in dashboard._performance_hrefs(settings)) == (clock == 300)
+    assert [call.args[0] for call in read.call_args_list] == ["leaderboard_evidence"] * 3 + ["leaderboard"]
+
+
 @pytest.mark.parametrize("weekly_qualifies", [True, False])
 def test_performance_links_match_sitemap_and_robots(
     monkeypatch: pytest.MonkeyPatch, weekly_qualifies: bool,
@@ -609,6 +638,8 @@ def test_mixed_legacy_speed_is_never_a_timed_comparison(
     {"provider": "lyceum"}, 42, {"model": [], "provider": "lyceum"},
     {"model": "  ", "provider": "lyceum"}, {"model": _PERF_MODEL, "provider": []},
     _timed_row("wafer", 999, throughput_sample_count="bad"),
+    _timed_row("wafer", 999, sample_count=-1),
+    _timed_row("pearl", 999, p50_completion_ms=-0.5),
     _timed_row("pearl", 999, p50_completion_ms="bad"),
     _timed_row("engy", 999, p50_tokens_per_second=float("nan")),
     _timed_row("lyceum", 140), _timed_row("inceptron", 120),
@@ -682,5 +713,8 @@ def test_all_performance_hrefs_follow_the_sitemap(monkeypatch, eligible) -> None
         ("kimi-k2-api", [kimi], "Kimi performance"),
     ]:
         snapshot.reset_mock()
-        check(dashboard.public_page_html(settings, key), targets, text)
+        html = dashboard.public_page_html(settings, key)
+        check(html, targets, text)
+        if key == "gemini-flash-alternative":
+            assert ('<span class="card-link">Open performance</span>' in html) == eligible
         snapshot.assert_called_once_with(test_mode=True)

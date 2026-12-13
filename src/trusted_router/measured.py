@@ -33,7 +33,7 @@ def _empty_snapshot() -> dict[str, Any]:
 class _Snapshot:
     cached_at: float
     payload: dict[str, Any]
-    refreshed: bool  # False for a stale payload or a cold-start placeholder.
+    refreshed: bool  # False for a placeholder. Published data still needs an age check.
 
 
 class _SnapshotCache:
@@ -76,8 +76,10 @@ class _SnapshotCache:
                 if self.name == "leaderboard_evidence":
                     payload = {**payload, "window": "7d"}
                 self.entry = _Snapshot(now, payload, True)
+            elif fallback:
+                self.entry = _Snapshot(now, fallback.payload, fallback.refreshed)
             else:
-                self.entry = _Snapshot(now, fallback.payload if fallback else self.empty(), False)
+                self.entry = _Snapshot(now, self.empty(), False)
             return self.entry
 
     def empty(self) -> dict[str, Any]:
@@ -127,19 +129,27 @@ def _valid_model_row(row: dict[str, Any]) -> bool:
         if not isinstance(row.get(key), str) or not row[key].strip():
             return False
     for key in ("sample_count", "throughput_sample_count", "ttft_sample_count", "excluded_count"):
-        if type(row.get(key, 0)) is not int:
+        count = row.get(key, 0)
+        if type(count) is not int or count < 0:
             return False
     for key in (
-        "p50_tokens_per_second", "p50_completion_ms", "p95_completion_ms",
-        "p50_completion_output_tokens", "p50_ttft_ms", "p95_ttft_ms", "uptime",
-        "completion_rate", "provider_availability", "availability_within_deadline",
+        "p50_tokens_per_second",
+        "p50_completion_ms",
+        "p95_completion_ms",
+        "p50_completion_output_tokens",
+        "p50_ttft_ms",
+        "p95_ttft_ms",
+        "uptime",
+        "completion_rate",
+        "provider_availability",
+        "availability_within_deadline",
         "capacity_acceptance_rate",
     ):
         value = row.get(key)
         if value is None:
             continue
         # Chart arithmetic must be able to represent the value as a finite float.
-        if type(value) not in (int, float) or not abs(value) <= sys.float_info.max:
+        if type(value) not in (int, float) or not 0 <= value <= sys.float_info.max:
             return False
     return all(isinstance(row.get(key, {}), dict) for key in ("errors", "failure_owners", "excluded_reasons"))
 
