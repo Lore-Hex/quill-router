@@ -506,10 +506,18 @@ class OverloadWatch:
                 budget_ended = True
                 break
             attempted += 1
-            delivered = (
-                self._announce_offer(str(row[0]), announce, deadline=deadline, pause_id=row[2])
-                if row[2] is not None else self.announce_offer(str(row[0]), announce, deadline=deadline)
-            )
+            try:
+                delivered = (
+                    self._announce_offer(str(row[0]), announce, deadline=deadline, pause_id=row[2])
+                    if row[2] is not None else self.announce_offer(str(row[0]), announce, deadline=deadline)
+                )
+            except Exception as exc:
+                logger.error(
+                    "auction_overload.announce_interrupted pauses=%d error_type=%s",
+                    due - attempted + 1,
+                    type(exc).__name__,
+                )
+                raise
             if delivered:
                 announced += 1
         not_attempted = due - attempted

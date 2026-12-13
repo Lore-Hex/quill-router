@@ -3239,7 +3239,8 @@ debited until someone returns them by hand.
     `auction_overload.announce_send_failed`,
     `auction_overload.announce_not_sent`,
     `auction_overload.announce_out_of_time`,
-    `auction_overload.announce_not_attempted` and
+    `auction_overload.announce_not_attempted`,
+    `auction_overload.announce_interrupted` and
     `auction_overload.announce_no_recipients`;
   - from the service: `auction.announce_failed` and
     `auction.announce_sweep_failed`.
@@ -3253,7 +3254,9 @@ debited until someone returns them by hand.
   nothing more is owed), `auction_overload.announce_claim_lost` (another
   process took the delivery over) and `auction.announce_sweep_retry` (the
   server dropped the connection, for example during the database's weekly
-  maintenance, and a later sweep retries automatically).
+  maintenance, and a later sweep retries automatically; if the connection
+  dropped while an email was owed, `auction_overload.announce_interrupted` is
+  logged as an error too and pages).
 - **The oldest unapplied ledger instruction.** Nothing reports its age yet.
   Until something does: `"reached_end":false` minute after minute means the
   drain is not getting through the queue inside its budget.

@@ -2124,6 +2124,108 @@ def test_orders_ready_answers_200_with_same_body_when_announce_sweep_raises(
     ]
 
 
+def test_orders_ready_logs_interrupted_error_and_retry_warning_when_owed_claim_drops_connection(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    settings = _make_settings(
+        auction_enabled=True,
+        auction_database_url="host=127.0.0.1 port=1 dbname=auction user=u password=pw",
+    )
+    client = TestClient(create_app(settings, init_observability=False))
+    now = datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
+    ready_item = ReadyOrder(
+        order_id="ord-ready-1",
+        batch_id="batch-ready-1",
+        grade="advanced",
+        offered_grants=2,
+        offered_quantity=5,
+        oldest_offered_at=now,
+    )
+
+    class _ReadyDesk:
+        def ready_orders(
+            self, *, limit: int, after_order_id: str | None = None
+        ) -> tuple[ReadyOrder, ...]:
+            _ = (limit, after_order_id)
+            return (ready_item,)
+
+    class _DueThenDropCursor:
+        def fetchall(self) -> list[tuple[str, int, None]]:
+            return [("off-owed-1", 1, None)]
+
+    class _DueThenDropConn:
+        def execute(self, sql: str, _params: Any = None) -> _DueThenDropCursor:
+            if "RETURNING pause_id" in sql:
+                raise psycopg.errors.AdminShutdown(
+                    "terminating connection due to administrator command"
+                )
+            return _DueThenDropCursor()
+
+        @contextmanager
+        def transaction(self) -> Iterator[None]:
+            yield
+
+    class _DueThenDropPool:
+        @contextmanager
+        def connection(self) -> Iterator[_DueThenDropConn]:
+            yield _DueThenDropConn()
+
+    class _PausedBook(_FakeBookWithIdentity):
+        def get_offer(self, offer_id: str) -> Any:
+            if offer_id != "off-owed-1":
+                return None
+            return SimpleNamespace(
+                status=OfferStatus.PAUSED,
+                paused_for=OFFER_PAUSED_FOR_ERRORS,
+            )
+
+    fake_service = _FakeService(book=_PausedBook(), book_pool=_DueThenDropPool())
+    monkeypatch.setattr(service_mod, "get_auction_service", lambda _s: fake_service)
+    monkeypatch.setattr(desk_mod, "desk_for", lambda _svc: _ReadyDesk())
+    monkeypatch.setattr(overload_mod, "email_delivery_available", lambda _s: True)
+    _reset_announce_sweep_for_tests()
+
+    with (
+        caplog.at_level(logging.WARNING, logger="trusted_router.token_auction.overload"),
+        caplog.at_level(logging.WARNING, logger="trusted_router.routes.internal.auction"),
+    ):
+        resp = client.post(
+            "/internal/gateway/auction/orders/ready",
+            headers=_headers(),
+            json={"limit": 10},
+        )
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {
+        "data": {
+            "orders": [
+                {
+                    "order_id": "ord-ready-1",
+                    "batch_id": "batch-ready-1",
+                    "grade": "advanced",
+                    "offered_grants": 2,
+                    "offered_quantity": 5,
+                }
+            ]
+        }
+    }
+    records = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert [(r.name, r.levelno, r.exc_info, r.getMessage()) for r in records] == [
+        (
+            "trusted_router.token_auction.overload",
+            logging.ERROR,
+            None,
+            "auction_overload.announce_interrupted pauses=1 error_type=AdminShutdown",
+        ),
+        (
+            "trusted_router.routes.internal.auction",
+            logging.WARNING,
+            None,
+            "auction.announce_sweep_retry error_type=AdminShutdown",
+        ),
+    ]
+
+
 def test_route_announce_helpers_do_nothing_when_email_delivery_unavailable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
