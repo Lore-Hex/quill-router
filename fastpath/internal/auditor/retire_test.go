@@ -216,7 +216,7 @@ func TestRetireSweepScheduleWithInjectedClock(t *testing.T) {
 		},
 	}
 	rt, l, _, _ := newRetireTestRuntime(t, st, clock, func(c *Config) {
-		c.retireTick = tick
+		c.RetireTick = tick
 		c.Clock = func() time.Time {
 			now := clock.now()
 			clockRead <- now
@@ -352,7 +352,7 @@ func TestRetireSweepCountsAndErrorHandling(t *testing.T) {
 }
 
 // TestRetireSweepOverduePageNamesOpenRow verifies that a closed lease kept by
-// an open row pages AlertDrainOverdue once at closed_at + DrainOverdue (not
+// an open row pages AlertRetireOverdue once at closed_at + DrainOverdue (not
 // before, not again on repeat sweeps or after incomplete sweeps, and never
 // when DrainOverdue is 0 or when kept only by a pending pack), with the
 // subject naming both the lease and the open row's authorization id and never
@@ -395,7 +395,8 @@ func TestRetireSweepOverduePageNamesOpenRow(t *testing.T) {
 	if !ok || c.Overdue != 1 || len(got) != 1 {
 		t.Fatalf("at DrainOverdue: ok=%v counts=%+v alerts=%+v", ok, c, got)
 	}
-	if got[0].what != AlertDrainOverdue || AlertKind(got[0].what) != "drain_overdue" ||
+	if got[0].what != AlertRetireOverdue || got[0].what == AlertDrainOverdue ||
+		AlertKind(got[0].what) != "retire_overdue" ||
 		got[0].subject != keptLeaseSubject(refOpen.LeaseID, authID) ||
 		!strings.Contains(got[0].subject, refOpen.LeaseID) ||
 		!strings.Contains(got[0].subject, authID) ||
@@ -526,7 +527,7 @@ func TestRetireSweepEndToEndOnEmulator(t *testing.T) {
 		t.Fatalf("sweep at +5m: ok=%v %+v", ok, c)
 	}
 
-	// Sweep 3 at +10m: left for open row, pages AlertDrainOverdue naming authID.
+	// Sweep 3 at +10m: left for open row, pages AlertRetireOverdue naming authID.
 	clock.advance(5 * time.Minute)
 	if c, ok := rt.sweepRetire(ctx); !ok || c.OpenRow != 1 || c.Overdue != 1 || c.Retired != 0 {
 		t.Fatalf("sweep at +10m: ok=%v %+v", ok, c)
@@ -534,7 +535,8 @@ func TestRetireSweepEndToEndOnEmulator(t *testing.T) {
 	amu.Lock()
 	gotAlerts := slices.Clone(*alerts)
 	amu.Unlock()
-	if len(gotAlerts) != 1 || gotAlerts[0].what != AlertDrainOverdue ||
+	if len(gotAlerts) != 1 || gotAlerts[0].what != AlertRetireOverdue ||
+		AlertKind(gotAlerts[0].what) != "retire_overdue" ||
 		gotAlerts[0].subject != keptLeaseSubject(f.ref.LeaseID, authID) {
 		t.Fatalf("alerts at +10m: %+v", gotAlerts)
 	}

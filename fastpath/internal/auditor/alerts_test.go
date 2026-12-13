@@ -24,6 +24,7 @@ func TestEveryAlertHasAKindOfItsOwn(t *testing.T) {
 		"a winner whose boot binding no record states":                      "no_boot_binding",
 		"a lease still draining past its holds' longest life and the grace": "drain_overdue",
 		"a pack's pending work not done in time":                            "pending_work_overdue",
+		"a closed lease kept from retiring by an open authorization row":    "retire_overdue",
 	}
 	if got := AlertKinds(); !maps.Equal(got, want) {
 		t.Fatalf("the kinds are %v, want %v", got, want)
@@ -33,7 +34,8 @@ func TestEveryAlertHasAKindOfItsOwn(t *testing.T) {
 		AlertAuditFault: "audit_fault", AlertFaultUsage: "fault_usage", AlertUnknownRecordKind: "unknown_record_kind",
 		AlertNoLeaseAuth: "full_record_of_no_authorization", AlertFullRecordNoLease: "full_record_of_no_lease",
 		AlertUnreadableWork: "unreadable_pending_work", AlertNoBootBinding: "no_boot_binding",
-		AlertDrainOverdue: "drain_overdue", AlertPendingWorkOverdue: "pending_work_overdue"} {
+		AlertDrainOverdue: "drain_overdue", AlertPendingWorkOverdue: "pending_work_overdue",
+		AlertRetireOverdue: "retire_overdue"} {
 		if AlertKind(message) != kind || want[message] != kind {
 			t.Errorf("%q: AlertKind says %q, want %q", message, AlertKind(message), kind)
 		}

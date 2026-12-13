@@ -16,7 +16,7 @@ const (
 
 // scanUnretiredSQL lists closed leases not yet retired through
 // tr_lease_by_retirement in key order, bounded per call.
-const scanUnretiredSQL = `SELECT workspace_id, lease_id FROM tr_lease@{FORCE_INDEX=tr_lease_by_retirement}
+const scanUnretiredSQL = `SELECT workspace_id, lease_id FROM tr_lease@{FORCE_INDEX=` + leaseByRetirementIndex + `}
  WHERE state = 'closed' AND retire_at IS NULL
    AND (workspace_id > @w OR (workspace_id = @w AND lease_id > @l))
  ORDER BY workspace_id, lease_id LIMIT @limit`

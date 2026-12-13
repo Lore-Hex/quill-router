@@ -319,8 +319,8 @@ type KeptLease struct {
 
 // WorkspaceKeptLeases reads up to limit of a workspace's closed leases not
 // yet retired, in lease id order, each with the authorization id of an open
-// row that keeps it, if any, in one read-only transaction. It reads the
-// workspace's leases by its key and each lease's open row through
+// row that keeps it, if any, in one strong read-only transaction. It reads
+// the workspace's leases by its key and each lease's open row through
 // tr_gateway_authorization_by_lease, and reports whether more closed leases
 // are not yet retired.
 func (s *Store) WorkspaceKeptLeases(ctx context.Context, workspace string, limit int) ([]KeptLease, bool, error) {
@@ -332,6 +332,28 @@ func (s *Store) WorkspaceKeptLeases(ctx context.Context, workspace string, limit
 	}
 	ro := s.client.ReadOnlyTransaction()
 	defer ro.Close()
+	return workspaceKeptLeases(ctx, ro, workspace, limit)
+}
+
+// WorkspaceKeptLeasesAt reads the same kept-lease details as
+// WorkspaceKeptLeases at the exact snapshot timestamp at (for example
+// WorkspaceStatus.ReadTS), so the count and details come from one snapshot.
+func (s *Store) WorkspaceKeptLeasesAt(ctx context.Context, workspace string, limit int, at time.Time) ([]KeptLease, bool, error) {
+	if workspace == "" {
+		return nil, false, errors.New("store: no workspace")
+	}
+	if limit < 1 {
+		return nil, false, errors.New("store: limit must be positive")
+	}
+	if at.IsZero() {
+		return nil, false, errors.New("store: no read timestamp")
+	}
+	ro := s.client.ReadOnlyTransaction().WithTimestampBound(spanner.ReadTimestamp(at))
+	defer ro.Close()
+	return workspaceKeptLeases(ctx, ro, workspace, limit)
+}
+
+func workspaceKeptLeases(ctx context.Context, ro *spanner.ReadOnlyTransaction, workspace string, limit int) ([]KeptLease, bool, error) {
 	var ids []string
 	err := ro.QueryWithOptions(ctx, spanner.Statement{
 		SQL: `SELECT lease_id FROM tr_lease

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"slices"
 	"strings"
@@ -15,6 +16,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/structpb"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
 )
@@ -32,8 +35,7 @@ func leaseRetireAt(t *testing.T, db *spanner.Client, ref LeaseRef) spanner.NullT
 	return at
 }
 
-func insertAuthRowOn(t *testing.T, db *spanner.Client, authID, ws string, leaseID *string, settled bool) {
-	t.Helper()
+func insertAuthRowErr(ctx context.Context, db *spanner.Client, authID, ws string, leaseID *string, settled bool) error {
 	row := map[string]any{
 		"authorization_id":       authID,
 		"workspace_id":           ws,
@@ -48,7 +50,13 @@ func insertAuthRowOn(t *testing.T, db *spanner.Client, authID, ws string, leaseI
 	if leaseID != nil {
 		row["lease_id"] = *leaseID
 	}
-	if _, err := db.Apply(context.Background(), []*spanner.Mutation{spanner.InsertMap("tr_gateway_authorization", row)}); err != nil {
+	_, err := db.Apply(ctx, []*spanner.Mutation{spanner.InsertMap("tr_gateway_authorization", row)})
+	return err
+}
+
+func insertAuthRowOn(t *testing.T, db *spanner.Client, authID, ws string, leaseID *string, settled bool) {
+	t.Helper()
+	if err := insertAuthRowErr(context.Background(), db, authID, ws, leaseID, settled); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -177,9 +185,10 @@ func TestOpenRowKeepsClosedLeaseFromRetiringUntilSettledAndPacksDone(t *testing.
 		t.Fatalf("sweep on already retired lease: %+v %v", res, err)
 	}
 
-	// Case B: closed with pending pack and open row; mark last pack while open
-	// row remains; sweep retires only once both packs are done and row settled.
-	refB, versionB, readB := withPacks(t, s, 2)
+	// Case B: closed with three pending packs (so the last pack has version > 2)
+	// and an open row; mark every pack while the open row remains; sweep retires
+	// only once all packs are done and the row has settled.
+	refB, versionB, readB := withPacks(t, s, 3)
 	authB := storetest.UniqueID("gwa")
 	insertAuthRowOn(t, shared, authB, refB.Workspace, &refB.LeaseID, false)
 	closeOf(t, s, refB, versionB, readB)
@@ -191,7 +200,10 @@ func TestOpenRowKeepsClosedLeaseFromRetiringUntilSettledAndPacksDone(t *testing.
 		t.Fatalf("mark pack 1: %v %v", ok, err)
 	}
 	if ok, err := s.MarkPackDone(ctx, refB, 2); err != nil || !ok {
-		t.Fatalf("mark last pack with open row: %v %v", ok, err)
+		t.Fatalf("mark pack 2: %v %v", ok, err)
+	}
+	if ok, err := s.MarkPackDone(ctx, refB, 3); err != nil || !ok {
+		t.Fatalf("mark last pack (v3) with open row: %v %v", ok, err)
 	}
 	if pendingOf(t, refB) != 0 {
 		t.Fatalf("last pack not marked done: %d pending", pendingOf(t, refB))
@@ -210,22 +222,28 @@ func TestOpenRowKeepsClosedLeaseFromRetiringUntilSettledAndPacksDone(t *testing.
 		t.Fatal("lease still not retired after row settled")
 	}
 
-	// Case C: open row settles first while a pack is still pending; sweep must
-	// not retire until the pack is also done.
+	// Case C: open row settles first while only pack 2 (commit_version > 1) is
+	// still pending; sweep must not retire until pack 2 is also done.
 	refC, versionC, readC := withPacks(t, s, 2)
 	authC := storetest.UniqueID("gwa")
 	insertAuthRowOn(t, shared, authC, refC.Workspace, &refC.LeaseID, false)
 	closeOf(t, s, refC, versionC, readC)
+	if ok, err := s.MarkPackDone(ctx, refC, 1); err != nil || !ok {
+		t.Fatalf("mark pack 1 on refC: %v %v", ok, err)
+	}
 	settleAuthRowOn(t, shared, authC)
 	if res, err := s.RetireLease(ctx, refC); err != nil || res.Outcome != RetirePendingPack {
-		t.Fatalf("sweep with row settled but pack pending: %+v %v", res, err)
+		t.Fatalf("sweep with row settled and only pack 2 pending: %+v %v", res, err)
 	}
 	if at := leaseRetireAt(t, shared, refC); at.Valid {
-		t.Fatalf("lease retired while pack pending: %v", at)
+		t.Fatalf("lease retired while pack 2 pending: %v", at)
 	}
 
-	// Non-closed or nonexistent leases are not eligible for RetireLease.
+	// Non-closed or nonexistent leases are not eligible for RetireLease. Give
+	// the open lease an open authorization row and no pending work so that only
+	// the state recheck refuses it before the open-row seek.
 	openRef := grantLease(t, s, 10, 100)
+	insertAuthRowOn(t, shared, storetest.UniqueID("gwa"), openRef.Workspace, &openRef.LeaseID, false)
 	if res, err := s.RetireLease(ctx, openRef); err != nil || res.Outcome != RetireNotEligible {
 		t.Fatalf("sweep on open lease: %+v %v", res, err)
 	}
@@ -327,7 +345,7 @@ func TestRetireLeaseRechecksInsideTransaction(t *testing.T) {
 		settleAuthRowOn(t, db, tmpAuth)
 
 		listed := make(chan LeaseRef, 1)
-		rowWritten := make(chan string, 1)
+		rowWritten := make(chan error, 1)
 		errCh := make(chan error, 1)
 		var res RetireResult
 
@@ -347,7 +365,10 @@ func TestRetireLeaseRechecksInsideTransaction(t *testing.T) {
 				return
 			}
 			listed <- refs[0]
-			<-rowWritten
+			if err := <-rowWritten; err != nil {
+				errCh <- err
+				return
+			}
 			res, err = s.RetireLease(ctx, refs[0])
 			errCh <- err
 		}()
@@ -357,9 +378,13 @@ func TestRetireLeaseRechecksInsideTransaction(t *testing.T) {
 			if !ok {
 				return
 			}
+			var err error
+			defer func() {
+				rowWritten <- err
+				close(rowWritten)
+			}()
 			lateAuth := storetest.UniqueID("gwa")
-			insertAuthRowOn(t, db, lateAuth, target.Workspace, &target.LeaseID, false)
-			rowWritten <- lateAuth
+			err = insertAuthRowErr(ctx, db, lateAuth, target.Workspace, &target.LeaseID, false)
 		}()
 		wg.Wait()
 		if err := <-errCh; err != nil {
@@ -389,13 +414,22 @@ func TestRetireLeaseRechecksInsideTransaction(t *testing.T) {
 
 		lateAuth := storetest.UniqueID("gwa")
 		var attempts atomic.Int32
-		writeRow := make(chan struct{})
-		wroteRow := make(chan struct{})
+		writeRow := make(chan bool, 1)
+		wroteRow := make(chan error, 1)
+		var writerWG sync.WaitGroup
 
+		writerWG.Add(1)
 		go func() {
-			<-writeRow
-			insertAuthRowOn(t, db, lateAuth, ref.Workspace, &ref.LeaseID, false)
-			close(wroteRow)
+			defer writerWG.Done()
+			if !<-writeRow {
+				return
+			}
+			var err error
+			defer func() {
+				wroteRow <- err
+				close(wroteRow)
+			}()
+			err = insertAuthRowErr(ctx, db, lateAuth, ref.Workspace, &ref.LeaseID, false)
 		}()
 
 		s.retireChecked = func() error {
@@ -409,8 +443,10 @@ func TestRetireLeaseRechecksInsideTransaction(t *testing.T) {
 		s.retireAttempt = func() error {
 			if attempts.Add(1) == 2 {
 				// Before attempt 2 starts reading, let the competing insert commit.
-				close(writeRow)
-				<-wroteRow
+				writeRow <- true
+				if err := <-wroteRow; err != nil {
+					return err
+				}
 			}
 			return nil
 		}
@@ -420,6 +456,8 @@ func TestRetireLeaseRechecksInsideTransaction(t *testing.T) {
 		})
 
 		res, err := s.RetireLease(ctx, ref)
+		close(writeRow)
+		writerWG.Wait()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -432,10 +470,11 @@ func TestRetireLeaseRechecksInsideTransaction(t *testing.T) {
 	})
 }
 
-// leasedInsertWithRetireCheck implements the writers' rule from section 4.1:
-// inside one read-write transaction, read tr_lease.retire_at (and admit_floor),
-// and insert the open authorization row naming the lease only if the lease is
-// present and not yet retired.
+// leasedInsertWithRetireCheck exercises the retire_at half of the section 4.1
+// writers' rule: inside one read-write transaction, it reads tr_lease.retire_at
+// (and admit_floor, which it does not enforce here because these fixtures carry
+// no floor) and inserts the open authorization row naming the lease only if the
+// lease is present and not yet retired.
 func leasedInsertWithRetireCheck(ctx context.Context, db *spanner.Client, ref LeaseRef, authID string) (bool, error) {
 	inserted := false
 	_, err := db.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
@@ -622,14 +661,18 @@ func TestRetireOrdersAgainstInsertReadingRetireAt(t *testing.T) {
 
 	// Verify by RPC trace that CloseLease, MarkPackDone, and RetireLease each
 	// run the keyed index read on tr_gateway_authorization_by_lease with
-	// limit 1 before updating tr_lease.retire_at.
+	// limit 1 and prefix (leaseID, false) inside the same read-write
+	// transaction (matching transaction id) before updating tr_lease.retire_at,
+	// and that RetireLease stops at its early state and retire_at checks.
 	t.Run("seek precedes retire_at write in every retiring transaction", func(t *testing.T) {
 		type rpcEvent struct {
-			kind  string
-			index string
-			limit int64
-			sql   string
-			tag   string
+			kind   string
+			index  string
+			limit  int64
+			sql    string
+			tag    string
+			txn    *spannerpb.TransactionSelector
+			keySet *spannerpb.KeySet
 		}
 		var mu sync.Mutex
 		var events []rpcEvent
@@ -639,16 +682,19 @@ func TestRetireOrdersAgainstInsertReadingRetireAt(t *testing.T) {
 			switch r := m.(type) {
 			case *spannerpb.ReadRequest:
 				events = append(events, rpcEvent{
-					kind:  "read:" + r.GetTable(),
-					index: r.GetIndex(),
-					limit: r.GetLimit(),
-					tag:   r.GetRequestOptions().GetRequestTag(),
+					kind:   "read:" + r.GetTable(),
+					index:  r.GetIndex(),
+					limit:  r.GetLimit(),
+					tag:    r.GetRequestOptions().GetRequestTag(),
+					txn:    proto.Clone(r.GetTransaction()).(*spannerpb.TransactionSelector),
+					keySet: proto.Clone(r.GetKeySet()).(*spannerpb.KeySet),
 				})
 			case *spannerpb.ExecuteSqlRequest:
 				events = append(events, rpcEvent{
 					kind: "sql",
 					sql:  strings.Join(strings.Fields(r.GetSql()), " "),
 					tag:  r.GetRequestOptions().GetRequestTag(),
+					txn:  proto.Clone(r.GetTransaction()).(*spannerpb.TransactionSelector),
 				})
 			}
 		}
@@ -682,7 +728,7 @@ func TestRetireOrdersAgainstInsertReadingRetireAt(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		assertSeekBeforeRetire := func(name, wantTag string, evs []rpcEvent) {
+		assertSeekBeforeRetire := func(name, wantTag, wantLeaseID string, evs []rpcEvent) {
 			t.Helper()
 			seekIdx, writeIdx := -1, -1
 			for i, e := range evs {
@@ -699,6 +745,48 @@ func TestRetireOrdersAgainstInsertReadingRetireAt(t *testing.T) {
 			if seekIdx < 0 || writeIdx < 0 || seekIdx >= writeIdx {
 				t.Fatalf("%s: seekIdx=%d writeIdx=%d in %+v", name, seekIdx, writeIdx, evs)
 			}
+			seek, write := evs[seekIdx], evs[writeIdx]
+			if seek.txn.GetSingleUse() != nil || seek.txn.GetBegin() != nil || len(seek.txn.GetId()) == 0 {
+				t.Fatalf("%s: seek transaction selector = %v, want existing transaction id", name, seek.txn)
+			}
+			if write.txn.GetSingleUse() != nil || write.txn.GetBegin() != nil || len(write.txn.GetId()) == 0 {
+				t.Fatalf("%s: retire_at write transaction selector = %v, want existing transaction id", name, write.txn)
+			}
+			if !bytes.Equal(seek.txn.GetId(), write.txn.GetId()) {
+				t.Fatalf("%s: seek txn id %x != retire_at write txn id %x", name, seek.txn.GetId(), write.txn.GetId())
+			}
+			wantKeySet := &spannerpb.KeySet{
+				Ranges: []*spannerpb.KeyRange{{
+					StartKeyType: &spannerpb.KeyRange_StartClosed{
+						StartClosed: &structpb.ListValue{Values: []*structpb.Value{
+							structpb.NewStringValue(wantLeaseID),
+							structpb.NewBoolValue(false),
+						}},
+					},
+					EndKeyType: &spannerpb.KeyRange_EndClosed{
+						EndClosed: &structpb.ListValue{Values: []*structpb.Value{
+							structpb.NewStringValue(wantLeaseID),
+							structpb.NewBoolValue(false),
+						}},
+					},
+				}},
+			}
+			if !proto.Equal(seek.keySet, wantKeySet) {
+				t.Fatalf("%s: seek keySet = %v, want prefix (%q, false)", name, seek.keySet, wantLeaseID)
+			}
+		}
+
+		assertEarlyNotEligible := func(name, wantTag string, evs []rpcEvent) {
+			t.Helper()
+			var matched []rpcEvent
+			for _, e := range evs {
+				if e.tag == wantTag {
+					matched = append(matched, e)
+				}
+			}
+			if len(matched) != 1 || matched[0].kind != "read:tr_lease" {
+				t.Fatalf("%s: expected only initial tr_lease read before early return, got %+v", name, matched)
+			}
 		}
 
 		// CloseLease
@@ -712,7 +800,7 @@ func TestRetireOrdersAgainstInsertReadingRetireAt(t *testing.T) {
 		if c, err := rs.CloseLease(ctx, ref1, v1, read1, time.Now()); err != nil || c.Refused != "" {
 			t.Fatalf("close: %+v %v", c, err)
 		}
-		assertSeekBeforeRetire("CloseLease", tag("close"), take())
+		assertSeekBeforeRetire("CloseLease", tag("close"), ref1.LeaseID, take())
 
 		// MarkPackDone
 		ref2, v2, read2 := withPacks(t, rs, 2)
@@ -724,7 +812,7 @@ func TestRetireOrdersAgainstInsertReadingRetireAt(t *testing.T) {
 		if ok, err := rs.MarkPackDone(ctx, ref2, 2); err != nil || !ok {
 			t.Fatalf("mark 2: %v %v", ok, err)
 		}
-		assertSeekBeforeRetire("MarkPackDone", tag("mark-pack-done"), take())
+		assertSeekBeforeRetire("MarkPackDone", tag("mark-pack-done"), ref2.LeaseID, take())
 
 		// RetireLease
 		ref3, v3, read3 := withPacks(t, rs, 2)
@@ -741,7 +829,24 @@ func TestRetireOrdersAgainstInsertReadingRetireAt(t *testing.T) {
 		if res, err := rs.RetireLease(ctx, ref3); err != nil || res.Outcome != RetireRetired {
 			t.Fatalf("retire: %+v %v", res, err)
 		}
-		assertSeekBeforeRetire("RetireLease", tag("retire"), take())
+		assertSeekBeforeRetire("RetireLease", tag("retire"), ref3.LeaseID, take())
+
+		// RetireLease on an already-retired lease returns at the early
+		// retireAt.Valid check without querying packs, open rows, or updating.
+		take()
+		if res, err := rs.RetireLease(ctx, ref3); err != nil || res.Outcome != RetireNotEligible {
+			t.Fatalf("retire already-retired lease: %+v %v", res, err)
+		}
+		assertEarlyNotEligible("RetireLease(already retired)", tag("retire"), take())
+
+		// RetireLease on an open lease with no pending work returns at the
+		// early state != "closed" check without running further queries or DML.
+		openRef := grantLease(t, rs, 10, 100)
+		take()
+		if res, err := rs.RetireLease(ctx, openRef); err != nil || res.Outcome != RetireNotEligible {
+			t.Fatalf("retire open lease: %+v %v", res, err)
+		}
+		assertEarlyNotEligible("RetireLease(open, no pending work)", tag("retire"), take())
 	})
 }
 
@@ -864,6 +969,18 @@ func TestWorkspaceStatusCountsKeptLeaseUntilSwept(t *testing.T) {
 
 	ref1, auth1 := makeKept()
 	ref2, auth2 := makeKept()
+
+	// ClosedUnretired must be counted even while the workspace is still enabled.
+	stEnabled, err := s.WorkspaceStatus(ctx, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doneEnabled, whyEnabled := stEnabled.Done()
+	if doneEnabled || !stEnabled.Enabled || stEnabled.Closed != 2 || stEnabled.ClosedUnretired != 2 ||
+		!slices.Equal(whyEnabled, []string{"it is enabled", "2 closed leases are not retired"}) {
+		t.Fatalf("status while enabled with kept leases: %+v done=%v why=%q", stEnabled, doneEnabled, whyEnabled)
+	}
+
 	if _, _, err := s.SetWorkspace(ctx, ws, false, Reason{Kind: HoldOperator}); err != nil {
 		t.Fatal(err)
 	}
@@ -872,6 +989,7 @@ func TestWorkspaceStatusCountsKeptLeaseUntilSwept(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	preSweepReadTS := st.ReadTS
 	done, why := st.Done()
 	if done || st.Closed != 2 || st.ClosedUnretired != 2 || !slices.Equal(why, []string{"2 closed leases are not retired"}) {
 		t.Fatalf("status with kept leases: %+v done=%v why=%q", st, done, why)
@@ -915,4 +1033,84 @@ func TestWorkspaceStatusCountsKeptLeaseUntilSwept(t *testing.T) {
 	if err != nil || more || len(after) != 0 {
 		t.Fatalf("kept leases after sweep: %+v more=%v err=%v", after, more, err)
 	}
+	// Reading at the earlier WorkspaceStatus.ReadTS still agrees with the
+	// pre-sweep count and open rows, even after both rows settled and retired.
+	atBefore, more, err := s.WorkspaceKeptLeasesAt(ctx, ws, 10, preSweepReadTS)
+	if err != nil || more || len(atBefore) != 2 {
+		t.Fatalf("kept leases at pre-sweep ReadTS: %+v more=%v err=%v", atBefore, more, err)
+	}
+	for _, k := range atBefore {
+		if wantKept[k.LeaseID] != k.OpenAuthorizationID {
+			t.Fatalf("kept lease at pre-sweep ReadTS %+v, want open row %q", k, wantKept[k.LeaseID])
+		}
+	}
+}
+
+// TestMarkClosedPackReturnsFalseWhenSeekFails verifies that if the open-row
+// seek inside markClosedPack fails, MarkPackDone rolls back the mark and
+// returns marked=false alongside the error.
+func TestMarkClosedPackReturnsFalseWhenSeekFails(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	ctx := context.Background()
+	var failSeek atomic.Bool
+	client, err := emulator.Client(ctx, "spike",
+		option.WithGRPCDialOption(grpc.WithChainStreamInterceptor(func(ctx context.Context, desc *grpc.StreamDesc,
+			cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+			st, err := streamer(ctx, desc, cc, method, opts...)
+			if err != nil {
+				return st, err
+			}
+			return &failAuthReadStream{ClientStream: st, fail: &failSeek}, nil
+		})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+	s, err := New(client, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ref, v, read := withPacks(t, s, 2)
+	if ok, err := s.MarkPackDone(ctx, ref, 1); err != nil || !ok {
+		t.Fatalf("mark 1: %v %v", ok, err)
+	}
+	closeOf(t, s, ref, v, read)
+
+	failSeek.Store(true)
+	marked, err := s.MarkPackDone(ctx, ref, 2)
+	if err == nil || marked {
+		t.Fatalf("MarkPackDone with failing seek: marked=%v err=%v, want marked=false and non-nil error", marked, err)
+	}
+	if pending := pendingOf(t, ref); pending != 1 {
+		t.Fatalf("pack was not rolled back after seek error: %d pending, want 1", pending)
+	}
+	if at := leaseRetireAt(t, shared, ref); at.Valid {
+		t.Fatalf("lease retired despite seek error: %v", at)
+	}
+}
+
+type failAuthReadStream struct {
+	grpc.ClientStream
+	fail   *atomic.Bool
+	failed bool
+}
+
+func (s *failAuthReadStream) SendMsg(m any) error {
+	if s.fail.Load() {
+		if r, ok := m.(*spannerpb.ReadRequest); ok && r.GetTable() == "tr_gateway_authorization" {
+			s.failed = true
+			return status.Error(codes.PermissionDenied, "injected auth index read failure")
+		}
+	}
+	return s.ClientStream.SendMsg(m)
+}
+
+func (s *failAuthReadStream) RecvMsg(m any) error {
+	if s.failed {
+		return status.Error(codes.PermissionDenied, "injected auth index read failure")
+	}
+	return s.ClientStream.RecvMsg(m)
 }

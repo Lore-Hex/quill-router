@@ -327,17 +327,28 @@ func (s *Store) markClosedPack(ctx context.Context, ref LeaseRef, version int64)
 		if n != 1 {
 			return fmt.Errorf("store: pack %d of %v changed inside its mark", version, ref)
 		}
-		marked = true
 		if pending > 1 {
+			marked = true
 			return nil
 		}
 		_, open, err := openRowForLease(ctx, txn, ref.LeaseID, "mark-pack-done")
-		if err != nil || open {
+		if err != nil {
 			return err
+		}
+		if open {
+			marked = true
+			return nil
 		}
 		_, err = txn.UpdateWithOptions(ctx, spanner.Statement{SQL: retireLease, Params: ref.params()},
 			spanner.QueryOptions{RequestTag: tag("mark-pack-done")})
-		return err
+		if err != nil {
+			return err
+		}
+		marked = true
+		return nil
 	}, spanner.TransactionOptions{TransactionTag: tag("mark-pack-done")})
-	return marked, err
+	if err != nil {
+		return false, err
+	}
+	return marked, nil
 }

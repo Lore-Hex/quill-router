@@ -115,7 +115,8 @@ type Config struct {
 	// draining before a person is told (AlertDrainOverdue), once per lease
 	// a member holds, and also how long past its closed_at a closed lease
 	// kept from retiring by an open row may wait before the retirement sweep
-	// tells of it with that row's authorization id; 0 tells no one.
+	// tells of it (AlertRetireOverdue) with that row's authorization id; 0
+	// tells no one.
 	DrainOverdue time.Duration
 	// Records takes the full records of the reaps the runtime makes, and
 	// Wait bounds how long one's publish is waited for.
@@ -126,21 +127,23 @@ type Config struct {
 	Clock func() time.Time
 	// RetireEvery is how often the retirement sweep checks closed leases not
 	// yet retired, RetireLimit leases a page; 0 uses DefaultRetireEvery and
-	// DefaultRetireLimit.
+	// DefaultRetireLimit. RetireClock, when set, is the retirement sweep's
+	// clock (Clock otherwise); RetireTick, when set, wakes the retirement
+	// sweep loop in place of a wall-clock ticker.
 	RetireEvery time.Duration
 	RetireLimit int
+	RetireClock func() time.Time
+	RetireTick  <-chan time.Time
 
 	// The tests' own: each Store call's deadline (StoreDeadline), how long
 	// a call may be under way (CommitStall), a slow round's
 	// (SlowCommitRound), where the runtime's lines go (the standard logger,
-	// whose standard error the node's journal keeps), the calls under
-	// way that it notes and its watchdog reads (processCalls), and the
-	// channel that wakes the retirement loop (a wall-clock ticker when nil),
-	// each its default when zero.
+	// whose standard error the node's journal keeps), and the calls under
+	// way that it notes and its watchdog reads (processCalls), each its
+	// default when zero.
 	deadline, stall, slowRound time.Duration
 	logf                       func(format string, args ...any)
 	calls                      *inFlight
-	retireTick                 <-chan time.Time
 }
 
 // CommitStall is how long one Store call of the auditor may be under way,
@@ -300,7 +303,7 @@ func (rt *Runtime) Run(ctx context.Context, src Source) error {
 	}()
 	rt.retireMu.Lock()
 	if rt.retireLast.IsZero() {
-		rt.retireLast = rt.cfg.Clock()
+		rt.retireLast = rt.retireNow()
 	}
 	rt.retireMu.Unlock()
 	retired := make(chan struct{})

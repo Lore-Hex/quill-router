@@ -46,10 +46,19 @@ func (rt *Runtime) RetireCounts() RetireCounts {
 	return rt.retireTotal
 }
 
-// runRetire checks on each wake whether RetireEvery has passed on cfg.Clock
+// retireNow returns the retirement sweep's clock reading: cfg.RetireClock
+// when set, else cfg.Clock.
+func (rt *Runtime) retireNow() time.Time {
+	if rt.cfg.RetireClock != nil {
+		return rt.cfg.RetireClock()
+	}
+	return rt.cfg.Clock()
+}
+
+// runRetire checks on each wake whether RetireEvery has passed on retireNow
 // and runs the retirement sweep when it has, until ctx ends.
 func (rt *Runtime) runRetire(ctx context.Context) {
-	ch := rt.cfg.retireTick
+	ch := rt.cfg.RetireTick
 	if ch == nil {
 		t := time.NewTicker(min(rt.cfg.RetireEvery, time.Second))
 		defer t.Stop()
@@ -66,10 +75,10 @@ func (rt *Runtime) runRetire(ctx context.Context) {
 }
 
 // retireIfDue runs one retirement sweep if no sweep has run yet, if
-// RetireEvery has passed on cfg.Clock since the last sweep began, or if the
+// RetireEvery has passed on retireNow since the last sweep began, or if the
 // clock moved back. It returns the sweep's counts and whether it ran.
 func (rt *Runtime) retireIfDue(ctx context.Context) (RetireCounts, bool) {
-	now := rt.cfg.Clock()
+	now := rt.retireNow()
 	rt.retireMu.Lock()
 	due := rt.retireLast.IsZero() || now.Sub(rt.retireLast) >= rt.cfg.RetireEvery || now.Before(rt.retireLast)
 	if due {
@@ -86,7 +95,7 @@ func (rt *Runtime) retireIfDue(ctx context.Context) (RetireCounts, bool) {
 // sweepRetire pages through closed leases not yet retired and tries to retire
 // each in its own transaction. One lease's error is counted and does not stop
 // the others' turn. A closed lease still kept by an open row past its
-// closed_at plus DrainOverdue raises AlertDrainOverdue once per lease, naming
+// closed_at plus DrainOverdue raises AlertRetireOverdue once per lease, naming
 // the lease and the authorization id of the row that keeps it. It returns the
 // sweep's counts and whether it read every page without error or cancellation.
 func (rt *Runtime) sweepRetire(ctx context.Context) (RetireCounts, bool) {
@@ -120,7 +129,7 @@ func (rt *Runtime) sweepRetire(ctx context.Context) (RetireCounts, bool) {
 				counts.OpenRow++
 				seen[ref.LeaseID] = true
 				if rt.cfg.DrainOverdue > 0 && !got.ClosedAt.IsZero() &&
-					!rt.cfg.Clock().Before(got.ClosedAt.Add(rt.cfg.DrainOverdue)) {
+					!rt.retireNow().Before(got.ClosedAt.Add(rt.cfg.DrainOverdue)) {
 					rt.retireMu.Lock()
 					already := rt.retireTold[ref.LeaseID]
 					if !already {
@@ -129,7 +138,7 @@ func (rt *Runtime) sweepRetire(ctx context.Context) (RetireCounts, bool) {
 					rt.retireMu.Unlock()
 					if !already {
 						counts.Overdue++
-						rt.cfg.Alert(keptLeaseSubject(ref.LeaseID, got.OpenAuthorizationID), AlertDrainOverdue)
+						rt.cfg.Alert(keptLeaseSubject(ref.LeaseID, got.OpenAuthorizationID), AlertRetireOverdue)
 					}
 				}
 			default:

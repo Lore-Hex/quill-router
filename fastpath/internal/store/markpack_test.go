@@ -224,10 +224,12 @@ func settled(t *testing.T, ref LeaseRef) (closed, retiring bool) {
 // TestEachMarkFirstLocksWhatItDecidesOn: the first read of every
 // transaction MarkPackDone runs, the one Spanner ages it from, is the
 // exclusive lock it decides under, so two markers that want one lock queue
-// in the order they asked. An open lease's marker locks its pack's row and
-// then reads the state a close writes; a closed lease's locks the lease's
-// pending packs, then marks, then after its last checks for open rows and
-// retires the lease. Which is a strong read, outside any transaction.
+// in the order they asked. MarkPackDone first chooses the open or closed
+// path with a strong single-use read of the lease's state outside any
+// transaction. An open lease's marker then locks its pack's row and reads
+// the state a close writes; a closed lease's locks the lease's pending
+// packs, then marks, then after its last checks for open rows inside the
+// same transaction and retires the lease.
 func TestEachMarkFirstLocksWhatItDecidesOn(t *testing.T) {
 	c := &markCalls{}
 	s := recordingStore(t, c)

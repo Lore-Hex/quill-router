@@ -182,12 +182,15 @@ fastpathctl -database projects/P/instances/I/databases/D status WORKSPACE
 
 It reads the workspace's switch, leases, donors, credit rows, pending packs
 and staged records, by the workspace's keys and read only, and prints them.
-It exits 0 once the workspace is off, no lease of it is open or draining,
-its leases' donors hold nothing, no pack's work is pending and no staged
-record is left; it exits 3, and says why, until then. Run it until it exits
-0. Done stays done: no lease is granted for a workspace off, and nothing is
-staged for a lease once it has retired. Any other exit means the check did
-not finish, and says why.
+It exits 0 once the workspace is off, no lease of it is open or draining, no
+closed lease is not yet retired, its leases' donors hold nothing, no pack's
+work is pending and no staged record is left; it exits 3, and says why,
+until then. When closed leases are not yet retired, it also prints
+`kept_leases` and adds a `why_not` line naming each lease kept by an open
+authorization row (`closed lease LEASE is kept by open row AUTH`), up to the
+first 100. Run it until it exits 0. Done stays done: no lease is granted for
+a workspace off, and nothing is staged for a lease once it has retired. Any
+other exit means the check did not finish, and says why.
 
 ## 4. Only then stop nodes
 

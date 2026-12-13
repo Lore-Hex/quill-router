@@ -625,7 +625,7 @@ func run(ctx context.Context, args []string, out io.Writer,
 		var kept []store.KeptLease
 		if st.ClosedUnretired > 0 {
 			var more bool
-			kept, more, err = s.WorkspaceKeptLeases(ctx, workspace, keptLeasesLimit)
+			kept, more, err = s.WorkspaceKeptLeasesAt(ctx, workspace, keptLeasesLimit, st.ReadTS)
 			if err != nil {
 				return 1, err
 			}
