@@ -141,6 +141,16 @@ _SHARED_CONTEXT_CAPS = {"MiniMaxAI/MiniMax-M3.1-Flash": 262_144}
 
 # These native detail responses omit the cached price from their model cards.
 _EXACT_PRICE_CARDS = {
+    "Qwen/Qwen1.5-1.8B-Chat",
+    "Qwen/Qwen2.5-1.5B",
+    "Qwen/Qwen3-4B-SafeRL",
+    "XiaomiMiMo/MiMo-V2-Flash",
+    "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
+    "google/gemma-2-27b-it",
+    "google/gemma-2b-it",
+    "google/gemma-3-1b-it",
+    "google/translategemma-27b-it",
+    "ibm-granite/granite-7b-instruct",
     "Qwen/Qwen3-0.6B",
     "microsoft/Phi-4-mini-instruct",
     "Qwen/Qwen1.5-0.5B-Chat",
