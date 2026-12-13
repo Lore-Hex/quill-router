@@ -163,6 +163,7 @@ def _endpoint_privacy_override(
         # ZDR and confidential compute remain independent provider prerequisites.
         return ModelProviderPrivacyOverride(
             privacy_tier=PRIVACY_TIER_CONFIDENTIAL,
+            provider_confidential_compute=PROVIDERS[endpoint.provider].provider_confidential_compute,
             provider_e2ee=True,
             provider_policy=(
                 "Managed text only. The gateway verifies Confidential AI's measured cluster, "

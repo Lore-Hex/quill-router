@@ -109,6 +109,15 @@ _PRIVATE_IDENTITIES = {
     )
     for usage in (("Credits", "BYOK") if byok == "true" else ("Credits",))
 }
+# The multi-provider builds register one additional managed-only identity
+# outside the unchanged base table. Pin the exact QCP #1153 source too.
+_MULTI_REGISTRATION = (FROZEN.parent / "confidential_ai_multi_4ae66c8e.go.txt").read_bytes()
+assert hashlib.sha256(_MULTI_REGISTRATION).hexdigest() == "883c779e0607ae38313250af211e7903b6516f8c66b096e73bcaa03a8d7670ba"
+(_managed_identity,) = re.findall(
+    r'confidentialRoutes\[\[3\]string\{"([^"]+)", "([^"]+)", "([^"]+)"\}\] = false',
+    _MULTI_REGISTRATION.decode(),
+)
+_PRIVATE_IDENTITIES.add((*_managed_identity, "Credits"))
 
 
 def test_router_admission_table_matches_the_pinned_gateway() -> None:

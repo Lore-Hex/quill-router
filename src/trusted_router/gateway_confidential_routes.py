@@ -1,7 +1,7 @@
 """Control-plane admission ceiling, not a grant of Confidential status.
 
-Mirror of quill-cloud-proxy@05833d33 (#1092) enclave-go/internal/trustedrouter/
-confidential_routes.go. Expand only after the reviewed gateway route is serving;
+Mirror of quill-cloud-proxy@4ae66c8e (#1153) enclave-go/internal/trustedrouter/
+confidential_routes.go and confidential_ai_multi.go. Expand only after the reviewed gateway route is serving;
 discovery and provider-wide privacy flags cannot authorize a new identity.
 The enclave still checks the entire authorization and each actual dispatch.
 """
@@ -37,6 +37,7 @@ _GATEWAY_ROUTES: dict[tuple[str, str, str], bool] = {
     ("chutes", "google/gemma-4-31b-turbo", "google/gemma-4-31B-turbo-TEE"): True,
     ("chutes", "moonshotai/kimi-k2.6", "moonshotai/Kimi-K2.6-TEE"): True,
     ("chutes", "moonshotai/kimi-k3", "moonshotai/Kimi-K3-TEE"): True,
+    ("confidential-ai", CONFIDENTIAL_AI_MODEL, CONFIDENTIAL_AI_NATIVE): False,
     ("chutes", "qwen/qwen3.6-27b", "Qwen/Qwen3.6-27B-TEE"): True,
     ("chutes", "qwen/qwen3.8-27b", "Qwen/Qwen3.8-27B-TEE"): True,
     ("chutes", "z-ai/glm-5.1", "zai-org/GLM-5.1-TEE"): True,
@@ -74,7 +75,7 @@ def gateway_supports_floor(endpoint: ModelEndpoint, requirements: Collection[int
         return False
     if PRIVACY_TIER_CONFIDENTIAL not in requirements and PRIVACY_TIER_TRUSTED not in requirements:
         return True
-    if endpoint.provider == "confidential-ai":
-        return confidential_ai_managed_endpoint(endpoint)
+    if endpoint.provider == "confidential-ai" and not confidential_ai_managed_endpoint(endpoint):
+        return False
     byok = _GATEWAY_ROUTES.get((endpoint.provider, endpoint.model_id, endpoint.upstream_id or endpoint.model_id))
     return byok is not None and (endpoint.usage_type == "Credits" or (endpoint.usage_type == "BYOK" and byok))

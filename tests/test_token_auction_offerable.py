@@ -256,6 +256,7 @@ def test_is_offerable_and_offerable_for_provider_read_offerable_pairs_at_call_ti
 def test_real_catalog_offerable_pairs_pin() -> None:
     expected_plain = (
         OfferablePair("advanced", "chutes", "moonshotai/kimi-k3"),
+        OfferablePair("professional", "confidential-ai", "deepseek/deepseek-v4.1-flash-1017"),
         OfferablePair("professional", "tinfoil", "deepseek/deepseek-v4.1-flash-1017"),
         OfferablePair("professional", "privatemode", "z-ai/glm-5.3-flash"),
         OfferablePair("professional", "chutes", "z-ai/glm-5.2"),
