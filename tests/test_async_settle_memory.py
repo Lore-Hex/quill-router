@@ -5,6 +5,7 @@ import json
 import logging
 import threading
 import time
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
 from types import SimpleNamespace
@@ -16,12 +17,19 @@ from google.api_core.exceptions import AlreadyExists, DeadlineExceeded
 from pydantic import ValidationError
 
 from tests.test_async_settle_drain import healthy
-from tests.test_async_settle_handler import NOW, _drain_async, call, prepare, row_for
+from tests.test_async_settle_handler import (
+    NOW,
+    _drain_async,
+    assert_sync_call_budget_uses_only_injected_time,
+    call,
+    prepare,
+    row_for,
+)
 from tests.test_async_settle_handler import env as env  # noqa: F401
 from tests.test_async_settle_ticket import settings
 from tests.test_settle_outbox_drain import _typed_credit, _typed_key
 from trusted_router import billing_snapshot as billing
-from trusted_router import storage_gcp_io
+from trusted_router import storage_gcp_async_settle, storage_gcp_io
 from trusted_router.async_settle_ticket import verify_lookup_ticket
 from trusted_router.config import Settings
 from trusted_router.services import async_settle_handler as handler
@@ -49,13 +57,13 @@ class Clock:
 
 
 class SharedClockTime:
-    """``time`` for storage_gcp_io whose monotonic clock is the test's Clock.
+    """``time`` for storage_gcp_io and storage_gcp_async_settle on the test's Clock.
 
-    MemoryHandoff computes RPC deadlines from its injected clock, and
-    spanner_rpc_deadline checks them against storage_gcp_io's monotonic
-    clock. With a frozen fake clock and the real monotonic clock, a runner
-    stalled for more than ATTEMPT_SECONDS after the clock was created saw
-    every writer attempt expire before enqueue, which write_once records as
+    MemoryHandoff computes RPC deadlines from its injected clock, and both
+    storage_gcp_io and storage_gcp_async_settle check them against their
+    monotonic clocks. With a frozen fake clock and the real monotonic clock, a
+    runner stalled for more than ATTEMPT_SECONDS after the clock was created
+    saw every writer attempt expire before enqueue, which write_once records as
     a retry. Installed only around the writer's calls: the request path
     computes its own deadlines from the real clock.
     """
@@ -65,6 +73,16 @@ class SharedClockTime:
 
     def __getattr__(self, name):
         return getattr(time, name)
+
+
+@contextmanager
+def writer_clock(monkeypatch, clock):
+    """Scope SharedClockTime around MemoryHandoff writer calls for both storage modules."""
+    shared = SharedClockTime(clock)
+    with monkeypatch.context() as patch:
+        patch.setattr(storage_gcp_io, 'time', shared)
+        patch.setattr(storage_gcp_async_settle, 'time', shared)
+        yield
 
 
 class ParkedThread:
@@ -445,17 +463,21 @@ def test_evicted_acceptance_then_different_ram_payload(env, ram, caplog):
 
 
 @pytest.mark.parametrize('different', [False, True])
-def test_synchronous_winner_before_memory_writer(env, ram, caplog, different):
-    body, writer, _ = ram
+def test_synchronous_winner_before_memory_writer(env, ram, monkeypatch, caplog, different):
+    body, writer, clock = ram
+    # Simulate a runner stalled past ATTEMPT_SECONDS between fixture setup and write_once.
+    clock.value -= memory.ATTEMPT_SECONDS + 1.0
     winner = different_valid_payload(env, body) if different else copy.deepcopy(body)
     caplog.set_level(logging.INFO, logger=memory.logger.name)
     assert call(env, body).status_code == 202
     assert call(env, winner, synchronous=True).status_code == 200
-    assert writer.write_once() and not writer.index
+    with writer_clock(monkeypatch, clock):
+        assert writer.write_once() and not writer.index
     assert not env[1].settle_outbox
     assert memory_commit_outcomes(caplog) == ['reservation_not_open']
     assert_settled_once(env, winner)
-    assert not writer.write_once()
+    with writer_clock(monkeypatch, clock):
+        assert not writer.write_once()
     assert memory_commit_outcomes(caplog) == ['reservation_not_open']
 
 
@@ -876,34 +898,29 @@ def test_sync_replay_budget_is_spent_only_by_injected_time(env, ram, monkeypatch
     """Runner load cannot spend assert_settled_once's 2 s sync replay budget;
     injected time still hits run_in_transaction_with_retry's DeadlineExceeded
     and answers 503."""
-    from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
-
-    body, writer, _ = ram
+    body, writer, clock = ram
+    # Simulate a runner stalled past ATTEMPT_SECONDS between fixture setup and write_once.
+    clock.value -= memory.ATTEMPT_SECONDS + 1.0
     winner = different_valid_payload(env, body)
     assert call(env, body).status_code == 202
     assert call(env, winner, synchronous=True).status_code == 200
-    assert writer.write_once() and not writer.index
+    with writer_clock(monkeypatch, clock):
+        assert writer.write_once() and not writer.index
 
-    observed: list[float | None] = []
-    clock = [100.0]
-    original_mark = SpannerSettleOutbox.mark
-
-    def mark_with_observation(self, *args, **kwargs):
-        observed.append(storage_gcp_io.shared_rpc_budget_remaining())
-        if elapsed == 'injected':
-            clock[0] += 2.001
-        return original_mark(self, *args, **kwargs)
-
-    monkeypatch.setattr(SpannerSettleOutbox, 'mark', mark_with_observation)
-    if elapsed == 'injected':
-        monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
-        with pytest.raises(HTTPException) as exc:
-            call(env, winner, synchronous=True)
-        assert exc.value.status_code == 503
-        assert isinstance(exc.value.__cause__, DeadlineExceeded)
-        assert 'TrustedRouter shared RPC deadline exceeded' in str(exc.value.__cause__)
-        assert observed == [2.0]
-    else:
-        assert call(env, winner, synchronous=True).status_code == 200
-        assert observed == [2.0]
+    assert_sync_call_budget_uses_only_injected_time(env, winner, monkeypatch, elapsed=elapsed)
+    if elapsed == 'runner':
         assert_settled_once(env, winner)
+
+
+def test_writer_clock_covers_both_storage_modules_past_attempt_budget(env, ram, monkeypatch, caplog):
+    """Committing write_once() checks deadlines in both storage_gcp_io and
+    storage_gcp_async_settle, and writer_clock restores both afterwards."""
+    body, writer, clock = ram
+    clock.value -= memory.ATTEMPT_SECONDS + 1.0
+    caplog.set_level(logging.INFO, logger=memory.logger.name)
+    assert call(env, body).status_code == 202
+    with writer_clock(monkeypatch, clock):
+        assert writer.write_once() and not writer.index
+    assert storage_gcp_io.time is time and storage_gcp_async_settle.time is time
+    assert memory_commit_outcomes(caplog) == ['committed']
+    assert len(env[1].settle_outbox) == 1
