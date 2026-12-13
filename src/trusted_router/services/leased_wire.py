@@ -15,14 +15,15 @@ once a minute by each process, with the settle and heartbeat kinds
   is an estimate of whether a ticket would still have verified when the
   settle arrived: the hold's age then, by the row's creation time, against
   the time a ticket is good for after it is issued (its life less the
-  minute it is backdated by, services/async_settle.py). The row is created
-  within the authorize that would issue the ticket, so the two differ by
-  less than that request took. A settle that came on the older wire `live`
-  could have carried a ticket had one been issued and used, and one that
-  came `expired` could not, whatever its authorize said. A settle the drain
-  finishes is aged by when its intent was written, and with memory handoff
-  on that is after the route answered: such a settle can read `expired`
-  though it arrived live, never the other way. `seq` is the last
+  minute it is backdated by, services/async_settle.py). Real tickets are
+  signed with integer-second issuance time (`int(time.time())`), which can
+  differ slightly from the row's creation time due to sub-second truncation
+  and authorize latency, so near the boundary `live` and `expired` are
+  estimates rather than an exact determination of ticket validity. A settle
+  the drain finishes is aged by when its intent was written, and with
+  memory handoff on that is after the route answered: such a settle can
+  read `expired` though it arrived live, biasing the estimated `live` share
+  downward. `seq` is the last
   heartbeat on the row this settle read, by class: how long a stream it
   ended. A heartbeat written while the settle ran is not in it.
 - `settle_after_close wire=... age=... seq=...`, the same, for a settle

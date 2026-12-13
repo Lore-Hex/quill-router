@@ -747,6 +747,8 @@ handlers = [h for h in app_logger.handlers if getattr(h, main._APP_CONSOLE_HANDL
 assert len(handlers) == 1 and isinstance(handlers[0], logging.StreamHandler)
 handler = handlers[0]
 assert handler.stream is sys.stderr
+assert shape_counts.FLUSHER._thread is None
+shape_counts.start()
 assert shape_counts.FLUSHER._thread is not None and shape_counts.FLUSHER._thread.is_alive()
 
 in_emit = threading.Event()
@@ -1027,10 +1029,10 @@ def test_blocked_daemon_leaves_additions_locks_and_pre_drain_ask_unblocked_and_r
 def test_actual_console_handler_writes_to_stderr_while_daemon_is_held(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Test 3 (DESIGN_RULING.md E.3): hold the daemon inside an injected write
-    while stderr has room, send a real application console record through the
-    configured StreamHandler, and assert its bytes reach the stderr pipe
-    before releasing the daemon."""
+    """Test 3 (DESIGN_RULING.md E.3): hold the daemon inside os.write on the
+    real _Out duplicate descriptor while stderr has room, send a real
+    application console record through the configured StreamHandler, and
+    assert its bytes reach the stderr pipe before releasing the daemon."""
     from trusted_router import main
 
     reader, writer = os.pipe()
@@ -1041,38 +1043,58 @@ def test_actual_console_handler_writes_to_stderr_while_daemon_is_held(
     main._configure_application_logging()
     assert any(getattr(h, main._APP_CONSOLE_HANDLER_MARKER, False) for h in app_logger.handlers)
 
+    out = shape_counts._Out(fd=writer)
+    out.open()
+    monkeypatch.setattr(shape_counts, "OUT", out)
+
     in_write = threading.Event()
     release = threading.Event()
-    written: list[str] = []
+    real_write = os.write
 
-    def held_emit(text: str) -> int:
-        in_write.set()
-        assert release.wait(10.0)
-        written.append(text)
-        return len(text)
+    def paused_write(fd: int, data: bytes) -> int:
+        if fd == out._fd:
+            in_write.set()
+            assert release.wait(10.0)
+        return real_write(fd, data)
 
-    monkeypatch.setattr(shape_counts, "emit", held_emit)
+    monkeypatch.setattr(shape_counts.os, "write", paused_write)
     tally = MinuteCounts("things")
     flusher = shape_counts.Flusher(lambda: (tally,), interval=3_600.0)
     flusher.start()
+    log_done = threading.Event()
+    log_thread: threading.Thread | None = None
     try:
         tally.add("held_kind")
         flusher.ask()
-        assert in_write.wait(5.0), "daemon never entered emit"
+        assert in_write.wait(5.0), "daemon never entered os.write on duplicate fd"
         assert not release.is_set()
 
-        # Emit a real application record through the configured console handler.
-        logging.getLogger("trusted_router.services.async_settle_handler").info("console_record_live")
-        arrived = _read_line_timeout(reader, 5.0)
+        # Emit a real application record through the configured console handler
+        # from a helper thread so a console-handler lock taken inside _Out fails
+        # fast instead of deadlocking the test runner.
+        def emit_console_record() -> None:
+            logging.getLogger("trusted_router.services.async_settle_handler").info("console_record_live")
+            log_done.set()
+
+        log_thread = threading.Thread(target=emit_console_record, daemon=True)
+        log_thread.start()
+        assert log_done.wait(2.0), "console handler blocked behind daemon _Out write"
+        arrived = _read_line_timeout(reader, 2.0)
         assert not release.is_set(), "daemon was released before console record arrived"
         assert arrived == b"INFO trusted_router.services.async_settle_handler console_record_live\n"
+
+        release.set()
+        count_line = _read_line_timeout(reader, 5.0).decode("ascii")
+        assert _lines([count_line], "things") == [{"held_kind": 1}]
     finally:
         release.set()
+        if log_thread is not None:
+            log_thread.join(5.0)
         flusher.stop(timeout=5.0)
+        out.close()
         stderr_stream.close()
         os.close(reader)
         os.close(writer)
-    assert _lines(written, "things") == [{"held_kind": 1}]
 
 
 # -- Test 4: Output budget ---------------------------------------------------
@@ -1081,9 +1103,10 @@ def test_actual_console_handler_writes_to_stderr_while_daemon_is_held(
 def test_output_budget_caps_ordinary_missed_failed_and_shutdown_passes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Test 4 (DESIGN_RULING.md E.4): with a fake monotonic clock, full
-    tallies, missed ticks, failed writes, and repeated asks, enforce the
-    exact line and byte limits including the 2-pass shutdown allowance."""
+    """Test 4 (DESIGN_RULING.md E.4): with a fake monotonic clock synchronized
+    at every daemon clock observation, full tallies, missed ticks, failed
+    writes, and repeated asks, enforce the exact 60 s interval, line/byte
+    limits, and 2-pass shutdown allowance."""
     clock = _Clock(1_000.0)
     tallies = (
         MinuteCounts("settle_shapes"),
@@ -1095,13 +1118,22 @@ def test_output_budget_caps_ordinary_missed_failed_and_shutdown_passes(
             tally.add(f"{tally.metric}-kind-{idx:03d}-" + "x" * 110)
         assert len(tally.pending()) == shape_counts.MAX_NAMES + 1
 
-    pass_started = threading.Semaphore(0)
     pass_finished = threading.Semaphore(0)
+    daemon_waiting = threading.Semaphore(0)
+    waited_timeouts: list[float | None] = []
+    install_done = threading.Event()
+    first_clock_call = [True]
     fail_mode = [False]
     advance_in_emit = [0.0]
     emitted: list[str] = []
     attempts_per_pass: list[int] = []
     current_attempts = [0]
+
+    def sync_clock() -> float:
+        if first_clock_call[0]:
+            first_clock_call[0] = False
+            assert install_done.wait(5.0)
+        return clock()
 
     def fake_emit(text: str) -> int:
         current_attempts[0] += 1
@@ -1118,63 +1150,112 @@ def test_output_budget_caps_ordinary_missed_failed_and_shutdown_passes(
     class _ObservedFlusher(shape_counts.Flusher):
         def flush(self) -> None:
             current_attempts[0] = 0
-            pass_started.release()
             super().flush()
             attempts_per_pass.append(current_attempts[0])
             pass_finished.release()
 
-    flusher = _ObservedFlusher(lambda: tallies, interval=shape_counts.INTERVAL_SECONDS, clock=clock)
+    flusher = _ObservedFlusher(lambda: tallies, interval=shape_counts.INTERVAL_SECONDS, clock=sync_clock)
     flusher.start()
+    passes = flusher._passes
+    daemon = flusher._thread
+    assert passes is not None and daemon is not None
+    real_wait = passes.cond.wait
+
+    def tracked_wait(timeout: float | None = None) -> bool:
+        if threading.current_thread() is daemon:
+            waited_timeouts.append(timeout)
+            daemon_waiting.release()
+        return real_wait(timeout)
+
+    passes.cond.wait = tracked_wait  # type: ignore[method-assign]
+    install_done.set()
+
+    def probe(at: float, *, expected_passes: int, expected_remaining: float) -> None:
+        with passes.cond:
+            clock.at = at
+            passes.cond.notify_all()
+        assert daemon_waiting.acquire(timeout=5.0)
+        assert len(attempts_per_pass) == expected_passes
+        assert waited_timeouts[-1] == pytest.approx(expected_remaining)
+
     try:
-        # Before INTERVAL_SECONDS elapses, waking the condition causes 0 passes.
-        clock.at = 1_059.9
-        _wake_flusher(flusher)
+        # Initial observation at t=1_000.0 waits the full 60 s interval.
+        assert daemon_waiting.acquire(timeout=5.0)
+        assert waited_timeouts[-1] == pytest.approx(60.0)
+
+        # Before 60 s elapses (including at 30 s), waking the daemon causes 0 passes.
+        probe(1_030.0, expected_passes=0, expected_remaining=30.0)
+        probe(1_059.9, expected_passes=0, expected_remaining=0.1)
+
         # Advance to 1_060.0 -> exactly 1 ordinary pass (<= 3 lines, < 10,500 bytes).
-        clock.at = 1_060.0
-        _wake_flusher(flusher)
+        with passes.cond:
+            clock.at = 1_060.0
+            passes.cond.notify_all()
         assert pass_finished.acquire(timeout=5.0)
+        assert daemon_waiting.acquire(timeout=5.0)
         assert len(attempts_per_pass) == 1 and attempts_per_pass[0] == 3
         assert len(emitted) == 3
         assert all(len(t.encode("ascii")) < shape_counts.LINE_BYTES for t in emitted)
         assert sum(len(t.encode("ascii")) for t in emitted) < shape_counts.PASS_BYTES
+        # Next ordinary pass must be scheduled 60 s after completion (1_120.0), not 30 s.
+        assert waited_timeouts[-1] == pytest.approx(60.0)
+        probe(1_090.0, expected_passes=1, expected_remaining=30.0)
+        probe(1_119.9, expected_passes=1, expected_remaining=0.1)
 
         # Missed ticks: next ordinary pass blocks for 5 minutes (+300 s -> t=1_420).
         advance_in_emit[0] = 300.0
-        clock.at = 1_120.0
-        _wake_flusher(flusher)
+        with passes.cond:
+            clock.at = 1_120.0
+            passes.cond.notify_all()
         assert pass_finished.acquire(timeout=5.0)
+        assert daemon_waiting.acquire(timeout=5.0)
         assert len(attempts_per_pass) == 2 and len(emitted) == 6
-        # Next ordinary pass is scheduled at 1_420 + 60 = 1_480, NOT 5 catch-up passes.
+        assert waited_timeouts[-1] == pytest.approx(60.0)
+        # Next ordinary pass is scheduled at 1_420 + 60 = 1_480, NOT 1_450 or 5 catch-up passes.
         for probe_t in (1_420.0, 1_450.0, 1_479.9):
-            clock.at = probe_t
-            _wake_flusher(flusher)
-        # Prove none of the premature probes fired by advancing to 1_480.0 and
-        # seeing exactly pass #3 (not #4..#7).
-        clock.at = 1_480.0
-        _wake_flusher(flusher)
+            probe(probe_t, expected_passes=2, expected_remaining=1_480.0 - probe_t)
+
+        with passes.cond:
+            clock.at = 1_480.0
+            passes.cond.notify_all()
         assert pass_finished.acquire(timeout=5.0)
+        assert daemon_waiting.acquire(timeout=5.0)
         assert len(attempts_per_pass) == 3 and len(emitted) == 9
+        assert waited_timeouts[-1] == pytest.approx(60.0)
 
         # Failed writes: each tally is attempted once with no retry loop.
         fail_mode[0] = True
-        clock.at = 1_540.0
-        _wake_flusher(flusher)
+        with passes.cond:
+            clock.at = 1_540.0
+            passes.cond.notify_all()
         assert pass_finished.acquire(timeout=5.0)
+        assert daemon_waiting.acquire(timeout=5.0)
         assert len(attempts_per_pass) == 4 and attempts_per_pass[-1] == 3
         assert len(emitted) == 9  # nothing written on failed pass
+        assert waited_timeouts[-1] == pytest.approx(60.0)
+        probe(1_570.0, expected_passes=4, expected_remaining=30.0)
         fail_mode[0] = False
 
         # Shutdown allowance: pre-drain (pass 1) + post-drain (pass 2) = 2 passes max.
         before_shutdown = len(emitted)
         assert flusher.ask() is False  # pre-drain ask (no wait) -> shutdown pass 1
         assert pass_finished.acquire(timeout=5.0)
+        assert daemon_waiting.acquire(timeout=5.0)
+        assert passes.asked == 1 and passes.done == 1
+
         assert flusher.ask(shape_counts.SHUTDOWN_SECONDS) is True  # post-drain -> shutdown pass 2
         assert pass_finished.acquire(timeout=5.0)
+        assert daemon_waiting.acquire(timeout=5.0)
+        assert passes.asked == shape_counts.SHUTDOWN_PASSES == 2 and passes.done == 2
 
-        # Further asks (extra shutdown or exit calls) add 0 passes and return False.
+        # Further asks (both waiting and non-waiting) must be refused without
+        # incrementing passes.asked or running a third pass.
+        assert flusher.ask(shape_counts.SHUTDOWN_SECONDS) is False
+        assert passes.asked == shape_counts.SHUTDOWN_PASSES
         assert flusher.ask() is False
-        assert flusher.ask(shape_counts.SHUTDOWN_SECONDS) is False
-        assert flusher.ask(shape_counts.SHUTDOWN_SECONDS) is False
+        assert passes.asked == shape_counts.SHUTDOWN_PASSES
+        probe(1_570.0, expected_passes=6, expected_remaining=60.0)
+        assert passes.done == shape_counts.SHUTDOWN_PASSES
         assert len(attempts_per_pass) == 6
 
         shutdown_lines = emitted[before_shutdown:]
@@ -1182,7 +1263,39 @@ def test_output_budget_caps_ordinary_missed_failed_and_shutdown_passes(
         assert all(len(t.encode("ascii")) < shape_counts.LINE_BYTES for t in shutdown_lines)
         assert sum(len(t.encode("ascii")) for t in shutdown_lines) < shape_counts.SHUTDOWN_BYTES
     finally:
+        install_done.set()
         flusher.stop(timeout=5.0)
+
+    # Also verify a non-waiting third ask directly when the first two asks had no wait.
+    second_tally = MinuteCounts("settle_shapes")
+    for idx in range(5):
+        second_tally.add(f"k-{idx}")
+    second_done = threading.Semaphore(0)
+    second_passes_ran = [0]
+
+    class _CountingFlusher(shape_counts.Flusher):
+        def flush(self) -> None:
+            second_passes_ran[0] += 1
+            super().flush()
+            second_done.release()
+
+    flusher2 = _CountingFlusher(lambda: (second_tally,), interval=3_600.0, clock=_Clock(2_000.0))
+    flusher2.start()
+    passes2 = flusher2._passes
+    assert passes2 is not None
+    try:
+        assert flusher2.ask() is False
+        assert second_done.acquire(timeout=5.0)
+        assert flusher2.ask() is False
+        assert second_done.acquire(timeout=5.0)
+        with passes2.cond:
+            assert passes2.cond.wait_for(lambda: passes2.done == 2, timeout=5.0)
+        # Third non-waiting ask must not be accepted.
+        assert flusher2.ask() is False
+        assert passes2.asked == shape_counts.SHUTDOWN_PASSES == 2
+        assert passes2.done == 2 and second_passes_ran[0] == 2
+    finally:
+        flusher2.stop(timeout=5.0)
 
 
 # -- Test 5: Fair carry-over -------------------------------------------------
@@ -1192,17 +1305,30 @@ def test_fair_carry_over_drains_500_long_names_under_continuous_hot_additions(
     logs: list[str],
 ) -> None:
     """Test 5 (DESIGN_RULING.md E.5): fill a tally with 500 valid long settle
-    signatures and re-add the earliest 5 hot names every minute. Every
-    original name still drains in bounded passes, every line parses
-    independently, and written + remaining always equals total additions."""
-    names = _longest_older_signatures(shape_counts.MAX_NAMES)
-    assert len(set(names)) == shape_counts.MAX_NAMES
-    hot = names[:5]
+    signatures and re-add more than a full line of lexicographically smallest
+    hot names every minute. Assert the exact oldest-outstanding prefix is
+    written on each pass, every original name drains in bounded passes, every
+    line parses independently, and written + remaining always equals total
+    additions."""
+    base_names = _longest_older_signatures(shape_counts.MAX_NAMES)
+    assert len(set(base_names)) == shape_counts.MAX_NAMES
+    ordered_alpha = sorted(base_names)
+    # 30 lexicographically smallest names exceed one full ~22-name line, so
+    # sorting the tally starves the remaining 470 names permanently.
+    hot = ordered_alpha[:30]
+    cold = ordered_alpha[30:]
+    # Insertion order is neither sorted nor reverse-sorted.
+    names = list(hot[15:]) + list(cold[:15]) + list(hot[:15]) + list(reversed(cold[15:]))
+    assert len(names) == shape_counts.MAX_NAMES and len(set(names)) == shape_counts.MAX_NAMES
+    assert names != ordered_alpha and names != list(reversed(ordered_alpha))
+
     tally = MinuteCounts("settle_shapes", names=shape_counts.SETTLES.names)
     additions: dict[str, int] = {}
+    expected_order: list[str] = []
     for name in names:
         tally.add(name)
         additions[name] = 1
+        expected_order.append(name)
 
     emitted_totals: dict[str, int] = {}
     seen_original: set[str] = set()
@@ -1216,6 +1342,11 @@ def test_fair_carry_over_drains_500_long_names_under_continuous_hot_additions(
         text = logs[-1]
         assert len(text.encode("ascii")) < shape_counts.LINE_BYTES
         ((more, part),) = _records([text], "settle_shapes")
+        if passes == 1:
+            assert len(part) < len(hot), "hot set must exceed one full line"
+        # Exact oldest-outstanding prefix in insertion order.
+        assert list(part.keys()) == expected_order[:len(part)]
+        expected_order = expected_order[len(part):]
         assert shape_counts.INVALID not in part
         assert shape_counts.SETTLES.names is not None
         allowed = shape_counts.SETTLES.names()
@@ -1227,23 +1358,30 @@ def test_fair_carry_over_drains_500_long_names_under_continuous_hot_additions(
         # Conservation invariant after every single pass.
         remaining = tally.pending()
         assert more == (1 if remaining else 0)
+        assert list(remaining.keys()) == expected_order
         combined = dict(emitted_totals)
         for k, v in remaining.items():
             combined[k] = combined.get(k, 0) + v
         assert combined == additions
-        # Keep hammering the earliest hot names every minute.
+        # Keep hammering the full-line-plus hot set every minute.
         for name in hot:
             tally.add(name)
             additions[name] += 1
+            if name not in expected_order:
+                expected_order.append(name)
+        assert list(tally.pending().keys()) == expected_order
 
     assert seen_original == set(names)
     # Stop adding hot names and drain the remainder cleanly to more=0.
     while tally.pending():
         tally.flush()
         ((more, part),) = _records([logs[-1]], "settle_shapes")
+        assert list(part.keys()) == expected_order[:len(part)]
+        expected_order = expected_order[len(part):]
         for k, v in part.items():
             emitted_totals[k] = emitted_totals.get(k, 0) + v
         assert more == (1 if tally.pending() else 0)
+    assert expected_order == []
     assert emitted_totals == additions
 
 
@@ -1627,22 +1765,32 @@ def test_startup_prepares_validators_and_single_daemon_on_counting_surfaces(
     shape_counts.FLUSHER.enabled = True
     try:
         app = create_app(cfg, configure_store_arg=False, init_observability=False)
-        # Before any request or drain work begins: all 3 validators built, fd 2
-        # duplicated, and exactly 1 daemon thread running, in that exact order.
-        assert order == ["validator:settles", "validator:heartbeats", "validator:leased", "dup", "thread"]
-        assert shape_counts.OUT._fd is not None
-        daemons = [t for t in threading.enumerate() if t.name == "minute-counts"]
-        assert len(daemons) == 1 and daemons[0].is_alive() and daemons[0].daemon
-        first_daemon = daemons[0]
+        # Factory construction alone (no serving lifecycle) starts nothing.
+        assert order == []
+        assert shape_counts.OUT._fd is None
+        assert [t for t in threading.enumerate() if t.name == "minute-counts"] == []
 
-        # A second start() call does nothing.
-        shape_counts.start()
-        assert order == ["validator:settles", "validator:heartbeats", "validator:leased", "dup", "thread"]
-        assert shape_counts.FLUSHER._thread is first_daemon
+        # Entering the serving lifecycle prepares all 3 validators, duplicates
+        # fd 2, and starts exactly 1 daemon in that order before work begins.
+        with TestClient(app) as client:
+            assert order == ["validator:settles", "validator:heartbeats", "validator:leased", "dup", "thread"]
+            assert shape_counts.OUT._fd is not None
+            daemons = [t for t in threading.enumerate() if t.name == "minute-counts"]
+            assert len(daemons) == 1 and daemons[0].is_alive() and daemons[0].daemon
+            first_daemon = daemons[0]
+
+            # A second start() call does nothing.
+            shape_counts.start()
+            assert order == ["validator:settles", "validator:heartbeats", "validator:leased", "dup", "thread"]
+            assert shape_counts.FLUSHER._thread is first_daemon
+
+            if surface == "settle-drain":
+                assert worker_started.wait(5.0)
+            else:
+                assert client.get("/health").status_code == 200
+                assert shape_counts.FLUSHER._thread is first_daemon
 
         if surface == "settle-drain":
-            with TestClient(app):
-                assert worker_started.wait(5.0)
             assert worker_saw_ready == [True]
 
         # Make thread creation and validator construction fail loudly if add() touches them.
@@ -1671,26 +1819,256 @@ def test_startup_prepares_validators_and_single_daemon_on_counting_surfaces(
         shape_counts.FLUSHER.enabled = False
 
 
+def _serving_subprocess_env(surface: str, *, fast_drain: bool = False) -> dict[str, str]:
+    environ = _subprocess_env()
+    environ.update({
+        "TR_SERVICE_SURFACE": surface,
+        "TR_SYNTHETIC_SCHEDULER_INTERVAL_SECONDS": "0",
+        "TR_ACTIVATION_REMINDER_INTERVAL_SECONDS": "0",
+        "TR_REMEDIATOR_IN_PROCESS_ENABLED": "false",
+        "TR_SETTLE_OUTBOX_ENABLED": "false",
+        "TR_FEDERATION_DEFERRED_SETTLEMENT_ENABLED": "false",
+    })
+    if fast_drain:
+        environ.update({
+            "TR_SETTLE_OUTBOX_FAST_DRAIN_ENABLED": "true",
+            "TR_SETTLE_OUTBOX_POLL_INTERVAL_SECONDS": "1",
+            "TR_SETTLE_OUTBOX_PASS_BUDGET_SECONDS": "2",
+            "TR_SETTLE_OUTBOX_LEASE_SECONDS": "30",
+            "TR_SETTLE_OUTBOX_WORKER_CONCURRENCY": "1",
+            "TR_SETTLE_OUTBOX_CLAIM_BATCH": "1",
+            "TR_SETTLE_OUTBOX_HEALTH_PUBLISH_INTERVAL_SECONDS": "1",
+        })
+    return environ
+
+
+@pytest.mark.parametrize(
+    ("mode", "surface", "fast_drain"),
+    [
+        ("import_only", "combined", False),
+        ("factory_only", "combined", False),
+        ("factory_only", "internal", False),
+        ("factory_only", "settle-drain", True),
+        ("serve", "public", False),
+        ("serve", "actions", False),
+        ("serve", "observer", False),
+        ("serve", "control", False),
+        ("serve", "settle-drain", False),
+    ],
+)
+def test_non_counting_surfaces_and_factory_imports_start_no_flusher_or_dup_in_subprocess(
+    mode: str, surface: str, fast_drain: bool,
+) -> None:
+    """S1 (fresh subprocesses): importing main or calling create_app without
+    serving, or serving any non-counting surface (public, actions, observer,
+    control, disabled settle-drain), starts no minute-counts thread and
+    duplicates no descriptor."""
+    script = """
+import asyncio, os, sys, threading
+import uvicorn
+
+mode = sys.argv[1]
+dup_calls = []
+real_dup = os.dup
+
+def tracked_dup(fd):
+    out = real_dup(fd)
+    dup_calls.append((fd, out))
+    return out
+
+os.dup = tracked_dup
+
+from trusted_router import main
+from trusted_router.config import get_settings
+
+if mode == "factory_only":
+    main.create_app(get_settings(), configure_store_arg=False, init_observability=False)
+elif mode == "serve":
+    async def run_lifespan():
+        config = uvicorn.Config(main.app)
+        config.load()
+        lifespan = config.lifespan_class(config)
+        await lifespan.startup()
+        assert not lifespan.startup_failed
+        daemons = [t for t in threading.enumerate() if t.name == "minute-counts"]
+        assert daemons == [], daemons
+        assert dup_calls == [], dup_calls
+        sc = sys.modules.get("trusted_router.services.shape_counts")
+        if sc is not None:
+            assert sc.FLUSHER._started is False
+            assert sc.FLUSHER._thread is None
+            assert sc.OUT._fd is None
+        await lifespan.shutdown()
+        assert not lifespan.shutdown_failed
+
+    asyncio.run(run_lifespan())
+
+daemons = [t for t in threading.enumerate() if t.name == "minute-counts"]
+assert daemons == [], daemons
+assert dup_calls == [], dup_calls
+sc = sys.modules.get("trusted_router.services.shape_counts")
+if sc is not None:
+    assert sc.FLUSHER._started is False
+    assert sc.FLUSHER._thread is None
+    assert sc.OUT._fd is None
+"""
+    proc = subprocess.run(  # noqa: S603 - fixed local test program
+        [sys.executable, "-c", script, mode],
+        env=_serving_subprocess_env(surface, fast_drain=fast_drain),
+        capture_output=True,
+        text=True,
+        timeout=30.0,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+@pytest.mark.parametrize(
+    ("surface", "fast_drain"),
+    [
+        ("combined", False),
+        ("internal", False),
+        ("settle-drain", True),
+    ],
+)
+def test_counting_surfaces_start_exactly_one_flusher_and_dup_in_serving_lifecycle_subprocess(
+    surface: str, fast_drain: bool,
+) -> None:
+    """S1 (fresh subprocesses): each counting surface (combined, internal,
+    enabled settle-drain) starts zero threads and duplicates no descriptor on
+    import or factory creation, then starts exactly one daemon thread and
+    duplicates descriptor 2 once in its serving lifecycle before requests or
+    worker work begin."""
+    script = """
+import asyncio, os, sys, threading
+import uvicorn
+
+surface = sys.argv[1]
+dup_calls = []
+real_dup = os.dup
+
+def tracked_dup(fd):
+    out = real_dup(fd)
+    dup_calls.append((fd, out))
+    return out
+
+os.dup = tracked_dup
+
+from trusted_router import main
+from trusted_router.services import shape_counts
+
+# Module import and app construction alone must not start the flusher or dup fd 2.
+assert [t for t in threading.enumerate() if t.name == "minute-counts"] == []
+assert dup_calls == []
+assert shape_counts.FLUSHER._started is False
+assert shape_counts.FLUSHER._thread is None
+assert shape_counts.OUT._fd is None
+
+worker_saw_ready = []
+worker_started = threading.Event()
+if surface == "settle-drain":
+    from trusted_router.services import settle_outbox_worker as worker
+
+    def fake_run_worker(_settings, stop, **_kw):
+        daemons = [t for t in threading.enumerate() if t.name == "minute-counts"]
+        worker_saw_ready.append(
+            len(daemons) == 1
+            and daemons[0].is_alive()
+            and shape_counts.OUT._fd is not None
+            and len(dup_calls) == 1
+        )
+        worker_started.set()
+        stop.wait(10.0)
+
+    worker.run_worker = fake_run_worker
+
+async def run_lifespan():
+    config = uvicorn.Config(main.app)
+    config.load()
+    lifespan = config.lifespan_class(config)
+    await lifespan.startup()
+    assert not lifespan.startup_failed
+
+    daemons = [t for t in threading.enumerate() if t.name == "minute-counts"]
+    assert len(daemons) == 1 and daemons[0].is_alive() and daemons[0].daemon
+    first_daemon = daemons[0]
+    assert len(dup_calls) == 1 and dup_calls[0][0] == 2
+    assert shape_counts.OUT._fd == dup_calls[0][1]
+    assert os.fstat(shape_counts.OUT._fd).st_ino == os.fstat(2).st_ino
+
+    if surface == "settle-drain":
+        assert worker_started.wait(10.0)
+        assert worker_saw_ready == [True]
+
+    # Repeated start() does not add another thread or duplicate another descriptor.
+    shape_counts.start()
+    daemons_after = [t for t in threading.enumerate() if t.name == "minute-counts"]
+    assert daemons_after == [first_daemon]
+    assert len(dup_calls) == 1
+
+    await lifespan.shutdown()
+    assert not lifespan.shutdown_failed
+
+try:
+    asyncio.run(run_lifespan())
+finally:
+    shape_counts.FLUSHER.stop(5.0)
+    shape_counts.OUT.close()
+"""
+    proc = subprocess.run(  # noqa: S603 - fixed local test program
+        [sys.executable, "-c", script, surface],
+        env=_serving_subprocess_env(surface, fast_drain=fast_drain),
+        capture_output=True,
+        text=True,
+        timeout=30.0,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+
 def test_absent_startup_counts_bounded_in_memory_without_thread_or_validators(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Test 9 (absent startup): without start(), add() counts bounded in
-    memory and never creates a thread or builds a validator; ask returns False."""
-    def forbidden(*_a: Any, **_kw: Any) -> Any:
-        raise AssertionError("must not run without start()")
+    """Test 9 (absent startup): with FLUSHER enabled and genuinely
+    uninitialized (start() not called), add() counts bounded in memory and
+    never starts the flusher, creates a thread, duplicates fd 2, or builds a
+    validator; ask returns False."""
+    called: list[str] = []
 
-    monkeypatch.setattr(shape_counts.threading, "Thread", forbidden)
-    monkeypatch.setattr(shape_counts.SETTLES, "names", forbidden)
-    monkeypatch.setattr(shape_counts.HEARTBEATS, "names", forbidden)
-    monkeypatch.setattr(shape_counts.LEASED, "names", forbidden)
-    assert shape_counts.FLUSHER._thread is None and shape_counts.OUT._fd is None
+    def make_forbidden(label: str) -> Any:
+        def forbidden(*_a: Any, **_kw: Any) -> Any:
+            called.append(label)
+            raise AssertionError(f"{label} must not run without start()")
+        return forbidden
 
-    for idx in range(shape_counts.MAX_NAMES + 25):
-        shape_counts.SETTLES.add(f"name-{idx}")
-    assert len(shape_counts.SETTLES.pending()) == shape_counts.MAX_NAMES + 1
-    assert shape_counts.SETTLES.pending()[shape_counts.OTHER] == 25
-    assert shape_counts.FLUSHER.ask(0.5) is False
-    assert shape_counts.FLUSHER._thread is None
+    shape_counts.FLUSHER.stop(5.0)
+    shape_counts.OUT.close()
+    shape_counts.FLUSHER.enabled = True
+    try:
+        monkeypatch.setattr(shape_counts.threading, "Thread", make_forbidden("Thread"))
+        monkeypatch.setattr(shape_counts.os, "dup", make_forbidden("dup"))
+        monkeypatch.setattr(shape_counts.SETTLES, "names", make_forbidden("settle_names"))
+        monkeypatch.setattr(shape_counts.HEARTBEATS, "names", make_forbidden("heartbeat_names"))
+        monkeypatch.setattr(shape_counts.LEASED, "names", make_forbidden("leased_names"))
+        assert shape_counts.FLUSHER._started is False
+        assert shape_counts.FLUSHER._thread is None and shape_counts.OUT._fd is None
+
+        for idx in range(shape_counts.MAX_NAMES + 25):
+            shape_counts.SETTLES.add(f"name-{idx}")
+        shape_counts.HEARTBEATS.add("accepted")
+        shape_counts.LEASED.add("authorize async=ticket")
+        assert called == []
+        assert shape_counts.FLUSHER._started is False
+        assert shape_counts.FLUSHER._thread is None and shape_counts.OUT._fd is None
+        assert len(shape_counts.SETTLES.pending()) == shape_counts.MAX_NAMES + 1
+        assert shape_counts.SETTLES.pending()[shape_counts.OTHER] == 25
+        assert shape_counts.FLUSHER.ask(0.5) is False
+        assert shape_counts.FLUSHER._started is False
+        assert shape_counts.FLUSHER._thread is None
+    finally:
+        shape_counts.FLUSHER.stop(5.0)
+        shape_counts.OUT.close()
+        shape_counts.FLUSHER.enabled = False
 
 
 @pytest.mark.parametrize("stage", ["validator", "dup", "thread"])
@@ -1755,6 +2133,19 @@ def _test_server() -> Any:
     return serve.DrainingServer(uvicorn.Config(FastAPI()), drain_seconds=0.0, stall_seconds=None)
 
 
+def _completed_lifespan() -> Any:
+    import uvicorn
+    from fastapi import FastAPI
+    from uvicorn.lifespan.on import LifespanOn
+
+    config = uvicorn.Config(FastAPI())
+    config.load()
+    lifespan = LifespanOn(config)
+    lifespan.startup_event.set()
+    lifespan.shutdown_event.set()
+    return lifespan
+
+
 def test_shutdown_successful_drain_writes_pre_and_during_drain_counts_from_daemon(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1762,6 +2153,9 @@ def test_shutdown_successful_drain_writes_pre_and_during_drain_counts_from_daemo
     additions during the drain are captured by post-drain last_lines, and
     every write happens on the daemon thread."""
     import uvicorn
+    from fastapi import FastAPI
+
+    from trusted_router import serve
 
     written: list[str] = []
     writers: list[int | None] = []
@@ -1779,14 +2173,25 @@ def test_shutdown_successful_drain_writes_pre_and_during_drain_counts_from_daemo
     monkeypatch.setattr(shape_counts, "emit", slow_emit)
     seen_during_drain: list[tuple[bool, list[str]]] = []
 
-    async def clean_drain(self: Any, sockets: Any = None) -> None:
-        assert first_in_write.wait(10.0)
+    app = FastAPI()
+
+    @app.on_event("shutdown")
+    async def _during_drain() -> None:
+        assert await asyncio.to_thread(first_in_write.wait, 10.0)
         seen_during_drain.append((release_first.is_set(), list(written)))
         shape_counts.SETTLES.add("other")
         release_first.set()
 
-    monkeypatch.setattr(uvicorn.Server, "shutdown", clean_drain)
-    server = _test_server()
+    async def run() -> None:
+        config = uvicorn.Config(app)
+        config.load()
+        server = serve.DrainingServer(config, drain_seconds=0.0, stall_seconds=None)
+        server.lifespan = config.lifespan_class(config)
+        server.servers = []
+        await server.lifespan.startup()
+        shape_counts.SETTLES.add(shape_counts.OLDER_NOT_ADMITTED)
+        await server.shutdown()
+
     shape_counts.FLUSHER.stop(5.0)
     shape_counts.OUT.close()
     shape_counts.FLUSHER.enabled = True
@@ -1794,8 +2199,7 @@ def test_shutdown_successful_drain_writes_pre_and_during_drain_counts_from_daemo
         shape_counts.start()
         daemon = shape_counts.FLUSHER._thread
         assert daemon is not None and daemon.is_alive()
-        shape_counts.SETTLES.add(shape_counts.OLDER_NOT_ADMITTED)
-        asyncio.run(server.shutdown())
+        asyncio.run(run())
     finally:
         release_first.set()
         shape_counts.FLUSHER.stop(5.0)
@@ -1811,14 +2215,15 @@ def test_shutdown_successful_drain_writes_pre_and_during_drain_counts_from_daemo
 
 @pytest.mark.parametrize(
     "case",
-    ["raises", "cancelled", "force_exit", "outstanding_connection", "outstanding_task"],
+    ["raises", "cancelled", "force_exit", "outstanding_connection", "outstanding_task", "missing_lifespan"],
 )
 def test_shutdown_skips_last_lines_on_raise_cancel_force_exit_and_incomplete_drain(
     case: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Test 10 (abnormal or incomplete drains): ask_for_lines runs before
     draining, and waiting last_lines is skipped whenever shutdown raises, is
-    cancelled, has force_exit set, or returns with connections or tasks left."""
+    cancelled, has force_exit set, lacks a completed LifespanOn, or returns
+    with connections or tasks left."""
     import uvicorn
 
     calls: list[str] = []
@@ -1828,6 +2233,11 @@ def test_shutdown_skips_last_lines_on_raise_cancel_force_exit_and_incomplete_dra
     server = _test_server()
 
     async def fake_shutdown(self: Any, sockets: Any = None) -> None:
+        # Establish every other positive-evidence condition so each case tests
+        # its own guard independently.
+        self._tasks_drained = True
+        if case != "missing_lifespan":
+            self.lifespan = _completed_lifespan()
         if case == "raises":
             raise RuntimeError("drain failed")
         if case == "cancelled":
@@ -1868,13 +2278,11 @@ def test_shutdown_skips_last_lines_after_real_uvicorn_graceful_timeout(
 
     async def run() -> None:
         config = uvicorn.Config(FastAPI(), timeout_graceful_shutdown=0.01)
+        config.load()
         server = serve.DrainingServer(config, drain_seconds=0.0, stall_seconds=None)
+        server.lifespan = config.lifespan_class(config)
         server.servers = []
-
-        async def noop_lifespan() -> None:
-            return None
-
-        server.lifespan = SimpleNamespace(shutdown=noop_lifespan)  # type: ignore[assignment]
+        await server.lifespan.startup()
         release_task = asyncio.Event()
 
         async def stuck_handler() -> None:
@@ -1895,6 +2303,239 @@ def test_shutdown_skips_last_lines_after_real_uvicorn_graceful_timeout(
 
     asyncio.run(run())
     assert calls == ["ask_for_lines"]
+
+
+def test_shutdown_skips_last_lines_when_lifespan_shutdown_hook_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M1 regression (case 1): when an application shutdown hook raises,
+    Uvicorn's LifespanOn records shutdown_failed and returns normally;
+    DrainingServer.shutdown must still skip last_lines()."""
+    import uvicorn
+    from fastapi import FastAPI
+    from uvicorn.lifespan.on import LifespanOn
+
+    from trusted_router import serve
+
+    calls: list[str] = []
+    monkeypatch.setattr(shape_counts, "ask_for_lines", lambda: calls.append("ask_for_lines"))
+    monkeypatch.setattr(shape_counts, "last_lines", lambda: calls.append("last_lines"))
+
+    app = FastAPI()
+
+    @app.on_event("shutdown")
+    async def _raise_on_shutdown() -> None:
+        raise RuntimeError("shutdown hook failed")
+
+    async def run() -> None:
+        config = uvicorn.Config(app)
+        config.load()
+        server = serve.DrainingServer(config, drain_seconds=0.0, stall_seconds=None)
+        server.lifespan = config.lifespan_class(config)
+        server.servers = []
+        await server.lifespan.startup()
+        await server.shutdown()
+        assert isinstance(server.lifespan, LifespanOn)
+        assert server.lifespan.shutdown_failed is True
+        assert not server.force_exit
+        assert not server.server_state.connections
+        assert not server.server_state.tasks
+
+    asyncio.run(run())
+    assert calls == ["ask_for_lines"]
+
+
+def test_shutdown_skips_last_lines_when_graceful_timeout_cancelled_task_unwinds_during_lifespan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M1 regression (case 2): when Uvicorn's timeout_graceful_shutdown cancels
+    a request task that finishes unwinding during lifespan shutdown, the task
+    set is empty when super().shutdown() returns, yet DrainingServer.shutdown
+    must skip last_lines()."""
+    import uvicorn
+    from fastapi import FastAPI
+    from uvicorn.lifespan.on import LifespanOn
+
+    from trusted_router import serve
+
+    calls: list[str] = []
+    monkeypatch.setattr(shape_counts, "ask_for_lines", lambda: calls.append("ask_for_lines"))
+    monkeypatch.setattr(shape_counts, "last_lines", lambda: calls.append("last_lines"))
+
+    async def run() -> None:
+        task_cancelled = asyncio.Event()
+        task_unwound = asyncio.Event()
+        app = FastAPI()
+
+        @app.on_event("shutdown")
+        async def _wait_for_cancelled_task_to_unwind() -> None:
+            await asyncio.wait_for(task_cancelled.wait(), timeout=5.0)
+            await asyncio.wait_for(task_unwound.wait(), timeout=5.0)
+
+        config = uvicorn.Config(app, timeout_graceful_shutdown=0.05)
+        config.load()
+        server = serve.DrainingServer(config, drain_seconds=0.0, stall_seconds=None)
+        server.lifespan = config.lifespan_class(config)
+        server.servers = []
+        await server.lifespan.startup()
+
+        async def in_flight_request() -> None:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                task_cancelled.set()
+                raise
+
+        task = asyncio.create_task(in_flight_request())
+        server.server_state.tasks.add(task)
+
+        def _on_done(done: asyncio.Task[None]) -> None:
+            server.server_state.tasks.discard(done)
+            task_unwound.set()
+
+        task.add_done_callback(_on_done)
+
+        await server.shutdown()
+        assert task.cancelled()
+        assert not server.force_exit
+        assert not server.server_state.connections
+        assert not server.server_state.tasks
+        assert isinstance(server.lifespan, LifespanOn)
+        assert server.lifespan.shutdown_event.is_set()
+        assert not server.lifespan.shutdown_failed
+        assert not server.lifespan.error_occurred
+
+    asyncio.run(run())
+    assert calls == ["ask_for_lines"]
+
+
+def test_shutdown_skips_last_lines_when_dedicated_settle_worker_outlives_join(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M1 regression (case 3): when the dedicated settle drain worker outlives
+    its shutdown join and adds a count afterwards, LifespanOn completes cleanly
+    with no tasks in server_state, yet DrainingServer.shutdown must skip
+    last_lines()."""
+    import uvicorn
+    from uvicorn.lifespan.on import LifespanOn
+
+    from trusted_router import serve
+    from trusted_router.config import Settings
+    from trusted_router.services import settle_outbox_worker as worker
+
+    calls: list[str] = []
+    monkeypatch.setattr(shape_counts, "ask_for_lines", lambda: calls.append("ask_for_lines"))
+    monkeypatch.setattr(shape_counts, "last_lines", lambda: calls.append("last_lines"))
+
+    entered = threading.Event()
+    release = threading.Event()
+    added_after = threading.Event()
+    worker_threads: list[threading.Thread] = []
+
+    def stuck_worker(settings: Any, stop: threading.Event, *, cadence: Any = None) -> None:
+        worker_threads.append(threading.current_thread())
+        entered.set()
+        assert release.wait(10.0)
+        shape_counts.LEASED.add("settle wire=async-v1 age=live seq=1")
+        added_after.set()
+
+    monkeypatch.setattr(worker, "run_worker", stuck_worker)
+    monkeypatch.setattr(worker, "SHUTDOWN_JOIN_SECONDS", 0.0)
+
+    settings = Settings(
+        service_surface="settle-drain",
+        settle_outbox_fast_drain_enabled=True,
+        settle_outbox_lease_seconds=30,
+        settle_outbox_pass_budget_seconds=10,
+        settle_outbox_worker_concurrency=1,
+        settle_outbox_claim_batch=1,
+        settle_outbox_poll_interval_seconds=0.01,
+        settle_outbox_stall_seconds=30.0,
+    )
+    app = worker.create_worker_app(settings)
+
+    async def run() -> None:
+        config = uvicorn.Config(app)
+        config.load()
+        server = serve.DrainingServer(config, drain_seconds=0.0, stall_seconds=None)
+        server.lifespan = config.lifespan_class(config)
+        server.servers = []
+        await server.lifespan.startup()
+        assert entered.wait(10.0)
+        await server.shutdown()
+        assert not server.force_exit
+        assert not server.server_state.connections
+        assert not server.server_state.tasks
+        assert isinstance(server.lifespan, LifespanOn)
+        assert server.lifespan.shutdown_event.is_set()
+        assert not server.lifespan.shutdown_failed
+        assert not server.lifespan.error_occurred
+        assert len(worker_threads) == 1 and worker_threads[0].is_alive()
+
+    try:
+        asyncio.run(run())
+        assert calls == ["ask_for_lines"]
+        release.set()
+        assert added_after.wait(10.0)
+        assert shape_counts.LEASED.pending() == {"settle wire=async-v1 age=live seq=1": 1}
+    finally:
+        release.set()
+        for t in worker_threads:
+            t.join(10.0)
+            assert not t.is_alive()
+    assert worker.all_workers_finished() is True
+
+
+def test_shutdown_runs_last_lines_when_dedicated_settle_worker_finishes_within_join(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M1 positive control (case 3): when the dedicated settle drain worker
+    exits cleanly on stop within its shutdown join, DrainingServer.shutdown
+    runs last_lines()."""
+    import uvicorn
+
+    from trusted_router import serve
+    from trusted_router.config import Settings
+    from trusted_router.services import settle_outbox_worker as worker
+
+    calls: list[str] = []
+    monkeypatch.setattr(shape_counts, "ask_for_lines", lambda: calls.append("ask_for_lines"))
+    monkeypatch.setattr(shape_counts, "last_lines", lambda: calls.append("last_lines"))
+
+    entered = threading.Event()
+
+    def responsive_worker(settings: Any, stop: threading.Event, *, cadence: Any = None) -> None:
+        entered.set()
+        stop.wait(10.0)
+
+    monkeypatch.setattr(worker, "run_worker", responsive_worker)
+
+    settings = Settings(
+        service_surface="settle-drain",
+        settle_outbox_fast_drain_enabled=True,
+        settle_outbox_lease_seconds=30,
+        settle_outbox_pass_budget_seconds=10,
+        settle_outbox_worker_concurrency=1,
+        settle_outbox_claim_batch=1,
+        settle_outbox_poll_interval_seconds=0.01,
+        settle_outbox_stall_seconds=30.0,
+    )
+    app = worker.create_worker_app(settings)
+
+    async def run() -> None:
+        config = uvicorn.Config(app)
+        config.load()
+        server = serve.DrainingServer(config, drain_seconds=0.0, stall_seconds=None)
+        server.lifespan = config.lifespan_class(config)
+        server.servers = []
+        await server.lifespan.startup()
+        assert entered.wait(10.0)
+        assert worker.all_workers_finished() is False
+        await server.shutdown()
+
+    asyncio.run(run())
+    assert worker.all_workers_finished() is True
+    assert calls == ["ask_for_lines", "last_lines"]
 
 
 def test_shutdown_waiting_calls_share_one_absolute_deadline_and_no_atexit_hook(
@@ -1992,6 +2633,82 @@ def test_shutdown_waiting_calls_share_one_absolute_deadline_and_no_atexit_hook(
     assert waits_seen == [pytest.approx(0.5), pytest.approx(0.15), pytest.approx(0.1)]
 
 
+def test_production_last_lines_wrapper_waits_at_most_shutdown_seconds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S2: exercise the production ask_for_lines() and last_lines() wrappers
+    on the global FLUSHER with an injected clock and a blocked daemon,
+    verifying ask_for_lines() sets no deadline and last_lines() waits at most
+    SHUTDOWN_SECONDS (0.5 s), not 5 s."""
+    clock = _Clock(500.0)
+    in_write = threading.Event()
+    release = threading.Event()
+    written: list[str] = []
+
+    def gated_emit(text: str) -> int:
+        in_write.set()
+        assert release.wait(10.0)
+        written.append(text)
+        return len(text)
+
+    monkeypatch.setattr(shape_counts, "emit", gated_emit)
+    real_clock = shape_counts.FLUSHER._clock
+    shape_counts.FLUSHER.stop(5.0)
+    shape_counts.OUT.close()
+    shape_counts.FLUSHER._clock = clock
+    shape_counts.FLUSHER.enabled = True
+    waits_seen: list[float | None] = []
+    caller = threading.get_ident()
+    try:
+        shape_counts.start()
+        passes = shape_counts.FLUSHER._passes
+        assert passes is not None
+
+        # Pre-drain production ask_for_lines() wakes the daemon without waiting
+        # and does not start the shutdown deadline.
+        shape_counts.SETTLES.add(shape_counts.OLDER_NOT_ADMITTED)
+        shape_counts.ask_for_lines()
+        assert in_write.wait(5.0)
+        assert passes.asked == 1 and passes.deadline is None
+        release.set()
+        with passes.cond:
+            assert passes.cond.wait_for(lambda: passes.done == 1, timeout=5.0)
+
+        # Post-drain production last_lines() with daemon held in emit must wait
+        # exactly SHUTDOWN_SECONDS (0.5 s) and return without waiting longer.
+        in_write.clear()
+        release.clear()
+        shape_counts.SETTLES.add("other")
+        real_wait = passes.cond.wait
+
+        def tracked_caller_wait(timeout: float | None = None) -> bool:
+            if threading.get_ident() != caller:
+                return real_wait(timeout)
+            waits_seen.append(timeout)
+            if timeout is not None:
+                clock.at += timeout
+            return False
+
+        passes.cond.wait = tracked_caller_wait  # type: ignore[method-assign]
+        shape_counts.last_lines()
+        assert in_write.wait(5.0)
+        assert not release.is_set()
+        assert passes.asked == 2
+        assert passes.deadline == pytest.approx(500.0 + shape_counts.SHUTDOWN_SECONDS)
+        assert waits_seen == [pytest.approx(shape_counts.SHUTDOWN_SECONDS)]
+        assert clock.at == pytest.approx(500.0 + shape_counts.SHUTDOWN_SECONDS)
+    finally:
+        release.set()
+        shape_counts.FLUSHER.stop(5.0)
+        shape_counts.OUT.close()
+        shape_counts.FLUSHER._clock = real_clock
+        shape_counts.FLUSHER.enabled = False
+    assert _lines(written, "settle_shapes") == [
+        {shape_counts.OLDER_NOT_ADMITTED: 1},
+        {"other": 1},
+    ]
+
+
 def test_subprocess_exits_cleanly_with_daemon_blocked_on_full_pipe() -> None:
     """Test 10 (subprocess finalization): a real subprocess whose daemon is
     blocked inside os.write on a full stderr pipe exits cleanly and promptly
@@ -2057,33 +2774,94 @@ _READER_RE = re.compile(
 )
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate key: {key!r}")
+        out[key] = value
+    return out
+
+
+_METRIC_VALIDATORS = {counts.metric: counts.names for counts in shape_counts.ALL}
+
+
 def _strict_parse_line(raw: str) -> tuple[str, int, dict[str, int]] | None:
     """Reference reader per docs/runbooks/fastpath-terminal-counts.md:
-    accepts one complete valid line and refuses any malformed, truncated, or
+    accepts one complete valid line under LINE_BYTES with unique JSON keys and
+    metric-valid names (retaining 'invalid' as a recognized evidence
+    limitation), and refuses any malformed, truncated, over-length, or
     concatenated record whole."""
+    try:
+        encoded = raw.encode("ascii")
+    except UnicodeEncodeError:
+        return None
+    if len(encoded) >= shape_counts.LINE_BYTES:
+        return None
     match = _READER_RE.fullmatch(raw)
     if match is None:
         return None
     metric, more_str, payload = match.groups()
+    validator_factory = _METRIC_VALIDATORS.get(metric)
+    if validator_factory is None:
+        return None
     try:
-        counts = json.loads(payload)
-    except json.JSONDecodeError:
+        counts = json.loads(payload, object_pairs_hook=_reject_duplicate_json_keys)
+    except (json.JSONDecodeError, ValueError):
         return None
     if not isinstance(counts, dict) or not counts:
         return None
-    if not all(isinstance(k, str) and type(v) is int and v > 0 for k, v in counts.items()):
-        return None
+    allowed = validator_factory()
+    for k, v in counts.items():
+        if type(k) is not str or type(v) is not int or v <= 0:
+            return None
+        if k != shape_counts.INVALID and not allowed(k):
+            return None
     return metric, int(more_str), counts
 
 
 def test_strict_reader_rejects_malformed_and_concatenated_lines_and_keeps_valid_ones() -> None:
-    """Test 11 (DESIGN_RULING.md E.11): strict reader rejects truncated,
-    malformed, and concatenated records (including a short-write fragment
-    glued to the next line), while independent valid lines remain usable
-    even when another line is missing or spoiled."""
+    """Test 11 (DESIGN_RULING.md E.11 / S5): strict reader rejects truncated,
+    malformed, duplicate-key, over-length, cross-metric, impossible-signature,
+    and concatenated records, preserves 'invalid' as an evidence limitation,
+    and keeps independent valid lines usable."""
     valid_1 = f'INFO {LOGGER} metric=heartbeat_verdicts more=1 counts={{"accepted":2,"replay":1}}\n'
     valid_2 = f'INFO {LOGGER} metric=heartbeat_verdicts more=0 counts={{"accepted":3,"leased.accepted":4}}\n'
     short_prefix = f'INFO {LOGGER} metric=heartbeat_verdicts more=0 counts={{"accepted":'
+
+    # Impossible endpoint signature refused by the producer's settle validator:
+    # endpoint field is sent as string ('p'), which makes endpoint=none impossible.
+    older_names = [name for name in GatewaySettleRequest.model_fields if name not in shape_counts.OLDER_SKIPPED]
+    chars = ["-"] * len(older_names)
+    chars[older_names.index("endpoint")] = "p"
+    impossible_endpoint = (
+        f"wire=older kind=settle again=0 endpoint=none route=none fields={''.join(chars)} extra=0"
+    )
+    assert shape_counts.SETTLES.names is not None
+    assert shape_counts.SETTLES.names()(impossible_endpoint) is False
+
+    # Build a 3,608-byte (and an exact 3,500-byte) record from valid settle signatures.
+    long_sigs = _longest_older_signatures(24)
+    over_long_body: dict[str, int] = {}
+    over_long_line = ""
+    for sig in long_sigs:
+        over_long_body[sig] = 1
+        candidate = (
+            f"INFO {LOGGER} metric=settle_shapes more=0 counts="
+            + json.dumps(over_long_body, separators=(",", ":"))
+            + "\n"
+        )
+        if len(candidate.encode("ascii")) >= 3_600:
+            over_long_line = candidate
+            break
+    assert len(over_long_line.encode("ascii")) >= 3_600
+    exact_limit_prefix = f'INFO {LOGGER} metric=heartbeat_verdicts more=0 counts={{"accepted":'
+    exact_limit_digits = shape_counts.LINE_BYTES - len(exact_limit_prefix) - len("}\n")
+    exact_limit_line = exact_limit_prefix + ("9" * exact_limit_digits) + "}\n"
+    assert len(exact_limit_line.encode("ascii")) == shape_counts.LINE_BYTES
+    one_under_line = exact_limit_prefix + ("9" * (exact_limit_digits - 1)) + "}\n"
+    assert len(one_under_line.encode("ascii")) == shape_counts.LINE_BYTES - 1
+    assert _strict_parse_line(one_under_line) is not None
 
     malformed = [
         short_prefix + "\n",                     # truncated JSON
@@ -2097,9 +2875,27 @@ def test_strict_reader_rejects_malformed_and_concatenated_lines_and_keeps_valid_
         f'INFO {LOGGER} metric=heartbeat_verdicts more=0 counts={{"accepted":0}}\n',
         f'INFO {LOGGER} metric=heartbeat_verdicts more=0 counts={{"accepted":"1"}}\n',
         f'INFO {LOGGER} metric=heartbeat_verdicts more=0 counts={{"accepted":true}}\n',
+        # S5: impossible endpoint signature refused by producer
+        f'INFO {LOGGER} metric=settle_shapes more=0 counts={json.dumps({impossible_endpoint: 1}, separators=(",", ":"))}\n',
+        # S5: duplicate JSON keys
+        f'INFO {LOGGER} metric=heartbeat_verdicts more=0 counts={{"accepted":1,"accepted":2}}\n',
+        f'INFO {LOGGER} metric=settle_shapes more=0 counts={{"invalid":1,"invalid":2}}\n',
+        # S5: encoded length >= LINE_BYTES (exact 3,500 and > 3,600 bytes)
+        exact_limit_line,
+        over_long_line,
+        # S5: cross-metric names
+        f'INFO {LOGGER} metric=leased_wire more=0 counts={{"accepted":1}}\n',
+        f'INFO {LOGGER} metric=leased_wire more=0 counts={{"leased.accepted":1}}\n',
+        f'INFO {LOGGER} metric=heartbeat_verdicts more=0 counts={{"authorize async=ticket":1}}\n',
+        f'INFO {LOGGER} metric=settle_shapes more=0 counts={{"accepted":1}}\n',
     ]
     for bad in malformed:
         assert _strict_parse_line(bad) is None, bad
+
+    # "invalid" remains a recognized evidence limitation on every metric.
+    for metric in ("settle_shapes", "heartbeat_verdicts", "leased_wire"):
+        invalid_line = f'INFO {LOGGER} metric={metric} more=0 counts={{"invalid":2}}\n'
+        assert _strict_parse_line(invalid_line) == (metric, 0, {"invalid": 2})
 
     # Stream with a missing line and a spoiled/concatenated line between two
     # independent valid lines: valid lines parse and sum cleanly.
@@ -2120,11 +2916,14 @@ def test_strict_reader_rejects_malformed_and_concatenated_lines_and_keeps_valid_
 
 
 def test_emitted_format_passes_sampling_rules_and_drain_logging_boundary(
-    logs: list[str], caplog: pytest.LogCaptureFixture,
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Test 11 (sampling rules and drain boundary): actual emitted lines in
-    both more=0 and more=1 forms match zero Cloud Logging exclusions in
-    infra/logging_sampling.tf and bypass the settle-drain WorkerLogFilter."""
+    """Test 11 (sampling rules and drain boundary / S4): actual emitted lines
+    written through the real _Out duplicate descriptor (without replacing emit)
+    match zero Cloud Logging exclusions in infra/logging_sampling.tf, bypass
+    the settle-drain WorkerLogFilter, and emit no application log records."""
+    import io
+
     from tests import test_logging_sampling as sampling
     from trusted_router.services import settle_drain_observability as output
 
@@ -2134,20 +2933,38 @@ def test_emitted_format_passes_sampling_rules_and_drain_logging_boundary(
     shape_counts.HEARTBEATS.add("leased.accepted")
     shape_counts.LEASED.add("settle wire=async-v1 age=live seq=0")
 
+    reader, writer = os.pipe()
+    out = shape_counts._Out(fd=writer)
+    out.open()
+    monkeypatch.setattr(shape_counts, "OUT", out)
+
+    handler_stream = io.StringIO()
+    console_handler = logging.StreamHandler(handler_stream)
+    app_logger = logging.getLogger("trusted_router")
+    app_logger.addHandler(console_handler)
     cleanup = output.install_logging()
     try:
         with caplog.at_level(logging.DEBUG):
             shape_counts.FLUSHER.flush()
     finally:
         cleanup()
+        app_logger.removeHandler(console_handler)
+        out.close()
+        os.close(writer)
+    raw = _read_all_timeout(reader, 5.0).decode("ascii")
+    os.close(reader)
+
     assert caplog.records == []
-    assert len(logs) == 3
-    assert any("metric=settle_shapes more=1 " in text for text in logs)
-    assert any("metric=heartbeat_verdicts more=0 " in text for text in logs)
-    assert any("metric=leased_wire more=0 " in text for text in logs)
+    assert handler_stream.getvalue() == ""
+    emitted_lines = raw.splitlines(keepends=True)
+    assert len(emitted_lines) == 3
+    assert any("metric=settle_shapes more=1 " in text for text in emitted_lines)
+    assert any("metric=heartbeat_verdicts more=0 " in text for text in emitted_lines)
+    assert any("metric=leased_wire more=0 " in text for text in emitted_lines)
+    assert all("logger=" not in text for text in emitted_lines)
 
     # Every emitted line is strictly parseable and matches NO exclusion rule.
-    for text in logs:
+    for text in emitted_lines:
         assert _strict_parse_line(text) is not None, text
         entry = sampling.run_line(text.rstrip("\n"))
         for name in sampling.EXCLUSIONS:

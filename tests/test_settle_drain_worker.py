@@ -287,8 +287,15 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
             ))
             routes.append(removed)
         routes.sort()
+    # Account for the reviewed shape_counts startup hook on counting surfaces only.
+    startup = [f.__qualname__ for f in app.router.on_startup]
+    shape_counts_hook = "create_app.<locals>._start_shape_counts"
+    counts_surface = evidence_surface in {"combined", "internal"}
+    assert startup.count(shape_counts_hook) == int(counts_surface)
+    if counts_surface:
+        startup.remove(shape_counts_hook)
     return dict(routes_sha256=hashlib.sha256(json.dumps(routes).encode()).hexdigest(),
-                route_count=len(routes), startup=[f.__qualname__ for f in app.router.on_startup],
+                route_count=len(routes), startup=startup,
                 shutdown=[f.__qualname__ for f in app.router.on_shutdown],
                 state=sorted(vars(app.state)["_state"]))
 
@@ -629,6 +636,20 @@ def test_existing_factory_code_matches_frozen_main_below_worker_branch():
     assert [ast.unparse(d) for d in settle_started.decorator_list] == ["app.on_event('startup')"]
     assert not settle_follow_ups.orelse
     node.body.remove(settle_follow_ups)
+    # And the minute shape counts flusher (services/shape_counts), started in
+    # the serving lifecycle on counting surfaces only.
+    shape_counts_start, = [s for s in node.body if isinstance(s, ast.If)
+                           and ast.unparse(s.test) == "surface in {'combined', 'internal'}"
+                           and len(s.body) == 1
+                           and isinstance(s.body[0], ast.AsyncFunctionDef)
+                           and s.body[0].name == "_start_shape_counts"]
+    assert ast.dump(shape_counts_start) == ast.dump(ast.parse(
+        "if surface in {'combined', 'internal'}:\n"
+        "    @app.on_event('startup')\n"
+        "    async def _start_shape_counts() -> None:\n"
+        "        from trusted_router.services import shape_counts\n"
+        "        shape_counts.start()\n").body[0])
+    node.body.remove(shape_counts_start)
     # And New York Token Exchange's 404 relay, on the public surfaces only.
     public_only, = [s for s in node.body if isinstance(s, ast.If)
                     and ast.unparse(s.test) == "surface in {'combined', 'public'}"

@@ -60,6 +60,7 @@ from time import monotonic
 from types import FrameType
 
 import uvicorn
+from uvicorn.lifespan.on import LifespanOn
 
 from trusted_router.stall_dump import LoopStallDiagnostics, diagnostic_failure, stall_dump_fd
 
@@ -133,6 +134,7 @@ class DrainingServer(uvicorn.Server):
         self._stall_armed_at: float | None = None
         self._stall_diagnostics: LoopStallDiagnostics | None = None
         self._stall_diagnostics_started = False
+        self._tasks_drained = False
 
     async def startup(self, sockets: list | None = None) -> None:
         await super().startup(sockets=sockets)
@@ -192,6 +194,25 @@ class DrainingServer(uvicorn.Server):
         assert self.stall_seconds is not None and self._stall_dump_fd is not None
         faulthandler.dump_traceback_later(self.stall_seconds, exit=True, file=self._stall_dump_fd)
 
+    async def _wait_tasks_to_complete(self) -> None:
+        await super()._wait_tasks_to_complete()
+        if (
+            not self.force_exit
+            and not self.server_state.connections
+            and not self.server_state.tasks
+        ):
+            self._tasks_drained = True
+
+    def _drain_completed(self) -> bool:
+        return (
+            not self.force_exit
+            and self._tasks_drained
+            and not self.server_state.connections
+            and not self.server_state.tasks
+            and _lifespan_shutdown_completed(getattr(self, "lifespan", None))
+            and _dedicated_workers_finished()
+        )
+
     async def shutdown(self, sockets: list | None = None) -> None:
         # Ticks stop here while shutdown waits on in-flight requests; Cloud
         # Run's SIGKILL bounds that wait instead.
@@ -201,23 +222,45 @@ class DrainingServer(uvicorn.Server):
                 self._stall_diagnostics.stop()
         # Ask the daemon for the minute's counts before draining, without
         # waiting (this thread still answers requests in flight). Wait for
-        # what arrived during the drain only after it completed cleanly:
-        # uvicorn's shutdown returns normally on force_exit without waiting,
-        # and leaves connections or tasks behind if graceful shutdown times out.
+        # what arrived during the drain only with positive evidence that the
+        # drain completed cleanly: connections and tasks finished without
+        # force_exit or graceful-timeout cancellation, lifespan shutdown
+        # completed without failure, and every dedicated drain worker finished.
+        self._tasks_drained = False
         _minute_counts("ask_for_lines")
         await super().shutdown(sockets=sockets)
-        if (
-            not self.force_exit
-            and not self.server_state.connections
-            and not self.server_state.tasks
-        ):
+        if self._drain_completed():
             _minute_counts("last_lines")
 
 
+def _lifespan_shutdown_completed(lifespan: object) -> bool:
+    return (
+        isinstance(lifespan, LifespanOn)
+        and lifespan.startup_event.is_set()
+        and lifespan.shutdown_event.is_set()
+        and not lifespan.startup_failed
+        and not lifespan.shutdown_failed
+        and not lifespan.error_occurred
+        and not lifespan.should_exit
+    )
+
+
+def _dedicated_workers_finished() -> bool:
+    worker = sys.modules.get("trusted_router.services.settle_outbox_worker")
+    if worker is None:
+        return True
+    try:
+        return bool(worker.all_workers_finished())
+    except Exception:  # noqa: BLE001 - unconfirmed worker state skips waiting flush
+        return False
+
+
 def _minute_counts(ask: str) -> None:
-    """Have services/shape_counts write what it has counted. Looked up, not
-    imported: a process that never counted never loaded it, and has nothing
-    to write. Its own thread writes the lines, never this one."""
+    """Ask services/shape_counts to run a pass when it is loaded and started.
+    Looked up in sys.modules rather than imported so processes that never
+    loaded it do not import it during shutdown; when it is loaded without a
+    started flusher, ask is a no-op. Its own daemon thread writes the lines,
+    never this one."""
     counts = sys.modules.get("trusted_router.services.shape_counts")
     if counts is None:
         return

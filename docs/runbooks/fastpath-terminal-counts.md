@@ -21,8 +21,10 @@ INFO trusted_router.services.shape_counts metric=leased_wire more=0 counts={"<ki
 ```
 
 Each line is one whole record strictly under 3,500 encoded bytes, newline
-included. `more=1` says names remained in the tally after this line was
-chosen (a backlog); `more=0` says none remained. Names are written in the
+included. `more` describes the selected snapshot: `more=1` means entries
+from that snapshot did not fit on this line (a backlog); `more=0` means
+every entry in the snapshot fit, though concurrent additions made after the
+snapshot can still remain pending in the tally. Names are written in the
 tally's insertion order, not sorted. A name that is counted again during a
 write moves to the end of the tally behind older unsent names, so hot kinds
 do not starve older ones. Each tally names at most 500 distinct kinds at
@@ -31,14 +33,17 @@ once and folds the rest into `other`, so it holds at most 501 entries.
 ### Output path, budget and guarantee
 
 One daemon thread per process is the only writer. It is started explicitly
-at application startup (`shape_counts.start`), never by a request, and
-writes to a duplicate of standard error taken once with `os.dup(2)` without
-changing its blocking flags. The lines do not pass through `logging`, a
-Python buffered stream, or an `atexit` handler, and no import runs on the
-writing path. Because they bypass `logging`, they go to Cloud Logging and
-not to Axiom or Sentry, and the settle drain worker's scrubbing of unknown
-log records does not touch them. Fork is unsupported: the service runs one
-process and never forks.
+in the serving lifecycle of surfaces that register a counting path
+(`combined`, `internal`, and enabled `settle-drain`) (`shape_counts.start`),
+before requests or worker work begin, never by a request and never on
+non-counting surfaces or bare module imports. It writes to a duplicate of
+standard error taken once with `os.dup(2)` without changing its blocking
+flags. The lines do not pass through `logging`, a Python buffered stream,
+or an `atexit` handler, and no import runs on the writing path. Because
+they bypass `logging`, they go to Cloud Logging and not to Axiom or Sentry,
+and the settle drain worker's scrubbing of unknown log records does not
+touch them. Fork is unsupported: the service runs one process and never
+forks.
 
 Each encoded line is attempted once with a single `os.write` and no loop.
 When the whole line is written, its counts are subtracted from the tally.
@@ -56,9 +61,13 @@ Fixed output budget per process:
   encoded bytes, so under 10,500 bytes a minute a process.
 - Shutdown asking adds at most 2 extra passes in the life of a process: one
   non-waiting ask before the server drains requests in flight, and one
-  waiting ask (at most 0.5 seconds) only after a drain that completed
-  cleanly (skipped on forced, cancelled, raised, or incomplete drains).
-  That adds at most 6 lines, under 21,000 bytes, once at shutdown.
+  waiting ask (at most 0.5 seconds) only with positive evidence that the
+  drain completed cleanly (connections and tasks drained without
+  `force_exit` or graceful-timeout cancellation, lifespan shutdown completed
+  without failure, and every dedicated settle-drain worker started by the
+  process finished). That adds at most 6 lines, under 21,000 bytes, once at
+  shutdown. Even a clean drain writes at most two extra lines per tally, so
+  a large backlog (such as 500 long signatures) cannot be emptied at exit.
 
 Counting does no output and starts no thread on a request's thread. The
 writer holds no lock a request takes while it validates, formats, or
@@ -92,23 +101,43 @@ regular file, a socket, a terminal, macOS pipes) delivery is best effort. A
 short write can leave a fragment that spoils the next record until a
 newline, which strict whole-line rejection discards.
 
-What the counts are evidence of: a kind seen once in a valid line was sent.
-Silence proves nothing by itself. Each of the following is a limit on the
-evidence, and a reader watches for it:
+What the counts are evidence of depends on how they are used (section 8.1
+of `docs/design/fast-admission-terminals.md`):
+
+- **Generator coverage (`settle_shapes`, `heartbeat_verdicts`)**: checks the
+  union of observed request shapes and heartbeat verdicts across 7 to 30
+  days. A kind seen once in a valid line was sent. Silence proves nothing by
+  itself.
+- **Leased-wire share estimates (`leased_wire`)**: estimates shares of
+  leased settles by wire, age, and heartbeat class, and authorize ticket
+  outcomes. Output loss, short writes, backlog, or exit with pending counts
+  can bias those shares, particularly under overload or long backlogs.
+- **Later production comparison gates**: require their own independent
+  per-process arrival counts and per-request reconciliation lines (added in
+  steps 9, 10, and 13). Step 1's aggregate counts by kind cannot stand in
+  for those arrival counts or per-request reconciliation checks.
+
+Each of the following is a limit on the evidence, and a reader watches for
+it:
 
 - `other`: distinct kinds exceeded 500 in a tally, so later kinds were
   folded into `other` and are not named individually.
 - `invalid`: a name failed validation or exceeded one line alone; inspect
   and fix the producer or validator defect.
-- `more=1`: names remained in the tally after that line was written (a
-  backlog). A full tally of 500 long names takes about 23 healthy minutes
-  to drain at about 22 kinds a line.
+- `more=1`: entries from the selected snapshot did not fit on that line (a
+  backlog). Concurrent additions made after the snapshot can also remain
+  pending even when a line reports `more=0`. A full tally of 500 long names
+  takes about 23 healthy minutes to drain at about 22 kinds a line.
 - Stalled or broken log: a gap in lines, or a malformed or cut line after a
   short write, can mean a backed-up or closed stderr reader rather than a
   quiet minute.
-- Killed process: a process killed before a completed drain loses whatever
-  counts remained pending in its tallies, which can cover more than one
-  minute when a backlog or output stall accumulated.
+- Process exit (ordinary or forced): a process loses whatever counts remain
+  pending in its tallies when it exits. Even an ordinary exit after a
+  completed drain adds at most two extra lines per tally (at most about 44
+  long signatures), which cannot empty a large backlog, and a process killed
+  or exiting after a failed, cancelled, or incomplete drain skips the
+  waiting flush altogether. Lost counts can cover more than one minute when
+  a backlog or output stall accumulated.
 
 ### `settle_shapes`
 
@@ -175,20 +204,26 @@ schema allows three: `chat.completions`, `responses` and `decide`.
 
 ### `heartbeat_verdicts`
 
-One count for each heartbeat Python answers.
+One count for each heartbeat Python answers once past body validation and
+the initial internal gateway credential check (`gateway.py`).
 
 | Name | Meaning |
 |---|---|
-| `accepted`, `replay` | the row took it, or had it already; the stream is not leased |
-| `leased.accepted`, `leased.replay` | the same, and the lease's owner accepted it too |
+| `accepted`, `replay` | the row took it, or had it already; the stream is not leased (200) |
+| `leased.accepted`, `leased.replay` | the same, and the lease's owner accepted it too (200) |
 | `leased.owner_unavailable` | the row took it and no owner answered: a 503 the gateway retries |
-| `refused.python.<reason>` | the route or the row's transaction refused it |
-| `refused.owner.<reason>` | the row took it and the lease's owner refused it |
+| `refused.python.<reason>` | the route or the row's transaction refused it: `unknown_authorization` (404), `boot_not_accepted` (401, gateway boot authentication failed), `out_of_cohort` (409, typed storage unavailable or transaction rejected), or a transaction reason (`already_terminal`, `stale_seq`, `endpoint_mismatch`, `usage_regression`, `usage_exceeds_cap`, or `other`; 409) |
+| `refused.owner.<reason>` | the row took it and the lease's owner refused it (`stale_seq`, `already_terminal`, `out_of_cohort`, or `other`; 409) |
 | `not_taken.disabled` | heartbeats are off: a 503 before the row is read |
-| `not_taken.bad_started_at` | the heartbeat's start time is no time: a 400 |
+| `not_taken.bad_started_at` | the heartbeat's start time is no time: a 400 after the row and boot-auth checks |
 
-A request refused for its credentials or its body's form is answered
-before the route counts, and is in no line.
+Not counted (in no line): requests rejected by `GatewayHeartbeatRequest`
+body validation (400), requests that fail the initial internal gateway
+credential check (`require_internal_gateway`, 401/403), and requests
+that abort on a storage or unexpected error before a verdict is reached.
+Gateway boot-auth failures on an existing authorization row happen after
+the initial credential check and are counted as
+`refused.python.boot_not_accepted`.
 
 The reasons are the ones the gateway is told (`stale_seq`,
 `usage_regression` and the rest). An owner's refusal is counted by the
@@ -212,19 +247,27 @@ hold's end of life, or this settle's earlier try), so this terminal did not
 win it, and it is no part of the share the edge could answer.
 
 `age` is an estimate of whether a ticket would still have verified when the
-settle arrived. It is the hold's age then, by the row's creation time,
-against the time a ticket is good for once issued: its life (five minutes)
-less the minute its window is backdated by, so four minutes. The arrival is
-read before the lease is asked, and for a drain it is when the settle's
-intent was written. A settle that came on the older wire with `age=live`
-could have carried a ticket; one with `age=expired` could not.
+settle arrived. `leased_wire.py` compares the hold's elapsed time from the
+row's creation time (`authorization.created_at`) to `arrived_at` (read
+before the lease is asked, or the settle intent's write time for a drain)
+against the nominal post-issuance lifetime (default ticket TTL of five
+minutes less the one-minute backdating allowance, so four minutes). Real
+tickets in
+`async_settle.py` are signed using integer-second issuance time
+(`int(time.time())`), which can differ slightly from the row's creation
+time due to sub-second truncation and authorize latency between row
+creation and signing. Near the four-minute boundary, `age=live` and
+`age=expired` are therefore estimates rather than an exact boundary
+determination of whether an older-wire settle could have carried a live
+ticket.
 
-One case the estimate gets wrong, on the late side. With memory handoff
-on, the `async-v1` route answers a settle once it holds it in memory, and
-its intent is written to the database afterwards: the intent's time is the
-write's, not the arrival's. A settle that arrived just inside the ticket's
-window and waited in that queue can read `expired`. It makes the share the
-edge could answer look smaller than it is, never larger.
+An additional late-side skew occurs on the drain path when memory handoff
+is on: the `async-v1` route answers a settle once it holds it in memory,
+and its intent is written to the database afterwards, so the intent's
+timestamp is the write time rather than the route arrival time. A settle
+that arrived just inside the ticket's window and waited in that queue can
+read `expired`, which makes the estimated `live` share look smaller rather
+than larger.
 
 `seq` is the last heartbeat on the row the settle read, by class. A
 heartbeat written while the settle ran is not in it.
@@ -247,9 +290,11 @@ also counts each answer that went out with no ticket asked for, by why:
 
 ## What is never in a line
 
-No authorization, workspace, key, endpoint, model or request id, no count as
-a number, and nothing that ties two of a request's lines together. Each
-tally's validator is made from the schemas, the wire checks before counting,
-and the lists in the module; a line is written from nothing the validator
-does not allow, and the tests hold each name to a pattern written out by
-hand (`tests/test_shape_counts.py`, `tests/test_leased_wire.py`).
+No authorization, workspace, key, endpoint, model, or request id, no
+request-level token counts or charges as numbers (signatures record only
+size classes; aggregate counts per kind are numeric), and nothing that ties
+two of a request's lines together. Each tally's validator is made from the
+schemas, the wire checks before counting, and the lists in the module; a
+line is written from nothing the validator does not allow, and the tests
+hold each name to a pattern written out by hand
+(`tests/test_shape_counts.py`, `tests/test_leased_wire.py`).

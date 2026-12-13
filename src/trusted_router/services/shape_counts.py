@@ -16,18 +16,21 @@ a minute:
     INFO trusted_router.services.shape_counts metric=leased_wire more=<0|1> counts={"<kind>":<n>,...}
 
 Each line is one whole record under LINE_BYTES (3,500) encoded bytes,
-newline included. `more=1` means names remained in the tally after this line
-was chosen (a backlog); `more=0` means none remained. Names are written in
-the tally's insertion order, not sorted. A name that is counted again during
-a write moves to the end of the tally behind older unsent names, so hot
-kinds cannot starve older ones.
+newline included. `more` describes the selected snapshot: `more=1` means
+entries from that snapshot did not fit on this line (a backlog); `more=0`
+means every entry in the snapshot fit, though concurrent additions made
+after the snapshot can still remain pending in the tally. Names are written
+in the tally's insertion order, not sorted. A name that is counted again
+during a write moves to the end of the tally behind older unsent names, so
+hot kinds cannot starve older ones.
 
 One daemon thread per process is the only writer. It is started explicitly
-at application startup (`start`), never by a request, and writes to a
-duplicate of standard error taken once with `os.dup(2)` whose blocking flags
-are never changed. There is no `logging`, no Python buffered stream, no
-import on the writing path, and no `atexit` handler. Fork is unsupported:
-the service runs one process and never forks.
+in the serving lifecycle of counting surfaces (`combined`, `internal`, and
+enabled `settle-drain`) via `start`, never by a request or bare import, and
+writes to a duplicate of standard error taken once with `os.dup(2)` whose
+blocking flags are never changed. There is no `logging`, no Python buffered
+stream, no import on the writing path, and no `atexit` handler. Fork is
+unsupported: the service runs one process and never forks.
 
 Each encoded line is attempted with one `os.write` and no loop. If the whole
 line is written, its counts are subtracted from the tally. If `os.write`
@@ -64,9 +67,12 @@ and refuses a malformed or cut line whole.
 
 Evidence limits: a kind seen once in a valid line was sent. Silence proves
 nothing by itself: "other" (when distinct kinds exceed MAX_NAMES = 500),
-"invalid", `more=1`, a stalled or broken log, and a process killed with
-counts pending are each a limit on the evidence. A full tally of 500 long
-names takes about 23 healthy minutes to drain at about 22 kinds a line.
+"invalid", `more=1`, a stalled or broken log, and any process exit (ordinary
+or forced) with counts pending are each a limit on the evidence. Even a
+completed drain adds at most two extra lines per tally, which cannot empty a
+full tally of 500 long names (about 23 healthy minutes at about 22 kinds a
+line). Output loss and backlog can bias leased-wire share estimates; later
+comparison gates use their own independent arrival and reconciliation lines.
 
 A signature is a class, never a request. It is made of fixed words and of
 one character for each field of the wire's schema, in the schema's order:
@@ -78,8 +84,8 @@ one character for each field of the wire's schema, in the schema's order:
     p  sent, and not a number (a string, a list, an object, a fraction)
 
 It carries no authorization, workspace, key, endpoint, model or request,
-no number as a number, and nothing that ties two of a request's lines
-together. A line is written only from names its tally allows (`names`,
+no request-level token counts or charges as numbers (aggregate counts per
+kind are numeric), and nothing that ties two of a request's lines together. A line is written only from names its tally allows (`names`,
 below, made from the schemas themselves and from what each wire checks
 before its settle is counted) and from positive whole numbers: a name that
 is none of them (or an allowed name too long to fit a line alone) is counted
@@ -341,8 +347,8 @@ class Flusher:
     one line for each tally once an interval, and sooner when asked (`ask`),
     up to SHUTDOWN_PASSES extra passes in the life of the process.
 
-    Started once at application startup, never by a request. Fork is
-    unsupported.
+    Started once in the serving lifecycle of counting surfaces, never by a
+    request. Fork is unsupported.
     """
 
     def __init__(
