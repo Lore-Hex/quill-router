@@ -1,7 +1,7 @@
 {
   "provider": "cloudflare-workers-ai",
   "source": "https://api.cloudflare.com/client/v4/accounts/2698c706fd4793c818af14adad4e1a39/ai/models/search?per_page=100",
-  "generated_at": "2026-12-12T12:02:16Z",
+  "generated_at": "2026-12-13T00:55:31Z",
   "price_scale": "microdollars_per_million",
   "model_count": 43,
   "models": [
@@ -135,9 +135,10 @@
       "status": 1,
       "id": "ibm-granite/granite-4.0-h-micro",
       "upstream_id": "@cf/ibm-granite/granite-4.0-h-micro",
-      "routable": false,
+      "routable": true,
       "context_length": 131000,
-      "routable_reason": "awaiting-price"
+      "input_token_price_per_m": 17000,
+      "output_token_price_per_m": 112000
     },
     {
       "display_name": "@cf/meta-llama/llama-2-7b-chat-hf-lora",
@@ -888,9 +889,9 @@
       "id": "daily-co/phonellm-mini-alpha-2",
       "upstream_id": "@cf/daily-co/phonellm-mini-alpha-2",
       "context_length": 262140,
-      "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-10-17"
+      "routable": true,
+      "input_token_price_per_m": 60000,
+      "output_token_price_per_m": 240000
     },
     {
       "display_name": "Cloudflare Clairic",
