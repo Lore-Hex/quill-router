@@ -12,6 +12,8 @@ MAPLE_NATIVE_IDS = {
 }
 BASETEN_SYSTEMONE_PREFIX = "decision-models/"
 BASETEN_SYSTEMONE_HOLD_REASON = "systemone-adapter-not-implemented"
+CONFIDENTIAL_AI_MODEL = "deepseek/deepseek-v4.1-flash-1017"
+CONFIDENTIAL_AI_NATIVE = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
 CONFIDENTIAL_AI_RETIRED_MODEL_IDS = frozenset({
     "deepseek/deepseek-v4-flash-0731", "deepseek/deepseek-v4.1-flash",
 })
@@ -405,10 +407,16 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
     slug: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
     for slug in ("lyber", "juice", "doubleword")
 }
+# No discovered sibling inherits the attested gateway contract.
+EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER["confidential-ai"] = frozenset()
 # Regolo's decision adapter also requires a cloud-local credential. The Azure
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.
 OPENAI_IMAGE_26 = ("openai/gpt-image-2.6-flare", "openai/gpt-image-2.6-sunburst")
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
+    ("confidential-ai", CONFIDENTIAL_AI_MODEL): qualified_gateway_origin_names(frozenset({
+        "us-central1", "us-east4", "europe-west4", "us-west1",
+        "aws-eu-west-1", "aws-eu-west-3", "azure-uaenorth", "azure-australiaeast",
+    })),
     **{(provider, mid): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for mid, (provider, _) in GCP_NATIVE_SPEECH.items()},
     **{("google-ai-studio", mid): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})

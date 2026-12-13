@@ -15,6 +15,20 @@ from trusted_router.catalog_data import (
     PRIVACY_TIER_TRUSTED,
     ModelEndpoint,
 )
+from trusted_router.provider_contracts import CONFIDENTIAL_AI_MODEL, CONFIDENTIAL_AI_NATIVE
+
+
+def confidential_ai_managed_endpoint(endpoint: ModelEndpoint) -> bool:
+    """The attested gateway adapter admits only this exact managed text identity."""
+    return (
+        endpoint.provider == "confidential-ai"
+        and endpoint.model_id == CONFIDENTIAL_AI_MODEL
+        and endpoint.upstream_id == CONFIDENTIAL_AI_NATIVE
+        and endpoint.id == f"{CONFIDENTIAL_AI_MODEL}@confidential-ai/prepaid"
+        and endpoint.usage_type == "Credits"
+        and endpoint.input_modalities == ("text",)
+    )
+
 
 # (provider, canonical model, exact upstream model) -> also permits BYOK.
 _GATEWAY_ROUTES: dict[tuple[str, str, str], bool] = {
@@ -60,5 +74,7 @@ def gateway_supports_floor(endpoint: ModelEndpoint, requirements: Collection[int
         return False
     if PRIVACY_TIER_CONFIDENTIAL not in requirements and PRIVACY_TIER_TRUSTED not in requirements:
         return True
+    if endpoint.provider == "confidential-ai":
+        return confidential_ai_managed_endpoint(endpoint)
     byok = _GATEWAY_ROUTES.get((endpoint.provider, endpoint.model_id, endpoint.upstream_id or endpoint.model_id))
     return byok is not None and (endpoint.usage_type == "Credits" or (endpoint.usage_type == "BYOK" and byok))
