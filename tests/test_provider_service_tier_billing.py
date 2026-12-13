@@ -2,18 +2,25 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
 from tests.fakes.spanner import make_fake_store
+from tests.fixture_routes import serve_on_fixture_route
 from tests.pinned_manifests import serve_manifest_rows
-from trusted_router.catalog import endpoint_for_id
+from trusted_router.catalog import MODEL_ENDPOINTS, endpoint_for_id
 from trusted_router.catalog_data import ModelEndpoint
 from trusted_router.config import Settings
 from trusted_router.main import create_app
+from trusted_router.pricing import _flat_tier
+from trusted_router.routes.internal import gateway
 from trusted_router.routes.internal.gateway import _endpoint_cost_microdollars
+from trusted_router.stage_d import billing_pricing_snapshot
 from trusted_router.storage import STORE, configure_store
 from trusted_router.typed_balance import live_credit_summary
 
@@ -114,3 +121,196 @@ def test_atlas_priority_finalizes_once_at_its_own_price(backend: str, operation:
             assert generation.provider == "atlas-cloud"
             assert generation.tokens_prompt == 1_000
             assert generation.tokens_completion == 20
+
+
+@pytest.fixture
+def priority_settle_client(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[TestClient, Any]]:
+    store, _ = make_fake_store(
+        request_record_write_mode="typed", generation_records_enabled=True,
+    )
+    configure_store(store)
+    monkeypatch.setattr(gateway, "verify_boot_auth", lambda **_kw: True)
+    app = create_app(
+        Settings(
+            environment="test",
+            stage_d_eligibility_enabled=True,
+            stage_d_pilot_workspace_ids="",
+        ),
+        configure_store_arg=False,
+        init_observability=False,
+    )
+    with TestClient(app, raise_server_exceptions=False) as client:
+        workspace = STORE.create_workspace(
+            "tier-owner", "tier-priority", trial_credit_microdollars=1_000_000,
+        )
+        _raw, key = STORE.create_api_key(
+            workspace_id=workspace.id, name="tier-priority", creator_user_id="tier-owner",
+        )
+        yield client, key
+
+
+def test_direct_priority_without_tariff_settles_at_standard_price(
+    priority_settle_client: tuple[TestClient, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    serve_on_fixture_route(
+        monkeypatch, "openai/gpt-5.5", "openai", author="openai",
+        upstream_id="gpt-5.5",
+        prompt_price_microdollars_per_million_tokens=5_275_000,
+        completion_price_microdollars_per_million_tokens=31_650_000,
+        price_tiers=_flat_tier(5_275_000, 31_650_000, 527_500),
+    )
+    client, key = priority_settle_client
+    authorize = client.post("/v1/internal/gateway/authorize", json={
+        "api_key_hash": key.hash, "model": "openai/gpt-5.5",
+        "provider": {"only": ["openai"], "allow_fallbacks": False},
+        "estimated_input_tokens": 1_000, "max_output_tokens": 200, "stream": False,
+    })
+    assert authorize.status_code == 200, authorize.text
+    auth = authorize.json()["data"]
+    authorization = STORE.get_gateway_authorization(auth["authorization_id"])
+    assert authorization is not None
+    assert billing_pricing_snapshot(authorization) is None
+    before = live_credit_summary(authorization.workspace_id)
+    assert before is not None
+    # Standard rates: 5_275_000 uncached, 527_500 cached, 31_650_000 output per million.
+    # 200 uncached = 1_055, 800 cached = 422, 200 output = 6_330; total = 7_807.
+    expected = 7_807
+    settle = client.post("/v1/internal/gateway/settle", json={
+        "authorization_id": auth["authorization_id"],
+        "actual_input_tokens": 1_000, "actual_output_tokens": 200,
+        "cache_read_input_tokens": 800, "service_tier": "priority",
+        "request_id": "tier-direct-no-tariff", "elapsed_seconds": 1.0,
+    })
+    assert settle.status_code == 200, settle.text
+    assert settle.json()["data"]["cost_microdollars"] == expected
+    after = live_credit_summary(authorization.workspace_id)
+    assert after is not None
+    assert after["total_usage"] - before["total_usage"] == expected
+    assert after["reserved"] == 0
+
+
+def test_direct_priority_with_tariff_and_snapshot_matches_without_snapshot(
+    priority_settle_client: tuple[TestClient, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    serve_on_fixture_route(
+        monkeypatch, "openai/gpt-5.6-terra", "openai", author="openai",
+        upstream_id="gpt-5.6-terra",
+        prompt_price_microdollars_per_million_tokens=2_110_000,
+        completion_price_microdollars_per_million_tokens=12_660_000,
+        price_tiers=_flat_tier(2_110_000, 12_660_000, 211_000),
+    )
+    client, key = priority_settle_client
+    headers = {"x-tr-boot-auth": "kid=tier-test,sig=x"}
+    auth_with = client.post(
+        "/v1/internal/gateway/authorize",
+        headers=headers,
+        json={
+            "api_key_hash": key.hash, "model": "openai/gpt-5.6-terra",
+            "provider": {"only": ["openai"], "allow_fallbacks": False},
+            "estimated_input_tokens": 3_000, "max_output_tokens": 200,
+            "stream": True, "route_type": "chat.completions",
+        },
+    )
+    assert auth_with.status_code == 200, auth_with.text
+    with_data = auth_with.json()["data"]
+    with_row = STORE.get_gateway_authorization(with_data["authorization_id"])
+    assert with_row is not None
+    assert billing_pricing_snapshot(with_row) is not None
+
+    auth_without = client.post(
+        "/v1/internal/gateway/authorize",
+        json={
+            "api_key_hash": key.hash, "model": "openai/gpt-5.6-terra",
+            "provider": {"only": ["openai"], "allow_fallbacks": False},
+            "estimated_input_tokens": 3_000, "max_output_tokens": 200,
+            "stream": False, "route_type": "chat.completions",
+        },
+    )
+    assert auth_without.status_code == 200, auth_without.text
+    without_data = auth_without.json()["data"]
+    without_row = STORE.get_gateway_authorization(without_data["authorization_id"])
+    assert without_row is not None
+    assert billing_pricing_snapshot(without_row) is None
+
+    # Priority rates: 5_275_000 uncached, 527_500 cached, 31_650_000 output per million.
+    # 1_000 uncached = 5_275, 2_000 cached = 1_055, 200 output = 6_330; total = 12_660.
+    # Standard rates (2_110_000 / 211_000 / 12_660_000) would give 5_064.
+    expected = 12_660
+    settle_with = client.post("/v1/internal/gateway/settle", json={
+        "authorization_id": with_data["authorization_id"],
+        "actual_input_tokens": 3_000, "actual_output_tokens": 200,
+        "cache_read_input_tokens": 2_000, "service_tier": "priority",
+        "route_type": "chat.completions",
+        "request_id": "tier-direct-with-snapshot", "elapsed_seconds": 1.0,
+    })
+    assert settle_with.status_code == 200, settle_with.text
+    settle_without = client.post("/v1/internal/gateway/settle", json={
+        "authorization_id": without_data["authorization_id"],
+        "actual_input_tokens": 3_000, "actual_output_tokens": 200,
+        "cache_read_input_tokens": 2_000, "service_tier": "priority",
+        "route_type": "chat.completions",
+        "request_id": "tier-direct-without-snapshot", "elapsed_seconds": 1.0,
+    })
+    assert settle_without.status_code == 200, settle_without.text
+    with_cost = settle_with.json()["data"]["cost_microdollars"]
+    without_cost = settle_without.json()["data"]["cost_microdollars"]
+    assert with_cost == expected
+    assert without_cost == expected
+    assert with_cost == without_cost
+
+
+def test_reseller_priority_with_snapshot_charges_snapshot_price(
+    priority_settle_client: tuple[TestClient, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    serve_on_fixture_route(
+        monkeypatch, "openai/gpt-5.6-terra", "atlas-cloud", author="openai",
+        upstream_id="openai/gpt-5.6-terra",
+        prompt_price_microdollars_per_million_tokens=2_110_000,
+        completion_price_microdollars_per_million_tokens=10_550_000,
+        price_tiers=_flat_tier(2_110_000, 10_550_000, 211_000),
+    )
+    client, key = priority_settle_client
+    authorize = client.post(
+        "/v1/internal/gateway/authorize",
+        headers={"x-tr-boot-auth": "kid=tier-test,sig=x"},
+        json={
+            "api_key_hash": key.hash, "model": "openai/gpt-5.6-terra",
+            "provider": {"only": ["atlas-cloud"], "allow_fallbacks": False},
+            "estimated_input_tokens": 3_000, "max_output_tokens": 200,
+            "stream": True, "route_type": "chat.completions",
+        },
+    )
+    assert authorize.status_code == 200, authorize.text
+    auth = authorize.json()["data"]
+    assert auth["provider"] == "atlas-cloud"
+    authorization = STORE.get_gateway_authorization(auth["authorization_id"])
+    assert authorization is not None
+    assert billing_pricing_snapshot(authorization) is not None
+    monkeypatch.setitem(
+        MODEL_ENDPOINTS,
+        auth["endpoint_id"],
+        replace(
+            MODEL_ENDPOINTS[auth["endpoint_id"]],
+            prompt_price_microdollars_per_million_tokens=9_000_000,
+            price_tiers=_flat_tier(9_000_000, 10_550_000, 211_000),
+        ),
+    )
+    before = live_credit_summary(authorization.workspace_id)
+    assert before is not None
+    # Snapshot rates: 2_110_000 uncached, 211_000 cached, 10_550_000 output per million.
+    # 1_000 uncached = 2_110, 2_000 cached = 422, 200 output = 2_110; total = 4_642.
+    # Live refreshed rates would give 11_532; direct priority rates would give 12_660.
+    expected = 4_642
+    settle = client.post("/v1/internal/gateway/settle", json={
+        "authorization_id": auth["authorization_id"],
+        "actual_input_tokens": 3_000, "actual_output_tokens": 200,
+        "cache_read_input_tokens": 2_000, "service_tier": "priority",
+        "route_type": "chat.completions",
+        "request_id": "tier-reseller-snapshot", "elapsed_seconds": 1.0,
+    })
+    assert settle.status_code == 200, settle.text
+    assert settle.json()["data"]["cost_microdollars"] == expected
+    after = live_credit_summary(authorization.workspace_id)
+    assert after is not None
+    assert after["total_usage"] - before["total_usage"] == expected
+    assert after["reserved"] == 0

@@ -62,6 +62,7 @@ from trusted_router.authorize_candidates import (
     CandidateRequest,
     NamedChainRefusal,
     finish_candidates,
+    openai_priority_applies,
     plan_route,
     require_rerank_route,
     resolve_candidates,
@@ -4710,6 +4711,9 @@ def _settle_gateway_authorization(
             capture_prices(authorization, selected_endpoint, billing_snapshot, model_catalog.MODEL_ENDPOINTS)
         except Exception:  # noqa: S110 - diagnostic failure cannot affect billing
             pass
+    priced_by_snapshot = billing_snapshot is not None and not openai_priority_applies(
+        selected_endpoint, service_tier, at=authorization.created_at
+    )
     actual_cost = (
         video_cost if video_cost is not None else custom_model_cost_microdollars(
             input_tokens=total_input,
@@ -4734,7 +4738,7 @@ def _settle_gateway_authorization(
             cache_creation_1h_tokens=cache_creation_1h,
             price_tier_input_tokens=price_tier_input_tokens,
         )
-        if billing_snapshot is not None
+        if priced_by_snapshot and billing_snapshot is not None
         else _endpoint_cost_microdollars(
             selected_endpoint,
             uncached_input,

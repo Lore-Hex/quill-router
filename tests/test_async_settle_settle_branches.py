@@ -102,8 +102,9 @@ class Statement(NamedTuple):
 # The names the settle function computes its charge from.
 PRICING_NAMES = frozenset({
     "actual_cost", "selected_endpoint", "price_tier_input_tokens", "service_tier", "video_cost",
-    "user_model_pair", "partner_mode", "billing_snapshot", "additional_cost", "uncached_input",
-    "total_input", "cache_read", "cache_creation", "cache_creation_1h", "output_tokens",
+    "user_model_pair", "partner_mode", "billing_snapshot", "priced_by_snapshot", "additional_cost",
+    "uncached_input", "total_input", "cache_read", "cache_creation", "cache_creation_1h",
+    "output_tokens",
 })
 
 
@@ -201,6 +202,10 @@ COVERED: list[tuple[Statement, str]] = [
     (Statement(("video_cost",), ("success and authorization.video_pricing_snapshot is not None",),
                "video_cost_microdollars(authorization.video_pricing_snapshot, "), "video_cost"),
     (Statement(("billing_snapshot",), (), "billing_pricing_snapshot(authorization)"), PLAIN),
+    (Statement(("priced_by_snapshot",), (),
+               "billing_snapshot is not None and "
+               "(not openai_priority_applies(selected_endpoint, service_tier, at=authorization.created_at))"),
+     "service_tier"),
     (Statement(("actual_cost",), ("video_cost is not None",), "video_cost"), "video_cost"),
     (Statement(("actual_cost",), ("user_model_pair is not None",), "custom_model_cost_microdollars("),
      "user_model"),
@@ -208,7 +213,7 @@ COVERED: list[tuple[Statement, str]] = [
      "partner"),
     # The Stage D document and the live catalog are the same formula over
     # prices of the same instant; its two private inputs are covered above.
-    (Statement(("actual_cost",), ("billing_snapshot is not None",),
+    (Statement(("actual_cost",), ("priced_by_snapshot and billing_snapshot is not None",),
                "_endpoint_cost_microdollars_from_document(billing_snapshot, selected_endpoint.id, "
                "uncached_input, output_tokens, cache_read_tokens=cache_read, "
                "cache_creation_tokens=cache_creation, cache_creation_1h_tokens=cache_creation_1h, "

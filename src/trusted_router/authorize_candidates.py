@@ -37,7 +37,7 @@ from typing import Any
 from fastapi import HTTPException
 
 from trusted_router import catalog as model_catalog
-from trusted_router import design_billing
+from trusted_router import design_billing, openai_service_tiers
 from trusted_router.catalog import (
     DECIDE_PATH,
     MODELS,
@@ -700,6 +700,20 @@ def service_tier_endpoint_candidates_or_error(
     return openai_candidates
 
 
+def openai_priority_applies(
+    endpoint: ModelEndpoint,
+    service_tier: str | None,
+    *,
+    at: datetime | str | None,
+    reserve_auto: bool = False,
+) -> bool:
+    return (
+        endpoint.provider == "openai"
+        and (service_tier == "priority" or (service_tier == "auto" and reserve_auto))
+        and openai_service_tiers.openai_priority_pricing(endpoint.model_id, at=at) is not None
+    )
+
+
 def endpoint_cost_microdollars(
     endpoint: ModelEndpoint,
     input_tokens: int,
@@ -720,8 +734,11 @@ def endpoint_cost_microdollars(
     # A reseller may echo its upstream's tier; it does not change the
     # reseller's authorized catalog tariff. Only direct OpenAI routes use
     # OpenAI Priority prices, regardless of the publisher in model_id.
-    if endpoint.provider == "openai" and (
-        service_tier == "priority" or (service_tier == "auto" and reserve_auto)
+    if openai_priority_applies(
+        endpoint,
+        service_tier,
+        at=effective_at,
+        reserve_auto=reserve_auto,
     ):
         return openai_priority_cost_microdollars(
             endpoint.model_id,
