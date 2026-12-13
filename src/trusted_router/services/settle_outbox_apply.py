@@ -517,6 +517,8 @@ def _apply_leased(
     if auth.settled:
         # Its records are written (by the route, or by the other kind's
         # intent that won): this row is done, with nothing more to ask.
+        if not success and int(auth.finalized_cost_microdollars or 0) == 0:
+            return ApplyOutcome.ALREADY_RELEASED_FREE
         return ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
     charge = fastpath_settle.charge_for(success=success, actual_cost=row.actual_cost_micro, selected_usage_type=usage_type)
     settings = get_settings()
@@ -554,6 +556,8 @@ def _apply_leased(
         # no attempt spent.
         return ApplyOutcome.PARK_TYPED_UNAVAILABLE
     if result is None:
+        if not success and decision.charge == 0:
+            return ApplyOutcome.ALREADY_RELEASED_FREE
         return ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
     if decision.success and decision.outcome is None:
         # A settle's own row: a refund's told the settle won is undecided

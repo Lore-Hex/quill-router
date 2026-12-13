@@ -631,7 +631,7 @@ def _resolve_row(
 
     if outcome == ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE:
         outbox.mark(row.authorization_id, row.intent_kind, done=True, lease_owner=lease_owner)
-        if row.intent_kind == "refund" and row.actual_cost_micro > 0:
+        if row.intent_kind == "refund":
             logger.warning(
                 "settle outbox review: kept charge beat refund intent authorization_id=%s",
                 row.authorization_id,
@@ -654,13 +654,14 @@ def _resolve_row(
         # Rare $0 race: the money path is unchanged and no alert is warranted.
         # Apply verified the idempotent activity delivery before resolving
         # without creating a Spanner billing Generation.
-        logger.warning(
-            "settle outbox warning: settle intent found reservation already zero-resolved "
-            "authorization_id=%s reservation_id=%s likely reaper race; "
-            "activity index verified without a Spanner billing write",
-            row.authorization_id,
-            row.reservation_id,
-        )
+        if row.intent_kind == "settle":
+            logger.warning(
+                "settle outbox warning: settle intent found reservation already zero-resolved "
+                "authorization_id=%s reservation_id=%s likely reaper race; "
+                "activity index verified without a Spanner billing write",
+                row.authorization_id,
+                row.reservation_id,
+            )
         return
 
     if outcome == ApplyOutcome.ALREADY_SETTLED_LEGACY:
