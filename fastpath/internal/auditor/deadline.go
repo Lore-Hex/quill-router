@@ -253,6 +253,18 @@ func (s boundStore) CloseLease(ctx context.Context, ref store.LeaseRef, readVers
 	})
 }
 
+func (s boundStore) ScanUnretired(ctx context.Context, after store.LeaseRef, limit int) ([]store.LeaseRef, error) {
+	return call(s.bound, ctx, "scan unretired", "", func(ctx context.Context) ([]store.LeaseRef, error) {
+		return s.s.ScanUnretired(ctx, after, limit)
+	})
+}
+
+func (s boundStore) RetireLease(ctx context.Context, ref store.LeaseRef) (store.RetireResult, error) {
+	return call(s.bound, ctx, "retire lease", ref.LeaseID, func(ctx context.Context) (store.RetireResult, error) {
+		return s.s.RetireLease(ctx, ref)
+	})
+}
+
 // boundTickStore is the ticker's TickStore, each call under the deadline.
 type boundTickStore struct {
 	s TickStore

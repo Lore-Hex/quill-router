@@ -88,6 +88,11 @@ type Store struct {
 	// markStateRead, nil but in a test, is called once MarkPackDone has
 	// read a lease that is not closed, before its transaction (close.go).
 	markStateRead func()
+	// retireAttempt and retireChecked, nil but in a test, run in RetireLease
+	// before its first read and after its checks before writing retire_at
+	// (retire.go).
+	retireAttempt func() error
+	retireChecked func() error
 }
 
 // New returns a store of the database client reads and writes.

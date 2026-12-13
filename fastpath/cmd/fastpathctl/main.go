@@ -30,9 +30,11 @@
 // time, the at it prints, is the changed_at of every row it turned off.
 // enable removes the workspace's hold with the switch. status reads
 // the workspace's rows by its keys, read only, and exits 0 once it is off
-// with no lease open or draining, nothing its leases' donors hold, no pack's
-// work pending and no staged record, and 3 until then: turning a workspace
-// off waits on it before any node stops (W2). node reads a node's row and the
+// with no lease open or draining, no closed lease not yet retired, nothing
+// its leases' donors hold, no pack's work pending and no staged record, and
+// 3 until then: turning a workspace off waits on it before any node stops
+// (W2). When a closed lease is not yet retired, status lists it and the
+// authorization id of an open row that keeps it, if any. node reads a node's row and the
 // open leases it owns, and exits 0 once it is marked leaving and owns none,
 // so a deploy may stop it, and 3 until then (W8). audit reads a workspace's
 // rows in one snapshot and holds them to the design's identity (§4.7: each
@@ -161,6 +163,9 @@ import (
 // the fast path left of it, decide status's for a workspace that decides,
 // and ready's for a workspace a grant would refuse.
 const notDone = 3
+
+// keptLeasesLimit bounds the unretired closed leases status lists.
+const keptLeasesLimit = 100
 
 func main() {
 	code, err := run(context.Background(), os.Args[1:], os.Stdout, open)
@@ -617,7 +622,26 @@ func run(ctx context.Context, args []string, out io.Writer,
 			return 1, err
 		}
 		done, why := st.Done()
+		var kept []store.KeptLease
+		if st.ClosedUnretired > 0 {
+			var more bool
+			kept, more, err = s.WorkspaceKeptLeases(ctx, workspace, keptLeasesLimit)
+			if err != nil {
+				return 1, err
+			}
+			for _, k := range kept {
+				if k.OpenAuthorizationID != "" {
+					why = append(why, fmt.Sprintf("closed lease %s is kept by open row %s", k.LeaseID, k.OpenAuthorizationID))
+				}
+			}
+			if more {
+				why = append(why, fmt.Sprintf("and more than %d closed leases are not retired", keptLeasesLimit))
+			}
+		}
 		answer = map[string]any{"status": st, "done": done, "why_not": why}
+		if len(kept) > 0 {
+			answer["kept_leases"] = kept
+		}
 		if !done {
 			code = notDone
 		}

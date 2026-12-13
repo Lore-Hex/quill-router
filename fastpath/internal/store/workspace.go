@@ -192,8 +192,9 @@ type WorkspaceStatus struct {
 	Workspace string
 	Enabled   bool
 	// Open, Revoked, Draining and Closed count its leases by state; Revoked
-	// counts the open ones revoked.
-	Open, Revoked, Draining, Closed int64
+	// counts the open ones revoked, and ClosedUnretired the closed ones not
+	// yet retired.
+	Open, Revoked, Draining, Closed, ClosedUnretired int64
 	// LeaseReserved is what its leases' donors hold beyond what they
 	// booked; CreditReserved, its credit rows' reservations, the leases'
 	// and any synchronous holds' together.
@@ -209,11 +210,11 @@ type WorkspaceStatus struct {
 }
 
 // Done says whether the workspace is off and nothing of the fast path is
-// left of it: no lease open or draining, nothing its leases' donors hold, no
-// pack's work pending and no staged record; and if not, why not. Done
-// stays done: no lease is granted for a workspace off, and nothing is
-// staged for a lease once retired, as each of its leases is, closed with
-// its work done.
+// left of it: no lease open or draining, no closed lease not yet retired,
+// nothing its leases' donors hold, no pack's work pending and no staged
+// record; and if not, why not. Done stays done: no lease is granted for a
+// workspace off, and nothing is staged for a lease once retired, as each of
+// its leases is, closed with its work done and no open row naming it.
 func (w WorkspaceStatus) Done() (bool, []string) {
 	var why []string
 	if w.Enabled {
@@ -224,6 +225,9 @@ func (w WorkspaceStatus) Done() (bool, []string) {
 	}
 	if w.Draining > 0 {
 		why = append(why, fmt.Sprintf("%d leases are draining", w.Draining))
+	}
+	if w.ClosedUnretired > 0 {
+		why = append(why, fmt.Sprintf("%d closed leases are not retired", w.ClosedUnretired))
 	}
 	if w.LeaseReserved != 0 {
 		why = append(why, fmt.Sprintf("its leases' donors hold %d", w.LeaseReserved))
@@ -264,10 +268,10 @@ func (s *Store) WorkspaceStatus(ctx context.Context, workspace string) (Workspac
 		sql  string
 		read func(*spanner.Row) error
 	}{
-		{`SELECT state, revoked FROM tr_lease WHERE workspace_id = @w`, func(r *spanner.Row) error {
+		{`SELECT state, revoked, retire_at IS NULL FROM tr_lease WHERE workspace_id = @w`, func(r *spanner.Row) error {
 			var state string
-			var revoked bool
-			if err := r.Columns(&state, &revoked); err != nil {
+			var revoked, unretired bool
+			if err := r.Columns(&state, &revoked, &unretired); err != nil {
 				return err
 			}
 			switch state {
@@ -280,6 +284,9 @@ func (s *Store) WorkspaceStatus(ctx context.Context, workspace string) (Workspac
 				out.Draining++
 			default:
 				out.Closed++
+				if unretired {
+					out.ClosedUnretired++
+				}
 			}
 			return nil
 		}},
@@ -301,6 +308,60 @@ func (s *Store) WorkspaceStatus(ctx context.Context, workspace string) (Workspac
 	}
 	out.ReadTS, err = readTimestamp(ro)
 	return out, err
+}
+
+// KeptLease is a workspace's closed lease not yet retired, with the
+// authorization id of an open row that keeps it, if any.
+type KeptLease struct {
+	LeaseID             string `json:"lease_id"`
+	OpenAuthorizationID string `json:"open_authorization_id,omitempty"`
+}
+
+// WorkspaceKeptLeases reads up to limit of a workspace's closed leases not
+// yet retired, in lease id order, each with the authorization id of an open
+// row that keeps it, if any, in one read-only transaction. It reads the
+// workspace's leases by its key and each lease's open row through
+// tr_gateway_authorization_by_lease, and reports whether more closed leases
+// are not yet retired.
+func (s *Store) WorkspaceKeptLeases(ctx context.Context, workspace string, limit int) ([]KeptLease, bool, error) {
+	if workspace == "" {
+		return nil, false, errors.New("store: no workspace")
+	}
+	if limit < 1 {
+		return nil, false, errors.New("store: limit must be positive")
+	}
+	ro := s.client.ReadOnlyTransaction()
+	defer ro.Close()
+	var ids []string
+	err := ro.QueryWithOptions(ctx, spanner.Statement{
+		SQL: `SELECT lease_id FROM tr_lease
+		       WHERE workspace_id = @w AND state = 'closed' AND retire_at IS NULL
+		       ORDER BY lease_id LIMIT @limit`,
+		Params: map[string]any{"w": workspace, "limit": int64(limit + 1)},
+	}, spanner.QueryOptions{RequestTag: tag("status")}).Do(func(row *spanner.Row) error {
+		var id string
+		if err := row.Column(0, &id); err != nil {
+			return err
+		}
+		ids = append(ids, id)
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	more := len(ids) > limit
+	if more {
+		ids = ids[:limit]
+	}
+	out := make([]KeptLease, 0, len(ids))
+	for _, id := range ids {
+		authID, _, err := openRowForLease(ctx, ro, id, "status")
+		if err != nil {
+			return nil, false, err
+		}
+		out = append(out, KeptLease{LeaseID: id, OpenAuthorizationID: authID})
+	}
+	return out, more, nil
 }
 
 // Booked is what a workspace has booked on its credit rows, all told: the

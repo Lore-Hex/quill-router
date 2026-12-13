@@ -1,0 +1,167 @@
+package auditor
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
+)
+
+const (
+	// DefaultRetireEvery is how often the auditor sweeps closed leases not yet
+	// retired when Config.RetireEvery is 0 (docs/design/fast-admission-terminals.md,
+	// section 4.1).
+	DefaultRetireEvery = time.Minute
+	// DefaultRetireLimit bounds the closed leases one ScanUnretired page reads
+	// when Config.RetireLimit is 0.
+	DefaultRetireLimit = 100
+)
+
+// RetireCounts counts what retirement sweeps did to the closed leases not yet
+// retired that they listed.
+type RetireCounts struct {
+	Sweeps      int
+	Listed      int
+	Retired     int
+	PendingPack int
+	OpenRow     int
+	Skipped     int
+	Failed      int
+	Overdue     int
+}
+
+// keptLeaseSubject is the alert subject for a closed lease kept past
+// DrainOverdue by an open authorization row: it names the lease and the row,
+// and never a workspace.
+func keptLeaseSubject(leaseID, authID string) string {
+	return fmt.Sprintf("%s kept by open row %s", leaseID, authID)
+}
+
+// RetireCounts returns the cumulative counts across every retirement sweep
+// this runtime has run.
+func (rt *Runtime) RetireCounts() RetireCounts {
+	rt.retireMu.Lock()
+	defer rt.retireMu.Unlock()
+	return rt.retireTotal
+}
+
+// runRetire checks on each wake whether RetireEvery has passed on cfg.Clock
+// and runs the retirement sweep when it has, until ctx ends.
+func (rt *Runtime) runRetire(ctx context.Context) {
+	ch := rt.cfg.retireTick
+	if ch == nil {
+		t := time.NewTicker(min(rt.cfg.RetireEvery, time.Second))
+		defer t.Stop()
+		ch = t.C
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ch:
+			rt.retireIfDue(ctx)
+		}
+	}
+}
+
+// retireIfDue runs one retirement sweep if no sweep has run yet, if
+// RetireEvery has passed on cfg.Clock since the last sweep began, or if the
+// clock moved back. It returns the sweep's counts and whether it ran.
+func (rt *Runtime) retireIfDue(ctx context.Context) (RetireCounts, bool) {
+	now := rt.cfg.Clock()
+	rt.retireMu.Lock()
+	due := rt.retireLast.IsZero() || now.Sub(rt.retireLast) >= rt.cfg.RetireEvery || now.Before(rt.retireLast)
+	if due {
+		rt.retireLast = now
+	}
+	rt.retireMu.Unlock()
+	if !due {
+		return RetireCounts{}, false
+	}
+	counts, _ := rt.sweepRetire(ctx)
+	return counts, true
+}
+
+// sweepRetire pages through closed leases not yet retired and tries to retire
+// each in its own transaction. One lease's error is counted and does not stop
+// the others' turn. A closed lease still kept by an open row past its
+// closed_at plus DrainOverdue raises AlertDrainOverdue once per lease, naming
+// the lease and the authorization id of the row that keeps it. It returns the
+// sweep's counts and whether it read every page without error or cancellation.
+func (rt *Runtime) sweepRetire(ctx context.Context) (RetireCounts, bool) {
+	counts := RetireCounts{Sweeps: 1}
+	seen := map[string]bool{}
+	var after store.LeaseRef
+	complete := false
+	for ctx.Err() == nil {
+		page, err := rt.cfg.Store.ScanUnretired(ctx, after, rt.cfg.RetireLimit)
+		if err != nil {
+			break
+		}
+		for _, ref := range page {
+			if ctx.Err() != nil {
+				break
+			}
+			counts.Listed++
+			got, err := rt.cfg.Store.RetireLease(ctx, ref)
+			if err != nil {
+				counts.Failed++
+				seen[ref.LeaseID] = true
+				continue
+			}
+			switch got.Outcome {
+			case store.RetireRetired:
+				counts.Retired++
+			case store.RetirePendingPack:
+				counts.PendingPack++
+				seen[ref.LeaseID] = true
+			case store.RetireOpenRow:
+				counts.OpenRow++
+				seen[ref.LeaseID] = true
+				if rt.cfg.DrainOverdue > 0 && !got.ClosedAt.IsZero() &&
+					!rt.cfg.Clock().Before(got.ClosedAt.Add(rt.cfg.DrainOverdue)) {
+					rt.retireMu.Lock()
+					already := rt.retireTold[ref.LeaseID]
+					if !already {
+						rt.retireTold[ref.LeaseID] = true
+					}
+					rt.retireMu.Unlock()
+					if !already {
+						counts.Overdue++
+						rt.cfg.Alert(keptLeaseSubject(ref.LeaseID, got.OpenAuthorizationID), AlertDrainOverdue)
+					}
+				}
+			default:
+				counts.Skipped++
+			}
+		}
+		if len(page) < rt.cfg.RetireLimit {
+			complete = ctx.Err() == nil
+			break
+		}
+		after = page[len(page)-1]
+	}
+	rt.retireMu.Lock()
+	if complete {
+		for id := range rt.retireTold {
+			if !seen[id] {
+				delete(rt.retireTold, id)
+			}
+		}
+	}
+	rt.retireTotal.Sweeps += counts.Sweeps
+	rt.retireTotal.Listed += counts.Listed
+	rt.retireTotal.Retired += counts.Retired
+	rt.retireTotal.PendingPack += counts.PendingPack
+	rt.retireTotal.OpenRow += counts.OpenRow
+	rt.retireTotal.Skipped += counts.Skipped
+	rt.retireTotal.Failed += counts.Failed
+	rt.retireTotal.Overdue += counts.Overdue
+	rt.retireMu.Unlock()
+	if complete || counts.Listed > 0 {
+		rt.journal.logf("auditor: retire sweep: listed=%d retired=%d pending_pack=%d open_row=%d skipped=%d failed=%d overdue=%d complete=%t",
+			counts.Listed, counts.Retired, counts.PendingPack, counts.OpenRow, counts.Skipped, counts.Failed, counts.Overdue, complete)
+	}
+	return counts, complete
+}
