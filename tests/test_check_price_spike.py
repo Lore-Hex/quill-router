@@ -26,6 +26,9 @@ AZURE_SPIKE_TARGET = "x-ai/grok-4.20-reasoning"
 
 
 @pytest.mark.parametrize(("route", "dimension", "old", "new"), [
+    ("sakana-ai/sakana-namazu-v1.0 [sakana:sakana:sakana-namazu-v1.0]", "prompt", "9.5e-7", "1.9e-6"),
+    ("sakana-ai/sakana-namazu-v1.0 [sakana:sakana:sakana-namazu-v1.0] cached-input",
+     "prompt", "1.5e-7", "3e-7"),
     ("inclusionai/lingsante-3.1-air-vl [deepinfra:deepinfra/fp4:inclusionAI/LingSante-3.1-air-VL]",
      "prompt", "6e-8", "1.2e-7"),
     ("inclusionai/lingsante-3.1-air-vl [deepinfra:deepinfra/fp4:inclusionAI/LingSante-3.1-air-VL]",
