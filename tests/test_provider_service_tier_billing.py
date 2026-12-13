@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -372,12 +373,12 @@ def test_reseller_priority_with_snapshot_charges_snapshot_price(
     assert after["reserved"] == 0
 
 
-@pytest.mark.parametrize("with_snapshot", [True, False])
-def test_reseller_missing_fallback_model_only_priority_does_not_bill_direct(
+def _authorize_reseller_with_direct_fallback(
     priority_settle_client: tuple[TestClient, Any],
     monkeypatch: pytest.MonkeyPatch,
-    with_snapshot: bool,
-) -> None:
+    *,
+    with_snapshot: bool = False,
+) -> tuple[TestClient, dict[str, Any], Any, ModelEndpoint, ModelEndpoint]:
     drop_routes(monkeypatch, "openai/gpt-5.5")
     drop_routes(monkeypatch, "openai/gpt-5.6-terra")
     serve_on_fixture_route(
@@ -422,7 +423,21 @@ def test_reseller_missing_fallback_model_only_priority_does_not_bill_direct(
     assert (billing_pricing_snapshot(authorization) is not None) is with_snapshot
     assert reseller_fallback.id in authorization.candidate_endpoint_ids
     assert direct_fallback.id not in authorization.candidate_endpoint_ids
+    return client, auth, authorization, reseller_fallback, direct_fallback
 
+
+@pytest.mark.parametrize("with_snapshot", [True, False])
+def test_reseller_missing_fallback_model_only_priority_does_not_bill_direct(
+    priority_settle_client: tuple[TestClient, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    with_snapshot: bool,
+) -> None:
+    client, auth, authorization, reseller_fallback, direct_fallback = (
+        _authorize_reseller_with_direct_fallback(
+            priority_settle_client, monkeypatch, with_snapshot=with_snapshot,
+        )
+    )
     before = live_credit_summary(authorization.workspace_id)
     assert before is not None
     # Reseller hold: 3_000 input at 2_110_000/M = 6_330, 200 output at 10_550_000/M = 2_110; total = 8_440.
@@ -437,12 +452,17 @@ def test_reseller_missing_fallback_model_only_priority_does_not_bill_direct(
         "route_type": "chat.completions",
         "request_id": f"tier-reseller-fallback-missing-{with_snapshot}", "elapsed_seconds": 1.0,
     }
-    with monkeypatch.context() as patch:
+    with monkeypatch.context() as patch, caplog.at_level(logging.WARNING):
         patch.delitem(MODEL_ENDPOINTS, reseller_fallback.id)
         assert direct_fallback.id in MODEL_ENDPOINTS
         settle = client.post("/v1/internal/gateway/settle", json=settle_body)
     assert settle.status_code == 503, settle.text
     assert settle.headers["retry-after"] == "1"
+    assert any(
+        "billing.settle_endpoint_not_in_this_catalog" in record.getMessage()
+        and reseller_fallback.id in record.getMessage()
+        for record in caplog.records
+    )
     after_503 = live_credit_summary(authorization.workspace_id)
     assert after_503 is not None
     assert after_503["total_usage"] == before["total_usage"]
@@ -459,6 +479,9 @@ def test_reseller_missing_fallback_model_only_priority_does_not_bill_direct(
     assert after_retry is not None
     assert after_retry["total_usage"] - before["total_usage"] == expected
     assert after_retry["reserved"] == 0
+    row_after = STORE.get_gateway_authorization(auth["authorization_id"])
+    assert row_after is not None
+    assert row_after.settled is True
     replay = client.post("/v1/internal/gateway/settle", json=settle_body)
     assert replay.status_code == 200, replay.text
     assert replay.json()["data"]["cost_microdollars"] == expected
@@ -469,7 +492,9 @@ def test_reseller_missing_fallback_model_only_priority_does_not_bill_direct(
 
 
 def test_reseller_missing_fallback_without_tariff_or_snapshot_returns_503_then_charges_reseller(
-    priority_settle_client: tuple[TestClient, Any], monkeypatch: pytest.MonkeyPatch,
+    priority_settle_client: tuple[TestClient, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     drop_routes(monkeypatch, "openai/gpt-5.5")
     drop_routes(monkeypatch, "openai/gpt-5.6-terra")
@@ -531,12 +556,17 @@ def test_reseller_missing_fallback_without_tariff_or_snapshot_returns_503_then_c
         "route_type": "chat.completions",
         "request_id": "tier-reseller-fallback-no-tariff-missing", "elapsed_seconds": 1.0,
     }
-    with monkeypatch.context() as patch:
+    with monkeypatch.context() as patch, caplog.at_level(logging.WARNING):
         patch.delitem(MODEL_ENDPOINTS, reseller_fallback.id)
         assert direct_fallback.id in MODEL_ENDPOINTS
         settle = client.post("/v1/internal/gateway/settle", json=settle_body)
     assert settle.status_code == 503, settle.text
     assert settle.headers["retry-after"] == "1"
+    assert any(
+        "billing.settle_endpoint_not_in_this_catalog" in record.getMessage()
+        and reseller_fallback.id in record.getMessage()
+        for record in caplog.records
+    )
     after_503 = live_credit_summary(authorization.workspace_id)
     assert after_503 is not None
     assert after_503["total_usage"] == before["total_usage"]
@@ -563,6 +593,152 @@ def test_reseller_missing_fallback_without_tariff_or_snapshot_returns_503_then_c
     assert after_replay is not None
     assert after_replay["total_usage"] - before["total_usage"] == expected
     assert after_replay["reserved"] == 0
+
+
+def test_reseller_missing_fallback_standard_tier_settles_at_model_default(
+    priority_settle_client: tuple[TestClient, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, auth, authorization, reseller_fallback, direct_fallback = (
+        _authorize_reseller_with_direct_fallback(
+            priority_settle_client, monkeypatch, with_snapshot=False,
+        )
+    )
+    before = live_credit_summary(authorization.workspace_id)
+    assert before is not None
+    assert before["reserved"] == 8_440
+    # Model default standard rates: 2_110_000 uncached, 211_000 cached, 12_660_000 output per million.
+    # 1_000 uncached = 2_110, 2_000 cached = 422, 200 output = 2_532; total = 5_064.
+    expected = 5_064
+    with monkeypatch.context() as patch:
+        patch.delitem(MODEL_ENDPOINTS, reseller_fallback.id)
+        assert direct_fallback.id in MODEL_ENDPOINTS
+        settle = client.post("/v1/internal/gateway/settle", json={
+            "authorization_id": auth["authorization_id"],
+            "selected_model": "openai/gpt-5.6-terra",
+            "actual_input_tokens": 3_000, "actual_output_tokens": 200,
+            "cache_read_input_tokens": 2_000, "service_tier": "default",
+            "route_type": "chat.completions",
+            "request_id": "tier-reseller-fallback-missing-standard", "elapsed_seconds": 1.0,
+        })
+    assert settle.status_code == 200, settle.text
+    assert settle.json()["data"]["cost_microdollars"] == expected
+    after = live_credit_summary(authorization.workspace_id)
+    assert after is not None
+    assert after["total_usage"] - before["total_usage"] == expected
+    assert after["reserved"] == 0
+
+
+@pytest.mark.parametrize("service_tier", ["priority", None])
+def test_reseller_missing_fallback_refund_succeeds_and_releases_hold(
+    priority_settle_client: tuple[TestClient, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    service_tier: str | None,
+) -> None:
+    client, auth, authorization, reseller_fallback, direct_fallback = (
+        _authorize_reseller_with_direct_fallback(
+            priority_settle_client, monkeypatch, with_snapshot=False,
+        )
+    )
+    before = live_credit_summary(authorization.workspace_id)
+    assert before is not None
+    assert before["reserved"] == 8_440
+    refund_body: dict[str, Any] = {
+        "authorization_id": auth["authorization_id"],
+        "selected_model": "openai/gpt-5.6-terra",
+        "actual_input_tokens": 3_000, "actual_output_tokens": 200,
+        "cache_read_input_tokens": 2_000, "route_type": "chat.completions",
+        "request_id": f"tier-reseller-fallback-missing-refund-{service_tier}",
+        "elapsed_seconds": 1.0,
+    }
+    if service_tier is not None:
+        refund_body["service_tier"] = service_tier
+    with monkeypatch.context() as patch:
+        patch.delitem(MODEL_ENDPOINTS, reseller_fallback.id)
+        assert direct_fallback.id in MODEL_ENDPOINTS
+        refund = client.post("/v1/internal/gateway/refund", json=refund_body)
+    assert refund.status_code == 200, refund.text
+    assert refund.json()["data"]["cost_microdollars"] == 0
+    after = live_credit_summary(authorization.workspace_id)
+    assert after is not None
+    assert after["total_usage"] == before["total_usage"]
+    assert after["reserved"] == 0
+    row = STORE.get_gateway_authorization(auth["authorization_id"])
+    assert row is not None
+    assert row.settled is True
+
+
+@pytest.mark.parametrize("operation", ["settle", "refund"])
+def test_retired_fallback_endpoint_model_only_terminal_uses_surviving_default(
+    priority_settle_client: tuple[TestClient, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+) -> None:
+    drop_routes(monkeypatch, "openai/gpt-5.5")
+    drop_routes(monkeypatch, "openai/gpt-5.6-terra")
+    primary = serve_on_fixture_route(
+        monkeypatch, "openai/gpt-5.5", "together", author="openai",
+        upstream_id="openai/gpt-5.5",
+        prompt_price_microdollars_per_million_tokens=1_000_000,
+        completion_price_microdollars_per_million_tokens=3_000_000,
+        price_tiers=_flat_tier(1_000_000, 3_000_000, 100_000),
+    )
+    retiring_fallback = serve_on_fixture_route(
+        monkeypatch, "openai/gpt-5.6-terra", "together", author="openai",
+        upstream_id="openai/gpt-5.6-terra",
+        prompt_price_microdollars_per_million_tokens=2_110_000,
+        completion_price_microdollars_per_million_tokens=10_550_000,
+        price_tiers=_flat_tier(2_110_000, 10_550_000, 211_000),
+    )
+    surviving_default = serve_on_fixture_route(
+        monkeypatch, "openai/gpt-5.6-terra", "atlas-cloud", author="openai",
+        upstream_id="openai/gpt-5.6-terra",
+        prompt_price_microdollars_per_million_tokens=3_000_000,
+        completion_price_microdollars_per_million_tokens=12_000_000,
+        price_tiers=_flat_tier(3_000_000, 12_000_000, 300_000),
+    )
+    client, key = priority_settle_client
+    authorize = client.post(
+        "/v1/internal/gateway/authorize",
+        json={
+            "api_key_hash": key.hash,
+            "model": "openai/gpt-5.5",
+            "models": ["openai/gpt-5.5", "openai/gpt-5.6-terra"],
+            "provider": {"only": ["together"]},
+            "estimated_input_tokens": 3_000, "max_output_tokens": 200,
+            "stream": False, "route_type": "chat.completions",
+        },
+    )
+    assert authorize.status_code == 200, authorize.text
+    auth = authorize.json()["data"]
+    authorization = STORE.get_gateway_authorization(auth["authorization_id"])
+    assert authorization is not None
+    assert authorization.candidate_endpoint_ids == [primary.id, retiring_fallback.id]
+    assert surviving_default.id not in authorization.candidate_endpoint_ids
+    before = live_credit_summary(authorization.workspace_id)
+    assert before is not None
+    assert before["reserved"] == 8_440
+    # Surviving default rates: 3_000_000 uncached, 300_000 cached, 12_000_000 output per million.
+    # 1_000 uncached = 3_000, 2_000 cached = 600, 200 output = 2_400; total = 6_000.
+    expected = 6_000 if operation == "settle" else 0
+    with monkeypatch.context() as patch:
+        patch.delitem(MODEL_ENDPOINTS, retiring_fallback.id)
+        assert surviving_default.id in MODEL_ENDPOINTS
+        terminal = client.post(f"/v1/internal/gateway/{operation}", json={
+            "authorization_id": auth["authorization_id"],
+            "selected_model": "openai/gpt-5.6-terra",
+            "actual_input_tokens": 3_000, "actual_output_tokens": 200,
+            "cache_read_input_tokens": 2_000, "route_type": "chat.completions",
+            "request_id": f"tier-retired-fallback-{operation}", "elapsed_seconds": 1.0,
+        })
+    assert terminal.status_code == 200, terminal.text
+    assert terminal.json()["data"]["cost_microdollars"] == expected
+    after = live_credit_summary(authorization.workspace_id)
+    assert after is not None
+    assert after["total_usage"] - before["total_usage"] == expected
+    assert after["reserved"] == 0
+    row = STORE.get_gateway_authorization(auth["authorization_id"])
+    assert row is not None
+    assert row.settled is True
 
 
 def test_authorized_secondary_direct_endpoint_priority_with_snapshot_charges_priority(

@@ -4650,6 +4650,26 @@ def _settle_gateway_authorization(
     service_tier = (
         None if user_model_pair is not None else _actual_service_tier_or_error(body.service_tier)
     )
+    if (
+        success
+        and service_tier == "priority"
+        and selected_endpoint.provider == "openai"
+        and selected_endpoint.id not in _authorized_endpoint_ids(authorization)
+    ):
+        # The authorized endpoint is missing from this catalog, so the model default was chosen.
+        # Priority on an unlisted route can exceed the hold; retry on a revision that lists it.
+        from trusted_router.services.async_settle_handler import unavailable
+
+        logger.warning(
+            "billing.settle_endpoint_not_in_this_catalog authorization_id=%s "
+            "endpoint_id=%s kind=%s",
+            _log_value(authorization.id),
+            _log_value(
+                _authorized_endpoint_missing_here(authorization, body) or selected_endpoint.id
+            ),
+            "settle",
+        )
+        raise unavailable(SETTLE_ENDPOINT_NOT_IN_THIS_CATALOG)
     # Owner endpoints speak the OpenAI chat dialect, whose prompt_tokens
     # already INCLUDES any cached subset — the "trustedrouter" branch of
     # normalized_prompt_accounting (also what the outbox repair path uses).
@@ -6617,7 +6637,9 @@ def _select_authorized_endpoint(
         ):
             return None
         return frozen_endpoint
-    authorized_endpoint_ids = _authorized_endpoint_ids(authorization)
+    authorized_endpoint_ids = authorization.candidate_endpoint_ids or []
+    if not authorized_endpoint_ids and authorization.endpoint_id:
+        authorized_endpoint_ids = [authorization.endpoint_id]
     selected_endpoint_id = body.selected_endpoint_id
     if selected_endpoint_id is not None:
         if selected_endpoint_id not in authorized_endpoint_ids:
@@ -6637,12 +6659,7 @@ def _select_authorized_endpoint(
     if selected_model_id not in authorized_model_ids:
         return None
     model = MODELS.get(selected_model_id)
-    default_endpoint = default_endpoint_for_model(model) if model is not None else None
-    if default_endpoint is None:
-        return None
-    if authorized_endpoint_ids and default_endpoint.id not in authorized_endpoint_ids:
-        return None
-    return default_endpoint
+    return default_endpoint_for_model(model) if model is not None else None
 
 
 # The reason= of the designed 503 a settle or refund answers when its
