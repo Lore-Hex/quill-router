@@ -4345,7 +4345,7 @@
       "context_length": 32768,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 650000,
       "output_token_price_per_m": 650000,
       "cached_input_token_price_per_m": 130000
@@ -4415,11 +4415,10 @@
       "context_length": 8192,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable_reason": "provider-canary-failed",
       "input_token_price_per_m": 320000,
       "output_token_price_per_m": 1600000,
-      "cached_input_token_price_per_m": 64000,
-      "missing_since": "2026-12-13"
+      "cached_input_token_price_per_m": 64000
     },
     {
       "display_name": "google/gemma-3-12b-it",
@@ -4440,7 +4439,7 @@
       "context_length": 32768,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 50000,
       "output_token_price_per_m": 150000
     },
@@ -4463,7 +4462,7 @@
       "context_length": 32768,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable_reason": "provider-canary-failed",
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000,
       "cached_input_token_price_per_m": 8000
@@ -4660,7 +4659,7 @@
       "context_length": 32768,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 200000,
       "output_token_price_per_m": 600000
     },
@@ -5311,8 +5310,7 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 370000,
       "output_token_price_per_m": 380000,
       "cached_input_token_price_per_m": 74000
@@ -5415,7 +5413,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 3500000,
       "output_token_price_per_m": 8300000,
       "cached_input_token_price_per_m": 700000
@@ -5466,7 +5464,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 2880000,
       "output_token_price_per_m": 2880000
     },
@@ -5808,8 +5806,7 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 2720000,
       "output_token_price_per_m": 4800000
     },
@@ -5956,8 +5953,7 @@
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 320000,
       "output_token_price_per_m": 1400000,
-      "cached_input_token_price_per_m": 16000,
-      "missing_since": "2026-12-13"
+      "cached_input_token_price_per_m": 16000
     },
     {
       "display_name": "NousResearch/DeepHermes-3-Llama-3-3B-Preview",
@@ -6281,8 +6277,7 @@
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000,
-      "cached_input_token_price_per_m": 8000,
-      "missing_since": "2026-12-13"
+      "cached_input_token_price_per_m": 8000
     },
     {
       "display_name": "nvidia/AceInstruct-72B",
@@ -6860,7 +6855,7 @@
   ],
   "source": "https://api.featherless.ai/v1/models",
   "pricing_source": "https://featherless.ai/docs/request-pricing-and-credits",
-  "generated_at": "2026-12-13T19:29:23Z",
+  "generated_at": "2026-12-13T20:56:35Z",
   "price_scale": "microdollars_per_million",
   "model_count": 279
 }
