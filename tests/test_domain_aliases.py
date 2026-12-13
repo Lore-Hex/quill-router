@@ -138,6 +138,7 @@ def test_alias_public_pages_redirect_to_the_canonical_host(
     response = client.request(method, path, headers={"host": domain}, follow_redirects=False)
 
     assert response.status_code == 301
+    assert response.headers["cache-control"] == "public, max-age=3600"
     assert response.headers["location"] == f"https://trustedrouter.com{path}"
 
 
