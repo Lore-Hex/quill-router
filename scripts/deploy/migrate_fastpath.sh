@@ -11,13 +11,13 @@
 #
 # Idempotent: every table, index and later column is guarded by an
 # INFORMATION_SCHEMA existence check, and every index is checked read-write
-# on every run. The
-# tables are new and empty: nothing reads or writes them until a fast path
-# node runs, and none admits for a workspace the switch, tr_fastpath_workspace,
-# does not enable, which none is. tr_fastpath_edge_decide, empty, has no
-# workspace decide at the edge. tr_fastpath_workspace_hold and
-# tr_fastpath_kill, empty, hold nobody: only the enabler reads them, which
-# writes nothing until an operator arms it
+# on every run. On
+# a database that has none of them the tables are new and empty: nothing
+# reads or writes them until a fast path node runs, and none admits for a
+# workspace the switch, tr_fastpath_workspace, does not enable.
+# tr_fastpath_edge_decide, empty, has no workspace decide at the edge.
+# tr_fastpath_workspace_hold and tr_fastpath_kill, empty, hold nobody: only
+# the enabler reads them, which writes nothing until an operator arms it
 # (docs/design/fast-admission-widening.md, section 5.6). The holds that
 # rows disabled before them need are data, not schema: fastpathctl
 # hold-backfill writes them, an operator's step, never this job's.
@@ -27,12 +27,12 @@
 #
 # Each statement is its own schema update, as in the other migrations: the
 # conformance extractor (tests/conformance/spanner_schema_source.py) reads
-# one statement per dispatch. So on the first run each index is added to a
-# table made by an earlier update: twenty updates, each waited on, and six
-# of them index builds, which add schema versions Spanner keeps and throttles
-# on, and whose version changes can abort a transaction in flight, which its
-# client retries. The tables were empty and unread when that was written.
-# They are not now: an index added since (tr_lease_by_retirement) is built
+# one statement per dispatch. So on a database that has none of them each
+# index is added to a table made by an earlier update: twenty-two updates,
+# each waited on, and seven of them index builds, which add schema versions
+# Spanner keeps and throttles on, and whose version changes can abort a
+# transaction in flight, which its client retries. On a database whose
+# tables are in use, an index added since (tr_lease_by_retirement) is built
 # over the leases that exist, and a column added since is nullable with no
 # default, which writes no row. Reruns apply nothing.
 #

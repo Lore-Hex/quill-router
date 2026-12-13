@@ -328,8 +328,10 @@ func TestAZeroReapIsFoundByItsMarkAlone(t *testing.T) {
 	if !anyZeroReap(t) {
 		t.Fatal("the marked row is not found")
 	}
-	row, err := shared.Single().ReadUsingIndex(ctx, "tr_gateway_authorization", "tr_gateway_authorization_by_zero_reap",
-		spanner.AllKeys(), []string{"authorization_id", "zero_reap_at"}).Next()
+	entries := shared.Single().ReadUsingIndex(ctx, "tr_gateway_authorization", "tr_gateway_authorization_by_zero_reap",
+		spanner.AllKeys(), []string{"authorization_id", "zero_reap_at"})
+	defer entries.Stop()
+	row, err := entries.Next()
 	if err != nil {
 		t.Fatal(err)
 	}

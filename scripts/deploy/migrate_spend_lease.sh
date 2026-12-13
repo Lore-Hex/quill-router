@@ -184,7 +184,7 @@ else
 fi
 wait_index_read_write tr_gateway_authorization_by_lease
 
-# Zero reaps only: the gate's query reads at most one entry.
+# Zero reaps only: the gate's query asks for one entry.
 if index_exists tr_gateway_authorization_by_zero_reap; then
   log "tr_gateway_authorization_by_zero_reap: already present"
 else

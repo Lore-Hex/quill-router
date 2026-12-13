@@ -302,8 +302,8 @@ admitted before the column existed get no exception. The order is:
 
 1. The DDL, then the edge and then both of Python's admission paths (its lease
    admission and its request-records insert) write `lease_id` on every leased
-   row they admit, each reading the lease's `retire_at` in the same
-   transaction (above).
+   row they admit, each reading the lease's `retire_at` and `admit_floor` in
+   the same transaction (above).
 2. Wait until no old writer is left. The check: the deploy's active-revision
    read (`_active_revision.sh`) shows every region's serving revisions at or
    past the writer's release, and Cloud Run's request count shows no request
@@ -696,7 +696,7 @@ transaction (step 4 for the reaper).
   and dropped does nothing. A missing row, or one settled otherwise, is
   quarantined whatever its state.
 - A batch's size is set from the worst case per winner (every table, its
-  indexes, the open copies' indexes that settling clears, and the follow-up
+  indexes, the open rows' index entries that settling moves, and the follow-up
   rows) under Spanner's mutation limit, not today's thousand rows. A
   quarantine write is idempotent, so a batch retried in parts writes each
   once. A batch takes workspace and key rows in one order, so the

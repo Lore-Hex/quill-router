@@ -172,7 +172,7 @@ CREATE NULL_FILTERED INDEX tr_gateway_authorization_by_lease
 
 -- Production's index of the refunds that were a zero reap's (section 4.4):
 -- the settle that follows one finds its row by key, and the gate that says
--- none is left reads one entry here.
+-- none is left asks for one entry here.
 CREATE NULL_FILTERED INDEX tr_gateway_authorization_by_zero_reap
     ON tr_gateway_authorization (zero_reap_at);
 
