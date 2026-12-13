@@ -163,7 +163,8 @@ def test_static_svg_scan_rejects_old_claim_in_memory() -> None:
 
 @pytest.mark.parametrize("builder", [llms_txt, docs_llms_txt, docs_llms_full_txt])
 def test_agent_text_builders_use_consistent_totals(builder) -> None:
-    assert not invalid_claims(builder(Settings(environment="test", _env_file=None)))
+    # The facts block states the live catalog milestone, like other rendered copy.
+    assert not invalid_rendered_claims(builder(Settings(environment="test", _env_file=None)))
 
 
 def test_models_page_explains_callable_api_ids(client: TestClient, monkeypatch) -> None:
