@@ -620,6 +620,15 @@ def test_existing_factory_code_matches_frozen_main_below_worker_branch():
     assert [ast.unparse(d) for d in started.decorator_list] == ["app.on_event('startup')"]
     assert not follow_ups.orelse
     node.body.remove(follow_ups)
+    # And the settle follow-up pass (services/settle_followups), started
+    # only where budget emails are sent.
+    settle_follow_ups, = [s for s in node.body if isinstance(s, ast.If)
+                          and ast.unparse(s.test) == "surface in {'combined', 'control'} and settings.ses_enabled"]
+    settle_started, = settle_follow_ups.body
+    assert isinstance(settle_started, ast.AsyncFunctionDef) and settle_started.name == "_start_settle_follow_ups"
+    assert [ast.unparse(d) for d in settle_started.decorator_list] == ["app.on_event('startup')"]
+    assert not settle_follow_ups.orelse
+    node.body.remove(settle_follow_ups)
     # And New York Token Exchange's 404 relay, on the public surfaces only.
     public_only, = [s for s in node.body if isinstance(s, ast.If)
                     and ast.unparse(s.test) == "surface in {'combined', 'public'}"
