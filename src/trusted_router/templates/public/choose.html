@@ -86,8 +86,14 @@ Estimate cost and speed before making billable calls.</code></pre>
       Each point uses start time, finish time and blended price (25% input, 75% output)
       from one provider for that model.</p>
     <p>Squares compare <a href="/docs/decide">decision models</a> against each other
-      by price per 1,000 decisions and median time per decision. They inherit the
-      grade of their underlying model and do not enter chat recommendations.</p>
+      by price per 1,000 decisions and median client time. The outlined square has
+      the highest Full score shown from the
+      <a href="https://huggingface.co/datasets/multimodalart/decision-index-leaderboard/tree/f17a220f5c0831cea273417c3ddd5bde39e102b6">Hugging Face Decision Index by multimodalart</a>
+      (<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>).
+      The top 10%, 25%, 50% and remaining ranks among 384 entries set four
+      decision bands. Scores refer to the named benchmark versions, not every
+      release behind an alias. TrustedRouter configurations inherit the grade
+      of their base model. Decisions do not enter chat recommendations.</p>
     <p>Crosses compare <a href="/synth">Fusion models</a> with Fable 5.2 on a volunteer
       handbook task. They use total response time and the charge for the entire panel,
       judge and synthesis. Height reflects the highest NYTE grade on the panel,

@@ -955,6 +955,26 @@ test("model picker keeps latest Fusion task samples separate from chat and filte
   await expect(markers).toHaveCount(0);
 });
 
+test("model picker marks the highest displayed Decision Index, not the fastest chat or decision", async ({ page }) => {
+  await page.goto("/static/choose-app.html");
+  const leader = page.locator("#triangle [data-decision-leader]");
+  await expect(leader).toHaveCount(1);
+  await expect(leader).toHaveAttribute("data-decision-id", "decisionmodelsio-eu/s1-pro-5");
+  await expect(leader).toHaveAttribute("aria-label", /Mammoth-1.*68\.44.*#34/);
+  const rows = page.locator("#decisionRows");
+  await expect(rows.locator("tr").first()).toContainText("Highest shown");
+  await expect(rows).toContainText("Jev 1.14");
+  await expect(rows).toContainText("Clef 2");
+  await expect(rows).toContainText("Blink v0.3");
+  await expect(rows.getByRole("button", { name: /^decisionmodelsio\/s1-fast(?!-2)/ })).toHaveCount(0);
+  await rows.getByRole("button", { name: /cloudflare\/clef-2/ }).press("Enter");
+  await expect(page.locator("#tooltip")).toContainText("Decision Index 61.73");
+  await page.getByRole("button", { name: /Frontier only/ }).click();
+  await expect(page.locator("#triangle [data-decision-id]")).toHaveCount(1);
+  await page.locator("#privacy").selectOption("2");
+  await expect(leader).toHaveCount(0);
+});
+
 test("model picker keeps decisions separate from chat, privacy and tier claims", async ({ page }) => {
   await page.route("**/choose/catalog.json", async (route) => {
     const payload = await (await route.fetch()).json();
@@ -1085,6 +1105,18 @@ test("model picker fails closed when route facts are unavailable", async ({ page
 });
 
 for (const width of [390, 1110]) {
+  test(`decision catalog is visible without expanding at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await page.goto("/docs/decide");
+    const directory = page.locator("#decision-catalog");
+    for (const id of ["typesafe-ai/jev", "cloudflare/clef-2", "decisionmodelsio-eu/s1-pro-5", "trustedrouter/trev-1.0"]) {
+      const link = directory.getByRole("link", { name: id, exact: true });
+      await expect(link).toBeVisible();
+      await expect(link).toHaveAttribute("href", "/models/" + id);
+    }
+    expect(await directory.evaluate((node) => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+  });
+
   test(`model picker has no horizontal overflow at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 844 });
     await page.goto("/static/choose-app.html");

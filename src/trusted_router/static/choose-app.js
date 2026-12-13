@@ -312,6 +312,10 @@
     return (speed ** 2 - cost ** 2) / (speed ** 2 + cost ** 2);
   }
 
+  function rankBalance(speed, affordability) {
+    return 0.75 * (2 * speed - 1) + 0.25 * (1 - 2 * affordability);
+  }
+
   function scoreFacts(factsList) {
     const prices = lowerIsBetter(factsList.map((facts) => facts.blendedPrice));
     return factsList.map((facts) => {
@@ -519,24 +523,33 @@
     const decisions = dom.includeDecisions.checked ? eligible : [];
     dom.decisionKey.hidden = dom.decisionComparison.hidden = !decisions.length;
     dom.decisionRows.replaceChildren();
-    const time = scale(decisions.map((d) => d.decision_ms));
-    const cost = scale(decisions.map((d) => d.usd_per_1k_decisions));
-    return decisions.sort((a, b) => a.decision_ms - b.decision_ms).map((d) => {
-      const label = d.id.split("/").pop().replace(/-1\.0$/, "").toUpperCase();
+    const time = lowerIsBetter(decisions.map((d) => d.decision_ms));
+    const cost = lowerIsBetter(decisions.map((d) => d.usd_per_1k_decisions));
+    const high = Math.max(...decisions.map((d) => d.decision_index?.score || 0));
+    return decisions.sort((a, b) => (b.decision_index?.score || 0) - (a.decision_index?.score || 0)
+      || a.decision_ms - b.decision_ms).map((d) => {
+      const index = d.decision_index;
+      const leader = high > 0 && index?.score === high;
+      const label = index?.label || d.id.split("/").pop().replace(/-1\.0$/, "").toUpperCase();
       const scope = d.timing_scope === "client" ? "Client" : "Host";
       const price = formatDollars(d.usd_per_1k_decisions * 1_000_000);
       const displayLevel = displayLevelOf(d.picker_grade);
-      const tier = DISPLAY_NAMES[displayLevel];
+      const tier = index
+        ? `${leader ? "Highest shown · " : ""}${index.reference} · Decision Index ${index.score.toFixed(2)} (#${index.rank})`
+        : `Base model: ${DISPLAY_NAMES[displayLevel]}`;
       const detail = `${tier} · ${scope} median · ${d.decision_ms} ms · ${price} / 1K decisions`;
       const row = htmlElement("tr");
       const name = htmlElement("td");
       const pick = htmlElement("button", "", d.id);
       pick.type = "button";
-      pick.appendChild(htmlElement("small", "", `${scope} timing · ${tier}`));
+      pick.appendChild(htmlElement("small", "", index ? tier : `${scope} timing · ${tier}`));
       name.appendChild(pick);
       row.append(name, htmlElement("td", "", price), htmlElement("td", "", d.decision_ms + " ms"));
       dom.decisionRows.appendChild(row);
-      const item = { id: d.id, label, detail, displayLevel, balance: balance(time(d.decision_ms), cost(d.usd_per_1k_decisions)) };
+      const item = {
+        id: d.id, label, detail, displayLevel, leader, indexed: !!index,
+        balance: rankBalance(time.get(d.decision_ms), cost.get(d.usd_per_1k_decisions)),
+      };
       pick.addEventListener("click", () => focusMarker(item));
       return item;
     });
@@ -599,6 +612,12 @@
         "aria-label": item.id + ", " + item.detail,
       });
       item.point = svgElement("rect", { x: -20, y: -20, width: 40, height: 40, fill: "transparent" });
+      if (item.leader) {
+        group.setAttribute("data-decision-leader", "true");
+        group.appendChild(svgElement("rect", {
+          x: -17, y: -17, width: 34, height: 34, fill: "none", stroke: "var(--text)", "stroke-width": 2,
+        }));
+      }
       const marker = item.fusion ? svgElement("path", {
         d: "M-5 -16H5V-5H16V5H5V16H-5V5H-16V-5H-5Z",
         fill: "var(--text)", stroke: "var(--surface)", "stroke-width": 1.5,
@@ -613,7 +632,7 @@
         markerTooltip(item, event.clientX, event.clientY);
       });
       dom.pointsLayer.appendChild(group);
-      positions.push({ x, y, caption, priority: item.fusion ? 4 : 0 });
+      positions.push({ x, y, caption, priority: item.leader ? 8 : item.fusion ? 4 : item.indexed ? 3 : 0 });
     }
   }
 
@@ -644,7 +663,7 @@
       const { speed } = route.fastest;
       // Compare like percentiles. Speed drives lateral position; price still
       // separates similarly fast models without pulling a bargain to the slow edge.
-      route.balance = 0.75 * (2 * speedRank.get(-speed) - 1) + 0.25 * (1 - 2 * cost.get(route.blendedPrice));
+      route.balance = rankBalance(speedRank.get(-speed), cost.get(route.blendedPrice));
       route.featured = routes.length <= 40 || route.displayLevel >= 3 || priority.has(route.model.id) || leaders.has(route);
     }
     const byId = new Map(routes.map((facts) => [facts.model.id, facts]));

@@ -60,7 +60,11 @@ from trusted_router.catalog import (
     model_to_openrouter_shape,
     offers_chat,
 )
-from trusted_router.decision_model_page import JEV_MODEL_ID, decision_model_hosts
+from trusted_router.decision_model_page import (
+    decision_model_hosts,
+    decision_sample_cost,
+    dedicated_decision_models,
+)
 from trusted_router.homepage import public_catalog_claim
 from trusted_router.measured import measured_snapshot
 from trusted_router.seo_meta import provider_link_rel
@@ -311,6 +315,75 @@ def _fusion_task(grades: Mapping[str, int]) -> dict[str, Any]:
     }
 
 
+# 2026-12-13: seven single-choice library tickets per route. Median client
+# milliseconds, input and output tokens. Never disclose a named route's host.
+_DECISION_TASKS = {
+    "trustedrouter/trev-1.0": (582, 335, 97),
+    "trustedrouter/mev-1.0": (576, 279, 31),
+    "trustedrouter/lev-1.0": (688, 296, 26),
+    "trustedrouter/zev-1.0": (704, 274, 33),
+    "trustedrouter/gev-1.0": (1085, 275, 28),
+    "trustedrouter/dev-1.0": (584, 267, 32),
+    "trustedrouter/oev-1.0": (1042, 322, 78),
+    "trustedrouter/gemmev-1.0": (835, 291, 35),
+    "typesafe-ai/jev": (360, 337, 38),
+    "cloudflare/clef-2": (795, 160, 0),
+    "cloudflare/clef-omni": (741, 157, 0),
+    "cloudflare/clef-flash": (554, 66, 0),
+    "decisionmodelsio/s1-fast-2": (547, 120, 0),
+    "decisionmodelsio/s1-pro": (850, 113, 0),
+    "decisionmodelsio-eu/s1-pro-5": (657, 112, 0),
+}
+
+# Selected Full scores and published ranks from multimodalart/decision-index-leaderboard
+# f17a220f5c0831cea273417c3ddd5bde39e102b6 (CC BY 4.0). One marker per checkpoint.
+# Decision Models' global Pro is d3, not the EU rolling profile with a fallback.
+_DECISION_INDEX = {
+    "decisionmodelsio-eu/s1-pro-5": ("S1 Pro 5", "Mammoth-1", 68.44, 34, "decisionmodelsio-eu"),
+    "decisionmodelsio/s1-pro": ("S1 Pro", "vLLM-SR d3", 67.15, 52, "decisionmodelsio"),
+    "cloudflare/clef-2": ("Clef 2", "Clef 2", 61.73, 85, "cloudflare-workers-ai"),
+    "typesafe-ai/jev": ("Jev", "Jev 1.14", 60.24, 96, "typesafe"),
+    "decisionmodelsio/s1-fast-2": ("S1 Fast 2", "Blink v0.3 NVFP4", 55.92, 136, "decisionmodelsio"),
+    "cloudflare/clef-omni": ("Clef Omni", "Clef Omni", 45.04, 209, "cloudflare-workers-ai"),
+    "cloudflare/clef-flash": ("Clef Flash", "Clef Flash", 44.43, 212, "regolo"),
+}
+
+
+def _picker_decisions(grades: Mapping[str, int]) -> list[dict[str, Any]]:
+    dedicated = set(dedicated_decision_models())
+    named = {item.model_id: item for item in decision_model_hosts() if item.live}
+    rows: list[dict[str, Any]] = []
+    for key, (ms, inputs, outputs) in _DECISION_TASKS.items():
+        benchmark = None
+        if key in _DECISION_INDEX and key in dedicated:
+            label, reference, score, rank, provider = _DECISION_INDEX[key]
+            # Bands are relative to other decisions, not a chat intelligence score.
+            grade = 1 + sum(rank / 384 <= cutoff for cutoff in (0.5, 0.25, 0.1))
+            benchmark = {"label": label, "reference": reference, "score": score, "rank": rank}
+            backing = key
+        elif key in named and named[key].backing_model_id != key:
+            backing = named[key].backing_model_id
+            provider = named[key].live[0]
+            grade = grades.get(backing, 0)
+        else:
+            continue
+        endpoint = next((e for e in endpoints_for_model(backing)
+                         if e.provider == provider and e.usage_type == "Credits"), None)
+        if not grade or not endpoint:
+            continue
+        cost = decision_sample_cost(endpoint, inputs, outputs)
+        if cost:
+            rows.append({
+                "id": key,
+                "decision_ms": ms,
+                "usd_per_1k_decisions": float(cost * 1000),
+                "timing_scope": "client",
+                "picker_grade": grade,
+                "decision_index": benchmark,
+            })
+    return rows
+
+
 def _prepaid_task_rates(now: datetime) -> dict[tuple[str, str], float]:
     # No prompt size is known here. Take the best-sampled eligible workload
     # band for each exact route, not the fastest band or a provider-wide rate.
@@ -347,17 +420,7 @@ def choose_catalog_payload(
     payload["picker_eci"] = {key: scores[key] for key in payload["picker_grades"] if key in scores}
     # A decision has one response and a per-task price. Never advertise it
     # as a chat completion or expose an anonymous model's underlying host.
-    payload["decisions"] = [
-        {
-            "id": item.model_id,
-            "decision_ms": item.latency.ms,
-            "usd_per_1k_decisions": float(item.cost * 1000),
-            "timing_scope": "client" if item.model_id == JEV_MODEL_ID else "host",
-            "picker_grade": None if item.model_id == JEV_MODEL_ID else grades.get(item.backing_model_id),
-        }
-        for item in decision_model_hosts()
-        if item.latency and item.cost and item.live
-    ]
+    payload["decisions"] = _picker_decisions(grades)
     return payload
 
 

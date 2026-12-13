@@ -123,29 +123,55 @@ def test_picker_fusion_tasks_only_cover_latest_releases(
     assert {row["id"] for row in updated["models"]} == records.keys() - {"trustedrouter/liberty-4.1"}
 
 
-def test_picker_decisions_match_the_live_documentation_without_exposing_hosts(client: TestClient) -> None:
-    from trusted_router.decision_model_page import JEV_MODEL_ID, decision_model_hosts
+def test_picker_decisions_match_live_routes_without_exposing_hosts(client: TestClient) -> None:
+    from trusted_router.decision_model_page import decision_model_hosts, decision_sample_cost
 
     data = client.get("/choose/catalog.json").json()
     records = {r["id"]: r for r in data["decisions"]}
-    assert records
+    assert len(records) == len(data["decisions"])
     assert records.keys().isdisjoint(m["id"] for m in data["models"])
-    for item in decision_model_hosts():
-        if not item.live or not item.latency or not item.cost:
-            assert item.model_id not in records
-            continue
-        grade = choose_catalog._picker_grades().get(item.backing_model_id)
-        if item.model_id == JEV_MODEL_ID:
-            assert grade is None
+    documented = {item.model_id: item for item in decision_model_hosts() if item.live}
+    assert documented.keys() <= records.keys()
+    assert {k for k, row in records.items() if row["decision_index"]} == {
+        "typesafe-ai/jev", "cloudflare/clef-2", "cloudflare/clef-omni", "cloudflare/clef-flash",
+        "decisionmodelsio/s1-pro", "decisionmodelsio-eu/s1-pro-5", "decisionmodelsio/s1-fast-2",
+    }
+    for key, row in records.items():
+        ms, inputs, outputs = choose_catalog._DECISION_TASKS[key]
+        if row["decision_index"]:
+            label, reference, score, rank, host = choose_catalog._DECISION_INDEX[key]
+            benchmark = {"label": label, "reference": reference, "score": score, "rank": rank}
+            assert key in choose_catalog.dedicated_decision_models()
+            backing = key
+            grade = 4 if rank <= 38 else 3 if rank <= 96 else 2 if rank <= 192 else 1
         else:
-            assert grade in (1, 2, 3, 4)
-        assert records[item.model_id] == {
-            "id": item.model_id,
-            "decision_ms": item.latency.ms,
-            "usd_per_1k_decisions": float(item.cost * 1000),
-            "timing_scope": "client" if item.model_id == JEV_MODEL_ID else "host",
+            benchmark = None
+            backing = documented[key].backing_model_id
+            host = documented[key].live[0]
+            grade = choose_catalog._picker_grades()[backing]
+        endpoint = next(e for e in choose_catalog.endpoints_for_model(backing)
+                        if e.provider == host and e.usage_type == "Credits")
+        cost = decision_sample_cost(endpoint, inputs, outputs)
+        assert cost and ms > 0
+        assert row == {
+            "id": key,
+            "decision_ms": ms,
+            "usd_per_1k_decisions": float(cost * 1000),
+            "timing_scope": "client",
             "picker_grade": grade,
+            "decision_index": benchmark,
         }
+    assert records["cloudflare/clef-2"]["decision_index"]["score"] == 61.73
+    assert records["typesafe-ai/jev"]["decision_index"]["reference"] == "Jev 1.14"
+    assert records["decisionmodelsio-eu/s1-pro-5"]["decision_index"]["rank"] == 34
+
+
+def test_picker_decisions_never_reuse_a_retired_or_ungraded_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(choose_catalog, "dedicated_decision_models", lambda: ["cloudflare/clef-2"])
+    rows = choose_catalog._picker_decisions({})
+    assert [row["id"] for row in rows] == ["cloudflare/clef-2"]
+    monkeypatch.setattr(choose_catalog, "endpoints_for_model", lambda _: [])
+    assert choose_catalog._picker_decisions(choose_catalog._picker_grades()) == []
 
 
 def test_picker_grades_follow_the_index_without_rewriting_route_membership(client: TestClient) -> None:
