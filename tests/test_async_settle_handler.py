@@ -992,6 +992,349 @@ def test_sync_undecided_leased_intent_is_retryable_and_writes_no_row(env, monkey
     assert not env[1].settle_outbox
 
 
+@pytest.mark.parametrize(
+    ('scenario', 'route_kind', 'expected_marked'),
+    [
+        ('frontdoor_failed', 'settle', True),
+        ('frontdoor_failed_no_trace', 'settle', False),
+        ('frontdoor_invalid', 'settle', False),
+        ('frontdoor_recorded', 'settle', False),
+        ('no_client', 'settle', False),
+        ('unreachable', 'settle', False),
+        ('frontdoor_failed', 'refund', False),
+        ('reservation_missing', 'settle', False),
+        ('invalid_row', 'settle', False),
+        ('transient_store_error', 'settle', False),
+        ('enqueue_type_error', 'settle', False),
+        ('route_deadline', 'settle', False),
+    ],
+)
+def test_frontdoor_outcomes_mark_only_failed_settle_503(
+    env, matrix_client, monkeypatch, caplog, scenario, route_kind, expected_marked,
+):
+    """End-to-end through the HTTP route and real FrontDoorClient: only a
+    leased snapshot settle whose front door answered `failed` writes one
+    billing.settle_frontdoor_failed mark that the deploy gate pairs."""
+    import httpx
+
+    from scripts.deploy import billing_5xx_lease_headroom as pairing
+    from tests.test_billing_5xx_lease_headroom import app_line, request_log
+    from tests.test_fastpath_frontdoor import _Door, _transport
+    from trusted_router.main import _ApplicationConsoleFormatter
+    from trusted_router.routes.internal import gateway
+    from trusted_router.services import fastpath_frontdoor as fd
+    from trusted_router.storage_errors import StoreUnavailable
+    from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
+
+    store, db, rt, cfg = env
+    cfg.fastpath_pilot_workspaces = 'ws-v1'
+    cfg.parse_fastpath_pilot()
+    cfg.async_settle_fastpath_overlap_workspaces = 'ws-v1'
+    cfg.parse_fastpath_overlap_workspaces()
+    leased = scenario not in {
+        'reservation_missing', 'invalid_row', 'transient_store_error', 'enqueue_type_error', 'route_deadline',
+    }
+    body, auth, _ = prepare(env, kind=route_kind, authorize=LEASED if leased else None)
+    matrix_client.app.state.settings = cfg
+    matrix_client.app.state.async_settle = rt
+
+    if scenario.startswith('frontdoor_'):
+        status_name = 'failed' if scenario == 'frontdoor_failed_no_trace' else scenario.removeprefix('frontdoor_')
+        endpoint = '/v1/settle' if route_kind == 'settle' else '/v1/refund'
+        door = _Door({endpoint: {'Status': status_name, 'Kind': '', 'Charge': 0, 'Outcome': '',
+                                 'Cost': 0, 'CostKnown': False}})
+        client = fd.FrontDoorClient(lambda _budget: ('10.0.0.1:8080',), timeout_seconds=1.5,
+                                    clock=lambda: 0.0, transport=_transport({'10.0.0.1:8080': door}))
+        monkeypatch.setattr(gateway, '_fastpath_front_door', lambda _s: client)
+    elif scenario == 'no_client':
+        monkeypatch.setattr(gateway, '_fastpath_front_door', lambda _s: None)
+    elif scenario == 'unreachable':
+        def _refuse(_req: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError('front door unreachable')
+
+        client = fd.FrontDoorClient(lambda _budget: ('10.0.0.1:8080',), timeout_seconds=1.5,
+                                    clock=lambda: 0.0, transport=httpx.MockTransport(_refuse))
+        monkeypatch.setattr(gateway, '_fastpath_front_door', lambda _s: client)
+    elif scenario == 'reservation_missing':
+        del db.reservations[auth.credit_reservation_id]
+    elif scenario == 'invalid_row':
+        assert call(env, body).status_code == 202
+        db.settle_outbox[(auth.id, 'settle')]['settle_body'] = 'not json'
+    elif scenario == 'transient_store_error':
+        def _busy(*_args: Any, **_kwargs: Any) -> Any:
+            raise StoreUnavailable('store busy')
+
+        monkeypatch.setattr(SpannerSettleOutbox, 'get', _busy)
+    elif scenario == 'enqueue_type_error':
+        def _broken_enqueue(*_args: Any, **_kwargs: Any) -> None:
+            raise TypeError('candidate regression')
+
+        monkeypatch.setattr(handler, 'enqueue', _broken_enqueue)
+    elif scenario == 'route_deadline':
+        from trusted_router.routes import settlements as settlements_route
+
+        def _timeout(*_args: Any, **_kwargs: Any) -> Any:
+            raise TimeoutError('route timed out')
+
+        monkeypatch.setattr(settlements_route, 'handle', _timeout)
+
+    trace = '97947552453ac21dc57168fd64afffe7'
+    mode = 'async-v1' if scenario == 'enqueue_type_error' else 'sync'
+    headers = {'X-TR-Settlement-Mode': mode}
+    if scenario != 'frontdoor_failed_no_trace':
+        headers['X-Cloud-Trace-Context'] = f'{trace.upper()}/99;o=1'
+    caplog.set_level('INFO')
+    resp = matrix_client.post(f'/v1/internal/gateway/{route_kind}', json=body, headers=headers)
+    assert resp.status_code == 503
+    assert resp.headers.get('Retry-After') == '1'
+    # async_settle.unavailable keeps its baseline form without a trace.
+    expected_reason = {
+        'enqueue_type_error': 'enqueue_unconfirmed',
+        'transient_store_error': 'transient_store_error',
+        'route_deadline': 'route_deadline',
+    }.get(scenario, 'finish_unconfirmed')
+    assert [
+        r.getMessage() for r in caplog.records
+        if r.name == 'trusted_router.services.async_settle_handler' and r.levelname == 'WARNING'
+    ] == [f'async_settle.unavailable reason={expected_reason}']
+
+    formatter = _ApplicationConsoleFormatter('%(levelname)s %(name)s %(message)s')
+    emitted = [app_line(formatter.format(r)) for r in caplog.records]
+    route_marks = [
+        r.getMessage() for r in caplog.records
+        if r.name == 'trusted_router.routes.settlements' and r.levelname == 'INFO'
+    ]
+    req_entry = request_log(503, f'/v1/internal/gateway/{route_kind}', trace=trace)
+    if expected_marked:
+        assert route_marks == [f'billing.settle_frontdoor_failed authorization_id={auth.id} trace={trace}']
+        assert pairing.pair([req_entry], emitted) == ([], {'settle frontdoor failed': 1})
+    else:
+        if scenario == 'frontdoor_failed_no_trace':
+            assert route_marks == [f'billing.settle_frontdoor_failed authorization_id={auth.id} trace=-']
+        else:
+            assert route_marks == []
+        assert pairing.unpaired([req_entry], emitted) == [req_entry]
+
+
+def test_recovered_legacy_second_finish_and_shared_trace_cannot_forgedly_excuse(
+    env, matrix_client, monkeypatch, caplog,
+):
+    """Must-fix 2 behavioural cases:
+    - A recovered legacy 200 after a caught finish() writes 0 gate marks.
+    - A legacy request whose finish() runs twice (5298 caught, 5548 escapes)
+      writes 0 gate marks.
+    - Two responses sharing one trace (one frontdoor-failed 503 + one unmarked
+      503) produce 1 mark for 2 503s, so the gate fails.
+    """
+    from scripts.deploy import billing_5xx_lease_headroom as pairing
+    from tests.test_billing_5xx_lease_headroom import app_line, request_log
+    from tests.test_billing_snapshot import endpoint_from_candidate
+    from tests.test_fastpath_frontdoor import _Door, _transport
+    from trusted_router.catalog_data import Model
+    from trusted_router.main import _ApplicationConsoleFormatter
+    from trusted_router.routes.internal import gateway
+    from trusted_router.services import fastpath_frontdoor as fd
+    from trusted_router.services import settle_outbox_apply as apply_mod
+
+    store, db, rt, cfg = env
+    cfg.fastpath_pilot_workspaces = 'ws-v1'
+    cfg.parse_fastpath_pilot()
+    cfg.async_settle_fastpath_overlap_workspaces = 'ws-v1'
+    cfg.parse_fastpath_overlap_workspaces()
+    matrix_client.app.state.settings = cfg
+    matrix_client.app.state.async_settle = rt
+    trace = '97947552453ac21dc57168fd64afffe7'
+    formatter = _ApplicationConsoleFormatter('%(levelname)s %(name)s %(message)s')
+
+    # Case 1: Legacy request hits finish() at gateway.py:5298 (fails with
+    # SettleFrontDoorFailed, caught at 5320), then recovers on the second
+    # finish() at 5548 and returns 200 -> 0 marks written.
+    body1, auth1, _ = prepare(env)
+    endpoint = endpoint_from_candidate(body1['billing_snapshot']['candidates'][0])
+    monkeypatch.setattr(gateway, 'endpoint_for_id', lambda _: endpoint)
+    monkeypatch.setitem(gateway.MODELS, endpoint.model_id, Model(
+        id=endpoint.model_id, name='legacy-retry', provider=endpoint.provider,
+        context_length=1_000_000, prepaid_available=True))
+    assert call(env, body1).status_code == 202
+    real_apply = apply_mod.apply_frozen_settle
+    calls = 0
+
+    def _fail_once_then_apply(row: Any) -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return apply_mod.FrontDoorFailedOutcome(apply_mod.ApplyOutcome.PARK_LEASED_UNDECIDED)
+        return real_apply(row)
+
+    monkeypatch.setattr(apply_mod, 'apply_frozen_settle', _fail_once_then_apply)
+    legacy_body1 = {
+        'authorization_id': auth1.id,
+        'selected_endpoint': body1['terminal']['selected_endpoint'],
+        'actual_input_tokens': 1,
+        'actual_output_tokens': 1,
+        'route_type': 'chat.completions',
+        'streamed': False,
+    }
+    caplog.set_level('INFO')
+    recovered = matrix_client.post(
+        '/v1/internal/gateway/settle',
+        json=legacy_body1,
+        headers={'X-Cloud-Trace-Context': f'{trace}/1;o=1'},
+    )
+    assert recovered.status_code == 200, recovered.text
+    assert calls == 2
+    assert not [r for r in caplog.records if r.name == 'trusted_router.routes.settlements']
+
+    # Case 2: Legacy request hits finish() twice (5298 caught, 5548 escapes as
+    # 503) -> 0 marks written (never 2 marks for 1 response).
+    caplog.clear()
+    body2, auth2, _ = prepare(env)
+    assert call(env, body2).status_code == 202
+    calls2 = 0
+
+    def _always_frontdoor_failed(_row: Any) -> str:
+        nonlocal calls2
+        calls2 += 1
+        return apply_mod.FrontDoorFailedOutcome(apply_mod.ApplyOutcome.PARK_LEASED_UNDECIDED)
+
+    monkeypatch.setattr(apply_mod, 'apply_frozen_settle', _always_frontdoor_failed)
+    legacy_body2 = {**legacy_body1, 'authorization_id': auth2.id}
+    escaped = matrix_client.post(
+        '/v1/internal/gateway/settle',
+        json=legacy_body2,
+        headers={'X-Cloud-Trace-Context': f'{trace}/2;o=1'},
+    )
+    assert escaped.status_code == 503
+    assert calls2 == 2
+    assert not [r for r in caplog.records if r.name == 'trusted_router.routes.settlements']
+
+    # Case 3: Two snapshot settle responses sharing one trace: one real
+    # frontdoor `failed` 503 and one frontdoor `invalid` 503 -> exactly 1 mark
+    # for 2 503s, so pairing leaves 1 unpaired.
+    caplog.clear()
+    monkeypatch.setattr(apply_mod, 'apply_frozen_settle', real_apply)
+    body3, auth3, _ = prepare(env, authorize={**LEASED, 'authorization_id': 'gwa-leased-shared-1'})
+    door = _Door({'/v1/settle': {'Status': 'failed', 'Kind': '', 'Charge': 0, 'Outcome': '',
+                                 'Cost': 0, 'CostKnown': False}})
+    client = fd.FrontDoorClient(lambda _budget: ('10.0.0.1:8080',), timeout_seconds=1.5,
+                                clock=lambda: 0.0, transport=_transport({'10.0.0.1:8080': door}))
+    monkeypatch.setattr(gateway, '_fastpath_front_door', lambda _s: client)
+    first = matrix_client.post(
+        '/v1/internal/gateway/settle',
+        json=body3,
+        headers={'X-TR-Settlement-Mode': 'sync', 'X-Cloud-Trace-Context': f'{trace}/3;o=1'},
+    )
+    door.answers['/v1/settle'] = {'Status': 'invalid', 'Kind': '', 'Charge': 0, 'Outcome': '',
+                                  'Cost': 0, 'CostKnown': False}
+    second = matrix_client.post(
+        '/v1/internal/gateway/settle',
+        json=body3,
+        headers={'X-TR-Settlement-Mode': 'sync', 'X-Cloud-Trace-Context': f'{trace}/4;o=1'},
+    )
+    assert first.status_code == 503 and second.status_code == 503
+    emitted = [app_line(formatter.format(r)) for r in caplog.records]
+    marks = [r for r in caplog.records if r.name == 'trusted_router.routes.settlements']
+    assert len(marks) == 1
+    req1 = request_log(503, '/v1/internal/gateway/settle', trace=trace)
+    req2 = request_log(503, '/v1/internal/gateway/settle', trace=trace, timestamp='2026-11-13T13:04:16.208934Z')
+    assert pairing.unpaired([req1, req2], emitted) == [req2]
+
+    # Case 4: Snapshot settle whose apply returns frontdoor-failed undecided
+    # while another worker settles the auth before response() -> 200, 0 marks.
+    caplog.clear()
+    body4, auth4, _ = prepare(env)
+
+    def _undecided_but_settled(row: Any) -> str:
+        real_apply(row)
+        return apply_mod.FrontDoorFailedOutcome(apply_mod.ApplyOutcome.PARK_LEASED_UNDECIDED)
+
+    outcome = apply_mod.FrontDoorFailedOutcome(apply_mod.ApplyOutcome.PARK_LEASED_UNDECIDED)
+    assert isinstance(outcome, apply_mod.FrontDoorFailedOutcome)
+    assert outcome == apply_mod.ApplyOutcome.PARK_LEASED_UNDECIDED
+    assert not hasattr(outcome, 'frontdoor_failed')
+    assert not isinstance(apply_mod.ApplyOutcome.PARK_LEASED_UNDECIDED, apply_mod.FrontDoorFailedOutcome)
+
+    monkeypatch.setattr(apply_mod, 'apply_frozen_settle', _undecided_but_settled)
+    raced = matrix_client.post(
+        '/v1/internal/gateway/settle',
+        json=body4,
+        headers={'X-TR-Settlement-Mode': 'sync', 'X-Cloud-Trace-Context': f'{trace}/5;o=1'},
+    )
+    assert raced.status_code == 200
+    assert not [r for r in caplog.records if r.name == 'trusted_router.routes.settlements']
+
+
+@pytest.mark.parametrize('elapsed', [1.999, 2.0])
+def test_settle_frontdoor_failed_mark_respects_route_deadline_boundary(
+    env, matrix_client, monkeypatch, shadow_deadline_clock, caplog, elapsed,
+):
+    """Should-fix 3: a frontdoor `failed` answer that finishes past the route's
+    2 s budget keeps its 503 and warning but writes no gate mark."""
+    from scripts.deploy import billing_5xx_lease_headroom as pairing
+    from tests.test_billing_5xx_lease_headroom import app_line, request_log
+    from tests.test_fastpath_frontdoor import _Door, _transport
+    from trusted_router import storage_gcp_async_settle
+    from trusted_router.main import _ApplicationConsoleFormatter
+    from trusted_router.routes import settlements as settlements_route
+    from trusted_router.routes.internal import gateway
+    from trusted_router.services import fastpath_frontdoor as fd
+
+    for module in (handler, settlements_route, storage_gcp_async_settle):
+        monkeypatch.setattr(module, 'time', shadow_deadline_clock)
+    store, _db, rt, cfg = env
+    cfg.fastpath_pilot_workspaces = 'ws-v1'
+    cfg.parse_fastpath_pilot()
+    cfg.async_settle_fastpath_overlap_workspaces = 'ws-v1'
+    cfg.parse_fastpath_overlap_workspaces()
+    body, auth, _ = prepare(env, kind='settle', authorize=LEASED)
+    matrix_client.app.state.settings = cfg
+    matrix_client.app.state.async_settle = rt
+
+    door = _Door({'/v1/settle': {'Status': 'failed', 'Kind': '', 'Charge': 0, 'Outcome': '',
+                                 'Cost': 0, 'CostKnown': False}})
+    client = fd.FrontDoorClient(lambda _budget: ('10.0.0.1:8080',), timeout_seconds=1.5,
+                                clock=lambda: 0.0, transport=_transport({'10.0.0.1:8080': door}))
+    monkeypatch.setattr(gateway, '_fastpath_front_door', lambda _s: client)
+
+    answer = handler.response
+    started_at = shadow_deadline_clock.now
+
+    def late(row: Any, **kwargs: Any) -> Any:
+        result = answer(row, **kwargs)
+        shadow_deadline_clock.now = started_at + elapsed
+        return result
+
+    monkeypatch.setattr(handler, 'response', late)
+
+    trace = '97947552453ac21dc57168fd64afffe7'
+    caplog.set_level('INFO')
+    resp = matrix_client.post(
+        '/v1/internal/gateway/settle',
+        json=body,
+        headers={'X-TR-Settlement-Mode': 'sync', 'X-Cloud-Trace-Context': f'{trace.upper()}/99;o=1'},
+    )
+    assert resp.status_code == 503
+    assert resp.headers.get('Retry-After') == '1'
+    assert [
+        r.getMessage() for r in caplog.records
+        if r.name == 'trusted_router.services.async_settle_handler' and r.levelname == 'WARNING'
+    ] == ['async_settle.unavailable reason=finish_unconfirmed']
+
+    formatter = _ApplicationConsoleFormatter('%(levelname)s %(name)s %(message)s')
+    emitted = [app_line(formatter.format(r)) for r in caplog.records]
+    route_marks = [
+        r.getMessage() for r in caplog.records
+        if r.name == 'trusted_router.routes.settlements' and r.levelname == 'INFO'
+    ]
+    req_entry = request_log(503, '/v1/internal/gateway/settle', trace=trace)
+    if elapsed < 2:
+        assert route_marks == [f'billing.settle_frontdoor_failed authorization_id={auth.id} trace={trace}']
+        assert pairing.pair([req_entry], emitted) == ([], {'settle frontdoor failed': 1})
+    else:
+        assert route_marks == []
+        assert pairing.unpaired([req_entry], emitted) == [req_entry]
+
+
 @pytest.fixture(scope='module')
 def matrix_client():
     return _client(settings(settle_outbox_enabled=True))

@@ -57,6 +57,10 @@ class Undecided(Exception):
     settle answered to a refund (which has no settle body to record), or no
     front door. The caller keeps the intent pending and asks again later."""
 
+    def __init__(self, message: str, *, frontdoor_failed: bool = False) -> None:
+        super().__init__(message)
+        self.frontdoor_failed = frontdoor_failed
+
 
 def has_snapshot(authorization: GatewayAuthorization) -> bool:
     """Whether a stream's heartbeat reached the row: the started marker or
@@ -194,7 +198,10 @@ def forward_terminal(
             charge,
         )
     else:
-        raise Undecided(f"{kind}: {terminal.status}")
+        raise Undecided(
+            f"{kind}: {terminal.status}",
+            frontdoor_failed=terminal.status == frontdoor.FAILED,
+        )
     recorded = generation if booked_success else None
     if recorded is not None and recorded.total_cost_microdollars != booked:
         recorded = dataclasses.replace(recorded, total_cost_microdollars=booked)

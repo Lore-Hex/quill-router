@@ -5,6 +5,7 @@ gates fresh async-v1 acceptance on admission.
 """
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Callable, Coroutine
 from typing import Any
@@ -18,11 +19,33 @@ from trusted_router.async_settle_timing import route_scope, stamp
 from trusted_router.auth import InferencePrincipal, Principal
 from trusted_router.errors import api_error
 from trusted_router.gateway_timing import _scope
-from trusted_router.routes.internal._shared import require_internal_gateway
-from trusted_router.services.async_settle_handler import handle, settlement, unavailable
+from trusted_router.routes.internal._shared import (
+    cloud_trace_id,
+    log_value,
+    require_internal_gateway,
+)
+from trusted_router.services.async_settle_handler import (
+    SettleFrontDoorFailed,
+    handle,
+    settlement,
+    unavailable,
+)
 from trusted_router.services.settle_outbox_drain import spanner_settle_outbox
 from trusted_router.storage import STORE
 from trusted_router.storage_gcp_io import spanner_rpc_deadline
+
+logger = logging.getLogger(__name__)
+
+
+def _log_settle_frontdoor_failed(authorization_id: str, *, trace_id: str = "-") -> None:
+    """Gate mark for a leased snapshot settle 503 caused by the fast-path front
+    door answering `failed` (fastpath_settle.Undecided.frontdoor_failed). Paired
+    by trace in scripts/deploy/billing_5xx_lease_headroom.py; carries no key,
+    amount or model."""
+    logger.info(
+        "billing.settle_frontdoor_failed authorization_id=%s trace=%s",
+        log_value(authorization_id), log_value(trace_id),
+    )
 
 
 class AsyncSettlementRoute(APIRoute):
@@ -36,6 +59,7 @@ class AsyncSettlementRoute(APIRoute):
             if not settings.async_settle_protection or modes not in (["async-v1"], ["sync"]):
                 return await legacy(request)
             started = time.monotonic()
+            kind = "refund" if request.url.path.endswith("/refund") else "settle"
             try:
                 with _scope(), anyio.fail_after(2):
                     require_internal_gateway(request, settings)
@@ -43,12 +67,16 @@ class AsyncSettlementRoute(APIRoute):
                     raw = await request.body()
                     with route_scope(started, authenticated, enabled=modes == ["async-v1"]):
                         return await run_in_threadpool(
-                            handle, raw, kind="refund" if request.url.path.endswith("/refund") else "settle",
+                            handle, raw, kind=kind,
                             runtime=getattr(request.app.state, "async_settle", None), settings=settings,
                             started=started, synchronous=modes == ["sync"],
                         )
             except TimeoutError as exc:
                 raise unavailable("route_deadline") from exc
+            except SettleFrontDoorFailed as exc:
+                if time.monotonic() < started + 2:
+                    _log_settle_frontdoor_failed(exc.authorization_id, trace_id=cloud_trace_id(request))
+                raise
 
         return dispatch
 

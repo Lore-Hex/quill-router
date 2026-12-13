@@ -15,7 +15,7 @@ from trusted_router import async_settle_timing as timing
 from trusted_router import billing_snapshot as billing
 from trusted_router.async_settle_ticket import TicketClaims, verify_lookup_ticket, verify_ticket
 from trusted_router.config import Settings
-from trusted_router.errors import api_error, expected_api_error
+from trusted_router.errors import ExpectedHTTPException, api_error, expected_api_error
 from trusted_router.provider_contracts import provider_input_excludes_cache
 from trusted_router.services import shape_counts
 from trusted_router.services.async_settle import CACHE_SECONDS, Runtime, admission_cap
@@ -74,7 +74,17 @@ def admission_reason(runtime: Runtime, workspace_id: str, pilot_cap: int, *,
         cache.lock.release()
 
 
-def unavailable(reason: str) -> HTTPException:
+class SettleFrontDoorFailed(ExpectedHTTPException):
+    """503 for a leased snapshot settle whose fast-path front door answered
+    `failed`. Caught at the route boundary so one gate mark is written only
+    when this 503 actually leaves the route."""
+
+    def __init__(self, exc: ExpectedHTTPException, *, authorization_id: str) -> None:
+        super().__init__(status_code=exc.status_code, detail=exc.detail, headers=exc.headers)
+        self.authorization_id = authorization_id
+
+
+def unavailable(reason: str) -> ExpectedHTTPException:
     """503 + Retry-After: the gateway retries the same settlement identity.
 
     Its intent stays with the gateway (and the outbox, once written) until a
@@ -318,7 +328,10 @@ def enqueue_failure(exc: Exception, outbox: SpannerSettleOutbox,
 
 
 def finish(row: SettleOutboxRow, outbox: SpannerSettleOutbox | None, *, surface: str) -> JSONResponse:
-    from trusted_router.services.settle_outbox_apply import apply_frozen_settle
+    from trusted_router.services.settle_outbox_apply import (
+        FrontDoorFailedOutcome,
+        apply_frozen_settle,
+    )
     from trusted_router.services.settle_outbox_drain import (
         _resolve_row,
         attach_missing_refill,
@@ -355,7 +368,10 @@ def finish(row: SettleOutboxRow, outbox: SpannerSettleOutbox | None, *, surface:
     _resolve_row(outbox, row, outcome, error_note=None)
     result = response(row, duplicate=True)
     if result.status_code != 200:
-        raise unavailable("finish_unconfirmed")
+        exc = unavailable("finish_unconfirmed")
+        if row.intent_kind == "settle" and isinstance(outcome, FrontDoorFailedOutcome):
+            raise SettleFrontDoorFailed(exc, authorization_id=row.authorization_id)
+        raise exc
     return result
 
 
