@@ -30,6 +30,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
+from starlette.routing import Match
 
 from trusted_router.acquisition import (
     acquisition_request_is_automated,
@@ -40,6 +41,7 @@ from trusted_router.acquisition import (
 from trusted_router.auth import get_authorization_bearer
 from trusted_router.config import Settings, parse_settlement_inbound_tokens
 from trusted_router.domains import (
+    configured_control_domains,
     control_domain_for_hostname,
     is_status_hostname,
     is_trust_hostname,
@@ -157,6 +159,27 @@ COOKIE_FREE_PUBLIC_ANALYTICS_PATHS = frozenset(
         *RELAYED_PAGE_PATHS,
     }
 )
+# Satellite brand domains (allyrouter.com, uptimerouter.com) serve the same
+# marketing and docs pages as trustedrouter.com. Agents cite those copies and
+# read the extra brand names as a separate "router", so each public page on an
+# alias apex answers 301 with the same path on the canonical host. Only the
+# endpoints registered here move: the HTML page routes in routes/public.py
+# (public_html_route and the model detail page). Everything else keeps
+# working on the alias: the API, /auth, /oauth, /console, OAuth callbacks,
+# webhooks, JSON and text documents, and the status and trust subdomains.
+PUBLIC_PAGE_ENDPOINTS_STATE = "public_page_endpoints"
+# Page routes that stay on the alias apex. "/" carries the alias API base URL
+# (api.<alias>/v1), which the production deploy smoke check asserts with a
+# plain 200 fetch. /trust and /status show the alias's own attestation and
+# status endpoints. /chat and /synth are signed-in apps on the alias origin,
+# and /fusion forwards to /synth.
+SATELLITE_KEPT_PAGE_PATHS = frozenset({"/", "/chat", "/synth", "/fusion", "/status", "/trust"})
+SATELLITE_KEPT_PAGE_PREFIXES = ("/status/", "/trust/")
+# Regional cloud hosts (aws./azure.<domain>) run the observer surface, which
+# mounts every public page. They keep serving them, so each cloud stays
+# standalone, and their HTML answers carry noindex so search engines and
+# agents cite trustedrouter.com.
+CLOUD_MIRROR_HOST_LABELS = ("aws", "azure")
 CAMPAIGN_LANDING_PATHS = {
     # The original X creative accidentally pointed at the Bedrock group-buy
     # page. Keep its campaign identifier useful while sending future clicks to
@@ -286,10 +309,18 @@ def register_http_middleware(app: FastAPI, settings: Settings) -> None:
                 url=_apex_public_url(settings, request, hostname),
                 status_code=308,
             )
+        satellite_url = _satellite_page_redirect_url(settings, request, hostname)
+        if satellite_url is not None:
+            return RedirectResponse(url=satellite_url, status_code=301)
         campaign_url = _canonical_campaign_url(request)
         if campaign_url is not None:
             return RedirectResponse(url=campaign_url, status_code=307)
-        return await call_next(request)
+        response = await call_next(request)
+        if _is_cloud_mirror_hostname(settings, hostname) and response.headers.get(
+            "content-type", ""
+        ).startswith("text/html"):
+            response.headers.setdefault("X-Robots-Tag", "noindex")
+        return response
 
     @app.middleware("http")
     async def public_pageview_middleware(
@@ -608,6 +639,51 @@ def _apex_public_url(settings: Settings, request: Request, hostname: str) -> str
     suffix = f"?{query}" if query else ""
     domain = control_domain_for_hostname(settings, hostname)
     return f"https://{domain}{request.url.path}{suffix}"
+
+
+def register_public_page_endpoint(app: FastAPI, endpoint: Callable[..., object]) -> None:
+    """Mark a route endpoint as a public HTML page that satellite domains redirect."""
+    endpoints: set[Callable[..., object]] | None = getattr(
+        app.state, PUBLIC_PAGE_ENDPOINTS_STATE, None
+    )
+    if endpoints is None:
+        endpoints = set()
+        setattr(app.state, PUBLIC_PAGE_ENDPOINTS_STATE, endpoints)
+    endpoints.add(endpoint)
+
+
+def _satellite_page_redirect_url(
+    settings: Settings, request: Request, hostname: str
+) -> str | None:
+    """The canonical URL for a public page requested on a satellite apex, else None."""
+    if request.method.upper() not in {"GET", "HEAD"}:
+        return None
+    domains = configured_control_domains(settings)
+    if hostname not in domains[1:]:
+        return None
+    path = request.url.path
+    if (path.rstrip("/") or "/") in SATELLITE_KEPT_PAGE_PATHS or path.startswith(
+        SATELLITE_KEPT_PAGE_PREFIXES
+    ):
+        return None
+    endpoints = getattr(request.app.state, PUBLIC_PAGE_ENDPOINTS_STATE, None)
+    if not endpoints:
+        return None
+    # The route Starlette would dispatch to: the first full match.
+    for route in request.app.router.routes:
+        match, _ = route.matches(request.scope)
+        if match is Match.FULL:
+            if getattr(route, "endpoint", None) not in endpoints:
+                return None
+            query = request.url.query
+            return f"https://{domains[0]}{path}{f'?{query}' if query else ''}"
+    return None
+
+
+def _is_cloud_mirror_hostname(settings: Settings, hostname: str) -> bool:
+    return any(
+        hostname == f"{label}.{settings.trusted_domain}" for label in CLOUD_MIRROR_HOST_LABELS
+    )
 
 
 def _canonical_campaign_url(request: Request) -> str | None:

@@ -147,6 +147,7 @@ from trusted_router.mcp_metadata import (
     MCP_SERVER_TITLE,
 )
 from trusted_router.measured import leaderboard_evidence_snapshot
+from trusted_router.middleware import register_public_page_endpoint
 from trusted_router.og import OG_PNG_PATH
 from trusted_router.operational_analytics import (
     is_analytics_unavailable,
@@ -1247,6 +1248,7 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         path: str, *, include_slash: bool = True
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
+            register_public_page_endpoint(app, func)
             app.api_route(path, methods=["GET", "HEAD"], response_class=HTMLResponse)(func)
             if include_slash and not path.endswith("/"):
                 app.api_route(
@@ -2775,6 +2777,8 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
                 status_code=404,
             )
         return HTMLResponse(body)
+
+    register_public_page_endpoint(app, model_detail)
 
     @app.get("/og.png")
     def og_image() -> FileResponse:
