@@ -1628,7 +1628,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         faq_items=(
             (
                 "Is the LLM API free?",
-                f"New accounts start with {STARTER_CREDIT_OFFER}, with no card. After that, you pay "
+                f"Eligible new accounts start with {STARTER_CREDIT_OFFER}, with no card. After that, you pay "
                 "per token, with no subscription.",
             ),
             (
@@ -2814,7 +2814,7 @@ def _hero_model_name(model: Model) -> str:
 # only pays for Credits routes, so a page without one says "Bring your
 # own key" and makes no credit claim. Keep the sentences free of "no", "not"
 # and "never": public-page copy avoids them.
-HERO_FREE_TO_START = STARTER_CREDIT_OFFER
+HERO_FREE_TO_START = STARTER_CREDIT_OFFER[:1].upper() + STARTER_CREDIT_OFFER[1:]
 HERO_BRING_YOUR_OWN_KEY = "Bring your own key"
 _HERO_STARTER = "One key "
 
@@ -4027,7 +4027,7 @@ def _free_llm_api_context() -> dict[str, Any]:
 def _free_llm_api_page(page: PublicPage, floor: str) -> PublicPage:
     faq = dict(page.faq_items)
     faq["Is the LLM API free?"] = (
-        f"New accounts start with {STARTER_CREDIT_OFFER}, with no card. After that, the cheapest "
+        f"Eligible new accounts start with {STARTER_CREDIT_OFFER}, with no card. After that, the cheapest "
         f"models cost {floor} per million tokens, so small projects cost very little."
     )
     lead = (
