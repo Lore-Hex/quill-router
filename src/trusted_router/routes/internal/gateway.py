@@ -200,7 +200,13 @@ from trusted_router.scopes import BATCH_SCOPE, SCOPE_INFERENCE, batch_marked, ba
 # Stable injected ports also consumed by the byte-pinned gateway regression oracle.
 from trusted_router.security import lookup_hash_api_key as lookup_hash_api_key
 from trusted_router.services import fastpath_frontdoor as _fastpath
-from trusted_router.services import federation, managed_key_cutovers, starter_session_gate
+from trusted_router.services import (
+    federation,
+    leased_wire,
+    managed_key_cutovers,
+    shape_counts,
+    starter_session_gate,
+)
 from trusted_router.services.broadcast import (
     drain_broadcast_queue,
     enqueue_metadata_broadcast,
@@ -722,6 +728,7 @@ async def heartbeat_gateway(
 ) -> dict[str, Any]:
     require_internal_gateway(request, settings)
     if not settings.stage_d_heartbeat_enabled:
+        shape_counts.heartbeat_not_taken("disabled")
         raise api_error(
             503,
             "Stage D heartbeats are disabled",
@@ -762,6 +769,7 @@ def _heartbeat_gateway_sync(
     try:
         started_at = dt.datetime.fromtimestamp(body.started_at_ms / 1000, tz=dt.UTC)
     except (OverflowError, OSError, ValueError) as exc:
+        shape_counts.heartbeat_not_taken("bad_started_at")
         raise api_error(400, "started_at_ms is invalid", ErrorType.BAD_REQUEST) from exc
     canonical_body = json.dumps(
         body.model_dump(exclude_none=True),
@@ -800,6 +808,9 @@ def _heartbeat_gateway_sync(
             running=min(int(result.running_micro), int(result.cap_micro)),
             trace_id=_cloud_trace_id(request),
         )
+    shape_counts.heartbeat_accepted(
+        leased=authorization.fastpath_envelope is not None, replay=bool(result.replay),
+    )
     return {
         "accepted": True,
         "seq": int(result.seq),
@@ -839,11 +850,12 @@ def _forward_leased_heartbeat(
     if forwarded.deadline is not None:
         return fastpath_heartbeat.epoch_millis(forwarded.deadline)
     if forwarded.reason is not None:
-        raise _heartbeat_rejection(forwarded.reason)
+        raise _heartbeat_rejection(forwarded.reason, by="owner")
     # fastpath_heartbeat.forward logged why the owner did not answer; the
     # enclave retries this 503 within its budget. It is not a Sentry error.
     if forwarded.owner_retry:
         _log_heartbeat_owner_retry(authorization.id, seq=int(body.seq), trace_id=trace_id)
+    shape_counts.heartbeat_owner_unavailable()
     raise expected_api_error(
         503,
         "Stage D heartbeat owner unavailable; retry",
@@ -1070,7 +1082,11 @@ def _gateway_authorization_by_gateway_request_id_sync(
     )
 
 
-def _heartbeat_rejection(reason: str) -> Exception:
+def _heartbeat_rejection(reason: str, *, by: str = "python") -> Exception:
+    """The refusal to raise, counted by who refused and why (step 1 of
+    docs/design/fast-admission-terminals.md): Python, by the route's checks
+    or the row's transaction, or the lease's owner."""
+    shape_counts.heartbeat_refused(reason, by=by)
     code = 404 if reason == "unknown_authorization" else 401 if reason == "boot_not_accepted" else 409
     return api_error(
         code,
@@ -3418,6 +3434,10 @@ def _gateway_authorize_response(
             federated=async_federated, replay=idempotent_replay, effective_at=async_effective_at,
         )
     if async_request is not None:
+        leased_wire.authorized(
+            authorization, header=async_request.headers.getlist("X-TR-Settlement-Mode") == ["async-v1"],
+            replay=idempotent_replay, additions=async_additions,
+        )
         try:
             _v2_authorize_hook(settings, async_request, async_body, authorization, async_additions,
                 endpoint_candidates, async_federated, idempotent_replay)
@@ -4427,6 +4447,7 @@ def _settle_gateway_with_admission_sync(
         subject,
         limit=settings.settle_per_key_inflight_limit,
     ):
+        shape_counts.older_settle_not_admitted()
         logger.warning(
             "billing.settle_admission_limited",
             extra={
@@ -4490,6 +4511,7 @@ def _settle_gateway_authorization(
             capture_authorization(authorization)
         except Exception:  # noqa: S110 - diagnostic failure cannot affect billing
             pass
+    shape_counts.older_settle(body, authorization, success=success)
     if authorization.settled:
         try:
             _v2_capture_hook(settings, authorization, body, None, None, replay=True)
@@ -6073,6 +6095,9 @@ def _settle_leased_authorization(
     )
     if settle_intent is None:
         raise unavailable
+    # When the settle arrived, for its count (services/leased_wire): read
+    # before the lease is asked, which can take the time a ticket has left.
+    arrived = dt.datetime.now(dt.UTC)
     charge = fastpath_settle.charge_for(success=success, actual_cost=actual_cost, selected_usage_type=selected_usage_type)
     intent = dataclasses.replace(settle_intent, actual_cost_micro=charge)
     try:
@@ -6147,6 +6172,11 @@ def _settle_leased_authorization(
         return {"data": _already_settled_gateway_data(refreshed)}
     _finalize, finalized = result
     _release_user_model_slot_safely(finalized)
+    if decision.success and decision.outcome is None:
+        leased_wire.settled(
+            authorization, wire=leased_wire.WIRE_OLDER, settings=settings, arrived_at=arrived,
+            closed=decision.closed,
+        )
     if decision.success and decision.outcome is None and customer_billing_event:
         # The window usage is booked in the commit above, so an alert-only
         # key's crossing is visible to the alert check, as after today's settle.

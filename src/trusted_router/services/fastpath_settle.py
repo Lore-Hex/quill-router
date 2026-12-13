@@ -41,6 +41,10 @@ class Decision:
     # (docs/design/fast-admission-streams.md section 6.3); None for the
     # terminal's own outcome.
     outcome: str | None = None
+    # The lease had closed before this terminal, and the decision is what
+    # its books already said (a reap, or this terminal's earlier try), not
+    # this terminal winning. Read by the counts only (services/leased_wire).
+    closed: bool = False
 
 
 REAPED_SNAPSHOT = "reaped_snapshot"
@@ -146,6 +150,7 @@ def forward_terminal(
         terminal.outcome,
     )
     snapshot = has_snapshot(authorization)
+    closed = False
     if terminal.status == frontdoor.WON:
         if terminal.kind == "reap" and snapshot:
             return _reaped(authorization, kind=kind, cost=int(terminal.charge), charge=charge)
@@ -180,6 +185,7 @@ def forward_terminal(
             booked_success, booked = False, 0
         else:
             raise Undecided(f"{kind}: closed lease with no outcome")
+        closed = True
         logger.warning(
             "fastpath pilot terminal after the lease closed authorization_id=%s outcome=%s cost=%d priced=%d",
             authorization.id,
@@ -192,7 +198,7 @@ def forward_terminal(
     recorded = generation if booked_success else None
     if recorded is not None and recorded.total_cost_microdollars != booked:
         recorded = dataclasses.replace(recorded, total_cost_microdollars=booked)
-    return Decision(success=booked_success, charge=booked, generation=recorded)
+    return Decision(success=booked_success, charge=booked, generation=recorded, closed=closed)
 
 
 # What reconcile_reaped did with a leased stream's expired row.

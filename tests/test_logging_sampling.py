@@ -581,6 +581,17 @@ KEPT = {
         run_line("INFO trusted_router.async_settle_timing metric=async_settle_projection_admission eligible=yes "
                  "admission_ms=1.0 lock_wait_ms=0.0 health=none health_ms=0.0 workspace_ms=0.4"),
         run_line("WARNING trusted_router.storage_gcp_authorize metric=key_usage_unbooked_total value=1"),
+        # docs/runbooks/fastpath-terminal-counts.md: at most one line a minute per tally.
+        run_line('INFO trusted_router.services.shape_counts metric=settle_shapes more=0 counts='
+                 '{"wire=older kind=settle again=0 endpoint=first route=chat.completions '
+                 'fields=ss--------pppf-p-nn--p-p-------p-------- extra=0":41}'),
+        run_line('INFO trusted_router.services.shape_counts metric=settle_shapes more=1 counts='
+                 '{"wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=f '
+                 'raw=11000 usage=111000 charge=s observed=----------------------":7}'),
+        run_line('INFO trusted_router.services.shape_counts metric=heartbeat_verdicts more=0 counts='
+                 '{"leased.accepted":12,"refused.owner.stale_seq":1}'),
+        run_line('INFO trusted_router.services.shape_counts metric=leased_wire more=0 counts='
+                 '{"authorize async=ticket":7,"settle wire=async-v1 age=live seq=0":7}'),
         run_line("WARNING trusted_router.services.settle_outbox_drain metric=gateway_hold_released_expired_total value=1"),
         run_line("WARNING trusted_router.services.settle_outbox_drain "
                  "metric=gateway_hold_released_expired_synthetic_total value=1"),
