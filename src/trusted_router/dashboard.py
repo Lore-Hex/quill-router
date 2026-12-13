@@ -6162,9 +6162,8 @@ def _pricing_example(model: Model) -> str | None:
         return None
     cost = Decimal(prompt + completion) / (1_000 * MICRODOLLARS_PER_DOLLAR)
     return (
-        f"At the lowest listed base rates for 1,000 uncached input and 1,000 output tokens, "
-        f"{_provider_display_name(route.provider)} costs about ${cost.normalize():f} "
-        f"({_price(prompt)} input and {_price(completion)} output)."
+        f"{_provider_display_name(route.provider)} has the lowest base cost for 1,000 uncached input "
+        f"and 1,000 output tokens at ${cost.normalize():f}. Rates are {_price(prompt)} in and {_price(completion)} out."
     )
 
 
