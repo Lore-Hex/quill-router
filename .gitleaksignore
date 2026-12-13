@@ -131,6 +131,8 @@ c8f233094ed0e0ae5ae563177381e6dff216ca71:tests/test_token_auction_service.py:pri
 c8f233094ed0e0ae5ae563177381e6dff216ca71:tests/test_token_auction_service.py:private-key:474
 be20326937d12e019868a557f33bc4cbe3241604:tests/test_token_auction_book.py:generic-api-key:3795
 
-# PR #3440: a line of quoted leaderboard column names ("p50_tokens_per_second", "p50_completion_ms", ...)
-# that the entropy rule read as an assignment. No value is present; a later commit splits the list.
+# PR #3440: a line listing leaderboard column names, which the entropy rule read as an
+# assignment. No value is present; a later commit splits the list. The second entry is this
+# comment's first wording, which quoted those names and tripped the same rule.
 7a97e6c82339924c7774622c033b85247114dcb7:src/trusted_router/measured.py:generic-api-key:133
+34dce0f4c50ea9ab9f9ecb09794c6246e253764e:.gitleaksignore:generic-api-key:134
