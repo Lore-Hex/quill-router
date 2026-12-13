@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import json
 import math
+from collections import Counter
 from collections.abc import Mapping
-from datetime import datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -221,14 +222,50 @@ def _load_route_evidence() -> tuple[datetime, list[dict[str, Any]]]:
     return model_ranking.validate_evidence(json.loads(model_ranking.EVIDENCE_PATH.read_text()))
 
 
-def _prepaid_task_rates(now: datetime) -> dict[tuple[str, str], float]:
+def _fresh_evidence(now: datetime) -> list[dict[str, Any]]:
     generated, rows = _load_route_evidence()
-    if not timedelta(0) <= now - generated < model_ranking.MAX_AGE:
-        return {}
+    return rows if timedelta(0) <= now - generated < model_ranking.MAX_AGE else []
+
+
+@cache
+def _picker_benchmarks() -> tuple[dict[str, float], dict[str, date]]:
+    # Only the attributed Epoch subset belongs in the public picker.
+    root = Path(__file__).parent / "data"
+    snapshot = json.loads((root / "openrouter_snapshot.json").read_text(encoding="utf-8"))
+    releases = {
+        row["id"]: datetime.fromtimestamp(row["created"], tz=UTC).date()
+        for row in snapshot["models"]
+        if isinstance(row.get("created"), int) and 0 < row["created"] < 10_000_000_000
+    }
+    scores: dict[str, float] = {}
+    for model_id, (score, released) in json.loads(
+        (root / "picker_eci.json").read_text(encoding="utf-8")
+    )["models"].items():
+        scores[model_id] = score
+        releases[model_id] = date.fromisoformat(released)
+    return scores, releases
+
+
+def _picker_highlights(grades: Mapping[str, int], now: datetime) -> list[str]:
+    # Membership in the reviewed seven-day export requires real, non-probe traffic.
+    # Preserve its volume order for label priority, never publish raw counts.
+    demand: Counter[str] = Counter()
+    for row in _fresh_evidence(now):
+        demand[row["model"]] += row["ttft_samples"]
+    _, releases = _picker_benchmarks()
+    today = now.date()
+    return sorted(
+        (key for key, grade in grades.items() if grade >= 3 or demand[key]
+         or today - timedelta(days=90) <= releases.get(key, date.min) <= today),
+        key=lambda key: (-demand[key], -grades[key], -releases.get(key, date.min).toordinal(), key),
+    )
+
+
+def _prepaid_task_rates(now: datetime) -> dict[tuple[str, str], float]:
     # No prompt size is known here. Take the best-sampled eligible workload
     # band for each exact route, not the fastest band or a provider-wide rate.
     best: dict[tuple[str, str], dict[str, Any]] = {}
-    for row in rows:
+    for row in _fresh_evidence(now):
         if row["tps_milli"] is None:
             continue
         key = (row["model"], row["provider"])
@@ -241,18 +278,22 @@ def choose_catalog_payload(
     *, test_mode: bool = False, weekly: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     catalog_models = _public_chat_models()
+    now = utcnow()
     measured = measured_snapshot(test_mode=test_mode)
     payload = build_choose_catalog_payload(
         catalog_models=catalog_models,
         measured=measured,
         weekly=weekly,
-        prepaid_rates=_prepaid_task_rates(utcnow()),
+        prepaid_rates=_prepaid_task_rates(now),
     )
     payload["catalog_breadth_label"] = public_catalog_claim()
     grades = _picker_grades()
     payload["picker_grades"] = {
         model["id"]: grades[model["id"]] for model in payload["models"] if model["id"] in grades
     }
+    payload["picker_highlights"] = _picker_highlights(payload["picker_grades"], now)
+    scores, _ = _picker_benchmarks()
+    payload["picker_eci"] = {key: scores[key] for key in payload["picker_grades"] if key in scores}
     # A decision has one response and a per-task price. Never advertise it
     # as a chat completion or expose an anonymous model's underlying host.
     payload["decisions"] = [

@@ -432,6 +432,15 @@ a {
   text-underline-offset: 3px;
 }
 
+#routeSearch {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font: inherit;
+  padding: 9px 12px;
+  width: 100%;
+}
+
 .route-scroll {
   font-size: 12px;
   margin-top: 8px;
@@ -1086,6 +1095,11 @@ footer a {
 
   .triangle > text {
     font-size: 36px;
+  }
+
+  .section-heading h2 {
+    font-size: 19px;
+    text-wrap: balance;
   }
 
   .model-caption {

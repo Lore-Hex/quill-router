@@ -9,13 +9,14 @@
   }
 
   const DISPLAY_NAMES = ["Unranked", "C Efficient", "B Professional", "A Advanced", "AAA Frontier"];
+  const CURVE = 0.24;
   const VERTICES = {
     quality: { x: 500, y: 74 },
-    cost: { x: 92, y: 824 },
-    speed: { x: 908, y: 824 },
+    cost: { x: 92, y: 757 },
+    speed: { x: 908, y: 757 },
   };
   const QUALITY_LEVELS = [
-    { key: "simple", label: "All tiers", detail: "Incl. unranked", floor: 0 },
+    { key: "simple", label: "All tiers", detail: "Graded models", floor: 1 },
     { key: "balanced", label: "Balanced", detail: "Professional+", floor: 2 },
     { key: "smart", label: "Smart", detail: "Advanced+", floor: 3 },
     { key: "frontier", label: "Frontier", detail: "Frontier only", floor: 4 },
@@ -75,6 +76,7 @@
     },
   };
 
+  const DEFAULT_MIX = { quality: 0.34, cost: 0.33, speed: 0.33 };
   const state = {
     catalog: null,
     privacy: 0,
@@ -85,7 +87,7 @@
     domain: null,
     selected: null,
     comparison: null,
-    preference: { quality: 0.34, cost: 0.33, speed: 0.33 },
+    preference: DEFAULT_MIX,
     dragging: false,
   };
 
@@ -151,7 +153,7 @@
       }
       // The grade drives only the picker. Never rewrite the catalog's route tier.
       const grade = displayLevelOf(payload.picker_grades?.[model.id]) || displayLevelOf(score);
-      return { ...model, grade, endpoints };
+      return { ...model, grade, endpoints, eci: finiteNumber(payload.picker_eci?.[model.id]) };
     }).filter(Boolean);
     if (!models.length) throw new Error("No comparable routes are currently available.");
 
@@ -173,7 +175,9 @@
       typeof item?.id === "string" && item.id && ["client", "host"].includes(item.timing_scope)
       && Number.isFinite(item.decision_ms) && item.decision_ms > 0
       && Number.isFinite(item.usd_per_1k_decisions) && item.usd_per_1k_decisions > 0) : [];
-    return { ...payload, models, routes, decisions };
+    const highlights = Array.isArray(payload.picker_highlights) ? payload.picker_highlights : [];
+    const priority = new Map(highlights.map((id, index) => [id, index]));
+    return { ...payload, models: models.filter((m) => m.grade), routes, decisions, priority };
   }
 
   function endpointsFor(model) {
@@ -311,7 +315,6 @@
   function scoreFacts(factsList) {
     const prices = lowerIsBetter(factsList.map((facts) => facts.blendedPrice));
     return factsList.map((facts) => {
-      // Unranked models can compete on price and speed, never on an invented grade.
       const qualityScore = facts.model.grade / 4;
       const costScore = prices.get(facts.blendedPrice);
       const speedScore = facts.fastest?.speed ?? null;
@@ -330,25 +333,46 @@
   }
 
   function barycentricPoint(weights) {
+    const { quality: a, cost: b, speed: c } = weights;
+    // Bend each edge out with the same quadratic used by the pointer inverse.
+    const bend = (u, v, w) => u + CURVE * (u * (v + w) - 2 * v * w);
+    const left = bend(b, a, c);
+    const right = bend(c, a, b);
     return {
-      x: weights.quality * VERTICES.quality.x + weights.cost * VERTICES.cost.x + weights.speed * VERTICES.speed.x,
-      y: weights.quality * VERTICES.quality.y + weights.cost * VERTICES.cost.y + weights.speed * VERTICES.speed.y,
+      x: VERTICES.quality.x + (VERTICES.speed.x - VERTICES.quality.x) * (right - left),
+      y: VERTICES.quality.y + (VERTICES.cost.y - VERTICES.quality.y) * (left + right),
     };
   }
 
   function pointWeights(x, y) {
-    const a = VERTICES.quality;
-    const b = VERTICES.cost;
-    const c = VERTICES.speed;
-    const denominator = (b.y - c.y) * (a.x - c.x) + (c.x - b.x) * (a.y - c.y);
-    let quality = ((b.y - c.y) * (x - c.x) + (c.x - b.x) * (y - c.y)) / denominator;
-    let cost = ((c.y - a.y) * (x - c.x) + (a.x - c.x) * (y - c.y)) / denominator;
-    let speed = 1 - quality - cost;
-    quality = Math.max(0, quality);
-    cost = Math.max(0, cost);
-    speed = Math.max(0, speed);
-    const total = quality + cost + speed || 1;
-    return { quality: quality / total, cost: cost / total, speed: speed / total };
+    const height = VERTICES.cost.y - VERTICES.quality.y;
+    const width = VERTICES.speed.x - VERTICES.cost.x;
+    let weights = { quality: 1 / 3, cost: 1 / 3, speed: 1 / 3 };
+    // Iteratively undo the small warp, projecting out-of-bounds drags onto the simplex.
+    for (let i = 0; i < 16; i++) {
+      const p = barycentricPoint(weights);
+      const dy = (y - p.y) / height;
+      const dx = (x - p.x) / width;
+      const quality = Math.max(0, weights.quality - dy * 0.75);
+      const cost = Math.max(0, weights.cost + (dy / 2 - dx) * 0.75);
+      const speed = Math.max(0, weights.speed + (dy / 2 + dx) * 0.75);
+      const total = quality + cost + speed;
+      weights = { quality: quality / total, cost: cost / total, speed: speed / total };
+    }
+    return weights;
+  }
+
+  function curvePath(start, end) {
+    const a = barycentricPoint(start);
+    const b = barycentricPoint(end);
+    const mid = barycentricPoint({
+      quality: (start.quality + end.quality) / 2,
+      speed: (start.speed + end.speed) / 2,
+      cost: (start.cost + end.cost) / 2,
+    });
+    const cx = 2 * mid.x - (a.x + b.x) / 2;
+    const cy = 2 * mid.y - (a.y + b.y) / 2;
+    return `Q${cx} ${cy} ${b.x} ${b.y}`;
   }
 
   function tierClass(tier) {
@@ -367,27 +391,28 @@
 
   function drawScaffold() {
     dom.triangle.replaceChildren();
-    dom.triangle.appendChild(svgElement("polygon", {
-      points: `${VERTICES.quality.x},${VERTICES.quality.y} ${VERTICES.cost.x},${VERTICES.cost.y} ${VERTICES.speed.x},${VERTICES.speed.y}`,
-      fill: "var(--surface)",
-      stroke: "var(--text)",
-      "stroke-width": 2.5,
+    const top = { quality: 1, cost: 0, speed: 0 };
+    const left = { quality: 0, cost: 1, speed: 0 };
+    const right = { quality: 0, cost: 0, speed: 1 };
+    dom.triangle.appendChild(svgElement("path", {
+      d: `M${VERTICES.quality.x} ${VERTICES.quality.y} ${curvePath(top, left)} ${curvePath(left, right)} ${curvePath(right, top)}Z`,
+      fill: "var(--surface)", stroke: "var(--text)", "stroke-width": 2.5, "stroke-linejoin": "round",
     }));
     for (const amount of [0.2, 0.4, 0.6, 0.8]) {
       for (const axis of ["quality", "cost", "speed"]) {
         const other = ["quality", "cost", "speed"].filter((name) => name !== axis);
-        const start = barycentricPoint({ [axis]: amount, [other[0]]: 1 - amount, [other[1]]: 0 });
-        const end = barycentricPoint({ [axis]: amount, [other[0]]: 0, [other[1]]: 1 - amount });
-        dom.triangle.appendChild(svgElement("line", {
-          x1: start.x, y1: start.y, x2: end.x, y2: end.y,
-          stroke: "var(--border)", "stroke-width": 1,
+        const from = { [axis]: amount, [other[0]]: 1 - amount, [other[1]]: 0 };
+        const to = { [axis]: amount, [other[0]]: 0, [other[1]]: 1 - amount };
+        const p = barycentricPoint(from);
+        dom.triangle.appendChild(svgElement("path", {
+          d: `M${p.x} ${p.y} ${curvePath(from, to)}`, fill: "none", stroke: "var(--border)", "stroke-width": 1,
         }));
       }
     }
     const labels = [
       ["Intelligence", 500, 42, "var(--quality)", "middle"],
-      ["Low cost", 60, 880, "var(--text)", "start"],
-      ["Speed", 940, 880, "var(--text)", "end"],
+      ["Low cost", 60, 898, "var(--text)", "start"],
+      ["Speed", 940, 898, "var(--text)", "end"],
     ];
     for (const [label, x, y, fill, anchor] of labels) {
       const text = svgElement("text", { x, y, fill, "text-anchor": anchor, "font-size": 28, "font-weight": 600 });
@@ -401,46 +426,35 @@
     dom.triangle.append(dom.linksLayer, dom.pointsLayer, dom.preferenceLayer);
   }
 
-  function chartPoint({ displayLevel, balance }, positions, decision = false) {
-    // Each tier owns a band. Stagger near-ties within that band instead
-    // of drawing them on top of one another or moving them to the next tier.
-    const quality = displayLevel ? displayLevel * 0.185 + 0.115 : 0.105;
-    const center = VERTICES.quality.x;
-    const base = VERTICES.cost.y;
-    const height = base - VERTICES.quality.y;
-    const half = VERTICES.speed.x - center;
-    const x = center + (half * (1 - quality) - 19) * balance;
-    const y = base - height * quality;
-    const dense = displayLevel < 2 && state.comparison.routes.length > 50;
-    const gap = dense ? 19 : 40;
-    const lanes = dense ? [0, -19, 19, -38, 38, -57, 57] : [0, -40, 40];
-    // Keep the measured chat layout fixed when toggling decision models.
-    // Separate decision ties horizontally before trying an adjacent lane.
-    if (decision) {
-      for (let shift = 0; shift < 2 * half; shift += gap) {
-        for (const cx of [x - shift, x + shift]) {
-          if (Math.abs(cx - center) > half * (1 - quality) - 16) continue;
-          if (positions.every((p) => Math.hypot(p.x - cx, p.y - y) >= gap - 1)) return { x: cx, y };
+  function chartPoint({ displayLevel, balance, model }, positions) {
+    // An exact Epoch result refines position inside a NYTE grade only.
+    const eci = model?.eci;
+    const middle = [0, 145, 157, 165, 171][displayLevel];
+    const offset = eci ? Math.max(-0.065, Math.min(0.065, (eci - middle) * 0.012)) : 0;
+    const quality = [0, 0.13, 0.38, 0.62, 0.855][displayLevel] + offset;
+    const place = (q, side) => barycentricPoint({
+      quality: q, cost: (1 - q - side) / 2, speed: (1 - q + side) / 2,
+    });
+    const target = (1 - quality - 0.07) * balance;
+    const home = barycentricPoint(DEFAULT_MIX);
+    // Try nearby lanes within this grade. Never cross the curved boundary.
+    for (let shift = 0; shift < 2; shift += 0.092) {
+      for (const delta of [0, -0.055, 0.055, -0.10, 0.10]) {
+        const q = quality + delta;
+        if (q < 0.035 || q > 0.94 || Math.abs(offset + delta) > 0.105) continue;
+        const edge = Math.max(0, 1 - q - 0.055);
+        for (const side of [target - shift, target + shift]) {
+          const point = place(q, Math.max(-edge, Math.min(edge, side)));
+          if (Math.hypot(point.x - home.x, point.y - home.y + 8) < 47) continue;
+          if (positions.every((p) => Math.hypot(p.x - point.x, p.y - point.y) >= 38)) return point;
         }
       }
     }
-    for (let shift = 0; shift < 2 * half; shift += gap) {
-      for (const dy of lanes) {
-        if (!displayLevel && y + dy < 671) continue;
-        const width = half * (y + dy - VERTICES.quality.y) / height - 16;
-        for (const candidate of [x - shift, x + shift]) {
-          const cx = Math.min(center + width, Math.max(center - width, candidate));
-          if (positions.every((p) => Math.hypot(p.x - cx, p.y - y - dy) >= gap - 1)) {
-            return { x: cx, y: y + dy };
-          }
-        }
-      }
-    }
-    return { x, y };
+    return place(quality, target);
   }
 
   function labelPoints(positions, handle) {
-    const occupied = [{ ...handle, w: 68, h: 90 }, ...positions.map(({ x, y }) => ({ x, y, w: 52, h: 52 }))];
+    const occupied = [{ x: 500, y: 42, w: 290, h: 48 }, { ...handle, w: 68, h: 90 }, ...positions.map(({ x, y }) => ({ x, y, w: 52, h: 52 }))];
     // Try each side of a marker. Leave dense labels to the tooltip.
     const boxes = positions.map(({ caption }) => caption.getBBox());
     for (const [index, { x, y, caption }] of positions.entries()) {
@@ -454,6 +468,8 @@
         [x - w / 3, y + 26 + h / 2], [x + w / 3, y + 26 + h / 2],
         [x - w / 2, y - 32 - h / 2], [x + w / 2, y - 32 - h / 2],
         [x - w / 2, y + 32 + h / 2], [x + w / 2, y + 32 + h / 2],
+        [x - 30 - w / 2, y - 42], [x + 30 + w / 2, y - 42],
+        [x - 30 - w / 2, y + 42], [x + 30 + w / 2, y + 42],
       ].find(([cx, cy]) => cx - w / 2 >= 4 && cx + w / 2 <= 996 && cy + h / 2 < 848
         && occupied.every((p) => Math.abs(p.x - cx) >= (p.w + w) / 2 || Math.abs(p.y - cy) >= (p.h + h) / 2));
       if (!spot) {
@@ -540,10 +556,10 @@
   function plotDecisions(positions) {
     const decisions = state.comparison.decisions;
     for (const item of decisions) {
-      const { x, y } = chartPoint(item, positions, true);
+      const { x, y } = chartPoint(item, positions);
       const group = svgElement("g", {
         transform: `translate(${x},${y})`, "data-decision-id": item.id, role: "img",
-        "data-decision-tier": item.displayLevel ? "graded" : "unknown",
+        "data-decision-tier": "graded",
         "aria-label": item.id + ", " + item.detail,
       });
       item.point = svgElement("rect", { x: -20, y: -20, width: 40, height: 40, fill: "transparent" });
@@ -558,7 +574,7 @@
         decisionTooltip(item, event.clientX, event.clientY);
       });
       dom.pointsLayer.appendChild(group);
-      positions.push({ x, y, caption, priority: 2 });
+      positions.push({ x, y, caption, priority: 0 });
     }
   }
 
@@ -574,10 +590,20 @@
     const quickLimit = speedLevels()[0].limit;
     const routes = timed.map((facts) => comparisonRoute(facts, score))
       .sort((a, b) => b.fastest.speed - a.fastest.speed || a.fastest.ms - b.fastest.ms || a.blendedPrice - b.blendedPrice || a.model.id.localeCompare(b.model.id));
-    const cost = scale(routes.map((r) => r.blendedPrice));
+    const cost = lowerIsBetter(routes.map((r) => r.blendedPrice));
+    const { priority } = state.catalog;
+    const leaders = new Set();
+    // Retain the speed and cost extremes of each grade, even for older models.
+    for (const level of [1, 2, 3, 4]) {
+      const tier = routes.filter((r) => r.displayLevel === level);
+      if (!tier.length) continue;
+      leaders.add(tier[0]);
+      leaders.add(tier.reduce((a, b) => a.blendedPrice <= b.blendedPrice ? a : b));
+    }
     for (const route of routes) {
       const { speed } = route.fastest;
-      route.balance = (balance(speed, cost(route.blendedPrice)) + 2 * speed - 1) / 2;
+      route.balance = balance(speed, cost.get(route.blendedPrice));
+      route.featured = routes.length <= 40 || route.displayLevel >= 3 || priority.has(route.model.id) || leaders.has(route);
     }
     const byId = new Map(routes.map((facts) => [facts.model.id, facts]));
     state.comparison = { key, routes, byId, decisions: decisionRows() };
@@ -607,7 +633,19 @@
       route.row = row;
       dom.routeRows.appendChild(row);
     }
+    filterRows();
     return routes;
+  }
+
+  function filterRows() {
+    const query = dom.routeSearch.value.trim().toLowerCase();
+    let visible = 0;
+    for (const { row, model, fastest } of state.comparison.routes) {
+      row.hidden = ![model.id, model.name, fastest.endpoint.provider_name, fastest.endpoint.provider]
+        .some((s) => s.toLowerCase().includes(query));
+      if (!row.hidden) visible++;
+    }
+    dom.routeEmpty.hidden = visible !== 0;
   }
 
   function drawChart(ranked, score) {
@@ -622,29 +660,23 @@
     const timed = ranked.filter((facts) => facts.fastest);
     const routes = drawComparison(timed, metric, score);
     dom.chartTitle.textContent = full ? "Time to last token · 1K tokens" : "Time to first token";
-    const counts = [`${routes.length} plotted`];
-    const unknown = routes.filter((r) => !r.displayLevel).length;
-    if (unknown) counts.push(`${unknown} below line: ungraded`);
-    if (unknown || state.comparison.decisions.some((d) => !d.displayLevel)) {
-      dom.linksLayer.appendChild(svgElement("line", {
-        x1: 185, x2: 815, y1: 654, y2: 654, stroke: "var(--muted)", "stroke-width": 2, "stroke-dasharray": "7 7",
-      }));
-    }
+    const plotted = routes.filter((route) => route.featured || route.model.id === state.selected
+      || route.model.id === ranked[0]?.model.id);
+    const counts = [`${plotted.length} plotted`];
     counts.push(`${ranked.length - timed.length} without ${metric}`);
     dom.chartSummary.textContent = counts.join(" · ");
     const preferencePoint = barycentricPoint(state.preference);
-    // Missing timings have no speed coordinate. Never put them at Low Cost.
     const positions = [];
-    for (const facts of routes) {
+    for (const route of routes) route.row.classList.toggle("active", route.model.id === state.selected);
+    for (const facts of plotted) {
       const point = chartPoint(facts, positions);
       const top = facts.model.id === ranked[0]?.model.id;
       const selected = facts.model.id === state.selected;
-      facts.row.classList.toggle("active", selected);
       const detail = `${facts.model.name}, ${facts.displayTier}, ${speedText(facts)}`;
       const group = svgElement("g", {
         transform: `translate(${point.x},${point.y})`,
         "data-model-id": facts.model.id,
-        "data-class": facts.displayLevel ? "tier" : "unknown",
+        "data-class": "tier",
         role: "img",
         "aria-label": detail,
       });
@@ -652,8 +684,8 @@
       const title = svgElement("title");
       title.textContent = detail;
       group.appendChild(title);
-      const radius = top ? 14 : facts.displayLevel < 2 && routes.length > 50 ? 7 : 11;
-      facts.point = svgElement("circle", { r: radius === 7 ? 10 : 19, fill: "transparent" });
+      const radius = top ? 14 : 11;
+      facts.point = svgElement("circle", { r: 19, fill: "transparent" });
       group.appendChild(facts.point);
       if (top) {
         group.appendChild(svgElement("circle", { r: radius + 8, fill: "none", stroke: "var(--text)", "stroke-width": 2, opacity: 0.75 }));
@@ -675,7 +707,8 @@
       const caption = svgElement("text", { class: "model-caption", "aria-hidden": "true" });
       caption.textContent = facts.model.name.replace(/^[^:]+: /, "");
       group.appendChild(caption);
-      positions.push({ ...point, caption, priority: selected ? 5 : top ? 4 : facts.displayLevel ? 3 : facts.value ? 2 : 0 });
+      const popularity = 1 / (1 + (state.catalog.priority.get(facts.model.id) ?? Infinity));
+      positions.push({ ...point, caption, priority: selected ? 10 : top ? 9 : facts.displayLevel + popularity });
       dom.pointsLayer.prepend(group);
       if (top) {
         dom.linksLayer.appendChild(svgElement("line", {
@@ -887,7 +920,8 @@
   function renderTooltip(facts, clientX, clientY) {
     dom.tooltip.replaceChildren();
     dom.tooltip.appendChild(htmlElement("h3", "", facts.model.name));
-    dom.tooltip.appendChild(htmlElement("p", "", `${facts.model.id} · ${facts.displayTier}`));
+    const evidence = facts.model.eci ? " · Epoch ECI " + facts.model.eci : "";
+    dom.tooltip.appendChild(htmlElement("p", "", `${facts.model.id} · ${facts.displayTier}${evidence}`));
     dom.tooltip.appendChild(htmlElement("p", "", `${facts.fastest.endpoint.usage_type} · ${tierShortLabel(facts.fastest.endpoint.privacy_tier)} · ${formatDollars(facts.blendedPrice)}/M blended`));
     dom.tooltip.appendChild(htmlElement("p", "", `${formatDollars(facts.pricedEndpoint.prompt_price_microdollars_per_million_tokens)}/M in · ${formatDollars(facts.pricedEndpoint.completion_price_microdollars_per_million_tokens)}/M out via ${facts.pricedEndpoint.provider_name}`));
     dom.tooltip.appendChild(htmlElement("p", "", speedText(facts)));
@@ -1150,7 +1184,7 @@
     for (const id of [
       "triangle", "tooltip", "privacy", "privacyNote", "problem", "examples", "guess", "rationale",
       "chartTitle", "chartSummary", "speedLabel", "timingList",
-      "compareLink", "routeRows", "routeMetric",
+      "compareLink", "routeRows", "routeMetric", "routeSearch", "routeEmpty",
       "routeComparison", "valueKey", "valueSummary", "weight", "startWeight", "finishWeight",
       "decisionKey", "decisionCount", "decisionToggle", "includeDecisions", "decisionRows", "decisionComparison",
       "qualitySegments", "metricSegments", "speedSegments", "qualityWeight", "costWeight", "speedWeight", "loadState",
@@ -1191,6 +1225,7 @@
       }
       render();
     });
+    dom.routeSearch.addEventListener("input", filterRows);
     dom.includeDecisions.addEventListener("change", render);
     dom.privacy.addEventListener("change", () => {
       state.privacy = Number(dom.privacy.value);

@@ -345,6 +345,27 @@ def test_weekly_timings_fill_only_missing_exact_credit_metrics(monkeypatch: pyte
     )["models"]
 
 
+def test_public_picker_epoch_matches_do_not_invent_variant_scores() -> None:
+    scores, releases = choose_catalog._picker_benchmarks()
+    assert scores["anthropic/claude-fable-5.2"] > scores["amazon/ergo"]
+    assert releases["deepseek/deepseek-v4.1-flash-1017"].isoformat() == "2026-10-17"
+    assert "lyber/ergo-abliterated" not in scores
+    assert "deepseek/deepseek-v4-1-flash-uncensored" not in scores
+
+
+def test_picker_shortlist_uses_recent_ranked_or_fresh_popular_models(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = datetime(2026, 12, 13, tzinfo=UTC)
+    grades = {"new": 1, "old": 1, "used": 2, "high": 3, "best": 4, "future": 2}
+    dates = {"new": now.date() - timedelta(days=90), "old": now.date() - timedelta(days=91),
+             "future": now.date() + model_ranking.MAX_AGE + timedelta(days=1)}
+    monkeypatch.setattr(choose_catalog, "_picker_benchmarks", lambda: ({}, dates))
+    monkeypatch.setattr(choose_catalog, "_load_route_evidence", lambda: (
+        now, [{"model": "used", "ttft_samples": 123}, {"model": "other", "ttft_samples": 234}],
+    ))
+    assert choose_catalog._picker_highlights(grades, now) == ["used", "best", "high", "new"]
+    assert choose_catalog._picker_highlights(grades, now + model_ranking.MAX_AGE) == ["best", "high"]
+
+
 def test_task_time_requires_fresh_workload_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
     now = datetime(2026, 12, 11, tzinfo=UTC)
     route = {"model": "a/b", "provider": "host", "ttft_samples": 100, "ttft_ms": 100}
