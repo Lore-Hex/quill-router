@@ -869,3 +869,41 @@ def test_a_memory_handoff_on_the_internal_surface_commits_the_settles_refill(env
     assert writer.write_once()
     [row] = env[1].settle_outbox.values()
     assert row['auto_refill_workspace_id'] == 'ws-v1' and row['auto_refill_status'] == 'pending'
+
+
+@pytest.mark.parametrize('elapsed', ['runner', 'injected'])
+def test_sync_replay_budget_is_spent_only_by_injected_time(env, ram, monkeypatch, elapsed):
+    """Runner load cannot spend assert_settled_once's 2 s sync replay budget;
+    injected time still hits run_in_transaction_with_retry's DeadlineExceeded
+    and answers 503."""
+    from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
+
+    body, writer, _ = ram
+    winner = different_valid_payload(env, body)
+    assert call(env, body).status_code == 202
+    assert call(env, winner, synchronous=True).status_code == 200
+    assert writer.write_once() and not writer.index
+
+    observed: list[float | None] = []
+    clock = [100.0]
+    original_mark = SpannerSettleOutbox.mark
+
+    def mark_with_observation(self, *args, **kwargs):
+        observed.append(storage_gcp_io.shared_rpc_budget_remaining())
+        if elapsed == 'injected':
+            clock[0] += 2.001
+        return original_mark(self, *args, **kwargs)
+
+    monkeypatch.setattr(SpannerSettleOutbox, 'mark', mark_with_observation)
+    if elapsed == 'injected':
+        monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
+        with pytest.raises(HTTPException) as exc:
+            call(env, winner, synchronous=True)
+        assert exc.value.status_code == 503
+        assert isinstance(exc.value.__cause__, DeadlineExceeded)
+        assert 'TrustedRouter shared RPC deadline exceeded' in str(exc.value.__cause__)
+        assert observed == [2.0]
+    else:
+        assert call(env, winner, synchronous=True).status_code == 200
+        assert observed == [2.0]
+        assert_settled_once(env, winner)

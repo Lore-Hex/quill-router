@@ -4,6 +4,7 @@ import copy
 import dataclasses
 import json
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -11,7 +12,7 @@ from typing import Any
 import pytest
 from fastapi import HTTPException
 
-from tests.drain_pass_clock import injected_pass_time
+from tests.drain_pass_clock import PassClock, injected_pass_time, is_real_monotonic
 from tests.fakes.spanner import _FakeTransaction, make_fake_store
 from tests.test_async_settle_ticket import runtime, settings
 from tests.test_billing_snapshot import CASES
@@ -117,9 +118,48 @@ def prepare(env, case=None, kind='settle', authorize=None):
     return body, auth, key
 
 
+@contextmanager
+def _injected_handler_time():
+    """Spend call()'s handler and RPC budgets only on injected time, never runner load.
+
+    conftest pins these modules for files in _SETTLE_HANDLER_BUDGET_FILES;
+    guarding call() here covers callers imported from outside that list too.
+    A module whose time attribute was already replaced keeps its clock, and a
+    test that patches time.monotonic still drives every check through PassClock.
+    """
+    from trusted_router import async_settle_timing as timing
+    from trusted_router import storage_gcp_async_settle, storage_gcp_io
+
+    modules = (handler, storage_gcp_async_settle, storage_gcp_io)
+    unpinned = [module for module in modules if module.time is time]
+    if not unpinned:
+        yield
+        return
+    clock = PassClock()
+    if storage_gcp_io.time is not time:
+        clock.instant = storage_gcp_io.time.monotonic()
+    elif is_real_monotonic(time.monotonic):
+        clock.instant = time.monotonic()
+    original_timing_monotonic = timing.monotonic
+    pin_timing = handler in unpinned and is_real_monotonic(original_timing_monotonic)
+    for module in unpinned:
+        module.time = clock
+    if pin_timing:
+        timing.monotonic = clock.monotonic
+    try:
+        yield clock
+    finally:
+        if pin_timing and timing.monotonic is clock.monotonic:
+            timing.monotonic = original_timing_monotonic
+        for module in unpinned:
+            if module.time is clock:
+                module.time = time
+
+
 def call(env, body, **kwargs):
-    return handler.handle(json.dumps(body).encode(), kind=body['terminal']['terminal_kind'],
-                          runtime=env[2], settings=env[3], started=handler.time.monotonic(), **kwargs)
+    with _injected_handler_time():
+        return handler.handle(json.dumps(body).encode(), kind=body['terminal']['terminal_kind'],
+                              runtime=env[2], settings=env[3], started=handler.time.monotonic(), **kwargs)
 
 
 def row_for(env, body):
@@ -1731,3 +1771,43 @@ def test_a_synchronous_settle_notes_its_refill_before_its_row_is_resolved(env, m
         call(env, body, synchronous=True)
     assert env[1].reservations[auth.credit_reservation_id]['actual_micro'] == 2
     assert noted == [('ws-v1', auth.id)]
+
+
+@pytest.mark.parametrize('elapsed', ['runner', 'injected'])
+def test_call_helper_budget_is_spent_only_by_injected_time(env, monkeypatch, elapsed):
+    """call() pins unpinned settle-handler clocks so callers outside
+    conftest._SETTLE_HANDLER_BUDGET_FILES cannot lose the 2 s budget to runner
+    load, while tests that patch time.monotonic still enforce the deadline."""
+    from google.api_core.exceptions import DeadlineExceeded
+
+    from trusted_router import storage_gcp_async_settle, storage_gcp_io
+    from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
+
+    for module in (handler, storage_gcp_async_settle, storage_gcp_io):
+        monkeypatch.setattr(module, 'time', time)
+
+    body, _, _ = prepare(env)
+    assert call(env, body, synchronous=True).status_code == 200
+
+    observed: list[float | None] = []
+    clock = [100.0]
+    original_mark = SpannerSettleOutbox.mark
+
+    def mark_with_observation(self, *args, **kwargs):
+        observed.append(storage_gcp_io.shared_rpc_budget_remaining())
+        if elapsed == 'injected':
+            clock[0] += 2.001
+        return original_mark(self, *args, **kwargs)
+
+    monkeypatch.setattr(SpannerSettleOutbox, 'mark', mark_with_observation)
+    if elapsed == 'injected':
+        monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
+        with pytest.raises(HTTPException) as exc:
+            call(env, body, synchronous=True)
+        assert exc.value.status_code == 503
+        assert isinstance(exc.value.__cause__, DeadlineExceeded)
+        assert 'TrustedRouter shared RPC deadline exceeded' in str(exc.value.__cause__)
+    else:
+        assert call(env, body, synchronous=True).status_code == 200
+    assert observed == [2.0]
+    assert handler.time is time and storage_gcp_io.time is time
