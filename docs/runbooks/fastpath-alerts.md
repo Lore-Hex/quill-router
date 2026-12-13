@@ -16,6 +16,17 @@ policy opens an incident at `WARNING` and notifies no one:
 - **TR Fast path: subscription lag**, when the stager's subscription's or
   an archive's oldest unacked message stays over ten minutes old for five
   minutes: a reader gone or slow.
+- **TR Fast path: record subscription lag, one hour**, when the stager's or
+  the records archive's oldest unacked message stays over an hour old for
+  five minutes (`ERROR`): fifty minutes past the ten-minute alert, on the
+  two subscriptions that hold a settled request's full record until it is
+  safe. See
+  [Record subscription lag at one hour](#record-subscription-lag-at-one-hour).
+- **TR Fast path: record subscription lag, seven days**, when the stager's or
+  the records archive's oldest unacked message stays over seven days old for
+  five minutes (`CRITICAL`): 24 days are left before the subscription drops
+  the message. See
+  [Record subscription lag at seven days](#record-subscription-lag-at-seven-days).
 - **TR Fast path: auditor lag**, when the auditor's subscription's oldest
   unacked message stays over two minutes old for a minute: a member stuck
   on its leases' ordered records while the others go on, or every member
@@ -264,11 +275,14 @@ gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" 
 
 The incident's resource names the subscription:
 
-- `stager`: full records are not being staged, so pending work waits.
+- `stager`: full records are not being staged, so pending work waits. Its
+  subscription keeps unacknowledged messages 31 days.
 - `settle-log-archive`, `records-archive`: the archives are not being
-  written. Nothing is lost while a message is in its subscription, which
-  keeps it seven days. A lease stopped at a gap needs the archive, so fix
-  this first.
+  written. Nothing is lost while a message is in its subscription:
+  `settle-log-archive` (and `auditor`, on the settle log) keeps
+  unacknowledged messages seven days, while `records-archive` (and `stager`,
+  on the record topic) keeps them 31 days. A lease stopped at a gap needs
+  the settle log's archive, so fix `settle-log-archive` first.
 
   These are Cloud Storage subscriptions: Pub/Sub's own writer, not ours,
   writes a file every `max_duration` (60 s) and acknowledges the messages
@@ -290,6 +304,83 @@ The incident's resource names the subscription:
   `ACTIVE`, whether or not new files are landing, check the Pub/Sub Cloud
   Storage troubleshooting steps (the bucket's write errors and the
   project's Pub/Sub and Cloud Storage quotas) before anything else.
+
+### Record subscription lag at one hour
+
+**TR Fast path: record subscription lag, one hour** (`ERROR`) watches only
+`stager` and `records-archive` (`docs/design/fast-admission-terminals.md`
+section 4.3). The ten-minute alert (**TR Fast path: subscription lag**)
+fired fifty minutes before this one, so the backlog is not a brief burst.
+
+Both subscriptions read the `records` topic, which carries a confirmed
+settle's full record: its generation record and key usage are written only
+from that full record (stage A of `docs/design/fast-admission-terminals.md`;
+the auditor's record writes in step 8 are not built yet, and today the
+stager stages records for pending packs while the archive copies the topic
+to Cloud Storage). Nothing is lost yet: the `records` topic, `stager` and
+`records-archive` each keep unacknowledged messages for 31 days
+(`infra/fastpath.tf`).
+
+Check the subscription the incident names first:
+
+- `stager`: check whether any fast path node's stager is running and
+  acknowledging. On each node (`tr-fastpath-17`, `tr-fastpath-18`), check
+  that `fastpath` is active (`systemctl status fastpath`) and read the
+  auditor's lines (`sudo journalctl -u fastpath --since '-2h' --no-pager | grep -E 'auditor:|stager|stopped after'`,
+  see [The auditor's own lines](#the-auditors-own-lines)). Failed staging
+  reads or writes log `auditor: spanner find lease of lease ID failed: CLASS`
+  or `auditor: spanner stage records failed: CLASS` and nack the message; a
+  stalled Spanner call trips the commit watchdog and restarts the unit.
+  Check `pubsub.googleapis.com/subscription/ack_message_count` and
+  `oldest_unacked_message_age` for `stager` in Cloud Monitoring to tell
+  whether no node is acknowledging or the stager is draining slowly; take a
+  goroutine dump before restarting a hung node (look for
+  `auditor.(*Stager).Handle` in
+  [A goroutine dump of a hung node](#a-goroutine-dump-of-a-hung-node)).
+- `records-archive`: run the Cloud Storage subscription checks in
+  [Subscription lag](#subscription-lag) above with `records` in place of
+  `settle-log`: check that `cloudStorageConfig.state` is `ACTIVE`
+  (`gcloud pubsub subscriptions describe records-archive --project=quill-cloud-proxy --format='value(cloudStorageConfig.state)'`),
+  that new Avro files are landing under
+  `gs://tr-fastpath-archive-records-quill-cloud-proxy/records/`, and if the
+  state is `ACTIVE` while the age keeps climbing, check the bucket's write
+  errors and the project's Pub/Sub and Cloud Storage quotas.
+
+### Record subscription lag at seven days
+
+**TR Fast path: record subscription lag, seven days** (`CRITICAL`) is the
+louder page on `stager` and `records-archive`: an unacknowledged message
+has waited more than seven days, leaving 24 days before Pub/Sub drops it
+at 31 days (`docs/design/fast-admission-terminals.md` section 4.3). The
+settle log's subscriptions (`auditor` and `settle-log-archive`) are not in
+this policy or the one-hour policy; they stay on seven-day retention and
+are covered by **TR Fast path: auditor lag**, **TR Fast path: auditor
+acknowledges nothing** and **TR Fast path: subscription lag**.
+
+Wake the on-call operator (this policy notifies the
+`TrustedRouter Spanner on-call` channel at `CRITICAL`) and escalate to the
+fast path and billing infrastructure owner right away rather than waiting
+for business hours. If `records-archive` is stuck with state `ACTIVE` and
+quotas clear, open a support case for Pub/Sub's Cloud Storage writer as
+well.
+
+What is at stake at 31 days: a confirmed settle's generation record and key
+usage are lost only if both `stager` and `records-archive` stay behind 31
+days (so `stager` drops the message and `records-archive` never wrote it to
+Cloud Storage). The charge itself is not lost: it stays in the lease's
+books, and the daily check comparing the lease's books with the rows
+(`docs/design/fast-admission-terminals.md` section 9, not built yet) finds
+a charge with no record.
+
+If `stager` drops a message after 31 days, the archive bucket's Avro files
+(`gs://tr-fastpath-archive-records-quill-cloud-proxy/records/`, kept with
+`prevent_destroy = true`, named by the minute written) are the way back,
+provided `records-archive` wrote the record before its own 31-day
+retention expired. The automated repair worker and its archive search
+described in `docs/design/fast-admission-terminals.md` section 4.3 (and the
+nodes' read access to the record archive bucket) are part of step 8 and are
+not built yet: until step 8 ships, any recovery from the archive bucket is
+an operator task reading those files directly.
 
 ## Auditor lag, and the auditor acknowledging nothing
 
@@ -462,8 +553,9 @@ closes on its own half an hour later. Every kind's policy is the same but
 for its kind (`fastpath_alert_kinds` in the Terraform).
 
 The lag policies fire once a subscription's oldest message has stayed
-past their threshold (ten minutes for the stager and the archives, two for
-the auditor), which production does not stage on purpose. Their filters
+past their threshold (ten minutes for the stager and the archives, one hour
+and seven days for the stager and the records archive, two minutes for the
+auditor), which production does not stage on purpose. Their filters
 read the same metric, and are checked instead against the series it
 has, one per subscription, from an operator's machine:
 

@@ -5,9 +5,11 @@ runbook)."""
 from __future__ import annotations
 
 import re
+from datetime import timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+FASTPATH = ROOT / "infra" / "fastpath.tf"
 POLICIES = ROOT / "infra" / "fastpath_alerts.tf"
 
 
@@ -15,13 +17,70 @@ def _read(*parts: str) -> str:
     return ROOT.joinpath(*parts).read_text(encoding="utf-8")
 
 
-def _policy(name: str) -> str:
-    """One policy's resource block, through the next top-level block."""
-    tf = POLICIES.read_text(encoding="utf-8")
-    start = tf.index(f'resource "google_monitoring_alert_policy" "{name}" {{')
+def _resource(tf: str, kind: str, name: str) -> str:
+    """One resource's block, through the next top-level closing brace."""
+    start = tf.index(f'resource "{kind}" "{name}" {{')
     end = tf.find("\n}\n", start)
     assert end > start
     return tf[start:end]
+
+
+def _policy(name: str) -> str:
+    """One policy's resource block, through the next top-level block."""
+    return _resource(POLICIES.read_text(encoding="utf-8"), "google_monitoring_alert_policy", name)
+
+
+def _retention_seconds(block: str) -> int:
+    (seconds,) = re.findall(r'^\s+message_retention_duration\s+=\s+"(\d+)s"$', block, re.M)
+    return int(seconds)
+
+
+def _archive_retentions(fastpath: str) -> dict[str, tuple[str, int]]:
+    """Each entry of google_pubsub_subscription.fastpath_archive's for_each:
+    key -> (topic expression, retention seconds)."""
+    assert len(re.findall(r'^resource "google_pubsub_subscription" "fastpath_archive" \{', fastpath, re.M)) == 1
+    archive = _resource(fastpath, "google_pubsub_subscription", "fastpath_archive")
+    assert re.search(r"^\s+topic\s+=\s+each\.value\.topic$", archive, re.M)
+    assert re.search(r"^\s+message_retention_duration\s+=\s+each\.value\.retention$", archive, re.M)
+    match = re.search(r"^\s+for_each\s+=\s+\{(.*?)\n  \}\n", archive, re.S | re.M)
+    assert match
+    entries = re.findall(
+        r'^\s+"([^"]+)"\s+=\s+\{\s*topic\s+=\s+([^,]+),\s*retention\s+=\s+"(\d+)s"\s*\}$',
+        match.group(1),
+        re.M,
+    )
+    non_comment_lines = [
+        line for line in match.group(1).splitlines() if line.strip() and not line.strip().startswith("#")
+    ]
+    assert len(entries) == len(non_comment_lines)
+    return {key: (topic.strip(), int(seconds)) for key, topic, seconds in entries}
+
+
+def _threshold(policy: str) -> int:
+    (value,) = re.findall(r"^\s+threshold_value\s+=\s+(\d+)$", policy, re.M)
+    return int(value)
+
+
+def _policy_display_name(policy: str) -> str:
+    (value,) = re.findall(r'^  display_name\s+=\s+"([^"]+)"$', policy, re.M)
+    return value
+
+
+def _policy_documentation(policy: str) -> str:
+    block = re.search(r"documentation \{\n(.*?)\n  \}", policy, re.S)
+    assert block
+    (content,) = re.findall(r'^\s+content\s+=\s+"((?:[^"\\]|\\.)*)"$', block.group(1), re.M)
+    return re.sub(r"\\(.)", r"\1", content)
+
+
+def _local_list(tf: str, name: str) -> list[str]:
+    match = re.search(rf"^\s+{name}\s+=\s+\[\n(.*?)\n  \]", tf, re.S | re.M)
+    assert match
+    return [
+        line.strip().rstrip(",")
+        for line in match.group(1).splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
 
 
 def test_the_alert_policy_matches_the_lines_the_nodes_write() -> None:
@@ -127,7 +186,7 @@ def test_every_alert_kind_has_a_policy_and_a_runbook_entry() -> None:
     unavailable = re.search(r"^\| `edge_decide_unavailable` \| .*$", runbook, re.M)
     assert unavailable and "notifies no one (`fastpath_alert_kinds_unnotified`" in unavailable.group(0)
     # The policies point at the runbook, and the service's comment names it.
-    assert POLICIES.read_text(encoding="utf-8").count("docs/runbooks/fastpath-alerts.md") == 6
+    assert POLICIES.read_text(encoding="utf-8").count("docs/runbooks/fastpath-alerts.md") == 8
     assert "docs/runbooks/fastpath-alerts.md" in _read("fastpath", "internal", "service", "service.go")
 
 
@@ -190,14 +249,14 @@ def test_the_channels_are_read_not_managed() -> None:
     for script in ("gateway_reliability.sh", "clickhouse_reliability.sh"):
         assert 'ALERT_CHANNEL_DISPLAY_NAME:-TrustedRouter Spanner on-call}' in _read("scripts", "deploy", script)
     assert 'display_name = "TrustedRouter Spanner on-call"' in tf
-    # The on-call channel alone is the list every policy notifies: four
+    # The on-call channel alone is the list every policy notifies: six
     # policies always, the per-kind one but for its unnotified kinds.
     assert (
         "fastpath_alert_channels = [\n"
         "    data.google_monitoring_notification_channel.fastpath_oncall.name,\n"
         "  ]"
     ) in tf
-    assert tf.count("notification_channels = local.fastpath_alert_channels") == 4
+    assert tf.count("notification_channels = local.fastpath_alert_channels") == 6
     assert (
         tf.count(
             "notification_channels = contains(local.fastpath_alert_kinds_unnotified, each.key)"
@@ -252,3 +311,149 @@ def test_the_auditor_has_its_own_tighter_policies() -> None:
     assert "fastpath_auditor" not in _policy("fastpath_subscription_lag")
     runbook = _read("docs", "runbooks", "fastpath-alerts.md")
     assert "TR Fast path: auditor lag" in runbook and "TR Fast path: auditor acknowledges nothing" in runbook
+
+
+def test_record_resources_keep_31_days_and_settle_log_stays_at_seven_days() -> None:
+    """docs/design/fast-admission-terminals.md section 4.3, step 6: the record
+    topic, the stager's subscription and the records archive's subscription
+    keep 31 days (2,678,400 s), while the settle log's three stay at seven
+    days (604,800 s) with fastpath_archive kept as one for_each resource."""
+    fastpath = FASTPATH.read_text(encoding="utf-8")
+    assert sorted(re.findall(r'^resource "google_pubsub_topic" "(\w+)"', fastpath, re.M)) == [
+        "fastpath_records",
+        "fastpath_settle_log",
+    ]
+    assert sorted(re.findall(r'^resource "google_pubsub_subscription" "(\w+)"', fastpath, re.M)) == [
+        "fastpath_archive",
+        "fastpath_auditor",
+        "fastpath_stager",
+    ]
+    assert _retention_seconds(_resource(fastpath, "google_pubsub_topic", "fastpath_records")) == 2_678_400
+    assert _retention_seconds(_resource(fastpath, "google_pubsub_subscription", "fastpath_stager")) == 2_678_400
+    assert _retention_seconds(_resource(fastpath, "google_pubsub_topic", "fastpath_settle_log")) == 604_800
+    assert _retention_seconds(_resource(fastpath, "google_pubsub_subscription", "fastpath_auditor")) == 604_800
+    archives = _archive_retentions(fastpath)
+    assert archives == {
+        "settle-log": ("google_pubsub_topic.fastpath_settle_log.id", 604_800),
+        "records": ("google_pubsub_topic.fastpath_records.id", 2_678_400),
+    }
+    runbook = _read("docs", "runbooks", "fastpath-alerts.md")
+    sub_lag_intro = runbook[
+        runbook.index("## Subscription lag\n") : runbook.index("### Record subscription lag at one hour\n")
+    ]
+    assert "which\n  keeps it seven days" not in sub_lag_intro
+    assert "`settle-log-archive`" in sub_lag_intro and "seven days" in sub_lag_intro
+    assert "`records-archive`" in sub_lag_intro and "31 days" in sub_lag_intro
+
+
+def test_the_record_lag_policies_watch_the_stager_and_records_archive() -> None:
+    """The one-hour (ERROR) and seven-day (CRITICAL) policies watch only
+    stager and records-archive, using oldest_unacked_message_age and the
+    shared on-call channel."""
+    tf = POLICIES.read_text(encoding="utf-8")
+    record_subs = _local_list(tf, "fastpath_record_lag_subscriptions")
+    assert record_subs == [
+        "google_pubsub_subscription.fastpath_stager.name",
+        'google_pubsub_subscription.fastpath_archive["records"].name',
+    ]
+    assert not re.search(r'fastpath_archive\["[^"]+"\]\.id\b', tf)
+    expected_filter = (
+        '"resource.labels.subscription_id = one_of(${join(", ", '
+        '[for name in local.fastpath_record_lag_subscriptions : "\\"${name}\\""])})"'
+    )
+    for name, expected_threshold, expected_severity, expected_auto_close in (
+        ("fastpath_record_lag_one_hour", 3600, "ERROR", 86400),
+        ("fastpath_record_lag_seven_days", 604800, "CRITICAL", 604800),
+    ):
+        policy = _policy(name)
+        assert policy.count("conditions {") == 1
+        assert policy.count("condition_threshold {") == 1
+        assert "condition_absent" not in policy
+        assert "condition_prometheus_query_language" not in policy
+        assert '"resource.type = \\"pubsub_subscription\\""' in policy
+        assert '"metric.type = \\"pubsub.googleapis.com/subscription/oldest_unacked_message_age\\""' in policy
+        assert expected_filter in policy
+        assert "fastpath_lag_subscriptions" not in policy
+        assert "fastpath_auditor" not in policy
+        assert "settle-log" not in policy
+        assert re.search(r'^\s+comparison\s+= "COMPARISON_GT"$', policy, re.M)
+        assert _threshold(policy) == expected_threshold
+        assert re.search(rf'^  severity\s+= "{expected_severity}"$', policy, re.M)
+        assert re.search(r'^\s+alignment_period\s+= "60s"$', policy, re.M)
+        assert re.search(r'^\s+per_series_aligner\s+= "ALIGN_MAX"$', policy, re.M)
+        assert re.search(r"trigger \{\n\s+count = 1\n\s+\}", policy)
+        (duration,) = re.findall(r'^\s+duration\s+= "(\d+)s"$', policy, re.M)
+        assert 60 <= int(duration) == 300 < 86400
+        (auto_close,) = re.findall(r'^\s+auto_close\s+= "(\d+)s"$', policy, re.M)
+        assert int(auto_close) == expected_auto_close
+        assert "notification_channels = local.fastpath_alert_channels" in policy
+
+
+def test_the_record_lag_policies_match_the_runbook_headings_and_list() -> None:
+    """Each new policy's documentation names its own heading in the runbook,
+    and the runbook's alert list at the top names both policies' display
+    names."""
+    runbook = _read("docs", "runbooks", "fastpath-alerts.md")
+    top_list = runbook[: runbook.index("\n## First, for any alert\n")]
+    headings = set(re.findall(r"^#{2,3} (.+)$", runbook, re.M))
+    named_headings: list[str] = []
+    for name in ("fastpath_record_lag_one_hour", "fastpath_record_lag_seven_days"):
+        policy = _policy(name)
+        display_name = _policy_display_name(policy)
+        doc = _policy_documentation(policy)
+        assert "docs/runbooks/fastpath-alerts.md" in doc
+        (heading,) = re.findall(r'docs/runbooks/fastpath-alerts\.md,\s*"([^"]+)"', doc)
+        assert heading in headings, (name, heading)
+        named_headings.append(heading)
+        assert f"- **{display_name}**," in top_list
+    assert len(set(named_headings)) == 2
+
+
+def test_the_ten_minute_lag_policy_keeps_its_three_subscriptions_and_threshold() -> None:
+    """The ten-minute policy is unchanged: stager and both archives at 600 s."""
+    fastpath = FASTPATH.read_text(encoding="utf-8")
+    tf = POLICIES.read_text(encoding="utf-8")
+    lag_subs = re.search(r"fastpath_lag_subscriptions = concat\(\n(.*?)\n  \)", tf, re.S)
+    assert lag_subs
+    lag_parts = [
+        line.strip().rstrip(",")
+        for line in lag_subs.group(1).splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert lag_parts == [
+        "[",
+        "google_pubsub_subscription.fastpath_stager.name",
+        "]",
+        "[for subscription in google_pubsub_subscription.fastpath_archive : subscription.name]",
+    ]
+    # Three subscriptions in all: stager plus the two archive keys.
+    assert sorted(_archive_retentions(fastpath)) == ["records", "settle-log"]
+    lag = _policy("fastpath_subscription_lag")
+    assert (
+        '"resource.labels.subscription_id = one_of(${join(", ", '
+        '[for name in local.fastpath_lag_subscriptions : "\\"${name}\\""])})"'
+    ) in lag
+    assert _threshold(lag) == 600
+    assert re.search(r'^  severity\s+= "ERROR"$', lag, re.M)
+    assert re.search(r'^\s+duration\s+= "300s"$', lag, re.M)
+    assert re.search(r'^\s+auto_close\s+= "1800s"$', lag, re.M)
+    assert "notification_channels = local.fastpath_alert_channels" in lag
+
+
+def test_the_record_topics_31_days_and_its_two_pages_match_the_calendar() -> None:
+    """docs/design/fast-admission-terminals.md section 8.1 ("The calendar"):
+    "the record topic's 31 days and its two pages (section 4.3), by their
+    deployed values", computed from days and hours rather than copied as
+    seconds."""
+    plan = _read("docs", "design", "fast-admission-terminals.md")
+    assert "the record topic's 31 days and its two pages (§4.3), by their deployed" in plan
+    thirty_one_days = int(timedelta(days=31).total_seconds())
+    one_hour = int(timedelta(hours=1).total_seconds())
+    seven_days = int(timedelta(days=7).total_seconds())
+
+    fastpath = FASTPATH.read_text(encoding="utf-8")
+    assert _retention_seconds(_resource(fastpath, "google_pubsub_topic", "fastpath_records")) == thirty_one_days
+    assert _retention_seconds(_resource(fastpath, "google_pubsub_subscription", "fastpath_stager")) == thirty_one_days
+    assert _archive_retentions(fastpath)["records"][1] == thirty_one_days
+    assert _threshold(_policy("fastpath_record_lag_one_hour")) == one_hour
+    assert _threshold(_policy("fastpath_record_lag_seven_days")) == seven_days
