@@ -41,8 +41,9 @@ to `POST /internal/synthetic/benchmark` — deliberately separate from the
 request, including startup. The isolated US job runs two concurrent text probes
 every five minutes. Each asks for a nine-topic volunteer handbook targeting
 roughly 1,000 tokens. Topic prompts avoid the extra planning and truncation
-seen with a word count. Request at most 2,000 tokens. Accept reported output
-between 768 and 2,000 tokens inclusive, excluding reasoning-only usage.
+seen with a word count. Request at most 2,000 tokens. Use the actual reported
+output even if a provider exceeds the request limit. Require at least 768
+tokens and exclude reasoning-only usage.
 At 800 routes a sweep takes 33 h 20 min.
 With a stable catalog each selected pair gets one turn, never a traffic bonus.
 Keep provider and comparison anchors, then exact routes in the reviewed seven-day

@@ -340,8 +340,8 @@ async def test_throughput_probe_measures_effective_end_to_end_speed(
         (1000, 120, True),
         (2000, 0, True),
         (2000, 2000, False),
-        (2001, 0, False),
-        (2005, 0, False),
+        (2001, 0, True),
+        (2005, 0, True),
     ],
 )
 @pytest.mark.asyncio
@@ -358,7 +358,7 @@ async def test_long_task_uses_reported_output_not_requested_cap(
         assert body["metadata"]["trustedrouter_probe"] == "throughput"
         assert body["stream_options"] == {"include_usage": True}
         last = {
-            "choices": [{"finish_reason": "length" if reported_tokens == 2000 else "stop"}],
+            "choices": [{"finish_reason": "length" if reported_tokens >= 2000 else "stop"}],
             "usage": {
                 "prompt_tokens": 70,
                 "completion_tokens": reported_tokens,

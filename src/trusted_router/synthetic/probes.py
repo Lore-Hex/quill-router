@@ -2914,10 +2914,10 @@ async def provider_throughput_probe(
 
     usage = observation.usage
     first_token_ms = observation.first_token_milliseconds
-    # Some hosts report more than the requested cap or spend the entire
-    # allowance reasoning. Neither is a comparable completed writing sample.
+    # max_tokens is a request limit. Use actual reported output even if
+    # the host overshoots, but don't score a reasoning-only response.
     if (
-        not minimum_output_tokens <= usage.output_tokens <= max_tokens
+        usage.output_tokens < minimum_output_tokens
         or usage.reasoning_tokens >= usage.output_tokens
         or first_token_ms is None
         or observation.elapsed_milliseconds <= 0
