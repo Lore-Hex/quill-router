@@ -417,7 +417,44 @@ locals {
   # Off switch: pin 94b6c4c62 again, one node at a time. It reads every
   # policy member the control plane publishes today, so no switch moves
   # first; going further back follows 94b6c4c62's notes above.
-  fastpath_release        = "ffb606338767788f81826e5d4922da951b4aaca5"
+  # 835a33c5e: main after #3431. Its fastpath/ changes since ffb606338:
+  #   - #3431: the settle log banks a hundred hedges, not ten. The long-run
+  #     share is the same: a first call still earns a tenth of one. On
+  #     2026-12-11 one owner's settle log records waited seconds for their
+  #     acknowledgement, over hours; the minute totals fit the bank of ten
+  #     being spent early in a stall, so later held batches got no second
+  #     copy, and the heartbeats waiting on them were answered "retry". The
+  #     bank's hundred carry at most 6.25 MiB beyond the first calls, and a
+  #     node starts with it full. The owner's minute line also says how many
+  #     hedges were withheld for their size (hedges_withheld_size). Live
+  #     once a node runs it.
+  #   - #3331: a refund the edge writes to the drain log carries its
+  #     authorization's boot, in the refund's money, as Python's refunds do
+  #     since #3331 (the load generator's settles and refunds carry it too).
+  #     And the auditor no longer holds a pack for a winner whose boot
+  #     nothing states: it writes the record without one, alerts, and marks
+  #     the pack done. On ffb606338 such a refund kept its pack's other
+  #     records unwritten and its lease unretired for good.
+  #   - #3401: the authorize request's speech_input_bytes is declared as
+  #     Python's schema declares it. A request that carries it passes to
+  #     Python as the other priced extras do, and the decide shadow does not
+  #     compare it. Audio routes already pass by their route type.
+  #   - #3283: fifteen more model names the alias table accepts, as
+  #     Python's does.
+  #   - test vectors (the model publications and the price refreshes).
+  # No policy member, flag, startup attribute or wire format changes. The
+  # boot is one more member of a refund's money, which ffb606338's auditor
+  # ignores: while a node still runs ffb606338, its auditor holds a pack
+  # for an unbound refund as before, and this release's auditor finishes
+  # that pack on its own sweep. So the switches stay as they are (soft caps
+  # shadow, strict keys and key windows enforce, hosted decide on), and the
+  # nodes may run either release while one is replaced.
+  # Off switch: for the hedges alone, fastpath_settle_hedge = "0"
+  # (docs/runbooks/fastpath-deploy.md, "The settle log's hedge"). For the
+  # release, pin ffb606338 again, one node at a time. It reads every policy
+  # member the control plane publishes today, so no switch moves first;
+  # going further back follows ffb606338's notes above.
+  fastpath_release        = "835a33c5e1e1c6d376dd4998970ef3428fb00fae"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -435,6 +472,10 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "835a33c5e1e1c6d376dd4998970ef3428fb00fae" = {
+      fastpath   = "7cee62e9ce32da7749a104043e46388c5d7904d8eeebbac2425e2c13f6dbee0b"
+      sha256sums = "cc247a465582d7a4f4511606e011a335997304212995b23292774aaf6326ef59"
+    }
     "ffb606338767788f81826e5d4922da951b4aaca5" = {
       fastpath   = "5d2d12b144b697058fbc0237d502dc8da2dd33259d9853934574eebc92aeac6d"
       sha256sums = "db1e49cf39fa0dd24866ef8f36407ae03b8aaf6126be9098b26c2c6cd8d18e0a"
