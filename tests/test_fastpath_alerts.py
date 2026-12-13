@@ -35,6 +35,25 @@ def _retention_seconds(block: str) -> int:
     return int(seconds)
 
 
+def _topic_expr(block: str) -> str:
+    (topic,) = re.findall(r"^\s+topic\s+=\s+(.+)$", block, re.M)
+    return re.split(r"\s*(?:#|//)", topic, maxsplit=1)[0].strip()
+
+
+def _policy_enabled_values(policy: str) -> list[str]:
+    """Every non-comment `enabled` assignment in a policy block, stripped of
+    any trailing comment."""
+    values: list[str] = []
+    for line in policy.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", "//")):
+            continue
+        match = re.match(r"^enabled\s*=\s*(.+)$", stripped)
+        if match:
+            values.append(re.split(r"\s*(?:#|//)", match.group(1), maxsplit=1)[0].strip())
+    return values
+
+
 def _archive_retentions(fastpath: str) -> dict[str, tuple[str, int]]:
     """Each entry of google_pubsub_subscription.fastpath_archive's for_each:
     key -> (topic expression, retention seconds)."""
@@ -329,9 +348,14 @@ def test_record_resources_keep_31_days_and_settle_log_stays_at_seven_days() -> N
         "fastpath_stager",
     ]
     assert _retention_seconds(_resource(fastpath, "google_pubsub_topic", "fastpath_records")) == 2_678_400
-    assert _retention_seconds(_resource(fastpath, "google_pubsub_subscription", "fastpath_stager")) == 2_678_400
+    stager = _resource(fastpath, "google_pubsub_subscription", "fastpath_stager")
+    assert _retention_seconds(stager) == 2_678_400
+    assert _topic_expr(stager) == "google_pubsub_topic.fastpath_records.id"
+    assert "fastpath_settle_log" not in stager
     assert _retention_seconds(_resource(fastpath, "google_pubsub_topic", "fastpath_settle_log")) == 604_800
-    assert _retention_seconds(_resource(fastpath, "google_pubsub_subscription", "fastpath_auditor")) == 604_800
+    auditor = _resource(fastpath, "google_pubsub_subscription", "fastpath_auditor")
+    assert _retention_seconds(auditor) == 604_800
+    assert _topic_expr(auditor) == "google_pubsub_topic.fastpath_settle_log.id"
     archives = _archive_retentions(fastpath)
     assert archives == {
         "settle-log": ("google_pubsub_topic.fastpath_settle_log.id", 604_800),
@@ -366,6 +390,9 @@ def test_the_record_lag_policies_watch_the_stager_and_records_archive() -> None:
         ("fastpath_record_lag_seven_days", 604800, "CRITICAL", 604800),
     ):
         policy = _policy(name)
+        enabled_values = _policy_enabled_values(policy)
+        assert len(enabled_values) <= 1, (name, enabled_values)
+        assert all(value == "true" for value in enabled_values), (name, enabled_values)
         assert policy.count("conditions {") == 1
         assert policy.count("condition_threshold {") == 1
         assert "condition_absent" not in policy
@@ -390,23 +417,28 @@ def test_the_record_lag_policies_watch_the_stager_and_records_archive() -> None:
 
 
 def test_the_record_lag_policies_match_the_runbook_headings_and_list() -> None:
-    """Each new policy's documentation names its own heading in the runbook,
-    and the runbook's alert list at the top names both policies' display
-    names."""
+    """Each new policy's documentation names its own heading in the runbook
+    and not the other's, and the runbook's alert list at the top names both
+    policies' display names."""
     runbook = _read("docs", "runbooks", "fastpath-alerts.md")
     top_list = runbook[: runbook.index("\n## First, for any alert\n")]
     headings = set(re.findall(r"^#{2,3} (.+)$", runbook, re.M))
-    named_headings: list[str] = []
-    for name in ("fastpath_record_lag_one_hour", "fastpath_record_lag_seven_days"):
+    expected_headings = {
+        "fastpath_record_lag_one_hour": "Record subscription lag at one hour",
+        "fastpath_record_lag_seven_days": "Record subscription lag at seven days",
+    }
+    for name, expected_heading in expected_headings.items():
         policy = _policy(name)
         display_name = _policy_display_name(policy)
         doc = _policy_documentation(policy)
         assert "docs/runbooks/fastpath-alerts.md" in doc
         (heading,) = re.findall(r'docs/runbooks/fastpath-alerts\.md,\s*"([^"]+)"', doc)
-        assert heading in headings, (name, heading)
-        named_headings.append(heading)
+        assert heading == expected_heading, (name, heading)
+        assert expected_heading in headings, (name, expected_heading)
+        for other_name, other_heading in expected_headings.items():
+            if other_name != name:
+                assert other_heading not in doc, (name, other_heading)
         assert f"- **{display_name}**," in top_list
-    assert len(set(named_headings)) == 2
 
 
 def test_the_ten_minute_lag_policy_keeps_its_three_subscriptions_and_threshold() -> None:

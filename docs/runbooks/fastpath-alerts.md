@@ -18,14 +18,17 @@ policy opens an incident at `WARNING` and notifies no one:
   minutes: a reader gone or slow.
 - **TR Fast path: record subscription lag, one hour**, when the stager's or
   the records archive's oldest unacked message stays over an hour old for
-  five minutes (`ERROR`): fifty minutes past the ten-minute alert, on the
-  two subscriptions that hold a settled request's full record until it is
-  safe. See
+  five minutes (`ERROR`): about fifty minutes past the ten-minute alert when
+  telemetry is continuous (a gap in the metric can delay the page), on the
+  two subscriptions that hold a settled request's published record until the
+  stager stages it or the archive writes it (and, once Stage A's marked
+  settles run, the full record the auditor writes generation records and key
+  usage from). See
   [Record subscription lag at one hour](#record-subscription-lag-at-one-hour).
 - **TR Fast path: record subscription lag, seven days**, when the stager's or
   the records archive's oldest unacked message stays over seven days old for
-  five minutes (`CRITICAL`): 24 days are left before the subscription drops
-  the message. See
+  five minutes (`CRITICAL`): at most 24 days remain before the subscription
+  drops the message (a gap in the metric can delay the page). See
   [Record subscription lag at seven days](#record-subscription-lag-at-seven-days).
 - **TR Fast path: auditor lag**, when the auditor's subscription's oldest
   unacked message stays over two minutes old for a minute: a member stuck
@@ -309,17 +312,46 @@ The incident's resource names the subscription:
 
 **TR Fast path: record subscription lag, one hour** (`ERROR`) watches only
 `stager` and `records-archive` (`docs/design/fast-admission-terminals.md`
-section 4.3). The ten-minute alert (**TR Fast path: subscription lag**)
-fired fifty minutes before this one, so the backlog is not a brief burst.
+section 4.3). With continuous telemetry, the ten-minute alert (**TR Fast
+path: subscription lag**) fired about fifty minutes before this one, so the
+backlog is usually not a brief burst. Both policies leave
+`evaluation_missing_data` unset (Cloud Monitoring's default): a gap in the
+metric can delay either page, a violation already underway can complete its
+five-minute duration during a gap (so a single violating sample followed by
+missing data can still trip the page), and an open incident stays open
+through a gap until a nonviolating sample arrives or `auto_close` expires
+(24 hours here). Check the subscription's current age before assuming how
+long the backlog has lasted.
 
-Both subscriptions read the `records` topic, which carries a confirmed
-settle's full record: its generation record and key usage are written only
-from that full record (stage A of `docs/design/fast-admission-terminals.md`;
-the auditor's record writes in step 8 are not built yet, and today the
-stager stages records for pending packs while the archive copies the topic
-to Cloud Storage). Nothing is lost yet: the `records` topic, `stager` and
-`records-archive` each keep unacknowledged messages for 31 days
-(`infra/fastpath.tf`).
+Both subscriptions read the `records` topic. What depends on them differs
+today from Stage A (`docs/design/fast-admission-terminals.md` section 4.3):
+
+- **Today:** the router itself writes the finalized authorization, generation
+  record, activity row, benchmark sample and key usage in
+  `typed_finalize_leased_result` (`src/trusted_router/storage_gcp.py`), and
+  the record published to `records` (`full_record` in
+  `src/trusted_router/services/fastpath_settle.py`) carries only `boot`,
+  `kind`, `authorization_id`, `workspace_id`, `generation_id`, `model`,
+  `charge` and `estimate`, not the full generation or key-usage payload.
+  `stager` stages each published record into `tr_lease_staged` for the
+  auditor's pending work, which publishes the winner's outcome record to
+  `records`, writes `tr_lease_record` rows carrying that staged body and
+  marks the pack done; `records-archive` copies the topic to Cloud Storage.
+  So today, `stager` lag holds up pending packs (`pending_work_overdue`),
+  `tr_lease_record` writes, outcome publishes and lease retirement, and
+  `records-archive` lag delays the archived Avro files, while production
+  generation records and key usage are still written by the router.
+- **Once Stage A's marked settles run (step 8, not built yet):** the router
+  stops writing those rows inline for marked settles and publishes the full
+  record carrying the finalized authorization, generation, activity,
+  benchmark and key usage to `records`. `stager` stages that full record into
+  `tr_lease_staged`, and the auditor writes those rows (including the
+  generation record and key usage) from it, with `records-archive` as the
+  fallback copy.
+
+While the oldest unacknowledged message is still under 31 days old, nothing
+is lost yet: the `records` topic, `stager` and `records-archive` each keep
+unacknowledged messages for 31 days (`infra/fastpath.tf`).
 
 Check the subscription the incident names first:
 
@@ -350,12 +382,21 @@ Check the subscription the incident names first:
 
 **TR Fast path: record subscription lag, seven days** (`CRITICAL`) is the
 louder page on `stager` and `records-archive`: an unacknowledged message
-has waited more than seven days, leaving 24 days before Pub/Sub drops it
-at 31 days (`docs/design/fast-admission-terminals.md` section 4.3). The
-settle log's subscriptions (`auditor` and `settle-log-archive`) are not in
-this policy or the one-hour policy; they stay on seven-day retention and
-are covered by **TR Fast path: auditor lag**, **TR Fast path: auditor
-acknowledges nothing** and **TR Fast path: subscription lag**.
+has waited more than seven days, so at most 24 days remain before Pub/Sub
+drops it at 31 days (`docs/design/fast-admission-terminals.md` section
+4.3). Because `evaluation_missing_data` is unset (Cloud Monitoring's
+default), a gap in the metric can delay the page so fewer than 24 days
+remain when it fires, a violation already underway can complete its
+five-minute duration during a gap (so a single violating sample followed by
+missing data can still trip the page), and an open incident stays open
+through a gap until a nonviolating sample arrives or `auto_close` expires
+(seven days here). Check the subscription's current
+`oldest_unacked_message_age` to see how much of the 31-day window actually
+remains. The settle log's subscriptions (`auditor` and
+`settle-log-archive`) are not in this policy or the one-hour policy; they
+stay on seven-day retention and are covered by **TR Fast path: auditor
+lag**, **TR Fast path: auditor acknowledges nothing** and **TR Fast path:
+subscription lag**.
 
 Wake the on-call operator (this policy notifies the
 `TrustedRouter Spanner on-call` channel at `CRITICAL`) and escalate to the
@@ -364,23 +405,41 @@ for business hours. If `records-archive` is stuck with state `ACTIVE` and
 quotas clear, open a support case for Pub/Sub's Cloud Storage writer as
 well.
 
-What is at stake at 31 days: a confirmed settle's generation record and key
-usage are lost only if both `stager` and `records-archive` stay behind 31
-days (so `stager` drops the message and `records-archive` never wrote it to
-Cloud Storage). The charge itself is not lost: it stays in the lease's
-books, and the daily check comparing the lease's books with the rows
-(`docs/design/fast-admission-terminals.md` section 9, not built yet) finds
-a charge with no record.
+What is at stake at 31 days:
+
+- **Today:** the router writes generation records and key usage itself in
+  `typed_finalize_leased_result` (`src/trusted_router/storage_gcp.py`), and
+  `full_record` (`src/trusted_router/services/fastpath_settle.py`) does not
+  carry the full generation or key-usage payload. Dropping a message from
+  `stager` does not lose production generation records or key usage, but a
+  settle winner whose record was never staged leaves its pending pack stuck
+  (no outcome record published, no `tr_lease_record` rows written and its
+  lease unable to retire). Dropping a message from `records-archive` loses
+  the archived Avro copy of that `records` topic message; if both drop it,
+  no archived copy remains to recover the staged record and finish that
+  stuck pack.
+- **Once Stage A's marked settles run (step 8, not built yet):** the router
+  stops writing those rows inline for marked settles, and the auditor writes
+  each confirmed marked settle's finalized authorization, generation record,
+  activity row, benchmark sample and key usage from the full record staged
+  by `stager`. A confirmed marked settle's generation record and key usage
+  are then lost if both `stager` and `records-archive` stay behind 31 days
+  (so `stager` drops the message and `records-archive` never wrote it to
+  Cloud Storage). The charge itself is not lost: it stays in the lease's
+  books, and the daily check comparing the lease's books with the rows
+  (`docs/design/fast-admission-terminals.md` section 9, not built yet) finds
+  a charge with no record.
 
 If `stager` drops a message after 31 days, the archive bucket's Avro files
-(`gs://tr-fastpath-archive-records-quill-cloud-proxy/records/`, kept with
-`prevent_destroy = true`, named by the minute written) are the way back,
-provided `records-archive` wrote the record before its own 31-day
-retention expired. The automated repair worker and its archive search
-described in `docs/design/fast-admission-terminals.md` section 4.3 (and the
-nodes' read access to the record archive bucket) are part of step 8 and are
-not built yet: until step 8 ships, any recovery from the archive bucket is
-an operator task reading those files directly.
+(`gs://tr-fastpath-archive-records-quill-cloud-proxy/records/`, named by
+the minute written; the bucket has no lifecycle expiration rule, and
+`prevent_destroy = true` protects the bucket itself from Terraform
+destruction) are the way back, provided `records-archive` wrote the record
+before its own 31-day retention expired. The automated repair worker and
+its archive search described in `docs/design/fast-admission-terminals.md`
+section 4.3 (and the nodes' read access to the record archive bucket) are
+part of step 8 and are not built yet: until step 8 ships, any recovery from
+the archive bucket is an operator task reading those files directly.
 
 ## Auditor lag, and the auditor acknowledging nothing
 
