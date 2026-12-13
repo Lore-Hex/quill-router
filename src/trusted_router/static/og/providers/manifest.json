@@ -154,10 +154,10 @@
   },
   "cloudflare-workers-ai": {
     "card_version": 2,
-    "model_count": 18,
+    "model_count": 20,
     "name": "Cloudflare Workers AI",
     "privacy": "Zero retention",
-    "route_count": 18,
+    "route_count": 20,
     "route_mode": "Prepaid",
     "slug": "cloudflare-workers-ai"
   },
@@ -244,10 +244,10 @@
   },
   "deepinfra": {
     "card_version": 2,
-    "model_count": 103,
+    "model_count": 101,
     "name": "DeepInfra",
     "privacy": "Policy documented",
-    "route_count": 194,
+    "route_count": 192,
     "route_mode": "Prepaid + BYOK",
     "slug": "deepinfra"
   },
@@ -307,10 +307,10 @@
   },
   "featherless": {
     "card_version": 2,
-    "model_count": 172,
+    "model_count": 177,
     "name": "Featherless AI",
     "privacy": "Zero retention",
-    "route_count": 172,
+    "route_count": 177,
     "route_mode": "Prepaid",
     "slug": "featherless"
   },
@@ -694,10 +694,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 12,
+    "model_count": 11,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 12,
+    "route_count": 11,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
