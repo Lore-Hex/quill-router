@@ -2658,6 +2658,47 @@ func TestWindowRaceAlertsOnlyWhenTheHourChanges(t *testing.T) {
 		}
 	})
 
+	t.Run("rate_newly_holds_while_repeats_already_alerting", func(t *testing.T) {
+		sh, a, _ := raceShadow(t, nil, time.Now)
+		for range 10_000 {
+			sh.races.count(read, t0)
+		}
+		if got := closePeriod(sh, a, t0); len(got) != 0 {
+			t.Fatalf("t0 ordinary reads: %q", got)
+		}
+		at5 := t0.Add(5 * time.Minute)
+		for range 4 {
+			sh.races.count(race("kh000000"), at5)
+		}
+		// 4 of 10,004 is below 0.05%, so +5m alerts on the key's repeats only.
+		got := closePeriod(sh, a, at5)
+		if len(got) != 1 || strings.Contains(got[0], "window races of") ||
+			!strings.Contains(got[0], "key kh000000 raced 4 times in the last hour (in 1 period)") {
+			t.Fatalf("+5m repeats only: %q", got)
+		}
+		if got := closePeriod(sh, a, t0.Add(59*time.Minute)); len(got) != 0 {
+			t.Fatalf("+59m before old reads age out: %q", got)
+		}
+		// At +60m the 10,000 reads from t0 age out, so the rate newly holds
+		// while the repeat alert was already active and no new race arrived.
+		got = closePeriod(sh, a, t0.Add(raceWindow))
+		if len(got) != 1 ||
+			!strings.Contains(got[0], "4 window races of 4 window reads in the last hour, above 0.05% (races in 1 period)") ||
+			!strings.Contains(got[0], "key kh000000 raced 4 times in the last hour (in 1 period)") {
+			t.Fatalf("+60m rate newly holds alongside repeats: %q", got)
+		}
+		if got := closePeriod(sh, a, t0.Add(61*time.Minute)); len(got) != 0 {
+			t.Fatalf("+61m quiet while both hold: %q", got)
+		}
+		if got := closePeriod(sh, a, t0.Add(65*time.Minute)); len(got) != 0 {
+			t.Fatalf("+65m after races age out: %q", got)
+		}
+		if sh.races.alerting || sh.races.rateAlerting {
+			t.Fatalf("+65m did not clear alert state: alerting=%v rateAlerting=%v",
+				sh.races.alerting, sh.races.rateAlerting)
+		}
+	})
+
 	t.Run("key_passes_repeats", func(t *testing.T) {
 		sh, a, _ := raceShadow(t, nil, time.Now)
 		for range 4 {

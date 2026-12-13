@@ -2578,7 +2578,10 @@ const (
 	RaceRateMin    = 3
 	RaceKeyRepeats = 3
 	raceWindow     = time.Hour
-	// maxRaceKeys bounds the races per key the hour remembers.
+	// maxRaceKeys bounds the total race observations retained across all keys
+	// in the hour for per-key repeat counts; while full, later races still
+	// count toward the aggregate rate, but their per-key observations are
+	// dropped.
 	maxRaceKeys = 10_000
 )
 

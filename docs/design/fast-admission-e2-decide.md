@@ -263,28 +263,35 @@ The flow, per request, in this order:
     its authorization id (in the body and both rows) is the handle instead.
 14. **Per-key in-flight limit** at the edge, from the policy's
     `gateway_authorize_max_in_flight_per_key`; over the limit passes. Go
-    never learns "exhausted" from `Busy`. Python's gate is the same count
-    with the same limit (`gateway.py` `authorize_gateway`,
-    `_AUTHORIZE_ADMISSION`, `services/keyed_admission.py`
-    `KeyedConcurrencyAdmission`; `TR_GATEWAY_AUTHORIZE_MAX_IN_FLIGHT_PER_KEY`,
-    4 by default, published in the edge policy): a dict in one Python
-    process's memory, keyed by the request's `api_key_lookup_hash` (or
-    `api_key_hash`), taken before the body is read and given back when the
-    authorize returns, so it counts authorizes being decided, never
-    generations until settle (settle has its own gate of 16). Past it Python
-    answers 429 `rate_limited`, `Retry-After: 1`, with "Too many concurrent
-    requests for this API key" at the policy's limit, or "Too many
-    concurrent reserves for this API key" when `reserve_under_pressure`
-    (`workspace_billing_gate.py`) narrows the limit to 2 while a reserve of
-    the key runs around its workspace queue. Nothing is shared between processes: the
-    `trusted-router` service runs 8 warm instances in each primary region
-    (up to 20), each with its own count, so Python alone already serves up
-    to 4 x its instances of one key at once, and which request it refuses
-    depends on the instance the load balancer picks. The edge's count is
-    the same per edge process (`inflight.go`, held from the pipeline's admit
-    to the answer or the pass), so a deciding edge adds at most 4 per edge
-    node to that bound and never answers more than 4 of a key at once on a
-    node. The gate is a worker bulkhead, not a spend or abuse control: what
+    never learns "exhausted" from `Busy`. Python's gate counts the same
+    authorizes against the same policy limit (`gateway.py`
+    `authorize_gateway`, `_AUTHORIZE_ADMISSION`,
+    `services/keyed_admission.py` `KeyedConcurrencyAdmission`;
+    `TR_GATEWAY_AUTHORIZE_MAX_IN_FLIGHT_PER_KEY`, 12 by default in
+    `config.py`, published in the edge policy), except that only Python
+    narrows its limit to 2 under reserve pressure (Go's limit stays at
+    `gateway_authorize_max_in_flight_per_key` and does not narrow): a dict
+    in one Python process's memory, keyed by the request's
+    `api_key_lookup_hash` (or `api_key_hash`), taken before the body is
+    read and given back when the authorize returns, so it counts authorizes
+    being decided, never generations until settle (settle has its own gate
+    of 16). Past it Python answers 429 `rate_limited`, `Retry-After: 1`,
+    with "Too many concurrent requests for this API key" at the policy's
+    limit, or "Too many concurrent reserves for this API key" when
+    `reserve_under_pressure` (`workspace_billing_gate.py`) narrows Python's
+    limit to 2 while a reserve of the key runs around its workspace queue.
+    Nothing is shared between processes: the `trusted-router` service runs
+    8 warm instances in each primary region (up to 12 per revision by
+    default in `scripts/deploy/_lib.sh`, whose first default of 12 is set
+    before its later fallback of 20 and wins), each with its own count,
+    so Python alone already serves up to 12 x its instances of one key at
+    once (or 2 x while narrowed under reserve pressure), and which request
+    it refuses depends on the instance the load balancer picks. The edge's
+    count is the same per edge process (`inflight.go`, held from the
+    pipeline's admit to the answer or the pass), against the policy limit
+    without narrowing, so a deciding edge adds at most 12 per edge node to
+    that bound (by default) and never answers more than 12 of a key at once
+    on a node. The gate is a worker bulkhead, not a spend or abuse control: what
     Go answers is held by the front door's reservation of the estimate
     (`Busy` passes, and Python answers 402), and key caps and windows are
     the pipeline's gates (§3) or pass. The full shadow compares Python's
