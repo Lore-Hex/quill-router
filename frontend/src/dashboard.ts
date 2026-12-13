@@ -100,7 +100,7 @@ const SIGNIN_MODES: Record<SigninMode, SigninModeCopy> = {
   signup: {
     kicker: "Create your account",
     title: "Get your API key",
-    // The page sets data-signup-sub with the amount from the server.
+    // The page sets data-signup-sub with the shared starter-credit phrase (no amount, per #435).
     sub: "No card required. Start with free starter credit.",
     ask: "Already have an account?",
     action: "Sign in",
