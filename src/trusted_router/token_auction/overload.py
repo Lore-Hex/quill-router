@@ -473,53 +473,57 @@ class OverloadWatch:
         started_at = self._monotonic()
         deadline = None if budget_seconds is None else started_at + budget_seconds
 
-        with self._pool.connection() as conn, conn.transaction():
-            rows = conn.execute(
-                """
-                SELECT p.offer_id, count(*) OVER (),
-                       CASE WHEN to_jsonb(p)->>'cooldown_until' IS NOT NULL THEN p.pause_id END
-                FROM auction_overload_pauses p
-                JOIN auction_offers o ON o.offer_id = p.offer_id
-                WHERE p.emailed_at IS NULL
-                  AND p.created_at > now() - interval '1 day'
-                  AND (
-                      p.announce_claimed_at IS NULL
-                      OR p.announce_claimed_at < now() - (%s * interval '1 second')
-                  )
-                  AND (to_jsonb(p)->>'cooldown_until' IS NOT NULL OR (o.status = 'paused' AND o.paused_for = %s
-                  AND p.resume_event_id = (
-                      SELECT COALESCE(max(e.event_id), 0) FROM auction_events e
-                      WHERE e.kind = 'offer_resumed' AND e.offer_id = p.offer_id
-                  )))
-                ORDER BY p.announce_attempted_at NULLS FIRST, p.pause_id
-                LIMIT %s
-                """,
-                [ANNOUNCE_CLAIM_SECONDS, OFFER_PAUSED_FOR_ERRORS, limit],
-            ).fetchall()
-
-        due = int(rows[0][1]) if rows else 0
+        due = 0
         announced = 0
         attempted = 0
+        finished = 0
         budget_ended = False
-        for row in rows:
-            if deadline is not None and self._monotonic() >= deadline:
-                budget_ended = True
-                break
-            attempted += 1
-            try:
+        try:
+            with self._pool.connection() as conn, conn.transaction():
+                rows = conn.execute(
+                    """
+                    SELECT p.offer_id, count(*) OVER (),
+                           CASE WHEN to_jsonb(p)->>'cooldown_until' IS NOT NULL THEN p.pause_id END
+                    FROM auction_overload_pauses p
+                    JOIN auction_offers o ON o.offer_id = p.offer_id
+                    WHERE p.emailed_at IS NULL
+                      AND p.created_at > now() - interval '1 day'
+                      AND (
+                          p.announce_claimed_at IS NULL
+                          OR p.announce_claimed_at < now() - (%s * interval '1 second')
+                      )
+                      AND (to_jsonb(p)->>'cooldown_until' IS NOT NULL OR (o.status = 'paused' AND o.paused_for = %s
+                      AND p.resume_event_id = (
+                          SELECT COALESCE(max(e.event_id), 0) FROM auction_events e
+                          WHERE e.kind = 'offer_resumed' AND e.offer_id = p.offer_id
+                      )))
+                    ORDER BY p.announce_attempted_at NULLS FIRST, p.pause_id
+                    LIMIT %s
+                    """,
+                    [ANNOUNCE_CLAIM_SECONDS, OFFER_PAUSED_FOR_ERRORS, limit],
+                ).fetchall()
+                due = int(rows[0][1]) if rows else 0
+
+            for row in rows:
+                if deadline is not None and self._monotonic() >= deadline:
+                    budget_ended = True
+                    break
+                attempted += 1
                 delivered = (
                     self._announce_offer(str(row[0]), announce, deadline=deadline, pause_id=row[2])
                     if row[2] is not None else self.announce_offer(str(row[0]), announce, deadline=deadline)
                 )
-            except Exception as exc:
+                finished += 1
+                if delivered:
+                    announced += 1
+        except Exception as exc:
+            if due > 0:
                 logger.error(
                     "auction_overload.announce_interrupted pauses=%d error_type=%s",
-                    due - attempted + 1,
+                    due - finished,
                     type(exc).__name__,
                 )
-                raise
-            if delivered:
-                announced += 1
+            raise
         not_attempted = due - attempted
         if not_attempted > 0:
             logger.error(
