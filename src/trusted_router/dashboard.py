@@ -222,6 +222,23 @@ MODEL_SEO_SECTION_LABELS: dict[str, str] = {
 }
 MODEL_PERFORMANCE_INDEX_MIN_SAMPLES = 20
 PROVIDER_PERFORMANCE_INDEX_MIN_SAMPLES = 20
+# Keep these search-visible comparisons linked as the catalog's route counts
+# change. Only include pairs whose two public listings still exist.
+SEARCH_COMPARISONS = (
+    ("abliteration/abliterated-model", "moonshotai/kimi-k3.1-pro"),
+    ("deepseek/deepseek-v3", "qwen/qwen4-35b-a3b"),
+    ("deepseek/deepseek-v4.1-flash", "lyber/ling-3.2-flash-abliterated"),
+    ("lyber/qwen4-35b-a3b-abliterated", "moonshotai/kimi-k3.1-pro"),
+    ("minimax/minimax-m4", "moonshotai/kimi-k3"),
+    ("minimax/minimax-m4", "qwen/qwen3.8-27b"),
+    ("nvidia/nemotron-3.5-super-vl", "qwen/qwen4-35b-a3b"),
+    ("openai/gpt-oss-120b", "qwen/qwen4-35b-a3b"),
+    ("qwen/qwen3-14b", "qwen/qwen4-35b-a3b"),
+    ("qwen/qwen3-vl-30b-a3b-instruct", "qwen/qwen4-35b-a3b"),
+    ("qwen/qwen3.8-27b", "qwen/qwen4-35b-a3b"),
+    ("qwen/qwen4-35b-a3b", "thinkingmachines/inkling-2-mini"),
+    ("qwen/qwen4-35b-a3b", "xiaomi/mimo-v2.6-flash"),
+)
 MODEL_COMPARE_URL_LIMIT = 2_600
 MODEL_COMPARE_MODEL_LIMIT = 73
 MODEL_COMPARE_PAGE_SIZE = 100
@@ -939,10 +956,10 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     ),
     "abliterated-deepseek": PublicPage(
         template="public/seo_abliterated_deepseek.html",
-        title="Abliterated DeepSeek: Uncensored API for Cyberdefense",
+        title="Abliterated DeepSeek API | Uncensored Models & Prices",
         description=(
-            "Find the DeepSeek V4.1 Flash 1017 Uncensored API model ID, compare routes, "
-            "and run a private alert-summary test with Maple’s Confidential API."
+            "Compare uncensored DeepSeek V4.1 Flash models by API ID, provider, token price and privacy. "
+            "Copy a Python or JavaScript request for Maple’s Confidential API."
         ),
         faq_items=(
             ("Are abliterated DeepSeek and uncensored DeepSeek the same model?",
@@ -3006,7 +3023,13 @@ def _model_page(
     elif route_count >= 2:
         reach = f"One API key reaches all {route_count} providers, with automatic failover."
     elif route_count == 1:
-        reach = "One API key reaches this provider and every other model in the catalog."
+        route = endpoints[0]
+        reach = f"{route['provider']} serves this model through TrustedRouter."
+        if model.id == "stepfun-ai/step-5-preview":
+            reach = (
+                f"{route['provider']} serves Step 5 Preview through TrustedRouter "
+                f"at {route['prompt_price']} input and {route['completion_price']} output tokens."
+            )
     else:
         reach = "Bring your own provider key and route it with every other model in the catalog."
     funded = route_count > 0 or bool(view["is_meta"] and view["prepaid"])
@@ -5820,7 +5843,7 @@ def public_model_detail_html(settings: Settings, model_id: str) -> str | None:
                     f"tokens on {offer.provider_name}"
                 ),
             }
-    related_comparisons = _related_model_comparison_rows(model.id, limit=6)
+    related_comparisons = _related_model_comparison_rows(model.id, limit=8)
     compare_chips = []
     for related in related_comparisons:
         other_id = str(related["right_id"] if str(related["left_id"]).casefold() == model.id.casefold() else related["left_id"])
@@ -6123,6 +6146,27 @@ def _model_performance_snapshot(
     return rows, window, snapshot_time_utc(snapshot.get("generated_at"))
 
 
+def _pricing_example(model: Model) -> str | None:
+    """Compare the same uncached text workload at each route's displayed base rates."""
+    if (
+        not model.supports_chat or model_kind(model) != "text" or model.id == FETCH_MODEL_ID
+        or model.context_length < 2_000 or (model.max_completion_tokens or 1_000) < 1_000
+    ):
+        return None
+    route = _cheapest_priced_route(model)
+    if route is None:
+        return None
+    prompt = route.prompt_price_microdollars_per_million_tokens
+    completion = route.completion_price_microdollars_per_million_tokens
+    if prompt <= 0 or completion <= 0:
+        return None
+    cost = Decimal(prompt + completion) / (1_000 * MICRODOLLARS_PER_DOLLAR)
+    return (
+        f"{_provider_display_name(route.provider)} has the lowest base cost for 1,000 uncached input "
+        f"and 1,000 output tokens at ${cost.normalize():f}. Rates are {_price(prompt)} in and {_price(completion)} out."
+    )
+
+
 def public_model_section_html(settings: Settings, model_id: str, section: str) -> str | None:
     model = MODELS.get(model_id)
     if model is None or not is_publicly_listed(model) or model.id in META_MODEL_IDS or section not in MODEL_SEO_SECTIONS:
@@ -6163,6 +6207,8 @@ def public_model_section_html(settings: Settings, model_id: str, section: str) -
         performance_rows=measured if section == "performance" else None,
     )
     hero_label, hero_pitch = _model_hero(model, model_view)
+    if section == "pricing" and (example := _pricing_example(model)):
+        hero_pitch = example
     return (
         _env()
         .get_template("public/model_section.html")
@@ -8053,6 +8099,9 @@ def _model_comparison_pairs() -> tuple[tuple[Model, Model], ...]:
         for pair in combinations(core_models, 2)
         if pair[0].id.casefold() != pair[1].id.casefold()
     ]
+    public = {model.id: model for model in all_models}
+    selected = [(public[a], public[b]) for a, b in SEARCH_COMPARISONS if a in public and b in public]
+    core_pairs = selected + [pair for pair in core_pairs if (pair[0].id, pair[1].id) not in SEARCH_COMPARISONS]
     core_budget = max(0, MODEL_COMPARE_URL_LIMIT - len(all_models))
     pairs = cast(list[tuple[Model, Model]], core_pairs[:core_budget])
     seen = {frozenset((left.id.casefold(), right.id.casefold())) for left, right in pairs}
@@ -8387,7 +8436,7 @@ def _related_model_comparison_rows(
         for indexed_row in comparison_index.get(model_id, ()):
             candidates[indexed_row[0]] = indexed_row
 
-    ranked: list[tuple[int, int, str, dict[str, object]]] = []
+    ranked: list[tuple[int, bool, int, str, dict[str, object]]] = []
     for path, label, left_id, right_id, route_count in candidates.values():
         pair_ids = {left_id.casefold(), right_id.casefold()}
         shared = len(target_ids & pair_ids)
@@ -8406,9 +8455,10 @@ def _related_model_comparison_rows(
             "right_id": right_id,
             "route_count": route_count,
         }
-        ranked.append((-shared, -route_count, path.casefold(), result_row))
-    ranked.sort(key=lambda item: item[:3])
-    return [item[3] for item in ranked[:limit]]
+        preferred = len(target_ids) == 1 and (left_id, right_id) in SEARCH_COMPARISONS
+        ranked.append((-shared, not preferred, -route_count, path.casefold(), result_row))
+    ranked.sort(key=lambda item: item[:4])
+    return [item[4] for item in ranked[:limit]]
 
 
 @lru_cache(maxsize=1)

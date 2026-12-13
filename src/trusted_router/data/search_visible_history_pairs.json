@@ -131,5 +131,8 @@
   ["qwen/qwen3.8-27b", "Sao10K/L3-8B-Stheno-v3.2"],
   ["qwen/qwen3.8-27b", "sao10k/l3-8b-lunaris"],
   ["yutori/n2", "z-ai/glm-5.2"],
-  ["z-ai/glm-5.3", "zro/dolly1-security"]
+  ["z-ai/glm-5.3", "zro/dolly1-security"],
+  ["baidu/ernie-4.5-vl-424b-a47b", "deepseek/deepseek-v4.1-flash"],
+  ["bytedance-seed/seed-2-1-turbo", "deepseek/deepseek-v4.1-flash-1017"],
+  ["deepseek/deepseek-v4-pro", "stealth/union-alpha"]
 ]
