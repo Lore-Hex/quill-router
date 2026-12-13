@@ -3248,10 +3248,12 @@ debited until someone returns them by hand.
   minute's run tries again until the pause is a day old, except
   after `auction_overload.announce_no_recipients`, which is final. What is
   unsent then, tell the provider by hand: no line says that the day ended.
-  Three lines are not errors: `auction_tick.announced`,
+  Four lines are not errors: `auction_tick.announced`,
   `auction_overload.announce_stopped` (the offer was turned back on, so
-  nothing more is owed) and `auction_overload.announce_claim_lost` (another
-  process took the delivery over).
+  nothing more is owed), `auction_overload.announce_claim_lost` (another
+  process took the delivery over) and `auction.announce_sweep_retry` (the
+  server dropped the connection, for example during the database's weekly
+  maintenance, and the next sweep retries within a minute).
 - **The oldest unapplied ledger instruction.** Nothing reports its age yet.
   Until something does: `"reached_end":false` minute after minute means the
   drain is not getting through the queue inside its budget.

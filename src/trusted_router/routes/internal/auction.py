@@ -354,6 +354,21 @@ def _announce_pause(settings: Settings, service: AuctionService, offer_id: str) 
         )
 
 
+def _log_announce_sweep_error(exc: Exception) -> None:
+    import psycopg
+
+    if isinstance(exc, psycopg.OperationalError):
+        logger.warning(
+            "auction.announce_sweep_retry error_type=%s",
+            type(exc).__name__,
+        )
+        return
+    logger.error(
+        "auction.announce_sweep_failed error_type=%s",
+        type(exc).__name__,
+    )
+
+
 def _announce_unsent_pauses(settings: Settings, service: AuctionService) -> None:
     global _LAST_ANNOUNCE_SWEEP
     try:
@@ -362,10 +377,7 @@ def _announce_unsent_pauses(settings: Settings, service: AuctionService) -> None
         if not email_delivery_available(settings):
             return
     except Exception as exc:
-        logger.error(
-            "auction.announce_sweep_failed error_type=%s",
-            type(exc).__name__,
-        )
+        _log_announce_sweep_error(exc)
         return
     with _ANNOUNCE_SWEEP_LOCK:
         now = time.monotonic()
@@ -378,10 +390,7 @@ def _announce_unsent_pauses(settings: Settings, service: AuctionService) -> None
         watch = _overload_watch(settings, service)
         watch.announce_unsent(_overload_announce(settings))
     except Exception as exc:
-        logger.error(
-            "auction.announce_sweep_failed error_type=%s",
-            type(exc).__name__,
-        )
+        _log_announce_sweep_error(exc)
 
 
 def _require_lease_expires_at(value: datetime | None) -> str:
