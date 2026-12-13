@@ -2805,10 +2805,11 @@ async def _rotation_stream_attempt(
 
 
 _THROUGHPUT_PROMPT = (
-    "Write a 750-word guide in English to organizing a community library. "
-    "Write five sections of about 150 words each: choosing books, arranging "
-    "shelves, lending, volunteer shifts, and events. Give a concrete example "
-    "in each section. Start directly with the guide. No preamble or word count."
+    "Draft a plain English handbook for new library volunteers. Write a heading "
+    "and a short paragraph of about four sentences for each topic, including a "
+    "practical tip. Start directly with the first heading. Topics: Welcome desk, "
+    "Library cards, Returns, Shelving, Donations, Study rooms, Computers, Story "
+    "time, Closing duties."
 )
 
 
@@ -2913,8 +2914,11 @@ async def provider_throughput_probe(
 
     usage = observation.usage
     first_token_ms = observation.first_token_milliseconds
+    # Some hosts report more than the requested cap or spend the entire
+    # allowance reasoning. Neither is a comparable completed writing sample.
     if (
-        usage.output_tokens < minimum_output_tokens
+        not minimum_output_tokens <= usage.output_tokens <= max_tokens
+        or usage.reasoning_tokens >= usage.output_tokens
         or first_token_ms is None
         or observation.elapsed_milliseconds <= 0
     ):

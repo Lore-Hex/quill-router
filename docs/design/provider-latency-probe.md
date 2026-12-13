@@ -39,9 +39,11 @@ to `POST /internal/synthetic/benchmark` — deliberately separate from the
 ### Sustained throughput probe
 `provider_throughput_probe()` measures output tokens per second over the whole
 request, including startup. The isolated US job runs two concurrent text probes
-every five minutes. Each asks for a 750-word guide (roughly 1,000 tokens, not
-an exact token count), caps generation at 2,000 tokens, and requires at least
-768 output tokens with reported usage. At 800 routes a sweep takes 33 h 20 min.
+every five minutes. Each asks for a nine-topic volunteer handbook targeting
+roughly 1,000 tokens. Topic prompts avoid the extra planning and truncation
+seen with a word count. Request at most 2,000 tokens. Accept reported output
+between 768 and 2,000 tokens inclusive, excluding reasoning-only usage.
+At 800 routes a sweep takes 33 h 20 min.
 With a stable catalog each selected pair gets one turn, never a traffic bonus.
 Keep provider and comparison anchors, then exact routes in the reviewed seven-day
 non-synthetic usage evidence (presence, not volume), then one host per remaining
