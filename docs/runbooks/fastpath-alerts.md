@@ -138,8 +138,9 @@ What to check:
 1. Read the named authorization row by its primary key (`authorization_id` from
    the alert's `subject`) to find its `workspace_id`, `created_at`, `settled`
    state and `reservation_id`. When `reservation_id` is set, read that row of
-   `tr_reservation` by its primary key for its `expires_at`: the reaper
-   releases the hold only after it.
+   `tr_reservation` by its primary key for its `expires_at`: the row becomes
+   eligible for reaping only after it. (A leased reservation holds no credit
+   or key amount itself; the lease holds it.)
 2. Check whether that authorization's settle or reap is stuck: inspect the
    control plane's settle and reap logs for the authorization id (including any
    `leased_reap_overdue` or `settled_without_intent` lines, whose kinds are in
@@ -147,9 +148,11 @@ What to check:
    records.
 3. Run `/opt/fastpath/fastpathctl -database $DB status WORKSPACE` for the row's
    workspace: it reports `ClosedUnretired`, prints `kept_leases` and a
-   `why_not` line naming each lease kept by an open row (up to the first 100),
-   and exits 3 until the row settles and the retirement sweep sets
-   `retire_at`.
+   `why_not` line naming each lease kept by an open row, and exits 3 until the
+   row settles and the retirement sweep sets `retire_at`. It checks for open
+   rows only among the first 100 closed leases not yet retired, in lease id
+   order, so a kept lease past those 100 is not named until earlier ones
+   retire.
 
 ## The fleet audit
 
