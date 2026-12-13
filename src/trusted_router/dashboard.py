@@ -1478,17 +1478,17 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         faq_items=(
             (
                 "How do you decide which model fits?",
-                "We suggest a model tier and latency target based on the task. "
-                "We keep only models with an exact provider route that clears "
-                "the selected floor, then rank them by the smart/cheap/fast tradeoff.",
+                "We compare intelligence, price and speed for routes that meet your requirements. "
+                "When you move your point on the triangle, the nearest plotted chat model "
+                "becomes your first match.",
             ),
             (
                 "What do the privacy tiers mean?",
-                "The TrustedRouter gateway hop is attested on every request. Open permits any "
-                "upstream posture. Zero-retention (ZDR) requires a provider endpoint whose "
-                "verified policy or contract retains no prompt or output content. Confidential "
-                "requires verified provider confidential compute, provider-side end-to-end "
-                "encryption, and explicit ZDR on the same route.",
+                "Open allows any upstream provider. Zero data retention (ZDR) is a provider "
+                "commitment, not independent proof of how inference runs. For privacy, choose "
+                "Verified Confidential or Trusted. Both require verified confidential compute, "
+                "end-to-end encryption and ZDR on the same route. Trusted also restricts operators "
+                "to those reviewed for physical security and reliability.",
             ),
             (
                 "Which models are fastest?",
@@ -1501,9 +1501,9 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
                 "No. trustedrouter/auto provides general rollover without an implicit upstream "
                 "privacy floor, trustedrouter/cheap chooses low-cost paid candidates, "
                 "trustedrouter/frontier, trustedrouter/advanced, trustedrouter/professional, and "
-                "trustedrouter/efficient use fixed ordered pools without synthesis or a privacy floor, "
-                "trustedrouter/zdr enforces zero retention, and trustedrouter/e2e enforces "
-                "confidential compute plus provider-side encryption.",
+                "trustedrouter/efficient use fixed ordered pools without synthesis or a privacy floor. "
+                "For verified privacy on every attempt, including fallbacks, use "
+                "trustedrouter/confidential or trustedrouter/trusted.",
             ),
         ),
     ),
