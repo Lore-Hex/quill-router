@@ -193,6 +193,18 @@ _IN_FLIGHT_GATE_CHANGED_MESSAGE = (
     "the canonical snippet in this test"
 )
 
+_AUTHORIZE_ADMISSION_USE_CHANGED_MESSAGE = (
+    "a new use of the per-key in-flight counter in gateway.py; any refusal "
+    "based on it must be checked against inFlightMessages in "
+    "fastpath/internal/edge/shadow_full.go, then this list updated"
+)
+
+_EXPECTED_AUTHORIZE_ADMISSION_USES = sorted([
+    ("<module>", "assign"),
+    ("authorize_gateway", "try_acquire"),
+    ("authorize_gateway", "release"),
+])
+
 _CANONICAL_IN_FLIGHT_GATE = """
 if not _AUTHORIZE_ADMISSION.try_acquire(subject, limit=limit):
     raise api_error(
@@ -226,8 +238,36 @@ def _is_logger_call_stmt(stmt: ast.stmt) -> bool:
     )
 
 
+def _authorize_admission_uses(tree: ast.Module) -> list[tuple[str, str]]:
+    uses: list[tuple[str, str]] = []
+
+    def walk(node: ast.AST, parent: ast.AST | None, grandparent: ast.AST | None, scope: str) -> None:
+        if isinstance(node, ast.Name) and node.id == "_AUTHORIZE_ADMISSION":
+            if (
+                isinstance(parent, ast.Attribute) and parent.value is node
+                and isinstance(parent.ctx, ast.Load)
+                and isinstance(grandparent, ast.Call) and grandparent.func is parent
+            ):
+                kind = parent.attr
+            elif isinstance(node.ctx, ast.Store) and (
+                (isinstance(parent, ast.Assign) and node in parent.targets)
+                or (isinstance(parent, ast.AnnAssign) and parent.target is node and parent.value is not None)
+            ):
+                kind = "assign"
+            else:
+                kind = "other"
+            uses.append((scope, kind))
+            return
+        next_scope = node.name if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else scope
+        for child in ast.iter_child_nodes(node):
+            walk(child, node, parent, next_scope)
+
+    walk(tree, None, None, "<module>")
+    return sorted(uses)
+
+
 def _authorize_gateway_in_flight_messages_from_source(source: str) -> set[str]:
-    """Pin the top-level per-key in-flight gate statement in authorize_gateway."""
+    """Pin the top-level per-key in-flight gate and every _AUTHORIZE_ADMISSION use."""
     tree = ast.parse(source)
     func = next(
         (
@@ -251,12 +291,16 @@ def _authorize_gateway_in_flight_messages_from_source(source: str) -> set[str]:
             f"(expected 1 top-level in-flight gate in authorize_gateway, found {len(gates)})"
         )
     gate_if = gates[0]
-    gate_if.body = [stmt for stmt in gate_if.body if not _is_logger_call_stmt(stmt)]
+    normalized_gate = ast.If(
+        test=gate_if.test,
+        body=[stmt for stmt in gate_if.body if not _is_logger_call_stmt(stmt)],
+        orelse=gate_if.orelse,
+    )
 
     canonical_tree = ast.parse(_CANONICAL_IN_FLIGHT_GATE)
     assert len(canonical_tree.body) == 1 and isinstance(canonical_tree.body[0], ast.If)
     expected_gate = ast.dump(canonical_tree.body[0], include_attributes=False)
-    actual_gate = ast.dump(gate_if, include_attributes=False)
+    actual_gate = ast.dump(normalized_gate, include_attributes=False)
     if actual_gate != expected_gate:
         raise AssertionError(
             f"{_IN_FLIGHT_GATE_CHANGED_MESSAGE}\n"
@@ -264,8 +308,16 @@ def _authorize_gateway_in_flight_messages_from_source(source: str) -> set[str]:
             f"got gate:      {actual_gate}"
         )
 
-    assert len(gate_if.body) == 1
-    raise_stmt = gate_if.body[0]
+    uses = _authorize_admission_uses(tree)
+    if uses != _EXPECTED_AUTHORIZE_ADMISSION_USES:
+        raise AssertionError(
+            f"{_AUTHORIZE_ADMISSION_USE_CHANGED_MESSAGE}\n"
+            f"expected uses: {_EXPECTED_AUTHORIZE_ADMISSION_USES}\n"
+            f"got uses:      {uses}"
+        )
+
+    assert len(normalized_gate.body) == 1
+    raise_stmt = normalized_gate.body[0]
     assert isinstance(raise_stmt, ast.Raise)
     refusal_call = raise_stmt.exc
     assert isinstance(refusal_call, ast.Call)
@@ -321,9 +373,10 @@ def test_edge_full_shadow_reads_this_refusal_by_its_type_and_message(
     paging would-admit. The ingress limiter's 429 shares the type, so the
     messages must stay exact and distinct.
 
-    The source pin here covers only the top-level in-flight gate statement in
-    authorize_gateway, not other refusals elsewhere in authorize_gateway, which
-    other comparisons cover."""
+    The source pin here covers the top-level in-flight gate statement in
+    authorize_gateway and every reference to _AUTHORIZE_ADMISSION in
+    gateway.py, not unrelated refusals elsewhere, which other comparisons
+    cover."""
     root = Path(__file__).resolve().parents[1]
     requests_message = "Too many concurrent requests for this API key"
     reserves_message = "Too many concurrent reserves for this API key"
@@ -601,13 +654,10 @@ def test_edge_full_shadow_reads_this_refusal_by_its_type_and_message(
 
 def test_authorize_gateway_in_flight_source_pin_accepts_and_rejects_constructions() -> None:
     """Pin the top-level per-key in-flight gate statement in authorize_gateway
-    against its canonical AST after removing logger.<method> calls, so an edit
-    that changes what the gate can send fails until inFlightMessages in
-    fastpath/internal/edge/shadow_full.go is checked.
-
-    This pin covers only the gate statement itself. It does not guard other
-    refusals elsewhere in authorize_gateway or the rest of gateway.py, which
-    other comparisons cover."""
+    against its canonical AST after removing logger.<method> calls, and pin
+    every use of _AUTHORIZE_ADMISSION in gateway.py, so an edit that changes
+    what the gate can send or adds a new use of the counter fails until
+    inFlightMessages in fastpath/internal/edge/shadow_full.go is checked."""
     expected_messages = {
         "Too many concurrent requests for this API key",
         "Too many concurrent reserves for this API key",
@@ -630,6 +680,7 @@ def test_authorize_gateway_in_flight_source_pin_accepts_and_rejects_construction
     refusal_block = f"    {gate_header}\n{textwrap.indent(gate_log, '        ')}\n{indented_raise}"
 
     canonical_src = (
+        "_AUTHORIZE_ADMISSION = KeyedConcurrencyAdmission()\n\n"
         "async def authorize_gateway(request, body, settings):\n"
         "    limit = settings.gateway_authorize_max_in_flight_per_key\n"
         f"{refusal_block}\n"
@@ -775,9 +826,28 @@ def test_authorize_gateway_in_flight_source_pin_accepts_and_rejects_construction
         ("missing gate", missing_gate_variant),
     ]
     for label, src in bad_variants:
-        try:
+        with pytest.raises(AssertionError) as raised:
             _authorize_gateway_in_flight_messages_from_source(src)
-        except AssertionError as exc:
-            assert _IN_FLIGHT_GATE_CHANGED_MESSAGE in str(exc), label
-        else:
-            pytest.fail(f"expected pin failure for: {label}")
+        assert _IN_FLIGHT_GATE_CHANGED_MESSAGE in str(raised.value), label
+
+    counter_use_variants = [
+        ("flex refusal before gate", canonical_src.replace(
+            f"    {gate_header}",
+            '    if _AUTHORIZE_ADMISSION.count(subject) >= limit and body.service_tier == "flex":\n'
+            '        raise api_error(429, "Too many flex requests for this API key", ErrorType.RATE_LIMITED, headers={"Retry-After": "1"})\n'
+            f"    {gate_header}", 1,
+        )),
+        ("logging-only count read in authorize_gateway", canonical_src.replace(
+            f"    {gate_header}",
+            '    logger.info("billing.authorize_in_flight", extra={"count": _AUTHORIZE_ADMISSION.count(subject)})\n'
+            f"    {gate_header}", 1,
+        )),
+        ("logging-only count read inside gate", canonical_src.replace(
+            '"limit": limit,\n', '"limit": limit,\n            "count": _AUTHORIZE_ADMISSION.count(subject),\n', 1,
+        )),
+        ("module-level counter alias", canonical_src + "\n_COUNTER = _AUTHORIZE_ADMISSION\n"),
+    ]
+    for label, src in counter_use_variants:
+        with pytest.raises(AssertionError) as raised:
+            _authorize_gateway_in_flight_messages_from_source(src)
+        assert _AUTHORIZE_ADMISSION_USE_CHANGED_MESSAGE in str(raised.value), label
