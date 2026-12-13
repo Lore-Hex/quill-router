@@ -1174,7 +1174,9 @@ def test_output_budget_caps_ordinary_missed_failed_and_shutdown_passes(
             waited_timeouts.append(timeout)
             daemon_waiting.release()
             return real_wait(None)
-        return real_wait(timeout)
+        # Keep the waiting caller on a five-second synchronization guard rather
+        # than the real 0.5 s timeout; separate deadline tests check the bound.
+        return real_wait(5.0)
 
     passes.cond.wait = tracked_wait  # type: ignore[method-assign]
     install_done.set()
@@ -2152,6 +2154,8 @@ async def _attach_completed_lifespan(server: Any) -> None:
     lifespan = LifespanOn(config)
     server.lifespan = lifespan
     lifespan.startup_event.set()
+    await lifespan.receive_queue.put({"type": "lifespan.shutdown"})
+    assert (await lifespan.receive())["type"] == "lifespan.shutdown"
     await lifespan.send({"type": "lifespan.shutdown.complete"})
 
 
@@ -2461,6 +2465,159 @@ def test_shutdown_skips_last_lines_when_lifespan_returns_without_shutdown_comple
         shape_counts.FLUSHER._clock = real_clock
         shape_counts.FLUSHER.enabled = False
         os.close(writer)
+
+
+def test_shutdown_skips_last_lines_when_lifespan_completes_before_shutdown_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S7 ordering regression: when an ASGI lifespan application acknowledges
+    startup, yields once, sends lifespan.shutdown.complete before uvicorn asks
+    it to shut down, and returns without reading lifespan.shutdown, uvicorn
+    accepts the send with no failure flags; DrainingServer.shutdown must run
+    only the pre-drain ask and skip last_lines()."""
+    import uvicorn
+    from uvicorn.lifespan.on import LifespanOn
+
+    from trusted_router import serve
+
+    reader, writer = _full_pipe(nonblocking=False)
+    out = shape_counts._Out(writer)
+    in_write = threading.Event()
+    real_write = os.write
+
+    def tracked_write(fd: int, data: bytes) -> int:
+        if fd == out._fd and not in_write.is_set():
+            in_write.set()
+        return real_write(fd, data)
+
+    monkeypatch.setattr(shape_counts, "OUT", out)
+    monkeypatch.setattr(shape_counts.os, "write", tracked_write)
+
+    calls: list[str] = []
+    events: list[str] = []
+    real_ask = shape_counts.ask_for_lines
+    real_last = shape_counts.last_lines
+
+    def spy_ask() -> None:
+        calls.append("ask_for_lines")
+        events.append("ask_for_lines")
+        real_ask()
+
+    def spy_last() -> None:
+        calls.append("last_lines")
+        events.append("last_lines")
+        real_last()
+
+    monkeypatch.setattr(shape_counts, "ask_for_lines", spy_ask)
+    monkeypatch.setattr(shape_counts, "last_lines", spy_last)
+
+    clock = _Clock(1_000.0)
+    clock_observed = threading.Event()
+
+    def observed_clock() -> float:
+        now = clock()
+        clock_observed.set()
+        return now
+
+    async def premature_complete_app(scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "lifespan":
+            message = await receive()
+            assert message["type"] == "lifespan.startup"
+            await send({"type": "lifespan.startup.complete"})
+            await asyncio.sleep(0)
+            events.append("send_shutdown_complete")
+            await send({"type": "lifespan.shutdown.complete"})
+            return
+
+    real_clock = shape_counts.FLUSHER._clock
+    shape_counts.FLUSHER.stop(5.0)
+    shape_counts.FLUSHER._clock = observed_clock
+    shape_counts.FLUSHER.enabled = True
+    try:
+        shape_counts.start()
+        passes = shape_counts.FLUSHER._passes
+        assert passes is not None
+        assert clock_observed.wait(5.0), "daemon never observed initial clock"
+
+        # Block the real count daemon on the full pipe before shutdown.
+        shape_counts.SETTLES.add(shape_counts.OLDER_NOT_ADMITTED)
+        clock.at = 1_060.0
+        _wake_flusher(shape_counts.FLUSHER)
+        assert in_write.wait(5.0), "daemon never entered blocking os.write"
+        assert passes.asked == 0 and passes.deadline is None
+
+        async def run() -> None:
+            config = uvicorn.Config(premature_complete_app)
+            config.load()
+            server = serve.DrainingServer(config, drain_seconds=0.0, stall_seconds=None)
+            server.lifespan = config.lifespan_class(config)
+            server.servers = []
+            await server.lifespan.startup()
+            assert isinstance(server.lifespan, LifespanOn)
+            assert server.lifespan.startup_event.is_set()
+            assert not server.lifespan.shutdown_event.is_set()
+            await server.shutdown()
+            assert server.lifespan.shutdown_event.is_set()
+            assert not server.lifespan.startup_failed
+            assert not server.lifespan.shutdown_failed
+            assert not server.lifespan.error_occurred
+            assert not server.lifespan.should_exit
+            assert server.lifespan.receive_queue.qsize() == 1
+            assert not server.force_exit
+            assert not server.server_state.connections
+            assert not server.server_state.tasks
+
+        asyncio.run(run())
+        assert events == ["ask_for_lines", "send_shutdown_complete"]
+        assert calls == ["ask_for_lines"]
+        assert passes.asked == 1
+        assert passes.deadline is None
+    finally:
+        os.close(reader)
+        shape_counts.FLUSHER.stop(5.0)
+        out.close()
+        shape_counts.FLUSHER._clock = real_clock
+        shape_counts.FLUSHER.enabled = False
+        os.close(writer)
+
+
+def test_shutdown_runs_last_lines_for_normal_lifespan_after_shutdown_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S7 positive control: a normal ASGI lifespan application that receives
+    lifespan.shutdown and then sends lifespan.shutdown.complete gets both
+    pre-drain ask_for_lines and post-drain last_lines."""
+    import uvicorn
+    from uvicorn.lifespan.on import LifespanOn
+
+    from trusted_router import serve
+
+    calls: list[str] = []
+    monkeypatch.setattr(shape_counts, "ask_for_lines", lambda: calls.append("ask_for_lines"))
+    monkeypatch.setattr(shape_counts, "last_lines", lambda: calls.append("last_lines"))
+
+    async def normal_lifespan_app(scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "lifespan":
+            message = await receive()
+            assert message["type"] == "lifespan.startup"
+            await send({"type": "lifespan.startup.complete"})
+            message = await receive()
+            assert message["type"] == "lifespan.shutdown"
+            await send({"type": "lifespan.shutdown.complete"})
+
+    async def run() -> None:
+        config = uvicorn.Config(normal_lifespan_app)
+        config.load()
+        server = serve.DrainingServer(config, drain_seconds=0.0, stall_seconds=None)
+        server.lifespan = config.lifespan_class(config)
+        server.servers = []
+        await server.lifespan.startup()
+        assert isinstance(server.lifespan, LifespanOn)
+        await server.shutdown()
+        assert server.lifespan.receive_queue.empty()
+
+    asyncio.run(run())
+    assert calls == ["ask_for_lines", "last_lines"]
 
 
 def test_shutdown_skips_last_lines_when_graceful_timeout_cancelled_task_unwinds_during_lifespan(
