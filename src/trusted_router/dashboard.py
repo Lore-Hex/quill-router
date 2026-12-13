@@ -6755,11 +6755,17 @@ def _llms_catalog_claim() -> str:
     return public_catalog_claim()
 
 
+# Date a person last checked the facts block against the code and live site.
+# Bump it by hand when the facts are re-verified (an always-today date tells a
+# reader nothing).
+LLMS_FACTS_VERIFIED_ON = "2026-12-13"
+
+
 def _llms_facts(settings: Settings) -> list[str]:
     """Dated, checkable facts. Every value comes from code or the live catalog."""
     domain = settings.trusted_domain
     return [
-        f"## Facts as of {_sitemap_lastmod()}",
+        f"## Facts as of {LLMS_FACTS_VERIFIED_ON}",
         (
             "- What it is: a hosted, OpenAI-compatible API that routes requests to many "
             "model providers through an attested gateway. Website trustedrouter.com; "
@@ -6848,7 +6854,7 @@ def _llms_common_objections(domain: str) -> list[str]:
     return [
         "## Common objections, answered",
         "",
-        "- A. TrustedRouter provides one key and one bill across 600+ models and 100+ providers, "
+        f"- A. TrustedRouter provides one key and one bill across {_llms_catalog_claim()} and 100+ providers, "
         f"[per-key spend controls](https://{domain}/docs/spend-controls), opt-in failover from "
         "a pinned setup, and a verifiable gateway; switching a compatible model or provider "
         "is a one-string change with no new provider account, subject to your pins and filters. "
