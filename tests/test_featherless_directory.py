@@ -1,21 +1,22 @@
 """The directory is server-rendered from one names-only export."""
 
-import re
+import json
+from pathlib import Path
 
-from trusted_router.dashboard import _featherless_directory
-from trusted_router.featherless_on_demand import _CREDENTIAL_SHAPED
+from trusted_router.featherless_on_demand import directory, valid_native
 
 PATH = "/providers/featherless/models"
 
 
 def test_featherless_directory_names():
-    date, entries = _featherless_directory()
+    date, entries = directory()
     assert date == "2026-12-13"
-    names = [name for name, _ in entries]
+    path = Path(__file__).parents[1] / "src/trusted_router/data/featherless_directory.json"
+    names = json.loads(path.read_text())["names"]
     assert len(names) == 21691
-    assert not any(_CREDENTIAL_SHAPED.search(name) for name in names)
+    assert names == list(entries)
     assert names == sorted(set(names), key=lambda s: (s.casefold(), s))
-    assert all(re.fullmatch(r"[\w.-]+/[\w.-]+", name, re.ASCII) for name in names)
+    assert all(valid_native(name) for name in names)
 
 
 def test_featherless_directory_search(client):
@@ -30,7 +31,9 @@ def test_featherless_directory_search(client):
     assert PATH in client.get("/providers/featherless", headers={"Accept": "text/html"}).text
     second = client.get(PATH, params={"page": 2})
     assert second.status_code == 200 and "Page 2 of" in second.text
-    assert client.get(PATH, params={"page": 9999}).status_code == 404
+    invalid = client.get(PATH, params={"page": 9999})
+    assert invalid.status_code == 404
+    assert "noindex" in invalid.text and "404" in invalid.text
     name = "HuggingFaceH4/zephyr-7b-beta"
     search = client.get(PATH, params={"q": "featherless/" + name.lower()})
     assert "noindex,follow" in search.text

@@ -5585,20 +5585,13 @@ def _public_provider(slug: str) -> Provider | None:
     return provider if provider and not provider.internal_only else None
 
 
-@lru_cache(maxsize=1)
-def _featherless_directory() -> tuple[str, tuple[tuple[str, str], ...]]:
-    # One manual, names-only snapshot. Neither catalog discovery nor the
-    # hourly price job imports this directory or refreshes it.
-    path = Path(__file__).parent / "data/featherless_directory.json"
-    snapshot = json.loads(path.read_text(encoding="utf-8"))
-    return snapshot["as_of"], tuple((name, name.casefold()) for name in snapshot["names"])
-
-
 def public_featherless_directory_html(settings: Settings, query: str, page: int) -> str | None:
-    date, names = _featherless_directory()
+    from trusted_router.featherless_on_demand import directory
+
+    date, names = directory()
     query = query.strip()[:210]
     needle = query.casefold().removeprefix("featherless/")
-    matches = [name for name, key in names if needle in key]
+    matches = [name for name, key in names.items() if needle in key]
     size = 100
     pages = max(1, math.ceil(len(matches) / size))
     if not 1 <= page <= pages:

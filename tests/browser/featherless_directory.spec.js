@@ -6,7 +6,8 @@ test("Featherless directory is offline until the visitor requests one price", as
   await page.route("**/v1/models?featherless=*", route => {
     requests.push(new URL(route.request().url()).searchParams.get("featherless"));
     return route.fulfill({ json: { data: [{
-      id: "featherless/" + id, trustedrouter: { on_demand: true },
+      id: "featherless/" + id, name: "Zephyr test chat",
+      trustedrouter: { on_demand: true, endpoints: [{ provider: "featherless" }] },
       pricing: { prompt: "0.000000422", completion: "0.000000844" },
     }] } });
   });
@@ -25,4 +26,14 @@ test("Featherless directory is offline until the visitor requests one price", as
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
     await page.screenshot({ path: testInfo.outputPath(`directory-${width}.png`) });
   }
+  await page.locator(".fl-directory li a").click();
+  const pill = page.locator(".chat-model-pill").first();
+  await expect(pill).toHaveAttribute("title", "featherless/" + id);
+  await expect(pill).toContainText("Zephyr test chat");
+  await pill.click();
+  await expect(page.getByLabel("Provider", { exact: true })).toBeEnabled();
+  expect(requests).toEqual([id, id]);
+  await page.reload();
+  await expect(pill).toContainText("Zephyr test chat");
+  expect(requests).toEqual([id, id, id]);
 });

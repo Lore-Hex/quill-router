@@ -1647,7 +1647,17 @@ def _authorize_gateway_sync_impl(
     input_tokens = body.estimated_input_tokens
     # Only after authentication and replay checks. No catalog scan, network
     # access in a transaction, or second quote during endpoint filtering.
-    with featherless_on_demand.quoted(route_model_id) as quote:
+    if featherless_request:
+        host = ModelEndpoint(
+            id=route_model_id + featherless_on_demand.SUFFIX, model_id=route_model_id,
+            provider="featherless", usage_type="Credits",
+            upstream_id=route_model_id.removeprefix(featherless_on_demand.PREFIX),
+        )
+        if not _routing.endpoint_matches_provider(
+            host, route_preferences, _routing._required_privacy_postures(route_preferences),
+        ):
+            raise api_error(400, "No route candidates match the requested provider filters", ErrorType.MODEL_NOT_SUPPORTED)
+    with featherless_on_demand.quoted(route_model_id, at=pricing_effective_at) as quote:
         resolved_candidates = resolve_candidates(
             route_plan, candidate_request, region=region, at=pricing_effective_at,
             prompt_tokens=input_tokens,

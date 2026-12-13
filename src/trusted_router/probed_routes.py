@@ -18,7 +18,6 @@ FEATHERLESS_MONITORED = frozenset({
     "moonshotai/kimi-k3", "qwen/qwen3.8-flash-next",
     "z-ai/glm-5.2", "z-ai/glm-5.3", "z-ai/glm-5.3-flash",
     "minimax/minimax-m3.1-flash", "google/gemma-4-e4b-it",
-    "meta-llama/llama-3.1-70b-instruct", "microsoft/phi-4-mini-instruct",
     "nousresearch/hermes-4-70b",
 })
 

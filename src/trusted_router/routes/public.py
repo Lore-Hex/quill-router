@@ -100,6 +100,7 @@ from trusted_router.dashboard import (
     public_model_region_html,
     public_model_section_html,
     public_models_html,
+    public_not_found_html,
     public_openrouter_experiment_html,
     public_page_html,
     public_privacy_html,
@@ -2618,7 +2619,7 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         page = int(raw_page) if raw_page.isdecimal() and len(raw_page) <= 4 else 0
         body = public_featherless_directory_html(settings, request.query_params.get("q", ""), page)
         if body is None:
-            return HTMLResponse(public_page_html(settings, "security"), status_code=404)
+            return HTMLResponse(public_not_found_html(settings, request.url.path), status_code=404)
         return HTMLResponse(body)
 
     @public_html_route("/providers/{provider_slug}/performance")

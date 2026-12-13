@@ -1520,6 +1520,19 @@ def _sort_candidates(candidates: list[Model], prefs: RoutePreferences) -> list[M
     return [model for _, model in sorted(with_index, key=key)]
 
 
+def endpoint_matches_provider(
+    endpoint: ModelEndpoint, prefs: RoutePreferences, privacy_requirements: frozenset[int],
+) -> bool:
+    """Hard provider constraints that can be checked before fetching a price."""
+    return (
+        (not prefs.only or endpoint.provider in prefs.only)
+        and endpoint.provider not in prefs.ignore
+        and (prefs.usage_type is None or endpoint.usage_type == prefs.usage_type)
+        and _provider_matches_jurisdiction(PROVIDERS[endpoint.provider], prefs.provider_jurisdiction)
+        and all(endpoint_meets_privacy_requirement(endpoint, req) for req in privacy_requirements)
+    )
+
+
 def _apply_endpoint_provider_filters(
     candidates: list[tuple[Model, ModelEndpoint]],
     prefs: RoutePreferences,
@@ -1528,21 +1541,9 @@ def _apply_endpoint_provider_filters(
     privacy_requirements = _required_privacy_postures(prefs)
     declared_by_model: dict[str, frozenset[str]] = {}
     for model, endpoint in candidates:
-        provider = PROVIDERS[endpoint.provider]
-        if prefs.only and endpoint.provider not in prefs.only:
-            continue
-        if endpoint.provider in prefs.ignore:
-            continue
-        if not _provider_matches_jurisdiction(provider, prefs.provider_jurisdiction):
+        if not endpoint_matches_provider(endpoint, prefs, privacy_requirements):
             continue
         if prefs.data_collection == "deny" and endpoint_stores_content(endpoint):
-            continue
-        if privacy_requirements and not all(
-            endpoint_meets_privacy_requirement(endpoint, requirement)
-            for requirement in privacy_requirements
-        ):
-            continue
-        if prefs.usage_type is not None and endpoint.usage_type != prefs.usage_type:
             continue
         if not _endpoint_matches_parameter_and_price_filters(endpoint, prefs):
             continue

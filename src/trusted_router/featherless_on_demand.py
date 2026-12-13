@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import replace
+from datetime import datetime
 from decimal import Decimal, DecimalException
 from functools import lru_cache
 from pathlib import Path
@@ -14,7 +15,7 @@ from threading import BoundedSemaphore
 from typing import Any
 from urllib.parse import quote
 
-from trusted_router.catalog import FEATHERLESS_QUOTE, MODEL_ENDPOINTS
+from trusted_router.catalog import FEATHERLESS_QUOTE, MODEL_ENDPOINTS, MODELS, effective_endpoint
 from trusted_router.catalog_data import Model, ModelEndpoint
 from trusted_router.pricing import _customer_price, _flat_tier
 from trusted_router.provider_contracts import provider_route_reviewed_hold
@@ -28,6 +29,21 @@ _NATIVE = re.compile(rf"{_COMPONENT}/{_COMPONENT}")
 _CREDENTIAL_SHAPED = re.compile(r"(?:^|/)(?:hf_|sk-|gh[pors]_|AIza|AKIA)[A-Za-z0-9_-]{20,}")
 _LOOKUPS = BoundedSemaphore(8)
 _DISCOVERY = BoundedSemaphore(2)
+
+
+def valid_native(native: str) -> bool:
+    return bool(
+        _NATIVE.fullmatch(native) and ".." not in native and "./" not in native
+        and not native.endswith(".") and not _CREDENTIAL_SHAPED.search(native)
+    )
+
+
+@lru_cache(maxsize=1)
+def directory() -> tuple[str, dict[str, str]]:
+    """Exact names from the one-off account inventory, indexed for display and eligibility."""
+    path = Path(__file__).parent / "data/featherless_directory.json"
+    snapshot = json.loads(path.read_text(encoding="utf-8"))
+    return snapshot["as_of"], {name: name.casefold() for name in snapshot["names"]}
 
 
 @lru_cache(maxsize=1)
@@ -51,6 +67,7 @@ def _fetch(native: str, *, discovery: bool) -> Any:
     if not capacity.acquire(blocking=False):
         raise api_error(503, "Featherless price lookup busy", ErrorType.SERVICE_UNAVAILABLE)
     try:
+        deadline = time.monotonic() + 3
         with httpx.stream(
             "GET", f"https://api.featherless.ai/v1/models/{quote(native, safe='')}",
             headers={"Accept": "application/json", "Accept-Encoding": "identity"},
@@ -61,6 +78,8 @@ def _fetch(native: str, *, discovery: bool) -> Any:
             response.raise_for_status()
             data = bytearray()
             for chunk in response.iter_raw():
+                if time.monotonic() > deadline:
+                    raise ValueError("model detail exceeded deadline")
                 if len(data) + len(chunk) > 65536:
                     raise ValueError("oversized model detail")
                 data.extend(chunk)
@@ -100,10 +119,17 @@ def _endpoint(mid: str, prompt: int, completion: int, cached: int | None, *,
 def _parse(native: str, row: Any) -> ModelEndpoint | None:
     if not isinstance(row, dict) or row.get("id") != native:
         return None
+    # Public detail normally omits account eligibility. Never interpret an
+    # omission as permission for a name outside the authenticated inventory.
+    if "available_on_current_plan" in row:
+        if row["available_on_current_plan"] is not True:
+            return None
+    elif native not in directory()[1]:
+        return None
     pricing, features = row.get("pricing"), row.get("features", {})
     context, limit, tasks = row.get("context_length"), row.get("max_completion_tokens"), row.get("tasks")
     if (
-        row.get("available_on_current_plan", True) is not True or row.get("is_gated") is not False
+        row.get("is_gated") is not False
         or row.get("status") != "active" or not isinstance(tasks, list)
         or not ("text-generation" in tasks or "image-text-to-text" in tasks)
         or not isinstance(pricing, dict) or not isinstance(features, dict) or features.get("audio_output")
@@ -115,7 +141,9 @@ def _parse(native: str, row: Any) -> ModelEndpoint | None:
         prompt, completion = _rate(pricing.get("prompt")), _rate(pricing.get("completion"))
         cached = None
         for key, value in pricing.items():
-            if key in {"prompt", "completion"}:
+            if key in {"prompt", "completion"} or (value is None and key in {
+                "image", "request", "input_cache_read", "input_cache_reads", "cache_read",
+            }):
                 continue
             if key in {"input", "output"}:
                 expected = prompt if key == "input" else completion
@@ -138,10 +166,15 @@ def _parse(native: str, row: Any) -> ModelEndpoint | None:
     )
 
 
-def _quote(mid: str, *, discovery: bool) -> ModelEndpoint | None:
+@lru_cache(maxsize=256)
+def _preview(native: str, bucket: int) -> ModelEndpoint | None:
+    # Public previews only. A paid authorization must never reuse this result.
+    return _parse(native, _fetch(native, discovery=True))
+
+
+def _quote(mid: str, *, discovery: bool, at: datetime | None = None) -> ModelEndpoint | None:
     native = mid[len(PREFIX):]
-    if (not _NATIVE.fullmatch(native) or ".." in native or "./" in native or native.endswith(".")
-            or _CREDENTIAL_SHAPED.search(native)):
+    if not valid_native(native):
         return None
     canonical = _regular().get(native)
     if (provider_route_reviewed_hold("featherless", canonical or mid, native)
@@ -150,20 +183,39 @@ def _quote(mid: str, *, discovery: bool) -> ModelEndpoint | None:
     if canonical:
         # Prefixing an already curated name must never bypass a hold or
         # change its qualified price, including negotiated cache discounts.
+        model = MODELS.get(canonical)
         regular = MODEL_ENDPOINTS.get(canonical + SUFFIX)
-        if regular is None or regular.upstream_id != native or not regular.catalog_is_current():
+        if (model is None or not model.supports_chat or model.supports_rerank
+                or regular is None or regular.upstream_id != native or not regular.catalog_is_current(at=at)
+                or "text" not in (regular.input_modalities or model.input_modalities)):
             return None
-        return replace(regular, id=mid + SUFFIX, model_id=mid, input_modalities=("text",))
-    return _parse(native, _fetch(native, discovery=discovery))
+        regular = effective_endpoint(regular, at=at)
+        if (len(regular.price_tiers) != 1 or regular.request_price_microdollars
+                or regular.output_token_price_per_m_by_resolution):
+            return None
+        tier, = regular.price_tiers
+        if tier.max_prompt_tokens is not None:
+            return None
+        # Offer only what the frozen, single-tier chat route can reproduce.
+        return _endpoint(
+            mid, tier.prompt_price_microdollars_per_million_tokens,
+            tier.completion_price_microdollars_per_million_tokens,
+            tier.prompt_cached_price_microdollars_per_million_tokens,
+            context=regular.effective_context_length(model), limit=regular.max_completion_tokens,
+            tools="tools" in regular.supported_parameters,
+        )
+    if discovery:
+        return _preview(native, int(time.monotonic() // 15))
+    return _parse(native, _fetch(native, discovery=False))
 
 
 @contextmanager
-def quoted(mid: str, *, discovery: bool = False) -> Iterator[ModelEndpoint | None]:
+def quoted(mid: str, *, discovery: bool = False, at: datetime | None = None) -> Iterator[ModelEndpoint | None]:
     """Scope exactly one price to the synchronous request, never to another user."""
-    if not mid.startswith(PREFIX):
+    if not mid or not mid.startswith(PREFIX):
         yield None
         return
-    endpoint = _quote(mid, discovery=discovery)
+    endpoint = _quote(mid, discovery=discovery, at=at)
     token = FEATHERLESS_QUOTE.set((as_model(endpoint), endpoint) if endpoint else None)
     try:
         yield endpoint

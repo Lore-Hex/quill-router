@@ -300,10 +300,11 @@
         return slot.slot_id;
     }
 
-    const FEATHERLESS_ID = /^featherless\/[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}\/[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}$/;
+    const FEATHERLESS_ID = /^featherless\/(?!.*\.(?:\.|\/|$))[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}\/[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}$/;
     const onDemandModels = new Map();
+    const previewRequests = new Map();
 
-    async function featherlessModel(id) {
+    async function fetchFeatherlessModel(id) {
         const query = new URLSearchParams({ featherless: id.slice("featherless/".length), include: "endpoints" });
         const response = await fetch("/v1/models?" + query, {
             credentials: "omit", cache: "no-store", signal: AbortSignal.timeout(6000),
@@ -311,8 +312,42 @@
         if (!response.ok) throw new Error("Price lookup unavailable");
         const { data } = await response.json();
         const row = data?.[0];
-        if (data?.length !== 1 || row?.id !== id || !row.trustedrouter?.on_demand) return null;
+        if (data?.length !== 1 || row?.id !== id || !row.trustedrouter?.on_demand ||
+            row.trustedrouter.endpoints?.length !== 1 || row.trustedrouter.endpoints[0].provider !== "featherless") return null;
+        onDemandModels.set(id, normalizeModel(row));
         return row;
+    }
+
+    function featherlessModel(id) {
+        const cached = previewRequests.get(id);
+        if (cached && Date.now() - cached.created < 15000) return cached.promise;
+        const promise = fetchFeatherlessModel(id).then(row => {
+            if (!row) previewRequests.delete(id);
+            return row;
+        }).catch(error => {
+            previewRequests.delete(id);
+            throw error;
+        });
+        previewRequests.set(id, { created: Date.now(), promise });
+        return promise;
+    }
+
+    async function restoreFeatherlessModels() {
+        const chat = getActiveChat();
+        if (!chat) return;
+        const ids = new Set(chat.models.filter(slot => slot.enabled && FEATHERLESS_ID.test(slot.model_id))
+            .map(slot => slot.model_id));
+        for (const id of ids) {
+            const row = await featherlessModel(id).catch(() => null);
+            if (chat !== getActiveChat()) return;
+            if (!chat.models.some(slot => slot.model_id === id)) continue;
+            if (!row) {
+                showToast("Could not confirm the Featherless price for " + id);
+                continue;
+            }
+            renderModelsBar();
+            updateInputEstimate();
+        }
     }
 
     async function modelEndpoints(modelId) {
@@ -777,6 +812,7 @@
 
     function setActiveChat(chatId) {
         STATE.activeChatId = chatId;
+        restoreFeatherlessModels();
         saveState();
         renderSidebar();
         renderModelsBar();
@@ -2540,7 +2576,7 @@
         // Empty-state — search returned nothing, OR all chip filters
         // are on and no model matches. Tell the user how to recover.
         const exact = pickerQuery.trim();
-        if (FEATHERLESS_ID.test(exact) && !Object.values(PICKER_FILTERS).some(Boolean)) {
+        if (list.childElementCount === 0 && FEATHERLESS_ID.test(exact) && !Object.values(PICKER_FILTERS).some(Boolean)) {
             const lookup = document.createElement("button");
             lookup.type = "button";
             lookup.className = "chat-model-row";
@@ -2555,15 +2591,13 @@
                         lookup.textContent = "Model unavailable on Featherless";
                         return;
                     }
-                    const model = normalizeModel(row);
-                    onDemandModels.set(exact, model);
-                    lookup.replaceWith(makePickerRow(model, activeIds));
+                    lookup.replaceWith(makePickerRow(onDemandModels.get(exact), activeIds));
                 } catch {
                     lookup.textContent = "Price unavailable. Retry";
                     lookup.disabled = false;
                 }
             });
-            list.replaceChildren(lookup);
+            list.appendChild(lookup);
         }
         if (list.childElementCount === 0) {
             const empty = document.createElement("div");
@@ -4530,6 +4564,7 @@
         applyUrlModelOverride();
         bootstrapBrowserKey();
         ensureActiveChat();
+        restoreFeatherlessModels();
         dropLegacyShareFragment();
         renderSidebar();
         renderModelsBar();
