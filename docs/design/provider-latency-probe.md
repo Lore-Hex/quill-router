@@ -63,6 +63,16 @@ leaderboard TTFT, API drift, route-health alerts, or app usage. In the seven-day
 snapshot, two valid sustained starts on one route can supply a separate median
 to the picker if that route lacks ordinary first-token measurements.
 
+For a one-time coverage check, use a single execution of the dedicated
+throughput job with arguments `-m trusted_router.synthetic.throughput_sweep`
+to preview the exact route and cost checksum. Only after reviewing the plan,
+pass `--confirm <checksum>` on a second execution with a longer task timeout.
+Never update the saved job or schedule. Both passes use the same 800 routes,
+at most eight concurrent probes and one per provider. The worker rejects
+duplicate tasks, task retries, changed plans and projections above $15.
+Check recorded, accepted, paired and mismatched counts separately. Do not
+repeat a partially completed run automatically.
+
 ### Aggregation + surfaces
 `synthetic/leaderboard.py` aggregates organic and short synthetic samples for
 availability/latency. When sustained samples exist for a route, their median
