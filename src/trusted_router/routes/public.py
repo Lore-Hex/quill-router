@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, unquote_to_bytes, urlencode, urlparse
 
-import httpx
 from email_validator import EmailNotValidError, validate_email
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
 from fastapi.openapi.docs import get_swagger_ui_html
@@ -163,7 +162,10 @@ from trusted_router.provider_contract import (
     PROVIDER_CATALOG_V2_SCHEMA,
 )
 from trusted_router.provider_reliability import public_failure_label
-from trusted_router.public_analytics_snapshots import current_public_analytics_snapshot
+from trusted_router.public_analytics_snapshots import (
+    current_public_analytics_snapshot,
+    log_public_analytics_snapshot_read_failure,
+)
 from trusted_router.public_catalog_aliases import (
     canonical_public_model_id,
     canonical_public_provider_slug,
@@ -3574,24 +3576,7 @@ def _precomputed_public_analytics_snapshot(name: str) -> dict[str, Any] | None:
 
 
 def _log_public_analytics_snapshot_read_failure(name: str, exc: Exception) -> None:
-    """Keep cacheable dependency blips visible without paging twice.
-
-    Every public analytics surface has a stale or live fallback, and the fleet
-    freshness workflow separately pages on sustained snapshot unavailability.
-    A connect/read timeout here therefore degrades one cache fill; it is not an
-    unhandled application error. Unexpected response/schema defects remain
-    ERRORs with tracebacks because those require a code or data repair.
-    """
-    context = {
-        "snapshot_name": name,
-        "error_class": type(exc).__name__,
-        "error_message": str(exc)[:500],
-        "retryable": isinstance(exc, (httpx.TimeoutException, httpx.NetworkError)),
-    }
-    if context["retryable"]:
-        log.warning("public_analytics_snapshot_read_degraded", extra=context)
-        return
-    log.exception("public_analytics_snapshot_read_failed", extra=context)
+    log_public_analytics_snapshot_read_failure(log, name, exc)
 
 
 def _merge_client_observed_status(

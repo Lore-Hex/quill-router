@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 import logging
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from trusted_router import measured
@@ -16,7 +18,7 @@ def test_measured_snapshot_returns_empty_data_when_analytics_is_unavailable(
     monkeypatch.setattr(measured._CACHE, "entry", None)
 
     def fail_read(_name):
-        raise TimeoutError("analytics unavailable")
+        raise httpx.ReadTimeout("analytics unavailable")
 
     monkeypatch.setattr(measured, "STORE", SimpleNamespace(public_analytics_snapshot=fail_read))
 
@@ -27,7 +29,12 @@ def test_measured_snapshot_returns_empty_data_when_analytics_is_unavailable(
     assert snapshot["providers"] == []
     assert snapshot["total_samples"] == 0
     assert snapshot["generated_at"].endswith("Z")
-    assert "serving empty snapshot (TimeoutError)" in caplog.text
+    [record] = [r for r in caplog.records if r.message == "public_analytics_snapshot_read_degraded"]
+    assert record.levelno == logging.WARNING
+    assert record.snapshot_name == "leaderboard"
+    assert record.error_class == "ReadTimeout"
+    assert record.retryable is True
+    assert record.exc_info is None
     assert "analytics unavailable" not in caplog.text
 
 
@@ -67,6 +74,7 @@ def test_measured_snapshot_caches_a_failed_refresh(
     monkeypatch.setattr(measured, "STORE", SimpleNamespace(public_analytics_snapshot=fail_read))
 
     first = measured.measured_snapshot()
+    now += measured._TTL_SECONDS - 1
     second = measured.measured_snapshot()
 
     assert second is first
@@ -108,6 +116,8 @@ def test_evidence_expires_between_refreshes_and_caches_failures(monkeypatch) -> 
     def read(name):
         reads.append(name)
         if name == "leaderboard_evidence":
+            if clock >= 365:
+                return dict(models=[], generated_at=start.isoformat())
             if clock >= measured._TTL_SECONDS:
                 raise TimeoutError
             return {"models": [], "generated_at": (start - timedelta(minutes=9)).isoformat()}
@@ -134,8 +144,33 @@ def test_evidence_expires_between_refreshes_and_caches_failures(monkeypatch) -> 
     clock = measured._TTL_SECONDS
     assert measured.leaderboard_evidence_snapshot() is weekly
     assert measured.performance_snapshot() == (daily, "24h")
+    clock += 59
     assert measured.leaderboard_evidence_snapshot() is weekly
     assert reads == ["leaderboard_evidence", "leaderboard", "leaderboard_evidence"]
+
+    clock = 365
+    recovered, window = measured.performance_snapshot()
+    assert window == "7d"
+    assert recovered is not weekly
+    clock += measured._TTL_SECONDS - 1
+    assert measured.leaderboard_evidence_snapshot() is recovered
+    assert reads.count("leaderboard_evidence") == 3
+
+
+def test_evidence_read_defect_logs_traceback(monkeypatch, caplog) -> None:
+    def read(name):
+        return json.loads("{")
+
+    monkeypatch.setattr(measured, "STORE", SimpleNamespace(public_analytics_snapshot=read))
+    monkeypatch.setattr(measured._EVIDENCE_CACHE, "entry", None)
+    assert measured.leaderboard_evidence_snapshot()["total_samples"] == 0
+    [record] = [r for r in caplog.records if r.message == "public_analytics_snapshot_read_failed"]
+    assert record.levelno == logging.ERROR
+    assert record.snapshot_name == "leaderboard_evidence"
+    assert record.error_class == "JSONDecodeError"
+    assert record.retryable is False
+    assert record.exc_info and record.exc_info[2] is not None
+    assert record.error_message == str(record.exc_info[1])
 
 
 @pytest.mark.parametrize("expired", [False, True])
