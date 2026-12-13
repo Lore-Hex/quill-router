@@ -343,7 +343,17 @@ input {
   background: var(--yellow);
 }
 
-[data-decision-id] {
+.fusion-key {
+  background: var(--text);
+  clip-path: polygon(33% 0, 67% 0, 67% 33%, 100% 33%, 100% 67%, 67% 67%, 67% 100%, 33% 100%, 33% 67%, 0 67%, 0 33%, 33% 33%);
+  display: inline-block;
+  width: 11px;
+  height: 11px;
+  margin-right: 5px;
+}
+
+[data-decision-id],
+[data-fusion-id] {
   cursor: pointer;
 }
 
@@ -430,6 +440,15 @@ a {
   font-size: 12px;
   margin-top: 4px;
   text-underline-offset: 3px;
+}
+
+.route-comparison input[type="search"] {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font: inherit;
+  padding: 9px 12px;
+  width: 100%;
 }
 
 .route-scroll {
@@ -1086,6 +1105,11 @@ footer a {
 
   .triangle > text {
     font-size: 36px;
+  }
+
+  .section-heading h2 {
+    font-size: 19px;
+    text-wrap: balance;
   }
 
   .model-caption {

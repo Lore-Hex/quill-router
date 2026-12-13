@@ -83,6 +83,23 @@ def test_decide_docs_separate_dedicated_models_from_the_measured_table(
     assert clef not in {cell.get_text() for cell in soup.select("table td span.mono")}
 
 
+def test_decide_directory_covers_the_whole_public_decision_catalog(client: TestClient) -> None:
+    page = BeautifulSoup(client.get("/docs/decide").text, "html.parser")
+    directory = page.select_one("#decision-catalog[open]")
+    assert directory is not None
+    public = {
+        m.id for m in MODELS.values()
+        if m.supports_decide and "decision" in m.output_modalities and catalog.is_publicly_listed(m)
+    }
+    live = {r.model_id for r in decision_model_page.decision_model_hosts() if r.live}
+    live.update(key for key in public if any(e.usage_type in {"Credits", "BYOK"} for e in endpoints_for_model(key)))
+    links = directory.select("li a")
+    assert {link.get_text() for link in links} == public & live
+    assert all(link.get("href") == "/models/" + link.get_text() for link in links)
+    assert {node.get_text() for node in directory.select("p code")} == public - live
+    assert len(directory.select("code")) == len(public)
+
+
 def test_decide_docs_list_exactly_the_models_the_catalog_advertises(client: TestClient) -> None:
     """The model table's copy is written per model; this keeps it from drifting
     from the lineup the gateway is built to serve. A name whose host has
