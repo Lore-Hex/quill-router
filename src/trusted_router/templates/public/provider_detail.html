@@ -15,7 +15,11 @@
       <img class="pd-logo" src="{{ provider_logo_url(provider.id) }}" alt="{{ heading }} logo" width="60" height="60">
       <h1 id="pd-title">{{ heading }}</h1>
     </div>
+    {% if provider.id == 'byteplus' %}
+    <p class="pd-lead">Compare BytePlus ModelArk API prices by model. Check the billing unit first. Text rates are per million tokens, while media rates can be per image or second. <a href="#byteplus-models">Browse the price table</a>.</p>
+    {% else %}
     <p class="pd-lead">{{ hero_pitch }}</p>
+    {% endif %}
     {% if pricing_example %}<p>{{ pricing_example.name }} costs {{ pricing_example.prompt_price }} input and {{ pricing_example.completion_price }} output tokens. <a href="#model-{{ pricing_example.id }}">See the model pricing row</a>.</p>{% endif %}
     {% if provider_figures %}
     <dl class="pd-figures">
@@ -32,7 +36,7 @@
 
 {% block body %}
 {% if served_models %}
-<section class="model-catalog">
+<section class="model-catalog" id="{{ provider.id }}-models">
   <div class="model-catalog-head">
     <div>
       <span class="eyebrow">Provider models</span>

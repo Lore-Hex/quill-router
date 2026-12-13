@@ -83,7 +83,7 @@ def model_history(model_id: str) -> ModelHistory | None:
     return None
 
 
-# Restored pairs with Google Web impressions, 2026-09-07 through 2026-12-06.
+# Restored pairs with Google Web impressions, 2026-09-07 through 2026-12-11.
 SEARCH_VISIBLE_PAIRS: tuple[tuple[str, str], ...] = tuple(
     (left, right) for left, right in json.loads(
         Path(__file__).with_name("data").joinpath("search_visible_history_pairs.json").read_text()
