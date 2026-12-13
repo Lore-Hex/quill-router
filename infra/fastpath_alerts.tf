@@ -290,7 +290,7 @@ resource "google_monitoring_alert_policy" "fastpath_record_lag_seven_days" {
   # a telemetry gap until a nonviolating sample arrives or this seven-day
   # auto_close expires, rather than silently closing when at most 24 days
   # remain before Pub/Sub drops the observed unacknowledged message (the
-  # current age cannot show that no older message already expired). What a drop
+  # current age cannot show that no older message already expired). What an expiry
   # costs depends on the subscription and message kind: in stager, outcome
   # messages are acknowledged without staging and retired leases need no
   # staging (fastpath/internal/auditor/staging.go), and refund or release
@@ -303,7 +303,7 @@ resource "google_monitoring_alert_policy" "fastpath_record_lag_seven_days" {
   # typed_finalize_leased_result); dropping a message from records-archive
   # alone loses only its archived Avro copy without sticking packs. Once Stage
   # A's marked settles run, a confirmed marked settle's production generation
-  # record and key usage are lost only if both stager and records-archive drop
+  # record and key usage are lost only if both stager and records-archive lose
   # its winning full record. Once a sample at or below 604,800 s arrives, Cloud
   # Monitoring closes the incident.
   alert_strategy {
