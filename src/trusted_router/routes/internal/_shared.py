@@ -11,6 +11,8 @@ hatch lets unit tests avoid wiring a token.
 
 from __future__ import annotations
 
+import re
+
 from fastapi import Request
 
 from trusted_router.auth import get_authorization_bearer
@@ -60,3 +62,46 @@ def require_internal_gateway(request: Request, settings: Settings) -> None:
         return
     if settings.environment not in {"local", "test"}:
         raise api_error(403, "Internal service token is required", ErrorType.FORBIDDEN)
+
+
+#: The trace id Cloud Run gives a request: 32 hex digits, the first part of
+#: X-Cloud-Trace-Context ("TRACE_ID/SPAN_ID;o=1") or the second of a W3C
+#: traceparent ("00-TRACE_ID-SPAN_ID-01"). Its request log carries the same
+#: id as "projects/PROJECT/traces/TRACE_ID".
+_CLOUD_TRACE_CONTEXT = re.compile(r"^([0-9a-fA-F]{32})(?:[/;]|$)")
+_TRACEPARENT = re.compile(r"^[0-9a-fA-F]{2}-([0-9a-fA-F]{32})-")
+
+
+def cloud_trace_id(request: Request) -> str:
+    """The request's Cloud Trace id, lowercase, or "-" when it has none.
+
+    The lines that mark a designed authorize, heartbeat or settle 503 carry it
+    so the deploy gate (scripts/deploy/assert_no_billing_5xx.sh) can pair each
+    503 in Cloud Run's request log with the app's line by trace: the request
+    log records the status and URL only, never a response header or body.
+    """
+    headers = getattr(request, "headers", None) or {}
+    for header, pattern in (
+        ("x-cloud-trace-context", _CLOUD_TRACE_CONTEXT),
+        ("traceparent", _TRACEPARENT),
+    ):
+        match = pattern.match(str(headers.get(header, "") or "").strip())
+        if match and match.group(1).strip("0"):
+            return match.group(1).lower()
+    return "-"
+
+
+_LOG_VALUE_MAX_CHARS = 120
+
+
+def log_value(value: object) -> str:
+    """One request-derived field, safe to interpolate into a log MESSAGE.
+
+    Strip control characters and newlines so untrusted values cannot forge a
+    second log line in a text-formatted sink, and bound the length.
+    """
+    text = str(value)
+    cleaned = "".join(character for character in text if character.isprintable())
+    if len(cleaned) > _LOG_VALUE_MAX_CHARS:
+        cleaned = cleaned[:_LOG_VALUE_MAX_CHARS] + "...(truncated)"
+    return cleaned or "<empty>"

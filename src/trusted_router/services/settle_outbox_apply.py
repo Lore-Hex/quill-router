@@ -76,6 +76,11 @@ _RETIRED_SETTLEMENTS = frozenset({"regional_lease", "spend_lease"})
 _ACTIVITY_PARK_NOTE = "bigtable activity index pending"
 
 
+class FrontDoorFailedOutcome(str):
+    """PARK_LEASED_UNDECIDED carrying positive evidence that the fast-path
+    front door answered `failed` to the terminal."""
+
+
 class ApplyOutcome:
     SETTLED_NOW = "settled_now"
     ACTIVITY_PENDING = "activity_pending"
@@ -536,6 +541,8 @@ def _apply_leased(
             None if age is None else int(age),
         )
         if age is not None and age <= _LEASED_UNDECIDED_MAX_AGE_SECONDS:
+            if undecided.frontdoor_failed:
+                return FrontDoorFailedOutcome(ApplyOutcome.PARK_LEASED_UNDECIDED)
             return ApplyOutcome.PARK_LEASED_UNDECIDED
         return ApplyOutcome.ERROR
     try:

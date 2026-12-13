@@ -176,6 +176,8 @@ from trusted_router.request_attribution import (
 )
 from trusted_router.request_tags import InvalidTags, merge_tags, tags_match, validate_tags
 from trusted_router.retired_models import reject_retired_models
+from trusted_router.routes.internal._shared import cloud_trace_id as _cloud_trace_id
+from trusted_router.routes.internal._shared import log_value as _log_value
 from trusted_router.routes.internal._shared import require_internal_gateway
 from trusted_router.routing import (
     RoutePreferences,
@@ -340,24 +342,6 @@ speech_route_endpoint_candidates = _routing.speech_route_endpoint_candidates
 transcription_route_endpoint_candidates = _routing.transcription_route_endpoint_candidates
 video_route_endpoint_candidates = _routing.video_route_endpoint_candidates
 _stage_d_document_cost = _stage_d.endpoint_cost_microdollars_from_document
-
-_LOG_VALUE_MAX_CHARS = 120
-
-
-def _log_value(value: object) -> str:
-    """One request-derived field, safe to interpolate into a log MESSAGE.
-
-    ``GatewayAuthorizeRequest.model`` is an unconstrained string, so anything
-    derived from it can carry newlines or control characters — enough to forge
-    a second log line in a text-formatted sink. Strip those and bound the
-    length; the field is for attribution, not for reconstructing the request.
-    """
-    text = str(value)
-    cleaned = "".join(character for character in text if character.isprintable())
-    if len(cleaned) > _LOG_VALUE_MAX_CHARS:
-        cleaned = cleaned[:_LOG_VALUE_MAX_CHARS] + "...(truncated)"
-    return cleaned or "<empty>"
-
 
 def _log_home_host(home: str) -> str:
     """The peer plane's HOST only: a configured URL may carry a path, a query,
@@ -3654,34 +3638,6 @@ LEASE_HEADROOM_MESSAGE = (
     "This workspace's credits are held by requests in flight; retry shortly."
 )
 LEASE_HEADROOM_RETRY_AFTER = "1"
-
-
-#: The trace id Cloud Run gives a request: 32 hex digits, the first part of
-#: X-Cloud-Trace-Context ("TRACE_ID/SPAN_ID;o=1") or the second of a W3C
-#: traceparent ("00-TRACE_ID-SPAN_ID-01"). Its request log carries the same
-#: id as "projects/PROJECT/traces/TRACE_ID".
-_CLOUD_TRACE_CONTEXT = re.compile(r"^([0-9a-fA-F]{32})(?:[/;]|$)")
-_TRACEPARENT = re.compile(r"^[0-9a-fA-F]{2}-([0-9a-fA-F]{32})-")
-
-
-def _cloud_trace_id(request: Request) -> str:
-    """The request's Cloud Trace id, lowercase, or "-" when it has none.
-
-    The lines that mark a designed authorize 503 (lease headroom, rebalance
-    busy, headroom raced, strict budget busy) carry it so the deploy gate
-    (scripts/deploy/assert_no_billing_5xx.sh) can pair each authorize 503 in
-    Cloud Run's request log with this line by trace: the request log records
-    the status and URL only, never a response header or body.
-    """
-    headers = getattr(request, "headers", None) or {}
-    for header, pattern in (
-        ("x-cloud-trace-context", _CLOUD_TRACE_CONTEXT),
-        ("traceparent", _TRACEPARENT),
-    ):
-        match = pattern.match(str(headers.get(header, "") or "").strip())
-        if match and match.group(1).strip("0"):
-            return match.group(1).lower()
-    return "-"
 
 
 def _lease_headroom_error(

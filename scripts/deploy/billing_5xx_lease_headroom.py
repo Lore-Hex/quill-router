@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Pair a revision's designed authorize and heartbeat 503s with the lines
-the app marks them with, by trace.
+"""Pair a revision's designed authorize, heartbeat and settle 503s with the
+lines the app marks them with, by trace and request lifetime.
 
 Used by scripts/deploy/assert_no_billing_5xx.sh. Authorize answers four
 503s by design, all retryable (Retry-After: 1), none router-core impact, and
@@ -44,8 +44,24 @@ all. Its mark (_log_heartbeat_owner_retry):
 
 The other heartbeat 503s (no front door client, no front door answering in
 the budget, a basis that failed, the kill switch) are unmarked and count.
-A mark excuses only a 503 of its own route: an authorize line never
-excuses a heartbeat 503, nor the heartbeat line an authorize 503.
+
+One settle 503 is excused the same way: a leased snapshot settle whose
+fast-path front door answered `failed` to the settle terminal
+(services/fastpath_settle.forward_terminal: terminal.status == frontdoor.FAILED),
+because its full-record publish or owner call failed and the gateway retries
+on the same settlement identity. At most SETTLE_UNAVAILABLE_ALLOWANCE of them
+are excused per gate call (TR_BILLING_5XX_SETTLE_UNAVAILABLE_ALLOWANCE), and
+more fails at once (exit 3), for the same reason as heartbeats. Its mark
+(routes/settlements.py, _log_settle_frontdoor_failed):
+
+    INFO trusted_router.routes.settlements billing.settle_frontdoor_failed ... trace=<32 hex>
+
+Every other settle 503 (invalid, missing client, unreachable front door,
+store errors, deadlines, admission or legacy failures), every other settle
+5xx, and refund 503s are unmarked and count.
+A mark excuses only a 503 of its own route: an authorize line never excuses
+a heartbeat or settle 503, a heartbeat line never excuses an authorize or
+settle 503, and a settle line never excuses an authorize or heartbeat 503.
 
 The app's handler also writes "WARNING trusted_router.main
 billing.strict_budget_busy ..." for the strict 503, without a trace; it does
@@ -53,23 +69,29 @@ not start with the prefix and is not a mark.
 
 The request log carries the same trace as "projects/P/traces/<32 hex>".
 
-Each request-log 503 is excused only by a line with its trace, and each line
-excuses one 503: an enclave that retries under one trace makes several 503s
-and several lines, and a real 503 among them is still left over. A 503 with
-no trace, or whose line was never written or has not been ingested yet, is
-not excused: when in doubt, the 503 counts.
+Each request-log 503 is excused only by a line with its trace whose timestamp
+lies in [request start, request start + latency], and each line
+excuses at most one 503: an enclave that retries under one trace makes several
+503s and several lines, and a real 503 among them is still left over even if a
+later retry's mark is ingested before the retry's own request log. A mark that
+falls in no visible request's window excuses nothing, and a mark that falls in
+the windows of two or more visible requests of its route with its trace excuses
+neither. A 503 with no trace, missing start timestamp or latency, or whose line
+was never written or has not been ingested yet, is not excused: when in doubt,
+the 503 counts.
 
 usage: billing_5xx_lease_headroom.py REQUESTS_JSON LINES_JSON
-  REQUESTS_JSON: gcloud logging read --format=json of the authorize and
-                 heartbeat 503s
+  REQUESTS_JSON: gcloud logging read --format=json of the authorize,
+                 heartbeat and settle 503s
   LINES_JSON:    gcloud logging read --format=json of the app's lines
 Exits 0 when every 503 is paired, 1 when any is not (printing those), 2 on
-unreadable input or setting, and 3 when more heartbeat 503s are paired than
-the allowance excuses (no read of the lines can pass that).
+unreadable input or setting, and 3 when more heartbeat or settle 503s are
+paired than their allowance excuses (no read of the lines can pass that).
 """
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import re
@@ -77,12 +99,16 @@ import sys
 from collections import Counter
 from collections.abc import Mapping
 from typing import Any
+from urllib.parse import urlsplit
 
 LINE_PREFIX = "INFO trusted_router.routes.internal.gateway billing.lease_headroom_unavailable "
 REBALANCE_BUSY_LINE_PREFIX = "INFO trusted_router.routes.internal.gateway billing.credit_rebalance_busy "
 STRICT_BUDGET_BUSY_LINE_PREFIX = "INFO trusted_router.routes.internal.gateway billing.strict_budget_busy "
 HEADROOM_RACED_LINE_PREFIX = "INFO trusted_router.routes.internal.gateway billing.credit_headroom_raced "
 HEARTBEAT_OWNER_RETRY_LINE_PREFIX = "INFO trusted_router.routes.internal.gateway billing.heartbeat_owner_retry "
+SETTLE_FRONTDOOR_FAILED_LINE_PREFIX = (
+    "INFO trusted_router.routes.settlements billing.settle_frontdoor_failed "
+)
 #: The lines that excuse an authorize 503, by the name the report gives each.
 LINE_PREFIXES = {
     "lease headroom": LINE_PREFIX,
@@ -92,21 +118,41 @@ LINE_PREFIXES = {
 }
 #: The line that excuses a heartbeat 503.
 HEARTBEAT_LINE_PREFIXES = {"heartbeat owner retry": HEARTBEAT_OWNER_RETRY_LINE_PREFIX}
+#: The line that excuses a settle 503.
+SETTLE_LINE_PREFIXES = {"settle frontdoor failed": SETTLE_FRONTDOOR_FAILED_LINE_PREFIX}
 #: How many paired heartbeat 503s one gate call (one region's candidate
 #: revision) may excuse.
 #: 2026-12-01..05 saw five owner retries fleet-wide in five days, one of
 #: them during a rollout.
 HEARTBEAT_OWNER_RETRY_ALLOWANCE = 3
+#: How many paired settle 503s one gate call (one region's candidate
+#: revision) may excuse.
+SETTLE_UNAVAILABLE_ALLOWANCE = 3
 #: Which lines may excuse a 503 of each route.
 KINDS_BY_ROUTE = {
     "authorize": tuple(LINE_PREFIXES),
     "heartbeat": tuple(HEARTBEAT_LINE_PREFIXES),
+    "settle": tuple(SETTLE_LINE_PREFIXES),
 }
-_ALL_LINE_PREFIXES = {**LINE_PREFIXES, **HEARTBEAT_LINE_PREFIXES}
+_ALL_LINE_PREFIXES = {**LINE_PREFIXES, **HEARTBEAT_LINE_PREFIXES, **SETTLE_LINE_PREFIXES}
+_ROUTE_BY_KIND = {kind: route for route, kinds in KINDS_BY_ROUTE.items() for kind in kinds}
 _LINE_TRACE = re.compile(r"(?:^|\s)trace=([0-9a-f]{32})(?:\s|$)")
 _REQUEST_TRACE = re.compile(r"^projects/[^/]+/traces/([0-9a-fA-F]{32})$")
-# The gate's read of the designed 503s, as Logging's =~ (a search) takes it.
-_REQUEST_ROUTE = re.compile(r"/internal/gateway/(authorize|heartbeat)([?].*)?$")
+_EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
+_TIMESTAMP = re.compile(
+    r"\A([0-9]{4}-[0-9]{2}-[0-9]{2})[Tt]([0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,9}))?([Zz]|[+-][0-9]{2}:[0-9]{2})\Z"
+)
+_LATENCY = re.compile(r"\A([0-9]+)(?:\.([0-9]{1,9}))?s\Z")
+# Exact URL paths of the designed 503 routes; parsed from the URL's path alone
+# so a query string or prefix path can never match.
+_ROUTE_PATHS = {
+    "/internal/gateway/authorize": "authorize",
+    "/v1/internal/gateway/authorize": "authorize",
+    "/internal/gateway/heartbeat": "heartbeat",
+    "/v1/internal/gateway/heartbeat": "heartbeat",
+    "/internal/gateway/settle": "settle",
+    "/v1/internal/gateway/settle": "settle",
+}
 
 
 def request_trace(entry: dict[str, Any]) -> str | None:
@@ -114,13 +160,28 @@ def request_trace(entry: dict[str, Any]) -> str | None:
     return match.group(1).lower() if match else None
 
 
+def request_status(entry: dict[str, Any]) -> int | None:
+    """The HTTP status code of a request log entry, or None when absent or
+    not an integer."""
+    http = entry.get("httpRequest")
+    status = http.get("status") if isinstance(http, dict) else None
+    return status if type(status) is int else None
+
+
 def request_route(entry: dict[str, Any]) -> str | None:
-    """The route of a request log entry by its URL: authorize or heartbeat,
-    or None for any other URL (or none), which no line excuses."""
+    """The route of a request log entry by its URL path: authorize, heartbeat
+    or settle, or None for any other URL (or none), which no line excuses."""
     http = entry.get("httpRequest")
     url = http.get("requestUrl") if isinstance(http, dict) else None
-    match = _REQUEST_ROUTE.search(url) if isinstance(url, str) else None
-    return match.group(1) if match else None
+    if not isinstance(url, str):
+        return None
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return None
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.fragment:
+        return None
+    return _ROUTE_PATHS.get(parsed.path)
 
 
 def line_kind(entry: dict[str, Any]) -> str | None:
@@ -141,31 +202,132 @@ def line_trace(entry: dict[str, Any]) -> str | None:
     return match.group(1) if match else None
 
 
+def parse_timestamp_ns(raw: Any) -> int | None:
+    """An RFC 3339 timestamp string as integer nanoseconds since the Unix
+    epoch, or None when absent or malformed."""
+    if not isinstance(raw, str):
+        return None
+    match = _TIMESTAMP.match(raw)
+    if not match:
+        return None
+    date_part, time_part, frac, tz = match.groups()
+    offset = "+00:00" if tz in {"Z", "z"} else tz
+    try:
+        base = dt.datetime.fromisoformat(f"{date_part}T{time_part}{offset}")
+    except ValueError:
+        return None
+    delta = base - _EPOCH
+    whole_seconds = delta.days * 86400 + delta.seconds
+    nanos = int((frac or "").ljust(9, "0"), 10)
+    return whole_seconds * 1_000_000_000 + nanos
+
+
+def format_timestamp_ns(ns: int) -> str:
+    """Format integer nanoseconds since the Unix epoch as RFC 3339 UTC."""
+    whole_seconds, nanos = divmod(ns, 1_000_000_000)
+    try:
+        stamp = (_EPOCH + dt.timedelta(seconds=whole_seconds)).replace(tzinfo=None).isoformat(
+            timespec="seconds"
+        )
+    except OverflowError as exc:
+        raise ValueError(f"timestamp out of range: {ns}") from exc
+    if nanos % 1000 == 0:
+        return f"{stamp}.{nanos // 1000:06d}Z"
+    return f"{stamp}.{nanos:09d}Z"
+
+
+def request_latency_ns(entry: dict[str, Any]) -> int | None:
+    """The non-negative httpRequest.latency duration in integer nanoseconds,
+    or None when absent or malformed."""
+    http = entry.get("httpRequest")
+    raw = http.get("latency") if isinstance(http, dict) else None
+    if not isinstance(raw, str):
+        return None
+    match = _LATENCY.match(raw)
+    if not match:
+        return None
+    whole, frac = match.groups()
+    return int(whole, 10) * 1_000_000_000 + int((frac or "").ljust(9, "0"), 10)
+
+
+def request_window_ns(entry: dict[str, Any]) -> tuple[int, int] | None:
+    """The [start, start + latency] lifetime window of a request log entry in
+    nanoseconds, or None when start or latency is missing or invalid."""
+    start = parse_timestamp_ns(entry.get("timestamp"))
+    latency = request_latency_ns(entry)
+    if start is None or latency is None:
+        return None
+    return start, start + latency
+
+
+def _eligible_request(entry: dict[str, Any]) -> tuple[str, str, int, int] | None:
+    if request_status(entry) != 503:
+        return None
+    trace = request_trace(entry)
+    route = request_route(entry)
+    window = request_window_ns(entry)
+    if trace is None or route is None or window is None:
+        return None
+    return trace, route, window[0], window[1]
+
+
+def line_cutoff(requests: list[dict[str, Any]], base_cutoff: str) -> str:
+    """The upper bound for a mark-line read: the later of base_cutoff
+    (cutoff + grace) and the latest end (start + latency) among the eligible
+    requests read on that attempt."""
+    base_ns = parse_timestamp_ns(base_cutoff)
+    if base_ns is None:
+        raise ValueError(f"invalid line cutoff: {base_cutoff!r}")
+    latest_ns = base_ns
+    for entry in requests:
+        eligible = _eligible_request(entry)
+        if eligible is not None and eligible[3] > latest_ns:
+            latest_ns = eligible[3]
+    if latest_ns == base_ns:
+        return base_cutoff
+    return format_timestamp_ns(latest_ns)
+
+
 def pair(
     requests: list[dict[str, Any]], lines: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], Counter[str]]:
     """The request-log 503s that no line excuses, and how many each kind of
-    line excused. A 503 is excused only by a line its route allows
-    (KINDS_BY_ROUTE)."""
-    available: Counter[tuple[str, str]] = Counter()
-    for entry in lines:
-        kind, trace = line_kind(entry), line_trace(entry)
-        if kind is not None and trace is not None:
-            available[(trace, kind)] += 1
-    left: list[dict[str, Any]] = []
+    line excused. A mark excuses a 503 only when it has the same trace, is
+    allowed by the request's route (KINDS_BY_ROUTE), and its timestamp lies in
+    [request start, request start + latency]. Matching is one-to-one:
+    a mark falling in no visible request's window excuses nothing, and one
+    falling in two or more visible requests' windows with its trace excuses
+    neither."""
+    by_trace_route: dict[tuple[str, str], list[tuple[int, int, int]]] = {}
+    for index, entry in enumerate(requests):
+        eligible = _eligible_request(entry)
+        if eligible is not None:
+            trace, route, start, end = eligible
+            by_trace_route.setdefault((trace, route), []).append((index, start, end))
+
+    matched: set[int] = set()
     excused: Counter[str] = Counter()
-    for entry in requests:
-        trace = request_trace(entry)
-        allowed = KINDS_BY_ROUTE.get(request_route(entry) or "", ())
-        kind = next(
-            (kind for kind in allowed if trace is not None and available[(trace, kind)] > 0),
-            None,
-        )
-        if trace is not None and kind is not None:
-            available[(trace, kind)] -= 1
-            excused[kind] += 1
-        else:
-            left.append(entry)
+    for entry in lines:
+        kind = line_kind(entry)
+        trace = line_trace(entry)
+        ts = parse_timestamp_ns(entry.get("timestamp"))
+        if kind is None or trace is None or ts is None:
+            continue
+        route = _ROUTE_BY_KIND[kind]
+        candidates = [
+            index
+            for index, start, end in by_trace_route.get((trace, route), ())
+            if start <= ts <= end
+        ]
+        if len(candidates) != 1:
+            continue
+        req_index = candidates[0]
+        if req_index in matched:
+            continue
+        matched.add(req_index)
+        excused[kind] += 1
+
+    left = [entry for index, entry in enumerate(requests) if index not in matched]
     return left, excused
 
 
@@ -177,10 +339,21 @@ def unpaired(requests: list[dict[str, Any]], lines: list[dict[str, Any]]) -> lis
 def _load(path: str) -> list[dict[str, Any]]:
     with open(path, encoding="utf-8") as handle:
         text = handle.read().strip()
-    data = json.loads(text) if text else []
+    if not text:
+        raise ValueError(f"{path}: empty input; expected a JSON list of log entries")
+    data = json.loads(text)
     if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
         raise ValueError(f"{path}: expected a JSON list of log entries")
     return data
+
+
+def _allowance(environ: Mapping[str, str], env_var: str, default: int) -> int:
+    raw = environ.get(env_var, "").strip()
+    if not raw:
+        return default
+    if not raw.isascii() or not raw.isdigit():
+        raise ValueError(f"{env_var}={raw!r}: expected a whole number of 0 or more")
+    return int(raw, 10)
 
 
 def heartbeat_retry_allowance(environ: Mapping[str, str]) -> int:
@@ -188,22 +361,42 @@ def heartbeat_retry_allowance(environ: Mapping[str, str]) -> int:
     more; unset or empty is HEARTBEAT_OWNER_RETRY_ALLOWANCE. Anything else
     raises ValueError, which the gate reports as a setting it could not read
     (exit 2), not as an unpaired 503 it would retry."""
-    raw = environ.get("TR_BILLING_5XX_HEARTBEAT_RETRY_ALLOWANCE", "").strip()
-    if not raw:
-        return HEARTBEAT_OWNER_RETRY_ALLOWANCE
-    if not raw.isascii() or not raw.isdigit():
-        raise ValueError(
-            f"TR_BILLING_5XX_HEARTBEAT_RETRY_ALLOWANCE={raw!r}: expected a whole number of 0 or more"
-        )
-    return int(raw)
+    return _allowance(
+        environ, "TR_BILLING_5XX_HEARTBEAT_RETRY_ALLOWANCE", HEARTBEAT_OWNER_RETRY_ALLOWANCE
+    )
+
+
+def settle_unavailable_allowance(environ: Mapping[str, str]) -> int:
+    """TR_BILLING_5XX_SETTLE_UNAVAILABLE_ALLOWANCE, a whole number of 0 or
+    more; unset or empty is SETTLE_UNAVAILABLE_ALLOWANCE. Anything else
+    raises ValueError, which the gate reports as a setting it could not read
+    (exit 2), not as an unpaired 503 it would retry."""
+    return _allowance(
+        environ, "TR_BILLING_5XX_SETTLE_UNAVAILABLE_ALLOWANCE", SETTLE_UNAVAILABLE_ALLOWANCE
+    )
 
 
 def main(argv: list[str]) -> int:
+    if len(argv) == 3 and argv[1] == "--count":
+        try:
+            print(len(_load(argv[2])))
+        except (OSError, ValueError) as exc:
+            print(f"unreadable gate input: {exc}", file=sys.stderr)
+            return 2
+        return 0
+    if len(argv) == 4 and argv[1] == "--line-cutoff":
+        try:
+            print(line_cutoff(_load(argv[2]), argv[3]))
+        except (OSError, ValueError) as exc:
+            print(f"unreadable gate input: {exc}", file=sys.stderr)
+            return 2
+        return 0
     if len(argv) != 3:
         print("usage: billing_5xx_lease_headroom.py REQUESTS_JSON LINES_JSON", file=sys.stderr)
         return 2
     try:
-        allowance = heartbeat_retry_allowance(os.environ)
+        hb_allowance = heartbeat_retry_allowance(os.environ)
+        settle_allowance = settle_unavailable_allowance(os.environ)
     except ValueError as exc:
         print(f"unreadable gate setting: {exc}")
         return 2
@@ -213,29 +406,39 @@ def main(argv: list[str]) -> int:
         print(f"unreadable gate input: {exc}", file=sys.stderr)
         return 2
     left, excused = pair(requests, lines)
+    authorizes = [entry for entry in requests if request_route(entry) == "authorize"]
+    authorizes_left = [entry for entry in left if request_route(entry) == "authorize"]
     heartbeats = [entry for entry in requests if request_route(entry) == "heartbeat"]
     heartbeats_left = [entry for entry in left if request_route(entry) == "heartbeat"]
-    authorizes = len(requests) - len(heartbeats)
-    authorizes_left = len(left) - len(heartbeats_left)
+    settles = [entry for entry in requests if request_route(entry) == "settle"]
+    settles_left = [entry for entry in left if request_route(entry) == "settle"]
     kinds = ", ".join(f"{kind}: {excused[kind]}" for kind in LINE_PREFIXES)
-    print(f"authorize 503s: {authorizes}, paired with a line of the app: "
-          f"{authorizes - authorizes_left} ({kinds}), unpaired: {authorizes_left}")
+    print(f"authorize 503s: {len(authorizes)}, paired with a line of the app: "
+          f"{len(authorizes) - len(authorizes_left)} ({kinds}), unpaired: {len(authorizes_left)}")
     if heartbeats:
         print(f"heartbeat 503s: {len(heartbeats)}, paired with an owner-retry line: "
               f"{len(heartbeats) - len(heartbeats_left)}, unpaired: {len(heartbeats_left)}")
+    if settles:
+        print(f"settle 503s: {len(settles)}, paired with a frontdoor-failed line: "
+              f"{len(settles) - len(settles_left)}, unpaired: {len(settles_left)}")
     for entry in left:
         http = entry.get("httpRequest") or {}
         print(f"unpaired 503: {entry.get('timestamp')} {http.get('requestUrl')} "
               f"{http.get('status')} trace={entry.get('trace') or '-'}")
-    # Over the allowance is final, so it fails before any line retry: only a
-    # heartbeat 503 read once above can be excused (KINDS_BY_ROUTE), so more
-    # than the allowance of them already exist, and passing would need every
-    # one of them paired, which is this same verdict. (A later read of the
-    # lines may hold fewer, its --limit taking the newest; it still cannot
-    # pass.)
-    if excused["heartbeat owner retry"] > allowance:
+    # Over the allowance is final, so it fails before any retry: only a 503
+    # for this route can be excused (KINDS_BY_ROUTE), and logs only grow, so
+    # more than the allowance of them already exist and no later re-read of
+    # requests and lines can pass them all.
+    over_allowance = False
+    if excused["heartbeat owner retry"] > hb_allowance:
         print(f"heartbeat owner-retry 503s: {excused['heartbeat owner retry']}, "
-              f"more than the {allowance} one region's rollout may excuse")
+              f"more than the {hb_allowance} one region's rollout may excuse")
+        over_allowance = True
+    if excused["settle frontdoor failed"] > settle_allowance:
+        print(f"settle frontdoor-failed 503s: {excused['settle frontdoor failed']}, "
+              f"more than the {settle_allowance} one region's rollout may excuse")
+        over_allowance = True
+    if over_allowance:
         return 3
     if left:
         return 1

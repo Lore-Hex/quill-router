@@ -100,7 +100,7 @@ policy:
   forced shard-count reload failed) or followed a failed debt-mark heal. More lines than 503s pages too,
   because a line written without its 503 could hide a real one. The deploy
   gate (`scripts/deploy/assert_no_billing_5xx.sh`) draws the same line per
-  request, by trace.
+  request, by trace and request lifetime.
 - "TR Gateway: credit rebalance busy" opens an incident when more than two
   rebalance-busy 503s land in ten minutes, or more than five in an hour. The
   policy above no longer pages on them, so this one bounds them. See "Credit
@@ -128,7 +128,14 @@ policy:
   policy as well. "TR Gateway: settle unavailable surge" opens an incident
   when more than two marked settle 503s land in ten minutes, or more than
   five in an hour (the baseline is about one a week); read the lines'
-  `reason=` first.
+  `reason=` first. The deploy gate (`scripts/deploy/assert_no_billing_5xx.sh`)
+  excuses a settle 503 only when paired by trace and request lifetime with
+  `billing.settle_frontdoor_failed` (written at the route boundary only when
+  the fast-path front door answered `failed` to a leased snapshot settle),
+  capped at three per region per rollout
+  (`TR_BILLING_5XX_SETTLE_UNAVAILABLE_ALLOWANCE`). An unmarked settle 503 gets
+  the mark-ingestion retries before failing; refund 503s and other settle 5xx
+  still fail at once.
 - A run of `503`s from one instance id, each with tens of seconds of latency
   and "connection to the instance had an error", while that instance's own
   output stops and its CPU stays flat, is a process whose event loop stopped
