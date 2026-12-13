@@ -33,6 +33,7 @@ def test_new_featherless_routes_cannot_qualify_with_only_http_200():
 
 @pytest.fixture
 def catalog(monkeypatch, tmp_path):
+    monkeypatch.setenv("TR_FEATHERLESS_DISCOVER", "1")
     committed = json.loads(featherless.MANIFEST_PATH.read_text())
     # These tests replay Featherless's API from the committed routes. A route
     # the hourly refresh holds as unserved is still listed by Featherless, so
@@ -199,6 +200,15 @@ def test_incomplete_pagination_refuses_partial_listing(monkeypatch, broken):
     monkeypatch.setattr(featherless, "fetch_json", listing)
     with pytest.raises(RuntimeError, match="featherless:"):
         featherless._listed_candidates("test-key")
+
+
+def test_hourly_refresh_reads_only_curated_and_existing_details(monkeypatch, catalog):
+    monkeypatch.delenv("TR_FEATHERLESS_DISCOVER")
+    details, _, requests, _ = catalog
+    featherless.fetch()
+    assert Counter(requests) == Counter(
+        f"{featherless.URL}/{quote(native, safe='')}" for native in details
+    )
 
 
 def test_fetch_keeps_committed_models_outside_discovery_window(catalog):

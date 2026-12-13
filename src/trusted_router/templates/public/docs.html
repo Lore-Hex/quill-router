@@ -169,7 +169,8 @@ response = client.chat.completions.create(
 </section>
 
 <section id="featherless" style="margin-top:48px">
-  <h2>Featherless on demand</h2>
+  <h2>{{ topic("featherless", "Featherless on demand") }}</h2>
+  <p><a href="/providers/featherless/models">Browse the Featherless community directory</a> for a searchable snapshot of model IDs.</p>
   <p>Find the exact publisher and model name on <a href="https://featherless.ai/models">Featherless</a>. In <a href="/chat">Chat</a>, paste <code>featherless/HuggingFaceH4/zephyr-7b-beta</code> into the model picker and select <strong>Check Featherless price</strong>. Names are case-sensitive.</p>
   <p>For a programmatic price check, use <a href="https://trustedrouter.com/v1/models?featherless=HuggingFaceH4%2Fzephyr-7b-beta"><code>GET https://trustedrouter.com/v1/models?featherless=HuggingFaceH4/zephyr-7b-beta</code></a>. An empty list means this name is unavailable.</p>
   <p>Send the returned ID to <code>POST /v1/chat/completions</code> using TrustedRouter credits:</p>

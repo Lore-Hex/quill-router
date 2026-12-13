@@ -15,20 +15,17 @@ from threading import BoundedSemaphore
 from typing import Any
 from urllib.parse import quote
 
-import httpx
-
 from trusted_router.catalog_data import Model, ModelEndpoint
-from trusted_router.errors import api_error
 from trusted_router.pricing import _customer_price, _flat_tier
 from trusted_router.provider_contracts import provider_route_reviewed_hold
 from trusted_router.provider_lifecycle import provider_model_retired
-from trusted_router.types import ErrorType
 
 PREFIX = "featherless/"
 SUFFIX = "@featherless/prepaid"
 SNAPSHOT_REASON = "featherless_quote"
 _COMPONENT = r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}"
 _NATIVE = re.compile(rf"{_COMPONENT}/{_COMPONENT}")
+_CREDENTIAL_SHAPED = re.compile(r"(?:^|/)(?:hf_|sk-|gh[pors]_|AIza|AKIA)[A-Za-z0-9_-]{20,}")
 _BOUND: ContextVar[ModelEndpoint | None] = ContextVar("featherless_quote", default=None)
 _LOOKUPS = BoundedSemaphore(8)
 _DISCOVERY = BoundedSemaphore(2)
@@ -42,6 +39,13 @@ def _regular() -> dict[str, str]:
 
 
 def _fetch(native: str, *, discovery: bool) -> Any:
+    # Catalog readers include the offline billing verifier. They must not
+    # import HTTP, storage or application modules to read a catalog.
+    import httpx
+
+    from trusted_router.errors import api_error
+    from trusted_router.types import ErrorType
+
     # An anonymous GET to one fixed host. Never forward user headers, the
     # inference key, prompt, or provider credentials. Bound work on a cold miss.
     capacity = _DISCOVERY if discovery else _LOOKUPS
@@ -137,7 +141,8 @@ def _parse(native: str, row: Any) -> ModelEndpoint | None:
 
 def _quote(mid: str, *, discovery: bool) -> ModelEndpoint | None:
     native = mid[len(PREFIX):]
-    if (not _NATIVE.fullmatch(native) or ".." in native or "./" in native or native.endswith(".")):
+    if (not _NATIVE.fullmatch(native) or ".." in native or "./" in native or native.endswith(".")
+            or _CREDENTIAL_SHAPED.search(native)):
         return None
     canonical = _regular().get(native)
     if (provider_route_reviewed_hold("featherless", canonical or mid, native)
