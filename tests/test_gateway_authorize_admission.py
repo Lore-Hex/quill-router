@@ -24,13 +24,12 @@ def _request() -> Request:
     return Request({"type": "http", "method": "POST", "path": "/", "headers": []})
 
 
-def _body(subject: str, *, stream: bool | None = None) -> GatewayAuthorizeRequest:
+def _body(subject: str) -> GatewayAuthorizeRequest:
     return GatewayAuthorizeRequest(
         api_key_lookup_hash=subject,
         model="anthropic/claude-haiku-4.5",
         estimated_input_tokens=1,
         max_output_tokens=1,
-        stream=stream,
     )
 
 
@@ -242,23 +241,46 @@ def _authorize_admission_uses(tree: ast.Module) -> list[tuple[str, str]]:
     uses: list[tuple[str, str]] = []
 
     def walk(node: ast.AST, parent: ast.AST | None, grandparent: ast.AST | None, scope: str) -> None:
-        if isinstance(node, ast.Name) and node.id == "_AUTHORIZE_ADMISSION":
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            module_parts = (
+                node.module.split(".") if isinstance(node, ast.ImportFrom) and node.module else []
+            )
+            if "_AUTHORIZE_ADMISSION" in module_parts or any(
+                "_AUTHORIZE_ADMISSION" in alias.name.split(".") or alias.asname == "_AUTHORIZE_ADMISSION"
+                for alias in node.names
+            ):
+                uses.append((scope, "import"))
+            return
+        if isinstance(node, ast.Attribute) and node.attr == "_AUTHORIZE_ADMISSION":
+            uses.append((scope, "attribute"))
+        elif isinstance(node, ast.Name) and node.id == "_AUTHORIZE_ADMISSION":
             if (
                 isinstance(parent, ast.Attribute) and parent.value is node
                 and isinstance(parent.ctx, ast.Load)
                 and isinstance(grandparent, ast.Call) and grandparent.func is parent
             ):
                 kind = parent.attr
-            elif isinstance(node.ctx, ast.Store) and (
-                (isinstance(parent, ast.Assign) and node in parent.targets)
-                or (isinstance(parent, ast.AnnAssign) and parent.target is node and parent.value is not None)
+            elif (
+                grandparent is tree
+                and isinstance(node.ctx, ast.Store)
+                and (
+                    (isinstance(parent, ast.Assign) and len(parent.targets) == 1 and parent.targets[0] is node)
+                    or (isinstance(parent, ast.AnnAssign) and parent.target is node)
+                )
+                and isinstance(parent.value, ast.Call)
+                and isinstance(parent.value.func, ast.Name)
+                and parent.value.func.id == "KeyedConcurrencyAdmission"
             ):
                 kind = "assign"
             else:
                 kind = "other"
             uses.append((scope, kind))
             return
-        next_scope = node.name if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else scope
+        next_scope = (
+            node.name
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            else scope
+        )
         for child in ast.iter_child_nodes(node):
             walk(child, node, parent, next_scope)
 
@@ -328,10 +350,6 @@ def _authorize_gateway_in_flight_messages_from_source(source: str) -> set[str]:
     return {msg_arg.body.value, msg_arg.orelse.value}
 
 
-def _authorize_gateway_in_flight_messages(gateway_path: Path) -> set[str]:
-    return _authorize_gateway_in_flight_messages_from_source(gateway_path.read_text(encoding="utf-8"))
-
-
 def _go_in_flight_pin(go_path: Path) -> tuple[str, set[str]]:
     """Read the in-flight refusal type and exact message set from shadow_full.go."""
     go = go_path.read_text(encoding="utf-8")
@@ -375,8 +393,8 @@ def test_edge_full_shadow_reads_this_refusal_by_its_type_and_message(
 
     The source pin here covers the top-level in-flight gate statement in
     authorize_gateway and every reference to _AUTHORIZE_ADMISSION in
-    gateway.py, not unrelated refusals elsewhere, which other comparisons
-    cover."""
+    gateway.py, not unrelated refusals elsewhere, which other comparisons cover.
+    Dynamic lookups (globals()) and logic inside other modules are out of scope."""
     root = Path(__file__).resolve().parents[1]
     requests_message = "Too many concurrent requests for this API key"
     reserves_message = "Too many concurrent reserves for this API key"
@@ -444,7 +462,7 @@ def test_edge_full_shadow_reads_this_refusal_by_its_type_and_message(
                     await gateway.authorize_gateway(_request(), _body(subject), settings)
                 with pytest.raises(HTTPException) as stream_raised:
                     await gateway.authorize_gateway(
-                        _request(), _body(subject, stream=True), settings
+                        _request(), _body(subject).model_copy(update={"stream": True}), settings
                     )
                 assert gateway._AUTHORIZE_ADMISSION.count(subject) == limit
             finally:
@@ -575,70 +593,28 @@ def test_edge_full_shadow_reads_this_refusal_by_its_type_and_message(
 
         return asyncio.run(run())
 
-    # 1. Unnarrowed refusals at the real default limit (default and streaming).
-    default_errors = _saturate_refusal(
-        "lookup-admission-edge-pin-default",
-        default_settings,
-        default_limit,
-        requests_message,
-    )
-
-    # 2. Narrowed refusal at the real default limit under reserve pressure.
     default_narrowed_settings = default_settings.model_copy(update={
         "storage_backend": "spanner-clickhouse",
         "gateway_authorize_reserve_backpressure": True,
     })
-    default_narrowed_error = _under_pressure_refusal(
-        "lookup-admission-edge-pin-default-narrowed",
-        default_narrowed_settings,
-        2,
-        reserves_message,
-    )
-
-    # 3. Narrowed refusal at a configured limit of four under reserve pressure.
-    limit_four_settings = default_narrowed_settings.model_copy(update={
-        "gateway_authorize_max_in_flight_per_key": 4,
-    })
-    limit_four_narrowed_error = _under_pressure_refusal(
-        "lookup-admission-edge-pin-limit-four-narrowed",
-        limit_four_settings,
-        2,
-        reserves_message,
-    )
-
-    # 4. Configured limit of one under active reserve pressure: narrowing applies
-    # only above two, so limit one still emits the requests message, never reserves.
-    limit_one_settings = default_narrowed_settings.model_copy(update={
-        "gateway_authorize_max_in_flight_per_key": 1,
-    })
-    limit_one_error = _under_pressure_refusal(
-        "lookup-admission-edge-pin-limit-one",
-        limit_one_settings,
-        1,
-        requests_message,
-    )
-
-    # 5. Pressure begins while four of the key are already admitted: the fifth gets
-    # the reserves message while all four remain admitted and complete normally,
-    # both below and at the configured limit.
-    default_late_pressure_error = _late_pressure_refusal(
-        "lookup-admission-edge-pin-above-narrowed",
-        default_narrowed_settings,
-        reserves_message,
-    )
-    limit_four_late_pressure_error = _late_pressure_refusal(
-        "lookup-admission-edge-pin-limit-four-late-pressure",
-        limit_four_settings,
-        reserves_message,
-    )
+    limit_four_settings = default_narrowed_settings.model_copy(update={"gateway_authorize_max_in_flight_per_key": 4})
+    limit_one_settings = default_narrowed_settings.model_copy(update={"gateway_authorize_max_in_flight_per_key": 1})
 
     refusals = [
-        *default_errors,
-        default_narrowed_error,
-        limit_four_narrowed_error,
-        limit_one_error,
-        default_late_pressure_error,
-        limit_four_late_pressure_error,
+        # 1. Unnarrowed refusals at the real default limit (default and streaming).
+        *_saturate_refusal("lookup-admission-edge-pin-default", default_settings, default_limit, requests_message),
+        # 2. Narrowed refusal at the real default limit under reserve pressure.
+        _under_pressure_refusal("lookup-admission-edge-pin-default-narrowed", default_narrowed_settings, 2, reserves_message),
+        # 3. Narrowed refusal at a configured limit of four under reserve pressure.
+        _under_pressure_refusal("lookup-admission-edge-pin-limit-four-narrowed", limit_four_settings, 2, reserves_message),
+        # 4. Configured limit of one under active reserve pressure: narrowing applies
+        # only above two, so limit one still emits the requests message, never reserves.
+        _under_pressure_refusal("lookup-admission-edge-pin-limit-one", limit_one_settings, 1, requests_message),
+        # 5. Pressure begins while four of the key are already admitted: the fifth gets
+        # the reserves message while all four remain admitted and complete normally,
+        # both below and at the configured limit.
+        _late_pressure_refusal("lookup-admission-edge-pin-above-narrowed", default_narrowed_settings, reserves_message),
+        _late_pressure_refusal("lookup-admission-edge-pin-limit-four-late-pressure", limit_four_settings, reserves_message),
     ]
     produced_types = {err["type"] for err in refusals}
     produced_messages = {err["message"] for err in refusals}
@@ -648,8 +624,8 @@ def test_edge_full_shadow_reads_this_refusal_by_its_type_and_message(
     assert produced_messages == go_messages
     assert "Rate limit exceeded" not in go_messages
 
-    gate_messages = _authorize_gateway_in_flight_messages(root / "src/trusted_router/routes/internal/gateway.py")
-    assert gate_messages == go_messages
+    gateway_src = (root / "src/trusted_router/routes/internal/gateway.py").read_text(encoding="utf-8")
+    assert _authorize_gateway_in_flight_messages_from_source(gateway_src) == go_messages
 
 
 def test_authorize_gateway_in_flight_source_pin_accepts_and_rejects_constructions() -> None:
@@ -690,6 +666,13 @@ def test_authorize_gateway_in_flight_source_pin_accepts_and_rejects_construction
         "        _AUTHORIZE_ADMISSION.release(subject)\n"
     )
     assert _authorize_gateway_in_flight_messages_from_source(canonical_src) == expected_messages
+    assert _authorize_gateway_in_flight_messages_from_source(
+        canonical_src.replace(
+            "_AUTHORIZE_ADMISSION = KeyedConcurrencyAdmission()",
+            "_AUTHORIZE_ADMISSION: KeyedConcurrencyAdmission = KeyedConcurrencyAdmission(max_subjects=4096)",
+            1,
+        )
+    ) == expected_messages
 
     # Reformatting, comments, and extra logger fields or logger calls inside the gate pass.
     reformatted_block = (
@@ -846,6 +829,16 @@ def test_authorize_gateway_in_flight_source_pin_accepts_and_rejects_construction
             '"limit": limit,\n', '"limit": limit,\n            "count": _AUTHORIZE_ADMISSION.count(subject),\n', 1,
         )),
         ("module-level counter alias", canonical_src + "\n_COUNTER = _AUTHORIZE_ADMISSION\n"),
+        ("chained initialization alias", canonical_src.replace(
+            "_AUTHORIZE_ADMISSION = KeyedConcurrencyAdmission()",
+            "_COUNTER = _AUTHORIZE_ADMISSION = KeyedConcurrencyAdmission()", 1,
+        )),
+        ("reverse initialization alias", canonical_src.replace(
+            "_AUTHORIZE_ADMISSION = KeyedConcurrencyAdmission()",
+            "_COUNTER = KeyedConcurrencyAdmission()\n_AUTHORIZE_ADMISSION = _COUNTER", 1,
+        )),
+        ("qualified attribute reference", canonical_src + "\n_COUNTER = gateway._AUTHORIZE_ADMISSION\n"),
+        ("import naming counter", canonical_src + "\nfrom trusted_router.routes.internal.gateway import _AUTHORIZE_ADMISSION as _COUNTER\n"),
     ]
     for label, src in counter_use_variants:
         with pytest.raises(AssertionError) as raised:
