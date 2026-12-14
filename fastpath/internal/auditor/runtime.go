@@ -27,6 +27,8 @@ type Store interface {
 	ReadDrainSince(ctx context.Context, ref store.LeaseRef, cursor time.Time) ([]store.DrainRow, time.Time, error)
 	Reap(ctx context.Context, ref store.LeaseRef, readVersion int64, tick time.Time, r store.ReapRow) (store.Refusal, time.Time, error)
 	CloseLease(ctx context.Context, ref store.LeaseRef, readVersion int64, drainRead, now time.Time) (store.CloseResult, error)
+	ScanUnretired(ctx context.Context, after store.LeaseRef, limit int) ([]store.LeaseRef, error)
+	RetireLease(ctx context.Context, ref store.LeaseRef) (store.RetireResult, error)
 }
 
 // RecordLog publishes the record topic (settlelog.Records): a reap's full
@@ -111,15 +113,28 @@ type Config struct {
 	// DrainOverdue is how long past its expiry plus MaxLife plus Grace, by
 	// when every hold of a lease has had its time, a lease may still be
 	// draining before a person is told (AlertDrainOverdue), once per lease
-	// a member holds; 0 tells no one.
+	// a member holds, and also how long past its closed_at a closed lease
+	// kept from retiring by an open row may wait before the retirement sweep
+	// tells of it (AlertRetireOverdue) with that row's authorization id; 0
+	// tells no one.
 	DrainOverdue time.Duration
 	// Records takes the full records of the reaps the runtime makes, and
 	// Wait bounds how long one's publish is waited for.
 	Records RecordLog
 	Wait    time.Duration
 	// Clock is the member's clock, which says when it saw a drain's end
-	// condition hold.
+	// condition hold and when periodic sweeps are due.
 	Clock func() time.Time
+	// RetireEvery is how often the retirement sweep checks closed leases not
+	// yet retired, RetireLimit leases a page; 0 uses DefaultRetireEvery and
+	// DefaultRetireLimit. RetireClock, when set, is the retirement sweep's
+	// clock (Clock otherwise); RetireTick, when set, wakes the retirement
+	// sweep loop in place of a wall-clock ticker; once it is closed, the loop
+	// waits for its context alone.
+	RetireEvery time.Duration
+	RetireLimit int
+	RetireClock func() time.Time
+	RetireTick  <-chan time.Time
 
 	// The tests' own: each Store call's deadline (StoreDeadline), how long
 	// a call may be under way (CommitStall), a slow round's
@@ -189,6 +204,13 @@ type Runtime struct {
 	// calls are the Store calls under way, which the watchdog reads.
 	calls   *inFlight
 	journal *journal
+
+	// The retirement sweep's state: when the last sweep began, which kept
+	// leases have been paged overdue, and cumulative sweep counts.
+	retireMu    sync.Mutex
+	retireLast  time.Time
+	retireTold  map[string]bool
+	retireTotal RetireCounts
 }
 
 // held is a lease at the runtime: its member, and the records handled since
@@ -228,7 +250,7 @@ type handled struct {
 func New(cfg Config) (*Runtime, error) {
 	if cfg.Store == nil || cfg.Skew < 0 || cfg.CommitEvery <= 0 || cfg.MaxBatch < 1 || cfg.Retry <= 0 ||
 		cfg.ForgetAfter < 0 || cfg.Grace < 0 || cfg.MaxLife <= 0 || cfg.DrainOverdue < 0 || cfg.Records == nil ||
-		cfg.Wait <= 0 {
+		cfg.Wait <= 0 || cfg.RetireEvery < 0 || cfg.RetireLimit < 0 {
 		return nil, errors.New("auditor: a runtime needs a store, a skew allowance, a commit interval, a batch size, " +
 			"a retry wait, a grace, a hold's maximum life, the record topic and a publish wait")
 	}
@@ -238,12 +260,14 @@ func New(cfg Config) (*Runtime, error) {
 	if cfg.Clock == nil {
 		cfg.Clock = time.Now
 	}
+	cfg.RetireEvery = cmp.Or(cfg.RetireEvery, DefaultRetireEvery)
+	cfg.RetireLimit = cmp.Or(cfg.RetireLimit, DefaultRetireLimit)
 	cfg.deadline = cmp.Or(cfg.deadline, StoreDeadline)
 	cfg.stall = cmp.Or(cfg.stall, CommitStall)
 	cfg.slowRound = cmp.Or(cfg.slowRound, SlowCommitRound)
 	j, calls := newJournal(cfg.logf), cmp.Or(cfg.calls, processCalls)
 	cfg.Store = boundStore{s: cfg.Store, bound: bound{d: cfg.deadline, j: j, calls: calls}}
-	rt := &Runtime{cfg: cfg, leases: map[string]*held{}, calls: calls, journal: j}
+	rt := &Runtime{cfg: cfg, leases: map[string]*held{}, calls: calls, journal: j, retireTold: map[string]bool{}}
 	rt.idle = sync.NewCond(&rt.hmu)
 	return rt, nil
 }
@@ -278,6 +302,16 @@ func (rt *Runtime) Run(ctx context.Context, src Source) error {
 			}
 		}
 	}()
+	rt.retireMu.Lock()
+	if rt.retireLast.IsZero() {
+		rt.retireLast = rt.retireNow()
+	}
+	rt.retireMu.Unlock()
+	retired := make(chan struct{})
+	go func() {
+		defer close(retired)
+		rt.runRetire(ctx)
+	}()
 	received := make(chan error, 1)
 	go func() {
 		received <- src.Receive(ctx, func(_ context.Context, d Delivery) {
@@ -309,6 +343,7 @@ func (rt *Runtime) Run(ctx context.Context, src Source) error {
 		}
 		rt.hmu.Unlock()
 		<-committed
+		<-retired
 		rt.workers.Wait()
 	}()
 	select {

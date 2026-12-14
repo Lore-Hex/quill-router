@@ -52,13 +52,15 @@ class BrandV3Tests(unittest.TestCase):
                      'href="/pool" data-cta="home_pool"', 'href="/suppliers" data-cta="home_suppliers"', 'data-cta="api_key"'):
             self.assertIn(link, page)
         self.assertEqual(page.count('href="https://trustedrouter.com/console/api-keys?'), 2)
-        self.assertEqual(page.count('data-open="deck"'), 1)
+        # The deck stays in the header menu, not the hero.
+        self.assertEqual(page.count('data-open="deck"'), 0)
         # The header keeps Start building; the walkthrough, counts and other sections are gone.
         self.assertIn('href="/confidential#start"', page)
         for gone in ('id="film"', 'data-catalog-models', 'v3-team-list', 'class="v3-cta closing"', '/assets/nyte-v2/press/'):
             self.assertNotIn(gone, page)
         # One press quote: Bloomberg, linking to its article, beside the case study.
         self.assertIn('href="https://www.bloomberg.com/', page)
+        self.assertIn('NY Token Exchange is powered by TrustedRouter.', page)
         self.assertIn('href="https://trustedrouter.com/customers/robot-robot-human?', page)
         # analytics.js names hero clicks from a section class starting "hero".
         self.assertIn('<section class="hero-home v3-hero">', page)

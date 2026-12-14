@@ -60,6 +60,39 @@
       "output_token_price_per_m": 0
     },
     {
+      "display_name": "Sand AI MAGI-2 on fal",
+      "title": "sand-ai/magi-2/text-to-video",
+      "model_type": "video",
+      "input_modalities": [
+        "text",
+        "audio",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "video"
+      ],
+      "endpoints": [
+        "videos"
+      ],
+      "status": 1,
+      "id": "sand-ai/magi-2",
+      "upstream_id": "sand-ai/magi-2/text-to-video",
+      "supported_features": [
+        "video-generation",
+        "image-to-video",
+        "native-audio"
+      ],
+      "fixed_output_price_per_second_microdollars": 100000,
+      "fixed_output_price_per_second_microdollars_by_resolution": {
+        "1080p": 100000
+      },
+      "pricing_source": "https://fal.ai/models/sand-ai/magi-2/text-to-video",
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    },
+    {
       "display_name": "FLUX.1 Dev on fal",
       "title": "fal-ai/flux/dev",
       "model_type": "image",
@@ -251,7 +284,7 @@
   ],
   "source": "https://api.fal.ai/v1/models",
   "pricing_source": "https://api.fal.ai/v1/models/pricing?endpoint_id=fal-ai%2Fflux%2Fschnell",
-  "generated_at": "2026-12-14T15:30:01Z",
+  "generated_at": "2026-12-14T18:23:33Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 9
+  "model_count": 10
 }
