@@ -12,6 +12,8 @@ import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 
+from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214
+
 # Test-only clock override, e.g. TR_LIFECYCLE_CLOCK_OVERRIDE=2027-01-01T00:00:00Z.
 # Every effective-dated cutover below is a scheduled change of behaviour: a
 # test that fixtures a soon-to-retire id passes right up to the announced
@@ -343,6 +345,7 @@ def _tencent_period(at: datetime) -> str:
 _DEEPSEEK_V4_FLASH_MODEL_IDS = frozenset(
     {
         "deepseek/deepseek-flash",
+        DEEPSEEK_FLASH_1214,
         "deepseek/deepseek-v4-flash",
         # This TrustedRouter alias resolves to the same first-party
         # `deepseek-v4-flash` upstream id and therefore the same bill.
