@@ -26,7 +26,7 @@ def facility_cards(*, selectable: bool = False) -> str:
     cards = []
     for facility in FACILITIES:
         heading = f'<h3>{facility.name}</h3>'
-        action = f'<a data-cta="facility_reserve" href="/buy?facility={facility.id}">Discuss a reservation →</a>'
+        action = f'<a data-cta="facility_reserve" href="/buy?facility={facility.id}">Discuss a reservation</a>'
         if selectable:
             heading = (
                 f'<label class="facility-select"><input type="radio" name="facility"'
@@ -67,7 +67,7 @@ def facility_cards_v3() -> str:
   <td><span class="sv3-ml">Grade</span><span class="sv3-grade"><span class="v3-chip">B</span>{ladder}<a data-cta="facility_grade" href="/index">Professional (DeepSeek-class models)</a></span></td>
   <td class="num"><span class="sv3-ml">Power</span>{facility.power}</td>
   <td class="num"><span class="sv3-ml">First offering</span>{facility.lots:,} lots</td>
-  <td class="act"><a data-cta="facility_reserve" href="/buy?facility={facility.id}">Discuss a reservation →</a></td>
+  <td class="act"><a data-cta="facility_reserve" href="/buy?facility={facility.id}">Discuss a reservation</a></td>
 </tr>''')
     return '<table class="sv3-table sv3-fac-table">' + head + '<tbody>\n' + '\n'.join(rows) + '\n</tbody></table>'
 

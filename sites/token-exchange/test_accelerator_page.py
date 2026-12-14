@@ -38,7 +38,7 @@ def assert_facility_columns(test: unittest.TestCase, markup: str) -> None:
         test.assertIn(f'<span class="sv3-ml">First offering</span>{lots} lots</td>', row)
         test.assertIn('<span class="v3-chip">B</span>', row)
         test.assertIn('<a data-cta="facility_grade" href="/index">Professional (DeepSeek-class models)</a>', row)
-        test.assertIn(f'<a data-cta="facility_reserve" href="/buy?facility={facility}">Discuss a reservation →</a>', row)
+        test.assertIn(f'<a data-cta="facility_reserve" href="/buy?facility={facility}">Discuss a reservation</a>', row)
         test.assertNotIn('$', row)
 
 

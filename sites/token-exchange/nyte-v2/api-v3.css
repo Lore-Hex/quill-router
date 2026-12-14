@@ -76,7 +76,6 @@
   .hero-api .lede{margin-top:20px;font-size:19px}
   .hero-api .btns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:28px}
   .hero-api .btns .btn{height:52px;min-height:52px;padding:0 12px}
-  .hero-api .btn svg{display:none}
   .v3-prot{padding:0 0 64px}
   .v3-prot h2{margin-top:24px}
   .v3-prot-list{grid-template-columns:1fr;gap:28px;margin-top:36px}
@@ -209,6 +208,7 @@
 .cf-start-copy>p:not(.v3-label,.cf-links){margin-top:20px;max-width:480px;font-size:17px;line-height:1.55;font-weight:450;color:var(--ink)}
 .cf-start-copy .cf-links{display:flex;flex-wrap:wrap;gap:12px 32px;margin-top:28px}
 .cf-links a{display:inline-flex;align-items:center;gap:6px;min-height:44px;color:var(--ink);font-size:17px;font-weight:500;text-decoration:underline;text-decoration-thickness:1.5px;text-underline-offset:5px}
+.cf-links a svg{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:1.5}
 .cf-links a:hover{text-decoration-color:var(--ink-2)}
 .cf-start .code-scroll{grid-column:6/span 7}
 

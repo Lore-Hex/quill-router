@@ -47,12 +47,10 @@ await page.emulateMedia({reducedMotion:'no-preference'});
 for (const width of [1440,390]) {
  await page.setViewportSize({width,height:844});
  const heroActions=page.locator('.hero .btns, .v3-hero .btns');
- assert.deepEqual(await heroActions.locator('a,button').allTextContents(),['Start free','Get the buyer deck']);
+ // One hero action, to TrustedRouter, so it carries the leaves-the-page arrow.
+ assert.deepEqual(await heroActions.locator('a,button').allTextContents(),['Start free']);
  assert.match(await heroActions.getByRole('link',{name:'Start free',exact:true}).getAttribute('href'),/^https:\/\/trustedrouter\.com\/console\/api-keys\?/);
- assert.equal(await heroActions.getByRole('button',{name:'Get the buyer deck',exact:true}).getAttribute('data-open'),'deck');
- // Both hero buttons are the same size.
- const sizes=await heroActions.locator('.btn').evaluateAll(els=>els.map(el=>Math.round(el.getBoundingClientRect().width)+'x'+Math.round(el.getBoundingClientRect().height)));
- assert.equal(sizes[0],sizes[1]);
+ assert.equal(await heroActions.locator('.btn svg').count(),1);
  assert(await page.locator('header').getByRole('link',{name:'Start building',exact:true}).isVisible());
  // The body is the hero, the Band and the press quote beside the case study; nothing else.
  assert.deepEqual(await page.locator('main > section').evaluateAll(els=>els.map(el=>el.className)),['hero-home v3-hero','v3-social']);
@@ -65,10 +63,8 @@ for (const [name,href,cta] of heroLinks) {
  assert.match(await link.getAttribute('href'),href);
  await link.evaluate(el=>{el.addEventListener('click',e=>e.preventDefault(),{once:true});el.click();});
 }
-await page.locator('.v3-hero').getByRole('button',{name:'Get the buyer deck',exact:true}).click();assert(await page.locator('dialog').isVisible());await page.keyboard.press('Escape');
 await page.waitForTimeout(200);
 for (const [,,cta] of heroLinks) assert(events.some(e=>e.event==='nyte.cta_clicked'&&e.cta===cta&&e.position==='hero'),cta);
-assert(events.some(e=>e.event==='nyte.cta_clicked'&&e.cta==='buyer_deck'&&e.position==='hero'));
 await page.getByRole('button',{name:'Menu',exact:true}).click();
 await page.keyboard.press('Tab');assert.equal(await page.evaluate(()=>document.activeElement.getAttribute('href')),'/confidential');
 await page.keyboard.press('Escape');assert.equal(await page.evaluate(()=>document.activeElement.id),'menuBtn');

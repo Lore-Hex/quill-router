@@ -33,8 +33,8 @@
 .trpr h2{margin:0}
 .trpr .press-grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:24px}
 .trpr .press-lead{grid-column:span 7;display:flex;flex-direction:column;gap:32px;padding:48px;border-radius:var(--tr-square, 6px);background:var(--tr-color-accent-base);color:var(--tr-legacy-0b1410, #0b1410)}
-.trpr .press-bloomberg{align-self:flex-start;font:800 30px/1.2 Arial,Helvetica,sans-serif;letter-spacing:-1.5px}
-.trpr .press-src img.press-vb{width:66px;height:36px}
+.trpr .press-lead-logo{align-self:flex-start;display:block;width:auto;height:40px}
+.trpr .press-bloomberg{font:800 22px/1 Arial,Helvetica,sans-serif;letter-spacing:-1px}
 .trpr .press-lead blockquote{flex:1;margin:0;font:400 28px/1.4 var(--heading-font,Archivo),Arial,sans-serif;letter-spacing:0}
 .page .trpr .press-read{align-self:flex-start;display:inline-flex;align-items:center;gap:10px;min-height:48px;padding:0 22px;border:1.5px solid var(--tr-legacy-0b1410, #0b1410);border-radius:var(--tr-square, 6px);color:var(--tr-legacy-0b1410, #0b1410);font-size:17px;font-weight:600;text-decoration:none}
 .page .trpr .press-read:hover{background:var(--tr-color-surface-control);color:var(--tr-color-accent-base)}
