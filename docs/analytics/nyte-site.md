@@ -172,12 +172,14 @@ Clicks per button on one page:
 | order by visitors desc
 ```
 
-Buyer deck: visitors who opened the form, and decks emailed:
+Buyer deck: visitors who opened the form, and decks emailed. The form opens from
+the menu (`nav_deck`) and the footer (`footer_deck`); `buyer_deck` was the home
+hero button, kept here so earlier periods still count:
 
 ```apl
 ['trustedrouter-marketing']
 | where _time >= datetime(2026-11-11) and _time < datetime(2026-11-25) and market == 'new-york'
-| where (event == 'acquisition.nyte.cta_clicked' and cta == 'buyer_deck') or event == 'acquisition.enterprise_brief_delivered'
+| where (event == 'acquisition.nyte.cta_clicked' and cta in ('buyer_deck', 'nav_deck', 'footer_deck')) or event == 'acquisition.enterprise_brief_delivered'
 | summarize visitors=dcount(anonymous_fingerprint), events=dcount(event_id) by event
 ```
 
@@ -250,3 +252,4 @@ with the date it went live.
 | Live from (UTC) | Change | Effect on numbers |
 |---|---|---|
 | _fill in on publish_ | Every header, footer and page link and button on NYTE got a `data-cta` name. The home hero links were renamed: `hero_pricing`, `hero_api_key`, `hero_confidential`, `hero_pool`, `hero_suppliers` became `home_…`, and `start_free` became `api_key`. `nyte.outbound_clicked` is no longer sent. | Clicks that were not recorded before (footer, most links within NYTE) now are, so click counts rise from this date. Links out are counted once, from `cta_clicked`, under their own name instead of `cta=source`. |
+| _fill in on publish_ | The home hero's "Get the buyer deck" button was removed. It was the only element reporting `cta=buyer_deck`. | `buyer_deck` clicks stop from this date. Deck form opens are now `nav_deck` and `footer_deck` only, so count all three names when a period spans this date. |
