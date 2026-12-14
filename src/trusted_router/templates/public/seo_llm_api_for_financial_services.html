@@ -13,7 +13,7 @@
     <pre><code>NONCE=$(openssl rand -hex 16)
 curl "{{ api_base_url|replace('/v1', '') }}/attestation?nonce=$NONCE"
 # Returns a JWT signed by the CPU vendor's root key.
-# image_digest matches the published open-source build.
+# image_digest matches the published build.
 # Satisfied? Point your existing SDK at:
 # {{ api_base_url }}</code></pre>
   </div>

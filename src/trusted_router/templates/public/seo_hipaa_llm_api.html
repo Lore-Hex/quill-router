@@ -33,7 +33,7 @@ curl -s "{{ api_base_url|replace('/v1', '') }}/attestation?nonce=$NONCE"
   <div class="marketing-card">
     <span class="card-label">Verifiable</span>
     <h3>Read the code that handles PHI.</h3>
-    <p>Every byte that touches a prompt body flows through open-source code you can audit. Your security team doesn't have to take our word.</p>
+    <p>Every byte that touches a prompt body flows through source-available code you can audit. Your security team doesn't have to take our word.</p>
   </div>
   <div class="marketing-card">
     <span class="card-label">Multi-provider</span>
@@ -48,11 +48,11 @@ curl -s "{{ api_base_url|replace('/v1', '') }}/attestation?nonce=$NONCE"
     <h2>Verifiability beats audit theater.</h2>
   </div>
   <div>
-    <p><strong>An auditable prompt path.</strong> Open source lets your security team trace exactly what happens to PHI from request entry to provider hand-off. No reverse engineering.</p>
+    <p><strong>An auditable prompt path.</strong> Public source code lets your security team trace exactly what happens to PHI from request entry to provider hand-off. No reverse engineering.</p>
     <p><strong>Provider transparency.</strong> Each model page publishes the upstream provider's posture — zero-retention contracts, confidential compute, end-to-end encryption claims — with links to source. You route deliberately.</p>
     <p><strong>BAA where it matters.</strong> Direct BAAs with TR + the upstream provider you select. The attestation gives you what BAAs can't: cryptographic proof of which code processed a specific request.</p>
     <p><strong>Fail-closed gateway.</strong> If attestation can't verify, the gateway stops accepting requests. There is no degraded mode that processes PHI without proof.</p>
-    <p><strong>Self-host option.</strong> Run the same open-source gateway inside your own VPC. Same image hash, same attestation chain, same verifiability.</p>
+    <p><strong>Self-host option.</strong> Run the same source-available gateway inside your own VPC; production use needs a commercial license. Same image hash, same attestation chain, same verifiability.</p>
   </div>
 </section>
 
@@ -62,7 +62,7 @@ curl -s "{{ api_base_url|replace('/v1', '') }}/attestation?nonce=$NONCE"
     <h2>What attestation doesn't cover.</h2>
   </div>
   <div>
-    <p>Attestation proves the running binary is the published binary. It doesn't prove the binary is bug-free — open-source code can have flaws and we welcome reports.</p>
+    <p>Attestation proves the running binary is the published binary. It doesn't prove the binary is bug-free — public code can have flaws and we welcome reports.</p>
     <p>It doesn't bypass nation-state actors with physical access to the cloud provider. The threat model is "operator can't see PHI" + "code is what was published," not "absolute secrecy from all adversaries."</p>
     <p>Upstream providers handle prompts according to their own policies. We publish each one's posture on the model pages so you can route accordingly.</p>
   </div>

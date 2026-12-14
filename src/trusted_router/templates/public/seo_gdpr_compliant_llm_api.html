@@ -4,7 +4,7 @@
   <div class="marketing-copy">
     <span class="eyebrow">GDPR-compliant LLM API</span>
     <h2>An LLM API built for GDPR workflows: attested inference, a signable DPA, and no prompt or output logs.</h2>
-    <p>Send personal data through an LLM API and your DPO will ask three questions: who can read the prompt, where does it run, and what is retained. Most providers answer with a policy PDF. TrustedRouter answers with hardware: the prompt path runs inside an open-source, hardware-attested confidential-compute gateway. {{ content_handling_claim }} Attestation beats a privacy policy.</p>
+    <p>Send personal data through an LLM API and your DPO will ask three questions: who can read the prompt, where does it run, and what is retained. Most providers answer with a policy PDF. TrustedRouter answers with hardware: the prompt path runs inside a source-available, hardware-attested confidential-compute gateway. {{ content_handling_claim }} Attestation beats a privacy policy.</p>
     <p>The Article 28 paperwork is ready too: a signable <a href="/legal/dpa">DPA</a>, a published <a href="/legal/subprocessors">subprocessor list</a>, and <a href="/legal/soc2-readiness">SOC 2</a> and <a href="/legal/hipaa-readiness">HIPAA</a> readiness documentation your compliance team can assess. An <a href="/eu">EU gateway</a> with EU-focused routing is live. Migration is one line: the API is OpenAI-compatible, so you change the base_url and keep your SDK, model ids, and code.</p>
     <p><a class="btn primary" href="/security">Verify the attestation</a> <a class="btn" href="/legal/dpa">Read the DPA</a></p>
   </div>
@@ -14,7 +14,7 @@
 NONCE=$(openssl rand -hex 16)
 curl "{{ api_base_url|replace('/v1', '') }}/attestation?nonce=$NONCE"
 # Returns a JWT signed by the CPU vendor's root key.
-# image_digest matches the published open-source build.</code></pre>
+# image_digest matches the published build.</code></pre>
   </div>
 </section>
 <section class="marketing-grid three">

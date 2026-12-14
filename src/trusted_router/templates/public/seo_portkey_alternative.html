@@ -6,14 +6,14 @@
     <span class="eyebrow">Portkey alternative</span>
     <h2>Portkey logs every request. TrustedRouter logs none of them — and proves it.</h2>
     <p>Portkey is built around observability: it captures every request, response, and trace so you can monitor and govern AI usage. That's exactly what you want for some workloads — and exactly what you can't have for sensitive ones.</p>
-    <p>TrustedRouter takes the opposite stance. Ordinary synchronous and streaming prompt and output bodies are not persisted, the gateway is hardware-attested, and the whole thing is open source. Batch retention is separate, encrypted, and opt-in. You get routing, fallback, and usage metering without a copy of every prompt sitting in a logging backend.</p>
+    <p>TrustedRouter takes the opposite stance. Ordinary synchronous and streaming prompt and output bodies are not persisted, the gateway is hardware-attested, and its source code is public under BUSL-1.1. Batch retention is separate, encrypted, and opt-in. You get routing, fallback, and usage metering without a copy of every prompt sitting in a logging backend.</p>
     <p>
       <a class="btn primary" href="/chat">Try the playground</a>
       <a class="btn" href="/security">Trust surface</a>
     </p>
   </div>
   <div class="copy-terminal">
-    <div class="code-head"><span>Metadata only — the full log schema</span><span>open source</span></div>
+    <div class="code-head"><span>Metadata only — the full log schema</span><span>public source</span></div>
     <pre><code>{
   "model_id": "anthropic/claude-sonnet-4.6",
   "input_tokens": 12,
@@ -23,7 +23,7 @@
   "region": "us-central1"
 }
 # No prompt body. No response body. No content.
-# Verify the schema in the open-source code.</code></pre>
+# Verify the schema in the public source code.</code></pre>
   </div>
 </section>
 
