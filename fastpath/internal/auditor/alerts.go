@@ -17,6 +17,7 @@ const (
 	AlertNoBootBinding      = "a winner whose boot binding no record states"
 	AlertDrainOverdue       = "a lease still draining past its holds' longest life and the grace"
 	AlertPendingWorkOverdue = "a pack's pending work not done in time"
+	AlertRetireOverdue      = "a closed lease kept from retiring by an open authorization row"
 )
 
 var alertKinds = map[string]string{
@@ -33,6 +34,7 @@ var alertKinds = map[string]string{
 	AlertNoBootBinding:      "no_boot_binding",
 	AlertDrainOverdue:       "drain_overdue",
 	AlertPendingWorkOverdue: "pending_work_overdue",
+	AlertRetireOverdue:      "retire_overdue",
 }
 
 // AlertKind is an alert's kind, by its message; "" for a message that is

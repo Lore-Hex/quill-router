@@ -347,6 +347,7 @@ ceiling:
 | The ticker's scan for leases draining | `fastpath-scan-draining` | 1/s | 1.5/s |
 | The pending work's sweep | `fastpath-pending-packs` | 0.2/s | 0.3/s |
 | Its scan for retired leases' staged records, at the first sweep and then once a minute | the staging tag | once a minute | 0.06/s |
+| The auditor's retirement sweep for closed leases not yet retired, once a minute | `fastpath-scan-unretired` | once a minute | 0.06/s |
 | Sessions kept up | | now and then | 0.5/s |
 
 About 6 small calls a second a node, each a point read, a keyed write or

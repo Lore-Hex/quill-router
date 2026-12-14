@@ -1210,3 +1210,105 @@ func TestDecideRestoreUndoesExactlyTheKill(t *testing.T) {
 		t.Fatalf("another instant: exit %d, %v", code, got)
 	}
 }
+
+// TestStatusShowsKeptLeaseAndOpenRow: a disabled workspace whose closed lease
+// is kept from retiring by an open authorization row is not done (exit 3),
+// with status naming the kept lease and the open row's authorization id; once
+// the row settles and the lease retires, status exits 0.
+func TestStatusShowsKeptLeaseAndOpenRow(t *testing.T) {
+	open := onShared(t)
+	ctx := context.Background()
+	ws := storetest.UniqueID("ws")
+	if _, err := shared.Apply(ctx, []*spanner.Mutation{
+		storetest.Enabled(ws),
+		storetest.Member("node-a", 1),
+		spanner.InsertMap("tr_credit_balance", map[string]any{
+			"workspace_id": ws, "shard": int64(0), "total_credits": int64(100), "trust_tier": int64(3),
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s, _, err := open(ctx, "d", service.Defaults().Store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := store.LeaseRef{Workspace: ws, LeaseID: store.NewLeaseID()}
+	req := store.GrantRequest{Workspace: ws, LeaseID: ref.LeaseID, Region: "us-central1",
+		Owner: store.Owner{Node: "node-a", Epoch: 1}, Amount: 10}
+	if got, err := s.Grant(ctx, req); err != nil || got.Refused != "" {
+		t.Fatalf("grant: %+v %v", got, err)
+	}
+	if _, _, err := s.SetWorkspace(ctx, ws, false, store.Reason{Kind: store.HoldOperator}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _, err := s.OwnerMarkDraining(ctx, req.Owner, ref); err != nil || !ok {
+		t.Fatalf("mark draining: %v %v", ok, err)
+	}
+	zero := int64(0)
+	committed, _, err := s.Commit(ctx, []store.CommitRequest{{Ref: ref, Boundary: &store.Boundary{S: 0, T: time.Now()},
+		HoldsListedSeq: &zero}})
+	if err != nil || len(committed) != 1 || committed[0].Refused != "" {
+		t.Fatalf("commit: %+v %v", committed, err)
+	}
+	authID, err := store.NewAuthorizationID(ref.LeaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := shared.Apply(ctx, []*spanner.Mutation{spanner.InsertMap("tr_gateway_authorization", map[string]any{
+		"authorization_id": authID, "workspace_id": ws, "key_hash": "kh", "model_id": "m", "provider": "p",
+		"usage_type": "Credits", "estimated_microdollars": int64(1), "created_at": time.Now().UTC(),
+		"lease_id": ref.LeaseID,
+	})}); err != nil {
+		t.Fatal(err)
+	}
+	_, read, err := s.ReadDrainSince(ctx, ref, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, _, err := s.ReadLease(ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, err := s.CloseLease(ctx, ref, committed[0].NewVersion, read, lease.Expiry); err != nil || c.Refused != "" {
+		t.Fatalf("close: %+v %v", c, err)
+	}
+	if ok, err := s.MarkPackDone(ctx, ref, committed[0].NewVersion); err != nil || !ok {
+		t.Fatalf("mark pack done: %v %v", ok, err)
+	}
+	code, got, err := doOn(t, open, "status", ws)
+	if err != nil {
+		t.Fatalf("status while kept: %v", err)
+	}
+	statusMap := got["status"].(map[string]any)
+	whyJSON, _ := json.Marshal(got["why_not"])
+	kept, _ := got["kept_leases"].([]any)
+	if code != notDone || got["done"] != false || statusMap["Closed"] != float64(1) ||
+		statusMap["ClosedUnretired"] != float64(1) ||
+		!strings.Contains(string(whyJSON), "1 closed leases are not retired") ||
+		!strings.Contains(string(whyJSON), ref.LeaseID) ||
+		!strings.Contains(string(whyJSON), authID) ||
+		len(kept) != 1 {
+		t.Fatalf("status while kept: exit %d, %v", code, got)
+	}
+	firstKept := kept[0].(map[string]any)
+	if firstKept["lease_id"] != ref.LeaseID || firstKept["open_authorization_id"] != authID {
+		t.Fatalf("kept_leases[0] = %v, want lease %s and open row %s", firstKept, ref.LeaseID, authID)
+	}
+
+	if _, err := shared.Apply(ctx, []*spanner.Mutation{spanner.Update("tr_gateway_authorization",
+		[]string{"authorization_id", "settled"}, []any{authID, true})}); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := s.RetireLease(ctx, ref); err != nil || res.Outcome != store.RetireRetired {
+		t.Fatalf("retire lease: %+v %v", res, err)
+	}
+	code, got, err = doOn(t, open, "status", ws)
+	if err != nil {
+		t.Fatalf("status after sweep: %v", err)
+	}
+	statusMap = got["status"].(map[string]any)
+	if code != 0 || got["done"] != true || statusMap["Closed"] != float64(1) ||
+		statusMap["ClosedUnretired"] != float64(0) || got["kept_leases"] != nil {
+		t.Fatalf("status after sweep: exit %d, %v", code, got)
+	}
+}
