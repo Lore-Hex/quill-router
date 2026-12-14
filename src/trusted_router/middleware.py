@@ -316,7 +316,7 @@ def register_http_middleware(app: FastAPI, settings: Settings) -> None:
             # Short cache so the redirect can be reverted inside the 28-day check
             # window; a bare 301 is cached by browsers indefinitely. The log line
             # gives the change a first-party traffic count.
-            log.info("satellite_page_redirect host=%s path=%s", hostname, request.url.path)
+            log.info("satellite_page_redirect host=%r path=%r", hostname, request.url.path)
             return RedirectResponse(
                 url=satellite_url,
                 status_code=301,
