@@ -35,6 +35,26 @@ def test_two_catalogs_agree_on_every_video(client: TestClient) -> None:
     ]["1080p"] == 8
 
 
+def test_magi_media_contract(client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    model = "sand-ai/magi-2"
+    serve_committed_route(monkeypatch, tmp_path, f"{model}@fal/prepaid")
+    for path in ("/v1/videos/models", "/v1/models"):
+        row = next(r for r in client.get(path).json()["data"] if r["id"] == model)
+        media = row["trustedrouter"]["media"]
+        params = media["parameters"]
+        assert params["resolution"]["values"] == ["1080p"]
+        assert (params["duration"]["min"], params["duration"]["max"]) == (4, 30)
+        assert params["seed"]["providers"] == ["fal"]
+        assert params["generate_audio"]["default"] is True
+        assert params["input_references"]["reference_types"] == ["image", "audio", "video"]
+        routes = media["pricing"]["routes"]
+        assert set(routes) == {"fal"}
+        example, = routes["fal"]["examples"]
+        assert Decimal(example["usd_per_second"]) == Decimal("0.12")
+        assert Decimal(example["cost_usd"]) == Decimal("0.60")
+        assert example["priced_durations"] == list(range(4, 31))
+
+
 def test_job_token_live_and_unavailable_prices_are_distinct(
     client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

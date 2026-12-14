@@ -368,14 +368,15 @@ def index_ticker() -> str:
         direction = "up" if value > 0.05 else "down" if value < -0.05 else "flat"
         label = f"{value:+.1f}%" if abs(value) > 0.05 else "0.0%"
         spoken = f"{direction} {abs(value):.1f}%" if direction != "flat" else "unchanged"
-        return (f'<span class="dn {direction}"><span aria-hidden="true">{label}{suffix}</span>'
+        return (f'<span class="dn {direction}" data-change="{code}"><span aria-hidden="true">{label}{suffix}</span>'
                 f'<span class="n-ticker-sr">, {spoken} over seven days</span></span>')
 
     def name(code: str) -> str:
         return f'<span class="n-ticker-name">{html.escape(str(quotes[code]["label"]))}</span>'
 
-    items = [f'<span>{name("ALL")} <b>${quotes["ALL"]["value"]:,}</b> / 1B tokens {movement("ALL", " 7D")}</span>']
-    items += [f'<span>{name(code)} ${quotes[code]["value"]:,} {movement(code, "")}</span>' for code in ("AAA", "A", "B", "C")]
+    # data-price / data-change let ticker.js put in the latest published figures; these stay as the fallback.
+    items = [f'<span>{name("ALL")} <b data-price="ALL">${quotes["ALL"]["value"]:,}</b> / 1B tokens {movement("ALL", " 7D")}</span>']
+    items += [f'<span>{name(code)} <span data-price="{code}">${quotes[code]["value"]:,}</span> {movement(code, "")}</span>' for code in ("AAA", "A", "B", "C")]
     first = '<div class="n-ticker-set">' + "".join(items) + "</div>"
     sets = first + first.replace('class="n-ticker-set"', 'class="n-ticker-set" aria-hidden="true"') * (TICKER_SETS - 1)
     return (
@@ -584,6 +585,10 @@ def render_nyte(
         sheet = V3_SHEETS.get(page, V3_BODIES[page]) + ".css"
         sheet_version = hashlib.sha256((SOURCE / sheet).read_bytes()).hexdigest()[:12]
         home_head = f'<link rel="stylesheet" href="/assets/nyte-v2/{sheet}?v={sheet_version}">'
+        if page == "home" and not city:
+            # Only New York's home has the ticker; ticker.js refreshes it from the daily index file.
+            ticker_version = hashlib.sha256((SOURCE / "ticker.js").read_bytes()).hexdigest()[:12]
+            home_head += f'<script src="/assets/nyte-v2/ticker.js?v={ticker_version}" defer></script>'
     if city:
         content = city_home(content, market, v3=home_v3)
     if page == "accelerator":
@@ -696,7 +701,7 @@ def build_nyte(output: Path) -> None:
     shutil.copyfile(HERE / "live-evidence.js", assets / "live-evidence.js")
     for name in ("pool-prices.js", "pool-prices.css"):
         shutil.copyfile(SOURCE / name, assets / name)
-    for name in ("not-found.css", "styles.css", "app.js", "fonts.css", "legacy-fonts.css", "providers.css", "cowork.css", "buy.css", "buy.js", "manage.js", "accelerator.css", "brand-v3.css", "home-v3.css", "api-v3.css", "cowork-v3.css", "buy-v3.css", "sell-v3.css", "badge-v3.css", "badge-v3.js", "maple-v3.css", "maple-v3.js"):
+    for name in ("not-found.css", "styles.css", "app.js", "fonts.css", "legacy-fonts.css", "providers.css", "cowork.css", "buy.css", "buy.js", "manage.js", "accelerator.css", "brand-v3.css", "home-v3.css", "api-v3.css", "cowork-v3.css", "buy-v3.css", "sell-v3.css", "badge-v3.css", "badge-v3.js", "maple-v3.css", "maple-v3.js", "ticker.js"):
         shutil.copyfile(SOURCE / name, assets / name)
     for page, entry in PAGES.items():
         if page == "home" or entry.get("builder"):

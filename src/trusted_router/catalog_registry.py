@@ -1190,6 +1190,18 @@ _VIDEO_MODELS: dict[str, Model] = {
         prepaid_available=True,
         byok_available=False,
     ),
+    "sand-ai/magi-2": Model(
+        id="sand-ai/magi-2",
+        name="Sand AI MAGI-2",
+        provider="fal",
+        context_length=15_000,
+        supports_chat=False,
+        supports_video=True,
+        input_modalities=("text", "image", "audio", "video"),
+        output_modalities=("video",),
+        prepaid_available=True,
+        byok_available=False,
+    ),
     "minimax/h3-max": Model(
         id="minimax/h3-max",
         name="MiniMax H3 Max",
@@ -1742,6 +1754,7 @@ _NATIVE_VIDEO_UPSTREAM_IDS = {
         ("atlas-cloud", "minimax/h3/text-to-video"),
     ),
     "minimax/h3-max": (("fal", "minimax/h3-max/text-to-video"),),
+    "sand-ai/magi-2": (("fal", "sand-ai/magi-2/text-to-video"),),
     # Vertex serves the GA Veo 3.1 models directly. AI Studio's preview ids
     # retire on 2026-10-22 (provider_lifecycle) and drop out then.
     "google/veo-3.1": (
