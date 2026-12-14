@@ -391,7 +391,7 @@ def test_starter_credit_copy_names_the_credit_without_its_amount(client: TestCli
     assert Settings.model_fields["signup_trial_credit_microdollars"].default == DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
     assert STARTER_CREDIT_AMOUNT_OFFER == "$0.30 of free starter credit"
     assert NO_CARD.startswith(STARTER_CREDIT_OFFER.capitalize())
-    assert f'data-signup-sub="No card required. Start with {STARTER_CREDIT_OFFER}."' in client.get("/").text
+    assert f'data-starter-credit="{STARTER_CREDIT_OFFER}"' in client.get("/").text
 
 
 @pytest.mark.parametrize("path", ["/", "/pricing", "/models", "/free-llm-api", "/openrouter-alternative", "/best-llm-router"])
