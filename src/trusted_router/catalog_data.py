@@ -4578,6 +4578,12 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
             "them."
         ),
     ),
+    "nace-ai": ModelOrigin(
+        country=PROVIDER_JURISDICTION_US,
+        lab_name="Nace.AI",
+        source_url="https://www.nace.ai/about",
+        note="Nace.AI identifies itself as the developer of Drex and lists Palo Alto, California as its headquarters.",
+    ),
     "nousresearch": _MODEL_ORIGIN_US_NOUS_RESEARCH,
     "NousResearch": _MODEL_ORIGIN_US_NOUS_RESEARCH,
     "nvidia": ModelOrigin(
