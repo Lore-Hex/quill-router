@@ -81,10 +81,40 @@
         "reasoning-effort"
       ],
       "max_output_tokens": 393216
+    },
+    {
+      "display_name": "DeepSeek V4.1 Flash 1214",
+      "title": "deepseek-flash",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4.1-flash-1214",
+      "upstream_id": "deepseek-flash",
+      "context_length": 1048576,
+      "max_output_tokens": 393216,
+      "supported_features": [
+        "function-calling",
+        "json-mode",
+        "reasoning-effort"
+      ],
+      "pricing_source": "https://api-docs.deepseek.com/quick_start/pricing/",
+      "pricing_valid_until": "2026-12-15T13:20:18+00:00",
+      "input_token_price_per_m": 150000,
+      "output_token_price_per_m": 600000,
+      "cached_input_token_price_per_m": 3000
     }
   ],
   "source": "https://api.deepseek.com/models",
-  "generated_at": "2026-12-14T11:29:30Z",
+  "generated_at": "2026-12-14T13:20:18Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 3
+  "model_count": 4
 }

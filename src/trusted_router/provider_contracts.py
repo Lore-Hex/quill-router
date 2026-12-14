@@ -1,5 +1,6 @@
 """Pinned provider contract identifiers shared by runtime and refresh code."""
 
+DEEPSEEK_FLASH_1214 = "deepseek/deepseek-v4.1-flash-1214"
 MAPLE_MODEL_ID = "dealignai/deepseek-v4.1-flash-1017-uncensored"
 MAPLE_NATIVE_ID = "deepseek-v4-1-flash-1017-uncensored"
 MAPLE_ERGO_MODEL_ID = "amazon/ergo"
