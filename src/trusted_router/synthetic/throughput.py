@@ -35,6 +35,7 @@ THROUGHPUT_ANCHOR_MODELS = (
     "z-ai/glm-5.4",
     "z-ai/glm-5.3-flash",
     "deepseek/deepseek-v4-pro",
+    "deepseek/deepseek-v4.1-flash-1214",
     "deepseek/deepseek-v4.1-flash-1017",
     "x-ai/grok-4.7",
     "qwen/qwen4-max",
@@ -51,6 +52,7 @@ THROUGHPUT_ANCHOR_ROUTES = (
 )
 # All callable hosts matter for comparisons of the same weights.
 THROUGHPUT_ALL_HOSTS_MODELS = (
+    "deepseek/deepseek-v4.1-flash-1214",
     "deepseek/deepseek-v4.1-flash-1017",
     "deepseek/deepseek-v4.1-flash",
     "deepseek/deepseek-v4-pro",

@@ -157,6 +157,7 @@ def test_text_inventory_excludes_image_outputs_and_task_requests() -> None:
     extras = {(p, m) for p, models in pool.items() for m in models if m not in standard.get(p, [])}
     assert extras <= {("featherless", m) for m in THROUGHPUT_COMPARISON_MODELS}
     assert "deepseek/deepseek-v4.1-flash-1017" in THROUGHPUT_COMPARISON_MODELS
+    assert "deepseek/deepseek-v4.1-flash-1214" in THROUGHPUT_COMPARISON_MODELS
     inventory = throughput_candidates(limit=None)
     assert set(inventory) == {
         (provider, model) for provider, models in pool.items() for model in models
