@@ -487,7 +487,7 @@ def test_replay_isolation_outcome_classes_and_consistency(
 
     assert {obs.outcome_kind for obs in replay_bundle.observations} == {
         "finalized_settle", "finalized_refund", "already_finalized",
-        "leased_handoff", "http_refusal", "expected_exception",
+        "leased_handoff", "http_refusal",
     }
 
     again_obs = replay_bundle.by_tag["word:again:1"]
@@ -508,10 +508,14 @@ def test_replay_isolation_outcome_classes_and_consistency(
     assert refund_obs.finalization.refund_benchmark is not None
 
     prio_unavail = replay_bundle.by_tag["named:priority:fail_unavailable"]
-    assert (prio_unavail.outcome_kind, prio_unavail.exception_type, prio_unavail.exception_message) == (
-        "expected_exception", "ValueError", "OpenAI Priority processing is unavailable for openai/gpt-5.5",
-    )
-    assert not prio_unavail.finalization_attempted
+    assert (
+        prio_unavail.outcome_kind,
+        prio_unavail.charge_microdollars,
+        prio_unavail.response_cost,
+        prio_unavail.exception_type,
+        prio_unavail.exception_message,
+    ) == ("finalized_settle", 2_111, 0.002111, None, None)
+    assert prio_unavail.finalization_attempted and prio_unavail.finalization is not None
 
     prio_ok = replay_bundle.by_tag["named:priority:ok"]
     assert prio_ok.finalization is not None
@@ -1824,12 +1828,12 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
     ("schemas.selected_model_id", GatewaySettleRequest.selected_model_id, _SCH, "GatewaySettleRequest.selected_model_id", "04b2403027cb1101"),
     ("schemas.selected_endpoint_id", GatewaySettleRequest.selected_endpoint_id, _SCH, "GatewaySettleRequest.selected_endpoint_id", "e49f1f3f7d669ed5"),
     ("settle_outbox_apply.normalized_prompt_accounting", settle_outbox_apply.normalized_prompt_accounting, _SOA, "normalized_prompt_accounting", "a1285c468ea7cda4"),
-    ("gateway._select_authorized_endpoint", gateway._select_authorized_endpoint, _GW, "_select_authorized_endpoint", "a90bcf340dccd92b"),
+    ("gateway._select_authorized_endpoint", gateway._select_authorized_endpoint, _GW, "_select_authorized_endpoint", "7e7ab80b91f0384f"),
     ("gateway._authorized_endpoint_missing_here", gateway._authorized_endpoint_missing_here, _GW, "_authorized_endpoint_missing_here", "30d8c5376b4ca0ea"),
     ("gateway._authorized_user_model_pair", gateway._authorized_user_model_pair, _GW, "_authorized_user_model_pair", "9f1feb2f6b0c980d"),
     ("user_model_rules.user_model_gateway_pair", user_model_rules.user_model_gateway_pair, "src/trusted_router/user_model_rules.py", "user_model_gateway_pair", "e54d12ee052b3326"),
     ("gateway._endpoint_for_id_compat", gateway._endpoint_for_id_compat, _GW, "_endpoint_for_id_compat", "4cd6c188ee6d813f"),
-    ("gateway._model_for_authorized_endpoint", gateway._model_for_authorized_endpoint, _GW, "_model_for_authorized_endpoint", "444f6e763f325811"),
+    ("gateway._model_for_authorized_endpoint", gateway._model_for_authorized_endpoint, _GW, "_model_for_authorized_endpoint", "dfc96061bcccbd53"),
     ("gateway._actual_service_tier_or_error", gateway._actual_service_tier_or_error, _GW, "_actual_service_tier_or_error", "d326d4337e31b884"),
     ("gateway._provider_price_tier_input_tokens", gateway._provider_price_tier_input_tokens, _GW, "_provider_price_tier_input_tokens", "168a2e85e8788cbe"),
     ("gateway._partner_billing_mode_or_error", gateway._partner_billing_mode_or_error, _GW, "_partner_billing_mode_or_error", "30b13eb09a0e9484"),
@@ -1840,7 +1844,7 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
     ("gateway._settle_repair_metadata", gateway._settle_repair_metadata, _GW, "_settle_repair_metadata", "0079ef3accbed81c"),
     ("gateway._refund_benchmark_sample_safely", gateway._refund_benchmark_sample_safely, _GW, "_refund_benchmark_sample_safely", "3c6f31e91d81990d"),
     ("catalog.effective_endpoint", catalog.effective_endpoint, "src/trusted_router/catalog.py", "effective_endpoint", "ff873214d154645c"),
-    ("authorize_candidates.endpoint_cost_microdollars", authorize_candidates.endpoint_cost_microdollars, _AC, "endpoint_cost_microdollars", "533640246c6ac4e2"),
+    ("authorize_candidates.endpoint_cost_microdollars", authorize_candidates.endpoint_cost_microdollars, _AC, "endpoint_cost_microdollars", "0c4a78e55a92144c"),
     ("authorize_candidates.endpoint_cost_microdollars_from_document", authorize_candidates.endpoint_cost_microdollars_from_document, _AC, "endpoint_cost_microdollars_from_document", "cb1a331e28ee539f"),
     ("stage_d.endpoint_pricing_candidate", stage_d.endpoint_pricing_candidate, _SD, "endpoint_pricing_candidate", "9724e9d0c3f78f5e"),
     ("stage_d.endpoint_cost_microdollars_from_document", stage_d.endpoint_cost_microdollars_from_document, _SD, "endpoint_cost_microdollars_from_document", "e36ddd9a1234df22"),
@@ -1862,9 +1866,9 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
 
 _PINNED_GATEWAY_REGION_FINGERPRINTS: tuple[tuple[str, str, str, str], ...] = (
     ("gateway.replay_tags_and_attribution", "if authorization.settled:", "settle_body.pop(APP_MARKUP_APP_ID_SETTLE_FIELD, None)", "f0baeba30f3788a9"),
-    ("gateway.selection_polyphemus_and_usage", "user_model_pair = _authorized_user_model_pair(authoriza", "price_tier_input_tokens = _provider_price_tier_input_to", "f51bac45f1d3b6f9"),
-    ("gateway.video_and_base_pricing", "video_cost = None", "actual_cost = video_cost if video_cost is not None else", "7c512dce576e84bd"),
-    ("gateway.caps_guards_and_surcharges", "app_markup_micro = 0", "if success and selected_usage_type == UsageType.CREDITS", "5797cc7eca373101"),
+    ("gateway.selection_polyphemus_and_usage", "user_model_pair = _authorized_user_model_pair(authoriza", "price_tier_input_tokens = _provider_price_tier_input_to", "0fbfa005d33d7f09"),
+    ("gateway.video_and_base_pricing", "video_cost = None", "actual_cost = video_cost if video_cost is not None else", "e8743ea7329ee3d4"),
+    ("gateway.caps_guards_and_surcharges", "app_markup_micro = 0", "if success and selected_usage_type == UsageType.CREDITS", "de3996ceeff72246"),
     ("gateway.records_payouts_benchmark_and_leased", "generation_model_id = PARASAIL_LIBERTY_2_0_MODEL_ID if ", "if authorization.fastpath_envelope is not None and _typ", "90e72f226031bc8b"),
     ("gateway.routing_observation", "if success and body.route_type in {'chat.completions', ", "if success and body.route_type in {'chat.completions', ", "b5663bf21858f530"),
 )
@@ -1957,7 +1961,7 @@ _DECISION_INVENTORY: tuple[DecisionArm, ...] = (
     DecisionArm("selection.alternative_candidate_model", _GW, _SELECT_FN, "_select_authorized_endpoint", ast.Return, "return endpoint", "successful_pricing", "product", "endpoint_model_selection"),
     DecisionArm("selection.unauthorized_model", _GW, _SELECT_FN, "_select_authorized_endpoint", ast.Return, "return None", "rejection_http", "invalid_rep", "invalid:selected_model", parent_expr="if selected_model_id not in authorized_model_ids:", expected_http_status=400, expected_error_substring="selected endpoint was not authorized"),
     DecisionArm("selection.unauthorized_400_raise", _GW, _SETTLE_FN, "_settle_gateway_authorization", ast.Raise, "raise api_error(400, 'selected endpoint was not authorized for this gateway request'", "rejection_http", "invalid_rep", "invalid:endpoint", expected_http_status=400, expected_error_substring="selected endpoint was not authorized"),
-    DecisionArm("selection.missing_in_catalog_503", _GW, _SETTLE_FN, "_settle_gateway_authorization", ast.Raise, "raise unavailable(SETTLE_ENDPOINT_NOT_IN_THIS_CATALOG)", "rejection_http", "catalog_change", "catalog_change:missing_endpoint", expected_http_status=503, expected_error_substring="temporarily unavailable"),
+    DecisionArm("selection.missing_in_catalog_503", _GW, _SETTLE_FN, "_settle_gateway_authorization", ast.Raise, "raise unavailable(SETTLE_ENDPOINT_NOT_IN_THIS_CATALOG)", "rejection_http", "catalog_change", "catalog_change:missing_endpoint", parent_expr="if missing_here is not None:", expected_http_status=503, expected_error_substring="temporarily unavailable"),
     # Replay, tags, attribution, client context
     DecisionArm("replay.already_settled", _GW, _SETTLE_FN, "_settle_gateway_authorization", ast.Return, "return {'data': _already_settled_gateway_data(authorization)}", "replay", "word", "word:again:1"),
     DecisionArm("tags.invalid_ignored", _GW, _SETTLE_FN, "_settle_gateway_authorization", ast.ExceptHandler, "except InvalidTags as exc:", "successful_record", "invalid_rep", "invalid:tags"),
@@ -1981,7 +1985,6 @@ _DECISION_INVENTORY: tuple[DecisionArm, ...] = (
     # Priority pricing
     DecisionArm("pricing.priority_dispatch", _AC, _AC_COST_FN, "endpoint_cost_microdollars", ast.Return, "return openai_priority_cost_microdollars(", "successful_pricing", "named", "named:priority:ok"),
     DecisionArm("pricing.standard_catalog_dispatch", _AC, _AC_COST_FN, "endpoint_cost_microdollars", ast.Assign, "document = endpoint_pricing_document((endpoint,))", "successful_pricing", "product", "prompt_accounting"),
-    DecisionArm("priority.unavailable_value_error", _OST, _PRIO_FN, "openai_priority_cost_microdollars", ast.Raise, "raise ValueError(f'OpenAI Priority processing is unavailable for {model_id}')", "rejection_exception", "named", "named:priority:fail_unavailable", expected_error_substring="OpenAI Priority processing is unavailable"),
     DecisionArm("priority.zero_charge", _OST, _PRIO_FN, "openai_priority_cost_microdollars", ast.Return, "return max(cost, 1) if has_positive_charge else 0", "successful_pricing", "named", "named:priority:zero_charge", behavioral_check=lambda o: o.charge_microdollars == 0),
     DecisionArm("priority.min_charge_clamp", _OST, _PRIO_FN, "openai_priority_cost_microdollars", ast.Return, "return max(cost, 1) if has_positive_charge else 0", "successful_pricing", "named", "named:priority:min_charge", behavioral_check=lambda o: o.charge_microdollars == 1),
     DecisionArm("priority.positive_charge", _OST, _PRIO_FN, "openai_priority_cost_microdollars", ast.Return, "return max(cost, 1) if has_positive_charge else 0", "successful_pricing", "named", "named:priority:ok", behavioral_check=lambda o: (o.charge_microdollars or 0) > 1),
@@ -2013,7 +2016,7 @@ _DECISION_INVENTORY: tuple[DecisionArm, ...] = (
     DecisionArm("pricing.snapshot_document_dispatch", _GW, _SETTLE_FN, "_settle_gateway_authorization", ast.Call, "_endpoint_cost_microdollars_from_document(billing_snapshot, selected_endpoint.id,", "successful_pricing", "named", "named:fetch:ok"),
     DecisionArm("pricing.live_catalog_dispatch", _GW, _SETTLE_FN, "_settle_gateway_authorization", ast.Call, "_endpoint_cost_microdollars(selected_endpoint, uncached_input, output_tokens,", "successful_pricing", "product", "prompt_accounting", parent_expr="actual_cost ="),
     # Refund path and benchmark
-    DecisionArm("refund.zero_cost_reset", _GW, _SETTLE_FN, "_settle_gateway_authorization", ast.Assign, "actual_cost = 0", "refund", "named", "named:refund:benchmark", parent_expr="if not success:"),
+    DecisionArm("refund.zero_cost_reset", _GW, _SETTLE_FN, "_settle_gateway_authorization", ast.Assign, "actual_cost = 0", "refund", "named", "named:refund:benchmark", parent_expr="if not success:\n    actual_cost = 0\nelif user_model_pair is not None:"),
     DecisionArm("refund.benchmark_built", _GW, _BENCH_FN, "_refund_benchmark_sample_safely", ast.Return, "return ProviderBenchmarkSample.from_provider_error(", "refund", "named", "named:refund:benchmark", behavioral_check=lambda o: o.finalization is not None and o.finalization.refund_benchmark is not None),
     # Design, fetch, transcription, speech, hosted surcharges, native batch binding
     DecisionArm("design.receipt_mismatch_409", _GW, _SETTLE_FN, "_settle_gateway_authorization", ast.Raise, "raise api_error(409, 'Design settlement requires a matching terminal receipt'", "rejection_http", "named", "named:design:fail_additional_cost", expected_http_status=409, expected_error_substring="Design settlement requires a matching terminal receipt"),
@@ -2054,6 +2057,7 @@ _DECISION_INVENTORY: tuple[DecisionArm, ...] = (
     _excl("excluded.partner_marker_mismatch_top_level", _PB, _PMODE_FN, "partner_billing_mode", ast.Raise, "raise ValueError('Parasail Liberty top-level billing markers do not match')", "partner marker mismatch guards are covered by partner_billing unit tests"),
     _excl("excluded.partner_marker_mismatch_top_idempotency", _PB, _PMODE_FN, "partner_billing_mode", ast.Raise, "raise ValueError('Parasail Liberty top-level request used an internal idempotency key')", "partner marker mismatch guards are covered by partner_billing unit tests"),
     _excl("excluded.partner_marker_mismatch_internal", _PB, _PMODE_FN, "partner_billing_mode", ast.Raise, "raise ValueError('Parasail Liberty internal billing markers do not match')", "partner marker mismatch guards are covered by partner_billing unit tests"),
+    _excl("excluded.priority_unavailable_value_error", _OST, _PRIO_FN, "openai_priority_cost_microdollars", ast.Raise, "raise ValueError(f'OpenAI Priority processing is unavailable for {model_id}')", "defensive guard unreachable through settle because endpoint_cost_microdollars checks priority tariff availability first"),
 )
 
 _PINNED_CORPUS_DECISION_IDS: frozenset[str] = frozenset({
@@ -2073,7 +2077,7 @@ _PINNED_CORPUS_DECISION_IDS: frozenset[str] = frozenset({
     "stage_d.private_tier_prompt_assigned", "stage_d.tier_selected",
     "stage_d.zero_charge", "stage_d.min_charge_clamp", "stage_d.positive_charge",
     "pricing.priority_dispatch", "pricing.standard_catalog_dispatch",
-    "priority.unavailable_value_error", "priority.zero_charge", "priority.min_charge_clamp", "priority.positive_charge",
+    "priority.zero_charge", "priority.min_charge_clamp", "priority.positive_charge",
     "polyphemus.legacy_zero_usage_fee_swap", "polyphemus.hold_cap_applied",
     "video.input_guard_400", "video.cost_error_to_400", "video.token_billed_reject_400",
     "video.fixed_price_rejects_output_tokens", "video.fixed_price_success",
@@ -2104,6 +2108,7 @@ _PINNED_EXCLUDED_DECISION_IDS: frozenset[str] = frozenset({
     "excluded.select_default_model_fallback", "excluded.stage_d_last_tier_fallback",
     "excluded.partner_marker_mismatch_top_level", "excluded.partner_marker_mismatch_top_idempotency",
     "excluded.partner_marker_mismatch_internal",
+    "excluded.priority_unavailable_value_error",
 })
 _PINNED_DECISION_IDS: frozenset[str] = (
     _PINNED_CORPUS_DECISION_IDS
@@ -2152,7 +2157,7 @@ def _resolve_arm_location_in_func(
                 not arm.parent_expr
                 or any(
                     isinstance(anc, (ast.stmt, ast.ExceptHandler))
-                    and ast.unparse(anc).splitlines()[0].startswith(arm.parent_expr)
+                    and ast.unparse(anc).startswith(arm.parent_expr)
                     for anc, _ in branch_ancestors
                 )
             ):
@@ -4307,7 +4312,7 @@ def test_named_examples_reach_branches_and_observable_boundaries(
     }
     assert surcharge_permitted_routes <= positive_cost_ok_routes
 
-    # Priority tier: positive charge, minimum charge 1, true zero 0, unavailable ValueError.
+    # Priority tier: positive charge, minimum charge 1, true zero 0, and standard fallback when no priority tariff exists.
     _expect_named(
         "named:priority:ok",
         body_items={"route_type": "chat.completions", "service_tier": "priority", "actual_input_tokens": 1_000, "actual_output_tokens": 500},
@@ -4342,15 +4347,18 @@ def test_named_examples_reach_branches_and_observable_boundaries(
         charge=0,
         hit_arms=("service_tier.accepted", "pricing.priority_dispatch", "priority.zero_charge"),
     )
+    # Model without a priority tariff settles at standard catalog rates (<= 272k tier:
+    # prompt 5,275,000/M -> 100 = 528; output 31,650,000/M -> 50 = 1,583; total = 2,111).
     obs_prio_fail = _expect_named(
         "named:priority:fail_unavailable",
         body_items={"route_type": "chat.completions", "service_tier": "priority", "actual_input_tokens": 100, "actual_output_tokens": 50},
         endpoint_id="openai/gpt-5.5@openai/prepaid",
-        outcome_kind="expected_exception",
-        exception_substring="OpenAI Priority processing is unavailable for openai/gpt-5.5",
-        hit_arms=("service_tier.accepted", "pricing.priority_dispatch", "priority.unavailable_value_error"),
+        outcome_kind="finalized_settle",
+        charge=2_111,
+        hit_arms=("service_tier.accepted", "pricing.live_catalog_dispatch", "pricing.standard_catalog_dispatch", "stage_d.positive_charge"),
+        miss_arms=("pricing.priority_dispatch",),
     )
-    assert obs_prio_fail.exception_type == "ValueError" and obs_prio_fail.authorization_usage_type == "Credits"
+    assert obs_prio_fail.exception_type is None and obs_prio_fail.authorization_usage_type == "Credits"
     assert obs_prio_fail.authorization_has_pricing_snapshot is False
     assert by_tag["named:priority:fail_unavailable"].authorization_requirement.pricing_fixture == "openai_no_priority"
 
