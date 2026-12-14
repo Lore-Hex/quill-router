@@ -154,7 +154,7 @@
           {% for r in measured %}
           <tr>
             {% set provider = public_provider(r.provider) %}
-            <td>{% if provider %}{{ provider_identity(provider.slug, r.provider, "/providers/" ~ provider.slug) }}{% else %}{{ r.provider }}{% endif %}</td>
+            <td>{% if provider %}{{ provider_identity(provider.slug, r.provider, "/providers/" ~ provider_page_slug(provider.slug)) }}{% else %}{{ r.provider }}{% endif %}</td>
             <td>{% if r.p50_ttft_ms is not none and r.ttft_sample_count|default(0) >= 2 %}{{ r.p50_ttft_ms }} ms{% else %}—{% endif %}</td>
             <td>{% if r.p95_ttft_ms is not none and r.ttft_sample_count|default(0) >= 2 %}{{ r.p95_ttft_ms }} ms{% else %}—{% endif %}</td>
             <td>{% if measured_throughput(r) is not none %}{{ '%.0f'|format(r.p50_tokens_per_second) }} tok/s <span class="lb-sample-count">n={{ r.throughput_sample_count }}</span>{% else %}—{% endif %}</td>
@@ -268,7 +268,7 @@
         <p class="muted-copy">{{ model.endpoint_count }} endpoint{{ '' if model.endpoint_count == 1 else 's' }} across {{ model.providers|length }} provider{{ '' if model.providers|length == 1 else 's' }}.</p>
         <ul class="link-list">
           {% for provider in model.providers %}
-          <li>{{ provider_identity(provider.slug, provider.name, "/providers/" ~ provider.slug, subtitle=provider.slug) }}</li>
+          <li>{{ provider_identity(provider.slug, provider.name, "/providers/" ~ provider_page_slug(provider.slug), subtitle=provider.slug) }}</li>
           {% endfor %}
         </ul>
       </div>

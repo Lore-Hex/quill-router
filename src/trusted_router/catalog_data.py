@@ -4533,6 +4533,15 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
         source_url="https://elevenlabs.io/contact-legal",
         note="Eleven Labs Inc. lists its legal address in New York; this is not an inference-residency claim.",
     ),
+    "liquid": ModelOrigin(
+        country=PROVIDER_JURISDICTION_US,
+        lab_name="Liquid AI",
+        source_url=(
+            "https://www.liquid.ai/press/"
+            "g42-and-liquid-ai-partner-to-deliver-private-local-and-efficient-ai-solutions-to-enterprises-at-scale"
+        ),
+        note="Liquid AI identifies its headquarters as Cambridge, Massachusetts. This is not a serving location.",
+    ),
     "openai": ModelOrigin(
         country=PROVIDER_JURISDICTION_US,
         lab_name="OpenAI",
