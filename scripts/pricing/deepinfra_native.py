@@ -6,6 +6,14 @@ from typing import Any
 from trusted_router.provider_contracts import DREX_DECISIONS
 
 RERANK_NATIVE = frozenset({"Qwen/Qwen3-Reranker-0.6B", "Qwen/Qwen3-Reranker-8B"})
+EMBED_NATIVE = frozenset({
+    "google/embeddinggemma-2",
+    "nvidia/llama-nemotron-embed-vl-1b-v2",
+    "nvidia/Nemotron-3.5-Embed-1B-BF16",
+    "nvidia/Nemotron-3.5-Embed-8B-BF16",
+    "sentence-transformers/clip-ViT-B-32",
+    "sentence-transformers/clip-ViT-B-32-multilingual-v1",
+})
 
 
 def drex_row(row: dict[str, Any], observed: datetime) -> dict[str, Any] | None:
@@ -39,15 +47,21 @@ def drex_row(row: dict[str, Any], observed: datetime) -> dict[str, Any] | None:
     }
 
 
-def tariff(row: dict[str, Any], *, audio: bool) -> int:
+def tariff(row: dict[str, Any], *, audio: bool, embedding: bool = False) -> int:
     price = row.get("pricing")
+    if audio and embedding:
+        raise ValueError("Ambiguous DeepInfra native tariff")
     kind, unit, field, scale = (
         ("automatic-speech-recognition", "input_length", "cents_per_input_sec", 600_000)
         if audio else ("reranker", "input_tokens", "cents_per_input_token", 10_000_000_000)
     )
+    if embedding:
+        kind = "embeddings"
+    # The embedding gateway only accepts strings, even for vision encoders.
     if (row.get("type") != kind or not isinstance(price, dict) or price.get("type") != unit
             or any(row.get(k) for k in ("private", "deprecated", "replaced_by"))
-            or any(price.get(k) for k in ("discount", "table", "cents_per_image_token"))):
+            or any(price.get(k) for k in ("discount", "table"))
+            or (not embedding and price.get("cents_per_image_token"))):
         raise ValueError("Unsupported DeepInfra native tariff")
     try:
         amount = Decimal(str(price.get(field))) * scale

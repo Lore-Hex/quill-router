@@ -1552,6 +1552,7 @@ PROVIDERS: dict[str, Provider] = {
     "deepinfra": Provider(
         slug="deepinfra",
         name="DeepInfra",
+        supports_embeddings=True,
         supports_rerank=True,
         supports_prepaid=True,
         stores_content=False,
