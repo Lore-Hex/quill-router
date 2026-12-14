@@ -2822,24 +2822,21 @@ async def provider_throughput_probe(
     provider: str,
     model: str,
     max_tokens: int = 512,
-    minimum_output_tokens: int = 128,
     total_timeout_seconds: float | None = None,
     clock: Callable[[], float] = time.perf_counter,
 ) -> ProviderBenchmarkSample:
     """Measure effective output throughput from request start to completion.
 
     Unlike the tiny PONG rotation probe, this requires provider-reported final
-    usage and enough output tokens for a stable sample. Measuring the complete
+    usage for the benchmark task, even for concise answers. Measuring the complete
     request makes the result insensitive to HTTP/SSE buffering: a provider
     cannot appear artificially fast because many token events arrived in one
     network chunk. It records metadata only. The response bytes are discarded
     inside this function and are never returned to the control plane ingest
     payload.
     """
-    if max_tokens <= 1:
-        raise ValueError("max_tokens must be greater than one")
-    if minimum_output_tokens <= 1 or minimum_output_tokens > max_tokens:
-        raise ValueError("minimum_output_tokens must be between 2 and max_tokens")
+    if max_tokens <= 0:
+        raise ValueError("max_tokens must be positive")
 
     url = _api_url(target.api_base_url, "/chat/completions")
     body: dict[str, Any] = {
@@ -2914,10 +2911,10 @@ async def provider_throughput_probe(
 
     usage = observation.usage
     first_token_ms = observation.first_token_milliseconds
-    # max_tokens is a request limit. Use actual reported output even if
-    # the host overshoots, but don't score a reasoning-only response.
+    # The cap is not a target. Count all nonempty answers at their actual
+    # length, including overshoots, but never score reasoning-only responses.
     if (
-        usage.output_tokens < minimum_output_tokens
+        usage.output_tokens <= 0
         or usage.reasoning_tokens >= usage.output_tokens
         or first_token_ms is None
         or observation.elapsed_milliseconds <= 0
