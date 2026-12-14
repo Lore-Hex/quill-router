@@ -1414,7 +1414,7 @@ PROVIDERS: dict[str, Provider] = {
     ),
     "wandb": Provider(
         slug="wandb",
-        name="Weights & Biases",
+        name="CoreWeave",
         supports_prepaid=True,
         supports_byok=False,
         stores_content=True,
@@ -1422,13 +1422,12 @@ PROVIDERS: dict[str, Provider] = {
         provider_confidential_compute=False,
         provider_e2ee=False,
         provider_policy=(
-            "W&B Serverless Inference runs on CoreWeave infrastructure. W&B "
-            "does not publish a zero-retention, confidential-compute, or "
-            "end-to-end-encryption commitment for this service, so these "
-            "routes use the Open privacy tier. TrustedRouter does not "
-            "enable W&B Weave tracing for provider calls."
+            "CoreWeave Serverless Inference uses the Weights & Biases (W&B) API. "
+            "These routes use the Open privacy tier. TrustedRouter has not verified "
+            "zero retention, confidential compute or end-to-end encryption for this "
+            "service and does not enable Weave tracing."
         ),
-        provider_policy_url="https://wandb.ai/site/inference/",
+        provider_policy_url="https://docs.coreweave.com/products/inference/serverless",
         # Weights and Biases, LLC is the US entity identified by W&B's terms.
         # https://wandb.ai/site/terms/
         provider_headquarters_country=PROVIDER_JURISDICTION_US,

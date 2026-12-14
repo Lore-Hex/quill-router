@@ -24,6 +24,28 @@ from trusted_router.catalog_data import (
 from trusted_router.provider_lifecycle import provider_model_retired
 from trusted_router.services.inference_errors import default_provider_secret_ref
 
+
+def test_coreweave_preserves_one_managed_provider():
+    from trusted_router.provider_branding import provider_homepage_url
+    from trusted_router.routing import _provider_filter_list
+
+    assert PROVIDERS["wandb"].name == "CoreWeave"
+    assert "coreweave" not in PROVIDERS
+    assert provider_homepage_url("wandb") == "https://www.coreweave.com/"
+    for field in ("only", "order", "ignore"):
+        assert _provider_filter_list(field, ["CoreWeave", "wandb"]) == ["wandb"]
+
+
+@pytest.mark.parametrize("suffix", ["", "/performance"])
+def test_coreweave_profile_resolves_to_the_existing_provider(client, suffix):
+    res = client.get("/providers/coreweave" + suffix, follow_redirects=False)
+    assert res.status_code == 301
+    assert res.headers["location"] == "/providers/wandb" + suffix
+    page = client.get(res.headers["location"], follow_redirects=False)
+    assert page.status_code == 200
+    assert "CoreWeave" in page.text
+
+
 _MODELS = (
     ("DeepSeek V4-Pro", "deepseek-ai/DeepSeek-V4-Pro", "Text", "1049k"),
     ("DeepSeek V4-Flash", "deepseek-ai/DeepSeek-V4-Flash", "Text", "1049k"),
