@@ -86,7 +86,7 @@ def test_byok_only_model_page_makes_no_credit_claim(client: TestClient) -> None:
     assert response.status_code == 200
     hero = _model_hero(response.text)
     assert "Bring your own provider key" in hero
-    assert "Free starter credit" not in response.text
+    assert dashboard.HERO_FREE_TO_START not in response.text
     assert "on us" not in hero
     assert CTA in hero
 
@@ -373,7 +373,7 @@ def test_free_tokens_note_uses_the_shared_line(client: TestClient) -> None:
 @pytest.mark.parametrize("path", ["/terms", "/privacy", "/careers", "/legal", "/legal/dpa", "/page-that-is-missing"])
 def test_legal_careers_and_error_pages_carry_no_offer_line(client: TestClient, path: str) -> None:
     html = client.get(path).text
-    assert 'class="hero-free-note"' not in html and "Free starter credit" not in html
+    assert 'class="hero-free-note"' not in html and dashboard.HERO_FREE_TO_START not in html
     # Pages that sell the product keep it.
     assert 'class="hero-free-note"' in client.get("/pricing").text
 
