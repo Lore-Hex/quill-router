@@ -163,6 +163,7 @@ from trusted_router.provider_contract import (
     PROVIDER_MODEL_DOCUMENTATION_EXAMPLE,
 )
 from trusted_router.provider_contracts import (
+    CONFIDENTIAL_AI_MODEL,
     INPUT_ONLY_PROVIDER_MODELS,
 )
 from trusted_router.provider_lifecycle import provider_pricing_schedule
@@ -3160,7 +3161,7 @@ def _provider_hero_figures(
     if provider.slug != "trustedrouter":
         if view.get("zero_data_retention_scope_label") == "All routes":
             figures.append(("Zero retention", "All routes"))
-        if view.get("confidential_inference_verified"):
+        if view.get("confidential_inference_verified") and not view.get("verified_text_model"):
             figures.append(("Verified", "Attested"))
     return figures
 
@@ -5544,6 +5545,8 @@ def public_providers_html(settings: Settings) -> str:
         for provider in providers_for_display()
         if provider.slug != "trustedrouter"
     ]
+    # Retain the catalog's pinned order within each group, including scoped routes.
+    providers.sort(key=lambda view: not view["confidential_inference_verified"])
     return (
         _env()
         .get_template("public/providers.html")
@@ -5630,9 +5633,12 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
     test_mode = settings.environment == "test"
     served_models = _provider_model_rows(provider_slug, test_mode=test_mode)
     measured = measured_for_provider(provider.slug, test_mode=test_mode)
-    provider_faq_items = _provider_faq_items(provider, model_count=len(served_models))
     hero_label, hero_pitch = _provider_hero(provider, len(served_models))
     provider_view = _provider_detail_view(provider, served_models=served_models)
+    provider_faq_items = _provider_faq_items(
+        provider, model_count=len(served_models),
+        verified_text_model=cast(str | None, provider_view["verified_text_model"]),
+    )
     pricing_example = None
     if provider_slug == "byteplus":
         # Quote a row priced per token on both sides. A zero price (a model
@@ -7451,10 +7457,30 @@ def _endpoint_provider_views(
     )
 
 
+def _verified_text_model(provider: Provider) -> str | None:
+    """Confidential AI qualifies on one public managed route, not as an operator."""
+    if provider.slug != "confidential-ai":
+        return None
+    from trusted_router.gateway_confidential_routes import gateway_supports_floor
+
+    model = MODELS.get(CONFIDENTIAL_AI_MODEL)
+    if not model or not is_publicly_listed(model) or is_listing_alias(model.id, MODELS):
+        return None
+    for endpoint in endpoints_for_model(model.id):
+        if (
+            endpoint.provider == provider.slug
+            and endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_CONFIDENTIAL)
+            and gateway_supports_floor(endpoint, (PRIVACY_TIER_CONFIDENTIAL,))
+        ):
+            return model.id
+    return None
+
+
 def _provider_view(provider: Provider) -> dict[str, object]:
     from trusted_router.managed_retention import provider_retention_notice
 
     routing_status = "active" if provider_is_routable(provider) else "blocked"
+    verified_text_model = _verified_text_model(provider)
     confidential_verified = (
         provider.slug != "trustedrouter"
         and provider_confidential_inference(provider, prepaid=True)
@@ -7495,12 +7521,19 @@ def _provider_view(provider: Provider) -> dict[str, object]:
         ),
         "confidential_compute_label": _policy_label(provider.provider_confidential_compute),
         "provider_e2ee_label": _policy_label(provider.provider_e2ee),
-        "confidential_inference_verified": confidential_verified,
+        "verified_text_model": verified_text_model,
+        "confidential_inference_verified": confidential_verified or verified_text_model is not None,
         "trusted_provider": confidential_verified and provider.slug in TRUSTED_PROVIDER_SLUGS,
-        "confidential_inference_label": "Verified" if confidential_verified else "Not verified",
+        "confidential_inference_label": (
+            "Verified on one managed text route" if verified_text_model
+            else "Verified" if confidential_verified else "Not verified"
+        ),
         "policy": provider.provider_policy,
         "policy_url": provider.provider_policy_url,
-        "privacy_tier": _provider_privacy_tier(provider),
+        "privacy_tier": (
+            f"Verified (managed {verified_text_model} text only)" if verified_text_model
+            else _provider_privacy_tier(provider)
+        ),
         "detail_href": f"/providers/{provider.slug}",
     }
 
@@ -7530,6 +7563,7 @@ def _provider_faq_items(
     provider: Provider,
     *,
     model_count: int,
+    verified_text_model: str | None = None,
 ) -> tuple[tuple[str, str], ...]:
     if provider.slug == "trustedrouter":
         zdr_answer = (
@@ -7569,6 +7603,13 @@ def _provider_faq_items(
             "TrustedRouter's attestation verifies the gateway, not every downstream model "
             "provider. Check the selected provider's verified confidential inference status "
             "and require provider.min_privacy=confidential for the full provider path."
+        )
+    elif verified_text_model:
+        e2ee_answer = (
+            f"Yes, but only for the managed {verified_text_model} text route. "
+            f"TrustedRouter verifies {provider.name}'s attested compute and serving TLS "
+            "certificate before sending the request. This does not apply to other routes. "
+            "Set provider.min_privacy=confidential to require verified inference."
         )
     elif provider.provider_e2ee and provider.provider_confidential_compute:
         e2ee_answer = (

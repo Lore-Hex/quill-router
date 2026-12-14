@@ -402,6 +402,12 @@ class Headquarters:
 # Keep physical HQ separate from catalog_data's legacy headquarters_country,
 # which is used for security filtering and actually identifies the API operator.
 PROVIDER_HEADQUARTERS = {
+    "confidential-ai": Headquarters(
+        "San Francisco, California, United States",
+        "Confidential AI identifies San Francisco as its base",
+        "https://confidential.ai/",
+        "2026-12-13",
+    ),
     "lyceum": Headquarters("Berlin, Germany; Zurich, Switzerland (registered offices)", "Published legal imprint; registered offices, not GPU locations", "https://lyceum.technology/legal/imprint/", "2026-10-28"),
     "nebius": Headquarters("Amsterdam, Netherlands", "Company newsroom identifies its headquarters", "https://nebius.com/newsroom/nebius-brings-compute-pricing-into-the-open-as-europe-s-ai-builders-scale-on-its-cloud", "2026-10-28"),
     "io-net": Headquarters("West Hollywood, California, United States (operating address)", "Provider-submitted operating address; not independently verified as headquarters", "https://io.net", "2026-09-28"),
