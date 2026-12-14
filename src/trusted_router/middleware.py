@@ -163,11 +163,13 @@ COOKIE_FREE_PUBLIC_ANALYTICS_PATHS = frozenset(
 # marketing and docs pages as trustedrouter.com. Agents cite those copies and
 # read the extra brand names as a separate "router", so each public page on an
 # alias apex answers 301 with the same path on the canonical host. Only the
-# endpoints registered here move: the HTML page routes in routes/public.py
-# (public_html_route and the model detail page). Everything else keeps
+# endpoints marked here move: the HTML page routes in routes/public.py
+# (public_html_route and the model detail page). The mark is an attribute on
+# the endpoint function, not app.state, so the frozen app.state inventory
+# (tests/test_settle_drain_worker.py) is unchanged; the attribute name is a
+# literal (_trusted_router_public_page) for the reflection tripwire. Everything else keeps
 # working on the alias: the API, /auth, /oauth, /console, OAuth callbacks,
 # webhooks, JSON and text documents, and the status and trust subdomains.
-PUBLIC_PAGE_ENDPOINTS_STATE = "public_page_endpoints"
 # Page routes that stay on the alias apex. "/" carries the alias API base URL
 # (api.<alias>/v1), which the production deploy smoke check asserts with a
 # plain 200 fetch. /trust and /status show the alias's own attestation and
@@ -649,15 +651,9 @@ def _apex_public_url(settings: Settings, request: Request, hostname: str) -> str
     return f"https://{domain}{request.url.path}{suffix}"
 
 
-def register_public_page_endpoint(app: FastAPI, endpoint: Callable[..., object]) -> None:
+def register_public_page_endpoint(endpoint: Callable[..., object]) -> None:
     """Mark a route endpoint as a public HTML page that satellite domains redirect."""
-    endpoints: set[Callable[..., object]] | None = getattr(
-        app.state, PUBLIC_PAGE_ENDPOINTS_STATE, None
-    )
-    if endpoints is None:
-        endpoints = set()
-        setattr(app.state, PUBLIC_PAGE_ENDPOINTS_STATE, endpoints)
-    endpoints.add(endpoint)
+    endpoint._trusted_router_public_page = True  # type: ignore[attr-defined]
 
 
 def _satellite_page_redirect_url(
@@ -674,14 +670,12 @@ def _satellite_page_redirect_url(
         SATELLITE_KEPT_PAGE_PREFIXES
     ):
         return None
-    endpoints = getattr(request.app.state, PUBLIC_PAGE_ENDPOINTS_STATE, None)
-    if not endpoints:
-        return None
     # The route Starlette would dispatch to: the first full match.
     for route in request.app.router.routes:
         match, _ = route.matches(request.scope)
         if match is Match.FULL:
-            if getattr(route, "endpoint", None) not in endpoints:
+            endpoint = getattr(route, "endpoint", None)
+            if not getattr(endpoint, "_trusted_router_public_page", False):
                 return None
             query = request.url.query
             return f"https://{domains[0]}{path}{f'?{query}' if query else ''}"

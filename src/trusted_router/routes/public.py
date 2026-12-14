@@ -1248,7 +1248,7 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         path: str, *, include_slash: bool = True
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
-            register_public_page_endpoint(app, func)
+            register_public_page_endpoint(func)
             app.api_route(path, methods=["GET", "HEAD"], response_class=HTMLResponse)(func)
             if include_slash and not path.endswith("/"):
                 app.api_route(
@@ -2778,7 +2778,7 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             )
         return HTMLResponse(body)
 
-    register_public_page_endpoint(app, model_detail)
+    register_public_page_endpoint(model_detail)
 
     @app.get("/og.png")
     def og_image() -> FileResponse:
