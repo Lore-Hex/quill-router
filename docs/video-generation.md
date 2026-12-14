@@ -34,8 +34,9 @@ send a first frame (and optionally a last frame) in `frame_images`, or
 `input_references` with up to ten images, one video and one audio clip.
 Do not mix frames with references. The optional seed is an unsigned 32-bit
 integer. The gateway retrieves the MP4 from fal's media host without forwarding
-the API key. The provider temporarily stores generated media. This route is
-not available on AWS Nitro.
+the API key. TrustedRouter opts out of fal's request history and requests
+[24-hour expiry for the generated file](https://fal.ai/docs/documentation/model-apis/media-expiration).
+This is not a zero-retention route. It is not available on AWS Nitro.
 
 ## Direct BytePlus Seedance
 
@@ -102,9 +103,10 @@ curl -H "Authorization: Bearer $TRUSTEDROUTER_API_KEY" \
   --output result.mp4
 ```
 
-The first successful full download deletes the provider copy and subsequent
-content requests return `410 Gone`. If content is never downloaded,
-TrustedRouter requests provider deletion after 24 hours. Status and billing
+The first successful full download ends access through TrustedRouter and
+subsequent content requests return `410 Gone`. Where supported, TrustedRouter
+requests provider deletion on download or after 24 hours. For MAGI-2, the
+provider file expires separately as described above. Status and billing
 metadata remain available without retaining the prompt or generated media.
 
 ## Image and reference input
