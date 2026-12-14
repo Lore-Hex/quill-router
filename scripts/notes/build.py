@@ -89,7 +89,7 @@ def build(source, output, today):
         day = date.fromisoformat(str(meta["date"]))
         if day > today:
             continue
-        updated = min(date.fromisoformat(str(meta.get("updated") or day)), date.today())
+        updated = min(date.fromisoformat(str(meta.get("updated") or day)), today)
         title, desc = meta["title"], meta["description"]
         if not all(isinstance(x, str) and x.strip() for x in (title, desc, front[2])):
             raise ValueError(f"Incomplete article: {file.name}")
