@@ -284,8 +284,9 @@ def test_model_page_sort_control_offers_only_measured_orders(
     model_id = "deepseek/deepseek-v3.2"
     html = client.get(f"/models/{model_id}").text
     assert 'data-md-sort-key="price"' in html
-    assert 'data-md-sort-key="throughput"' not in html
-    assert 'data-md-sort-key="latency"' not in html
+    assert 'data-sort-ttft=' not in html
+    assert 'data-sort-ttlt=' not in html
+    assert 'data-sort-throughput=' not in html
 
     provider = dashboard._credits_endpoints(endpoints_for_model(model_id))[0].provider
     measured = [{
@@ -297,11 +298,24 @@ def test_model_page_sort_control_offers_only_measured_orders(
     }]
     monkeypatch.setattr(dashboard, "measured_for_model", lambda *_a, **_k: measured)
     html = client.get(f"/models/{model_id}").text
-    assert 'data-md-sort-key="throughput"' in html
-    assert 'data-md-sort-key="latency"' in html
+    assert 'data-md-sort-key="speed"' in html
     row = next(r for r in _provider_rows(html) if f'id="provider-{provider}"' in r)
-    assert 'data-sort-throughput="61.3"' in row
-    assert 'data-sort-latency="412"' in row
+    assert 'data-sort-throughput="61.26"' in row
+    assert 'data-sort-ttft="412"' in row
+    # Use the unrounded effective rate. Startup is already included.
+    assert 'data-sort-ttlt="16324"' in row
+    assert 'Est. TTLT (1K tokens): 16.3 s' in html
+
+    measured[0].update(throughput_sample_count=1)
+    html = client.get(f"/models/{model_id}").text
+    assert 'data-sort-ttft="412"' in html
+    assert 'data-sort-throughput=' not in html
+    assert 'data-sort-ttlt=' not in html
+
+    measured[0].update(throughput_sample_count=2, p50_ttft_ms=20_000)
+    html = client.get(f"/models/{model_id}").text
+    assert 'data-sort-throughput="61.26"' in html
+    assert 'data-sort-ttlt=' not in html  # Can't finish before the first token.
 
 
 def test_model_page_links_the_live_leaderboard(client: TestClient) -> None:

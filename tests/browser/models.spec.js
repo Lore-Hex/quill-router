@@ -5,6 +5,7 @@ test("model providers default to privacy and keep details paired when sorted", a
   const control = page.getByRole("radiogroup", { name: "Sort providers" });
   const privacy = control.getByRole("radio", { name: "Privacy" });
   const price = control.getByRole("radio", { name: "Price" });
+  await expect(control.getByRole("radio", { name: "Speed" })).toHaveCount(0);
   const rows = page.locator("tr.md-provider");
   const read = () => rows.evaluateAll((items) => items.map((row) => ({
     id: row.id, privacy: Number(row.dataset.sortPrivacy), price: Number(row.dataset.sortPrice),
@@ -24,6 +25,52 @@ test("model providers default to privacy and keep details paired when sorted", a
   await expect(privacy).toBeChecked();
   expect(await read()).toEqual(initial);
   await expect(selected.locator(".md-toggle")).toHaveAttribute("aria-expanded", "true");
+});
+
+test("provider Speed blends timings and filters whole provider pairs", async ({ page }) => {
+  // Populate the test server's unmeasured rows before deferred scripts run.
+  await page.addInitScript(() => {
+    document.addEventListener("readystatechange", () => {
+      if (document.readyState !== "interactive") return;
+      const rows = document.querySelectorAll("tr.md-provider");
+      Object.assign(rows[0].dataset, { sortTtft: 200, sortTtlt: 30000, sortThroughput: 33.33 });
+      Object.assign(rows[1].dataset, { sortTtft: 250, sortTtlt: 12500, sortThroughput: 80 });
+      Object.assign(rows[2].dataset, { sortTtft: 2000, sortTtlt: 10000, sortThroughput: 100 });
+      rows[3].dataset.sortTtft = 3000;
+    });
+  });
+  await page.goto("/models/deepseek/deepseek-v4.1-flash-1017");
+  const rows = page.locator("tr.md-provider");
+  const ids = () => rows.evaluateAll((items) => items.map((row) => row.id));
+  const initial = await ids();
+  const [start, balanced, finish, firstOnly] = initial;
+  const metric = page.getByRole("combobox", { name: "Speed metric" });
+  const filter = page.getByRole("combobox", { name: "Speed filter" });
+  await rows.nth(1).locator(".md-toggle").click();
+  await page.getByRole("radio", { name: "Speed" }).click();
+  await expect(metric).toHaveValue("combined");
+  // 40% start + 60% finish gives 0.60, 0.80 and 0.64 respectively.
+  expect((await ids()).slice(0, 3)).toEqual([balanced, finish, start]);
+  await expect(rows.first().locator(".md-timing")).toHaveText("250 ms TTFT · ~12.5 s / 1K");
+  await filter.selectOption("10000");
+  expect(await ids()).toEqual([finish]);
+  await expect(page.locator("tr.md-provider-detail")).toHaveCount(1);
+  await metric.selectOption("ttft");
+  await expect(filter).toHaveValue("");
+  await filter.selectOption("measured");
+  expect(await ids()).toEqual([start, balanced, finish, firstOnly]);
+  await filter.selectOption("500");
+  expect(await ids()).toEqual([start, balanced]);
+  await metric.selectOption("ttlt");
+  expect((await ids()).slice(0, 3)).toEqual([finish, balanced, start]);
+  await metric.selectOption("throughput");
+  await filter.selectOption("50");
+  expect(await ids()).toEqual([finish, balanced]);
+  await expect(rows.first().locator(".md-timing")).toHaveText("100.0 tokens/s");
+  await page.getByRole("radio", { name: "Privacy" }).click();
+  await expect(metric).toBeHidden();
+  expect(await ids()).toEqual(initial);
+  await expect(page.locator(`#${balanced} + #${balanced}-details`)).toBeVisible();
 });
 
 test("models explorer prioritizes frontier models and searches immediately", async ({ page }) => {

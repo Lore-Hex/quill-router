@@ -138,6 +138,7 @@ from trusted_router.measured import (
     measured_for_model,
     measured_for_provider,
     performance_snapshot,
+    route_timing,
     validated_model_snapshot,
 )
 from trusted_router.middleware import current_csp_nonce
@@ -2958,8 +2959,7 @@ def _model_page(
         zdr = tier >= PRIVACY_TIER_ZERO_RETENTION
         cached = cast(list[int], row["cached_prompt_microdollars_per_million_tokens"])
         measured = cast(Mapping[str, object] | None, row["measured"]) or {}
-        ttft = measured.get("p50_ttft_ms")
-        throughput = measured.get("p50_tokens_per_second")
+        timing = route_timing(measured)
         prompt = cast(int, row["prompt_microdollars_per_million_tokens"])
         completion = cast(int, row["completion_microdollars_per_million_tokens"])
         rows.append(
@@ -2989,17 +2989,7 @@ def _model_page(
                 "total": _short_dollars(total, digits=2),
                 "bar_pct": max(6, round(total * 100 / max_total)) if max_total > 0 else 0,
                 "sort_price": total,
-                # Measured p50s with at least two samples, as the row shows.
-                "sort_latency": (
-                    round(cast(float, ttft))
-                    if ttft is not None and cast(int, measured.get("ttft_sample_count") or 0) >= 2
-                    else None
-                ),
-                "sort_throughput": (
-                    round(cast(float, throughput), 1)
-                    if throughput is not None and cast(int, measured.get("throughput_sample_count") or 0) >= 2
-                    else None
-                ),
+                "timing": timing,
             }
         )
     # Stable sort preserves the detail view's price/name order within each tier.
@@ -3079,8 +3069,6 @@ def _model_page(
         "launch_offer": _launch_offer_lede(offer) if offer is not None and token_priced else None,
         "funded": funded,
         "rows": rows,
-        "sort_speed": any(row["sort_throughput"] is not None for row in rows),
-        "sort_latency": any(row["sort_latency"] is not None for row in rows),
         "provider_logos": list(
             {
                 str(row["provider_slug"]): {"name": row["provider"], "logo_url": row["provider_logo_url"]}
