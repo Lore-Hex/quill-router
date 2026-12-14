@@ -5,11 +5,21 @@ import pytest
 from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 
-from tests.fixture_routes import serve_on_fixture_route
+from tests.fixture_routes import drop_routes, serve_on_fixture_route
 from trusted_router.catalog import MODEL_ENDPOINTS, PROVIDERS
 from trusted_router.catalog_data import ModelEndpoint
 from trusted_router.dashboard import _endpoint_provider_views, _provider_view
-from trusted_router.provider_contracts import CONFIDENTIAL_AI_MODEL, CONFIDENTIAL_AI_NATIVE
+from trusted_router.provider_contracts import (
+    CONFIDENTIAL_AI_MODEL,
+    CONFIDENTIAL_AI_NATIVE,
+    PHALA_QWEN_EMBED,
+)
+
+
+@pytest.fixture
+def no_phala_embedding(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Check operator-wide claims independently of the single scoped ACI endpoint.
+    drop_routes(monkeypatch, PHALA_QWEN_EMBED)
 
 
 @pytest.fixture
@@ -20,6 +30,7 @@ def managed_text(monkeypatch: pytest.MonkeyPatch) -> ModelEndpoint:
     )
 
 
+@pytest.mark.usefixtures("no_phala_embedding")
 @pytest.mark.parametrize("compute,e2ee,zdr", tuple(product((True, False, None), repeat=3)))
 def test_confidential_verification_requires_all_three_provider_flags(
     compute: bool | None, e2ee: bool | None, zdr: bool | None
@@ -41,7 +52,7 @@ def test_confidential_verification_requires_all_three_provider_flags(
     assert view["privacy_tier"] != "Confidential compute"
 
 
-@pytest.mark.usefixtures("managed_text")
+@pytest.mark.usefixtures("managed_text", "no_phala_embedding")
 def test_provider_cards_compare_upstream_verification_not_gateway(client: TestClient) -> None:
     response = client.get("/providers")
     assert response.status_code == 200
@@ -72,6 +83,7 @@ def test_provider_cards_compare_upstream_verification_not_gateway(client: TestCl
             assert facts["Verified confidential inference"] == ("Verified" if verified else "Not verified")
 
 
+@pytest.mark.usefixtures("no_phala_embedding")
 @pytest.mark.parametrize("slug", ["phala", "zero-g", "openai", "tinfoil"])
 def test_provider_details_use_the_same_verification_rule(client: TestClient, slug: str) -> None:
     response = client.get(f"/providers/{slug}")
@@ -136,7 +148,7 @@ def test_gateway_detail_does_not_claim_all_upstream_inference_is_verified(client
     assert "Gateway only" in response.text
 
 
-@pytest.mark.usefixtures("managed_text")
+@pytest.mark.usefixtures("managed_text", "no_phala_embedding")
 def test_provider_cards_show_independent_scoped_privacy_badges(client: TestClient) -> None:
     soup = BeautifulSoup(client.get("/providers").text, "html.parser")
     assert soup.select_one("select[data-provider-privacy]") is not None

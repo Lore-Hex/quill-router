@@ -313,7 +313,8 @@ BASETEN_SYSTEMONE_MODEL_IDS: frozenset[str] = frozenset({
 # to a fleet before it can serve these. Older gateways send hosted decisions to
 # /evaluate, which Baseten does not serve.
 BASETEN_SYSTEMONE_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
-DREX_DECISIONS = frozenset({"nace-ai/drex-max", "nace-ai/drex-max-finance"})
+DREX_MAX_V2 = "nace-ai/drex-max-v2"
+DREX_DECISIONS = frozenset({"nace-ai/drex-max", "nace-ai/drex-max-finance", DREX_MAX_V2})
 SOLAR_DECISIONS = frozenset({"upstage/solar-decide", "upstage/solar-decide-flash"})
 KEV_DECISION = "jaredpalmer/kev-4b"
 KEV_NATIVE = "Kev-4B"
@@ -336,6 +337,8 @@ DEEPINFRA_TTS_NATIVE = {
     "hexgrad/kokoro-82m": "hexgrad/Kokoro-82M",
     "canopylabs/orpheus-3b-0.1-ft": "canopylabs/orpheus-3b-0.1-ft",
     "sesame/csm-1b": "sesame/csm-1b",
+    "resembleai/chatterbox-turbo": "ResembleAI/chatterbox-turbo",
+    "inworld-ai/realtime-tts-2": "inworld-ai/realtime-tts-2",
 }
 DEEPINFRA_ADDITIONAL_AUDIO = frozenset({
     *DEEPINFRA_TTS_NATIVE, "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b",
@@ -365,8 +368,25 @@ GCP_METERED_ASR_ROUTES = frozenset({
     ("fish-audio", "fish-audio/transcribe-2-pro"), ("grok", "x-ai/grok-stt-2.0"),
     ("meta", "meta/muse-voice-transcribe-1.0"), ("google-ai-studio", "google/gemini-3.5-transcribe"),
 })
+FAL_SQUARE_IMAGES = {
+    # Public ID: (exact endpoint, name, measured billable megapixels at 1K, base USD micros).
+    "black-forest-labs/flux-1-dev": ("fal-ai/flux/dev", "FLUX.1 Dev", "1", 25_000),
+    "black-forest-labs/flux-2-dev": ("fal-ai/flux-2", "FLUX.2 Dev", "1", 12_000),
+    "black-forest-labs/flux-1-krea-dev": ("fal-ai/flux/krea", "FLUX.1 Krea Dev", "1", 25_000),
+    "krea/krea-3": ("krea/v3/text-to-image", "Krea 3", "1.2", 30_000),
+    "qwen/qwen-image": ("fal-ai/qwen-image", "Qwen Image", "1", 20_000),
+    "qwen/qwen-image-2512": ("fal-ai/qwen-image-2512", "Qwen Image 2512", "1", 20_000),
+    "tongyi-mai/z-image-turbo": ("fal-ai/z-image/turbo", "Z-Image Turbo", "1", 5_000),
+}
+DEEPINFRA_RERANK_ADDITIONS = {
+    "qwen/qwen3-reranker-4b": "Qwen/Qwen3-Reranker-4B",
+    "nvidia/nemotron-3.5-rerank-8b-bf16": "nvidia/Nemotron-3.5-Rerank-8B-BF16",
+    "nvidia/llama-nemotron-rerank-vl-1b-v2": "nvidia/llama-nemotron-rerank-vl-1b-v2",
+}
 # QCP #1044 runs these exact new or repaired native routes on GCP only.
 QCP_1044_GCP_ROUTES = frozenset({
+    *(("fal", mid) for mid in FAL_SQUARE_IMAGES),
+    *(("deepinfra", mid) for mid in DEEPINFRA_RERANK_ADDITIONS),
     *(("cohere", "cohere/" + native) for native in COHERE_COMMAND_NATIVE),
     ("deepinfra", "qwen/qwen3-reranker-0.6b"),
     ("elevenlabs", "elevenlabs/eleven-v4"),

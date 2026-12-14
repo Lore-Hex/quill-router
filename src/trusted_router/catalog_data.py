@@ -844,9 +844,9 @@ PROVIDERS: dict[str, Provider] = {
         provider_confidential_compute=True,
         provider_e2ee=False,
         provider_policy=(
-            "Phala publishes TDX/GPU attestation and signed request receipts, "
-            "but only individually verified routes qualify for provider E2EE. "
-            "Ordinary Phala chat does not use the attested embedding transport."
+            "Only the managed Qwen3 Embedding 8B route supports attested sessions "
+            "and signed receipt verification. TrustedRouter does not yet verify the complete "
+            "receipt chain for Phala chat, so chat routes are excluded from trustedrouter/e2e."
         ),
         provider_policy_url=("https://docs.phala.com/phala-cloud/confidential-ai/verify/overview"),
         # No country recorded: see PROVIDER_JURISDICTION_UNVERIFIED["phala"].
@@ -4576,6 +4576,12 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
             "the EEA and Switzerland, and Meta Platforms Ireland Limited within "
             "them."
         ),
+    ),
+    "nace-ai": ModelOrigin(
+        country=PROVIDER_JURISDICTION_US,
+        lab_name="Nace.AI",
+        source_url="https://www.nace.ai/about",
+        note="Nace.AI identifies itself as the developer of Drex and lists Palo Alto, California as its headquarters.",
     ),
     "nousresearch": _MODEL_ORIGIN_US_NOUS_RESEARCH,
     "NousResearch": _MODEL_ORIGIN_US_NOUS_RESEARCH,

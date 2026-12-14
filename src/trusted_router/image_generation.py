@@ -12,7 +12,7 @@ from decimal import Decimal
 from typing import Final
 
 from trusted_router.pricing import customer_fixed_price_microdollars
-from trusted_router.provider_contracts import GEMINI_1K_IMAGES, OPENAI_IMAGE_26
+from trusted_router.provider_contracts import FAL_SQUARE_IMAGES, GEMINI_1K_IMAGES, OPENAI_IMAGE_26
 
 XAI_IMAGINE_2: Final = "x-ai/grok-imagine-image-2.0"
 HY_IMAGE_NATIVE: Final = "hy-image-v3.5-preview"
@@ -69,6 +69,7 @@ IMAGE_MODEL_IDS: Final[tuple[str, ...]] = (
     "bytedance-seed/seedream-5-0-flash",
     "bytedance-seed/seedream-5-0-pro",
     "fal/flux-1-schnell",
+    *FAL_SQUARE_IMAGES,
 )
 IMAGE_MODEL_ID_SET: Final[frozenset[str]] = frozenset(IMAGE_MODEL_IDS)
 
@@ -119,6 +120,7 @@ FIXED_IMAGE_PRICES_MICRODOLLARS: Final[dict[str, dict[str, int]]] = {
     "bytedance-seed/seedream-5-0-flash": {"2k": 18_000},
     "bytedance-seed/seedream-5-0-pro": {"2k": 90_000},
     "fal/flux-1-schnell": {"1k": 3_146},
+    **{mid: {"1k": spec[3]} for mid, spec in FAL_SQUARE_IMAGES.items()},
 }
 
 IMAGE_RESOLUTIONS: Final[tuple[str, ...]] = ("512", "1K", "2K", "4K")

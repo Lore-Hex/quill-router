@@ -9,7 +9,7 @@ import pytest
 
 from scripts.pricing import refresh
 from scripts.pricing.providers import nscale
-from tests.provider_holds import row_taken_down_by_refresh
+from tests.provider_holds import row_delisted_by_refresh, row_taken_down_by_refresh
 from trusted_router import provider_lifecycle, provider_manifest_policy
 
 _CUTOFF = datetime(2026, 12, 11, tzinfo=UTC)
@@ -62,6 +62,28 @@ def _committed_copy(tmp_path: Path) -> Path:
 
 def _rows(manifest: Path) -> dict[str, dict[str, Any]]:
     return {row["id"]: row for row in json.loads(manifest.read_text(encoding="utf-8"))["models"]}
+
+
+def _before_december_cutover(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    # Rewinding the clock does not undo a second-miss tombstone. Start the
+    # shrink tests with the actual November listing, not today's manifest.
+    manifest = tmp_path / "nscale.json"
+    # The shared mass-prune guard counts earlier tombstones in its baseline.
+    history = [
+        row for row in _rows(nscale.MANIFEST_PATH).values()
+        if row_delisted_by_refresh(row) and row.get("retirement_at", _CUTOFF_STAMP) < _CUTOFF_STAMP
+    ]
+    manifest.write_text(json.dumps({"provider": nscale.SLUG, "models": history}), encoding="utf-8")
+    _at(monkeypatch, _CUTOFF - timedelta(days=1))
+    _serve(monkeypatch, manifest, _payload(_POST_NOVEMBER))
+    _, failures = _manifest_stage()
+    assert failures == []
+    rows = _rows(manifest)
+    for model_id, native_id in (_RETIRING | _SURVIVING).items():
+        assert rows[model_id]["upstream_id"] == native_id
+        assert rows[model_id].get("routable") is not False
+        assert "missing_since" not in rows[model_id]
+    return manifest
 
 
 def _valid_until(manifest: Path) -> datetime:
@@ -151,6 +173,25 @@ def test_nscale_post_december_catalog_renews_and_tombstones_the_retired_rows(
         assert rows[model_id]["retirement_at"] == _CUTOFF_STAMP
 
 
+def test_nscale_december_removals_survive_repeated_refreshes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    manifest = _before_december_cutover(monkeypatch, tmp_path)
+    _serve(monkeypatch, manifest, _payload(_POST_DECEMBER))
+
+    for hour in (1, 2, 3):
+        _at(monkeypatch, _CUTOFF + timedelta(hours=hour))
+        _, failures = _manifest_stage()
+        assert failures == []
+        rows = _rows(manifest)
+        for model_id in _RETIRING:
+            assert rows[model_id]["missing_since"]
+            assert row_delisted_by_refresh(rows[model_id]) == (hour >= 2)
+        for model_id in _SURVIVING:
+            assert rows[model_id].get("routable") is not False
+            assert "missing_since" not in rows[model_id]
+
+
 def test_nscale_unannounced_single_delisting_above_the_floor_still_refreshes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
@@ -183,26 +224,22 @@ def test_nscale_post_december_listing_before_the_cutover_fails_closed(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     # Models dropped early have no retirement in effect yet.
-    manifest = _committed_copy(tmp_path)
+    manifest = _before_december_cutover(monkeypatch, tmp_path)
     _at(monkeypatch, _CUTOFF - timedelta(hours=1))
     _serve(monkeypatch, manifest, _payload(_POST_DECEMBER))
 
-    # The committed copy names the early-dropped model, unless the hourly
-    # refresh already has that row down; then the refusal names the others.
-    early = _rows(manifest)["qwen/qwen3.8-flash-next-fp8"]
-    named = r".*" if row_taken_down_by_refresh(early) else r".*'qwen/qwen3.8-flash-next-fp8'.*"
-    _assert_fails_closed(manifest, rf"no longer prices \[{named}no retirement")
+    _assert_fails_closed(manifest, r"no longer prices \[.*'qwen/qwen3\.8-flash-next-fp8'.*no retirement")
 
 
 def test_nscale_post_december_listing_without_the_retirement_record_fails_closed(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     # The December lifecycle entry, not the smaller number, is what lets two publish.
+    manifest = _before_december_cutover(monkeypatch, tmp_path)
     monkeypatch.setattr(provider_lifecycle, "_RETIREMENTS", tuple(
         entry for entry in provider_lifecycle.provider_retirements()
         if entry.effective_at != _CUTOFF
     ))
-    manifest = _committed_copy(tmp_path)
     _at(monkeypatch, _CUTOFF + timedelta(hours=1))
     _serve(monkeypatch, manifest, _payload(_POST_DECEMBER))
 
