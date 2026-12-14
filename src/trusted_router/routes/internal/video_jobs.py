@@ -121,6 +121,13 @@ def _prepare(
     return {"data": {**_job_payload(stored), "created": created}}
 
 
+def _excluded_poll_models(request: Request) -> frozenset[str]:
+    # Workers predating MAGI treat its unknown fal path as a permanent
+    # provider failure. This is capability negotiation, not authorization.
+    advertised = request.headers.get("X-Quill-Video-Poll-Models", "")
+    return frozenset({"sand-ai/magi-2"}).difference(m.strip() for m in advertised.split(","))
+
+
 def _lookup(
     request: Request,
     body: GatewayVideoJobLookupRequest,
@@ -137,7 +144,15 @@ def _lookup(
     job = STORE.get_video_job_for_key(job_id, api_key.hash)
     if job is None:
         raise api_error(404, "Video job not found", ErrorType.NOT_FOUND)
-    return {"data": _job_payload(job)}
+    payload = _job_payload(job)
+    if job.model in _excluded_poll_models(request) and job.provider_job_id:
+        if job.status in {"pending", "in_progress"}:
+            # A status GET can itself poll and finalize the job. A legacy
+            # gateway can report cached progress but must not poll fal.
+            payload["provider_job_id"] = None
+        elif job.status == "completed" and not job.cleaned_at:
+            raise api_error(503, "Video retrieval unavailable on this gateway", ErrorType.SERVICE_UNAVAILABLE)
+    return {"data": payload}
 
 
 def _replay_lookup(
@@ -302,6 +317,7 @@ def register(router: APIRouter) -> None:
             lease_owner=body.lease_owner,
             limit=body.limit,
             lease_seconds=body.lease_seconds,
+            excluded_models=_excluded_poll_models(request),
         )
         return {"data": await run_in_threadpool(lambda: [_job_payload(job) for job in jobs])}
 

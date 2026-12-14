@@ -27,6 +27,7 @@ from trusted_router.provider_lifecycle import provider_model_retired
 from trusted_router.routing import video_route_endpoint_candidates
 from trusted_router.security import lookup_hash_api_key
 from trusted_router.storage import STORE
+from trusted_router.storage_models import VideoJob
 
 VIDEO_MODELS = {
     "bytedance/seedance-2.5",
@@ -347,6 +348,35 @@ def test_video_idempotency_binds_request_not_fresh_provider_quote(
         },
     )
     assert mismatch.status_code == 409
+
+
+def test_magi_only_capable_workers_can_poll(client: TestClient, inference_key: str) -> None:
+    lookup_hash = lookup_hash_api_key(inference_key)
+    key = STORE.get_key_by_lookup_hash(lookup_hash)
+    assert key is not None
+    job, _ = STORE.prepare_video_job(VideoJob(
+        id="job-1234567890abcdef", workspace_id=key.workspace_id, key_hash=key.hash,
+        model="sand-ai/magi-2", provider="fal", provider_model="sand-ai/magi-2/text-to-video",
+        endpoint_id="sand-ai/magi-2@fal/prepaid", authorization_id="auth-video",
+        quoted_microdollars=480_000, status="pending", provider_job_id="fal-test",
+    ))
+    job.next_poll_at = "2000-01-01T00:00:00Z"
+    base = "/v1/internal/gateway/video/jobs"
+    lookup = f"{base}/{job.id}/lookup"
+    credentials = {"api_key_lookup_hash": lookup_hash}
+    lease = {"lease_owner": "worker-1", "limit": 1, "lease_seconds": 60}
+    for headers in ({}, {"X-Quill-Video-Poll-Models": "sand-ai/magi-20"}):
+        assert client.post(f"{base}/claim", json=lease, headers=headers).json()["data"] == []
+        cached = client.post(lookup, json=credentials, headers=headers).json()["data"]
+        assert cached["status"] == "pending" and cached["provider_job_id"] is None
+        assert job.lease_owner is None and job.provider_job_id == "fal-test"
+    capable = {"X-Quill-Video-Poll-Models": "future, sand-ai/magi-2"}
+    claimed = client.post(f"{base}/claim", json=lease, headers=capable).json()["data"]
+    assert [j["id"] for j in claimed] == [job.id]
+    assert client.post(lookup, json=credentials, headers=capable).json()["data"]["provider_job_id"] == "fal-test"
+    STORE.update_video_job(job.id, status="completed", lease_owner="worker-1")
+    assert client.post(lookup, json=credentials).status_code == 503
+    assert client.post(lookup, json=credentials, headers=capable).status_code == 200
 
 
 @pytest.mark.usefixtures("archived_video_routes")
