@@ -312,7 +312,8 @@ BASETEN_SYSTEMONE_MODEL_IDS: frozenset[str] = frozenset({
 # to a fleet before it can serve these. Older gateways send hosted decisions to
 # /evaluate, which Baseten does not serve.
 BASETEN_SYSTEMONE_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
-DREX_DECISIONS = frozenset({"nace-ai/drex-max", "nace-ai/drex-max-finance"})
+DREX_MAX_V2 = "nace-ai/drex-max-v2"
+DREX_DECISIONS = frozenset({"nace-ai/drex-max", "nace-ai/drex-max-finance", DREX_MAX_V2})
 SOLAR_DECISIONS = frozenset({"upstage/solar-decide", "upstage/solar-decide-flash"})
 KEV_DECISION = "jaredpalmer/kev-4b"
 KEV_NATIVE = "Kev-4B"
@@ -335,6 +336,8 @@ DEEPINFRA_TTS_NATIVE = {
     "hexgrad/kokoro-82m": "hexgrad/Kokoro-82M",
     "canopylabs/orpheus-3b-0.1-ft": "canopylabs/orpheus-3b-0.1-ft",
     "sesame/csm-1b": "sesame/csm-1b",
+    "resembleai/chatterbox-turbo": "ResembleAI/chatterbox-turbo",
+    "inworld-ai/realtime-tts-2": "inworld-ai/realtime-tts-2",
 }
 DEEPINFRA_ADDITIONAL_AUDIO = frozenset({
     *DEEPINFRA_TTS_NATIVE, "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b",

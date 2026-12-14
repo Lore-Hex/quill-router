@@ -19,6 +19,7 @@ from trusted_router.provider_contracts import (
     COHERE_COMMAND_NATIVE,
     DEEPINFRA_ADDITIONAL_AUDIO,
     DEEPINFRA_RERANK_ADDITIONS,
+    DEEPINFRA_TTS_NATIVE,
     DREX_DECISIONS,
     FAL_SQUARE_IMAGES,
     GCP_METERED_ASR_ROUTES,
@@ -73,6 +74,7 @@ def unavailable_gateway_routes() -> frozenset[tuple[str, str]]:
 _QUALIFIED_NATIVE_ORIGINS = {
     **{("fal", mid): spec[0] for mid, spec in FAL_SQUARE_IMAGES.items()},
     **{("deepinfra", mid): native for mid, native in DEEPINFRA_RERANK_ADDITIONS.items()},
+    **{("deepinfra", mid): native for mid, native in DEEPINFRA_TTS_NATIVE.items()},
     ("krea", "krea/krea-2-large"): "krea/krea-2/large",
     ("krea", "krea/krea-2-medium-turbo"): "krea/krea-2/medium-turbo",
     ("recraft", "recraft/recraft-v4.1-flash-v2"): "recraftv4_1_flash_v2",

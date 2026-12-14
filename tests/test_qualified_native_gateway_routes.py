@@ -58,6 +58,9 @@ _RETIRES_AT = dict.fromkeys(
     ("deepinfra", "hexgrad/kokoro-82m"),
     ("deepinfra", "canopylabs/orpheus-3b-0.1-ft"),
     ("deepinfra", "sesame/csm-1b"),
+    ("deepinfra", "inworld-ai/realtime-tts-2"),
+    ("deepinfra", "resembleai/chatterbox-turbo"),
+    ("deepinfra", "nace-ai/drex-max-v2"),
     ("deepinfra", "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b"),
     ("deepinfra", "qwen/qwen3-asr-0.6b"),
     ("together", "nvidia/parakeet-tdt-0.6b-v3"),
@@ -93,6 +96,12 @@ def test_exact_native_routes_require_a_qualified_gateway(monkeypatch, provider, 
     if (provider, model) in _RETIRES_AT:
         pin_request_clock_before(monkeypatch, _RETIRES_AT[provider, model])
     origins = {
+        "inworld-ai/realtime-tts-2": "inworld-ai/realtime-tts-2",
+        "resembleai/chatterbox-turbo": "ResembleAI/chatterbox-turbo",
+        "nace-ai/drex-max-v2": "nace-ai/drex-max-v2",
+        "hexgrad/kokoro-82m": "hexgrad/Kokoro-82M",
+        "sesame/csm-1b": "sesame/csm-1b",
+        "canopylabs/orpheus-3b-0.1-ft": "canopylabs/orpheus-3b-0.1-ft",
         "qwen/qwen3-reranker-4b": "Qwen/Qwen3-Reranker-4B",
         "nvidia/nemotron-3.5-rerank-8b-bf16": "nvidia/Nemotron-3.5-Rerank-8B-BF16",
         "nvidia/llama-nemotron-rerank-vl-1b-v2": "nvidia/llama-nemotron-rerank-vl-1b-v2",
