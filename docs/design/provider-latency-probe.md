@@ -42,8 +42,9 @@ request, including startup. The isolated US job runs two concurrent text probes
 every five minutes. Each asks for a nine-topic volunteer handbook targeting
 roughly 1,000 tokens. Topic prompts avoid the extra planning and truncation
 seen with a word count. Request at most 2,000 tokens. Use the actual reported
-output even if a provider exceeds the request limit. Require at least 768
-tokens and exclude reasoning-only usage.
+output even if a provider exceeds the request limit or finishes early.
+There is no answer-length cutoff. Exclude empty and reasoning-only usage,
+missing first-token observations and nonpositive elapsed times.
 At 800 routes a sweep takes 33 h 20 min.
 With a stable catalog each selected pair gets one turn, never a traffic bonus.
 Keep provider and comparison anchors, then exact routes in the reviewed seven-day
@@ -67,7 +68,10 @@ For a one-time coverage check, use a single execution of the dedicated
 throughput job with arguments `-m trusted_router.synthetic.throughput_sweep`
 to preview the exact route and cost checksum. Only after reviewing the plan,
 pass `--confirm <checksum>` on a second execution with a longer task timeout.
-Never update the saved job or schedule. Both passes use the same 800 routes,
+Never update the saved job or schedule. To verify a subset, repeat
+`--route PROVIDER:MODEL` for each exact pair on both preview and confirmation.
+Only routes in the scheduled sweep are eligible. Both passes use the same
+routes (800 by default),
 at most eight concurrent probes and one per provider. The worker rejects
 duplicate tasks, task retries, changed plans and projections above $15.
 Check recorded, accepted, paired and mismatched counts separately. Do not

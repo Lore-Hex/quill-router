@@ -42,6 +42,17 @@ def test_preview_pins_cost_and_exact_rotation(
         sweep.plan()
 
 
+def test_subset_preview_binds_exact_scheduled_routes_and_cost(inventory: list[sweep.Route]) -> None:
+    rows, cost, fingerprint = sweep.plan(["1:model/1", "0:model/0"])
+    assert set(rows) == set(inventory[:2])
+    assert cost == (160 + 2 * 2000) * 4
+    assert sweep.plan(["0:model/0", "1:model/1"])[2] == fingerprint
+    assert sweep.plan(["0:model/0", "2:model/2"])[2] != fingerprint
+    for invalid in ([], [""], ["0:model/0", "0:model/0"], ["0:model/0", "other:model/0"]):
+        with pytest.raises(ValueError, match="distinct provider:model"):
+            sweep.plan(invalid)
+
+
 @pytest.mark.asyncio
 async def test_preview_and_invalid_launch_never_probe(
     inventory: list[sweep.Route], monkeypatch: pytest.MonkeyPatch,
@@ -51,6 +62,8 @@ async def test_preview_and_invalid_launch_never_probe(
 
     monkeypatch.setattr(sweep, "get_settings", forbidden)
     await sweep.run(None)
+    with pytest.raises(ValueError, match="changed"):
+        await sweep.run(sweep.plan(["0:model/0"])[2], ["1:model/1"])
     with pytest.raises(ValueError, match="changed"):
         await sweep.run("wrong")
     monkeypatch.setenv("CLOUD_RUN_TASK_ATTEMPT", "1")
@@ -133,7 +146,7 @@ async def test_busy_ingest_retries_only_the_upload(monkeypatch: pytest.MonkeyPat
         "TR_SYNTHETIC_BENCHMARK_INGEST_URL": "https://example.invalid",
     }.items():
         monkeypatch.setenv(name, value)
-    monkeypatch.setattr(sweep, "plan", lambda: ([("provider", "model")], 100, "plan"))
+    monkeypatch.setattr(sweep, "plan", lambda only: ([("provider", "model")], 100, "plan"))
     monkeypatch.setattr(sweep, "get_settings", lambda: SimpleNamespace(synthetic_monitor_api_key="fixture"))
     monkeypatch.setattr(sweep, "synthetic_observer_token", lambda _: "fixture")
     probes = 0
@@ -146,7 +159,8 @@ async def test_busy_ingest_retries_only_the_upload(monkeypatch: pytest.MonkeyPat
     async def probe(provider: str, model: str, **kwargs: Any) -> ProviderBenchmarkSample:
         nonlocal probes
         probes += 1
-        assert kwargs["max_tokens"] == 2000 and kwargs["minimum_output_tokens"] == 768
+        assert kwargs["max_tokens"] == 2000
+        assert "minimum_output_tokens" not in kwargs
         return ProviderBenchmarkSample(
             id=f"result-{probes}", provider=provider, model=model, provider_name=provider,
             status="success", usage_type="Credits", streamed=True, source="synthetic_throughput",

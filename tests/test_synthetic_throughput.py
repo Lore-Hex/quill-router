@@ -334,7 +334,13 @@ async def test_throughput_probe_measures_effective_end_to_end_speed(
 @pytest.mark.parametrize(
     ("reported_tokens", "reasoning_tokens", "valid"),
     [
-        (767, 0, False),
+        (0, 0, False),
+        (1, 0, True),
+        (1, 1, False),
+        (473, 0, True),
+        (476, 120, True),
+        (512, 0, True),
+        (767, 0, True),
         (768, 0, True),
         (1000, 0, True),
         (1000, 120, True),
@@ -377,7 +383,7 @@ async def test_long_task_uses_reported_output_not_requested_cap(
             client, SyntheticTarget("throughput", "https://api.trustedrouter.com/v1", "us-central1"),
             monitor_region="us-central1", api_key="fixture",  # noqa: S106
             provider="cerebras", model="cerebras/gpt-oss-120b",
-            max_tokens=2000, minimum_output_tokens=768, clock=lambda: next(clock),
+            max_tokens=2000, clock=lambda: next(clock),
         )
 
     assert sample.output_tokens == reported_tokens
@@ -437,7 +443,7 @@ async def test_throughput_probe_accepts_buffered_sse_without_inflating_speed() -
 
 
 @pytest.mark.asyncio
-async def test_throughput_probe_rejects_short_noisy_samples() -> None:
+async def test_throughput_probe_counts_short_completions_using_actual_elapsed_time() -> None:
     chunks = [
         b'data: {"choices":[{"delta":{"content":"benchmark "}}]}\n\n',
         b'data: {"choices":[{"delta":{"content":"benchmark "}}]}\n\n',
@@ -467,12 +473,13 @@ async def test_throughput_probe_rejects_short_noisy_samples() -> None:
             clock=lambda: next(clock),
         )
 
-    assert sample.status == "unsupported"
+    assert sample.status == "success"
     assert sample.source == "synthetic_throughput"
-    assert sample.error_type == "insufficient_throughput_sample"
+    assert sample.error_type is None
     assert sample.input_tokens == 12
     assert sample.output_tokens == 64
-    assert sample.speed_tokens_per_second is None
+    assert sample.elapsed_milliseconds == 600
+    assert sample.speed_tokens_per_second == 106.667
 
 
 @pytest.mark.asyncio
@@ -619,7 +626,6 @@ async def test_throughput_pass_caps_model_deadline_to_job_budget(
         api_key="sk-test",  # noqa: S106 - test placeholder.
         route_limit=200,
         max_tokens=512,
-        minimum_output_tokens=128,
         timeout_seconds=90.0,
         timeout_ceiling_seconds=210.0,
         interval_seconds=300,
@@ -652,7 +658,7 @@ async def test_throughput_batch_is_concurrent_and_retains_successful_siblings(
             settings=Settings(environment="test", sentry_dsn=None),
             monitor_region="us-central1", api_key="sk-test",  # noqa: S106
             route_limit=800, routes_per_run=THROUGHPUT_BATCH_LIMIT, interval_seconds=300, errors=failures,
-            max_tokens=512, minimum_output_tokens=128,
+            max_tokens=512,
             timeout_seconds=90, timeout_ceiling_seconds=210,
         )
     assert entered == set(routes)
@@ -840,7 +846,7 @@ async def test_concurrent_throughput_failure_preserves_other_samples(monkeypatch
     errors: list[BaseException] = []
     samples = await cli_module._throughput_pass(
         settings=Settings(environment="test", sentry_dsn=None), monitor_region="us-central1",
-        api_key="fixture", route_limit=200, max_tokens=512, minimum_output_tokens=128,
+        api_key="fixture", route_limit=200, max_tokens=512,
         timeout_seconds=90, timeout_ceiling_seconds=210, interval_seconds=300,
         routes_per_run=4, hot_per_run=3, errors=errors,
     )
@@ -924,8 +930,7 @@ def test_single_route_cli_invalid_token_configuration_fails(monkeypatch: pytest.
     monkeypatch.setenv("TR_SYNTHETIC_THROUGHPUT_REGION", "us-central1")
     monkeypatch.setenv("TR_SYNTHETIC_THROUGHPUT_ENABLED", "true")
     monkeypatch.setenv("TR_SYNTHETIC_THROUGHPUT_ONLY", "true")
-    monkeypatch.setenv("TR_SYNTHETIC_THROUGHPUT_MAX_TOKENS", "64")
-    monkeypatch.setenv("TR_SYNTHETIC_THROUGHPUT_MINIMUM_OUTPUT_TOKENS", "128")
+    monkeypatch.setenv("TR_SYNTHETIC_THROUGHPUT_MAX_TOKENS", "0")
     monkeypatch.delenv("TR_SYNTHETIC_THROUGHPUT_ROUTES_PER_RUN", raising=False)
     monkeypatch.delenv("TR_SYNTHETIC_THROUGHPUT_HOT_PER_RUN", raising=False)
 
