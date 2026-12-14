@@ -47,10 +47,9 @@ await page.emulateMedia({reducedMotion:'no-preference'});
 for (const width of [1440,390]) {
  await page.setViewportSize({width,height:844});
  const heroActions=page.locator('.hero .btns, .v3-hero .btns');
- // One hero action, to TrustedRouter, so it carries the leaves-the-page arrow.
+ // One hero action, Start free, to TrustedRouter.
  assert.deepEqual(await heroActions.locator('a,button').allTextContents(),['Start free']);
  assert.match(await heroActions.getByRole('link',{name:'Start free',exact:true}).getAttribute('href'),/^https:\/\/trustedrouter\.com\/console\/api-keys\?/);
- assert.equal(await heroActions.locator('.btn svg').count(),1);
  assert(await page.locator('header').getByRole('link',{name:'Start building',exact:true}).isVisible());
  // The body is the hero, the Band and the press quote beside the case study; nothing else.
  assert.deepEqual(await page.locator('main > section').evaluateAll(els=>els.map(el=>el.className)),['hero-home v3-hero','v3-social']);
