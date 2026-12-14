@@ -19,9 +19,11 @@
       "upstream_id": "deepseek-v4-flash-0731",
       "created": 1786376637,
       "routable": true,
-      "input_token_price_per_m": 454440,
-      "output_token_price_per_m": 908880,
-      "cached_input_token_price_per_m": 90888
+      "input_token_price_per_m": 451668,
+      "output_token_price_per_m": 903336,
+      "cached_input_token_price_per_m": 90334,
+      "context_length": 256000,
+      "max_output_tokens": 32768
     },
     {
       "display_name": "gemma-4-26b-a4b-it",
@@ -41,8 +43,10 @@
       "upstream_id": "gemma-4-26b-a4b-it",
       "created": 1777469299,
       "routable": true,
-      "input_token_price_per_m": 284025,
-      "output_token_price_per_m": 568050
+      "input_token_price_per_m": 282293,
+      "output_token_price_per_m": 564585,
+      "context_length": 256000,
+      "max_output_tokens": 32768
     },
     {
       "display_name": "llama-3.3-70b-instruct",
@@ -62,8 +66,10 @@
       "upstream_id": "llama-3.3-70b-instruct",
       "created": 1736258559,
       "routable": true,
-      "input_token_price_per_m": 1022490,
-      "output_token_price_per_m": 1022490
+      "input_token_price_per_m": 1016253,
+      "output_token_price_per_m": 1016253,
+      "context_length": 128000,
+      "max_output_tokens": 16384
     },
     {
       "display_name": "mistral-medium-3.5-128b",
@@ -83,8 +89,10 @@
       "upstream_id": "mistral-medium-3.5-128b",
       "created": 1778158991,
       "routable": true,
-      "input_token_price_per_m": 1704150,
-      "output_token_price_per_m": 8520750
+      "input_token_price_per_m": 1693755,
+      "output_token_price_per_m": 8468775,
+      "context_length": 256000,
+      "max_output_tokens": 16384
     },
     {
       "display_name": "mistral-small-3.2-24b-instruct-2506",
@@ -104,8 +112,10 @@
       "upstream_id": "mistral-small-3.2-24b-instruct-2506",
       "created": 1755006551,
       "routable": true,
-      "input_token_price_per_m": 170415,
-      "output_token_price_per_m": 397635
+      "input_token_price_per_m": 169376,
+      "output_token_price_per_m": 395210,
+      "context_length": 128000,
+      "max_output_tokens": 32768
     },
     {
       "display_name": "pixtral-12b-2409",
@@ -148,8 +158,10 @@
       "upstream_id": "gpt-oss-120b",
       "created": 1755093042,
       "routable": true,
-      "input_token_price_per_m": 170415,
-      "output_token_price_per_m": 681660
+      "input_token_price_per_m": 169376,
+      "output_token_price_per_m": 677502,
+      "context_length": 128000,
+      "max_output_tokens": 32768
     },
     {
       "display_name": "qwen3-235b-a22b-instruct-2507",
@@ -169,8 +181,10 @@
       "upstream_id": "qwen3-235b-a22b-instruct-2507",
       "created": 1754049528,
       "routable": true,
-      "input_token_price_per_m": 852075,
-      "output_token_price_per_m": 2556225
+      "input_token_price_per_m": 846878,
+      "output_token_price_per_m": 2540633,
+      "context_length": 250000,
+      "max_output_tokens": 16384
     },
     {
       "display_name": "qwen3-coder-30b-a3b-instruct",
@@ -213,8 +227,10 @@
       "upstream_id": "qwen3.5-397b-a17b",
       "created": 1773394870,
       "routable": true,
-      "input_token_price_per_m": 681660,
-      "output_token_price_per_m": 4089960
+      "input_token_price_per_m": 677502,
+      "output_token_price_per_m": 4065012,
+      "context_length": 250000,
+      "max_output_tokens": 16384
     },
     {
       "display_name": "qwen3.6-35b-a3b",
@@ -234,8 +250,10 @@
       "upstream_id": "qwen3.6-35b-a3b",
       "created": 1778158991,
       "routable": true,
-      "input_token_price_per_m": 284025,
-      "output_token_price_per_m": 1704150
+      "input_token_price_per_m": 282293,
+      "output_token_price_per_m": 1693755,
+      "context_length": 256000,
+      "max_output_tokens": 32768
     },
     {
       "display_name": "glm-5.2",
@@ -265,7 +283,7 @@
   ],
   "source": "https://api.scaleway.ai/v1/models",
   "pricing_source": "https://api.scaleway.com/product-catalog/v2alpha1/public-catalog/products",
-  "generated_at": "2026-12-14T13:39:02Z",
+  "generated_at": "2026-12-14T15:30:01Z",
   "price_scale": "microdollars_per_million",
   "model_count": 12
 }
