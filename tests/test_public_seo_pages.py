@@ -175,6 +175,7 @@ def test_sitemap_lastmod_is_a_real_content_date(client: TestClient) -> None:
 
     from trusted_router import dashboard
     from trusted_router.content.blog import published_posts
+    from trusted_router.public_model_history import model_history
 
     core = client.get("/sitemap-core.xml").text
     # Pages without a recorded content date carry no lastmod rather than today's.
@@ -199,7 +200,9 @@ def test_sitemap_lastmod_is_a_real_content_date(client: TestClient) -> None:
     for model_id, day in changed.items():
         loc = f"<loc>https://trustedrouter.com/models/{model_id}</loc>"
         if loc in models:
-            assert f"{loc}<lastmod>{day}</lastmod>" in models
+            archive = model_history(model_id)
+            expected_date = archive.removed if archive else day
+            assert f"{loc}<lastmod>{expected_date}</lastmod>" in models
             checked += 1
     assert checked >= 100
 

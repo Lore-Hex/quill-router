@@ -91,6 +91,17 @@ SEARCH_VISIBLE_PAIRS: tuple[tuple[str, str], ...] = tuple(
 )
 
 
+# Pages with Web impressions in Search Console, 2026-09-13 through 2026-12-12.
+SEARCH_CONSOLE_ARCHIVE_PAGES: frozenset[tuple[str, ...]] = frozenset(
+    tuple(sorted(model_ids, key=str.casefold)) for model_ids in json.loads(
+        Path(__file__).with_name("data").joinpath("search_console_archive_pages.json").read_text(encoding="utf-8")
+    )
+)
+SEARCH_CONSOLE_ARCHIVE_PAIRS: tuple[tuple[str, str], ...] = tuple(
+    sorted((ids[0], ids[1]) for ids in SEARCH_CONSOLE_ARCHIVE_PAGES if len(ids) == 2)
+)
+
+
 def reviewed_history_pair(left: str, right: str) -> bool:
     return any(
         source in HISTORY_PAGES and peer in HISTORY_PAGES[source]["compare"]
@@ -101,13 +112,12 @@ def reviewed_history_pair(left: str, right: str) -> bool:
 def archive_indexable(model_ids: tuple[str, ...], histories: dict[str, ModelHistory | None]) -> bool:
     """Whether an archive page earns a place in search results and the sitemap.
 
-    A single-model archive qualifies only when a provider retirement notice
-    names a listed successor; a bare removal date is a stub. A comparison with
-    an archived side qualifies only as a featured pair (Google impressions in
-    the dated SEARCH_VISIBLE_PAIRS export, plus the "which model can I call
-    today" section). Everything else still renders for visitors, as
-    noindex,follow, and stays out of the sitemap.
+    Preserve pages with recorded Search Console impressions, single-model
+    archives with a listed successor, and featured archived comparisons.
+    Other archive pages still render with noindex,follow.
     """
+    if model_ids in SEARCH_CONSOLE_ARCHIVE_PAGES:
+        return True
     if len(model_ids) == 2:
         return (model_ids[0], model_ids[1]) in SEARCH_VISIBLE_PAIRS
     history = histories.get(model_ids[0])
@@ -115,9 +125,9 @@ def archive_indexable(model_ids: tuple[str, ...], histories: dict[str, ModelHist
 
 
 def visible_history_pairs(model_id: str | None = None) -> list[tuple[str, str]]:
-    """Intersect the editorial selection with public archives available today."""
+    """Return indexable comparisons that still render as public archives."""
     pairs = []
-    for left, right in SEARCH_VISIBLE_PAIRS:
+    for left, right in dict.fromkeys((*SEARCH_VISIBLE_PAIRS, *SEARCH_CONSOLE_ARCHIVE_PAIRS)):
         if model_id is not None and model_id not in (left, right):
             continue
         if not reviewed_history_pair(left, right):

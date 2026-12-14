@@ -66,7 +66,7 @@ def test_documented_delisting_and_live_model_precedence(client: TestClient, monk
 
 
 def test_search_visible_archive_links_from_both_models_and_sitemap(test_settings: Settings) -> None:
-    from trusted_router.public_model_history import visible_history_pairs
+    from trusted_router.public_model_history import SEARCH_VISIBLE_PAIRS, visible_history_pairs
 
     client = TestClient(create_app(test_settings.model_copy(update={"rate_limit_enabled": False}), init_observability=False))
     pairs = visible_history_pairs()
@@ -79,7 +79,9 @@ def test_search_visible_archive_links_from_both_models_and_sitemap(test_settings
         page = client.get(path, follow_redirects=False)
         assert page.status_code == 200
         assert f'rel="canonical" href="{canonical}"' in page.text
-        assert "Which model can I call today?" in page.text
+        assert 'name="robots"' not in page.text
+        if (left, right) in SEARCH_VISIBLE_PAIRS:
+            assert "Which model can I call today?" in page.text
         assert 'name="robots"' not in page.text
         for mid in (left, right):
             assert f'href="{path}"' in client.get(f"/models/{mid}").text
@@ -101,18 +103,19 @@ def test_archive_naming_a_successor_stays_indexed_with_its_removal_date(
     assert f"<loc>https://trustedrouter.com/models/{old}</loc><lastmod>{archive.removed}</lastmod>" in xml
 
 
-def test_only_featured_archived_pairs_are_indexable(client: TestClient) -> None:
+def test_archived_pair_without_search_evidence_is_noindexed(client: TestClient) -> None:
     from trusted_router.public_model_history import (
         HISTORY_PAGES,
+        SEARCH_CONSOLE_ARCHIVE_PAIRS,
         SEARCH_VISIBLE_PAIRS,
         model_history,
     )
 
-    featured = set(SEARCH_VISIBLE_PAIRS)
+    indexable_pairs = set(SEARCH_VISIBLE_PAIRS) | set(SEARCH_CONSOLE_ARCHIVE_PAIRS)
     left, right = next(
         (source, peer) for source, entry in HISTORY_PAGES.items() for peer in entry["compare"]
         if model_history(source) and peer in MODELS
-        and (source, peer) not in featured and (peer, source) not in featured
+        and (source, peer) not in indexable_pairs and (peer, source) not in indexable_pairs
     )
     page = client.get(f"/compare/models/{left}/vs/{right}")
     assert page.status_code == 200
@@ -120,3 +123,22 @@ def test_only_featured_archived_pairs_are_indexable(client: TestClient) -> None:
     xml = client.get("/sitemap-comparisons.xml").text
     assert f"{left}/vs/{right}</loc>" not in xml
     assert f"{right}/vs/{left}</loc>" not in xml
+
+
+@pytest.mark.parametrize(
+    ("path", "sitemap"),
+    [
+        ("/models/dealignai/deepseek-v4.1-flash-1017-uncensored-fp8", "/sitemap-models.xml"),
+        (
+            "/compare/models/google/gemma-4-uncensored/vs/z-ai/glm-5.3-flash",
+            "/sitemap-comparisons.xml",
+        ),
+    ],
+)
+def test_archive_with_search_console_impressions_stays_indexable(
+    client: TestClient, path: str, sitemap: str,
+) -> None:
+    page = client.get(path, follow_redirects=False)
+    assert page.status_code == 200
+    assert 'name="robots"' not in page.text
+    assert f"<loc>https://trustedrouter.com{path}</loc>" in client.get(sitemap).text
