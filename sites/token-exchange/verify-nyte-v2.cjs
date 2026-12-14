@@ -65,7 +65,34 @@ for (const [name,href,cta] of heroLinks) {
  assert.match(await link.getAttribute('href'),href);
  await link.evaluate(el=>{el.addEventListener('click',e=>e.preventDefault(),{once:true});el.click();});
 }
-await page.locator('.v3-hero').getByRole('button',{name:'Get the buyer deck',exact:true}).click();assert(await page.locator('dialog').isVisible());await page.keyboard.press('Escape');
+// Start free and the hero key link open the sign-up box in place; both choices start
+// TrustedRouter sign-in with the exchange tags and no next, so new accounts reach the welcome page.
+const signupBox=page.locator('#m-signup');
+await page.keyboard.press('Escape');await signupBox.waitFor({state:'hidden'});
+for (const width of [360,1440]) {
+ await page.setViewportSize({width,height:800});
+ const start=page.locator('.v3-hero').getByRole('link',{name:'Start free',exact:true});
+ await start.click();await signupBox.waitFor({state:'visible'});
+ assert.equal(await signupBox.locator('.signup-label').innerText(),'START FREE');assert.equal(await signupBox.locator('h2').innerText(),'Sign in');
+ assert((await signupBox.locator('.mbox').boundingBox()).width<=Math.min(520,width-32)+1,`sign-up box fits at ${width}px`);
+ for (const [name,provider] of [['Continue with Google','google'],['Continue with GitHub','github']]) {
+  const choice=signupBox.getByRole('link',{name,exact:true});
+  assert.match(await choice.getAttribute('href'),new RegExp(`^https://trustedrouter\\.com/auth/${provider}/login\\?.*exchange_market=new-york`));
+  assert(!(await choice.getAttribute('href')).includes('next='));assert.equal(await choice.getAttribute('target'),null);
+ }
+ await signupBox.getByRole('button',{name:'Close',exact:true}).click();await signupBox.waitFor({state:'hidden'});
+ await start.evaluate(el=>new Promise(r=>{const t=()=>el===document.activeElement?r():requestAnimationFrame(t);t();}));
+}
+await page.setViewportSize({width:390,height:844});
+await page.locator('.v3-hero').getByRole('link',{name:'use any model with one key',exact:true}).click();await signupBox.waitFor({state:'visible'});
+await page.mouse.click(4,4);await signupBox.waitFor({state:'hidden'});
+// The header Sign in opens the same box: from the bar on desktop, from the open menu on phones.
+await page.setViewportSize({width:1440,height:900});await page.locator('.hdr-signin').click();await signupBox.waitFor({state:'visible'});
+assert.equal(await signupBox.locator('.signup-label').innerText(),'WORKSPACE ACCESS');await page.keyboard.press('Escape');await signupBox.waitFor({state:'hidden'});
+await page.setViewportSize({width:390,height:844});await page.getByRole('button',{name:'Menu',exact:true}).click();await page.locator('.hdr-signin').click();await signupBox.waitFor({state:'visible'});
+assert.equal(await page.locator('#menuBtn').getAttribute('aria-expanded'),'false');await page.keyboard.press('Escape');await signupBox.waitFor({state:'hidden'});
+await page.waitForFunction(()=>document.activeElement.id==='menuBtn');
+await page.locator('.v3-hero').getByRole('button',{name:'Get the buyer deck',exact:true}).click();assert(await page.locator('#m-deck').isVisible());await page.keyboard.press('Escape');
 await page.waitForTimeout(200);
 for (const [,,cta] of heroLinks) assert(events.some(e=>e.event==='nyte.cta_clicked'&&e.cta===cta&&e.position==='hero'),cta);
 assert(events.some(e=>e.event==='nyte.cta_clicked'&&e.cta==='buyer_deck'&&e.position==='hero'));
@@ -80,13 +107,15 @@ await page.locator('.privacy-price').first().waitFor();assert.equal(await page.l
 assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
 // One action in the hero: Get your API key, to TrustedRouter's API keys page.
 assert.deepEqual(await page.locator('.hero-api .btn').allTextContents(),['Get your API key']);assert.match(await page.locator('.hero-api .btn').getAttribute('href'),/^https:\/\/trustedrouter\.com\/console\/api-keys\?/);
+await page.locator('.hero-api .btn').click();await signupBox.waitFor({state:'visible'});assert.equal(await signupBox.locator('h2').innerText(),'Get your API key');
+assert.equal(await signupBox.locator('.signup-label').innerText(),'START FREE');assert.equal(page.url().endsWith('/confidential'),true);await page.keyboard.press('Escape');await signupBox.waitFor({state:'hidden'});
 await page.locator('header .btn-sm',{hasText:'Start building'}).click();await page.waitForURL('**/confidential#start');
 // The page body has no deck button; the menu's Buyer deck link opens the form in place.
 await page.getByRole('button',{name:'Menu',exact:true}).click();await page.locator('#nav a[href="/#deck"]').click();await page.locator('#m-deck').waitFor({state:'visible'});
 await page.getByRole('button',{name:'Download the deck',exact:true}).click();assert.equal(downloads,0);
 await page.locator('input[name=email]').fill('preview@example.com');await page.getByRole('button',{name:'Download the deck',exact:true}).click();await page.waitForFunction(()=>document.getElementById('brochure-status').dataset.state==='error');assert.equal(downloads,1);assert(!(events.some(e=>e.event==='nyte.form_submitted')));
 success=true;const download=page.waitForEvent('download');await page.getByRole('button',{name:'Download the deck',exact:true}).click();assert.equal((await download).suggestedFilename(),'NYTE-Buyer-Deck.pdf');await page.waitForFunction(()=>document.getElementById('brochure-status').dataset.state==='success');
-await page.keyboard.press('Escape');assert(!(await page.locator('dialog').isVisible()));
+await page.keyboard.press('Escape');assert(!(await page.locator('#m-deck').isVisible()));
 await page.waitForTimeout(200);assert(events.some(e=>e.event==='nyte.form_submitted'&&e.form==='buyer_deck'));assert(events.some(e=>e.event==='nyte.cta_clicked'&&e.cta==='api_quick_start'));assert(events.every(e=>!('email' in e)));
 evidence={...evidence,generated_at:'2000-01-01T00:00:00Z'};await page.reload();for(const name of ['Published release','Live status'])await page.getByRole('link',{name}).waitFor({state:'visible'});assert.equal(await page.locator('.build-digest').count(),0);assert.equal(await page.locator('.uptime-figure').count(),0);
 

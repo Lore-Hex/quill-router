@@ -393,6 +393,53 @@ async def test_google_signup_records_the_page_it_started_on(
     assert signup.signup_path == "/pricing"
 
 
+@pytest.mark.asyncio
+async def test_tagged_exchange_sign_in_keeps_the_exchange_source(
+    google_client: TestClient, caplog: pytest.LogCaptureFixture,
+) -> None:
+    untagged = google_client.get("/auth/google/login", follow_redirects=False)
+    assert untagged.status_code == 302
+    assert google_client.cookies.get("tr_oauth_attribution") is None
+
+    visitor = "11111111-1111-4111-8111-111111111111"
+    response = google_client.get(
+        "/auth/google/login?utm_source=nytokenexchange.com&utm_medium=referral"
+        f"&exchange_market=new-york&tx_vid={visitor}",
+        follow_redirects=False,
+    )
+    assert response.status_code == 302
+    state = parse_qs(urlsplit(response.headers["location"]).query)["state"][0]
+
+    async def fake_exchange(**_: Any) -> str:
+        return "access-token"  # noqa: S105
+
+    async def fake_fetch_user(**_: Any) -> Any:
+        from trusted_router.oauth_provider import OAuthUserInfo
+
+        return OAuthUserInfo(
+            sub="google-exchange-1",
+            email="exchange@example.com",
+            email_verified=True,
+            display_name="Exchange",
+        )
+
+    caplog.set_level(logging.INFO, logger="trusted_router.acquisition")
+    with (
+        patch("trusted_router.routes.oauth.exchange_code", fake_exchange),
+        patch("trusted_router.routes.oauth.fetch_user", fake_fetch_user),
+    ):
+        resp = google_client.get(
+            f"/google_oauth_callback?code=auth-code&state={state}",
+            follow_redirects=False,
+        )
+    assert resp.status_code == 302
+    assert resp.headers["location"] == "/console/welcome?first=1"
+    signup = next(r for r in caplog.records if r.getMessage() == "acquisition.signup_completed")
+    assert signup.utm_source == "nytokenexchange.com"
+    assert signup.exchange_market == "new-york"
+    assert signup.identity_link_status == "linked"
+
+
 def test_wallet_signup_records_the_page_it_started_on(
     client: TestClient, caplog: pytest.LogCaptureFixture,
 ) -> None:
