@@ -6,6 +6,7 @@ import copy
 import json
 from pathlib import Path
 
+import httpx
 import pytest
 
 from scripts.check_price_spike import _load_provider_manifests
@@ -182,6 +183,23 @@ class _Client:
         assert url == atlas_cloud.URL and headers["Authorization"] == "Bearer test-key"
         return _Response()
 
+    def post(self, url, headers, json, follow_redirects):
+        assert url == atlas_cloud.QUOTE_URL and not follow_redirects
+        assert headers["Authorization"] == "Bearer test-key"
+        assert json["model"] in atlas_cloud.ATLAS_IMAGES.values()
+        assert json["aspect_ratio"] == "1:1" and json["enable_base64_output"] is True
+        return httpx.Response(200, json={"code": 200, "data": {"price": "0.085714"}},
+                              request=httpx.Request("POST", url))
+
+
+@pytest.mark.parametrize("value", ["0.0857145", "0.085715", "NaN", None, True])
+def test_changed_atlas_job_price_blocks_refresh(value):
+    def quote(request):
+        return httpx.Response(200, json={"code": 200, "data": {"price": value}})
+
+    with httpx.Client(transport=httpx.MockTransport(quote)) as client, pytest.raises(RuntimeError):
+        atlas_cloud._image_rows(client, "test-key")
+
 
 def test_fetch_writes_price_tiers_and_keeps_the_headline(monkeypatch, tmp_path):
     monkeypatch.setenv("ATLAS_CLOUD_API_KEY", "test-key")
@@ -198,6 +216,11 @@ def test_fetch_writes_price_tiers_and_keeps_the_headline(monkeypatch, tmp_path):
 
     rows = {row["id"]: row for row in json.loads(manifest.read_text(encoding="utf-8"))["models"]}
     codex = rows["openai/gpt-6-sol-codex"]
+    for mid, native in atlas_cloud.ATLAS_IMAGES.items():
+        assert rows[mid]["upstream_id"] == native
+        assert rows[mid]["endpoints"] == ["images"]
+        assert rows[mid]["fixed_output_price_microdollars"] == {"1k": 85_714}
+        assert rows[mid].get("routable") is not False
     # The headline (what the spike gate and /v1/models compare) is the base tier.
     assert (codex["input_token_price_per_m"], codex["output_token_price_per_m"],
             codex["cached_input_token_price_per_m"]) == (2_000_000, 10_000_000, 200_000)

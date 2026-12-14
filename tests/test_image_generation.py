@@ -14,11 +14,13 @@ from trusted_router.image_generation import (
     OPENAI_IMAGE_MODEL_IDS,
     image_input_modalities,
 )
+from trusted_router.provider_contracts import ATLAS_IMAGES
 from trusted_router.storage import STORE
 
 # Image routes the tests below ride, priced as their hosts publish them today.
 # Fixed-price models bill per image from FIXED_IMAGE_PRICES_MICRODOLLARS.
 _IMAGE_ROUTES: dict[str, tuple[str, dict[str, Any]]] = {
+    **{model: ("atlas-cloud", {"upstream_id": native}) for model, native in ATLAS_IMAGES.items()},
     "x-ai/grok-imagine-image-2.0": ("grok", {"upstream_id": "grok-imagine-image-2.0"}),
     "tencent/hy-image-v3.5-preview": ("tencent", {"upstream_id": "hy-image-v3.5-preview"}),
     "qwen/qwen-image-3": ("alibaba", {"upstream_id": "qwen-image-3.0"}),
@@ -80,13 +82,25 @@ def test_image_catalog_is_machine_readable_and_matches_general_filter(
     }
     for model in models:
         assert model["architecture"]["output_modalities"] == ["image"]
+        n = 4 if model["id"] in ATLAS_IMAGES else 1
         assert model["supported_parameters"]["n"] == {
             "type": "range",
-            "min": 1,
-            "max": 1,
-            "default": 1,
+            "min": n,
+            "max": n,
+            "default": n,
         }
-        assert ("output_format" in model["supported_parameters"]) == (model["id"] in OPENAI_IMAGE_MODEL_IDS)
+        assert ("output_format" in model["supported_parameters"]) == (
+            model["id"] in OPENAI_IMAGE_MODEL_IDS or model["id"] in ATLAS_IMAGES
+        )
+        if model["id"] in ATLAS_IMAGES:
+            assert model["pricing"]["request"] == "0.090429"
+            assert "image" not in model["pricing"]
+            assert model["supported_parameters"]["output_format"]["values"] == ["png"]
+            endpoints = client.get(model["endpoints"]).json()["endpoints"]
+            assert [ep["provider_slug"] for ep in endpoints] == ["atlas-cloud"]
+            assert endpoints[0]["pricing"] == [
+                {"billable": "output_image", "unit": "request", "variant": "1k", "cost_usd": 0.090429}
+            ]
         assert "seed" not in model["supported_parameters"]
         assert model["supports_streaming"] is False
         assert model["endpoints"] == f"/v1/images/models/{model['id']}/endpoints"
@@ -294,6 +308,7 @@ def test_gateway_authorizes_and_settles_only_image_models(
 
 
 @pytest.mark.parametrize("model_id,provider,quote", [
+    *((mid, "atlas-cloud", 90_429) for mid in ATLAS_IMAGES),
     ("x-ai/grok-imagine-image-2.0", "grok", 42_200),
     ("x-ai/grok-imagine-image-2.0", "grok", 84_400),
     ("tencent/hy-image-v3.5-preview", "tencent", 25320),

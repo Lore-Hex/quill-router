@@ -15,6 +15,7 @@ from trusted_router.image_generation import (
     XAI_IMAGINE_2,
 )
 from trusted_router.provider_contracts import (
+    ATLAS_IMAGES,
     BEDROCK_RUNTIME_PROFILES,
     COHERE_COMMAND_NATIVE,
     DEEPINFRA_ADDITIONAL_AUDIO,
@@ -79,6 +80,11 @@ _QUALIFIED_IMAGE_ORIGINS = {
 
 
 def _runtime_catalog_available(endpoint: ModelEndpoint, control_plane_region: str) -> bool:
+    if endpoint.model_id in ATLAS_IMAGES and (
+        endpoint.provider != "atlas-cloud" or endpoint.usage_type != "Credits"
+        or endpoint.upstream_id != ATLAS_IMAGES[endpoint.model_id]
+    ):
+        return False
     if endpoint.model_id in SYSTEM_ONE_ROUTES and (
         endpoint.usage_type != "Credits"
         or (endpoint.provider, endpoint.upstream_id) != SYSTEM_ONE_ROUTES[endpoint.model_id]
@@ -181,6 +187,7 @@ def apply_gateway_admission_holds(
              or mistral_typed or gcp_native or alibaba_image or deepinfra_audio
              or endpoint.model_id in DREX_DECISIONS or endpoint.model_id in SYSTEM_ONE_ROUTES
              or endpoint.model_id == HY_IMAGE or endpoint.model_id in GOOGLE_SQUARE_IMAGES
+             or endpoint.model_id in ATLAS_IMAGES
              or endpoint.model_id in GCP_NATIVE_SPEECH
              or endpoint.model_id in MINIMAX_SPEECH_28 or endpoint.model_id in OPENAI_IMAGE_26)
             and not _runtime_catalog_available(endpoint, region)

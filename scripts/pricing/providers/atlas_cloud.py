@@ -1,8 +1,9 @@
-"""Atlas Cloud OpenAI-compatible text model catalog and pricing."""
+"""Atlas Cloud chat catalog and separately quoted Youchuan image jobs."""
 
 from __future__ import annotations
 
 import os
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -18,16 +19,19 @@ from scripts.pricing.base import (
     validate,
 )
 from scripts.pricing.catalog_pages import catalog_get
-from scripts.pricing.manifest import write_discovered_chat_manifest
+from scripts.pricing.manifest import guard_fixed_output_prices, write_discovered_chat_manifest
 from scripts.pricing.openai_catalog import (
     discover_openai_chat_catalog,
     dollars_per_token_to_micro_per_m,
     openai_model_price,
     positive_int,
 )
+from trusted_router.image_generation import ATLAS_JOB_PRICES
+from trusted_router.provider_contracts import ATLAS_IMAGES
 
 SLUG = "atlas-cloud"
 URL = "https://api.atlascloud.ai/v1/models"
+QUOTE_URL = "https://api.atlascloud.ai/api/v1/model/calculate"
 MANIFEST_PATH = (
     Path(__file__).resolve().parents[3]
     / "src"
@@ -158,6 +162,38 @@ def _supports_chat_completions(row: dict[str, Any]) -> bool:
     return isinstance(model_id, str) and "image" not in model_id.casefold()
 
 
+def _image_rows(client: httpx.Client, key: str) -> dict[str, dict[str, Any]]:
+    """Use the non-generating media quote, not the unrelated chat feed."""
+    rows: dict[str, dict[str, Any]] = {}
+    for model_id, native in ATLAS_IMAGES.items():
+        response = client.post(
+            QUOTE_URL, headers={"Authorization": f"Bearer {key}"}, follow_redirects=False,
+            json={"model": native, "prompt": "a paper boat", "aspect_ratio": "1:1", "enable_base64_output": True},
+        )
+        response.raise_for_status()
+        payload = response.json()
+        try:
+            amount = Decimal(str(payload["data"]["price"]))
+        except (KeyError, TypeError, InvalidOperation) as exc:
+            raise RuntimeError(f"{SLUG}: invalid image quote for {native}") from exc
+        if (payload.get("code") != 200 or not amount.is_finite()
+                or amount != Decimal(ATLAS_JOB_PRICES["1k"]) / 1_000_000):
+            raise RuntimeError(f"{SLUG}: {native} no longer matches the gateway job price")
+        version = model_id.split("/")[1]
+        name = "Niji 8" if version == "niji-8" else version.upper()
+        rows[model_id] = {
+            "id": model_id, "upstream_id": native,
+            "title": native, "pricing_source": QUOTE_URL,
+            "display_name": f"Midjourney {name} (Youchuan)",
+            "model_type": "image", "input_modalities": ["text"], "output_modalities": ["image"],
+            "endpoints": ["images"], "supported_features": ["image-generation"],
+            "fixed_output_price_microdollars": ATLAS_JOB_PRICES,
+            "status": 1,
+        }
+    guard_fixed_output_prices(MANIFEST_PATH, rows)
+    return rows
+
+
 def fetch() -> ProviderPricingResult:
     global _DISCOVERED_MANIFEST_ROWS  # noqa: PLW0603
 
@@ -180,6 +216,7 @@ def fetch() -> ProviderPricingResult:
         )
         response.raise_for_status()
         payload = response.json()
+        images = _image_rows(client, api_key)
 
     rows = payload.get("data") if isinstance(payload, dict) else payload
     source_rows = [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
@@ -190,7 +227,9 @@ def fetch() -> ProviderPricingResult:
         include=_supports_chat_completions,
         price_of=atlas_model_price,
     )
-    _DISCOVERED_MANIFEST_ROWS = discovered
+    if ATLAS_IMAGES.keys() & prices.keys():
+        raise RuntimeError("atlas-cloud: image route appeared in chat prices")
+    _DISCOVERED_MANIFEST_ROWS = {**discovered, **images}
     errors = validate(prices, EXPECTED_MODELS)
     if errors:
         raise RuntimeError("; ".join(errors))
@@ -199,7 +238,7 @@ def fetch() -> ProviderPricingResult:
         prices=prices,
         source="api",
         fetched_url=URL,
-        notes=[f"discovered {len(discovered)} priced text-chat models"],
+        notes=[f"discovered {len(discovered)} priced text-chat models and {len(images)} image jobs"],
     )
 
 
@@ -209,4 +248,5 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         manifest_path=MANIFEST_PATH,
         discovered_rows=_DISCOVERED_MANIFEST_ROWS,
         source_url=URL,
+        qualified_fixed_image_prices=dict.fromkeys(ATLAS_IMAGES, ATLAS_JOB_PRICES),
     )

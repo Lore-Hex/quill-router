@@ -12,7 +12,7 @@ from decimal import Decimal
 from typing import Final
 
 from trusted_router.catalog_data import Model, ModelEndpoint
-from trusted_router.image_generation import FIXED_IMAGE_PRICES_MICRODOLLARS
+from trusted_router.image_generation import FIXED_IMAGE_PRICES_MICRODOLLARS, IMAGE_JOB_COUNTS
 from trusted_router.media_discovery import _VIDEO
 from trusted_router.pricing import customer_fixed_price_microdollars
 from trusted_router.speech import SPEECH_MODELS
@@ -74,8 +74,10 @@ def _image_view(model: Model) -> dict[str, object]:
         return {"media_price": None, "media_price_sort": None, "media_accepts": _accepts(model)}
     lowest = min(customer_fixed_price_microdollars(value) for value in fixed.values())
     dollars = Decimal(lowest) / Decimal(1_000_000)
+    count = IMAGE_JOB_COUNTS.get(model.id)
+    price = f"${dollars:f}/{count} images" if count else f"{_dollars(dollars)}/image"
     return {
-        "media_price": f"{_dollars(dollars)}/image",
+        "media_price": price,
         "media_price_sort": float(dollars),
         "media_price_from": len(set(fixed.values())) > 1,
         "media_accepts": _accepts(model),
