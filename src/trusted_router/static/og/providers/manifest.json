@@ -505,10 +505,10 @@
   },
   "liquid": {
     "card_version": 2,
-    "model_count": 3,
+    "model_count": 4,
     "name": "Liquid AI",
     "privacy": "Policy documented",
-    "route_count": 3,
+    "route_count": 4,
     "route_mode": "Prepaid",
     "slug": "liquid"
   },
@@ -1056,6 +1056,7 @@
     "card_version": 2,
     "model_count": 23,
     "name": "CoreWeave",
+    "page_slug": "coreweave",
     "privacy": "Policy documented",
     "route_count": 23,
     "route_mode": "Prepaid",

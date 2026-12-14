@@ -14,6 +14,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from trusted_router.catalog_data import PROVIDERS
+from trusted_router.public_catalog_aliases import provider_page_slug
 
 
 @dataclass(frozen=True)
@@ -427,7 +428,7 @@ def provider_geography(provider_slug: str) -> dict[str, object]:
         "operator_country_scope": "Legal home of the API operator, not an inference-location guarantee.",
         "headquarters": asdict(PROVIDER_HEADQUARTERS.get(provider_slug, Headquarters())),
         "inference": asdict(provider_inference_locations(provider_slug)),
-        "documentation_url": f"https://trustedrouter.com/providers/{provider_slug}#inference-locations" if provider else None,
+        "documentation_url": f"https://trustedrouter.com/providers/{provider_page_slug(provider_slug)}#inference-locations" if provider else None,
     }
 
 
@@ -518,5 +519,5 @@ def inference_location_metadata(provider_slug: str, model_id: str) -> dict[str, 
         "serving_region": None,
         "serving_region_status": "not_reported",
         "region_pinning_enforced": False,
-        "documentation_url": f"https://trustedrouter.com/providers/{provider_slug}#inference-locations" if provider_slug in PROVIDERS else None,
+        "documentation_url": f"https://trustedrouter.com/providers/{provider_page_slug(provider_slug)}#inference-locations" if provider_slug in PROVIDERS else None,
     }

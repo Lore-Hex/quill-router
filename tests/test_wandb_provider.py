@@ -38,12 +38,25 @@ def test_coreweave_preserves_one_managed_provider():
 
 @pytest.mark.parametrize("suffix", ["", "/performance"])
 def test_coreweave_profile_resolves_to_the_existing_provider(client, suffix):
-    res = client.get("/providers/coreweave" + suffix, follow_redirects=False)
+    res = client.get("/providers/wandb" + suffix, follow_redirects=False)
     assert res.status_code == 301
-    assert res.headers["location"] == "/providers/wandb" + suffix
+    assert res.headers["location"] == "/providers/coreweave" + suffix
+    assert '/providers/coreweave' + suffix + '>; rel="canonical"' in res.headers["link"]
     page = client.get(res.headers["location"], follow_redirects=False)
     assert page.status_code == 200
     assert "CoreWeave" in page.text
+    assert 'href="/providers/wandb' not in page.text
+    if not suffix:
+        assert 'rel="canonical" href="https://trustedrouter.com/providers/coreweave"' in page.text
+
+
+def test_only_coreweave_in_public_index_and_sitemap(client):
+    sitemap = client.get("/sitemap-providers.xml")
+    assert sitemap.text.count("<loc>https://trustedrouter.com/providers/coreweave</loc>") == 1
+    assert "/providers/wandb" not in sitemap.text
+    index = client.get("/providers")
+    assert 'href="/providers/coreweave"' in index.text
+    assert 'href="/providers/wandb"' not in index.text
 
 
 _MODELS = (

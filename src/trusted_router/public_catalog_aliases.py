@@ -56,6 +56,11 @@ LEGACY_PROVIDER_PAGE_ALIASES = {
 }
 
 
+def provider_page_slug(slug: str) -> str:
+    """Public URL only. Provider filters, receipts and billing still use wandb."""
+    return "coreweave" if slug == "wandb" else slug
+
+
 def canonical_public_provider_slug(provider_slug: str, providers: Mapping[str, object]) -> str:
     if provider_slug in providers:
         return provider_slug

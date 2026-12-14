@@ -28,7 +28,7 @@
     {% set value = r.p50_completion_ms if completion else r.p50_tokens_per_second %}
     <div class="performance-row">
       {% set provider = public_provider(r.provider) %}
-      <span class="performance-provider">{% if provider %}<a href="/providers/{{ provider.slug }}">{{ provider.name }}</a>{% else %}{{ r.provider }}{% endif %}</span>
+      <span class="performance-provider">{% if provider %}<a href="/providers/{{ provider_page_slug(provider.slug) }}">{{ provider.name }}</a>{% else %}{{ r.provider }}{% endif %}</span>
       <span class="rollup-bar-track" aria-hidden="true">
         {% if completion %}<span class="rollup-bar-fill performance-p95" style="width: {{ bar_width(r.p95_completion_ms, scale) }}"></span>{% endif %}
         <span class="rollup-bar-fill" style="width: {{ bar_width(value, scale) }}"></span>

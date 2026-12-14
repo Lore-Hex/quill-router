@@ -526,7 +526,8 @@
     providers.forEach((provider) => {
       const row = document.createElement("tr");
       const link = element("a", "", provider.name);
-      link.href = `/providers/${encodeURIComponent(provider.slug)}`;
+      const page = provider.slug === "wandb" ? "coreweave" : provider.slug;
+      link.href = `/providers/${encodeURIComponent(page)}`;
       const nameCell = routeCell("th", "", link, "models-route-provider");
       nameCell.scope = "row";
       row.append(nameCell);
