@@ -156,6 +156,8 @@ def _list_model_shape(shape: dict[str, Any]) -> dict[str, Any]:
     # A plain model repeats null routing placeholders. Keep the block
     # intact on pools, proxies and aliases, including an empty candidate list.
     omitted = _LIST_OMITTED_TRUSTEDROUTER_FIELDS
+    if trustedrouter.get("last_route_change_at") is None:
+        omitted = omitted | {"last_route_change_at"}
     if trustedrouter.get("route_kind") == "model" and all(
         trustedrouter.get(key) is None for key in _ORCHESTRATION_FIELDS
     ):
@@ -695,6 +697,7 @@ def register_catalog_routes(router: APIRouter) -> None:
             "For route_kind=model, the list also omits auto_candidates, orchestration_primitive, "
             "orchestration_role, canonical_model_id and required_provider_jurisdiction from "
             "trustedrouter when all five are null. "
+            "The compact list omits last_route_change_at when no change is recorded. "
             "Add ?include=endpoints for complete rows with explicit nulls. "
             "See https://trustedrouter.com/docs#model-capabilities for scope and routing rules."
         ),

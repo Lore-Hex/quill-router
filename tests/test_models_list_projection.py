@@ -69,6 +69,8 @@ def _rebuilt_pre_projection_body() -> bytes:
 
 def _without_omitted(row: dict[str, Any]) -> dict[str, Any]:
     metadata = {k: v for k, v in row["trustedrouter"].items() if k not in OMITTED}
+    if metadata["last_route_change_at"] is None:
+        del metadata["last_route_change_at"]
     if metadata["route_kind"] == "model" and all(metadata[k] is None for k in ORCHESTRATION):
         for key in ORCHESTRATION:
             del metadata[key]
@@ -96,6 +98,14 @@ def test_only_plain_models_omit_an_entirely_null_orchestration_block(extra: dict
         assert projected == metadata
     else:
         assert projected == {"route_kind": "model", "available_privacy_tier": None, "prepaid_available": False}
+
+
+def test_compact_list_preserves_real_change_timestamps() -> None:
+    row = {"trustedrouter": {"last_route_change_at": None}}
+    assert catalog_routes._list_model_shape(row)["trustedrouter"] == {}
+    assert row["trustedrouter"] == {"last_route_change_at": None}
+    changed = {"trustedrouter": {"last_route_change_at": "2026-12-14T15:30:01Z"}}
+    assert catalog_routes._list_model_shape(changed) == changed
 
 
 def test_default_list_omits_only_per_route_detail_and_fits_the_size_budget(
