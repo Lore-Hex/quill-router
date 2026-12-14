@@ -3,7 +3,7 @@
 On 2026-10-10 the list was 4,249,828 bytes for 656 models and OpenClaw, which
 caps a decoded provider catalog at 4 MiB, showed TrustedRouter as unavailable.
 trustedrouter.endpoints was 2.87 MB of it. The list now omits that array and
-the model-level provider_policy prose. Ordinary models also omit the four
+the model-level provider_policy prose. Ordinary models also omit the five
 orchestration placeholders when all are null. ?include=endpoints returns the complete
 rows, and GET /v1/models/{author}/{slug}/endpoints serves one model's routes
 without a key.
@@ -32,7 +32,10 @@ OPENCLAW_DECODED_CATALOG_CAP = 4 * 1024 * 1024
 DEFAULT_LIST_BUDGET_BYTES = OPENCLAW_DECODED_CATALOG_CAP // 2
 DEFAULT_LIST_BUDGET_BYTES_PER_ROW = 2_560
 OMITTED = {"endpoints", "provider_policy"}
-ORCHESTRATION = {"auto_candidates", "orchestration_primitive", "orchestration_role", "canonical_model_id"}
+ORCHESTRATION = {
+    "auto_candidates", "orchestration_primitive", "orchestration_role", "canonical_model_id",
+    "required_provider_jurisdiction",
+}
 IDENTITY = {"accept-encoding": "identity"}
 
 
@@ -77,6 +80,7 @@ def _without_omitted(row: dict[str, Any]) -> dict[str, Any]:
     {"route_kind": "private_proxy"},
     {"auto_candidates": []},
     {"canonical_model_id": "test/alias"},
+    {"required_provider_jurisdiction": "US"},
     {"orchestration_role": "primitive"},
     {"orchestration_primitive": "advisor"},
 ])
