@@ -60,6 +60,22 @@ def _committed_copy(tmp_path: Path) -> Path:
     return manifest
 
 
+def _pre_cutover_copy(tmp_path: Path) -> Path:
+    """The committed manifest as it stood before the December cutover: the
+    retiring rows served and priced, with no miss stamped. The hourly refresh
+    tombstones them once Nscale stops listing them, so a test that needs them
+    live must not depend on whichever state is committed today."""
+    manifest = _committed_copy(tmp_path)
+    raw = json.loads(manifest.read_text(encoding="utf-8"))
+    for row in raw["models"]:
+        if row["id"] in _RETIRING:
+            row["routable"] = True
+            for key in ("missing_since", "routable_reason"):
+                row.pop(key, None)
+    manifest.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+    return manifest
+
+
 def _rows(manifest: Path) -> dict[str, dict[str, Any]]:
     return {row["id"]: row for row in json.loads(manifest.read_text(encoding="utf-8"))["models"]}
 
@@ -118,18 +134,24 @@ def test_nscale_manifest_retirement_dates_match_the_lifecycle() -> None:
 def test_nscale_post_december_catalog_renews_and_tombstones_the_retired_rows(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    manifest = _committed_copy(tmp_path)
+    manifest = _pre_cutover_copy(tmp_path)
     committed_valid_until = _valid_until(manifest)
     _at(monkeypatch, _CUTOFF + timedelta(hours=1))
     _serve(monkeypatch, manifest, _payload(_POST_DECEMBER))
 
     # The shared writer stamps a fresh miss, then tombstones on the next one:
     # the first two hourly refreshes after the cutover.
-    for _ in range(2):
+    for refresh_number in (1, 2):
         notes, failures = _manifest_stage()
         assert failures == []
         assert not any("mass-prune" in note for note in notes)
         assert any(note.startswith("nscale: refreshed provider_models/nscale.json") for note in notes)
+        if refresh_number == 1:
+            # The first miss is stamped; the manifest still marks the row routable.
+            for model_id in _RETIRING:
+                row = _rows(manifest)[model_id]
+                assert row["missing_since"], model_id
+                assert row["routable"] is True, model_id
 
     assert _valid_until(manifest) > committed_valid_until
     rows = _rows(manifest)
@@ -140,13 +162,10 @@ def test_nscale_post_december_catalog_renews_and_tombstones_the_retired_rows(
             rows[model_id]
         ), model_id
         assert rows[model_id]["input_token_price_per_m"] > 0
-    # A retired row is dark: tombstoned, or still on the refresh's own
-    # unserved-route hold, which outranks the delisting until it lifts.
+    # The second miss tombstones each retired row.
     for model_id in _RETIRING:
         assert rows[model_id]["routable"] is False, model_id
-        assert rows[model_id]["routable_reason"] == "delisted-upstream" or row_taken_down_by_refresh(
-            rows[model_id]
-        ), model_id
+        assert rows[model_id]["routable_reason"] == "delisted-upstream", model_id
         assert rows[model_id]["missing_since"]
         assert rows[model_id]["retirement_at"] == _CUTOFF_STAMP
 
@@ -158,7 +177,7 @@ def test_nscale_unannounced_single_delisting_above_the_floor_still_refreshes(
     # models need no retirement record, even before any cutover.
     payload = _payload(_POST_NOVEMBER)
     payload["data"] = [row for row in payload["data"] if row["id"] != "Qwen/Qwen3.8-Flash-Next-FP8"]
-    manifest = _committed_copy(tmp_path)
+    manifest = _pre_cutover_copy(tmp_path)
     _at(monkeypatch, _CUTOFF - timedelta(days=7))
     _serve(monkeypatch, manifest, payload)
 
@@ -166,7 +185,9 @@ def test_nscale_unannounced_single_delisting_above_the_floor_still_refreshes(
 
     assert failures == []
     assert not any("mass-prune" in note for note in notes)
-    assert _rows(manifest)["qwen/qwen3.8-flash-next-fp8"]["missing_since"]
+    early = _rows(manifest)["qwen/qwen3.8-flash-next-fp8"]
+    assert early["missing_since"]
+    assert early["routable"] is True
 
 
 # Positive controls: each listing below must fail closed, before any write.
@@ -183,15 +204,13 @@ def test_nscale_post_december_listing_before_the_cutover_fails_closed(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     # Models dropped early have no retirement in effect yet.
-    manifest = _committed_copy(tmp_path)
+    manifest = _pre_cutover_copy(tmp_path)
     _at(monkeypatch, _CUTOFF - timedelta(hours=1))
     _serve(monkeypatch, manifest, _payload(_POST_DECEMBER))
 
-    # The committed copy names the early-dropped model, unless the hourly
-    # refresh already has that row down; then the refusal names the others.
-    early = _rows(manifest)["qwen/qwen3.8-flash-next-fp8"]
-    named = r".*" if row_taken_down_by_refresh(early) else r".*'qwen/qwen3.8-flash-next-fp8'.*"
-    _assert_fails_closed(manifest, rf"no longer prices \[{named}no retirement")
+    _assert_fails_closed(
+        manifest, r"no longer prices \[.*'qwen/qwen3.8-flash-next-fp8'.*no retirement",
+    )
 
 
 def test_nscale_post_december_listing_without_the_retirement_record_fails_closed(
@@ -202,7 +221,7 @@ def test_nscale_post_december_listing_without_the_retirement_record_fails_closed
         entry for entry in provider_lifecycle.provider_retirements()
         if entry.effective_at != _CUTOFF
     ))
-    manifest = _committed_copy(tmp_path)
+    manifest = _pre_cutover_copy(tmp_path)
     _at(monkeypatch, _CUTOFF + timedelta(hours=1))
     _serve(monkeypatch, manifest, _payload(_POST_DECEMBER))
 
