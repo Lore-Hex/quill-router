@@ -13,7 +13,7 @@
 .v3-paths a:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
 /* One button, centred under the sentence. */
 .v3-hero .btns{display:flex;justify-content:center;margin-top:48px}
-.v3-hero .btns .btn{justify-content:center}
+.v3-hero .btns .btn{justify-content:center;min-width:188px}
 /* Start free is filled lime; the header's orange Start building stays the only orange button. Hover matches the other buttons. */
 .v3-hero .btns .btn-lime{background:var(--lime);color:var(--ink);border-color:var(--ink)}
 .v3-hero .btns .btn-lime:hover{background:var(--ink);color:var(--cream);border-color:var(--ink)}
@@ -25,7 +25,8 @@
 .v3-press{border-top:1.5px solid var(--ink);padding-top:24px}
 .v3-press .press-bloomberg{font:800 30px/1.2 Arial,Helvetica,sans-serif;letter-spacing:-1.5px}
 .v3-press-note{font-size:17px;line-height:1.5;font-weight:450;color:var(--ink)}
-.v3-press-note .v3-more{display:inline;min-height:0}
+.v3-press-note .v3-more{display:inline;min-height:0;font-style:italic;font-weight:450;text-decoration:none;white-space:nowrap}
+.v3-press-note .v3-more:hover{text-decoration:underline}
 .v3-more{display:inline-flex;align-items:center;gap:6px;min-height:44px;color:inherit;font-size:17px;font-weight:500;text-decoration:underline;text-decoration-thickness:1.5px;text-underline-offset:4px}
 .v3-more:hover{text-decoration-thickness:2px}
 .v3-more svg{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:1.5}
