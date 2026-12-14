@@ -12,7 +12,12 @@ from decimal import Decimal
 from typing import Final
 
 from trusted_router.pricing import customer_fixed_price_microdollars
-from trusted_router.provider_contracts import ATLAS_IMAGES, GEMINI_1K_IMAGES, OPENAI_IMAGE_26
+from trusted_router.provider_contracts import (
+    ATLAS_IMAGES,
+    FAL_SQUARE_IMAGES,
+    GEMINI_1K_IMAGES,
+    OPENAI_IMAGE_26,
+)
 
 # These variants are priced per indivisible four-image job, not per PNG.
 ATLAS_JOB_PRICES: Final = {"1k": 85_714}
@@ -74,6 +79,7 @@ IMAGE_MODEL_IDS: Final[tuple[str, ...]] = (
     "bytedance-seed/seedream-5-0-flash",
     "bytedance-seed/seedream-5-0-pro",
     "fal/flux-1-schnell",
+    *FAL_SQUARE_IMAGES,
 )
 IMAGE_MODEL_ID_SET: Final[frozenset[str]] = frozenset(IMAGE_MODEL_IDS)
 
@@ -125,6 +131,7 @@ FIXED_IMAGE_PRICES_MICRODOLLARS: Final[dict[str, dict[str, int]]] = {
     "bytedance-seed/seedream-5-0-flash": {"2k": 18_000},
     "bytedance-seed/seedream-5-0-pro": {"2k": 90_000},
     "fal/flux-1-schnell": {"1k": 3_146},
+    **{mid: {"1k": spec[3]} for mid, spec in FAL_SQUARE_IMAGES.items()},
 }
 
 IMAGE_RESOLUTIONS: Final[tuple[str, ...]] = ("512", "1K", "2K", "4K")
