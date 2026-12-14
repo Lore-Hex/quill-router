@@ -10,6 +10,7 @@ actual usage. TrustedRouter does not send video requests through OpenRouter.
 
 | TrustedRouter model | Family | Default |
 |---|---|---|
+| `sand-ai/magi-2` | Sand AI MAGI-2 via fal | 5 seconds, 1080p, audio on |
 | `bytedance/seedance-2.5` | Seedance 2.5 | 5 seconds, 720p |
 | `bytedance/seedance-2.0-fast` | Seedance 2.0 Fast | 5 seconds, 720p |
 | `bytedance/seedance-2.0` | Seedance 2.0 | 5 seconds, 720p |
@@ -18,6 +19,23 @@ actual usage. TrustedRouter does not send video requests through OpenRouter.
 
 `GET /v1/videos/models` is the source of truth for currently enabled models and
 their supported parameters.
+
+## MAGI-2 via fal
+
+POST to `/v1/videos` with, for example:
+
+```json
+{"model":"sand-ai/magi-2","prompt":"A paper sailboat on a quiet lake.","duration":4,"generate_audio":false}
+```
+
+At $0.12 per requested second including the video fee, this costs $0.48.
+The output is 1080p for 4 to 30 seconds. A text prompt is required. Optionally
+send a first frame (and optionally a last frame) in `frame_images`, or
+`input_references` with up to ten images, one video and one audio clip.
+Do not mix frames with references. The optional seed is an unsigned 32-bit
+integer. The gateway retrieves the MP4 from fal's media host without forwarding
+the API key. The provider temporarily stores generated media. This route is
+not available on AWS Nitro.
 
 ## Direct BytePlus Seedance
 
