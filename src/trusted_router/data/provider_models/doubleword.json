@@ -477,10 +477,34 @@
       "input_token_price_per_m": 150000,
       "output_token_price_per_m": 600000,
       "cached_input_token_price_per_m": 15000
+    },
+    {
+      "display_name": "Qwen4-35B-A3B-FP8",
+      "title": "Qwen/Qwen4-35B-A3B-FP8",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen4-35b-a3b-fp8",
+      "upstream_id": "Qwen/Qwen4-35B-A3B-FP8",
+      "supported_sampling_parameters": [
+        "max_tokens"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 60000,
+      "output_token_price_per_m": 360000,
+      "cached_input_token_price_per_m": 3000
     }
   ],
   "source": "https://api.doubleword.ai/v1/models?include=pricing",
-  "generated_at": "2026-12-14T00:29:06Z",
+  "generated_at": "2026-12-14T02:30:21Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 20
+  "model_count": 21
 }

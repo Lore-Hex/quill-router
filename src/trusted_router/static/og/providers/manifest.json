@@ -271,10 +271,10 @@
   },
   "doubleword": {
     "card_version": 2,
-    "model_count": 20,
+    "model_count": 21,
     "name": "Doubleword",
     "privacy": "TR-funded ZDR",
-    "route_count": 20,
+    "route_count": 21,
     "route_mode": "Prepaid",
     "slug": "doubleword"
   },
