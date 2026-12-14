@@ -118,10 +118,10 @@
   },
   "boundless": {
     "card_version": 2,
-    "model_count": 8,
+    "model_count": 9,
     "name": "Boundless",
     "privacy": "Policy documented",
-    "route_count": 8,
+    "route_count": 9,
     "route_mode": "Prepaid",
     "slug": "boundless"
   },
@@ -244,10 +244,10 @@
   },
   "deepinfra": {
     "card_version": 2,
-    "model_count": 107,
+    "model_count": 113,
     "name": "DeepInfra",
     "privacy": "Policy documented",
-    "route_count": 204,
+    "route_count": 210,
     "route_mode": "Prepaid + BYOK",
     "slug": "deepinfra"
   },
@@ -298,10 +298,10 @@
   },
   "fal": {
     "card_version": 2,
-    "model_count": 1,
+    "model_count": 9,
     "name": "fal.ai",
     "privacy": "Policy documented",
-    "route_count": 1,
+    "route_count": 9,
     "route_mode": "Prepaid",
     "slug": "fal"
   },
@@ -532,10 +532,10 @@
   },
   "lyceum": {
     "card_version": 2,
-    "model_count": 9,
+    "model_count": 10,
     "name": "Lyceum",
     "privacy": "Policy documented",
-    "route_count": 9,
+    "route_count": 10,
     "route_mode": "Prepaid",
     "slug": "lyceum"
   },
@@ -676,10 +676,10 @@
   },
   "novita": {
     "card_version": 2,
-    "model_count": 48,
+    "model_count": 49,
     "name": "Novita AI",
     "privacy": "Policy documented",
-    "route_count": 96,
+    "route_count": 98,
     "route_mode": "Prepaid + BYOK",
     "slug": "novita"
   },
@@ -694,10 +694,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 7,
+    "model_count": 10,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 7,
+    "route_count": 10,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -1018,10 +1018,10 @@
   },
   "venice": {
     "card_version": 2,
-    "model_count": 52,
+    "model_count": 53,
     "name": "Venice",
     "privacy": "Policy documented",
-    "route_count": 97,
+    "route_count": 99,
     "route_mode": "Prepaid + BYOK",
     "slug": "venice"
   },
