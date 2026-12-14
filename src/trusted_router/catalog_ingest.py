@@ -71,6 +71,8 @@ from trusted_router.provider_contracts import (
     DREX_DECISIONS,
     FIREWORKS_NATIVE_PROTOCOLS,
     INPUT_ONLY_PROVIDER_MODELS,
+    PHALA_QWEN_EMBED,
+    PHALA_QWEN_NATIVE,
     PREPAID_PROVIDER_HOLD_REASONS,
     SYSTEM_ONE_ROUTES,
     baseten_systemone_model_reviewed,
@@ -1390,6 +1392,15 @@ def _supplemental_provider_models_and_endpoints(
                 continue
             if embedding and (not provider.supports_embeddings or endpoint_types != {"embeddings"}):
                 continue
+            if model_id == PHALA_QWEN_EMBED or (provider_slug == "phala" and embedding):
+                if not (
+                    embedding and provider_slug == "phala" and model_id == PHALA_QWEN_EMBED
+                    and upstream_id == PHALA_QWEN_NATIVE and raw_model.get("input_modalities") == ["text"]
+                    and raw_model.get("output_modalities") == ["embeddings"]
+                    and raw_model.get("provider_route_class") == "aci_embedding"
+                    and raw_model.get("context_length") == 32768
+                ):
+                    continue
             # These providers bill per generated image, through a fixed hold.
             fixed_price_image = (
                 raw_model.get("model_type") == "image" and model_id not in OPENAI_IMAGE_MODEL_IDS
@@ -1522,6 +1533,9 @@ def _supplemental_provider_models_and_endpoints(
                 supports_chat="chat/completions" in endpoint_types,
                 supports_embeddings=embedding,
             )
+            if model_id == PHALA_QWEN_EMBED:
+                # Fixed 4096-dimensional float vectors. Never advertise truncation.
+                supported_parameters = ()
             reliability = raw_model.get("reliability")
             if not isinstance(reliability, dict):
                 reliability = {}
@@ -1611,6 +1625,7 @@ def _supplemental_provider_models_and_endpoints(
                     output_token_price_per_m_by_resolution=resolution_prices,
                 )
             if (provider.supports_byok and model_id not in {"google/gemini-decision-1", *GOOGLE_SQUARE_IMAGES}
+                    and model_id != PHALA_QWEN_EMBED
                     and not (provider_slug == "fireworks" and model_id in FIREWORKS_NATIVE_PROTOCOLS)
                     and model_id not in OPENAI_IMAGE_26 and not (drex or system_one)):
                 byok_id = f"{model_id}@{provider_slug}/byok"
@@ -1795,7 +1810,7 @@ def _embedding_models() -> dict[str, Model]:
                 continue
             # Its exact prepaid embedding endpoint is built by supplemental
             # ingestion. Do not replace the shared model or synthesize BYOK.
-            if provider_slug == "fireworks":
+            if provider_slug in {"fireworks", "phala"} or model_id == PHALA_QWEN_EMBED:
                 continue
             input_cost = _provider_manifest_price_cost(
                 row.get("input_token_price_per_m"),

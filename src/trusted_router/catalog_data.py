@@ -838,15 +838,15 @@ PROVIDERS: dict[str, Provider] = {
         slug="phala",
         name="Phala",
         supports_prepaid=True,
+        supports_embeddings=True,
         stores_content=False,
         provider_zero_data_retention=True,
         provider_confidential_compute=True,
         provider_e2ee=False,
         provider_policy=(
             "Phala publishes TDX/GPU attestation and signed request receipts, "
-            "but TrustedRouter does not yet verify the complete receipt chain "
-            "on every routed request. The route is therefore not classified as "
-            "provider E2EE and is excluded from trustedrouter/e2e."
+            "but only individually verified routes qualify for provider E2EE. "
+            "Ordinary Phala chat does not use the attested embedding transport."
         ),
         provider_policy_url=("https://docs.phala.com/phala-cloud/confidential-ai/verify/overview"),
         # No country recorded: see PROVIDER_JURISDICTION_UNVERIFIED["phala"].
