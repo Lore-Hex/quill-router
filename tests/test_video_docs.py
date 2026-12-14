@@ -19,6 +19,8 @@ def test_video_docs_are_public_discoverable_and_truthful(client: TestClient) -> 
     assert "alibaba/wan-2.7" in response.text
     assert "shengshu/vidu-q3" in response.text
     assert "pixverse/c1" in response.text
+    assert "sand-ai/magi-2" in response.text
+    assert "$0.12 per second" in response.text
     assert "Generate Seedance, Veo, Sora, Runway, Kling, Wan, Vidu, PixVerse" in response.text
     assert "does not pass through OpenRouter" in response.text
     assert "quote plus a 20% TrustedRouter fee" in response.text

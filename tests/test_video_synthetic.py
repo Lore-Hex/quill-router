@@ -44,21 +44,23 @@ def test_daily_video_profiles_rotate_all_direct_providers_at_minimum_cost(monkey
     )
     # MiniMax Hailuo 3 / H3 Max routed only through resellers (atlas-cloud,
     # fal) and has no route under the closed-weight rule, so it is not probed.
-    assert len(DAILY_VIDEO_PROFILES) == 6
-    assert len({profile.provider for profile in DAILY_VIDEO_PROFILES}) == 6
-    assert [daily_video_profile(date(2026, 8, day)).provider for day in range(3, 9)] == [
+    assert len(DAILY_VIDEO_PROFILES) == 7
+    assert len({profile.provider for profile in DAILY_VIDEO_PROFILES}) == 7
+    assert [daily_video_profile(date(2026, 8, day)).provider for day in range(3, 10)] == [
         "grok",
         "runway",
         "alibaba",
         "kling",
         "ltx",
         "google-vertex",
+        "fal",
     ]
     assert sum(profile.expected_cost_microdollars for profile in DAILY_VIDEO_PROFILES) == (
-        1_827_276
+        2_307_276
     )
     assert max(profile.expected_cost_microdollars for profile in DAILY_VIDEO_PROFILES) <= 700_000
     profiles = {profile.provider: profile for profile in DAILY_VIDEO_PROFILES}
+    assert profiles["fal"] == DailyVideoProfile("sand-ai/magi-2", "fal", 4, "1080p", 480_000)
     assert profiles["google-vertex"].generate_audio is True
     assert all(
         not profile.generate_audio

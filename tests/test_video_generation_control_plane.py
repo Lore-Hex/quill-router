@@ -42,6 +42,7 @@ VIDEO_MODELS = {
     "alibaba/wan-2.7",
     "shengshu/vidu-q3",
     "pixverse/c1",
+    "sand-ai/magi-2",
     "lightricks/ltx-2.3",
     "lightricks/ltx-2.3-fast",
     "x-ai/grok-imagine-video",
@@ -58,6 +59,7 @@ NATIVE_VIDEO_PROVIDERS = {
     "lightricks/ltx-2.3-fast": ("ltx",),
     "minimax/hailuo-3": ("atlas-cloud",),
     "minimax/h3-max": ("fal",),
+    "sand-ai/magi-2": ("fal",),
     "google/veo-3.1": ("google-vertex", "google-ai-studio"),
     "google/veo-3.1-fast": ("google-vertex", "google-ai-studio"),
     "alibaba/wan-2.7": ("alibaba",),
@@ -73,6 +75,7 @@ NATIVE_VIDEO_PROVIDERS = {
 }
 
 NATIVE_ONLY_VIDEO_MODELS = {
+    "sand-ai/magi-2",
     "minimax/h3-max",
     "x-ai/grok-imagine-video",
     "decart/lucy-2.5",
@@ -164,6 +167,9 @@ def test_launch_video_catalog_is_explicit_and_credits_only() -> None:
     )
     assert MODELS["minimax/h3-max"].name == "MiniMax H3 Max"
     assert MODELS["minimax/h3-max"].input_modalities == ("text", "image")
+    assert MODELS["sand-ai/magi-2"].input_modalities == ("text", "image", "audio", "video")
+    assert closed_weight_route_disallowed("venice", "sand-ai/magi-2")
+    assert not closed_weight_route_disallowed("fal", "sand-ai/magi-2")
 
 
 @pytest.mark.catalog_as_built
@@ -222,8 +228,12 @@ def test_video_router_rejects_text_models_and_honors_provider_filters() -> None:
 
 @pytest.mark.usefixtures("archived_video_routes")
 @pytest.mark.parametrize(
-    ("model_id", "provider", "resolution"),
-    [("minimax/hailuo-3", "atlas-cloud", "2K"), ("bytedance/seedance-2.5", "venice", "480p")],
+    ("model_id", "provider", "resolution", "quote"),
+    [
+        ("minimax/hailuo-3", "atlas-cloud", "2K", 850_500),
+        ("bytedance/seedance-2.5", "venice", "480p", 850_500),
+        ("sand-ai/magi-2", "fal", "1080p", 600_000),
+    ],
 )
 def test_video_authorize_and_settle_bill_exact_fixed_microdollars(
     client: TestClient,
@@ -231,8 +241,8 @@ def test_video_authorize_and_settle_bill_exact_fixed_microdollars(
     model_id: str,
     provider: str,
     resolution: str,
+    quote: int,
 ) -> None:
-    quote = 850_500
     auth = _authorize_video(client, inference_key, model=model_id, quote=quote, provider=provider)
     authorization = STORE.get_gateway_authorization(str(auth["authorization_id"]))
     assert authorization is not None
