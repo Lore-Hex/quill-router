@@ -3732,6 +3732,8 @@ def _organization_node(settings: Settings) -> dict[str, object]:
     vulnerability" and "who do I email about an invoice" are different
     questions with different answers.
     """
+    from trusted_router.homepage import public_catalog_claim
+
     domain = settings.trusted_domain
     return {
         "@type": "Organization",
@@ -3752,7 +3754,7 @@ def _organization_node(settings: Settings) -> dict[str, object]:
         "duns": settings.legal_entity_duns,
         "description": (
             "An OpenAI-compatible AI router with an attested prompt path: one API "
-            "for 600+ models across many providers, with provider fallback, "
+            f"for {public_catalog_claim()} across many providers, with provider fallback, "
             "zero-retention routing, and a gateway whose running source commit and "
             "image digest can be verified."
         ),
