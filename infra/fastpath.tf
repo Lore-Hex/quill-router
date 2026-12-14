@@ -473,25 +473,34 @@ locals {
   # first; going further back follows 835a33c5e's notes above.
   # 6cca24c2e: main after #3491. Its fastpath/ changes since 99b622bb7:
   #   - #3492: a lease is retired only when no unsettled authorization row
-  #     names it (the close and the last pack's mark read
-  #     tr_gateway_authorization_by_lease in their own transaction), and
-  #     each auditor sweeps the closed leases not yet retired
-  #     (tr_lease_by_retirement), retiring each in a transaction of its own
-  #     once no pack is pending and no open row names it. A closed lease an
-  #     open row keeps past DrainOverdue raises retire_overdue.
-  #     fastpathctl status counts the closed leases not yet retired. Nothing
-  #     writes lease_id yet, so every close retires as before; the sweep's
-  #     first pass retires any lease that closed earlier and was never
-  #     retired, once no pack of its is pending.
+  #     names it: the auditor's close and the mark of its last pending pack,
+  #     the two places either release retires a lease, read
+  #     tr_gateway_authorization_by_lease in their own transaction. Each
+  #     auditor also sweeps the closed leases not yet retired
+  #     (tr_lease_by_retirement, on state and retire_at), retiring each in a
+  #     transaction of its own once no pack is pending and no open row names
+  #     it. A closed lease an open row keeps past DrainOverdue raises
+  #     retire_overdue. fastpathctl status counts the closed leases not yet
+  #     retired and names the open row that keeps each (first 100), and its
+  #     shutdown check no longer reports the workspace closed, exiting 3,
+  #     while one is left; fastpathctl audit's JSON gains
+  #     status.ClosedUnretired. Nothing writes lease_id yet, so every close
+  #     retires as before; the sweep's first pass retires any lease that
+  #     closed earlier and was never retired, once no pack of its is
+  #     pending. The ones in production were checked before this pin: each
+  #     closed by the auditor, with no gap, no hold, no pending pack, and
+  #     consumed plus returned equal to granted.
   #   - #3445: the schema file carries tr_gateway_authorization.lease_id,
-  #     tr_lease.admit_floor and their indexes, applied in production before
-  #     this release.
+  #     zero_reap_at and finalized_generation_id, tr_lease.admit_floor, and
+  #     their indexes, applied in production before this release.
   #   - test vectors (the model publications and the price refreshes).
-  # No policy member, flag, startup attribute or wire format changes. A node
-  # on 99b622bb7 retires at close as before, which is the same answer while
-  # no row carries lease_id, so the nodes may run either release while one
-  # is replaced. This release must be on every node before anything writes
-  # lease_id (the next step of the plan, section 4.1).
+  # No policy member, flag, startup attribute or node protocol changes (the
+  # node's requests, the settle log's records and the winners' encoding). A
+  # node on 99b622bb7 retires at close and at the last pack's mark as
+  # before, which is the same answer while no row carries lease_id, so the
+  # nodes may run either release while one is replaced. This release must
+  # be on every node before anything writes lease_id (the next step of the
+  # plan, section 4.1).
   # Off switch: pin 99b622bb7 again, one node at a time, before any writer
   # of lease_id is turned on. It reads every policy member the control
   # plane publishes today, so no switch moves first; going further back
