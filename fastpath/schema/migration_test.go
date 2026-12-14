@@ -42,7 +42,8 @@ func words(s string) string { return strings.Join(strings.Fields(s), " ") }
 // index, which the migration leaves alone.
 var production = map[string]bool{"tr_credit_balance": true, "tr_key_limit": true, "tr_reservation": true,
 	"tr_reservation_by_expiry": true, "tr_reservation_by_idemp": true, "tr_reservation_by_authorization": true,
-	"tr_entities": true, "tr_gateway_authorization": true}
+	"tr_entities": true, "tr_gateway_authorization": true, "tr_gateway_authorization_by_lease": true,
+	"tr_gateway_authorization_by_zero_reap": true}
 
 // ownStatements are fastpath.sql's statements but production's, and what
 // each creates, and its kind.
@@ -335,7 +336,7 @@ func TestATableMadeBeforeItsColumnGainsIt(t *testing.T) {
 			t.Fatalf("the rerun applied %q", got[1:])
 		}
 	}
-	if columns != 1 {
-		t.Fatalf("fastpath.sql gives its tables %d columns later, and the test expects tr_lease_hold.ceiling", columns)
+	if columns != 2 {
+		t.Fatalf("fastpath.sql gives its tables %d columns later, and the test expects tr_lease.admit_floor and tr_lease_hold.ceiling", columns)
 	}
 }

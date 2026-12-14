@@ -109,6 +109,12 @@ func (b *blocking) Reap(ctx context.Context, _ store.LeaseRef, _ int64, _ time.T
 func (b *blocking) CloseLease(ctx context.Context, _ store.LeaseRef, _ int64, _, _ time.Time) (store.CloseResult, error) {
 	return store.CloseResult{}, b.block(ctx, "CloseLease")
 }
+func (b *blocking) ScanUnretired(ctx context.Context, _ store.LeaseRef, _ int) ([]store.LeaseRef, error) {
+	return nil, b.block(ctx, "ScanUnretired")
+}
+func (b *blocking) RetireLease(ctx context.Context, _ store.LeaseRef) (store.RetireResult, error) {
+	return store.RetireResult{}, b.block(ctx, "RetireLease")
+}
 func (b *blocking) ScanExpired(ctx context.Context, _ time.Time, _ int) ([]store.Expired, time.Time, error) {
 	return nil, time.Time{}, b.block(ctx, "ScanExpired")
 }
@@ -168,6 +174,8 @@ func TestEveryStoreCallHasADeadline(t *testing.T) {
 			_, err := rs.CloseLease(ctx, ref, 1, time.Time{}, time.Time{})
 			return err
 		},
+		"runtime ScanUnretired":      func() error { _, err := rs.ScanUnretired(ctx, store.LeaseRef{}, 1); return err },
+		"runtime RetireLease":        func() error { _, err := rs.RetireLease(ctx, ref); return err },
 		"ticker ScanExpired":         func() error { _, _, err := ts.ScanExpired(ctx, time.Time{}, 1); return err },
 		"ticker AuditorMarkDraining": func() error { _, _, err := ts.AuditorMarkDraining(ctx, ref, time.Time{}); return err },
 		"ticker ScanDraining":        func() error { _, err := ts.ScanDraining(ctx, "r", ref, 1); return err },
@@ -185,7 +193,7 @@ func TestEveryStoreCallHasADeadline(t *testing.T) {
 		},
 	}
 	// Every method of every store interface is called.
-	if n := 9 + 3 + 7 + 2; len(calls) != n {
+	if n := 11 + 3 + 7 + 2; len(calls) != n {
 		t.Fatalf("%d calls, of %d", len(calls), n)
 	}
 	for name, call := range calls {
@@ -348,6 +356,18 @@ func (h *hanging) CloseLease(ctx context.Context, ref store.LeaseRef, version in
 	ctx, cancel := relaxed(ctx)
 	defer cancel()
 	return h.flaky.CloseLease(ctx, ref, version, drainRead, now)
+}
+
+func (h *hanging) ScanUnretired(ctx context.Context, after store.LeaseRef, limit int) ([]store.LeaseRef, error) {
+	ctx, cancel := relaxed(ctx)
+	defer cancel()
+	return h.flaky.ScanUnretired(ctx, after, limit)
+}
+
+func (h *hanging) RetireLease(ctx context.Context, ref store.LeaseRef) (store.RetireResult, error) {
+	ctx, cancel := relaxed(ctx)
+	defer cancel()
+	return h.flaky.RetireLease(ctx, ref)
 }
 
 // TestACommitThatHangsEndsAtItsDeadline: a commit held on the client's

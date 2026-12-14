@@ -67,6 +67,7 @@ locals {
     "no_boot_binding",
     "drain_overdue",
     "pending_work_overdue",
+    "retire_overdue",
     "fleet_audit_fault",
     "fleet_audit_stale",
     "edge_would_admit_python_refused",

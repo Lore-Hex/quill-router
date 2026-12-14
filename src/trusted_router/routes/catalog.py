@@ -85,7 +85,6 @@ _PUBLIC_CATALOG_CACHE_CONTROL = "public, max-age=300, s-maxage=300, stale-while-
 _LIST_OMITTED_TRUSTEDROUTER_FIELDS = frozenset({"endpoints", "provider_policy"})
 _ORCHESTRATION_FIELDS = frozenset({
     "auto_candidates", "orchestration_primitive", "orchestration_role", "canonical_model_id",
-    "required_provider_jurisdiction",
 })
 _INCLUDE_ENDPOINTS = "endpoints"
 
@@ -693,8 +692,7 @@ def register_catalog_routes(router: APIRouter) -> None:
             "The list omits per-route detail: trustedrouter.endpoints and the model-level "
             "trustedrouter.provider_policy text (trustedrouter.provider_policy_url remains). "
             "For route_kind=model, the list also omits auto_candidates, orchestration_primitive, "
-            "orchestration_role, canonical_model_id and required_provider_jurisdiction from "
-            "trustedrouter when all five are null. "
+            "orchestration_role and canonical_model_id from trustedrouter when all four are null. "
             "Add ?include=endpoints for complete rows with explicit nulls. "
             "See https://trustedrouter.com/docs#model-capabilities for scope and routing rules."
         ),
