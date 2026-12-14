@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+from collections.abc import Iterator
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -141,6 +143,16 @@ _SHARED_CONTEXT_CAPS = {"MiniMaxAI/MiniMax-M3.1-Flash": 262_144}
 
 # These native detail responses omit the cached price from their model cards.
 _EXACT_PRICE_CARDS = {
+    "Qwen/Qwen1.5-1.8B-Chat",
+    "Qwen/Qwen2.5-1.5B",
+    "Qwen/Qwen3-4B-SafeRL",
+    "XiaomiMiMo/MiMo-V2-Flash",
+    "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
+    "google/gemma-2-27b-it",
+    "google/gemma-2b-it",
+    "google/gemma-3-1b-it",
+    "google/translategemma-27b-it",
+    "ibm-granite/granite-7b-instruct",
     "Qwen/Qwen3-0.6B",
     "microsoft/Phi-4-mini-instruct",
     "Qwen/Qwen1.5-0.5B-Chat",
@@ -231,9 +243,8 @@ def _committed_native_models() -> list[str]:
     return native_ids
 
 
-def _listed_candidates(api_key: str) -> dict[str, dict[str, Any]]:
-    candidates: dict[str, dict[str, Any]] = {}
-    seen: set[str] = set()
+def active_plan_pages(api_key: str) -> Iterator[tuple[int, list[dict[str, Any]]]]:
+    """Walk the authenticated active inventory without enabling automatic routing."""
     expected_shape: tuple[int, int] | None = None
     for page in range(1, _MAX_DISCOVERY_PAGES + 1):
         query = urlencode({
@@ -262,8 +273,19 @@ def _listed_candidates(api_key: str) -> dict[str, dict[str, Any]]:
                 or not 0 < len(listing["data"]) <= size):
             raise RuntimeError("featherless: inconsistent or oversized catalog pagination")
         expected_shape = (pages, size)
+        yield total, listing["data"]
+        # Some intermediate pages are shorter than per_page.
+        if page == pages:
+            return
+    raise RuntimeError("featherless: incomplete paginated model catalog")
+
+
+def _listed_candidates(api_key: str) -> dict[str, dict[str, Any]]:
+    candidates: dict[str, dict[str, Any]] = {}
+    seen: set[str] = set()
+    for _, rows in active_plan_pages(api_key):
         before = len(seen)
-        for row in listing["data"]:
+        for row in rows:
             native_id = row.get("id") if isinstance(row, dict) else None
             if not isinstance(native_id, str) or not native_id:
                 raise RuntimeError("featherless: missing paginated model id")
@@ -277,21 +299,20 @@ def _listed_candidates(api_key: str) -> dict[str, dict[str, Any]]:
                 candidates[native_id] = row
         if len(seen) == before:
             raise RuntimeError("featherless: catalog page made no progress")
-        # The account listing can return fewer rows than per_page even on
-        # intermediate pages. Only the provider's last page ends the walk.
-        if page == pages:
-            return candidates
-    raise RuntimeError("featherless: incomplete paginated model catalog")
+    return candidates
 
 
 def _load_rows(api_key: str) -> list[dict[str, Any]]:
     _PRESERVED_NATIVE_IDS.clear()
-    rows_by_id = _listed_candidates(api_key)
+    # Hourly pricing only needs qualified routes. The weekly community
+    # directory runs separately and cannot promote routes into this catalog.
+    rows_by_id = _listed_candidates(api_key) if os.getenv("TR_FEATHERLESS_DISCOVER") == "1" else {}
     for native_id in dict.fromkeys((*CURATED_NATIVE_MODELS, *_committed_native_models())):
         try:
             payload = fetch_json(
                 f"{URL}/{quote(native_id, safe='')}",
                 extra_headers={"Authorization": f"Bearer {api_key}"},
+                follow_redirects=False,
             )
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code != 404 or native_id in CURATED_NATIVE_MODELS:

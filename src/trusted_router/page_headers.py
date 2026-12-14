@@ -122,7 +122,7 @@ SHORT_LINES: dict[str, str] = {
     "docs/gomodel": "One environment variable, then pick a model or privacy pool.",
     "docs/agentrun": "One TrustedRouter key for every AgentRun harness.",
     "docs/cut-llm-api-costs": "Change the model, measure the saving.",
-    "abliterated-deepseek": "Abliterated DeepSeek for cyberdefense via Maple's Confidential API.",
+    "abliterated-deepseek": "Compare DeepSeek V4.1 Flash versions and choose a provider.",
     "about": "The company, its legal identity, and checkable trust evidence.",
     "anonymous-llm-api": "Pay for 600+ models with crypto by x402 or MetaMask sign-in.",
     "apps": "Apps routing through TrustedRouter can self-identify and appear here.",

@@ -45,6 +45,7 @@ from trusted_router.catalog import (
     endpoints_for_model,
     is_publicly_listed,
     meta_candidate_models,
+    request_model,
 )
 from trusted_router.catalog_capabilities import union_supported_parameters
 from trusted_router.catalog_data import DECIDE_MODEL_ALIASES
@@ -283,7 +284,7 @@ def chat_route_candidates(
     candidates: list[Model] = []
     seen: set[str] = set()
     for model_id in raw_ids:
-        model = MODELS.get(model_id)
+        model = request_model(model_id)
         if model is None or not model.supports_chat or model.supports_rerank:
             raise api_error(
                 400,
@@ -344,7 +345,7 @@ def chat_route_endpoint_candidates(
     candidates: list[tuple[Model, ModelEndpoint]] = []
     seen: set[str] = set()
     for model_id in raw_ids:
-        model = MODELS.get(model_id)
+        model = request_model(model_id)
         if model is None or not model.supports_chat or model.supports_rerank:
             raise _unsupported_model_error(model_id, model, decide=decide)
         for endpoint in endpoints_for_model(model.id):
@@ -1314,6 +1315,11 @@ def _requested_model_ids(
     named_ids: set[str] = set()
 
     def take(raw: str) -> None:
+        if raw.startswith("featherless/"):
+            if raw != body.get("model") or body.get("models"):
+                raise api_error(400, "Featherless requires a single exact model", ErrorType.BAD_REQUEST)
+            ids.append(raw)
+            return
         stripped, ovr = _strip_variant_suffix(raw)
         stripped = resolve_model_alias(stripped)
         if stripped in META_MODEL_IDS:
@@ -1514,6 +1520,19 @@ def _sort_candidates(candidates: list[Model], prefs: RoutePreferences) -> list[M
     return [model for _, model in sorted(with_index, key=key)]
 
 
+def endpoint_matches_provider(
+    endpoint: ModelEndpoint, prefs: RoutePreferences, privacy_requirements: frozenset[int],
+) -> bool:
+    """Hard provider constraints that can be checked before fetching a price."""
+    return (
+        (not prefs.only or endpoint.provider in prefs.only)
+        and endpoint.provider not in prefs.ignore
+        and (prefs.usage_type is None or endpoint.usage_type == prefs.usage_type)
+        and _provider_matches_jurisdiction(PROVIDERS[endpoint.provider], prefs.provider_jurisdiction)
+        and all(endpoint_meets_privacy_requirement(endpoint, req) for req in privacy_requirements)
+    )
+
+
 def _apply_endpoint_provider_filters(
     candidates: list[tuple[Model, ModelEndpoint]],
     prefs: RoutePreferences,
@@ -1522,21 +1541,9 @@ def _apply_endpoint_provider_filters(
     privacy_requirements = _required_privacy_postures(prefs)
     declared_by_model: dict[str, frozenset[str]] = {}
     for model, endpoint in candidates:
-        provider = PROVIDERS[endpoint.provider]
-        if prefs.only and endpoint.provider not in prefs.only:
-            continue
-        if endpoint.provider in prefs.ignore:
-            continue
-        if not _provider_matches_jurisdiction(provider, prefs.provider_jurisdiction):
+        if not endpoint_matches_provider(endpoint, prefs, privacy_requirements):
             continue
         if prefs.data_collection == "deny" and endpoint_stores_content(endpoint):
-            continue
-        if privacy_requirements and not all(
-            endpoint_meets_privacy_requirement(endpoint, requirement)
-            for requirement in privacy_requirements
-        ):
-            continue
-        if prefs.usage_type is not None and endpoint.usage_type != prefs.usage_type:
             continue
         if not _endpoint_matches_parameter_and_price_filters(endpoint, prefs):
             continue

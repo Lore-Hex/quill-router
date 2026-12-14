@@ -246,6 +246,7 @@ def test_featherless_discovers_only_first_party_models(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    monkeypatch.setenv("TR_FEATHERLESS_DISCOVER", "1")
     manifest = tmp_path / "featherless.json"
     manifest.write_text(json.dumps({"models": []}))
     monkeypatch.setattr(featherless.CATALOG, "manifest_path", manifest)

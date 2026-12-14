@@ -39,9 +39,13 @@ to `POST /internal/synthetic/benchmark` — deliberately separate from the
 ### Sustained throughput probe
 `provider_throughput_probe()` measures output tokens per second over the whole
 request, including startup. The isolated US job runs two concurrent text probes
-every five minutes. Each asks for a 750-word guide (roughly 1,000 tokens, not
-an exact token count), caps generation at 2,000 tokens, and requires at least
-768 output tokens with reported usage. At 800 routes a sweep takes 33 h 20 min.
+every five minutes. Each asks for a nine-topic volunteer handbook targeting
+roughly 1,000 tokens. Topic prompts avoid the extra planning and truncation
+seen with a word count. Request at most 2,000 tokens. Use the actual reported
+output even if a provider exceeds the request limit or finishes early.
+There is no answer-length cutoff. Exclude empty and reasoning-only usage,
+missing first-token observations and nonpositive elapsed times.
+At 800 routes a sweep takes 33 h 20 min.
 With a stable catalog each selected pair gets one turn, never a traffic bonus.
 Keep provider and comparison anchors, then exact routes in the reviewed seven-day
 non-synthetic usage evidence (presence, not volume), then one host per remaining
@@ -59,6 +63,19 @@ samples use `source="synthetic_throughput"`. They cannot change uptime,
 leaderboard TTFT, API drift, route-health alerts, or app usage. In the seven-day
 snapshot, two valid sustained starts on one route can supply a separate median
 to the picker if that route lacks ordinary first-token measurements.
+
+For a one-time coverage check, use a single execution of the dedicated
+throughput job with arguments `-m trusted_router.synthetic.throughput_sweep`
+to preview the exact route and cost checksum. Only after reviewing the plan,
+pass `--confirm <checksum>` on a second execution with a longer task timeout.
+Never update the saved job or schedule. To verify a subset, repeat
+`--route PROVIDER:MODEL` for each exact pair on both preview and confirmation.
+Only routes in the scheduled sweep are eligible. Both passes use the same
+routes (800 by default),
+at most eight concurrent probes and one per provider. The worker rejects
+duplicate tasks, task retries, changed plans and projections above $15.
+Check recorded, accepted, paired and mismatched counts separately. Do not
+repeat a partially completed run automatically.
 
 ### Aggregation + surfaces
 `synthetic/leaderboard.py` aggregates organic and short synthetic samples for

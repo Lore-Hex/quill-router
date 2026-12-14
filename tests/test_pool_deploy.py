@@ -3303,6 +3303,7 @@ def test_t19_runbook_pool_section_matches_code_and_deploy_scripts() -> None:
         "auction_tick.announced",
         "auction_overload.announce_stopped",
         "auction_overload.announce_claim_lost",
+        "auction.announce_sweep_retry",
     }
     assert "provisional" not in section
     assert "not on this branch" not in section

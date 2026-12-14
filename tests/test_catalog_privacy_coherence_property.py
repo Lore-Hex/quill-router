@@ -124,9 +124,10 @@ def test_confidential_tier_requires_all_three_flags() -> None:
         if not endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_CONFIDENTIAL):
             continue
         provider = PROVIDERS[endpoint.provider]
-        from trusted_router.catalog_privacy import _model_provider_privacy_override
+        from trusted_router.catalog_privacy import _endpoint_privacy_override
 
-        override = _model_provider_privacy_override(endpoint.model_id, endpoint.provider)
+        # Model-wide evidence cannot describe a single approved managed route.
+        override = _endpoint_privacy_override(endpoint)
         if override is not None and override.privacy_tier == PRIVACY_TIER_CONFIDENTIAL:
             assert override.provider_confidential_compute is True, (
                 f"{_describe(endpoint)}: override claims CONFIDENTIAL without "

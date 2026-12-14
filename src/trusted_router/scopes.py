@@ -9,6 +9,11 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
+# A private restriction, deliberately absent from KNOWN_SCOPES. Only a
+# fresh, owner-provisioned identity may ever carry it.
+BATCH_SCOPE = "batch:run"
+BATCH_RESTRICTION = "restricted"
+
 SCOPE_INFERENCE = "inference"
 SCOPE_PROFILE = "profile"
 SCOPE_BALANCE_READ = "balance:read"
@@ -44,3 +49,13 @@ def validate_api_key_scopes(
     if management and normalized:
         raise ValueError("Management API keys cannot have scopes")
     return normalized
+
+
+def batch_marked(record: object) -> bool:
+    """Any stored marker, including an unknown value, bars ordinary use."""
+    return getattr(record, "batch_restriction", None) is not None
+
+
+def batch_only(key: object) -> bool:
+    """Either independent restriction suffices even when the other is absent."""
+    return batch_marked(key) or BATCH_SCOPE in (getattr(key, "scopes", None) or ())

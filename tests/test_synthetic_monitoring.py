@@ -3307,7 +3307,7 @@ def test_synthetic_deploy_targets_public_api_and_private_internal_ingest() -> No
     assert '"TR_SYNTHETIC_THROUGHPUT_ROUTE_LIMIT=800"' in body
     assert '"TR_SYNTHETIC_THROUGHPUT_ROUTES_PER_RUN=2"' in body
     assert '"TR_SYNTHETIC_THROUGHPUT_MAX_TOKENS=2000"' in body
-    assert '"TR_SYNTHETIC_THROUGHPUT_MINIMUM_OUTPUT_TOKENS=768"' in body
+    assert "TR_SYNTHETIC_THROUGHPUT_MINIMUM_OUTPUT_TOKENS" not in body
     assert '"TR_SYNTHETIC_THROUGHPUT_HOT_PER_RUN=0"' in body
     assert '"TR_SYNTHETIC_THROUGHPUT_INTERVAL_SECONDS=300"' in body
     assert '"TR_SYNTHETIC_THROUGHPUT_TIMEOUT_CEILING_SECONDS=210"' in body

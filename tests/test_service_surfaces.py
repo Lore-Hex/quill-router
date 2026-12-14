@@ -442,6 +442,7 @@ def test_versioned_api_pairs_never_split_across_surface_owners() -> None:
                 "_start_home_settlement_loop",
                 "_start_synthetic_loop",
                 "_start_remediator_loop",
+                "_start_shape_counts",
             },
         ),
         ("observer", {"_start_synthetic_loop", "_start_remediator_loop"}),

@@ -76,6 +76,11 @@ _RETIRED_SETTLEMENTS = frozenset({"regional_lease", "spend_lease"})
 _ACTIVITY_PARK_NOTE = "bigtable activity index pending"
 
 
+class FrontDoorFailedOutcome(str):
+    """PARK_LEASED_UNDECIDED carrying positive evidence that the fast-path
+    front door answered `failed` to the terminal."""
+
+
 class ApplyOutcome:
     SETTLED_NOW = "settled_now"
     ACTIVITY_PENDING = "activity_pending"
@@ -512,16 +517,19 @@ def _apply_leased(
     pass."""
     from trusted_router.config import get_settings
     from trusted_router.routes.internal.gateway import _fastpath_front_door
-    from trusted_router.services import fastpath_settle
+    from trusted_router.services import fastpath_settle, leased_wire
 
     if auth.settled:
         # Its records are written (by the route, or by the other kind's
         # intent that won): this row is done, with nothing more to ask.
+        if not success and int(auth.finalized_cost_microdollars or 0) == 0:
+            return ApplyOutcome.ALREADY_RELEASED_FREE
         return ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
     charge = fastpath_settle.charge_for(success=success, actual_cost=row.actual_cost_micro, selected_usage_type=usage_type)
+    settings = get_settings()
     try:
         decision = fastpath_settle.forward_terminal(
-            _fastpath_front_door(get_settings()), auth, success=success, charge=charge, generation=generation,
+            _fastpath_front_door(settings), auth, success=success, charge=charge, generation=generation,
         )
     except fastpath_settle.Undecided as undecided:
         age = _row_age_seconds(row)
@@ -533,6 +541,8 @@ def _apply_leased(
             None if age is None else int(age),
         )
         if age is not None and age <= _LEASED_UNDECIDED_MAX_AGE_SECONDS:
+            if undecided.frontdoor_failed:
+                return FrontDoorFailedOutcome(ApplyOutcome.PARK_LEASED_UNDECIDED)
             return ApplyOutcome.PARK_LEASED_UNDECIDED
         return ApplyOutcome.ERROR
     try:
@@ -553,7 +563,17 @@ def _apply_leased(
         # no attempt spent.
         return ApplyOutcome.PARK_TYPED_UNAVAILABLE
     if result is None:
+        if not success and decision.charge == 0:
+            return ApplyOutcome.ALREADY_RELEASED_FREE
         return ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
+    if decision.success and decision.outcome is None:
+        # A settle's own row: a refund's told the settle won is undecided
+        # above, and a reap has an outcome. The settle arrived when its
+        # intent was written, whenever this pass writes its records.
+        leased_wire.settled(
+            auth, wire=leased_wire.WIRE_ASYNC if row.async_version is not None else leased_wire.WIRE_OLDER,
+            settings=settings, arrived_at=row.created_at, closed=decision.closed,
+        )
     return ApplyOutcome.SETTLED_NOW
 
 

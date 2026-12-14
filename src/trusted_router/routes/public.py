@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, unquote_to_bytes, urlencode, urlparse
 
-import httpx
 from email_validator import EmailNotValidError, validate_email
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
 from fastapi.openapi.docs import get_swagger_ui_html
@@ -87,6 +86,7 @@ from trusted_router.dashboard import (
     public_contact_html,
     public_dpa_html,
     public_encrypted_ai_html,
+    public_featherless_directory_html,
     public_fusion_html,
     public_google_search_experiment_html,
     public_hipaa_readiness_html,
@@ -100,6 +100,7 @@ from trusted_router.dashboard import (
     public_model_region_html,
     public_model_section_html,
     public_models_html,
+    public_not_found_html,
     public_openrouter_experiment_html,
     public_page_html,
     public_privacy_html,
@@ -145,6 +146,7 @@ from trusted_router.mcp_metadata import (
     MCP_SERVER_NAME,
     MCP_SERVER_TITLE,
 )
+from trusted_router.measured import leaderboard_evidence_snapshot
 from trusted_router.og import OG_PNG_PATH
 from trusted_router.operational_analytics import (
     is_analytics_unavailable,
@@ -162,7 +164,10 @@ from trusted_router.provider_contract import (
     PROVIDER_CATALOG_V2_SCHEMA,
 )
 from trusted_router.provider_reliability import public_failure_label
-from trusted_router.public_analytics_snapshots import current_public_analytics_snapshot
+from trusted_router.public_analytics_snapshots import (
+    current_public_analytics_snapshot,
+    log_public_analytics_snapshot_read_failure,
+)
 from trusted_router.public_catalog_aliases import (
     canonical_public_model_id,
     canonical_public_provider_slug,
@@ -2608,6 +2613,15 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             }
         )
 
+    @public_html_route("/providers/featherless/models")
+    def featherless_directory(request: Request) -> Response:
+        raw_page = request.query_params.get("page", "1")
+        page = int(raw_page) if raw_page.isdecimal() and len(raw_page) <= 4 else 0
+        body = public_featherless_directory_html(settings, request.query_params.get("q", ""), page)
+        if body is None:
+            return HTMLResponse(public_not_found_html(settings, request.url.path), status_code=404)
+        return HTMLResponse(body)
+
     @public_html_route("/providers/{provider_slug}/performance")
     def provider_performance(provider_slug: str) -> Response:
         requested = provider_slug.strip()
@@ -3323,9 +3337,6 @@ def _status_history_page_html(
     )
 
 
-_LEADERBOARD_EVIDENCE_CACHE: tuple[float, dict[str, Any]] | None = None
-
-
 def _leaderboard_snapshot(settings: Settings, *, window: str = "24h") -> dict[str, Any]:
     if window == "7d":
         return _leaderboard_evidence_snapshot(settings)
@@ -3404,36 +3415,7 @@ def _leaderboard_payload(samples: list[ProviderBenchmarkSample]) -> dict[str, An
 
 
 def _leaderboard_evidence_snapshot(settings: Settings) -> dict[str, Any]:
-    global _LEADERBOARD_EVIDENCE_CACHE
-    now = time.monotonic()
-    if settings.environment != "test" and _LEADERBOARD_EVIDENCE_CACHE is not None:
-        cached_at, cached = _LEADERBOARD_EVIDENCE_CACHE
-        if now - cached_at < LEADERBOARD_SNAPSHOT_CACHE_SECONDS:
-            return cached
-    payload = None
-    if settings.environment != "test":
-        try:
-            payload = _precomputed_public_analytics_snapshot("leaderboard_evidence")
-        except Exception as exc:
-            _log_public_analytics_snapshot_read_failure("leaderboard_evidence", exc)
-            if _LEADERBOARD_EVIDENCE_CACHE is not None:
-                return _LEADERBOARD_EVIDENCE_CACHE[1]
-    if payload is None:
-        # Never add a seven-day raw scan to the public request path. A worker
-        # that has not published yet is honestly shown as warming.
-        payload = aggregate_leaderboard([], min_samples=LEADERBOARD_MIN_SAMPLES)
-        payload.update(
-            {
-                "generated_at": utcnow().isoformat().replace("+00:00", "Z"),
-                "sample_limit": LEADERBOARD_SAMPLE_LIMIT,
-                "sample_window_count": 0,
-                "window_label": "7-day evidence sample, awaiting publication",
-            }
-        )
-    payload = {**payload, "window": "7d"}
-    if settings.environment != "test":
-        _LEADERBOARD_EVIDENCE_CACHE = (now, payload)
-    return payload
+    return leaderboard_evidence_snapshot(test_mode=settings.environment == "test")
 
 
 def _video_leaderboard_snapshot(settings: Settings) -> dict[str, Any]:
@@ -3605,24 +3587,7 @@ def _precomputed_public_analytics_snapshot(name: str) -> dict[str, Any] | None:
 
 
 def _log_public_analytics_snapshot_read_failure(name: str, exc: Exception) -> None:
-    """Keep cacheable dependency blips visible without paging twice.
-
-    Every public analytics surface has a stale or live fallback, and the fleet
-    freshness workflow separately pages on sustained snapshot unavailability.
-    A connect/read timeout here therefore degrades one cache fill; it is not an
-    unhandled application error. Unexpected response/schema defects remain
-    ERRORs with tracebacks because those require a code or data repair.
-    """
-    context = {
-        "snapshot_name": name,
-        "error_class": type(exc).__name__,
-        "error_message": str(exc)[:500],
-        "retryable": isinstance(exc, (httpx.TimeoutException, httpx.NetworkError)),
-    }
-    if context["retryable"]:
-        log.warning("public_analytics_snapshot_read_degraded", extra=context)
-        return
-    log.exception("public_analytics_snapshot_read_failed", extra=context)
+    log_public_analytics_snapshot_read_failure(log, name, exc)
 
 
 def _merge_client_observed_status(

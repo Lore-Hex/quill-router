@@ -10,13 +10,14 @@
 #    account read alongside allUsers, and the backend caches in
 #    FORCE_CACHE_ALL, the only mode in which Cloud CDN caches a private
 #    bucket's content.
-# 2. New York's 404 comes from the public app, which relays this bucket's
+# 2. (done) New York's 404 comes from the public app, which relays this bucket's
 #    new-york/404.html (src/trusted_router/routes/token_exchange_not_found.py):
 #    Google takes custom error content from a bucket only if it is publicly
 #    readable (load-balancing/docs/https/custom-error-response, Limitations).
 #    First the relay's backend service (below), then, in a [nyte-404-only]
 #    release, New York's error policy points at it (done).
-# 3. allUsers goes and public_access_prevention is enforced.
+# 3. (done) allUsers goes and public_access_prevention is enforced. The
+#    bucket keeps its name; only the load balancer and the public app read it.
 #
 # deploy.py uploads the pages and checks routing; it no longer makes either
 # resource or changes who reads the bucket, and stops if one is missing.
@@ -25,7 +26,7 @@ resource "google_storage_bucket" "token_exchange_static" {
   name                        = "quill-token-exchange-public"
   location                    = "US"
   uniform_bucket_level_access = true
-  public_access_prevention    = "inherited"
+  public_access_prevention    = "enforced"
 
   lifecycle {
     prevent_destroy = true
@@ -38,7 +39,6 @@ resource "google_storage_bucket_iam_binding" "token_exchange_static_reader" {
   bucket = google_storage_bucket.token_exchange_static.name
   role   = "roles/storage.objectViewer"
   members = [
-    "allUsers",
     "serviceAccount:service-${local.gcp_project_number}@https-lb.iam.gserviceaccount.com",
     # Reads new-york/404.html for New York's 404 (step 2 above).
     "serviceAccount:tr-public@${local.gcp_project_id}.iam.gserviceaccount.com",

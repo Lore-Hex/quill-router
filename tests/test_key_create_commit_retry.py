@@ -101,6 +101,9 @@ def _io(monkeypatch: pytest.MonkeyPatch, spanner_stub: _LossySpanner) -> SimpleN
         ),
         spanner_module=spanner,
         param_types=spanner.param_types,
+        read_entity_tx=lambda _tx, kind, entity_id, _cls: (
+            SimpleNamespace(id=entity_id) if kind == "workspace" else None
+        ),
         write_entity_tx=write_entity,
         write_entity_batch=write_entity,
     )

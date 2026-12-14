@@ -16,6 +16,22 @@ policy opens an incident at `WARNING` and notifies no one:
 - **TR Fast path: subscription lag**, when the stager's subscription's or
   an archive's oldest unacked message stays over ten minutes old for five
   minutes: a reader gone or slow.
+- **TR Fast path: record subscription lag, one hour**, when the stager's or
+  the records archive's oldest unacked message stays over an hour old for
+  five minutes (`ERROR`): about fifty minutes past the ten-minute alert if a
+  stalled subscription's oldest message ages steadily with continuous
+  telemetry, though a backlog can sit above ten minutes for hours before
+  reaching one hour (and a gap in the metric can delay either page), on the
+  two subscriptions that hold a settled request's published record until the
+  stager stages it or the archive writes it (and, once Stage A's marked
+  settles run, the full record the auditor writes generation records and key
+  usage from). See
+  [Record subscription lag at one hour](#record-subscription-lag-at-one-hour).
+- **TR Fast path: record subscription lag, seven days**, when the stager's or
+  the records archive's oldest unacked message stays over seven days old for
+  five minutes (`CRITICAL`): at most 24 days remain before the subscription
+  drops the message (a gap in the metric can delay the page). See
+  [Record subscription lag at seven days](#record-subscription-lag-at-seven-days).
 - **TR Fast path: auditor lag**, when the auditor's subscription's oldest
   unacked message stays over two minutes old for a minute: a member stuck
   on its leases' ordered records while the others go on, or every member
@@ -88,13 +104,13 @@ page names does not change.
 | `pending_work_overdue` | A pack's pending work was not done in time. | The pending worker logs a failed Spanner call by its class alone (`auditor: spanner write records failed: Unavailable`, see [The auditor's own lines](#the-auditors-own-lines)), not the error's text; a pack waiting on a record not yet staged logs nothing. The alerts above, on the same subject or lease, name the causes it knows. `status` shows the workspace's pending packs and staged records; a winner whose full record is not staged waits for it. |
 | `fleet_audit_fault` | The fleet audit found a workspace whose rows do not keep one of `fastpathctl audit`'s checks: the subject is the workspace, the message the check (`identity`, `winners`, `booked_usage` or `sums`) and its first three problems. See [The fleet audit](#the-fleet-audit). | Money may be wrong: turn the workspace off (`fastpath-turn-off.md`) and run `fastpathctl audit` on it for every problem. `identity` is a credit shard's reservation that its live leases and synchronous holds do not sum to, a lease its donors do not sum to, or debt marks that disagree; `winners` an authorization decided twice, or a lease's packs charging other than it booked; `booked_usage` a shard's usage below what its retained leases booked on it; `sums` sums past int64. Credit rows that are not shards 0 to n-1 fail the `identity` and `booked_usage` checks. The `identity` problem `a row is negative and the rows are not marked`, on a workspace `fastpathctl audit` shows never had a lease, is not the fast path's: it is a shard a synchronous settle overran before the debt rules (2026-10-07), which stays negative until money comes into the workspace or a later settle squares its rows (two such workspaces were enabled on 2026-11-21 when the join balance came down, and faulted at the next pass). The enabler now leaves such a workspace out and turns an enabled one off (`debt_rules` in its report's `excluded` and `would_disable`), so a new fault of this kind on a workspace that has had leases is a writer breaking the rules. To repair one, `scripts/settle_negative_shards.py` (a dry run first; `--apply` is a write to customer credit rows, the owner's to run) covers the negative shard from the workspace's other shards, lowest first, moving `total_credits` alone; then `fastpathctl release WS` takes the `disable`'s hold off and the enabler enables it at its next run. |
 | `fleet_audit_stale` | A workspace with a lease open or draining that the fleet audit has not audited for three hours: each pass its checks failed (read the owner's `auditor: fleet audit:` lines) or the pass ran out of its hour before reaching it (its summary's `leased_audited` below `leased_due`). The policy of the same name with "no summary" is the audit itself silent: no line at all, neither a pass's start, its progress every 30 minutes nor its summary, for 90 minutes. | Read the summaries and the failure lines on the node that owns the key. A Spanner failure class repeated points at Spanner from that node; passes that never reach every leased workspace mean the fleet outgrew five workspaces a second. Until it is audited, run `fastpathctl audit` on the workspace by hand. |
-| `edge_would_admit_python_refused` | The edge's decide shadow (`-edge-decide-shadow`) would have answered an authorize Python refused (a 4xx or its pause 503); the subject names the routing snapshot and edge policy digests, the message the class (`would_admit_python_refused.<status>.<type>`). Nothing was answered: the shadow only observes. Python's credit refusal (402 `insufficient_credits`) has two causes its body cannot tell apart: a workspace whose available credit no longer covers the request's hold (Go has no balance check of its own: the front door's reservation under a lease holds what Go answers, and with no lease room the owner is Busy and the request passes), or a workspace marked in debt, which Go's `workspace.in_debt` gate should have refused within the facts' 15 s age (decision 17). The shadow tells them apart itself: after such a refusal of a request it would have answered, it reads the workspace's credit rows (strong, low priority, begun after the refusal, within its own limiter of five reads a second) and compares them with the hold its decision takes. A refusal that finds no token of the limiter waits up to two seconds for one, holding none of the shadow's jobs or bytes, and the workspace's refusals that come before that read begins share it, so a burst of one workspace's refusals is settled by a handful of reads; workspaces take turns at the tokens (the 2026-12-06 22:36Z pages, `funding=limiter`, were a burst of one workspace out of credit, before a refusal waited). No row marked, and neither a row's available credit nor their sum at or above the hold: the balance ran out, and the class is `funding_unchecked.402.insufficient_credits`, counted and never paged (the 2026-11-15 05:21Z and 2026-11-16 00:42Z pages were both this, each a single request of a workspace nearly out of credit, before the read existed). Anything else stays `would_admit_python_refused.402.insufficient_credits` and pages, the message ending `funding=<why>`, with a `fastpath edge decide shadow funding: class=... funding=<why> hold=... rows=... sum=... most=...` line on the node (`most` is the largest row). `funding=marked`: a row carried the debt mark when the shadow read. The shadow then re-reads the rows as they stood when Go read the facts it decided on. Unmarked then is the lag of decision 17, `funding_lag.402.insufficient_credits`, counted and never paged. Otherwise it pages, the message ending `funding=marked lag=<why>`, the funding line adding `lag=` and, after a re-read, `lag_at=<its instant> reread_rows=... reread_sum=... reread_most=...`. `lag=reread_marked`: marked then too, so Go's gate missed it; `fastpathctl decide off` the workspace and find why. `facts_aged`: Go's facts were over 15 s old by the time it had decided (a request body that came slowly, refreshes that fail), or their read has no known time, or one after the decision (neither should happen), so it made no re-read. `limiter` or `unread`: no re-read, as for `race=` below, but a workspace's waiting marked refusals share theirs. Check those by hand. The quickest sign of no miss is the workspace's next request on the same node passed as `workspace.in_debt` (its per-minute `fastpath edge decide:` line): that settled the 2026-12-07 01:43Z page as the lag, a retry one second later. Otherwise find Python's `billing.insufficient_credits` line at the alert's second (Cloud Run logs, `trusted_router.routes.internal.gateway`) for its `workspace_id`, then read the workspace's credit rows by key as they were 15 s before the alert, a stale read, which works only within the one-day version retention (make it within 24 h of the alert, or Spanner refuses it with FAILED_PRECONDITION): `gcloud spanner databases execute-sql ... --read-timestamp=T --sql="SELECT shard, total_credits - total_usage - reserved AS available, COALESCE(in_debt, FALSE) FROM tr_credit_balance WHERE workspace_id='WS' ORDER BY shard"`. Unmarked then: the expected 15 s lag of decision 17. Marked then too: Go's gate missed it; `fastpathctl decide off` the workspace and find why. `funding=covered`: unmarked, and a row or the sum covered the hold when the shadow read, moments after Python refused. Python's internal 402 names a read of the credit rows its refusal stands on (`X-TR-Credit-Refusal-Read`, `docs/design/fast-admission-e2-decide.md` §11): `read=remembered`, the snapshot that refused a workspace the process remembers as exhausted; `headroom`, the snapshot that proved several rows exhausted; `heal`, the debt-mark snapshot after a one-row workspace's refused transaction, which is not the read that decided (the conditional UPDATE decided at its own instant and reads nothing) but a read after it, before the answer; each with its `read_at`; or `rebalance`, the rebalance's locked read, which has none and reads no debt mark. With it come the hold it was held to and the rows' count, sum and largest row. The later lease read of `fastpath_lease_headroom_503` is never the one named. The shadow settles the refusal by it: Python's read counting the rows the shadow's read found, held to the same hold, neither a row nor the sum reaching it, and, for a snapshot, the same rows re-read at exactly its `read_at` as many, unmarked and short too, is a hold released or credit added between the two reads, `funding_race.402.insufficient_credits`, counted and never paged (the 2026-11-18 07:42Z page was this: 32 rows, a hold of 82,074, the shadow's sum 87,331, while the workspace's other requests' settles swung its sum by tens of thousands of microdollars a second; `edge_funding_race` watches their rate). Anything else still pages, the message ending `funding=covered race=<why>`, the funding line adding `race=`, `python=<read> python_at=... python_hold=... python_rows=... python_sum=... python_most=...` and, after a re-read, `reread_rows=... reread_sum=... reread_most=...`. `race=none`: the 402 named no read, a Python deploy without the header, a refusal no read followed (one retried after a stale debt mark was healed), or a snapshot whose read timestamp the client did not keep. `malformed`: not in Python's form, a read of a name Python does not write, or a locked read with a `read_at`. `read_at_none`: a snapshot named without its `read_at`, which Python never writes. `rows`: Python's read, or the re-read at its `read_at`, counted other rows than the shadow's read found; Python's `headroom` and `rebalance` reads cover only shards 0 to n-1 of the count it holds, so a cached count behind the rows, or rows left past it, shows here: compare `python_rows` with `rows` and read the workspace's rows and its credit account's `shard_count`. `hold`: Python held its read to another hold than Go's decision; compare `python_hold` with Python's `reserved_microdollars`, a parity difference in the reservation. `python_covers`: Python's own read reached the hold and it refused all the same; for `heal`, a hold released between the transaction and its snapshot, otherwise Python's first refusal of a workspace with several rows (it goes by their signed sum, so one row can cover the hold beside one that owes) or a Python-side refusal to investigate there. `reread_covers` or `reread_marked`: the rows at Python's own `read_at` are not what its figures say, a Python-side defect to investigate. `limiter` or `unread`: no re-read. `unread`: it failed, was late or panicked. `limiter`: it had not begun within two seconds of the refusal, or the node was stopping. The re-read takes a token of the same limiter, and since each refusal's is at its own `read_at`, none is shared, so a burst of more than about ten covered refusals still reaches `race=limiter`, and pages; so does a covered refusal whose first read outlasts the two seconds. `race=limiter` at a node's restart or deploy is the stop: look at the workspace's other refusals. Read the rows at the alert's second with the same statement, and Python's line's `reserved_microdollars`, the request's own hold (not a balance; the line logs none). Not Go's gate. `funding=unread`, `limiter` or `no_reader`: the shadow made no read (`unread`: a failed or late one, or one that panicked; `limiter`: its read had not begun within two seconds of the refusal, since about ten others were ahead of it, or the node already held 4,096 unsettled refusals or 512 of the one workspace's, or the node was stopping; `no_reader`: a node started without the reader); triage by hand as for `marked`, at the alert's second and 15 s before it. A 402 of another type, and one whose body the shadow did not read (`.402.unread`), are never read against the rows and page as before. Python's per-key in-flight 429 (`rate_limited`, "Too many concurrent requests for this API key": one Python process's count of one key's authorizes at the policy's `gateway_authorize_max_in_flight_per_key`), read through, is never this alert (one whose body the shadow did not read is `would_admit_python_refused.429.unread`, and pages): to a request the decide path passed at its own in-flight limit it is `passed.inflight.key`, and to any other (passed at another step: after the gate, such as `owner.*`, `budget.spent`, a window or `insert.*`; before it, such as `decide.off`, or `workspace.not_enabled` when the node's copy of the switch turns the workspace off; or not decided) it is `inflight_unchecked.<pass>`, both counted and never paged, since Go answered nothing and holds a slot only while it decides a request, so the key's requests it passed were in Python's count and never in Go's (`docs/design/fast-admission-e2-decide.md` decision 14, §11). Many of them are one hot key against busy Python instances, decision 14's per-process count; Python's `billing.authorize_admission_limited` lines by Cloud Run instance show which. A spend-window 429 (`key_window_limit_exceeded`) of a key whose rows the shadow read and would admit is a race candidate when the 429 names a window whose limit Go holds, with that limit, and a `RateLimit-Remaining` below what Go's rows leave there. That alone proves nothing, so the shadow re-reads the rows after Python's answer. If Go's fresh remaining in that window is at or below Python's, a settle landed between the reads: `window_race.429.key_window_limit_exceeded`, counted and never paged here (`edge_window_race` watches its rate). If it is still above Python's, Go's read misses what Python sees: this alert. If no re-read settles it (the limiter, a failed or late re-read, rows that are not the key's shards, the window reset since), it is `window_race_unconfirmed.429.key_window_limit_exceeded`, and it pages here too, since it cannot be told from a defect. Each candidate is traced on its own line (`fastpath edge decide shadow window race: class=... key=<first 8 of the key hash> window=... go=<first remaining> reread=<re-read remaining, -1 for none> python=... gap=...`). The message carries the window counts (`windows=`, `race.confirmed`, `race.refuted`, `race.unconfirmed.<why>`). | Before I2 this blocks turning decide on. A window refusal that pages, with `race.refuted` or the same inputs as Go, more remaining, another limit or a window Go holds none for, is a parity bug in the window check (`docs/design/fast-admission-e2-key-windows.md` §4.4, §8.3); set `fastpath_pilot_key_windows` back to off if it is `enforce`. With `race.unconfirmed.<why>`, read the race line and the window counts: `limiter` or `unread` repeated means the shadow's reads are starved or failing, and `reset` is a window boundary between the reads, which explains itself. A refusal for a key or workspace changed within the facts' 15 s age is the expected revocation lag (decision 17); otherwise find which gate Go missed (`docs/design/fast-admission-e2-decide.md` §3, §11) and, if any workspace decides already, `fastpathctl decide off` it. |
+| `edge_would_admit_python_refused` | The edge's decide shadow (`-edge-decide-shadow`) would have answered an authorize Python refused (a 4xx or its pause 503); the subject names the routing snapshot and edge policy digests, the message the class (`would_admit_python_refused.<status>.<type>`). Nothing was answered: the shadow only observes. Python's credit refusal (402 `insufficient_credits`) has two causes its body cannot tell apart: a workspace whose available credit no longer covers the request's hold (Go has no balance check of its own: the front door's reservation under a lease holds what Go answers, and with no lease room the owner is Busy and the request passes), or a workspace marked in debt, which Go's `workspace.in_debt` gate should have refused within the facts' 15 s age (decision 17). The shadow tells them apart itself: after such a refusal of a request it would have answered, it reads the workspace's credit rows (strong, low priority, begun after the refusal, within its own limiter of five reads a second) and compares them with the hold its decision takes. A refusal that finds no token of the limiter waits up to two seconds for one, holding none of the shadow's jobs or bytes, and the workspace's refusals that come before that read begins share it, so a burst of one workspace's refusals is settled by a handful of reads; workspaces take turns at the tokens (the 2026-12-06 22:36Z pages, `funding=limiter`, were a burst of one workspace out of credit, before a refusal waited). No row marked, and neither a row's available credit nor their sum at or above the hold: the balance ran out, and the class is `funding_unchecked.402.insufficient_credits`, counted and never paged (the 2026-11-15 05:21Z and 2026-11-16 00:42Z pages were both this, each a single request of a workspace nearly out of credit, before the read existed). Anything else stays `would_admit_python_refused.402.insufficient_credits` and pages, the message ending `funding=<why>`, with a `fastpath edge decide shadow funding: class=... funding=<why> hold=... rows=... sum=... most=...` line on the node (`most` is the largest row). `funding=marked`: a row carried the debt mark when the shadow read. The shadow then re-reads the rows as they stood when Go read the facts it decided on. Unmarked then is the lag of decision 17, `funding_lag.402.insufficient_credits`, counted and never paged. Otherwise it pages, the message ending `funding=marked lag=<why>`, the funding line adding `lag=` and, after a re-read, `lag_at=<its instant> reread_rows=... reread_sum=... reread_most=...`. `lag=reread_marked`: marked then too, so Go's gate missed it; `fastpathctl decide off` the workspace and find why. `facts_aged`: Go's facts were over 15 s old by the time it had decided (a request body that came slowly, refreshes that fail), or their read has no known time, or one after the decision (neither should happen), so it made no re-read. `limiter` or `unread`: no re-read, as for `race=` below, but a workspace's waiting marked refusals share theirs. Check those by hand. The quickest sign of no miss is the workspace's next request on the same node passed as `workspace.in_debt` (its per-minute `fastpath edge decide:` line): that settled the 2026-12-07 01:43Z page as the lag, a retry one second later. Otherwise find Python's `billing.insufficient_credits` line at the alert's second (Cloud Run logs, `trusted_router.routes.internal.gateway`) for its `workspace_id`, then read the workspace's credit rows by key as they were 15 s before the alert, a stale read, which works only within the one-day version retention (make it within 24 h of the alert, or Spanner refuses it with FAILED_PRECONDITION): `gcloud spanner databases execute-sql ... --read-timestamp=T --sql="SELECT shard, total_credits - total_usage - reserved AS available, COALESCE(in_debt, FALSE) FROM tr_credit_balance WHERE workspace_id='WS' ORDER BY shard"`. Unmarked then: the expected 15 s lag of decision 17. Marked then too: Go's gate missed it; `fastpathctl decide off` the workspace and find why. `funding=covered`: unmarked, and a row or the sum covered the hold when the shadow read, moments after Python refused. Python's internal 402 names a read of the credit rows its refusal stands on (`X-TR-Credit-Refusal-Read`, `docs/design/fast-admission-e2-decide.md` §11): `read=remembered`, the snapshot that refused a workspace the process remembers as exhausted; `headroom`, the snapshot that proved several rows exhausted; `heal`, the debt-mark snapshot after a one-row workspace's refused transaction, which is not the read that decided (the conditional UPDATE decided at its own instant and reads nothing) but a read after it, before the answer; each with its `read_at`; or `rebalance`, the rebalance's locked read, which has none and reads no debt mark. With it come the hold it was held to and the rows' count, sum and largest row. The later lease read of `fastpath_lease_headroom_503` is never the one named. The shadow settles the refusal by it: Python's read counting the rows the shadow's read found, held to the same hold, neither a row nor the sum reaching it, and, for a snapshot, the same rows re-read at exactly its `read_at` as many, unmarked and short too, is a hold released or credit added between the two reads, `funding_race.402.insufficient_credits`, counted and never paged (the 2026-11-18 07:42Z page was this: 32 rows, a hold of 82,074, the shadow's sum 87,331, while the workspace's other requests' settles swung its sum by tens of thousands of microdollars a second; `edge_funding_race` watches their rate). Anything else still pages, the message ending `funding=covered race=<why>`, the funding line adding `race=`, `python=<read> python_at=... python_hold=... python_rows=... python_sum=... python_most=...` and, after a re-read, `reread_rows=... reread_sum=... reread_most=...`. `race=none`: the 402 named no read, a Python deploy without the header, a refusal no read followed (one retried after a stale debt mark was healed), or a snapshot whose read timestamp the client did not keep. `malformed`: not in Python's form, a read of a name Python does not write, or a locked read with a `read_at`. `read_at_none`: a snapshot named without its `read_at`, which Python never writes. `rows`: Python's read, or the re-read at its `read_at`, counted other rows than the shadow's read found; Python's `headroom` and `rebalance` reads cover only shards 0 to n-1 of the count it holds, so a cached count behind the rows, or rows left past it, shows here: compare `python_rows` with `rows` and read the workspace's rows and its credit account's `shard_count`. `hold`: Python held its read to another hold than Go's decision; compare `python_hold` with Python's `reserved_microdollars`, a parity difference in the reservation. `python_covers`: Python's own read reached the hold and it refused all the same; for `heal`, a hold released between the transaction and its snapshot, otherwise Python's first refusal of a workspace with several rows (it goes by their signed sum, so one row can cover the hold beside one that owes) or a Python-side refusal to investigate there. `reread_covers` or `reread_marked`: the rows at Python's own `read_at` are not what its figures say, a Python-side defect to investigate. `limiter` or `unread`: no re-read. `unread`: it failed, was late or panicked. `limiter`: it had not begun within two seconds of the refusal, or the node was stopping. The re-read takes a token of the same limiter, and since each refusal's is at its own `read_at`, none is shared, so a burst of more than about ten covered refusals still reaches `race=limiter`, and pages; so does a covered refusal whose first read outlasts the two seconds. `race=limiter` at a node's restart or deploy is the stop: look at the workspace's other refusals. Read the rows at the alert's second with the same statement, and Python's line's `reserved_microdollars`, the request's own hold (not a balance; the line logs none). Not Go's gate. `funding=unread`, `limiter` or `no_reader`: the shadow made no read (`unread`: a failed or late one, or one that panicked; `limiter`: its read had not begun within two seconds of the refusal, since about ten others were ahead of it, or the node already held 4,096 unsettled refusals or 512 of the one workspace's, or the node was stopping; `no_reader`: a node started without the reader); triage by hand as for `marked`, at the alert's second and 15 s before it. A 402 of another type, and one whose body the shadow did not read (`.402.unread`), are never read against the rows and page as before. Python's per-key in-flight 429 (`rate_limited`, "Too many concurrent requests for this API key" at the policy's `gateway_authorize_max_in_flight_per_key`, or "Too many concurrent reserves for this API key" while a reserve of the key runs around its workspace queue and Python narrows that limit to 2: one Python process's count of one key's authorizes), read through, is never this alert (one whose body the shadow did not read is never matched as this gate: it is `would_admit_python_refused.429.unread` and pages unless it is for an enforcing windowed key with no window verdict, which is `window_unchecked.429.unread`, or a window or cap pass supersedes it as `passed.<reason>`): for a comparison that would otherwise admit (after the pipeline, key window and key cap checks; a pipeline pass stays `passed.<reason>` or `stale.<reason>`, and a shadow key window pass `passed.key_window.*` or key cap pass `passed.key_cap.*`, with key cap also superseding key window, runs before `inFlightAgreed` and supersedes it even with the refusal read through), it is `passed.inflight.key` to a request the decide path passed at its own in-flight limit, and `inflight_unchecked.<pass>` (`inflight_unchecked.not_decided` with no decide path) to any other (passed at another step: after the gate, such as `owner.*`, `budget.spent`, a window or `insert.*`; before it, such as `decide.off`, or `workspace.not_enabled` when the node's copy of the switch turns the workspace off; or not decided), both counted and never paged, since Go answered nothing and holds a slot only while it decides a request, so the key's requests it passed were in Python's count and never in Go's (`docs/design/fast-admission-e2-decide.md` decision 14, §11; the 2026-12-13 00:55 UTC pages, 140 lines in three minutes, were the narrowed gate during one key's burst, before the shadow knew its message). Many of them are one hot key against busy Python instances, decision 14's per-process count; Python's `billing.authorize_admission_limited` and `billing.authorize_reserve_backpressure` lines by Cloud Run instance show which. A spend-window 429 (`key_window_limit_exceeded`) of a key whose rows the shadow read and would admit is a race candidate when the 429 names a window whose limit Go holds, with that limit, and a `RateLimit-Remaining` below what Go's rows leave there. That alone proves nothing, so the shadow re-reads the key's rows at Python's own read timestamp (`X-TR-Key-Window-Read-Timestamp`) after Python's answer. Only if Go's re-read at that timestamp leaves exactly Python's remaining is the race confirmed (a settle landed between Go's first read and Python's): `window_race.429.key_window_limit_exceeded`, counted and never paged here (`edge_window_race` watches its rate). Any other remaining, whether above or below Python's, refutes it (Go's reading or arithmetic differs from Python's on the same rows): this alert (`race.refuted`). If no re-read settles it (a missing or malformed read timestamp, the limiter, a failed or late re-read, rows that do not give the window, or a window reset at or before Python's read or now), it is `window_race_unconfirmed.429.key_window_limit_exceeded`, and it pages here too, since it cannot be told from a defect. Each candidate is traced on its own line (`fastpath edge decide shadow window race: class=... key=<first 8 of the key hash> window=... go=<first remaining> reread=<re-read remaining, -1 for none> python=... gap=...`). The message carries the window counts (`windows=`, `race.confirmed`, `race.refuted`, `race.unconfirmed.<why>`). | Before I2 this blocks turning decide on. A window refusal that pages, with `race.refuted` or the same inputs as Go, more remaining, another limit or a window Go holds none for, is a parity bug in the window check (`docs/design/fast-admission-e2-key-windows.md` §4.4, §8.3); set `fastpath_pilot_key_windows` back to off if it is `enforce`. With `race.unconfirmed.<why>`, read the race line and the window counts: `limiter` or `unread` repeated means the shadow's reads are starved or failing, and `reset` is a window boundary between the reads, which explains itself. A refusal for a key or workspace changed within the facts' 15 s age is the expected revocation lag (decision 17); otherwise find which gate Go missed (`docs/design/fast-admission-e2-decide.md` §3, §11) and, if any workspace decides already, `fastpathctl decide off` it. |
 | `edge_decide_unavailable` | In the last period (a minute) the edge's decide path (`-edge-decide`) answered an authorize with decision 1's 503: its insert's outcome not known, its hold kept. The message counts them by the insert's gRPC code. | Read the codes as the transaction's errors, not causes (`fastpath/internal/store/gatewayauth.go`, `ClassifyInsert`): an unavailable answer is one whose read-back did not find our row, and the commit may or may not have applied; the enclave's retry finds the row through Python's replay if it did. `failed_precondition` can follow a re-sent commit Spanner no longer remembers, one that applied included, and does not establish clock skew: the reservation's `created_at` is the commit's timestamp, so a node clock ahead does not by itself fail the insert (`docs/design/fast-admission-e2-decide.md` §8.4). `deadline_exceeded` can be the local 1.5 s deadline or a deadline error the transaction returned; failures the client retries can exhaust the local deadline. Several nodes at once point at what they share, Spanner among it, without proving it. For sustained answers (`edge_decide_unavailable_sustained`), `fastpathctl decide off` the deciding workspaces, then find the cause. Its policy opens an incident, at `WARNING`, and notifies no one (`fastpath_alert_kinds_unnotified` in `infra/fastpath_alerts.tf`): each such answer is Python's retryable 503 with the hold kept, as Python answers its own, and the sustained kind notifies. One period alone needs no response. Seen so far: Spanner calls stalling for one to fifteen seconds, the switch reads of the same seconds timing out (`service: reading the fast path's switch: ... DeadlineExceeded`). On one node with the other node and Spanner's own latency (`spanner.googleapis.com/api/request_latencies`) normal (2026-11-21, 2026-11-30: the insert's read-back right after it found no row in tens of milliseconds), or on both nodes at once, a stall they share (2026-11-26, where the node with less traffic that minute answered none unavailable). Each was one period, the next clean, and the enclave's retry was answered. |
 | `edge_decide_unavailable_sustained` | Unavailable answers in three periods with no 200 between them (a period that answered nothing neither adds to the run nor ends it, so a fault under sparse traffic is seen): a cause that persists, not one lost commit. | `fastpathctl decide off` the workspaces deciding (or `decide-off-all`, `fastpath-turn-off.md`) at once, then find the cause by code as for `edge_decide_unavailable`. Their requests pass to Python while it lasts. |
 | `edge_decide_pass_slow` | A request the decide path passed spent over 1 s at the edge before it was forwarded (`at_edge`), or Python's answer to it, or the edge's failure to reach Python, came over 25 s after it arrived (`in_all`); decision 12's budgets. A pass slow at the edge only by its body's read (that read its longest phase, and what followed it no more than 1 s) raises it only beside another `at_edge.body` pass on the same node within ten minutes (`SlowBodyPeriods`: the period and the nine before); one alone is counted in the decide line and pages nothing. Lone ones ten minutes or more apart never page, however often they recur (up to six an hour on a node); they show only in the decide lines and `fastpathwatch edge`. | `at_edge` is the total; each such pass is counted again under the phase of its time at the edge it spent the most time in (the longest phase, not the one in which it crossed 1 s; `slowPhase` in `fastpath/internal/edge/decide_path.go`), so the phase counts add up to `at_edge`. `at_edge.body`: reading the request's body from the balancer, which waits on the caller and the path from it; a slow caller, a path that stalls, or a congested node, and on one node only, that node. It pages only when another `at_edge.body` came within ten minutes on the node. To place one, find the call in the balancer's request log (`resource.type="http_load_balancer"`, backend service `tr-fastpath-edge-backend`): `latency`, `remoteIp` and its region, and `serverIp`, the node. The log keeps every call of 1 s or more and every failure, and 10% of the faster successes (`infra/logging_sampling.tf`, `sample-edge-lb-request-successes`), so the slow call is always there and the node's other calls of the same seconds are that sample. That `latency` includes the edge's own time, so it places nothing by itself. The stall was outside the edge either when the node's CPU was low that minute and the log shows the node answering its other calls of the same seconds at their usual latency, or when the same caller stalled through the other node too; when neither can be shown, take it for the node's. A lone one pages nothing and needs no response; at a rollout gate it is placed this way, or counts against the gate. 2026-11-05, outside the edge: a 4.2 s authorize from a europe-west4 enclave, while the node (CPU about 2%) answered a us-central1 caller in 0.18 s two seconds into it, and another europe-west4 enclave's call through the node that started with it took 0.59 s. `at_edge.boot`: the boot check's read of the boot, from Spanner (request tag `fastpath-read-boot`, `store/boot.go`) on a cache miss, bounded by `BootWait` (`-edge-boot-wait`, 2 s) and kept `BootTTL` (10 min; a boot not found a tenth of that), so each boot is read again every ten minutes on each node. One isolated `at_edge.boot` is a single slow Spanner read and needs no action. Repeated ones, on several nodes or in several minutes, point at Spanner's read latency: read the latency of request tag `fastpath-read-boot` (Spanner's query statistics and the `SPANNER_SYS` tables by request tag), and look for a Spanner incident; a read that runs out its 2 s also makes the verdict `unread`, so `boot.unread` in the decide line's `passed` sits beside the `at_edge.boot` count. `at_edge.decide`: the decide pipeline, which reads only what the node holds in memory; one is CPU starvation or a GC pause, and several mean the node is overloaded (read its CPU). `at_edge.admit`: the admission after the decision, where the owner's admit or the insert ran to its budget (or an enforcing windowed key's window read, or a capped key's cap read); the decide line's `passed` counts of the same minute (`budget.spent`, `insert.failed`, `owner.*`, `key_window.unread`, `key_cap.unread`) say which. A pass with none of those reasons beside it is slow in its body, its boot or the pipeline, which the phase names. Lines from before the phase counts carry `at_edge` alone. `in_all`: the enclave had already given up the attempt; with `at_edge` beside it, `fastpathctl decide off` until the edge's time is found; alone, Python was slow. The shadow alone gives no baseline for this kind: only the decide path (`-edge-decide`) counts passes, so it first fires at I2. |
 | `edge_decide_window_unread` | In the last period more than 1% of the decide path's window reads (at least three) failed or ran past their 300 ms budget, so those enforcing windowed keys passed to Python (`key_window.unread`; `docs/design/fast-admission-e2-key-windows.md` §4.2). The message carries the period's window counts. | Nothing was admitted unchecked: each such request was Python's to answer, so money is not at risk, only coverage. Read the decide line's `windows` latency buckets of the same minutes, and Spanner's read latency for `tr_key_limit` (request tag `fastpath-read-key-windows`). Several nodes at once point at Spanner. If it persists, publish the edge policy without `fastpath_pilot_key_windows` (the setting back to `off`, seen within the policy's 60 s): every windowed key then passes `key.key_window` before any read. |
-| `edge_window_race` | The decide shadow's confirmed window races (`window_race.*`, each confirmed by a re-read at Python's own read timestamp that left exactly Python's remaining) ran past what a read race explains: over the last hour, more than 0.05% of its window reads (and at least 3 races), or one key more than 3 times (the message names the key by the first 8 characters of its hash). Not the critical page: each race was confirmed. | A hot key whose settles land between the edge's read and Python's, or settles slower than usual. Read the race lines (`fastpath edge decide shadow window race:`) for the keys and gaps, and `fastpathwatch edge`'s `window_race_ratio`. Above the gate's 0.05% over its span, `enforce` waits, or goes back to off, until it is explained (`fastpath-edge-decide.md` §6). |
-| `edge_funding_race` | The decide shadow's confirmed funding races (`funding_race.*`: Python's credit refusal of rows the shadow's read found covering the hold, while the read Python's 402 names did not) ran past what a race explains: over the last hour, more than 5% of the credit refusals whose rows the shadow read, and at least 5 races. Not the critical page: each race was confirmed. | A workspace near the end of its credit whose many concurrent requests settle between Python's read and the shadow's explains a few; past 5% it is the backstop for a defect that passes the race test every time, such as Go's credit read seeing credit Python's does not. Read the funding lines (`fastpath edge decide shadow funding: class=funding_race...`): `python_sum` far below `sum` again and again, or `reread_sum` equal to `python_sum` while `sum` stays high, is that defect. Read the rows by key at a line's `python_at` and at its second (`gcloud spanner databases execute-sql ... --read-timestamp=T`, as for `funding=marked` above, and within 24 h of the line, since the version retention is one day) and compare them with the line's figures. |
+| `edge_window_race` | The decide shadow's confirmed window races (`window_race.*`, each confirmed by a re-read at Python's own read timestamp that left exactly Python's remaining) ran past what a read race explains: over the last hour, more than 0.05% of its window reads (and at least 3 races), or one key more than 3 times (the message names the key by the first 8 characters of its hash). The alert is raised at a period's close only when the hour's figures change (the hour's condition or its rate condition newly holds, or the period just closed added a race that counts toward the rate or toward a key's repeats), not each minute, and each message names how many of the hour's periods the races came in. Not the critical page: each race was confirmed. | A hot key whose settles land between the edge's read and Python's, or settles slower than usual. Read the message's count of periods as a clue, not proof: two periods can be fifty minutes apart, so check the race lines' timestamps rather than treating a low count as a brief burst, whereas races across many periods point at a persistent cause or defect. Read the race lines (`fastpath edge decide shadow window race:`) for the keys and gaps, and `fastpathwatch edge`'s `window_race_ratio`. Above the gate's 0.05% over its span, `enforce` waits, or goes back to off, until it is explained (`fastpath-edge-decide.md` §6). |
+| `edge_funding_race` | The decide shadow's confirmed funding races (`funding_race.*`: Python's credit refusal of rows the shadow's read found covering the hold, while the read Python's 402 names did not) ran past what a race explains: over the last hour, more than 5% of the credit refusals whose rows the shadow read, and at least 5 races. The alert is raised at a period's close only when the hour's figures change (the condition newly holds, or the period just closed added a race), not each minute, and the message names how many of the hour's periods the races came in. Not the critical page: each race was confirmed. | A workspace near the end of its credit whose many concurrent requests settle between Python's read and the shadow's explains a few; past 5% it is the backstop for a defect that passes the race test every time, such as Go's credit read seeing credit Python's does not. Read the message's count of periods as a clue, not proof: two periods can be fifty minutes apart, so check the funding lines' timestamps rather than treating a low count as a single burst (on 2026-12-13, five races in one minute as one workspace's credit ran out under about a thousand requests in one minute raised the alert every minute for an hour before it was changed to fire only on change), whereas races across many periods point at a defect. Read the funding lines (`fastpath edge decide shadow funding: class=funding_race...`): `python_sum` far below `sum` again and again, or `reread_sum` equal to `python_sum` while `sum` stays high, is that defect. Read the rows by key at a line's `python_at` and at its second (`gcloud spanner databases execute-sql ... --read-timestamp=T`, as for `funding=marked` above, and within 24 h of the line, since the version retention is one day) and compare them with the line's figures. |
 | `other` | An alert whose message is none of the auditor's or the edge's. | Read the entry's message. |
 
 ## The fleet audit
@@ -264,11 +280,16 @@ gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" 
 
 The incident's resource names the subscription:
 
-- `stager`: full records are not being staged, so pending work waits.
+- `stager`: full records are not being staged, which can delay pending work
+  for packs with a `settle` or `reap` winner waiting on a staged body
+  (refund- or release-only packs, outcome messages and retired leases do not
+  depend on `stager`). Its subscription keeps unacknowledged messages 31 days.
 - `settle-log-archive`, `records-archive`: the archives are not being
-  written. Nothing is lost while a message is in its subscription, which
-  keeps it seven days. A lease stopped at a gap needs the archive, so fix
-  this first.
+  written. Nothing is lost while a message is in its subscription:
+  `settle-log-archive` (and `auditor`, on the settle log) keeps
+  unacknowledged messages seven days, while `records-archive` (and `stager`,
+  on the record topic) keeps them 31 days. A lease stopped at a gap needs
+  the settle log's archive, so fix `settle-log-archive` first.
 
   These are Cloud Storage subscriptions: Pub/Sub's own writer, not ours,
   writes a file every `max_duration` (60 s) and acknowledges the messages
@@ -290,6 +311,208 @@ The incident's resource names the subscription:
   `ACTIVE`, whether or not new files are landing, check the Pub/Sub Cloud
   Storage troubleshooting steps (the bucket's write errors and the
   project's Pub/Sub and Cloud Storage quotas) before anything else.
+
+### Record subscription lag at one hour
+
+**TR Fast path: record subscription lag, one hour** (`ERROR`) watches only
+`stager` and `records-archive` (`docs/design/fast-admission-terminals.md`
+section 4.3). On a stalled subscription whose oldest message ages steadily
+with continuous telemetry, the ten-minute alert (**TR Fast path:
+subscription lag**) fires about fifty minutes before this one, though a
+backlog can sit above ten minutes for hours before reaching one hour; either
+way, a backlog past an hour is usually not a brief burst. Both policies leave
+`evaluation_missing_data` unset (Cloud Monitoring's default): a gap in the
+metric can delay either page, a violation already underway can complete its
+five-minute duration during a gap (so a single violating sample followed by
+missing data can still trip the page), and an open incident stays open
+through a gap until a nonviolating sample arrives or `auto_close` expires
+(24 hours here). Check the subscription's current age before assuming how
+long the backlog has lasted.
+
+Both subscriptions read the `records` topic. What depends on them differs
+today from Stage A (`docs/design/fast-admission-terminals.md` section 4.3):
+
+- **Today:** the router itself writes the finalized authorization, generation
+  record, activity row, benchmark sample and key usage in
+  `typed_finalize_leased_result` (`src/trusted_router/storage_gcp.py`), and
+  the settle record published to `records` (`full_record` in
+  `src/trusted_router/services/fastpath_settle.py`) carries only `boot`,
+  `kind`, `authorization_id`, `workspace_id`, `generation_id`, `model`,
+  `charge` and `estimate`, not the full generation or key-usage payload.
+  What depends on each subscription differs by message kind:
+  - `stager` (`fastpath/internal/auditor/staging.go`) acknowledges `outcome`
+    messages without staging them, and acknowledges full records (`record`)
+    for retired or missing leases without staging them; it stages `record`
+    messages for unretired leases into `tr_lease_staged`.
+  - Pending work (`fastpath/internal/auditor/pending.go`) requires a matching
+    staged body (by authorization and digest) only for `settle` and `reap`
+    winners; `refund` and `release` winners need no staged body (a pack with
+    only refunds and releases writes its `disposition` rows and finishes
+    without `stager`). For `settle` and `reap` winners, pending work
+    publishes each winner's `outcome` message to `records`, writes the staged
+    body into `tr_lease_record` as the current `generation` and `activity`
+    stand-in rows (`fastpath/internal/store/records.go`), marks the pack done
+    and drops the staged rows.
+  - `records-archive` copies every message on the `records` topic (both
+    `record` and `outcome`) to Avro files in Cloud Storage; lag on
+    `records-archive` alone delays those archive files without stalling
+    `stager`, pending packs or lease retirement.
+  So today, `stager` lag holds up only pending packs (`pending_work_overdue`)
+  that contain a `settle` or `reap` winner waiting on an unretired lease's
+  full record (blocking their `tr_lease_record` stand-in writes, outcome
+  publishes and lease retirement), while production generation records and
+  key usage are still written by the router.
+- **Once Stage A's marked settles run (step 8, not built yet):** the router
+  stops writing those production rows inline for marked settles and publishes
+  the full record carrying the finalized authorization, generation, activity,
+  benchmark and key usage to `records`. `stager` stages that full record into
+  `tr_lease_staged`, and the auditor writes those rows (including the
+  generation record and key usage) from it, with `records-archive` as the
+  fallback copy.
+
+The `records` topic, `stager` and `records-archive` each keep unacknowledged
+messages for 31 days (`infra/fastpath.tf`), so an observed message younger
+than 31 days is still in the subscription, but the current
+`oldest_unacked_message_age` cannot show that no older message already
+expired past 31 days and left younger messages behind. Nothing in the
+codebase records Pub/Sub retention drops or verifies `records-archive`
+completeness (and Stage A's daily check comparing the lease's books with the
+rows in `docs/design/fast-admission-terminals.md` section 9 is not built
+yet). For `stager`, the codebase's only built-in signals when a needed full
+record is missing are `pending_work_overdue` alerts
+(`fastpath/internal/auditor/pending.go`) and unfinished pending packs
+(`tr_lease_winners` with `work_done_at IS NULL` via index
+`tr_lease_winners_by_work`, or per workspace in `fastpathctl status`); they do
+not detect dropped `outcome` messages, retired-lease or non-winning full
+records, or anything dropped from `records-archive`. An overdue alert or
+unfinished pack does not by itself show a missing staged body, because outcome
+publication, record writes and completion marking can also fail (see
+`pending_work_overdue` in [The kinds](#the-kinds) above, and check
+`fastpathctl status` and the auditor's logs). Outside the
+codebase, check historical `oldest_unacked_message_age` beside
+`ack_message_count` in Cloud Monitoring (and archived file continuity in the
+bucket for `records-archive`), noting that telemetry gaps can hide past
+peaks.
+
+Check the subscription the incident names first:
+
+- `stager`: check whether any fast path node's stager is running and
+  acknowledging. On each node (`tr-fastpath-17`, `tr-fastpath-18`), check
+  that `fastpath` is active (`systemctl status fastpath`) and read the
+  auditor's lines (`sudo journalctl -u fastpath --since '-2h' --no-pager | grep -E 'auditor:|stager|stopped after'`,
+  see [The auditor's own lines](#the-auditors-own-lines)). Failed staging
+  reads or writes log `auditor: spanner find lease of lease ID failed: CLASS`
+  or `auditor: spanner stage records failed: CLASS` and nack the message; a
+  stalled Spanner call trips the commit watchdog and restarts the unit.
+  Check `pubsub.googleapis.com/subscription/ack_message_count` and
+  `oldest_unacked_message_age` for `stager` in Cloud Monitoring to tell
+  whether no node is acknowledging or the stager is draining slowly; take a
+  goroutine dump before restarting a hung node (look for
+  `auditor.(*Stager).Handle` in
+  [A goroutine dump of a hung node](#a-goroutine-dump-of-a-hung-node)).
+- `records-archive`: run the Cloud Storage subscription checks in
+  [Subscription lag](#subscription-lag) above with `records` in place of
+  `settle-log`: check that `cloudStorageConfig.state` is `ACTIVE`
+  (`gcloud pubsub subscriptions describe records-archive --project=quill-cloud-proxy --format='value(cloudStorageConfig.state)'`),
+  that new Avro files are landing under
+  `gs://tr-fastpath-archive-records-quill-cloud-proxy/records/`, and if the
+  state is `ACTIVE` while the age keeps climbing, check the bucket's write
+  errors and the project's Pub/Sub and Cloud Storage quotas.
+
+### Record subscription lag at seven days
+
+**TR Fast path: record subscription lag, seven days** (`CRITICAL`) is the
+louder page on `stager` and `records-archive`: an unacknowledged message
+has waited more than seven days, so at most 24 days remain before Pub/Sub
+drops it at 31 days (`docs/design/fast-admission-terminals.md` section
+4.3). Because `evaluation_missing_data` is unset (Cloud Monitoring's
+default), a gap in the metric can delay the page so fewer than 24 days
+remain when it fires, a violation already underway can complete its
+five-minute duration during a gap (so a single violating sample followed by
+missing data can still trip the page), and an open incident stays open
+through a gap until a nonviolating sample arrives or `auto_close` expires
+(seven days here). Check the current `oldest_unacked_message_age` of the
+subscription the incident names to see how much of the 31-day window actually
+remains. The settle log's subscriptions (`auditor` and
+`settle-log-archive`) are not in this policy or the one-hour policy; they
+stay on seven-day retention and are covered by **TR Fast path: auditor
+lag**, **TR Fast path: auditor acknowledges nothing** and **TR Fast path:
+subscription lag**.
+
+Wake the on-call operator (this policy notifies the
+`TrustedRouter Spanner on-call` channel at `CRITICAL`) and escalate to the
+fast path and billing infrastructure owner right away rather than waiting
+for business hours. If `records-archive` is stuck with state `ACTIVE` and
+quotas clear, open a support case for Pub/Sub's Cloud Storage writer as
+well.
+
+What is at stake at 31 days depends on the subscription and message kind (the
+current `oldest_unacked_message_age` bounds remaining retention only for the
+oldest message still in the subscription and cannot show that no older message
+already expired; the codebase has no retention-drop or archive-completeness
+check, and for `stager`, `pending_work_overdue` and unfinished pending packs
+surface overdue packs generally rather than proving a missing staged body on
+their own; see the one-hour section above and `pending_work_overdue` in
+[The kinds](#the-kinds) for those checks and Cloud Monitoring queries):
+
+- **`stager` drops a message at 31 days:**
+  - `outcome` messages and full records (`record`) for retired or missing
+    leases, or copies no winner names: no effect on pending packs or lease
+    retirement, because `stager` acknowledges `outcome` messages without
+    staging them and retired leases need no staging
+    (`fastpath/internal/auditor/staging.go`).
+  - `refund` and `release` winners: unaffected on their own because they need
+    no staged body (`fastpath/internal/auditor/pending.go`), though a pack
+    sharing a commit with a `settle` or `reap` winner whose staged body is
+    missing still waits as a whole.
+  - Full records (`record`) matching an active `settle` or `reap` winner
+    (`fastpath/internal/auditor/pending.go`): retries can publish identical
+    records (`fastpath/internal/frontdoor/frontdoor.go`), and staging and
+    pending work match by authorization and digest, so losing one message
+    strands a pack only when no other matching copy survives (already staged
+    or delivered on another message).
+    - **Today:** the router writes production generation records and key
+      usage itself in `typed_finalize_leased_result`
+      (`src/trusted_router/storage_gcp.py`), and `full_record`
+      (`src/trusted_router/services/fastpath_settle.py`) does not carry the
+      full generation or key-usage payload. Losing that winning full record
+      from `stager` with no surviving matching copy does not lose production
+      generation records or key usage, but leaves that winner's pending pack
+      stuck (no outcome records published for the pack, no `tr_lease_record`
+      `generation` and `activity` stand-in rows written by
+      `fastpath/internal/store/records.go`, and its lease unable to retire).
+    - **Once Stage A's marked settles run (step 8, not built yet):** the
+      router stops writing production rows inline for marked settles, and the
+      auditor writes each confirmed marked settle's finalized authorization,
+      generation record, activity row, benchmark sample and key usage from
+      the staged full record. Losing that winning full record from `stager`
+      with no surviving matching copy forces recovery from `records-archive`;
+      those production rows are lost only if `records-archive` also retains no
+      matching copy before its 31-day retention expires. The charge itself is
+      not lost: it stays in the lease's books, and the daily check comparing
+      the lease's books with the rows
+      (`docs/design/fast-admission-terminals.md` section 9, not built yet)
+      finds a charge with no record.
+- **`records-archive` drops a message at 31 days:** loses that archived Avro
+  copy of the `records` topic message (`record` or `outcome`) in Cloud
+  Storage. Alone, this does not stall `stager`, stick pending packs or block
+  lease retirement, and loses no production rows for messages `stager` staged
+  in time. For a winning `settle` or `reap` full record, if no other matching
+  archived copy survives, it removes the archive fallback needed if `stager`
+  also has no surviving matching copy (today, to finish that stuck pack; in
+  Stage A, to recover a confirmed marked settle's production generation record
+  and key usage). For an `outcome` message, it loses the archived outcome copy.
+
+If `stager` drops a message after 31 days, the archive bucket's Avro files
+(`gs://tr-fastpath-archive-records-quill-cloud-proxy/records/`, named by
+the minute written; the bucket has no lifecycle expiration rule, and
+`prevent_destroy = true` protects the bucket itself from Terraform
+destruction) are the way back, provided `records-archive` wrote the record
+before its own 31-day retention expired. The automated repair worker and
+its archive search described in `docs/design/fast-admission-terminals.md`
+section 4.3 (and the nodes' read access to the record archive bucket) are
+part of step 8 and are not built yet: until step 8 ships, any recovery from
+the archive bucket is an operator task reading those files directly.
 
 ## Auditor lag, and the auditor acknowledging nothing
 
@@ -462,8 +685,9 @@ closes on its own half an hour later. Every kind's policy is the same but
 for its kind (`fastpath_alert_kinds` in the Terraform).
 
 The lag policies fire once a subscription's oldest message has stayed
-past their threshold (ten minutes for the stager and the archives, two for
-the auditor), which production does not stage on purpose. Their filters
+past their threshold (ten minutes for the stager and the archives, one hour
+and seven days for the stager and the records archive, two minutes for the
+auditor), which production does not stage on purpose. Their filters
 read the same metric, and are checked instead against the series it
 has, one per subscription, from an operator's machine:
 
@@ -478,6 +702,13 @@ curl -sS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" \
 
 Four lines, one per subscription, show the filter selects them all (seen
 2026-10-16, each at zero).
+
+Verifying the deployed 31-day retentions (`records`, `stager`,
+`records-archive`) and the deployed one-hour and seven-day alert policies in
+GCP (`docs/design/fast-admission-terminals.md` section 8.1, "The calendar")
+remains outstanding until Terraform is applied;
+`tests/test_fastpath_alerts.py` checks only the Terraform configuration in
+the repository.
 
 The auditor's no-acks policy is a PromQL query (`fastpath_auditor_no_acks`
 in the Terraform). Once applied, its two halves are checked the same way:

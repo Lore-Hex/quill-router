@@ -22,10 +22,14 @@
       "supported_sampling_parameters": [
         "max_tokens"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 290000,
       "output_token_price_per_m": 990000,
-      "cached_input_token_price_per_m": 29000
+      "cached_input_token_price_per_m": 29000,
+      "unserved_prior_routable": true,
+      "routable_reason": "provider-route-unserved",
+      "unserved_held_at": "2026-12-13T09:30:09Z",
+      "unserved_hold_count": 1
     },
     {
       "display_name": "HY4 Abliterated",

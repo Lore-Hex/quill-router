@@ -9,9 +9,10 @@ credential path, privacy tier, and integer microdollar price for every route.
 from __future__ import annotations
 
 import json
-import math
+import re
+from collections import Counter
 from collections.abc import Mapping
-from datetime import datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -28,11 +29,13 @@ from trusted_router.catalog import (
     EU_MODEL_ID,
     FAST_MODEL_ID,
     FRONTIER_MODEL_ID,
+    LIBERTY_4_1_MODEL_ID,
     META_MODEL_IDS,
     MODELS,
     ORCHESTRATION_PRIMITIVE_MODEL_IDS,
     PRIVACY_TIER_LABELS,
     PROFESSIONAL_MODEL_ID,
+    PROMETHEUS_4_0_MODEL_ID,
     PROVIDERS,
     ROUTING_MODEL_ALIAS_TARGETS,
     ROUTING_MODEL_MIN_PRIVACY_TIERS,
@@ -41,6 +44,7 @@ from trusted_router.catalog import (
     TRUSTED_MODEL_ID,
     VERIFIED_MODEL_ID,
     ZDR_MODEL_ID,
+    ZEUS_3_0_MODEL_ID,
     Model,
     ModelEndpoint,
     endpoint_confidential_compute,
@@ -50,13 +54,18 @@ from trusted_router.catalog import (
     endpoint_stores_content,
     endpoint_zero_data_retention,
     endpoints_for_model,
+    meta_candidate_models,
     model_open_weights,
     model_to_openrouter_shape,
     offers_chat,
 )
-from trusted_router.decision_model_page import JEV_MODEL_ID, decision_model_hosts
+from trusted_router.decision_model_page import (
+    decision_model_hosts,
+    decision_sample_cost,
+    dedicated_decision_models,
+)
 from trusted_router.homepage import public_catalog_claim
-from trusted_router.measured import measured_snapshot
+from trusted_router.measured import TASK_OUTPUT_TOKENS, measured_snapshot, route_timing
 from trusted_router.seo_meta import provider_link_rel
 from trusted_router.storage_models import utcnow
 
@@ -111,11 +120,12 @@ _ROUTE_DESCRIPTIONS = {
         "Preferred name for the same verified compute, provider-E2EE and explicit-ZDR route pool."
     ),
     CONFIDENTIAL_MODEL_ID: (
-        "Readable alias for the same verified compute, provider-E2EE and explicit-ZDR route pool."
+        "Verified Confidential requires attested provider compute, end-to-end encryption "
+        "and an explicit zero data retention commitment."
     ),
     TRUSTED_MODEL_ID: (
-        "Verified inference only from operators selected by TrustedRouter "
-        "for operator physical security and reliability history. Every fallback stays in this tier."
+        "Trusted limits Verified Confidential routes to operators reviewed for physical "
+        "security and reliability. Every fallback stays in this tier."
     ),
     SYNTH_MODEL_ID: (
         "Runs a model panel, judge, and synthesizer. Every inner inference call is billable."
@@ -127,7 +137,6 @@ _ROUTE_DESCRIPTIONS = {
 
 # These are ordinal routing tiers, not independent benchmark scores.
 _PICKER_TIERS = (EFFICIENT_MODEL_ID, PROFESSIONAL_MODEL_ID, ADVANCED_MODEL_ID, FRONTIER_MODEL_ID)
-_TASK_OUTPUT_TOKENS = 1_000
 
 # Index membership comes from NYTE's export_grade_members.py. Use exact IDs,
 # not prefix matches. The picker can also classify workers outside the traded
@@ -142,6 +151,57 @@ _PICKER_SUPPLEMENT = {
     "inception/mercury-3": 1,
 }
 
+# Only the intelligence axis is shared. These IDs are NOT interchangeable
+# endpoints. In particular, an uncensored variant still needs its own timings.
+_PICKER_GRADE_VARIANTS = {
+    "deepseek/deepseek-v4.1-flash-1017": (
+        "deepseek/deepseek-v4.1-flash",
+        "deepseek/deepseek-v4.1-flash-fast",
+        "deepseek/deepseek-v4.1-flash-1017-fast",
+        "deepseek/deepseek-v4.1-flash-p",
+        "deepseek/deepseek-v4.1-flash-dst",
+        "deepseek/deepseek-v4-1-flash",
+        "deepseek/deepseek-v4-1-flash-1017",
+        "deepseek/deepseek-v4-1-flash-1017-ultrafast",
+        "deepseek/deepseek-v4-1-flash-uncensored",
+        "deepseek/deepseek-v4-1-flash-1017-uncensored",
+        "deepseek/deepseek-v4p1-flash",
+        "deepseek/deepseek-v4p1-flash-spot",
+        "deepseek/deepseek-v4p1-flash-us-spot",
+        "deepseek/deepseek-v4p1-flash-1017",
+        "deepseek/deepseek-v4p1-flash-1017-spot",
+        "deepseek/deepseek-v4p1-flash-1017-us-spot",
+        "deepseek/deepseek-v4p1-flash-1017-flex",
+        "deepseek/deepseek-v4p1-flash-1017-flex-spot",
+        "coralbricks/deepseek-v4.1-flash",
+        "coralbricks/deepseek-v4.1-flash-value",
+        "coralbricks/deepseek-v4.1-flash-abliterated",
+        "coralbricks/deepseek-v4.1-flash-abliterated-value",
+        "dealignai/deepseek-v4.1-flash-1017-uncensored",
+        "dealignai/deepseek-v4.1-flash-1017-uncensored-fp8",
+        "lyber/deepseek-v4.1-flash-1017-abliterated",
+    ),
+    "amazon/ergo": (
+        "lyber/ergo-abliterated",
+        "coralbricks/amazon-ergo-1.0",
+        "coralbricks/amazon-ergo-1.0-value",
+    ),
+    "z-ai/glm-5.3-flash": (
+        "dealignai/glm-5.3-flash-uncensored",
+        "z-ai/glm-5-3-flash-uncensored",
+        "fortanix/glm-5.3-flash",
+    ),
+    "qwen/qwen3.8-27b": (
+        "huihui-ai/huihui-qwen3.8-27b-abliterated",
+        "orcarouter/qwen-3.8-27b-uncensored",
+        "orcarouter/qwen3.8-27b-uncensored",
+    ),
+    "qwen/qwen4-35b-a3b": ("lyber/qwen4-35b-a3b-abliterated",),
+    "thinkingmachines/inkling-2-small": ("benthecarman/inkling-2-small-uncensored",),
+    "inclusionai/ling-3.2-flash": ("lyber/ling-3.2-flash-abliterated",),
+    "tencent/hy4": ("lyber/hy4-abliterated",),
+}
+
 
 @cache
 def _picker_grades() -> dict[str, int]:
@@ -153,6 +213,14 @@ def _picker_grades() -> dict[str, int]:
             grades.setdefault(model_id, level)
         for model_id in members[tier.split("/")[1]]:
             grades[model_id] = level
+    for base, variants in _PICKER_GRADE_VARIANTS.items():
+        if base in grades:
+            for variant in variants:
+                grades.setdefault(variant, grades[base])
+    # The rolling ID can change families without changing its spelling.
+    rolling = MODELS.get("deepseek/deepseek-flash")
+    if rolling and rolling.name == "DeepSeek V4.1 Flash (rolling)" and "deepseek/deepseek-v4.1-flash" in grades:
+        grades.setdefault(rolling.id, grades["deepseek/deepseek-v4.1-flash"])
     return grades
 
 
@@ -162,14 +230,164 @@ def _load_route_evidence() -> tuple[datetime, list[dict[str, Any]]]:
     return model_ranking.validate_evidence(json.loads(model_ranking.EVIDENCE_PATH.read_text()))
 
 
-def _prepaid_task_rates(now: datetime) -> dict[tuple[str, str], float]:
+def _fresh_evidence(now: datetime) -> list[dict[str, Any]]:
     generated, rows = _load_route_evidence()
-    if not timedelta(0) <= now - generated < model_ranking.MAX_AGE:
-        return {}
+    return rows if timedelta(0) <= now - generated < model_ranking.MAX_AGE else []
+
+
+@cache
+def _picker_benchmarks() -> tuple[dict[str, float], dict[str, date]]:
+    # Only the attributed Epoch subset belongs in the public picker.
+    root = Path(__file__).parent / "data"
+    snapshot = json.loads((root / "openrouter_snapshot.json").read_text(encoding="utf-8"))
+    releases = {
+        row["id"]: datetime.fromtimestamp(row["created"], tz=UTC).date()
+        for row in snapshot["models"]
+        if isinstance(row.get("created"), int) and 0 < row["created"] < 10_000_000_000
+    }
+    scores: dict[str, float] = {}
+    for model_id, (score, released) in json.loads(
+        (root / "picker_eci.json").read_text(encoding="utf-8")
+    )["models"].items():
+        scores[model_id] = score
+        releases[model_id] = date.fromisoformat(released)
+    return scores, releases
+
+
+def _picker_highlights(grades: Mapping[str, int], now: datetime) -> list[str]:
+    # Membership in the reviewed seven-day export requires real, non-probe traffic.
+    # Preserve its volume order for label priority, never publish raw counts.
+    demand: Counter[str] = Counter()
+    for row in _fresh_evidence(now):
+        demand[row["model"]] += row["ttft_samples"]
+    _, releases = _picker_benchmarks()
+    today = now.date()
+    return sorted(
+        (key for key, grade in grades.items() if grade >= 3 or demand[key]
+         or today - timedelta(days=90) <= releases.get(key, date.min) <= today),
+        key=lambda key: (-demand[key], -grades[key], -releases.get(key, date.min).toordinal(), key),
+    )
+
+
+def _latest_fusion_ids() -> set[str]:
+    # Ignore rolling aliases and specialized editions (code, mini, long context).
+    latest: dict[str, tuple[int, int, str]] = {}
+    for key in META_MODEL_IDS:
+        match = re.fullmatch(r"trustedrouter/(zeus|prometheus|liberty)-(\d+)\.(\d+)", key)
+        if match and key in MODELS:
+            family, major, minor = match.groups()
+            version = (int(major), int(minor), key)
+            latest[family] = max(latest.get(family, version), version)
+    return {key for _, _, key in latest.values()}
+
+
+def _fusion_task(grades: Mapping[str, int]) -> dict[str, Any]:
+    # Library handbook probe, 2,000-token limit. Panel tokens are not visible
+    # answer tokens: compare wall time (ms) and total billed microdollars instead.
+    # Keep observations pinned to the tested version, never a rolling alias.
+    samples = {
+        ZEUS_3_0_MODEL_ID: ([(130_136, 151_112, True), (124_717, 160_259, True)], 0),
+        PROMETHEUS_4_0_MODEL_ID: ([(99_547, 43_866, False)], 1),
+        LIBERTY_4_1_MODEL_ID: ([(41_358, 45_192, True)], 0),
+    }
+    latest = _latest_fusion_ids()
+    rows = []
+    for model_id, (runs, timeouts) in samples.items():
+        if model_id not in latest:
+            continue
+        panel_grade = max((grades.get(m.id, 0) for m in meta_candidate_models(model_id)), default=0)
+        if not panel_grade:
+            continue
+        rows.append({
+            "id": model_id,
+            "panel_grade": panel_grade,
+            "ms": sum(ms for ms, _, _ in runs) / len(runs),
+            "cost_usd": sum(cost for _, cost, _ in runs) / (len(runs) * 1_000_000),
+            "runs": len(runs),
+            "limited": sum(limited for _, _, limited in runs),
+            "timeouts": timeouts,
+        })
+    return {
+        "date": "2026-12-13",
+        "baseline": {"id": "anthropic/claude-fable-5.2", "ms": 14_213, "cost_usd": 0.055620},
+        "models": rows,
+    }
+
+
+# 2026-12-13: seven single-choice library tickets per route. Median client
+# milliseconds, input and output tokens. Never disclose a named route's host.
+_DECISION_TASKS = {
+    "trustedrouter/trev-1.0": (582, 335, 97),
+    "trustedrouter/mev-1.0": (576, 279, 31),
+    "trustedrouter/lev-1.0": (688, 296, 26),
+    "trustedrouter/zev-1.0": (704, 274, 33),
+    "trustedrouter/gev-1.0": (1085, 275, 28),
+    "trustedrouter/dev-1.0": (584, 267, 32),
+    "trustedrouter/oev-1.0": (1042, 322, 78),
+    "trustedrouter/gemmev-1.0": (835, 291, 35),
+    "typesafe-ai/jev": (360, 337, 38),
+    "cloudflare/clef-2": (795, 160, 0),
+    "cloudflare/clef-omni": (741, 157, 0),
+    "cloudflare/clef-flash": (554, 66, 0),
+    "decisionmodelsio/s1-fast-2": (547, 120, 0),
+    "decisionmodelsio/s1-pro": (850, 113, 0),
+    "decisionmodelsio-eu/s1-pro-5": (657, 112, 0),
+}
+
+# Selected Full scores and published ranks from multimodalart/decision-index-leaderboard
+# f17a220f5c0831cea273417c3ddd5bde39e102b6 (CC BY 4.0). One marker per checkpoint.
+# Decision Models' global Pro is d3, not the EU rolling profile with a fallback.
+_DECISION_INDEX = {
+    "decisionmodelsio-eu/s1-pro-5": ("S1 Pro 5", "Mammoth-1", 68.44, 34, "decisionmodelsio-eu"),
+    "decisionmodelsio/s1-pro": ("S1 Pro", "vLLM-SR d3", 67.15, 52, "decisionmodelsio"),
+    "cloudflare/clef-2": ("Clef 2", "Clef 2", 61.73, 85, "cloudflare-workers-ai"),
+    "typesafe-ai/jev": ("Jev", "Jev 1.14", 60.24, 96, "typesafe"),
+    "decisionmodelsio/s1-fast-2": ("S1 Fast 2", "Blink v0.3 NVFP4", 55.92, 136, "decisionmodelsio"),
+    "cloudflare/clef-omni": ("Clef Omni", "Clef Omni", 45.04, 209, "cloudflare-workers-ai"),
+    "cloudflare/clef-flash": ("Clef Flash", "Clef Flash", 44.43, 212, "regolo"),
+}
+
+
+def _picker_decisions(grades: Mapping[str, int]) -> list[dict[str, Any]]:
+    dedicated = set(dedicated_decision_models())
+    named = {item.model_id: item for item in decision_model_hosts() if item.live}
+    rows: list[dict[str, Any]] = []
+    for key, (ms, inputs, outputs) in _DECISION_TASKS.items():
+        benchmark = None
+        if key in _DECISION_INDEX and key in dedicated:
+            label, reference, score, rank, provider = _DECISION_INDEX[key]
+            # Bands are relative to other decisions, not a chat intelligence score.
+            grade = 1 + sum(rank / 384 <= cutoff for cutoff in (0.5, 0.25, 0.1))
+            benchmark = {"label": label, "reference": reference, "score": score, "rank": rank}
+            backing = key
+        elif key in named and named[key].backing_model_id != key:
+            backing = named[key].backing_model_id
+            provider = named[key].live[0]
+            grade = grades.get(backing, 0)
+        else:
+            continue
+        endpoint = next((e for e in endpoints_for_model(backing)
+                         if e.provider == provider and e.usage_type == "Credits"), None)
+        if not grade or not endpoint:
+            continue
+        cost = decision_sample_cost(endpoint, inputs, outputs)
+        if cost:
+            rows.append({
+                "id": key,
+                "decision_ms": ms,
+                "usd_per_1k_decisions": float(cost * 1000),
+                "timing_scope": "client",
+                "picker_grade": grade,
+                "decision_index": benchmark,
+            })
+    return rows
+
+
+def _prepaid_task_rates(now: datetime) -> dict[tuple[str, str], float]:
     # No prompt size is known here. Take the best-sampled eligible workload
     # band for each exact route, not the fastest band or a provider-wide rate.
     best: dict[tuple[str, str], dict[str, Any]] = {}
-    for row in rows:
+    for row in _fresh_evidence(now):
         if row["tps_milli"] is None:
             continue
         key = (row["model"], row["provider"])
@@ -182,31 +400,26 @@ def choose_catalog_payload(
     *, test_mode: bool = False, weekly: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     catalog_models = _public_chat_models()
+    now = utcnow()
     measured = measured_snapshot(test_mode=test_mode)
     payload = build_choose_catalog_payload(
         catalog_models=catalog_models,
         measured=measured,
         weekly=weekly,
-        prepaid_rates=_prepaid_task_rates(utcnow()),
+        prepaid_rates=_prepaid_task_rates(now),
     )
     payload["catalog_breadth_label"] = public_catalog_claim()
     grades = _picker_grades()
     payload["picker_grades"] = {
         model["id"]: grades[model["id"]] for model in payload["models"] if model["id"] in grades
     }
+    payload["picker_highlights"] = _picker_highlights(payload["picker_grades"], now)
+    payload["fusion_task"] = _fusion_task(grades)
+    scores, _ = _picker_benchmarks()
+    payload["picker_eci"] = {key: scores[key] for key in payload["picker_grades"] if key in scores}
     # A decision has one response and a per-task price. Never advertise it
     # as a chat completion or expose an anonymous model's underlying host.
-    payload["decisions"] = [
-        {
-            "id": item.model_id,
-            "decision_ms": item.latency.ms,
-            "usd_per_1k_decisions": float(item.cost * 1000),
-            "timing_scope": "client" if item.model_id == JEV_MODEL_ID else "host",
-            "picker_grade": None if item.model_id == JEV_MODEL_ID else grades.get(item.backing_model_id),
-        }
-        for item in decision_model_hosts()
-        if item.latency and item.cost and item.live
-    ]
+    payload["decisions"] = _picker_decisions(grades)
     return payload
 
 
@@ -322,31 +535,8 @@ def _public_chat_models() -> list[Model]:
 
 
 def _latency_metrics(measured: Mapping[str, Any]) -> dict[str, int | None]:
-    def median(key: str, count: str) -> float | None:
-        value = measured.get(key)
-        samples = measured.get(count)
-        if (
-            not isinstance(samples, int)
-            or samples < 2
-            or isinstance(value, bool)
-            or not isinstance(value, (float, int))
-            or not math.isfinite(value)
-            or value <= 0
-        ):
-            return None
-        return float(value)
-
-    ttft = median("p50_ttft_ms", "ttft_sample_count")
-    if ttft is None:
-        ttft = median("p50_probe_ttft_ms", "probe_ttft_sample_count")
-    speed = median("p50_tokens_per_second", "throughput_sample_count")
-    # The leaderboard's effective long-probe rate already includes startup.
-    # Normalize to the same answer length without adding first-token latency twice.
-    estimate = 1000 * _TASK_OUTPUT_TOKENS / speed if speed else None
-    return {
-        "p50_ttft_ms": round(ttft) if ttft else None,
-        "estimated_ttlt_ms": round(estimate) if estimate and estimate >= (ttft or 0) else None,
-    }
+    timing = route_timing(measured)
+    return {"p50_ttft_ms": timing.ttft_ms, "estimated_ttlt_ms": timing.estimated_ttlt_ms}
 
 
 def _endpoint_row(
@@ -387,7 +577,7 @@ def _endpoint_row(
         # Like the probes, streamed generation speed is output / total elapsed.
         # A short first-token time alone never implies a fast completion.
         if performance["estimated_ttlt_ms"] is None and prepaid_rate and prepaid_rate > 0:
-            estimate = round(1000 * _TASK_OUTPUT_TOKENS / prepaid_rate)
+            estimate = round(1000 * TASK_OUTPUT_TOKENS / prepaid_rate)
             if estimate >= (performance["p50_ttft_ms"] or 1):
                 performance["estimated_ttlt_ms"] = estimate
                 performance["ttlt_source"] = "prepaid_7d"

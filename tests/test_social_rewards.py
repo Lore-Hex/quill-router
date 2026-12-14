@@ -67,6 +67,14 @@ def _post(client, path="claim", **body):
                        headers={"Origin": "http://testserver"})
 
 
+def test_linkedin_reward_points_to_ny_token_exchange():
+    client, _, _ = _account()
+    actions = client.get("/console/social-rewards").json()["actions"]
+    linkedin = next(action for action in actions if action["id"] == "linkedin")
+    assert linkedin["label"] == "Follow NY Token Exchange on LinkedIn"
+    assert linkedin["url"] == "https://www.linkedin.com/company/nytokenexchange"
+
+
 def test_only_a_paid_topup_unlocks_offer_and_claims():
     client, result, _ = _account(paid=False)
     # Also covers historical $0.15 balances: neither their amount nor API usage

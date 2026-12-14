@@ -8,8 +8,8 @@
   <meta name="robots" content="noindex,follow">
   <link rel="canonical" href="https://trustedrouter.com/choose">
   <link rel="stylesheet" href="/static/fonts/pelikan.css?v=1">
-  <link rel="stylesheet" href="/static/choose-app.css?v=8">
-  <script src="/static/choose-app.js?v=15" defer></script>
+  <link rel="stylesheet" href="/static/choose-app.css?v=9">
+  <script src="/static/choose-app.js?v=19" defer></script>
 </head>
 <body>
   <div class="app-shell">
@@ -37,16 +37,17 @@
         <section class="chart-panel" aria-labelledby="chartTitle">
           <div class="section-heading">
             <div>
-              <h2 id="chartTitle">Time to last token · 1K tokens</h2>
-              <p>Chat: <span id="chartSummary" aria-live="polite"></span></p>
-              <a class="compare-link" id="compareLink" href="#routeComparison" hidden></a>
+              <h2 id="chartTitle">Intelligence, cost &amp; speed</h2>
+              <p id="catalogCoverage"></p>
+              <p><span id="chartSummary" aria-live="polite"></span> <a class="compare-link" id="compareLink" href="#routeComparison" hidden></a></p>
             </div>
             <div class="legend" aria-label="Provider route privacy legend">
               <span><i class="tier-dot tier-0"></i>Open</span>
-              <span><i class="tier-dot tier-2"></i>ZDR</span>
-              <span><i class="tier-dot tier-3"></i>Verified</span>
+              <span><i class="tier-dot tier-2"></i>ZDR policy</span>
+              <span><i class="tier-dot tier-3"></i>Verified Confidential</span>
               <span id="valueKey"><i class="value-key"></i>Fast &amp; low cost</span>
               <span id="decisionKey" hidden><i class="decision-key"></i>Decision</span>
+              <span id="fusionKey" hidden><i class="fusion-key"></i>Fusion</span>
               <span><i class="preference-dot"></i>Your mix</span>
             </div>
           </div>
@@ -55,6 +56,7 @@
           <div class="tooltip" id="tooltip" role="tooltip"></div>
           <div class="plot-caption">
             <label class="check" id="decisionToggle" hidden><input id="includeDecisions" type="checkbox" checked> <span id="decisionCount"></span></label>
+            <label class="check" id="fusionToggle" hidden><input id="includeFusion" type="checkbox" checked> Fusion</label>
             <details class="speed-mix" aria-label="Speed mix">
               <summary>Advanced</summary>
               <label class="blend" for="weight">
@@ -71,12 +73,12 @@
         <aside class="controls" aria-label="Model requirements">
           <section class="control-section">
             <label for="privacy"><span>1</span>Upstream privacy floor</label>
-            <p>The TrustedRouter gateway is attested on every request. This controls the provider after the gateway.</p>
+            <p>For privacy, choose Verified Confidential or Trusted. A zero data retention (ZDR) policy alone is not independently verifiable.</p>
             <select id="privacy">
               <option value="0" selected>Open: any upstream posture</option>
-              <option value="2">ZDR: zero retention or stronger</option>
-              <option value="3">Verified: attested TEE + E2EE + ZDR</option>
-              <option value="4">Trusted: reviewed confidential routes only</option>
+              <option value="3">Verified Confidential</option>
+              <option value="4">Trusted</option>
+              <option value="2">ZDR policy or stronger</option>
             </select>
             <div class="privacy-note" id="privacyNote"></div>
           </section>
@@ -92,7 +94,7 @@
 
           <fieldset class="control-section">
             <legend><span>3</span>Minimum intelligence grade</legend>
-            <p>Unranked models compete on cost and speed only.</p>
+            <p>NYTE grades, with <a href="https://epoch.ai/eci" target="_blank" rel="noopener">Epoch AI’s Capabilities Index</a> for placement within grades where available.</p>
             <div class="segments" id="qualitySegments"></div>
           </fieldset>
 
@@ -114,6 +116,8 @@
         <section id="routeComparison" class="route-comparison" aria-labelledby="routeTitle" tabindex="-1" hidden>
           <h3 id="routeTitle">Chat models</h3>
           <p id="valueSummary"></p>
+          <input type="search" id="routeSearch" placeholder="Search by model or provider" aria-label="Search timed models and providers">
+          <p id="routeEmpty" role="status" hidden>No matching models</p>
           <div class="route-scroll">
             <table aria-labelledby="routeTitle">
               <thead><tr><th>Model and provider</th><th>USD / M</th><th id="routeMetric">TTLT</th></tr></thead>
@@ -123,11 +127,21 @@
         </section>
         <section id="decisionComparison" class="route-comparison" aria-labelledby="decisionTitle" hidden>
           <h3 id="decisionTitle">Decision models</h3>
-          <p>Decisions use the grade of their underlying model. <a href="/docs/decide" target="_top">Timing and pricing details</a></p>
+          <p>The outlined square leads the plotted models on the <a href="https://huggingface.co/datasets/multimodalart/decision-index-leaderboard/tree/f17a220f5c0831cea273417c3ddd5bde39e102b6" target="_top">HF Decision Index</a>. Seven single-choice requests per route, Dec 13, 2026. Prices use median token counts.</p>
           <div class="route-scroll">
             <table aria-labelledby="decisionTitle">
               <thead><tr><th>Model</th><th>USD / 1K</th><th>Median</th></tr></thead>
               <tbody id="decisionRows"></tbody>
+            </table>
+          </div>
+        </section>
+        <section id="fusionComparison" class="route-comparison" aria-labelledby="fusionTitle" hidden>
+          <h3 id="fusionTitle">Fusion models</h3>
+          <p id="fusionSummary"></p>
+          <div class="route-scroll">
+            <table aria-labelledby="fusionTitle">
+              <thead><tr><th>Model</th><th>USD / task</th><th>Elapsed</th></tr></thead>
+              <tbody id="fusionRows"></tbody>
             </table>
           </div>
         </section>
@@ -147,7 +161,9 @@
     </main>
 
     <footer>
-      <p>TTLT estimates a 1,000-token answer from end-to-end benchmarks or seven-day route data. The fastest and cheapest providers may differ.</p>
+      <p>TTLT estimates a 1,000-token answer from end-to-end benchmarks or seven-day route data. The fastest and cheapest providers may differ.
+        Within-grade positions use selected <a href="https://epoch.ai/eci" target="_blank" rel="noopener">Epoch AI, Epoch Capabilities Index</a> scores
+        (Dec 13, 2026, <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a>), scaled by TrustedRouter.</p>
       <div>
         <a href="https://trust.trustedrouter.com" target="_blank" rel="noopener">Verify gateway</a>
         <a href="https://trustedrouter.com/models" target="_blank" rel="noopener">Full catalog</a>

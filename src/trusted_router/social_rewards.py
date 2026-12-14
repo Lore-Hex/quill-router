@@ -23,7 +23,7 @@ ACTIONS = (
     ("github", "Star TrustedRouter on GitHub", "https://github.com/Lore-Hex/quill-router"),
     ("x_trustedrouter", "Follow TrustedRouter on X", "https://x.com/TrustedRouter"),
     ("x_founder", "Follow @jperla on X", "https://x.com/jperla"),
-    ("linkedin", "Follow TrustedRouter on LinkedIn", "https://www.linkedin.com/company/trustedrouter"),
+    ("linkedin", "Follow NY Token Exchange on LinkedIn", "https://www.linkedin.com/company/nytokenexchange"),
     ("youtube", "Subscribe to New York Token Exchange on YouTube", ""),
 )
 

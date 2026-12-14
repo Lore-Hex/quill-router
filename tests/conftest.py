@@ -162,16 +162,55 @@ def clear_agent_cost_guide_caches() -> Iterator[None]:
         cache.cache_clear()
 
 
+def reset_process_memory() -> None:
+    """What a settle leaves in the process, which no store reset reaches."""
+    # The auto-refill follow-ups: each test starts with none noted, turned
+    # off as on a surface that owns no payments.
+    from trusted_router.services import refill_followups
+
+    refill_followups.FOLLOW_UPS = refill_followups.RefillFollowUps()
+    from trusted_router.services import settle_followups
+
+    settle_followups.SETTLE_FOLLOW_UPS = settle_followups.SettleFollowUps()
+    # The milestone gate: a settle in one test must not close it for the
+    # same workspace id in the next.
+    from trusted_router import acquisition
+
+    with acquisition._usage_check_lock:
+        acquisition._usage_check_after.clear()
+    # The minute's counts of settle and heartbeat kinds.
+    from trusted_router.services import shape_counts
+
+    for counts in shape_counts.ALL:
+        counts.clear()
+
+
+@pytest.fixture(autouse=True, scope="session")
+def no_minute_counts_are_left_for_the_process_to_log() -> Iterator[None]:
+    """The minute's counts (services/shape_counts.py) are written to the
+    process's standard error by a daemon thread started at application
+    startup. No test's startup or count keeps that thread running, which
+    would write a later test's counts from under it; any thread started
+    when main.py was imported is stopped here, and remaining counts are
+    dropped on teardown. A test of the thread starts its own."""
+    from trusted_router.services import shape_counts
+
+    shape_counts.FLUSHER.enabled = False
+    shape_counts.FLUSHER.stop()
+    shape_counts.OUT.close()
+    yield
+    shape_counts.FLUSHER.stop()
+    shape_counts.OUT.close()
+    for counts in shape_counts.ALL:
+        counts.clear()
+
+
 @pytest.fixture(autouse=True)
 def reset_store() -> None:
     if not isinstance(STORE.target, InMemoryStore):
         configure_store(InMemoryStore())
     STORE.reset()
-    # The auto-refill follow-ups are process memory: each test starts with
-    # none noted, turned off as on a surface that owns no payments.
-    from trusted_router.services import refill_followups
-
-    refill_followups.FOLLOW_UPS = refill_followups.RefillFollowUps()
+    reset_process_memory()
 
 
 @pytest.fixture(autouse=True)

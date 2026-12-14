@@ -835,6 +835,142 @@ func TestTheFundingRaceRateIsWatched(t *testing.T) {
 	}
 }
 
+// TestFundingRaceAlertsOnlyWhenTheHourChanges: AlertFundingRace fires when
+// the rolling hour's condition newly holds or when the closing period added
+// a race, not on every quiet minute while the hour still holds.
+func TestFundingRaceAlertsOnlyWhenTheHourChanges(t *testing.T) {
+	race := fullResult{class: ClassFundingRace + ".402." + creditRefusal,
+		funding: &fundingRead{outcome: fundingCovered, race: raceConfirmed}}
+	short := fullResult{class: ClassFundingUnchecked + ".402." + creditRefusal, funding: &fundingRead{outcome: fundingShort}}
+	t0 := time.Date(2026, 12, 13, 0, 55, 0, 0, time.UTC)
+	closePeriod := func(sh *fullShadow, a *alerts, at time.Time) []string {
+		sh.mu.Lock()
+		sh.fundingRaceAlerts(at)
+		sh.mu.Unlock()
+		return a.taken()[AlertFundingRace]
+	}
+
+	t.Run("burst_then_quiet_hour", func(t *testing.T) {
+		sh, a, _ := fundingShadow(t, &fakeCredit{}, 1e9)
+		for range 5 {
+			sh.record("digest", race)
+		}
+		for range 56 {
+			sh.record("digest", short)
+		}
+		got := closePeriod(sh, a, t0)
+		if len(got) != 1 || !strings.Contains(got[0], "confirmed 5 funding races of 61 credit refusals") ||
+			!strings.Contains(got[0], "(races in 1 period)") {
+			t.Fatalf("burst period: %q", got)
+		}
+		for m := 1; m <= 59; m++ {
+			if again := closePeriod(sh, a, t0.Add(time.Duration(m)*time.Minute)); len(again) != 0 {
+				t.Fatalf("quiet minute %d raised %q", m, again)
+			}
+		}
+		if after := closePeriod(sh, a, t0.Add(raceWindow)); len(after) != 0 {
+			t.Fatalf("after hour passed: %q", after)
+		}
+	})
+
+	t.Run("later_period_adds_a_race", func(t *testing.T) {
+		sh, a, _ := fundingShadow(t, &fakeCredit{}, 1e9)
+		for range 5 {
+			sh.record("digest", race)
+		}
+		for range 56 {
+			sh.record("digest", short)
+		}
+		if got := closePeriod(sh, a, t0); len(got) != 1 || !strings.Contains(got[0], "(races in 1 period)") {
+			t.Fatalf("first period: %q", got)
+		}
+		for m := 1; m <= 9; m++ {
+			if again := closePeriod(sh, a, t0.Add(time.Duration(m)*time.Minute)); len(again) != 0 {
+				t.Fatalf("quiet minute %d raised %q", m, again)
+			}
+		}
+		sh.record("digest", race)
+		got := closePeriod(sh, a, t0.Add(10*time.Minute))
+		if len(got) != 1 || !strings.Contains(got[0], "confirmed 6 funding races of 62 credit refusals") ||
+			!strings.Contains(got[0], "(races in 2 periods)") {
+			t.Fatalf("period adding one race: %q", got)
+		}
+		if again := closePeriod(sh, a, t0.Add(11*time.Minute)); len(again) != 0 {
+			t.Fatalf("quiet minute after second race: %q", again)
+		}
+	})
+
+	t.Run("lapses_and_holds_again", func(t *testing.T) {
+		sh, a, _ := fundingShadow(t, &fakeCredit{}, 1e9)
+		for range 5 {
+			sh.record("digest", race)
+		}
+		for range 56 {
+			sh.record("digest", short)
+		}
+		if got := closePeriod(sh, a, t0); len(got) != 1 || !strings.Contains(got[0], "(races in 1 period)") {
+			t.Fatalf("first burst: %q", got)
+		}
+		if again := closePeriod(sh, a, t0.Add(time.Minute)); len(again) != 0 {
+			t.Fatalf("quiet minute while holding: %q", again)
+		}
+		// Races age out; condition lapses.
+		if lapsed := closePeriod(sh, a, t0.Add(raceWindow)); len(lapsed) != 0 {
+			t.Fatalf("at lapse: %q", lapsed)
+		}
+		// Condition holds again in a fresh period.
+		for range 5 {
+			sh.record("digest", race)
+		}
+		for range 56 {
+			sh.record("digest", short)
+		}
+		if got := closePeriod(sh, a, t0.Add(raceWindow+time.Minute)); len(got) != 1 ||
+			!strings.Contains(got[0], "(races in 1 period)") {
+			t.Fatalf("second burst after lapse: %q", got)
+		}
+		if again := closePeriod(sh, a, t0.Add(raceWindow+2*time.Minute)); len(again) != 0 {
+			t.Fatalf("quiet minute after second burst: %q", again)
+		}
+	})
+
+	t.Run("older_reads_age_out", func(t *testing.T) {
+		sh, a, _ := fundingShadow(t, &fakeCredit{}, 1e9)
+		for range 100 {
+			sh.record("digest", short)
+		}
+		if got := closePeriod(sh, a, t0); len(got) != 0 {
+			t.Fatalf("initial non-race reads: %q", got)
+		}
+		for range 5 {
+			sh.record("digest", race)
+		}
+		// 5 of 105 is under 5%.
+		if got := closePeriod(sh, a, t0.Add(5*time.Minute)); len(got) != 0 {
+			t.Fatalf("below share: %q", got)
+		}
+		for m := 6; m <= 59; m++ {
+			if got := closePeriod(sh, a, t0.Add(time.Duration(m)*time.Minute)); len(got) != 0 {
+				t.Fatalf("minute %d before old reads age out: %q", m, got)
+			}
+		}
+		// At +60m the 100 reads from t0 age out, leaving 5 races of 5 reads with no new race.
+		got := closePeriod(sh, a, t0.Add(raceWindow))
+		if len(got) != 1 || !strings.Contains(got[0], "confirmed 5 funding races of 5 credit refusals") ||
+			!strings.Contains(got[0], "(races in 1 period)") {
+			t.Fatalf("when older reads age out: %q", got)
+		}
+		for m := 61; m <= 64; m++ {
+			if again := closePeriod(sh, a, t0.Add(time.Duration(m)*time.Minute)); len(again) != 0 {
+				t.Fatalf("quiet minute %d after aged-out alert: %q", m, again)
+			}
+		}
+		if after := closePeriod(sh, a, t0.Add(65*time.Minute)); len(after) != 0 {
+			t.Fatalf("after races age out: %q", after)
+		}
+	})
+}
+
 // timedCredit is a ShadowCreditReader for a burst: each read takes a while
 // (a workspace's strong reads slow's, if it names one) and answers the
 // workspace's rows as they stood when it began, as a Spanner read does, the

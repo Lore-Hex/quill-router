@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -414,24 +415,37 @@ func TestEdgeTicketSelection(t *testing.T) {
 		a.AdmissionExcludedWorkspaces = &ids
 	})
 	shapeA := enableTickets(t, f, asyncCaseNamed(t, "answer:async.A:ticket_authority_false"))
+	// why is how an answer with no ticket asked for is counted (step 1 of
+	// docs/design/fast-admission-terminals.md): by the reason, and never
+	// for a request that passes.
 	for _, v := range []struct {
 		name string
+		f    authorizeFile
 		c    authorizeCase
 		pass string
+		why  string
 	}{
-		{"list", left, PassAsyncAdmission}, {"excluded", excluded, ""}, {"shape_A", shapeA, ""}, {"absent", base, ""},
+		{"list", f, left, PassAsyncAdmission, ""},
+		{"excluded", f, excluded, "", "unasked.snapshot"},
+		{"shape_A", f, shapeA, "", "unasked.false_only." + gwauth.AsyncReasonTicketAuthority},
+		{"absent", f, base, "", "unasked.snapshot"},
+		{"no_header", authorizeGoldens(t), authorizeCaseNamed(t, "answer:app_categories_empty"), "", "unasked.none"},
 	} {
 		t.Run(v.name, func(t *testing.T) {
 			var asked atomic.Int64
-			h := ticketEdge(t, f, v.c, ticketTransport(func(r *http.Request) (*http.Response, error) {
+			h := ticketEdge(t, v.f, v.c, ticketTransport(func(r *http.Request) (*http.Response, error) {
 				if r.URL.Path == ticketPath {
 					asked.Add(1)
 				}
 				return ticketResponse(418, `{"python":true}`), nil
 			}))
 			rec := h.send(t, v.c)
-			if asked.Load() != 0 || len(h.edge.DecideCounts().Tickets) != 0 {
-				t.Fatal("unexpected ticket call")
+			want := map[string]int64{}
+			if v.why != "" {
+				want[v.why] = 1
+			}
+			if tickets := h.edge.DecideCounts().Tickets; asked.Load() != 0 || !maps.Equal(tickets, want) {
+				t.Fatalf("asked %d, tickets %v, want %v", asked.Load(), tickets, want)
 			}
 			if v.pass != "" {
 				if rec.Code != 418 || h.edge.DecideCounts().Passed[v.pass] != 1 {
@@ -534,6 +548,14 @@ func TestEdgeTicketClientBoundsAndOrigin(t *testing.T) {
 	d.Input = stagedInput
 	if _, ok := ticketRequestOf(d); ok {
 		t.Fatal("unsafe authorization id accepted")
+	}
+	// And the answer that then goes out with no ticket asked for is counted
+	// as that: the request wanted one, and its id could not carry it.
+	if !d.Staged.Async().WantTicket {
+		t.Fatal("the case no longer wants a ticket")
+	}
+	if got := unaskedTicket(d); got != "unasked.authorization_id" {
+		t.Fatalf("an answer whose id cannot carry a ticket is counted as %q", got)
 	}
 }
 

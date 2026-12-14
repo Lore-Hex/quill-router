@@ -1,4 +1,5 @@
 {% extends "public/_base.html" %}
+{% from "public/_optional_link.html" import optional_link %}
 {% from "public/_provider_identity.html" import publisher_identity %}
 {% from "public/_decide_example.html" import decide_curl %}
 {% from "public/_quickstart_box.html" import quickstart_box, chip_row %}
@@ -11,8 +12,13 @@
 <button class="btn primary md-cta{% if extra_class %} {{ extra_class }}{% endif %}" type="button" data-action="open-signin" data-signin-mode="signup"{% if catalog_cta %} data-catalog-cta{% endif %}>Start building</button>
 {%- endmacro %}
 
-{% macro positive_badges(row) -%}
-{% if row.confidential or row.zdr %}<span class="md-badges">{% if row.confidential %}<span class="md-badge md-badge-confidential" data-privacy="confidential" title="Verified provider confidential compute, end-to-end encryption (E2EE), and explicit zero data retention (ZDR).">Verified</span>{% endif %}{% if row.zdr %}<span class="md-badge md-badge-zdr" data-privacy="zdr" title="Zero data retention is a provider retention commitment, separate from confidential compute.">Zero retention</span>{% endif %}</span>{% endif %}
+{% macro privacy_badges(row) -%}
+<span class="md-badges">
+  {% if row.trusted %}<span class="md-badge md-badge-confidential" data-privacy="trusted" title="Verified confidential inference from an operator selected by TrustedRouter for physical security and reliability history.">Trusted</span>
+  {% elif row.confidential %}<span class="md-badge md-badge-confidential" data-privacy="confidential" title="Verified provider confidential compute, end-to-end encryption (E2EE), and explicit zero data retention (ZDR).">Verified</span>{% endif %}
+  {% if row.zdr %}<span class="md-badge md-badge-zdr" data-privacy="zdr" title="Zero data retention is a provider retention commitment, separate from confidential compute.">Zero retention</span>
+  {% else %}<span class="md-badge md-dim" data-privacy="open" title="No confirmed zero data retention commitment.">Open</span>{% endif %}
+</span>
 {%- endmacro %}
 
 {% block hero %}
@@ -33,13 +39,18 @@
   {% endif %}
   {% if model.id == 'abliteration/abliterated-model-large-flash' %}
   <p class="md-note"><strong>What is Abliterated Large Flash?</strong> Abliteration's chat model is available through the OpenAI-compatible API with the exact ID <code>abliteration/abliterated-model-large-flash</code>. Evaluate it for document analysis, drafting and analyst-assisted security reviews using your own representative tasks; the model name alone does not establish accuracy or a DeepSeek base model.</p>
-  <p class="md-note">Check the current context limit, supported features and provider retention policy below, then compare <a href="/models/abliteration/abliterated-model-large-flash/performance">measured Large Flash latency and availability</a>. Looking for the separate dealignai checkpoint served by Maple? See <a href="/abliterated-deepseek">abliterated DeepSeek for cyberdefense</a>.</p>
+  <p class="md-note">Check the current context limit, supported features and provider retention policy below, then compare {{ optional_link(model.performance_href, "measured Large Flash latency and availability") }}. Looking for the separate dealignai checkpoint served by Maple? See <a href="/abliterated-deepseek">abliterated DeepSeek for cyberdefense</a>.</p>
   {% endif %}
   {% if model.id == 'dealignai/deepseek-v4.1-flash-1017-uncensored' %}
   <p class="md-note"><strong>Abliterated DeepSeek.</strong> A separate checkpoint by dealignai, not stock DeepSeek or a system-prompt wrapper. <a href="/abliterated-deepseek">Explore uncensored DeepSeek cyberdefense prompts and the Confidential API</a>.</p>
   {% endif %}
   {% if model.id in ['deepseek/deepseek-v4-1-flash-1017-uncensored', 'deepseek/deepseek-v4-1-flash-uncensored', 'dealignai/deepseek-v4.1-flash-1017-uncensored-fp8'] %}
   <p class="md-note"><strong>Uncensored DeepSeek for cyberdefense.</strong> <a href="/abliterated-deepseek">Read the abliterated DeepSeek guide for SOC triage, incident response and evaluation prompts</a>. The guide's Maple example uses its own model ID and qualified Verified route. Check this page's providers and capabilities before choosing a route; similar names do not establish identical weights or privacy guarantees.</p>
+  {% endif %}
+  {% if model.id == 'deepseek/deepseek-v4-1-flash-1017-uncensored' %}
+  <p class="md-note">This is the dated 1017 listing. For the shorter model ID, see <a href="/models/deepseek/deepseek-v4-1-flash-uncensored">DeepSeek V4.1 Flash Uncensored</a>.</p>
+  {% elif model.id == 'deepseek/deepseek-v4-1-flash-uncensored' %}
+  <p class="md-note">Matching a request that specifies 1017? Use the <a href="/models/deepseek/deepseek-v4-1-flash-1017-uncensored">dated DeepSeek V4.1 Flash 1017 Uncensored listing</a>.</p>
   {% endif %}
   {% if model.id == 'trustedrouter/trusted' %}
   <p class="md-note"><strong>Trusted.</strong> Confidential inference only through operators selected by TrustedRouter for operator physical security and reliability history. Every fallback remains in this tier. Also available as <code>nyte/trusted</code>. <a href="/docs#trusted-tier">API and qualification details</a></p>
@@ -321,12 +332,23 @@ print(response.choices[0].message.content)
   {% endif %}
   {% if page.rows %}
   {% if page.rows|length > 1 %}
-  {# model-detail.js reveals this and reorders the rows; Price is the server order. #}
+  {# The initial selection matches the server order, even without script. #}
   <div class="md-sort" role="radiogroup" aria-label="Sort providers" data-md-sort hidden>
     <span class="md-sort-label" aria-hidden="true">Sort by</span>
-    <button type="button" role="radio" aria-checked="true" data-md-sort-key="price">Price</button>
-    {% if page.sort_speed %}<button type="button" role="radio" aria-checked="false" tabindex="-1" data-md-sort-key="throughput">Speed</button>{% endif %}
-    {% if page.sort_latency %}<button type="button" role="radio" aria-checked="false" tabindex="-1" data-md-sort-key="latency">Latency</button>{% endif %}
+    <button type="button" role="radio" aria-checked="true" data-md-sort-key="privacy">Privacy</button>
+    <button type="button" role="radio" aria-checked="false" tabindex="-1" data-md-sort-key="price">Price</button>
+    <button type="button" role="radio" aria-checked="false" tabindex="-1" data-md-sort-key="speed" aria-controls="md-speed" hidden>Speed</button>
+  </div>
+  <div class="md-speed" id="md-speed" hidden>
+    <select aria-label="Speed metric" data-md-metric>
+      <option value="combined">Combined speed</option>
+      <option value="ttft">First token (TTFT)</option>
+      <option value="ttlt">Full answer (est. TTLT, 1K)</option>
+      <option value="throughput">Throughput (tokens/s)</option>
+    </select>
+    <select aria-label="Speed filter" data-md-filter></select>
+    <span data-md-weights>40% first token · 60% full answer (1K tokens)</span>
+    <span role="status" data-md-empty></span>
   </div>
   {% endif %}
   {% set columns = 3 if model.supports_rerank else (6 if page.token_priced else 4) %}
@@ -345,14 +367,19 @@ print(response.choices[0].message.content)
     <tbody>
     {% for row in page.rows %}
     {% set endpoint = row.endpoint %}
-    <tr class="md-provider{% if row.cheapest %} md-provider-cheapest{% endif %}" id="provider-{{ endpoint.provider_slug }}" data-sort-price="{{ row.sort_price }}"{% if row.sort_throughput is not none %} data-sort-throughput="{{ row.sort_throughput }}"{% endif %}{% if row.sort_latency is not none %} data-sort-latency="{{ row.sort_latency }}"{% endif %}>
+    <tr class="md-provider{% if row.cheapest %} md-provider-cheapest{% endif %}" id="provider-{{ endpoint.provider_slug }}"
+        data-sort-privacy="{{ row.sort_privacy }}" data-sort-price="{{ row.sort_price }}"
+        {% if row.timing.tokens_per_second %}data-sort-throughput="{{ row.timing.tokens_per_second }}"{% endif %}
+        {% if row.timing.ttft_ms %}data-sort-ttft="{{ row.timing.ttft_ms }}"{% endif %}
+        {% if row.timing.estimated_ttlt_ms %}data-sort-ttlt="{{ row.timing.estimated_ttlt_ms }}"{% endif %}>
       <th scope="row" class="md-provider-cell">
         <span class="md-provider-name">
           <img src="{{ endpoint.provider_logo_url }}" alt="{{ endpoint.provider }} logo" width="32" height="32" loading="lazy" decoding="async">
           <span>{{ endpoint.provider }}</span>
           {% if row.cheapest %}<span class="md-cheapest-tag">Cheapest</span>{% endif %}
         </span>
-        {{ positive_badges(row) }}
+        {{ privacy_badges(row) }}
+        <span class="md-timing"></span>
         {% if endpoint.long_prompt_prices %}<span class="md-tier-prices">{% for line in endpoint.long_prompt_prices %}<span>{{ line }}</span>{% endfor %}</span>{% endif %}
         {% if page.token_priced and not model.supports_rerank %}<span class="md-inout" aria-hidden="true">{{ row.input }} in · {{ row.output }} out</span>{% else %}<span class="md-inout" aria-hidden="true">{{ row.input }}</span>{% endif %}
       </th>
@@ -412,11 +439,12 @@ print(response.choices[0].message.content)
             <p class="md-detail-label">Price and speed</p>
             <p>{% if page.token_priced %}Input {{ endpoint.prompt_price }}{% if not model.supports_rerank %} · Cached input {{ endpoint.cached_prompt_price }} · Output {{ endpoint.completion_price }}{% endif %}{% else %}Price {{ row.input }}{% endif %}</p>
             {% set measured = endpoint.measured %}
-            {% if measured and measured.p50_ttft_ms is not none and measured.ttft_sample_count|default(0) >= 2 %}
-            <p>TTFT: {{ '%.2f'|format(measured.p50_ttft_ms / 1000) }} s</p>
+            {% if row.timing.ttft_ms %}
+            <p>TTFT: {{ '%.2f'|format(row.timing.ttft_ms / 1000) }} s</p>
             {% else %}<p>TTFT: insufficient data</p>{% endif %}
-            {% if measured and measured.p50_tokens_per_second is not none and measured.throughput_sample_count|default(0) >= 2 %}
-            <p>{{ '%.1f'|format(measured.p50_tokens_per_second) }} tokens/s</p>
+            {% if row.timing.estimated_ttlt_ms %}<p>Est. TTLT (1K tokens): {{ '%.1f'|format(row.timing.estimated_ttlt_ms / 1000) }} s</p>{% endif %}
+            {% if row.timing.tokens_per_second %}
+            <p>{{ '%.1f'|format(row.timing.tokens_per_second) }} tokens/s</p>
             {% else %}<p>Speed: insufficient data</p>{% endif %}
             {% if measured and measured.last_seen %}<p>Last sample: <time datetime="{{ measured.last_seen }}">{{ measured.last_seen }}</time></p>{% endif %}
             <p><a href="{{ endpoint.provider_href }}">{{ endpoint.provider }} provider page</a></p>

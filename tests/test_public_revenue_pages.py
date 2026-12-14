@@ -438,6 +438,8 @@ def test_choose_page_embeds_the_triangle_app(client: TestClient) -> None:
     assert "Tinfoil first" not in response.text
     assert "providers such as" not in response.text
     assert "trustedrouter/confidential" in response.text
+    assert "trustedrouter/trusted" in response.text
+    assert "trustedrouter/zdr" not in response.text
     assert "trustedrouter/fast" in response.text
     assert "trustedrouter/eu" in response.text
     assert "trustedrouter/synth" in response.text
@@ -461,8 +463,11 @@ def test_choose_app_static_asset_is_served(client: TestClient) -> None:
     assert "Upstream privacy floor" in response.text
     assert 'id="providerCount"' in response.text
     assert "/static/fonts/pelikan.css?v=1" in response.text
-    assert "/static/choose-app.css?v=8" in response.text
-    assert "/static/choose-app.js?v=15" in response.text
+    assert "/static/choose-app.css?v=9" in response.text
+    assert "/static/choose-app.js?v=19" in response.text
+    assert '<h2 id="chartTitle">Intelligence, cost &amp; speed</h2>' in response.text
+    assert "https://epoch.ai/eci" in response.text
+    assert 'id="routeSearch"' in response.text
     assert "fonts.googleapis.com" not in response.text
     # Privacy floor defaults to Open (any provider), not ZDR.
     assert '<option value="0" selected>' in response.text

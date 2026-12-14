@@ -62,7 +62,6 @@ _DEFAULT_THROUGHPUT_ROUTE_LIMIT = 200
 _DEFAULT_THROUGHPUT_ROUTES_PER_RUN = 1
 _DEFAULT_THROUGHPUT_HOT_PER_RUN = 0
 _DEFAULT_THROUGHPUT_MAX_TOKENS = 512
-_DEFAULT_THROUGHPUT_MINIMUM_OUTPUT_TOKENS = 128
 _DEFAULT_THROUGHPUT_TIMEOUT_SECONDS = 90.0
 _DEFAULT_THROUGHPUT_TIMEOUT_CEILING_SECONDS = 210.0
 _DEFAULT_THROUGHPUT_INTERVAL_SECONDS = THROUGHPUT_INTERVAL_SECONDS
@@ -316,7 +315,6 @@ async def _probe_and_rotation_pass(
     throughput_routes_per_run: int = _DEFAULT_THROUGHPUT_ROUTES_PER_RUN,
     throughput_hot_per_run: int = _DEFAULT_THROUGHPUT_HOT_PER_RUN,
     throughput_max_tokens: int = _DEFAULT_THROUGHPUT_MAX_TOKENS,
-    throughput_minimum_output_tokens: int = _DEFAULT_THROUGHPUT_MINIMUM_OUTPUT_TOKENS,
     throughput_timeout_seconds: float = _DEFAULT_THROUGHPUT_TIMEOUT_SECONDS,
     throughput_timeout_ceiling_seconds: float = _DEFAULT_THROUGHPUT_TIMEOUT_CEILING_SECONDS,
     throughput_interval_seconds: int = _DEFAULT_THROUGHPUT_INTERVAL_SECONDS,
@@ -361,7 +359,6 @@ async def _probe_and_rotation_pass(
                     routes_per_run=throughput_routes_per_run,
                     hot_per_run=throughput_hot_per_run,
                     max_tokens=throughput_max_tokens,
-                    minimum_output_tokens=throughput_minimum_output_tokens,
                     timeout_seconds=throughput_timeout_seconds,
                     timeout_ceiling_seconds=throughput_timeout_ceiling_seconds,
                     interval_seconds=throughput_interval_seconds,
@@ -473,7 +470,6 @@ async def _throughput_pass(
     api_key: str,
     route_limit: int,
     max_tokens: int,
-    minimum_output_tokens: int,
     timeout_seconds: float,
     timeout_ceiling_seconds: float,
     interval_seconds: int,
@@ -496,32 +492,13 @@ async def _throughput_pass(
             hot_per_run=hot_per_run,
             interval_seconds=interval_seconds,
         )
-    target = SyntheticTarget("throughput", settings.api_base_url, monitor_region)
-
-    async def probe(provider: str, model: str) -> ProviderBenchmarkSample:
-        model_timeout_seconds = max(
-            timeout_seconds,
-            model_deadlines(
-                model,
-                provider=provider,
-                default_first_token_seconds=settings.synthetic_monitor_timeout_seconds,
-            ).completion_seconds,
-        )
-        effective_timeout_seconds = min(model_timeout_seconds, max(timeout_ceiling_seconds, 1.0))
-        async with httpx.AsyncClient(timeout=httpx.Timeout(effective_timeout_seconds)) as client:
-            return await provider_throughput_probe(
-                client,
-                target,
-                monitor_region=monitor_region,
-                api_key=api_key,
-                provider=provider,
-                model=model,
-                max_tokens=max_tokens,
-                minimum_output_tokens=minimum_output_tokens,
-                total_timeout_seconds=effective_timeout_seconds,
-            )
-
-    results = await asyncio.gather(*(probe(*route) for route in picked), return_exceptions=True)
+    results = await asyncio.gather(*(
+        probe_throughput_route(
+            provider, model, settings=settings, monitor_region=monitor_region, api_key=api_key,
+            max_tokens=max_tokens,
+            timeout_seconds=timeout_seconds, timeout_ceiling_seconds=timeout_ceiling_seconds,
+        ) for provider, model in picked
+    ), return_exceptions=True)
     samples = []
     failures: list[BaseException] = []
     for route, result in zip(picked, results, strict=True):
@@ -538,6 +515,39 @@ async def _throughput_pass(
     elif failures:
         raise failures[0]
     return samples
+
+
+async def probe_throughput_route(
+    provider: str, model: str, *, settings: Settings, monitor_region: str, api_key: str,
+    max_tokens: int, timeout_seconds: float,
+    timeout_ceiling_seconds: float,
+) -> ProviderBenchmarkSample:
+    target = SyntheticTarget("throughput", settings.api_base_url, monitor_region)
+    model_timeout_seconds = max(
+        timeout_seconds,
+        model_deadlines(
+            model,
+            provider=provider,
+            default_first_token_seconds=settings.synthetic_monitor_timeout_seconds,
+        ).completion_seconds,
+    )
+    effective_timeout_seconds = min(model_timeout_seconds, max(timeout_ceiling_seconds, 1.0))
+    async with httpx.AsyncClient(timeout=httpx.Timeout(effective_timeout_seconds)) as client:
+        return await provider_throughput_probe(
+            client, target, monitor_region=monitor_region, api_key=api_key,
+            provider=provider, model=model, max_tokens=max_tokens,
+            total_timeout_seconds=effective_timeout_seconds,
+        )
+
+
+async def post_benchmarks(
+    client: httpx.AsyncClient, url: str, observer_token: str, samples: list[ProviderBenchmarkSample],
+) -> httpx.Response:
+    return await client.post(
+        url,
+        headers={"x-trustedrouter-internal-token": observer_token},
+        json={"samples": [asdict(sample) for sample in samples]},
+    )
 
 
 async def _post_route_health(
@@ -783,23 +793,8 @@ async def run(*, expect_stage_d: bool = False) -> int:
         throughput_routes_per_run,
         max(0, int(os.environ.get("TR_SYNTHETIC_THROUGHPUT_HOT_PER_RUN", str(_DEFAULT_THROUGHPUT_HOT_PER_RUN)))),
     )
-    throughput_max_tokens = max(
-        2,
-        int(
-            os.environ.get(
-                "TR_SYNTHETIC_THROUGHPUT_MAX_TOKENS",
-                str(_DEFAULT_THROUGHPUT_MAX_TOKENS),
-            )
-        ),
-    )
-    throughput_minimum_output_tokens = max(
-        2,
-        int(
-            os.environ.get(
-                "TR_SYNTHETIC_THROUGHPUT_MINIMUM_OUTPUT_TOKENS",
-                str(_DEFAULT_THROUGHPUT_MINIMUM_OUTPUT_TOKENS),
-            )
-        ),
+    throughput_max_tokens = int(
+        os.environ.get("TR_SYNTHETIC_THROUGHPUT_MAX_TOKENS", str(_DEFAULT_THROUGHPUT_MAX_TOKENS))
     )
     throughput_timeout_seconds = float(
         os.environ.get(
@@ -938,7 +933,6 @@ async def run(*, expect_stage_d: bool = False) -> int:
                 routes_per_run=throughput_routes_per_run,
                 hot_per_run=throughput_hot_per_run,
                 max_tokens=throughput_max_tokens,
-                minimum_output_tokens=throughput_minimum_output_tokens,
                 timeout_seconds=throughput_timeout_seconds,
                 timeout_ceiling_seconds=throughput_timeout_ceiling_seconds,
                 interval_seconds=throughput_interval_seconds,
@@ -968,7 +962,6 @@ async def run(*, expect_stage_d: bool = False) -> int:
                 throughput_routes_per_run=throughput_routes_per_run,
                 throughput_hot_per_run=throughput_hot_per_run,
                 throughput_max_tokens=throughput_max_tokens,
-                throughput_minimum_output_tokens=throughput_minimum_output_tokens,
                 throughput_timeout_seconds=throughput_timeout_seconds,
                 throughput_timeout_ceiling_seconds=throughput_timeout_ceiling_seconds,
                 throughput_interval_seconds=throughput_interval_seconds,
@@ -1014,11 +1007,7 @@ async def run(*, expect_stage_d: bool = False) -> int:
                 "TR_SYNTHETIC_BENCHMARK_INGEST_URL",
                 f"{control_plane.rstrip('/')}/v1/internal/synthetic/benchmark",
             )
-            bench_response = await client.post(
-                benchmark_url,
-                headers={"x-trustedrouter-internal-token": observer_token},
-                json={"samples": [asdict(sample) for sample in benchmark_samples]},
-            )
+            bench_response = await post_benchmarks(client, benchmark_url, observer_token, benchmark_samples)
             print(bench_response.text)
             ok = ok and bench_response.status_code == 200
             if not throughput_only:

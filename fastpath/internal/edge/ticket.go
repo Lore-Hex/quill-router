@@ -74,6 +74,26 @@ func ticketRequestOf(d *Decision) (ticketRequest, bool) {
 		CandidateEndpointIDs: a.EndpointIDs, PricedAt: a.PricedAt, BillingSnapshotHash: a.SnapshotHash}, true
 }
 
+// unaskedTicket names why ticketRequestOf asks for none, as the decide
+// line's tickets count it: "unasked.none" (the request did not say
+// async-v1), "unasked.false_only.<reason>" (the request's own shape, by
+// gwauth's reason), "unasked.snapshot" (the policy has no edge ticket for
+// the workspace) and "unasked.authorization_id" (an id a status URL cannot
+// carry). Each is a fixed name, never anything the request sent.
+func unaskedTicket(d *Decision) string {
+	a := d.Staged.Async()
+	switch {
+	case a.WantTicket:
+		return "unasked.authorization_id"
+	case a.Shape == gwauth.AsyncFalseOnly:
+		return "unasked.false_only." + a.Reason
+	case a.Shape == gwauth.AsyncSnapshot:
+		return "unasked.snapshot"
+	default:
+		return "unasked.none"
+	}
+}
+
 func ticketStatusURL(id string) string { return "/v1/settlements/" + id + ".settle" }
 
 // fetch returns a ticket, a decline (nil and no stage), or a failed stage.

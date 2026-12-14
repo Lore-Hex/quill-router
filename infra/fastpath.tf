@@ -417,7 +417,61 @@ locals {
   # Off switch: pin 94b6c4c62 again, one node at a time. It reads every
   # policy member the control plane publishes today, so no switch moves
   # first; going further back follows 94b6c4c62's notes above.
-  fastpath_release        = "ffb606338767788f81826e5d4922da951b4aaca5"
+  # 835a33c5e: main after #3431. Its fastpath/ changes since ffb606338:
+  #   - #3431: the settle log banks a hundred hedges, not ten. The long-run
+  #     share is the same: a first call still earns a tenth of one. On
+  #     2026-12-11 one owner's settle log records waited seconds for their
+  #     acknowledgement, over hours; the minute totals fit the bank of ten
+  #     being spent early in a stall, so later held batches got no second
+  #     copy, and the heartbeats waiting on them were answered "retry". The
+  #     bank's hundred carry at most 6.25 MiB beyond the first calls, and a
+  #     node starts with it full. The owner's minute line also says how many
+  #     hedges were withheld for their size (hedges_withheld_size). Live
+  #     once a node runs it.
+  #   - #3331: a refund the edge writes to the drain log carries its
+  #     authorization's boot, in the refund's money, as Python's refunds do
+  #     since #3331 (the load generator's settles and refunds carry it too).
+  #     And the auditor no longer holds a pack for a winner whose boot
+  #     nothing states: it writes the record without one, alerts, and marks
+  #     the pack done. On ffb606338 such a refund kept its pack's other
+  #     records unwritten and its lease unretired for good.
+  #   - #3401: the authorize request's speech_input_bytes is declared as
+  #     Python's schema declares it. A request that carries it passes to
+  #     Python as the other priced extras do, and the decide shadow does not
+  #     compare it. Audio routes already pass by their route type.
+  #   - #3283: fifteen more model names the alias table accepts, as
+  #     Python's does.
+  #   - test vectors (the model publications and the price refreshes).
+  # No policy member, flag, startup attribute or wire format changes. The
+  # boot is one more member of a refund's money, which ffb606338's auditor
+  # ignores: while a node still runs ffb606338, its auditor holds a pack
+  # for an unbound refund as before, and this release's auditor finishes
+  # that pack on its own sweep. So the switches stay as they are (soft caps
+  # shadow, strict keys and key windows enforce, hosted decide on), and the
+  # nodes may run either release while one is replaced.
+  # Off switch: for the hedges alone, fastpath_settle_hedge = "0"
+  # (docs/runbooks/fastpath-deploy.md, "The settle log's hedge"). For the
+  # release, pin ffb606338 again, one node at a time. It reads every policy
+  # member the control plane publishes today, so no switch moves first;
+  # going further back follows ffb606338's notes above.
+  # 99b622bb7: main after #3453. Its fastpath/ changes since 835a33c5e:
+  #   - #3454: the decide shadow reads the gate's narrowed in-flight
+  #     refusal as the gate's own, not a disagreement, and raises its race
+  #     alerts only when the count changes. The shadow answers nothing.
+  #   - #3453: the decide line counts, by a fixed name, why an answer asked
+  #     for no ticket. It answers nothing.
+  #   - #3414: a key or workspace with a batch restriction, or a key with
+  #     the batch:run scope, leaves the edge's cohort (key_scope,
+  #     workspace_unavailable), so Python decides it, as for any key the
+  #     edge does not admit.
+  #   - test vectors (the price refreshes and the key vectors of #3414).
+  # No policy member, flag, startup attribute or wire format changes, so
+  # the switches stay as they are and the nodes may run either release
+  # while one is replaced.
+  # Off switch: pin 835a33c5e again, one node at a time. It reads every
+  # policy member the control plane publishes today, so no switch moves
+  # first; going further back follows 835a33c5e's notes above.
+  fastpath_release        = "99b622bb7cfdeb2ee92a8f012ecb521dbef990bc"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -435,6 +489,14 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "99b622bb7cfdeb2ee92a8f012ecb521dbef990bc" = {
+      fastpath   = "9b6a34ccb4920040ce0ed7152bfb767a416a6857f433622e18cf9567f9d27c4d"
+      sha256sums = "70927cd39901fe4b57f2df6c2334822cff46e27896c2ea43b7874fca590365e6"
+    }
+    "835a33c5e1e1c6d376dd4998970ef3428fb00fae" = {
+      fastpath   = "7cee62e9ce32da7749a104043e46388c5d7904d8eeebbac2425e2c13f6dbee0b"
+      sha256sums = "cc247a465582d7a4f4511606e011a335997304212995b23292774aaf6326ef59"
+    }
     "ffb606338767788f81826e5d4922da951b4aaca5" = {
       fastpath   = "5d2d12b144b697058fbc0237d502dc8da2dd33259d9853934574eebc92aeac6d"
       sha256sums = "db1e49cf39fa0dd24866ef8f36407ae03b8aaf6126be9098b26c2c6cd8d18e0a"
@@ -687,9 +749,14 @@ resource "google_pubsub_topic" "fastpath_settle_log" {
 # The record topic: each request's full record and each winner's outcome,
 # unordered.
 resource "google_pubsub_topic" "fastpath_records" {
+  # 31 days (Pub/Sub's most), so a settled request's published record stays on
+  # the topic until the stager stages it or the archive writes it; once Stage
+  # A's marked settles run, the auditor writes their generation record and key
+  # usage from that staged full record
+  # (docs/design/fast-admission-terminals.md section 4.3, step 6).
   project                    = local.gcp_project_id
   name                       = "records"
-  message_retention_duration = "604800s"
+  message_retention_duration = "2678400s"
 
   message_storage_policy {
     allowed_persistence_regions = [local.fastpath_region]
@@ -714,11 +781,18 @@ resource "google_pubsub_subscription" "fastpath_auditor" {
 
 # The record stager's subscription to the record topic.
 resource "google_pubsub_subscription" "fastpath_stager" {
+  # 31 days (Pub/Sub's most): today the router writes generation records and
+  # key usage itself in typed_finalize_leased_result and the stager stages the
+  # published record for pending packs' tr_lease_record writes; once Stage A's
+  # marked settles run, the auditor writes their generation record and key
+  # usage from the staged full record, so those are lost only if both the
+  # stager and the records archive stay behind 31 days
+  # (docs/design/fast-admission-terminals.md section 4.3, step 6).
   project                    = local.gcp_project_id
   name                       = "stager"
   topic                      = google_pubsub_topic.fastpath_records.id
   ack_deadline_seconds       = 10
-  message_retention_duration = "604800s"
+  message_retention_duration = "2678400s"
 
   expiration_policy {
     ttl = ""
@@ -753,19 +827,26 @@ resource "google_storage_bucket_iam_member" "fastpath_archive_writer" {
 }
 
 resource "google_pubsub_subscription" "fastpath_archive" {
+  # Each archive subscription keeps its topic's retention: settle-log stays
+  # at 7 days; records keeps 31 days (Pub/Sub's most). Today the router writes
+  # generation records and key usage itself in typed_finalize_leased_result;
+  # once Stage A's marked settles run, a confirmed marked settle's generation
+  # record and key usage are lost only if both the stager and the records
+  # archive stay behind 31 days
+  # (docs/design/fast-admission-terminals.md section 4.3, step 6).
   for_each = {
-    "settle-log" = google_pubsub_topic.fastpath_settle_log.id
-    "records"    = google_pubsub_topic.fastpath_records.id
+    "settle-log" = { topic = google_pubsub_topic.fastpath_settle_log.id, retention = "604800s" }
+    "records"    = { topic = google_pubsub_topic.fastpath_records.id, retention = "2678400s" }
   }
 
   project = local.gcp_project_id
   name    = "${each.key}-archive"
-  topic   = each.value
+  topic   = each.value.topic
   # Pub/Sub keeps a Cloud Storage subscription's deadline at its
   # max_duration whatever is asked for, so this says the same, and a plan is
   # clean. At 300 every apply asked again.
   ack_deadline_seconds       = 60
-  message_retention_duration = "604800s"
+  message_retention_duration = each.value.retention
 
   expiration_policy {
     ttl = ""

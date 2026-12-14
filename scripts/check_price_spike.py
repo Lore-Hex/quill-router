@@ -60,6 +60,14 @@ MIN_REMOVED_MODELS_FOR_MASS_REMOVAL = 10
 # route, dimension, old value, or new value still fails closed.
 APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
     {
+        # 2026-12-12: console.sakana.ai/pricing lists sakana-namazu-v1.0 at
+        # $1.90 input / $0.30 cached input / $6.00 output per million, effective
+        # Dec 1, 2026 10:00 JST (already in provider_lifecycle). Output (x1.5)
+        # is under the gate; only input and cached input doubled.
+        ("sakana-ai/sakana-namazu-v1.0 [sakana:sakana:sakana-namazu-v1.0]",
+         "prompt", Decimal("9.5E-7"), Decimal("0.0000019")),
+        ("sakana-ai/sakana-namazu-v1.0 [sakana:sakana:sakana-namazu-v1.0] cached-input",
+         "prompt", Decimal("1.5E-7"), Decimal("3E-7")),
         # 2026-12-09: api.deepinfra.com/models/list and
         # deepinfra.com/inclusionAI/LingSante-3.1-air-VL agree: $0.12 input,
         # $0.36 output, $0.024 cached per million. Only the manifest has cache.

@@ -46,10 +46,10 @@
   },
   "amazon-bedrock": {
     "card_version": 2,
-    "model_count": 39,
+    "model_count": 38,
     "name": "Amazon Bedrock",
     "privacy": "Policy documented",
-    "route_count": 78,
+    "route_count": 76,
     "route_mode": "Prepaid + BYOK",
     "slug": "amazon-bedrock"
   },
@@ -154,10 +154,10 @@
   },
   "cloudflare-workers-ai": {
     "card_version": 2,
-    "model_count": 18,
+    "model_count": 20,
     "name": "Cloudflare Workers AI",
     "privacy": "Zero retention",
-    "route_count": 18,
+    "route_count": 20,
     "route_mode": "Prepaid",
     "slug": "cloudflare-workers-ai"
   },
@@ -244,10 +244,10 @@
   },
   "deepinfra": {
     "card_version": 2,
-    "model_count": 103,
+    "model_count": 101,
     "name": "DeepInfra",
     "privacy": "Policy documented",
-    "route_count": 194,
+    "route_count": 192,
     "route_mode": "Prepaid + BYOK",
     "slug": "deepinfra"
   },
@@ -271,10 +271,10 @@
   },
   "doubleword": {
     "card_version": 2,
-    "model_count": 20,
+    "model_count": 21,
     "name": "Doubleword",
     "privacy": "TR-funded ZDR",
-    "route_count": 20,
+    "route_count": 21,
     "route_mode": "Prepaid",
     "slug": "doubleword"
   },
@@ -307,10 +307,10 @@
   },
   "featherless": {
     "card_version": 2,
-    "model_count": 172,
+    "model_count": 216,
     "name": "Featherless AI",
     "privacy": "Zero retention",
-    "route_count": 172,
+    "route_count": 216,
     "route_mode": "Prepaid",
     "slug": "featherless"
   },
@@ -523,10 +523,10 @@
   },
   "lyber": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 4,
     "name": "Lyber",
     "privacy": "Policy documented",
-    "route_count": 5,
+    "route_count": 4,
     "route_mode": "Prepaid",
     "slug": "lyber"
   },
@@ -577,10 +577,10 @@
   },
   "minimax": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 6,
     "name": "MiniMax",
     "privacy": "Policy documented",
-    "route_count": 8,
+    "route_count": 10,
     "route_mode": "Prepaid + BYOK",
     "slug": "minimax"
   },
@@ -649,10 +649,10 @@
   },
   "neurometric": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 4,
     "name": "Neurometric AI",
     "privacy": "Policy documented",
-    "route_count": 5,
+    "route_count": 4,
     "route_mode": "Prepaid",
     "slug": "neurometric"
   },
@@ -694,10 +694,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 12,
+    "model_count": 10,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 12,
+    "route_count": 10,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -946,10 +946,10 @@
   },
   "thinkingmachines": {
     "card_version": 2,
-    "model_count": 3,
+    "model_count": 2,
     "name": "Thinking Machines Lab",
     "privacy": "Policy documented",
-    "route_count": 6,
+    "route_count": 4,
     "route_mode": "Prepaid + BYOK",
     "slug": "thinkingmachines"
   },

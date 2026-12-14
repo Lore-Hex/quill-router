@@ -273,7 +273,8 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "output_modalities": [
         "text"
@@ -325,8 +326,8 @@
       "status": 1,
       "id": "z-ai/glm-5.3",
       "upstream_id": "zai-org/GLM-5.3",
-      "context_length": 1000000,
-      "max_output_tokens": 1000000,
+      "context_length": 1048576,
+      "max_output_tokens": 1048576,
       "supported_features": [
         "chat",
         "completion",
@@ -357,7 +358,8 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "output_modalities": [
         "text"
@@ -567,6 +569,6 @@
       "cached_input_token_price_per_m": 3000
     }
   ],
-  "generated_at": "2026-12-12T12:02:16Z",
+  "generated_at": "2026-12-14T04:29:57Z",
   "model_count": 13
 }

@@ -1,12 +1,21 @@
 from __future__ import annotations
 
+import json
 from dataclasses import replace
+from typing import Any
 
 import pytest
+from fastapi import BackgroundTasks
 from fastapi.testclient import TestClient
 
 from tests.fakes.spanner import make_fake_store
 from tests.fixture_routes import drop_routes, serve_on_fixture_route
+from tests.test_settle_post_reply import (
+    one_commit_scenario as one_commit_scenario,
+)
+from tests.test_settle_post_reply import (
+    scenario as scenario,
+)
 from trusted_router.catalog import (
     ARCHIMEDES_1_0_BACKING_MODEL_ID,
     ARCHIMEDES_1_0_MODEL_ID,
@@ -29,8 +38,12 @@ from trusted_router.partner_billing import (
 )
 from trusted_router.routes.helpers import cost_microdollars
 from trusted_router.routes.internal import gateway as gateway_routes
+from trusted_router.schemas import GatewaySettleRequest
 from trusted_router.storage import STORE, CreditAccount, Workspace, configure_store
-from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
+from trusted_router.storage_gcp import SpannerStore
+from trusted_router.storage_gcp_codec import json_body
+from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE, KEY_LIMIT_TABLE
+from trusted_router.storage_models import ProviderBenchmarkSample
 
 
 def _client_and_key() -> tuple[TestClient, dict]:
@@ -1224,6 +1237,164 @@ def test_gateway_refund_records_provider_benchmark_without_generation(
     assert sample.error_type == "provider_error"
     assert sample.total_cost_microdollars == 0
     assert sample.streamed is True
+
+
+def _count_declined_one_commit(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    declined = SpannerStore.typed_settle_one_commit_result
+    calls: list[int] = []
+
+    def count_declined(self: Any, *args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        return declined(self, *args, **kwargs)
+
+    monkeypatch.setattr(SpannerStore, "typed_settle_one_commit_result", count_declined)
+    return calls
+
+
+def _declined_refund_payload(auth: Any) -> dict[str, Any]:
+    return {
+        "authorization_id": auth.id,
+        "selected_endpoint": auth.endpoint_id,
+        "actual_input_tokens": 500,
+        "actual_output_tokens": 0,
+        "elapsed_seconds": 0.4,
+        "streamed": True,
+        "error_status": 503,
+        "error_type": "provider_error",
+    }
+
+
+def _assert_refund_benchmark_sample(sample: Any, auth: Any) -> None:
+    assert isinstance(sample, ProviderBenchmarkSample)
+    assert sample.status == "error"
+    assert sample.model == auth.model_id
+    assert sample.provider == auth.provider
+    assert sample.region == auth.region
+    assert sample.workspace_id == auth.workspace_id
+    assert sample.input_tokens == 500
+    assert sample.output_tokens == 0
+    assert sample.elapsed_milliseconds == 400
+    assert sample.streamed is True
+    assert sample.error_status == 503
+    assert sample.error_type == "provider_error"
+    assert sample.total_cost_microdollars == 0
+
+
+def _assert_two_commit_refund_state(
+    data: dict[str, Any],
+    db: Any,
+    auth: Any,
+    *,
+    settle_outbox_enabled: bool,
+) -> None:
+    assert data["authorization_id"] == auth.id
+    assert data["settled"] is True
+    assert data["disposition"] == "finalized"
+    assert data["finalization_outcome"] == "refunded"
+    assert data["generation_id"] is None
+    assert data["cost_microdollars"] == 0
+    assert db.gateway_authorizations[auth.id]["settled"] is True
+    assert db.gateway_authorizations[auth.id]["finalization_outcome"] == "refunded"
+    reservation = db.reservations[auth.credit_reservation_id]
+    assert reservation["settled"] is True
+    assert reservation["actual_micro"] == 0
+    credit = db.typed[CREDIT_BALANCE_TABLE][(auth.workspace_id, 0)]
+    assert credit["reserved"] == 0
+    assert credit["total_usage"] == 0
+    key_limit = db.typed[KEY_LIMIT_TABLE][(auth.key_hash, 0)]
+    assert key_limit["reserved"] == 0
+    assert key_limit["usage"] == 0
+    if settle_outbox_enabled:
+        assert db.settle_outbox[(auth.id, "refund")]["status"] == "done"
+    else:
+        assert not db.settle_outbox
+    assert not db.generation_records
+    assert not db.operational_analytics_outbox
+
+
+@pytest.mark.parametrize("settle_outbox_enabled", [True, False])
+def test_gateway_two_commit_refund_without_background_tasks_records_one_benchmark(
+    scenario: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    settle_outbox_enabled: bool,
+) -> None:
+    _store, db, auth, _app = scenario
+    declined_calls = _count_declined_one_commit(monkeypatch)
+    real_record = gateway_routes._record_refund_benchmark_safely
+    deliveries: list[tuple[ProviderBenchmarkSample, str]] = []
+
+    def record_delivery(sample: ProviderBenchmarkSample, authorization_id: str) -> None:
+        deliveries.append((sample, authorization_id))
+        real_record(sample, authorization_id)
+
+    monkeypatch.setattr(gateway_routes, "_record_refund_benchmark_safely", record_delivery)
+    body = GatewaySettleRequest.model_validate(_declined_refund_payload(auth))
+
+    result = gateway_routes._settle_gateway_authorization(
+        body,
+        success=False,
+        settings=Settings(environment="test", settle_outbox_enabled=settle_outbox_enabled),
+        background_tasks=None,
+    )
+
+    assert len(declined_calls) == (1 if settle_outbox_enabled else 0)
+    _assert_two_commit_refund_state(
+        result["data"], db, auth, settle_outbox_enabled=settle_outbox_enabled,
+    )
+    assert len(deliveries) == 1
+    sample, delivered_auth_id = deliveries[0]
+    assert delivered_auth_id == auth.id
+    _assert_refund_benchmark_sample(sample, auth)
+    assert len(db.analytics_outbox) == 1
+    row = db.analytics_outbox[0]
+    assert row["event_id"] == sample.id
+    assert json.loads(row["payload"]) == json.loads(json_body(sample))
+
+
+@pytest.mark.parametrize("settle_outbox_enabled", [True, False])
+def test_gateway_two_commit_refund_benchmark_scheduling_failure_still_succeeds(
+    scenario: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    settle_outbox_enabled: bool,
+) -> None:
+    _store, db, auth, _app = scenario
+    declined_calls = _count_declined_one_commit(monkeypatch)
+    scheduled: list[tuple[BackgroundTasks, Any, tuple[Any, ...], dict[str, Any]]] = []
+
+    def fail_defer(
+        background_tasks: BackgroundTasks,
+        task: Any,
+        *args: Any,
+        **kwargs: Any,
+    ) -> None:
+        scheduled.append((background_tasks, task, args, kwargs))
+        raise RuntimeError("background task queue unavailable")
+
+    monkeypatch.setattr(gateway_routes, "defer_post_commit", fail_defer)
+    app = create_app(
+        Settings(environment="test", settle_outbox_enabled=settle_outbox_enabled),
+        configure_store_arg=False,
+        init_observability=False,
+    )
+    client = TestClient(app, raise_server_exceptions=False)
+
+    response = client.post("/v1/internal/gateway/refund", json=_declined_refund_payload(auth))
+
+    assert len(declined_calls) == (1 if settle_outbox_enabled else 0)
+    assert response.status_code == 200, response.text
+    assert len(scheduled) == 1
+    bg_tasks, task, args, kwargs = scheduled[0]
+    assert isinstance(bg_tasks, BackgroundTasks)
+    assert task is gateway_routes._record_refund_benchmark_safely
+    assert kwargs == {}
+    assert len(args) == 2
+    sample, scheduled_auth_id = args
+    assert scheduled_auth_id == auth.id
+    _assert_refund_benchmark_sample(sample, auth)
+    _assert_two_commit_refund_state(
+        response.json()["data"], db, auth, settle_outbox_enabled=settle_outbox_enabled,
+    )
+    assert db.analytics_outbox == []
 
 
 def test_gateway_missing_byok_primary_uses_prepaid_endpoint() -> None:

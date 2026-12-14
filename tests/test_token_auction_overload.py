@@ -391,6 +391,268 @@ def test_email_delivery_available_builders_and_announce_unsent_budget(
     assert attempted == ["off-1", "off-2"]
 
 
+def test_announce_unsent_logs_interrupted_and_reraises_when_claim_drops_connection(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    offers = {
+        "off-1": _make_offer(offer_id="off-1"),
+        "off-2": _make_offer(offer_id="off-2"),
+    }
+    pauses = {
+        "off-1": _make_pause(pause_id=11, offer_id="off-1"),
+        "off-2": _make_pause(pause_id=22, offer_id="off-2"),
+    }
+
+    class _FakeCursor:
+        def __init__(
+            self,
+            *,
+            row: Any = None,
+            rows: list[Any] | None = None,
+            rowcount: int = 1,
+        ) -> None:
+            self._row = row
+            self._rows = rows if rows is not None else []
+            self.rowcount = rowcount
+
+        def fetchone(self) -> Any:
+            return self._row
+
+        def fetchall(self) -> list[Any]:
+            return self._rows
+
+    class _FakeBook:
+        def get_offer(self, offer_id: str) -> Offer | None:
+            return offers.get(offer_id)
+
+    def _make_watch(
+        *,
+        due_rows: list[tuple[str, int, int | None]],
+        due_error: Exception | None = None,
+        fail_claim_for: dict[str, Exception] | None = None,
+    ) -> tuple[OverloadWatch, list[int]]:
+        finished: list[int] = []
+
+        class _FakeConn:
+            def execute(self, sql: str, params: Any = None) -> _FakeCursor:
+                if "count(*) OVER ()" in sql:
+                    if due_error is not None:
+                        raise due_error
+                    return _FakeCursor(rows=due_rows)
+                if "RETURNING pause_id" in sql:
+                    offer_id = str(params[1])
+                    if fail_claim_for and offer_id in fail_claim_for:
+                        raise fail_claim_for[offer_id]
+                    p = pauses[offer_id]
+                    return _FakeCursor(
+                        row=(
+                            p.pause_id,
+                            p.offer_id,
+                            p.report_count,
+                            p.window_seconds,
+                            "503",
+                            p.last_status_code,
+                            p.created_at,
+                            p.account_reports,
+                        )
+                    )
+                if "SET emailed_at = now()" in sql:
+                    finished.append(int(params[1]))
+                    return _FakeCursor(rowcount=1)
+                if "FROM auction_overload_pause_emails" in sql:
+                    return _FakeCursor(rows=[])
+                return _FakeCursor(rowcount=1)
+
+            @contextmanager
+            def transaction(self) -> Iterator[None]:
+                yield
+
+        class _FakePool:
+            @contextmanager
+            def connection(self) -> Iterator[_FakeConn]:
+                yield _FakeConn()
+
+        watch = OverloadWatch(
+            book=_FakeBook(),  # type: ignore[arg-type]
+            pool=_FakePool(),  # type: ignore[arg-type]
+            threshold=3,
+            window_seconds=300,
+            counted_statuses=DEFAULT_COUNTED_STATUSES,
+        )
+        return watch, finished
+
+    # 1. One due pause whose claim raises AdminShutdown propagates and logs one ERROR.
+    shutdown_one = psycopg.errors.AdminShutdown(
+        "terminating connection due to administrator command"
+    )
+    watch_one, finished_one = _make_watch(
+        due_rows=[("off-1", 1, None)],
+        fail_claim_for={"off-1": shutdown_one},
+    )
+    attempted_one: list[str] = []
+
+    def _announce_one(
+        _p: OverloadPause, o: Offer, _prog: AnnounceProgress
+    ) -> AnnounceOutcome:
+        attempted_one.append(o.offer_id)
+        return AnnounceOutcome(recipients=1, sent=1, outstanding=0)
+
+    with (
+        caplog.at_level(logging.WARNING, logger="trusted_router.token_auction.overload"),
+        pytest.raises(psycopg.errors.AdminShutdown) as exc_one,
+    ):
+        watch_one.announce_unsent(_announce_one)
+    assert exc_one.value is shutdown_one
+    assert attempted_one == []
+    assert finished_one == []
+    records_one = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert [(r.levelno, r.exc_info, r.getMessage()) for r in records_one] == [
+        (
+            logging.ERROR,
+            None,
+            "auction_overload.announce_interrupted pauses=1 error_type=AdminShutdown",
+        )
+    ]
+
+    # 2. Two due pauses where the second claim raises: first completes and pauses=1 is logged.
+    caplog.clear()
+    shutdown_two = psycopg.errors.AdminShutdown(
+        "terminating connection due to administrator command"
+    )
+    watch_two, finished_two = _make_watch(
+        due_rows=[("off-1", 2, None), ("off-2", 2, 22)],
+        fail_claim_for={"off-2": shutdown_two},
+    )
+    attempted_two: list[str] = []
+
+    def _announce_two(
+        _p: OverloadPause, o: Offer, _prog: AnnounceProgress
+    ) -> AnnounceOutcome:
+        attempted_two.append(o.offer_id)
+        return AnnounceOutcome(recipients=1, sent=1, outstanding=0)
+
+    with (
+        caplog.at_level(logging.WARNING, logger="trusted_router.token_auction.overload"),
+        pytest.raises(psycopg.errors.AdminShutdown) as exc_two,
+    ):
+        watch_two.announce_unsent(_announce_two)
+    assert exc_two.value is shutdown_two
+    assert attempted_two == ["off-1"]
+    assert finished_two == [11]
+    records_two = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert [(r.levelno, r.exc_info, r.getMessage()) for r in records_two] == [
+        (
+            logging.ERROR,
+            None,
+            "auction_overload.announce_interrupted pauses=1 error_type=AdminShutdown",
+        )
+    ]
+
+    # 3. Failure of the due query before any pause is found logs nothing new here.
+    caplog.clear()
+    shutdown_due = psycopg.errors.AdminShutdown(
+        "terminating connection due to administrator command"
+    )
+    watch_due, _ = _make_watch(due_rows=[], due_error=shutdown_due)
+    with (
+        caplog.at_level(logging.WARNING, logger="trusted_router.token_auction.overload"),
+        pytest.raises(psycopg.errors.AdminShutdown) as exc_due,
+    ):
+        watch_due.announce_unsent(_announce_one)
+    assert exc_due.value is shutdown_due
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+def test_announce_unsent_logs_interrupted_when_due_transaction_exit_drops_connection(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def _make_watch(
+        *,
+        due_rows: list[tuple[str, int, int | None]],
+        exit_error: Exception,
+    ) -> tuple[OverloadWatch, list[int]]:
+        fetched: list[int] = []
+
+        class _FakeCursor:
+            def fetchall(self) -> list[tuple[str, int, int | None]]:
+                fetched.append(len(due_rows))
+                return due_rows
+
+        class _FakeConn:
+            def execute(self, _sql: str, _params: Any = None) -> _FakeCursor:
+                return _FakeCursor()
+
+            @contextmanager
+            def transaction(self) -> Iterator[None]:
+                yield
+                raise exit_error
+
+        class _FakePool:
+            @contextmanager
+            def connection(self) -> Iterator[_FakeConn]:
+                yield _FakeConn()
+
+        class _ForbidBook:
+            def get_offer(self, _offer_id: str) -> Offer | None:
+                raise AssertionError("announce_offer must not run after due transaction exit fails")
+
+        watch = OverloadWatch(
+            book=_ForbidBook(),  # type: ignore[arg-type]
+            pool=_FakePool(),  # type: ignore[arg-type]
+            threshold=3,
+            window_seconds=300,
+            counted_statuses=DEFAULT_COUNTED_STATUSES,
+        )
+        return watch, fetched
+
+    def _never_announce(
+        _p: OverloadPause, _o: Offer, _prog: AnnounceProgress
+    ) -> AnnounceOutcome:
+        raise AssertionError("announce must not run after due transaction exit fails")
+
+    # 1. One owed pause returned, then transaction exit raises AdminShutdown.
+    shutdown_owed = psycopg.errors.AdminShutdown(
+        "terminating connection due to administrator command"
+    )
+    watch_owed, fetched_owed = _make_watch(
+        due_rows=[("off-1", 1, None)],
+        exit_error=shutdown_owed,
+    )
+    with (
+        caplog.at_level(logging.WARNING, logger="trusted_router.token_auction.overload"),
+        pytest.raises(psycopg.errors.AdminShutdown) as exc_owed,
+    ):
+        watch_owed.announce_unsent(_never_announce)
+    assert exc_owed.value is shutdown_owed
+    assert fetched_owed == [1]
+    records_owed = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert [(r.levelno, r.exc_info, r.getMessage()) for r in records_owed] == [
+        (
+            logging.ERROR,
+            None,
+            "auction_overload.announce_interrupted pauses=1 error_type=AdminShutdown",
+        )
+    ]
+
+    # 2. Zero owed rows returned, then transaction exit raises AdminShutdown: no ERROR logged.
+    caplog.clear()
+    shutdown_empty = psycopg.errors.AdminShutdown(
+        "terminating connection due to administrator command"
+    )
+    watch_empty, fetched_empty = _make_watch(
+        due_rows=[],
+        exit_error=shutdown_empty,
+    )
+    with (
+        caplog.at_level(logging.WARNING, logger="trusted_router.token_auction.overload"),
+        pytest.raises(psycopg.errors.AdminShutdown) as exc_empty,
+    ):
+        watch_empty.announce_unsent(_never_announce)
+    assert exc_empty.value is shutdown_empty
+    assert fetched_empty == [0]
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
 def test_email_delivery_available_requires_enabled_and_alerts_sender(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

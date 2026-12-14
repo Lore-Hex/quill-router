@@ -5,6 +5,7 @@ from typing import Any
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse
 
+from trusted_router.scopes import batch_marked
 from trusted_router.storage_models import workspace_billing_paused
 
 PROVIDER_ERROR_TYPES = frozenset(
@@ -95,6 +96,10 @@ def assert_workspace_billing_active(workspace: Any) -> None:
     non-retryable 403 `billing_paused` that the authorize fold already returns,
     with no Retry-After. Migration and principal-recovery pauses are transient
     and keep 503 + Retry-After."""
+    # Shared by ordinary authorization and every public issuance path,
+    # including a previously issued OAuth code and browser reissue.
+    if batch_marked(workspace):
+        raise api_error(403, "Workspace is unavailable", "forbidden")
     if workspace_billing_paused(workspace):
         from trusted_router.types import ErrorType
 

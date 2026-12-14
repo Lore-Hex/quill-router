@@ -41,6 +41,10 @@ class Decision:
     # (docs/design/fast-admission-streams.md section 6.3); None for the
     # terminal's own outcome.
     outcome: str | None = None
+    # The lease had closed before this terminal, and the decision is what
+    # its books already said (a reap, or this terminal's earlier try), not
+    # this terminal winning. Read by the counts only (services/leased_wire).
+    closed: bool = False
 
 
 REAPED_SNAPSHOT = "reaped_snapshot"
@@ -52,6 +56,10 @@ class Undecided(Exception):
     a settle or a refund that won over the other kind, a closed lease's
     settle answered to a refund (which has no settle body to record), or no
     front door. The caller keeps the intent pending and asks again later."""
+
+    def __init__(self, message: str, *, frontdoor_failed: bool = False) -> None:
+        super().__init__(message)
+        self.frontdoor_failed = frontdoor_failed
 
 
 def has_snapshot(authorization: GatewayAuthorization) -> bool:
@@ -146,6 +154,7 @@ def forward_terminal(
         terminal.outcome,
     )
     snapshot = has_snapshot(authorization)
+    closed = False
     if terminal.status == frontdoor.WON:
         if terminal.kind == "reap" and snapshot:
             return _reaped(authorization, kind=kind, cost=int(terminal.charge), charge=charge)
@@ -180,6 +189,7 @@ def forward_terminal(
             booked_success, booked = False, 0
         else:
             raise Undecided(f"{kind}: closed lease with no outcome")
+        closed = True
         logger.warning(
             "fastpath pilot terminal after the lease closed authorization_id=%s outcome=%s cost=%d priced=%d",
             authorization.id,
@@ -188,11 +198,14 @@ def forward_terminal(
             charge,
         )
     else:
-        raise Undecided(f"{kind}: {terminal.status}")
+        raise Undecided(
+            f"{kind}: {terminal.status}",
+            frontdoor_failed=terminal.status == frontdoor.FAILED,
+        )
     recorded = generation if booked_success else None
     if recorded is not None and recorded.total_cost_microdollars != booked:
         recorded = dataclasses.replace(recorded, total_cost_microdollars=booked)
-    return Decision(success=booked_success, charge=booked, generation=recorded)
+    return Decision(success=booked_success, charge=booked, generation=recorded, closed=closed)
 
 
 # What reconcile_reaped did with a leased stream's expired row.

@@ -1,8 +1,8 @@
 {
   "provider": "minimax",
   "source": "https://api.minimax.io/v1/models",
-  "generated_at": "2026-12-12T12:02:16Z",
-  "model_count": 10,
+  "generated_at": "2026-12-14T04:29:57Z",
+  "model_count": 11,
   "models": [
     {
       "id": "minimax/minimax-m3",
@@ -309,6 +309,27 @@
       "input_token_price_per_m": 800000,
       "output_token_price_per_m": 3100000,
       "cached_input_token_price_per_m": 50000
+    },
+    {
+      "id": "minimax/deepseek-flash",
+      "upstream_id": "DeepSeek-Flash",
+      "display_name": "DeepSeek-Flash",
+      "title": "DeepSeek-Flash",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "created": 1796021995,
+      "input_token_price_per_m": 150000,
+      "output_token_price_per_m": 600000,
+      "cached_input_token_price_per_m": 15000
     }
   ],
   "pricing_source": "https://platform.minimax.io/docs/guides/pricing-paygo.md"

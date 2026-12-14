@@ -2690,6 +2690,89 @@ def test_charged_settle_then_sibling_refund_resolves_and_arms_retention(
     assert key_row["usage"] == 777_777
 
 
+@pytest.mark.parametrize(
+    ("winner_intent", "winner_cost", "expected_outcome", "expect_warning"),
+    [
+        ("settle", 7_026, ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE, True),
+        ("settle", 0, ApplyOutcome.RESOLVED_ZERO_COST_ELSEWHERE, False),
+        ("refund", 0, ApplyOutcome.RESOLVED_ZERO_COST_ELSEWHERE, False),
+    ],
+    ids=["charged_settle_won", "zero_settle_won", "refund_won_replay"],
+)
+def test_zero_cost_refund_intent_warns_only_when_winner_charged(
+    fake_store: tuple[Any, Any],
+    caplog: pytest.LogCaptureFixture,
+    winner_intent: str,
+    winner_cost: int,
+    expected_outcome: str,
+    expect_warning: bool,
+) -> None:
+    store, db = fake_store
+    store.request_record_write_mode = "typed"
+    ws = f"ws-drain-zero-refund-{winner_intent}-{winner_cost}"
+    _seed_credit(store, ws)
+    key = _make_key(store, ws)
+    auth = _typed_authorization(store, workspace_id=ws, key_hash=key.hash)
+    ob = _outbox(store)
+    refund_row = _row(auth, intent="refund", cost=0)
+    winner_row = (
+        refund_row
+        if winner_intent == "refund"
+        else _row(auth, intent="settle", cost=winner_cost)
+    )
+    assert apply_mod.apply_frozen_settle(winner_row) == ApplyOutcome.SETTLED_NOW
+    assert db.reservations[auth.credit_reservation_id]["actual_micro"] == winner_cost
+    ob.enqueue(refund_row)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=drain_mod.__name__):
+        drained = drain_mod.drain_settle_outbox(10)
+
+    assert drained["outcomes"] == {expected_outcome: 1}
+    completed = ob.get(auth.id, "refund")
+    assert completed is not None and completed.status == "done"
+    messages = [record.getMessage() for record in caplog.records]
+    if expect_warning:
+        assert any(
+            "kept charge beat refund intent" in msg
+            and f"authorization_id={auth.id}" in msg
+            for msg in messages
+        )
+    else:
+        assert messages == []
+    assert _typed_credit(db, ws)["total_usage"] == winner_cost
+
+
+@pytest.mark.parametrize(("winner_cost", "expected"), [
+    (0, ApplyOutcome.ALREADY_RELEASED_FREE),
+    (7_026, ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE),
+])
+@pytest.mark.parametrize("found", ["settled_row", "finalized_by_another"])
+def test_leased_refund_intent_reports_a_charge_only_when_the_winner_charged(
+    monkeypatch: pytest.MonkeyPatch, found: str, winner_cost: int, expected: str,
+) -> None:
+    """The drain's review warning reads this outcome; a refund intent's own
+    cost is zero, so the leased path answers by what the winner booked."""
+    from types import SimpleNamespace
+
+    from trusted_router.services import fastpath_settle
+
+    auth = SimpleNamespace(id="auth-leased-refund", settled=found == "settled_row",
+                           finalized_cost_microdollars=winner_cost)
+    decision = fastpath_settle.Decision(
+        success=winner_cost > 0, charge=winner_cost, generation=None,
+        outcome=fastpath_settle.REAPED_SNAPSHOT if winner_cost else None,
+    )
+    monkeypatch.setattr(fastpath_settle, "forward_terminal", lambda *_args, **_kwargs: decision)
+    typed_store = SimpleNamespace(typed_finalize_leased_result=lambda *_args, **_kwargs: None)
+    row = SimpleNamespace(authorization_id=auth.id, actual_cost_micro=0, async_version=1, created_at=None)
+
+    outcome = apply_mod._apply_leased(
+        row, auth, typed_store, success=False, usage_type=UsageType.CREDITS, generation=None,  # type: ignore[arg-type]
+    )
+    assert outcome == expected
+
+
 def test_charged_settle_with_no_generation_dead_letters_as_invalid_row(
     fake_store: tuple[Any, Any],
     monkeypatch: pytest.MonkeyPatch,
@@ -2894,7 +2977,11 @@ def test_drain_resolves_recovery_outcomes_and_warning_gates(
         "kept charge beat refund intent authorization_id=gwa-refund-kept-charge" in msg
         for msg in messages
     )
-    assert not any("gwa-refund-zero" in msg for msg in messages)
+    assert any(
+        "kept charge beat refund intent authorization_id=gwa-refund-zero" in msg
+        for msg in messages
+    )
+    assert not any("gwa-refund-already-free" in msg for msg in messages)
     assert any(
         "legacy settled with sibling refund intent authorization_id=gwa-legacy-settle" in msg
         for msg in messages

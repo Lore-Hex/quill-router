@@ -726,6 +726,10 @@ def test_remapped_lookup_uses_new_keys_workspace(fixed_operation_catalog: None) 
     other = Workspace(id="ws-other", name="Other", owner_user_id="other", billing_paused=True)
     store._write_entity("workspace", other.id, other)
     _, other_key = store.api_keys.create(workspace_id=other.id, name="other", creator_user_id="other")
+    # The canonical key agrees with the moved lookup. The old workspace
+    # hint must not override the new key's paused workspace.
+    other_key = dataclasses.replace(other_key, lookup_hash=key.lookup_hash)
+    store._write_entity("api_key", other_key.hash, other_key)
     store._write_entity("api_key_lookup", key.lookup_hash,
                         {"key_id": other_key.hash, "workspace_id": key.workspace_id})
     context = store.gateway_api_key_auth_context(key.lookup_hash)
@@ -736,6 +740,26 @@ def test_remapped_lookup_uses_new_keys_workspace(fixed_operation_catalog: None) 
     assert raised.value.status_code == 503
     assert raised.value.detail["error"]["message"] == "Workspace billing is paused"
     assert raised.value.detail["error"]["type"] == "service_unavailable"
+
+
+def test_remapped_lookup_rejects_mismatched_digest(fixed_operation_catalog: None) -> None:
+    store, _database, key = _seed_typed_gateway_store()
+    settings = Settings(environment="test")
+    gateway._authorize_gateway_sync(_request(), _lookup_body(key), settings)
+    other = Workspace(id="ws-other", name="Other", owner_user_id="other", billing_paused=True)
+    store._write_entity("workspace", other.id, other)
+    _, other_key = store.api_keys.create(workspace_id=other.id, name="other", creator_user_id="other")
+    assert other_key.lookup_hash != key.lookup_hash
+    store._write_entity("api_key_lookup", key.lookup_hash,
+                        {"key_id": other_key.hash, "workspace_id": key.workspace_id})
+    context = store.gateway_api_key_auth_context(key.lookup_hash)
+    assert context.api_key == other_key
+    assert context.workspace == other
+    with pytest.raises(HTTPException) as raised:
+        gateway._authorize_gateway_sync(_request(), _lookup_body(key), settings)
+    assert raised.value.status_code == 401
+    assert raised.value.detail["error"]["message"] == "Invalid API key"
+    assert raised.value.detail["error"]["type"] == "invalid_api_key"
 
 
 def test_byok_batch_covers_candidates_aliases_and_removal(
