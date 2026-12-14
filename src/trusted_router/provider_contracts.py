@@ -406,7 +406,7 @@ TINFOIL_QWEN_EMBED_TEXT = "qwen/qwen3-embedding-0.6b-tinfoil"
 # Lyber requires both the new gateway adapter and a cloud-local credential.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
     slug: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
-    for slug in ("lyber", "juice", "doubleword")
+    for slug in ("lyber", "juice", "doubleword", "particle", "primalabs", "liquid")
 }
 # No discovered sibling inherits the attested gateway contract.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER["confidential-ai"] = frozenset()

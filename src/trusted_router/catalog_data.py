@@ -208,6 +208,8 @@ PROVIDER_JURISDICTION_UNVERIFIED: dict[str, str] = {
             "inception",
             "krea",
             "liquid",
+            "particle",
+            "primalabs",
             "mancer",
             "modal",
             "perceptron",
@@ -2383,15 +2385,27 @@ PROVIDERS: dict[str, Provider] = {
     "liquid": Provider(
         slug="liquid",
         name="Liquid AI",
-        supports_chat=False,
-        supports_prepaid=False,
+        supports_chat=True,
+        supports_prepaid=True,
         supports_byok=False,
-        provider_policy=(
-            "Liquid's configured developer credentials target model deployment and "
-            "bundling rather than a shared token-priced inference API. The provider "
-            "remains non-routable until a concrete hosted endpoint is configured."
-        ),
-        provider_policy_url="https://docs.liquid.ai/",
+        stores_content=True, provider_zero_data_retention=False,
+        provider_confidential_compute=False, provider_e2ee=False,
+        provider_policy="Hosted Liquid AI text generation. No verified retention or compute guarantee.",
+        provider_policy_url="https://docs.liquid.ai/api/models",
+    ),
+    "particle": Provider(
+        slug="particle", name="Particle", supports_prepaid=True, supports_byok=False,
+        stores_content=True, provider_zero_data_retention=False,
+        provider_confidential_compute=False, provider_e2ee=False,
+        provider_policy="Default-tier text chat only. No verified retention or compute guarantee.",
+        provider_policy_url="https://docs.particle.ai/models-endpoint",
+    ),
+    "primalabs": Provider(
+        slug="primalabs", name="PrimaLabs", supports_prepaid=True, supports_byok=False,
+        stores_content=True, provider_zero_data_retention=False,
+        provider_confidential_compute=False, provider_e2ee=False,
+        provider_policy="Direct text chat. No verified retention or compute guarantee.",
+        provider_policy_url="https://docs.primalabs.ai/inference/models",
     ),
     **{
         slug: Provider(
@@ -2616,6 +2630,9 @@ GATEWAY_PREPAID_PROVIDER_SLUGS = frozenset(
         "muna",
         "negbeta",
         "lyber",
+        "liquid",
+        "particle",
+        "primalabs",
         "doubleword",
         "coralbricks",
         "boundless",

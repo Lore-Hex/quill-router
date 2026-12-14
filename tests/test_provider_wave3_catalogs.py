@@ -105,7 +105,6 @@ PENDING = {
     "perceptron",
     "modal",
     "riverflow",
-    "liquid",
 }
 MODULES = (
     upstage,
@@ -124,6 +123,8 @@ MODULES = (
 
 
 def test_wave3_ready_and_pending_providers_are_fail_closed() -> None:
+    assert "liquid" in GATEWAY_PREPAID_PROVIDER_SLUGS
+    assert PROVIDERS["liquid"].supports_prepaid and not PROVIDERS["liquid"].supports_byok
     assert IMPLEMENTED <= GATEWAY_PREPAID_PROVIDER_SLUGS
     assert PENDING.isdisjoint(GATEWAY_PREPAID_PROVIDER_SLUGS)
     for slug in IMPLEMENTED:

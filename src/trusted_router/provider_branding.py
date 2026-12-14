@@ -93,6 +93,8 @@ PROVIDER_BRANDS: dict[str, ProviderBrand] = {
     "fish-audio": ProviderBrand("https://fish.audio/"),
     "google-cloud-speech": ProviderBrand("https://cloud.google.com/speech-to-text"),
     "liquid": ProviderBrand("https://www.liquid.ai/"),
+    "particle": ProviderBrand("https://particle.ai/"),
+    "primalabs": ProviderBrand("https://primalabs.ai/"),
     "mancer": ProviderBrand("https://mancer.tech/"),
     "modal": ProviderBrand("https://modal.com/"),
     "nextbit": ProviderBrand("https://nextbit256.com/"),

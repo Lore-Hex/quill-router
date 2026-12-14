@@ -122,6 +122,16 @@ def _known_provider_model_payload(url: str, _env_names: tuple[str, ...]) -> dict
         assert _env_names == ("DOUBLEWORD_API_KEY",)
         return {"data": [{"id": "moonshotai/Kimi-K3.1-Pro"}, {"id": "batch/only", "tariffs": [
             {"api_key_purpose": "batch", "is_active": True}]}]}
+    if url == "https://api.liquid.ai/openai/v1/models":
+        assert _env_names == ("LIQUID_API_KEY",)
+        return {"data": [{"id": "lfm3-1.7b"}]}
+    if url == "https://api.particle.ai/v1/models":
+        assert _env_names == ("PARTICLE_API_KEY",)
+        return {"data": [{"id": "deepseek-ai/deepseek-v41-flash-1017", "is_ready": True},
+                         {"id": "tier/only", "service_tier": "flex", "is_ready": True}]}
+    if url == "https://api.primalabs.ai/v1/models":
+        assert _env_names == ("PRIMA_LABS_API_KEY",)
+        return {"data": [{"id": "primalabs-ai/Ergo"}]}
     if url == "https://api.lyber.ai/v1/models":
         assert _env_names == ("LYBER_API_KEY",)
         return {"data": [{"id": "hy4-abliterated", "object": "model", "owned_by": "lyber",
