@@ -271,7 +271,7 @@ def test_media_manifests_match_runtime_fixed_price_contract() -> None:
         "decart/lucy-vton-3.5",
         "decart/lucy-restyle-2",
     }
-    assert set(_manifest_video_prices("fal")) == {"minimax/h3-max"}
+    assert set(_manifest_video_prices("fal")) == {"minimax/h3-max", "sand-ai/magi-2"}
 
 
 @pytest.mark.provider_health
@@ -285,7 +285,37 @@ def test_media_providers_charge_the_audited_runtime_prices() -> None:
         "decart/lucy-vton-3.5": 40_000,
         "decart/lucy-restyle-2": 10_000,
     }
-    assert _manifest_video_prices("fal") == {"minimax/h3-max": 80_000}
+    assert _manifest_video_prices("fal") == {"minimax/h3-max": 80_000, "sand-ai/magi-2": 100_000}
+
+
+@pytest.mark.parametrize("change", ["none", "inactive", "price", "unit", "duplicate"])
+def test_magi_checks_all_fal_variants_before_publishing(change: str) -> None:
+    checked: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET" and request.url.host == "api.fal.ai"
+        assert request.headers["Authorization"] == "Key test"
+        endpoint = request.url.params["endpoint_id"]
+        last = endpoint.endswith("/reference-to-video")
+        if request.url.path == "/v1/models":
+            status = "inactive" if last and change == "inactive" else "active"
+            return httpx.Response(200, json={"models": [{"endpoint_id": endpoint, "metadata": {"status": status}}]})
+        assert request.url.path == "/v1/models/pricing"
+        checked.append(endpoint)
+        price = {
+            "endpoint_id": endpoint, "currency": "USD",
+            "unit": "jobs" if last and change == "unit" else "seconds",
+            "unit_price": 0.11 if last and change == "price" else 0.10,
+        }
+        return httpx.Response(200, json={"prices": [price] * (2 if last and change == "duplicate" else 1)})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        if change == "none":
+            assert fal._magi_rate(client, "test") == 100_000
+            assert checked == ["sand-ai/magi-2/" + mode + "-to-video" for mode in ("text", "image", "reference")]
+        else:
+            with pytest.raises(RuntimeError, match="fal:"):
+                fal._magi_rate(client, "test")
 
 
 def test_media_providers_are_refreshable_prepaid_gateway_routes() -> None:

@@ -161,7 +161,7 @@ def test_the_alert_policy_matches_the_lines_the_nodes_write() -> None:
 def test_every_alert_kind_has_a_policy_and_a_runbook_entry() -> None:
     alerts = _read("fastpath", "internal", "auditor", "alerts.go")
     kinds = re.findall(r'^\tAlert\w+:\s+"(\w+)",$', alerts, re.M)
-    assert len(kinds) == len(re.findall(r"^\tAlert\w+\s+= ", alerts, re.M)) == 13
+    assert len(kinds) == len(re.findall(r"^\tAlert\w+\s+= ", alerts, re.M)) == 14
     assert 'return "other"' in alerts
     # The edge's decide shadow and decide path raise their own kinds through
     # the service's alert line (writeAlertOf): a const line each, or a line
@@ -198,6 +198,7 @@ def test_every_alert_kind_has_a_policy_and_a_runbook_entry() -> None:
     runbook = _read("docs", "runbooks", "fastpath-alerts.md")
     for kind in [*kinds, "other"]:
         assert re.search(rf"^\| `{kind}` \| ", runbook, re.M), kind
+    assert "## Retirement overdue" in runbook
     unavailable = re.search(r"^\| `edge_decide_unavailable` \| .*$", runbook, re.M)
     assert unavailable and "notifies no one (`fastpath_alert_kinds_unnotified`" in unavailable.group(0)
     # All seven alert policies point at the runbook, and the service's comment names it.

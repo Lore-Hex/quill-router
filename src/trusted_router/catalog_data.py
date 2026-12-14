@@ -2440,13 +2440,12 @@ PROVIDERS: dict[str, Provider] = {
         supports_prepaid=True,
         supports_byok=False,
         provider_policy=(
-            "TrustedRouter supports bounded fal image generation and MiniMax H3 "
-            "Max video generation with first-party pricing and paid generation "
-            "canaries. H3 Max video is returned inline through fal's fixed queue "
-            "host rather than a provider-selected download host. "
+            "TrustedRouter supports bounded fal image generation and Sand AI "
+            "MAGI-2 video generation. The gateway retrieves generated MP4 files "
+            "from fal's media host without sending API credentials. "
             "No contractual ZDR, confidential-compute, or E2EE claim is tracked."
         ),
-        provider_policy_url="https://fal.ai/models/minimax/h3-max/text-to-video/api",
+        provider_policy_url="https://fal.ai/models/sand-ai/magi-2/text-to-video/api",
     ),
     "tencent": Provider(
         slug="tencent",
@@ -4577,6 +4576,12 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
             "the EEA and Switzerland, and Meta Platforms Ireland Limited within "
             "them."
         ),
+    ),
+    "nace-ai": ModelOrigin(
+        country=PROVIDER_JURISDICTION_US,
+        lab_name="Nace.AI",
+        source_url="https://www.nace.ai/about",
+        note="Nace.AI identifies itself as the developer of Drex and lists Palo Alto, California as its headquarters.",
     ),
     "nousresearch": _MODEL_ORIGIN_US_NOUS_RESEARCH,
     "NousResearch": _MODEL_ORIGIN_US_NOUS_RESEARCH,

@@ -11,9 +11,10 @@
 .v3-paths a{color:inherit;text-decoration:underline;text-decoration-thickness:2px;text-underline-offset:.18em;text-decoration-color:var(--purple);transition:text-decoration-color .15s}
 .v3-paths a:hover{text-decoration-color:var(--ink)}
 .v3-paths a:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
-/* Two equal buttons: each column is as wide as the longer label. */
-.v3-hero .btns{display:inline-grid;grid-template-columns:repeat(2,minmax(0,1fr));margin-top:48px}
-.v3-hero .btns .btn{justify-content:center}
+/* One button, centred under the sentence. The label alone would make it 114px wide, which read as too small
+   under an 88px headline; 188px is the width it had when it sat beside a second button. */
+.v3-hero .btns{display:flex;justify-content:center;margin-top:48px}
+.v3-hero .btns .btn{justify-content:center;min-width:188px}
 /* Start free is filled lime; the header's orange Start building stays the only orange button. Hover matches the other buttons. */
 .v3-hero .btns .btn-lime{background:var(--lime);color:var(--ink);border-color:var(--ink)}
 .v3-hero .btns .btn-lime:hover{background:var(--ink);color:var(--cream);border-color:var(--ink)}
@@ -24,6 +25,10 @@
 .v3-social blockquote{font-size:clamp(24px,calc(1rem + 1.2vw),34px);line-height:1.2;font-weight:300;letter-spacing:-.01em;text-wrap:pretty}
 .v3-press{border-top:1.5px solid var(--ink);padding-top:24px}
 .v3-press .press-bloomberg{font:800 30px/1.2 Arial,Helvetica,sans-serif;letter-spacing:-1.5px}
+.v3-press-note{font-size:17px;line-height:1.5;font-weight:450;color:var(--ink)}
+/* The link sits inside the sentence; padding keeps its tap area near 44px without moving the lines. */
+.v3-press-note .v3-more{display:inline;min-height:0;padding-block:12px;font-style:italic;font-weight:450;text-decoration:none;white-space:nowrap}
+.v3-press-note .v3-more:hover{text-decoration:underline}
 .v3-more{display:inline-flex;align-items:center;gap:6px;min-height:44px;color:inherit;font-size:17px;font-weight:500;text-decoration:underline;text-decoration-thickness:1.5px;text-underline-offset:4px}
 .v3-more:hover{text-decoration-thickness:2px}
 .v3-more svg{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:1.5}
@@ -46,7 +51,7 @@
   .v3-hero .wrap{width:100%}
   .v3-hero h1{margin-top:0;font-size:44px}
   .v3-paths{margin-top:20px;font-size:20px;line-height:1.5}
-  .v3-hero .btns{display:flex;margin-top:24px;gap:10px}
+  .v3-hero .btns{margin-top:24px}
   .v3-hero .btns .btn{min-height:44px;height:44px}
   .v3-band{height:96px}
   .v3-social{padding:56px 0}

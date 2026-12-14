@@ -26,9 +26,16 @@ SEEN = datetime(2026, 12, 9, 3, tzinfo=UTC)
 
 @pytest.mark.parametrize("model", sorted(DREX_DECISIONS))
 def test_typed_prepaid_only(model: str) -> None:
-    row = drex_row({**OFFER, "model_name": model}, SEEN)
+    v2 = model == "nace-ai/drex-max-v2"
+    offer = {**OFFER, "model_name": model}
+    if v2:
+        offer["pricing"] = {**OFFER["pricing"], "discount": None, "short": "$0.06 / 1M tokens",
+                            "cents_per_input_token": 0.000006}
+        for bad in ({"discount": 0.5}, {"cents_per_input_token": 0.000012}, {"cents_per_output_token": 0.1}):
+            assert drex_row({**offer, "pricing": {**offer["pricing"], **bad}}, SEEN) is None
+    row = drex_row(offer, SEEN)
     assert row and decision_manifest_price_is_valid(row)
-    assert (row["input_token_price_per_m"], row["output_token_price_per_m"]) == (120_000, 0)
+    assert (row["input_token_price_per_m"], row["output_token_price_per_m"]) == (60_000 if v2 else 120_000, 0)
     assert not decision_manifest_price_is_valid({**row, "upstream_id": "other"})
     assert not decision_manifest_price_is_valid({**row, "pricing_valid_until": None})
     assert row["pricing_valid_until"] == "2026-12-10T00:00:00+00:00"
@@ -46,7 +53,8 @@ def test_any_route_is_the_reviewed_decision_route(model: str) -> None:
     for e in routes:
         assert MODELS[model].supports_decide and not MODELS[model].supports_chat
         assert (e.model_id, e.provider, e.upstream_id, e.usage_type) == (model, "deepinfra", model, "Credits")
-        assert (e.prompt_price_microdollars_per_million_tokens, e.completion_price_microdollars_per_million_tokens) == (126600, 0)
+        expected = 63_300 if model == "nace-ai/drex-max-v2" else 126_600
+        assert (e.prompt_price_microdollars_per_million_tokens, e.completion_price_microdollars_per_million_tokens) == (expected, 0)
         assert e.catalog_valid_until is not None
         assert e.catalog_is_current(at=e.catalog_valid_until - timedelta(seconds=1))
         assert not e.catalog_is_current(at=e.catalog_valid_until)

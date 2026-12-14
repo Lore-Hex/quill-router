@@ -76,6 +76,7 @@ func (r creditRows) tier() int64 {
 type rowReader interface {
 	QueryWithOptions(context.Context, spanner.Statement, spanner.QueryOptions) *spanner.RowIterator
 	ReadRowWithOptions(context.Context, string, spanner.Key, []string, *spanner.ReadOptions) (*spanner.Row, error)
+	ReadWithOptions(context.Context, string, spanner.KeySet, []string, *spanner.ReadOptions) *spanner.RowIterator
 }
 
 // readCreditRows reads every credit row of the workspace in shard order.

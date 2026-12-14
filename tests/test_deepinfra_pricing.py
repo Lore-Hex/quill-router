@@ -56,6 +56,9 @@ def test_deepinfra_llama_31_70b_deprecation_aliases_to_canonical_model() -> None
 @pytest.mark.parametrize("native,cents,expected", [
     ("Qwen/Qwen3-Reranker-0.6B", 0.000001, 10_000),
     ("Qwen/Qwen3-Reranker-8B", 0.000005, 50_000),
+    ("Qwen/Qwen3-Reranker-4B", 0.0000025, 25_000),
+    ("nvidia/Nemotron-3.5-Rerank-8B-BF16", 0.000005, 50_000),
+    ("nvidia/llama-nemotron-rerank-vl-1b-v2", 0.000001, 10_000),
 ])
 def test_native_rerank_price_is_input_only(native, cents, expected):
     assert native in RERANK_NATIVE
