@@ -17,6 +17,7 @@ from trusted_router.homepage import public_catalog_claim
 from trusted_router.main import create_app
 from trusted_router.money import DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
 from trusted_router.og import og_image_svg, pricing_og_image_svg
+from trusted_router.provider_contracts import CONFIDENTIAL_AI_MODEL
 from trusted_router.routes.workspaces import MAX_WORKSPACE_MEMBER_MUTATIONS
 from trusted_router.routing import canonical_model_id
 from trusted_router.secrets import LocalKeyFile
@@ -332,6 +333,21 @@ def test_dashboard_and_trust_pages_are_real_surfaces(client: TestClient) -> None
         row = published[provider_id]
         zdr = row["provider_zero_data_retention"] is True or row["prepaid_zero_data_retention"] is True
         confidential = row["provider_confidential_compute"] is True and row["provider_e2ee"] is True and zdr
+        if provider_id == "confidential-ai":
+            # Its only grant is on an endpoint, never on the provider record.
+            assert row["provider_e2ee"] is False
+            if CONFIDENTIAL_AI_MODEL in MODELS:
+                routes = client.get(f"/v1/models/{CONFIDENTIAL_AI_MODEL}/endpoints")
+                assert routes.status_code == 200
+                confidential = any(
+                    route["endpoint_id"] == f"{CONFIDENTIAL_AI_MODEL}@confidential-ai/prepaid"
+                    and route["trustedrouter"]["provider_confidential_compute"] is True
+                    and route["trustedrouter"]["provider_e2ee"] is True
+                    and route["trustedrouter"]["provider_zero_data_retention"] is True
+                    for route in routes.json()["data"]
+                )
+            if confidential:
+                assert "one route" in card.select_one('[data-privacy="confidential"]').get_text()
         assert card["data-zdr"] == ("true" if zdr else "false"), provider_id
         assert card["data-confidential"] == ("true" if confidential else "false"), provider_id
     assert any(card["data-confidential"] == "true" for card in cards.values())
