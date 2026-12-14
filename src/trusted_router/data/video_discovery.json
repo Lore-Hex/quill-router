@@ -2901,7 +2901,7 @@
           }
         ]
       },
-      "gateway_commit": "dbbda8ce6194e3f6a71ee6b8e4b6ca9191736aac",
+      "gateway_commit": "6e8ca147d97d6a4a729ea013dce01e68b9cc0d91",
       "legacy": {
         "architecture": {
           "input_modalities": [
