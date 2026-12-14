@@ -24,6 +24,7 @@ from trusted_router.synthetic.throughput import (
     THROUGHPUT_ANCHOR_MODELS,
     THROUGHPUT_ANCHOR_ROUTES,
     THROUGHPUT_BATCH_LIMIT,
+    THROUGHPUT_COMPARISON_MODELS,
     THROUGHPUT_INTERVAL_SECONDS,
     THROUGHPUT_SWEEP_LIMIT,
     choose_throughput_target,
@@ -45,7 +46,9 @@ class _ChunkStream(httpx.AsyncByteStream):
 def test_top_200_throughput_routes_are_deterministic_and_provider_complete() -> None:
     first = throughput_candidates(limit=200)
     second = throughput_candidates(limit=200)
-    pool = rotation_candidates(include_task_input=False)
+    pool = rotation_candidates(
+        include_task_input=False, extra_featherless_models=frozenset(THROUGHPUT_COMPARISON_MODELS),
+    )
 
     assert first == second
     assert len(first) == min(200, sum(len(models) for models in pool.values()))
@@ -125,10 +128,35 @@ def test_usage_and_diversity_precede_repeated_hosts(monkeypatch: pytest.MonkeyPa
     assert len(set(selected)) == 6
 
 
+def test_regular_sweep_interleaves_comparison_hosts_after_usage_and_breadth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = {p: ["anchor", "popular", "first", "second", "quiet"] for p in ("c", "b", "a")}
+    monkeypatch.setattr(throughput_module, "_text_routes", lambda: pool)
+    monkeypatch.setattr(throughput_module, "_used_routes", lambda: {("c", "quiet"), ("a", "first")})
+    monkeypatch.setattr(throughput_module, "THROUGHPUT_COMPARISON_MODELS", ("first", "second", "gone"))
+    priority = {name: i for i, name in enumerate(pool["a"])}
+    monkeypatch.setattr(throughput_module, "_route_key", lambda _: lambda r: (priority[r[1]], r[0]))
+
+    inventory = throughput_candidates(limit=None)
+    assert inventory[:3] == [(p, "anchor") for p in ("a", "b", "c")]
+    assert set(inventory[3:7]) == {("a", "first"), ("c", "quiet"), ("a", "popular"), ("a", "second")}
+    assert inventory[7:11] == [("b", "first"), ("b", "second"), ("c", "first"), ("c", "second")]
+    assert throughput_candidates(limit=9) == inventory[:9]
+    assert len(inventory) == len(set(inventory)) == 15
+    assert inventory.index(("b", "popular")) >= 11
+
+
 def test_text_inventory_excludes_image_outputs_and_task_requests() -> None:
     from trusted_router.catalog import MODELS, offers_chat
 
-    pool = rotation_candidates(include_task_input=False)
+    pool = rotation_candidates(
+        include_task_input=False, extra_featherless_models=frozenset(THROUGHPUT_COMPARISON_MODELS),
+    )
+    standard = rotation_candidates(include_task_input=False)
+    extras = {(p, m) for p, models in pool.items() for m in models if m not in standard.get(p, [])}
+    assert extras <= {("featherless", m) for m in THROUGHPUT_COMPARISON_MODELS}
+    assert "deepseek/deepseek-v4.1-flash-1017" in THROUGHPUT_COMPARISON_MODELS
     inventory = throughput_candidates(limit=None)
     assert set(inventory) == {
         (provider, model) for provider, models in pool.items() for model in models
@@ -225,6 +253,14 @@ def test_monthly_full_cap_cost_prices_every_probe_at_its_routes_credits_price(
     assert projected_monthly_cost_microdollars(
         candidates[:2], interval_seconds=300, days=1, routes_per_run=2,
     ) == (1_600 + 1_040) * 288
+
+
+@pytest.mark.provider_health
+def test_reviewed_comparisons_fit_every_regular_sweep() -> None:
+    inventory = throughput_candidates(limit=None)
+    fixed = throughput_module._fixed_slots(min(THROUGHPUT_SWEEP_LIMIT, len(inventory)))
+    comparisons = {route for route in inventory if route[1] in THROUGHPUT_COMPARISON_MODELS}
+    assert comparisons <= set(inventory[:fixed])
 
 
 @pytest.mark.provider_health

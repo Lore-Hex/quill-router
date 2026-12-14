@@ -22,7 +22,9 @@ FEATHERLESS_MONITORED = frozenset({
 })
 
 
-def rotation_candidates(*, include_task_input: bool = True) -> dict[str, list[str]]:
+def rotation_candidates(
+    *, include_task_input: bool = True, extra_featherless_models: frozenset[str] = frozenset(),
+) -> dict[str, list[str]]:
     """Map each provider to the model IDs it serves via a prepaid (Credits)
     endpoint. Iterates ENDPOINTS rather than Model.prepaid_available (a catalog
     dedup marker) so supplemental provider-native models are covered too."""
@@ -38,7 +40,8 @@ def rotation_candidates(*, include_task_input: bool = True) -> dict[str, list[st
             continue
         if endpoint.usage_type != "Credits":
             continue
-        if endpoint.provider == "featherless" and endpoint.model_id not in FEATHERLESS_MONITORED:
+        if (endpoint.provider == "featherless" and endpoint.model_id not in FEATHERLESS_MONITORED
+                and endpoint.model_id not in extra_featherless_models):
             continue
         if (endpoint.provider, endpoint.model_id) == ("scaledown", "scaledown/toolcall"):
             # This probe streams text. Toolcall needs functions and cannot stream.

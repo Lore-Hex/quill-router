@@ -49,7 +49,11 @@ At 800 routes a sweep takes 33 h 20 min.
 With a stable catalog each selected pair gets one turn, never a traffic bonus.
 Keep provider and comparison anchors, then exact routes in the reviewed seven-day
 non-synthetic usage evidence (presence, not volume), then one host per remaining
-model. Alias utility, newness, provider speed and price order alternatives.
+model. Next, include other eligible hosts for the reviewed comparison and
+anchor models, taking one additional host per model at a time. This includes
+those exact Featherless models for sustained measurements only, without
+changing uptime or pricing probes. Alias utility, newness, provider speed and
+price order the remaining alternatives.
 The last 160 slots rotate through the remaining inventory so low-volume routes
 below the evidence threshold are not permanently omitted. Task and image-output
 models are not candidates. The budget test charges full token caps, both
