@@ -172,11 +172,11 @@ def verified_stream(lines: list[str], model: str) -> bool:
     return False
 
 
-def stream_check(base_url: str, key: str, native: str, limit: int) -> bool:
+def stream_check(base_url: str, key: str, native: str, limit: int, *, prompt: str) -> bool:
     try:
         response = httpx.post(
             base_url + "/chat/completions", headers={"Authorization": f"Bearer {key}"},
-            json={"model": native, "messages": [{"role": "user", "content": "Reply with only PONG."}],
+            json={"model": native, "messages": [{"role": "user", "content": prompt}],
                   "stream": True, "stream_options": {"include_usage": True}, "max_tokens": limit},
             timeout=PROVIDER_FETCH_TIMEOUT, follow_redirects=False,
         )
@@ -189,13 +189,14 @@ def stream_check(base_url: str, key: str, native: str, limit: int) -> bool:
 
 def catalog(slug: str, url: str, key: str, *, pricing_url: str | None = None,
             enrich: Callable[[list[Row]], list[Row]] | None = None,
-            catalog_url: str | None = None) -> DirectOpenAIProvider:
+            catalog_url: str | None = None, prompt: str = "Reply with only PONG.") -> DirectOpenAIProvider:
     return DirectOpenAIProvider(DirectOpenAIProviderSpec(
         slug=slug, base_url=url, api_key_env=key, explicit_model_map={},
         catalog_url=catalog_url, pricing_source_url=pricing_url,
         model_id_resolver=lambda mid: public_id(slug, mid),
         normalize_rows=lambda rows: normalize(slug, enrich(rows) if enrich else rows),
-        canary_max_tokens=256, canary_prompt="Reply with only PONG.", canary_expected_content="PONG",
+        canary_max_tokens=256, canary_prompt=prompt, canary_expected_content="PONG",
         canary_require_usage=True, canary_require_message=True, canary_require_model_match=True,
-        canary_batch_limit=8, stream_check=stream_check,
+        canary_batch_limit=8,
+        stream_check=lambda url, token, mid, limit: stream_check(url, token, mid, limit, prompt=prompt),
     ), manifest_path=Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models" / f"{slug}.json")

@@ -70,6 +70,7 @@ def test_discover_and_serve_new_second_page_model(monkeypatch, tmp_path, module,
 
     def post(url, **kwargs):
         assert kwargs["json"]["model"] == native
+        assert kwargs["json"]["messages"] == [{"role": "user", "content": spec.canary_prompt}]
         if kwargs["json"]["stream"]:
             assert kwargs["json"]["stream_options"]["include_usage"] is True
             return httpx.Response(200, text="\n".join(_events(native)))

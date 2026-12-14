@@ -43,7 +43,7 @@ def text_prices(rows: list[Row]) -> list[Row]:
 SLUG = "liquid"
 MANIFEST_STALE_FALLBACK = True
 CATALOG = catalog(SLUG, "https://api.liquid.ai/openai/v1", "LIQUID_API_KEY",
-                  pricing_url=RATE_CARD, enrich=text_prices)
+                  pricing_url=RATE_CARD, enrich=text_prices, prompt="Reply exactly PONG")
 MANIFEST_PATH = CATALOG.manifest_path
 UPSTREAM_ID_MAP = CATALOG.upstream_id_map
 fetch = CATALOG.fetch
