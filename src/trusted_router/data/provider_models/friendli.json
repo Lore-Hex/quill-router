@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for FriendliAI serverless Model API routes. Verified against https://api.friendli.ai/serverless/v1/models on 2026-06-22.",
   "provider": "friendli",
   "source": "https://api.friendli.ai/serverless/v1/models",
-  "generated_at": "2026-12-14T09:13:01Z",
+  "generated_at": "2026-12-14T11:29:30Z",
   "model_count": 13,
   "models": [
     {
