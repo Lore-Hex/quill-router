@@ -3,9 +3,11 @@ from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
-from trusted_router.provider_contracts import DREX_DECISIONS
+from trusted_router.provider_contracts import DEEPINFRA_RERANK_ADDITIONS, DREX_DECISIONS
 
-RERANK_NATIVE = frozenset({"Qwen/Qwen3-Reranker-0.6B", "Qwen/Qwen3-Reranker-8B"})
+RERANK_NATIVE = frozenset({
+    "Qwen/Qwen3-Reranker-0.6B", "Qwen/Qwen3-Reranker-8B", *DEEPINFRA_RERANK_ADDITIONS.values(),
+})
 EMBED_NATIVE = frozenset({
     "google/embeddinggemma-2",
     "nvidia/llama-nemotron-embed-vl-1b-v2",

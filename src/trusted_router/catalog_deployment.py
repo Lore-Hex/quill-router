@@ -18,7 +18,9 @@ from trusted_router.provider_contracts import (
     BEDROCK_RUNTIME_PROFILES,
     COHERE_COMMAND_NATIVE,
     DEEPINFRA_ADDITIONAL_AUDIO,
+    DEEPINFRA_RERANK_ADDITIONS,
     DREX_DECISIONS,
+    FAL_SQUARE_IMAGES,
     GCP_METERED_ASR_ROUTES,
     GCP_NATIVE_SPEECH,
     MINIMAX_SPEECH_28,
@@ -68,7 +70,9 @@ def unavailable_gateway_routes() -> frozenset[tuple[str, str]]:
     })
 
 
-_QUALIFIED_IMAGE_ORIGINS = {
+_QUALIFIED_NATIVE_ORIGINS = {
+    **{("fal", mid): spec[0] for mid, spec in FAL_SQUARE_IMAGES.items()},
+    **{("deepinfra", mid): native for mid, native in DEEPINFRA_RERANK_ADDITIONS.items()},
     ("krea", "krea/krea-2-large"): "krea/krea-2/large",
     ("krea", "krea/krea-2-medium-turbo"): "krea/krea-2/medium-turbo",
     ("recraft", "recraft/recraft-v4.1-flash-v2"): "recraftv4_1_flash_v2",
@@ -118,7 +122,7 @@ def _runtime_catalog_available(endpoint: ModelEndpoint, control_plane_region: st
     if endpoint.provider == "alibaba" and endpoint.model_id in ALIBABA_IMAGES:
         if endpoint.usage_type != "Credits" or endpoint.upstream_id != ALIBABA_IMAGES[endpoint.model_id][0]:
             return False
-    native = _QUALIFIED_IMAGE_ORIGINS.get((endpoint.provider, endpoint.model_id))
+    native = _QUALIFIED_NATIVE_ORIGINS.get((endpoint.provider, endpoint.model_id))
     if native is not None and (endpoint.usage_type != "Credits" or endpoint.upstream_id != native):
         return False
     if endpoint.provider == "cohere" and endpoint.model_id.removeprefix("cohere/") in COHERE_COMMAND_NATIVE:

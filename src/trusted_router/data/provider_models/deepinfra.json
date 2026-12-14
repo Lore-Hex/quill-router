@@ -3,7 +3,7 @@
   "provider": "deepinfra",
   "source": "https://api.deepinfra.com/v1/openai/models",
   "generated_at": "2026-12-14T11:29:30Z",
-  "model_count": 148,
+  "model_count": 151,
   "models": [
     {
       "id": "z-ai/glm-5.2",
@@ -4182,6 +4182,69 @@
       "context_length": 512,
       "pricing_source": "https://api.deepinfra.com/models/list",
       "input_token_price_per_m": 5000,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "llama-nemotron-rerank-vl-1b-v2",
+      "title": "nvidia/llama-nemotron-rerank-vl-1b-v2",
+      "model_type": "rerank",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "scores"
+      ],
+      "endpoints": [
+        "rerank"
+      ],
+      "status": 1,
+      "id": "nvidia/llama-nemotron-rerank-vl-1b-v2",
+      "upstream_id": "nvidia/llama-nemotron-rerank-vl-1b-v2",
+      "pricing_source": "https://api.deepinfra.com/models/list",
+      "context_length": 10240,
+      "input_token_price_per_m": 10000,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Nemotron-3.5-Rerank-8B-BF16",
+      "title": "nvidia/Nemotron-3.5-Rerank-8B-BF16",
+      "model_type": "rerank",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "scores"
+      ],
+      "endpoints": [
+        "rerank"
+      ],
+      "status": 1,
+      "id": "nvidia/nemotron-3.5-rerank-8b-bf16",
+      "upstream_id": "nvidia/Nemotron-3.5-Rerank-8B-BF16",
+      "pricing_source": "https://api.deepinfra.com/models/list",
+      "context_length": 32768,
+      "input_token_price_per_m": 50000,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Qwen3-Reranker-4B",
+      "title": "Qwen/Qwen3-Reranker-4B",
+      "model_type": "rerank",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "scores"
+      ],
+      "endpoints": [
+        "rerank"
+      ],
+      "status": 1,
+      "id": "qwen/qwen3-reranker-4b",
+      "upstream_id": "Qwen/Qwen3-Reranker-4B",
+      "pricing_source": "https://api.deepinfra.com/models/list",
+      "context_length": 32768,
+      "input_token_price_per_m": 25000,
       "output_token_price_per_m": 0
     }
   ],
