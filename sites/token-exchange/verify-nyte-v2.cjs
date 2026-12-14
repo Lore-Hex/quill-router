@@ -43,6 +43,34 @@ for (const width of [360,1280]) {
  assert.equal(await page.locator('.n-ticker-set:visible').count(),1);
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,`still ticker fits at ${width}px`);
 }
+// The ticker takes the latest figures from the daily index file, in every copy of the loop.
+{
+ const tp=await browser.newPage({viewport:{width:1440,height:900}});
+ // Price is the last day; the change compares it with the day seven before.
+ const week=(before,last)=>[1,1,before,1,1,1,1,1,1,last];
+ await tp.route('**/assets/token-index/series.json',r=>r.fulfill({json:{as_of:'2027-01-05',unit:'USD per billion tokens',start:'2025-10-01',
+  series:{ALL:week(1000,1500),AAA:week(2000,2000),A:week(100,90),B:week(50,50.02),C:week(20,18.6)}}}));
+ await tp.goto(base+'/');
+ await tp.waitForFunction(()=>document.querySelector('.n-ticker time').dateTime==='2027-01-05');
+ assert.equal(await tp.locator('.n-ticker time').textContent(),'Jan 5');
+ const sets=await tp.locator('.n-ticker-set').evaluateAll(els=>els.map(el=>el.textContent));
+ assert.equal(sets.length,4);
+ for (const text of sets) for (const part of ['$1,500 / 1B tokens +50.0% 7D','$2,000 0.0%','$90 -10.0%','$50 0.0%','$19 -7.0%']) assert(text.includes(part),`ticker copy shows ${part}`);
+ assert.deepEqual(await tp.locator('.n-ticker-set').first().locator('[data-change]').evaluateAll(els=>els.map(el=>el.className)),['dn up','dn flat','dn down','dn flat','dn down']);
+ assert.equal(await tp.locator('.n-ticker-set').first().locator('[data-change="A"] .n-ticker-sr').textContent(),', down 10.0% over seven days');
+ await tp.close();
+}
+// When the file cannot be read, the ticker keeps the figures it was built with.
+{
+ const tp=await browser.newPage({viewport:{width:1440,height:900}});
+ await tp.route('**/assets/token-index/series.json',r=>r.abort());
+ const built=await (await fetch(base+'/')).text();
+ await tp.goto(base+'/');await tp.waitForTimeout(300);
+ const read=el=>({text:el.textContent,date:el.querySelector('time').dateTime,moves:[...el.querySelectorAll('[data-change]')].map(e=>e.className).join()});
+ const expected=await tp.evaluate(([html,fn])=>(new Function('return '+fn)())(new DOMParser().parseFromString(html,'text/html').querySelector('.n-ticker')),[built,read.toString()]);
+ assert.deepEqual(await tp.locator('.n-ticker').evaluate((el,fn)=>(new Function('return '+fn)())(el),read.toString()),expected);
+ await tp.close();
+}
 await page.emulateMedia({reducedMotion:'no-preference'});
 for (const width of [1440,390]) {
  await page.setViewportSize({width,height:844});
