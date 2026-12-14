@@ -226,7 +226,37 @@ def test_model_page_tags_every_row_tied_for_cheapest(
     monkeypatch.setattr(dashboard, "_model_detail_view", view_with_prices)
     rows = _provider_rows(client.get(f"/models/{model_id}").text)
     assert len(rows) >= 3
-    assert ["md-provider-cheapest" in row for row in rows[:3]] == [True, True, False]
+    assert len([row for row in rows if "md-provider-cheapest" in row]) == 2
+    for row in rows:
+        assert ("md-provider-cheapest" in row) == ('data-sort-price="300000"' in row)
+
+
+def test_model_page_defaults_to_strongest_endpoint_privacy_then_price(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = dashboard._model_detail_view
+
+    def tiered(model, **kwargs):  # type: ignore[no-untyped-def]
+        view = real(model, **kwargs)
+        base = view["endpoints"][0]
+        # Ascending prices, so the lowest privacy level can still be cheapest.
+        view["endpoints"] = [
+            {**base, "provider_slug": f"route-{index}", "privacy_tier": tier,
+             "prompt_microdollars_per_million_tokens": index * 100_000}
+            for index, tier in enumerate((0, 2, 1, 3, 4, 3, 2), start=1)
+        ]
+        return view
+
+    monkeypatch.setattr(dashboard, "_model_detail_view", tiered)
+    soup = BeautifulSoup(client.get("/models/deepseek/deepseek-v3.2").text, "html.parser")
+    assert [b["data-md-sort-key"] for b in soup.select('[data-md-sort] [aria-checked="true"]')] == ["privacy"]
+    rows = soup.select("tr.md-provider")
+    assert [r["id"] for r in rows] == [f"provider-route-{i}" for i in (5, 4, 6, 2, 7, 1, 3)]
+    assert [r["data-sort-privacy"] for r in rows] == ["4", "3", "3", "2", "2", "0", "0"]
+    assert [r.select_one("[data-privacy]")["data-privacy"] for r in rows] == [
+        "trusted", "confidential", "confidential", "zdr", "zdr", "open", "open",
+    ]
+    assert [r["id"] for r in rows if r.select_one(".md-cheapest-tag")] == ["provider-route-1"]
 
 
 def test_model_page_tags_no_row_when_every_row_costs_the_same(

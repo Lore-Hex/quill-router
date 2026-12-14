@@ -315,6 +315,12 @@
   font-size: 15px;
 }
 
+@media (max-width: 374px) {
+  .md-sort-label {
+    display: none;
+  }
+}
+
 .md-sort button {
   min-height: 44px;
   padding: 10px 0 8px;

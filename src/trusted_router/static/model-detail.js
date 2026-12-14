@@ -5,8 +5,8 @@
 // hidden; the script adds .md-js, folds the details and lets the toggle (or a
 // click anywhere on the main row) open one.
 //
-// The sort control: the server renders the rows cheapest first, so without
-// script the table keeps that order and the control stays hidden. Speed sorts
+// The server groups providers by strongest privacy first, then price.
+// Without script the table keeps that order and the control stays hidden. Speed sorts
 // by measured tokens/s (highest first), Latency by measured time to first
 // token (lowest first); rows without a measurement go last, in price order.
 // Each detail row moves with its main row. The quickstart box and chip row
@@ -62,7 +62,7 @@
       if (left === null || right === null) {
         return left === right ? byPrice(a, b) : left === null ? 1 : -1;
       }
-      const diff = key === "throughput" ? right - left : left - right;
+      const diff = key === "throughput" || key === "privacy" ? right - left : left - right;
       return diff || byPrice(a, b);
     });
     ordered.forEach(({ row, detail }) => {

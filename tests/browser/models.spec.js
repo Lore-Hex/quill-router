@@ -1,5 +1,31 @@
 const { expect, test } = require("@playwright/test");
 
+test("model providers default to privacy and keep details paired when sorted", async ({ page }) => {
+  await page.goto("/models/deepseek/deepseek-v4.1-flash-1017");
+  const control = page.getByRole("radiogroup", { name: "Sort providers" });
+  const privacy = control.getByRole("radio", { name: "Privacy" });
+  const price = control.getByRole("radio", { name: "Price" });
+  const rows = page.locator("tr.md-provider");
+  const read = () => rows.evaluateAll((items) => items.map((row) => ({
+    id: row.id, privacy: Number(row.dataset.sortPrivacy), price: Number(row.dataset.sortPrice),
+  })));
+  await expect(privacy).toBeChecked();
+  const initial = await read();
+  expect(new Set(initial.map((r) => r.privacy)).size).toBeGreaterThan(1);
+  expect(initial).toEqual([...initial].sort((a, b) => b.privacy - a.privacy || a.price - b.price));
+  const selected = page.locator("#provider-confidential-ai");
+  await expect(selected).toHaveAttribute("data-sort-privacy", "3");
+  await selected.locator(".md-toggle").click();
+  await price.click();
+  await expect(price).toBeChecked();
+  expect(await read()).toEqual([...initial].sort((a, b) => a.price - b.price));
+  await expect(page.locator("#provider-confidential-ai + #provider-confidential-ai-details")).toBeVisible();
+  await price.press("ArrowLeft");
+  await expect(privacy).toBeChecked();
+  expect(await read()).toEqual(initial);
+  await expect(selected.locator(".md-toggle")).toHaveAttribute("aria-expanded", "true");
+});
+
 test("models explorer prioritizes frontier models and searches immediately", async ({ page }) => {
   await page.goto("/models");
 

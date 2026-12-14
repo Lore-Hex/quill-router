@@ -12,8 +12,13 @@
 <button class="btn primary md-cta{% if extra_class %} {{ extra_class }}{% endif %}" type="button" data-action="open-signin" data-signin-mode="signup"{% if catalog_cta %} data-catalog-cta{% endif %}>Start building</button>
 {%- endmacro %}
 
-{% macro positive_badges(row) -%}
-{% if row.confidential or row.zdr %}<span class="md-badges">{% if row.confidential %}<span class="md-badge md-badge-confidential" data-privacy="confidential" title="Verified provider confidential compute, end-to-end encryption (E2EE), and explicit zero data retention (ZDR).">Verified</span>{% endif %}{% if row.zdr %}<span class="md-badge md-badge-zdr" data-privacy="zdr" title="Zero data retention is a provider retention commitment, separate from confidential compute.">Zero retention</span>{% endif %}</span>{% endif %}
+{% macro privacy_badges(row) -%}
+<span class="md-badges">
+  {% if row.trusted %}<span class="md-badge md-badge-confidential" data-privacy="trusted" title="Verified confidential inference from an operator selected by TrustedRouter for physical security and reliability history.">Trusted</span>
+  {% elif row.confidential %}<span class="md-badge md-badge-confidential" data-privacy="confidential" title="Verified provider confidential compute, end-to-end encryption (E2EE), and explicit zero data retention (ZDR).">Verified</span>{% endif %}
+  {% if row.zdr %}<span class="md-badge md-badge-zdr" data-privacy="zdr" title="Zero data retention is a provider retention commitment, separate from confidential compute.">Zero retention</span>
+  {% else %}<span class="md-badge md-dim" data-privacy="open" title="No confirmed zero data retention commitment.">Open</span>{% endif %}
+</span>
 {%- endmacro %}
 
 {% block hero %}
@@ -327,10 +332,11 @@ print(response.choices[0].message.content)
   {% endif %}
   {% if page.rows %}
   {% if page.rows|length > 1 %}
-  {# model-detail.js reveals this and reorders the rows; Price is the server order. #}
+  {# The initial selection matches the server order, even without script. #}
   <div class="md-sort" role="radiogroup" aria-label="Sort providers" data-md-sort hidden>
     <span class="md-sort-label" aria-hidden="true">Sort by</span>
-    <button type="button" role="radio" aria-checked="true" data-md-sort-key="price">Price</button>
+    <button type="button" role="radio" aria-checked="true" data-md-sort-key="privacy">Privacy</button>
+    <button type="button" role="radio" aria-checked="false" tabindex="-1" data-md-sort-key="price">Price</button>
     {% if page.sort_speed %}<button type="button" role="radio" aria-checked="false" tabindex="-1" data-md-sort-key="throughput">Speed</button>{% endif %}
     {% if page.sort_latency %}<button type="button" role="radio" aria-checked="false" tabindex="-1" data-md-sort-key="latency">Latency</button>{% endif %}
   </div>
@@ -351,14 +357,14 @@ print(response.choices[0].message.content)
     <tbody>
     {% for row in page.rows %}
     {% set endpoint = row.endpoint %}
-    <tr class="md-provider{% if row.cheapest %} md-provider-cheapest{% endif %}" id="provider-{{ endpoint.provider_slug }}" data-sort-price="{{ row.sort_price }}"{% if row.sort_throughput is not none %} data-sort-throughput="{{ row.sort_throughput }}"{% endif %}{% if row.sort_latency is not none %} data-sort-latency="{{ row.sort_latency }}"{% endif %}>
+    <tr class="md-provider{% if row.cheapest %} md-provider-cheapest{% endif %}" id="provider-{{ endpoint.provider_slug }}" data-sort-privacy="{{ row.sort_privacy }}" data-sort-price="{{ row.sort_price }}"{% if row.sort_throughput is not none %} data-sort-throughput="{{ row.sort_throughput }}"{% endif %}{% if row.sort_latency is not none %} data-sort-latency="{{ row.sort_latency }}"{% endif %}>
       <th scope="row" class="md-provider-cell">
         <span class="md-provider-name">
           <img src="{{ endpoint.provider_logo_url }}" alt="{{ endpoint.provider }} logo" width="32" height="32" loading="lazy" decoding="async">
           <span>{{ endpoint.provider }}</span>
           {% if row.cheapest %}<span class="md-cheapest-tag">Cheapest</span>{% endif %}
         </span>
-        {{ positive_badges(row) }}
+        {{ privacy_badges(row) }}
         {% if endpoint.long_prompt_prices %}<span class="md-tier-prices">{% for line in endpoint.long_prompt_prices %}<span>{{ line }}</span>{% endfor %}</span>{% endif %}
         {% if page.token_priced and not model.supports_rerank %}<span class="md-inout" aria-hidden="true">{{ row.input }} in · {{ row.output }} out</span>{% else %}<span class="md-inout" aria-hidden="true">{{ row.input }}</span>{% endif %}
       </th>

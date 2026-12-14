@@ -45,7 +45,9 @@ from trusted_router.catalog import (
     MONITOR_MODEL_ID,
     NATIVE_DECISION_MODEL_IDS,
     PRIVACY_TIER_CONFIDENTIAL,
+    PRIVACY_TIER_STANDARD,
     PRIVACY_TIER_TRUSTED,
+    PRIVACY_TIER_ZERO_RETENTION,
     PROVIDERS,
     TRUSTED_MODEL_ID,
     TRUSTED_PROVIDER_SLUGS,
@@ -59,6 +61,7 @@ from trusted_router.catalog import (
     endpoint_confidential_compute,
     endpoint_e2ee,
     endpoint_meets_privacy_requirement,
+    endpoint_privacy_tier,
     endpoint_provider_policy,
     endpoint_provider_policy_url,
     endpoint_retention_metadata,
@@ -2915,7 +2918,7 @@ def _model_page(
     offer: LaunchOfferFacts | None = None,
 ) -> dict[str, object]:
     """Presentation data for the public model page: short name, hero stats,
-    provider rows with positive privacy badges and cost bars, the agent
+    provider rows with privacy badges and cost bars, the agent
     prompt, and the facts the About paragraph is built from."""
     short_name = _hero_model_name(model)
     # An orchestration's endpoint is its internal selector; the page lists
@@ -2951,12 +2954,8 @@ def _model_page(
     min_total = min(totals, default=0)
     rows: list[dict[str, object]] = []
     for row, total in zip(endpoints, totals, strict=True):
-        zdr = row["provider_zero_data_retention"] is True
-        confidential = (
-            zdr
-            and row["provider_confidential_compute"] is True
-            and row["provider_e2ee"] is True
-        )
+        tier = cast(int, row["privacy_tier"])
+        zdr = tier >= PRIVACY_TIER_ZERO_RETENTION
         cached = cast(list[int], row["cached_prompt_microdollars_per_million_tokens"])
         measured = cast(Mapping[str, object] | None, row["measured"]) or {}
         ttft = measured.get("p50_ttft_ms")
@@ -2969,7 +2968,10 @@ def _model_page(
                 # Every row at the lowest total, unless all rows cost the same.
                 "cheapest": total == min_total and min_total != max_total,
                 "zdr": zdr,
-                "confidential": confidential,
+                "confidential": tier >= PRIVACY_TIER_CONFIDENTIAL,
+                "trusted": tier == PRIVACY_TIER_TRUSTED,
+                # No-store alone is not a ZDR commitment. Group it with Open.
+                "sort_privacy": tier if zdr else PRIVACY_TIER_STANDARD,
                 "input": (
                     _short_dollars(prompt, digits=3) if token_priced
                     else (media_price(model, [str(row["provider_slug"])]) or "Not published") if media
@@ -3000,6 +3002,8 @@ def _model_page(
                 ),
             }
         )
+    # Stable sort preserves the detail view's price/name order within each tier.
+    rows.sort(key=lambda row: cast(int, row["sort_privacy"]), reverse=True)
     zdr_count = sum(1 for row in rows if row["zdr"])
     confidential_names = [
         str(cast(dict[str, object], row["endpoint"])["provider"]) for row in rows if row["confidential"]
@@ -7708,6 +7712,7 @@ def _model_detail_view(
                     endpoint.model_id,
                 ),
                 "attested_gateway": ep_provider.attested_gateway if ep_provider else False,
+                "privacy_tier": endpoint_privacy_tier(endpoint) if ep_provider else PRIVACY_TIER_STANDARD,
                 "provider_zero_data_retention": (
                     endpoint_zero_data_retention(endpoint) if ep_provider else None
                 ),
@@ -7724,10 +7729,8 @@ def _model_detail_view(
                 "measured": measured_by_provider.get(endpoint.provider),
             }
         )
-    # Sort cheapest-first by total prompt+completion price; ties broken by
-    # provider name. This server order is the model page's default; its
-    # sort control (model-detail.js) can reorder the rows by measured
-    # throughput or latency.
+    # Keep shared endpoint data price-first. Only the comparison table
+    # groups these rows by privacy, using this order to break ties.
     endpoint_views.sort(
         key=lambda view: (
             cast(int, view["prompt_microdollars_per_million_tokens"])
