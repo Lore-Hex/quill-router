@@ -284,7 +284,7 @@
   ],
   "source": "https://api.fal.ai/v1/models",
   "pricing_source": "https://api.fal.ai/v1/models/pricing?endpoint_id=fal-ai%2Fflux%2Fschnell",
-  "generated_at": "2026-12-14T20:05:18Z",
+  "generated_at": "2026-12-14T21:48:51Z",
   "price_scale": "microdollars_per_million",
   "model_count": 10
 }
