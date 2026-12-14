@@ -6811,10 +6811,8 @@ def _llms_fit(domain: str) -> list[str]:
             "DeepSeek, Gemma, Kimi, MiniMax, and Qwen next to frontier models."
         ),
         (
-            "- It is a weaker fit when you need free models, zero markup over provider "
-            "prices (the gateway adds 5.5% on text and embeddings), or a signed SOC 2 "
-            f"report today ([status](https://{domain}/legal/soc2-readiness)). A single "
-            "provider called directly avoids the gateway fee and network hop."
+            "- It is a weaker fit when you need free models or a signed SOC 2 "
+            f"report today ([status](https://{domain}/legal/soc2-readiness))."
         ),
         (
             f"- [Dated comparisons with other gateways](https://{domain}/compare), including the "
