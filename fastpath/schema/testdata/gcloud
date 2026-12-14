@@ -91,8 +91,8 @@ case "$command" in
     fi
     if [[ $statement =~ ^CREATE\ TABLE\ ([a-z_]+) ]]; then
       touch "$state/table/${BASH_REMATCH[1]}"
-    elif [[ $statement =~ ^CREATE\ (UNIQUE\ )?INDEX\ ([a-z_]+) ]]; then
-      touch "$state/index/${BASH_REMATCH[2]}"
+    elif [[ $statement =~ ^CREATE\ (UNIQUE\ )?(NULL_FILTERED\ )?INDEX\ ([a-z_]+) ]]; then
+      touch "$state/index/${BASH_REMATCH[3]}"
     elif [[ $statement =~ ^ALTER\ TABLE\ ([a-z_]+)\ ADD\ COLUMN\ ([a-z_]+)\  ]]; then
       [ -e "$state/table/${BASH_REMATCH[1]}" ] || refuse "a column of a table that is not there: $statement"
       [ ! -e "$state/column/${BASH_REMATCH[1]}.${BASH_REMATCH[2]}" ] || refuse "a column that is there: $statement"
