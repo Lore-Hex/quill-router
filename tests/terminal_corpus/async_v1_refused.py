@@ -2332,6 +2332,16 @@ REPLAY_STORAGE_FAULTS: tuple[ReplayStorageFault, ...] = (
         "Asynchronous outbox 100/50 settle with a 75-microdollar reservation and initial credit balance 150 alongside a second open 10-microdollar authorization on the same workspace and key: after the target enqueues, an independent worker calls apply_frozen_settle on the second authorization at 10; the target answers HTTP 202 with booked_by none, no target generation or analytics, reserved 75, usage 10, and the second authorization's rows stored under independent_records.",
     ),
     ReplayStorageFault(
+        "finish_credit_independent_other_auth_app_markup_zero_during_lookup",
+        "settle_outbox_apply._apply_typed",
+        "Ordinary synchronous 100/50 settle with a 75-microdollar reservation and initial credit balance 5000000 alongside a second open 1000000-microdollar app authorization at 0 basis points markup on the same workspace and key: its older-wire outbox intent is drained at 800000 during the first synchronous lookup miss with no payout writes, then the target settles at 75 with final usage 800075 and HTTP 200.",
+    ),
+    ReplayStorageFault(
+        "finish_credit_independent_other_auth_app_markup_500bps_during_lookup",
+        "settle_outbox_apply._apply_typed",
+        "Ordinary synchronous 100/50 settle with a 75-microdollar reservation and initial credit balance 5000000 alongside a second open 1000000-microdollar app authorization at 500 basis points markup on the same workspace and key: its older-wire outbox intent is drained at 800000 during the first synchronous lookup miss, crediting the app owner 26666 via tr_credit_movement and tr_earnings_balance, then the target settles at 75 with final usage 800075 and HTTP 200.",
+    ),
+    ReplayStorageFault(
         "finish_credit_under_hold_payment_claim_recovery_keeps_doc_pause",
         "settle_outbox_apply._apply_typed",
         "Same payment-claim recovery setup with a 1-microdollar adverse refund followed by update_workspace(billing_paused=True): synchronous 75-microdollar settle recovers 1 microdollar, clears replicated shard causes to [] at pause_epoch=2 while preserving document-only migration pause with workspace billing_paused=True, and answers 200 settled.",

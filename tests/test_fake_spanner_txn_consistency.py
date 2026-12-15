@@ -614,3 +614,11 @@ def test_commit_observer_capture_runs_at_boundary_and_isolates_events() -> None:
             db.run_in_transaction(lambda _tx: None)
         db.run_in_transaction(lambda _tx: None)
     assert hooks_seen == ["h-outer", "h-inner", "h-outer"]
+
+    # 5. prepend=True hooks enter ahead of earlier hooks, and run hooks enter before owner resolvers.
+    order: list[str] = []
+    with db.on_transaction_run(lambda _rid, _fn, _tag: order.append("earlier-hook")):
+        with db.transaction_owners(lambda _fn, _tag: order.append("resolver") or None):
+            with db.on_transaction_run(lambda _rid, _fn, _tag: order.append("prepended-hook"), prepend=True):
+                db.run_in_transaction(lambda _tx: order.append("fn"))
+    assert order == ["prepended-hook", "earlier-hook", "resolver", "fn"]

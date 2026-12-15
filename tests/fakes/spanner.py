@@ -95,6 +95,7 @@ _TYPED_DEFAULTS: dict[str, dict[str, Any]] = {
 
 _TYPED_PRIMARY_KEYS: dict[str, tuple[str, ...]] = {
     "tr_credit_balance": ("workspace_id", "shard"),
+    "tr_credit_movement": ("account_id", "movement_id"),
     "tr_earnings_balance": ("user_id", "shard"),
     "tr_user_lifetime_topup": ("user_id",),
     "tr_key_limit": ("key_hash", "shard"),
@@ -525,12 +526,22 @@ class FakeSpannerDatabase:
 
     @contextmanager
     def on_transaction_run(
-        self, hook: Callable[[object, Any, str | None], Any],
+        self,
+        hook: Callable[[object, Any, str | None], Any],
+        *,
+        prepend: bool = False,
     ) -> Iterator[None]:
-        """Enter `hook(run_id, fn, transaction_tag)` around each `run_in_transaction` or `batch` invocation."""
+        """Enter `hook(run_id, fn, transaction_tag)` around each `run_in_transaction` or `batch` invocation.
+
+        `prepend=True` places scope-capture hooks ahead of earlier registered hooks so they bind at run
+        entry before other hooks or owner resolvers can start nested work.
+        """
         token = object()
         with self._commit_lock:
-            self._transaction_run_hooks.append((token, hook))
+            if prepend:
+                self._transaction_run_hooks.insert(0, (token, hook))
+            else:
+                self._transaction_run_hooks.append((token, hook))
         try:
             yield
         finally:
@@ -772,9 +783,9 @@ class FakeSpannerDatabase:
         self.last_read_lock_mode = read_lock_mode
         self.transaction_tags.append(transaction_tag)
         run_id = object()
-        owner = self._resolve_transaction_owner(fn, transaction_tag)
         with ExitStack() as run_stack:
             self._enter_transaction_run(run_stack, run_id, fn, transaction_tag)
+            owner = self._resolve_transaction_owner(fn, transaction_tag)
             for attempt in range(50):
                 txn = _FakeTransaction(self, owner=owner, transaction_tag=transaction_tag, run_id=run_id)
                 try:

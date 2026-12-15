@@ -1935,6 +1935,14 @@ _PINNED_DEFERRED_STORAGE_FAULTS: dict[str, tuple[str, tuple[str, ...]]] = {
         "settle_outbox_apply._apply_typed",
         ("10-microdollar authorization", "after the target enqueues", "HTTP 202", "independent_records"),
     ),
+    "finish_credit_independent_other_auth_app_markup_zero_during_lookup": (
+        "settle_outbox_apply._apply_typed",
+        ("0 basis points markup", "800000", "no payout writes", "800075"),
+    ),
+    "finish_credit_independent_other_auth_app_markup_500bps_during_lookup": (
+        "settle_outbox_apply._apply_typed",
+        ("500 basis points markup", "800000", "26666", "tr_earnings_balance"),
+    ),
     "finish_credit_under_hold_payment_claim_recovery_keeps_doc_pause": (
         "settle_outbox_apply._apply_typed",
         ("update_workspace(billing_paused=True)", "migration pause", "pause_epoch=2", "billing_paused=True"),
