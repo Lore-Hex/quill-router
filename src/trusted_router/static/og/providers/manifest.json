@@ -73,10 +73,10 @@
   },
   "atlas-cloud": {
     "card_version": 2,
-    "model_count": 37,
+    "model_count": 40,
     "name": "Atlas Cloud",
     "privacy": "Policy documented",
-    "route_count": 37,
+    "route_count": 40,
     "route_mode": "Prepaid",
     "slug": "atlas-cloud"
   },
@@ -244,10 +244,10 @@
   },
   "deepinfra": {
     "card_version": 2,
-    "model_count": 113,
+    "model_count": 114,
     "name": "DeepInfra",
     "privacy": "Policy documented",
-    "route_count": 210,
+    "route_count": 212,
     "route_mode": "Prepaid + BYOK",
     "slug": "deepinfra"
   },
@@ -361,10 +361,10 @@
   },
   "google-ai-studio": {
     "card_version": 2,
-    "model_count": 27,
+    "model_count": 26,
     "name": "Google AI Studio",
     "privacy": "Policy documented",
-    "route_count": 44,
+    "route_count": 42,
     "route_mode": "Prepaid + BYOK",
     "slug": "google-ai-studio"
   },
@@ -694,10 +694,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 10,
+    "model_count": 11,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 10,
+    "route_count": 11,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -973,10 +973,10 @@
   },
   "tinfoil": {
     "card_version": 2,
-    "model_count": 14,
+    "model_count": 13,
     "name": "Tinfoil",
     "privacy": "Verified",
-    "route_count": 24,
+    "route_count": 22,
     "route_mode": "Prepaid + BYOK",
     "slug": "tinfoil"
   },
