@@ -6,7 +6,9 @@ attempt's own authorization, admitted: ACCEPTED, the lease's hold kept, as
 Go's own-id check answers it (Landed, docs/design/fast-admission-e2-decide.md
 section 8.4). Another attempt's row under the same idempotency scope, or any
 row under our id that is not ours, still answers as today, and the hold this
-attempt took goes back.
+attempt took goes back. A commit answered with a code that leaves its outcome
+open (Unknown, DataLoss, Cancelled, a deadline) reads our row back by the
+same check and never gives the hold back.
 
 The fault is injected: the first commit applies on the fake server and the
 client is answered Aborted, which the client library's runner retries by
@@ -33,7 +35,15 @@ from typing import Any
 
 import pytest
 from fastapi import HTTPException, Request
-from google.api_core.exceptions import Aborted, AlreadyExists, ServiceUnavailable
+from google.api_core.exceptions import (
+    Aborted,
+    AlreadyExists,
+    Cancelled,
+    DataLoss,
+    DeadlineExceeded,
+    ServiceUnavailable,
+    Unknown,
+)
 from google.cloud.spanner_v1 import _helpers as sdk_helpers
 from google.cloud.spanner_v1 import param_types as spanner_param_types
 from google.cloud.spanner_v1.session import Session
@@ -351,7 +361,14 @@ def test_own_rows_landed_by_a_lost_commit_answer_are_accepted_and_keep_the_hold(
     sdk_db = _attach_sdk_runner(store, database, monkeypatch, multiplexed=multiplexed)
     door = _install_door(monkeypatch)
     calls = _record_authorize_calls(monkeypatch)
-    sdk_db.commit_actions.append(_commit_then_lose_the_answer(database))
+    lost = _commit_then_lose_the_answer(database)
+    snapshots_before_the_read: list[int] = []
+
+    def commit_then_lose_the_answer(staged: _FakeTransaction | None) -> None:
+        snapshots_before_the_read.append(len(database.snapshot_calls))
+        lost(staged)
+
+    sdk_db.commit_actions.append(commit_then_lose_the_answer)
 
     body = _body(key.hash, idempotency_key=presented) if presented else _body(key.hash)
     data = gateway._authorize_gateway_sync(_request(), body, _pilot())["data"]
@@ -360,6 +377,10 @@ def test_own_rows_landed_by_a_lost_commit_answer_are_accepted_and_keep_the_hold(
     # inserts met the first run's rows.
     assert sdk_db.calls == ["batch_dml", "commit", "batch_dml"]
     assert sdk_db.batch_codes == [code_pb2.OK, code_pb2.ALREADY_EXISTS]
+    # The first read after the AlreadyExists is the own-id check's, and it is
+    # strong: a stale snapshot could miss our row and send it to replay().
+    (mark,) = snapshots_before_the_read
+    assert database.snapshot_calls[mark] == {}
     (call,) = calls
     own_id = call["authorization_id"]
     idempotency_key = call["idempotency_key"]
@@ -577,13 +598,14 @@ def test_a_row_under_our_id_in_another_scope_leaves_already_exists_and_rolls_bac
     assert stored is not None and stored.fastpath_envelope == "sealed-other-scope"
 
 
+@SESSIONS
 def test_an_own_row_check_that_cannot_read_keeps_the_hold_and_answers_503(
-    seeded: Any, monkeypatch: pytest.MonkeyPatch,
+    seeded: Any, monkeypatch: pytest.MonkeyPatch, multiplexed: bool,
 ) -> None:
     """After AlreadyExists, the typed row under our id cannot be read: it may
     be our own, so the hold is kept (503, Retry-After), never refunded."""
     store, database, key = seeded
-    sdk_db = _attach_sdk_runner(store, database, monkeypatch)
+    sdk_db = _attach_sdk_runner(store, database, monkeypatch, multiplexed=multiplexed)
     door = _install_door(monkeypatch)
     calls = _record_authorize_calls(monkeypatch)
     lost = _commit_then_lose_the_answer(database)
@@ -611,6 +633,79 @@ def test_an_own_row_check_that_cannot_read_keeps_the_hold_and_answers_503(
     assert sdk_db.calls == ["batch_dml", "commit", "batch_dml"]
     (call,) = calls
     assert list(database.gateway_authorizations) == [call["authorization_id"]]
+    assert [path for path, _sent in door.seen] == ["/v1/authorize"]
+
+
+@SESSIONS
+@pytest.mark.parametrize("applied", [True, False], ids=["applied", "not_applied"])
+@pytest.mark.parametrize(
+    "answer",
+    [Unknown("commit outcome unknown"), DataLoss("commit data loss"), Cancelled("commit cancelled")],
+    ids=["unknown", "data_loss", "cancelled"],
+)
+def test_a_commit_answered_with_an_open_outcome_reads_back_and_never_refunds(
+    seeded: Any, monkeypatch: pytest.MonkeyPatch, answer: Exception, applied: bool, multiplexed: bool,
+) -> None:
+    """Commit answers a code that leaves its outcome open and that the store
+    does not count transient (Spanner answers UNKNOWN when it has lost track
+    of a commit's outcome). The client does not run the callback again for
+    these. Before, the store raised them and the route's catch-all gave the
+    hold back, even when the row had landed. Now they read back as a
+    deadline does: our row is this authorization, admitted; no row of ours
+    is an outcome not known (503, the hold kept)."""
+    store, database, key = seeded
+    sdk_db = _attach_sdk_runner(store, database, monkeypatch, multiplexed=multiplexed)
+    door = _install_door(monkeypatch)
+    calls = _record_authorize_calls(monkeypatch)
+
+    def commit_answered(staged: _FakeTransaction | None) -> None:
+        if applied:
+            assert staged is not None and database._try_commit(staged)
+        raise answer
+
+    sdk_db.commit_actions.append(commit_answered)
+    body = _body(key.hash, idempotency_key=ENCLAVE_KEY)
+    if applied:
+        data = gateway._authorize_gateway_sync(_request(), body, _pilot())["data"]
+        (call,) = calls
+        assert data["authorization_id"] == call["authorization_id"]
+        assert data["idempotent_replay"] is False
+        assert list(database.gateway_authorizations) == [call["authorization_id"]]
+    else:
+        with pytest.raises(HTTPException) as caught:
+            gateway._authorize_gateway_sync(_request(), body, _pilot())
+        assert caught.value.status_code == 503
+        assert (caught.value.headers or {}).get("Retry-After") == "1"
+        assert database.gateway_authorizations == {} and database.reservations == {}
+    assert sdk_db.calls == ["batch_dml", "commit"]
+    assert [path for path, _sent in door.seen] == ["/v1/authorize"]
+
+
+@SESSIONS
+def test_a_deadline_after_our_row_was_settled_keeps_the_hold(
+    seeded: Any, monkeypatch: pytest.MonkeyPatch, multiplexed: bool,
+) -> None:
+    """The read-back after a deadline uses the same own-id check: our row,
+    applied and then settled before the read, is not answered ACCEPTED (it
+    was before); the outcome stays unknown and the hold is kept, as Go
+    answers such a row."""
+    store, database, key = seeded
+    sdk_db = _attach_sdk_runner(store, database, monkeypatch, multiplexed=multiplexed)
+    door = _install_door(monkeypatch)
+    calls = _record_authorize_calls(monkeypatch)
+
+    def commit_settle_then_deadline(staged: _FakeTransaction | None) -> None:
+        assert staged is not None and database._try_commit(staged)
+        (call,) = calls
+        database.gateway_authorizations[call["authorization_id"]]["settled"] = True
+        raise DeadlineExceeded("commit deadline")
+
+    sdk_db.commit_actions.append(commit_settle_then_deadline)
+    with pytest.raises(HTTPException) as caught:
+        gateway._authorize_gateway_sync(_request(), _body(key.hash, idempotency_key=ENCLAVE_KEY), _pilot())
+
+    assert caught.value.status_code == 503
+    assert sdk_db.calls == ["batch_dml", "commit"]
     assert [path for path, _sent in door.seen] == ["/v1/authorize"]
 
 

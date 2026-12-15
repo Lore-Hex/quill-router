@@ -1327,27 +1327,41 @@ Python counts it transient and answers 503 after an empty read-back.
 the request. In practice the client retries `Aborted` until the deadline,
 which then ends the insert as `Unknown`.
 An `AlreadyExists` whose row is our own authorization is `Landed` in Go.
-Python's leased authorize checks the same way: on `AlreadyExists` it reads
-the typed row under its own authorization id (one strong read, without
-`get_gateway_authorization`'s fallback to the legacy entity store, which
-never holds a leased row), and a row naming the reservation id this attempt
-wrote, not settled, is `ACCEPTED` with the hold kept. Any other row goes to
-`replay()`, as before, whose `REPLAY` the route answers by releasing this
-attempt's hold; a read that fails is `LeasedOutcomeUnknown` (the 503, hold
-kept). One row is answered differently from Go: our own row already
-settled is `rowDoubt`, so `Unknown`, in Go, while Python replays it and
-releases the hold; that release moves no money, since the lease's owner
-answers a request's later terminal with its first. (Before the check,
-Python sent its own unsettled row to `replay()` as well, and the route
-released the hold of a request it was admitting.) The case is a callback
-run again after a commit that applied. Go's client runs a callback again
-after codes that can follow such a commit (above). Python's runs it again
-only after `Aborted`, which Spanner documents as applying nothing, and
-resends a commit that met a transport error as the same transaction, so
-for Python the check is defensive. G9 holds Go's with a fault-injection
-test that drops the first commit's answer; `tests/test_fastpath_leased_own_row.py`
-holds Python's by answering an applied commit `Aborted` inside the real
-Spanner client's transaction runner.
+Python's leased authorize checks for its own row too, more narrowly: it
+reads the typed row under its own authorization id (one strong read,
+without `get_gateway_authorization`'s fallback to the legacy entity store,
+which never holds a leased row), and a row naming the reservation id this
+attempt wrote, not settled, is `ACCEPTED` with the hold kept. Python
+compares only the id, that reservation id (fresh to the call, so only our
+own insert writes it) and `settled`; Go compares every column and answers
+a row naming our reservation with other content `Unknown`. Any other row
+goes to `replay()`, as before, whose `REPLAY` the route answers by
+releasing this attempt's hold; a read that fails is `LeasedOutcomeUnknown`
+(the 503, hold kept). Our own row already settled is `rowDoubt`, so
+`Unknown`, in Go, while Python replays it and releases the hold; that
+release moves no money, since the lease's owner answers a request's later
+terminal with its first. (Before the check, Python sent its own unsettled
+row to `replay()` as well, and the route released the hold of a request it
+was admitting.) The case is a callback run again after a commit that
+applied. Go's client runs a callback again after codes that can follow
+such a commit (above). Python's runs it again only after `Aborted`, which
+Spanner documents as applying nothing, and resends a commit that met a
+transport error as the same transaction, so for Python the check is
+defensive. G9 holds Go's with a fault-injection test that drops the first
+commit's answer; `tests/test_fastpath_leased_own_row.py` holds Python's by
+answering an applied commit `Aborted` inside the real Spanner client's
+transaction runner.
+
+The read-back after an outcome left open uses the same check in Python:
+our row, not settled, is `ACCEPTED`; no row, another row under our id, our
+row settled, or a read that fails is `LeasedOutcomeUnknown`, as Go answers
+them. Python reads back after the codes it counts transient (the six of
+`is_transient_store_error`) and after `Unknown`, `DataLoss` and
+`Cancelled`, which leave a commit's outcome open too (Spanner answers
+`UNKNOWN` when it has lost track of a commit's outcome) and which Go's
+table above reads back. Before, those three reached the route's catch-all,
+which released the hold of a row that may have landed, and a settled row
+of ours read back after a deadline was `ACCEPTED`.
 
 **G9 notes.** Classify with `spanner.ErrCode(err)`, which unwraps the
 client's error types, not a raw `status.FromError`. Run the admit, the
