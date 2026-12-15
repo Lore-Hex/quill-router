@@ -564,9 +564,9 @@
         "max_tokens"
       ],
       "routable": true,
-      "input_token_price_per_m": 50000,
-      "output_token_price_per_m": 200000,
-      "cached_input_token_price_per_m": 3000
+      "input_token_price_per_m": 40000,
+      "output_token_price_per_m": 160000,
+      "cached_input_token_price_per_m": 2400
     },
     {
       "display_name": "DeepSeek: DeepSeek V4.1 Flash 1214",
@@ -612,6 +612,6 @@
       "cached_input_token_price_per_m": 3000
     }
   ],
-  "generated_at": "2026-12-15T14:18:06Z",
+  "generated_at": "2026-12-15T16:51:57Z",
   "model_count": 14
 }

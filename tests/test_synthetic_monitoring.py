@@ -2695,6 +2695,92 @@ async def test_probe_and_rotation_pass_runs_independent_blocks_concurrently(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("upload", ["success", "short", "timeout", "stalled"])
+async def test_minute_rotation_fills_only_the_two_intervening_minutes(
+    monkeypatch: pytest.MonkeyPatch, upload: str,
+) -> None:
+    from types import SimpleNamespace
+
+    from trusted_router.synthetic import cli
+
+    settings = Settings(
+        environment="test",
+        synthetic_monitor_api_key="sk-tr-test",  # noqa: S106
+        observer_internal_token="observer-test",  # noqa: S106
+    )
+    monkeypatch.setattr(cli, "get_settings", lambda: settings)
+    for name, value in {
+        "ROTATION_ENABLED": "true", "ROTATION_PER_PASS": "2", "MINUTE_ROTATION": "true",
+        "THROUGHPUT_ENABLED": "false", "THROUGHPUT_ONLY": "false", "RUNS_PER_INVOCATION": "1",
+        "START_DELAY_SECONDS": "0", "REMEDIATOR_URL": "", "BENCHMARK_INGEST_URL": "https://test/ingest",
+    }.items():
+        monkeypatch.setenv("TR_SYNTHETIC_" + name, value)
+
+    clock = 0.0
+    starts: list[float] = []
+    uploads: list[str] = []
+    limits: list[asyncio.Semaphore] = []
+    checks: list[str] = []
+    first = asyncio.Event()
+    second = asyncio.Event()
+    monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=lambda: clock))
+
+    async def sleep(delay: float) -> None:
+        nonlocal clock
+        await first.wait()
+        clock += delay
+
+    async def stream(*args: Any, **kwargs: Any) -> str:
+        checks.append("stream")
+        return "test"
+
+    async def health(**kwargs: Any) -> list[Any]:
+        checks.append("health")
+        limits.append(kwargs["billing_semaphore"])
+        # The first pass is slow: minute two must not wait for it.
+        await asyncio.wait_for(second.wait(), timeout=5)
+        return []
+
+    async def rotation(**kwargs: Any) -> list[str]:
+        assert kwargs["count"] == 2
+        starts.append(clock)
+        limits.append(kwargs["billing_semaphore"])
+        label = "initial" if len(starts) == 1 else "extra"
+        (first if label == "initial" else second).set()
+        return [label, label]
+
+    async def post(client: Any, url: str, token: str, samples: list[str]) -> httpx.Response:
+        nonlocal clock
+        assert url == "https://test/ingest"
+        assert token == settings.observer_internal_token
+        uploads.append(samples[0])
+        recorded = 2
+        if samples[0] == "extra":
+            clock += 65 if upload == "stalled" else 9
+            if upload == "timeout":
+                raise httpx.ReadTimeout("test")
+            if upload == "short":
+                recorded = 1
+        return httpx.Response(200, json={"data": {"recorded": recorded}})
+
+    async def route_health(*args: Any, **kwargs: Any) -> None:
+        checks.append("route health")
+
+    monkeypatch.setattr(cli.asyncio, "sleep", sleep)
+    monkeypatch.setattr(cli, "streaming_chat_completion_probe", stream)
+    monkeypatch.setattr(cli, "_one_probe_pass", health)
+    monkeypatch.setattr(cli, "rotation_pass", rotation)
+    monkeypatch.setattr(cli, "post_benchmarks", post)
+    monkeypatch.setattr(cli, "_post_route_health_if_due", route_health)
+    assert await cli.run() == (0 if upload == "success" else 1)
+    assert starts == ([0, 60] if upload == "stalled" else [0, 60, 120])
+    assert uploads.count("initial") == 1
+    assert uploads.count("extra") == len(starts) - 1
+    assert checks == ["stream", "health", "route health"]
+    assert len(set(limits)) == 1
+
+
+@pytest.mark.asyncio
 async def test_probe_and_rotation_share_one_billing_concurrency_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

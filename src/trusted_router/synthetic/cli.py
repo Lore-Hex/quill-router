@@ -319,9 +319,10 @@ async def _probe_and_rotation_pass(
     throughput_timeout_ceiling_seconds: float = _DEFAULT_THROUGHPUT_TIMEOUT_CEILING_SECONDS,
     throughput_interval_seconds: int = _DEFAULT_THROUGHPUT_INTERVAL_SECONDS,
     billing_concurrency: int = DEFAULT_SYNTHETIC_BILLING_CONCURRENCY,
+    billing_semaphore: asyncio.Semaphore | None = None,
     throughput_errors: list[BaseException] | None = None,
 ) -> tuple[list[SyntheticProbeSample], list[ProviderBenchmarkSample]]:
-    billing_semaphore = asyncio.Semaphore(max(1, billing_concurrency))
+    billing_semaphore = billing_semaphore or asyncio.Semaphore(max(1, billing_concurrency))
     probe_task = asyncio.create_task(
         _one_probe_pass(
             settings=settings,
@@ -724,7 +725,46 @@ async def run_shadow_probe(*, once: bool = False, no_ingest: bool = False,
             output.close()
 
 
+async def _minute_rotations(
+    *, start: float, settings: Settings, monitor_region: str, api_key: str,
+    observer_token: str, benchmark_url: str, timeout: httpx.Timeout,
+    rng: random.Random, limiter: asyncio.Semaphore,
+) -> bool:
+    """Fill only the two minutes between regional health passes."""
+    ok = True
+    for offset in (60, 120):
+        delay = start + offset - time.monotonic()
+        if delay < 0:
+            # A stalled upload must not bunch paid probes together.
+            print(f"missed rotation at +{offset}s", file=sys.stderr)
+            ok = False
+            continue
+        await asyncio.sleep(delay)
+        samples = await rotation_pass(
+            settings=settings, monitor_region=monitor_region, api_key=api_key,
+            timeout=timeout, count=2, rng=rng, billing_semaphore=limiter,
+        )
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                response = await post_benchmarks(client, benchmark_url, observer_token, samples)
+            recorded = response.json()["data"]["recorded"] if response.status_code == 200 else 0
+        except (httpx.HTTPError, ValueError, TypeError, KeyError):
+            recorded = 0
+        accepted = recorded == len(samples) == 2
+        print(f"short rotation +{offset}s: samples={len(samples)} accepted={accepted}", flush=True)
+        ok = ok and accepted
+    return ok
+
+
 async def run(*, expect_stage_d: bool = False) -> int:
+    if not expect_stage_d and _env_flag("TR_SYNTHETIC_MINUTE_ROTATION"):
+        # Don't orphan timed paid probes if the ordinary monitor raises.
+        async with asyncio.TaskGroup() as tasks:
+            return await _run(expect_stage_d=False, minute_tasks=tasks)
+    return await _run(expect_stage_d=expect_stage_d)
+
+
+async def _run(*, expect_stage_d: bool, minute_tasks: asyncio.TaskGroup | None = None) -> int:
     # Taken before any probe runs: whether this invocation owes the hourly
     # full route-health sweep depends on when the scheduler started it.
     invocation_started_at = dt.datetime.now(dt.UTC)
@@ -830,6 +870,15 @@ async def run(*, expect_stage_d: bool = False) -> int:
         0.0,
         float(os.environ.get("TR_SYNTHETIC_START_DELAY_SECONDS", "0")),
     )
+    benchmark_url = os.environ.get(
+        "TR_SYNTHETIC_BENCHMARK_INGEST_URL",
+        f"{control_plane.rstrip('/')}/v1/internal/synthetic/benchmark",
+    )
+    extra_rotations = None
+    if (minute_tasks is not None and not throughput_only and rotation_enabled
+            and (runs_per_invocation != 1 or rotation_per_pass != 2 or throughput_enabled)):
+        print("minute rotation requires one health pass with two short probes", file=sys.stderr)
+        return 2
 
     all_samples: list[SyntheticProbeSample] = []
     benchmark_samples: list[ProviderBenchmarkSample] = []
@@ -941,6 +990,13 @@ async def run(*, expect_stage_d: bool = False) -> int:
         )
     else:
         pass_start_monotonic = time.monotonic()
+        limiter = asyncio.Semaphore(billing_concurrency)
+        if minute_tasks is not None and rotation_enabled and api_key and observer_token:
+            extra_rotations = minute_tasks.create_task(_minute_rotations(
+                start=pass_start_monotonic, settings=settings, monitor_region=monitor_region,
+                api_key=api_key, observer_token=observer_token, benchmark_url=benchmark_url,
+                timeout=timeout, rng=rotation_rng, limiter=limiter,
+            ))
         for pass_idx in range(runs_per_invocation):
             pass_samples, pass_benchmark_samples = await _probe_and_rotation_pass(
                 settings=settings,
@@ -966,6 +1022,7 @@ async def run(*, expect_stage_d: bool = False) -> int:
                 throughput_timeout_ceiling_seconds=throughput_timeout_ceiling_seconds,
                 throughput_interval_seconds=throughput_interval_seconds,
                 billing_concurrency=billing_concurrency,
+                billing_semaphore=limiter,
                 throughput_errors=throughput_errors,
             )
             all_samples.extend(pass_samples)
@@ -1003,10 +1060,6 @@ async def run(*, expect_stage_d: bool = False) -> int:
             print(response.text)
             ok = response.status_code == 200
         if benchmark_samples:
-            benchmark_url = os.environ.get(
-                "TR_SYNTHETIC_BENCHMARK_INGEST_URL",
-                f"{control_plane.rstrip('/')}/v1/internal/synthetic/benchmark",
-            )
             bench_response = await post_benchmarks(client, benchmark_url, observer_token, benchmark_samples)
             print(bench_response.text)
             ok = ok and bench_response.status_code == 200
@@ -1023,6 +1076,8 @@ async def run(*, expect_stage_d: bool = False) -> int:
                 )
     if remediator_task is not None:
         ok = (await remediator_task) and ok
+    if extra_rotations is not None:
+        ok = (await extra_rotations) and ok
     return 0 if ok and not throughput_errors else 1
 
 

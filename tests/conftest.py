@@ -439,11 +439,12 @@ def shadow_deadline_clock(monkeypatch):
 # callback, and the setup call answered 503. The hosted-decide edge-row test
 # posts directly to the async-v1 route, bypassing call()'s clock pin. Under
 # eight-worker load it answered 503 (enqueue_unconfirmed). A 0.7 s delay
-# before enqueue reproduces the failure without this pin.
+# before enqueue reproduces the failure without this pin. The zero-hold decide
+# test posts to the same route, and the same 0.7 s delay answers it 503.
 _SETTLE_HANDLER_BUDGET_FILES = frozenset({
     'test_async_settle_handler.py', 'test_async_settle_proof.py', 'test_async_settle_proof_faults.py',
     'test_async_settle_tier_caps.py', 'test_settle_drain_recovery.py', 'test_missing_key_usage.py',
-    'test_fastpath_edge_rows_settle.py',
+    'test_fastpath_edge_rows_settle.py', 'test_async_settle_decide.py',
 })
 
 

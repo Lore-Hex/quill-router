@@ -1284,8 +1284,8 @@ def settle_atomic(
                 "missing_key_releases": [],
             }
 
-        if res["credit_reserved_micro"] > 0:
-            credit_actual = book_actual if settled_usage_type == "Credits" else 0
+        credit_actual = book_actual if settled_usage_type == "Credits" else 0
+        if res["credit_reserved_micro"] > 0 or credit_actual > 0:
             credit_count = release_credit(
                 transaction,
                 pt,
@@ -1946,7 +1946,7 @@ def _finalize_reaped_reservation_atomic(
         # nothing on the counters is released for it.
         missing_key_releases = []
         if res.get("hold_usage_type") != "RegionalCredits":
-            if res["credit_reserved_micro"] > 0:
+            if res["credit_reserved_micro"] > 0 or actual_micro > 0:
                 credit_count = release_credit(
                     transaction,
                     pt,
@@ -2462,8 +2462,8 @@ def typed_finalize_atomic(
         # commit. Credit goes first so its contention cannot extend the key lock.
         # The `!= 1` raises still abort the whole transaction.
         missing_key_releases = []
-        if not fold_tail and res["credit_reserved_micro"] > 0:
-            credit_actual = book_actual if settled_usage_type == "Credits" or external is not None else 0
+        credit_actual = book_actual if wallet_usage_type == "Credits" else 0
+        if not fold_tail and (res["credit_reserved_micro"] > 0 or credit_actual > 0):
             credit_count = release_credit(
                 transaction,
                 pt,
