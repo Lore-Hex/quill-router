@@ -405,9 +405,9 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 	if windowValid && (l0.WindowEnd.Before(minStart) || l0.WindowEnd.After(startUTC)) {
 		fail("L0 window_end out of range")
 	}
-	// A backlog gauge that rises at every step of the observation is a
-	// liveness regression (fastpath-deploy.md, stop condition (e)); flat and
-	// recovering backlogs are not.
+	// A backlog gauge that never falls across the observation and ends above
+	// where it started is a liveness regression (fastpath-deploy.md, stop
+	// condition (e)), plateaus included; flat and recovering backlogs are not.
 	if len(parsed) >= 3 {
 		for _, g := range []struct {
 			name  string
@@ -417,9 +417,9 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 			{"pending_bytes", func(t Tally) int64 { return t.PendingBytes }},
 			{"oldest_delivery_age_ms", func(t Tally) int64 { return t.OldestDeliveryAgeMs }},
 		} {
-			growing := true
+			growing := g.value(parsed[len(parsed)-1]) > g.value(parsed[0])
 			for i := 1; i < len(parsed) && growing; i++ {
-				growing = g.value(parsed[i]) > g.value(parsed[i-1])
+				growing = g.value(parsed[i]) >= g.value(parsed[i-1])
 			}
 			if growing {
 				fail("monotonically growing " + g.name)

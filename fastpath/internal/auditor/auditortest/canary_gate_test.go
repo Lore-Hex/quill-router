@@ -552,6 +552,11 @@ func TestEvalCanaryGateBacklogGrowthAndCounterOverflow(t *testing.T) {
 		if res := EvalCanaryGate(growing); res.Cleared || !res.HasReason("monotonically growing "+name) {
 			t.Fatalf("%s rising every minute: %+v, want monotonically growing %s", name, res, name)
 		}
+		// Quiet first samples, then growth: never falls, ends higher.
+		plateau := withLines(t, base, func(i int, tl *Tally) { *gauge(tl) = int64(max(i-1, 0)) })
+		if res := EvalCanaryGate(plateau); res.Cleared || !res.HasReason("monotonically growing "+name) {
+			t.Fatalf("%s growing after a plateau: %+v, want monotonically growing %s", name, res, name)
+		}
 		flat := withLines(t, base, func(_ int, tl *Tally) { *gauge(tl) = 5 })
 		if res := EvalCanaryGate(flat); !res.Cleared {
 			t.Fatalf("flat %s did not clear: %+v", name, res)
@@ -562,7 +567,8 @@ func TestEvalCanaryGateBacklogGrowthAndCounterOverflow(t *testing.T) {
 		}
 	}
 
-	// Individually valid counts whose sum wraps int64 to the expected value.
+	// Individually valid counts whose sum wraps int64 to the expected value:
+	// MaxInt64 + MaxInt64 + 2 wraps to 0, matching failures=0 on a quiet line.
 	classes := withLines(t, base, func(i int, tl *Tally) {
 		if i == 3 {
 			tl.FailureClasses = map[string]int64{
@@ -573,9 +579,14 @@ func TestEvalCanaryGateBacklogGrowthAndCounterOverflow(t *testing.T) {
 	if res := EvalCanaryGate(classes); res.Cleared || !res.HasReason("counter overflow in failure_classes") {
 		t.Fatalf("wrapping failure_classes: %+v, want counter overflow", res)
 	}
+	// Bucket successes 1 (active minute) + MaxInt64 + MaxInt64 + 2 wrap to 1,
+	// the SQL row's count, so a wrapping sum would clear.
 	bucket := withLines(t, base, func(_ int, tl *Tally) {
 		if m := tl.WindowEnd.Minute(); tl.WindowEnd.Hour() == 1 && (m == 3 || m == 4) {
 			tl.Attempts, tl.Successes, tl.StatsCallbacks = math.MaxInt64, math.MaxInt64, math.MaxInt64
+		}
+		if tl.WindowEnd.Hour() == 1 && tl.WindowEnd.Minute() == 5 {
+			tl.Attempts, tl.Successes, tl.StatsCallbacks = 2, 2, 2
 		}
 	})
 	if res := EvalCanaryGate(bucket); res.Cleared || !res.HasReason("counter overflow in bucket 2026-12-16T01:10:00Z") {
