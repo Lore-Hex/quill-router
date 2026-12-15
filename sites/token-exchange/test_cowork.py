@@ -14,6 +14,7 @@ class CoworkTests(unittest.TestCase):
             build(root)
             page = (root / "trusted-cowork").read_text()
             self.assertEqual(page, (root / "trusted-cowork.html").read_text())
+            self.assertIn('<meta property="og:title" content="Trusted Cowork · NY Token Exchange">', page)
             self.assertIn("A desktop agent for <em>confidential work.</em>", page)
             self.assertNotIn("v0.6.0-alpha.1/", page)
             self.assertIn('rel="canonical" href="https://nytex.com/trusted-cowork"', page)
