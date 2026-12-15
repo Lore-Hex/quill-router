@@ -3,7 +3,7 @@
 DEEPSEEK_FLASH_1214 = "deepseek/deepseek-v4.1-flash-1214"
 MAPLE_MODEL_ID = "dealignai/deepseek-v4.1-flash-1017-uncensored"
 MAPLE_NATIVE_ID = "deepseek-v4-1-flash-1017-uncensored"
-MAPLE_FLASH_1214_MODEL_ID = "deepseek/deepseek-v4.1-flash-1214"
+MAPLE_FLASH_1214_MODEL_ID = DEEPSEEK_FLASH_1214
 MAPLE_FLASH_1214_NATIVE_ID = "deepseek-v4-1-flash-1214"
 MAPLE_ERGO_MODEL_ID = "amazon/ergo"
 MAPLE_ERGO_NATIVE_ID = "ergo"

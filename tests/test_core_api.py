@@ -634,9 +634,11 @@ def test_embeddings_and_model_endpoints(
     rows = models.json()["data"]
     embedding_ids = {row["id"] for row in rows}
     assert {"openai/text-embedding-3-large", "cohere/embed-v4.0"} <= embedding_ids
-    # OpenAI, AI Studio, Together, and Cohere are all represented. Vertex
-    # remains absent until its native embedding adapter is implemented.
-    assert {"openai", "google-ai-studio", "together", "cohere"} <= {
+    # Together retired its last embedding route. The same ID now serves on DeepInfra.
+    e5 = next(row for row in rows if row["id"] == "intfloat/multilingual-e5-large-instruct")
+    assert e5["trustedrouter"]["provider"] == "deepinfra"
+    assert e5["trustedrouter"]["prepaid_available"] is True
+    assert {"openai", "google-ai-studio", "deepinfra", "cohere"} <= {
         row["trustedrouter"]["provider"] for row in rows
     }
     assert "google-vertex" not in {
