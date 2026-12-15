@@ -7653,14 +7653,26 @@ def test_aged_leased_settle_zero_reap_commits_under_mark_transaction_fence(
     in_mark = {"active": False}
     injected = {"done": False}
     aborts = {"n": 0}
+    mark_after_state: tuple[Any, ...] | None = None
 
     def wrapped_mark(self: SpannerSettleOutbox, authorization_id: str, *args: Any, **kwargs: Any) -> str | None:
+        nonlocal mark_after_state
         if authorization_id == env.auth.id and not kwargs.get("done", False):
             in_mark["active"] = True
             try:
-                return orig_mark(self, authorization_id, *args, **kwargs)
+                res = orig_mark(self, authorization_id, *args, **kwargs)
             finally:
                 in_mark["active"] = False
+            snap = env.db.settle_outbox.get((authorization_id, "settle"))
+            if snap is not None and mark_after_state is None:
+                mark_after_state = (
+                    snap.get("status"),
+                    snap.get("attempts"),
+                    snap.get("lease_owner"),
+                    snap.get("last_error"),
+                    snap.get("settle_body") is not None,
+                )
+            return res
         return orig_mark(self, authorization_id, *args, **kwargs)
 
     def race_before_mark_commit(self: Any, txn: Any) -> bool:
@@ -7681,9 +7693,11 @@ def test_aged_leased_settle_zero_reap_commits_under_mark_transaction_fence(
         elif path == "fast_worker":
             _drain_async(limit=1, concurrency=1)
         else:
-            with pytest.raises(HTTPException) as caught:
-                call(env.pair, env.body, synchronous=True)
-            assert caught.value.status_code == 503
+            sync_resp = call(env.pair, env.body, synchronous=True)
+            assert sync_resp.status_code == 200
+            sync_view = json.loads(sync_resp.body)["data"]["trusted_router_settlement"]
+            assert sync_view["settlement_status"] == "refunded"
+            assert sync_view["cost_microdollars"] == 0
 
     assert injected["done"] is True
     assert aborts["n"] == 1
@@ -7694,6 +7708,17 @@ def test_aged_leased_settle_zero_reap_commits_under_mark_transaction_fence(
     if with_generation:
         assert after.status == "done"
         assert (len(_generations(env.db)), len(_activities(env.db, "ws-v1")), len(_benchmarks(env.db))) == (1, 1, 1)
+    elif path == "async_sync":
+        # Guarded mark released the row instead of dead-lettering it, and the
+        # post-resolution read in _finish reconciled the outstanding zero-reap
+        # generation before returning 200.
+        assert mark_after_state == ("pending", 7, None, "zero-reap reconciliation pending", True)
+        assert after.status == "done"
+        assert after.settle_body is None
+        assert (len(_generations(env.db)), len(_activities(env.db, "ws-v1")), len(_benchmarks(env.db))) == (1, 1, 1)
+        assert env.db.gateway_authorizations[env.auth.id]["finalized_generation_id"] == (
+            generation_id_for_authorization(env.auth.id)
+        )
     else:
         assert after.status == "pending"
         assert after.attempts == 7
@@ -7703,13 +7728,9 @@ def test_aged_leased_settle_zero_reap_commits_under_mark_transaction_fence(
         if path == "legacy_drain":
             second = settle_outbox_drain.drain_settle_outbox(10, settings=env.cfg)
             assert second["outcomes"] == {ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE: 1}
-        elif path == "fast_worker":
+        else:
             second = _drain_async(concurrency=1)
             assert second["outcomes"] == {ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE: 1}
-        else:
-            retry_resp = call(env.pair, env.body, synchronous=True)
-            assert retry_resp.status_code == 200
-            assert json.loads(retry_resp.body)["data"]["trusted_router_settlement"]["settlement_status"] == "refunded"
         final = outbox.get(env.auth.id, "settle")
         assert final is not None and final.status == "done"
         assert (len(_generations(env.db)), len(_activities(env.db, "ws-v1")), len(_benchmarks(env.db))) == (1, 1, 1)
@@ -8110,3 +8131,800 @@ def test_finish_done_settle_beside_zero_reap_without_generation_returns_unreadab
             assert view["settlement_status"] == "refunded"
             assert view["cost_microdollars"] == 0
     assert (len(_generations(env.db)), len(_activities(env.db, "ws-v1")), len(_benchmarks(env.db))) == (0, 0, 0)
+
+
+# -- Round 16: authoritative post-resolution read in _finish -----------------
+
+
+def _load_pinned_main_apply() -> dict[str, Any]:
+    import ast
+    from pathlib import Path
+
+    from tests.test_async_settle_drain_oracle import PINS
+    from tests.test_authorize_hold_time import _ast_sha256
+    from trusted_router.services import settle_outbox_apply
+
+    name = "async_drain_settle_outbox_apply_main.txt"
+    path = Path(__file__).parent / "fakes" / name
+    source = path.read_text()
+    assert _ast_sha256(ast.parse(source)) == PINS[name]
+    ns = dict(vars(settle_outbox_apply))
+    exec(compile(source, str(path), "exec"), ns)  # noqa: S102 - pinned fixture execution
+    return ns
+
+
+def _make_main_finish_reference(frozen_apply: dict[str, Any]) -> Any:
+    from trusted_router.services import async_settle_handler
+
+    def _main_finish(row: SettleOutboxRow, outbox: SpannerSettleOutbox | None, *, surface: str) -> Any:
+        assert outbox is not None
+        existing = outbox.get(row.authorization_id, row.intent_kind)
+        if existing is not None:
+            if existing.async_version != 1 or existing.payload_hash != row.payload_hash:
+                raise async_settle_handler.api_error(
+                    409, "Settlement intent already exists with a different payload", "conflict",
+                )
+            row = dataclasses.replace(existing, lease_owner=None, leased_until=None)
+            if row.status == "release_approved":
+                raise async_settle_handler.api_error(409, "Settlement intent has been abandoned", "conflict")
+            if not settle_outbox_drain.attach_missing_refill(row, outbox, surface):
+                raise async_settle_handler.unavailable("refill_unattached")
+            if row.status == "done":
+                result = async_settle_handler.response(row, duplicate=True)
+                if result.status_code == 200:
+                    return result
+                raise async_settle_handler.unavailable("done_row_unreadable")
+        outcome = frozen_apply["apply_frozen_settle"](row)
+        settle_outbox_drain.note_refill_after_apply(row, outcome)
+        current = outbox.get(row.authorization_id, row.intent_kind)
+        if current is not None and current.payload_hash != row.payload_hash:
+            raise async_settle_handler.api_error(
+                409, "Settlement intent already exists with a different payload", "conflict",
+            )
+        settle_outbox_drain._resolve_row(outbox, row, outcome, error_note=None)
+        result = async_settle_handler.response(row, duplicate=True)
+        if result.status_code != 200:
+            if isinstance(outcome, frozen_apply["LeaseRecordedOutcome"]):
+                raise async_settle_handler.unavailable("lease_recorded")
+            exc = async_settle_handler.unavailable("finish_unconfirmed")
+            if row.intent_kind == "settle" and isinstance(outcome, frozen_apply["FrontDoorFailedOutcome"]):
+                raise async_settle_handler.SettleFrontDoorFailed(exc, authorization_id=row.authorization_id)
+            raise exc
+        return result
+
+    return _main_finish
+
+
+def _freeze_round16_clock(
+    monkeypatch: pytest.MonkeyPatch,
+    base_dt: dt.datetime,
+    *extra_namespaces: dict[str, Any],
+) -> str:
+    from trusted_router.services import settle_outbox_apply
+
+    base_iso = base_dt.isoformat().replace("+00:00", "Z")
+
+    class _FrozenDatetime(dt.datetime):
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:
+            return base_dt if tz is not None else base_dt.replace(tzinfo=None)
+
+    frozen_dt = SimpleNamespace(datetime=_FrozenDatetime, timedelta=dt.timedelta, UTC=dt.UTC)
+    monkeypatch.setattr(storage_gcp_settle_outbox, "_iso_now", lambda: base_iso)
+    monkeypatch.setattr(storage_gcp_async_settle, "_iso_now", lambda: base_iso)
+    monkeypatch.setattr(
+        storage_gcp_settle_outbox,
+        "_iso_after_seconds",
+        lambda s: (base_dt + dt.timedelta(seconds=s)).isoformat().replace("+00:00", "Z"),
+    )
+    monkeypatch.setattr(storage_models, "iso_now", lambda: base_iso)
+    monkeypatch.setattr(storage_models, "utcnow", lambda: base_dt)
+    monkeypatch.setattr(storage_gcp, "dt", frozen_dt)
+    monkeypatch.setattr(settle_outbox_apply, "dt", frozen_dt)
+    monkeypatch.setattr(settle_outbox_drain, "dt", frozen_dt)
+    monkeypatch.setattr(settle_outbox_worker, "dt", frozen_dt)
+    monkeypatch.setattr(storage_gcp_settle_outbox.uuid, "uuid4", lambda: SimpleNamespace(hex="fixed-r16-owner"))
+    for ns in extra_namespaces:
+        ns["dt"] = frozen_dt
+    return base_iso
+
+
+def _install_competing_front_door(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    first_settle_answer: str,
+) -> list[str]:
+    import httpx
+
+    seen: list[str] = []
+    settle_calls = {"n": 0}
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        if request.url.path == "/v1/settle":
+            settle_calls["n"] += 1
+            if settle_calls["n"] == 1:
+                if first_settle_answer == "recorded":
+                    return httpx.Response(200, json={"Status": "recorded"})
+                if first_settle_answer == "failed":
+                    return httpx.Response(200, json={"Status": "failed"})
+                if first_settle_answer == "timeout":
+                    raise httpx.ReadTimeout("slow", request=request)
+                raise AssertionError(f"unexpected answer: {first_settle_answer}")
+            return httpx.Response(200, json={"Status": "won", "Kind": "settle", "Charge": 306})
+        if request.url.path == "/v1/refund":
+            return httpx.Response(200, json={"Status": "won", "Kind": "refund", "Charge": 0})
+        raise AssertionError(f"unexpected path: {request.url.path}")
+
+    client = fd.FrontDoorClient(
+        lambda _budget: ("10.0.0.1:8080",),
+        timeout_seconds=1.5,
+        clock=lambda: 0.0,
+        transport=httpx.MockTransport(handle),
+    )
+    monkeypatch.setattr(gateway, "_fastpath_client", client)
+    return seen
+
+
+def _sibling_refund_body(settle_body: dict[str, Any]) -> dict[str, Any]:
+    refund_body = copy.deepcopy(settle_body)
+    refund_body["terminal"]["terminal_kind"] = "refund"
+    refund_body["terminal"]["charge_micro"] = 0
+    return refund_body
+
+
+@pytest.mark.parametrize("competitor", ["fast_worker", "sibling_refund"])
+@pytest.mark.parametrize("answer", ["recorded", "failed", "timeout"])
+@pytest.mark.parametrize("park_succeeds", [False, True])
+def test_finish_competing_settlement_differential_against_main(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    competitor: str,
+    answer: str,
+    park_succeeds: bool,
+) -> None:
+    """Round 16 should-fix 1: when a competing fast worker or ordinary sibling
+    refund settles the authorization while _finish resolves an undecided leased
+    settle (recorded, failed, or ReadTimeout), _finish re-reads authorization
+    state after resolution and matches main's 200 response whether park()
+    succeeds or fails."""
+    import logging
+
+    from trusted_router.services import async_settle_handler
+
+    base_dt = dt.datetime.fromtimestamp(ASYNC_NOW, dt.UTC)
+    frozen_apply = _load_pinned_main_apply()
+    main_finish = _make_main_finish_reference(frozen_apply)
+    env = _setup_env(monkeypatch)
+    env.cfg.service_surface = "internal"
+    refund_body = _sibling_refund_body(env.body)
+    saved_db = {
+        k: copy.deepcopy(v)
+        for k, v in env.db.__dict__.items()
+        if k not in ("_commit_lock", "_ready_barrier")
+    }
+
+    def run_variant(use_main: bool) -> dict[str, Any]:
+        for k, v in saved_db.items():
+            setattr(env.db, k, copy.deepcopy(v))
+        with pytest.MonkeyPatch.context() as clock_patch:
+            _freeze_round16_clock(clock_patch, base_dt, frozen_apply)
+            assert call(env.pair, env.body, synchronous=False).status_code == 202
+            _install_competing_front_door(clock_patch, first_settle_answer=answer)
+
+            orig_park = SpannerSettleOutbox.park
+            fired = {"done": False}
+            park_results: list[bool] = []
+
+            def run_competitor() -> None:
+                if competitor == "fast_worker":
+                    drained = _drain_async(concurrency=1)
+                    assert drained["outcomes"] == {"settled_now": 1}
+                else:
+                    refund_resp = call(env.pair, refund_body, synchronous=True)
+                    assert refund_resp.status_code == 200
+                    refund_view = json.loads(refund_resp.body)["data"]["trusted_router_settlement"]
+                    assert refund_view["settlement_status"] == "refunded"
+                    assert refund_view["cost_microdollars"] == 0
+
+            def wrapped_park(
+                self: SpannerSettleOutbox,
+                authorization_id: str,
+                intent_kind: str,
+                *,
+                lease_owner: str | None,
+                retry_after_seconds: int = 60,
+                note: str = "typed store unavailable",
+            ) -> bool:
+                if authorization_id == env.auth.id and intent_kind == "settle" and not fired["done"]:
+                    fired["done"] = True
+                    if competitor == "fast_worker" and not park_succeeds:
+                        run_competitor()
+                        ok = orig_park(
+                            self,
+                            authorization_id,
+                            intent_kind,
+                            lease_owner=lease_owner,
+                            retry_after_seconds=retry_after_seconds,
+                            note=note,
+                        )
+                    elif competitor == "fast_worker" and park_succeeds:
+                        ok = orig_park(
+                            self,
+                            authorization_id,
+                            intent_kind,
+                            lease_owner=lease_owner,
+                            retry_after_seconds=retry_after_seconds,
+                            note=note,
+                        )
+                        # Make the parked row due so the competing worker completes
+                        # before _finish reads post-resolution authorization state.
+                        env.db.settle_outbox[(env.auth.id, "settle")]["next_attempt_at"] = "2020-01-01T00:00:00Z"
+                        run_competitor()
+                    elif competitor == "sibling_refund" and park_succeeds:
+                        run_competitor()
+                        ok = orig_park(
+                            self,
+                            authorization_id,
+                            intent_kind,
+                            lease_owner=lease_owner,
+                            retry_after_seconds=retry_after_seconds,
+                            note=note,
+                        )
+                    else:
+                        run_competitor()
+                        outbox = SpannerSettleOutbox(env.db, _ParamTypes, async_fence=True)
+                        pending = outbox.get(env.auth.id, "settle")
+                        assert pending is not None
+                        assert len(outbox.claim_candidates([pending], lease_seconds=60)) == 1
+                        ok = orig_park(
+                            self,
+                            authorization_id,
+                            intent_kind,
+                            lease_owner=lease_owner,
+                            retry_after_seconds=retry_after_seconds,
+                            note=note,
+                        )
+                    park_results.append(ok)
+                    return ok
+                return orig_park(
+                    self,
+                    authorization_id,
+                    intent_kind,
+                    lease_owner=lease_owner,
+                    retry_after_seconds=retry_after_seconds,
+                    note=note,
+                )
+
+            caplog.clear()
+            with (
+                pytest.MonkeyPatch.context() as patch,
+                caplog.at_level(logging.WARNING, logger="trusted_router.services.async_settle_handler"),
+            ):
+                patch.setattr(SpannerSettleOutbox, "park", wrapped_park)
+                if use_main:
+                    patch.setattr(async_settle_handler, "_finish", main_finish)
+                resp = call(env.pair, env.body, synchronous=True)
+
+        assert fired["done"] is True
+        assert park_results == [park_succeeds]
+        unavailable_logs = [
+            r.getMessage() for r in caplog.records if "async_settle.unavailable" in r.getMessage()
+        ]
+        auth_row = env.db.gateway_authorizations[env.auth.id]
+        intent_row = env.db.settle_outbox[(env.auth.id, "settle")]
+        return {
+            "status_code": resp.status_code,
+            "body": json.loads(resp.body),
+            "unavailable_logs": unavailable_logs,
+            "auth_settled": auth_row["settled"],
+            "auth_outcome": auth_row["finalization_outcome"],
+            "auth_cost": auth_row["finalized_cost_microdollars"],
+            "auth_zero_reap_at": auth_row.get("zero_reap_at"),
+            "intent_status": intent_row["status"],
+            "intent_last_error": intent_row["last_error"],
+            "intent_next_attempt_at": intent_row["next_attempt_at"],
+            "intent_lease_owner": intent_row["lease_owner"],
+            "generation_count": len(_generations(env.db)),
+            "money": env.money_snapshot(),
+        }
+
+    expected = run_variant(use_main=True)
+    actual = run_variant(use_main=False)
+    assert actual == expected
+    assert actual["status_code"] == 200
+    assert actual["unavailable_logs"] == []
+    view = actual["body"]["data"]["trusted_router_settlement"]
+    if competitor == "fast_worker":
+        assert view["settlement_status"] == "settled"
+        assert view["cost_microdollars"] == 306
+        assert actual["generation_count"] == 1
+        assert actual["intent_status"] == "done"
+    else:
+        assert view["settlement_status"] == "refunded"
+        assert view["cost_microdollars"] == 0
+        assert actual["generation_count"] == 0
+        assert actual["intent_status"] == "pending"
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected_reason", "expected_frontdoor_failed"),
+    [
+        ("recorded", "lease_recorded", False),
+        ("failed", "finish_unconfirmed", True),
+        ("timeout", "finish_unconfirmed", False),
+    ],
+)
+def test_finish_uncontested_undecided_leased_matches_main_503(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    answer: str,
+    expected_reason: str,
+    expected_frontdoor_failed: bool,
+) -> None:
+    """Control for round 16 should-fix 1: without a competing writer, _finish
+    keeps main's exact 503 reason, SettleFrontDoorFailed class, and parked row."""
+    import logging
+
+    from trusted_router.services import async_settle_handler
+
+    base_dt = dt.datetime.fromtimestamp(ASYNC_NOW, dt.UTC)
+    frozen_apply = _load_pinned_main_apply()
+    main_finish = _make_main_finish_reference(frozen_apply)
+
+    def run_variant(use_main: bool) -> dict[str, Any]:
+        env = _setup_env(monkeypatch)
+        env.cfg.service_surface = "internal"
+        with pytest.MonkeyPatch.context() as patch:
+            _freeze_round16_clock(patch, base_dt, frozen_apply)
+            assert call(env.pair, env.body, synchronous=False).status_code == 202
+            _install_racing_front_door(patch, answer=answer)
+            caplog.clear()
+            with caplog.at_level(logging.WARNING, logger="trusted_router.services.async_settle_handler"):
+                if use_main:
+                    patch.setattr(async_settle_handler, "_finish", main_finish)
+                with pytest.raises(HTTPException) as caught:
+                    call(env.pair, env.body, synchronous=True)
+        intent_row = env.db.settle_outbox[(env.auth.id, "settle")]
+        return {
+            "status_code": caught.value.status_code,
+            "is_frontdoor_failed": isinstance(caught.value, async_settle_handler.SettleFrontDoorFailed),
+            "unavailable_logs": [
+                r.getMessage() for r in caplog.records if "async_settle.unavailable" in r.getMessage()
+            ],
+            "intent_status": intent_row["status"],
+            "intent_last_error": intent_row["last_error"],
+            "intent_next_attempt_at": intent_row["next_attempt_at"],
+        }
+
+    expected = run_variant(use_main=True)
+    actual = run_variant(use_main=False)
+    assert actual == expected
+    assert actual["status_code"] == 503
+    assert actual["is_frontdoor_failed"] is expected_frontdoor_failed
+    assert actual["unavailable_logs"] == [f"async_settle.unavailable reason={expected_reason}"]
+    assert actual["intent_last_error"] == "fast path undecided"
+
+
+@pytest.mark.parametrize("answer", ["recorded", "failed", "timeout"])
+def test_finish_aged_competing_worker_before_guarded_mark_matches_main(
+    monkeypatch: pytest.MonkeyPatch,
+    answer: str,
+) -> None:
+    """Round 16 should-fix 1: an aged (11,000 s, 7-attempt) synchronous leased
+    settle also returns 200 matching main when a competing worker completes
+    settlement immediately before the guarded mark() runs."""
+    from trusted_router.services import async_settle_handler
+
+    base_dt = dt.datetime.fromtimestamp(ASYNC_NOW, dt.UTC)
+    frozen_apply = _load_pinned_main_apply()
+    main_finish = _make_main_finish_reference(frozen_apply)
+    env = _setup_env(monkeypatch)
+    saved_db = {
+        k: copy.deepcopy(v)
+        for k, v in env.db.__dict__.items()
+        if k not in ("_commit_lock", "_ready_barrier")
+    }
+
+    def run_variant(use_main: bool) -> tuple[int, dict[str, Any], str, int]:
+        for k, v in saved_db.items():
+            setattr(env.db, k, copy.deepcopy(v))
+        with pytest.MonkeyPatch.context() as patch:
+            _freeze_round16_clock(patch, base_dt, frozen_apply)
+            assert call(env.pair, env.body, synchronous=False).status_code == 202
+            created_iso = (base_dt - dt.timedelta(seconds=11_000)).isoformat().replace("+00:00", "Z")
+            env.db.settle_outbox[(env.auth.id, "settle")].update(
+                status="pending",
+                attempts=7,
+                lease_owner=None,
+                leased_until=None,
+                created_at=created_iso,
+                next_attempt_at="2020-01-01T00:00:00Z",
+            )
+            _install_competing_front_door(patch, first_settle_answer=answer)
+            orig_mark = SpannerSettleOutbox.mark
+            fired = {"done": False}
+            mark_results: list[str | None] = []
+
+            def wrapped_mark(self: SpannerSettleOutbox, authorization_id: str, *args: Any, **kwargs: Any) -> str | None:
+                if authorization_id == env.auth.id and not kwargs.get("done", False) and not fired["done"]:
+                    fired["done"] = True
+                    assert _drain_async(concurrency=1)["outcomes"] == {"settled_now": 1}
+                    res = orig_mark(self, authorization_id, *args, **kwargs)
+                    mark_results.append(res)
+                    return res
+                return orig_mark(self, authorization_id, *args, **kwargs)
+
+            patch.setattr(SpannerSettleOutbox, "mark", wrapped_mark)
+            if use_main:
+                patch.setattr(async_settle_handler, "_finish", main_finish)
+            resp = call(env.pair, env.body, synchronous=True)
+
+        assert fired["done"] is True
+        assert mark_results == [None]
+        return (
+            resp.status_code,
+            json.loads(resp.body),
+            env.db.settle_outbox[(env.auth.id, "settle")]["status"],
+            len(_generations(env.db)),
+        )
+
+    expected = run_variant(use_main=True)
+    actual = run_variant(use_main=False)
+    assert actual == expected
+    assert actual[0] == 200
+    assert actual[1]["data"]["trusted_router_settlement"]["settlement_status"] == "settled"
+    assert actual[1]["data"]["trusted_router_settlement"]["cost_microdollars"] == 306
+    assert actual[2] == "done"
+    assert actual[3] == 1
+
+
+@pytest.mark.parametrize("answer", ["recorded", "failed", "timeout"])
+@pytest.mark.parametrize("park_succeeds", [False, True])
+@pytest.mark.parametrize("record_mode", ["already_recorded", "reconcile_ok", "reconcile_fails"])
+def test_finish_newly_visible_zero_reap_after_park_reconciles_before_200(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    answer: str,
+    park_succeeds: bool,
+    record_mode: str,
+) -> None:
+    """Round 16 should-fix 1: if a competing zero-reap refund commits after the
+    pre-resolution read while park() executes, _finish reads the authoritative
+    post-resolution authorization and reconciles any newly visible outstanding
+    generation before returning 200; if recording fails transiently, it returns
+    503 finish_unconfirmed (never 200, never SettleFrontDoorFailed) and writes
+    the 60 s storage park when unleased."""
+    import logging
+
+    from trusted_router.services import async_settle_handler
+
+    base_dt = dt.datetime.fromtimestamp(ASYNC_NOW, dt.UTC)
+    env = _setup_env(monkeypatch)
+    _freeze_round16_clock(monkeypatch, base_dt)
+    assert call(env.pair, env.body, synchronous=False).status_code == 202
+    row = SpannerSettleOutbox(env.db, _ParamTypes, async_fence=True).get(env.auth.id, "settle")
+    assert row is not None
+    _install_racing_front_door(monkeypatch, answer=answer)
+
+    orig_park = SpannerSettleOutbox.park
+    fired = {"done": False}
+    park_results: list[bool] = []
+
+    def wrapped_park(
+        self: SpannerSettleOutbox,
+        authorization_id: str,
+        intent_kind: str,
+        *,
+        lease_owner: str | None,
+        retry_after_seconds: int = 60,
+        note: str = "typed store unavailable",
+    ) -> bool:
+        if authorization_id == env.auth.id and intent_kind == "settle" and not fired["done"]:
+            fired["done"] = True
+            _commit_competing_zero_reap(env, row, with_generation=(record_mode == "already_recorded"))
+            if not park_succeeds:
+                outbox = SpannerSettleOutbox(env.db, _ParamTypes, async_fence=True)
+                pending = outbox.get(env.auth.id, "settle")
+                assert pending is not None
+                assert len(outbox.claim_candidates([pending], lease_seconds=60)) == 1
+        ok = orig_park(
+            self,
+            authorization_id,
+            intent_kind,
+            lease_owner=lease_owner,
+            retry_after_seconds=retry_after_seconds,
+            note=note,
+        )
+        park_results.append(ok)
+        return ok
+
+    caplog.clear()
+    record_attempts: list[str] = []
+
+    def fail_record(_self: Any, authorization_id: str, *_a: Any, **_kw: Any) -> Any:
+        record_attempts.append(authorization_id)
+        raise DeadlineExceeded("transient")
+
+    with (
+        pytest.MonkeyPatch.context() as patch,
+        caplog.at_level(logging.WARNING, logger="trusted_router.services.async_settle_handler"),
+    ):
+        patch.setattr(SpannerSettleOutbox, "park", wrapped_park)
+        if record_mode == "reconcile_fails":
+            patch.setattr(storage_gcp.SpannerStore, "typed_record_zero_reap_settle", fail_record)
+            with pytest.raises(HTTPException) as caught:
+                call(env.pair, env.body, synchronous=True)
+            assert caught.value.status_code == 503
+            assert not isinstance(caught.value, async_settle_handler.SettleFrontDoorFailed)
+        else:
+            resp = call(env.pair, env.body, synchronous=True)
+            assert resp.status_code == 200
+            view = json.loads(resp.body)["data"]["trusted_router_settlement"]
+            assert view["settlement_status"] == "refunded"
+            assert view["cost_microdollars"] == 0
+
+    assert fired["done"] is True
+    assert park_results[0] is park_succeeds
+    stored = SpannerSettleOutbox(env.db, _ParamTypes, async_fence=True).get(env.auth.id, "settle")
+    assert stored is not None
+    if record_mode == "reconcile_fails":
+        assert record_attempts == [env.auth.id]
+        warnings = [r.getMessage() for r in caplog.records if "async_settle.unavailable" in r.getMessage()]
+        assert warnings == ["async_settle.unavailable reason=finish_unconfirmed"]
+        assert (len(_generations(env.db)), len(_activities(env.db, "ws-v1")), len(_benchmarks(env.db))) == (0, 0, 0)
+        assert stored.status == "pending"
+        if park_succeeds:
+            assert stored.last_error == "typed store unavailable"
+            assert stored.next_attempt_at == (base_dt + dt.timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
+        else:
+            assert stored.lease_owner is not None
+    else:
+        assert (len(_generations(env.db)), len(_activities(env.db, "ws-v1")), len(_benchmarks(env.db))) == (1, 1, 1)
+        assert env.db.gateway_authorizations[env.auth.id]["finalized_generation_id"] == (
+            generation_id_for_authorization(env.auth.id)
+        )
+        if record_mode == "reconcile_ok" and park_succeeds:
+            assert stored.status == "done"
+
+
+@pytest.mark.parametrize("answer", ["recorded", "failed", "timeout"])
+def test_finish_second_auth_read_failure_on_unmarked_600s_leased_settle(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    answer: str,
+) -> None:
+    """Round 16 storage-failure ordering case: on an unmarked 600 s old
+    synchronous leased settle, failing the second authorization read with
+    DeadlineExceeded raises 503 transient_store_error on both main and the
+    branch. Main has already parked the row for 300 s (last_error='fast path
+    undecided', p95=0.0, no overdue line). Because the branch performs its
+    pre-resolution read before resolving, failing the second read leaves the
+    row unparked and still due (status='pending', attempts=0, lease_owner=None,
+    leased_until=None, last_error=None, next_attempt_at=created_at, p95=600.0,
+    overdue oldest_seconds=600 backlog=1). Failing the branch's third
+    (post-resolution) authorization read matches main's parked row state."""
+    import logging
+
+    from trusted_router import storage_gcp_async_admission as admission
+    from trusted_router.services import async_settle_handler
+
+    base_dt = dt.datetime.fromtimestamp(ASYNC_NOW, dt.UTC)
+    created_iso = (base_dt - dt.timedelta(seconds=600)).isoformat().replace("+00:00", "Z")
+    parked_iso = (base_dt + dt.timedelta(seconds=300)).isoformat().replace("+00:00", "Z")
+    frozen_apply = _load_pinned_main_apply()
+    main_finish = _make_main_finish_reference(frozen_apply)
+
+    def run_case(*, use_main: bool, fail_on_read: int) -> dict[str, Any]:
+        env = _setup_env(monkeypatch)
+        with pytest.MonkeyPatch.context() as patch:
+            _freeze_round16_clock(patch, base_dt, frozen_apply)
+            assert call(env.pair, env.body, synchronous=False).status_code == 202
+            env.db.settle_outbox[(env.auth.id, "settle")].update(
+                status="pending",
+                attempts=0,
+                lease_owner=None,
+                leased_until=None,
+                created_at=created_iso,
+                next_attempt_at=created_iso,
+                last_error=None,
+            )
+            _install_racing_front_door(patch, answer=answer)
+            orig_read = storage_gcp.SpannerStore.get_gateway_authorization
+            orig_park = SpannerSettleOutbox.park
+            reads = {"n": 0}
+            park_calls: list[tuple[str | None, int, str]] = []
+
+            def fault_read(self: Any, authorization_id: str) -> Any:
+                if authorization_id == env.auth.id:
+                    reads["n"] += 1
+                    if reads["n"] == fail_on_read:
+                        raise DeadlineExceeded(f"auth read {fail_on_read} failed")
+                return orig_read(self, authorization_id)
+
+            def spy_park(
+                self: SpannerSettleOutbox,
+                authorization_id: str,
+                intent_kind: str,
+                *,
+                lease_owner: str | None,
+                retry_after_seconds: int = 60,
+                note: str = "typed store unavailable",
+            ) -> bool:
+                park_calls.append((lease_owner, retry_after_seconds, note))
+                return orig_park(
+                    self,
+                    authorization_id,
+                    intent_kind,
+                    lease_owner=lease_owner,
+                    retry_after_seconds=retry_after_seconds,
+                    note=note,
+                )
+
+            caplog.clear()
+            with caplog.at_level(logging.WARNING):
+                patch.setattr(storage_gcp.SpannerStore, "get_gateway_authorization", fault_read)
+                patch.setattr(SpannerSettleOutbox, "park", spy_park)
+                if use_main:
+                    patch.setattr(async_settle_handler, "_finish", main_finish)
+                with pytest.raises(HTTPException) as caught:
+                    call(env.pair, env.body, synchronous=True)
+
+        assert caught.value.status_code == 503
+        assert caught.value.headers == {"Retry-After": "1"}
+        assert not isinstance(caught.value, async_settle_handler.SettleFrontDoorFailed)
+        assert reads["n"] == fail_on_read
+        handler_warnings = [
+            r.getMessage()
+            for r in caplog.records
+            if r.name == "trusted_router.services.async_settle_handler" and r.levelno == logging.WARNING
+        ]
+        stored = SpannerSettleOutbox(env.db, _ParamTypes, async_fence=True).get(env.auth.id, "settle")
+        assert stored is not None
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            health = admission.publish_health(env.db)
+        overdue = [r.getMessage() for r in caplog.records if admission.UNRESOLVED_OVERDUE_METRIC in r.getMessage()]
+        return {
+            "handler_warnings": handler_warnings,
+            "park_calls": park_calls,
+            "row": (
+                stored.status,
+                stored.attempts,
+                stored.lease_owner,
+                stored.leased_until,
+                stored.last_error,
+                stored.next_attempt_at,
+                stored.created_at,
+                stored.settle_body is not None,
+            ),
+            "p95": health["p95_age_seconds"],
+            "backlog_count": health["backlog_count"],
+            "dead_count": health["dead_count"],
+            "overdue": overdue,
+        }
+
+    main_second = run_case(use_main=True, fail_on_read=2)
+    branch_second = run_case(use_main=False, fail_on_read=2)
+    branch_third = run_case(use_main=False, fail_on_read=3)
+
+    assert main_second["handler_warnings"] == ["async_settle.unavailable reason=transient_store_error"]
+    assert main_second["park_calls"] == [(None, 300, "fast path undecided")]
+    assert main_second["row"] == ("pending", 0, None, None, "fast path undecided", parked_iso, created_iso, True)
+    assert main_second["p95"] == pytest.approx(0.0)
+    assert (main_second["backlog_count"], main_second["dead_count"]) == (1, 0)
+    assert main_second["overdue"] == []
+
+    assert branch_second["handler_warnings"] == ["async_settle.unavailable reason=transient_store_error"]
+    assert branch_second["park_calls"] == []
+    assert branch_second["row"] == ("pending", 0, None, None, None, created_iso, created_iso, True)
+    assert branch_second["p95"] == pytest.approx(600.0)
+    assert (branch_second["backlog_count"], branch_second["dead_count"]) == (1, 0)
+    assert branch_second["overdue"] == [f"metric={admission.UNRESOLVED_OVERDUE_METRIC} oldest_seconds=600 backlog=1"]
+
+    assert branch_third == main_second
+
+
+def test_aged_leased_settle_sync_mark_fence_unrecorded_requires_recording_for_200(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Round 16 nit 1: when an unrecorded zero-reap refund commits inside the
+    guarded mark transaction on synchronous completion, _finish must not return
+    200 while typed_record_zero_reap_settle is failing; it answers 503
+    finish_unconfirmed, keeps the row pending at 7 attempts with the 60 s
+    storage park, and returns 200 only once a later retry records the generation."""
+    import logging
+
+    from trusted_router import storage_gcp_async_admission as admission
+    from trusted_router.services import async_settle_handler
+
+    base_dt = dt.datetime.fromtimestamp(ASYNC_NOW, dt.UTC)
+    env = _setup_env(monkeypatch)
+    _freeze_round16_clock(monkeypatch, base_dt)
+    assert call(env.pair, env.body, synchronous=False).status_code == 202
+    created_iso = (base_dt - dt.timedelta(seconds=11_000)).isoformat().replace("+00:00", "Z")
+    env.db.settle_outbox[(env.auth.id, "settle")].update(
+        status="pending",
+        attempts=7,
+        lease_owner=None,
+        leased_until=None,
+        created_at=created_iso,
+        next_attempt_at="2020-01-01T00:00:00Z",
+    )
+    outbox = SpannerSettleOutbox(env.db, _ParamTypes, async_fence=True)
+    row = outbox.get(env.auth.id, "settle")
+    assert row is not None
+    alerts: list[Any] = []
+    monkeypatch.setattr(settle_outbox_drain, "ops_alert", lambda *a, **kw: alerts.append((a, kw)))
+    _install_racing_front_door(monkeypatch, answer="timeout")
+
+    orig_mark = SpannerSettleOutbox.mark
+    orig_try_commit = type(env.db)._try_commit
+    in_mark = {"active": False}
+    injected = {"done": False}
+    aborts = {"n": 0}
+
+    def wrapped_mark(self: SpannerSettleOutbox, authorization_id: str, *args: Any, **kwargs: Any) -> str | None:
+        if authorization_id == env.auth.id and not kwargs.get("done", False):
+            in_mark["active"] = True
+            try:
+                return orig_mark(self, authorization_id, *args, **kwargs)
+            finally:
+                in_mark["active"] = False
+        return orig_mark(self, authorization_id, *args, **kwargs)
+
+    def race_before_mark_commit(self: Any, txn: Any) -> bool:
+        if self is env.db and in_mark["active"] and not injected["done"]:
+            injected["done"] = True
+            _commit_competing_zero_reap(env, row, with_generation=False)
+            ok = orig_try_commit(self, txn)
+            if not ok:
+                aborts["n"] += 1
+            return ok
+        return orig_try_commit(self, txn)
+
+    caplog.clear()
+    with (
+        pytest.MonkeyPatch.context() as patch,
+        caplog.at_level(logging.WARNING, logger="trusted_router.services.async_settle_handler"),
+    ):
+        patch.setattr(SpannerSettleOutbox, "mark", wrapped_mark)
+        patch.setattr(type(env.db), "_try_commit", race_before_mark_commit)
+        patch.setattr(
+            storage_gcp.SpannerStore,
+            "typed_record_zero_reap_settle",
+            lambda *_a, **_kw: (_ for _ in ()).throw(DeadlineExceeded("transient")),
+        )
+        with pytest.raises(HTTPException) as caught:
+            call(env.pair, env.body, synchronous=True)
+
+    assert injected["done"] is True
+    assert aborts["n"] == 1
+    assert alerts == []
+    assert caught.value.status_code == 503
+    assert not isinstance(caught.value, async_settle_handler.SettleFrontDoorFailed)
+    assert [r.getMessage() for r in caplog.records if "async_settle.unavailable" in r.getMessage()] == [
+        "async_settle.unavailable reason=finish_unconfirmed"
+    ]
+    after = outbox.get(env.auth.id, "settle")
+    assert after is not None
+    assert after.status == "pending"
+    assert after.attempts == 7
+    assert after.lease_owner is None
+    assert after.last_error == "typed store unavailable"
+    assert after.next_attempt_at == (base_dt + dt.timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
+    assert after.settle_body is not None
+    assert (len(_generations(env.db)), len(_activities(env.db, "ws-v1")), len(_benchmarks(env.db))) == (0, 0, 0)
+    assert env.db.gateway_authorizations[env.auth.id].get("finalized_generation_id") is None
+
+    retry_resp = call(env.pair, env.body, synchronous=True)
+    assert retry_resp.status_code == 200
+    assert json.loads(retry_resp.body)["data"]["trusted_router_settlement"]["settlement_status"] == "refunded"
+    final = outbox.get(env.auth.id, "settle")
+    assert final is not None and final.status == "done"
+    assert (len(_generations(env.db)), len(_activities(env.db, "ws-v1")), len(_benchmarks(env.db))) == (1, 1, 1)
+    assert env.db.gateway_authorizations[env.auth.id]["finalized_generation_id"] == (
+        generation_id_for_authorization(env.auth.id)
+    )
+    assert admission.publish_health(env.db)["dead_count"] == 0

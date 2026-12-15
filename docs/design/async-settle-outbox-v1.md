@@ -1289,10 +1289,17 @@ timestamps matching the serialized SQL `@since` and `@until` bounds). Any
 pending row older than 66 seconds that admission's grace read did not cover and
 that is not a verified leased wait is reported as inconclusive through 121
 seconds (it may still be an untouched inline intent within its 60 s grace plus
-the 60 s alert threshold plus 1 s margin) and confirmed overdue only once its
+the 60 s alert threshold plus 1 s margin), and is confirmed overdue once its
 creation age exceeds 121 seconds (when even a row due 60 s after creation is
-over 61 s late). Because the alert makes no read of its own, it notices an
-untouched inline intent only once it is over 121 s old:
+over 61 s late) only when admission also ran a complete 5-to-11,101-second
+leased-wait lookup (requiring `p95 > 5`, no truncation, and at most
+`LEASED_WAIT_ROW_LIMIT` rows in range, described below) or the row has passed
+11,101 seconds. Because the alert makes no read of its own, it notices an
+untouched inline intent once it is over 121 s old only when that leased-wait
+lookup rules out a leased wait; if admission skipped (`p95 <= 5`, for example
+when a larger fresh backlog such as 19 one-second-old rows sits beside one old
+row), failed, or capped the leased-wait lookup, the row stays inconclusive until
+either a complete leased-wait lookup runs or its creation age passes 11,101 s:
 
 ```sql
 SELECT unresolved_at, next_attempt_at FROM tr_settle_outbox@{FORCE_INDEX=tr_settle_outbox_unresolved} WHERE unresolved_at IS NOT NULL AND unresolved_at >= @since AND unresolved_at < @until AND status='pending' AND async_version IS NULL AND attempts=0 AND last_error IS NULL ORDER BY unresolved_at LIMIT @limit

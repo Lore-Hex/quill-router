@@ -473,42 +473,55 @@ def _finish(row: SettleOutboxRow, outbox: SpannerSettleOutbox | None, *, surface
             )
         _resolve_row(outbox, row, target_outcome, error_note=None)
 
+    def _reconcile_outstanding_zero_reap() -> Any:
+        # A competing zero-reap refund committed after the initial read (for
+        # example after an undecided lease answer or during resolution). Write
+        # the records through the one transaction before confirming completion.
+        reconciled, reconcile_auth = _apply_with_zero_reap(row)
+        if reconcile_auth is not None:
+            return reconcile_auth
+        _resolve_finish_row(reconciled)
+        if reconciled == ApplyOutcome.PARK_TYPED_UNAVAILABLE:
+            raise unavailable("finish_unconfirmed")
+        refreshed = STORE.get_gateway_authorization(row.authorization_id)
+        if (
+            refreshed is None
+            or not refreshed.settled
+            or (refreshed.zero_reap_at is not None and refreshed.finalized_generation_id is None)
+        ):
+            raise unavailable("finish_unconfirmed")
+        return refreshed
+
     check_auth_first = (
         outcome == ApplyOutcome.PARK_LEASED_UNDECIDED
         or isinstance(outcome, LeasedUndecidedExpiredOutcome)
     )
-    if not check_auth_first:
-        _resolve_finish_row(outcome)
-    auth = STORE.get_gateway_authorization(row.authorization_id)
-    if _zero_reap_generation_outstanding(row, auth):
-        if outcome == ApplyOutcome.PARK_TYPED_UNAVAILABLE:
-            raise unavailable("finish_unconfirmed")
-        # A competing zero-reap refund committed after the initial read (for
-        # example after an undecided lease answer). Write the records through
-        # the one transaction before confirming completion.
-        reconciled, reconcile_auth = _apply_with_zero_reap(row)
-        if reconcile_auth is not None:
-            auth = reconcile_auth
+    if check_auth_first:
+        # Use this pre-resolution read only to decide whether to reconcile or
+        # which outcome to resolve; answer from the read taken after resolution.
+        pre_auth = STORE.get_gateway_authorization(row.authorization_id)
+        if _zero_reap_generation_outstanding(row, pre_auth):
+            auth = _reconcile_outstanding_zero_reap()
         else:
-            _resolve_finish_row(reconciled)
-            if reconciled == ApplyOutcome.PARK_TYPED_UNAVAILABLE:
-                raise unavailable("finish_unconfirmed")
+            if pre_auth is not None and pre_auth.settled and pre_auth.zero_reap_at is not None:
+                target_outcome: str = (
+                    ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
+                    if row.intent_kind == "settle"
+                    else ApplyOutcome.ALREADY_RELEASED_FREE
+                )
+            else:
+                target_outcome = outcome
+            _resolve_finish_row(target_outcome)
             auth = STORE.get_gateway_authorization(row.authorization_id)
-            if (
-                auth is None
-                or not auth.settled
-                or (auth.zero_reap_at is not None and auth.finalized_generation_id is None)
-            ):
+            if _zero_reap_generation_outstanding(row, auth):
+                auth = _reconcile_outstanding_zero_reap()
+    else:
+        _resolve_finish_row(outcome)
+        auth = STORE.get_gateway_authorization(row.authorization_id)
+        if _zero_reap_generation_outstanding(row, auth):
+            if outcome == ApplyOutcome.PARK_TYPED_UNAVAILABLE:
                 raise unavailable("finish_unconfirmed")
-    elif check_auth_first:
-        if auth is not None and auth.settled and auth.zero_reap_at is not None:
-            _resolve_finish_row(
-                ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
-                if row.intent_kind == "settle"
-                else ApplyOutcome.ALREADY_RELEASED_FREE
-            )
-        else:
-            _resolve_finish_row(outcome)
+            auth = _reconcile_outstanding_zero_reap()
     result = response(row, duplicate=True, _auth=auth)
     if result.status_code != 200:
         if isinstance(outcome, LeaseRecordedOutcome):

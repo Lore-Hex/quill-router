@@ -12,7 +12,7 @@ including actual applies. Compare response bytes, durable state, SQL
 bytes/params/types, transaction grouping, mutations and RPC counts. No
 replacement expected billing algorithm.
 
-Two intentional SQL differences from frozen main are permitted on flag-off rows:
+Three intentional SQL differences from frozen main are permitted on flag-off rows:
 1. Review round 8 must-fix 1 (REVIEW_R8.md) showed that a corrected delivery
    refreshing a still-pending outbox row (ENQ_REFRESHED,
    docs/design/durable-settle-outbox.md section 5.2) after a drain lease
@@ -29,6 +29,21 @@ Two intentional SQL differences from frozen main are permitted on flag-off rows:
    primary-key snapshot read of tr_settle_outbox via SpannerSettleOutbox.get()
    before returning INVALID_ROW so a superseded delivery is released rather
    than dead-lettered.
+3. When an undecided leased settle or refund exceeds
+   _LEASED_UNDECIDED_MAX_AGE_SECONDS (3 hours), two additional primary-key
+   reads of tr_gateway_authorization (CURRENT_READ_AUTH_SQL) guard against a
+   competing zero-reap refund:
+   - services/settle_outbox_apply.py::_reconcile_zero_reap_after_leased_race
+     issues one primary-key snapshot read via STORE.get_gateway_authorization()
+     immediately after the initial authorization snapshot read in
+     apply_frozen_settle() and immediately before the mark transaction, then
+     returns LeasedUndecidedExpiredOutcome(ApplyOutcome.ERROR) when still open.
+   - services/settle_outbox_drain.py::_resolve_row passes guard_zero_reap=True
+     to SpannerSettleOutbox.mark(done=False, ...) for
+     LeasedUndecidedExpiredOutcome, and SpannerSettleOutbox.mark() issues one
+     primary-key transactional read via read_gateway_authorization() inside the
+     same mark transaction, immediately after the full-row outbox read
+     (read_settle_outbox_row()) and immediately before the mark UPDATE.
 
 The oracle derives the expected current trace from the frozen trace by applying
 only those exact substitutions at their exact positions and transaction
@@ -54,11 +69,13 @@ from tests.fakes.spanner import _FakeSnapshot, _FakeTransaction
 from tests.settle_drain_trace import normalize_legacy_drain_trace
 from tests.test_async_settle_handler import env, prepare, row_for
 from tests.test_authorize_hold_time import _ast_sha256
+from tests.zero_reap_read_trace import CURRENT_READ_AUTH_SQL
+from trusted_router import storage_gcp_request_records as request_records
 from trusted_router import storage_gcp_settle_outbox as storage
 from trusted_router.config import Settings
 from trusted_router.services import async_settle, settle_outbox_apply
 from trusted_router.services import settle_outbox_drain as drain
-from trusted_router.services.settle_outbox_apply import ApplyOutcome
+from trusted_router.services.settle_outbox_apply import ApplyOutcome, LeasedUndecidedExpiredOutcome
 
 FROZEN = Path(__file__).parent/'fakes'
 PINS = {
@@ -78,11 +95,25 @@ PINS = {
 # - 'dead': stubbed ApplyOutcome.INVALID_ROW -> mark(done=False, force_dead=True, expected_intent_inputs=...)
 # - 'malformed_json', 'missing_usage_type': real apply_frozen_settle -> _invalid_or_superseded ->
 #   InvalidRowOutcome -> mark(done=False, force_dead=True, expected_intent_inputs=...)
+# - 'aged_leased_settle_expired', 'aged_leased_refund_expired': real
+#   apply_frozen_settle on an 11,000 s leased intent with an undecided front-door
+#   answer -> _reconcile_zero_reap_after_leased_race (one snapshot auth read) ->
+#   LeasedUndecidedExpiredOutcome(ApplyOutcome.ERROR) -> mark(done=False,
+#   expected_intent_inputs=..., guard_zero_reap=True) (one transactional auth
+#   read between the full-row outbox SELECT and the mark UPDATE).
 # Other scenarios do not: 'empty' and 'budget' never reach _resolve_row; 'apply'
 # and 'clamp' resolve ApplyOutcome.SETTLED_NOW via mark(done=True) without
 # expected_intent_inputs; 'park' resolves ApplyOutcome.PARK_TYPED_UNAVAILABLE
 # via outbox.park().
-_MARK_EXPECTED_INPUTS_SCENARIOS = frozenset({'error', 'dead', 'malformed_json', 'missing_usage_type'})
+_AGED_LEASED_EXPIRED_SCENARIOS = frozenset({'aged_leased_settle_expired', 'aged_leased_refund_expired'})
+_MARK_EXPECTED_INPUTS_SCENARIOS = frozenset({
+    'error',
+    'dead',
+    'malformed_json',
+    'missing_usage_type',
+    'aged_leased_settle_expired',
+    'aged_leased_refund_expired',
+})
 _APPLY_INVALID_READ_SCENARIOS = frozenset({'malformed_json', 'missing_usage_type'})
 _FROZEN_CLAIM_UPDATE_SQL = (
     'UPDATE tr_settle_outbox SET lease_owner=@owner, leased_until=@lease, '
@@ -230,6 +261,88 @@ def _expected_current_invalid_apply_read(
     return updated_trace, updated_counts
 
 
+def _expected_current_aged_leased_expired_reads(
+    expected_trace: list[tuple[str, str, tuple[Any, ...], dict[str, Any]]],
+    expected_txn_trace: list[tuple[int, str, str, tuple[Any, ...], dict[str, Any]]],
+    rpc_counts: list[int],
+    *,
+    scenario: str,
+    parameter_types: Any,
+) -> tuple[
+    list[tuple[str, str, tuple[Any, ...], dict[str, Any]]],
+    list[tuple[int, str, str, tuple[Any, ...], dict[str, Any]]],
+    list[int],
+]:
+    """Insert the two zero-reap authorization PK reads for aged undecided leased
+    scenarios at their exact positions and transaction boundaries:
+    1. Snapshot PK read immediately after the initial authorization snapshot read
+       and immediately before the mark transaction.
+    2. Transactional PK read inside the same mark transaction, immediately after
+       the full-row outbox SELECT and immediately before the mark UPDATE.
+    """
+    if scenario not in _AGED_LEASED_EXPIRED_SCENARIOS:
+        return expected_trace, expected_txn_trace, rpc_counts
+
+    claim_positions = [
+        pos for pos, (cls, method, args, _kwargs) in enumerate(expected_trace)
+        if cls == '_FakeTransaction' and method == 'execute_update' and args == (_FROZEN_CLAIM_UPDATE_SQL,)
+    ]
+    auth_snap_positions = [
+        pos for pos, (cls, method, args, _kwargs) in enumerate(expected_trace)
+        if cls == '_FakeSnapshot' and method == 'execute_sql' and args == (CURRENT_READ_AUTH_SQL,)
+    ]
+    mark_read_positions = [
+        pos for pos, (cls, method, args, _kwargs) in enumerate(expected_trace)
+        if cls == '_FakeTransaction' and method == 'execute_sql' and args == (_EXPECTED_MARK_FULL_ROW_READ_SQL,)
+    ]
+    assert len(claim_positions) == 1, f'expected one claim UPDATE in {scenario}: {claim_positions}'
+    assert len(auth_snap_positions) == 1, f'expected one initial auth snapshot read in {scenario}: {auth_snap_positions}'
+    assert len(mark_read_positions) == 1, f'expected one mark SELECT in {scenario}: {mark_read_positions}'
+    claim_pos = claim_positions[0]
+    auth_snap_pos = auth_snap_positions[0]
+    mark_read_pos = mark_read_positions[0]
+    assert claim_pos + 1 == auth_snap_pos, (
+        f'expected initial auth snapshot read immediately after claim ({claim_pos}), got {auth_snap_pos}'
+    )
+    assert auth_snap_pos + 1 == mark_read_pos, (
+        f'expected frozen apply to make no DB calls between initial auth read ({auth_snap_pos}) '
+        f'and mark ({mark_read_pos})'
+    )
+    assert expected_trace[mark_read_pos + 1][:3] == (
+        '_FakeTransaction', 'execute_update', (_FROZEN_MARK_UPDATE_SQL,),
+    )
+    aid = expected_trace[claim_pos][3]['params']['aid']
+    auth_kwargs = {
+        'params': {'authorization_id': aid},
+        'param_types': {'authorization_id': parameter_types.STRING},
+    }
+    assert expected_trace[auth_snap_pos][3] == auth_kwargs, expected_trace[auth_snap_pos][3]
+
+    mark_txn_read_positions = [
+        pos for pos, (_txn_id, cls, method, args, _kwargs) in enumerate(expected_txn_trace)
+        if cls == '_FakeTransaction' and method == 'execute_sql' and args == (_EXPECTED_MARK_FULL_ROW_READ_SQL,)
+    ]
+    assert len(mark_txn_read_positions) == 1, f'expected one mark SELECT in txn trace: {mark_txn_read_positions}'
+    mark_txn_read_pos = mark_txn_read_positions[0]
+    mark_txn_id = expected_txn_trace[mark_txn_read_pos][0]
+    assert expected_txn_trace[mark_txn_read_pos + 1][0] == mark_txn_id
+    assert expected_txn_trace[mark_txn_read_pos + 1][1:4] == (
+        '_FakeTransaction', 'execute_update', (_FROZEN_MARK_UPDATE_SQL,),
+    )
+
+    updated_trace = copy.deepcopy(expected_trace)
+    updated_txn_trace = copy.deepcopy(expected_txn_trace)
+    txn_auth_entry = ('_FakeTransaction', 'execute_sql', (CURRENT_READ_AUTH_SQL,), copy.deepcopy(auth_kwargs))
+    snap_auth_entry = ('_FakeSnapshot', 'execute_sql', (CURRENT_READ_AUTH_SQL,), copy.deepcopy(auth_kwargs))
+    updated_trace.insert(mark_read_pos + 1, txn_auth_entry)
+    updated_trace.insert(auth_snap_pos + 1, snap_auth_entry)
+    updated_txn_trace.insert(mark_txn_read_pos + 1, (mark_txn_id, *copy.deepcopy(txn_auth_entry)))
+    updated_counts = list(rpc_counts)
+    updated_counts[0] += 1  # one additional snapshot_execute_sql_calls
+    updated_counts[1] += 1  # one additional transaction_execute_sql_calls
+    return updated_trace, updated_txn_trace, updated_counts
+
+
 def test_frozen_drain_ast_pins():
     for file, pin in PINS.items():
         assert _ast_sha256(ast.parse((FROZEN/file).read_text())) == pin
@@ -250,7 +363,25 @@ def _run_flag_off_differential(
     current_hook: Callable[[pytest.MonkeyPatch, Any], None] | None = None,
 ) -> tuple[Any, Any, Any]:
     store, db, _, cfg = env
-    body, auth, _ = prepare(env)
+    if scenario in _AGED_LEASED_EXPIRED_SCENARIOS:
+        kind = 'refund' if scenario == 'aged_leased_refund_expired' else 'settle'
+        cfg.fastpath_pilot_workspaces = 'ws-v1'
+        cfg.parse_fastpath_pilot()
+        cfg.async_settle_fastpath_overlap_workspaces = 'ws-v1'
+        cfg.parse_fastpath_overlap_workspaces()
+        body, auth, _ = prepare(
+            env,
+            kind=kind,
+            authorize={
+                'authorization_id': f'gwa-oracle-aged-{kind}',
+                'fastpath_envelope': 'sealed-oracle-aged',
+                'fastpath_end_of_life': '2099-01-01T00:00:00Z',
+            },
+        )
+        cfg.async_settle_fastpath_overlap_workspaces = ''
+        cfg.parse_fastpath_overlap_workspaces()
+    else:
+        body, auth, _ = prepare(env)
     cfg.async_settle_enabled = cfg.async_settle_protection = False
     store.settle_outbox._async_fence = False
     clock = dt.datetime(2026, 10, 6, tzinfo=dt.UTC)
@@ -272,6 +403,12 @@ def _run_flag_off_differential(
         elif scenario == 'missing_usage_type':
             row.selected_usage_type = None
         storage.SpannerSettleOutbox(db, store._param_types).enqueue(row)
+        if scenario in _AGED_LEASED_EXPIRED_SCENARIOS:
+            aged_iso = (clock - dt.timedelta(seconds=11_000)).isoformat().replace('+00:00', 'Z')
+            db.settle_outbox[(auth.id, row.intent_kind)].update(
+                created_at=aged_iso,
+                next_attempt_at=aged_iso,
+            )
     old_storage = namespace('storage_gcp_settle_outbox', storage)
     old_apply = namespace('settle_outbox_apply', settle_outbox_apply)
     old_drain = namespace('settle_outbox_drain', drain)
@@ -314,6 +451,21 @@ def _run_flag_off_differential(
                 apply = lambda row, outcome=outcome: outcome  # noqa: E731
                 patch.setattr(drain, 'apply_frozen_settle', apply)
                 old_drain['apply_frozen_settle'] = apply
+            if scenario in _AGED_LEASED_EXPIRED_SCENARIOS:
+                import httpx
+
+                from trusted_router.routes.internal import gateway
+                from trusted_router.services import fastpath_frontdoor as fd
+
+                client = fd.FrontDoorClient(
+                    lambda _budget: ('10.0.0.1:8080',),
+                    timeout_seconds=1.5,
+                    clock=lambda: 0.0,
+                    transport=httpx.MockTransport(
+                        lambda _req: httpx.Response(200, json={'Status': 'recorded'})
+                    ),
+                )
+                patch.setattr(gateway, '_fastpath_front_door', lambda _s, _c=client: _c)
             if not frozen and current_hook is not None:
                 current_hook(patch, db)
             rpc = ('snapshot_execute_sql_calls', 'transaction_execute_sql_calls',
@@ -330,6 +482,9 @@ def _run_flag_off_differential(
                 trace, rpc_counts = _expected_current_invalid_apply_read(
                     trace, rpc_counts, scenario=scenario, parameter_types=store._param_types,
                 )
+                trace, txn_trace, rpc_counts = _expected_current_aged_leased_expired_reads(
+                    trace, txn_trace, rpc_counts, scenario=scenario, parameter_types=store._param_types,
+                )
             else:
                 trace, rpc_counts = normalize_legacy_drain_trace(
                     trace, rpc_counts, expected_recovery_reads=0 if scenario == 'budget' else 16,
@@ -342,11 +497,37 @@ def _run_flag_off_differential(
 
 @pytest.mark.parametrize(
     'scenario',
-    ['empty', 'apply', 'error', 'park', 'dead', 'budget', 'clamp', 'malformed_json', 'missing_usage_type'],
+    [
+        'empty',
+        'apply',
+        'error',
+        'park',
+        'dead',
+        'budget',
+        'clamp',
+        'malformed_json',
+        'missing_usage_type',
+        'aged_leased_settle_expired',
+        'aged_leased_refund_expired',
+    ],
 )
 def test_flag_off_frozen_drain_sql_state_response(env, monkeypatch, scenario):
     _, db, _, _ = env
-    expected, actual, auth = _run_flag_off_differential(env, monkeypatch, scenario)
+    seen_outcomes: list[str] = []
+    hook = None
+    if scenario in _AGED_LEASED_EXPIRED_SCENARIOS:
+        orig_apply = drain.apply_frozen_settle
+
+        def record_outcome(patch: pytest.MonkeyPatch, _db: Any) -> None:
+            def spy(row: Any) -> str:
+                outcome = orig_apply(row)
+                seen_outcomes.append(outcome)
+                return outcome
+
+            patch.setattr(drain, 'apply_frozen_settle', spy)
+
+        hook = record_outcome
+    expected, actual, auth = _run_flag_off_differential(env, monkeypatch, scenario, current_hook=hook)
     assert expected == actual
     assert not any('settle_drain_control' in str(call) for call in actual[2])
     if scenario == 'apply':
@@ -356,6 +537,24 @@ def test_flag_off_frozen_drain_sql_state_response(env, monkeypatch, scenario):
         assert json.loads(actual[0])['outcomes'] == {ApplyOutcome.INVALID_ROW: 1}
         assert db.settle_outbox[(auth.id, 'settle')]['status'] == 'dead'
         assert actual[3][0] == 4  # 20 raw snapshot reads minus 16 normalized recovery reads
+    if scenario in _AGED_LEASED_EXPIRED_SCENARIOS:
+        kind = 'refund' if scenario == 'aged_leased_refund_expired' else 'settle'
+        assert len(seen_outcomes) == 1 and isinstance(seen_outcomes[0], LeasedUndecidedExpiredOutcome)
+        assert json.loads(actual[0])['outcomes'] == {ApplyOutcome.ERROR: 1}
+        assert db.settle_outbox[(auth.id, kind)]['status'] == 'pending'
+        assert db.settle_outbox[(auth.id, kind)]['attempts'] == 1
+        auth_positions = [
+            pos for pos, (_cls, method, args, _kwargs) in enumerate(actual[2])
+            if method == 'execute_sql' and args == (CURRENT_READ_AUTH_SQL,)
+        ]
+        assert len(auth_positions) == 3, auth_positions
+        p0, p1, p2 = auth_positions
+        assert actual[2][p0 - 1][:3] == ('_FakeTransaction', 'execute_update', (_FROZEN_CLAIM_UPDATE_SQL,))
+        assert actual[2][p0][:2] == ('_FakeSnapshot', 'execute_sql')
+        assert p1 == p0 + 1 and actual[2][p1][:2] == ('_FakeSnapshot', 'execute_sql')
+        assert actual[2][p1 + 1][:3] == ('_FakeTransaction', 'execute_sql', (_EXPECTED_MARK_FULL_ROW_READ_SQL,))
+        assert p2 == p1 + 2 and actual[2][p2][:2] == ('_FakeTransaction', 'execute_sql')
+        assert actual[2][p2 + 1][:3] == ('_FakeTransaction', 'execute_update', (_FROZEN_MARK_UPDATE_SQL,))
 
 
 @pytest.mark.parametrize('scenario', ['malformed_json', 'missing_usage_type'])
@@ -432,6 +631,91 @@ def test_flag_off_apply_invalid_oracle_controls_reject_deviations(env, monkeypat
                 )
 
             patch.setattr(storage.SpannerSettleOutbox, 'get', txn_instead_of_snapshot)
+        else:
+            raise AssertionError(control)
+
+    expected, actual, _auth = _run_flag_off_differential(env, monkeypatch, scenario, current_hook=hook)
+    assert expected != actual, f'control {control} unexpectedly matched for {scenario} ({store})'
+
+
+@pytest.mark.parametrize('scenario', ['aged_leased_settle_expired', 'aged_leased_refund_expired'])
+@pytest.mark.parametrize(
+    'control',
+    [
+        'extra_snapshot_auth_read',
+        'extra_txn_auth_read',
+        'changed_where_txn_auth_read',
+        'txn_auth_read_moved_out_of_transaction',
+        'snapshot_auth_read_moved_into_transaction',
+        'dropped_guard_zero_reap',
+    ],
+)
+def test_flag_off_aged_leased_expired_oracle_controls_reject_deviations(env, monkeypatch, scenario, control):
+    """Negative controls: extra authorization reads, changed predicates, reads
+    moved across snapshot/transaction boundaries, or dropping guard_zero_reap
+    must each fail the aged leased expired differential."""
+    store = env[0]
+
+    def hook(patch: pytest.MonkeyPatch, db: Any) -> None:
+        if control == 'extra_snapshot_auth_read':
+            orig_get = type(store).get_gateway_authorization
+
+            def double_get(self: Any, aid: str) -> Any:
+                orig_get(self, aid)
+                return orig_get(self, aid)
+
+            patch.setattr(type(store), 'get_gateway_authorization', double_get)
+        elif control == 'extra_txn_auth_read':
+            orig_read = storage.read_gateway_authorization
+
+            def double_txn_read(reader: Any, pt: Any, aid: str) -> Any:
+                orig_read(reader, pt, aid)
+                return orig_read(reader, pt, aid)
+
+            patch.setattr(storage, 'read_gateway_authorization', double_txn_read)
+        elif control == 'changed_where_txn_auth_read':
+            def altered_txn_read(reader: Any, pt: Any, aid: str) -> Any:
+                list(
+                    reader.execute_sql(
+                        CURRENT_READ_AUTH_SQL + ' AND settled=false',
+                        params={'authorization_id': aid},
+                        param_types={'authorization_id': pt.STRING},
+                    )
+                )
+                return None
+
+            patch.setattr(storage, 'read_gateway_authorization', altered_txn_read)
+        elif control == 'txn_auth_read_moved_out_of_transaction':
+            orig_read = storage.read_gateway_authorization
+
+            def snap_instead_of_txn(_reader: Any, pt: Any, aid: str) -> Any:
+                with db.snapshot() as snap:
+                    return orig_read(snap, pt, aid)
+
+            patch.setattr(storage, 'read_gateway_authorization', snap_instead_of_txn)
+        elif control == 'snapshot_auth_read_moved_into_transaction':
+            orig_reconcile = settle_outbox_apply._reconcile_zero_reap_after_leased_race
+
+            def reconcile_in_txn(row: Any, auth: Any, typed_store: Any, **kwargs: Any) -> Any:
+                with pytest.MonkeyPatch.context() as inner:
+                    inner.setattr(
+                        type(store),
+                        'get_gateway_authorization',
+                        lambda _self, aid: db.run_in_transaction(
+                            lambda tx: request_records.read_gateway_authorization(tx, store._param_types, aid)
+                        ),
+                    )
+                    return orig_reconcile(row, auth, typed_store, **kwargs)
+
+            patch.setattr(settle_outbox_apply, '_reconcile_zero_reap_after_leased_race', reconcile_in_txn)
+        elif control == 'dropped_guard_zero_reap':
+            orig_mark = storage.SpannerSettleOutbox.mark
+
+            def unguarded_mark(self: Any, *args: Any, **kwargs: Any) -> Any:
+                kwargs.pop('guard_zero_reap', None)
+                return orig_mark(self, *args, **kwargs)
+
+            patch.setattr(storage.SpannerSettleOutbox, 'mark', unguarded_mark)
         else:
             raise AssertionError(control)
 
