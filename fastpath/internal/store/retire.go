@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"cloud.google.com/go/spanner"
-	"google.golang.org/grpc/codes"
 )
 
 const (
@@ -114,7 +113,7 @@ func (s *Store) RetireLease(ctx context.Context, ref LeaseRef) (RetireResult, er
 		row, err := txn.ReadRowWithOptions(ctx, "tr_lease", ref.key(),
 			[]string{"state", "retire_at", "closed_at"},
 			&spanner.ReadOptions{RequestTag: tag("retire")})
-		if spanner.ErrCode(err) == codes.NotFound {
+		if errors.Is(err, spanner.ErrRowNotFound) {
 			out.Outcome = RetireNotEligible
 			return nil
 		}

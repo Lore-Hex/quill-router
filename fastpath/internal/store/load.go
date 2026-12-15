@@ -3,11 +3,11 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
 	"cloud.google.com/go/spanner"
-	"google.golang.org/grpc/codes"
 )
 
 // Pack is one commit's winners.
@@ -35,7 +35,7 @@ func (s *Store) Load(ctx context.Context, ref LeaseRef) (Loaded, error) {
 	ro := s.client.ReadOnlyTransaction()
 	defer ro.Close()
 	row, err := ro.ReadRowWithOptions(ctx, "tr_lease", ref.key(), leaseColumns, &spanner.ReadOptions{RequestTag: tag("load")})
-	if spanner.ErrCode(err) == codes.NotFound {
+	if errors.Is(err, spanner.ErrRowNotFound) {
 		// The row FindLease found, if it found this one, has gone
 		// (FindLease).
 		s.found.forget(ref.LeaseID)
