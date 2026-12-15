@@ -2,8 +2,8 @@
   "_about": "Provider-native supplement for Together AI routes that are live ahead of the shared OpenRouter snapshot. Verified against https://api.together.xyz/v1/models on 2026-06-22.",
   "provider": "together",
   "source": "https://api.together.xyz/v1/endpoints?type=serverless",
-  "generated_at": "2026-12-15T14:18:06Z",
-  "model_count": 26,
+  "generated_at": "2026-12-15T15:05:54Z",
+  "model_count": 28,
   "models": [
     {
       "id": "minimax/minimax-m3.1-flash",
@@ -695,6 +695,53 @@
       "input_token_price_per_m": 600000,
       "output_token_price_per_m": 3000000,
       "cached_input_token_price_per_m": 60000
+    },
+    {
+      "display_name": "Arize AI Qwen 2 1.5B Instruct",
+      "title": "arize-ai/qwen-2-1.5b-instruct",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "arize-ai/qwen-2-1.5b-instruct",
+      "upstream_id": "arize-ai/qwen-2-1.5b-instruct",
+      "features": [
+        "serverless"
+      ],
+      "context_length": 32768,
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 100000
+    },
+    {
+      "display_name": "Ripple 65B Preview",
+      "title": "ricursive-ai/Ripple-65B-Preview",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "ricursiveai/ripple-65b-preview",
+      "upstream_id": "ricursive-ai/Ripple-65B-Preview",
+      "features": [
+        "serverless"
+      ],
+      "context_length": 131072,
+      "input_token_price_per_m": 200000,
+      "output_token_price_per_m": 600000,
+      "cached_input_token_price_per_m": 20000
     }
   ],
   "price_scale": "microdollars_per_million"
