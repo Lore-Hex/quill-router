@@ -51,15 +51,24 @@ REAPED_SNAPSHOT = "reaped_snapshot"
 
 
 class Undecided(Exception):
-    """The front door has not decided the terminal: `recorded` (durable in
-    the drain log, the lease's order still to decide), `failed`, `invalid`,
-    a settle or a refund that won over the other kind, a closed lease's
-    settle answered to a refund (which has no settle body to record), or no
-    front door. The caller keeps the intent pending and asks again later."""
+    """The front door has not decided the terminal: `recorded` (acknowledged
+    durably for the lease to decide, through the drain log, the owner's own
+    record acknowledged after its cutoff, or a peer path that appended),
+    `failed`, `invalid`, a settle or a refund that won over the other kind, a
+    closed lease's settle answered to a refund (which has no settle body to
+    record), or no front door. The caller keeps the intent pending and asks
+    again later."""
 
-    def __init__(self, message: str, *, frontdoor_failed: bool = False) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        frontdoor_failed: bool = False,
+        frontdoor_recorded: bool = False,
+    ) -> None:
         super().__init__(message)
         self.frontdoor_failed = frontdoor_failed
+        self.frontdoor_recorded = frontdoor_recorded
 
 
 def has_snapshot(authorization: GatewayAuthorization) -> bool:
@@ -201,6 +210,7 @@ def forward_terminal(
         raise Undecided(
             f"{kind}: {terminal.status}",
             frontdoor_failed=terminal.status == frontdoor.FAILED,
+            frontdoor_recorded=terminal.status == frontdoor.RECORDED,
         )
     recorded = generation if booked_success else None
     if recorded is not None and recorded.total_cost_microdollars != booked:
