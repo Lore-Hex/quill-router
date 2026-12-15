@@ -1150,7 +1150,12 @@ _SYNTHETIC_INGEST_SERVICE_JSON = json.dumps(
                                 },
                                 {
                                     "name": "TR_OPERATOR_IDENTITIES",
-                                    "value": "operator@example.com",
+                                    "valueFrom": {
+                                        "secretKeyRef": {
+                                            "name": "trustedrouter-operator-identities",
+                                            "key": "latest",
+                                        }
+                                    },
                                 },
                             ]
                         }
@@ -1203,7 +1208,14 @@ _SYNTHETIC_COMBINED_JOB_JSON = json.dumps(
                                         },
                                         {
                                             "name": "TR_OPERATOR_IDENTITIES",
-                                            "value": "operator@example.com",
+                                            "valueFrom": {
+                                                "secretKeyRef": {
+                                                    "name": (
+                                                        "trustedrouter-operator-identities"
+                                                    ),
+                                                    "key": "latest",
+                                                }
+                                            },
                                         },
                                     ],
                                 }
@@ -1405,18 +1417,19 @@ _PUBLIC_EDGE_ROUTED_SERVICE_JSON = json.dumps(
     separators=(",", ":"),
 )
 
-# Addresses an operator exports for a run. Production carries them forward from
-# the serving revision instead (sticky_address_env in _active_revision.sh);
-# tests of that path omit these and give the live revision its own values.
-DEPLOY_ADDRESS_ENV = {
-    "TR_OPERATOR_IDENTITIES": "operator-a@example.com,operator-b@example.com",
-    "TR_RETIREMENT_NOTICES_PREVIEW_EMAIL": "preview@example.com",
-    "TR_PARTNER_INQUIRY_EMAIL": "partners@example.com",
+# Deploy-address bindings: each runtime env var references a Secret Manager
+# secret whose container is declared in infra/deploy_address_secrets.tf and
+# whose versions are added by hand, so no deploy script holds a literal address.
+DEPLOY_ADDRESS_SECRETS = {
+    "TR_OPERATOR_IDENTITIES": "trustedrouter-operator-identities",
+    "TR_RETIREMENT_NOTICES_PREVIEW_EMAIL": (
+        "trustedrouter-retirement-notices-preview-email"
+    ),
+    "TR_PARTNER_INQUIRY_EMAIL": "trustedrouter-partner-inquiry-email",
 }
 
 _INTERNAL_SURFACE_LEGACY_ENV = {
     **_PUBLIC_SURFACE_LEGACY_ENV,
-    "TR_OPERATOR_IDENTITIES": "operator@example.com",
     "TR_GENERATION_RECORDS_ENABLED": "true",
     "TR_REQUEST_RECORD_WRITE_MODE": "typed",
     "TR_SETTLE_OUTBOX_ENABLED": "true",
@@ -1429,6 +1442,7 @@ _INTERNAL_SURFACE_LEGACY_ENV = {
 _INTERNAL_SECRET_BINDINGS = (
     ("TR_INTERNAL_GATEWAY_TOKEN", "trustedrouter-internal-gateway-token"),
     ("TR_OPERATOR_TOKEN", "trustedrouter-operator-token"),
+    ("TR_OPERATOR_IDENTITIES", "trustedrouter-operator-identities"),
     ("TR_OBSERVER_INTERNAL_TOKEN", "trustedrouter-observer-internal-token"),
     ("TR_SYNTHETIC_MONITOR_API_KEY", "trustedrouter-synthetic-monitor-api-key"),
     ("TR_STAGE_D_PROBE_API_KEY", "trustedrouter-stage-d-probe-api-key"),
@@ -1682,6 +1696,10 @@ SCRIPT_FIXTURES: dict[str, ScriptFixture] = {
         },
         responses=(
             (r"projects describe.*projectNumber", "44325983244"),
+            (
+                r"secrets list --format=value\(name\)",
+                "\n".join(DEPLOY_ADDRESS_SECRETS.values()),
+            ),
             # Readers go through the private ClickHouse load balancer, then each
             # replica in reverse name order; a failed or empty lookup fails the
             # rollout.
@@ -2403,9 +2421,6 @@ class DeployScriptHarness:
             "HARNESS_DEPLOY_MUTEX_STATE": str(run_dir / "deploy-mutex.json"),
             "HARNESS_VERIFIER_RC": str(verifier_rc),
             "TR_CLOUD_DEPLOY_MODE": "promote",
-            # As if the operator exported them; omit_env drops them to exercise
-            # the carry-forward from the serving revision.
-            **DEPLOY_ADDRESS_ENV,
             **{k: v for k, v in fixture.env.items() if k not in omit_env},
         }
         for key in omit_env:

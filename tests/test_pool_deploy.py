@@ -29,7 +29,6 @@ from psycopg.conninfo import conninfo_to_dict
 
 from scripts.deploy import pool_database
 from tests.deploy_script_harness import (
-    DEPLOY_ADDRESS_ENV,
     SCRIPT_FIXTURES,
     DeployScriptHarness,
     HarnessRun,
@@ -2987,27 +2986,18 @@ def test_t13_rollout_failed_deploy_log_is_redacted(
         assert cert_line not in combined
     assert "ws-alpha" not in combined and "ws-beta" not in combined
 
-    for address in _deploy_addresses():
-        assert address not in combined
-
-    # The same failure with Pool off prints the failed region's log with only
-    # the deploy addresses replaced: the fake repeats the argument, and Pool's
-    # values are not in it.
+    # The same failure with Pool off prints the failed region's log untouched:
+    # the fake repeats the argument, and neither Pool's values nor the deploy
+    # addresses (bound via --update-secrets) are in it.
     off_run = harness.run(ROLLOUT_SCRIPT)
     assert off_run.returncode != 0
     assert "argument --set-env-vars: refused: ^|^" in off_run.stderr, off_run.stderr
-    assert "TR_OPERATOR_IDENTITIES=[redacted]" in off_run.stderr, off_run.stderr
-    for address in _deploy_addresses():
-        assert address not in off_run.stdout + off_run.stderr
-
-
-def _deploy_addresses() -> list[str]:
-    return [
-        entry.strip()
-        for value in DEPLOY_ADDRESS_ENV.values()
-        for entry in [value, *value.split(",")]
-        if entry.strip()
-    ]
+    for name in (
+        "TR_OPERATOR_IDENTITIES",
+        "TR_RETIREMENT_NOTICES_PREVIEW_EMAIL",
+        "TR_PARTNER_INQUIRY_EMAIL",
+    ):
+        assert f"{name}=" not in off_run.stderr, off_run.stderr
 
 
 # -- T18: pool_preflight.sh and admit-cloud wiring ---------------------------------
@@ -3899,17 +3889,12 @@ def test_b4b_off_scripts_leave_gcloud_http_logging_untouched(
         assert "HTTP-LOGGING-ON" not in jobs_run.stdout + jobs_run.stderr
 
 
-def test_rollout_turns_gcloud_http_logging_off_before_its_first_address_read(
-    rollout_http_logging_harness: DeployScriptHarness,
-    tmp_path: Path,
-) -> None:
-    # rollout.sh carries the deploy addresses in its gcloud arguments, so from
-    # its address preflight on every gcloud call runs with HTTP logging off,
-    # whatever the caller set and with Pool off as well. The calls made while
-    # _lib.sh is sourced, before that point, keep the caller's value.
+    # rollout.sh with Pool off leaves CLOUDSDK_CORE_LOG_HTTP untouched and
+    # produces the same normalized cloud calls regardless of the caller's value.
     base_env = {"TR_DEPLOY_TARGET_REGIONS": "us-central1,us-east4"}
     baseline_calls: list[list[str]] | None = None
-    for caller in (None, "true", "caller-preserved"):
+    for caller in (None, "caller-preserved"):
+        expected = "UNSET" if caller is None else caller
         for mode_label, extra_mode in (("unset", {}), ("zero", {"TR_POOL_DEPLOY": "0"})):
             env_log = tmp_path / f"rollout-http-{caller}-{mode_label}.log"
             extra = {**base_env, **extra_mode, "POOL_FAKE_ENV_LOG": str(env_log)}
@@ -3918,19 +3903,8 @@ def test_rollout_turns_gcloud_http_logging_off_before_its_first_address_read(
             run = rollout_http_logging_harness.run(ROLLOUT_SCRIPT, extra_env=extra)
             assert run.returncode == 0, summarise(run)
             entries = _read_env_log(env_log)
-            values = [value for value, _ in entries]
-            assert "false" in values, entries
-            first_off = values.index("false")
-            assert first_off >= 1, entries
-            before = "UNSET" if caller is None else caller
-            assert all(value == before for value in values[:first_off]), entries
-            assert all(value == "false" for value in values[first_off:]), entries
-            assert any("run deploy" in " ".join(cmd) for _, cmd in entries[first_off:]), entries
-            marker_lines = [line for line in run.stderr.splitlines() if "HTTP-LOGGING-ON" in line]
-            assert not any(
-                "run deploy" in line or "secrets list" in line or "services describe" in line
-                for line in marker_lines
-            ), marker_lines
+            assert entries, summarise(run)
+            assert all(value == expected for value, _ in entries), entries
             calls = _normalize_rollout_calls(run.calls)
             if baseline_calls is None:
                 baseline_calls = calls

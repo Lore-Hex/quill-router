@@ -724,10 +724,7 @@ def test_every_synthetic_job_uses_the_ingress_appropriate_ingest_base() -> None:
     assert deploy.count("$(synthetic_ingest_base_for_region") == 5
     assert 'printf \'%s\\n\' "https://trustedrouter.com"' in deploy
     assert "printf 'https://%s-%s.%s.run.app\\n'" in deploy
-    # Each job deploy shows gcloud's errors only after the deploy addresses
-    # are redacted.
-    assert deploy.count("gc_address_redacted run jobs deploy") == 5
-    assert deploy.count("gc run jobs deploy") == 0
+    assert deploy.count("gc run jobs deploy") == 5
     assert deploy.count('"$JOB_SECRET_FLAG" "$JOB_SECRETS"') == 4
     assert deploy.count('"$JOB_SECRET_FLAG" "$stage_d_job_secrets"') == 1
     assert 'JOB_SECRET_FLAG="--set-secrets"' in deploy

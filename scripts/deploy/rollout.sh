@@ -79,11 +79,26 @@ if [ "$POOL_DEPLOY_MODE" != "off" ]; then
   pool_resolve_database || exit 1
 fi
 
-# Deploy output may repeat a --set-env-vars argument; keep gcloud's HTTP log
-# (which would carry the addresses) off, and check the addresses before the
-# deploy mutex so a missing one stops the release with nothing reserved.
-export CLOUDSDK_CORE_LOG_HTTP=false
-deploy_address_preflight || exit 1
+# Read the metadata inventory once, before the deploy mutex, so a missing
+# required deploy-address secret stops the release with nothing reserved and
+# probing every optional name below avoids per-secret `secrets describe` ERROR
+# audit events. The inventory contains names only, never secret values. Failure
+# to list is fatal so an IAM or API outage cannot silently strip bindings.
+OPTIONAL_SECRET_NAMES=""
+if ! OPTIONAL_SECRET_NAMES="$(gc secrets list --format='value(name)')"; then
+  log "cannot list optional secret inventory"
+  exit 1
+fi
+
+for required_address_secret in \
+  trustedrouter-operator-identities \
+  trustedrouter-retirement-notices-preview-email \
+  trustedrouter-partner-inquiry-email; do
+  if ! grep -Fxq -- "$required_address_secret" <<<"$OPTIONAL_SECRET_NAMES"; then
+    echo "refusing rollout: missing required secret ${required_address_secret}" >&2
+    exit 1
+  fi
+done
 
 WARM_PROBE_TAG="staged-probe"
 WARM_PROBE_REGIONS=()
@@ -150,6 +165,11 @@ SECRET_ENVS=(
   "TR_STRIPE_SECRET_KEY=trustedrouter-stripe-secret-key:latest"
   "TR_STRIPE_WEBHOOK_SECRET=trustedrouter-stripe-webhook-secret:latest"
   "TR_INTERNAL_GATEWAY_TOKEN=trustedrouter-internal-gateway-token:latest"
+  # Operator and inbox addresses from infra/deploy_address_secrets.tf; versions
+  # are added by hand, and presence is checked before the mutex above.
+  "TR_OPERATOR_IDENTITIES=trustedrouter-operator-identities:latest"
+  "TR_RETIREMENT_NOTICES_PREVIEW_EMAIL=trustedrouter-retirement-notices-preview-email:latest"
+  "TR_PARTNER_INQUIRY_EMAIL=trustedrouter-partner-inquiry-email:latest"
   # Async settle purpose key, design runbook step 2: the Ed25519 PEM is a Secret
   # Manager version mounted as a FILE at this path, never an environment value.
   # Mandatory on purpose: a missing secret must fail the deploy loudly instead of
@@ -232,17 +252,7 @@ case "$EDGE_POLICY_PUBLISH_ENABLED" in
     ;;
 esac
 
-# Read the metadata inventory once. Probing every optional name with
-# `secrets describe` records an ERROR audit event for each expected missing
-# secret, which obscures real Secret Manager failures and inflates logging
-# volume. The inventory contains names only, never secret values. Failure to
-# list is fatal so an IAM or API outage cannot silently strip bindings.
-OPTIONAL_SECRET_NAMES=""
-if ! OPTIONAL_SECRET_NAMES="$(gc secrets list --format='value(name)')"; then
-  log "cannot list optional secret inventory"
-  exit 1
-fi
-
+# Uses OPTIONAL_SECRET_NAMES read once before the deploy mutex above.
 add_secret_env_if_exists() {
   local env_name="$1"
   local secret_name="$2"
@@ -520,14 +530,6 @@ if [ "${TR_TRUST_JOBS_DEPLOY}" = "1" ]; then
   require_trust_stripe_account_id
 fi
 
-# Operator and inbox addresses carry forward from the serving revision unless
-# exported (sticky_address_env in _active_revision.sh). Resolved before any
-# revision is created; a fresh environment must export them.
-for address_name in TR_OPERATOR_IDENTITIES TR_RETIREMENT_NOTICES_PREVIEW_EMAIL TR_PARTNER_INQUIRY_EMAIL; do
-  address_value="$(sticky_address_env "$address_name" "$PRIMARY_REVISION_JSON")" || exit 1
-  printf -v "$address_name" '%s' "$address_value"
-done
-
 # Preserve a live registration brake. Only the GCP issuer opts into new
 # wallet accounts; a previously explicit false must survive later releases.
 NEW_SIGNUPS_ENABLED="$(read_primary_revision_env TR_NEW_SIGNUPS_ENABLED true)"
@@ -557,7 +559,6 @@ ENV_VARS=(
   "TR_WALLET_SIGNUP_ENABLED=${WALLET_SIGNUP_ENABLED}"
   "TR_WORKSPACE_ORIGIN_PEER_CHECKS_ENABLED=true"
   "TR_WORKSPACE_ORIGIN_CONTROLS_ENABLED=true"
-  "TR_OPERATOR_IDENTITIES=${TR_OPERATOR_IDENTITIES}"
   "TR_ALLOW_DEPLOYED_COMBINED_SURFACE=${ALLOW_DEPLOYED_COMBINED_SURFACE}"
   # The legacy backend does not yet receive a trusted, edge-overwritten client
   # identity. The #714 process-local limiter would collapse all Internet users
@@ -691,7 +692,6 @@ ENV_VARS=(
   # Customer delivery starts in preview: one operator email per UTC day when
   # an announced retirement affects workspaces. Switch to send after review.
   "TR_RETIREMENT_NOTICES_MODE=preview"
-  "TR_RETIREMENT_NOTICES_PREVIEW_EMAIL=${TR_RETIREMENT_NOTICES_PREVIEW_EMAIL}"
   "TR_SUPPORT_EMAIL=help@trustedrouter.com"
   # Adyen ships dark. Activating checkout is an intentional one-line release
   # after the merchant, HMAC webhook, and test-payment canary are green.
@@ -709,11 +709,6 @@ ENV_VARS=(
   "TR_ROUTABLE_ENABLED=false"
   "TR_ROUTABLE_API_BASE_URL=https://api.routable.com"
   "TR_CHECKOUT_CARD_FEE_MINIMUM_CENTS=80"
-  # /trustedos partner-inquiry form leads. Plain env (an address, not a
-  # secret), carried forward from the serving revision (sticky_address_env) so
-  # no address lives in this public repository; the handler itself falls back
-  # to the enterprise inbox.
-  "TR_PARTNER_INQUIRY_EMAIL=${TR_PARTNER_INQUIRY_EMAIL}"
   # Axiom log shipping. Token comes from Secret Manager via the
   # add_secret_env_if_exists block above; dataset name is plain config.
   # Empty AXIOM_API_TOKEN at runtime → handler is not registered (graceful no-op).
@@ -1381,15 +1376,14 @@ for idx in "${!TARGETS[@]}"; do
   if ! wait "$pid"; then
     deploy_failed=1
     log "deploy log for failed region ${fanout_region}:"
-    # gcloud's error text can repeat an argument: replace the deploy
-    # addresses, and Pool's database settings when this deploy carried them,
-    # in the whole log before its last lines are shown. Pool's whole-argument
-    # match runs first, while the argument is still intact.
-    region_text="$(cat "${REGION_LOGS[$idx]}" 2>/dev/null || true)"
     if [ "$POOL_DEPLOY_MODE" != "off" ]; then
-      region_text="$(pool_redact_text "$region_text" "$SET_ENV_VARS")"
+      # gcloud's error text can repeat a --set-env-vars argument: replace
+      # Pool's database settings in the whole log before its last lines are
+      # shown.
+      { pool_redact_text "$(cat "${REGION_LOGS[$idx]}" 2>/dev/null || true)" "$SET_ENV_VARS"; echo; } | tail -20 >&2 || true
+    else
+      tail -20 "${REGION_LOGS[$idx]}" >&2 || true
     fi
-    { deploy_address_redact_text "$region_text"; echo; } | tail -20 >&2 || true
   fi
 done
 

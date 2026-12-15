@@ -359,7 +359,7 @@ The signed webhook intercepts `kind=reserved_tokens_2027` before all credit
 handling, even if a session contains workspace/refill metadata. It verifies the
 paid USD amount against locked metadata, logs `acquisition.reserved_tokens_recorded`
 and emails the existing enterprise inquiry recipient: `TR_PARTNER_INQUIRY_EMAIL`
-(carried forward from the serving revision by the deploy), falling back to `enterprise@trustedrouter.com`
+(bound to the `trustedrouter-partner-inquiry-email` secret by the deploy), falling back to `enterprise@trustedrouter.com`
 just like the enterprise brief. No buyer email/name is included. Stripe remains the payment/contact record. When resale is enabled, every completed purchase also
 creates a durable NYTE position. With resale disabled, checkout retains the
 original notification-only path without accessing the resale ledger. No token

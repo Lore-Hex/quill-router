@@ -55,6 +55,7 @@ if [ "$DEPLOYED_COMBINED_BRIDGE" = "true" ]; then
     "TR_STRIPE_WEBHOOK_SECRET=trustedrouter-stripe-webhook-secret:latest"
     "TR_INTERNAL_GATEWAY_TOKEN=trustedrouter-internal-gateway-token:latest"
     "TR_OPERATOR_TOKEN=trustedrouter-operator-token:latest"
+    "TR_OPERATOR_IDENTITIES=trustedrouter-operator-identities:latest"
     "TR_SYNTHETIC_MONITOR_API_KEY=trustedrouter-synthetic-monitor-api-key:latest"
   )
   JOB_SECRET_FLAG="--update-secrets"
@@ -95,22 +96,9 @@ BASE_ENV_VARS=(
   "TR_ENVIRONMENT=worker"
 )
 if [ "$DEPLOYED_COMBINED_BRIDGE" = "true" ]; then
-  # The bridge's operator identities carry forward from the serving combined
-  # revision unless exported (sticky_address_env in _active_revision.sh).
-  operator_identities="${TR_OPERATOR_IDENTITIES:-}"
-  operator_revision_json=""
-  if [ -z "${operator_identities//[[:space:]]/}" ]; then
-    operator_revision_json="$(active_revision_json "$TR_PRIMARY_REGION")" || exit 1
-  fi
-  operator_identities="$(sticky_address_env TR_OPERATOR_IDENTITIES "$operator_revision_json")" || exit 1
-  # The job deploys below show gcloud's errors only after this value is
-  # redacted (gc_address_redacted), and gcloud's HTTP log stays off.
-  TR_OPERATOR_IDENTITIES="$operator_identities"
-  export CLOUDSDK_CORE_LOG_HTTP=false
   BASE_ENV_VARS+=(
     "TR_SERVICE_SURFACE=combined"
     "TR_ALLOW_DEPLOYED_COMBINED_SURFACE=true"
-    "TR_OPERATOR_IDENTITIES=${operator_identities}"
     "TR_RATE_LIMIT_ENABLED=false"
   )
 else
@@ -325,7 +313,7 @@ for monitor_region in "${_REGION_LIST[@]}"; do
 
   prepare_synthetic_ingest_target "$monitor_region"
   log "deploying synthetic Cloud Run job ${job_name} in ${monitor_region}"
-  gc_address_redacted run jobs deploy "$job_name" \
+  gc run jobs deploy "$job_name" \
     --region "$monitor_region" \
     --image "$IMAGE" \
     --command="/app/.venv/bin/python" \
@@ -393,7 +381,7 @@ if gc secrets describe trustedrouter-stage-d-probe-api-key >/dev/null 2>&1; then
   stage_d_probe_set_env_vars="$(IFS='|'; echo "^|^${stage_d_probe_env_vars[*]}")"
   prepare_synthetic_ingest_target "$stage_d_probe_region"
   log "deploying recurring Stage D probe ${stage_d_probe_job}"
-  gc_address_redacted run jobs deploy "$stage_d_probe_job" \
+  gc run jobs deploy "$stage_d_probe_job" \
     --region "$stage_d_probe_region" \
     --image "$IMAGE" \
     --command="/app/.venv/bin/python" \
@@ -455,7 +443,7 @@ throughput_set_env_vars="$(IFS='|'; echo "^|^${throughput_env_vars[*]}")"
 
 prepare_synthetic_ingest_target "$throughput_region"
 log "deploying isolated throughput Cloud Run job ${throughput_job_name}"
-gc_address_redacted run jobs deploy "$throughput_job_name" \
+gc run jobs deploy "$throughput_job_name" \
   --region "$throughput_region" \
   --image "$IMAGE" \
   --command="/app/.venv/bin/python" \
@@ -513,7 +501,7 @@ image_set_env_vars="$(IFS='|'; echo "^|^${image_env_vars[*]}")"
 
 prepare_synthetic_ingest_target "$image_region"
 log "deploying isolated image-generation Cloud Run job ${image_job_name}"
-gc_address_redacted run jobs deploy "$image_job_name" \
+gc run jobs deploy "$image_job_name" \
   --region "$image_region" \
   --image "$IMAGE" \
   --command="/app/.venv/bin/python" \
@@ -554,7 +542,7 @@ video_set_env_vars="$(IFS='|'; echo "^|^${video_env_vars[*]}")"
 
 prepare_synthetic_ingest_target "$video_region"
 log "deploying isolated daily video-generation Cloud Run job ${video_job_name}"
-gc_address_redacted run jobs deploy "$video_job_name" \
+gc run jobs deploy "$video_job_name" \
   --region "$video_region" \
   --image "$IMAGE" \
   --command="/app/.venv/bin/python" \

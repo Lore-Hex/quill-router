@@ -23,9 +23,6 @@ source "${SCRIPT_DIR}/deploy/_lib.sh"
 # Check Pool's variable, allow-list, and exchange database before mutating
 # infrastructure, migrations, images, or secrets; unset or 0 makes no cloud call.
 bash "${SCRIPT_DIR}/deploy/pool_preflight.sh"
-# The deploy addresses carry forward from the serving revision; stop here,
-# before anything changes, if one cannot be resolved.
-bash "${SCRIPT_DIR}/deploy/address_preflight.sh"
 
 bash "${SCRIPT_DIR}/deploy/infra.sh"
 GCP_PROJECT_ID="$PROJECT_ID" \

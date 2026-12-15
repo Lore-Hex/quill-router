@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -141,15 +142,49 @@ def test_sync_is_after_real_public_promotion_and_separate_from_the_lease():
     assert sync["env"] == {ops.EMAIL_ENV: "${{ secrets.TR_PROVIDER_OPS_EMAIL }}"}
 
 
-def test_no_workflow_hands_an_address_to_the_deploy_as_a_plain_variable():
-    # rollout.sh and synthetic.sh carry the addresses forward from the serving
-    # revision, so no workflow passes them, and a repository variable would be
-    # printed in public logs.
+def test_no_workflow_exposes_an_address():
+    # rollout.sh, synthetic.sh and internal_surface.sh bind the three deploy
+    # addresses as Secret Manager references, so no workflow mentions them.
+    # TR_PROVIDER_OPS_EMAIL may appear only as the single secret-backed step
+    # env mapping into sync_provider_ops_access (never via vars, inputs, run
+    # interpolation, with, outputs, job/workflow env, or shell expansion that
+    # could print it), and no workflow may serialize secrets, vars or env.
     workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
-    text = "\n".join(path.read_text() for path in sorted(workflows.glob("*.yml")))
-    for name in ("TR_OPERATOR_IDENTITIES", "TR_RETIREMENT_NOTICES_PREVIEW_EMAIL",
-                 "TR_PARTNER_INQUIRY_EMAIL", "TR_PROVIDER_OPS_EMAIL"):
-        assert f"vars.{name}" not in text, name
+    paths = sorted([*workflows.glob("*.yml"), *workflows.glob("*.yaml")])
+    assert paths
+    deploy_names = (
+        "TR_OPERATOR_IDENTITIES",
+        "TR_RETIREMENT_NOTICES_PREVIEW_EMAIL",
+        "TR_PARTNER_INQUIRY_EMAIL",
+    )
+    provider_ops_hits: list[tuple[str, str]] = []
+    for path in paths:
+        raw = path.read_text(encoding="utf-8")
+        assert not re.search(r"tojson\s*\(\s*(?:secrets|vars|env)\b", raw, re.IGNORECASE), path.name
+        for line in raw.splitlines():
+            code = line.split("#", 1)[0]
+            upper = code.upper()
+            for name in deploy_names:
+                assert name not in upper, f"{path.name}: {line.strip()}"
+            if ops.EMAIL_ENV in upper:
+                provider_ops_hits.append((path.name, code.strip()))
+        parsed = yaml.safe_load(raw) or {}
+        for key, value in (parsed.get("env") or {}).items():
+            assert ops.EMAIL_ENV not in f"{key}={value}".upper(), path.name
+        for job_name, job in (parsed.get("jobs") or {}).items():
+            for section in ("env", "outputs", "with"):
+                for key, value in (job.get(section) or {}).items():
+                    assert ops.EMAIL_ENV not in f"{key}={value}".upper(), f"{path.name}:{job_name}"
+            for step in job.get("steps") or []:
+                for field in ("name", "run"):
+                    assert ops.EMAIL_ENV not in str(step.get(field) or "").upper(), (
+                        f"{path.name}:{job_name}"
+                    )
+                for key, value in (step.get("with") or {}).items():
+                    assert ops.EMAIL_ENV not in f"{key}={value}".upper(), f"{path.name}:{job_name}"
+    assert provider_ops_hits == [
+        ("deploy-production.yml", f"{ops.EMAIL_ENV}: ${{{{ secrets.{ops.EMAIL_ENV} }}}}"),
+    ], provider_ops_hits
 
 
 @pytest.mark.parametrize("value", [
