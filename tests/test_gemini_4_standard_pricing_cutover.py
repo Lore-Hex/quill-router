@@ -7,7 +7,9 @@ the official pricing page, but the spike gate compares each endpoint under two
 route spellings (provider manifest and published snapshot). The dated approval
 covered only the manifest spelling, so every refresh from the cutover held
 google-ai-studio and google-vertex at the introductory price. These tests run
-the real gate over the committed catalog with the announced tariff applied.
+the real gate over the committed provider manifests and the four snapshot
+identities present at the cutover. OpenRouter can subsequently delist a route
+without removing it from Google's direct catalog.
 """
 
 from __future__ import annotations
@@ -24,44 +26,43 @@ from trusted_router import pricing_approvals
 from trusted_router.pricing_approvals import approved_dated_price_transition
 
 DATA = Path(__file__).resolve().parents[1] / "src/trusted_router/data"
-GOOGLE_PROVIDERS = ("google-ai-studio", "google-vertex")
+SNAPSHOT_TAGS = {"google-ai-studio": "google-ai-studio", "google-vertex": "google-vertex/global"}
+GOOGLE_PROVIDERS = tuple(SNAPSHOT_TAGS)
 MODELS = ("google/gemini-4-argon", "google/gemini-4-carbon")
 INTRO = (2_000_000, 10_000_000, 100_000)
 STANDARD = (4_000_000, 20_000_000, 200_000)
 
 
 def _usd_per_token(micro_per_m: int) -> str:
-    return format(micro_per_m / 10**12, "f").rstrip("0")
+    return f"{micro_per_m / 10**12:.12f}".rstrip("0")
 
 
 def _catalog(tmp_path: Path, rates: tuple[int, int, int], name: str) -> tuple[Path, Path]:
-    """The committed snapshot and manifests with Gemini 4 Google routes at ``rates``."""
+    """Recreate both spellings even when a snapshot route is absent today."""
     snapshot_path = tmp_path / name / "openrouter_snapshot.json"
     manifests = tmp_path / name / "provider_models"
     shutil.copytree(DATA / "provider_models", manifests)
     prompt, completion, cached = rates
 
-    snapshot = json.loads((DATA / "openrouter_snapshot.json").read_text(encoding="utf-8"))
-    touched = 0
-    for model in snapshot["models"]:
-        if model.get("id") not in MODELS:
-            continue
-        for endpoint in model.get("endpoints") or []:
-            if endpoint.get("tr_provider_slug") in GOOGLE_PROVIDERS:
-                endpoint["pricing"].update(
-                    prompt=_usd_per_token(prompt),
-                    completion=_usd_per_token(completion),
-                    input_cache_read=_usd_per_token(cached),
-                )
-                touched += 1
-    assert touched == 4, "expected Argon and Carbon on both Google providers"
+    pricing = {
+        "prompt": _usd_per_token(prompt),
+        "completion": _usd_per_token(completion),
+        "input_cache_read": _usd_per_token(cached),
+    }
+    snapshot = {"models": [
+        {"id": model_id, "endpoints": [
+            {"tr_provider_slug": provider, "tag": tag, "model_id": model_id, "pricing": pricing}
+            for provider, tag in SNAPSHOT_TAGS.items()
+        ]}
+        for model_id in MODELS
+    ]}
     snapshot_path.write_text(json.dumps(snapshot), encoding="utf-8")
 
     for provider in GOOGLE_PROVIDERS:
         path = manifests / f"{provider}.json"
         manifest = json.loads(path.read_text(encoding="utf-8"))
         rows = [row for row in manifest["models"] if row.get("id") in MODELS]
-        assert len(rows) == 2
+        assert sorted(row["id"] for row in rows) == sorted(MODELS)
         for row in rows:
             row.update(
                 input_token_price_per_m=prompt,
@@ -95,17 +96,28 @@ def _google_spikes(tmp_path: Path, after: tuple[int, int, int]) -> dict[str | No
 
 
 def test_committed_rows_are_the_route_spellings_the_gate_compares() -> None:
-    """Guards the fixture: if either spelling changes, the approval must too."""
+    """Direct coverage is required; any snapshot listings must match the approved spelling."""
+    for provider in GOOGLE_PROVIDERS:
+        manifest = json.loads((DATA / "provider_models" / f"{provider}.json").read_text(encoding="utf-8"))
+        rows = [row for row in manifest["models"] if row.get("id") in MODELS]
+        assert sorted(row["id"] for row in rows) == sorted(MODELS)
+        for row in rows:
+            assert row["upstream_id"] == row["id"].removeprefix("google/")
+            assert (row.get("tag") or provider) == provider
+
     snapshot = json.loads((DATA / "openrouter_snapshot.json").read_text(encoding="utf-8"))
-    tags = {
-        (model["id"], endpoint["tr_provider_slug"]): (endpoint.get("tag"), endpoint.get("model_id"))
-        for model in snapshot["models"] if model.get("id") in MODELS
-        for endpoint in model.get("endpoints") or []
-        if endpoint.get("tr_provider_slug") in GOOGLE_PROVIDERS
-    }
-    for model_id in MODELS:
-        assert tags[(model_id, "google-ai-studio")] == ("google-ai-studio", model_id)
-        assert tags[(model_id, "google-vertex")] == ("google-vertex/global", model_id)
+    seen = set()
+    for model in snapshot["models"]:
+        if model.get("id") not in MODELS:
+            continue
+        for endpoint in model.get("endpoints") or []:
+            provider = endpoint.get("tr_provider_slug")
+            if provider in SNAPSHOT_TAGS:
+                pair = (model["id"], provider)
+                assert pair not in seen
+                seen.add(pair)
+                assert endpoint["tag"] == SNAPSHOT_TAGS[provider]
+                assert endpoint["model_id"] == model["id"]
 
 
 def test_standard_tariff_publishes_from_the_cutover(
