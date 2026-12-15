@@ -24,7 +24,9 @@
       "input_token_price_per_m": 1000000,
       "output_token_price_per_m": 5000000,
       "cached_input_token_price_per_m": 100000,
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Haiku 4.5 20251001 Coding",
@@ -47,7 +49,9 @@
       "input_token_price_per_m": 1000000,
       "output_token_price_per_m": 5000000,
       "cached_input_token_price_per_m": 100000,
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Opus 4 20250514",
@@ -95,7 +99,9 @@
       "input_token_price_per_m": 15000000,
       "output_token_price_per_m": 75000000,
       "cached_input_token_price_per_m": 1500000,
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Opus 4.1 20250805",
@@ -143,7 +149,9 @@
       "input_token_price_per_m": 15000000,
       "output_token_price_per_m": 75000000,
       "cached_input_token_price_per_m": 1500000,
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Opus 4.5 20251101",
@@ -191,7 +199,9 @@
       "input_token_price_per_m": 5000000,
       "output_token_price_per_m": 25000000,
       "cached_input_token_price_per_m": 500000,
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Opus 4.6",
@@ -238,7 +248,9 @@
       "input_token_price_per_m": 5000000,
       "output_token_price_per_m": 25000000,
       "cached_input_token_price_per_m": 500000,
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Opus 4.7",
@@ -285,7 +297,9 @@
       "input_token_price_per_m": 5000000,
       "output_token_price_per_m": 25000000,
       "cached_input_token_price_per_m": 500000,
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Opus 4.8",
@@ -308,7 +322,9 @@
       "input_token_price_per_m": 5000000,
       "output_token_price_per_m": 25000000,
       "cached_input_token_price_per_m": 500000,
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Opus 4.8 Coding",
@@ -394,7 +410,9 @@
           "cached_input_token_price_per_m": 600000
         }
       ],
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Sonnet 4.5 20250929",
@@ -431,7 +449,9 @@
           "cached_input_token_price_per_m": 600000
         }
       ],
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Sonnet 4.5 20250929 Coding",
@@ -468,7 +488,9 @@
           "cached_input_token_price_per_m": 600000
         }
       ],
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Sonnet 4.6",
@@ -515,7 +537,9 @@
       "input_token_price_per_m": 3000000,
       "output_token_price_per_m": 15000000,
       "cached_input_token_price_per_m": 300000,
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Doubao Seed 1.6",
@@ -552,7 +576,9 @@
           "cached_input_token_price_per_m": 50000
         }
       ],
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Doubao Seed 1.6 Flash",
@@ -589,7 +615,9 @@
           "cached_input_token_price_per_m": 15000
         }
       ],
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Doubao Seed 1.8",
@@ -626,7 +654,9 @@
           "cached_input_token_price_per_m": 50000
         }
       ],
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Doubao Seed 2.0 Code Preview",
@@ -663,7 +693,9 @@
           "cached_input_token_price_per_m": 200000
         }
       ],
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Doubao Seed 2.0 Lite",
@@ -1555,7 +1587,9 @@
       "input_token_price_per_m": 150000,
       "output_token_price_per_m": 600000,
       "cached_input_token_price_per_m": 30000,
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "KAT Coder Pro V2",
@@ -3578,7 +3612,9 @@
       "input_token_price_per_m": 140000,
       "output_token_price_per_m": 280000,
       "cached_input_token_price_per_m": 2800,
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "MiMo V2.5 Pro",
@@ -3601,7 +3637,9 @@
       "input_token_price_per_m": 435000,
       "output_token_price_per_m": 870000,
       "cached_input_token_price_per_m": 3600,
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "GLM 4.6",
@@ -4144,7 +4182,9 @@
       "input_token_price_per_m": 5000000,
       "output_token_price_per_m": 25000000,
       "cached_input_token_price_per_m": 500000,
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Sonnet 5",
@@ -4271,7 +4311,9 @@
           "cached_input_token_price_per_m": 40000
         }
       ],
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "GPT 5.6 Terra",
@@ -4309,7 +4351,9 @@
           "cached_input_token_price_per_m": 400000
         }
       ],
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Haiku 4.5 20251001 AWS",
@@ -4332,7 +4376,9 @@
       "input_token_price_per_m": 1000000,
       "output_token_price_per_m": 5000000,
       "cached_input_token_price_per_m": 100000,
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Opus 4.6 AWS",
@@ -4403,7 +4449,9 @@
       "input_token_price_per_m": 5000000,
       "output_token_price_per_m": 25000000,
       "cached_input_token_price_per_m": 500000,
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Sonnet 4.6 AWS",
@@ -4449,7 +4497,7 @@
       "context_length": 512000,
       "max_output_tokens": 512000,
       "routable": false,
-      "routable_reason": "awaiting-price",
+      "routable_reason": "delisted-upstream",
       "unresolved_since": "2026-08-13",
       "missing_since": "2026-12-15"
     },
@@ -4982,7 +5030,9 @@
       "input_token_price_per_m": 10000000,
       "output_token_price_per_m": 50000000,
       "cached_input_token_price_per_m": 1000000,
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Fable 5 AWS",
@@ -5006,7 +5056,9 @@
       "input_token_price_per_m": 10000000,
       "output_token_price_per_m": 50000000,
       "cached_input_token_price_per_m": 1000000,
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Fable 5 CC Max",
@@ -5030,7 +5082,9 @@
       "input_token_price_per_m": 10000000,
       "output_token_price_per_m": 50000000,
       "cached_input_token_price_per_m": 1000000,
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Fable 5 Coding",
@@ -5054,7 +5108,9 @@
       "input_token_price_per_m": 10000000,
       "output_token_price_per_m": 50000000,
       "cached_input_token_price_per_m": 1000000,
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Fable 5 Z",
@@ -5103,7 +5159,9 @@
       "input_token_price_per_m": 10000000,
       "output_token_price_per_m": 50000000,
       "cached_input_token_price_per_m": 250000,
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Fable 5.1 CC MAX",
@@ -5152,7 +5210,9 @@
       "input_token_price_per_m": 10000000,
       "output_token_price_per_m": 50000000,
       "cached_input_token_price_per_m": 250000,
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Fable 5.2 CC MAX",
@@ -5252,7 +5312,9 @@
           "cached_input_token_price_per_m": 600000
         }
       ],
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Sonnet 5.5 AWS",
@@ -5422,7 +5484,9 @@
       "input_token_price_per_m": 750000,
       "output_token_price_per_m": 3750000,
       "cached_input_token_price_per_m": 75000,
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Gemini 3.8 Flash Developer AiStudio",
@@ -5473,7 +5537,9 @@
       "input_token_price_per_m": 1600000,
       "output_token_price_per_m": 8000000,
       "cached_input_token_price_per_m": 80000,
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Gemini 4 Argon Developer",
@@ -5499,7 +5565,9 @@
       "input_token_price_per_m": 1200000,
       "output_token_price_per_m": 6000000,
       "cached_input_token_price_per_m": 60000,
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Gemini 4 Carbon Developer",
@@ -5525,7 +5593,9 @@
       "input_token_price_per_m": 1200000,
       "output_token_price_per_m": 6000000,
       "cached_input_token_price_per_m": 60000,
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Gemini 4 Hydrogen",
@@ -5551,7 +5621,9 @@
       "input_token_price_per_m": 1500000,
       "output_token_price_per_m": 7500000,
       "cached_input_token_price_per_m": 75000,
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Gemini 4 Neon Developer",
@@ -5578,7 +5650,9 @@
       "input_token_price_per_m": 3000000,
       "output_token_price_per_m": 15000000,
       "cached_input_token_price_per_m": 150000,
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Kimi K3.1 Pro",
@@ -6657,7 +6731,9 @@
       "input_token_price_per_m": 834000,
       "output_token_price_per_m": 2501000,
       "cached_input_token_price_per_m": 42000,
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Grok 4.7",
@@ -7124,6 +7200,6 @@
       "cached_input_token_price_per_m": 260000
     }
   ],
-  "generated_at": "2026-12-15T08:38:03Z",
+  "generated_at": "2026-12-15T14:18:06Z",
   "model_count": 216
 }

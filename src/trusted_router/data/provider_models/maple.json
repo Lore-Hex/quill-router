@@ -302,7 +302,6 @@
       "output_token_price_per_m": 3000000,
       "cached_input_token_price_per_m": 100000,
       "routable_reason": "delisted-upstream",
-      "unserved_hold_count": 1,
       "missing_since": "2026-12-15"
     },
     {
@@ -362,7 +361,7 @@
   ],
   "source": "https://maple.ai/docs/proxy/models",
   "pricing_source": "https://maple.ai/pricing",
-  "generated_at": "2026-12-15T12:31:59Z",
+  "generated_at": "2026-12-15T14:18:06Z",
   "price_scale": "microdollars_per_million",
   "model_count": 14
 }

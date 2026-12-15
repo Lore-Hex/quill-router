@@ -1124,12 +1124,6 @@
       "supported_efforts": [],
       "default_effort": null
     },
-    "inclusionai/ling-3.0-flash-vl": {
-      "mandatory": false,
-      "default_enabled": true,
-      "supported_efforts": [],
-      "default_effort": null
-    },
     "inclusionai/ling-3.1-flash": {
       "mandatory": false,
       "default_enabled": true,
