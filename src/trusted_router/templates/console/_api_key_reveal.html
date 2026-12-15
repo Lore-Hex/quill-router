@@ -1,6 +1,7 @@
 {% macro agent_chat_prompt(raw_key) -%}
 <span class="agent-prompt-line">Use TrustedRouter.com with the key below to ask DeepSeek Flash: "What is the capital of France?"</span>
 <span class="agent-prompt-line">TrustedRouter API key: {{ raw_key }}</span>
+<span class="agent-prompt-line">Then open trustedrouter.com/choose to learn about {% if on_demand_model_count is defined and on_demand_model_count() >= 1000 %}1,000+ {% endif %}other models and next steps.</span>
 {%- endmacro %}
 
 {% macro api_key_reveal(raw_key, id_prefix, workspace_name=None, show_agent=True) %}
