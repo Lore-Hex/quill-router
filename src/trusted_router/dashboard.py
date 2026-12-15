@@ -2509,7 +2509,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     ),
     "new-york-token-exchange": PublicPage(
         template="public/new_york_token_exchange.html",
-        title="New York Token Exchange (NYTE) for Enterprise AI",
+        title="NY Token Exchange (NYTE) for Enterprise AI",
         description=(
             "Learn how the New York Token Exchange helps financial, legal, and enterprise "
             "teams compare AI models, pricing, privacy, and inference providers."

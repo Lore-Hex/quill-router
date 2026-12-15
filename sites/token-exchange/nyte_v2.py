@@ -36,7 +36,7 @@ PAGES = {
     "home": {
         "route": "/",
         "label": "Home",
-        "title": "New York Token Exchange: enterprise AI from competing providers",
+        "title": "NY Token Exchange: enterprise AI from competing providers",
         "description": "Every major model from competing providers, through one API. Set your privacy and price rules once, and check the proof yourself.",
         "group": None,
         "menu_description": "",
@@ -44,7 +44,7 @@ PAGES = {
     "api": {
         "route": "/confidential",
         "label": "Confidential API",
-        "title": "Confidential API · New York Token Exchange",
+        "title": "Confidential API · NY Token Exchange",
         "description": "Frontier AI for confidential work. Confidential compute, end-to-end encryption and live evidence.",
         "group": "buy",
         "menu_description": "Frontier AI for confidential work",
@@ -52,7 +52,7 @@ PAGES = {
     "cowork": {
         "route": "/trusted-cowork",
         "label": "Trusted Cowork",
-        "title": "Trusted Cowork · New York Token Exchange",
+        "title": "Trusted Cowork · NY Token Exchange",
         "description": "Trusted Cowork by NYTE. A desktop agent for your Mac using only trusted tokens: confidential inference, explicit tool approvals, and no standard-provider fallback.",
         "group": "buy",
         "menu_description": "A desktop agent for confidential work",
@@ -60,7 +60,7 @@ PAGES = {
     "buy": {
         "route": "/buy",
         "label": "Reserved tokens",
-        "title": "Reserved tokens | New York Token Exchange",
+        "title": "Reserved tokens | NY Token Exchange",
         "description": "Reserve NYTE Index-grade tokens by card for January–December 2027, or discuss models, throughput and facilities on a 15-minute call.",
         "group": "buy",
         "menu_description": "Reserve your next billion tokens",
@@ -68,7 +68,7 @@ PAGES = {
     "sup": {
         "route": "/suppliers",
         "label": "Suppliers",
-        "title": "Suppliers · New York Token Exchange",
+        "title": "Suppliers · NY Token Exchange",
         "description": "Sell your inference to enterprise buyers. List your models and prices once.",
         "group": "sell",
         "menu_description": "Sell your inference to enterprise buyers",
@@ -76,7 +76,7 @@ PAGES = {
     "providers": {
         "route": "/providers",
         "label": "Providers",
-        "title": "For inference providers | New York Token Exchange",
+        "title": "For inference providers | NY Token Exchange",
         "description": "Bring your available inference capacity to the New York Token Exchange. Request the updated private seven-page provider deck and explore joining the exchange.",
         "group": "sell",
         "menu_description": "More demand, same GPUs",
@@ -84,7 +84,7 @@ PAGES = {
     "accelerator": {
         "route": "/neocloud-accelerator",
         "label": "Neocloud accelerator",
-        "title": "Neocloud accelerator | New York Token Exchange",
+        "title": "Neocloud accelerator | NY Token Exchange",
         "description": "Pre-sell reserved tokens from a planned facility to help finance the build. Explore the open-source neocloud stack and demand through NYTE.",
         "group": "sell",
         "menu_description": "Pre-sell tokens, build your neocloud",
@@ -92,7 +92,7 @@ PAGES = {
     "index": {
         "route": "/index",
         "label": "Token Index",
-        "title": "NYTE Token Index | New York Token Exchange",
+        "title": "NYTE Token Index | NY Token Exchange",
         "description": "Compare AI inference prices across four capability grades. List spare GPU capacity under your own brand on the New York Token Exchange.",
         "group": "exchange",
         "menu_description": "Compare inference prices by grade",
@@ -103,7 +103,7 @@ PAGES = {
     "pool": {
         "route": "/pool",
         "label": "Pool",
-        "title": "Pool: batch inference at auction | New York Token Exchange",
+        "title": "Pool: batch inference at auction | NY Token Exchange",
         "description": "A batch auction for AI inference. Name a grade, your max price and how long you can wait; each minute’s auction sets one price, never above a matched buyer’s limit.",
         "group": "exchange",
         "menu_description": "Batch inference, priced every minute",
@@ -112,7 +112,7 @@ PAGES = {
     "reserved-terms": {
         "route": "/reserved-tokens-terms",
         "label": None,
-        "title": "Reserved tokens terms | New York Token Exchange",
+        "title": "Reserved tokens terms | NY Token Exchange",
         "description": "Terms for prepaid NYTE Index-grade tokens usable during 2027.",
         "group": "exchange",
         "menu_description": "",
@@ -120,7 +120,7 @@ PAGES = {
     "manage": {
         "route": "/manage-reservation",
         "label": None,
-        "title": "Manage my reservation | New York Token Exchange",
+        "title": "Manage my reservation | NY Token Exchange",
         "description": "Manage your NYTE reservations with a private email link.",
         "group": "exchange",
         "menu_description": "",
@@ -128,7 +128,7 @@ PAGES = {
     "badge": {
         "route": "/badge",
         "label": None,
-        "title": "NYTE Verified Secure badge | New York Token Exchange",
+        "title": "NYTE Verified Secure badge | NY Token Exchange",
         "description": "NYTE requires confidential AI routes. Enterprise buyers display the Verified Secure badge to show customers the required privacy standard behind their NYTE-powered AI.",
         "group": "buy",
         "menu_description": "",
@@ -148,7 +148,7 @@ PAGES = {
     "not-found": {
         "route": "/404",
         "label": None,
-        "title": "Page not found | New York Token Exchange",
+        "title": "Page not found | NY Token Exchange",
         "description": "This page doesn’t exist. Start from the New York Token Exchange home page.",
         "group": "exchange",
         "menu_description": "",
@@ -465,7 +465,7 @@ def host_brand_script(page: str) -> str:
            "b.querySelector('.brand-line').after(by);"
            "document.documentElement.dataset.billedBy='New York Token Exchange (NYTE)';" if names_seller else "")
         + "document.addEventListener('DOMContentLoaded',()=>{const n=c.name" + ("+' · by NYTE'" if names_seller else "") + ";"
-        "document.title=document.title.replace('New York Token Exchange',n);"
+        "document.title=document.title.replace('NY Token Exchange',n);"
         "document.querySelectorAll('[data-exchange-name]').forEach(e=>{e.textContent=n});"
         "const f=document.querySelector('.site-footer .brand>span');if(f&&f.firstChild)f.firstChild.textContent=n;"
         # The data-location FAQ names the visitor's city; an empty place drops it.

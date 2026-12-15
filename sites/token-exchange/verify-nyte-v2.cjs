@@ -388,6 +388,7 @@ if(process.argv[2]){
    assert.equal(await cityPage.locator('.hdr .brand-by').innerText(),'by NYTE');
    assert.equal(await cityPage.locator('.buy-intro a, a[href*="manage-reservation"]').first().getAttribute('href'),'https://nytokenexchange.com/manage-reservation');
    assert.equal(await cityPage.evaluate(()=>document.documentElement.dataset.billedBy),'New York Token Exchange (NYTE)','city checkout names who bills the card');
+   assert.equal(await cityPage.title(),`Reserved tokens | ${market.name} · by NYTE`);
    assert.equal(await cityPage.locator('[data-exchange-name]').textContent(),`${market.name} · by NYTE`);
    assert.equal(await cityPage.locator('.market-links').count(),0,'shared pages list no other markets');
    assert.equal(await cityPage.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,`${slug} /buy fits at ${width}px`);
