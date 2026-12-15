@@ -5,7 +5,7 @@ import json
 import logging
 import time
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 from fastapi import HTTPException
@@ -84,7 +84,23 @@ class SettleFrontDoorFailed(ExpectedHTTPException):
         self.authorization_id = authorization_id
 
 
-def unavailable(reason: str) -> ExpectedHTTPException:
+UnavailableReason = Literal[
+    "deadline_exceeded",
+    "done_row_unreadable",
+    "duplicate_unresolved",
+    "endpoint_not_in_this_catalog",
+    "enqueue_unconfirmed",
+    "finish_unconfirmed",
+    "lease_recorded",
+    "refill_unattached",
+    "reservation_unreadable",
+    "reservation_unsettled",
+    "route_deadline",
+    "transient_store_error",
+]
+
+
+def unavailable(reason: UnavailableReason) -> ExpectedHTTPException:
     """503 + Retry-After: the gateway retries the same settlement identity.
 
     Its intent stays with the gateway (and the outbox, once written) until a
@@ -330,6 +346,7 @@ def enqueue_failure(exc: Exception, outbox: SpannerSettleOutbox,
 def finish(row: SettleOutboxRow, outbox: SpannerSettleOutbox | None, *, surface: str) -> JSONResponse:
     from trusted_router.services.settle_outbox_apply import (
         FrontDoorFailedOutcome,
+        LeaseRecordedOutcome,
         apply_frozen_settle,
     )
     from trusted_router.services.settle_outbox_drain import (
@@ -368,6 +385,8 @@ def finish(row: SettleOutboxRow, outbox: SpannerSettleOutbox | None, *, surface:
     _resolve_row(outbox, row, outcome, error_note=None)
     result = response(row, duplicate=True)
     if result.status_code != 200:
+        if isinstance(outcome, LeaseRecordedOutcome):
+            raise unavailable("lease_recorded")
         exc = unavailable("finish_unconfirmed")
         if row.intent_kind == "settle" and isinstance(outcome, FrontDoorFailedOutcome):
             raise SettleFrontDoorFailed(exc, authorization_id=row.authorization_id)
