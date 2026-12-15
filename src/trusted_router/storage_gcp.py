@@ -5675,7 +5675,11 @@ class SpannerStore(OperationalAnalyticsReads):
         # nothing of ours can have applied and a failure is the request's
         # alone. Once one has, a commit may have applied whatever the error
         # (a lost answer, a resent commit refused, a code that leaves the
-        # outcome open), and a later run's error proves nothing about it.
+        # outcome open), and a later run's error proves nothing about it. The
+        # mark is conservative: a run can finish its statements and still
+        # send no commit (the call's RPC budget spent first, refused by the
+        # client locally); that failure reads back too, and its 503 keeps a
+        # hold nothing used.
         commit_could_be_sent = False
 
         def txn(transaction: Any) -> None:

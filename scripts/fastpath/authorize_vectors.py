@@ -98,7 +98,7 @@ from google.api_core.exceptions import (  # noqa: E402
 from pydantic import ValidationError  # noqa: E402
 
 from scripts.fastpath import affinity_rule  # noqa: E402
-from tests.fakes.spanner import _SpannerModule, make_fake_store  # noqa: E402
+from tests.fakes.spanner import _FakeTransaction, _SpannerModule, make_fake_store  # noqa: E402
 from tests.test_fastpath_frontdoor import _Door, _transport  # noqa: E402
 from trusted_router import gateway_timing, storage_gcp, storage_gcp_keys  # noqa: E402
 from trusted_router.auth import is_api_key_expired  # noqa: E402
@@ -857,7 +857,17 @@ def leased_insert(insert: str) -> Iterator[None]:
     `Failed`; failed_precondition (FailedPrecondition, run once: possibly a
     re-sent commit's answer) and aborted (Aborted once the client's re-runs
     are spent, run more than once) prove nothing, Go's `Unknown`, which reads
-    back, finds no row and answers decision 1's 503."""
+    back, finds no row and answers decision 1's 503.
+
+    Python classifies by whether a run of the callback finished its
+    statements, so that a commit could have been sent: before one has, a
+    failure proves nothing applied and the route gives the hold back; after,
+    it reads back. So the cases whose commit was sent (aborted, and a lost
+    answer applied or not) run the statements first, on a transaction that
+    is never committed unless the case says the commit applied; the
+    refusals Go cannot resolve without a read stay statement failures in
+    Python (failed_precondition is answered below with Python's 503 for the
+    same request)."""
     if insert == "inserted":
         yield
         return
@@ -870,9 +880,12 @@ def leased_insert(insert: str) -> Iterator[None]:
         if insert == "failed_precondition":
             raise FailedPrecondition("the commit was refused; nothing applied")
         if insert == "aborted":
+            txn(_FakeTransaction(database))
             raise Aborted("the commit lost its retries; nothing applied")
         if insert == "unknown_landed":
             _REAL_TRANSACTION(database, txn, **kwargs)
+        else:
+            txn(_FakeTransaction(database))
         raise DeadlineExceeded("the commit's answer was lost")
 
     with patched(storage_gcp, "run_in_transaction_with_retry", lost):

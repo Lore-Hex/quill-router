@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import datetime as dt
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
@@ -73,6 +73,7 @@ from trusted_router.routes.internal import gateway
 from trusted_router.schemas import GatewayAuthorizeRequest
 from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.storage import _STORE_PROXY, configure_store
+from trusted_router.storage_errors import LeasedOutcomeUnknown
 from trusted_router.storage_gcp_authorize import AuthorizeOutcome
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
 from trusted_router.storage_gcp_keys import (
@@ -215,6 +216,13 @@ class _SdkDatabase:
         # pass), and in place of a commit's apply (one entry per commit).
         self.batch_hooks: list[Callable[[], None] | None] = []
         self.commit_actions: list[Callable[[_FakeTransaction | None], None]] = []
+        # The transaction each commit RPC named, in order.
+        self.commit_tx_ids: list[bytes] = []
+        # Assertions that failed inside a stubbed RPC. The store reads any
+        # failure after a commit could be sent as an outcome not known, so
+        # one raised there would not fail the test: the autouse fixture
+        # below fails it instead.
+        self.harness_errors: list[AssertionError] = []
         monkeypatch.setattr(sdk_helpers, "time", SimpleNamespace(sleep=lambda _s: None, time=time.time))
         self.spanner_api = SimpleNamespace(
             execute_streaming_sql=self._execute_streaming_sql,
@@ -263,7 +271,11 @@ class _SdkDatabase:
         if self.batch_hooks:
             hook = self.batch_hooks.pop(0)
             if hook is not None:
-                hook()
+                try:
+                    hook()
+                except AssertionError as exc:
+                    self.harness_errors.append(exc)
+                    raise
         status, counts = staged.batch_update(statements)
         self.batch_codes.append(status.code)
         result_sets = [ResultSet(stats=ResultSetStats(row_count_exact=count)) for count in counts]
@@ -284,11 +296,16 @@ class _SdkDatabase:
         self.calls.append("commit")
         req = kwargs.get("request")
         tx_id = bytes(req.transaction_id if req is not None else kwargs["transaction_id"])
+        self.commit_tx_ids.append(tx_id)
         staged = self._staged.pop(tx_id, None)
-        if self.commit_actions:
-            self.commit_actions.pop(0)(staged)
-        else:
-            assert staged is not None and self._fake_db._try_commit(staged)
+        try:
+            if self.commit_actions:
+                self.commit_actions.pop(0)(staged)
+            else:
+                assert staged is not None and self._fake_db._try_commit(staged)
+        except AssertionError as exc:
+            self.harness_errors.append(exc)
+            raise
         return CommitResponse(commit_timestamp=COMMIT_TIMESTAMP)
 
     def _rollback(self, **kwargs: Any) -> None:
@@ -305,10 +322,25 @@ class _SdkDatabase:
         return self.session.run_in_transaction(callback, **kwargs)
 
 
+_HARNESSES: list[_SdkDatabase] = []
+
+
+@pytest.fixture(autouse=True)
+def _harness_assertions_hold() -> Iterator[None]:
+    """An assertion that failed inside a stubbed RPC fails the test, though
+    the store answered the failure."""
+    _HARNESSES.clear()
+    yield
+    errors = [error for harness in _HARNESSES for error in harness.harness_errors]
+    _HARNESSES.clear()
+    assert not errors, f"assertions failed inside the stubbed RPCs: {errors!r}"
+
+
 def _attach_sdk_runner(
     store: Any, database: Any, monkeypatch: pytest.MonkeyPatch, *, multiplexed: bool = False,
 ) -> _SdkDatabase:
     sdk_db = _SdkDatabase(database, monkeypatch, multiplexed=multiplexed)
+    _HARNESSES.append(sdk_db)
     store._param_types = spanner_param_types
     monkeypatch.setattr(database, "run_in_transaction", sdk_db.run_in_transaction)
     return sdk_db
@@ -670,8 +702,13 @@ def test_an_own_row_check_that_cannot_read_keeps_the_hold_and_answers_503(
 @pytest.mark.parametrize("applied", [True, False], ids=["applied", "not_applied"])
 @pytest.mark.parametrize(
     "answer",
-    [Unknown("commit outcome unknown"), DataLoss("commit data loss"), Cancelled("commit cancelled")],
-    ids=["unknown", "data_loss", "cancelled"],
+    [
+        Unknown("commit outcome unknown"),
+        DataLoss("commit data loss"),
+        Cancelled("commit cancelled"),
+        RuntimeError("client library failure after the commit"),
+    ],
+    ids=["unknown", "data_loss", "cancelled", "not_a_google_error"],
 )
 def test_a_commit_answered_with_an_open_outcome_reads_back_and_never_refunds(
     seeded: Any, monkeypatch: pytest.MonkeyPatch, answer: Exception, applied: bool, multiplexed: bool,
@@ -766,10 +803,11 @@ def test_a_resent_commit_refused_after_a_broken_stream_reads_back_and_never_refu
             assert staged is not None and database._try_commit(staged)
         raise InternalServerError("Received RST_STREAM with error code 2")
 
-    def resend_refused(staged: _FakeTransaction | None) -> None:
-        # The resend is the same transaction's commit, already sent once.
-        assert staged is None
-        raise refusal("resent commit refused")
+    refused: list[Exception] = []
+
+    def resend_refused(_staged: _FakeTransaction | None) -> None:
+        refused.append(refusal("resent commit refused"))
+        raise refused[-1]
 
     sdk_db.commit_actions.extend([stream_broken, resend_refused])
     body = _body(key.hash, idempotency_key=ENCLAVE_KEY)
@@ -785,15 +823,27 @@ def test_a_resent_commit_refused_after_a_broken_stream_reads_back_and_never_refu
         assert caught.value.status_code == 503
         assert (caught.value.headers or {}).get("Retry-After") == "1"
         assert database.gateway_authorizations == {} and database.reservations == {}
+        # The 503 is the refusal's: LeasedOutcomeUnknown raised from it.
+        unknown = caught.value.__cause__
+        assert isinstance(unknown, LeasedOutcomeUnknown)
+        assert unknown.__cause__ is refused[0]
+    # The client resent the same transaction's commit by itself, and the
+    # resend was refused.
     assert sdk_db.calls == ["batch_dml", "commit", "commit"]
+    first_tx, resent_tx = sdk_db.commit_tx_ids
+    assert first_tx == resent_tx
+    assert len(refused) == 1 and isinstance(refused[0], refusal)
     assert [path for path, _sent in door.seen] == ["/v1/authorize"]
 
 
 @SESSIONS
 @pytest.mark.parametrize(
     "failure",
-    [Unknown, DataLoss, Cancelled, DeadlineExceeded, ServiceUnavailable, PermissionDenied],
-    ids=["unknown", "data_loss", "cancelled", "deadline_exceeded", "unavailable", "permission_denied"],
+    [Unknown, DataLoss, Cancelled, DeadlineExceeded, ServiceUnavailable, PermissionDenied, RuntimeError],
+    ids=[
+        "unknown", "data_loss", "cancelled", "deadline_exceeded", "unavailable", "permission_denied",
+        "not_a_google_error",
+    ],
 )
 def test_a_failure_before_any_commit_could_be_sent_gives_the_hold_back(
     seeded: Any, monkeypatch: pytest.MonkeyPatch, failure: type[Exception], multiplexed: bool,

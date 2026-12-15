@@ -1323,12 +1323,19 @@ classifies a failure by whether a run of its callback finished its
 statements, so that its client could have sent a commit (the client sends
 one only after a run returns); Go counts a callback run when it begins.
 Before a commit could be sent, Python raises the failure whatever the code
-(nothing of ours applied) and the route gives the hold back; Go answers a
-code after the callback began `Unknown`. So a `FailedPrecondition` from the
-statements fails the request with a 500 in Python, after a refund, and is
-`Unknown` in Go. An `Aborted` from a transaction whose callback ran once is
-`Failed` in Go (refund, pass); in Python, once a commit could have been
-sent, it answers 503 after an empty read-back. `ABORTED` never applies a
+(nothing of ours applied) and the route gives the hold back; once the
+callback has begun, Go answers `Unknown` for every code but `AlreadyExists`
+and the four it counts the request's own with the callback run once
+(`Aborted`, `InvalidArgument`, `OutOfRange`, `Unimplemented`: `Failed`). So
+a `FailedPrecondition` from the statements fails the request with a 500 in
+Python, after a refund, and is `Unknown` in Go. An `Aborted` from a
+transaction whose callback ran once is `Failed` in Go (refund, pass); in
+Python, once a commit could have been sent, it answers 503 after an empty
+read-back. Python's mark is conservative in one case: a run that finished
+its statements and then sent no commit (the call's RPC budget spent
+first, so the client refuses the commit locally) still reads back, and its
+503 keeps a hold that nothing used, which the lease's owner releases at its
+end of life and grace. `ABORTED` never applies a
 commit, so the refund is safe and the pass serves the request. In practice
 the client retries `Aborted` until the deadline, which then ends the insert
 as `Unknown`.
@@ -1365,7 +1372,8 @@ Once a commit could have been sent, every other failure reads back by the
 same check in Python, whatever its code: our row, not settled, is
 `ACCEPTED`; no row, another row under our id, our row settled, or a read
 that fails is `LeasedOutcomeUnknown` (the 503, hold kept), as Go answers
-them. That covers a lost answer or a deadline, `Unknown` (Spanner answers
+them once its callback has run more than once (with it run once, Go answers
+the four codes above `Failed`). That covers a lost answer or a deadline, `Unknown` (Spanner answers
 it when it has lost track of a commit's outcome), `DataLoss`, `Cancelled`,
 and a commit the client resent after its stream broke (`Internal`,
 `RST_STREAM`) whose resend was refused (`NotFound`, `FailedPrecondition`,

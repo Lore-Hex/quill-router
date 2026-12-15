@@ -91,10 +91,11 @@ class CreditHeadroomRaced(StoreUnavailable):
 
 
 class LeasedOutcomeUnknown(StoreError):
-    """A leased authorization's insert answered with a transient error and
-    no read-back proved the row landed: it may have, or may still land. The
-    caller keeps the hold the lease granted, which a row that lands uses
-    and a lease ends uncharged at its end of life otherwise."""
+    """A leased authorization's insert failed after its client could have
+    sent a commit, and no read-back proved this attempt's row landed: it may
+    have, or may still land. The caller keeps the hold the lease granted,
+    which a row that lands uses; otherwise the lease's owner releases it
+    uncharged once its end of life and grace have passed."""
 
     def __init__(self, authorization_id: str) -> None:
         super().__init__(f"leased insert outcome unknown for {authorization_id}")
