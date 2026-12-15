@@ -31,6 +31,7 @@ _GCP_ROUTES = {
     ("byteplus", "bytedance-seed/seedream-5-0-flash"),
     ("byteplus", "bytedance-seed/seedream-5-0-pro"),
     ("cloudflare-workers-ai", "cloudflare/clairic"),
+    ("cloudflare-workers-ai", "cloudflare/clairic-flash"),
     ("cloudflare-workers-ai", "cloudflare/clef"),
     ("cloudflare-workers-ai", "cloudflare/clef-2"),
     ("cloudflare-workers-ai", "cloudflare/clef-omni"),
