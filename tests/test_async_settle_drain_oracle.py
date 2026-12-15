@@ -4,8 +4,8 @@ Fixture provenance (each pinned by AST SHA-256 in PINS below):
 - async_drain_async_settle_main.txt, async_drain_settle_outbox_drain_main.txt,
   async_drain_storage_gcp_settle_outbox_main.txt: main at
   ecb794597f32b0775594f8944f40f935b7f07278.
-- async_drain_settle_outbox_apply_main.txt: main at 0890d16fa (identical at
-  merge base 8a26f5130).
+- async_drain_settle_outbox_apply_main.txt: main at 75408a8ae (the merge base;
+  refreshed from 0890d16fa when main added LeaseRecordedOutcome).
 
 Execute frozen drain + entire frozen outbox and apply helpers on the real fake,
 including actual applies. Compare response bytes, durable state, SQL
@@ -65,7 +65,7 @@ PINS = {
     # main at ecb794597f32b0775594f8944f40f935b7f07278
     'async_drain_async_settle_main.txt': 'b8a500732af75dde9b61b4086eb7d980f9852be59d67063237bf136f7d3a311d',
     # main at 0890d16fa (identical at merge base 8a26f5130)
-    'async_drain_settle_outbox_apply_main.txt': 'e4c3798e471e155ba9f681978e1b97d32e89325fe22f9de1beccd4b6943a7521',
+    'async_drain_settle_outbox_apply_main.txt': '26f43307b009c61ff6ad114460e6109bc8d4da6a5e23831b0c9d6834ca8bd8b7',
     # main at ecb794597f32b0775594f8944f40f935b7f07278
     'async_drain_settle_outbox_drain_main.txt': 'bf9fefe601706f67dbf8bc5187efa1fd1e26198f33b19bf055ca03ccf952a43d',
     # main at ecb794597f32b0775594f8944f40f935b7f07278
