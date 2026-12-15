@@ -505,7 +505,12 @@ locals {
   # of lease_id is turned on. It reads every policy member the control
   # plane publishes today, so no switch moves first; going further back
   # follows 99b622bb7's notes above.
-  fastpath_release        = "6cca24c2e59bb1e62a4f22e26d0169be6b538fc4"
+  # ff038f48c (#3505): keep the BYOK twin with a last-resort prepaid host
+  # during candidate ordering. Other fastpath changes since 6cca24c2e are
+  # tests/vectors only. No schema, policy field or lease protocol changes.
+  # Both versions consume the signed prepaid floors; mixed BYOK admissions
+  # pass to Python. Roll back to 6cca24c2e one drained node at a time.
+  fastpath_release        = "ff038f48c139faec20c7b22bd4fa277039e0a6c2"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -523,6 +528,10 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "ff038f48c139faec20c7b22bd4fa277039e0a6c2" = {
+      fastpath   = "abeb4dbd7be925fd15a38c6693ee7f4eaf463b641b37d4dab731500a32943f1e"
+      sha256sums = "0894a45eee6ec5ddd6b9d8441e841d27656cca3ff76f2d393d5b8a3971cc94f8"
+    }
     "6cca24c2e59bb1e62a4f22e26d0169be6b538fc4" = {
       fastpath   = "560d4cbe18c619df281f564c94a45933277d6bfba35e904fae3e6f27089f0921"
       sha256sums = "dd7c28537e2de7829530d3fb3a4bddd086f226acb93eadd5bfebf63b12b7c0d3"
