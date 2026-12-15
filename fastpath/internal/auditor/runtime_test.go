@@ -6,14 +6,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"reflect"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"cloud.google.com/go/spanner"
+	"cloud.google.com/go/spanner/apiv1/spannerpb"
+	"google.golang.org/api/option"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
@@ -74,6 +82,7 @@ type flaky struct {
 	// for StageRecords.
 	finding, found  chan struct{}
 	staging, staged chan struct{}
+	onLoad          func(error)
 }
 
 func (f *flaky) take(n *int) bool {
@@ -136,7 +145,11 @@ func (f *flaky) Load(ctx context.Context, ref store.LeaseRef) (store.Loaded, err
 	if of || f.take(&f.failLoad) {
 		return store.Loaded{}, errInjected
 	}
-	return f.Store.Load(ctx, ref)
+	got, err := f.Store.Load(ctx, ref)
+	if f.onLoad != nil {
+		f.onLoad(err)
+	}
+	return got, err
 }
 
 func (f *flaky) failLoads(lease string, n int) {
@@ -192,6 +205,7 @@ type fakeDelivery struct {
 	at    time.Time
 	mu    sync.Mutex
 	acks  int
+	onAck func()
 }
 
 func (d *fakeDelivery) Lease() string        { return d.lease }
@@ -199,8 +213,12 @@ func (d *fakeDelivery) Data() []byte         { return d.data }
 func (d *fakeDelivery) Published() time.Time { return d.at }
 func (d *fakeDelivery) Ack() {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	d.acks++
+	cb := d.onAck
+	d.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
 }
 
 func (d *fakeDelivery) acked() int {
@@ -1535,4 +1553,276 @@ func TestAReapReadsNoBootBindingFromABasis(t *testing.T) {
 		len(bootOf(body)) != 0 {
 		t.Fatalf("the reap's full record: %+v %v", full, err)
 	}
+}
+
+func failLeaseLoadInterceptor(fail *atomic.Bool) grpc.StreamClientInterceptor {
+	return func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string,
+		streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+		if !fail.Load() || method != spannerpb.Spanner_StreamingRead_FullMethodName {
+			return streamer(ctx, desc, cc, method, opts...)
+		}
+		return &failLoadStream{
+			ctx:  ctx,
+			fail: fail,
+			open: func() (grpc.ClientStream, error) {
+				return streamer(ctx, desc, cc, method, opts...)
+			},
+		}, nil
+	}
+}
+
+type failLoadStream struct {
+	ctx  context.Context
+	fail *atomic.Bool
+	open func() (grpc.ClientStream, error)
+
+	mu  sync.Mutex
+	st  grpc.ClientStream
+	err error
+}
+
+func (s *failLoadStream) Header() (metadata.MD, error) {
+	s.mu.Lock()
+	st, err := s.st, s.err
+	s.mu.Unlock()
+	if err != nil || st == nil {
+		return nil, nil
+	}
+	return st.Header()
+}
+
+func (s *failLoadStream) Trailer() metadata.MD {
+	s.mu.Lock()
+	st := s.st
+	s.mu.Unlock()
+	if st == nil {
+		return nil
+	}
+	return st.Trailer()
+}
+
+func (s *failLoadStream) CloseSend() error {
+	s.mu.Lock()
+	st, err := s.st, s.err
+	s.mu.Unlock()
+	if err != nil || st == nil {
+		return nil
+	}
+	return st.CloseSend()
+}
+
+func (s *failLoadStream) Context() context.Context {
+	s.mu.Lock()
+	st := s.st
+	s.mu.Unlock()
+	if st == nil {
+		return s.ctx
+	}
+	return st.Context()
+}
+
+func (s *failLoadStream) SendMsg(m any) error {
+	if s.fail.Load() {
+		if req, ok := m.(*spannerpb.ReadRequest); ok && req.GetTable() == "tr_lease" &&
+			req.GetRequestOptions().GetRequestTag() == "fastpath-load" {
+			s.mu.Lock()
+			s.err = status.Error(codes.NotFound, "Table not found: tr_lease (injected)")
+			s.mu.Unlock()
+			return nil
+		}
+	}
+	s.mu.Lock()
+	st := s.st
+	s.mu.Unlock()
+	if st == nil {
+		var err error
+		st, err = s.open()
+		if err != nil {
+			return err
+		}
+		s.mu.Lock()
+		s.st = st
+		s.mu.Unlock()
+	}
+	return st.SendMsg(m)
+}
+
+func (s *failLoadStream) RecvMsg(m any) error {
+	s.mu.Lock()
+	st, err := s.st, s.err
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if st == nil {
+		return io.EOF
+	}
+	return st.RecvMsg(m)
+}
+
+// TestRecoveryLoadNonRowNotFound checks that after a commit fails without
+// committing, a non-row NotFound from Store.Load during recovery retains
+// pending deliveries unacknowledged until a later load succeeds and the next
+// commit acknowledges them in order, while a genuinely absent lease row still
+// finishes and acknowledges them.
+func TestRecoveryLoadNonRowNotFound(t *testing.T) {
+	t.Run("non-row NotFound retains deliveries", func(t *testing.T) {
+		if emulator == nil {
+			t.Skip(skipped)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		var failLoad atomic.Bool
+		client, err := emulator.Client(ctx, "spike",
+			option.WithGRPCDialOption(grpc.WithChainStreamInterceptor(failLeaseLoadInterceptor(&failLoad))))
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		t.Cleanup(client.Close)
+		f := newRuntimeFixtureOn(t, client)
+		var loadMu sync.Mutex
+		var loadErrs []error
+		loadFailed := make(chan struct{}, 16)
+		f.store.onLoad = func(err error) {
+			if err == nil {
+				return
+			}
+			loadMu.Lock()
+			loadErrs = append(loadErrs, err)
+			loadMu.Unlock()
+			select {
+			case loadFailed <- struct{}{}:
+			default:
+			}
+		}
+		rt := f.runtime()
+		defer rt.workers.Wait()
+		defer cancel()
+		defer failLoad.Store(false)
+
+		var ackMu sync.Mutex
+		var ackOrder []int
+		track := func(seq int, d *fakeDelivery) *fakeDelivery {
+			d.onAck = func() {
+				ackMu.Lock()
+				ackOrder = append(ackOrder, seq)
+				ackMu.Unlock()
+			}
+			return d
+		}
+		ds := []*fakeDelivery{
+			track(1, on(t, f.ref, settle(1, "a", 40, 0))),
+			track(2, on(t, f.ref, settle(2, "b", 7, 0))),
+			track(3, on(t, f.ref, settle(3, "c", 5, 0))),
+		}
+		for _, d := range ds {
+			rt.handle(ctx, d)
+		}
+		if got := acks(ds...); !slices.Equal(got, []int{0, 0, 0}) {
+			t.Fatalf("acknowledged before commit: %v", got)
+		}
+		f.store.failCommit = 1
+		failLoad.Store(true)
+		rt.commitAll(ctx)
+		for i := range 3 {
+			select {
+			case <-loadFailed:
+			case <-ctx.Done():
+				t.Fatalf("timed out waiting for failed recovery load %d: %v", i+1, ctx.Err())
+			}
+		}
+		if got := acks(ds...); !slices.Equal(got, []int{0, 0, 0}) {
+			t.Fatalf("acknowledged while recovery load saw non-row NotFound: %v", got)
+		}
+		if alerts := f.alerted(); len(alerts) != 0 {
+			t.Fatalf("unexpected alerts while recovery load saw non-row NotFound: %v", alerts)
+		}
+		loadMu.Lock()
+		seenErrs := slices.Clone(loadErrs)
+		loadMu.Unlock()
+		for _, err := range seenErrs {
+			if spanner.ErrCode(err) != codes.NotFound || errors.Is(err, store.ErrNoLease) || errors.Is(err, spanner.ErrRowNotFound) {
+				t.Fatalf("recovery load error = %v (code %v), want non-row codes.NotFound", err, spanner.ErrCode(err))
+			}
+		}
+		checkStore, err := store.New(shared, store.Config{LiveFor: time.Hour, Window: 30 * time.Second, Skew: 2 * time.Second,
+			PublishDeadline: 5 * time.Second, MaxLife: 5 * time.Minute, Grace: time.Minute, Allowance: 1_000_000,
+			RequiredTier: 3})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if before, err := checkStore.Load(ctx, f.ref); err != nil || before.Lease.AppliedSeq != 0 ||
+			before.Lease.Consumed != 0 || before.Lease.CommitVersion != 0 {
+			t.Fatalf("lease changed despite failed commit: %+v %v", before.Lease, err)
+		}
+
+		failLoad.Store(false)
+		rt.workers.Wait()
+		h := rt.held(f.ref.LeaseID)
+		h.mu.Lock()
+		pending, done, hasLease := len(h.pending), h.done, h.lease != nil
+		h.mu.Unlock()
+		if pending != 3 || done || !hasLease {
+			t.Fatalf("after recovery load: pending=%d done=%v hasLease=%v, want 3 false true", pending, done, hasLease)
+		}
+		if got := acks(ds...); !slices.Equal(got, []int{0, 0, 0}) {
+			t.Fatalf("acknowledged before the replayed commit landed: %v", got)
+		}
+		rt.commitAll(ctx)
+		rt.workers.Wait()
+		if got := acks(ds...); !slices.Equal(got, []int{1, 1, 1}) {
+			t.Fatalf("acknowledged after recovery commit: %v", got)
+		}
+		ackMu.Lock()
+		gotOrder := slices.Clone(ackOrder)
+		ackMu.Unlock()
+		if !slices.Equal(gotOrder, []int{1, 2, 3}) {
+			t.Fatalf("acknowledgement order = %v, want [1 2 3]", gotOrder)
+		}
+		if after := f.loaded().Lease; after.AppliedSeq != 3 || after.Consumed != 52 || after.CommitVersion != 1 {
+			t.Fatalf("lease after recovery commit: %+v", after)
+		}
+	})
+
+	t.Run("absent lease still finishes", func(t *testing.T) {
+		f := newRuntimeFixture(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		rt := f.runtime()
+		defer rt.workers.Wait()
+		defer cancel()
+
+		ds := []*fakeDelivery{
+			on(t, f.ref, settle(1, "a", 40, 0)),
+			on(t, f.ref, settle(2, "b", 7, 0)),
+			on(t, f.ref, settle(3, "c", 5, 0)),
+		}
+		for _, d := range ds {
+			rt.handle(ctx, d)
+		}
+		if _, err := shared.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
+			_, err := txn.Update(ctx, spanner.Statement{
+				SQL:    `DELETE FROM tr_lease WHERE workspace_id = @w AND lease_id = @l`,
+				Params: map[string]any{"w": f.ref.Workspace, "l": f.ref.LeaseID},
+			})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		f.store.failCommit = 1
+		rt.commitAll(ctx)
+		rt.workers.Wait()
+		if got := acks(ds...); !slices.Equal(got, []int{1, 1, 1}) {
+			t.Fatalf("acknowledged for genuinely absent lease: %v, want [1 1 1]", got)
+		}
+		if alerts := f.alerted(); !slices.Contains(alerts, AlertNoSuchLease) {
+			t.Fatalf("alerts = %v, want %q", alerts, AlertNoSuchLease)
+		}
+		h := rt.held(f.ref.LeaseID)
+		h.mu.Lock()
+		done, pending := h.done, len(h.pending)
+		h.mu.Unlock()
+		if !done || pending != 0 {
+			t.Fatalf("held lease state: done=%v pending=%d, want true 0", done, pending)
+		}
+	})
 }
