@@ -4453,6 +4453,12 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
             "development country. Hosted third-party weights keep their own origin."
         ),
     ),
+    "ideogram": ModelOrigin(
+        country=PROVIDER_JURISDICTION_CA,
+        lab_name="Ideogram",
+        source_url="https://ideogram.ai/features/about/",
+        note="Ideogram identifies Toronto as its headquarters and lists its Ideogram 4.0 release.",
+    ),
     "krea": ModelOrigin(
         country=PROVIDER_JURISDICTION_US,
         lab_name="Krea",
