@@ -640,8 +640,16 @@ def test_doubleword_zdr_requires_a_qualified_origin(monkeypatch, caplog, tmp_pat
 
 @pytest.mark.parametrize("region,expected", [(None, 400), ("eu-west-1", 400), ("us-central1", 200)])
 def test_lyber_ergo_requires_a_qualified_origin(monkeypatch, caplog, tmp_path, region, expected):
-    serve_committed_route(monkeypatch, tmp_path, "lyber/ergo-abliterated@lyber/prepaid")
-    case = {"model": "lyber/ergo-abliterated", "route_type": "chat.completions", "region": region,
+    # Exercise origin qualification against the last priced offer. A refresh
+    # can withhold Ergo entirely when Lyber's two billing policies conflict.
+    model = "lyber/ergo-abliterated"
+    serve_manifest_rows(monkeypatch, tmp_path, "lyber", [{
+        "id": model, "upstream_id": "ergo-abliterated", "model_type": "chat", "routable": True,
+        "context_length": 1048576, "max_output_tokens": 524288, "endpoints": ["chat/completions"],
+        "input_modalities": ["text"], "output_modalities": ["text"], "supported_sampling_parameters": ["max_tokens"],
+        "input_token_price_per_m": 1100000, "output_token_price_per_m": 3330000, "cached_input_token_price_per_m": 330000,
+    }])
+    case = {"model": model, "route_type": "chat.completions", "region": region,
             "provider": {"only": ["lyber"], "allow_fallbacks": False, "usage": "credits"}}
     assert _compare([case], "memory", monkeypatch, caplog) == {expected: 1}
 
