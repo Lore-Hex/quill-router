@@ -228,7 +228,7 @@
       defaultButtonText = button.textContent;
     }
 
-    if (["feature", "model"].includes(params.get("category"))) {
+    if (["feature", "model", "provider"].includes(params.get("category"))) {
       category.value = params.get("category");
     }
     if (category.value === "model") subject.value = (params.get("model") || "").slice(0, 200);

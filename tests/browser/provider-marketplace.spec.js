@@ -1,37 +1,30 @@
 const { test, expect } = require("@playwright/test");
 
-test("provider contact address appears only when a visitor uses the link", async ({ page }) => {
+test("provider contact opens the support form on the provider category", async ({ page }) => {
   await page.goto("/providers/marketplace");
   const contacts = page.locator("a[data-provider-contact]");
-  const inbox = "ops@nytex.com";
-  const plain = "mailto:" + inbox;
-  const application = plain + "?subject=Provider%20marketplace%20application%20for%20%5Bcompany%5D";
   await expect(contacts).toHaveCount(4);
-  expect((await page.content()).toLowerCase()).not.toContain(inbox);
+  // No mailbox, plain or encoded, is published on the page beyond the site's own
+  // public ones and example placeholders.
+  const html = await page.content();
+  for (const address of html.match(/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g) || []) {
+    expect(address).toMatch(/(\.example|@trustedrouter\.com)$/);
+  }
+  expect(html).not.toContain("atob(");
   for (const contact of await contacts.all()) {
-    await expect(contact).toHaveAttribute("href", "/support#support-inquiry");
+    await expect(contact).toHaveAttribute("href", "/support?category=provider#support-inquiry");
   }
-  await page.evaluate(() => {
-    // Let the link's own handler run, then cancel navigation to the mail client.
-    for (const event of ["click", "auxclick", "contextmenu"]) {
-      document.addEventListener(event, e => e.preventDefault());
-    }
-  });
-  await contacts.nth(0).press("Enter");
-  await contacts.nth(1).click();
-  await contacts.nth(2).click({ button: "right" });
-  await contacts.nth(3).click({ button: "middle" });
-  for (const [i, href] of [application, plain, application, application].entries()) {
-    await expect(contacts.nth(i)).toHaveAttribute("href", href);
-  }
+  await contacts.first().click();
+  await expect(page).toHaveURL(/\/support\?category=provider#support-inquiry$/);
+  await expect(page.locator('#support-inquiry select[name="category"]')).toHaveValue("provider");
 });
 
 test.describe("without JavaScript", () => {
   test.use({ javaScriptEnabled: false });
   test("provider contact leads to support", async ({ page }) => {
     await page.goto("/providers/marketplace");
-    await page.getByRole("link", { name: "Email provider operations" }).first().click();
-    await expect(page).toHaveURL(/\/support#support-inquiry$/);
+    await page.getByRole("link", { name: "Contact provider operations" }).first().click();
+    await expect(page).toHaveURL(/\/support\?category=provider#support-inquiry$/);
     await expect(page.locator("#support-inquiry")).toBeVisible();
   });
 });

@@ -1,5 +1,6 @@
 """Install an edge-triggered Axiom freshness alert using an operator login."""
 import json
+import os
 
 from scripts.axiom_growth.admin_api import api
 
@@ -10,12 +11,21 @@ QUERY = """['trustedrouter-marketing']
 | project lag_minutes=coalesce(datetime_diff('minute',now(),observed),long(999999))"""
 
 
+def recipients():
+    # From the environment, so no address lives in this public repository.
+    emails = [e.strip() for e in os.environ.get('AXIOM_ALERT_EMAILS', '').split(',') if e.strip()]
+    if not emails or any('@' not in e for e in emails):
+        raise SystemExit('Set AXIOM_ALERT_EMAILS to the comma-separated alert recipients')
+    return emails
+
+
 def main():
+    emails = recipients()
     notifiers = api('GET', '/v2/notifiers')
     notifier = next((r for r in notifiers if r['name'] == NAME), None)
     if notifier is None:
         notifier = api('POST', '/v2/notifiers', {'name': NAME, 'properties': {
-            'email': {'emails': ['joseph@jperla.com']}}})
+            'email': {'emails': emails}}})
     monitors = api('GET', '/v2/monitors')
     previous = next((r for r in monitors if r['name'] == NAME), None)
     body = {'name': NAME, 'description': 'No current growth checkpoint for 15 minutes. Check the isolated growth-sync job; missing data is not zero growth.',

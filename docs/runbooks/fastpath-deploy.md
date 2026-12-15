@@ -907,8 +907,8 @@ step done before the next starts:
    `--apply`; `shards_after` must read 3 on every shard:
 
    ```bash
-   uv run python scripts/provision_fastpath_p1_workspace.py --email joseph@jperla.com --tier 3 --identity-bypass
-   uv run python scripts/provision_fastpath_p1_workspace.py --email joseph@jperla.com --tier 3 --identity-bypass --apply
+   uv run python scripts/provision_fastpath_p1_workspace.py --email operator@example.com --tier 3 --identity-bypass
+   uv run python scripts/provision_fastpath_p1_workspace.py --email operator@example.com --tier 3 --identity-bypass --apply
    ```
 
    The production workspace holds two operator grants of $100 (provider

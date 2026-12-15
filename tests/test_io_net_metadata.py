@@ -92,8 +92,10 @@ def test_io_net_public_profile_excludes_private_contacts(test_settings: Settings
         assert "@" not in value
         assert not re.search(r"\+\d[\d ()-]{6,}", value)
         assert not re.search(r"contact|phone|signer", label, re.I)
-    for private in ("kate@io.net", "raj@io.net", "mark.roszak@io.net", "912 784 285"):
-        assert private not in html
+    # The provider's people and their phone numbers stay off the page: no
+    # address at the provider's domain and no phone-shaped digit groups.
+    assert not re.search(r"[\w.+-]+@io\.net", html)
+    assert not re.search(r"\b\d{3} \d{3} \d{3}\b", html)
 
 
 def test_io_net_provider_api_preserves_evidence_scope(client: TestClient) -> None:

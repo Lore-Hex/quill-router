@@ -652,7 +652,7 @@ async def test_github_callback_creates_session(github_client: TestClient) -> Non
     ("gh@example.com", 29, 0),
     ("gh@example.com", 0, 0),
     ("gh@example.com", None, 0),
-    ("andreakennedy364852@hotmail.com", 400, 0),
+    ("farmsignup364852@hotmail.com", 400, 0),
     ("Someone@HOTMAIL.co.uk", 400, 0),
 ])
 async def test_github_signup_records_account_age_and_gates_starter_credit(

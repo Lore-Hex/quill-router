@@ -709,7 +709,7 @@ If Phala 401s after a re-enable:
    with a `phala/<model>` id. If 200, secret is fine; rebuild enclave.
 2. If 401, get a fresh confidential-tier key from `cloud.phala.com` and
    follow [Rotate a key](#rotate-key).
-3. Email Yan @ Phala (`leechael@phala.network`) if Phala-side has issues.
+3. Email our Phala contact (kept with the operator's private contacts) if Phala-side has issues.
 
 Confidential AI docs:
 https://docs.phala.com/phala-cloud/confidential-ai/confidential-model/confidential-ai-api
@@ -1939,7 +1939,7 @@ Cloudflare:
 
 ```bash
 cd /Users/jperla/claude/quill-cloud-proxy
-gcloud config set account josephjavierperla@tt.live  # needs DNS admin
+gcloud config set account OPERATOR_ACCOUNT  # an account with DNS admin
 bash tools/fix-trustedrouter-dns.sh
 ```
 

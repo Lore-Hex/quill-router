@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 
@@ -88,13 +90,20 @@ def test_provider_onboarding_page_has_machine_readable_requirements(
 
     assert response.status_code == 200
     assert "List your models on TrustedRouter." in response.text
-    assert "ops@nytex.com" not in response.text.lower()
+    # Provider operations is reached through the support form: no mailbox, plain
+    # or encoded, is published on the page. The only addresses are the site's own
+    # public mailboxes and the example placeholders in the machine-readable
+    # requirements.
+    addresses = re.findall(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", response.text)
+    assert addresses
+    assert all(a.endswith((".example", "@trustedrouter.com")) for a in addresses), addresses
     assert "providers@trustedrouter.com" not in response.text
+    assert "atob(" not in response.text
     soup = BeautifulSoup(response.text, "html.parser")
     contact = soup.select('a[data-provider-contact]')
-    assert [a["data-provider-contact"] for a in contact] == ["application", "email", "application", "application"]
-    assert all(a["href"] == "/support#support-inquiry" and a.get_text(strip=True) for a in contact)
-    assert soup.select_one('script[src^="/static/provider-marketplace-contact.js"]')
+    assert len(contact) == 4
+    assert all(a["href"] == "/support?category=provider#support-inquiry" and a.get_text(strip=True) for a in contact)
+    assert not soup.select_one('script[src^="/static/provider-marketplace-contact.js"]')
     assert "Legal company name:" in response.text
     assert "Privacy policy:" in response.text
     assert "DUNS number:" in response.text

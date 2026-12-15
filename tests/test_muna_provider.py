@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -187,4 +188,5 @@ def test_public_page_keeps_retention_disclosure(client):
     assert response.status_code == 200
     for text in ("Muna", "30 days", "https://muna.ai/zdr", "United States"):
         assert text in response.text
-    assert "yusuf@muna.ai" not in response.text
+    # Only the provider's role mailbox may appear, never a person's address.
+    assert set(re.findall(r"[\w.+-]+@muna\.ai", response.text)) <= {"support@muna.ai"}

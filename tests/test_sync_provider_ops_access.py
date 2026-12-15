@@ -14,10 +14,13 @@ from scripts import sync_provider_ops_access as ops
 from trusted_router.storage_gcp import SpannerStore
 from trusted_router.storage_models import ProviderAccessGrant, User
 
+OPS_EMAIL = "ops@provider.example"
+
 
 @pytest.fixture
 def account(monkeypatch):
-    user = User(id="ops-id", email=ops.EMAIL, email_verified=True)
+    monkeypatch.setenv(ops.EMAIL_ENV, OPS_EMAIL)
+    user = User(id="ops-id", email=OPS_EMAIL, email_verified=True)
     monkeypatch.setattr(ops, "USER_ID_SHA256", hashlib.sha256(user.id.encode()).hexdigest())
     return user
 
@@ -26,7 +29,7 @@ def account(monkeypatch):
 def db(account):
     store = Mock(spec=SpannerStore)
     store.find_user_by_email.return_value = account
-    rows = {("user", account.id): account, ("email_user", ops.EMAIL): {"user_id": account.id}}
+    rows = {("user", account.id): account, ("email_user", OPS_EMAIL): {"user_id": account.id}}
     store.list_provider_access_for_user.side_effect = lambda uid: [
         value for (kind, key), value in rows.items()
         if kind == "provider_access" and key.startswith(f"{uid}#")
@@ -68,7 +71,7 @@ def test_racing_mapping_or_account_change_and_admin_are_preserved(db, account):
     with pytest.raises(ValueError, match="pinned"):
         ops.sync(store, ["next"], apply=True)
     rows["user", account.id] = account
-    rows["email_user", ops.EMAIL] = {"user_id": "new-owner"}
+    rows["email_user", OPS_EMAIL] = {"user_id": "new-owner"}
     with pytest.raises(ValueError, match="mapping"):
         ops.sync(store, ["next"], apply=True)
     rows["provider_access", f"{account.id}#next"] = ProviderAccessGrant(account.id, "next", "admin")
@@ -81,7 +84,7 @@ def test_onboarding_private_partner_mirrors_only_viewer(db, monkeypatch):
     store, rows = db
     partner = User(id="partner", email="tech@example.com")
     store.find_user_by_email.side_effect = lambda email: (
-        rows["user", "ops-id"] if email == ops.EMAIL else partner
+        rows["user", "ops-id"] if email == OPS_EMAIL else partner
     )
     store.grant_provider_access.return_value = ProviderAccessGrant(partner.id, "private-new", "admin")
     monkeypatch.setattr(provision, "create_store", lambda _: store)
@@ -111,3 +114,16 @@ def test_sync_is_after_real_public_promotion_and_separate_from_the_lease():
     assert "needs.public-surface-companion.result == 'success'" in job["if"]
     assert job["steps"][0]["with"]["ref"] == "${{ needs.select-release.outputs.commit }}"
     assert "sync-provider-dashboard-viewers" not in jobs["finalize-cloud"]["needs"]
+
+
+@pytest.mark.parametrize("value", [None, "", "  ", "not-an-address"])
+def test_missing_operations_address_refuses(db, monkeypatch, value):
+    store, _ = db
+    if value is None:
+        monkeypatch.delenv(ops.EMAIL_ENV, raising=False)
+    else:
+        monkeypatch.setenv(ops.EMAIL_ENV, value)
+    with pytest.raises(ValueError, match=ops.EMAIL_ENV):
+        ops.sync(store, ["future"], apply=True)
+    store.find_user_by_email.assert_not_called()
+    store._write_entity_tx.assert_not_called()

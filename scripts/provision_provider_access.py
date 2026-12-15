@@ -13,9 +13,9 @@ from trusted_router.storage import create_store
 from trusted_router.storage_gcp import SpannerStore
 
 if __package__:
-    from .sync_provider_ops_access import DATABASE, EMAIL, sync
+    from .sync_provider_ops_access import DATABASE, ops_email, sync
 else:  # Preserve the executable script entry point.
-    from sync_provider_ops_access import DATABASE, EMAIL, sync
+    from sync_provider_ops_access import DATABASE, ops_email, sync
 
 
 def main() -> int:
@@ -29,7 +29,7 @@ def main() -> int:
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
     canonical = (args.project, args.spanner_instance, args.spanner_database) == DATABASE
-    ops_target = args.email.strip().lower() == EMAIL
+    ops_target = args.email.strip().lower() == ops_email()
     if canonical and ops_target and args.role != "viewer":
         parser.error("The canonical provider operations account is read-only")
 

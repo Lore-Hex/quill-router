@@ -1150,7 +1150,7 @@ _SYNTHETIC_INGEST_SERVICE_JSON = json.dumps(
                                 },
                                 {
                                     "name": "TR_OPERATOR_IDENTITIES",
-                                    "value": "joseph@jperla.com",
+                                    "value": "operator@example.com",
                                 },
                             ]
                         }
@@ -1203,7 +1203,7 @@ _SYNTHETIC_COMBINED_JOB_JSON = json.dumps(
                                         },
                                         {
                                             "name": "TR_OPERATOR_IDENTITIES",
-                                            "value": "joseph@jperla.com",
+                                            "value": "operator@example.com",
                                         },
                                     ],
                                 }
@@ -1405,9 +1405,15 @@ _PUBLIC_EDGE_ROUTED_SERVICE_JSON = json.dumps(
     separators=(",", ":"),
 )
 
+DEPLOY_ADDRESS_ENV = {
+    "TR_OPERATOR_IDENTITIES": "operator@example.com",
+    "TR_RETIREMENT_NOTICES_PREVIEW_EMAIL": "operator@example.com",
+    "TR_PARTNER_INQUIRY_EMAIL": "partners@example.com",
+}
+
 _INTERNAL_SURFACE_LEGACY_ENV = {
     **_PUBLIC_SURFACE_LEGACY_ENV,
-    "TR_OPERATOR_IDENTITIES": "joseph@jperla.com",
+    "TR_OPERATOR_IDENTITIES": "operator@example.com",
     "TR_GENERATION_RECORDS_ENABLED": "true",
     "TR_REQUEST_RECORD_WRITE_MODE": "typed",
     "TR_SETTLE_OUTBOX_ENABLED": "true",
@@ -2394,9 +2400,14 @@ class DeployScriptHarness:
             "HARNESS_DEPLOY_MUTEX_STATE": str(run_dir / "deploy-mutex.json"),
             "HARNESS_VERIFIER_RC": str(verifier_rc),
             "TR_CLOUD_DEPLOY_MODE": "promote",
+            # The deploy takes these addresses from repository variables; the
+            # scripts refuse to run without them.
+            **DEPLOY_ADDRESS_ENV,
             **{k: v for k, v in fixture.env.items() if k not in omit_env},
             **(extra_env or {}),
         }
+        for key in omit_env:
+            env.pop(key, None)
 
         if env.get("TR_DEPLOY_MUTEX_OPERATION"):
             # These callers inherit an outer workflow reservation.

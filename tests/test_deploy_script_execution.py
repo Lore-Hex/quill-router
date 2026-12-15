@@ -54,6 +54,7 @@ import trusted_router.cloud_rollout_completeness as crc
 from trusted_router.config import Settings
 
 from .deploy_script_harness import (
+    DEPLOY_ADDRESS_ENV,
     SCRIPT_FIXTURES,
     DeployScriptHarness,
     HarnessRun,
@@ -1235,6 +1236,30 @@ def test_rollout_refuses_the_retired_storage_backend(
     assert run.returncode != 0
     assert f"{name}={value} is retired" in run.stderr
     assert not any(call[3:5] == ["run", "deploy"] for call in run.calls)
+
+
+@pytest.mark.parametrize("name", sorted(DEPLOY_ADDRESS_ENV))
+def test_rollout_refuses_without_each_deploy_address(harness: DeployScriptHarness, name: str) -> None:
+    # The addresses come from repository variables, never from the public
+    # repository: without one the rollout stops before touching any cloud state.
+    run = harness.run("scripts/deploy/rollout.sh", omit_env=(name,))
+    assert run.returncode != 0
+    assert f"refusing rollout: {name}: set it as a repository variable" in run.stderr
+    assert not any(call[0] == "gcloud" for call in run.calls), run.calls
+
+
+def test_rollout_renders_the_deploy_addresses_it_is_given(harness: DeployScriptHarness) -> None:
+    run = harness.run("scripts/deploy/rollout.sh")
+    assert run.returncode == 0, summarise(run)
+    deploy = next(
+        call
+        for call in run.calls
+        if call[0:4] == ["gcloud", "--project", "quill-cloud-proxy", "run"]
+        and call[4:6] == ["deploy", "trusted-router"]
+    )
+    rendered = _cloud_run_job_env(deploy)
+    for name, value in DEPLOY_ADDRESS_ENV.items():
+        assert rendered[name] == value
 
 
 def test_rollout_renders_only_the_kept_spend_lease_settings(

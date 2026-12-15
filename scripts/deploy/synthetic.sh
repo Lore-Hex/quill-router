@@ -98,7 +98,7 @@ if [ "$DEPLOYED_COMBINED_BRIDGE" = "true" ]; then
   BASE_ENV_VARS+=(
     "TR_SERVICE_SURFACE=combined"
     "TR_ALLOW_DEPLOYED_COMBINED_SURFACE=true"
-    "TR_OPERATOR_IDENTITIES=${TR_OPERATOR_IDENTITIES:-joseph@jperla.com}"
+    "TR_OPERATOR_IDENTITIES=${TR_OPERATOR_IDENTITIES:?set it as a repository variable; the deploy workflow passes it}"
     "TR_RATE_LIMIT_ENABLED=false"
   )
 else
