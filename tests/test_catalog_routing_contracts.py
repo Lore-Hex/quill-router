@@ -2165,8 +2165,9 @@ def test_privacy_meta_models_force_endpoint_privacy_floor(
         endpoint_privacy_tier(endpoint) >= PRIVACY_TIER_CONFIDENTIAL
         for _model, endpoint in e2e_endpoints
     )
-    # The managed text adapter verifies one route, not this provider's whole catalog.
+    # These managed text routes qualify individually, not provider-wide.
     assert provider_privacy_tier(PROVIDERS["confidential-ai"]) == PRIVACY_TIER_ZERO_RETENTION
+    assert provider_privacy_tier(PROVIDERS["maple"]) < PRIVACY_TIER_CONFIDENTIAL
     assert {
         (endpoint.id, endpoint.provider, endpoint.upstream_id, endpoint.usage_type)
         for _model, endpoint in e2e_endpoints
@@ -2177,7 +2178,13 @@ def test_privacy_meta_models_force_endpoint_privacy_floor(
             "confidential-ai",
             "deepseek-ai/DeepSeek-V4.1-Flash-1017",
             "Credits",
-        )
+        ),
+        (
+            "deepseek/deepseek-v4.1-flash-1214@maple/prepaid",
+            "maple",
+            "deepseek-v4-1-flash-1214",
+            "Credits",
+        ),
     }
     assert "venice" not in {endpoint.provider for _model, endpoint in e2e_endpoints}
     assert "phala" not in {endpoint.provider for _model, endpoint in e2e_endpoints}
