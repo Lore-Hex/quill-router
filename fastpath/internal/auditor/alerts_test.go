@@ -11,20 +11,27 @@ import (
 // alert policy on a kind matches that alert alone.
 func TestEveryAlertHasAKindOfItsOwn(t *testing.T) {
 	want := map[string]string{
-		"a record the auditor cannot read":                                  "unreadable_record",
-		"a record the auditor cannot apply":                                 "unappliable_record",
-		"a record of a lease the store does not have":                       "record_of_no_lease",
-		"a gap in the lease's records stopped it":                           "gap",
-		"an audit fault: the owner's checkpoint disagrees with its records": "audit_fault",
-		"a charge past the lease's allocation":                              "fault_usage",
-		"a record topic message of no kind the stager knows":                "unknown_record_kind",
-		"a full record of no lease's authorization":                         "full_record_of_no_authorization",
-		"a full record of a lease the store does not have":                  "full_record_of_no_lease",
-		"a winner whose pending work cannot be read":                        "unreadable_pending_work",
-		"a winner whose boot binding no record states":                      "no_boot_binding",
-		"a lease still draining past its holds' longest life and the grace": "drain_overdue",
-		"a pack's pending work not done in time":                            "pending_work_overdue",
-		"a closed lease kept from retiring by an open authorization row":    "retire_overdue",
+		"a record the auditor cannot read":                                                 "unreadable_record",
+		"a record the auditor cannot apply":                                                "unappliable_record",
+		"a record of a lease the store does not have":                                      "record_of_no_lease",
+		"a gap in the lease's records stopped it":                                          "gap",
+		"an audit fault: the owner's checkpoint disagrees with its records":                "audit_fault",
+		"a charge past the lease's allocation":                                             "fault_usage",
+		"a record topic message of no kind the stager knows":                               "unknown_record_kind",
+		"a full record of no lease's authorization":                                        "full_record_of_no_authorization",
+		"a full record of a lease the store does not have":                                 "full_record_of_no_lease",
+		"a winner whose pending work cannot be read":                                       "unreadable_pending_work",
+		"a winner whose boot binding no record states":                                     "no_boot_binding",
+		"a lease still draining past its holds' longest life and the grace":                "drain_overdue",
+		"a pack's pending work not done in time":                                           "pending_work_overdue",
+		"a closed lease kept from retiring by an open authorization row":                   "retire_overdue",
+		"a lease's commit exceeds the safe transaction byte or mutation budget":            "commit_too_large",
+		"an auditor commit used more mutations than estimated":                             "commit_mutation_underestimate",
+		"a lease was quarantined after a request-local commit failure or oversized winner": "lease_quarantined",
+		"auditor commits failed repeatedly without a request-local cause":                  "commit_failures_repeated",
+	}
+	if len(want) != 18 {
+		t.Fatalf("expected 18 alert kinds, got %d", len(want))
 	}
 	if got := AlertKinds(); !maps.Equal(got, want) {
 		t.Fatalf("the kinds are %v, want %v", got, want)
@@ -35,7 +42,9 @@ func TestEveryAlertHasAKindOfItsOwn(t *testing.T) {
 		AlertNoLeaseAuth: "full_record_of_no_authorization", AlertFullRecordNoLease: "full_record_of_no_lease",
 		AlertUnreadableWork: "unreadable_pending_work", AlertNoBootBinding: "no_boot_binding",
 		AlertDrainOverdue: "drain_overdue", AlertPendingWorkOverdue: "pending_work_overdue",
-		AlertRetireOverdue: "retire_overdue"} {
+		AlertRetireOverdue: "retire_overdue", AlertCommitTooLarge: "commit_too_large",
+		AlertCommitMutationUnderestimate: "commit_mutation_underestimate", AlertLeaseQuarantined: "lease_quarantined",
+		AlertCommitFailuresRepeated: "commit_failures_repeated"} {
 		if AlertKind(message) != kind || want[message] != kind {
 			t.Errorf("%q: AlertKind says %q, want %q", message, AlertKind(message), kind)
 		}
@@ -47,5 +56,8 @@ func TestEveryAlertHasAKindOfItsOwn(t *testing.T) {
 	kinds["x"] = "y"
 	if AlertKind("x") != "other" {
 		t.Fatal("AlertKinds hands out the map itself")
+	}
+	if SustainedCommitFailurePeriods != 3 {
+		t.Fatalf("SustainedCommitFailurePeriods = %d, want 3", SustainedCommitFailurePeriods)
 	}
 }

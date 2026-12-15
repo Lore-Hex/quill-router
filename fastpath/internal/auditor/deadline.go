@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	"cloud.google.com/go/spanner"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
@@ -78,9 +78,36 @@ func (j *journal) printf(key, format string, args ...any) {
 	j.logf("%s", line)
 }
 
+// isRequestLocalCommitErr classifies whether a commit error should trigger
+// solo fallback and lease quarantine rather than batch-wide recovery. The
+// store's own request-local, lease-local, and batch-shape errors are marked
+// with store.LocalError; the three gRPC codes are a heuristic operational
+// allow-list, not proof of single-request provenance. Unrecognized statusless
+// errors, nil GRPCStatus(), context errors, non-local store errors, and all
+// other gRPC codes recover without fanout or quarantine.
+func isRequestLocalCommitErr(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var local store.LocalError
+	if errors.As(err, &local) {
+		return true
+	}
+	st, ok := status.FromError(err)
+	if !ok || st == nil {
+		return false
+	}
+	switch st.Code() {
+	case codes.InvalidArgument, codes.FailedPrecondition, codes.OutOfRange:
+		return true
+	default:
+		return false
+	}
+}
+
 // errorClass is a failure's class, which is all of it a line carries: a
-// deadline, the gRPC code of a Spanner error, or "other" for the store's
-// own refusals.
+// context ending, a gRPC status code, "local" for an explicit
+// store.LocalError, or "other" for unrecognized statusless errors.
 func errorClass(err error) string {
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
@@ -88,8 +115,12 @@ func errorClass(err error) string {
 	case errors.Is(err, context.Canceled):
 		return codes.Canceled.String()
 	}
-	if c := spanner.ErrCode(err); c != codes.Unknown {
-		return c.String()
+	if st, ok := status.FromError(err); ok && st != nil {
+		return st.Code().String()
+	}
+	var local store.LocalError
+	if errors.As(err, &local) {
+		return "local"
 	}
 	return "other"
 }
