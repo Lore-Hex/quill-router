@@ -1862,8 +1862,8 @@ class _RefillOutbox:
         self.row = SimpleNamespace(authorization_id="auth-refill", workspace_id=WORKSPACE, lease_owner="drain-a")
         self.resolved: list[dict[str, Any]] = []
 
-    def auto_refill_pending_freshness(self) -> tuple[None, int]:
-        return None, 1
+    def auto_refill_pending_freshness(self) -> tuple[None, None, int]:
+        return None, None, 1
 
     def claim_auto_refills(self, *, limit: int) -> list[Any]:
         return [self.row]

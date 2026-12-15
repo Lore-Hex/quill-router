@@ -2896,7 +2896,7 @@
       ]
     },
     "storage_gcp_settle_outbox:auto_refill_pending_freshness:1": {
-      "fingerprint": "042778fa0f70b513e671340a005e55a970a251cff104f834935066de93b88cf3",
+      "fingerprint": "54d3dfe33abe6827930e86c4ba0112f07a083ae640fd4a78774410029cb2ac60",
       "scenarios": [
         {
           "bindings": {},
@@ -5312,7 +5312,7 @@
     "storage_gcp_settle_outbox:SpannerSettleOutbox.due_shard": "e0c19b4d39b0b5523488e345cdbb91fc00e30cd6c04f10b54f78f4fc54a5ff3d",
     "storage_gcp_settle_outbox:SpannerSettleOutbox.due_auto_refills": "4212fa7c7a13fb2b0fb5857fb78c18818d4e7503051eb1408e3a0b735c430f85",
     "storage_gcp_settle_outbox:SpannerSettleOutbox.get_auto_refill": "7031c426879971878bb247d141dfde3ab31c019225af2586f3baedf11a29649d",
-    "storage_gcp_settle_outbox:SpannerSettleOutbox.auto_refill_pending_freshness": "042778fa0f70b513e671340a005e55a970a251cff104f834935066de93b88cf3",
+    "storage_gcp_settle_outbox:SpannerSettleOutbox.auto_refill_pending_freshness": "54d3dfe33abe6827930e86c4ba0112f07a083ae640fd4a78774410029cb2ac60",
     "storage_gcp_settle_outbox:SpannerSettleOutbox.has_intent": "7a6549fdde5a2e87166452242a2391abd4819357e26f9c44ab7a8d08fac61812",
     "storage_gcp_settle_outbox:SpannerSettleOutbox.get": "ebb7838c00289dedefc07e829ef6efc6529b25500a77330c5c865a86812ec6a9",
     "storage_gcp_shadow_observation:ObservationStore.query": "7a64376cfaee40e9817cc7879b005a23239dd9cd5ff66197843bad652c8d90bc",

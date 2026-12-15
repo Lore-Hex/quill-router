@@ -1333,32 +1333,90 @@ def test_auto_refill_drain_is_idempotent_after_duplicate_enqueue(
     assert queued is not None and queued.status == "done"
 
 
-def test_stale_auto_refill_queue_emits_page_worthy_signal(
+def _iso_seconds_from_now(seconds: int) -> str:
+    moment = dt.datetime.now(dt.UTC).replace(microsecond=0) + dt.timedelta(seconds=seconds)
+    return moment.isoformat().replace("+00:00", "Z")
+
+
+def _drain_refill_row_with(
     fake_store: tuple[Any, Any],
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
+    *,
+    enqueued_at: str,
+    next_attempt_at: str,
+) -> tuple[dict[str, Any], list[str]]:
+    """Queue one refill check with the given queue and due times, run one
+    drain pass, and return its result and the alerts it raised."""
     store, db = fake_store
-    auth = _bare_authorization("gwa-stale-auto-refill")
+    auth = _bare_authorization("gwa-refill-freshness")
     row = _row(auth)
     row.auto_refill_workspace_id = auth.workspace_id
-    outbox = _outbox(store)
-    outbox.enqueue(row)
-    db.settle_outbox[(auth.id, "settle")]["auto_refill_enqueued_at"] = EXPIRED_AT
+    _outbox(store).enqueue(row)
+    queued = db.settle_outbox[(auth.id, "settle")]
+    queued["auto_refill_enqueued_at"] = enqueued_at
+    queued["auto_refill_next_attempt_at"] = next_attempt_at
     alerts: list[str] = []
     monkeypatch.setattr(
         auto_refill_drain_mod,
         "ops_alert",
         lambda message, **_kwargs: alerts.append(message),
     )
-
     result = auto_refill_drain_mod.drain_auto_refill_outbox(
         Settings(environment="test", service_surface="control"),
         limit=10,
     )
+    return result, alerts
 
-    assert result["oldest_age_seconds"] is not None
+
+def test_refill_check_the_drain_has_not_taken_for_five_minutes_is_stale(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result, alerts = _drain_refill_row_with(
+        fake_store,
+        monkeypatch,
+        enqueued_at=_iso_seconds_from_now(-7 * 60),
+        next_attempt_at=_iso_seconds_from_now(-6 * 60),
+    )
+
+    assert result["overdue_seconds"] >= auto_refill_drain_mod.STALE_AFTER_SECONDS
+    assert [m.split(" overdue_seconds=")[0] for m in alerts] == ["ALERT auto-refill outbox stale"]
+
+
+def test_refill_check_waiting_on_its_retry_is_not_stale(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A check whose claim lost to another check's charge (account_changed)
+    # waits RETRY_AFTER_SECONDS by design. Six minutes after it was queued it
+    # is older than five minutes but not yet due, and the drain is not behind.
+    result, alerts = _drain_refill_row_with(
+        fake_store,
+        monkeypatch,
+        enqueued_at=_iso_seconds_from_now(-6 * 60),
+        next_attempt_at=_iso_seconds_from_now(4 * 60),
+    )
+
     assert result["oldest_age_seconds"] >= auto_refill_drain_mod.STALE_AFTER_SECONDS
-    assert any("ALERT auto-refill outbox stale" in message for message in alerts)
+    assert result["overdue_seconds"] == 0
+    assert result["claimed"] == 0
+    assert alerts == []
+
+
+def test_refill_check_held_half_an_hour_raises_the_held_alert(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result, alerts = _drain_refill_row_with(
+        fake_store,
+        monkeypatch,
+        enqueued_at=_iso_seconds_from_now(-auto_refill_drain_mod.HELD_AFTER_SECONDS - 60),
+        next_attempt_at=_iso_seconds_from_now(60),
+    )
+
+    assert result["oldest_age_seconds"] >= auto_refill_drain_mod.HELD_AFTER_SECONDS
+    assert result["overdue_seconds"] == 0
+    assert [m.split(" oldest_age_seconds=")[0] for m in alerts] == ["ALERT auto-refill outbox held"]
 
 
 def test_auto_refill_freshness_reads_only_the_sparse_pending_index(
@@ -1366,7 +1424,7 @@ def test_auto_refill_freshness_reads_only_the_sparse_pending_index(
 ) -> None:
     store, _db = fake_store
 
-    assert _outbox(store).auto_refill_pending_freshness() == (None, 0)
+    assert _outbox(store).auto_refill_pending_freshness() == (None, None, 0)
 
 
 def test_auto_refill_pass_debounces_transient_store_errors_until_sustained(

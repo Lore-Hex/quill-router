@@ -1152,12 +1152,15 @@ class SpannerSettleOutbox:
             )
         return _auto_refill_row_from_tuple(rows[0]) if rows else None
 
-    def auto_refill_pending_freshness(self) -> tuple[str | None, int]:
-        """Return queue freshness without scanning terminal settlement history."""
+    def auto_refill_pending_freshness(self) -> tuple[str | None, str | None, int]:
+        """Return queue freshness without scanning terminal settlement history:
+        the oldest pending row's queue time, the earliest time a pending row
+        is due (in the past when the drain is behind), and the depth."""
         with self._database.snapshot() as snapshot:
             rows = list(
                 snapshot.execute_sql(
-                    "SELECT MIN(auto_refill_enqueued_at), COUNT(*) "
+                    "SELECT MIN(auto_refill_enqueued_at), MIN(auto_refill_next_attempt_at), "
+                    "COUNT(*) "
                     "FROM tr_settle_outbox"
                     "@{FORCE_INDEX=tr_settle_outbox_auto_refill_due} "
                     "WHERE queue_shard IS NOT NULL "
@@ -1166,8 +1169,8 @@ class SpannerSettleOutbox:
                 )
             )
         if not rows:
-            return None, 0
-        return _ts_str(rows[0][0]), int(rows[0][1] or 0)
+            return None, None, 0
+        return _ts_str(rows[0][0]), _ts_str(rows[0][1]), int(rows[0][2] or 0)
 
     # ── reaper guard predicate ───────────────────────────────────────────────
     def has_intent(self, authorization_id: str) -> bool:
