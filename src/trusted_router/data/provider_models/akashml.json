@@ -80,7 +80,8 @@
       "routable": true,
       "input_token_price_per_m": 200000,
       "output_token_price_per_m": 520000,
-      "cached_input_token_price_per_m": 100000
+      "cached_input_token_price_per_m": 100000,
+      "missing_since": "2026-12-15"
     },
     {
       "display_name": "GPT OSS 120B",
@@ -170,7 +171,8 @@
       "routable": true,
       "input_token_price_per_m": 18000,
       "output_token_price_per_m": 90000,
-      "cached_input_token_price_per_m": 9000
+      "cached_input_token_price_per_m": 9000,
+      "missing_since": "2026-12-15"
     },
     {
       "display_name": "Qwen3.6 35B A3B",
@@ -523,7 +525,7 @@
     }
   ],
   "source": "https://api.akashml.com/v1/models",
-  "generated_at": "2026-12-15T03:30:59Z",
+  "generated_at": "2026-12-15T08:38:03Z",
   "price_scale": "microdollars_per_million",
   "model_count": 12
 }

@@ -10,10 +10,10 @@
   },
   "abliteration": {
     "card_version": 2,
-    "model_count": 4,
+    "model_count": 5,
     "name": "Abliteration",
     "privacy": "Zero retention",
-    "route_count": 4,
+    "route_count": 5,
     "route_mode": "Prepaid",
     "slug": "abliteration"
   },
@@ -37,10 +37,10 @@
   },
   "alibaba": {
     "card_version": 2,
-    "model_count": 48,
+    "model_count": 49,
     "name": "Alibaba Cloud Model Studio",
     "privacy": "Policy documented",
-    "route_count": 48,
+    "route_count": 49,
     "route_mode": "Prepaid",
     "slug": "alibaba"
   },
@@ -100,10 +100,10 @@
   },
   "baseten": {
     "card_version": 2,
-    "model_count": 24,
+    "model_count": 25,
     "name": "Baseten",
     "privacy": "Zero retention",
-    "route_count": 47,
+    "route_count": 49,
     "route_mode": "Prepaid + BYOK",
     "slug": "baseten"
   },
@@ -145,19 +145,19 @@
   },
   "chutes": {
     "card_version": 2,
-    "model_count": 14,
+    "model_count": 15,
     "name": "Chutes",
     "privacy": "Verified",
-    "route_count": 28,
+    "route_count": 30,
     "route_mode": "Prepaid + BYOK",
     "slug": "chutes"
   },
   "cloudflare-workers-ai": {
     "card_version": 2,
-    "model_count": 21,
+    "model_count": 20,
     "name": "Cloudflare Workers AI",
     "privacy": "Zero retention",
-    "route_count": 21,
+    "route_count": 20,
     "route_mode": "Prepaid",
     "slug": "cloudflare-workers-ai"
   },
@@ -289,10 +289,10 @@
   },
   "engy": {
     "card_version": 2,
-    "model_count": 10,
+    "model_count": 12,
     "name": "Engy",
     "privacy": "Policy documented",
-    "route_count": 10,
+    "route_count": 12,
     "route_mode": "Prepaid",
     "slug": "engy"
   },
@@ -307,19 +307,19 @@
   },
   "featherless": {
     "card_version": 2,
-    "model_count": 216,
+    "model_count": 217,
     "name": "Featherless AI",
     "privacy": "Zero retention",
-    "route_count": 216,
+    "route_count": 217,
     "route_mode": "Prepaid",
     "slug": "featherless"
   },
   "fireworks": {
     "card_version": 2,
-    "model_count": 49,
+    "model_count": 51,
     "name": "Fireworks AI",
     "privacy": "Policy documented",
-    "route_count": 95,
+    "route_count": 99,
     "route_mode": "Prepaid + BYOK",
     "slug": "fireworks"
   },
@@ -352,10 +352,10 @@
   },
   "gmi": {
     "card_version": 2,
-    "model_count": 46,
+    "model_count": 45,
     "name": "GMI Cloud",
     "privacy": "Policy documented",
-    "route_count": 53,
+    "route_count": 52,
     "route_mode": "Prepaid + BYOK",
     "slug": "gmi"
   },
@@ -541,10 +541,10 @@
   },
   "makora": {
     "card_version": 2,
-    "model_count": 9,
+    "model_count": 11,
     "name": "Makora",
     "privacy": "Policy documented",
-    "route_count": 18,
+    "route_count": 21,
     "route_mode": "Prepaid + BYOK",
     "slug": "makora"
   },
@@ -559,10 +559,10 @@
   },
   "maple": {
     "card_version": 2,
-    "model_count": 3,
+    "model_count": 2,
     "name": "Maple",
     "privacy": "Verified",
-    "route_count": 3,
+    "route_count": 2,
     "route_mode": "Prepaid",
     "slug": "maple"
   },
@@ -604,10 +604,10 @@
   },
   "morph": {
     "card_version": 2,
-    "model_count": 7,
+    "model_count": 6,
     "name": "Morph",
     "privacy": "Policy documented",
-    "route_count": 7,
+    "route_count": 6,
     "route_mode": "Prepaid",
     "slug": "morph"
   },
@@ -694,10 +694,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 11,
+    "model_count": 9,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 11,
+    "route_count": 9,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -721,10 +721,10 @@
   },
   "parasail": {
     "card_version": 2,
-    "model_count": 22,
+    "model_count": 23,
     "name": "Parasail",
     "privacy": "Zero retention",
-    "route_count": 44,
+    "route_count": 46,
     "route_mode": "Prepaid + BYOK",
     "slug": "parasail"
   },
@@ -775,10 +775,10 @@
   },
   "phala": {
     "card_version": 2,
-    "model_count": 2,
+    "model_count": 3,
     "name": "Phala",
     "privacy": "Zero retention",
-    "route_count": 4,
+    "route_count": 5,
     "route_mode": "Prepaid + BYOK",
     "slug": "phala"
   },
@@ -793,10 +793,10 @@
   },
   "primalabs": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 6,
     "name": "PrimaLabs",
     "privacy": "Policy documented",
-    "route_count": 5,
+    "route_count": 6,
     "route_mode": "Prepaid",
     "slug": "primalabs"
   },
@@ -1018,10 +1018,10 @@
   },
   "venice": {
     "card_version": 2,
-    "model_count": 53,
+    "model_count": 54,
     "name": "Venice",
     "privacy": "Policy documented",
-    "route_count": 99,
+    "route_count": 101,
     "route_mode": "Prepaid + BYOK",
     "slug": "venice"
   },

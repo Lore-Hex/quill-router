@@ -297,10 +297,14 @@
         "tool_choice"
       ],
       "supports_reasoning": false,
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 1000000,
       "output_token_price_per_m": 3000000,
-      "cached_input_token_price_per_m": 100000
+      "cached_input_token_price_per_m": 100000,
+      "unserved_prior_routable": true,
+      "routable_reason": "provider-route-unserved",
+      "unserved_held_at": "2026-12-15T08:38:04Z",
+      "unserved_hold_count": 1
     },
     {
       "display_name": "Inkling 2 Small Uncensored",

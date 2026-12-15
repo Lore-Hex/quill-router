@@ -6896,11 +6896,35 @@
       "input_token_price_per_m": 870000,
       "output_token_price_per_m": 990000,
       "cached_input_token_price_per_m": 200000
+    },
+    {
+      "display_name": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "title": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4.1-flash-1214",
+      "upstream_id": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "context_length": 262144,
+      "max_output_tokens": 32768,
+      "supported_features": [],
+      "routable": true,
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 600000
     }
   ],
   "source": "https://api.featherless.ai/v1/models",
   "pricing_source": "https://featherless.ai/docs/request-pricing-and-credits",
-  "generated_at": "2026-12-15T03:30:59Z",
+  "generated_at": "2026-12-15T08:38:03Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 279
+  "model_count": 280
 }
