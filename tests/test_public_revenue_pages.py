@@ -798,8 +798,10 @@ def test_public_meta_model_detail_renders_orchestration_components(
 
 @pytest.mark.catalog_as_built
 def test_public_k3_combo_pages_render_exact_graphs(
-    client: TestClient,
+    client: TestClient, monkeypatch: MonkeyPatch,
 ) -> None:
+    # Preserve the full graph assertion independently of Atlas inventory.
+    serve_on_fixture_route(monkeypatch, "xiaomi/mimo-v2.5-pro", "atlas-cloud", author="xiaomi")
     prometheus = client.get("/models/trustedrouter/prometheus-2.0")
     assert prometheus.status_code == 200
     assert "TrustedRouter Prometheus 2.0" in prometheus.text
@@ -834,6 +836,19 @@ def test_public_k3_combo_pages_render_exact_graphs(
     assert "TrustedRouter Plato Pro 2.0" in plato.text
     assert "z-ai/glm-5.2" in plato.text
     assert "trustedrouter/prometheus-2.0" in plato.text
+
+
+@pytest.mark.catalog_as_built
+def test_public_prometheus_omits_delisted_mimo(client: TestClient, monkeypatch: MonkeyPatch) -> None:
+    from trusted_router.catalog import MODELS
+
+    model = "xiaomi/mimo-v2.5-pro"
+    drop_routes(monkeypatch, model)
+    monkeypatch.delitem(MODELS, model, raising=False)
+    page = client.get("/models/trustedrouter/prometheus-2.0")
+    assert page.status_code == 200
+    assert model not in page.text
+    assert "moonshotai/kimi-k3" in page.text
 
 
 def test_public_athena_model_detail_hides_orchestration_components(client: TestClient) -> None:

@@ -1459,11 +1459,31 @@
       },
       "input_token_price_per_m": 0,
       "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "deepseek-v4-1-flash-1214",
+      "title": "deepseek-v4-1-flash-1214-261214",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "bytedance/deepseek-v4-1-flash-1214-261214",
+      "upstream_id": "deepseek-v4-1-flash-1214-261214",
+      "routable": false,
+      "routable_reason": "awaiting-price",
+      "unresolved_since": "2026-12-15"
     }
   ],
   "source": "https://ark.ap-southeast.bytepluses.com/api/v3/models",
   "pricing_source": "https://docs.byteplus.com/en/docs/modelark/model-pricing",
-  "generated_at": "2026-12-15T08:38:03Z",
+  "generated_at": "2026-12-15T14:18:06Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 64
+  "model_count": 65
 }

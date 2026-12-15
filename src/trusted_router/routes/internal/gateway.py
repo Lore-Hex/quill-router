@@ -28,7 +28,7 @@ from dataclasses import replace
 from functools import lru_cache
 from itertools import product
 from time import perf_counter
-from typing import Any, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
@@ -318,6 +318,9 @@ from trusted_router.web_fetch import (
 )
 from trusted_router.workspace_billing_gate import observe_reserve_pressure, reserve_under_pressure
 from trusted_router.workspace_origin_policy import POLICIES, eligible_candidates
+
+if TYPE_CHECKING:
+    from trusted_router.services.async_settle_handler import UnavailableReason
 
 logger = logging.getLogger(__name__)
 
@@ -6924,7 +6927,7 @@ def _select_authorized_endpoint(
 
 # The reason= of the designed 503 a settle or refund answers when its
 # authorized endpoint is missing from this process's catalog.
-SETTLE_ENDPOINT_NOT_IN_THIS_CATALOG = "endpoint_not_in_this_catalog"
+SETTLE_ENDPOINT_NOT_IN_THIS_CATALOG: UnavailableReason = "endpoint_not_in_this_catalog"
 
 
 def _authorized_endpoint_missing_here(

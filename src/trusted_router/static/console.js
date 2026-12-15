@@ -370,6 +370,7 @@ function initCreditsCheckout() {
   const saved = form.querySelector("[data-checkout-saved]");
   const change = form.querySelector("[data-checkout-change]");
   const message = form.querySelector("[data-paypal-minimum-message]");
+  const phonePrompt = form.querySelector("[data-paypal-phone]");
   const messageText = form.querySelector("[data-paypal-minimum-text]");
   const submit = form.querySelector("[data-checkout-submit]");
   const submitLabel = form.querySelector("[data-checkout-submit-label]");
@@ -483,8 +484,12 @@ function initCreditsCheckout() {
     } else {
       cells.forEach((cell) => setText(cell, "—"));
     }
+    // Preserve the server-rendered PayPal refusal on arrival, even if the
+    // browser has reset the selected method to the saved card.
+    if (phonePrompt && (paypal || trigger === "method"))
+      phonePrompt.hidden = !paypal;
     if (submit)
-      submit.disabled = !valid;
+      submit.disabled = !valid || (paypal && Boolean(phonePrompt));
     setText(submitLabel, paypal ? "Continue to PayPal" : "Continue to checkout");
   }
 

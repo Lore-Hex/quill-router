@@ -68,11 +68,12 @@ HEADROOM_COUNTER = "trustedrouter_gateway_lease_headroom_503"
 BUSY_COUNTER = "trustedrouter_gateway_rebalance_busy_503"
 STRICT_COUNTER = "trustedrouter_gateway_strict_budget_busy_503"
 RACED_COUNTER = "trustedrouter_gateway_headroom_raced_503"
-# The settle pair (tests/test_billing_settle_503.py evaluates it): every
-# settle and refund 503, and the snapshot settle's async_settle.unavailable
-# line.
+# The settle counters (tests/test_billing_settle_503.py evaluates them): every
+# settle and refund 503, the snapshot settle's async_settle.unavailable line
+# (all reasons), and the same line excluding reason=lease_recorded.
 SETTLE_503_COUNTER = "trustedrouter_gateway_settle_503"
 SETTLE_UNAVAILABLE_COUNTER = "trustedrouter_gateway_settle_unavailable_503"
+SETTLE_UNAVAILABLE_SURGE_COUNTER = "trustedrouter_gateway_settle_unavailable_surge_503"
 # The two WARNINGs every storage 503 of authorize leaves, here for a
 # headroom-raced one, as Cloud Run keeps them. They name the type, not the
 # mark, and must never count as it.
@@ -292,6 +293,7 @@ def _metric_filters() -> dict[str, str]:
         RACED_COUNTER,
         SETTLE_503_COUNTER,
         SETTLE_UNAVAILABLE_COUNTER,
+        SETTLE_UNAVAILABLE_SURGE_COUNTER,
         "trustedrouter_pool_round_completed",
         "trustedrouter_pool_ledger_failed_run",
     }, filters
@@ -3683,6 +3685,7 @@ def test_reliability_applies_counters_then_the_policies_that_take_over_first(tmp
         RACED_COUNTER,
         SETTLE_503_COUNTER,
         SETTLE_UNAVAILABLE_COUNTER,
+        SETTLE_UNAVAILABLE_SURGE_COUNTER,
         "trustedrouter_gateway_billing_slow",
         "trustedrouter_pool_round_completed",
         "trustedrouter_pool_ledger_failed_run",
@@ -3953,7 +3956,7 @@ def test_reliability_does_not_narrow_the_authorize_503_policy_without_the_rebala
     "metric",
     [
         "trustedrouter_gateway_authorize_503", HEADROOM_COUNTER, BUSY_COUNTER, STRICT_COUNTER, RACED_COUNTER,
-        SETTLE_503_COUNTER, SETTLE_UNAVAILABLE_COUNTER,
+        SETTLE_503_COUNTER, SETTLE_UNAVAILABLE_COUNTER, SETTLE_UNAVAILABLE_SURGE_COUNTER,
     ],
 )
 def test_reliability_stops_before_any_policy_without_a_counter(tmp_path: Path, metric: str) -> None:

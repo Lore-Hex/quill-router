@@ -58,7 +58,7 @@ class BuyPageTests(unittest.TestCase):
 
     def test_routes_shell_metadata_and_sitemap(self) -> None:
         self.assertEqual(self.page, (self.root / "buy.html").read_text())
-        self.assertIn('<title>Reserved tokens | New York Token Exchange</title>', self.page)
+        self.assertIn('<title>Reserved tokens | NY Token Exchange</title>', self.page)
         self.assertIn('Reserve your next<br><em>billion tokens.</em>', self.page)
         self.assertIn('Card checkout purchases a reservation for 2027 delivery.', self.page)
         self.assertNotIn('capacity request', self.page)

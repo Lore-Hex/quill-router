@@ -877,7 +877,7 @@
   ],
   "source": "https://api.inference.wandb.ai/v1/models",
   "pricing_source": "https://wandb.ai/site/pricing/inference/",
-  "generated_at": "2026-12-15T08:38:03Z",
+  "generated_at": "2026-12-15T14:18:06Z",
   "price_scale": "microdollars_per_million",
   "model_count": 38
 }

@@ -1885,6 +1885,10 @@ def test_new_york_token_exchange_page_and_discovery_links(client: TestClient) ->
         '<link rel="canonical" href="https://trustedrouter.com/new-york-token-exchange">'
         in landing.text
     )
+    title = "NY Token Exchange (NYTE) for Enterprise AI | TrustedRouter"
+    assert f"<title>{title}</title>" in landing.text
+    assert f'<meta property="og:title" content="{title}">' in landing.text
+    assert f'<meta name="twitter:title" content="{title}">' in landing.text
     assert "New York Token Exchange, or NYTE" in landing.text
     assert "not a cryptocurrency, securities, or financial exchange" in landing.text
     assert landing.text.count('href="https://nytokenexchange.com/"') >= 2

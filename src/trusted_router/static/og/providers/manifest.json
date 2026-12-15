@@ -73,10 +73,10 @@
   },
   "atlas-cloud": {
     "card_version": 2,
-    "model_count": 40,
+    "model_count": 37,
     "name": "Atlas Cloud",
     "privacy": "Policy documented",
-    "route_count": 40,
+    "route_count": 37,
     "route_mode": "Prepaid",
     "slug": "atlas-cloud"
   },
@@ -181,10 +181,10 @@
   },
   "coralbricks": {
     "card_version": 2,
-    "model_count": 7,
+    "model_count": 9,
     "name": "CoralBricks",
     "privacy": "TR-funded ZDR",
-    "route_count": 7,
+    "route_count": 9,
     "route_mode": "Prepaid",
     "slug": "coralbricks"
   },
@@ -244,10 +244,10 @@
   },
   "deepinfra": {
     "card_version": 2,
-    "model_count": 114,
+    "model_count": 117,
     "name": "DeepInfra",
     "privacy": "Policy documented",
-    "route_count": 212,
+    "route_count": 218,
     "route_mode": "Prepaid + BYOK",
     "slug": "deepinfra"
   },
@@ -271,10 +271,10 @@
   },
   "doubleword": {
     "card_version": 2,
-    "model_count": 21,
+    "model_count": 22,
     "name": "Doubleword",
     "privacy": "TR-funded ZDR",
-    "route_count": 21,
+    "route_count": 22,
     "route_mode": "Prepaid",
     "slug": "doubleword"
   },
@@ -676,10 +676,10 @@
   },
   "novita": {
     "card_version": 2,
-    "model_count": 49,
+    "model_count": 53,
     "name": "Novita AI",
     "privacy": "Policy documented",
-    "route_count": 98,
+    "route_count": 106,
     "route_mode": "Prepaid + BYOK",
     "slug": "novita"
   },
@@ -694,10 +694,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 9,
+    "model_count": 10,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 9,
+    "route_count": 10,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -730,19 +730,19 @@
   },
   "particle": {
     "card_version": 2,
-    "model_count": 2,
+    "model_count": 1,
     "name": "Particle",
     "privacy": "Policy documented",
-    "route_count": 2,
+    "route_count": 1,
     "route_mode": "Prepaid",
     "slug": "particle"
   },
   "pearl": {
     "card_version": 2,
-    "model_count": 6,
+    "model_count": 7,
     "name": "Pearl Research Labs",
     "privacy": "Policy documented",
-    "route_count": 6,
+    "route_count": 7,
     "route_mode": "Prepaid",
     "slug": "pearl"
   },
@@ -793,10 +793,10 @@
   },
   "primalabs": {
     "card_version": 2,
-    "model_count": 6,
+    "model_count": 5,
     "name": "PrimaLabs",
     "privacy": "Policy documented",
-    "route_count": 6,
+    "route_count": 5,
     "route_mode": "Prepaid",
     "slug": "primalabs"
   },
@@ -955,10 +955,10 @@
   },
   "tencent": {
     "card_version": 2,
-    "model_count": 22,
+    "model_count": 15,
     "name": "Tencent Cloud TokenHub",
     "privacy": "Policy documented",
-    "route_count": 36,
+    "route_count": 29,
     "route_mode": "Prepaid + BYOK",
     "slug": "tencent"
   },
