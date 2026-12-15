@@ -23,36 +23,30 @@ SKY_BAND = (BAND if BAND.exists() else HERE / "band-sky.svg").read_text()
 # The editorial preview copy has no app source beside it, so it previews everything.
 REDIRECTS = ROOT / "src/trusted_router/notes_redirects.py"
 REDIRECTED_SLUGS = frozenset(runpy.run_path(str(REDIRECTS))["NOTE_REDIRECTS"] if REDIRECTS.exists() else ())
-# Search-index bar for notes (2026-12-13 SEO audit): a note under this many
-# words is a stub unless it carries TrustedRouter data (catalog IDs, prices or
-# a call to our API). Thin and off-topic notes still publish and stay in the
-# archive listing, as noindex,follow and outside the sitemap. A boolean
-# `indexable` in a note's front matter overrides the rule either way.
-MIN_INDEXABLE_WORDS = 500
-SHORT_NOTES_WITH_ROUTER_DATA = frozenset({
-    "amazon-ergo-api-quickstart",
-    "amazon-ergo-bedrock-or-self-host",
-    "amazon-ergo-maple-private-inference",
-    "amazon-ergo-vs-glm-5-4",
-    "ergo-glm-5-4-token-pricing",
-    "glm-5-4-amazon-ergo-million-token-context",
-    "glm-5-4-api-quickstart",
+# These published notes had no reported Google Web impressions in Search
+# Console from 2026-09-13 through 2026-12-12. Front matter can override this.
+NOINDEX_NOTE_SLUGS = frozenset({
+    "amazon-ergo-release-notes",
+    "checking-which-provider-served-a-model",
+    "comparing-the-cost-of-two-model-apis",
+    "local-ai-vs-openrouter-for-private-prompts",
+    "local-llm-batch-jobs",
+    "local-llm-hybrid-routing",
+    "local-llm-model-license",
+    "local-llm-summarization",
+    "openrouter-private-migration-rollout",
+    "testing-a-coding-model-on-one-fixed-bug",
 })
-# General local-inference guides, outside what a router answers.
-OFF_TOPIC_PREFIXES = ("local-llm-",)
 md = MarkdownIt("commonmark", {"html": False}).enable("table").disable("image")
 
 
-def indexable(slug, meta, html):
+def indexable(slug, meta):
     override = meta.get("indexable")
     if override is not None:
         if type(override) is not bool:
             raise ValueError(f"Expected boolean indexable: {slug}")
         return override
-    if slug.startswith(OFF_TOPIC_PREFIXES):
-        return False
-    words = len(re.sub(r"<[^>]+>", " ", html).split())
-    return words >= MIN_INDEXABLE_WORDS or slug in SHORT_NOTES_WITH_ROUTER_DATA
+    return slug not in NOINDEX_NOTE_SLUGS
 
 
 def page(title, description, path, body, schema, robots=None):
@@ -100,7 +94,7 @@ def build(source, output, today):
                   "description": desc, "datePublished": day.isoformat(), "url": ORIGIN + path,
                   "author": {"@type": "Organization", "name": "TrustedRouter"}}
         article = md.render(front[2])
-        index = indexable(file.stem, meta, article)
+        index = indexable(file.stem, meta)
         body = f'<time datetime="{day}">{day}</time><article>{article}</article>'
         (target / "index.html").write_text(page(title, desc, path, body, schema, None if index else "noindex,follow"))
         posts.append((day, path, title, desc, max(day, updated), index))

@@ -51,7 +51,7 @@ def test_notes_sitemap_never_lists_a_redirect_route(client: TestClient, monkeypa
     for slug in ["first-note", *NOTE_REDIRECTS]:
         (posts / f"{slug}.md").write_text(
             f"---\ntitle: {slug}\ndescription: about {slug}\ndate: 2026-01-01\ndraft: false\n---\n"
-            + "Body. " * builder.MIN_INDEXABLE_WORDS + "\n"
+            + "Body.\n"
         )
     out = tmp_path / "dist"
     builder.build(posts, out, date(2026, 11, 29))
@@ -83,17 +83,18 @@ def test_notice_landing_page_and_original_ad_url(client: TestClient):
     assert 'id="switch"' in page.text
 
 
-def test_notes_builder_noindexes_thin_and_off_topic_notes(tmp_path):
+def test_notes_builder_noindexes_only_audited_slugs_by_default(tmp_path):
     builder = _load_notes_builder()
     posts = tmp_path / "posts"
     posts.mkdir()
-    long_body = "Word " * builder.MIN_INDEXABLE_WORDS
+    long_body = "Word " * 500
     notes = {
         "long-note": ("2026-11-02", long_body, ""),
         "short-note": ("2026-11-03", "A short answer.", ""),
         "glm-5-4-api-quickstart": ("2026-11-04", "Call z-ai/glm-5.4.", ""),
         "local-llm-gguf": ("2026-11-05", long_body, ""),
-        "short-but-kept": ("2026-11-06", "Data.", "indexable: true\nupdated: 2026-11-20\n"),
+        "local-llm-batch-jobs": ("2026-11-05", long_body, ""),
+        "local-llm-model-license": ("2026-11-06", "Data.", "indexable: true\nupdated: 2026-11-20\n"),
         "long-but-dropped": ("2026-11-07", long_body, "indexable: false\n"),
     }
     for slug, (day, body, extra) in notes.items():
@@ -109,7 +110,9 @@ def test_notes_builder_noindexes_thin_and_off_topic_notes(tmp_path):
         "/notes": "2026-11-20",
         "/notes/long-note": "2026-11-02",
         "/notes/glm-5-4-api-quickstart": "2026-11-04",
-        "/notes/short-but-kept": "2026-11-20",
+        "/notes/short-note": "2026-11-03",
+        "/notes/local-llm-gguf": "2026-11-05",
+        "/notes/local-llm-model-license": "2026-11-20",
     }
     noindex = '<meta name="robots" content="noindex,follow">'
     for slug in notes:
