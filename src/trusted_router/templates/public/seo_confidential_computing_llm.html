@@ -6,7 +6,7 @@
     <span class="eyebrow">Confidential computing for LLMs</span>
     <h2>Run LLM inference behind hardware attestation — across every provider.</h2>
     <p>Confidential computing has been deployable for years. The industry just never put inference behind it. TrustedRouter does: the gateway runs inside GCP Confidential Space and signs the exact binary it's running.</p>
-    <p>You challenge it with a nonce, get a JWT signed by the CPU's hardware root key, and match the image digest to the open-source build. That's confidential computing applied to the one data path that's becoming the most sensitive: your prompts.</p>
+    <p>You challenge it with a nonce, get a JWT signed by the CPU's hardware root key, and match the image digest to the open-source build. This lets you verify where your confidential prompts are processed.</p>
     <p>
       <a class="btn primary" href="/security">See the attestation flow</a>
       <a class="btn" href="/chat">Try the playground</a>
