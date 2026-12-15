@@ -660,7 +660,6 @@ def test_no_second_fetch_starts_while_an_abandoned_one_runs(
     """A hang the fetch deadlines do not cover costs one thread, not one per
     refresh, and is logged once, then once more when it ends."""
     import logging
-    import time
 
     import trusted_router.stage_d_policy as stage_d_policy
 
@@ -676,15 +675,19 @@ def test_no_second_fetch_starts_while_an_abandoned_one_runs(
         # Its fetches are done and it is stuck in the verification.
         assert verifier.waiting.wait(10)
         requests, verifications = release_host.requests, len(verifier.calls)
-        # Back on the production refresh timeout, so a refresh that joined
-        # the abandoned thread would take all of it.
-        refresh_timeout = stage_d_policy.REFRESH_TIMEOUT_SECONDS
-        for _ in range(3):
-            started = time.monotonic()
-            assert _within(refresh_timeout, resolver.refresh) is False
-            # Failed at once: no join, no fetch, no verification, no thread.
-            assert time.monotonic() - started < refresh_timeout / 2
-            assert _network_thread(resolver) is abandoned and abandoned.is_alive()
+        # Failed at once, read from the order of events, not a stopwatch:
+        # with the refresh timeout longer than the test may run (pytest's is
+        # 600 s), a refresh that waited on the abandoned thread could return
+        # only once that thread ends, which takes the gate opening below or
+        # BlockingVerifier's own 30 s wait running out.
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(stage_d_policy, "REFRESH_TIMEOUT_SECONDS", 3600.0)
+            for _ in range(3):
+                # Hang detection: short of the verifier's 30 s, far past the
+                # moment a skip takes.
+                assert _within(20, resolver.refresh) is False
+                # No join, no fetch, no verification, no thread.
+                assert _network_thread(resolver) is abandoned and abandoned.is_alive()
         assert (release_host.requests, len(verifier.calls)) == (requests, verifications)
     finally:
         verifier.gate.set()
