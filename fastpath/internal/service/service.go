@@ -1529,15 +1529,16 @@ func ownerTallyLine(t owner.Tally, c settlelog.Calls) string {
 // full record was acknowledged, the longest wait for one, and those past
 // the publish's share, which took from the owner's and the peer's waits;
 // the calls to owners and peers the budget left less than their wait that
-// did not answer, kept as no evidence; and the terminals answered Failed,
-// by why: the publish not acknowledged in time or failed, the gateway's
-// request ended, the owner answered Failed, the drain log's append failed,
-// or a refused append's disposition read failed.
+// did not answer, kept as no evidence; and the answers returned Failed, by
+// why: the publish not acknowledged in time or failed, the gateway's request
+// ended, the owner answered Failed, the drain log's append failed, a refused
+// append's disposition read failed, or an owner's admitted envelope failed
+// OpenWith.
 func frontDoorTallyLine(t frontdoor.Tally) string {
 	f := t.Failed
 	return fmt.Sprintf("fastpath front door: published=%d publish_max_ms=%d published_late=%d calls_short=%d "+
 		"failed_publish_timeout=%d failed_publish_error=%d failed_gone=%d failed_owner=%d failed_append=%d "+
-		"failed_disposition=%d",
+		"failed_disposition=%d failed_admit_envelope=%d",
 		t.Published, t.PublishMax.Milliseconds(), t.PublishedLate, t.Short, f.PublishTimeout, f.PublishError, f.Gone,
-		f.Owner, f.Append, f.Disposition)
+		f.Owner, f.Append, f.Disposition, f.AdmitEnvelope)
 }

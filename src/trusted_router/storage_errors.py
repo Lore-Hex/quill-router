@@ -93,13 +93,36 @@ class CreditHeadroomRaced(StoreUnavailable):
 class LeasedOutcomeUnknown(StoreError):
     """A leased authorization's insert failed after its client could have
     sent a commit, and no read-back established an unsettled authorization
-    belonging to this attempt: its row may have landed, or may still land. The caller keeps the hold the lease granted,
-    which a row that lands uses; otherwise the lease's owner releases it
-    uncharged once its end of life and grace have passed."""
+    belonging to this attempt; or a checked replay found an inconsistent or
+    unreadable reservation binding (`reason` says which).
 
-    def __init__(self, authorization_id: str) -> None:
-        super().__init__(f"leased insert outcome unknown for {authorization_id}")
+    When `commit_could_be_sent` is True (the default), a commit of this attempt
+    may have landed or may still land, so the caller keeps the hold the lease
+    granted; otherwise the lease's owner releases it uncharged once its end of
+    life and grace have passed. When `commit_could_be_sent` is False, a checked
+    replay failed before any commit of this attempt could have been sent (or
+    during an ordinary atomic replay or read-only lookup), so the caller
+    releases only this attempt's fresh lease hold and leaves any existing
+    authorization's hold untouched.
+    """
+
+    def __init__(
+        self,
+        authorization_id: str,
+        *,
+        reason: str = "insert_outcome_unknown",
+        commit_could_be_sent: bool = True,
+    ) -> None:
+        if reason == "replay_reservation_mismatch":
+            detail = f"authorization replay reservation mismatch for {authorization_id}"
+        elif reason == "insert_outcome_unknown":
+            detail = f"leased insert outcome unknown for {authorization_id}"
+        else:
+            detail = f"authorization outcome unavailable ({reason}) for {authorization_id}"
+        super().__init__(detail)
         self.authorization_id = authorization_id
+        self.reason = reason
+        self.commit_could_be_sent = commit_could_be_sent
 
 
 class DeferredSettlementCapReached(StoreError):

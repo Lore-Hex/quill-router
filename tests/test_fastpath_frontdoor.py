@@ -674,3 +674,103 @@ def test_the_control_plane_waits_longer_than_the_front_door_takes_to_answer() ->
     connection = round(fd.CONNECT_TIMEOUT_SECONDS * 1000)
     for budget in (default, *deployed):
         assert round(budget * 1000) >= waits["AnswerWithin"] + connection, (budget, waits)
+
+
+VALID_LEASE_ID = "AbCdEfGhIjKlMnOpQrSt0_"
+
+
+def test_authorize_parses_valid_lease_id() -> None:
+    door = _Door({"/v1/authorize": {**ADMIT, "Lease": VALID_LEASE_ID}})
+    client = _client({"10.0.0.1:8080": door})
+    got = client.authorize(workspace_id="ws", request="req-lease-1", estimate=42, stream=False, boot=b"boot-1")
+    assert got == fd.Admitted(
+        envelope="sealed",
+        end_of_life=datetime(2026, 10, 14, 5, 0, 0, 123456, tzinfo=UTC),
+        lease_id=VALID_LEASE_ID,
+    )
+    assert client.malformed_lease_ids == 0
+
+
+def test_authorize_without_lease_id_is_todays_behaviour() -> None:
+    door = _Door({"/v1/authorize": dict(ADMIT)})
+    client = _client({"10.0.0.1:8080": door})
+    got = client.authorize(workspace_id="ws", request="req-lease-absent", estimate=42, stream=False, boot=b"boot-1")
+    assert got is not None
+    assert got.lease_id is None
+    assert client.malformed_lease_ids == 0
+
+
+@pytest.mark.parametrize(
+    "bad_lease",
+    [
+        "",
+        "a" * 21,
+        "a" * 23,
+        "a" * 21 + "+",
+        "a" * 21 + "/",
+        "a" * 21 + "=",
+        "a" * 21 + " ",
+        "a" * 22 + "\n",
+        None,
+        12345,
+        ["a" * 22],
+    ],
+    ids=[
+        "empty",
+        "len-21",
+        "len-23",
+        "plus",
+        "slash",
+        "padding",
+        "space",
+        "trailing-newline",
+        "null",
+        "int",
+        "list",
+    ],
+)
+def test_authorize_malformed_lease_id_raises_and_is_counted(
+    bad_lease: Any, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A present but malformed Lease raises MalformedLeaseId, increments the
+    counter, and logs a warning instead of falling back to lease_id=None.
+
+    Replaces the earlier expectation that a malformed Lease was treated as
+    absent: malformed-id fallback could write unguarded NULL lease_id rows
+    after all writers upgraded and defeat section 4.1's census and backfill.
+    """
+    door = _Door({"/v1/authorize": {**ADMIT, "Lease": bad_lease}})
+    client = _client({"10.0.0.1:8080": door})
+    with caplog.at_level("WARNING", logger="trusted_router.fastpath"):
+        with pytest.raises(fd.MalformedLeaseId) as caught:
+            client.authorize(workspace_id="ws", request="req-lease-bad", estimate=42, stream=False, boot=b"boot-1")
+    assert caught.value.admitted == fd.Admitted(
+        envelope="sealed",
+        end_of_life=datetime(2026, 10, 14, 5, 0, 0, 123456, tzinfo=UTC),
+        lease_id=None,
+    )
+    assert client.malformed_lease_ids == 1
+    assert "malformed lease id" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "bad_answer",
+    [
+        {"Status": "admitted", "EndOfLife": "2026-10-14T05:00:00Z", "Lease": "bad"},
+        {"Status": "admitted", "Envelope": "", "EndOfLife": "2026-10-14T05:00:00Z", "Lease": "bad"},
+        {"Status": "admitted", "Envelope": "sealed", "Lease": "bad"},
+        {"Status": "admitted", "Envelope": "sealed", "EndOfLife": "not-a-time", "Lease": "bad"},
+    ],
+    ids=["missing-envelope", "empty-envelope", "missing-eol", "invalid-eol"],
+)
+def test_authorize_invalid_envelope_or_eol_takes_precedence_over_malformed_lease(
+    bad_answer: dict[str, Any],
+) -> None:
+    """Missing or unusable Envelope/EndOfLife falls back to None before Lease
+    is inspected, so MalformedLeaseId is not raised and malformed_lease_ids
+    stays zero."""
+    door = _Door({"/v1/authorize": bad_answer})
+    client = _client({"10.0.0.1:8080": door})
+    got = client.authorize(workspace_id="ws", request="req-precedence", estimate=42, stream=False, boot=b"boot-1")
+    assert got is None
+    assert client.malformed_lease_ids == 0

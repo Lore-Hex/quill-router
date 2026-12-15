@@ -146,7 +146,8 @@ func newDecideEdgeWith(t *testing.T, f authorizeFile, c authorizeCase, py *fakeP
 	eol := endOfLifeOf(t, c)
 	h := &decideEdge{python: py, holder: &LateAdmitter{}, logs: &logLines{},
 		admitter: &fakeAdmitter{authorize: func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
-			return frontdoor.Authorized{Status: frontdoor.Admitted, Envelope: c.Admitted.Envelope, EndOfLife: eol}
+			return frontdoor.Authorized{Status: frontdoor.Admitted, Envelope: c.Admitted.Envelope, EndOfLife: eol,
+				Lease: "test-lease-0123456789a"}
 		}},
 		rows: &fakeInserter{insert: func(context.Context) store.InsertOutcome { return store.Inserted }}}
 	upstream, _ := url.Parse(py.server.URL)
@@ -454,12 +455,13 @@ func TestOnlyARowOfOursIsAnswered(t *testing.T) {
 		status   int
 		refunds  int
 		toPython bool
+		wantRPCs string
 	}{
-		{store.Inserted, http.StatusOK, 0, false},
-		{store.Landed, http.StatusOK, 0, false},
-		{store.Unknown, http.StatusServiceUnavailable, 0, false},
-		{store.ScopeTaken, http.StatusTeapot, 1, true},
-		{store.Failed, http.StatusTeapot, 1, true},
+		{store.Inserted, http.StatusOK, 0, false, `"spanner_rpcs":2,`},
+		{store.Landed, http.StatusOK, 0, false, `"spanner_rpcs":3,`},
+		{store.Unknown, http.StatusServiceUnavailable, 0, false, `"spanner_rpcs":3,`},
+		{store.ScopeTaken, http.StatusTeapot, 1, true, ""},
+		{store.Failed, http.StatusTeapot, 1, true, ""},
 	} {
 		h, c := baseDecide(t)
 		h.rows.insert = func(context.Context) store.InsertOutcome { return tc.outcome }
@@ -467,6 +469,9 @@ func TestOnlyARowOfOursIsAnswered(t *testing.T) {
 		_, refunds, _ := h.admitter.seen()
 		if rec.Code != tc.status || len(refunds) != tc.refunds || (h.python.hits.Load() == 1) != tc.toPython {
 			t.Errorf("%v: %d, %d refunds, Python reached %d", tc.outcome, rec.Code, len(refunds), h.python.hits.Load())
+		}
+		if tc.wantRPCs != "" && !bytes.Contains(rec.Body.Bytes(), []byte(tc.wantRPCs)) {
+			t.Errorf("%v: want %s in %s", tc.outcome, tc.wantRPCs, rec.Body.Bytes())
 		}
 		if tc.outcome == store.Unknown && !bytes.HasPrefix(rec.Body.Bytes(),
 			[]byte(`{"error":{"code":503,"message":"Authorization unavailable; retry","type":"service_unavailable",`)) {
@@ -787,7 +792,8 @@ func TestAnEnclaveThatHangsUpDoesNotCancelTheAdmitOrTheInsert(t *testing.T) {
 		hangUp()
 		time.Sleep(50 * time.Millisecond)
 		admitLive.Store(actx.Err() == nil)
-		return frontdoor.Authorized{Status: frontdoor.Admitted, Envelope: c.Admitted.Envelope, EndOfLife: eol}
+		return frontdoor.Authorized{Status: frontdoor.Admitted, Envelope: c.Admitted.Envelope, EndOfLife: eol,
+			Lease: "test-lease-0123456789a"}
 	}
 	h.rows.insert = func(ictx context.Context) store.InsertOutcome {
 		time.Sleep(50 * time.Millisecond)
@@ -2345,7 +2351,7 @@ func TestTheWindowCheckDecidesAnEnforcingKey(t *testing.T) {
 			continue
 		}
 		if rec.Code != http.StatusOK || len(admits) != 1 || counts.Answered != 1 ||
-			!bytes.Contains(rec.Body.Bytes(), []byte(`"spanner_rpcs":2,`)) {
+			!bytes.Contains(rec.Body.Bytes(), []byte(`"spanner_rpcs":3,`)) {
 			t.Errorf("%s: %d, %d admits, passed %v: %s", v.name, rec.Code, len(admits), counts.Passed, rec.Body.Bytes())
 		}
 	}
@@ -2468,4 +2474,65 @@ func TestUnreadWindowChecksAreAlerted(t *testing.T) {
 			t.Errorf("%d unread of %d: %d alerts", v.unread, v.reads, got)
 		}
 	}
+}
+
+// TestLeaseRefusalsRefundPassAndCountByReason verifies that each tr_lease
+// refusal outcome from the store refunds the admitted hold, passes the
+// request to Python, counts under its own PassInsert* reason, and passes the
+// admitted lease id through to the composed AuthorizationRow. It also checks
+// that an admitted answer without a lease id refunds its hold and passes as
+// owner.invalid without calling the store.
+func TestLeaseRefusalsRefundPassAndCountByReason(t *testing.T) {
+	for _, tc := range []struct {
+		outcome store.InsertOutcome
+		reason  string
+	}{
+		{store.LeaseMissing, PassInsertLeaseMissing},
+		{store.LeaseRetired, PassInsertLeaseRetired},
+		{store.AdmitFloor, PassInsertAdmitFloor},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			h, c := baseDecide(t)
+			h.rows.insert = func(context.Context) store.InsertOutcome { return tc.outcome }
+			rec := h.send(t, c)
+			h.edge.WaitDecide()
+			_, refunds, live := h.admitter.seen()
+			counts := h.edge.DecideCounts()
+			inserted := h.rows.inserted()
+			if rec.Code != http.StatusTeapot || h.python.hits.Load() != 1 {
+				t.Fatalf("code=%d python_hits=%d, want 418 and 1", rec.Code, h.python.hits.Load())
+			}
+			if len(inserted) != 1 || inserted[0].Authorization.LeaseID != "test-lease-0123456789a" {
+				t.Fatalf("inserted=%+v, want 1 with LeaseID test-lease-0123456789a", inserted)
+			}
+			if len(refunds) != 1 || refunds[0].Envelope != c.Admitted.Envelope || !live[0] {
+				t.Fatalf("refunds=%+v live=%v, want 1 live refund for admitted envelope", refunds, live)
+			}
+			if counts.Passed[tc.reason] != 1 || counts.Refunded != 1 || counts.Answered != 0 || counts.Unavailable != 0 {
+				t.Fatalf("counts=%+v, want Passed[%s]=1 Refunded=1", counts, tc.reason)
+			}
+			if n := h.edge.decider.inflight.inFlight(lookupHashOf(c.body())); n != 0 {
+				t.Fatalf("in-flight slot leaked: %d", n)
+			}
+		})
+	}
+
+	t.Run("admitted without lease id refunds and passes owner.invalid", func(t *testing.T) {
+		h, c := baseDecide(t)
+		eol := endOfLifeOf(t, c)
+		h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
+			return frontdoor.Authorized{Status: frontdoor.Admitted, Envelope: c.Admitted.Envelope, EndOfLife: eol}
+		}
+		rec := h.send(t, c)
+		h.edge.WaitDecide()
+		_, refunds, live := h.admitter.seen()
+		counts := h.edge.DecideCounts()
+		if rec.Code != http.StatusTeapot || h.python.hits.Load() != 1 || len(h.rows.inserted()) != 0 {
+			t.Fatalf("code=%d python=%d inserts=%d, want 418, 1, 0", rec.Code, h.python.hits.Load(), len(h.rows.inserted()))
+		}
+		if len(refunds) != 1 || refunds[0].Envelope != c.Admitted.Envelope || !live[0] ||
+			counts.Passed[PassOwnerInvalid] != 1 || counts.Refunded != 1 {
+			t.Fatalf("refunds=%+v live=%v counts=%+v", refunds, live, counts)
+		}
+	})
 }

@@ -480,6 +480,23 @@ the migration step of a successful control-plane deploy at or after the
 merge. Until then, turn a workspace off with the `fastpathctl` of the
 release before holds (`fastpath-turn-off.md`, "When disable fails").
 
+**Never pin below the retirement guard release (`6cca24c2e`) once
+`lease_id` has been written.** Once any node has run the release that
+writes `lease_id` on leased authorization rows
+(`docs/design/fast-admission-terminals.md` section 4.1, step 4), never
+pin any node below `6cca24c2e`. An older retiring node does not check
+`tr_gateway_authorization_by_lease`, so it can retire a lease underneath
+an open row that already carries `lease_id`, and the later backfill for
+rows missing `lease_id` cannot repair that row. This floor overrides
+older rollback targets named in earlier sections of this runbook
+(including `ffb606338`, a release before #2903, a release before the
+publish-wait change, and any release below PR 4). Once the later full-heartbeat
+or reaper releases of step 4 are active, roll back the reaper and the zero-reap
+mark's writers on the router before rolling back any Go release, roll back the
+router's heartbeat senders before their Go writers, and keep Go readers that
+accept the newer records rather than pinning back to `6cca24c2e` (see
+"Writing `lease_id` on leased rows: the release order" below).
+
 For each node, one at a time, the other serving:
 
 1. Mark it leaving and wait for its leases, as "For each node replaced"
@@ -627,7 +644,12 @@ Turning it off:
    bank of a hundred (`ffb606338`, or any later release without it) and take
    it as "Taking a pinned release" says. Not a release from before #2671:
    today's nodes pass `-edge-decide-cache-wait`, which those releases do not
-   take, so their unit would not start ("A flag the unit passes").
+   take, so their unit would not start ("A flag the unit passes"). Once the
+   release that writes `lease_id` has run on any node, never pin `ffb606338`
+   or any release below the retirement guard release (`6cca24c2e`):
+   `ffb606338` lacks the retirement guards ("Taking a pinned release"), so
+   use `fastpath_settle_hedge = "0"` above instead of pinning below
+   `6cca24c2e`.
 
 The script refuses any value but `0` or `1ms` to `9999ms` before writing the
 unit. The attribute is set only with a pinned release that takes
@@ -792,7 +814,10 @@ alone turns nothing off where a node carries one: with the fleet value
   does not take, and its unit then stops before either role starts ("A flag
   the unit passes"). Each node takes the pin by a reset whose script run
   writes the unit, so it writes none of the flag once the attribute is
-  absent.
+  absent. Once the release that writes `lease_id` has run on any node,
+  never pin a release before #2903 or any release below the retirement
+  guard release (`6cca24c2e`) ("Taking a pinned release"); turn the wait
+  off with the values above instead.
 
 The script refuses any value but `0` or `1ms` to `250ms`, and the attribute
 without `fastpath-edge-decide` `"true"`, before writing the unit.
@@ -822,18 +847,19 @@ appended to the drain log with the cause `budget`.
 Each node writes the front door's line once a minute, beside the owner's:
 
 ```
-fastpath front door: published=N publish_max_ms=N published_late=N calls_short=N failed_publish_timeout=N failed_publish_error=N failed_gone=N failed_owner=N failed_append=N failed_disposition=N
+fastpath front door: published=N publish_max_ms=N published_late=N calls_short=N failed_publish_timeout=N failed_publish_error=N failed_gone=N failed_owner=N failed_append=N failed_disposition=N failed_admit_envelope=N
 ```
 
 `published` counts settles whose full record was acknowledged,
 `publish_max_ms` the longest wait for one, and `published_late` those past
 0.25 s, each a settle the release before answered `failed`. `calls_short`
 counts calls to owners and peers left less than their wait that did not
-answer. The `failed_*` fields are the terminals answered `failed`, by why: a
+answer. The `failed_*` fields are the answers returned `failed`, by why: a
 publish not acknowledged within 0.7 s (`publish_timeout`) or failed
 (`publish_error`), the control plane's request ended first (`gone`), the
-owner's own `failed` (`owner`), the drain log append failed (`append`), or a
-refused append's disposition read failed (`disposition`). So the next
+owner's own `failed` (`owner`), the drain log append failed (`append`), a
+refused append's disposition read failed (`disposition`), or an owner's
+admitted envelope failed `OpenWith` (`admit_envelope`). So the next
 `why=settle: failed` names its cause in the node's journal:
 
 ```bash
@@ -845,7 +871,9 @@ gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" 
 `failed_publish_timeout` climbing with `publish_max_ms` near 700 means the
 record topic is slower than any wait the budget allows; compare its
 `topic_send_request_latencies`. There is no flag: going back to the 0.25 s
-wait is pinning the release before it ("Pinning a release").
+wait is pinning the release before it ("Pinning a release"). Once the
+release that writes `lease_id` has run on any node, never pin below the
+retirement guard release (`6cca24c2e`) ("Taking a pinned release").
 
 ## The money settings: required tier, allowance and floor
 
@@ -1151,7 +1179,9 @@ pinned release" does:
 3. While any leased stream is open, no node's release goes below 2b, and
    the control plane's below Python's increment 3. To go further back, turn
    the streams settings off and wait out a hold's life (2 h 20 min) plus
-   the grace plus the drain's overdue allowance first.
+   the grace plus the drain's overdue allowance first. Once the release
+   that writes `lease_id` has run on any node, never pin any Go node below
+   the retirement guard release (`6cca24c2e`) ("Taking a pinned release").
 
 ## Holds: the backfill, the arm, the pause and rolling back below them
 
@@ -1260,6 +1290,11 @@ transaction as its backfill. It exits:
 
 ### Rolling back below PR 4
 
+Once the release that writes `lease_id` has run on any node, never pin
+any Go node below the retirement guard release (`6cca24c2e`), which is
+past PR 4 ("Taking a pinned release"): this pre-PR 4 rollback applies
+only before any `lease_id` writer has run.
+
 1. Before any node or `fastpathctl` goes back to a release without PR 4,
    while PR 4's binary is still in hand: `fastpathctl -database $DB
    enabler pause`. Setting the enabler's mode to `off` is not enough: it
@@ -1297,3 +1332,73 @@ transaction as its backfill. It exits:
 
 The hold tables are schema and stay through a rollback; an older binary
 does not read or write them.
+
+## Writing `lease_id` on leased rows: the release order
+
+`docs/design/fast-admission-terminals.md` section 4.1 (step 4). The release
+that writes `lease_id` on leased authorization rows and checks `tr_lease`
+(`retire_at` and `admit_floor`) in the admitting transaction has a strict
+release and rollback order:
+
+1. **The retirement guard release everywhere first.** Before any node runs
+   this release, every node that can retire a lease (every auditor and every
+   node whose close or last-pack path retires leases) must already be running
+   the retirement guard release (`6cca24c2e` or later). Verify every node as
+   "Taking a pinned release" checks it: `/opt/fastpath/release` at or past
+   `6cca24c2e`, and `sha256sum` of the running process's binary
+   (`/proc/$(systemctl show fastpath -p MainPID --value)/exe`) equal to the
+   installed `/opt/fastpath/fastpath`. An older retiring node does not check
+   `tr_gateway_authorization_by_lease`, so it can retire a lease after a
+   guarded insert commits a row naming it; section 4.1's later backfill
+   repairs only rows missing `lease_id`, so a row already carrying `lease_id`
+   under a prematurely retired lease escapes that repair.
+2. **Router deployment and activation.** The router side deploys with the
+   control plane in any order relative to step 1: while every front door is
+   on an older release (which omits `Lease` from `/v1/authorize`), Python
+   writes NULL `lease_id` and issues no `tr_lease` read, keeping today's
+   exact SQL trace. An upgraded front door always opens the owner's sealed
+   envelope and answers with `Lease` (answering `failed` if `OpenWith`
+   fails, never `admitted` without `Lease`), so the first node pinned to this
+   release turns on both writers at once (the edge's insert and Python's
+   leased admission).
+3. **Load generator pin.** Go front door clients (`frontdoor.Gateway`, used
+   by the load generator) decode `/v1/authorize` answers with
+   `DisallowUnknownFields`, so an older Go client rejects `Lease`. The load
+   generator takes the same release pin as the nodes.
+4. **Never roll Go back below the guard release, and separate this release's
+   immediate rollback from the later step 4 way back.** Once this release has
+   run on any node, never pin any Go node below `6cca24c2e` (this floor
+   overrides older rollback targets named elsewhere in this runbook,
+   including `ffb606338`, a release before #2903, a release before the
+   publish-wait change, and any release below PR 4).
+   - **Immediate rollback of this writer release** (before the later step 4
+     full-heartbeat readers, full-heartbeat writers, and reaper releases have
+     run): rolling Go back to the guard release `6cca24c2e` stops new
+     `lease_id` writes while keeping the retirement guards, the retirement
+     sweep, the columns, and the indexes active for rows already written with
+     `lease_id`. Rolling forward again repeats the wait for old writers and
+     the final backfill.
+   - **Later step 4 rollback sequence** (once the later full-heartbeat
+     releases or the reaper release of step 4 have run;
+     `docs/design/fast-admission-terminals.md` section 4.4, section 5.2
+     item 1, and section 8, step 4): first, roll back the reaper and the
+     mark's writers on the router (the reaper, a settle first, both refund
+     wires and the refund drain, together) before any Go rollback. Go's
+     `lease_id` writers and heartbeat/snapshot answers stay until those
+     router writers have gone back. Next, roll back the router's heartbeat
+     senders before their Go writers. Roll each Go and router release back
+     only to the one before it, never further, keeping readers that accept
+     the newer records: do not roll Go back to `6cca24c2e` once newer
+     full-heartbeat records exist, because `6cca24c2e` predates the
+     full-heartbeat readers and its decoder
+     (`fastpath/internal/record/record.go`, `Decode`) uses
+     `DisallowUnknownFields` and rejects unknown fields. The router never
+     rolls back past its readers release (the zero-reap settle handlers stay
+     until the zero-reap gate finds no marked row, and the `times` field
+     stays). Rolling forward again repeats the wait for old writers and the
+     final backfill, and repeats the wait for older streams (admitted before
+     the router sent the heartbeat fields) before the reaper changes.
+5. **Next steps are separate.** Verifying that no old admitting node or old
+   router revision serves traffic for the wait window and running the final
+   backfill of open rows missing `lease_id` are the next steps of
+   `docs/design/fast-admission-terminals.md` section 4.1, not this release's.

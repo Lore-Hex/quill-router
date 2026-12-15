@@ -46,15 +46,18 @@ import (
 
 // The §3 reasons the decide path names after the pipeline's.
 const (
-	PassInFlightKey      = "inflight.key"
-	PassOwnerOff         = "owner.off"
-	PassOwnerBusy        = "owner.busy"
-	PassOwnerInvalid     = "owner.invalid"
-	PassOwnerFailed      = "owner.failed"
-	PassOwnerUnreachable = "owner.unreachable"
-	PassBudgetSpent      = "budget.spent"
-	PassInsertScopeTaken = "insert.scope_taken"
-	PassInsertFailed     = "insert.failed"
+	PassInFlightKey        = "inflight.key"
+	PassOwnerOff           = "owner.off"
+	PassOwnerBusy          = "owner.busy"
+	PassOwnerInvalid       = "owner.invalid"
+	PassOwnerFailed        = "owner.failed"
+	PassOwnerUnreachable   = "owner.unreachable"
+	PassBudgetSpent        = "budget.spent"
+	PassInsertScopeTaken   = "insert.scope_taken"
+	PassInsertFailed       = "insert.failed"
+	PassInsertLeaseMissing = "insert.lease_missing"
+	PassInsertLeaseRetired = "insert.lease_retired"
+	PassInsertAdmitFloor   = "insert.admit_floor"
 )
 
 // The budgets of decision 12. With the store's, an answer comes at most
@@ -588,12 +591,17 @@ func (e *Edge) decide(w http.ResponseWriter, r *http.Request, at time.Time, mark
 	case got.Envelope == "":
 		// Admitted with nothing to settle against, or to refund with.
 		return pass(PassOwnerInvalid)
+	case got.Lease == "":
+		// Admitted without a lease id: refund the hold and pass to Python.
+		dp.refund(admitter, got.Envelope, d.Kid)
+		return pass(PassOwnerInvalid)
 	}
 	composed, err := d.Finish(got.Envelope, got.EndOfLife)
 	if err != nil {
 		dp.refund(admitter, got.Envelope, d.Kid)
 		return pass(PassCompose)
 	}
+	composed.Authorization.LeaseID = got.Lease
 	insertStarted := time.Now()
 	// From here the row may exist, so a capped key's charge stays, also if
 	// the insert does not return; it is given back only on the insert's own
@@ -632,15 +640,16 @@ func (e *Edge) decide(w http.ResponseWriter, r *http.Request, at time.Time, mark
 	}
 	switch outcome {
 	case store.Inserted:
+		// One keyed tr_lease read and one commit in the insert transaction.
 		dp.count(func(t *decideTally) { t.answered++; t.via[decided.Via]++ })
-		writeAnswer(w, http.StatusOK, composed.Render(timing(rpcs+1), false))
+		writeAnswer(w, http.StatusOK, composed.Render(timing(rpcs+2), false))
 		dp.recordProviderChoice(d, composed.GenerationID)
 		return true, passed
 	case store.Landed:
 		// The commit's answer was lost or AlreadyExists, and the row read
 		// back is ours: Python's bytes after a read-back (§6).
 		dp.count(func(t *decideTally) { t.answered++; t.readBack++; t.via[decided.Via]++ })
-		writeAnswer(w, http.StatusOK, composed.Render(timing(rpcs+2), true))
+		writeAnswer(w, http.StatusOK, composed.Render(timing(rpcs+3), true))
 		dp.recordProviderChoice(d, composed.GenerationID)
 		return true, passed
 	case store.Unknown:
@@ -648,11 +657,20 @@ func (e *Edge) decide(w http.ResponseWriter, r *http.Request, at time.Time, mark
 		// hold kept; the enclave's retry finds the row through Python's
 		// replay, or inserts. Counted by the insert's code.
 		dp.count(func(t *decideTally) { t.unavailable[codeName(code)]++; t.via[decided.Via]++ })
-		writeAnswer(w, gwauth.UnavailableStatus, gwauth.Unavailable(timing(rpcs+2)))
+		writeAnswer(w, gwauth.UnavailableStatus, gwauth.Unavailable(timing(rpcs+3)))
 		return true, passed
 	case store.ScopeTaken:
 		dp.refund(admitter, got.Envelope, d.Kid)
 		return pass(PassInsertScopeTaken)
+	case store.LeaseMissing:
+		dp.refund(admitter, got.Envelope, d.Kid)
+		return pass(PassInsertLeaseMissing)
+	case store.LeaseRetired:
+		dp.refund(admitter, got.Envelope, d.Kid)
+		return pass(PassInsertLeaseRetired)
+	case store.AdmitFloor:
+		dp.refund(admitter, got.Envelope, d.Kid)
+		return pass(PassInsertAdmitFloor)
 	}
 	dp.refund(admitter, got.Envelope, d.Kid)
 	return pass(PassInsertFailed)

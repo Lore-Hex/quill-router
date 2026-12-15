@@ -1579,6 +1579,10 @@ def _authorize_gateway_sync_impl(
                 with speculation_shadow.isolate("reason"):
                     speculation_shadow.reason("billing_paused")
             raise api_error(403, "billing_paused", ErrorType.FORBIDDEN) from exc
+        except LeasedOutcomeUnknown as exc:
+            raise api_error(
+                503, "Authorization unavailable; retry", ErrorType.SERVICE_UNAVAILABLE, headers={"Retry-After": "1"},
+            ) from exc
 
         if existing_authorization is not None:
             if (
@@ -1974,43 +1978,58 @@ def _authorize_gateway_sync_impl(
         # and the typed store then reserves nothing for it; any other answer,
         # or no front door, is today's path. Decided here, with the estimate,
         # the key's caps and the boot in hand, before any hold is taken.
-        admitted = _fastpath_admission(
-            settings,
-            workspace_id=workspace.id,
-            authorization_id=authorization_id,
-            # The lease holds the reservation; the row keeps the estimate.
-            estimate=reservation,
-            stream=bool(body.stream),
-            standard_endpoint_pricing=standard_endpoint_pricing,
-            # Every candidate priced in credits: a BYOK fallback books no
-            # credit usage today, and a lease would charge it.
-            credit_funded=has_credit_candidate
-            and all(UsageType.for_endpoint(e) == UsageType.CREDITS for _m, e in endpoint_candidates),
-            boot_verified=bool(boot_context["boot_verified"]),
-            boot_kid=boot_auth.kid if boot_auth is not None else None,
-            service_tier=body.service_tier,
-            # The edge's key.federated and workspace.federated, and its
-            # policy.monitor_key (fast-admission-widening.md section 4(c)).
-            federated=bool(workspace.federated_home or api_key.federated_home),
-            monitor_key=is_monitor_request,
-            # A lifetime cap, or spend windows fastpath_pilot_key_windows does
-            # not cover (e2-key-windows section 5; the edge policy carries it).
-            key_capped=_fastpath.pilot_key_capped(settings.fastpath_pilot_key_windows, api_key),
-            budget_strict=bool(api_key.budget_strict),
-            app_markup=app_markup_basis_points > 0,
-            # The leased settle writes its records, its resolved intent and
-            # its activity row in one commit: it needs the durable outboxes.
-            records_durable=_fastpath.records_durable(settings.settle_outbox_enabled, _typed_store),
-            # A stream joins only as docs/design/fast-admission-streams.md
-            # section 5.1 says: the enclave heartbeats it (Stage D ok, the
-            # boot declared it), the lease's snapshot reap matches Python's,
-            # and its hold is its ceiling, or its admission carries its
-            # estimate as its ceiling.
-            stage_d_reason=stage_d_reason,
-            heartbeat_declared=bool(boot_context.get("heartbeat_declared", False)),
-            hold_is_ceiling=reservation == estimate or stream_ceiling > 0,
-            ceiling=stream_ceiling,
-        )
+        try:
+            admitted = _fastpath_admission(
+                settings,
+                workspace_id=workspace.id,
+                authorization_id=authorization_id,
+                # The lease holds the reservation; the row keeps the estimate.
+                estimate=reservation,
+                stream=bool(body.stream),
+                standard_endpoint_pricing=standard_endpoint_pricing,
+                # Every candidate priced in credits: a BYOK fallback books no
+                # credit usage today, and a lease would charge it.
+                credit_funded=has_credit_candidate
+                and all(UsageType.for_endpoint(e) == UsageType.CREDITS for _m, e in endpoint_candidates),
+                boot_verified=bool(boot_context["boot_verified"]),
+                boot_kid=boot_auth.kid if boot_auth is not None else None,
+                service_tier=body.service_tier,
+                # The edge's key.federated and workspace.federated, and its
+                # policy.monitor_key (fast-admission-widening.md section 4(c)).
+                federated=bool(workspace.federated_home or api_key.federated_home),
+                monitor_key=is_monitor_request,
+                # A lifetime cap, or spend windows fastpath_pilot_key_windows does
+                # not cover (e2-key-windows section 5; the edge policy carries it).
+                key_capped=_fastpath.pilot_key_capped(settings.fastpath_pilot_key_windows, api_key),
+                budget_strict=bool(api_key.budget_strict),
+                app_markup=app_markup_basis_points > 0,
+                # The leased settle writes its records, its resolved intent and
+                # its activity row in one commit: it needs the durable outboxes.
+                records_durable=_fastpath.records_durable(settings.settle_outbox_enabled, _typed_store),
+                # A stream joins only as docs/design/fast-admission-streams.md
+                # section 5.1 says: the enclave heartbeats it (Stage D ok, the
+                # boot declared it), the lease's snapshot reap matches Python's,
+                # and its hold is its ceiling, or its admission carries its
+                # estimate as its ceiling.
+                stage_d_reason=stage_d_reason,
+                heartbeat_declared=bool(boot_context.get("heartbeat_declared", False)),
+                hold_is_ceiling=reservation == estimate or stream_ceiling > 0,
+                ceiling=stream_ceiling,
+            )
+        except _fastpath.MalformedLeaseId as exc:
+            # A Lease field that is present but malformed is never treated as
+            # absent: release the hold and answer 503 with Retry-After 1, as
+            # for a lease refusal, instead of writing an unguarded row.
+            _fastpath_release_after_failure(
+                settings, exc.admitted, authorization_id=authorization_id,
+                boot_kid=boot_auth.kid if boot_auth is not None else None,
+            )
+            raise api_error(
+                503,
+                "Authorization unavailable; retry",
+                ErrorType.SERVICE_UNAVAILABLE,
+                headers={"Retry-After": "1"},
+            ) from exc
 
         def release_after_error() -> None:
             if admitted is not None:
@@ -2091,19 +2110,35 @@ def _authorize_gateway_sync_impl(
                         if admitted is not None
                         else None
                     ),
+                    fastpath_lease_id=admitted.lease_id if admitted is not None else None,
                     lease_headroom_503=settings.fastpath_lease_headroom_503,
                     lease_headroom_floor=settings.fastpath_lease_headroom_503_floor_micro,
                 )
         except LeasedOutcomeUnknown as exc:
-            # The leased insert's outcome is unknown and could not be read
-            # back: the hold stays, so a row that landed keeps it and a
-            # replay is served under it; a row that did not land leaves the
-            # hold to end uncharged at its end of life. Only the slot goes.
-            logger.error(
-                "fastpath pilot hold kept, insert outcome unknown authorization_id=%s workspace_id=%s",
-                authorization_id,
-                workspace.id,
-            )
+            if not exc.commit_could_be_sent:
+                # A checked replay failed before any commit of this attempt
+                # could have been sent, so release only this attempt's fresh
+                # lease hold before asking the caller to retry; any existing
+                # authorization's hold stays untouched.
+                release_after_error()
+            elif admitted is not None:
+                # The leased insert's outcome is unknown and could not be read
+                # back, or a replay's reservation binding disagreed with its
+                # scope after a commit could have been sent: any lease hold
+                # stays, so a row that landed keeps it; a row that did not land
+                # leaves the hold to end uncharged at its end of life. Only the
+                # slot goes.
+                cause = (
+                    "replay reservation mismatch"
+                    if exc.reason == "replay_reservation_mismatch"
+                    else "insert outcome unknown"
+                )
+                logger.error(
+                    "fastpath pilot hold kept, %s authorization_id=%s workspace_id=%s",
+                    cause,
+                    authorization_id,
+                    workspace.id,
+                )
             raise api_error(
                 503, "Authorization unavailable; retry", ErrorType.SERVICE_UNAVAILABLE, headers={"Retry-After": "1"},
             ) from exc
@@ -2199,9 +2234,17 @@ def _authorize_gateway_sync_impl(
             # precheck can reject before the atomic idempotency check when the
             # original job consumed its budget. Recover only that exact hold;
             # neither path admitted a new reservation or provider call.
-            existing_authorization = _typed_store.get_typed_authorization_by_idempotency(
-                workspace.id, api_key.hash, request_idempotency_key,
-            )
+            try:
+                existing_authorization = _typed_store.get_typed_authorization_by_idempotency(
+                    workspace.id, api_key.hash, request_idempotency_key,
+                )
+            except LeasedOutcomeUnknown as exc:
+                # Neither outcome wrote an authorization row, so release any
+                # fresh lease hold before asking the caller to retry.
+                release_after_error()
+                raise api_error(
+                    503, "Authorization unavailable; retry", ErrorType.SERVICE_UNAVAILABLE, headers={"Retry-After": "1"},
+                ) from exc
             if _video_cross_region_replay_matches(
                 existing_authorization, workspace.id, api_key.hash,
                 fingerprint_body, request_idempotency_key,
@@ -2229,6 +2272,25 @@ def _authorize_gateway_sync_impl(
                 workspace, reservation=reservation, estimate=estimate, key_id=api_key.hash,
                 request_id=getattr(request.state, "request_id", None),
                 trace_id=_cloud_trace_id(request),
+            )
+        if outcome in AuthorizeOutcome.LEASE_REFUSAL_OUTCOMES:
+            # The keyed tr_lease check refused before any callback run finished
+            # its statements (before the commit mark was set; missing lease,
+            # retired lease, or created_at before admit_floor), so nothing was
+            # written. Give the hold back and answer 503 with Retry-After, as
+            # today's failed leased insert does.
+            release_after_error()
+            logger.warning(
+                "fastpath pilot leased insert refused reason=%s authorization_id=%s workspace_id=%s",
+                str(outcome),
+                authorization_id,
+                workspace.id,
+            )
+            raise api_error(
+                503,
+                "Authorization unavailable; retry",
+                ErrorType.SERVICE_UNAVAILABLE,
+                headers={"Retry-After": "1"},
             )
         if outcome == AuthorizeOutcome.INSUFFICIENT_CREDITS:
             record_free_credit_exhausted_safely(workspace.id)

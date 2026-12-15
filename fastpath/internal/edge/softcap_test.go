@@ -497,11 +497,12 @@ func TestTheCapCheckDecidesACappedKey(t *testing.T) {
 			continue
 		}
 		// Answered: the lease holds the reservation, the rows are the
-		// uncapped key's, and the read is one of the 200's two Spanner calls.
+		// uncapped key's, and the read is one of the 200's three Spanner calls
+		// (cap read, lease read, commit).
 		inserted := h.rows.inserted()
 		if rec.Code != http.StatusOK || len(admits) != 1 || counts.Answered != 1 || len(inserted) != 1 ||
 			admits[0].Estimate != hold || inserted[0].Reservation.KeyHash != c.Facts.Key.Hash ||
-			!bytes.Contains(rec.Body.Bytes(), []byte(`"spanner_rpcs":2,`)) {
+			!bytes.Contains(rec.Body.Bytes(), []byte(`"spanner_rpcs":3,`)) {
 			t.Errorf("%s: %d, %d admits, passed %v: %s", v.name, rec.Code, len(admits), counts.Passed, rec.Body.Bytes())
 		}
 	}
@@ -688,7 +689,7 @@ func TestACapAndWindowsAreCheckedOnOneRead(t *testing.T) {
 			}
 			continue
 		}
-		if rec.Code != http.StatusOK || len(admits) != 1 || !bytes.Contains(rec.Body.Bytes(), []byte(`"spanner_rpcs":2,`)) {
+		if rec.Code != http.StatusOK || len(admits) != 1 || !bytes.Contains(rec.Body.Bytes(), []byte(`"spanner_rpcs":3,`)) {
 			t.Errorf("%s: %d, %d admits, passed %v", v.name, rec.Code, len(admits), counts.Passed)
 		}
 	}
