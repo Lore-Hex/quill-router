@@ -425,10 +425,12 @@ TINFOIL_INKLING_SMALL = "thinkingmachines/inkling-2-small"
 TINFOIL_QWEN_EMBED_TEXT = "qwen/qwen3-embedding-0.6b-tinfoil"
 PHALA_QWEN_NATIVE = "qwen/qwen3-embedding-8b"
 PHALA_QWEN_EMBED = PHALA_QWEN_NATIVE + "-phala"
-# Lyber requires both the new gateway adapter and a cloud-local credential.
+# Require the actual gateway origin, not the authorizer's default region.
+# Sail's replacement key is provisioned on GCP only. Nitro's sealed bundle
+# has the rejected key and Azure's bundle has no Sail entry (QUILL-ROUTER-NM).
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
     slug: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
-    for slug in ("lyber", "juice", "doubleword", "particle", "primalabs", "liquid")
+    for slug in ("lyber", "juice", "doubleword", "particle", "primalabs", "liquid", "sail-research")
 }
 # No discovered sibling inherits the attested gateway contract.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER["confidential-ai"] = frozenset()
