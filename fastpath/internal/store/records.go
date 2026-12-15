@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"cloud.google.com/go/spanner"
-	"google.golang.org/grpc/codes"
 )
 
 // stagingTag marks the staging table's writes, counted apart from the
@@ -150,7 +149,7 @@ func (s *Store) ReadStaged(ctx context.Context, authorization string, digest []b
 	row, err := s.client.Single().ReadRowWithOptions(ctx, "tr_lease_staged", spanner.Key{authorization, digest},
 		[]string{"workspace_id", "lease_id", "body", "message_id", "publish_time"},
 		&spanner.ReadOptions{RequestTag: stagingTag})
-	if spanner.ErrCode(err) == codes.NotFound {
+	if errors.Is(err, spanner.ErrRowNotFound) {
 		return StagedRecord{}, false, nil
 	}
 	if err != nil {

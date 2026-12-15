@@ -537,7 +537,16 @@ locals {
   # names. Rolling forward again repeats the wait for old writers and the
   # final backfill (docs/runbooks/fastpath-deploy.md, "Writing lease_id on
   # leased rows: the release order").
-  fastpath_release        = "8175510a1f430c8f0368503bd8da2884775cbabc"
+  # 3d7a85424 (#3524, #3536): two fixes on 8175510a1, no wire, schema, flag
+  #   or startup attribute changes. #3524: a lone slow boot read on the edge's
+  #   decide path is counted but pages edge_decide_pass_slow only beside
+  #   another within ten periods on the node. #3536: the store treats only
+  #   spanner.ErrRowNotFound as an absent row; any other read error is
+  #   returned as an error instead of being taken for a missing row. Other
+  #   fastpath changes since 8175510a1 are tests and test vectors. Roll back
+  #   to 8175510a1 one drained node at a time; the 6cca24c2e floor above
+  #   still applies.
+  fastpath_release        = "3d7a85424ecc07d4e4d6fe334825b64596cdaf29"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -555,6 +564,10 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "3d7a85424ecc07d4e4d6fe334825b64596cdaf29" = {
+      fastpath   = "fb6785899946341d0851391aeae28611277dfe2721de4d9a95204d970ad951a4"
+      sha256sums = "89af1f72e9e07e07804f5e967dc12d67b21b411bb27806855e56bf8045ab3e40"
+    }
     "8175510a1f430c8f0368503bd8da2884775cbabc" = {
       fastpath   = "e691e60d9891bcd54302e503e7fa52e168796a89779aed12cb77fb95faed9853"
       sha256sums = "26a4289fe05e2d3f867a528b7d2d1bc28275342a19ce968aa8558b41ba43f152"

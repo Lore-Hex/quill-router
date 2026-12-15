@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"cloud.google.com/go/spanner"
-	"google.golang.org/grpc/codes"
 )
 
 // Why a reap or a close is refused, beyond the version and the gap.
@@ -68,7 +67,7 @@ func (s *Store) Reap(ctx context.Context, ref LeaseRef, readVersion int64, tick 
 		refused = ""
 		row, err := txn.ReadRowWithOptions(ctx, "tr_lease", ref.key(), []string{"commit_version", "state", "gap_seq", "boundary_seq"},
 			&spanner.ReadOptions{RequestTag: tag("reap")})
-		if spanner.ErrCode(err) == codes.NotFound {
+		if errors.Is(err, spanner.ErrRowNotFound) {
 			return fmt.Errorf("%w: %v", ErrNoLease, ref)
 		}
 		if err != nil {
@@ -116,7 +115,7 @@ func (s *Store) Reap(ctx context.Context, ref LeaseRef, readVersion int64, tick 
 		row, err = txn.ReadRowWithOptions(ctx, "tr_lease_hold", spanner.Key{ref.Workspace, ref.LeaseID, r.AuthorizationID},
 			[]string{"estimate", "ceiling", "deadline", "running_charge", "snapshot_owner_seq"},
 			&spanner.ReadOptions{RequestTag: tag("reap")})
-		if spanner.ErrCode(err) == codes.NotFound {
+		if errors.Is(err, spanner.ErrRowNotFound) {
 			refused = RefusedNoHold
 			return nil
 		}
