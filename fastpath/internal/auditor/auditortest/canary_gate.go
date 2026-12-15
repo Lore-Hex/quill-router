@@ -420,8 +420,11 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 					fail("non-startup period_s != 60")
 				}
 			}
-			if adjacent && tl.LateTotal != prev.LateTotal+tl.LateAttempts ||
-				!adjacent && tl.LateTotal < prev.LateTotal+tl.LateAttempts {
+			// Totals are non-negative (checked above), so their difference
+			// cannot overflow where prev.LateTotal+tl.LateAttempts could. A gap
+			// may hide late attempts of the minutes it skips.
+			delta := tl.LateTotal - prev.LateTotal
+			if delta < tl.LateAttempts || adjacent && delta != tl.LateAttempts {
 				fail("late_total monotonicity")
 			}
 		}

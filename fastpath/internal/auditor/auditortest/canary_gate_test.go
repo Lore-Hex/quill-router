@@ -304,6 +304,45 @@ func TestEvalCanaryGateCompletenessAndOrdering(t *testing.T) {
 		}
 	}
 
+	// late_total across a post-decision gap: the skipped minute may add
+	// late attempts, but the total never falls, even where a sum would
+	// overflow.
+	var lastLate int64
+	for _, line := range base.Lines {
+		tl, err := ParseTallyLine(line)
+		if err != nil {
+			t.Fatalf("base line: %v", err)
+		}
+		lastLate = max(lastLate, tl.LateTotal)
+	}
+	withLate := func(late ...Tally) CanaryGateInput {
+		c := base
+		c.CollectUTC = at(1, 17, 5)
+		c.Lines = slices.Clone(base.Lines)
+		for _, tl := range late {
+			tl.PeriodSeconds = 60
+			c.Lines = append(c.Lines, formatTallyLine(tl))
+		}
+		return c
+	}
+	if res := EvalCanaryGate(withLate(Tally{WindowEnd: at(1, 14, 0), LateAttempts: 1, LateTotal: lastLate + 3})); !res.Cleared {
+		t.Fatalf("late_total rising across a gap did not clear: %+v", res)
+	}
+	for name, in := range map[string]CanaryGateInput{
+		"decrease across a gap": withLate(
+			Tally{WindowEnd: at(1, 14, 0), LateAttempts: 2, LateTotal: lastLate + 2},
+			Tally{WindowEnd: at(1, 16, 0), LateAttempts: 0, LateTotal: lastLate + 1},
+		),
+		"decrease hidden by an overflowing sum": withLate(
+			Tally{WindowEnd: at(1, 14, 0), LateAttempts: 0, LateTotal: math.MaxInt64},
+			Tally{WindowEnd: at(1, 16, 0), LateAttempts: 1, LateTotal: 1},
+		),
+	} {
+		if res := EvalCanaryGate(in); res.Cleared || !res.HasReason("late_total monotonicity") {
+			t.Fatalf("%s: %+v, want late_total monotonicity", name, res)
+		}
+	}
+
 	// Positive boundary controls for cutoff-emission and freeze ordering.
 	eqCutoff := base
 	eqCutoff.CutoffEmit = cutoff
