@@ -22,10 +22,14 @@
       "supported_sampling_parameters": [
         "max_tokens"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 50000,
       "output_token_price_per_m": 900000,
-      "cached_input_token_price_per_m": 3000
+      "cached_input_token_price_per_m": 3000,
+      "unserved_prior_routable": true,
+      "routable_reason": "provider-route-unserved",
+      "unserved_held_at": "2026-12-15T11:04:50Z",
+      "unserved_hold_count": 1
     },
     {
       "display_name": "deepseek-ai/deepseek-v41-flash-1017",

@@ -105,7 +105,9 @@
       "context_length": 196608,
       "input_token_price_per_m": 280000,
       "output_token_price_per_m": 1200000,
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "morph-minimax3-428b",
@@ -126,7 +128,9 @@
       "context_length": 262144,
       "input_token_price_per_m": 600000,
       "output_token_price_per_m": 2400000,
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "morph-v3-fast",
@@ -190,7 +194,9 @@
       "input_token_price_per_m": 500000,
       "output_token_price_per_m": 3500000,
       "cached_input_token_price_per_m": 300000,
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "morph-qwen36-27b",
@@ -211,7 +217,9 @@
       "context_length": 131072,
       "input_token_price_per_m": 290000,
       "output_token_price_per_m": 2400000,
-      "missing_since": "2026-12-15"
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "morph-glm52-744b",
@@ -283,6 +291,6 @@
       "cached_input_token_price_per_m": 3000
     }
   ],
-  "generated_at": "2026-12-15T08:38:03Z",
+  "generated_at": "2026-12-15T11:04:40Z",
   "model_count": 12
 }

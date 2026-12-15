@@ -271,10 +271,10 @@
   },
   "doubleword": {
     "card_version": 2,
-    "model_count": 21,
+    "model_count": 22,
     "name": "Doubleword",
     "privacy": "TR-funded ZDR",
-    "route_count": 21,
+    "route_count": 22,
     "route_mode": "Prepaid",
     "slug": "doubleword"
   },
@@ -694,10 +694,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 9,
+    "model_count": 12,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 9,
+    "route_count": 12,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -730,10 +730,10 @@
   },
   "particle": {
     "card_version": 2,
-    "model_count": 2,
+    "model_count": 1,
     "name": "Particle",
     "privacy": "Policy documented",
-    "route_count": 2,
+    "route_count": 1,
     "route_mode": "Prepaid",
     "slug": "particle"
   },
@@ -955,10 +955,10 @@
   },
   "tencent": {
     "card_version": 2,
-    "model_count": 22,
+    "model_count": 15,
     "name": "Tencent Cloud TokenHub",
     "privacy": "Policy documented",
-    "route_count": 36,
+    "route_count": 29,
     "route_mode": "Prepaid + BYOK",
     "slug": "tencent"
   },
