@@ -595,18 +595,20 @@ const ackExtension = 10 * time.Second
 
 // maxExtension is how long the client library goes on extending a record's
 // deadline for a member that holds it unacknowledged; then the record lapses
-// and the log delivers it again (the library's default is an hour). A
-// healthy auditor acknowledges a record at the first commit of its lease
-// that lands after it: within a round, each of whose commits is bounded at
-// 15 s (auditor.StoreDeadline); the runtime fails a member any of whose
-// calls is under way a minute (auditor.CommitStall). Even a backlog of a
-// thousand dirty leases, ten batches at most 15 s each, is acknowledged
-// within three minutes, so only a member stuck past its own watchdog, or a
-// Spanner outage, holds a record five minutes; a redelivery is then
-// harmless, since a member skips what it has applied, and lets another
-// member take the lease's key. It is the backstop behind the watchdog, not
-// the cure: a lapsed record may come back to the same member. A test
-// shortens it.
+// and the log delivers it again (the library's default is an hour). It is a
+// redelivery backstop behind auditor.CommitStall (60 s), not a guarantee that
+// every delivery finishes before lapse: a delivery can remain retained past
+// 300 s while the member is healthy, across byte- or mutation-split batches,
+// solo fallbacks after request-local failures, paused prefixes, synchronous
+// rollbacks past auditor.StoreDeadline (15 s), drain reads and reaping, or an
+// inline gap-stop commit. maxOutstanding (MaxOutstandingMessages) bounds only
+// unacknowledged, unexpired messages inside the Pub/Sub client; once a
+// delivery lapses, the client drops extension tracking and stops counting it,
+// while Subscription and the auditor keep the retained delivery until
+// acknowledged or shutdown, so fresh deliveries and redeliveries can continue
+// arriving. Redelivery skips already-applied records or is refused on
+// conditional commit version, and lets another member take the lease's key,
+// though a lapsed record may come back to the same member. A test shortens it.
 var maxExtension = 5 * time.Minute
 
 // Subscription is the auditor's subscription to a region's settle log,

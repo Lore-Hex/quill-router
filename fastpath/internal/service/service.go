@@ -1245,6 +1245,9 @@ func (p *parts) auditor(cfg Config, c Clients, s *store.Store, settle *settlelog
 	if err != nil {
 		return err
 	}
+	startedAt := time.Now().UTC()
+	startupEnd := rt.InitTally(startedAt)
+	auditorDone := make(chan struct{})
 	sub := settlelog.Subscribe(c.PubSub, cfg.SettleSubscription, cfg.MaxOutstanding)
 	src := reporting{Source: auditor.FromSubscription(sub), fail: p.failing("auditor")}
 	// An auditor Spanner call under way past auditor.CommitStall, the
@@ -1254,7 +1257,15 @@ func (p *parts) auditor(cfg Config, c Clients, s *store.Store, settle *settlelog
 	// subscription asks again for every record the member held, so the other
 	// members take its leases, and the process exits (FailStop), which
 	// systemd starts again.
-	p.run("auditor", func(ctx context.Context) error { return rt.Run(ctx, src) })
+	p.run("auditor", func(ctx context.Context) error {
+		defer close(auditorDone)
+		return rt.Run(ctx, src)
+	})
+	p.run("auditor tally", func(ctx context.Context) error {
+		runAuditorTally(ctx, rt, startedAt, startupEnd, auditorDone, time.Now, newRealTimer,
+			func(line string) { log.Print(line) })
+		return nil
+	})
 
 	tc := cfg.Ticker
 	tc.Store, tc.Log, tc.Region, tc.Clock = s, auditor.FromLog(settle), cfg.Region, time.Now
@@ -1542,3 +1553,73 @@ func frontDoorTallyLine(t frontdoor.Tally) string {
 		t.Published, t.PublishMax.Milliseconds(), t.PublishedLate, t.Short, f.PublishTimeout, f.PublishError, f.Gone,
 		f.Owner, f.Append, f.Disposition, f.AdmitEnvelope)
 }
+
+// auditorTallyGrace delays each aligned 1-minute auditor summary past
+// auditor.StoreDeadline (15 s) plus a 5 s skew margin so in-flight commits
+// from that minute normally publish before its bucket is emitted.
+const auditorTallyGrace = 20 * time.Second
+
+func newRealTimer(d time.Duration) (<-chan time.Time, func()) {
+	t := time.NewTimer(d)
+	return t.C, func() { t.Stop() }
+}
+
+// runAuditorTally emits each aligned 1-minute auditor summary after
+// auditorTallyGrace (including quiet minutes) using the startedAt and
+// startupEnd captured synchronously before starting Runtime.Run. When ctx ends
+// or auditorDone closes, it waits for auditorDone before flushing any
+// remaining buckets via FlushTally.
+func runAuditorTally(ctx context.Context, rt *auditor.Runtime, startedAt, startupEnd time.Time,
+	auditorDone <-chan struct{}, now func() time.Time,
+	newTimer func(time.Duration) (<-chan time.Time, func()), emit func(string)) {
+	flush := func() {
+		<-auditorDone
+		for _, t := range rt.FlushTally(now().UTC(), startedAt) {
+			emit(auditorTallyLine(t))
+		}
+	}
+	nextEnd := startupEnd
+	first := true
+	for {
+		due := nextEnd.Add(auditorTallyGrace)
+		for {
+			cur := now().UTC()
+			if !cur.Before(due) {
+				break
+			}
+			ch, stop := newTimer(due.Sub(cur))
+			select {
+			case <-ctx.Done():
+				stop()
+				flush()
+				return
+			case <-auditorDone:
+				stop()
+				flush()
+				return
+			case <-ch:
+				stop()
+			}
+		}
+		select {
+		case <-ctx.Done():
+			flush()
+			return
+		case <-auditorDone:
+			flush()
+			return
+		default:
+		}
+		periodS := int64(60)
+		if first {
+			periodS = min(59, max(0, int64(startupEnd.Sub(startedAt).Seconds())))
+			first = false
+		}
+		emit(auditorTallyLine(rt.TakeTally(nextEnd, now().UTC(), periodS, periodS == 60)))
+		nextEnd = nextEnd.Add(time.Minute)
+	}
+}
+
+// auditorTallyLine formats the auditor's aligned 1-minute summary line by
+// delegating directly to auditor.Tally.Line.
+func auditorTallyLine(t auditor.Tally) string { return t.Line() }
