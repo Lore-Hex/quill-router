@@ -83,7 +83,7 @@ def test_notice_landing_page_and_original_ad_url(client: TestClient):
     assert 'id="switch"' in page.text
 
 
-def test_notes_builder_noindexes_only_audited_slugs_by_default(tmp_path):
+def test_notes_are_indexable_unless_front_matter_opts_out(tmp_path):
     builder = _load_notes_builder()
     posts = tmp_path / "posts"
     posts.mkdir()
@@ -112,6 +112,7 @@ def test_notes_builder_noindexes_only_audited_slugs_by_default(tmp_path):
         "/notes/glm-5-4-api-quickstart": "2026-11-04",
         "/notes/short-note": "2026-11-03",
         "/notes/local-llm-gguf": "2026-11-05",
+        "/notes/local-llm-batch-jobs": "2026-11-05",
         "/notes/local-llm-model-license": "2026-11-20",
     }
     noindex = '<meta name="robots" content="noindex,follow">'

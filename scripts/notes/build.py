@@ -23,20 +23,6 @@ SKY_BAND = (BAND if BAND.exists() else HERE / "band-sky.svg").read_text()
 # The editorial preview copy has no app source beside it, so it previews everything.
 REDIRECTS = ROOT / "src/trusted_router/notes_redirects.py"
 REDIRECTED_SLUGS = frozenset(runpy.run_path(str(REDIRECTS))["NOTE_REDIRECTS"] if REDIRECTS.exists() else ())
-# These published notes had no reported Google Web impressions in Search
-# Console from 2026-09-13 through 2026-12-12. Front matter can override this.
-NOINDEX_NOTE_SLUGS = frozenset({
-    "amazon-ergo-release-notes",
-    "checking-which-provider-served-a-model",
-    "comparing-the-cost-of-two-model-apis",
-    "local-ai-vs-openrouter-for-private-prompts",
-    "local-llm-batch-jobs",
-    "local-llm-hybrid-routing",
-    "local-llm-model-license",
-    "local-llm-summarization",
-    "openrouter-private-migration-rollout",
-    "testing-a-coding-model-on-one-fixed-bug",
-})
 md = MarkdownIt("commonmark", {"html": False}).enable("table").disable("image")
 
 
@@ -46,7 +32,7 @@ def indexable(slug, meta):
         if type(override) is not bool:
             raise ValueError(f"Expected boolean indexable: {slug}")
         return override
-    return slug not in NOINDEX_NOTE_SLUGS
+    return True
 
 
 def page(title, description, path, body, schema, robots=None):
