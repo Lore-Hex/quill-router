@@ -170,6 +170,7 @@ from trusted_router.provider_contract import (
 from trusted_router.provider_contracts import (
     CONFIDENTIAL_AI_MODEL,
     INPUT_ONLY_PROVIDER_MODELS,
+    PHALA_QWEN_EMBED,
 )
 from trusted_router.provider_lifecycle import provider_pricing_schedule
 from trusted_router.provider_locations import (
@@ -3154,7 +3155,7 @@ def _provider_hero_figures(
     if provider.slug != "trustedrouter":
         if view.get("zero_data_retention_scope_label") == "All routes":
             figures.append(("Zero retention", "All routes"))
-        if view.get("confidential_inference_verified") and not view.get("verified_text_model"):
+        if view.get("confidential_inference_verified") and not view.get("verified_route_model"):
             figures.append(("Verified", "Attested"))
     return figures
 
@@ -5633,7 +5634,7 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
     provider_view = _provider_detail_view(provider, served_models=served_models)
     provider_faq_items = _provider_faq_items(
         provider, model_count=len(served_models),
-        verified_text_model=cast(str | None, provider_view["verified_text_model"]),
+        verified_route_model=cast(str | None, provider_view["verified_route_model"]),
     )
     pricing_example = None
     if provider_slug == "byteplus":
@@ -7453,13 +7454,14 @@ def _endpoint_provider_views(
     )
 
 
-def _verified_text_model(provider: Provider) -> str | None:
-    """Confidential AI qualifies on one public managed route, not as an operator."""
-    if provider.slug != "confidential-ai":
+def _verified_route_model(provider: Provider) -> str | None:
+    """A single verified endpoint is not an operator-wide endorsement."""
+    scoped = {"confidential-ai": CONFIDENTIAL_AI_MODEL, "phala": PHALA_QWEN_EMBED}
+    if provider.slug not in scoped:
         return None
     from trusted_router.gateway_confidential_routes import gateway_supports_floor
 
-    model = MODELS.get(CONFIDENTIAL_AI_MODEL)
+    model = MODELS.get(scoped[provider.slug])
     if not model or not is_publicly_listed(model) or is_listing_alias(model.id, MODELS):
         return None
     for endpoint in endpoints_for_model(model.id):
@@ -7476,7 +7478,8 @@ def _provider_view(provider: Provider) -> dict[str, object]:
     from trusted_router.managed_retention import provider_retention_notice
 
     routing_status = "active" if provider_is_routable(provider) else "blocked"
-    verified_text_model = _verified_text_model(provider)
+    verified_route_model = _verified_route_model(provider)
+    route_kind = "embedding" if verified_route_model == PHALA_QWEN_EMBED else "text"
     confidential_verified = (
         provider.slug != "trustedrouter"
         and provider_confidential_inference(provider, prepaid=True)
@@ -7517,17 +7520,17 @@ def _provider_view(provider: Provider) -> dict[str, object]:
         ),
         "confidential_compute_label": _policy_label(provider.provider_confidential_compute),
         "provider_e2ee_label": _policy_label(provider.provider_e2ee),
-        "verified_text_model": verified_text_model,
-        "confidential_inference_verified": confidential_verified or verified_text_model is not None,
+        "verified_route_model": verified_route_model,
+        "confidential_inference_verified": confidential_verified or verified_route_model is not None,
         "trusted_provider": confidential_verified and provider.slug in TRUSTED_PROVIDER_SLUGS,
         "confidential_inference_label": (
-            "Verified on one managed text route" if verified_text_model
+            f"Verified on one managed {route_kind} route" if verified_route_model
             else "Verified" if confidential_verified else "Not verified"
         ),
         "policy": provider.provider_policy,
         "policy_url": provider.provider_policy_url,
         "privacy_tier": (
-            f"Verified (managed {verified_text_model} text only)" if verified_text_model
+            f"Verified (managed {verified_route_model} {route_kind} only)" if verified_route_model
             else _provider_privacy_tier(provider)
         ),
         "detail_href": f"/providers/{provider_page_slug(provider.slug)}",
@@ -7559,7 +7562,7 @@ def _provider_faq_items(
     provider: Provider,
     *,
     model_count: int,
-    verified_text_model: str | None = None,
+    verified_route_model: str | None = None,
 ) -> tuple[tuple[str, str], ...]:
     if provider.slug == "trustedrouter":
         zdr_answer = (
@@ -7600,9 +7603,16 @@ def _provider_faq_items(
             "provider. Check the selected provider's verified confidential inference status "
             "and require provider.min_privacy=confidential for the full provider path."
         )
-    elif verified_text_model:
+    elif verified_route_model == PHALA_QWEN_EMBED:
         e2ee_answer = (
-            f"Yes, but only for the managed {verified_text_model} text route. "
+            f"Yes, only for the managed {PHALA_QWEN_EMBED} embedding route. "
+            "TrustedRouter checks the gateway and worker before sending input and verifies "
+            "the signed receipt before returning vectors. This does not cover Phala chat. "
+            "Set provider.min_privacy=confidential to require verified inference."
+        )
+    elif verified_route_model:
+        e2ee_answer = (
+            f"Yes, but only for the managed {verified_route_model} text route. "
             f"TrustedRouter verifies {provider.name}'s attested compute and serving TLS "
             "certificate before sending the request. This does not apply to other routes. "
             "Set provider.min_privacy=confidential to require verified inference."

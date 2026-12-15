@@ -101,6 +101,7 @@ _GCP_ROUTES = {
     ("openai", "openai/gpt-image-2.6-sunburst"),
     ("openai", "openai/gpt-transcribe"),
     ("perceptron-inc", "perceptron/perceptron-mk1.5"),
+    ("phala", "qwen/qwen3-embedding-8b-phala"),
     ("recraft", "recraft/recraft-v4.1-flash-v2"),
     ("regolo", "cloudflare/clef-flash"),
     ("scaledown", "scaledown/toolcall"),

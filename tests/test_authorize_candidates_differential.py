@@ -119,6 +119,15 @@ assert hashlib.sha256(_MULTI_REGISTRATION).hexdigest() == "883c779e0607ae3831325
 )
 _PRIVATE_IDENTITIES.add((*_managed_identity, "Credits"))
 
+# Separate GCP embedding-only registry, not an auction/chat route.
+_PHALA_REGISTRATION = (FROZEN.parent / "phala_multi_dd08b893.go.txt").read_bytes()
+assert hashlib.sha256(_PHALA_REGISTRATION).hexdigest() == "dd08b893f5ab3472eb67c20649f1315b8f7eebdb0eb0fceba62dce8eceead8f6"
+(_phala_identity,) = re.findall(
+    r'confidentialEmbeddingRoutes\[\[3\]string\{"([^"]+)", "([^"]+)", "([^"]+)"\}\] = false',
+    _PHALA_REGISTRATION.decode(),
+)
+_PRIVATE_IDENTITIES.add((*_phala_identity, "Credits"))
+
 
 def test_router_admission_table_matches_the_pinned_gateway() -> None:
     from trusted_router.gateway_confidential_routes import _GATEWAY_ROUTES

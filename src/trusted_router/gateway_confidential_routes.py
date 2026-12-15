@@ -15,7 +15,24 @@ from trusted_router.catalog_data import (
     PRIVACY_TIER_TRUSTED,
     ModelEndpoint,
 )
-from trusted_router.provider_contracts import CONFIDENTIAL_AI_MODEL, CONFIDENTIAL_AI_NATIVE
+from trusted_router.provider_contracts import (
+    CONFIDENTIAL_AI_MODEL,
+    CONFIDENTIAL_AI_NATIVE,
+    PHALA_QWEN_EMBED,
+    PHALA_QWEN_NATIVE,
+)
+
+
+def phala_managed_embedding(endpoint: ModelEndpoint) -> bool:
+    """The gateway pins one ACI session for the exact managed embedding identity."""
+    return (
+        endpoint.provider == "phala"
+        and endpoint.model_id == PHALA_QWEN_EMBED
+        and endpoint.upstream_id == PHALA_QWEN_NATIVE
+        and endpoint.id == f"{PHALA_QWEN_EMBED}@phala/prepaid"
+        and endpoint.usage_type == "Credits"
+        and endpoint.input_modalities == ("text",)
+    )
 
 
 def confidential_ai_managed_endpoint(endpoint: ModelEndpoint) -> bool:
@@ -38,6 +55,7 @@ _GATEWAY_ROUTES: dict[tuple[str, str, str], bool] = {
     ("chutes", "moonshotai/kimi-k2.6", "moonshotai/Kimi-K2.6-TEE"): True,
     ("chutes", "moonshotai/kimi-k3", "moonshotai/Kimi-K3-TEE"): True,
     ("confidential-ai", CONFIDENTIAL_AI_MODEL, CONFIDENTIAL_AI_NATIVE): False,
+    ("phala", PHALA_QWEN_EMBED, PHALA_QWEN_NATIVE): False,
     ("chutes", "qwen/qwen3.6-27b", "Qwen/Qwen3.6-27B-TEE"): True,
     ("chutes", "qwen/qwen3.8-27b", "Qwen/Qwen3.8-27B-TEE"): True,
     ("chutes", "z-ai/glm-5.1", "zai-org/GLM-5.1-TEE"): True,
@@ -76,6 +94,8 @@ def gateway_supports_floor(endpoint: ModelEndpoint, requirements: Collection[int
     if PRIVACY_TIER_CONFIDENTIAL not in requirements and PRIVACY_TIER_TRUSTED not in requirements:
         return True
     if endpoint.provider == "confidential-ai" and not confidential_ai_managed_endpoint(endpoint):
+        return False
+    if endpoint.provider == "phala" and not phala_managed_embedding(endpoint):
         return False
     byok = _GATEWAY_ROUTES.get((endpoint.provider, endpoint.model_id, endpoint.upstream_id or endpoint.model_id))
     return byok is not None and (endpoint.usage_type == "Credits" or (endpoint.usage_type == "BYOK" and byok))

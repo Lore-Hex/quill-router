@@ -13,6 +13,13 @@ from scripts import check_price_coverage
 from scripts.pricing.providers import phala
 
 CATALOG_URL = "https://inference.phala.com/v1/models"
+EMBEDDINGS_URL = "https://inference.phala.com/v1/embeddings/models"
+EMBEDDING = {
+    "id": "qwen/qwen3-embedding-8b", "is_tee": True, "providers": ["phala"],
+    "input_modalities": ["text", "embeddings"], "output_modalities": ["embeddings"],
+    "supported_endpoints": ["/v1/embeddings"], "context_length": 32768,
+    "pricing": {"prompt": "0.00000001", "completion": "0"},
+}
 MODEL_ID = "z-ai/glm-5.3"
 CATALOG = {
     "data": [
@@ -43,13 +50,16 @@ def mock_catalog(
     payload: Any = CATALOG,
     status: int = 200,
     headers: dict[str, str] | None = None,
+    embedding: Any = EMBEDDING,
 ) -> list[httpx.Request]:
     requests: list[httpx.Request] = []
 
     def handle(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        assert str(request.url) == CATALOG_URL
         assert "authorization" not in request.headers
+        if str(request.url) == EMBEDDINGS_URL:
+            return httpx.Response(200, json={"data": [embedding, {"id": "unreviewed"}]})
+        assert str(request.url) == CATALOG_URL
         return httpx.Response(status, content=json.dumps(payload), headers=headers)
 
     monkeypatch.setattr(
@@ -67,7 +77,9 @@ def test_phala_first_party_catalog_preserves_prices_and_route_posture(
     monkeypatch.setenv("PHALA_API_KEY", "unused-test-secret")
     requests = mock_catalog(monkeypatch)
     result = phala.fetch()
-    assert len(requests) == 1
+    assert [str(r.url) for r in requests] == [CATALOG_URL, EMBEDDINGS_URL]
+    assert result.prices[phala.PHALA_QWEN_EMBED] == phala.ModelPrice(10_000, 0)
+    assert "unreviewed" not in result.prices
     assert result.fetched_url == CATALOG_URL
     tier = result.prices[MODEL_ID].tiers[0]
     assert tier.prompt_micro_per_m == 1_400_000
@@ -84,7 +96,20 @@ def test_phala_first_party_catalog_preserves_prices_and_route_posture(
     phala.write_provider_manifest(result)
     manifest = json.loads(manifest_path.read_text())
     assert manifest["source"] == CATALOG_URL
-    assert manifest["models"][0]["cached_input_token_price_per_m"] == 260_000
+    by_id = {r["id"]: r for r in manifest["models"]}
+    assert by_id[MODEL_ID]["cached_input_token_price_per_m"] == 260_000
+    assert by_id[phala.PHALA_QWEN_EMBED]["endpoints"] == ["embeddings"]
+
+
+@pytest.mark.parametrize("change", [
+    {"is_tee": False}, {"providers": ["other"]}, {"output_modalities": ["text"]},
+    {"pricing": {}}, {"pricing": {"prompt": "0.00000001", "completion": "0.1"}},
+])
+def test_phala_refuses_embedding_contract_drift(monkeypatch: pytest.MonkeyPatch, change: dict[str, Any]) -> None:
+    mock_catalog(monkeypatch, embedding={**EMBEDDING, **change})
+    with pytest.raises(RuntimeError, match="phala: .*embedding"):
+        phala.fetch()
+    assert phala._DISCOVERED_MANIFEST_ROWS == {}
 
 
 @pytest.mark.parametrize("status", [301, 302, 307, 308, 401, 429, 500, 503])
