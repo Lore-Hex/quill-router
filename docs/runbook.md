@@ -619,8 +619,42 @@ possible causes:
 
 ## <a id="new-provider"></a>Adding a brand-new provider to TR
 
-Worked example: 2026-05-11 added Parasail, Lightning AI, GMI Cloud,
-DeepInfra in one batch (`f8823e8` chain).
+### Provider Operations: admission checklist
+
+Follow the [marketplace process](https://trustedrouter.com/providers/marketplace#after-approval)
+for **new providers**. Routine refreshes of existing listings are separate.
+
+1. Meet the operator, arrange secure delivery of a dedicated revocable
+   discovery/inference key, verify access and record written approval to
+   integrate. Never request credentials in email or run fork code with
+   production credentials. Approval is not permission to list.
+2. Require one provider per fork PR using the [provider template](../.github/PULL_REQUEST_TEMPLATE/new-provider.md).
+   Review the diff, gate on green checks for the final head and independently
+   repeat the provider-pinned, no-fallback staging tests. Require the checker
+   report, actual model identity, streaming where advertised, metering and
+   price reconciliation. Coordinate any separate gateway work before launch.
+3. Receive the private package via the agreed channel. Require independent
+   PASS reviews from at least two distinct frontier models agreed with
+   Provider Operations. Compare the actual selected model IDs, not aliases.
+   Each review must cover the same PR head SHA, diff, endpoint IDs, immutable
+   releases, evidence digests and results. Require a verdict per endpoint.
+   Reject duplicate receipts, missing evidence, FAIL or NOT TESTED. Repeat
+   both reviews on any change to the submitted code, evidence or release.
+4. [Verify each signed receipt](https://trustedrouter.com/docs/receipts#verify)
+   using the original request and response bytes, a distinct expected nonce,
+   the signing-key attestation and trusted roots. Check issuer, freshness at
+   submission, signature, key binding, model selected, body hashes and unique
+   response IDs. Read the authenticated review, not an unsigned summary.
+   Never include authorization headers or edit signed bytes. Keep evidence
+   out of public PRs. Record the checks and decision privately.
+5. Receipts authenticate the reviews, not confidential inference. Independently
+   verify ZDR and the complete attestation chain for every claimed confidential
+   endpoint, including all replicas and downstream operators. Verify signed
+   reference measurements, weights integrity and channel binding, and repeat
+   positive and fail-closed tests. At least one endpoint must qualify. No
+   review grants a badge or waives CI, release, or deployment requirements.
+
+### Implementation checklist
 
 Touchpoints, in order:
 1. `src/trusted_router/catalog.py`:
@@ -659,8 +693,8 @@ Touchpoints, in order:
 10. `tools/deploy-gcp-mig.sh` — `QUILL_<PROVIDER>_SECRET` default + tee-env entry.
 11. Add the key to `~/.quill_cloud_keys.private`, then run `scripts/deploy/secrets.sh`.
 
-Then commit, deploy. After the deploy, smoke a known-good model to
-verify routing.
+After the admission checks, use the protected merge and release process.
+Verify the live route with fallback disabled before publishing a listing.
 
 ---
 

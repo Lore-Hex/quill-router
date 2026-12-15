@@ -26,6 +26,22 @@ test("provider contact address appears only when a visitor uses the link", async
   }
 });
 
+test("approved providers can copy the private checklist and independent review prompt", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.goto("/providers/marketplace");
+  await page.getByRole("link", { name: "Already approved?" }).click();
+  await expect(page).toHaveURL(/#after-approval$/);
+  for (const [panel, target, name] of [
+    ["#after-approval details", "#provider-evidence-list", "Copy submission checklist"],
+    ["#review-prompt", "#provider-review-prompt", "Copy review prompt"],
+  ]) {
+    await page.locator(panel + " summary").click();
+    const expected = (await page.locator(target).textContent()).trim();
+    await page.getByRole("button", { name }).click();
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(expected);
+  }
+});
+
 test.describe("without JavaScript", () => {
   test.use({ javaScriptEnabled: false });
   test("provider contact leads to support", async ({ page }) => {
@@ -45,6 +61,12 @@ for (const width of [375, 768, 1440]) {
     await expect(application).toContainText("Inference powered by 100% renewable energy? Yes / Partly / No / Unknown:");
     await expect(application).toContainText("API key: DO NOT INCLUDE");
     expect(await application.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+    for (const details of ["#after-approval details", "#review-prompt"]) {
+      await page.locator(details + " summary").click();
+      const text = page.locator(details + " pre");
+      await expect(text).toBeVisible();
+      expect(await text.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+    }
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
 
     const energy = page.getByRole("region", { name: "Is your inference powered by 100% renewable energy?" });
