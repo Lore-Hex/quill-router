@@ -419,10 +419,54 @@ def test_december_embedding_footnote_cannot_change_chat_terms():
 
 
 def test_reviewed_pricing_section_is_the_live_text_and_states_the_unit():
-    maple.verify_pricing_page(live_pricing_page())
-    for text in (LEAD, CAPTION, "Model Input Cached input Output", FOOTNOTE,
-                 "Inkling 2 Small {price} {price} {price}", "OpenAI GPT-OSS Safeguard 120B API only"):
-        assert text in maple._REVIEWED_PRICING_SECTION
+    names = maple.verify_pricing_page(live_pricing_page())
+    for text in (LEAD, CAPTION, "Model Input Cached input Output", FOOTNOTE):
+        assert text in maple._PRICING_TERMS
+    assert {"Inkling 2 Small", "OpenAI GPT-OSS Safeguard 120B API only"} <= names
+
+
+def test_flash_1214_replaces_ergo_in_inventory_not_in_serving(monkeypatch, tmp_path):
+    from trusted_router.unserved_route_hold_plan import lift_expired_unserved_holds
+
+    pages = live_maple_pages()
+    prices = pages[maple.PRICING_URL]
+    start = prices.index('<tr> <th scope="row">Amazon Ergo')
+    end = prices.index("</tr>", start) + 5
+    new = '<tr><th scope="row">DeepSeek V4.1 Flash 1214</th><td>$0.15</td><td>$0.007</td><td>$0.80</td></tr>'
+    pages[maple.PRICING_URL] = (prices[:start] + prices[end:]).replace("<tbody>", "<tbody>" + new)
+    pages[maple.MODEL_DOCS_URL] = pages[maple.MODEL_DOCS_URL].replace(
+        "Amazon Ergo", "DeepSeek V4.1 Flash 1214"
+    ).replace("<code>ergo</code>", "<code>deepseek-v4-1-flash-1214</code>")
+    path = tmp_path / "maple.json"
+    previous = json.loads(maple.MANIFEST_PATH.read_text())
+    ergo = next(row for row in previous["models"] if row["id"] == "amazon/ergo")
+    ergo.pop("missing_since", None)
+    ergo.update(routable=False, routable_reason="provider-route-unserved", unserved_prior_routable=True,
+                unserved_held_at="2026-12-15T08:38:04Z")
+    path.write_text(json.dumps(previous))
+    monkeypatch.setattr(maple, "MANIFEST_PATH", path)
+    monkeypatch.setattr(maple, "_DISCOVERED", {})
+    monkeypatch.setattr(maple, "fetch_html", pages.__getitem__)
+    result = maple.fetch()
+    model = "deepseek/deepseek-v4.1-flash-1214"
+    assert result.prices[model] == ModelPrice(150_000, 800_000, prompt_cached_micro_per_m=7_000)
+    assert "amazon/ergo" not in result.prices
+    maple.write_provider_manifest(result)
+    rows = {row["id"]: row for row in json.loads(path.read_text())["models"]}
+    lift_expired_unserved_holds(rows.values(), now=datetime.now(UTC) + timedelta(days=10), provider="maple")
+    assert rows["amazon/ergo"]["routable_reason"] == "delisted-upstream"
+    assert rows["amazon/ergo"]["missing_since"] == "2026-12-15"
+    assert "unserved_held_at" not in rows["amazon/ergo"]
+    assert not rows["amazon/ergo"]["routable"]
+    assert rows[model]["routable_reason"] == "attested-enclave-qualification-pending"
+    assert not rows[model]["routable"]
+    assert rows[maple.MODEL_ID]["upstream_id"] == maple.NATIVE_ID
+    assert rows[maple.MODEL_ID]["routable"]
+    assert rows[maple.MAPLE_INKLING_MODEL_ID]["routable"]
+    pages.update(live_maple_pages())
+    maple.write_provider_manifest(maple.fetch())
+    rows = {row["id"]: row for row in json.loads(path.read_text())["models"]}
+    assert not rows["amazon/ergo"]["routable"]
 
 
 def test_a_price_value_change_alone_still_parses(monkeypatch, tmp_path):
