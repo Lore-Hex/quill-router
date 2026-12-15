@@ -35,13 +35,15 @@ THROUGHPUT_ANCHOR_MODELS = (
     "z-ai/glm-5.4",
     "z-ai/glm-5.3-flash",
     "deepseek/deepseek-v4-pro",
-    "deepseek/deepseek-v4.1-flash-1214",
     "deepseek/deepseek-v4.1-flash-1017",
     "x-ai/grok-4.7",
     "qwen/qwen4-max",
     "minimax/minimax-m4",
 )
+_FLASH_1214 = "deepseek/deepseek-v4.1-flash-1214"
+_FLASH_1214_ROUTES = (("deepseek", _FLASH_1214), ("cloudflare-workers-ai", _FLASH_1214))
 THROUGHPUT_ANCHOR_ROUTES = (
+    *_FLASH_1214_ROUTES,
     ("wafer", "deepseek/deepseek-v4.1-flash-1017"),
     ("pearl", "deepseek/deepseek-v4.1-flash-1017"),
     ("engy", "deepseek/deepseek-v4.1-flash-1017"),
@@ -52,7 +54,6 @@ THROUGHPUT_ANCHOR_ROUTES = (
 )
 # All callable hosts matter for comparisons of the same weights.
 THROUGHPUT_ALL_HOSTS_MODELS = (
-    "deepseek/deepseek-v4.1-flash-1214",
     "deepseek/deepseek-v4.1-flash-1017",
     "deepseek/deepseek-v4.1-flash",
     "deepseek/deepseek-v4-pro",
@@ -88,6 +89,14 @@ def _used_routes() -> set[tuple[str, str]]:
     return {(row["provider"], row["model"]) for row in rows}
 
 
+def _sustained_route_allowed(provider: str, model: str) -> bool:
+    # Restrict this paid comparison even as new hosts and the dashed alias
+    # enter the catalog. No changes to customer routing or uptime checks.
+    if model in (_FLASH_1214, "deepseek/deepseek-v4-1-flash-1214"):
+        return (provider, model) in _FLASH_1214_ROUTES
+    return True
+
+
 def _text_routes() -> dict[str, list[str]]:
     from trusted_router.catalog import MODELS, offers_chat
 
@@ -100,6 +109,8 @@ def _text_routes() -> dict[str, list[str]]:
     )
     for provider, models in candidates.items():
         for model in models:
+            if not _sustained_route_allowed(provider, model):
+                continue
             item = MODELS.get(model)
             if (item and offers_chat(item) and not item.hidden_public_metadata
                     and item.output_modalities == ("text",)):
@@ -231,7 +242,10 @@ def throughput_hot_candidates(*, limit: int = THROUGHPUT_HOT_LIMIT) -> list[tupl
     if limit <= 0:
         return []
     pool = rotation_candidates(include_task_input=False)
-    routes = sorted({(provider, model) for provider, models in pool.items() for model in models})
+    routes = sorted({
+        (provider, model) for provider, models in pool.items() for model in models
+        if _sustained_route_allowed(provider, model)
+    })
     route_key = _route_key(routes)
     importance = _model_importance(routes)
     by_model: defaultdict[str, list[tuple[str, str]]] = defaultdict(list)
