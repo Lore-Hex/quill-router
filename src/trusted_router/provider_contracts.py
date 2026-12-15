@@ -256,7 +256,8 @@ INPUT_ONLY_PROVIDER_MODELS = frozenset(
     # Input-only refers to pricing: Toolcall still reports generated tokens.
     for task in ("compress", "summarize", "extract", "classify", "toolcall")
 )
-INPUT_ONLY_PROVIDER_MODELS |= {("cloudflare-workers-ai", "cloudflare/clairic")}
+CLOUDFLARE_CLAIRIC_MODELS = frozenset({"cloudflare/clairic", "cloudflare/clairic-flash"})
+INPUT_ONLY_PROVIDER_MODELS |= {("cloudflare-workers-ai", mid) for mid in CLOUDFLARE_CLAIRIC_MODELS}
 EXACT_GLOBAL_SETTLEMENT_PROVIDER_MODELS |= INPUT_ONLY_PROVIDER_MODELS
 # Chat routes that answer only their own task input, never a free-form prompt.
 # The route probes send them the catalog's documented example input, and the
@@ -483,7 +484,7 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     ("phala", PHALA_QWEN_EMBED): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     # Publish only after the normal QCP #968 rollout completes on these fleets.
     ("scaledown", "scaledown/toolcall"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
-    ("cloudflare-workers-ai", "cloudflare/clairic"): CLAIRIC_GATEWAY_REGIONS,
+    **{("cloudflare-workers-ai", mid): CLAIRIC_GATEWAY_REGIONS for mid in CLOUDFLARE_CLAIRIC_MODELS},
     ("regolo", "cloudflare/clef-flash"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     ("google-ai-studio", "google/gemini-decision-1"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     **{("baseten", model_id): BASETEN_SYSTEMONE_GATEWAY_REGIONS for model_id in BASETEN_SYSTEMONE_MODEL_IDS},
