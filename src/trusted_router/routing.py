@@ -237,6 +237,7 @@ _VARIANT_SUFFIXES: dict[str, tuple[str, str]] = {
 _CN_GROUP_PLATFORMS = frozenset({
     "baidu", "byteplus", "kimi", "minimax", "siliconflow", "streamlake", "tencent", "zai",
 })
+_LAST_RESORT_RANK = 4_000
 
 # Default prepaid floors, shared with Go through the signed routing snapshot.
 # These never promote degraded routes or change BYOK, explicit order/sort,
@@ -249,7 +250,7 @@ _PREPAID_PROVIDER_MIN_RANK = {
     # Last resort, after degraded (2_000+) and incident (3_000) ranks.
     # Match the serving provider, never the requested model or inference location.
     **{
-        slug: 4_000
+        slug: _LAST_RESORT_RANK
         for slug, provider in PROVIDERS.items()
         if provider.provider_headquarters_country == PROVIDER_JURISDICTION_CN or slug in _CN_GROUP_PLATFORMS
     },
@@ -1696,8 +1697,14 @@ def _sort_endpoint_candidates(
     single_model_id = next(iter(candidate_model_ids)) if len(candidate_model_ids) == 1 else None
 
     model_order: dict[str, int] = {}
-    for model, _endpoint in candidates:
+    # A BYOK twin must not jump ahead of its last-resort prepaid host. Only
+    # pair candidates for the same model that survived the caller's filters.
+    last_resort_pairs: set[tuple[str, str]] = set()
+    for model, endpoint in candidates:
         model_order.setdefault(model.id, len(model_order))
+        if (endpoint.usage_type == "Credits"
+                and _PREPAID_PROVIDER_MIN_RANK.get(endpoint.provider) == _LAST_RESORT_RANK):
+            last_resort_pairs.add((model.id, endpoint.provider))
 
     # Only compare a lab's own route with independent hosts of the same model.
     # Open-weight models served solely by third parties keep their existing order.
@@ -1742,7 +1749,7 @@ def _sort_endpoint_candidates(
                 _MODEL_PROVIDER_PREFERENCE.get(model.id, {}) if model.id == single_model_id else {}
             )
             default_rank = measured_provider_rank(endpoint.provider, None)
-            if endpoint.usage_type == "Credits":
+            if endpoint.usage_type == "Credits" or (model.id, endpoint.provider) in last_resort_pairs:
                 default_rank = max(
                     default_rank, _PREPAID_PROVIDER_MIN_RANK.get(endpoint.provider, default_rank)
                 )

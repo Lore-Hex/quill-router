@@ -106,5 +106,7 @@ the platform changes hands. An unknown jurisdiction alone is not a match.
 This is a fallback preference, not a finding about data retention, company
 jurisdiction or datacenter location. It never follows the model to unrelated
 hosts: a DeepSeek model on a US host is unaffected. Explicit order, sorts,
-provider filters, BYOK, model order and hard privacy requirements still apply.
-The gateway and fast path use the same floor, independent of evidence expiry.
+provider filters, BYOK-only routing, model order and hard privacy requirements
+still apply. In mixed results, the BYOK twin stays with its prepaid route
+for the same model. The gateway and fast path use the same floor, independent
+of evidence expiry.

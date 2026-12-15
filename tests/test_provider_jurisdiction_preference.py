@@ -84,6 +84,16 @@ def test_explicit_sort_wins(routes: list[ModelEndpoint], sort: str) -> None:
     assert candidates[0][1].provider == "deepseek"
 
 
+def test_mixed_modes_keep_prepaid_and_byok_together(routes: list[ModelEndpoint]) -> None:
+    twin = replace(routes[0], usage_type="BYOK")
+    prefs = routing.RoutePreferences()
+    model = MODELS[MODEL]
+    mixed = [(model, route) for route in (routes[0], twin, routes[1])]
+    ordered = routing._sort_endpoint_candidates(mixed, prefs)
+    assert [route for _, route in ordered] == [routes[1], routes[0], twin]
+    assert routing._sort_endpoint_candidates(mixed[1:], prefs) == mixed[1:]
+
+
 def test_byok_and_model_order_unchanged(
     routes: list[ModelEndpoint], monkeypatch: pytest.MonkeyPatch,
 ) -> None:

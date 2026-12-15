@@ -1168,8 +1168,15 @@ func (s *Snapshot) sortCandidates(candidates []int, p prefs, at, nowUS, prompt, 
 	}
 	modelRank := map[string]int{}
 	directLabModels := map[string]bool{}
+	// Keep a last-resort operator's BYOK twin behind the prepaid route
+	// for this model only. BYOK-only and ordinary commercial floors differ.
+	const lastResortRank = 4000
+	lastResortPairs := map[[2]string]bool{}
 	for _, i := range candidates {
 		e := &s.Endpoints[i]
+		if e.UsageType == usageCredits && s.Ranking.PrepaidMinRank[e.Provider] == lastResortRank {
+			lastResortPairs[[2]string{e.ModelID, e.Provider}] = true
+		}
 		if (e.Provider == "anthropic" || e.Provider == "openai") && strings.HasPrefix(e.ModelID, e.Provider+"/") {
 			directLabModels[e.ModelID] = true
 		}
@@ -1212,7 +1219,7 @@ func (s *Snapshot) sortCandidates(candidates []int, p prefs, at, nowUS, prompt, 
 			}
 		default:
 			k.sort = s.rank(e.Provider, "", nowUS)
-			if e.UsageType == usageCredits {
+			if e.UsageType == usageCredits || lastResortPairs[[2]string{e.ModelID, e.Provider}] {
 				if floor, ok := s.Ranking.PrepaidMinRank[e.Provider]; ok && floor > k.sort {
 					k.sort = floor
 				}
