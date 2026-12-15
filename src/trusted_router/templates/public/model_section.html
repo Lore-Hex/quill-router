@@ -224,6 +224,10 @@
             <time datetime="{{ schedule.ends_at }}">{{ schedule.ends_at }}</time> (exclusive, UTC).
             {{ 'Promotion' if schedule.current_period == 'promotion' else 'List' }} rates currently apply,
             locked at authorization.
+            {% elif schedule.kind == 'time_of_day' and not schedule.weekend_off_peak %}
+            Daily peak: {{ schedule.peak_windows[0].start }} to {{ schedule.peak_windows[0].end }}
+            ({{ schedule.timezone }}). {{ 'Peak' if schedule.current_period == 'peak' else 'Off-peak' }}
+            rates currently apply, locked at authorization.
             {% else %}
             {{ endpoint.provider }} authorization-time pricing. Rates effective {{ schedule.effective_at }}.
             {% if schedule.kind == 'time_of_day' %}
