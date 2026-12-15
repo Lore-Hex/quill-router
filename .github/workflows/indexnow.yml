@@ -1,0 +1,51 @@
+# Submit newly added public model pages to IndexNow (Bing, Yandex, Naver,
+# Seznam), so a launch-day model page is crawled within hours instead of
+# whenever the sitemap is next read. Google does not use IndexNow.
+#
+# Read-only: no secrets (the IndexNow key is public by design and served at
+# /<key>.txt), no commits, no cloud credentials. Each run covers the models
+# added 2 to 14 hours ago, so every addition falls in two runs and one dropped
+# schedule loses nothing. scripts/submit_indexnow.py documents the checks.
+#
+# To turn it off, delete this file.
+
+name: Submit new model pages to IndexNow
+
+on:
+  schedule:
+    # Every 6 hours, off the top of the hour, which GitHub treats as high load.
+    - cron: "47 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "List the URLs without submitting them"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: indexnow
+  cancel-in-progress: false
+
+jobs:
+  submit:
+    if: github.repository == 'Lore-Hex/quill-router' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      # The script needs only the standard library and trusted_router.model_changes.
+      - name: Submit
+        env:
+          PYTHONPATH: src
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          python scripts/submit_indexnow.py --lookback-hours 14 --lag-hours 2 \
+            $([ "$DRY_RUN" = "true" ] && echo --dry-run)
