@@ -218,18 +218,19 @@ class _SdkDatabase:
         self.commit_actions: list[Callable[[_FakeTransaction | None], None]] = []
         # The transaction each commit RPC named, in order.
         self.commit_tx_ids: list[bytes] = []
-        # Assertions that failed inside a stubbed RPC. The store reads any
+        # Assertions that failed inside a stubbed RPC (every stub is wrapped
+        # by _recorded). The store reads any
         # failure after a commit could be sent as an outcome not known, so
         # one raised there would not fail the test: the autouse fixture
         # below fails it instead.
         self.harness_errors: list[AssertionError] = []
         monkeypatch.setattr(sdk_helpers, "time", SimpleNamespace(sleep=lambda _s: None, time=time.time))
         self.spanner_api = SimpleNamespace(
-            execute_streaming_sql=self._execute_streaming_sql,
-            execute_batch_dml=self._execute_batch_dml,
-            begin_transaction=self._begin_transaction,
-            commit=self._commit,
-            rollback=self._rollback,
+            execute_streaming_sql=self._recorded(self._execute_streaming_sql),
+            execute_batch_dml=self._recorded(self._execute_batch_dml),
+            begin_transaction=self._recorded(self._begin_transaction),
+            commit=self._recorded(self._commit),
+            rollback=self._recorded(self._rollback),
         )
         # Production's read-write transactions may run on a multiplexed
         # session (the client then carries the aborted run's transaction id
@@ -237,6 +238,20 @@ class _SdkDatabase:
         self.session = Session(self, is_multiplexed=multiplexed)
         self.session._session_id = "offline"
         gcp_io.configure_spanner_rpc_deadlines(self)
+
+    def _recorded(self, rpc: Callable[..., Any]) -> Callable[..., Any]:
+        """A stubbed RPC whose failed assertions (its own checks, a hook's,
+        a commit action's, the fake database's) are recorded for the autouse
+        fixture, then raised as the RPC's failure."""
+
+        def call(**kwargs: Any) -> Any:
+            try:
+                return rpc(**kwargs)
+            except AssertionError as exc:
+                self.harness_errors.append(exc)
+                raise
+
+        return call
 
     def _new_tx_id(self) -> bytes:
         self._tx_seq += 1
@@ -271,11 +286,7 @@ class _SdkDatabase:
         if self.batch_hooks:
             hook = self.batch_hooks.pop(0)
             if hook is not None:
-                try:
-                    hook()
-                except AssertionError as exc:
-                    self.harness_errors.append(exc)
-                    raise
+                hook()
         status, counts = staged.batch_update(statements)
         self.batch_codes.append(status.code)
         result_sets = [ResultSet(stats=ResultSetStats(row_count_exact=count)) for count in counts]
@@ -298,14 +309,10 @@ class _SdkDatabase:
         tx_id = bytes(req.transaction_id if req is not None else kwargs["transaction_id"])
         self.commit_tx_ids.append(tx_id)
         staged = self._staged.pop(tx_id, None)
-        try:
-            if self.commit_actions:
-                self.commit_actions.pop(0)(staged)
-            else:
-                assert staged is not None and self._fake_db._try_commit(staged)
-        except AssertionError as exc:
-            self.harness_errors.append(exc)
-            raise
+        if self.commit_actions:
+            self.commit_actions.pop(0)(staged)
+        else:
+            assert staged is not None and self._fake_db._try_commit(staged)
         return CommitResponse(commit_timestamp=COMMIT_TIMESTAMP)
 
     def _rollback(self, **kwargs: Any) -> None:
@@ -661,11 +668,17 @@ def test_a_row_under_our_id_in_another_scope_leaves_already_exists_and_rolls_bac
 
 
 @SESSIONS
+@pytest.mark.parametrize(
+    "read_failure",
+    [ServiceUnavailable, RuntimeError],
+    ids=["unavailable", "not_a_google_error"],
+)
 def test_an_own_row_check_that_cannot_read_keeps_the_hold_and_answers_503(
-    seeded: Any, monkeypatch: pytest.MonkeyPatch, multiplexed: bool,
+    seeded: Any, monkeypatch: pytest.MonkeyPatch, read_failure: type[Exception], multiplexed: bool,
 ) -> None:
     """After AlreadyExists, the typed row under our id cannot be read: it may
-    be our own, so the hold is kept (503, Retry-After), never refunded."""
+    be our own, so the hold is kept (503, Retry-After), never refunded,
+    whatever the read raised."""
     store, database, key = seeded
     sdk_db = _attach_sdk_runner(store, database, monkeypatch, multiplexed=multiplexed)
     door = _install_door(monkeypatch)
@@ -678,10 +691,12 @@ def test_an_own_row_check_that_cannot_read_keeps_the_hold_and_answers_503(
         lost(staged)
 
     original_read = storage_gcp.read_gateway_authorization
+    read_failed: list[Exception] = []
 
     def read_after_the_lost_answer(snapshot: Any, param_types: Any, authorization_id: str) -> Any:
         if answer_lost:
-            raise ServiceUnavailable("read unavailable")
+            read_failed.append(read_failure("read failed"))
+            raise read_failed[-1]
         return original_read(snapshot, param_types, authorization_id)
 
     monkeypatch.setattr(storage_gcp, "read_gateway_authorization", read_after_the_lost_answer)
@@ -693,7 +708,15 @@ def test_an_own_row_check_that_cannot_read_keeps_the_hold_and_answers_503(
     assert caught.value.status_code == 503
     assert (caught.value.headers or {}).get("Retry-After") == "1"
     assert sdk_db.calls == ["batch_dml", "commit", "batch_dml"]
+    # The second run met our own rows: the AlreadyExists the check answers.
+    assert sdk_db.batch_codes == [code_pb2.OK, code_pb2.ALREADY_EXISTS]
     (call,) = calls
+    # The 503 is the failed read's: LeasedOutcomeUnknown raised from it.
+    unknown = caught.value.__cause__
+    assert isinstance(unknown, LeasedOutcomeUnknown)
+    assert unknown.authorization_id == call["authorization_id"]
+    (failure,) = read_failed
+    assert unknown.__cause__ is failure
     assert list(database.gateway_authorizations) == [call["authorization_id"]]
     assert [path for path, _sent in door.seen] == ["/v1/authorize"]
 

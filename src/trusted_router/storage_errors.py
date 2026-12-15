@@ -92,8 +92,8 @@ class CreditHeadroomRaced(StoreUnavailable):
 
 class LeasedOutcomeUnknown(StoreError):
     """A leased authorization's insert failed after its client could have
-    sent a commit, and no read-back proved this attempt's row landed: it may
-    have, or may still land. The caller keeps the hold the lease granted,
+    sent a commit, and no read-back established an unsettled authorization
+    belonging to this attempt: its row may have landed, or may still land. The caller keeps the hold the lease granted,
     which a row that lands uses; otherwise the lease's owner releases it
     uncharged once its end of life and grace have passed."""
 

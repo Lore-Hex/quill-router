@@ -875,10 +875,12 @@ def leased_insert(insert: str) -> Iterator[None]:
     def lost(database: Any, txn: Any, **kwargs: Any) -> Any:
         if kwargs.get("transaction_tag") != "tr_authorize_leased":
             return _REAL_TRANSACTION(database, txn, **kwargs)
+        # Refused before a commit could be sent (the statements never
+        # returned): nothing applied, in Python's terms, whatever the code.
         if insert == "invalid_argument":
-            raise InvalidArgument("the commit was refused; nothing applied")
+            raise InvalidArgument("the statements were refused; no commit was sent")
         if insert == "failed_precondition":
-            raise FailedPrecondition("the commit was refused; nothing applied")
+            raise FailedPrecondition("the statements were refused; no commit was sent")
         if insert == "aborted":
             txn(_FakeTransaction(database))
             raise Aborted("the commit lost its retries; nothing applied")
@@ -1175,9 +1177,11 @@ def _run_case(case: dict[str, Any], sessions: tuple[tuple[str, float], ...], *,
             expect["shadow"] = answered()
         return {**world_rows, "_models": models, "_response": body, "expect": expect}
     if case["insert"] == "failed_precondition" and response.status_code != 503:
-        # Python counts this code permanent and fails the request; Go cannot
-        # tell it from the refusal of a re-sent commit whose first applied
-        # (§8.4), so it answers as for an outcome not known and not landed:
+        # From the statements, before a commit could be sent, Python fails
+        # the request (after a commit could be sent it would read back); Go
+        # counts a callback run when it begins and cannot tell this code from
+        # the refusal of a re-sent commit whose first applied (§8.4), so it
+        # answers as for an outcome not known and not landed:
         # Python's own 503 for the same request, recorded with what Python
         # answered here.
         error = _error(body) if response.status_code != 200 else {}
