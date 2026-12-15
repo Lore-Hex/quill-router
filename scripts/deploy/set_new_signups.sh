@@ -32,8 +32,13 @@ timestamp="$(date -u +%Y%m%d%H%M%S)"
 revision_suffix="signup-${state}-${timestamp}-$$"
 
 serving_revision() {
-  local target="$1"
-  gc run services describe "$control_service" --region="$target" --format=json \
+  local target="$1" doc status=0
+  doc="$(gc run services describe "$control_service" --region="$target" --format=json 2>/dev/null)" || status=$?
+  if [ "$status" -ne 0 ]; then
+    echo "ERROR: cannot read service ${control_service} in ${target} (exit ${status})" >&2
+    return 1
+  fi
+  printf '%s' "$doc" \
     | jq -er '[.status.traffic[]? | select((.percent // 0) == 100) | .revisionName] |
       unique | if length == 1 then .[0] else error("expected exactly one 100% revision") end'
 }
@@ -42,7 +47,13 @@ revision_env() {
   local target="$1"
   local revision="$2"
   local name="$3"
-  gc run revisions describe "$revision" --region="$target" --format=json \
+  local doc status=0
+  doc="$(gc run revisions describe "$revision" --region="$target" --format=json 2>/dev/null)" || status=$?
+  if [ "$status" -ne 0 ]; then
+    echo "ERROR: cannot read revision ${revision} in ${target} (exit ${status})" >&2
+    return 1
+  fi
+  printf '%s' "$doc" \
     | jq -r --arg name "$name" \
       '[.spec.containers[0].env[]? | select(.name == $name) | .value] | first // ""'
 }
@@ -89,11 +100,23 @@ print(json.dumps({"container": container, "volumes": spec.get("volumes", [])}, s
 }
 
 revision_fingerprint() {
-  gc run revisions describe "$2" --region="$1" --format=json | config_fingerprint revision
+  local doc status=0
+  doc="$(gc run revisions describe "$2" --region="$1" --format=json 2>/dev/null)" || status=$?
+  if [ "$status" -ne 0 ]; then
+    echo "ERROR: cannot read revision $2 in $1 (exit ${status})" >&2
+    return 1
+  fi
+  printf '%s' "$doc" | config_fingerprint revision
 }
 
 template_fingerprint() {
-  gc run services describe "$control_service" --region="$1" --format=json | config_fingerprint template
+  local doc status=0
+  doc="$(gc run services describe "$control_service" --region="$1" --format=json 2>/dev/null)" || status=$?
+  if [ "$status" -ne 0 ]; then
+    echo "ERROR: cannot read service ${control_service} in $1 (exit ${status})" >&2
+    return 1
+  fi
+  printf '%s' "$doc" | config_fingerprint template
 }
 
 # Validate the complete fleet before changing any region. This prevents a

@@ -39,15 +39,15 @@ Index:
 
 ## <a id="retirement-notices"></a>Preview and enable route retirement notices
 
-`TR_RETIREMENT_NOTICES_MODE` defaults to `off`, including in
-`scripts/deploy/rollout.sh`. Change the checked-in rollout setting to `preview`
-first. The control/combined service runs the same in-process startup loop used
-by activation reminders: an initial pass after 5–30 seconds, then every 24
+`TR_RETIREMENT_NOTICES_MODE` defaults to `off` in application settings;
+production `scripts/deploy/rollout.sh` sets it to `preview`. The
+control/combined service runs the same in-process startup loop used by
+activation reminders: an initial pass after 5 to 30 seconds, then every 24
 hours. No additional cron or public route is needed.
 
 Preview sends one summary per UTC day to
-`TR_RETIREMENT_NOTICES_PREVIEW_EMAIL` (Joseph's operational-report address in
-the rollout), or logs it when the address is unset. It lists workspace IDs,
+`TR_RETIREMENT_NOTICES_PREVIEW_EMAIL` (bound from Secret Manager
+`trustedrouter-retirement-notices-preview-email` in the rollout), or logs it when the address is unset. It lists workspace IDs,
 eligible recipient counts, models, UTC cutovers and impact; it contains no
 customer addresses or workspace names. The daily report uses the existing
 durable event replay guard, so concurrent replicas do not each email a report.

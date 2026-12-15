@@ -143,12 +143,14 @@ verify_synthetic_ingest_service_contract() {
   local target_region="$1"
   local service_json=""
 
+  local describe_status=0
   service_json="$(gc run services describe "$SYNTHETIC_INGEST_SERVICE" \
     --region "$target_region" \
-    --format=json)" || {
-      echo "ERROR: internal synthetic ingest service is absent in ${target_region}" >&2
-      return 1
-    }
+    --format=json 2>/dev/null)" || describe_status=$?
+  if [ "$describe_status" -ne 0 ]; then
+    echo "ERROR: internal synthetic ingest service is absent in ${target_region} (exit ${describe_status})" >&2
+    return 1
+  fi
   if ! printf '%s' "$service_json" | python3 -c '
 import json
 import sys

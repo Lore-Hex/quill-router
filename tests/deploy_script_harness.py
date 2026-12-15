@@ -1228,6 +1228,23 @@ _SYNTHETIC_COMBINED_JOB_JSON = json.dumps(
     }
 )
 
+_SYNTHETIC_COMBINED_JOB_PRE_MIGRATION_DOC = json.loads(_SYNTHETIC_COMBINED_JOB_JSON)
+_SYNTHETIC_COMBINED_JOB_PRE_MIGRATION_DOC["spec"]["template"]["spec"]["template"]["spec"][
+    "containers"
+][0]["env"] = [
+    (
+        {"name": "TR_OPERATOR_IDENTITIES", "value": "ops-pre-migration@example.com"}
+        if entry["name"] == "TR_OPERATOR_IDENTITIES"
+        else entry
+    )
+    for entry in _SYNTHETIC_COMBINED_JOB_PRE_MIGRATION_DOC["spec"]["template"]["spec"][
+        "template"
+    ]["spec"]["containers"][0]["env"]
+]
+SYNTHETIC_COMBINED_JOB_PRE_MIGRATION_JSON = json.dumps(
+    _SYNTHETIC_COMBINED_JOB_PRE_MIGRATION_DOC
+)
+
 _PUBLIC_SURFACE_LEGACY_SERVICE_JSON = json.dumps(
     {
         "status": {
@@ -1700,6 +1717,12 @@ SCRIPT_FIXTURES: dict[str, ScriptFixture] = {
                 r"secrets list --format=value\(name\)",
                 "\n".join(DEPLOY_ADDRESS_SECRETS.values()),
             ),
+            (
+                r"secrets versions describe latest --secret=(?:"
+                + "|".join(DEPLOY_ADDRESS_SECRETS.values())
+                + r") --format=value\(state\)",
+                "ENABLED",
+            ),
             # Readers go through the private ClickHouse load balancer, then each
             # replica in reverse name order; a failed or empty lookup fails the
             # rollout.
@@ -2054,6 +2077,28 @@ SCRIPT_FIXTURES: dict[str, ScriptFixture] = {
                 '{"dnsName":"run.app.","visibility":"private",'
                 '"privateVisibilityConfig":{"networks":['
                 '{"networkUrl":"projects/quill-cloud-proxy/global/networks/default"}]}}',
+            ),
+        ),
+    ),
+    "scripts/deploy/rollout_preflight.sh": ScriptFixture(
+        env={
+            "HARNESS_PUBLIC_SURFACE_SMOKE": "1",
+        },
+        responses=(
+            (r"projects describe.*projectNumber", "44325983244"),
+            (
+                r"secrets list --format=value\(name\)",
+                "\n".join(DEPLOY_ADDRESS_SECRETS.values()),
+            ),
+            (
+                r"secrets versions describe latest --secret=(?:"
+                + "|".join(DEPLOY_ADDRESS_SECRETS.values())
+                + r") --format=value\(state\)",
+                "ENABLED",
+            ),
+            (
+                r"run revisions describe trusted-router-active .*--format=json",
+                _ROLLOUT_ACTIVE_REVISION_JSON,
             ),
         ),
     ),

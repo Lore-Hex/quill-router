@@ -3889,12 +3889,21 @@ def test_b4b_off_scripts_leave_gcloud_http_logging_untouched(
         assert "HTTP-LOGGING-ON" not in jobs_run.stdout + jobs_run.stderr
 
 
-    # rollout.sh with Pool off leaves CLOUDSDK_CORE_LOG_HTTP untouched and
-    # produces the same normalized cloud calls regardless of the caller's value.
-    base_env = {"TR_DEPLOY_TARGET_REGIONS": "us-central1,us-east4"}
+def test_rollout_turns_gcloud_http_logging_off_even_when_pool_is_off(
+    rollout_http_logging_harness: DeployScriptHarness,
+    tmp_path: Path,
+) -> None:
+    # rollout.sh reads and updates Cloud Run services and revisions that may
+    # still hold plain deploy addresses, so CLOUDSDK_CORE_LOG_HTTP is forced to
+    # false for every call after _lib.sh's initial projects describe, even when
+    # the caller set a truthy value and Pool is off.
+    base_env = {
+        "TR_DEPLOY_TARGET_REGIONS": "us-central1,us-east4",
+        "POOL_FAKE_SERVICE_POOL_ENV": "TR_OPERATOR_IDENTITIES=legacy-ops@example.com",
+    }
     baseline_calls: list[list[str]] | None = None
-    for caller in (None, "caller-preserved"):
-        expected = "UNSET" if caller is None else caller
+    for caller in (None, "true", "1", "caller-preserved"):
+        expected_initial = "UNSET" if caller is None else caller
         for mode_label, extra_mode in (("unset", {}), ("zero", {"TR_POOL_DEPLOY": "0"})):
             env_log = tmp_path / f"rollout-http-{caller}-{mode_label}.log"
             extra = {**base_env, **extra_mode, "POOL_FAKE_ENV_LOG": str(env_log)}
@@ -3903,8 +3912,18 @@ def test_b4b_off_scripts_leave_gcloud_http_logging_untouched(
             run = rollout_http_logging_harness.run(ROLLOUT_SCRIPT, extra_env=extra)
             assert run.returncode == 0, summarise(run)
             entries = _read_env_log(env_log)
-            assert entries, summarise(run)
-            assert all(value == expected for value, _ in entries), entries
+            assert len(entries) >= 2, entries
+            assert entries[0][1][:3] == ["gcloud", "projects", "describe"], entries[0]
+            assert entries[0][0] == expected_initial, entries[0]
+            assert all(value == "false" for value, _ in entries[1:]), entries[1:]
+            assert any(cmd[1:3] == ["run", "deploy"] for _, cmd in entries[1:]), entries
+            marker_lines = [line for line in run.stderr.splitlines() if "HTTP-LOGGING-ON" in line]
+            assert not any(
+                token in line
+                for line in marker_lines
+                for token in ("run deploy", "secrets", "services describe", "revisions describe")
+            ), marker_lines
+            assert "legacy-ops@example.com" not in run.stdout + run.stderr
             calls = _normalize_rollout_calls(run.calls)
             if baseline_calls is None:
                 baseline_calls = calls

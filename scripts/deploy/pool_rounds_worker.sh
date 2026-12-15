@@ -108,9 +108,15 @@ if ! deploy_output="$(
 fi
 
 service_json=""
-if ! service_json="$(gc run services describe "$POOL_ROUNDS_SERVICE_NAME" \
+service_describe_status=0
+service_json="$(gc run services describe "$POOL_ROUNDS_SERVICE_NAME" \
     --region "$TR_POOL_REGION" \
-    --format=json 2>/dev/null)" || [ -z "$service_json" ]; then
+    --format=json 2>/dev/null)" || service_describe_status=$?
+if [ "$service_describe_status" -ne 0 ]; then
+  echo "ERROR: Cloud Run service ${POOL_ROUNDS_SERVICE_NAME} in ${TR_POOL_REGION} failed read-back check: the service document could not be read (exit ${service_describe_status})." >&2
+  exit 1
+fi
+if [ -z "$service_json" ]; then
   echo "ERROR: Cloud Run service ${POOL_ROUNDS_SERVICE_NAME} in ${TR_POOL_REGION} failed read-back check: the service document could not be read." >&2
   exit 1
 fi

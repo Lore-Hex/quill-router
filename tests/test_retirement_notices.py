@@ -425,5 +425,10 @@ def test_default_is_off_and_production_rollout_previews():
         'trustedrouter-retirement-notices-preview-email:latest"'
     ) in mandatory_secrets
     assert "TR_RETIREMENT_NOTICES_PREVIEW_EMAIL=${" not in rollout
+    runbook = (Path(__file__).resolve().parents[1] / "docs/runbook.md").read_text(encoding="utf-8")
+    section = runbook.split('<a id="retirement-notices"></a>', 1)[1].split("\n## ", 1)[0]
+    normalized = " ".join(section.split())
+    assert "defaults to `off`, including in `scripts/deploy/rollout.sh`" not in normalized
+    assert "`scripts/deploy/rollout.sh` sets it to `preview`" in normalized
     with pytest.raises(ValueError, match="retirement_notices_mode"):
         Settings(_env_file=None, retirement_notices_mode="invalid")

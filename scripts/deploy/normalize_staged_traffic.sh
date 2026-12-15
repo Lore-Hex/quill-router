@@ -19,11 +19,16 @@ if deploy_region_is_held "$REGION"; then
   exit 0
 fi
 
+read_status=0
 service_json="$(
   gc run services describe "$SERVICE" \
     --region="$REGION" \
-    --format=json
-)"
+    --format=json 2>/dev/null
+)" || read_status=$?
+if [ "$read_status" -ne 0 ]; then
+  echo "ERROR: cannot read service ${SERVICE} in ${REGION} (exit ${read_status})" >&2
+  exit 1
+fi
 active_revision="$(
   python3 "${SCRIPT_DIR}/resolve_active_revision.py" <<<"$service_json"
 )"

@@ -139,6 +139,11 @@ gc_router_revision() {
 }
 
 PROJECT_NUMBER="$(gc projects describe "$PROJECT_ID" --format='value(projectNumber)')"
+# Keep gcloud HTTP tracing off so Cloud Run service, revision, and job
+# documents (including legacy plain-env values) are never printed to stderr.
+# Placed after PROJECT_NUMBER because that lookup does not read Cloud Run and
+# the Pool-armed rollout test checks the caller's setting on it.
+export CLOUDSDK_CORE_LOG_HTTP=false
 RUN_SERVICE_ACCOUNT="${RUN_SERVICE_ACCOUNT:-${PROJECT_NUMBER}-compute@developer.gserviceaccount.com}"
 # The regional control-plane services run under a dedicated identity. Keep it
 # separate from RUN_SERVICE_ACCOUNT, which still owns legacy jobs and

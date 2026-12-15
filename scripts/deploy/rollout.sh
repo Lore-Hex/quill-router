@@ -45,6 +45,9 @@ source "${SCRIPT_DIR}/fastpath_lists.sh"
 # Pool (token auction) opt-in mode, Cloud SQL lookup, and workspace allow-list.
 # shellcheck source=scripts/deploy/pool_settings.sh
 source "${SCRIPT_DIR}/pool_settings.sh"
+# Read-only pre-lock check shared with deploy-production.yml (admit-cloud).
+# shellcheck source=scripts/deploy/rollout_preflight.sh
+source "${SCRIPT_DIR}/rollout_preflight.sh"
 
 # Every deploy leaves the service at this ingress in each region it touches:
 # the deploy call below carries it. Ingress is a setting of the service, not
@@ -90,15 +93,11 @@ if ! OPTIONAL_SECRET_NAMES="$(gc secrets list --format='value(name)')"; then
   exit 1
 fi
 
-for required_address_secret in \
-  trustedrouter-operator-identities \
-  trustedrouter-retirement-notices-preview-email \
-  trustedrouter-partner-inquiry-email; do
-  if ! grep -Fxq -- "$required_address_secret" <<<"$OPTIONAL_SECRET_NAMES"; then
-    echo "refusing rollout: missing required secret ${required_address_secret}" >&2
-    exit 1
-  fi
-done
+# Reuse OPTIONAL_SECRET_NAMES so the inventory is listed once while verifying
+# each required deploy-address secret has an ENABLED latest version and the
+# primary revision read will succeed before acquiring the deploy mutex. The
+# authoritative primary read under the lock below remains unchanged.
+run_rollout_preflight "$OPTIONAL_SECRET_NAMES" 1 || exit 1
 
 WARM_PROBE_TAG="staged-probe"
 WARM_PROBE_REGIONS=()

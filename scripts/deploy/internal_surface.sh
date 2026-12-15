@@ -586,7 +586,12 @@ if [ "$STAGE" = routed ]; then
     fi
     active_revision="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["metadata"]["name"])' <<<"$active_json")"
     active_mode="$(revision_env "$active_json" TR_RATE_LIMIT_CLIENT_IP_MODE __missing__)"
-    service_json="$(gc run services describe "$INTERNAL_SERVICE" --region "$target" --format=json)" || exit 1
+    describe_status=0
+    service_json="$(gc run services describe "$INTERNAL_SERVICE" --region "$target" --format=json 2>/dev/null)" || describe_status=$?
+    if [ "$describe_status" -ne 0 ]; then
+      echo "ERROR: cannot read service ${INTERNAL_SERVICE} in ${target} (exit ${describe_status})" >&2
+      exit 1
+    fi
     state="$(python3 -c '
 import json
 import sys
@@ -621,8 +626,12 @@ verify_internal_restore() {
   active_revision="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["metadata"]["name"])' \
     <<<"$active_json")" || return 1
   [ "$active_revision" = "$old_revision" ] || return 1
-  service_json="$(gc run services describe "$INTERNAL_SERVICE" --region "$region" --format=json)" || \
+  local describe_status=0
+  service_json="$(gc run services describe "$INTERNAL_SERVICE" --region "$region" --format=json 2>/dev/null)" || describe_status=$?
+  if [ "$describe_status" -ne 0 ]; then
+    echo "ERROR: cannot read service ${INTERNAL_SERVICE} in ${region} (exit ${describe_status})" >&2
     return 1
+  fi
   python3 -c '
 import json
 import sys

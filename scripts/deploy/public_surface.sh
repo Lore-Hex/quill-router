@@ -772,9 +772,11 @@ print(name)
         ;;
     esac
     ORIGINAL_RATE_LIMIT_MODES+=("$active_rate_limit_mode")
-    if ! service_json="$(gc run services describe "$PUBLIC_SERVICE" \
-        --region "$target" --format=json)"; then
-      echo "ERROR: cannot capture public ingress in ${target}" >&2
+    local describe_status=0
+    service_json="$(gc run services describe "$PUBLIC_SERVICE" \
+        --region "$target" --format=json 2>/dev/null)" || describe_status=$?
+    if [ "$describe_status" -ne 0 ]; then
+      echo "ERROR: cannot capture public ingress in ${target} (exit ${describe_status})" >&2
       exit 1
     fi
     if ! service_recovery_state="$(python3 -c '
@@ -909,8 +911,12 @@ fail_routed_region() {
     active_revision="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["metadata"]["name"])' \
       <<<"$active_json")" || restore_failed=1
     [ "$active_revision" = "$old_revision" ] || restore_failed=1
-    service_json="$(gc run services describe "$PUBLIC_SERVICE" --region "$region" --format=json)" || \
+    local describe_status=0
+    service_json="$(gc run services describe "$PUBLIC_SERVICE" --region "$region" --format=json 2>/dev/null)" || describe_status=$?
+    if [ "$describe_status" -ne 0 ]; then
+      echo "ERROR: cannot read service ${PUBLIC_SERVICE} in ${region} (exit ${describe_status})" >&2
       restore_failed=1
+    fi
     if ! python3 -c '
 import json
 import sys

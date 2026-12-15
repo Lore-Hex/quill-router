@@ -29,6 +29,7 @@
 # So this reads. Convergence is a per-resource decision made by a person, with
 # the reason written down.
 set -uo pipefail
+export CLOUDSDK_CORE_LOG_HTTP=false
 
 PROJECT="${PROJECT:-quill-cloud-proxy}"
 ORG_ID="${ORG_ID:-256036015125}"
@@ -63,7 +64,11 @@ read_project_json(){ # output-variable human-label gcloud-args...
   rm -f "$stderr_file"
   READ_PROJECT_STDERR="$detail"
   if [ "$status" -ne 0 ]; then
-    drift "could not read $label (gcloud exit $status): ${detail:-no diagnostic}"
+    if [ "${1:-}" = "run" ]; then
+      drift "could not read $label (gcloud exit $status)"
+    else
+      drift "could not read $label (gcloud exit $status): ${detail:-no diagnostic}"
+    fi
     printf -v "$output_variable" '%s' '[]'
     return 1
   fi
