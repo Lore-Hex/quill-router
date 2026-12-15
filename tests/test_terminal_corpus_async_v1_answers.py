@@ -134,7 +134,11 @@ def test_recorded_answers_match_real_handler(
         "reservation.post_booking_credit_shards.updated_at",
         "generation.terminal_at",
         "replaced_generations.terminal_at",
+        "independent_records.generations.terminal_at",
         "replaced_outbox_rows.settle_body",
+        "sibling_outbox_changes.settle_body",
+        "legacy_records.body",
+        "legacy_records.updated_at",
     }
 
     raw_lines = async_v1_answers.ANSWERS_PATH.read_text(encoding="utf-8").splitlines()
@@ -461,6 +465,8 @@ def test_deferred_storage_faults_hit_intended_reasons(
         "finish_credit_independent_checkout_topup_during_lookup": None,
         "finish_credit_independent_operator_grant_during_lookup": None,
         "finish_credit_independent_other_auth_refund_during_lookup": None,
+        "finish_credit_independent_other_auth_paid_settle_during_lookup": None,
+        "finish_credit_independent_other_auth_paid_settle_after_async_enqueue": None,
         "finish_credit_under_hold_payment_claim_recovery_keeps_doc_pause": None,
         "finish_credit_under_hold_payment_claim_recovery_prior_clock_ahead": None,
         "finish_sync_decide_zero_credit_hold_positive_charge": None,
@@ -3091,19 +3097,21 @@ def test_handler_enqueue_owned_and_rejects_credit_timestamp_write(monkeypatch: p
     )
 
     def _collect_enqueue_owners(fault_id: str) -> list[str | None]:
+        from contextlib import ExitStack
+
         owners: list[str | None] = []
         orig_observe = async_v1_answers.make_fake_store
 
-        def _tracking_store(*args: Any, **kwargs: Any) -> Any:
-            store, db = orig_observe(*args, **kwargs)
-            db._commit_observers.append(
-                lambda ev: owners.append(ev.owner)
-                if any(op[0] == "insert_settle_outbox" for op in ev.writes)
-                else None
-            )
-            return store, db
+        with ExitStack() as stack, monkeypatch.context() as mp:
+            def _tracking_store(*args: Any, **kwargs: Any) -> Any:
+                store, db = orig_observe(*args, **kwargs)
+                stack.enter_context(db.observe_commits(
+                    lambda ev: owners.append(ev.owner)
+                    if any(op[0] == "insert_settle_outbox" for op in ev.writes)
+                    else None
+                ))
+                return store, db
 
-        with monkeypatch.context() as mp:
             mp.setattr(async_v1_answers, "make_fake_store", _tracking_store)
             mp.setattr(_async_v1_test_helpers, "make_fake_store", _tracking_store)
             async_v1_answers.record_storage_fault(fault_id)
@@ -3709,6 +3717,76 @@ def test_overwritten_committed_rows_are_captured_or_verified(monkeypatch: pytest
         assert "payload_raw_sha256" in mut["replaced_generations"][0]
         assert async_v1_answers._serialize_record(mut) != async_v1_answers._serialize_record(base)
 
+    # Round 26 step 4: omitting the initial generation write at typed finalization while delivery repair
+    # fills it in changes J:474, J:526, and J:527 (and marks J:528 too); same for leased and reaper finalizers.
+    orig_tfa = storage_gcp_authorize.typed_finalize_atomic
+
+    def _no_persist_tfa(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return orig_tfa(*args, **{**kwargs, "persist_generation_record": False})
+
+    for fid in (
+        "finish_post_booking_activity_repair_succeeds",
+        "lookup_interleave_sync_after_3_matching_worker_settled",
+        "lookup_interleave_sync_pending_to_done_after_pre_apply_readback",
+    ):
+        base = async_v1_answers.record_storage_fault(fid)
+        assert "generation_persisted_at_finalization" not in base, fid
+        with monkeypatch.context() as mp:
+            mp.setattr(storage_gcp_authorize, "typed_finalize_atomic", _no_persist_tfa)
+            mut_absent = async_v1_answers.record_storage_fault(fid)
+        assert mut_absent["generation"]["total_cost_microdollars"] == 75
+        assert mut_absent["generation_persisted_at_finalization"] is False
+        assert "replaced_generations" not in mut_absent
+        assert async_v1_answers._serialize_record(mut_absent) != async_v1_answers._serialize_record(base)
+
+    # Leased and reaper finalizers omitting generation insert are also caught, and a store configured
+    # with generation records disabled throughout (no repair write either) is not flagged.
+    from tests.fakes.spanner import FakeSpannerDatabase
+
+    orig_try_l = FakeSpannerDatabase._try_commit
+
+    def _strip_gen_write(self: Any, txn: Any) -> bool:
+        if txn.owner in ("leased_finalize", "reap_finalize"):
+            txn.pending_writes = [op for op in txn.pending_writes if op[0] != "insert_generation"]
+        return orig_try_l(self, txn)
+
+    for lf_id in ("finish_leased_paid_settle_finalizes", "finish_ordinary_reaper_snapshot_during_lookup"):
+        lf_base = async_v1_answers.record_storage_fault(lf_id)
+        assert "generation_persisted_at_finalization" not in lf_base
+        with monkeypatch.context() as mp:
+            mp.setattr(FakeSpannerDatabase, "_try_commit", _strip_gen_write)
+            lf_mut = async_v1_answers.record_storage_fault(lf_id)
+        assert lf_mut["generation_persisted_at_finalization"] is False
+        assert async_v1_answers._serialize_record(lf_mut) != async_v1_answers._serialize_record(lf_base)
+
+    # Even if store._generation_records_enabled is False (so persist_generation_record is False) while
+    # generation_store._generation_records_enabled stays True, a later repair filling it in is flagged.
+    rep_case = async_v1.build_case(raw_usage={"input_tokens": 100, "output_tokens": 50}, observed={}, fixture="outbox", tag="ctrl:rep_only")
+    rep_rt, rep_stg = rep_case.handler_runtime(), rep_case.handler_settings()
+    rep_store, rep_db, _ = seed_open_reservation_for_case(rep_case, runtime=rep_rt, settings=rep_stg)
+    with async_v1_answers._swap_store(rep_store):
+        r_acc, e_acc = async_v1_answers._setup_invoke(rep_case.wire_bytes(), runtime=rep_rt, settings=rep_stg, now=async_v1.NOW)
+    assert e_acc is None and r_acc is not None and r_acc.status_code == 202
+    rep_store._operational_analytics_outbox = None
+    rep_store._generation_records_enabled = False
+    rep_only = async_v1_answers._record_handle_call(
+        case_id="ctrl_rep_only", group="fault", raw=rep_case.wire_bytes(), kind="settle",
+        runtime=rep_rt, settings=rep_stg, synchronous=True, now=async_v1.NOW, store=rep_store, db=rep_db,
+    )
+    assert rep_only["generation"]["total_cost_microdollars"] == 75
+    assert rep_only["generation_persisted_at_finalization"] is False
+
+    off_case = async_v1.build_case(raw_usage={"input_tokens": 100, "output_tokens": 50}, observed={}, mode="sync", tag="ctrl:gen_off")
+    off_rt, off_stg = off_case.handler_runtime(), off_case.handler_settings()
+    off_store, off_db, _ = seed_open_reservation_for_case(off_case, runtime=off_rt, settings=off_stg)
+    off_store._generation_records_enabled = False
+    off_store.generation_store._generation_records_enabled = False
+    off_rec = async_v1_answers._record_handle_call(
+        case_id="ctrl_gen_off", group="fault", raw=off_case.wire_bytes(), kind="settle",
+        runtime=off_rt, settings=off_stg, synchronous=True, now=async_v1.NOW, store=off_store, db=off_db,
+    )
+    assert "generation" not in off_rec and "generation_persisted_at_finalization" not in off_rec
+
     # Whitespace-only difference in inserted generation payload is also captured; bad typed column fails.
     def _insert_trailing_space(pt: Any, gen: Any, *, terminal_at: Any) -> Any:
         sql, params, ptypes = orig_gen_insert(pt, gen, terminal_at=terminal_at)
@@ -3744,7 +3822,7 @@ def test_overwritten_committed_rows_are_captured_or_verified(monkeypatch: pytest
         )
     park_row = {**ob_base, "last_error": "transient", "next_attempt_at": "2026-10-06T00:01:01Z", "updated_at": "2026-10-06T00:00:01Z"}
     done_row = {**ob_base, "status": "done", "attempts": 1, "settle_body": None, "last_error": None, "next_attempt_at": None, "updated_at": "2026-10-06T00:00:02Z", "terminal_at": "2026-10-06T00:00:02Z"}
-    enq_r, rep_r = async_v1_answers._verify_outbox_transitions(
+    enq_r, rep_r, sib_r = async_v1_answers._verify_outbox_transitions(
         [
             async_v1_answers._ObservedCommit(seq=1, owner="outbox_park", outbox_pre={("a1", "settle"): dict(ob_base)}, outbox_post={("a1", "settle"): dict(park_row)}),
             async_v1_answers._ObservedCommit(seq=2, owner="outbox_mark", outbox_pre={("a1", "settle"): dict(park_row)}, outbox_post={("a1", "settle"): dict(done_row)}),
@@ -3753,7 +3831,7 @@ def test_overwritten_committed_rows_are_captured_or_verified(monkeypatch: pytest
         extracted_outbox=async_v1_answers._extract_outbox_row(done_row),
         case_id="ctrl_ob_park_rep",
     )
-    assert enq_r is None and len(rep_r) == 1 and rep_r[0]["last_error"] == "transient"
+    assert enq_r is None and len(rep_r) == 1 and rep_r[0]["last_error"] == "transient" and sib_r == []
 
     # Non-finalizer modifying authorization or reservation columns other than terminal_at fails.
     auth_payload = {
@@ -4143,6 +4221,168 @@ def test_reentrant_queued_delivery_preserves_commit_metadata_and_rejects_reused_
         )
 
 
+def test_independent_transaction_does_not_leak_to_nested_observer_commits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 26 step 3: _independent_transaction binds only to the declared transaction, not observer-started ones."""
+    import contextvars
+    from contextlib import contextmanager
+
+    from trusted_router import storage_gcp_async_settle
+    from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
+
+    case = async_v1.build_case(
+        raw_usage={"input_tokens": 100, "output_tokens": 50},
+        observed={},
+        fixture="outbox",
+        mode="sync",
+        tag="ctrl:ind_reentrant",
+    )
+    raw = case.wire_bytes()
+    y2k = dt.datetime(2000, 1, 1, tzinfo=dt.UTC)
+    orig_gen_insert = storage_gcp_authorize.generation_insert_statement
+
+    def _run_reentrant(*, isolated_context: bool, y2k_gen: bool) -> tuple[dict[str, Any], list[Any]]:
+        rt, stg = case.handler_runtime(), case.handler_settings()
+        store, db, claims = seed_open_reservation_for_case(case, runtime=rt, settings=stg)
+        parsed = handler.parse(raw)
+        competing_row = handler.intent(parsed, claims, 75)
+        fired = [False]
+        observed: list[Any] = []
+        orig_observe = async_v1_answers._observe_money_bookings
+
+        @contextmanager
+        def _tap(**kwargs: Any) -> Any:
+            with orig_observe(**kwargs) as bookings:
+                yield bookings
+            if kwargs.get("commits") is not None:
+                observed.extend(kwargs["commits"])
+
+        def _pre_observer(event: Any) -> None:
+            if (
+                not fired[0]
+                and event.owner is None
+                and (async_v1.AUTH_ID, "settle") in event.post_state["settle_outbox"]
+                and (async_v1.AUTH_ID, "settle") not in event.pre_state["settle_outbox"]
+            ):
+                fired[0] = True
+                assert async_v1_answers._is_independent_transaction() is False
+
+                def _complete() -> None:
+                    outbox = SpannerSettleOutbox(db, store._param_types)
+                    if y2k_gen:
+                        def _bad_gen(pt: Any, gen: Any, *, terminal_at: Any) -> Any:
+                            _ = terminal_at
+                            return orig_gen_insert(pt, gen, terminal_at=y2k)
+
+                        with async_v1_answers._patch_attr(storage_gcp_authorize, "generation_insert_statement", _bad_gen):
+                            async_v1_answers._drain_complete_outbox_row(outbox, competing_row)
+                    else:
+                        async_v1_answers._drain_complete_outbox_row(outbox, competing_row)
+
+                if isolated_context:
+                    contextvars.Context().run(_complete)
+                else:
+                    _complete()
+
+        with (
+            monkeypatch.context() as mp,
+            db.observe_commits(_pre_observer),
+            async_v1_answers._interleave_outbox_lookup(insert_row=competing_row, after_miss=1),
+        ):
+            mp.setattr(async_v1_answers, "_observe_money_bookings", _tap)
+            rec = async_v1_answers._record_handle_call(
+                case_id="ctrl_ind_reentrant", group="fault", raw=raw, kind="settle",
+                runtime=rt, settings=stg, synchronous=True, now=async_v1.NOW, store=store, db=db,
+            )
+        assert fired[0] is True
+        return rec, observed
+
+    for isolated in (False, True):
+        rec, commits = _run_reentrant(isolated_context=isolated, y2k_gen=False)
+        assert rec["status"] == 200 and rec["charge"] == 75 and rec["booked_by"] == "worker"
+        by_owner = [(c.owner, c.independent) for c in commits]
+        assert by_owner[0] == (None, True), by_owner
+        assert ("outbox_claim", False) in by_owner, by_owner
+        assert ("typed_finalize", False) in by_owner, by_owner
+        assert ("post_commit_analytics", False) in by_owner, by_owner
+        assert ("outbox_mark", False) in by_owner, by_owner
+        assert all(ind is False for owner, ind in by_owner[1:]), by_owner
+        with pytest.raises(AssertionError, match="terminal_at"):
+            _run_reentrant(isolated_context=isolated, y2k_gen=True)
+
+    # Sequential second commit, nested fn commit, and batch-observer commit do not inherit independent;
+    # nested enqueue from an enqueue observer does not inherit handler enqueue scope.
+    rt, stg = case.handler_runtime(), case.handler_settings()
+    store2, db2, _ = seed_open_reservation_for_case(case, runtime=rt, settings=stg)
+    commits2: list[Any] = []
+    batch_nested_fired = [False]
+
+    def _batch_obs(event: Any) -> None:
+        if not batch_nested_fired[0] and ("note", "b1") in event.post_state["rows"]:
+            batch_nested_fired[0] = True
+            db2.run_in_transaction(lambda tx: tx.pending_writes.append(("insert_entity_dml", "note", "b2", "{}", None)))
+
+    with (
+        db2.observe_commits(_batch_obs),
+        async_v1_answers._observe_money_bookings(target_store=store2, target_db=db2, commits=commits2),
+    ):
+        with async_v1_answers._independent_transaction():
+            def _outer_tx(tx: Any) -> None:
+                tx.pending_writes.append(("insert_entity_dml", "note", "t1", "{}", None))
+                db2.run_in_transaction(lambda inner: inner.pending_writes.append(("insert_entity_dml", "note", "t_inner", "{}", None)))
+
+            db2.run_in_transaction(_outer_tx)
+            db2.run_in_transaction(lambda tx: tx.pending_writes.append(("insert_entity_dml", "note", "t2", "{}", None)))
+        with async_v1_answers._independent_transaction():
+            with db2.batch() as batch:
+                batch.insert_or_update(table="tr_entities", columns=("kind", "id", "body"), values=[("note", "b1", "{}")])
+    note_flags = {
+        eid: c.independent
+        for c in commits2
+        for ek, eid in c.entity_keys
+        if ek == "note"
+    }
+    assert note_flags == {"t1": True, "t_inner": False, "t2": False, "b1": True, "b2": False}, note_flags
+
+    # Handler enqueue scope does not leak into a nested competing enqueue started by a commit observer.
+    async_case = async_v1.build_case(
+        raw_usage={"input_tokens": 100, "output_tokens": 50},
+        observed={},
+        fixture="outbox",
+        mode="async",
+        tag="ctrl:enq_reentrant",
+    )
+    rt3, stg3 = async_case.handler_runtime(), async_case.handler_settings()
+    store3, db3, claims3 = seed_open_reservation_for_case(async_case, runtime=rt3, settings=stg3)
+    refund_case = async_v1.build_case(
+        raw_usage={"input_tokens": 0, "output_tokens": 0},
+        observed={},
+        kind="refund",
+        fixture="outbox",
+        mode="async",
+        tag="ctrl:enq_reentrant_ref",
+    )
+    ref_parsed = handler.parse(refund_case.wire_bytes())
+    ref_row = handler.intent(ref_parsed, claims3, 0)
+    enq_fired = [False]
+
+    def _enq_obs(event: Any) -> None:
+        if not enq_fired[0] and event.owner == "tr_async_settle_enqueue":
+            enq_fired[0] = True
+            assert async_v1_answers._is_enqueue_scope_active() is False
+            storage_gcp_async_settle.enqueue(
+                SpannerSettleOutbox(db3, store3._param_types), ref_row, handler.time.monotonic() + 2.0,
+            )
+
+    with db3.observe_commits(_enq_obs):
+        with pytest.raises(AssertionError, match="unrecognized transaction wrote target managed rows"):
+            async_v1_answers._record_handle_call(
+                case_id="ctrl_enq_reentrant", group="fault", raw=async_case.wire_bytes(), kind="settle",
+                runtime=rt3, settings=stg3, synchronous=False, now=async_v1.NOW, store=store3, db=db3,
+            )
+
+
 def test_recorded_lease_winner_and_speculative_witnesses(monkeypatch: pytest.MonkeyPatch) -> None:
     """Findings 6 and 7: recorded-lease winner and speculative/guard witnesses react to exact substitutions."""
     import inspect
@@ -4298,3 +4538,398 @@ def test_recorded_lease_winner_and_speculative_witnesses(monkeypatch: pytest.Mon
             pass
         else:
             assert k_mut["status"] == 200
+
+
+def test_legacy_fallback_sibling_intents_and_uncaptured_tables(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Round 26 step 1: legacy fallback records, sibling intent changes, and uncaptured tables are guarded."""
+    import inspect
+
+    from tests.fakes.spanner import FakeSpannerDatabase
+    from trusted_router import storage_gcp_counter_dml
+    from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
+
+    fid = "finish_sync_settle_legacy_entity_authorization_typed_zero_fallback"
+    base = async_v1_answers.record_storage_fault(fid)
+    gen_id = async_v1.generation_id_for_authorization(async_v1.AUTH_ID)
+    assert base["status"] == 200 and base["handoff"] == "sync" and "authorization" not in base
+    lr = base["legacy_records"]
+    assert set(lr) == {"authorization", "generation", "generation_by_workspace"}
+    assert lr["authorization"]["id"] == async_v1.AUTH_ID
+    assert lr["authorization"]["body"]["settled"] is True and lr["authorization"]["body"].get("gateway_request_id") is None
+    assert lr["authorization"]["updated_at_set"] is True
+    assert lr["generation"]["id"] == gen_id and lr["generation"]["body"]["total_cost_microdollars"] == 75
+    assert len(lr["generation_by_workspace"]) == 1
+    assert lr["generation_by_workspace"][0]["body"] == {"generation_id": gen_id}
+    assert lr["generation_by_workspace"][0]["id"].endswith(f"#{gen_id}")
+
+    # 1a. Legacy authorization gateway_request_id mutated from None -> "rlog_mut" is rejected.
+    orig_update_ent = storage_gcp_counter_dml.update_entity_body_dml
+
+    def _mut_leg_auth_grid(tx: Any, pt: Any, kind: str, eid: str, body_json: str, now: Any) -> int:
+        if kind == "gateway_authorization":
+            doc = json.loads(body_json)
+            doc["gateway_request_id"] = "rlog_mut"
+            body_json = json.dumps(doc, separators=(",", ":"), sort_keys=True)
+        return orig_update_ent(tx, pt, kind, eid, body_json, now)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(storage_gcp_counter_dml, "update_entity_body_dml", _mut_leg_auth_grid)
+        with pytest.raises(AssertionError, match="gateway_request_id payload changed"):
+            async_v1_answers.record_storage_fault(fid)
+
+    # 1b. Legacy authorization payload change (e.g. finalized_cost_microdollars) changes the record.
+    def _mut_leg_auth_cost(tx: Any, pt: Any, kind: str, eid: str, body_json: str, now: Any) -> int:
+        if kind == "gateway_authorization":
+            doc = json.loads(body_json)
+            doc["finalized_cost_microdollars"] = 1
+            body_json = json.dumps(doc, separators=(",", ":"), sort_keys=True)
+        return orig_update_ent(tx, pt, kind, eid, body_json, now)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(storage_gcp_counter_dml, "update_entity_body_dml", _mut_leg_auth_cost)
+        mut_ac = async_v1_answers.record_storage_fault(fid)
+    assert mut_ac["legacy_records"]["authorization"]["body"]["finalized_cost_microdollars"] == 1
+    assert mut_ac["legacy_records"]["authorization"]["body_raw_sha256"] != lr["authorization"]["body_raw_sha256"]
+    assert async_v1_answers._serialize_record(mut_ac) != async_v1_answers._serialize_record(base)
+
+    # 1c. Legacy generation cost changed 75 -> 1 changes legacy_records while typed generation stays 75.
+    orig_insert_ent = storage_gcp_counter_dml.insert_entity_dml_at
+
+    def _mut_leg_gen_cost(tx: Any, pt: Any, kind: str, eid: str, body_json: str, now: Any) -> None:
+        if kind == "generation":
+            doc = json.loads(body_json)
+            doc["total_cost_microdollars"] = 1
+            body_json = json.dumps(doc, separators=(",", ":"), sort_keys=True)
+        orig_insert_ent(tx, pt, kind, eid, body_json, now)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(storage_gcp_counter_dml, "insert_entity_dml_at", _mut_leg_gen_cost)
+        mut_gc = async_v1_answers.record_storage_fault(fid)
+    assert mut_gc["generation"]["total_cost_microdollars"] == 75
+    assert mut_gc["legacy_records"]["generation"]["body"]["total_cost_microdollars"] == 1
+    assert async_v1_answers._serialize_record(mut_gc) != async_v1_answers._serialize_record(base)
+
+    # 1d. Removing legacy generation and workspace-index inserts changes the record.
+    def _skip_leg_inserts(tx: Any, pt: Any, kind: str, eid: str, body_json: str, now: Any) -> None:
+        if kind in ("generation", "generation_by_workspace"):
+            return
+        orig_insert_ent(tx, pt, kind, eid, body_json, now)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(storage_gcp_counter_dml, "insert_entity_dml_at", _skip_leg_inserts)
+        mut_drop = async_v1_answers.record_storage_fault(fid)
+    assert set(mut_drop["legacy_records"]) == {"authorization"}
+    assert async_v1_answers._serialize_record(mut_drop) != async_v1_answers._serialize_record(base)
+
+    # 1e. Mutating generation_by_workspace key changes record; wrong generation_id in body is rejected.
+    def _mut_gbw_key(tx: Any, pt: Any, kind: str, eid: str, body_json: str, now: Any) -> None:
+        if kind == "generation_by_workspace":
+            eid = eid.replace("2026-10-06", "2026-10-05", 1)
+        orig_insert_ent(tx, pt, kind, eid, body_json, now)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(storage_gcp_counter_dml, "insert_entity_dml_at", _mut_gbw_key)
+        mut_gbw = async_v1_answers.record_storage_fault(fid)
+    assert mut_gbw["legacy_records"]["generation_by_workspace"][0]["id"] != lr["generation_by_workspace"][0]["id"]
+
+    def _mut_gbw_body(tx: Any, pt: Any, kind: str, eid: str, body_json: str, now: Any) -> None:
+        if kind == "generation_by_workspace":
+            body_json = json.dumps({"generation_id": "gen-wrong"})
+        orig_insert_ent(tx, pt, kind, eid, body_json, now)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(storage_gcp_counter_dml, "insert_entity_dml_at", _mut_gbw_body)
+        with pytest.raises(AssertionError, match="generation_id"):
+            async_v1_answers.record_storage_fault(fid)
+
+    # 2. Parking the opposite sibling intent after _resolve_row changes both J:490 and J:491.
+    orig_finish = handler.finish
+    finish_src = inspect.getsource(orig_finish)
+    anchor = "    _resolve_row(outbox, row, outcome, error_note=None)\n"
+    assert finish_src.count(anchor) == 1
+    planted = anchor + (
+        '    if existing is None and row.intent_kind == "settle" and outcome == "settled_now":\n'
+        '        outbox.park(row.authorization_id, "refund", lease_owner=None, '
+        'retry_after_seconds=3600, note="fast path undecided")\n'
+    )
+    for sib_fid in (
+        "finish_sync_settle_overrun_with_pending_refund_sibling",
+        "finish_sync_settle_overrun_with_pending_refund_sibling_debt_read_unavailable",
+    ):
+        sib_base = async_v1_answers.record_storage_fault(sib_fid)
+        assert "sibling_outbox_changes" not in sib_base
+        try:
+            exec(  # noqa: S102 - in-memory mutation control of local source
+                compile(finish_src.replace(anchor, planted, 1), str(inspect.getsourcefile(orig_finish)), "exec"),
+                handler.__dict__,
+            )
+            sib_mut = async_v1_answers.record_storage_fault(sib_fid)
+        finally:
+            handler.__dict__["finish"] = orig_finish
+        assert len(sib_mut["sibling_outbox_changes"]) == 1
+        chg = sib_mut["sibling_outbox_changes"][0]
+        assert chg["intent_kind"] == "refund" and chg["owner"] == "outbox_park"
+        assert chg["before"]["next_attempt_at"] == "2026-10-06T00:00:01Z" and chg["before"]["last_error"] is None
+        assert chg["after"]["next_attempt_at"] == "2026-10-06T01:00:01Z"
+        assert chg["after"]["last_error"] == "fast path undecided"
+        assert async_v1_answers._serialize_record(sib_mut) != async_v1_answers._serialize_record(sib_base)
+
+    # Silent out-of-commit edit to an untouched sibling intent fails continuity.
+    ob_ref = {"authorization_id": "a1", "intent_kind": "refund", "status": "pending", "attempts": 0, "settle_body": "{}"}
+    with pytest.raises(AssertionError, match="changed without commit"):
+        async_v1_answers._verify_outbox_transitions(
+            [], auth_id="a1", res_id="r1", kind="settle", extracted_outbox=None, case_id="ctrl_sib_silent",
+            pre_outbox_rows={("a1", "refund"): dict(ob_ref)},
+            db=SimpleNamespace(settle_outbox={("a1", "refund"): {**ob_ref, "last_error": "silent"}}),
+        )
+
+    # 3. Class: owned commit writing uncaptured tables or extra tracked-row columns fails loudly.
+    sync_case = async_v1.build_case(raw_usage={"input_tokens": 100, "output_tokens": 50}, observed={}, mode="sync", tag="ctrl:uncaptured")
+    for label, extra_op, match_re in (
+        ("earnings", ("insert_typed_dml", "tr_earnings_balance", ("u1", 0), {"user_id": "u1", "shard": 0, "total_earned": 1, "total_transferred": 0}), "uncaptured table"),
+        ("movement", ("insert_typed_dml", "tr_credit_movement", ("user:u1", "m1"), {"account_id": "user:u1", "movement_id": "m1"}), "uncaptured table"),
+        ("stage_d", ("insert_stage_d_policy_watermark", "us", {"plane": "us", "version": 1}), "uncaptured table"),
+        ("api_key", ("insert_entity_dml", "api_key", "k-extra", "{}", None), "uncaptured table"),
+        ("credit_entity", ("insert_entity_dml", "credit", async_v1.WORKSPACE_ID, "{}", None), "uncaptured table"),
+        ("trust_abuse", ("insert_typed_dml", "tr_trust_event", (async_v1.WORKSPACE_ID, "ev-1"), {"kind": "abuse"}), "non-payment trust event"),
+    ):
+        rt, stg = sync_case.handler_runtime(), sync_case.handler_settings()
+        store, db, _ = seed_open_reservation_for_case(sync_case, runtime=rt, settings=stg)
+        orig_try = FakeSpannerDatabase._try_commit
+        injected = [False]
+
+        def _inject(self: Any, txn: Any, _op: Any = extra_op, _db: Any = db, _inj: list[bool] = injected, _orig: Any = orig_try) -> bool:
+            if self is _db and txn.owner == "typed_finalize" and not _inj[0]:
+                _inj[0] = True
+                txn.pending_writes.append(_op)
+            return _orig(self, txn)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(FakeSpannerDatabase, "_try_commit", _inject)
+            with pytest.raises(AssertionError, match=match_re):
+                async_v1_answers._record_handle_call(
+                    case_id=f"ctrl_uncap_{label}", group="fault", raw=sync_case.wire_bytes(), kind="settle",
+                    runtime=rt, settings=stg, synchronous=True, now=async_v1.NOW, store=store, db=db,
+                )
+
+    # Extra non-tracked column change on tr_credit_balance (trust_tier) fails.
+    rt, stg = sync_case.handler_runtime(), sync_case.handler_settings()
+    store, db, _ = seed_open_reservation_for_case(sync_case, runtime=rt, settings=stg)
+    orig_try = FakeSpannerDatabase._try_commit
+    injected_cr = [False]
+
+    def _inject_cr_col(self: Any, txn: Any) -> bool:
+        if self is db and txn.owner == "typed_finalize" and not injected_cr[0]:
+            for idx, op in enumerate(txn.pending_writes):
+                if op[0] == "update_typed" and op[1] == CREDIT_BALANCE_TABLE:
+                    injected_cr[0] = True
+                    txn.pending_writes[idx] = ("update_typed", op[1], op[2], {**op[3], "trust_tier": 99})
+                    break
+        return orig_try(self, txn)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(FakeSpannerDatabase, "_try_commit", _inject_cr_col)
+        with pytest.raises(AssertionError, match="non-tracked column change"):
+            async_v1_answers._record_handle_call(
+                case_id="ctrl_cr_extra_col", group="fault", raw=sync_case.wire_bytes(), kind="settle",
+                runtime=rt, settings=stg, synchronous=True, now=async_v1.NOW, store=store, db=db,
+            )
+
+
+def test_paid_independent_settlement_and_target_identity_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Round 26 step 2: booking, generation, activity, and benchmark share one target identity scope."""
+    from tests.fakes.spanner import FakeSpannerDatabase
+
+    target_gen = async_v1.generation_id_for_authorization(async_v1.AUTH_ID)
+    target_bench = async_v1_answers._benchmark_id_for_generation(target_gen)
+
+    # 1. Target 200 sync settle while unrelated worker settles another authorization for 10.
+    sync_rec = async_v1_answers.record_storage_fault(
+        "finish_credit_independent_other_auth_paid_settle_during_lookup",
+    )
+    other_sync_gen = async_v1.generation_id_for_authorization("auth-independent-paid-v1")
+    other_sync_bench = async_v1_answers._benchmark_id_for_generation(other_sync_gen)
+    assert sync_rec["status"] == 200 and sync_rec["charge"] == 75 and sync_rec["booked_by"] == "request"
+    assert len(sync_rec["count_calls"]) == 1
+    assert sync_rec["reservation"]["credit_total_usage"] == 85 and sync_rec["reservation"]["credit_reserved"] == 0
+    assert sync_rec["generation"]["id"] == target_gen and sync_rec["generation"]["total_cost_microdollars"] == 75
+    assert [e["event_id"] for e in sync_rec["activity_events"]] == [target_gen]
+    assert [e["event_id"] for e in sync_rec["benchmark_events"]] == [target_bench]
+    ind_sync = sync_rec["independent_records"]
+    assert [g["id"] for g in ind_sync["generations"]] == [other_sync_gen]
+    assert ind_sync["generations"][0]["total_cost_microdollars"] == 10
+    assert [e["event_id"] for e in ind_sync["activity_events"]] == [other_sync_gen]
+    assert [e["event_id"] for e in ind_sync["benchmark_events"]] == [other_sync_bench]
+    assert async_v1_answers._serialize_record(sync_rec) == async_v1_answers._serialize_record(
+        async_v1_answers.record_storage_fault("finish_credit_independent_other_auth_paid_settle_during_lookup"),
+    )
+
+    # 2. Target 202 async pending while unrelated worker settles another authorization for 10 after enqueue.
+    async_rec = async_v1_answers.record_storage_fault(
+        "finish_credit_independent_other_auth_paid_settle_after_async_enqueue",
+    )
+    other_async_gen = async_v1.generation_id_for_authorization("auth-independent-paid-async-v1")
+    other_async_bench = async_v1_answers._benchmark_id_for_generation(other_async_gen)
+    assert async_rec["status"] == 202 and async_rec["handoff"] == "outbox" and async_rec["booked_by"] == "none"
+    assert async_rec["reservation"]["settled"] is False and async_rec["reservation"]["credit_reserved_micro"] == 75
+    assert async_rec["reservation"]["credit_total_usage"] == 10 and async_rec["reservation"]["credit_reserved"] == 75
+    assert "generation" not in async_rec and "activity_events" not in async_rec and "benchmark_events" not in async_rec
+    ind_async = async_rec["independent_records"]
+    assert [g["id"] for g in ind_async["generations"]] == [other_async_gen]
+    assert ind_async["generations"][0]["total_cost_microdollars"] == 10
+    assert [e["event_id"] for e in ind_async["activity_events"]] == [other_async_gen]
+    assert [e["event_id"] for e in ind_async["benchmark_events"]] == [other_async_bench]
+
+    # 3. Request actor writing a non-target generation, activity, or benchmark is rejected even if another auth exists.
+    case = async_v1.build_case(raw_usage={"input_tokens": 100, "output_tokens": 50}, observed={}, mode="sync", tag="ctrl:req_scope")
+    rt, stg = case.handler_runtime(), case.handler_settings()
+    store, db, _ = seed_open_reservation_for_case(case, runtime=rt, settings=stg)
+    bogus_gen = async_v1.generation_id_for_authorization("auth-stranger-scope")
+    now_dt = dt.datetime.fromtimestamp(async_v1.NOW, dt.UTC)
+    bogus_row = {
+        "generation_id": bogus_gen, "workspace_id": async_v1.WORKSPACE_ID, "key_hash": async_v1.KEY_ID,
+        "created_at": now_dt, "terminal_at": now_dt,
+        "payload": json.dumps({"id": bogus_gen, "workspace_id": async_v1.WORKSPACE_ID, "key_hash": async_v1.KEY_ID, "created_at": "2026-10-06T00:00:01Z"}),
+    }
+    for label, owner_want, op, match_re in (
+        ("gen", "typed_finalize", ("insert_generation", bogus_gen, bogus_row), "unexpected generation"),
+        ("act", "typed_finalize", ("insert_operational_analytics_outbox", {"shard": 0, "event_kind": "activity", "event_id": bogus_gen, "payload": json.dumps({"generation_id": bogus_gen})}), "unexpected activity"),
+        ("bench", "post_commit_analytics", ("insert_analytics_outbox", {"shard": 0, "event_id": "bench-stranger", "payload": json.dumps({"id": "bench-stranger"})}), "unexpected benchmark"),
+    ):
+        st2, db2, _ = seed_open_reservation_for_case(case, runtime=rt, settings=stg)
+        orig_try = FakeSpannerDatabase._try_commit
+        fired = [False]
+
+        def _inj(self: Any, txn: Any, _db: Any = db2, _ow: str = owner_want, _op: Any = op, _f: list[bool] = fired, _orig: Any = orig_try) -> bool:
+            if self is _db and txn.owner == _ow and not _f[0]:
+                _f[0] = True
+                txn.pending_writes.append(_op)
+            return _orig(self, txn)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(FakeSpannerDatabase, "_try_commit", _inj)
+            with pytest.raises(AssertionError, match=match_re):
+                async_v1_answers._record_handle_call(
+                    case_id=f"ctrl_req_scope_{label}", group="fault", raw=case.wire_bytes(), kind="settle",
+                    runtime=rt, settings=stg, synchronous=True, now=async_v1.NOW, store=st2, db=db2,
+                )
+    # Worker commit writing an unknown benchmark ID (not tied to any other authorization) is rejected.
+    st_w, db_w, _ = seed_open_reservation_for_case(case, runtime=rt, settings=stg)
+
+    def _worker_bogus_bench() -> None:
+        with async_v1_answers._booking_actor("worker"), db_w.transaction_owners(lambda *_a: "post_commit_analytics"):
+            db_w.run_in_transaction(
+                lambda tx: tx.pending_writes.append((
+                    "insert_analytics_outbox",
+                    {"shard": 0, "event_id": "bench-unknown-worker", "payload": json.dumps({"id": "bench-unknown-worker"})},
+                )),
+            )
+
+    with async_v1_answers._interleave_outbox_lookup(after_miss=1, post_insert=_worker_bogus_bench):
+        with pytest.raises(AssertionError, match="unexpected benchmark"):
+            async_v1_answers._record_handle_call(
+                case_id="ctrl_worker_bogus_bench", group="fault", raw=case.wire_bytes(), kind="settle",
+                runtime=rt, settings=stg, synchronous=True, now=async_v1.NOW, store=st_w, db=db_w,
+            )
+
+
+def test_leased_return_and_mark_done_reconciliation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Round 26 step 6: successful leased returns check key_hash and shard-count reads; mark-done is two-way."""
+    import inspect
+
+    from google.api_core.exceptions import ServiceUnavailable
+
+    from trusted_router import storage_gcp, storage_gcp_settle_outbox
+    from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
+
+    # Nit 1: both post-commit substitutions on J:429 and J:430 are rejected.
+    orig_leased = storage_gcp.SpannerStore.typed_finalize_leased_result
+    leased_src = inspect.getsource(orig_leased)
+    ret_anchor = "        return (\n            TypedFinalizeResult(finalized=True, activity_indexed=True, request_record_typed=True),\n            authorization,\n        )\n"
+    assert leased_src.count(ret_anchor) == 1
+    dedented = "\n".join(line[4:] if line.startswith("    ") else line for line in leased_src.splitlines()) + "\n"
+    dedented_anchor = "\n".join(line[4:] for line in ret_anchor.splitlines()) + "\n"
+    for _label, prefix, match_re in (
+        ("other_key", '    authorization = copy.deepcopy(authorization); authorization.key_hash = "other-key"\n', "other-key"),
+        ("second_lookup", "    self._leased_key_usage_shard_count(authorization.key_hash)\n", "multiple shard-count reads"),
+        ("other_id", '    authorization = copy.deepcopy(authorization); authorization.id = "auth-wrong"\n', "authorization id mismatch"),
+    ):
+        ns = dict(storage_gcp.__dict__)
+        exec(  # noqa: S102 - in-memory mutation control of local source
+            compile(dedented.replace(dedented_anchor, prefix + dedented_anchor, 1), str(inspect.getsourcefile(orig_leased)), "exec"),
+            ns,
+        )
+        mut_fn = ns["typed_finalize_leased_result"]
+        txn_code = async_v1_answers._nested_code(mut_fn, "txn")
+        async_v1_answers._CALLBACK_OWNERS[txn_code] = "leased_finalize"
+        try:
+            for fid in ("finish_leased_paid_settle_finalizes", "finish_leased_paid_settle_sharded_finalizes"):
+                with monkeypatch.context() as mp:
+                    mp.setattr(storage_gcp.SpannerStore, "typed_finalize_leased_result", mut_fn)
+                    with pytest.raises(AssertionError, match=match_re):
+                        async_v1_answers.record_storage_fault(fid)
+        finally:
+            async_v1_answers._CALLBACK_OWNERS.pop(txn_code, None)
+
+    # Lost reply on typed_finalize_leased_result still uses commit evidence alone.
+    lost_ns = dict(storage_gcp.__dict__)
+    lost_ns["ServiceUnavailable"] = ServiceUnavailable
+    exec(  # noqa: S102 - in-memory mutation control of local source
+        compile(
+            dedented.replace(dedented_anchor, '    raise ServiceUnavailable("lost leased reply")\n', 1),
+            str(inspect.getsourcefile(orig_leased)),
+            "exec",
+        ),
+        lost_ns,
+    )
+    lost_fn = lost_ns["typed_finalize_leased_result"]
+    lost_code = async_v1_answers._nested_code(lost_fn, "txn")
+    async_v1_answers._CALLBACK_OWNERS[lost_code] = "leased_finalize"
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(storage_gcp.SpannerStore, "typed_finalize_leased_result", lost_fn)
+            lost_rec = async_v1_answers.record_storage_fault("finish_leased_paid_settle_finalizes")
+        assert lost_rec["status"] == 200 and lost_rec["booked_by"] == "request" and lost_rec["charge"] == 75
+    finally:
+        async_v1_answers._CALLBACK_OWNERS.pop(lost_code, None)
+
+    # Nit 2: _mark_done_tx returning False after a real done write (even inside outbox.mark) or True without one fails.
+    orig_md = storage_gcp_settle_outbox._mark_done_tx
+
+    def _md_false_after_write(*args: Any, **kwargs: Any) -> bool:
+        orig_md(*args, **kwargs)
+        return False
+
+    with monkeypatch.context() as mp:
+        mp.setattr(storage_gcp_settle_outbox, "_mark_done_tx", _md_false_after_write)
+        with pytest.raises(AssertionError, match="disagreed with staged done write"):
+            async_v1_answers.record_storage_fault("finish_activity_repair_succeeds_resolves_pending")
+
+    case = async_v1.build_case(raw_usage={"input_tokens": 100, "output_tokens": 50}, observed={}, fixture="outbox", tag="ctrl:md_two_way")
+    rt, stg = case.handler_runtime(), case.handler_settings()
+    store, db, _ = seed_open_reservation_for_case(case, runtime=rt, settings=stg)
+    with async_v1_answers._swap_store(store):
+        r_acc, e_acc = async_v1_answers._setup_invoke(case.wire_bytes(), runtime=rt, settings=stg)
+    assert e_acc is None and r_acc is not None and r_acc.status_code == 202
+    outbox = SpannerSettleOutbox(db, store._param_types)
+
+    def _md_true_without_write(*_args: Any, **_kwargs: Any) -> bool:
+        return True
+
+    with monkeypatch.context() as mp:
+        mp.setattr(storage_gcp_settle_outbox, "_mark_done_tx", _md_true_without_write)
+        with pytest.raises(AssertionError, match="disagreed with staged done write"):
+            with async_v1_answers._observe_money_bookings(target_store=store, target_db=db):
+                outbox.mark(async_v1.AUTH_ID, "settle", done=True, lease_owner=None)
+
+    orig_park = SpannerSettleOutbox.park
+
+    def _park_false_after_write(self: Any, *args: Any, **kwargs: Any) -> bool:
+        assert orig_park(self, *args, **kwargs) is True
+        return False
+
+    with monkeypatch.context() as mp:
+        mp.setattr(SpannerSettleOutbox, "park", _park_false_after_write)
+        with pytest.raises(AssertionError, match="outbox_park return disagreed"):
+            with async_v1_answers._observe_money_bookings(target_store=store, target_db=db):
+                outbox.park(async_v1.AUTH_ID, "settle", lease_owner=None, retry_after_seconds=60, note="x")

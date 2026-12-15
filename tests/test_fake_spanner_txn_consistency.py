@@ -557,3 +557,60 @@ def test_commit_observer_capture_runs_at_boundary_and_isolates_events() -> None:
             _commit_note("n7")
 
     assert after_err == [(6, "good:6"), (-1, None), (7, "good:7")]
+
+    # 4. Bound methods (distinct instances comparing equal) and custom __eq__ callables remove by token only.
+    class _Recorder:
+        def __init__(self) -> None:
+            self.seen: list[tuple[str, object]] = []
+
+        def on_commit(self, event) -> None:
+            key = next(op[3] for op in event.writes if op[0] == "upsert")
+            self.seen.append((key, event.metadata))
+
+    rec = _Recorder()
+    assert rec.on_commit == rec.on_commit and rec.on_commit is not rec.on_commit
+    with db.observe_commits(rec.on_commit, capture=lambda _ev: "outer"):
+        _commit_note("bm1")
+        with db.observe_commits(rec.on_commit, capture=lambda _ev: "inner"):
+            _commit_note("bm2")
+        _commit_note("bm3")
+    assert rec.seen == [("bm1", "outer"), ("bm2", "outer"), ("bm2", "inner"), ("bm3", "outer")]
+
+    class _AlwaysEqualCallable:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, _AlwaysEqualCallable)
+
+        def __call__(self, *_args: object) -> str:
+            return self.label
+
+    outer_res = _AlwaysEqualCallable("outer-owner")
+    inner_res = _AlwaysEqualCallable("inner-owner")
+    owners_seen: list[tuple[str, object]] = []
+    with db.observe_commits(lambda ev: owners_seen.append((ev.writes[0][3], ev.owner))):
+        with db.transaction_owners(outer_res):
+            _commit_note("ow1")
+            with db.transaction_owners(inner_res):
+                _commit_note("ow2")
+            _commit_note("ow3")
+    assert owners_seen == [("ow1", "outer-owner"), ("ow2", "inner-owner"), ("ow3", "outer-owner")]
+
+    hooks_seen: list[str] = []
+
+    class _EqualHook:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, _EqualHook)
+
+        def __call__(self, _run_id: object, _fn: object, _tag: object) -> None:
+            hooks_seen.append(self.label)
+
+    with db.on_transaction_run(_EqualHook("h-outer")):
+        with db.on_transaction_run(_EqualHook("h-inner")):
+            db.run_in_transaction(lambda _tx: None)
+        db.run_in_transaction(lambda _tx: None)
+    assert hooks_seen == ["h-outer", "h-inner", "h-outer"]

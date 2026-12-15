@@ -9,7 +9,7 @@ import sqlite3
 import threading
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from functools import cache
 from pathlib import Path
@@ -434,13 +434,15 @@ class FakeSpannerDatabase:
         self.entity_kind_versions: dict[str, int] = {}
         self._global_version = 0
         self._commit_seq = 0
-        self._commit_observers: list[Callable[[FakeCommit], None]] = []
-        self._commit_captures: dict[int, Callable[[FakeCommit], Any]] = {}
+        self._commit_observers: list[
+            tuple[object, Callable[[FakeCommit], None], Callable[[FakeCommit], Any] | None]
+        ] = []
         self._pending_commit_events: deque[
             list[tuple[Callable[[FakeCommit], None], FakeCommit, BaseException | None]]
         ] = deque()
         self._delivering_commits = False
-        self._owner_resolvers: list[Callable[[Any, str | None], str | None]] = []
+        self._owner_resolvers: list[tuple[object, Callable[[Any, str | None], str | None]]] = []
+        self._transaction_run_hooks: list[tuple[object, Callable[[object, Any, str | None], Any]]] = []
         # Reentrant: reads take it too (see _holds_commit_lock), and commit-time
         # checks and batch_update re-enter read helpers on the same thread.
         self._commit_lock = threading.RLock()
@@ -498,40 +500,61 @@ class FakeSpannerDatabase:
         at the commit boundary before the event is queued, and its return value
         is stored on `FakeCommit.metadata` for that observer only.
         """
-        entry = observer
+        token = object()
         with self._commit_lock:
-            if any(obs is entry for obs in self._commit_observers):
-                def _forward(ev: FakeCommit) -> None:
-                    observer(ev)
-
-                entry = _forward
-            if capture is not None:
-                self._commit_captures[id(entry)] = capture
-            self._commit_observers.append(entry)
+            self._commit_observers.append((token, observer, capture))
         try:
             yield
         finally:
             with self._commit_lock:
-                self._commit_observers.remove(entry)
-                self._commit_captures.pop(id(entry), None)
+                self._commit_observers = [item for item in self._commit_observers if item[0] is not token]
 
     @contextmanager
     def transaction_owners(
         self, resolver: Callable[[Any, str | None], str | None],
     ) -> Iterator[None]:
         """Resolve `owner` at each `run_in_transaction` call from `(fn, transaction_tag)`."""
+        token = object()
         with self._commit_lock:
-            self._owner_resolvers.append(resolver)
+            self._owner_resolvers.append((token, resolver))
         try:
             yield
         finally:
             with self._commit_lock:
-                self._owner_resolvers.remove(resolver)
+                self._owner_resolvers = [item for item in self._owner_resolvers if item[0] is not token]
+
+    @contextmanager
+    def on_transaction_run(
+        self, hook: Callable[[object, Any, str | None], Any],
+    ) -> Iterator[None]:
+        """Enter `hook(run_id, fn, transaction_tag)` around each `run_in_transaction` or `batch` invocation."""
+        token = object()
+        with self._commit_lock:
+            self._transaction_run_hooks.append((token, hook))
+        try:
+            yield
+        finally:
+            with self._commit_lock:
+                self._transaction_run_hooks = [
+                    item for item in self._transaction_run_hooks if item[0] is not token
+                ]
+
+    def _enter_transaction_run(
+        self, stack: ExitStack, run_id: object, fn: Any, transaction_tag: str | None,
+    ) -> None:
+        with self._commit_lock:
+            if not self._transaction_run_hooks:
+                return
+            hooks = tuple(self._transaction_run_hooks)
+        for _token, hook in hooks:
+            cm = hook(run_id, fn, transaction_tag)
+            if cm is not None:
+                stack.enter_context(cm)
 
     def _resolve_transaction_owner(self, fn: Any, transaction_tag: str | None) -> str | None:
         with self._commit_lock:
             resolvers = tuple(self._owner_resolvers)
-        for resolver in reversed(resolvers):
+        for _token, resolver in reversed(resolvers):
             owner = resolver(fn, transaction_tag)
             if owner is not None:
                 return owner
@@ -580,9 +603,11 @@ class FakeSpannerDatabase:
                 if key_columns is not None:
                     incoming = dict(zip(columns, value_tuple, strict=True))
                     pk = tuple(incoming[col] for col in key_columns)
-                    typed_keys.add((table, pk))
-                    if table == "tr_credit_balance":
-                        credit_workspaces.add(str(pk[0]))
+                else:
+                    pk = (value_tuple[0], value_tuple[1])
+                typed_keys.add((table, pk))
+                if table == "tr_credit_balance":
+                    credit_workspaces.add(str(pk[0]))
             elif tag in ("insert_entity_dml", "update_entity_dml", "delete_entity_dml"):
                 entity_keys.add((str(op[1]), str(op[2])))
             elif tag in ("upsert", "delete"):
@@ -652,7 +677,7 @@ class FakeSpannerDatabase:
         self, pending_writes: Sequence[tuple[Any, ...]]
     ) -> tuple[
         int,
-        tuple[Callable[[FakeCommit], None], ...],
+        tuple[tuple[object, Callable[[FakeCommit], None], Callable[[FakeCommit], Any] | None], ...],
         tuple[tuple[Any, ...], ...],
         dict[str, set[Any]] | None,
         dict[str, dict[Any, Any]] | None,
@@ -673,7 +698,7 @@ class FakeSpannerDatabase:
         version: int,
         owner: str | None,
         txn: Any,
-        observers: tuple[Callable[[FakeCommit], None], ...],
+        observers: tuple[tuple[object, Callable[[FakeCommit], None], Callable[[FakeCommit], Any] | None], ...],
         writes: tuple[tuple[Any, ...], ...],
         keys: dict[str, set[Any]] | None,
         pre_state: dict[str, dict[Any, Any]] | None,
@@ -693,14 +718,13 @@ class FakeSpannerDatabase:
             updated_at_writes=tuple(updated_at_writes),
             transaction_tag=transaction_tag,
         )
-        captures = [(obs, self._commit_captures.get(id(obs))) for obs in observers]
         deliveries: list[tuple[Callable[[FakeCommit], None], FakeCommit, BaseException | None]] = []
         self._pending_commit_events.append(deliveries)
         was_delivering = self._delivering_commits
         self._delivering_commits = True
         first_error: BaseException | None = None
         try:
-            for obs, cap in captures:
+            for _token, obs, cap in observers:
                 if cap is None:
                     deliveries.append((obs, event, None))
                     continue
@@ -747,38 +771,41 @@ class FakeSpannerDatabase:
         self.last_timeout_secs = timeout_secs
         self.last_read_lock_mode = read_lock_mode
         self.transaction_tags.append(transaction_tag)
+        run_id = object()
         owner = self._resolve_transaction_owner(fn, transaction_tag)
-        for attempt in range(50):
-            txn = _FakeTransaction(self, owner=owner, transaction_tag=transaction_tag)
-            try:
-                result = fn(txn)
-            except Aborted as exc:
-                # Match the SDK's retry payload contract (_delay_until_retry)
-                # instead of silently accepting bare Aborted() and masking
-                # broken status adapters: errors[0] must exist, while
-                # trailing_metadata is optional (absent means default backoff).
-                cause = exc.errors[0]
-                if hasattr(cause, "trailing_metadata"):
-                    dict(cause.trailing_metadata())
-                self.aborts += 1
-                continue
-            except FakeAborted:
-                self.aborts += 1
-                continue
-            except Exception:
-                if not txn.rolled_back:
-                    txn.rollback()
-                raise
-            if attempt == 0 and self._ready_barrier is not None:
+        with ExitStack() as run_stack:
+            self._enter_transaction_run(run_stack, run_id, fn, transaction_tag)
+            for attempt in range(50):
+                txn = _FakeTransaction(self, owner=owner, transaction_tag=transaction_tag, run_id=run_id)
                 try:
-                    self._ready_barrier.wait(timeout=10)
-                except threading.BrokenBarrierError:
-                    pass
-            if self._try_commit(txn):
-                self.commits += 1
-                return result
-            self.aborts += 1
-        raise RuntimeError("fake spanner: exceeded retry budget")
+                    result = fn(txn)
+                except Aborted as exc:
+                    # Match the SDK's retry payload contract (_delay_until_retry)
+                    # instead of silently accepting bare Aborted() and masking
+                    # broken status adapters: errors[0] must exist, while
+                    # trailing_metadata is optional (absent means default backoff).
+                    cause = exc.errors[0]
+                    if hasattr(cause, "trailing_metadata"):
+                        dict(cause.trailing_metadata())
+                    self.aborts += 1
+                    continue
+                except FakeAborted:
+                    self.aborts += 1
+                    continue
+                except Exception:
+                    if not txn.rolled_back:
+                        txn.rollback()
+                    raise
+                if attempt == 0 and self._ready_barrier is not None:
+                    try:
+                        self._ready_barrier.wait(timeout=10)
+                    except threading.BrokenBarrierError:
+                        pass
+                if self._try_commit(txn):
+                    self.commits += 1
+                    return result
+                self.aborts += 1
+            raise RuntimeError("fake spanner: exceeded retry budget")
 
     def _try_commit(self, txn: _FakeTransaction) -> bool:
         with self._commit_lock:
@@ -995,10 +1022,12 @@ class _FakeTransaction:
         *,
         owner: str | None = None,
         transaction_tag: str | None = None,
+        run_id: object | None = None,
     ) -> None:
         self.db = db
         self.owner: str | None = owner
         self.transaction_tag: str | None = transaction_tag
+        self.run_id: object = run_id if run_id is not None else object()
         self.updated_at_writes: list[tuple[str, Any, Any]] = []
         self.read_versions: dict[tuple[str, str], int] = {}
         self.entity_prefix_reads: dict[tuple[str, str], tuple[tuple[str, int], ...]] = {}
@@ -3037,69 +3066,84 @@ class _FakeBatch:
     def __init__(self, db: FakeSpannerDatabase, *, owner: str | None = None) -> None:
         self.db = db
         self.owner: str | None = owner
+        self.run_id: object = object()
+        self._run_stack: ExitStack | None = None
         self.pending_writes: list[tuple] = []
         self.updated_at_writes: list[tuple[str, Any, Any]] = []
 
     def __enter__(self) -> _FakeBatch:
+        stack = ExitStack()
+        try:
+            self.db._enter_transaction_run(stack, self.run_id, None, None)
+        except BaseException:
+            stack.close()
+            raise
+        self._run_stack = stack
         return self
 
     def __exit__(self, exc_type: Any, *_: Any) -> None:
-        if exc_type is not None:
-            return None
-        with self.db._commit_lock:
-            inserted: set[tuple] = set()
-            for op in self.pending_writes:
-                if op[0] != "insert_typed":
-                    continue
-                _, table, columns, value_tuple = op
-                record = dict(zip(columns, value_tuple, strict=True))
-                pk = tuple(record[column] for column in _TYPED_PRIMARY_KEYS[table])
-                if (table, pk) in inserted or pk in self.db.typed.get(table, {}):
-                    raise FakeAlreadyExists(f"{table}/{pk}")
-                inserted.add((table, pk))
-            self.db._global_version += 1
-            new_version = self.db._global_version
-            commit_seq, observers, writes, snap_keys, pre_state = self.db._begin_commit_observation(
-                self.pending_writes
-            )
-            for op in self.pending_writes:
-                if op[0] == "upsert":
-                    _, _table, kind, entity_id, body = op
-                    self.db.rows[(kind, entity_id)] = _Row(body=body, version=new_version)
-                    # A batch commit is as visible to a concurrent range scan as
-                    # a transactional one, so it must move the per-kind version
-                    # too — otherwise a scanning transaction misses it entirely.
-                    self.db.entity_kind_versions[kind] = new_version
-                elif op[0] == "delete":
-                    _, _table, kind, entity_id = op
-                    self.db.rows.pop((kind, entity_id), None)
-                    self.db.entity_kind_versions[kind] = new_version
-                elif op[0] in ("upsert_typed", "insert_typed"):
+        stack = self._run_stack
+        self._run_stack = None
+        try:
+            if exc_type is not None:
+                return None
+            with self.db._commit_lock:
+                inserted: set[tuple] = set()
+                for op in self.pending_writes:
+                    if op[0] != "insert_typed":
+                        continue
                     _, table, columns, value_tuple = op
-                    _apply_upsert_typed(
-                        self.db.typed,
-                        self.db.typed_versions,
-                        table,
-                        columns,
-                        value_tuple,
-                        new_version,
-                    )
-                elif op[0] == "delete_typed":
-                    _, table, pk = op
-                    self.db.typed.get(table, {}).pop(pk, None)
-                    self.db.typed_versions.pop((table, pk), None)
-            self.db._finish_commit_observation(
-                seq=commit_seq,
-                version=new_version,
-                owner=self.owner,
-                txn=self,
-                observers=observers,
-                writes=writes,
-                keys=snap_keys,
-                pre_state=pre_state,
-                updated_at_writes=self.updated_at_writes,
-            )
-        return None
+                    record = dict(zip(columns, value_tuple, strict=True))
+                    pk = tuple(record[column] for column in _TYPED_PRIMARY_KEYS[table])
+                    if (table, pk) in inserted or pk in self.db.typed.get(table, {}):
+                        raise FakeAlreadyExists(f"{table}/{pk}")
+                    inserted.add((table, pk))
+                self.db._global_version += 1
+                new_version = self.db._global_version
+                commit_seq, observers, writes, snap_keys, pre_state = self.db._begin_commit_observation(
+                    self.pending_writes
+                )
+                for op in self.pending_writes:
+                    if op[0] == "upsert":
+                        _, _table, kind, entity_id, body = op
+                        self.db.rows[(kind, entity_id)] = _Row(body=body, version=new_version)
+                        # A batch commit is as visible to a concurrent range scan as
+                        # a transactional one, so it must move the per-kind version
+                        # too; otherwise a scanning transaction misses it entirely.
+                        self.db.entity_kind_versions[kind] = new_version
+                    elif op[0] == "delete":
+                        _, _table, kind, entity_id = op
+                        self.db.rows.pop((kind, entity_id), None)
+                        self.db.entity_kind_versions[kind] = new_version
+                    elif op[0] in ("upsert_typed", "insert_typed"):
+                        _, table, columns, value_tuple = op
+                        _apply_upsert_typed(
+                            self.db.typed,
+                            self.db.typed_versions,
+                            table,
+                            columns,
+                            value_tuple,
+                            new_version,
+                        )
+                    elif op[0] == "delete_typed":
+                        _, table, pk = op
+                        self.db.typed.get(table, {}).pop(pk, None)
+                        self.db.typed_versions.pop((table, pk), None)
+                self.db._finish_commit_observation(
+                    seq=commit_seq,
+                    version=new_version,
+                    owner=self.owner,
+                    txn=self,
+                    observers=observers,
+                    writes=writes,
+                    keys=snap_keys,
+                    pre_state=pre_state,
+                    updated_at_writes=self.updated_at_writes,
+                )
+            return None
+        finally:
+            if stack is not None:
+                stack.close()
 
     def insert_or_update(
         self, *, table: str, columns: tuple[str, ...], values: Iterable[tuple]

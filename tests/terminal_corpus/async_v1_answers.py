@@ -29,6 +29,7 @@ import os
 import sys
 import threading
 import time
+import uuid
 import weakref
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -163,9 +164,23 @@ NORMALIZED_FIELDS: dict[str, str] = {
     "replaced_generations.terminal_at": (
         "commit timestamp of an overwritten generation write recorded as presence boolean terminal_at_set"
     ),
+    "independent_records.generations.terminal_at": (
+        "commit timestamp of an independent or unrelated worker generation recorded as presence boolean terminal_at_set"
+    ),
     "replaced_outbox_rows.settle_body": (
         "parsed JSON compared canonically with sorted keys when a non-enqueue owned outbox write is "
         "overwritten before extraction; exact raw string hashed in replaced_outbox_rows.settle_body_raw_sha256"
+    ),
+    "sibling_outbox_changes.settle_body": (
+        "parsed JSON compared canonically with sorted keys for before and after rows of sibling intents "
+        "touched on the target authorization; exact raw string hashed in settle_body_raw_sha256"
+    ),
+    "legacy_records.body": (
+        "parsed legacy tr_entities JSON body compared canonically with sorted keys; "
+        "exact raw string hashed in body_raw_sha256"
+    ),
+    "legacy_records.updated_at": (
+        "legacy tr_entities commit timestamp recorded as presence boolean updated_at_set"
     ),
     "reservation.post_booking_credit_shards.updated_at": (
         "post-booking credit balance commit timestamp recorded as presence boolean updated_at_set "
@@ -454,6 +469,7 @@ def _verify_retention_timestamps(
     reap_clock_window: tuple[dt.datetime, dt.datetime] | None = None,
     pre_shared_terminal_at: Mapping[str, Any] | None = None,
     pre_generation_terminal_at: Mapping[str, Any] | None = None,
+    scope: _TargetScope | None = None,
 ) -> None:
     """Check retention `terminal_at` types, nullability, and writing-operation clock bindings.
 
@@ -483,6 +499,7 @@ def _verify_retention_timestamps(
     tracked_gen_ta: dict[str, Any] | None = (
         dict(pre_generation_terminal_at) if pre_generation_terminal_at is not None else None
     )
+    resolved_scope = _ensure_target_scope(scope, auth_id, res_id)
     prev_seq: int | None = None
     for commit in commits:
         if prev_seq is not None:
@@ -501,13 +518,13 @@ def _verify_retention_timestamps(
         touches_ret = (
             (auth_id is not None and auth_id in commit.auth_changes)
             or (res_id is not None and res_id in commit.res_changes)
-            or bool(commit.gen_rows)
+            or any(resolved_scope.gen_id is None or gid == resolved_scope.gen_id for gid in commit.gen_rows)
             or any(aid == auth_id for aid, _ik in commit.done_outbox)
         )
         if commit.owner is None and not commit.independent:
             assert not touches_ret, (case_id, "unrecognized transaction wrote target retention rows", commit.seq)
-        if not commit.independent and commit.owner is not None and not _is_unrelated_settlement_commit(
-            commit, auth_id=auth_id, res_id=res_id,
+        if not commit.independent and commit.owner is not None and not _is_unrelated_commit(
+            commit, resolved_scope,
         ):
             if commit.op_kind == "typed" and commit.op_now is not None and commit.op_clock_window is not None:
                 _assert_utc_datetime_in_window(
@@ -732,6 +749,7 @@ def _verify_credit_updated_at(
     auth_id: str | None = None,
     pre_workspace_row: Any = _MISSING,
     pre_payment_claims: Mapping[str, Mapping[str, Any]] | None = None,
+    scope: _TargetScope | None = None,
 ) -> list[dict[str, Any]] | None:
     """Validate `tr_credit_balance.updated_at`, workspace writes, and credit conservation over observed commits.
 
@@ -766,6 +784,7 @@ def _verify_credit_updated_at(
     saw_owned_credit_change = False
     post_booking_credit: dict[int, dict[str, Any]] | None = None
     overwritten_after_booking = False
+    resolved_scope = _ensure_target_scope(scope, auth_id, res_id)
     prev_seq: int | None = None
     for commit in commits:
         if prev_seq is not None:
@@ -815,8 +834,8 @@ def _verify_credit_updated_at(
         )
         if commit.owner is None and not commit.independent:
             assert not touches_credit, (case_id, "unrecognized transaction wrote target credit or workspace rows", commit.seq)
-        if not commit.independent and commit.owner is not None and not _is_unrelated_settlement_commit(
-            commit, auth_id=auth_id, res_id=res_id,
+        if not commit.independent and commit.owner is not None and not _is_unrelated_commit(
+            commit, resolved_scope,
         ):
             all_shards = sorted(set(ws_credit_pre) | set(ws_credit_post) | set(ws_credit_ua))
             debt_changed = False
@@ -945,6 +964,16 @@ def _verify_credit_updated_at(
                 assert post_ws_pair is not None and _strict_same(post_ws_pair[1], ws_ua[-1]), (
                     *ws_ctx, "workspace post updated_at mismatch", post_ws_pair, ws_ua[-1],
                 )
+                pre_ws_body = commit.ws_body_pre.get(ws_str)
+                post_ws_body = commit.ws_body_post.get(ws_str)
+                if type(pre_ws_body) is str and type(post_ws_body) is str:
+                    pre_ws_doc = json.loads(pre_ws_body)
+                    post_ws_doc = json.loads(post_ws_body)
+                    if isinstance(pre_ws_doc, dict) and isinstance(post_ws_doc, dict):
+                        _assert_only_allowed_row_changes(
+                            pre_ws_doc, post_ws_doc, _WS_PAUSE_BODY_KEYS,
+                            context=(*ws_ctx, "body", commit.owner, commit.seq),
+                        )
             else:
                 assert not ws_written and not ws_ua, (
                     *ws_ctx, "workspace row updated without pause change", commit.owner,
@@ -992,6 +1021,17 @@ def _verify_credit_updated_at(
                     res_id, "credit total not conserved across shards and payment recovery",
                     credit_deltas, recovered_delta,
                 )
+            for c_ws, shard, col, pre_v, post_v in commit.credit_extra_changed:
+                if c_ws == ws_str:
+                    raise AssertionError((
+                        case_id, "credit_balance", shard, col, "unexpected non-tracked column change",
+                        pre_v, post_v, commit.owner, commit.seq,
+                    ))
+            for c_ws, eid, reason in commit.trust_nonclaim_writes:
+                if c_ws == ws_str:
+                    raise AssertionError((
+                        case_id, _TRUST_EVENT_TABLE, eid, reason, commit.owner, commit.seq,
+                    ))
             external_shards.difference_update(actual_ts_shards)
             owned_changed = (
                 any(not _credit_row_same(ws_credit_post[s], ws_credit_pre[s]) for s in all_shards)
@@ -1082,26 +1122,47 @@ def _verify_credit_updated_at(
 
 
 def _snapshot_gateway_request_id(db: Any, auth_id: str | None) -> Any:
-    if db is None or auth_id is None or auth_id not in db.gateway_authorizations:
+    if db is None or auth_id is None:
         return _MISSING
-    auth_row = db.gateway_authorizations[auth_id]
-    col_val = auth_row.get("gateway_request_id")
-    raw_payload = auth_row.get("payload")
-    if "gateway_request_id" in auth_row and type(raw_payload) is str:
-        payload = json.loads(raw_payload)
+    if auth_id in db.gateway_authorizations:
+        auth_row = db.gateway_authorizations[auth_id]
+        col_val = auth_row.get("gateway_request_id")
+        raw_payload = auth_row.get("payload")
+        if "gateway_request_id" in auth_row and type(raw_payload) is str:
+            payload = json.loads(raw_payload)
+            if isinstance(payload, dict):
+                assert _strict_same(col_val, payload.get("gateway_request_id")), (
+                    auth_id, "pre-settlement gateway_request_id mismatch", col_val, payload.get("gateway_request_id"),
+                )
+        return col_val
+    rows = getattr(db, "rows", None)
+    legacy = rows.get(("gateway_authorization", auth_id)) if isinstance(rows, Mapping) else None
+    if legacy is not None and hasattr(legacy, "body") and type(legacy.body) is str:
+        payload = json.loads(legacy.body)
         if isinstance(payload, dict):
-            assert _strict_same(col_val, payload.get("gateway_request_id")), (
-                auth_id, "pre-settlement gateway_request_id mismatch", col_val, payload.get("gateway_request_id"),
-            )
-    return col_val
+            return payload.get("gateway_request_id")
+    return _MISSING
 
 
+_LEGACY_ENTITY_KINDS: frozenset[str] = frozenset({
+    "gateway_authorization", "generation", "generation_by_workspace",
+})
 _MANAGED_ENTITY_KINDS: frozenset[str] = frozenset({
-    "workspace", "api_key", "gateway_authorization", "generation", "generation_by_workspace",
+    "workspace", "api_key", *_LEGACY_ENTITY_KINDS,
+})
+_WS_PAUSE_BODY_KEYS: frozenset[str] = frozenset({
+    "billing_paused", "billing_pause_causes", "billing_pause_reason",
+})
+_CREDIT_HANDLED_COLS: frozenset[str] = frozenset({
+    *_CREDIT_SNAPSHOT_COLS, "billing_pause_causes", "pause_epoch",
 })
 _AUTH_IMMUTABLE_COLS: frozenset[str] = frozenset({
     "authorization_id", "workspace_id", "key_hash", "reservation_id", "gateway_request_id",
 })
+_LEGACY_AUTH_IMMUTABLE_KEYS: frozenset[str] = frozenset({
+    "id", "workspace_id", "key_hash", "credit_reservation_id", "gateway_request_id",
+})
+_OUTBOX_ROW_COL_SET: frozenset[str] = frozenset(_OUTBOX_ROW_COLUMNS)
 _RES_SETTLE_COLS: frozenset[str] = frozenset({
     "settled", "settled_usage_type", "actual_micro", "terminal_at",
 })
@@ -1179,7 +1240,9 @@ _KEY_WINDOW_COLS: tuple[tuple[str, str], ...] = (
 _KEY_SNAPSHOT_COLS: tuple[str, ...] = (
     *_KEY_COUNTER_COLS, *(col for _name, col in _KEY_WINDOW_COLS),
 )
-_KEY_META_COLS: tuple[str, ...] = ("limit_micro", "include_byok")
+_KEY_META_COLS: tuple[str, ...] = (
+    "limit_micro", "include_byok", "day_limit_micro", "week_limit_micro", "month_limit_micro",
+)
 
 
 def _snapshot_key_windows(db: Any, res_id: str | None) -> dict[int, dict[str, Any]] | None:
@@ -1282,6 +1345,7 @@ def _extract_reservation(
     leased_shard_count: int | None = None,
     expected_window_floors: tuple[Mapping[str, dt.datetime], Mapping[str, dt.datetime]] | None = None,
     commits: Sequence[_ObservedCommit] | None = None,
+    scope: _TargetScope | None = None,
 ) -> dict[str, Any] | None:
     if db is None or res_id is None or res_id not in db.reservations:
         return None
@@ -1400,6 +1464,7 @@ def _extract_reservation(
     post_booking_key: dict[str, Any] | None = None
     if kh is not None and pre_key_windows is not None:
         if commits is not None:
+            resolved_scope = _ensure_target_scope(scope, auth_id, res_id)
             tracked_keys: dict[int, dict[str, Any]] = {int(s): dict(row) for s, row in pre_key_windows.items()}
             saw_owned_key_change = False
             for commit in commits:
@@ -1418,8 +1483,8 @@ def _extract_reservation(
                     assert shard not in tracked_keys, (res_id, shard, "key shard deleted without commit")
                 if commit.owner is None and not commit.independent:
                     assert not (kh_pre or kh_post), (res_id, "unrecognized transaction wrote target key rows", commit.seq)
-                if not commit.independent and commit.owner is not None and not _is_unrelated_settlement_commit(
-                    commit, auth_id=auth_id, res_id=res_id,
+                if not commit.independent and commit.owner is not None and not _is_unrelated_commit(
+                    commit, resolved_scope,
                 ):
                     for shard in sorted(set(kh_meta_pre) & set(kh_meta_post)):
                         for col in _KEY_META_COLS:
@@ -1587,9 +1652,17 @@ def _extract_generation_row(gen_id: str, gen_row: Mapping[str, Any]) -> tuple[di
     return {**payload, "terminal_at_set": gen_row.get("terminal_at") is not None}, raw_payload
 
 
-def _extract_generation(db: Any) -> dict[str, Any] | None:
+def _extract_generation(db: Any, *, scope: _TargetScope | None = None) -> dict[str, Any] | None:
     if db is None or not db.generation_records:
         return None
+    if scope is not None:
+        if scope.gen_id is None:
+            return None
+        gen_row = db.generation_records.get(scope.gen_id)
+        if gen_row is None:
+            return None
+        extracted, _raw_payload = _extract_generation_row(scope.gen_id, gen_row)
+        return extracted
     assert len(db.generation_records) == 1, sorted(db.generation_records)
     gen_id, gen_row = next(iter(db.generation_records.items()))
     extracted, _raw_payload = _extract_generation_row(str(gen_id), gen_row)
@@ -1609,34 +1682,404 @@ def _assert_only_allowed_row_changes(
         )
 
 
-def _resolve_target_scope(db: Any, auth_id: str | None, res_id: str | None) -> tuple[str | None, str | None]:
-    ws_id: Any = None
-    key_hash: Any = None
+def _decode_legacy_entity_entry(
+    ekind: str,
+    eid: str,
+    entry: tuple[int, Any, str | None],
+    *,
+    context: tuple[Any, ...],
+) -> tuple[dict[str, Any], str, Any]:
+    _version, updated_at, raw_body = entry
+    assert type(raw_body) is str, (*context, ekind, eid, "body must be str", type(raw_body))
+    payload = json.loads(raw_body)
+    assert type(payload) is dict, (*context, ekind, eid, "body must decode to dict", type(payload))
+    return (
+        {
+            "id": eid,
+            "body": payload,
+            "body_raw_sha256": hashlib.sha256(raw_body.encode("utf-8")).hexdigest(),
+            "updated_at_set": updated_at is not None,
+        },
+        raw_body,
+        updated_at,
+    )
+
+
+def _snapshot_legacy_entities(
+    db: Any, auth_id: str | None, gen_id: str | None,
+) -> dict[tuple[str, str], tuple[int, Any, str | None]]:
+    rows = getattr(db, "rows", None) if db is not None else None
+    if not isinstance(rows, Mapping):
+        return {}
+    snap: dict[tuple[str, str], tuple[int, Any, str | None]] = {}
+    for (ekind, eid), row in rows.items():
+        if not hasattr(row, "body"):
+            continue
+        if (
+            (ekind == "gateway_authorization" and auth_id is not None and eid == auth_id)
+            or (ekind == "generation" and gen_id is not None and eid == gen_id)
+            or (ekind == "generation_by_workspace" and gen_id is not None and gen_id in str(eid))
+        ):
+            snap[(str(ekind), str(eid))] = (int(row.version), getattr(row, "updated_at", None), getattr(row, "body", None))
+    return snap
+
+
+def _entity_tuple_same(
+    left: tuple[int, Any, str | None] | None, right: tuple[int, Any, str | None] | None,
+) -> bool:
+    if left is None or right is None:
+        return left is right
+    return _strict_same(left[0], right[0]) and _strict_same(left[1], right[1]) and _strict_same(left[2], right[2])
+
+
+def _verify_legacy_records(
+    commits: Sequence[_ObservedCommit],
+    *,
+    db: Any,
+    auth_id: str | None,
+    res_id: str | None,
+    ws_id: str | None,
+    key_hash: str | None,
+    pre_legacy: Mapping[tuple[str, str], tuple[int, Any, str | None]],
+    pre_gateway_request_id: Any,
+    commit_before: dt.datetime,
+    commit_after: dt.datetime,
+    case_id: str,
+    scope: _TargetScope | None = None,
+) -> dict[str, Any] | None:
+    """Validate target legacy tr_entities writes and preserve their identity and contents."""
+    resolved_scope = _ensure_target_scope(scope, auth_id, res_id)
+    gen_id = resolved_scope.gen_id
+    tracked = dict(pre_legacy)
+    writes_by_key: dict[tuple[str, str], list[tuple[str | None, tuple[int, Any, str | None] | None]]] = {}
+
+    def _is_target_legacy(key: tuple[str, str]) -> bool:
+        ekind, eid = key
+        if ekind == "gateway_authorization":
+            return auth_id is not None and eid == auth_id
+        if ekind == "generation":
+            return gen_id is not None and eid == gen_id
+        if ekind == "generation_by_workspace":
+            return gen_id is not None and gen_id in eid
+        return False
+
+    for commit in commits:
+        legacy_keys = sorted(
+            k for k in (set(commit.entity_pre) | set(commit.entity_post) | set(commit.entity_keys))
+            if k[0] in _LEGACY_ENTITY_KINDS
+        )
+        for key in legacy_keys:
+            pre_e = commit.entity_pre.get(key)
+            post_e = commit.entity_post.get(key)
+            if _is_target_legacy(key):
+                if pre_e is not None:
+                    assert key in tracked, (case_id, "legacy_entity", key, "created without commit")
+                    assert _entity_tuple_same(tracked[key], pre_e), (
+                        case_id, "legacy_entity", key, "changed between commits", tracked[key], pre_e,
+                    )
+                elif post_e is not None:
+                    assert key not in tracked, (case_id, "legacy_entity", key, "deleted without commit")
+                if post_e is not None:
+                    tracked[key] = post_e
+                else:
+                    tracked.pop(key, None)
+            if commit.owner is None and not commit.independent:
+                assert not _is_target_legacy(key), (
+                    case_id, "unrecognized transaction wrote target legacy entity", key, commit.seq,
+                )
+                continue
+            if commit.independent or _is_unrelated_commit(commit, resolved_scope):
+                continue
+            if not _is_target_legacy(key):
+                continue
+            ekind, eid = key
+            ctx = (case_id, "legacy_entity", commit.owner, commit.seq)
+            assert post_e is not None, (*ctx, "owned commit deleted legacy entity", key)
+            entry_dict, _raw_body, updated_at = _decode_legacy_entity_entry(ekind, eid, post_e, context=ctx)
+            payload = entry_dict["body"]
+            ua_writes = commit.entity_updated_at_written.get(key, ())
+            if updated_at is not None or ua_writes or commit.owner in _FINALIZER_OWNERS:
+                assert updated_at is not None, (*ctx, ekind, eid, "missing updated_at")
+                if commit.op_kind in ("reap", "typed") and commit.op_now is not None:
+                    assert type(updated_at) is dt.datetime and updated_at == commit.op_now, (
+                        *ctx, ekind, eid, "updated_at", updated_at, commit.op_now,
+                    )
+                elif commit.op_clock_window is not None:
+                    _assert_utc_datetime_in_window(
+                        updated_at, commit.op_clock_window[0], commit.op_clock_window[1],
+                        context=(*ctx, ekind, eid, "updated_at"),
+                    )
+                else:
+                    _assert_utc_datetime_in_window(
+                        updated_at, commit_before, commit_after,
+                        context=(*ctx, ekind, eid, "updated_at"),
+                    )
+                if ua_writes:
+                    assert _strict_same(updated_at, ua_writes[-1]), (
+                        *ctx, ekind, eid, "post updated_at mismatch", updated_at, ua_writes[-1],
+                    )
+            if ekind == "gateway_authorization":
+                assert _strict_same(payload.get("id"), eid), (*ctx, ekind, eid, payload.get("id"))
+                if pre_gateway_request_id is not _MISSING:
+                    assert _strict_same(payload.get("gateway_request_id"), pre_gateway_request_id), (
+                        *ctx, eid, "gateway_request_id payload changed",
+                        pre_gateway_request_id, payload.get("gateway_request_id"),
+                    )
+                if pre_e is not None:
+                    pre_dict, _pre_raw, _pre_ua = _decode_legacy_entity_entry(ekind, eid, pre_e, context=ctx)
+                    pre_payload = pre_dict["body"]
+                    is_settle = (
+                        commit.owner in _FINALIZER_OWNERS
+                        and pre_payload.get("settled") is not True
+                        and payload.get("settled") is True
+                    )
+                    if is_settle:
+                        for col in sorted(_LEGACY_AUTH_IMMUTABLE_KEYS):
+                            if col in pre_payload:
+                                assert col in payload and _strict_same(pre_payload[col], payload[col]), (
+                                    *ctx, ekind, eid, col, pre_payload[col], payload.get(col),
+                                )
+                    else:
+                        assert _row_dict_same(pre_payload, payload), (
+                            *ctx, ekind, eid, "unexpected legacy authorization body change",
+                        )
+            elif ekind == "generation":
+                assert _strict_same(payload.get("id"), eid), (*ctx, ekind, eid, payload.get("id"))
+                if ws_id is not None:
+                    assert _strict_same(payload.get("workspace_id"), ws_id), (
+                        *ctx, ekind, eid, "workspace_id", ws_id, payload.get("workspace_id"),
+                    )
+                if key_hash is not None:
+                    assert _strict_same(payload.get("key_hash"), key_hash), (
+                        *ctx, ekind, eid, "key_hash", key_hash, payload.get("key_hash"),
+                    )
+                _parse_utc_iso(payload.get("created_at"), context=(*ctx, ekind, eid, "created_at"))
+            elif ekind == "generation_by_workspace":
+                if gen_id is not None:
+                    assert _strict_same(payload.get("generation_id"), gen_id), (
+                        *ctx, ekind, eid, "generation_id", gen_id, payload.get("generation_id"),
+                    )
+            writes_by_key.setdefault(key, []).append((commit.owner, post_e))
+    cur_legacy = _snapshot_legacy_entities(db, auth_id, gen_id)
+    assert set(cur_legacy) == set(tracked), (
+        case_id, "legacy_entity", "row set changed without commit", sorted(tracked), sorted(cur_legacy),
+    )
+    for key, cur_e in cur_legacy.items():
+        assert _entity_tuple_same(tracked[key], cur_e), (
+            case_id, "legacy_entity", key, "changed without commit", tracked[key], cur_e,
+        )
+    if not writes_by_key:
+        return None
+    result: dict[str, Any] = {}
+    ws_indexes: list[dict[str, Any]] = []
+    replaced: list[dict[str, Any]] = []
+    for (ekind, eid), entries in sorted(writes_by_key.items()):
+        final_e = cur_legacy.get((ekind, eid))
+        final_entry = (
+            _decode_legacy_entity_entry(ekind, eid, final_e, context=(case_id, "legacy_entity", "final"))[0]
+            if final_e is not None
+            else None
+        )
+        final_canon = None if final_entry is None else _canonical_json(final_entry)
+        for idx, (_owner, row_e) in enumerate(entries):
+            if row_e is None:
+                continue
+            decoded_entry = _decode_legacy_entity_entry(ekind, eid, row_e, context=(case_id, "legacy_entity"))[0]
+            if idx == len(entries) - 1 and final_entry is not None:
+                continue
+            if _canonical_json(decoded_entry) != final_canon:
+                replaced.append({"kind": ekind, **decoded_entry})
+        if final_entry is not None:
+            if ekind == "gateway_authorization":
+                result["authorization"] = final_entry
+            elif ekind == "generation":
+                result["generation"] = final_entry
+            elif ekind == "generation_by_workspace":
+                ws_indexes.append(final_entry)
+    if ws_indexes:
+        result["generation_by_workspace"] = ws_indexes
+    if replaced:
+        result["replaced"] = replaced
+    return result or None
+
+
+def _benchmark_id_for_generation(gen_id: str) -> str:
+    return f"bench-{uuid.uuid5(uuid.NAMESPACE_URL, gen_id).hex}"
+
+
+@dataclass(frozen=True)
+class _TargetScope:
+    auth_id: str | None
+    res_id: str | None
+    ws_id: str | None = None
+    key_hash: str | None = None
+    gen_id: str | None = None
+    benchmark_id: str | None = None
+    other_gen_ids: frozenset[str] = frozenset()
+    other_benchmark_ids: frozenset[str] = frozenset()
+
+
+def _ensure_target_scope(
+    scope: _TargetScope | None, auth_id: str | None, res_id: str | None,
+) -> _TargetScope:
+    if scope is not None:
+        return scope
+    gen_id = async_v1.generation_id_for_authorization(auth_id) if auth_id is not None else None
+    bench_id = _benchmark_id_for_generation(gen_id) if gen_id is not None else None
+    return _TargetScope(auth_id=auth_id, res_id=res_id, gen_id=gen_id, benchmark_id=bench_id)
+
+
+def _snapshot_other_auth_ids(db: Any, auth_id: str | None) -> frozenset[str]:
+    if db is None:
+        return frozenset()
+    found: set[str] = set()
+    for aid in getattr(db, "gateway_authorizations", {}):
+        aid_s = str(aid)
+        if aid_s != auth_id:
+            found.add(aid_s)
+    rows = getattr(db, "rows", None)
+    if isinstance(rows, Mapping):
+        for ekind, eid in rows:
+            if ekind == "gateway_authorization" and str(eid) != auth_id:
+                found.add(str(eid))
+    return frozenset(found)
+
+
+def _build_target_scope(
+    db: Any,
+    auth_id: str | None,
+    res_id: str | None,
+    *,
+    fallback_ws_id: str | None = None,
+    fallback_key_hash: str | None = None,
+    pre_other_auth_ids: frozenset[str] = frozenset(),
+    pre_gen_ids: frozenset[str] = frozenset(),
+    commits: Sequence[_ObservedCommit] = (),
+) -> _TargetScope:
+    ws_id: Any = fallback_ws_id
+    key_hash: Any = fallback_key_hash
     if db is not None:
         if res_id is not None and res_id in getattr(db, "reservations", {}):
             res_r = db.reservations[res_id]
-            ws_id = res_r.get("workspace_id")
-            key_hash = res_r.get("key_hash")
+            ws_id = ws_id if ws_id is not None else res_r.get("workspace_id")
+            key_hash = key_hash if key_hash is not None else res_r.get("key_hash")
         if auth_id is not None and auth_id in getattr(db, "gateway_authorizations", {}):
             auth_r = db.gateway_authorizations[auth_id]
-            if ws_id is None:
-                ws_id = auth_r.get("workspace_id")
-            if key_hash is None:
-                key_hash = auth_r.get("key_hash")
-    return (None if ws_id is None else str(ws_id)), (None if key_hash is None else str(key_hash))
+            ws_id = ws_id if ws_id is not None else auth_r.get("workspace_id")
+            key_hash = key_hash if key_hash is not None else auth_r.get("key_hash")
+        if auth_id is not None and (ws_id is None or key_hash is None):
+            rows = getattr(db, "rows", None)
+            legacy_a = rows.get(("gateway_authorization", auth_id)) if isinstance(rows, Mapping) else None
+            if legacy_a is not None and hasattr(legacy_a, "body") and type(legacy_a.body) is str:
+                try:
+                    decoded_a = json.loads(legacy_a.body)
+                except ValueError:
+                    decoded_a = None
+                if isinstance(decoded_a, dict):
+                    ws_id = ws_id if ws_id is not None else decoded_a.get("workspace_id")
+                    key_hash = key_hash if key_hash is not None else decoded_a.get("key_hash")
+    gen_id = async_v1.generation_id_for_authorization(auth_id) if auth_id is not None else None
+    bench_id = _benchmark_id_for_generation(gen_id) if gen_id is not None else None
+    other_auths: set[str] = set(pre_other_auth_ids)
+    other_gens: set[str] = {gid for gid in pre_gen_ids if gid != gen_id}
+    for commit in commits:
+        actor = commit.call_actor or commit.booking_actor
+        if not commit.independent and (commit.owner is None or actor != "worker"):
+            continue
+        for t in commit.transitions:
+            if t.authorization_id is not None and t.authorization_id != auth_id:
+                other_auths.add(t.authorization_id)
+        for aid in commit.auth_written:
+            if aid != auth_id:
+                other_auths.add(aid)
+        for aid, _ik in commit.outbox_written:
+            if aid != auth_id:
+                other_auths.add(aid)
+        for ekind, eid in commit.entity_keys:
+            if ekind == "gateway_authorization" and eid != auth_id:
+                other_auths.add(eid)
+        if commit.independent:
+            for gid in commit.gen_rows:
+                if gid != gen_id:
+                    other_gens.add(gid)
+    for aid in other_auths:
+        og = async_v1.generation_id_for_authorization(aid)
+        if og != gen_id:
+            other_gens.add(og)
+    other_benches = {_benchmark_id_for_generation(gid) for gid in other_gens}
+    if bench_id is not None:
+        other_benches.discard(bench_id)
+    return _TargetScope(
+        auth_id=auth_id,
+        res_id=res_id,
+        ws_id=None if ws_id is None else str(ws_id),
+        key_hash=None if key_hash is None else str(key_hash),
+        gen_id=gen_id,
+        benchmark_id=bench_id,
+        other_gen_ids=frozenset(other_gens),
+        other_benchmark_ids=frozenset(other_benches),
+    )
+
+
+def _verify_commit_scope(
+    commits: Sequence[_ObservedCommit], *, scope: _TargetScope, case_id: str,
+) -> None:
+    """Reject owned target commits writing uncaptured tables or non-target identities."""
+    for commit in commits:
+        if commit.owner is None or commit.independent or _is_unrelated_commit(commit, scope):
+            continue
+        ctx = (case_id, commit.owner, commit.seq)
+        assert not commit.other_writes, (*ctx, "owned commit wrote uncaptured table", commit.other_writes)
+        for a_k in sorted(commit.auth_written):
+            assert scope.auth_id is not None and a_k == scope.auth_id, (
+                *ctx, "owned commit wrote unexpected authorization", scope.auth_id, a_k,
+            )
+        for r_k in sorted(commit.res_written):
+            assert scope.res_id is not None and r_k == scope.res_id, (
+                *ctx, "owned commit wrote unexpected reservation", scope.res_id, r_k,
+            )
+        for ob_k in sorted(commit.outbox_written):
+            assert scope.auth_id is not None and ob_k[0] == scope.auth_id, (
+                *ctx, "owned commit wrote unexpected outbox row", scope.auth_id, ob_k,
+            )
+        for gid in sorted(commit.gen_rows):
+            assert scope.gen_id is not None and gid == scope.gen_id, (
+                *ctx, "owned commit wrote unexpected generation", scope.gen_id, gid,
+            )
+        for row in commit.activity_inserts:
+            eid = row.get("event_id")
+            assert scope.gen_id is not None and eid == scope.gen_id, (
+                *ctx, "owned commit wrote unexpected activity event (expected generation_id)", scope.gen_id, eid,
+            )
+        for row in commit.benchmark_inserts:
+            eid = row.get("event_id")
+            assert scope.benchmark_id is not None and eid == scope.benchmark_id, (
+                *ctx, "owned commit wrote unexpected benchmark event", scope.benchmark_id, eid,
+            )
+        for ekind, eid in sorted(commit.entity_keys):
+            if ekind == "gateway_authorization":
+                assert scope.auth_id is not None and eid == scope.auth_id, (
+                    *ctx, "owned commit wrote unexpected legacy authorization", scope.auth_id, eid,
+                )
+            elif ekind == "generation":
+                assert scope.gen_id is not None and eid == scope.gen_id, (
+                    *ctx, "owned commit wrote unexpected legacy generation", scope.gen_id, eid,
+                )
+            elif ekind == "generation_by_workspace":
+                assert scope.gen_id is not None and scope.gen_id in eid, (
+                    *ctx, "owned commit wrote unexpected legacy generation index", scope.gen_id, eid,
+                )
 
 
 def _verify_commit_ownership(
     commits: Sequence[_ObservedCommit],
     *,
-    auth_id: str | None,
-    res_id: str | None,
-    ws_id: str | None,
-    key_hash: str | None,
+    scope: _TargetScope,
     case_id: str,
 ) -> None:
     """Reject any unrecognized (non-independent, owner=None) commit touching the target's managed rows."""
-    gen_id = async_v1.generation_id_for_authorization(auth_id) if auth_id is not None else None
+    auth_id, res_id, ws_id, key_hash = scope.auth_id, scope.res_id, scope.ws_id, scope.key_hash
+    gen_id, bench_id = scope.gen_id, scope.benchmark_id
     for commit in commits:
         if commit.owner is not None or commit.independent:
             continue
@@ -1666,17 +2109,14 @@ def _verify_commit_ownership(
                     touched.append(("tr_operational_analytics_outbox", eid))
         for row in commit.benchmark_inserts:
             eid = row.get("event_id")
-            if auth_id is None:
+            if bench_id is None or eid == bench_id:
                 touched.append(("tr_analytics_outbox", eid))
             elif type(row.get("payload")) is str:
                 try:
                     decoded = json.loads(row["payload"])
                 except ValueError:
                     decoded = None
-                if isinstance(decoded, dict) and (
-                    decoded.get("authorization_id") == auth_id
-                    or (ws_id is not None and decoded.get("workspace_id") == ws_id)
-                ):
+                if isinstance(decoded, dict) and ws_id is not None and decoded.get("workspace_id") == ws_id:
                     touched.append(("tr_analytics_outbox", eid))
         for c_ws, shard in set(commit.credit_pre) | set(commit.credit_post) | set(commit.credit_updated_at_written):
             if ws_id is None or c_ws == ws_id:
@@ -1697,9 +2137,13 @@ def _verify_commit_ownership(
             elif ekind == "generation" and (gen_id is None or eid == gen_id):
                 touched.append(("tr_entities", ekind, eid))
             elif ekind == "generation_by_workspace" and (
-                ws_id is None or eid.startswith(f"{ws_id}:") or (gen_id is not None and gen_id in eid)
+                ws_id is None
+                or eid.startswith((f"{ws_id}#", f"{ws_id}:"))
+                or (gen_id is not None and gen_id in eid)
             ):
                 touched.append(("tr_entities", ekind, eid))
+        for item in commit.other_writes:
+            touched.append(item)
         if touched:
             raise AssertionError((
                 case_id, "unrecognized transaction wrote target managed rows",
@@ -1719,10 +2163,12 @@ def _verify_auth_res_transitions(
     res_id: str | None,
     pre_gateway_request_id: Any,
     case_id: str,
+    scope: _TargetScope | None = None,
 ) -> None:
     """Verify every intermediate owned write to the target authorization and reservation rows."""
     if db is None:
         return
+    resolved_scope = _ensure_target_scope(scope, auth_id, res_id)
     tracked_auth: Any = _MISSING
     tracked_res: Any = _MISSING
     for commit in commits:
@@ -1740,7 +2186,7 @@ def _verify_auth_res_transitions(
                 assert _row_dict_same(tracked_auth, pre_a), (
                     case_id, "authorization", "changed between commits", commit.seq,
                 )
-            if not commit.independent and not _is_unrelated_settlement_commit(commit, auth_id=auth_id, res_id=res_id):
+            if not commit.independent and not _is_unrelated_commit(commit, resolved_scope):
                 assert post_a is not None, (case_id, "owned commit deleted target authorization", commit.owner, commit.seq)
                 _extract_authorization_row(auth_id, post_a, expected_gateway_request_id=pre_gateway_request_id)
                 if pre_a is not None:
@@ -1764,7 +2210,7 @@ def _verify_auth_res_transitions(
                 assert _row_dict_same(tracked_res, pre_r), (
                     case_id, "reservation", "changed between commits", commit.seq,
                 )
-            if not commit.independent and not _is_unrelated_settlement_commit(commit, auth_id=auth_id, res_id=res_id):
+            if not commit.independent and not _is_unrelated_commit(commit, resolved_scope):
                 assert post_r is not None, (case_id, "owned commit deleted target reservation", commit.owner, commit.seq)
                 if pre_r is not None:
                     is_settle = commit.owner in _FINALIZER_OWNERS and pre_r.get("settled") is not True and post_r.get("settled") is True
@@ -1804,14 +2250,39 @@ def _verify_outbox_transitions(
     kind: str,
     extracted_outbox: dict[str, Any] | None,
     case_id: str,
-) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-    """Verify per-commit owned outbox transitions and capture overwritten intermediate rows."""
+    pre_outbox_rows: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
+    db: Any = None,
+    scope: _TargetScope | None = None,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Verify per-commit owned outbox transitions and capture overwritten and sibling rows."""
     if auth_id is None:
-        return None, []
+        return None, [], []
+    resolved_scope = _ensure_target_scope(scope, auth_id, res_id)
     target_key = (auth_id, kind)
     raw_enqueued: list[dict[str, Any]] = []
     target_writes: list[tuple[int, _ObservedCommit, Mapping[str, Any] | None, Mapping[str, Any] | None]] = []
+    sibling_changes: list[dict[str, Any]] = []
+    tracked_outbox: dict[tuple[str, str], dict[str, Any]] | None = (
+        {ob_k: dict(row) for ob_k, row in pre_outbox_rows.items() if ob_k[0] == auth_id}
+        if pre_outbox_rows is not None
+        else None
+    )
     for commit in commits:
+        if tracked_outbox is not None:
+            for ob_k in sorted(k for k in (set(commit.outbox_pre) | set(commit.outbox_post)) if k[0] == auth_id):
+                pre_t = commit.outbox_pre.get(ob_k)
+                post_t = commit.outbox_post.get(ob_k)
+                if pre_t is not None:
+                    assert ob_k in tracked_outbox, (case_id, "outbox", ob_k, "created without commit")
+                    assert _row_dict_same(tracked_outbox[ob_k], pre_t), (
+                        case_id, "outbox", ob_k, "changed between commits", tracked_outbox[ob_k], pre_t,
+                    )
+                elif post_t is not None:
+                    assert ob_k not in tracked_outbox, (case_id, "outbox", ob_k, "deleted without commit")
+                if post_t is not None:
+                    tracked_outbox[ob_k] = dict(post_t)
+                else:
+                    tracked_outbox.pop(ob_k, None)
         if target_key in commit.outbox_pre or target_key in commit.outbox_post:
             target_writes.append((
                 len(target_writes), commit, commit.outbox_pre.get(target_key), commit.outbox_post.get(target_key),
@@ -1821,13 +2292,25 @@ def _verify_outbox_transitions(
                 case_id, "unrecognized transaction wrote target outbox row", commit.seq,
             )
             continue
-        if commit.independent or _is_unrelated_settlement_commit(commit, auth_id=auth_id, res_id=res_id):
+        if commit.independent or _is_unrelated_commit(commit, resolved_scope):
             continue
         for ob_k in sorted(set(commit.outbox_pre) | set(commit.outbox_post)):
             if ob_k[0] != auth_id:
                 continue
             pre_row = commit.outbox_pre.get(ob_k)
             post_row = commit.outbox_post.get(ob_k)
+            if post_row is not None:
+                extra_cols = sorted(set(post_row) - _OUTBOX_ROW_COL_SET)
+                assert not extra_cols, (case_id, "outbox", ob_k, "unexpected columns", extra_cols)
+            if ob_k != target_key and (
+                pre_row is None or post_row is None or not _row_dict_same(pre_row, post_row)
+            ):
+                sibling_changes.append({
+                    "intent_kind": ob_k[1],
+                    "owner": commit.owner,
+                    "before": _extract_outbox_row(pre_row),
+                    "after": _extract_outbox_row(post_row),
+                })
             if pre_row is None and post_row is not None and commit.owner in _HANDLER_ENQUEUE_OWNERS and ob_k == target_key:
                 raw_enqueued.append(dict(post_row))
                 continue
@@ -1919,6 +2402,17 @@ def _verify_outbox_transitions(
                     | _AUTO_REFILL_OUTBOX_COLS,
                     context=ctx,
                 )
+            else:
+                raise AssertionError((*ctx, "unexpected owner wrote outbox row"))
+    if tracked_outbox is not None and db is not None and hasattr(db, "settle_outbox"):
+        cur_outbox = {ob_k: row for ob_k, row in db.settle_outbox.items() if ob_k[0] == auth_id}
+        assert set(cur_outbox) == set(tracked_outbox), (
+            case_id, "outbox", "row set changed without commit", sorted(tracked_outbox), sorted(cur_outbox),
+        )
+        for ob_k, cur_row in cur_outbox.items():
+            assert _row_dict_same(tracked_outbox[ob_k], cur_row), (
+                case_id, "outbox", ob_k, "changed without commit", tracked_outbox[ob_k], cur_row,
+            )
     assert len(raw_enqueued) <= 1, (case_id, "multiple handler-owned enqueue inserts observed", len(raw_enqueued))
     enqueued_outbox_row: dict[str, Any] | None = None
     if raw_enqueued:
@@ -1928,9 +2422,15 @@ def _verify_outbox_transitions(
     replaced_outbox_rows: list[dict[str, Any]] = []
     final_canon = _canonical_json(extracted_outbox)
     for idx, commit, pre_ob_row, post_ob_row in target_writes:
-        if commit.owner is None or commit.independent or post_ob_row is None:
+        if commit.owner is None or commit.independent:
             continue
-        if _is_unrelated_settlement_commit(commit, auth_id=auth_id, res_id=res_id):
+        if _is_unrelated_commit(commit, resolved_scope):
+            continue
+        if post_ob_row is None:
+            if pre_ob_row is not None:
+                deleted_row = _extract_outbox_row(pre_ob_row)
+                if deleted_row is not None:
+                    replaced_outbox_rows.append({"deleted": deleted_row})
             continue
         if pre_ob_row is None and commit.owner in _HANDLER_ENQUEUE_OWNERS:
             continue
@@ -1949,31 +2449,66 @@ def _verify_outbox_transitions(
         extracted_mid = _extract_outbox_row(post_ob_row)
         if extracted_mid is not None and _canonical_json(extracted_mid) != final_canon:
             replaced_outbox_rows.append(extracted_mid)
-    return enqueued_outbox_row, replaced_outbox_rows
+    return enqueued_outbox_row, replaced_outbox_rows, sibling_changes
 
 
 def _collect_replaced_generations(
     commits: Sequence[_ObservedCommit],
     *,
     db: Any,
-    auth_id: str | None,
-    res_id: str | None,
+    scope: _TargetScope,
+    pre_gen_ids: frozenset[str],
     case_id: str,
-) -> list[dict[str, Any]]:
-    """Validate every committed generation write and return any earlier write replaced with different content."""
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+    """Validate committed generation writes; return `(replaced, independent_gens, missing_at_finalization)`."""
     if db is None:
-        return []
+        return [], [], False
     writes_by_gid: dict[str, list[dict[str, Any]]] = {}
-    gen_target = async_v1.generation_id_for_authorization(auth_id) if auth_id is not None else None
+    independent_gids: set[str] = set()
+    gen_target = scope.gen_id
+    pre_had_target_gen = gen_target is not None and gen_target in pre_gen_ids
+    saw_target_finalization = False
+    finalized_without_gen = False
+    expected_gen_at_finalization = False
+    repaired_target_gen_after_finalize = False
     for commit in commits:
         if commit.owner is None and not commit.independent:
             assert not any(gen_target is None or gid == gen_target for gid in commit.gen_rows), (
                 case_id, "unrecognized transaction wrote target generation", commit.seq,
             )
             continue
-        if commit.independent or _is_unrelated_settlement_commit(commit, auth_id=auth_id, res_id=res_id):
+        if commit.independent or _is_unrelated_commit(commit, scope):
+            for gid, gen_row in sorted(commit.gen_rows.items()):
+                if not commit.independent:
+                    extra_cols = sorted(set(gen_row) - _GENERATION_KNOWN_COLS)
+                    assert not extra_cols, (case_id, "generation", gid, "unexpected columns", extra_cols)
+                    _extract_generation_row(gid, gen_row)
+                if gid != gen_target:
+                    independent_gids.add(gid)
             continue
+        is_target_finalization = commit.owner in _FINALIZER_OWNERS and any(
+            _matches_target_identity(t.authorization_id, t.reservation_id, auth_id=scope.auth_id, res_id=scope.res_id)
+            for t in commit.transitions
+        )
+        if is_target_finalization:
+            saw_target_finalization = True
+            wrote_target_gen = gen_target is not None and gen_target in commit.gen_rows
+            if not pre_had_target_gen and not wrote_target_gen:
+                finalized_without_gen = True
+            if commit.expect_generation_at_commit:
+                expected_gen_at_finalization = True
+        elif (
+            commit.owner == "repair_delivery"
+            and saw_target_finalization
+            and finalized_without_gen
+            and gen_target is not None
+            and gen_target in commit.gen_rows
+        ):
+            repaired_target_gen_after_finalize = True
         for gid, gen_row in sorted(commit.gen_rows.items()):
+            assert gen_target is not None and gid == gen_target, (
+                case_id, "generation", "unexpected generation written for target", gen_target, gid, commit.owner, commit.seq,
+            )
             extra_cols = sorted(set(gen_row) - _GENERATION_KNOWN_COLS)
             assert not extra_cols, (case_id, "generation", gid, "unexpected columns", extra_cols)
             writes_by_gid.setdefault(gid, []).append(gen_row)
@@ -1998,7 +2533,22 @@ def _collect_replaced_generations(
                 if raw_payload != final_raw:
                     entry["payload_raw_sha256"] = hashlib.sha256(raw_payload.encode("utf-8")).hexdigest()
                 replaced.append(entry)
-    return replaced
+    independent_gens: list[dict[str, Any]] = []
+    for gid, gen_row in sorted(db.generation_records.items()):
+        gid_s = str(gid)
+        if gid_s == gen_target:
+            continue
+        if gid_s in independent_gids:
+            extracted_ind, _raw = _extract_generation_row(gid_s, gen_row)
+            independent_gens.append(extracted_ind)
+        else:
+            assert gid_s in pre_gen_ids, (
+                case_id, "generation", gid_s, "unexpected non-target generation present",
+            )
+    missing_at_finalization = finalized_without_gen and (
+        expected_gen_at_finalization or repaired_target_gen_after_finalize
+    )
+    return replaced, independent_gens, missing_at_finalization
 
 
 def _verify_append_only_outboxes(
@@ -2068,25 +2618,26 @@ def _extract_outbox_events(
     return events
 
 
-def _extract_activity_events(db: Any) -> list[dict[str, Any]]:
-    if db is None or not db.operational_analytics_outbox:
-        return []
-    return _extract_outbox_events(
-        db.operational_analytics_outbox,
-        payload_id_key="generation_id",
-        shard_fn=operational_analytics_shard,
-        expected_kind="activity",
+def _partition_outbox_events(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    pre_count: int,
+    target_event_id: str | None,
+    payload_id_key: str,
+    shard_fn: Any,
+    expected_kind: str | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    extracted = _extract_outbox_events(
+        rows, payload_id_key=payload_id_key, shard_fn=shard_fn, expected_kind=expected_kind,
     )
-
-
-def _extract_benchmark_events(db: Any) -> list[dict[str, Any]]:
-    if db is None or not db.analytics_outbox:
-        return []
-    return _extract_outbox_events(
-        db.analytics_outbox,
-        payload_id_key="id",
-        shard_fn=analytics_outbox_shard,
-    )
+    target_events: list[dict[str, Any]] = []
+    other_events: list[dict[str, Any]] = []
+    for idx, item in enumerate(extracted):
+        if target_event_id is not None and item["event_id"] == target_event_id:
+            target_events.append(item)
+        elif idx >= pre_count:
+            other_events.append(item)
+    return target_events, other_events
 
 
 def _encode_body_fields(body_obj: Any) -> dict[str, Any]:
@@ -2265,6 +2816,7 @@ class _BookingCallState:
     reap_pass_timestamp: dt.datetime | None = None
     reap_clock_window: tuple[dt.datetime, dt.datetime] | None = None
     key_usage: int = 0
+    expect_generation_at_commit: bool = False
     shard_counts: list[tuple[str, int]] = field(default_factory=list)
     committed_transitions: list[_SettlementTransition] = field(default_factory=list)
 
@@ -2278,6 +2830,7 @@ class _CapturedBookingContext:
     reap_pass_timestamp: dt.datetime | None = None
     reap_clock_window: tuple[dt.datetime, dt.datetime] | None = None
     key_usage: int = 0
+    expect_generation_at_commit: bool = False
     shard_counts: tuple[tuple[str, int], ...] = ()
 
 
@@ -2301,6 +2854,8 @@ class _CommitCapture:
     ws_written: frozenset[str]
     entity_keys: frozenset[tuple[str, str]]
     trust_workspaces: frozenset[str]
+    other_writes: tuple[tuple[Any, ...], ...] = ()
+    call_actor: str | None = None
 
 
 def _matches_target_identity(
@@ -2309,23 +2864,60 @@ def _matches_target_identity(
     return (auth_id is not None and b_aid == auth_id) or (res_id is not None and b_rid == res_id)
 
 
-def _is_unrelated_settlement_commit(
-    commit: _ObservedCommit, *, auth_id: str | None, res_id: str | None,
-) -> bool:
-    """Return True for a non-request settlement commit touching no row of the target identity."""
-    if not commit.transitions or commit.booking_actor == "request":
+def _is_unrelated_commit(commit: _ObservedCommit, scope: _TargetScope) -> bool:
+    """Return True for a worker commit belonging solely to a known non-target identity."""
+    if commit.independent:
         return False
-    if auth_id is not None:
-        if auth_id in commit.auth_written or any(aid == auth_id for aid, _ik in commit.outbox_written):
-            return False
-        if async_v1.generation_id_for_authorization(auth_id) in commit.gen_rows:
-            return False
-    if res_id is not None and res_id in commit.res_written:
+    actor = commit.call_actor or commit.booking_actor
+    if commit.owner is None or actor != "worker":
         return False
-    return all(
-        not _matches_target_identity(t.authorization_id, t.reservation_id, auth_id=auth_id, res_id=res_id)
+    if scope.auth_id is not None:
+        if scope.auth_id in commit.auth_written or any(aid == scope.auth_id for aid, _ik in commit.outbox_written):
+            return False
+        if ("gateway_authorization", scope.auth_id) in commit.entity_keys:
+            return False
+    if scope.res_id is not None and scope.res_id in commit.res_written:
+        return False
+    if scope.gen_id is not None:
+        if scope.gen_id in commit.gen_rows or ("generation", scope.gen_id) in commit.entity_keys:
+            return False
+        if any(row.get("event_id") == scope.gen_id for row in commit.activity_inserts):
+            return False
+        if any(ek == "generation_by_workspace" and scope.gen_id in eid for ek, eid in commit.entity_keys):
+            return False
+    if scope.benchmark_id is not None and any(
+        row.get("event_id") == scope.benchmark_id for row in commit.benchmark_inserts
+    ):
+        return False
+    if any(
+        _matches_target_identity(t.authorization_id, t.reservation_id, auth_id=scope.auth_id, res_id=scope.res_id)
         for t in commit.transitions
+    ):
+        return False
+    if commit.other_writes:
+        return False
+    has_other_identity = bool(
+        commit.transitions
+        or commit.auth_written
+        or commit.res_written
+        or commit.outbox_written
+        or any(ek in _LEGACY_ENTITY_KINDS for ek, _eid in commit.entity_keys)
+        or (commit.gen_rows and all(gid in scope.other_gen_ids for gid in commit.gen_rows))
+        or (commit.activity_inserts and all(row.get("event_id") in scope.other_gen_ids for row in commit.activity_inserts))
+        or (
+            commit.benchmark_inserts
+            and all(row.get("event_id") in scope.other_benchmark_ids for row in commit.benchmark_inserts)
+        )
     )
+    if not has_other_identity:
+        return False
+    if any(gid not in scope.other_gen_ids for gid in commit.gen_rows):
+        return False
+    if any(row.get("event_id") not in scope.other_gen_ids for row in commit.activity_inserts):
+        return False
+    if any(row.get("event_id") not in scope.other_benchmark_ids for row in commit.benchmark_inserts):
+        return False
+    return True
 
 
 def _extract_settlement_transitions(
@@ -2338,6 +2930,9 @@ def _extract_settlement_transitions(
     pre_res_tbl: Mapping[str, Mapping[str, Any]],
     post_res_tbl: Mapping[str, Mapping[str, Any]],
     existing_auths: Mapping[str, Mapping[str, Any]],
+    entity_keys: frozenset[tuple[str, str]] = frozenset(),
+    pre_rows: Mapping[tuple[str, str], Any] | None = None,
+    post_rows: Mapping[tuple[str, str], Any] | None = None,
 ) -> tuple[tuple[_SettlementTransition, ...], tuple[tuple[str, str], ...]]:
     """Pair committed settled False->True transitions across authorizations and reservations."""
     settled_auths: dict[str, str | None] = {}
@@ -2354,6 +2949,22 @@ def _extract_settlement_transitions(
             if rid_val is None and pre_row is not None:
                 rid_val = pre_row.get("reservation_id")
             settled_auths[a_k] = None if rid_val is None else str(rid_val)
+    for ekind, eid in sorted(entity_keys):
+        if ekind != "gateway_authorization" or eid in settled_auths:
+            continue
+        pre_ent = pre_rows.get((ekind, eid)) if pre_rows is not None else None
+        post_ent = post_rows.get((ekind, eid)) if post_rows is not None else None
+        pre_doc = json.loads(pre_ent.body) if (pre_ent is not None and type(getattr(pre_ent, "body", None)) is str) else None
+        post_doc = json.loads(post_ent.body) if (post_ent is not None and type(getattr(post_ent, "body", None)) is str) else None
+        was = isinstance(pre_doc, dict) and pre_doc.get("settled") is True
+        now = isinstance(post_doc, dict) and post_doc.get("settled") is True
+        if isinstance(post_doc, dict) and was and not now:
+            unsettled_rows.append(("legacy_authorization", eid))
+        elif isinstance(post_doc, dict) and not was and now:
+            rid_val = post_doc.get("credit_reservation_id")
+            if rid_val is None and isinstance(pre_doc, dict):
+                rid_val = pre_doc.get("credit_reservation_id")
+            settled_auths[eid] = None if rid_val is None else str(rid_val)
     settled_res: dict[str, str | None] = {}
     for r_k in sorted(res_keys):
         pre_row = pre_res_tbl.get(r_k)
@@ -2400,14 +3011,65 @@ def _extract_settlement_transitions(
     return tuple(transitions), tuple(unsettled_rows)
 
 
+@dataclass
+class _ScopedClaim:
+    in_run: bool = False
+    committed: bool = False
+
+
+@dataclass
+class _OutboxCallTracker:
+    owner: str
+    committed_updates: int = 0
+    committed_done: bool = False
+
+
+@dataclass(frozen=True)
+class _TxnRunScope:
+    independent: bool
+    ind_claim: _ScopedClaim | None
+    enq_claim: _ScopedClaim | None
+    explicit_actor: str | None
+    in_request_handler: bool
+    booking_call: Any
+    mark_iso: str | None
+    outbox_op_iso: tuple[str, str] | None
+    claim_args: tuple[str, str, str, str] | None
+    active_op: Any
+    outbox_call: _OutboxCallTracker | None = None
+
+
+def _active_claim(local: threading.local, cv: ContextVar[object | None]) -> _ScopedClaim | None:
+    entry = getattr(local, "entry", None)
+    if entry is None:
+        return None
+    tok, claim = entry
+    if cv.get() is not tok or claim.in_run or claim.committed:
+        return None
+    return claim
+
+
+@contextmanager
+def _bind_claim(
+    local: threading.local, cv: ContextVar[object | None], claim: _ScopedClaim | None,
+) -> Iterator[None]:
+    prev = getattr(local, "entry", None)
+    tok = object() if claim is not None else None
+    local.entry = (tok, claim) if claim is not None else None
+    cv_tok = cv.set(tok)
+    try:
+        yield
+    finally:
+        cv.reset(cv_tok)
+        local.entry = prev
+
+
 def _is_enqueue_scope_active() -> bool:
-    tok = getattr(_ENQUEUE_SCOPE, "token", None)
-    return tok is not None and _ENQUEUE_SCOPE_TOKEN.get() is tok
+    return _active_claim(_ENQUEUE_SCOPE, _ENQUEUE_SCOPE_TOKEN) is not None
 
 
 def _is_independent_transaction() -> bool:
-    tok = getattr(_INDEPENDENT_TXN, "token", None)
-    return tok is not None and _INDEPENDENT_TXN_TOKEN.get() is tok
+    return _active_claim(_INDEPENDENT_TXN, _INDEPENDENT_TXN_TOKEN) is not None
 
 
 @dataclass(frozen=True)
@@ -2433,7 +3095,9 @@ class _ObservedCommit:
     transitions: tuple[_SettlementTransition, ...] = ()
     unsettled_rows: tuple[tuple[str, str], ...] = ()
     booking_actor: str | None = None
+    call_actor: str | None = None
     gen_rows: dict[str, dict[str, Any]] = field(default_factory=dict)
+    expect_generation_at_commit: bool = False
     activity_inserts: tuple[dict[str, Any], ...] = ()
     benchmark_inserts: tuple[dict[str, Any], ...] = ()
     credit_pre: dict[tuple[str, int], dict[str, Any]] = field(default_factory=dict)
@@ -2452,6 +3116,12 @@ class _ObservedCommit:
     ws_entity_written: frozenset[str] = frozenset()
     ws_updated_at_written: dict[str, tuple[Any, ...]] = field(default_factory=dict)
     entity_keys: frozenset[tuple[str, str]] = frozenset()
+    entity_pre: dict[tuple[str, str], tuple[int, Any, str | None]] = field(default_factory=dict)
+    entity_post: dict[tuple[str, str], tuple[int, Any, str | None]] = field(default_factory=dict)
+    entity_updated_at_written: dict[tuple[str, str], tuple[Any, ...]] = field(default_factory=dict)
+    credit_extra_changed: tuple[tuple[str, int, str, Any, Any], ...] = ()
+    trust_nonclaim_writes: tuple[tuple[str, str, str], ...] = ()
+    other_writes: tuple[tuple[Any, ...], ...] = ()
     trust_workspaces: frozenset[str] = frozenset()
     release_credit_calls: tuple[_ReleaseCreditCall, ...] = ()
     op_kind: str | None = None
@@ -2486,22 +3156,13 @@ def _clear_booking_actor() -> Iterator[None]:
     actor_token = _BOOKING_ACTOR.set(None)
     req_token = _IN_REQUEST_HANDLER.set(False)
     tls_token = _TLS_TOKENS.set(frozenset())
-    enq_cv_token = _ENQUEUE_SCOPE_TOKEN.set(None)
-    ind_cv_token = _INDEPENDENT_TXN_TOKEN.set(None)
-    prev_tok = getattr(_ENQUEUE_SCOPE, "token", None)
     prev_suppressed = getattr(_ENQUEUE_SCOPE, "suppressed", False)
-    prev_ind = getattr(_INDEPENDENT_TXN, "token", None)
-    _ENQUEUE_SCOPE.token = None
     _ENQUEUE_SCOPE.suppressed = True
-    _INDEPENDENT_TXN.token = None
     try:
-        yield
+        with _bind_claim(_ENQUEUE_SCOPE, _ENQUEUE_SCOPE_TOKEN, None), _bind_claim(_INDEPENDENT_TXN, _INDEPENDENT_TXN_TOKEN, None):
+            yield
     finally:
-        _INDEPENDENT_TXN.token = prev_ind
-        _ENQUEUE_SCOPE.token = prev_tok
         _ENQUEUE_SCOPE.suppressed = prev_suppressed
-        _INDEPENDENT_TXN_TOKEN.reset(ind_cv_token)
-        _ENQUEUE_SCOPE_TOKEN.reset(enq_cv_token)
         _TLS_TOKENS.reset(tls_token)
         _IN_REQUEST_HANDLER.reset(req_token)
         _BOOKING_ACTOR.reset(actor_token)
@@ -2509,17 +3170,9 @@ def _clear_booking_actor() -> Iterator[None]:
 
 @contextmanager
 def _independent_transaction() -> Iterator[None]:
-    """Mark commits executed directly in this block as explicitly declared independent transactions."""
-    with _clear_booking_actor():
-        tok = object()
-        prev = getattr(_INDEPENDENT_TXN, "token", None)
-        _INDEPENDENT_TXN.token = tok
-        cv_tok = _INDEPENDENT_TXN_TOKEN.set(tok)
-        try:
-            yield
-        finally:
-            _INDEPENDENT_TXN_TOKEN.reset(cv_tok)
-            _INDEPENDENT_TXN.token = prev
+    """Bind an explicit independent exemption to the single transaction or batch declared in this block."""
+    with _clear_booking_actor(), _bind_claim(_INDEPENDENT_TXN, _INDEPENDENT_TXN_TOKEN, _ScopedClaim()):
+        yield
 
 
 def _wrap_booking_actor(actor: str, fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -2772,6 +3425,48 @@ def _observe_money_bookings(
 
     txn_rc_calls: weakref.WeakKeyDictionary[Any, list[_ReleaseCreditCall]] = weakref.WeakKeyDictionary()
     txn_mark_iso: weakref.WeakKeyDictionary[Any, tuple[str, str]] = weakref.WeakKeyDictionary()
+    run_scopes: dict[object, _TxnRunScope] = {}
+
+    @contextmanager
+    def _on_transaction_run(run_id: object, _fn: Any, _transaction_tag: str | None) -> Iterator[None]:
+        ind_claim = _active_claim(_INDEPENDENT_TXN, _INDEPENDENT_TXN_TOKEN)
+        enq_claim = _active_claim(_ENQUEUE_SCOPE, _ENQUEUE_SCOPE_TOKEN)
+        scope_obj = _TxnRunScope(
+            independent=ind_claim is not None,
+            ind_claim=ind_claim,
+            enq_claim=enq_claim,
+            explicit_actor=_BOOKING_ACTOR.get(),
+            in_request_handler=_IN_REQUEST_HANDLER.get(),
+            booking_call=_get_tls("booking_call"),
+            mark_iso=_get_tls("mark_iso"),
+            outbox_op_iso=_get_tls("outbox_op_iso"),
+            claim_args=_get_tls("claim_args"),
+            active_op=_get_tls("active_op"),
+            outbox_call=_get_tls("outbox_call"),
+        )
+        if ind_claim is not None:
+            ind_claim.in_run = True
+        if enq_claim is not None:
+            enq_claim.in_run = True
+        with lock:
+            run_scopes[run_id] = scope_obj
+        try:
+            with (
+                _tls_attr("booking_call", None),
+                _tls_attr("mark_iso", None),
+                _tls_attr("outbox_op_iso", None),
+                _tls_attr("claim_args", None),
+                _tls_attr("active_op", None),
+                _tls_attr("outbox_call", None),
+            ):
+                yield
+        finally:
+            with lock:
+                run_scopes.pop(run_id, None)
+            if enq_claim is not None:
+                enq_claim.in_run = False
+            if ind_claim is not None:
+                ind_claim.in_run = False
     apply_typed_code = inspect.unwrap(orig_apply_typed).__code__
     apply_leased_code = inspect.unwrap(settle_outbox_apply._apply_leased).__code__
     typed_gw_code = inspect.unwrap(SpannerStore.typed_finalize_gateway).__code__
@@ -2921,6 +3616,16 @@ def _observe_money_bookings(
             if apply_before is not None
             else None
         )
+        store_gen_enabled = (
+            bool(getattr(target_store, "_generation_records_enabled", False))
+            if target_store is not None
+            else False
+        )
+        tx_expect_gen = bool(
+            kwargs.get("success")
+            and kwargs.get("generation") is not None
+            and (bool(kwargs.get("persist_generation_record", False)) or store_gen_enabled)
+        )
         call_state = _BookingCallState(
             owner="typed_finalize",
             finalizer="typed",
@@ -2929,6 +3634,7 @@ def _observe_money_bookings(
             authorization_id=tx_auth_id,
             reservation_id=tx_res_id,
             utc_before=storage_gcp_authorize.utcnow(),
+            expect_generation_at_commit=tx_expect_gen,
         )
         with (
             _tls_attr("booking_call", call_state),
@@ -2998,6 +3704,11 @@ def _observe_money_bookings(
             reservation_id=None,
             utc_before=storage_gcp_authorize.utcnow(),
             key_usage=tx_key_usage,
+            expect_generation_at_commit=bool(
+                kwargs.get("success")
+                and (kwargs.get("generation") is not None or kwargs.get("outcome") == "reaped_snapshot")
+                and getattr(self, "_generation_records_enabled", False)
+            ),
             shard_counts=captured,
         )
         with (
@@ -3008,6 +3719,19 @@ def _observe_money_bookings(
             result = orig_leased_finalize(self, *args, **kwargs)
         auth_obj = result[1] if isinstance(result, tuple) and len(result) > 1 else None
         reported_settled = result is not None and getattr(result[0], "finalized", False) is True
+        if matches_store and reported_settled:
+            leased_err: AssertionError | None = None
+            if captured:
+                if len(captured) != 1:
+                    leased_err = AssertionError((tx_auth_id, "unexpected multiple shard-count reads", captured))
+                elif auth_obj is not None and captured[0][0] != auth_obj.key_hash:
+                    leased_err = AssertionError((tx_auth_id, captured[0], auth_obj.key_hash))
+            if leased_err is None and auth_obj is not None and tx_auth_id is not None and auth_obj.id != tx_auth_id:
+                leased_err = AssertionError((tx_auth_id, "returned authorization id mismatch", auth_obj.id))
+            if leased_err is not None:
+                with lock:
+                    unknown_errors.append(leased_err)
+                raise leased_err
         _reconcile_booking_return(
             call_state,
             reported_settled=reported_settled,
@@ -3087,28 +3811,66 @@ def _observe_money_bookings(
                     with lock:
                         txn_rc_calls.setdefault(transaction, []).append(rc_call)
 
+    def _reconcile_outbox_return(
+        self_obj: Any,
+        tracker: _OutboxCallTracker,
+        res: Any,
+        *,
+        done_only: bool = False,
+        allow_noop_true: bool = False,
+    ) -> None:
+        if not observing_commits or getattr(self_obj, "_database", None) is not target_db:
+            return
+        with lock:
+            did_write = tracker.committed_done if done_only else (tracker.committed_updates > 0)
+        reported = bool(res)
+        if (reported and not did_write and not allow_noop_true) or (not reported and did_write):
+            err = AssertionError(
+                f"{tracker.owner} return disagreed with committed outbox write "
+                f"(returned={res!r}, committed_updates={tracker.committed_updates}, "
+                f"committed_done={tracker.committed_done})"
+            )
+            with lock:
+                unknown_errors.append(err)
+            raise err
+
     def _wrapped_mark(self: Any, *args: Any, **kwargs: Any) -> Any:
-        with _tls_attr("mark_iso", storage_gcp_settle_outbox._iso_now()):
-            return orig_mark(self, *args, **kwargs)
+        tracker = _OutboxCallTracker("outbox_mark")
+        with _tls_attr("mark_iso", storage_gcp_settle_outbox._iso_now()), _tls_attr("outbox_call", tracker):
+            res = orig_mark(self, *args, **kwargs)
+        _reconcile_outbox_return(self, tracker, res, done_only=bool(kwargs.get("done", False)))
+        return res
 
     def _wrapped_claim_one(self: Any, row: Any, *, owner: str, lease_until: str) -> bool:
+        tracker = _OutboxCallTracker("outbox_claim")
         with (
             _tls_attr("outbox_op_iso", ("outbox_claim", storage_gcp_settle_outbox._iso_now())),
             _tls_attr("claim_args", (str(row.authorization_id), str(row.intent_kind), owner, lease_until)),
+            _tls_attr("outbox_call", tracker),
         ):
-            return bool(orig_claim_one(self, row, owner=owner, lease_until=lease_until))
+            res = bool(orig_claim_one(self, row, owner=owner, lease_until=lease_until))
+        _reconcile_outbox_return(self, tracker, res)
+        return res
 
     def _wrap_outbox_iso(owner_name: str, fn: Callable[..., Any]) -> Callable[..., Any]:
+        allow_noop_true = owner_name == "outbox_attach_refill"
+
         @functools.wraps(fn)
         def _wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
-            with _tls_attr("outbox_op_iso", (owner_name, storage_gcp_settle_outbox._iso_now())):
-                return fn(self, *args, **kwargs)
+            tracker = _OutboxCallTracker(owner_name)
+            with (
+                _tls_attr("outbox_op_iso", (owner_name, storage_gcp_settle_outbox._iso_now())),
+                _tls_attr("outbox_call", tracker),
+            ):
+                res = fn(self, *args, **kwargs)
+            _reconcile_outbox_return(self, tracker, res, allow_noop_true=allow_noop_true)
+            return res
 
         return _wrapped
 
     def _wrapped_mark_done_tx(transaction: Any, *args: Any, **kwargs: Any) -> Any:
         is_target = getattr(transaction, "db", None) is target_db
-        if is_target and _get_tls("mark_iso") is None:
+        if is_target:
             pending = getattr(transaction, "pending_writes", None)
             before_len = len(pending) if isinstance(pending, list) else -1
             iso_before = storage_gcp_settle_outbox._iso_now()
@@ -3125,8 +3887,14 @@ def _observe_money_bookings(
                         op[0] == "update_settle_outbox" and op[2].get("status") == "done"
                         for op in pending[before_len:]
                     )
-                    if returned and res:
-                        assert wrote_done, ("_mark_done_tx returned truthy without staging done write",)
+                    if returned and bool(res) != wrote_done:
+                        err = AssertionError(
+                            "_mark_done_tx return disagreed with staged done write "
+                            f"(returned={res!r}, wrote_done={wrote_done!r})"
+                        )
+                        with lock:
+                            unknown_errors.append(err)
+                        raise err
                     if wrote_done:
                         with lock:
                             txn_mark_iso[transaction] = (iso_before, iso_after)
@@ -3140,15 +3908,9 @@ def _observe_money_bookings(
     @functools.wraps(orig_handler_enqueue)
     def _wrapped_handler_enqueue(*args: Any, **kwargs: Any) -> Any:
         caller = sys._getframe(1).f_code
-        prev_tok = getattr(_ENQUEUE_SCOPE, "token", None)
-        tok = object() if (caller in _ENQUEUE_CALLERS and not getattr(_ENQUEUE_SCOPE, "suppressed", False)) else None
-        _ENQUEUE_SCOPE.token = tok
-        cv_tok = _ENQUEUE_SCOPE_TOKEN.set(tok)
-        try:
+        claim = _ScopedClaim() if (caller in _ENQUEUE_CALLERS and not getattr(_ENQUEUE_SCOPE, "suppressed", False)) else None
+        with _bind_claim(_ENQUEUE_SCOPE, _ENQUEUE_SCOPE_TOKEN, claim):
             return orig_handler_enqueue(*args, **kwargs)
-        finally:
-            _ENQUEUE_SCOPE_TOKEN.reset(cv_tok)
-            _ENQUEUE_SCOPE.token = prev_tok
 
     def _wrap_housekeeping(fn: Callable[..., Any]) -> Callable[..., Any]:
         @functools.wraps(fn)
@@ -3189,9 +3951,22 @@ def _observe_money_bookings(
 
         def _capture_commit(event: FakeCommit) -> _CommitCapture:
             # Runs synchronously inside FakeSpannerDatabase._commit_lock before queuing.
+            run_id = getattr(event.txn, "run_id", None)
             with lock:
                 rc_calls = tuple(txn_rc_calls.pop(event.txn, ()))
                 tx_iso = txn_mark_iso.pop(event.txn, None)
+                run_scope = run_scopes.get(run_id) if run_id is not None else None
+                if run_scope is not None and event.writes:
+                    if run_scope.ind_claim is not None:
+                        run_scope.ind_claim.committed = True
+                    if run_scope.enq_claim is not None:
+                        run_scope.enq_claim.committed = True
+                    if run_scope.outbox_call is not None:
+                        for w_op in event.writes:
+                            if w_op[0] == "update_settle_outbox":
+                                run_scope.outbox_call.committed_updates += 1
+                                if w_op[2].get("status") == "done":
+                                    run_scope.outbox_call.committed_done = True
             outbox_keys: set[tuple[str, str]] = set()
             auth_keys: set[str] = set()
             res_keys: set[str] = set()
@@ -3199,6 +3974,7 @@ def _observe_money_bookings(
             ws_written: set[str] = set()
             entity_keys: set[tuple[str, str]] = set()
             trust_workspaces: set[str] = set()
+            other_writes: list[tuple[Any, ...]] = []
             for op in event.writes:
                 tag = op[0]
                 if tag in ("insert_settle_outbox", "update_settle_outbox", "delete_settle_outbox"):
@@ -3211,26 +3987,42 @@ def _observe_money_bookings(
                     res_keys.add(str(op[1]["reservation_id"]))
                 elif tag in ("insert_generation", "upsert_generation"):
                     gen_keys.add(str(op[1]))
+                elif tag in ("insert_operational_analytics_outbox", "insert_analytics_outbox"):
+                    pass
                 elif tag in ("insert_entity_dml", "update_entity_dml", "delete_entity_dml"):
                     ekind, eid = str(op[1]), str(op[2])
-                    if ekind in _MANAGED_ENTITY_KINDS:
-                        entity_keys.add((ekind, eid))
+                    entity_keys.add((ekind, eid))
                     if ekind == "workspace":
                         ws_written.add(eid)
+                    elif ekind not in _LEGACY_ENTITY_KINDS:
+                        other_writes.append(("tr_entities", ekind, eid))
                 elif tag in ("upsert", "delete"):
                     ekind, eid = str(op[2]), str(op[3])
-                    if ekind in _MANAGED_ENTITY_KINDS:
-                        entity_keys.add((ekind, eid))
+                    entity_keys.add((ekind, eid))
                     if ekind == "workspace":
                         ws_written.add(eid)
-                elif tag in ("update_typed", "insert_typed_dml", "delete_typed") and op[1] == _TRUST_EVENT_TABLE:
-                    trust_workspaces.add(str(op[2][0]))
-                elif tag in ("upsert_typed", "insert_typed") and op[1] == _TRUST_EVENT_TABLE:
-                    cols = op[2]
-                    if "workspace_id" in cols:
-                        trust_workspaces.add(str(op[3][cols.index("workspace_id")]))
+                    elif ekind not in _LEGACY_ENTITY_KINDS:
+                        other_writes.append(("tr_entities", ekind, eid))
+                elif tag in ("update_typed", "insert_typed_dml", "delete_typed"):
+                    tbl, pk = str(op[1]), op[2]
+                    if tbl == _TRUST_EVENT_TABLE:
+                        trust_workspaces.add(str(pk[0]))
+                    elif tbl not in (CREDIT_BALANCE_TABLE, KEY_LIMIT_TABLE):
+                        other_writes.append((tbl, pk))
+                elif tag in ("upsert_typed", "insert_typed"):
+                    tbl, cols, vals = str(op[1]), op[2], op[3]
+                    if tbl == _TRUST_EVENT_TABLE:
+                        if "workspace_id" in cols:
+                            trust_workspaces.add(str(vals[cols.index("workspace_id")]))
+                    elif tbl not in (CREDIT_BALANCE_TABLE, KEY_LIMIT_TABLE):
+                        other_writes.append((tbl, vals[:2]))
+                elif tag in ("insert_stage_d_policy_watermark", "update_stage_d_policy_watermark"):
+                    other_writes.append(("tr_stage_d_policy_watermark", str(op[1])))
+                else:
+                    other_writes.append((str(tag),))
             auth_fs = frozenset(auth_keys)
             res_fs = frozenset(res_keys)
+            entity_fs = frozenset(entity_keys)
             pre = event.pre_state
             post = event.post_state
             existing_auths = getattr(target_db, "gateway_authorizations", {}) if target_db is not None else {}
@@ -3243,10 +4035,19 @@ def _observe_money_bookings(
                 pre_res_tbl=pre["reservations"],
                 post_res_tbl=post["reservations"],
                 existing_auths=existing_auths,
+                entity_keys=entity_fs,
+                pre_rows=pre["rows"],
+                post_rows=post["rows"],
             )
             booking_ctx: _CapturedBookingContext | None = None
+            explicit_actor = run_scope.explicit_actor if run_scope is not None else None
+            in_req = run_scope.in_request_handler if run_scope is not None else False
             if transitions:
-                call_state = _get_tls("booking_call") if event.owner in _FINALIZER_OWNERS else None
+                call_state = (
+                    run_scope.booking_call
+                    if run_scope is not None and event.owner in _FINALIZER_OWNERS
+                    else None
+                )
                 utc_now = storage_gcp_authorize.utcnow()
                 if (
                     isinstance(call_state, _BookingCallState)
@@ -3263,36 +4064,50 @@ def _observe_money_bookings(
                         reap_pass_timestamp=call_state.reap_pass_timestamp,
                         reap_clock_window=call_state.reap_clock_window,
                         key_usage=call_state.key_usage,
+                        expect_generation_at_commit=call_state.expect_generation_at_commit,
                         shard_counts=tuple(call_state.shard_counts),
                     )
                 else:
                     fallback_fin = _OWNER_TO_OP_KIND.get(event.owner or "") or (event.owner or "unknown")
                     booking_ctx = _CapturedBookingContext(
-                        actor=_BOOKING_ACTOR.get(),
+                        actor=explicit_actor,
                         finalizer=fallback_fin,
                         window_utc_window=(utc_now, utc_now),
                     )
-            iso_start = _get_tls("mark_iso") if event.owner == "outbox_mark" else None
+            iso_start = (
+                run_scope.mark_iso if (run_scope is not None and event.owner == "outbox_mark") else None
+            )
             done_iso_window = (
                 (iso_start, storage_gcp_settle_outbox._iso_now())
                 if iso_start is not None
                 else (tx_iso if event.owner is not None else None)
             )
-            ob_iso_info = _get_tls("outbox_op_iso") if event.owner is not None else None
+            ob_iso_info = run_scope.outbox_op_iso if (run_scope is not None and event.owner is not None) else None
             outbox_iso_window = (
                 (ob_iso_info[1], storage_gcp_settle_outbox._iso_now())
                 if ob_iso_info is not None and ob_iso_info[0] == event.owner
                 else None
             )
-            claim_args = _get_tls("claim_args") if event.owner == "outbox_claim" else None
-            op_info = _get_tls("active_op") if event.owner is not None else None
+            claim_args = run_scope.claim_args if (run_scope is not None and event.owner == "outbox_claim") else None
+            op_info = run_scope.active_op if (run_scope is not None and event.owner is not None) else None
             if op_info is None or _OWNER_TO_OP_KIND.get(event.owner or "") != op_info[0]:
                 op_kind, op_now, op_win = None, None, None
             else:
                 op_kind, op_now, fixed_win, open_start, clock_fn = op_info
                 op_win = (open_start, clock_fn()) if (open_start is not None and clock_fn is not None) else fixed_win
+            is_independent = bool(run_scope is not None and run_scope.independent)
+            if booking_ctx is not None:
+                call_actor = booking_ctx.actor if booking_ctx.actor is not None else ("independent" if is_independent else None)
+            elif is_independent:
+                call_actor = "independent"
+            elif explicit_actor is not None:
+                call_actor = explicit_actor
+            elif in_req and event.owner is not None:
+                call_actor = "request"
+            else:
+                call_actor = None
             return _CommitCapture(
-                independent=_is_independent_transaction(),
+                independent=is_independent,
                 rc_calls=rc_calls,
                 done_iso_window=done_iso_window,
                 outbox_iso_window=outbox_iso_window,
@@ -3308,8 +4123,10 @@ def _observe_money_bookings(
                 outbox_keys=frozenset(outbox_keys),
                 gen_keys=frozenset(gen_keys),
                 ws_written=frozenset(ws_written),
-                entity_keys=frozenset(entity_keys),
+                entity_keys=entity_fs,
                 trust_workspaces=frozenset(trust_workspaces),
+                other_writes=tuple(other_writes),
+                call_actor=call_actor,
             )
 
         def _on_commit(event: FakeCommit) -> None:
@@ -3422,6 +4239,17 @@ def _observe_money_bookings(
                         res_changes[r_k] = (
                             prev_ta, row.get("terminal_at"), row.get("settled") is True, _guarded(row.get("authorization_id")),
                         )
+                expect_gen = bool(
+                    (cap.booking_context is not None and cap.booking_context.expect_generation_at_commit)
+                    or (
+                        event.owner == "reap_finalize"
+                        and any(
+                            t.authorization_id is not None
+                            and post_auth_tbl.get(t.authorization_id, {}).get("finalization_outcome") == "reaped_snapshot"
+                            for t in cap.transitions
+                        )
+                    )
+                )
                 gen_rows = {
                     g_k: dict(post_gen_tbl[g_k])
                     for g_k in cap.gen_keys
@@ -3464,15 +4292,56 @@ def _observe_money_bookings(
                         elif tbl == KEY_LIMIT_TABLE:
                             dst_key[(str(pk[0]), int(pk[1]))] = {col: row.get(col) for col in _KEY_SNAPSHOT_COLS}
                             dst_km[(str(pk[0]), int(pk[1]))] = {col: row.get(col) for col in _KEY_META_COLS}
+                credit_extra_changed_list: list[tuple[str, int, str, Any, Any]] = []
+                trust_nonclaim_list: list[tuple[str, str, str]] = []
+                claim_col_set = frozenset(_CLAIM_COLS)
+                for tbl, pk in set(pre_typed) | set(post_typed):
+                    pre_r = pre_typed.get((tbl, pk))
+                    post_r = post_typed.get((tbl, pk))
+                    if tbl == CREDIT_BALANCE_TABLE and pre_r is not None and post_r is not None:
+                        for col in sorted((set(pre_r) | set(post_r)) - _CREDIT_HANDLED_COLS):
+                            if (col in pre_r) != (col in post_r) or not _strict_same(pre_r.get(col), post_r.get(col)):
+                                credit_extra_changed_list.append((
+                                    str(pk[0]), int(pk[1]), col, pre_r.get(col), post_r.get(col),
+                                ))
+                    elif tbl == _TRUST_EVENT_TABLE:
+                        pre_k = pre_r.get("kind") if pre_r is not None else None
+                        post_k = post_r.get("kind") if post_r is not None else None
+                        if pre_k != "payment" or post_k != "payment":
+                            trust_nonclaim_list.append((
+                                str(pk[0]), str(pk[1]), f"non-payment trust event write ({pre_k!r}->{post_k!r})",
+                            ))
+                        elif pre_r is not None and post_r is not None:
+                            for col in sorted((set(pre_r) | set(post_r)) - claim_col_set):
+                                if (col in pre_r) != (col in post_r) or not _strict_same(pre_r.get(col), post_r.get(col)):
+                                    trust_nonclaim_list.append((
+                                        str(pk[0]), str(pk[1]), f"non-claim column {col} changed",
+                                    ))
                 credit_ua_lists: dict[tuple[str, int], list[Any]] = {}
                 ws_ua_lists: dict[str, list[Any]] = {}
+                ent_ua_lists: dict[tuple[str, str], list[Any]] = {}
                 for tbl, pk, ts_val in event.updated_at_writes:
                     if tbl == CREDIT_BALANCE_TABLE:
                         credit_ua_lists.setdefault((str(pk[0]), int(pk[1])), []).append(ts_val)
-                    elif tbl == "tr_entities" and pk[0] == "workspace":
-                        ws_ua_lists.setdefault(str(pk[1]), []).append(ts_val)
+                    elif tbl == "tr_entities":
+                        ek = (str(pk[0]), str(pk[1]))
+                        ent_ua_lists.setdefault(ek, []).append(ts_val)
+                        if pk[0] == "workspace":
+                            ws_ua_lists.setdefault(str(pk[1]), []).append(ts_val)
                 credit_updated_at_written = {k: tuple(v) for k, v in credit_ua_lists.items()}
                 ws_updated_at_written = {k: tuple(v) for k, v in ws_ua_lists.items()}
+                entity_updated_at_written = {k: tuple(v) for k, v in ent_ua_lists.items()}
+                entity_pre: dict[tuple[str, str], tuple[int, Any, str | None]] = {}
+                entity_post: dict[tuple[str, str], tuple[int, Any, str | None]] = {}
+                for ek in cap.entity_keys:
+                    if ek[0] not in _LEGACY_ENTITY_KINDS:
+                        continue
+                    ent_pre = pre_rows.get(ek)
+                    ent_post = post_rows.get(ek)
+                    if ent_pre is not None:
+                        entity_pre[ek] = (int(ent_pre.version), getattr(ent_pre, "updated_at", None), getattr(ent_pre, "body", None))
+                    if ent_post is not None:
+                        entity_post[ek] = (int(ent_post.version), getattr(ent_post, "updated_at", None), getattr(ent_post, "body", None))
                 ws_keys = set(cap.ws_written) | set(ws_updated_at_written)
                 for ws_id, _shard in set(credit_pre) | set(credit_post):
                     ws_keys.add(ws_id)
@@ -3494,7 +4363,8 @@ def _observe_money_bookings(
                     or cap.transitions or cap.unsettled_rows
                     or credit_pre or credit_post or payment_claims_pre or payment_claims_post
                     or key_pre or key_post or cap.ws_written
-                    or cap.entity_keys or cap.trust_workspaces
+                    or cap.entity_keys or cap.trust_workspaces or cap.other_writes
+                    or entity_pre or entity_post or credit_extra_changed_list or trust_nonclaim_list
                     or credit_updated_at_written or ws_updated_at_written or cap.rc_calls
                     or event.owner is None
                 ):
@@ -3512,7 +4382,9 @@ def _observe_money_bookings(
                             outbox_written=cap.outbox_keys,
                             transitions=cap.transitions, unsettled_rows=cap.unsettled_rows,
                             booking_actor=booking_actor,
+                            call_actor=cap.call_actor,
                             gen_rows=gen_rows,
+                            expect_generation_at_commit=expect_gen,
                             activity_inserts=activity_inserts, benchmark_inserts=benchmark_inserts,
                             credit_pre=credit_pre, credit_post=credit_post,
                             payment_claims_pre=payment_claims_pre, payment_claims_post=payment_claims_post,
@@ -3524,6 +4396,11 @@ def _observe_money_bookings(
                             ws_entity_written=cap.ws_written,
                             ws_updated_at_written=ws_updated_at_written,
                             entity_keys=cap.entity_keys,
+                            entity_pre=entity_pre, entity_post=entity_post,
+                            entity_updated_at_written=entity_updated_at_written,
+                            credit_extra_changed=tuple(credit_extra_changed_list),
+                            trust_nonclaim_writes=tuple(trust_nonclaim_list),
+                            other_writes=cap.other_writes,
                             trust_workspaces=cap.trust_workspaces,
                             release_credit_calls=cap.rc_calls,
                             op_kind=cap.op_kind, op_now=cap.op_now, op_clock_window=cap.op_clock_window,
@@ -3572,6 +4449,8 @@ def _observe_money_bookings(
         stack.enter_context(_patch_attr(handler, "enqueue", _wrapped_handler_enqueue))
         if target_db is not None and hasattr(target_db, "transaction_owners"):
             stack.enter_context(target_db.transaction_owners(_resolve_owner))
+        if target_db is not None and hasattr(target_db, "on_transaction_run"):
+            stack.enter_context(target_db.on_transaction_run(_on_transaction_run))
         if observing_commits:
             capture_cb, observe_cb = _make_commit_hooks(commits)
             stack.enter_context(target_db.observe_commits(observe_cb, capture=capture_cb))
@@ -3612,9 +4491,17 @@ def _record_handle_call(
     pre_workspace_row = _snapshot_workspace_row(db, res_id)
     pre_payment_claims = _snapshot_payment_claims(db, res_id)
     pre_shared_terminal_at, _pre_outbox_statuses = _snapshot_shared_retention(db, auth_id, res_id)
+    pre_outbox_rows: dict[tuple[str, str], dict[str, Any]] = (
+        {ob_k: dict(row) for ob_k, row in db.settle_outbox.items() if ob_k[0] == auth_id}
+        if db is not None and auth_id is not None and hasattr(db, "settle_outbox")
+        else {}
+    )
     pre_generation_terminal_at = _snapshot_generation_retention(db)
-    pre_ws_id, pre_key_hash = _resolve_target_scope(db, auth_id, res_id)
+    pre_other_auth_ids = _snapshot_other_auth_ids(db, auth_id)
+    pre_scope = _build_target_scope(db, auth_id, res_id)
     pre_gateway_request_id = _snapshot_gateway_request_id(db, auth_id)
+    target_gen_id = pre_scope.gen_id
+    pre_legacy_entities = _snapshot_legacy_entities(db, auth_id, target_gen_id)
     pre_activity = (
         [dict(r) for r in db.operational_analytics_outbox]
         if db is not None and hasattr(db, "operational_analytics_outbox")
@@ -3628,6 +4515,11 @@ def _record_handle_call(
     pre_auth_settled = bool(
         auth_id is not None and db is not None and db.gateway_authorizations.get(auth_id, {}).get("settled") is True
     )
+    if not pre_auth_settled and auth_id is not None and ("gateway_authorization", auth_id) in pre_legacy_entities:
+        pre_leg_body = pre_legacy_entities[("gateway_authorization", auth_id)][2]
+        if type(pre_leg_body) is str:
+            pre_leg_doc = json.loads(pre_leg_body)
+            pre_auth_settled = isinstance(pre_leg_doc, dict) and pre_leg_doc.get("settled") is True
     pre_settled = pre_res_settled or pre_auth_settled
 
     resp: Any | None = None
@@ -3687,12 +4579,14 @@ def _record_handle_call(
     mem_row = memory.get(auth_id, kind) if auth_id is not None and memory is not None else None
     outbox_row = db.settle_outbox.get((auth_id, kind)) if auth_id is not None and db is not None else None
     res_row = db.reservations.get(res_id) if res_id is not None and db is not None else None
-    post_ws_id, post_key_hash = _resolve_target_scope(db, auth_id, res_id)
-    _verify_commit_ownership(
-        commit_events, auth_id=auth_id, res_id=res_id,
-        ws_id=pre_ws_id or post_ws_id, key_hash=pre_key_hash or post_key_hash,
-        case_id=case_id,
+    scope = _build_target_scope(
+        db, auth_id, res_id,
+        fallback_ws_id=pre_scope.ws_id, fallback_key_hash=pre_scope.key_hash,
+        pre_other_auth_ids=pre_other_auth_ids,
+        pre_gen_ids=frozenset(pre_generation_terminal_at),
+        commits=commit_events,
     )
+    _verify_commit_ownership(commit_events, scope=scope, case_id=case_id)
     for commit in commit_events:
         if commit.unsettled_rows and not commit.independent:
             raise AssertionError((case_id, "settled row reverted to unsettled", commit.seq, commit.unsettled_rows))
@@ -3733,6 +4627,7 @@ def _record_handle_call(
     ]
     assert len(target_bookings) <= 1, (case_id, "multiple booking transactions observed", target_bookings)
     booking = target_bookings[0] if target_bookings else None
+    _verify_commit_scope(commit_events, scope=scope, case_id=case_id)
     _verify_retention_timestamps(
         db, auth_id=auth_id, res_id=res_id,
         commit_before=commit_before, commit_after=commit_after, case_id=case_id,
@@ -3742,15 +4637,25 @@ def _record_handle_call(
         reap_clock_window=booking.reap_clock_window if booking is not None else None,
         pre_shared_terminal_at=pre_shared_terminal_at,
         pre_generation_terminal_at=pre_generation_terminal_at,
+        scope=scope,
     )
     post_booking_credit_shards = _verify_credit_updated_at(
         db, res_id=res_id, pre_credit_rows=pre_credit_rows,
         case_id=case_id, commits=commit_events, auth_id=auth_id, pre_workspace_row=pre_workspace_row,
         pre_payment_claims=pre_payment_claims,
+        scope=scope,
     )
     _verify_auth_res_transitions(
         commit_events, db=db, auth_id=auth_id, res_id=res_id,
         pre_gateway_request_id=pre_gateway_request_id, case_id=case_id,
+        scope=scope,
+    )
+    legacy_records = _verify_legacy_records(
+        commit_events, db=db, auth_id=auth_id, res_id=res_id,
+        ws_id=scope.ws_id, key_hash=scope.key_hash,
+        pre_legacy=pre_legacy_entities, pre_gateway_request_id=pre_gateway_request_id,
+        commit_before=commit_before, commit_after=commit_after, case_id=case_id,
+        scope=scope,
     )
     if db is not None and hasattr(db, "operational_analytics_outbox") and hasattr(db, "analytics_outbox"):
         _verify_append_only_outboxes(
@@ -3800,10 +4705,16 @@ def _record_handle_call(
         leased_shard_count=observed_leased_shard_count,
         expected_window_floors=booking_floors,
         commits=commit_events,
+        scope=scope,
     )
     if res_record is not None and post_booking_credit_shards is not None:
         res_record["post_booking_credit_shards"] = post_booking_credit_shards
     auth_settled = auth_record is not None and auth_record.get("settled") is True
+    legacy_auth_settled = bool(
+        legacy_records is not None
+        and isinstance(legacy_records.get("authorization"), dict)
+        and legacy_records["authorization"]["body"].get("settled") is True
+    )
     res_settled = res_row is not None and res_row.get("settled") is True
 
     stored_payload_hash: Any = (
@@ -3836,7 +4747,9 @@ def _record_handle_call(
     elif pre_settled:
         booked_by = "preexisting"
     else:
-        assert not res_settled and not auth_settled, (case_id, "terminal settled without observed money transaction")
+        assert not res_settled and not auth_settled and not legacy_auth_settled, (
+            case_id, "terminal settled without observed money transaction",
+        )
         booked_by = "none"
 
     # Keep handoff strictly for queue and acceptance semantics (H:392 excludes
@@ -3848,7 +4761,7 @@ def _record_handle_call(
             handoff = "memory"
         elif outbox_row is not None:
             handoff = "outbox"
-        elif auth_settled and (res_row is None or res_settled):
+        elif (auth_settled or legacy_auth_settled) and (res_row is None or res_settled):
             handoff = "sync"
     elif (
         caught is not None
@@ -3933,9 +4846,30 @@ def _record_handle_call(
     ):
         if v is not _MISSING:
             record[k] = v
+    if db is not None and getattr(db, "operational_analytics_outbox", None):
+        activity_events, independent_activity = _partition_outbox_events(
+            db.operational_analytics_outbox,
+            pre_count=len(pre_activity),
+            target_event_id=scope.gen_id,
+            payload_id_key="generation_id",
+            shard_fn=operational_analytics_shard,
+            expected_kind="activity",
+        )
+    else:
+        activity_events, independent_activity = [], []
+    if db is not None and getattr(db, "analytics_outbox", None):
+        benchmark_events, independent_benchmark = _partition_outbox_events(
+            db.analytics_outbox,
+            pre_count=len(pre_benchmark),
+            target_event_id=scope.benchmark_id,
+            payload_id_key="id",
+            shard_fn=analytics_outbox_shard,
+        )
+    else:
+        benchmark_events, independent_benchmark = [], []
     for k, v in (
         ("headers", extra_headers), ("count_calls", count_calls),
-        ("activity_events", _extract_activity_events(db)), ("benchmark_events", _extract_benchmark_events(db)),
+        ("activity_events", activity_events), ("benchmark_events", benchmark_events),
         ("followups", {fk: fv for fk, fv in followups.items() if fv}),
         ("front_door_requests", front_door_requests),
         ("front_door_decisions", front_door_decisions),
@@ -3943,21 +4877,34 @@ def _record_handle_call(
         if v:
             record[k] = v
     extracted_outbox = _extract_outbox_row(outbox_row)
-    enqueued_outbox_row, replaced_outbox_rows = _verify_outbox_transitions(
+    enqueued_outbox_row, replaced_outbox_rows, sibling_outbox_changes = _verify_outbox_transitions(
         commit_events, auth_id=auth_id, res_id=res_id, kind=kind,
         extracted_outbox=extracted_outbox, case_id=case_id,
+        pre_outbox_rows=pre_outbox_rows, db=db, scope=scope,
     )
-    replaced_generations = _collect_replaced_generations(
-        commit_events, db=db, auth_id=auth_id, res_id=res_id, case_id=case_id,
+    replaced_generations, independent_generations, gen_missing_at_finalization = _collect_replaced_generations(
+        commit_events, db=db, scope=scope,
+        pre_gen_ids=frozenset(pre_generation_terminal_at), case_id=case_id,
     )
+    independent_records: dict[str, Any] = {}
+    if independent_generations:
+        independent_records["generations"] = independent_generations
+    if independent_activity:
+        independent_records["activity_events"] = independent_activity
+    if independent_benchmark:
+        independent_records["benchmark_events"] = independent_benchmark
     for k, v in (
         ("memory_intent", _extract_memory_intent(mem_row)),
         ("outbox_row", extracted_outbox),
         ("enqueued_outbox_row", enqueued_outbox_row),
         ("replaced_outbox_rows", replaced_outbox_rows or None),
+        ("sibling_outbox_changes", sibling_outbox_changes or None),
         ("authorization", auth_record), ("reservation", res_record),
-        ("generation", _extract_generation(db)),
+        ("legacy_records", legacy_records),
+        ("generation", _extract_generation(db, scope=scope)),
+        ("generation_persisted_at_finalization", False if gen_missing_at_finalization else None),
         ("replaced_generations", replaced_generations or None),
+        ("independent_records", independent_records or None),
         ("catalog_lifecycle", catalog_lifecycle),
     ):
         if v is not None:
@@ -3997,9 +4944,9 @@ def _drain_complete_outbox_row(outbox: SpannerSettleOutbox, row: Any) -> None:
     persisted = outbox.get(row.authorization_id, row.intent_kind)
     assert persisted is not None and persisted.status == "pending", persisted
     owner, lease_until = "drain", "2099-01-01T00:00:00Z"
-    assert outbox._claim_one(persisted, owner=owner, lease_until=lease_until) is True
-    claimed = replace(persisted, lease_owner=owner, leased_until=lease_until)
     with _booking_actor("worker"), _observe_followups():
+        assert outbox._claim_one(persisted, owner=owner, lease_until=lease_until) is True
+        claimed = replace(persisted, lease_owner=owner, leased_until=lease_until)
         outcome = settle_outbox_apply.apply_frozen_settle(claimed)
         settle_outbox_drain.note_refill_after_apply(claimed, outcome)
         settle_outbox_drain._resolve_row(outbox, claimed, outcome, error_note=None)
@@ -4991,6 +5938,76 @@ def _record_credit_and_debt_fault(fault_id: str, ctx: _FaultContext) -> dict[str
         assert other_auth_row["finalized_cost_microdollars"] == 0
         assert other_res_row["settled"] is True and other_res_row["actual_micro"] == 0
         assert db.typed[CREDIT_BALANCE_TABLE][(async_v1.WORKSPACE_ID, 0)]["reserved"] == 0
+        return rec
+    if fault_id in (
+        "finish_credit_independent_other_auth_paid_settle_during_lookup",
+        "finish_credit_independent_other_auth_paid_settle_after_async_enqueue",
+    ):
+        is_async_enqueue = fault_id == "finish_credit_independent_other_auth_paid_settle_after_async_enqueue"
+        credit_case = async_v1.build_case(
+            raw_usage={"input_tokens": 100, "output_tokens": 50},
+            observed={},
+            fixture="outbox" if is_async_enqueue else None,
+            mode="async" if is_async_enqueue else "sync",
+            tag=f"fault_replay:{fault_id.removeprefix('finish_')}",
+        )
+        rt, stg = credit_case.handler_runtime(), credit_case.handler_settings()
+        now_dt = dt.datetime.fromtimestamp(async_v1.NOW, dt.UTC)
+        store, db, claims = _async_v1_test_helpers.seed_open_reservation_for_case(
+            credit_case, runtime=rt, settings=stg, initial_credits=150,
+        )
+        cand = handler.parse(credit_case.wire_bytes()).snapshot.candidates[0]
+        other_auth_id = (
+            "auth-independent-paid-async-v1" if is_async_enqueue else "auth-independent-paid-v1"
+        )
+        other_nonce = "nonce-independent-paid-v1"
+        with _swap_store(store), _pinned_wall_time(async_v1.NOW):
+            out_o, other_auth = store.authorize_gateway_typed(
+                workspace_id=async_v1.WORKSPACE_ID, key_hash=claims.key_id,
+                authorization_id=other_auth_id, estimate=10, has_credit_candidate=True,
+                reservation_usage_type="Credits", model_id=cand.model_id, provider=cand.provider,
+                requested_model_id=cand.model_id, candidate_model_ids=[cand.model_id],
+                region=claims.journal_region, endpoint_id=cand.endpoint_id,
+                candidate_endpoint_ids=[cand.endpoint_id], idempotency_key=None, idempotency_fingerprint=None,
+                app_id="", tags=None, expires_at="2099-01-01T00:00:00Z",
+                invocation_nonce=other_nonce, created_at=now_dt,
+            )
+        assert out_o == "accepted" and other_auth is not None and other_auth.credit_reservation_id is not None
+        other_res_id = other_auth.credit_reservation_id
+        other_case = async_v1.build_case(
+            raw_usage={"input_tokens": 10, "output_tokens": 10},
+            observed={},
+            mode="sync",
+            authorization_id=other_auth_id,
+            reservation_id=other_res_id,
+            invocation_nonce=other_nonce,
+            tag=f"fault_replay:{fault_id.removeprefix('finish_')}_other",
+        )
+        other_parsed = handler.parse(other_case.wire_bytes())
+        other_claims = handler.verify(other_parsed, rt, "settle", async_v1.NOW)
+        other_cost = handler.price(other_parsed)
+        assert other_cost == 10, other_cost
+        other_row = handler.intent(other_parsed, other_claims, other_cost)
+        paid_runs = [0]
+
+        def _settle_other_paid() -> None:
+            with _booking_actor("worker"), _observe_followups():
+                outcome = settle_outbox_apply.apply_frozen_settle(other_row)
+            assert outcome == settle_outbox_apply.ApplyOutcome.SETTLED_NOW, outcome
+            paid_runs[0] += 1
+
+        if is_async_enqueue:
+            interleave_paid = _interleave_outbox_lookup(after_enqueue=lambda _ob, _row, _dl: _settle_other_paid())
+        else:
+            interleave_paid = _interleave_outbox_lookup(after_miss=1, post_insert=_settle_other_paid)
+        with interleave_paid:
+            rec = ctx.record(
+                credit_case.wire_bytes(), rt, stg, store, db, synchronous=not is_async_enqueue,
+            )
+        assert paid_runs[0] == 1, paid_runs
+        assert db.gateway_authorizations[other_auth_id]["settled"] is True
+        assert db.reservations[other_res_id]["actual_micro"] == 10
+        assert len(db.generation_records) == (1 if is_async_enqueue else 2)
         return rec
     if fault_id in (
         "finish_credit_overrun_three_shard_exact_zero_sum",
@@ -6398,10 +7415,15 @@ def _record_outbox_row_fault(fault_id: str, ctx: _FaultContext) -> dict[str, Any
 
         def _mutate_inserted() -> None:
             key = (async_v1.AUTH_ID, "settle")
+            updated = dict(db.settle_outbox[key])
             if is_legacy:
-                db.settle_outbox[key]["async_version"] = None
+                updated["async_version"] = None
             else:
-                db.settle_outbox[key]["status"] = "release_approved"
+                updated["status"] = "release_approved"
+            with _independent_transaction():
+                db.run_in_transaction(
+                    lambda tx, _row=updated: tx.pending_writes.append(("update_settle_outbox", key, _row))
+                )
 
         with _interleave_outbox_lookup(ins_row, after_miss=after_miss, post_insert=_mutate_inserted) as trace:
             rec = ctx.record(ctx.outbox_raw, rt, stg, store, db, synchronous=True)
