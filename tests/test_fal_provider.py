@@ -84,7 +84,10 @@ def test_metered_square_price_feed_is_exact(bad):
         assert req.url.params["endpoint_id"] == ",".join(ids)
         prices = [
             {"endpoint_id": i, "unit_price": rate, "currency": "USD", "unit": "megapixels"}
-            for i, rate in zip(ids, [0.025, 0.012, 0.025, 0.025, 0.02, 0.02, 0.005], strict=True)
+            for i, rate in zip(ids, [
+                0.025, 0.012, 0.025, 0.025, 0.02, 0.02, 0.005,
+                0.005, 0.008, 0.008, 0.009, 0.011, 0.025,
+            ], strict=True)
         ]
         if bad == "duplicate":
             prices.append(prices[0])

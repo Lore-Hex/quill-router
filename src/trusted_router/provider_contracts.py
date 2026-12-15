@@ -377,6 +377,12 @@ FAL_SQUARE_IMAGES = {
     "qwen/qwen-image": ("fal-ai/qwen-image", "Qwen Image", "1", 20_000),
     "qwen/qwen-image-2512": ("fal-ai/qwen-image-2512", "Qwen Image 2512", "1", 20_000),
     "tongyi-mai/z-image-turbo": ("fal-ai/z-image/turbo", "Z-Image Turbo", "1", 5_000),
+    "fal/flux-2-flash": ("fal-ai/flux-2/flash", "FLUX.2 Flash", "1", 5_000),
+    "fal/flux-2-turbo": ("fal-ai/flux-2/turbo", "FLUX.2 Turbo", "1", 8_000),
+    "krea/krea-2-turbo": ("fal-ai/krea-2/turbo", "Krea 2 Turbo", "1", 8_000),
+    "black-forest-labs/flux-2-klein-4b-base": ("fal-ai/flux-2/klein/4b/base", "FLUX.2 Klein 4B Base", "1", 9_000),
+    "black-forest-labs/flux-2-klein-9b-base": ("fal-ai/flux-2/klein/9b/base", "FLUX.2 Klein 9B Base", "1", 11_000),
+    "fal/flux-1-srpo": ("fal-ai/flux-1/srpo", "FLUX.1 SRPO Dev", "1", 25_000),
 }
 DEEPINFRA_RERANK_ADDITIONS = {
     "qwen/qwen3-reranker-4b": "Qwen/Qwen3-Reranker-4B",
