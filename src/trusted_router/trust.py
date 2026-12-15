@@ -406,13 +406,13 @@ def trust_html(
             return (
                 "<p class=\"trust-plane-note\"><strong>No measurement is available for this plane right now.</strong> "
                 "Do not treat its absence as a measurement of zero — verify against a "
-                "live attestation before sending sensitive data.</p>"
+                "live attestation before sending confidential data.</p>"
             )
         if status == "stale":
             return (
                 "<p class=\"trust-plane-note\"><strong>This plane's release record could not be refreshed.</strong> "
                 "This is the last validated copy — verify against a live attestation "
-                "before sending sensitive data.</p>"
+                "before sending confidential data.</p>"
             )
         return ""
 
