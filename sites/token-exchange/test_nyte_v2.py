@@ -5,6 +5,14 @@ from nyte_v2 import TICKER_SETS, index_panel, index_ticker, render_nyte
 
 
 class NyteV2Tests(unittest.TestCase):
+    def test_confidential_marketing_copy(self):
+        for name in ("home", "api", "cowork", "not-found"):
+            with self.subTest(page=name):
+                page = render_nyte(name)
+                self.assertNotIn("sensitive work", page.lower())
+                self.assertIn("Frontier AI for confidential work", page)
+                self.assertIn("A desktop agent for confidential work", page)
+
     def test_retired_geography_page_is_not_built(self):
         import tempfile
         from pathlib import Path
