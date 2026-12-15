@@ -30,6 +30,7 @@ from trusted_router.storage_gcp_io import run_in_transaction_with_retry
 from trusted_router.storage_gcp_request_records import (
     clear_gateway_authorization_retention,
     gateway_authorization_retention_clear_statement,
+    read_gateway_authorization,
 )
 from trusted_router.storage_models import AutoRefillOutboxRow, SettleOutboxRow
 
@@ -801,6 +802,7 @@ class SpannerSettleOutbox:
         max_attempts: int = 8,
         force_dead: bool = False,
         expected_intent_inputs: tuple[Any, ...] | None = None,
+        guard_zero_reap: bool = False,
     ) -> str | None:
         """Resolve a drained row in ONE lease-fenced conditional-DML transaction.
 
@@ -815,7 +817,11 @@ class SpannerSettleOutbox:
         pending row's frozen inputs differ from the candidate inputs that
         produced the failure, release the claim back to 'pending' with attempts
         and `last_error` preserved instead of advancing attempts or marking it
-        dead.
+        dead. When `guard_zero_reap` is true on a `done=False` call, the
+        transaction also reads the authorization row: if it is settled with a
+        non-null `zero_reap_at`, a refund or already-recorded settle transitions
+        to `done`, and an unrecorded settle is released back to `pending` (due
+        immediately, attempts preserved) instead of failing toward `dead`.
         Dead FREEZES the hold (GUARD_STATUSES) until a human sets
         `release_approved`. Returns the new status, or None if the row was not
         claimable by this owner (lost lease / already resolved). A worker that
@@ -849,10 +855,10 @@ class SpannerSettleOutbox:
                 )
                 if cur_owner != lease_owner:
                     return None
+                live_next_attempt_at = live.next_attempt_at
                 if frozen_intent_inputs(live) != expected_intent_inputs:
                     inputs_superseded = True
                     live_last_error = live.last_error
-                    live_next_attempt_at = live.next_attempt_at
             else:
                 rows = list(
                     transaction.execute_sql(
@@ -873,7 +879,26 @@ class SpannerSettleOutbox:
                 # while drain workers may touch only rows they still own.
                 if cur_owner != lease_owner:
                     return None
-            if inputs_superseded:
+            zero_reap_pending = False
+            if guard_zero_reap and not inputs_superseded:
+                live_auth = read_gateway_authorization(
+                    transaction, self._pt, authorization_id,
+                )
+                if (
+                    live_auth is not None
+                    and live_auth.settled
+                    and live_auth.zero_reap_at is not None
+                ):
+                    if (
+                        intent_kind == "refund"
+                        or live_auth.finalized_generation_id is not None
+                    ):
+                        return "done" if _mark_done_tx(
+                            transaction, self._pt, authorization_id=authorization_id,
+                            intent_kind=intent_kind, lease_owner=lease_owner, now=now,
+                        ) else None
+                    zero_reap_pending = True
+            if inputs_superseded or zero_reap_pending:
                 new_status = "pending"
                 next_attempts = attempts
                 next_at: str | None = (
@@ -881,7 +906,11 @@ class SpannerSettleOutbox:
                     if live_next_attempt_at is not None and live_next_attempt_at <= now
                     else now
                 )
-                err: str | None = live_last_error
+                err: str | None = (
+                    live_last_error
+                    if inputs_superseded
+                    else "zero-reap reconciliation pending"
+                )
                 terminal_at: str | None = None
             else:
                 next_attempts = attempts + 1

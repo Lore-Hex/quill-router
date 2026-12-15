@@ -129,6 +129,14 @@ class LeaseRecordedOutcome(str):
     resolves it or a later enqueue makes one)."""
 
 
+class LeasedUndecidedExpiredOutcome(str):
+    """ERROR from an aged leased intent undecided past the three-hour limit.
+
+    Resolvers pass this outcome to mark() with the zero-reap guard so a
+    competing zero-reap refund committing before mark() commits cannot turn
+    the row dead with unrecorded generation state."""
+
+
 class ApplyOutcome:
     SETTLED_NOW = "settled_now"
     ACTIVITY_PENDING = "activity_pending"
@@ -698,7 +706,16 @@ def _apply_leased(
             if undecided.frontdoor_recorded:
                 return LeaseRecordedOutcome(ApplyOutcome.PARK_LEASED_UNDECIDED)
             return ApplyOutcome.PARK_LEASED_UNDECIDED
-        return ApplyOutcome.ERROR
+        reconciled = _reconcile_zero_reap_after_leased_race(
+            row,
+            auth,
+            typed_store,
+            success=success,
+            generation=generation,
+            default_outcome=LeasedUndecidedExpiredOutcome(ApplyOutcome.ERROR),
+        )
+        assert reconciled is not None
+        return reconciled
     try:
         result = typed_store.typed_finalize_leased_result(
             auth.id,

@@ -14,6 +14,7 @@ from trusted_router.services.settle_outbox_apply import (
     _ACTIVITY_PARK_NOTE,
     ApplyOutcome,
     InvalidRowOutcome,
+    LeasedUndecidedExpiredOutcome,
     _row_age_seconds,
     apply_frozen_settle,
 )
@@ -870,6 +871,9 @@ def _resolve_row(
                 type(apply_error).__name__,
             )
             return
+        mark_kwargs: dict[str, Any] = {}
+        if isinstance(outcome, LeasedUndecidedExpiredOutcome):
+            mark_kwargs["guard_zero_reap"] = True
         status = outbox.mark(
             row.authorization_id,
             row.intent_kind,
@@ -877,6 +881,7 @@ def _resolve_row(
             error=error_note or "apply_frozen_settle error",
             lease_owner=lease_owner,
             expected_intent_inputs=frozen_intent_inputs(row),
+            **mark_kwargs,
         )
         if status == "dead":
             ops_alert(

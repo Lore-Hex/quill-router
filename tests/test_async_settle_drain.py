@@ -1,6 +1,7 @@
 # ruff: noqa: F811, F401 - shared fixture
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import json
 import math
@@ -2507,20 +2508,22 @@ def test_publish_health_matches_frozen_main_for_admission(monkeypatch, caplog, c
             patch.setattr(_FakeSnapshot, 'execute_sql', wrapped_snap)
             patch.setattr(_FakeTransaction, 'execute_sql', wrapped_txn)
             patch.setattr(type(db), 'run_in_transaction', wrapped_run_txn)
+            snap_start = len(db.snapshot_calls)
             try:
                 returned = publisher(db)
             except Exception as exc:  # noqa: BLE001
                 outcome: tuple[object, ...] = ('error', type(exc), str(exc))
             else:
                 outcome = ('ok', returned)
-        return outcome, reader(db), attempts, txn_opts
+            snapshot_calls = copy.deepcopy(db.snapshot_calls[snap_start:])
+        return outcome, reader(db), attempts, txn_opts, snapshot_calls
 
-    main_outcome, main_stored, main_attempts, main_txn_opts = run_one(
+    main_outcome, main_stored, main_attempts, main_txn_opts, main_snapshot_calls = run_one(
         frozen_publish, frozen_read, frozen_logs.clear,
     )
     caplog.clear()
     with caplog.at_level(logging.WARNING):
-        branch_outcome, branch_stored, branch_attempts, branch_txn_opts = run_one(
+        branch_outcome, branch_stored, branch_attempts, branch_txn_opts, branch_snapshot_calls = run_one(
             adapter.publish_health, adapter.read_health, lambda: adapter._read_failure_logs.clear(),
         )
 
@@ -2528,6 +2531,7 @@ def test_publish_health_matches_frozen_main_for_admission(monkeypatch, caplog, c
     assert branch_stored == main_stored
     assert branch_attempts == main_attempts
     assert branch_txn_opts == main_txn_opts
+    assert branch_snapshot_calls == main_snapshot_calls
 
     snap_heads = [str(a['sql']).split(' FROM ')[0] for a in branch_attempts if a['scope'] == 'snapshot']
     failed_heads = [str(a['sql']).split(' FROM ')[0] for a in branch_attempts if a['failed']]
@@ -2736,11 +2740,15 @@ def test_publish_health_matches_frozen_main_under_advancing_clock_and_reader(
             patch.setattr(_FakeSnapshot, 'execute_sql', wrapped_snap)
             patch.setattr(_FakeTransaction, 'execute_sql', wrapped_txn)
             patch.setattr(type(db), '_try_commit', wrapped_try_commit)
+            snap_start = len(db.snapshot_calls)
             returned = publisher(db)
-        return returned, attempts, events, timeline
+            snapshot_calls = copy.deepcopy(db.snapshot_calls[snap_start:])
+        return returned, attempts, events, timeline, snapshot_calls
 
-    main_ret, main_attempts, main_events, main_timeline = run_one(frozen_publish, frozen_logs.clear)
-    branch_ret, branch_attempts, branch_events, branch_timeline = run_one(
+    main_ret, main_attempts, main_events, main_timeline, main_snapshot_calls = run_one(
+        frozen_publish, frozen_logs.clear,
+    )
+    branch_ret, branch_attempts, branch_events, branch_timeline, branch_snapshot_calls = run_one(
         adapter.publish_health, lambda: adapter._read_failure_logs.clear(),
     )
 
@@ -2748,6 +2756,7 @@ def test_publish_health_matches_frozen_main_under_advancing_clock_and_reader(
     assert branch_attempts == main_attempts, scenario
     assert branch_events == main_events, scenario
     assert branch_timeline == main_timeline, scenario
+    assert branch_snapshot_calls == main_snapshot_calls, scenario
     # Confirm worker_heartbeat was sampled after snapshot_exit (+0.001 s).
     exit_time = next(ts for ts, name in branch_events if name == 'snapshot_exit')
     assert branch_ret['worker_heartbeat'] == exit_time, scenario

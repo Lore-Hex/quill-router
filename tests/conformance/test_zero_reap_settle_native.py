@@ -6045,3 +6045,319 @@ def test_native_zero_reap_usage_only_correction_releases_instead_of_dead_after_i
         finally:
             _native_cleanup_outbox(database, auth.id)
             configure_store(InMemoryStore())
+
+
+@pytest.mark.parametrize("backend", ["spanner-emulator"])
+@pytest.mark.parametrize("path", ["legacy_drain", "fast_worker", "async_sync"])
+@pytest.mark.parametrize("answer", ["recorded", "timeout"])
+@pytest.mark.parametrize("mode", ["race_unrecorded", "race_already_recorded", "control_before_apply"])
+def test_native_aged_leased_settle_eighth_attempt_zero_reap_race(
+    native_emulator_resources: tuple[Any, str],
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+    path: str,
+    answer: str,
+    mode: str,
+) -> None:
+    """Native check (round 15 must-fix 1): an 11,000 s eighth-attempt leased
+    settle reconciles and marks done when a competing zero-reap refund commits
+    during a recorded or ReadTimeout front-door call, when a competing writer
+    already recorded the generation, or when the mark is visible beforehand."""
+    from trusted_router.services import settle_outbox_worker
+    from trusted_router.services.settle_outbox_apply import ApplyOutcome
+    from trusted_router.storage_gcp_settle_outbox import ENQ_INSERTED
+
+    database, instance_id = native_emulator_resources
+    with emulator_store(instance_id) as store:
+        store.request_record_write_mode = "typed"
+        store._generation_records_enabled = True
+        cfg = Settings(
+            environment="test",
+            service_surface="combined",
+            settle_outbox_enabled=True,
+            settle_outbox_fast_drain_enabled=False,
+        )
+        store.trust_settings = cfg
+        configure_store(store)
+        auth, rid = _seed_leased_row(
+            database,
+            suffix=f"ag-{path[:2]}{answer[0]}{mode[5:8]}-{uuid4().hex[:6]}",
+            expires_at=dt.datetime(2099, 1, 1, tzinfo=dt.UTC),
+        )
+        try:
+            if path == "legacy_drain":
+                outbox = SpannerSettleOutbox(database, pt)
+                assert outbox.enqueue(_native_older_row(auth, rid, 40, 306), initial_delay_seconds=0) == ENQ_INSERTED
+                row = outbox.get(auth.id, "settle")
+                assert row is not None
+            else:
+                outbox, row = _native_seed_async_row(database, store, cfg, auth)
+            aged_created = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=11_000)
+            database.run_in_transaction(
+                lambda tx: tx.execute_update(
+                    "UPDATE tr_settle_outbox SET attempts=7, created_at=@created, "
+                    "next_attempt_at=@due WHERE authorization_id=@aid AND intent_kind='settle'",
+                    params={
+                        "created": aged_created,
+                        "due": dt.datetime(2020, 1, 1, tzinfo=dt.UTC),
+                        "aid": auth.id,
+                    },
+                    param_types={"created": pt.TIMESTAMP, "due": pt.TIMESTAMP, "aid": pt.STRING},
+                )
+            )
+            alerts: list[Any] = []
+            monkeypatch.setattr(settle_outbox_drain, "ops_alert", lambda *a, **kw: alerts.append((a, kw)))
+            seen: list[str] = []
+            fired = {"done": False}
+
+            def commit_mark(*, with_generation: bool) -> None:
+                _mark_zero_reap(database, auth, rid, mark=True)
+                if with_generation:
+                    recorded = store.typed_record_zero_reap_settle(
+                        auth.id,
+                        generation=_sample_generation(auth),
+                        mark_intent=None,
+                        intent_payload_hash=row.payload_hash if row.async_version == 1 else None,
+                        expected_lease_owner=None,
+                        now=FIXED_NOW,
+                    )
+                    assert recorded is not None
+
+            def handle_request(request: httpx.Request) -> httpx.Response:
+                seen.append(request.url.path)
+                if mode != "control_before_apply" and not fired["done"]:
+                    fired["done"] = True
+                    commit_mark(with_generation=(mode == "race_already_recorded"))
+                if answer == "recorded":
+                    return httpx.Response(200, json={"Status": "recorded"})
+                raise httpx.ReadTimeout("slow", request=request)
+
+            client = fd.FrontDoorClient(
+                lambda _budget: ("10.0.0.1:8080",),
+                timeout_seconds=1.5,
+                clock=lambda: 0.0,
+                transport=httpx.MockTransport(handle_request),
+            )
+            monkeypatch.setattr(gateway, "_fastpath_client", client)
+            if mode == "control_before_apply":
+                commit_mark(with_generation=False)
+
+            if path == "legacy_drain":
+                drained = settle_outbox_drain.drain_settle_outbox(10, settings=cfg)
+                assert drained["outcomes"].get(ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE, 0) >= 1
+            elif path == "fast_worker":
+                cands = [r for r in outbox.due(limit=100) if r.authorization_id == auth.id]
+                [claimed] = outbox.claim_candidates(cands, lease_seconds=300)
+                assert settle_outbox_worker._WORKSPACES.enter(claimed.workspace_id, 1)
+                try:
+                    _count, worker_outcome, _amt = settle_outbox_worker._apply_claimed(
+                        outbox, claimed, (None, None), time.monotonic() + 60.0, None, 0.0, cfg.service_surface,
+                    )
+                finally:
+                    settle_outbox_worker._WORKSPACES.leave(claimed.workspace_id)
+                assert worker_outcome == ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
+            else:
+                resp = async_settle_handler.finish(row, outbox, surface=cfg.service_surface)
+                assert resp.status_code == 200
+                view = json.loads(resp.body)["data"]["trusted_router_settlement"]
+                assert view["settlement_status"] == "refunded" and view["cost_microdollars"] == 0
+
+            assert alerts == []
+            assert seen == ([] if mode == "control_before_apply" else ["/v1/settle"])
+            _native_assert_recorded_tokens(database, store, auth, output_tokens=40, expect_done=True)
+        finally:
+            _native_cleanup_outbox(database, auth.id)
+            configure_store(InMemoryStore())
+
+
+@pytest.mark.parametrize("backend", ["spanner-emulator"])
+@pytest.mark.parametrize("state", ["marked_unrecorded", "marked_recorded", "open"])
+def test_native_aged_leased_mark_guard_zero_reap_fence(
+    native_emulator_resources: tuple[Any, str],
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+    state: str,
+) -> None:
+    """Native check (round 15 must-fix 1): _resolve_row with
+    LeasedUndecidedExpiredOutcome checks tr_gateway_authorization inside mark()'s
+    transaction, releasing an unrecorded zero-reap settle to pending, marking an
+    already-recorded one done, and keeping the dead transition when still open."""
+    from trusted_router.services.settle_outbox_apply import (
+        ApplyOutcome,
+        LeasedUndecidedExpiredOutcome,
+    )
+    from trusted_router.storage_gcp_settle_outbox import ENQ_INSERTED
+
+    database, instance_id = native_emulator_resources
+    with emulator_store(instance_id) as store:
+        store.request_record_write_mode = "typed"
+        store._generation_records_enabled = True
+        cfg = Settings(
+            environment="test",
+            service_surface="combined",
+            settle_outbox_enabled=True,
+            settle_outbox_fast_drain_enabled=False,
+        )
+        store.trust_settings = cfg
+        configure_store(store)
+        auth, rid = _seed_leased_row(
+            database,
+            suffix=f"mg-{state[:4]}{state[-3:]}-{uuid4().hex[:6]}",
+            expires_at=dt.datetime(2099, 1, 1, tzinfo=dt.UTC),
+        )
+        try:
+            outbox = SpannerSettleOutbox(database, pt)
+            assert outbox.enqueue(_native_older_row(auth, rid, 40, 306), initial_delay_seconds=0) == ENQ_INSERTED
+            aged_created = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=11_000)
+            database.run_in_transaction(
+                lambda tx: tx.execute_update(
+                    "UPDATE tr_settle_outbox SET attempts=7, created_at=@created, "
+                    "next_attempt_at=@due WHERE authorization_id=@aid AND intent_kind='settle'",
+                    params={
+                        "created": aged_created,
+                        "due": dt.datetime(2020, 1, 1, tzinfo=dt.UTC),
+                        "aid": auth.id,
+                    },
+                    param_types={"created": pt.TIMESTAMP, "due": pt.TIMESTAMP, "aid": pt.STRING},
+                )
+            )
+            cands = [r for r in outbox.due(limit=100) if r.authorization_id == auth.id]
+            [claimed] = outbox.claim_candidates(cands, lease_seconds=300)
+            if state != "open":
+                _mark_zero_reap(database, auth, rid, mark=True)
+                if state == "marked_recorded":
+                    recorded = store.typed_record_zero_reap_settle(
+                        auth.id,
+                        generation=_sample_generation(auth),
+                        mark_intent=None,
+                        now=FIXED_NOW,
+                    )
+                    assert recorded is not None
+            alerts: list[Any] = []
+            monkeypatch.setattr(settle_outbox_drain, "ops_alert", lambda *a, **kw: alerts.append((a, kw)))
+
+            settle_outbox_drain._resolve_row(
+                outbox,
+                claimed,
+                LeasedUndecidedExpiredOutcome(ApplyOutcome.ERROR),
+                error_note=None,
+            )
+
+            live = outbox.get(auth.id, "settle")
+            assert live is not None
+            expected_gid = generation_id_for_authorization(auth.id)
+            bench_id = _benchmark_id(store, auth, _sample_generation(auth))
+            if state == "marked_unrecorded":
+                assert alerts == []
+                assert live.status == "pending"
+                assert live.attempts == 7
+                assert live.lease_owner is None
+                assert live.last_error == "zero-reap reconciliation pending"
+                assert live.settle_body is not None
+                assert _table_counts(database, expected_gid, bench_id) == (0, 0, 0)
+                drained = settle_outbox_drain.drain_settle_outbox(10, settings=cfg)
+                assert drained["outcomes"].get(ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE, 0) >= 1
+                _native_assert_recorded_tokens(database, store, auth, output_tokens=40, expect_done=True)
+            elif state == "marked_recorded":
+                assert alerts == []
+                assert live.status == "done"
+                assert live.settle_body is None
+                _native_assert_recorded_tokens(database, store, auth, output_tokens=40, expect_done=True)
+            else:
+                assert len(alerts) == 1
+                assert alerts[0][1]["fingerprint"] == ["settle-outbox", "exhausted-retries"]
+                assert live.status == "dead"
+                assert live.attempts == 8
+                assert _table_counts(database, expected_gid, bench_id) == (0, 0, 0)
+        finally:
+            _native_cleanup_outbox(database, auth.id)
+            configure_store(InMemoryStore())
+
+
+@pytest.mark.parametrize("backend", ["spanner-emulator"])
+@pytest.mark.parametrize("answer", ["recorded", "failed"])
+def test_native_finish_failed_zero_reap_reconciliation_resolves_storage_park(
+    native_emulator_resources: tuple[Any, str],
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+    answer: str,
+) -> None:
+    """Native check (round 15 should-fix 1): failed reconciliation after a
+    competing zero-reap refund during a recorded or failed front-door call
+    parks the durable intent as 'typed store unavailable' with a 60 s delay
+    and keeps the 503 finish_unconfirmed response."""
+    from fastapi import HTTPException
+    from google.api_core.exceptions import DeadlineExceeded
+
+    database, instance_id = native_emulator_resources
+    with emulator_store(instance_id) as store:
+        store.request_record_write_mode = "typed"
+        store._generation_records_enabled = True
+        cfg = Settings(
+            environment="test",
+            service_surface="combined",
+            settle_outbox_enabled=True,
+            settle_outbox_fast_drain_enabled=False,
+        )
+        store.trust_settings = cfg
+        configure_store(store)
+        auth, rid = _seed_leased_row(
+            database,
+            suffix=f"fp-{answer[:3]}-{uuid4().hex[:6]}",
+            expires_at=dt.datetime(2099, 1, 1, tzinfo=dt.UTC),
+        )
+        try:
+            outbox, row = _native_seed_async_row(database, store, cfg, auth)
+            created_at = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=600)
+            database.run_in_transaction(
+                lambda tx: tx.execute_update(
+                    "UPDATE tr_settle_outbox SET attempts=0, created_at=@created, "
+                    "last_error=NULL, lease_owner=NULL, leased_until=NULL "
+                    "WHERE authorization_id=@aid AND intent_kind='settle'",
+                    params={"created": created_at, "aid": auth.id},
+                    param_types={"created": pt.TIMESTAMP, "aid": pt.STRING},
+                )
+            )
+            fired = {"done": False}
+
+            def handle_request(request: httpx.Request) -> httpx.Response:
+                if not fired["done"]:
+                    fired["done"] = True
+                    _mark_zero_reap(database, auth, rid, mark=True)
+                return httpx.Response(200, json={"Status": "recorded" if answer == "recorded" else "failed"})
+
+            client = fd.FrontDoorClient(
+                lambda _budget: ("10.0.0.1:8080",),
+                timeout_seconds=1.5,
+                clock=lambda: 0.0,
+                transport=httpx.MockTransport(handle_request),
+            )
+            monkeypatch.setattr(gateway, "_fastpath_client", client)
+            before = dt.datetime.now(dt.UTC)
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(
+                    SpannerStore,
+                    "typed_record_zero_reap_settle",
+                    lambda *_a, **_kw: (_ for _ in ()).throw(DeadlineExceeded("transient")),
+                )
+                with pytest.raises(HTTPException) as caught:
+                    async_settle_handler.finish(row, outbox, surface=cfg.service_surface)
+            after = dt.datetime.now(dt.UTC)
+
+            assert caught.value.status_code == 503
+            assert not isinstance(caught.value, async_settle_handler.SettleFrontDoorFailed)
+            live = outbox.get(auth.id, "settle")
+            assert live is not None
+            assert live.status == "pending"
+            assert live.attempts == 0
+            assert live.lease_owner is None
+            assert live.last_error == "typed store unavailable"
+            assert live.next_attempt_at is not None
+            due_dt = dt.datetime.fromisoformat(live.next_attempt_at.replace("Z", "+00:00"))
+            assert before + dt.timedelta(seconds=55) <= due_dt <= after + dt.timedelta(seconds=65)
+            expected_gid = generation_id_for_authorization(auth.id)
+            bench_id = _benchmark_id(store, auth, _sample_generation(auth))
+            assert _table_counts(database, expected_gid, bench_id) == (0, 0, 0)
+        finally:
+            _native_cleanup_outbox(database, auth.id)
+            configure_store(InMemoryStore())

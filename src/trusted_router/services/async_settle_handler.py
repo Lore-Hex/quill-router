@@ -425,6 +425,7 @@ def _finish(row: SettleOutboxRow, outbox: SpannerSettleOutbox | None, *, surface
     from trusted_router.services.settle_outbox_apply import (
         ApplyOutcome,
         FrontDoorFailedOutcome,
+        LeasedUndecidedExpiredOutcome,
         LeaseRecordedOutcome,
     )
     from trusted_router.services.settle_outbox_drain import (
@@ -447,8 +448,9 @@ def _finish(row: SettleOutboxRow, outbox: SpannerSettleOutbox | None, *, surface
         if not attach_missing_refill(row, outbox, surface):
             raise unavailable("refill_unattached")
         if row.status == "done":
-            result = response(row, duplicate=True)
-            if result.status_code == 200:
+            auth = STORE.get_gateway_authorization(row.authorization_id)
+            result = response(row, duplicate=True, _auth=auth)
+            if result.status_code == 200 and not _zero_reap_generation_outstanding(row, auth):
                 return result
             raise unavailable("done_row_unreadable")
     outcome, recorded_auth = _apply_with_zero_reap(row)
@@ -459,12 +461,24 @@ def _finish(row: SettleOutboxRow, outbox: SpannerSettleOutbox | None, *, surface
     # Before anything can fail after the booking: a resolve that raises
     # leaves no row a later pass would note.
     note_refill_after_apply(row, outcome)
-    # A direct synchronous fallback can race a new INSERT after its first read.
-    # Never let its resolution mark/park a different accepted payload.
-    existing = outbox.get(row.authorization_id, row.intent_kind)
-    if existing is not None and existing.payload_hash != row.payload_hash:
-        raise api_error(409, "Settlement intent already exists with a different payload", "conflict")
-    _resolve_row(outbox, row, outcome, error_note=None)
+    def _resolve_finish_row(target_outcome: str) -> None:
+        # A direct synchronous fallback can race a new INSERT after its first read.
+        # Never let its resolution mark/park a different accepted payload.
+        current = outbox.get(row.authorization_id, row.intent_kind)
+        if current is not None and current.payload_hash != row.payload_hash:
+            raise api_error(
+                409,
+                "Settlement intent already exists with a different payload",
+                "conflict",
+            )
+        _resolve_row(outbox, row, target_outcome, error_note=None)
+
+    check_auth_first = (
+        outcome == ApplyOutcome.PARK_LEASED_UNDECIDED
+        or isinstance(outcome, LeasedUndecidedExpiredOutcome)
+    )
+    if not check_auth_first:
+        _resolve_finish_row(outcome)
     auth = STORE.get_gateway_authorization(row.authorization_id)
     if _zero_reap_generation_outstanding(row, auth):
         if outcome == ApplyOutcome.PARK_TYPED_UNAVAILABLE:
@@ -473,20 +487,12 @@ def _finish(row: SettleOutboxRow, outbox: SpannerSettleOutbox | None, *, surface
         # example after an undecided lease answer). Write the records through
         # the one transaction before confirming completion.
         reconciled, reconcile_auth = _apply_with_zero_reap(row)
-        if reconciled == ApplyOutcome.PARK_TYPED_UNAVAILABLE:
-            raise unavailable("finish_unconfirmed")
         if reconcile_auth is not None:
             auth = reconcile_auth
         else:
-            if reconciled == ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE:
-                existing = outbox.get(row.authorization_id, row.intent_kind)
-                if existing is not None and existing.payload_hash != row.payload_hash:
-                    raise api_error(
-                        409,
-                        "Settlement intent already exists with a different payload",
-                        "conflict",
-                    )
-                _resolve_row(outbox, row, reconciled, error_note=None)
+            _resolve_finish_row(reconciled)
+            if reconciled == ApplyOutcome.PARK_TYPED_UNAVAILABLE:
+                raise unavailable("finish_unconfirmed")
             auth = STORE.get_gateway_authorization(row.authorization_id)
             if (
                 auth is None
@@ -494,6 +500,15 @@ def _finish(row: SettleOutboxRow, outbox: SpannerSettleOutbox | None, *, surface
                 or (auth.zero_reap_at is not None and auth.finalized_generation_id is None)
             ):
                 raise unavailable("finish_unconfirmed")
+    elif check_auth_first:
+        if auth is not None and auth.settled and auth.zero_reap_at is not None:
+            _resolve_finish_row(
+                ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
+                if row.intent_kind == "settle"
+                else ApplyOutcome.ALREADY_RELEASED_FREE
+            )
+        else:
+            _resolve_finish_row(outcome)
     result = response(row, duplicate=True, _auth=auth)
     if result.status_code != 200:
         if isinstance(outcome, LeaseRecordedOutcome):

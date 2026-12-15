@@ -1109,15 +1109,24 @@ On an API service the tail records `oldest_seconds=N backlog=N`, where
 `oldest_seconds` is the integer floor of the largest confirmed unresolved
 pending age after admission's bounded inline-grace and leased-wait adjustments.
 Because the alert makes no database read of its own, it only has admission's
-5-to-66 s inline-grace lookup (`GRACE_ROW_LIMIT = 100`). A pending row older
-than 66 s that admission's grace read did not cover and that is not a verified
-leased wait is marked inconclusive from 66 s through 121 s (it could be an
-untouched inline intent within its 60 s grace plus the 60 s alert threshold
-plus 1 s margin), and is confirmed overdue once its creation age is over 121 s
-(when even an untouched inline intent due 60 s after creation is over 61 s
-late). Therefore the alert notices an untouched inline intent only once it is
-over 121 s old, and reports its creation age (for example, `oldest_seconds=121`
-at 121.1 s and `oldest_seconds=122` at 122 s). Likewise, the threshold is
+5-to-66 s inline-grace lookup (`GRACE_ROW_LIMIT = 100`) and (only when
+`p95_age_seconds > 5`) its 5-to-11,101 s leased-wait lookup
+(`LEASED_WAIT_ROW_LIMIT = 100`). A pending row older than 66 s that admission's
+grace read did not cover and that is not a verified leased wait is marked
+inconclusive from 66 s through 121 s (it could be an untouched inline intent
+within its 60 s grace plus the 60 s alert threshold plus 1 s margin), and is
+confirmed overdue once its creation age is over 121 s (when even an untouched
+inline intent due 60 s after creation is over 61 s late) only when admission
+also ran a complete leased-wait lookup (requiring `p95_age_seconds > 5`, no
+truncation, and at most `LEASED_WAIT_ROW_LIMIT` rows in range) or the row has
+passed 11,101 s. Therefore the alert notices an untouched inline intent once it
+is over 121 s old (reporting its creation age, for example `oldest_seconds=121`
+at 121.1 s and `oldest_seconds=122` at 122 s) only when that leased-wait lookup
+rules out a leased wait; if the leased-wait lookup is skipped (for example, when
+a larger fresh backlog such as 19 one-second-old rows beside one old row keeps
+`p95_age_seconds <= 5`, as detailed below), capped, or fails, the row emits the
+inconclusive counter until either a complete leased-wait lookup runs or its
+creation age passes 11,101 s. Likewise, the threshold is
 strictly greater than 60 s, so a confirmed 60.1 s row (for instance, a parked
 row at 60.1 s covered by admission's 5-to-66 s grace lookup, or a leased-wait
 park 60.1 s past due) triggers and prints `oldest_seconds=60`. Behind the settle
