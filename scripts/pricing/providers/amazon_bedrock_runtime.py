@@ -26,6 +26,13 @@ MODELS = {
     "Claude Opus 4.8": "anthropic/claude-opus-4.8",
 }
 PROFILES = BEDROCK_RUNTIME_PROFILES
+# Reviewed against the AWS Runtime model cards and the native Messages adapter.
+# Do not infer capabilities from the model family, a Mantle row or ZDR eligibility.
+TOOL_AND_IMAGE_PROFILES = frozenset({
+    "us.anthropic.claude-haiku-5-5",
+    "us.anthropic.claude-sonnet-5-5",
+    "us.anthropic.claude-opus-5-5",
+})
 RETENTION_REGIONS = ("us-east-1", "us-east-2", "us-west-2")
 LONG_CONTEXT_ROW = "Claude Haiku 5.5 - Long Context"
 HEADERS = (
@@ -146,11 +153,14 @@ def model_metadata(html: str, model: str) -> dict[str, Any]:
             limits[field] = int(value)
     if not 0 < limits.get("max_output_tokens", 0) <= limits.get("context_length", 0) <= 10_000_000:
         raise RuntimeError("bedrock-runtime: missing or invalid model limits")
+    reviewed = profile in TOOL_AND_IMAGE_PROFILES
     return {
         "id": model, "upstream_id": profile,
         "display_name": next(name for name, model_id in MODELS.items() if model_id == model),
-        **limits, "input_modalities": ["text"], "output_modalities": ["text"],
-        "supported_features": ["streaming"], "endpoints": ["chat/completions"],
+        **limits, "input_modalities": ["text", "image"] if reviewed else ["text"],
+        "output_modalities": ["text"],
+        "supported_features": ["streaming", "function-calling", "tool-choice"] if reviewed else ["streaming"],
+        "endpoints": ["chat/completions"],
         "routable": False, "routable_reason": "runtime-enclave-rollout-pending",
     }
 
