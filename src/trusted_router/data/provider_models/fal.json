@@ -442,11 +442,119 @@
       "routable": true,
       "input_token_price_per_m": 0,
       "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Ideogram V4 on fal",
+      "title": "ideogram/v4",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "ideogram/ideogram-v4",
+      "upstream_id": "ideogram/v4",
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 15000
+      },
+      "pricing_source": "https://api.fal.ai/v1/models/pricing?endpoint_id=ideogram/v4",
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Ideogram V4 Fast on fal",
+      "title": "ideogram/v4/fast",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "ideogram/ideogram-v4-fast",
+      "upstream_id": "ideogram/v4/fast",
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 10500
+      },
+      "pricing_source": "https://api.fal.ai/v1/models/pricing?endpoint_id=ideogram/v4/fast",
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Ideogram V4 Instant on fal",
+      "title": "ideogram/v4/instant",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "ideogram/ideogram-v4-instant",
+      "upstream_id": "ideogram/v4/instant",
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 7500
+      },
+      "pricing_source": "https://api.fal.ai/v1/models/pricing?endpoint_id=ideogram/v4/instant",
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Z-Image Turbo Tiling on fal",
+      "title": "fal-ai/z-image/turbo/tiling",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "tongyi-mai/z-image-turbo-tiling",
+      "upstream_id": "fal-ai/z-image/turbo/tiling",
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 20000
+      },
+      "pricing_source": "https://api.fal.ai/v1/models/pricing?endpoint_id=fal-ai/z-image/turbo/tiling",
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
     }
   ],
   "source": "https://api.fal.ai/v1/models",
   "pricing_source": "https://api.fal.ai/v1/models/pricing?endpoint_id=fal-ai%2Fflux%2Fschnell",
-  "generated_at": "2026-12-15T12:37:02Z",
+  "generated_at": "2026-12-15T15:16:07Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 16
+  "model_count": 20
 }

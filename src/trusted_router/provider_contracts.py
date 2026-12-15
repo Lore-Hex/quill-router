@@ -369,7 +369,7 @@ GCP_METERED_ASR_ROUTES = frozenset({
     ("meta", "meta/muse-voice-transcribe-1.0"), ("google-ai-studio", "google/gemini-3.5-transcribe"),
 })
 FAL_SQUARE_IMAGES = {
-    # Public ID: (exact endpoint, name, measured billable megapixels at 1K, base USD micros).
+    # Public ID: (exact endpoint, name, measured billable units at 1K, base USD micros).
     "black-forest-labs/flux-1-dev": ("fal-ai/flux/dev", "FLUX.1 Dev", "1", 25_000),
     "black-forest-labs/flux-2-dev": ("fal-ai/flux-2", "FLUX.2 Dev", "1", 12_000),
     "black-forest-labs/flux-1-krea-dev": ("fal-ai/flux/krea", "FLUX.1 Krea Dev", "1", 25_000),
@@ -383,6 +383,10 @@ FAL_SQUARE_IMAGES = {
     "black-forest-labs/flux-2-klein-4b-base": ("fal-ai/flux-2/klein/4b/base", "FLUX.2 Klein 4B Base", "1", 9_000),
     "black-forest-labs/flux-2-klein-9b-base": ("fal-ai/flux-2/klein/9b/base", "FLUX.2 Klein 9B Base", "1", 11_000),
     "fal/flux-1-srpo": ("fal-ai/flux-1/srpo", "FLUX.1 SRPO Dev", "1", 25_000),
+    "ideogram/ideogram-v4": ("ideogram/v4", "Ideogram V4", "1.5", 15_000),
+    "ideogram/ideogram-v4-fast": ("ideogram/v4/fast", "Ideogram V4 Fast", "1.5", 10_500),
+    "ideogram/ideogram-v4-instant": ("ideogram/v4/instant", "Ideogram V4 Instant", "1.5", 7_500),
+    "tongyi-mai/z-image-turbo-tiling": ("fal-ai/z-image/turbo/tiling", "Z-Image Turbo Tiling", "1", 20_000),
 }
 DEEPINFRA_RERANK_ADDITIONS = {
     "qwen/qwen3-reranker-4b": "Qwen/Qwen3-Reranker-4B",
