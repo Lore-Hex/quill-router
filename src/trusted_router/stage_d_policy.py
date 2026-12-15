@@ -305,6 +305,7 @@ class StageDPolicyResolver:
         monotonic: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], datetime] | None = None,
         client_factory: Callable[..., httpx.Client] = _deadline_client,
+        join: Callable[[threading.Thread, float], None] = threading.Thread.join,
     ) -> None:
         self._settings = settings
         self._watermark = watermark
@@ -315,6 +316,10 @@ class StageDPolicyResolver:
         self._monotonic = monotonic
         self._wall_clock = wall_clock or (lambda: datetime.now(UTC))
         self._client_factory = client_factory
+        # How a refresh waits REFRESH_TIMEOUT_SECONDS for its network part:
+        # Thread.join, in real time. A seam so a test can end the wait at an
+        # event, such as a verification starting to hang.
+        self._join = join
         self._state_lock = threading.Lock()
         self._worker_lock = threading.Lock()
         self._worker: threading.Thread | None = None
@@ -405,7 +410,7 @@ class StageDPolicyResolver:
             if run is None:
                 return False
             assert run.thread is not None
-            run.thread.join(REFRESH_TIMEOUT_SECONDS)
+            self._join(run.thread, REFRESH_TIMEOUT_SECONDS)
             with self._network_lock:
                 if not run.outcome:
                     run.abandoned = run.thread.is_alive()

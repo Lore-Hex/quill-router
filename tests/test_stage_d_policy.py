@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import contextlib
 import json
 import sys
 import types
-from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -404,11 +402,6 @@ def expire_each_drip(host: Any, clock: ManualClock) -> list[float]:
     return began
 
 
-# The refresh's join, shrunk so a hang past every fetch deadline (a
-# verification) shows within a second or two.
-SHORT_REFRESH_TIMEOUT = 1.5
-
-
 @pytest.fixture
 def hosts() -> Any:
     """Release hosts on 127.0.0.1, closed (threads joined) after the test."""
@@ -431,20 +424,34 @@ def release_host(hosts: Any) -> Any:
     return hosts()
 
 
-@contextlib.contextmanager
-def short_refresh_timeout() -> Iterator[float]:
-    """Within it, the refresh's join is shrunk; it yields that timeout. The
-    healthy fetches before the hang run inside the join too, but on a
-    ManualClock their deadlines cannot pass."""
-    import trusted_router.stage_d_policy as stage_d_policy
+class EventJoin:
+    """A served resolver's join of a refresh's network part, ended by an
+    event, not by real time. It records every join's timeout. A join waits
+    for the thread as Thread.join does, unless ``runs_out_at`` is set: then
+    it returns once that event is set (and clears it), as if the timeout ran
+    out at that moment, however slow the runner. On real time (a join shrunk
+    to 1.5 s, checked against 5 s) a runner stall like run 49390712274's
+    could fail a refresh that gave up correctly."""
 
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(stage_d_policy, "REFRESH_TIMEOUT_SECONDS", SHORT_REFRESH_TIMEOUT)
-        yield SHORT_REFRESH_TIMEOUT
+    def __init__(self) -> None:
+        self.timeouts: list[float] = []
+        self.runs_out_at: Any = None
+
+    def __call__(self, thread: Any, timeout: float) -> None:
+        self.timeouts.append(timeout)
+        runs_out_at, self.runs_out_at = self.runs_out_at, None
+        if runs_out_at is None:
+            thread.join(timeout)
+        else:
+            # Bounded only so the thread of a failed test does not wait forever.
+            runs_out_at.wait(60)
 
 
 class BlockingVerifier(FakeVerifier):
-    """Verifies once ``gate`` is open: a Sigstore TUF refresh that hangs."""
+    """Verifies once ``gate`` is open: a Sigstore TUF refresh that hangs.
+    While the gate is closed only its own 30 s wait ends a verification, so
+    a refresh that waited for one could return no sooner: hang detection
+    around such a refresh is shorter than that (20 s)."""
 
     def __init__(self) -> None:
         import threading
@@ -463,7 +470,8 @@ class BlockingVerifier(FakeVerifier):
 
 def _served_resolver(urls: list[str], watermark: PolicyWatermark,
                      verifier: FakeVerifier | None = None,
-                     clock: ManualClock | None = None) -> StageDPolicyResolver:
+                     clock: ManualClock | None = None,
+                     join: EventJoin | None = None) -> StageDPolicyResolver:
     from tests.fakes.release_host import plain_http_client_factory
 
     return StageDPolicyResolver(
@@ -474,6 +482,7 @@ def _served_resolver(urls: list[str], watermark: PolicyWatermark,
         monotonic=ManualClock() if clock is None else clock,
         wall_clock=lambda: datetime(2026, 9, 3, 22, tzinfo=UTC),
         client_factory=plain_http_client_factory,
+        join=EventJoin() if join is None else join,
     )
 
 
@@ -629,16 +638,23 @@ def test_a_primary_below_the_watermark_falls_back_to_a_newer_release(
 def test_a_verification_that_hangs_fails_the_refresh_and_its_late_result_is_discarded(
     release_host: Any,
 ) -> None:
+    import trusted_router.stage_d_policy as stage_d_policy
+
     watermark = FakeWatermark()
     verifier = BlockingVerifier()
-    resolver = _served_resolver([release_host.release_url], watermark, verifier)
+    join = EventJoin()
+    resolver = _served_resolver([release_host.release_url], watermark, verifier, join=join)
     assert resolver.refresh() is True
     verified = resolver.current_policy()
     release_host.document = _policy_document(1201)
     verifier.gate.clear()
     try:
-        with short_refresh_timeout():
-            assert _within(5, resolver.refresh) is False
+        # The refresh's timeout runs out once the verification hangs.
+        join.runs_out_at = verifier.waiting
+        assert _within(20, resolver.refresh) is False
+        # It gave up at its timeout, the verification still hanging.
+        assert verifier.waiting.is_set() and _network_thread(resolver).is_alive()
+        assert join.timeouts == [stage_d_policy.REFRESH_TIMEOUT_SECONDS] * 2
         assert resolver.current_policy() is verified and watermark.highest == 1200
     finally:
         verifier.gate.set()
@@ -665,15 +681,19 @@ def test_no_second_fetch_starts_while_an_abandoned_one_runs(
 
     caplog.set_level(logging.INFO, logger="trusted_router.stage_d_policy")
     verifier = BlockingVerifier()
-    resolver = _served_resolver([release_host.release_url], FakeWatermark(), verifier)
+    join = EventJoin()
+    resolver = _served_resolver([release_host.release_url], FakeWatermark(), verifier,
+                                join=join)
     verifier.gate.clear()
     try:
-        with short_refresh_timeout():
-            assert _within(5, resolver.refresh) is False
+        # The refresh's timeout runs out once its fetches are done and it is
+        # stuck in the verification.
+        join.runs_out_at = verifier.waiting
+        assert _within(20, resolver.refresh) is False
+        assert verifier.waiting.is_set()
+        assert join.timeouts == [stage_d_policy.REFRESH_TIMEOUT_SECONDS]
         abandoned = _network_thread(resolver)
         assert abandoned.is_alive()
-        # Its fetches are done and it is stuck in the verification.
-        assert verifier.waiting.wait(10)
         requests, verifications = release_host.requests, len(verifier.calls)
         # Failed at once, read from the order of events, not a stopwatch:
         # with the refresh timeout longer than the test may run (pytest's is
@@ -689,6 +709,7 @@ def test_no_second_fetch_starts_while_an_abandoned_one_runs(
                 # No join, no fetch, no verification, no thread.
                 assert _network_thread(resolver) is abandoned and abandoned.is_alive()
         assert (release_host.requests, len(verifier.calls)) == (requests, verifications)
+        assert len(join.timeouts) == 1
     finally:
         verifier.gate.set()
     abandoned.join(10)
