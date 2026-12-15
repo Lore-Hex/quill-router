@@ -703,6 +703,52 @@ def _console_client(*, prior_topup: bool) -> tuple[TestClient, Any, Any]:
     return client, user, workspace
 
 
+def test_console_paypal_phone_guidance_before_checkout_and_after_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, user, workspace = _console_client(prior_topup=True)
+    user.phone_verified = False
+    monkeypatch.setattr(paypal_billing, "_paypal_post", lambda *a, **kw: pytest.fail("no order"))
+    before = STORE.get_credit_account(workspace.id)
+    assert "data-paypal-phone hidden" in client.get("/console/credits").text
+    response = client.post(
+        "/console/credits/checkout", data={"amount": "20", "payment_method": "paypal"},
+        follow_redirects=False,
+    )
+    assert response.status_code == 303
+    assert response.headers["location"] == f"/console/credits?error={GUARD_CODE_UNAVAILABLE}"
+    page = client.get(response.headers["location"]).text
+    assert 'data-paypal-phone>' in page
+    assert '<a href="/console/settings#phone">verify your phone number</a>' in page
+    assert paypal_topup_guard.PAYPAL_UNAVAILABLE_MESSAGE not in page
+    assert 'id="phone"' in client.get("/console/settings").text
+    assert STORE.get_credit_account(workspace.id) == before
+    user.phone_verified = True
+    assert "data-paypal-phone" not in client.get("/console/credits").text
+
+
+@pytest.mark.parametrize("case", [
+    "admin", "first", "established", "verified", "other-refusal", "phone-off", "log-only", "guard-off",
+])
+def test_paypal_phone_prompt_only_for_the_owner_and_only_for_a_missing_phone(case: str) -> None:
+    _, user, workspace = _console_client(prior_topup=True)
+    user.phone_verified = case == "verified"
+    lifetime = 0 if case == "first" else 10_000_000
+    if case == "admin":
+        workspace.owner_user_id = "another-owner"
+    if case == "established":
+        user.created_at = "2020-01-01T00:00:00+00:00"
+        lifetime = 50_000_000
+    if case == "other-refusal":
+        workspace.billing_pause_causes = ["abuse"]
+    settings = _settings(
+        paypal_require_phone_verified=case != "phone-off",
+        paypal_topup_guard_mode="off" if case == "guard-off" else "enforce",
+        paypal_topup_guard_log_only_rules="phone_unverified" if case == "log-only" else "",
+    )
+    assert not paypal_topup_guard.show_paypal_phone_prompt(workspace, user, settings, lifetime)
+
+
 def test_console_first_topup_with_paypal_points_to_card_checkout() -> None:
     client, _, _ = _console_client(prior_topup=False)
     response = client.post(
