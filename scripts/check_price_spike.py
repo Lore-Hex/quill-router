@@ -60,6 +60,16 @@ MIN_REMOVED_MODELS_FOR_MASS_REMOVAL = 10
 # route, dimension, old value, or new value still fails closed.
 APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
     {
+        # 2026-12-15: authenticated api.engy.ai/v1/models, USD per token.
+        # Base and 1017 doubled. Cache reads are unchanged; 1214 is new.
+        ("deepseek/deepseek-v4.1-flash [engy:engy:deepseek-v4.1-flash]",
+         "prompt", Decimal("3e-8"), Decimal("6e-8")),
+        ("deepseek/deepseek-v4.1-flash [engy:engy:deepseek-v4.1-flash]",
+         "completion", Decimal("1.2e-7"), Decimal("2.4e-7")),
+        ("deepseek/deepseek-v4.1-flash-1017 [engy:engy:deepseek-v4.1-flash-1017]",
+         "prompt", Decimal("3e-8"), Decimal("6e-8")),
+        ("deepseek/deepseek-v4.1-flash-1017 [engy:engy:deepseek-v4.1-flash-1017]",
+         "completion", Decimal("1.2e-7"), Decimal("2.4e-7")),
         # 2026-12-15: inference.makora.com/v1/models (USD/token) and
         # llm.chutes.ai/v1/models (USD/M, TEE only). Only these exact
         # before/after values crossed the threshold, mostly cache reads.
