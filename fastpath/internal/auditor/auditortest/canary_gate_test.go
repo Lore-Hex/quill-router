@@ -290,6 +290,19 @@ func TestEvalCanaryGateCompletenessAndOrdering(t *testing.T) {
 	if res := EvalCanaryGate(withTrailing); !res.Cleared {
 		t.Fatalf("contiguous clean post-decision line did not clear: %+v", res)
 	}
+	// A clean post-decision line may arrive before the minute ahead of it,
+	// and a post-decision partial period is examined, not refused.
+	for _, late := range []Tally{
+		{WindowEnd: at(1, 14, 0), PeriodSeconds: 60},
+		{WindowEnd: at(1, 13, 0), PeriodSeconds: 0},
+	} {
+		c := base
+		c.Lines = append(slices.Clone(base.Lines), formatTallyLine(late))
+		if res := EvalCanaryGate(c); !res.Cleared {
+			t.Fatalf("clean post-decision line %s period %d did not clear: %+v",
+				late.WindowEnd.Format(time.RFC3339), late.PeriodSeconds, res)
+		}
+	}
 
 	// Positive boundary controls for cutoff-emission and freeze ordering.
 	eqCutoff := base
@@ -359,22 +372,22 @@ func TestEvalCanaryGateCompletenessAndOrdering(t *testing.T) {
 			wants: []string{"non-startup period_s != 60"},
 		},
 		{
-			name: "post-decision partial line",
+			name: "post-decision line after a gap with a disqualifying counter",
 			in: func() CanaryGateInput {
 				c := base
-				c.Lines = append(slices.Clone(base.Lines), formatTallyLine(Tally{WindowEnd: at(1, 13, 0), PeriodSeconds: 0}))
+				c.Lines = append(slices.Clone(base.Lines), formatTallyLine(Tally{WindowEnd: at(1, 14, 0), PeriodSeconds: 60, Failures: 1}))
 				return c
 			}(),
-			wants: []string{"non-startup period_s != 60"},
+			wants: []string{"disqualifying failure or refusal"},
 		},
 		{
-			name: "post-decision sequence gap",
+			name: "missing PROC_START_UTC",
 			in: func() CanaryGateInput {
 				c := base
-				c.Lines = append(slices.Clone(base.Lines), formatTallyLine(Tally{WindowEnd: at(1, 14, 0), PeriodSeconds: 60}))
+				c.ProcStart = time.Time{}
 				return c
 			}(),
-			wants: []string{"unexpected window_end 2026-12-16T01:14:00Z, want 2026-12-16T01:13:00Z"},
+			wants: []string{"missing PROC_START_UTC"},
 		},
 		{
 			name: "in-window sequence gap",

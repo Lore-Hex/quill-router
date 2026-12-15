@@ -391,6 +391,10 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 	}
 	startUTC := in.StartUTC.UTC()
 	endUTC := in.EndUTC.UTC()
+	if in.ProcStart.IsZero() {
+		// The startup lower bound below is vacuous without it.
+		fail("missing PROC_START_UTC")
+	}
 	minStart := MinuteEnd(in.ProcStart)
 	if windowValid && (l0.WindowEnd.Before(minStart) || l0.WindowEnd.After(startUTC)) {
 		fail("L0 window_end out of range")
@@ -402,14 +406,22 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 				fail("L0 late_total")
 			}
 		} else {
-			wantEnd := parsed[i-1].WindowEnd.Add(time.Minute)
-			if !tl.WindowEnd.Equal(wantEnd) {
-				fail("unexpected window_end " + tl.WindowEnd.Format(time.RFC3339) + ", want " + wantEnd.Format(time.RFC3339))
+			prev := parsed[i-1]
+			wantEnd := prev.WindowEnd.Add(time.Minute)
+			adjacent := tl.WindowEnd.Equal(wantEnd)
+			// Continuity and full periods are required through DECISION_UTC
+			// (fastpath-deploy.md); a later line may arrive before the one
+			// ahead of it, and is still checked for its counters below.
+			if !decAligned || !tl.WindowEnd.After(decUTC) {
+				if !adjacent {
+					fail("unexpected window_end " + tl.WindowEnd.Format(time.RFC3339) + ", want " + wantEnd.Format(time.RFC3339))
+				}
+				if tl.PeriodSeconds != 60 {
+					fail("non-startup period_s != 60")
+				}
 			}
-			if tl.PeriodSeconds != 60 {
-				fail("non-startup period_s != 60")
-			}
-			if tl.LateTotal != parsed[i-1].LateTotal+tl.LateAttempts {
+			if adjacent && tl.LateTotal != prev.LateTotal+tl.LateAttempts ||
+				!adjacent && tl.LateTotal < prev.LateTotal+tl.LateAttempts {
 				fail("late_total monotonicity")
 			}
 		}
