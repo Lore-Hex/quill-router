@@ -522,3 +522,63 @@ func TestEvalCanaryGateCompletenessAndOrdering(t *testing.T) {
 		})
 	}
 }
+
+// withLines rewrites each summary line of in through edit.
+func withLines(t *testing.T, in CanaryGateInput, edit func(i int, tl *Tally)) CanaryGateInput {
+	t.Helper()
+	out := in
+	out.Lines = make([]string, len(in.Lines))
+	for i, line := range in.Lines {
+		tl, err := ParseTallyLine(line)
+		if err != nil {
+			t.Fatalf("fixture line %d: %v", i, err)
+		}
+		edit(i, &tl)
+		out.Lines[i] = formatTallyLine(tl)
+	}
+	return out
+}
+
+func TestEvalCanaryGateBacklogGrowthAndCounterOverflow(t *testing.T) {
+	base := makeWindowInput(1, 1, 1, 0, 1)
+	gauges := map[string]func(*Tally) *int64{
+		"pending_count":          func(tl *Tally) *int64 { return &tl.PendingCount },
+		"pending_bytes":          func(tl *Tally) *int64 { return &tl.PendingBytes },
+		"oldest_delivery_age_ms": func(tl *Tally) *int64 { return &tl.OldestDeliveryAgeMs },
+	}
+	n := len(base.Lines)
+	for name, gauge := range gauges {
+		growing := withLines(t, base, func(i int, tl *Tally) { *gauge(tl) = int64(i + 1) })
+		if res := EvalCanaryGate(growing); res.Cleared || !res.HasReason("monotonically growing "+name) {
+			t.Fatalf("%s rising every minute: %+v, want monotonically growing %s", name, res, name)
+		}
+		flat := withLines(t, base, func(_ int, tl *Tally) { *gauge(tl) = 5 })
+		if res := EvalCanaryGate(flat); !res.Cleared {
+			t.Fatalf("flat %s did not clear: %+v", name, res)
+		}
+		recovering := withLines(t, base, func(i int, tl *Tally) { *gauge(tl) = int64(min(i, n-i) + 1) })
+		if res := EvalCanaryGate(recovering); !res.Cleared {
+			t.Fatalf("recovering %s did not clear: %+v", name, res)
+		}
+	}
+
+	// Individually valid counts whose sum wraps int64 to the expected value.
+	classes := withLines(t, base, func(i int, tl *Tally) {
+		if i == 3 {
+			tl.FailureClasses = map[string]int64{
+				"Aborted": math.MaxInt64, "DeadlineExceeded": math.MaxInt64, "Unavailable": 2,
+			}
+		}
+	})
+	if res := EvalCanaryGate(classes); res.Cleared || !res.HasReason("counter overflow in failure_classes") {
+		t.Fatalf("wrapping failure_classes: %+v, want counter overflow", res)
+	}
+	bucket := withLines(t, base, func(_ int, tl *Tally) {
+		if m := tl.WindowEnd.Minute(); tl.WindowEnd.Hour() == 1 && (m == 3 || m == 4) {
+			tl.Attempts, tl.Successes, tl.StatsCallbacks = math.MaxInt64, math.MaxInt64, math.MaxInt64
+		}
+	})
+	if res := EvalCanaryGate(bucket); res.Cleared || !res.HasReason("counter overflow in bucket 2026-12-16T01:10:00Z") {
+		t.Fatalf("wrapping bucket successes: %+v, want counter overflow in bucket", res)
+	}
+}

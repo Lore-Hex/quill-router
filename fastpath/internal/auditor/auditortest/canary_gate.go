@@ -357,14 +357,18 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 			continue
 		}
 		seen[tl.WindowEnd] = true
-		if tl.Attempts != tl.Successes+tl.Failures+tl.Skipped {
+		if sum, ok := sumChecked(tl.Successes, tl.Failures, tl.Skipped); !ok {
+			fail("counter overflow in attempts identity")
+		} else if tl.Attempts != sum {
 			fail("attempts identity")
 		}
-		var classSum int64
+		classes := make([]int64, 0, len(tl.FailureClasses))
 		for _, v := range tl.FailureClasses {
-			classSum += v
+			classes = append(classes, v)
 		}
-		if classSum != tl.Failures {
+		if classSum, ok := sumChecked(classes...); !ok {
+			fail("counter overflow in failure_classes")
+		} else if classSum != tl.Failures {
 			fail("failure_classes identity")
 		}
 		if tl.StatsCallbacks != tl.Successes {
@@ -373,7 +377,9 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 		if tl.StatsMissingCallbacks != 0 || tl.StatsNil != 0 {
 			fail("stats_nil or missing callback")
 		}
-		if tl.AcceptedEntries != tl.CommittedLeases+tl.Refusals+tl.Malformed {
+		if sum, ok := sumChecked(tl.CommittedLeases, tl.Refusals, tl.Malformed); !ok {
+			fail("counter overflow in accepted_entries identity")
+		} else if tl.AcceptedEntries != sum {
 			fail("accepted_entries identity")
 		}
 		if tl.LateAttempts < 0 || tl.InFlight < 0 {
@@ -398,6 +404,27 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 	minStart := MinuteEnd(in.ProcStart)
 	if windowValid && (l0.WindowEnd.Before(minStart) || l0.WindowEnd.After(startUTC)) {
 		fail("L0 window_end out of range")
+	}
+	// A backlog gauge that rises at every step of the observation is a
+	// liveness regression (fastpath-deploy.md, stop condition (e)); flat and
+	// recovering backlogs are not.
+	if len(parsed) >= 3 {
+		for _, g := range []struct {
+			name  string
+			value func(Tally) int64
+		}{
+			{"pending_count", func(t Tally) int64 { return t.PendingCount }},
+			{"pending_bytes", func(t Tally) int64 { return t.PendingBytes }},
+			{"oldest_delivery_age_ms", func(t Tally) int64 { return t.OldestDeliveryAgeMs }},
+		} {
+			growing := true
+			for i := 1; i < len(parsed) && growing; i++ {
+				growing = g.value(parsed[i]) > g.value(parsed[i-1])
+			}
+			if growing {
+				fail("monotonically growing " + g.name)
+			}
+		}
 	}
 	byEnd := make(map[time.Time]Tally, len(parsed))
 	for i, tl := range parsed {
@@ -548,24 +575,40 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 	if windowValid {
 		for bEnd := startUTC.Add(10 * time.Minute); !bEnd.After(endUTC); bEnd = bEnd.Add(10 * time.Minute) {
 			var bSucc, bInv, bEstBytes int64
-			bucketComplete := true
+			bucketComplete, exact := true, true
+			add := func(total *int64, v int64) {
+				if sum, ok := sumChecked(*total, v); ok {
+					*total = sum
+				} else {
+					exact = false
+				}
+			}
 			for end := bEnd.Add(-9 * time.Minute); !end.After(bEnd); end = end.Add(time.Minute) {
 				tl, ok := byEnd[end]
 				if !ok {
 					bucketComplete = false
 					continue
 				}
-				bSucc += tl.Successes
-				bInv += tl.Attempts - tl.Skipped
-				bEstBytes += tl.EstBytesSum
-				shapeCharged += tl.ShapeChargedAccounting
-				shapeReturn += tl.ShapeReturnHeavy
+				add(&bSucc, tl.Successes)
+				if tl.Skipped == math.MinInt64 {
+					exact = false
+				} else {
+					add(&bInv, tl.Attempts)
+					add(&bInv, -tl.Skipped)
+				}
+				add(&bEstBytes, tl.EstBytesSum)
+				add(&shapeCharged, tl.ShapeChargedAccounting)
+				add(&shapeReturn, tl.ShapeReturnHeavy)
 			}
 			if !bucketComplete {
 				fail("incomplete bucket " + bEnd.Format(time.RFC3339))
 				continue
 			}
-			totalSucc += bSucc
+			add(&totalSucc, bSucc)
+			if !exact {
+				fail("counter overflow in bucket " + bEnd.Format(time.RFC3339))
+				continue
+			}
 			rows := rowsByEnd[bEnd]
 			if len(rows) > 1 {
 				fail("duplicate bucket row for " + bEnd.Format(time.RFC3339))
@@ -616,4 +659,18 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 		}
 	}
 	return done()
+}
+
+// sumChecked adds int64 counters exactly, reporting false if any partial
+// sum leaves the int64 range (Go's signed addition would wrap).
+func sumChecked(vals ...int64) (int64, bool) {
+	var sum int64
+	for _, v := range vals {
+		next := sum + v
+		if (v > 0 && next < sum) || (v < 0 && next > sum) {
+			return 0, false
+		}
+		sum = next
+	}
+	return sum, true
 }
