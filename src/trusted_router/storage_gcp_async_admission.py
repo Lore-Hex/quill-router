@@ -11,6 +11,7 @@ from google.api_core import exceptions as api_errors
 from google.cloud.spanner_v1 import TransactionOptions, param_types
 
 from trusted_router.services.async_settle import Admission, parse_health_record, valid_health_record
+from trusted_router.storage_gcp_authorize import snapshot_read_timestamp_ns
 from trusted_router.storage_gcp_io import (
     _rollback_discarded_transaction,
     remaining_rpc_budget,
@@ -18,13 +19,52 @@ from trusted_router.storage_gcp_io import (
     spanner_rpc_deadline,
 )
 
-# São Paulo to nam6 measured ~150 ms per round trip; allow reads and read+commit.
+# Sao Paulo to nam6 measured ~150 ms per round trip; allow reads and read+commit.
 READ_DEADLINE_SECONDS = 0.5
 ROW_LIMIT = 1000
 logger = logging.getLogger(__name__)
 _ReadOperation = Literal["admission", "drain_health", "drain_grace", "drain_leased_wait"]
 _read_failure_lock = threading.Lock()
 _read_failure_logs: dict[tuple[_ReadOperation, str], tuple[float, int]] = {}
+# Log-based counter metrics emitted after a winning, committed health
+# publication (infra/settle_outbox_age_alerts.tf;
+# services/settle_drain_observability._COUNTED_METRICS):
+# - overdue: confirmed oldest unresolved pending age exceeds HEALTH_OLDEST_ALERT_SECONDS.
+# - inconclusive: evidence could not confirm pending age is within the threshold.
+UNRESOLVED_OVERDUE_METRIC = "settle_outbox_unresolved_overdue_total"
+UNRESOLVED_INCONCLUSIVE_METRIC = "settle_outbox_unresolved_inconclusive_total"
+
+
+def _emit_unresolved_age_metric(
+    oldest_pending_overdue: float | None,
+    *,
+    inconclusive: bool,
+    backlog_count: int,
+) -> None:
+    """Write at most one aggregate counter line after a committed publication.
+
+    Carries only fixed counter names and aggregate numbers, never row or
+    customer identifiers. Best effort: the health record has already committed,
+    so a logging failure must not fail publish_health().
+    """
+    try:
+        if oldest_pending_overdue is not None and oldest_pending_overdue > HEALTH_OLDEST_ALERT_SECONDS:
+            logger.warning(
+                "metric=%s oldest_seconds=%d backlog=%d",
+                UNRESOLVED_OVERDUE_METRIC,
+                int(oldest_pending_overdue),
+                int(backlog_count),
+                extra={"metric": UNRESOLVED_OVERDUE_METRIC},
+            )
+        elif inconclusive:
+            logger.warning(
+                "metric=%s backlog=%d",
+                UNRESOLVED_INCONCLUSIVE_METRIC,
+                int(backlog_count),
+                extra={"metric": UNRESOLVED_INCONCLUSIVE_METRIC},
+            )
+    except Exception:  # noqa: BLE001 - alerting must never break health publication
+        return
 
 
 def _report_read_failure(operation: _ReadOperation, error: Exception, started: float) -> None:
@@ -151,6 +191,10 @@ def unresolved_statement() -> tuple[str, dict[str, Any], dict[str, Any]]:
 # Admission requires the published p95 age to be at most this (eligible() and
 # decode_health() in services/async_settle.py).
 HEALTH_P95_LIMIT_SECONDS = 5
+# Healthy-worker completion objective with alerting (docs/design/async-settle-outbox-v1.md):
+# write one counter line per winning publication when confirmed oldest unresolved
+# pending age exceeds 60 s (infra/settle_outbox_age_alerts.tf).
+HEALTH_OLDEST_ALERT_SECONDS = 60
 # The longest grace a settle intent's writer gives its own inline settle before
 # the drain may take the row: routes/internal/gateway.py enqueues its two-commit
 # and fast-path pilot intents due 60 s after it writes them. A row due sooner
@@ -220,44 +264,29 @@ def _timestamp(value: Any) -> float:
     return stamp.timestamp()
 
 
-def _ages_from_due(reader: Any, observed: float, ages: list[float]) -> list[float]:
-    """The unresolved ages, with a row in its inline grace counted from when it falls due.
+def _read_grace_due(
+    reader: Any,
+    observed: float,
+    since_age: float,
+    until_age: float,
+) -> dict[float, list[float]] | None:
+    """Read inline-grace due ages for rows created in [observed - since_age, observed - until_age).
 
-    A row is in its grace while it is not an async row, is pending, and the drain
-    has neither attempted nor parked it: its writer settles it inline and gave
-    the drain the row only from next_attempt_at, at most INLINE_GRACE_SECONDS
-    after writing it. Until then its age is not drain lag, so it counts from
-    that due time instead of from its creation. Every other row, dead, retried
-    and parked ones included, keeps its creation age.
-
-    Only a row whose creation age is over HEALTH_P95_LIMIT_SECONDS and at most
-    INLINE_GRACE_SECONDS + HEALTH_P95_LIMIT_SECONDS (plus a second's margin) can
-    be over the limit by creation age but not by due age; younger rows are under
-    it either way and older ones over it. So the base rows are read only for
-    that range, and only when it holds at least one and at most GRACE_ROW_LIMIT
-    rows (the same snapshot's backlog says how many); with more, every age
-    stays a creation age. A truncated backlog cannot say how many, and its
-    record is incomplete and never admits, so it is not read. If the read
-    fails, every age stays a creation age too: the evidence before this read
-    existed, and a record still goes out.
+    Returns None on read failure so admission keeps creation ages and the alert
+    marks unverified pending rows inconclusive.
     """
     import datetime as dt
     import time
 
-    if len(ages) > HEALTH_ROW_LIMIT:
-        return ages
-    span = INLINE_GRACE_SECONDS + HEALTH_P95_LIMIT_SECONDS + 1
-    in_range = sum(HEALTH_P95_LIMIT_SECONDS < age <= span for age in ages)
-    if not 0 < in_range <= GRACE_ROW_LIMIT:
-        return ages
     def iso(seconds: float) -> str:
         return dt.datetime.fromtimestamp(seconds, dt.UTC).isoformat().replace("+00:00", "Z")
+
     started = time.monotonic()
     try:
-        rows = _query(reader, grace_statement(iso(observed - span), iso(observed - HEALTH_P95_LIMIT_SECONDS)))
+        rows = _query(reader, grace_statement(iso(observed - since_age), iso(observed - until_age)))
     except Exception as error:  # any failure: publish the creation ages, never no record
         _report_read_failure("drain_grace", error, started)
-        return ages
+        return None
     due: dict[float, list[float]] = {}
     for row in rows:
         try:
@@ -270,15 +299,141 @@ def _ages_from_due(reader: Any, observed: float, ages: list[float]) -> list[floa
         # Keyed by the creation age exactly as the caller computed it, so this
         # replaces one of the equal ages, whichever row it was.
         due.setdefault(observed - start, []).append(max(0.0, observed - due_at))
-    out = []
-    for age in ages:
-        replacements = due.get(age)
-        out.append(replacements.pop() if replacements else age)
-    return out
+    return due
 
 
-def _ages_past_leased_waits(reader: Any, observed: float, ages: list[float],
-                            counted: list[float]) -> list[float]:
+def _ages_from_due(
+    reader: Any,
+    observed: float,
+    ages: list[float],
+    statuses: list[Any],
+    pending_alert_ages: list[float | None],
+) -> tuple[list[float], list[float | None], list[bool], bool]:
+    """The unresolved ages, with a row in its inline grace counted from when it falls due.
+
+    A row is in its grace while it is not an async row, is pending, and the drain
+    has neither attempted nor parked it: its writer settles it inline and gave
+    the drain the row only from next_attempt_at, at most INLINE_GRACE_SECONDS
+    after writing it. Until then its age is not drain lag, so it counts from
+    that due time instead of from its creation. Every other row, dead, retried
+    and parked ones included, keeps its creation age.
+
+    For admission, only a row whose creation age is over HEALTH_P95_LIMIT_SECONDS
+    and at most INLINE_GRACE_SECONDS + HEALTH_P95_LIMIT_SECONDS (plus a second's
+    margin) can be over the 5 s limit by creation age but not by due age. For the
+    60 s overdue alert, a pending row created up to INLINE_GRACE_SECONDS +
+    HEALTH_OLDEST_ALERT_SECONDS (plus a second's margin) ago can still be at or
+    below 60 s overdue. Both stay within GRACE_ROW_LIMIT on the same snapshot;
+    admission applies replacements only within its 66 s range, while alerting
+    applies them through 121 s and marks unverified rows in (60, 121] inconclusive
+    if a read fails or exceeds GRACE_ROW_LIMIT.
+    """
+    alert_adjusted = [False] * len(ages)
+    if len(ages) > HEALTH_ROW_LIMIT:
+        return ages, pending_alert_ages, alert_adjusted, False
+
+    admission_span = INLINE_GRACE_SECONDS + HEALTH_P95_LIMIT_SECONDS + 1
+    margin_split = INLINE_GRACE_SECONDS + HEALTH_P95_LIMIT_SECONDS
+    alert_span = INLINE_GRACE_SECONDS + HEALTH_OLDEST_ALERT_SECONDS + 1
+
+    admission_in_range = sum(HEALTH_P95_LIMIT_SECONDS < age <= admission_span for age in ages)
+    want_admission = 0 < admission_in_range <= GRACE_ROW_LIMIT
+    alert_indices = {
+        idx
+        for idx, alert_age in enumerate(pending_alert_ages)
+        if alert_age is not None and HEALTH_OLDEST_ALERT_SECONDS < alert_age <= alert_span
+    }
+    want_alert = bool(alert_indices)
+    need_extended = any(
+        (alert_age := pending_alert_ages[idx]) is not None and alert_age > margin_split
+        for idx in alert_indices
+    )
+    if not want_admission and not want_alert:
+        return ages, pending_alert_ages, alert_adjusted, False
+
+    out = list(ages)
+    alert_out = list(pending_alert_ages)
+    alert_inconclusive = False
+
+    def mark_unverified(low: float, high: float) -> None:
+        nonlocal alert_inconclusive
+        for idx in alert_indices:
+            alert_age = alert_out[idx]
+            if alert_age is not None and low < alert_age <= high:
+                alert_out[idx] = None
+                alert_inconclusive = True
+
+    def apply_due(
+        due: dict[float, list[float]],
+        *,
+        apply_admission: bool,
+        low: float,
+        high: float,
+    ) -> None:
+        for idx, (age, status, alert_age) in enumerate(zip(ages, statuses, alert_out, strict=True)):
+            if status != "pending" or not low < age <= high or alert_adjusted[idx]:
+                continue
+            replacements = due.get(age)
+            if not replacements:
+                continue
+            due_age = replacements.pop()
+            if apply_admission and HEALTH_P95_LIMIT_SECONDS < age <= admission_span:
+                out[idx] = due_age
+            if alert_age is not None:
+                alert_out[idx] = due_age
+            alert_adjusted[idx] = True
+
+    if want_admission and not need_extended:
+        due = _read_grace_due(reader, observed, admission_span, HEALTH_P95_LIMIT_SECONDS)
+        if due is None:
+            mark_unverified(HEALTH_OLDEST_ALERT_SECONDS, admission_span)
+        else:
+            apply_due(due, apply_admission=True, low=HEALTH_P95_LIMIT_SECONDS, high=admission_span)
+    elif not want_admission and want_alert:
+        alert_in_range = sum(HEALTH_OLDEST_ALERT_SECONDS < age <= alert_span for age in ages)
+        if 0 < alert_in_range <= GRACE_ROW_LIMIT:
+            due = _read_grace_due(reader, observed, alert_span, HEALTH_OLDEST_ALERT_SECONDS)
+            if due is None:
+                mark_unverified(HEALTH_OLDEST_ALERT_SECONDS, alert_span)
+            else:
+                apply_due(due, apply_admission=False, low=HEALTH_OLDEST_ALERT_SECONDS, high=alert_span)
+        else:
+            mark_unverified(HEALTH_OLDEST_ALERT_SECONDS, alert_span)
+    else:
+        combined_in_range = sum(HEALTH_P95_LIMIT_SECONDS < age <= alert_span for age in ages)
+        if combined_in_range <= GRACE_ROW_LIMIT:
+            due = _read_grace_due(reader, observed, alert_span, HEALTH_P95_LIMIT_SECONDS)
+            if due is None:
+                mark_unverified(HEALTH_OLDEST_ALERT_SECONDS, alert_span)
+            else:
+                apply_due(due, apply_admission=True, low=HEALTH_P95_LIMIT_SECONDS, high=alert_span)
+        else:
+            due_adm = _read_grace_due(reader, observed, admission_span, HEALTH_P95_LIMIT_SECONDS)
+            if due_adm is None:
+                mark_unverified(HEALTH_OLDEST_ALERT_SECONDS, margin_split)
+            else:
+                apply_due(due_adm, apply_admission=True, low=HEALTH_P95_LIMIT_SECONDS, high=admission_span)
+            upper_in_range = sum(margin_split < age <= alert_span for age in ages)
+            if 0 < upper_in_range <= GRACE_ROW_LIMIT:
+                due_upper = _read_grace_due(reader, observed, alert_span, margin_split)
+                if due_upper is None:
+                    mark_unverified(margin_split, alert_span)
+                else:
+                    apply_due(due_upper, apply_admission=False, low=margin_split, high=alert_span)
+            else:
+                mark_unverified(margin_split, alert_span)
+    return out, alert_out, alert_adjusted, alert_inconclusive
+
+
+def _ages_past_leased_waits(
+    reader: Any,
+    observed: float,
+    ages: list[float],
+    counted: list[float],
+    statuses: list[Any],
+    pending_alert_ages: list[float | None],
+    grace_adjusted: list[bool],
+) -> tuple[list[float], list[float | None], bool]:
     """The counted ages without the rows that wait on the fast path, not on the drain.
 
     ``ages`` are the creation ages and ``counted`` the same rows' ages after
@@ -302,21 +457,43 @@ def _ages_past_leased_waits(reader: Any, observed: float, ages: list[float],
     written, keeps its creation age. Only when the backlog has at most
     LEASED_WAIT_ROW_LIMIT rows created in that range, whatever they are: with
     more, every age stands, so a fast path that decides nothing for many
-    requests still closes admission. And only when it could turn the gate:
-    the caller reads these rows when the p95 is over the limit without them.
+    requests still closes admission. And only when it could turn the gate or
+    the overdue alert: the caller reads these rows when p95 is over
+    HEALTH_P95_LIMIT_SECONDS without them, or when any non-grace pending row's
+    alert age exceeds HEALTH_OLDEST_ALERT_SECONDS.
     A truncated backlog is not read, and if the read fails every age stands:
-    a record still goes out.
+    a record still goes out, while alerting treats unverified pending rows in
+    the leased-wait range as inconclusive rather than confirmed overdue.
     """
     import datetime as dt
     import time
 
-    if len(ages) > HEALTH_ROW_LIMIT:
-        return counted
     margin = 1
     span = LEASED_WAIT_MAX_AGE_SECONDS + LEASED_WAIT_PARK_SECONDS + margin
+
+    def unconfirmed_alert_ages() -> tuple[list[float | None], bool]:
+        alert_out: list[float | None] = []
+        inconclusive = False
+        for age, alert_age, was_grace in zip(ages, pending_alert_ages, grace_adjusted, strict=True):
+            if (
+                alert_age is not None
+                and alert_age > HEALTH_OLDEST_ALERT_SECONDS
+                and not was_grace
+                and age <= span
+            ):
+                alert_out.append(None)
+                inconclusive = True
+            else:
+                alert_out.append(alert_age)
+        return alert_out, inconclusive
+
+    if len(ages) > HEALTH_ROW_LIMIT:
+        alert_out, wait_inconclusive = unconfirmed_alert_ages()
+        return counted, alert_out, wait_inconclusive
     in_range = sum(HEALTH_P95_LIMIT_SECONDS < age <= span for age in ages)
     if not 0 < in_range <= LEASED_WAIT_ROW_LIMIT:
-        return counted
+        alert_out, wait_inconclusive = unconfirmed_alert_ages()
+        return counted, alert_out, wait_inconclusive
     def iso(seconds: float) -> str:
         return dt.datetime.fromtimestamp(seconds, dt.UTC).isoformat().replace("+00:00", "Z")
     started = time.monotonic()
@@ -324,7 +501,8 @@ def _ages_past_leased_waits(reader: Any, observed: float, ages: list[float],
         rows = _query(reader, leased_wait_statement(iso(observed - span), iso(observed - HEALTH_P95_LIMIT_SECONDS)))
     except Exception as error:  # any failure: publish the ages as counted, never no record
         _report_read_failure("drain_leased_wait", error, started)
-        return counted
+        alert_out, wait_inconclusive = unconfirmed_alert_ages()
+        return counted, alert_out, wait_inconclusive
     # By creation age, exactly as the caller computed it: None leaves the row
     # out, a number is its age from when its park fell due.
     waits: dict[float, list[float | None]] = {}
@@ -337,17 +515,23 @@ def _ages_past_leased_waits(reader: Any, observed: float, ages: list[float],
         if due_at < start or due_at > observed + LEASED_WAIT_PARK_SECONDS + margin:
             continue  # not a park the drain makes for an undecided intent
         waits.setdefault(observed - start, []).append(None if due_at > observed else observed - due_at)
-    out = []
-    for age, count in zip(ages, counted, strict=True):
-        waiting = waits.get(age)
-        # count == age: of equal creation ages, not the one the grace recounted.
-        if waiting and count == age:
+    out: list[float] = []
+    alert_out = []
+    for age, count, status, alert_age, was_grace in zip(
+        ages, counted, statuses, pending_alert_ages, grace_adjusted, strict=True
+    ):
+        waiting = waits.get(age) if status == "pending" and not was_grace else None
+        if waiting:
             late = waiting.pop()
             if late is not None:
                 out.append(late)
+                alert_out.append(late if alert_age is not None else None)
+            else:
+                alert_out.append(None)
         else:
             out.append(count)
-    return out
+            alert_out.append(alert_age)
+    return out, alert_out, False
 
 
 def _percentile(sorted_ages: list[float], p: float) -> float:
@@ -499,9 +683,20 @@ def publish_health(database: Any) -> dict[str, Any]:
     with database.snapshot(multi_use=True) as snapshot:
         rows = _query(snapshot, unresolved_statement(), timeout=HEALTH_BACKLOG_READ_SECONDS,
                       request_tag=HEALTH_BACKLOG_REQUEST_TAG)
-        complete = len(rows) <= HEALTH_ROW_LIMIT
-        ages = []
+        read_after = time.time()
+        alert_read_at = max(observed, read_after)
+        read_ts_ns = snapshot_read_timestamp_ns(snapshot)
+        if read_ts_ns is not None:
+            snap_ts = read_ts_ns / 1_000_000_000
+            if alert_read_at < snap_ts <= alert_read_at + HEALTH_BACKLOG_READ_SECONDS:
+                alert_read_at = snap_ts
+        truncated = len(rows) > HEALTH_ROW_LIMIT
+        complete = not truncated
+        ages: list[float] = []
+        statuses: list[Any] = []
+        pending_alert_ages: list[float | None] = []
         amount = dead = 0
+        inconclusive = truncated
         for created, micro, status in rows:
             age = observed  # Unknown age sorts as oldest, including NULL's epoch sentinel.
             if type(micro) is not int or micro < 0:
@@ -509,43 +704,89 @@ def publish_health(database: Any) -> dict[str, Any]:
             amount += micro
             if type(status) is not str or status not in ("pending", "dead"):
                 complete = False
+                inconclusive = True
             dead += status == "dead"
+            alert_age: float | None = None
             try:
                 stamp = _timestamp(created)
                 age = observed - stamp
-                if not math.isfinite(age) or age < 0:
+                if not math.isfinite(age):
                     raise ValueError("invalid unresolved observation")
-                # An epoch (or earlier) timestamp cannot establish a known age.
-                if stamp <= 0:
+                if age < 0:
+                    # Conservative admission keeps negative ages incomplete. For
+                    # alerting, a row created between observed and the snapshot's
+                    # read timestamp arrived during the read (age zero); only a
+                    # substantially future timestamp is inconclusive.
+                    complete, age = False, observed
+                    if status == "pending":
+                        if stamp <= alert_read_at:
+                            alert_age = 0.0
+                        else:
+                            inconclusive = True
+                elif stamp <= 0:
+                    # An epoch (or earlier) timestamp cannot establish a known age.
                     complete = False
+                    if status == "pending":
+                        inconclusive = True
+                elif status == "pending":
+                    alert_age = age
             except (TypeError, ValueError, AttributeError, OverflowError):
                 complete, age = False, observed
+                if status == "pending":
+                    inconclusive = True
             ages.append(age)
-        counted = _ages_from_due(snapshot, observed, ages)
-        if _percentile(sorted(counted), .95) > HEALTH_P95_LIMIT_SECONDS:
-            # Only then can leaving a row out turn the gate: one more read.
-            counted = _ages_past_leased_waits(snapshot, observed, ages, counted)
+            statuses.append(status)
+            pending_alert_ages.append(alert_age)
+        counted, pending_alert_ages, grace_adjusted, grace_inconclusive = _ages_from_due(
+            snapshot, observed, ages, statuses, pending_alert_ages,
+        )
+        inconclusive = inconclusive or grace_inconclusive
+        if (
+            _percentile(sorted(counted), .95) > HEALTH_P95_LIMIT_SECONDS
+            or any(
+                age is not None and age > HEALTH_OLDEST_ALERT_SECONDS and not was_grace
+                for age, was_grace in zip(pending_alert_ages, grace_adjusted, strict=True)
+            )
+        ):
+            # Only then can leaving a row out turn the gate or avoid alerting on a leased wait.
+            counted, pending_alert_ages, wait_inconclusive = _ages_past_leased_waits(
+                snapshot, observed, ages, counted, statuses, pending_alert_ages, grace_adjusted,
+            )
+            inconclusive = inconclusive or wait_inconclusive
         due_ages = sorted(counted)
     def percentile(p: float) -> float:
         return _percentile(due_ages, p)
+    p95_age = percentile(.95)
     value = dict(v=1, authority="local", observed_at=observed,
                  worker_heartbeat=time.time(), complete=complete,
                  sample_count=len(ages), backlog_count=len(rows), frozen_micro=amount,
-                 p50_age_seconds=percentile(.5), p95_age_seconds=percentile(.95),
+                 p50_age_seconds=percentile(.5), p95_age_seconds=p95_age,
                  oldest_unresolved_age_seconds=max(ages, default=0), dead_count=dead)
 
     if not valid_health_record(value):
         raise ValueError("invalid health publication")
 
-    def txn(transaction: Any) -> None:
+    def txn(transaction: Any) -> bool:
         previous = _query(transaction, control_statement(HEALTH_ID))
         prior = parse_health_record(previous[0][0]) if len(previous) == 1 else None
         if prior is not None and prior["observed_at"] > observed:
-            return  # A slower old pass cannot overwrite a newer observation.
+            return False  # A slower old pass cannot overwrite a newer observation.
         # A newer record committed after this read aborts this commit; the
         # retry then reads it and returns above.
         _write_control(transaction, HEALTH_ID, value)
+        return True
 
-    _run_control(database, txn, "tr_drain_health_publish")
+    published = bool(_run_control(database, txn, "tr_drain_health_publish"))
     logging.getLogger(__name__).debug("async_drain.health %s", json.dumps(value))
+    if published:
+        leased_wait_span = LEASED_WAIT_MAX_AGE_SECONDS + LEASED_WAIT_PARK_SECONDS + 1
+        if truncated:
+            confirmed = [age for age in pending_alert_ages if age is not None and age > leased_wait_span]
+        else:
+            confirmed = [age for age in pending_alert_ages if age is not None]
+        _emit_unresolved_age_metric(
+            max(confirmed, default=None),
+            inconclusive=inconclusive,
+            backlog_count=len(rows),
+        )
     return value

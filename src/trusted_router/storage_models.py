@@ -1040,6 +1040,10 @@ class GatewayAuthorization:
     # present there, and the hold's end of life. Both live in the payload.
     fastpath_envelope: str | None = None
     fastpath_end_of_life: str | None = None
+    # Commit timestamp stamped in the typed zero_reap_at column when a writer
+    # records an auditor zero reap's refund (docs/design/fast-admission-terminals.md
+    # section 4.4). Always read from the typed column, never stored in payload.
+    zero_reap_at: str | None = None
 
     def __post_init__(self) -> None:
         # JSON round-trip stores usage_type as a string; coerce so the field
@@ -1069,21 +1073,7 @@ class GatewayAuthorization:
             raise ValueError("scanned BYOK settlement is missing its frozen external usage")
         return value
 
-    def record_finalization(
-        self,
-        *,
-        success: bool,
-        actual_microdollars: int,
-        selected_usage_type: UsageType | str,
-        generation: Generation | None,
-        outcome: str | None = None,
-    ) -> None:
-        """Persist the authoritative replay result beside the billing claim."""
-        usage_type = UsageType.coerce(selected_usage_type)
-        self.settled = True
-        self.finalization_outcome = outcome or ("settled" if success else "refunded")
-        self.finalized_cost_microdollars = max(0, int(actual_microdollars)) if success else 0
-        self.finalized_usage_type = usage_type.value
+    def _record_generation_facts(self, generation: Generation | None) -> None:
         self.finalized_generation_id = generation.id if generation is not None else None
         self.finalized_model_id = generation.model if generation is not None else self.model_id
         self.finalized_provider = (
@@ -1104,6 +1094,30 @@ class GatewayAuthorization:
         )
         if self.gateway_request_id is None and generation is not None:
             self.gateway_request_id = generation.gateway_request_id
+
+    def record_finalization(
+        self,
+        *,
+        success: bool,
+        actual_microdollars: int,
+        selected_usage_type: UsageType | str,
+        generation: Generation | None,
+        outcome: str | None = None,
+    ) -> None:
+        """Persist the authoritative replay result beside the billing claim."""
+        usage_type = UsageType.coerce(selected_usage_type)
+        self.settled = True
+        self.finalization_outcome = outcome or ("settled" if success else "refunded")
+        self.finalized_cost_microdollars = max(0, int(actual_microdollars)) if success else 0
+        self.finalized_usage_type = usage_type.value
+        self._record_generation_facts(generation)
+
+    def record_zero_reap_generation(self, generation: Generation) -> None:
+        """Persist a delayed settle's generation facts on a zero-reaped row.
+
+        Keeps the refund's settled flag, outcome, cost and usage type intact.
+        """
+        self._record_generation_facts(generation)
 
 
 def authorization_is_synthetic(authorization: Any) -> bool:

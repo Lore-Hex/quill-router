@@ -1092,6 +1092,91 @@ no log carries the row's id or its reason. For such a row, and whenever the
 router lines are absent, read the fast-path owner's logs around the time of
 the park. With an id, read the row itself (`last_error`, `next_attempt_at`).
 
+#### <a id="unresolved-settle-outbox-age-overdue"></a>Unresolved settle outbox age overdue
+
+After a health publication wins its claim and commits, the publisher evaluates
+the confirmed oldest unresolved pending age after the inline-grace and
+leased-wait exclusions. When that confirmed pending age exceeds 60 s (the
+healthy-worker completion objective in `docs/design/async-settle-outbox-v1.md`),
+it writes one WARNING counter line carrying aggregate counts only (no
+workspace, key, authorization or amount):
+
+`WARNING trusted_router.storage_gcp_async_admission metric=settle_outbox_unresolved_overdue_total `
+
+On an API service the tail records `oldest_seconds=N backlog=N`; behind the
+settle drain worker's output boundary (`services/settle_drain_observability.py`)
+the line keeps the counter name in the same position and scrubs the rest to
+`logger=trusted_router.storage_gcp_async_admission level=WARNING exception_class=none`.
+
+**Alert `TR Settle: unresolved outbox age overdue`**
+(`infra/settle_outbox_age_alerts.tf`) watches the log-based metric
+`settle_outbox_unresolved_overdue` and notifies at most once an hour while
+lines keep coming, closing automatically 30 minutes after the last line. Cloud
+Monitoring tracks crossing, repeat cadence and recovery across processes and
+restarts, so the publisher keeps no process-local alert state.
+
+What the email means: pending settle or refund work has stayed unresolved past
+60 s after inline-grace and leased-wait exclusions. This catches rows parked
+without an attempt limit under `PARK_TYPED_UNAVAILABLE` (so uncertain
+read/write failures or temporary capability outages do not push recoverable
+rows to `dead`), overdue retries, and expired leased-wait parks. Dead rows do
+not trigger this alert: they remain in the published health record and
+admission accounting, while existing `lost-charge` and `exhausted-retries`
+alerts cover actionable dead transitions and deterministic invalid rows are
+unpaged (`docs/design/durable-settle-outbox.md`).
+
+When a winning publication has no confirmed pending row past 60 s but its
+evidence is inconclusive (a failed or capped inline-grace or leased-wait
+lookup that leaves an old pending row unverified, a truncated backlog, an
+invalid status, or a missing, epoch, or substantially future pending creation
+timestamp), it writes `metric=settle_outbox_unresolved_inconclusive_total`,
+counted by the log-based metric `settle_outbox_unresolved_inconclusive` and
+not notified (admission stays conservative). For the 60 s alert, inline grace
+is evaluated through 120 s of creation age (60 s inline grace plus the 60 s
+alert threshold, preserving admission's 66 s grace window and read caps), and
+a row created between observation start and the snapshot read timestamp is
+counted as age zero rather than inconclusive. A sustained
+`settle_outbox_unresolved_inconclusive` count without an overdue notification
+means persistent exclusion-lookup failures (`drain_grace` or
+`drain_leased_wait`), capped exclusion reads, a truncated backlog, or
+malformed pending timestamps are preventing confirmation of pending lag and
+need investigation using the worker logs and the bounded lookup below.
+
+Async admission requires a fresh, valid, `complete=True` health record with
+`p95_age_seconds <= 5` (`services/async_settle.py`): an incomplete record
+(truncated backlog, invalid field, or missing, epoch, or future creation
+timestamp) closes admission even when `p95_age_seconds` is low. When the
+record is complete and fresh, a larger fresh backlog (20 or more unresolved
+rows for a single old row) can keep `p95_age_seconds <= 5` and leave
+admission open while this alert still fires. The alert also evaluates the
+exclusion-adjusted maximum unresolved pending age, which differs from the
+persisted raw `oldest_unresolved_age_seconds` in the health record (which
+keeps creation age for every row, including dead rows, inline-grace rows, and
+leased waits).
+
+What to do: locate the stuck pending rows safely without scanning
+`tr_settle_outbox` or filtering `last_error` on the base table. Use
+`PRIORITY_LOW`, short deadlines, bounded pages (`LIMIT`), and no retries: first
+seek a bounded creation-time range through
+`FORCE_INDEX=tr_settle_outbox_unresolved` selecting `unresolved_at`,
+`authorization_id`, `intent_kind`, and `status` with deterministic tie-breaker
+ordering (`WHERE unresolved_at IS NOT NULL AND unresolved_at >= @since AND
+unresolved_at < @until ORDER BY unresolved_at, authorization_id, intent_kind
+LIMIT @limit`). To page stably across rows that share a timestamp (especially
+the epoch sentinel `TIMESTAMP '1970-01-01T00:00:00Z'` for missing `created_at`
+values), continue each page with keyset predicates on the last returned row:
+`AND (unresolved_at > @last_unresolved_at OR (unresolved_at =
+@last_unresolved_at AND (authorization_id > @last_aid OR (authorization_id =
+@last_aid AND intent_kind > @last_kind))))`. Then read `last_error` for each
+returned pending candidate by both primary-key columns (`WHERE
+authorization_id=@aid AND intent_kind=@kind`) and inspect `last_error` locally. Check storage
+transport health for persistent uncertain RPC failures (`Unknown`,
+`Cancelled`, or availability errors) and verify that required typed recording
+capabilities (generation records, activity outbox, and benchmark outbox) are
+enabled on the worker. Fix the underlying store or capability outage and let
+the drain recover the pending rows automatically rather than deleting or
+force-dead-lettering them.
+
 The worker drains both NULL and async versions: an open
 reservation blocked by an accepted async sibling parks under protection; once
 terminal, the NULL row has the same outcome/alert/state as an ordinary loser.

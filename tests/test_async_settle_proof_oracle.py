@@ -37,6 +37,7 @@ from tests.settle_retention_fold_trace import normalize_retention_fold_trace
 from tests.test_async_settle_handler import SUPPORTED, env, prepare
 from tests.test_async_settle_proof import catalog, legacy_body, restore, save
 from tests.test_settle_outbox_drain import _client
+from tests.zero_reap_read_trace import normalize_zero_reap_read_trace
 from trusted_router import (
     storage_gcp_analytics_outbox,
     storage_gcp_authorize,
@@ -432,6 +433,11 @@ def test_frozen_main_complete_entry(env, monkeypatch, case, kind, mode, commit_p
     # statement are taken out (tests/settle_release_lock_trace.py).
     trace, changed = normalize_release_lock_trace(trace, parameter_types=store._param_types)
     assert changed['key_hint'] and (changed['credit_hint'] or changed['lock']), changed
+    # read_gateway_authorization now projects zero_reap_at and
+    # finalized_generation_id beside the existing typed columns on the same
+    # primary-key seek (tests/zero_reap_read_trace.py).
+    trace, zero_reap_reads = normalize_zero_reap_read_trace(trace, parameter_types=store._param_types)
+    assert zero_reap_reads > 0, zero_reap_reads
     outputs[1] = (*outputs[1][:4], trace, counts)
     from trusted_router.storage_models import generation_id_for_authorization
     compare_with_requested_model(

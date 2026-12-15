@@ -11,7 +11,7 @@ import os
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any, TypeVar, cast
 
 from trusted_router import phone_verification
@@ -121,7 +121,9 @@ from trusted_router.storage_errors import (
     LeasedOutcomeUnknown,
     StoreConflict,
     StoreUnavailable,
+    ZeroReapAuthorizationSettled,
     is_duplicate_key_error,
+    is_precondition_error,
     is_transient_store_error,
 )
 from trusted_router.storage_gcp_analytics_outbox import SpannerAnalyticsOutbox
@@ -5997,6 +5999,7 @@ class SpannerStore(OperationalAnalyticsReads):
         from trusted_router.storage_gcp_generation_records import generation_insert_statement
         from trusted_router.storage_gcp_request_records import (
             gateway_authorization_settled_statement,
+            read_gateway_authorization,
         )
         from trusted_router.storage_gcp_settle_outbox import mark_done_unleased_tx
 
@@ -6057,9 +6060,18 @@ class SpannerStore(OperationalAnalyticsReads):
             "key_shard": key_shard,
         }
         missing_key_releases: list[dict[str, Any]] = []
+        batch_lost_auth_guard = False
 
         def txn(transaction: Any) -> None:
+            nonlocal batch_lost_auth_guard
+            batch_lost_auth_guard = False
             missing_key_releases.clear()
+            first_count: list[int] = []
+
+            def _record_first_count(actual: Sequence[int]) -> None:
+                if actual:
+                    first_count.append(actual[0])
+
             statements = [gateway_authorization_settled_statement(pt, authorization)]
             counts: list[tuple[int, ...]] = [(1,)]
             if authorization.credit_reservation_id:
@@ -6080,7 +6092,17 @@ class SpannerStore(OperationalAnalyticsReads):
             if benchmark is not None and benchmark_outbox is not None:
                 statements.append(benchmark_outbox.enqueue_statement(benchmark))
                 counts.append((1,))
-            execute_batch_dml(transaction, statements, counts)
+            try:
+                execute_batch_dml(
+                    transaction, statements, counts, check_prefix=_record_first_count,
+                )
+            except Exception as exc:
+                batch_lost_auth_guard = (
+                    bool(first_count)
+                    and first_count[0] == 0
+                    and (is_precondition_error(exc) or is_duplicate_key_error(exc))
+                )
+                raise
             if key_usage > 0:
                 _count, warning = _release_key_or_skip_deleted(
                     transaction, pt, key_release, key_usage,
@@ -6099,11 +6121,234 @@ class SpannerStore(OperationalAnalyticsReads):
                 ):
                     raise RuntimeError(f"leased finalize found no pending {mark_intent} intent")
 
-        run_in_transaction_with_retry(self._database, txn, transaction_tag="tr_settle_leased")
+        try:
+            run_in_transaction_with_retry(self._database, txn, transaction_tag="tr_settle_leased")
+        except Exception:
+            if batch_lost_auth_guard:
+                with self._database.snapshot() as snapshot:
+                    live = read_gateway_authorization(snapshot, pt, authorization_id)
+                if live is not None and live.settled and live.zero_reap_at is not None:
+                    raise ZeroReapAuthorizationSettled(live) from None
+            raise
         _log_missing_key_releases({"missing_key_releases": list(missing_key_releases)})
         return (
             TypedFinalizeResult(finalized=True, activity_indexed=True, request_record_typed=True),
             authorization,
+        )
+
+    def typed_record_zero_reap_settle(
+        self,
+        authorization_id: str,
+        *,
+        generation: Generation,
+        mark_intent: str | None = None,
+        intent_payload_hash: str | None = None,
+        expected_lease_owner: str | None = None,
+        expected_intent_inputs: tuple[Any, ...] | None = None,
+        now: dt.datetime | None = None,
+    ) -> tuple[TypedFinalizeResult, GatewayAuthorization] | None:
+        """Write a delayed settle's zero-cost records on a zero-reaped row.
+
+        One transaction reads the live row, always reads the settle outbox
+        intent (rebuilding the generation from any pending intent's current
+        validated body while keeping permission to mark done separate),
+        updates the authorization under the SQL guard (settled=true,
+        zero_reap_at IS NOT NULL, finalized_generation_id IS NULL), and writes
+        the generation, activity row, benchmark sample and matching unleased
+        pending intent done-mark. Leaves out the settled=false update, the
+        scope row claim and key usage. Returns None and writes nothing when the
+        guard does not match.
+        """
+        from trusted_router.services.settle_outbox_apply import frozen_generation_for_row
+        from trusted_router.storage_errors import (
+            ZeroReapAsyncIntentPresent,
+            ZeroReapIntentConflict,
+            ZeroReapIntentLeaseLost,
+            ZeroReapIntentSuperseded,
+        )
+        from trusted_router.storage_gcp_batch_dml import DmlStatement, execute_batch_dml
+        from trusted_router.storage_gcp_generation_records import generation_insert_statement
+        from trusted_router.storage_gcp_request_records import (
+            gateway_authorization_zero_reap_settle_statement,
+            read_gateway_authorization,
+        )
+        from trusted_router.storage_gcp_settle_outbox import (
+            _iso_now as outbox_iso_now,
+        )
+        from trusted_router.storage_gcp_settle_outbox import (
+            frozen_intent_inputs,
+            intent_lease_active,
+            mark_done_unleased_tx,
+            read_settle_outbox_row,
+        )
+        from trusted_router.storage_models import generation_id_for_authorization
+
+        if mark_intent not in (None, "settle"):
+            raise ValueError(
+                f"typed_record_zero_reap_settle only supports mark_intent='settle', got {mark_intent!r}"
+            )
+        mark_settle_intent = mark_intent == "settle"
+
+        recorded = dataclasses.replace(
+            generation,
+            id=generation_id_for_authorization(authorization_id),
+            total_cost_microdollars=0,
+            app_markup_microdollars=0,
+            custom_model_markup_microdollars=0,
+        )
+        activity_outbox = getattr(self, "_operational_analytics_outbox", None)
+        if activity_outbox is not None and not callable(
+            getattr(activity_outbox, "activity_insert_statement", None)
+        ):
+            activity_outbox = None
+        benchmark_outbox = self.generation_store.analytics_outbox
+        if benchmark_outbox is not None and not callable(
+            getattr(benchmark_outbox, "enqueue_statement", None)
+        ):
+            benchmark_outbox = None
+        timestamp = now if now is not None else dt.datetime.now(dt.UTC)
+        pt = self._param_types
+        persist_generation = bool(getattr(self, "_generation_records_enabled", False))
+        if not persist_generation or activity_outbox is None:
+            raise StoreUnavailable("zero-reap settle recording capability unavailable")
+
+        def txn(transaction: Any) -> tuple[GatewayAuthorization, bool | None] | None:
+            live = read_gateway_authorization(transaction, pt, authorization_id)
+            if (
+                live is None
+                or not live.settled
+                or live.zero_reap_at is None
+                or live.finalized_generation_id is not None
+            ):
+                return None
+            outbox_marked: bool | None = False if mark_settle_intent else None
+            should_mark_done = False
+            effective_recorded = recorded
+            existing_intent = read_settle_outbox_row(
+                transaction, pt, authorization_id=authorization_id, intent_kind="settle",
+            )
+            if existing_intent is None:
+                if expected_lease_owner is not None:
+                    raise ZeroReapIntentLeaseLost()
+            else:
+                if intent_payload_hash is not None:
+                    if (
+                        existing_intent.async_version != 1
+                        or existing_intent.payload_hash != intent_payload_hash
+                    ):
+                        raise ZeroReapIntentConflict(
+                            "Settlement intent already exists with a different payload"
+                        )
+                elif expected_lease_owner is not None and existing_intent.async_version == 1:
+                    raise ZeroReapIntentConflict(
+                        "Settlement intent already exists with a different payload"
+                    )
+                if existing_intent.status == "release_approved":
+                    raise ZeroReapIntentConflict("Settlement intent has been abandoned")
+                if expected_lease_owner is not None:
+                    check_now = (
+                        (now if now.tzinfo is not None else now.replace(tzinfo=dt.UTC))
+                        if now is not None
+                        else dt.datetime.fromisoformat(outbox_iso_now().replace("Z", "+00:00"))
+                    )
+                    if (
+                        existing_intent.status != "pending"
+                        or existing_intent.lease_owner != expected_lease_owner
+                        or not intent_lease_active(existing_intent, check_now)
+                    ):
+                        raise ZeroReapIntentLeaseLost()
+                    if (
+                        expected_intent_inputs is not None
+                        and frozen_intent_inputs(existing_intent) != expected_intent_inputs
+                    ):
+                        raise ZeroReapIntentSuperseded(existing_intent)
+                elif intent_payload_hash is not None:
+                    if (
+                        existing_intent.status == "pending"
+                        and expected_intent_inputs is not None
+                        and frozen_intent_inputs(existing_intent) != expected_intent_inputs
+                    ):
+                        raise ZeroReapIntentSuperseded(existing_intent)
+                    should_mark_done = (
+                        mark_settle_intent
+                        and existing_intent.status == "pending"
+                        and existing_intent.lease_owner is None
+                    )
+                else:
+                    if existing_intent.async_version == 1:
+                        raise ZeroReapAsyncIntentPresent(existing_intent)
+                    if (
+                        existing_intent.status == "pending"
+                        and expected_intent_inputs is not None
+                        and frozen_intent_inputs(existing_intent) != expected_intent_inputs
+                    ):
+                        raise ZeroReapIntentSuperseded(existing_intent)
+                    should_mark_done = (
+                        mark_settle_intent
+                        and existing_intent.async_version is None
+                        and existing_intent.status == "pending"
+                        and existing_intent.lease_owner is None
+                    )
+                if existing_intent.status == "pending":
+                    rebuilt = frozen_generation_for_row(live, existing_intent)
+                    if rebuilt is None:
+                        raise StoreUnavailable(
+                            "Pending settlement intent body is invalid"
+                        )
+                    effective_recorded = dataclasses.replace(
+                        rebuilt,
+                        id=generation_id_for_authorization(authorization_id),
+                        total_cost_microdollars=0,
+                        app_markup_microdollars=0,
+                        custom_model_markup_microdollars=0,
+                    )
+            effective_benchmark = self.generation_store.benchmark_sample(
+                effective_recorded
+            )
+            if effective_benchmark is not None and benchmark_outbox is None:
+                raise StoreUnavailable(
+                    "zero-reap settle recording capability unavailable"
+                )
+            updated_auth = copy.deepcopy(live)
+            updated_auth.record_zero_reap_generation(effective_recorded)
+            sql, params, types = gateway_authorization_zero_reap_settle_statement(pt, updated_auth)
+            if transaction.execute_update(sql, params=params, param_types=types) != 1:
+                return None
+            statements: list[DmlStatement] = []
+            counts: list[tuple[int, ...]] = []
+            if persist_generation:
+                statements.append(
+                    generation_insert_statement(pt, effective_recorded, terminal_at=timestamp)
+                )
+                counts.append((1,))
+            if activity_outbox is not None:
+                statements.append(activity_outbox.activity_insert_statement(effective_recorded))
+                counts.append((1,))
+            if effective_benchmark is not None and benchmark_outbox is not None:
+                statements.append(benchmark_outbox.enqueue_statement(effective_benchmark))
+                counts.append((1,))
+            if statements:
+                execute_batch_dml(transaction, statements, counts)
+            if should_mark_done and mark_settle_intent:
+                outbox_marked = mark_done_unleased_tx(
+                    transaction, pt, authorization_id=authorization_id, intent_kind="settle",
+                )
+            return updated_auth, outbox_marked
+
+        committed = run_in_transaction_with_retry(
+            self._database, txn, transaction_tag="tr_settle_zero_reap",
+        )
+        if committed is None:
+            return None
+        updated, outbox_marked = committed
+        return (
+            TypedFinalizeResult(
+                finalized=True,
+                activity_indexed=activity_outbox is not None,
+                request_record_typed=True,
+                outbox_marked=outbox_marked,
+            ),
+            updated,
         )
 
     def typed_settle_one_commit_result(

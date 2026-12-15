@@ -1310,7 +1310,9 @@ ahead: the limits within which the drain parks such a row. A row parked for
 longer, due before it was written, or with no due time keeps its creation age,
 and past three hours the drain stops parking the row and spends its attempts,
 so it counts again, toward `dead`. The publisher reads these rows only when
-the p95 is over the limit without them (so a healthy drain pays nothing), in
+the p95 is over the 5-second admission limit without them or when any non-grace
+pending row's maximum alert age exceeds the 60-second alert threshold (so a
+healthy drain pays nothing), in
 the same snapshot as the covering read, and only when that read was not cut
 short and shows between 1 and 100 rows created in that range, whatever they
 are. With more, every age stands: a fast path deciding nothing for many

@@ -601,3 +601,55 @@ def test_worker_ops_alert_reaches_configured_sentry_sink(monkeypatch):
     assert captured[0]['fingerprint'] == ['ops-alert', 'settle-outbox', 'lost-charge']
     assert captured[0]['message'] == 'ops-alert settle-outbox lost-charge'
     assert 'private-' not in str(captured)
+
+
+def test_worker_unresolved_age_emits_scrubbed_counter_and_no_sentry_alert(monkeypatch, caplog):
+    import datetime as dt
+
+    import sentry_sdk
+    from sentry_sdk.transport import Transport
+
+    from tests.fakes.spanner import make_fake_store
+    from tests.test_settle_outbox_drain import _bare_authorization, _outbox, _row
+    from trusted_router.services import settle_drain_observability
+    from trusted_router.storage_gcp_async_admission import UNRESOLVED_OVERDUE_METRIC, publish_health
+
+    assert 'unresolved-age' not in settle_drain_observability._ALERT_CLASSES
+    assert UNRESOLVED_OVERDUE_METRIC in settle_drain_observability._COUNTED_METRICS
+
+    captured = []
+
+    class Sink(Transport):
+        def capture_envelope(self, envelope):
+            captured.extend(item.payload.json for item in envelope.items if item.type == 'event')
+
+    original = sentry_sdk.Client
+
+    def client(**kw):
+        assert kw['dsn'] == 'https://public@example.com/1'
+        return original(**kw, transport=Sink)
+
+    monkeypatch.setattr(sentry_sdk, 'Client', client)
+    monkeypatch.setattr('trusted_router.sentry_config.sentry_should_init', lambda settings: True)
+    store, db = make_fake_store()
+    auth = _bare_authorization('private-auth-id')
+    auth.workspace_id = 'private-workspace-id'
+    _outbox(store).enqueue(_row(auth))
+    db.settle_outbox[(auth.id, 'settle')].update(
+        created_at=(dt.datetime.now(dt.UTC) - dt.timedelta(seconds=90)).isoformat().replace('+00:00', 'Z'),
+        last_error='typed store unavailable',
+    )
+    before = sentry_sdk.get_global_scope().client
+    app = create_app(config(settle_outbox_fast_drain_enabled=False, sentry_dsn='https://public@example.com/1'),
+                     configure_store_arg=False, init_observability=False)
+    with TestClient(app), caplog.at_level(logging.WARNING):
+        publish_health(db)
+    assert sentry_sdk.get_global_scope().client is before
+    assert captured == []
+    messages = [record.getMessage() for record in caplog.records if record.name == 'trusted_router.storage_gcp_async_admission']
+    assert messages == [
+        f'metric={UNRESOLVED_OVERDUE_METRIC} logger=trusted_router.storage_gcp_async_admission '
+        'level=WARNING exception_class=none'
+    ]
+    assert 'private-auth-id' not in caplog.text
+    assert 'private-workspace-id' not in caplog.text
