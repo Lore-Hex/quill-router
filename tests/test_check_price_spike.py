@@ -26,6 +26,10 @@ AZURE_SPIKE_TARGET = "x-ai/grok-4.20-reasoning"
 
 
 @pytest.mark.parametrize(("route", "dimension", "old", "new"), [
+    ("deepseek/deepseek-v4.1-flash [engy:engy:deepseek-v4.1-flash]", "prompt", "3e-8", "6e-8"),
+    ("deepseek/deepseek-v4.1-flash [engy:engy:deepseek-v4.1-flash]", "completion", "1.2e-7", "2.4e-7"),
+    ("deepseek/deepseek-v4.1-flash-1017 [engy:engy:deepseek-v4.1-flash-1017]", "prompt", "3e-8", "6e-8"),
+    ("deepseek/deepseek-v4.1-flash-1017 [engy:engy:deepseek-v4.1-flash-1017]", "completion", "1.2e-7", "2.4e-7"),
     ("xiaomi/mimo-v2.6-flash-rl [makora:makora:XiaomiMiMo/MiMo-V2.6-Flash-RL]",
      "prompt", "1.4e-7", "3e-7"),
     ("xiaomi/mimo-v2.6-flash-rl [makora:makora:XiaomiMiMo/MiMo-V2.6-Flash-RL] cached-input",

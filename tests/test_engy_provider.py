@@ -135,6 +135,21 @@ def test_engy_parser_auto_normalizes_future_unqualified_model_families() -> None
     assert discovered["z-ai/glm-5.4-flash"]["upstream_id"] == "glm-5.4-flash"
 
 
+def test_engy_1214_price_and_cache_are_keyed_to_the_exact_checkpoint() -> None:
+    native = "deepseek-v4.1-flash-1214"
+    prices, discovered = engy._parse_catalog({"data": [
+        _model_row(native, prompt="0.00000006", completion="0.00000024",
+                   cached="0.000000006", context_length=1_048_576),
+    ]})
+    mid = "deepseek/" + native
+    assert set(prices) == {mid}
+    assert discovered[mid]["upstream_id"] == native
+    tier, = prices[mid].tiers
+    assert (tier.prompt_micro_per_m, tier.completion_micro_per_m, tier.prompt_cached_micro_per_m) == (
+        60_000, 240_000, 6_000,
+    )
+
+
 def test_engy_fetch_requires_key_and_runs_live_canary(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
