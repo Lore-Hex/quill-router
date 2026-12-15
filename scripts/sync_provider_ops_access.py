@@ -24,9 +24,10 @@ CATALOG = "https://trustedrouter.com/v1/providers"
 
 def ops_email() -> str:
     """The operations account's address. It comes from the environment (a repository
-    variable in the deploy), so no address lives in this public repository."""
+    secret in the deploy, which the runner masks in logs), so no address lives in this
+    public repository."""
     value = os.environ.get(EMAIL_ENV, "").strip().lower()
-    if "@" not in value:
+    if not re.fullmatch(r"[^@\s]+@[^@\s.]+(?:\.[^@\s.]+)+", value):
         raise ValueError(f"{EMAIL_ENV} must name the provider operations account")
     return value
 

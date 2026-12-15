@@ -1,6 +1,7 @@
 """Install an edge-triggered Axiom freshness alert using an operator login."""
 import json
 import os
+import re
 
 from scripts.axiom_growth.admin_api import api
 
@@ -14,7 +15,7 @@ QUERY = """['trustedrouter-marketing']
 def recipients():
     # From the environment, so no address lives in this public repository.
     emails = [e.strip() for e in os.environ.get('AXIOM_ALERT_EMAILS', '').split(',') if e.strip()]
-    if not emails or any('@' not in e for e in emails):
+    if not emails or not all(re.fullmatch(r'[^@\s]+@[^@\s.]+(?:\.[^@\s.]+)+', e) for e in emails):
         raise SystemExit('Set AXIOM_ALERT_EMAILS to the comma-separated alert recipients')
     return emails
 
@@ -26,6 +27,11 @@ def main():
     if notifier is None:
         notifier = api('POST', '/v2/notifiers', {'name': NAME, 'properties': {
             'email': {'emails': emails}}})
+    else:
+        current = (notifier.get('properties') or {}).get('email', {}).get('emails') or []
+        if {e.lower() for e in current} != {e.lower() for e in emails}:
+            raise SystemExit(f'The existing notifier "{NAME}" has other recipients than '
+                             'AXIOM_ALERT_EMAILS; update one to match before installing')
     monitors = api('GET', '/v2/monitors')
     previous = next((r for r in monitors if r['name'] == NAME), None)
     body = {'name': NAME, 'description': 'No current growth checkpoint for 15 minutes. Check the isolated growth-sync job; missing data is not zero growth.',

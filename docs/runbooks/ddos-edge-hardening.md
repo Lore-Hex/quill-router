@@ -109,10 +109,10 @@ has landed and its first-cutover ordering tests are green.
 
 After that integration, and after at least one representative peak window of
 preview logs has been reviewed, promote the GCP rules explicitly. `rollout.sh`
-refuses to run without the operator and inbox addresses, which live in the
-repository's Actions variables rather than in this public repository: export
-`TR_OPERATOR_IDENTITIES`, `TR_RETIREMENT_NOTICES_PREVIEW_EMAIL` and
-`TR_PARTNER_INQUIRY_EMAIL` with their values (`gh variable list`) first.
+carries the operator and inbox addresses (`TR_OPERATOR_IDENTITIES`,
+`TR_RETIREMENT_NOTICES_PREVIEW_EMAIL`, `TR_PARTNER_INQUIRY_EMAIL`) forward from
+the revision serving primary traffic, so no address lives in this public
+repository; export one only to change it.
 
 ```bash
 TR_CLOUD_ARMOR_PREVIEW=0 \

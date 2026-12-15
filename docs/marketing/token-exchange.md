@@ -61,7 +61,7 @@ a fixed list of event names, and caps traffic in bounded per-process memory.
 - JSON contains `email` and the optional `website` honeypot. Email validation
   checks syntax, not mailbox ownership. The body is limited to 4 KiB.
 - The existing SES service sends one inquiry to `TR_PARTNER_INQUIRY_EMAIL`
-  (set by the deploy from a repository variable), with the visitor as Reply-To.
+  (carried forward from the serving revision by the deploy), with the visitor as Reply-To.
   Unconfigured environments fall back to `enterprise@trustedrouter.com`. The
   default SES sender/configuration set is used.
 - The download is returned only after SES accepts that inquiry. A failed send

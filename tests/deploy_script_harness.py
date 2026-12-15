@@ -1405,9 +1405,12 @@ _PUBLIC_EDGE_ROUTED_SERVICE_JSON = json.dumps(
     separators=(",", ":"),
 )
 
+# Addresses an operator exports for a run. Production carries them forward from
+# the serving revision instead (sticky_address_env in _active_revision.sh);
+# tests of that path omit these and give the live revision its own values.
 DEPLOY_ADDRESS_ENV = {
-    "TR_OPERATOR_IDENTITIES": "operator@example.com",
-    "TR_RETIREMENT_NOTICES_PREVIEW_EMAIL": "operator@example.com",
+    "TR_OPERATOR_IDENTITIES": "operator-a@example.com,operator-b@example.com",
+    "TR_RETIREMENT_NOTICES_PREVIEW_EMAIL": "preview@example.com",
     "TR_PARTNER_INQUIRY_EMAIL": "partners@example.com",
 }
 
@@ -2400,14 +2403,14 @@ class DeployScriptHarness:
             "HARNESS_DEPLOY_MUTEX_STATE": str(run_dir / "deploy-mutex.json"),
             "HARNESS_VERIFIER_RC": str(verifier_rc),
             "TR_CLOUD_DEPLOY_MODE": "promote",
-            # The deploy takes these addresses from repository variables; the
-            # scripts refuse to run without them.
+            # As if the operator exported them; omit_env drops them to exercise
+            # the carry-forward from the serving revision.
             **DEPLOY_ADDRESS_ENV,
             **{k: v for k, v in fixture.env.items() if k not in omit_env},
-            **(extra_env or {}),
         }
         for key in omit_env:
             env.pop(key, None)
+        env.update(extra_env or {})
 
         if env.get("TR_DEPLOY_MUTEX_OPERATION"):
             # These callers inherit an outer workflow reservation.

@@ -629,11 +629,6 @@ jobs:
           IMAGE_TAG: ${{ needs.select-release.outputs.sha }}
           TR_TRUST_STRIPE_ACCOUNT_ID: ${{ vars.TR_TRUST_STRIPE_ACCOUNT_ID || '' }}
           TR_POOL_DEPLOY: ${{ vars.TR_POOL_DEPLOY || '0' }}
-          # Operator and inbox addresses live in repository variables, not in
-          # this public repository; rollout.sh refuses to deploy without them.
-          TR_OPERATOR_IDENTITIES: ${{ vars.TR_OPERATOR_IDENTITIES }}
-          TR_RETIREMENT_NOTICES_PREVIEW_EMAIL: ${{ vars.TR_RETIREMENT_NOTICES_PREVIEW_EMAIL }}
-          TR_PARTNER_INQUIRY_EMAIL: ${{ vars.TR_PARTNER_INQUIRY_EMAIL }}
           TR_AUCTION_ALLOWED_WORKSPACES: ${{ secrets.TR_AUCTION_ALLOWED_WORKSPACES || '' }}
           TR_AUCTION_SELLING_PROVIDERS: ${{ secrets.TR_AUCTION_SELLING_PROVIDERS || '' }}
         run: |
@@ -1079,8 +1074,6 @@ jobs:
         # isolated billing service is configured, use the full deployment.
         # This runs for every control-plane release, including manual dispatches.
         # Either path is a release gate: stale monitoring must not look green.
-        env:
-          TR_OPERATOR_IDENTITIES: ${{ vars.TR_OPERATOR_IDENTITIES }}
         run: |
           if [ -n "${TR_BILLING_SERVICE:-}" ]; then
             bash scripts/deploy/synthetic.sh
@@ -1723,4 +1716,5 @@ jobs:
           service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
       - run: uv run --no-sync python -m scripts.sync_provider_ops_access --apply
         env:
-          TR_PROVIDER_OPS_EMAIL: ${{ vars.TR_PROVIDER_OPS_EMAIL }}
+          # A secret, so the runner masks it in this public repository's logs.
+          TR_PROVIDER_OPS_EMAIL: ${{ secrets.TR_PROVIDER_OPS_EMAIL }}

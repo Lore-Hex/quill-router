@@ -3,12 +3,15 @@ const { test, expect } = require("@playwright/test");
 test("provider contact opens the support form on the provider category", async ({ page }) => {
   await page.goto("/providers/marketplace");
   const contacts = page.locator("a[data-provider-contact]");
-  await expect(contacts).toHaveCount(4);
-  // No mailbox, plain or encoded, is published on the page beyond the site's own
-  // public ones and example placeholders.
+  await expect(contacts).toHaveCount(5);
+  // No mailbox, plain or encoded, is published on the page beyond the site's help
+  // and security mailboxes and example placeholders. This reads the DOM after
+  // every script has run, so an address a script decoded would show here.
   const html = await page.content();
+  const allowed = new Set(["help@trustedrouter.com", "security@trustedrouter.com"]);
   for (const address of html.match(/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g) || []) {
-    expect(address).toMatch(/(\.example|@trustedrouter\.com)$/);
+    const lower = address.toLowerCase();
+    expect(allowed.has(lower) || lower.endsWith(".example"), lower).toBe(true);
   }
   expect(html).not.toContain("atob(");
   for (const contact of await contacts.all()) {

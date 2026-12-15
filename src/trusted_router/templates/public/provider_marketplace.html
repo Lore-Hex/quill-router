@@ -24,7 +24,7 @@
 
 {% block body %}
 <section class="public-proof-strip" aria-label="Provider onboarding flow">
-  <div><strong>Apply</strong><span>Email your company and integration profile.</span></div>
+  <div><strong>Apply</strong><span>Contact us, then reply to our email with your company and integration profile.</span></div>
   <div><strong>Review</strong><span>We verify one confidential model route and review the rest of your catalog separately.</span></div>
   <div><strong>Connect</strong><span>Exchange a restricted key through a separate secure channel.</span></div>
   <div><strong>Publish</strong><span>We test, monitor, and list working routes.</span></div>
@@ -36,7 +36,7 @@
     <h2 id="confidential-onboarding-heading">Start with one verifiable confidential model.</h2>
     <p>Choose the exact model, endpoint and release you want us to verify. Other models may be listed without this designation. A chip name, ordinary HTTPS, or a zero-retention promise alone is not proof of confidential inference.</p>
     <h3>Need help setting up confidential compute?</h3>
-    <p><a href="/support#support-inquiry">Talk to provider operations</a> before you apply. Tell us which model you serve, your host CPU and GPUs, and where inference runs. We can work with you to choose a supported configuration, set up attestation, and test your first endpoint together. No keys or customer data, please.</p>
+    <p>{{ provider_contact("Talk to provider operations") }} before you apply. Tell us which model you serve, your host CPU and GPUs, and where inference runs. We can work with you to choose a supported configuration, set up attestation, and test your first endpoint together. No keys or customer data, please.</p>
     <p>Examples of capable hardware include H200 on supported Intel TDX hosts (protected PCIe for multi-GPU Hopper), Blackwell B200 and HGX B300. See <a href="https://docs.nvidia.com/confidential-computing/containers/v1.1.0/supported-platforms">NVIDIA's supported configurations</a>. <a href="https://www.nvidia.com/en-us/data-center/solutions/confidential-computing/">Vera Rubin NVL72</a> supports rack-scale confidential computing with Vera CPUs and Rubin GPUs. In each case we verify the deployed workload and its actual devices and connections, not the product family.</p>
   </div>
   <div class="marketing-copy">
@@ -81,7 +81,7 @@ Confidential compute: not claimed</code></pre>
   <div class="marketing-copy">
     <span class="eyebrow">Marketplace application</span>
     <h2>Tell us who operates the service.</h2>
-    <p>{{ provider_contact("Contact provider operations") }} with your company email address. The application must identify the legal entity, responsible contacts, privacy terms, and service being offered.</p>
+    <p>{{ provider_contact("Contact provider operations") }} from your company email address with your company name, website and the models you serve. We reply by email; send the full application below, with your provider-checker report attached, as a reply to that email. The application must identify the legal entity, responsible contacts, privacy terms, and service being offered.</p>
     <p>Complete every section below. Use <strong>Unknown</strong>, <strong>Not applicable</strong>, or <strong>Available under NDA</strong> with an explanation instead of leaving blanks. Identify which claims apply to all routes and which apply only to named models, tiers, regions, or accounts. Date your answers and link to supporting evidence.</p>
     <ul class="check-list">
       <li><strong>Service and supply chain.</strong> Describe the tasks and modalities you serve, whether you operate the inference hardware or resell another service, and every downstream inference operator.</li>
@@ -368,8 +368,8 @@ curl --fail --silent --show-error \
       <li><code>usage.prompt_tokens</code>, <code>usage.completion_tokens</code>, and <code>usage.total_tokens</code> are integers</li>
       <li>The response <code>model</code> identifies the model that actually ran</li>
     </ul>
-    <p class="small-copy">If your API cannot implement this contract, email the same address with the incompatibility. Do not invent a second format.</p>
-    <p class="small-copy">Contract v1 covers chat-capable models. Include embeddings, image generation, audio, or other APIs in the email and we will map them separately.</p>
+    <p class="small-copy">If your API cannot implement this contract, describe the incompatibility in your application. Do not invent a second format.</p>
+    <p class="small-copy">Contract v1 covers chat-capable models. Include embeddings, image generation, audio, or other APIs in your application and we will map them separately.</p>
   </div>
 </section>
 
@@ -405,7 +405,7 @@ curl --fail --silent --show-error \
 
 <section class="marketing-split" aria-label="What TrustedRouter does next">
   <div class="marketing-copy">
-    <span class="eyebrow">After the email</span>
+    <span class="eyebrow">After you apply</span>
     <h2>We verify before we list.</h2>
     <ol class="plain-list">
       <li>Validate authentication and retrieve the live model catalog.</li>

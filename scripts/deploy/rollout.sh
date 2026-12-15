@@ -15,16 +15,6 @@ if [ "$ALLOW_DEPLOYED_COMBINED_SURFACE" != "true" ]; then
   exit 1
 fi
 
-# Operator and inbox addresses come from repository variables, which the deploy
-# workflow passes, so no address lives in this public repository. Refuse before
-# reading or changing any cloud state when one is missing.
-for required_address in TR_OPERATOR_IDENTITIES TR_RETIREMENT_NOTICES_PREVIEW_EMAIL TR_PARTNER_INQUIRY_EMAIL; do
-  if [ -z "${!required_address:-}" ]; then
-    echo "refusing rollout: ${required_address}: set it as a repository variable; the deploy workflow passes it" >&2
-    exit 1
-  fi
-done
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/deploy/_deploy_hold.sh
 source "${SCRIPT_DIR}/_deploy_hold.sh"
@@ -524,6 +514,14 @@ if [ "${TR_TRUST_JOBS_DEPLOY}" = "1" ]; then
   require_trust_stripe_account_id
 fi
 
+# Operator and inbox addresses carry forward from the serving revision unless
+# exported (sticky_address_env in _active_revision.sh). Resolved before any
+# revision is created; a fresh environment must export them.
+for address_name in TR_OPERATOR_IDENTITIES TR_RETIREMENT_NOTICES_PREVIEW_EMAIL TR_PARTNER_INQUIRY_EMAIL; do
+  address_value="$(sticky_address_env "$address_name" "$PRIMARY_REVISION_JSON")" || exit 1
+  printf -v "$address_name" '%s' "$address_value"
+done
+
 # Preserve a live registration brake. Only the GCP issuer opts into new
 # wallet accounts; a previously explicit false must survive later releases.
 NEW_SIGNUPS_ENABLED="$(read_primary_revision_env TR_NEW_SIGNUPS_ENABLED true)"
@@ -553,7 +551,7 @@ ENV_VARS=(
   "TR_WALLET_SIGNUP_ENABLED=${WALLET_SIGNUP_ENABLED}"
   "TR_WORKSPACE_ORIGIN_PEER_CHECKS_ENABLED=true"
   "TR_WORKSPACE_ORIGIN_CONTROLS_ENABLED=true"
-  "TR_OPERATOR_IDENTITIES=${TR_OPERATOR_IDENTITIES:?set it as a repository variable; the deploy workflow passes it}"
+  "TR_OPERATOR_IDENTITIES=${TR_OPERATOR_IDENTITIES}"
   "TR_ALLOW_DEPLOYED_COMBINED_SURFACE=${ALLOW_DEPLOYED_COMBINED_SURFACE}"
   # The legacy backend does not yet receive a trusted, edge-overwritten client
   # identity. The #714 process-local limiter would collapse all Internet users
@@ -687,7 +685,7 @@ ENV_VARS=(
   # Customer delivery starts in preview: one operator email per UTC day when
   # an announced retirement affects workspaces. Switch to send after review.
   "TR_RETIREMENT_NOTICES_MODE=preview"
-  "TR_RETIREMENT_NOTICES_PREVIEW_EMAIL=${TR_RETIREMENT_NOTICES_PREVIEW_EMAIL:?set it as a repository variable; the deploy workflow passes it}"
+  "TR_RETIREMENT_NOTICES_PREVIEW_EMAIL=${TR_RETIREMENT_NOTICES_PREVIEW_EMAIL}"
   "TR_SUPPORT_EMAIL=help@trustedrouter.com"
   # Adyen ships dark. Activating checkout is an intentional one-line release
   # after the merchant, HMAC webhook, and test-payment canary are green.
@@ -706,9 +704,10 @@ ENV_VARS=(
   "TR_ROUTABLE_API_BASE_URL=https://api.routable.com"
   "TR_CHECKOUT_CARD_FEE_MINIMUM_CENTS=80"
   # /trustedos partner-inquiry form leads. Plain env (an address, not a
-  # secret), from a repository variable so no address lives in this public
-  # repository; the handler itself falls back to the enterprise inbox.
-  "TR_PARTNER_INQUIRY_EMAIL=${TR_PARTNER_INQUIRY_EMAIL:?set it as a repository variable; the deploy workflow passes it}"
+  # secret), carried forward from the serving revision (sticky_address_env) so
+  # no address lives in this public repository; the handler itself falls back
+  # to the enterprise inbox.
+  "TR_PARTNER_INQUIRY_EMAIL=${TR_PARTNER_INQUIRY_EMAIL}"
   # Axiom log shipping. Token comes from Secret Manager via the
   # add_secret_env_if_exists block above; dataset name is plain config.
   # Empty AXIOM_API_TOKEN at runtime → handler is not registered (graceful no-op).

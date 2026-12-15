@@ -418,7 +418,8 @@ def test_default_is_off_and_production_rollout_previews():
     # Production previews to the operator; customer delivery is a reviewed switch.
     assert '"TR_RETIREMENT_NOTICES_MODE=preview"' in rollout
     assert "TR_RETIREMENT_NOTICES_MODE=send" not in rollout
-    # The preview address comes from a repository variable, never the repository.
-    assert '"TR_RETIREMENT_NOTICES_PREVIEW_EMAIL=${TR_RETIREMENT_NOTICES_PREVIEW_EMAIL:?' in rollout
+    # The preview address carries forward from the serving revision, never the repository.
+    assert '"TR_RETIREMENT_NOTICES_PREVIEW_EMAIL=${TR_RETIREMENT_NOTICES_PREVIEW_EMAIL}"' in rollout
+    assert "for address_name in TR_OPERATOR_IDENTITIES TR_RETIREMENT_NOTICES_PREVIEW_EMAIL TR_PARTNER_INQUIRY_EMAIL; do" in rollout
     with pytest.raises(ValueError, match="retirement_notices_mode"):
         Settings(_env_file=None, retirement_notices_mode="invalid")

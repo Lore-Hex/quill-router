@@ -189,4 +189,4 @@ def test_public_page_keeps_retention_disclosure(client):
     for text in ("Muna", "30 days", "https://muna.ai/zdr", "United States"):
         assert text in response.text
     # Only the provider's role mailbox may appear, never a person's address.
-    assert set(re.findall(r"[\w.+-]+@muna\.ai", response.text)) <= {"support@muna.ai"}
+    assert {a.lower() for a in re.findall(r"[\w.+-]+@muna\.ai\b", response.text, re.IGNORECASE)} <= {"support@muna.ai"}

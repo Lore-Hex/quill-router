@@ -135,3 +135,23 @@ else:
     print(value)
 ' "$name" "$default_value" <<<"$revision_json"
 }
+
+# Operator and inbox addresses (TR_OPERATOR_IDENTITIES and the like) stay out
+# of this public repository and out of public workflow logs. Like other sticky
+# operator values, an explicit value wins; otherwise the value on the revision
+# serving 100% of primary traffic carries forward. A manual or break-glass
+# rollout therefore needs no GitHub access. Prints the value; on failure names
+# the variable, never a value.
+sticky_address_env() {
+  local name="$1"
+  local revision_json="$2"
+  local value="${!name:-}"
+  if [ -z "${value//[[:space:]]/}" ] && [ -n "$revision_json" ]; then
+    value="$(revision_env "$revision_json" "$name" "")" || return 1
+  fi
+  if [ -z "${value//[[:space:]]/}" ]; then
+    echo "refusing rollout: ${name} is not set and the serving primary revision has none; export it for this run" >&2
+    return 1
+  fi
+  printf '%s\n' "$value"
+}

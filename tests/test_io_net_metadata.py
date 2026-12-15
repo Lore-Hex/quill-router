@@ -94,7 +94,7 @@ def test_io_net_public_profile_excludes_private_contacts(test_settings: Settings
         assert not re.search(r"contact|phone|signer", label, re.I)
     # The provider's people and their phone numbers stay off the page: no
     # address at the provider's domain and no phone-shaped digit groups.
-    assert not re.search(r"[\w.+-]+@io\.net", html)
+    assert not re.search(r"[\w.+-]+@io\.net\b", html, re.IGNORECASE)
     assert not re.search(r"\b\d{3} \d{3} \d{3}\b", html)
 
 

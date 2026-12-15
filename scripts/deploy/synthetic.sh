@@ -95,10 +95,18 @@ BASE_ENV_VARS=(
   "TR_ENVIRONMENT=worker"
 )
 if [ "$DEPLOYED_COMBINED_BRIDGE" = "true" ]; then
+  # The bridge's operator identities carry forward from the serving combined
+  # revision unless exported (sticky_address_env in _active_revision.sh).
+  operator_identities="${TR_OPERATOR_IDENTITIES:-}"
+  operator_revision_json=""
+  if [ -z "${operator_identities//[[:space:]]/}" ]; then
+    operator_revision_json="$(active_revision_json "$TR_PRIMARY_REGION")" || exit 1
+  fi
+  operator_identities="$(sticky_address_env TR_OPERATOR_IDENTITIES "$operator_revision_json")" || exit 1
   BASE_ENV_VARS+=(
     "TR_SERVICE_SURFACE=combined"
     "TR_ALLOW_DEPLOYED_COMBINED_SURFACE=true"
-    "TR_OPERATOR_IDENTITIES=${TR_OPERATOR_IDENTITIES:?set it as a repository variable; the deploy workflow passes it}"
+    "TR_OPERATOR_IDENTITIES=${operator_identities}"
     "TR_RATE_LIMIT_ENABLED=false"
   )
 else

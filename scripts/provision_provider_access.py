@@ -29,7 +29,8 @@ def main() -> int:
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
     canonical = (args.project, args.spanner_instance, args.spanner_database) == DATABASE
-    ops_target = args.email.strip().lower() == ops_email()
+    # Only the canonical database holds the operations account; other targets need no address.
+    ops_target = canonical and args.email.strip().lower() == ops_email()
     if canonical and ops_target and args.role != "viewer":
         parser.error("The canonical provider operations account is read-only")
 

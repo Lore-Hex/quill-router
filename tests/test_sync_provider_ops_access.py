@@ -96,6 +96,27 @@ def test_onboarding_private_partner_mirrors_only_viewer(db, monkeypatch):
     store.grant_provider_access.assert_called_once_with("partner", "private-new", role="admin")
 
 
+def test_operations_address_is_trimmed_and_lowercased(monkeypatch):
+    monkeypatch.setenv(ops.EMAIL_ENV, "  Ops@Provider.Example ")
+    assert ops.ops_email() == OPS_EMAIL
+
+
+def test_provisioning_another_database_needs_no_operations_address(monkeypatch):
+    # Only the canonical database holds the operations account.
+    monkeypatch.delenv(ops.EMAIL_ENV, raising=False)
+    store = Mock()
+    store.find_user_by_email.return_value = None
+    store.ensure_user.return_value = User(id="partner", email="tech@example.com")
+    store.grant_provider_access.return_value = ProviderAccessGrant("partner", "private-new", "admin")
+    monkeypatch.setattr(provision, "create_store", lambda _: store)
+    monkeypatch.setattr(sys, "argv", [
+        "provision", "--email", "tech@example.com", "--provider", "private-new", "--role", "admin",
+        "--spanner-database", "staging", "--apply",
+    ])
+    assert provision.main() == 0
+    store.grant_provider_access.assert_called_once_with("partner", "private-new", role="admin")
+
+
 @pytest.mark.parametrize("data", [[], [{"id": "*"}], [{"id": "valid"}, {"id": "valid"}]])
 def test_invalid_catalog_refused(monkeypatch, data):
     response = Mock()
@@ -114,9 +135,27 @@ def test_sync_is_after_real_public_promotion_and_separate_from_the_lease():
     assert "needs.public-surface-companion.result == 'success'" in job["if"]
     assert job["steps"][0]["with"]["ref"] == "${{ needs.select-release.outputs.commit }}"
     assert "sync-provider-dashboard-viewers" not in jobs["finalize-cloud"]["needs"]
+    # The address reaches the sync as a secret, which the runner masks in this
+    # public repository's logs; a plain variable would be printed.
+    sync = next(step for step in job["steps"] if "sync_provider_ops_access" in step.get("run", ""))
+    assert sync["env"] == {ops.EMAIL_ENV: "${{ secrets.TR_PROVIDER_OPS_EMAIL }}"}
 
 
-@pytest.mark.parametrize("value", [None, "", "  ", "not-an-address"])
+def test_no_workflow_hands_an_address_to_the_deploy_as_a_plain_variable():
+    # rollout.sh and synthetic.sh carry the addresses forward from the serving
+    # revision, so no workflow passes them, and a repository variable would be
+    # printed in public logs.
+    workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
+    text = "\n".join(path.read_text() for path in sorted(workflows.glob("*.yml")))
+    for name in ("TR_OPERATOR_IDENTITIES", "TR_RETIREMENT_NOTICES_PREVIEW_EMAIL",
+                 "TR_PARTNER_INQUIRY_EMAIL", "TR_PROVIDER_OPS_EMAIL"):
+        assert f"vars.{name}" not in text, name
+
+
+@pytest.mark.parametrize("value", [
+    None, "", "  ", "not-an-address", "ops@", "@provider.example", "ops@provider",
+    "ops@@provider.example", "two words@provider.example", "ops@provider..example",
+])
 def test_missing_operations_address_refuses(db, monkeypatch, value):
     store, _ = db
     if value is None:
