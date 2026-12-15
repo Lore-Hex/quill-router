@@ -95,6 +95,7 @@ def refresh_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pa
             "canopylabs/orpheus-3b-0.1-ft": 7_000_000,
             "sesame/csm-1b": 7_000_000,
             "resembleai/chatterbox-turbo": 1_000_000,
+            "resembleai/chatterbox-multilingual": 1_000_000,
             "inworld-ai/realtime-tts-2": 35_000_000,
             "x-ai/grok-voice-tts-1.0": 15_000_000,
             "mistralai/voxtral-mini-tts-2603": 16_000_000,
@@ -126,6 +127,7 @@ def refresh_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pa
              "pricing": {"type": "input_character_length", "cents_per_input_chars": price}}
             for native, price in (("hexgrad/Kokoro-82M", 0.000099), ("canopylabs/orpheus-3b-0.1-ft", 0.0007),
                                   ("sesame/csm-1b", 0.0007), ("ResembleAI/chatterbox-turbo", 0.0001),
+                                  ("ResembleAI/chatterbox-multilingual", 0.0001),
                                   ("inworld-ai/realtime-tts-2", 0.0035))
         ]),
         speech.TINFOIL_URL: json.dumps({"data": [

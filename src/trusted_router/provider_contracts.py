@@ -339,9 +339,12 @@ DEEPINFRA_TTS_NATIVE = {
     "canopylabs/orpheus-3b-0.1-ft": "canopylabs/orpheus-3b-0.1-ft",
     "sesame/csm-1b": "sesame/csm-1b",
     "resembleai/chatterbox-turbo": "ResembleAI/chatterbox-turbo",
+    "resembleai/chatterbox-multilingual": "ResembleAI/chatterbox-multilingual",
     "inworld-ai/realtime-tts-2": "inworld-ai/realtime-tts-2",
 }
+DEEPINFRA_VOXTRAL_NATIVE = "mistralai/Voxtral-Small-24B-2507"
 DEEPINFRA_ADDITIONAL_AUDIO = frozenset({
+    DEEPINFRA_VOXTRAL_NATIVE.lower(),
     *DEEPINFRA_TTS_NATIVE, "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b",
 })
 

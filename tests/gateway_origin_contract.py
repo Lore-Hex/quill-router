@@ -74,6 +74,8 @@ _GCP_ROUTES = {
     ("deepinfra", "sesame/csm-1b"),
     ("deepinfra", "inworld-ai/realtime-tts-2"),
     ("deepinfra", "resembleai/chatterbox-turbo"),
+    ("deepinfra", "resembleai/chatterbox-multilingual"),
+    ("deepinfra", "mistralai/voxtral-small-24b-2507"),
     ("deepinfra", "nace-ai/drex-max-v2"),
     ("elevenlabs", "elevenlabs/eleven-flash-v2"),
     ("elevenlabs", "elevenlabs/eleven-v3-conversational"),
