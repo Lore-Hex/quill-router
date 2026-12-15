@@ -428,14 +428,20 @@ PHALA_QWEN_EMBED = PHALA_QWEN_NATIVE + "-phala"
 # Lyber requires both the new gateway adapter and a cloud-local credential.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
     slug: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
-    for slug in ("lyber", "juice", "doubleword")
+    for slug in ("lyber", "juice", "doubleword", "particle", "primalabs", "liquid")
 }
 # No discovered sibling inherits the attested gateway contract.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER["confidential-ai"] = frozenset()
 # Regolo's decision adapter also requires a cloud-local credential. The Azure
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.
 OPENAI_IMAGE_26 = ("openai/gpt-image-2.6-flare", "openai/gpt-image-2.6-sunburst")
+ATLAS_IMAGES = {
+    f"midjourney/{version}": f"midjourney/{version}/text-to-image"
+    for version in ("niji-8", "v8.1", "v8.2")
+}
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
+    **{("atlas-cloud", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+       for model in ATLAS_IMAGES},
     ("confidential-ai", CONFIDENTIAL_AI_MODEL): qualified_gateway_origin_names(frozenset({
         "us-central1", "us-east4", "europe-west4", "us-west1",
         "aws-eu-west-1", "aws-eu-west-3", "azure-uaenorth", "azure-australiaeast",

@@ -171,6 +171,7 @@ from trusted_router.public_analytics_snapshots import (
 from trusted_router.public_catalog_aliases import (
     canonical_public_model_id,
     canonical_public_provider_slug,
+    provider_page_slug,
 )
 from trusted_router.public_model_history import model_history
 from trusted_router.receipt_keys import (
@@ -2622,12 +2623,21 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             return HTMLResponse(public_not_found_html(settings, request.url.path), status_code=404)
         return HTMLResponse(body)
 
+    def provider_redirect(requested: str, canonical: str, suffix: str = "") -> RedirectResponse | None:
+        page = provider_page_slug(canonical) if canonical in PROVIDERS else canonical
+        if requested == page:
+            return None
+        path = f"/providers/{page}{suffix}"
+        return RedirectResponse(url=path, status_code=301, headers={
+            "Link": f'<https://{settings.trusted_domain}{path}>; rel="canonical"',
+        })
+
     @public_html_route("/providers/{provider_slug}/performance")
     def provider_performance(provider_slug: str) -> Response:
         requested = provider_slug.strip()
         canonical = _canonical_public_provider_slug(requested)
-        if canonical != requested:
-            return RedirectResponse(url=f"/providers/{canonical}/performance", status_code=301)
+        if redirect := provider_redirect(requested, canonical, "/performance"):
+            return redirect
         body = public_provider_performance_html(settings, canonical)
         if body is None:
             return HTMLResponse(
@@ -2640,8 +2650,8 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def provider_detail(provider_slug: str) -> Response:
         requested = provider_slug.strip()
         canonical = _canonical_public_provider_slug(requested)
-        if canonical != requested:
-            return RedirectResponse(url=f"/providers/{canonical}", status_code=301)
+        if redirect := provider_redirect(requested, canonical):
+            return redirect
         body = public_provider_detail_html(settings, canonical)
         if body is None:
             return HTMLResponse(

@@ -647,8 +647,10 @@ def test_public_model_detail_lists_distinct_serving_providers(
         if endpoint.usage_type == "Credits"
     }
     assert "kimi" in expected_providers
+    soup = BeautifulSoup(response.text, "html.parser")
     for provider in expected_providers:
-        assert BeautifulSoup(response.text, "html.parser").select_one(f'tr#provider-{provider}-details a[href="/providers/{provider}"]') is not None
+        page = "coreweave" if provider == "wandb" else provider
+        assert soup.select_one(f'tr#provider-{provider}-details a[href="/providers/{page}"]') is not None
 
 
 def test_byok_only_model_page_reports_no_credits_route(

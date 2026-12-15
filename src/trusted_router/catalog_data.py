@@ -208,6 +208,8 @@ PROVIDER_JURISDICTION_UNVERIFIED: dict[str, str] = {
             "inception",
             "krea",
             "liquid",
+            "particle",
+            "primalabs",
             "mancer",
             "modal",
             "perceptron",
@@ -1412,7 +1414,7 @@ PROVIDERS: dict[str, Provider] = {
     ),
     "wandb": Provider(
         slug="wandb",
-        name="Weights & Biases",
+        name="CoreWeave",
         supports_prepaid=True,
         supports_byok=False,
         stores_content=True,
@@ -1420,13 +1422,12 @@ PROVIDERS: dict[str, Provider] = {
         provider_confidential_compute=False,
         provider_e2ee=False,
         provider_policy=(
-            "W&B Serverless Inference runs on CoreWeave infrastructure. W&B "
-            "does not publish a zero-retention, confidential-compute, or "
-            "end-to-end-encryption commitment for this service, so these "
-            "routes use the Open privacy tier. TrustedRouter does not "
-            "enable W&B Weave tracing for provider calls."
+            "CoreWeave Serverless Inference uses the Weights & Biases (W&B) API. "
+            "These routes use the Open privacy tier. TrustedRouter has not verified "
+            "zero retention, confidential compute or end-to-end encryption for this "
+            "service and does not enable Weave tracing."
         ),
-        provider_policy_url="https://wandb.ai/site/inference/",
+        provider_policy_url="https://docs.coreweave.com/products/inference/serverless",
         # Weights and Biases, LLC is the US entity identified by W&B's terms.
         # https://wandb.ai/site/terms/
         provider_headquarters_country=PROVIDER_JURISDICTION_US,
@@ -2383,15 +2384,27 @@ PROVIDERS: dict[str, Provider] = {
     "liquid": Provider(
         slug="liquid",
         name="Liquid AI",
-        supports_chat=False,
-        supports_prepaid=False,
+        supports_chat=True,
+        supports_prepaid=True,
         supports_byok=False,
-        provider_policy=(
-            "Liquid's configured developer credentials target model deployment and "
-            "bundling rather than a shared token-priced inference API. The provider "
-            "remains non-routable until a concrete hosted endpoint is configured."
-        ),
-        provider_policy_url="https://docs.liquid.ai/",
+        stores_content=True, provider_zero_data_retention=False,
+        provider_confidential_compute=False, provider_e2ee=False,
+        provider_policy="Hosted Liquid AI text generation. No verified retention or compute guarantee.",
+        provider_policy_url="https://docs.liquid.ai/api/models",
+    ),
+    "particle": Provider(
+        slug="particle", name="Particle", supports_prepaid=True, supports_byok=False,
+        stores_content=True, provider_zero_data_retention=False,
+        provider_confidential_compute=False, provider_e2ee=False,
+        provider_policy="Default-tier text chat only. No verified retention or compute guarantee.",
+        provider_policy_url="https://docs.particle.ai/models-endpoint",
+    ),
+    "primalabs": Provider(
+        slug="primalabs", name="PrimaLabs", supports_prepaid=True, supports_byok=False,
+        stores_content=True, provider_zero_data_retention=False,
+        provider_confidential_compute=False, provider_e2ee=False,
+        provider_policy="Direct text chat. No verified retention or compute guarantee.",
+        provider_policy_url="https://docs.primalabs.ai/inference/models",
     ),
     **{
         slug: Provider(
@@ -2615,6 +2628,9 @@ GATEWAY_PREPAID_PROVIDER_SLUGS = frozenset(
         "muna",
         "negbeta",
         "lyber",
+        "liquid",
+        "particle",
+        "primalabs",
         "doubleword",
         "coralbricks",
         "boundless",
@@ -4516,6 +4532,15 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
         source_url="https://elevenlabs.io/contact-legal",
         note="Eleven Labs Inc. lists its legal address in New York; this is not an inference-residency claim.",
     ),
+    "liquid": ModelOrigin(
+        country=PROVIDER_JURISDICTION_US,
+        lab_name="Liquid AI",
+        source_url=(
+            "https://www.liquid.ai/press/"
+            "g42-and-liquid-ai-partner-to-deliver-private-local-and-efficient-ai-solutions-to-enterprises-at-scale"
+        ),
+        note="Liquid AI identifies its headquarters as Cambridge, Massachusetts. This is not a serving location.",
+    ),
     "openai": ModelOrigin(
         country=PROVIDER_JURISDICTION_US,
         lab_name="OpenAI",
@@ -4612,6 +4637,16 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
             "Thinking Machines Lab Inc. is a public benefit corporation based in "
             "San Francisco, California. Its own site names the company without "
             "stating a location."
+        ),
+    ),
+    "midjourney": ModelOrigin(
+        country=None,
+        lab_name="Midjourney",
+        source_url="https://docs.midjourney.com/hc/en-us/articles/32199405667853-Version",
+        note=(
+            "Midjourney publishes the V series and develops Niji with Spellbrush. "
+            "Its version guide does not identify a single development country. "
+            "Distribution via Youchuan or Atlas Cloud does not establish model origin."
         ),
     ),
     "microsoft": ModelOrigin(

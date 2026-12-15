@@ -505,11 +505,11 @@
   },
   "liquid": {
     "card_version": 2,
-    "model_count": 0,
+    "model_count": 4,
     "name": "Liquid AI",
     "privacy": "Policy documented",
-    "route_count": 0,
-    "route_mode": "Catalog profile",
+    "route_count": 4,
+    "route_mode": "Prepaid",
     "slug": "liquid"
   },
   "ltx": {
@@ -728,6 +728,15 @@
     "route_mode": "Prepaid + BYOK",
     "slug": "parasail"
   },
+  "particle": {
+    "card_version": 2,
+    "model_count": 2,
+    "name": "Particle",
+    "privacy": "Policy documented",
+    "route_count": 2,
+    "route_mode": "Prepaid",
+    "slug": "particle"
+  },
   "pearl": {
     "card_version": 2,
     "model_count": 6,
@@ -781,6 +790,15 @@
     "route_count": 0,
     "route_mode": "Catalog profile",
     "slug": "poolside"
+  },
+  "primalabs": {
+    "card_version": 2,
+    "model_count": 5,
+    "name": "PrimaLabs",
+    "privacy": "Policy documented",
+    "route_count": 5,
+    "route_mode": "Prepaid",
+    "slug": "primalabs"
   },
   "privatemode": {
     "card_version": 2,
@@ -1037,7 +1055,8 @@
   "wandb": {
     "card_version": 2,
     "model_count": 23,
-    "name": "Weights & Biases",
+    "name": "CoreWeave",
+    "page_slug": "coreweave",
     "privacy": "Policy documented",
     "route_count": 23,
     "route_mode": "Prepaid",

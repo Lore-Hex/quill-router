@@ -73,7 +73,7 @@
           <td class="lb-rank">{{ row.rank if row.rank is not none else '—' }}</td>
           <td class="lb-identity">
             {% if kind == 'models' %}<span class="lb-model">{{ optional_link(performance_hrefs.get(row.model), row.model) }}</span>{% endif %}
-            {{ provider_identity(row.provider, row.provider, "/providers/" ~ row.provider) }}
+            {{ provider_identity(row.provider, row.provider, "/providers/" ~ provider_page_slug(row.provider)) }}
             {% if kind == 'providers' %}<small>{{ row.model_count }} models</small>{% endif %}
             {% if not row.rank_eligible %}<span class="lb-badge" title="Not enough measurements in this window to assign a rank. This does not disable routing.">Limited evidence</span>{% endif %}
             {% if row.excluded_count %}<span class="lb-badge lb-warning">{{ row.excluded_count }} excluded</span>{% endif %}

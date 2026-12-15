@@ -133,6 +133,7 @@ from trusted_router.fortanix_launch import (
     launch_offer_facts,
 )
 from trusted_router.gateway_processing import GATEWAY_HOP_CLAIM, gateway_processing_claim
+from trusted_router.image_generation import IMAGE_JOB_COUNTS
 from trusted_router.marketing_experiments import GoogleSearchExperimentCell
 from trusted_router.measured import (
     measured_for_model,
@@ -179,7 +180,7 @@ from trusted_router.provider_locations import (
 )
 from trusted_router.provider_precision import endpoint_precision_metadata
 from trusted_router.public_analytics_snapshots import snapshot_time_utc
-from trusted_router.public_catalog_aliases import canonical_public_provider_slug
+from trusted_router.public_catalog_aliases import canonical_public_provider_slug, provider_page_slug
 from trusted_router.public_model_history import (
     HISTORY_PAGES,
     SEARCH_VISIBLE_PAIRS,
@@ -3396,6 +3397,7 @@ def _env() -> Environment:
     env.filters["provider_link_rel"] = provider_link_rel
     env.filters["seo_meta_description"] = seo_meta_description
     env.globals["provider_logo_url"] = provider_logo_url
+    env.globals["provider_page_slug"] = provider_page_slug
     env.globals["page_header_icon"] = page_header_icon
     env.globals["page_header_short_line"] = page_header_short_line
     env.globals["page_header_title_size"] = page_header_title_size
@@ -3883,7 +3885,7 @@ def _catalog_evidence_item_list_node(
 
 
 def _provider_page_node(settings: Settings, provider: Provider) -> dict[str, object]:
-    page_url = f"https://{settings.trusted_domain}/providers/{provider.slug}"
+    page_url = f"https://{settings.trusted_domain}/providers/{provider_page_slug(provider.slug)}"
     organization: dict[str, object] = {
         "@type": "Organization",
         "name": provider.name,
@@ -5652,7 +5654,7 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
         .get_template("public/provider_detail.html")
         .render(
             api_base_url=settings.api_base_url,
-            site_url=f"https://{settings.trusted_domain}/providers/{provider.slug}",
+            site_url=f"https://{settings.trusted_domain}/providers/{provider_page_slug(provider.slug)}",
             title=f"{provider.name} Models, Pricing & Privacy | TrustedRouter",
             heading=provider.name,
             hero_label=hero_label,
@@ -5677,7 +5679,7 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
                     (
                         ("Home", "/"),
                         ("Providers", "/providers"),
-                        (provider.name, f"/providers/{provider.slug}"),
+                        (provider.name, f"/providers/{provider_page_slug(provider.slug)}"),
                     ),
                 ),
                 _item_list_node(
@@ -5778,7 +5780,7 @@ def public_provider_performance_html(settings: Settings, provider_slug: str) -> 
     provider_row = measured.get("provider_row")
     sample_count = int(provider_row.get("sample_count") or 0) if provider_row else 0
     indexable = sample_count >= PROVIDER_PERFORMANCE_INDEX_MIN_SAMPLES
-    site_path = f"/providers/{provider.slug}/performance"
+    site_path = f"/providers/{provider_page_slug(provider.slug)}/performance"
     return (
         _env()
         .get_template("public/provider_performance.html")
@@ -5787,7 +5789,7 @@ def public_provider_performance_html(settings: Settings, provider_slug: str) -> 
             site_url=(
                 f"https://{settings.trusted_domain}{site_path}"
                 if indexable
-                else f"https://{settings.trusted_domain}/providers/{provider.slug}"
+                else f"https://{settings.trusted_domain}/providers/{provider_page_slug(provider.slug)}"
             ),
             robots_meta=None if indexable else "noindex,follow",
             title=f"{provider.name} Speed, Uptime and Throughput | TrustedRouter",
@@ -5811,7 +5813,7 @@ def public_provider_performance_html(settings: Settings, provider_slug: str) -> 
                     (
                         ("Home", "/"),
                         ("Providers", "/providers"),
-                        (provider.name, f"/providers/{provider.slug}"),
+                        (provider.name, f"/providers/{provider_page_slug(provider.slug)}"),
                         ("Performance", site_path),
                     ),
                 ),
@@ -6421,7 +6423,7 @@ def sitemap_core_xml(settings: Settings) -> str:
 def sitemap_providers_xml(settings: Settings) -> str:
     domain = settings.trusted_domain
     paths = [
-        (f"/providers/{provider.slug}", "weekly", "0.7") for provider in providers_for_display()
+        (f"/providers/{provider_page_slug(provider.slug)}", "weekly", "0.7") for provider in providers_for_display()
     ]
     paths.append(("/providers/featherless/models", "monthly", "0.6"))
     for provider in providers_for_display():
@@ -6431,7 +6433,7 @@ def sitemap_providers_xml(settings: Settings) -> str:
             provider_row
             and int(provider_row.get("sample_count") or 0) >= PROVIDER_PERFORMANCE_INDEX_MIN_SAMPLES
         ):
-            paths.append((f"/providers/{provider.slug}/performance", "daily", "0.7"))
+            paths.append((f"/providers/{provider_page_slug(provider.slug)}/performance", "daily", "0.7"))
     return _sitemap_urlset(domain, paths)
 
 
@@ -7531,7 +7533,7 @@ def _provider_view(provider: Provider) -> dict[str, object]:
             f"Verified (managed {verified_route_model} {route_kind} only)" if verified_route_model
             else _provider_privacy_tier(provider)
         ),
-        "detail_href": f"/providers/{provider.slug}",
+        "detail_href": f"/providers/{provider_page_slug(provider.slug)}",
     }
 
 
@@ -7737,7 +7739,7 @@ def _model_detail_view(
             {
                 "provider": ep_provider.name if ep_provider else endpoint.provider,
                 "provider_slug": endpoint.provider,
-                "provider_href": f"/providers/{endpoint.provider}",
+                "provider_href": f"/providers/{provider_page_slug(endpoint.provider)}",
                 "provider_logo_url": provider_logo_url(endpoint.provider),
                 "prompt_price": fetch_price_label() if model.id == FETCH_MODEL_ID else transcription.price_label if transcription else speech.non_token_price_label if speech and not speech.token_billed else _price(endpoint.prompt_price_microdollars_per_million_tokens, include_zero=model_kind(model) in ("image", "video")),
                 "cached_prompt_price": "Not applicable" if speech or transcription or model.id == FETCH_MODEL_ID else _cached_prompt_price_range((endpoint,)),
@@ -8418,6 +8420,8 @@ def _model_faq_items(
         media_unit = {"image": "per image", "video": "per second of video"}.get(
             str(route_evidence.get("media_kind") or "")
         )
+        if count := IMAGE_JOB_COUNTS.get(model.id):
+            media_unit = f"per set of {count} images"
         media_lowest = route_evidence["lowest_prompt_price"]
         price_answer = (
             f"The current Credits price is {fetch_price_label()}. No token charge applies."
