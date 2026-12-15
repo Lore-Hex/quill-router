@@ -852,12 +852,21 @@ func TestRetireOrdersAgainstInsertReadingRetireAt(t *testing.T) {
 
 type rpcStream struct {
 	grpc.ClientStream
-	note func(any)
+	note     func(any)
+	noteRecv func(any)
 }
 
 func (s *rpcStream) SendMsg(m any) error {
 	s.note(m)
 	return s.ClientStream.SendMsg(m)
+}
+
+func (s *rpcStream) RecvMsg(m any) error {
+	err := s.ClientStream.RecvMsg(m)
+	if err == nil && s.noteRecv != nil {
+		s.noteRecv(m)
+	}
+	return err
 }
 
 // TestScanUnretiredUsesIndexIsBoundedAndFollowsState verifies that

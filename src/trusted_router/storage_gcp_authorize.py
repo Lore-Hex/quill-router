@@ -82,6 +82,9 @@ from trusted_router.storage_gcp_io import (
     spanner_rpc_budget,
 )
 from trusted_router.storage_gcp_request_records import (
+    LEASE_ADMIT_FLOOR,
+    LEASE_ADMIT_MISSING,
+    LEASE_ADMIT_RETIRED,
     complete_gateway_authorization_retention,
     gateway_authorization_insert_statement,
     gateway_authorization_settled_statement,
@@ -154,6 +157,15 @@ class AuthorizeOutcome:
     # path nodes' floor (lease_headroom_floor): under it the answer is
     # insufficient_credits, as with lease_headroom_503 off.
     LEASE_HEADROOM = "lease_headroom"
+    # Refusals from the keyed tr_lease check in the admitting transaction
+    # (docs/design/fast-admission-terminals.md, section 4.1): returned only
+    # before any callback run has finished its statements (before the commit
+    # mark is set), so nothing was written and the caller gives the hold back
+    # and answers as a failed leased insert.
+    LEASE_MISSING = LEASE_ADMIT_MISSING
+    LEASE_RETIRED = LEASE_ADMIT_RETIRED
+    LEASE_ADMIT_FLOOR = LEASE_ADMIT_FLOOR
+    LEASE_REFUSAL_OUTCOMES = frozenset({LEASE_MISSING, LEASE_RETIRED, LEASE_ADMIT_FLOOR})
 
 
 class AuthorizeVerdict(str):
@@ -210,6 +222,22 @@ class _Reject(Exception):
     """Roll the authorize transaction back with a terminal outcome (not retried)."""
 
     def __init__(self, outcome: str) -> None:
+        self.outcome = outcome
+
+
+class _LeaseRefused(GoogleAPICallError):
+    """Roll the authorize transaction back when the keyed tr_lease check refuses.
+
+    Use the API-error lifecycle deliberately: storage_gcp_io rolls back with an
+    independent deadline floor and suppresses rollback errors, and the SDK then
+    discards the transaction without sending another rollback. A generic
+    exception would let a failed SDK rollback replace the refusal, turning a
+    refusal before the commit mark into an unexpected rollback error instead
+    of a refusal outcome, or masking the refusal after the commit mark.
+    """
+
+    def __init__(self, outcome: str) -> None:
+        super().__init__(outcome)
         self.outcome = outcome
 
 

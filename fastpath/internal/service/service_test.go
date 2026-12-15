@@ -905,16 +905,16 @@ func TestTheFrontDoorAnswersWithinTheControlPlanesBudget(t *testing.T) {
 func TestTheFrontDoorLineStatesTheTally(t *testing.T) {
 	got := frontDoorTallyLine(frontdoor.Tally{Published: 90, PublishedLate: 4, PublishMax: 612 * time.Millisecond,
 		Short: 2, Failed: frontdoor.Failures{PublishTimeout: 3, PublishError: 1, Gone: 5, Owner: 6, Append: 7,
-			Disposition: 8}})
+			Disposition: 8, AdmitEnvelope: 9}})
 	want := "fastpath front door: published=90 publish_max_ms=612 published_late=4 calls_short=2 " +
 		"failed_publish_timeout=3 failed_publish_error=1 failed_gone=5 failed_owner=6 failed_append=7 " +
-		"failed_disposition=8"
+		"failed_disposition=8 failed_admit_envelope=9"
 	if got != want {
 		t.Fatalf("the line:\n%s\nwant\n%s", got, want)
 	}
 	if got := frontDoorTallyLine(frontdoor.Tally{}); got != "fastpath front door: published=0 publish_max_ms=0 "+
 		"published_late=0 calls_short=0 failed_publish_timeout=0 failed_publish_error=0 failed_gone=0 "+
-		"failed_owner=0 failed_append=0 failed_disposition=0" {
+		"failed_owner=0 failed_append=0 failed_disposition=0 failed_admit_envelope=0" {
 		t.Fatalf("an empty period's line: %s", got)
 	}
 }

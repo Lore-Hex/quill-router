@@ -109,9 +109,20 @@ GO_AUTHORIZATION_COLUMNS = (
     "idempotency_fingerprint", "stage_d_boot_kid", "invocation_nonce", "pricing_snapshot", "heartbeat_seq",
     "gateway_request_id",
 )
+GO_AUTHORIZATION_COLUMNS_WITH_LEASE = (*GO_AUTHORIZATION_COLUMNS, "lease_id")
 AUTHORIZATION_COLUMNS = (
     "authorization_id", "workspace_id", "key_hash", "reservation_id", "model_id", "provider", "usage_type",
     "estimated_microdollars", "settled", "created_at", "terminal_at", "payload", *AUTHORIZATION_TYPED_COLUMNS,
+)
+AUTHORIZATION_COLUMNS_WITH_LEASE = (*AUTHORIZATION_COLUMNS, "lease_id")
+POPULATED_LEASE_ID = "AbCdEfGhIjKlMnOpQrSt0_"
+LEASE_ID_PARITY_CASES = (
+    "answer:tags:overlap",
+    "answer:gateway_request_id:read_back",
+    "answer:stream:ceiling:deepseek/deepseek-v4-flash:1000+131072",
+    "answer:app_categories_empty",
+    "answer:idempotency:header",
+    "answer:invocation_nonce",
 )
 GO_RESERVATION_COLUMNS = (
     "reservation_id", "workspace_id", "key_hash", "ws_shard", "credit_shard", "key_shard",
@@ -422,9 +433,11 @@ def _seed(case: dict[str, Any]) -> tuple[Any, Any]:
     return store, database
 
 
-def go_rows(case: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+def go_rows(case: dict[str, Any], *, lease_id: str | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
     """The two rows exactly as §5 has Go write them, from the golden: Go's
-    columns, every other column NULL (the reservation's settled false)."""
+    columns, every other column NULL (the reservation's settled false).
+    When lease_id is supplied, models the updated column set that includes
+    lease_id."""
     def stored(golden: dict[str, Any]) -> dict[str, Any]:
         # The golden's instants are Unix microseconds in fields ending _us.
         return {name.removesuffix("_us"): _from_us(value) if name.endswith("_us") else value
@@ -436,8 +449,11 @@ def go_rows(case: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     golden_reservation["created_at"] = _SpannerModule.COMMIT_TIMESTAMP
     assert set(golden_authorization) == set(AUTHORIZATION_COLUMNS), case["name"]
     assert set(golden_reservation) == set(GO_RESERVATION_COLUMNS), case["name"]
-    authorization = {column: None for column in AUTHORIZATION_COLUMNS}
+    columns = AUTHORIZATION_COLUMNS_WITH_LEASE if lease_id is not None else AUTHORIZATION_COLUMNS
+    authorization = {column: None for column in columns}
     authorization.update({column: golden_authorization[column] for column in GO_AUTHORIZATION_COLUMNS})
+    if lease_id is not None:
+        authorization["lease_id"] = lease_id
     reservation = {column: golden_reservation[column] for column in GO_RESERVATION_COLUMNS}
     reservation.update(RESERVATION_DEFAULTS)
     return authorization, reservation
@@ -462,21 +478,35 @@ def _load_go_rows(database: Any, authorization: dict[str, Any], reservation: dic
 Corrupt = Callable[[dict[str, Any], dict[str, Any]], None]
 
 
-def build_world(case: dict[str, Any], rows: str, *, corrupt: Corrupt | None = None) -> World:
+def build_world(
+    case: dict[str, Any], rows: str, *, corrupt: Corrupt | None = None, lease_id: str | None = None,
+) -> World:
     """A world whose two rows Go wrote (``go``) or Python's authorize wrote
     (``python``). Built under the caller's ``_pinned`` clock."""
     at = _from_us(case["at_us"])
     assert at is not None
     store, database = _seed(case)
     database.now = at
+    if lease_id is not None:
+        database.fastpath_leases[lease_id] = {
+            "workspace_id": case["facts"]["workspace"]["workspace_id"],
+            "state": "open",
+            "retire_at": None,
+            "admit_floor": None,
+        }
     door = _Door()
     world = World(case=case, store=store, database=database, door=door, client=_client(_settings(case)), at=at)
-    admitted = {"Status": "admitted", "Envelope": case["admitted"]["envelope"],
-                "EndOfLife": case["admitted"]["end_of_life"]}
+    admitted: dict[str, Any] = {
+        "Status": "admitted",
+        "Envelope": case["admitted"]["envelope"],
+        "EndOfLife": case["admitted"]["end_of_life"],
+    }
+    if lease_id is not None:
+        admitted["Lease"] = lease_id
     door.answers = _Answers(door, {"/v1/authorize": admitted, "/v1/settle": {"Status": "won", "Kind": "settle"},
                                    "/v1/refund": dict(REFUND_WON)})
     if rows == "go":
-        authorization, reservation = go_rows(case)
+        authorization, reservation = go_rows(case, lease_id=lease_id)
         if corrupt is not None:
             corrupt(authorization, reservation)
         _load_go_rows(database, authorization, reservation)
@@ -636,11 +666,17 @@ class Observer:
     here (test_go_rows_are_the_rows_python_writes holds them equal): only
     what Python changes in them."""
 
-    def __init__(self, world: World) -> None:
+    def __init__(self, world: World, *, expected_lease_id: str | None = None) -> None:
         self.world = world
+        self._expected_lease_id = expected_lease_id
         self.steps: list[tuple[str, dict[str, Any]]] = []
         self._doors = 0
         authorization = world.database.gateway_authorizations[world.authorization_id]
+        if expected_lease_id is not None:
+            assert authorization.get("lease_id") == expected_lease_id, (
+                f"{world.case['name']}: expected initial lease_id={expected_lease_id!r}, "
+                f"got {authorization.get('lease_id')!r}"
+            )
         self._initial_authorization = dict(authorization)
         self._initial_payload = json.loads(authorization["payload"])
         self._initial_reservation = dict(world.database.reservations[world.reservation_id])
@@ -650,12 +686,22 @@ class Observer:
         doors = world.door.seen[self._doors:]
         self._doors = len(world.door.seen)
         authorization = database.gateway_authorizations.get(world.authorization_id)
+        if self._expected_lease_id is not None:
+            assert (
+                authorization is not None
+                and authorization.get("lease_id") == self._expected_lease_id
+            ), (
+                f"{world.case['name']} after {name}: expected "
+                f"lease_id={self._expected_lease_id!r}, "
+                f"got {None if authorization is None else authorization.get('lease_id')!r}"
+            )
         reservation = database.reservations.get(world.reservation_id)
         workspace_id, key_hash = world.case["facts"]["key"]["workspace_id"], world.case["facts"]["key"]["hash"]
         self.steps.append((name, {
             **_response(response),
             "door": json.loads(json.dumps(doors)),
             "authorization": None if authorization is None else {
+                "lease_id": authorization.get("lease_id"),
                 "changed": _wall({column: value for column, value in authorization.items()
                                   if column != "payload" and value != self._initial_authorization.get(column)},
                                  _terminal_at),
@@ -744,27 +790,27 @@ SCENARIOS: dict[str, tuple[Step, ...]] = {
 
 
 def run_scenario(case: dict[str, Any], scenario: str, rows: str, *,
-                 corrupt: Corrupt | None = None) -> list[tuple[str, dict[str, Any]]]:
+                 corrupt: Corrupt | None = None, lease_id: str | None = None) -> list[tuple[str, dict[str, Any]]]:
     """Drive one world through one scenario; everything observed."""
     at = _from_us(case["at_us"])
     assert at is not None
     with _pinned(at, f"{case['name']}#{scenario}"):
-        world = build_world(case, rows, corrupt=corrupt)
+        world = build_world(case, rows, corrupt=corrupt, lease_id=lease_id)
         # uuid4 restarts here, so both worlds draw the same sequence.
         with _pinned(at, f"{case['name']}#{scenario}#after"), _front_door(world.door):
-            observer = Observer(world)
+            observer = Observer(world, expected_lease_id=lease_id)
             for name, act in SCENARIOS[scenario]:
                 observer.step(name, act(world))
     return observer.steps
 
 
 def compare(case: dict[str, Any], scenario: str, *, corrupt: Corrupt | None = None,
-            ignore: tuple[str, ...] = ()) -> dict[str, dict[str, Any]]:
+            ignore: tuple[str, ...] = (), lease_id: str | None = None) -> dict[str, dict[str, Any]]:
     """Python decides the same for the rows Go wrote as for its own; the
     observations, by step. ``ignore`` (positive controls only) leaves fields
     out, to show a later one catches a difference by itself."""
-    python = run_scenario(case, scenario, "python")
-    go = run_scenario(case, scenario, "go", corrupt=corrupt)
+    python = run_scenario(case, scenario, "python", lease_id=lease_id)
+    go = run_scenario(case, scenario, "go", corrupt=corrupt, lease_id=lease_id)
     for (name, go_step), (_name, python_step) in zip(go, python, strict=True):
         for field in python_step:
             if field not in ignore and go_step[field] != python_step[field]:
@@ -927,6 +973,47 @@ def test_python_settles_go_rows_as_its_own(case: dict[str, Any], scenario: str) 
     EXPECT[scenario](case, compare(case, scenario))
 
 
+@pytest.mark.parametrize("case_name", LEASE_ID_PARITY_CASES)
+def test_go_rows_with_lease_id_are_the_rows_python_writes(case_name: str) -> None:
+    """With a front door sending Lease, Python writes lease_id onto the
+    authorization row matching Go's updated column set, and both worlds read
+    back identically."""
+    case = _case(case_name)
+    at = _from_us(case["at_us"])
+    assert at is not None
+    authorization, reservation = go_rows(case, lease_id=POPULATED_LEASE_ID)
+    assert set(authorization) == set(AUTHORIZATION_COLUMNS_WITH_LEASE), case_name
+    assert authorization["lease_id"] == POPULATED_LEASE_ID
+    assert "lease_id" in GO_AUTHORIZATION_COLUMNS_WITH_LEASE
+    with _pinned(at, f"{case['name']}#rows_lease_id"):
+        world = build_world(case, "python", lease_id=POPULATED_LEASE_ID)
+        python_authorization = dict(world.database.gateway_authorizations[world.authorization_id])
+        python_reservation = dict(world.database.reservations[world.reservation_id])
+        python_view = dataclasses.asdict(world.store.get_gateway_authorization(world.authorization_id))
+        go_world = build_world(case, "go", lease_id=POPULATED_LEASE_ID)
+        go_view = dataclasses.asdict(go_world.store.get_gateway_authorization(go_world.authorization_id))
+    assert set(python_authorization) == set(AUTHORIZATION_COLUMNS_WITH_LEASE), case_name
+    assert python_authorization["lease_id"] == POPULATED_LEASE_ID
+    assert python_authorization == authorization, case_name
+    assert python_reservation == reservation, case_name
+    assert go_view == python_view, case_name
+
+
+@pytest.mark.parametrize("scenario", tuple(SCENARIOS))
+@pytest.mark.parametrize("case_name", LEASE_ID_PARITY_CASES)
+def test_python_settles_go_rows_with_lease_id_as_its_own(case_name: str, scenario: str) -> None:
+    """Cross-language settlement, refund, reap, replay, and drain parity with
+    populated lease ids on both Go-shaped and Python-written rows."""
+    case = _case(case_name)
+    steps = compare(case, scenario, lease_id=POPULATED_LEASE_ID)
+    assert steps
+    for step_name, observed in steps.items():
+        assert observed["authorization"]["lease_id"] == POPULATED_LEASE_ID, (
+            case_name, scenario, step_name,
+        )
+    EXPECT[scenario](case, steps)
+
+
 def test_the_cases_cover_what_the_edge_writes() -> None:
     """Every Stage D reason an answer carries, several candidates, each tag
     source, an owner end of life with an offset, and the read-back."""
@@ -966,7 +1053,10 @@ def _payload_with(**changes: Any) -> Corrupt:
 @pytest.mark.parametrize(
     ("corrupt", "scenario", "ignore", "diverges_at"),
     [
-        (_drop_credit_reservation_id, "settle", (), "replay_same_key_and_body.body"),
+        # Leased replay refuses an authorization whose payload reservation_id
+        # disagrees with the idempotency scope's reservation (503, fresh hold
+        # refunded) instead of answering 200 with credit_reservation_id=None.
+        (_drop_credit_reservation_id, "settle", (), "replay_same_key_and_body.status"),
         (_drop_credit_reservation_id, "refund", (), "refund."),
         (_drop_credit_reservation_id, "reap", (), "drain_after_expiry."),
         (_other_fingerprint, "settle", (), "replay_same_key_and_body.status"),

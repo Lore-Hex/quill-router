@@ -168,6 +168,7 @@ def _replay_lookup(
         _video_cross_region_replay_matches,
     )
     from trusted_router.storage import typed_billing_store
+    from trusted_router.storage_errors import LeasedOutcomeUnknown
     from trusted_router.storage_legacy_trust import BillingPausedError
 
     require_internal_gateway(request, settings)
@@ -207,6 +208,10 @@ def _replay_lookup(
         )
     except BillingPausedError as exc:
         raise api_error(403, "billing_paused", ErrorType.FORBIDDEN) from exc
+    except LeasedOutcomeUnknown as exc:
+        raise api_error(
+            503, "Authorization unavailable; retry", ErrorType.SERVICE_UNAVAILABLE, headers={"Retry-After": "1"},
+        ) from exc
     if authorization is None:
         return {"data": {"found": False}}
     if not _video_cross_region_replay_matches(

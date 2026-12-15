@@ -387,15 +387,27 @@ def _land_with_the_fake_runner(
     return landed
 
 
-def _record_typed_reads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """The authorization ids read_gateway_authorization is asked for, as
-    storage_gcp calls it (the own-row check's read)."""
-    reads: list[str] = []
+def _record_typed_reads(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, bool]]:
+    """The (authorization_id, require_reservation_match) calls made to
+    read_gateway_authorization, as storage_gcp calls it (the own-row check
+    and checked replay reads)."""
+    reads: list[tuple[str, bool]] = []
     original = storage_gcp.read_gateway_authorization
 
-    def recorded(snapshot: Any, param_types: Any, authorization_id: str) -> Any:
-        reads.append(authorization_id)
-        return original(snapshot, param_types, authorization_id)
+    def recorded(
+        snapshot: Any,
+        param_types: Any,
+        authorization_id: str,
+        *,
+        require_reservation_match: bool = False,
+    ) -> Any:
+        reads.append((authorization_id, require_reservation_match))
+        return original(
+            snapshot,
+            param_types,
+            authorization_id,
+            require_reservation_match=require_reservation_match,
+        )
 
     monkeypatch.setattr(storage_gcp, "read_gateway_authorization", recorded)
     return reads
@@ -420,6 +432,7 @@ def test_own_rows_landed_by_a_lost_commit_answer_are_accepted_and_keep_the_hold(
     sdk_db = _attach_sdk_runner(store, database, monkeypatch, multiplexed=multiplexed)
     door = _install_door(monkeypatch)
     calls = _record_authorize_calls(monkeypatch)
+    typed_reads = _record_typed_reads(monkeypatch)
     lost = _commit_then_lose_the_answer(database)
     snapshots_before_the_read: list[int] = []
 
@@ -450,6 +463,8 @@ def test_own_rows_landed_by_a_lost_commit_answer_are_accepted_and_keep_the_hold(
     assert scope_row["authorization_id"] == own_id
     assert list(database.gateway_authorizations) == [own_id]
     assert len(database.reservations) == 1
+    # The own-row check reads strictly by typed row.
+    assert typed_reads == [(own_id, True)]
     stored = store.get_gateway_authorization(own_id)
     assert stored is not None
     assert stored.credit_reservation_id == scope_row["reservation_id"]
@@ -526,7 +541,10 @@ def test_another_attempts_row_still_replays_and_gives_this_hold_back(
     assert _scope_row(database, key.hash, ENCLAVE_KEY)["authorization_id"] == other_id
     assert list(database.gateway_authorizations) == [other_id]
     assert call["authorization_id"] not in database.gateway_authorizations
-    assert typed_reads.count(call["authorization_id"]) == expected_own_reads
+    own_reads = [strict for auth_id, strict in typed_reads if auth_id == call["authorization_id"]]
+    assert own_reads == [True] * expected_own_reads
+    replay_reads = [strict for auth_id, strict in typed_reads if auth_id == other_id]
+    assert replay_reads == [True]
     # This attempt's hold, not the other's, goes back.
     assert [path for path, _sent in door.seen] == ["/v1/authorize", "/v1/refund"]
     assert door.seen[1][1]["Envelope"] == ADMIT["Envelope"]
@@ -692,12 +710,25 @@ def test_an_own_row_check_that_cannot_read_keeps_the_hold_and_answers_503(
 
     original_read = storage_gcp.read_gateway_authorization
     read_failed: list[Exception] = []
+    strict_reads: list[bool] = []
 
-    def read_after_the_lost_answer(snapshot: Any, param_types: Any, authorization_id: str) -> Any:
+    def read_after_the_lost_answer(
+        snapshot: Any,
+        param_types: Any,
+        authorization_id: str,
+        *,
+        require_reservation_match: bool = False,
+    ) -> Any:
         if answer_lost:
+            strict_reads.append(require_reservation_match)
             read_failed.append(read_failure("read failed"))
             raise read_failed[-1]
-        return original_read(snapshot, param_types, authorization_id)
+        return original_read(
+            snapshot,
+            param_types,
+            authorization_id,
+            require_reservation_match=require_reservation_match,
+        )
 
     monkeypatch.setattr(storage_gcp, "read_gateway_authorization", read_after_the_lost_answer)
     sdk_db.commit_actions.append(commit_then_lose_the_answer)
@@ -716,6 +747,7 @@ def test_an_own_row_check_that_cannot_read_keeps_the_hold_and_answers_503(
     assert isinstance(unknown, LeasedOutcomeUnknown)
     assert unknown.authorization_id == call["authorization_id"]
     (failure,) = read_failed
+    assert strict_reads == [True]
     assert unknown.__cause__ is failure
     assert list(database.gateway_authorizations) == [call["authorization_id"]]
     assert [path for path, _sent in door.seen] == ["/v1/authorize"]
@@ -891,7 +923,7 @@ def test_a_failure_before_any_commit_could_be_sent_gives_the_hold_back(
 
     assert sdk_db.calls == ["batch_dml"]
     (call,) = calls
-    assert call["authorization_id"] not in typed_reads
+    assert all(auth_id != call["authorization_id"] for auth_id, _strict in typed_reads)
     assert database.gateway_authorizations == {} and database.reservations == {}
     assert [path for path, _sent in door.seen] == ["/v1/authorize", "/v1/refund"]
     assert door.seen[1][1]["Envelope"] == ADMIT["Envelope"]

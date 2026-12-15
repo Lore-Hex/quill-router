@@ -546,7 +546,8 @@ func TestAFrontDoorCutOffFromTwoOwnersWithdraws(t *testing.T) {
 	if f.door.Withdrawn() || !slices.Equal(f.node.written(), []string{store.Withdrawn, store.Serving}) {
 		t.Fatalf("its one live owner reached again: withdrawn %v, %v", f.door.Withdrawn(), f.node.written())
 	}
-	f.owners.admitted[pick("r", 1)] = OwnerAdmitted{Status: Admitted, Envelope: "sealed"}
+	_, sealed := envelope(t)
+	f.owners.admitted[pick("r", 1)] = OwnerAdmitted{Status: Admitted, Envelope: sealed}
 	if got := f.door.Authorize(ctx, AuthorizeOf{Workspace: "ws-1", Request: "r", Estimate: 1, Boot: []byte("b")}); got.Status != Admitted {
 		t.Fatalf("an authorize after serving again: %+v", got)
 	}

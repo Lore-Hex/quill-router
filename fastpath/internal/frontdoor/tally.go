@@ -22,13 +22,14 @@ type Tally struct {
 	Failed                   Failures
 }
 
-// Failures are terminals answered Failed, by why: a settle's full record
-// not acknowledged within PublishMax or the budget (PublishTimeout), or
-// failed (PublishError); the gateway's request ended first (Gone); the
-// owner answered Failed (Owner); the drain log's append failed (Append); or
-// a refused append's disposition read failed (Disposition).
+// Failures are answers returned Failed, by why: a settle's full record not
+// acknowledged within PublishMax or the budget (PublishTimeout), or failed
+// (PublishError); the gateway's request ended first (Gone); the owner
+// answered Failed (Owner); the drain log's append failed (Append); a refused
+// append's disposition read failed (Disposition); or an owner's admitted
+// envelope failed OpenWith (AdmitEnvelope).
 type Failures struct {
-	PublishTimeout, PublishError, Gone, Owner, Append, Disposition int64
+	PublishTimeout, PublishError, Gone, Owner, Append, Disposition, AdmitEnvelope int64
 }
 
 // why is a Failures field's name.
@@ -41,6 +42,7 @@ const (
 	failedOwner
 	failedAppend
 	failedDisposition
+	failedAdmitEnvelope
 )
 
 // tally is the front door's period tally, under its own lock, apart from
@@ -84,6 +86,8 @@ func (t *tally) failed(w why) {
 		f.Append++
 	case failedDisposition:
 		f.Disposition++
+	case failedAdmitEnvelope:
+		f.AdmitEnvelope++
 	}
 }
 

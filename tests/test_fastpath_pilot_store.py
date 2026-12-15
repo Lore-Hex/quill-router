@@ -386,12 +386,14 @@ def test_a_leased_insert_whose_read_back_fails_too_keeps_the_hold() -> None:
         txn(_FakeTransaction(database))
         raise DeadlineExceeded("the answer was lost")
 
-    read_backs: list[str] = []
+    read_backs: list[tuple[str, bool]] = []
 
-    def budget_spent(snapshot: Any, param_types: Any, authorization_id: str) -> Any:
-        # The read-back is one strong read of the typed row (a leased row is
-        # never in the legacy store).
-        read_backs.append(authorization_id)
+    def budget_spent(
+        snapshot: Any, param_types: Any, authorization_id: str, *, require_reservation_match: bool = False,
+    ) -> Any:
+        # The read-back is one strong, strict read of the typed row (a leased
+        # row is never in the legacy store).
+        read_backs.append((authorization_id, require_reservation_match))
         raise DeadlineExceeded("the budget is spent")
 
     with pytest.MonkeyPatch.context() as patch:
@@ -400,8 +402,8 @@ def test_a_leased_insert_whose_read_back_fails_too_keeps_the_hold() -> None:
         with pytest.raises(LeasedOutcomeUnknown) as caught:
             _authorize(store, workspace, key, envelope="sealed-3", authorization_id="auth-unknown")
     assert caught.value.authorization_id == "auth-unknown"
-    # The failing read-back is what answered: it ran, once, for our id.
-    assert read_backs == ["auth-unknown"]
+    # The failing read-back is what answered: it ran, once, for our id, strictly.
+    assert read_backs == [("auth-unknown", True)]
     assert isinstance(caught.value.__cause__, DeadlineExceeded)
     assert str(caught.value.__cause__.message) == "the budget is spent"
 

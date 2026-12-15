@@ -189,6 +189,9 @@ def builder_cases() -> list[SQLCase]:
     )
     outbox = SpannerOperationalAnalyticsOutbox(None, pt)
     insert_auth = gateway_authorization_insert_statement(pt, authorization, created_at=NOW)
+    insert_auth_leased = gateway_authorization_insert_statement(
+        pt, authorization, created_at=NOW, lease_id="acceptance-lease-01234",
+    )
     insert_reservation = counters.reservation_insert_statement(
         pt, reservation_id="acceptance-reservation", workspace_id="acceptance-ws",
         key_hash="acceptance-key", ws_shard=0, credit_shard=0, key_shard=0,
@@ -201,11 +204,13 @@ def builder_cases() -> list[SQLCase]:
     gen = generation_insert_statement(pt, generation, terminal_at=NOW)
     activity = outbox.activity_insert_statement(generation)
     for name, statement in (("authorization", insert_auth),
+                            ("authorization-leased", insert_auth_leased),
                             ("reservation", insert_reservation), ("entity", entity),
                             ("reserve-key", reserve_key), ("generation", gen), ("activity", activity)):
         cases.append(SQLCase(name, [statement]))
     # The common speculative authorize shapes, including fallback ownership.
     cases.append(SQLCase("authorize-batch", [reserve_key, insert_reservation, insert_auth], batch=True))
+    cases.append(SQLCase("authorize-leased-batch", [insert_reservation, insert_auth_leased], batch=True))
     cases.append(SQLCase("authorize-legacy-batch", [reserve_key, insert_reservation, entity], batch=True))
     cases.append(SQLCase("authorize-sequential-batch", [insert_reservation, insert_auth], batch=True))
     cases.append(SQLCase("authorize-sequential-legacy-batch", [insert_reservation, entity], batch=True))
