@@ -3058,12 +3058,16 @@ def _execute_settle_outbox_sql(
             and rec.get("queue_shard") is not None
             and rec.get("auto_refill_next_attempt_at") is not None
         ]
+        # SQL MIN: chronological, NULLs ignored, NULL when no value.
         oldest = min(
-            (rec.get("auto_refill_enqueued_at") for rec in pending),
+            (rec["auto_refill_enqueued_at"] for rec in pending
+             if rec.get("auto_refill_enqueued_at") is not None),
+            key=_utc_datetime,
             default=None,
         )
         earliest_due = min(
-            (rec.get("auto_refill_next_attempt_at") for rec in pending),
+            (rec["auto_refill_next_attempt_at"] for rec in pending),
+            key=_utc_datetime,
             default=None,
         )
         return [[oldest, earliest_due, len(pending)]]
@@ -3086,9 +3090,9 @@ def _execute_settle_outbox_sql(
             if rec.get("auto_refill_status") == "pending"
             and rec.get("queue_shard") is not None
             and rec.get("auto_refill_next_attempt_at") is not None
-            and rec["auto_refill_next_attempt_at"] <= p["now"]
+            and _utc_datetime(rec["auto_refill_next_attempt_at"]) <= _utc_datetime(p["now"])
         ]
-        rows.sort(key=lambda rec: rec.get("auto_refill_next_attempt_at") or "")
+        rows.sort(key=lambda rec: _utc_datetime(rec["auto_refill_next_attempt_at"]))
         return [
             [rec.get(column) for column in AUTO_REFILL_COLUMNS]
             for rec in rows[: int(p.get("limit", 100))]
