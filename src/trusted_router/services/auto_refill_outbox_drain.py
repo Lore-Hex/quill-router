@@ -35,7 +35,8 @@ STALE_AFTER_SECONDS = 5 * 60
 # warning, not proof of a fault: an accepted charge may wait up to 30 minutes
 # for its webhook from dispatch, and a leased settle may stay undecided for
 # longer. Retryable outcomes also end in the dead-letter alert after the
-# outbox's attempt limit, and reconcile_required alerts at once.
+# outbox's attempt limit, and reconcile_required alerts at once (in
+# auto_refill.maybe_charge_after_settle, for every caller).
 HELD_AFTER_SECONDS = 30 * 60
 RETRY_AFTER_SECONDS = 5 * 60
 # A settle whose charge is not booked yet is read again after this, with no
@@ -183,8 +184,6 @@ def drain_auto_refill_outbox(settings: Settings, *, limit: int = 100) -> dict[st
             continue
 
         outcomes[outcome.reason] += 1
-        if outcome.reason == "reconcile_required":
-            _alert_reconcile(row.authorization_id, row.workspace_id)
         status = outbox.resolve_auto_refill(
             row.authorization_id,
             lease_owner=str(row.lease_owner),
@@ -214,22 +213,6 @@ def _age_seconds(value: str | None) -> float | None:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=dt.UTC)
     return max(0.0, (dt.datetime.now(dt.UTC) - parsed).total_seconds())
-
-
-def _alert_reconcile(authorization_id: str, workspace_id: str) -> None:
-    # A stop condition for an operator (docs/runbooks/auto-refill-reconciliation.md):
-    # the drain keeps the check and retries it, but no retry can resolve it.
-    # Fingerprinted per workspace: each workspace is reconciled on its own, and
-    # Sentry's per-fingerprint event cap (sentry_config.SentryFloodgateConfig)
-    # must not let one workspace's repeats, one per retry, hide another's
-    # first alert.
-    ops_alert(
-        "ALERT auto-refill outbox reconcile required "
-        f"authorization_id={authorization_id} workspace_id={workspace_id}; "
-        "see docs/runbooks/auto-refill-reconciliation.md",
-        fingerprint=["auto-refill-outbox", "reconcile", workspace_id],
-        tags={"authorization_id": authorization_id, "workspace_id": workspace_id},
-    )
 
 
 def _alert_dead(authorization_id: str, workspace_id: str) -> None:

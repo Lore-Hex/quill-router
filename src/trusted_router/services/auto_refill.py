@@ -27,6 +27,7 @@ from trusted_router.refill_claim import recent_block, refill_now
 from trusted_router.services.paused_topup import abuse_paused
 from trusted_router.services.stripe_fees import stripe_processing_fee
 from trusted_router.storage import STORE
+from trusted_router.synthetic.alerts import ops_alert
 from trusted_router.typed_balance import refill_balance
 
 log = logging.getLogger(__name__)
@@ -53,6 +54,27 @@ class AutoRefillOutcome:
 def settlement_auto_refill_idempotency_key(authorization_id: str) -> str:
     """Return the Stripe identity shared by every path for one settlement."""
     return f"auto-refill-settlement:{authorization_id}"
+
+
+def alert_reconcile_required(workspace_id: str, *, idempotency_key: str | None) -> None:
+    """Raise the operator alert for a refill claim that needs reconciliation.
+
+    A stop condition (docs/runbooks/auto-refill-reconciliation.md): every
+    caller of maybe_charge_after_settle retries, but no retry resolves it, so
+    the alert is raised here, where the claim says so, for every caller (the
+    refill outbox drain, the per-settle check and the follow-up checks).
+    Fingerprinted per workspace: each workspace is reconciled on its own, and
+    Sentry's per-fingerprint event cap (sentry_config.SentryFloodgateConfig)
+    must not let one workspace's repeats, one per retry, hide another's first
+    alert.
+    """
+    ops_alert(
+        "ALERT auto-refill reconcile required "
+        f"workspace_id={workspace_id} idempotency_key={idempotency_key or 'none'}; "
+        "see docs/runbooks/auto-refill-reconciliation.md",
+        fingerprint=["auto-refill", "reconcile", workspace_id],
+        tags={"workspace_id": workspace_id},
+    )
 
 
 def maybe_charge_after_settle(
@@ -166,6 +188,8 @@ def maybe_charge_after_settle(
     payload_hash = hashlib.sha256(json.dumps(params, sort_keys=True).encode()).hexdigest()
     reason, key = STORE.claim_auto_refill(account, candidate=candidate, payload_hash=payload_hash)
     if key is None:
+        if reason == "reconcile_required":
+            alert_reconcile_required(workspace_id, idempotency_key=idempotency_key)
         return AutoRefillOutcome(
             False, reason, retryable=reason in {"pending", "account_changed", "rate_limited", "reconcile_required"},
         )

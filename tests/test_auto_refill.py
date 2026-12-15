@@ -580,3 +580,50 @@ def test_console_credits_refuses_to_enable_without_payment_method() -> None:
     account = STORE.get_credit_account(workspace.id)
     assert account is not None
     assert account.auto_refill_enabled is False
+
+
+def _check_again_after(
+    monkeypatch: pytest.MonkeyPatch, configured_workspace: str, stripe_settings: Settings, *, minutes: int,
+) -> tuple[AutoRefillOutcome, list[tuple[str, list[str]]]]:
+    """Charge once (Stripe accepts, no webhook yet), then check again
+    `minutes` later; return the second outcome and the alerts raised."""
+    from datetime import UTC, datetime, timedelta
+
+    import trusted_router.services.auto_refill as auto_refill_mod
+    import trusted_router.storage as storage_mod
+
+    STORE.settle(STORE.reserve(configured_workspace, "k", 9_000_000).id, 9_000_000)
+    alerts: list[tuple[str, list[str]]] = []
+    monkeypatch.setattr(
+        auto_refill_mod, "ops_alert", lambda message, **kwargs: alerts.append((message, kwargs["fingerprint"])),
+    )
+    with patch("stripe.PaymentIntent.create", return_value=MagicMock(id="pi_accepted")):
+        first = maybe_charge_after_settle(configured_workspace, settings=stripe_settings)
+    assert first.fired is True
+    later = datetime.now(UTC) + timedelta(minutes=minutes)
+    monkeypatch.setattr(storage_mod, "refill_now", lambda: later)
+    monkeypatch.setattr(auto_refill_mod, "refill_now", lambda: later)
+    with patch("stripe.PaymentIntent.create") as create:
+        second = maybe_charge_after_settle(configured_workspace, settings=stripe_settings)
+    create.assert_not_called()
+    return second, alerts
+
+
+def test_an_accepted_charge_with_no_webhook_after_half_an_hour_alerts_for_reconciliation(
+    monkeypatch: pytest.MonkeyPatch, configured_workspace: str, stripe_settings: Settings,
+) -> None:
+    second, alerts = _check_again_after(monkeypatch, configured_workspace, stripe_settings, minutes=31)
+
+    assert second.reason == "reconcile_required" and second.retryable
+    assert [(m.split(" workspace_id=")[0], f) for m, f in alerts] == [
+        ("ALERT auto-refill reconcile required", ["auto-refill", "reconcile", configured_workspace]),
+    ]
+
+
+def test_an_accepted_charge_waiting_for_its_webhook_does_not_alert(
+    monkeypatch: pytest.MonkeyPatch, configured_workspace: str, stripe_settings: Settings,
+) -> None:
+    second, alerts = _check_again_after(monkeypatch, configured_workspace, stripe_settings, minutes=10)
+
+    assert second.reason == "pending"
+    assert alerts == []
