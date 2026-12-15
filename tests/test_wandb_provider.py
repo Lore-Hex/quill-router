@@ -286,7 +286,7 @@ def test_wandb_flash_hold_survives_refresh_until_operator_lifts_it(
     assert "unresolved_since" not in by_id[model_id]
 
 
-def test_reviewed_unpriced_glm_is_discovered_but_never_canaries_or_routes(
+def test_reviewed_unpriced_models_are_discovered_but_never_canary_or_route(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     from scripts.pricing.providers import _direct_openai
@@ -296,7 +296,12 @@ def test_reviewed_unpriced_glm_is_discovered_but_never_canaries_or_routes(
     monkeypatch.setenv("WANDB_API_KEY", "test-key")
     checked: list[str] = []
     monkeypatch.setattr(_direct_openai, "probe_openai_chat", lambda **kw: checked.append(kw["model"]) or True)
-    rows = [{"id": native} for _label, native, *_rest in _MODELS] + [{"id": "zai-org/GLM-5.3"}]
+    unpriced = {
+        "z-ai/glm-5.3": "zai-org/GLM-5.3",
+        "deepseek/deepseek-v4.1-flash-1214": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    }
+    rows = [{"id": native} for _label, native, *_rest in _MODELS]
+    rows.extend({"id": native} for native in unpriced.values())
     provider = DirectOpenAIProvider(replace(
         wandb.CATALOG.spec,
         catalog_loader=lambda _key: rows,
@@ -305,13 +310,14 @@ def test_reviewed_unpriced_glm_is_discovered_but_never_canaries_or_routes(
     result = provider.fetch()
     provider.write_provider_manifest(result)
     models = {row["id"]: row for row in json.loads(provider.manifest_path.read_text())["models"]}
-    assert models["z-ai/glm-5.3"]["routable"] is False
-    assert models["z-ai/glm-5.3"]["routable_reason"] == "price-unavailable"
-    assert "z-ai/glm-5.3" not in result.prices
-    assert "zai-org/GLM-5.3" not in checked
+    for canonical, native in unpriced.items():
+        assert models[canonical]["routable"] is False
+        assert models[canonical]["routable_reason"] == "price-unavailable"
+        assert canonical not in result.prices
+        assert native not in checked
     monkeypatch.setattr(check_price_coverage, "MANIFEST_DIR", tmp_path)
     routable, unresolved, classified, new_unresolved = check_price_coverage._manifest_provider_model_state("wandb")
-    for model_id in ("z-ai/glm-5.3", "zai-org/GLM-5.3"):
+    for model_id in (*unpriced.keys(), *unpriced.values()):
         assert model_id in classified
         assert model_id not in routable | unresolved | new_unresolved
 
