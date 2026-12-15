@@ -36,6 +36,7 @@ from trusted_router.gateway_confidential_routes import (
 from trusted_router.managed_retention import managed_retention_policy
 from trusted_router.provider_contracts import (
     MAPLE_ERGO_MODEL_ID,
+    MAPLE_FLASH_1214_MODEL_ID,
     MAPLE_INKLING_MODEL_ID,
     MAPLE_MODEL_ID,
     maple_gateway_regions,
@@ -91,16 +92,19 @@ def _model_provider_privacy_override(
     if provider_slug == "maple":
         if model_id != MAPLE_MODEL_ID and not maple_gateway_regions(model_id):
             return _unqualified_maple_privacy()
-        if model_id == MAPLE_INKLING_MODEL_ID:
+        if model_id in {MAPLE_INKLING_MODEL_ID, MAPLE_FLASH_1214_MODEL_ID}:
+            flash = model_id == MAPLE_FLASH_1214_MODEL_ID
+            workers = "i03 and i04 workers" if flash else "i02 worker"
+            review = 1210 if flash else 1003
             return ModelProviderPrivacyOverride(
                 privacy_tier=PRIVACY_TIER_CONFIDENTIAL,
                 stores_content=False, provider_zero_data_retention=True,
                 provider_confidential_compute=True, provider_e2ee=True,
                 provider_policy="The measured gateway uses Maple Transport V2 and verifies the signed "
                 "front release. The reviewed front routes this checkpoint only to its dedicated "
-                "attested i02 worker. Managed requests have zero prompt and output retention; "
+                f"attested {workers}. Managed requests have zero prompt and output retention; "
                 "there is no plaintext or shared-provider fallback.",
-                provider_policy_url="https://github.com/Lore-Hex/quill-cloud-proxy/pull/1003",
+                provider_policy_url=f"https://github.com/Lore-Hex/quill-cloud-proxy/pull/{review}",
             )
         if model_id == MAPLE_ERGO_MODEL_ID:
             return ModelProviderPrivacyOverride(

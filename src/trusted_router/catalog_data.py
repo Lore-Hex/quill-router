@@ -2599,10 +2599,11 @@ PROVIDERS: dict[str, Provider] = {
         provider_confidential_compute=True,
         provider_e2ee=True,
         provider_policy=(
-            "On qualified gateways, the managed uncensored DeepSeek, Amazon Ergo and Inkling 2 Small Uncensored "
+            "On qualified gateways, the managed DeepSeek V4.1 Flash 1214, DeepSeek V4.1 Flash 1017 Uncensored "
+            "and Inkling 2 Small Uncensored "
             "routes use Maple Transport V2 from inside TrustedRouter's measured enclave. "
             "Each request verifies the Maple front against that model's measurement "
-            "policy. Ergo requires the reviewed front that pins its dedicated GPU worker. "
+            "policy. The reviewed front routes Flash 1214 only to its dedicated workers. "
             "Unexpected measurements fail closed; "
             "there is no plaintext fallback. API prompt/response zero retention "
             "was confirmed for TrustedRouter's account on October 28, 2026. "

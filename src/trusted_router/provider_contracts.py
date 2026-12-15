@@ -3,6 +3,8 @@
 DEEPSEEK_FLASH_1214 = "deepseek/deepseek-v4.1-flash-1214"
 MAPLE_MODEL_ID = "dealignai/deepseek-v4.1-flash-1017-uncensored"
 MAPLE_NATIVE_ID = "deepseek-v4-1-flash-1017-uncensored"
+MAPLE_FLASH_1214_MODEL_ID = "deepseek/deepseek-v4.1-flash-1214"
+MAPLE_FLASH_1214_NATIVE_ID = "deepseek-v4-1-flash-1214"
 MAPLE_ERGO_MODEL_ID = "amazon/ergo"
 MAPLE_ERGO_NATIVE_ID = "ergo"
 MAPLE_INKLING_MODEL_ID = "benthecarman/inkling-2-small-uncensored"
@@ -10,6 +12,7 @@ MAPLE_INKLING_NATIVE_ID = "inkling-2-small-uncensored"
 MAPLE_NATIVE_IDS = {
     MAPLE_MODEL_ID: MAPLE_NATIVE_ID, MAPLE_ERGO_MODEL_ID: MAPLE_ERGO_NATIVE_ID,
     MAPLE_INKLING_MODEL_ID: MAPLE_INKLING_NATIVE_ID,
+    MAPLE_FLASH_1214_MODEL_ID: MAPLE_FLASH_1214_NATIVE_ID,
 }
 BASETEN_SYSTEMONE_PREFIX = "decision-models/"
 BASETEN_SYSTEMONE_HOLD_REASON = "systemone-adapter-not-implemented"
@@ -35,6 +38,10 @@ MAPLE_ERGO_GATEWAY_REGIONS: frozenset[str] = frozenset({
 MAPLE_INKLING_GATEWAY_REGIONS: frozenset[str] = frozenset({
     "us-central1", "us-east4", "europe-west4", "us-west1",
 })
+# QCP #1210, dedicated i03/i04 workers. Do not inherit i01's wider fleet.
+MAPLE_FLASH_1214_GATEWAY_REGIONS: frozenset[str] = frozenset({
+    "us-central1", "us-east4", "europe-west4", "us-west1",
+})
 
 
 def maple_gateway_regions(model_id: str) -> frozenset[str]:
@@ -44,6 +51,8 @@ def maple_gateway_regions(model_id: str) -> frozenset[str]:
         return MAPLE_ERGO_GATEWAY_REGIONS
     if model_id == MAPLE_INKLING_MODEL_ID:
         return MAPLE_INKLING_GATEWAY_REGIONS
+    if model_id == MAPLE_FLASH_1214_MODEL_ID:
+        return MAPLE_FLASH_1214_GATEWAY_REGIONS
     return frozenset()
 
 

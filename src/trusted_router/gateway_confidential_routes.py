@@ -18,6 +18,8 @@ from trusted_router.catalog_data import (
 from trusted_router.provider_contracts import (
     CONFIDENTIAL_AI_MODEL,
     CONFIDENTIAL_AI_NATIVE,
+    MAPLE_FLASH_1214_MODEL_ID,
+    MAPLE_FLASH_1214_NATIVE_ID,
     PHALA_QWEN_EMBED,
     PHALA_QWEN_NATIVE,
 )
@@ -63,6 +65,7 @@ _GATEWAY_ROUTES: dict[tuple[str, str, str], bool] = {
     ("maple", "amazon/ergo", "ergo"): False,
     ("maple", "benthecarman/inkling-2-small-uncensored", "inkling-2-small-uncensored"): False,
     ("maple", "dealignai/deepseek-v4.1-flash-1017-uncensored", "deepseek-v4-1-flash-1017-uncensored"): False,
+    ("maple", MAPLE_FLASH_1214_MODEL_ID, MAPLE_FLASH_1214_NATIVE_ID): False,  # QCP #1210
     ("privatemode", "deepseek/deepseek-ocr-2", "deepseek-ocr-2"): False,
     ("privatemode", "mistralai/voxtral-mini-3b-2507", "voxtral-mini-3b"): False,
     ("privatemode", "openai/gpt-oss-120b", "gpt-oss-120b"): False,
