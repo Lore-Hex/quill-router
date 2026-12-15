@@ -190,10 +190,10 @@
   },
   "crusoe": {
     "card_version": 2,
-    "model_count": 10,
+    "model_count": 11,
     "name": "Crusoe",
     "privacy": "Policy documented",
-    "route_count": 20,
+    "route_count": 22,
     "route_mode": "Prepaid + BYOK",
     "slug": "crusoe"
   },
@@ -244,10 +244,10 @@
   },
   "deepinfra": {
     "card_version": 2,
-    "model_count": 117,
+    "model_count": 118,
     "name": "DeepInfra",
     "privacy": "Policy documented",
-    "route_count": 218,
+    "route_count": 220,
     "route_mode": "Prepaid + BYOK",
     "slug": "deepinfra"
   },
@@ -694,10 +694,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 10,
+    "model_count": 9,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 10,
+    "route_count": 9,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -793,10 +793,10 @@
   },
   "primalabs": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 6,
     "name": "PrimaLabs",
     "privacy": "Policy documented",
-    "route_count": 5,
+    "route_count": 6,
     "route_mode": "Prepaid",
     "slug": "primalabs"
   },
@@ -982,10 +982,10 @@
   },
   "together": {
     "card_version": 2,
-    "model_count": 8,
+    "model_count": 10,
     "name": "Together",
     "privacy": "Zero retention",
-    "route_count": 15,
+    "route_count": 19,
     "route_mode": "Prepaid + BYOK",
     "slug": "together"
   },
