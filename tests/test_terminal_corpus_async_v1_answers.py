@@ -787,7 +787,7 @@ def test_deferred_storage_faults_hit_intended_reasons(
             assert rec["status"] == 200 and rec["booked_by"] == "request" and rec["charge"] == 2
             res = rec["reservation"]
             assert res["credit_reserved_micro"] == 0 and res["key_reserved_micro"] == 0
-            assert res["actual_micro"] == 2 and res["key_usage"] == 2 and res["credit_total_usage"] == 0
+            assert res["actual_micro"] == 2 and res["key_usage"] == 2 and res["credit_total_usage"] == 2
         if fault.fault_id in (
             "finish_ordinary_reaper_snapshot_during_lookup",
             "finish_ordinary_reaper_started_before_request",

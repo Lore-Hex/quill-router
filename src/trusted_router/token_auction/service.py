@@ -523,6 +523,14 @@ def _gcp_iam_token_provider(
     return _get_token
 
 
+def _offerable_triples() -> frozenset[tuple[str, str, str]]:
+    """What Pool may sell now, as (grade, provider, model): the grades follow the
+    index each day, so a live offer can fall outside its grade (AuctionBook)."""
+    from trusted_router.token_auction.offerable import offerable_pairs
+
+    return frozenset((pair.grade, pair.provider, pair.model) for pair in offerable_pairs())
+
+
 def _write_ca_pem_tempfile(ca_pem: str) -> str:
     """Write validated CA PEM certificates to a private (0600) temporary file."""
     normalized = validate_auction_ca_pem(ca_pem)
@@ -1479,7 +1487,8 @@ def build_auction_service(
             token_provider=shared_token_provider,
             ca_cert_path=ca_cert_path,
         )
-        book = AuctionBook(book_pool)
+        # Looked up on each call, so tests can swap _offerable_triples.
+        book = AuctionBook(book_pool, offerable_now=lambda: _offerable_triples())
         worker: AuctionDrainWorker = (
             _UnavailableDrainWorker(store.error_type)
             if isinstance(store, _UnavailableCreditStore)

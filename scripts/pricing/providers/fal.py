@@ -81,7 +81,8 @@ def _price_for_1024_square(
 ) -> int:
     # Schnell uses literal megapixels. Other endpoints meter the same
     # 1024px square differently, as confirmed by X-Fal-Billable-Units.
-    microdollars = _unit_price(payload, endpoint, "megapixels") * units * 1_000_000
+    unit = "units" if endpoint in {"ideogram/v4", "ideogram/v4/fast", "ideogram/v4/instant"} else "megapixels"
+    microdollars = _unit_price(payload, endpoint, unit) * units * 1_000_000
     return int(microdollars.to_integral_value(ROUND_CEILING))
 
 

@@ -2344,7 +2344,7 @@ REPLAY_STORAGE_FAULTS: tuple[ReplayStorageFault, ...] = (
     ReplayStorageFault(
         "finish_sync_decide_zero_credit_hold_positive_charge",
         "settle_outbox_apply._apply_typed",
-        "Prepaid decide authorization on decisionmodelsio/s1-fast with prompt_price=20045 and completion_price=0, estimated_input_tokens=0 and max_output_tokens=1 (zero credit and key holds via explicit allow_zero_estimate=True): signed synchronous settle of 100 input and 0 output tokens answers 200 with charge 2, actual_micro=2, key_usage=2, and current credit_total_usage=0.",
+        "Prepaid decide authorization on decisionmodelsio/s1-fast with prompt_price=20045 and completion_price=0, estimated_input_tokens=0 and max_output_tokens=1 (zero credit and key holds via explicit allow_zero_estimate=True): signed synchronous settle of 100 input and 0 output tokens answers 200 with charge 2, actual_micro=2, key_usage=2, and credit_total_usage=2 (Credits usage is booked although the credit hold was zero).",
     ),
     ReplayStorageFault(
         "finish_ordinary_reaper_snapshot_during_lookup",

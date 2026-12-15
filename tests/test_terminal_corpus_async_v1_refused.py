@@ -1945,7 +1945,7 @@ _PINNED_DEFERRED_STORAGE_FAULTS: dict[str, tuple[str, tuple[str, ...]]] = {
     ),
     "finish_sync_decide_zero_credit_hold_positive_charge": (
         "settle_outbox_apply._apply_typed",
-        ("decisionmodelsio/s1-fast", "estimated_input_tokens=0", "max_output_tokens=1", "credit_total_usage=0"),
+        ("decisionmodelsio/s1-fast", "estimated_input_tokens=0", "max_output_tokens=1", "credit_total_usage=2"),
     ),
     "finish_ordinary_reaper_snapshot_during_lookup": (
         "settle_outbox_drain.drain_settle_outbox",

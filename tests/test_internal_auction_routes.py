@@ -103,6 +103,9 @@ from trusted_router.token_auction.views import ViewUnavailable
 from trusted_router.typed_balance import live_credit_summary
 from trusted_router.types import ErrorType, UsageType
 
+# Pool's money path with made-up sellers: see pool_sells_any_model in tests/conftest.py.
+pytestmark = pytest.mark.usefixtures("pool_sells_any_model")
+
 _INTERNAL_TOKEN = "test-auction-internal-secret"  # noqa: S105
 
 _ALL_ROUTES: tuple[tuple[str, dict[str, Any]], ...] = (

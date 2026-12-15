@@ -439,11 +439,12 @@ def shadow_deadline_clock(monkeypatch):
 # callback, and the setup call answered 503. The hosted-decide edge-row test
 # posts directly to the async-v1 route, bypassing call()'s clock pin. Under
 # eight-worker load it answered 503 (enqueue_unconfirmed). A 0.7 s delay
-# before enqueue reproduces the failure without this pin.
+# before enqueue reproduces the failure without this pin. The zero-hold decide
+# test posts to the same route, and the same 0.7 s delay answers it 503.
 _SETTLE_HANDLER_BUDGET_FILES = frozenset({
     'test_async_settle_handler.py', 'test_async_settle_proof.py', 'test_async_settle_proof_faults.py',
     'test_async_settle_tier_caps.py', 'test_settle_drain_recovery.py', 'test_missing_key_usage.py',
-    'test_fastpath_edge_rows_settle.py',
+    'test_fastpath_edge_rows_settle.py', 'test_async_settle_decide.py',
     'test_terminal_corpus_async_v1_answers.py', 'test_terminal_corpus_async_v1_cases.py',
     'test_terminal_corpus_async_v1_fixtures.py', 'test_terminal_corpus_async_v1_inverse.py',
     'test_terminal_corpus_async_v1_refused.py',
@@ -656,3 +657,57 @@ def previous_theme(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     brand_theme.cache_clear()
     yield
     brand_theme.cache_clear()
+
+
+# The grade lists as they stood when the Pool portal tests were written. Pool's
+# real lists follow the index every day (data/grade_members.json); tests of the
+# portal's behaviour, not of the grades, pin these so a refresh cannot move them.
+FROZEN_POOL_GRADES: dict[str, tuple[str, ...]] = {
+    "trustedrouter/frontier": (
+        "anthropic/claude-opus-5.5",
+        "openai/gpt-6-astra",
+        "anthropic/claude-fable-5.1",
+    ),
+    "trustedrouter/advanced": (
+        "moonshotai/kimi-k3",
+        "anthropic/claude-opus-5",
+        "openai/gpt-6-sol",
+        "anthropic/claude-fable-5",
+    ),
+    "trustedrouter/professional": (
+        "deepseek/deepseek-v4.1-flash-1017",
+        "z-ai/glm-5.3-flash",
+        "z-ai/glm-5.2",
+        "google/gemini-3.8-flash",
+    ),
+    "trustedrouter/efficient": (
+        "google/gemini-2.5-flash-lite",
+        "anthropic/claude-haiku-5.5",
+        "openai/gpt-6-luna",
+        "deepseek/deepseek-v4-flash-0731",
+    ),
+}
+
+
+@pytest.fixture
+def frozen_pool_grades(monkeypatch: pytest.MonkeyPatch) -> None:
+    from trusted_router.token_auction import offerable
+
+    monkeypatch.setattr(offerable, "GRADE_MEMBERS", FROZEN_POOL_GRADES)
+
+
+class _EveryTriple(frozenset):
+    """Contains every (grade, provider, model): Pool may sell anything."""
+
+    def __contains__(self, item: object) -> bool:
+        return True
+
+
+@pytest.fixture
+def pool_sells_any_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """For tests of Pool's money path that use made-up providers and models: the
+    service's book then matches every live offer, as it did before the grade lists
+    followed the index (AuctionBook offerable_now)."""
+    from trusted_router.token_auction import service
+
+    monkeypatch.setattr(service, "_offerable_triples", lambda: _EveryTriple())
