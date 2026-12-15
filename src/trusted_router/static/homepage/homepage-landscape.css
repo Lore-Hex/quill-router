@@ -193,8 +193,11 @@ footer{border-top:1px solid var(--tr-legacy-2a3b32, #2a3b32);background:var(--tr
    sizing above. The --hero-vh script in index.html stays as it is. */
 /* Note under the hero buttons. */
 .trh .cta-note{margin:16px 0 0;color:var(--tr-color-text-on-photo);font-size:16px;font-weight:500;line-height:1.4;letter-spacing:.005em;text-align:center;text-shadow:0 1px 2px var(--tr-legacy-000000-cc, #000c)}
-/* "Migrate with agent" is a <button> styled like the secondary link button. */
+/* "Use your agent" is a <button> styled like the secondary link button,
+   with a copy icon after the label. */
 .trh button.button{font:inherit;cursor:pointer}
+#top .cta .hero-agent{display:inline-flex;align-items:center;justify-content:center;gap:10px}
+#top .cta .hero-agent svg{flex:none}
 #top .cta button.button-secondary{font-weight:500}
 /* Desktop: the content block sits in the upper third of the free space between
    the header and the model strip (1 part above, 2 parts below). */

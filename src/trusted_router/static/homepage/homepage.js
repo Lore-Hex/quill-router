@@ -112,22 +112,23 @@ document.addEventListener('DOMContentLoaded',()=>window.TRCode?.wireCopy($('[dat
  fallback:'Clipboard unavailable. Select the text and copy it manually.',resetAfter:1600,
  onCopy:()=>track(lang==='agent'?'home.agent_prompt_copied':'home.code_copied',{tab:lang,from:source})}));
 renderCode();
-// Hero migration shortcut: copy the prompt and reveal it in the migration block.
-const heroMigrate=$('[data-migrate-with-agent]');
-heroMigrate?.addEventListener('click',async()=>{
- // Start the clipboard write inside the click gesture; show the prompt even
- // if the browser is still waiting for clipboard permission.
- const copying=copyText(AGENT,heroMigrate);
+// Hero "Use your agent": copy the agent prompt in place, as a copy button
+// does. The button reads "Copied" for a moment. Only if the clipboard is
+// unavailable, open the prompt in the migration block so it can be copied by hand.
+const heroAgent=$('[data-hero-agent-prompt]');
+heroAgent?.addEventListener('click',async()=>{
+ if(await copyText(AGENT,heroAgent)){
+  feedback('Agent prompt copied. Paste it into your coding agent.');
+  track('home.hero_agent_prompt_copied');
+  return;
+ }
  const example=$('#migration-example');
  if(example)example.open=true;
  setLang('agent');
  pre.focus({preventScroll:true});
  const reduce=matchMedia('(prefers-reduced-motion: reduce)').matches;
  $('#migrate')?.scrollIntoView({behavior:reduce?'auto':'smooth',block:'start'});
- if(await copying){
-  feedback('Agent prompt copied. Paste it into your agent.');
-  track('home.hero_agent_prompt_copied');
- }else feedback('Could not copy. Use the prompt’s copy button or select the text to copy it.');
+ feedback('Could not copy. Select the prompt below and copy it.');
 });
 const labs=$('.trh .labs');let keyboardInput=false;
 document.addEventListener('keydown',()=>{keyboardInput=true;},true);document.addEventListener('pointerdown',()=>{keyboardInput=false;},true);
