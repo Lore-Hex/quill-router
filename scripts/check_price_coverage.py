@@ -68,6 +68,7 @@ from scripts.pricing.providers import (
     io_net,
     jina,
     krea,
+    liquid,
     lyber,
     lyceum,
     mancer,
@@ -81,9 +82,11 @@ from scripts.pricing.providers import (
     nextbit_eu,
     nscale,
     nvidia_nim,
+    particle,
     perceptron_inc,
     perplexity,
     phala,
+    primalabs,
     privatemode,
     recraft,
     regolo,
@@ -559,6 +562,9 @@ _DISCOVERABLE_MANIFEST_PROVIDERS_BASE: tuple[
 _CI_DIRECT_OPENAI_DISCOVERY_MODULES = (
     doubleword,
     lyber,
+    liquid,
+    particle,
+    primalabs,
     abliteration,
     coralbricks,
     meta,
@@ -1050,7 +1056,11 @@ def _model_discovery_audit(
         for row in catalog_rows:
             if slug == "doubleword" and not doubleword.eligible_inventory_row(row):
                 continue
-            if not _active_discovery_row(row):
+            if slug == "particle":
+                # Particle represents modalities as objects and repeats IDs by tier.
+                if row.get("is_ready") is not True or row.get("service_tier") is not None:
+                    continue
+            elif not _active_discovery_row(row):
                 continue
             if slug == "lyber" and not lyber.eligible_checkpoint(row):
                 continue

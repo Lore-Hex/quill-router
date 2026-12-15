@@ -114,6 +114,7 @@ class NormalizedRoutingInputs:
     fallback_policy: bool
 
 _PROVIDER_ALIASES = {
+    "coreweave": "wandb",
     "system1models": "decisionmodelsio",
     "system1models-eu": "decisionmodelsio-eu",
     "google-ai": "google-ai-studio",

@@ -218,7 +218,7 @@
       </table>
     </div>
     {% endif %}
-    <p class="muted-copy" style="margin-top:10px"><a href="/providers/{{ provider.id }}/performance">{{ provider.name }} performance history</a> · <a href="/leaderboard">Full provider &amp; model leaderboard</a>.</p>
+    <p class="muted-copy" style="margin-top:10px"><a href="/providers/{{ provider_page_slug(provider.id) }}/performance">{{ provider.name }} performance history</a> · <a href="/leaderboard">Full provider &amp; model leaderboard</a>.</p>
   </div>
 </section>
 {% endif %}

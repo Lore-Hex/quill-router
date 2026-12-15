@@ -64,7 +64,7 @@
       <tbody>
         {% for provider in provider_subprocessors %}
         <tr>
-          <td>{{ provider_identity(provider.id, provider.name, "/providers/" ~ provider.id, subtitle=provider.id) }}</td>
+          <td>{{ provider_identity(provider.id, provider.name, "/providers/" ~ provider_page_slug(provider.id), subtitle=provider.id) }}</td>
           <td><span class="pill {% if provider.zdr is sameas true or provider.prepaid_zdr %}good{% endif %}">{{ provider.zdr_label }}</span></td>
           <td><span class="pill {% if provider.confidential_compute is sameas true %}good{% endif %}">{% if provider.confidential_compute is sameas true %}yes{% elif provider.confidential_compute is sameas false %}no{% else %}unknown{% endif %}</span></td>
           <td><span class="pill {% if provider.provider_e2ee is sameas true %}good{% endif %}">{% if provider.provider_e2ee is sameas true %}yes{% elif provider.provider_e2ee is sameas false %}no{% else %}unknown{% endif %}</span></td>

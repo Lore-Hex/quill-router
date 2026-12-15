@@ -12,7 +12,7 @@
     {% endif %}
   </div>
   <div class="panel-body">
-    <p><a href="/providers/{{ provider.id }}">Provider overview</a></p>
+    <p><a href="/providers/{{ provider_page_slug(provider.id) }}">Provider overview</a></p>
     <p class="muted-copy">Continuously sampled provider performance. TrustedRouter reports unsupported route and probe-configuration rows separately from provider downtime. Prompt and output content is not stored.</p>
     {% if measured.provider_row %}
     <table>
